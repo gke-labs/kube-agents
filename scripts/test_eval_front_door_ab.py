@@ -154,6 +154,38 @@ class CompareTest(unittest.TestCase):
                 self.assertEqual(ab.main([str(a), str(b)]), 2)
             self.assertIn("run A deployed session and run B platform", err.getvalue())
 
+    def test_a_platform_route_case_is_not_a_regression(self) -> None:
+        """A case listed as platform-route-only that the session run fails is
+        classed as such, with its reason, and does not exit 1."""
+        case = "chat-reply-under-pushed-report"
+        code, out, _ = self.run_ab({case: (3, 3), "held": (3, 3)}, {case: (0, 3), "held": (3, 3)})
+        self.assertEqual(code, 0)
+        self.assertIn(f"| `{case}` | platform-route | 3/3 | 0/3 |", out)
+        self.assertIn(f"- `{case}`: {ab.PLATFORM_ROUTE_ONLY[case]}", out)
+        self.assertIn("1 platform-route", out)
+
+    def test_an_unlisted_case_still_regresses(self) -> None:
+        code, out, _ = self.run_ab({"lost": (3, 3)}, {"lost": (0, 3)})
+        self.assertEqual(code, 1)
+        self.assertNotIn("Platform-route-only", out)
+
+    def test_a_platform_route_case_alone_does_not_make_runs_comparable(self) -> None:
+        """The session route running only a platform-route case says nothing
+        about the session route."""
+        case = "chat-reply-under-pushed-report"
+        code, _, err = self.run_ab({case: (3, 3), "held": (3, 3)}, {case: (0, 3), "held": (0, 0)})
+        self.assertEqual(code, 2)
+        self.assertIn("never ran a case", err)
+
+    def test_platform_route_cases_exist(self) -> None:
+        """A renamed or deleted case would leave a dead entry that silently
+        stops marking anything."""
+        tasks = Path(__file__).resolve().parent.parent / "bench" / "tasks"
+        for case, reason in ab.PLATFORM_ROUTE_ONLY.items():
+            with self.subTest(case=case):
+                self.assertTrue((tasks / case / "task.yaml").is_file())
+                self.assertTrue(reason.strip())
+
     def test_booleans_are_not_counts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "case-x.json").write_text(

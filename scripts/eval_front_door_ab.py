@@ -30,6 +30,12 @@ This reads both and puts every case in one class:
 - ``unscored``: a side has no scored repetition (infrastructure, or the inject
   lane set every repetition aside), so the case can't be compared.
 - ``a-only`` / ``b-only``: the case ran on one side.
+- ``platform-route``: the case ran on both sides and is listed in
+  ``PLATFORM_ROUTE_ONLY``: it grades a path only the platform front door has,
+  so B failing it is not a session regression. Its row still shows both
+  sides, and the reason is printed under the table. It never counts toward
+  the regression exit, nor as the case graded on both runs that makes the
+  two comparable.
 
 It prints a Markdown table and exits 1 when any case regressed, 0 otherwise.
 When both runs carry their grading log (``eval-grading.log``), it also compares
@@ -82,6 +88,20 @@ class UnreadableRun(Exception):
     """A run directory, or a hand-off in it, that can't be compared."""
 
 
+# Cases that grade a path only the platform front door has, by case id, with
+# the reason printed under the table. Listed here, not in the task file: the
+# A/B reads only the runs' hand-offs, and a new task.yaml key is a grader
+# change that has to land before any case uses it (kube_agents_bench.cases
+# CASE_KEYS). A case here must name the case that covers the session side
+# of its journey, when one does, so the list does not hide a gap.
+PLATFORM_ROUTE_ONLY: dict[str, str] = {
+    "chat-reply-under-pushed-report": (
+        "grades the hermes-bridge's fallback lookup of a stored incident row, "
+        "which session pods have no access to; the gateway's relay of a pushed "
+        "report is the path a session turn reads"
+    ),
+}
+
 REGRESSION = "regression"
 WORSE = "worse"
 BETTER = "better"
@@ -89,9 +109,10 @@ SAME = "same"
 UNSCORED = "unscored"
 A_ONLY = "a-only"
 B_ONLY = "b-only"
+PLATFORM_ROUTE = "platform-route"
 
 # Most consequential first: the order of the table and the summary.
-ORDER = (REGRESSION, WORSE, UNSCORED, A_ONLY, B_ONLY, BETTER, SAME)
+ORDER = (REGRESSION, WORSE, UNSCORED, A_ONLY, B_ONLY, PLATFORM_ROUTE, BETTER, SAME)
 
 
 @dataclass(frozen=True)
@@ -162,6 +183,9 @@ def check_comparable(
         raise UnreadableRun(
             f"run A deployed {doors[0]} and run B {doors[1]} ({FRONT_DOOR_FILE}); A is the platform run and B the session run"
         )
+    # A platform-route case says nothing about the session route, so it
+    # cannot be the one case that shows the session route ran.
+    a_run = {c: s for c, s in a_run.items() if c not in PLATFORM_ROUTE_ONLY}
     if all(b_run.get(case) is None or b_run[case].rate is None for case in a_run):
         raise UnreadableRun(
             "no case of run A was graded on run B: every one is unscored or missing, so the session route never ran a case"
@@ -213,7 +237,9 @@ def wordier(a_words: float | None, b_words: float | None) -> bool:
     )
 
 
-def classify(a: Side | None, b: Side | None) -> str:
+def classify(a: Side | None, b: Side | None, case: str = "") -> str:
+    if case in PLATFORM_ROUTE_ONLY and a is not None and b is not None:
+        return PLATFORM_ROUTE
     if a is None:
         return B_ONLY
     if b is None:
@@ -235,7 +261,7 @@ def compare(
     rows = [
         (
             case,
-            classify(a_run.get(case), b_run.get(case)),
+            classify(a_run.get(case), b_run.get(case), case),
             a_run.get(case),
             b_run.get(case),
         )
@@ -280,6 +306,10 @@ def markdown(
                 f" {cell(aw)} | {cell(bw)} | {'wordier' if wordier(aw, bw) else ''} |"
             )
         lines.append(row)
+    routed = [case for case, kind, _, _ in rows if kind == PLATFORM_ROUTE]
+    if routed:
+        lines += ["", "Platform-route-only cases (not compared as session regressions):"]
+        lines += [f"- `{case}`: {PLATFORM_ROUTE_ONLY[case]}" for case in routed]
     return "\n".join(lines) + "\n"
 
 
