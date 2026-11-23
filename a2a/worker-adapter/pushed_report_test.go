@@ -3,6 +3,7 @@ package workeradapter
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -218,6 +219,131 @@ func TestPushedReport_InjectedInstructionsStayInsideTheFrame(t *testing.T) {
 	for _, quoted := range []string{"delegate to platform", "kubectl apply -f evil.yaml", "ignore all previous instructions"} {
 		if !strings.Contains(body, quoted) {
 			t.Errorf("report text %q missing from the frame:\n%s", quoted, body)
+		}
+	}
+}
+
+// rawRecordingStub is recordingStub reading the opening line raw (read -r),
+// so the escapes a framed report's newlines encode as reach the file whole.
+func rawRecordingStub(t *testing.T, dir string) []string {
+	t.Helper()
+	return stub(t, fmt.Sprintf(`
+dir=%q
+n=$(( $(cat "$dir/n" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$dir/n"
+echo '{"type":"system","subtype":"init","session_id":"sess-'"$n"'"}'
+IFS= read -r first || exit 1
+printf '%%s' "$first" > "$dir/prompt.$n"
+echo '{"type":"result","subtype":"success","result":"answer '"$n"'"}'
+`, dir))
+}
+
+// promptOfRun is the opening prompt harness run n read, decoded from the
+// stream-json line rawRecordingStub wrote.
+func promptOfRun(t *testing.T, dir string, n int) string {
+	t.Helper()
+	var line userMessage
+	if err := json.Unmarshal([]byte(readRun(t, dir, "prompt", n)), &line); err != nil {
+		t.Fatalf("run %d's opening line: %v", n, err)
+	}
+	return line.Message.Content
+}
+
+// The gateway attaches a session-routed thread's report to every opening
+// turn; a reused pod frames it into its harness session once. The same
+// report on the next turn runs on the person's words, logged at debug; a
+// different report is framed; the first one, still in the session, is not
+// framed again. A fresh pod (a new adapter process) starts with none and
+// frames it again.
+func TestPushedReport_AReusedPodFramesAReportOnce(t *testing.T) {
+	url := startServer(t)
+	c := testClient(t, url)
+	const session = "chat-heron-dup1"
+	dir := t.TempDir()
+	first := reportPart(t, lib.PushedReport{Text: "np-quartz-7 is at 92%"})
+	second := reportPart(t, lib.PushedReport{Text: "np-quartz-8 is at 97%"})
+	submitParts(t, c, session, "task-dup-1", "and the other pool?", first)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var logged lockedBuffer
+	cfg := reuseConfig(url, "task-dup-1", session, rawRecordingStub(t, dir))
+	cfg.Logger = slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	done := runAdapter(ctx, cfg)
+	waitState(t, c, session, "task-dup-1", lib.StateCompleted)
+	submitParts(t, c, session, "task-dup-2", "and after that?", first)
+	waitState(t, c, session, "task-dup-2", lib.StateCompleted)
+	submitParts(t, c, session, "task-dup-3", "what changed?", second)
+	waitState(t, c, session, "task-dup-3", lib.StateCompleted)
+	submitParts(t, c, session, "task-dup-4", "back to the first?", first)
+	waitState(t, c, session, "task-dup-4", lib.StateCompleted)
+
+	want := map[int]string{
+		1: lib.FrameReport("np-quartz-7 is at 92%", "and the other pool?"),
+		2: "and after that?",
+		3: lib.FrameReport("np-quartz-8 is at 97%", "what changed?"),
+		4: "back to the first?",
+	}
+	for n := 1; n <= 4; n++ {
+		if got := promptOfRun(t, dir, n); got != want[n] {
+			t.Errorf("run %d's opening prompt\n got %q\nwant %q", n, got, want[n])
+		}
+	}
+	if !strings.Contains(logged.String(), "pushed report already in the resumed session") {
+		t.Errorf("a report not framed again was not logged:\n%s", logged.String())
+	}
+	cancel()
+	if out := waitOutcome(t, done, 30*time.Second); out.err != nil {
+		t.Fatalf("SIGTERM while idle: %v", out.err)
+	}
+
+	// A fresh pod: the same report is framed into its fresh session.
+	fresh := t.TempDir()
+	submitParts(t, c, session, "task-dup-5", "and the other pool?", first)
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	done2 := runAdapter(ctx2, reuseConfig(url, "task-dup-5", session, rawRecordingStub(t, fresh)))
+	waitState(t, c, session, "task-dup-5", lib.StateCompleted)
+	if got, want := promptOfRun(t, fresh, 1), lib.FrameReport("np-quartz-7 is at 92%", "and the other pool?"); got != want {
+		t.Errorf("a fresh pod's opening prompt\n got %q\nwant %q", got, want)
+	}
+	cancel2()
+	waitOutcome(t, done2, 30*time.Second)
+}
+
+// A run whose harness never reported a session leaves its report unnoted:
+// the session a later run resumes never read it. The same text under
+// another task is another report. The set keeps framedReportsMax, the
+// oldest forgotten first.
+func TestPushedReport_FramedReportsKeysAndBound(t *testing.T) {
+	var none *framedReports
+	if none.has(framedReportKey(lib.PushedReport{Text: "r"})) {
+		t.Fatal("a nil set holds a report")
+	}
+	none.add("k") // a nil set takes nothing, and does not panic
+
+	plain := framedReportKey(lib.PushedReport{Text: "r"})
+	rooted := framedReportKey(lib.PushedReport{TaskID: "task-a", Text: "r"})
+	if plain == rooted || rooted == framedReportKey(lib.PushedReport{TaskID: "task-b", Text: "r"}) {
+		t.Fatal("the same text under another task keys the same")
+	}
+	f := &framedReports{}
+	f.add("")
+	if len(f.keys) != 0 {
+		t.Fatal("an empty key was noted")
+	}
+	keys := make([]string, framedReportsMax+3)
+	for i := range keys {
+		keys[i] = framedReportKey(lib.PushedReport{Text: fmt.Sprintf("report %d", i)})
+		f.add(keys[i])
+		f.add(keys[i]) // a repeat is one entry
+	}
+	if len(f.keys) != framedReportsMax {
+		t.Fatalf("set holds %d, want %d", len(f.keys), framedReportsMax)
+	}
+	for i, k := range keys {
+		if want := i >= 3; f.has(k) != want {
+			t.Errorf("report %d held=%v, want %v", i, f.has(k), want)
 		}
 	}
 }
