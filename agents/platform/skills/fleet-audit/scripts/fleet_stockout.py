@@ -134,10 +134,13 @@ DYNAMIC_RWO_MIN_LABEL = ".".join(str(n) for n in DYNAMIC_RWO_MIN_VERSION)
 GKE_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
 
 # §3.11. The three message ids that mean a scale-up failed for want of
-# capacity, quota or pod IPs. Every other id the autoscaler emits is a
-# scheduling decision rather than a stockout -- `scale.up.error.waiting.for
-# .instances.timeout` and the `no.scale.up.in.backoff` family are the common
-# ones -- and matching them would turn an ordinary busy cluster critical.
+# capacity, quota or pod IPs, and the one for a node pool whose named
+# reservation was not found: that pool consumes nothing else, so each of its
+# scale-ups fails until the reservation exists. Every other id the autoscaler
+# emits is a scheduling decision rather than a stockout -- `scale.up.error
+# .waiting.for.instances.timeout` and the `no.scale.up.in.backoff` family are
+# the common ones -- and matching them would turn an ordinary busy cluster
+# critical.
 AUTOSCALER_LOG_ID = "container.googleapis.com/cluster-autoscaler-visibility"
 AUTOSCALER_FRESHNESS_HOURS = 24
 AUTOSCALER_FRESHNESS = f"{AUTOSCALER_FRESHNESS_HOURS}h"
@@ -150,8 +153,10 @@ FILTER_TIME_WORD = "timestamp"
 FILTER_TIME_BOUND = 'timestamp>="{start}" AND ({filter})'
 FILTER_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 AUTOSCALER_OUT_OF_RESOURCES = "scale.up.error.out.of.resources"
+AUTOSCALER_RESERVATION_NOT_FOUND = "scale.up.error.reservation.not.found"
 AUTOSCALER_STOCKOUT_MESSAGE_IDS = {
     AUTOSCALER_OUT_OF_RESOURCES,
+    AUTOSCALER_RESERVATION_NOT_FOUND,
     "scale.up.error.quota.exceeded",
     "scale.up.error.ip.space.exhausted",
 }
@@ -1020,6 +1025,19 @@ RESERVED_POOLS_SUBJECT = "these node pools consume only a named reservation"
 RESERVED_POOLS_NOUN = "node pools"
 RESERVED_CLASSES_SUBJECT = "these ComputeClasses have a rule that consumes only a named reservation"
 RESERVED_CLASSES_NOUN = "ComputeClasses"
+# §3.11 for `scale.up.error.reservation.not.found`: the sentence of this id,
+# since the check's own sentence is about supply, quota and pod IPs.
+RESERVATION_NOT_FOUND_IMPACT = (
+    "The autoscaler tried to add a node to a node pool that can consume only a named reservation, and that "
+    "reservation was not found, so the pool cannot add a node until the reservation exists in one of the pool's "
+    "zones and this project can consume it."
+)
+# The kind of a §3.11 finding's object, `ScaleUpError/<message id>`.
+SCALE_UP_ERROR_KIND = "ScaleUpError"
+# Entry key that carries the instance groups of that id's entries to
+# `collect_fleet`, which removes it: §3.10(d) files the same fault on the
+# node pool, and one fault is one finding.
+RESERVATION_SIGN_GROUPS_KEY = "_reservation_sign_groups"
 RESERVATION_ZONES_KEY = "_reservation_zones"
 # Internal snapshot key populated on a cluster entry only when DR parity is
 # active for a sweep, and popped by `collect_fleet` before emitting the manifest.
@@ -3628,7 +3646,13 @@ def reserved_pool(pool: dict, project: str) -> dict | None:
     # §3.10 does not flag non-production.
     if is_non_production(pool.get("name", ""), {**(config.get("resourceLabels") or {}), **(config.get("labels") or {})}):
         return None
-    return {"pool": pool.get("name", ""), "zones": sorted(zones), "reservations": sorted(reservation_owner(value, project) for value in values)}
+    return {
+        "pool": pool.get("name", ""),
+        "zones": sorted(zones),
+        "reservations": sorted(reservation_owner(value, project) for value in values),
+        # By name, as the autoscaler's `reservation.not.found` entries are compared.
+        "groups": sorted(url.rsplit("/", 1)[-1] for url in pool.get("instanceGroupUrls") or []),
+    }
 
 
 def reservation_owner(value: str, project: str) -> tuple[str, str]:
@@ -3670,6 +3694,7 @@ def file_reserved_pools(entry: dict, zones_by_project: dict[str, dict[str, list[
     slug = "reservation-mismatch-risk"
     unread: list[str] = []
     outside: list[str] = []
+    filed_groups: set[str] = set()
     for reserved in entry.pop(RESERVED_POOLS_KEY, []):
         found = [(owner, name, zones_by_project.get(owner, {}).get(name, [])) for owner, name in reserved["reservations"]]
         if any(set(zones) & set(reserved["zones"]) for _, _, zones in found):
@@ -3699,6 +3724,14 @@ def file_reserved_pools(entry: dict, zones_by_project: dict[str, dict[str, list[
                     },
                 )
             )
+            filed_groups.update(reserved.get("groups", []))
+    sign_groups = entry.pop(RESERVATION_SIGN_GROUPS_KEY, None)
+    if sign_groups and set(sign_groups) <= filed_groups:
+        # One fault, one finding: each group that the autoscaler named is of a
+        # pool filed above, and that finding's impact names the autoscaler's
+        # id. The log read stays recorded as run.
+        sign = ("autoscaler-out-of-resources", f"{SCALE_UP_ERROR_KIND}/{AUTOSCALER_RESERVATION_NOT_FOUND}")
+        entry["candidates"] = [c for c in entry["candidates"] if (c["check"], c["object"]) != sign]
     _record_uncompared_reservations(entry, slug, unread, outside, RESERVED_POOLS_SUBJECT, RESERVED_POOLS_NOUN)
 
 
@@ -5031,7 +5064,7 @@ def check_autoscaler_out_of_resources(
             else ""
         )
         hit = {
-            "object": f"ScaleUpError/{message_id}",
+            "object": f"{SCALE_UP_ERROR_KIND}/{message_id}",
             "excerpt": (
                 f"{message_id}, {seen['count']} occurrence"
                 f"{'' if seen['count'] == 1 else 's'} in the autoscaler "
@@ -5043,6 +5076,11 @@ def check_autoscaler_out_of_resources(
         )
         if message_id == AUTOSCALER_OUT_OF_RESOURCES and not class_backed:
             hit["needs_triage"] = NEW_COMPUTE_CLASS_TRIAGE
+        if message_id == AUTOSCALER_RESERVATION_NOT_FOUND:
+            # As §3.10(d): each fix creates billed capacity or replaces the
+            # node pool, so the sweep opens no pull request for it.
+            hit["impact"] = RESERVATION_NOT_FOUND_IMPACT
+            hit["needs_triage"] = RESERVED_POOL_TRIAGE
         hits.append(hit)
     return hits
 
@@ -6107,6 +6145,9 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
     # stderr and keeps the child's exit code, and the busiest cluster's window
     # is the one that reaches the cap.
     logs_unreadable = logging_result.rc == 0 and bool(logging_result.stdout.strip()) and object_list(entries) is None
+    # The instance groups of the `reservation.not.found` entries; None when the
+    # read has no such entry.
+    reservation_sign_groups: list[str] | None = None
     if logging_result.rc == 0 and not logs_unreadable:
         commands["autoscaler-out-of-resources"] = _record(shlex.join(logging_argv), logging_result)
         # The instance groups of pools a ComputeClass the cluster has put
@@ -6118,8 +6159,11 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
             if ((pool.get("config") or {}).get("labels") or {}).get(COMPUTE_CLASS_LABEL) in compute_classes_by_name
             for url in pool.get("instanceGroupUrls") or []
         )
+        message_ids = autoscaler_message_ids(entries)
+        if AUTOSCALER_RESERVATION_NOT_FOUND in message_ids:
+            reservation_sign_groups = [param.rsplit("/", 1)[-1] for param in message_ids[AUTOSCALER_RESERVATION_NOT_FOUND]["parameters"]]
         # Stamped: a full page pops this slug's record below.
-        for hit in check_autoscaler_out_of_resources(autoscaler_message_ids(entries), class_backed_groups):
+        for hit in check_autoscaler_out_of_resources(message_ids, class_backed_groups):
             candidates.append(_emit("autoscaler-out-of-resources", {**hit, "command": shlex.join(logging_argv)}))
         if isinstance(entries, list) and len(entries) >= AUTOSCALER_LOG_LIMIT:
             # gcloud returns newest first, so a full page drops the oldest
@@ -6380,6 +6424,8 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
             "pools_readable": pools_readable,
             "autopilot": autopilot,
         }
+    if reservation_sign_groups is not None:
+        entry[RESERVATION_SIGN_GROUPS_KEY] = reservation_sign_groups
     if not_applicable:
         entry["checks_not_applicable"] = not_applicable
     if unevaluated:
