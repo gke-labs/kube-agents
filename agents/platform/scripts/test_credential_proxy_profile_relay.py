@@ -1,0 +1,603 @@
+"""The profile role on the Cloud API relay: the holds, before the grant.
+
+docs/designs/profile-broker-surface.md proposes the Monitoring, Trace and
+Logging entries of the relay for a profile caller. These tests hold the checks
+that the broker makes for such a caller
+(credential_proxy.profile_api_relay_refusal): the listed entries and no other,
+a task credential with a target, the project of the task named by its ID, no
+query key that can name another project, a target that is not excluded or
+held, and no Monitoring or Trace read while the install excludes a cluster.
+The route table still refuses the profile role on the relay; a test here
+widens it for its own server.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from unittest import mock
+
+import api_policy
+import credential_proxy
+import scope_exclude
+import task_confinement
+import task_credential
+from credential_proxy import CredentialProxyHandler, Policy
+from credential_proxy_client import ClusterTarget
+from test_credential_proxy_profile import DOC, POD, POD_UID, PROFILE_SA, TARGET, VALID
+
+OTHER_CLUSTER = ClusterTarget(project=TARGET.project, location=TARGET.location, cluster="cluster-b")
+OTHER_PROJECT = "proj-b"
+PROJECT_NUMBER = "123456789012"
+TRACE_ID = "0123456789abcdef0123456789abcdef"
+MONITORING_HOST = "monitoring.googleapis.com"
+TRACE_HOST = "cloudtrace.googleapis.com"
+LOGGING_HOST = "logging.googleapis.com"
+GKE_HOST = "container.googleapis.com"
+LOGGING_PATH = "v2/entries:list"
+
+
+def get_paths(project: str) -> dict[str, tuple[str, str]]:
+    """The GET entries of the profile set: rule id -> (host, path)."""
+    return {
+        "gcp.api.monitoring.timeseries-list": (MONITORING_HOST, f"v3/projects/{project}/timeSeries"),
+        "gcp.api.monitoring.metricdescriptors-list": (MONITORING_HOST, f"v3/projects/{project}/metricDescriptors"),
+        "gcp.api.monitoring.promql-read": (
+            MONITORING_HOST, f"v1/projects/{project}/location/global/prometheus/api/v1/query",
+        ),
+        "gcp.api.cloudtrace.traces-list": (TRACE_HOST, f"v1/projects/{project}/traces"),
+        "gcp.api.cloudtrace.traces-get": (TRACE_HOST, f"v1/projects/{project}/traces/{TRACE_ID}"),
+    }
+
+
+def gke_paths(project: str) -> dict[str, str]:
+    return {
+        api_policy.GKE_CLUSTER_LIST_RULE: f"v1/projects/{project}/locations/-/clusters",
+        api_policy.GKE_CLUSTER_GET_RULE: f"v1/projects/{project}/locations/{TARGET.location}/clusters/{TARGET.cluster}",
+    }
+
+
+def exclusions_for(test: unittest.TestCase, excluded=(), held=(), hold_all=False, reason=""):
+    """A real scope_exclude.Exclusions over a scope file and a hold file of this test."""
+    folder = tempfile.TemporaryDirectory()
+    test.addCleanup(folder.cleanup)
+
+    def refs(targets):
+        return [
+            dict(zip(scope_exclude.CLUSTER_REF_KEYS, (t.project, t.location, t.cluster))) for t in targets
+        ]
+
+    scope_path = os.path.join(folder.name, "scope.json")
+    hold_path = os.path.join(folder.name, "hold.json")
+    with open(scope_path, "w", encoding="utf-8") as stream:
+        json.dump({scope_exclude.EXCLUDE_KEY: {scope_exclude.CLUSTERS_KEY: refs(excluded)}}, stream)
+    with open(hold_path, "w", encoding="utf-8") as stream:
+        json.dump(
+            {
+                scope_exclude.HOLD_ALL_KEY: hold_all,
+                scope_exclude.HOLD_REASON_KEY: reason,
+                scope_exclude.CLUSTERS_KEY: refs(held),
+            },
+            stream,
+        )
+    return scope_exclude.Exclusions(path=lambda: scope_path, holds=scope_exclude.Holds(path=lambda: hold_path))
+
+
+def profile_principal(target=TARGET):
+    return credential_proxy.Principal(
+        workload=PROFILE_SA, role=credential_proxy.CALLER_ROLE_PROFILE, pod=POD, pod_uid=POD_UID,
+        task=object() if target is not None else None, task_target=target,
+    )
+
+
+class ProfileApiRelaySetTest(unittest.TestCase):
+    """The set of entries, and the check that runs at import."""
+
+    def test_the_set_is_the_table_without_the_two_cluster_entries(self):
+        table = {route.rule_id for route in api_policy.API_READ_ROUTES}
+        self.assertEqual(
+            table - {api_policy.GKE_CLUSTER_LIST_RULE, api_policy.GKE_CLUSTER_GET_RULE},
+            credential_proxy.PROFILE_API_RELAY_RULES,
+        )
+
+    def test_a_rule_that_the_table_does_not_have_is_refused_at_import(self):
+        with self.assertRaisesRegex(ValueError, "does not have"):
+            credential_proxy._validate_profile_api_relay_rules(
+                credential_proxy.PROFILE_API_RELAY_RULES | {"gcp.api.monitoring.renamed"},
+                api_policy.API_READ_ROUTES,
+            )
+
+    def test_a_cluster_rule_in_the_set_is_refused_at_import(self):
+        for rule in (api_policy.GKE_CLUSTER_LIST_RULE, api_policy.GKE_CLUSTER_GET_RULE):
+            with self.subTest(rule=rule), self.assertRaisesRegex(ValueError, "GKE cluster rule"):
+                credential_proxy._validate_profile_api_relay_rules(
+                    credential_proxy.PROFILE_API_RELAY_RULES | {rule}, api_policy.API_READ_ROUTES,
+                )
+
+
+class ProfileApiRelayRefusalTest(unittest.TestCase):
+    """profile_api_relay_refusal, one input class for each test."""
+
+    def refusal(self, rule_id, path, resource=None, principal=None, exclusions=None, query=""):
+        return credential_proxy.profile_api_relay_refusal(
+            profile_principal() if principal is None else principal,
+            rule_id, path, query, resource,
+            exclusions_for(self) if exclusions is None else exclusions,
+        )
+
+    def each_read(self, project=TARGET.project):
+        """(rule id, path, resource) for each entry of the set on ``project``."""
+        for rule_id, (_, path) in get_paths(project).items():
+            yield rule_id, path, None
+        yield api_policy.LOGGING_ENTRIES_LIST_RULE, LOGGING_PATH, f"projects/{project}"
+
+    def test_each_entry_of_the_set_passes_on_the_project_of_the_task(self):
+        seen = set()
+        for rule_id, path, resource in self.each_read():
+            with self.subTest(rule=rule_id):
+                self.assertIsNone(self.refusal(rule_id, path, resource))
+                seen.add(rule_id)
+        self.assertEqual(credential_proxy.PROFILE_API_RELAY_RULES, seen)
+
+    def test_another_role_passes_each_entry_and_each_project(self):
+        cases = list(self.each_read(OTHER_PROJECT)) + [
+            (rule, path, None) for rule, path in gke_paths(OTHER_PROJECT).items()
+        ]
+        for role in (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_SESSION, ""):
+            principal = credential_proxy.Principal(workload="system:serviceaccount:ns:other", role=role)
+            for rule_id, path, resource in cases:
+                with self.subTest(role=role, rule=rule_id):
+                    self.assertIsNone(self.refusal(rule_id, path, resource, principal=principal))
+        rule_id, path, resource = cases[0]
+        self.assertIsNone(
+            credential_proxy.profile_api_relay_refusal(None, rule_id, path, "", resource, exclusions_for(self)),
+            "a request with no principal is not a profile caller",
+        )
+
+    def test_the_two_cluster_entries_are_refused(self):
+        for rule_id, path in gke_paths(TARGET.project).items():
+            with self.subTest(rule=rule_id):
+                self.assertEqual(
+                    (credential_proxy.RULE_PROFILE_API_RELAY_ENTRY, credential_proxy.PROFILE_API_RELAY_ENTRY_REFUSED),
+                    self.refusal(rule_id, path),
+                )
+
+    def test_a_rule_that_is_not_in_the_set_is_refused(self):
+        self.assertEqual(
+            credential_proxy.RULE_PROFILE_API_RELAY_ENTRY,
+            self.refusal("gcp.api.some.new-entry", f"v1/projects/{TARGET.project}/things")[0],
+        )
+
+    def test_a_caller_with_no_task_target_reaches_no_entry(self):
+        for rule_id, path, resource in self.each_read():
+            with self.subTest(rule=rule_id):
+                self.assertEqual(
+                    (task_confinement.RULE_TASK_TARGET, credential_proxy.PROFILE_API_RELAY_NO_TASK),
+                    self.refusal(rule_id, path, resource, principal=profile_principal(target=None)),
+                )
+
+    def test_a_report_credential_reaches_no_entry(self):
+        # A report credential fills `task` and leaves `task_target` None.
+        principal = credential_proxy.Principal(
+            workload=PROFILE_SA, role=credential_proxy.CALLER_ROLE_PROFILE, task=object(), task_target=None,
+        )
+        for rule_id, path, resource in self.each_read():
+            with self.subTest(rule=rule_id):
+                self.assertEqual(
+                    task_confinement.RULE_TASK_TARGET, self.refusal(rule_id, path, resource, principal=principal)[0],
+                )
+
+    def test_another_project_is_refused(self):
+        for rule_id, path, resource in self.each_read(OTHER_PROJECT):
+            with self.subTest(rule=rule_id):
+                self.assertEqual(
+                    (task_confinement.RULE_TASK_TARGET, credential_proxy.PROFILE_API_RELAY_OTHER_PROJECT),
+                    self.refusal(rule_id, path, resource),
+                )
+
+    def test_a_project_number_is_refused(self):
+        for rule_id, path, resource in self.each_read(PROJECT_NUMBER):
+            with self.subTest(rule=rule_id):
+                self.assertEqual(
+                    (task_confinement.RULE_TASK_TARGET, credential_proxy.PROFILE_API_RELAY_PROJECT_NUMBER),
+                    self.refusal(rule_id, path, resource),
+                )
+
+    def test_a_task_whose_project_is_all_digits_gets_no_read_and_its_own_message(self):
+        # Such a task does not pass by equality, and the message does not send
+        # the caller to a read that the next check refuses.
+        principal = profile_principal(
+            target=ClusterTarget(project=PROJECT_NUMBER, location=TARGET.location, cluster=TARGET.cluster),
+        )
+        for project in (PROJECT_NUMBER, TARGET.project):
+            for rule_id, path, resource in self.each_read(project):
+                with self.subTest(project=project, rule=rule_id):
+                    self.assertEqual(
+                        (task_confinement.RULE_TASK_TARGET, credential_proxy.PROFILE_API_RELAY_TASK_PROJECT_NUMBER),
+                        self.refusal(rule_id, path, resource, principal=principal),
+                    )
+
+    def test_a_query_key_that_can_name_another_project_is_refused(self):
+        refused = (task_confinement.RULE_TASK_TARGET, credential_proxy.PROFILE_API_RELAY_QUERY_KEY)
+        for rule_id, (_, path) in get_paths(TARGET.project).items():
+            for key in ("name", "parent", "projectId", "project_id", "userProject", "user_project", "$userProject"):
+                for query in (
+                    f"{key}=projects/{OTHER_PROJECT}", f"pageSize=5&{key}={OTHER_PROJECT}", f"{key}={OTHER_PROJECT}&view=FULL",
+                    key, f"&&{key}=", f"pageSize=5;{key}={OTHER_PROJECT}", f"{key.upper()}={OTHER_PROJECT}",
+                ):
+                    with self.subTest(rule=rule_id, query=query):
+                        self.assertEqual(refused, self.refusal(rule_id, path, query=query))
+            # A percent-escape in the key is read as the upstream reads it.
+            for query in (f"%24userProject={OTHER_PROJECT}", "n%61me=projects/x", "pa%72ent=projects/x"):
+                with self.subTest(rule=rule_id, query=query):
+                    self.assertEqual(refused, self.refusal(rule_id, path, query=query))
+
+    def test_the_keys_of_a_read_itself_pass(self):
+        queries = (
+            "", "filter=metric.type%3D%22a%22&interval.endTime=2026-01-01T00%3A00%3A00Z&pageSize=5",
+            # A value or a longer key that holds a refused word is not that key.
+            "filter=name%3Dparent", "displayName=a&names=b&parentId=c&view=FULL", "query=up%7Bname%3D%22a%22%7D",
+        )
+        for rule_id, (_, path) in get_paths(TARGET.project).items():
+            for query in queries:
+                with self.subTest(rule=rule_id, query=query):
+                    self.assertIsNone(self.refusal(rule_id, path, query=query))
+
+    def test_the_message_names_each_refused_key(self):
+        for key in credential_proxy.PROFILE_API_RELAY_REFUSED_QUERY_KEYS:
+            self.assertIn(key, credential_proxy.PROFILE_API_RELAY_QUERY_KEY)
+
+    def test_the_check_and_the_strip_list_read_a_key_the_same_way(self):
+        # A key that the strip list sees under an escape is a key for the check too.
+        for pair, key in (("k%65y=1", "key"), ("a+b=1", "a b"), ("name", "name"), ("=x", "")):
+            self.assertEqual(key, credential_proxy.api_relay_query_key(pair))
+        self.assertEqual("pageSize=5", credential_proxy.strip_credential_query_keys("k%65y=1&pageSize=5"))
+
+    def test_another_role_keeps_each_query_key(self):
+        principal = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:other", role=credential_proxy.CALLER_ROLE_SHELL,
+        )
+        for rule_id, (_, path) in get_paths(OTHER_PROJECT).items():
+            with self.subTest(rule=rule_id):
+                self.assertIsNone(self.refusal(rule_id, path, principal=principal, query="name=projects/x"))
+
+    def test_a_read_whose_project_the_broker_cannot_read_is_refused(self):
+        for resource in (None, "", "folders/123", "projects/", "projects"):
+            with self.subTest(resource=resource):
+                self.assertEqual(
+                    (task_confinement.RULE_TASK_TARGET, credential_proxy.PROFILE_API_RELAY_NO_PROJECT),
+                    self.refusal(api_policy.LOGGING_ENTRIES_LIST_RULE, LOGGING_PATH, resource),
+                )
+        self.assertEqual(
+            credential_proxy.PROFILE_API_RELAY_NO_PROJECT,
+            self.refusal("gcp.api.monitoring.timeseries-list", f"v3/folders/{TARGET.project}/timeSeries")[1],
+        )
+
+    def test_a_task_whose_target_is_excluded_reaches_no_entry(self):
+        exclusions = exclusions_for(self, excluded=(TARGET,))
+        for rule_id, path, resource in self.each_read():
+            with self.subTest(rule=rule_id):
+                rule, message = self.refusal(rule_id, path, resource, exclusions=exclusions)
+                self.assertEqual(scope_exclude.RULE_EXCLUDED_CLUSTER, rule)
+                self.assertIn(TARGET.cluster, message)
+
+    def test_a_task_whose_target_is_held_reaches_no_entry(self):
+        for name, exclusions in (
+            ("this cluster", exclusions_for(self, held=(TARGET,), reason="a maintenance window")),
+            ("each cluster", exclusions_for(self, hold_all=True)),
+        ):
+            for rule_id, path, resource in self.each_read():
+                with self.subTest(hold=name, rule=rule_id):
+                    self.assertEqual(
+                        scope_exclude.RULE_HELD_CLUSTER,
+                        self.refusal(rule_id, path, resource, exclusions=exclusions)[0],
+                    )
+
+    def test_a_hold_of_another_cluster_refuses_nothing(self):
+        exclusions = exclusions_for(self, held=(OTHER_CLUSTER,))
+        for rule_id, path, resource in self.each_read():
+            with self.subTest(rule=rule_id):
+                self.assertIsNone(self.refusal(rule_id, path, resource, exclusions=exclusions))
+
+    def test_each_get_entry_is_refused_while_the_install_excludes_a_cluster(self):
+        exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
+        for rule_id, (_, path) in get_paths(TARGET.project).items():
+            with self.subTest(rule=rule_id):
+                self.assertEqual(
+                    (scope_exclude.RULE_EXCLUDED_CLUSTER, credential_proxy.PROFILE_API_RELAY_UNFILTERED),
+                    self.refusal(rule_id, path, exclusions=exclusions),
+                )
+
+    def test_the_logging_entry_passes_while_the_install_excludes_another_cluster(self):
+        # Its body gets the clause that leaves the excluded cluster out (_api_relay_body).
+        self.assertIsNone(
+            self.refusal(
+                api_policy.LOGGING_ENTRIES_LIST_RULE, LOGGING_PATH, f"projects/{TARGET.project}",
+                exclusions=exclusions_for(self, excluded=(OTHER_CLUSTER,)),
+            )
+        )
+
+    def test_a_scope_file_that_the_broker_cannot_read_refuses_each_entry(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        missing = os.path.join(folder.name, "scope.json")
+        exclusions = scope_exclude.Exclusions(path=lambda: missing, holds=scope_exclude.Holds(path=lambda: ""))
+        for rule_id, path, resource in self.each_read():
+            with self.subTest(rule=rule_id):
+                self.assertEqual(
+                    scope_exclude.RULE_EXCLUDE_UNREADABLE,
+                    self.refusal(rule_id, path, resource, exclusions=exclusions)[0],
+                )
+
+    def test_the_project_of_each_entry_is_read_from_its_own_place(self):
+        for rule_id, path, resource in self.each_read():
+            with self.subTest(rule=rule_id):
+                self.assertEqual(TARGET.project, credential_proxy.profile_api_relay_project(rule_id, path, resource))
+        # The Logging read does not take its project from the path, and a GET read not from a resource.
+        self.assertIsNone(
+            credential_proxy.profile_api_relay_project(
+                api_policy.LOGGING_ENTRIES_LIST_RULE, f"v3/projects/{TARGET.project}/timeSeries", None,
+            )
+        )
+        self.assertIsNone(
+            credential_proxy.profile_api_relay_project(
+                "gcp.api.monitoring.timeseries-list", LOGGING_PATH, f"projects/{TARGET.project}",
+            )
+        )
+
+
+class _StubAuthenticator:
+    authenticates = True
+
+    def __init__(self, principal):
+        self.principal = principal
+
+    def authenticate(self, headers):
+        return self.principal
+
+
+class _RecordingRelay:
+    """Stands in for GoogleApiRelay: records each fetch and answers 200."""
+
+    def __init__(self):
+        self.fetches = []
+
+    def authorization_header(self):
+        return "Bearer broker-token"
+
+    def fetch(self, host, target, authorization, **kwargs):
+        self.fetches.append((host, target, kwargs))
+        return credential_proxy.ApiRelayResponse(status=200, content_type="application/json", body=b"{}")
+
+
+class ProfileApiRelayRouteTest(unittest.TestCase):
+    """The relay handler over a socket, for a profile caller with a real task credential.
+
+    The route table refuses the profile role on the relay. Each test but the
+    first serves the handler behind a table that the test widens, so that the
+    handler's own check is what answers.
+    """
+
+    HANDLER_ATTRIBUTES = (
+        "policy", "max_request_bytes", "authenticator", "profile_gate", "api_relay", "exclusions", "broker_role",
+        "universe_domain",
+    )
+
+    def setUp(self):
+        for attribute in self.HANDLER_ATTRIBUTES:
+            self.addCleanup(
+                self._restore, attribute, attribute in CredentialProxyHandler.__dict__,
+                CredentialProxyHandler.__dict__.get(attribute),
+            )
+        CredentialProxyHandler.policy = Policy(rules=[], blocked_message="blocked")
+        CredentialProxyHandler.max_request_bytes = 1 << 20
+        self.principal = credential_proxy.Principal(
+            workload=PROFILE_SA, uid="sa-uid", role=credential_proxy.CALLER_ROLE_PROFILE, pod=POD, pod_uid=POD_UID,
+        )
+        CredentialProxyHandler.authenticator = _StubAuthenticator(self.principal)
+        CredentialProxyHandler.profile_gate = credential_proxy.ProfileTaskGate(
+            trusted=tuple(DOC["trusted"]),
+            identities={PROFILE_SA: task_credential.ProfileIdentity("auditor", "read")},
+            max_lifetime_raw=f"{DOC['max_lifetime_seconds']}s",
+            clock=lambda: VALID["now"],
+        )
+        self.relay = _RecordingRelay()
+        CredentialProxyHandler.api_relay = self.relay
+        CredentialProxyHandler.exclusions = exclusions_for(self)
+        # Not from the environment of the machine that runs the test.
+        CredentialProxyHandler.universe_domain = credential_proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    @staticmethod
+    def _restore(attribute, was_set, original):
+        if was_set:
+            setattr(CredentialProxyHandler, attribute, original)
+        elif attribute in CredentialProxyHandler.__dict__:
+            delattr(CredentialProxyHandler, attribute)
+
+    def widen(self):
+        """Serve the relay to the profile role too, for this test only."""
+        widened = tuple(
+            (prefix, roles + (credential_proxy.CALLER_ROLE_PROFILE,))
+            if prefix == credential_proxy.API_RELAY_PREFIX
+            else (prefix, roles)
+            for prefix, roles in credential_proxy.ROUTE_ROLES
+        )
+        patcher = mock.patch.object(credential_proxy, "ROUTE_ROLES", widened)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def request(self, method, host, path, body=None, token=VALID["token"], query=""):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=30)
+        self.addCleanup(connection.close)
+        headers = {}
+        if token is not None:
+            headers[credential_proxy.TASK_CREDENTIAL_HEADER] = token
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        url = f"{credential_proxy.API_RELAY_PREFIX}{host}/{path}"
+        connection.request(method, f"{url}?{query}" if query else url, body=data, headers=headers)
+        response = connection.getresponse()
+        raw = response.read()
+        return response.status, json.loads(raw) if raw else {}
+
+    def get(self, rule_id, project=TARGET.project, **kwargs):
+        host, path = get_paths(project)[rule_id]
+        return self.request("GET", host, path, **kwargs)
+
+    def logging_read(self, project=TARGET.project, **kwargs):
+        body = {api_policy.LOGGING_RESOURCE_NAMES: [f"projects/{project}"], api_policy.LOGGING_FILTER: "severity>=ERROR"}
+        return self.request("POST", LOGGING_HOST, LOGGING_PATH, body=body, **kwargs)
+
+    def assert_refused(self, answer, rule, message=None):
+        status, body = answer
+        self.assertEqual(403, status, body)
+        self.assertEqual("SECURITY_POLICY_BLOCKED", body.get("code"), body)
+        self.assertEqual(rule, body.get("rule"), body)
+        if message is not None:
+            self.assertEqual(message, body.get("message"), body)
+        self.assertEqual([], self.relay.fetches, "a refused read reached the upstream")
+
+    def test_the_route_table_still_refuses_the_profile_role(self):
+        status, body = self.get("gcp.api.monitoring.timeseries-list")
+        self.assertEqual(403, status, body)
+        self.assertEqual("CALLER_ROLE_FORBIDDEN", body.get("code"), body)
+        self.assertEqual([], self.relay.fetches)
+
+    def test_each_get_entry_on_the_project_of_the_task_is_forwarded(self):
+        self.widen()
+        for rule_id, (host, path) in get_paths(TARGET.project).items():
+            with self.subTest(rule=rule_id):
+                self.relay.fetches.clear()
+                status, body = self.get(rule_id)
+                self.assertEqual(200, status, body)
+                self.assertEqual([(host, f"/{path}", {})], self.relay.fetches)
+
+    def test_the_logging_entry_on_the_project_of_the_task_is_forwarded(self):
+        self.widen()
+        status, body = self.logging_read()
+        self.assertEqual(200, status, body)
+        self.assertEqual(1, len(self.relay.fetches))
+        host, target, kwargs = self.relay.fetches[0]
+        self.assertEqual((LOGGING_HOST, f"/{LOGGING_PATH}"), (host, target))
+        self.assertEqual([f"projects/{TARGET.project}"], json.loads(kwargs["body"])[api_policy.LOGGING_RESOURCE_NAMES])
+
+    def test_another_project_is_refused(self):
+        self.widen()
+        for rule_id in get_paths(OTHER_PROJECT):
+            with self.subTest(rule=rule_id):
+                self.assert_refused(self.get(rule_id, project=OTHER_PROJECT), task_confinement.RULE_TASK_TARGET)
+        self.assert_refused(self.logging_read(project=OTHER_PROJECT), task_confinement.RULE_TASK_TARGET)
+
+    def test_a_project_number_is_refused(self):
+        self.widen()
+        self.assert_refused(
+            self.get("gcp.api.monitoring.timeseries-list", project=PROJECT_NUMBER), task_confinement.RULE_TASK_TARGET,
+            credential_proxy.PROFILE_API_RELAY_PROJECT_NUMBER,
+        )
+        self.assert_refused(
+            self.logging_read(project=PROJECT_NUMBER), task_confinement.RULE_TASK_TARGET,
+            credential_proxy.PROFILE_API_RELAY_PROJECT_NUMBER,
+        )
+
+    def test_a_query_key_that_can_name_another_project_is_refused(self):
+        self.widen()
+        for query in (f"name=projects/{OTHER_PROJECT}", f"pageSize=5&%24userProject={OTHER_PROJECT}"):
+            with self.subTest(query=query):
+                self.assert_refused(
+                    self.get("gcp.api.monitoring.timeseries-list", query=query), task_confinement.RULE_TASK_TARGET,
+                    credential_proxy.PROFILE_API_RELAY_QUERY_KEY,
+                )
+        # The keys of the read itself are forwarded as the caller wrote them.
+        status, body = self.get("gcp.api.monitoring.timeseries-list", query="pageSize=5")
+        self.assertEqual(200, status, body)
+        host, path = get_paths(TARGET.project)["gcp.api.monitoring.timeseries-list"]
+        self.assertEqual([(host, f"/{path}?pageSize=5", {})], self.relay.fetches)
+
+    def test_a_caller_with_no_task_credential_is_refused(self):
+        self.widen()
+        self.assert_refused(self.get("gcp.api.cloudtrace.traces-list", token=None), task_confinement.RULE_TASK_TARGET)
+        self.assert_refused(self.logging_read(token=None), task_confinement.RULE_TASK_TARGET)
+
+    def test_a_cluster_entry_is_refused(self):
+        self.widen()
+        for rule_id, path in gke_paths(TARGET.project).items():
+            with self.subTest(rule=rule_id):
+                self.assert_refused(
+                    self.request("GET", GKE_HOST, path), credential_proxy.RULE_PROFILE_API_RELAY_ENTRY,
+                )
+
+    def test_a_task_whose_target_is_excluded_is_refused(self):
+        self.widen()
+        CredentialProxyHandler.exclusions = exclusions_for(self, excluded=(TARGET,))
+        self.assert_refused(self.get("gcp.api.monitoring.timeseries-list"), scope_exclude.RULE_EXCLUDED_CLUSTER)
+        self.assert_refused(self.logging_read(), scope_exclude.RULE_EXCLUDED_CLUSTER)
+
+    def test_a_task_whose_target_is_held_is_refused(self):
+        self.widen()
+        CredentialProxyHandler.exclusions = exclusions_for(self, held=(TARGET,))
+        self.assert_refused(self.get("gcp.api.cloudtrace.traces-get"), scope_exclude.RULE_HELD_CLUSTER)
+        self.assert_refused(self.logging_read(), scope_exclude.RULE_HELD_CLUSTER)
+
+    def test_a_get_entry_is_refused_while_the_install_excludes_another_cluster(self):
+        self.widen()
+        CredentialProxyHandler.exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
+        for rule_id in get_paths(TARGET.project):
+            with self.subTest(rule=rule_id):
+                self.assert_refused(self.get(rule_id), scope_exclude.RULE_EXCLUDED_CLUSTER)
+
+    def test_the_logging_read_of_a_profile_leaves_out_the_cluster_that_the_install_excludes(self):
+        # The check passes the Logging entry while a cluster is excluded only
+        # because the handler adds this clause to the filter that it forwards.
+        self.widen()
+        CredentialProxyHandler.exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
+        clause = CredentialProxyHandler.exclusions.log_exclusion_clause()
+        self.assertIn(OTHER_CLUSTER.cluster, clause)
+        status, body = self.logging_read()
+        self.assertEqual(200, status, body)
+        self.assertEqual(1, len(self.relay.fetches))
+        forwarded = json.loads(self.relay.fetches[0][2]["body"])[api_policy.LOGGING_FILTER]
+        self.assertIn(clause, forwarded)
+        self.assertIn("severity>=ERROR", forwarded)
+
+    def test_an_exec_pod_holds_a_profile_caller_the_same_way(self):
+        # The exec tier serves the relay too (credential_proxy.exec_pod_serves).
+        self.widen()
+        CredentialProxyHandler.broker_role = credential_proxy.EXEC_ROLE
+        self.assert_refused(
+            self.get("gcp.api.monitoring.timeseries-list", project=OTHER_PROJECT), task_confinement.RULE_TASK_TARGET,
+        )
+        self.assert_refused(
+            self.request("GET", GKE_HOST, gke_paths(TARGET.project)[api_policy.GKE_CLUSTER_LIST_RULE]),
+            credential_proxy.RULE_PROFILE_API_RELAY_ENTRY,
+        )
+        self.assert_refused(self.logging_read(project=OTHER_PROJECT), task_confinement.RULE_TASK_TARGET)
+        status, body = self.get("gcp.api.monitoring.timeseries-list")
+        self.assertEqual(200, status, body)
+        self.assertEqual(1, len(self.relay.fetches))
+
+    def test_the_shell_role_is_not_held_by_the_profile_check(self):
+        self.widen()
+        CredentialProxyHandler.authenticator = _StubAuthenticator(
+            credential_proxy.Principal(
+                workload="system:serviceaccount:kubeagents-system:shell", role=credential_proxy.CALLER_ROLE_SHELL,
+            )
+        )
+        CredentialProxyHandler.exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
+        status, body = self.get("gcp.api.monitoring.timeseries-list", project=OTHER_PROJECT, token=None)
+        self.assertEqual(200, status, body)
+        self.assertEqual(1, len(self.relay.fetches))
+
+
+if __name__ == "__main__":
+    unittest.main()

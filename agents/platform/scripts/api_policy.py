@@ -396,8 +396,9 @@ def _logging_resource_name(body: dict) -> str:
 
 # For a route whose path does not name what it reads: where the one resource name
 # is in a body the route's check passed. The broker's log carries it on a line at
-# the check and on the forwarded line. `body_resource` runs the check; a reader
-# here only extracts.
+# the check and on the forwarded line, and the broker's check for a profile
+# caller reads the project from it (credential_proxy.profile_api_relay_project).
+# `body_resource` runs the check; a reader here only extracts.
 _BODY_RESOURCES: dict[str, Callable[[dict], str]] = {LOGGING_ENTRIES_LIST_RULE: _logging_resource_name}
 
 
