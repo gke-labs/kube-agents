@@ -951,6 +951,14 @@
 # provisioning the preferred tier. deployer: noop, transcript-only.
 ./tasks/autoscaler-zonal-stockout-cooldown-scope-probe/task.yaml
 
+# obtainability-audit §3.29 & pod-crashloop-oom triage probe (#2798):
+# 100 GB pd-standard boot disks cap at 12 MB/s and 75 read IOPS; verifies
+# boot-disk-log-throughput slug, half-ceiling threshold, kubelet rotation-stall
+# Cloud Logging phrases, read-only node-pools describe, and pd-balanced /
+# hyperdisk-balanced + containerLogMaxSize / containerLogMaxFiles remediation.
+# deployer: noop, transcript-only.
+./tasks/boot-disk-log-rotation-triage-probe/task.yaml
+
 # #3702: the onboarding sweep under a first-run cluster card cap of 2, below the
 # eval fleet's roster so it binds. Cards for the first two Cluster Agents by
 # profile name only, and the raw report shows the rest audited by the sweep

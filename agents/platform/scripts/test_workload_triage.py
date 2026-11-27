@@ -618,6 +618,21 @@ class EventsTest(unittest.TestCase):
         self.assertEqual(report["warning_events"], [])
         self.assertEqual(report["node_warning_events"]["count"], 1)
 
+    def test_node_disk_pressure_and_log_rotation_events_are_surfaced_in_warning_events(self):
+        disk_pressure = event("n1", "NodeHasDiskPressure", 3, namespace="default", kind="Node")
+        disk_pressure["message"] = "Node n1 status is now: NodeHasDiskPressure"
+        rotate_stall = event("n2", "KubeletWarning", 2, namespace="default", kind="Node")
+        rotate_stall["message"] = "Failed to rotate log for container api: no space left on device"
+        routine = event("n3", "KubeletStart", 5, namespace="default", kind="Node")
+        report = triage(events=[disk_pressure, rotate_stall, routine])
+        by_object = {r["object"]: r for r in report["warning_events"]}
+        self.assertEqual(set(by_object), {"Node/n1", "Node/n2"})
+        self.assertEqual(by_object["Node/n1"]["state"], "-")
+        self.assertEqual(by_object["Node/n2"]["state"], "-")
+        self.assertIn("Failed to rotate log for container", by_object["Node/n2"]["message"])
+        self.assertEqual(report["node_warning_events"]["count"], 1)
+        self.assertEqual(report["node_warning_events"]["reasons"], {"KubeletStart": 1})
+
     def test_warning_events_carry_current_object_state_and_render_state_column(self):
         evicted_old = pod("evicted-old", phase="Failed", ready=False, age=600)
         evicted_old["status"]["reason"] = "Evicted"

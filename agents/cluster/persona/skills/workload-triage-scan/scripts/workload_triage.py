@@ -115,6 +115,18 @@ BROKER_ADMISSION_WAIT_SECONDS = 60
 BROKER_KUBECTL_RUN_SECONDS = 60
 KUBECTL_CAP_MARGIN_SECONDS = 5
 KUBECTL_CAP_SECONDS = BROKER_ADMISSION_WAIT_SECONDS + BROKER_KUBECTL_RUN_SECONDS + KUBECTL_CAP_MARGIN_SECONDS
+# Node Warning events that indicate active DiskPressure or kubelet log-rotation
+# stalls are surfaced directly in WARNING EVENTS even without --include-system,
+# so triage catches boot-disk saturation before or during pod evictions while
+# routine Node/ warnings (such as KubeletStart) stay folded into the summary.
+NODE_DISK_PRESSURE_EVENT_REASONS = frozenset(
+    {"NodeHasDiskPressure", "EvictionThresholdMet", "FreeDiskSpaceFailed", "ImageGCFailed"}
+)
+NODE_LOG_ROTATION_MESSAGE_MARKERS = (
+    "failed to rotate log for container",
+    "no space left on device",
+    "diskpressure",
+)
 MAX_KUBECONFIG_BYTES = 1 << 20
 DEFAULT_KUBECONFIG_RELPATH = (".kube", "config")
 UNKNOWN_CONTEXT = "unknown"
@@ -1006,6 +1018,13 @@ def group_events(events: list[dict], now: datetime, window: timedelta) -> list[d
     return rows
 
 
+def _is_node_disk_pressure_event(row: dict) -> bool:
+    if row.get("reason") in NODE_DISK_PRESSURE_EVENT_REASONS:
+        return True
+    message_lower = str(row.get("message") or "").lower()
+    return any(marker in message_lower for marker in NODE_LOG_ROTATION_MESSAGE_MARKERS)
+
+
 def triage(
     run,
     now: datetime,
@@ -1176,9 +1195,13 @@ def triage(
     node_events = {"count": 0, "nodes": set(), "reasons": {}}
     for row in event_rows:
         if row["object"].startswith("Node/") and not include_system:
-            node_events["count"] += row["count"]
-            node_events["nodes"].add(row["object"])
-            node_events["reasons"][row["reason"]] = node_events["reasons"].get(row["reason"], 0) + row["count"]
+            if _is_node_disk_pressure_event(row):
+                row["state"] = EVENT_STATE_OTHER
+                warnings.append(row)
+            else:
+                node_events["count"] += row["count"]
+                node_events["nodes"].add(row["object"])
+                node_events["reasons"][row["reason"]] = node_events["reasons"].get(row["reason"], 0) + row["count"]
         elif shown(row["namespace"]):
             kind, _, name = row["object"].partition("/")
             if kind == "Pod":
