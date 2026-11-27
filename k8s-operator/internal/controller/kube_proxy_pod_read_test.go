@@ -46,10 +46,12 @@ func TestKubeProxyPodReadRoleIsGetOnPodsAlone(t *testing.T) {
 	}
 }
 
-// The Role covers every namespace whose pods call kube-proxy: the
-// NetworkPolicy admits callers by pod selector alone (so only from the agent's
-// namespace), and every caller ServiceAccount the Deployment admits lives
-// there. A caller added in another namespace needs a Role there too.
+// Without AgentProfiles the Role covers every namespace whose pods call
+// kube-proxy: the NetworkPolicy admits callers by pod selector alone (so only
+// from the agent's namespace), and every caller ServiceAccount the Deployment
+// admits lives there. A caller added in another namespace needs a Role there
+// too, as the profile namespace's workers have
+// (buildKubeProxyProfilePodReadRole).
 func TestKubeProxyCallersAreAllInTheAgentNamespace(t *testing.T) {
 	t.Setenv(a2aSessionClusterViewEnvVar, "true")
 	agent := a2aTestAgent()
@@ -84,7 +86,7 @@ func TestKubeProxyPodReadRBACRendersAndSurvivesTheSweep(t *testing.T) {
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent).
 		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
 	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-	if err := r.reconcileKubeProxy(ctx, agent, "", true); err != nil {
+	if err := r.reconcileKubeProxy(ctx, agent, "", true, credentialProxyProfileConfig{}); err != nil {
 		t.Fatal(err)
 	}
 	key := types.NamespacedName{Namespace: agent.Namespace, Name: kubeProxyPodReadName(agent)}

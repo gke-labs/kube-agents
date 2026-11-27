@@ -83,7 +83,8 @@ type credentialProxyProfileIdentity struct {
 }
 
 // credentialProxyProfileConfig is what the broker's profile role is rendered
-// from. The zero value renders nothing.
+// from, and kube-proxy's task credential gate (kube_proxy_profiles.go): one
+// reading a pass feeds both. The zero value renders nothing.
 type credentialProxyProfileConfig struct {
 	// TaskSigningPublic is the task-signing public key (C...).
 	TaskSigningPublic string
