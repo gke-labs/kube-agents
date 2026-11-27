@@ -1388,7 +1388,10 @@ platformAgent:
         # created with `--sandbox type=gvisor`; the gke-cluster module's
         # enable_gvisor_node_pool creates one. Without it the operator refuses
         # to reconcile the workloads and reports Degraded with
-        # RuntimeClassNotFound on the PlatformAgent.
+        # RuntimeClassNotFound on the PlatformAgent. When
+        # admissionPolicy.enabled is true, kube-agents-a2a-gateway-pod admits
+        # only unset or "gvisor" for A2A session pods; a custom RuntimeClass
+        # requires customizing or disabling that policy.
         #
         # The Terraform composition passes this explicitly (derived from
         # agent_runtime_class, enable_gvisor_node_pool, and cluster_mode;

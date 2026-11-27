@@ -6,17 +6,18 @@ locals {
   bus_single_server = var.create_cluster && var.cluster_mode == "standard" && can(regex("^[a-z]+-[a-z]+[0-9]+-[a-z]$", var.location))
 
   # RuntimeClass for model-executing workloads (<agent>-shell, AgentProfile
-  # workers, and A2A session pods). Defaults to "gvisor" on Autopilot (which
-  # ships the gvisor RuntimeClass natively) and whenever a Standard gVisor node
-  # pool is enabled, aligning bare `terraform apply` with install.defaults.env
-  # and charts/kube-agents/values.yaml. Standard without a gVisor pool defaults
-  # to "" so the operator does not fail with RuntimeClassNotFound, and an
-  # explicit agent_runtime_class = "" opts out on Autopilot.
+  # workers, and A2A session pods). Defaults to "gvisor" when creating an
+  # Autopilot cluster (which ships the gvisor RuntimeClass natively) and
+  # whenever a Standard gVisor node pool is enabled, aligning bare
+  # `terraform apply` with install.defaults.env and charts/kube-agents/values.yaml.
+  # Standard without a gVisor pool, and adopted clusters (create_cluster = false,
+  # where var.cluster_mode is not authoritative), default to "" unless
+  # agent_runtime_class is set explicitly (install.sh always writes it explicitly).
   sandbox_runtime_class = (
     var.agent_runtime_class != null && var.agent_runtime_class != "" ? var.agent_runtime_class :
     var.enable_gvisor_node_pool ? "gvisor" :
     var.agent_runtime_class != null ? "" :
-    var.cluster_mode == "autopilot" ? "gvisor" : ""
+    var.create_cluster && var.cluster_mode == "autopilot" ? "gvisor" : ""
   )
 
   # iam, monitoring, and logging are here because Terraform must enable every

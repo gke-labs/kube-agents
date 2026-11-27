@@ -266,8 +266,50 @@ class AgentProfileAndA2ASessionCheckTest(unittest.TestCase):
                 "template": {
                     "spec": {
                         "containers": [
+                            {"name": "injected-sidecar", "env": []},
                             {
-                                "name": "a2a-gateway",
+                                "name": MOD.A2A_GATEWAY_CONTAINER,
+                                "env": [
+                                    {"name": MOD.A2A_SESSION_RUNTIME_CLASS_ENV, "value": "gvisor"},
+                                    {"name": MOD.A2A_WARM_SESSIONS_ENV, "value": "1"},
+                                ],
+                            },
+                        ]
+                    }
+                }
+            },
+        }
+        terminating_pod = _pod("warm-terminating", "worker", runtime_class="gvisor", with_gke_scheduling=True)
+        terminating_pod["metadata"]["deletionTimestamp"] = "2026-11-27T19:00:00Z"
+
+        def fake_kubectl(args: List[str], **_kwargs):
+            if args[:2] == ["get", "runtimeclass"]:
+                return _completed(json.dumps(_gke_gvisor_runtime_class()))
+            if args[:2] == ["get", MOD.PLATFORM_AGENT_RESOURCE]:
+                return _completed(json.dumps({"items": [{"metadata": {"name": _TEST_AGENT_NAME}}]}))
+            if args[:2] == ["get", "deployment"]:
+                return _completed(json.dumps(gw_dep))
+            if args[:2] == ["get", "pods"]:
+                # Only a terminating pod exists -> must be ignored and fail loudly.
+                return _completed(json.dumps({"items": [terminating_pod]}))
+            raise AssertionError(f"unexpected kubectl args: {args}")
+
+        with mock.patch.dict(os.environ, {MOD.WAIT_SECONDS_ENV: "0"}), mock.patch.object(
+            MOD, "run_kubectl", side_effect=fake_kubectl
+        ):
+            with self.assertRaises(AssertionError) as ctx:
+                MOD.test_a2a_gateway_env_and_live_session_pods_use_gvisor(_TEST_NAMESPACE)
+            self.assertIn("A2A_WARM_SESSIONS=1", str(ctx.exception))
+
+    def test_a2a_session_warm_pool_polls_until_ready(self) -> None:
+        gw_dep = {
+            "metadata": {"name": f"{_TEST_AGENT_NAME}-a2a-gateway"},
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": MOD.A2A_GATEWAY_CONTAINER,
                                 "env": [
                                     {"name": MOD.A2A_SESSION_RUNTIME_CLASS_ENV, "value": "gvisor"},
                                     {"name": MOD.A2A_WARM_SESSIONS_ENV, "value": "1"},
@@ -278,8 +320,11 @@ class AgentProfileAndA2ASessionCheckTest(unittest.TestCase):
                 }
             },
         }
+        warm_pod = _pod("warm-ready-1", "worker", runtime_class="gvisor", with_gke_scheduling=True)
+        pod_calls = 0
 
         def fake_kubectl(args: List[str], **_kwargs):
+            nonlocal pod_calls
             if args[:2] == ["get", "runtimeclass"]:
                 return _completed(json.dumps(_gke_gvisor_runtime_class()))
             if args[:2] == ["get", MOD.PLATFORM_AGENT_RESOURCE]:
@@ -287,13 +332,17 @@ class AgentProfileAndA2ASessionCheckTest(unittest.TestCase):
             if args[:2] == ["get", "deployment"]:
                 return _completed(json.dumps(gw_dep))
             if args[:2] == ["get", "pods"]:
-                return _completed(json.dumps({"items": []}))
+                pod_calls += 1
+                return _completed(json.dumps({"items": [] if pod_calls == 1 else [warm_pod]}))
+            if args[0] == "exec":
+                return _completed(f"{_GVISOR_NEW_PROC_VERSION}\n{MOD.KERNEL_PROBE_SEPARATOR}\n")
             raise AssertionError(f"unexpected kubectl args: {args}")
 
-        with mock.patch.object(MOD, "run_kubectl", side_effect=fake_kubectl):
-            with self.assertRaises(AssertionError) as ctx:
-                MOD.test_a2a_gateway_env_and_live_session_pods_use_gvisor(_TEST_NAMESPACE)
-            self.assertIn("A2A_WARM_SESSIONS=1", str(ctx.exception))
+        with mock.patch.dict(os.environ, {MOD.WAIT_SECONDS_ENV: "10"}), mock.patch.object(
+            MOD.time, "sleep"
+        ), mock.patch.object(MOD, "run_kubectl", side_effect=fake_kubectl):
+            MOD.test_a2a_gateway_env_and_live_session_pods_use_gvisor(_TEST_NAMESPACE)
+        self.assertEqual(pod_calls, 2)
 
 
 class AdmissionDryRunProbeTest(unittest.TestCase):
@@ -312,7 +361,7 @@ class AdmissionDryRunProbeTest(unittest.TestCase):
                     "spec": {
                         "containers": [
                             {
-                                "name": "a2a-gateway",
+                                "name": MOD.A2A_GATEWAY_CONTAINER,
                                 "env": [{"name": MOD.A2A_WORKER_IMAGE_ENV, "value": _TEST_WORKER_IMAGE}],
                             }
                         ]
@@ -354,7 +403,10 @@ class AdmissionDryRunProbeTest(unittest.TestCase):
                     ]
                     return _completed(json.dumps(mutated))
                 return _completed(
-                    stderr="Error from server (Forbidden): ValidatingAdmissionPolicy denied the request",
+                    stderr=(
+                        "Error from server (Forbidden): ValidatingAdmissionPolicy "
+                        f"'{MOD.GATEWAY_POD_POLICY_NAME}' denied the request"
+                    ),
                     returncode=1,
                 )
             raise AssertionError(f"unexpected kubectl args: {args}")
@@ -362,8 +414,12 @@ class AdmissionDryRunProbeTest(unittest.TestCase):
         with mock.patch.object(MOD, "run_kubectl", side_effect=fake_kubectl):
             MOD.test_a2a_gateway_pod_admission_policy_admits_gvisor_and_blocks_escapes(_TEST_NAMESPACE)
 
-    def test_empty_expected_runtime_class_env_skips(self) -> None:
+    def test_empty_expected_runtime_class_or_falsy_enable_gvisor_skips(self) -> None:
         with mock.patch.dict(os.environ, {MOD.EXPECTED_SANDBOX_RUNTIME_CLASS_ENV: ""}):
+            with self.assertRaises(_Skipped):
+                MOD.test_gvisor_runtime_class_exists_and_cr_targets_model_workloads(_TEST_NAMESPACE)
+        with mock.patch.dict(os.environ, {MOD.ENABLE_GVISOR_ENV: "false"}):
+            os.environ.pop(MOD.EXPECTED_SANDBOX_RUNTIME_CLASS_ENV, None)
             with self.assertRaises(_Skipped):
                 MOD.test_gvisor_runtime_class_exists_and_cr_targets_model_workloads(_TEST_NAMESPACE)
 

@@ -105,10 +105,10 @@ in, where the operator sets it.
    or `--enable-slack` (tokens in `SLACK_BOT_TOKEN` and `SLACK_APP_TOKEN`).
    `--enable-web-console` adds a browser chat page for chat-less installs, reached by port-forward
    ([Web console](../../../docs/site/src/content/docs/deploy/web-console.mdx)).
-   `--enable-hermes-dashboard=true` adds the Hermes Web UI, which a port-forward cannot reach under
-   gVisor; the
+   `--enable-hermes-dashboard=true` adds the Hermes Web UI (reached via `kubectl port-forward` by
+   default, or via the exec relay if `<agent>-gateway` itself is opted into gVisor; the
    [PlatformAgent reference](../../../docs/site/src/content/docs/operator/platformagent-crd.md)
-   gives its access path.
+   gives its access path).
 5. **Where the GitOps repository lives**, only if the operator wants GitOps pull requests. Ask
    which forge holds it. On GitHub, pass `--gitops-org`, `--gitops-repo` and `--github-app-id`; see
    [GitOps Repository & GitHub Token Minter Configuration](#gitops-repository--github-token-minter-configuration).
@@ -319,7 +319,8 @@ consent and you must obtain it before passing one. Present each pending change w
   (`--enable-network-policy` and remove `ACCEPT_NO_NETWORK_POLICY=true` from `install.env`), disable
   the web console (`--enable-web-console=false` / `WEB_CONSOLE_ENABLED=false`), or stop.
 - **gVisor node pool** — on an existing Standard cluster `--enable-gvisor=true` (the default) adds a
-  billable `gvisor-pool` node pool. Say so; `--enable-gvisor=false` runs the agent unsandboxed instead.
+  billable `gvisor-pool` node pool for the model-executing pods (`<agent>-shell`, `AgentProfile`
+  workers, and A2A session pods). Say so; `--enable-gvisor=false` runs them unsandboxed instead.
 
 A refusal is not a failure to route around: a `REFUSED_*` status with an unchanged cluster is the
 installer doing its job. Report it, relay the options above, and pass a flag only when the operator
@@ -405,11 +406,11 @@ kubectl exec -it deployment/platform-agent-gateway -n kubeagents-system -c platf
   on a cluster publishing no externally reachable DNS endpoint, and the installer omits it there.
 - `-p platform` reaches the Platform Agent. A bare `hermes` reaches the Planning Agent front door,
   which is where a chat message would have landed.
-- `kubectl port-forward` to the agent pod is not an alternative: the agent is sandboxed under gVisor
-  by default and the forward cannot see into the sandbox. `kubectl exec` enters it. (When
-  `--enable-web-console` is enabled, the separate web console pod does not run under gVisor and is
-  reached via the `kubectl port-forward svc/kube-agents-web-console -n kubeagents-system 8080:8080`
-  command the installer prints.)
+- If `<agent>-gateway` itself is opted into gVisor via `availability.runtimeClassName`, `kubectl
+  port-forward` cannot see loopback listeners inside the sandbox; use `kubectl exec` instead. (When
+  `--enable-web-console` is enabled, the separate web console pod stays on the standard runtime and
+  is reached via the `kubectl port-forward svc/kube-agents-web-console -n kubeagents-system
+  8080:8080` command the installer prints.)
 - Say what the operator does not get until they enable a platform: scheduled reports and
   alert-driven triage reach chat only; meanwhile the audit reports stay in the report store on the
   data volume and the triage runs on the board (the `NoChatPlatform` condition says so), and the first-run inventory report waits a

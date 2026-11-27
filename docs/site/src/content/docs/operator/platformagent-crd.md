@@ -223,11 +223,11 @@ Set `googleapis.com` or omit the field.
 
 `dashboardEnabled` publishes port `9119` on the agent Service, but nothing answers there: `hermes
 dashboard` binds `127.0.0.1`, so a request arriving over the pod network gets connection refused.
-Reaching it means getting inside the pod's network namespace — `kubectl port-forward svc/<agent>
-9119:9119` on an ordinary node pool, and
+Reaching it means getting inside the pod's network namespace. On the default standard runtime,
+`kubectl port-forward svc/<agent> 9119:9119` works directly. If you opt `<agent>-gateway` into
+GKE Sandbox (gVisor) via `availability.runtimeClassName`, use
 [`scripts/hermes-dashboard-tunnel.py`](https://github.com/gke-labs/kube-agents/blob/main/scripts/hermes-dashboard-tunnel.py)
-on a GKE Sandbox (gVisor) one, where port-forward is set up in the host-side netns and cannot see
-the sandbox's listener.
+instead, because port-forward binds in the host-side netns and cannot see the sandbox's listener.
 
 That script is canonical on the dashboard's access path and on why the loopback bind is deliberate.
 The exec relay it uses to get inside the sandbox lives in
@@ -1028,7 +1028,7 @@ leave the Platform Agent unable to do the work the flag exists to let it do.
 - `image` — overrides the sandbox image. Empty takes the operator's default. A pinned image must be at least as new as the operator. The operator runs the image's entrypoint in an init container that stages the image-shipped trees, and an older image does not have that mode, so the sandbox Pod never starts. A pin also survives every upgrade, and a sandbox older than the agent fails its `kubectl` calls at the credential proxy, so the operator reports the [`ShellSandboxPinned`](#status) condition while the pin differs from its own image.
 - `runtimeClassName` — runs the model-executing Pods — the shell sandbox (`<name>-shell-0`), `AgentProfile` workers, and A2A session Pods (passed to `<name>-a2a-gateway` as `A2A_SESSION_RUNTIME_CLASS`) — under a sandboxed container runtime, `gvisor` being the one GKE offers. The Helm chart and Autopilot Terraform composition default this to `gvisor`; unset on the raw CRD uses the node default. Separate from [`spec.deployment.availability.runtimeClassName`](#specdeployment), which governs the gateway Pod: that Pod holds SQLite databases whose WAL mode gVisor corrupts on the gofer-backed mount, while the model-executing Pods hold none — so an install sandboxes the untrusted Pods without sandboxing the gateway Pod.
 
-  On GKE Standard the cluster needs a node pool created with `--sandbox type=gvisor`; Autopilot ships the RuntimeClass natively. A RuntimeClass the cluster does not have leaves the CR `Degraded` naming it, rather than a Pod sitting `Pending`.
+  On GKE Standard the cluster needs a node pool created with `--sandbox type=gvisor`; Autopilot ships the RuntimeClass natively. A RuntimeClass the cluster does not have leaves the CR `Degraded` naming it, rather than a Pod sitting `Pending`. When the `kube-agents-a2a-gateway-pod` admission policy is installed, A2A session Pods only admit unset or `gvisor`; custom RuntimeClasses require customizing or disabling that policy.
 
 - `resources` — requests and limits for the shell container. Merged per key over the operator's defaults, or over the [`sizingProfile`](#specdeployment) row when one is set, like `credentialProxy.resources` under [`spec.deployment`](#specdeployment): a CR that sets only the memory pair keeps the default 200m CPU request and 2 CPU limit. The defaults are a 512Mi memory request and a 2Gi memory limit. Only `cpu`, `memory` and `ephemeral-storage` are accepted.
 

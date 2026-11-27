@@ -1214,7 +1214,10 @@ kubectl apply -f config/admission/agentschedule-builtin-policy.yaml
 ```
 
 [Method 1](#method-1-the-install-engine--terraform--helm) gets these from the chart and needs no
-such step. Skipping it here leaves agent RBAC without its admission backstop, and leaves the
+such step. On a manual Method 2 upgrade (or a shared cluster with multiple installs), re-apply
+`config/admission/a2a-gateway-pod-policy.yaml` **before** rolling the operator or setting
+`shellSandbox.runtimeClassName: gvisor` so the cluster-singleton policy admits gVisor A2A session
+pods. Skipping it here leaves agent RBAC without its admission backstop, and leaves the
 pods the A2A gateway creates free to run as any ServiceAccount in the
 namespace. The operator on this path does not get the chart's `A2A_GATEWAY_POD_POLICY` signal, so
 an operator feature that needs the second policy stays off. Likewise `A2A_DISPATCHER_JOB_POLICY`:

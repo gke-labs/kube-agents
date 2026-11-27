@@ -102,7 +102,6 @@ suites:
       STOCKOUT_SCENARIOS: "04-missing-zone-fallback"
     tests:
       - "tests/e2e/test_agent_api_health.py"
-      - "tests/e2e/test_gvisor_sandboxing.py"
       - "tests/e2e/test_agent_fleet_audit.py"
       - "tests/e2e/test_stockout_investigation.py"
 

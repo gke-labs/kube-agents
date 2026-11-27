@@ -133,6 +133,10 @@ const (
 // route posts to; the operator renders it from slack.homeChannel.
 const envSlackHomeChannel = "A2A_SLACK_HOME_CHANNEL"
 
+// envSessionRuntimeClass names the RuntimeClass every spawned session pod runs
+// under (Config.SessionRuntimeClass).
+const envSessionRuntimeClass = "A2A_SESSION_RUNTIME_CLASS"
+
 // EnvSlackTestUsers carries Config.SlackTestUsers, comma-separated; the
 // operator renders it from its own environment of the same name, never from
 // the CR, so only an install whose operator was deployed with it (CI, eval)
@@ -1750,10 +1754,6 @@ func (c *Config) sessionResources() corev1.ResourceRequirements {
 
 // envSessionHarness names the session worker's harness (Config.SessionHarness).
 const envSessionHarness = "A2A_SESSION_HARNESS"
-
-// envSessionRuntimeClass names the RuntimeClass every spawned session pod runs
-// under (Config.SessionRuntimeClass).
-const envSessionRuntimeClass = "A2A_SESSION_RUNTIME_CLASS"
 
 // sessionHarnesses are the harnesses the gateway spawns session pods for.
 // Antigravity joins when its worker isolation lands.

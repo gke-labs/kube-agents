@@ -109,7 +109,7 @@ variable "gvisor_disk_type" {
 }
 
 variable "agent_runtime_class" {
-  description = "RuntimeClass for model-executing workloads (the shell sandbox <agent>-shell, AgentProfile workers, and A2A session pods), overriding what enable_gvisor_node_pool and cluster_mode imply. Null (the default) resolves to \"gvisor\" on Autopilot (which ships the gvisor RuntimeClass natively with no node pool to manage) and whenever enable_gvisor_node_pool = true on Standard, and to \"\" on Standard without a gVisor pool. Set \"\" explicitly to opt out and run on the node's standard runtime (requires enable_gvisor_node_pool = false)."
+  description = "RuntimeClass for model-executing workloads (the shell sandbox <agent>-shell, AgentProfile workers, and A2A session pods), overriding what enable_gvisor_node_pool and cluster_mode imply. Null (the default) resolves to \"gvisor\" when creating an Autopilot cluster (create_cluster = true, cluster_mode = \"autopilot\") and whenever enable_gvisor_node_pool = true on Standard, and to \"\" on Standard without a gVisor pool or adopted clusters (create_cluster = false, where cluster_mode is not authoritative — set \"gvisor\" explicitly when adopting an Autopilot cluster by hand). Set \"\" explicitly to opt out (requires enable_gvisor_node_pool = false). When the kube-agents-a2a-gateway-pod ValidatingAdmissionPolicy is enabled, A2A session pods only admit unset or \"gvisor\"; custom runtime classes require disabling or customizing that policy."
   type        = string
   default     = null
 }

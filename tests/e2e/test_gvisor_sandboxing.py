@@ -44,14 +44,20 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
 
 # Expected RuntimeClass for model-executing workloads; defaults to "gvisor".
 EXPECTED_SANDBOX_RUNTIME_CLASS_ENV = "EXPECTED_SANDBOX_RUNTIME_CLASS"
+ENABLE_GVISOR_ENV = "ENABLE_GVISOR"
+FALSY_ENV_VALUES = frozenset({"false", "0", "no", "off"})
 DEFAULT_SANDBOX_RUNTIME_CLASS = "gvisor"
 KUBE_CONTEXT_ENV = "KUBE_CONTEXT"
+WAIT_SECONDS_ENV = "GVISOR_E2E_WAIT_SECONDS"
+DEFAULT_POD_WAIT_SECONDS = 180
+POD_POLL_INTERVAL_SECONDS = 5
 
 # GKE RuntimeClass scheduling label/taint key for gVisor node pools / Autopilot.
 GVISOR_SCHEDULING_KEY = "sandbox.gke.io/runtime"
@@ -74,6 +80,7 @@ OPERATOR_LABEL_SELECTOR = "app.kubernetes.io/name=kube-agents-operator"
 GATEWAY_CONTAINER = "platform-agent"
 SHELL_CONTAINER = "shell"
 WORKER_CONTAINER = "worker"
+A2A_GATEWAY_CONTAINER = "gateway"
 
 A2A_GATEWAY_SUFFIX = "-a2a-gateway"
 A2A_SESSION_SA_SUFFIX = "-a2a-session"
@@ -88,8 +95,10 @@ PROBE_WORKER_UID = 1000
 PROBE_CPU_REQUEST = "500m"
 PROBE_MEMORY_REQUEST = "512Mi"
 PROBE_SCRATCH_SIZE_LIMIT = "1Gi"
-EXTRA_NODEPOOL_SELECTOR_KEY = "cloud.google.com/gke-nodepool"
-EXTRA_NODEPOOL_SELECTOR_VALUE = "system"
+# An Autopilot-permitted standard Kubernetes label key so GKE's own Autopilot
+# webhook does not preempt kube-agents-a2a-gateway-pod on the negative probe.
+EXTRA_SELECTOR_KEY = "topology.kubernetes.io/zone"
+EXTRA_SELECTOR_VALUE = "us-central1-a"
 
 # gVisor sentry kernel signatures (third_party/gvisor/pkg/sentry/kernel/version/version.go
 # and pkg/sentry/kernel/syslog.go).
@@ -109,11 +118,27 @@ REASON_RUNTIME_CLASS_NOT_FOUND = "RuntimeClassNotFound"
 
 
 def expected_runtime_class() -> str:
-    """Returns the RuntimeClass asserted for model-executing workloads."""
+    """Returns the RuntimeClass asserted for model-executing workloads.
+
+    Honors EXPECTED_SANDBOX_RUNTIME_CLASS when explicitly set (empty string
+    opts out). Otherwise treats an explicit falsy ENABLE_GVISOR (e.g. from CI
+    environments provisioned with --enable-gvisor=false) as empty, and defaults
+    to "gvisor".
+    """
     raw = os.environ.get(EXPECTED_SANDBOX_RUNTIME_CLASS_ENV)
-    if raw is None:
-        return DEFAULT_SANDBOX_RUNTIME_CLASS
-    return raw.strip()
+    if raw is not None:
+        return raw.strip()
+    enable_gvisor = os.environ.get(ENABLE_GVISOR_ENV, "").strip().lower()
+    if enable_gvisor in FALSY_ENV_VALUES:
+        return ""
+    return DEFAULT_SANDBOX_RUNTIME_CLASS
+
+
+def _pod_wait_seconds() -> int:
+    raw = os.environ.get(WAIT_SECONDS_ENV, "").strip()
+    if not raw:
+        return DEFAULT_POD_WAIT_SECONDS
+    return max(0, int(raw))
 
 
 def _kubectl_cmd(args: List[str], namespace: Optional[str] = None) -> List[str]:
@@ -253,6 +278,19 @@ def _find_platform_agent(namespace: str) -> Dict[str, Any]:
     return items[0]
 
 
+def find_container_by_name(containers: List[Dict[str, Any]], name: str) -> Optional[Dict[str, Any]]:
+    """Returns the named container spec from a pod template container list."""
+    for container in containers:
+        if container.get("name") == name:
+            return container
+    return None
+
+
+def _is_crd_missing_error(stderr: str) -> bool:
+    lowered = stderr.lower()
+    return "doesn't have a resource type" in lowered or "not found" in lowered
+
+
 def _find_running_pods(
     namespace: str,
     *,
@@ -263,10 +301,13 @@ def _find_running_pods(
     if label_selector:
         args.extend(["-l", label_selector])
     items = get_json(args, namespace=namespace).get("items") or []
+    active = [
+        pod for pod in items if not (pod.get("metadata") or {}).get("deletionTimestamp")
+    ]
     if not container_name:
-        return items
+        return active
     matched: List[Dict[str, Any]] = []
-    for pod in items:
+    for pod in active:
         spec = pod.get("spec") or {}
         names = [
             c.get("name")
@@ -275,6 +316,26 @@ def _find_running_pods(
         if container_name in names:
             matched.append(pod)
     return matched
+
+
+def _wait_for_running_pods(
+    namespace: str,
+    *,
+    label_selector: Optional[str] = None,
+    container_name: Optional[str] = None,
+    timeout_seconds: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Polls until at least one non-terminating Running pod matches or timeout elapses."""
+    budget = _pod_wait_seconds() if timeout_seconds is None else timeout_seconds
+    deadline = time.monotonic() + budget
+    while True:
+        pods = _find_running_pods(
+            namespace, label_selector=label_selector, container_name=container_name
+        )
+        if pods or time.monotonic() >= deadline:
+            return pods
+        remaining = deadline - time.monotonic()
+        time.sleep(min(POD_POLL_INTERVAL_SECONDS, max(0.0, remaining)))
 
 
 def build_session_admission_probe_pod(
@@ -398,7 +459,7 @@ def test_shell_sandbox_pod_runs_inside_gvisor_kernel(agent_namespace: str) -> No
     rc_obj = get_json(["get", "runtimeclass", want_rc])
     check_gke_scheduling = runtime_class_declares_gke_scheduling(rc_obj, want_rc)
 
-    pods = _find_running_pods(
+    pods = _wait_for_running_pods(
         agent_namespace,
         label_selector=SHELL_SANDBOX_COMPONENT_LABEL,
         container_name=SHELL_CONTAINER,
@@ -482,6 +543,11 @@ def test_agent_profile_workloads_and_job_templates_use_gvisor(agent_namespace: s
     djt_res = run_kubectl(
         ["get", DISPATCH_JOB_TEMPLATE_RESOURCE, "-o", "json"], namespace=profile_ns
     )
+    if djt_res.returncode != 0 and not _is_crd_missing_error(djt_res.stderr):
+        pytest.fail(
+            f"kubectl get {DISPATCH_JOB_TEMPLATE_RESOURCE} in {profile_ns} failed "
+            f"(exit {djt_res.returncode}): {djt_res.stderr.strip()}"
+        )
     if djt_res.returncode == 0:
         for item in json.loads(djt_res.stdout or "{}").get("items") or []:
             name = item.get("metadata", {}).get("name", "")
@@ -553,26 +619,36 @@ def test_a2a_gateway_env_and_live_session_pods_use_gvisor(agent_namespace: str) 
         )
     dep = json.loads(dep_res.stdout)
     containers = dep.get("spec", {}).get("template", {}).get("spec", {}).get("containers") or []
-    assert containers, f"Deployment {gw_dep_name} has no containers"
-    env_map = extract_env_map(containers[0])
+    gw_container = find_container_by_name(containers, A2A_GATEWAY_CONTAINER)
+    assert gw_container is not None, (
+        f"Deployment {gw_dep_name} has no {A2A_GATEWAY_CONTAINER!r} container "
+        f"(found {[c.get('name') for c in containers]})"
+    )
+    env_map = extract_env_map(gw_container)
     got_env = env_map.get(A2A_SESSION_RUNTIME_CLASS_ENV)
     assert got_env == want_rc, (
         f"Deployment {agent_namespace}/{gw_dep_name} has "
         f"{A2A_SESSION_RUNTIME_CLASS_ENV}={got_env!r}, want {want_rc!r}"
     )
 
-    session_pods = _find_running_pods(
-        agent_namespace,
-        label_selector=A2A_SESSION_SELECTOR,
-        container_name=WORKER_CONTAINER,
-    )
     warm_sessions_raw = env_map.get(A2A_WARM_SESSIONS_ENV, "0").strip()
     warm_sessions = int(warm_sessions_raw) if warm_sessions_raw.isdigit() else 0
     if warm_sessions > 0:
+        session_pods = _wait_for_running_pods(
+            agent_namespace,
+            label_selector=A2A_SESSION_SELECTOR,
+            container_name=WORKER_CONTAINER,
+        )
         assert session_pods, (
             f"{gw_dep_name} sets {A2A_WARM_SESSIONS_ENV}={warm_sessions}, "
             f"so at least one running A2A session pod ({A2A_SESSION_SELECTOR}) must exist "
-            f"in {agent_namespace}; none found."
+            f"in {agent_namespace}; none became Running within {_pod_wait_seconds()}s."
+        )
+    else:
+        session_pods = _find_running_pods(
+            agent_namespace,
+            label_selector=A2A_SESSION_SELECTOR,
+            container_name=WORKER_CONTAINER,
         )
 
     for pod in session_pods:
@@ -667,8 +743,9 @@ def test_a2a_gateway_pod_admission_policy_admits_gvisor_and_blocks_escapes(
             .get("containers")
             or []
         )
-        if containers:
-            worker_image = extract_env_map(containers[0]).get(A2A_WORKER_IMAGE_ENV) or worker_image
+        gw_container = find_container_by_name(containers, A2A_GATEWAY_CONTAINER)
+        if gw_container is not None:
+            worker_image = extract_env_map(gw_container).get(A2A_WORKER_IMAGE_ENV) or worker_image
 
     # Positive probe: compliant gVisor session pod is admitted after RuntimeClass mutation.
     good_pod = build_session_admission_probe_pod(
@@ -689,7 +766,7 @@ def test_a2a_gateway_pod_admission_policy_admits_gvisor_and_blocks_escapes(
         ok, detail = pod_has_gke_gvisor_scheduling(admitted_pod, want_rc)
         assert ok, f"Dry-run admitted gVisor pod missing GKE scheduling injection: {detail}"
 
-    # Negative probes: scheduling escapes must be denied fail-closed.
+    # Negative probes: scheduling escapes must be denied fail-closed by our VAP.
     escape_cases = [
         (
             "gvisor nodeSelector without runtimeClassName",
@@ -707,7 +784,7 @@ def test_a2a_gateway_pod_admission_policy_admits_gvisor_and_blocks_escapes(
                 agent_name,
                 worker_image,
                 runtime_class=want_rc,
-                node_selector={EXTRA_NODEPOOL_SELECTOR_KEY: EXTRA_NODEPOOL_SELECTOR_VALUE},
+                node_selector={EXTRA_SELECTOR_KEY: EXTRA_SELECTOR_VALUE},
             ),
         ),
         (
@@ -736,7 +813,8 @@ def test_a2a_gateway_pod_admission_policy_admits_gvisor_and_blocks_escapes(
         assert deny_res.returncode != 0, (
             f"Escape case {case_name!r} was unexpectedly ADMITTED by live {GATEWAY_POD_POLICY_NAME}"
         )
-        assert "Forbidden" in deny_res.stderr or "denied the request" in deny_res.stderr, (
-            f"Escape case {case_name!r} failed for an unexpected reason (not Forbidden): "
+        assert GATEWAY_POD_POLICY_NAME in deny_res.stderr, (
+            f"Escape case {case_name!r} was not denied by {GATEWAY_POD_POLICY_NAME} "
+            f"(an unrelated RBAC or platform webhook may have masked the policy): "
             f"{deny_res.stderr.strip()}"
         )

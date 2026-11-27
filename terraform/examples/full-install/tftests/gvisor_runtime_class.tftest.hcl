@@ -120,6 +120,33 @@ run "standard_with_gvisor_pool_and_legacy_empty_runtime_class_still_enables_gvis
   }
 }
 
+run "adopted_cluster_defaults_to_empty_so_existing_standard_clusters_do_not_break" {
+  command = apply
+  variables {
+    create_cluster = false
+  }
+  assert {
+    condition     = yamldecode(nonsensitive(helm_release.kube_agents[0].values[0])).platformAgent.harness.experimental.shellSandbox.runtimeClassName == ""
+    error_message = "shellSandbox runtimeClassName: ${jsonencode(yamldecode(nonsensitive(helm_release.kube_agents[0].values[0])).platformAgent.harness.experimental)}"
+  }
+  assert {
+    condition     = yamldecode(nonsensitive(helm_release.kube_agents[0].values[0])).platformAgent.deployment.availability.runtimeClassName == ""
+    error_message = "availability runtimeClassName: ${jsonencode(yamldecode(nonsensitive(helm_release.kube_agents[0].values[0])).platformAgent.deployment.availability)}"
+  }
+}
+
+run "adopted_autopilot_cluster_with_explicit_gvisor_enables_shell_sandbox_gvisor" {
+  command = apply
+  variables {
+    create_cluster      = false
+    agent_runtime_class = "gvisor"
+  }
+  assert {
+    condition     = yamldecode(nonsensitive(helm_release.kube_agents[0].values[0])).platformAgent.harness.experimental.shellSandbox.runtimeClassName == "gvisor"
+    error_message = "shellSandbox runtimeClassName: ${jsonencode(yamldecode(nonsensitive(helm_release.kube_agents[0].values[0])).platformAgent.harness.experimental)}"
+  }
+}
+
 run "explicit_custom_runtime_class_passes_through_to_shell_sandbox" {
   command = apply
   variables {

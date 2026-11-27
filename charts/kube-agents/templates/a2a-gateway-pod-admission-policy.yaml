@@ -91,6 +91,13 @@
 #   - topologySpreadConstraints, schedulingGates, preemptionPolicy and resource requests are
 #     unchecked. None reaches a node, runtime or priority the rule above holds; a scheduling gate
 #     only parks the gateway's own pod.
+#   - Because this policy is a cluster singleton with no per-install parameters, it permits both
+#     `runtimeClassName: gvisor` and an unset `runtimeClassName`. A compromised gateway on a
+#     gVisor-enabled install could therefore omit `runtimeClassName` to spawn an unsandboxed session
+#     pod on the host kernel (though it still cannot pick any other RuntimeClass or arbitrary node
+#     pool). Conversely, installs that set `shellSandbox.runtimeClassName` to a custom RuntimeClass
+#     other than `gvisor` will have A2A session pods denied until this policy is customized or
+#     disabled (`admissionPolicy.enabled=false`).
 #   - It constrains pod CREATE only. The gateway holds no update, patch or ephemeralcontainers verb
 #     on pods, so CREATE is the whole of what its Role lets it shape.
 #
@@ -109,6 +116,9 @@ metadata:
     # gateway the key's Secret name reads this off the live policy first, so a cluster holding an
     # older copy, which refuses every secretKeyRef, is given no reference to refuse.
     kubeagents.x-k8s.io/allows-session-inference-key: "true"
+    # This copy admits session pods under runtimeClassName: gvisor (item 9) together with GKE's
+    # RuntimeClass-injected sandbox.gke.io/runtime=gvisor nodeSelector and NoSchedule toleration.
+    kubeagents.x-k8s.io/allows-session-gvisor: "true"
 spec:
   failurePolicy: Fail
   matchConstraints:

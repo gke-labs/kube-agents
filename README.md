@@ -170,7 +170,7 @@ flowchart TB
     subgraph cluster["☸️ Cluster Plane — Kubernetes Layer"]
         OP["k8s-operator<br/>(Go / Kubebuilder)"]
         CRD["PlatformAgent CRD<br/>kubeagents.x-k8s.io/v1alpha1"]
-        POD["Agent pod: gVisor sandbox<br/>+ Envoy credential proxy<br/>+ Fluent Bit + event watcher"]
+        POD["Gateway pod + gVisor execution pods<br/>(shell sandbox, profile workers, A2A sessions)<br/>+ Envoy credential broker"]
         RBAC["RBAC isolation boundaries<br/>(read-only view + explorer)"]
         OP -->|reconciles| CRD
         CRD --> POD

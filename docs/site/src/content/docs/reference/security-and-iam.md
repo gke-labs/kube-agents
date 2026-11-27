@@ -245,7 +245,7 @@ The A2A gateway creates session pods (one per delegated task, or one per convers
 
 The source is [`k8s-operator/config/admission/a2a-gateway-pod-policy.yaml`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/config/admission/a2a-gateway-pod-policy.yaml). The chart installs it on the same terms as the two policies above: `admissionPolicy.enabled` and Kubernetes 1.30 or later. Method 2 applies it by hand. Where the chart installs it, the chart also sets `A2A_GATEWAY_POD_POLICY` on the operator. It is a signal for operator features that must run only where this policy is installed, and it says the policy was rendered, not that it still holds.
 
-It does not cover an install where it is not applied: there, the gateway's `create` on pods is as wide as its Role. It selects the gateway by its ServiceAccount name, `<name>-a2a-gateway`.
+It does not cover an install where it is not applied: there, the gateway's `create` on pods is as wide as its Role. It selects the gateway by its ServiceAccount name, `<name>-a2a-gateway`. Because it is a cluster singleton without per-install parameters, it permits both `runtimeClassName: gvisor` and an unset runtime class; a compromised gateway on a gVisor install could omit `runtimeClassName` to spawn an unsandboxed session pod. Custom runtime classes other than `gvisor` are denied unless the policy is customized or disabled.
 
 ### The admission policy on the web console's writes
 

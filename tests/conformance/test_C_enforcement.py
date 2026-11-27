@@ -2763,36 +2763,14 @@ class C1IsolationIsStructural(unittest.TestCase):
             pa_values["deployment"]["availability"]["runtimeClassName"],
             "chart default must leave deployment.availability.runtimeClassName empty",
         )
-        if shutil.which("helm") is not None:
-            rendered = subprocess.run(
-                [
-                    "helm",
-                    "template",
-                    "conformance",
-                    str(h.REPO_ROOT / "charts" / "kube-agents"),
-                    "--set-string",
-                    "platformAgent.harness.clusterName=c",
-                    "--set-string",
-                    "platformAgent.harness.location=us-central1",
-                    "--set-string",
-                    "platformAgent.harness.projectId=p",
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            ).stdout
-            crs = [
-                doc
-                for doc in yaml.safe_load_all(rendered)
-                if isinstance(doc, dict) and doc.get("kind") == "PlatformAgent"
-            ]
-            self.assertEqual(1, len(crs))
-            spec = crs[0]["spec"]
-            self.assertEqual(
-                gvisor,
-                spec.get("harness", {}).get("experimental", {}).get("shellSandbox", {}).get("runtimeClassName"),
-            )
-            self.assertIsNone(spec.get("deployment", {}).get("availability"))
+        crs = h.objects_of_kind(h.helm_rendered(), "PlatformAgent")
+        self.assertEqual(1, len(crs))
+        spec = crs[0]["spec"]
+        self.assertEqual(
+            gvisor,
+            spec.get("harness", {}).get("experimental", {}).get("shellSandbox", {}).get("runtimeClassName"),
+        )
+        self.assertIsNone(spec.get("deployment", {}).get("availability"))
 
         # 2. Terraform full-install defaults and wiring.
         vars_tf = h.text("full_install_variables_tf")
@@ -2812,7 +2790,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             main_tf,
             "local.sandbox_runtime_class",
         )
-        self.assertIn('var.cluster_mode == "autopilot" ? "gvisor" : ""', rc_local)
+        self.assertIn('var.create_cluster && var.cluster_mode == "autopilot" ? "gvisor" : ""', rc_local)
         self.assertIn('var.enable_gvisor_node_pool ? "gvisor"', rc_local)
         self.assertRegex(
             main_tf,
@@ -2841,7 +2819,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             "operator a2aSessionRuntimeClassEnvVar",
         )
         gw_env = self._one_match(
-            r'\bconst\s+envSessionRuntimeClass\s*=\s*"([^"]+)"',
+            r'\benvSessionRuntimeClass\s*=\s*"([^"]+)"',
             h.text("a2a_gateway_config"),
             "gateway envSessionRuntimeClass",
         )
@@ -2871,6 +2849,11 @@ class C1IsolationIsStructural(unittest.TestCase):
         )
         validations = "\n".join(v["expression"] for v in policy["spec"]["validations"])
         self.assertIn("!has(object.spec.runtimeClassName) || variables.isGvisor", validations)
+        self.assertIn(
+            "variables.isGvisor && has(t.key) && t.key == 'sandbox.gke.io/runtime'",
+            validations,
+            "sandbox.gke.io/runtime toleration must be gated on variables.isGvisor",
+        )
         self.assertIn("variables.isGvisor && size(object.spec.nodeSelector) == 1", validations)
 
 

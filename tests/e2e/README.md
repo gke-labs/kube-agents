@@ -283,7 +283,7 @@ Verifies on a live GKE cluster that default kernel sandboxing covers every model
 5. **A2A gateway & session pods**: `<agent>-a2a-gateway` carries `A2A_SESSION_RUNTIME_CLASS=gvisor`, and running session pods (`a2a-session`, required non-empty when `A2A_WARM_SESSIONS > 0`) run under gVisor.
 6. **Admission policy (`kube-agents-a2a-gateway-pod`)**: verifies `failurePolicy: Fail` and runs zero-mutation `kubectl create --dry-run=server` probes impersonating `<agent>-a2a-gateway` to confirm gVisor session pods are admitted while `sandbox.gke.io/runtime` nodeSelector/toleration escapes are denied.
 
-This suite is **read-only / server-side dry-run only** and safe against any live cluster. It runs as the standalone `gvisor` suite and inside `rc` and `nightly`.
+This suite is **read-only / server-side dry-run only** and safe against any live cluster. It runs as the standalone `gvisor` suite, as optional coverage in the RC and staging pipelines, and inside `nightly`.
 
 ```bash
 # Standalone via pytest (uses active kubeconfig context or KUBE_CONTEXT)
@@ -293,7 +293,7 @@ pytest tests/e2e/test_gvisor_sandboxing.py -v
 ./scripts/release/execute_e2e_tests.sh --suite gvisor
 ```
 
-Set `EXPECTED_SANDBOX_RUNTIME_CLASS=""` to skip on an intentionally unsandboxed cluster.
+Set `EXPECTED_SANDBOX_RUNTIME_CLASS=""` or `ENABLE_GVISOR=false` to skip on an intentionally unsandboxed cluster.
 
 ---
 

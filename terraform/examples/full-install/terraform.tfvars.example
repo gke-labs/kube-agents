@@ -58,10 +58,11 @@ api_server_key = "REPLACE_WITH_A_STRONG_RANDOM_KEY"
 # sizing_profile = "fleet"
 
 # RuntimeClass for model-executing workloads (<agent>-shell, AgentProfile
-# workers, and A2A session pods). Defaults to "gvisor" on Autopilot (which
-# ships the gvisor RuntimeClass natively; enable_gvisor_node_pool must stay
-# false there) and whenever enable_gvisor_node_pool = true on Standard. Set ""
-# explicitly to opt out and run on the node's standard runtime.
+# workers, and A2A session pods). Defaults to "gvisor" when creating an
+# Autopilot cluster (enable_gvisor_node_pool must stay false there) and
+# whenever enable_gvisor_node_pool = true on Standard. When adopting a
+# pre-existing Autopilot cluster by hand (create_cluster = false), set
+# agent_runtime_class = "gvisor" explicitly; set "" to opt out on Autopilot.
 # agent_runtime_class = ""
 
 # A second install in this project: each GSA's default name is one fixed name
