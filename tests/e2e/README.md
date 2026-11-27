@@ -272,6 +272,31 @@ On a host without a Docker daemon, add `IMAGE_BUILDER=crane`.
 
 ---
 
+## 🛡️ gVisor Sandboxing E2E (`tests/e2e/test_gvisor_sandboxing.py`)
+
+Verifies on a live GKE cluster that default kernel sandboxing covers every model-executing workload while keeping `<agent>-gateway` on the host kernel:
+
+1. **Cluster RuntimeClass & CR**: `gvisor` `RuntimeClass` exists, `PlatformAgent` sets `spec.harness.experimental.shellSandbox.runtimeClassName: gvisor` and leaves `spec.deployment.availability.runtimeClassName` empty, and `.status` is not `Degraded` / `RuntimeClassNotFound`.
+2. **Shell sandbox (`<agent>-shell`)**: `spec.runtimeClassName` is `gvisor`, GKE's `sandbox.gke.io/runtime=gvisor` scheduling fields are present when declared on the `RuntimeClass`, and `kubectl exec` confirms a gVisor sentry kernel inside `shell`.
+3. **Gateway positive control (`<agent>-gateway`)**: `spec.runtimeClassName` is unset and `kubectl exec` confirms the host Linux kernel (distinct from `<agent>-shell`).
+4. **`AgentProfile` workloads**: non-index `DispatchJobTemplate` objects, warm-pool Deployments, and running worker pods in `<namespace>-profiles` all carry `runtimeClassName: gvisor`, and running workers report a gVisor kernel.
+5. **A2A gateway & session pods**: `<agent>-a2a-gateway` carries `A2A_SESSION_RUNTIME_CLASS=gvisor`, and running session pods (`a2a-session`, required non-empty when `A2A_WARM_SESSIONS > 0`) run under gVisor.
+6. **Admission policy (`kube-agents-a2a-gateway-pod`)**: verifies `failurePolicy: Fail` and runs zero-mutation `kubectl create --dry-run=server` probes impersonating `<agent>-a2a-gateway` to confirm gVisor session pods are admitted while `sandbox.gke.io/runtime` nodeSelector/toleration escapes are denied.
+
+This suite is **read-only / server-side dry-run only** and safe against any live cluster. It runs as the standalone `gvisor` suite and inside `rc` and `nightly`.
+
+```bash
+# Standalone via pytest (uses active kubeconfig context or KUBE_CONTEXT)
+pytest tests/e2e/test_gvisor_sandboxing.py -v
+
+# Or via the declarative E2E runner
+./scripts/release/execute_e2e_tests.sh --suite gvisor
+```
+
+Set `EXPECTED_SANDBOX_RUNTIME_CLASS=""` to skip on an intentionally unsandboxed cluster.
+
+---
+
 ## 🔒 Credential Isolation E2E (`tests/e2e/operator/credential_isolation_e2e_test.py`)
 
 Asserts, at runtime, the credential boundary between the sandbox and the credential broker. The operator's Go tests assert the _inputs_ — `shareProcessNamespace` left unset, split UIDs, broker-private volumes — and a rendered manifest cannot tell you what the kernel actually shows one container about another. This closes that gap and there is no way to close it without a cluster, so there is no CI job for it.
