@@ -197,6 +197,10 @@
                     "value": "/var/run/kube-agents/task-token/token"
                   },
                   {
+                    "name": "FLEET_AUDIT_REPORT_STORE",
+                    "value": "broker"
+                  },
+                  {
                     "name": "A2A_MODEL",
                     "value": "model-default"
                   },
@@ -489,6 +493,10 @@
               {
                 "name": "CREDENTIAL_PROXY_TASK_TOKEN_FILE",
                 "value": "/var/run/kube-agents/task-token/token"
+              },
+              {
+                "name": "FLEET_AUDIT_REPORT_STORE",
+                "value": "broker"
               },
               {
                 "name": "A2A_MODEL",
@@ -819,6 +827,10 @@
                     "value": "/var/run/kube-agents/task-token/token"
                   },
                   {
+                    "name": "FLEET_AUDIT_REPORT_STORE",
+                    "value": "broker"
+                  },
+                  {
                     "name": "A2A_PROFILE_RESET_PATHS",
                     "value": "/scratch:/home/node:/tmp:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
                   }
@@ -1103,6 +1115,10 @@
               {
                 "name": "CREDENTIAL_PROXY_TASK_TOKEN_FILE",
                 "value": "/var/run/kube-agents/task-token/token"
+              },
+              {
+                "name": "FLEET_AUDIT_REPORT_STORE",
+                "value": "broker"
               },
               {
                 "name": "PROFILE_WORKER_ONE_SHOT",
@@ -1432,6 +1448,10 @@
                     "value": "/var/run/kube-agents/task-token/token"
                   },
                   {
+                    "name": "FLEET_AUDIT_REPORT_STORE",
+                    "value": "broker"
+                  },
+                  {
                     "name": "A2A_MODEL",
                     "value": "model-default"
                   },
@@ -1741,6 +1761,10 @@
               {
                 "name": "CREDENTIAL_PROXY_TASK_TOKEN_FILE",
                 "value": "/var/run/kube-agents/task-token/token"
+              },
+              {
+                "name": "FLEET_AUDIT_REPORT_STORE",
+                "value": "broker"
               },
               {
                 "name": "A2A_MODEL",
