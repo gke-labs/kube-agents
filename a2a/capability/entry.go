@@ -130,6 +130,20 @@ type Entry struct {
 	// hop carries its parent's trigger unchanged, as it does Profile.
 	Trigger *Trigger `json:"trigger,omitempty"`
 
+	// Requester, Interactive and ScheduledRun are the run claims (#4685,
+	// Track 7), bound as Trigger is: profile.run is refused unless the
+	// request names each of them equal to the grant's, and a hop carries
+	// Requester and ScheduledRun unchanged and may keep Interactive only
+	// from an interactive parent. Requester is the verified human who
+	// started the chain; Interactive says a human turn is at its root; and
+	// ScheduledRun names the user schedule a run belongs to. Requester and
+	// Interactive are independent: a user schedule's run carries its
+	// creator as Requester with ScheduledRun and without Interactive.
+	// Nothing mints them yet.
+	Requester    *Requester    `json:"requester,omitempty"`
+	Interactive  bool          `json:"interactive,omitempty"`
+	ScheduledRun *ScheduledRun `json:"scheduledRun,omitempty"`
+
 	// Parent pins the entry this one descends from. Nil for a root.
 	Parent *Ref `json:"parent,omitempty"`
 }
@@ -254,6 +268,26 @@ func (e Entry) Validate() error {
 		return refuse("entry names a profile at a tier that is not a profile tier")
 	case e.Profile != "" && !validProfileName(e.Profile):
 		return refuse("entry carries a profile name that is not a DNS label")
+	// The run claims' combinations come before the trigger's tier rule, so
+	// each is checked by its own name even where the tier rule would refuse
+	// the same entry (a trigger is unattended-only, and neither interactive
+	// nor a scheduled run may be unattended).
+	case e.Interactive && e.Requester == nil:
+		return refuse("entry is interactive and names no requester")
+	case e.Interactive && e.Trigger != nil:
+		return refuse("entry is interactive and names a trigger")
+	case e.Interactive && e.ScheduledRun != nil:
+		return refuse("entry is interactive and names a scheduled run")
+	case e.Interactive && e.Tier == TierUnattended:
+		return refuse("entry is interactive at the unattended tier")
+	case e.ScheduledRun != nil && e.Trigger != nil:
+		return refuse("entry names both a scheduled run and a trigger")
+	case e.ScheduledRun != nil && e.Tier == TierUnattended:
+		return refuse("entry names a scheduled run at the unattended tier")
+	case e.Requester != nil && e.Requester.validate() != nil:
+		return refuse("entry carries a requester whose shape is not valid")
+	case e.ScheduledRun != nil && e.ScheduledRun.validate() != nil:
+		return refuse("entry carries a scheduled run whose shape is not valid")
 	case e.Trigger != nil && e.Tier != TierUnattended:
 		return refuse("entry names a trigger at a tier that is not unattended")
 	case e.Trigger != nil && e.Trigger.validate() != nil:
@@ -345,6 +379,15 @@ func Narrows(parent, child Entry) error {
 	}
 	if !child.Trigger.equal(parent.Trigger) {
 		return refuse("child changes or drops the parent's trigger")
+	}
+	if child.Interactive && !parent.Interactive {
+		return refuse("child is interactive and its parent is not")
+	}
+	if !child.Requester.equal(parent.Requester) {
+		return refuse("child changes or drops the parent's requester")
+	}
+	if !child.ScheduledRun.equal(parent.ScheduledRun) {
+		return refuse("child changes or drops the parent's scheduled run")
 	}
 	if !parent.Scope.Contains(child.Scope) {
 		return refuse("child widens the scope")
