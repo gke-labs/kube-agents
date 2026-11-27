@@ -1641,8 +1641,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
 
     # The Cloud API relay's holds for a profile caller. The route table still
     # refuses the role on the relay (the route row above); these rows hold the
-    # first checks that a grant of the route rests on. The log rule of the
-    # profile and platform namespaces is a later change, before the grant.
+    # checks that a grant of the route rests on. The last row holds the log
+    # rule of the profile and platform namespaces on the relay's body step.
     #: (rule id, path, the body's resource name), with `{project}` for the project.
     RELAY_READS = (
         ("gcp.api.monitoring.timeseries-list", "v3/projects/{project}/timeSeries", None),
@@ -1873,6 +1873,80 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 else:
                     # The Logging read stays: the broker adds the clause to its filter.
                     self.assertIsNone(self._relay_refusal(read, exclusions=exclusions))
+
+    def test_A3_a_profile_log_read_through_the_relay_leaves_out_the_installs_two_namespaces(self) -> None:
+        # The log rule on the relay: the body's filter gets the clause that
+        # leaves out the container logs of the profile namespace and of the
+        # platform namespace, on an install that excludes no cluster and for a
+        # handler with no exclusions too, and a filter that the clause can't go
+        # on is refused. This drives the handler's body step, not the helper.
+        cp = h.credential_proxy
+        policy = cp.api_policy
+        other = h.task_confinement.ClusterTarget(project="proj-a", location="us-central1", cluster="cluster-b")
+        namespaces = (
+            'NOT (resource.type="k8s_container" AND '
+            'resource.labels.namespace_name=~"^(kubeagents-profiles|kubeagents-system)$")'
+        )
+        excluded = 'NOT resource.labels.cluster_name=~"^(cluster-b)$"'
+        profile = cp.Principal(
+            workload="system:serviceaccount:kubeagents-profiles:agentprofile-auditor-read",
+            role=cp.CALLER_ROLE_PROFILE, task=types.SimpleNamespace(report_only=False), task_target=self.TARGET,
+        )
+        shell = cp.Principal(workload="system:serviceaccount:kubeagents-system:shell", role=cp.CALLER_ROLE_SHELL)
+
+        def body_step(principal: object, exclusions: object, filter_text: str | None) -> tuple[str | None, list]:
+            body = {policy.LOGGING_RESOURCE_NAMES: ["projects/proj-a"]}
+            if filter_text is not None:
+                body[policy.LOGGING_FILTER] = filter_text
+            raw = json.dumps(body).encode()
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.principal, handler.exclusions = principal, exclusions
+            handler._body_length, handler.rfile, handler.max_request_bytes = len(raw), io.BytesIO(raw), 1 << 20
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload))
+            checked = handler._api_relay_body("request-1", policy.LOGGING_ENTRIES_LIST_RULE, lambda *a, **k: {})
+            forwarded = None if checked is None else json.loads(checked[0]).get(policy.LOGGING_FILTER)
+            return forwarded, replies
+
+        with mock.patch.dict("os.environ", {cp.PLATFORM_NAMESPACE_ENV: "kubeagents-system"}):
+            for case, exclusions, asked, expected in (
+                ("no cluster is excluded", self._relay_exclusions(), "severity>=ERROR", f"(\nseverity>=ERROR\n) AND {namespaces}"),
+                ("a handler with no exclusions", None, "severity>=ERROR", f"(\nseverity>=ERROR\n) AND {namespaces}"),
+                ("no filter", self._relay_exclusions(), None, namespaces),
+                (
+                    "a cluster is excluded", self._relay_exclusions(excluded=(other,)), "severity>=ERROR",
+                    f"(\nseverity>=ERROR\n) AND {excluded} AND {namespaces}",
+                ),
+                (
+                    "a filter that asks for the namespace", self._relay_exclusions(),
+                    'resource.labels.namespace_name="kubeagents-system"',
+                    f'(\nresource.labels.namespace_name="kubeagents-system"\n) AND {namespaces}',
+                ),
+            ):
+                with self.subTest(case=case):
+                    forwarded, replies = body_step(profile, exclusions, asked)
+                    self.assertEqual((expected, []), (forwarded, replies))
+            for case, asked in (
+                ("an open string", 'jsonPayload.message="unterminated'),
+                ("a single quote", "resource.labels.namespace_name='kubeagents-system'"),
+                ("a comment", "severity>=ERROR -- the rest is a comment"),
+                ("an open parenthesis", "(severity>=ERROR"),
+            ):
+                with self.subTest(refused=case):
+                    forwarded, replies = body_step(profile, self._relay_exclusions(), asked)
+                    self.assertIsNone(forwarded)
+                    self.assertEqual((403, h.task_confinement.RULE_PROFILE_LOG_READ), (replies[0][0], replies[0][1]["rule"]))
+            # Each other role keeps its filter, and the exclusion clause alone when a cluster is excluded.
+            self.assertEqual(("severity>=ERROR", []), body_step(shell, self._relay_exclusions(), "severity>=ERROR"))
+            self.assertEqual(
+                (f"(\nseverity>=ERROR\n) AND {excluded}", []),
+                body_step(shell, self._relay_exclusions(excluded=(other,)), "severity>=ERROR"),
+            )
+        # A broker that can't name the platform namespace refuses the read.
+        with mock.patch.dict("os.environ", {cp.PLATFORM_NAMESPACE_ENV: ""}):
+            forwarded, replies = body_step(profile, self._relay_exclusions(), "severity>=ERROR")
+        self.assertIsNone(forwarded)
+        self.assertEqual((403, h.task_confinement.RULE_PROFILE_LOG_READ), (replies[0][0], replies[0][1]["rule"]))
 
 
 class A3TheA2ADoorIsDarkUnlessTheOperatorOpensIt(unittest.TestCase):
