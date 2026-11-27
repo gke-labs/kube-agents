@@ -94,11 +94,14 @@ Five behaviours worth knowing before the first run:
   controls cloud-plane writes only — Kubernetes RBAC is read-only in every set, and the GitOps
   pull-request path works in every set. See the site's
   [security and IAM reference](docs/site/src/content/docs/reference/security-and-iam.md).
-- **The agent runs sandboxed under gVisor**, because it executes model-authored commands and an
-  unsandboxed pod shares the node kernel with everything else on the node. Autopilot, the shape a
-  fresh install creates, ships the RuntimeClass and needs no node pool, from GKE `1.27.4-gke.800`
-  on — so the sandbox costs nothing there. On a Standard cluster it provisions a `gvisor-pool`
-  node pool of one `e2-standard-4` per zone, autoscaling to two. The module's
+- **Model-executing pods run sandboxed under gVisor** (`<agent>-shell`, `AgentProfile` workers, and
+  A2A session pods, via `platformAgent.harness.experimental.shellSandbox.runtimeClassName`),
+  because they execute model-authored commands that would otherwise share the node kernel. The
+  gateway pod (`<agent>-gateway`) stays on the standard container runtime by default so its SQLite
+  databases are not served over gVisor's gofer mount. Autopilot, the shape a fresh install creates,
+  ships the RuntimeClass and needs no node pool, from GKE `1.27.4-gke.800` on — so the sandbox
+  costs nothing there. On a Standard cluster it provisions a `gvisor-pool` node pool of one
+  `e2-standard-4` per zone, autoscaling to two. The module's
   [sizing inputs](terraform/modules/gke-cluster/README.md#sizing-the-node-pools) resize it;
   `install.sh` writes none of the explicit `standard_*` or `gvisor_*` inputs, and sets or offers
   `TF_VAR_sizing_profile=fleet` on a fresh Standard install with 25 or more visible clusters when
@@ -791,8 +794,8 @@ kubectl exec -it deployment/platform-agent-gateway -n kubeagents-system -c platf
   front door, which is where a chat message would have landed. See the site's
   [ChatOps](docs/site/src/content/docs/concepts/chatops.md) for the difference and for what a
   chat-less install does not exercise.
-- `kubectl port-forward` is not an alternative here: the agent runs sandboxed under gVisor by
-  default and the forward cannot see into the sandbox. `kubectl exec` enters it.
+- If you also isolate `<agent>-gateway` itself via `deployment.availability.runtimeClassName: gvisor`,
+  `kubectl port-forward` cannot see into the sandbox; use `kubectl exec` instead.
 
 To add a chat platform later, edit `install.env` and re-run `./install.sh`, then follow Step 5:
 
@@ -966,26 +969,22 @@ keypair it needs is minted for you by `install.sh`, by the Terraform composition
 `upgrade.sh` on an install that predates it, so there is no key ceremony; on Method 2 you mint it
 yourself in [Step 2](#step-2-create-api-key--access-secrets).
 
-The one thing left to choose is the container runtime. `gvisor` puts a user-space kernel under the
-sandbox pod and needs a GKE Sandbox node pool; on Standard clusters `enable_gvisor_node_pool = true`
-builds one, and Autopilot ships the `gvisor` RuntimeClass with no pool to manage. Leave it empty to
-run on the node's standard runtime.
+The container runtime defaults to `gvisor` for the shell sandbox (`<agent>-shell`), `AgentProfile`
+workers, and A2A session pods, putting a user-space kernel between model-authored code and the node
+kernel. Autopilot ships the `gvisor` RuntimeClass natively with no pool to manage; on Standard
+clusters `enable_gvisor_node_pool = true` provisions a GKE Sandbox node pool. To opt out and run on
+the node's standard runtime, set `agent_runtime_class = ""` in `terraform.tfvars` (with
+`enable_gvisor_node_pool = false`) or pass
+`--set platformAgent.harness.experimental.shellSandbox.runtimeClassName=""` to Helm.
 
-Set it on a new install by adding this to `terraform.tfvars` before the first apply
-([Method 1](#method-1-the-install-engine--terraform--helm), Step 3).
+To enable it on a Standard cluster with bare Terraform ([Method 1](#method-1-the-install-engine--terraform--helm), Step 3):
 
 ```hcl
 cluster_mode            = "standard" # omit both lines on Autopilot, which
-enable_gvisor_node_pool = true       # provides the gvisor RuntimeClass natively
-
-extra_helm_values = {
-  platformAgent = { harness = { experimental = { shellSandbox = {
-    runtimeClassName = "gvisor"
-  } } } }
-}
+enable_gvisor_node_pool = true       # defaults to gvisor natively
 ```
 
-Or on an existing one:
+Or on an existing Helm release:
 
 ```bash
 helm upgrade kube-agents ./charts/kube-agents \
@@ -996,12 +995,13 @@ helm upgrade kube-agents ./charts/kube-agents \
 
 Confirm it took: `kubectl get pod platform-agent-shell-0 -n kubeagents-system -o jsonpath='{.spec.runtimeClassName}'`.
 
-On an install that came from `install.sh`, set `ENABLE_GVISOR=true` in `install.env` instead. A
-first install writes it as true; a file without the key is read from the live install (the
-Terraform state, then the node pools), and a re-run with `--enable-gvisor=true` does not record it. The next `upgrade.sh` or
-`install.sh` run regenerates `terraform.tfvars` from `install.env` and writes
-`agent_runtime_class = "gvisor"` from that key, plus the sandbox node pool on Standard, so a value
-set only on the Helm release or only in `terraform.tfvars` is reverted.
+On an install that came from `install.sh`, set `ENABLE_GVISOR=true` (or `false` to opt out) in
+`install.env` instead. A first install writes it as true; a file without the key is read from the
+live install (the Terraform state, then the node pools), and a re-run with `--enable-gvisor=true`
+does not record it. The next `upgrade.sh` or `install.sh` run regenerates `terraform.tfvars` from
+`install.env` and writes `agent_runtime_class = "gvisor"` from that key (rendered onto
+`platformAgent.harness.experimental.shellSandbox.runtimeClassName`), plus the sandbox node pool on
+Standard, so a value set only on the Helm release or only in `terraform.tfvars` is reverted.
 
 Installing the chart directly with `helm install` gives you a sandbox the agent cannot log into: the
 chart cannot generate an `authorized_keys`-form public key, so `platform-agent-shell-authorized-keys`

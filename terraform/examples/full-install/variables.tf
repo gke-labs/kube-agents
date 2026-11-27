@@ -109,9 +109,9 @@ variable "gvisor_disk_type" {
 }
 
 variable "agent_runtime_class" {
-  description = "RuntimeClass for the agent pod, overriding what enable_gvisor_node_pool implies. Autopilot ships the gvisor RuntimeClass with no node pool to manage — and enable_gvisor_node_pool fails the plan there — so \"gvisor\" here is how an Autopilot install asks for the sandbox without reaching for extra_helm_values. Empty derives the value from enable_gvisor_node_pool."
+  description = "RuntimeClass for model-executing workloads (the shell sandbox <agent>-shell, AgentProfile workers, and A2A session pods), overriding what enable_gvisor_node_pool and cluster_mode imply. Null (the default) resolves to \"gvisor\" on Autopilot (which ships the gvisor RuntimeClass natively with no node pool to manage) and whenever enable_gvisor_node_pool = true on Standard, and to \"\" on Standard without a gVisor pool. Set \"\" explicitly to opt out and run on the node's standard runtime (requires enable_gvisor_node_pool = false)."
   type        = string
-  default     = ""
+  default     = null
 }
 
 variable "deletion_protection" {

@@ -48,15 +48,17 @@
 #   8. Exactly the two session labels the gateway stamps (part-of a2a-next, component a2a-session):
 #      without one the session NetworkPolicy does not select the pod; with another workload's label
 #      added, that workload's policies and Services would.
-#   9. Scheduling as spawn.go leaves it: no runtimeClassName, nodeSelector or affinity, no positive
-#      priority, and no scheduler or toleration but those the API server and GKE fill in on every
-#      pod. spawn.go sets none of these; without the check the gateway could pick a node pool, a
-#      runtime, a scheduler, or a priority that preempts other workloads, or tolerate any taint.
-#      The policy sees the pod after mutating admission, so it allows what that adds: the
-#      not-ready and unreachable NoExecute tolerations (DefaultTolerationSeconds), the
-#      architecture toleration and the optimize-utilization scheduler (GKE Autopilot), and
-#      the default scheduler. It checks the priority value rather than the class name, since a
-#      cluster's default PriorityClass is written onto every pod that names none.
+#   9. Scheduling as spawn.go leaves it: either no runtimeClassName or `gvisor`, no affinity, no
+#      positive priority, and no nodeSelector, scheduler or toleration but those the API server and
+#      GKE fill in on every pod (or on gVisor pods). Without the check the gateway could pick an
+#      arbitrary node pool, runtime, scheduler, or priority that preempts other workloads, or
+#      tolerate any taint. The policy sees the pod after mutating admission, so it allows what that
+#      adds: the not-ready and unreachable NoExecute tolerations (DefaultTolerationSeconds), the
+#      architecture toleration and the optimize-utilization scheduler (GKE Autopilot), the default
+#      scheduler, and — only when runtimeClassName is `gvisor` — the `sandbox.gke.io/runtime=gvisor`
+#      nodeSelector and NoSchedule toleration injected by GKE's RuntimeClass admission. It checks
+#      the priority value rather than the class name, since a cluster's default PriorityClass is
+#      written onto every pod that names none.
 #
 # WHAT IT DOES NOT COVER — read before citing it as a control:
 #
@@ -137,6 +139,8 @@ spec:
       expression: "has(object.spec.volumes) ? object.spec.volumes : []"
     - name: containers
       expression: "object.spec.containers"
+    - name: isGvisor
+      expression: "has(object.spec.runtimeClassName) && object.spec.runtimeClassName == 'gvisor'"
   validations:
     - expression: "has(object.spec.serviceAccountName) && object.spec.serviceAccountName == variables.sessionAccount"
       messageExpression: "'a pod the A2A gateway creates must run as ' + variables.sessionAccount"
@@ -227,12 +231,15 @@ spec:
         object.metadata.labels['app.kubernetes.io/component'] == 'a2a-session'
       message: "a pod the A2A gateway creates must carry exactly the session labels app.kubernetes.io/part-of=a2a-next and app.kubernetes.io/component=a2a-session"
       reason: Forbidden
-    # Scheduling as spawn.go leaves it, allowing only what mutating admission
-    # fills in on every pod: DefaultTolerationSeconds' two NoExecute
-    # tolerations, and on GKE Autopilot the architecture toleration and its
-    # scheduler.
+    # Scheduling as spawn.go leaves it: either no runtimeClassName or gvisor,
+    # and allowing only what mutating admission fills in:
+    # DefaultTolerationSeconds' two NoExecute tolerations, on GKE Autopilot
+    # the architecture toleration and its scheduler, and under gvisor the
+    # sandbox.gke.io/runtime=gvisor:NoSchedule toleration GKE's RuntimeClass
+    # admission adds.
     - expression: >-
-        !has(object.spec.runtimeClassName) && !has(object.spec.affinity) &&
+        (!has(object.spec.runtimeClassName) || variables.isGvisor) &&
+        !has(object.spec.affinity) &&
         (!has(object.spec.priority) || object.spec.priority <= 0) &&
         (!has(object.spec.schedulerName) ||
          object.spec.schedulerName in ['default-scheduler', 'gke.io/optimize-utilization-scheduler']) &&
@@ -240,18 +247,27 @@ spec:
           (has(t.key) && t.key in ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'] &&
            has(t.operator) && t.operator == 'Exists' && has(t.effect) && t.effect == 'NoExecute') ||
           (has(t.key) && t.key == 'kubernetes.io/arch' &&
-           has(t.operator) && t.operator == 'Equal' && has(t.effect) && t.effect == 'NoSchedule')))
-      message: "a pod the A2A gateway creates may not set a runtimeClassName, affinity, positive priority, another scheduler, or a toleration but the not-ready, unreachable and architecture ones"
+           has(t.operator) && t.operator == 'Equal' && has(t.effect) && t.effect == 'NoSchedule') ||
+          (variables.isGvisor && has(t.key) && t.key == 'sandbox.gke.io/runtime' &&
+           has(t.operator) && t.operator == 'Equal' && has(t.value) && t.value == 'gvisor' &&
+           has(t.effect) && t.effect == 'NoSchedule')))
+      message: "a pod the A2A gateway creates may not set a runtimeClassName other than gvisor, affinity, positive priority, another scheduler, or a toleration beyond not-ready, unreachable, architecture, and (under gvisor) sandbox.gke.io/runtime=gvisor:NoSchedule"
       reason: Forbidden
     # Apart, so the refusal names the likeliest cause: GKE's default
-    # ComputeClass writes a nodeSelector onto every pod (#5173).
-    - expression: "!has(object.spec.nodeSelector)"
+    # ComputeClass writes a nodeSelector onto every pod (#5173). Under
+    # runtimeClassName: gvisor, GKE's RuntimeClass admission adds the single
+    # entry sandbox.gke.io/runtime=gvisor.
+    - expression: >-
+        !has(object.spec.nodeSelector) ||
+        (variables.isGvisor && size(object.spec.nodeSelector) == 1 &&
+         'sandbox.gke.io/runtime' in object.spec.nodeSelector &&
+         object.spec.nodeSelector['sandbox.gke.io/runtime'] == 'gvisor')
       messageExpression: >-
         has(object.spec.nodeSelector) && 'cloud.google.com/compute-class' in object.spec.nodeSelector ?
         'a pod the A2A gateway creates may not set a nodeSelector; this one carries cloud.google.com/compute-class=' +
         object.spec.nodeSelector['cloud.google.com/compute-class'] +
         ', which a default GKE ComputeClass adds to every pod: leave the gateway namespace out of the default class' :
-        'a pod the A2A gateway creates may not set a nodeSelector'
+        'a pod the A2A gateway creates may not set a nodeSelector other than sandbox.gke.io/runtime=gvisor under runtimeClassName gvisor'
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

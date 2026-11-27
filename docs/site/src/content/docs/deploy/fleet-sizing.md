@@ -53,8 +53,8 @@ declared column from the two files and fails when the page falls behind them.
 | Workload                                                     | Pods | Runtime                                                                | Default (declared)                  | Fleet (modeled)                                | Ephemeral (declared)     | Persistent                                               |
 | ------------------------------------------------------------ | ---- | ---------------------------------------------------------------------- | ----------------------------------- | ---------------------------------------------- | ------------------------ | -------------------------------------------------------- |
 | Credential proxy (Envoy and the broker)                      | 1    | standard                                                               | 0.5 / 1 then 2 / 2                  | 4 / 8 then 8 / 8                               | 8 GiB, request and limit | none                                                     |
-| Gateway pod: agent, dashboard, log sidecar, `agent-api-auth` | 1    | gVisor under the installer default `runtimeClassName`                  | 1.506 / 5 then 5.5 / 12.25          | 1.9 / 8.6 then 5.5 / 18.25                     | 3 GiB (the two sidecars) | data claim 50 GiB default, 100 GiB fleet; 4 GiB metadata |
-| Shell sandbox `<name>-shell-0`                               | 1    | node default; its own `shellSandbox.runtimeClassName` opts into gVisor | 0.2 / 0.5 then 2 / 2                | unchanged; its own `resources` field raises it | none declared            | data claim follows the gateway's; 4 GiB for `sshd`       |
+| Gateway pod: agent, dashboard, log sidecar, `agent-api-auth` | 1    | standard (separate `availability.runtimeClassName` is unset by default) | 1.506 / 5 then 5.5 / 12.25          | 1.9 / 8.6 then 5.5 / 18.25                     | 3 GiB (the two sidecars) | data claim 50 GiB default, 100 GiB fleet; 4 GiB metadata |
+| Shell sandbox `<name>-shell-0`                               | 1    | gVisor under the default `shellSandbox.runtimeClassName`               | 0.2 / 0.5 then 2 / 2                | unchanged; its own `resources` field raises it | none declared            | data claim follows the gateway's; 4 GiB for `sshd`       |
 | Kubernetes API proxy                                         | 2    | standard                                                               | 0.1 / 0.5 then 1 / 1, each          | unchanged                                      | none declared            | none                                                     |
 | Operator                                                     | 1    | standard                                                               | 0.1 / 0.25 then 0.5 / 0.5           | 0.25 / 1 then 0.5 / 1                          | none declared            | none                                                     |
 | LiteLLM                                                      | 2    | standard                                                               | 0.1 / 2 then 0.5 / 3, each          | unchanged                                      | 1.25 GiB each            | none                                                     |
@@ -84,10 +84,11 @@ where the validating webhook is enabled or flagged `Degraded`.
 
 The shell sandbox's 2 vCPU and 2 GiB limits are the operator's defaults.
 [`shellSandbox.resources`](/kube-agents/operator/platformagent-crd/#shellsandbox) raises them one
-key at a time. The sandbox runs on the node's default runtime unless
-[`spec.harness.experimental.shellSandbox.runtimeClassName`](/kube-agents/operator/platformagent-crd/#shellsandbox)
-names `gvisor`; the gateway pod's class is the separate `availability.runtimeClassName`, which
-the installer sets.
+key at a time. The shell sandbox, `AgentProfile` workers, and A2A session pods run under `gvisor`
+by default via
+[`spec.harness.experimental.shellSandbox.runtimeClassName`](/kube-agents/operator/platformagent-crd/#shellsandbox);
+the gateway pod stays on the standard runtime unless its separate `availability.runtimeClassName`
+is set.
 
 `maxInProgress` counts kanban workers, not the memory of one command. A single
 `kubectl get … -A -o json` of a cluster of 100,000 Pods holds about 14 GiB.
@@ -200,8 +201,8 @@ the tier at the row it admits, and the CR's `SizingCappedByQuota` condition name
 
 | Pool             | Shape (modeled)                                                                                                                                         | Carries                                                               |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| Default          | 3 × `n2-standard-8` (or `c3-standard-8`), 200 GB `pd-balanced` boot disk, autoscale 2 to 4                                                              | proxy, operator, LiteLLM, minter, the A2A stack                       |
-| gVisor (sandbox) | 1 × `n2-standard-4` from the profile, 150 GB boot disk, autoscale 1 to 2; the A2A gateway pod needs `n2-standard-8`, so set `gvisor_machine_type` to it | gateway pod; the shell sandbox once its own `runtimeClassName` is set |
+| Default          | 3 × `n2-standard-8` (or `c3-standard-8`), 200 GB `pd-balanced` boot disk, autoscale 2 to 4             | gateway pod, proxy, operator, LiteLLM, minter, the A2A control plane |
+| gVisor (sandbox) | 1 × `n2-standard-4` from the profile, 150 GB boot disk, autoscale 1 to 2                               | shell sandbox, `AgentProfile` workers, and A2A session pods          |
 
 Create the gVisor pool with `--sandbox type=gvisor`, so it carries the taint only the sandboxed
 pods tolerate. The boot disk sizes are modeled: the measured fleet's evictions were disk

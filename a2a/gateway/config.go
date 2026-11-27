@@ -758,6 +758,12 @@ type Config struct {
 	// start and taking the whole chat surface down.
 	SessionHarnessRefused string
 
+	// SessionRuntimeClass is the RuntimeClass every spawned session pod runs
+	// under (A2A_SESSION_RUNTIME_CLASS, from the PlatformAgent's
+	// spec.harness.experimental.shellSandbox.runtimeClassName). Empty leaves
+	// spec.runtimeClassName unset so the pod runs on the node's default runtime.
+	SessionRuntimeClass string
+
 	// SessionServiceAccount is the ServiceAccount every session pod runs
 	// as, rendered by the operator as <agent>-a2a-session and passed here
 	// so the two cannot disagree. It carries no RBAC; its only purpose is
@@ -1070,20 +1076,21 @@ const (
 // FromEnv loads the config from the environment.
 func FromEnv() (*Config, error) {
 	cfg := &Config{
-		NATSURL:          os.Getenv("NATS_URL"),
-		NATSCAFile:       os.Getenv(lib.EnvNATSCAFile),
-		NATSCAConfigMap:  os.Getenv(EnvNATSCAConfigMap),
-		NATSUser:         os.Getenv("NATS_USER"),
-		NATSPassword:     os.Getenv("NATS_PASSWORD"),
-		DiscordToken:     os.Getenv("DISCORD_TOKEN"),
-		SlackBotToken:    pyStrip(os.Getenv("SLACK_BOT_TOKEN")),
-		SlackAppToken:    pyStrip(os.Getenv("SLACK_APP_TOKEN")),
-		PrincipalMapPath: envOr("A2A_PRINCIPAL_MAP", "/etc/a2a/principal-map"),
-		DefaultAddressee: envOr("A2A_DEFAULT_ADDRESSEE", "platform"),
-		SpawnSessions:    os.Getenv("A2A_SPAWN_SESSIONS") == "true",
-		Namespace:        envOr("POD_NAMESPACE", "kubeagents-system"),
-		WorkerImage:      envOr("A2A_WORKER_IMAGE", defaultWorkerRepository+":"+defaultWorkerTag),
-		SessionHarness:   os.Getenv(envSessionHarness),
+		NATSURL:             os.Getenv("NATS_URL"),
+		NATSCAFile:          os.Getenv(lib.EnvNATSCAFile),
+		NATSCAConfigMap:     os.Getenv(EnvNATSCAConfigMap),
+		NATSUser:            os.Getenv("NATS_USER"),
+		NATSPassword:        os.Getenv("NATS_PASSWORD"),
+		DiscordToken:        os.Getenv("DISCORD_TOKEN"),
+		SlackBotToken:       pyStrip(os.Getenv("SLACK_BOT_TOKEN")),
+		SlackAppToken:       pyStrip(os.Getenv("SLACK_APP_TOKEN")),
+		PrincipalMapPath:    envOr("A2A_PRINCIPAL_MAP", "/etc/a2a/principal-map"),
+		DefaultAddressee:    envOr("A2A_DEFAULT_ADDRESSEE", "platform"),
+		SpawnSessions:       os.Getenv("A2A_SPAWN_SESSIONS") == "true",
+		Namespace:           envOr("POD_NAMESPACE", "kubeagents-system"),
+		WorkerImage:         envOr("A2A_WORKER_IMAGE", defaultWorkerRepository+":"+defaultWorkerTag),
+		SessionHarness:      os.Getenv(envSessionHarness),
+		SessionRuntimeClass: strings.TrimSpace(os.Getenv(envSessionRuntimeClass)),
 
 		SessionServiceAccount:  os.Getenv("A2A_SESSION_SERVICE_ACCOUNT"),
 		StrictEventsWriter:     os.Getenv("A2A_STRICT_EVENTS_WRITER") == "true",
@@ -1743,6 +1750,10 @@ func (c *Config) sessionResources() corev1.ResourceRequirements {
 
 // envSessionHarness names the session worker's harness (Config.SessionHarness).
 const envSessionHarness = "A2A_SESSION_HARNESS"
+
+// envSessionRuntimeClass names the RuntimeClass every spawned session pod runs
+// under (Config.SessionRuntimeClass).
+const envSessionRuntimeClass = "A2A_SESSION_RUNTIME_CLASS"
 
 // sessionHarnesses are the harnesses the gateway spawns session pods for.
 // Antigravity joins when its worker isolation lands.

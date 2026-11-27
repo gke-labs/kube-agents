@@ -310,6 +310,11 @@ const (
 	// a2aSessionHarnessEnvVar carries spec.harness.sessionWorker.type to
 	// the gateway (a2a/gateway/config.go reads it).
 	a2aSessionHarnessEnvVar = "A2A_SESSION_HARNESS"
+	// a2aSessionRuntimeClassEnvVar carries
+	// spec.harness.experimental.shellSandbox.runtimeClassName to the gateway
+	// so spawned A2A session pods run under the same kernel sandbox as
+	// <agent>-shell and AgentProfile workers (a2a/gateway/config.go reads it).
+	a2aSessionRuntimeClassEnvVar = "A2A_SESSION_RUNTIME_CLASS"
 	// sessionHarnessCondition is False (reason sessionHarnessReasonNotSupported)
 	// while spec.harness.sessionWorker.type names a harness this operator
 	// doesn't render, and absent otherwise.
@@ -7923,6 +7928,13 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	// reads unset as Claude Code.
 	if t := a2aSessionHarness(agent); t != "" {
 		env = append(env, corev1.EnvVar{Name: a2aSessionHarnessEnvVar, Value: t})
+	}
+	// The session pod's RuntimeClass (spec.harness.experimental.shellSandbox.runtimeClassName),
+	// only when set: an install that leaves it out renders the gateway it had,
+	// so an operator upgrade doesn't roll the gateway when no runtime class is
+	// configured. Matches <agent>-shell and AgentProfile worker pods.
+	if rc := shellSandboxRuntimeClassName(agent); rc != nil {
+		env = append(env, corev1.EnvVar{Name: a2aSessionRuntimeClassEnvVar, Value: *rc})
 	}
 	// The election (a2a/gateway/election.go): the Lease the gateway
 	// campaigns for and its identity there, with the election on.
