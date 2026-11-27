@@ -76,6 +76,9 @@ def _clean_env(monkeypatch):
         "DETERMINISTIC_CORRECTNESS_FLOOR",
         "EVAL_AGGREGATE_MARGIN",
         "EVAL_AGGREGATE_ARMED",
+        "EVAL_CASE_RATE_ALPHA",
+        "EVAL_CASE_RATE_MIN_BASELINE",
+        "EVAL_CASE_RATE_ARMED",
         "EVAL_ADMISSION_MODE",
         "EVAL_ADMISSION_RATE",
         "EVAL_ADMISSION_MIN_RUNS",
@@ -1883,3 +1886,42 @@ def test_an_unreachable_store_keeps_its_scope(tmp_path, monkeypatch, gcloud):
     assert store.history_for("a") == []
     with pytest.raises(CaseOutOfScope):
         store.history_for("b")
+
+
+def test_per_case_rate_rule_in_cli_is_advisory_until_armed(tmp_path, monkeypatch, capsys):
+    path = case_file(tmp_path, "stable", passes=1, scored=3, baseline_runs=21, baseline_passes=21)
+    args = ["suite", "--case-result", str(path)]
+
+    assert main(args) == 0
+    out = capsys.readouterr().out
+    assert "**GREEN**" in out
+    assert "per-case rate advisory" in out and "EVAL_CASE_RATE_ARMED" in out
+
+    monkeypatch.setenv("EVAL_CASE_RATE_ARMED", "0")
+    assert main(args) == 0
+    for spelling in ("1", "true", "YES"):
+        monkeypatch.setenv("EVAL_CASE_RATE_ARMED", spelling)
+        assert main(args) == 1, spelling
+
+    # Tightening alpha below p=0.0109 lets the same case stay green.
+    monkeypatch.setenv("EVAL_CASE_RATE_ALPHA", "0.005")
+    assert main(args) == 0
+
+
+def test_per_case_rate_rule_composes_end_to_end_with_store(kanban_task, tmp_path, monkeypatch):
+    """`bench-gate case` records baseline_runs/baseline_passes from the store,
+    and `bench-gate suite` reads them for the per-case rate rule."""
+    monkeypatch.setenv("JUDGE_MODEL", JUDGE)
+    monkeypatch.setenv("BOOTSTRAP_ADMITTED", "agent-kanban-smoke")
+    monkeypatch.setenv("EVAL_CASE_RATE_ARMED", "1")
+    store = store_with(tmp_path, baseline_line("agent-kanban-smoke", runs=21, passes=21))
+    out = tmp_path / "case.json"
+    # 1 pass + 2 fails (does not collapse on rung 4, passes 1/3).
+    runs = [FIXTURE_RUNS / GREEN_RUNS[0], FIXTURE_RUNS / RED_RUNS[0], FIXTURE_RUNS / RED_RUNS[1]]
+    doc = graded_case(kanban_task, runs, out, store)
+    assert doc["admitted"] is True
+    assert doc["rung_name"] == "GREEN" and not doc["blocking"]
+    assert (doc["baseline_runs"], doc["baseline_passes"]) == (21, 21)
+
+    assert main(["suite", "--case-result", str(out), "--baseline-dir", str(store)]) == 1
+

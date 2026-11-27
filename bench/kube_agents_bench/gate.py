@@ -91,6 +91,8 @@ from kube_agents_bench.cases import CaseSpecError, load_case
 from kube_agents_bench.scoring import (
     DEFAULT_AGGREGATE_MARGIN,
     DEFAULT_AGGREGATE_MIN_SCORED,
+    DEFAULT_CASE_RATE_ALPHA,
+    DEFAULT_CASE_RATE_MIN_BASELINE,
     DEFAULT_CORRECTNESS_FLOOR,
     DEFAULT_JUDGED_MARGIN,
     DEFAULT_JUDGED_METRICS,
@@ -168,6 +170,12 @@ SUITE_HEADLINES = {
 #: ``EVAL_AGGREGATE_ARMED=1`` line in the presubmit's job config, and the
 #: unset default is what a laptop run and every test see.
 AGGREGATE_ARMED_ENV = "EVAL_AGGREGATE_ARMED"
+#: Same opt-in switch for the per-case failure-rate rule (Fisher's exact test
+#: against each case's own baseline window). Advisory by default so runs show
+#: when it would fire before any Prow job arms it.
+CASE_RATE_ARMED_ENV = "EVAL_CASE_RATE_ARMED"
+CASE_RATE_ALPHA_ENV = "EVAL_CASE_RATE_ALPHA"
+CASE_RATE_MIN_BASELINE_ENV = "EVAL_CASE_RATE_MIN_BASELINE"
 _TRUTHY = frozenset({"1", "true", "yes"})
 
 #: The verdict table's two evidence columns, shown together once a store is
@@ -280,6 +288,11 @@ def _store_configured(args: argparse.Namespace) -> bool:
 def _aggregate_armed() -> bool:
     """Whether the suite aggregate may red the job. See :data:`AGGREGATE_ARMED_ENV`."""
     return os.environ.get(AGGREGATE_ARMED_ENV, "").strip().lower() in _TRUTHY
+
+
+def _case_rate_armed() -> bool:
+    """Whether the per-case failure-rate rule may red the job. See :data:`CASE_RATE_ARMED_ENV`."""
+    return os.environ.get(CASE_RATE_ARMED_ENV, "").strip().lower() in _TRUTHY
 
 
 def _record_decided(cases: list[dict[str, Any]]) -> bool:
@@ -806,6 +819,9 @@ def _cmd_suite(args: argparse.Namespace) -> int:
         margin=args.margin,
         min_scored=args.min_scored,
         armed=_aggregate_armed(),
+        case_rate_alpha=args.case_rate_alpha,
+        case_rate_min_baseline=args.case_rate_min_baseline,
+        case_rate_armed=_case_rate_armed(),
     )
 
     # BOOTSTRAP_ADMITTED is hand-edited in hack/eval/blocking-roster.txt, and a
@@ -1203,6 +1219,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         help=(
             "scored repetitions the aggregate needs before it may block; "
             "below this it is reported but advisory (default: %(default)s)"
+        ),
+    )
+    suite.add_argument(
+        "--case-rate-alpha",
+        type=float,
+        default=_env_float(CASE_RATE_ALPHA_ENV, DEFAULT_CASE_RATE_ALPHA),
+        help=(
+            "one-sided Fisher exact p-value cutoff for the per-case failure-rate "
+            "rule (default: %(default)s)"
+        ),
+    )
+    suite.add_argument(
+        "--case-rate-min-baseline",
+        type=int,
+        default=_env_int(CASE_RATE_MIN_BASELINE_ENV, DEFAULT_CASE_RATE_MIN_BASELINE),
+        help=(
+            "baseline runs a case needs before the per-case failure-rate rule "
+            "evaluates it (default: %(default)s)"
         ),
     )
     suite.add_argument(
