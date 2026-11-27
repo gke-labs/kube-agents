@@ -261,7 +261,10 @@ def seed(audit_report, audit_id, mark, repo, now):
     ring_name = f"{stamp_of(audit_report, reported)}.json"
     # The oldest real entries to move aside, so the plant and one real run
     # landing during the case still fit the ring and no real run is pruned.
-    aside = real_runs[: max(0, len(real_runs) + 2 - audit_report.REPORT_HISTORY)]
+    # Sized by every `*.json` in runs/, which is what the file store's prune
+    # after `write_report` counts; chosen from the stamps alone, oldest first.
+    ring_files = len(list(runs.glob("*.json"))) if runs.is_dir() else 0
+    aside = real_runs[: max(0, ring_files + 2 - audit_report.REPORT_HISTORY)]
     # Built, and so checked, before anything on disk changes.
     data = planted_document(audit_report, audit_id, mark)
     # Every directory the seed is about to create, the store's missing parents

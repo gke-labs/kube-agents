@@ -561,3 +561,20 @@ def test_a_file_in_the_ring_that_is_no_stamp_is_not_a_run(store):
     plant.seed(audit_report, AUDIT, MARK, GITOPS, NOW)
     plant.teardown(audit_report, AUDIT, MARK)
     assert snapshot(store) == before
+
+
+def test_a_full_ring_with_non_stamp_files_loses_no_real_run(store):
+    # The file store's prune after write_report keeps the newest
+    # REPORT_HISTORY of every runs/*.json, stamp or not, so the room the seed
+    # makes is sized by every file there.
+    names = full_ring()
+    for extra in ("zz-notes.json", "zz-other.json"):
+        (stream() / "runs" / extra).write_text("{}")
+    before = snapshot(store)
+    plant.seed(audit_report, AUDIT, MARK, GITOPS, NOW)
+    held = {p.name for p in (stream() / "runs").glob("*.json")} | {
+        p.name for p in (stream() / plant.RING_ASIDE).glob("*.json")
+    }
+    assert set(names) <= held
+    plant.teardown(audit_report, AUDIT, MARK)
+    assert snapshot(store) == before
