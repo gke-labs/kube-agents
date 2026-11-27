@@ -790,7 +790,7 @@ func TestCredentialProxyOffClusterOperatorSkipsStandbyAndHandoff(t *testing.T) {
 				OperatorNamespace: tc.operatorNamespace,
 			}
 
-			req, err := r.reconcileCredentialProxy(context.Background(), agent, brokerTestPolicyHash, nil, allBrokerCallersOwned, credentialProxyProfileConfig{})
+			req, err := r.reconcileCredentialProxy(context.Background(), agent, brokerTestPolicyHash, nil, allBrokerCallersOwned, credentialProxyProfileRead{})
 			if err != nil {
 				t.Fatalf("reconcileCredentialProxy: %v", err)
 			}
@@ -1011,7 +1011,7 @@ func TestCredentialProxyLegacyUpgradeUsesRecreateUntilStandbyReady(t *testing.T)
 		OperatorNamespace: "kubeagents-system",
 	}
 
-	if _, err := r.reconcileCredentialProxy(context.Background(), agent, brokerTestPolicyHash, nil, allBrokerCallersOwned, credentialProxyProfileConfig{}); err != nil {
+	if _, err := r.reconcileCredentialProxy(context.Background(), agent, brokerTestPolicyHash, nil, allBrokerCallersOwned, credentialProxyProfileRead{}); err != nil {
 		t.Fatalf("reconcile with legacy pod: %v", err)
 	}
 	dep := &appsv1.Deployment{}
@@ -1036,7 +1036,7 @@ func TestCredentialProxyLegacyUpgradeUsesRecreateUntilStandbyReady(t *testing.T)
 	if err := cl.Delete(context.Background(), legacyPod); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.reconcileCredentialProxy(context.Background(), agent, brokerTestPolicyHash, nil, allBrokerCallersOwned, credentialProxyProfileConfig{}); err != nil {
+	if _, err := r.reconcileCredentialProxy(context.Background(), agent, brokerTestPolicyHash, nil, allBrokerCallersOwned, credentialProxyProfileRead{}); err != nil {
 		t.Fatalf("reconcile after legacy pod deleted: %v", err)
 	}
 	if err := cl.Get(context.Background(), depKey, dep); err != nil {

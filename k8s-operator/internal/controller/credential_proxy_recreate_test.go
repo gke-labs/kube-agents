@@ -357,7 +357,7 @@ func TestCredentialProxyOffClusterAutoReconcileSkipsControlSecretAndMounts(t *te
 		Build()
 	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
 
-	requeue, err := r.reconcileCredentialProxy(context.Background(), agent, brokerTestPolicyHash, nil, allBrokerCallersOwned, credentialProxyProfileConfig{})
+	requeue, err := r.reconcileCredentialProxy(context.Background(), agent, brokerTestPolicyHash, nil, allBrokerCallersOwned, credentialProxyProfileRead{})
 	if err != nil {
 		t.Fatalf("reconcileCredentialProxy off-cluster auto failed: %v", err)
 	}

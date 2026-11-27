@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/nats-io/nkeys"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -35,9 +37,10 @@ import (
 //   - the CA bundle's copy in the profile namespace, for a worker to verify
 //     kube-proxy with.
 //
-// Worker pods get no KUBE_PROXY_URL and the profile namespace's fence opens no
-// egress to kube-proxy, so no worker calls it. Nothing renders without a
-// profile identity.
+// The peer and the profile namespace's objects wait for that namespace's
+// fence. Worker pods get no KUBE_PROXY_URL and the profile namespace's fence
+// opens no egress to kube-proxy, so no worker calls it. Nothing renders
+// without a profile identity.
 const (
 	// kubeProxyProfilePodReadComponent and kubeProxyProfileCABundleComponent
 	// are the a2a component labels on kube-proxy's objects in the profile
@@ -54,7 +57,20 @@ const (
 	// kubeProxyTaskLifetimeCeiling is the longest lifetime ceiling the
 	// kube-proxy binary starts with: taskgate's maxLifetimeCeiling.
 	kubeProxyTaskLifetimeCeiling = 7 * 24 * time.Hour
+
+	// kubeProxyContainerName is the kube-proxy Deployment's one container.
+	kubeProxyContainerName = "kube-proxy"
 )
+
+// kubeProxyGateEnvVars are the variables the kube-proxy binary's task
+// credential gate reads (kube-proxy/taskgate), which are the ones
+// credentialProxyProfileEnv renders.
+var kubeProxyGateEnvVars = []string{
+	credentialProxyProfileAudienceEnvVar,
+	credentialProxyProfileIdentitiesEnvVar,
+	credentialProxyTaskSigningKeysEnvVar,
+	credentialProxyTaskCredentialMaxLifetimeEnvVar,
+}
 
 // kubeProxyWorkerUser matches an identity map key the kube-proxy binary
 // accepts: taskgate's serviceAccountUser.
@@ -132,14 +148,74 @@ func (r *PlatformAgentReconciler) kubeProxyProfileGateFor(ctx context.Context, a
 	return gate
 }
 
+// kubeProxyGateEnvFor is the gate this pass renders from and its environment.
+// With the profile configuration read, both come from it
+// (kubeProxyProfileGateFor). With the read failed, the environment is the
+// gate variables the live Deployment carries, unchanged and in its order, and
+// the gate is the zero value: the pod template stays as it is, so a fault in
+// reading profiles neither turns the gate off nor rolls kube-proxy, and the
+// rest of kube-proxy (its certificate, CA bundle, image, scope) reconciles as
+// on any pass. No Deployment yet renders no gate. The Deployment is read
+// uncached, so a gate the pass before applied is never missed.
+func (r *PlatformAgentReconciler) kubeProxyGateEnvFor(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profileRead credentialProxyProfileRead) (credentialProxyProfileConfig, []corev1.EnvVar, error) {
+	if profileRead.err == nil {
+		gate := r.kubeProxyProfileGateFor(ctx, agent, profileRead.config)
+		return gate, kubeProxyProfileEnv(gate), nil
+	}
+	live := &appsv1.Deployment{}
+	if err := r.a2aReader().Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: kubeProxyName(agent)}, live); err != nil {
+		if apierrors.IsNotFound(err) {
+			return credentialProxyProfileConfig{}, nil, nil
+		}
+		return credentialProxyProfileConfig{}, nil, fmt.Errorf("failed to read kube-proxy's Deployment to keep its task credential gate while the profile configuration is unreadable: %w", err)
+	}
+	carried := kubeProxyLiveGateEnv(live)
+	logf.FromContext(ctx).Info("the profile configuration could not be read; kube-proxy keeps the task credential gate it runs with",
+		"name", agent.Name, "namespace", agent.Namespace, "gateVariables", len(carried), "error", profileRead.err.Error())
+	return credentialProxyProfileConfig{}, carried, nil
+}
+
+// kubeProxyLiveGateEnv is the gate's variables on a kube-proxy Deployment, in
+// the order it carries them.
+func kubeProxyLiveGateEnv(dep *appsv1.Deployment) []corev1.EnvVar {
+	var out []corev1.EnvVar
+	for _, c := range dep.Spec.Template.Spec.Containers {
+		if c.Name != kubeProxyContainerName {
+			continue
+		}
+		for _, env := range c.Env {
+			if slices.Contains(kubeProxyGateEnvVars, env.Name) {
+				out = append(out, env)
+			}
+		}
+	}
+	return out
+}
+
+// kubeProxyProfilePeerFenced reports whether the profile namespace's fence is
+// in place, which kube-proxy's peer for it waits on, as the bus's and
+// LiteLLM's do: a policy admitting profile pods is not applied over pods
+// their own fence doesn't yet confine. A read failure withholds the peer and
+// stops nothing else (profileNamespaceFailure). kube-proxy renders ahead of
+// the step that applies the fence, so the peer follows it by one pass.
+func (r *PlatformAgentReconciler) kubeProxyProfilePeerFenced(ctx context.Context, agent *agentv1alpha1.PlatformAgent) bool {
+	fenced, err := r.profileFenced(ctx, agent)
+	if err != nil {
+		r.profileNamespaceFailure(ctx, agent, "read for kube-proxy's policy", err)
+	}
+	return fenced
+}
+
 // withKubeProxyProfilePeer adds the profile namespace to kube-proxy's ingress
-// fence, on the proxy port, when the gate renders. Namespace-wide, as the
+// fence, on the proxy port, when admit says the gate renders and the profile
+// namespace is fenced (kubeProxyProfilePeerFenced). Namespace-wide, as the
 // broker admits it (credentialProxyProfilePeer): TokenReview, the profile
 // audience, the identity map and the task credential are what a peer has to
 // pass. The profile namespace's own fence opens no egress to kube-proxy, so
-// the peer admits nothing until that rule lands with the workers' switch.
-func withKubeProxyProfilePeer(np *networkingv1.NetworkPolicy, agent *agentv1alpha1.PlatformAgent, gate credentialProxyProfileConfig) *networkingv1.NetworkPolicy {
-	if gate.enabled() && len(np.Spec.Ingress) > 0 {
+// where NetworkPolicy is enforced the peer admits nothing until that rule
+// lands with the workers' switch.
+func withKubeProxyProfilePeer(np *networkingv1.NetworkPolicy, agent *agentv1alpha1.PlatformAgent, admit bool) *networkingv1.NetworkPolicy {
+	if admit && len(np.Spec.Ingress) > 0 {
 		np.Spec.Ingress[0].From = append(np.Spec.Ingress[0].From, profileNamespacePeer(agent))
 	}
 	return np
@@ -181,12 +257,30 @@ func buildKubeProxyProfileCABundle(agent *agentv1alpha1.PlatformAgent, data map[
 	}
 }
 
+// reconcileKubeProxyProfileObjects applies kube-proxy's objects in the profile
+// namespace when gate renders and that namespace is fenced, the rule the
+// broker's pod read there follows (reconcileCredentialBrokerProfilePodRead).
+// A failure is the profile namespace's: logged, written as an Event, and no
+// cost to the agent's own namespace (profileNamespaceFailure).
+func (r *PlatformAgentReconciler) reconcileKubeProxyProfileObjects(ctx context.Context, agent *agentv1alpha1.PlatformAgent, gate credentialProxyProfileConfig) {
+	if !gate.enabled() {
+		return
+	}
+	fenced, err := r.profileFenced(ctx, agent)
+	if err == nil && fenced {
+		err = r.reconcileKubeProxyProfileNamespace(ctx, agent)
+	}
+	if err != nil {
+		r.profileNamespaceFailure(ctx, agent, "apply kube-proxy's pod-read Role or CA bundle copy", err)
+	}
+}
+
 // reconcileKubeProxyProfileNamespace applies kube-proxy's objects in the
 // profile namespace: the pod-read Role and binding, and the CA bundle's copy.
-// reconcileKubeProxy calls it every pass the gate renders, after
-// ensureKubeProxyCABundle has applied the bundle it copies, so a rotated CA
-// reaches the copy in the pass that rotates it. The bundle is read uncached,
-// as copyProfileCABundle reads the bus's.
+// It runs every pass the gate renders, after ensureKubeProxyCABundle has
+// applied the bundle it copies, so a rotated CA reaches the copy in the pass
+// that rotates it. The bundle is read uncached, as copyProfileCABundle reads
+// the bus's.
 func (r *PlatformAgentReconciler) reconcileKubeProxyProfileNamespace(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
 	namespace := profileNamespaceName(agent)
 	for _, obj := range []client.Object{

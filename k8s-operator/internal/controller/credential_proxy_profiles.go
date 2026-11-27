@@ -96,6 +96,16 @@ type credentialProxyProfileConfig struct {
 	Identities []credentialProxyProfileIdentity
 }
 
+// credentialProxyProfileRead is one pass's reading of the profile
+// configuration (credentialProxyProfileConfigFor), for kube-proxy and then the
+// broker. A failed reading stops the pass at the broker, where it always has;
+// kube-proxy and the shell sandbox before it reconcile regardless
+// (kubeProxyGateEnvFor).
+type credentialProxyProfileRead struct {
+	config credentialProxyProfileConfig
+	err    error
+}
+
 // enabled reports whether there is a profile caller to confer the role on.
 func (c credentialProxyProfileConfig) enabled() bool {
 	return len(c.Identities) > 0

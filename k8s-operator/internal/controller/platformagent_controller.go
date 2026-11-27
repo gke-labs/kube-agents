@@ -1491,12 +1491,14 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// The profile role (#3889): the AgentProfile identities and the
 	// task-signing public key, or nothing on an install without profiles.
 	// Read once, here, for kube-proxy's task credential gate and the broker's
-	// profile role in 11, so the two render one identity map and one key.
-	brokerProfiles, err := r.credentialProxyProfileConfigFor(ctx, renderAgent)
+	// profile role in 11, so the two render one identity map and one key. A
+	// failed read is the broker step's to return, as it was when the broker
+	// read it: kube-proxy and the shell sandbox reconcile first, and
+	// kube-proxy keeps the gate it is running with.
+	var brokerProfiles credentialProxyProfileRead
+	brokerProfiles.config, brokerProfiles.err = r.credentialProxyProfileConfigFor(ctx, renderAgent)
+	kubeProxyGate, err := r.reconcileKubeProxy(ctx, renderAgent, otlpEndpoint, otlpDisabled, brokerProfiles)
 	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if err := r.reconcileKubeProxy(ctx, renderAgent, otlpEndpoint, otlpDisabled, brokerProfiles); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -1646,6 +1648,10 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// The A2A stack: NATS, the auth callout, the gateway, the capability
 	// verifier, the provisioning Job and the tiers. Every install renders it.
 	a2aState, err := r.reconcileA2A(ctx, renderAgent, homeRec)
+	// kube-proxy's pod read and CA bundle copy in the profile namespace,
+	// after the pass that applies that namespace's fence, which they wait for
+	// as the broker's pod read does.
+	r.reconcileKubeProxyProfileObjects(ctx, renderAgent, kubeProxyGate)
 	// The A2A stack ran on the render copy and recorded what it resolved in
 	// that copy's status: the bus's server count, a migration's run record
 	// and its phases, the conditions it sets directly. The status writers
@@ -3889,9 +3895,10 @@ func (r *PlatformAgentReconciler) awaitStatefulSetGone(ctx context.Context, key 
 // business knowing where the relays run. credential_proxy_manifests.go carries
 // the reasoning for why the pod is its own.
 //
-// profiles is the profile role's configuration, the pass's one reading of it
+// profileRead is the pass's one reading of the profile role's configuration
 // (credentialProxyProfileConfigFor), which kube-proxy's gate rendered from too.
-func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, agent *agentv1alpha1.PlatformAgent, policyHash string, agentPlugins []*agentv1alpha1.AgentPlugin, owned brokerCallerOwnership, profiles credentialProxyProfileConfig) (time.Duration, error) {
+// A failed reading is returned here, before the broker's Deployment renders.
+func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, agent *agentv1alpha1.PlatformAgent, policyHash string, agentPlugins []*agentv1alpha1.AgentPlugin, owned brokerCallerOwnership, profileRead credentialProxyProfileRead) (time.Duration, error) {
 	if credentialProxyActiveStandby(agent) && r.canControlBroker() {
 		if err := r.ensureCredentialProxyControlSecret(ctx, agent); err != nil {
 			return 0, fmt.Errorf("failed to ensure credential proxy control Secret: %w", err)
@@ -3941,6 +3948,10 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, 
 	// reaching a container that never restarts. (On a Slack-armed next install
 	// the Slack pair is read by the A2A gateway instead, which reconcileA2A
 	// stamps.)
+	if profileRead.err != nil {
+		return 0, profileRead.err
+	}
+	profiles := profileRead.config
 	autopilot, recorded, err := r.credentialProxyAutopilot(ctx, agent)
 	if err != nil {
 		return 0, err

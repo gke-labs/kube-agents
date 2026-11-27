@@ -230,6 +230,14 @@ func buildKubeProxyDeployment(agent *agentv1alpha1.PlatformAgent, otlpEndpoint s
 // gate's environment for gate (kubeProxyProfileEnv); the zero value renders
 // none.
 func buildKubeProxyDeploymentForProfiles(agent *agentv1alpha1.PlatformAgent, otlpEndpoint string, otlpDisabled bool, tlsCertHash string, gate credentialProxyProfileConfig) *appsv1.Deployment {
+	return buildKubeProxyDeploymentWithGateEnv(agent, otlpEndpoint, otlpDisabled, tlsCertHash, kubeProxyProfileEnv(gate))
+}
+
+// buildKubeProxyDeploymentWithGateEnv is kube-proxy with gateEnv as its task
+// credential gate's environment: what kubeProxyProfileEnv renders, or what a
+// live Deployment carries when the profile configuration could not be read
+// (kubeProxyGateEnvFor).
+func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otlpEndpoint string, otlpDisabled bool, tlsCertHash string, gateEnv []corev1.EnvVar) *appsv1.Deployment {
 	saName := agentServiceAccountName(agent)
 	podLabels := commonLabels(agent)
 	for k, v := range kubeProxySelector(agent) {
@@ -289,7 +297,7 @@ func buildKubeProxyDeploymentForProfiles(agent *agentv1alpha1.PlatformAgent, otl
 			corev1.EnvVar{Name: "CREDENTIAL_PROXY_SESSION_CALLERS", Value: a2aSessionBrokerCaller(agent)},
 		)
 	}
-	envVars = append(envVars, kubeProxyProfileEnv(gate)...)
+	envVars = append(envVars, gateEnv...)
 	envVars = append(envVars, kubeProxyOTelEnvVars(agent, otlpEndpoint, otlpDisabled)...)
 	// spec.scope.exclude.clusters: kube-proxy refuses every request to an excluded
 	// cluster's API from the same scope.json the credential broker reads, and checks
@@ -382,7 +390,7 @@ func buildKubeProxyDeploymentForProfiles(agent *agentv1alpha1.PlatformAgent, otl
 	}
 
 	container := corev1.Container{
-		Name:            "kube-proxy",
+		Name:            kubeProxyContainerName,
 		Image:           resolveKubeProxyImage(),
 		ImagePullPolicy: pullPolicy,
 		Env:             envVars,
@@ -745,17 +753,24 @@ func buildKubeProxyPodReadRoleBinding(agent *agentv1alpha1.PlatformAgent) *rbacv
 	return binding
 }
 
-// reconcileKubeProxy applies kube-proxy. profiles is the value the credential
-// broker's profile role renders from in the same pass
-// (credentialProxyProfileConfigFor); kube-proxy's task credential gate, its
-// profile peer and its objects in the profile namespace render from it too
-// (kube_proxy_profiles.go), and from nothing on an install without profiles.
-func (r *PlatformAgentReconciler) reconcileKubeProxy(ctx context.Context, agent *agentv1alpha1.PlatformAgent, otlpEndpoint string, otlpDisabled bool, profiles credentialProxyProfileConfig) error {
+// reconcileKubeProxy applies kube-proxy. profileRead is the reading the
+// credential broker's profile role renders from in the same pass
+// (credentialProxyProfileConfigFor); kube-proxy's task credential gate and its
+// profile peer render from it too (kube_proxy_profiles.go), and from nothing
+// on an install without profiles. It returns the gate it rendered from, for
+// reconcileKubeProxyProfileObjects: the zero value when it rendered none, and
+// when the reading failed and the live Deployment's gate was carried over.
+func (r *PlatformAgentReconciler) reconcileKubeProxy(ctx context.Context, agent *agentv1alpha1.PlatformAgent, otlpEndpoint string, otlpDisabled bool, profileRead credentialProxyProfileRead) (credentialProxyProfileConfig, error) {
+	none := credentialProxyProfileConfig{}
 	tlsHash, err := r.ensureKubeProxyTLSSecret(ctx, agent)
 	if err != nil {
-		return err
+		return none, err
 	}
-	gate := r.kubeProxyProfileGateFor(ctx, agent, profiles)
+	gate, gateEnv, err := r.kubeProxyGateEnvFor(ctx, agent, profileRead)
+	if err != nil {
+		return none, err
+	}
+	admitProfiles := len(gateEnv) > 0 && r.kubeProxyProfilePeerFenced(ctx, agent)
 
 	objs := []client.Object{
 		// Before the Deployment: its pods refuse every pod-token request
@@ -763,30 +778,22 @@ func (r *PlatformAgentReconciler) reconcileKubeProxy(ctx context.Context, agent 
 		buildKubeProxyPodReadRole(agent),
 		buildKubeProxyPodReadRoleBinding(agent),
 		buildKubeProxyService(agent),
-		buildKubeProxyDeploymentForProfiles(agent, otlpEndpoint, otlpDisabled, tlsHash, gate),
+		buildKubeProxyDeploymentWithGateEnv(agent, otlpEndpoint, otlpDisabled, tlsHash, gateEnv),
 		buildKubeProxyPDB(agent),
-		withKubeProxyProfilePeer(buildKubeProxyNetworkPolicy(agent), agent, gate),
+		withKubeProxyProfilePeer(buildKubeProxyNetworkPolicy(agent), agent, admitProfiles),
 	}
 	for _, obj := range objs {
 		if err := ctrl.SetControllerReference(agent, obj, r.Scheme); err != nil {
-			return fmt.Errorf("failed to set controller reference on kube-proxy %T %s/%s: %w", obj, obj.GetNamespace(), obj.GetName(), err)
+			return none, fmt.Errorf("failed to set controller reference on kube-proxy %T %s/%s: %w", obj, obj.GetNamespace(), obj.GetName(), err)
 		}
 		if pdb, isPDB := obj.(*policyv1.PodDisruptionBudget); isPDB {
 			if err := r.clearForeignPDBBudgetField(ctx, pdb); err != nil {
-				return err
+				return none, err
 			}
 		}
 		if err := r.applyManaged(ctx, agent, obj); err != nil {
-			return fmt.Errorf("failed to apply kube-proxy %T %s/%s: %w", obj, obj.GetNamespace(), obj.GetName(), err)
+			return none, fmt.Errorf("failed to apply kube-proxy %T %s/%s: %w", obj, obj.GetNamespace(), obj.GetName(), err)
 		}
 	}
-	// After the agent namespace's objects, under the profile-namespace rule
-	// (profileNamespaceFailure): a failure there is logged and costs the
-	// agent's own namespace nothing.
-	if gate.enabled() {
-		if err := r.reconcileKubeProxyProfileNamespace(ctx, agent); err != nil {
-			r.profileNamespaceFailure(ctx, agent, "apply kube-proxy's pod-read Role or CA bundle copy", err)
-		}
-	}
-	return nil
+	return gate, nil
 }

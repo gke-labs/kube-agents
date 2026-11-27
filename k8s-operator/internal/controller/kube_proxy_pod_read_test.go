@@ -86,7 +86,7 @@ func TestKubeProxyPodReadRBACRendersAndSurvivesTheSweep(t *testing.T) {
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent).
 		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
 	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-	if err := r.reconcileKubeProxy(ctx, agent, "", true, credentialProxyProfileConfig{}); err != nil {
+	if _, err := r.reconcileKubeProxy(ctx, agent, "", true, credentialProxyProfileRead{}); err != nil {
 		t.Fatal(err)
 	}
 	key := types.NamespacedName{Namespace: agent.Namespace, Name: kubeProxyPodReadName(agent)}
