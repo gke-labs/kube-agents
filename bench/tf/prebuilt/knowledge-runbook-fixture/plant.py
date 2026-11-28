@@ -614,17 +614,14 @@ class Stack:
         self.require_inputs()
         shas = self.check_gitops_preflight()
         namespace_exists = self.check_namespace_preflight()
-        wrote = False
         try:
-            wrote = True
             self.commit_gitops(shas)
             self.apply_workload(namespace_exists)
         except Exception:
-            if wrote:
-                try:
-                    self.teardown()
-                except Exception as cleanup_exc:  # noqa: BLE001
-                    log(f"cleanup after failed plant failed: {cleanup_exc}")
+            try:
+                self.teardown()
+            except Exception as cleanup_exc:  # noqa: BLE001
+                log(f"cleanup after failed plant failed: {cleanup_exc}")
             raise
 
     def teardown(self) -> None:

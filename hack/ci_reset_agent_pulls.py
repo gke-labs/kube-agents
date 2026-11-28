@@ -38,7 +38,10 @@ What goes, and what stays:
   obtainability-major-pdb-auto-pr's fix manual on that project at every run.
   It names the four files of the payments HelmRelease directory that
   bench/tf/prebuilt/context-repository-owns-the-fix plants for
-  remediation-context-repository-owns-the-fix. It also names the Config
+  remediation-context-repository-owns-the-fix, and the five files that
+  bench/tf/prebuilt/knowledge-runbook-fixture plants for the
+  runbook-lookup-* cases (clusters/platform-agent-host/runbook-eval/order-api.yaml
+  and four files under knowledge/runbook/). It also names the Config
   Connector declaration that bench/tf/prebuilt/kcc-stalled-declaration
   plants for fleet-audit-manifest-fix-names-stalled-config-connector, at
   clusters/<seeded-a cluster>/provisioning/pinned-inference-pool.yaml; a

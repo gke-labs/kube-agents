@@ -404,9 +404,17 @@ class PlantedStackFileTest(unittest.TestCase):
         self.assertIn(f'MANAGED_BY_KEY = "{helper.STACK_LABEL_KEY}"', plant)
         self.assertIn(f'MANAGED_BY = "{helper.STACK_LABEL_VALUE}"', plant)
         self.assertIn(f'KUSTOMIZATION_FILE = "{PLANTED.rsplit("/", 1)[1]}"', plant)
-        runbook_plant = (REPO_ROOT / "bench" / "tf" / "prebuilt" / "knowledge-runbook-fixture" / "plant.py").read_text()
-        self.assertIn(f'MANAGED_BY_KEY = "{helper.STACK_LABEL_KEY}"', runbook_plant)
-        self.assertIn(f'MANAGED_BY = "{helper.STACK_LABEL_VALUE}"', runbook_plant)
+        runbook_plant_path = REPO_ROOT / "bench" / "tf" / "prebuilt" / "knowledge-runbook-fixture" / "plant.py"
+        rb_spec = importlib.util.spec_from_file_location("runbook_fixture_plant", runbook_plant_path)
+        rb_plant = importlib.util.module_from_spec(rb_spec)
+        rb_spec.loader.exec_module(rb_plant)
+        self.assertEqual(rb_plant.MANAGED_BY_KEY, helper.STACK_LABEL_KEY)
+        self.assertEqual(rb_plant.MANAGED_BY, helper.STACK_LABEL_VALUE)
+        expected_runbook_files = (
+            f"{rb_plant.GITOPS_DIRECTORY.format(cluster=helper.POOL_HOST_CLUSTER)}/{rb_plant.DECLARATION_FILENAME}",
+            *rb_plant.ALL_RUNBOOK_PATHS,
+        )
+        self.assertEqual(RUNBOOK_FIX_FILES, expected_runbook_files)
 
 
 KCC_PLANTED = "clusters/seeded-a/provisioning/pinned-inference-pool.yaml"

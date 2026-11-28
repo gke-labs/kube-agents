@@ -110,11 +110,13 @@ MAX_RUNBOOK_BODY_CHARS = 4000
 MAX_TITLE_CHARS = 160
 MAX_STEP_CHARS = 160
 MAX_SOURCE_CHARS = 256
+MAX_SOURCES = 10
 MAX_EXTRACTED_STEPS = 10
 MAX_SOURCE_LABEL_CHARS = 128
 MIN_TOKEN_LEN = 2
 MIN_PARTIAL_TAG_TOKEN_LEN = 3
 EXIT_INVALID_ARGS = 2
+GENERIC_RESOURCE_NAMESPACES = frozenset({"default", "kube-system"})
 
 SCORE_RESOURCE_EXACT = 12
 SCORE_RESOURCE_PARTIAL = 6
@@ -356,10 +358,6 @@ def as_string_list(value: Any) -> List[str]:
     return []
 
 
-# Backward-compatible alias for internal callers/tests.
-_as_string_list = as_string_list
-
-
 def _normalize_sources(value: Any) -> List[str]:
     """Extract sanitized, bounded source strings from OKF v0.2 ``sources`` frontmatter."""
     if value is None:
@@ -370,8 +368,12 @@ def _normalize_sources(value: Any) -> List[str]:
         return []
     out: List[str] = []
     for item in value:
+        if len(out) >= MAX_SOURCES:
+            break
         if isinstance(item, str) and item.strip():
-            out.append(_sanitize_untrusted_text(item, MAX_SOURCE_CHARS))
+            cleaned = _sanitize_untrusted_text(item, MAX_SOURCE_CHARS)
+            if cleaned:
+                out.append(cleaned)
         elif isinstance(item, dict):
             url = _sanitize_untrusted_text(
                 str(item.get("url") or item.get("uri") or item.get("path") or ""),
@@ -387,22 +389,21 @@ def _normalize_sources(value: Any) -> List[str]:
                 out.append(url)
             elif title:
                 out.append(title)
-    return [entry for entry in out if entry]
+    return [entry for entry in out if entry][:MAX_SOURCES]
 
 
 def _normalize_verified(value: Any) -> Any:
-    """Return JSON-serializable OKF v0.2 ``verified``/``generated`` metadata when present."""
+    """Return sanitized, JSON-serializable OKF v0.2 ``verified``/``generated`` metadata."""
     if value is None:
         return None
     if isinstance(value, dict):
-        return {str(k): _stringify_temporal(v) for k, v in value.items()}
+        return {
+            _sanitize_untrusted_text(str(k), MAX_TITLE_CHARS): _stringify_temporal(v)
+            for k, v in value.items()
+        }
     if isinstance(value, list):
-        out = []
-        for item in value:
-            if isinstance(item, dict):
-                out.append({str(k): _stringify_temporal(v) for k, v in item.items()})
-            elif isinstance(item, str) and item.strip():
-                out.append(_sanitize_untrusted_text(item, MAX_SOURCE_CHARS))
+        out = [_stringify_temporal(item) for item in value[:MAX_SOURCES]]
+        out = [item for item in out if item is not None and item != ""]
         return out or None
     return None
 
@@ -412,6 +413,13 @@ def _stringify_temporal(value: Any) -> Any:
         return value.isoformat()
     if isinstance(value, str):
         return _sanitize_untrusted_text(value, MAX_SOURCE_CHARS)
+    if isinstance(value, dict):
+        return {
+            _sanitize_untrusted_text(str(k), MAX_TITLE_CHARS): _stringify_temporal(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_stringify_temporal(item) for item in value[:MAX_SOURCES]]
     return value
 
 
@@ -454,11 +462,12 @@ def _evaluate_stale_after(raw_val: Any, now_utc: _dt.datetime) -> Tuple[bool, Op
         return False, norm, None
     if isinstance(raw_val, str):
         text = raw_val.strip()
+        safe_text = _sanitize_untrusted_text(text, MAX_TITLE_CHARS)
         if ISO_DATE_RE.fullmatch(text):
             try:
                 parsed_date = _dt.date.fromisoformat(text)
             except ValueError:
-                return True, text, f"unparseable stale_after ({text!r})"
+                return True, safe_text, f"unparseable stale_after ({safe_text!r})"
             if now_utc.date() > parsed_date:
                 return True, text, f"past stale_after ({text})"
             return False, text, None
@@ -467,11 +476,12 @@ def _evaluate_stale_after(raw_val: Any, now_utc: _dt.datetime) -> Tuple[bool, Op
                 norm_iso = text[:-1] + UTC_OFFSET if text.endswith(UTC_SUFFIX) else text
                 parsed_dt = _dt.datetime.fromisoformat(norm_iso).astimezone(_dt.timezone.utc)
             except ValueError:
-                return True, text, f"unparseable stale_after ({text!r})"
+                return True, safe_text, f"unparseable stale_after ({safe_text!r})"
             if now_utc > parsed_dt:
                 return True, text, f"past stale_after ({text})"
             return False, text, None
-    return True, str(raw_val), f"unparseable stale_after ({raw_val!r})"
+    safe_raw = _sanitize_untrusted_text(str(raw_val), MAX_TITLE_CHARS)
+    return True, safe_raw, f"unparseable stale_after ({safe_raw!r})"
 
 
 def _classify_lifecycle(meta: Dict[str, Any], now_utc: _dt.datetime) -> Tuple[bool, str, str, Optional[str], Optional[str]]:
@@ -482,7 +492,7 @@ def _classify_lifecycle(meta: Dict[str, Any], now_utc: _dt.datetime) -> Tuple[bo
         raw_status = ""
         norm_status = LIFECYCLE_ACTIVE
     elif isinstance(raw_status_val, str):
-        raw_status = raw_status_val.strip().lower()
+        raw_status = _sanitize_untrusted_text(raw_status_val, MAX_TITLE_CHARS).lower()
         if raw_status in ACTIVE_STATUSES:
             norm_status = LIFECYCLE_ACTIVE
         elif raw_status in STALE_STATUSES:
@@ -495,9 +505,9 @@ def _classify_lifecycle(meta: Dict[str, Any], now_utc: _dt.datetime) -> Tuple[bo
             norm_status = LIFECYCLE_STALE
             reasons.append(f"unrecognized status {raw_status!r}")
     else:
-        raw_status = str(raw_status_val)
+        raw_status = _sanitize_untrusted_text(str(raw_status_val), MAX_TITLE_CHARS)
         norm_status = LIFECYCLE_STALE
-        reasons.append(f"invalid status {raw_status_val!r}")
+        reasons.append(f"invalid status {raw_status!r}")
 
     stale_past, stale_after_str, stale_after_reason = _evaluate_stale_after(
         meta.get("stale_after"), now_utc
@@ -508,7 +518,11 @@ def _classify_lifecycle(meta: Dict[str, Any], now_utc: _dt.datetime) -> Tuple[bo
             norm_status = LIFECYCLE_STALE
 
     is_active = not reasons
-    stale_reason = STALE_REASON_JOINER.join(reasons) if reasons else None
+    stale_reason = (
+        _sanitize_untrusted_text(STALE_REASON_JOINER.join(reasons), MAX_SOURCE_CHARS)
+        if reasons
+        else None
+    )
     return is_active, norm_status, raw_status or DEFAULT_RAW_STATUS, stale_after_str, stale_reason
 
 
@@ -756,6 +770,25 @@ def _cluster_allowed(entry_clusters: Sequence[str], target_cluster: Optional[str
     return False
 
 
+def _resource_identity_tokens(resources: Sequence[str]) -> set[str]:
+    """Tokenize workload name and non-generic namespace segments, excluding K8s Kind."""
+    tokens: set[str] = set()
+    for raw in resources:
+        parts = [seg.strip().lower() for seg in (raw or "").split(PATH_SEP) if seg.strip()]
+        if not parts:
+            continue
+        # Drop the leading Kind segment when written as Kind/ns/name or Kind/name
+        # so two unrelated Deployments never match solely on "deployment".
+        ident_parts = parts[1:] if len(parts) >= 2 else parts
+        for idx, seg in enumerate(ident_parts):
+            # Skip generic namespace segments (e.g. default, kube-system) when a
+            # workload name follows.
+            if idx == 0 and len(ident_parts) >= 2 and seg in GENERIC_RESOURCE_NAMESPACES:
+                continue
+            tokens.update(_tokenize(seg))
+    return tokens
+
+
 def score_runbook(
     entry: Dict[str, Any],
     *,
@@ -767,7 +800,7 @@ def score_runbook(
     query_tokens = _tokenize(query)
     req_tag_tokens = _tokenize(" ".join(tags))
     req_resource_raw = [r.strip().lower() for r in resources if r and r.strip()]
-    req_resource_tokens = _tokenize(" ".join(req_resource_raw))
+    req_resource_tokens = _resource_identity_tokens(req_resource_raw)
     all_query_tokens = query_tokens | req_tag_tokens | req_resource_tokens
 
     if not all_query_tokens and not req_resource_raw:
@@ -777,9 +810,10 @@ def score_runbook(
     matched_terms: List[str] = []
     structured_hit = False
 
-    # 1. Resource matching (exact/glob/tail-name on tokens, never raw substrings)
+    # 1. Resource matching (exact/glob/tail-name on tokens, never raw substrings
+    # or Kind-only overlap across unrelated workloads).
     entry_resources = [r.strip().lower() for r in entry.get("resources") or [] if r.strip()]
-    entry_res_tokens = _tokenize(" ".join(entry_resources))
+    entry_res_tokens = _resource_identity_tokens(entry_resources)
     for er in entry_resources:
         er_tail = er.rsplit(PATH_SEP, 1)[-1]
         exact_hit = any(
