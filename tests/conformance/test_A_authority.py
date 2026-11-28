@@ -938,6 +938,65 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 self.assertEqual(403, replies[0][0], replies)
                 self.assertEqual(cp.PROPOSAL_NOT_THIS_TASKS_CODE, replies[0][1]["code"])
 
+    def test_A3_a_profile_callers_proposal_create_answer_carries_no_claim_token(self) -> None:
+        # A claim token lets the caller that presents it record the proposal
+        # it names as one the broker opened. The profile role has no
+        # `proposal-claim` verb, so a token in its answer is one that only
+        # another caller could spend. Driven through the handler's own
+        # dispatch, for the profile role and for the shell: the shell's answer
+        # carries the token, so the row cannot pass on a broker that mints none.
+        cp = h.credential_proxy
+        repo = "acme/infra"
+        opened = {"proposal": {"number": 9, "url": f"https://github.com/{repo}/pull/9"}}
+
+        class Vcs(types.SimpleNamespace):
+            def __getattr__(self, name):
+                return lambda payload: {}
+
+        vcs = Vcs(
+            registry=types.SimpleNamespace(resolve=lambda named: (types.SimpleNamespace(name="github"), repo)),
+            snapshot_source=lambda named: (named, None),
+            require_agent_proposal=lambda verb, payload: None,
+            proposal_create=lambda payload: json.loads(json.dumps(opened)),
+        )
+        task = types.SimpleNamespace(task="task-1", expires=4_000_000_000, permits=frozenset({cp.VCS_PROPOSAL_CREATE_PERMIT}))
+        profile = dataclasses.replace(
+            cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u"), task=task
+        )
+        shell = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_SHELL)
+        record = cp.ProfileTaskWrites()
+        key = cp.task_repository_key(types.SimpleNamespace(name="github"), repo)
+        allowed, _ = record.claim_branch("task-1", 4_000_000_000, key, "platform-agent/mine", lambda: False)
+        self.assertTrue(allowed)
+
+        def create(principal) -> tuple[list, object]:
+            body = json.dumps(
+                {"repository": f"https://github.com/{repo}", "source": "platform-agent/mine", "title": "t", "target": "main"}
+            ).encode()
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.principal, handler.vcs, handler.profile_task_writes = principal, vcs, record
+            handler.claim_tokens = cp.ClaimTokens()
+            handler.headers = email.message.Message()
+            handler.headers["Content-Length"] = str(len(body))
+            handler.rfile = io.BytesIO(body)
+            handler.max_request_bytes = 1 << 20
+            handler._session_slot = lambda role: contextlib.nullcontext()
+            handler._request_slot = lambda klass=None: contextlib.nullcontext()
+            handler._repository_is_permitted = lambda repository, forge: True
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload))
+            handler._dispatch_vcs_post("proposal-create")
+            return replies, handler.claim_tokens
+
+        replies, tokens = create(shell)
+        self.assertEqual(200, replies[0][0], replies)
+        self.assertIn(cp.CLAIM_TOKEN_FIELD, replies[0][1], "the shell's answer must carry the token, or this row proves nothing")
+        self.assertEqual(1, len(tokens))
+        replies, tokens = create(profile)
+        self.assertEqual(200, replies[0][0], replies)
+        self.assertEqual(opened, replies[0][1], "a profile caller's proposal-create answer carried more than the proposal")
+        self.assertEqual(0, len(tokens), "the broker minted a claim token for a profile caller")
+
     def test_A3_only_a_profile_learns_the_managed_list_from_identity(self) -> None:
         # #6389: a profile task that names no repository may ask `identity` with
         # none and learn the managed repositories' names, the list every profile
@@ -1322,6 +1381,140 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # And the relay itself sends the stamp it is given and nothing of the caller's.
         self.assertEqual("shell", cp.report_writer_for(cp.CALLER_ROLE_SHELL, profile.task, "compliance-audit"))
         self.assertIsNone(cp.report_writer_for(cp.CALLER_ROLE_A2A_REPORTS, profile.task, "compliance-audit"))
+
+    def test_A3_a_run_start_record_rides_the_run_write_rule_alone(self) -> None:
+        # The run-start record (#6812, fleet-audit-report-store.md §3) is the
+        # one run name that is not a stamp, `runs/started-<run>`. The broker
+        # relays it on the GET and PUT of one run alone, under exactly a run
+        # write's caller, stream and key rules, and unstamped: it is no report.
+        # The A2A report reader neither reads nor writes it, and no other route
+        # (latest, DELETE, the index) names it.
+        cp = h.credential_proxy
+        received: list = []
+
+        class Store:
+            def relay(self, method, path, body, writer=None):
+                received.append((method, path, writer))
+                return 200, b"{}", None
+
+        publish = "acme%2Fgitops"
+        stream = f"/v1/audit-reports/compliance-audit/{publish}"
+        start = f"{stream}/runs/started-task-7f3a"
+        grant = types.SimpleNamespace(name="schedule/compliance-audit", origin="builtin", stream="compliance-audit")
+        other_grant = types.SimpleNamespace(
+            name="schedule/obtainability-audit", origin="builtin", stream="obtainability-audit"
+        )
+        shell = cp.Principal(workload="shell", uid="u", role=cp.CALLER_ROLE_SHELL)
+
+        def worker(trigger: object) -> object:
+            return cp.Principal(workload="worker", uid="u", role=cp.CALLER_ROLE_PROFILE,
+                                task=types.SimpleNamespace(task="task-7f3a", profile="fleet-audit", trigger=trigger))
+
+        reader = cp.Principal(workload="gateway", uid="u", role=cp.CALLER_ROLE_A2A_REPORTS)
+
+        def handle(method: str, path: str, principal) -> list:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.command, handler.path = method, path
+            handler.headers = email.message.Message()
+            handler.headers["X-Report-Writer"] = "shell"
+            handler.principal = principal
+            handler.report_store = Store()
+            handler.report_profiles = frozenset({"fleet-audit"})
+            replies: list = []
+            handler._json = lambda status, body: replies.append(int(status))
+            handler._refuse_audit_report = lambda status, body: replies.append((int(status), body.get("rule")))
+            handler._read_audit_report_body = lambda: b"{}"
+            handler._write_audit_report_answer = lambda status, payload, writer=None: replies.append(int(status))
+            handler._handle_audit_reports()
+            return replies
+
+        with mock.patch.object(cp, "report_install_store_keys", return_value=(publish, frozenset({publish}))), \
+                mock.patch.object(cp, "report_publish_store_key", return_value=publish):
+            # Admitted, as a run write is: the shell, and the matching schedule's task.
+            for principal in (shell, worker(grant)):
+                for method in ("PUT", "GET"):
+                    with self.subTest(admitted=principal.role, method=method):
+                        received.clear()
+                        self.assertEqual([200], handle(method, start, principal))
+                        self.assertEqual([(method, start, None)], received)
+            # Refused by the run write's own rules, each its own.
+            received.clear()
+            for name, method, path, principal, rule in (
+                ("another schedule's stream", "PUT", f"/v1/audit-reports/obtainability-audit/{publish}/runs/started-task-7f3a",
+                 worker(grant), cp.RULE_REPORT_TRIGGER_STREAM),
+                ("another schedule's grant", "PUT", start, worker(other_grant), cp.RULE_REPORT_TRIGGER_STREAM),
+                ("no trigger", "PUT", start, worker(None), cp.RULE_REPORT_NO_TRIGGER),
+                ("another repository", "PUT", "/v1/audit-reports/compliance-audit/acme%2Fterraform/runs/started-task-7f3a",
+                 worker(grant), cp.RULE_REPORT_REPOSITORY_KEY),
+                ("the A2A reader's read", "GET", start, reader, cp.RULE_REPORT_A2A_REPORTS_ROUTE),
+                ("the A2A reader's read by the word", "GET", "/v1/audit-reports/compliance-audit/publish/runs/started-task-7f3a",
+                 reader, cp.RULE_REPORT_A2A_REPORTS_ROUTE),
+                ("the A2A reader's write", "PUT", start, reader, cp.RULE_REPORT_A2A_REPORTS_WRITE),
+            ):
+                with self.subTest(refused=name):
+                    self.assertEqual([(403, rule)], handle(method, path, principal))
+            # No other route names it.
+            for method, path in (("DELETE", start), ("GET", f"{start}/latest"), ("PUT", f"{stream}/started-task-7f3a"),
+                                 ("GET", f"{stream}/runs/started-Task-7f3a"), ("PUT", f"{stream}/runs/started-")):
+                with self.subTest(no_route=(method, path)):
+                    self.assertEqual([(404, None)], handle(method, path, shell))
+            self.assertEqual([], received)
+        self.assertEqual(cp.REPORT_ROUTE_RUN_START, cp.report_route_kind(start))
+        self.assertNotIn(cp.REPORT_ROUTE_RUN_START, cp.REPORT_A2A_READ_ROUTES)
+
+    def test_A3_a_profile_task_writes_only_its_own_run_start_record(self) -> None:
+        # A run-start record (#6812) names its run, and readers trust the
+        # newest record to say whether the stream's last run finished. So a
+        # profile task writes only the record named for its own task id, the
+        # verified credential's `task` claim: never another run's, which it
+        # could overwrite, mark done, or crowd out of the stream's few. The
+        # shell is unbound: it writes the ring itself.
+        cp = h.credential_proxy
+        received: list = []
+
+        class Store:
+            def relay(self, method, path, body, writer=None):
+                received.append((method, path))
+                return 200, b"{}", None
+
+        publish = "acme%2Fgitops"
+        stream = f"/v1/audit-reports/compliance-audit/{publish}"
+        grant = types.SimpleNamespace(name="schedule/compliance-audit", origin="builtin", stream="compliance-audit")
+        worker = cp.Principal(workload="worker", uid="u", role=cp.CALLER_ROLE_PROFILE,
+                              task=types.SimpleNamespace(task="task-7f3a", profile="fleet-audit", trigger=grant))
+        shell = cp.Principal(workload="shell", uid="u", role=cp.CALLER_ROLE_SHELL)
+
+        def handle(method: str, path: str, principal) -> list:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.command, handler.path = method, path
+            handler.headers = email.message.Message()
+            handler.principal = principal
+            handler.report_store = Store()
+            handler.report_profiles = frozenset({"fleet-audit"})
+            replies: list = []
+            handler._json = lambda status, body: replies.append(int(status))
+            handler._refuse_audit_report = lambda status, body: replies.append((int(status), body.get("rule")))
+            handler._read_audit_report_body = lambda: b"{}"
+            handler._write_audit_report_answer = lambda status, payload, writer=None: replies.append(int(status))
+            handler._handle_audit_reports()
+            return replies
+
+        with mock.patch.object(cp, "report_install_store_keys", return_value=(publish, frozenset({publish}))):
+            self.assertEqual([200], handle("PUT", f"{stream}/runs/started-task-7f3a", worker))
+            for other in ("task-7f3b", "task-7f3a0", "task-7f3", "local-0a1b2c3d4e5f", "cron-0123456789abcdef"):
+                with self.subTest(refused=other):
+                    path = f"{stream}/runs/started-{other}"
+                    received.clear()
+                    self.assertEqual([(403, cp.RULE_REPORT_RUN_START_TASK)], handle("PUT", path, worker))
+                    self.assertEqual([], received)
+                    # A read is a read, and the shell writes any run's record.
+                    self.assertEqual([200], handle("GET", path, worker))
+                    self.assertEqual([200], handle("PUT", path, shell))
+            # A ring entry is not bound to the task id: its stamp names the task already.
+            self.assertEqual([200], handle("PUT", f"{stream}/runs/20261201T000000.000000Z", worker))
+        self.assertEqual(
+            cp.RULE_REPORT_RUN_START_TASK, cp.report_run_start_permitted(cp.CALLER_ROLE_PROFILE, None, "started-task-7f3a")
+        )
 
     def test_A3_a_profile_worker_reaches_no_cluster_through_mcp(self) -> None:
         # The relay has no per-task target check, so a profile worker reaches
