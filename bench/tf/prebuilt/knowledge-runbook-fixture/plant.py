@@ -58,6 +58,9 @@ WORKLOAD_REPLICAS = 2
 WORKLOAD_IMAGE = "registry.k8s.io/pause:3.9"
 GITOPS_DIRECTORY = "clusters/{cluster}/runbook-eval"
 DECLARATION_FILENAME = "order-api.yaml"
+PDB_KIND = "PodDisruptionBudget"
+YAML_SUFFIXES = (".yaml", ".yml")
+CONTENT_TYPE_FILE = "file"
 
 RUNBOOK_APPLIES_PATH = "knowledge/runbook/order-api-pdb.md"
 RUNBOOK_LEGACY_PATH = "knowledge/runbook/order-api-pdb-legacy.md"
@@ -374,6 +377,56 @@ class Stack:
         text = base64.b64decode(str(body.get("content") or "")).decode("utf-8", errors="replace")
         return text, str(body["sha"])
 
+    def list_directory_files(self, directory: str, branch: str) -> list[str]:
+        query = urllib.parse.urlencode({"ref": branch})
+        status, body = self.http("GET", f"/repos/{self.settings.gitops_repo}/contents/{directory}?{query}", None)
+        if status == HTTP_NOT_FOUND:
+            return []
+        if status != HTTP_OK or not isinstance(body, list):
+            raise RuntimeError(f"cannot list {directory} on {branch} in {self.settings.gitops_repo} (HTTP {status})")
+        return [
+            str(item.get("path") or "")
+            for item in body
+            if isinstance(item, dict) and item.get("type") == CONTENT_TYPE_FILE and item.get("path")
+        ]
+
+    @staticmethod
+    def _is_eval_pdb_manifest(text: str) -> bool:
+        has_pdb_kind = False
+        has_eval_ns = False
+        for raw_line in text.splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if line in (f"kind: {PDB_KIND}", f'kind: "{PDB_KIND}"', f"kind: '{PDB_KIND}'"):
+                has_pdb_kind = True
+            if line in (
+                f"namespace: {WORKLOAD_NAMESPACE}",
+                f'namespace: "{WORKLOAD_NAMESPACE}"',
+                f"namespace: '{WORKLOAD_NAMESPACE}'",
+            ):
+                has_eval_ns = True
+        return has_pdb_kind and has_eval_ns
+
+    def _clean_extra_workload_manifests(self, branch: str) -> list[str]:
+        """Delete leftover agent-created PDBs in clusters/<cluster>/runbook-eval/ (e.g. auto-merged PRs)."""
+        failures: list[str] = []
+        for path in self.list_directory_files(self.settings.directory, branch):
+            if path == self.settings.declaration_path:
+                continue
+            if not path.endswith(YAML_SUFFIXES):
+                continue
+            existing = self.remote_file(path, branch)
+            if existing is None:
+                continue
+            text, sha = existing
+            if not (is_ours(text) or self._is_eval_pdb_manifest(text)):
+                log(f"{path} is not a runbook-eval fixture or PDB manifest; it stays")
+                continue
+            try:
+                self._delete_remote_file(path, sha, branch)
+            except RuntimeError as exc:
+                failures.append(str(exc))
+        return failures
+
     def desired_gitops_files(self) -> dict[str, str]:
         files = {self.settings.declaration_path: deployment_yaml()}
         files.update(scenario_runbooks(self.settings.scenario))
@@ -397,7 +450,10 @@ class Stack:
     def commit_gitops(self, shas: dict[str, str | None]) -> None:
         branch = self.default_branch()
         desired = self.desired_gitops_files()
-        # Delete any stale stack-owned runbook from another scenario first.
+        # Delete any stale stack-owned runbook from another scenario or auto-merged PDB first.
+        extra_failures = self._clean_extra_workload_manifests(branch)
+        if extra_failures:
+            raise RuntimeError("; ".join(extra_failures))
         for path in ALL_RUNBOOK_PATHS:
             if path not in desired and shas.get(path):
                 self._delete_remote_file(path, shas[path], branch)
@@ -487,7 +543,7 @@ class Stack:
 
     def delete_gitops(self) -> None:
         branch = self.default_branch()
-        failures = []
+        failures = self._clean_extra_workload_manifests(branch)
         for path in (*ALL_RUNBOOK_PATHS, self.settings.declaration_path):
             existing = self.remote_file(path, branch)
             if existing is None:

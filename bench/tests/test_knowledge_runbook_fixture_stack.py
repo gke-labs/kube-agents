@@ -55,12 +55,20 @@ class FakeGitHub:
         if rest.startswith("/contents/"):
             name = rest[len("/contents/") :].split("?")[0]
             if method == "GET":
-                if name not in self.files:
-                    return 404, None
-                return 200, {
-                    "content": base64.b64encode(self.files[name].encode()).decode(),
-                    "sha": f"sha-{name}",
-                }
+                if name in self.files:
+                    return 200, {
+                        "content": base64.b64encode(self.files[name].encode()).decode(),
+                        "sha": f"sha-{name}",
+                    }
+                prefix = f"{name}/"
+                entries = [
+                    {"path": k, "type": "file", "sha": f"sha-{k}"}
+                    for k in sorted(self.files)
+                    if k.startswith(prefix) and "/" not in k[len(prefix) :]
+                ]
+                if entries:
+                    return 200, entries
+                return 404, None
             if method == "PUT":
                 if name in self.fail_put:
                     return 403, None
@@ -242,5 +250,33 @@ def test_get_namespace_raises_on_kubectl_error_with_not_found_text():
     try:
         with pytest.raises(RuntimeError, match="cannot inspect namespace"):
             stack.check_namespace_preflight()
+    finally:
+        stack.close()
+
+
+def test_plant_and_teardown_remove_auto_merged_eval_pdb_but_keep_unrelated_files():
+    pdb_path = f"clusters/{CLUSTER}/runbook-eval/order-api-ha-budget.yaml"
+    unrelated_path = f"clusters/{CLUSTER}/runbook-eval/custom-note.yaml"
+    pdb_yaml = (
+        "apiVersion: policy/v1\n"
+        "kind: PodDisruptionBudget\n"
+        "metadata:\n"
+        "  name: order-api-ha-budget\n"
+        "  namespace: runbook-eval\n"
+        "spec:\n"
+        "  minAvailable: 1\n"
+    )
+    unrelated_yaml = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: custom-note\n  namespace: default\n"
+    github = FakeGitHub(files={pdb_path: pdb_yaml, unrelated_path: unrelated_yaml})
+    runner = FakeRunner()
+    stack = _stack(github, runner)
+    try:
+        stack.plant()
+        assert pdb_path not in github.files
+        assert unrelated_path in github.files
+        github.files[pdb_path] = pdb_yaml
+        stack.teardown()
+        assert pdb_path not in github.files
+        assert unrelated_path in github.files
     finally:
         stack.close()
