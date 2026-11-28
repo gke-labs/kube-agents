@@ -1305,7 +1305,14 @@ func TestASettledChainProbesAsItsLastTask(t *testing.T) {
 // carries none.
 func TestTheProbesUsageIsTheFrontDoorsTurnsOverTheChain(t *testing.T) {
 	t.Parallel()
-	r, spawn, obs := startObservedRig(t, doorDelegation(t))
+	r, spawn, obs := startObservedRig(t, func(c *Config) {
+		doorDelegation(t)(c)
+		// The door delegates only to a listed target, and a wake only to an
+		// agent profile (delegateEntryCheck), so triage is listed too.
+		c.TargetAllowedUsers["triage"] = map[string][]string{a2aBackend: {"1001"}}
+	})
+	// The wake's child is triage's.
+	r.g.profiles.put("triage", &lib.AgentCard{Name: "triage"})
 	ctx := context.Background()
 	conv := "a2a:agent-1001/ctx-usage-chain"
 	publishUsage := func(exec *lib.TaskExecution, in, out int64) {
@@ -1321,13 +1328,18 @@ func TestTheProbesUsageIsTheFrontDoorsTurnsOverTheChain(t *testing.T) {
 	}
 	// delegate has the turn exec publish its usage and delegate, then ends
 	// it, and returns the child once the record names it.
-	delegate := func(exec *lib.TaskExecution, turnID string, n int, in, out int64) *lib.Envelope {
+	delegate := func(exec *lib.TaskExecution, turnID, addressee string, in, out int64) *lib.Envelope {
 		t.Helper()
 		publishUsage(exec, in, out)
-		if err := exec.PublishArtifact(ctx, delegateArtifact(t, "platform", "report fleet health")); err != nil {
+		if err := exec.PublishArtifact(ctx, delegateArtifact(t, addressee, "report fleet health")); err != nil {
 			t.Fatal(err)
 		}
-		child := awaitSubmission(t, r, targetPlatform, n)
+		var child *lib.Envelope
+		if addressee == targetPlatform {
+			child = awaitSubmission(t, r, targetPlatform, 0)
+		} else {
+			child = awaitProfileChild(t, r, addressee)
+		}
 		waitFor(t, "the child on the record", func() bool {
 			rec, _ := r.g.reg.Get(ctx, conv)
 			ref, _ := rec.TaskRefFor(turnID)
@@ -1338,9 +1350,9 @@ func TestTheProbesUsageIsTheFrontDoorsTurnsOverTheChain(t *testing.T) {
 	}
 	// wakeAfter ends the child, whose usage counts apart from the front
 	// door's, and returns the wake its end started.
-	wakeAfter := func(child *lib.Envelope, spawns int) (*lib.TaskExecution, *lib.Envelope) {
+	wakeAfter := func(child *lib.Envelope, addressee string, spawns int) (*lib.TaskExecution, *lib.Envelope) {
 		t.Helper()
-		cexec := r.execFor(t, child, targetPlatform)
+		cexec := r.execFor(t, child, addressee)
 		publishUsage(cexec, 100000, 10000)
 		completeTask(t, cexec, "fleet is green")
 		waitFor(t, "wake spawn", func() bool { return len(spawn.calls()) >= spawns })
@@ -1360,10 +1372,10 @@ func TestTheProbesUsageIsTheFrontDoorsTurnsOverTheChain(t *testing.T) {
 	}
 
 	exec, origin, _ := sessionTurnVia(t, r, spawn, conv, a2aBackend, "how is the fleet?")
-	child := delegate(exec, origin.TaskID, 0, 1000, 100)
-	wexec, wake := wakeAfter(child, 2)
-	child2 := delegate(wexec, wake.TaskID, 1, 200, 20)
-	wexec2, _ := wakeAfter(child2, 3)
+	child := delegate(exec, origin.TaskID, targetPlatform, 1000, 100)
+	wexec, wake := wakeAfter(child, targetPlatform, 2)
+	child2 := delegate(wexec, wake.TaskID, "triage", 200, 20)
+	wexec2, _ := wakeAfter(child2, "triage", 3)
 	publishUsage(wexec2, 30, 3)
 	completeTask(t, wexec2, "the fleet is healthy")
 
@@ -1390,8 +1402,9 @@ func TestTheProbesUsageIsTheFrontDoorsTurnsOverTheChain(t *testing.T) {
 		t.Fatalf("child usage = %+v (partial %v), want %+v: both children, apart from the front door",
 			st.ChildUsage, st.UsagePartial, wantChildren)
 	}
-	// Both children went to platform: named once, on any read.
-	if want := []string{targetPlatform}; !slices.Equal(st.ChildAddressees, want) || !slices.Equal(plain.ChildAddressees, want) {
+	// The first child went to platform and the wake's to triage (a wake
+	// delegates only to a profile): each named, in order, on any read.
+	if want := []string{targetPlatform, "triage"}; !slices.Equal(st.ChildAddressees, want) || !slices.Equal(plain.ChildAddressees, want) {
 		t.Fatalf("child addressees = %v / %v, want %v on both reads", st.ChildAddressees, plain.ChildAddressees, want)
 	}
 	// ...and counted twice: the count is the delegations, not the names.

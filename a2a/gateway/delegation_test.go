@@ -1181,12 +1181,15 @@ func TestAChildsEndWakesWithTheOutcome(t *testing.T) {
 // often platform rejects it.
 func TestRejectionsCannotGrowTheChainPastTheBound(t *testing.T) {
 	t.Parallel()
-	r, spawn := startRigWithSpawner(t)
+	r, spawn := startBatchProfileRig(t, 10, nil)
 	ctx := context.Background()
 	conv := "discord:g1/t-wake-loop"
 	_, _, child := delegated(t, r, spawn, conv, "")
+	// The first child is platform's (a human turn); each wake's is a
+	// profile's, since a wake delegates only to one (delegateEntryCheck).
+	childAddressee := targetPlatform
 	for depth := 1; depth <= defaultDelegationDepthMax; depth++ {
-		publishFinal(t, r, child, targetPlatform, lib.StateRejected, "capability refused")
+		publishFinal(t, r, child, childAddressee, lib.StateRejected, "capability refused")
 		waitFor(t, "wake spawn", func() bool { return len(spawn.calls()) == depth+1 })
 		wakeSession := spawn.calls()[depth].Session
 		wake := r.awaitTask(t, wakeSession)
@@ -1205,14 +1208,15 @@ func TestRejectionsCannotGrowTheChainPastTheBound(t *testing.T) {
 		}
 		exec := r.execFor(t, wake, wakeSession)
 		_ = exec.PublishStatus(ctx, lib.StateWorking, false)
-		_ = exec.PublishArtifact(ctx, delegateArtifact(t, "platform", "try again"))
+		_ = exec.PublishArtifact(ctx, delegateArtifact(t, "triage", "try again"))
 		if depth == defaultDelegationDepthMax {
 			waitFor(t, "depth refusal", loggedContaining(r, "delegation refused", "rule="+ruleDelegationDepth, wake.TaskID))
 			completeTask(t, exec, "delegated to platform")
 			waitFor(t, "depth notice", postedContaining(r, "delegated as deep as it may"))
 			break
 		}
-		child = awaitSubmission(t, r, targetPlatform, depth)
+		child = awaitProfileChildN(t, r, "triage", depth-1)
+		childAddressee = "triage"
 		waitFor(t, "chain on the record", func() bool {
 			rec, _ := r.g.reg.Get(ctx, conv)
 			w, _ := rec.TaskRefFor(wake.TaskID)
@@ -1220,8 +1224,17 @@ func TestRejectionsCannotGrowTheChainPastTheBound(t *testing.T) {
 		})
 		completeTask(t, exec, "delegated to platform")
 	}
-	if n := platformSubmissions(t, r); n != defaultDelegationDepthMax {
-		t.Fatalf("platform received %d submissions, want %d", n, defaultDelegationDepthMax)
+	if n := platformSubmissions(t, r); n != 1 {
+		t.Fatalf("platform received %d submissions, want the human turn's one", n)
+	}
+	var triage int
+	for _, e := range streamEnvelopes(t, r.url, lib.SubmitSubjectPrefix+"triage.>") {
+		if e.env.Kind == lib.KindMessage {
+			triage++
+		}
+	}
+	if triage != defaultDelegationDepthMax-1 {
+		t.Fatalf("triage received %d submissions, want %d (one per wake under the bound)", triage, defaultDelegationDepthMax-1)
 	}
 	if n := len(spawn.calls()); n != defaultDelegationDepthMax+1 {
 		t.Fatalf("spawns = %d, want %d", n, defaultDelegationDepthMax+1)
@@ -3248,13 +3261,24 @@ func wokenSession(t *testing.T, r *rig, spawn *fakeSpawner, conv, result string)
 // profile's task subject.
 func awaitProfileChild(t *testing.T, r *rig, profile string) *lib.Envelope {
 	t.Helper()
+	return awaitProfileChildN(t, r, profile, 0)
+}
+
+// awaitProfileChildN is the nth (from 0) child task submitted to profile.
+func awaitProfileChildN(t *testing.T, r *rig, profile string, n int) *lib.Envelope {
+	t.Helper()
 	var got *lib.Envelope
-	waitFor(t, "a child submitted to "+profile, func() bool {
+	waitFor(t, fmt.Sprintf("child %d submitted to %s", n, profile), func() bool {
+		seen := 0
 		for _, e := range streamEnvelopes(t, r.url, lib.SubmitSubjectPrefix+profile+".>") {
-			if e.env.Kind == lib.KindMessage {
+			if e.env.Kind != lib.KindMessage {
+				continue
+			}
+			if seen == n {
 				got = e.env
 				return true
 			}
+			seen++
 		}
 		return false
 	})
