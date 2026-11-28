@@ -311,6 +311,15 @@ FLEET_DEFAULT_DENY_UNREAD_LIMITATION = (
     "firewall-default-deny-missing-gke-rules measured these clusters without the "
     "firewall, router, or load-balancer reads of {count} other project(s) whose reads failed: {names}"
 )
+# The project target's limitation when `firewall-default-deny-missing-gke-rules`
+# sees forwarding rules or backend services in scope without `network` or
+# `subnetwork` (such as external load balancers) while evaluating a cluster on
+# a non-`default` VPC network.
+DEFAULT_DENY_UNATTRIBUTED_LB_LIMITATION = (
+    "firewall-default-deny-missing-gke-rules could not attribute {count} forwarding rule(s) "
+    "or backend service(s) without `network` or `subnetwork` to non-`default` VPC cluster(s) "
+    "({clusters}), so confirm external load-balancer health-check coverage by hand: {names}"
+)
 ROUTERS_LIST_LABEL = "`routers list`"
 FORWARDING_RULES_LIST_LABEL = "`forwarding-rules list`"
 BACKEND_SERVICES_LIST_LABEL = "`backend-services list`"
@@ -2272,13 +2281,12 @@ def _cluster_node_pool_targets(cluster: dict) -> list[tuple[set[str], set[str]]]
 
 def _tag_matches_cluster(tag: str, cluster_name: str, cluster_tags: set[str]) -> bool:
     """Whether a firewall target tag covers `cluster`'s nodes: an explicit tag on
-    the node pool, GKE's `gke-<cluster>-<hash>-node` node tag shape when the pool
-    carries no custom tags that replace it, or a generic `gke-node` tag when the
-    cluster listing omits explicit node tags."""
+    the node pool, GKE's auto-generated `gke-<cluster>-<hash>-node` /
+    `gke-<cluster>-node` node tag shape (which GKE applies to every node VM
+    even when the pool also lists custom network tags), or a generic `gke-node`
+    tag when the pool listing carries no explicit custom tags."""
     if tag in cluster_tags:
         return True
-    if cluster_tags:
-        return False
     lowered_name = cluster_name.lower()
     if lowered_name:
         prefix = f"{GKE_NODE_TAG_PREFIX}{lowered_name}"
@@ -2286,6 +2294,8 @@ def _tag_matches_cluster(tag: str, cluster_name: str, cluster_tags: set[str]) ->
             return True
         if tag.startswith(f"{prefix}-") and GKE_AUTO_NODE_TAG_SUFFIX_RE.match(tag[len(prefix) + 1 :]):
             return True
+    if cluster_tags:
+        return False
     return tag in GKE_GENERIC_NODE_TAGS
 
 
@@ -2367,20 +2377,88 @@ def _block_covers_tcp_port(block: list, port: int) -> bool:
     return _ranges_cover(_tcp_port_ranges(block), [(port, port)])
 
 
+def _health_check_tcp_ranges(block: list) -> list[tuple[int, int]]:
+    """The intersection of `_tcp_port_ranges(block)` with GKE's standard
+    health-check and NodePort TCP ranges (`80`, `443`, `8080`, `10256`,
+    `30000-32767`)."""
+    ranges = _tcp_port_ranges(block)
+    if not ranges:
+        return []
+    targets = [
+        *((p, p) for p in GKE_DEFAULT_HEALTH_CHECK_PORTS),
+        GKE_NODEPORT_RANGE,
+    ]
+    covered: list[tuple[int, int]] = []
+    for t_low, t_high in targets:
+        for r_low, r_high in ranges:
+            low = max(t_low, r_low)
+            high = min(t_high, r_high)
+            if low <= high:
+                covered.append((low, high))
+    return covered
+
+
 def _covers_health_check_tcp_ports(block: list) -> bool:
     """Whether an `allowed[]` or `denied[]` block covers all TCP ports or any
     standard GKE load-balancer / health-check port (`80`, `443`, `8080`, `10256`,
     `30000-32767`), so a narrow SSH (`tcp:22`) or `exkubelet` (`tcp:10255`) rule
     from `0.0.0.0/0` is not misread as a health-check rule."""
-    ranges = _tcp_port_ranges(block)
-    if not ranges:
-        return False
-    if _ranges_cover(ranges, [(TCP_PORT_MIN, TCP_PORT_MAX)]):
-        return True
-    if any(_ranges_cover(ranges, [(p, p)]) for p in GKE_DEFAULT_HEALTH_CHECK_PORTS):
-        return True
-    low_np, high_np = GKE_NODEPORT_RANGE
-    return any(low <= high_np and high >= low_np for low, high in ranges)
+    return bool(_health_check_tcp_ranges(block))
+
+
+def _unattributed_load_balancers_in_scope(
+    cluster_net: str,
+    cluster_project: str,
+    network_project: str,
+    forwarding_rules: list | None,
+    backend_services: list | None,
+) -> list[str]:
+    """Forwarding rules (excluding PSC service-attachment endpoints) and backend
+    services in `cluster_project` or `network_project` that carry neither
+    `network` nor `subnetwork`, when `cluster_net` is not the `default` VPC of
+    that origin project."""
+    relevant_projects = {cluster_project, network_project}
+    names: set[str] = set()
+    for rule in forwarding_rules or []:
+        if not isinstance(rule, dict):
+            continue
+        if SERVICE_ATTACHMENT_SUBSTR in str(rule.get("target", "")):
+            continue
+        if rule.get("network") or rule.get("subnetwork"):
+            continue
+        origin = str(rule.get(ORIGIN_PROJECT_KEY, cluster_project))
+        if origin in relevant_projects and _network_key(DEFAULT_NETWORK_NAME, origin) != cluster_net:
+            name = str(rule.get("name", ""))
+            if name:
+                names.add(name)
+    for svc in backend_services or []:
+        if not isinstance(svc, dict):
+            continue
+        if svc.get("network"):
+            continue
+        origin = str(svc.get(ORIGIN_PROJECT_KEY, cluster_project))
+        if origin in relevant_projects and _network_key(DEFAULT_NETWORK_NAME, origin) != cluster_net:
+            name = str(svc.get("name", ""))
+            if name:
+                names.add(name)
+    return sorted(names)
+
+
+def default_deny_unattributed_lb_limitation(unattributed: dict[str, set[str]] | None) -> str:
+    """The project target's limitations sentence for forwarding rules or backend
+    services without `network` or `subnetwork` alongside non-`default` VPC
+    clusters with INGRESS deny rules, or ""."""
+    if not unattributed:
+        return ""
+    clusters = sorted(unattributed.get("clusters") or ())
+    lb_names = sorted(unattributed.get("lbs") or ())
+    if not clusters or not lb_names:
+        return ""
+    return DEFAULT_DENY_UNATTRIBUTED_LB_LIMITATION.format(
+        count=len(lb_names),
+        clusters=", ".join(clusters),
+        names=", ".join(lb_names),
+    )
 
 
 def _active_load_balancers_on_network(
@@ -2468,6 +2546,7 @@ def check_default_deny_gke_rules(
     forwarding_rules: list | None = None,
     backend_services: list | None = None,
     routers_unread_projects: set[str] | None = None,
+    unattributed_lbs_out: dict[str, set[str]] | None = None,
 ) -> list[dict]:
     """SOP 2.9: one `Cluster/<location>/<name>` hit per cluster on a closed or
     default-deny VPC that is missing required GKE firewall rules across three
@@ -2588,6 +2667,14 @@ def check_default_deny_gke_rules(
             lb_names, fwd_projs, bs_projs = _active_load_balancers_on_network(
                 cluster_net, project, forwarding_rules, backend_services, cluster_subnets
             )
+            if unattributed_lbs_out is not None:
+                unattributed = _unattributed_load_balancers_in_scope(
+                    cluster_net, project, network_project, forwarding_rules, backend_services
+                )
+                if unattributed:
+                    cluster_ref = f"{location}/{cluster_name}" if location else cluster_name
+                    unattributed_lbs_out.setdefault("clusters", set()).add(cluster_ref)
+                    unattributed_lbs_out.setdefault("lbs", set()).update(unattributed)
             if lb_names:
                 missing_probes: list[str] = []
                 hc_denies: set[tuple[int, str]] = set()
@@ -2613,28 +2700,32 @@ def check_default_deny_gke_rules(
                             key=lambda d: (d.get("priority", DEFAULT_FIREWALL_PRIORITY), str(d.get("name", ""))),
                         ):
                             deny_prio = deny.get("priority", DEFAULT_FIREWALL_PRIORITY)
-                            denied_tcp_ranges = _tcp_port_ranges(deny.get("denied") or [])
+                            deny_block = deny.get("denied") or []
+                            denied_hc_ranges = (
+                                _tcp_port_ranges(deny_block)
+                                if _health_check_networks(deny)
+                                else _health_check_tcp_ranges(deny_block)
+                            )
                             higher_allows = [
                                 a for a, allow_pools in ingress_allows
                                 if pool_idx in allow_pools
                                 and a.get("priority", DEFAULT_FIREWALL_PRIORITY) < deny_prio
                                 and _rule_covers_source_cidr(a, probe_net)
                             ]
-                            explicit_hc_allow = any(
+                            explicit_hc_allow = not _health_check_networks(deny) and any(
                                 bool(_health_check_networks(a))
                                 and _covers_health_check_tcp_ports(a.get("allowed") or [])
                                 for a in higher_allows
                             )
-                            broad_opened_ranges = [
+                            opened_tcp_ranges = [
                                 r
                                 for a in higher_allows
-                                if not _health_check_networks(a)
                                 for r in _tcp_port_ranges(a.get("allowed") or [])
                             ]
-                            broad_covers_deny = bool(broad_opened_ranges) and _ranges_cover(
-                                broad_opened_ranges, denied_tcp_ranges
+                            covers_deny = bool(opened_tcp_ranges) and _ranges_cover(
+                                opened_tcp_ranges, denied_hc_ranges
                             )
-                            if not (explicit_hc_allow or broad_covers_deny):
+                            if not (explicit_hc_allow or covers_deny):
                                 probe_blocked = True
                                 hc_denies.add((deny_prio, str(deny.get("name", ""))))
                                 firewall_projects.add(str(deny.get(ORIGIN_PROJECT_KEY, project)))
@@ -2833,6 +2924,7 @@ def apply_fleet_firewall_reads(
         if entry.get("outcome") != OUTCOME_COLLECTED:
             continue
         dd_reads = DEFAULT_DENY_READS.get(project)
+        dd_unattributed: dict[str, set[str]] = {}
         if dd_reads and dd_reads.get("evaluated"):
             dd_hits = check_default_deny_gke_rules(
                 dd_reads.get("clusters") or [],
@@ -2842,10 +2934,12 @@ def apply_fleet_firewall_reads(
                 fleet_dd_forwarding_rules,
                 fleet_backend_services,
                 routers_unread_projects=dd_routers_unread,
+                unattributed_lbs_out=dd_unattributed,
             )
             entry["candidates"] = [
                 c for c in entry["candidates"] if c["check"] != DEFAULT_DENY_GKE_CHECK_SLUG
             ] + [emit(DEFAULT_DENY_GKE_CHECK_SLUG, hit, default_deny_command(project, hit)) for hit in dd_hits]
+        dd_unattributed_lim = default_deny_unattributed_lb_limitation(dd_unattributed)
         others_dd = (
             [other for other in dd_incomplete_projects if other != project]
             if dd_reads and dd_reads.get("evaluated")
@@ -2856,11 +2950,11 @@ def apply_fleet_firewall_reads(
             if others_dd else ""
         )
         if project not in FIREWALL_READS:
-            if fleet_dd_gap:
+            if fleet_dd_gap or dd_unattributed_lim:
                 base_lims = list((dd_reads or {}).get("limitations") or [])
                 if not base_lims and entry.get("limitations"):
                     base_lims = [entry["limitations"]]
-                merged = [text for text in [*base_lims, fleet_dd_gap] if text]
+                merged = [text for text in [*base_lims, dd_unattributed_lim, fleet_dd_gap] if text]
                 if merged:
                     entry["limitations"] = LIMITATION_JOINER.join(merged)
             continue
@@ -2887,7 +2981,7 @@ def apply_fleet_firewall_reads(
         )
         limitations = [
             *reads["limitations"], undecided_limitation(undecided), hc_shadow_limitation(hc_undecided),
-            fleet_gap, fleet_fwd_gap, fleet_dd_gap,
+            dd_unattributed_lim, fleet_gap, fleet_fwd_gap, fleet_dd_gap,
         ]
         limitations = [text for text in limitations if text]
         if limitations:
@@ -3210,6 +3304,8 @@ def collect_project_target(
                 )
             )
 
+    dd_unattributed: dict[str, set[str]] = {}
+
     def default_deny_gke() -> None:
         if "stdout" not in backends_read:
             try:
@@ -3291,6 +3387,7 @@ def collect_project_target(
             project_forwarding_rules,
             project_backend_services,
             routers_unread_projects={project} if routers_unread else set(),
+            unattributed_lbs_out=dd_unattributed,
         )
         candidates.extend(
             emit(DEFAULT_DENY_GKE_CHECK_SLUG, hit, default_deny_command(project, hit)) for hit in hits
@@ -3338,7 +3435,12 @@ def collect_project_target(
     }
     if unevaluated:
         entry["checks_unevaluated"] = unevaluated
-    all_limitations = [*limitations, undecided_limitation(undecided), hc_shadow_limitation(hc_undecided)]
+    all_limitations = [
+        *limitations,
+        undecided_limitation(undecided),
+        hc_shadow_limitation(hc_undecided),
+        default_deny_unattributed_lb_limitation(dd_unattributed),
+    ]
     all_limitations = [text for text in all_limitations if text]
     if all_limitations:
         entry["limitations"] = LIMITATION_JOINER.join(all_limitations)

@@ -3540,7 +3540,9 @@ class DefaultDenyMissingGkeRulesTest(unittest.TestCase):
         sibling_tag_deny = default_deny_ingress(targetTags=["gke-priv-c-staging-1a2b3c4d-node"])
         self.assertEqual(na.check_default_deny_gke_rules([private_cluster()], [sibling_tag_deny], "p1"), [])
 
-        # A custom node pool tag or service account on the cluster matches an allow carrying it.
+        # A custom node pool tag or service account on the cluster matches an allow carrying it,
+        # and GKE's auto-generated `gke-<cluster>-<hash>-node` tag still matches a pool that also
+        # carries custom network tags.
         custom_cluster = private_cluster(
             nodePools=[{"name": "pool-1", "config": {"tags": ["custom-node"], "serviceAccount": "nodes@p1.iam.gserviceaccount.com"}}]
         )
@@ -3551,6 +3553,19 @@ class DefaultDenyMissingGkeRulesTest(unittest.TestCase):
         )
         self.assertEqual(
             na.check_default_deny_gke_rules([custom_cluster], [default_deny_ingress(), sa_allow], "p1"), []
+        )
+        self.assertEqual(
+            na.check_default_deny_gke_rules([custom_cluster], [default_deny_ingress(), gke_tag_allow], "p1"), []
+        )
+        gke_tag_deny = default_deny_ingress(targetTags=["gke-priv-c-1234-node"])
+        self.assertEqual(
+            len(na.check_default_deny_gke_rules([custom_cluster], [gke_tag_deny], "p1")), 1
+        )
+        # Generic `gke-node` fallback applies only when a pool has no explicit tags in the listing.
+        generic_tag_allow = control_plane_allow(targetTags=["gke-node"], priority=1000)
+        self.assertEqual(
+            len(na.check_default_deny_gke_rules([custom_cluster], [default_deny_ingress(), generic_tag_allow], "p1")),
+            1,
         )
 
         # A deny targeting only a non-cluster tag (`bastion`) does not block the cluster.
@@ -3710,6 +3725,36 @@ class DefaultDenyMissingGkeRulesTest(unittest.TestCase):
         self.assertEqual(len(hits), 1)
         self.assertIn("deny-all-ingress (priority 65534)", hits[0]["excerpt"])
         self.assertNotIn("deny-8080", hits[0]["excerpt"])
+        # An explicit probe-range allow on one health-check port (tcp:80) does not clear
+        # an explicit probe-range deny on a different health-check port (tcp:10256) or a
+        # blanket default-deny.
+        deny_10256 = {
+            "name": "deny-hc-10256",
+            "network": NETWORK,
+            "direction": "INGRESS",
+            "priority": 1000,
+            "sourceRanges": list(HC_RANGES),
+            "denied": [{"IPProtocol": "tcp", "ports": ["10256"]}],
+        }
+        allow_hc_80 = hc_allow(name="allow-hc-80", ports=("80",), priority=900)
+        hits = na.check_default_deny_gke_rules(
+            [private_cluster()],
+            [control_plane_allow(priority=1000), deny_10256, allow_hc_80],
+            "p1",
+            forwarding_rules=[passthrough()],
+        )
+        self.assertEqual(len(hits), 1)
+        self.assertIn("deny-hc-10256 (priority 1000)", hits[0]["excerpt"])
+        allow_hc_10256 = hc_allow(name="allow-hc-10256", ports=("10256",), priority=900)
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [control_plane_allow(priority=1000), deny_10256, allow_hc_10256],
+                "p1",
+                forwarding_rules=[passthrough()],
+            ),
+            [],
+        )
 
 
 class DefaultDenyMissingGkeRulesCollectTest(unittest.TestCase):
@@ -3857,6 +3902,38 @@ class DefaultDenyMissingGkeRulesCollectTest(unittest.TestCase):
         self.assertIn(
             "firewall-default-deny-missing-gke-rules measured these clusters without the firewall, router, or load-balancer reads of 1 other project(s) whose reads failed: host",
             svc_entry["limitations"],
+        )
+
+    def test_unattributed_external_load_balancers_on_custom_vpc_record_limitation(self):
+        """When forwarding rules or backend services omit `network` and
+        `subnetwork` (as external load balancers do) alongside a non-`default`
+        VPC cluster with INGRESS deny rules, the project target records
+        `DEFAULT_DENY_UNATTRIBUTED_LB_LIMITATION` so external load-balancer
+        health-check coverage is confirmed by hand."""
+        isolated_cluster = private_cluster(
+            name="custom-priv",
+            network=OTHER_NETWORK,
+            subnetwork="projects/p1/regions/us-central1/subnetworks/isolated-sub",
+        )
+        answers = project_answers(**{
+            "clusters list": [isolated_cluster],
+            "firewall-rules list": [
+                default_deny_ingress(network=OTHER_NETWORK),
+                control_plane_allow(network=OTHER_NETWORK, priority=1000),
+            ],
+            "forwarding-rules list": [passthrough(name="ext-fr")],
+            "backend-services list": [{"name": "ext-bs"}],
+        })
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": answers})), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            entry = networking_audit.collect_project_target("p1")
+        self.assertEqual(
+            [c for c in entry["candidates"] if c["check"] == "firewall-default-deny-missing-gke-rules"],
+            [],
+        )
+        self.assertIn(
+            "firewall-default-deny-missing-gke-rules could not attribute 2 forwarding rule(s) or backend service(s) without `network` or `subnetwork` to non-`default` VPC cluster(s) (us-central1-a/custom-priv), so confirm external load-balancer health-check coverage by hand: ext-bs, ext-fr",
+            entry["limitations"],
         )
 
 
