@@ -17122,6 +17122,124 @@ class TestOnlyCluster(unittest.TestCase):
             collect.main(["compliance-audit", "--cluster", "us-east1/c2"])
 
 
+class TestApiserverConfigmapLeaseWriteStorm(unittest.TestCase):
+    """§3.29 `apiserver-configmap-lease-write-storm`: negative client QPS flags."""
+
+    def _workload(
+        self,
+        *,
+        kind: str = "Deployment",
+        name: str = "state-sync-controller",
+        ns: str = "seeded-shapes",
+        containers: list[dict] | None = None,
+        init_containers: list[dict] | None = None,
+    ) -> dict:
+        template: dict = {
+            "containers": containers if containers is not None else [],
+        }
+        if init_containers is not None:
+            template["initContainers"] = init_containers
+        return {
+            "kind": kind,
+            "name": name,
+            "ns": ns,
+            "template": template,
+        }
+
+    def test_planted_state_sync_controller_shape_is_flagged(self):
+        workload = self._workload(
+            containers=[
+                {
+                    "name": "controller",
+                    "command": ["sh", "-c", "exec sleep infinity"],
+                    "args": ["--kube-api-qps=-1"],
+                }
+            ]
+        )
+        hit = collect.check_apiserver_configmap_lease_write_storm(workload, {})
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["object"], "Deployment/state-sync-controller")
+        self.assertIn("controller: --kube-api-qps=-1", hit["excerpt"])
+        self.assertIn("heuristic", hit["excerpt"])
+
+    def test_negative_qps_forms_and_shell_scripts_are_flagged(self):
+        cases = (
+            ("eq_kube_api_qps", {"name": "mgr", "args": ["--kube-api-qps=-1"]}, "mgr: --kube-api-qps=-1"),
+            ("eq_qps_float", {"name": "mgr", "args": ["--qps=-0.5"]}, "mgr: --qps=-0.5"),
+            ("space_kube_api_qps", {"name": "mgr", "args": ["--kube-api-qps", "-1"]}, "mgr: --kube-api-qps=-1"),
+            ("space_qps", {"name": "mgr", "command": ["/manager", "--qps", "-2.5"]}, "mgr: --qps=-2.5"),
+            (
+                "inline_sh_c",
+                {"name": "mgr", "command": ["/bin/sh", "-c", "/manager --leader-elect --kube-api-qps=-1"]},
+                "mgr: --kube-api-qps=-1",
+            ),
+            (
+                "inline_sh_c_in_args",
+                {"name": "mgr", "args": ["sh", "-c", "/manager --qps -1"]},
+                "mgr: --qps=-1",
+            ),
+        )
+        for label, container, expected in cases:
+            with self.subTest(label=label):
+                hit = collect.check_apiserver_configmap_lease_write_storm(
+                    self._workload(containers=[container]), {}
+                )
+                self.assertIsNotNone(hit)
+                self.assertIn(expected, hit["excerpt"])
+
+    def test_zero_positive_and_non_numeric_qps_are_not_flagged(self):
+        cases = (
+            ["--kube-api-qps=0"],
+            ["--kube-api-qps=0.0"],
+            ["--kube-api-qps=-0.0"],
+            ["--qps=0"],
+            ["--kube-api-qps", "0"],
+            ["--qps", "0"],
+            ["--kube-api-qps=5"],
+            ["--kube-api-qps=20.5"],
+            ["--qps", "50"],
+            ["--kube-api-qps=auto"],
+            ["--qps=-nan"],
+            ["--qps=-inf"],
+            ["--other-qps=-1"],
+        )
+        for args in cases:
+            with self.subTest(args=args):
+                hit = collect.check_apiserver_configmap_lease_write_storm(
+                    self._workload(containers=[{"name": "controller", "args": args}]), {}
+                )
+                self.assertIsNone(hit)
+
+    def test_restartable_init_container_is_flagged_but_plain_init_container_is_ignored(self):
+        plain_init = self._workload(
+            containers=[{"name": "app", "args": ["--kube-api-qps=20"]}],
+            init_containers=[{"name": "init- only", "args": ["--kube-api-qps=-1"]}],
+        )
+        self.assertIsNone(collect.check_apiserver_configmap_lease_write_storm(plain_init, {}))
+
+        native_sidecar = self._workload(
+            containers=[{"name": "app", "args": ["--kube-api-qps=20"]}],
+            init_containers=[
+                {
+                    "name": "leader-elector",
+                    "restartPolicy": "Always",
+                    "args": ["--qps=-1"],
+                }
+            ],
+        )
+        hit = collect.check_apiserver_configmap_lease_write_storm(native_sidecar, {})
+        self.assertIsNotNone(hit)
+        self.assertIn("leader-elector: --qps=-1", hit["excerpt"])
+
+    def test_check_is_on_the_obtainability_roster_as_a_major_workload_check(self):
+        spec = next(
+            c for c in collect.OBTAINABILITY_CHECKS if c.slug == collect.APISERVER_CONFIGMAP_LEASE_WRITE_STORM_SLUG
+        )
+        self.assertEqual(spec.kind, "workload")
+        self.assertEqual(spec.severity, "major")
+        self.assertIsNone(spec.autopilot_severity)
+
+
 if __name__ == "__main__":
     unittest.main()
 
