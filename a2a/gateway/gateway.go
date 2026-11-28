@@ -2462,6 +2462,12 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 			}
 		}
 	}
+	// The cancel on the task the read folds, too: a cancel naming a
+	// delegating root while a child or a wake runs lands on that running
+	// task (routeTurn), so the root's own entry doesn't carry it.
+	if ref, ok := rec.TaskRefFor(read); ok && ref.Canceled {
+		state.Canceled = true
+	}
 	task, terminalSubject, terr := g.client.TasksGetAttributed(ctx, addressee, read)
 	// What the fold shows about a delegate request, for the hand-off rule
 	// below; nil when the read found nothing to fold.
@@ -2516,6 +2522,11 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 			}
 			if art := task.Artifact(lib.ArtifactResult); art != nil {
 				state.Result = joinTextParts(art.Parts)
+				if res, ok := cardStopResultOf(art.Parts); ok {
+					if part, err := lib.CardStopPart(lib.CardStop{CardStopResult: res}); err == nil {
+						state.CardStopText, state.CardStop = canceledCardStopText(res), &part
+					}
+				}
 			}
 			if task.FinalMessage != nil {
 				state.Reason = joinTextParts(task.FinalMessage.Parts)

@@ -1493,10 +1493,11 @@ func (d *A2ADoor) TaskTerminal(conversation, taskID string, state lib.TaskState,
 	if !ok {
 		// A task the door did not see start: a restart between the two
 		// ends. Recorded so the line edit and the conversation's log have
-		// somewhere to land. The conversation knows no caller after a
-		// restart, so no caller reads it as it stands: recoverTask adopts it
-		// for its owner, checked against the record, on the first read.
-		task = &a2aTask{id: taskID, key: conversation, contextID: conv.contextID, caller: conv.caller, created: time.Now(), recovered: true}
+		// somewhere to land, with no caller, even on a conversation whose
+		// caller the door knows: no caller reads it as it stands, and the
+		// first read goes through recoverTask, which checks it against the
+		// record and brings back what the stub lacks, its cancel included.
+		task = &a2aTask{id: taskID, key: conversation, contextID: conv.contextID, created: time.Now(), recovered: true}
 		d.tasks[taskID] = task
 		d.taskOrder = append(d.taskOrder, taskID)
 	}
@@ -1520,7 +1521,7 @@ func (d *A2ADoor) TaskCardStop(conversation, taskID, text string, cardStop lib.P
 	task, ok := d.tasks[taskID]
 	if !ok {
 		conv := d.conversationLocked(conversation)
-		task = &a2aTask{id: taskID, key: conversation, contextID: conv.contextID, caller: conv.caller, created: time.Now(), recovered: true}
+		task = &a2aTask{id: taskID, key: conversation, contextID: conv.contextID, created: time.Now(), recovered: true}
 		d.tasks[taskID] = task
 		d.taskOrder = append(d.taskOrder, taskID)
 	}
@@ -1556,7 +1557,7 @@ func (d *A2ADoor) TaskDelivered(conversation, taskID, result string) {
 	task, ok := d.tasks[taskID]
 	if !ok {
 		conv := d.conversationLocked(conversation)
-		task = &a2aTask{id: taskID, key: conversation, contextID: conv.contextID, caller: conv.caller, created: time.Now(), recovered: true}
+		task = &a2aTask{id: taskID, key: conversation, contextID: conv.contextID, created: time.Now(), recovered: true}
 		d.tasks[taskID] = task
 		d.taskOrder = append(d.taskOrder, taskID)
 	}

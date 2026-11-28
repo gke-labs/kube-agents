@@ -760,6 +760,12 @@ type ConversationState struct {
 	TerminalSource TerminalSource
 	Result         string
 	Reason         string
+	// CardStopText and CardStop are a final task's card-stop result, read
+	// off its result artifact as the relay's observeCardStop reads it: the
+	// gateway's text for it and the cardStop part. A door shows them as a
+	// canceled task's one artifact. Empty when the result carries none.
+	CardStopText string
+	CardStop     *lib.Part
 	// Activity is the task's tool-call trace as the stream holds it: the
 	// data part of every part of the activity artifact, in arrival order
 	// (stream order for an executor that appends to one artifact id),

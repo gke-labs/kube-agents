@@ -139,6 +139,21 @@ func (d *A2ADoor) recoverTask(ctx context.Context, taskID, caller string) bool {
 		d.chargeLocked(task, len(result)-len(task.result))
 		task.result, task.delivered = result, true
 	}
+	if state == lib.StateCanceled && task.cardStopText == "" && st.CardStopText != "" {
+		// The canceled task's card-stop result, as TaskCardStop keeps it:
+		// bounded like a deliverable, the part dropped when cut.
+		text, part := st.CardStopText, st.CardStop
+		if whole := len(text) + len(part.Data); whole > a2aMaxResultBytes {
+			task.resultCutFrom = whole
+			text, part = truncateRunes(text, a2aMaxResultBytes), nil
+		}
+		task.cardStopText, task.cardStop = text, part
+		size := len(text)
+		if part != nil {
+			size += len(part.Data)
+		}
+		d.chargeLocked(task, size)
+	}
 	conv := d.conversationLocked(key)
 	if conv.caller == "" {
 		conv.caller, conv.contextID = caller, contextID
