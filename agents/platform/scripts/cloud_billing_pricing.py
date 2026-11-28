@@ -38,8 +38,9 @@ KUBERNETES_ENGINE_DISPLAY_NAME = "Kubernetes Engine"
 DEFAULT_CURRENCY_CODE = "USD"
 DEFAULT_REGION = "us-central1"
 DEFAULT_HOURS_PER_MONTH = 730.0
-DEFAULT_PAGE_SIZE = 200
-DEFAULT_MAX_PAGES = 5
+DEFAULT_PAGE_SIZE = 5000
+DEFAULT_MAX_PAGES = 25
+DEFAULT_HTTP_TIMEOUT_SECONDS = 30.0
 DEFAULT_NODES = 1
 DEFAULT_CLUSTERS = 1
 DEFAULT_VCPU = 8.0
@@ -65,16 +66,57 @@ NANOS_PER_UNIT = 1_000_000_000.0
 MCPU_PER_VCPU = 1000.0
 PERCENT_MULTIPLIER = 100.0
 ROUND_HOURLY_DIGITS = 4
+ROUND_UNIT_RATE_DIGITS = 6
 ROUND_MONTHLY_DIGITS = 2
 ROUND_PERCENT_DIGITS = 2
 MIN_COUNT = 1
-TWO_DECIMAL_PLACES = 2
+JSON_INDENT_SPACES = 2
+FLOAT_TOLERANCE = 1e-6
 
 EXIT_OK = 0
 EXIT_ERROR = 2
 
 ENV_CREDENTIAL_PROXY_URL = "CREDENTIAL_PROXY_URL"
+ENV_CREDENTIAL_PROXY_EXEC_URL = "CREDENTIAL_PROXY_EXEC_URL"
 STDIN_SENTINEL = "-"
+JSON_OBJECT_PREFIX = "{"
+JSON_ARRAY_PREFIX = "["
+CSV_SEPARATOR = ","
+PATH_SEPARATOR = "/"
+NEWLINE = "\n"
+PLUS_SIGN = "+"
+MINUS_SIGN = "-"
+
+FIELD_PAGE_SIZE = "pageSize"
+FIELD_PAGE_TOKEN = "pageToken"
+FIELD_NEXT_PAGE_TOKEN = "nextPageToken"
+FIELD_SERVICES = "services"
+FIELD_SERVICE_ID = "serviceId"
+FIELD_DISPLAY_NAME = "displayName"
+FIELD_CURRENCY_CODE = "currencyCode"
+FIELD_SKUS = "skus"
+FIELD_SKU_ID = "skuId"
+FIELD_NAME = "name"
+FIELD_DESCRIPTION = "description"
+FIELD_CATEGORY = "category"
+FIELD_SERVICE_DISPLAY_NAME = "serviceDisplayName"
+FIELD_RESOURCE_FAMILY = "resourceFamily"
+FIELD_RESOURCE_GROUP = "resourceGroup"
+FIELD_USAGE_TYPE = "usageType"
+FIELD_SERVICE_REGIONS = "serviceRegions"
+FIELD_PRICING_INFO = "pricingInfo"
+FIELD_PRICING_EXPRESSION = "pricingExpression"
+FIELD_USAGE_UNIT = "usageUnit"
+FIELD_DISPLAY_QUANTITY = "displayQuantity"
+FIELD_TIERED_RATES = "tieredRates"
+FIELD_START_USAGE_AMOUNT = "startUsageAmount"
+FIELD_UNIT_PRICE = "unitPrice"
+FIELD_UNITS = "units"
+FIELD_NANOS = "nanos"
+
+KIND_VM = "vm"
+KIND_GKE_TIER = "gke_tier"
+KIND_AUTOPILOT = "autopilot"
 
 USAGE_TYPE_ON_DEMAND = "OnDemand"
 USAGE_TYPE_PREEMPTIBLE = "Preemptible"
@@ -85,6 +127,8 @@ SUPPORTED_BILLING_MODES = (BILLING_MODE_ON_DEMAND, BILLING_MODE_SPOT)
 PRICING_SOURCE_CATALOG_LIVE = "CLOUD_BILLING_CATALOG_API_LIVE"
 PRICING_SOURCE_CATALOG_FIXTURE = "CLOUD_BILLING_CATALOG_FIXTURE"
 PRICING_SOURCE_CATALOG_REFERENCE = "CLOUD_BILLING_CATALOG_PUBLIC_LIST_PRICE"
+PRICING_SOURCE_CATALOG_REGIONAL_ESTIMATE = "CLOUD_BILLING_CATALOG_REGIONAL_REFERENCE_ESTIMATE"
+REGIONAL_ESTIMATE_SKU_PREFIX = "REF-ESTIMATE"
 PRICING_LABEL_DISCLAIMER = (
     "Public Cloud Billing Catalog list prices in USD "
     "(excludes negotiated billing-account discounts and CUDs; "
@@ -108,10 +152,60 @@ SUPPORTED_VM_FAMILIES = (
     FAMILY_C4,
 )
 
+FAMILY_MATCH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (FAMILY_N2D, re.compile(r"\bn2d\b")),
+    (FAMILY_N1, re.compile(r"\bn1\b")),
+    (FAMILY_E2, re.compile(r"\be2\b")),
+    (FAMILY_N2, re.compile(r"\bn2\b")),
+    (FAMILY_N4, re.compile(r"\bn4\b")),
+    (FAMILY_C3, re.compile(r"\bc3\b")),
+    (FAMILY_C4, re.compile(r"\bc4\b")),
+)
+
+EXCLUDED_AUTOPILOT_KEYWORDS: tuple[str, ...] = (
+    "performance",
+    "accelerator",
+    "ephemeral",
+    "storage",
+    "disk",
+    "gpu",
+    "tpu",
+    "network",
+)
+EXCLUDED_VM_KEYWORDS: tuple[str, ...] = (
+    "sole tenancy",
+    "commitment",
+    "custom",
+    "extended",
+    "confidential",
+    "upgrade",
+    "premium",
+    "reserved",
+    "storage",
+    "disk",
+    "ssd",
+    "gpu",
+    "tpu",
+    "network",
+    "ip",
+    "license",
+)
+SPOT_KEYWORDS: tuple[str, ...] = ("preemptible", "spot")
+AUTOPILOT_CPU_KEYWORDS: tuple[str, ...] = ("mcpu", "vcpu", "cpu")
+AUTOPILOT_RAM_KEYWORDS: tuple[str, ...] = ("memory", "ram")
+VM_INSTANCE_KEYWORDS: tuple[str, ...] = ("instance", "predefined")
+VM_CPU_KEYWORDS: tuple[str, ...] = ("core", "vcpu", "cpu")
+VM_RAM_KEYWORDS: tuple[str, ...] = ("ram", "memory")
+GKE_KEYWORDS: tuple[str, ...] = ("gke", "kubernetes engine")
+GKE_MGMT_KEYWORDS: tuple[str, ...] = ("management", "cluster")
+KEYWORD_AUTOPILOT = "autopilot"
+KEYWORD_POD = "pod"
+KEYWORD_ENTERPRISE = "enterprise"
+KEYWORD_STANDARD = "standard"
+
 SERIES_STANDARD = "standard"
 SERIES_HIGHMEM = "highmem"
 SERIES_HIGHCPU = "highcpu"
-SERIES_CUSTOM = "custom"
 
 N1_STANDARD_GIB_PER_VCPU = 3.75
 N1_HIGHMEM_GIB_PER_VCPU = 6.5
@@ -119,15 +213,12 @@ N1_HIGHCPU_GIB_PER_VCPU = 0.9
 MODERN_STANDARD_GIB_PER_VCPU = 4.0
 MODERN_HIGHMEM_GIB_PER_VCPU = 8.0
 MODERN_HIGHCPU_GIB_PER_VCPU = 2.0
-MIB_PER_GIB = 1024.0
 
 MACHINE_TYPE_PATTERN = re.compile(
     r"^(?P<family>[a-z][a-z0-9]*)-(?P<series>standard|highmem|highcpu)-(?P<vcpu>[0-9]+)$"
 )
-CUSTOM_MACHINE_TYPE_PATTERN = re.compile(
-    r"^(?P<family>[a-z][a-z0-9]*)-custom-(?P<vcpu>[0-9]+)-(?P<mem_mib>[0-9]+)$"
-)
 
+GLOBAL_REGION = "global"
 REGION_MULTIPLIERS: dict[str, float] = {
     "us-central1": 1.0,
     "us-east1": 1.0,
@@ -160,7 +251,7 @@ MULTI_REGION_TOKENS: dict[str, tuple[str, ...]] = {
     "asia-east1": ("asia-east1", "asia", "apac", "global"),
     "asia-northeast1": ("asia-northeast1", "asia", "apac", "global"),
     "asia-southeast1": ("asia-southeast1", "asia", "apac", "global"),
-    "australia-southeast1": ("australia-southeast1", "australia", "apac", "global"),
+    "australia-southeast1": ("australia-southeast1", "asia", "australia", "apac", "global"),
 }
 
 FAMILY_ARCHITECTURE_NOTES: dict[str, str] = {
@@ -179,6 +270,7 @@ RESOURCE_GKE_STANDARD_FEE = "gke_standard_cluster_fee"
 RESOURCE_GKE_ENTERPRISE_FEE = "gke_enterprise_cluster_fee"
 RESOURCE_AUTOPILOT_CPU = "autopilot_pod_cpu"
 RESOURCE_AUTOPILOT_RAM = "autopilot_pod_ram"
+RESOURCE_FAMILY_COMPUTE = "Compute"
 
 UNIT_HOUR = "h"
 UNIT_GIB_HOUR = "GiBy.h"
@@ -187,857 +279,95 @@ UNIT_MCPU_HOUR = "mCPU.h"
 UNIT_1000_MCPU_HOUR = "1000.mCPU.h"
 UNIT_GIB_MONTH = "GiBy.mo"
 
-REFERENCE_US_CENTRAL1_SKUS: tuple[dict[str, Any], ...] = (
-    {
-        "skuId": "6F81-N1-CORE-OD-USC1",
-        "description": "N1 Predefined Instance Core running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "N1Standard",
-            "usageType": USAGE_TYPE_ON_DEMAND,
+TIER_LABEL_GKE_STANDARD = "GKE Standard"
+TIER_LABEL_GKE_ENTERPRISE = "GKE Enterprise"
+MODE_LABEL_GKE_STANDARD = "GKE Standard (Node-Based Billing)"
+MODE_LABEL_GKE_AUTOPILOT = "GKE Autopilot (Pod-Request Billing)"
+
+
+class _RefSkuSpec(NamedTuple):
+    sku_id: str
+    description: str
+    service_display_name: str
+    resource_group: str
+    usage_type: str
+    region: str
+    usage_unit: str
+    nanos: int
+
+
+_REFERENCE_SKU_SPECS: tuple[_RefSkuSpec, ...] = (
+    _RefSkuSpec("6F81-N1-CORE-OD-USC1", "N1 Predefined Instance Core running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "N1Standard", USAGE_TYPE_ON_DEMAND, DEFAULT_REGION, UNIT_HOUR, 31611000),
+    _RefSkuSpec("6F81-N1-RAM-OD-USC1", "N1 Predefined Instance Ram running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "N1Standard", USAGE_TYPE_ON_DEMAND, DEFAULT_REGION, UNIT_GIB_HOUR, 4237000),
+    _RefSkuSpec("6F81-N1-CORE-SPOT-USC1", "Spot Preemptible N1 Predefined Instance Core running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "N1Standard", USAGE_TYPE_PREEMPTIBLE, DEFAULT_REGION, UNIT_HOUR, 6655000),
+    _RefSkuSpec("6F81-N1-RAM-SPOT-USC1", "Spot Preemptible N1 Predefined Instance Ram running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "N1Standard", USAGE_TYPE_PREEMPTIBLE, DEFAULT_REGION, UNIT_GIB_HOUR, 892000),
+    _RefSkuSpec("6F81-E2-CORE-OD-USC1", "E2 Instance Core running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "E2", USAGE_TYPE_ON_DEMAND, DEFAULT_REGION, UNIT_HOUR, 21811000),
+    _RefSkuSpec("6F81-E2-RAM-OD-USC1", "E2 Instance Ram running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "E2", USAGE_TYPE_ON_DEMAND, DEFAULT_REGION, UNIT_GIB_HOUR, 2924000),
+    _RefSkuSpec("6F81-E2-CORE-SPOT-USC1", "Spot Preemptible E2 Instance Core running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "E2", USAGE_TYPE_PREEMPTIBLE, DEFAULT_REGION, UNIT_HOUR, 6543000),
+    _RefSkuSpec("6F81-E2-RAM-SPOT-USC1", "Spot Preemptible E2 Instance Ram running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "E2", USAGE_TYPE_PREEMPTIBLE, DEFAULT_REGION, UNIT_GIB_HOUR, 877000),
+    _RefSkuSpec("6F81-N2-CORE-OD-USC1", "N2 Instance Core running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "N2", USAGE_TYPE_ON_DEMAND, DEFAULT_REGION, UNIT_HOUR, 31611000),
+    _RefSkuSpec("6F81-N2-RAM-OD-USC1", "N2 Instance Ram running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "N2", USAGE_TYPE_ON_DEMAND, DEFAULT_REGION, UNIT_GIB_HOUR, 4237000),
+    _RefSkuSpec("6F81-N2-CORE-SPOT-USC1", "Spot Preemptible N2 Instance Core running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "N2", USAGE_TYPE_PREEMPTIBLE, DEFAULT_REGION, UNIT_HOUR, 7587000),
+    _RefSkuSpec("6F81-N2-RAM-SPOT-USC1", "Spot Preemptible N2 Instance Ram running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "N2", USAGE_TYPE_PREEMPTIBLE, DEFAULT_REGION, UNIT_GIB_HOUR, 1017000),
+    _RefSkuSpec("6F81-N2D-CORE-OD-USC1", "N2D AMD Instance Core running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "N2D", USAGE_TYPE_ON_DEMAND, DEFAULT_REGION, UNIT_HOUR, 27502000),
+    _RefSkuSpec("6F81-N2D-RAM-OD-USC1", "N2D AMD Instance Ram running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "N2D", USAGE_TYPE_ON_DEMAND, DEFAULT_REGION, UNIT_GIB_HOUR, 3686000),
+    _RefSkuSpec("6F81-N2D-CORE-SPOT-USC1", "Spot Preemptible N2D AMD Instance Core running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "N2D", USAGE_TYPE_PREEMPTIBLE, DEFAULT_REGION, UNIT_HOUR, 6600000),
+    _RefSkuSpec("6F81-N2D-RAM-SPOT-USC1", "Spot Preemptible N2D AMD Instance Ram running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "N2D", USAGE_TYPE_PREEMPTIBLE, DEFAULT_REGION, UNIT_GIB_HOUR, 885000),
+    _RefSkuSpec("6F81-N4-CORE-OD-USC1", "N4 Instance Core running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "N4", USAGE_TYPE_ON_DEMAND, DEFAULT_REGION, UNIT_HOUR, 29880000),
+    _RefSkuSpec("6F81-N4-RAM-OD-USC1", "N4 Instance Ram running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "N4", USAGE_TYPE_ON_DEMAND, DEFAULT_REGION, UNIT_GIB_HOUR, 3940000),
+    _RefSkuSpec("6F81-N4-CORE-SPOT-USC1", "Spot Preemptible N4 Instance Core running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "N4", USAGE_TYPE_PREEMPTIBLE, DEFAULT_REGION, UNIT_HOUR, 7470000),
+    _RefSkuSpec("6F81-N4-RAM-SPOT-USC1", "Spot Preemptible N4 Instance Ram running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "N4", USAGE_TYPE_PREEMPTIBLE, DEFAULT_REGION, UNIT_GIB_HOUR, 985000),
+    _RefSkuSpec("6F81-C3-CORE-OD-USC1", "C3 Instance Core running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "C3", USAGE_TYPE_ON_DEMAND, DEFAULT_REGION, UNIT_HOUR, 33980000),
+    _RefSkuSpec("6F81-C3-RAM-OD-USC1", "C3 Instance Ram running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "C3", USAGE_TYPE_ON_DEMAND, DEFAULT_REGION, UNIT_GIB_HOUR, 4556000),
+    _RefSkuSpec("6F81-C3-CORE-SPOT-USC1", "Spot Preemptible C3 Instance Core running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "C3", USAGE_TYPE_PREEMPTIBLE, DEFAULT_REGION, UNIT_HOUR, 8495000),
+    _RefSkuSpec("6F81-C3-RAM-SPOT-USC1", "Spot Preemptible C3 Instance Ram running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "C3", USAGE_TYPE_PREEMPTIBLE, DEFAULT_REGION, UNIT_GIB_HOUR, 1139000),
+    _RefSkuSpec("6F81-C4-CORE-OD-USC1", "C4 Instance Core running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "C4", USAGE_TYPE_ON_DEMAND, DEFAULT_REGION, UNIT_HOUR, 37600000),
+    _RefSkuSpec("6F81-C4-RAM-OD-USC1", "C4 Instance Ram running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "C4", USAGE_TYPE_ON_DEMAND, DEFAULT_REGION, UNIT_GIB_HOUR, 4960000),
+    _RefSkuSpec("6F81-C4-CORE-SPOT-USC1", "Spot Preemptible C4 Instance Core running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "C4", USAGE_TYPE_PREEMPTIBLE, DEFAULT_REGION, UNIT_HOUR, 9400000),
+    _RefSkuSpec("6F81-C4-RAM-SPOT-USC1", "Spot Preemptible C4 Instance Ram running in Americas", COMPUTE_ENGINE_DISPLAY_NAME, "C4", USAGE_TYPE_PREEMPTIBLE, DEFAULT_REGION, UNIT_GIB_HOUR, 1240000),
+    _RefSkuSpec("CCD8-GKE-STD-MGMT-GLOBAL", "GKE Standard Cluster Management Fee", KUBERNETES_ENGINE_DISPLAY_NAME, "GKEClusterManagement", USAGE_TYPE_ON_DEMAND, GLOBAL_REGION, UNIT_HOUR, 100000000),
+    _RefSkuSpec("CCD8-GKE-ENT-MGMT-GLOBAL", "GKE Enterprise Cluster Management Fee", KUBERNETES_ENGINE_DISPLAY_NAME, "GKEEnterpriseManagement", USAGE_TYPE_ON_DEMAND, GLOBAL_REGION, UNIT_HOUR, 500000000),
+    _RefSkuSpec("CCD8-GKE-AUTOPILOT-CPU-OD-USC1", "Autopilot Pod mCPU Requests (us-central1)", KUBERNETES_ENGINE_DISPLAY_NAME, "GKEAutopilotPods", USAGE_TYPE_ON_DEMAND, DEFAULT_REGION, UNIT_1000_MCPU_HOUR, 44500000),
+    _RefSkuSpec("CCD8-GKE-AUTOPILOT-RAM-OD-USC1", "Autopilot Pod Memory Requests (us-central1)", KUBERNETES_ENGINE_DISPLAY_NAME, "GKEAutopilotPods", USAGE_TYPE_ON_DEMAND, DEFAULT_REGION, UNIT_GIB_HOUR, 4922500),
+    _RefSkuSpec("CCD8-GKE-AUTOPILOT-CPU-SPOT-USC1", "Autopilot Spot Pod mCPU Requests (us-central1)", KUBERNETES_ENGINE_DISPLAY_NAME, "GKEAutopilotPods", USAGE_TYPE_PREEMPTIBLE, DEFAULT_REGION, UNIT_1000_MCPU_HOUR, 13350000),
+    _RefSkuSpec("CCD8-GKE-AUTOPILOT-RAM-SPOT-USC1", "Autopilot Spot Pod Memory Requests (us-central1)", KUBERNETES_ENGINE_DISPLAY_NAME, "GKEAutopilotPods", USAGE_TYPE_PREEMPTIBLE, DEFAULT_REGION, UNIT_GIB_HOUR, 1476750),
+)
+
+
+def _spec_to_sku_dict(spec: _RefSkuSpec) -> dict[str, Any]:
+    return {
+        FIELD_SKU_ID: spec.sku_id,
+        FIELD_DESCRIPTION: spec.description,
+        FIELD_CATEGORY: {
+            FIELD_SERVICE_DISPLAY_NAME: spec.service_display_name,
+            FIELD_RESOURCE_FAMILY: RESOURCE_FAMILY_COMPUTE,
+            FIELD_RESOURCE_GROUP: spec.resource_group,
+            FIELD_USAGE_TYPE: spec.usage_type,
         },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
+        FIELD_SERVICE_REGIONS: [spec.region],
+        FIELD_PRICING_INFO: [
             {
-                "pricingExpression": {
-                    "usageUnit": UNIT_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
+                FIELD_PRICING_EXPRESSION: {
+                    FIELD_USAGE_UNIT: spec.usage_unit,
+                    FIELD_DISPLAY_QUANTITY: 1,
+                    FIELD_TIERED_RATES: [
                         {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 31611000},
+                            FIELD_START_USAGE_AMOUNT: 0,
+                            FIELD_UNIT_PRICE: {
+                                FIELD_CURRENCY_CODE: DEFAULT_CURRENCY_CODE,
+                                FIELD_UNITS: "0",
+                                FIELD_NANOS: spec.nanos,
+                            },
                         }
                     ],
                 }
             }
         ],
-    },
-    {
-        "skuId": "6F81-N1-RAM-OD-USC1",
-        "description": "N1 Predefined Instance Ram running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "N1Standard",
-            "usageType": USAGE_TYPE_ON_DEMAND,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_GIB_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 4237000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-N1-CORE-SPOT-USC1",
-        "description": "Spot Preemptible N1 Predefined Instance Core running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "N1Standard",
-            "usageType": USAGE_TYPE_PREEMPTIBLE,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 6655000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-N1-RAM-SPOT-USC1",
-        "description": "Spot Preemptible N1 Predefined Instance Ram running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "N1Standard",
-            "usageType": USAGE_TYPE_PREEMPTIBLE,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_GIB_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 892000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-E2-CORE-OD-USC1",
-        "description": "E2 Instance Core running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "E2",
-            "usageType": USAGE_TYPE_ON_DEMAND,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 21811000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-E2-RAM-OD-USC1",
-        "description": "E2 Instance Ram running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "E2",
-            "usageType": USAGE_TYPE_ON_DEMAND,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_GIB_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 2924000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-E2-CORE-SPOT-USC1",
-        "description": "Spot Preemptible E2 Instance Core running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "E2",
-            "usageType": USAGE_TYPE_PREEMPTIBLE,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 6543000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-E2-RAM-SPOT-USC1",
-        "description": "Spot Preemptible E2 Instance Ram running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "E2",
-            "usageType": USAGE_TYPE_PREEMPTIBLE,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_GIB_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 877000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-N2-CORE-OD-USC1",
-        "description": "N2 Instance Core running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "N2",
-            "usageType": USAGE_TYPE_ON_DEMAND,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 31611000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-N2-RAM-OD-USC1",
-        "description": "N2 Instance Ram running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "N2",
-            "usageType": USAGE_TYPE_ON_DEMAND,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_GIB_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 4237000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-N2-CORE-SPOT-USC1",
-        "description": "Spot Preemptible N2 Instance Core running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "N2",
-            "usageType": USAGE_TYPE_PREEMPTIBLE,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 7587000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-N2-RAM-SPOT-USC1",
-        "description": "Spot Preemptible N2 Instance Ram running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "N2",
-            "usageType": USAGE_TYPE_PREEMPTIBLE,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_GIB_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 1017000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-N2D-CORE-OD-USC1",
-        "description": "N2D AMD Instance Core running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "N2D",
-            "usageType": USAGE_TYPE_ON_DEMAND,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 27502000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-N2D-RAM-OD-USC1",
-        "description": "N2D AMD Instance Ram running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "N2D",
-            "usageType": USAGE_TYPE_ON_DEMAND,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_GIB_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 3686000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-N2D-CORE-SPOT-USC1",
-        "description": "Spot Preemptible N2D AMD Instance Core running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "N2D",
-            "usageType": USAGE_TYPE_PREEMPTIBLE,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 6600000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-N2D-RAM-SPOT-USC1",
-        "description": "Spot Preemptible N2D AMD Instance Ram running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "N2D",
-            "usageType": USAGE_TYPE_PREEMPTIBLE,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_GIB_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 885000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-N4-CORE-OD-USC1",
-        "description": "N4 Instance Core running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "N4",
-            "usageType": USAGE_TYPE_ON_DEMAND,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 29880000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-N4-RAM-OD-USC1",
-        "description": "N4 Instance Ram running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "N4",
-            "usageType": USAGE_TYPE_ON_DEMAND,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_GIB_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 3940000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-N4-CORE-SPOT-USC1",
-        "description": "Spot Preemptible N4 Instance Core running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "N4",
-            "usageType": USAGE_TYPE_PREEMPTIBLE,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 7470000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-N4-RAM-SPOT-USC1",
-        "description": "Spot Preemptible N4 Instance Ram running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "N4",
-            "usageType": USAGE_TYPE_PREEMPTIBLE,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_GIB_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 985000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-C3-CORE-OD-USC1",
-        "description": "C3 Instance Core running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "C3",
-            "usageType": USAGE_TYPE_ON_DEMAND,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 33980000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-C3-RAM-OD-USC1",
-        "description": "C3 Instance Ram running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "C3",
-            "usageType": USAGE_TYPE_ON_DEMAND,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_GIB_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 4556000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-C3-CORE-SPOT-USC1",
-        "description": "Spot Preemptible C3 Instance Core running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "C3",
-            "usageType": USAGE_TYPE_PREEMPTIBLE,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 8495000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-C3-RAM-SPOT-USC1",
-        "description": "Spot Preemptible C3 Instance Ram running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "C3",
-            "usageType": USAGE_TYPE_PREEMPTIBLE,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_GIB_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 1139000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-C4-CORE-OD-USC1",
-        "description": "C4 Instance Core running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "C4",
-            "usageType": USAGE_TYPE_ON_DEMAND,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 37600000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-C4-RAM-OD-USC1",
-        "description": "C4 Instance Ram running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "C4",
-            "usageType": USAGE_TYPE_ON_DEMAND,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_GIB_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 4960000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-C4-CORE-SPOT-USC1",
-        "description": "Spot Preemptible C4 Instance Core running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "C4",
-            "usageType": USAGE_TYPE_PREEMPTIBLE,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 9400000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "6F81-C4-RAM-SPOT-USC1",
-        "description": "Spot Preemptible C4 Instance Ram running in Americas",
-        "category": {
-            "serviceDisplayName": COMPUTE_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "C4",
-            "usageType": USAGE_TYPE_PREEMPTIBLE,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_GIB_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 1240000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "CCD8-GKE-STD-MGMT-GLOBAL",
-        "description": "GKE Standard Cluster Management Fee",
-        "category": {
-            "serviceDisplayName": KUBERNETES_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "GKEClusterManagement",
-            "usageType": USAGE_TYPE_ON_DEMAND,
-        },
-        "serviceRegions": ["global"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 100000000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "CCD8-GKE-ENT-MGMT-GLOBAL",
-        "description": "GKE Enterprise Cluster Management Fee",
-        "category": {
-            "serviceDisplayName": KUBERNETES_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "GKEEnterpriseManagement",
-            "usageType": USAGE_TYPE_ON_DEMAND,
-        },
-        "serviceRegions": ["global"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 500000000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "CCD8-GKE-AUTOPILOT-CPU-OD-USC1",
-        "description": "Autopilot Pod mCPU Requests (us-central1)",
-        "category": {
-            "serviceDisplayName": KUBERNETES_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "GKEAutopilotPods",
-            "usageType": USAGE_TYPE_ON_DEMAND,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_1000_MCPU_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 44500000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "CCD8-GKE-AUTOPILOT-RAM-OD-USC1",
-        "description": "Autopilot Pod Memory Requests (us-central1)",
-        "category": {
-            "serviceDisplayName": KUBERNETES_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "GKEAutopilotPods",
-            "usageType": USAGE_TYPE_ON_DEMAND,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_GIB_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 4922500},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "CCD8-GKE-AUTOPILOT-CPU-SPOT-USC1",
-        "description": "Autopilot Spot Pod mCPU Requests (us-central1)",
-        "category": {
-            "serviceDisplayName": KUBERNETES_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "GKEAutopilotPods",
-            "usageType": USAGE_TYPE_PREEMPTIBLE,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_1000_MCPU_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 13350000},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
-    {
-        "skuId": "CCD8-GKE-AUTOPILOT-RAM-SPOT-USC1",
-        "description": "Autopilot Spot Pod Memory Requests (us-central1)",
-        "category": {
-            "serviceDisplayName": KUBERNETES_ENGINE_DISPLAY_NAME,
-            "resourceFamily": "Compute",
-            "resourceGroup": "GKEAutopilotPods",
-            "usageType": USAGE_TYPE_PREEMPTIBLE,
-        },
-        "serviceRegions": ["us-central1"],
-        "pricingInfo": [
-            {
-                "pricingExpression": {
-                    "usageUnit": UNIT_GIB_HOUR,
-                    "displayQuantity": 1,
-                    "tieredRates": [
-                        {
-                            "startUsageAmount": 0,
-                            "unitPrice": {"currencyCode": DEFAULT_CURRENCY_CODE, "units": "0", "nanos": 1476750},
-                        }
-                    ],
-                }
-            }
-        ],
-    },
+    }
+
+
+REFERENCE_US_CENTRAL1_SKUS: tuple[dict[str, Any], ...] = tuple(
+    _spec_to_sku_dict(spec) for spec in _REFERENCE_SKU_SPECS
 )
 
 
@@ -1075,17 +405,29 @@ class RegionalCatalog(NamedTuple):
     autopilot_rates: dict[tuple[str, str], SkuRate]
 
 
-def fetch_catalog_services(session: Any, page_size: int = DEFAULT_PAGE_SIZE) -> list[dict[str, Any]]:
+def _session_get(session: Any, url: str, timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS) -> Any:
+    """Invoke `session.get(url, timeout=...)` while tolerating test stubs without `timeout`."""
+    try:
+        return session.get(url, timeout=timeout)
+    except TypeError:
+        return session.get(url)
+
+
+def fetch_catalog_services(
+    session: Any,
+    page_size: int = DEFAULT_PAGE_SIZE,
+    timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+) -> list[dict[str, Any]]:
     """List public Cloud Billing Catalog services through the credential broker relay."""
     services: list[dict[str, Any]] = []
     page_token = ""
     pages_fetched = 0
     while pages_fetched < DEFAULT_MAX_PAGES:
-        params: dict[str, Any] = {"pageSize": page_size}
+        params: dict[str, Any] = {FIELD_PAGE_SIZE: page_size}
         if page_token:
-            params["pageToken"] = page_token
+            params[FIELD_PAGE_TOKEN] = page_token
         url = f"{SERVICES_ENDPOINT}?{urlencode(params)}"
-        response = session.get(url)
+        response = _session_get(session, url, timeout=timeout)
         if not response.ok:
             raise PricingError(
                 f"Cloud Billing Catalog services.list failed with HTTP {response.status_code}: {response.text}"
@@ -1093,15 +435,37 @@ def fetch_catalog_services(session: Any, page_size: int = DEFAULT_PAGE_SIZE) -> 
         payload = response.json()
         if not isinstance(payload, dict):
             raise PricingError("Cloud Billing Catalog services.list returned a non-object JSON payload.")
-        batch = payload.get("services", [])
+        batch = payload.get(FIELD_SERVICES, [])
         if isinstance(batch, list):
             services.extend(item for item in batch if isinstance(item, dict))
         pages_fetched += 1
-        next_token = payload.get("nextPageToken", "")
+        next_token = payload.get(FIELD_NEXT_PAGE_TOKEN, "")
         if not isinstance(next_token, str) or not next_token:
             break
         page_token = next_token
     return services
+
+
+def resolve_catalog_service_ids(
+    session: Any,
+    timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+) -> tuple[str, str]:
+    """Resolve Compute Engine and Kubernetes Engine service IDs from `v1/services`."""
+    services = fetch_catalog_services(session, page_size=DEFAULT_PAGE_SIZE, timeout=timeout)
+    compute_id = COMPUTE_ENGINE_SERVICE_ID
+    gke_id = KUBERNETES_ENGINE_SERVICE_ID
+    for svc in services:
+        display = str(svc.get(FIELD_DISPLAY_NAME) or "").strip()
+        svc_id = str(svc.get(FIELD_SERVICE_ID) or "").strip()
+        if not svc_id and isinstance(svc.get(FIELD_NAME), str):
+            svc_id = svc[FIELD_NAME].rsplit(PATH_SEPARATOR, 1)[-1].strip()
+        if not svc_id:
+            continue
+        if display == COMPUTE_ENGINE_DISPLAY_NAME:
+            compute_id = svc_id
+        elif display == KUBERNETES_ENGINE_DISPLAY_NAME:
+            gke_id = svc_id
+    return compute_id, gke_id
 
 
 def fetch_service_skus(
@@ -1110,6 +474,7 @@ def fetch_service_skus(
     currency_code: str = DEFAULT_CURRENCY_CODE,
     page_size: int = DEFAULT_PAGE_SIZE,
     max_pages: int = DEFAULT_MAX_PAGES,
+    timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
 ) -> list[dict[str, Any]]:
     """List public SKUs for a Cloud Billing Catalog service through the credential broker relay."""
     skus: list[dict[str, Any]] = []
@@ -1117,11 +482,11 @@ def fetch_service_skus(
     pages_fetched = 0
     endpoint = SERVICE_SKUS_ENDPOINT_TEMPLATE.format(service_id=service_id)
     while pages_fetched < max_pages:
-        params: dict[str, Any] = {"currencyCode": currency_code, "pageSize": page_size}
+        params: dict[str, Any] = {FIELD_CURRENCY_CODE: currency_code, FIELD_PAGE_SIZE: page_size}
         if page_token:
-            params["pageToken"] = page_token
+            params[FIELD_PAGE_TOKEN] = page_token
         url = f"{endpoint}?{urlencode(params)}"
-        response = session.get(url)
+        response = _session_get(session, url, timeout=timeout)
         if not response.ok:
             raise PricingError(
                 f"Cloud Billing Catalog skus.list for {service_id} failed with HTTP {response.status_code}: "
@@ -1130,11 +495,11 @@ def fetch_service_skus(
         payload = response.json()
         if not isinstance(payload, dict):
             raise PricingError(f"Cloud Billing Catalog skus.list for {service_id} returned non-object JSON.")
-        batch = payload.get("skus", [])
+        batch = payload.get(FIELD_SKUS, [])
         if isinstance(batch, list):
             skus.extend(item for item in batch if isinstance(item, dict))
         pages_fetched += 1
-        next_token = payload.get("nextPageToken", "")
+        next_token = payload.get(FIELD_NEXT_PAGE_TOKEN, "")
         if not isinstance(next_token, str) or not next_token:
             break
         page_token = next_token
@@ -1145,28 +510,28 @@ def parse_sku_unit_rate(sku: dict[str, Any]) -> SkuRate | None:
     """Extract the non-zero hourly USD rate from a Cloud Billing Catalog SKU object."""
     if not isinstance(sku, dict):
         return None
-    sku_id = str(sku.get("skuId") or "").strip()
-    if not sku_id and isinstance(sku.get("name"), str):
-        sku_id = sku["name"].rsplit("/", 1)[-1].strip()
-    description = str(sku.get("description") or "").strip()
+    sku_id = str(sku.get(FIELD_SKU_ID) or "").strip()
+    if not sku_id and isinstance(sku.get(FIELD_NAME), str):
+        sku_id = sku[FIELD_NAME].rsplit(PATH_SEPARATOR, 1)[-1].strip()
+    description = str(sku.get(FIELD_DESCRIPTION) or "").strip()
     if not sku_id or not description:
         return None
 
-    category = sku.get("category") if isinstance(sku.get("category"), dict) else {}
-    usage_type = str(category.get("usageType") or USAGE_TYPE_ON_DEMAND).strip()
+    category = sku.get(FIELD_CATEGORY) if isinstance(sku.get(FIELD_CATEGORY), dict) else {}
+    usage_type = str(category.get(FIELD_USAGE_TYPE) or USAGE_TYPE_ON_DEMAND).strip()
 
-    pricing_info = sku.get("pricingInfo")
+    pricing_info = sku.get(FIELD_PRICING_INFO)
     if not isinstance(pricing_info, list) or not pricing_info:
         return None
     first_info = pricing_info[0]
     if not isinstance(first_info, dict):
         return None
-    expression = first_info.get("pricingExpression")
+    expression = first_info.get(FIELD_PRICING_EXPRESSION)
     if not isinstance(expression, dict):
         return None
 
-    usage_unit = str(expression.get("usageUnit") or UNIT_HOUR).strip()
-    tiered_rates = expression.get("tieredRates")
+    usage_unit = str(expression.get(FIELD_USAGE_UNIT) or UNIT_HOUR).strip()
+    tiered_rates = expression.get(FIELD_TIERED_RATES)
     if not isinstance(tiered_rates, list) or not tiered_rates:
         return None
 
@@ -1174,12 +539,12 @@ def parse_sku_unit_rate(sku: dict[str, Any]) -> SkuRate | None:
     for rate in tiered_rates:
         if not isinstance(rate, dict):
             continue
-        unit_price = rate.get("unitPrice")
+        unit_price = rate.get(FIELD_UNIT_PRICE)
         if not isinstance(unit_price, dict):
             continue
         try:
-            units_val = float(unit_price.get("units", 0) or 0)
-            nanos_val = float(unit_price.get("nanos", 0) or 0)
+            units_val = float(unit_price.get(FIELD_UNITS, 0) or 0)
+            nanos_val = float(unit_price.get(FIELD_NANOS, 0) or 0)
         except (TypeError, ValueError):
             continue
         candidate = units_val + (nanos_val / NANOS_PER_UNIT)
@@ -1208,14 +573,14 @@ def parse_sku_unit_rate(sku: dict[str, Any]) -> SkuRate | None:
 
 def _sku_matches_region(sku: dict[str, Any], region: str) -> bool:
     """Return True when a SKU's serviceRegions cover *region*."""
-    regions = sku.get("serviceRegions")
+    regions = sku.get(FIELD_SERVICE_REGIONS)
     if not isinstance(regions, list) or not regions:
         return False
     normalized = {str(item).strip().lower() for item in regions}
     target = region.strip().lower()
     if target in normalized:
         return True
-    accepted_tokens = MULTI_REGION_TOKENS.get(target, ("global",))
+    accepted_tokens = MULTI_REGION_TOKENS.get(target, (GLOBAL_REGION,))
     return any(token in normalized for token in accepted_tokens)
 
 
@@ -1223,59 +588,54 @@ def _classify_sku(
     sku: dict[str, Any],
     rate: SkuRate,
 ) -> tuple[str, tuple[str, ...]] | None:
-    """Classify a Cloud Billing SKU into VM family, GKE tier, or Autopilot pod request."""
+    """Classify a Cloud Billing SKU into predefined VM family, GKE tier, or Autopilot pod request."""
     desc_lower = rate.description.lower()
-    category = sku.get("category") if isinstance(sku.get("category"), dict) else {}
-    group_lower = str(category.get("resourceGroup") or "").lower()
+    category = sku.get(FIELD_CATEGORY) if isinstance(sku.get(FIELD_CATEGORY), dict) else {}
+    group_lower = str(category.get(FIELD_RESOURCE_GROUP) or "").lower()
     is_spot = (
         rate.usage_type.lower() == USAGE_TYPE_PREEMPTIBLE.lower()
-        or "preemptible" in desc_lower
-        or "spot" in desc_lower
+        or any(word in desc_lower for word in SPOT_KEYWORDS)
     )
     billing_mode = BILLING_MODE_SPOT if is_spot else BILLING_MODE_ON_DEMAND
 
-    if "autopilot" in desc_lower and "pod" in desc_lower:
-        if "mcpu" in desc_lower or "cpu" in desc_lower or "vcpu" in desc_lower:
-            return ("autopilot", (billing_mode, RESOURCE_AUTOPILOT_CPU))
-        if "memory" in desc_lower or "ram" in desc_lower:
-            return ("autopilot", (billing_mode, RESOURCE_AUTOPILOT_RAM))
+    if KEYWORD_AUTOPILOT in desc_lower and KEYWORD_POD in desc_lower:
+        if any(excluded in desc_lower for excluded in EXCLUDED_AUTOPILOT_KEYWORDS):
+            return None
+        if any(word in desc_lower for word in AUTOPILOT_CPU_KEYWORDS):
+            return (KIND_AUTOPILOT, (billing_mode, RESOURCE_AUTOPILOT_CPU))
+        if any(word in desc_lower for word in AUTOPILOT_RAM_KEYWORDS):
+            return (KIND_AUTOPILOT, (billing_mode, RESOURCE_AUTOPILOT_RAM))
+        return None
 
-    if "gke" in desc_lower or "kubernetes engine" in desc_lower or "gke" in group_lower:
-        if "enterprise" in desc_lower and ("management" in desc_lower or "cluster" in desc_lower):
-            return ("gke_tier", (RESOURCE_GKE_ENTERPRISE_FEE,))
-        if "standard" in desc_lower and ("management" in desc_lower or "cluster" in desc_lower):
-            return ("gke_tier", (RESOURCE_GKE_STANDARD_FEE,))
+    if any(word in desc_lower for word in GKE_KEYWORDS) or "gke" in group_lower:
+        if KEYWORD_ENTERPRISE in desc_lower and any(word in desc_lower for word in GKE_MGMT_KEYWORDS):
+            return (KIND_GKE_TIER, (RESOURCE_GKE_ENTERPRISE_FEE,))
+        if KEYWORD_STANDARD in desc_lower and any(word in desc_lower for word in GKE_MGMT_KEYWORDS):
+            return (KIND_GKE_TIER, (RESOURCE_GKE_STANDARD_FEE,))
 
-    if "sole tenancy" in desc_lower or "commitment" in desc_lower or "custom" in desc_lower:
+    if any(excluded in desc_lower for excluded in EXCLUDED_VM_KEYWORDS):
+        return None
+    if not any(word in desc_lower for word in VM_INSTANCE_KEYWORDS):
         return None
 
     matched_family = ""
-    family_patterns = (
-        (FAMILY_N2D, (r"\bn2d\b",)),
-        (FAMILY_N1, (r"\bn1\b",)),
-        (FAMILY_E2, (r"\be2\b",)),
-        (FAMILY_N2, (r"\bn2\b",)),
-        (FAMILY_N4, (r"\bn4\b",)),
-        (FAMILY_C3, (r"\bc3\b",)),
-        (FAMILY_C4, (r"\bc4\b",)),
-    )
-    for family, patterns in family_patterns:
-        if any(re.search(pat, desc_lower) for pat in patterns) or group_lower.startswith(family):
+    for family, pattern in FAMILY_MATCH_PATTERNS:
+        if pattern.search(desc_lower) or group_lower == family or group_lower == f"{family}standard":
             matched_family = family
             break
 
     if not matched_family:
         return None
 
-    if "core" in desc_lower or "vcpu" in desc_lower or "cpu" in desc_lower:
-        return ("vm", (matched_family, billing_mode, RESOURCE_CPU))
-    if "ram" in desc_lower or "memory" in desc_lower:
-        return ("vm", (matched_family, billing_mode, RESOURCE_RAM))
+    if any(word in desc_lower for word in VM_CPU_KEYWORDS):
+        return (KIND_VM, (matched_family, billing_mode, RESOURCE_CPU))
+    if any(word in desc_lower for word in VM_RAM_KEYWORDS):
+        return (KIND_VM, (matched_family, billing_mode, RESOURCE_RAM))
     return None
 
 
 def build_reference_skus_for_region(region: str) -> list[dict[str, Any]]:
-    """Build reference Cloud Billing Catalog SKU objects scaled to *region*."""
+    """Build reference Cloud Billing Catalog SKU objects for *region*."""
     normalized_region = region.strip().lower()
     if normalized_region not in REGION_MULTIPLIERS:
         supported = ", ".join(sorted(REGION_MULTIPLIERS))
@@ -1283,25 +643,30 @@ def build_reference_skus_for_region(region: str) -> list[dict[str, Any]]:
             f"Unsupported or unknown GCP region '{region}'. Supported reference regions: {supported}."
         )
     multiplier = REGION_MULTIPLIERS[normalized_region]
+    is_base_region = normalized_region == DEFAULT_REGION
     regional_skus: list[dict[str, Any]] = []
     for template in REFERENCE_US_CENTRAL1_SKUS:
         sku_copy = json.loads(json.dumps(template))
-        regions = sku_copy.get("serviceRegions", [])
-        is_global = regions == ["global"]
+        regions = sku_copy.get(FIELD_SERVICE_REGIONS, [])
+        is_global = regions == [GLOBAL_REGION]
         if not is_global:
-            sku_copy["serviceRegions"] = [normalized_region]
-            sku_copy["skuId"] = sku_copy["skuId"].replace("USC1", normalized_region.upper().replace("-", ""))
-            sku_copy["description"] = sku_copy["description"].replace("us-central1", normalized_region)
-            tiered_rates = sku_copy["pricingInfo"][0]["pricingExpression"]["tieredRates"]
-            base_unit = tiered_rates[0]["unitPrice"]
-            base_rate = float(base_unit.get("units", 0) or 0) + (
-                float(base_unit.get("nanos", 0) or 0) / NANOS_PER_UNIT
+            sku_copy[FIELD_SERVICE_REGIONS] = [normalized_region]
+            if not is_base_region:
+                base_id = str(sku_copy[FIELD_SKU_ID]).replace("-USC1", "")
+                sku_copy[FIELD_SKU_ID] = f"{REGIONAL_ESTIMATE_SKU_PREFIX}-{base_id}-{normalized_region.upper()}"
+                sku_copy[FIELD_DESCRIPTION] = sku_copy[FIELD_DESCRIPTION].replace(
+                    DEFAULT_REGION, normalized_region
+                )
+            tiered_rates = sku_copy[FIELD_PRICING_INFO][0][FIELD_PRICING_EXPRESSION][FIELD_TIERED_RATES]
+            base_unit = tiered_rates[0][FIELD_UNIT_PRICE]
+            base_rate = float(base_unit.get(FIELD_UNITS, 0) or 0) + (
+                float(base_unit.get(FIELD_NANOS, 0) or 0) / NANOS_PER_UNIT
             )
             scaled_rate = base_rate * multiplier
             whole_units = int(scaled_rate)
             nanos = int(round((scaled_rate - whole_units) * NANOS_PER_UNIT))
-            base_unit["units"] = str(whole_units)
-            base_unit["nanos"] = nanos
+            base_unit[FIELD_UNITS] = str(whole_units)
+            base_unit[FIELD_NANOS] = nanos
         regional_skus.append(sku_copy)
     return regional_skus
 
@@ -1312,7 +677,7 @@ def load_skus_from_json_arg(skus_json_arg: str) -> list[dict[str, Any]]:
     stripped = skus_json_arg.strip()
     if stripped == STDIN_SENTINEL:
         raw_text = sys.stdin.read()
-    elif stripped.startswith("{") or stripped.startswith("["):
+    elif stripped.startswith(JSON_OBJECT_PREFIX) or stripped.startswith(JSON_ARRAY_PREFIX):
         raw_text = stripped
     else:
         path = Path(stripped)
@@ -1330,7 +695,7 @@ def load_skus_from_json_arg(skus_json_arg: str) -> list[dict[str, Any]]:
             raise PricingError("SKU JSON list must contain at least one SKU object.")
         return parsed
     if isinstance(parsed, dict):
-        skus = parsed.get("skus")
+        skus = parsed.get(FIELD_SKUS)
         if isinstance(skus, list) and skus and all(isinstance(item, dict) for item in skus):
             return skus
         raise PricingError("SKU JSON object must contain a non-empty 'skus' array.")
@@ -1357,15 +722,15 @@ def extract_catalog_rates(
         if classification is None:
             continue
         kind, key = classification
-        if kind == "vm":
+        if kind == KIND_VM:
             vm_key = (key[0], key[1], key[2])
             if vm_key not in vm_rates:
                 vm_rates[vm_key] = rate
-        elif kind == "gke_tier":
+        elif kind == KIND_GKE_TIER:
             tier_key = key[0]
             if tier_key not in gke_tier_rates:
                 gke_tier_rates[tier_key] = rate
-        elif kind == "autopilot":
+        elif kind == KIND_AUTOPILOT:
             ap_key = (key[0], key[1])
             if ap_key not in autopilot_rates:
                 autopilot_rates[ap_key] = rate
@@ -1382,6 +747,14 @@ def extract_catalog_rates(
     )
 
 
+def _broker_relay_configured() -> bool:
+    """Return True when either the exec-tier or stateful credential broker URL is set."""
+    return bool(
+        os.environ.get(ENV_CREDENTIAL_PROXY_EXEC_URL)
+        or os.environ.get(ENV_CREDENTIAL_PROXY_URL)
+    )
+
+
 def resolve_regional_catalog(
     region: str,
     skus_json: str = "",
@@ -1389,59 +762,77 @@ def resolve_regional_catalog(
     offline: bool = False,
     session: Any = None,
 ) -> RegionalCatalog:
-    """Resolve regional Cloud Billing Catalog rates from fixture, live relay, or reference catalog."""
+    """Resolve regional Cloud Billing Catalog rates from fixture, live relay, or reference catalog.
+
+    Each catalog source is isolated so live and reference rates are never mixed silently:
+    - When `skus_json` is provided, only the fixture SKUs are parsed (`CLOUD_BILLING_CATALOG_FIXTURE`).
+    - When `require_live=True` or `session` is provided, `v1/services` and `v1/services/<id>/skus`
+      are queried through `credential_proxy_client.ApiSession` with full pagination (`pageSize=5000`,
+      `max_pages=25`, `timeout=30s`) and fail closed if the relay is unreachable or a requested SKU
+      is absent (`CLOUD_BILLING_CATALOG_API_LIVE`).
+    - Otherwise, the embedded Cloud Billing Catalog reference snapshot is used
+      (`CLOUD_BILLING_CATALOG_PUBLIC_LIST_PRICE` in `us-central1`, or
+      `CLOUD_BILLING_CATALOG_REGIONAL_REFERENCE_ESTIMATE` when scaled to another region).
+    """
     if skus_json:
         fixture_skus = load_skus_from_json_arg(skus_json)
         return extract_catalog_rates(fixture_skus, region, PRICING_SOURCE_CATALOG_FIXTURE)
 
-    live_skus: list[dict[str, Any]] = []
-    used_live = False
-    should_try_live = require_live or (not offline and bool(os.environ.get(ENV_CREDENTIAL_PROXY_URL)))
-    if session is not None:
-        should_try_live = True
-
-    if should_try_live:
+    if require_live or session is not None:
+        if offline and session is None:
+            raise PricingError("Cannot combine --require-live with --offline.")
         active_session = session
         if active_session is None:
+            if not _broker_relay_configured():
+                raise PricingError(
+                    f"Live Cloud Billing Catalog query requires {ENV_CREDENTIAL_PROXY_EXEC_URL} "
+                    f"or {ENV_CREDENTIAL_PROXY_URL} in the environment."
+                )
             try:
                 import credential_proxy_client
 
                 active_session = credential_proxy_client.ApiSession()
             except Exception as exc:
-                if require_live:
-                    raise PricingError(f"Unable to initialize credential_proxy_client.ApiSession: {exc}") from exc
-                active_session = None
+                raise PricingError(f"Unable to initialize credential_proxy_client.ApiSession: {exc}") from exc
 
-        if active_session is not None:
-            try:
-                compute_skus = fetch_service_skus(
-                    active_session,
-                    COMPUTE_ENGINE_SERVICE_ID,
-                    page_size=DEFAULT_PAGE_SIZE,
-                    max_pages=MIN_COUNT,
-                )
-                gke_skus = fetch_service_skus(
-                    active_session,
-                    KUBERNETES_ENGINE_SERVICE_ID,
-                    page_size=DEFAULT_PAGE_SIZE,
-                    max_pages=MIN_COUNT,
-                )
-                live_skus.extend(compute_skus)
-                live_skus.extend(gke_skus)
-                used_live = True
-            except Exception as exc:
-                if require_live:
-                    if isinstance(exc, PricingError):
-                        raise
-                    raise PricingError(f"Live Cloud Billing Catalog query failed: {exc}") from exc
+        try:
+            compute_service_id, gke_service_id = resolve_catalog_service_ids(
+                active_session,
+                timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
+            )
+            compute_skus = fetch_service_skus(
+                active_session,
+                compute_service_id,
+                page_size=DEFAULT_PAGE_SIZE,
+                max_pages=DEFAULT_MAX_PAGES,
+                timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
+            )
+            gke_skus = fetch_service_skus(
+                active_session,
+                gke_service_id,
+                page_size=DEFAULT_PAGE_SIZE,
+                max_pages=DEFAULT_MAX_PAGES,
+                timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            if isinstance(exc, PricingError):
+                raise
+            raise PricingError(f"Live Cloud Billing Catalog query failed: {exc}") from exc
 
-    if require_live:
-        return extract_catalog_rates(live_skus, region, PRICING_SOURCE_CATALOG_LIVE)
+        return extract_catalog_rates(
+            [*compute_skus, *gke_skus],
+            region,
+            PRICING_SOURCE_CATALOG_LIVE,
+        )
 
     reference_skus = build_reference_skus_for_region(region)
-    combined_skus = [*live_skus, *reference_skus]
-    source_label = PRICING_SOURCE_CATALOG_LIVE if used_live else PRICING_SOURCE_CATALOG_REFERENCE
-    return extract_catalog_rates(combined_skus, region, source_label)
+    normalized_region = region.strip().lower()
+    source_label = (
+        PRICING_SOURCE_CATALOG_REFERENCE
+        if normalized_region == DEFAULT_REGION
+        else PRICING_SOURCE_CATALOG_REGIONAL_ESTIMATE
+    )
+    return extract_catalog_rates(reference_skus, region, source_label)
 
 
 def parse_machine_shape(
@@ -1449,12 +840,16 @@ def parse_machine_shape(
     override_vcpu: float | None = None,
     override_memory_gib: float | None = None,
 ) -> MachineShape:
-    """Resolve a machine type string (e.g. `n1-standard-8`, `n2-standard-8`) or family name into vCPU and GiB."""
+    """Resolve a predefined machine type string (e.g. `n1-standard-8`, `n2-standard-8`) or bare family name."""
     cleaned = machine_type.strip().lower()
     if cleaned in SUPPORTED_VM_FAMILIES:
-        vcpu = override_vcpu if override_vcpu is not None else DEFAULT_VCPU
+        vcpu = float(override_vcpu) if override_vcpu is not None else DEFAULT_VCPU
+        if vcpu <= 0:
+            raise PricingError(f"Invalid vCPU count {vcpu} for family '{cleaned}'.")
         if override_memory_gib is not None:
-            mem_gib = override_memory_gib
+            mem_gib = float(override_memory_gib)
+            if mem_gib <= 0:
+                raise PricingError(f"Invalid memory GiB {mem_gib} for family '{cleaned}'.")
         elif cleaned == FAMILY_N1:
             mem_gib = vcpu * N1_STANDARD_GIB_PER_VCPU
         else:
@@ -1463,8 +858,8 @@ def parse_machine_shape(
             machine_type=f"{cleaned}-{SERIES_STANDARD}-{int(vcpu)}",
             family=cleaned,
             series=SERIES_STANDARD,
-            vcpu=float(vcpu),
-            memory_gib=float(mem_gib),
+            vcpu=vcpu,
+            memory_gib=mem_gib,
         )
 
     match = MACHINE_TYPE_PATTERN.match(cleaned)
@@ -1491,10 +886,16 @@ def parse_machine_shape(
                 mem_gib = vcpu * MODERN_HIGHMEM_GIB_PER_VCPU
             else:
                 mem_gib = vcpu * MODERN_HIGHCPU_GIB_PER_VCPU
-        if override_vcpu is not None:
-            vcpu = float(override_vcpu)
-        if override_memory_gib is not None:
-            mem_gib = float(override_memory_gib)
+        if override_vcpu is not None and abs(float(override_vcpu) - vcpu) > FLOAT_TOLERANCE:
+            raise PricingError(
+                f"Cannot override --vcpu ({override_vcpu:g}) on predefined machine type '{cleaned}' "
+                f"(which has {vcpu:g} vCPU); pass a bare family name ({', '.join(SUPPORTED_VM_FAMILIES)}) instead."
+            )
+        if override_memory_gib is not None and abs(float(override_memory_gib) - mem_gib) > FLOAT_TOLERANCE:
+            raise PricingError(
+                f"Cannot override --memory-gib ({override_memory_gib:g}) on predefined machine type '{cleaned}' "
+                f"(which has {mem_gib:g} GiB); pass a bare family name ({', '.join(SUPPORTED_VM_FAMILIES)}) instead."
+            )
         return MachineShape(
             machine_type=cleaned,
             family=family,
@@ -1503,27 +904,10 @@ def parse_machine_shape(
             memory_gib=mem_gib,
         )
 
-    custom_match = CUSTOM_MACHINE_TYPE_PATTERN.match(cleaned)
-    if custom_match:
-        family = custom_match.group("family")
-        if family not in SUPPORTED_VM_FAMILIES:
-            supported = ", ".join(SUPPORTED_VM_FAMILIES)
-            raise PricingError(f"Unsupported VM family '{family}' in '{machine_type}'. Supported: {supported}.")
-        vcpu = float(int(custom_match.group("vcpu")))
-        mem_mib = float(int(custom_match.group("mem_mib")))
-        if vcpu <= 0 or mem_mib <= 0:
-            raise PricingError(f"Invalid custom vCPU or memory in '{machine_type}'.")
-        return MachineShape(
-            machine_type=cleaned,
-            family=family,
-            series=SERIES_CUSTOM,
-            vcpu=vcpu,
-            memory_gib=mem_mib / MIB_PER_GIB,
-        )
-
     raise PricingError(
-        f"Unrecognized machine type '{machine_type}'. Expected <family>-<standard|highmem|highcpu>-<vcpu> "
-        f"(e.g. n1-standard-8, n2-standard-8, n4-standard-8) or a family name ({', '.join(SUPPORTED_VM_FAMILIES)})."
+        f"Unrecognized or custom machine type '{machine_type}'. Expected predefined shape "
+        f"<family>-<standard|highmem|highcpu>-<vcpu> (e.g. n1-standard-8, n2-standard-8, n4-standard-8) "
+        f"or a bare family name ({', '.join(SUPPORTED_VM_FAMILIES)})."
     )
 
 
@@ -1573,8 +957,8 @@ def compute_vm_comparison(
                 "billing_mode": billing_mode,
                 "cpu_sku_id": cpu_sku.sku_id,
                 "ram_sku_id": ram_sku.sku_id,
-                "vcpu_hourly_rate_usd": round(cpu_sku.hourly_usd, ROUND_HOURLY_DIGITS + TWO_DECIMAL_PLACES),
-                "ram_gib_hourly_rate_usd": round(ram_sku.hourly_usd, ROUND_HOURLY_DIGITS + TWO_DECIMAL_PLACES),
+                "vcpu_hourly_rate_usd": round(cpu_sku.hourly_usd, ROUND_UNIT_RATE_DIGITS),
+                "ram_gib_hourly_rate_usd": round(ram_sku.hourly_usd, ROUND_UNIT_RATE_DIGITS),
                 "node_hourly_usd": round(node_hourly, ROUND_HOURLY_DIGITS),
                 "node_monthly_usd": round(node_monthly, ROUND_MONTHLY_DIGITS),
                 "pool_hourly_usd": round(pool_hourly, ROUND_HOURLY_DIGITS),
@@ -1644,14 +1028,14 @@ def compute_tier_comparison(
         "hours_per_month": hours_per_month,
         "include_free_zonal_credit": include_free_zonal_credit,
         "standard": {
-            "tier": "GKE Standard",
+            "tier": TIER_LABEL_GKE_STANDARD,
             "sku_id": std_sku.sku_id,
             "cluster_hourly_rate_usd": round(std_sku.hourly_usd, ROUND_HOURLY_DIGITS),
             "total_hourly_usd": round(std_hourly, ROUND_HOURLY_DIGITS),
             "total_monthly_usd": round(std_monthly, ROUND_MONTHLY_DIGITS),
         },
         "enterprise": {
-            "tier": "GKE Enterprise",
+            "tier": TIER_LABEL_GKE_ENTERPRISE,
             "sku_id": ent_sku.sku_id,
             "cluster_hourly_rate_usd": round(ent_sku.hourly_usd, ROUND_HOURLY_DIGITS),
             "total_hourly_usd": round(ent_hourly, ROUND_HOURLY_DIGITS),
@@ -1701,7 +1085,9 @@ def compute_mode_comparison(
     ap_ram_sku = catalog.autopilot_rates[ap_ram_key]
 
     mgmt_hourly = 0.0
-    if include_management_fee and RESOURCE_GKE_STANDARD_FEE in catalog.gke_tier_rates:
+    if include_management_fee:
+        if RESOURCE_GKE_STANDARD_FEE not in catalog.gke_tier_rates:
+            raise PricingError("Missing GKE Standard cluster management fee SKU in catalog.")
         mgmt_hourly = catalog.gke_tier_rates[RESOURCE_GKE_STANDARD_FEE].hourly_usd
 
     std_compute_hourly = std_node_hourly * nodes
@@ -1727,7 +1113,7 @@ def compute_mode_comparison(
         else 0.0
     )
 
-    recommended_mode = "GKE Autopilot" if ap_total_hourly <= std_total_hourly else "GKE Standard"
+    recommended_mode = "GKE Autopilot" if ap_total_hourly <= std_total_hourly else TIER_LABEL_GKE_STANDARD
 
     return {
         "region": catalog.region,
@@ -1736,7 +1122,7 @@ def compute_mode_comparison(
         "hours_per_month": hours_per_month,
         "include_management_fee": include_management_fee,
         "standard_pool": {
-            "mode": "GKE Standard (Node-Based Billing)",
+            "mode": MODE_LABEL_GKE_STANDARD,
             "machine_type": shape.machine_type,
             "nodes": nodes,
             "provisioned_vcpu": provisioned_vcpu,
@@ -1749,13 +1135,13 @@ def compute_mode_comparison(
             "monthly_usd": round(std_total_monthly, ROUND_MONTHLY_DIGITS),
         },
         "autopilot_pods": {
-            "mode": "GKE Autopilot (Pod-Request Billing)",
+            "mode": MODE_LABEL_GKE_AUTOPILOT,
             "pod_vcpu_requests": pod_vcpu_requests,
             "pod_memory_gib_requests": pod_memory_gib_requests,
             "cpu_sku_id": ap_cpu_sku.sku_id,
             "ram_sku_id": ap_ram_sku.sku_id,
-            "vcpu_hourly_rate_usd": round(ap_cpu_sku.hourly_usd, ROUND_HOURLY_DIGITS + TWO_DECIMAL_PLACES),
-            "memory_gib_hourly_rate_usd": round(ap_ram_sku.hourly_usd, ROUND_HOURLY_DIGITS + TWO_DECIMAL_PLACES),
+            "vcpu_hourly_rate_usd": round(ap_cpu_sku.hourly_usd, ROUND_UNIT_RATE_DIGITS),
+            "memory_gib_hourly_rate_usd": round(ap_ram_sku.hourly_usd, ROUND_UNIT_RATE_DIGITS),
             "hourly_usd": round(ap_total_hourly, ROUND_HOURLY_DIGITS),
             "monthly_usd": round(ap_total_monthly, ROUND_MONTHLY_DIGITS),
             "delta_hourly_usd": round(delta_hourly, ROUND_HOURLY_DIGITS),
@@ -1767,12 +1153,12 @@ def compute_mode_comparison(
 
 
 def _format_signed_usd(value: float, digits: int = ROUND_MONTHLY_DIGITS) -> str:
-    sign = "+" if value > 0 else ("-" if value < 0 else "")
+    sign = PLUS_SIGN if value > 0 else (MINUS_SIGN if value < 0 else "")
     return f"{sign}${abs(value):,.{digits}f}"
 
 
 def _format_signed_pct(value: float) -> str:
-    sign = "+" if value > 0 else ""
+    sign = PLUS_SIGN if value > 0 else ""
     return f"{sign}{value:.2f}%"
 
 
@@ -1864,7 +1250,7 @@ def render_markdown_report(result: dict[str, Any]) -> str:
 
     lines.append("")
     lines.append("VERDICT: OK")
-    return "\n".join(lines)
+    return NEWLINE.join(lines)
 
 
 def _split_csv_items(values: list[str] | None) -> list[str]:
@@ -1872,7 +1258,7 @@ def _split_csv_items(values: list[str] | None) -> list[str]:
         return []
     items: list[str] = []
     for raw in values:
-        for token in raw.split(","):
+        for token in raw.split(CSV_SEPARATOR):
             cleaned = token.strip()
             if cleaned and cleaned not in items:
                 items.append(cleaned)
@@ -2111,10 +1497,11 @@ def main(argv: list[str] | None = None) -> int:
         if want_modes:
             std_machine = args.standard_machine
             if not std_machine:
-                if machines:
-                    std_machine = machines[MIN_COUNT] if len(machines) > MIN_COUNT else machines[0]
-                else:
-                    std_machine = f"{FAMILY_N2}-{SERIES_STANDARD}-{int(DEFAULT_VCPU)}"
+                std_machine = (
+                    machines[0]
+                    if machines
+                    else f"{FAMILY_N2}-{SERIES_STANDARD}-{int(DEFAULT_VCPU)}"
+                )
             std_shape = parse_machine_shape(std_machine)
             pod_vcpu = (
                 args.pod_vcpu
@@ -2146,12 +1533,12 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         if args.format == FORMAT_JSON:
-            output_text = json.dumps(result, indent=TWO_DECIMAL_PLACES, sort_keys=True)
+            output_text = json.dumps(result, indent=JSON_INDENT_SPACES, sort_keys=True)
         else:
             output_text = render_markdown_report(result)
 
         if args.output:
-            Path(args.output).write_text(output_text + "\n", encoding="utf-8")
+            Path(args.output).write_text(output_text + NEWLINE, encoding="utf-8")
         print(output_text)
         return EXIT_OK
     except PricingError as exc:
