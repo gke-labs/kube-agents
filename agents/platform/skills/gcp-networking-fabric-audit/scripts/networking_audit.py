@@ -2664,74 +2664,68 @@ def check_default_deny_gke_rules(
                     )
 
         if ingress_denies:
-            lb_names, fwd_projs, bs_projs = _active_load_balancers_on_network(
-                cluster_net, project, forwarding_rules, backend_services, cluster_subnets
-            )
-            if unattributed_lbs_out is not None:
-                unattributed = _unattributed_load_balancers_in_scope(
-                    cluster_net, project, network_project, forwarding_rules, backend_services
-                )
-                if unattributed:
-                    cluster_ref = f"{location}/{cluster_name}" if location else cluster_name
-                    unattributed_lbs_out.setdefault("clusters", set()).add(cluster_ref)
-                    unattributed_lbs_out.setdefault("lbs", set()).update(unattributed)
-            if lb_names:
-                missing_probes: list[str] = []
-                hc_denies: set[tuple[int, str]] = set()
-                for probe_str, probe_net in zip(GKE_HEALTH_CHECK_PROBE_RANGES, GKE_HEALTH_CHECK_PROBE_NETWORKS):
-                    probe_blocked = False
-                    for pool_idx in range(len(pool_targets)):
-                        matching_denies = [
-                            d for d, pools in ingress_denies
-                            if pool_idx in pools
-                            and _rule_covers_source_cidr(d, probe_net)
-                            and (
-                                (
-                                    bool(_health_check_networks(d))
-                                    and bool(_tcp_port_ranges(d.get("denied") or []))
-                                )
-                                or _covers_health_check_tcp_ports(d.get("denied") or [])
+            missing_probes: list[str] = []
+            hc_denies: set[tuple[int, str]] = set()
+            hc_firewall_projects: set[str] = set()
+            for probe_str, probe_net in zip(GKE_HEALTH_CHECK_PROBE_RANGES, GKE_HEALTH_CHECK_PROBE_NETWORKS):
+                probe_blocked = False
+                for pool_idx in range(len(pool_targets)):
+                    matching_denies = [
+                        d for d, pools in ingress_denies
+                        if pool_idx in pools
+                        and _rule_covers_source_cidr(d, probe_net)
+                        and (
+                            (
+                                bool(_health_check_networks(d))
+                                and bool(_tcp_port_ranges(d.get("denied") or []))
                             )
+                            or _covers_health_check_tcp_ports(d.get("denied") or [])
+                        )
+                    ]
+                    if not matching_denies:
+                        continue
+                    for deny in sorted(
+                        matching_denies,
+                        key=lambda d: (d.get("priority", DEFAULT_FIREWALL_PRIORITY), str(d.get("name", ""))),
+                    ):
+                        deny_prio = deny.get("priority", DEFAULT_FIREWALL_PRIORITY)
+                        deny_block = deny.get("denied") or []
+                        denied_hc_ranges = (
+                            _tcp_port_ranges(deny_block)
+                            if _health_check_networks(deny)
+                            else _health_check_tcp_ranges(deny_block)
+                        )
+                        higher_allows = [
+                            a for a, allow_pools in ingress_allows
+                            if pool_idx in allow_pools
+                            and a.get("priority", DEFAULT_FIREWALL_PRIORITY) < deny_prio
+                            and _rule_covers_source_cidr(a, probe_net)
                         ]
-                        if not matching_denies:
-                            continue
-                        for deny in sorted(
-                            matching_denies,
-                            key=lambda d: (d.get("priority", DEFAULT_FIREWALL_PRIORITY), str(d.get("name", ""))),
-                        ):
-                            deny_prio = deny.get("priority", DEFAULT_FIREWALL_PRIORITY)
-                            deny_block = deny.get("denied") or []
-                            denied_hc_ranges = (
-                                _tcp_port_ranges(deny_block)
-                                if _health_check_networks(deny)
-                                else _health_check_tcp_ranges(deny_block)
-                            )
-                            higher_allows = [
-                                a for a, allow_pools in ingress_allows
-                                if pool_idx in allow_pools
-                                and a.get("priority", DEFAULT_FIREWALL_PRIORITY) < deny_prio
-                                and _rule_covers_source_cidr(a, probe_net)
-                            ]
-                            explicit_hc_allow = not _health_check_networks(deny) and any(
-                                bool(_health_check_networks(a))
-                                and _covers_health_check_tcp_ports(a.get("allowed") or [])
-                                for a in higher_allows
-                            )
-                            opened_tcp_ranges = [
-                                r
-                                for a in higher_allows
-                                for r in _tcp_port_ranges(a.get("allowed") or [])
-                            ]
-                            covers_deny = bool(opened_tcp_ranges) and _ranges_cover(
-                                opened_tcp_ranges, denied_hc_ranges
-                            )
-                            if not (explicit_hc_allow or covers_deny):
-                                probe_blocked = True
-                                hc_denies.add((deny_prio, str(deny.get("name", ""))))
-                                firewall_projects.add(str(deny.get(ORIGIN_PROJECT_KEY, project)))
-                    if probe_blocked:
-                        missing_probes.append(probe_str)
-                if missing_probes:
+                        explicit_hc_allow = not _health_check_networks(deny) and any(
+                            bool(_health_check_networks(a))
+                            and _covers_health_check_tcp_ports(a.get("allowed") or [])
+                            for a in higher_allows
+                        )
+                        opened_tcp_ranges = [
+                            r
+                            for a in higher_allows
+                            for r in _tcp_port_ranges(a.get("allowed") or [])
+                        ]
+                        covers_deny = bool(opened_tcp_ranges) and _ranges_cover(
+                            opened_tcp_ranges, denied_hc_ranges
+                        )
+                        if not (explicit_hc_allow or covers_deny):
+                            probe_blocked = True
+                            hc_denies.add((deny_prio, str(deny.get("name", ""))))
+                            hc_firewall_projects.add(str(deny.get(ORIGIN_PROJECT_KEY, project)))
+                if probe_blocked:
+                    missing_probes.append(probe_str)
+            if missing_probes:
+                lb_names, fwd_projs, bs_projs = _active_load_balancers_on_network(
+                    cluster_net, project, forwarding_rules, backend_services, cluster_subnets
+                )
+                if lb_names:
+                    firewall_projects |= hc_firewall_projects
                     forwarding_projects |= fwd_projs
                     backend_projects |= bs_projs
                     extra_lbs = len(lb_names) - MAX_NAMED_EXPOSED_INSTANCES
@@ -2743,6 +2737,14 @@ def check_default_deny_gke_rules(
                         f"{_format_deny_rules(hc_denies)} without a higher-priority allow "
                         f"(active load balancer(s): {lb_phrase})"
                     )
+                elif unattributed_lbs_out is not None:
+                    unattributed = _unattributed_load_balancers_in_scope(
+                        cluster_net, project, network_project, forwarding_rules, backend_services
+                    )
+                    if unattributed:
+                        cluster_ref = f"{location}/{cluster_name}" if location else cluster_name
+                        unattributed_lbs_out.setdefault("clusters", set()).add(cluster_ref)
+                        unattributed_lbs_out.setdefault("lbs", set()).update(unattributed)
 
         routers_readable = not ({project, network_project} & unread_routers)
         if bool(private_cfg.get("enablePrivateNodes")) and egress_denies and routers_readable:

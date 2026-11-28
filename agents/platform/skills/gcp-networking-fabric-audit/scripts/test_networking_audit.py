@@ -3907,9 +3907,12 @@ class DefaultDenyMissingGkeRulesCollectTest(unittest.TestCase):
     def test_unattributed_external_load_balancers_on_custom_vpc_record_limitation(self):
         """When forwarding rules or backend services omit `network` and
         `subnetwork` (as external load balancers do) alongside a non-`default`
-        VPC cluster with INGRESS deny rules, the project target records
-        `DEFAULT_DENY_UNATTRIBUTED_LB_LIMITATION` so external load-balancer
-        health-check coverage is confirmed by hand."""
+        VPC cluster where health-check probes are blocked and no attributed load
+        balancer exists on the network, the project target records
+        `DEFAULT_DENY_UNATTRIBUTED_LB_LIMITATION`; when probes are not blocked
+        (only a non-health-check deny or outranked by higher-priority probe
+        allows) or an attributed load balancer already exists, the limitation is
+        not recorded."""
         isolated_cluster = private_cluster(
             name="custom-priv",
             network=OTHER_NETWORK,
@@ -3935,6 +3938,65 @@ class DefaultDenyMissingGkeRulesCollectTest(unittest.TestCase):
             "firewall-default-deny-missing-gke-rules could not attribute 2 forwarding rule(s) or backend service(s) without `network` or `subnetwork` to non-`default` VPC cluster(s) (us-central1-a/custom-priv), so confirm external load-balancer health-check coverage by hand: ext-bs, ext-fr",
             entry["limitations"],
         )
+
+        # Case 1: Only a non-health-check INGRESS deny (e.g. GKE's exkubelet on tcp:10255) -> no limitation.
+        exkubelet_only = project_answers(**{
+            "clusters list": [isolated_cluster],
+            "firewall-rules list": [
+                default_deny_ingress(
+                    name="gke-exkubelet",
+                    network=OTHER_NETWORK,
+                    denied=[{"IPProtocol": "tcp", "ports": ["10255"]}],
+                ),
+            ],
+            "forwarding-rules list": [passthrough(name="ext-fr")],
+            "backend-services list": [{"name": "ext-bs"}],
+        })
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": exkubelet_only})), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            entry = networking_audit.collect_project_target("p1")
+        self.assertNotIn("could not attribute", entry.get("limitations", ""))
+
+        # Case 2: Default-deny is outranked by higher-priority probe allows -> no limitation.
+        outranked = project_answers(**{
+            "clusters list": [isolated_cluster],
+            "firewall-rules list": [
+                default_deny_ingress(network=OTHER_NETWORK),
+                control_plane_allow(network=OTHER_NETWORK, priority=1000),
+                hc_allow(network=OTHER_NETWORK, priority=1000),
+            ],
+            "forwarding-rules list": [passthrough(name="ext-fr")],
+            "backend-services list": [{"name": "ext-bs"}],
+        })
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": outranked})), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            entry = networking_audit.collect_project_target("p1")
+        self.assertNotIn("could not attribute", entry.get("limitations", ""))
+
+        # Case 3: An attributed load balancer already exists on the network -> finding emitted, no limitation.
+        attributed = project_answers(**{
+            "clusters list": [isolated_cluster],
+            "firewall-rules list": [
+                default_deny_ingress(network=OTHER_NETWORK),
+                control_plane_allow(network=OTHER_NETWORK, priority=1000),
+            ],
+            "forwarding-rules list": [
+                passthrough(name="ext-fr"),
+                passthrough(
+                    name="ilb-isolated",
+                    subnetwork="projects/p1/regions/us-central1/subnetworks/isolated-sub",
+                ),
+            ],
+            "backend-services list": [{"name": "ext-bs"}],
+        })
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": attributed})), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            entry = networking_audit.collect_project_target("p1")
+        self.assertEqual(
+            len([c for c in entry["candidates"] if c["check"] == "firewall-default-deny-missing-gke-rules"]),
+            1,
+        )
+        self.assertNotIn("could not attribute", entry.get("limitations", ""))
 
 
 if __name__ == "__main__":
