@@ -474,19 +474,19 @@ func (b *Bridge) finalizeWaitCanceled(run *taskRun, taskCtx context.Context, err
 		return
 	}
 	answer, why := b.stopSessionCards(sessionID)
-	text, data := canceledCardStopResult(answer, why)
+	text, data := canceledCardStopResult(answer, why, run.act.Load())
 	b.finalizeData(run, lib.StateCanceled, "reason: canceled-by-request", text, data)
 }
 
 // canceledCardStopResult is the canceled terminal's result for a turn that
 // held for its cards: the card-stop text and CardStop part when session-kv
 // answered, else a text saying the stop was not confirmed and why.
-func canceledCardStopResult(answer *cardStopResponse, why string) (string, []byte) {
+func canceledCardStopResult(answer *cardStopResponse, why string, act *activityState) (string, []byte) {
 	if answer == nil {
 		return "canceled; the card stop was not confirmed (" + why + ")", nil
 	}
 	text := "canceled; " + cardStopText(answer)
-	part, err := lib.CardStopPart(lib.CardStop{CardStopResult: cardStopResult(answer)})
+	part, err := lib.CardStopPart(lib.CardStop{CardStopResult: cardStopResult(answer, act)})
 	if err != nil {
 		return text, nil
 	}

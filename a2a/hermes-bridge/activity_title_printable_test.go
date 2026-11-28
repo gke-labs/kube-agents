@@ -213,3 +213,45 @@ func TestTheDeliveryPathsScrubTitlesWithTheRunsSeenValues(t *testing.T) {
 		t.Errorf("recorded card title %q carries the seen value", got)
 	}
 }
+
+// A card-stop answer's titles are cleaned and get the run's full scrub
+// before their cap, in every list: a seen value placed so the cap would
+// keep its head, and a title's non-printing characters, reach none of them.
+func TestACardStopResultScrubsItsTitlesBeforeTheCap(t *testing.T) {
+	a := &activityState{sessionID: "s"}
+	a.secrets.Add(seenValue)
+	title := strings.Repeat("c", cardStopTitleMax-8) + seenValue
+	answer := map[string]any{
+		"stopped":    []any{map[string]any{"id": "t_1", "title": title, "prior_status": "running"}},
+		"settled":    []any{map[string]any{"id": "t_2", "title": "Check\nnodes for " + seenValue}},
+		"pending":    []any{map[string]any{"id": "t_3", "title": "drain\u202e " + seenValue}},
+		"unresolved": []any{map[string]any{"id": "t_4", "title": seenValue}},
+	}
+	raw, err := json.Marshal(answer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r cardStopResponse
+	if err := json.Unmarshal(raw, &r); err != nil {
+		t.Fatal(err)
+	}
+	got := cardStopResult(&r, a)
+	var titles []string
+	for _, c := range got.Stopped {
+		titles = append(titles, c.Title)
+	}
+	for _, c := range got.Settled {
+		titles = append(titles, c.Title)
+	}
+	for _, c := range got.NotStopped {
+		titles = append(titles, c.Title)
+	}
+	if len(titles) != 4 {
+		t.Fatalf("got %d titles, want 4: %+v", len(titles), got)
+	}
+	for _, title := range titles {
+		if strings.Contains(title, seenValue[:7]) || printableOnly(title) != -1 {
+			t.Errorf("card-stop title %q carries the seen value or a non-printing character", title)
+		}
+	}
+}
