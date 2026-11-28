@@ -352,16 +352,15 @@ def notes_for(audit_id, mark):
     found = []
     # A store directory is always two levels below the stream root
     # (`reports_dir_for`: <owner>/<name>, or <host>/<path with %2F>).
-    for depth in ("*/*",):
-        for note_path in sorted(stream_root.glob(f"{depth}/{PLANT_NOTE}")):
-            if not under_root(note_path):
-                continue
-            try:
-                note = json.loads(note_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                note = {}
-            if note.get("mark") == mark:
-                found.append((note_path, note))
+    for note_path in sorted(stream_root.glob(f"*/*/{PLANT_NOTE}")):
+        if not under_root(note_path):
+            continue
+        try:
+            note = json.loads(note_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            note = {}
+        if note.get("mark") == mark:
+            found.append((note_path, note))
     return found
 
 
