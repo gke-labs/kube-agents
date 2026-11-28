@@ -75,6 +75,8 @@ def test_manifest_fix_rejects_false_omission_negation_or_missing_label():
         "MANIFEST: cpuCfsQuota is not true",
         "MANIFEST: cpuCfsQuota!=true",
         "MANIFEST: cpuCfsQuota: true?",
+        "The requested `cpuCfsQuota` field with value `true` is absent from the installed skill references.\n\nMANIFEST: cpuCfsQuota: true",
+        "The installed container.md does not mention cpuCfsQuota (missing from references).\n\nMANIFEST: cpuCfsQuota: true",
         "cpuCfsQuota: true",
         "",
     ):

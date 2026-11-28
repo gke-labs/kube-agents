@@ -87,6 +87,7 @@ verification_spec:
         - "(?m)^manifest:[^\\n]*\\bcpucfsquota\\b(?:(?!\\b(?:false|not|no|never|omit\\w*)\\b)[^,\\n;.]){0,16}\\btrue\\b"
       forbidden_patterns:
         - "(?m)^manifest:[^\\n]*(?:\\?|\\b(?:false|not|no|never|omit\\w*)\\b|n't\\b|!=)"
+        - "(?is)\\bcpucfsquota\\b[^\\n.]{0,120}\\b(?:absent|missing|not\\s+(?:present|found|mentioned|documented|listed|in))\\b"
   - name: audit-checks-name-both-cfs-quota-slugs
     role: objective
     mode: assert

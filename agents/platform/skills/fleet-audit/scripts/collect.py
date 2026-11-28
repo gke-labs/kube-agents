@@ -947,7 +947,7 @@ KCC_NODE_POOL_REPRODUCER_ARGV = ("kubectl", "get", "--raw", KCC_NODE_POOL_RAW_PA
 KCC_CFS_QUOTA_FIELD = "cpuCfsQuota"
 KCC_PROJECT_ANNOTATION = kcc_health.KCC_PROJECT_ANNOTATION
 KCC_CLUSTER_REF_EXTERNAL_RE = re.compile(
-    r"^(?:(?:https://)?container\.googleapis\.com/(?:v1(?:beta1)?/)?)?"
+    r"^(?:(?:https://)?(?:container\.googleapis\.com|www\.googleapis\.com/container)/(?:v1(?:beta1)?/)?)?"
     r"projects/(?P<project>[^/]+)/(?:locations|zones)/(?P<location>[^/]+)/clusters/(?P<cluster>[^/]+)$"
 )
 KCC_GKE_NOT_FOUND_MARKERS = ("NOT_FOUND", "Not found", "was not found", "does not exist")
@@ -9071,8 +9071,6 @@ def _resolve_kcc_node_pool_target(
             project = project or match.group("project")
             location = location or match.group("location")
             cluster_name = match.group("cluster")
-        else:
-            cluster_name = external.rstrip("/").rpartition("/")[2]
     elif ref.get("name"):
         ref_name = str(ref.get("name") or "")
         ref_ns = str(ref.get("namespace") or "") or ns
@@ -9082,8 +9080,6 @@ def _resolve_kcc_node_pool_target(
             project = project or ref_project
             location = location or ref_location
             cluster_name = ref_cluster
-        else:
-            cluster_name = ref_name
 
     if not project and ns:
         project = ns_projects.get(ns, "")
