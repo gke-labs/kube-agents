@@ -121,6 +121,10 @@ func TestAStepTitleGetsTheTasksFullScrubBeforeItsCap(t *testing.T) {
 	query := strings.Repeat("q", toolSearchQueryCap-7) + seenValue
 	check("tool_search title", describePlannedTool("tool_search", map[string]any{"query": query}, &a.secrets))
 	check("shell title", describePlannedTool("terminal", map[string]any{"command": "kubectl get pods", "cluster": seenValue}, &a.secrets))
+	// A seen value split by a zero-width character: the strip comes before
+	// the scrub, so the scrub sees it whole.
+	split := seenValue[:4] + "\u200b" + seenValue[4:]
+	check("zero-width split title", describePlannedTool("read_file", map[string]any{"path": "/scratch/" + split}, &a.secrets))
 	raw, _ := json.Marshal(map[string]any{"path": "/scratch/" + seenValue})
 	check("entry title", a.entryTitleLocked("call-1", "read_file", raw))
 	longTitle := "Inspect " + strings.Repeat("n", shortCardTitleCap-15) + " " + seenValue
