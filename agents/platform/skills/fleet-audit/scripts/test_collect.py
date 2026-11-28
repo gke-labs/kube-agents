@@ -39,6 +39,10 @@ import collect  # noqa: E402
 import test_collector_run as _shared_run_tests  # noqa: E402
 import audit_report  # noqa: E402
 
+# The test-support guards live beside the Platform Agent's shared scripts.
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+import no_live_google_auth  # noqa: E402
+
 # The longest identifiers a recorded command can carry in its kubeconfig path
 # under the shipped platform profile: a 30-character project id, a 40-character
 # cluster name, GCP's longest location. A collector's recorded chain is held
@@ -55,13 +59,26 @@ LONGEST_LOCATION = "northamerica-northeast1-a"
 # argv itself patch the real `paged_dump` back in.
 _PAGED_DUMP = patch.object(collect, "paged_dump", _shared_run_tests.paged_dump_over())
 
+# Block live ADC / Cloud Monitoring sessions during unit tests on machines with
+# google-auth installed; tests that exercise Cloud Monitoring pass a fake session.
+_NO_MONITORING_SESSION = patch.object(
+    collect,
+    "default_monitoring_session",
+    side_effect=ModuleNotFoundError("No module named 'google.auth'", name="google.auth"),
+)
+
 
 def setUpModule():
+    global _NO_GOOGLE_AUTH
+    _NO_GOOGLE_AUTH = no_live_google_auth.install()
+    _NO_MONITORING_SESSION.start()
     _PAGED_DUMP.start()
 
 
 def tearDownModule():
     _PAGED_DUMP.stop()
+    _NO_MONITORING_SESSION.stop()
+    _NO_GOOGLE_AUTH.uninstall()
 
 # Every resolver asks the operator's answer when a run passes neither scope flag:
 # the root-owned file the sandbox writes, else KUBEAGENTS_SCOPE_DECLARED. A shell
@@ -18934,6 +18951,128 @@ class TestBootDiskLogThroughput(unittest.TestCase):
         (hd_hit,) = collect.check_boot_disk_log_throughput(ctx_hd)
         self.assertEqual(hd_hit["severity"], "major")
         self.assertIn("ceiling=140.0 MB/s", hd_hit["excerpt"])
+
+    def test_replaced_node_rotation_stall_picks_longest_pool_prefix_only(self):
+        pool_short = self._pool("default", disk_type="pd-balanced", disk_size_gb=100)
+        pool_long = self._pool("default-gpu", disk_type="pd-balanced", disk_size_gb=100)
+        ctx = {
+            "boot_disk_cluster_name": "prod-a",
+            "node_pools": [pool_short, pool_long],
+            "nodes": [
+                self._node("gke-prod-a-default-1111aaaa-bb01", "default"),
+                self._node("gke-prod-a-default-gpu-2222bbbb-cc02", "default-gpu"),
+            ],
+            "boot_disk_metrics": {
+                "disk_write_mb_s": {
+                    "gke-prod-a-default-1111aaaa-bb01": 1.0,
+                    "gke-prod-a-default-gpu-2222bbbb-cc02": 1.0,
+                },
+                "logging_write_mb_s": {},
+                "ephemeral_used_bytes": {},
+            },
+            "kubelet_rotation_stalls": {
+                "gke-prod-a-default-gpu-deadbeef-zz99": {collect.KUBELET_ROTATE_FAIL_PHRASE},
+            },
+        }
+        hits = collect.check_boot_disk_log_throughput(ctx)
+        self.assertEqual([h["object"] for h in hits], ["NodePool/default-gpu"])
+        self.assertEqual(hits[0]["severity"], "critical")
+
+        # Even if `default-gpu` was deleted, a replaced node from `default-gpu`
+        # (whose tail after `gke-prod-a-default-` has two hyphens) must not spill onto `default`.
+        ctx_deleted_longer = {
+            "boot_disk_cluster_name": "prod-a",
+            "node_pools": [pool_short],
+            "nodes": [self._node("gke-prod-a-default-1111aaaa-bb01", "default")],
+            "boot_disk_metrics": {
+                "disk_write_mb_s": {"gke-prod-a-default-1111aaaa-bb01": 1.0},
+                "logging_write_mb_s": {},
+                "ephemeral_used_bytes": {},
+            },
+            "kubelet_rotation_stalls": {
+                "gke-prod-a-default-gpu-deadbeef-zz99": {collect.KUBELET_ROTATE_FAIL_PHRASE},
+            },
+        }
+        self.assertEqual(collect.check_boot_disk_log_throughput(ctx_deleted_longer), [])
+
+    def test_partial_disk_metrics_with_failed_logging_fallback_fails_closed(self):
+        # Pool A node has a disk_write_mb_s reading, Pool B node does not;
+        # when the logging fallback fails, `_read_boot_disk_monitoring` must
+        # return an error instead of dropping `log_err` and clearing Pool B.
+        session = self.FakeMonitoringSession(
+            disk_series=[self._disk_series("node-a", 1_000_000.0)],
+            log_status=503,
+        )
+        _, _, err = collect._read_boot_disk_monitoring(
+            "acme", "prod-a", "us-central1", {"node-a", "node-b"}, session=session
+        )
+        self.assertIsNotNone(err)
+        self.assertIn("logging fallback", err)
+
+        # When every live node has a disk_write_mb_s reading, a logging fallback
+        # error does not block evaluation because primary telemetry covers all nodes.
+        session_full = self.FakeMonitoringSession(
+            disk_series=[
+                self._disk_series("node-a", 1_000_000.0),
+                self._disk_series("node-b", 2_000_000.0),
+            ],
+            log_status=503,
+        )
+        metrics, _, err_full = collect._read_boot_disk_monitoring(
+            "acme", "prod-a", "us-central1", {"node-a", "node-b"}, session=session_full
+        )
+        self.assertIsNone(err_full)
+        self.assertEqual(set(metrics["disk_write_mb_s"]), {"node-a", "node-b"})
+
+    def test_boot_disk_monitoring_cache_deduplicates_concurrent_inflight_project_queries(self):
+        import concurrent.futures
+        import threading
+
+        barrier = threading.Barrier(4)
+        entered = threading.Event()
+        release = threading.Event()
+        calls = 0
+        calls_lock = threading.Lock()
+        sample_series = self._disk_series("node-1", 5_000_000.0)
+
+        class BlockingSession:
+            def get(self, url, params=None, timeout=None):
+                nonlocal calls
+                with calls_lock:
+                    calls += 1
+                entered.set()
+                release.wait(timeout=5.0)
+                return TestBootDiskLogThroughput.FakeResponse(
+                    {"timeSeries": [sample_series]},
+                    status_code=200,
+                )
+
+        cache = collect._BootDiskMonitoringCache(session=BlockingSession())
+        params = {"filter": f'metric.type="{collect.DISK_WRITE_BYTES_METRIC}"'}
+
+        def worker():
+            barrier.wait(timeout=5.0)
+            return cache.disk_series("acme", params)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(worker) for _ in range(4)]
+            self.assertTrue(entered.wait(timeout=5.0))
+            release.set()
+            results = [f.result(timeout=5.0) for f in futures]
+
+        self.assertEqual(calls, 1)
+        for series, _, err in results:
+            self.assertIsNone(err)
+            self.assertEqual(len(series), 1)
+
+
+class TestNoLiveGoogleAuth(unittest.TestCase):
+    def test_no_test_in_this_module_can_load_google_auth(self):
+        no_live_google_auth.assert_in_force(self, _NO_GOOGLE_AUTH)
+
+    def test_default_monitoring_session_is_blocked(self):
+        with self.assertRaises(ModuleNotFoundError):
+            collect.default_monitoring_session()
 
 
 if __name__ == "__main__":

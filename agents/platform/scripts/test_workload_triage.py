@@ -633,6 +633,34 @@ class EventsTest(unittest.TestCase):
         self.assertEqual(report["node_warning_events"]["count"], 1)
         self.assertEqual(report["node_warning_events"]["reasons"], {"KubeletStart": 1})
 
+    def test_node_disk_pressure_marker_survives_truncation_and_newer_same_reason_overwrite(self):
+        long_prefix = (
+            "failed to garbage collect container "
+            + ("a" * 64)
+            + " under /var/lib/containerd/io.containerd.runtime.v2.task/k8s.io/"
+            + ("b" * 32)
+            + ": "
+        )
+        self.assertGreater(len(long_prefix), workload_triage.EVENT_MESSAGE_CHARS)
+        truncated_marker = event("n1", "ContainerGCFailed", 2, namespace="default", kind="Node")
+        truncated_marker["message"] = long_prefix + "no space left on device"
+
+        older_with_marker = event("n2", "ContainerGCFailed", 10, namespace="default", kind="Node")
+        older_with_marker["message"] = "failed to rotate log for container api: disk full"
+        newer_without_marker = event("n2", "ContainerGCFailed", 1, namespace="default", kind="Node")
+        newer_without_marker["message"] = "container gc failed: context deadline exceeded"
+
+        routine = event("n3", "ContainerGCFailed", 3, namespace="default", kind="Node")
+        routine["message"] = "container gc failed: transient rpc timeout"
+
+        report = triage(events=[truncated_marker, older_with_marker, newer_without_marker, routine])
+        by_object = {r["object"]: r for r in report["warning_events"]}
+        self.assertEqual(set(by_object), {"Node/n1", "Node/n2"})
+        self.assertNotIn("disk_pressure", by_object["Node/n1"])
+        self.assertEqual(by_object["Node/n2"]["count"], 2)
+        self.assertEqual(report["node_warning_events"]["count"], 1)
+        self.assertEqual(report["node_warning_events"]["reasons"], {"ContainerGCFailed": 1})
+
     def test_warning_events_carry_current_object_state_and_render_state_column(self):
         evicted_old = pod("evicted-old", phase="Failed", ready=False, age=600)
         evicted_old["status"]["reason"] = "Evicted"

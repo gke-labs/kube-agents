@@ -334,6 +334,7 @@ BOOT_DISK_REDUCE_SUM = "REDUCE_SUM"
 BOOT_DISK_LOG_GROUP_BY: tuple[str, ...] = ("resource.label.node_name",)
 BOOT_DISK_CACHE_KWARG = "boot_disk_cache"
 GKE_NODE_NAME_PREFIX_TEMPLATE = "gke-{cluster}-{pool}-"
+GKE_NODE_TAIL_MAX_HYPHENS = 1
 BOOT_DEVICE_DEFAULT_NAME = "persistent-disk-0"
 EPHEMERAL_DEVICE_TYPE = "ephemeral"
 KUBELET_LOG_FRESHNESS_HOURS = 24
@@ -6914,6 +6915,7 @@ class _BootDiskMonitoringCache:
         self._lock = threading.Lock()
         self._session = session
         self._session_err: str | None = None
+        self._inflight: dict[str, threading.Event] = {}
         self._disk_by_project: dict[str, tuple[list[dict], str, str | None]] = {}
 
     def get_session(self):
@@ -6932,20 +6934,37 @@ class _BootDiskMonitoringCache:
     def disk_series(
         self, project: str, disk_params: dict
     ) -> tuple[list[dict], str, str | None]:
-        with self._lock:
-            cached = self._disk_by_project.get(project)
-        if cached is not None:
-            return cached
-        session, session_err = self.get_session()
-        cmd = _monitoring_command(project, [disk_params])
-        if session is None:
-            result = ([], cmd, session_err)
-        else:
-            series, err = _fetch_monitoring_series(session, project, disk_params)
-            result = (series, cmd, err)
-        with self._lock:
-            self._disk_by_project.setdefault(project, result)
-            return self._disk_by_project[project]
+        while True:
+            with self._lock:
+                cached = self._disk_by_project.get(project)
+                if cached is not None:
+                    return cached
+                waiter = self._inflight.get(project)
+                if waiter is None:
+                    waiter = threading.Event()
+                    self._inflight[project] = waiter
+                    owner = True
+                else:
+                    owner = False
+            if not owner:
+                waiter.wait()
+                continue
+            result: tuple[list[dict], str, str | None] | None = None
+            try:
+                session, session_err = self.get_session()
+                cmd = _monitoring_command(project, [disk_params])
+                if session is None:
+                    result = ([], cmd, session_err)
+                else:
+                    series, err = _fetch_monitoring_series(session, project, disk_params)
+                    result = (series, cmd, err)
+            finally:
+                with self._lock:
+                    if result is not None:
+                        self._disk_by_project[project] = result
+                    self._inflight.pop(project, None)
+                    waiter.set()
+            return result
 
 
 def _fetch_monitoring_series(session, project: str, params: dict) -> tuple[list[dict], str | None]:
@@ -7094,9 +7113,10 @@ def _read_boot_disk_monitoring(
             if mb_s > prev:
                 metrics["logging_write_mb_s"][node_name] = mb_s
 
-    # If boot-disk series were empty for nodes on this cluster and the logging
-    # fallback also failed, fail closed rather than claiming zero throughput.
-    if node_names and not metrics["disk_write_mb_s"] and log_err:
+    # If any live node on this cluster has no boot-disk write series and the
+    # logging fallback failed, fail closed so pools relying on the fallback are
+    # never cleared on partial telemetry.
+    if log_err and any(node not in metrics["disk_write_mb_s"] for node in node_names):
         return metrics, cmd, f"Cloud Monitoring logging fallback read failed ({log_err})"
 
     # Best-effort ephemeral-storage watermark read; never blocks throughput evaluation.
@@ -7304,6 +7324,31 @@ def check_boot_disk_log_throughput(context: dict) -> list[dict]:
         if pname:
             nodes_by_pool.setdefault(pname, []).append(node)
 
+    # Attribute 24h rotation-stall logs from replaced/auto-repaired nodes to at
+    # most one pool: longest matching `gke-<cluster>-<pool>-` prefix whose tail
+    # fits GKE's `<hash>-<suffix>` form (at most one hyphen).
+    replaced_stalls_by_pool: dict[str, list[tuple[str, set[str]]]] = {}
+    if cluster_name and rotation_stalls:
+        pool_prefixes = sorted(
+            (
+                (p_name, GKE_NODE_NAME_PREFIX_TEMPLATE.format(cluster=cluster_name, pool=p_name))
+                for p in pools
+                if isinstance(p, dict)
+                for p_name in [str(p.get("name") or "").strip()]
+                if p_name
+            ),
+            key=lambda item: (-len(item[0]), item[0]),
+        )
+        for stalled_node, phrases in rotation_stalls.items():
+            if stalled_node in live_node_names:
+                continue
+            for p_name, prefix in pool_prefixes:
+                if stalled_node.startswith(prefix):
+                    tail = stalled_node[len(prefix) :]
+                    if tail and tail.count("-") <= GKE_NODE_TAIL_MAX_HYPHENS:
+                        replaced_stalls_by_pool.setdefault(p_name, []).append((stalled_node, phrases))
+                    break
+
     hits: list[dict] = []
     for pool in pools:
         if not isinstance(pool, dict):
@@ -7395,14 +7440,9 @@ def check_boot_disk_log_throughput(context: dict) -> list[dict]:
                 if node_cap > 0 and (used / node_cap) >= BOOT_DISK_EPHEMERAL_WARN_RATIO:
                     ephemeral_watermark_breach = True
 
-        # Attribute 24h rotation-stall logs from replaced/auto-repaired nodes
-        # back to their pool by GKE's `gke-<cluster>-<pool>-` naming prefix.
-        if cluster_name:
-            replaced_prefix = GKE_NODE_NAME_PREFIX_TEMPLATE.format(cluster=cluster_name, pool=pool_name)
-            for stalled_node, phrases in rotation_stalls.items():
-                if stalled_node not in live_node_names and stalled_node.startswith(replaced_prefix):
-                    stall_nodes.append(stalled_node)
-                    stall_phrases.update(phrases)
+        for stalled_node, phrases in replaced_stalls_by_pool.get(pool_name, ()):
+            stall_nodes.append(stalled_node)
+            stall_phrases.update(phrases)
 
         # Order-independent metric selection: prefer primary boot-disk writes
         # across the whole pool, falling back to logging byte_count only when
