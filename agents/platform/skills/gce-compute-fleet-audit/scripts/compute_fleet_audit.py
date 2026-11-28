@@ -726,7 +726,7 @@ NO_GKE_NODES_REASON = (
 # leaves out. The operator's choice, so not a coverage gap.
 EXCLUDED_GKE_NODES_REASON = (
     "Every RUNNING GKE node on this project belongs to a cluster that the install's "
-    "declared scope leaves out ({total} node(s)), so §2.6 has no node in scope whose "
+    "declared scope leaves out, so §2.6 has no node in scope whose "
     "connection tracking table could be full. Structural, not a missed read."
 )
 # The `checks_unevaluated` cases for §2.6: a read of this run failed, so
@@ -896,6 +896,11 @@ class SlugReads:
         self.commands.append(command)
         self.duration_s += result.duration_s
         self._digest.update((result.stdout or "").encode("utf-8"))
+
+    def lead(self, command: str) -> None:
+        """Move one recorded command to the front. Only the order of the
+        record changes; the digest keeps the order in which the reads came."""
+        self.commands.insert(0, self.commands.pop(self.commands.index(command)))
 
     def hexdigest(self) -> str:
         return self._digest.hexdigest()
@@ -2247,7 +2252,7 @@ def collect_project(project: str, *, run: RunFn = default_run) -> dict | None:
             conntrack_cause = UNREAD_GKE_NODES_REASON
             conntrack_error = _failure_text(nodes_argv, nodes_result)
         elif not nodes:
-            reason = EXCLUDED_GKE_NODES_REASON.format(total=len(left_out)) if left_out else NO_GKE_NODES_REASON
+            reason = EXCLUDED_GKE_NODES_REASON if left_out else NO_GKE_NODES_REASON
             not_applicable.append({"check": CONNTRACK_SLUG, "reason": reason})
         else:
             reads.setdefault(CONNTRACK_SLUG, SlugReads()).add(shlex.join(nodes_argv), nodes_result)
@@ -2299,6 +2304,10 @@ def collect_project(project: str, *, run: RunFn = default_run) -> dict | None:
                                 unit = conntrack_unit(units, instance)
                                 if unit:
                                     first_read.setdefault(ledger_segment(units[unit]["object"]), command)
+                        # The first log read leads the record: the verdict rests on it,
+                        # and a record that is clipped to the report tool's limit keeps
+                        # its first read whole and counts the rest.
+                        reads[CONNTRACK_SLUG].lead(lines.pages[0][0])
                         # A full page anywhere makes every count a floor.
                         floor = any(len(page) >= CONNTRACK_LOG_LIMIT for _command, _result, page in lines.pages)
                         for hit in check_conntrack_saturation(entries, units, at_least=floor):
@@ -2308,13 +2317,23 @@ def collect_project(project: str, *, run: RunFn = default_run) -> dict | None:
                         if lines.unread:
                             # The node pools that no read reached: not reported
                             # this run, and an earlier finding on one stays open.
-                            missed = sorted({units[unit]["object"] for unit in lines.unread})
-                            limitation = (
-                                CONNTRACK_UNREAD_FAILED_LIMITATION if lines.failed else CONNTRACK_UNREAD_FULL_LIMITATION
+                            # A pool of several zones has one instance group for
+                            # each, so it can be read through one and not another:
+                            # with a finding this run it was reached.
+                            missed = sorted(
+                                {
+                                    units[unit]["object"]
+                                    for unit in lines.unread
+                                    if ledger_segment(units[unit]["object"]) not in found
+                                }
                             )
-                            unread_limitation = limitation.format(count=len(missed), reads=len(lines.pages))
                             if lines.failed:
                                 log(CONNTRACK_LATER_READ_FAILED_LOG.format(project=project, error=_failure_text(*lines.failed)))
+                            if missed:
+                                limitation = (
+                                    CONNTRACK_UNREAD_FAILED_LIMITATION if lines.failed else CONNTRACK_UNREAD_FULL_LIMITATION
+                                )
+                                unread_limitation = limitation.format(count=len(missed), reads=len(lines.pages))
                             for obj in missed:
                                 unseen.setdefault(obj, "")
                         if not entries:
