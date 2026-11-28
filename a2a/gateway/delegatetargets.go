@@ -154,6 +154,21 @@ func wakeTargets(role string, targets lib.DelegateTargets) lib.DelegateTargets {
 	return targets
 }
 
+// appendWakeNoTargets adds an empty delegate-targets part for a wake where
+// no list could be attached: without one the session's delegate tool falls
+// back to platform, which a wake may not ask (delegateEntryCheck), so a wake
+// is told there is no one instead. Any other turn keeps the fallback.
+func appendWakeNoTargets(parts []lib.Part, role string) []lib.Part {
+	if role != taskRoleWake {
+		return parts
+	}
+	part, err := lib.DelegateTargetsPart(lib.DelegateTargets{Targets: []lib.DelegateTarget{}})
+	if err != nil {
+		return parts
+	}
+	return append(parts, part)
+}
+
 // advertisedWidth is the batch width a delegateTargets part offers: the
 // setting the delegation refuses a wider batch under (DelegationWidthMax, in
 // handleDelegateRequest), for a session parent and a profile parent alike.

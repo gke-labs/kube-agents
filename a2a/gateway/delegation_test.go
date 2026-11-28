@@ -1178,7 +1178,7 @@ func TestAChildsEndWakesWithTheOutcome(t *testing.T) {
 
 // TestRejectionsCannotGrowTheChainPastTheBound: a wake inherits its child's
 // depth, so a session that delegates on every wake stops at the bound however
-// often platform rejects it.
+// often its children are rejected.
 func TestRejectionsCannotGrowTheChainPastTheBound(t *testing.T) {
 	t.Parallel()
 	r, spawn := startBatchProfileRig(t, 10, nil)
@@ -1211,7 +1211,7 @@ func TestRejectionsCannotGrowTheChainPastTheBound(t *testing.T) {
 		_ = exec.PublishArtifact(ctx, delegateArtifact(t, "triage", "try again"))
 		if depth == defaultDelegationDepthMax {
 			waitFor(t, "depth refusal", loggedContaining(r, "delegation refused", "rule="+ruleDelegationDepth, wake.TaskID))
-			completeTask(t, exec, "delegated to platform")
+			completeTask(t, exec, "delegated to triage")
 			waitFor(t, "depth notice", postedContaining(r, "delegated as deep as it may"))
 			break
 		}
@@ -1222,7 +1222,7 @@ func TestRejectionsCannotGrowTheChainPastTheBound(t *testing.T) {
 			w, _ := rec.TaskRefFor(wake.TaskID)
 			return len(w.Children) == 1
 		})
-		completeTask(t, exec, "delegated to platform")
+		completeTask(t, exec, "delegated to triage")
 	}
 	if n := platformSubmissions(t, r); n != 1 {
 		t.Fatalf("platform received %d submissions, want the human turn's one", n)

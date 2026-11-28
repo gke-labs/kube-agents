@@ -1328,18 +1328,15 @@ func TestTheProbesUsageIsTheFrontDoorsTurnsOverTheChain(t *testing.T) {
 	}
 	// delegate has the turn exec publish its usage and delegate, then ends
 	// it, and returns the child once the record names it.
+	triageSeen := 0
 	delegate := func(exec *lib.TaskExecution, turnID, addressee string, in, out int64) *lib.Envelope {
 		t.Helper()
 		publishUsage(exec, in, out)
 		if err := exec.PublishArtifact(ctx, delegateArtifact(t, addressee, "report fleet health")); err != nil {
 			t.Fatal(err)
 		}
-		var child *lib.Envelope
-		if addressee == targetPlatform {
-			child = awaitSubmission(t, r, targetPlatform, 0)
-		} else {
-			child = awaitProfileChild(t, r, addressee)
-		}
+		child := awaitProfileChildN(t, r, addressee, triageSeen)
+		triageSeen++
 		waitFor(t, "the child on the record", func() bool {
 			rec, _ := r.g.reg.Get(ctx, conv)
 			ref, _ := rec.TaskRefFor(turnID)
@@ -1372,8 +1369,10 @@ func TestTheProbesUsageIsTheFrontDoorsTurnsOverTheChain(t *testing.T) {
 	}
 
 	exec, origin, _ := sessionTurnVia(t, r, spawn, conv, a2aBackend, "how is the fleet?")
-	child := delegate(exec, origin.TaskID, targetPlatform, 1000, 100)
-	wexec, wake := wakeAfter(child, targetPlatform, 2)
+	// Both turns delegate to triage (a wake may only delegate to a profile),
+	// so the read names it once and counts two.
+	child := delegate(exec, origin.TaskID, "triage", 1000, 100)
+	wexec, wake := wakeAfter(child, "triage", 2)
 	child2 := delegate(wexec, wake.TaskID, "triage", 200, 20)
 	wexec2, _ := wakeAfter(child2, "triage", 3)
 	publishUsage(wexec2, 30, 3)
@@ -1402,9 +1401,8 @@ func TestTheProbesUsageIsTheFrontDoorsTurnsOverTheChain(t *testing.T) {
 		t.Fatalf("child usage = %+v (partial %v), want %+v: both children, apart from the front door",
 			st.ChildUsage, st.UsagePartial, wantChildren)
 	}
-	// The first child went to platform and the wake's to triage (a wake
-	// delegates only to a profile): each named, in order, on any read.
-	if want := []string{targetPlatform, "triage"}; !slices.Equal(st.ChildAddressees, want) || !slices.Equal(plain.ChildAddressees, want) {
+	// Both children went to triage: named once, on any read.
+	if want := []string{"triage"}; !slices.Equal(st.ChildAddressees, want) || !slices.Equal(plain.ChildAddressees, want) {
 		t.Fatalf("child addressees = %v / %v, want %v on both reads", st.ChildAddressees, plain.ChildAddressees, want)
 	}
 	// ...and counted twice: the count is the delegations, not the names.

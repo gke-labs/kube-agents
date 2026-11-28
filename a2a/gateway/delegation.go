@@ -1428,9 +1428,8 @@ func (g *Gateway) wakeSession(ctx context.Context, rec *SessionRecord, child Tas
 // names no target the gateway could match that step against, so a wake's
 // children start without the permit and a profile child of a wake needs a
 // fresh confirm. A child's own children inherit from it, so the permit never
-// reaches below a wake at any depth. platform never takes the permit (only a
-// profile route carries it, submissionPayload), so a wake handing a change to
-// platform is unaffected.
+// reaches below a wake at any depth. A wake delegates only to a profile
+// (delegateEntryCheck), so every child of a wake is one this applies to.
 func childChangeRequested(parent TaskRef) bool {
 	return parent.ChangeRequested && parent.Role != taskRoleWake
 }

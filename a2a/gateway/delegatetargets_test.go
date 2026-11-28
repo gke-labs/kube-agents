@@ -483,3 +483,20 @@ func TestAWakesTargetsLeavePlatformOut(t *testing.T) {
 		t.Errorf("a human turn's targets = %v, want all three", got)
 	}
 }
+
+// TestAWakeWithNoListIsToldThereIsNoOne: where no list can be attached, a
+// wake gets an empty one, since the tool's fallback (platform) is a target
+// a wake may not ask; any other turn keeps the fallback.
+func TestAWakeWithNoListIsToldThereIsNoOne(t *testing.T) {
+	got := appendWakeNoTargets(nil, taskRoleWake)
+	if len(got) != 1 {
+		t.Fatalf("a wake got %d parts, want one empty list", len(got))
+	}
+	targets, found, err := lib.DelegateTargetsOf(got)
+	if err != nil || !found || len(targets.Targets) != 0 {
+		t.Fatalf("a wake's part = %+v found=%v err=%v, want an empty list", targets, found, err)
+	}
+	if got := appendWakeNoTargets(nil, ""); len(got) != 0 {
+		t.Errorf("a human turn got %d parts, want none (it keeps the fallback)", len(got))
+	}
+}
