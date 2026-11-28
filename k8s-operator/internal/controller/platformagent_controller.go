@@ -735,7 +735,7 @@ type PlatformAgentReconciler struct {
 	tiersUnreadable bool
 	// schedulesUnreadable is set when the AgentSchedule CRD is missing or the
 	// role can't read schedules (SetupWithManager): the built-in renderer
-	// then does nothing, rather than fail every pass.
+	// then reads and writes no schedule, rather than fail every pass.
 	schedulesUnreadable bool
 
 	// Recorder writes Events on the PlatformAgent. Nil records nothing, which
@@ -7242,7 +7242,7 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// it. Registered only when the CRD is installed and the role reads
 	// schedules: an operator image ahead of its CRD or ClusterRole would
 	// otherwise never sync the informer, and the manager would stop. Without
-	// it the renderer does nothing (schedulesUnreadable).
+	// it the renderer reads and writes no schedule (schedulesUnreadable).
 	scheduleGVK := agentv1alpha1.GroupVersion.WithKind("AgentSchedule")
 	if denied := AgentScheduleAccessDenied(r.RBAC); len(denied) > 0 {
 		r.schedulesUnreadable = true

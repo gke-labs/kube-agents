@@ -482,12 +482,30 @@ func TestARefusedSquatterDeleteCreatesNothingAndAConflictRequeues(t *testing.T) 
 }
 
 // With the CRD missing or the role unable to read schedules, the renderer
-// reads and writes nothing, and reports nothing about a row it didn't render.
+// reads and writes nothing.
 func TestAnUnreadableScheduleKindRendersNothing(t *testing.T) {
 	agent := builtinTestAgent()
 	r := unreadableBuiltinReconciler(t, agent, builtinTestRow("compliance-audit", nil))
 	if cond, requeue, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil || cond != nil || requeue != 0 {
 		t.Fatalf("cond = %+v, requeue = %v, err = %v", cond, requeue, err)
+	}
+}
+
+// An override naming a row of the table is not reported while that row can't be rendered: it
+// applies once the kind is readable. The row's name is no roster job, so only the table can
+// vouch for it; a name in neither is still reported.
+func TestAnOverrideNamingATableRowIsNotReportedWhileSchedulesAreUnreadable(t *testing.T) {
+	agent := builtinTestAgent(
+		agentv1alpha1.AgentScheduleOverride{Name: "fleet-digest", Suspend: true},
+		agentv1alpha1.AgentScheduleOverride{Name: "fleet-digset", Suspend: true},
+	)
+	r := unreadableBuiltinReconciler(t, agent, builtinTestRow("fleet-digest", nil))
+	cond, _, err := r.reconcileBuiltinSchedules(context.Background(), agent)
+	if err != nil || cond == nil || cond.Reason != builtinSchedulesReasonOverrideUnknown {
+		t.Fatalf("cond = %+v, err = %v", cond, err)
+	}
+	if strings.Contains(cond.Message, "fleet-digest") || !strings.Contains(cond.Message, "fleet-digset") {
+		t.Fatalf("message = %q; want only the name in neither the table nor the roster", cond.Message)
 	}
 }
 

@@ -114,6 +114,16 @@ func (r *PlatformAgentReconciler) builtinScheduleRows(agent *agentv1alpha1.Platf
 	return builtinSchedules(agent)
 }
 
+// shippedBuiltinNames is every name the table holds, whether or not the schedule reconciler is
+// on: BuiltinSchedules' when a test sets it, the shipped table's otherwise. An override naming
+// one names something, even while nothing renders it.
+func (r *PlatformAgentReconciler) shippedBuiltinNames(agent *agentv1alpha1.PlatformAgent) []string {
+	if r.BuiltinSchedules != nil {
+		return builtinScheduleNames(r.BuiltinSchedules(agent))
+	}
+	return builtinScheduleNames(builtinSchedules(agent))
+}
+
 // builtinScheduleNames is the table's names.
 func builtinScheduleNames(rows []builtinSchedule) []string {
 	names := make([]string, 0, len(rows))
@@ -263,7 +273,7 @@ const builtinSchedulesTerminatingRequeue = time.Minute
 // spec shows, an override naming nothing. It returns the BuiltinSchedules condition to write (nil: none), and how
 // soon to look again (zero: no need).
 func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (condition *metav1.Condition, requeue time.Duration, err error) {
-	shipped := builtinScheduleNames(builtinSchedules(agent))
+	shipped := r.shippedBuiltinNames(agent)
 	if r.schedulesUnreadable {
 		return builtinSchedulesCondition(agent, nil, nil, nil, shipped), 0, nil
 	}
