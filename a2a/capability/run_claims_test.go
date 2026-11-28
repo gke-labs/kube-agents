@@ -125,6 +125,9 @@ func TestAHopCarriesTheRunClaims(t *testing.T) {
 	hopOf := func(parent Entry, edit func(*Entry)) Entry {
 		c := parent
 		c.Delegate = podB
+		// A child never carries interactive (root-only, q3 A); a case
+		// that tests keeping it sets it back.
+		c.Interactive = false
 		if c.Requester != nil {
 			c.Requester = ptr(*c.Requester)
 		}
@@ -143,10 +146,13 @@ func TestAHopCarriesTheRunClaims(t *testing.T) {
 		edit   func(*Entry)
 		rule   string // "" = narrows
 	}{
-		{"interactive kept", interactiveGrant(), func(*Entry) {}, ""},
+		// interactive is root-only (q3 A): a hop never carries it, kept or
+		// gained, and dropping it is how every child of the human's turn
+		// starts.
+		{"interactive kept", interactiveGrant(), func(c *Entry) { c.Interactive = true }, "only a root grant may be"},
 		{"interactive dropped", interactiveGrant(), func(c *Entry) { c.Interactive = false }, ""},
-		{"interactive gained", withRequester, func(c *Entry) { c.Interactive = true }, "interactive and its parent is not"},
-		{"interactive gained with a requester", plain, func(c *Entry) { c.Interactive, c.Requester = true, ptr(testRequester) }, "interactive and its parent is not"},
+		{"interactive gained", withRequester, func(c *Entry) { c.Interactive = true }, "only a root grant may be"},
+		{"interactive gained with a requester", plain, func(c *Entry) { c.Interactive, c.Requester = true, ptr(testRequester) }, "only a root grant may be"},
 		{"requester changed", interactiveGrant(), func(c *Entry) { c.Requester = ptr(otherRequester) }, "parent's requester"},
 		{"requester dropped", withRequester, func(c *Entry) { c.Requester = nil }, "parent's requester"},
 		{"requester added", plain, func(c *Entry) { c.Requester = ptr(testRequester) }, "parent's requester"},
@@ -311,5 +317,23 @@ func TestTheRunClaimsJSONKeys(t *testing.T) {
 	raw, _ = json.Marshal(interactiveGrant())
 	if !strings.Contains(string(raw), `"interactive":true`) {
 		t.Errorf("an interactive grant says so: %s", raw)
+	}
+}
+
+// TestAnAllowedProfileRunSaysItCheckedTheRunClaims: the verifier says on
+// every profile.run it allows that it compared the run claims, so a caller
+// minting them into a credential can fail closed on a verifier from before
+// the claims, which drops them unchecked and never says so.
+func TestAnAllowedProfileRunSaysItCheckedTheRunClaimsResponse(t *testing.T) {
+	var r Response
+	if err := json.Unmarshal([]byte(`{"allowed":true}`), &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.RunClaimsChecked {
+		t.Fatal("an older verifier's answer reads as having checked the claims")
+	}
+	b, err := json.Marshal(Response{Allowed: true, RunClaimsChecked: true})
+	if err != nil || !strings.Contains(string(b), `"runClaimsChecked":true`) {
+		t.Fatalf("the field is not on the wire: %s %v", b, err)
 	}
 }

@@ -227,6 +227,13 @@ type Response struct {
 	// answer is the answer to its own question. Empty when the request carried
 	// none, as a client from before #5647 sends.
 	RequestID string `json:"requestId,omitempty"`
+	// RunClaimsChecked says this verifier compared the request's run claims
+	// (requester, interactive, scheduled run) with the grant's, which it does
+	// on every profile.run it allows (#5624). A verifier from before the
+	// claims decodes them leniently and drops them unchecked, so it never
+	// sets this: a caller that would mint the claims into a credential mints
+	// them only when it is set, and fails closed on an older verifier.
+	RunClaimsChecked bool `json:"runClaimsChecked,omitempty"`
 }
 
 // Service answers verification requests. It holds the only Store in the
@@ -313,7 +320,7 @@ func (s *Service) decide(ctx context.Context, caller string, req Request) Respon
 		if err := PermitsProfile(leaf, req.Profile, req.Tier, req.Resource, req.Trigger, claims); err != nil {
 			return Response{Reason: Reason(err)}
 		}
-		return Response{Allowed: true}
+		return Response{Allowed: true, RunClaimsChecked: true}
 	}
 	if req.Profile != "" || req.Tier != "" || req.Trigger != nil {
 		return Response{Reason: "profile, tier and trigger are only read for profile.run"}

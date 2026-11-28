@@ -380,8 +380,11 @@ func Narrows(parent, child Entry) error {
 	if !child.Trigger.equal(parent.Trigger) {
 		return refuse("child changes or drops the parent's trigger")
 	}
-	if child.Interactive && !parent.Interactive {
-		return refuse("child is interactive and its parent is not")
+	// interactive is only ever a root grant's: the human's own turn
+	// (bnaylor on #5624, q3 A, 2026-11-28). No hop carries it, so a task
+	// below the human's turn never reads as that turn.
+	if child.Interactive {
+		return refuse("child is interactive; only a root grant may be")
 	}
 	if !child.Requester.equal(parent.Requester) {
 		return refuse("child changes or drops the parent's requester")
