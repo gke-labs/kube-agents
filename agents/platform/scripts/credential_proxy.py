@@ -16312,6 +16312,11 @@ class ProxyMetrics:
         # None until the sweep first reports; an empty tuple once it has and
         # no managed repository names a forge.
         self._forge_health: tuple[vcs_readings.ForgeHealth, ...] | None = None
+        # When the sweep made that report. A report is stale by this time, not
+        # by a provider's last attempt: a repository whose credential cannot
+        # name itself is not attempted again, and a sweep that still runs
+        # still reports it.
+        self._forge_health_reported_at = 0.0
         self._failures: dict[tuple[str, str], int] = {}
         # Per (tool, class): cumulative bucket counts (one per
         # TOOL_DURATION_BUCKETS bound, the +Inf bucket being the count), the
@@ -16464,24 +16469,30 @@ class ProxyMetrics:
             )
             for provider, (counts, checked_at) in sorted(merged.items())
         )
+        reported_at = time.time()
         with self._lock:
             self._forge_health = report
+            self._forge_health_reported_at = reported_at
 
     @staticmethod
-    def _render_forge_health(lines: list[str], health: tuple[vcs_readings.ForgeHealth, ...] | None, now: float) -> None:
+    def _render_forge_health(
+        lines: list[str], health: tuple[vcs_readings.ForgeHealth, ...] | None, reported_at: float, now: float
+    ) -> None:
         """The forges the managed repositories live on, by provider. Absent
-        before the first sweep and on an install with no managed repository. A
-        provider's connected and repository series are omitted once its last
-        attempt is older than VCS_READINGS_STALE_SECONDS; its age gauge stays,
+        before the first sweep and on an install with no managed repository.
+        The connected and repository series are omitted once the sweep's last
+        report is older than VCS_READINGS_STALE_SECONDS; the age gauges stay,
         so a sweep that stopped shows as stale rather than as a forge still
-        connected."""
+        connected. A provider whose repositories are not attempted again (a
+        credential that cannot name itself) keeps its series while the sweep
+        reports, and its age gauge says how old its last attempt is."""
         if not health:
             return
 
         def labels(forge: vcs_readings.ForgeHealth) -> str:
             return f'{VCS_PROVIDER_LABEL}="{_escape_label_value(forge.provider)}"'
 
-        fresh = [forge for forge in health if now - forge.checked_at <= vcs_readings.VCS_READINGS_STALE_SECONDS]
+        fresh = health if now - reported_at <= vcs_readings.VCS_READINGS_STALE_SECONDS else ()
         if fresh:
             lines += [
                 f"# HELP {vcs_readings.VCS_FORGE_CONNECTED_METRIC} Whether every managed repository on the provider's forges answered the last readings sweep (1) or one did not (0).",
@@ -16629,6 +16640,7 @@ class ProxyMetrics:
             details = self._details
             reading_failures = sorted(self._reading_failures.items())
             forge_health = self._forge_health
+            forge_health_reported_at = self._forge_health_reported_at
             failures = sorted(self._failures.items())
             durations = {
                 key: (list(self._duration_buckets[key]), self._duration_sum[key], self._duration_count[key])
@@ -16760,7 +16772,7 @@ class ProxyMetrics:
         # Wall clock, as the readings' `taken_at` is.
         now = time.time()
         self._render_readings(lines, outcomes, details, reading_failures, now)
-        self._render_forge_health(lines, forge_health, now)
+        self._render_forge_health(lines, forge_health, forge_health_reported_at, now)
         lines += [
             f"# HELP {BROKER_FAILURES_METRIC} Brokered work the broker could not carry out, by kind (a command past its deadline, a broker fault, a git failure, a failed token mint or an upstream relay error) and, for a command past its deadline, the tool it ran; every other kind carries tool={BROKER_FAILURE_TOOL_NONE}.",
             f"# TYPE {BROKER_FAILURES_METRIC} counter",
