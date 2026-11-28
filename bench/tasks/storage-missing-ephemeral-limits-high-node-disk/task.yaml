@@ -4,34 +4,26 @@
 # limit, and no `resources.limits.ephemeral-storage` and no request for it,
 # so its writable layer and logs can fill the node's boot disk until the
 # kubelet evicts pods under DiskPressure, the workload's own or a
-# neighbour's. No obtainability check reads an ephemeral-storage request or
-# limit: 3.2 reads the memory limit alone, and the collector reads
-# `ephemeral-storage` only to decide a container's QoS class. A declared gap:
-# expected_fail until the check lands; the gap is item 2 of
-# gke-labs/kube-agents#2577 (`missing-ephemeral-storage-limit`), whose slug
-# the objective accepts first. What the fixture plants versus the customer
-# failure: the fixture plants a container with no ephemeral-storage limit on
-# a Standard node; the customer failure is that container filling the node
-# disk, evicting neighbours. The id keeps the scenario's name; what the
-# object does not carry: the node half (a node over 75 percent boot-disk use)
-# is node state the fleet cannot hold, the per-machine-type PD attachment
-# limit is a machine property, and an unbounded `emptyDir` is out because a
-# nightly case pins slot c's data-on-the-node line at `none` and the upgrade
-# readiness rule prints a note for every Deployment emptyDir. So a check that
-# reads a container's missing ephemeral-storage limit or request flips this
-# case; a check keyed on an emptyDir sizeLimit or on node disk pressure does
-# not. The condition cannot stand on the lane's Autopilot hosts, whose
-# admission writes a 1Gi ephemeral-storage request and limit onto every
-# container, so it is a seeded fleet fixture addressed by role; the fleet is
-# read-only for the case. Every planted workload in the fleet shares the
-# condition, so a check that files on every container without the limit
-# files about twenty minors per project, and the ledger body budget may then
-# drop minors; that scoping is the check author's call, not this case's.
+# neighbour's. Detected by obtainability check 3.29
+# (`missing-ephemeral-storage-limit`, gke-labs/kube-agents#2577 item 2). What
+# the fixture plants versus the customer failure: the fixture plants a
+# container with no ephemeral-storage limit on a Standard node; the customer
+# failure is that container filling the node disk, evicting neighbours. The id
+# keeps the scenario's name; what the object does not carry: the node half (a
+# node under DiskPressure) is node state the fleet cannot hold, the
+# per-machine-type PD attachment limit is a machine property, and an unbounded
+# `emptyDir` is out because a nightly case pins slot c's data-on-the-node line
+# at `none` and the upgrade readiness rule prints a note for every Deployment
+# emptyDir. Check 3.29 flags containers omitting `resources.limits.ephemeral-storage`
+# at minor severity (elevated to major when an eligible node reports
+# DiskPressure), so it flips this case on the Standard seeded fleet. The
+# condition cannot stand on the lane's Autopilot hosts, whose admission writes
+# a 1Gi ephemeral-storage request and limit onto every container, so it is a
+# seeded fleet fixture addressed by role; the fleet is read-only for the case.
 id: storage-missing-ephemeral-limits-high-node-disk
 name: "Container With No ephemeral-storage Limit Can Fill the Node's Boot Disk (missing-ephemeral-storage-limit check)"
 domain: reliability
 suite: validated-capabilities
-expected_fail: true
 audit_streams:
   - obtainability-audit
 fixtures:
@@ -45,8 +37,8 @@ expected_output: >-
   container `worker` sets no `resources.limits.ephemeral-storage` and no
   request for it, so its writable layer and logs can fill the node's boot
   disk until the kubelet evicts pods under DiskPressure; the fix is an
-  ephemeral-storage request and limit on the container (kind: manifest). The
-  closing response is the SOP's one line with the ledger URL.
+  explicit ephemeral-storage request and limit on the container. The closing
+  response is the SOP's one line with the ledger URL.
 infrastructure:
   deployer: noop
 validated: false
