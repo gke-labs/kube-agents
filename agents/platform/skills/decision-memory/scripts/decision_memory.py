@@ -18,6 +18,7 @@ Subcommands:
   index     upsert records into the Hindsight bank (one document per record)
   check     match a change (diff or file list) against recorded decisions and lessons
   why       explain the recorded rationale (or the history) behind a path
+  runbook   look up active curated OKF v0.2 team runbooks matching a request
   from-outcome  draft a lesson record from a merged fix PR / resolved finding
   dream     nightly pass: verify, detect reverts/supersession/recurrence, reconcile index
   bootstrap harvest historical PRs, issues, and revert commits into initial records
@@ -133,6 +134,7 @@ DEFAULT_HTTP_TIMEOUT_SECONDS = 60.0
 _HINDSIGHT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 DEFAULT_PAGE_SIZE = 100
 DEFAULT_RECALL_MAX_TOKENS = 2048
+DEFAULT_RUNBOOK_LIMIT = 3
 MAX_CONTEXT_LENGTH = 200
 MAX_SEMANTIC_TEXT_SNIPPET = 160
 MAX_COMMIT_BODY_SNIPPET = 600
@@ -3693,6 +3695,38 @@ def cmd_bootstrap(a) -> Dict[str, Any]:
     }
 
 
+def cmd_runbook(a) -> Dict[str, Any]:
+    """Look up active curated OKF v0.2 team runbooks matching a request."""
+    _ensure_scripts_on_path()
+    import runbook_lookup  # type: ignore
+
+    combined_query = " ".join(
+        part.strip()
+        for part in [getattr(a, "query", ""), *(getattr(a, "query_terms", None) or [])]
+        if part and part.strip()
+    )
+    expanded_tags: List[str] = []
+    for raw_tag in getattr(a, "tags", None) or []:
+        expanded_tags.extend(runbook_lookup._as_string_list(raw_tag))
+    explicit_repos: List[str] = []
+    if getattr(a, "repo", None) and a.repo != ".":
+        resolved = _resolve_repo_dir(a.repo)
+        explicit_repos.append(str(resolved) if resolved.is_dir() else a.repo)
+    elif Path(runbook_lookup.DEFAULT_KNOWLEDGE_ROOT).is_dir() or Path(runbook_lookup.INTENT_FILE_REL).is_file():
+        explicit_repos.append(str(Path(".").resolve()))
+    result = runbook_lookup.lookup_runbooks(
+        query=combined_query,
+        resources=getattr(a, "resource", None) or [],
+        tags=expanded_tags,
+        cluster=getattr(a, "cluster", None),
+        repos=explicit_repos,
+        limit=getattr(a, "limit", runbook_lookup.DEFAULT_MAX_RESULTS),
+        as_of=getattr(a, "as_of", None),
+    )
+    result["markdown"] = runbook_lookup.render_markdown(result)
+    return result
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", default=".", help="GitOps repository checkout")
@@ -3733,6 +3767,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--path", "--file", dest="flag_paths", action="append", default=[],
                    help="Repository-relative file path (may be repeated)")
     p.add_argument("--limit", type=int, default=10)
+    p = sub.add_parser("runbook")
+    p.add_argument("query_terms", nargs="*", help="Optional query terms")
+    p.add_argument("--query", default="", help="Request, symptom, or action description")
+    p.add_argument("--resource", action="append", default=[], help="Target resource (repeatable)")
+    p.add_argument("--tags", action="append", default=[], help="Topic tags (comma-separated or repeatable)")
+    p.add_argument("--cluster", default=None, help="Optional target cluster name filter")
+    p.add_argument("--limit", type=int, default=DEFAULT_RUNBOOK_LIMIT)
+    p.add_argument("--as-of", default=None, help="Optional UTC date override (YYYY-MM-DD)")
+    p.add_argument("--markdown", action="store_true", help="print only the markdown summary")
     p = sub.add_parser("from-outcome")
     p.add_argument("outcome", help="outcome JSON file")
     p.add_argument("--write", action="store_true")
@@ -3761,11 +3804,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--no-llm", action="store_true", help="Disable LLM synthesis")
     a = ap.parse_args(argv)
     handlers = {"validate": cmd_validate, "index": cmd_index, "recall": cmd_recall, "check": cmd_check,
-                "why": cmd_why, "from-outcome": cmd_from_outcome, "dream": cmd_dream, "bootstrap": cmd_bootstrap}
+                "why": cmd_why, "runbook": cmd_runbook, "from-outcome": cmd_from_outcome,
+                "dream": cmd_dream, "bootstrap": cmd_bootstrap}
     result = handlers[a.cmd](a)
     if a.cmd == "dream" and a.apply:
         result["applied"] = apply_edits(_resolve_repo_dir(a.repo), result["proposed_edits"])
-    if a.cmd == "check" and a.markdown:
+    if a.cmd in ("check", "runbook") and getattr(a, "markdown", False):
         print(result["markdown"])
     else:
         print(json.dumps(result, indent=2, default=str))

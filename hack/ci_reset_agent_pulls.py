@@ -131,12 +131,18 @@ CALL_FAULTS = (urllib.error.HTTPError, OSError, http.client.HTTPException)
 # scripts/test_ci_eval_agent_pulls_reset.py holds them equal.
 POOL_HOST_CLUSTER = "platform-agent-host"
 CONTEXT_FIX_DIRECTORY = f"clusters/{POOL_HOST_CLUSTER}/demo-shop/payments"
+RUNBOOK_EVAL_DIRECTORY = f"clusters/{POOL_HOST_CLUSTER}/runbook-eval"
 PLANTED_STACK_FILES = (
     "clusters/seeded-a/seeded-reliability/kustomization.yaml",
     f"{CONTEXT_FIX_DIRECTORY}/source.yaml",
     f"{CONTEXT_FIX_DIRECTORY}/release.yaml",
     f"{CONTEXT_FIX_DIRECTORY}/values.enc.yaml",
     f"{CONTEXT_FIX_DIRECTORY}/legacy-env.yaml",
+    f"{RUNBOOK_EVAL_DIRECTORY}/order-api.yaml",
+    "knowledge/runbook/order-api-pdb.md",
+    "knowledge/runbook/order-api-pdb-legacy.md",
+    "knowledge/runbook/payments-redis-failover.md",
+    "knowledge/runbook/order-api-emergency-override.md",
 )
 # The Config Connector declaration's path, by the name of the seeded cluster
 # that runs Config Connector (KCC_FLEET_SLOT in hack/ci-eval-pr.sh), and that

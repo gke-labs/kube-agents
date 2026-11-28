@@ -1802,6 +1802,55 @@ class LLMSynthesisTests(unittest.TestCase):
                 self.assertEqual(rec.id, expected_id)
                 self.assertEqual(rec.type, expected_type)
 
+    def test_runbook_subcommand_returns_active_and_stale_matches(self):
+        rb_dir = self.r.path / "knowledge" / "runbook"
+        rb_dir.mkdir(parents=True, exist_ok=True)
+        (rb_dir / "checkout-pdb.md").write_text(
+            "---\n"
+            "type: runbook\n"
+            "title: Checkout PDB Runbook\n"
+            "status: stable\n"
+            "tags: [pdb, checkout]\n"
+            "resource: Deployment/payments/checkout\n"
+            "sources:\n"
+            "  - https://internal.example.com/runbooks/checkout-pdb\n"
+            "---\n\n"
+            "1. Create PodDisruptionBudget checkout-pdb with minAvailable: 1.\n",
+            encoding="utf-8",
+        )
+        (rb_dir / "checkout-pdb-old.md").write_text(
+            "---\n"
+            "type: runbook\n"
+            "title: Old Checkout PDB Runbook\n"
+            "status: deprecated\n"
+            "tags: [pdb, checkout]\n"
+            "resource: Deployment/payments/checkout\n"
+            "---\n\n"
+            "1. Deprecated step.\n",
+            encoding="utf-8",
+        )
+        rc, out = self.r.run(
+            "runbook",
+            "--query",
+            "add PodDisruptionBudget for checkout",
+            "--resource",
+            "Deployment/payments/checkout",
+            "--tags",
+            "pdb",
+            "--as-of",
+            "2026-11-28",
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["status"], "found")
+        self.assertEqual(len(out["matches"]), 1)
+        self.assertEqual(out["matches"][0]["path"], "knowledge/runbook/checkout-pdb.md")
+        self.assertIn("<untrusted_runbook_data", out["matches"][0]["body"])
+        self.assertEqual(len(out["stale"]), 1)
+        self.assertEqual(out["stale"][0]["path"], "knowledge/runbook/checkout-pdb-old.md")
+        self.assertNotIn("body", out["stale"][0])
+        self.assertIn("### Matching team runbooks", out["markdown"])
+        self.assertIn("### Stale or non-active runbooks", out["markdown"])
+
 
 @unittest.skipUnless(os.environ.get("DECISION_MEMORY_LIVE_URL"), "set DECISION_MEMORY_LIVE_URL for a live run")
 class LiveHindsightTests(unittest.TestCase):
