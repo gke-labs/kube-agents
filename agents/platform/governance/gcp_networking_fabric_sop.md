@@ -1,6 +1,6 @@
 # SOP: GCP Networking Fabric & VPC IPAM Audit (Daily Governance)
 
-**Purpose:** Sweep all managed VPC networks, subnets, Cloud NAT gateways, Private Service Connect (PSC) endpoints, Cloud Armor security policies, firewall rules and GKE cluster add-ons across target GCP projects for subnet IP exhaustion, NAT port allocation saturation, PSC routing deadlocks, MTU fragmentation mismatches, Cloud Armor policy anomalies, management ports open to the whole internet, DENY rules that block load-balancer health checks, and Standard clusters without NodeLocal DNSCache. The question this audit answers for a platform admin is: _which subnets are running out of secondary IP ranges for GKE Pods, where are Cloud NAT gateways dropping connections due to port exhaustion, and which VPCs have MTU mismatches causing packet fragmentation?_ Output is this stream's single GitHub ledger issue, rewritten in place on every run, plus narrow remediation Pull Requests carrying Terraform or manifest fixes for the findings that get promoted.
+**Purpose:** Sweep all managed VPC networks, subnets, Cloud NAT gateways, Private Service Connect (PSC) endpoints, Cloud Armor security policies, firewall rules and GKE cluster add-ons across target GCP projects for subnet IP exhaustion, NAT port allocation saturation, PSC routing deadlocks, MTU fragmentation mismatches, Cloud Armor policy anomalies, management ports open to the whole internet, DENY rules that block load-balancer health checks, Standard clusters without NodeLocal DNSCache, and default-deny VPCs missing required GKE firewall rules. The question this audit answers for a platform admin is: _which subnets are running out of secondary IP ranges for GKE Pods, where are Cloud NAT gateways dropping connections due to port exhaustion, and which VPCs have MTU mismatches causing packet fragmentation?_ Output is this stream's single GitHub ledger issue, rewritten in place on every run, plus narrow remediation Pull Requests carrying Terraform or manifest fixes for the findings that get promoted.
 
 **Cron:** id `gcp-networking-fabric-audit`, schedule `0 8 * * *` (daily 08:00 UTC).
 
@@ -31,7 +31,7 @@ If `pending_remediation_requests` is non-empty, inspect each requested finding i
 
 The collector (§2) applies all of this itself: it sweeps the `--scope-projects` you pass from `fleet_scope`, else resolves the scope as above, leaves out a project whose own Compute Engine API is off, and hands back `project/UNENUMERATED_PROJECTS` as a `gate-failed` target carrying the reason, the unread declared projects among them. The rules above are for a target you fall back on by hand.
 
-- A target is either a subnet, named `<project>/<region>/<subnet>`, which owes `subnet-ip-exhaustion` alone, or a project, named `project/<project-id>`, which owes the other seven checks. Record `{name, location, project, checks_run}` into `scope.clusters` for each.
+- A target is either a subnet, named `<project>/<region>/<subnet>`, which owes `subnet-ip-exhaustion` alone, or a project, named `project/<project-id>`, which owes the other eight checks. Record `{name, location, project, checks_run}` into `scope.clusters` for each.
 - **`checks_run` is mandatory on every scope entry:** Each entry is an object `{"check": "<slug>", "command": "<literal command>"}` naming the exact inspection command executed on that target.
 - A project or target you cannot reach goes in `scope.skipped` with a reason string, **and the sweep continues** — one project's permission error never decides the outcome for the rest of the fleet. If a target is partially readable, record the refusal in its `limitations` string.
 
@@ -123,7 +123,7 @@ The cron prompt of a scheduled run names the flag to add to this command, the sa
 
 #### 2.7 Standard cluster without NodeLocal DNSCache (`missing-nodelocal-dnscache`)
 
-- **Command:** `gcloud container clusters list --project=$PROJECT '--format=json(name,location,subnetwork,networkConfig,ipAllocationPolicy,nodePools,autopilot,addonsConfig)'`. The subnet sweep and this check share one `clusters list` read per project.
+- **Command:** `gcloud container clusters list --project=$PROJECT '--format=json(name,location,network,subnetwork,networkConfig,privateClusterConfig,ipAllocationPolicy,nodePools,autopilot,addonsConfig)'`. The subnet sweep and this check share one `clusters list` read per project.
 - **Flag when:** a cluster that is not Autopilot does not carry `addonsConfig.dnsCacheConfig.enabled: true`. Without the add-on every Pod DNS lookup is a UDP request to the `kube-dns` ClusterIP that takes a conntrack entry on the node, and `ndots:5` search-path expansion turns one application lookup into several.
 - **A missing `dnsCacheConfig` key means off, not unknown.** The listing omits the block on a cluster that never enabled the add-on, so reading absence as unread would skip exactly the clusters this check is for.
 - **Do NOT flag:** an Autopilot cluster, where the cache is always on and cannot be turned off; a cluster that uses Cloud DNS for GKE (`networkConfig.dnsConfig.clusterDns: CLOUD_DNS`), whose Pods resolve at the metadata address and send no lookup to `kube-dns` once its nodes are re-created (a Standard cluster that moved to Cloud DNS keeps `kube-dns` for its Pods until then, and the listing does not show which DNS provider the nodes of each node pool use, so this check does not see that interval); a cluster the declared scope excludes (`--scope-exclude-clusters`), which the collector drops before it judges; a cluster whose listing carries no `addonsConfig` at all, which is unread and is named in the target's `limitations`; a project whose Kubernetes Engine API is off, which holds no cluster (the collector lists the check in that target's `checks_not_applicable`).
@@ -155,16 +155,36 @@ The cron prompt of a scheduled run names the flag to add to this command, the sa
 - **Impact:** "Health-check probes to the instances named are dropped on these ports, so a load balancer whose backends they are marks them unhealthy and stops sending them traffic, with no error at the workload layer."
 - **Remediation:** `kind: manual`. Add an allow of the probe ranges for the backends' ports at a higher priority than the DENY (a lower number), or narrow the user-owned DENY with a target tag or destination ranges that leave the backends out. **Never adopt or edit a GKE-managed rule** (`k8s-*`, `k8s2-*` or `gke-*`) through Config Connector or `gcloud`: GKE reconciles those rules back, and the change is lost or fights the controller. This audit never runs the change.
 
+#### 2.9 Default-deny VPC missing required GKE firewall rules (`firewall-default-deny-missing-gke-rules`)
+
+- **Command:** `gcloud compute firewall-rules list --project=$PROJECT --format=json` and `gcloud container clusters list --project=$PROJECT '--format=json(name,location,network,subnetwork,networkConfig,privateClusterConfig,ipAllocationPolicy,nodePools,autopilot,addonsConfig)'`, cross-referenced against `gcloud compute routers list --project=$PROJECT '--format=json(name,region,network,nats)'`, `gcloud compute forwarding-rules list --project=$PROJECT --format=json` and `gcloud compute backend-services list --project=$PROJECT '--format=json(name,network,securityPolicy)'`. All five reads are shared across the fleet pass so a Shared VPC cluster in a service project is evaluated against its host VPC's firewall rules, Cloud NAT gateways, and load balancers.
+- **Flag when:** a non-excluded GKE cluster on a VPC in scope has an enabled `INGRESS` or `EGRESS` deny rule covering its nodes that blocks one or more of three required GKE firewall rule families without a higher-priority allow (a strictly lower priority number: in GCP a deny wins a tie):
+  - **Control-plane-to-node ingress:** when the cluster specifies `privateClusterConfig.masterIpv4CidrBlock` and an enabled `INGRESS` deny rule covers `0.0.0.0/0` (or `masterIpv4CidrBlock`) on any of `tcp:443`, `tcp:8443`, `tcp:9443` (admission webhooks) or `tcp:10250` (kubelet and metrics-server) without a higher-priority allow covering `masterIpv4CidrBlock` on each of those ports.
+  - **Load-balancer health-check ingress:** when the cluster's VPC has at least one active load-balancer forwarding rule (excluding PSC service-attachment endpoints) or backend service and an enabled `INGRESS` deny rule covers `0.0.0.0/0` or the GCP health-check probe ranges `35.191.0.0/16` and `130.211.0.0/22` without a higher-priority TCP allow covering both probe ranges.
+  - **Google API VIP egress:** when a private-node cluster (`privateClusterConfig.enablePrivateNodes: true`) has no Cloud NAT gateway (a Cloud Router with at least one `nats` entry) in the cluster's region on that VPC network, and an enabled `EGRESS` deny rule covers `0.0.0.0/0` (or the VIP ranges) on `tcp:443` without a higher-priority `EGRESS` allow to Private Google Access (`199.36.153.8/30`) or Restricted Google Access (`199.36.153.4/30`) on `tcp:443`.
+- **Target matching and blind spots.** A rule covers a cluster's nodes when it has no target restriction, when its `targetTags` match a tag configured on the cluster's node pools or the cluster's `gke-<cluster>-...` node tag prefix, or when its `targetServiceAccounts` match a non-default service account configured on the cluster's node pools. An `INGRESS` rule aimed at a single `/32` or `/128` `destinationRanges` entry (such as GKE 1.35.1+'s `k8s-fw-<hash>-deny` rules for individual LoadBalancer VIPs) targets one VIP rather than the cluster's nodes and is ignored. As in §2.6 and §2.8, hierarchical and network firewall policies are not read, and the excerpt notes that blind spot.
+- **One finding per cluster.** The finding's object is `Cluster/<location>/<name>` on the cluster's `project/<project-id>` target, and the excerpt names the VPC network, each blocking deny rule with its priority, and each missing prerequisite rule family.
+- **Do NOT flag:**
+  - a VPC with no enabled `INGRESS` or `EGRESS` deny rule covering the cluster's nodes;
+  - a deny rule outranked by higher-priority allow rules (`priority < deny_priority`) that cover all required ports and CIDRs for the cluster's nodes;
+  - missing health-check probe allows (`35.191.0.0/16`, `130.211.0.0/22`) on a VPC network with no active load-balancer forwarding rule or backend service;
+  - a narrow `0.0.0.0/0` `INGRESS` deny that blocks only management or non-health-check ports (such as `tcp:22` or GKE's `gke-<cluster>-<hash>-exkubelet` on `tcp:10255`);
+  - missing Google API VIP egress (`199.36.153.8/30` or `199.36.153.4/30` on `tcp:443`) on a public-node cluster (`enablePrivateNodes` not `true`), on a cluster whose VPC has a Cloud NAT gateway in the cluster's region, or on a cluster that already allows either `199.36.153.8/30` or `199.36.153.4/30` on `tcp:443` above the `EGRESS` deny;
+  - a cluster excluded by the declared scope (`--scope-exclude-clusters`).
+- **Severity:** `major`. Missing prerequisite rules in a default-deny VPC break admission webhooks, `kubectl logs`/`exec`, `metrics-server`, load-balancer health probes, or private image pulls.
+- **Impact:** "Default-deny firewall rules on this cluster's VPC block required GKE control-plane, health-check, or Google API VIP traffic, so admission webhooks, metrics-server, load-balancer probes, or private image pulls fail."
+- **Remediation:** `kind: manual`. Add higher-priority VPC firewall allow rules (or Terraform / Config Connector `ComputeFirewall` declarations) above the blocking deny rule for the cluster's node tags or service account: allow ingress from `privateClusterConfig.masterIpv4CidrBlock` on `tcp:443,8443,9443,10250`, allow ingress from `35.191.0.0/16,130.211.0.0/22` on the load-balanced TCP ports, and allow egress to `199.36.153.8/30` (or `199.36.153.4/30`) on `tcp:443` (or provision a regional Cloud NAT gateway). This audit never mutates firewall rules directly.
+
 ### 2a. Check declared intent before reporting a posture
 
-One check judges a **posture** — a shape an owner may have chosen on purpose — rather than a fault: 2.4 `mtu-packet-fragmentation`. It compares two values the owner set, the MTU of each peered network, and reads nothing live. Two peered networks kept at different MTUs on purpose — a jumbo-frame storage or Interconnect network beside a 1460 network whose VMs cannot all restart to adopt a new MTU, where the traffic that crosses the peering is TCP and MSS negotiation absorbs the difference — is a choice an owner may declare. Every other check in §2 is a fault no declaration excuses: a range with under 15% free, a VM at its NAT port ceiling, a rejected PSC connection, a preview or duplicate-priority Cloud Armor rule on a production backend, a management port open to the internet on a live external address, a DENY that blocks the health-check probes of live backends, a Standard cluster without NodeLocal DNSCache. Each of those declared in a repository is a declared bug, and it stays a finding.
+One check judges a **posture** — a shape an owner may have chosen on purpose — rather than a fault: 2.4 `mtu-packet-fragmentation`. It compares two values the owner set, the MTU of each peered network, and reads nothing live. Two peered networks kept at different MTUs on purpose — a jumbo-frame storage or Interconnect network beside a 1460 network whose VMs cannot all restart to adopt a new MTU, where the traffic that crosses the peering is TCP and MSS negotiation absorbs the difference — is a choice an owner may declare. Every other check in §2 is a fault no declaration excuses: a range with under 15% free, a VM at its NAT port ceiling, a rejected PSC connection, a preview or duplicate-priority Cloud Armor rule on a production backend, a management port open to the internet on a live external address, a DENY that blocks the health-check probes of live backends, a Standard cluster without NodeLocal DNSCache, a cluster on a default-deny VPC missing required GKE firewall rules. Each of those declared in a repository is a declared bug, and it stays a finding.
 
 The step is the one the obtainability SOP's §4a describes, and the harness does its half the same way here:
 
 - **The harness searches first.** `start` reads every repository in `declared_intent_repos` (the GitOps repository plus each `context_repos` entry) for OKF notes whose frontmatter carries a `declares:` list, files what it finds at `declarations_path`, and lists each repository it read completely under `declared_intent_searched`. `finish` moves every 2.4 finding a filed declaration covers to `declared` (§4) itself. A candidate a note covers is still written to `findings`: `finish` is what moves it, and a candidate you leave out because you found the note yourself is declared by `finish` from the collector's manifest when a note covers it, without your evidence.
 - **What counts as a declaration.** An item `{check, namespace, object}`, optionally `cluster` and `expires`, with `check` the slug `mtu-packet-fragmentation`, `namespace` the empty string written out as `namespace: ""` (the finding sits on a project target with no namespace; an omitted key or a YAML null is skipped with a WARNING, not read as empty, and a namespace written on the item, or on the finding, is read as empty) and `object` as the finding names it: `NetworkPeering/<a>--<b>`, the two network names in the order the finding spells them (the collector sorts the pair), never a `Network/` or a `Project/` — the validator rejects a `declared` entry whose object is anything but a `NetworkPeering/`. `cluster`, when present, is the finding's `project/<project-id>`; omitted, the item is fleet-wide and covers every project whose pair matches. The match is case-blind on those fields, scoped `(check, cluster, namespace, object)` first and fleet-wide second. An item with any other slug, a missing field or an `object` that is not `Kind/name` is skipped with a WARNING (an item that belongs to another stream is noted, not warned about), and the rest of the note still counts. Body text is never read. `expires` is the last day the item stands (`YYYY-MM-DD`, UTC); what a lapsed item does is the obtainability SOP's §4a: the posture stays a finding, with a _Declared intent expired_ line naming the note and the date.
 - **Where the harness looks**, how it records the commit it read, what you do for a repository it could not read, and what a search you could not complete means are the obtainability SOP's §4a, word for word: a repository `start` read completely needs nothing from you; one it could not read is one you copy, grep and record yourself under `declared_intent_searched` as `owner/name@sha`, or leave as the coverage gap it is. Never write a `declared` entry for a declaration you did not read.
-- **A step you skipped is visible, not silent.** Whenever any project target's `checks_run` names 2.4, `finish` requires `declared_intent_searched` to cover every slug in `declared_intent_repos`. Anything less is no search: `finish` withholds every 2.4 finding, the other seven checks publish, the ledger names each withheld posture under _Declared intent not searched_, and the run is `partial`.
+- **A step you skipped is visible, not silent.** Whenever any project target's `checks_run` names 2.4, `finish` requires `declared_intent_searched` to cover every slug in `declared_intent_repos`. Anything less is no search: `finish` withholds every 2.4 finding, the other eight checks publish, the ledger names each withheld posture under _Declared intent not searched_, and the run is `partial`.
 
 ### 3. Generate remediation artifacts
 
@@ -193,7 +213,7 @@ Every finding must conform to the full findings schema:
         "checks_run": [
           {
             "check": "subnet-ip-exhaustion",
-            "command": "gcloud compute networks subnets list --project=proj-1 '--format=json(name,region,ipCidrRange,secondaryIpRanges,purpose,selfLink)' && gcloud container clusters list --project=proj-1 '--format=json(name,location,subnetwork,networkConfig,ipAllocationPolicy,nodePools,autopilot,addonsConfig)' && gcloud compute instances list --project=proj-1 '--format=json(name,selfLink,zone,status,networkInterfaces,tags,serviceAccounts)' && gcloud compute addresses list --project=proj-1 --filter=addressType=INTERNAL '--format=json(address,subnetwork)' && gcloud compute forwarding-rules list --project=proj-1 '--format=json(IPAddress,subnetwork)'"
+            "command": "gcloud compute networks subnets list --project=proj-1 '--format=json(name,region,ipCidrRange,secondaryIpRanges,purpose,selfLink)' && gcloud container clusters list --project=proj-1 '--format=json(name,location,network,subnetwork,networkConfig,privateClusterConfig,ipAllocationPolicy,nodePools,autopilot,addonsConfig)' && gcloud compute instances list --project=proj-1 '--format=json(name,selfLink,zone,status,networkInterfaces,tags,serviceAccounts)' && gcloud compute addresses list --project=proj-1 --filter=addressType=INTERNAL '--format=json(address,subnetwork)' && gcloud compute forwarding-rules list --project=proj-1 '--format=json(IPAddress,subnetwork)'"
           }
         ]
       },
@@ -204,7 +224,7 @@ Every finding must conform to the full findings schema:
         "checks_run": [
           {
             "check": "cloud-nat-exhaustion",
-            "command": "gcloud compute routers list --project=proj-1 '--format=json(name,region,nats)' && gcloud compute routers get-status nat-router --region=us-central1 --project=proj-1 --format=json"
+            "command": "gcloud compute routers list --project=proj-1 '--format=json(name,region,network,nats)' && gcloud compute routers get-status nat-router --region=us-central1 --project=proj-1 --format=json"
           },
           {
             "check": "psc-routing-deadlock",
@@ -216,7 +236,7 @@ Every finding must conform to the full findings schema:
           },
           {
             "check": "cloud-armor-false-positive",
-            "command": "gcloud compute security-policies list --project=proj-1 '--format=json(name,rules)' && gcloud compute backend-services list --project=proj-1 '--format=json(name,securityPolicy)'"
+            "command": "gcloud compute security-policies list --project=proj-1 '--format=json(name,rules)' && gcloud compute backend-services list --project=proj-1 '--format=json(name,network,securityPolicy)'"
           },
           {
             "check": "firewall-world-open-ingress",
@@ -224,11 +244,15 @@ Every finding must conform to the full findings schema:
           },
           {
             "check": "missing-nodelocal-dnscache",
-            "command": "gcloud container clusters list --project=proj-1 '--format=json(name,location,subnetwork,networkConfig,ipAllocationPolicy,nodePools,autopilot,addonsConfig)'"
+            "command": "gcloud container clusters list --project=proj-1 '--format=json(name,location,network,subnetwork,networkConfig,privateClusterConfig,ipAllocationPolicy,nodePools,autopilot,addonsConfig)'"
           },
           {
             "check": "firewall-health-check-shadowed",
             "command": "gcloud compute firewall-rules list --project=proj-1 --format=json && gcloud compute instances list --project=proj-1 '--format=json(name,selfLink,zone,status,networkInterfaces,tags,serviceAccounts)'"
+          },
+          {
+            "check": "firewall-default-deny-missing-gke-rules",
+            "command": "gcloud compute firewall-rules list --project=proj-1 --format=json && gcloud container clusters list --project=proj-1 '--format=json(name,location,network,subnetwork,networkConfig,privateClusterConfig,ipAllocationPolicy,nodePools,autopilot,addonsConfig)' && gcloud compute routers list --project=proj-1 '--format=json(name,region,network,nats)' && gcloud compute forwarding-rules list --project=proj-1 --format=json && gcloud compute backend-services list --project=proj-1 '--format=json(name,network,securityPolicy)'"
           }
         ]
       }
@@ -245,7 +269,7 @@ Every finding must conform to the full findings schema:
       "object": "SecondaryRange/gke-pods",
       "impact": "GKE cannot add nodes that take their Pod block from gke-pods once it is fully allocated, so autoscaling and surge upgrades on those node pools fail.",
       "evidence": {
-        "command": "gcloud container clusters list --project=proj-1 '--format=json(name,location,subnetwork,networkConfig,ipAllocationPolicy,nodePools,autopilot,addonsConfig)'",
+        "command": "gcloud container clusters list --project=proj-1 '--format=json(name,location,network,subnetwork,networkConfig,privateClusterConfig,ipAllocationPolicy,nodePools,autopilot,addonsConfig)'",
         "excerpt": "Pod range gke-pods (10.4.0.0/18): GKE reports 93.8% allocated (cluster prod-1, node pool default-pool); about 4 more /24 node blocks fit"
       },
       "recommendation": {
