@@ -68,8 +68,15 @@ func (d *A2ADoor) recoverTask(ctx context.Context, taskID, caller string) bool {
 		d.log.Warn("the A2A door could not read a task it doesn't hold", "taskId", taskID, "err", err)
 		return false
 	}
+	// A task the gateway canceled ends canceled, whatever its executor
+	// reported after, and its result stays muted, as the relay reported it
+	// (relayTerminal); its cancel is on the bus, so a retried tasks/cancel
+	// is answered with the task.
+	canceled := st.Canceled || st.Detached
 	var state lib.TaskState
 	switch {
+	case st.Final && canceled:
+		state = lib.StateCanceled
 	case st.Final:
 		state = st.ExecutorState
 	case st.Active && st.TaskID == taskID:
@@ -105,6 +112,14 @@ func (d *A2ADoor) recoverTask(ctx context.Context, taskID, caller string) bool {
 	task.caller, task.contextID, task.key = caller, contextID, key
 	task.recovered = true
 	task.updated = time.Now()
+	if canceled {
+		task.cancelPublished = true
+	}
+	if task.lineID == "" && st.StatusMsgID != "" {
+		// The rolling line the relay edits, so its edits move the task on
+		// and its deliverable posts as a post, not as the line.
+		task.lineID = st.StatusMsgID
+	}
 	if !task.terminal {
 		// What the relay told this door since the handover, a stub with its
 		// terminal, stays; otherwise the fold's word is taken.
@@ -115,7 +130,7 @@ func (d *A2ADoor) recoverTask(ctx context.Context, taskID, caller string) bool {
 			task.reason = truncateRunes(st.Reason, injectMaxEntryBytes)
 		}
 	}
-	if st.Final && state == lib.StateCompleted && !task.delivered && st.Result != "" {
+	if st.Final && !canceled && state == lib.StateCompleted && !task.delivered && st.Result != "" {
 		result := st.Result
 		if len(result) > a2aMaxResultBytes {
 			task.resultCutFrom = len(result)
@@ -128,7 +143,12 @@ func (d *A2ADoor) recoverTask(ctx context.Context, taskID, caller string) bool {
 	if conv.caller == "" {
 		conv.caller, conv.contextID = caller, contextID
 	}
-	if !task.terminal && conv.active == nil {
+	// Not added to conv.tasks: that log is what a waiting send reads its own
+	// turn's task from, by position, and a read must not hand it this one.
+	// The link the relay's posts and edits follow. An active pointer left by
+	// an eviction (no longer the held task) or by a task that ended is no
+	// link to keep, as activeTaskOf and liveLocked read it.
+	if !task.terminal && (conv.active == nil || conv.active.terminal || d.tasks[conv.active.id] != conv.active) {
 		conv.active = task
 	}
 	d.enforceBudgetLocked(task)

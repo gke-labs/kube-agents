@@ -2426,11 +2426,15 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 			read = active.TaskID
 		}
 	}
+	if ref, ok := rec.TaskRefFor(taskID); ok {
+		state.Canceled = ref.Canceled
+	}
 	switch {
 	case active != nil && active.TaskID == read:
 		state.Active = true
 		state.SubmittedAt = active.SubmittedAt
 		state.Detached = active.Detached
+		state.StatusMsgID = active.StatusMsgID
 		if !active.SubmittedAt.IsZero() {
 			state.Age = time.Since(active.SubmittedAt)
 		}

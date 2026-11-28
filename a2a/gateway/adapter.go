@@ -729,6 +729,13 @@ type ConversationState struct {
 	SubmittedAt time.Time
 	Age         time.Duration
 	Detached    bool
+	// Canceled is the record's word that the gateway canceled TaskID
+	// (TaskRef.Canceled), active or not: the relay mutes such a task's end
+	// and reports it canceled, whatever its stream says. StatusMsgID is the
+	// active task's rolling line, the message id the relay edits; "" when
+	// TaskID isn't the active task.
+	Canceled    bool
+	StatusMsgID string
 	// ExecutorState is the state the task's stream shows -- "" when the
 	// stream has no events for it at all (no executor has touched it),
 	// otherwise the latest status event's state, which for a stream that

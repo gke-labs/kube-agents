@@ -1496,7 +1496,7 @@ func (d *A2ADoor) TaskTerminal(conversation, taskID string, state lib.TaskState,
 		// somewhere to land. The conversation knows no caller after a
 		// restart, so no caller reads it as it stands: recoverTask adopts it
 		// for its owner, checked against the record, on the first read.
-		task = &a2aTask{id: taskID, key: conversation, contextID: conv.contextID, caller: conv.caller, created: time.Now()}
+		task = &a2aTask{id: taskID, key: conversation, contextID: conv.contextID, caller: conv.caller, created: time.Now(), recovered: true}
 		d.tasks[taskID] = task
 		d.taskOrder = append(d.taskOrder, taskID)
 	}
@@ -1520,7 +1520,7 @@ func (d *A2ADoor) TaskCardStop(conversation, taskID, text string, cardStop lib.P
 	task, ok := d.tasks[taskID]
 	if !ok {
 		conv := d.conversationLocked(conversation)
-		task = &a2aTask{id: taskID, key: conversation, contextID: conv.contextID, caller: conv.caller, created: time.Now()}
+		task = &a2aTask{id: taskID, key: conversation, contextID: conv.contextID, caller: conv.caller, created: time.Now(), recovered: true}
 		d.tasks[taskID] = task
 		d.taskOrder = append(d.taskOrder, taskID)
 	}
@@ -1556,7 +1556,7 @@ func (d *A2ADoor) TaskDelivered(conversation, taskID, result string) {
 	task, ok := d.tasks[taskID]
 	if !ok {
 		conv := d.conversationLocked(conversation)
-		task = &a2aTask{id: taskID, key: conversation, contextID: conv.contextID, caller: conv.caller, created: time.Now()}
+		task = &a2aTask{id: taskID, key: conversation, contextID: conv.contextID, caller: conv.caller, created: time.Now(), recovered: true}
 		d.tasks[taskID] = task
 		d.taskOrder = append(d.taskOrder, taskID)
 	}

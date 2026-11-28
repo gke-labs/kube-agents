@@ -223,3 +223,120 @@ func TestATokenSignedCallerRecoversItsOwnTaskAndNoOneElses(t *testing.T) {
 		}
 	}
 }
+
+// A task cancelled before the handover keeps its cancel on the next
+// gateway: a retried tasks/cancel is answered with the task, as on the
+// gateway that published the cancel, and an end the executor reported after
+// the cancel reads canceled with no result, as the relay muted it.
+func TestACancelledTaskKeepsItsCancelAcrossAHandover(t *testing.T) {
+	t.Parallel()
+	before := startA2ADoorRig(t)
+	task := taskOf(t, before.rpc(t, a2aTestCaller, a2aMethodSend, sendParams("cancel me", "m-cancel", "", false)))
+	origin := before.awaitTask(t, "platform")
+	if err := before.execFor(t, origin, "platform").PublishStatus(context.Background(), lib.StateWorking, false); err != nil {
+		t.Fatal(err)
+	}
+	before.getUntil(t, a2aTestCaller, task.ID, "working", func(o a2aTaskObject) bool { return o.Status.State == lib.StateWorking })
+	if resp := before.rpc(t, a2aTestCaller, a2aMethodCancel, map[string]any{"id": task.ID}); resp.Error != nil {
+		t.Fatalf("cancel: %+v", resp.Error)
+	}
+	// The executor ends completed after the cancel; the relay mutes it.
+	before.complete(t, origin, "a result the cancel muted")
+	before.getUntil(t, a2aTestCaller, task.ID, "canceled", func(o a2aTaskObject) bool { return o.Status.State == lib.StateCanceled })
+
+	after := handOver(t, before)
+	got := taskOf(t, after.rpc(t, a2aTestCaller, a2aMethodGet, map[string]any{"id": task.ID}))
+	if got.Status.State != lib.StateCanceled || len(got.Artifacts) != 0 {
+		t.Errorf("recovered as %q with artifacts %+v, want canceled and none", got.Status.State, got.Artifacts)
+	}
+	if resp := after.rpc(t, a2aTestCaller, a2aMethodCancel, map[string]any{"id": task.ID}); resp.Error != nil {
+		t.Errorf("a retried cancel after the handover: %d %s, want the task back", resp.Error.Code, resp.Error.Message)
+	}
+}
+
+// A task still running at the handover, recovered before its first status,
+// moves to working when the new gateway's relay edits its line, and its
+// deliverable is its artifact, not its status line.
+func TestARecoveredRunningTaskFollowsItsLineOnTheNextGateway(t *testing.T) {
+	t.Parallel()
+	before := startA2ADoorRig(t)
+	task := taskOf(t, before.rpc(t, a2aTestCaller, a2aMethodSend, sendParams("slow start", "m-line", "", false)))
+	origin := before.awaitTask(t, "platform")
+
+	after := handOver(t, before)
+	if got := taskOf(t, after.rpc(t, a2aTestCaller, a2aMethodGet, map[string]any{"id": task.ID})); got.Status.State != lib.StateSubmitted {
+		t.Fatalf("state = %q, want submitted before any status", got.Status.State)
+	}
+	if err := after.execFor(t, origin, "platform").PublishStatus(context.Background(), lib.StateWorking, false); err != nil {
+		t.Fatal(err)
+	}
+	after.getUntil(t, a2aTestCaller, task.ID, "working on the next gateway", func(o a2aTaskObject) bool { return o.Status.State == lib.StateWorking })
+	after.complete(t, origin, "the deliverable")
+	got := after.getUntil(t, a2aTestCaller, task.ID, "completed", func(o a2aTaskObject) bool { return o.Status.State == lib.StateCompleted })
+	if got.Status.Message != nil && joinTextParts(got.Status.Message.Parts) == "the deliverable" {
+		t.Errorf("the deliverable landed on the status line")
+	}
+	if len(got.Artifacts) != 1 || joinTextParts(got.Artifacts[0].Parts) != "the deliverable" {
+		t.Errorf("artifacts = %+v, want the deliverable", got.Artifacts)
+	}
+}
+
+// A running task evicted from the door and read back is linked as its
+// conversation's active task, not left behind the evicted copy, so the
+// relay's edits reach the task the caller polls.
+func TestAnEvictedRunningTaskReadBackFollowsItsLine(t *testing.T) {
+	t.Parallel()
+	r := startA2ADoorRig(t)
+	task := taskOf(t, r.rpc(t, a2aTestCaller, a2aMethodSend, sendParams("evicted while running", "m-evict-run", "", false)))
+	origin := r.awaitTask(t, "platform")
+	r.door.mu.Lock()
+	for len(r.door.taskOrder) > 0 {
+		r.door.evictOldestTaskLocked(nil)
+	}
+	r.door.mu.Unlock()
+	if got := taskOf(t, r.rpc(t, a2aTestCaller, a2aMethodGet, map[string]any{"id": task.ID})); got.Metadata["recovered"] != true {
+		t.Fatalf("not recovered: %+v", got)
+	}
+	if err := r.execFor(t, origin, "platform").PublishStatus(context.Background(), lib.StateWorking, false); err != nil {
+		t.Fatal(err)
+	}
+	r.getUntil(t, a2aTestCaller, task.ID, "working after the read-back", func(o a2aTaskObject) bool { return o.Status.State == lib.StateWorking })
+}
+
+// A task that ends on the next gateway, on a conversation whose caller that
+// gateway already knows (it read an earlier task), says it was recovered:
+// the door never saw it start.
+func TestATaskEndingUnseenOnAKnownConversationSaysRecovered(t *testing.T) {
+	t.Parallel()
+	before := startA2ADoorRig(t)
+	first := taskOf(t, before.rpc(t, a2aTestCaller, a2aMethodSend, sendParams("first", "m-known-1", "ctx-known", false)))
+	before.complete(t, before.awaitTask(t, "platform"), "first answer")
+	before.getUntil(t, a2aTestCaller, first.ID, "first done", func(o a2aTaskObject) bool { return o.Status.State == lib.StateCompleted })
+	second := taskOf(t, before.rpc(t, a2aTestCaller, a2aMethodSend, sendParams("second", "m-known-2", "ctx-known", false)))
+	var origin *lib.Envelope
+	waitFor(t, "the second submission", func() bool {
+		for _, env := range inSubjectEnvelopes(t, before.url, "platform") {
+			if env.Kind == lib.KindMessage && env.TaskID == second.ID {
+				origin = env
+				return true
+			}
+		}
+		return false
+	})
+
+	after := handOver(t, before)
+	taskOf(t, after.rpc(t, a2aTestCaller, a2aMethodGet, map[string]any{"id": first.ID})) // the door learns the caller
+	after.complete(t, origin, "second answer")
+	// The relay's end lands before any read of the second task, so the door
+	// holds it as the stub the relay made, not as a task a read recovered.
+	waitFor(t, "the relay's terminal stub", func() bool {
+		after.door.mu.Lock()
+		defer after.door.mu.Unlock()
+		st := after.door.tasks[second.ID]
+		return st != nil && st.terminal
+	})
+	got := taskOf(t, after.rpc(t, a2aTestCaller, a2aMethodGet, map[string]any{"id": second.ID}))
+	if got.Metadata["recovered"] != true {
+		t.Errorf("metadata = %v, want recovered: true", got.Metadata)
+	}
+}
