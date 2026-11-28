@@ -80,6 +80,7 @@ GITHUB_API = "https://api.github.com"
 
 NAMESPACE_API_VERSION = "v1"
 NAMESPACE_KIND = "Namespace"
+NAMESPACE_DELETE_TIMEOUT = "180s"
 KUBECONFIG_DIR_PREFIX = "runbook-eval-kc-"
 KUBECONFIG_FILE = "kubeconfig"
 
@@ -548,42 +549,63 @@ class Stack:
             },
         })
 
-    def check_namespace_preflight(self) -> None:
-        code, out, err = self.kubectl("get", "namespace", WORKLOAD_NAMESPACE, "-o", "json")
+    def get_namespace(self) -> dict | None:
+        code, out, err = self.kubectl("get", "namespace", WORKLOAD_NAMESPACE, "-o", "json", "--ignore-not-found")
         if code != 0:
-            if "NotFound" in err or "not found" in err.lower():
-                return
             raise RuntimeError(f"cannot inspect namespace {WORKLOAD_NAMESPACE}: {err.strip()}")
-        ns = json.loads(out)
+        if not out.strip():
+            return None
+        return json.loads(out)
+
+    def check_namespace_preflight(self) -> bool:
+        ns = self.get_namespace()
+        if ns is None:
+            return False
         labels = (ns.get("metadata") or {}).get("labels") or {}
         if labels.get(MANAGED_BY_KEY) != MANAGED_BY:
             raise RuntimeError(
                 f"namespace {WORKLOAD_NAMESPACE} exists on {self.settings.cluster} without {MANAGED_BY_KEY}={MANAGED_BY}"
             )
+        return True
 
-    def apply_workload(self) -> None:
+    def apply_workload(self, namespace_exists: bool) -> None:
+        if namespace_exists:
+            # Wait for any leftover or still-Terminating stack-owned namespace
+            # from a prior repetition to finish deleting before re-creating it.
+            code, _, err = self.kubectl(
+                "delete",
+                "namespace",
+                WORKLOAD_NAMESPACE,
+                "--ignore-not-found=true",
+                "--wait=true",
+                f"--timeout={NAMESPACE_DELETE_TIMEOUT}",
+            )
+            if code != 0:
+                raise RuntimeError(f"cannot clear existing namespace {WORKLOAD_NAMESPACE}: {err.strip()}")
         code, _, err = self.kubectl("apply", "-f", "-", stdin=self.namespace_manifest())
         if code != 0:
             raise RuntimeError(f"cannot apply namespace {WORKLOAD_NAMESPACE}: {err.strip()}")
-        # Remove any leftover PodDisruptionBudget in this stack-owned namespace.
-        self.kubectl("delete", "poddisruptionbudget", "--all", "-n", WORKLOAD_NAMESPACE, "--ignore-not-found=true")
         code, _, err = self.kubectl("apply", "-f", "-", stdin=deployment_yaml())
         if code != 0:
             raise RuntimeError(f"cannot apply deployment {WORKLOAD_DEPLOYMENT}: {err.strip()}")
         log(f"applied {WORKLOAD_NAMESPACE}/{WORKLOAD_DEPLOYMENT} on {self.settings.cluster}")
 
     def delete_workload(self) -> None:
-        code, out, err = self.kubectl("get", "namespace", WORKLOAD_NAMESPACE, "-o", "json")
-        if code != 0:
-            if "NotFound" in err or "not found" in err.lower():
-                return
-            raise RuntimeError(f"cannot inspect namespace {WORKLOAD_NAMESPACE}: {err.strip()}")
-        ns = json.loads(out)
+        ns = self.get_namespace()
+        if ns is None:
+            return
         labels = (ns.get("metadata") or {}).get("labels") or {}
         if labels.get(MANAGED_BY_KEY) != MANAGED_BY:
             log(f"namespace {WORKLOAD_NAMESPACE} is not this stack's; it stays")
             return
-        code, _, err = self.kubectl("delete", "namespace", WORKLOAD_NAMESPACE, "--wait=false", "--ignore-not-found=true")
+        code, _, err = self.kubectl(
+            "delete",
+            "namespace",
+            WORKLOAD_NAMESPACE,
+            "--wait=true",
+            f"--timeout={NAMESPACE_DELETE_TIMEOUT}",
+            "--ignore-not-found=true",
+        )
         if code != 0:
             raise RuntimeError(f"cannot delete namespace {WORKLOAD_NAMESPACE}: {err.strip()}")
         log(f"deleted namespace {WORKLOAD_NAMESPACE} on {self.settings.cluster}")
@@ -591,12 +613,12 @@ class Stack:
     def plant(self) -> None:
         self.require_inputs()
         shas = self.check_gitops_preflight()
-        self.check_namespace_preflight()
+        namespace_exists = self.check_namespace_preflight()
         wrote = False
         try:
-            self.commit_gitops(shas)
             wrote = True
-            self.apply_workload()
+            self.commit_gitops(shas)
+            self.apply_workload(namespace_exists)
         except Exception:
             if wrote:
                 try:

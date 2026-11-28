@@ -360,12 +360,12 @@ the prompt is _what to decide and how to say it_.
 The agent can only connect domains its tools can read. Every tool added widens the set of answerable
 questions, with no pipeline change.
 
-| Surface                                                                            | Reaches                                                                          | Status    |
-| ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | --------- |
-| `kubectl` / `gcloud` via `platform_control` + hosted GKE MCP                       | k8s events, pod state, logs, RBAC, networking, storage                           | **Wired** |
-| Prometheus / PromQL MCP                                                            | Metric values, saturation, scale-up pressure                                     | Future    |
-| Quota inspection                                                                   | Compute, IP space, `SSD_TOTAL_GB` and friends                                    | Future    |
-| Runbook / knowledge retrieval (`runbook_lookup.py`, `decision_memory.py runbook`)  | Curated OKF v0.2 team runbooks in `knowledge/` across registered repositories    | **Wired** |
+| Surface                                                                           | Reaches                                                                       | Status    |
+| --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | --------- |
+| `kubectl` / `gcloud` via `platform_control` + hosted GKE MCP                      | k8s events, pod state, logs, RBAC, networking, storage                        | **Wired** |
+| Prometheus / PromQL MCP                                                           | Metric values, saturation, scale-up pressure                                  | Future    |
+| Quota inspection                                                                  | Compute, IP space, `SSD_TOTAL_GB` and friends                                 | Future    |
+| Runbook / knowledge retrieval (`runbook_lookup.py`, `decision_memory.py runbook`) | Curated OKF v0.2 team runbooks in `knowledge/` across registered repositories | **Wired** |
 
 Two MCP servers are configured in `agents/platform/config.yaml`: `platform_control` (local) and the
 hosted `gke` endpoint. Platform and Cluster Agents also run `agents/platform/scripts/runbook_lookup.py`

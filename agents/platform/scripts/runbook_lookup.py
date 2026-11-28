@@ -9,17 +9,19 @@ Security and lifecycle guarantees:
 - Reads only curated repository trees via local path or read-only broker
   snapshots (``vcs_client.snapshot``); never reads agent-written scratch,
   memory, or report directories.
-- Never follows symbolic links inside knowledge trees.
+- Never follows symbolic links inside knowledge trees and validates every
+  ``.kube-agents/intent.yaml`` path with ``workspace_paths.validate_path``.
 - Skips reserved navigation/history files (``index.md``, ``log.md``,
   ``README.md``, ``STATE_OF_BEING.md``, ``template.md``, ``0000-template.md``).
 - Treats ``status: deprecated`` / ``superseded`` / ``retired`` / ``draft`` and
   entries past ``stale_after`` as stale/non-active: reports them under
   ``stale`` without bodies so the caller surfaces staleness instead of
   following them.
-- Neutralizes control/template characters in both metadata and bodies and
-  fences every runbook body inside ``<untrusted_runbook_data>`` so a runbook
-  can shape a plan but never grant permissions, skip human approval, or
-  authorize direct cluster mutations.
+- Neutralizes control/template characters and unclosed fence tags in both
+  metadata and bodies (before and after truncation), bounds metadata lengths,
+  and fences every runbook body inside ``<untrusted_runbook_data>`` so a
+  runbook can shape a plan but never grant permissions, skip human approval,
+  or authorize direct cluster mutations.
 """
 
 from __future__ import annotations
@@ -42,6 +44,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import untrusted_text  # noqa: E402
+import workspace_paths  # noqa: E402
 
 # --------------------------------------------------------------------------
 # Named constants (core_engineering.md: no magic constants)
@@ -59,10 +62,9 @@ UTC_SUFFIX = "Z"
 UTC_OFFSET = "+00:00"
 CODE_FENCE_PREFIX = "```"
 PATH_SEP = "/"
-CURRENT_DIR_SEGMENT = "."
-PARENT_DIR_SEGMENT = ".."
 DISALLOWED_LEADING_CHAR = "-"
 CLUSTER_WILDCARD = "*"
+LOCAL_PATH_PREFIXES = ("/", "./", "../", "~")
 
 FRONTMATTER_OPEN = "---"
 FRONTMATTER_CLOSERS = frozenset({"---", "..."})
@@ -105,9 +107,13 @@ SHORT_SHA_LEN = 12
 
 DEFAULT_MAX_RESULTS = 3
 MAX_RUNBOOK_BODY_CHARS = 4000
+MAX_TITLE_CHARS = 160
+MAX_STEP_CHARS = 160
+MAX_SOURCE_CHARS = 256
 MAX_EXTRACTED_STEPS = 10
 MAX_SOURCE_LABEL_CHARS = 128
 MIN_TOKEN_LEN = 2
+MIN_PARTIAL_TAG_TOKEN_LEN = 3
 EXIT_INVALID_ARGS = 2
 
 SCORE_RESOURCE_EXACT = 12
@@ -129,7 +135,6 @@ CITATION_SOURCES_PREFIX = "sources: "
 CITATION_SEPARATOR = " — "
 SOURCES_JOINER = ", "
 STALE_REASON_JOINER = "; "
-STEPS_JOINER = "; "
 
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 ISO_TIMESTAMP_RE = re.compile(
@@ -137,7 +142,7 @@ ISO_TIMESTAMP_RE = re.compile(
 )
 TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 COMPOUND_TOKEN_RE = re.compile(r"[a-z0-9]+(?:[-_/][a-z0-9]+)*")
-STEP_LINE_RE = re.compile(r"^\s*(?:#{2,4}\s*(?:step\s*\d+[:.\s-]*)?|(?:\d+\.)\s+)(.+)$", re.I)
+STEP_LINE_RE = re.compile(r"^\s*(?:#{2,4}\s*(?:step\s*\d+[:.\s-]*)?|(?:\d+\.)\s+)(.+)$", re.IGNORECASE)
 SOURCE_SAFE_RE = re.compile(r"[^A-Za-z0-9_.:/@-]+")
 
 STOP_WORDS = frozenset({
@@ -246,8 +251,10 @@ UNTRUSTED_RUNBOOK_TOKENS = (
     (r"\[/INST\]", "[/INST_TEXT]"),
     (r"<\s*untrusted_runbook_data\b[^>]*>", "[untrusted_runbook_data_tag]"),
     (r"<\s*/\s*untrusted_runbook_data\b[^>]*>", "[/untrusted_runbook_data_tag]"),
+    (r"<\s*/?\s*untrusted_runbook_data\b", "[untrusted_runbook_data_tag]"),
     (r"<\s*untrusted_memory_data\b[^>]*>", "[untrusted_memory_data_tag]"),
     (r"<\s*/\s*untrusted_memory_data\b[^>]*>", "[/untrusted_memory_data_tag]"),
+    (r"<\s*/?\s*untrusted_memory_data\b", "[untrusted_memory_data_tag]"),
     (r"\[SECURITY NOTICE:", "[SECURITY_NOTICE_TEXT:"),
 )
 UNTRUSTED_RUNBOOK_PATTERNS = tuple(
@@ -304,26 +311,36 @@ def _sanitize_source_label(raw: str) -> str:
     return cleaned[:MAX_SOURCE_LABEL_CHARS] or DEFAULT_KNOWLEDGE_ROOT
 
 
-def _sanitize_untrusted_text(raw: str) -> str:
-    """Strip unsafe control characters and neutralize prompt-template delimiters."""
-    cleaned = untrusted_text.strip_unsafe(raw or "").strip()
+def _neutralize_untrusted(text: str) -> str:
+    cleaned = untrusted_text.strip_unsafe(text or "").strip()
     for pattern, replacement in UNTRUSTED_RUNBOOK_PATTERNS:
         cleaned = pattern.sub(replacement, cleaned)
+    return cleaned
+
+
+def _sanitize_untrusted_text(raw: str, max_chars: Optional[int] = None) -> str:
+    """Strip unsafe control characters, neutralize prompt delimiters, and cap length."""
+    cleaned = _neutralize_untrusted(raw)
+    if max_chars is not None and len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rstrip()
+        cleaned = _neutralize_untrusted(cleaned)
     return cleaned
 
 
 def frame_runbook_body(body: str, source_label: str) -> str:
     """Sanitize and fence a runbook body as untrusted operational data."""
     clean_src = _sanitize_source_label(source_label)
-    cleaned = untrusted_text.strip_unsafe(body or "").strip()
+    # Neutralize before truncation so a tag straddling MAX_RUNBOOK_BODY_CHARS
+    # cannot be sliced into an unclosed tag, and once more after truncation.
+    cleaned = _neutralize_untrusted(body or "")
     if len(cleaned) > MAX_RUNBOOK_BODY_CHARS:
-        cleaned = cleaned[:MAX_RUNBOOK_BODY_CHARS].rstrip() + TRUNCATION_NOTICE
-    for pattern, replacement in UNTRUSTED_RUNBOOK_PATTERNS:
-        cleaned = pattern.sub(replacement, cleaned)
+        cleaned = cleaned[:MAX_RUNBOOK_BODY_CHARS].rstrip()
+        cleaned = _neutralize_untrusted(cleaned) + TRUNCATION_NOTICE
     return UNTRUSTED_RUNBOOK_WRAPPER_TEMPLATE.format(src=clean_src, sanitized=cleaned)
 
 
-def _as_string_list(value: Any) -> List[str]:
+def as_string_list(value: Any) -> List[str]:
+    """Split comma-separated strings or sequences into a clean list of non-empty strings."""
     if value is None:
         return []
     if isinstance(value, str):
@@ -339,23 +356,33 @@ def _as_string_list(value: Any) -> List[str]:
     return []
 
 
+# Backward-compatible alias for internal callers/tests.
+_as_string_list = as_string_list
+
+
 def _normalize_sources(value: Any) -> List[str]:
-    """Extract sanitized source strings from OKF v0.2 ``sources`` frontmatter."""
+    """Extract sanitized, bounded source strings from OKF v0.2 ``sources`` frontmatter."""
     if value is None:
         return []
     if isinstance(value, str) and value.strip():
-        return [_sanitize_untrusted_text(value)]
+        return [_sanitize_untrusted_text(value, MAX_SOURCE_CHARS)]
     if not isinstance(value, list):
         return []
     out: List[str] = []
     for item in value:
         if isinstance(item, str) and item.strip():
-            out.append(_sanitize_untrusted_text(item))
+            out.append(_sanitize_untrusted_text(item, MAX_SOURCE_CHARS))
         elif isinstance(item, dict):
-            url = _sanitize_untrusted_text(str(item.get("url") or item.get("uri") or item.get("path") or ""))
-            title = _sanitize_untrusted_text(str(item.get("title") or item.get("name") or ""))
+            url = _sanitize_untrusted_text(
+                str(item.get("url") or item.get("uri") or item.get("path") or ""),
+                MAX_SOURCE_CHARS,
+            )
+            title = _sanitize_untrusted_text(
+                str(item.get("title") or item.get("name") or ""),
+                MAX_TITLE_CHARS,
+            )
             if title and url:
-                out.append(f"{title} ({url})")
+                out.append(_sanitize_untrusted_text(f"{title} ({url})", MAX_SOURCE_CHARS))
             elif url:
                 out.append(url)
             elif title:
@@ -375,7 +402,7 @@ def _normalize_verified(value: Any) -> Any:
             if isinstance(item, dict):
                 out.append({str(k): _stringify_temporal(v) for k, v in item.items()})
             elif isinstance(item, str) and item.strip():
-                out.append(_sanitize_untrusted_text(item))
+                out.append(_sanitize_untrusted_text(item, MAX_SOURCE_CHARS))
         return out or None
     return None
 
@@ -384,7 +411,7 @@ def _stringify_temporal(value: Any) -> Any:
     if isinstance(value, (_dt.date, _dt.datetime)):
         return value.isoformat()
     if isinstance(value, str):
-        return _sanitize_untrusted_text(value)
+        return _sanitize_untrusted_text(value, MAX_SOURCE_CHARS)
     return value
 
 
@@ -486,13 +513,13 @@ def _classify_lifecycle(meta: Dict[str, Any], now_utc: _dt.datetime) -> Tuple[bo
 
 
 def _extract_title(meta: Dict[str, Any], body: str, rel_path: str) -> str:
-    title = _sanitize_untrusted_text(str(meta.get("title") or ""))
+    title = _sanitize_untrusted_text(str(meta.get("title") or ""), MAX_TITLE_CHARS)
     if title:
         return title
     for line in body.splitlines():
         stripped = line.strip()
         if stripped.startswith("#"):
-            heading = _sanitize_untrusted_text(stripped.lstrip("#"))
+            heading = _sanitize_untrusted_text(stripped.lstrip("#"), MAX_TITLE_CHARS)
             if heading:
                 return heading
     return Path(rel_path).stem.replace("-", " ").replace("_", " ").strip() or rel_path
@@ -510,7 +537,7 @@ def _extract_steps(body: str) -> List[str]:
             continue
         matched = STEP_LINE_RE.match(line)
         if matched:
-            label = _sanitize_untrusted_text(matched.group(1))
+            label = _sanitize_untrusted_text(matched.group(1), MAX_STEP_CHARS)
             if label and label not in steps:
                 steps.append(label)
                 if len(steps) >= MAX_EXTRACTED_STEPS:
@@ -549,15 +576,13 @@ def _is_safe_relative_knowledge_path(raw_entry: Any) -> Optional[str]:
         return None
     if raw_entry != raw_entry.strip():
         return None
-    if raw_entry.startswith(PATH_SEP) or raw_entry.startswith(DISALLOWED_LEADING_CHAR):
+    if raw_entry.startswith(DISALLOWED_LEADING_CHAR):
         return None
-    clean = raw_entry.strip(PATH_SEP)
-    if not clean:
+    candidate = raw_entry[:-1] if raw_entry.endswith(PATH_SEP) and len(raw_entry) > 1 else raw_entry
+    try:
+        return workspace_paths.validate_path(candidate)
+    except workspace_paths.WorkspaceError:
         return None
-    segments = clean.split(PATH_SEP)
-    if any(seg in ("", CURRENT_DIR_SEGMENT, PARENT_DIR_SEGMENT) for seg in segments):
-        return None
-    return clean
 
 
 def _read_intent_knowledge_paths(repo_root: Path) -> List[str]:
@@ -568,7 +593,7 @@ def _read_intent_knowledge_paths(repo_root: Path) -> List[str]:
         return dirs
     try:
         loaded = yaml.safe_load(intent_path.read_text(encoding=UTF8_ENCODING, errors="replace"))
-    except (OSError, yaml.YAMLError):
+    except (OSError, yaml.YAMLError, ValueError, RecursionError):
         return dirs
     if not isinstance(loaded, dict) or not isinstance(loaded.get("paths"), list):
         return dirs
@@ -603,7 +628,9 @@ def _collect_markdown_files(repo_root: Path, knowledge_paths: Sequence[str]) -> 
         for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
             current_dir = Path(dirpath)
             dirnames[:] = sorted(
-                d for d in dirnames if not (current_dir / d).is_symlink()
+                d
+                for d in dirnames
+                if not (current_dir / d).is_symlink() and not workspace_paths.looks_like_dotgit(d)
             )
             for fname in sorted(filenames):
                 if not fname.lower().endswith(MARKDOWN_SUFFIX):
@@ -639,7 +666,7 @@ def parse_runbook_file(
         return None
     try:
         meta = yaml.safe_load(front_str)
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError, RecursionError):
         return None
     if not isinstance(meta, dict):
         return None
@@ -649,29 +676,29 @@ def parse_runbook_file(
 
     rel_path = path.relative_to(Path(os.path.abspath(repo_root))).as_posix()
     title = _extract_title(meta, body, rel_path)
-    tags = [_sanitize_untrusted_text(t) for t in _as_string_list(meta.get("tags"))]
+    tags = [_sanitize_untrusted_text(t, MAX_TITLE_CHARS) for t in as_string_list(meta.get("tags"))]
     tags = [t for t in tags if t]
     scope = meta.get("scope") if isinstance(meta.get("scope"), dict) else {}
     resources = list(
         dict.fromkeys(
-            _sanitize_untrusted_text(r)
+            _sanitize_untrusted_text(r, MAX_SOURCE_CHARS)
             for r in (
-                _as_string_list(meta.get("resource"))
-                + _as_string_list(meta.get("resources"))
-                + _as_string_list(scope.get("resources"))
+                as_string_list(meta.get("resource"))
+                + as_string_list(meta.get("resources"))
+                + as_string_list(scope.get("resources"))
             )
-            if _sanitize_untrusted_text(r)
+            if _sanitize_untrusted_text(r, MAX_SOURCE_CHARS)
         )
     )
     clusters = list(
         dict.fromkeys(
-            _sanitize_untrusted_text(c)
+            _sanitize_untrusted_text(c, MAX_TITLE_CHARS)
             for c in (
-                _as_string_list(meta.get("cluster"))
-                + _as_string_list(meta.get("clusters"))
-                + _as_string_list(scope.get("clusters"))
+                as_string_list(meta.get("cluster"))
+                + as_string_list(meta.get("clusters"))
+                + as_string_list(scope.get("clusters"))
             )
-            if _sanitize_untrusted_text(c)
+            if _sanitize_untrusted_text(c, MAX_TITLE_CHARS)
         )
     )
     sources = _normalize_sources(meta.get("sources"))
@@ -724,11 +751,7 @@ def _cluster_allowed(entry_clusters: Sequence[str], target_cluster: Optional[str
         cand = raw_cluster.strip().lower()
         if not cand or cand == CLUSTER_WILDCARD:
             return True
-        if (
-            cand == cleaned_target
-            or cleaned_target.endswith("-" + cand)
-            or cand.endswith("-" + cleaned_target)
-        ):
+        if cand == cleaned_target or cleaned_target.endswith("-" + cand):
             return True
     return False
 
@@ -754,10 +777,9 @@ def score_runbook(
     matched_terms: List[str] = []
     structured_hit = False
 
-    # 1. Resource matching (exact/glob/tail-name or token overlap)
+    # 1. Resource matching (exact/glob/tail-name on tokens, never raw substrings)
     entry_resources = [r.strip().lower() for r in entry.get("resources") or [] if r.strip()]
     entry_res_tokens = _tokenize(" ".join(entry_resources))
-    query_lower = (query or "").lower()
     for er in entry_resources:
         er_tail = er.rsplit(PATH_SEP, 1)[-1]
         exact_hit = any(
@@ -767,8 +789,9 @@ def score_runbook(
             or req == er_tail
             for req in req_resource_raw
         )
-        if not exact_hit and query_lower and (
-            er in query_lower or (len(er_tail) >= MIN_TOKEN_LEN and er_tail in query_tokens)
+        if not exact_hit and (
+            er in query_tokens
+            or (len(er_tail) >= MIN_TOKEN_LEN and er_tail in query_tokens)
         ):
             exact_hit = True
         if exact_hit:
@@ -781,16 +804,16 @@ def score_runbook(
         structured_hit = True
         matched_terms.extend(f"{MATCH_PREFIX_RESOURCE}{tok}" for tok in res_overlap)
 
-    # 2. Tag matching
+    # 2. Tag matching (exact tag or token boundary match, never raw substrings)
     entry_tags_lower = [t.strip().lower() for t in entry.get("tags") or [] if t.strip()]
     req_tags_lower = {t.strip().lower() for t in tags if t and t.strip()}
     for et in entry_tags_lower:
         et_tokens = _tokenize(et)
-        if et in req_tags_lower or et in query_tokens or (et in query_lower and len(et) >= MIN_TOKEN_LEN):
+        if et in req_tags_lower or et in query_tokens or (et_tokens and et_tokens <= all_query_tokens):
             score += SCORE_TAG_EXACT
             structured_hit = True
             matched_terms.append(f"{MATCH_PREFIX_TAG}{et}")
-        elif et_tokens & all_query_tokens:
+        elif any(len(tok) >= MIN_PARTIAL_TAG_TOKEN_LEN and tok in all_query_tokens for tok in et_tokens):
             score += SCORE_TAG_PARTIAL
             structured_hit = True
             matched_terms.append(f"{MATCH_PREFIX_TAG}{et}")
@@ -805,7 +828,9 @@ def score_runbook(
 
     # 4. Body text matching (strictly bounded, filtered against generic ops boilerplate)
     body_tokens = _tokenize(str(entry.get("raw_body") or ""), stop_words=BODY_ONLY_STOP_WORDS)
-    body_query_tokens = _tokenize(query, stop_words=BODY_ONLY_STOP_WORDS) | req_tag_tokens | req_resource_tokens
+    body_query_tokens = (
+        _tokenize(query, stop_words=BODY_ONLY_STOP_WORDS) | req_tag_tokens | req_resource_tokens
+    )
     body_overlap = sorted(body_tokens & body_query_tokens)
     if body_overlap:
         score += min(len(body_overlap) * SCORE_BODY_TOKEN, SCORE_BODY_CAP)
@@ -853,6 +878,10 @@ def _format_output_entry(
 # --------------------------------------------------------------------------
 # Repository discovery and loading (local checkout or broker snapshot)
 # --------------------------------------------------------------------------
+
+
+def _looks_like_local_path(spec: str) -> bool:
+    return spec.startswith(LOCAL_PATH_PREFIXES) or spec == "." or spec == ".."
 
 
 def _load_runbooks_from_local_repo(
@@ -1004,7 +1033,7 @@ def lookup_runbooks(
             spec = str(raw_repo or "").strip()
             if not spec:
                 continue
-            local_path = Path(spec)
+            local_path = Path(spec).expanduser()
             if local_path.is_dir():
                 repo_label = local_path.resolve().name
                 loaded = _load_runbooks_from_local_repo(
@@ -1021,6 +1050,8 @@ def lookup_runbooks(
                     "sha": "",
                     "runbooks_scanned": len(loaded),
                 })
+            elif _looks_like_local_path(spec):
+                raise ValueError(f"local repository directory does not exist: {spec!r}")
             else:
                 loaded, sha, err = _snapshot_repo_runbooks(spec, None, ROLE_MANAGED, now_utc)
                 if err:
@@ -1115,7 +1146,12 @@ def lookup_runbooks(
 
 
 def render_markdown(result: Dict[str, Any]) -> str:
-    """Render a compact Markdown view of ``lookup_runbooks`` output."""
+    """Render a compact Markdown view of ``lookup_runbooks`` output.
+
+    All untrusted runbook content remains strictly inside the fenced
+    ``<untrusted_runbook_data>`` block (never emitted ahead of the security
+    notice).
+    """
     lines: List[str] = []
     matches = result.get("matches") or []
     stale = result.get("stale") or []
@@ -1124,8 +1160,6 @@ def render_markdown(result: Dict[str, Any]) -> str:
         lines.append("")
         for item in matches:
             lines.append(f"- **{item['title']}** (`{item['path']}`, citation: `{item['citation']}`)")
-            if item.get("steps"):
-                lines.append("  - Steps: " + STEPS_JOINER.join(item["steps"]))
             lines.append("")
             lines.append(item["body"])
             lines.append("")
@@ -1197,7 +1231,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     expanded_tags: List[str] = []
     for raw_tag in args.tags or []:
-        expanded_tags.extend(_as_string_list(raw_tag))
+        expanded_tags.extend(as_string_list(raw_tag))
     try:
         result = lookup_runbooks(
             query=combined_query,

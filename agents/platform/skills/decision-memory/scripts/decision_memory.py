@@ -3707,22 +3707,25 @@ def cmd_runbook(a) -> Dict[str, Any]:
     )
     expanded_tags: List[str] = []
     for raw_tag in getattr(a, "tags", None) or []:
-        expanded_tags.extend(runbook_lookup._as_string_list(raw_tag))
+        expanded_tags.extend(runbook_lookup.as_string_list(raw_tag))
     explicit_repos: List[str] = []
     if getattr(a, "repo", None) and a.repo != ".":
         resolved = _resolve_repo_dir(a.repo)
         explicit_repos.append(str(resolved) if resolved.is_dir() else a.repo)
     elif Path(runbook_lookup.DEFAULT_KNOWLEDGE_ROOT).is_dir() or Path(runbook_lookup.INTENT_FILE_REL).is_file():
         explicit_repos.append(str(Path(".").resolve()))
-    result = runbook_lookup.lookup_runbooks(
-        query=combined_query,
-        resources=getattr(a, "resource", None) or [],
-        tags=expanded_tags,
-        cluster=getattr(a, "cluster", None),
-        repos=explicit_repos,
-        limit=getattr(a, "limit", runbook_lookup.DEFAULT_MAX_RESULTS),
-        as_of=getattr(a, "as_of", None),
-    )
+    try:
+        result = runbook_lookup.lookup_runbooks(
+            query=combined_query,
+            resources=getattr(a, "resource", None) or [],
+            tags=expanded_tags,
+            cluster=getattr(a, "cluster", None),
+            repos=explicit_repos,
+            limit=getattr(a, "limit", runbook_lookup.DEFAULT_MAX_RESULTS),
+            as_of=getattr(a, "as_of", None),
+        )
+    except ValueError as exc:
+        return {"error": str(exc), "exit_code": runbook_lookup.EXIT_INVALID_ARGS}
     result["markdown"] = runbook_lookup.render_markdown(result)
     return result
 
@@ -3807,6 +3810,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "why": cmd_why, "runbook": cmd_runbook, "from-outcome": cmd_from_outcome,
                 "dream": cmd_dream, "bootstrap": cmd_bootstrap}
     result = handlers[a.cmd](a)
+    if a.cmd == "runbook" and "error" in result:
+        print(json.dumps({"error": result["error"]}), file=sys.stderr)
+        return int(result.get("exit_code", 2))
     if a.cmd == "dream" and a.apply:
         result["applied"] = apply_edits(_resolve_repo_dir(a.repo), result["proposed_edits"])
     if a.cmd in ("check", "runbook") and getattr(a, "markdown", False):

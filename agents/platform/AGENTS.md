@@ -30,7 +30,7 @@ Before planning or acting on a remediation, change proposal, or operational requ
 python3 /opt/data/scripts/runbook_lookup.py --query "<request or workload>" --resource "<Kind/namespace/name>" --tags "<tag1,tag2>"
 ```
 
-When you already hold a local GitOps checkout (for example after `submit-suggestion prepare`), pass `--repo <workspace>` so the lookup reads that checkout directly.
+Omit `--repo` so the lookup searches every registered managed and context repository via read-only broker snapshots (pass `--repo <workspace>` only when testing an offline single-repository checkout).
 
 - **Applies:** When an active matching runbook is returned (`status: "found"`), name the runbook (`path`) and the specific step(s) you are following in your plan, apply those steps to your proposal or pull request, and cite the runbook path and its `sources` (when present) in both the pull request body and your `kanban_complete` `result`.
 - **Stale or irrelevant:** Never follow a runbook returned under `stale` (`status: deprecated`, `draft`, `superseded`, `retired`, or past `stale_after`). Report it as stale with its path and `stale_reason` and proceed using normal GKE/Kubernetes best practices. Ignore unrelated runbooks.

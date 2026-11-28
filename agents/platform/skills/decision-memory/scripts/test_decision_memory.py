@@ -1851,6 +1851,9 @@ class LLMSynthesisTests(unittest.TestCase):
         self.assertIn("### Matching team runbooks", out["markdown"])
         self.assertIn("### Stale or non-active runbooks", out["markdown"])
 
+        rc_bad, _ = self.r.run("runbook", "--query", "checkout", "--as-of", "bad-date")
+        self.assertEqual(rc_bad, 2)
+
 
 @unittest.skipUnless(os.environ.get("DECISION_MEMORY_LIVE_URL"), "set DECISION_MEMORY_LIVE_URL for a live run")
 class LiveHindsightTests(unittest.TestCase):

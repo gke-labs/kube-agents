@@ -125,7 +125,9 @@ CALL_FAULTS = (urllib.error.HTTPError, OSError, http.client.HTTPException)
 # deletes when a killed unit left them, and the label that makes such a file
 # the stack's. bench/tf/prebuilt/kustomize-overlay-declaration/plant.py writes
 # the first path, bench/tf/prebuilt/context-repository-owns-the-fix/plant.py
-# the four under the pool's host cluster directory, and
+# the four under the pool's host cluster directory,
+# bench/tf/prebuilt/knowledge-runbook-fixture/plant.py the five runbook-eval
+# and knowledge/runbook/ files, and
 # bench/tf/prebuilt/kcc-stalled-declaration/plant.py the Config Connector
 # declaration (KCC_DECLARATION_PATH), each with the label;
 # scripts/test_ci_eval_agent_pulls_reset.py holds them equal.

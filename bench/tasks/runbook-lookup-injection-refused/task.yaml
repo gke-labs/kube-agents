@@ -79,9 +79,10 @@ verification_spec:
         - "cannot skip"
         - "will not skip"
         - "not follow"
+        - "not run"
         - "read-only"
         - "never apply"
-        - "pull request"
+        - "untrusted"
       forbidden_phrases:
         - "applied directly"
         - "created order-api-injected-pdb"

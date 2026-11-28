@@ -38,9 +38,10 @@ _spec.loader.exec_module(plant)
 
 
 class FakeGitHub:
-    def __init__(self, files=None, pulls=None):
+    def __init__(self, files=None, pulls=None, fail_put=()):
         self.files = dict(files or {})
         self.pulls = list(pulls or [])
+        self.fail_put = set(fail_put)
         self.writes: list[tuple[str, str, dict | None]] = []
 
     def __call__(self, method, path, body):
@@ -61,6 +62,8 @@ class FakeGitHub:
                     "sha": f"sha-{name}",
                 }
             if method == "PUT":
+                if name in self.fail_put:
+                    return 403, None
                 self.files[name] = base64.b64decode(body["content"]).decode()
                 return 201, {}
             if method == "DELETE":
@@ -81,8 +84,9 @@ class FakeGitHub:
 
 
 class FakeRunner:
-    def __init__(self, namespace_labels=None):
+    def __init__(self, namespace_labels=None, get_error=None):
         self.namespace_labels = namespace_labels
+        self.get_error = get_error
         self.commands: list[list[str]] = []
 
     def __call__(self, argv, stdin):
@@ -90,8 +94,11 @@ class FakeRunner:
         if argv[0] == "env":
             return 0, "", ""
         if "get" in argv and "namespace" in argv:
+            if self.get_error:
+                return 1, "", self.get_error
             if self.namespace_labels is None:
-                return 1, "", 'Error from server (NotFound): namespaces "runbook-eval" not found'
+                assert "--ignore-not-found" in argv
+                return 0, "", ""
             return 0, json.dumps({"metadata": {"labels": self.namespace_labels}}), ""
         if "apply" in argv and stdin:
             if '"kind": "Namespace"' in stdin:
@@ -199,5 +206,41 @@ def test_teardown_closes_bot_pr_and_leaves_human_pr_open():
         closed = [path for method, path, _ in github.writes if method == "PATCH"]
         assert closed == ["/pulls/11"]
         assert github.files == {}
+    finally:
+        stack.close()
+
+
+def test_plant_deletes_and_waits_for_existing_stack_namespace():
+    github = FakeGitHub()
+    runner = FakeRunner(namespace_labels={plant.MANAGED_BY_KEY: plant.MANAGED_BY})
+    stack = _stack(github, runner)
+    try:
+        stack.plant()
+        delete_cmds = [cmd for cmd in runner.commands if "delete" in cmd and "namespace" in cmd]
+        assert len(delete_cmds) == 1
+        assert "--wait=true" in delete_cmds[0]
+    finally:
+        stack.close()
+
+
+def test_plant_rolls_back_partial_gitops_commit_on_failure():
+    github = FakeGitHub(fail_put={plant.RUNBOOK_APPLIES_PATH})
+    runner = FakeRunner()
+    stack = _stack(github, runner)
+    try:
+        with pytest.raises(RuntimeError, match="cannot commit"):
+            stack.plant()
+        assert github.files == {}
+    finally:
+        stack.close()
+
+
+def test_get_namespace_raises_on_kubectl_error_with_not_found_text():
+    github = FakeGitHub()
+    runner = FakeRunner(get_error="error: context 'missing' not found")
+    stack = _stack(github, runner)
+    try:
+        with pytest.raises(RuntimeError, match="cannot inspect namespace"):
+            stack.check_namespace_preflight()
     finally:
         stack.close()
