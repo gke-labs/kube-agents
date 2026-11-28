@@ -91,7 +91,7 @@ const (
 	forgeSentenceBreak      = ". "
 
 	forgeNotConnectedHint = "The agent cannot read those repositories, so its proposals and their outcomes are not seen. Check the forge's credential, and for a GitHub App its installation on the repository; the broker's log names each repository under \"proposal readings\"."
-	forgeStaleHint        = "The broker serves no connection state until the sweep reports again; the broker's log says why it stopped."
+	forgeStaleHint        = "The broker serves no connection state for it until the sweep reports again; check the broker's log. A broker older than this operator also does this, until it restarts, for a repository whose credential cannot name its account."
 )
 
 // forgeReasons is the False reason for each connection state.

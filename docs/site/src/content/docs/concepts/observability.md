@@ -280,7 +280,7 @@ The origin fields (`proposalsFromChat` to `proposalsFromOther`) clear on the sam
 
 The same poll reads the watcher's `kubeagents_data_volume_bytes` into `status.storageStatus.capacityBytes` and `freeBytes` and the `DataVolumeNearlyFull` condition. It also reads the labels of the `k8s_event_watcher_cluster_up` series into the `ScopeUndeclared` condition, which names the clusters the reconcile adopted beyond the host while `spec.scope` declares no membership.
 
-The poll reads the broker's three `kubeagents_vcs_forge_` series into the `ForgeConnected` condition. It is `True` when every managed repository on every forge answered the last sweep. It is `False` when one did not, with the worst state as the reason. It is `Unknown` when the sweep last reported a forge over an hour ago and none reports a failure. [Forge connection](#forge-connection) says what the series cover.
+The poll reads the broker's three `kubeagents_vcs_forge_` series into the `ForgeConnected` condition. It is `True` when every managed repository on every forge answered the last sweep. It is `False` when one did not, with the worst state as the reason. It is `Unknown` when the sweep last reported over an hour ago. [Forge connection](#forge-connection) says what the series cover.
 
 On Slack-enabled installs, the poll reads the A2A gateway's `kubeagents_a2a_gateway_slack_connected` gauge into the `SlackConnected` condition (`True` on the first `1`; `False` and `Degraded` with `SlackConnectionFailed` after two consecutive `0` polls, without changing `Ready` or `phase`; see the [CRD reference](/kube-agents/operator/platformagent-crd/#what-degraded-reports)).
 
