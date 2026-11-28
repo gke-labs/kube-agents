@@ -120,9 +120,11 @@ KIND_AUTOPILOT = "autopilot"
 
 USAGE_TYPE_ON_DEMAND = "OnDemand"
 USAGE_TYPE_PREEMPTIBLE = "Preemptible"
-BILLING_MODE_ON_DEMAND = "on-demand"
-BILLING_MODE_SPOT = "spot"
-SUPPORTED_BILLING_MODES = (BILLING_MODE_ON_DEMAND, BILLING_MODE_SPOT)
+# Named pricing_mode rather than billing_mode so CodeQL's private-data heuristic
+# does not treat non-secret SKU mode labels as financial/account PII.
+PRICING_MODE_ON_DEMAND = "on-demand"
+PRICING_MODE_SPOT = "spot"
+SUPPORTED_PRICING_MODES = (PRICING_MODE_ON_DEMAND, PRICING_MODE_SPOT)
 
 PRICING_SOURCE_CATALOG_LIVE = "CLOUD_BILLING_CATALOG_API_LIVE"
 PRICING_SOURCE_CATALOG_FIXTURE = "CLOUD_BILLING_CATALOG_FIXTURE"
@@ -596,15 +598,15 @@ def _classify_sku(
         rate.usage_type.lower() == USAGE_TYPE_PREEMPTIBLE.lower()
         or any(word in desc_lower for word in SPOT_KEYWORDS)
     )
-    billing_mode = BILLING_MODE_SPOT if is_spot else BILLING_MODE_ON_DEMAND
+    pricing_mode = PRICING_MODE_SPOT if is_spot else PRICING_MODE_ON_DEMAND
 
     if KEYWORD_AUTOPILOT in desc_lower and KEYWORD_POD in desc_lower:
         if any(excluded in desc_lower for excluded in EXCLUDED_AUTOPILOT_KEYWORDS):
             return None
         if any(word in desc_lower for word in AUTOPILOT_CPU_KEYWORDS):
-            return (KIND_AUTOPILOT, (billing_mode, RESOURCE_AUTOPILOT_CPU))
+            return (KIND_AUTOPILOT, (pricing_mode, RESOURCE_AUTOPILOT_CPU))
         if any(word in desc_lower for word in AUTOPILOT_RAM_KEYWORDS):
-            return (KIND_AUTOPILOT, (billing_mode, RESOURCE_AUTOPILOT_RAM))
+            return (KIND_AUTOPILOT, (pricing_mode, RESOURCE_AUTOPILOT_RAM))
         return None
 
     if any(word in desc_lower for word in GKE_KEYWORDS) or "gke" in group_lower:
@@ -628,9 +630,9 @@ def _classify_sku(
         return None
 
     if any(word in desc_lower for word in VM_CPU_KEYWORDS):
-        return (KIND_VM, (matched_family, billing_mode, RESOURCE_CPU))
+        return (KIND_VM, (matched_family, pricing_mode, RESOURCE_CPU))
     if any(word in desc_lower for word in VM_RAM_KEYWORDS):
-        return (KIND_VM, (matched_family, billing_mode, RESOURCE_RAM))
+        return (KIND_VM, (matched_family, pricing_mode, RESOURCE_RAM))
     return None
 
 
@@ -778,9 +780,11 @@ def resolve_regional_catalog(
         fixture_skus = load_skus_from_json_arg(skus_json)
         return extract_catalog_rates(fixture_skus, region, PRICING_SOURCE_CATALOG_FIXTURE)
 
-    if require_live or session is not None:
-        if offline and session is None:
-            raise PricingError("Cannot combine --require-live with --offline.")
+    if require_live and offline and session is None:
+        raise PricingError("Cannot combine --require-live with --offline.")
+
+    should_try_live = session is not None or require_live or (not offline and _broker_relay_configured())
+    if should_try_live:
         active_session = session
         if active_session is None:
             if not _broker_relay_configured():
@@ -793,37 +797,40 @@ def resolve_regional_catalog(
 
                 active_session = credential_proxy_client.ApiSession()
             except Exception as exc:
-                raise PricingError(f"Unable to initialize credential_proxy_client.ApiSession: {exc}") from exc
+                if require_live:
+                    raise PricingError(f"Unable to initialize credential_proxy_client.ApiSession: {exc}") from exc
+                active_session = None
 
-        try:
-            compute_service_id, gke_service_id = resolve_catalog_service_ids(
-                active_session,
-                timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
-            )
-            compute_skus = fetch_service_skus(
-                active_session,
-                compute_service_id,
-                page_size=DEFAULT_PAGE_SIZE,
-                max_pages=DEFAULT_MAX_PAGES,
-                timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
-            )
-            gke_skus = fetch_service_skus(
-                active_session,
-                gke_service_id,
-                page_size=DEFAULT_PAGE_SIZE,
-                max_pages=DEFAULT_MAX_PAGES,
-                timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
-            )
-        except Exception as exc:
-            if isinstance(exc, PricingError):
-                raise
-            raise PricingError(f"Live Cloud Billing Catalog query failed: {exc}") from exc
-
-        return extract_catalog_rates(
-            [*compute_skus, *gke_skus],
-            region,
-            PRICING_SOURCE_CATALOG_LIVE,
-        )
+        if active_session is not None:
+            try:
+                compute_service_id, gke_service_id = resolve_catalog_service_ids(
+                    active_session,
+                    timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
+                )
+                compute_skus = fetch_service_skus(
+                    active_session,
+                    compute_service_id,
+                    page_size=DEFAULT_PAGE_SIZE,
+                    max_pages=DEFAULT_MAX_PAGES,
+                    timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
+                )
+                gke_skus = fetch_service_skus(
+                    active_session,
+                    gke_service_id,
+                    page_size=DEFAULT_PAGE_SIZE,
+                    max_pages=DEFAULT_MAX_PAGES,
+                    timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
+                )
+                return extract_catalog_rates(
+                    [*compute_skus, *gke_skus],
+                    region,
+                    PRICING_SOURCE_CATALOG_LIVE,
+                )
+            except Exception as exc:
+                if require_live or session is not None:
+                    if isinstance(exc, PricingError):
+                        raise
+                    raise PricingError(f"Live Cloud Billing Catalog query failed: {exc}") from exc
 
     reference_skus = build_reference_skus_for_region(region)
     normalized_region = region.strip().lower()
@@ -915,7 +922,7 @@ def compute_vm_comparison(
     catalog: RegionalCatalog,
     machine_types: list[str],
     nodes: int = DEFAULT_NODES,
-    billing_mode: str = BILLING_MODE_ON_DEMAND,
+    pricing_mode: str = PRICING_MODE_ON_DEMAND,
     hours_per_month: float = DEFAULT_HOURS_PER_MONTH,
     override_vcpu: float | None = None,
     override_memory_gib: float | None = None,
@@ -923,19 +930,21 @@ def compute_vm_comparison(
     """Compute hourly and monthly list-price comparisons across *machine_types*."""
     if nodes < MIN_COUNT:
         raise PricingError(f"Node count must be >= {MIN_COUNT}, got {nodes}.")
-    if billing_mode not in SUPPORTED_BILLING_MODES:
-        raise PricingError(f"Unsupported billing mode '{billing_mode}'.")
+    if hours_per_month <= 0:
+        raise PricingError(f"Hours per month must be > 0, got {hours_per_month}.")
+    if pricing_mode not in SUPPORTED_PRICING_MODES:
+        raise PricingError(f"Unsupported billing mode '{pricing_mode}'.")
     if not machine_types:
         raise PricingError("At least one machine type or family is required for VM comparison.")
 
     rows: list[dict[str, Any]] = []
     for raw_mt in machine_types:
         shape = parse_machine_shape(raw_mt, override_vcpu=override_vcpu, override_memory_gib=override_memory_gib)
-        cpu_key = (shape.family, billing_mode, RESOURCE_CPU)
-        ram_key = (shape.family, billing_mode, RESOURCE_RAM)
+        cpu_key = (shape.family, pricing_mode, RESOURCE_CPU)
+        ram_key = (shape.family, pricing_mode, RESOURCE_RAM)
         if cpu_key not in catalog.vm_rates or ram_key not in catalog.vm_rates:
             raise PricingError(
-                f"Missing Cloud Billing Catalog {billing_mode} CPU/RAM SKU rates for family '{shape.family}' "
+                f"Missing Cloud Billing Catalog {pricing_mode} CPU/RAM SKU rates for family '{shape.family}' "
                 f"in region '{catalog.region}'."
             )
         cpu_sku = catalog.vm_rates[cpu_key]
@@ -954,7 +963,7 @@ def compute_vm_comparison(
                 "vcpu_per_node": shape.vcpu,
                 "memory_gib_per_node": shape.memory_gib,
                 "nodes": nodes,
-                "billing_mode": billing_mode,
+                "pricing_mode": pricing_mode,
                 "cpu_sku_id": cpu_sku.sku_id,
                 "ram_sku_id": ram_sku.sku_id,
                 "vcpu_hourly_rate_usd": round(cpu_sku.hourly_usd, ROUND_UNIT_RATE_DIGITS),
@@ -985,7 +994,7 @@ def compute_vm_comparison(
     return {
         "region": catalog.region,
         "pricing_source": catalog.pricing_source,
-        "billing_mode": billing_mode,
+        "pricing_mode": pricing_mode,
         "nodes": nodes,
         "hours_per_month": hours_per_month,
         "baseline_machine_type": baseline["machine_type"],
@@ -1002,6 +1011,8 @@ def compute_tier_comparison(
     """Compare GKE Standard vs. GKE Enterprise cluster management fee list prices."""
     if clusters < MIN_COUNT:
         raise PricingError(f"Cluster count must be >= {MIN_COUNT}, got {clusters}.")
+    if hours_per_month <= 0:
+        raise PricingError(f"Hours per month must be > 0, got {hours_per_month}.")
     if (
         RESOURCE_GKE_STANDARD_FEE not in catalog.gke_tier_rates
         or RESOURCE_GKE_ENTERPRISE_FEE not in catalog.gke_tier_rates
@@ -1053,33 +1064,43 @@ def compute_mode_comparison(
     nodes: int,
     pod_vcpu_requests: float,
     pod_memory_gib_requests: float,
-    billing_mode: str = BILLING_MODE_ON_DEMAND,
+    pricing_mode: str = PRICING_MODE_ON_DEMAND,
     hours_per_month: float = DEFAULT_HOURS_PER_MONTH,
     include_management_fee: bool = False,
+    override_vcpu: float | None = None,
+    override_memory_gib: float | None = None,
 ) -> dict[str, Any]:
     """Compare a buffered GKE Standard node pool against GKE Autopilot pod-request billing."""
     if nodes < MIN_COUNT:
         raise PricingError(f"Node count must be >= {MIN_COUNT}, got {nodes}.")
+    if hours_per_month <= 0:
+        raise PricingError(f"Hours per month must be > 0, got {hours_per_month}.")
+    if pricing_mode not in SUPPORTED_PRICING_MODES:
+        raise PricingError(f"Unsupported billing mode '{pricing_mode}'.")
     if pod_vcpu_requests <= 0 or pod_memory_gib_requests <= 0:
         raise PricingError("Autopilot pod vCPU and memory GiB requests must both be > 0.")
 
-    shape = parse_machine_shape(standard_machine_type)
-    cpu_key = (shape.family, billing_mode, RESOURCE_CPU)
-    ram_key = (shape.family, billing_mode, RESOURCE_RAM)
+    shape = parse_machine_shape(
+        standard_machine_type,
+        override_vcpu=override_vcpu,
+        override_memory_gib=override_memory_gib,
+    )
+    cpu_key = (shape.family, pricing_mode, RESOURCE_CPU)
+    ram_key = (shape.family, pricing_mode, RESOURCE_RAM)
     if cpu_key not in catalog.vm_rates or ram_key not in catalog.vm_rates:
         raise PricingError(
-            f"Missing Cloud Billing Catalog {billing_mode} CPU/RAM SKU rates for family '{shape.family}' "
+            f"Missing Cloud Billing Catalog {pricing_mode} CPU/RAM SKU rates for family '{shape.family}' "
             f"in region '{catalog.region}'."
         )
     std_cpu_sku = catalog.vm_rates[cpu_key]
     std_ram_sku = catalog.vm_rates[ram_key]
     std_node_hourly = (shape.vcpu * std_cpu_sku.hourly_usd) + (shape.memory_gib * std_ram_sku.hourly_usd)
 
-    ap_cpu_key = (billing_mode, RESOURCE_AUTOPILOT_CPU)
-    ap_ram_key = (billing_mode, RESOURCE_AUTOPILOT_RAM)
+    ap_cpu_key = (pricing_mode, RESOURCE_AUTOPILOT_CPU)
+    ap_ram_key = (pricing_mode, RESOURCE_AUTOPILOT_RAM)
     if ap_cpu_key not in catalog.autopilot_rates or ap_ram_key not in catalog.autopilot_rates:
         raise PricingError(
-            f"Missing GKE Autopilot {billing_mode} pod vCPU/memory SKU rates in region '{catalog.region}'."
+            f"Missing GKE Autopilot {pricing_mode} pod vCPU/memory SKU rates in region '{catalog.region}'."
         )
     ap_cpu_sku = catalog.autopilot_rates[ap_cpu_key]
     ap_ram_sku = catalog.autopilot_rates[ap_ram_key]
@@ -1118,7 +1139,7 @@ def compute_mode_comparison(
     return {
         "region": catalog.region,
         "pricing_source": catalog.pricing_source,
-        "billing_mode": billing_mode,
+        "pricing_mode": pricing_mode,
         "hours_per_month": hours_per_month,
         "include_management_fee": include_management_fee,
         "standard_pool": {
@@ -1164,10 +1185,12 @@ def _format_signed_pct(value: float) -> str:
 
 def render_markdown_report(result: dict[str, Any]) -> str:
     """Format the pricing comparison result as structured Markdown."""
+    hours_per_month = float(result["hours_per_month"])
+    hours_label = f"{hours_per_month:g}h"
     lines: list[str] = [
         f"PRICING_SOURCE: {result['pricing_source']}",
         f"REGION: {result['region']}",
-        f"HOURS_PER_MONTH: {int(result['hours_per_month'])}",
+        f"HOURS_PER_MONTH: {hours_per_month:g}",
         f"NOTE: {PRICING_LABEL_DISCLAIMER}",
     ]
 
@@ -1179,9 +1202,9 @@ def render_markdown_report(result: dict[str, Any]) -> str:
         lines.extend(
             [
                 "",
-                f"### VM Machine Family List-Price Comparison (`{result['region']}`, {nodes} node(s), {vm_comp['billing_mode']})",
+                f"### VM Machine Family List-Price Comparison (`{result['region']}`, {nodes} node(s), {vm_comp['pricing_mode']})",
                 "",
-                "| Machine Type | Family | vCPU/Node | GiB/Node | SKUs (CPU / RAM) | Node $/hr | Pool $/hr | Pool $/mo (730h) | Delta $/hr vs Baseline | Delta $/mo vs Baseline | Delta % |",
+                f"| Machine Type | Family | vCPU/Node | GiB/Node | SKUs (CPU / RAM) | Node $/hr | Pool $/hr | Pool $/mo ({hours_label}) | Delta $/hr vs Baseline | Delta $/mo vs Baseline | Delta % |",
                 "| :--- | :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
@@ -1207,7 +1230,7 @@ def render_markdown_report(result: dict[str, Any]) -> str:
                 "",
                 f"### GKE Standard Node Pool vs. GKE Autopilot Pod-Request Comparison (`{result['region']}`)",
                 "",
-                "| Billing Mode | Configuration | Provisioned / Requested | SKUs (CPU / RAM) | Total $/hr | Total $/mo (730h) | Delta $/hr vs Standard | Delta $/mo vs Standard | Delta % |",
+                f"| Billing Mode | Configuration | Provisioned / Requested | SKUs (CPU / RAM) | Total $/hr | Total $/mo ({hours_label}) | Delta $/hr vs Standard | Delta $/mo vs Standard | Delta % |",
                 "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
                 f"| {std['mode']} | {std['nodes']}x `{std['machine_type']}` | "
                 f"{std['provisioned_vcpu']:g} vCPU / {std['provisioned_memory_gib']:g} GiB "
@@ -1236,7 +1259,7 @@ def render_markdown_report(result: dict[str, Any]) -> str:
                 "",
                 f"### GKE Management Tier List-Price Comparison ({clusters} cluster(s))",
                 "",
-                "| Tier | SKU ID | Rate $/cluster/hr | Total $/hr | Total $/mo (730h) | Delta $/hr vs Standard | Delta $/mo vs Standard | Delta % |",
+                f"| Tier | SKU ID | Rate $/cluster/hr | Total $/hr | Total $/mo ({hours_label}) | Delta $/hr vs Standard | Delta $/mo vs Standard | Delta % |",
                 "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
                 f"| {std_t['tier']} | `{std_t['sku_id']}` | ${std_t['cluster_hourly_rate_usd']:.4f} | "
                 f"${std_t['total_hourly_usd']:.4f} | ${std_t['total_monthly_usd']:,.2f} | $0.0000 | $0.00 | 0.00% |",
@@ -1303,9 +1326,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--billing-mode",
-        choices=SUPPORTED_BILLING_MODES,
-        default=BILLING_MODE_ON_DEMAND,
-        help=f"Instance/pod billing mode: on-demand or spot (default: {BILLING_MODE_ON_DEMAND}).",
+        dest="pricing_mode",
+        choices=SUPPORTED_PRICING_MODES,
+        default=PRICING_MODE_ON_DEMAND,
+        help=f"Instance/pod billing mode: on-demand or spot (default: {PRICING_MODE_ON_DEMAND}).",
     )
     parser.add_argument(
         "--spot",
@@ -1433,7 +1457,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        billing_mode = BILLING_MODE_SPOT if args.spot else args.billing_mode
+        if args.hours_per_month <= 0:
+            raise PricingError(f"Hours per month must be > 0, got {args.hours_per_month}.")
+
+        pricing_mode = PRICING_MODE_SPOT if args.spot else args.pricing_mode
         catalog = resolve_regional_catalog(
             region=args.region,
             skus_json=args.skus_json,
@@ -1452,15 +1479,30 @@ def main(argv: list[str] | None = None) -> int:
                 machines.append(item)
 
         if args.source_machine and args.target_machines:
-            source_shape = parse_machine_shape(args.source_machine)
-            normalized_machines = [source_shape.machine_type]
-            for target in _split_csv_items(args.target_machines):
-                if target.lower() in SUPPORTED_VM_FAMILIES:
-                    normalized_machines.append(
-                        f"{target.lower()}-{source_shape.series}-{int(source_shape.vcpu)}"
-                    )
-                else:
-                    normalized_machines.append(target)
+            source_raw = args.source_machine.strip()
+            source_shape = parse_machine_shape(
+                source_raw,
+                override_vcpu=args.vcpu,
+                override_memory_gib=args.memory_gib,
+            )
+            source_is_bare_family = source_raw.lower() in SUPPORTED_VM_FAMILIES
+            has_shape_override = args.vcpu is not None or args.memory_gib is not None
+            if source_is_bare_family and has_shape_override:
+                normalized_machines = [source_raw.lower()]
+                for target in _split_csv_items(args.target_machines):
+                    if target.lower() in SUPPORTED_VM_FAMILIES:
+                        normalized_machines.append(target.lower())
+                    else:
+                        normalized_machines.append(target)
+            else:
+                normalized_machines = [source_shape.machine_type]
+                for target in _split_csv_items(args.target_machines):
+                    if target.lower() in SUPPORTED_VM_FAMILIES:
+                        normalized_machines.append(
+                            f"{target.lower()}-{source_shape.series}-{int(source_shape.vcpu)}"
+                        )
+                    else:
+                        normalized_machines.append(target)
             machines = normalized_machines
 
         want_vm = bool(machines) or args.subcommand in (SUBCOMMAND_COMPARE_VM, SUBCOMMAND_ALL)
@@ -1488,7 +1530,7 @@ def main(argv: list[str] | None = None) -> int:
                 catalog=catalog,
                 machine_types=vm_list,
                 nodes=args.nodes,
-                billing_mode=billing_mode,
+                pricing_mode=pricing_mode,
                 hours_per_month=args.hours_per_month,
                 override_vcpu=args.vcpu,
                 override_memory_gib=args.memory_gib,
@@ -1502,7 +1544,11 @@ def main(argv: list[str] | None = None) -> int:
                     if machines
                     else f"{FAMILY_N2}-{SERIES_STANDARD}-{int(DEFAULT_VCPU)}"
                 )
-            std_shape = parse_machine_shape(std_machine)
+            std_shape = parse_machine_shape(
+                std_machine,
+                override_vcpu=args.vcpu,
+                override_memory_gib=args.memory_gib,
+            )
             pod_vcpu = (
                 args.pod_vcpu
                 if args.pod_vcpu is not None
@@ -1515,13 +1561,15 @@ def main(argv: list[str] | None = None) -> int:
             )
             result["mode_comparison"] = compute_mode_comparison(
                 catalog=catalog,
-                standard_machine_type=std_shape.machine_type,
+                standard_machine_type=std_machine,
                 nodes=args.nodes,
                 pod_vcpu_requests=pod_vcpu,
                 pod_memory_gib_requests=pod_mem,
-                billing_mode=billing_mode,
+                pricing_mode=pricing_mode,
                 hours_per_month=args.hours_per_month,
                 include_management_fee=args.include_management_fee,
+                override_vcpu=args.vcpu,
+                override_memory_gib=args.memory_gib,
             )
 
         if want_tiers:

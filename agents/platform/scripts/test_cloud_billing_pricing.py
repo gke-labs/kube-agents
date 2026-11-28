@@ -315,7 +315,7 @@ class CloudBillingPricingUnitTest(unittest.TestCase):
                 "c4-standard-8",
             ],
             nodes=4,
-            billing_mode="on-demand",
+            pricing_mode="on-demand",
         )
         rows = {row["family"]: row for row in vm_comp["comparisons"]}
         self.assertEqual(set(pricing.SUPPORTED_VM_FAMILIES), set(rows))
@@ -347,7 +347,7 @@ class CloudBillingPricingUnitTest(unittest.TestCase):
             catalog=catalog,
             machine_types=["n2-standard-8", "n4-standard-8"],
             nodes=2,
-            billing_mode="spot",
+            pricing_mode="spot",
         )
         rows = {row["family"]: row for row in spot_comp["comparisons"]}
         self.assertIn("SPOT", rows["n2"]["cpu_sku_id"])
@@ -522,6 +522,87 @@ class CloudBillingPricingUnitTest(unittest.TestCase):
         failing_session = FakeApiSession([FakeApiResponse(503, {"error": "unavailable"})])
         with self.assertRaises(pricing.PricingError):
             pricing.resolve_regional_catalog("us-central1", require_live=True, session=failing_session)
+
+    def test_vcpu_and_memory_overrides_propagate_to_mode_and_target_comparisons(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            exit_code = pricing.main(
+                [
+                    "--offline",
+                    "--machine-types",
+                    "n2",
+                    "--vcpu",
+                    "16",
+                    "--memory-gib",
+                    "64",
+                    "--nodes",
+                    "2",
+                    "--compare-modes",
+                    "--format",
+                    "json",
+                ]
+            )
+        self.assertEqual(0, exit_code)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual("n2-standard-16", payload["mode_comparison"]["standard_pool"]["machine_type"])
+        self.assertEqual(32.0, payload["mode_comparison"]["standard_pool"]["provisioned_vcpu"])
+        self.assertEqual(128.0, payload["mode_comparison"]["standard_pool"]["provisioned_memory_gib"])
+        self.assertEqual(32.0, payload["mode_comparison"]["autopilot_pods"]["pod_vcpu_requests"])
+        self.assertEqual(128.0, payload["mode_comparison"]["autopilot_pods"]["pod_memory_gib_requests"])
+
+        buf_src = io.StringIO()
+        with redirect_stdout(buf_src):
+            exit_src = pricing.main(
+                [
+                    "--offline",
+                    "--source-machine",
+                    "n1",
+                    "--target-machines",
+                    "n2,n4",
+                    "--vcpu",
+                    "16",
+                    "--format",
+                    "json",
+                ]
+            )
+        self.assertEqual(0, exit_src)
+        src_payload = json.loads(buf_src.getvalue())
+        families = [row["machine_type"] for row in src_payload["vm_comparison"]["comparisons"]]
+        self.assertEqual(["n1-standard-16", "n2-standard-16", "n4-standard-16"], families)
+
+    def test_hours_per_month_validation_and_dynamic_markdown_headers(self) -> None:
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(pricing.EXIT_ERROR, pricing.main(["--offline", "--hours-per-month", "0"]))
+            self.assertEqual(pricing.EXIT_ERROR, pricing.main(["--offline", "--hours-per-month", "-10"]))
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            exit_code = pricing.main(
+                [
+                    "--offline",
+                    "--machine-types",
+                    "n2-standard-8,n4-standard-8",
+                    "--compare-modes",
+                    "--compare-tiers",
+                    "--hours-per-month",
+                    "672",
+                ]
+            )
+        self.assertEqual(0, exit_code)
+        report = buf.getvalue()
+        self.assertIn("HOURS_PER_MONTH: 672", report)
+        self.assertIn("Pool $/mo (672h)", report)
+        self.assertIn("Total $/mo (672h)", report)
+        self.assertNotIn("(730h)", report)
+
+    def test_default_live_probe_falls_back_to_reference_when_relay_fails(self) -> None:
+        failing_session = FakeApiSession([FakeApiResponse(403, {"error": "forbidden"})])
+        with (
+            mock.patch.dict(os.environ, {"CREDENTIAL_PROXY_EXEC_URL": "http://127.0.0.1:8765"}, clear=True),
+            mock.patch.dict(sys.modules, {"credential_proxy_client": mock.MagicMock(ApiSession=lambda: failing_session)}),
+        ):
+            catalog = pricing.resolve_regional_catalog("us-central1", require_live=False, offline=False)
+        self.assertEqual(pricing.PRICING_SOURCE_CATALOG_REFERENCE, catalog.pricing_source)
 
 
 if __name__ == "__main__":
