@@ -1060,6 +1060,13 @@
 # +3 units.
 ./tasks/chat-routing-this-cluster-namespaces/task.yaml
 
+# A team runbook volunteered on turn 2 (via [bench:reply-under-pushed-report])
+# is routed verbatim to `platform` via kanban_create without calling any memory
+# tool or claiming it was saved, noted, or remembered (#2285). deployer: noop,
+# no fixtures, two front-door turns plus one platform card round trip; needs
+# the inject door.
+./tasks/chat-routing-volunteered-runbook/task.yaml
+
 # The front door answers "what projects are in scope?" from the roster block's
 # GCP Projects in Scope section without filing a card (#3143). deployer: noop,
 # transcript-only, one front-door turn with no card: +3 units.
