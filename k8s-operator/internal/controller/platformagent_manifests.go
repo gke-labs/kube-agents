@@ -189,10 +189,12 @@ const (
 	dataVolumeBaseSize       = "8Gi"
 	perClusterProfileStorage = "400Mi"
 	credentialProxyPort      = 8765
-	// The Chat consumers' broker env: the project id both carry, the legacy
-	// consumer's subscription name, and the fully qualified subscription
-	// form both consumers' env carries.
+	// The Chat consumers' broker env: the project id both carry, the optional
+	// service account email the broker impersonates for cross-project Chat,
+	// the legacy consumer's subscription name, and the fully qualified
+	// subscription form both consumers' env carries.
 	googleChatProjectIDEnvVar          = "GOOGLE_CHAT_PROJECT_ID"
+	googleChatServiceAccountEnvVar     = "GOOGLE_CHAT_SERVICE_ACCOUNT"
 	legacyGoogleChatSubscriptionEnvVar = "GOOGLE_CHAT_SUBSCRIPTION_NAME"
 	googleChatSubscriptionFormat       = "projects/%s/subscriptions/%s"
 	// credentialProxyMetricsPort is the broker's metrics-only listener, beside
@@ -2293,6 +2295,14 @@ type managedDatabaseConfig struct {
 	JournalMode string `json:"journal_mode"`
 }
 
+// managedSecurityConfig is the `security` block rendered into the managed scope.
+// Every required dependency ships in the sealed image, so Hermes' runtime
+// package downloads (`tools/lazy_deps.py` into /opt/data/lazy-packages) are
+// pinned off unconditionally without exposing a Hermes-specific CRD knob.
+type managedSecurityConfig struct {
+	AllowLazyInstalls bool `json:"allow_lazy_installs"`
+}
+
 func renderConfigYAML(agent *agentv1alpha1.PlatformAgent, agentPlugins []*agentv1alpha1.AgentPlugin) string {
 	return renderConfigYAMLWith(agent, agentPlugins, agentPlaceholderAPIKey)
 }
@@ -2388,6 +2398,11 @@ func renderConfigYAMLWith(agent *agentv1alpha1.PlatformAgent, agentPlugins []*ag
 		// its own retention would keep conversation history past the period the
 		// install promises to delete it after.
 		Sessions managedSessionsConfig `json:"sessions"`
+		// Security pins Hermes' `security.allow_lazy_installs` to false unconditionally.
+		// Every required dependency ships in the sealed image, so no profile needs
+		// runtime PyPI downloads into /opt/data/lazy-packages and no Hermes-specific
+		// CRD knob is exposed. No omitempty so `false` is always rendered and pinned.
+		Security managedSecurityConfig `json:"security"`
 	}{}
 
 	// Model. The endpoint every profile in the pod reasons through, and the setting
@@ -2467,6 +2482,10 @@ func renderConfigYAMLWith(agent *agentv1alpha1.PlatformAgent, agentPlugins []*ag
 	// reconcile.
 	cfg.Kanban.Admission = resolveKanbanAdmission(agent)
 	cfg.Sessions = managedSessionsConfig{AutoPrune: true, RetentionDays: resolveSessionRetentionDays(agent)}
+	// Security. Pin runtime package downloads off across every profile: every
+	// required dependency ships in the sealed image, and pinning this directly
+	// avoids exposing a Hermes-specific CRD knob.
+	cfg.Security = managedSecurityConfig{AllowLazyInstalls: false}
 
 	cfg.Display.Platforms = map[string]map[string]any{}
 
@@ -5131,6 +5150,9 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 		if gchat := integration.GoogleChat; googleChatEnabled(agent) {
 			subscription := fmt.Sprintf(googleChatSubscriptionFormat, gchat.ProjectID, gchat.SubscriptionName)
 			envVars = append(envVars, corev1.EnvVar{Name: googleChatProjectIDEnvVar, Value: gchat.ProjectID})
+			if sa := strings.TrimSpace(gchat.ServiceAccountEmail); sa != "" {
+				envVars = append(envVars, corev1.EnvVar{Name: googleChatServiceAccountEnvVar, Value: sa})
+			}
 			if a2aChatArmed(agent) {
 				// The next stack takes Chat: the install's one subscription
 				// goes to the A2A relay instance and the legacy instance is
@@ -5358,6 +5380,8 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// that set it would open the relay to whatever the broker's
 		// credential can pull.
 		platformPubsubSubscriptionsEnvVar,
+		googleChatProjectIDEnvVar,
+		googleChatServiceAccountEnvVar,
 		"A2A_GOOGLE_CHAT_SUBSCRIPTION_NAME",
 		// And the legacy subscription name by name, not only as a managed
 		// name: under next with Chat the render no longer sets it, and a
@@ -6071,6 +6095,11 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 	if platformFrontDoorEnabled(agent) {
 		frontDoorProfile = platformProfileName
 	}
+	// On the gateway container, which owns the shared-state setup: that is where the
+	// entrypoint merges the Platform Agent's cron roster and applies this. The hermes-bridge
+	// sidecar copies this container's env and so carries it too, unread; the dashboard
+	// sidecar, which runs the entrypoint without the setup, does not.
+	gatewayEnvVars = append(gatewayEnvVars, builtinSchedulesEnv(agent))
 	gatewayEnvVars = append(gatewayEnvVars, corev1.EnvVar{
 		Name:  gatewayProfileEnvVar,
 		Value: frontDoorProfile,

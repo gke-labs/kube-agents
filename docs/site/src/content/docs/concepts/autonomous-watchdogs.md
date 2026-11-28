@@ -56,7 +56,7 @@ Each audit reads its SOP, executes read-only checks against the fleet, writes a 
 | `fleet-consistency-drift`     | `fleet_consistency_drift_sop.md`     | Clusters diverging from a baseline derived from the fleet itself                                                                                                |
 | `ai-security-audit`           | `ai_security_audit_sop.md`           | AI inference and training workloads: exposure, model provenance, weights                                                                                        |
 | `stockout-prevention`         | `stockout_prevention_sop.md`         | Capacity obtainability, ComputeClass resilience, and single-zone stockouts                                                                                      |
-| `gcp-networking-fabric-audit` | `gcp_networking_fabric_sop.md`       | GCP networking fabric: subnet IP exhaustion, Cloud NAT, PSC, MTU, Cloud Armor, open firewalls, NodeLocal DNSCache                                               |
+| `gcp-networking-fabric-audit` | `gcp_networking_fabric_sop.md`       | GCP networking fabric: subnet IP exhaustion, Cloud NAT, PSC, MTU, Cloud Armor, open firewalls, NodeLocal DNSCache, blocked health checks                        |
 | `gce-compute-fleet-audit`     | `gce_compute_fleet_sop.md`           | GCE startup-script failures, stalled MIG convergence, sole-tenant headroom, orphaned snapshots                                                                  |
 | `upgrade-retrospective`       | `upgrade_retrospective_sop.md`       | What the weekend's GKE upgrades broke, classified against the upgrade failure catalogue                                                                         |
 
@@ -140,7 +140,7 @@ The entries that share the Platform Agent's roster without being audits. The tab
 - `upgrade-readiness-watch`: once a day reads the version each cluster's release channel offers and, when a cluster is below a version the watch has not reported or reported more than a week ago, runs the `fleet-upgrade-verification` readiness report, saves it on the gateway pod and posts one short message a tick: for each version it reports, how many clusters are not ready yet (or how many are ready) and, for up to five of them, the first thing that blocks each and, where that kind of blocker has one, a short fix.
 - `upgrade-readiness-weekly-review` and `upgrade-readiness-weekly-brief`: the Saturday pair for upgrade readiness. The review is one more `no_agent` script, which grades every cluster in scope and registers each blocker and risk on the findings queue. The brief is the exception: a prompt job an hour later that composes the week's brief from that review and the queue under its own SOP, a model turn that is not an audit and is not counted among the audits above.
 - `sa-role-watch`: every hour reads the IAM policy of the management project and of each project in `spec.scope` and names any role bound to the agent's Google service account (the one the agent's ServiceAccount names for Workload Identity, and the credential broker's own when federation is armed) that the `read-only` permission set does not carry: when it appears, once a day while it is held, and when it goes, since a role granted after install would otherwise go unnoticed.
-- `leeway-watch`: runs `leeway report --topology-tier-c-signals --parallelism 2` daily and saves Markdown and JSON reports under `<profile home>/leeway/reports/`. Its chat message opens with a bold headline, such as "2 pod placement problems on 2 clusters (all new)", then names up to three by workload, cluster and cause in plain words. Problems that have cleared get their own headline in the same post. `unknown`-cause topology findings at their pigeonhole floor are dropped by default so balanced odd-replica workloads do not page.
+- `leeway-watch`: runs `leeway report --topology-tier-c-signals --parallelism 2` daily and saves Markdown and JSON reports under `<profile home>/leeway/reports/`. Its chat message opens with a bold headline, such as "2 pod placement problems on 2 clusters (all new)", then names up to three by workload, cluster and cause in plain words. Where leeway would suggest patching a workload the cluster's addon manager reconciles, such as kube-dns, the item adds that the addon manager can undo edits to it. Problems that have cleared get their own headline in the same post. `unknown`-cause topology findings at their pigeonhole floor are dropped by default so balanced odd-replica workloads do not page.
 
   It reads each project in calls of at most 12 clusters, so a slow call costs only its own clusters. Each cluster gets a share of its call's 15-minute limit: at least two minutes and at most five, rather than leeway's one-minute default. A run has 45 minutes. When too little is left to give the next clusters two minutes each, they wait. They go first on their project's next turn. A project gets one turn per run, and its turn ends at its first call that runs out of time.
 
@@ -295,11 +295,48 @@ Each job in `jobs.json` follows this schema:
 
 ## Disabling a watchdog
 
+### On your install
+
+Set `platformAgent.schedules` in the chart values. No new image is needed.
+
+```yaml
+platformAgent:
+  schedules:
+    suspendAll: true
+    overrides:
+      - name: session-retention
+        suspend: false
+      - name: kanban-workspace-gc
+        suspend: false
+      - name: kanban-block-recheck
+        suspend: false
+```
+
+On an `install.sh` install, put the block in the `TF_VAR_extra_helm_values` line in `install.env`, as [Idle installs](#idle-installs) describes for another chart value. The chart writes the block to `spec.schedules` on the `PlatformAgent`. A hand edit of `spec.schedules` can be lost at the next chart apply.
+
+`suspendAll: true` turns off every job that the image ships in the Platform Agent's roster. An entry in `overrides` wins over it: `suspend: false` turns one job back on, and `suspend: true` with no `suspendAll` turns one job off. The name is the job's `id` in the [roster](/kube-agents/reference/cron-jobs/). A name that matches no job is ignored. The `BuiltinSchedules` condition reports it only while the operator runs AgentSchedules, so check the spelling.
+
+The setting does not reach a job that you or the agent added to the roster. Pause or remove that job with `hermes cron`.
+
+The operator restarts the agent pod when the setting changes for a roster job, and the jobs change state at that start. A suspended job keeps its run history. If a suspended job is run on demand, Hermes turns the job back on, and it stays on until the next pod restart. That happens when you run `hermes cron run`, and when you ask the agent in chat to run the job now. When you turn jobs back on, the [catch-up spacing](#catch-ups-after-a-pause) applies, so the audits do not all start at once.
+
+`suspendAll` also turns off the [helper jobs](#the-helper-jobs), which do work that chat requests depend on:
+
+- `session-retention` and `kanban-workspace-gc` clean up. The data volume grows while they are off.
+- `kanban-block-recheck` retries a blocked card when its block clears. While it is off, a blocked card waits for a person.
+- `github-repo-watcher` and `post-merge-check` follow the GitOps repository. While they are off, the agent does not pick up new issues or check merged changes.
+
+Keep the first three on, as the example does, and turn the others back on when you want that work.
+
+The setting cannot start a job that the image ships disabled. A rollback to a release that does not have the setting turns every suspended job back on. It does not reach the Planning Agent's own jobs, which run the Platform Agent's roster and first-run onboarding. While an audit is suspended, onboarding does not start it.
+
+### In the image
+
 Flip `enabled` to `false` in `agents/platform/cron/jobs.json`. The scheduler honours the flag directly: the job stops being due, and nothing runs.
 
 Flip the flag; do not delete the entry. An id can be dropped from the roster only once no live cluster still needs the image to hold the job off, which is the path the five [retired watchdogs](#the-retired-jobs) took. Deleting is never the whole step: the same release must also name the id in the platform force-sync's `--cron-retire` (`deploy/shared/docker-entrypoint.sh`), or the volume keeps a disabled entry no later image can reach.
 
-**The Platform Agent's roster travels.** That profile is scaffolded by `profile_scaffold.py` on every start-up, and its `merge_cron_store` merges the image's roster over the volume's unfiltered — the image wins every key it ships, the volume keeps every key it does not. So redeploying an entry with `enabled: false` switches it off on every existing cluster at the next pod restart, and a stale enabled copy cannot outlive the release that retired it. A job an operator added by hand survives, because the merge never prunes — unless its id is on the force-sync's `--cron-retire` list, which is applied after the merge and deletes outright.
+**The Platform Agent's roster travels.** That profile is scaffolded by `profile_scaffold.py` on every start-up, and its `merge_cron_store` merges the image's roster over the volume's unfiltered — the image wins every key it ships, the volume keeps every key it does not. The one exception is [the install's own suspend setting](#on-your-install), which can hold a shipped job off. So redeploying an entry with `enabled: false` switches it off on every existing cluster at the next pod restart, and a stale enabled copy cannot outlive the release that retired it. A job an operator added by hand survives, because the merge never prunes — unless its id is on the force-sync's `--cron-retire` list, which is applied after the merge and deletes outright.
 
 **The Planning Agent's roster travels too, by a different road.** The Planning Agent is the `default` profile, which is not scaffolded: it lives at `$HERMES_HOME` directly, and the entrypoint reconciles the volume's `cron/jobs.json` against the shipped roster by job id, per key, under the same rule — the image wins every key it ships, `enabled` among them, and a key it ships nothing for stays as the volume had it.
 
