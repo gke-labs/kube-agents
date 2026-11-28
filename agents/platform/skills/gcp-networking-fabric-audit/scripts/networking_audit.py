@@ -427,6 +427,10 @@ GOOGLE_API_VIP_RANGES = (GOOGLE_API_PGA_VIP_RANGE, GOOGLE_API_RESTRICTED_VIP_RAN
 GOOGLE_API_VIP_NETWORKS = tuple(ipaddress.ip_network(r) for r in GOOGLE_API_VIP_RANGES)
 GOOGLE_API_HTTPS_PORT = 443
 GKE_NODE_TAG_PREFIX = "gke-"
+# GKE auto-generated node tag suffix after `gke-<cluster-name>-`: an 8-hex-char
+# cluster/pool hash followed by `-node` (e.g. `gke-prod-1a2b3c4d-node`), or a
+# trailing `-node` / `-nodes` token without a second hyphenated cluster segment.
+GKE_AUTO_NODE_TAG_SUFFIX_RE = re.compile(r"^(?:[0-9a-f]{4,16}-)?nodes?$")
 GKE_GENERIC_NODE_TAGS = ("gke-node", "gke-nodes")
 DEFAULT_SERVICE_ACCOUNT = "default"
 # GCP's `priority` when a firewall rule does not set one.
@@ -2268,19 +2272,20 @@ def _cluster_node_pool_targets(cluster: dict) -> list[tuple[set[str], set[str]]]
 
 def _tag_matches_cluster(tag: str, cluster_name: str, cluster_tags: set[str]) -> bool:
     """Whether a firewall target tag covers `cluster`'s nodes: an explicit tag on
-    the node pool, GKE's `gke-<cluster>-...` node tag prefix when the pool carries
-    no custom tags that replace it, or a generic `gke-node` tag when the cluster
-    listing omits explicit node tags."""
+    the node pool, GKE's `gke-<cluster>-<hash>-node` node tag shape when the pool
+    carries no custom tags that replace it, or a generic `gke-node` tag when the
+    cluster listing omits explicit node tags."""
     if tag in cluster_tags:
         return True
     if cluster_tags:
         return False
     lowered_name = cluster_name.lower()
-    if lowered_name and (
-        tag == f"{GKE_NODE_TAG_PREFIX}{lowered_name}"
-        or tag.startswith(f"{GKE_NODE_TAG_PREFIX}{lowered_name}-")
-    ):
-        return True
+    if lowered_name:
+        prefix = f"{GKE_NODE_TAG_PREFIX}{lowered_name}"
+        if tag == prefix:
+            return True
+        if tag.startswith(f"{prefix}-") and GKE_AUTO_NODE_TAG_SUFFIX_RE.match(tag[len(prefix) + 1 :]):
+            return True
     return tag in GKE_GENERIC_NODE_TAGS
 
 
@@ -2603,36 +2608,36 @@ def check_default_deny_gke_rules(
                         ]
                         if not matching_denies:
                             continue
-                        best_deny = min(
+                        for deny in sorted(
                             matching_denies,
                             key=lambda d: (d.get("priority", DEFAULT_FIREWALL_PRIORITY), str(d.get("name", ""))),
-                        )
-                        deny_prio = best_deny.get("priority", DEFAULT_FIREWALL_PRIORITY)
-                        denied_tcp_ranges = _tcp_port_ranges(best_deny.get("denied") or [])
-                        higher_allows = [
-                            a for a, allow_pools in ingress_allows
-                            if pool_idx in allow_pools
-                            and a.get("priority", DEFAULT_FIREWALL_PRIORITY) < deny_prio
-                            and _rule_covers_source_cidr(a, probe_net)
-                        ]
-                        explicit_hc_allow = any(
-                            bool(_health_check_networks(a))
-                            and _covers_health_check_tcp_ports(a.get("allowed") or [])
-                            for a in higher_allows
-                        )
-                        broad_opened_ranges = [
-                            r
-                            for a in higher_allows
-                            if not _health_check_networks(a)
-                            for r in _tcp_port_ranges(a.get("allowed") or [])
-                        ]
-                        broad_covers_deny = bool(broad_opened_ranges) and _ranges_cover(
-                            broad_opened_ranges, denied_tcp_ranges
-                        )
-                        if not (explicit_hc_allow or broad_covers_deny):
-                            probe_blocked = True
-                            hc_denies.add((deny_prio, str(best_deny.get("name", ""))))
-                            firewall_projects.add(str(best_deny.get(ORIGIN_PROJECT_KEY, project)))
+                        ):
+                            deny_prio = deny.get("priority", DEFAULT_FIREWALL_PRIORITY)
+                            denied_tcp_ranges = _tcp_port_ranges(deny.get("denied") or [])
+                            higher_allows = [
+                                a for a, allow_pools in ingress_allows
+                                if pool_idx in allow_pools
+                                and a.get("priority", DEFAULT_FIREWALL_PRIORITY) < deny_prio
+                                and _rule_covers_source_cidr(a, probe_net)
+                            ]
+                            explicit_hc_allow = any(
+                                bool(_health_check_networks(a))
+                                and _covers_health_check_tcp_ports(a.get("allowed") or [])
+                                for a in higher_allows
+                            )
+                            broad_opened_ranges = [
+                                r
+                                for a in higher_allows
+                                if not _health_check_networks(a)
+                                for r in _tcp_port_ranges(a.get("allowed") or [])
+                            ]
+                            broad_covers_deny = bool(broad_opened_ranges) and _ranges_cover(
+                                broad_opened_ranges, denied_tcp_ranges
+                            )
+                            if not (explicit_hc_allow or broad_covers_deny):
+                                probe_blocked = True
+                                hc_denies.add((deny_prio, str(deny.get("name", ""))))
+                                firewall_projects.add(str(deny.get(ORIGIN_PROJECT_KEY, project)))
                     if probe_blocked:
                         missing_probes.append(probe_str)
                 if missing_probes:
@@ -2669,21 +2674,17 @@ def check_default_deny_gke_rules(
                     pool_vip_allowed = False
                     for vip_str, vip_net in zip(GOOGLE_API_VIP_RANGES, GOOGLE_API_VIP_NETWORKS):
                         blocking = vip_denies.get(vip_str) or []
+                        if not blocking:
+                            pool_vip_allowed = True
+                            break
                         min_deny_prio = min(
-                            (d.get("priority", DEFAULT_FIREWALL_PRIORITY) for d in blocking),
-                            default=None,
+                            d.get("priority", DEFAULT_FIREWALL_PRIORITY) for d in blocking
                         )
                         has_allow = any(
                             pool_idx in allow_pools
-                            and (min_deny_prio is None or a.get("priority", DEFAULT_FIREWALL_PRIORITY) < min_deny_prio)
+                            and a.get("priority", DEFAULT_FIREWALL_PRIORITY) < min_deny_prio
                             and _rule_covers_egress_cidr(a, vip_net)
                             and _block_covers_tcp_port(a.get("allowed") or [], GOOGLE_API_HTTPS_PORT)
-                            # Require an explicit VIP or narrow destination allow rather than an
-                            # allow below another VIP's deny.
-                            and any(
-                                dest.version == vip_net.version and vip_net.subnet_of(dest)
-                                for dest in _egress_destination_networks(a)
-                            )
                             for a, allow_pools in egress_allows
                         )
                         if has_allow:
@@ -3260,7 +3261,10 @@ def collect_project_target(
                 clusters_data.get("error")
                 or f"`{shlex.join(clusters_cmd)}` returned {type(clusters_data.get('clusters')).__name__}"
             )
-        slug_reads = reads.setdefault(DEFAULT_DENY_GKE_CHECK_SLUG, SlugReads())
+        prior_reads = reads.get(DEFAULT_DENY_GKE_CHECK_SLUG)
+        slug_reads = reads[DEFAULT_DENY_GKE_CHECK_SLUG] = SlugReads()
+        if prior_reads is not None:
+            slug_reads.duration_s = prior_reads.duration_s
         slug_reads.add(firewalls_command, json.dumps(raw_firewalls), 0.0)
         slug_reads.add(clusters_command, clusters_data["stdout"], 0.0)
         if routers_command:
@@ -3270,15 +3274,6 @@ def collect_project_target(
         if forwarding_command:
             slug_reads.add(forwarding_command, forwarding_read["stdout"], 0.0)
         if backends_command:
-            slug_reads.commands.clear()
-            slug_reads.duration_s = 0.0
-            slug_reads._digest = hashlib.sha256()
-            slug_reads.add(firewalls_command, json.dumps(raw_firewalls), 0.0)
-            slug_reads.add(clusters_command, clusters_data["stdout"], 0.0)
-            if routers_command:
-                slug_reads.add(routers_command, routers_read["stdout"], 0.0)
-            if forwarding_command:
-                slug_reads.add(forwarding_command, forwarding_read["stdout"], 0.0)
             slug_reads.add(backends_command, backends_read["stdout"], 0.0)
         unread_lb_reads: list[str] = []
         if forwarding_unread:

@@ -3469,6 +3469,20 @@ class DefaultDenyMissingGkeRulesTest(unittest.TestCase):
                 rules = [default_deny_egress(priority=1000), vip_egress_allow(priority=allow_prio)]
                 self.assertEqual(len(na.check_default_deny_gke_rules([private_cluster()], rules, "p1")), 1)
 
+        # An egress deny targeting only one VIP /30 leaves the other VIP /30 open
+        # through GCP's implied egress allow and does not flag the cluster.
+        only_pga_deny = default_deny_egress(name="deny-pga-only", destinationRanges=["199.36.153.8/30"])
+        self.assertEqual(na.check_default_deny_gke_rules([private_cluster()], [only_pga_deny], "p1"), [])
+        only_restricted_deny = default_deny_egress(
+            name="deny-restricted-only", destinationRanges=["199.36.153.4/30"]
+        )
+        self.assertEqual(na.check_default_deny_gke_rules([private_cluster()], [only_restricted_deny], "p1"), [])
+        # Denying both VIP ranges separately without a higher-priority allow flags the cluster.
+        self.assertEqual(
+            len(na.check_default_deny_gke_rules([private_cluster()], [only_pga_deny, only_restricted_deny], "p1")),
+            1,
+        )
+
     def test_regional_cloud_nat_or_public_nodes_exempts_vip_egress(self):
         # Public-node cluster (`enablePrivateNodes: False`) is not flagged for VIP egress.
         pub = private_cluster(private_nodes=False)
@@ -3515,6 +3529,16 @@ class DefaultDenyMissingGkeRulesTest(unittest.TestCase):
             len(na.check_default_deny_gke_rules([private_cluster()], [default_deny_ingress(), wrong_tag_allow], "p1")),
             1,
         )
+
+        # A sibling cluster whose name starts with `<cluster>-` (`priv-c-staging`)
+        # does not match `priv-c`'s GKE auto-generated node tag prefix.
+        sibling_tag_allow = control_plane_allow(targetTags=["gke-priv-c-staging-1a2b3c4d-node"], priority=1000)
+        self.assertEqual(
+            len(na.check_default_deny_gke_rules([private_cluster()], [default_deny_ingress(), sibling_tag_allow], "p1")),
+            1,
+        )
+        sibling_tag_deny = default_deny_ingress(targetTags=["gke-priv-c-staging-1a2b3c4d-node"])
+        self.assertEqual(na.check_default_deny_gke_rules([private_cluster()], [sibling_tag_deny], "p1"), [])
 
         # A custom node pool tag or service account on the cluster matches an allow carrying it.
         custom_cluster = private_cluster(
@@ -3669,6 +3693,23 @@ class DefaultDenyMissingGkeRulesTest(unittest.TestCase):
             ),
             1,
         )
+        # A narrow higher-priority deny on tcp:8080 cleared by an allow on tcp:8080
+        # does not mask a lower-priority blanket default-deny.
+        deny_8080 = default_deny_ingress(
+            name="deny-8080",
+            priority=500,
+            denied=[{"IPProtocol": "tcp", "ports": ["8080"]}],
+        )
+        allow_8080 = world_open(name="allow-8080", ports=("8080",), priority=400)
+        hits = na.check_default_deny_gke_rules(
+            [private_cluster()],
+            [*base_rules, deny_8080, allow_8080],
+            "p1",
+            forwarding_rules=[passthrough()],
+        )
+        self.assertEqual(len(hits), 1)
+        self.assertIn("deny-all-ingress (priority 65534)", hits[0]["excerpt"])
+        self.assertNotIn("deny-8080", hits[0]["excerpt"])
 
 
 class DefaultDenyMissingGkeRulesCollectTest(unittest.TestCase):
@@ -3768,6 +3809,33 @@ class DefaultDenyMissingGkeRulesCollectTest(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertIn("health-check ingress", found[0]["excerpt"])
         self.assertNotIn("Google API VIP egress", found[0]["excerpt"])
+        dd_cmd = next(c for c in entry["commands"] if c["check"] == "firewall-default-deny-missing-gke-rules")
+        self.assertEqual(dd_cmd["command"].count("gcloud compute firewall-rules list"), 1)
+        self.assertIn("gcloud compute backend-services list --project=p1", dd_cmd["command"])
+
+    def test_fallback_backend_services_read_preserves_elapsed_duration_in_manifest(self):
+        """When `armor()` fails on `security-policies list` and `default_deny_gke`
+        runs the fallback `backend-services list` read, the elapsed duration of
+        that gated read is preserved on the check's `commands` record."""
+        answers = project_answers(**{
+            "clusters list": [private_cluster()],
+            "firewall-rules list": [default_deny_ingress()],
+            "security-policies list": (1, "ERROR: PERMISSION_DENIED compute.securityPolicies.list"),
+            "backend-services list": [{"name": "web-bs", "network": NETWORK}],
+        })
+        real_read = networking_audit.read_gcloud_json
+
+        def timed_read(cmd, warnings=None):
+            parsed, error, stdout, _seconds = real_read(cmd, warnings)
+            elapsed = 1.25 if "backend-services" in cmd else 0.1
+            return parsed, error, stdout, elapsed
+
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": answers})), \
+                patch.object(networking_audit, "read_gcloud_json", side_effect=timed_read), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            entry = networking_audit.collect_project_target("p1")
+        dd_cmd = next(c for c in entry["commands"] if c["check"] == "firewall-default-deny-missing-gke-rules")
+        self.assertEqual(dd_cmd["duration_s"], 1.25)
 
     def test_shared_vpc_failed_host_reads_record_fleet_limitation_even_when_instances_failed(self):
         """When the host project's `firewall-rules list` or `routers list` fails,
