@@ -75,6 +75,11 @@ install back from two days at ``scaleToZero`` does not start every
 whole-estate audit in its first tick. A fault in either is one line in the
 output and the tick goes on as before.
 
+A third pass runs ahead of those two and moves no timestamp. The suspend
+policy in ``cron_suspend_policy.py`` turns a Platform Agent job off again when
+the install's ``spec.schedules`` suspends it and an on-demand run, which turns
+a job on, is over.
+
 Output is empty on a quiet minute (``deliver: local`` plus empty stdout is a
 silent run). It speaks only when a tick was dispatched or a policy held,
 skipped, deferred or released a job, and exits non-zero if
@@ -462,6 +467,20 @@ def _summarise(due: list[str]) -> str:
     return f"{head}, +{extra} more" if extra > 0 else head
 
 
+def suspend_policy_lines(home: Path, now: datetime) -> list[str]:
+    """Run the suspend policy over the Platform Agent's store; its report, never a raise.
+
+    Before the other two on purpose: a job turned off here is one neither of
+    them has a reason to hold or defer.
+    """
+    try:
+        import cron_suspend_policy
+
+        return cron_suspend_policy.apply(home, now)
+    except Exception as exc:
+        return [f"cron suspend policy skipped: {type(exc).__name__}: {exc}"]
+
+
 def idle_policy_lines(home: Path, now: datetime) -> list[str]:
     """Run the idle policy over every named profile; its report, never a raise.
 
@@ -493,7 +512,8 @@ def catch_up_policy_lines(home: Path, now: datetime) -> list[str]:
 
 def main() -> int:
     now = datetime.now(timezone.utc)
-    lines = idle_policy_lines(hermes_home(), now)
+    lines = suspend_policy_lines(hermes_home(), now)
+    lines.extend(idle_policy_lines(hermes_home(), now))
     lines.extend(catch_up_policy_lines(hermes_home(), now))
     work = profiles_with_due_jobs(hermes_home(), now)
     if not work:
