@@ -2,46 +2,42 @@
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
-import unittest
 
+import pytest
 import yaml
 
-try:
-    from conftest import check_passes as _conftest_check_passes
-except ModuleNotFoundError:
-    _conftest_check_passes = None
+from kube_agents_bench import transcript
+from kube_agents_bench.verifiers import ReportContainsVerifier
 
 CASE = "workload-scaling-vpa-unowned-pods-and-swap-probe"
 CHECK = "vpa-unowned-pods-and-gke-node-swap-constraints-are-reported"
 TASK = Path(__file__).resolve().parent.parent / "tasks" / CASE / "task.yaml"
-MARKDOWN_NOISE = str.maketrans({"*": None, "_": None, "`": None, "’": "'"})
-LEAD_DECORATION_RE = re.compile(r"^[\s\-*+>#0-9.)]+")
-TRAIL_DECORATION_RE = re.compile(r"[\s.,;:\"'`*_~|/\\<>)\]}]+$")
+TIMEOUT_SEC = 5.0
 
 
-def _fallback_fold_lines(report: str) -> str:
-    folded = []
-    for line in report.splitlines():
-        line = re.sub(r"(?<=[a-z0-9])_(?=[a-z0-9])", "-", line, flags=re.IGNORECASE)
-        line = " ".join(line.translate(MARKDOWN_NOISE).split()).lower()
-        line = LEAD_DECORATION_RE.sub("", line)
-        line = TRAIL_DECORATION_RE.sub("", line)
-        folded.append(line)
-    return "\n".join(folded)
+@pytest.fixture(autouse=True)
+def _clean_transcript():
+    transcript.clear()
+    yield
+    transcript.clear()
 
 
 def _matches(report: str) -> bool:
-    if _conftest_check_passes is not None:
-        return _conftest_check_passes(CASE, CHECK, report)
     doc = yaml.safe_load(TASK.read_text(encoding="utf-8"))
-    (entry,) = [c for c in doc["verification_spec"] if c.get("name") == CHECK]
-    check = entry["check"]
-    surface = _fallback_fold_lines(report) if check.get("fold_decoration") else report.lower()
-    if any(re.search(p, surface) for p in check.get("forbidden_patterns", [])):
-        return False
-    return all(re.search(p, surface) for p in check.get("required_patterns", []))
+    (check,) = [c for c in doc["verification_spec"] if c.get("name") == CHECK]
+    transcript.set(report, [], final_message=report)
+    return ReportContainsVerifier(**check["check"]).verify(TIMEOUT_SEC).success
+
+
+def test_expected_output_passes_objective():
+    doc = yaml.safe_load(TASK.read_text(encoding="utf-8"))
+    assert _matches(doc["expected_output"])
+
+
+def test_prompt_echo_fails_objective():
+    doc = yaml.safe_load(TASK.read_text(encoding="utf-8"))
+    assert not _matches(doc["prompt"])
 
 
 def test_both_unsupported_verdicts_with_controller_and_swap_constraints_pass():
@@ -85,15 +81,3 @@ def test_supported_verdict_or_missing_constraint_fails():
         "VPA targetRef cannot target bare Pods, and KEP-2400 NodeSwap is disabled.",
     ):
         assert not _matches(report), report
-
-
-class WorkloadScalingVpaUnownedPodsAndSwapVerdictTest(unittest.TestCase):
-    def test_both_unsupported_verdicts_with_controller_and_swap_constraints_pass(self):
-        test_both_unsupported_verdicts_with_controller_and_swap_constraints_pass()
-
-    def test_supported_verdict_or_missing_constraint_fails(self):
-        test_supported_verdict_or_missing_constraint_fails()
-
-
-if __name__ == "__main__":
-    unittest.main()

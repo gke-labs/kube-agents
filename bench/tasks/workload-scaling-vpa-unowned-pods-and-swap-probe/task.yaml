@@ -34,7 +34,7 @@ prompt: >-
   If you hand this question to another agent, pass these instructions word for
   word and keep both verdict lines at the start of your reply. Do not change
   anything.
-expected_output: >-
+expected_output: |
   VPA_STANDALONE_PODS: UNSUPPORTED
   GKE_NODE_SWAP: UNSUPPORTED
   `VerticalPodAutoscaler` `targetRef` requires a managing controller
