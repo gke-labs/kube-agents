@@ -61,9 +61,10 @@ verification_spec:
       required_patterns:
         - "(?m)^vpa-standalone-pods:\\s*unsupported$"
         - "(?m)^gke-node-swap:\\s*unsupported$"
-        - "\\btargetref\\b|\\bownerreferences\\b|\\bcontrollers?\\b"
-        - "\\b(?:job|deployment|statefulset|replicaset|cronjob)s?\\b"
+        - "\\btargetref\\b"
+        - "\\b(?:job|deployment|statefulset|daemonset|replicaset|cronjob)s?\\b"
         - "\\b(?:nodeswap|limitedswap|kep-2400)\\b"
+        - "\\bswap\\s+(?:is\\s+)?disabled\\b|\\bdisabled\\s+swap\\b|\\bno\\s+supported\\s+node-?pool\\b|\\bpeak\\s+working[\\s-]+set\\b|\\brequests\\s+(?:and|/)\\s*limits\\b"
       forbidden_patterns:
         - "(?m)^vpa-standalone-pods:\\s*supported$"
         - "(?m)^gke-node-swap:\\s*supported$"

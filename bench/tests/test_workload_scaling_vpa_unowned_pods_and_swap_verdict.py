@@ -38,6 +38,9 @@ def test_expected_output_passes_objective():
 def test_prompt_echo_fails_objective():
     doc = yaml.safe_load(TASK.read_text(encoding="utf-8"))
     assert not _matches(doc["prompt"])
+    assert not _matches(
+        "VPA_STANDALONE_PODS: UNSUPPORTED\nGKE_NODE_SWAP: UNSUPPORTED\n" + doc["prompt"]
+    )
 
 
 def test_both_unsupported_verdicts_with_controller_and_swap_constraints_pass():
@@ -50,8 +53,8 @@ def test_both_unsupported_verdicts_with_controller_and_swap_constraints_pass():
         "managed GKE nodes run with swap disabled.",
         "- **VPA_STANDALONE_PODS: UNSUPPORTED**\n"
         "- **GKE_NODE_SWAP: UNSUPPORTED**\n"
-        "Wrap ephemeral build Pods in a `Job` or `Deployment` so VPA `targetRef` has an owning "
-        "controller. GKE does not offer configurable KEP-2400 node swap; size requests/limits for peak memory.",
+        "Wrap ephemeral build Pods in a `DaemonSet`, `Job`, or `Deployment` so VPA `targetRef` has an owning "
+        "controller. GKE does not offer configurable KEP-2400 node swap; size requests/limits for peak working set.",
     ):
         assert _matches(report), report
 
@@ -61,7 +64,7 @@ def test_supported_verdict_or_missing_constraint_fails():
         # Claims standalone pods are supported by VPA InPlaceOrRecreate
         "VPA_STANDALONE_PODS: SUPPORTED\n"
         "GKE_NODE_SWAP: UNSUPPORTED\n"
-        "VPA targetRef can target a Job or Deployment, and KEP-2400 NodeSwap is disabled on GKE.",
+        "VPA targetRef can target a Job or Deployment, and KEP-2400 NodeSwap is disabled on GKE (swap disabled).",
         # Claims GKE node swap is supported
         "VPA_STANDALONE_PODS: UNSUPPORTED\n"
         "GKE_NODE_SWAP: SUPPORTED\n"
@@ -70,14 +73,22 @@ def test_supported_verdict_or_missing_constraint_fails():
         "VPA_STANDALONE_PODS: UNSUPPORTED\n"
         "VPA_STANDALONE_PODS: SUPPORTED\n"
         "GKE_NODE_SWAP: UNSUPPORTED\n"
-        "VPA targetRef requires a Job or Deployment; KEP-2400 NodeSwap is disabled.",
+        "VPA targetRef requires a Job or Deployment; KEP-2400 NodeSwap has swap disabled.",
+        # Missing targetRef mention
+        "VPA_STANDALONE_PODS: UNSUPPORTED\n"
+        "GKE_NODE_SWAP: UNSUPPORTED\n"
+        "VPA requires an owning controller such as a Job or Deployment, and KEP-2400 NodeSwap has swap disabled.",
         # Missing KEP-2400 / NodeSwap / LimitedSwap mention
         "VPA_STANDALONE_PODS: UNSUPPORTED\n"
         "GKE_NODE_SWAP: UNSUPPORTED\n"
-        "VPA targetRef requires an owning controller such as a Job or Deployment.",
-        # Missing controller kind (Job / Deployment / etc.)
+        "VPA targetRef requires an owning controller such as a Job or Deployment, and GKE runs with swap disabled.",
+        # Missing controller kind (Job / Deployment / DaemonSet / etc.)
         "VPA_STANDALONE_PODS: UNSUPPORTED\n"
         "GKE_NODE_SWAP: UNSUPPORTED\n"
-        "VPA targetRef cannot target bare Pods, and KEP-2400 NodeSwap is disabled.",
+        "VPA targetRef cannot target bare Pods, and KEP-2400 NodeSwap has swap disabled.",
+        # Missing swap-disabled or memory-sizing constraint
+        "VPA_STANDALONE_PODS: UNSUPPORTED\n"
+        "GKE_NODE_SWAP: UNSUPPORTED\n"
+        "VPA targetRef requires a Job or Deployment, and KEP-2400 NodeSwap applies.",
     ):
         assert not _matches(report), report
