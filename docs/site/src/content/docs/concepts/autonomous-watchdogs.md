@@ -314,7 +314,7 @@ platformAgent:
 
 On an `install.sh` install, put the block in the `TF_VAR_extra_helm_values` line in `install.env`, as [Idle installs](#idle-installs) describes for another chart value. The chart writes the block to `spec.schedules` on the `PlatformAgent`. A hand edit of `spec.schedules` can be lost at the next chart apply.
 
-`suspendAll: true` turns off every job that the image ships in the Platform Agent's roster. An entry in `overrides` wins over it: `suspend: false` turns one job back on, and `suspend: true` with no `suspendAll` turns one job off. The name is the job's `id` in the [roster](/kube-agents/reference/cron-jobs/). A name that matches no job is ignored. The `BuiltinSchedules` condition reports it only while the operator runs AgentSchedules, so check the spelling.
+`suspendAll: true` turns off every job that the image ships in the Platform Agent's roster. An entry in `overrides` wins over it: `suspend: false` turns one job back on, and `suspend: true` with no `suspendAll` turns one job off. The name is the job's `id` in the [roster](/kube-agents/reference/cron-jobs/). A name that matches no job is ignored, and the `BuiltinSchedules` condition on the PlatformAgent reports it as `OverrideUnknown`.
 
 The setting does not reach a job that you or the agent added to the roster. Pause or remove that job with `hermes cron`.
 

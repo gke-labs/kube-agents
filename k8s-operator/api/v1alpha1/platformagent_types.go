@@ -122,8 +122,8 @@ type PlatformAgentSchedulesSpec struct {
 	// entry under its job id, applied when the agent pod restarts; suspend:
 	// false does not start a job the image ships disabled. An entry naming no
 	// built-in and no such job is ignored, and is reported on the
-	// PlatformAgent's BuiltinSchedules condition while the operator runs
-	// AgentSchedules. A run-now-only
+	// PlatformAgent's BuiltinSchedules condition, whether or not the
+	// operator runs AgentSchedules. A run-now-only
 	// built-in, such as onboarding, takes only suspend: true, which stops
 	// the operator from starting its run; suspend: false is refused and
 	// reported, since it would put the schedule on its nominal cron.
