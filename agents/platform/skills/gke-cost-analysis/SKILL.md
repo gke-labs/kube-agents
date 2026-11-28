@@ -179,14 +179,16 @@ billing data specifically to GKE costs.
 
 ## On a kube-agents install
 
-- **No ungrounded dollar figures; use BigQuery export or `cloud_billing_pricing.py` for comparative SKU pricing.**
-  For fleet-wide waste audits (`fleet_wide_cost_analysis_sop.md`) and general fleet waste sweeps
-  (`fleet_waste.py`), report strictly in resource units (vCPU, GiB, nodes, disks) with no dollar or
-  percentage figures. For interactive requests that explicitly compare VM machine families (`n1`,
-  `e2`, `n2`, `n2d`, `n4`, `c3`, `c4`), GKE Standard vs. Enterprise management tiers, or a buffered
-  GKE Standard node pool vs. GKE Autopilot pod-request billing: use the BigQuery billing export
-  queries above when an accessible export table is configured; when no BigQuery billing export is
-  configured or accessible, run `python3 /opt/data/scripts/cloud_billing_pricing.py` (for example,
+- **No ungrounded dollar figures; use `cloud_billing_pricing.py` for comparative SKU list pricing.**
+  The sandbox has no `bq` CLI or BigQuery relay route, so do not run `bq` commands yourself; the
+  BigQuery SQL queries above are for the user to run against their billing export (or use exported
+  figures the user provides in the request). For fleet-wide waste audits
+  (`fleet_wide_cost_analysis_sop.md`) and general fleet waste sweeps (`fleet_waste.py`), report
+  strictly in resource units (vCPU, GiB, nodes, disks) with no dollar or percentage figures. For
+  interactive requests that explicitly compare VM machine families (`n1`, `e2`, `n2`, `n2d`, `n4`,
+  `c3`, `c4`), GKE Standard vs. Enterprise management tiers, or a buffered GKE Standard node pool
+  vs. GKE Autopilot pod-request billing: when the user has not provided BigQuery billing export
+  data, run `python3 /opt/data/scripts/cloud_billing_pricing.py` (for example,
   `python3 /opt/data/scripts/cloud_billing_pricing.py --region <region> --machine-types <types> --nodes <n> --standard-machine <type> --pod-vcpu <vcpu> --pod-memory-gib <gib>`,
   adding `--skus-json <path>` when a SKU fixture file is provided) and report the helper's regional
   Cloud Billing Catalog SKU list-price hourly (`$/hr`), monthly (`$/mo` at 730 hours/month), dollar

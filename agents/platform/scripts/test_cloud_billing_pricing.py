@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -34,14 +35,16 @@ class FakeApiResponse:
 
 
 class FakeApiSession:
-    """Stub ApiSession recording GET URLs and returning canned responses."""
+    """Stub ApiSession recording GET URLs and timeouts and returning canned responses."""
 
     def __init__(self, responses: list[FakeApiResponse]) -> None:
         self.responses = list(responses)
         self.urls: list[str] = []
+        self.timeouts: list[float | None] = []
 
-    def get(self, url: str) -> FakeApiResponse:
+    def get(self, url: str, timeout: float | None = None) -> FakeApiResponse:
         self.urls.append(url)
+        self.timeouts.append(timeout)
         if not self.responses:
             return FakeApiResponse(500, {"error": "exhausted responses"})
         return self.responses.pop(0)
@@ -136,7 +139,7 @@ class CloudBillingPricingUnitTest(unittest.TestCase):
         assert monthly_rate is not None
         self.assertAlmostEqual(2.8762 / 730.0, monthly_rate.hourly_usd, places=6)
 
-    def test_fetch_catalog_services_and_skus_paginate_over_api_session(self) -> None:
+    def test_fetch_catalog_services_and_skus_paginate_over_api_session_with_timeout(self) -> None:
         session = FakeApiSession(
             [
                 FakeApiResponse(
@@ -167,18 +170,20 @@ class CloudBillingPricingUnitTest(unittest.TestCase):
                 ),
             ]
         )
-        services = pricing.fetch_catalog_services(session, page_size=50)
+        services = pricing.fetch_catalog_services(session, page_size=50, timeout=15.0)
         self.assertEqual(2, len(services))
         self.assertIn("https://cloudbilling.googleapis.com/v1/services?pageSize=50", session.urls[0])
         self.assertIn("pageToken=page-2", session.urls[1])
+        self.assertEqual([15.0, 15.0], session.timeouts[:2])
 
-        skus = pricing.fetch_service_skus(session, "6F81-5844-456A", page_size=100, max_pages=2)
+        skus = pricing.fetch_service_skus(session, "6F81-5844-456A", page_size=100, max_pages=2, timeout=20.0)
         self.assertEqual(2, len(skus))
         self.assertIn(
             "https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus?currencyCode=USD&pageSize=100",
             session.urls[2],
         )
         self.assertIn("pageToken=sku-page-2", session.urls[3])
+        self.assertEqual([20.0, 20.0], session.timeouts[2:4])
 
     def test_fetch_service_skus_raises_pricing_error_on_broker_refusal(self) -> None:
         session = FakeApiSession(
@@ -187,6 +192,114 @@ class CloudBillingPricingUnitTest(unittest.TestCase):
         with self.assertRaises(pricing.PricingError) as ctx:
             pricing.fetch_service_skus(session, "6F81-5844-456A")
         self.assertIn("HTTP 403", str(ctx.exception))
+
+    def test_classify_sku_ignores_noisy_non_standard_catalog_skus(self) -> None:
+        noise_skus = [
+            {
+                "skuId": "NOISE-EXT-RAM",
+                "description": "N2 Extended Memory Ram running in Americas",
+                "category": {"resourceGroup": "N2", "usageType": "OnDemand"},
+                "serviceRegions": ["us-central1"],
+                "pricingInfo": [
+                    {
+                        "pricingExpression": {
+                            "usageUnit": "GiBy.h",
+                            "tieredRates": [{"unitPrice": {"currencyCode": "USD", "units": "0", "nanos": 99999000}}],
+                        }
+                    }
+                ],
+            },
+            {
+                "skuId": "NOISE-CONF-CPU",
+                "description": "Confidential N2D AMD Instance Core running in Americas",
+                "category": {"resourceGroup": "N2D", "usageType": "OnDemand"},
+                "serviceRegions": ["us-central1"],
+                "pricingInfo": [
+                    {
+                        "pricingExpression": {
+                            "usageUnit": "h",
+                            "tieredRates": [{"unitPrice": {"currencyCode": "USD", "units": "0", "nanos": 88888000}}],
+                        }
+                    }
+                ],
+            },
+            {
+                "skuId": "NOISE-CUSTOM-CPU",
+                "description": "N2 Custom Instance Core running in Americas",
+                "category": {"resourceGroup": "N2", "usageType": "OnDemand"},
+                "serviceRegions": ["us-central1"],
+                "pricingInfo": [
+                    {
+                        "pricingExpression": {
+                            "usageUnit": "h",
+                            "tieredRates": [{"unitPrice": {"currencyCode": "USD", "units": "0", "nanos": 77777000}}],
+                        }
+                    }
+                ],
+            },
+            {
+                "skuId": "NOISE-AP-PERF",
+                "description": "Autopilot Performance Pod mCPU Requests (us-central1)",
+                "category": {"resourceGroup": "GKEAutopilotPods", "usageType": "OnDemand"},
+                "serviceRegions": ["us-central1"],
+                "pricingInfo": [
+                    {
+                        "pricingExpression": {
+                            "usageUnit": "1000.mCPU.h",
+                            "tieredRates": [{"unitPrice": {"currencyCode": "USD", "units": "0", "nanos": 99000000}}],
+                        }
+                    }
+                ],
+            },
+            {
+                "skuId": "NOISE-AP-STORAGE",
+                "description": "Autopilot Pod Ephemeral Storage Requests (us-central1)",
+                "category": {"resourceGroup": "GKEAutopilotPods", "usageType": "OnDemand"},
+                "serviceRegions": ["us-central1"],
+                "pricingInfo": [
+                    {
+                        "pricingExpression": {
+                            "usageUnit": "GiBy.h",
+                            "tieredRates": [{"unitPrice": {"currencyCode": "USD", "units": "0", "nanos": 55000000}}],
+                        }
+                    }
+                ],
+            },
+        ]
+        catalog = pricing.extract_catalog_rates(
+            [*noise_skus, *pricing.REFERENCE_US_CENTRAL1_SKUS],
+            "us-central1",
+            pricing.PRICING_SOURCE_CATALOG_FIXTURE,
+        )
+        self.assertEqual("6F81-N2-RAM-OD-USC1", catalog.vm_rates[("n2", "on-demand", "ram")].sku_id)
+        self.assertEqual("6F81-N2-CORE-OD-USC1", catalog.vm_rates[("n2", "on-demand", "cpu")].sku_id)
+        self.assertEqual("6F81-N2D-CORE-OD-USC1", catalog.vm_rates[("n2d", "on-demand", "cpu")].sku_id)
+        self.assertEqual(
+            "CCD8-GKE-AUTOPILOT-CPU-OD-USC1",
+            catalog.autopilot_rates[("on-demand", "autopilot_pod_cpu")].sku_id,
+        )
+        self.assertEqual(
+            "CCD8-GKE-AUTOPILOT-RAM-OD-USC1",
+            catalog.autopilot_rates[("on-demand", "autopilot_pod_ram")].sku_id,
+        )
+
+    def test_parse_machine_shape_rejects_conflicting_overrides_and_custom_shapes(self) -> None:
+        with self.assertRaises(pricing.PricingError) as ctx_vcpu:
+            pricing.parse_machine_shape("n2-standard-8", override_vcpu=16.0)
+        self.assertIn("Cannot override --vcpu", str(ctx_vcpu.exception))
+
+        with self.assertRaises(pricing.PricingError) as ctx_mem:
+            pricing.parse_machine_shape("n2-standard-8", override_memory_gib=64.0)
+        self.assertIn("Cannot override --memory-gib", str(ctx_mem.exception))
+
+        with self.assertRaises(pricing.PricingError) as ctx_custom:
+            pricing.parse_machine_shape("n2-custom-8-32768")
+        self.assertIn("Unrecognized or custom machine type", str(ctx_custom.exception))
+
+        bare_shape = pricing.parse_machine_shape("n2", override_vcpu=16.0)
+        self.assertEqual("n2-standard-16", bare_shape.machine_type)
+        self.assertEqual(16.0, bare_shape.vcpu)
+        self.assertEqual(64.0, bare_shape.memory_gib)
 
     def test_vm_family_comparison_across_all_supported_families(self) -> None:
         catalog = pricing.resolve_regional_catalog("us-central1", offline=True)
@@ -207,26 +320,22 @@ class CloudBillingPricingUnitTest(unittest.TestCase):
         rows = {row["family"]: row for row in vm_comp["comparisons"]}
         self.assertEqual(set(pricing.SUPPORTED_VM_FAMILIES), set(rows))
 
-        # n1-standard-8: 8 vCPU * 0.031611 + 30 GiB * 0.004237 = 0.379998/node/hr -> 4 nodes = 1.519992/hr, $1109.59/mo
         self.assertEqual(30.0, rows["n1"]["memory_gib_per_node"])
         self.assertAlmostEqual(1.5200, rows["n1"]["pool_hourly_usd"], places=4)
         self.assertAlmostEqual(1109.59, rows["n1"]["pool_monthly_usd"], places=2)
         self.assertEqual(0.0, rows["n1"]["delta_percent"])
 
-        # n2-standard-8: 8 vCPU * 0.031611 + 32 GiB * 0.004237 = 0.388472/node/hr -> 4 nodes = 1.553888/hr, $1134.34/mo (+2.23%)
         self.assertEqual(32.0, rows["n2"]["memory_gib_per_node"])
         self.assertAlmostEqual(1.5539, rows["n2"]["pool_hourly_usd"], places=4)
         self.assertAlmostEqual(1134.34, rows["n2"]["pool_monthly_usd"], places=2)
         self.assertAlmostEqual(24.74, rows["n2"]["delta_pool_monthly_usd"], places=2)
         self.assertAlmostEqual(2.23, rows["n2"]["delta_percent"], places=2)
 
-        # n4-standard-8: 8 vCPU * 0.029880 + 32 GiB * 0.003940 = 0.365120/node/hr -> 4 nodes = 1.460480/hr, $1066.15/mo (-3.92%)
         self.assertAlmostEqual(1.4605, rows["n4"]["pool_hourly_usd"], places=4)
         self.assertAlmostEqual(1066.15, rows["n4"]["pool_monthly_usd"], places=2)
         self.assertAlmostEqual(-43.44, rows["n4"]["delta_pool_monthly_usd"], places=2)
         self.assertAlmostEqual(-3.92, rows["n4"]["delta_percent"], places=2)
 
-        # e2-standard-8 and n2d-standard-8 are lower than n1-standard-8; c3 and c4 are higher.
         self.assertLess(rows["e2"]["pool_monthly_usd"], rows["n1"]["pool_monthly_usd"])
         self.assertLess(rows["n2d"]["pool_monthly_usd"], rows["n1"]["pool_monthly_usd"])
         self.assertGreater(rows["c3"]["pool_monthly_usd"], rows["n2"]["pool_monthly_usd"])
@@ -245,6 +354,12 @@ class CloudBillingPricingUnitTest(unittest.TestCase):
         self.assertLess(rows["n2"]["node_hourly_usd"], 0.12)
         self.assertLess(rows["n4"]["node_hourly_usd"], rows["n2"]["node_hourly_usd"])
 
+    def test_regional_reference_estimate_marks_source_and_sku_ids_distinctly(self) -> None:
+        catalog = pricing.resolve_regional_catalog("europe-west1", offline=True)
+        self.assertEqual(pricing.PRICING_SOURCE_CATALOG_REGIONAL_ESTIMATE, catalog.pricing_source)
+        n2_cpu_sku = catalog.vm_rates[("n2", "on-demand", "cpu")]
+        self.assertTrue(n2_cpu_sku.sku_id.startswith(pricing.REGIONAL_ESTIMATE_SKU_PREFIX))
+
     def test_gke_tier_comparison_standard_vs_enterprise(self) -> None:
         catalog = pricing.resolve_regional_catalog("us-central1", offline=True)
         tier_comp = pricing.compute_tier_comparison(catalog=catalog, clusters=3)
@@ -255,9 +370,8 @@ class CloudBillingPricingUnitTest(unittest.TestCase):
         self.assertAlmostEqual(876.00, tier_comp["enterprise"]["delta_monthly_usd"], places=2)
         self.assertAlmostEqual(400.0, tier_comp["enterprise"]["delta_percent"], places=2)
 
-    def test_standard_vs_autopilot_mode_comparison(self) -> None:
+    def test_standard_vs_autopilot_mode_comparison_and_missing_mgmt_fee_error(self) -> None:
         catalog = pricing.resolve_regional_catalog("us-central1", offline=True)
-        # At 24 vCPU / 96 GiB requested on a 4-node n2-standard-8 pool (75% utilization), Autopilot is slightly cheaper.
         mode_75 = pricing.compute_mode_comparison(
             catalog=catalog,
             standard_machine_type="n2-standard-8",
@@ -271,7 +385,6 @@ class CloudBillingPricingUnitTest(unittest.TestCase):
         self.assertAlmostEqual(-9.73, mode_75["autopilot_pods"]["delta_monthly_usd"], places=2)
         self.assertAlmostEqual(-0.86, mode_75["autopilot_pods"]["delta_percent"], places=2)
 
-        # At 30 vCPU / 120 GiB requested on a 4-node n2-standard-8 pool (93.75% utilization), Standard is cheaper.
         mode_94 = pricing.compute_mode_comparison(
             catalog=catalog,
             standard_machine_type="n2-standard-8",
@@ -281,6 +394,24 @@ class CloudBillingPricingUnitTest(unittest.TestCase):
         )
         self.assertEqual("GKE Standard", mode_94["lower_cost_mode"])
         self.assertGreater(mode_94["autopilot_pods"]["monthly_usd"], mode_94["standard_pool"]["monthly_usd"])
+
+        catalog_without_mgmt = pricing.RegionalCatalog(
+            region=catalog.region,
+            pricing_source=catalog.pricing_source,
+            vm_rates=catalog.vm_rates,
+            gke_tier_rates={},
+            autopilot_rates=catalog.autopilot_rates,
+        )
+        with self.assertRaises(pricing.PricingError) as ctx:
+            pricing.compute_mode_comparison(
+                catalog=catalog_without_mgmt,
+                standard_machine_type="n2-standard-8",
+                nodes=4,
+                pod_vcpu_requests=24.0,
+                pod_memory_gib_requests=96.0,
+                include_management_fee=True,
+            )
+        self.assertIn("Missing GKE Standard cluster management fee SKU", str(ctx.exception))
 
     def test_cli_reads_skus_json_fixture_and_renders_markdown_and_json(self) -> None:
         fixture_payload = {"skus": list(pricing.REFERENCE_US_CENTRAL1_SKUS)}
@@ -358,16 +489,35 @@ class CloudBillingPricingUnitTest(unittest.TestCase):
                 self.assertIn("VERDICT: ERROR", stdout_buf.getvalue())
                 self.assertIn("ERROR:", stderr_buf.getvalue())
 
-    def test_require_live_uses_api_session_and_fails_closed_when_unavailable(self) -> None:
+    def test_require_live_resolves_services_and_skus_and_checks_exec_url(self) -> None:
         fake_session = FakeApiSession(
             [
+                FakeApiResponse(
+                    200,
+                    {
+                        "services": [
+                            {"serviceId": "6F81-5844-456A", "displayName": "Compute Engine"},
+                            {"serviceId": "CCD8-9BF1-090E", "displayName": "Kubernetes Engine"},
+                        ]
+                    },
+                ),
                 FakeApiResponse(200, {"skus": list(pricing.REFERENCE_US_CENTRAL1_SKUS)}),
                 FakeApiResponse(200, {"skus": list(pricing.REFERENCE_US_CENTRAL1_SKUS)}),
             ]
         )
         catalog = pricing.resolve_regional_catalog("us-central1", require_live=True, session=fake_session)
         self.assertEqual(pricing.PRICING_SOURCE_CATALOG_LIVE, catalog.pricing_source)
-        self.assertEqual(2, len(fake_session.urls))
+        self.assertEqual(3, len(fake_session.urls))
+        self.assertIn("/v1/services?pageSize=5000", fake_session.urls[0])
+        self.assertIn("/v1/services/6F81-5844-456A/skus?currencyCode=USD&pageSize=5000", fake_session.urls[1])
+        self.assertIn("/v1/services/CCD8-9BF1-090E/skus?currencyCode=USD&pageSize=5000", fake_session.urls[2])
+
+        with mock.patch.dict(os.environ, {"CREDENTIAL_PROXY_EXEC_URL": "http://127.0.0.1:8765"}, clear=True):
+            self.assertTrue(pricing._broker_relay_configured())
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(pricing._broker_relay_configured())
+            with self.assertRaises(pricing.PricingError):
+                pricing.resolve_regional_catalog("us-central1", require_live=True)
 
         failing_session = FakeApiSession([FakeApiResponse(503, {"error": "unavailable"})])
         with self.assertRaises(pricing.PricingError):
