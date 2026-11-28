@@ -133,9 +133,10 @@ type Entry struct {
 	// Requester, Interactive and ScheduledRun are the run claims (#4685,
 	// Track 7), bound as Trigger is: profile.run is refused unless the
 	// request names each of them equal to the grant's, and a hop carries
-	// Requester and ScheduledRun unchanged and may keep Interactive only
-	// from an interactive parent. Requester is the verified human who
-	// started the chain; Interactive says a human turn is at its root; and
+	// Requester and ScheduledRun unchanged and never carries Interactive,
+	// which is a root grant's alone (the human's own turn). Requester is the
+	// verified human who started the chain; Interactive says this grant is
+	// that human's own turn; and
 	// ScheduledRun names the user schedule a run belongs to. Requester and
 	// Interactive are independent: a user schedule's run carries its
 	// creator as Requester with ScheduledRun and without Interactive.
@@ -278,11 +279,13 @@ func (e Entry) Validate() error {
 		return refuse("entry is interactive and names a trigger")
 	case e.Interactive && e.ScheduledRun != nil:
 		return refuse("entry is interactive and names a scheduled run")
-	case e.Interactive && e.Tier == TierUnattended:
+	// By verb set, not name: an unattended-mode tier is the one without
+	// task.execute, whatever an install named it (IsInteractiveProfileTier).
+	case e.Interactive && !t.verbs[e.Tier].has(VerbTaskExecute):
 		return refuse("entry is interactive at the unattended tier")
 	case e.ScheduledRun != nil && e.Trigger != nil:
 		return refuse("entry names both a scheduled run and a trigger")
-	case e.ScheduledRun != nil && e.Tier == TierUnattended:
+	case e.ScheduledRun != nil && !t.verbs[e.Tier].has(VerbTaskExecute):
 		return refuse("entry names a scheduled run at the unattended tier")
 	case e.Requester != nil && e.Requester.validate() != nil:
 		return refuse("entry carries a requester whose shape is not valid")

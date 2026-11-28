@@ -119,7 +119,7 @@ func TestTheRunClaimsRefuseBadShapes(t *testing.T) {
 	}
 }
 
-// A hop may keep or drop interactive but never gain it, and carries its
+// A hop never carries interactive (a root grant's alone), and carries its
 // parent's requester and scheduled run unchanged.
 func TestAHopCarriesTheRunClaims(t *testing.T) {
 	hopOf := func(parent Entry, edit func(*Entry)) Entry {
@@ -336,4 +336,19 @@ func TestAnAllowedProfileRunSaysItCheckedTheRunClaimsResponse(t *testing.T) {
 	if err != nil || !strings.Contains(string(b), `"runClaimsChecked":true`) {
 		t.Fatalf("the field is not on the wire: %s %v", b, err)
 	}
+}
+
+// TestAnUnattendedModeTierUnderAnotherNameTakesNoInteractiveOrScheduledRun:
+// a tier an install loads in unattended mode, whatever it is named, is
+// unattended (no task.execute), so neither run claim validates there.
+func TestAnUnattendedModeTierUnderAnotherNameTakesNoInteractiveOrScheduledRun(t *testing.T) {
+	restoreTiers(t)
+	LoadTiers([]TierDefinition{{Name: "read", Mode: TierModeInteractive}, {Name: "nightly", Mode: TierModeUnattended}})
+	base := Entry{Tier: "nightly", Scope: "project/P", Delegate: podA, Profile: "tse"}
+	interactive := base
+	interactive.Interactive, interactive.Requester = true, ptr(testRequester)
+	mustRefuse(t, interactive.Validate(), "interactive at the unattended tier")
+	scheduled := base
+	scheduled.Requester, scheduled.ScheduledRun = ptr(testRequester), ptr(testScheduledRun)
+	mustRefuse(t, scheduled.Validate(), "scheduled run at the unattended tier")
 }
