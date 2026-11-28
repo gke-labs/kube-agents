@@ -734,6 +734,10 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          pre-flight validator (n1/e2/n2/n2d/c3/n4/c4 -> n2,
 #                          n2d, n4, c3, c4) for gke-compute-classes,
 #                          gcp-config-connector and gcp-terraform (#5733)
+#   cloud_billing_pricing.py  read-only Cloud Billing Catalog SKU list-price
+#                          comparison helper (VM families, GKE tiers, Standard
+#                          vs. Autopilot) for gke-cost-analysis,
+#                          gke-cost-optimization and gke-rightsizing-checks (#5735)
 #
 # agents/platform/scripts/test_sandbox_delivery.py holds this list to the agents'
 # instructions: a skill that starts calling a shared script the sandbox does not
@@ -784,6 +788,7 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/findings_queue.py \
      agents/platform/scripts/untrusted_text.py \
      agents/platform/scripts/machine_family_preflight.py \
+     agents/platform/scripts/cloud_billing_pricing.py \
      /opt/defaults/scripts/
 # automation_rules.py reads the kinds of fix from the fix-recipe registry, a
 # package with one directory per kind, so it is its own COPY: a directory in the

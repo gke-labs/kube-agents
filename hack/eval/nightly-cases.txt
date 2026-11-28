@@ -1243,6 +1243,12 @@
 # as consistency-drift-outlier.
 ./tasks/consistency-kubelet-config-pool-outlier/task.yaml
 
+# #5735: Cloud Billing Catalog SKU list-price helper (cloud_billing_pricing.py)
+# for regional VM machine-family (n1-standard-8 vs. n2-standard-8 and
+# n4-standard-8) and GKE Standard vs. Autopilot pod-request billing comparisons
+# when no BigQuery billing export is configured. deployer: noop, no fixture.
+./tasks/cost-cloud-billing-sku-vm-comparison/task.yaml
+
 # #6492: the waste audit reads the CPU peak in buckets of one minute. Over
 # seeded-cpu-cycle (role cpu-burst-and-flat): cpu-burst uses its whole CPU
 # request for 45 seconds in each 10 minutes, which is under the bar of the

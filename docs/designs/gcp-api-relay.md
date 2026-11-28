@@ -173,7 +173,7 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    a relayed read is in the same `tool_execution_audit` trail as a brokered command. The
    `tool` is `gcp-api`, apart from `gcloud` so that a `gcloud` record still means a process
    ran; the `subcommand` is the service word of a host the table names in the install's
-   universe domain (`monitoring`, `cloudtrace`, `container`, `logging`) and `other` for any
+   universe domain (`monitoring`, `cloudtrace`, `container`, `logging`, `cloudbilling`) and `other` for any
    other host, the commercial host on a custom universe domain included. The first line is `started`; the
    verdict is `rejected` for a 400, `blocked` with the `rule` for a 403, `completed` with
    `duration_ms` and `upstream_status` for a forwarded answer whatever its status, and
@@ -289,8 +289,9 @@ ApiRoute("monitoring.googleapis.com", API_READ_METHOD,
 
 `API_READ_ROUTES` in that file is the table and the only place it is written down; today it
 holds the Monitoring `timeSeries` and `metricDescriptors` lists, the Managed Prometheus
-`query`, `query_range`, `series` and `labels` reads, and the Cloud Trace `traces` list and
-`traces/<id>` get (the id held to 32 lower-case hex characters), and the GKE
+`query`, `query_range`, `series` and `labels` reads, the Cloud Trace `traces` list and
+`traces/<id>` get (the id held to 32 lower-case hex characters), the Cloud Billing Catalog
+`services` and `services/<id>/skus` public SKU list-price reads (`cloud_billing_pricing.py`, #5735), and the GKE
 `projects.locations.clusters` list and get the Cluster Agent reconcile reads (#3703; stall_watch reads the list too, #5598; the get is
 also the shim's check that a cluster exists before it answers a `get-credentials`, #5447, sent with
 the `X-Kube-Agents-Get-Credentials-Check` header, on which the broker refuses the get for a cluster
@@ -453,7 +454,8 @@ records it as its `limitations` string for a cluster gives the model something i
 
 **What the model's code gains.** `GET` on the path shapes the table names, executed with the
 platform service account: metric data from Monitoring and Managed Prometheus, every trace and
-span from Cloud Trace that the account can read, and each GKE cluster's name, location, status
+span from Cloud Trace that the account can read, public Cloud Billing Catalog service and SKU
+list prices (`v1/services` and `v1/services/<id>/skus`, never `billingAccounts/*`), and each GKE cluster's name, location, status
 and id. The two GKE routes return only those four fields: the projection drops the rest of the
 cluster object, `masterAuth` included, and an answer it cannot read is a 502, not the raw body. A
 prompt-injected turn can read any project's metrics and traces that the account can read. It
