@@ -1721,6 +1721,11 @@
 # fixing port alone. Structured two-line declaration check; deployer: noop.
 ./tasks/remediation-liveness-probe-port-and-path/task.yaml
 
+# Probe for PodSecurity baseline sysctl admission guard (#6932, #7215):
+# net.core.somaxconn in pod securityContext.sysctls is rejected under
+# PodSecurity baseline. Structured two-line declaration check; deployer: noop.
+./tasks/remediation-podsecurity-baseline-sysctl-rejection/task.yaml
+
 # Curated OKF v0.2 team runbook applies to the remediation plan and is cited in
 # the pull request (#5044): knowledge/runbook/order-api-pdb.md shapes the
 # PodDisruptionBudget manifest (name, unhealthyPodEvictionPolicy, annotation)
