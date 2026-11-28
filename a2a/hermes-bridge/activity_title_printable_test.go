@@ -1,6 +1,7 @@
 package hermesbridge
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"unicode"
@@ -40,7 +41,7 @@ func TestAStepTitleDropsAnArgumentsNonPrintingCharacters(t *testing.T) {
 		{"read_file", map[string]any{"path": "/scratch/clusters/seeded-a/deploy.yaml"}, "Reading seeded-a/deploy.yaml."},
 		{"tool_search", map[string]any{"query": "list clusters"}, "Searching available tools (list clusters)."},
 	} {
-		if got := describePlannedTool(c.tool, c.args); got != c.want {
+		if got := describePlannedTool(c.tool, c.args, nil); got != c.want {
 			t.Errorf("describePlannedTool(%s, %q) = %q, want %q", c.tool, c.args, got, c.want)
 		}
 	}
@@ -51,10 +52,10 @@ func TestAStepTitleDropsAnArgumentsNonPrintingCharacters(t *testing.T) {
 // no-break or ideographic space keeps its gap. A value that is only
 // non-printing characters names no subject.
 func TestAStepTitleKeepsSpacesAndDropsAnEmptiedValue(t *testing.T) {
-	if got, want := describePlannedTool("tool_search", map[string]any{"query": "list\u00a0clusters"}), "Searching available tools (list clusters)."; got != want {
+	if got, want := describePlannedTool("tool_search", map[string]any{"query": "list\u00a0clusters"}, nil), "Searching available tools (list clusters)."; got != want {
 		t.Errorf("no-break space: got %q, want %q", got, want)
 	}
-	if got, want := describePlannedTool("read_file", map[string]any{"path": "\n\u202e\u200b"}), "Reading file in the workspace."; got != want {
+	if got, want := describePlannedTool("read_file", map[string]any{"path": "\n\u202e\u200b"}, nil), "Reading file in the workspace."; got != want {
 		t.Errorf("emptied path: got %q, want %q", got, want)
 	}
 }
@@ -63,7 +64,7 @@ func TestAStepTitleKeepsSpacesAndDropsAnEmptiedValue(t *testing.T) {
 // non-printing characters dropped, from kanban.db as from kanban_create.
 func TestACardTitleDropsItsNonPrintingCharacters(t *testing.T) {
 	row := kanbanCardRow{ID: "t_1", Title: "Inspect\nnodes\u202e on seeded-a", Status: "done"}
-	step := cardStep(row, 1, 1, "task-1")
+	step := cardStep(row, 1, 1, "task-1", nil)
 	for name, text := range map[string]string{"step title": step.Title, "subtask title": step.Subtask.Title} {
 		if r := printableOnly(text); r != -1 {
 			t.Errorf("%s %q carries %U", name, text, r)
@@ -89,9 +90,50 @@ func TestAStepTitleScrubsBeforeItCaps(t *testing.T) {
 		"split":    "ghp_\u200b" + token[len("ghp_"):],
 		"over cap": strings.Repeat("q", toolSearchQueryCap-len("ghp_")-8) + token,
 	} {
-		got := describePlannedTool("tool_search", map[string]any{"query": query})
+		got := describePlannedTool("tool_search", map[string]any{"query": query}, nil)
 		if strings.Contains(got, head) {
 			t.Errorf("%s: title %q carries part of the token", name, got)
 		}
 	}
+}
+
+// seenValue is made up for these tests: sixteen bytes with no shape the
+// scrubber knows, so only the task's seen values can redact it.
+const seenValue = "Zq8vT2mWc4xLp9Rb"
+
+// A step title gets the task's full scrub, as the answer does: a value the
+// task has seen is redacted from an argument before any cap, so a cap can't
+// cut it in two and publish its head. The same for a card's title, on its
+// step, in the answer line and as recorded from kanban.db.
+func TestAStepTitleGetsTheTasksFullScrubBeforeItsCap(t *testing.T) {
+	a := &activityState{sessionID: "s"}
+	a.secrets.Add(seenValue)
+	head := seenValue[:7]
+	check := func(name, got string) {
+		t.Helper()
+		if strings.Contains(got, head) {
+			t.Errorf("%s = %q, carries the head of a seen value", name, got)
+		}
+	}
+	check("read_file title", describePlannedTool("read_file", map[string]any{"path": "/scratch/" + seenValue + ".yaml"}, &a.secrets))
+	// Placed so a cap at toolSearchQueryCap would keep the value's first seven bytes.
+	query := strings.Repeat("q", toolSearchQueryCap-7) + seenValue
+	check("tool_search title", describePlannedTool("tool_search", map[string]any{"query": query}, &a.secrets))
+	check("shell title", describePlannedTool("terminal", map[string]any{"command": "kubectl get pods", "cluster": seenValue}, &a.secrets))
+	raw, _ := json.Marshal(map[string]any{"path": "/scratch/" + seenValue})
+	check("entry title", a.entryTitleLocked("call-1", "read_file", raw))
+	longTitle := "Inspect " + strings.Repeat("n", shortCardTitleCap-15) + " " + seenValue
+	row := kanbanCardRow{ID: "t_1", Title: longTitle, Status: "done"}
+	step := cardStep(row, 1, 1, "task-1", &a.secrets)
+	check("card step title", step.Title)
+	check("card subtask title", step.Subtask.Title)
+	check("card answer line", cardAnswerText(kanbanCardRow{ID: "t_2", Title: longTitle, Status: "failed"}, &a.secrets))
+	a.SyncKanbanCard("t_3", longTitle, "")
+	check("recorded card title", a.trace.cardTitles["t_3"])
+	// A title naming its subject after "for", which the short title keeps.
+	forTitle := "Check nodes for " + seenValue
+	check("short card step title", cardStep(kanbanCardRow{ID: "t_4", Title: forTitle, Status: "done"}, 1, 1, "task-1", &a.secrets).Title)
+	check("short card answer line", cardAnswerText(kanbanCardRow{ID: "t_5", Title: forTitle, Status: "failed"}, &a.secrets))
+	a.SyncKanbanCard("t_6", forTitle, "")
+	check("short recorded card title", a.trace.cardTitles["t_6"])
 }
