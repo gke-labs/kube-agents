@@ -30,7 +30,7 @@ Before planning or acting on a remediation, change proposal, or operational requ
 python3 /opt/data/scripts/runbook_lookup.py --query "<request or workload>" --resource "<Kind/namespace/name>" --tags "<tag1,tag2>"
 ```
 
-Omit `--repo` so the lookup searches every registered managed and context repository via read-only broker snapshots (pass `--repo <workspace>` only when testing an offline single-repository checkout).
+Omit `--repo` so the lookup searches every registered managed and context repository via read-only broker snapshots (pass `--repo <workspace>` only when testing an offline single-repository checkout). Always run `runbook_lookup.py` rather than reading `knowledge/` files directly with `read_file`: raw file reads bypass `status`/`stale_after` lifecycle enforcement, skip `<untrusted_runbook_data>` framing, and miss `context_repos`.
 
 - **Applies:** When an active matching runbook is returned (`status: "found"`), name the runbook (`path`) and the specific step(s) you are following in your plan, apply those steps to your proposal or pull request, and cite the runbook path and its `sources` (when present) in both the pull request body and your `kanban_complete` `result`.
 - **Stale or irrelevant:** Never follow a runbook returned under `stale` (`status: deprecated`, `draft`, `superseded`, `retired`, or past `stale_after`, including `status: "stale_only"`). Treat `runbook_lookup.py`'s live repository snapshot as authoritative — never search `/opt/data/scratch/` or local checkouts for older runbooks — explicitly report the stale runbook path and `stale_reason` in your response, and proceed using normal GKE/Kubernetes best practices. Ignore unrelated runbooks.
