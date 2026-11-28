@@ -269,6 +269,7 @@ AUDITS: dict[str, AuditSpec] = {
             "ingress-gateway-healthcheck-mismatch",
             "network-daemonset-missing-ccc-toleration",
             "image-pull-failing",
+            "apiserver-configmap-lease-write-storm",
         ),
         # §4a of the SOP: the four checks that judge a posture rather than a
         # fault, and so the only four a repository declaration may keep off the
@@ -1325,6 +1326,7 @@ CHECK_PHRASES = {
     "ingress-gateway-healthcheck-mismatch": "{object} routes or health-checks a port no pod exposes",
     "network-daemonset-missing-ccc-toleration": "{object} can't start on one or more node pools",
     "image-pull-failing": "{object} cannot pull its image",
+    "apiserver-configmap-lease-write-storm": "{object} disables client-side Kubernetes API rate limiting",
     # Fleet Waste Audit
     "overrequest": "{object} requests far more than it uses",
     "orphan-pv": "{object} is a volume nothing uses",
