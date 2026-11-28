@@ -320,7 +320,9 @@ The setting does not reach a job that you or the agent added to the roster. Paus
 
 The operator restarts the agent pod when the setting changes for a roster job, and the jobs change state at that start. A suspended job keeps its run history. When you turn jobs back on, the [catch-up spacing](#catch-ups-after-a-pause) applies, so the audits do not all start at once.
 
-You can still run a suspended job on demand, with `hermes cron run` or when you ask the agent in chat to run the job now. Hermes turns the job on for that run. The dispatcher turns the job off again on its first pass after the run completes, so the job does not go back on its schedule. If the requested run never completes, the job stays on until a later run of that job completes.
+You can still run a suspended job on demand, with `hermes cron run` or when you ask the agent in chat to run the job now. Hermes turns the job on for that run. The dispatcher turns the job off again on its first pass after the run completes, so the job does not go back on its schedule. If the requested run never completes, the job stays on until a later run of that job completes. The dispatcher also turns off a suspended job that you turn on with `hermes cron resume`; use an override to run one job on its schedule.
+
+The dispatcher runs inside `profile-cron-tick`. Under the experimental `platformFrontDoor` flag that job never fires, so a job that is run on demand stays on until the next pod restart.
 
 `suspendAll` also turns off the [helper jobs](#the-helper-jobs), which do work that chat requests depend on:
 

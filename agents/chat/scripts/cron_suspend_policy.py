@@ -36,7 +36,10 @@ image does not ship and a job somebody paused are not touched.
   (``cronjob(action='run')`` stamps no ``manual_run_at``).
 
 A job with neither is turned off. Its run state (``last_run_at``,
-``last_status``, ``next_run_at``) stays as Hermes left it.
+``last_status``, ``next_run_at``) stays as Hermes left it. The record does not
+say why the job was on, so one turned on another way (``hermes cron resume``)
+goes off again too: while the setting suspends a job, only a pending run keeps
+it on, and an override is how to run it on its schedule.
 
 A requested run that never completes (the worker refused it, or the process
 died) leaves ``manual_run_at`` behind, and the job stays on until a later run
@@ -49,7 +52,6 @@ read changes nothing and says so; so does a store lock that cannot be taken.
 
 from __future__ import annotations
 
-import json
 import os
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -124,13 +126,6 @@ def to_suspend(store: object, image: object, setting: dict, now: datetime, scaff
     ]
 
 
-def _read(path: Path) -> object | None:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-
-
 def apply(
     home: Path,
     now: datetime,
@@ -162,15 +157,20 @@ def apply(
     store_path = home / PROFILES_DIR / PLATFORM_PROFILE / CRON_DIR / JOBS_FILE_NAME
     if not store_path.is_file():
         return []
-    image = _read(IMAGE_ROSTER if image_roster is None else image_roster)
-    if not to_suspend(_read(store_path), image, setting, now, scaffold):
+    image_path = IMAGE_ROSTER if image_roster is None else image_roster
+    image = scaffold.read_json(image_path)
+    if _jobs_of(image) is None:
+        # Said, not skipped: without the image's roster nothing can be held off, which is the
+        # fault this policy exists to close.
+        return [f"{label}: cron suspend policy cannot read the image roster {image_path}; nothing changed"]
+    if not to_suspend(scaffold.read_json(store_path), image, setting, now, scaffold):
         return []  # a quiet minute costs no lock and no write
 
     watch = _LockWatch()
     with scaffold.cron_jobs_lock(store_path.parent, warn=watch):
         if watch.fell_open:
             return [f"{label}: cron suspend policy skipped this tick, the store lock is held ({watch.message})"]
-        store = _read(store_path)
+        store = scaffold.read_json(store_path)
         jobs = to_suspend(store, image, setting, now, scaffold)
         if not jobs:
             return []
@@ -181,6 +181,6 @@ def apply(
         except OSError as exc:
             return [f"{label}: cron suspend policy could not write the store ({exc}); nothing changed"]
     return [
-        f"{label}: suspended {_job_id(job)} again, its on-demand run is over and {SETTING_ENV} holds it off"
+        f"{label}: suspended {_job_id(job)} again, no run of it is pending and {SETTING_ENV} holds it off"
         for job in jobs
     ]

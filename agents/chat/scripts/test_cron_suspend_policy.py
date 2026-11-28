@@ -118,7 +118,7 @@ class FinishedRunTest(SuspendPolicyCase):
         self.assertEqual(
             lines,
             [
-                "platform: suspended compliance-audit again, its on-demand run is over "
+                "platform: suspended compliance-audit again, no run of it is pending "
                 f"and {csp.SETTING_ENV} holds it off"
             ],
         )
@@ -236,7 +236,11 @@ class PassThroughTest(SuspendPolicyCase):
 
     def test_no_store_no_image_roster_or_a_torn_store(self):
         self.image.unlink()
-        self.assert_untouched()
+        before = self.store.read_text()
+        lines = self.run_policy()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("cannot read the image roster", lines[0])
+        self.assertEqual(self.store.read_text(), before)
         self.ship(job("compliance-audit"))
         self.store.write_text("{torn", encoding="utf-8")
         self.assert_untouched()

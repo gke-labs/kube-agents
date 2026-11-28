@@ -1088,7 +1088,10 @@ An on-demand run turns a suspended job on: `cron.jobs.trigger_job` writes
 same `suspend_cron_jobs` rule, once the job carries no `manual_run_at` and no
 live `fire_claim`. Hermes removes both when the run completes, so the requested
 run happens once. A requested run that never completes leaves `manual_run_at`
-in place, and the job stays on until a later run completes.
+in place, and the job stays on until a later run completes. The record does
+not say why a job is on, so `hermes cron resume` on a suspended job is undone
+at the next tick as well. Under `platformFrontDoor`, where `profile-cron-tick`
+never fires, none of this runs.
 
 ## Retiring a watchdog
 
