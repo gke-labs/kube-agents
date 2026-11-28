@@ -258,8 +258,10 @@ func wakeDelegateTargets(t *testing.T, wakeDelegate, overflow bool) {
 		}
 		return
 	}
-	if wakeDelegate && !slices.Contains(targetNames(targets), targetPlatform) {
-		t.Fatalf("a wake that may delegate carried %v, want platform listed", targetNames(targets))
+	// A wake delegates only to an agent profile (delegateEntryCheck), so a
+	// granted wake's list leaves platform out.
+	if wakeDelegate && slices.Contains(targetNames(targets), targetPlatform) {
+		t.Fatalf("a wake that may delegate carried %v, want platform left out", targetNames(targets))
 	}
 }
 
@@ -464,5 +466,20 @@ func TestDelegateTargetsAdvertiseAWidthOverOne(t *testing.T) {
 		if _, err := lib.DelegateTargetsPart(got); err != nil {
 			t.Errorf("width %d: the list doesn't build a part: %v", tc.width, err)
 		}
+	}
+}
+
+// TestAWakesTargetsLeavePlatformOut: a wake's list drops platform and keeps
+// every profile; any other turn's list is unchanged.
+func TestAWakesTargetsLeavePlatformOut(t *testing.T) {
+	in := lib.DelegateTargets{WidthMax: 3, Targets: []lib.DelegateTarget{{Name: targetPlatform}, {Name: "cluster"}, {Name: "triage"}}}
+	if got := targetNames(wakeTargets(taskRoleWake, in)); !slices.Equal(got, []string{"cluster", "triage"}) {
+		t.Errorf("a wake's targets = %v, want the two profiles", got)
+	}
+	if got := wakeTargets(taskRoleWake, in).WidthMax; got != 3 {
+		t.Errorf("a wake's width = %d, want it kept", got)
+	}
+	if got := targetNames(wakeTargets("", in)); !slices.Equal(got, []string{targetPlatform, "cluster", "triage"}) {
+		t.Errorf("a human turn's targets = %v, want all three", got)
 	}
 }

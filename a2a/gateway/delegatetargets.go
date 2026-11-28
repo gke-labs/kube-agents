@@ -137,6 +137,23 @@ func (g *Gateway) delegateTargets(r TaskRequester, authors []TaskRequester, auth
 	return out
 }
 
+// wakeTargets is targets as a turn in role may use them: a wake delegates
+// only to an agent profile (delegateEntryCheck), so its list leaves
+// platform out. Any other turn's list is unchanged.
+func wakeTargets(role string, targets lib.DelegateTargets) lib.DelegateTargets {
+	if role != taskRoleWake {
+		return targets
+	}
+	kept := make([]lib.DelegateTarget, 0, len(targets.Targets))
+	for _, t := range targets.Targets {
+		if t.Name != targetPlatform {
+			kept = append(kept, t)
+		}
+	}
+	targets.Targets = kept
+	return targets
+}
+
 // advertisedWidth is the batch width a delegateTargets part offers: the
 // setting the delegation refuses a wider batch under (DelegationWidthMax, in
 // handleDelegateRequest), for a session parent and a profile parent alike.
