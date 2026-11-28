@@ -199,16 +199,7 @@ class TestGatewayMeetsTheCredentialShapesFixture(unittest.TestCase):
         for case in (c for c in self.cases if c["expect"] == "redact"):
             secret = case["secret"]
             fragments = {secret[i : i + FRAGMENT_LENGTH] for i in range(len(secret) - FRAGMENT_LENGTH + 1)}
-            for name, request, call_type, read_back in _shapes(case["text"]):
-                with self.subTest(case=case["id"], position=name):
-                    out = read_back(self._through_the_hook(request, call_type))
-                    self.assertNotIn(secret, out)
-                    self.assertEqual([], sorted(f for f in fragments if f in out), "a fragment of the secret survived")
-            for name, request, call_type, read_back in (
-                *_gemini_streaming_shapes(case["text"]),
-                *_gemini_snake_case_shapes(case["text"]),
-                *_core_agent_shapes(case["text"]),
-            ):
+            for name, request, call_type, read_back in self._every_shape(case["text"]):
                 with self.subTest(case=case["id"], position=name):
                     out = read_back(self._through_the_hook(request, call_type))
                     self.assertNotIn(secret, out)
