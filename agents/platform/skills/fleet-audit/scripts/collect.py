@@ -6159,41 +6159,16 @@ def _is_negative_qps(raw: str) -> bool:
     return math.isfinite(value) and value < 0
 
 
-def _container_arg_tokens(container: dict) -> list[str]:
-    """Tokens from `command` and `args`, expanding any inline shell `-c` script."""
-    raw = [str(t) for t in (container.get("command") or [])] + [
-        str(t) for t in (container.get("args") or [])
-    ]
-    if not raw:
-        return []
-    program = raw[0].rsplit(HOST_PATH_SEPARATOR, 1)[-1]
-    if program not in _INLINE_CODE_SHELLS:
-        return raw
-    options_with_value = _INLINE_OPTIONS_WITH_VALUE.get(SHELL_FAMILY, frozenset())
-    options_end = _INLINE_OPTIONS_END.get(SHELL_FAMILY, _DEFAULT_INLINE_OPTIONS_END)
-    skip_value = False
-    for i, token in enumerate(raw[1:], start=1):
-        if skip_value:
-            skip_value = False
-            continue
-        if token in options_end or not token.startswith(("-", "+")):
-            break
-        if token in options_with_value:
-            skip_value = True
-            continue
-        if not _SHELL_INLINE_FLAG_RE.fullmatch(token) or i + 1 >= len(raw):
-            continue
-        try:
-            words = shlex.split(raw[i + 1])
-        except ValueError:
-            return raw
-        return raw[: i + 1] + words + raw[i + 2 :]
-    return raw
-
-
 def _negative_qps_flags(container: dict) -> list[str]:
-    """Negative client QPS flags (`--kube-api-qps` or `--qps` < 0) on `container`."""
-    tokens = _container_arg_tokens(container)
+    """Negative client QPS flags (`--kube-api-qps` or `--qps` < 0) on `container`.
+
+    Reads `_resolve_argv(container).tokens` so inline `sh -c` command strings
+    and trailing `args` (including the seeded `state-sync-controller` fixture's
+    `command: ["sh", "-c", "exec sleep infinity"]`, `args: ["--kube-api-qps=-1"]`)
+    are scanned without duplicating `_resolve_argv`'s shell option parser or
+    misreading `args` as a shell command when `command` is omitted.
+    """
+    tokens = _resolve_argv(container).tokens
     found: list[str] = []
     i = 0
     while i < len(tokens):

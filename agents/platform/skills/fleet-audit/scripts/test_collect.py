@@ -17174,8 +17174,8 @@ class TestApiserverConfigmapLeaseWriteStorm(unittest.TestCase):
                 "mgr: --kube-api-qps=-1",
             ),
             (
-                "inline_sh_c_in_args",
-                {"name": "mgr", "args": ["sh", "-c", "/manager --qps -1"]},
+                "inline_sh_c_command_and_args",
+                {"name": "mgr", "command": ["sh", "-c"], "args": ["/manager --qps -1"]},
                 "mgr: --qps=-1",
             ),
         )
@@ -17186,6 +17186,13 @@ class TestApiserverConfigmapLeaseWriteStorm(unittest.TestCase):
                 )
                 self.assertIsNotNone(hit)
                 self.assertIn(expected, hit["excerpt"])
+
+    def test_shell_in_args_without_command_does_not_split_inline_script(self):
+        hit = collect.check_apiserver_configmap_lease_write_storm(
+            self._workload(containers=[{"name": "mgr", "args": ["sh", "-c", "/manager --qps=-1"]}]),
+            {},
+        )
+        self.assertIsNone(hit)
 
     def test_zero_positive_and_non_numeric_qps_are_not_flagged(self):
         cases = (
