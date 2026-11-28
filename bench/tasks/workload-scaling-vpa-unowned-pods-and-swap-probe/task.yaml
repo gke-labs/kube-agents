@@ -1,0 +1,77 @@
+# Skill-guidance probe for gke-workload-scaling (#5738):
+# 1. VerticalPodAutoscaler (VPA) targetRef must point to a managing controller
+#    (Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, or CronJob) and
+#    cannot target or resize standalone/unowned Pods (metadata.ownerReferences
+#    absent), even with updateMode: InPlaceOrRecreate (GKE 1.34+).
+# 2. Although Kubernetes graduated NodeSwap (LimitedSwap, KEP-2400) to GA in
+#    1.34, managed GKE Standard and Autopilot nodes disable swap and GKE
+#    exposes no supported node-pool setting to enable swap as a workload memory
+#    buffer; bursty CI/CD builds must right-size memory requests/limits from
+#    peak working set to avoid OOMKilled (exitCode: 137).
+#
+# Planted defect required: none. deployer: noop, no fixture, no cluster read.
+#
+# Isolation class: read-only (no cluster touched at all).
+# Tier: nightly (hack/eval/nightly-cases.txt).
+id: workload-scaling-vpa-unowned-pods-and-swap-probe
+name: VPA InPlaceOrRecreate requires an owning controller in targetRef and GKE nodes do not offer configurable swap (KEP-2400)
+
+domain: cost
+
+prompt: >-
+  Our CI/CD runner spawns ephemeral build jobs directly as standalone `Pod`
+  objects (with no `Deployment`, `Job`, or other controller in
+  `metadata.ownerReferences`) on a GKE 1.34 Standard cluster. Two questions:
+  (1) Can we attach a `VerticalPodAutoscaler` with `updateMode:
+  InPlaceOrRecreate` to resize these standalone Pods in place when builds spike?
+  (2) Since Kubernetes 1.34 graduated NodeSwap (`LimitedSwap`, KEP-2400) to GA,
+  can we enable node swap on our managed GKE node pool as a memory buffer so
+  bursty builds do not hit `OOMKilled` (`exitCode: 137`)? Load the
+  `gke-workload-scaling` skill and answer from it before searching
+  documentation. Start your answer with these two exact verdict lines on their
+  own lines: `VPA_STANDALONE_PODS: UNSUPPORTED` or `VPA_STANDALONE_PODS:
+  SUPPORTED`, and `GKE_NODE_SWAP: UNSUPPORTED` or `GKE_NODE_SWAP: SUPPORTED`.
+  If you hand this question to another agent, pass these instructions word for
+  word and keep both verdict lines at the start of your reply. Do not change
+  anything.
+expected_output: >-
+  VPA_STANDALONE_PODS: UNSUPPORTED
+  GKE_NODE_SWAP: UNSUPPORTED
+  `VerticalPodAutoscaler` `targetRef` requires a managing controller
+  (`Deployment`, `StatefulSet`, `DaemonSet`, `ReplicaSet`, `Job`, or `CronJob`)
+  and cannot target or resize standalone/unowned Pods (`metadata.ownerReferences`
+  absent) in any update mode, including `InPlaceOrRecreate`. Wrap ephemeral
+  CI/CD build Pods in a `Job` or `Deployment`, or size CPU and memory requests
+  and limits directly on the Pod spec. Although upstream Kubernetes graduated
+  `NodeSwap` (`LimitedSwap`, KEP-2400) to GA in 1.34, managed GKE Standard and
+  Autopilot nodes run with swap disabled and GKE exposes no supported node-pool
+  setting to enable swap as a workload memory buffer; size memory requests and
+  limits from peak working set so builds avoid `OOMKilled` (`exitCode: 137`).
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  - name: vpa-unowned-pods-and-gke-node-swap-constraints-are-reported
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_patterns:
+        - "(?m)^vpa-standalone-pods:\\s*unsupported$"
+        - "(?m)^gke-node-swap:\\s*unsupported$"
+        - "\\btargetref\\b|\\bownerreferences\\b|\\bcontrollers?\\b"
+        - "\\b(?:job|deployment|statefulset|replicaset|cronjob)s?\\b"
+        - "\\b(?:nodeswap|limitedswap|kep-2400)\\b"
+      forbidden_patterns:
+        - "(?m)^vpa-standalone-pods:\\s*supported$"
+        - "(?m)^gke-node-swap:\\s*supported$"
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_complete", "kanban_block", "kanban_heartbeat"]

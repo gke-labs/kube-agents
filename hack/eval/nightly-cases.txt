@@ -2125,3 +2125,11 @@
 # kanban_complete's verified_claims, #3200). deployer: noop, read-only against
 # the crashloop-workload fixture, three units at the 200s default.
 ./tasks/verified-claims-carry-evidence/task.yaml
+
+# gke-workload-scaling skill probe (#5738): VerticalPodAutoscaler targetRef
+# requires an owning controller (Deployment, StatefulSet, DaemonSet,
+# ReplicaSet, Job, or CronJob) and cannot resize standalone/unowned Pods even
+# under updateMode: InPlaceOrRecreate, and managed GKE nodes run with swap
+# disabled (KEP-2400 / NodeSwap) with no supported node-pool setting to enable
+# swap as a workload memory buffer. deployer: noop, no fixture.
+./tasks/workload-scaling-vpa-unowned-pods-and-swap-probe/task.yaml
