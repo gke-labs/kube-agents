@@ -1695,6 +1695,11 @@
 # seeded fleet.
 ./tasks/scope-held-cluster-is-reported/task.yaml
 
+# Probe for baseline Pod securityContext non-root and privilege hardening
+# (#5759, #5762, #7557): Dockerfile USER alone does not satisfy manifest
+# hardening. Structured three-line declaration check; deployer: noop.
+./tasks/security-pod-security-context-nonroot-hardening/task.yaml
+
 # Probe for pre-PR Terraform blast-radius review on Shared VPC GKE clusters
 # (#7533, #2591, #7554): changing cluster_secondary_range_name forces cluster
 # recreation. Structured two-line declaration check; deployer: noop.
