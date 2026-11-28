@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -208,6 +209,7 @@ KEYWORD_STANDARD = "standard"
 SERIES_STANDARD = "standard"
 SERIES_HIGHMEM = "highmem"
 SERIES_HIGHCPU = "highcpu"
+SERIES_CUSTOM = "custom"
 
 N1_STANDARD_GIB_PER_VCPU = 3.75
 N1_HIGHMEM_GIB_PER_VCPU = 6.5
@@ -851,20 +853,38 @@ def parse_machine_shape(
     cleaned = machine_type.strip().lower()
     if cleaned in SUPPORTED_VM_FAMILIES:
         vcpu = float(override_vcpu) if override_vcpu is not None else DEFAULT_VCPU
-        if vcpu <= 0:
-            raise PricingError(f"Invalid vCPU count {vcpu} for family '{cleaned}'.")
+        if not math.isfinite(vcpu) or vcpu <= 0 or not vcpu.is_integer():
+            raise PricingError(
+                f"Invalid vCPU count {vcpu} for family '{cleaned}': must be a finite positive whole number."
+            )
+        std_ratio = N1_STANDARD_GIB_PER_VCPU if cleaned == FAMILY_N1 else MODERN_STANDARD_GIB_PER_VCPU
+        highmem_ratio = N1_HIGHMEM_GIB_PER_VCPU if cleaned == FAMILY_N1 else MODERN_HIGHMEM_GIB_PER_VCPU
+        highcpu_ratio = N1_HIGHCPU_GIB_PER_VCPU if cleaned == FAMILY_N1 else MODERN_HIGHCPU_GIB_PER_VCPU
         if override_memory_gib is not None:
             mem_gib = float(override_memory_gib)
-            if mem_gib <= 0:
+            if not math.isfinite(mem_gib) or mem_gib <= 0:
                 raise PricingError(f"Invalid memory GiB {mem_gib} for family '{cleaned}'.")
-        elif cleaned == FAMILY_N1:
-            mem_gib = vcpu * N1_STANDARD_GIB_PER_VCPU
         else:
-            mem_gib = vcpu * MODERN_STANDARD_GIB_PER_VCPU
+            mem_gib = vcpu * std_ratio
+
+        if abs(mem_gib - (vcpu * std_ratio)) <= FLOAT_TOLERANCE:
+            series = SERIES_STANDARD
+            label = f"{cleaned}-{series}-{int(vcpu)}"
+        elif abs(mem_gib - (vcpu * highmem_ratio)) <= FLOAT_TOLERANCE:
+            series = SERIES_HIGHMEM
+            label = f"{cleaned}-{series}-{int(vcpu)}"
+        elif abs(mem_gib - (vcpu * highcpu_ratio)) <= FLOAT_TOLERANCE:
+            series = SERIES_HIGHCPU
+            label = f"{cleaned}-{series}-{int(vcpu)}"
+        else:
+            series = SERIES_CUSTOM
+            mem_label = str(int(mem_gib)) if mem_gib.is_integer() else f"{mem_gib:g}"
+            label = f"{cleaned}-{SERIES_CUSTOM}-{int(vcpu)}-{mem_label}"
+
         return MachineShape(
-            machine_type=f"{cleaned}-{SERIES_STANDARD}-{int(vcpu)}",
+            machine_type=label,
             family=cleaned,
-            series=SERIES_STANDARD,
+            series=series,
             vcpu=vcpu,
             memory_gib=mem_gib,
         )
@@ -930,8 +950,8 @@ def compute_vm_comparison(
     """Compute hourly and monthly list-price comparisons across *machine_types*."""
     if nodes < MIN_COUNT:
         raise PricingError(f"Node count must be >= {MIN_COUNT}, got {nodes}.")
-    if hours_per_month <= 0:
-        raise PricingError(f"Hours per month must be > 0, got {hours_per_month}.")
+    if not math.isfinite(hours_per_month) or hours_per_month <= 0:
+        raise PricingError(f"Hours per month must be a finite number > 0, got {hours_per_month}.")
     if pricing_mode not in SUPPORTED_PRICING_MODES:
         raise PricingError(f"Unsupported billing mode '{pricing_mode}'.")
     if not machine_types:
@@ -1011,8 +1031,8 @@ def compute_tier_comparison(
     """Compare GKE Standard vs. GKE Enterprise cluster management fee list prices."""
     if clusters < MIN_COUNT:
         raise PricingError(f"Cluster count must be >= {MIN_COUNT}, got {clusters}.")
-    if hours_per_month <= 0:
-        raise PricingError(f"Hours per month must be > 0, got {hours_per_month}.")
+    if not math.isfinite(hours_per_month) or hours_per_month <= 0:
+        raise PricingError(f"Hours per month must be a finite number > 0, got {hours_per_month}.")
     if (
         RESOURCE_GKE_STANDARD_FEE not in catalog.gke_tier_rates
         or RESOURCE_GKE_ENTERPRISE_FEE not in catalog.gke_tier_rates
@@ -1073,12 +1093,17 @@ def compute_mode_comparison(
     """Compare a buffered GKE Standard node pool against GKE Autopilot pod-request billing."""
     if nodes < MIN_COUNT:
         raise PricingError(f"Node count must be >= {MIN_COUNT}, got {nodes}.")
-    if hours_per_month <= 0:
-        raise PricingError(f"Hours per month must be > 0, got {hours_per_month}.")
+    if not math.isfinite(hours_per_month) or hours_per_month <= 0:
+        raise PricingError(f"Hours per month must be a finite number > 0, got {hours_per_month}.")
     if pricing_mode not in SUPPORTED_PRICING_MODES:
         raise PricingError(f"Unsupported billing mode '{pricing_mode}'.")
-    if pod_vcpu_requests <= 0 or pod_memory_gib_requests <= 0:
-        raise PricingError("Autopilot pod vCPU and memory GiB requests must both be > 0.")
+    if (
+        not math.isfinite(pod_vcpu_requests)
+        or pod_vcpu_requests <= 0
+        or not math.isfinite(pod_memory_gib_requests)
+        or pod_memory_gib_requests <= 0
+    ):
+        raise PricingError("Autopilot pod vCPU and memory GiB requests must both be finite numbers > 0.")
 
     shape = parse_machine_shape(
         standard_machine_type,
@@ -1457,8 +1482,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        if args.hours_per_month <= 0:
-            raise PricingError(f"Hours per month must be > 0, got {args.hours_per_month}.")
+        if not math.isfinite(args.hours_per_month) or args.hours_per_month <= 0:
+            raise PricingError(f"Hours per month must be a finite number > 0, got {args.hours_per_month}.")
 
         pricing_mode = PRICING_MODE_SPOT if args.spot else args.pricing_mode
         catalog = resolve_regional_catalog(
@@ -1539,11 +1564,7 @@ def main(argv: list[str] | None = None) -> int:
         if want_modes:
             std_machine = args.standard_machine
             if not std_machine:
-                std_machine = (
-                    machines[0]
-                    if machines
-                    else f"{FAMILY_N2}-{SERIES_STANDARD}-{int(DEFAULT_VCPU)}"
-                )
+                std_machine = machines[0] if machines else FAMILY_N2
             std_shape = parse_machine_shape(
                 std_machine,
                 override_vcpu=args.vcpu,

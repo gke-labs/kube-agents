@@ -604,6 +604,29 @@ class CloudBillingPricingUnitTest(unittest.TestCase):
             catalog = pricing.resolve_regional_catalog("us-central1", require_live=False, offline=False)
         self.assertEqual(pricing.PRICING_SOURCE_CATALOG_REFERENCE, catalog.pricing_source)
 
+    def test_compare_modes_default_std_machine_accepts_vcpu_override_and_nan_guards(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            exit_code = pricing.main(["--offline", "compare-modes", "--vcpu", "16", "--nodes", "4", "--format", "json"])
+        self.assertEqual(0, exit_code)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual("n2-standard-16", payload["mode_comparison"]["standard_pool"]["machine_type"])
+
+        highmem_shape = pricing.parse_machine_shape("n2", override_vcpu=8, override_memory_gib=64)
+        self.assertEqual("n2-highmem-8", highmem_shape.machine_type)
+        custom_shape = pricing.parse_machine_shape("n2", override_vcpu=8, override_memory_gib=40)
+        self.assertEqual("n2-custom-8-40", custom_shape.machine_type)
+
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            for bad_args in (
+                ["--offline", "--machine-types", "n2", "--vcpu", "nan"],
+                ["--offline", "--machine-types", "n2", "--vcpu", "inf"],
+                ["--offline", "--machine-types", "n2", "--vcpu", "0.5"],
+                ["--offline", "--hours-per-month", "nan"],
+                ["--offline", "--hours-per-month", "inf"],
+            ):
+                self.assertEqual(pricing.EXIT_ERROR, pricing.main(bad_args), bad_args)
+
 
 if __name__ == "__main__":
     unittest.main()
