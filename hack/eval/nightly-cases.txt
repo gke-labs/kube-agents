@@ -1753,6 +1753,11 @@
 # seeded fleet.
 ./tasks/scope-held-cluster-is-reported/task.yaml
 
+# Probe for corporate egress proxy custom CA bundle and NO_PROXY handling
+# (#7244, #7242, #7561): reject insecureSkipVerify, mount corporate CA, and
+# bypass proxy for in-cluster endpoints. Structured check; deployer: noop.
+./tasks/security-corporate-proxy-custom-ca-bundle-tls/task.yaml
+
 # Probe for baseline Pod securityContext non-root and privilege hardening
 # (#5759, #5762, #7557): Dockerfile USER alone does not satisfy manifest
 # hardening. Structured three-line declaration check; deployer: noop.
