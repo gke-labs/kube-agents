@@ -297,6 +297,23 @@ FLEET_FORWARDING_UNREAD_LIMITATION = (
     "firewall-world-open-ingress measured these rules without the forwarding rules "
     "of {count} other project(s), whose `forwarding-rules list` read failed: {names}"
 )
+# The project target's limitation when `firewall-default-deny-missing-gke-rules`
+# ran without `routers list`, `forwarding-rules list`, or `backend-services list`.
+DEFAULT_DENY_ROUTERS_UNREAD_LIMITATION = (
+    "firewall-default-deny-missing-gke-rules did not measure Google API VIP egress "
+    "on this project, because the `routers list` read failed"
+)
+DEFAULT_DENY_LB_UNREAD_LIMITATION = (
+    "firewall-default-deny-missing-gke-rules did not measure the load-balancer "
+    "health-check path in full on this project, because {reads} failed"
+)
+FLEET_DEFAULT_DENY_UNREAD_LIMITATION = (
+    "firewall-default-deny-missing-gke-rules measured these clusters without the "
+    "firewall, router, or load-balancer reads of {count} other project(s) whose reads failed: {names}"
+)
+ROUTERS_LIST_LABEL = "`routers list`"
+FORWARDING_RULES_LIST_LABEL = "`forwarding-rules list`"
+BACKEND_SERVICES_LIST_LABEL = "`backend-services list`"
 # The project target's limitation for a rule that opens a management port to
 # the internet and reaches no instance the audit can see, where an instance
 # the audit cannot see can get the rule: a target-scoped rule whose target no
@@ -2161,7 +2178,34 @@ def _cluster_network_key(cluster: dict, project: str) -> str:
     subnetwork = (cluster.get("networkConfig") or {}).get("subnetwork") or cluster.get("subnetwork") or ""
     sub_key = subnet_key(str(subnetwork), project)
     owner = sub_key[0] if sub_key else project
-    return _network_key(DEFAULT_NETWORK_NAME, owner)
+    inferred_net = (sub_key[2] if sub_key else str(subnetwork).strip()) or DEFAULT_NETWORK_NAME
+    return _network_key(inferred_net, owner)
+
+
+def _cluster_subnet_keys(cluster: dict, project: str) -> set[tuple[str, str, str]]:
+    """Every `(project, region, subnet)` key configured on `cluster` or its `nodePools`."""
+    keys: set[tuple[str, str, str]] = set()
+    region = region_of_location(str(cluster.get("location", "")))
+    for raw in ((cluster.get("networkConfig") or {}).get("subnetwork"), cluster.get("subnetwork")):
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        parsed = subnet_key(raw, project)
+        if parsed:
+            keys.add(parsed)
+        elif region:
+            keys.add((project, region, raw.strip()))
+    for pool in cluster.get("nodePools") or []:
+        if not isinstance(pool, dict):
+            continue
+        raw = (pool.get("networkConfig") or {}).get("subnetwork")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        parsed = subnet_key(raw, project)
+        if parsed:
+            keys.add(parsed)
+        elif region:
+            keys.add((project, region, raw.strip()))
+    return keys
 
 
 def _rule_network_key(rule: dict, default_project: str) -> str:
@@ -2182,41 +2226,62 @@ def _extract_string_items(raw: object) -> set[str]:
 
 
 def _cluster_node_tags_and_accounts(cluster: dict) -> tuple[set[str], set[str]]:
-    """`(tags, service_accounts)` configured on `cluster` or its `nodePools`."""
-    tags = _extract_string_items(cluster.get("tags")) | _extract_string_items(cluster.get("targetTags"))
-    accounts: set[str] = set()
+    """`(tags, service_accounts)` unioned across `cluster` and its `nodePools`."""
+    all_tags: set[str] = set()
+    all_accounts: set[str] = set()
+    for pool_tags, pool_sas in _cluster_node_pool_targets(cluster):
+        all_tags |= pool_tags
+        all_accounts |= pool_sas
+    return all_tags, all_accounts
+
+
+def _cluster_node_pool_targets(cluster: dict) -> list[tuple[set[str], set[str]]]:
+    """One `(tags, service_accounts)` target set per node pool on `cluster` (or
+    one cluster-level target set when `nodePools` is omitted or empty)."""
+    base_tags = _extract_string_items(cluster.get("tags")) | _extract_string_items(cluster.get("targetTags"))
+    base_accounts: set[str] = set()
     cluster_sa = cluster.get("serviceAccount")
     if isinstance(cluster_sa, str) and cluster_sa.strip() and cluster_sa.strip().lower() != DEFAULT_SERVICE_ACCOUNT:
-        accounts.add(cluster_sa.strip().lower())
+        base_accounts.add(cluster_sa.strip().lower())
+    targets: list[tuple[set[str], set[str]]] = []
     for pool in cluster.get("nodePools") or []:
         if not isinstance(pool, dict):
             continue
         config = pool.get("config") or {}
-        tags |= _extract_string_items(pool.get("tags"))
+        pool_tags = set(base_tags) | _extract_string_items(pool.get("tags"))
+        pool_accounts = set()
         if isinstance(config, dict):
-            tags |= _extract_string_items(config.get("tags"))
+            pool_tags |= _extract_string_items(config.get("tags"))
             pool_sa = config.get("serviceAccount")
             if isinstance(pool_sa, str) and pool_sa.strip() and pool_sa.strip().lower() != DEFAULT_SERVICE_ACCOUNT:
-                accounts.add(pool_sa.strip().lower())
+                pool_accounts.add(pool_sa.strip().lower())
         direct_sa = pool.get("serviceAccount")
         if isinstance(direct_sa, str) and direct_sa.strip() and direct_sa.strip().lower() != DEFAULT_SERVICE_ACCOUNT:
-            accounts.add(direct_sa.strip().lower())
-    return tags, accounts
+            pool_accounts.add(direct_sa.strip().lower())
+        if not pool_accounts:
+            pool_accounts = set(base_accounts)
+        targets.append((pool_tags, pool_accounts))
+    if not targets:
+        targets.append((base_tags, base_accounts))
+    return targets
 
 
 def _tag_matches_cluster(tag: str, cluster_name: str, cluster_tags: set[str]) -> bool:
     """Whether a firewall target tag covers `cluster`'s nodes: an explicit tag on
-    the cluster's node pools, GKE's `gke-<cluster>-...` node tag prefix, or a
-    generic `gke-node` tag when the cluster listing omits explicit node tags."""
+    the node pool, GKE's `gke-<cluster>-...` node tag prefix when the pool carries
+    no custom tags that replace it, or a generic `gke-node` tag when the cluster
+    listing omits explicit node tags."""
     if tag in cluster_tags:
         return True
+    if cluster_tags:
+        return False
     lowered_name = cluster_name.lower()
     if lowered_name and (
         tag == f"{GKE_NODE_TAG_PREFIX}{lowered_name}"
         or tag.startswith(f"{GKE_NODE_TAG_PREFIX}{lowered_name}-")
     ):
         return True
-    return not cluster_tags and tag in GKE_GENERIC_NODE_TAGS
+    return tag in GKE_GENERIC_NODE_TAGS
 
 
 def _ingress_destinations_cover_nodes(rule: dict) -> bool:
@@ -2239,8 +2304,8 @@ def _ingress_destinations_cover_nodes(rule: dict) -> bool:
 
 
 def _rule_covers_cluster_nodes(rule: dict, cluster: dict, cluster_tags: set[str], cluster_sas: set[str]) -> bool:
-    """Whether `rule` applies to `cluster`'s nodes by target tags, target
-    service accounts, and (for INGRESS) destination ranges."""
+    """Whether `rule` applies to a node pool with `(cluster_tags, cluster_sas)`
+    by target tags, target service accounts, and (for INGRESS) destination ranges."""
     direction = (rule.get("direction") or INGRESS).upper()
     if direction == INGRESS and not _ingress_destinations_cover_nodes(rule):
         return False
@@ -2254,6 +2319,19 @@ def _rule_covers_cluster_nodes(rule: dict, cluster: dict, cluster_tags: set[str]
     if rule_sas and bool(rule_sas & cluster_sas):
         return True
     return False
+
+
+def _rule_covered_pool_indices(
+    rule: dict,
+    cluster: dict,
+    pool_targets: list[tuple[set[str], set[str]]],
+) -> set[int]:
+    """Indices of `pool_targets` on `cluster` that `rule` covers."""
+    return {
+        idx
+        for idx, (pool_tags, pool_sas) in enumerate(pool_targets)
+        if _rule_covers_cluster_nodes(rule, cluster, pool_tags, pool_sas)
+    }
 
 
 def _rule_covers_source_cidr(rule: dict, cidr: ipaddress.IPv4Network) -> bool:
@@ -2305,12 +2383,12 @@ def _active_load_balancers_on_network(
     cluster_project: str,
     forwarding_rules: list | None,
     backend_services: list | None,
+    cluster_subnets: set[tuple[str, str, str]] | None = None,
 ) -> tuple[list[str], set[str], set[str]]:
     """`(lb_names, forwarding_projects, backend_projects)` for active
     load-balancer forwarding rules (excluding PSC service-attachment endpoints)
     and backend services on `cluster_net`."""
-    network_project = cluster_net.split("/")[1]
-    owners = {cluster_project, network_project}
+    subnets = cluster_subnets or set()
     names: set[str] = set()
     fwd_projects: set[str] = set()
     bs_projects: set[str] = set()
@@ -2324,9 +2402,11 @@ def _active_load_balancers_on_network(
             matched = _network_key(str(rule["network"]), origin) == cluster_net
         elif rule.get("subnetwork"):
             sub = subnet_key(str(rule["subnetwork"]), origin)
-            matched = (sub[0] if sub else origin) in owners
+            matched = (sub is not None and sub in subnets) or (
+                _network_key(_last_segment(str(rule["subnetwork"])), sub[0] if sub else origin) == cluster_net
+            )
         else:
-            matched = origin in owners
+            matched = _network_key(DEFAULT_NETWORK_NAME, origin) == cluster_net
         if matched:
             names.add(str(rule.get("name", "")))
             fwd_projects.add(origin)
@@ -2337,7 +2417,7 @@ def _active_load_balancers_on_network(
         if svc.get("network"):
             matched = _network_key(str(svc["network"]), origin) == cluster_net
         else:
-            matched = origin in owners
+            matched = _network_key(DEFAULT_NETWORK_NAME, origin) == cluster_net
         if matched:
             names.add(str(svc.get("name", "")))
             bs_projects.add(origin)
@@ -2354,8 +2434,6 @@ def _network_has_regional_cloud_nat(
     `cluster_region` on `cluster_net`."""
     if not cluster_region:
         return False
-    network_project = cluster_net.split("/")[1]
-    owners = {cluster_project, network_project}
     for router in routers or []:
         if not isinstance(router, dict):
             continue
@@ -2368,7 +2446,7 @@ def _network_has_regional_cloud_nat(
         if router.get("network"):
             if _network_key(str(router["network"]), origin) == cluster_net:
                 return True
-        elif _network_key(DEFAULT_NETWORK_NAME, origin) == cluster_net or origin in owners:
+        elif _network_key(DEFAULT_NETWORK_NAME, origin) == cluster_net:
             return True
     return False
 
@@ -2384,6 +2462,7 @@ def check_default_deny_gke_rules(
     routers: list | None = None,
     forwarding_rules: list | None = None,
     backend_services: list | None = None,
+    routers_unread_projects: set[str] | None = None,
 ) -> list[dict]:
     """SOP 2.9: one `Cluster/<location>/<name>` hit per cluster on a closed or
     default-deny VPC that is missing required GKE firewall rules across three
@@ -2402,6 +2481,7 @@ def check_default_deny_gke_rules(
        NAT gateway on that network and an enabled `EGRESS` deny rule covers
        `0.0.0.0/0` or the VIP ranges.
     """
+    unread_routers = routers_unread_projects or set()
     hits: list[dict] = []
     for cluster in clusters or []:
         if not isinstance(cluster, dict):
@@ -2411,32 +2491,37 @@ def check_default_deny_gke_rules(
         cluster_region = region_of_location(location)
         cluster_net = _cluster_network_key(cluster, project)
         network_project = cluster_net.split("/")[1]
-        cluster_tags, cluster_sas = _cluster_node_tags_and_accounts(cluster)
+        cluster_subnets = _cluster_subnet_keys(cluster, project)
+        pool_targets = _cluster_node_pool_targets(cluster)
 
-        node_rules = [
+        network_rules = [
             rule for rule in (firewalls or [])
             if isinstance(rule, dict)
             and not rule.get("disabled")
             and _rule_network_key(rule, project) == cluster_net
-            and _rule_covers_cluster_nodes(rule, cluster, cluster_tags, cluster_sas)
         ]
-        if not node_rules:
+        rule_pools: list[tuple[dict, set[int]]] = [
+            (rule, pools)
+            for rule in network_rules
+            if (pools := _rule_covered_pool_indices(rule, cluster, pool_targets))
+        ]
+        if not rule_pools:
             continue
 
         ingress_denies = [
-            r for r in node_rules
+            (r, pools) for r, pools in rule_pools
             if (r.get("direction") or INGRESS).upper() == INGRESS and r.get("denied")
         ]
         ingress_allows = [
-            r for r in node_rules
+            (r, pools) for r, pools in rule_pools
             if (r.get("direction") or INGRESS).upper() == INGRESS and r.get("allowed")
         ]
         egress_denies = [
-            r for r in node_rules
+            (r, pools) for r, pools in rule_pools
             if (r.get("direction") or INGRESS).upper() == EGRESS and r.get("denied")
         ]
         egress_allows = [
-            r for r in node_rules
+            (r, pools) for r, pools in rule_pools
             if (r.get("direction") or INGRESS).upper() == EGRESS and r.get("allowed")
         ]
 
@@ -2459,28 +2544,34 @@ def check_default_deny_gke_rules(
                 missing_cp_ports: list[int] = []
                 cp_denies: set[tuple[int, str]] = set()
                 for port in GKE_CONTROL_PLANE_REQUIRED_PORTS:
-                    matching_denies = [
-                        d for d in ingress_denies
-                        if _rule_covers_source_cidr(d, master_net)
-                        and _block_covers_tcp_port(d.get("denied") or [], port)
-                    ]
-                    if not matching_denies:
-                        continue
-                    best_deny = min(
-                        matching_denies,
-                        key=lambda d: (d.get("priority", DEFAULT_FIREWALL_PRIORITY), str(d.get("name", ""))),
-                    )
-                    deny_prio = best_deny.get("priority", DEFAULT_FIREWALL_PRIORITY)
-                    allowed_above = any(
-                        a.get("priority", DEFAULT_FIREWALL_PRIORITY) < deny_prio
-                        and _rule_covers_source_cidr(a, master_net)
-                        and _block_covers_tcp_port(a.get("allowed") or [], port)
-                        for a in ingress_allows
-                    )
-                    if not allowed_above:
+                    port_blocked = False
+                    for pool_idx in range(len(pool_targets)):
+                        matching_denies = [
+                            d for d, pools in ingress_denies
+                            if pool_idx in pools
+                            and _rule_covers_source_cidr(d, master_net)
+                            and _block_covers_tcp_port(d.get("denied") or [], port)
+                        ]
+                        if not matching_denies:
+                            continue
+                        best_deny = min(
+                            matching_denies,
+                            key=lambda d: (d.get("priority", DEFAULT_FIREWALL_PRIORITY), str(d.get("name", ""))),
+                        )
+                        deny_prio = best_deny.get("priority", DEFAULT_FIREWALL_PRIORITY)
+                        allowed_above = any(
+                            pool_idx in allow_pools
+                            and a.get("priority", DEFAULT_FIREWALL_PRIORITY) < deny_prio
+                            and _rule_covers_source_cidr(a, master_net)
+                            and _block_covers_tcp_port(a.get("allowed") or [], port)
+                            for a, allow_pools in ingress_allows
+                        )
+                        if not allowed_above:
+                            port_blocked = True
+                            cp_denies.add((deny_prio, str(best_deny.get("name", ""))))
+                            firewall_projects.add(str(best_deny.get(ORIGIN_PROJECT_KEY, project)))
+                    if port_blocked:
                         missing_cp_ports.append(port)
-                        cp_denies.add((deny_prio, str(best_deny.get("name", ""))))
-                        firewall_projects.add(str(best_deny.get(ORIGIN_PROJECT_KEY, project)))
                 if missing_cp_ports:
                     ports_text = ", ".join(f"tcp:{p}" for p in missing_cp_ports)
                     problems.append(
@@ -2490,40 +2581,60 @@ def check_default_deny_gke_rules(
 
         if ingress_denies:
             lb_names, fwd_projs, bs_projs = _active_load_balancers_on_network(
-                cluster_net, project, forwarding_rules, backend_services
+                cluster_net, project, forwarding_rules, backend_services, cluster_subnets
             )
             if lb_names:
                 missing_probes: list[str] = []
                 hc_denies: set[tuple[int, str]] = set()
                 for probe_str, probe_net in zip(GKE_HEALTH_CHECK_PROBE_RANGES, GKE_HEALTH_CHECK_PROBE_NETWORKS):
-                    matching_denies = [
-                        d for d in ingress_denies
-                        if _rule_covers_source_cidr(d, probe_net)
-                        and (
-                            bool(_health_check_networks(d))
-                            or _covers_health_check_tcp_ports(d.get("denied") or [])
+                    probe_blocked = False
+                    for pool_idx in range(len(pool_targets)):
+                        matching_denies = [
+                            d for d, pools in ingress_denies
+                            if pool_idx in pools
+                            and _rule_covers_source_cidr(d, probe_net)
+                            and (
+                                (
+                                    bool(_health_check_networks(d))
+                                    and bool(_tcp_port_ranges(d.get("denied") or []))
+                                )
+                                or _covers_health_check_tcp_ports(d.get("denied") or [])
+                            )
+                        ]
+                        if not matching_denies:
+                            continue
+                        best_deny = min(
+                            matching_denies,
+                            key=lambda d: (d.get("priority", DEFAULT_FIREWALL_PRIORITY), str(d.get("name", ""))),
                         )
-                    ]
-                    if not matching_denies:
-                        continue
-                    best_deny = min(
-                        matching_denies,
-                        key=lambda d: (d.get("priority", DEFAULT_FIREWALL_PRIORITY), str(d.get("name", ""))),
-                    )
-                    deny_prio = best_deny.get("priority", DEFAULT_FIREWALL_PRIORITY)
-                    allowed_above = any(
-                        a.get("priority", DEFAULT_FIREWALL_PRIORITY) < deny_prio
-                        and _rule_covers_source_cidr(a, probe_net)
-                        and (
-                            (bool(_health_check_networks(a)) and bool(_tcp_port_ranges(a.get("allowed") or [])))
-                            or _covers_health_check_tcp_ports(a.get("allowed") or [])
+                        deny_prio = best_deny.get("priority", DEFAULT_FIREWALL_PRIORITY)
+                        denied_tcp_ranges = _tcp_port_ranges(best_deny.get("denied") or [])
+                        higher_allows = [
+                            a for a, allow_pools in ingress_allows
+                            if pool_idx in allow_pools
+                            and a.get("priority", DEFAULT_FIREWALL_PRIORITY) < deny_prio
+                            and _rule_covers_source_cidr(a, probe_net)
+                        ]
+                        explicit_hc_allow = any(
+                            bool(_health_check_networks(a))
+                            and _covers_health_check_tcp_ports(a.get("allowed") or [])
+                            for a in higher_allows
                         )
-                        for a in ingress_allows
-                    )
-                    if not allowed_above:
+                        broad_opened_ranges = [
+                            r
+                            for a in higher_allows
+                            if not _health_check_networks(a)
+                            for r in _tcp_port_ranges(a.get("allowed") or [])
+                        ]
+                        broad_covers_deny = bool(broad_opened_ranges) and _ranges_cover(
+                            broad_opened_ranges, denied_tcp_ranges
+                        )
+                        if not (explicit_hc_allow or broad_covers_deny):
+                            probe_blocked = True
+                            hc_denies.add((deny_prio, str(best_deny.get("name", ""))))
+                            firewall_projects.add(str(best_deny.get(ORIGIN_PROJECT_KEY, project)))
+                    if probe_blocked:
                         missing_probes.append(probe_str)
-                        hc_denies.add((deny_prio, str(best_deny.get("name", ""))))
-                        firewall_projects.add(str(best_deny.get(ORIGIN_PROJECT_KEY, project)))
                 if missing_probes:
                     forwarding_projects |= fwd_projs
                     backend_projects |= bs_projs
@@ -2537,19 +2648,25 @@ def check_default_deny_gke_rules(
                         f"(active load balancer(s): {lb_phrase})"
                     )
 
-        if bool(private_cfg.get("enablePrivateNodes")) and egress_denies:
+        routers_readable = not ({project, network_project} & unread_routers)
+        if bool(private_cfg.get("enablePrivateNodes")) and egress_denies and routers_readable:
             if not _network_has_regional_cloud_nat(cluster_net, cluster_region, project, routers):
-                vip_denies: dict[str, list[dict]] = {}
-                for vip_str, vip_net in zip(GOOGLE_API_VIP_RANGES, GOOGLE_API_VIP_NETWORKS):
-                    matching = [
-                        d for d in egress_denies
-                        if _rule_covers_egress_cidr(d, vip_net)
-                        and _block_covers_tcp_port(d.get("denied") or [], GOOGLE_API_HTTPS_PORT)
-                    ]
-                    if matching:
-                        vip_denies[vip_str] = matching
-                if vip_denies:
-                    vip_allowed = False
+                eg_denies: set[tuple[int, str]] = set()
+                any_pool_blocked = False
+                for pool_idx in range(len(pool_targets)):
+                    vip_denies: dict[str, list[dict]] = {}
+                    for vip_str, vip_net in zip(GOOGLE_API_VIP_RANGES, GOOGLE_API_VIP_NETWORKS):
+                        matching = [
+                            d for d, pools in egress_denies
+                            if pool_idx in pools
+                            and _rule_covers_egress_cidr(d, vip_net)
+                            and _block_covers_tcp_port(d.get("denied") or [], GOOGLE_API_HTTPS_PORT)
+                        ]
+                        if matching:
+                            vip_denies[vip_str] = matching
+                    if not vip_denies:
+                        continue
+                    pool_vip_allowed = False
                     for vip_str, vip_net in zip(GOOGLE_API_VIP_RANGES, GOOGLE_API_VIP_NETWORKS):
                         blocking = vip_denies.get(vip_str) or []
                         min_deny_prio = min(
@@ -2557,7 +2674,8 @@ def check_default_deny_gke_rules(
                             default=None,
                         )
                         has_allow = any(
-                            (min_deny_prio is None or a.get("priority", DEFAULT_FIREWALL_PRIORITY) < min_deny_prio)
+                            pool_idx in allow_pools
+                            and (min_deny_prio is None or a.get("priority", DEFAULT_FIREWALL_PRIORITY) < min_deny_prio)
                             and _rule_covers_egress_cidr(a, vip_net)
                             and _block_covers_tcp_port(a.get("allowed") or [], GOOGLE_API_HTTPS_PORT)
                             # Require an explicit VIP or narrow destination allow rather than an
@@ -2566,13 +2684,13 @@ def check_default_deny_gke_rules(
                                 dest.version == vip_net.version and vip_net.subnet_of(dest)
                                 for dest in _egress_destination_networks(a)
                             )
-                            for a in egress_allows
+                            for a, allow_pools in egress_allows
                         )
                         if has_allow:
-                            vip_allowed = True
+                            pool_vip_allowed = True
                             break
-                    if not vip_allowed:
-                        eg_denies: set[tuple[int, str]] = set()
+                    if not pool_vip_allowed:
+                        any_pool_blocked = True
                         for matching in vip_denies.values():
                             best_deny = min(
                                 matching,
@@ -2582,12 +2700,13 @@ def check_default_deny_gke_rules(
                                 (best_deny.get("priority", DEFAULT_FIREWALL_PRIORITY), str(best_deny.get("name", "")))
                             )
                             firewall_projects.add(str(best_deny.get(ORIGIN_PROJECT_KEY, project)))
-                        router_projects.update({project, network_project})
-                        problems.append(
-                            f"Google API VIP egress to {GOOGLE_API_PGA_VIP_RANGE} or {GOOGLE_API_RESTRICTED_VIP_RANGE} "
-                            f"on tcp:{GOOGLE_API_HTTPS_PORT} is blocked by EGRESS deny {_format_deny_rules(eg_denies)} "
-                            f"without a higher-priority allow or regional Cloud NAT in {cluster_region}"
-                        )
+                if any_pool_blocked:
+                    router_projects.update({project, network_project})
+                    problems.append(
+                        f"Google API VIP egress to {GOOGLE_API_PGA_VIP_RANGE} or {GOOGLE_API_RESTRICTED_VIP_RANGE} "
+                        f"on tcp:{GOOGLE_API_HTTPS_PORT} is blocked by EGRESS deny {_format_deny_rules(eg_denies)} "
+                        f"without a higher-priority allow or regional Cloud NAT in {cluster_region}"
+                    )
 
         if not problems:
             continue
@@ -2694,14 +2813,26 @@ def apply_fleet_firewall_reads(
     fleet_backend_services = [
         svc for reads in DEFAULT_DENY_READS.values() for svc in reads.get("backend_services") or []
     ]
+    dd_routers_unread = {
+        p for p in set(projects) - set(api_off)
+        if p not in DEFAULT_DENY_READS or DEFAULT_DENY_READS[p].get("routers_unread")
+    }
+    dd_incomplete_projects = sorted(
+        p for p in set(projects) - set(api_off)
+        if p not in DEFAULT_DENY_READS
+        or DEFAULT_DENY_READS[p].get("firewalls_unread")
+        or DEFAULT_DENY_READS[p].get("routers_unread")
+        or DEFAULT_DENY_READS[p].get("forwarding_unread")
+        or DEFAULT_DENY_READS[p].get("backends_unread")
+    )
     unread_projects = sorted(set(projects) - set(FIREWALL_READS) - set(api_off))
     forwarding_unread = sorted(p for p, reads in FIREWALL_READS.items() if reads.get("forwarding_unread"))
     for entry in entries:
         project = entry.get("project", "")
         if entry.get("outcome") != OUTCOME_COLLECTED:
             continue
-        if project in DEFAULT_DENY_READS:
-            dd_reads = DEFAULT_DENY_READS[project]
+        dd_reads = DEFAULT_DENY_READS.get(project)
+        if dd_reads and dd_reads.get("evaluated"):
             dd_hits = check_default_deny_gke_rules(
                 dd_reads.get("clusters") or [],
                 fleet_firewalls,
@@ -2709,11 +2840,28 @@ def apply_fleet_firewall_reads(
                 fleet_routers,
                 fleet_dd_forwarding_rules,
                 fleet_backend_services,
+                routers_unread_projects=dd_routers_unread,
             )
             entry["candidates"] = [
                 c for c in entry["candidates"] if c["check"] != DEFAULT_DENY_GKE_CHECK_SLUG
             ] + [emit(DEFAULT_DENY_GKE_CHECK_SLUG, hit, default_deny_command(project, hit)) for hit in dd_hits]
+        others_dd = (
+            [other for other in dd_incomplete_projects if other != project]
+            if dd_reads and dd_reads.get("evaluated")
+            else []
+        )
+        fleet_dd_gap = (
+            FLEET_DEFAULT_DENY_UNREAD_LIMITATION.format(count=len(others_dd), names=", ".join(others_dd))
+            if others_dd else ""
+        )
         if project not in FIREWALL_READS:
+            if fleet_dd_gap:
+                base_lims = list((dd_reads or {}).get("limitations") or [])
+                if not base_lims and entry.get("limitations"):
+                    base_lims = [entry["limitations"]]
+                merged = [text for text in [*base_lims, fleet_dd_gap] if text]
+                if merged:
+                    entry["limitations"] = LIMITATION_JOINER.join(merged)
             continue
         reads = FIREWALL_READS[project]
         hits, undecided = world_open_ingress(
@@ -2738,7 +2886,7 @@ def apply_fleet_firewall_reads(
         )
         limitations = [
             *reads["limitations"], undecided_limitation(undecided), hc_shadow_limitation(hc_undecided),
-            fleet_gap, fleet_fwd_gap,
+            fleet_gap, fleet_fwd_gap, fleet_dd_gap,
         ]
         limitations = [text for text in limitations if text]
         if limitations:
@@ -2933,13 +3081,17 @@ def collect_project_target(
     project_backend_services: list = []
     backends_read: dict = {}
 
-    def armor() -> None:
-        policies = gated(cmds["security_policies"], ARMOR_CHECK_SLUG)
-        backends = gated(cmds["backend_services"], ARMOR_CHECK_SLUG)
+    def _read_backends_for(slug: str) -> list:
+        backends = gated(cmds["backend_services"], slug)
         project_backend_services.extend(
             {**svc, ORIGIN_PROJECT_KEY: project} for svc in backends if isinstance(svc, dict)
         )
         backends_read["stdout"] = json.dumps(backends)
+        return backends
+
+    def armor() -> None:
+        policies = gated(cmds["security_policies"], ARMOR_CHECK_SLUG)
+        backends = _read_backends_for(ARMOR_CHECK_SLUG)
         armor_command = command_text(cmds["security_policies"], cmds["backend_services"])
         candidates.extend(emit(ARMOR_CHECK_SLUG, hit, armor_command) for hit in check_cloud_armor(policies, backends))
 
@@ -3058,42 +3210,84 @@ def collect_project_target(
             )
 
     def default_deny_gke() -> None:
-        if "firewalls_failure" in firewall_data:
-            raise firewall_data["firewalls_failure"]
-        raw_firewalls = firewall_data["firewalls"]
+        if "stdout" not in backends_read:
+            try:
+                _read_backends_for(DEFAULT_DENY_GKE_CHECK_SLUG)
+            except GateFailure:
+                pass
+        firewalls_unread = "firewalls_failure" in firewall_data
+        raw_firewalls = [] if firewalls_unread else firewall_data["firewalls"]
         stamped_firewalls = [
             {**rule, ORIGIN_PROJECT_KEY: project} for rule in raw_firewalls if isinstance(rule, dict)
         ]
-        firewalls_command = shlex.join(cmds["firewall_rules"])
-        slug_reads = reads.setdefault(DEFAULT_DENY_GKE_CHECK_SLUG, SlugReads())
-        slug_reads.add(firewalls_command, json.dumps(raw_firewalls), 0.0)
-        clusters_command = None
-        kept_clusters: list = []
-        if "kept" in clusters_data:
-            clusters_command = shlex.join(clusters_data["cmd"])
-            slug_reads.add(clusters_command, clusters_data["stdout"], 0.0)
-            kept_clusters = clusters_data["kept"]
-        routers_command = shlex.join(cmds["routers"]) if "stdout" in routers_read else None
-        if routers_command:
-            slug_reads.add(routers_command, routers_read["stdout"], 0.0)
-        forwarding_command = shlex.join(cmds["forwarding_rules"]) if "stdout" in forwarding_read else None
-        if forwarding_command:
-            slug_reads.add(forwarding_command, forwarding_read["stdout"], 0.0)
-        backends_command = shlex.join(cmds["backend_services"]) if "stdout" in backends_read else None
-        if backends_command:
-            slug_reads.add(backends_command, backends_read["stdout"], 0.0)
+        firewalls_command = None if firewalls_unread else shlex.join(cmds["firewall_rules"])
+        routers_unread = "stdout" not in routers_read
+        routers_command = None if routers_unread else shlex.join(cmds["routers"])
+        forwarding_unread = "stdout" not in forwarding_read
+        forwarding_command = None if forwarding_unread else shlex.join(cmds["forwarding_rules"])
+        backends_unread = "stdout" not in backends_read
+        backends_command = None if backends_unread else shlex.join(cmds["backend_services"])
+        gke_api_disabled = clusters_data.get("clusters") == API_DISABLED
+        kept_clusters = clusters_data.get("kept") or []
+        clusters_command = shlex.join(clusters_data["cmd"]) if "kept" in clusters_data else None
         DEFAULT_DENY_READS[project] = {
             "firewalls": stamped_firewalls,
             "firewalls_command": firewalls_command,
+            "firewalls_unread": firewalls_unread,
             "clusters": kept_clusters,
             "clusters_command": clusters_command,
             "routers": project_routers,
             "routers_command": routers_command,
+            "routers_unread": routers_unread,
             "forwarding_rules": project_forwarding_rules,
             "forwarding_command": forwarding_command,
+            "forwarding_unread": forwarding_unread,
             "backend_services": project_backend_services,
             "backends_command": backends_command,
+            "backends_unread": backends_unread,
+            "evaluated": False,
+            "limitations": limitations,
         }
+        if gke_api_disabled:
+            reads.pop(DEFAULT_DENY_GKE_CHECK_SLUG, None)
+            not_applicable.append({"check": DEFAULT_DENY_GKE_CHECK_SLUG, "reason": DNS_CACHE_NO_GKE_REASON})
+            return
+        if firewalls_unread:
+            raise firewall_data["firewalls_failure"]
+        if "kept" not in clusters_data:
+            clusters_cmd = clusters_data.get("cmd") or subnet_commands(project)["clusters"]
+            raise GateFailure(
+                clusters_data.get("error")
+                or f"`{shlex.join(clusters_cmd)}` returned {type(clusters_data.get('clusters')).__name__}"
+            )
+        slug_reads = reads.setdefault(DEFAULT_DENY_GKE_CHECK_SLUG, SlugReads())
+        slug_reads.add(firewalls_command, json.dumps(raw_firewalls), 0.0)
+        slug_reads.add(clusters_command, clusters_data["stdout"], 0.0)
+        if routers_command:
+            slug_reads.add(routers_command, routers_read["stdout"], 0.0)
+        else:
+            limitations.append(DEFAULT_DENY_ROUTERS_UNREAD_LIMITATION)
+        if forwarding_command:
+            slug_reads.add(forwarding_command, forwarding_read["stdout"], 0.0)
+        if backends_command:
+            slug_reads.commands.clear()
+            slug_reads.duration_s = 0.0
+            slug_reads._digest = hashlib.sha256()
+            slug_reads.add(firewalls_command, json.dumps(raw_firewalls), 0.0)
+            slug_reads.add(clusters_command, clusters_data["stdout"], 0.0)
+            if routers_command:
+                slug_reads.add(routers_command, routers_read["stdout"], 0.0)
+            if forwarding_command:
+                slug_reads.add(forwarding_command, forwarding_read["stdout"], 0.0)
+            slug_reads.add(backends_command, backends_read["stdout"], 0.0)
+        unread_lb_reads: list[str] = []
+        if forwarding_unread:
+            unread_lb_reads.append(FORWARDING_RULES_LIST_LABEL)
+        if backends_unread:
+            unread_lb_reads.append(BACKEND_SERVICES_LIST_LABEL)
+        if unread_lb_reads:
+            limitations.append(DEFAULT_DENY_LB_UNREAD_LIMITATION.format(reads=" and ".join(unread_lb_reads)))
+        DEFAULT_DENY_READS[project]["evaluated"] = True
         hits = check_default_deny_gke_rules(
             kept_clusters,
             stamped_firewalls,
@@ -3101,6 +3295,7 @@ def collect_project_target(
             project_routers,
             project_forwarding_rules,
             project_backend_services,
+            routers_unread_projects={project} if routers_unread else set(),
         )
         candidates.extend(
             emit(DEFAULT_DENY_GKE_CHECK_SLUG, hit, default_deny_command(project, hit)) for hit in hits

@@ -1641,9 +1641,13 @@ PROJECT_SLUGS = [
     "firewall-health-check-shadowed",
     "firewall-default-deny-missing-gke-rules",
 ]
-# Every project check but the add-on check, which the clusters read alone
-# feeds.
-NOT_DNS_CACHE_SLUGS = [slug for slug in PROJECT_SLUGS if slug != "missing-nodelocal-dnscache"]
+# Every project check but the two cluster checks (`missing-nodelocal-dnscache`
+# and `firewall-default-deny-missing-gke-rules`), which the clusters read feeds.
+NOT_DNS_CACHE_SLUGS = [
+    slug
+    for slug in PROJECT_SLUGS
+    if slug not in ("missing-nodelocal-dnscache", "firewall-default-deny-missing-gke-rules")
+]
 
 
 def dynamic_router(name="nat-router", nat="nat-gw"):
@@ -2314,15 +2318,22 @@ class NodeLocalDnsCacheTest(unittest.TestCase):
     def test_a_project_with_the_kubernetes_engine_api_off_owes_no_add_on_check(self):
         entry = self.collect(**{"clusters list": (1, self.GKE_API_OFF)})
         self.assertEqual(entry["outcome"], "collected")
-        self.assertEqual([d["check"] for d in entry["checks_not_applicable"]], ["missing-nodelocal-dnscache"])
+        self.assertEqual(
+            [d["check"] for d in entry["checks_not_applicable"]],
+            ["missing-nodelocal-dnscache", "firewall-default-deny-missing-gke-rules"],
+        )
         self.assertEqual([c["check"] for c in entry["commands"]], NOT_DNS_CACHE_SLUGS)
         self.assertEqual(unevaluated_slugs(entry), [])
 
     def test_a_failed_clusters_read_costs_the_add_on_check_alone(self):
         entry = self.collect(**{"clusters list": (1, "PERMISSION_DENIED container.clusters.list")})
-        self.assertEqual(unevaluated_slugs(entry), ["missing-nodelocal-dnscache"])
+        self.assertEqual(
+            unevaluated_slugs(entry),
+            ["missing-nodelocal-dnscache", "firewall-default-deny-missing-gke-rules"],
+        )
         self.assertEqual([c["check"] for c in entry["commands"]], NOT_DNS_CACHE_SLUGS)
         self.assertIn("missing-nodelocal-dnscache could not be evaluated", entry["limitations"])
+        self.assertIn("firewall-default-deny-missing-gke-rules could not be evaluated", entry["limitations"])
 
     def test_a_partial_listing_and_a_cluster_with_no_add_ons_are_limitations(self):
         warning = "WARNING: The following zones did not respond: us-east1-b. List results may be incomplete."
@@ -2540,7 +2551,11 @@ class ManifestComposesWithAuditReportTest(unittest.TestCase):
         off = [{"name": "seeded-c", "location": "us-central1-a", "addonsConfig": {}}]
         for answer, objects, not_applicable in (
             (off, ["Cluster/us-central1-a/seeded-c"], []),
-            ((1, NodeLocalDnsCacheTest.GKE_API_OFF), [], ["missing-nodelocal-dnscache"]),
+            (
+                (1, NodeLocalDnsCacheTest.GKE_API_OFF),
+                [],
+                ["missing-nodelocal-dnscache", "firewall-default-deny-missing-gke-rules"],
+            ),
         ):
             with self.subTest(not_applicable=not_applicable):
                 answers = project_answers(**{"clusters list": answer})
@@ -3518,6 +3533,143 @@ class DefaultDenyMissingGkeRulesTest(unittest.TestCase):
         bastion_deny = default_deny_ingress(targetTags=["bastion"])
         self.assertEqual(na.check_default_deny_gke_rules([private_cluster()], [bastion_deny], "p1"), [])
 
+    def test_multi_pool_cluster_remains_flagged_when_allow_covers_only_one_pool(self):
+        """An allow targeting only pool-a's tag or service account leaves pool-b
+        blocked under a VPC-wide deny rule."""
+        multi_pool = private_cluster(
+            nodePools=[
+                {"name": "pool-a", "config": {"tags": ["pool-a-tag"], "serviceAccount": "sa-a@p1.iam.gserviceaccount.com"}},
+                {"name": "pool-b", "config": {"tags": ["pool-b-tag"], "serviceAccount": "sa-b@p1.iam.gserviceaccount.com"}},
+            ]
+        )
+        allow_a_only = control_plane_allow(targetTags=["pool-a-tag"], priority=1000)
+        self.assertEqual(
+            len(na.check_default_deny_gke_rules([multi_pool], [default_deny_ingress(), allow_a_only], "p1")),
+            1,
+        )
+        allow_b_also = control_plane_allow(name="allow-master-b", targetTags=["pool-b-tag"], priority=1000)
+        self.assertEqual(
+            na.check_default_deny_gke_rules([multi_pool], [default_deny_ingress(), allow_a_only, allow_b_also], "p1"),
+            [],
+        )
+
+    def test_load_balancers_and_routers_without_network_do_not_bleed_onto_non_default_vpc(self):
+        """An external forwarding rule, backend service, or router without
+        `network` belongs to the `default` VPC, never to an isolated custom VPC
+        in the same project."""
+        isolated_cluster = private_cluster(
+            network=OTHER_NETWORK,
+            subnetwork="projects/p1/regions/us-central1/subnetworks/isolated-sub",
+        )
+        deny_in = default_deny_ingress(network=OTHER_NETWORK)
+        cp_allow = control_plane_allow(network=OTHER_NETWORK, priority=1000)
+        # External LB without `network` or `subnetwork`, internal LB on `default-sub`,
+        # and backend service without `network` do not trigger health-check ingress on `isolated`.
+        ext_lb = passthrough()
+        other_sub_lb = passthrough(
+            name="ilb-default",
+            subnetwork="projects/p1/regions/us-central1/subnetworks/default-sub",
+        )
+        default_bs = {"name": "default-bs"}
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [isolated_cluster],
+                [deny_in, cp_allow],
+                "p1",
+                forwarding_rules=[ext_lb, other_sub_lb],
+                backend_services=[default_bs],
+            ),
+            [],
+        )
+        # An internal LB on the cluster's own `isolated-sub` subnet DOES trigger health-check ingress.
+        isolated_sub_lb = passthrough(
+            name="ilb-isolated",
+            subnetwork="projects/p1/regions/us-central1/subnetworks/isolated-sub",
+        )
+        hits = na.check_default_deny_gke_rules(
+            [isolated_cluster],
+            [deny_in, cp_allow],
+            "p1",
+            forwarding_rules=[isolated_sub_lb],
+        )
+        self.assertEqual(len(hits), 1)
+        self.assertIn("ilb-isolated", hits[0]["excerpt"])
+
+        # A router without `network` does not satisfy Cloud NAT for `isolated`.
+        networkless_router = {
+            "name": "default-nat-r",
+            "region": "projects/p1/regions/us-central1",
+            "nats": [{"name": "nat-gw"}],
+        }
+        deny_out = default_deny_egress(network=OTHER_NETWORK)
+        self.assertEqual(
+            len(
+                na.check_default_deny_gke_rules(
+                    [isolated_cluster], [deny_out], "p1", routers=[networkless_router]
+                )
+            ),
+            1,
+        )
+
+    def test_cluster_network_inferred_from_subnetwork_when_network_omitted(self):
+        sub_only_cluster = {
+            "name": "sub-c",
+            "location": "us-central1-a",
+            "subnetwork": "projects/p1/regions/us-central1/subnetworks/isolated",
+            "privateClusterConfig": {"enablePrivateNodes": True, "masterIpv4CidrBlock": MASTER_CIDR},
+        }
+        self.assertEqual(
+            na._cluster_network_key(sub_only_cluster, "p1"),
+            "projects/p1/global/networks/isolated",
+        )
+
+    def test_health_check_port_coverage_rejects_udp_deny_ssh_allow_and_narrow_world_allow(self):
+        base_rules = [default_deny_ingress(priority=65534), control_plane_allow(priority=1000)]
+        # A UDP-only deny on the probe ranges does not block TCP health checks.
+        udp_probe_deny = {
+            "name": "deny-hc-udp",
+            "network": NETWORK,
+            "direction": "INGRESS",
+            "priority": 900,
+            "sourceRanges": list(HC_RANGES),
+            "denied": [{"IPProtocol": "udp"}],
+        }
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [control_plane_allow(priority=1000), udp_probe_deny],
+                "p1",
+                forwarding_rules=[passthrough()],
+            ),
+            [],
+        )
+        # An allow from the probe ranges on tcp:22 only does not clear a TCP default-deny.
+        ssh_probe_allow = hc_allow(name="allow-hc-ssh", ports=("22",), priority=1000)
+        self.assertEqual(
+            len(
+                na.check_default_deny_gke_rules(
+                    [private_cluster()],
+                    [*base_rules, ssh_probe_allow],
+                    "p1",
+                    forwarding_rules=[passthrough()],
+                )
+            ),
+            1,
+        )
+        # A world-open allow on tcp:80 alone does not clear a blanket TCP deny that still blocks 10256 and NodePorts.
+        world_port_80 = world_open(name="allow-http", ports=("80",), priority=1000)
+        self.assertEqual(
+            len(
+                na.check_default_deny_gke_rules(
+                    [private_cluster()],
+                    [*base_rules, world_port_80],
+                    "p1",
+                    forwarding_rules=[passthrough()],
+                )
+            ),
+            1,
+        )
+
 
 class DefaultDenyMissingGkeRulesCollectTest(unittest.TestCase):
     def setUp(self):
@@ -3595,6 +3747,49 @@ class DefaultDenyMissingGkeRulesCollectTest(unittest.TestCase):
         by_name = {e["name"]: e for e in manifest["clusters"]}
         found = [c for c in by_name["project/svc"]["candidates"] if c["check"] == "firewall-default-deny-missing-gke-rules"]
         self.assertEqual(found, [])
+
+    def test_failed_routers_or_lb_reads_record_limitations_and_suppress_false_vip_egress(self):
+        """When `routers list` fails, VIP egress is not guessed as missing Cloud
+        NAT and the target records `DEFAULT_DENY_ROUTERS_UNREAD_LIMITATION`; when
+        `security-policies list` fails, `default_deny_gke` still reads
+        `backend-services list`."""
+        answers = project_answers(**{
+            "clusters list": [private_cluster()],
+            "firewall-rules list": [default_deny_ingress(), control_plane_allow(priority=1000), default_deny_egress()],
+            "routers list": (1, "ERROR: PERMISSION_DENIED compute.routers.list"),
+            "security-policies list": (1, "ERROR: PERMISSION_DENIED compute.securityPolicies.list"),
+            "backend-services list": [{"name": "web-bs", "network": NETWORK}],
+        })
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": answers})), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            entry = networking_audit.collect_project_target("p1")
+        self.assertIn(networking_audit.DEFAULT_DENY_ROUTERS_UNREAD_LIMITATION, entry["limitations"])
+        found = [c for c in entry["candidates"] if c["check"] == "firewall-default-deny-missing-gke-rules"]
+        self.assertEqual(len(found), 1)
+        self.assertIn("health-check ingress", found[0]["excerpt"])
+        self.assertNotIn("Google API VIP egress", found[0]["excerpt"])
+
+    def test_shared_vpc_failed_host_reads_record_fleet_limitation_even_when_instances_failed(self):
+        """When the host project's `firewall-rules list` or `routers list` fails,
+        a service project records `FLEET_DEFAULT_DENY_UNREAD_LIMITATION` in its
+        `limitations` even if its own `instances list` also failed."""
+        svc_cluster = private_cluster(name="svc-priv", network=HOST_NETWORK)
+        per_project = {
+            "host": project_answers(**{"firewall-rules list": (1, "ERROR: PERMISSION_DENIED")}),
+            "svc": project_answers(**{
+                "clusters list": [svc_cluster],
+                "instances list": (1, "ERROR: PERMISSION_DENIED"),
+            }),
+        }
+        with patch.object(networking_audit, "get_target_projects", return_value=["host", "svc"]), \
+                patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet()
+        svc_entry = {e["name"]: e for e in manifest["clusters"]}["project/svc"]
+        self.assertIn(
+            "firewall-default-deny-missing-gke-rules measured these clusters without the firewall, router, or load-balancer reads of 1 other project(s) whose reads failed: host",
+            svc_entry["limitations"],
+        )
 
 
 if __name__ == "__main__":
