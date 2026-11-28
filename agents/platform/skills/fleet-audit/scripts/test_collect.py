@@ -17580,17 +17580,22 @@ class TestKccKubeletCfsQuotaDrift(unittest.TestCase):
                 self.assertNotIn("--format", uneval[collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG])
 
     def test_cluster_ref_external_supports_zones_and_full_gke_url(self):
-        for ext in (
-            "projects/p1/zones/us-central1-a/clusters/c1",
-            "https://container.googleapis.com/v1/projects/p1/locations/us-central1/clusters/c1",
-            "https://container.googleapis.com/v1beta1/projects/p1/zones/europe-west1-b/clusters/c2",
-        ):
+        cases = (
+            ("projects/p1/zones/us-central1-a/clusters/c1", "p1", "us-central1-a", "c1"),
+            ("projects/p1/locations/us-east1/clusters/c1/", "p1", "us-east1", "c1"),
+            ("https://container.googleapis.com/v1/projects/p1/locations/us-central1/clusters/c1", "p1", "us-central1", "c1"),
+            ("https://container.googleapis.com/v1beta1/projects/p1/zones/europe-west1-b/clusters/c2/", "p1", "europe-west1-b", "c2"),
+            ("//container.googleapis.com/v1/projects/other-proj/locations/us-east1/clusters/ext-cluster", "other-proj", "us-east1", "ext-cluster"),
+            ("//container.googleapis.com/v1beta1/projects/other-proj/zones/us-west1-a/clusters/ext-cluster/", "other-proj", "us-west1-a", "ext-cluster"),
+            ("//container.googleapis.com/projects/other-proj/locations/us-east1/clusters/ext-cluster/", "other-proj", "us-east1", "ext-cluster"),
+        )
+        for ext, want_proj, want_loc, want_cluster in cases:
             with self.subTest(ext):
-                item = self._kcc_node_pool("pool-a", project="", location="", cluster_ref={"external": ext})
-                proj, loc, cl, pool = collect._resolve_kcc_node_pool_target(item, {}, {})
-                self.assertEqual(proj, "p1")
-                self.assertTrue(loc)
-                self.assertTrue(cl in ("c1", "c2"))
+                item = self._kcc_node_pool("pool-a", ns="infra", project="", location="", cluster_ref={"external": ext})
+                proj, loc, cl, pool = collect._resolve_kcc_node_pool_target(item, {}, {"infra": "host-proj"})
+                self.assertEqual(proj, want_proj)
+                self.assertEqual(loc, want_loc)
+                self.assertEqual(cl, want_cluster)
                 self.assertEqual(pool, "pool-a")
 
     def test_unresolvable_kcc_node_pool_marks_unevaluated_unless_dependency_not_found(self):

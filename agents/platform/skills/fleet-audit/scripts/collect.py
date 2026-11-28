@@ -947,7 +947,7 @@ KCC_NODE_POOL_REPRODUCER_ARGV = ("kubectl", "get", "--raw", KCC_NODE_POOL_RAW_PA
 KCC_CFS_QUOTA_FIELD = "cpuCfsQuota"
 KCC_PROJECT_ANNOTATION = kcc_health.KCC_PROJECT_ANNOTATION
 KCC_CLUSTER_REF_EXTERNAL_RE = re.compile(
-    r"^(?:https://container\.googleapis\.com/v1(?:beta1)?/)?"
+    r"^(?:(?:https://)?container\.googleapis\.com/(?:v1(?:beta1)?/)?)?"
     r"projects/(?P<project>[^/]+)/(?:locations|zones)/(?P<location>[^/]+)/clusters/(?P<cluster>[^/]+)$"
 )
 KCC_GKE_NOT_FOUND_MARKERS = ("NOT_FOUND", "Not found", "was not found", "does not exist")
@@ -9066,7 +9066,7 @@ def _resolve_kcc_node_pool_target(
     ref = spec.get("clusterRef") if isinstance(spec.get("clusterRef"), dict) else {}
     external = str(ref.get("external") or "").strip()
     if external:
-        match = KCC_CLUSTER_REF_EXTERNAL_RE.match(external.lstrip("/"))
+        match = KCC_CLUSTER_REF_EXTERNAL_RE.match(external.strip("/"))
         if match:
             project = project or match.group("project")
             location = location or match.group("location")

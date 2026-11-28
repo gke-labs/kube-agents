@@ -1236,6 +1236,14 @@
 # workloads on that pool. deployer: noop, no fixture.
 ./tasks/consistency-kcc-kubelet-cfs-quota-drift/task.yaml
 
+# gcp-config-connector skill and governance SOP probe (#2599, #2799): authoring
+# a ContainerNodePool with spec.nodeConfig.kubeletConfig requires explicit
+# cpuCfsQuota: true to avoid the legacy Config Connector silent-disable bug,
+# and fleet-consistency-drift §4.17 (kubelet-cpu-cfs-quota) plus
+# compliance-audit §2.22 (kcc-kubelet-cfs-quota-drift) detect unenforced CPU
+# limits and KCC spec-versus-effective drift. deployer: noop, transcript-only.
+./tasks/consistency-kubelet-cfs-quota-audit-probe/task.yaml
+
 # #2800: the drift audit's kubelet-config facet, the second voted by node
 # pool. seeded-c's default-pool sets podPidsLimit where the stack's other
 # pools set no kubelet key the facet reads; graded on the ledger's

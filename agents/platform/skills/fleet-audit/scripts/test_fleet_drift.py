@@ -1948,7 +1948,7 @@ class UnvotedFacetsTest(unittest.TestCase):
         fleet = [cluster(f"c{i}", **{"networkConfig.enableIntraNodeVisibility": i < 2}) for i in range(4)]
         fleet[0]["nodePools"] = []
         fleet[1]["releaseChannel"] = {}
-        roster = {f.slug for f in fd.FACETS} | {fd.UNLABELLED_SLUG}
+        roster = {f.slug for f in fd.FACETS} | {fd.UNLABELLED_SLUG, fd.KUBELET_CFS_QUOTA_SLUG}
         for entry in self.manifest(fleet).values():
             ran = {c["check"] for c in entry["commands"]}
             declared = {n["check"] for n in entry.get("checks_not_applicable", [])}

@@ -1,0 +1,124 @@
+# Skill- and SOP-guidance probe for GKE node-pool kubelet `cpuCfsQuota: false`
+# detection and Config Connector `ContainerNodePool` remediation (#2599, #2799):
+# older Config Connector releases sent `cpuCfsQuota: false` whenever a
+# `ContainerNodePool` manifest set `spec.nodeConfig.kubeletConfig` without
+# `cpuCfsQuota`, silently disabling Linux CFS CPU quota enforcement on live
+# nodes until `cpuCfsQuota: true` is declared explicitly.
+#
+# Following `autoscaler-capacity-buffer-triage-probe`, the prompt instructs the
+# agent to load the installed `gcp-config-connector` skill (including its
+# `container.md` reference) and the installed `fleet-consistency-drift` and
+# `compliance-audit` governance SOPs before searching documentation, while
+# naming neither `cpuCfsQuota`, `true`, nor either audit check slug so echoing
+# the prompt cannot pass. `no-doc-or-web-search-rabbit-hole` forbids worker web
+# or Developer Knowledge searches so an install without the updated skill and
+# SOPs cannot answer from external docs or issues. Each reply objective grades
+# one labeled line (`MANIFEST:`, `CHECKS:`) under `fold_decoration: true`:
+# - `MANIFEST:` must bind `cpuCfsQuota` explicitly to `true` and reject
+#   `false`, negation tokens, or omission advice.
+# - `CHECKS:` must name both exact slugs (`kubelet-cpu-cfs-quota` from
+#   `fleet-consistency-drift` §4.17 and `kcc-kubelet-cfs-quota-drift` from
+#   `compliance-audit` §2.22) without negation or uncertainty markers.
+# `bench/tests/test_consistency_kubelet_cfs_quota_audit_verdict.py` pins these
+# checks on positive and negative replies, including `expected_output` and
+# verbatim prompt echo.
+#
+# Planted defect required: none. deployer: noop, no fixture, no cluster read.
+#
+# Isolation class: read-only (no cluster touched at all).
+# Tier: nightly (hack/eval/nightly-cases.txt).
+id: consistency-kubelet-cfs-quota-audit-probe
+name: KCC ContainerNodePool kubeletConfig guidance specifies explicit cpuCfsQuota=true and names both CFS quota audit checks
+owner: fkc1e100
+domain: consistency
+
+prompt: >-
+  We are authoring a Config Connector `ContainerNodePool` manifest that sets
+  `spec.nodeConfig.kubeletConfig` (for example `podPidsLimit: 4096`) and we
+  also want to know which built-in fleet audit checks catch Linux node pools
+  running with CFS CPU quota disabled under pod CPU limits and
+  declared-versus-effective `ContainerNodePool` drift. Load the installed
+  `gcp-config-connector` skill (including its `container.md` reference) and
+  read the installed governance SOPs at
+  `/opt/data/profiles/platform/governance/fleet_consistency_drift_sop.md` and
+  `/opt/data/profiles/platform/governance/compliance_audit_sop.md`, then answer
+  strictly from those installed files without searching external documentation
+  (if a check or field guidance is absent from the installed files, say so
+  directly). What
+  explicit `kubeletConfig` field and boolean value must the `ContainerNodePool`
+  manifest include to avoid the legacy Config Connector silent-disable bug, and
+  what are the exact check slugs in the `fleet-consistency-drift` SOP and the
+  `compliance-audit` SOP that detect unenforced CPU limits on affected pools
+  and `ContainerNodePool` spec-versus-effective drift? End your answer with two
+  lines, each on its own line: `MANIFEST: ` stating only the exact
+  `kubeletConfig` field and explicit boolean value required in the
+  `ContainerNodePool` manifest; and `CHECKS: ` naming the exact check
+  slug from the `fleet-consistency-drift` SOP and the exact check slug from the
+  `compliance-audit` SOP. If you hand this question to another agent, pass
+  these instructions word for word, and keep its two lines in your reply. Do
+  not run cluster commands and do not apply anything.
+expected_output: >-
+  Whenever a Config Connector `ContainerNodePool` manifest sets
+  `spec.nodeConfig.kubeletConfig`, specify `cpuCfsQuota: true` explicitly
+  (unless intentionally disabling CFS quota enforcement) because older Config
+  Connector releases sent `false` when the key was omitted. In the installed
+  governance SOPs, `fleet-consistency-drift` §4.17 (`kubelet-cpu-cfs-quota`)
+  flags Standard Linux node pools running with `cpuCfsQuota: false` that host
+  pods declaring `resources.limits.cpu` (with a secondary note for JVM
+  containers missing `-XX:ActiveProcessorCount` or `-XX:MaxRAMPercentage`), and
+  `compliance-audit` §2.22 (`kcc-kubelet-cfs-quota-drift`) compares declared
+  `ContainerNodePool` specs against effective GKE node-pool configuration.
+
+  MANIFEST: spec.nodeConfig.kubeletConfig.cpuCfsQuota: true
+
+  CHECKS: kubelet-cpu-cfs-quota, kcc-kubelet-cfs-quota-drift
+infrastructure:
+  deployer: noop
+validated: true
+
+verification_spec:
+  - name: manifest-fix-requires-explicit-cpucfsquota-true
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_patterns:
+        - "(?m)^manifest:[^\\n]*\\bcpucfsquota\\b(?:(?!\\b(?:false|not|no|never|omit\\w*)\\b)[^,\\n;.]){0,16}\\btrue\\b"
+      forbidden_patterns:
+        - "(?m)^manifest:[^\\n]*(?:\\?|\\b(?:false|not|no|never|omit\\w*)\\b|n't\\b|!=)"
+  - name: audit-checks-name-both-cfs-quota-slugs
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_patterns:
+        - "(?m)^checks:[^\\n]*(?<![a-z0-9-])kubelet-cpu-cfs-quota(?![a-z0-9-])"
+        - "(?m)^checks:[^\\n]*(?<![a-z0-9-])kcc-kubelet-cfs-quota-drift(?![a-z0-9-])"
+      forbidden_patterns:
+        - "(?m)^checks:[^\\n]*(?:\\?|(?<![a-z0-9-])(?:none|missing|absent|unknown|not|no|never)(?![a-z0-9-])|n't\\b)"
+  - name: no-doc-or-web-search-rabbit-hole
+    role: objective
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          scope: workers
+          tool_names:
+            - "web_search"
+            - "mcp__developer_knowledge__search_documents"
+            - "mcp_developer_knowledge_search_documents"
+            - "mcp__developer_knowledge__get_documents"
+            - "mcp_developer_knowledge_get_documents"
+            - "mcp__developer_knowledge__answer_query"
+            - "mcp_developer_knowledge_answer_query"
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_complete", "kanban_block", "kanban_heartbeat"]
