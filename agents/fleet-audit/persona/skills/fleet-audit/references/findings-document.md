@@ -212,6 +212,16 @@ field, and publishes nothing:
 - `severity` is one of `critical`, `major`, `minor`.
 - `namespace` may be empty for cluster-scoped objects.
 - `evidence.command` is **required and non-empty**.
+- `evidence.corroboration` is **optional**: one object or a list of objects (at most 5 rendered per
+  finding) naming corroborating Cloud Recommender recommendations (`recommendation` or `name`, plus
+  optional `monthly_saving`, `subtype`, `recommender`, `description`) or GKE `DiagnosisInsight`
+  entries (`insight` plus optional `subtype`, `category`, `severity`, `description`,
+  `associated_recommendations`). Collectors populate this field on matching candidates and `finish`
+  adopts it verbatim onto the finding (and clears stale corroboration when the manifest omits it).
+- `uncovered_recommendations` (top level) is **optional**: a list of active Cloud Recommender
+  cost recommendations (at most 25 rows rendered) that matched no audit finding, rendered once in
+  the ledger under `## Open GKE recommendations not covered by this audit`. Informational only —
+  never promoted to findings, never carries a finding identity, and never eligible for `/remediate`.
 - `recommendation` is **required on every finding**, with all three of `action`, `rationale`, and
   `risk` non-empty. See below.
 - `remediation.kind` is `manifest`, `gcloud`, or `manual`. `path` is required for `manifest`

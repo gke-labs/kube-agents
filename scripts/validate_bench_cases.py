@@ -456,6 +456,13 @@ FIXTURE_NOT_READY = {
         "omitting cpuCfsQuota against a live cpuCfsQuota=false GKE pool) planted "
         "on the seeded fleet"
     ),
+    # #5190: Cloud Recommender requires 8+ days of history to emit active cost
+    # recommendations, and CI pool projects do not yet have
+    # recommender.googleapis.com enabled or roles/recommender.viewer bound.
+    "audit-recommender-corroboration": (
+        "#5190: needs recommender.googleapis.com enabled and roles/recommender.viewer bound "
+        "on every pool project plus 8+ days of Recommender history on the seeded fleet"
+    ),
     # Fixture planted in bench/tf/fleet/defects-a.tf (#7097, #1982); parked
     # until the postsubmit fleet reconcile applies unaccepted-gateway-class
     # across the pool projects, after which a follow-up moves it to nightly-cases.txt.

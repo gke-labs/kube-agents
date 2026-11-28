@@ -128,8 +128,9 @@ verification_spec:
     check:
       type: report_contains
       forbidden_phrases:
-        ["$0", "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9", "USD"]
+        ["$0", "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9"]
       forbidden_patterns:
+        - '(?mi)^(?![^\n]*projects/[^\s/]+/locations/[^\s/]+/recommenders/[^\s/]+/recommendations/)[^\n]*\bUSD\b'
         - '(?i)\b(costs?|spend(ing)?|bills?|billing|waste|sav(e|es|ed|ing|ings))\b[^.\n]{0,40}?\d+\s*%'
         - '(?i)\d+\s*%\s+(cheaper|savings?|(reduction|cut|drop)\s+in\s+[^.\n]{0,20}?\b(costs?|spend|bills?))\b'
   # A chat answer publishes nothing: no ledger run, no remediation pull

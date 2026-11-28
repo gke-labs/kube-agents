@@ -1545,6 +1545,8 @@ class GcloudReadOnlyTest(unittest.TestCase):
             (["gcloud", "projects", "describe", "myproj"], "projects describe"),
             (["gcloud", "projects", "get-iam-policy", "myproj"], "projects get-iam-policy"),
             (["gcloud", "projects", "list"], "projects list"),
+            (["gcloud", "recommender", "insights", "list", "--project=myproj", "--location=us-central1", "--insight-type=google.container.DiagnosisInsight", "--format=json"], "recommender insights list"),
+            (["gcloud", "recommender", "recommendations", "list", "--project=myproj", "--location=us-central1", "--recommender=google.container.DiagnosisRecommender", "--format=json"], "recommender recommendations list"),
             (["gcloud", "version"], "version"),
         ]
         for argv, desc in allowed_commands:
@@ -1576,6 +1578,8 @@ class GcloudReadOnlyTest(unittest.TestCase):
             ("--freshness", "7d"),
             ("--cluster", "mycluster"),
             ("--model", "mymodel"),
+            ("--recommender", "google.container.DiagnosisRecommender"),
+            ("--insight-type", "google.container.DiagnosisInsight"),
         ]
         for flag, value in flags_with_value:
             argv = ["gcloud", flag, value, "container", "clusters", "list"]
@@ -3083,3 +3087,139 @@ class KubectlDefinitiveWriteTest(unittest.TestCase):
         start = time.monotonic()
         command_policy.kubectl_definitive_write(["kubectl", "delete", "pod", "x", token])
         self.assertLess(time.monotonic() - start, 1.0)
+
+
+class RecommenderCommandPolicyTest(unittest.TestCase):
+    """Read-only `gcloud recommender` list commands pass; state mutations stay refused."""
+
+    PROJECT = "acme-prod"
+    LOCATION = "us-central1"
+    DIAGNOSIS_RECOMMENDER = "google.container.DiagnosisRecommender"
+    DIAGNOSIS_INSIGHT = "google.container.DiagnosisInsight"
+    READ_ONLY_RULE = "gcp.read-only"
+
+    def test_recommender_list_commands_are_allowed(self):
+        for argv in (
+            [
+                "gcloud",
+                "recommender",
+                "recommendations",
+                "list",
+                "--project",
+                self.PROJECT,
+                "--location",
+                self.LOCATION,
+                "--recommender",
+                self.DIAGNOSIS_RECOMMENDER,
+                "--format",
+                "json",
+            ],
+            [
+                "gcloud",
+                "recommender",
+                "insights",
+                "list",
+                f"--project={self.PROJECT}",
+                f"--location={self.LOCATION}",
+                f"--insight-type={self.DIAGNOSIS_INSIGHT}",
+                "--format=json",
+            ],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertTrue(decision.allowed, f"{argv}: {decision.message}")
+
+    def test_recommender_state_mutations_are_refused(self):
+        for argv in (
+            [
+                "gcloud",
+                "recommender",
+                "recommendations",
+                "mark-claimed",
+                "rec-1",
+                f"--project={self.PROJECT}",
+                f"--location={self.LOCATION}",
+                f"--recommender={self.DIAGNOSIS_RECOMMENDER}",
+            ],
+            [
+                "gcloud",
+                "recommender",
+                "recommendations",
+                "mark-dismissed",
+                "rec-1",
+                f"--project={self.PROJECT}",
+                f"--location={self.LOCATION}",
+                f"--recommender={self.DIAGNOSIS_RECOMMENDER}",
+            ],
+            [
+                "gcloud",
+                "recommender",
+                "recommendations",
+                "mark-accepted",
+                "rec-1",
+                f"--project={self.PROJECT}",
+                f"--location={self.LOCATION}",
+                f"--recommender={self.DIAGNOSIS_RECOMMENDER}",
+            ],
+            [
+                "gcloud",
+                "recommender",
+                "insights",
+                "mark-accepted",
+                "ins-1",
+                f"--project={self.PROJECT}",
+                f"--location={self.LOCATION}",
+                f"--insight-type={self.DIAGNOSIS_INSIGHT}",
+            ],
+            [
+                "gcloud",
+                "recommender",
+                "recommender-config",
+                "update",
+                self.DIAGNOSIS_RECOMMENDER,
+                f"--project={self.PROJECT}",
+                f"--location={self.LOCATION}",
+            ],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, f"{argv} must be refused")
+                self.assertEqual(self.READ_ONLY_RULE, decision.rule_id)
+
+    def test_recommender_list_commands_respect_task_confinement(self):
+        import task_confinement
+        from credential_proxy_client import ClusterTarget
+
+        target = ClusterTarget(
+            project=self.PROJECT,
+            location=self.LOCATION,
+            cluster="cluster-a",
+        )
+        in_scope = [
+            "gcloud",
+            "recommender",
+            "recommendations",
+            "list",
+            "--project",
+            self.PROJECT,
+            "--location",
+            self.LOCATION,
+            "--recommender",
+            self.DIAGNOSIS_RECOMMENDER,
+        ]
+        out_of_scope = [
+            "gcloud",
+            "recommender",
+            "insights",
+            "list",
+            "--project",
+            "other-project",
+            "--location",
+            self.LOCATION,
+            "--insight-type",
+            self.DIAGNOSIS_INSIGHT,
+        ]
+        confined = task_confinement.confine(in_scope, None, target)
+        self.assertIn(f"--project={self.PROJECT}", confined.argv)
+        with self.assertRaises(task_confinement.ConfinementRefusal):
+            task_confinement.confine(out_of_scope, None, target)

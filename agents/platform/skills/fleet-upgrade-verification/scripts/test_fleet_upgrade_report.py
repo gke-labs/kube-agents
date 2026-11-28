@@ -102,7 +102,7 @@ class FakeGcloud:
     find the fleet's own versions valid there unless a test says otherwise.
     """
 
-    def __init__(self, clusters_by_project, config_by_location, failing_projects=(), failing_locations=(), backend_services_by_project=None, instances_by_project=None, operations_by_project=None, failing_project_reads=(), quotas_by_region=None):
+    def __init__(self, clusters_by_project, config_by_location, failing_projects=(), failing_locations=(), backend_services_by_project=None, instances_by_project=None, operations_by_project=None, failing_project_reads=(), quotas_by_region=None, diagnosis_insights_by_location=None, diagnosis_insight_errors=None):
         self.clusters_by_project = clusters_by_project
         self.config_by_location = config_by_location
         self.failing_projects = set(failing_projects)
@@ -112,6 +112,8 @@ class FakeGcloud:
         self.operations_by_project = operations_by_project or {}
         self.quotas_by_region = quotas_by_region or {}
         self.failing_project_reads = set(failing_project_reads)  # the read names (`backend-services`, `instances`, `operations`, `region-quotas`) whose list fails
+        self.diagnosis_insights_by_location = diagnosis_insights_by_location or {}
+        self.diagnosis_insight_errors = diagnosis_insight_errors or {}
         self.calls = []
 
     def default_instances(self, project):
@@ -154,6 +156,13 @@ class FakeGcloud:
                 return 1, "", f"ERROR: (gcloud.compute.regions.describe) PERMISSION_DENIED on {project}/{region}"
             quotas = self.quotas_by_region.get((project, region), self.quotas_by_region.get(region, []))
             return 0, json.dumps({"quotas": quotas}), ""
+        if cmd[:4] == ["gcloud", "recommender", "insights", "list"]:
+            project = next((a.split("=", 1)[1] for a in cmd if a.startswith("--project=")), "")
+            location = next((a.split("=", 1)[1] for a in cmd if a.startswith("--location=")), "")
+            err = self.diagnosis_insight_errors.get((project, location)) or self.diagnosis_insight_errors.get(project)
+            if err:
+                return 1, "", err
+            return 0, json.dumps(self.diagnosis_insights_by_location.get((project, location), self.diagnosis_insights_by_location.get(location, []))), ""
         raise AssertionError(f"unexpected command {cmd}")
 
 
@@ -2867,3 +2876,80 @@ class ReadinessTest(unittest.TestCase):
             self.assertEqual(report.main(self._args("--at", self.AT)), report.EXIT_USAGE)
             self.assertEqual(report.main(self._args("--kubeconfig-dir", self.kubeconfig_dir)), report.EXIT_USAGE)
         self.assertEqual(fake.calls, [])
+
+    def test_diagnosis_insights_are_cached_per_location_and_attached_as_evidence(self):
+        two_clusters = {
+            "p1": [
+                cluster("c1", "us-central1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c2", "us-central1", self.TARGET, [("default", self.TARGET)]),
+            ]
+        }
+        objects = {"c1": [], "c2": []}
+        insight_name = "projects/123/locations/us-central1/insightTypes/google.container.DiagnosisInsight/insights/wh-1"
+        insights = {
+            ("p1", "us-central1"): [
+                {
+                    "name": insight_name,
+                    "insightSubtype": "K8S_ADMISSION_WEBHOOK_UNAVAILABLE",
+                    "severity": "HIGH",
+                    "description": "Webhook service has no ready endpoints",
+                    "stateInfo": {"state": "ACTIVE"},
+                    "targetResources": ["//container.googleapis.com/projects/123/locations/us-central1/clusters/c1"],
+                    "content": {},
+                }
+            ]
+        }
+        fake = FakeReadinessCommands(two_clusters, {}, objects, diagnosis_insights_by_location=insights)
+        rc, _, written = self._run(fake)
+        self.assertEqual(rc, report.EXIT_OK)
+        diag_calls = [c for c in fake.calls if c[:4] == ["gcloud", "recommender", "insights", "list"]]
+        self.assertEqual(len(diag_calls), 1, "must cache DiagnosisInsight once per (project, location)")
+        by_cluster = {m["cluster"]: m["readiness"] for m in written["members"]}
+        self.assertEqual(by_cluster["c1"]["status"], readiness.READINESS_READY)
+        self.assertEqual(len(by_cluster["c1"]["diagnosis_insights"]), 1)
+        self.assertEqual(by_cluster["c1"]["diagnosis_insights"][0]["insight"], insight_name)
+        self.assertIn("diagnosis-insights:", by_cluster["c1"]["note"])
+        self.assertEqual(by_cluster["c2"]["diagnosis_insights"], [])
+
+    def test_diagnosis_insights_permission_denied_degrades_cleanly_without_exit_1(self):
+        two_locations = {
+            "p1": [
+                cluster("c1", "us-central1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c2", "us-east1", self.TARGET, [("default", self.TARGET)]),
+            ]
+        }
+        fake = FakeReadinessCommands(
+            two_locations,
+            {},
+            {"c1": [], "c2": []},
+            diagnosis_insight_errors={"p1": "ERROR: PERMISSION_DENIED: recommender.containerDiagnosisInsights.list"},
+        )
+        rc, _, written = self._run(fake)
+        self.assertEqual(rc, report.EXIT_OK)
+        diag_calls = [c for c in fake.calls if c[:4] == ["gcloud", "recommender", "insights", "list"]]
+        self.assertEqual(len(diag_calls), 1, "project-level 403 must short-circuit subsequent locations")
+        self.assertEqual(written["errors"], [])
+        for member in written["members"]:
+            self.assertEqual(member["readiness"]["status"], readiness.READINESS_READY)
+            self.assertIn("roles/recommender.viewer", member["readiness"]["diagnosis_insights_limitation"])
+
+    def test_diagnosis_insights_api_disabled_degrades_without_limitation(self):
+        fake = FakeReadinessCommands(
+            self.clusters,
+            {},
+            self.objects,
+            diagnosis_insight_errors={"p1": "ERROR: SERVICE_DISABLED: Recommender API has not been used in project 123"},
+        )
+        rc, _, written = self._run(fake)
+        self.assertEqual(rc, report.EXIT_OK)
+        self.assertEqual(written["errors"], [])
+        self.assertIsNone(written["members"][0]["readiness"]["diagnosis_insights_limitation"])
+        self.assertIn("Recommender API is disabled", written["members"][0]["readiness"]["note"])
+
+    def test_skip_diagnosis_insights_flag_suppresses_recommender_call(self):
+        fake = FakeReadinessCommands(self.clusters, {}, self.objects)
+        rc, _, written = self._run(fake, report.SKIP_DIAGNOSIS_INSIGHTS_FLAG)
+        self.assertEqual(rc, report.EXIT_OK)
+        diag_calls = [c for c in fake.calls if c[:4] == ["gcloud", "recommender", "insights", "list"]]
+        self.assertEqual(diag_calls, [])
+        self.assertEqual(written["members"][0]["readiness"]["diagnosis_insights"], [])

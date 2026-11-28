@@ -470,8 +470,8 @@ follow the selector type:
 `scope_roles` is a fixed allowlist of read roles intersected with `project_roles`, never
 `project_roles` itself, and it is what every grant outside the host project carries, whether the
 project was named or reached through a container. The allowlist is `container.clusterViewer`,
-`container.viewer`, `compute.viewer`, `monitoring.viewer`, `logging.viewer`, `gkehub.viewer` and
-`iam.securityReviewer`: the read roles in the list the composition binds, `local.read_only_roles`
+`container.viewer`, `compute.viewer`, `monitoring.viewer`, `logging.viewer`, `gkehub.viewer`,
+`recommender.viewer` and `iam.securityReviewer`: the read roles in the list the composition binds, `local.read_only_roles`
 in `terraform/examples/full-install/main.tf`, which the module default (`variable "project_roles"`
 in `terraform/modules/kube-agents-iam/variables.tf`) mirrors. The intersection matters on the
 `custom` permission set, where the operator names `project_roles` outright: a list that carries

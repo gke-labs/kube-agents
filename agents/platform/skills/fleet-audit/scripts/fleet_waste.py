@@ -748,6 +748,95 @@ IMPACT = {
     "registry-no-cleanup": "Artifact Registry bills for every byte it holds and deletes nothing on its own, so a repository with no cleanup policy costs more every time CI pushes and never costs less.",
 }
 
+# Cloud Recommender corroboration (read-only). Matches active right-sizing and
+# idle-resource recommendations (`google.container.DiagnosisRecommender` and
+# `google.compute.*`) onto existing cost findings under `corroboration` (which
+# `audit_report.py` adopts into `evidence.corroboration`), and surfaces any
+# unmatched active cost recommendations under `uncovered_recommendations`.
+RECOMMENDER_GKE_DIAGNOSIS = "google.container.DiagnosisRecommender"
+RECOMMENDER_COMPUTE_DISK_IDLE = "google.compute.disk.IdleResourceRecommender"
+RECOMMENDER_COMPUTE_ADDRESS_IDLE = "google.compute.address.IdleResourceRecommender"
+RECOMMENDER_COMPUTE_INSTANCE_IDLE = "google.compute.instance.IdleResourceRecommender"
+RECOMMENDER_COMPUTE_MACHINE_TYPE = "google.compute.instance.MachineTypeRecommender"
+RECOMMENDER_COMPUTE_PREFIX = "google.compute."
+RECOMMENDER_ACTIVE_STATE = "ACTIVE"
+RECOMMENDER_COST_CATEGORY = "COST"
+RECOMMENDER_COST_SUBTYPES = frozenset(
+    {
+        "WORKLOAD_OVERPROVISIONED",
+        "CLUSTER_IDLE_NO_RUNNING_PODS",
+        "WORKLOAD_RIGHTSIZING",
+        "IDLE_CLUSTER",
+        "IDLE_RESOURCE",
+        "CHANGE_MACHINE_TYPE",
+        "SNAPSHOT_AND_DELETE_DISK",
+        "DELETE_DISK",
+        "DELETE_ADDRESS",
+    }
+)
+RECOMMENDER_CORROBORATION_KEY = "corroboration"
+RECOMMENDER_UNCOVERED_KEY = "uncovered_recommendations"
+RECOMMENDER_PERMISSION_DENIED_RE = collector_run.PERMISSION_DENIED_RE
+_append_entry_text = collector_run.append_entry_text
+RECOMMENDER_NANOS_PER_UNIT = 1_000_000_000.0
+RECOMMENDER_SECONDS_PER_MONTH = 2_592_000.0
+RECOMMENDER_MIN_TIMEOUT_S = 1
+RECOMMENDER_DURATION_RE = re.compile(r"^(\d+(?:\.\d+)?)s$")
+RECOMMENDER_DEFAULT_CURRENCY = "USD"
+RECOMMENDER_DESCRIPTION_MAX_CHARS = 240
+RECOMMENDER_CLUSTER_URI_RE = re.compile(r"/(?:locations|zones)/([^/]+)/clusters/([^/]+)")
+RECOMMENDER_K8S_WORKLOAD_URI_RE = re.compile(
+    r"/k8s/namespaces/([^/]+)/(?:apps|batch|core|extensions)/([^/]+)/([^/]+)$"
+)
+RECOMMENDER_K8S_PLURAL_TO_KIND = {
+    "deployments": "Deployment",
+    "statefulsets": "StatefulSet",
+    "daemonsets": "DaemonSet",
+    "replicasets": "ReplicaSet",
+}
+RECOMMENDER_K8S_KIND_DISPLAY = {
+    **{kind.lower(): kind for kind in RECOMMENDER_K8S_PLURAL_TO_KIND.values()},
+    "cronjob": "CronJob",
+    "job": "Job",
+    "pod": "Pod",
+}
+RECOMMENDER_NODEPOOL_URI_RE = re.compile(r"/(?:locations|zones)/([^/]+)/clusters/([^/]+)/nodePools/([^/]+)")
+RECOMMENDER_DISK_URI_RE = re.compile(r"/(?:zones|regions)/([^/]+)/disks/([^/]+)$")
+RECOMMENDER_ADDRESS_URI_RE = re.compile(r"/(?:regions/([^/]+)|(global))/addresses/([^/]+)$")
+RECOMMENDER_INSTANCE_URI_RE = re.compile(r"/zones/([^/]+)/instances/([^/]+)$")
+RECOMMENDER_ZONE_RE = re.compile(r"^[a-z]+-[a-z]+\d+-[a-z]$")
+RECOMMENDER_ZONE_PREFIX_SEPARATOR = "-"
+RECOMMENDER_GLOBAL_LOCATION = "global"
+RECOMMENDER_WORKLOAD_CHECKS = frozenset({"overrequest", "idle-workload"})
+RECOMMENDER_DISK_CHECK = "unattached-disk"
+RECOMMENDER_ADDRESS_CHECK = "idle-address"
+RECOMMENDER_NODEPOOL_CHECK = "idle-nodepool"
+RECOMMENDER_STATUS_OK = "ok"
+RECOMMENDER_STATUS_DENIED = "denied"
+RECOMMENDER_STATUS_DISABLED = "disabled"
+RECOMMENDER_STATUS_FAILED = "failed"
+RECOMMENDER_DENIED_NOTE = (
+    "Cloud Recommender corroboration unavailable for project {project!r}: permission denied "
+    "(`roles/recommender.viewer` required); findings rely on direct cluster and compute reads only."
+)
+RECOMMENDER_FAILED_NOTE = (
+    "Cloud Recommender corroboration unavailable for project {project!r}: {why}; "
+    "findings rely on direct cluster and compute reads only."
+)
+RECOMMENDER_DISABLED_NOTE = (
+    "Cloud Recommender API (recommender.googleapis.com) is not enabled in project {project!r}; "
+    "cost findings were not cross-checked against Cloud Recommender."
+)
+RECOMMENDER_BUDGET_NOTE = (
+    "Cloud Recommender corroboration skipped for project {project!r}: project read budget spent; "
+    "findings rely on direct cluster and compute reads only."
+)
+RECOMMENDER_PARTIAL_DENIED_FORMAT = "permission denied on {recommender} ({detail})"
+RECOMMENDER_BUDGET_PARTIAL_DETAIL = "project read budget spent before remaining Recommender queries completed"
+RECOMMENDER_OBJECT_SEPARATOR = "/"
+RECOMMENDER_LOCATION_SEPARATOR = ":"
+RECOMMENDER_NOTES_KEY = "notes"
+
 # `RECONCILING` is not a cluster you cannot read. GKE sets it while work is in
 # progress on an otherwise-operational cluster -- a control-plane upgrade, a
 # node-pool resize, a setting change -- and the API server stays up throughout.
@@ -6246,6 +6335,645 @@ def _only_a_scope_note(entry: dict, project: str | None) -> bool:
     return bool(project) or entry["error"].startswith(FILTERED_LISTING_NOTE) or entry["error"].startswith(fleet_scope_args.DECLARED_SCOPE_NOTE_PREFIX)
 
 
+# --------------------------------------------------------------------------- #
+# Cloud Recommender corroboration (read-only)
+# --------------------------------------------------------------------------- #
+
+
+def _recommender_argv(project: str, location: str, recommender: str) -> list[str]:
+    return [
+        "gcloud",
+        "recommender",
+        "recommendations",
+        "list",
+        "--project",
+        project,
+        "--location",
+        location,
+        "--recommender",
+        recommender,
+        "--format",
+        "json",
+    ]
+
+
+def _recommender_cost_projection(rec: dict) -> dict | None:
+    """First `costProjection` dict in `primaryImpact` or `additionalImpact`, or None."""
+    impacts = []
+    primary = rec.get("primaryImpact")
+    if isinstance(primary, dict):
+        impacts.append(primary)
+    extra_impacts = rec.get("additionalImpact")
+    if isinstance(extra_impacts, list):
+        for extra in extra_impacts:
+            if isinstance(extra, dict):
+                impacts.append(extra)
+    for impact in impacts:
+        if isinstance(impact.get("costProjection"), dict):
+            return impact["costProjection"]
+    return None
+
+
+def _recommender_signed_cost(rec: dict) -> float | None:
+    """Signed cost delta from `costProjection.cost` (negative = saving, positive = increase), or None."""
+    cost_projection = _recommender_cost_projection(rec)
+    if not isinstance(cost_projection, dict):
+        return None
+    cost = cost_projection.get("cost")
+    if not isinstance(cost, dict):
+        return None
+    try:
+        units = int(cost.get("units") or 0)
+        nanos = int(cost.get("nanos") or 0)
+    except (TypeError, ValueError):
+        return None
+    return units + nanos / RECOMMENDER_NANOS_PER_UNIT
+
+
+def _format_recommender_monthly_saving(rec: dict) -> str:
+    """Extract the stated monthly saving from a Cloud Recommender payload, or ""."""
+    cost_projection = _recommender_cost_projection(rec)
+    if not isinstance(cost_projection, dict):
+        return ""
+    cost = cost_projection.get("cost")
+    if not isinstance(cost, dict):
+        return ""
+    currency = str(cost.get("currencyCode") or RECOMMENDER_DEFAULT_CURRENCY).strip() or RECOMMENDER_DEFAULT_CURRENCY
+    signed = _recommender_signed_cost(rec)
+    if signed is None or signed >= 0:
+        return ""
+    saving = abs(signed)
+    duration_raw = str(cost_projection.get("duration") or "").strip()
+    match = RECOMMENDER_DURATION_RE.match(duration_raw)
+    if match:
+        seconds = float(match.group(1))
+        if seconds > 0 and seconds != RECOMMENDER_SECONDS_PER_MONTH:
+            saving = saving * (RECOMMENDER_SECONDS_PER_MONTH / seconds)
+    return f"{saving:.2f} {currency}/month"
+
+
+def _is_active_cost_recommendation(rec: dict, recommender: str) -> bool:
+    """Keep active cost-saving recommendations; skip dismissed, missing-state, performance upsizes, or reliability items."""
+    if not isinstance(rec, dict) or not str(rec.get("name") or "").strip():
+        return False
+    state_info = rec.get("stateInfo")
+    state = str(state_info.get("state") or "").upper() if isinstance(state_info, dict) else ""
+    if state != RECOMMENDER_ACTIVE_STATE:
+        return False
+    signed_cost = _recommender_signed_cost(rec)
+    if signed_cost is not None and signed_cost > 0:
+        return False
+    primary_impact = rec.get("primaryImpact")
+    category = str(primary_impact.get("category") or "").upper() if isinstance(primary_impact, dict) else ""
+    if category == RECOMMENDER_COST_CATEGORY:
+        return True
+    if category:
+        return False
+    subtype = str(rec.get("recommenderSubtype") or "").upper()
+    if subtype in RECOMMENDER_COST_SUBTYPES:
+        return True
+    return recommender.startswith(RECOMMENDER_COMPUTE_PREFIX)
+
+
+def _rec_overview(rec: dict) -> dict:
+    content = rec.get("content")
+    if not isinstance(content, dict):
+        return {}
+    overview = content.get("overview")
+    return overview if isinstance(overview, dict) else {}
+
+
+def _rec_target_resources(rec: dict) -> list[str]:
+    raw = rec.get("targetResources")
+    if not isinstance(raw, list):
+        return []
+    return [uri for uri in raw if isinstance(uri, str)]
+
+
+def _rec_cluster_refs(rec: dict) -> set[tuple[str, str]]:
+    """Every `(location, cluster_name)` referenced by a recommendation."""
+    refs: set[tuple[str, str]] = set()
+    overview = _rec_overview(rec)
+    target_clusters = overview.get("targetClusters")
+    if isinstance(target_clusters, list):
+        for target in target_clusters:
+            if isinstance(target, dict):
+                uri = str(target.get("clusterUri") or "")
+                m = RECOMMENDER_CLUSTER_URI_RE.search(uri)
+                if m:
+                    refs.add((m.group(1), m.group(2)))
+    for uri in _rec_target_resources(rec):
+        m = RECOMMENDER_CLUSTER_URI_RE.search(uri)
+        if m:
+            refs.add((m.group(1), m.group(2)))
+    return refs
+
+
+def _rec_workloads(rec: dict) -> set[tuple[str, str, str]]:
+    """Every `(namespace, kind_lower, workload_name)` referenced by a GKE recommendation."""
+    workloads: set[tuple[str, str, str]] = set()
+    overview = _rec_overview(rec)
+    target_workloads = overview.get("targetWorkloads")
+    if isinstance(target_workloads, list):
+        for w in target_workloads:
+            if not isinstance(w, dict):
+                continue
+            ns = str(w.get("kubernetesNamespace") or "").strip()
+            name = str(w.get("workloadName") or "").strip()
+            kind = str(w.get("workloadType") or "").strip().lower()
+            if ns and name and kind:
+                workloads.add((ns, kind, name))
+    for uri in _rec_target_resources(rec):
+        m = RECOMMENDER_K8S_WORKLOAD_URI_RE.search(uri)
+        if m:
+            ns, plural, name = m.group(1), m.group(2).lower(), m.group(3)
+            kind = RECOMMENDER_K8S_PLURAL_TO_KIND.get(plural, plural).lower()
+            workloads.add((ns, kind, name))
+    return workloads
+
+
+def _rec_disks(rec: dict) -> set[tuple[str, str]]:
+    """Every `(location, disk_name)` referenced by an idle-disk recommendation."""
+    disks: set[tuple[str, str]] = set()
+    overview = _rec_overview(rec)
+    uri = str(overview.get("resource") or "")
+    m = RECOMMENDER_DISK_URI_RE.search(uri)
+    if m:
+        disks.add((m.group(1), m.group(2)))
+    elif overview.get("location") and overview.get("resourceName"):
+        disks.add((str(overview["location"]), str(overview["resourceName"])))
+    for uri in _rec_target_resources(rec):
+        m = RECOMMENDER_DISK_URI_RE.search(uri)
+        if m:
+            disks.add((m.group(1), m.group(2)))
+    return disks
+
+
+def _rec_addresses(rec: dict) -> set[tuple[str, str]]:
+    """Every `(location, address_name)` referenced by an idle-address recommendation."""
+    addrs: set[tuple[str, str]] = set()
+    overview = _rec_overview(rec)
+    uri = str(overview.get("resource") or "")
+    m = RECOMMENDER_ADDRESS_URI_RE.search(uri)
+    if m:
+        addrs.add((m.group(1) or m.group(2), m.group(3)))
+    elif overview.get("location") and overview.get("resourceName"):
+        addrs.add((str(overview["location"]), str(overview["resourceName"])))
+    for uri in _rec_target_resources(rec):
+        m = RECOMMENDER_ADDRESS_URI_RE.search(uri)
+        if m:
+            addrs.add((m.group(1) or m.group(2), m.group(3)))
+    return addrs
+
+
+def _rec_nodepools(rec: dict) -> set[tuple[str, str, str]]:
+    """Every `(location, cluster_name, nodepool_name)` referenced by a node-pool recommendation."""
+    pools: set[tuple[str, str, str]] = set()
+    overview = _rec_overview(rec)
+    cluster_refs = sorted(_rec_cluster_refs(rec))
+    np_single = str(overview.get("nodePool") or overview.get("nodePoolName") or "").strip()
+    if np_single and cluster_refs:
+        for cloc, cname in cluster_refs:
+            pools.add((cloc, cname, np_single))
+    target_pools = overview.get("targetNodePools")
+    if isinstance(target_pools, list):
+        for np_item in target_pools:
+            if isinstance(np_item, dict) and np_item.get("nodePoolName"):
+                for cloc, cname in cluster_refs:
+                    pools.add((cloc, cname, str(np_item["nodePoolName"])))
+    for uri in _rec_target_resources(rec):
+        m = RECOMMENDER_NODEPOOL_URI_RE.search(uri)
+        if m:
+            pools.add((m.group(1), m.group(2), m.group(3)))
+    return pools
+
+
+def _rec_instances(rec: dict) -> set[tuple[str, str]]:
+    """Every `(zone, instance_name)` referenced by a compute instance recommendation."""
+    instances: set[tuple[str, str]] = set()
+    overview = _rec_overview(rec)
+    uri = str(overview.get("resource") or "")
+    m = RECOMMENDER_INSTANCE_URI_RE.search(uri)
+    if m:
+        instances.add((m.group(1), m.group(2)))
+    elif overview.get("location") and overview.get("resourceName"):
+        instances.add((str(overview["location"]), str(overview["resourceName"])))
+    for uri in _rec_target_resources(rec):
+        m = RECOMMENDER_INSTANCE_URI_RE.search(uri)
+        if m:
+            instances.add((m.group(1), m.group(2)))
+    return instances
+
+
+def _corroboration_payload(rec: dict, recommender: str) -> dict:
+    """Compact structured payload for `evidence.corroboration`."""
+    desc = " ".join(str(rec.get("description") or "").split())[:RECOMMENDER_DESCRIPTION_MAX_CHARS]
+    payload: dict[str, str] = {
+        "recommendation": str(rec.get("name") or "").strip(),
+        "recommender": recommender,
+    }
+    subtype = str(rec.get("recommenderSubtype") or "").strip()
+    if subtype:
+        payload["subtype"] = subtype
+    saving = _format_recommender_monthly_saving(rec)
+    if saving:
+        payload["monthly_saving"] = saving
+    if desc:
+        payload["description"] = desc
+    return payload
+
+
+def _uncovered_target_label(rec: dict, recommender: str) -> str:
+    """Human-readable target object label for an uncovered recommendation."""
+    workloads = sorted(_rec_workloads(rec))
+    if workloads:
+        ns, kind, name = workloads[0]
+        kind_label = RECOMMENDER_K8S_KIND_DISPLAY.get(kind, kind.capitalize())
+        return f"{kind_label}/{ns}/{name}"
+    pools = sorted(_rec_nodepools(rec))
+    if pools:
+        _, cluster_name, pool_name = pools[0]
+        return f"NodePool/{cluster_name}/{pool_name}"
+    clusters = sorted(_rec_cluster_refs(rec))
+    if clusters:
+        loc, cluster_name = clusters[0]
+        return f"Cluster/{loc}/{cluster_name}"
+    if recommender == RECOMMENDER_COMPUTE_DISK_IDLE:
+        disks = sorted(_rec_disks(rec))
+        if disks:
+            return f"Disk/{disks[0][0]}:{disks[0][1]}"
+    if recommender == RECOMMENDER_COMPUTE_ADDRESS_IDLE:
+        addrs = sorted(_rec_addresses(rec))
+        if addrs:
+            return f"Address/{addrs[0][0]}:{addrs[0][1]}"
+    instances = sorted(_rec_instances(rec))
+    if instances:
+        return f"Instance/{instances[0][0]}:{instances[0][1]}"
+    targets = [t for t in _rec_target_resources(rec) if t.strip()]
+    return targets[0] if targets else ""
+
+
+def _parse_object_location_name(obj_str: str) -> tuple[str, str] | None:
+    """Parse `Kind/<location>:<name>` into `(location, name)`, or None."""
+    if RECOMMENDER_OBJECT_SEPARATOR not in obj_str:
+        return None
+    _, rest = obj_str.split(RECOMMENDER_OBJECT_SEPARATOR, 1)
+    if RECOMMENDER_LOCATION_SEPARATOR not in rest:
+        return None
+    loc, name = rest.split(RECOMMENDER_LOCATION_SEPARATOR, 1)
+    return (loc, name) if loc and name else None
+
+
+def _candidate_matches_recommendation(
+    entry: dict, candidate: dict, rec: dict, recommender: str
+) -> bool:
+    """Whether `rec` corroborates `candidate` on `entry`."""
+    check = str(candidate.get("check") or "")
+    obj_str = str(candidate.get("object") or "")
+    if check in RECOMMENDER_WORKLOAD_CHECKS and recommender == RECOMMENDER_GKE_DIAGNOSIS:
+        cluster_loc = str(entry.get("location") or "")
+        cluster_name = str(entry.get("name") or "").split(QUALIFIED_TARGET_SEPARATOR)[-1]
+        if (cluster_loc, cluster_name) not in _rec_cluster_refs(rec):
+            return False
+        if RECOMMENDER_OBJECT_SEPARATOR not in obj_str:
+            return False
+        kind, name = obj_str.split(RECOMMENDER_OBJECT_SEPARATOR, 1)
+        ns = str(candidate.get("namespace") or "")
+        return (ns, kind.lower(), name) in _rec_workloads(rec)
+
+    if check == RECOMMENDER_DISK_CHECK and recommender == RECOMMENDER_COMPUTE_DISK_IDLE:
+        parsed = _parse_object_location_name(obj_str)
+        return parsed is not None and parsed in _rec_disks(rec)
+
+    if check == RECOMMENDER_ADDRESS_CHECK and recommender == RECOMMENDER_COMPUTE_ADDRESS_IDLE:
+        parsed = _parse_object_location_name(obj_str)
+        return parsed is not None and parsed in _rec_addresses(rec)
+
+    if check == RECOMMENDER_NODEPOOL_CHECK:
+        cluster_loc = str(entry.get("location") or "")
+        cluster_name = str(entry.get("name") or "").split(QUALIFIED_TARGET_SEPARATOR)[-1]
+        if RECOMMENDER_OBJECT_SEPARATOR not in obj_str:
+            return False
+        _, pool_name = obj_str.split(RECOMMENDER_OBJECT_SEPARATOR, 1)
+        if recommender == RECOMMENDER_GKE_DIAGNOSIS:
+            return (cluster_loc, cluster_name, pool_name) in _rec_nodepools(rec)
+        if recommender in (RECOMMENDER_COMPUTE_INSTANCE_IDLE, RECOMMENDER_COMPUTE_MACHINE_TYPE):
+            prefix = f"{GKE_DISK_NAME_PREFIX}{cluster_name}{GKE_DISK_NAME_SEPARATOR}{pool_name}{GKE_DISK_NAME_SEPARATOR}"
+            return any(
+                inst_name.startswith(prefix)
+                and (
+                    inst_zone == cluster_loc
+                    or inst_zone.startswith(f"{cluster_loc}{RECOMMENDER_ZONE_PREFIX_SEPARATOR}")
+                )
+                for inst_zone, inst_name in _rec_instances(rec)
+            )
+
+    return False
+
+
+def _fetch_project_recommendations(
+    project: str,
+    queries: list[tuple[str, str]],
+    *,
+    run: RunFn,
+    cache: dict[tuple[str, str, str], tuple[list[dict], str, str]],
+    deadline: float | None = None,
+) -> tuple[list[tuple[str, str, dict]], str, str]:
+    """Fetch and cache active cost recommendations for `(recommender, location)` pairs in `project`.
+
+    Short-circuits the project on `SERVICE_DISABLED`, and on `PERMISSION_DENIED`
+    when no earlier recommender succeeded. When a later recommender returns
+    `PERMISSION_DENIED` or fails after an earlier recommender succeeded, preserves
+    the already-collected recommendations and records `first_error`. Honors
+    `deadline` before every uncached query and bounds each call's timeout to the
+    remaining budget.
+    """
+    collected: list[tuple[str, str, dict]] = []
+    seen_names: set[str] = set()
+    first_error = ""
+    any_ok = False
+    for recommender, location in queries:
+        key = (project, location, recommender)
+        if key not in cache:
+            timeout: int | None = None
+            if deadline is not None:
+                remaining = int(deadline - time.monotonic())
+                if remaining < RECOMMENDER_MIN_TIMEOUT_S:
+                    if not first_error:
+                        first_error = RECOMMENDER_BUDGET_PARTIAL_DETAIL
+                    break
+                timeout = min(DEFAULT_TIMEOUT_S, remaining)
+            argv = _recommender_argv(project, location, recommender)
+            result = run(argv) if timeout is None else run(argv, timeout=timeout)
+            if result.rc != 0:
+                stderr = result.stderr.strip()
+                if any(marker in stderr for marker in API_DISABLED_MARKERS):
+                    cache[key] = ([], RECOMMENDER_STATUS_DISABLED, stderr[:DETAIL_EXCERPT_CHARS])
+                elif RECOMMENDER_PERMISSION_DENIED_RE.search(stderr):
+                    cache[key] = ([], RECOMMENDER_STATUS_DENIED, stderr[:DETAIL_EXCERPT_CHARS])
+                else:
+                    why = f"`{shlex.join(argv)}` exited {result.rc} ({stderr[:DETAIL_EXCERPT_CHARS] or 'no stderr'})"
+                    cache[key] = ([], RECOMMENDER_STATUS_FAILED, why)
+            elif not result.stdout.strip():
+                cache[key] = ([], RECOMMENDER_STATUS_OK, "")
+            else:
+                try:
+                    parsed = json.loads(result.stdout)
+                except ValueError as exc:
+                    cache[key] = (
+                        [],
+                        RECOMMENDER_STATUS_FAILED,
+                        f"`{shlex.join(argv)}` returned unreadable JSON ({exc})",
+                    )
+                else:
+                    if not isinstance(parsed, list):
+                        cache[key] = (
+                            [],
+                            RECOMMENDER_STATUS_FAILED,
+                            f"`{shlex.join(argv)}` {NOT_AN_OBJECT_LIST}",
+                        )
+                    else:
+                        active = [
+                            item
+                            for item in parsed
+                            if _is_active_cost_recommendation(item, recommender)
+                        ]
+                        cache[key] = (active, RECOMMENDER_STATUS_OK, "")
+        items, status, detail = cache[key]
+        if status == RECOMMENDER_STATUS_DISABLED:
+            if not any_ok:
+                return [], status, detail
+            if not first_error:
+                first_error = detail
+            break
+        if status == RECOMMENDER_STATUS_DENIED:
+            if not any_ok:
+                return [], status, detail
+            if not first_error:
+                first_error = RECOMMENDER_PARTIAL_DENIED_FORMAT.format(recommender=recommender, detail=detail)
+            continue
+        if status == RECOMMENDER_STATUS_FAILED:
+            if not first_error:
+                first_error = detail
+            continue
+        any_ok = True
+        for item in items:
+            name = str(item.get("name") or "")
+            if name and name not in seen_names:
+                seen_names.add(name)
+                collected.append((recommender, location, item))
+    if first_error and not any_ok:
+        return [], RECOMMENDER_STATUS_FAILED, first_error
+    return collected, RECOMMENDER_STATUS_OK, first_error
+
+
+def _enrich_project_with_recommender(
+    project: str,
+    c_entries: list[dict],
+    p_entry: dict | None,
+    *,
+    run: RunFn,
+    cache: dict[tuple[str, str, str], tuple[list[dict], str, str]],
+    deadline: float | None = None,
+    cluster_zones: dict[str, list[str]] | None = None,
+) -> dict[str, dict]:
+    all_entries = list(c_entries) + ([p_entry] if p_entry is not None else [])
+    queries: list[tuple[str, str]] = []
+    seen_queries: set[tuple[str, str]] = set()
+
+    def add_query(recommender: str, location: str) -> None:
+        pair = (recommender, location)
+        if location and pair not in seen_queries:
+            seen_queries.add(pair)
+            queries.append(pair)
+
+    for entry in c_entries:
+        loc = str(entry.get("location") or "").strip()
+        if loc:
+            add_query(RECOMMENDER_GKE_DIAGNOSIS, loc)
+        for cand in entry.get("candidates") or []:
+            if not isinstance(cand, dict) or cand.get("check") != RECOMMENDER_NODEPOOL_CHECK:
+                continue
+            if RECOMMENDER_ZONE_RE.match(loc):
+                instance_zones = [loc]
+            else:
+                instance_zones = (cluster_zones or {}).get(str(entry.get("name") or ""), [])
+            for zone in instance_zones:
+                add_query(RECOMMENDER_COMPUTE_INSTANCE_IDLE, zone)
+                add_query(RECOMMENDER_COMPUTE_MACHINE_TYPE, zone)
+
+    if p_entry is not None:
+        for cand in p_entry.get("candidates") or []:
+            if not isinstance(cand, dict):
+                continue
+            check = str(cand.get("check") or "")
+            parsed = _parse_object_location_name(str(cand.get("object") or ""))
+            if parsed is None:
+                continue
+            loc, _ = parsed
+            if check == RECOMMENDER_DISK_CHECK:
+                add_query(RECOMMENDER_COMPUTE_DISK_IDLE, loc)
+            elif check == RECOMMENDER_ADDRESS_CHECK:
+                add_query(RECOMMENDER_COMPUTE_ADDRESS_IDLE, loc)
+
+    if not queries:
+        return {}
+
+    note_targets = [p_entry] if p_entry is not None else c_entries
+    if deadline is not None and time.monotonic() >= deadline:
+        note = RECOMMENDER_BUDGET_NOTE.format(project=project)
+        for target in note_targets:
+            _append_entry_text(target, RECOMMENDER_NOTES_KEY, note)
+        return {}
+
+    recs, status, detail = _fetch_project_recommendations(
+        project, queries, run=run, cache=cache, deadline=deadline
+    )
+    if status == RECOMMENDER_STATUS_DENIED:
+        note = RECOMMENDER_DENIED_NOTE.format(project=project)
+        for target in note_targets:
+            _append_entry_text(target, RECOMMENDER_NOTES_KEY, note)
+        return {}
+    if status == RECOMMENDER_STATUS_FAILED:
+        note = RECOMMENDER_FAILED_NOTE.format(project=project, why=detail)
+        for target in note_targets:
+            _append_entry_text(target, RECOMMENDER_NOTES_KEY, note)
+        return {}
+    if status == RECOMMENDER_STATUS_DISABLED:
+        note = RECOMMENDER_DISABLED_NOTE.format(project=project)
+        for target in note_targets:
+            _append_entry_text(target, RECOMMENDER_NOTES_KEY, note)
+        return {}
+    if detail:
+        note = RECOMMENDER_FAILED_NOTE.format(project=project, why=detail)
+        for target in note_targets:
+            _append_entry_text(target, RECOMMENDER_NOTES_KEY, note)
+
+    matched_names: set[str] = set()
+    for entry in all_entries:
+        for cand in entry.get("candidates") or []:
+            if not isinstance(cand, dict):
+                continue
+            matches = [
+                _corroboration_payload(rec, recommender)
+                for recommender, _, rec in recs
+                if _candidate_matches_recommendation(entry, cand, rec, recommender)
+            ]
+            if not matches:
+                continue
+            for m in matches:
+                matched_names.add(m["recommendation"])
+            cand[RECOMMENDER_CORROBORATION_KEY] = matches[0] if len(matches) == 1 else matches
+
+    uncovered_by_name: dict[str, dict] = {}
+    for recommender, location, rec in recs:
+        name = str(rec.get("name") or "").strip()
+        if not name or name in matched_names or name in uncovered_by_name:
+            continue
+        item: dict[str, str] = {
+            "name": name,
+            "recommender": recommender,
+            "project": project,
+            "location": location,
+        }
+        subtype = str(rec.get("recommenderSubtype") or "").strip()
+        if subtype:
+            item["subtype"] = subtype
+        target_label = _uncovered_target_label(rec, recommender)
+        if target_label:
+            item["target"] = target_label
+        saving = _format_recommender_monthly_saving(rec)
+        if saving:
+            item["monthly_saving"] = saving
+        desc = " ".join(str(rec.get("description") or "").split())[:RECOMMENDER_DESCRIPTION_MAX_CHARS]
+        if desc:
+            item["description"] = desc
+        uncovered_by_name[name] = item
+    return uncovered_by_name
+
+
+def enrich_manifest_with_recommender(
+    cluster_entries: list[dict],
+    project_entries: list[dict],
+    *,
+    run: RunFn,
+    cache: dict[tuple[str, str, str], tuple[list[dict], str, str]] | None = None,
+    max_workers: int | None = None,
+    deadline: float | None = None,
+    cluster_zones: dict[str, list[str]] | None = None,
+) -> list[dict]:
+    """Attach Cloud Recommender corroboration to matching cost candidates and return uncovered recommendations.
+
+    Projects where `recommender.*.list` is denied, fails, raises unexpectedly,
+    or has the Recommender API disabled receive a `notes` entry on their
+    collected target (never `limitations`, which would turn the run into
+    `partial: true`, and never `scope.skipped`).
+    """
+    collected_clusters_by_project: dict[str, list[dict]] = {}
+    for entry in cluster_entries:
+        if entry.get("outcome") == "collected" and entry.get("project"):
+            collected_clusters_by_project.setdefault(str(entry["project"]), []).append(entry)
+    collected_project_entry: dict[str, dict] = {}
+    for entry in project_entries:
+        if entry.get("outcome") == "collected" and entry.get("project"):
+            collected_project_entry[str(entry["project"])] = entry
+
+    projects = sorted(set(collected_clusters_by_project) | set(collected_project_entry))
+    if not projects:
+        return []
+    uncovered_by_name: dict[str, dict] = {}
+    workers = 1 if cache is not None else max(1, min(len(projects), max_workers or broker_admission.sweep_width()))
+
+    def _record_project_crash(project: str, exc: Exception) -> None:
+        why = f"{type(exc).__name__}: {exc}"[:DETAIL_EXCERPT_CHARS]
+        note = RECOMMENDER_FAILED_NOTE.format(project=project, why=why)
+        p_entry = collected_project_entry.get(project)
+        targets = [p_entry] if p_entry is not None else collected_clusters_by_project.get(project, [])
+        for target in targets:
+            _append_entry_text(target, RECOMMENDER_NOTES_KEY, note)
+
+    if workers == 1:
+        shared_cache = cache if cache is not None else {}
+        for project in projects:
+            try:
+                uncovered_by_name.update(
+                    _enrich_project_with_recommender(
+                        project,
+                        collected_clusters_by_project.get(project, []),
+                        collected_project_entry.get(project),
+                        run=run,
+                        cache=shared_cache,
+                        deadline=deadline,
+                        cluster_zones=cluster_zones,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 -- optional enrichment must not abort the fleet manifest
+                _record_project_crash(project, exc)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(
+                    _enrich_project_with_recommender,
+                    project,
+                    collected_clusters_by_project.get(project, []),
+                    collected_project_entry.get(project),
+                    run=run,
+                    cache={},
+                    deadline=deadline,
+                    cluster_zones=cluster_zones,
+                ): project
+                for project in projects
+            }
+            for future in as_completed(futures):
+                project = futures[future]
+                try:
+                    uncovered_by_name.update(future.result())
+                except Exception as exc:  # noqa: BLE001 -- optional enrichment must not abort the fleet manifest
+                    _record_project_crash(project, exc)
+
+    return [uncovered_by_name[name] for name in sorted(uncovered_by_name)]
+
+
 def collect_fleet(project: str | None = None, *, run: RunFn = default_run, session: SessionFn = None, max_workers: int | None = None, now: datetime | None = None, workspace: Path | None = None, project_budget_s: float = PROJECT_READ_DEADLINE_S) -> dict:
     max_workers = max_workers or broker_admission.sweep_width()
     now = now or datetime.now(timezone.utc)
@@ -6495,7 +7223,28 @@ def collect_fleet(project: str | None = None, *, run: RunFn = default_run, sessi
             "clusters": [],
         }
 
-    return {
+    cluster_zones: dict[str, list[str]] = {}
+    for cluster, (entry, _) in zip(clusters, results):
+        if entry.get("outcome") != "collected":
+            continue
+        raw_locs = cluster.get("locations")
+        if isinstance(raw_locs, list):
+            zones = sorted(
+                {str(z).strip() for z in raw_locs if isinstance(z, str) and RECOMMENDER_ZONE_RE.match(z.strip())}
+            )
+            if zones:
+                cluster_zones[str(entry.get("name") or "")] = zones
+
+    uncovered_recommendations = enrich_manifest_with_recommender(
+        cluster_entries,
+        project_entries,
+        run=run,
+        max_workers=max_workers,
+        deadline=deadline,
+        cluster_zones=cluster_zones,
+    )
+
+    manifest = {
         "version": MANIFEST_VERSION,
         "checks_revision": CHECKS_REVISION,
         "audit": AUDIT_NAME,
@@ -6503,6 +7252,9 @@ def collect_fleet(project: str | None = None, *, run: RunFn = default_run, sessi
         "finished_at": time.strftime(MONITORING_TIME_FORMAT, time.gmtime()),
         "clusters": entries,
     }
+    if uncovered_recommendations:
+        manifest[RECOMMENDER_UNCOVERED_KEY] = uncovered_recommendations
+    return manifest
 
 
 def main(argv: list[str] | None = None) -> int:

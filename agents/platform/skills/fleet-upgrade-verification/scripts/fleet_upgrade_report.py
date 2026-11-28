@@ -41,9 +41,11 @@ Read-only against GCP: the gcloud commands it runs are `container clusters list`
 describe` (to tie an API-disabled refusal to its project or resolve a numeric project
 number to its projectId) and, with
 `--readiness`, `container clusters get-credentials`, `compute backend-services list`,
-`compute instances list` and `container operations list` once per project (per reporter
+`compute instances list`, `container operations list` once per project (per reporter
 process: once per behind cluster under the Monday audit, which runs the reporter per cluster),
 `compute regions describe` once per `(project, region)` for Standard clusters,
+`recommender insights list` (`google.container.DiagnosisInsight`, once per `(project, location)`,
+cached for the run and degraded cleanly when `roles/recommender.viewer` is absent),
 `container clusters describe` and a `container operations list` for one cluster for a member the list
 showed not RUNNING with no RUNNING operation on it (the status-age rule confirming a status and
 a holder the project's lists may predate), and, for a rule that reads the audit log,
@@ -515,6 +517,27 @@ PROJECT_READ_COMMANDS = (
 PROJECT_READ_NOT_A_LIST = "{cmd} returned no list"
 REGION_QUOTAS_NOT_A_LIST = "{cmd} returned no quotas list"
 REGION_QUOTAS_NO_LOCATION = "cluster location is empty; regional quotas could not be read"
+# Cloud Recommender `google.container.DiagnosisInsight` read: cached once per
+# `(project, location)` with `--readiness` on, never appended to `ProjectReads.errors`
+# so missing `roles/recommender.viewer` degrades into a limitation note rather than
+# flipping exit code 1 or `ready` to `unknown`. Callers that already run a
+# fleet-wide DiagnosisInsight pass (`patch_readiness.py`) pass
+# `SKIP_DIAGNOSIS_INSIGHTS_FLAG` so per-cluster subprocesses do not repeat the read.
+RECOMMENDER_INSIGHTS_LIST = (GCLOUD, "recommender", "insights", "list")
+DIAGNOSIS_INSIGHT_TYPE = readiness.DIAGNOSIS_INSIGHT_TYPE
+LOCATION_READ_DIAGNOSIS_INSIGHTS = "diagnosis_insights"
+LOCATION_FLAG_FORMAT = "--location={location}"
+INSIGHT_TYPE_FLAG_FORMAT = "--insight-type={insight_type}"
+SKIP_DIAGNOSIS_INSIGHTS_FLAG = "--skip-diagnosis-insights"
+SKIP_DIAGNOSIS_INSIGHTS_OPTION_KEY = "skip_diagnosis_insights"
+PERMISSION_DENIED_RE = collector_run.PERMISSION_DENIED_RE
+DIAGNOSIS_STATUS_OK = "ok"
+DIAGNOSIS_STATUS_DENIED = "denied"
+DIAGNOSIS_STATUS_DISABLED = "disabled"
+DIAGNOSIS_STATUS_ERROR = "error"
+DIAGNOSIS_INSIGHTS_DENIED_LIMITATION = "recommender.containerDiagnosisInsights.list denied for project {project} (grant roles/recommender.viewer)"
+DIAGNOSIS_INSIGHTS_ERROR_LIMITATION = "DiagnosisInsight read failed for {project}/{location}: {error}"
+DIAGNOSIS_INSIGHTS_DISABLED_NOTE = "Recommender API is disabled in project {project}; DiagnosisInsight corroboration skipped"
 # The add-on inventory table printed after the readiness table: one row per member, the
 # image names and tags of the DaemonSets and Deployments in the add-on namespaces.
 ADDONS_COLUMNS = (
@@ -821,10 +844,13 @@ class ProjectReads:
     rows stay the cache's own) and handed to the rules as its error, so the rules that need
     it say `unknown` and the ones that do not grade on."""
 
-    def __init__(self, server_configs: ServerConfigCache):
+    def __init__(self, server_configs: ServerConfigCache, *, skip_diagnosis_insights: bool = False):
         self._server_configs = server_configs
+        self._skip_diagnosis_insights = skip_diagnosis_insights
         self._by_project: dict[str, dict] = {}
         self._by_region: dict[tuple[str, str], dict] = {}
+        self._diagnosis_insights: dict[tuple[str, str], dict] = {}
+        self._diagnosis_project_blocked: dict[str, dict] = {}
         self.errors: list[dict] = []
 
     def _project(self, project: str) -> dict:
@@ -875,6 +901,36 @@ class ProjectReads:
             }
         return self._by_region[key]
 
+    def _diagnosis(self, project: str, location: str) -> dict:
+        if self._skip_diagnosis_insights or not location:
+            return {readiness_rules.PROJECT_READ_DATA_KEY: [], readiness_rules.PROJECT_READ_ERROR_KEY: None, "status": DIAGNOSIS_STATUS_OK}
+        if project in self._diagnosis_project_blocked:
+            return self._diagnosis_project_blocked[project]
+        key = (project, location)
+        if key not in self._diagnosis_insights:
+            cmd = [
+                *RECOMMENDER_INSIGHTS_LIST,
+                PROJECT_FLAG_FORMAT.format(project=project),
+                LOCATION_FLAG_FORMAT.format(location=location),
+                INSIGHT_TYPE_FLAG_FORMAT.format(insight_type=DIAGNOSIS_INSIGHT_TYPE),
+                JSON_FORMAT_FLAG,
+            ]
+            data, error = run_gcloud_json(cmd)
+            if error is None and not isinstance(data, list):
+                data, error = None, PROJECT_READ_NOT_A_LIST.format(cmd=" ".join(cmd))
+            if error is None:
+                entry = {readiness_rules.PROJECT_READ_DATA_KEY: data, readiness_rules.PROJECT_READ_ERROR_KEY: None, "status": DIAGNOSIS_STATUS_OK}
+            elif any(marker in error for marker in API_DISABLED_MARKERS):
+                entry = {readiness_rules.PROJECT_READ_DATA_KEY: None, readiness_rules.PROJECT_READ_ERROR_KEY: error, "status": DIAGNOSIS_STATUS_DISABLED}
+                self._diagnosis_project_blocked[project] = entry
+            elif PERMISSION_DENIED_RE.search(error):
+                entry = {readiness_rules.PROJECT_READ_DATA_KEY: None, readiness_rules.PROJECT_READ_ERROR_KEY: error, "status": DIAGNOSIS_STATUS_DENIED}
+                self._diagnosis_project_blocked[project] = entry
+            else:
+                entry = {readiness_rules.PROJECT_READ_DATA_KEY: None, readiness_rules.PROJECT_READ_ERROR_KEY: error, "status": DIAGNOSIS_STATUS_ERROR}
+            self._diagnosis_insights[key] = entry
+        return self._diagnosis_insights[key]
+
     def for_member(self, project: str, location: str, *, autopilot: bool = False) -> dict:
         server_config, error = self._server_configs.get(project, location)
         reads = {
@@ -883,6 +939,7 @@ class ProjectReads:
                 readiness_rules.PROJECT_READ_DATA_KEY: server_config,
                 readiness_rules.PROJECT_READ_ERROR_KEY: error,
             },
+            LOCATION_READ_DIAGNOSIS_INSIGHTS: self._diagnosis(project, location),
         }
         if not autopilot:
             reads[readiness_rules.LOCATION_READ_REGION_QUOTAS] = self._region_quotas(project, location)
@@ -1395,6 +1452,33 @@ def assess_readiness(cluster: dict, member: dict, read: dict, at: datetime, flee
     notes.extend(item[readiness.TEXT_KEY] for item in rules["unknown"])
     notes.extend(rules["notes"])
 
+    diag_read = (project_reads or {}).get(LOCATION_READ_DIAGNOSIS_INSIGHTS)
+    diagnosis_insights: list[dict] = []
+    diagnosis_insights_limitation: str | None = None
+    if isinstance(diag_read, dict):
+        diag_status = diag_read.get("status")
+        if diag_status == DIAGNOSIS_STATUS_OK:
+            diagnosis_insights = readiness.extract_cluster_diagnosis_insights(
+                diag_read.get(readiness_rules.PROJECT_READ_DATA_KEY),
+                member["location"],
+                member["cluster"],
+            )
+            diag_note = readiness.format_diagnosis_insight_note(diagnosis_insights)
+            if diag_note:
+                notes.append(diag_note)
+        elif diag_status == DIAGNOSIS_STATUS_DENIED:
+            diagnosis_insights_limitation = DIAGNOSIS_INSIGHTS_DENIED_LIMITATION.format(project=member["project"])
+            notes.append(f"{readiness.DIAGNOSIS_INSIGHT_LIMITATION_PREFIX}{diagnosis_insights_limitation}")
+        elif diag_status == DIAGNOSIS_STATUS_DISABLED:
+            notes.append(DIAGNOSIS_INSIGHTS_DISABLED_NOTE.format(project=member["project"]))
+        elif diag_status == DIAGNOSIS_STATUS_ERROR and diag_read.get(readiness_rules.PROJECT_READ_ERROR_KEY):
+            diagnosis_insights_limitation = DIAGNOSIS_INSIGHTS_ERROR_LIMITATION.format(
+                project=member["project"],
+                location=member["location"],
+                error=_error_excerpt(diag_read[readiness_rules.PROJECT_READ_ERROR_KEY]),
+            )
+            notes.append(f"{readiness.DIAGNOSIS_INSIGHT_LIMITATION_PREFIX}{diagnosis_insights_limitation}")
+
     return {
         "status": status,
         "evaluated_at": at.astimezone(timezone.utc).strftime(TIMESTAMP_FORMAT),
@@ -1414,6 +1498,8 @@ def assess_readiness(cluster: dict, member: dict, read: dict, at: datetime, flee
         "unknown": rules["unknown"],
         "notes": rules["notes"],
         "addons": addons,
+        "diagnosis_insights": diagnosis_insights,
+        "diagnosis_insights_limitation": diagnosis_insights_limitation,
         # From the cache as the reads left it: an entry a rule wrote in another shape is that
         # rule's `unknown` (the fold checks the cache around each rule) and is not read here.
         "audit_log": audit_log.summaries(context),
@@ -1470,7 +1556,8 @@ def build_report(projects: list[str], explicit_target: str | None, readiness_opt
         narrowed_to = sorted(set(clusters))
     matched: set[tuple[str, str]] = set()
     cache = ServerConfigCache()
-    project_reads = ProjectReads(cache)
+    skip_diagnosis = bool((readiness_options or {}).get(SKIP_DIAGNOSIS_INSIGHTS_OPTION_KEY))
+    project_reads = ProjectReads(cache, skip_diagnosis_insights=skip_diagnosis)
     members: list[dict] = []
     errors: list[dict] = []
     # Projects whose listing failed: a spec can match nothing there, and the
@@ -2008,10 +2095,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", help="Path to write the report as JSON.")
     parser.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help=f"Directory holding one record per target from the previous run (default: {DEFAULT_STATE_DIR}).")
     parser.add_argument("--rollout-in-progress", action="store_true", help="Assert a rollout is under way, so an unchanged, behind member is flagged stalled even when no other member moved.")
-    parser.add_argument("--readiness", action="store_true", help=f"Also grade each member's readiness for the upgrade: drain-blocking PDBs and fail-closed webhooks with an unreachable backend in the upgrade's path, able to refuse the control plane's bootstrap RBAC writes (ClusterRoles and ClusterRoleBindings; Roles and RoleBindings in kube-system and kube-public), or (on clusters running or upgrading to GKE >= 1.35) intercepting non-add-on system CRD writes, maintenance exclusions and window, node-pool skew, then the per-entry rules of the upgrade-failure catalogue (readiness_rules/; {KUBECTL_READS_PER_MEMBER} kubectl reads per member in all, each after the webhook read failing on its own), whose blockers join the verdict and whose risks get a column of their own; three gcloud list reads per project (backend services, instances, operations) and the server config per location feed them, one `clusters describe` and one `operations list` for the cluster confirm a member listed not RUNNING with no RUNNING operation, and the add-on inventory follows the readiness table.")
+    parser.add_argument("--readiness", action="store_true", help=f"Also grade each member's readiness for the upgrade: drain-blocking PDBs and fail-closed webhooks with an unreachable backend in the upgrade's path, able to refuse the control plane's bootstrap RBAC writes (ClusterRoles and ClusterRoleBindings; Roles and RoleBindings in kube-system and kube-public), or (on clusters running or upgrading to GKE >= 1.35) intercepting non-add-on system CRD writes, maintenance exclusions and window, node-pool skew, then the per-entry rules of the upgrade-failure catalogue (readiness_rules/; {KUBECTL_READS_PER_MEMBER} kubectl reads per member in all, each after the webhook read failing on its own), whose blockers join the verdict and whose risks get a column of their own; three gcloud list reads per project (backend services, instances, operations), the server config per location, and `recommender insights list` (`google.container.DiagnosisInsight`, once per `(project, location)`) feed them, one `clusters describe` and one `operations list` for the cluster confirm a member listed not RUNNING with no RUNNING operation, and the add-on inventory follows the readiness table.")
     parser.add_argument("--at", help="RFC 3339 instant to evaluate maintenance exclusions and the window at (default: now). Only with --readiness.")
     parser.add_argument(READINESS_EXCLUDED_FLAG, default=None, help="project/location/cluster entries, space- or comma-separated, whose versions are graded but whose in-cluster readiness reads are skipped: the clusters spec.scope.exclude.clusters keeps the agents out of. Only with --readiness.")
     parser.add_argument("--kubeconfig-dir", help="Directory for the per-member kubeconfig files --readiness writes (default: $KUBE_AGENTS_KUBECONFIG_DIR, else $HERMES_HOME/.kubeconfigs).")
+    parser.add_argument(SKIP_DIAGNOSIS_INSIGHTS_FLAG, action="store_true", help="Skip the per-location DiagnosisInsight Recommender read during --readiness (used by patch_readiness.py, which runs one fleet-wide DiagnosisInsight pass itself).")
     args = parser.parse_args(argv)
     declared_scope.set(args.scope_projects, args.scope_unread, args.scope_exclude_clusters)
     global readiness_excluded
@@ -2033,7 +2121,11 @@ def main(argv: list[str] | None = None) -> int:
             if at is None:
                 sys.stderr.write(f"--at {args.at!r} is not an RFC 3339 timestamp\n")
                 return EXIT_USAGE
-        readiness_options = {"at": at, "kubeconfig_dir": args.kubeconfig_dir or default_kubeconfig_dir()}
+        readiness_options = {
+            "at": at,
+            "kubeconfig_dir": args.kubeconfig_dir or default_kubeconfig_dir(),
+            SKIP_DIAGNOSIS_INSIGHTS_OPTION_KEY: bool(args.skip_diagnosis_insights),
+        }
     elif args.at or args.kubeconfig_dir:
         sys.stderr.write("--at and --kubeconfig-dir need --readiness\n")
         return EXIT_USAGE

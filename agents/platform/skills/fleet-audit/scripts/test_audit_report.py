@@ -41743,5 +41743,222 @@ class TestKubeletCfsQuotaAuditReportIntegration(unittest.TestCase):
             self.assertIn("UpdateFailed: quota exceeded", finding["remediation"]["note"])
 
 
+class RecommenderCorroborationReportTest(unittest.TestCase):
+    COST_AUDIT = "fleet-wide-cost-analysis"
+    CLUSTER = "acme/us-central1-a/prod-a"
+    REC_NAME = "projects/123/locations/us-central1-a/recommenders/google.container.DiagnosisRecommender/recommendations/rec-1"
+    UNCOVERED_NAME = (
+        "projects/123456789012/locations/us-central1-a/recommenders/"
+        "google.container.DiagnosisRecommender/recommendations/550e8400-e29b-41d4-a716-446655440000"
+    )
+    INSIGHT_NAME = "projects/123/locations/us-central1-a/insightTypes/google.container.DiagnosisInsight/insights/ins-1"
+
+    def _cost_doc(self, corroboration=None, uncovered=None):
+        finding = {
+            "check": "overrequest",
+            "severity": "major",
+            "title": "checkout over-requests CPU",
+            "cluster": self.CLUSTER,
+            "namespace": "payments",
+            "object": "Deployment/checkout",
+            "evidence": {
+                "command": "kubectl get deploy checkout -n payments -o json",
+                "excerpt": "cpu request 2000m, peak 100m",
+            },
+            "impact": "1.9 vCPU sits reserved and unused.",
+            "recommendation": {
+                "action": "Lower CPU request to 250m.",
+                "rationale": "Peak usage stayed below 100m across 7 days; leaving 2000m blocks bin-packing.",
+                "risk": "Burst latency could rise; confirm traffic seasonality first.",
+            },
+            "remediation": {"kind": "manual", "note": "Update CPU request in deployment YAML."},
+        }
+        if corroboration is not None:
+            finding["evidence"][audit_report.CORROBORATION_KEY] = corroboration
+        doc = {
+            "audit": self.COST_AUDIT,
+            "scope": {
+                "clusters": [
+                    {
+                        "name": self.CLUSTER,
+                        "location": "us-central1-a",
+                        "project": "acme",
+                        "checks_run": [{"check": "overrequest", "command": "kubectl get deploy -A -o json"}],
+                    }
+                ],
+                "skipped": [],
+            },
+            "findings": [finding],
+        }
+        if uncovered is not None:
+            doc[audit_report.UNCOVERED_RECOMMENDATIONS_KEY] = uncovered
+        return doc
+
+    def test_validate_accepts_corroboration_and_uncovered_and_rejects_bad_shapes(self):
+        valid = self._cost_doc(
+            corroboration={
+                "recommendation": self.REC_NAME,
+                "subtype": "WORKLOAD_OVERPROVISIONED",
+                "monthly_saving": "$59.43/month",
+            },
+            uncovered=[
+                {
+                    "name": self.UNCOVERED_NAME,
+                    "subtype": "CLUSTER_IDLE_NO_RUNNING_PODS",
+                    "target": "Cluster/idle-c",
+                    "monthly_saving": "$73.00/month",
+                }
+            ],
+        )
+        audit_report.validate_findings(copy.deepcopy(valid), self.COST_AUDIT)
+
+        valid_list = self._cost_doc(
+            corroboration=[{"insight": self.INSIGHT_NAME, "subtype": "K8S_ADMISSION_WEBHOOK_UNAVAILABLE"}]
+        )
+        audit_report.validate_findings(copy.deepcopy(valid_list), self.COST_AUDIT)
+
+        bad_corr = self._cost_doc(corroboration={"subtype": "WORKLOAD_OVERPROVISIONED"})
+        with self.assertRaises(audit_report.ValidationError):
+            audit_report.validate_findings(bad_corr, self.COST_AUDIT)
+
+        bad_uncovered = self._cost_doc(uncovered="not-a-list")
+        with self.assertRaises(audit_report.ValidationError):
+            audit_report.validate_findings(bad_uncovered, self.COST_AUDIT)
+
+        bad_uncovered_entry = self._cost_doc(uncovered=[{"subtype": "MISSING_NAME"}])
+        with self.assertRaises(audit_report.ValidationError):
+            audit_report.validate_findings(bad_uncovered_entry, self.COST_AUDIT)
+
+    def test_draft_and_adopt_copy_corroboration_and_uncovered_recommendations(self):
+        manifest = {
+            "version": 1,
+            "audit": self.COST_AUDIT,
+            "clusters": [
+                {
+                    "name": self.CLUSTER,
+                    "project": "acme",
+                    "location": "us-central1-a",
+                    "outcome": "collected",
+                    "commands": [{"check": "overrequest", "command": "kubectl get deploy -A -o json", "rc": 0}],
+                    "candidates": [
+                        {
+                            "check": "overrequest",
+                            "namespace": "payments",
+                            "object": "Deployment/checkout",
+                            "severity": "major",
+                            "excerpt": "cpu request 2000m, peak 100m",
+                            "impact": "1.9 vCPU unused.",
+                            audit_report.CORROBORATION_KEY: {
+                                "recommendation": self.REC_NAME,
+                                "subtype": "WORKLOAD_OVERPROVISIONED",
+                                "monthly_saving": "$59.43/month",
+                            },
+                        }
+                    ],
+                }
+            ],
+            audit_report.UNCOVERED_RECOMMENDATIONS_KEY: [
+                {
+                    "name": self.UNCOVERED_NAME,
+                    "subtype": "CLUSTER_IDLE_NO_RUNNING_PODS",
+                    "target": "Cluster/idle-c",
+                    "monthly_saving": "$73.00/month",
+                }
+            ],
+        }
+        drafted = audit_report.draft_findings(manifest, self.COST_AUDIT)
+        self.assertEqual(drafted["findings"][0]["evidence"][audit_report.CORROBORATION_KEY]["recommendation"], self.REC_NAME)
+        self.assertEqual(drafted[audit_report.UNCOVERED_RECOMMENDATIONS_KEY][0]["name"], self.UNCOVERED_NAME)
+
+        doc = self._cost_doc()
+        audit_report.validate_findings(doc, self.COST_AUDIT)
+        audit_report.adopt_collector_evidence(doc["findings"], manifest)
+        audit_report.adopt_uncovered_recommendations(doc, manifest)
+        self.assertEqual(doc["findings"][0]["evidence"][audit_report.CORROBORATION_KEY]["recommendation"], self.REC_NAME)
+        self.assertEqual(doc[audit_report.UNCOVERED_RECOMMENDATIONS_KEY][0]["name"], self.UNCOVERED_NAME)
+
+    def test_render_issue_body_includes_corroboration_and_uncovered_section_without_delta_ids(self):
+        doc = self._cost_doc(
+            corroboration={
+                "recommendation": self.REC_NAME,
+                "subtype": "WORKLOAD_OVERPROVISIONED",
+                "monthly_saving": "59.43 USD/month",
+            },
+            uncovered=[
+                {
+                    "name": self.UNCOVERED_NAME,
+                    "subtype": "CLUSTER_IDLE_NO_RUNNING_PODS",
+                    "target": "Cluster/idle-c",
+                    "monthly_saving": "73.00 USD/month",
+                }
+            ],
+        )
+        audit_report.validate_findings(doc, self.COST_AUDIT)
+        rendered = audit_report.render_issue_body(
+            doc,
+            generated_at=datetime(2026, 11, 27, tzinfo=timezone.utc),
+            audit_id=self.COST_AUDIT,
+            new_ids={doc["findings"][0]["id"]},
+        )
+        body = rendered.body
+        self.assertIn("**Corroboration (Cloud Recommender):**", body)
+        self.assertIn(self.REC_NAME, body)
+        self.assertIn("stated monthly saving: 59.43 USD/month", body)
+        self.assertIn(audit_report.UNCOVERED_RECOMMENDATIONS_HEADING, body)
+        self.assertIn(self.UNCOVERED_NAME, body)
+        self.assertIn("not eligible for `/remediate`", body)
+        # Uncovered recommendations must never enter the hidden finding-id delta block.
+        parsed_ids = set(audit_report.parse_delta_block(body))
+        self.assertEqual(parsed_ids, {doc["findings"][0]["id"]})
+
+    def test_corroboration_sanitizes_markdown_and_adoption_clears_stale_values(self):
+        injected = "projects/1/locations/us-central1/recommenders/r/recommendations/x` [click](https://evil.test)\n## Injected"
+        doc = self._cost_doc(
+            corroboration={
+                "recommendation": injected,
+                "subtype": "WORKLOAD_OVERPROVISIONED\n## Bad",
+                "monthly_saving": "12.00 USD/month\n## Bad2",
+            },
+            uncovered=[{"name": self.UNCOVERED_NAME, "subtype": "IDLE_CLUSTER"}],
+        )
+        audit_report.validate_findings(doc, self.COST_AUDIT)
+        rendered = audit_report.render_issue_body(
+            doc,
+            generated_at=datetime(2026, 11, 27, tzinfo=timezone.utc),
+            audit_id=self.COST_AUDIT,
+        )
+        self.assertNotIn("\n## Injected", rendered.body)
+        self.assertNotIn("\n## Bad", rendered.body)
+        self.assertIn(self.UNCOVERED_NAME, rendered.body)
+
+        empty_manifest = {
+            "version": 1,
+            "audit": self.COST_AUDIT,
+            "clusters": [
+                {
+                    "name": self.CLUSTER,
+                    "project": "acme",
+                    "location": "us-central1-a",
+                    "outcome": "collected",
+                    "commands": [{"check": "overrequest", "command": "kubectl get deploy -A -o json", "rc": 0}],
+                    "candidates": [
+                        {
+                            "check": "overrequest",
+                            "namespace": "payments",
+                            "object": "Deployment/checkout",
+                            "severity": "major",
+                            "excerpt": "cpu request 2000m, peak 100m",
+                            "impact": "1.9 vCPU unused.",
+                        }
+                    ],
+                }
+            ],
+        }
+        audit_report.adopt_collector_evidence(doc["findings"], empty_manifest)
+        audit_report.adopt_uncovered_recommendations(doc, empty_manifest)
+        self.assertNotIn(audit_report.CORROBORATION_KEY, doc["findings"][0]["evidence"])
+        self.assertNotIn(audit_report.UNCOVERED_RECOMMENDATIONS_KEY, doc)
+
+
 if __name__ == "__main__":
     unittest.main()

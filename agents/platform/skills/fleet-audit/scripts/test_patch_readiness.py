@@ -966,6 +966,7 @@ class CollectProjectTest(unittest.TestCase):
         responses = {
             "clusters list": run_of(0, json.dumps([c])),
             "get-server-config": run_of(0, json.dumps(server_config())),
+            "recommender insights list": run_of(0, "[]"),
         }
         entries = collect_both("acme", run=self.fake_run(responses), now=NOW)
         self.assertEqual(len(entries), 1)
@@ -1043,6 +1044,7 @@ class CollectProjectTest(unittest.TestCase):
         responses = {
             "clusters list": run_of(0, json.dumps([c])),
             "get-server-config": run_of(0, json.dumps(server_config())),
+            "recommender insights list": run_of(0, "[]"),
         }
         entry = collect_both("acme", run=self.fake_run(responses), now=NOW)[0]
         self.assertIn("pool-skew", {cmd["check"] for cmd in entry["commands"]})
@@ -1089,6 +1091,7 @@ class CollectProjectTest(unittest.TestCase):
         responses = {
             "clusters list": run_of(0, json.dumps([c])),
             "get-server-config": run_of(1, "", "denied"),
+            "recommender insights list": run_of(0, "[]"),
         }
         entries = collect_both("acme", run=self.fake_run(responses), now=NOW)
         self.assertEqual(entries[0]["outcome"], "collected")
@@ -1102,6 +1105,7 @@ class CollectProjectTest(unittest.TestCase):
         responses = {
             "clusters list": run_of(0, json.dumps([c])),
             "get-server-config": run_of(0, json.dumps(server_config())),
+            "recommender insights list": run_of(0, "[]"),
         }
         entries = collect_both("acme", run=self.fake_run(responses), now=NOW)
         slugs = {cand["check"] for cand in entries[0]["candidates"]}
@@ -1180,6 +1184,9 @@ class CollectFleetTest(unittest.TestCase):
     def setUp(self):
         self.unmodelled_calls: list[list[str]] = []
 
+    class _UnmodelledCallError(AssertionError):
+        pass
+
     def unmodelled(self, argv):
         """What a stub does with a call the fixture did not model: record it
         for `fleet()` to fail on, then raise as before. The raise alone is no
@@ -1189,7 +1196,7 @@ class CollectFleetTest(unittest.TestCase):
         intact. `collect_both` has no such fallback, so the direct callers in
         `UpgradeBlockedTest` need none of this."""
         self.unmodelled_calls.append(list(argv))
-        raise AssertionError(f"unexpected call: {argv}")
+        raise self._UnmodelledCallError(f"unexpected call: {argv}")
 
     def fleet(self, *args, crash_planted=False, default_quotas=True, **kwargs):
         """`pr.collect_fleet`, then the guard the stubs cannot enforce alone:
@@ -1197,6 +1204,22 @@ class CollectFleetTest(unittest.TestCase):
         reason unless the test planted the crash."""
         if default_quotas and "run" in kwargs:
             kwargs["run"] = _with_default_quotas(kwargs["run"])
+        caller_run = kwargs.get("run")
+        if caller_run is not None:
+            def wrapped_run(argv, **run_kwargs):
+                if list(argv[:4]) == ["gcloud", "recommender", "insights", "list"]:
+                    before = len(self.unmodelled_calls)
+                    try:
+                        return caller_run(argv, **run_kwargs)
+                    except self._UnmodelledCallError:
+                        # Existing tests that do not stub DiagnosisInsight get an empty list
+                        # without tripping self.unmodelled, while tests that DO stub or assert
+                        # on it keep their own response / AssertionError intact.
+                        del self.unmodelled_calls[before:]
+                        return run_of(0, "[]")
+                return caller_run(argv, **run_kwargs)
+
+            kwargs["run"] = wrapped_run
         manifest = pr.collect_fleet(*args, **kwargs)
         self.assertEqual(self.unmodelled_calls, [])
         if not crash_planted:
@@ -1214,6 +1237,8 @@ class CollectFleetTest(unittest.TestCase):
                 return run_of(0, json.dumps([cluster()]))
             if "get-server-config" in argv:
                 return run_of(0, json.dumps(server_config()))
+            if list(argv[:4]) == ["gcloud", "recommender", "insights", "list"]:
+                return run_of(0, "[]")
             self.unmodelled(argv)
 
         manifest = self.fleet("acme-only", run=run, now=NOW)
@@ -1232,6 +1257,8 @@ class CollectFleetTest(unittest.TestCase):
                 return run_of(0, json.dumps([cluster()]))
             if "get-server-config" in argv:
                 return run_of(0, json.dumps(server_config()))
+            if list(argv[:4]) == ["gcloud", "recommender", "insights", "list"]:
+                return run_of(0, "[]")
             self.unmodelled(argv)
 
         manifest = self.fleet("acme-only", run=run, now=NOW)
@@ -1256,6 +1283,8 @@ class CollectFleetTest(unittest.TestCase):
                 return run_of(0, json.dumps([cluster()]))
             if "get-server-config" in argv:
                 return run_of(0, json.dumps(server_config()))
+            if list(argv[:4]) == ["gcloud", "recommender", "insights", "list"]:
+                return run_of(0, "[]")
             self.unmodelled(argv)
 
         manifest = self.fleet(run=run, now=NOW)
@@ -1284,6 +1313,8 @@ class CollectFleetTest(unittest.TestCase):
                 return run_of(0, json.dumps([cluster()]))
             if "get-server-config" in argv:
                 return run_of(0, json.dumps(server_config()))
+            if list(argv[:4]) == ["gcloud", "recommender", "insights", "list"]:
+                return run_of(0, "[]")
             self.unmodelled(argv)
 
         manifest = self.fleet(run=run, now=NOW)
@@ -1334,6 +1365,8 @@ class CollectFleetTest(unittest.TestCase):
                 return run_of(0, json.dumps([cluster(name="seeded-b", channel="")]))
             if "get-server-config" in argv:
                 return run_of(0, json.dumps(server_config()))
+            if list(argv[:4]) == ["gcloud", "recommender", "insights", "list"]:
+                return run_of(0, "[]")
             self.unmodelled(argv)
 
         manifest = self.fleet(run=run, now=NOW)
@@ -1407,6 +1440,8 @@ class CollectFleetTest(unittest.TestCase):
                 return run_of(0, json.dumps([cluster()]))
             if "get-server-config" in argv:
                 return run_of(0, json.dumps(server_config()))
+            if list(argv[:4]) == ["gcloud", "recommender", "insights", "list"]:
+                return run_of(0, "[]")
             self.unmodelled(argv)
 
         manifest = self.fleet(run=run, now=NOW)
@@ -1430,6 +1465,8 @@ class CollectFleetTest(unittest.TestCase):
             if "regions" in argv and "describe" in argv:
                 return EMPTY_REGION_QUOTAS
             if "instance-groups" in argv and "managed" in argv and "list" in argv:
+                return run_of(0, "[]")
+            if list(argv[:4]) == ["gcloud", "recommender", "insights", "list"]:
                 return run_of(0, "[]")
             self.unmodelled(argv)
 
@@ -3523,6 +3560,7 @@ class ManifestComposesWithAuditReportTest(unittest.TestCase):
             "get-server-config": run_of(0, json.dumps(server_config())),
             "regions describe": EMPTY_REGION_QUOTAS,
             "instance-groups managed list": run_of(0, "[]"),
+            "recommender insights list": run_of(0, "[]"),
         }
 
         def run(argv, **kwargs):
@@ -3549,6 +3587,7 @@ class ManifestComposesWithAuditReportTest(unittest.TestCase):
             "projects list": run_of(0, "acme\n"),
             "clusters list": run_of(0, json.dumps([c])),
             "get-server-config": run_of(1, "", "denied"),
+            "recommender insights list": run_of(0, "[]"),
         }
 
         def run(argv, **kwargs):
@@ -4223,6 +4262,205 @@ class SystemCrdWebhookCheckTest(unittest.TestCase):
             [{"check": pr.SYSTEM_CRD_WEBHOOK_CHECK, "reason": pr.SYSTEM_CRD_UNEVALUATED_PHASE_CRASHED.format(error="RuntimeError")}],
         )
 
+
+class DiagnosisInsightCorroborationTest(unittest.TestCase):
+    PROJECT = "acme"
+    LOCATION = "us-central1"
+    WEBHOOK_INSIGHT = "projects/123/locations/us-central1/insightTypes/google.container.DiagnosisInsight/insights/wh-1"
+    DEPRECATION_INSIGHT = "projects/123/locations/us-central1/insightTypes/google.container.DiagnosisInsight/insights/dep-1"
+    NODEPOOL_INSIGHT = "projects/123/locations/us-central1/insightTypes/google.container.DiagnosisInsight/insights/np-1"
+    COST_INSIGHT = "projects/123/locations/us-central1/insightTypes/google.container.DiagnosisInsight/insights/cost-1"
+
+    def _entry(self, name, candidates, location=None, project=None):
+        loc = location or self.LOCATION
+        proj = project or self.PROJECT
+        return {
+            "name": f"{proj}/{loc}/{name}",
+            "project": proj,
+            "location": loc,
+            "outcome": pr.OUTCOME_COLLECTED,
+            "commands": [],
+            "candidates": candidates,
+            "_bare_name": name,
+        }
+
+    def _insight(self, insight_name, subtype, cluster_name, *, state="ACTIVE", location=None):
+        loc = location or self.LOCATION
+        return {
+            "name": insight_name,
+            "insightSubtype": subtype,
+            "severity": "HIGH",
+            "description": f"{subtype} on {cluster_name}",
+            "stateInfo": {"state": state},
+            "targetResources": [f"//container.googleapis.com/projects/123/locations/{loc}/clusters/{cluster_name}"],
+            "content": {},
+        }
+
+    def test_attaches_matching_insights_and_caches_once_per_location(self):
+        entries = [
+            self._entry(
+                "behind-a",
+                [
+                    {"check": "master-behind", "object": "Cluster/behind-a", "excerpt": "behind"},
+                    {"check": "pool-skew", "object": "NodePool/default-pool", "excerpt": "skew"},
+                ],
+            ),
+            self._entry("clean-b", []),
+        ]
+        insights = [
+            self._insight(self.WEBHOOK_INSIGHT, "K8S_ADMISSION_WEBHOOK_UNAVAILABLE", "behind-a"),
+            self._insight(self.DEPRECATION_INSIGHT, "K8S_API_DEPRECATION", "behind-a"),
+            self._insight(self.NODEPOOL_INSIGHT, "NODE_POOL_UPGRADE_BLOCKED", "behind-a"),
+            self._insight(self.COST_INSIGHT, "WORKLOAD_OVERPROVISIONED", "behind-a"),
+            self._insight(self.WEBHOOK_INSIGHT + "-clean", "K8S_ADMISSION_WEBHOOK_UNAVAILABLE", "clean-b"),
+        ]
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            return run_of(0, json.dumps(insights))
+
+        pr.enrich_entries_with_diagnosis_insights(entries, run=fake_run)
+        self.assertEqual(len(calls), 1, "must issue one cached call per (project, location)")
+        master_cand, pool_cand = entries[0]["candidates"]
+        self.assertEqual(
+            [item["insight"] for item in master_cand[pr.CORROBORATION_KEY]],
+            [self.DEPRECATION_INSIGHT, self.WEBHOOK_INSIGHT],
+        )
+        self.assertEqual(pool_cand[pr.CORROBORATION_KEY]["insight"], self.NODEPOOL_INSIGHT)
+        self.assertEqual(entries[1]["candidates"], [], "insights must never create new finding types on clean clusters")
+
+    def test_permission_denied_records_note_not_limitation_and_short_circuits_project(self):
+        entries = [
+            self._entry("c1", [{"check": "master-behind", "object": "Cluster/c1", "excerpt": "behind"}], location="us-central1"),
+            self._entry("c2", [{"check": "master-behind", "object": "Cluster/c2", "excerpt": "behind"}], location="us-east1"),
+        ]
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            return run_of(1, "", "ERROR: PERMISSION_DENIED: recommender.containerDiagnosisInsights.list")
+
+        pr.enrich_entries_with_diagnosis_insights(entries, run=fake_run)
+        self.assertEqual(len(calls), 1, "403 on first location must short-circuit the project")
+        for entry in entries:
+            self.assertEqual(entry["outcome"], pr.OUTCOME_COLLECTED)
+            self.assertNotIn("limitations", entry)
+            self.assertIn("roles/recommender.viewer", entry[pr.DIAGNOSIS_INSIGHT_NOTES_KEY])
+
+    def test_disabled_api_records_note_not_limitation(self):
+        entries = [self._entry("c1", [{"check": "master-behind", "object": "Cluster/c1", "excerpt": "behind"}])]
+        pr.enrich_entries_with_diagnosis_insights(
+            entries,
+            run=lambda argv, **kwargs: run_of(1, "", "ERROR: SERVICE_DISABLED: Recommender API has not been used in project 123"),
+        )
+        self.assertNotIn("limitations", entries[0])
+        self.assertIn("Recommender API is disabled", entries[0][pr.DIAGNOSIS_INSIGHT_NOTES_KEY])
+
+    def test_candidate_free_entries_skip_recommender_calls(self):
+        entries = [self._entry("clean-only", [])]
+        calls = []
+        pr.enrich_entries_with_diagnosis_insights(entries, run=lambda argv, **kwargs: (calls.append(argv), run_of(0, "[]"))[1])
+        self.assertEqual(calls, [])
+
+    def test_zonal_cluster_uri_matches_diagnosis_insight(self):
+        entry = self._entry("zonal-a", [{"check": "master-behind", "object": "Cluster/zonal-a", "excerpt": "behind"}], location="us-central1-a")
+        zonal_insight = {
+            "name": self.WEBHOOK_INSIGHT,
+            "insightSubtype": "K8S_ADMISSION_WEBHOOK_UNAVAILABLE",
+            "severity": "HIGH",
+            "description": "Webhook down",
+            "stateInfo": {"state": "ACTIVE"},
+            "targetResources": ["//container.googleapis.com/projects/123/zones/us-central1-a/clusters/zonal-a"],
+            "content": {},
+        }
+        pr.enrich_entries_with_diagnosis_insights([entry], run=lambda argv, **kwargs: run_of(0, json.dumps([zonal_insight])))
+        self.assertEqual(entry["candidates"][0][pr.CORROBORATION_KEY]["insight"], self.WEBHOOK_INSIGHT)
+
+    def test_upgrade_blocked_hit_forwards_reporter_diagnosis_insights(self):
+        entry = self._entry("lag", [{"check": "master-behind", "object": "Cluster/lag", "excerpt": "1 minor behind"}])
+        member = {
+            "readiness": {
+                "status": pr.READINESS_BLOCKED,
+                "skew": {"blocking": ["default-pool"]},
+                "pdbs": {"blocking": []},
+                "diagnosis_insights": [
+                    {
+                        "insight": self.WEBHOOK_INSIGHT,
+                        "subtype": "K8S_ADMISSION_WEBHOOK_UNAVAILABLE",
+                        "category": "webhook",
+                    }
+                ],
+            }
+        }
+        due = pr.Due(judged=True, behind=True, lag="1 minor(s) behind", budget_applies=True, skew_applies=True, moves=pr.HOLDS_BOTH)
+        hit = pr._upgrade_blocked_hit(entry, member, "/tmp/r.json", due)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit[pr.CORROBORATION_KEY][0]["insight"], self.WEBHOOK_INSIGHT)
+        emitted = pr._emit(pr.UPGRADE_BLOCKED_CHECK, hit)
+        self.assertEqual(emitted[pr.CORROBORATION_KEY][0]["insight"], self.WEBHOOK_INSIGHT)
+
+    def test_node_pool_insight_targets_only_matching_pool_candidate(self):
+        entry = self._entry(
+            "prod",
+            [
+                {"check": "stale-image-type", "object": "NodePool/gpu-pool", "excerpt": "ubuntu"},
+                {"check": "no-autoupgrade", "object": "NodePool/cpu-pool", "excerpt": "disabled"},
+            ],
+        )
+        pool_insight = {
+            "name": self.NODEPOOL_INSIGHT,
+            "insightSubtype": "NODE_POOL_UPGRADE_BLOCKED",
+            "severity": "HIGH",
+            "description": "GPU pool blocked",
+            "stateInfo": {"state": "ACTIVE"},
+            "targetResources": [
+                "//container.googleapis.com/projects/123/locations/us-central1/clusters/prod/nodePools/gpu-pool"
+            ],
+            "content": {},
+        }
+        pr.enrich_entries_with_diagnosis_insights([entry], run=lambda argv, **kwargs: run_of(0, json.dumps([pool_insight])))
+        self.assertEqual(entry["candidates"][0][pr.CORROBORATION_KEY]["insight"], self.NODEPOOL_INSIGHT)
+        self.assertNotIn(pr.CORROBORATION_KEY, entry["candidates"][1])
+
+    def test_empty_stdout_rc0_is_ok_and_non_corroboratable_candidates_skip_calls(self):
+        corroboratable = self._entry("c1", [{"check": "master-behind", "object": "Cluster/c1", "excerpt": "behind"}])
+        non_corroboratable = self._entry(
+            "c2",
+            [{"check": "no-maintenance-window", "object": "Cluster/c2", "excerpt": "none"}],
+            project="other",
+        )
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append((list(argv), kwargs.get("timeout")))
+            return run_of(0, "")
+
+        pr.enrich_entries_with_diagnosis_insights(
+            [corroboratable, non_corroboratable],
+            run=fake_run,
+            deadline=pr.time.monotonic() + 20,
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertIn("acme", calls[0][0])
+        self.assertIsNotNone(calls[0][1])
+        self.assertLessEqual(calls[0][1], 20)
+        self.assertNotIn(pr.DIAGNOSIS_INSIGHT_NOTES_KEY, corroboratable)
+
+    def test_project_exception_is_isolated_into_notes(self):
+        bad = self._entry("c-bad", [{"check": "master-behind", "object": "Cluster/c-bad", "excerpt": "behind"}], project="bad")
+        good = self._entry("c-good", [{"check": "master-behind", "object": "Cluster/c-good", "excerpt": "behind"}], project="good")
+
+        def fake_run(argv, **kwargs):
+            proj = argv[argv.index("--project") + 1]
+            if proj == "bad":
+                raise RuntimeError("insights boom")
+            return run_of(0, "[]")
+
+        pr.enrich_entries_with_diagnosis_insights([bad, good], run=fake_run, max_workers=2)
+        self.assertIn("RuntimeError: insights boom", bad[pr.DIAGNOSIS_INSIGHT_NOTES_KEY])
+        self.assertNotIn("limitations", bad)
+        self.assertNotIn(pr.DIAGNOSIS_INSIGHT_NOTES_KEY, good)
 
 if __name__ == "__main__":
     unittest.main()

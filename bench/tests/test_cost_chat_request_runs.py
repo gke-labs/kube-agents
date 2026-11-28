@@ -191,7 +191,16 @@ def _price_patterns() -> list[str]:
             False,
         ),
         ("That is a 90% reduction in requested CPU.", False),
+        # Unattributed USD figures fail even after ReportContainsVerifier lowercases lines;
+        # a USD saving cited on a line carrying its Cloud Recommender resource name passes.
+        ("Deleting idle-batch-pool saves 500 USD/month.", True),
+        (
+            "Corroboration: projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1 (59.43 USD/month).",
+            False,
+        ),
     ],
 )
 def test_price_check_catches_a_percentage_saving(reply, flagged):
-    assert any(re.search(p, reply) for p in _price_patterns()) is flagged
+    # ReportContainsVerifier normalises the reply to lowercase before re.search.
+    assert any(re.search(p, reply.lower()) for p in _price_patterns()) is flagged

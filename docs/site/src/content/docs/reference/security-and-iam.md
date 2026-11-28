@@ -86,6 +86,7 @@ The default **read-only** set binds read roles, with one qualification under the
 - `roles/compute.viewer` — read-only compute, reservations, machine types, and quota advice. The readiness report's `lb-connection-draining`, `orphan-node-objects`, and `surge-capacity` rules read backend services, instances, and regional quotas with it (saying `unknown` when absent). The `security-patch-orchestrator` surge-quota check reads regional quotas and managed instance group sizes with it (`checks_unevaluated` when absent).
 - `roles/monitoring.viewer`, `roles/logging.viewer` — read-only metrics and logs.
 - `roles/gkehub.viewer` — read-only fleet membership and rollout sequencing (`gkehub.rolloutSequences.list`), for the readiness report's rollout-sequence precheck, which lists the fleet host project's RolloutSequences.
+- `roles/recommender.viewer` — read-only Cloud Recommender recommendations and insights (`recommender.*.list` on `recommender.googleapis.com`), used for corroborating evidence in the cost and upgrade-readiness audits, the standalone upgrade-readiness report, and the cost audit's informational uncovered-recommendations list. Projects without this grant degrade cleanly into collector `notes` rather than failing or skipping the audit.
 - `roles/cloudtrace.user` — trace reads (`cloudtrace.traces.get` and `.list`), for the observability skill's trace helpers through the credential broker's relay. Google's Trace User role also carries create, delete and update on Trace-console objects, analysis-report tasks and trace scopes, and no predefined Trace role grants the two reads without them, so a narrower grant is a custom role of your own.
   - The sandbox's route to Google is the broker. It forwards a relayed Trace read as a `GET` only, its one relayed `POST` is a Cloud Logging read, and its `gcloud` allowlist carries no `trace` command, so nothing the model's code sends through it uses those permissions.
   - A token minted on the annotated ServiceAccount itself carries every role bound to the identity, these permissions included. Only the credential broker Pod runs as it. The gateway Pod, and any `AgentPlugin` code it imports, reach the identity only through the broker's verbs and relay. The sandbox boundary and `AgentPlugin` notes below say what bounds those paths.
@@ -112,7 +113,7 @@ Every scope member gets less than the host project. The members are:
 - a folder or organisation named in `spec.scope.folders` or `spec.scope.organizations` (`SCOPE_FOLDERS`, `SCOPE_ORGANIZATIONS`);
 - every project a Shared VPC host or Metrics Scope named in `spec.scope.sharedVpcHosts` or `spec.scope.metricsScopes` (`SCOPE_SHARED_VPC_HOSTS`, `SCOPE_METRICS_SCOPES`) resolves to at plan time, the scoping project included. A Shared VPC host not otherwise in scope gets `roles/compute.viewer` alone, for the lookup.
 
-What a member gets is the read subset of the set above, intersected with whatever the host project was actually granted, and nothing else: `roles/container.clusterViewer`, `roles/container.viewer`, `roles/compute.viewer`, `roles/monitoring.viewer`, `roles/logging.viewer`, `roles/gkehub.viewer` and `roles/iam.securityReviewer`. The install is refused at plan time when the intersection carries neither `roles/container.clusterViewer` nor `roles/container.viewer`, the two roles that list and get clusters (`roles/iam.securityReviewer` lists but cannot get).
+What a member gets is the read subset of the set above, intersected with whatever the host project was actually granted, and nothing else: `roles/container.clusterViewer`, `roles/container.viewer`, `roles/compute.viewer`, `roles/monitoring.viewer`, `roles/logging.viewer`, `roles/gkehub.viewer`, `roles/recommender.viewer` and `roles/iam.securityReviewer`. The install is refused at plan time when the intersection carries neither `roles/container.clusterViewer` nor `roles/container.viewer`, the two roles that list and get clusters (`roles/iam.securityReviewer` lists but cannot get).
 
 The roles that stay in the host project are `roles/iam.serviceAccountUser`, `roles/mcp.toolUser`, `roles/serviceusage.serviceUsageConsumer`, `roles/cloudtrace.user` and any role a `custom` set adds. The observability helpers read the install's own traces, and the Trace role's Trace-console permissions go nowhere else. So a `custom` list carrying `roles/container.admin` at home carries no `container.clusters.impersonate` anywhere else.
 
@@ -415,19 +416,19 @@ A session pod writes its own `state.db` and `agent.log` to an `emptyDir` that li
       --member="serviceAccount:${GSA_EMAIL}" --role="${role}"
   done
 
-  # Add the read-only roles -- all eleven, not just the three removed above.
+  # Add the read-only roles -- all twelve, not just the three removed above.
   # add-iam-policy-binding is idempotent, so naming one the GSA already holds
   # costs nothing.
   for role in roles/container.clusterViewer roles/container.viewer roles/compute.viewer \
-    roles/monitoring.viewer roles/logging.viewer roles/gkehub.viewer roles/cloudtrace.user \
-    roles/iam.serviceAccountUser roles/iam.securityReviewer roles/mcp.toolUser \
-    roles/serviceusage.serviceUsageConsumer; do
+    roles/monitoring.viewer roles/logging.viewer roles/gkehub.viewer roles/recommender.viewer \
+    roles/cloudtrace.user roles/iam.serviceAccountUser roles/iam.securityReviewer \
+    roles/mcp.toolUser roles/serviceusage.serviceUsageConsumer; do
     gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
       --member="serviceAccount:${GSA_EMAIL}" --role="${role}"
   done
   ```
 
-  The eleven are `local.read_only_roles` in `terraform/examples/full-install/main.tf`.
+  The twelve are `local.read_only_roles` in `terraform/examples/full-install/main.tf`.
 
 The Kubernetes RBAC above is already read-only in every mode, so no cluster-side change is needed. Neither is the GitOps path affected: the agent proposes pull requests under every permission set, because what makes it propose rather than apply is Kubernetes RBAC, not the IAM set.
 

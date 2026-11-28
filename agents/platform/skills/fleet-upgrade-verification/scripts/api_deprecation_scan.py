@@ -193,9 +193,9 @@ SHA_UNKNOWN = "unknown sha"
 
 # Where live usage of deprecated APIs is read, which this script does not do:
 # GKE builds Deprecation Insights from audit logs of what clients actually call.
-# The command is for a human or a later change; `recommender insights list` is
-# not in the agent's gcloud read allowlist and the read-only permission set does
-# not carry the role it needs.
+# `fleet_upgrade_report.py --readiness` and `patch_readiness.py` run this
+# read-only command once per `(project, location)` when `roles/recommender.viewer`
+# is granted; this script stays focused on static manifest scanning.
 DEPRECATION_INSIGHTS_URL = (
     "https://cloud.google.com/kubernetes-engine/docs/deprecations/"
     "viewing-deprecation-insights-and-recommendations"

@@ -604,6 +604,13 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         ("projects", "describe"),
         ("projects", "get-iam-policy"),
         ("projects", "list"),
+        # Cloud Recommender reads: cost audit corroboration (`recommendations list`)
+        # and GKE upgrade-readiness DiagnosisInsight evidence (`insights list`).
+        # Both are pure reads; mutations (`mark-claimed`, `mark-succeeded`,
+        # `mark-failed`, `mark-dismissed`, `mark-accepted`, config updates) stay
+        # refused, and the tests hold that door.
+        ("recommender", "insights", "list"),
+        ("recommender", "recommendations", "list"),
         ("version",),
     }
 )
@@ -681,6 +688,8 @@ _GCLOUD_FLAGS_WITH_VALUE = frozenset(
         "--accelerator-type", "--serving-stack", "--serving-stack-version",
         "--target-itl-milliseconds", "--target-ntpot-milliseconds",
         "--target-ttft-milliseconds", "--use-case", "--namespace", "--output",
+        # `recommender recommendations list` and `recommender insights list` selectors.
+        "--recommender", "--insight-type",
     }
 )
 

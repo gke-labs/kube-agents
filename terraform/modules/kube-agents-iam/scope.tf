@@ -59,7 +59,9 @@ locals {
   # reads look at the host project's own traces (design §6). roles/gkehub.viewer
   # is in: the readiness report's rollout-sequence precheck lists the fleet host
   # project's RolloutSequences, and a member's host project may be another
-  # project in the scope.
+  # project in the scope. roles/recommender.viewer is in: the cost and
+  # upgrade-readiness audits read Cloud Recommender recommendations and GKE
+  # DiagnosisInsights in each scoped project.
   scope_role_allowlist = [
     "roles/container.clusterViewer",
     "roles/container.viewer",
@@ -67,6 +69,7 @@ locals {
     "roles/monitoring.viewer",
     "roles/logging.viewer",
     "roles/gkehub.viewer",
+    "roles/recommender.viewer",
     "roles/iam.securityReviewer",
   ]
 
