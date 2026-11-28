@@ -632,7 +632,8 @@ func countKanbanCreateCalls(toolName string, argsRaw json.RawMessage) int {
 }
 
 func expandPlannedToolCall(toolName string, argsRaw json.RawMessage, detailed bool, kanbanCreateCount int, seen *answerscrub.Seen) []string {
-	toolName = capRunes(strings.TrimSpace(toolName), activityToolNameCap)
+	// The tool name is the model's too, and the default title names it.
+	toolName = capRunes(titleText(toolName, seen), activityToolNameCap)
 	if toolName == "" {
 		return nil
 	}
@@ -653,7 +654,7 @@ func expandPlannedToolCall(toolName string, argsRaw json.RawMessage, detailed bo
 				if !ok {
 					continue
 				}
-				subName := capRunes(strings.TrimSpace(fmt.Sprint(cm[wrapperCallNameKey])), activityToolNameCap)
+				subName := capRunes(titleText(fmt.Sprint(cm[wrapperCallNameKey]), seen), activityToolNameCap)
 				if subName == "" || subName == "<nil>" || subName == redactedValue {
 					continue
 				}
@@ -690,11 +691,16 @@ func decodeToolArgsMap(raw json.RawMessage) map[string]any {
 }
 
 func extractArgStr(m map[string]any, seen *answerscrub.Seen, keys ...string) string {
+	return extractArgWith(m, seen, titleText, keys...)
+}
+
+// extractArgWith is the first usable argument under keys, cleaned by clean.
+func extractArgWith(m map[string]any, seen *answerscrub.Seen, clean func(string, *answerscrub.Seen) string, keys ...string) string {
 	for _, k := range keys {
 		if v, ok := m[k].(string); ok {
 			v = strings.TrimSpace(v)
 			if v != "" && v != redactedValue && !strings.HasPrefix(v, "<string,") {
-				if t := titleText(v, seen); t != "" {
+				if t := clean(v, seen); t != "" {
 					return t
 				}
 			}
@@ -703,27 +709,42 @@ func extractArgStr(m map[string]any, seen *answerscrub.Seen, keys ...string) str
 	return ""
 }
 
-// titleText is model-written text as a step title carries it: any space
-// character as a plain space, other non-printing characters (line breaks,
-// escape sequences, bidirectional overrides, zero-width characters, U+FFFD)
+// titleText is model-written text as a step title carries it, on one
+// line: every whitespace character (line breaks and tabs included) as one
+// space, runs of them collapsed, other non-printing characters (escape
+// sequences, bidirectional overrides, zero-width characters, U+FFFD)
 // dropped, then given the task's full scrub (answerscrub.Scrub with the
 // run's seen values, as the answer gets). The characters go first, so the
 // scrub sees a value one of them split. Callers cap the result after
 // (capRunes), so a cap can't cut a value the scrub would have matched
 // whole. Empty when nothing printable is left.
 func titleText(s string, seen *answerscrub.Seen) string {
-	s = strings.Map(func(r rune) rune {
+	return answerscrub.Scrub(strings.Join(strings.Fields(printableText(s, false)), " "), seen)
+}
+
+// commandText is a shell command as describeShellTool parses it: as
+// titleText, but its line breaks kept, since a line break ends a command
+// as `;` does. Only the words parsed out of it reach a title.
+func commandText(s string, seen *answerscrub.Seen) string {
+	return answerscrub.Scrub(strings.TrimSpace(printableText(s, true)), seen)
+}
+
+// printableText maps whitespace to a space (a line break kept as one when
+// keepLines) and drops every other non-printing character.
+func printableText(s string, keepLines bool) string {
+	return strings.Map(func(r rune) rune {
 		switch {
 		case r == utf8.RuneError:
 			return -1
-		case unicode.Is(unicode.Zs, r):
+		case keepLines && r == '\n':
+			return r
+		case unicode.IsSpace(r):
 			return ' '
 		case !unicode.IsPrint(r):
 			return -1
 		}
 		return r
 	}, s)
-	return answerscrub.Scrub(strings.TrimSpace(s), seen)
 }
 
 func shortClusterRef(raw string) string {
@@ -860,7 +881,7 @@ func describeShellTool(toolName string, parsedArgs map[string]any, seen *answers
 		}
 		return "Running cluster and workspace diagnostics."
 	}
-	cmd := extractArgStr(parsedArgs, seen, "command", "cmd")
+	cmd := extractArgWith(parsedArgs, seen, commandText, "command", "cmd")
 	cluster := shortClusterRef(extractArgStr(parsedArgs, seen, "cluster", "cluster_name", "context"))
 	if cluster == "" {
 		if m := cmdClusterFlagRe.FindStringSubmatch(cmd); len(m) > 1 {

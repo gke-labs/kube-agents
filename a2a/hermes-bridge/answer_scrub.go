@@ -25,9 +25,5 @@ func runSeen(act *activityState) *answerscrub.Seen {
 
 // scrubAnswer is answerscrub.Scrub with the run's own seen values.
 func scrubAnswer(run *taskRun, text string) string {
-	var seen *answerscrub.Seen
-	if a := run.act.Load(); a != nil {
-		seen = &a.secrets
-	}
-	return answerscrub.Scrub(text, seen)
+	return answerscrub.Scrub(text, runSeen(run.act.Load()))
 }

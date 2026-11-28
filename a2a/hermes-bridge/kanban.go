@@ -280,10 +280,10 @@ func (k *kanbanTracker) ensureMapsLocked() {
 // TASKS; the bridge's own synthesis reads the report from kanban.db instead.
 // A findings preview returns with a live channel that persists nothing
 // (#4975).
-func cardStep(c kanbanCardRow, settled, total int, parentTaskID string, seen *answerscrub.Seen) stepmsg.Step {
+func cardStep(c kanbanCardRow, settled, total int, parentTaskID string, act *activityState) stepmsg.Step {
 	// The title is model-written too (the coordinator names the card when it
 	// files it), so it passes the scrubber as a net, like an argument value.
-	title := titleText(c.Title, seen)
+	title := titleText(c.Title, runSeen(act))
 	shortTitle := shortCardClusterOrTitle(title)
 	if shortTitle == "" {
 		shortTitle = c.ID
@@ -680,7 +680,7 @@ func inferKanbanCardVerdict(c kanbanCardRow) string {
 // which is the answer the user asked for; and for any other end, a line
 // naming the card and how it ended. Its error text is the debugging switch's
 // to add (BRIDGE_DEBUG_ERROR_TEXT), as for a tool call's.
-func cardAnswerText(c kanbanCardRow, seen *answerscrub.Seen) string {
+func cardAnswerText(c kanbanCardRow, act *activityState) string {
 	st := strings.ToLower(strings.TrimSpace(c.Status))
 	switch {
 	case isKanbanStatusBlocked(st):
@@ -702,7 +702,7 @@ func cardAnswerText(c kanbanCardRow, seen *answerscrub.Seen) string {
 			return out
 		}
 	}
-	title := shortCardClusterOrTitle(titleText(c.Title, seen))
+	title := shortCardClusterOrTitle(titleText(c.Title, runSeen(act)))
 	if title == "" {
 		return fmt.Sprintf("Kanban card `%s` finished with status `%s`.", c.ID, st)
 	}
@@ -928,7 +928,7 @@ poll:
 					if !isKanbanStatusSettled(c.Status) || (act != nil && !act.markCardSettledReported(kanbanDeliveryKey(c.ID, c.Status, c.BlockEventID))) {
 						continue
 					}
-					st := cardStep(c, settledCount, totalCount, "", runSeen(act))
+					st := cardStep(c, settledCount, totalCount, "", act)
 					progText := fmt.Sprintf("Kanban specialist checks: %d/%d settled (%d running) — latest: %s (%s)",
 						settledCount, totalCount, totalCount-settledCount, st.Subtask.Title, st.Subtask.Verdict)
 					func() {
@@ -947,7 +947,7 @@ poll:
 					var parts []string
 					for _, c := range relevant {
 						b.markKanbanCardDeliveredForStatus(c.ID, c.Status, c.BlockEventID)
-						if out := cardAnswerText(c, runSeen(act)); out != "" {
+						if out := cardAnswerText(c, act); out != "" {
 							parts = append(parts, out)
 						}
 					}
