@@ -432,6 +432,13 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
+    # Fixture planted in bench/tf/fleet/main.tf (#2587); parked until the
+    # postsubmit fleet reconcile applies health-check-shadowed across the pool
+    # projects, after which a follow-up moves it to nightly-cases.txt.
+    "networking-health-check-shadowed": (
+        "#2587: needs health-check-shadowed (firewall/hc-shadow-allow-*, firewall/hc-shadow-deny-*) "
+        "applied to every pool project by the postsubmit fleet reconcile"
+    ),
     # Fixture planted in bench/tf/fleet/defects-a.tf (#7097, #1982); parked
     # until the postsubmit fleet reconcile applies unaccepted-gateway-class
     # across the pool projects, after which a follow-up moves it to nightly-cases.txt.
@@ -470,6 +477,30 @@ FIXTURE_NOT_READY = {
         "default (fixture rule 9); a fixture for the node's PIDPressure needs a node of its own "
         "and a privileged pod that lowers kernel.pid_max, which is not on the fleet and which no "
         "issue plans"
+    ),
+    # A check that reads a command for --chunk-size=0 names a shape that live
+    # tests do not show as the fault: a lister with a pause did little or no
+    # harm in five runs, with pages or with none, and a flood slowed a second
+    # client with pages too, about half as much in the one matched pair. A
+    # fixture for the measured harm needs listers at a rate that slows a
+    # cluster, which a shared fleet cluster may not carry; a check on real
+    # requests also needs a record of them there (API server logs; Data Access
+    # audit logs were not tested). Not tried, so the cost is a judgment. #5413
+    # owns the gap, the check on real requests and the fixture.
+    "control-plane-unpaginated-heavy-list-oom": (
+        "#5413: a fixture needs listers at a rate that slows a cluster, which a shared fleet "
+        "cluster may not carry, and for a check on real requests a record of them there; live "
+        "tests do not show a command with --chunk-size=0 as the fault (fixture rule 9)"
+    ),
+    # Needs a node pool with accelerators and no blocking taint beside an
+    # untainted pool without accelerators. The case header has what was read
+    # live; in short, a GPU pool added to a seeded cluster is tainted by GKE.
+    # #2566 owns the check and #7383 owns the fixture, which is the cost
+    # decision the header states.
+    "gpu-pool-missing-taint": (
+        "#7383: needs a cluster created with a GPU node pool, so that the pool carries no taint; "
+        "every seeded cluster has a non-GPU pool, where GKE taints a new GPU pool, and a standing "
+        "cluster costs a management fee of about $73 a month in each pool project (the check: #2566)"
     ),
     # Needs two clusters of more than 100,000 Pods each (KWOK nodes on a small GKE
     # cluster, as the OOM reproduction harness builds them) and an install on the
@@ -655,13 +686,6 @@ FIXTURE_NOT_READY = {
         "read fails for a reason that is not the case's, and the blocked path is "
         "graded by the rule's unit tests on a recorded list"
     ),
-    # Needs the two orphaned-snapshot roles past their age gate: the GCE
-    # compute audit's 2.5 flags a snapshot only when
-    # (now - creationTimestamp).days > 90, and the timestamp is server-set,
-    # so the pool's snapshots of 2026-11-18 are invisible to the check until
-    # 2027-02-17. The entry goes in the pull request that moves the case to
-    # the nightly file on that date, once the fixture-state scan reads both
-    # roles ready on every pool project.
     # Needs a Deployment with a name of 47 characters or more whose live pod is
     # idle and whose replaced pod, inside the seven-day window, was busy. No
     # planted Deployment with a long name has a replaced pod.
@@ -669,6 +693,13 @@ FIXTURE_NOT_READY = {
         "#7048: needs the long-name-replaced-pod role, a long-named Deployment with an idle live pod "
         "and a busy pod replaced inside the audit's seven-day window; no pool project carries one"
     ),
+    # Needs the two orphaned-snapshot roles past their age gate: the GCE
+    # compute audit's 2.5 flags a snapshot only when
+    # (now - creationTimestamp).days > 90, and the timestamp is server-set,
+    # so the pool's snapshots of 2026-11-18 are invisible to the check until
+    # 2027-02-17. The entry goes in the pull request that moves the case to
+    # the nightly file on that date, once the fixture-state scan reads both
+    # roles ready on every pool project.
     "compute-declared-intent-no-finding": (
         "#1408: needs the declared-orphan-snapshot and orphan-snapshot roles past their "
         "91-day age gate (bench/tf/fleet/fixtures.json ready_after_hours); the pool's "
