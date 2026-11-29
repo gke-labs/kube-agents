@@ -7,7 +7,7 @@ docs/designs/fleet-audit-collector-manifest.md, which `audit_report.py finish
 --manifest-file` cross-checks the published document against.
 
 **Scope: three streams' check tables in full.** `obtainability-audit`'s
-twenty-eight-check roster (§3.1–§3.28 of `governance/obtainability_audit_sop.md`),
+twenty-nine-check roster (§3.1–§3.29 of `governance/obtainability_audit_sop.md`),
 `compliance-audit`'s twenty-one-check roster (§2.1–§2.21 of
 `governance/compliance_audit_sop.md`), and `ai-security-audit`'s six-check
 roster (§3.1–§3.6 of `governance/ai_security_audit_sop.md`). Every check the
@@ -635,6 +635,29 @@ _IMPACT_WI_GSA_BINDING_MISSING = (
     "vouch that the account's IAM policy grants roles/iam.workloadIdentityUser to "
     "this namespace and ServiceAccount; the binding may exist in a project outside "
     "this install's read scope."
+)
+
+# §3.29 `apiserver-configmap-lease-write-storm`: a container or restartable
+# initContainer (native sidecar) passing a negative client QPS (`--kube-api-qps`
+# or `--qps` strictly below zero). In client-go (`rest.Config.QPS`), a zero QPS
+# uses `DefaultQPS: 5` while a negative value disables client-side rate limiting.
+APISERVER_CONFIGMAP_LEASE_WRITE_STORM_SLUG = "apiserver-configmap-lease-write-storm"
+CLIENT_QPS_FLAGS: tuple[str, ...] = ("--kube-api-qps", "--qps")
+CLIENT_QPS_FLAG_EQ_PREFIXES: tuple[str, ...] = ("--kube-api-qps=", "--qps=")
+CLIENT_QPS_CONTAINER_DEFAULT_NAME = "container"
+CLIENT_QPS_LIST_JOINER = ", "
+CLIENT_QPS_CONTAINER_JOINER = "; "
+CLIENT_QPS_EXCERPT_TEMPLATE = (
+    "{containers} sets a negative client QPS (flag heuristic; in client-go a "
+    "negative QPS disables client-side Kubernetes API rate limiting)"
+)
+_IMPACT_APISERVER_CONFIGMAP_LEASE_WRITE_STORM = (
+    "Client-side Kubernetes API rate limiting is disabled on this container "
+    "(a negative QPS in client-go turns the client limiter off), so a reconciliation "
+    "or Lease/ConfigMap write loop can send unthrottled requests to kube-apiserver "
+    "and contend with peer controllers sharing its API Priority and Fairness "
+    "priority level (such as workload-low), causing elevated request latency or "
+    "HTTP 429 Too Many Requests responses."
 )
 
 
@@ -6124,6 +6147,72 @@ def read_pull_waiting_pods(
     )
 
 
+def _is_negative_qps(raw: str) -> bool:
+    """True when `raw` parses as a finite float strictly below zero."""
+    text = raw.strip()
+    if not text:
+        return False
+    try:
+        value = float(text)
+    except ValueError:
+        return False
+    return math.isfinite(value) and value < 0
+
+
+def _negative_qps_flags(container: dict) -> list[str]:
+    """Negative client QPS flags (`--kube-api-qps` or `--qps` < 0) on `container`.
+
+    Reads `_resolve_argv(container).tokens` so inline `sh -c` command strings
+    and trailing `args` (including the seeded `state-sync-controller` fixture's
+    `command: ["sh", "-c", "exec sleep infinity"]`, `args: ["--kube-api-qps=-1"]`)
+    are scanned without duplicating `_resolve_argv`'s shell option parser or
+    misreading `args` as a shell command when `command` is omitted.
+    """
+    tokens = _resolve_argv(container).tokens
+    found: list[str] = []
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        matched_eq = False
+        for prefix in CLIENT_QPS_FLAG_EQ_PREFIXES:
+            if token.startswith(prefix):
+                matched_eq = True
+                val_str = token[len(prefix) :]
+                if _is_negative_qps(val_str):
+                    found.append(token)
+                break
+        if not matched_eq and token in CLIENT_QPS_FLAGS and i + 1 < len(tokens):
+            val_str = tokens[i + 1]
+            if _is_negative_qps(val_str):
+                found.append(f"{token}={val_str.strip()}")
+                i += 2
+                continue
+        i += 1
+    return found
+
+
+def check_apiserver_configmap_lease_write_storm(workload: dict, context: dict) -> dict | None:
+    """§3.29 -- a workload container or restartable initContainer passing a negative
+    client QPS flag (`--kube-api-qps` or `--qps` < 0), which disables client-side
+    Kubernetes API rate limiting in client-go (`rest.Config.QPS`).
+    """
+    del context
+    bad: list[str] = []
+    for container in _effective_containers(workload):
+        flags = _negative_qps_flags(container)
+        if flags:
+            name = container.get("name") or CLIENT_QPS_CONTAINER_DEFAULT_NAME
+            bad.append(f"{name}: {CLIENT_QPS_LIST_JOINER.join(flags)}")
+    if not bad:
+        return None
+    return {
+        "object": f"{workload['kind']}/{workload['name']}",
+        "excerpt": CLIENT_QPS_EXCERPT_TEMPLATE.format(
+            containers=CLIENT_QPS_CONTAINER_JOINER.join(bad),
+        ),
+    }
+
+
 # --------------------------------------------------------------------------- #
 # compliance-audit: all twenty-one checks of §2.
 #
@@ -9411,6 +9500,14 @@ OBTAINABILITY_CHECKS: tuple[CheckSpec, ...] = (
         SEVERITY_MAJOR,
         None,
         _IMPACT_IMAGE_PULL_FAILING,
+    ),
+    CheckSpec(
+        APISERVER_CONFIGMAP_LEASE_WRITE_STORM_SLUG,
+        "workload",
+        check_apiserver_configmap_lease_write_storm,
+        SEVERITY_MAJOR,
+        None,
+        _IMPACT_APISERVER_CONFIGMAP_LEASE_WRITE_STORM,
     ),
 )
 
