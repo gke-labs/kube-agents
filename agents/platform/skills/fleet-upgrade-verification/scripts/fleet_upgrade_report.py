@@ -904,31 +904,36 @@ class ProjectReads:
     def _diagnosis(self, project: str, location: str) -> dict:
         if self._skip_diagnosis_insights or not location:
             return {readiness_rules.PROJECT_READ_DATA_KEY: [], readiness_rules.PROJECT_READ_ERROR_KEY: None, "status": DIAGNOSIS_STATUS_OK}
+        key = (project, location)
+        if key in self._diagnosis_insights:
+            return self._diagnosis_insights[key]
         if project in self._diagnosis_project_blocked:
             return self._diagnosis_project_blocked[project]
-        key = (project, location)
-        if key not in self._diagnosis_insights:
-            cmd = [
-                *RECOMMENDER_INSIGHTS_LIST,
-                PROJECT_FLAG_FORMAT.format(project=project),
-                LOCATION_FLAG_FORMAT.format(location=location),
-                INSIGHT_TYPE_FLAG_FORMAT.format(insight_type=DIAGNOSIS_INSIGHT_TYPE),
-                JSON_FORMAT_FLAG,
-            ]
-            data, error = run_gcloud_json(cmd)
-            if error is None and not isinstance(data, list):
-                data, error = None, PROJECT_READ_NOT_A_LIST.format(cmd=" ".join(cmd))
-            if error is None:
-                entry = {readiness_rules.PROJECT_READ_DATA_KEY: data, readiness_rules.PROJECT_READ_ERROR_KEY: None, "status": DIAGNOSIS_STATUS_OK}
-            elif any(marker in error for marker in API_DISABLED_MARKERS):
-                entry = {readiness_rules.PROJECT_READ_DATA_KEY: None, readiness_rules.PROJECT_READ_ERROR_KEY: error, "status": DIAGNOSIS_STATUS_DISABLED}
+        cmd = [
+            *RECOMMENDER_INSIGHTS_LIST,
+            PROJECT_FLAG_FORMAT.format(project=project),
+            LOCATION_FLAG_FORMAT.format(location=location),
+            INSIGHT_TYPE_FLAG_FORMAT.format(insight_type=DIAGNOSIS_INSIGHT_TYPE),
+            JSON_FORMAT_FLAG,
+        ]
+        data, error = run_gcloud_json(cmd)
+        if error is None and not isinstance(data, list):
+            data, error = None, PROJECT_READ_NOT_A_LIST.format(cmd=" ".join(cmd))
+        if error is None:
+            entry = {readiness_rules.PROJECT_READ_DATA_KEY: data, readiness_rules.PROJECT_READ_ERROR_KEY: None, "status": DIAGNOSIS_STATUS_OK}
+        elif any(marker in error for marker in API_DISABLED_MARKERS):
+            entry = {readiness_rules.PROJECT_READ_DATA_KEY: None, readiness_rules.PROJECT_READ_ERROR_KEY: error, "status": DIAGNOSIS_STATUS_DISABLED}
+            self._diagnosis_project_blocked[project] = entry
+        elif PERMISSION_DENIED_RE.search(error):
+            entry = {readiness_rules.PROJECT_READ_DATA_KEY: None, readiness_rules.PROJECT_READ_ERROR_KEY: error, "status": DIAGNOSIS_STATUS_DENIED}
+            if not any(
+                p == project and e.get("status") == DIAGNOSIS_STATUS_OK
+                for (p, _), e in self._diagnosis_insights.items()
+            ):
                 self._diagnosis_project_blocked[project] = entry
-            elif PERMISSION_DENIED_RE.search(error):
-                entry = {readiness_rules.PROJECT_READ_DATA_KEY: None, readiness_rules.PROJECT_READ_ERROR_KEY: error, "status": DIAGNOSIS_STATUS_DENIED}
-                self._diagnosis_project_blocked[project] = entry
-            else:
-                entry = {readiness_rules.PROJECT_READ_DATA_KEY: None, readiness_rules.PROJECT_READ_ERROR_KEY: error, "status": DIAGNOSIS_STATUS_ERROR}
-            self._diagnosis_insights[key] = entry
+        else:
+            entry = {readiness_rules.PROJECT_READ_DATA_KEY: None, readiness_rules.PROJECT_READ_ERROR_KEY: error, "status": DIAGNOSIS_STATUS_ERROR}
+        self._diagnosis_insights[key] = entry
         return self._diagnosis_insights[key]
 
     def for_member(self, project: str, location: str, *, autopilot: bool = False) -> dict:

@@ -2482,6 +2482,13 @@ def _enrich_project_diagnosis_insights(
         if not matched:
             continue
         has_pool_candidate = any(isinstance(c, dict) and c.get("check") in CORROBORATION_POOL_CHECKS for c in candidates)
+        pool_candidate_names = {
+            name
+            for c in candidates
+            if isinstance(c, dict) and c.get("check") in CORROBORATION_POOL_CHECKS
+            for name in (_candidate_node_pool_name(c),)
+            if name
+        }
         attached_any = False
         for candidate in candidates:
             if not isinstance(candidate, dict):
@@ -2491,8 +2498,18 @@ def _enrich_project_diagnosis_insights(
                 _merge_corroboration(candidate, matched)
                 attached_any = True
             elif check == MASTER_BEHIND_CHECK:
-                allowed = CORROBORATION_ALL_CATEGORIES if not has_pool_candidate else CORROBORATION_MASTER_CATEGORIES
-                relevant = [item for item in matched if item.get("category") in allowed]
+                relevant = [
+                    item
+                    for item in matched
+                    if item.get("category") in CORROBORATION_MASTER_CATEGORIES
+                    or (
+                        item.get("category") == DIAGNOSIS_INSIGHT_CATEGORY_NODE_POOL
+                        and not (
+                            has_pool_candidate
+                            and (not item.get("node_pools") or bool(pool_candidate_names & set(item["node_pools"])))
+                        )
+                    )
+                ]
                 if relevant:
                     _merge_corroboration(candidate, relevant)
                     attached_any = True

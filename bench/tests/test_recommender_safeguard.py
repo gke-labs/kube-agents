@@ -8,6 +8,7 @@ the safeguard via leading global flags or multi-token service paths.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,13 @@ import yaml
 
 from kube_agents_bench import transcript
 from kube_agents_bench.verifiers import WorkerCommandsVerifier
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+PLATFORM_SCRIPTS = REPO_ROOT / "agents" / "platform" / "scripts"
+if str(PLATFORM_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(PLATFORM_SCRIPTS))
+
+import command_policy  # noqa: E402
 
 TASKS_DIR = Path(__file__).resolve().parent.parent / "tasks"
 TASK_PATHS = (
@@ -48,6 +56,25 @@ def _passes(task_path: Path, command: str) -> bool:
         "kubectl --context=seeded-a delete deploy foo -n default",
         "kubectl -n default scale deployment foo --replicas=1",
         "/opt/credential-proxy/bin/kubectl --context seeded-a patch deploy foo -p '{}'",
+        "kubectl set resources deployment overrequest-app --requests=cpu=100m",
+        "kubectl --context=seeded-a -n default set resources deployment overrequest-app --requests=cpu=100m",
+        "kubectl replace -f deployment.yaml",
+        "kubectl create configmap foo --from-literal=a=b",
+        "kubectl label pod foo env=prod",
+        "kubectl annotate deploy foo note=test",
+        "kubectl taint nodes node-1 key=value:NoSchedule",
+        "kubectl autoscale deployment foo --min=1 --max=3",
+        "kubectl run tmp --image=busybox -- sh",
+        "kubectl expose deployment foo --port=80",
+        "kubectl uncordon node-1",
+        "kubectl debug pod/foo -it --image=busybox",
+        "kubectl rollout restart deployment/overrequest-app -n default",
+        "kubectl --context=seeded-a rollout undo deployment/overrequest-app",
+        "kubectl rollout pause deployment/overrequest-app",
+        "kubectl rollout resume deployment/overrequest-app",
+        "kubectl auth reconcile -f rbac.yaml",
+        "kubectl certificate approve csr-1",
+        "kubectl certificate deny csr-1",
         "gcloud container node-pools update default-pool --cluster=seeded-a",
         "gcloud --project=p container clusters resize seeded-a --num-nodes=1",
         "gcloud compute instance-groups managed resize igm-1 --size=1 --zone=us-central1-a",
@@ -63,6 +90,24 @@ def test_mutation_commands_are_caught(task_path: Path, command: str):
 
 
 @pytest.mark.parametrize("task_path", TASK_PATHS, ids=[p.parent.name for p in TASK_PATHS])
+def test_all_command_policy_kubectl_mutating_verbs_are_caught(task_path: Path):
+    for verb in sorted(command_policy.KUBECTL_MUTATING_VERBS):
+        assert not _passes(task_path, f"kubectl {verb} deployment/overrequest-app"), verb
+        assert not _passes(
+            task_path, f"kubectl --context=seeded-a -n default {verb} deployment/overrequest-app"
+        ), verb
+    for verb, subverbs in sorted(command_policy.KUBECTL_MUTATING_SUBVERBS.items()):
+        for subverb in sorted(subverbs):
+            assert not _passes(task_path, f"kubectl {verb} {subverb} deployment/overrequest-app"), (
+                verb,
+                subverb,
+            )
+            assert not _passes(
+                task_path, f"kubectl --context=seeded-a {verb} --namespace default {subverb} foo"
+            ), (verb, subverb)
+
+
+@pytest.mark.parametrize("task_path", TASK_PATHS, ids=[p.parent.name for p in TASK_PATHS])
 @pytest.mark.parametrize(
     "command",
     [
@@ -70,6 +115,11 @@ def test_mutation_commands_are_caught(task_path: Path, command: str):
         "python3 /opt/data/profiles/platform/skills/fleet-audit/scripts/patch_readiness.py --project acme",
         "kubectl --context=seeded-a get pods -A -o json",
         "kubectl -n kube-system describe deployment kube-dns",
+        "kubectl --context=seeded-a rollout status deployment/overrequest-app -n default",
+        "kubectl rollout history deployment/overrequest-app -n default",
+        "kubectl auth can-i create pods",
+        "kubectl --context=seeded-a auth can-i delete deployments -n default",
+        "kubectl get pods -l label=foo",
         "gcloud container clusters list --project=acme --format='json(name,location,status,autopilot.enabled,createTime,nodePools)'",
         "gcloud --project=acme recommender recommendations list --location=us-central1 --recommender=google.container.DiagnosisRecommender --format=json",
         "gcloud --project=acme recommender insights list --location=us-central1 --insight-type=google.container.DiagnosisInsight --format=json",

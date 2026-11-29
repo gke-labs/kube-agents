@@ -4531,5 +4531,62 @@ class DiagnosisInsightCorroborationTest(unittest.TestCase):
         self.assertNotIn("limitations", bad)
         self.assertNotIn(pr.DIAGNOSIS_INSIGHT_NOTES_KEY, good)
 
+    def test_master_behind_attaches_unclaimed_sibling_pool_insight_when_another_pool_has_candidate(self):
+        pool_a_insight = {
+            "name": "projects/p1/locations/us-central1/insightTypes/google.container.DiagnosisInsight/insights/pool-a",
+            "insightSubtype": "NODE_IMAGE_DEPRECATED",
+            "severity": "HIGH",
+            "description": "Node image deprecated on pool-a",
+            "stateInfo": {"state": "ACTIVE"},
+            "targetResources": [
+                "//container.googleapis.com/projects/p1/locations/us-central1/clusters/c1/nodePools/pool-a"
+            ],
+            "content": {},
+        }
+        pool_b_insight = {
+            "name": "projects/p1/locations/us-central1/insightTypes/google.container.DiagnosisInsight/insights/pool-b",
+            "insightSubtype": "NODE_IMAGE_DEPRECATED",
+            "severity": "HIGH",
+            "description": "Node image deprecated on pool-b",
+            "stateInfo": {"state": "ACTIVE"},
+            "targetResources": [
+                "//container.googleapis.com/projects/p1/locations/us-central1/clusters/c1/nodePools/pool-b"
+            ],
+            "content": {},
+        }
+        entry = self._entry(
+            "c1",
+            [
+                {"check": "master-behind", "object": "Cluster/c1", "excerpt": "behind"},
+                {"check": "no-autoupgrade", "object": "NodePool/pool-a", "excerpt": "autoupgrade off"},
+                {"check": "no-channel", "object": "Cluster/c1", "excerpt": "static channel"},
+            ],
+        )
+
+        def fake_run(argv, **kwargs):
+            return run_of(0, json.dumps([pool_a_insight, pool_b_insight]))
+
+        pr.enrich_entries_with_diagnosis_insights([entry], run=fake_run)
+        master_cand, pool_a_cand, fallback_cand = entry["candidates"]
+        # pool-a insight is claimed by pool-a candidate; pool-b insight has no pool candidate so master-behind keeps it.
+        self.assertEqual(pool_a_cand[pr.CORROBORATION_KEY]["insight"], pool_a_insight["name"])
+        self.assertEqual(master_cand[pr.CORROBORATION_KEY]["insight"], pool_b_insight["name"])
+        self.assertNotIn(pr.CORROBORATION_KEY, fallback_cand)
+
+        # Even with only the pool-b insight, master-behind attaches it instead of letting it drop or spill to no-channel.
+        entry_only_b = self._entry(
+            "c1",
+            [
+                {"check": "master-behind", "object": "Cluster/c1", "excerpt": "behind"},
+                {"check": "no-autoupgrade", "object": "NodePool/pool-a", "excerpt": "autoupgrade off"},
+                {"check": "no-channel", "object": "Cluster/c1", "excerpt": "static channel"},
+            ],
+        )
+        pr.enrich_entries_with_diagnosis_insights([entry_only_b], run=lambda argv, **kw: run_of(0, json.dumps([pool_b_insight])))
+        m2, pa2, fb2 = entry_only_b["candidates"]
+        self.assertEqual(m2[pr.CORROBORATION_KEY]["insight"], pool_b_insight["name"])
+        self.assertNotIn(pr.CORROBORATION_KEY, pa2)
+        self.assertNotIn(pr.CORROBORATION_KEY, fb2)
+
 if __name__ == "__main__":
     unittest.main()

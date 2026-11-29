@@ -2953,3 +2953,113 @@ class ReadinessTest(unittest.TestCase):
         diag_calls = [c for c in fake.calls if c[:4] == ["gcloud", "recommender", "insights", "list"]]
         self.assertEqual(diag_calls, [])
         self.assertEqual(written["members"][0]["readiness"]["diagnosis_insights"], [])
+
+    def test_diagnosis_insights_partial_location_denied_preserves_cache_and_queries_remaining(self):
+        insight_central = "projects/123/locations/us-central1/insightTypes/google.container.DiagnosisInsight/insights/ins-central"
+        insight_west = "projects/123/locations/us-west1/insightTypes/google.container.DiagnosisInsight/insights/ins-west"
+        clusters = {
+            "p1": [
+                cluster("c1", "us-central1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c2", "us-east1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c3", "us-central1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c4", "us-west1", self.TARGET, [("default", self.TARGET)]),
+            ]
+        }
+        objects = {name: [] for name in ("c1", "c2", "c3", "c4")}
+        insights = {
+            ("p1", "us-central1"): [
+                {
+                    "name": insight_central,
+                    "insightSubtype": "K8S_ADMISSION_WEBHOOK_UNAVAILABLE",
+                    "stateInfo": {"state": "ACTIVE"},
+                    "targetResources": [
+                        "//container.googleapis.com/projects/123/locations/us-central1/clusters/c1",
+                        "//container.googleapis.com/projects/123/locations/us-central1/clusters/c3",
+                    ],
+                    "content": {},
+                }
+            ],
+            ("p1", "us-west1"): [
+                {
+                    "name": insight_west,
+                    "insightSubtype": "K8S_API_DEPRECATION",
+                    "stateInfo": {"state": "ACTIVE"},
+                    "targetResources": ["//container.googleapis.com/projects/123/locations/us-west1/clusters/c4"],
+                    "content": {},
+                }
+            ],
+        }
+        fake = FakeReadinessCommands(
+            clusters,
+            {},
+            objects,
+            diagnosis_insights_by_location=insights,
+            diagnosis_insight_errors={("p1", "us-east1"): "ERROR: PERMISSION_DENIED: location restricted"},
+        )
+        rc, _, written = self._run(fake)
+        self.assertEqual(rc, report.EXIT_OK)
+        diag_locs = [
+            arg.split("=", 1)[1]
+            for c in fake.calls
+            if c[:4] == ["gcloud", "recommender", "insights", "list"]
+            for arg in c
+            if arg.startswith("--location=")
+        ]
+        self.assertEqual(diag_locs, ["us-central1", "us-east1", "us-west1"])
+        by_cluster = {m["cluster"]: m["readiness"] for m in written["members"]}
+        self.assertEqual(by_cluster["c1"]["diagnosis_insights"][0]["insight"], insight_central)
+        self.assertIsNone(by_cluster["c1"]["diagnosis_insights_limitation"])
+        self.assertEqual(by_cluster["c2"]["diagnosis_insights"], [])
+        self.assertIn("roles/recommender.viewer", by_cluster["c2"]["diagnosis_insights_limitation"])
+        self.assertEqual(by_cluster["c3"]["diagnosis_insights"][0]["insight"], insight_central)
+        self.assertIsNone(by_cluster["c3"]["diagnosis_insights_limitation"])
+        self.assertEqual(by_cluster["c4"]["diagnosis_insights"][0]["insight"], insight_west)
+        self.assertIsNone(by_cluster["c4"]["diagnosis_insights_limitation"])
+
+    def test_diagnosis_insights_later_service_disabled_preserves_cached_location_and_blocks_new(self):
+        insight_central = "projects/123/locations/us-central1/insightTypes/google.container.DiagnosisInsight/insights/ins-central"
+        clusters = {
+            "p1": [
+                cluster("c1", "us-central1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c2", "us-east1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c3", "us-central1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c4", "us-west1", self.TARGET, [("default", self.TARGET)]),
+            ]
+        }
+        objects = {name: [] for name in ("c1", "c2", "c3", "c4")}
+        insights = {
+            ("p1", "us-central1"): [
+                {
+                    "name": insight_central,
+                    "insightSubtype": "K8S_ADMISSION_WEBHOOK_UNAVAILABLE",
+                    "stateInfo": {"state": "ACTIVE"},
+                    "targetResources": [
+                        "//container.googleapis.com/projects/123/locations/us-central1/clusters/c1",
+                        "//container.googleapis.com/projects/123/locations/us-central1/clusters/c3",
+                    ],
+                    "content": {},
+                }
+            ],
+        }
+        fake = FakeReadinessCommands(
+            clusters,
+            {},
+            objects,
+            diagnosis_insights_by_location=insights,
+            diagnosis_insight_errors={("p1", "us-east1"): "ERROR: SERVICE_DISABLED: Recommender API has not been used"},
+        )
+        rc, _, written = self._run(fake)
+        self.assertEqual(rc, report.EXIT_OK)
+        diag_locs = [
+            arg.split("=", 1)[1]
+            for c in fake.calls
+            if c[:4] == ["gcloud", "recommender", "insights", "list"]
+            for arg in c
+            if arg.startswith("--location=")
+        ]
+        self.assertEqual(diag_locs, ["us-central1", "us-east1"])
+        by_cluster = {m["cluster"]: m["readiness"] for m in written["members"]}
+        self.assertEqual(by_cluster["c1"]["diagnosis_insights"][0]["insight"], insight_central)
+        self.assertEqual(by_cluster["c3"]["diagnosis_insights"][0]["insight"], insight_central)
+        self.assertIn("Recommender API is disabled", by_cluster["c2"]["note"])
+        self.assertIn("Recommender API is disabled", by_cluster["c4"]["note"])
