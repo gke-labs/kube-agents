@@ -19293,6 +19293,51 @@ class TestBootDiskLogThroughput(unittest.TestCase):
         (single_hit,) = [c for c in res_single["candidates"] if c["check"] == self.SLUG]
         self.assertEqual((single_hit["object"], single_hit["severity"]), ("NodePool/app-gpu", "critical"))
 
+    def test_zero_valued_monitoring_points_are_retained_as_primary_readings(self):
+        # An idle node whose boot-disk series returns only 0.0 points must stay
+        # present in disk_write_mb_s so (1) a logging fallback error does not
+        # fail the cluster closed and (2) check_boot_disk_log_throughput uses
+        # the primary 0.0 disk reading instead of falling back to log ingestion.
+        session_err = self.FakeMonitoringSession(
+            disk_series=[self._disk_series("node-idle", 0.0)],
+            log_status=503,
+            eph_series=[self._eph_series("node-idle", 0)],
+        )
+        metrics_err, _, err = collect._read_boot_disk_monitoring(
+            "acme", "prod-a", "us-central1", {"node-idle"}, session=session_err
+        )
+        self.assertIsNone(err)
+        self.assertEqual(metrics_err["disk_write_mb_s"], {"node-idle": 0.0})
+        self.assertEqual(metrics_err["ephemeral_used_bytes"], {"node-idle": 0.0})
+
+        session_both = self.FakeMonitoringSession(
+            disk_series=[self._disk_series("node-idle", 0.0)],
+            log_series=[
+                self._log_series("node-idle", 8_000_000.0),
+                self._log_series("node-log-zero", 0.0),
+            ],
+        )
+        metrics_both, _, err_both = collect._read_boot_disk_monitoring(
+            "acme",
+            "prod-a",
+            "us-central1",
+            {"node-idle", "node-log-zero"},
+            session=session_both,
+        )
+        self.assertIsNone(err_both)
+        self.assertEqual(metrics_both["disk_write_mb_s"], {"node-idle": 0.0})
+        self.assertEqual(metrics_both["logging_write_mb_s"]["node-log-zero"], 0.0)
+
+        # Primary 0.0 disk reading takes precedence over the 8.0 MB/s logging
+        # fallback, so the 100 GB pd-standard pool stays clean instead of firing.
+        ctx = {
+            "node_pools": [self._pool("idle-pool", disk_type="pd-standard", disk_size_gb=100)],
+            "nodes": [self._node("node-idle", "idle-pool")],
+            "boot_disk_metrics": metrics_both,
+            "kubelet_rotation_stalls": {},
+        }
+        self.assertEqual(collect.check_boot_disk_log_throughput(ctx), [])
+
 
 class TestNoLiveGoogleAuth(unittest.TestCase):
     def test_no_test_in_this_module_can_load_google_auth(self):

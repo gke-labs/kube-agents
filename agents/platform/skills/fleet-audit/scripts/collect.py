@@ -7095,8 +7095,8 @@ def _read_boot_disk_monitoring(
             if val is None or val < 0:
                 continue
             mb_s = val / BYTES_PER_MB
-            prev = metrics["disk_write_mb_s"].get(node_name, 0.0)
-            if mb_s > prev:
+            prev = metrics["disk_write_mb_s"].get(node_name)
+            if prev is None or mb_s > prev:
                 metrics["disk_write_mb_s"][node_name] = mb_s
 
     for series in log_series:
@@ -7109,8 +7109,8 @@ def _read_boot_disk_monitoring(
             if val is None or val < 0:
                 continue
             mb_s = val / BYTES_PER_MB
-            prev = metrics["logging_write_mb_s"].get(node_name, 0.0)
-            if mb_s > prev:
+            prev = metrics["logging_write_mb_s"].get(node_name)
+            if prev is None or mb_s > prev:
                 metrics["logging_write_mb_s"][node_name] = mb_s
 
     # If any live node on this cluster has no boot-disk write series and the
@@ -7131,8 +7131,8 @@ def _read_boot_disk_monitoring(
                 val = _monitoring_point_float(point)
                 if val is None or val < 0:
                     continue
-                prev = metrics["ephemeral_used_bytes"].get(node_name, 0.0)
-                if val > prev:
+                prev = metrics["ephemeral_used_bytes"].get(node_name)
+                if prev is None or val > prev:
                     metrics["ephemeral_used_bytes"][node_name] = val
 
     return metrics, cmd, None
