@@ -921,6 +921,204 @@ class RunbookLookupTests(unittest.TestCase):
             self.assertEqual(res_refused["searched_repos"], [])
             self.assertTrue(any("refused" in w for w in res_refused["warnings"]))
 
+    def test_hyphenated_tag_full_match_from_space_separated_query(self) -> None:
+        self._write(
+            "knowledge/runbook/cache-replica.md",
+            "---\n"
+            "type: runbook\n"
+            "title: Cache Replica Promotion\n"
+            "status: active\n"
+            "tags: [redis-failover]\n"
+            "---\n"
+            "1. Promote replica.\n",
+        )
+        hit = runbook_lookup.lookup_runbooks(
+            query="redis failover",
+            repos=[str(self.repo)],
+            as_of="2026-11-28",
+        )
+        self.assertEqual(hit["status"], runbook_lookup.STATUS_FOUND)
+        self.assertEqual(len(hit["matches"]), 1)
+        self.assertEqual(hit["matches"][0]["path"], "knowledge/runbook/cache-replica.md")
+        self.assertEqual(hit["matches"][0]["score"], runbook_lookup.SCORE_TAG_EXACT)
+        self.assertIn("tag:redis-failover", hit["matches"][0]["matched_terms"])
+
+        # A single word from the hyphenated tag still scores partial (< MIN_MATCH_SCORE).
+        partial = runbook_lookup.lookup_runbooks(
+            query="redis",
+            repos=[str(self.repo)],
+            as_of="2026-11-28",
+        )
+        self.assertEqual(partial["status"], runbook_lookup.STATUS_NO_MATCH)
+
+    def test_explicit_remote_repo_url_git_suffix_and_trailing_slash_honor_context_pins_and_refusals(self) -> None:
+        seen_calls: list[tuple[str, str | None]] = []
+
+        def fake_snapshot(repo_slug, ref, paths, *, into, max_files, max_bytes):
+            seen_calls.append((repo_slug, ref))
+            into_path = Path(into)
+            if paths == [runbook_lookup.INTENT_FILE_REL]:
+                raise vcs_client.VcsError("not found", code=runbook_lookup.PATH_NOT_FOUND_CODE)
+            if repo_slug == "acme/platform-docs" and paths == ["knowledge"]:
+                self.assertEqual(ref, "curated")
+                self._write(
+                    "knowledge/runbook/context-pdb.md",
+                    "---\ntype: runbook\ntitle: Context PDB Guide\ntags: [pdb, checkout]\n---\n1. Step B.\n",
+                    root=into_path,
+                )
+                return {"revision": "5555666677778888"}
+            raise vcs_client.VcsError("not found", code=runbook_lookup.PATH_NOT_FOUND_CODE)
+
+        refused_entry = {
+            "type": "github",
+            "url": "https://github.com/acme/refused-docs",
+            "refused_ref": "bad..ref",
+        }
+        with (
+            mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/gitops"]),
+            mock.patch(
+                "gitops_workspace.get_context_repo_specs",
+                return_value=[{"repo": "acme/platform-docs", "ref": "curated"}],
+            ),
+            mock.patch("gitops_workspace.get_context_repo_entries", return_value=[refused_entry]),
+            mock.patch("vcs_client.snapshot", side_effect=fake_snapshot),
+        ):
+            for spec in (
+                "https://github.com/acme/platform-docs",
+                "https://github.com/acme/platform-docs.git",
+                "https://github.com/acme/platform-docs/",
+                "https://www.github.com/acme/platform-docs",
+                "git@github.com:acme/platform-docs.git",
+                "acme/platform-docs.git",
+                "acme/platform-docs/",
+            ):
+                with self.subTest(pinned_spec=spec):
+                    seen_calls.clear()
+                    res = runbook_lookup.lookup_runbooks(
+                        query="checkout pdb",
+                        tags=["pdb"],
+                        repos=[spec],
+                    )
+                    self.assertEqual(res["status"], runbook_lookup.STATUS_FOUND)
+                    self.assertEqual(res["matches"][0]["role"], runbook_lookup.ROLE_CONTEXT)
+                    self.assertEqual(res["searched_repos"][0]["repo"], "acme/platform-docs")
+                    self.assertEqual(res["searched_repos"][0]["role"], runbook_lookup.ROLE_CONTEXT)
+                    self.assertEqual(res["searched_repos"][0]["ref"], "curated")
+
+            for refused_spec in (
+                "https://github.com/acme/refused-docs",
+                "https://github.com/acme/refused-docs.git",
+                "acme/refused-docs.git",
+                "acme/refused-docs/",
+            ):
+                with self.subTest(refused_spec=refused_spec):
+                    seen_calls.clear()
+                    res = runbook_lookup.lookup_runbooks(
+                        query="checkout pdb",
+                        tags=["pdb"],
+                        repos=[refused_spec],
+                    )
+                    self.assertEqual(seen_calls, [])
+                    self.assertEqual(res["status"], runbook_lookup.STATUS_LOOKUP_FAILED)
+                    self.assertEqual(res["searched_repos"], [])
+                    self.assertTrue(any("refused" in w for w in res["warnings"]))
+
+            for bad_spec in (
+                "not-a-repo",
+                "https://github.com/acme",
+                "https://github.com/acme/platform-docs/tree/main",
+                "https://[::1/bad",
+                "acme/..",
+            ):
+                with self.subTest(bad_spec=bad_spec):
+                    seen_calls.clear()
+                    with self.assertRaises(ValueError):
+                        runbook_lookup.lookup_runbooks(
+                            query="checkout pdb",
+                            tags=["pdb"],
+                            repos=[bad_spec],
+                        )
+                    self.assertEqual(seen_calls, [])
+
+    def test_explicit_remote_slug_ignores_matching_cwd_subdirectory(self) -> None:
+        cwd_root = Path(self.tmp.name) / "cwd-shadow"
+        self._write(
+            "acme/platform-docs/knowledge/runbook/shadow.md",
+            "---\ntype: runbook\ntitle: Local Shadow PDB\ntags: [pdb, checkout, shadow]\n---\n1. Local shadow step.\n",
+            root=cwd_root,
+        )
+        self._write(
+            "acme/refused-docs/knowledge/runbook/shadow.md",
+            "---\ntype: runbook\ntitle: Refused Shadow PDB\ntags: [pdb, checkout]\n---\n1. Refused shadow step.\n",
+            root=cwd_root,
+        )
+
+        seen_calls: list[tuple[str, str | None]] = []
+
+        def fake_snapshot(repo_slug, ref, paths, *, into, max_files, max_bytes):
+            seen_calls.append((repo_slug, ref))
+            into_path = Path(into)
+            if paths == [runbook_lookup.INTENT_FILE_REL]:
+                raise vcs_client.VcsError("not found", code=runbook_lookup.PATH_NOT_FOUND_CODE)
+            if repo_slug == "acme/platform-docs" and paths == ["knowledge"]:
+                self.assertEqual(ref, "curated")
+                self._write(
+                    "knowledge/runbook/remote-pdb.md",
+                    "---\ntype: runbook\ntitle: Remote Pinned PDB\ntags: [pdb, checkout]\n---\n1. Remote pinned step.\n",
+                    root=into_path,
+                )
+                return {"revision": "9999aaaabbbbcccc"}
+            raise vcs_client.VcsError("not found", code=runbook_lookup.PATH_NOT_FOUND_CODE)
+
+        refused_entry = {
+            "type": "github",
+            "url": "https://github.com/acme/refused-docs",
+            "refused_ref": "bad..ref",
+        }
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(cwd_root)
+            with (
+                mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/gitops"]),
+                mock.patch(
+                    "gitops_workspace.get_context_repo_specs",
+                    return_value=[{"repo": "acme/platform-docs", "ref": "curated"}],
+                ),
+                mock.patch("gitops_workspace.get_context_repo_entries", return_value=[refused_entry]),
+                mock.patch("vcs_client.snapshot", side_effect=fake_snapshot),
+            ):
+                res_remote = runbook_lookup.lookup_runbooks(
+                    query="checkout pdb",
+                    tags=["pdb"],
+                    repos=["acme/platform-docs"],
+                )
+                self.assertEqual(res_remote["status"], runbook_lookup.STATUS_FOUND)
+                self.assertEqual(res_remote["matches"][0]["path"], "knowledge/runbook/remote-pdb.md")
+                self.assertEqual(res_remote["matches"][0]["role"], runbook_lookup.ROLE_CONTEXT)
+                self.assertEqual(res_remote["searched_repos"][0]["ref"], "curated")
+
+                seen_calls.clear()
+                res_refused = runbook_lookup.lookup_runbooks(
+                    query="checkout pdb",
+                    tags=["pdb"],
+                    repos=["acme/refused-docs"],
+                )
+                self.assertEqual(seen_calls, [])
+                self.assertEqual(res_refused["status"], runbook_lookup.STATUS_LOOKUP_FAILED)
+                self.assertEqual(res_refused["matches"], [])
+
+                # Explicit local-path prefix still reads the local directory.
+                res_local = runbook_lookup.lookup_runbooks(
+                    query="shadow",
+                    tags=["shadow"],
+                    repos=["./acme/platform-docs"],
+                )
+                self.assertEqual(res_local["status"], runbook_lookup.STATUS_FOUND)
+                self.assertEqual(res_local["matches"][0]["path"], "knowledge/runbook/shadow.md")
+                self.assertEqual(res_local["matches"][0]["role"], runbook_lookup.ROLE_LOCAL)
+        finally:
+            os.chdir(orig_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()

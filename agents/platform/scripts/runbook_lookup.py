@@ -117,6 +117,7 @@ MAX_EXTRACTED_STEPS = 10
 MAX_SOURCE_LABEL_CHARS = 128
 MIN_TOKEN_LEN = 2
 MIN_PARTIAL_TAG_TOKEN_LEN = 3
+MIN_REMOTE_REPO_SEGMENTS = 2
 EXIT_INVALID_ARGS = 2
 GENERIC_RESOURCE_NAMESPACES = frozenset({"default", "kube-system"})
 NAMESPACE_RESOURCE_KIND = "namespace"
@@ -931,12 +932,23 @@ def score_runbook(
     entry_tags_lower = [t.strip().lower() for t in entry.get("tags") or [] if t.strip()]
     req_tags_lower = {t.strip().lower() for t in tags if t and t.strip()}
     for et in entry_tags_lower:
-        et_tokens = _tokenize(et)
-        if et in req_tags_lower or et in query_tokens or (et_tokens and et_tokens <= all_query_tokens):
+        et_words = {
+            part
+            for part in TOKEN_SPLIT_RE.split(et)
+            if len(part) >= MIN_TOKEN_LEN and part not in STOP_WORDS
+        }
+        if (
+            et in req_tags_lower
+            or et in all_query_tokens
+            or (et_words and et_words <= all_query_tokens)
+        ):
             score += SCORE_TAG_EXACT
             structured_hit = True
             matched_terms.append(f"{MATCH_PREFIX_TAG}{et}")
-        elif any(len(tok) >= MIN_PARTIAL_TAG_TOKEN_LEN and tok in all_query_tokens for tok in et_tokens):
+        elif any(
+            len(tok) >= MIN_PARTIAL_TAG_TOKEN_LEN and tok in all_query_tokens
+            for tok in et_words
+        ):
             score += SCORE_TAG_PARTIAL
             structured_hit = True
             matched_terms.append(f"{MATCH_PREFIX_TAG}{et}")
@@ -1134,6 +1146,35 @@ def _entry_canonical_repo_id(entry: Dict[str, Any], gitops_workspace: Any) -> Op
     return gitops_workspace._canonical_repo_id(name)
 
 
+def _canonicalize_remote_repo_spec(
+    spec: str, gitops_workspace: Any
+) -> Optional[Tuple[str, str]]:
+    """Parse an explicit remote ``--repo`` spec into ``(canonical_id, repo_slug)``.
+
+    Uses ``repo_ref.try_parse`` so URLs, scp remotes, trailing slashes, and
+    trailing ``.git`` suffixes resolve to the same canonical key as configured
+    ``managed_repos`` and ``context_repos`` entries. Returns ``None`` when
+    ``spec`` does not parse as a valid remote repository reference.
+    """
+    parsed = gitops_workspace.repo_ref.try_parse(spec)
+    if parsed is None or len(parsed.segments) < MIN_REMOTE_REPO_SEGMENTS:
+        return None
+    if parsed.is_github and len(parsed.segments) != gitops_workspace.repo_ref.GITHUB_PATH_DEPTH:
+        return None
+    if parsed.host:
+        host = (
+            gitops_workspace.repo_ref.GITHUB_CANONICAL_HOST
+            if parsed.is_github
+            else parsed.host
+        )
+        name = f"{host}{PATH_SEP}{parsed.path}"
+        repo_slug = parsed.path if parsed.is_github else name
+    else:
+        name = parsed.path
+        repo_slug = parsed.path
+    return gitops_workspace._canonical_repo_id(name), repo_slug
+
+
 def _discover_configured_repos_index(
     *, include_refused: bool = False
 ) -> Tuple[
@@ -1225,8 +1266,10 @@ def lookup_runbooks(
             spec = str(raw_repo or "").strip()
             if not spec:
                 continue
-            local_path = Path(spec).expanduser()
-            if local_path.is_dir():
+            if _looks_like_local_path(spec):
+                local_path = Path(spec).expanduser()
+                if not local_path.is_dir():
+                    raise ValueError(f"local repository directory does not exist: {spec!r}")
                 resolved_local = local_path.resolve()
                 repo_label = resolved_local.name
                 loaded = _load_runbooks_from_local_repo(
@@ -1244,8 +1287,6 @@ def lookup_runbooks(
                     "sha": "",
                     "runbooks_scanned": len(loaded),
                 })
-            elif _looks_like_local_path(spec):
-                raise ValueError(f"local repository directory does not exist: {spec!r}")
             else:
                 if configured_by_id is None:
                     _specs, configured_by_id, refused_by_id, _cfg_warnings = _discover_configured_repos_index(
@@ -1253,7 +1294,10 @@ def lookup_runbooks(
                     )
                 import gitops_workspace  # lazy import
 
-                canon = gitops_workspace._canonical_repo_id(spec)
+                parsed_remote = _canonicalize_remote_repo_spec(spec, gitops_workspace)
+                if parsed_remote is None:
+                    raise ValueError(f"invalid repository specification: {spec!r}")
+                canon, normalized_slug = parsed_remote
                 if canon in refused_by_id:
                     warnings.append(
                         f"skipping context repository {spec}: pinned ref {refused_by_id[canon]!r} was refused"
@@ -1261,11 +1305,11 @@ def lookup_runbooks(
                     continue
                 matched_cfg = configured_by_id.get(canon)
                 if matched_cfg is not None:
-                    repo_slug = str(matched_cfg["repo"] or spec)
+                    repo_slug = str(matched_cfg["repo"] or normalized_slug)
                     ref = matched_cfg.get("ref")
                     role = str(matched_cfg.get("role") or ROLE_MANAGED)
                 else:
-                    repo_slug = spec
+                    repo_slug = normalized_slug
                     ref = None
                     role = ROLE_MANAGED
                 loaded, sha, errs, ok = _snapshot_repo_runbooks(repo_slug, ref, role, now_utc)
