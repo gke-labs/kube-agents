@@ -121,10 +121,11 @@ jobs:
     name: Run A2A Module Tests
     runs-on: ubuntu-latest
     # A cold run (no Go cache: modules, the gosec and nats builds, and every
-    # test binary under -race compiled from nothing) measured 22-30 minutes
-    # in the week of #7607, against 16.5 warm; 30 cancelled it at the limit
-    # fifteen times in two and a half days. 45 is headroom over the cold
-    # maximum, for a run whose cache missed.
+    # test binary under -race compiled from nothing) measured 22 minutes to
+    # over 30 in the week of #7607, against 16.5 warm. The fifteen runs the
+    # old 30-minute limit cancelled in two and a half days never finished,
+    # so the cold maximum is unmeasured; 45 leaves headroom for a run whose
+    # cache missed.
     timeout-minutes: 45
 
     steps:
@@ -177,10 +178,10 @@ jobs:
       # scoped to that pull request and the merge queue's to its queue
       # branch, so neither reaches another run, and a main push that timed
       # out saved nothing: every run started cold (#7607). The module and
-      # build cache are restored and saved explicitly below instead, with
-      # the envtest binaries' arrangement: restore everywhere, save only on
-      # main, and save before the tests, so a red or timed-out test step
-      # still leaves the next run warm.
+      # build cache are restored and saved explicitly below instead:
+      # restore everywhere and save only on main, the envtest binaries'
+      # arrangement, but save before the tests rather than after them, so a
+      # red or timed-out test step on main still leaves the next run warm.
       - name: Set up Go
         if: steps.filter.outputs.a2a == 'true'
         id: setup-go
@@ -189,23 +190,23 @@ jobs:
           go-version-file: "a2a/go.mod"
           cache: false
 
-      # The key carries both modules' go.sum (the gosec step builds from the
-      # operator's), the Go version, and the ISO week. The week renews the
-      # build cache's copy of this module's own packages once a week on
-      # main; a key per commit would write about 1.4 GB per main push and
-      # push other workflows' entries out of the repository's cache budget.
-      # A miss on an exact key falls back to the newest entry for the same
-      # Go version, so a go.sum change or a new week starts mostly warm.
+      # The key carries the Go version and the ISO week, and so is one entry
+      # of about 1.4 GB a week on main: a key per commit, or per go.sum
+      # change (two or three a week), would write more and push other
+      # workflows' entries out of the repository's cache budget. A go.sum
+      # change mid-week fetches and compiles only the modules it changed;
+      # the week renews the rest, this module's own packages included. A new
+      # week's first run restores the newest entry for the same Go version
+      # (restore-keys) and starts mostly warm.
       - name: Resolve the Go cache key
         if: steps.filter.outputs.a2a == 'true'
         id: go-cache-key
         env:
           GO_VERSION: ${{ steps.setup-go.outputs.go-version }}
-          GO_SUMS: ${{ hashFiles('a2a/go.sum', 'k8s-operator/go.sum') }}
         run: |
           prefix="a2a-test-go-$RUNNER_OS-$RUNNER_ARCH-$GO_VERSION"
           echo "prefix=$prefix-" >> "$GITHUB_OUTPUT"
-          echo "key=$prefix-$GO_SUMS-$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+          echo "key=$prefix-$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
           echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
           echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
 
@@ -291,14 +292,19 @@ jobs:
           cd a2a
           "$RUNNER_TEMP/gosec" ./...
 
-      # Every package's test binary, compiled under -race and run as
-      # /bin/true, so the build cache holds them all before it is saved: the
-      # step after this one saves it, and Run Tests then links from it. On a
-      # warm run this is a cache read.
+      # go vet, and every package's test binary compiled under -race and run
+      # as /bin/true, so the build cache holds every compiled package the
+      # tests link from, and vet's results, before the step after this one
+      # saves it. Go caches compiled packages, not linked binaries, so Run
+      # Tests still links each test binary, and on a warm run this step is
+      # cache reads plus one link per package. -exec makes these runs
+      # uncacheable as test results, so Run Tests runs every test.
       - name: Compile the test binaries
         if: steps.filter.outputs.a2a == 'true'
         working-directory: a2a
-        run: go test -race -exec /bin/true ./... > /dev/null
+        run: |
+          go vet ./...
+          go test -race -exec /bin/true ./... > /dev/null
 
       # The one writer, as for the envtest binaries, and before the tests so
       # a failing or timed-out test step still saves. Only on a miss of the
