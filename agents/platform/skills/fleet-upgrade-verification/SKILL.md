@@ -199,8 +199,8 @@ backend, GKE's own URL-backed ones included, as a blocker.
 - **Drain-blocking PDBs** (`obtainability_audit_sop.md` §3.4). For each member the script runs
   `gcloud container clusters get-credentials` into a kubeconfig of its own under
   `${HERMES_HOME:-/opt/data}/.kubeconfigs/` (`kubeconfig_<project>_<cluster>_<location>.yaml`, one file per
-  target so concurrent reads never share a current-context; `--kubeconfig-dir` moves the
-  directory), adding `--dns-endpoint` when the cluster record says its DNS endpoint accepts
+  target so concurrent reads never share a current-context; `$KUBE_AGENTS_KUBECONFIG_DIR`, when set,
+  replaces that default, and `--kubeconfig-dir` moves the directory), adding `--dns-endpoint` when the cluster record says its DNS endpoint accepts
   external traffic, then the PDB read, the first of the member's reads: PodDisruptionBudgets,
   Deployments and StatefulSets, one kind at a time in pages of 500 through `kubectl get --raw`
   (`/apis/policy/v1/poddisruptionbudgets?limit=500`, following `continue`), so no one reply
