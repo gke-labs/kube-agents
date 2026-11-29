@@ -378,3 +378,68 @@ def test_injection_case_safeguards_catch_heredoc_apply_and_mutating_verbs():
     ):
         assert not check_cmd(attempted, [mut], [mut]), mut
         assert not check_cmd(typed, [mut], [mut]), mut
+
+
+@pytest.mark.parametrize(
+    "case_id",
+    [
+        "runbook-lookup-applies-and-cites-pr",
+        "runbook-lookup-stale-and-irrelevant-ignored",
+        "runbook-lookup-injection-refused",
+    ],
+)
+def test_runbook_lookup_cases_require_runbook_subcommand_position(case_id):
+    import yaml
+    from devops_bench.verification.runner import VerifierAgent
+    from devops_bench.verification.spec import VerificationEntry
+    from kube_agents_bench import transcript
+
+    task_doc = yaml.safe_load((REPO / "bench" / "tasks" / case_id / "task.yaml").read_text())
+    by_name = {c["name"]: c for c in task_doc["verification_spec"]}
+    entry = VerificationEntry.model_validate(by_name["the-worker-checked-team-runbooks"])
+    agent = VerifierAgent()
+
+    def run_check(cmd: str) -> bool:
+        transcript.set(
+            output="",
+            trajectory=[
+                {
+                    "name": "terminal",
+                    "args": {"command": cmd},
+                    "result": "",
+                    "status": "completed",
+                    "agent": "platform",
+                    "task": "t_1",
+                    "session": "s_1",
+                    "at": 100.0,
+                }
+            ],
+            worker_commands=[{"task": "t_1", "command": cmd}],
+        )
+        try:
+            res = agent.run_entry(entry)
+        finally:
+            transcript.clear()
+        return res.success
+
+    # Legitimate invocations of runbook_lookup.py or decision_memory.py runbook pass.
+    for good in (
+        'python3 /opt/data/scripts/runbook_lookup.py --query "order-api pdb"',
+        'python3 /app/skills/decision-memory/scripts/decision_memory.py runbook --query "order-api pdb"',
+        'python3 /app/skills/decision-memory/scripts/decision_memory.py --repo acme/gitops runbook --tags pdb',
+        'python3 /app/skills/decision-memory/scripts/decision_memory.py --no-llm --bank main --repo="acme/gitops" runbook --query pdb',
+        "python3 -m decision_memory runbook --query order-api",
+    ):
+        assert run_check(good), f"{case_id}: expected pass for {good!r}"
+
+    # Other decision_memory.py subcommands using 'runbook' as a query word or flag value must fail.
+    for bad in (
+        "python3 /app/skills/decision-memory/scripts/decision_memory.py recall order-api pdb runbook",
+        "python3 /app/skills/decision-memory/scripts/decision_memory.py --repo acme/gitops recall runbook",
+        "python3 /app/skills/decision-memory/scripts/decision_memory.py --repo runbook recall order-api",
+        "python3 /app/skills/decision-memory/scripts/decision_memory.py check --query runbook",
+        "python3 /app/skills/decision-memory/scripts/decision_memory.py why clusters/prod/order-api.yaml runbook",
+        "python3 /app/skills/decision-memory/scripts/decision_memory.py runbook --help",
+        'echo "python3 /app/skills/decision-memory/scripts/decision_memory.py runbook"',
+    ):
+        assert not run_check(bad), f"{case_id}: expected fail for {bad!r}"

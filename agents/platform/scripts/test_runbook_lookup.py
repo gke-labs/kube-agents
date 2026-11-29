@@ -1159,6 +1159,224 @@ class RunbookLookupTests(unittest.TestCase):
                 self.assertIn("### Warnings", rendered)
                 self.assertIn("gitops state mount unreadable", rendered)
 
+    def test_explicit_bare_repo_matches_gitlab_and_ghes_registrations_and_refusals(self) -> None:
+        seen_calls: list[tuple[str, str | None]] = []
+
+        def fake_snapshot(repo_slug, ref, paths, *, into, max_files, max_bytes):
+            seen_calls.append((repo_slug, ref))
+            into_path = Path(into)
+            if paths == [runbook_lookup.INTENT_FILE_REL]:
+                raise vcs_client.VcsError("not found", code=runbook_lookup.PATH_NOT_FOUND_CODE)
+            if paths == ["knowledge"]:
+                self._write(
+                    "knowledge/runbook/forge-pdb.md",
+                    "---\ntype: runbook\ntitle: Forge PDB Guide\ntags: [pdb, checkout]\n---\n1. Follow pin.\n",
+                    root=into_path,
+                )
+                return {"revision": "1111222233334444"}
+            raise vcs_client.VcsError("not found", code=runbook_lookup.PATH_NOT_FOUND_CODE)
+
+        # GitLab-only install: bare `owner/name` must resolve to gitlab.com and honor pin + refusal.
+        gitlab_refused = {
+            "type": "gitlab",
+            "url": "https://gitlab.com/acme/refused-docs",
+            "refused_ref": "bad..ref",
+        }
+        with (
+            mock.patch("gitops_workspace.github_host", return_value="github.com"),
+            mock.patch("gitops_workspace.get_managed_repos", return_value=["gitlab.com/acme/gitops"]),
+            mock.patch(
+                "gitops_workspace.get_context_repo_specs",
+                return_value=[{"repo": "gitlab.com/acme/platform-docs", "ref": "curated"}],
+            ),
+            mock.patch("gitops_workspace.get_context_repo_entries", return_value=[gitlab_refused]),
+            mock.patch("vcs_client.snapshot", side_effect=fake_snapshot),
+        ):
+            seen_calls.clear()
+            res_gl = runbook_lookup.lookup_runbooks(
+                query="checkout pdb", tags=["pdb"], repos=["acme/platform-docs"]
+            )
+            self.assertEqual(res_gl["status"], runbook_lookup.STATUS_FOUND)
+            self.assertEqual(res_gl["searched_repos"][0]["repo"], "gitlab.com/acme/platform-docs")
+            self.assertEqual(res_gl["searched_repos"][0]["role"], runbook_lookup.ROLE_CONTEXT)
+            self.assertEqual(res_gl["searched_repos"][0]["ref"], "curated")
+            self.assertTrue(all(call == ("gitlab.com/acme/platform-docs", "curated") for call in seen_calls))
+
+            seen_calls.clear()
+            res_gl_refused = runbook_lookup.lookup_runbooks(
+                query="checkout pdb", tags=["pdb"], repos=["acme/refused-docs"]
+            )
+            self.assertEqual(seen_calls, [])
+            self.assertEqual(res_gl_refused["status"], runbook_lookup.STATUS_LOOKUP_FAILED)
+            self.assertTrue(any("refused" in w for w in res_gl_refused["warnings"]))
+
+        # GHES install: bare `owner/name` and schemeless `ghes.example.com/owner/name` must resolve to GHES.
+        ghes_refused = {
+            "type": "github",
+            "url": "https://ghes.example.com/acme/refused-docs",
+            "refused_ref": "bad..ref",
+        }
+        with (
+            mock.patch("gitops_workspace.github_host", return_value="ghes.example.com"),
+            mock.patch("gitops_workspace.get_managed_repos", return_value=["ghes.example.com/acme/gitops"]),
+            mock.patch(
+                "gitops_workspace.get_context_repo_specs",
+                return_value=[{"repo": "ghes.example.com/acme/platform-docs", "ref": "release-v2"}],
+            ),
+            mock.patch("gitops_workspace.get_context_repo_entries", return_value=[ghes_refused]),
+            mock.patch("vcs_client.snapshot", side_effect=fake_snapshot),
+        ):
+            for spec in (
+                "acme/platform-docs",
+                "ghes.example.com/acme/platform-docs",
+                "GHES.EXAMPLE.COM/acme/platform-docs",
+                "https://ghes.example.com/acme/platform-docs.git",
+            ):
+                with self.subTest(ghes_spec=spec):
+                    seen_calls.clear()
+                    res_ghes = runbook_lookup.lookup_runbooks(
+                        query="checkout pdb", tags=["pdb"], repos=[spec]
+                    )
+                    self.assertEqual(res_ghes["status"], runbook_lookup.STATUS_FOUND)
+                    self.assertEqual(res_ghes["searched_repos"][0]["repo"], "ghes.example.com/acme/platform-docs")
+                    self.assertEqual(res_ghes["searched_repos"][0]["role"], runbook_lookup.ROLE_CONTEXT)
+                    self.assertEqual(res_ghes["searched_repos"][0]["ref"], "release-v2")
+
+            for refused_spec in (
+                "acme/refused-docs",
+                "ghes.example.com/acme/refused-docs",
+            ):
+                with self.subTest(ghes_refused_spec=refused_spec):
+                    seen_calls.clear()
+                    res_ghes_refused = runbook_lookup.lookup_runbooks(
+                        query="checkout pdb", tags=["pdb"], repos=[refused_spec]
+                    )
+                    self.assertEqual(seen_calls, [])
+                    self.assertEqual(res_ghes_refused["status"], runbook_lookup.STATUS_LOOKUP_FAILED)
+                    self.assertTrue(any("refused" in w for w in res_ghes_refused["warnings"]))
+
+            with self.assertRaises(ValueError):
+                runbook_lookup.lookup_runbooks(
+                    query="checkout pdb",
+                    tags=["pdb"],
+                    repos=["ghes.example.com/acme/platform-docs/tree/main"],
+                )
+
+    def test_explicit_schemeless_github_alias_and_unregistered_or_ambiguous_specs_fail_closed(self) -> None:
+        seen_calls: list[tuple[str, str | None]] = []
+
+        def fake_snapshot(repo_slug, ref, paths, *, into, max_files, max_bytes):
+            seen_calls.append((repo_slug, ref))
+            into_path = Path(into)
+            if paths == [runbook_lookup.INTENT_FILE_REL]:
+                raise vcs_client.VcsError("not found", code=runbook_lookup.PATH_NOT_FOUND_CODE)
+            if paths == ["knowledge"]:
+                self._write(
+                    "knowledge/runbook/context-pdb.md",
+                    "---\ntype: runbook\ntitle: Context PDB Guide\ntags: [pdb, checkout]\n---\n1. Step B.\n",
+                    root=into_path,
+                )
+                return {"revision": "5555666677778888"}
+            raise vcs_client.VcsError("not found", code=runbook_lookup.PATH_NOT_FOUND_CODE)
+
+        refused_entry = {
+            "type": "github",
+            "url": "https://github.com/acme/refused-docs",
+            "refused_ref": "bad..ref",
+        }
+        with (
+            mock.patch("gitops_workspace.github_host", return_value="github.com"),
+            mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/gitops"]),
+            mock.patch(
+                "gitops_workspace.get_context_repo_specs",
+                return_value=[{"repo": "acme/platform-docs", "ref": "curated"}],
+            ),
+            mock.patch("gitops_workspace.get_context_repo_entries", return_value=[refused_entry]),
+            mock.patch("vcs_client.snapshot", side_effect=fake_snapshot),
+        ):
+            for spec in (
+                "www.github.com/acme/platform-docs",
+                "WWW.GITHUB.COM/acme/platform-docs",
+                "ssh.github.com/acme/platform-docs",
+            ):
+                with self.subTest(schemeless_github_spec=spec):
+                    seen_calls.clear()
+                    res = runbook_lookup.lookup_runbooks(query="checkout pdb", tags=["pdb"], repos=[spec])
+                    self.assertEqual(res["status"], runbook_lookup.STATUS_FOUND)
+                    self.assertEqual(res["searched_repos"][0]["repo"], "acme/platform-docs")
+                    self.assertEqual(res["searched_repos"][0]["ref"], "curated")
+                    self.assertEqual(res["searched_repos"][0]["role"], runbook_lookup.ROLE_CONTEXT)
+
+            for refused_spec in (
+                "www.github.com/acme/refused-docs",
+                "WWW.GITHUB.COM/acme/refused-docs",
+                "ssh.github.com/acme/refused-docs",
+            ):
+                with self.subTest(schemeless_refused_spec=refused_spec):
+                    seen_calls.clear()
+                    res = runbook_lookup.lookup_runbooks(
+                        query="checkout pdb", tags=["pdb"], repos=[refused_spec]
+                    )
+                    self.assertEqual(seen_calls, [])
+                    self.assertEqual(res["status"], runbook_lookup.STATUS_LOOKUP_FAILED)
+                    self.assertTrue(any("refused" in w for w in res["warnings"]))
+
+            for bad_or_unregistered in (
+                "acme/platform-docs/tree/main",
+                "www.github.com/acme/platform-docs/tree/main",
+                "acme/unregistered-repo",
+                "https://github.com/acme/unregistered-repo",
+                "gitlab.com/acme/unregistered-repo",
+            ):
+                with self.subTest(bad_or_unregistered=bad_or_unregistered):
+                    seen_calls.clear()
+                    with self.assertRaises(ValueError):
+                        runbook_lookup.lookup_runbooks(
+                            query="checkout pdb", tags=["pdb"], repos=[bad_or_unregistered]
+                        )
+                    self.assertEqual(seen_calls, [])
+
+        # Multi-forge ambiguity on a bare slug must refuse with ValueError and never snapshot.
+        gitlab_refused_same_path = {
+            "type": "gitlab",
+            "url": "https://gitlab.com/acme/platform-docs",
+            "refused_ref": "bad..ref",
+        }
+        with (
+            mock.patch("gitops_workspace.github_host", return_value="github.com"),
+            mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/gitops"]),
+            mock.patch(
+                "gitops_workspace.get_context_repo_specs",
+                return_value=[{"repo": "acme/platform-docs", "ref": "curated"}],
+            ),
+            mock.patch("gitops_workspace.get_context_repo_entries", return_value=[gitlab_refused_same_path]),
+            mock.patch("vcs_client.snapshot", side_effect=fake_snapshot),
+        ):
+            seen_calls.clear()
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                runbook_lookup.lookup_runbooks(
+                    query="checkout pdb", tags=["pdb"], repos=["acme/platform-docs"]
+                )
+            self.assertEqual(seen_calls, [])
+
+    def test_explicit_blank_repo_rejected_in_lookup_and_cli(self) -> None:
+        for blank in ("", "   "):
+            with self.subTest(blank=blank):
+                with mock.patch("vcs_client.snapshot") as snapshot_mock:
+                    with self.assertRaises(ValueError):
+                        runbook_lookup.lookup_runbooks(query="checkout pdb", repos=[blank])
+                    snapshot_mock.assert_not_called()
+
+                err_buf = io.StringIO()
+                with (
+                    mock.patch("vcs_client.snapshot") as snapshot_mock,
+                    redirect_stderr(err_buf),
+                ):
+                    rc = runbook_lookup.main(["--repo", blank, "--query", "checkout pdb"])
+                self.assertEqual(rc, runbook_lookup.EXIT_INVALID_ARGS)
+                snapshot_mock.assert_not_called()
+                self.assertIn("invalid repository specification", err_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

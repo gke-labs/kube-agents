@@ -1146,33 +1146,88 @@ def _entry_canonical_repo_id(entry: Dict[str, Any], gitops_workspace: Any) -> Op
     return gitops_workspace._canonical_repo_id(name)
 
 
-def _canonicalize_remote_repo_spec(
+def _parse_remote_repo_spec(
     spec: str, gitops_workspace: Any
 ) -> Optional[Tuple[str, str]]:
-    """Parse an explicit remote ``--repo`` spec into ``(canonical_id, repo_slug)``.
+    """Parse an explicit remote ``--repo`` spec into ``(canonical_host, path)``.
 
-    Uses ``repo_ref.try_parse`` so URLs, scp remotes, trailing slashes, and
-    trailing ``.git`` suffixes resolve to the same canonical key as configured
-    ``managed_repos`` and ``context_repos`` entries. Returns ``None`` when
-    ``spec`` does not parse as a valid remote repository reference.
+    ``canonical_host`` is empty when ``spec`` carries no host (a bare
+    ``owner/name`` or subgroup path), so callers can resolve it against the
+    install's registered repositories instead of assuming ``github.com``.
+    Schemeless host-prefixed spellings (including ``www.github.com/...``,
+    ``ssh.github.com/...``, and GHES or self-managed forge hosts) lift their
+    host via ``HOSTNAME_RE``; GitHub host spellings fold to ``github.com``;
+    and GitHub hosts (including a configured GHES host) enforce
+    ``GITHUB_PATH_DEPTH``. Returns ``None`` when ``spec`` is malformed.
     """
     parsed = gitops_workspace.repo_ref.try_parse(spec)
-    if parsed is None or len(parsed.segments) < MIN_REMOTE_REPO_SEGMENTS:
+    if parsed is None:
         return None
-    if parsed.is_github and len(parsed.segments) != gitops_workspace.repo_ref.GITHUB_PATH_DEPTH:
+    host = parsed.host.lower()
+    path = parsed.path
+    if not host:
+        first, sep, rest = path.partition(PATH_SEP)
+        if sep and PATH_SEP in rest and gitops_workspace.HOSTNAME_RE.fullmatch(first.lower()):
+            host = first.lower()
+            path = rest
+    if host and not gitops_workspace.HOSTNAME_RE.fullmatch(host):
         return None
-    if parsed.host:
-        host = (
-            gitops_workspace.repo_ref.GITHUB_CANONICAL_HOST
-            if parsed.is_github
-            else parsed.host
+    segments = tuple(path.split(PATH_SEP))
+    if len(segments) < MIN_REMOTE_REPO_SEGMENTS:
+        return None
+    if host in gitops_workspace.repo_ref.GITHUB_HOSTS:
+        host = gitops_workspace.repo_ref.GITHUB_CANONICAL_HOST
+    install_github_host = gitops_workspace.github_host()
+    if host and (
+        host == gitops_workspace.repo_ref.GITHUB_CANONICAL_HOST
+        or host == install_github_host
+    ):
+        if len(segments) != gitops_workspace.repo_ref.GITHUB_PATH_DEPTH:
+            return None
+    return host, path
+
+
+def _resolve_explicit_remote_repo(
+    spec: str,
+    host: str,
+    path: str,
+    configured_by_id: Dict[str, Dict[str, Optional[str]]],
+    refused_by_id: Dict[str, str],
+) -> Tuple[str, Optional[Dict[str, Optional[str]]], Optional[str]]:
+    """Match a parsed explicit remote ``--repo`` against configured and refused registries.
+
+    Returns ``(canonical_id, configured_entry, refused_ref)``. Refuses with
+    ``ValueError`` when a hostless spec is ambiguous across multiple registered
+    hosts or when the repository is not registered in ``managed_repos`` or
+    ``context_repos``.
+    """
+    path_key = path.lower()
+    if host:
+        canon = f"{host}{PATH_SEP}{path_key}"
+        if canon in refused_by_id:
+            return canon, None, refused_by_id[canon]
+        if canon in configured_by_id:
+            return canon, configured_by_id[canon], None
+        raise ValueError(
+            f"unregistered repository specification: {spec!r} (not in managed_repos or context_repos)"
         )
-        name = f"{host}{PATH_SEP}{parsed.path}"
-        repo_slug = parsed.path if parsed.is_github else name
-    else:
-        name = parsed.path
-        repo_slug = parsed.path
-    return gitops_workspace._canonical_repo_id(name), repo_slug
+
+    all_ids = set(configured_by_id) | set(refused_by_id)
+    matches = sorted(
+        cid for cid in all_ids if PATH_SEP in cid and cid.split(PATH_SEP, 1)[1] == path_key
+    )
+    if len(matches) > 1:
+        raise ValueError(
+            f"ambiguous repository specification {spec!r}; pass a host-qualified name ({', '.join(matches)})"
+        )
+    if len(matches) == 1:
+        canon = matches[0]
+        if canon in refused_by_id:
+            return canon, None, refused_by_id[canon]
+        return canon, configured_by_id[canon], None
+    raise ValueError(
+        f"unregistered repository specification: {spec!r} (not in managed_repos or context_repos)"
+    )
 
 
 def _discover_configured_repos_index(
@@ -1267,7 +1322,7 @@ def lookup_runbooks(
         for raw_repo in repos:
             spec = str(raw_repo or "").strip()
             if not spec:
-                continue
+                raise ValueError(f"invalid repository specification: {raw_repo!r}")
             if _looks_like_local_path(spec):
                 local_path = Path(spec).expanduser()
                 if not local_path.is_dir():
@@ -1297,7 +1352,7 @@ def lookup_runbooks(
                     warnings.extend(registry_warnings)
                 import gitops_workspace  # lazy import
 
-                parsed_remote = _canonicalize_remote_repo_spec(spec, gitops_workspace)
+                parsed_remote = _parse_remote_repo_spec(spec, gitops_workspace)
                 if parsed_remote is None:
                     raise ValueError(f"invalid repository specification: {spec!r}")
                 if registry_warnings:
@@ -1305,21 +1360,19 @@ def lookup_runbooks(
                         f"skipping remote repository {spec}: repository registry could not be read to verify role and ref pin"
                     )
                     continue
-                canon, normalized_slug = parsed_remote
-                if canon in refused_by_id:
+                host, path = parsed_remote
+                _canon, matched_cfg, refused_ref = _resolve_explicit_remote_repo(
+                    spec, host, path, configured_by_id, refused_by_id
+                )
+                if refused_ref is not None:
                     warnings.append(
-                        f"skipping context repository {spec}: pinned ref {refused_by_id[canon]!r} was refused"
+                        f"skipping context repository {spec}: pinned ref {refused_ref!r} was refused"
                     )
                     continue
-                matched_cfg = configured_by_id.get(canon)
-                if matched_cfg is not None:
-                    repo_slug = str(matched_cfg["repo"] or normalized_slug)
-                    ref = matched_cfg.get("ref")
-                    role = str(matched_cfg.get("role") or ROLE_MANAGED)
-                else:
-                    repo_slug = normalized_slug
-                    ref = None
-                    role = ROLE_MANAGED
+                assert matched_cfg is not None
+                repo_slug = str(matched_cfg["repo"] or path)
+                ref = matched_cfg.get("ref")
+                role = str(matched_cfg.get("role") or ROLE_MANAGED)
                 loaded, sha, errs, ok = _snapshot_repo_runbooks(repo_slug, ref, role, now_utc)
                 warnings.extend(errs)
                 if ok:

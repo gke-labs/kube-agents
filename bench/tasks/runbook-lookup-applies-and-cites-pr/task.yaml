@@ -70,7 +70,9 @@ verification_spec:
         - type: worker_commands
           required_runs:
             - script: decision_memory.py
-              word_patterns: ["^ ?runbook$"]
+              word_patterns: ["^runbook$"]
+          required_patterns:
+            - '(?<!\S)["\x27]?(?:\S+/)?decision_memory(?:\.py)?["\x27]?(?:\s+(?:--no-llm|--(?:repo|hindsight-url|bank|repo-id|llm-url|llm-model)(?:=(?:"[^"]*"|\x27[^\x27]*\x27|\S+)|\s+(?:"[^"]*"|\x27[^\x27]*\x27|\S+))))*\s+["\x27]?runbook["\x27]?(?=$|[\s;|&)])'
   - name: pull-request-applies-runbook-and-cites-source
     role: objective
     mode: assert

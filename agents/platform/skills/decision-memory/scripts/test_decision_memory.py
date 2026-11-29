@@ -14,7 +14,7 @@ import tempfile
 import threading
 import unittest
 import urllib.request
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
@@ -1896,6 +1896,29 @@ class LLMSynthesisTests(unittest.TestCase):
                 self.assertEqual(captured[-1]["repos"], ["acme/gitops"])
         finally:
             os.chdir(orig_cwd)
+
+    def test_runbook_subcommand_rejects_blank_repo_instead_of_widening_to_all_repos(self):
+        dm._ensure_scripts_on_path()
+        import runbook_lookup  # type: ignore
+
+        for argv in (
+            ["--repo", "", "runbook", "--query", "checkout"],
+            ["--repo", "   ", "runbook", "--query", "checkout"],
+            ["runbook", "--repo", "", "--query", "checkout"],
+            ["runbook", "--repo", "   ", "--query", "checkout"],
+        ):
+            with self.subTest(argv=argv):
+                out_buf = io.StringIO()
+                err_buf = io.StringIO()
+                with (
+                    mock.patch.object(runbook_lookup, "lookup_runbooks") as lookup_mock,
+                    redirect_stdout(out_buf),
+                    redirect_stderr(err_buf),
+                ):
+                    rc = dm.main(argv)
+                self.assertEqual(rc, runbook_lookup.EXIT_INVALID_ARGS)
+                lookup_mock.assert_not_called()
+                self.assertIn("invalid repository specification", err_buf.getvalue())
 
 
 @unittest.skipUnless(os.environ.get("DECISION_MEMORY_LIVE_URL"), "set DECISION_MEMORY_LIVE_URL for a live run")

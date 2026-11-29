@@ -3732,8 +3732,14 @@ def cmd_runbook(a) -> Dict[str, Any]:
     repo_arg = getattr(a, "runbook_repo", None)
     if repo_arg is None:
         repo_arg = getattr(a, "repo", None)
-    if repo_arg is not None and str(repo_arg).strip():
-        explicit_repos.append(str(repo_arg).strip())
+    if repo_arg is not None:
+        cleaned_repo = str(repo_arg).strip()
+        if not cleaned_repo:
+            return {
+                "error": f"invalid repository specification: {repo_arg!r}",
+                "exit_code": runbook_lookup.EXIT_INVALID_ARGS,
+            }
+        explicit_repos.append(cleaned_repo)
     try:
         result = runbook_lookup.lookup_runbooks(
             query=combined_query,
