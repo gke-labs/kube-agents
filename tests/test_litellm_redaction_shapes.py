@@ -1,8 +1,9 @@
 """The gateway redaction hook against the shared credential-shapes fixture.
 
 `tests/conformance/fixtures/credential-shapes.json` is the one list of
-credential shapes and must-keep text that the credential broker's tool-output
-redactor and the answer scrubber already read. This holds the LiteLLM
+credential shapes and must-keep text. Conformance C1 holds the credential
+broker's tool-output redactor to it (no test holds the answer scrubber to it
+yet: #7610). This holds the LiteLLM
 pre-call hook (`charts/kube-agents/files/litellm_redaction_callback.py`) to
 the same list, at these positions where a tool's output reaches the model:
 
@@ -199,11 +200,27 @@ class TestGatewayMeetsTheCredentialShapesFixture(unittest.TestCase):
         for case in (c for c in self.cases if c["expect"] == "redact"):
             secret = case["secret"]
             fragments = {secret[i : i + FRAGMENT_LENGTH] for i in range(len(secret) - FRAGMENT_LENGTH + 1)}
-            for name, request, call_type, read_back in self._every_shape(case["text"]):
+            for name, request, call_type, _ in self._every_shape(case["text"]):
                 with self.subTest(case=case["id"], position=name):
-                    out = read_back(self._through_the_hook(request, call_type))
+                    # Every string of the returned request, not only the field
+                    # read back: a hook that kept the original anywhere else in
+                    # the request would forward it.
+                    out = "\n".join(self._strings(self._through_the_hook(request, call_type)))
                     self.assertNotIn(secret, out)
                     self.assertEqual([], sorted(f for f in fragments if f in out), "a fragment of the secret survived")
+
+    @staticmethod
+    def _strings(document):
+        """Every string in a request, keys and values, at any depth."""
+        if isinstance(document, str):
+            yield document
+        elif isinstance(document, dict):
+            for key, value in document.items():
+                yield from TestGatewayMeetsTheCredentialShapesFixture._strings(key)
+                yield from TestGatewayMeetsTheCredentialShapesFixture._strings(value)
+        elif isinstance(document, list):
+            for item in document:
+                yield from TestGatewayMeetsTheCredentialShapesFixture._strings(item)
 
     def _every_shape(self, text: str):
         return (*_shapes(text), *_gemini_streaming_shapes(text), *_gemini_snake_case_shapes(text), *_core_agent_shapes(text))
@@ -228,9 +245,13 @@ class TestGatewayMeetsTheCredentialShapesFixture(unittest.TestCase):
                 case = by_id[case_id]
                 self.assertEqual("keep", case["expect"])
                 self.assertNotEqual(case["text"], entry["gateway_text"])
-            for name, request, call_type, read_back in self._every_shape(by_id.get(case_id, {}).get("text", "")):
+            text = by_id.get(case_id, {}).get("text", "")
+            for name, request, call_type, _ in self._every_shape(text):
                 with self.subTest(case=case_id, position=name):
-                    self.assertEqual(entry["gateway_text"], read_back(self._through_the_hook(request, call_type)))
+                    # The whole request: the pinned text in the field, and
+                    # everything else as it came.
+                    want = json.loads(json.dumps(request).replace(json.dumps(text)[1:-1], json.dumps(entry["gateway_text"])[1:-1]))
+                    self.assertEqual(want, self._through_the_hook(request, call_type))
 
 
 if __name__ == "__main__":
