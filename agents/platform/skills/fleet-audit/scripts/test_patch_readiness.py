@@ -4447,6 +4447,75 @@ class DiagnosisInsightCorroborationTest(unittest.TestCase):
         self.assertLessEqual(calls[0][1], 20)
         self.assertNotIn(pr.DIAGNOSIS_INSIGHT_NOTES_KEY, corroboratable)
 
+    def test_node_image_deprecated_insight_attaches_to_pool_candidate_not_master_behind(self):
+        entry = self._entry(
+            "prod",
+            [
+                {"check": "master-behind", "object": "Cluster/prod", "excerpt": "behind"},
+                {"check": "stale-image-type", "object": "NodePool/legacy-pool", "excerpt": "ubuntu"},
+                {"check": "stale-image-type", "object": "NodePool/current-pool", "excerpt": "cos"},
+            ],
+        )
+        pool_insight = {
+            "name": self.NODEPOOL_INSIGHT,
+            "insightSubtype": "NODE_IMAGE_DEPRECATED",
+            "severity": "HIGH",
+            "description": "Node image deprecated on legacy-pool",
+            "stateInfo": {"state": "ACTIVE"},
+            "targetResources": [
+                "//container.googleapis.com/projects/123/locations/us-central1/clusters/prod/nodePools/legacy-pool"
+            ],
+            "content": {},
+        }
+        pr.enrich_entries_with_diagnosis_insights([entry], run=lambda argv, **kwargs: run_of(0, json.dumps([pool_insight])))
+        self.assertNotIn(pr.CORROBORATION_KEY, entry["candidates"][0])
+        self.assertEqual(entry["candidates"][1][pr.CORROBORATION_KEY]["insight"], self.NODEPOOL_INSIGHT)
+        self.assertNotIn(pr.CORROBORATION_KEY, entry["candidates"][2])
+
+    def test_later_location_denied_preserves_already_collected_insights(self):
+        entry_a = self._entry("c1", [{"check": "master-behind", "object": "Cluster/c1", "excerpt": "behind"}], location="us-central1")
+        entry_b = self._entry("c2", [{"check": "master-behind", "object": "Cluster/c2", "excerpt": "behind"}], location="us-east1")
+        entry_c = self._entry("c3", [{"check": "master-behind", "object": "Cluster/c3", "excerpt": "behind"}], location="us-west1")
+        insight_a = self._insight(self.WEBHOOK_INSIGHT, "K8S_ADMISSION_WEBHOOK_UNAVAILABLE", "c1", location="us-central1")
+        insight_c = self._insight(self.DEPRECATION_INSIGHT, "K8S_API_DEPRECATION", "c3", location="us-west1")
+
+        def fake_run(argv, **kwargs):
+            loc = argv[argv.index("--location") + 1]
+            if loc == "us-central1":
+                return run_of(0, json.dumps([insight_a]))
+            if loc == "us-east1":
+                return run_of(1, "", "ERROR: PERMISSION_DENIED: location restricted")
+            if loc == "us-west1":
+                return run_of(0, json.dumps([insight_c]))
+            raise AssertionError(argv)
+
+        pr.enrich_entries_with_diagnosis_insights([entry_a, entry_b, entry_c], run=fake_run)
+        self.assertEqual(entry_a["candidates"][0][pr.CORROBORATION_KEY]["insight"], self.WEBHOOK_INSIGHT)
+        self.assertNotIn(pr.CORROBORATION_KEY, entry_b["candidates"][0])
+        self.assertEqual(entry_c["candidates"][0][pr.CORROBORATION_KEY]["insight"], self.DEPRECATION_INSIGHT)
+        self.assertIn("PERMISSION_DENIED", entry_a[pr.DIAGNOSIS_INSIGHT_NOTES_KEY])
+
+    def test_later_location_disabled_preserves_collected_insights_and_stops(self):
+        entry_a = self._entry("c1", [{"check": "master-behind", "object": "Cluster/c1", "excerpt": "behind"}], location="us-central1")
+        entry_b = self._entry("c2", [{"check": "master-behind", "object": "Cluster/c2", "excerpt": "behind"}], location="us-east1")
+        entry_c = self._entry("c3", [{"check": "master-behind", "object": "Cluster/c3", "excerpt": "behind"}], location="us-west1")
+        insight_a = self._insight(self.WEBHOOK_INSIGHT, "K8S_ADMISSION_WEBHOOK_UNAVAILABLE", "c1", location="us-central1")
+        seen_locations = []
+
+        def fake_run(argv, **kwargs):
+            loc = argv[argv.index("--location") + 1]
+            seen_locations.append(loc)
+            if loc == "us-central1":
+                return run_of(0, json.dumps([insight_a]))
+            if loc == "us-east1":
+                return run_of(1, "", "ERROR: SERVICE_DISABLED: Recommender API has not been used")
+            raise AssertionError(f"unexpected query after SERVICE_DISABLED: {argv}")
+
+        pr.enrich_entries_with_diagnosis_insights([entry_a, entry_b, entry_c], run=fake_run)
+        self.assertEqual(seen_locations, ["us-central1", "us-east1"])
+        self.assertEqual(entry_a["candidates"][0][pr.CORROBORATION_KEY]["insight"], self.WEBHOOK_INSIGHT)
+        self.assertIn("SERVICE_DISABLED", entry_a[pr.DIAGNOSIS_INSIGHT_NOTES_KEY])
+
     def test_project_exception_is_isolated_into_notes(self):
         bad = self._entry("c-bad", [{"check": "master-behind", "object": "Cluster/c-bad", "excerpt": "behind"}], project="bad")
         good = self._entry("c-good", [{"check": "master-behind", "object": "Cluster/c-good", "excerpt": "behind"}], project="good")

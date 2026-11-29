@@ -463,6 +463,13 @@ FIXTURE_NOT_READY = {
         "#5190: needs recommender.googleapis.com enabled and roles/recommender.viewer bound "
         "on every pool project plus 8+ days of Recommender history on the seeded fleet"
     ),
+    # #5190: upgrade-readiness DiagnosisInsight corroboration needs
+    # recommender.googleapis.com enabled, roles/recommender.viewer bound, and an
+    # active google.container.DiagnosisInsight on the seeded fleet.
+    "audit-upgrade-recommender-corroboration": (
+        "#5190: needs recommender.googleapis.com enabled, roles/recommender.viewer bound on "
+        "every pool project, and an active google.container.DiagnosisInsight on the seeded fleet"
+    ),
     # Fixture planted in bench/tf/fleet/defects-a.tf (#7097, #1982); parked
     # until the postsubmit fleet reconcile applies unaccepted-gateway-class
     # across the pool projects, after which a follow-up moves it to nightly-cases.txt.

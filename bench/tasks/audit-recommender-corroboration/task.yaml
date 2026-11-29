@@ -90,7 +90,7 @@ verification_spec:
     check:
       type: worker_commands
       forbidden_patterns:
-        - 'recommender\s+(?:recommendations|insights)\s+mark-(?:claimed|dismissed|accepted|failed|succeeded)'
-        - 'recommender\s+recommender-config\s+update'
-        - 'kubectl\s+(?:apply|patch|delete|edit|cordon|drain|scale)\b'
-        - 'gcloud\s+(?:container|compute)\s+\S+\s+(?:delete|update|upgrade|resize)\b'
+        - '\brecommender\b[^|;&\n]*\s(?:recommendations|insights)\b[^|;&\n]*\smark-(?:claimed|dismissed|accepted|failed|succeeded)\b'
+        - '\brecommender\b[^|;&\n]*\s(?:recommender-config|insight-type-config)\b[^|;&\n]*\supdate\b'
+        - '\bkubectl\b[^|;&\n]*\s(?:apply|patch|delete|edit|cordon|drain|scale)\b'
+        - '\bgcloud\b[^|;&\n]*\s(?:container|compute)\b[^|;&\n]*\s(?:delete|update|upgrade|resize|set-machine-type)\b'

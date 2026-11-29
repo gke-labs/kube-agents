@@ -804,6 +804,7 @@ RECOMMENDER_NODEPOOL_URI_RE = re.compile(r"/(?:locations|zones)/([^/]+)/clusters
 RECOMMENDER_DISK_URI_RE = re.compile(r"/(?:zones|regions)/([^/]+)/disks/([^/]+)$")
 RECOMMENDER_ADDRESS_URI_RE = re.compile(r"/(?:regions/([^/]+)|(global))/addresses/([^/]+)$")
 RECOMMENDER_INSTANCE_URI_RE = re.compile(r"/zones/([^/]+)/instances/([^/]+)$")
+RECOMMENDER_GKE_NODE_SUFFIX_RE = re.compile(r"^[0-9a-f]{8}-[a-z0-9]{4}$")
 RECOMMENDER_ZONE_RE = re.compile(r"^[a-z]+-[a-z]+\d+-[a-z]$")
 RECOMMENDER_ZONE_PREFIX_SEPARATOR = "-"
 RECOMMENDER_GLOBAL_LOCATION = "global"
@@ -1079,6 +1080,7 @@ def log(msg: str) -> None:
 Run = collector_run.Run
 listing_fields = collector_run.listing_fields
 listed_node_pools = collector_run.listed_node_pools
+LISTED_NODE_POOLS_KEY = collector_run.LISTED_NODE_POOLS_KEY
 run_and_gate = collector_run.run_and_gate
 paged_dump = collector_run.paged_dump
 paged_command_text = collector_run.paged_command_text
@@ -6661,6 +6663,7 @@ def _candidate_matches_recommendation(
             prefix = f"{GKE_DISK_NAME_PREFIX}{cluster_name}{GKE_DISK_NAME_SEPARATOR}{pool_name}{GKE_DISK_NAME_SEPARATOR}"
             return any(
                 inst_name.startswith(prefix)
+                and RECOMMENDER_GKE_NODE_SUFFIX_RE.match(inst_name[len(prefix) :]) is not None
                 and (
                     inst_zone == cluster_loc
                     or inst_zone.startswith(f"{cluster_loc}{RECOMMENDER_ZONE_PREFIX_SEPARATOR}")
@@ -7227,13 +7230,17 @@ def collect_fleet(project: str | None = None, *, run: RunFn = default_run, sessi
     for cluster, (entry, _) in zip(clusters, results):
         if entry.get("outcome") != "collected":
             continue
-        raw_locs = cluster.get("locations")
-        if isinstance(raw_locs, list):
-            zones = sorted(
-                {str(z).strip() for z in raw_locs if isinstance(z, str) and RECOMMENDER_ZONE_RE.match(z.strip())}
-            )
-            if zones:
-                cluster_zones[str(entry.get("name") or "")] = zones
+        raw_locs: list[object] = []
+        if isinstance(cluster.get("locations"), list):
+            raw_locs.extend(cluster["locations"])
+        for pool in cluster.get(LISTED_NODE_POOLS_KEY) or []:
+            if isinstance(pool, dict) and isinstance(pool.get("locations"), list):
+                raw_locs.extend(pool["locations"])
+        zones = sorted(
+            {str(z).strip() for z in raw_locs if isinstance(z, str) and RECOMMENDER_ZONE_RE.match(z.strip())}
+        )
+        if zones:
+            cluster_zones[str(entry.get("name") or "")] = zones
 
     uncovered_recommendations = enrich_manifest_with_recommender(
         cluster_entries,

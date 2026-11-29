@@ -9838,7 +9838,7 @@ class RecommenderCorroborationTest(unittest.TestCase):
                 "primaryImpact": self._cost_projection(-40, 0),
                 "content": {
                     "overview": {
-                        "resource": "//compute.googleapis.com/projects/acme/zones/us-central1-a/instances/gke-app-batch-1234abcd-node1",
+                        "resource": "//compute.googleapis.com/projects/acme/zones/us-central1-a/instances/gke-app-batch-1234abcd-ab12",
                     }
                 },
             }
@@ -9989,7 +9989,7 @@ class RecommenderCorroborationTest(unittest.TestCase):
                 "primaryImpact": self._cost_projection(-55, 0),
                 "content": {
                     "overview": {
-                        "resource": "//compute.googleapis.com/projects/acme/zones/us-central1-b/instances/gke-reg-app-batch-1234abcd-node1",
+                        "resource": "//compute.googleapis.com/projects/acme/zones/us-central1-b/instances/gke-reg-app-batch-1234abcd-ab12",
                     }
                 },
             }
@@ -10018,6 +10018,113 @@ class RecommenderCorroborationTest(unittest.TestCase):
         )
         self.assertTrue(seen_timeouts)
         self.assertTrue(all(1 <= t <= 25 for t in seen_timeouts))
+
+    def test_nodepool_instance_match_rejects_sibling_pool_prefix_collision(self):
+        entry = {
+            "name": f"{self.PROJECT}/us-central1-a/app",
+            "project": self.PROJECT,
+            "location": "us-central1-a",
+            "outcome": "collected",
+            "candidates": [{"check": "idle-nodepool", "namespace": "", "object": "NodePool/batch", "excerpt": "idle"}],
+        }
+        sibling_rec_name = "projects/123/locations/us-central1-a/recommenders/google.compute.instance.IdleResourceRecommender/recommendations/inst-sibling"
+        sibling_rec = {
+            "name": sibling_rec_name,
+            "recommenderSubtype": "IDLE_RESOURCE",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-90, 0),
+            "content": {
+                "overview": {
+                    "resource": "//compute.googleapis.com/projects/acme/zones/us-central1-a/instances/gke-app-batch-gpu-1234abcd-ab12",
+                }
+            },
+        }
+
+        def fake_run(argv, **kwargs):
+            rec_id = argv[argv.index("--recommender") + 1]
+            loc = argv[argv.index("--location") + 1]
+            if rec_id == fw.RECOMMENDER_COMPUTE_INSTANCE_IDLE and loc == "us-central1-a":
+                return run_of(0, json.dumps([sibling_rec]))
+            return run_of(0, "[]")
+
+        uncovered = fw.enrich_manifest_with_recommender([entry], [], run=fake_run)
+        self.assertNotIn(fw.RECOMMENDER_CORROBORATION_KEY, entry["candidates"][0])
+        self.assertEqual([u["name"] for u in uncovered], [sibling_rec_name])
+
+    def test_collect_fleet_populates_cluster_zones_from_listed_node_pools(self):
+        inst_rec_name = "projects/123/locations/us-central1-b/recommenders/google.compute.instance.IdleResourceRecommender/recommendations/inst-reg-cf"
+        inst_rec = {
+            "name": inst_rec_name,
+            "recommenderSubtype": "IDLE_RESOURCE",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-65, 0),
+            "content": {
+                "overview": {
+                    "resource": "//compute.googleapis.com/projects/acme/zones/us-central1-b/instances/gke-reg-app-batch-1234abcd-ab12",
+                }
+            },
+        }
+        clusters_payload = [
+            {
+                "name": "reg-app",
+                "location": "us-central1",
+                "status": "RUNNING",
+                "autopilot": {"enabled": False},
+                "createTime": "2026-01-01T00:00:00Z",
+                "nodePools": [
+                    {
+                        "name": "batch",
+                        "locations": ["us-central1-a", "us-central1-b"],
+                        "initialNodeCount": 1,
+                        "status": "RUNNING",
+                    }
+                ],
+            }
+        ]
+        seen_instance_zones = []
+
+        def fake_run(argv, **kwargs):
+            if argv[:4] == ["gcloud", "container", "clusters", "list"]:
+                return run_of(0, json.dumps(clusters_payload))
+            if argv[:3] == ["gcloud", "recommender", "recommendations"]:
+                rec_id = argv[argv.index("--recommender") + 1]
+                loc = argv[argv.index("--location") + 1]
+                if rec_id == fw.RECOMMENDER_COMPUTE_INSTANCE_IDLE:
+                    seen_instance_zones.append(loc)
+                    if loc == "us-central1-b":
+                        return run_of(0, json.dumps([inst_rec]))
+                return run_of(0, "[]")
+            return run_of(0, "[]")
+
+        reg_entry = {
+            "name": "acme/us-central1/reg-app",
+            "project": "acme",
+            "location": "us-central1",
+            "outcome": "collected",
+            "commands": [],
+            "candidates": [{"check": "idle-nodepool", "namespace": "", "object": "NodePool/batch", "excerpt": "idle"}],
+        }
+        proj_entry = {
+            "name": "project/acme",
+            "project": "acme",
+            "location": "project",
+            "outcome": "collected",
+            "commands": [],
+            "candidates": [],
+        }
+
+        with (
+            patch.object(fw, "collect_cluster", return_value=(reg_entry, fw.empty_fleet_facts())),
+            patch.object(fw, "collect_project_compute", return_value=proj_entry),
+        ):
+            manifest = fw.collect_fleet("acme", run=fake_run, session=FakeSession(**NO_USAGE), now=NOW)
+
+        self.assertEqual(sorted(seen_instance_zones), ["us-central1-a", "us-central1-b"])
+        cluster_out = next(c for c in manifest["clusters"] if c["name"] == "acme/us-central1/reg-app")
+        self.assertEqual(
+            cluster_out["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]["recommendation"],
+            inst_rec_name,
+        )
 
 if __name__ == "__main__":
     unittest.main()

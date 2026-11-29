@@ -2407,9 +2407,17 @@ def _fetch_project_diagnosis_insights(
                 cache[key] = (DIAGNOSIS_INSIGHT_STATUS_FAILED, [], detail)
         status, items, detail = cache[key]
         if status == DIAGNOSIS_INSIGHT_STATUS_DISABLED:
-            return DIAGNOSIS_INSIGHT_STATUS_DISABLED, {}, detail
+            if not any_ok:
+                return DIAGNOSIS_INSIGHT_STATUS_DISABLED, {}, detail
+            if not first_error:
+                first_error = detail
+            break
         if status == DIAGNOSIS_INSIGHT_STATUS_DENIED:
-            return DIAGNOSIS_INSIGHT_STATUS_DENIED, {}, detail
+            if not any_ok:
+                return DIAGNOSIS_INSIGHT_STATUS_DENIED, {}, detail
+            if not first_error:
+                first_error = detail
+            continue
         if status == DIAGNOSIS_INSIGHT_STATUS_FAILED:
             if not first_error:
                 first_error = detail

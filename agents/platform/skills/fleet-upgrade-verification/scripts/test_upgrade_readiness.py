@@ -2203,6 +2203,20 @@ class DiagnosisInsightTest(unittest.TestCase):
             r.classify_diagnosis_insight_category(self._insight(self.NODEPOOL_INSIGHT_NAME, "NODE_POOL_UPGRADE_BLOCKED")),
             r.DIAGNOSIS_INSIGHT_CATEGORY_NODE_POOL,
         )
+        self.assertEqual(
+            r.classify_diagnosis_insight_category(self._insight(self.NODEPOOL_INSIGHT_NAME, "NODE_IMAGE_DEPRECATED")),
+            r.DIAGNOSIS_INSIGHT_CATEGORY_NODE_POOL,
+        )
+        self.assertEqual(
+            r.classify_diagnosis_insight_category(self._insight(self.NODEPOOL_INSIGHT_NAME, "NODE_POOL_DEPRECATED")),
+            r.DIAGNOSIS_INSIGHT_CATEGORY_NODE_POOL,
+        )
+        self.assertEqual(
+            r.classify_diagnosis_insight_category(
+                self._insight(self.DEPRECATION_INSIGHT_NAME, "NODE_IMAGE_DEPRECATED", content={r.DIAGNOSIS_DEPRECATED_API_CONTENT_KEY: {}})
+            ),
+            r.DIAGNOSIS_INSIGHT_CATEGORY_DEPRECATED_API,
+        )
         self.assertIsNone(
             r.classify_diagnosis_insight_category(self._insight(self.WEBHOOK_INSIGHT_NAME, "K8S_ADMISSION_WEBHOOK_UNAVAILABLE", state="DISMISSED"))
         )
