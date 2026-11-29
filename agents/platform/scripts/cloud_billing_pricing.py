@@ -1539,15 +1539,9 @@ def main(argv: list[str] | None = None) -> int:
                 override_vcpu=args.vcpu,
                 override_memory_gib=args.memory_gib,
             )
-            source_is_bare_family = source_raw.lower() in SUPPORTED_VM_FAMILIES
             has_shape_override = args.vcpu is not None or args.memory_gib is not None
-            if source_is_bare_family and has_shape_override:
-                normalized_machines = [source_raw.lower()]
-                for target in target_items:
-                    if target.lower() in SUPPORTED_VM_FAMILIES:
-                        normalized_machines.append(target.lower())
-                    else:
-                        normalized_machines.append(target)
+            if has_shape_override:
+                machines = [source_raw, *target_items]
             else:
                 normalized_machines = [source_shape.machine_type]
                 for target in target_items:
@@ -1557,7 +1551,7 @@ def main(argv: list[str] | None = None) -> int:
                         )
                     else:
                         normalized_machines.append(target)
-            machines = list(dict.fromkeys(normalized_machines))
+                machines = normalized_machines
         else:
             if args.source_machine:
                 machines.append(args.source_machine.strip())

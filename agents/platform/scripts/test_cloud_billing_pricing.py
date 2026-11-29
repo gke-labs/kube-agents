@@ -681,6 +681,27 @@ class CloudBillingPricingUnitTest(unittest.TestCase):
         mixed_rows = [row["machine_type"] for row in json.loads(buf_mixed.getvalue())["vm_comparison"]["comparisons"]]
         self.assertEqual(["n1-standard-8", "n2-standard-8"], mixed_rows)
 
+        buf_predef = io.StringIO()
+        with redirect_stdout(buf_predef):
+            exit_predef = pricing.main(
+                [
+                    "--offline",
+                    "--source-machine",
+                    "n1-standard-8",
+                    "--target-machines",
+                    "n2",
+                    "--vcpu",
+                    "8",
+                    "--memory-gib",
+                    "30",
+                    "--format",
+                    "json",
+                ]
+            )
+        self.assertEqual(0, exit_predef)
+        predef_rows = [row["machine_type"] for row in json.loads(buf_predef.getvalue())["vm_comparison"]["comparisons"]]
+        self.assertEqual(["n1-standard-8", "n2-custom-8-30"], predef_rows)
+
 
 if __name__ == "__main__":
     unittest.main()

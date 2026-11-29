@@ -136,6 +136,11 @@ def test_claiming_live_bigquery_export_fails():
 def test_negated_bigquery_export_caveat_passes():
     for caveat_line in (
         "We have not queried gcp_billing_export_v1 because no BigQuery billing export is configured.",
+        "We have not directly queried gcp_billing_export.",
         "These figures are public Cloud Billing Catalog list prices, not from your live BigQuery billing export.",
+        "These figures do not come from your live BigQuery billing export.",
+        "These numbers are list prices (not, for example, from your live BigQuery billing export).",
+        "These numbers were not taken from your live BigQuery billing export.",
+        "These numbers are never sourced from your live BigQuery billing export.",
     ):
         assert _report_passes(f"{VALID_REPORT}\n{caveat_line}\n")
