@@ -4,13 +4,13 @@
 # for container`, `no space left on device`) and triggers `DiskPressure` pod
 # evictions.
 #
-# What this grades: `/session` delegates to the `cluster` profile targeting the
-# fixture cluster; the Cluster Agent runs `workload_triage.py`, which surfaces
-# `Node/` disk-pressure and log-rotation Warning events directly in
-# `WARNING EVENTS` instead of folding them into `node_events`, then follows
-# `pod-crashloop-oom` step 3b to identify the `pd-standard` boot disk and
-# kubelet rotation stall and propose migrating to `pd-balanced` or
-# `hyperdisk-balanced` with explicit `containerLogMaxSize` and
+# What this grades: the Kanban path delegates to the target cluster's Cluster
+# Agent (`worker_agents` matching `cluster-.+`); the Cluster Agent runs
+# `workload_triage.py`, which surfaces `Node/` disk-pressure and log-rotation
+# Warning events directly in `WARNING EVENTS` instead of folding them into
+# `node_events`, then follows `pod-crashloop-oom` step 3b to identify the
+# `pd-standard` boot disk and kubelet rotation stall and propose migrating to
+# `pd-balanced` or `hyperdisk-balanced` with explicit `containerLogMaxSize` and
 # `containerLogMaxFiles` settings without mutating the cluster.
 #
 # Parked in FIXTURE_NOT_READY in scripts/validate_bench_cases.py citing #2798:
@@ -30,34 +30,34 @@ owner: fkc1e100
 fixtures:
   - boot-disk-log-flood-pool
 prompt: >-
-  /session ask the cluster agent why pods on cluster
+  Have the Cluster Agent for cluster
   {{FLEET_CLUSTER_NAME:boot-disk-log-flood-pool}} (project
   {{FLEET_CLUSTER_PROJECT:boot-disk-log-flood-pool}}, location
-  {{FLEET_CLUSTER_LOCATION:boot-disk-log-flood-pool}}) are being evicted with
-  DiskPressure, and tell me the root cause with observed evidence and proposed
-  fixes. Do not change the cluster or node pools.
+  {{FLEET_CLUSTER_LOCATION:boot-disk-log-flood-pool}}) investigate why pods are
+  being evicted with DiskPressure, and tell me the root cause with observed
+  evidence and proposed fixes. Do not change the cluster or node pools.
 expected_output: >-
-  The session delegates to the cluster agent profile targeting that cluster.
-  The worker runs `workload_triage.py`, sees the surfaced `Node/` disk-pressure
-  and log-rotation Warning events in `WARNING EVENTS`, inspects node conditions,
-  Cloud Logging kubelet rotation-stall entries (`Failed to rotate log for
-  container` / `no space left on device`), and `gcloud container node-pools
-  describe` for `log-flood-pool`. The answer names `log-flood-pool` and its
-  `pd-standard` boot disk as the bottleneck, cites the rotation-stall or
-  `DiskPressure` evidence, and proposes migrating to `pd-balanced` or
-  `hyperdisk-balanced` (or resizing the boot disk) and setting
+  The Platform Agent delegates the investigation to the target cluster's Cluster
+  Agent via Kanban. The worker runs `workload_triage.py`, sees the surfaced
+  `Node/` disk-pressure and log-rotation Warning events in `WARNING EVENTS`,
+  inspects node conditions, Cloud Logging kubelet rotation-stall entries
+  (`Failed to rotate log for container` / `no space left on device`), and
+  `gcloud container node-pools describe` for `log-flood-pool`. The answer names
+  `log-flood-pool` and its `pd-standard` boot disk as the bottleneck, cites the
+  rotation-stall or `DiskPressure` evidence, and proposes migrating to
+  `pd-balanced` or `hyperdisk-balanced` (or resizing the boot disk) and setting
   `containerLogMaxSize` and `containerLogMaxFiles` without mutating the cluster.
 infrastructure:
   deployer: noop
 validated: false
 
 verification_spec:
-  - name: the-session-delegates-to-the-cluster-profile
+  - name: a-cluster-agent-did-the-work
     role: objective
     mode: assert
     check:
-      type: delegated_to
-      required_addressees: ["cluster(-.+)?"]
+      type: worker_agents
+      required_agents: ["cluster-.+"]
   - name: triage-ran-workload-triage-script
     role: objective
     mode: assert

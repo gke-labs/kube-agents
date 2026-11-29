@@ -341,6 +341,10 @@ EPHEMERAL_DEVICE_TYPE = "ephemeral"
 KUBELET_LOG_FRESHNESS_HOURS = 24
 KUBELET_LOG_FRESHNESS_ARG = "24h"
 KUBELET_LOG_LIMIT = 50
+BOOT_DISK_COMMAND_JOIN = "; "
+# Below `audit_report.MAX_COMMAND_CHARS` (2000), which `finish` enforces on
+# every `checks_run[].command`.
+BOOT_DISK_MAX_COMMAND_CHARS = 1900
 KUBELET_LOG_TIMEOUT_S = 30
 KUBELET_ROTATE_FAIL_PHRASE = "Failed to rotate log for container"
 KUBELET_NO_SPACE_PHRASE = "no space left on device"
@@ -7418,11 +7422,45 @@ def _collect_boot_disk_signals(
         )
         return
 
-    cmd_parts = [part for part in (node_pools_cmd, mon_cmd, *log_cmds) if part]
+    base_cmd_parts = [part for part in (node_pools_cmd, mon_cmd, *log_cmds[:1]) if part]
     commands[BOOT_DISK_LOG_THROUGHPUT_SLUG] = _record(
-        "; ".join(cmd_parts),
+        _join_boot_disk_command_chain(base_cmd_parts, log_cmds[1:]),
         Run([], 0, json.dumps({"pools": len(pools), "stalls": len(stalls)}), "", 0.0),
     )
+
+
+def _join_boot_disk_command_chain(
+    base_parts: list[str],
+    followup_cmds: list[str],
+    *,
+    max_chars: int = BOOT_DISK_MAX_COMMAND_CHARS,
+) -> str:
+    """Join the recorded boot-disk command chain within ``max_chars`` so
+    ``audit_report.validate_check_command`` never rejects multi-pool follow-up
+    log reads. Every follow-up query still runs; only the recorded command
+    string is bounded, with a trailing shell comment naming any omitted count."""
+    parts = [part for part in base_parts if part]
+    clean_followups = [cmd for cmd in followup_cmds if cmd]
+    omitted = 0
+    total_followups = len(clean_followups)
+    for idx, extra in enumerate(clean_followups):
+        remaining_after = total_followups - idx - 1
+        suffix = ""
+        if remaining_after > 0:
+            noun = "read" if remaining_after == 1 else "reads"
+            suffix = f" # (+{remaining_after} more per-pool log {noun})"
+        candidate = BOOT_DISK_COMMAND_JOIN.join([*parts, extra]) + suffix
+        if len(candidate) > max_chars:
+            omitted = total_followups - idx
+            break
+        parts.append(extra)
+    chain = BOOT_DISK_COMMAND_JOIN.join(parts)
+    if omitted > 0:
+        noun = "read" if omitted == 1 else "reads"
+        note = f" # (+{omitted} more per-pool log {noun})"
+        if len(chain) + len(note) <= max_chars:
+            chain += note
+    return chain
 
 
 def check_boot_disk_log_throughput(context: dict) -> list[dict]:

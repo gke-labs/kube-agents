@@ -16293,6 +16293,99 @@ class RecordedChainsUnderTheCommandCapTest(unittest.TestCase):
         self.assertEqual(sync_text, audit_report.validate_check_command(sync_text, "clusters[0]", "configsync-reconciler-stalled"))
         self.assertEqual(sync_text, audit_report.trim_command(sync_text))
 
+    def test_boot_disk_log_throughput_chain_stays_under_cap_with_longest_ids_and_followups(self):
+        """§3.30 at longest project/cluster/location IDs with 2+ uncovered pools
+        triggering per-pool follow-up log reads still executes every follow-up
+        while keeping the recorded command chain under MAX_COMMAND_CHARS."""
+        cluster = {
+            "project": LONGEST_PROJECT,
+            "name": LONGEST_CLUSTER,
+            "location": LONGEST_LOCATION,
+        }
+        pools = [
+            {"name": "flood-pool", "status": "RUNNING", "config": {"diskType": "pd-standard", "diskSizeGb": 100}},
+            {"name": "quiet-pool-alpha", "status": "RUNNING", "config": {"diskType": "pd-standard", "diskSizeGb": 100}},
+            {"name": "quiet-pool-beta", "status": "RUNNING", "config": {"diskType": "pd-standard", "diskSizeGb": 100}},
+        ]
+        node_flood = f"gke-{LONGEST_CLUSTER}-flood-pool-1111-aa01"
+        node_alpha = f"gke-{LONGEST_CLUSTER}-quiet-pool-alpha-2222-bb02"
+        node_beta = f"gke-{LONGEST_CLUSTER}-quiet-pool-beta-3333-cc03"
+        nodes = [
+            {"metadata": {"name": node_flood, "labels": {collect.NODE_POOL_LABEL: "flood-pool"}}},
+            {"metadata": {"name": node_alpha, "labels": {collect.NODE_POOL_LABEL: "quiet-pool-alpha"}}},
+            {"metadata": {"name": node_beta, "labels": {collect.NODE_POOL_LABEL: "quiet-pool-beta"}}},
+        ]
+        flood_entries = [
+            {
+                "resource": {"labels": {"node_name": node_flood}},
+                "textPayload": "Failed to rotate log for container flood: no space left on device",
+            }
+            for _ in range(collect.KUBELET_LOG_LIMIT)
+        ]
+        beta_stall = [
+            {
+                "resource": {"labels": {"node_name": node_beta}},
+                "textPayload": "Failed to rotate log for container beta: no space left on device",
+            }
+        ]
+        queries_run: list[str] = []
+
+        def fake_run(argv, **kwargs):
+            if argv[:3] == ["gcloud", "logging", "read"]:
+                flt = argv[3]
+                queries_run.append(flt)
+                if "quiet-pool-beta" in flt:
+                    return Run(argv, 0, json.dumps(beta_stall), "", 0.01)
+                if "quiet-pool-alpha" in flt:
+                    return Run(argv, 0, json.dumps([]), "", 0.01)
+                return Run(argv, 0, json.dumps(flood_entries), "", 0.01)
+            return Run(argv, 0, "{}", "", 0.01)
+
+        class EmptyMonitoringSession:
+            def get(self, url, params=None, timeout=None):
+                class Resp:
+                    status_code = 200
+                    text = '{"timeSeries": []}'
+
+                    def json(self):
+                        return {"timeSeries": []}
+
+                return Resp()
+
+        node_pools_cmd = (
+            f"gcloud container node-pools list --cluster {LONGEST_CLUSTER} "
+            f"--location {LONGEST_LOCATION} --project {LONGEST_PROJECT} --format json"
+        )
+        context = {"node_pools": pools, "nodes": nodes}
+        commands: dict = {}
+        with patch.object(collect, "_logging_reads_module", return_value=None):
+            collect._collect_boot_disk_signals(
+                cluster,
+                context,
+                commands,
+                run=fake_run,
+                node_pools_loaded=True,
+                node_pools_cmd=node_pools_cmd,
+                node_pools_err=None,
+                monitoring_session=EmptyMonitoringSession(),
+            )
+
+        # Cluster-wide read + both uncovered-pool follow-ups all ran.
+        self.assertEqual(len(queries_run), 3)
+        self.assertNotIn(collect.BOOT_DISK_LOG_THROUGHPUT_SLUG, context.get("unevaluated") or {})
+        self.assertIn(node_flood, context["kubelet_rotation_stalls"])
+        self.assertIn(node_beta, context["kubelet_rotation_stalls"])
+
+        recorded = commands[collect.BOOT_DISK_LOG_THROUGHPUT_SLUG]["command"]
+        self.assertLessEqual(len(recorded), collect.BOOT_DISK_MAX_COMMAND_CHARS, len(recorded))
+        self.assertLessEqual(len(recorded), audit_report.MAX_COMMAND_CHARS, len(recorded))
+        self.assertIn("(+2 more per-pool log reads)", recorded)
+        self.assertEqual(
+            recorded,
+            audit_report.validate_check_command(recorded, "clusters[0]", collect.BOOT_DISK_LOG_THROUGHPUT_SLUG),
+        )
+        self.assertEqual(recorded, audit_report.trim_command(recorded))
+
 
 class TestNodePoolsFromTheDiscoveryListing(unittest.TestCase):
     """Both streams that read node pools take them from the `clusters list`

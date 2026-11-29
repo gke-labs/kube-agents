@@ -173,6 +173,7 @@ SYSTEM_NAMESPACE_PREFIXES = ("gke-", "gke-managed-", "config-management-")
 DEFAULT_INIT_GRACE_MINUTES = 10
 DEFAULT_EVENTS_MINUTES = 60
 EVENT_MESSAGE_CHARS = 140
+EVENT_MESSAGE_ELLIPSIS = " ... "
 # How many restarted pods a system namespace's summary line names, newest
 # restart first; the rest are counted.
 SYSTEM_RESTARTS_NAMED = 5
@@ -979,9 +980,38 @@ def event_first_time(ev: dict) -> datetime | None:
     )
 
 
-def _message_has_disk_pressure_marker(message: str) -> bool:
+def _find_disk_pressure_marker_span(message: str) -> tuple[int, int] | None:
     message_lower = message.lower()
-    return any(marker in message_lower for marker in NODE_LOG_ROTATION_MESSAGE_MARKERS)
+    best: tuple[int, int] | None = None
+    for marker in NODE_LOG_ROTATION_MESSAGE_MARKERS:
+        idx = message_lower.find(marker)
+        if idx != -1 and (best is None or idx < best[0]):
+            best = (idx, idx + len(marker))
+    return best
+
+
+def _message_has_disk_pressure_marker(message: str) -> bool:
+    return _find_disk_pressure_marker_span(message) is not None
+
+
+def _truncate_event_message(full_message: str, *, preserve_disk_marker: bool) -> str:
+    """Clamp an event message to ``EVENT_MESSAGE_CHARS`` while keeping any
+    matched node disk-pressure / log-rotation marker visible for routing."""
+    if len(full_message) <= EVENT_MESSAGE_CHARS:
+        return full_message
+    truncated = full_message[:EVENT_MESSAGE_CHARS]
+    if not preserve_disk_marker or _message_has_disk_pressure_marker(truncated):
+        return truncated
+    span = _find_disk_pressure_marker_span(full_message)
+    if span is None:
+        return truncated
+    match_start, match_end = span
+    max_tail = max(match_end - match_start, EVENT_MESSAGE_CHARS // 2)
+    tail = full_message[match_start : match_start + max_tail]
+    prefix_budget = EVENT_MESSAGE_CHARS - len(EVENT_MESSAGE_ELLIPSIS) - len(tail)
+    if prefix_budget > 0:
+        return f"{full_message[:prefix_budget].rstrip()}{EVENT_MESSAGE_ELLIPSIS}{tail}"
+    return tail[:EVENT_MESSAGE_CHARS]
 
 
 def group_events(events: list[dict], now: datetime, window: timedelta) -> list[dict]:
@@ -1003,8 +1033,8 @@ def group_events(events: list[dict], now: datetime, window: timedelta) -> list[d
         key = (namespace, obj, reason)
         row = groups.get(key)
         full_message = " ".join((ev.get("message") or ev.get("note") or "").split())
-        message = full_message[:EVENT_MESSAGE_CHARS]
-        has_disk_marker = _message_has_disk_pressure_marker(full_message)
+        has_disk_marker = obj.startswith("Node/") and _message_has_disk_pressure_marker(full_message)
+        message = _truncate_event_message(full_message, preserve_disk_marker=has_disk_marker)
         if row is None:
             groups[key] = {
                 "namespace": namespace,
@@ -1021,6 +1051,9 @@ def group_events(events: list[dict], now: datetime, window: timedelta) -> list[d
                 row["disk_pressure"] = True
             if seen > row["last_seen"]:
                 row["last_seen"] = seen
+                if has_disk_marker or not row["disk_pressure"]:
+                    row["message"] = message
+            elif has_disk_marker and not _message_has_disk_pressure_marker(row["message"]):
                 row["message"] = message
     rows = sorted(groups.values(), key=lambda r: r["last_seen"], reverse=True)
     for row in rows:
