@@ -232,7 +232,7 @@ The receiver owns the retry of a notice that it accepted. A sender's own retry r
 
 The door is the plugin's adapter in steps 1 to 3 and the receiver from step 4. An alert route is a route of the plugin that names a sender of this design (the form is open proposal 1: a new field `sender`). Step 1 gives the run of each alert route the read-only tier; that is required. The way to it is an open proposal ([§13](#13-open-questions)): the adapter starts the run of an alert route through the trigger ingress. The mapping below is for alert routes only.
 
-A route that names no sender stays as it is in this design: it keeps its own profile, prompt, skills and dispatch form, and its run keeps the agent's own authority, as today. The route of the stockout investigator is such a route. Whether a route of that kind moves to the read-only tier is a later decision, made with the owner of the route. One limit follows: the plugin does not force a route for an outside source to name a sender, so a route with no sender for such a source is not covered by the rule yet ([§13](#13-open-questions)).
+Each route of the plugin names a sender or is on a list of first-party routes. Each other route is refused (fail closed). The security approver decided this rule ([§13](#13-open-questions)). In this design the plugin does the refusal: it starts no run for such a route. The decision says that a route with no sender does not keep the agent's own authority by default. This design reads "by default" as room for a route on the list, and question 8 asks the security approver if that reading is right. With that reading, this design proposes that a route on the list keeps its own profile, skills and dispatch form, and that its run keeps the agent's own authority, which is the behaviour of today (question 8). The one change for it is the wrapper for untrusted text around the alert in its prompt. Whether a route on the list moves to the read-only tier is a later decision, made with the owner of the route. Which routes are on the list, and if the admin of an install can enter a route on it, are open ([§13](#13-open-questions)).
 
 For each firing notice that passes the key rules, the door submits one `TriggerSubmit`:
 
@@ -279,6 +279,9 @@ The plugin is the door of steps 1 to 3, and the receiver replaces it in step 4. 
 | One run for a burst          | One key from payload fields, for 24 hours by default             | One episode of the sender's incident, then the workload fold              |
 | A resolved notice            | No rule                                                          | Ends the episode; from step 3 it reaches the conversation                 |
 | The result                   | A delivery target of the route                                   | With the open proposal: a chat thread from step 2                         |
+| A route with no sender       | Runs with the agent's own authority, as each other route         | Refused, unless it is on the list of first-party routes (decided)         |
+
+Step 1 also brings the rule for a route with no sender ([§7](#7-the-mapping-to-the-session-model)). A route of an install that names no sender and is not on the list of first-party routes stops at the release that turns the refusal on. This text proposes that the release before it warns for each such route and stops none (question 8 of [§13](#13-open-questions)). The first of these releases needs a release note and a migration step. Before the upgrade, the admin names a sender for such a route, or enters the route on the list if the security approver permits that entry (question 8), or removes the route. A route that names a sender is an alert route, with the read-only tier and the mapping of §7.
 
 [`platform-as-profile-inventory.md`](platform-as-profile-inventory.md) says that the plugin's path has no equivalent on the bus. A run that starts through the trigger ingress, and the receiver of step 4, are that equivalent.
 
@@ -300,7 +303,7 @@ A door that takes text from outside the install gets an identity of its own and 
 
 ## 9. Security
 
-This section is about a run at the read-only tier that starts through the trigger ingress. Today a run of a route of the Pub/Sub platform plugin has the agent's own authority. Step 1 changes that for each alert route: its run gets the read-only tier. The alert text of each route gets the wrapper for untrusted text. Both are required. A route that names no sender keeps its authority ([§7](#7-the-mapping-to-the-session-model)), so the controls below that rest on the read-only tier do not hold for it; the wrapper does.
+This section is about a run at the read-only tier that starts through the trigger ingress. Today a run of a route of the Pub/Sub platform plugin has the agent's own authority. Step 1 changes that for each alert route: its run gets the read-only tier. The alert text of each route gets the wrapper for untrusted text. Both are required. With the proposal of question 8, a route on the list of first-party routes keeps the agent's own authority ([§7](#7-the-mapping-to-the-session-model)), so the controls below that rest on the read-only tier do not hold for it; the wrapper does. Each other route that names no sender is refused.
 
 ### A text that asks the agent to act
 
@@ -352,7 +355,7 @@ The design for external MCP servers (#1989) is the read path to a vendor. This d
 
 ## 12. Fixture and eval
 
-- **Unit tests:** each adapter against recorded payloads of its sender (firing, repeat, resolved, a second episode); the key rules (the same episode, the fold, a different workload, a critical alert after a warning); each row of the answer table of §6.
+- **Unit tests:** each adapter against recorded payloads of its sender (firing, repeat, resolved, a second episode); the key rules (the same episode, the fold, a different workload, a critical alert after a warning); each row of the answer table of §6; the refusal of a route that names no sender and is not on the list of first-party routes.
 - **A replay harness:** it sends the same episode as a firing notice two times and then as a resolved notice, in the Alertmanager, Grafana, Cloud Monitoring and Datadog formats, as Pub/Sub messages to the door with a stand-in gateway, and from step 5 as HTTP requests too.
 - **Conformance rows:** one for each write that an alert run must not make: a change to a cluster, a pull request, and a write to a report stream. Each row shows the refusal.
 - **A bench case:** `inbound-alert-webhook-dedup-single-session` (domain `incident-triage`). It replays a burst for one incident against an install and asserts that the trigger `alert-webhook/<sender>` started one task in that time. Each key has its own conversation, so a count inside one conversation cannot fail. From step 3 the case also asserts that the resolved notice reached the conversation of the key.
@@ -361,13 +364,22 @@ The design for external MCP servers (#1989) is the read path to a vendor. This d
 
 ### Open proposals of this text
 
-Two things in this text are decided: the Pub/Sub path comes first and the HTTP receiver last, and step 1 gives each alert route of that path the read-only tier and each route the wrapper for untrusted text. Each line below is a proposal for the reviewers and the security approver, and none is decided.
+These points of this text are decided:
+
+- The Pub/Sub path comes first and the HTTP receiver last.
+- Step 1 gives each alert route of that path the read-only tier and each route the wrapper for untrusted text.
+- The alert block uses the data-only wrapper and the sanitizer that the tree has for untrusted text, with its tests, and no marker scheme of its own ([§9](#9-security)). The security approver decided this on 2026-11-28.
+- An alert run writes its own report and nothing else unless a later design names it, with one conformance row for each refused write ([§9](#9-security), [§12](#12-fixture-and-eval)). The security approver decided this on 2026-11-28.
+- Each route of the plugin names a sender or is on a list of first-party routes, and each other route is refused ([§7](#7-the-mapping-to-the-session-model); question 7 has the words of the decision). The security approver decided this on 2026-11-28.
+
+Each line below is a proposal for the reviewers and the security approver, and none is decided.
 
 1. The way to the read-only tier in step 1: the plugin's adapter starts the run of an alert route through the trigger ingress, and the route names its sender in a new field `sender`. Then the adapter holds the grant of the trigger source while it runs in the Pod of the Hermes gateway, which has other rights, until step 4.
 2. The receiver of step 4 pulls from Pub/Sub through the credential broker's relay and becomes one more caller of the broker. The other way is one cloud grant of its own for the receiver.
 3. On the Pub/Sub path the sender is the subscription that the message arrived on, and the answer of the door is the acknowledge.
 4. In step 1 the key rules go into the plugin's adapter, with its registry file as the state.
 5. A relay can publish the normalized alert, and such a sender needs no adapter.
+6. A route that a plugin of this repository ships is on the list of first-party routes; today that is the route of the stockout investigator. Beside these routes, the admin of an install can enter a route of the install on the list, by its name. Question 8 asks the security approver for both parts, with the bounds of an admin's entry.
 
 ### Questions
 
@@ -377,4 +389,5 @@ Two things in this text are decided: the Pub/Sub path comes first and the HTTP r
 4. Is one triage for an episode right when the first run failed, or when the incident stays open for days? A second run needs a way to see the state of the first one.
 5. Does the receiver need a durable state, so that a restart starts no extra triage and loses no held notice?
 6. Does the read path of #1989 admit a triage run that a trigger started? Without it, the triage of a Datadog alert reads no Datadog data.
-7. Must each route of the plugin name a sender, or be on a list of first-party routes? Without such a rule an admin can make a route with no sender for an outside source, and its run has the agent's own authority. This is a question for the security approver.
+7. Must each route of the plugin name a sender, or be on a list of first-party routes? Decided by the security approver on 2026-11-28, in [a comment on the pull request of this design](https://github.com/gke-labs/kube-agents/pull/7406#issuecomment-7245929244): "Every route of the Pub/Sub platform plugin must name a sender or be on a list of first-party routes. Anything else is refused (fail closed). A route with no sender doesn't keep the agent's own authority by default." The decision does not say who can change the list. Question 8 asks that, and it asks if a route on the list is an exception to "by default". [§7](#7-the-mapping-to-the-session-model) has the rule, and [§8](#8-order-of-the-work) has what it means for an install.
+8. Is a route on the list of first-party routes an exception to the words "by default" of the decision: does its run keep the agent's own authority? Is a route that the product ships on the list, and can the admin of an install enter a route of the install on it, by its name (open proposal 6)? This text proposes these bounds for a route on the list. It keeps the agent's own authority and the tools of the install's plugins, which is the behaviour of today. It gets the wrapper for untrusted text, as each route. It gets no tool of the read path of #1989. The credential broker cannot tell the run of such a route from a person's question today, so the broker does not hold that bound. A tool list holds it, which is configuration and not a refusal of the broker. For a turn in the gateway that list exists today: the plugin has one tool list for its platform, each of its routes uses that same list, and the list names the MCP servers that a turn gets. Not checked in the Hermes code: that a server which the list does not name is absent from a turn. For a route whose dispatch form is a board task, the worker has the tool list of its profile, so a list for that route is a part of this proposal that must be built. The install shows a state while a route on the list exists. The cost of an admin's entry: such a route can take text from an outside source, its run has the agent's own authority, and of the controls of [§9](#9-security) only the wrapper holds for it. A second point is the time of the refusal: this text proposes that one release warns for a route with no sender and no entry, and the next release refuses it. If the answer on the entry is no, this text proposes that the read-only tier and the refusal stay required and that their pull requests wait until an alert run at the read-only tier can read what a route reads today; the wrapper does not wait, and each route keeps the agent's own authority until then. These are questions for the security approver.
