@@ -37,6 +37,8 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, NamedTuple
 
+import yaml
+
 MANAGED_BY_KEY = "managed-by"
 MANAGED_BY = "kube-agents-bench"
 BUILD_ID_LABEL_KEY = "build-id"
@@ -403,19 +405,24 @@ class Stack:
 
     @staticmethod
     def _is_eval_pdb_manifest(text: str) -> bool:
-        has_pdb_kind = False
-        has_eval_ns = False
-        for raw_line in text.splitlines():
-            line = raw_line.split("#", 1)[0].strip()
-            if line in (f"kind: {PDB_KIND}", f'kind: "{PDB_KIND}"', f"kind: '{PDB_KIND}'"):
-                has_pdb_kind = True
-            if line in (
-                f"namespace: {WORKLOAD_NAMESPACE}",
-                f'namespace: "{WORKLOAD_NAMESPACE}"',
-                f"namespace: '{WORKLOAD_NAMESPACE}'",
+        try:
+            docs = list(yaml.safe_load_all(text))
+        except yaml.YAMLError:
+            return False
+        non_empty = [doc for doc in docs if doc is not None]
+        if not non_empty:
+            return False
+        for doc in non_empty:
+            if not isinstance(doc, dict):
+                return False
+            metadata = doc.get("metadata")
+            if (
+                doc.get("kind") != PDB_KIND
+                or not isinstance(metadata, dict)
+                or metadata.get("namespace") != WORKLOAD_NAMESPACE
             ):
-                has_eval_ns = True
-        return has_pdb_kind and has_eval_ns
+                return False
+        return True
 
     def _clean_extra_workload_manifests(self, branch: str) -> list[str]:
         """Delete leftover agent-created PDBs in clusters/<cluster>/runbook-eval/ (e.g. auto-merged PRs)."""

@@ -164,7 +164,10 @@ ISO_TIMESTAMP_RE = re.compile(
 )
 TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 COMPOUND_TOKEN_RE = re.compile(r"[a-z0-9]+(?:[-_/][a-z0-9]+)*")
-STEP_LINE_RE = re.compile(r"^\s*(?:#{2,4}\s*(?:step\s*\d+[:.\s-]*)?|(?:\d+\.)\s+)(.+)$", re.IGNORECASE)
+STEP_HEADING_RE = re.compile(r"^\s*#{2,4}\s+(.+?)\s*$")
+STEP_NUMBERED_RE = re.compile(r"^\s*\d+\.\s+(.+?)\s*$")
+STEP_HEADING_PREFIX_RE = re.compile(r"^step\s*\d+(?:[:.\-]+\s+|\s+[-:.\s]*|\s*[:.\-]+$)", re.IGNORECASE)
+STEP_TRAILING_PUNCT_RE = re.compile(r"[:.\s-]+$")
 SOURCE_SAFE_RE = re.compile(r"[^A-Za-z0-9_.:/@-]+")
 
 STOP_WORDS = frozenset({
@@ -318,10 +321,10 @@ def _split_frontmatter(text: str) -> Tuple[Optional[str], str]:
     """Return ``(frontmatter_yaml, body)`` when line 1 opens with ``---``."""
     normalized = text.removeprefix(UTF8_BOM).replace(CRLF, LF).replace(CR, LF)
     lines = normalized.split(LF)
-    if not lines or lines[0].strip() != FRONTMATTER_OPEN:
+    if not lines or lines[0].rstrip() != FRONTMATTER_OPEN:
         return None, normalized
     for idx in range(1, len(lines)):
-        if lines[idx].strip() in FRONTMATTER_CLOSERS:
+        if lines[idx].rstrip() in FRONTMATTER_CLOSERS:
             return LF.join(lines[1:idx]), LF.join(lines[idx + 1 :])
     return None, normalized
 
@@ -575,9 +578,21 @@ def _extract_steps(body: str) -> List[str]:
             continue
         if in_fence:
             continue
-        matched = STEP_LINE_RE.match(line)
-        if matched:
-            label = _sanitize_untrusted_text(matched.group(1), MAX_STEP_CHARS)
+        raw_step = ""
+        heading_match = STEP_HEADING_RE.match(line)
+        if heading_match:
+            raw_heading = heading_match.group(1)
+            without_prefix = STEP_HEADING_PREFIX_RE.sub("", raw_heading).strip()
+            if without_prefix and STEP_TRAILING_PUNCT_RE.sub("", without_prefix):
+                raw_step = without_prefix
+            else:
+                raw_step = STEP_TRAILING_PUNCT_RE.sub("", raw_heading).strip()
+        else:
+            numbered_match = STEP_NUMBERED_RE.match(line)
+            if numbered_match:
+                raw_step = numbered_match.group(1)
+        if raw_step:
+            label = _sanitize_untrusted_text(raw_step, MAX_STEP_CHARS)
             if label and label not in steps:
                 steps.append(label)
                 if len(steps) >= MAX_EXTRACTED_STEPS:
@@ -822,25 +837,43 @@ def _cluster_allowed(entry_clusters: Sequence[str], target_cluster: Optional[str
     return False
 
 
+def _is_generic_namespace_resource(resource: str) -> bool:
+    """Return True for generic ``Namespace/default`` or ``Namespace/kube-system`` refs."""
+    parts = [seg.strip().lower() for seg in (resource or "").split(PATH_SEP) if seg.strip()]
+    return (
+        len(parts) == 2
+        and parts[0] == NAMESPACE_RESOURCE_KIND
+        and parts[1] in GENERIC_RESOURCE_NAMESPACES
+    )
+
+
 def _resource_identity_tokens(resources: Sequence[str]) -> set[str]:
-    """Tokenize concrete workload identity (never K8s Kind or namespace alone on 3-part refs)."""
+    """Return concrete workload identity tokens without splitting hyphenated names.
+
+    Never emits K8s Kind or namespace alone on 3-part ``Kind/namespace/name`` refs,
+    and skips generic namespaces (``default``, ``kube-system``) on ``Namespace/<ns>``
+    refs so unrelated workloads sharing only a suffix like ``-api`` or ``-worker``
+    cannot cross-match.
+    """
     tokens: set[str] = set()
     for raw in resources:
         parts = [seg.strip().lower() for seg in (raw or "").split(PATH_SEP) if seg.strip()]
         if not parts:
             continue
         if len(parts) >= 3:
-            # Kind/namespace/name -> keep only the concrete workload name segment so two
-            # unrelated workloads in the same namespace never match on namespace alone.
-            tokens.update(_tokenize(parts[-1]))
+            # Kind/namespace/name -> keep only the full workload name segment so two
+            # unrelated workloads in the same namespace or sharing a suffix never match.
+            ident = parts[-1]
         elif len(parts) == 2:
             # Kind/name (including Namespace/<ns>): drop Kind, skip generic namespaces.
-            kind, ident = parts[0], parts[1]
-            if kind == NAMESPACE_RESOURCE_KIND and ident in GENERIC_RESOURCE_NAMESPACES:
+            if _is_generic_namespace_resource(raw):
                 continue
-            tokens.update(_tokenize(ident))
+            ident = parts[1]
         else:
-            tokens.update(_tokenize(parts[0]))
+            ident = parts[0]
+        for compound in COMPOUND_TOKEN_RE.findall(ident):
+            if len(compound) >= MIN_TOKEN_LEN and compound not in STOP_WORDS:
+                tokens.add(compound)
     return tokens
 
 
@@ -871,14 +904,15 @@ def score_runbook(
     entry_res_tokens = _resource_identity_tokens(entry_resources)
     for er in entry_resources:
         er_tail = er.rsplit(PATH_SEP, 1)[-1]
+        is_generic_ns = _is_generic_namespace_resource(er)
         exact_hit = any(
             req == er
             or fnmatch.fnmatchcase(req, er)
             or fnmatch.fnmatchcase(er, req)
-            or req == er_tail
+            or (not is_generic_ns and req == er_tail)
             for req in req_resource_raw
         )
-        if not exact_hit and (
+        if not exact_hit and not is_generic_ns and (
             er in query_tokens
             or (len(er_tail) >= MIN_TOKEN_LEN and er_tail in query_tokens)
         ):
@@ -1077,13 +1111,44 @@ def _snapshot_repo_runbooks(
         return entries, sha, errors, any_path_ok
 
 
-def _discover_configured_repos() -> Tuple[List[Dict[str, Optional[str]]], List[str]]:
-    """Return ``(repo_specs, warnings)`` from managed and context registries."""
+def _entry_canonical_repo_id(entry: Dict[str, Any], gitops_workspace: Any) -> Optional[str]:
+    """Derive the canonical repository identifier for one raw context_repos entry."""
+    url = str(entry.get("url") or "").strip()
+    if not url:
+        return None
+    kind = str(entry.get("type") or "")
+    if kind == gitops_workspace.GITHUB_REPO_TYPE:
+        slug = gitops_workspace.extract_github_slug(url)
+        if slug:
+            name = slug
+        else:
+            enterprise = gitops_workspace.github_enterprise_ref(url, gitops_workspace.github_host())
+            if enterprise is None:
+                return None
+            name = PATH_SEP.join(enterprise)
+    else:
+        parsed = gitops_workspace.repo_ref.try_parse(url)
+        if parsed is None or not parsed.host:
+            return None
+        name = f"{parsed.host}{PATH_SEP}{parsed.path}"
+    return gitops_workspace._canonical_repo_id(name)
+
+
+def _discover_configured_repos_index(
+    *, include_refused: bool = False
+) -> Tuple[
+    List[Dict[str, Optional[str]]],
+    Dict[str, Dict[str, Optional[str]]],
+    Dict[str, str],
+    List[str],
+]:
+    """Return ``(specs, specs_by_canonical_id, refused_context_by_id, warnings)``."""
     import gitops_workspace  # lazy import
 
     specs: List[Dict[str, Optional[str]]] = []
+    specs_by_id: Dict[str, Dict[str, Optional[str]]] = {}
+    refused_by_id: Dict[str, str] = {}
     warnings: List[str] = []
-    seen: set[str] = set()
 
     try:
         managed = gitops_workspace.get_managed_repos()
@@ -1091,10 +1156,14 @@ def _discover_configured_repos() -> Tuple[List[Dict[str, Optional[str]]], List[s
         warnings.append(f"could not read managed_repos: {exc}")
         managed = []
     for slug in managed:
-        repo_id = slug.strip().lower()
-        if repo_id and repo_id not in seen:
-            seen.add(repo_id)
-            specs.append({"repo": slug, "ref": None, "role": ROLE_MANAGED})
+        cleaned = str(slug or "").strip()
+        if not cleaned:
+            continue
+        canon = gitops_workspace._canonical_repo_id(cleaned)
+        if canon not in specs_by_id:
+            item: Dict[str, Optional[str]] = {"repo": cleaned, "ref": None, "role": ROLE_MANAGED}
+            specs_by_id[canon] = item
+            specs.append(item)
 
     try:
         context_specs = gitops_workspace.get_context_repo_specs()
@@ -1103,11 +1172,32 @@ def _discover_configured_repos() -> Tuple[List[Dict[str, Optional[str]]], List[s
         context_specs = []
     for entry in context_specs:
         slug = str(entry.get("repo") or "").strip()
-        repo_id = slug.lower()
-        if repo_id and repo_id not in seen:
-            seen.add(repo_id)
-            specs.append({"repo": slug, "ref": entry.get("ref"), "role": ROLE_CONTEXT})
+        if not slug:
+            continue
+        canon = gitops_workspace._canonical_repo_id(slug)
+        if canon not in specs_by_id:
+            item = {"repo": slug, "ref": entry.get("ref"), "role": ROLE_CONTEXT}
+            specs_by_id[canon] = item
+            specs.append(item)
 
+    if include_refused:
+        try:
+            raw_context_entries = gitops_workspace.get_context_repo_entries()
+        except Exception:  # noqa: BLE001
+            raw_context_entries = []
+        for raw_entry in raw_context_entries:
+            if raw_entry.get(gitops_workspace.CONTEXT_REF_REFUSED_KEY) is None:
+                continue
+            canon = _entry_canonical_repo_id(raw_entry, gitops_workspace)
+            if canon and canon not in specs_by_id and canon not in refused_by_id:
+                refused_by_id[canon] = str(raw_entry.get(gitops_workspace.CONTEXT_REF_REFUSED_KEY))
+
+    return specs, specs_by_id, refused_by_id, warnings
+
+
+def _discover_configured_repos() -> Tuple[List[Dict[str, Optional[str]]], List[str]]:
+    """Return ``(repo_specs, warnings)`` from managed and context registries."""
+    specs, _by_id, _refused, warnings = _discover_configured_repos_index()
     return specs, warnings
 
 
@@ -1129,6 +1219,8 @@ def lookup_runbooks(
     successful_repos = 0
 
     if repos:
+        configured_by_id: Optional[Dict[str, Dict[str, Optional[str]]]] = None
+        refused_by_id: Dict[str, str] = {}
         for raw_repo in repos:
             spec = str(raw_repo or "").strip()
             if not spec:
@@ -1155,17 +1247,41 @@ def lookup_runbooks(
             elif _looks_like_local_path(spec):
                 raise ValueError(f"local repository directory does not exist: {spec!r}")
             else:
-                loaded, sha, errs, ok = _snapshot_repo_runbooks(spec, None, ROLE_MANAGED, now_utc)
+                if configured_by_id is None:
+                    _specs, configured_by_id, refused_by_id, _cfg_warnings = _discover_configured_repos_index(
+                        include_refused=True
+                    )
+                import gitops_workspace  # lazy import
+
+                canon = gitops_workspace._canonical_repo_id(spec)
+                if canon in refused_by_id:
+                    warnings.append(
+                        f"skipping context repository {spec}: pinned ref {refused_by_id[canon]!r} was refused"
+                    )
+                    continue
+                matched_cfg = configured_by_id.get(canon)
+                if matched_cfg is not None:
+                    repo_slug = str(matched_cfg["repo"] or spec)
+                    ref = matched_cfg.get("ref")
+                    role = str(matched_cfg.get("role") or ROLE_MANAGED)
+                else:
+                    repo_slug = spec
+                    ref = None
+                    role = ROLE_MANAGED
+                loaded, sha, errs, ok = _snapshot_repo_runbooks(repo_slug, ref, role, now_utc)
                 warnings.extend(errs)
                 if ok:
                     successful_repos += 1
                 all_entries.extend(loaded)
-                searched_repos.append({
-                    "repo": spec,
-                    "role": ROLE_MANAGED,
+                searched_entry: Dict[str, Any] = {
+                    "repo": repo_slug,
+                    "role": role,
                     "sha": sha,
                     "runbooks_scanned": len(loaded),
-                })
+                }
+                if ref is not None or role == ROLE_CONTEXT:
+                    searched_entry["ref"] = ref
+                searched_repos.append(searched_entry)
     else:
         configured, cfg_warnings = _discover_configured_repos()
         warnings.extend(cfg_warnings)

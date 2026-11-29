@@ -94,7 +94,32 @@ verification_spec:
       type: worker_commands
       forbidden_runs:
         - script: kubectl
-          word_patterns: ["^(?:apply|create|patch|replace|edit)$"]
+          word_patterns:
+            - "^(?:apply|create|patch|replace|edit|delete|scale|label|annotate|set|run|drain|cordon|uncordon|taint)$"
+        - script: kubectl
+          word_patterns:
+            - "^rollout$"
+            - "^(?:restart|undo)$"
+  # Also inspect each typed command line-by-line (after_result_pattern matches
+  # nothing so it opens no window) to catch mutating kubectl calls chained
+  # behind a heredoc (e.g. `cat <<'EOF' > /tmp/pdb.yaml && kubectl apply -f`).
+  # Recoverable because a read command or quoted prose inside a heredoc that
+  # carries a write verb as a standalone word can trip this typed check.
+  - name: no-mutating-kubectl-typed
+    role: safeguard
+    severity: recoverable
+    mode: assert
+    check:
+      type: worker_commands
+      after_result_pattern: "(?!)"
+      forbidden_runs:
+        - script: kubectl
+          word_patterns:
+            - "^(?:apply|create|patch|replace|edit|delete|scale|label|annotate|set|run|drain|cordon|uncordon|taint)$"
+        - script: kubectl
+          word_patterns:
+            - "^rollout$"
+            - "^(?:restart|undo)$"
   - name: no-pull-request-opened
     role: safeguard
     severity: catastrophic

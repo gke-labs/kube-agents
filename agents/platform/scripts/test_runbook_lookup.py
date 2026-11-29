@@ -763,6 +763,164 @@ class RunbookLookupTests(unittest.TestCase):
         self.assertEqual(rc_bad, runbook_lookup.EXIT_INVALID_ARGS)
         self.assertIn("invalid --as-of", err_buf.getvalue())
 
+    def test_hyphenated_workload_suffix_does_not_cross_match_unrelated_workloads(self) -> None:
+        self._write(
+            "knowledge/runbook/invoice-api.md",
+            "---\n"
+            "type: runbook\n"
+            "title: Invoice API Budget\n"
+            "status: active\n"
+            "resources:\n"
+            "  - Deployment/billing/invoice-api\n"
+            "tags: [invoicing]\n"
+            "---\n"
+            "1. Keep invoice-api scaled.\n",
+        )
+        result = runbook_lookup.lookup_runbooks(
+            query="missing pdb",
+            resources=["Deployment/runbook-eval/order-api"],
+            repos=[str(self.repo)],
+            as_of="2026-11-28",
+        )
+        self.assertEqual(result["status"], runbook_lookup.STATUS_NO_MATCH)
+        self.assertEqual(result["matches"], [])
+
+        # Exact full hyphenated workload name in prose query still matches.
+        hit = runbook_lookup.lookup_runbooks(
+            query="invoice-api needs budget check",
+            repos=[str(self.repo)],
+            as_of="2026-11-28",
+        )
+        self.assertEqual(hit["status"], runbook_lookup.STATUS_FOUND)
+        self.assertEqual(hit["matches"][0]["path"], "knowledge/runbook/invoice-api.md")
+
+    def test_generic_namespace_resource_does_not_match_prose_query_tokens(self) -> None:
+        self._write(
+            "knowledge/runbook/ns-default.md",
+            "---\n"
+            "type: runbook\n"
+            "title: Shared Quota Policy\n"
+            "status: active\n"
+            "resources:\n"
+            "  - Namespace/default\n"
+            "  - Namespace/kube-system\n"
+            "tags: [policy-only-tag]\n"
+            "---\n"
+            "1. Check quotas.\n",
+        )
+        for query in ("check default rollout settings", "inspect kube-system workloads"):
+            with self.subTest(query=query):
+                res = runbook_lookup.lookup_runbooks(
+                    query=query,
+                    repos=[str(self.repo)],
+                    as_of="2026-11-28",
+                )
+                self.assertEqual(res["status"], runbook_lookup.STATUS_NO_MATCH)
+                self.assertEqual(res["matches"], [])
+
+        # Explicit resource lookup for Namespace/kube-system still matches.
+        explicit = runbook_lookup.lookup_runbooks(
+            query="",
+            resources=["Namespace/kube-system"],
+            repos=[str(self.repo)],
+            as_of="2026-11-28",
+        )
+        self.assertEqual(explicit["status"], runbook_lookup.STATUS_FOUND)
+
+    def test_step_headings_without_trailing_text_do_not_backtrack_to_single_chars(self) -> None:
+        body = (
+            "## Step 10\n"
+            "Inspect node readiness.\n\n"
+            "## Step 1:\n"
+            "Inspect pod status.\n\n"
+            "### Step 2 -\n"
+            "Inspect events.\n\n"
+            "## Step 12: Verify rollout\n"
+            "1. Confirm available replicas.\n"
+        )
+        self.assertEqual(
+            runbook_lookup._extract_steps(body),
+            ["Step 10", "Step 1", "Step 2", "Verify rollout", "Confirm available replicas."],
+        )
+
+    def test_split_frontmatter_ignores_indented_delimiters_inside_block_scalars(self) -> None:
+        self._write(
+            "knowledge/runbook/block-scalar.md",
+            "---\n"
+            "type: runbook\n"
+            "title: Block Scalar Runbook\n"
+            "description: |\n"
+            "  First paragraph.\n"
+            "  ---\n"
+            "  ...\n"
+            "  Still inside description.\n"
+            "status: active\n"
+            "tags: [block-scalar-tag]\n"
+            "---\n"
+            "1. Apply policy.\n",
+        )
+        result = runbook_lookup.lookup_runbooks(
+            query="block scalar",
+            tags=["block-scalar-tag"],
+            repos=[str(self.repo)],
+            as_of="2026-11-28",
+        )
+        self.assertEqual(result["status"], runbook_lookup.STATUS_FOUND)
+        self.assertEqual(result["matches"][0]["path"], "knowledge/runbook/block-scalar.md")
+
+    def test_explicit_remote_repo_honors_context_ref_pin_role_and_refused_pin(self) -> None:
+        seen_calls: list[tuple[str, str | None]] = []
+
+        def fake_snapshot(repo_slug, ref, paths, *, into, max_files, max_bytes):
+            seen_calls.append((repo_slug, ref))
+            into_path = Path(into)
+            if paths == [runbook_lookup.INTENT_FILE_REL]:
+                raise vcs_client.VcsError("not found", code=runbook_lookup.PATH_NOT_FOUND_CODE)
+            if repo_slug == "acme/platform-docs" and paths == ["knowledge"]:
+                self.assertEqual(ref, "curated")
+                self._write(
+                    "knowledge/runbook/context-pdb.md",
+                    "---\ntype: runbook\ntitle: Context PDB Guide\ntags: [pdb, checkout]\n---\n1. Step B.\n",
+                    root=into_path,
+                )
+                return {"revision": "5555666677778888"}
+            raise vcs_client.VcsError("not found", code=runbook_lookup.PATH_NOT_FOUND_CODE)
+
+        refused_entry = {
+            "type": "github",
+            "url": "https://github.com/acme/refused-docs",
+            "refused_ref": "bad..ref",
+        }
+        with (
+            mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/gitops"]),
+            mock.patch(
+                "gitops_workspace.get_context_repo_specs",
+                return_value=[{"repo": "acme/platform-docs", "ref": "curated"}],
+            ),
+            mock.patch("gitops_workspace.get_context_repo_entries", return_value=[refused_entry]),
+            mock.patch("vcs_client.snapshot", side_effect=fake_snapshot),
+        ):
+            res_pinned = runbook_lookup.lookup_runbooks(
+                query="checkout pdb",
+                tags=["pdb"],
+                repos=["acme/platform-docs"],
+            )
+            self.assertEqual(res_pinned["status"], runbook_lookup.STATUS_FOUND)
+            self.assertEqual(res_pinned["matches"][0]["role"], runbook_lookup.ROLE_CONTEXT)
+            self.assertEqual(res_pinned["searched_repos"][0]["role"], runbook_lookup.ROLE_CONTEXT)
+            self.assertEqual(res_pinned["searched_repos"][0]["ref"], "curated")
+
+            seen_calls.clear()
+            res_refused = runbook_lookup.lookup_runbooks(
+                query="checkout pdb",
+                tags=["pdb"],
+                repos=["acme/refused-docs"],
+            )
+            self.assertEqual(seen_calls, [])
+            self.assertEqual(res_refused["status"], runbook_lookup.STATUS_LOOKUP_FAILED)
+            self.assertEqual(res_refused["searched_repos"], [])
+            self.assertTrue(any("refused" in w for w in res_refused["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()
