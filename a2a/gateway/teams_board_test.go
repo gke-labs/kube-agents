@@ -444,3 +444,62 @@ func TestTeamsBoardButtonsSkipBlocksThatReadTheSame(t *testing.T) {
 		t.Fatalf("card body\n%s\nwant\n%s", got, want)
 	}
 }
+
+// The blocks ahead of the rows are counted as the card draws them: a "* "
+// bullet that reads like a row is a block of its own and takes no row's
+// buttons, and a fenced line that reads like one is no bullet block, so the
+// rows after it keep theirs.
+func TestTeamsBoardButtonsCountTheBlocksTheCardDraws(t *testing.T) {
+	for _, c := range []struct{ name, detail, want string }{
+		{"a star bullet", "* same task", "**Stuck.**\n• same task\n• same task\n[Retry]\n• other task\n[Drop]"},
+		{"a fenced line", "```\n- same task\n```", "**Stuck.**\n- same task\n• same task\n[Retry]\n• other task\n[Drop]"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a, relay := testTeamsBoardAdapter(t, &fakeTeamsBoardActor{})
+			m := &chatmsg.Message{
+				Schema:   chatmsg.Schema,
+				Headline: "Stuck.",
+				Detail:   c.detail,
+				Rows: []chatmsg.Row{
+					{Text: "same task", Tasks: []string{"t_1"}, Actions: []string{chatmsg.RowActionRetry}},
+					{Text: "other task", Tasks: []string{"t_2"}, Actions: []string{chatmsg.RowActionDrop}},
+				},
+			}
+			if _, _, err := a.PostNotifyMessage(testTeamsChannel, "", OutMessage{Text: "Stuck.", Chat: m}); err != nil {
+				t.Fatal(err)
+			}
+			body, _ := teamsCallBody(t, relay, 0)
+			if got := strings.Join(body, "\n"); got != c.want {
+				t.Fatalf("card body\n%s\nwant\n%s", got, c.want)
+			}
+		})
+	}
+}
+
+// A card since edited to plain text draws no row: a press from a screen
+// that still shows its buttons acts on nothing and posts nothing.
+func TestTeamsBoardPressOnACardEditedToTextActsOnNothing(t *testing.T) {
+	actor := &fakeTeamsBoardActor{outcome: lib.BoardOutcomeDone}
+	a, relay := testTeamsBoardAdapter(t, actor)
+	id, _, err := a.PostNotifyMessage(testTeamsChannel, "", OutMessage{Text: "Two tasks are stuck.", Chat: testTeamsBoardMessage()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.EditNotifyMessage(testTeamsChannel, "", id, OutMessage{Text: "all clear"}); err != nil {
+		t.Fatal(err)
+	}
+	_, reason := a.classify(decodeTeamsActivity(t, testTeamsPress("f:80", id, testTeamsBoardPress(chatmsg.RowActionRetry, 0, "t_1,t_2"))))
+	if reason != teamsBoardStale {
+		t.Fatalf("a press on a card edited to text: %q", reason)
+	}
+	a.boarding.Wait()
+	if n := len(actor.calls()); n != 0 {
+		t.Fatalf("%d board actions, want none", n)
+	}
+	relay.mu.Lock()
+	n := len(relay.apiCall)
+	relay.mu.Unlock()
+	if n != 2 {
+		t.Fatalf("%d calls, want the post and the edit", n)
+	}
+}

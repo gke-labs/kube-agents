@@ -124,11 +124,15 @@ func teamsBoardLabel(text string) string {
 // order: the row's block as the card builder writes it, how many blocks
 // that read the same come before it (in before, the card's text ahead of
 // the rows, or among the rows), and a button per action the adapter draws.
+// The blocks of before are counted from the card the builder draws for it,
+// the same blocks teamsPlaceBoardRows walks, so a "* " bullet counts and a
+// fenced line does not.
 func teamsBoardRowSets(rows []chatmsg.Row, before string) []map[string]any {
 	seen := map[string]int{}
-	for _, line := range strings.Split(before, "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), teamsBulletDash) {
-			seen[teamsBoardBlockText(line)]++
+	drawn, _ := teamsMarkdownToCard(before)["body"].([]map[string]any)
+	for _, block := range drawn {
+		if text, isText := block["text"].(string); isText && block["type"] == teamsCardTextBlock {
+			seen[text]++
 		}
 	}
 	var sets []map[string]any
@@ -277,8 +281,10 @@ func (a *TeamsAdapter) boardPress(act *teamsActivity, press teamsPress, conversa
 	}
 	// A card the adapter holds says whether the row still takes a press: a
 	// row already settled, or one that stands for other cards now, is a
-	// press from a screen that had not caught up, and acts on nothing.
-	if card, held := a.uxLocked().cards[message]; held && !card.closed && !teamsBoardRowOpen(card, *press.Row, strings.Join(tasks, teamsBoardTaskSeparator)) {
+	// press from a screen that had not caught up, and acts on nothing. So
+	// is a press on a card since edited to plain text (closed): it draws no
+	// row.
+	if card, held := a.uxLocked().cards[message]; held && !teamsBoardRowOpen(card, *press.Row, strings.Join(tasks, teamsBoardTaskSeparator)) {
 		a.mu.Unlock()
 		return teamsBoardStale
 	}
