@@ -794,5 +794,60 @@ class PlatformWorkloadTroubleshootingBatchingTest(unittest.TestCase):
         )
 
 
+class DrRegionMachineFamilyCapacitySkillTest(unittest.TestCase):
+    """Pins the DR regional machine-family availability & quota pre-check across
+    capacity-obtainability/SKILL.md and stockout_prevention_sop.md."""
+
+    def test_capacity_obtainability_documents_dr_regional_parity_workflow(self):
+        skill = (
+            REPO_ROOT / "agents/platform/skills/capacity-obtainability/SKILL.md"
+        ).read_text(encoding="utf-8")
+        for expected in (
+            "## Disaster recovery (DR) regional parity pre-check",
+            "--dr-region",
+            "--primary-region",
+            "--knowledge-dir",
+            "--fixture-file",
+            "dr_pairs",
+            "gcloud compute machine-types list",
+            "zone ~ ^<dr-region>- AND deprecated.state!=OBSOLETE",
+            "gcloud compute regions describe <dr-region>",
+            "resourceLabels",
+            "Quota is separate from live capacity.",
+            "Matching regions produce no finding",
+            "**`capacity`**",
+            "**`quota`**",
+            "**`capacity,quota`**",
+            "**CPU platform**",
+            "**Local SSD**",
+            "**GPU or accelerator**",
+            "**Node image**",
+            "**Minimum CPU platform**",
+            "staging",
+        ):
+            self.assertIn(expected, skill, f"capacity-obtainability/SKILL.md missing {expected!r}")
+
+    def test_stockout_sop_documents_dr_regional_parity_under_section_3_7(self):
+        sop = (
+            REPO_ROOT / "agents/platform/governance/stockout_prevention_sop.md"
+        ).read_text(encoding="utf-8")
+        section = sop.split("#### 3.7 ")[1].split("#### 3.8 ")[0]
+        for expected in (
+            "DR regional parity pre-check",
+            "--dr-region",
+            "--knowledge-dir",
+            "dr_pairs",
+            "gcloud compute machine-types list",
+            "deprecated.state!=OBSOLETE",
+            "manifest.dr_region_parity",
+            "findings.json",
+            "capacity,quota",
+            "CPU platform, local SSD, GPU or accelerator, node image, and minimum CPU platform",
+            "staging test",
+            "matching DR regions",
+        ):
+            self.assertIn(expected, section, f"stockout_prevention_sop.md §3.7 missing {expected!r}")
+
+
 if __name__ == "__main__":
     unittest.main()

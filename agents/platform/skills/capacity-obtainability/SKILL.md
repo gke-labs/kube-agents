@@ -1,18 +1,19 @@
 ---
 name: capacity-obtainability
 description: >-
-  Check GKE quota and live hardware obtainability before recommending
-  capacity, and plan future capacity windows for deadline-bound batch jobs.
-  Use when a cluster design, capacity plan, scale-up decision, GPU/TPU batch
-  schedule, or a free-standing availability question needs live evidence:
-  regional quota verification (gcloud compute regions describe),
-  reservations, capacity obtainability advice (gcloud beta compute advice
-  capacity / capacity-history) across zones and provisioning models, and
-  future window advice (gcloud beta compute advice calendar-mode) for "when
-  will this shape be obtainable". For handling an inbound cluster-autoscaler
-  stockout alert end to end — triage, GitOps remediation PR, or chat-only
-  diagnostic report when no GitOps repository is configured — use the
-  gke-stockout-investigator plugin skill instead.
+  Check GKE quota, DR regional machine-family parity, and live hardware
+  obtainability before recommending capacity or scaling up, and plan future
+  capacity windows for deadline-bound batch jobs. Use when a cluster design,
+  capacity plan, DR failover scale-up pre-check, GPU/TPU batch schedule, or a
+  free-standing availability question needs live evidence: machine-type
+  availability (gcloud compute machine-types list), regional quota verification
+  (gcloud compute regions describe), reservations, capacity obtainability
+  advice (gcloud beta compute advice capacity / capacity-history) across zones
+  and provisioning models, and future window advice (gcloud beta compute advice
+  calendar-mode) for "when will this shape be obtainable". For handling an
+  inbound cluster-autoscaler stockout alert end to end — triage, GitOps
+  remediation PR, or chat-only diagnostic report when no GitOps repository is
+  configured — use the gke-stockout-investigator plugin skill instead.
 metadata:
   category: Containers
 ---
@@ -521,3 +522,90 @@ each of them.
 
 - **Problem**: A workload using Hyperdisk (e.g. `hyperdisk-balanced`, `hyperdisk-throughput`, `hyperdisk-extreme`, or StorageClass with hyperdisk CSI provisioner) uses a CCC definition whose 1st choice is a 3rd/4th generation machine type (e.g. `c3-standard-4`, `c4-standard-4`), but has fallbacks to older generation machine types (e.g. `c2`, `n2`, `e2`). Once there is a stockout on the 1st choice, Cluster Autoscaler falls back to an incompatible machine type (`c2`, `n2`, `e2`) that does not support Hyperdisk, causing scale-up to fail.
 - **Fix**: Increase CCC fallback options to other machine families compatible with Hyperdisk (e.g. `c3`, `c4`, `n4`, `c3d`), and remove fallbacks which do not work with Hyperdisk (`c2`, `n2`, `e2`).
+
+## Disaster recovery (DR) regional parity pre-check
+
+Run this read-only pre-check before a failover scale-up or during a multi-region
+capacity review to verify that a secondary (DR) region can supply every primary
+production node pool's machine family, exact shape, and regional quota headroom
+at the primary's current node count.
+
+### 1. Resolve primary and DR pairings
+
+- **Explicit DR region in the prompt or CLI:** pass `--dr-region <dr-region>`
+  (and optionally `--primary-region <primary-region>`) to
+  `/opt/data/profiles/platform/skills/fleet-audit/scripts/fleet_stockout.py`.
+- **Cluster labels and structured metadata:** during live `gcloud` sweeps,
+  `fleet_stockout.py` reads GKE cluster `resourceLabels` using bare keys
+  (`dr-region`, `dr-role` with `primary` vs. `dr`/`secondary`/`standby` paired
+  by `dr-pair`, or `dr-cluster` / `primary-cluster`). Structured cluster inputs
+  passed to `resolve_dr_pairs` also accept `labels`, `annotations`, and
+  `kubeagents.x-k8s.io/`-prefixed pairing keys.
+- **`knowledge/` declared-intent metadata:** pass `--knowledge-dir <dir>`
+  explicitly to read YAML frontmatter `dr_pairs` (or `primary_dr_pairs`) entries
+  from `knowledge/*.md` notes.
+- **Offline fixture evaluation:** pass `--fixture-file <path>` to evaluate a
+  deterministic primary/DR JSON fixture carrying explicit `pairs[]`
+  (`primary_cluster`, `dr_cluster`, `dr_region`) with no live cloud calls (emits
+  the parity report directly at top level; a live sweep attaches it under
+  `manifest.dr_region_parity` as advisory pre-scale-up output, not as a ledger
+  finding in `findings.json`).
+
+### 2. Verify DR availability and regional quota (read-only)
+
+Run both read-only `gcloud` checks against the target DR region:
+
+```bash
+# Machine family and exact shape availability in the DR region
+gcloud compute machine-types list --project=<project> --filter="zone ~ ^<dr-region>- AND deprecated.state!=OBSOLETE" --format="json(name,zone,guestCpus,deprecated.state)"
+
+# Regional CPU, family-CPU, and GPU quota headroom in the DR region
+gcloud compute regions describe <dr-region> --project=<project> --format="json(quotas)"
+```
+
+- Compare each production primary node pool's machine family, exact shape,
+  accelerators, and current node count (net of matching standby nodes already
+  running in a paired DR cluster) against the DR region's offered shapes and
+  quota headroom (`limit - usage`) for aggregate `CPUS`, family `<FAMILY>_CPUS`
+  (for example `N2D_CPUS`, `N4_CPUS`), and GPU metrics (`NVIDIA_L4_GPUS`,
+  `NVIDIA_A100_GPUS`). Also check combined regional demand across all
+  production pools on the primary cluster.
+- `machine-types list` checks machine family and exact shape availability
+  (including fixed-GPU machine families such as `g2`, `a2`, and `a3`). Attached
+  accelerators on general-purpose shapes (such as `n1-*`) are checked through
+  regional GPU quota headroom in `regions describe`; if the GPU quota metric is
+  absent from the DR region's quotas, record an unevaluated limitation rather
+  than clearing the pool.
+- **Matching regions produce no finding:** if the primary and DR region are the
+  same, or if the DR region offers the shape and its quota headroom covers the
+  demand, report no gap for that pool.
+- **Degrade cleanly on read failures:** if either `gcloud` command fails for a
+  DR region, record an unevaluated limitation rather than a false positive.
+
+### 3. Classify the cause and require compatibility checks before switching families
+
+- State the exact cause for each flagged pool and keep quota separate from live
+  capacity (`Quota is separate from live capacity.`):
+  - **`capacity`** — the primary machine family or exact machine type
+    (including fixed-GPU shapes such as `g2`/`a2`/`a3`) is not offered in the DR
+    region.
+  - **`quota`** — the shape is offered, but regional `CPUS`, family `*_CPUS`,
+    or GPU quota headroom is below the primary's current node demand.
+  - **`capacity,quota`** — both availability and quota fail.
+- Whenever suggesting an alternative or newer-generation machine family (or a
+  `ComputeClass` fallback chain), list all five workload compatibility checks
+  first and propose a staging test before any production change:
+  1. **CPU platform** — architecture, instruction sets (AVX/AVX-512), and
+     memory-to-vCPU ratio.
+  2. **Local SSD** — local SSD support, NVMe/SCSI interface, and partition
+     sizing.
+  3. **GPU or accelerator** — model, count, driver/CUDA version, and
+     interconnect compatibility.
+  4. **Node image** — COS/Ubuntu node image and kernel/driver support for the
+     replacement generation.
+  5. **Minimum CPU platform** — `minCpuPlatform` constraints on node pools or
+     workloads.
+- **Staging test before production:** propose a staging workload compatibility
+  and failover scale-up test on the alternative family before modifying any
+  production node pool or `ComputeClass`. Never mutate clusters, node pools, or
+  quotas.

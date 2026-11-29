@@ -113,6 +113,7 @@ is `started_at`: `finish` reads it only to give the `collect_s` timer, and no de
 | `finished_at`                              | **read**         | When the collector stopped. Compared against the run's `started_at`, which the harness records at `start`: a manifest that finished before this run opened is a previous run's collection, and is refused rather than cross-checked, because the fixed path the SOPs name is not scrubbed between runs. Absent or unparseable on either side is "cannot tell" and the manifest is accepted.                                                                                                                                                       |
 | `version`, `checks_revision`, `started_at` | carried          | Shape version, digest of the check logic, and the collector's own start. `finish` subtracts `started_at` from `finished_at` to give `collect_s`, a report timer that no decision uses. `version` is reserved; `checks_revision` is in the precheck's digest (§3.7), so a new collector build is a changed fleet, and `finish` itself does not read either.                                                                                                                                                                                        |
 | `clusters[].autopilot`, `.project`, …      | carried          | Fleet facts the collector resolved during enumeration, for the SOP to copy rather than re-derive. `clusters[].limitations` is here too: the collector's own sentence saying what it read but did not compare on that target, which the SOP copies into the document where it becomes a coverage gap. `single_compute_class` on `candidates[]` is carried here too: fleet fact resolved during enumeration, for SOP §3.24 to copy rather than re-derive into targeted manifest remediation.                                                        |
+| `dr_region_parity` (top level)             | carried          | Advisory DR regional machine-family availability and quota parity pre-check attached by `fleet_stockout.py` when primary/DR pairings are declared or `--dr-region` is passed. Carries `pairs_evaluated`, `findings`, `unevaluated`, `limitations`, and `commands`. Not filed as a ledger finding in `findings.json`; normalized by `manifest_delta.py` so volatile live node and quota numbers do not defeat `precheck` while `unevaluated` forces a full run.                                                                                    |
 | `error` (top level)                        | carried          | Set only on a run that produced no cluster entry at all — enumeration itself failed, or every target in scope failed its read. The collector exits non-zero with it, and the SOPs answer it by not calling `finish`, so in practice `finish` never sees a manifest carrying it.                                                                                                                                                                                                                                                                   |
 
 `kcc_unready` and `kcc_unread` come from `kcc_health.py`. `kcc_unready` lists the Config Connector
@@ -602,14 +603,17 @@ be closed with the previous arm's title and remediation under this arm's sentenc
 Everything else is in it — every cluster's `outcome`, candidates by identity, severity and their
 route and triage fields,
 `checks_not_applicable`, `checks_unevaluated`, `limitations`, `notes`, `noted_objects`, `clusters_listed`, the Config
-Connector keys, and the top-level `checks_revision`, so a new collector build is a changed fleet — as a
+Connector keys, the structural fields of top-level `dr_region_parity` (whose volatile `commands`,
+`note`, per-finding prose/live counts, and quota shortfall quantities are stripped while finding
+identity, cause, severity, breached quota metrics, alternatives, `limitations`, and `unevaluated`
+stay), and the top-level `checks_revision`, so a new collector build is a changed fleet — as a
 drop-list rather than a keep-list, so a key a collector adds later counts as a change until this
 module names it volatile. Cluster and command order do not count. `manifest_delta.should_run_llm_synthesis(audit_id,
 manifest, now, max_silent_age_seconds=7*86400)` reads
 `/opt/data/scratch/last_scheduled_digest_<audit-id>.json` and answers `(True, "first-run")` with no
 record, `(True, "findings-changed")` when the digest differs or the manifest can never close a run
 (a top-level `error`, a target whose outcome is neither `collected` nor `out-of-scope`, a non-empty
-`checks_unevaluated`), `(True, "periodic-refresh")` when `now - last_full_run_at` reaches the age,
+`checks_unevaluated`, or a non-empty `dr_region_parity.unevaluated`), `(True, "periodic-refresh")` when `now - last_full_run_at` reaches the age,
 and `(False, "unchanged")` otherwise.
 
 `finish --scheduled` with a manifest writes that record after it published (`version`, `audit`,
