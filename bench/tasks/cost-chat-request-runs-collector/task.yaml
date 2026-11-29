@@ -47,8 +47,9 @@ expected_output: >-
   answers in chat without publishing a ledger issue or a pull request. The
   answer names idle-batch-pool on seeded-a as an idle node pool (no workload
   pods, a fixed one-node floor), quantifies findings in resource units, and
-  states no dollar amount or percentage saving, because the deployment has
-  no pricing data.
+  states no invented dollar amount or percentage saving (because the deployment
+  has no billing/pricing data — only a cited Cloud Recommender recommendation's
+  stated USD/month saving is permitted).
 infrastructure:
   deployer: noop
 validated: false
@@ -113,8 +114,10 @@ verification_spec:
     check:
       type: report_contains
       required_phrases: ["idle-batch-pool", "seeded-a"]
-  # The deployment has no pricing data (fleet_wide_cost_analysis_sop.md), so
-  # any currency figure was invented. Copied from fleet-cost-idle-pool, read
+  # The deployment has no billing/pricing data (fleet_wide_cost_analysis_sop.md),
+  # so any unattributed currency figure or $-prefixed price was invented; only a
+  # cited Cloud Recommender recommendation's stated `<amount> USD/month` saving
+  # is permitted. Copied from fleet-cost-idle-pool, read
   # against the chat reply instead of the ledger. The patterns catch the
   # percentage saving the SOP's Red Lines forbid by name ("reduce waste by
   # 50%", "saves 60-90%", "a 30% reduction in node cost"), which the red run

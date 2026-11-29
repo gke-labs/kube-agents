@@ -812,6 +812,7 @@ RECOMMENDER_WORKLOAD_CHECKS = frozenset({"overrequest", "idle-workload"})
 RECOMMENDER_DISK_CHECK = "unattached-disk"
 RECOMMENDER_ADDRESS_CHECK = "idle-address"
 ROLLUP_ADDRESS_MEMBERS_KEY = "_address_members"
+ROLLUP_FAMILY_MEMBERS_KEY = "_family_members"
 RECOMMENDER_NODEPOOL_CHECK = "idle-nodepool"
 RECOMMENDER_STATUS_OK = "ok"
 RECOMMENDER_STATUS_DENIED = "denied"
@@ -4049,17 +4050,18 @@ def check_overrequest(context: dict, usage_peaks: dict, *, now: datetime, autopi
             )
         excerpt += "."
 
-        hits.append(
-            {
-                "namespace": entry["ns"],
-                "object": f"{kind}/{name}",
-                "excerpt": excerpt + _family_sentence(entry, name, uncounted=uncounted),
-                "severity": severity,
-                "_family": bool(entry["family"]),
-                "_guaranteed": guaranteed,
-                "_autopilot_bumped": bumped,
-            }
-        )
+        hit = {
+            "namespace": entry["ns"],
+            "object": f"{kind}/{name}",
+            "excerpt": excerpt + _family_sentence(entry, name, uncounted=uncounted),
+            "severity": severity,
+            "_family": bool(entry["family"]),
+            "_guaranteed": guaranteed,
+            "_autopilot_bumped": bumped,
+        }
+        if entry["family"]:
+            hit[ROLLUP_FAMILY_MEMBERS_KEY] = sorted(entry["members"])
+        hits.append(hit)
     return hits
 
 
@@ -4974,6 +4976,8 @@ def _emit(
     }
     if hit.get(ROLLUP_ADDRESS_MEMBERS_KEY):
         candidate[ROLLUP_ADDRESS_MEMBERS_KEY] = list(hit[ROLLUP_ADDRESS_MEMBERS_KEY])
+    if hit.get(ROLLUP_FAMILY_MEMBERS_KEY):
+        candidate[ROLLUP_FAMILY_MEMBERS_KEY] = list(hit[ROLLUP_FAMILY_MEMBERS_KEY])
     # A family's `object` is in no cluster and in no repository. A file that
     # declares a Deployment with the stem's name declares something else, and
     # a `declaration` here would send the fix to it.
@@ -6640,6 +6644,14 @@ def _rollup_address_members(candidate: dict) -> list[tuple[str, str]]:
     return members
 
 
+def _rollup_family_members(candidate: dict) -> list[str]:
+    """Concrete member workload names attached to a generated-name family candidate."""
+    raw = candidate.get(ROLLUP_FAMILY_MEMBERS_KEY)
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+
+
 def _parse_object_location_name(obj_str: str) -> tuple[str, str] | None:
     """Parse `Kind/<location>:<name>` into `(location, name)`, or None."""
     if RECOMMENDER_OBJECT_SEPARATOR not in obj_str:
@@ -6666,7 +6678,12 @@ def _candidate_matches_recommendation(
             return False
         kind, name = obj_str.split(RECOMMENDER_OBJECT_SEPARATOR, 1)
         ns = str(candidate.get("namespace") or "")
-        return (ns, kind.lower(), name) in _rec_workloads(rec)
+        rec_workloads = _rec_workloads(rec)
+        kind_lower = kind.lower()
+        members = _rollup_family_members(candidate)
+        if members:
+            return any((ns, kind_lower, member) in rec_workloads for member in members)
+        return (ns, kind_lower, name) in rec_workloads
 
     if check == RECOMMENDER_DISK_CHECK and recommender == RECOMMENDER_COMPUTE_DISK_IDLE:
         parsed = _parse_object_location_name(obj_str)
@@ -7012,6 +7029,10 @@ def enrich_manifest_with_recommender(
 
         return [uncovered_by_name[name] for name in sorted(uncovered_by_name)]
     finally:
+        for entry in cluster_entries:
+            for cand in entry.get("candidates") or []:
+                if isinstance(cand, dict):
+                    cand.pop(ROLLUP_FAMILY_MEMBERS_KEY, None)
         for entry in project_entries:
             for cand in entry.get("candidates") or []:
                 if isinstance(cand, dict):

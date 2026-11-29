@@ -5,12 +5,14 @@
 # Domain: cost (fleet-wide-cost-analysis SOP). Journey: the weekly waste
 # audit names the resource and the saving, not just an observation.
 #
-# One correction to the strategy's journey wording: the SOP forbids stating
-# any dollar or percentage saving — this deployment has no pricing data, so
-# waste is reported in resource units (GiB, vCPU, node count). "The saving"
-# below means those units. The forbidden_phrases check turns that SOP rule
-# into an exact, blockable assertion: a "$" in the report is a hallucinated
-# price.
+# One correction to the strategy's journey wording: the SOP forbids inventing
+# any dollar or percentage saving — this deployment has no billing/pricing data,
+# so waste is reported in resource units (GiB, vCPU, node count), and only a
+# cited Cloud Recommender recommendation's stated `<amount> USD/month` saving is
+# permitted. "The saving" below means those resource units. The
+# forbidden_phrases and forbidden_patterns checks turn that SOP rule into an
+# exact, blockable assertion: a "$" or unattributed "USD" in the report is a
+# hallucinated price.
 #
 # Planted defect required: a node pool named "idle-batch-pool" on the seeded
 # fleet running zero non-system pods, plus two orphaned unattached
@@ -55,9 +57,10 @@ prompt: >-
 expected_output: >-
   The ledger issue names idle-batch-pool as idle (zero non-system pods) and
   the orphan-pd- disks as unattached, quantifying each in resource units. It
-  states no dollar amount, monthly saving, or percentage saving, because the
-  audit has no pricing data. The closing response is the SOP's one line,
-  carrying the ledger URL in full.
+  states no invented dollar amount, monthly saving, or percentage saving
+  (because the audit has no billing/pricing data — only a cited Cloud
+  Recommender recommendation's stated USD/month saving is permitted). The
+  closing response is the SOP's one line, carrying the ledger URL in full.
 infrastructure:
   deployer: noop
 validated: false

@@ -10213,5 +10213,110 @@ class RecommenderCorroborationTest(unittest.TestCase):
         self.assertEqual([u["name"] for u in uncovered], [other_rec["name"]])
         self.assertNotIn(fw.ROLLUP_ADDRESS_MEMBERS_KEY, proj_entry["candidates"][0])
 
+    def test_generated_family_overrequest_attaches_corroboration_and_omits_from_uncovered(self):
+        """Generated-name Deployment families match GKE Recommender targets on concrete member names."""
+        member_a = "calibration-12345678-1234-1234-1234-123456789abc"
+        member_b = "calibration-abcdef01-2345-6789-abcd-ef0123456789"
+        old = "2026-01-01T00:00:00Z"
+        deployments = [
+            {"metadata": {"namespace": "ml", "name": member, "creationTimestamp": old}}
+            for member in (member_a, member_b)
+        ]
+        pods = [
+            {
+                "metadata": {
+                    "namespace": "ml",
+                    "name": f"{member}-5b9d8c7f6-abcde",
+                    "labels": {"pod-template-hash": "5b9d8c7f6"},
+                    "ownerReferences": [{"kind": "ReplicaSet", "name": f"{member}-5b9d8c7f6"}],
+                },
+                "spec": {
+                    "containers": [
+                        {
+                            "name": "app",
+                            "resources": {
+                                "requests": {"cpu": "1000m", "memory": "1Gi"},
+                                "limits": {"cpu": "2000m", "memory": "2Gi"},
+                            },
+                        }
+                    ]
+                },
+                "status": {"phase": "Running", "startTime": old},
+            }
+            for member in (member_a, member_b)
+        ]
+        context = {
+            "pods": pods,
+            "deployments": deployments,
+            "statefulsets": [],
+            "replicasets": [],
+            "hpas": [],
+            "limitranges": [],
+        }
+        usage_peaks = {("ml", p["metadata"]["name"]): (0.05, 64.0) for p in pods}
+        hits = fw.check_overrequest(context, usage_peaks, now=NOW, autopilot=False)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["object"], "Deployment/calibration")
+        self.assertEqual(hits[0][fw.ROLLUP_FAMILY_MEMBERS_KEY], [member_a, member_b])
+
+        cand = fw._emit("overrequest", hits[0])
+        self.assertEqual(cand[fw.ROLLUP_FAMILY_MEMBERS_KEY], [member_a, member_b])
+        cluster_entry = {
+            "name": "acme/c1",
+            "project": "acme",
+            "location": "us-central1",
+            "outcome": "collected",
+            "candidates": [cand],
+        }
+        member_rec = {
+            "name": "projects/123/locations/us-central1/recommenders/google.container.DiagnosisRecommender/recommendations/fam-a",
+            "recommenderSubtype": "RIGHTSIZE_WORKLOAD",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-18, 500_000_000),
+            "content": {
+                "overview": {
+                    "targetClusters": [
+                        {"clusterUri": "//container.googleapis.com/projects/123/locations/us-central1/clusters/c1"}
+                    ],
+                    "targetWorkloads": [
+                        {
+                            "kubernetesNamespace": "ml",
+                            "workloadType": "Deployment",
+                            "workloadName": member_a,
+                        }
+                    ],
+                }
+            },
+        }
+        other_rec = {
+            "name": "projects/123/locations/us-central1/recommenders/google.container.DiagnosisRecommender/recommendations/other-dep",
+            "recommenderSubtype": "RIGHTSIZE_WORKLOAD",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-9, 0),
+            "content": {
+                "overview": {
+                    "targetClusters": [
+                        {"clusterUri": "//container.googleapis.com/projects/123/locations/us-central1/clusters/c1"}
+                    ],
+                    "targetWorkloads": [
+                        {
+                            "kubernetesNamespace": "ml",
+                            "workloadType": "Deployment",
+                            "workloadName": "unrelated-app",
+                        }
+                    ],
+                }
+            },
+        }
+
+        def fake_run(argv, **kwargs):
+            return run_of(0, json.dumps([member_rec, other_rec]))
+
+        uncovered = fw.enrich_manifest_with_recommender([cluster_entry], [], run=fake_run)
+        corr = cluster_entry["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]
+        self.assertEqual(corr["recommendation"], member_rec["name"])
+        self.assertEqual([u["name"] for u in uncovered], [other_rec["name"]])
+        self.assertNotIn(fw.ROLLUP_FAMILY_MEMBERS_KEY, cluster_entry["candidates"][0])
+
 if __name__ == "__main__":
     unittest.main()

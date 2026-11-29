@@ -313,3 +313,12 @@ def test_ledger_no_invented_prices_usd_pattern_matches_chat_pattern():
         "  stated monthly saving: 59.43 USD/month"
     )
     assert re.search(ledger_patterns[0], wrapped_cited) is None
+
+
+@pytest.mark.parametrize("task_path", [TASK, LEDGER_TASK], ids=["chat", "ledger"])
+def test_expected_output_allows_cited_recommender_monthly_saving(task_path):
+    doc = yaml.safe_load(task_path.read_text())
+    expected = doc["expected_output"]
+    assert "invented" in expected.lower()
+    assert "recommender" in expected.lower()
+    assert "usd/month" in expected.lower()
