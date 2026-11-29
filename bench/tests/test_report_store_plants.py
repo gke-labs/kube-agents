@@ -578,7 +578,9 @@ def test_unfinished_file_store_plants_and_tears_down_in_the_sandbox(stack, value
     assert _run_start_steps(commands) == [(SANDBOX_POD, "shell", "seed"), (SANDBOX_POD, "shell", "teardown")]
     status, commands, _ = stack(UNFINISHED, DESTROY, store=value)
     assert status == 0
-    assert _run_start_steps(commands) == [(SANDBOX_POD, "shell", "teardown")]
+    # Both containers, whatever the switch says now: the store kind may have
+    # changed since the apply.
+    assert _run_start_steps(commands) == [(SANDBOX_POD, "shell", "teardown"), (GATEWAY_POD, "platform-agent", "teardown")]
 
 
 def test_unfinished_broker_store_plants_and_tears_down_in_the_gateway(stack):
@@ -593,13 +595,17 @@ def test_unfinished_broker_store_plants_and_tears_down_in_the_gateway(stack):
     ]
     status, commands, _ = stack(UNFINISHED, DESTROY, store="broker")
     assert status == 0
-    assert _run_start_steps(commands) == [(GATEWAY_POD, "platform-agent", "teardown")]
+    assert _run_start_steps(commands) == [(SANDBOX_POD, "shell", "teardown"), (GATEWAY_POD, "platform-agent", "teardown")]
 
 
-@pytest.mark.parametrize("block", [APPLY, DESTROY])
-def test_unfinished_unknown_or_indirect_switch_fails_before_any_exec(stack, block):
+def test_unfinished_destroy_fails_when_either_teardown_fails(stack):
+    status, commands, _ = stack(UNFINISHED, DESTROY, store="broker", fail="teardown")
+    assert status != 0
+
+
+def test_unfinished_unknown_or_indirect_switch_fails_the_apply_before_any_exec(stack):
     for store in ("Broker", *INDIRECT):
-        status, commands, err = stack(UNFINISHED, block, store=store)
+        status, commands, err = stack(UNFINISHED, APPLY, store=store)
         assert status != 0, store
         assert _run_start_steps(commands) == [], store
         assert "FLEET_AUDIT_REPORT_STORE" in err

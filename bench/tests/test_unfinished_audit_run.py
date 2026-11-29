@@ -440,3 +440,50 @@ def test_the_repository_comes_from_the_registration_not_a_forge_probe(monkeypatc
 def test_the_store_root_is_the_listeners():
     store_module = REPO / "agents" / "platform" / "scripts" / "audit_report_store.py"
     assert f'DEFAULT_REPORTS_DIR = "{plant.STORE_ROOT}"' in store_module.read_text(encoding="utf-8")
+
+
+def test_teardown_will_not_unlink_through_a_linked_runs_directory(store, tmp_path):
+    # Teardown runs as root in the sandbox, in a store the sandbox user owns: a
+    # runs/ swapped for a link must not steer an unlink outside the store.
+    real_stream()
+    plant.seed(audit_report, AUDIT, GITOPS, NOW)
+    victim_dir = tmp_path / "victim"
+    victim_dir.mkdir()
+    victim = victim_dir / "x.json"
+    victim.write_text("keep")
+    runs = stream_dir() / "runs"
+    for entry in runs.iterdir():
+        entry.unlink()
+    runs.rmdir()
+    runs.symlink_to(victim_dir)
+    note_path = stream_dir() / plant.PLANT_NOTE
+    note = json.loads(note_path.read_text())
+    note["ring"] = str(runs / "x.json")
+    note_path.write_text(json.dumps(note))
+    removed, skipped = plant.teardown(audit_report, AUDIT)
+    assert victim.read_text() == "keep"
+    assert skipped and note_path.exists()
+
+
+def test_an_unreadable_note_is_kept_and_fails_the_teardown(store):
+    real_stream()
+    plant.seed(audit_report, AUDIT, GITOPS, NOW)
+    note_path = stream_dir() / plant.PLANT_NOTE
+    note_path.write_text("{not json")
+    with pytest.raises(SystemExit) as stop:
+        plant.main(["run_start.py", plant.TEARDOWN_MODE, AUDIT])
+    assert stop.value.code == 1
+    assert note_path.exists()
+
+
+def test_a_note_that_cannot_be_written_leaves_no_directories(store, monkeypatch):
+    def boom(*args, **kwargs):
+        raise OSError("read-only store")
+
+    monkeypatch.setattr(plant, "write_note", boom)
+    before = files_under(store)
+    with pytest.raises(OSError):
+        plant.seed(audit_report, AUDIT, GITOPS, NOW)
+    # Directories too: a store directory no note names would change what
+    # `start` answers about a stream's first run.
+    assert files_under(store) == before

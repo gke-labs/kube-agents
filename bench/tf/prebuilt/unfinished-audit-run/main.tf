@@ -35,7 +35,8 @@
 # plant is what those two would have left. The destroy removes what the seed
 # wrote, by exact path, from the note the seed keeps beside the store, which
 # it finds without resolving the repository again (#7499), and puts back any
-# `latest` the seed moved aside.
+# `latest` the seed moved aside. It runs in both containers, so a store kind
+# that changed since the apply doesn't leave the plant behind.
 
 terraform {
   required_version = ">= 1.5.0"
@@ -183,26 +184,12 @@ resource "null_resource" "unfinished_run" {
       gcloud container clusters get-credentials "${self.triggers.host_cluster}" \
         --location "${self.triggers.host_location}" --project "$project" --quiet
 
-      # As in the apply: the switch on the sandbox's shell container picks the
-      # container whose file store holds the plant.
-      report_store() {
-        local out value
-        out="$(kubectl get pod -n "${self.triggers.namespace}" "$1" \
-          -o jsonpath='{.spec.containers[?(@.name=="${self.triggers.sandbox_container}")].env[?(@.name=="FLEET_AUDIT_REPORT_STORE")].value}{"\n"}{.spec.containers[?(@.name=="${self.triggers.sandbox_container}")].env[?(@.name=="FLEET_AUDIT_REPORT_STORE")].valueFrom}{.spec.containers[?(@.name=="${self.triggers.sandbox_container}")].envFrom}')" || return 1
-        value="$(printf '%s\n' "$out" | sed -n 1p)"
-        if [ -n "$(printf '%s\n' "$out" | sed -n '2,$p')" ]; then
-          echo "ERROR: FLEET_AUDIT_REPORT_STORE on the ${self.triggers.sandbox_container} container of $1 is set indirectly (valueFrom or envFrom); the plant stays in the report store." >&2
-          return 1
-        fi
-        case "$value" in
-          "" | file) echo file ;;
-          broker) echo broker ;;
-          *)
-            echo "ERROR: FLEET_AUDIT_REPORT_STORE='$value' on the ${self.triggers.sandbox_container} container of $1 is neither 'file' nor 'broker'; the plant stays in the report store." >&2
-            return 1
-            ;;
-        esac
-      }
+      # Teardown runs in both containers that can hold the plant, the
+      # sandbox's shell container (file store) and the gateway's platform-agent
+      # container (broker store), whatever the switch says now: the store kind
+      # may have changed since the apply (#6110), and teardown finds its notes
+      # by path, so where there is none it removes nothing. Either one failing
+      # fails the destroy.
       pod_with() {
         local found="" running names
         for running in $(kubectl get pods -n "${self.triggers.namespace}" -l "${self.triggers.pod_selector}" \
@@ -222,19 +209,13 @@ resource "null_resource" "unfinished_run" {
         fi
         echo "$found"
       }
-      sandbox="$(pod_with "${self.triggers.sandbox_container}")"
-      pod="$sandbox"
-      container="${self.triggers.sandbox_container}"
-      store_kind="$(report_store "$sandbox")"
-      if [ "$store_kind" = broker ]; then
-        pod="$(pod_with "${self.triggers.gateway_container}")"
-        container="${self.triggers.gateway_container}"
-      fi
-
-      printf '%s' '${self.triggers.script_b64}' | base64 -d | \
-        kubectl exec -i -n "${self.triggers.namespace}" "$pod" -c "$container" \
-          --pod-running-timeout=${self.triggers.pod_wait}s -- \
-          ${self.triggers.python} - teardown "${self.triggers.audit_id}"
+      for container in "${self.triggers.sandbox_container}" "${self.triggers.gateway_container}"; do
+        pod="$(pod_with "$container")"
+        printf '%s' '${self.triggers.script_b64}' | base64 -d | \
+          kubectl exec -i -n "${self.triggers.namespace}" "$pod" -c "$container" \
+            --pod-running-timeout=${self.triggers.pod_wait}s -- \
+            ${self.triggers.python} - teardown "${self.triggers.audit_id}"
+      done
     EOT
   }
 }

@@ -129,6 +129,15 @@ def same_path(a, b):
     return os.path.realpath(a) == os.path.realpath(b)
 
 
+def plain_dir(path):
+    """Whether `path` is a directory under STORE_ROOT that is not itself a link.
+
+    Teardown runs as root in the sandbox, in a store the sandbox user owns, so a
+    directory it unlinks in must not be a link that points elsewhere.
+    """
+    return os.path.isdir(path) and not os.path.islink(path) and under_root(path)
+
+
 def sha256_of(path):
     import hashlib  # noqa: PLC0415
 
@@ -244,7 +253,7 @@ def seed(audit_report, audit_id, repo, now):
     while not parent.exists():
         created.append(str(parent))
         parent = parent.parent
-    # audit_report's own directory maker, not mkdir: the seed runs as root in
+    # audit_report's own directory maker, not mkdir: the seed may run as root in
     # the sandbox, and this hands the store to the sandbox user that owns the
     # volume, as a root run of audit_report itself would.
     audit_report._make_store_dirs(store)
@@ -258,7 +267,16 @@ def seed(audit_report, audit_id, repo, now):
         "backup": None,
         "created": created,
     }
-    write_note(audit_report, note_path, note)
+    try:
+        write_note(audit_report, note_path, note)
+    except BaseException:
+        # No note names these yet, so take back what the seed just made.
+        for directory in sorted(created, key=len, reverse=True):
+            try:
+                os.rmdir(directory)
+            except OSError:
+                pass
+        raise
     if latest.is_file():
         # Named in the note before the move: teardown checks the backup exists.
         note["backup"] = str(backup)
@@ -310,38 +328,53 @@ def notes_for(audit_id):
 
 
 def teardown_one(audit_report, note_path):
-    """Undo one plant from its note. Returns the paths removed."""
+    """Undo one plant from its note. Returns (the paths removed, whether anything was skipped).
+
+    A note that can't be read, or that names a path outside its own store
+    directory, is kept and counts as skipped, so the destroy fails rather than
+    leave the plant behind unreported.
+    """
     store = note_path.parent
     try:
         note = json.loads(note_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        note = {}
+        if not isinstance(note, dict):
+            raise ValueError("not an object")
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: the plant note {note_path} can't be read ({exc}); it stays, and so may the plant.", file=sys.stderr)
+        return [], True
+    if not plain_dir(store):
+        print(f"ERROR: {store} is not a plain directory under {STORE_ROOT}; nothing removed.", file=sys.stderr)
+        return [], True
     latest = store / audit_report.REPORT_LATEST_NAME
     backup = store / LATEST_BACKUP
-    own_record = store / RUN_STARTS_DIR / f"{RUN_ID}.json"
+    runs = store / audit_report.REPORT_RUNS_DIR
+    starts = store / RUN_STARTS_DIR
+    own_record = starts / f"{RUN_ID}.json"
     removed = []
     skipped = False
-    # The record: only this store's own record path; without a note, that path
-    # alone, which no `start` writes.
     record = note.get("record") or str(own_record)
-    if same_path(record, own_record):
-        if os.path.lexists(own_record):
+    if not same_path(Path(record).parent, starts) or Path(record).name != own_record.name:
+        skipped = True
+    elif os.path.lexists(own_record):
+        if plain_dir(starts):
             os.unlink(own_record)
             removed.append(str(own_record))
-    else:
-        skipped = True
-    ring = note.get("ring")
-    if ring:
-        runs = store / audit_report.REPORT_RUNS_DIR
-        if same_path(Path(ring).parent, runs) and Path(ring).name.endswith(".json"):
-            if os.path.lexists(runs / Path(ring).name):
-                os.unlink(runs / Path(ring).name)
-                removed.append(ring)
         else:
             skipped = True
+    ring = note.get("ring")
+    if ring:
+        name = Path(ring).name
+        if not same_path(Path(ring).parent, runs) or not name.endswith(".json") or "/" in name:
+            skipped = True
+        elif os.path.lexists(runs / name):
+            if plain_dir(runs):
+                os.unlink(runs / name)
+                removed.append(str(runs / name))
+            else:
+                skipped = True
     planted = note.get("latest_sha256")
     still_planted = latest.is_file() and planted is not None and sha256_of(latest) == planted
-    if planted is None and latest.is_file() and note:
+    if planted is None and latest.is_file():
         # The seed stopped before it recorded the planted bytes: the plant is
         # `latest` only when it names the invented cluster.
         still_planted = CLEAN_CLUSTER in latest.read_text(encoding="utf-8", errors="replace")
@@ -365,27 +398,32 @@ def teardown_one(audit_report, note_path):
         os.unlink(latest)
         removed.append(str(latest))
     if skipped:
-        return removed
-    if os.path.lexists(note_path):
-        note_path.unlink()
-        removed.append(str(note_path))
+        print(f"ERROR: the plant note {note_path} names a path outside its store; it stays.", file=sys.stderr)
+        return removed, True
+    note_path.unlink()
+    removed.append(str(note_path))
     for directory in sorted(note.get("created") or [], key=len, reverse=True):
-        if not under_root(directory) or same_path(directory, STORE_ROOT):
+        if not under_root(directory) or same_path(directory, STORE_ROOT) or os.path.islink(directory):
             continue
         try:
             os.rmdir(directory)
             removed.append(directory)
         except OSError:
             pass
-    return removed
+    return removed, False
 
 
 def teardown(audit_report, audit_id):
-    """Remove exactly what the seed wrote, from each note it left. Returns the paths removed."""
-    removed = []
+    """Remove exactly what the seed wrote, from each note it left.
+
+    Returns (the paths removed, whether any note was skipped).
+    """
+    removed, skipped = [], False
     for note_path in notes_for(audit_id):
-        removed += teardown_one(audit_report, note_path)
-    return removed
+        gone, kept = teardown_one(audit_report, note_path)
+        removed += gone
+        skipped = skipped or kept
+    return removed, skipped
 
 
 def main(argv):
@@ -400,8 +438,10 @@ def main(argv):
         note = seed(audit_report, audit_id, repo, datetime.now(timezone.utc))
         print(f"Planted a clean {audit_id} report and an unfinished run after it ({note}).")
     else:
-        removed = teardown(audit_report, audit_id)
+        removed, skipped = teardown(audit_report, audit_id)
         print(f"Removed the {audit_id} unfinished-run plant: {removed}")
+        if skipped:
+            sys.exit(1)
 
 
 if __name__ == "__main__":

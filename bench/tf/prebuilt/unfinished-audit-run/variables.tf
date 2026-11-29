@@ -38,9 +38,10 @@ variable "agent_namespace" {
   default     = "kubeagents-system"
 }
 
-# The audit worker runs audit_report.py in the shell sandbox, so the report and
-# the run-start record are written there. The apply refuses unless exactly one pod
-# matches.
+# The shell sandbox's container: its FLEET_AUDIT_REPORT_STORE picks where the
+# plant is written (here with the file store, the gateway's platform-agent
+# container with the broker store). The apply refuses unless exactly one running
+# agent pod has it.
 variable "sandbox_container" {
   type        = string
   description = "Container inside the shell sandbox pods"
