@@ -1119,6 +1119,46 @@ class RunbookLookupTests(unittest.TestCase):
         finally:
             os.chdir(orig_cwd)
 
+    def test_explicit_remote_repo_fails_closed_when_registry_read_fails(self) -> None:
+        failure_cases = (
+            ("get_managed_repos", "managed_repos"),
+            ("get_context_repo_specs", "context_repos"),
+            ("get_context_repo_entries", "context_repos entries"),
+        )
+        for failing_fn, expected_label in failure_cases:
+            with self.subTest(failing_fn=failing_fn):
+                patches = {
+                    "get_managed_repos": mock.patch("gitops_workspace.get_managed_repos", return_value=[]),
+                    "get_context_repo_specs": mock.patch("gitops_workspace.get_context_repo_specs", return_value=[]),
+                    "get_context_repo_entries": mock.patch(
+                        "gitops_workspace.get_context_repo_entries", return_value=[]
+                    ),
+                }
+                patches[failing_fn] = mock.patch(
+                    f"gitops_workspace.{failing_fn}",
+                    side_effect=RuntimeError("gitops state mount unreadable"),
+                )
+                with (
+                    patches["get_managed_repos"],
+                    patches["get_context_repo_specs"],
+                    patches["get_context_repo_entries"],
+                    mock.patch("vcs_client.snapshot") as snapshot_mock,
+                ):
+                    result = runbook_lookup.lookup_runbooks(
+                        query="checkout pdb",
+                        tags=["pdb"],
+                        repos=["acme/platform-docs"],
+                    )
+                snapshot_mock.assert_not_called()
+                self.assertEqual(result["status"], runbook_lookup.STATUS_LOOKUP_FAILED)
+                self.assertEqual(result["searched_repos"], [])
+                self.assertEqual(result["matches"], [])
+                self.assertTrue(any(expected_label in w and "gitops state mount unreadable" in w for w in result["warnings"]))
+                self.assertTrue(any("skipping remote repository acme/platform-docs" in w for w in result["warnings"]))
+                rendered = runbook_lookup.render_markdown(result)
+                self.assertIn("### Warnings", rendered)
+                self.assertIn("gitops state mount unreadable", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

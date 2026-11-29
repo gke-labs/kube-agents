@@ -1224,7 +1224,8 @@ def _discover_configured_repos_index(
     if include_refused:
         try:
             raw_context_entries = gitops_workspace.get_context_repo_entries()
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"could not read context_repos entries: {exc}")
             raw_context_entries = []
         for raw_entry in raw_context_entries:
             if raw_entry.get(gitops_workspace.CONTEXT_REF_REFUSED_KEY) is None:
@@ -1262,6 +1263,7 @@ def lookup_runbooks(
     if repos:
         configured_by_id: Optional[Dict[str, Dict[str, Optional[str]]]] = None
         refused_by_id: Dict[str, str] = {}
+        registry_warnings: List[str] = []
         for raw_repo in repos:
             spec = str(raw_repo or "").strip()
             if not spec:
@@ -1289,14 +1291,20 @@ def lookup_runbooks(
                 })
             else:
                 if configured_by_id is None:
-                    _specs, configured_by_id, refused_by_id, _cfg_warnings = _discover_configured_repos_index(
+                    _specs, configured_by_id, refused_by_id, registry_warnings = _discover_configured_repos_index(
                         include_refused=True
                     )
+                    warnings.extend(registry_warnings)
                 import gitops_workspace  # lazy import
 
                 parsed_remote = _canonicalize_remote_repo_spec(spec, gitops_workspace)
                 if parsed_remote is None:
                     raise ValueError(f"invalid repository specification: {spec!r}")
+                if registry_warnings:
+                    warnings.append(
+                        f"skipping remote repository {spec}: repository registry could not be read to verify role and ref pin"
+                    )
+                    continue
                 canon, normalized_slug = parsed_remote
                 if canon in refused_by_id:
                     warnings.append(
