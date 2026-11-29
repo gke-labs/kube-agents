@@ -622,10 +622,37 @@ class CloudBillingPricingUnitTest(unittest.TestCase):
                 ["--offline", "--machine-types", "n2", "--vcpu", "nan"],
                 ["--offline", "--machine-types", "n2", "--vcpu", "inf"],
                 ["--offline", "--machine-types", "n2", "--vcpu", "0.5"],
+                ["--offline", "--machine-types", "n2", "--vcpu", "1e308"],
+                ["--offline", "--machine-types", "n2-standard-8", "--vcpu", "nan"],
+                ["--offline", "--machine-types", "n2-standard-8", "--memory-gib", "nan"],
+                ["--offline", "--machine-types", f"n2-standard-{'9' * 400}"],
                 ["--offline", "--hours-per-month", "nan"],
                 ["--offline", "--hours-per-month", "inf"],
+                ["--offline", "--output", "/nonexistent_dir_xyz/out.md"],
             ):
                 self.assertEqual(pricing.EXIT_ERROR, pricing.main(bad_args), bad_args)
+
+        self.assertEqual(8.0, pricing.parse_machine_shape("n2-highcpu-8").memory_gib)
+        self.assertEqual("n2-highcpu-8", pricing.parse_machine_shape("n2", override_vcpu=8, override_memory_gib=8).machine_type)
+        self.assertEqual(16.0, pricing.parse_machine_shape("n4-highcpu-8").memory_gib)
+
+        buf_mt = io.StringIO()
+        with redirect_stdout(buf_mt):
+            exit_mt = pricing.main(
+                ["--offline", "--source-machine", "n1-standard-16", "--machine-types", "n2,n4", "--format", "json"]
+            )
+        self.assertEqual(0, exit_mt)
+        mt_payload = json.loads(buf_mt.getvalue())
+        self.assertEqual(
+            ["n1-standard-16", "n2-standard-16", "n4-standard-16"],
+            [row["machine_type"] for row in mt_payload["vm_comparison"]["comparisons"]],
+        )
+
+        zero_sku = {
+            "skuId": "ZERO",
+            "pricingInfo": [{"pricingExpression": {"usageUnit": "h", "tieredRates": [{"unitPrice": {"units": "0", "nanos": 0}}]}}],
+        }
+        self.assertIsNone(pricing.parse_sku_unit_rate(zero_sku))
 
 
 if __name__ == "__main__":

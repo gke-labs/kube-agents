@@ -217,6 +217,8 @@ N1_HIGHCPU_GIB_PER_VCPU = 0.9
 MODERN_STANDARD_GIB_PER_VCPU = 4.0
 MODERN_HIGHMEM_GIB_PER_VCPU = 8.0
 MODERN_HIGHCPU_GIB_PER_VCPU = 2.0
+SECOND_GEN_HIGHCPU_GIB_PER_VCPU = 1.0
+SECOND_GEN_HIGHCPU_FAMILIES = (FAMILY_E2, FAMILY_N2, FAMILY_N2D)
 
 MACHINE_TYPE_PATTERN = re.compile(
     r"^(?P<family>[a-z][a-z0-9]*)-(?P<series>standard|highmem|highcpu)-(?P<vcpu>[0-9]+)$"
@@ -552,11 +554,9 @@ def parse_sku_unit_rate(sku: dict[str, Any]) -> SkuRate | None:
         except (TypeError, ValueError):
             continue
         candidate = units_val + (nanos_val / NANOS_PER_UNIT)
-        if candidate > 0:
+        if math.isfinite(candidate) and candidate > 0:
             chosen_price = candidate
             break
-        if chosen_price is None:
-            chosen_price = candidate
 
     if chosen_price is None:
         return None
@@ -687,7 +687,10 @@ def load_skus_from_json_arg(skus_json_arg: str) -> list[dict[str, Any]]:
         path = Path(stripped)
         if not path.is_file():
             raise PricingError(f"SKU fixture file not found: {skus_json_arg}")
-        raw_text = path.read_text(encoding="utf-8")
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise PricingError(f"Unable to read SKU fixture file '{skus_json_arg}': {exc}") from exc
 
     try:
         parsed = json.loads(raw_text)
@@ -844,12 +847,28 @@ def resolve_regional_catalog(
     return extract_catalog_rates(reference_skus, region, source_label)
 
 
+def _family_series_ratios(family: str) -> tuple[float, float, float]:
+    """Return (standard, highmem, highcpu) GiB-per-vCPU ratios for *family*."""
+    if family == FAMILY_N1:
+        return (N1_STANDARD_GIB_PER_VCPU, N1_HIGHMEM_GIB_PER_VCPU, N1_HIGHCPU_GIB_PER_VCPU)
+    if family in SECOND_GEN_HIGHCPU_FAMILIES:
+        return (MODERN_STANDARD_GIB_PER_VCPU, MODERN_HIGHMEM_GIB_PER_VCPU, SECOND_GEN_HIGHCPU_GIB_PER_VCPU)
+    return (MODERN_STANDARD_GIB_PER_VCPU, MODERN_HIGHMEM_GIB_PER_VCPU, MODERN_HIGHCPU_GIB_PER_VCPU)
+
+
 def parse_machine_shape(
     machine_type: str,
     override_vcpu: float | None = None,
     override_memory_gib: float | None = None,
 ) -> MachineShape:
     """Resolve a predefined machine type string (e.g. `n1-standard-8`, `n2-standard-8`) or bare family name."""
+    if override_vcpu is not None and (not math.isfinite(float(override_vcpu)) or float(override_vcpu) <= 0):
+        raise PricingError(f"Invalid --vcpu override {override_vcpu}: must be a finite number > 0.")
+    if override_memory_gib is not None and (
+        not math.isfinite(float(override_memory_gib)) or float(override_memory_gib) <= 0
+    ):
+        raise PricingError(f"Invalid --memory-gib override {override_memory_gib}: must be a finite number > 0.")
+
     cleaned = machine_type.strip().lower()
     if cleaned in SUPPORTED_VM_FAMILIES:
         vcpu = float(override_vcpu) if override_vcpu is not None else DEFAULT_VCPU
@@ -857,15 +876,13 @@ def parse_machine_shape(
             raise PricingError(
                 f"Invalid vCPU count {vcpu} for family '{cleaned}': must be a finite positive whole number."
             )
-        std_ratio = N1_STANDARD_GIB_PER_VCPU if cleaned == FAMILY_N1 else MODERN_STANDARD_GIB_PER_VCPU
-        highmem_ratio = N1_HIGHMEM_GIB_PER_VCPU if cleaned == FAMILY_N1 else MODERN_HIGHMEM_GIB_PER_VCPU
-        highcpu_ratio = N1_HIGHCPU_GIB_PER_VCPU if cleaned == FAMILY_N1 else MODERN_HIGHCPU_GIB_PER_VCPU
+        std_ratio, highmem_ratio, highcpu_ratio = _family_series_ratios(cleaned)
         if override_memory_gib is not None:
             mem_gib = float(override_memory_gib)
-            if not math.isfinite(mem_gib) or mem_gib <= 0:
-                raise PricingError(f"Invalid memory GiB {mem_gib} for family '{cleaned}'.")
         else:
             mem_gib = vcpu * std_ratio
+        if not math.isfinite(mem_gib) or mem_gib <= 0:
+            raise PricingError(f"Invalid or overflowing memory GiB {mem_gib} for family '{cleaned}'.")
 
         if abs(mem_gib - (vcpu * std_ratio)) <= FLOAT_TOLERANCE:
             series = SERIES_STANDARD
@@ -893,26 +910,24 @@ def parse_machine_shape(
     if match:
         family = match.group("family")
         series = match.group("series")
-        vcpu = float(int(match.group("vcpu")))
+        try:
+            vcpu = float(int(match.group("vcpu")))
+        except (ValueError, OverflowError) as exc:
+            raise PricingError(f"Invalid or overflowing vCPU count in '{machine_type}'.") from exc
         if family not in SUPPORTED_VM_FAMILIES:
             supported = ", ".join(SUPPORTED_VM_FAMILIES)
             raise PricingError(f"Unsupported VM family '{family}' in '{machine_type}'. Supported: {supported}.")
-        if vcpu <= 0:
+        if not math.isfinite(vcpu) or vcpu <= 0:
             raise PricingError(f"Invalid vCPU count in '{machine_type}'.")
-        if family == FAMILY_N1:
-            if series == SERIES_STANDARD:
-                mem_gib = vcpu * N1_STANDARD_GIB_PER_VCPU
-            elif series == SERIES_HIGHMEM:
-                mem_gib = vcpu * N1_HIGHMEM_GIB_PER_VCPU
-            else:
-                mem_gib = vcpu * N1_HIGHCPU_GIB_PER_VCPU
+        std_ratio, highmem_ratio, highcpu_ratio = _family_series_ratios(family)
+        if series == SERIES_STANDARD:
+            mem_gib = vcpu * std_ratio
+        elif series == SERIES_HIGHMEM:
+            mem_gib = vcpu * highmem_ratio
         else:
-            if series == SERIES_STANDARD:
-                mem_gib = vcpu * MODERN_STANDARD_GIB_PER_VCPU
-            elif series == SERIES_HIGHMEM:
-                mem_gib = vcpu * MODERN_HIGHMEM_GIB_PER_VCPU
-            else:
-                mem_gib = vcpu * MODERN_HIGHCPU_GIB_PER_VCPU
+            mem_gib = vcpu * highcpu_ratio
+        if not math.isfinite(mem_gib) or mem_gib <= 0:
+            raise PricingError(f"Invalid or overflowing memory GiB in '{machine_type}'.")
         if override_vcpu is not None and abs(float(override_vcpu) - vcpu) > FLOAT_TOLERANCE:
             raise PricingError(
                 f"Cannot override --vcpu ({override_vcpu:g}) on predefined machine type '{cleaned}' "
@@ -1484,6 +1499,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if not math.isfinite(args.hours_per_month) or args.hours_per_month <= 0:
             raise PricingError(f"Hours per month must be a finite number > 0, got {args.hours_per_month}.")
+        if args.vcpu is not None and (not math.isfinite(args.vcpu) or args.vcpu <= 0):
+            raise PricingError(f"Invalid --vcpu override {args.vcpu}: must be a finite number > 0.")
+        if args.memory_gib is not None and (not math.isfinite(args.memory_gib) or args.memory_gib <= 0):
+            raise PricingError(f"Invalid --memory-gib override {args.memory_gib}: must be a finite number > 0.")
+        if args.pod_vcpu is not None and (not math.isfinite(args.pod_vcpu) or args.pod_vcpu <= 0):
+            raise PricingError(f"Invalid --pod-vcpu {args.pod_vcpu}: must be a finite number > 0.")
+        if args.pod_memory_gib is not None and (not math.isfinite(args.pod_memory_gib) or args.pod_memory_gib <= 0):
+            raise PricingError(f"Invalid --pod-memory-gib {args.pod_memory_gib}: must be a finite number > 0.")
 
         pricing_mode = PRICING_MODE_SPOT if args.spot else args.pricing_mode
         catalog = resolve_regional_catalog(
@@ -1493,17 +1516,13 @@ def main(argv: list[str] | None = None) -> int:
             offline=args.offline,
         )
 
-        machines: list[str] = []
-        if args.source_machine:
-            machines.append(args.source_machine.strip())
-        for item in _split_csv_items(args.machine_types):
-            if item not in machines:
-                machines.append(item)
-        for item in _split_csv_items(args.target_machines):
-            if item not in machines:
-                machines.append(item)
+        target_items: list[str] = []
+        for item in [*_split_csv_items(args.machine_types), *_split_csv_items(args.target_machines)]:
+            if item not in target_items:
+                target_items.append(item)
 
-        if args.source_machine and args.target_machines:
+        machines: list[str] = []
+        if args.source_machine and target_items:
             source_raw = args.source_machine.strip()
             source_shape = parse_machine_shape(
                 source_raw,
@@ -1514,14 +1533,14 @@ def main(argv: list[str] | None = None) -> int:
             has_shape_override = args.vcpu is not None or args.memory_gib is not None
             if source_is_bare_family and has_shape_override:
                 normalized_machines = [source_raw.lower()]
-                for target in _split_csv_items(args.target_machines):
+                for target in target_items:
                     if target.lower() in SUPPORTED_VM_FAMILIES:
                         normalized_machines.append(target.lower())
                     else:
                         normalized_machines.append(target)
             else:
                 normalized_machines = [source_shape.machine_type]
-                for target in _split_csv_items(args.target_machines):
+                for target in target_items:
                     if target.lower() in SUPPORTED_VM_FAMILIES:
                         normalized_machines.append(
                             f"{target.lower()}-{source_shape.series}-{int(source_shape.vcpu)}"
@@ -1529,6 +1548,12 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         normalized_machines.append(target)
             machines = normalized_machines
+        else:
+            if args.source_machine:
+                machines.append(args.source_machine.strip())
+            for item in target_items:
+                if item not in machines:
+                    machines.append(item)
 
         want_vm = bool(machines) or args.subcommand in (SUBCOMMAND_COMPARE_VM, SUBCOMMAND_ALL)
         want_modes = (
@@ -1610,7 +1635,7 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.output).write_text(output_text + NEWLINE, encoding="utf-8")
         print(output_text)
         return EXIT_OK
-    except PricingError as exc:
+    except (PricingError, OSError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         print("VERDICT: ERROR")
         return EXIT_ERROR
