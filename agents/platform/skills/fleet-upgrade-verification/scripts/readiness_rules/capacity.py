@@ -50,8 +50,12 @@ capacity the zone may not have, the shape in which a GPU pool upgrade stalled ha
 capacity and left the pool on two versions; one under a reservation is a note. The surge
 halves need the target (which pools upgrade) and the Nodes (the blocks held): without the
 target they are one `unknown`, and the Pod range half is `unknown` when the Nodes were not
-read or the record carries no Pod range. Quota is not read here: the stockout-prevention
-audit reads it.
+read or the record carries no Pod range. When `project_reads` carries the region's Compute
+Engine quotas (`region_quotas`), pending surge pools and standard blue-green pools are also
+graded against regional CPU, machine-family CPU, GPU, boot-disk and external-IP quota headroom,
+bounded by live node count per zone (`min(maxSurge, live_in_zone)` for surge; full live pool
+for standard blue-green; zero-node pools need nothing): a quota shortfall blocks, and a failed
+`region_quotas` read is `unknown`.
 
 Source for the settings and the strategies:
 https://docs.cloud.google.com/kubernetes-engine/docs/concepts/node-pool-upgrade-strategies
@@ -61,12 +65,32 @@ https://docs.cloud.google.com/kubernetes-engine/docs/how-to/flexible-pod-cidr
 
 import ipaddress
 import math
+import sys
+from pathlib import Path
 
-from readiness_rules import (
+SHARED_SCRIPT_DIRS = (
+    "/opt/defaults/scripts",
+    "/opt/data/scripts",
+    *([str(Path(__file__).resolve().parents[4] / "scripts")] if len(Path(__file__).resolve().parents) > 4 else []),
+)
+for _shared_dir in SHARED_SCRIPT_DIRS:
+    if _shared_dir not in sys.path:
+        sys.path.append(_shared_dir)
+import collector_run  # noqa: E402
+
+evaluate_pool_surge_quota = collector_run.evaluate_pool_surge_quota
+format_surge_quota_shortfall = collector_run.format_surge_quota_shortfall
+index_region_quotas = collector_run.index_region_quotas
+pool_settings = collector_run.pool_upgrade_settings
+region_of = collector_run.region_of
+
+from readiness_rules import (  # noqa: E402
     CONTEXT_AUTOPILOT,
     CONTEXT_POOLS,
+    CONTEXT_PROJECT_READS,
     KIND_NODE,
     LIST_SEPARATOR,
+    LOCATION_READ_REGION_QUOTAS,
     NODE_READ_KIND,
     POD_READ_KIND,
     active_pods,
@@ -84,6 +108,7 @@ from readiness_rules import (
     pod_extended_requests,
     pod_owner,
     pod_requests,
+    project_read,
     read_error,
     read_items,
 )
@@ -194,6 +219,17 @@ FINDING_KEY = "finding"
 FINDING_PLACEMENT = "placement"
 FINDING_POD_RANGE = "pod-range"
 FINDING_ACCELERATOR = "accelerator"
+FINDING_QUOTA = "quota"
+IN_FLIGHT_POOL_STATUSES = ("RECONCILING", "PROVISIONING")
+QUOTA_REMEDY = (
+    "request a regional quota increase before the maintenance window, move the pool to a machine family with headroom, "
+    "or lower max-surge / switch blue-green to surge (or set in-place max-surge 0, max-unavailable 1 where the workload can take unavailability)"
+)
+QUOTA_FINDING_TEXT = "{summary}; {remedy}"
+UNKNOWN_QUOTA_UNREAD = "regional GCE quota headroom for pool(s) {pools} in {region}: region_quotas not read ({error}), so surge quota was not checked"
+UNKNOWN_QUOTA_NODES_UNREAD = "regional GCE quota headroom for pool(s) {pools}: {kind} not read ({error}), so live surge node counts were not measured"
+UNKNOWN_BLUE_GREEN_NO_TARGET = "blue-green pool(s) {pools}: no target, so whether their green pool is needed in this upgrade is unknown"
+UNKNOWN_BLUE_GREEN_VERSION = "blue-green pool {pool}: version unparsable, so whether its green pool is needed in this upgrade is unknown"
 ACCELERATOR_TEXT = "{count} x {type}"
 SURGE_POOL_TEXT = "{pool} (maxSurge {max_surge})"
 POD_RANGE_FINDING_TEXT = (
@@ -224,21 +260,6 @@ def _int(value, default: int) -> int:
         except ValueError:
             return default
     return default
-
-
-def pool_settings(pool: dict) -> dict:
-    """strategy, maxSurge, maxUnavailable and whether the blue-green rollout is autoscaled."""
-    settings = pool.get(UPGRADE_SETTINGS_KEY)
-    if not isinstance(settings, dict):
-        return {"strategy": STRATEGY_SURGE, "max_surge": DEFAULT_MAX_SURGE, "max_unavailable": DEFAULT_MAX_UNAVAILABLE, "autoscaled_blue_green": False}
-    strategy = settings.get(STRATEGY_KEY) or STRATEGY_SURGE
-    blue_green = settings.get(BLUE_GREEN_SETTINGS_KEY) or {}
-    return {
-        "strategy": strategy,
-        "max_surge": _int(settings.get(MAX_SURGE_KEY), 0),
-        "max_unavailable": _int(settings.get(MAX_UNAVAILABLE_KEY), 0),
-        "autoscaled_blue_green": strategy == STRATEGY_BLUE_GREEN and isinstance(blue_green, dict) and AUTOSCALED_ROLLOUT_KEY in blue_green,
-    }
 
 
 def removes_node_first(settings: dict) -> bool:
@@ -623,6 +644,86 @@ def _grade_surge(out: dict, cluster: dict, surge_pools: list[tuple[dict, dict]],
             )
 
 
+def _standard_blue_green(settings: dict) -> bool:
+    """Whether the pool uses standard blue-green, which duplicates the live pool upfront."""
+    return settings["strategy"] == STRATEGY_BLUE_GREEN and not settings["autoscaled_blue_green"]
+
+
+def _grade_surge_quota(
+    out: dict,
+    cluster: dict,
+    surge_pools: list[tuple[dict, dict]],
+    blue_green_pools: list[tuple[dict, dict]],
+    pools_parsed: dict,
+    target,
+    nodes,
+    nodes_error,
+    context,
+) -> None:
+    """Grade pending surge and standard blue-green pools against regional GCE quota headroom.
+
+    Runs only when `project_reads` carries `region_quotas` (which `fleet_upgrade_report.py`
+    always populates via `ProjectReads.for_member`). Hand-built contexts without that key
+    skip this sub-check cleanly.
+    """
+    reads = context.get(CONTEXT_PROJECT_READS) if isinstance(context, dict) else None
+    if not isinstance(reads, dict) or LOCATION_READ_REGION_QUOTAS not in reads:
+        return
+    if not surge_pools and not blue_green_pools:
+        return
+    if target is None:
+        if blue_green_pools:
+            out["unknown"].append(
+                UNKNOWN_BLUE_GREEN_NO_TARGET.format(
+                    pools=LIST_SEPARATOR.join(p.get("name", "") for p, _ in blue_green_pools)
+                )
+            )
+        return
+    pending_surge = []
+    for pool, settings in surge_pools:
+        version = pools_parsed.get(pool.get("name"))
+        if version is not None and version < target and (pool.get("status") or "") not in IN_FLIGHT_POOL_STATUSES:
+            pending_surge.append((pool, settings))
+    pending_bg = []
+    for pool, settings in blue_green_pools:
+        version = pools_parsed.get(pool.get("name"))
+        if version is None:
+            out["unknown"].append(UNKNOWN_BLUE_GREEN_VERSION.format(pool=pool.get("name", "")))
+        elif version < target and (pool.get("status") or "") not in IN_FLIGHT_POOL_STATUSES:
+            pending_bg.append((pool, settings))
+    pending = pending_surge + pending_bg
+    if not pending:
+        return
+    quotas_data, quotas_error = project_read(context, LOCATION_READ_REGION_QUOTAS)
+    region = region_of(str(cluster.get("location") or cluster.get("zone") or ""))
+    if quotas_error:
+        pools_text = LIST_SEPARATOR.join(p.get("name", "") for p, _ in pending)
+        out["unknown"].append(
+            {
+                FINDING_KEY: FINDING_QUOTA,
+                "reason": UNKNOWN_QUOTA_UNREAD.format(pools=pools_text, region=region or "?", error=quotas_error),
+            }
+        )
+        return
+    if nodes_error:
+        if pending_bg:
+            bg_text = LIST_SEPARATOR.join(p.get("name", "") for p, _ in pending_bg)
+            out["unknown"].append(
+                {
+                    FINDING_KEY: FINDING_QUOTA,
+                    "reason": UNKNOWN_QUOTA_NODES_UNREAD.format(pools=bg_text, kind=NODE_READ_KIND, error=nodes_error),
+                }
+            )
+        return
+    quota_map = index_region_quotas(quotas_data)
+    if not quota_map:
+        return
+    for pool, _ in pending:
+        hit = evaluate_pool_surge_quota(pool, cluster, quota_map, region=region, nodes=nodes)
+        if hit is not None:
+            out["blocking"].append({FINDING_KEY: FINDING_QUOTA, **hit})
+
+
 def evaluate(cluster: dict, member: dict, read, target, context) -> dict:
     out = new_result()
     if _is_autopilot(cluster, context):
@@ -634,12 +735,15 @@ def evaluate(cluster: dict, member: dict, read, target, context) -> dict:
     nodes = None if nodes_error else items_of_kind(items, KIND_NODE)
     pods = active_pods(items)
     surge_pools = []
+    blue_green_pools = []
     for pool in cluster.get("nodePools") or []:
         if not isinstance(pool, dict):
             continue
         settings = pool_settings(pool)
         if surges(settings):
             surge_pools.append((pool, settings))
+        elif _standard_blue_green(settings):
+            blue_green_pools.append((pool, settings))
         if not removes_node_first(settings):
             continue
         name = pool.get("name", "")
@@ -689,6 +793,7 @@ def evaluate(cluster: dict, member: dict, read, target, context) -> dict:
         blocks = settings["strategy"] == STRATEGY_SURGE and settings["max_surge"] == 0 and settings["max_unavailable"] > 0 and at_ceiling
         (out["blocking"] if blocks else out["risks"]).append(finding)
     _grade_surge(out, cluster, surge_pools, pools_parsed, target, nodes, nodes_error)
+    _grade_surge_quota(out, cluster, surge_pools, blue_green_pools, pools_parsed, target, nodes, nodes_error, context)
     return out
 
 
@@ -699,6 +804,8 @@ def describe(finding: dict) -> str:
         return POD_RANGE_FINDING_TEXT.format(range=finding["range"], free=finding["free"], prefix=finding["prefix"], used=finding["held"], total=finding["total"], need=finding["need"], pools=pools)
     if kind == FINDING_ACCELERATOR:
         return ACCELERATOR_FINDING_TEXT.format(pool=finding["pool"], accelerators=finding["accelerators"], max_surge=finding["max_surge"])
+    if kind == FINDING_QUOTA:
+        return QUOTA_FINDING_TEXT.format(summary=format_surge_quota_shortfall(finding), remedy=QUOTA_REMEDY)
     workloads = LIST_SEPARATOR.join(
         WORKLOAD_TEXT.format(
             owner=w["owner"],

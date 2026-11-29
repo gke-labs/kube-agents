@@ -119,6 +119,9 @@ Run = collector_run.Run
 paged_dump = collector_run.paged_dump
 paged_command_text = collector_run.paged_command_text
 failed_page_text = collector_run.failed_page_text
+region_of = collector_run.region_of
+region_quotas_argv = collector_run.region_quotas_argv
+REGION_QUOTAS_FIELD = collector_run.REGION_QUOTAS_FIELD
 
 # The scope this collector was handed, set by main from the scope flags.
 declared_scope = fleet_scope_args.DeclaredScope()
@@ -508,6 +511,8 @@ PROJECT_READ_COMMANDS = (
     (readiness_rules.PROJECT_READ_OPERATIONS, CONTAINER_OPERATIONS_LIST, OPERATIONS_FORMAT_FLAG),
 )
 PROJECT_READ_NOT_A_LIST = "{cmd} returned no list"
+REGION_QUOTAS_NOT_A_LIST = "{cmd} returned no quotas list"
+REGION_QUOTAS_NO_LOCATION = "cluster location is empty; regional quotas could not be read"
 # The add-on inventory table printed after the readiness table: one row per member, the
 # image names and tags of the DaemonSets and Deployments in the add-on namespaces.
 ADDONS_COLUMNS = (
@@ -817,6 +822,7 @@ class ProjectReads:
     def __init__(self, server_configs: ServerConfigCache):
         self._server_configs = server_configs
         self._by_project: dict[str, dict] = {}
+        self._by_region: dict[tuple[str, str], dict] = {}
         self.errors: list[dict] = []
 
     def _project(self, project: str) -> dict:
@@ -833,9 +839,52 @@ class ProjectReads:
             self._by_project[project] = reads
         return self._by_project[project]
 
-    def for_member(self, project: str, location: str) -> dict:
+    def _region_quotas(self, project: str, location: str) -> dict:
+        region = region_of(location)
+        if not region:
+            return {
+                readiness_rules.PROJECT_READ_DATA_KEY: None,
+                readiness_rules.PROJECT_READ_ERROR_KEY: REGION_QUOTAS_NO_LOCATION,
+                readiness_rules.PROJECT_READ_AT_KEY: format_timestamp(utc_now()),
+            }
+        key = (project, region)
+        if key not in self._by_region:
+            cmd = region_quotas_argv(project, region)
+            data, error = run_gcloud_json(cmd)
+            quotas_list = None
+            if error is None:
+                if isinstance(data, dict) and isinstance(data.get(REGION_QUOTAS_FIELD), list):
+                    quotas_list = data[REGION_QUOTAS_FIELD]
+                else:
+                    error = REGION_QUOTAS_NOT_A_LIST.format(cmd=" ".join(cmd))
+            if error is not None:
+                self.errors.append(
+                    {
+                        "project": project,
+                        "location": region,
+                        ERROR_READ_KEY: readiness_rules.LOCATION_READ_REGION_QUOTAS,
+                        "message": error,
+                    }
+                )
+            self._by_region[key] = {
+                readiness_rules.PROJECT_READ_DATA_KEY: quotas_list,
+                readiness_rules.PROJECT_READ_ERROR_KEY: error,
+                readiness_rules.PROJECT_READ_AT_KEY: format_timestamp(utc_now()),
+            }
+        return self._by_region[key]
+
+    def for_member(self, project: str, location: str, *, autopilot: bool = False) -> dict:
         server_config, error = self._server_configs.get(project, location)
-        return {**self._project(project), readiness_rules.LOCATION_READ_SERVER_CONFIG: {readiness_rules.PROJECT_READ_DATA_KEY: server_config, readiness_rules.PROJECT_READ_ERROR_KEY: error}}
+        reads = {
+            **self._project(project),
+            readiness_rules.LOCATION_READ_SERVER_CONFIG: {
+                readiness_rules.PROJECT_READ_DATA_KEY: server_config,
+                readiness_rules.PROJECT_READ_ERROR_KEY: error,
+            },
+        }
+        if not autopilot:
+            reads[readiness_rules.LOCATION_READ_REGION_QUOTAS] = self._region_quotas(project, location)
+        return reads
 
 
 def channel_default(server_config: dict, channel: str) -> str | None:
@@ -1451,11 +1500,12 @@ def build_report(projects: list[str], explicit_target: str | None, readiness_opt
             found.append((project, cluster))
     for project, cluster in found:
         member = grade_member(cluster, project, explicit_target, cache)
+        is_autopilot = bool((cluster.get("autopilot") or {}).get("enabled"))
         if readiness_options is not None and (project, member["location"], member["cluster"]) in readiness_excluded:
             # Not a failure, so no error row: the install chose to keep the agents
             # out of this cluster's API, and the note says so on the member.
             read = excluded_read(cluster, project, readiness_options["kubeconfig_dir"])
-            member["readiness"] = assess_readiness(cluster, member, read, readiness_options["at"], fleet, project_reads.for_member(project, member["location"]), graded=[c for _, c in found])
+            member["readiness"] = assess_readiness(cluster, member, read, readiness_options["at"], fleet, project_reads.for_member(project, member["location"], autopilot=is_autopilot), graded=[c for _, c in found])
         elif readiness_options is not None:
             read = read_cluster_objects(cluster, project, readiness_options["kubeconfig_dir"])
             # A credentials failure fills both slots with one message; a skipped webhook read is not a failure and gets no row.
@@ -1465,7 +1515,7 @@ def build_report(projects: list[str], explicit_target: str | None, readiness_opt
                 if message != read["error"]:
                     row[ERROR_READ_KEY] = WEBHOOK_READ
                 errors.append(row)
-            member["readiness"] = assess_readiness(cluster, member, read, readiness_options["at"], fleet, project_reads.for_member(project, member["location"]), graded=[c for _, c in found])
+            member["readiness"] = assess_readiness(cluster, member, read, readiness_options["at"], fleet, project_reads.for_member(project, member["location"], autopilot=is_autopilot), graded=[c for _, c in found])
             for which, log in (member["readiness"].get("audit_log") or {}).items():
                 if log.get("error"):
                     audit_log_failures.append({"project": project, "location": member["location"], "cluster": member["cluster"], "read": which, "message": log["error"]})
