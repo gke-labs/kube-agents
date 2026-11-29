@@ -3264,7 +3264,7 @@ object id or their bot-scoped user id. The broker writes the body itself (the bo
 tenant, one member, no group, no first activity), refuses any other key and any install with no
 tenant configured, so the adapter sends the member's id and nothing else. The call goes to the
 global service URL, the one Microsoft gives for a person no activity has been seen from. Teams
-answers the same chat each time, and refuses with a 403 a person who has not installed the app.
+answers the same chat each time, and refuses with a 403 a person the app is not installed for.
 As on the other backends, the gateway ships the primitive and nothing calls it yet.
 
 A running task's line carries a Stop button on its card (`teams_press.go`): one Adaptive Card

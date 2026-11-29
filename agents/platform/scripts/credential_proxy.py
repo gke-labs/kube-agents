@@ -9473,14 +9473,24 @@ TEAMS_RELAY_METHODS = frozenset({"POST", "PUT"}) | TEAMS_REACTION_METHODS
 # the member's id, so a caller can name who the chat is with and nothing else:
 # no group, no other tenant, no first activity.
 TEAMS_CREATE_CONVERSATION_PATH = "v3/conversations"
-TEAMS_CREATE_CONVERSATION_KEYS = frozenset({"members"})
-TEAMS_CREATE_MEMBER_KEYS = frozenset({"id"})
+TEAMS_CREATE_CONVERSATION_METHOD = "POST"
+TEAMS_CREATE_MEMBERS_KEY = "members"
+TEAMS_CREATE_MEMBER_ID_KEY = "id"
+TEAMS_CREATE_CONVERSATION_KEYS = frozenset({TEAMS_CREATE_MEMBERS_KEY})
+TEAMS_CREATE_MEMBER_KEYS = frozenset({TEAMS_CREATE_MEMBER_ID_KEY})
+# The rest of the Create Conversation body, which the relay writes itself.
+TEAMS_CREATE_BOT_KEY = "bot"
+TEAMS_CREATE_CHANNEL_DATA_KEY = "channelData"
+TEAMS_CREATE_TENANT_KEY = "tenant"
+TEAMS_CREATE_TENANT_ID_KEY = "tenantId"
+TEAMS_CREATE_IS_GROUP_KEY = "isGroup"
 # A person's id as Teams hands it to a bot: the Microsoft Entra object id (a
 # GUID) or the bot-scoped user id ("29:..."). Never an email or a UPN, which
-# Teams refuses, and never a bot ("28:...") or a conversation.
+# Teams refuses, and never a bot ("28:...") or a conversation. Matched whole
+# and in ASCII only: no case folding, which admits letters outside it, and no
+# "$", which stops before a trailing newline.
 TEAMS_MEMBER_ID_RE = re.compile(
-    r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|29:[A-Za-z0-9_-]{1,200})$",
-    re.IGNORECASE,
+    r"(?:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|29:[A-Za-z0-9_-]{1,200})"
 )
 TEAMS_BOT_ID_PREFIX = "28:"
 
@@ -9774,27 +9784,27 @@ class TeamsRelay:
         would have no tenant to be held to), any other key, more or fewer than
         one member, and an id that is not a person's.
         """
-        if upper_method != "POST":
+        if upper_method != TEAMS_CREATE_CONVERSATION_METHOD:
             raise ValueError(f"Teams relay refuses {upper_method} on: {TEAMS_CREATE_CONVERSATION_PATH}")
         if not self.tenant_id:
             raise ValueError("Teams relay opens a conversation only with TEAMS_TENANT_ID set")
         if not isinstance(payload, dict) or set(payload) != TEAMS_CREATE_CONVERSATION_KEYS:
             raise ValueError("Teams relay opens a conversation from its one member only")
-        members = payload["members"]
+        members = payload[TEAMS_CREATE_MEMBERS_KEY]
         if not isinstance(members, list) or len(members) != 1:
             raise ValueError("Teams relay opens a conversation with exactly one member")
         member = members[0]
         if not isinstance(member, dict) or set(member) != TEAMS_CREATE_MEMBER_KEYS:
             raise ValueError("Teams relay opens a conversation from its member's id only")
-        member_id = member["id"]
-        if not isinstance(member_id, str) or not TEAMS_MEMBER_ID_RE.match(member_id):
+        member_id = member[TEAMS_CREATE_MEMBER_ID_KEY]
+        if not isinstance(member_id, str) or not TEAMS_MEMBER_ID_RE.fullmatch(member_id):
             raise ValueError("Teams relay opens a conversation with a person's id only")
         return {
-            "bot": {"id": TEAMS_BOT_ID_PREFIX + self.app_id},
-            "members": [{"id": member_id}],
-            "channelData": {"tenant": {"id": self.tenant_id}},
-            "tenantId": self.tenant_id,
-            "isGroup": False,
+            TEAMS_CREATE_BOT_KEY: {TEAMS_CREATE_MEMBER_ID_KEY: TEAMS_BOT_ID_PREFIX + self.app_id},
+            TEAMS_CREATE_MEMBERS_KEY: [{TEAMS_CREATE_MEMBER_ID_KEY: member_id}],
+            TEAMS_CREATE_CHANNEL_DATA_KEY: {TEAMS_CREATE_TENANT_KEY: {TEAMS_CREATE_MEMBER_ID_KEY: self.tenant_id}},
+            TEAMS_CREATE_TENANT_ID_KEY: self.tenant_id,
+            TEAMS_CREATE_IS_GROUP_KEY: False,
         }
 
     def api_call(

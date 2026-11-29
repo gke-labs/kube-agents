@@ -123,6 +123,7 @@ const (
 	// and writes the body of itself: the adapter names the member only.
 	teamsCreateConversationPath = "v3/conversations"
 	teamsCreateMembersKey       = "members"
+	teamsCreateMemberIDKey      = "id"
 	// teamsCardContentType is an Adaptive Card attachment's content type.
 	teamsCardContentType = "application/vnd.microsoft.card.adaptive"
 	// teamsCardVersion and teamsCardSchema are the Adaptive Card version
@@ -992,10 +993,10 @@ func (a *TeamsAdapter) Roster(string) ([]string, bool, error) { return nil, fals
 // bot-scoped user id; Teams takes no email. The relay writes the request
 // (the bot, the tenant, one member, no group, no first activity) and refuses
 // any other, so the adapter sends the member's id and nothing else. Teams
-// answers the same chat every time, and refuses with a 403 a person who has
-// not installed the app. The call goes to the global service URL, the one
-// Microsoft gives for a person no activity has been seen from, and the chat
-// is remembered there until an inbound activity names its own.
+// answers the same chat every time, and refuses with a 403 a person the app
+// is not installed for. The call goes to the global service URL, the one
+// Microsoft gives for a person no activity has been seen from; posts to the
+// chat go there too until an inbound activity names its own (serviceURLFor).
 func (a *TeamsAdapter) OpenDirect(userID string) (string, error) {
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
@@ -1003,7 +1004,7 @@ func (a *TeamsAdapter) OpenDirect(userID string) (string, error) {
 	}
 	payload, err := json.Marshal(map[string]any{
 		"serviceUrl": teamsDefaultServiceURL, "endpoint": teamsCreateConversationPath, "method": http.MethodPost,
-		"payload": map[string]any{teamsCreateMembersKey: []map[string]any{{"id": userID}}},
+		"payload": map[string]any{teamsCreateMembersKey: []map[string]any{{teamsCreateMemberIDKey: userID}}},
 	})
 	if err != nil {
 		return "", fmt.Errorf("teams: encoding the conversation to open: %w", err)
@@ -1024,11 +1025,6 @@ func (a *TeamsAdapter) OpenDirect(userID string) (string, error) {
 	if !strings.HasPrefix(chat, teamsPersonalConversationPrefix) || !teamsIsConversationID(chat) {
 		return "", errTeamsOpenDirectNoChat
 	}
-	a.mu.Lock()
-	if a.serviceURLs[chat] == "" {
-		a.rememberServiceURLLocked(chat, teamsDefaultServiceURL)
-	}
-	a.mu.Unlock()
 	return teamsConversationID(chat), nil
 }
 

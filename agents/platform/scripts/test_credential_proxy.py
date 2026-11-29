@@ -23666,6 +23666,12 @@ class TeamsRelayTest(unittest.TestCase):
             ("POST", {"members": [{"id": person}], "bot": {"id": "28:someone-else"}}),
             ("POST", {"members": [{"id": person, "name": "x"}]}),
             ("POST", {"members": [{"id": "someone@example.com"}]}),
+            # A person's id is matched whole and in ASCII: no trailing
+            # newline, no letter that only case folding makes one.
+            ("POST", {"members": [{"id": "0f8fad5b-d9cb-469f-a165-70867728950e\n"}]}),
+            ("POST", {"members": [{"id": "29:abc\n"}]}),
+            ("POST", {"members": [{"id": "29:\u017f"}]}),
+            ("POST", {"members": [{"id": "29:\u212a"}]}),
             ("POST", {"members": [{"id": "28:another-bot"}]}),
             ("POST", {"members": [{"id": "19:meeting@thread.v2"}]}),
             ("POST", {"members": [{"id": 7}]}),
