@@ -811,6 +811,7 @@ RECOMMENDER_GLOBAL_LOCATION = "global"
 RECOMMENDER_WORKLOAD_CHECKS = frozenset({"overrequest", "idle-workload"})
 RECOMMENDER_DISK_CHECK = "unattached-disk"
 RECOMMENDER_ADDRESS_CHECK = "idle-address"
+ROLLUP_ADDRESS_MEMBERS_KEY = "_address_members"
 RECOMMENDER_NODEPOOL_CHECK = "idle-nodepool"
 RECOMMENDER_STATUS_OK = "ok"
 RECOMMENDER_STATUS_DENIED = "denied"
@@ -4971,6 +4972,8 @@ def _emit(
         "impact": IMPACT[slug],
         "needs_triage": None,
     }
+    if hit.get(ROLLUP_ADDRESS_MEMBERS_KEY):
+        candidate[ROLLUP_ADDRESS_MEMBERS_KEY] = list(hit[ROLLUP_ADDRESS_MEMBERS_KEY])
     # A family's `object` is in no cluster and in no repository. A file that
     # declares a Deployment with the stem's name declares something else, and
     # a `declaration` here would send the fix to it.
@@ -5798,11 +5801,18 @@ def check_idle_address(addresses: list[dict], referenced_addresses: set[str], *,
         shown = ", ".join(names[:ROLLUP_EXCERPT_MEMBERS])
         if len(names) > ROLLUP_EXCERPT_MEMBERS:
             shown += f", and {len(names) - ROLLUP_EXCERPT_MEMBERS} more"
+        members = [
+            (loc, name)
+            for loc, loc_names in sorted(by_location.items())
+            for name in sorted(loc_names)
+            if loc and name
+        ]
         return [
             {
                 "object": f"Project/{project}",
                 "excerpt": f"{len(idle)} external addresses RESERVED and unattached across {breakdown}: {shown}",
                 "severity": "major",
+                ROLLUP_ADDRESS_MEMBERS_KEY: members,
             }
         ]
     for addr, age in idle:
@@ -6615,6 +6625,21 @@ def _uncovered_target_label(rec: dict, recommender: str) -> str:
     return targets[0] if targets else ""
 
 
+def _rollup_address_members(candidate: dict) -> list[tuple[str, str]]:
+    """Structured `(location, name)` members attached to a rolled-up `idle-address` candidate."""
+    raw = candidate.get(ROLLUP_ADDRESS_MEMBERS_KEY)
+    if not isinstance(raw, (list, tuple)):
+        return []
+    members: list[tuple[str, str]] = []
+    for item in raw:
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            loc = str(item[0] or "").strip()
+            name = str(item[1] or "").strip()
+            if loc and name:
+                members.append((loc, name))
+    return members
+
+
 def _parse_object_location_name(obj_str: str) -> tuple[str, str] | None:
     """Parse `Kind/<location>:<name>` into `(location, name)`, or None."""
     if RECOMMENDER_OBJECT_SEPARATOR not in obj_str:
@@ -6648,8 +6673,12 @@ def _candidate_matches_recommendation(
         return parsed is not None and parsed in _rec_disks(rec)
 
     if check == RECOMMENDER_ADDRESS_CHECK and recommender == RECOMMENDER_COMPUTE_ADDRESS_IDLE:
+        rec_addrs = _rec_addresses(rec)
+        members = _rollup_address_members(candidate)
+        if members:
+            return any(member in rec_addrs for member in members)
         parsed = _parse_object_location_name(obj_str)
-        return parsed is not None and parsed in _rec_addresses(rec)
+        return parsed is not None and parsed in rec_addrs
 
     if check == RECOMMENDER_NODEPOOL_CHECK:
         cluster_loc = str(entry.get("location") or "")
@@ -6810,6 +6839,12 @@ def _enrich_project_with_recommender(
             if not isinstance(cand, dict):
                 continue
             check = str(cand.get("check") or "")
+            if check == RECOMMENDER_ADDRESS_CHECK:
+                members = _rollup_address_members(cand)
+                if members:
+                    for loc, _ in members:
+                        add_query(RECOMMENDER_COMPUTE_ADDRESS_IDLE, loc)
+                    continue
             parsed = _parse_object_location_name(str(cand.get("object") or ""))
             if parsed is None:
                 continue
@@ -6922,59 +6957,65 @@ def enrich_manifest_with_recommender(
             collected_project_entry[str(entry["project"])] = entry
 
     projects = sorted(set(collected_clusters_by_project) | set(collected_project_entry))
-    if not projects:
-        return []
-    uncovered_by_name: dict[str, dict] = {}
-    workers = 1 if cache is not None else max(1, min(len(projects), max_workers or broker_admission.sweep_width()))
+    try:
+        if not projects:
+            return []
+        uncovered_by_name: dict[str, dict] = {}
+        workers = 1 if cache is not None else max(1, min(len(projects), max_workers or broker_admission.sweep_width()))
 
-    def _record_project_crash(project: str, exc: Exception) -> None:
-        why = f"{type(exc).__name__}: {exc}"[:DETAIL_EXCERPT_CHARS]
-        note = RECOMMENDER_FAILED_NOTE.format(project=project, why=why)
-        p_entry = collected_project_entry.get(project)
-        targets = [p_entry] if p_entry is not None else collected_clusters_by_project.get(project, [])
-        for target in targets:
-            _append_entry_text(target, RECOMMENDER_NOTES_KEY, note)
+        def _record_project_crash(project: str, exc: Exception) -> None:
+            why = f"{type(exc).__name__}: {exc}"[:DETAIL_EXCERPT_CHARS]
+            note = RECOMMENDER_FAILED_NOTE.format(project=project, why=why)
+            p_entry = collected_project_entry.get(project)
+            targets = [p_entry] if p_entry is not None else collected_clusters_by_project.get(project, [])
+            for target in targets:
+                _append_entry_text(target, RECOMMENDER_NOTES_KEY, note)
 
-    if workers == 1:
-        shared_cache = cache if cache is not None else {}
-        for project in projects:
-            try:
-                uncovered_by_name.update(
-                    _enrich_project_with_recommender(
+        if workers == 1:
+            shared_cache = cache if cache is not None else {}
+            for project in projects:
+                try:
+                    uncovered_by_name.update(
+                        _enrich_project_with_recommender(
+                            project,
+                            collected_clusters_by_project.get(project, []),
+                            collected_project_entry.get(project),
+                            run=run,
+                            cache=shared_cache,
+                            deadline=deadline,
+                            cluster_zones=cluster_zones,
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001 -- optional enrichment must not abort the fleet manifest
+                    _record_project_crash(project, exc)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {
+                    pool.submit(
+                        _enrich_project_with_recommender,
                         project,
                         collected_clusters_by_project.get(project, []),
                         collected_project_entry.get(project),
                         run=run,
-                        cache=shared_cache,
+                        cache={},
                         deadline=deadline,
                         cluster_zones=cluster_zones,
-                    )
-                )
-            except Exception as exc:  # noqa: BLE001 -- optional enrichment must not abort the fleet manifest
-                _record_project_crash(project, exc)
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {
-                pool.submit(
-                    _enrich_project_with_recommender,
-                    project,
-                    collected_clusters_by_project.get(project, []),
-                    collected_project_entry.get(project),
-                    run=run,
-                    cache={},
-                    deadline=deadline,
-                    cluster_zones=cluster_zones,
-                ): project
-                for project in projects
-            }
-            for future in as_completed(futures):
-                project = futures[future]
-                try:
-                    uncovered_by_name.update(future.result())
-                except Exception as exc:  # noqa: BLE001 -- optional enrichment must not abort the fleet manifest
-                    _record_project_crash(project, exc)
+                    ): project
+                    for project in projects
+                }
+                for future in as_completed(futures):
+                    project = futures[future]
+                    try:
+                        uncovered_by_name.update(future.result())
+                    except Exception as exc:  # noqa: BLE001 -- optional enrichment must not abort the fleet manifest
+                        _record_project_crash(project, exc)
 
-    return [uncovered_by_name[name] for name in sorted(uncovered_by_name)]
+        return [uncovered_by_name[name] for name in sorted(uncovered_by_name)]
+    finally:
+        for entry in project_entries:
+            for cand in entry.get("candidates") or []:
+                if isinstance(cand, dict):
+                    cand.pop(ROLLUP_ADDRESS_MEMBERS_KEY, None)
 
 
 def collect_fleet(project: str | None = None, *, run: RunFn = default_run, session: SessionFn = None, max_workers: int | None = None, now: datetime | None = None, workspace: Path | None = None, project_budget_s: float = PROJECT_READ_DEADLINE_S) -> dict:

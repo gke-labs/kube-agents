@@ -10126,5 +10126,92 @@ class RecommenderCorroborationTest(unittest.TestCase):
             inst_rec_name,
         )
 
+    def test_rolled_up_idle_address_queries_member_locations_and_attaches_corroboration(self):
+        addresses = [
+            {
+                "name": f"idle-us-{i}",
+                "address": f"34.1.0.{i + 1}",
+                "addressType": "EXTERNAL",
+                "status": "RESERVED",
+                "creationTimestamp": "2026-01-01T00:00:00Z",
+                "region": "https://www.googleapis.com/compute/v1/projects/acme/regions/us-central1",
+            }
+            for i in range(6)
+        ] + [
+            {
+                "name": f"idle-eu-{i}",
+                "address": f"35.2.0.{i + 1}",
+                "addressType": "EXTERNAL",
+                "status": "RESERVED",
+                "creationTimestamp": "2026-01-01T00:00:00Z",
+                "region": "https://www.googleapis.com/compute/v1/projects/acme/regions/europe-west1",
+            }
+            for i in range(4)
+        ]
+        hits = fw.check_idle_address(addresses, set(), project=self.PROJECT, now=NOW)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["object"], f"Project/{self.PROJECT}")
+        cand = fw._emit("idle-address", hits[0])
+        proj_entry = {
+            "name": f"project/{self.PROJECT}",
+            "project": self.PROJECT,
+            "location": "global",
+            "outcome": "collected",
+            "candidates": [cand],
+        }
+        us_rec = {
+            "name": "projects/123/locations/us-central1/recommenders/google.compute.address.IdleResourceRecommender/recommendations/addr-us-0",
+            "recommenderSubtype": "IDLE_RESOURCE",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-7, 300_000_000),
+            "content": {
+                "overview": {
+                    "resource": "//compute.googleapis.com/projects/acme/regions/us-central1/addresses/idle-us-0",
+                }
+            },
+        }
+        eu_rec = {
+            "name": "projects/123/locations/europe-west1/recommenders/google.compute.address.IdleResourceRecommender/recommendations/addr-eu-1",
+            "recommenderSubtype": "IDLE_RESOURCE",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-7, 300_000_000),
+            "content": {
+                "overview": {
+                    "resource": "//compute.googleapis.com/projects/acme/regions/europe-west1/addresses/idle-eu-1",
+                }
+            },
+        }
+        other_rec = {
+            "name": "projects/123/locations/us-central1/recommenders/google.compute.address.IdleResourceRecommender/recommendations/addr-other",
+            "recommenderSubtype": "IDLE_RESOURCE",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-7, 300_000_000),
+            "content": {
+                "overview": {
+                    "resource": "//compute.googleapis.com/projects/acme/regions/us-central1/addresses/not-in-rollup",
+                }
+            },
+        }
+        queried_locations = []
+
+        def fake_run(argv, **kwargs):
+            rec_id = argv[argv.index("--recommender") + 1]
+            loc = argv[argv.index("--location") + 1]
+            self.assertEqual(rec_id, fw.RECOMMENDER_COMPUTE_ADDRESS_IDLE)
+            queried_locations.append(loc)
+            if loc == "us-central1":
+                return run_of(0, json.dumps([us_rec, other_rec]))
+            if loc == "europe-west1":
+                return run_of(0, json.dumps([eu_rec]))
+            return run_of(0, "[]")
+
+        uncovered = fw.enrich_manifest_with_recommender([], [proj_entry], run=fake_run)
+        self.assertEqual(sorted(queried_locations), ["europe-west1", "us-central1"])
+        corr = proj_entry["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]
+        self.assertIsInstance(corr, list)
+        self.assertEqual(sorted(c["recommendation"] for c in corr), [eu_rec["name"], us_rec["name"]])
+        self.assertEqual([u["name"] for u in uncovered], [other_rec["name"]])
+        self.assertNotIn(fw.ROLLUP_ADDRESS_MEMBERS_KEY, proj_entry["candidates"][0])
+
 if __name__ == "__main__":
     unittest.main()

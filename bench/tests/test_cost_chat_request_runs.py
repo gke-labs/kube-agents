@@ -255,6 +255,40 @@ def _price_patterns() -> list[str]:
             "  unrelated cluster estimate: 500 USD/month",
             True,
         ),
+        # Unchecked post-saving tail must not swallow an invented USD figure ahead of the real saving.
+        (
+            "- projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1\n"
+            "  saving 500 USD (59.43 USD/month)",
+            True,
+        ),
+        # Wrapped branch must not cross list, heading, or table-row boundaries.
+        (
+            "- Corroboration: projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1\n"
+            "- Total cluster saving: 500 USD/month",
+            True,
+        ),
+        (
+            "1. Corroboration: projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1\n"
+            "2. Total cluster saving: 500 USD/month",
+            True,
+        ),
+        # Same-line branch must not cross a semicolon into an unrelated clause.
+        (
+            "Corroboration: projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1; "
+            "deleting idle-batch-pool saves 500 USD/month",
+            True,
+        ),
+        # Long audit_report.py uncovered-recommendations table rows (two 120-char cells) must pass.
+        (
+            "| `projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1` | "
+            f"`{'S' * 120}` | `{'T' * 120}` | 59.43 USD/month |",
+            False,
+        ),
     ],
 )
 def test_price_check_catches_a_percentage_saving(reply, flagged):

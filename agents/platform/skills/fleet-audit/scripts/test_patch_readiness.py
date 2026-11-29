@@ -4588,5 +4588,60 @@ class DiagnosisInsightCorroborationTest(unittest.TestCase):
         self.assertNotIn(pr.CORROBORATION_KEY, pa2)
         self.assertNotIn(pr.CORROBORATION_KEY, fb2)
 
+    def test_unclaimed_insights_reach_fallback_when_pool_candidate_claims_only_its_own(self):
+        """A pool candidate claiming its own node-pool insight must not drop unclaimed webhook or other-pool insights."""
+        pool_a_insight = {
+            "name": "projects/p1/locations/us-central1/insightTypes/google.container.DiagnosisInsight/insights/ins-pool-a",
+            "insightSubtype": "NODE_IMAGE_DEPRECATED",
+            "severity": "HIGH",
+            "stateInfo": {"state": "ACTIVE"},
+            "description": "pool-a upgrade issue.",
+            "targetResources": [
+                "//container.googleapis.com/projects/p1/locations/us-central1/clusters/c1/nodePools/pool-a"
+            ],
+            "content": {},
+        }
+        pool_b_insight = {
+            "name": "projects/p1/locations/us-central1/insightTypes/google.container.DiagnosisInsight/insights/ins-pool-b",
+            "insightSubtype": "NODE_IMAGE_DEPRECATED",
+            "severity": "HIGH",
+            "stateInfo": {"state": "ACTIVE"},
+            "description": "pool-b upgrade issue.",
+            "targetResources": [
+                "//container.googleapis.com/projects/p1/locations/us-central1/clusters/c1/nodePools/pool-b"
+            ],
+            "content": {},
+        }
+        webhook_insight = {
+            "name": "projects/p1/locations/us-central1/insightTypes/google.container.DiagnosisInsight/insights/ins-webhook",
+            "insightSubtype": "BLOCKING_WEBHOOK",
+            "severity": "HIGH",
+            "stateInfo": {"state": "ACTIVE"},
+            "description": "Admission webhook blocks upgrades.",
+            "targetResources": [
+                "//container.googleapis.com/projects/p1/locations/us-central1/clusters/c1"
+            ],
+            "content": {},
+        }
+        entry = self._entry(
+            "c1",
+            [
+                {"check": "no-autoupgrade", "object": "NodePool/pool-a", "excerpt": "autoupgrade off"},
+                {"check": "no-channel", "object": "Cluster/c1", "excerpt": "static channel"},
+            ],
+        )
+        pr.enrich_entries_with_diagnosis_insights(
+            [entry],
+            run=lambda argv, **kw: run_of(0, json.dumps([pool_a_insight, pool_b_insight, webhook_insight])),
+        )
+        pool_a_cand, fallback_cand = entry["candidates"]
+        self.assertEqual(pool_a_cand[pr.CORROBORATION_KEY]["insight"], pool_a_insight["name"])
+        fallback_corr = fallback_cand[pr.CORROBORATION_KEY]
+        self.assertIsInstance(fallback_corr, list)
+        self.assertEqual(
+            sorted(c["insight"] for c in fallback_corr),
+            [pool_b_insight["name"], webhook_insight["name"]],
+        )
+
 if __name__ == "__main__":
     unittest.main()

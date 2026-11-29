@@ -2489,14 +2489,14 @@ def _enrich_project_diagnosis_insights(
             for name in (_candidate_node_pool_name(c),)
             if name
         }
-        attached_any = False
+        claimed_insights: set[str] = set()
         for candidate in candidates:
             if not isinstance(candidate, dict):
                 continue
             check = candidate.get("check")
             if check == UPGRADE_BLOCKED_CHECK:
                 _merge_corroboration(candidate, matched)
-                attached_any = True
+                claimed_insights.update(str(item.get("insight") or "") for item in matched)
             elif check == MASTER_BEHIND_CHECK:
                 relevant = [
                     item
@@ -2512,7 +2512,7 @@ def _enrich_project_diagnosis_insights(
                 ]
                 if relevant:
                     _merge_corroboration(candidate, relevant)
-                    attached_any = True
+                    claimed_insights.update(str(item.get("insight") or "") for item in relevant)
             elif check in CORROBORATION_POOL_CHECKS:
                 pool_name = _candidate_node_pool_name(candidate)
                 relevant = [
@@ -2523,11 +2523,12 @@ def _enrich_project_diagnosis_insights(
                 ]
                 if relevant:
                     _merge_corroboration(candidate, relevant)
-                    attached_any = True
-        if not attached_any:
+                    claimed_insights.update(str(item.get("insight") or "") for item in relevant)
+        unclaimed = [item for item in matched if str(item.get("insight") or "") not in claimed_insights]
+        if unclaimed:
             for candidate in candidates:
                 if isinstance(candidate, dict) and candidate.get("check") in CORROBORATION_FALLBACK_CHECKS:
-                    _merge_corroboration(candidate, matched)
+                    _merge_corroboration(candidate, unclaimed)
 
 
 def enrich_entries_with_diagnosis_insights(
