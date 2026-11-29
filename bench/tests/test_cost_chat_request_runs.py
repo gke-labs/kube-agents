@@ -289,6 +289,38 @@ def _price_patterns() -> list[str]:
             f"`{'S' * 120}` | `{'T' * 120}` | 59.43 USD/month |",
             False,
         ),
+        # Pinned regressions: comma, em-dash, and colon are breaks (invented prose fails);
+        # JSON-derived `monthly saving:` and 300-char audit_report.py subtypes pass.
+        (
+            "Corroboration: `projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1`, "
+            "and deleting `idle-batch-pool` saves 500 USD/month.",
+            True,
+        ),
+        (
+            "Corroboration: `projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1` — "
+            "total waste is 500 USD/month",
+            True,
+        ),
+        (
+            "Corroboration: `projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1`: "
+            "total waste is 500 USD/month",
+            True,
+        ),
+        (
+            "- `projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1` "
+            "(`CHANGE_MACHINE_TYPE`; monthly saving: 59.43 USD/month)",
+            False,
+        ),
+        (
+            "- **Corroboration (Cloud Recommender):** `projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1` "
+            f"({'S' * 300}; stated monthly saving: 59.43 USD/month)",
+            False,
+        ),
     ],
 )
 def test_price_check_catches_a_percentage_saving(reply, flagged):
