@@ -7,7 +7,7 @@ docs/designs/fleet-audit-collector-manifest.md, which `audit_report.py finish
 --manifest-file` cross-checks the published document against.
 
 **Scope: three streams' check tables in full.** `obtainability-audit`'s
-thirty-check roster (§3.1–§3.30 of `governance/obtainability_audit_sop.md`),
+thirty-one-check roster (§3.1–§3.31 of `governance/obtainability_audit_sop.md`),
 `compliance-audit`'s twenty-two-check roster (§2.1–§2.22 of
 `governance/compliance_audit_sop.md`), and `ai-security-audit`'s six-check
 roster (§3.1–§3.6 of `governance/ai_security_audit_sop.md`). Every check the
@@ -20,9 +20,9 @@ so their candidates carry a marker that keeps the automatic sweep from
 opening them (`TRIAGE_BY_SLUG`). Other streams have their own
 collectors (`fleet_drift.py`, `patch_readiness.py`) or none. The three streams
 collect in different shapes: obtainability answers most checks from one
-workload dump plus supplemental CRD and node-pool reads for §3.24/§3.26/§3.29,
+workload dump plus supplemental CRD and node-pool reads for §3.24/§3.26/§3.30,
 Cloud Monitoring boot-disk/log-throughput and Cloud Logging kubelet rotation
-reads for §3.29 on Standard clusters, a pod
+reads for §3.30 on Standard clusters, a pod
 read for §3.28 that is issued only when a workload is short of available pods
 or mid-rollout, and the reads its declaration fields need; compliance issues
 several distinct `kubectl` and `gcloud` reads per cluster, seven of them
@@ -224,7 +224,7 @@ SERVICEENTRY_HOST_COLLISION_SLUG = "serviceentry-host-collision"
 # alert's triage does.
 IMAGE_PULL_FAILING_SLUG = "image-pull-failing"
 IMAGE_PULL_TRIAGE = "image-pull"
-# §3.29: changing node-pool boot disk type/size or kubelet log-rotation config
+# §3.30: changing node-pool boot disk type/size or kubelet log-rotation config
 # recreates nodes and requires an operator-planned rollout.
 BOOT_DISK_LOG_THROUGHPUT_SLUG = "boot-disk-log-throughput"
 BOOT_DISK_SIZING_TRIAGE = "boot-disk-sizing"
@@ -238,10 +238,10 @@ TRIAGE_BY_SLUG = {
     BOOT_DISK_LOG_THROUGHPUT_SLUG: BOOT_DISK_SIZING_TRIAGE,
 }
 
-# §3.29 (`boot-disk-log-throughput`): GCE boot-disk performance ceilings,
+# §3.30 (`boot-disk-log-throughput`): GCE boot-disk performance ceilings,
 # Cloud Monitoring throughput/ephemeral-storage reads, Cloud Logging kubelet
 # rotation-stall reads, kubeletConfig log-rotation budget, and GKE 1.34
-# pd-standard page-cache regression advisory.
+# pd-standard page-cache regression advisory note.
 DISK_TYPE_PD_STANDARD = "pd-standard"
 DISK_TYPE_PD_BALANCED = "pd-balanced"
 DISK_TYPE_PD_SSD = "pd-ssd"
@@ -285,9 +285,10 @@ DEFAULT_CONTAINER_LOG_MAX_SIZE_LABEL = "10Mi"
 DEFAULT_CONTAINER_LOG_MAX_FILES = 5
 GKE_LOG_CACHE_REGRESSION_MAJOR = 1
 GKE_LOG_CACHE_REGRESSION_MINOR = 34
-# Keep as None while no single fixed 1.34 patch build is pinned across all GKE
-# channels; setting a (major, minor, patch, build) tuple narrows the advisory
-# to versions strictly earlier than that build.
+# Contextual advisory note on GKE 1.34 pd-standard pools: kept as a note on
+# findings triggered by throughput, ephemeral-storage, DiskPressure, or
+# rotation-stall signals rather than a standalone minor finding, because no
+# single fixed 1.34 patch build is pinned across all GKE channels.
 GKE_LOG_CACHE_FIXED_VERSION: tuple[int, int, int, int] | None = None
 GKE_VERSION_RE = re.compile(
     r"^v?(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)(?:-gke\.(?P<build>\d+))?"
@@ -368,11 +369,6 @@ _IMPACT_BOOT_DISK_THROUGHPUT = (
     "Measured per-node boot-disk or logging write throughput exceeds half of "
     "this pool's sustained boot-disk ceiling, leaving insufficient I/O headroom "
     "for kubelet log rotation and risking DiskPressure pod evictions under load."
-)
-_IMPACT_BOOT_DISK_134_ADVISORY = (
-    "This pd-standard node pool runs GKE 1.34, where logging-agent page-cache "
-    "drops turn kubelet log compression into cold reads on a disk whose IOPS "
-    "and throughput scale linearly with size."
 )
 
 # §3.26 (`ingress-gateway-healthcheck-mismatch`): in-cluster cross-check of
@@ -6729,7 +6725,7 @@ def check_missing_ephemeral_storage_limit(workload: dict, context: dict) -> dict
 # obtainability-audit §3.31 (`boot-disk-log-throughput`): node-pool boot-disk
 # sizing against measured log/disk write throughput, kubelet log-rotation
 # stalls, DiskPressure conditions, containerLogMaxSize x containerLogMaxFiles
-# bounds, and GKE 1.34 pd-standard page-cache regression advisory.
+# bounds, and GKE 1.34 pd-standard page-cache regression advisory note.
 # --------------------------------------------------------------------------- #
 
 
@@ -7144,9 +7140,18 @@ def _read_kubelet_rotation_logs(
     location: str,
     *,
     run: RunFn,
-) -> tuple[dict[str, set[str]], str, str | None]:
-    """Read 24h Cloud Logging entries for kubelet log-rotation stalls on cluster nodes."""
-    filter_text = KUBELET_LOG_FILTER_TEMPLATE.format(cluster=cluster_name, location=location)
+    filter_override: str | None = None,
+) -> tuple[dict[str, set[str]], str, str | None, bool]:
+    """Read 24h Cloud Logging entries for kubelet log-rotation stalls on cluster nodes.
+
+    Returns ``(stalls_by_node, cmd, error_or_None, truncated)`` where
+    ``truncated`` is True when the query hit ``KUBELET_LOG_LIMIT`` entries.
+    """
+    filter_text = (
+        filter_override
+        if filter_override is not None
+        else KUBELET_LOG_FILTER_TEMPLATE.format(cluster=cluster_name, location=location)
+    )
     argv = [
         "gcloud", "logging", "read", filter_text,
         "--project", project,
@@ -7166,21 +7171,21 @@ def _read_kubelet_rotation_logs(
                 timeout_s=KUBELET_LOG_TIMEOUT_S,
             )
         except lr.ReadTimedOut as exc:
-            return {}, cmd, f"Cloud Logging relay timed out ({exc})"
+            return {}, cmd, f"Cloud Logging relay timed out ({exc})", False
 
     if stdout is None:
         result = run(argv, timeout=KUBELET_LOG_TIMEOUT_S)
         if result.rc != 0:
             stderr = result.stderr.strip()[:ERROR_EXCERPT_CHARS] or "no stderr"
-            return {}, cmd, f"`gcloud logging read` exited {result.rc} ({stderr})"
+            return {}, cmd, f"`gcloud logging read` exited {result.rc} ({stderr})", False
         stdout = result.stdout
 
     try:
         parsed = json.loads(stdout) if stdout.strip() else []
     except ValueError:
-        return {}, cmd, "`gcloud logging read` returned non-JSON output"
+        return {}, cmd, "`gcloud logging read` returned non-JSON output", False
     if not isinstance(parsed, list):
-        return {}, cmd, "`gcloud logging read` returned output that is not a JSON list"
+        return {}, cmd, "`gcloud logging read` returned output that is not a JSON list", False
 
     stalls: dict[str, set[str]] = {}
     for entry in parsed:
@@ -7208,7 +7213,41 @@ def _read_kubelet_rotation_logs(
             matched.add(KUBELET_NO_SPACE_PHRASE)
         if matched:
             stalls.setdefault(node_name, set()).update(matched)
-    return stalls, cmd, None
+    return stalls, cmd, None, len(parsed) >= KUBELET_LOG_LIMIT
+
+
+def _attribute_replaced_stalls(
+    pools: list[dict],
+    cluster_name: str,
+    live_node_names: set[str],
+    rotation_stalls: dict[str, set[str]],
+) -> dict[str, list[tuple[str, set[str]]]]:
+    """Attribute 24h rotation-stall logs from replaced/auto-repaired nodes to at
+    most one pool: longest matching `gke-<cluster>-<pool>-` prefix whose tail
+    fits GKE's `<hash>-<suffix>` form (at most one hyphen)."""
+    replaced_stalls_by_pool: dict[str, list[tuple[str, set[str]]]] = {}
+    if not (cluster_name and rotation_stalls):
+        return replaced_stalls_by_pool
+    pool_prefixes = sorted(
+        (
+            (p_name, GKE_NODE_NAME_PREFIX_TEMPLATE.format(cluster=cluster_name, pool=p_name))
+            for p in pools
+            if isinstance(p, dict)
+            for p_name in [str(p.get("name") or "").strip()]
+            if p_name
+        ),
+        key=lambda item: (-len(item[0]), item[0]),
+    )
+    for stalled_node, phrases in rotation_stalls.items():
+        if stalled_node in live_node_names:
+            continue
+        for p_name, prefix in pool_prefixes:
+            if stalled_node.startswith(prefix):
+                tail = stalled_node[len(prefix) :]
+                if tail and tail.count("-") <= GKE_NODE_TAIL_MAX_HYPHENS:
+                    replaced_stalls_by_pool.setdefault(p_name, []).append((stalled_node, phrases))
+                break
+    return replaced_stalls_by_pool
 
 
 def _collect_boot_disk_signals(
@@ -7223,7 +7262,7 @@ def _collect_boot_disk_signals(
     monitoring_session=None,
     boot_disk_cache: _BootDiskMonitoringCache | None = None,
 ) -> None:
-    """Gather node-pool boot-disk telemetry (Monitoring + Logging) for §3.29."""
+    """Gather node-pool boot-disk telemetry (Monitoring + Logging) for §3.30."""
     if not node_pools_loaded:
         commands.pop(BOOT_DISK_LOG_THROUGHPUT_SLUG, None)
         context.setdefault("unevaluated", {})[BOOT_DISK_LOG_THROUGHPUT_SLUG] = (
@@ -7234,12 +7273,18 @@ def _collect_boot_disk_signals(
 
     pools = context.get("node_pools") or []
     nodes = context.get("nodes") or []
-    node_names = {
-        str((n.get("metadata") or {}).get("name") or "").strip()
-        for n in nodes
-        if isinstance(n, dict)
-    }
-    node_names.discard("")
+    node_names: set[str] = set()
+    nodes_by_pool_names: dict[str, set[str]] = {}
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        n_name = str((node.get("metadata") or {}).get("name") or "").strip()
+        if not n_name:
+            continue
+        node_names.add(n_name)
+        pname = str(((node.get("metadata") or {}).get("labels") or {}).get(NODE_POOL_LABEL) or "").strip()
+        if pname:
+            nodes_by_pool_names.setdefault(pname, set()).add(n_name)
 
     context["boot_disk_cluster_name"] = cluster["name"]
     context["boot_disk_metrics"] = {
@@ -7263,12 +7308,97 @@ def _collect_boot_disk_signals(
         session=monitoring_session,
         cache=boot_disk_cache,
     )
-    stalls, log_cmd, log_err = _read_kubelet_rotation_logs(
+    stalls, log_cmd, log_err, log_truncated = _read_kubelet_rotation_logs(
         cluster["project"],
         cluster["name"],
         cluster["location"],
         run=run,
     )
+    log_cmds = [log_cmd] if log_cmd else []
+
+    # When the cluster-wide log query hits KUBELET_LOG_LIMIT, one noisy stalling
+    # node can push earlier stalls on other node pools out of the 50-entry window.
+    # Run targeted per-pool follow-up queries for every active pool not yet
+    # confirmed to have a stall, excluding longer-prefix sibling pools, and fail
+    # closed if a follow-up still hits the cap without confirming that pool.
+    if not log_err and log_truncated:
+        all_pool_names = [
+            p_name
+            for p in pools
+            if isinstance(p, dict)
+            for p_name in [str(p.get("name") or "").strip()]
+            if p_name
+        ]
+        active_pools = [
+            p_name
+            for p in pools
+            if isinstance(p, dict)
+            for p_name in [str(p.get("name") or "").strip()]
+            if p_name
+            and (
+                (p.get("status") in _AUDITABLE_NODE_POOL_STATUSES)
+                or (not p.get("status") and bool(nodes_by_pool_names.get(p_name)))
+            )
+        ]
+        replaced_map = _attribute_replaced_stalls(pools, cluster["name"], node_names, stalls)
+        uncovered_pools = [
+            p_name
+            for p_name in active_pools
+            if not any(n in stalls for n in nodes_by_pool_names.get(p_name, ()))
+            and not replaced_map.get(p_name)
+        ]
+        base_filter = KUBELET_LOG_FILTER_TEMPLATE.format(
+            cluster=cluster["name"], location=cluster["location"]
+        )
+        for p_name in uncovered_pools:
+            prefix = GKE_NODE_NAME_PREFIX_TEMPLATE.format(cluster=cluster["name"], pool=p_name)
+            longer_prefixes = sorted(
+                {
+                    GKE_NODE_NAME_PREFIX_TEMPLATE.format(cluster=cluster["name"], pool=other)
+                    for other in all_pool_names
+                    if other != p_name
+                    and GKE_NODE_NAME_PREFIX_TEMPLATE.format(cluster=cluster["name"], pool=other).startswith(prefix)
+                }
+            )
+            extra_nodes = sorted(
+                n for n in nodes_by_pool_names.get(p_name, ()) if not n.startswith(prefix)
+            )
+            if extra_nodes:
+                node_clauses = [f'resource.labels.node_name:"{prefix}"'] + [
+                    f'resource.labels.node_name="{n}"' for n in extra_nodes
+                ]
+                pool_filter = f"{base_filter} AND ({' OR '.join(node_clauses)})"
+            else:
+                pool_filter = f'{base_filter} AND resource.labels.node_name:"{prefix}"'
+            for lp in longer_prefixes:
+                pool_filter += f' AND NOT resource.labels.node_name:"{lp}"'
+
+            p_stalls, p_cmd, p_err, p_truncated = _read_kubelet_rotation_logs(
+                cluster["project"],
+                cluster["name"],
+                cluster["location"],
+                run=run,
+                filter_override=pool_filter,
+            )
+            if p_cmd:
+                log_cmds.append(p_cmd)
+            if p_err:
+                log_err = p_err
+                break
+            for stalled_node, phrases in p_stalls.items():
+                stalls.setdefault(stalled_node, set()).update(phrases)
+            if p_truncated:
+                updated_replaced = _attribute_replaced_stalls(pools, cluster["name"], node_names, stalls)
+                confirmed = any(n in stalls for n in nodes_by_pool_names.get(p_name, ())) or bool(
+                    updated_replaced.get(p_name)
+                )
+                if not confirmed:
+                    log_err = (
+                        f"kubelet rotation log query for pool {p_name} hit the "
+                        f"{KUBELET_LOG_LIMIT}-entry cap without confirming pool status"
+                    )
+                    break
+
     context["boot_disk_metrics"] = metrics
     context["kubelet_rotation_stalls"] = stalls
 
@@ -7288,7 +7418,7 @@ def _collect_boot_disk_signals(
         )
         return
 
-    cmd_parts = [part for part in (node_pools_cmd, mon_cmd, log_cmd) if part]
+    cmd_parts = [part for part in (node_pools_cmd, mon_cmd, *log_cmds) if part]
     commands[BOOT_DISK_LOG_THROUGHPUT_SLUG] = _record(
         "; ".join(cmd_parts),
         Run([], 0, json.dumps({"pools": len(pools), "stalls": len(stalls)}), "", 0.0),
@@ -7296,9 +7426,10 @@ def _collect_boot_disk_signals(
 
 
 def check_boot_disk_log_throughput(context: dict) -> list[dict]:
-    """Cluster-scoped (§3.29): size node boot disks against measured log/disk
-    write throughput and flag kubelet log-rotation stalls, DiskPressure, unset
-    kubelet log bounds on high-throughput pools, and GKE 1.34 pd-standard pools."""
+    """Cluster-scoped (§3.30): size node boot disks against measured log/disk
+    write throughput and flag kubelet log-rotation stalls, DiskPressure, and
+    unset kubelet log bounds on high-throughput pools (attaching the GKE 1.34
+    pd-standard page-cache advisory note when a finding fires)."""
     if context.get(CONTEXT_AUTOPILOT):
         return []
     pools = context.get("node_pools") or []
@@ -7324,30 +7455,9 @@ def check_boot_disk_log_throughput(context: dict) -> list[dict]:
         if pname:
             nodes_by_pool.setdefault(pname, []).append(node)
 
-    # Attribute 24h rotation-stall logs from replaced/auto-repaired nodes to at
-    # most one pool: longest matching `gke-<cluster>-<pool>-` prefix whose tail
-    # fits GKE's `<hash>-<suffix>` form (at most one hyphen).
-    replaced_stalls_by_pool: dict[str, list[tuple[str, set[str]]]] = {}
-    if cluster_name and rotation_stalls:
-        pool_prefixes = sorted(
-            (
-                (p_name, GKE_NODE_NAME_PREFIX_TEMPLATE.format(cluster=cluster_name, pool=p_name))
-                for p in pools
-                if isinstance(p, dict)
-                for p_name in [str(p.get("name") or "").strip()]
-                if p_name
-            ),
-            key=lambda item: (-len(item[0]), item[0]),
-        )
-        for stalled_node, phrases in rotation_stalls.items():
-            if stalled_node in live_node_names:
-                continue
-            for p_name, prefix in pool_prefixes:
-                if stalled_node.startswith(prefix):
-                    tail = stalled_node[len(prefix) :]
-                    if tail and tail.count("-") <= GKE_NODE_TAIL_MAX_HYPHENS:
-                        replaced_stalls_by_pool.setdefault(p_name, []).append((stalled_node, phrases))
-                    break
+    replaced_stalls_by_pool = _attribute_replaced_stalls(
+        pools, cluster_name, live_node_names, rotation_stalls
+    )
 
     hits: list[dict] = []
     for pool in pools:
@@ -7402,15 +7512,18 @@ def check_boot_disk_log_throughput(context: dict) -> list[dict]:
         disk_pressure_nodes: list[str] = []
         stall_nodes: list[str] = []
         stall_phrases: set[str] = set()
-        disk_peak_rate: float | None = None
-        disk_peak_node = ""
-        log_peak_rate: float | None = None
-        log_peak_node = ""
+        peak_rate_mb_s: float | None = None
+        peak_node = ""
+        metric_source = ""
         peak_ephemeral_bytes = 0.0
         peak_ephemeral_node = ""
         ephemeral_watermark_breach = False
         fallback_eph_capacity = float(disk_size_gb) * BYTES_PER_GIB if disk_size_gb > 0 else 0.0
 
+        # Order-independent per-node metric selection: take primary boot-disk
+        # write rate when present for that node, otherwise fall back to its
+        # logging byte_count rate, then pick the pool-wide peak (tie-breaking on
+        # node name).
         for node in pool_nodes:
             n_name = str((node.get("metadata") or {}).get("name") or "").strip()
             if not n_name:
@@ -7420,19 +7533,27 @@ def check_boot_disk_log_throughput(context: dict) -> list[dict]:
             if n_name in rotation_stalls:
                 stall_nodes.append(n_name)
                 stall_phrases.update(rotation_stalls[n_name])
+            node_rate: float | None = None
+            node_source = ""
             if n_name in disk_rates:
-                rate = disk_rates[n_name]
-                if disk_peak_rate is None or rate > disk_peak_rate:
-                    disk_peak_rate = rate
-                    disk_peak_node = n_name
-            if n_name in log_rates:
-                rate = log_rates[n_name]
-                if log_peak_rate is None or rate > log_peak_rate:
-                    log_peak_rate = rate
-                    log_peak_node = n_name
+                node_rate = disk_rates[n_name]
+                node_source = DISK_WRITE_BYTES_METRIC
+            elif n_name in log_rates:
+                node_rate = log_rates[n_name]
+                node_source = LOGGING_BYTE_COUNT_METRIC
+            if node_rate is not None and (
+                peak_rate_mb_s is None
+                or node_rate > peak_rate_mb_s
+                or (node_rate == peak_rate_mb_s and n_name < peak_node)
+            ):
+                peak_rate_mb_s = node_rate
+                peak_node = n_name
+                metric_source = node_source
             if n_name in ephemeral_used:
                 used = ephemeral_used[n_name]
-                if used > peak_ephemeral_bytes:
+                if used > peak_ephemeral_bytes or (
+                    used == peak_ephemeral_bytes and (not peak_ephemeral_node or n_name < peak_ephemeral_node)
+                ):
                     peak_ephemeral_bytes = used
                     peak_ephemeral_node = n_name
                 cap_raw = ((node.get("status") or {}).get("capacity") or {}).get("ephemeral-storage")
@@ -7443,22 +7564,6 @@ def check_boot_disk_log_throughput(context: dict) -> list[dict]:
         for stalled_node, phrases in replaced_stalls_by_pool.get(pool_name, ()):
             stall_nodes.append(stalled_node)
             stall_phrases.update(phrases)
-
-        # Order-independent metric selection: prefer primary boot-disk writes
-        # across the whole pool, falling back to logging byte_count only when
-        # no node in the pool has a boot-disk write reading.
-        if disk_peak_rate is not None:
-            peak_rate_mb_s = disk_peak_rate
-            peak_node = disk_peak_node
-            metric_source = DISK_WRITE_BYTES_METRIC
-        elif log_peak_rate is not None:
-            peak_rate_mb_s = log_peak_rate
-            peak_node = log_peak_node
-            metric_source = LOGGING_BYTE_COUNT_METRIC
-        else:
-            peak_rate_mb_s = None
-            peak_node = ""
-            metric_source = ""
 
         disk_pressure_nodes.sort()
         stall_nodes.sort()
@@ -7472,18 +7577,15 @@ def check_boot_disk_log_throughput(context: dict) -> list[dict]:
 
         advisory_134 = is_gke_134_page_cache_advisory(pool_version, disk_type)
 
-        if not (disk_pressure_nodes or stall_nodes or throughput_breach or ephemeral_watermark_breach or advisory_134):
+        if not (disk_pressure_nodes or stall_nodes or throughput_breach or ephemeral_watermark_breach):
             continue
 
         if disk_pressure_nodes or stall_nodes or ephemeral_watermark_breach:
             severity = SEVERITY_CRITICAL
             impact = _IMPACT_BOOT_DISK_STALL
-        elif throughput_breach:
+        else:
             severity = SEVERITY_MAJOR
             impact = _IMPACT_BOOT_DISK_THROUGHPUT
-        else:
-            severity = SEVERITY_MINOR
-            impact = _IMPACT_BOOT_DISK_134_ADVISORY
 
         parts: list[str] = []
         if ceiling is not None:

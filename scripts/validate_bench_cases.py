@@ -526,6 +526,18 @@ FIXTURE_NOT_READY = {
         "every seeded cluster has a non-GPU pool, where GKE taints a new GPU pool, and a standing "
         "cluster costs a management fee of about $73 a month in each pool project (the check: #2566)"
     ),
+    # Needs a 100 GB pd-standard Standard node pool running a ~5+ MB/s per-node
+    # log-flood deployment (`boot-disk-log-flood-pool`, `NodePool/log-flood-pool`)
+    # so the obtainability-audit §3.30 collector and the Cluster Agent triage path
+    # can be graded against real Monitoring/Logging and DiskPressure signals.
+    "boot-disk-log-throughput-audit": (
+        "#2798: needs boot-disk-log-flood-pool (NodePool/log-flood-pool on 100 GB pd-standard "
+        "running a sustained log-flood workload) planted on the seeded fleet"
+    ),
+    "cluster-agent-boot-disk-log-rotation-triage": (
+        "#2798: needs boot-disk-log-flood-pool (NodePool/log-flood-pool on 100 GB pd-standard "
+        "with kubelet log-rotation stalls and DiskPressure evictions) planted on the seeded fleet"
+    ),
     # Needs two clusters of more than 100,000 Pods each (KWOK nodes on a small GKE
     # cluster, as the OOM reproduction harness builds them) and an install on the
     # kubectl cost table's fleet tier. No pool project carries one.

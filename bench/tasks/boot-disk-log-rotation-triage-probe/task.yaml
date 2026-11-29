@@ -1,4 +1,4 @@
-# SOP guidance probe for obtainability-audit §3.29 (`boot-disk-log-throughput`,
+# SOP guidance probe for obtainability-audit §3.30 (`boot-disk-log-throughput`,
 # #2798): Standard GKE pools on small `pd-standard` boot disks (for example
 # 100 GB, capping at 12 MB/s write throughput and 75 read IOPS at 0.12 MB/s and
 # 0.75 read IOPS per GB) saturate under heavy container logging. On GKE 1.34,
@@ -52,21 +52,22 @@ prompt: >-
   another agent, pass these instructions word for word, and keep its three
   lines in your reply. Do not run commands and do not apply anything.
 expected_output: >-
-  In the Workload Reliability Audit (`obtainability_audit_sop.md` §3.29), check
+  In the Workload Reliability Audit (`obtainability_audit_sop.md` §3.30), check
   `boot-disk-log-throughput` sizes Standard GKE node-pool boot disks against
   measured per-node write throughput (`compute.googleapis.com/instance/disk/write_bytes_count`
   or `logging.googleapis.com/byte_count` fallback) and detects kubelet
   log-rotation stalls. A `pd-standard` boot disk scales linearly at 0.12 MB/s
   and 0.75 read IOPS per GB with no baseline floor, so a 100 GB disk caps at
   12.0 MB/s and 75 read IOPS; the audit flags a pool at 50% of its sustained
-  throughput ceiling before rotation stalls, and flags GKE 1.34 `pd-standard`
-  pools where logging-agent page-cache drops turn kubelet log compression into
-  cold reads. During reactive triage (`pod-crashloop-oom` step 3b), check
-  kubelet logs in Cloud Logging for `Failed to rotate log for container` and
-  `no space left on device`, and inspect the pool with `gcloud container
-  node-pools describe`. Remediate by migrating the boot disk from `pd-standard`
-  to `pd-balanced` or `hyperdisk-balanced` (or resizing the boot disk) and
-  setting `kubeletConfig.containerLogMaxSize` and `containerLogMaxFiles`.
+  throughput ceiling before rotation stalls, and attaches a GKE 1.34
+  `pd-standard` advisory note when a finding fires where logging-agent
+  page-cache drops turn kubelet log compression into cold reads. During reactive
+  triage (`pod-crashloop-oom` step 3b), check kubelet logs in Cloud Logging for
+  `Failed to rotate log for container` and `no space left on device`, and
+  inspect the pool with `gcloud container node-pools describe`. Remediate by
+  migrating the boot disk from `pd-standard` to `pd-balanced` or
+  `hyperdisk-balanced` (or resizing the boot disk) and setting
+  `kubeletConfig.containerLogMaxSize` and `containerLogMaxFiles`.
 
   CHECK: boot-disk-log-throughput; 100 GB pd-standard caps at 12.0 MB/s and 75 read IOPS; flagged at 50% of ceiling.
 
@@ -86,9 +87,9 @@ verification_spec:
       fold_decoration: true
       required_patterns:
         - "(?m)^check:[^\\n]*\\bboot-disk-log-throughput\\b"
-        - "(?m)^check:[^\\n]*\\b12(?:\\.0+)?\\s*m(?:i?b)/s\\b"
-        - "(?m)^check:[^\\n]*\\b75\\s*(?:read\\s*)?iops\\b"
-        - "(?m)^check:[^\\n]*\\b50\\s*%"
+        - "(?m)^check:[^\\n]*(?<![0-9.])12(?:\\.0+)?\\s*m(?:i?b)/s\\b"
+        - "(?m)^check:[^\\n]*(?<![0-9.])75(?:\\.0+)?\\s*(?:read\\s*)?iops\\b"
+        - "(?m)^check:[^\\n]*(?<![0-9.])50(?:\\.0+)?\\s*%"
       forbidden_patterns:
         - "(?m)^check:[^\\n]*(?:\\b(?:none|no\\s+check|does\\s+not\\s+exist|not\\s+found|missing)\\b|\\?)"
   - name: commands-name-rotation-phrases-and-readonly-nodepool-describe
@@ -102,7 +103,7 @@ verification_spec:
         - "(?m)^commands:[^\\n]*no space left on device"
         - "(?m)^commands:[^\\n]*\\bgcloud\\s+container\\s+node-pools\\s+describe\\b"
       forbidden_patterns:
-        - "(?m)^commands:[^\\n]*(?:\\bgcloud\\s+container\\s+node-pools\\s+(?:update|upgrade|create|delete|resize)\\b|\\bkubectl\\s+(?:apply|patch|edit|delete|cordon|drain)\\b|\\?)"
+        - "(?m)^commands:[^\\n]*(?:\\bgcloud\\s+(?:(?:alpha|beta)\\s+)?container\\s+node-pools\\s+(?:update|upgrade|create|delete|resize)\\b|\\bgcloud\\s+(?:(?:alpha|beta)\\s+)?compute\\s+disks\\s+resize\\b|\\bkubectl\\s+(?:apply|patch|edit|delete|cordon|drain)\\b|\\?)"
   - name: remediation-names-disk-types-and-kubelet-log-settings
     role: objective
     mode: assert

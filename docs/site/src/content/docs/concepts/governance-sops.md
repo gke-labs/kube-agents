@@ -46,7 +46,7 @@ The exact cron expressions are on [Reference → Cron jobs](/kube-agents/referen
 
   Two checks inspect Node taints or conditions directly beside the templates: one names a node-networking DaemonSet that a node pool's taint keeps off that pool's nodes, and the ephemeral-storage limit check reads node `DiskPressure` conditions and taints to elevate severity.
 
-  One check evaluates Standard node pools against Cloud Monitoring write throughput and Cloud Logging kubelet logs: it flags pools whose boot-disk log writes pass half the disk ceiling, pools with `DiskPressure` or kubelet log-rotation stalls, and GKE 1.34 `pd-standard` pools.
+  One check evaluates Standard node pools against Cloud Monitoring write throughput and Cloud Logging kubelet logs. It flags pools whose boot-disk log writes pass half the disk ceiling, or that show `DiskPressure`, ephemeral-storage saturation, or kubelet log-rotation stalls, attaching a GKE 1.34 `pd-standard` advisory note when a finding fires.
 
 - **`security_patch_orchestrator_sop.md`**, upgrade and patch readiness. Thirteen checks: control-plane and node-pool versions compared against every version `gcloud container get-server-config` still offers at the cluster's location, and against its release channel's default; node skew against GKE's two-minor ceiling; fleet-wide minor spread; clusters on no release channel; `autoUpgrade`/`autoRepair` off; missing maintenance windows; upgrade-blocking maintenance exclusions; deprecated node image variants; absent upgrade notifications; regional GCE quota headroom (`gcloud compute regions describe`) for each Standard node pool's surge or blue-green upgrade (inapplicable on Autopilot); and fail-closed admission webhooks blocking GKE 1.35+ system CRDs.
 

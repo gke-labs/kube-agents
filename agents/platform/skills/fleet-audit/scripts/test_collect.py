@@ -18485,7 +18485,7 @@ class TestBootDiskLogThroughput(unittest.TestCase):
     """obtainability-audit §3.31 (`boot-disk-log-throughput`): boot-disk ceiling
     formulas, Cloud Monitoring disk/logging write throughput, kubelet rotation
     stall logs, live DiskPressure conditions, kubeletConfig log bounds, GKE 1.34
-    pd-standard advisory, Autopilot inapplicability, and fail-closed errors."""
+    pd-standard advisory note, Autopilot inapplicability, and fail-closed errors."""
 
     SLUG = "boot-disk-log-throughput"
     CLUSTER = {"name": "prod-a", "project": "acme", "location": "us-central1", "autopilot": False}
@@ -18684,16 +18684,26 @@ class TestBootDiskLogThroughput(unittest.TestCase):
         self.assertIn("containerLogMaxSize=10Mi containerLogMaxFiles=5", hit["excerpt"])
         self.assertIn("1.34", hit["excerpt"])
 
-    def test_gke_134_pd_standard_without_breach_fires_minor_advisory(self):
-        ctx = {
+    def test_gke_134_pd_standard_without_breach_stays_clean_and_attaches_note_on_breach(self):
+        ctx_clean = {
             "node_pools": [self._pool("legacy-pool", disk_type="pd-standard", disk_size_gb=500, version="1.34.0-gke.900")],
             "nodes": [self._node("node-1", "legacy-pool")],
             "boot_disk_metrics": {"disk_write_mb_s": {"node-1": 1.0}, "logging_write_mb_s": {}, "ephemeral_used_bytes": {}},
             "kubelet_rotation_stalls": {},
         }
-        (hit,) = collect.check_boot_disk_log_throughput(ctx)
-        self.assertEqual(hit["severity"], "minor")
-        self.assertEqual(hit["impact"], collect._IMPACT_BOOT_DISK_134_ADVISORY)
+        self.assertEqual(collect.check_boot_disk_log_throughput(ctx_clean), [])
+
+        # When a real throughput breach fires on the same 1.34 pd-standard pool,
+        # the advisory note is attached to the finding excerpt.
+        ctx_breach = {
+            "node_pools": [self._pool("legacy-pool", disk_type="pd-standard", disk_size_gb=100, version="1.34.0-gke.900")],
+            "nodes": [self._node("node-1", "legacy-pool")],
+            "boot_disk_metrics": {"disk_write_mb_s": {"node-1": 7.0}, "logging_write_mb_s": {}, "ephemeral_used_bytes": {}},
+            "kubelet_rotation_stalls": {},
+        }
+        (hit,) = collect.check_boot_disk_log_throughput(ctx_breach)
+        self.assertEqual(hit["severity"], "major")
+        self.assertEqual(hit["impact"], collect._IMPACT_BOOT_DISK_THROUGHPUT)
         self.assertIn("page-cache drop regression", hit["excerpt"])
 
     def test_collect_cluster_end_to_end_monitoring_and_logging(self):
@@ -18875,7 +18885,9 @@ class TestBootDiskLogThroughput(unittest.TestCase):
                 self.assertEqual([c for c in res["candidates"] if c["check"] == self.SLUG], [])
 
     def test_order_independent_mixed_metrics_ephemeral_capacity_replaced_node_and_malformed_bootdisk(self):
-        # 1. Mixed disk_rates & log_rates across nodes in one pool is order-independent.
+        # 1. Mixed disk_rates & log_rates across nodes in one pool resolves
+        #    per node (order-independent) so a logging-only breaching node is
+        #    not dropped when a sibling node reports a lower disk-write rate.
         pool = self._pool("mix-pool", disk_type="pd-standard", disk_size_gb=100)
         n_a = self._node("node-a", "mix-pool")
         n_b = self._node("node-b", "mix-pool")
@@ -18888,10 +18900,12 @@ class TestBootDiskLogThroughput(unittest.TestCase):
             },
             "kubelet_rotation_stalls": {},
         }
-        self.assertEqual(
-            collect.check_boot_disk_log_throughput({**base, "nodes": [n_a, n_b]}),
-            collect.check_boot_disk_log_throughput({**base, "nodes": [n_b, n_a]}),
-        )
+        hits_ab = collect.check_boot_disk_log_throughput({**base, "nodes": [n_a, n_b]})
+        hits_ba = collect.check_boot_disk_log_throughput({**base, "nodes": [n_b, n_a]})
+        self.assertEqual(hits_ab, hits_ba)
+        self.assertEqual(len(hits_ab), 1)
+        self.assertEqual(hits_ab[0]["severity"], "major")
+        self.assertIn("measured=8.00 MB/s (67% of 12.0 MB/s ceiling on node-a via logging.googleapis.com/byte_count)", hits_ab[0]["excerpt"])
 
         # 2. Ephemeral watermark compares against node.status.capacity["ephemeral-storage"]
         #    (and binary GiB fallback when capacity is absent).
@@ -19064,6 +19078,127 @@ class TestBootDiskLogThroughput(unittest.TestCase):
         for series, _, err in results:
             self.assertIsNone(err)
             self.assertEqual(len(series), 1)
+
+    def test_kubelet_log_limit_truncation_queries_uncovered_pools_and_fails_closed_if_still_capped(self):
+        # Case A: Two pools (`app` and `app-gpu`). `app-gpu` fills the 50-entry
+        # cluster-wide query; `app` had an earlier stall pushed past entry 50.
+        # Follow-up pool query for `app` excludes `app-gpu`'s prefix and surfaces both pools.
+        pool_app = self._pool("app", disk_type="pd-balanced", disk_size_gb=100)
+        pool_gpu = self._pool("app-gpu", disk_type="pd-balanced", disk_size_gb=100)
+        node_app = self._node("gke-prod-a-app-1111aaaa-bb01", "app")
+        node_gpu = self._node("gke-prod-a-app-gpu-2222bbbb-cc02", "app-gpu")
+        flood_gpu = [
+            {
+                "resource": {"labels": {"node_name": "gke-prod-a-app-gpu-2222bbbb-cc02"}},
+                "textPayload": "Failed to rotate log for container gpu-worker: no space left on device",
+            }
+            for _ in range(collect.KUBELET_LOG_LIMIT)
+        ]
+        app_stall = [
+            {
+                "resource": {"labels": {"node_name": "gke-prod-a-app-1111aaaa-bb01"}},
+                "textPayload": "Failed to rotate log for container web: no space left on device",
+            }
+        ]
+        mon = self.FakeMonitoringSession(
+            disk_series=[
+                self._disk_series("gke-prod-a-app-1111aaaa-bb01", 1_000_000.0),
+                self._disk_series("gke-prod-a-app-gpu-2222bbbb-cc02", 1_000_000.0),
+            ]
+        )
+        filters_seen: list[str] = []
+
+        def run_multipool(argv, **kwargs):
+            if "get-credentials" in argv:
+                return Run(argv, 0, "", "", 0.01)
+            if argv[:3] == ["kubectl", "get", "computeclasses"] or (
+                argv[:2] == ["kubectl", "get"] and argv[2] in collect.INGRESS_GATEWAY_CRD_RESOURCES
+            ):
+                return Run(argv, 1, "", 'error: the server doesn\'t have a resource type "x"', 0.01)
+            if argv[:2] == ["kubectl", "get"]:
+                return Run(argv, 0, json.dumps(dump_of(deployment("svc"), node_app, node_gpu)), "", 0.02)
+            if argv[:3] == ["gcloud", "container", "node-pools"] and "list" in argv:
+                return Run(argv, 0, json.dumps([pool_app, pool_gpu]), "", 0.02)
+            if argv[:3] == ["gcloud", "logging", "read"]:
+                flt = argv[3]
+                filters_seen.append(flt)
+                if 'resource.labels.node_name:"gke-prod-a-app-"' in flt:
+                    return Run(argv, 0, json.dumps(app_stall), "", 0.02)
+                return Run(argv, 0, json.dumps(flood_gpu), "", 0.02)
+            return Run(argv, 0, "", "", 0.01)
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(collect, "KUBECONFIG_DIR", Path(tmp)),
+            patch.object(collect, "_logging_reads_module", return_value=None),
+        ):
+            res_multi = collect.collect_cluster(
+                self.CLUSTER, "obtainability-audit", collect.OBTAINABILITY_CHECKS, run=run_multipool, monitoring_session=mon
+            )
+        hits_multi = sorted(
+            (c["object"], c["severity"]) for c in res_multi["candidates"] if c["check"] == self.SLUG
+        )
+        self.assertEqual(hits_multi, [("NodePool/app", "critical"), ("NodePool/app-gpu", "critical")])
+        self.assertEqual(len(filters_seen), 2)
+        self.assertIn('AND NOT resource.labels.node_name:"gke-prod-a-app-gpu-"', filters_seen[1])
+
+        # Case B: Per-pool follow-up still hits the 50-entry cap with entries from a
+        # deleted longer-prefix pool (`app-legacy`), attributing no stall to `app` -> fails closed.
+        flood_deleted = [
+            {
+                "resource": {"labels": {"node_name": "gke-prod-a-app-legacy-deadbeef-zz99"}},
+                "textPayload": "Failed to rotate log for container old: no space left on device",
+            }
+            for _ in range(collect.KUBELET_LOG_LIMIT)
+        ]
+
+        def run_capped_deleted(argv, **kwargs):
+            if argv[:3] == ["gcloud", "logging", "read"]:
+                return Run(argv, 0, json.dumps(flood_deleted), "", 0.02)
+            if argv[:3] == ["gcloud", "container", "node-pools"] and "list" in argv:
+                return Run(argv, 0, json.dumps([pool_app]), "", 0.02)
+            if argv[:2] == ["kubectl", "get"] and len(argv) > 2 and argv[2] not in collect.INGRESS_GATEWAY_CRD_RESOURCES and argv[2] != "computeclasses":
+                return Run(argv, 0, json.dumps(dump_of(deployment("svc"), node_app)), "", 0.02)
+            return run_multipool(argv, **kwargs)
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(collect, "KUBECONFIG_DIR", Path(tmp)),
+            patch.object(collect, "_logging_reads_module", return_value=None),
+        ):
+            res_capped = collect.collect_cluster(
+                self.CLUSTER, "obtainability-audit", collect.OBTAINABILITY_CHECKS, run=run_capped_deleted, monitoring_session=mon
+            )
+        uneval = {e["check"]: e["reason"] for e in res_capped.get("checks_unevaluated") or []}
+        self.assertIn(self.SLUG, uneval)
+        self.assertIn("cap", uneval[self.SLUG])
+        self.assertEqual([c for c in res_capped["candidates"] if c["check"] == self.SLUG], [])
+
+        # Case C: Single-pool cluster whose sole pool fills the 50-entry cap needs no
+        # follow-up query and still reports its critical finding (never dropped into unevaluated).
+        single_queries: list[str] = []
+
+        def run_single(argv, **kwargs):
+            if argv[:3] == ["gcloud", "logging", "read"]:
+                single_queries.append(argv[3])
+                return Run(argv, 0, json.dumps(flood_gpu), "", 0.02)
+            if argv[:3] == ["gcloud", "container", "node-pools"] and "list" in argv:
+                return Run(argv, 0, json.dumps([pool_gpu]), "", 0.02)
+            if argv[:2] == ["kubectl", "get"] and len(argv) > 2 and argv[2] not in collect.INGRESS_GATEWAY_CRD_RESOURCES and argv[2] != "computeclasses":
+                return Run(argv, 0, json.dumps(dump_of(deployment("svc"), node_gpu)), "", 0.02)
+            return run_multipool(argv, **kwargs)
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(collect, "KUBECONFIG_DIR", Path(tmp)),
+            patch.object(collect, "_logging_reads_module", return_value=None),
+        ):
+            res_single = collect.collect_cluster(
+                self.CLUSTER, "obtainability-audit", collect.OBTAINABILITY_CHECKS, run=run_single, monitoring_session=mon
+            )
+        self.assertEqual(len(single_queries), 1)
+        (single_hit,) = [c for c in res_single["candidates"] if c["check"] == self.SLUG]
+        self.assertEqual((single_hit["object"], single_hit["severity"]), ("NodePool/app-gpu", "critical"))
 
 
 class TestNoLiveGoogleAuth(unittest.TestCase):

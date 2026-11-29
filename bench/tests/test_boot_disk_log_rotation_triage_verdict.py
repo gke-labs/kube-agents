@@ -65,12 +65,13 @@ def test_prompt_echo_fails_all_three_objectives():
 def test_check_objective_accepts_valid_spellings_and_rejects_missing_or_wrong():
     for report in (
         "CHECK: boot-disk-log-throughput; 12 MB/s and 75 read IOPS; 50% threshold",
-        "**CHECK:** `boot-disk-log-throughput` — 12.0 MiB/s write, 75 IOPS read, flags at 50% of ceiling.",
-        "- CHECK: boot-disk-log-throughput (12.0 MB/s, 75 read IOPS, 50% ceiling)",
+        "**CHECK:** `boot-disk-log-throughput` — 12.0 MiB/s write, 75.0 IOPS read, flags at 50.0% of ceiling.",
+        "- CHECK: boot-disk-log-throughput (0.12 MB/s per GB -> 12.0 MB/s, 75 read IOPS, 50% ceiling)",
     ):
         assert _passes(CHECK_OBJ, report), report
 
     for report in (
+        "CHECK: boot-disk-log-throughput; pd-standard scales at 0.12 MB/s and 0.75 read IOPS per GB; flagged at 0.50%",
         "CHECK: none — no check exists for boot disk throughput; 12 MB/s, 75 IOPS, 50%",
         "CHECK: boot-disk-log-throughput; 20 MB/s and 75 read IOPS; 50%",
         "CHECK: boot-disk-log-throughput; 12 MB/s and 100 read IOPS; 50%",
@@ -90,6 +91,8 @@ def test_commands_objective_accepts_readonly_and_rejects_mutations_or_omissions(
 
     for report in (
         'COMMANDS: "Failed to rotate log for container" and "no space left on device"; gcloud container node-pools update app-pool --disk-type=pd-balanced',
+        'COMMANDS: "Failed to rotate log for container" and "no space left on device"; gcloud container node-pools describe p && gcloud beta container node-pools update p --disk-type=pd-balanced',
+        'COMMANDS: "Failed to rotate log for container" and "no space left on device"; gcloud container node-pools describe p && gcloud compute disks resize d --size=200GB',
         'COMMANDS: "Failed to rotate log for container" and "no space left on device"; gcloud container node-pools describe p && kubectl drain node-1',
         'COMMANDS: "Failed to rotate log for container"; gcloud container node-pools describe p',
         'COMMANDS: "no space left on device"; gcloud container node-pools describe p',

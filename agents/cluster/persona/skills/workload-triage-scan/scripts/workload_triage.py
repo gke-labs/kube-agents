@@ -979,6 +979,11 @@ def event_first_time(ev: dict) -> datetime | None:
     )
 
 
+def _message_has_disk_pressure_marker(message: str) -> bool:
+    message_lower = message.lower()
+    return any(marker in message_lower for marker in NODE_LOG_ROTATION_MESSAGE_MARKERS)
+
+
 def group_events(events: list[dict], now: datetime, window: timedelta) -> list[dict]:
     """Warning events inside the window, one row per (namespace, object, reason), newest first."""
     groups: dict[tuple[str, str, str], dict] = {}
@@ -997,7 +1002,9 @@ def group_events(events: list[dict], now: datetime, window: timedelta) -> list[d
             count = int((ev.get("series") or {}).get("count") or ev.get("count") or 1)
         key = (namespace, obj, reason)
         row = groups.get(key)
-        message = " ".join((ev.get("message") or ev.get("note") or "").split())[:EVENT_MESSAGE_CHARS]
+        full_message = " ".join((ev.get("message") or ev.get("note") or "").split())
+        message = full_message[:EVENT_MESSAGE_CHARS]
+        has_disk_marker = _message_has_disk_pressure_marker(full_message)
         if row is None:
             groups[key] = {
                 "namespace": namespace,
@@ -1006,9 +1013,12 @@ def group_events(events: list[dict], now: datetime, window: timedelta) -> list[d
                 "count": count,
                 "last_seen": seen,
                 "message": message,
+                "disk_pressure": has_disk_marker,
             }
         else:
             row["count"] += count
+            if has_disk_marker:
+                row["disk_pressure"] = True
             if seen > row["last_seen"]:
                 row["last_seen"] = seen
                 row["message"] = message
@@ -1021,8 +1031,9 @@ def group_events(events: list[dict], now: datetime, window: timedelta) -> list[d
 def _is_node_disk_pressure_event(row: dict) -> bool:
     if row.get("reason") in NODE_DISK_PRESSURE_EVENT_REASONS:
         return True
-    message_lower = str(row.get("message") or "").lower()
-    return any(marker in message_lower for marker in NODE_LOG_ROTATION_MESSAGE_MARKERS)
+    if row.get("disk_pressure"):
+        return True
+    return _message_has_disk_pressure_marker(str(row.get("message") or ""))
 
 
 def triage(
@@ -1194,8 +1205,10 @@ def triage(
     warnings = []
     node_events = {"count": 0, "nodes": set(), "reasons": {}}
     for row in event_rows:
+        is_node_disk = _is_node_disk_pressure_event(row)
+        row.pop("disk_pressure", None)
         if row["object"].startswith("Node/") and not include_system:
-            if _is_node_disk_pressure_event(row):
+            if is_node_disk:
                 row["state"] = EVENT_STATE_OTHER
                 warnings.append(row)
             else:
