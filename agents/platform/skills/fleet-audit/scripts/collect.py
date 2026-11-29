@@ -7,7 +7,7 @@ docs/designs/fleet-audit-collector-manifest.md, which `audit_report.py finish
 --manifest-file` cross-checks the published document against.
 
 **Scope: three streams' check tables in full.** `obtainability-audit`'s
-twenty-nine-check roster (§3.1–§3.29 of `governance/obtainability_audit_sop.md`),
+thirty-check roster (§3.1–§3.30 of `governance/obtainability_audit_sop.md`),
 `compliance-audit`'s twenty-two-check roster (§2.1–§2.22 of
 `governance/compliance_audit_sop.md`), and `ai-security-audit`'s six-check
 roster (§3.1–§3.6 of `governance/ai_security_audit_sop.md`). Every check the
@@ -473,7 +473,7 @@ IMPACT_HPA_AGGRESSIVE_SCALEDOWN = (
     "dropping connections in flight and flapping capacity on brief load dips."
 )
 
-# §3.29 (`missing-ephemeral-storage-limit`): workloads whose containers omit
+# §3.30 (`missing-ephemeral-storage-limit`): workloads whose containers omit
 # `resources.limits["ephemeral-storage"]` (with no namespace LimitRange
 # default), leaving container logs, writable layers, and disk-backed emptyDir
 # volumes uncapped until the node hits DiskPressure and evicts pods.
@@ -524,10 +524,9 @@ _IMPACT_EPHEMERAL_STORAGE_DISK_PRESSURE = (
     "writes, or disk-backed emptyDir volumes can trigger or worsen cascading pod "
     "evictions across workloads on those nodes."
 )
-_IMPACT_EPHEMERAL_STORAGE_AUTOPILOT = (
-    "Nothing caps container ephemeral storage in this workload template, though "
-    "GKE Autopilot injects a default ephemeral-storage request and limit at pod "
-    "admission; declare explicit values so the manifest states its own ceiling."
+EPHEMERAL_STORAGE_AUTOPILOT_NA_REASON = (
+    "Autopilot admission injects a default ephemeral-storage request and limit onto "
+    "every container, so workloads cannot run with unbounded ephemeral storage on Autopilot clusters."
 )
 
 # §2.18 and §2.20 admission-webhook constants, plus §2.20's PEM / X.509 DER
@@ -1587,7 +1586,7 @@ DUMP_COMMAND_KINDS = (
     # volume and no credential of any kind; a claim is a request for storage,
     # not the storage.
     ",persistentvolumeclaims"
-    # `namespaces,nodes` serve 3.24 (untargeted-compute-class-workload) and 3.29
+    # `namespaces,nodes` serve 3.24 (untargeted-compute-class-workload) and 3.30
     # (missing-ephemeral-storage-limit); `nodes` and `daemonsets` also serve 3.27
     # (network-daemonset-missing-ccc-toleration).
     ",namespaces,nodes"
@@ -6471,9 +6470,12 @@ def _eligible_disk_pressure_nodes(workload: dict, context: dict, pressured_nodes
 
 
 def check_missing_ephemeral_storage_limit(workload: dict, context: dict) -> dict | None:
-    """§3.29 -- a workload with a container or native sidecar omitting a
-    positive `resources.limits["ephemeral-storage"]` (and no namespace
-    LimitRange default).
+    """§3.30 -- a Standard-cluster workload with a container or native sidecar
+    omitting a positive `resources.limits["ephemeral-storage"]` (and no
+    namespace LimitRange default).
+
+    Inapplicable on Autopilot clusters, where GKE admission injects a default
+    ephemeral-storage request and limit onto every container.
 
     Kubernetes copies `limits["ephemeral-storage"]` into `requests` when a
     request is omitted, so a container declaring a positive limit is both
@@ -6481,6 +6483,8 @@ def check_missing_ephemeral_storage_limit(workload: dict, context: dict) -> dict
     with no limit remains unbounded and is flagged, with the excerpt naming
     whether each container misses both request and limit or the limit alone.
     """
+    if context.get(CONTEXT_AUTOPILOT):
+        return None
     limitranges = context["limitranges"]
     namespace = workload["ns"]
     if _has_positive_default(limitranges, namespace, LIMITRANGE_DEFAULT_LIMIT_FIELD, EPHEMERAL_STORAGE_RESOURCE):
@@ -6518,16 +6522,12 @@ def check_missing_ephemeral_storage_limit(workload: dict, context: dict) -> dict
     if unbounded_emptydirs:
         parts.append(EPHEMERAL_EMPTYDIR_EXCERPT.format(names=EPHEMERAL_NAME_JOIN.join(unbounded_emptydirs)))
 
-    autopilot = bool(context.get(CONTEXT_AUTOPILOT))
-    if autopilot:
-        pressured_nodes: list[str] = []
-    else:
-        raw_pressured = context.get(CONTEXT_DISK_PRESSURE_NODES)
-        if raw_pressured is None:
-            raw_pressured = [
-                n for n in context.get(CONTEXT_NODES) or [] if isinstance(n, dict) and _node_has_disk_pressure(n)
-            ]
-        pressured_nodes = _eligible_disk_pressure_nodes(workload, context, raw_pressured)
+    raw_pressured = context.get(CONTEXT_DISK_PRESSURE_NODES)
+    if raw_pressured is None:
+        raw_pressured = [
+            n for n in context.get(CONTEXT_NODES) or [] if isinstance(n, dict) and _node_has_disk_pressure(n)
+        ]
+    pressured_nodes = _eligible_disk_pressure_nodes(workload, context, raw_pressured)
     if pressured_nodes:
         named = pressured_nodes[:EPHEMERAL_DISK_PRESSURE_MAX_NODES_NAMED]
         more = len(pressured_nodes) - len(named)
@@ -6536,10 +6536,7 @@ def check_missing_ephemeral_storage_limit(workload: dict, context: dict) -> dict
         )
         parts.append(EPHEMERAL_DISK_PRESSURE_EXCERPT.format(names=node_text))
 
-    if autopilot:
-        severity = SEVERITY_MINOR
-        impact = _IMPACT_EPHEMERAL_STORAGE_AUTOPILOT
-    elif pressured_nodes:
+    if pressured_nodes:
         severity = SEVERITY_MAJOR
         impact = _IMPACT_EPHEMERAL_STORAGE_DISK_PRESSURE
     else:
@@ -11275,8 +11272,7 @@ def _collect_obtainability(cluster: dict, kubeconfig: Path, checks: tuple[CheckS
     record = _record(paged_command_text(DUMP_COMMAND_KINDS.split(","), kubeconfig=kubeconfig), dump_run)
 
     context = build_context(dump, workloads)
-    # 3.27 and 3.29 read Autopilot mode (3.27 skips kube-system; 3.29 stays
-    # minor without DiskPressure elevation).
+    # 3.27 reads system namespaces on a Standard cluster and not on Autopilot.
     context[CONTEXT_AUTOPILOT] = bool(cluster.get("autopilot"))
     commands = {spec.slug: record for spec in checks}
     if any(spec.slug == INGRESS_GATEWAY_HEALTHCHECK_MISMATCH_SLUG for spec in checks):
@@ -11335,6 +11331,10 @@ def _collect_obtainability(cluster: dict, kubeconfig: Path, checks: tuple[CheckS
         context.setdefault("not_applicable", {})["untargeted-compute-class-workload"] = (
             "Autopilot clusters manage node provisioning automatically and do not support "
             "user-managed node pools bound to custom ComputeClasses."
+        )
+        commands.pop(MISSING_EPHEMERAL_STORAGE_LIMIT_SLUG, None)
+        context.setdefault("not_applicable", {})[MISSING_EPHEMERAL_STORAGE_LIMIT_SLUG] = (
+            EPHEMERAL_STORAGE_AUTOPILOT_NA_REASON
         )
         return CollectedContext(context, workloads, commands)
 

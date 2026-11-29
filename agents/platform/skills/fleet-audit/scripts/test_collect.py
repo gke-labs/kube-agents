@@ -6181,9 +6181,9 @@ class TestImagePullFailingCollection(unittest.TestCase):
 
 
 class TestMissingEphemeralStorageLimit(unittest.TestCase):
-    """§3.29 (`missing-ephemeral-storage-limit`): workloads whose containers or
-    native sidecars omit a positive `resources.limits["ephemeral-storage"]`
-    (with no namespace LimitRange default)."""
+    """§3.30 (`missing-ephemeral-storage-limit`): Standard-cluster workloads
+    whose containers or native sidecars omit a positive
+    `resources.limits["ephemeral-storage"]` (with no namespace LimitRange default)."""
 
     SLUG = "missing-ephemeral-storage-limit"
     CLUSTER = {"name": "prod-usc1", "project": "acme", "location": "us-central1", "autopilot": False}
@@ -6651,15 +6651,35 @@ class TestMissingEphemeralStorageLimit(unittest.TestCase):
             hits[0][1]["excerpt"],
         )
 
-    def test_autopilot_stays_minor_even_with_disk_pressure_node(self):
+    def test_autopilot_marks_check_not_applicable(self):
         dep = deployment("api")
         pressured = self._node("node-ap", disk_pressure=True)
-        hits = self._run_check([dep, pressured], autopilot=True)
-        self.assertEqual(len(hits), 1)
-        _, hit = hits[0]
-        self.assertEqual(hit["severity"], "minor")
-        self.assertEqual(hit["impact"], collect._IMPACT_EPHEMERAL_STORAGE_AUTOPILOT)
-        self.assertNotIn("DiskPressure", hit["excerpt"])
+        # Direct check function returns None on Autopilot defensively.
+        self.assertEqual(self._run_check([dep, pressured], autopilot=True), [])
+
+        # Full collect_cluster records the check in checks_not_applicable and omits it from commands.
+        autopilot_cluster = {**self.CLUSTER, "autopilot": True}
+
+        def run(argv, **kwargs):
+            if "get-credentials" in argv:
+                return Run(argv, 0, "", "", 0.01)
+            if argv[:2] == ["kubectl", "get"] and len(argv) >= 3 and argv[2] in (
+                collect.HTTPROUTE_CRD_RESOURCE,
+                collect.BACKEND_CONFIG_CRD_RESOURCE,
+                collect.HEALTH_CHECK_POLICY_CRD_RESOURCE,
+            ):
+                return Run(argv, 1, "", 'error: the server doesn\'t have a resource type "x"', 0.01)
+            if argv[:2] == ["kubectl", "get"]:
+                return Run(argv, 0, json.dumps(dump_of(dep, pressured)), "", 0.01)
+            return Run(argv, 0, "", "", 0.01)
+
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)):
+            res = collect.collect_cluster(autopilot_cluster, "obtainability-audit", collect.OBTAINABILITY_CHECKS, run=run)
+        na = {entry["check"]: entry["reason"] for entry in res.get("checks_not_applicable") or []}
+        self.assertIn(self.SLUG, na)
+        self.assertEqual(na[self.SLUG], collect.EPHEMERAL_STORAGE_AUTOPILOT_NA_REASON)
+        self.assertNotIn(self.SLUG, {c["check"] for c in res["commands"]})
+        self.assertNotIn(self.SLUG, {c["check"] for c in res["candidates"]})
 
     def test_collect_cluster_emits_authoritative_impact_for_check(self):
         dep = deployment("api")
