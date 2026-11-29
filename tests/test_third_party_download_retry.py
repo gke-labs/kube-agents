@@ -991,10 +991,14 @@ class EnvtestCacheTest(unittest.TestCase):
         for name in ENVTEST_WORKFLOWS:
             with self.subTest(workflow=name):
                 steps = list(_steps(_load_workflow(name)))
+                # The envtest restore by its path, as _cache_steps finds it: a
+                # workflow may restore other caches first (a2a-test.yml's Go
+                # cache), and the first restore alone says nothing about this one.
                 restore_at = next(
                     i
                     for i, step in enumerate(steps)
                     if str(step.get("uses", "")).startswith("actions/cache/restore@")
+                    and step.get("with", {}).get("path") == ENVTEST_CACHE_PATH
                 )
                 fetch_at = next(
                     i
