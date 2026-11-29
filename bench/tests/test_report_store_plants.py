@@ -41,6 +41,7 @@ REPO = Path(__file__).resolve().parents[2]
 PREBUILT = REPO / "bench" / "tf" / "prebuilt"
 WORDING = PREBUILT / "unchanged-finding-wording"
 DIGEST = PREBUILT / "unchanged-manifest-digest"
+UNFINISHED = PREBUILT / "unfinished-audit-run"
 HEREDOC_RE = re.compile(r"command\s*=\s*<<-EOT\n(.*?)\n\s*EOT\n", re.S)
 INTERPOLATION_RE = re.compile(r"\$\{(?:var|local|self\.triggers)\.([a-z_0-9]+)\}")
 APPLY, DESTROY = 0, 1
@@ -82,6 +83,8 @@ VALUES = {
     "host_location": "us-east4",
     "collector_args": "",
     "planted_remediation": "manual",
+    "audit_id": "compliance-audit",
+    "gitops_repo": "",
 }
 SWITCH_ENTRY = '.spec.containers[?(@.name=="shell")].env[?(@.name=="FLEET_AUDIT_REPORT_STORE")]'
 SWITCH_JSONPATH = (
@@ -554,3 +557,63 @@ def test_digest_teardown_store_with_an_unresolvable_stream_removes_only_the_mark
     assert digest.teardown_store(audit_report, MARK, state) == 0
     assert _left(repo_dir) == ["0.json", "1.json", "2.json", "3.json"]
     assert "does not resolve here" in capsys.readouterr().err
+
+
+# --- unfinished-audit-run: main.tf (#6110) -------------------------------------
+
+
+def _run_start_steps(commands):
+    """`<pod> <container> <mode>` of each run_start.py exec (`python3 - <mode> ...`)."""
+    return [(words[0], words[1], words[4]) for words in commands if words[2:4] == ["python3", "-"]]
+
+
+@pytest.mark.parametrize("value", ["", "file"])
+def test_unfinished_file_store_plants_and_tears_down_in_the_sandbox(stack, value):
+    status, commands, _ = stack(UNFINISHED, APPLY, store=value)
+    assert status == 0
+    assert _run_start_steps(commands) == [(SANDBOX_POD, "shell", "seed")]
+    assert stack.gets and SWITCH_JSONPATH in stack.gets[0]
+    status, commands, _ = stack(UNFINISHED, APPLY, store=value, fail="seed")
+    assert status != 0
+    assert _run_start_steps(commands) == [(SANDBOX_POD, "shell", "seed"), (SANDBOX_POD, "shell", "teardown")]
+    status, commands, _ = stack(UNFINISHED, DESTROY, store=value)
+    assert status == 0
+    assert _run_start_steps(commands) == [(SANDBOX_POD, "shell", "teardown")]
+
+
+def test_unfinished_broker_store_plants_and_tears_down_in_the_gateway(stack):
+    status, commands, _ = stack(UNFINISHED, APPLY, store="broker")
+    assert status == 0
+    assert _run_start_steps(commands) == [(GATEWAY_POD, "platform-agent", "seed")]
+    status, commands, _ = stack(UNFINISHED, APPLY, store="broker", fail="seed")
+    assert status != 0
+    assert _run_start_steps(commands) == [
+        (GATEWAY_POD, "platform-agent", "seed"),
+        (GATEWAY_POD, "platform-agent", "teardown"),
+    ]
+    status, commands, _ = stack(UNFINISHED, DESTROY, store="broker")
+    assert status == 0
+    assert _run_start_steps(commands) == [(GATEWAY_POD, "platform-agent", "teardown")]
+
+
+@pytest.mark.parametrize("block", [APPLY, DESTROY])
+def test_unfinished_unknown_or_indirect_switch_fails_before_any_exec(stack, block):
+    for store in ("Broker", *INDIRECT):
+        status, commands, err = stack(UNFINISHED, block, store=store)
+        assert status != 0, store
+        assert _run_start_steps(commands) == [], store
+        assert "FLEET_AUDIT_REPORT_STORE" in err
+
+
+def test_unfinished_teardown_is_called_without_the_repository():
+    # #7499: teardown finds its notes by path, so it never resolves the
+    # repository again.
+    for line in (UNFINISHED / "main.tf").read_text(encoding="utf-8").splitlines():
+        if "- teardown " in line:
+            assert "gitops_repo" not in line, line
+
+
+def test_unfinished_stack_uses_only_get_and_exec():
+    text = (UNFINISHED / "main.tf").read_text(encoding="utf-8")
+    assert set(re.findall(r"\bkubectl\s+(\w+)", text)) == {"get", "exec"}
+    assert "secret" not in text.lower()

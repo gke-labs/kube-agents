@@ -41,12 +41,6 @@ variable "agent_namespace" {
 # The audit worker runs audit_report.py in the shell sandbox, so the report and
 # the run-start record are written there. The apply refuses unless exactly one pod
 # matches.
-variable "sandbox_selector" {
-  type        = string
-  description = "Label selector for the shell sandbox pods in agent_namespace"
-  default     = "app=platform-agent-shell"
-}
-
 variable "sandbox_container" {
   type        = string
   description = "Container inside the shell sandbox pods"
