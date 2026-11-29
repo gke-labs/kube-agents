@@ -9467,6 +9467,22 @@ TEAMS_REACTION_PATH_RE = re.compile(
 )
 TEAMS_REACTION_METHODS = frozenset({"PUT", "DELETE"})
 TEAMS_RELAY_METHODS = frozenset({"POST", "PUT"}) | TEAMS_REACTION_METHODS
+# Bot Framework's Create Conversation: the one call outside a conversation's
+# activities. The relay serves it for a one-to-one chat between the bot and
+# one person of the install's tenant, and writes the request body itself from
+# the member's id, so a caller can name who the chat is with and nothing else:
+# no group, no other tenant, no first activity.
+TEAMS_CREATE_CONVERSATION_PATH = "v3/conversations"
+TEAMS_CREATE_CONVERSATION_KEYS = frozenset({"members"})
+TEAMS_CREATE_MEMBER_KEYS = frozenset({"id"})
+# A person's id as Teams hands it to a bot: the Microsoft Entra object id (a
+# GUID) or the bot-scoped user id ("29:..."). Never an email or a UPN, which
+# Teams refuses, and never a bot ("28:...") or a conversation.
+TEAMS_MEMBER_ID_RE = re.compile(
+    r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|29:[A-Za-z0-9_-]{1,200})$",
+    re.IGNORECASE,
+)
+TEAMS_BOT_ID_PREFIX = "28:"
 
 
 def is_trusted_teams_service_url(service_url: str) -> bool:
@@ -9747,6 +9763,40 @@ class TeamsRelay:
         with self._lock:
             return self._events.qsize() + len(self._receipts)
 
+    def _create_conversation_body(
+        self, upper_method: str, payload: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """The Create Conversation body for a one-to-one chat with the one member `payload` names.
+
+        The caller supplies ``{"members": [{"id": <person>}]}`` and nothing
+        else; the bot, the tenant and ``isGroup`` are the relay's own. Refused:
+        any method but POST, an install with no ``TEAMS_TENANT_ID`` (the chat
+        would have no tenant to be held to), any other key, more or fewer than
+        one member, and an id that is not a person's.
+        """
+        if upper_method != "POST":
+            raise ValueError(f"Teams relay refuses {upper_method} on: {TEAMS_CREATE_CONVERSATION_PATH}")
+        if not self.tenant_id:
+            raise ValueError("Teams relay opens a conversation only with TEAMS_TENANT_ID set")
+        if not isinstance(payload, dict) or set(payload) != TEAMS_CREATE_CONVERSATION_KEYS:
+            raise ValueError("Teams relay opens a conversation from its one member only")
+        members = payload["members"]
+        if not isinstance(members, list) or len(members) != 1:
+            raise ValueError("Teams relay opens a conversation with exactly one member")
+        member = members[0]
+        if not isinstance(member, dict) or set(member) != TEAMS_CREATE_MEMBER_KEYS:
+            raise ValueError("Teams relay opens a conversation from its member's id only")
+        member_id = member["id"]
+        if not isinstance(member_id, str) or not TEAMS_MEMBER_ID_RE.match(member_id):
+            raise ValueError("Teams relay opens a conversation with a person's id only")
+        return {
+            "bot": {"id": TEAMS_BOT_ID_PREFIX + self.app_id},
+            "members": [{"id": member_id}],
+            "channelData": {"tenant": {"id": self.tenant_id}},
+            "tenantId": self.tenant_id,
+            "isGroup": False,
+        }
+
     def api_call(
         self,
         service_url: str,
@@ -9762,17 +9812,21 @@ class TeamsRelay:
         if upper_method not in TEAMS_RELAY_METHODS:
             raise ValueError(f"Teams relay refuses HTTP method: {method}")
         clean_path = path.lstrip("/")
-        if ".." in clean_path.split("/"):
-            raise ValueError(f"Teams relay refuses endpoint: {path}")
-        if TEAMS_REACTION_PATH_RE.match(clean_path):
-            if upper_method not in TEAMS_REACTION_METHODS:
-                raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
-        elif not TEAMS_ALLOWED_ACTIVITY_PATH_RE.match(clean_path):
-            raise ValueError(f"Teams relay refuses endpoint: {path}")
-        elif upper_method == "DELETE":
-            raise ValueError(f"Teams relay refuses DELETE on: {path}")
-        elif upper_method == "PUT" and not TEAMS_UPDATE_ACTIVITY_PATH_RE.match(clean_path):
-            raise ValueError(f"Teams relay refuses PUT on: {path}")
+        if clean_path.lower() == TEAMS_CREATE_CONVERSATION_PATH:
+            clean_path = TEAMS_CREATE_CONVERSATION_PATH
+            payload = self._create_conversation_body(upper_method, payload)
+        else:
+            if ".." in clean_path.split("/"):
+                raise ValueError(f"Teams relay refuses endpoint: {path}")
+            if TEAMS_REACTION_PATH_RE.match(clean_path):
+                if upper_method not in TEAMS_REACTION_METHODS:
+                    raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
+            elif not TEAMS_ALLOWED_ACTIVITY_PATH_RE.match(clean_path):
+                raise ValueError(f"Teams relay refuses endpoint: {path}")
+            elif upper_method == "DELETE":
+                raise ValueError(f"Teams relay refuses DELETE on: {path}")
+            elif upper_method == "PUT" and not TEAMS_UPDATE_ACTIVITY_PATH_RE.match(clean_path):
+                raise ValueError(f"Teams relay refuses PUT on: {path}")
 
         token = self._get_access_token()
         url = f"{service_url.rstrip('/')}/{clean_path}"

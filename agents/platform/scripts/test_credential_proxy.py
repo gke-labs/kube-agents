@@ -23611,6 +23611,80 @@ class TeamsRelayTest(unittest.TestCase):
             )
             self.assertEqual(res, {"id": "act-resp-1"})
 
+    def test_teams_relay_opens_a_one_to_one_conversation_and_writes_the_body_itself(self):
+        relay = TeamsRelay(app_id="app-id-123", app_password="secret-password", tenant_id="tenant-1")
+        relay._token, relay._token_expires_at = "cached", 9999999999.0
+        person = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        with mock.patch.object(credential_proxy._TEAMS_OPENER, "open") as mock_open:
+            mock_resp = mock.MagicMock()
+            mock_resp.read.return_value = json.dumps({"id": "a:1chat"}).encode("utf-8")
+            mock_resp.__enter__.return_value = mock_resp
+            mock_open.return_value = mock_resp
+            for path in ("v3/conversations", "/V3/Conversations"):
+                res = relay.api_call(
+                    service_url="https://smba.trafficmanager.net/teams/",
+                    path=path,
+                    method="POST",
+                    payload={"members": [{"id": person}]},
+                )
+                self.assertEqual(res, {"id": "a:1chat"})
+                request = mock_open.call_args.args[0]
+                self.assertEqual(request.full_url, "https://smba.trafficmanager.net/teams/v3/conversations")
+                self.assertEqual(request.get_method(), "POST")
+                self.assertEqual(
+                    json.loads(request.data),
+                    {
+                        "bot": {"id": "28:app-id-123"},
+                        "members": [{"id": person}],
+                        "channelData": {"tenant": {"id": "tenant-1"}},
+                        "tenantId": "tenant-1",
+                        "isGroup": False,
+                    },
+                )
+            relay.api_call(
+                service_url="https://smba.trafficmanager.net/teams/",
+                path="v3/conversations",
+                payload={"members": [{"id": "29:1aBc_d-E"}]},
+            )
+            self.assertEqual(json.loads(mock_open.call_args.args[0].data)["members"], [{"id": "29:1aBc_d-E"}])
+
+    def test_teams_relay_refuses_any_other_conversation_to_open(self):
+        relay = TeamsRelay(app_id="app-id-123", app_password="secret-password", tenant_id="tenant-1")
+        relay._token, relay._token_expires_at = "cached", 9999999999.0
+        person = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        url = "https://smba.trafficmanager.net/teams/"
+        refused = [
+            ("PUT", {"members": [{"id": person}]}),
+            ("POST", None),
+            ("POST", {}),
+            ("POST", {"members": []}),
+            ("POST", {"members": [{"id": person}, {"id": person}]}),
+            ("POST", {"members": [{"id": person}], "isGroup": True}),
+            ("POST", {"members": [{"id": person}], "activity": {"type": "message", "text": "hi"}}),
+            ("POST", {"members": [{"id": person}], "channelData": {"tenant": {"id": "other"}}}),
+            ("POST", {"members": [{"id": person}], "tenantId": "other"}),
+            ("POST", {"members": [{"id": person}], "bot": {"id": "28:someone-else"}}),
+            ("POST", {"members": [{"id": person, "name": "x"}]}),
+            ("POST", {"members": [{"id": "someone@example.com"}]}),
+            ("POST", {"members": [{"id": "28:another-bot"}]}),
+            ("POST", {"members": [{"id": "19:meeting@thread.v2"}]}),
+            ("POST", {"members": [{"id": 7}]}),
+            ("POST", {"members": ["" + person]}),
+        ]
+        with mock.patch.object(credential_proxy._TEAMS_OPENER, "open") as mock_open:
+            for method, payload in refused:
+                with self.subTest(method=method, payload=payload), self.assertRaises(ValueError):
+                    relay.api_call(service_url=url, path="v3/conversations", method=method, payload=payload)
+            for path in ("v3/conversations/", "v3/conversations?x=1", "v3/conversations/..", "v3//conversations"):
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    relay.api_call(service_url=url, path=path, payload={"members": [{"id": person}]})
+            # An install with no tenant configured has nothing to hold the chat to.
+            open_tenant = TeamsRelay(app_id="app-id-123", app_password="secret-password")
+            open_tenant._token, open_tenant._token_expires_at = "cached", 9999999999.0
+            with self.assertRaises(ValueError):
+                open_tenant.api_call(service_url=url, path="v3/conversations", payload={"members": [{"id": person}]})
+            mock_open.assert_not_called()
+
     def test_teams_relay_upstream_rejection_carries_the_error_code(self):
         import io
         relay = TeamsRelay(app_id="app-id-123", app_password="secret-password")
