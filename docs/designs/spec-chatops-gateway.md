@@ -3263,9 +3263,10 @@ shape: a `POST` to `v3/conversations` that names one member, a person by their M
 object id or their bot-scoped user id. The broker writes the body itself (the bot, the install's
 tenant, one member, no group, no first activity), refuses any other key and any install with no
 tenant configured, so the adapter sends the member's id and nothing else. The call goes to the
-global service URL, the one Microsoft gives for a person no activity has been seen from. Teams
-answers the same chat each time, and refuses with a 403 a person the app is not installed for.
-As on the other backends, the gateway ships the primitive and nothing calls it yet.
+global service URL, since no activity has named a regional one for the person. Microsoft documents
+a 403 for a person the app is not installed for. Like Slack's and Google Chat's, it does not
+consult `allowedUsers`: the list gates who the bot answers, not who the gateway may open a chat
+with. As on the other backends, the gateway ships the primitive and nothing calls it yet.
 
 A running task's line carries a Stop button on its card (`teams_press.go`): one Adaptive Card
 `Action.Submit` whose data names the task. Teams delivers its press as a message activity with no
@@ -3824,7 +3825,7 @@ backend that nothing forwards into the broker's queue shows `empty` rising. The 
 series time each call through the broker's `/v1/chat/teams/api` passthrough and, like the
 `gchat_api_*` pair, appear with their first observation; `method` is the Bot Framework operation the call's HTTP
 method and endpoint spell (`teamsAPIMethodLabel`: a POST to a conversation's activities creates, a PUT
-to one updates, a PUT or a DELETE under one's reactions adds or removes a mark; the passthrough admits
+to one updates, a PUT or a DELETE under one's reactions adds or removes a mark, a POST to `v3/conversations` opens a chat; the passthrough admits
 no other DELETE), `other` otherwise, and a 429 is Microsoft's
 alone, read from the `teams.status` the broker carries in its 502 body, never a 429 the broker
 answered itself. `teams_ingress_lag_seconds` is the activity's own `timestamp` to the gateway's receipt of an

@@ -48,7 +48,7 @@ func TestTeamsOpenDirectOpensThePersonalChatWithOnePerson(t *testing.T) {
 
 // No user id calls nothing; an answer that names no personal chat (nothing,
 // a channel, a malformed id) is an error, and so is the relay's refusal,
-// which carries Microsoft's reason for a person who has not installed the app.
+// which carries the reason Microsoft gave.
 func TestTeamsOpenDirectRefusals(t *testing.T) {
 	relay := newFakeTeamsRelay(t, nil)
 	a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)

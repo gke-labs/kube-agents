@@ -992,11 +992,12 @@ func (a *TeamsAdapter) Roster(string) ([]string, bool, error) { return nil, fals
 // inbound message carried for them, the Microsoft Entra object id or the
 // bot-scoped user id; Teams takes no email. The relay writes the request
 // (the bot, the tenant, one member, no group, no first activity) and refuses
-// any other, so the adapter sends the member's id and nothing else. Teams
-// answers the same chat every time, and refuses with a 403 a person the app
-// is not installed for. The call goes to the global service URL, the one
-// Microsoft gives for a person no activity has been seen from; posts to the
-// chat go there too until an inbound activity names its own (serviceURLFor).
+// any other, so the adapter sends the member's id and nothing else.
+// Microsoft documents a 403 for a person the app is not installed for. The
+// call goes to the global service URL, since no activity has named a
+// regional one for the person; posts to the chat go there too until an
+// inbound activity names its own (serviceURLFor). Like the other backends'
+// OpenDirect, it does not consult the user allowlist.
 func (a *TeamsAdapter) OpenDirect(userID string) (string, error) {
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
