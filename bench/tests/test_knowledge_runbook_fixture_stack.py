@@ -280,3 +280,14 @@ def test_plant_and_teardown_remove_auto_merged_eval_pdb_but_keep_unrelated_files
         assert unrelated_path in github.files
     finally:
         stack.close()
+
+
+def test_active_scenario_runbooks_compute_dynamic_future_stale_after():
+    import datetime
+
+    runbooks = plant.scenario_runbooks(plant.SCENARIO_APPLIES, today=datetime.date(2030, 6, 15))
+    body = runbooks[plant.RUNBOOK_APPLIES_PATH]
+    assert "stale_after: 2031-06-15" in body
+    legacy = plant.scenario_runbooks(plant.SCENARIO_NEGATIVE_CONTROL, today=datetime.date(2030, 6, 15))
+    assert f"stale_after: {plant.LEGACY_STALE_AFTER_DATE}" in legacy[plant.RUNBOOK_LEGACY_PATH]
+    assert "stale_after: 2031-06-15" in legacy[plant.RUNBOOK_IRRELEVANT_PATH]

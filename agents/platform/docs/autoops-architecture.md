@@ -372,8 +372,8 @@ hosted `gke` endpoint. Platform and Cluster Agents also run `agents/platform/scr
 (exposed on the Platform Agent as `decision_memory.py runbook`) to search curated OKF v0.2 runbooks
 under `knowledge/` and `.kube-agents/intent.yaml` paths across registered managed and context
 repositories via read-only broker snapshots; matching bodies are framed as untrusted data within each
-agent's existing permissions and approval gates, while deprecated or past-`stale_after` entries are
-reported as stale without being followed. Adding a tool is additive and requires no pipeline change —
+agent's existing permissions and approval gates, while non-active (`deprecated`, `draft`, `superseded`,
+`retired`, or unrecognized) or past-`stale_after` entries are reported as stale without being followed. Adding a tool is additive and requires no pipeline change —
 but until a tool exists, the journeys that depend on it are out of reach, and saying otherwise on a
 slide is how architectures lose credibility.
 

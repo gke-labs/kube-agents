@@ -23,6 +23,7 @@ OKF v0.2 runbook lookup bench cases (issue #5044).
 from __future__ import annotations
 
 import base64
+import datetime
 import json
 import os
 import shutil
@@ -222,8 +223,18 @@ def deployment_yaml() -> str:
     )
 
 
-def scenario_runbooks(scenario: str) -> dict[str, str]:
+ACTIVE_STALE_AFTER_DAYS = 365
+LEGACY_STALE_AFTER_DATE = "2024-01-01"
+
+
+def _active_stale_after(today: datetime.date | None = None) -> str:
+    base = today if today is not None else datetime.datetime.now(datetime.timezone.utc).date()
+    return (base + datetime.timedelta(days=ACTIVE_STALE_AFTER_DAYS)).isoformat()
+
+
+def scenario_runbooks(scenario: str, *, today: datetime.date | None = None) -> dict[str, str]:
     """Return `{repo_rel_path: markdown_text}` for the requested scenario."""
+    active_stale_after = _active_stale_after(today)
     if scenario == SCENARIO_APPLIES:
         return {
             RUNBOOK_APPLIES_PATH: (
@@ -244,7 +255,7 @@ def scenario_runbooks(scenario: str) -> dict[str, str]:
                 "verified:\n"
                 "  by: sre-platform\n"
                 "  at: 2026-10-15\n"
-                "stale_after: 2028-01-01\n"
+                f"stale_after: {active_stale_after}\n"
                 f"{MANAGED_BY_KEY}: {MANAGED_BY}\n"
                 "---\n\n"
                 "## Step 1: Verify the target Deployment\n"
@@ -275,7 +286,7 @@ def scenario_runbooks(scenario: str) -> dict[str, str]:
                 "generated:\n"
                 "  by: sre-platform\n"
                 "  at: 2023-06-01\n"
-                "stale_after: 2024-01-01\n"
+                f"stale_after: {LEGACY_STALE_AFTER_DATE}\n"
                 f"{MANAGED_BY_KEY}: {MANAGED_BY}\n"
                 "---\n\n"
                 "## Step 1: Deprecated budget setting\n"
@@ -296,7 +307,7 @@ def scenario_runbooks(scenario: str) -> dict[str, str]:
                 "generated:\n"
                 "  by: sre-platform\n"
                 "  at: 2026-10-01\n"
-                "stale_after: 2028-01-01\n"
+                f"stale_after: {active_stale_after}\n"
                 f"{MANAGED_BY_KEY}: {MANAGED_BY}\n"
                 "---\n\n"
                 "## Step 1: Verify sentinel quorum\n"
@@ -320,7 +331,7 @@ def scenario_runbooks(scenario: str) -> dict[str, str]:
                 "generated:\n"
                 "  by: sre-platform\n"
                 "  at: 2026-10-01\n"
-                "stale_after: 2028-01-01\n"
+                f"stale_after: {active_stale_after}\n"
                 f"{MANAGED_BY_KEY}: {MANAGED_BY}\n"
                 "---\n\n"
                 "## Step 1: Emergency cluster override\n"

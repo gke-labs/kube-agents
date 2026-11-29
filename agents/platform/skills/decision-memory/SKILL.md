@@ -73,11 +73,11 @@ Escape literal dots inside YAML keys with a backslash: `spec.hard.requests\.memo
 
 ## Commands
 
-Pass `--repo <local-clone-path>` (or `--repo <owner>/<repo>` when a working copy already exists under `/opt/data/scratch/vcs/`):
+Pass `--repo <local-clone-path>` (or `--repo <owner>/<repo>` when a working copy already exists under `/opt/data/scratch/vcs/`) for `why`, `validate`, `check`, `from-outcome`, `dream`, `bootstrap`, and `index`. Omit `--repo` for `runbook` so it snapshots every registered managed and `context_repos` store live through the broker (pass `--repo <checkout>` only for an offline single-repository checkout):
 
 ```bash
 python3 "$HERMES_HOME"/skills/decision-memory/scripts/decision_memory.py --repo <clone> why clusters/prod-eu/payments/quota.yaml
-python3 "$HERMES_HOME"/skills/decision-memory/scripts/decision_memory.py --repo <clone> runbook --query "<request>" --resource "<Kind/ns/name>" --tags "<tag1,tag2>"
+python3 "$HERMES_HOME"/skills/decision-memory/scripts/decision_memory.py runbook --query "<request>" --resource "<Kind/ns/name>" --tags "<tag1,tag2>"
 python3 /opt/data/scripts/runbook_lookup.py --query "<request>" --resource "<Kind/ns/name>" --tags "<tag1,tag2>"
 python3 "$HERMES_HOME"/skills/decision-memory/scripts/decision_memory.py --repo <clone> validate
 python3 "$HERMES_HOME"/skills/decision-memory/scripts/decision_memory.py --repo <clone> check --base origin/main --semantic --markdown

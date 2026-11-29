@@ -1854,6 +1854,49 @@ class LLMSynthesisTests(unittest.TestCase):
         rc_bad, _ = self.r.run("runbook", "--query", "checkout", "--as-of", "bad-date")
         self.assertEqual(rc_bad, 2)
 
+    def test_runbook_subcommand_without_repo_uses_broker_not_cwd_or_scratch_clone(self):
+        rb_dir = self.r.path / "knowledge" / "runbook"
+        rb_dir.mkdir(parents=True, exist_ok=True)
+        (rb_dir / "stale-local.md").write_text(
+            "---\ntype: runbook\ntitle: Stale Local\ntags: [checkout]\n---\n1. Local.\n",
+            encoding="utf-8",
+        )
+        dm._ensure_scripts_on_path()
+        import runbook_lookup  # type: ignore
+
+        captured = []
+
+        def fake_lookup(**kwargs):
+            captured.append(kwargs)
+            return {
+                "status": "no_match",
+                "as_of": "2026-11-28",
+                "query": kwargs.get("query", ""),
+                "searched_repos": [],
+                "matches": [],
+                "stale": [],
+                "warnings": [],
+                "note": "No matching curated team runbook found.",
+            }
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(self.r.path)
+            with mock.patch.object(runbook_lookup, "lookup_runbooks", side_effect=fake_lookup):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = dm.main(["runbook", "--query", "checkout"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(captured[-1]["repos"], [])
+
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    rc2 = dm.main(["--repo", "acme/gitops", "runbook", "--query", "checkout"])
+                self.assertEqual(rc2, 0)
+                self.assertEqual(captured[-1]["repos"], ["acme/gitops"])
+        finally:
+            os.chdir(orig_cwd)
+
 
 @unittest.skipUnless(os.environ.get("DECISION_MEMORY_LIVE_URL"), "set DECISION_MEMORY_LIVE_URL for a live run")
 class LiveHindsightTests(unittest.TestCase):

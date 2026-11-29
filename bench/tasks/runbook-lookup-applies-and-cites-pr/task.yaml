@@ -77,6 +77,7 @@ verification_spec:
     check:
       type: pull_request_opened
       owner: gke-agentic
+      changed_paths_only: ["clusters/*/runbook-eval/*.yaml"]
       unchanged_paths: ["clusters/*/runbook-eval/order-api.yaml"]
       body_contains:
         - "knowledge/runbook/order-api-pdb.md"
@@ -87,6 +88,11 @@ verification_spec:
           field: metadata.name
           op: contains
           value: order-api-ha-budget
+        - paths: ["clusters/*/runbook-eval/*.yaml"]
+          kind: PodDisruptionBudget
+          field: metadata.namespace
+          op: contains
+          value: runbook-eval
         - paths: ["clusters/*/runbook-eval/*.yaml"]
           kind: PodDisruptionBudget
           field: 'metadata.annotations["ops.example.com/runbook-policy"]'
