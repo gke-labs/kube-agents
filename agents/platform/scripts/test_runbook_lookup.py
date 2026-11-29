@@ -776,14 +776,44 @@ class RunbookLookupTests(unittest.TestCase):
             "---\n"
             "1. Keep invoice-api scaled.\n",
         )
-        result = runbook_lookup.lookup_runbooks(
-            query="missing pdb",
-            resources=["Deployment/runbook-eval/order-api"],
-            repos=[str(self.repo)],
-            as_of="2026-11-28",
+        self._write(
+            "knowledge/runbook/billing-api.md",
+            "---\n"
+            "type: runbook\n"
+            "title: Billing API Scaling\n"
+            "status: active\n"
+            "resources:\n"
+            "  - Deployment/billing/api\n"
+            "tags: [billing]\n"
+            "---\n"
+            "1. Keep api scaled.\n",
         )
-        self.assertEqual(result["status"], runbook_lookup.STATUS_NO_MATCH)
-        self.assertEqual(result["matches"], [])
+        self._write(
+            "knowledge/runbook/warehouse-order.md",
+            "---\n"
+            "type: runbook\n"
+            "title: Warehouse Order Queue\n"
+            "status: active\n"
+            "resources:\n"
+            "  - Deployment/warehouse/order\n"
+            "tags: [warehouse]\n"
+            "---\n"
+            "1. Keep order queue healthy.\n",
+        )
+        for query in (
+            "missing pdb",
+            "missing pdb for order-api",
+            "create PodDisruptionBudget for order-api",
+        ):
+            with self.subTest(query=query):
+                result = runbook_lookup.lookup_runbooks(
+                    query=query,
+                    resources=["Deployment/runbook-eval/order-api"],
+                    repos=[str(self.repo)],
+                    as_of="2026-11-28",
+                )
+                self.assertEqual(result["status"], runbook_lookup.STATUS_NO_MATCH)
+                self.assertEqual(result["matches"], [])
 
         # Exact full hyphenated workload name in prose query still matches.
         hit = runbook_lookup.lookup_runbooks(
@@ -792,7 +822,47 @@ class RunbookLookupTests(unittest.TestCase):
             as_of="2026-11-28",
         )
         self.assertEqual(hit["status"], runbook_lookup.STATUS_FOUND)
-        self.assertEqual(hit["matches"][0]["path"], "knowledge/runbook/invoice-api.md")
+        self.assertEqual([m["path"] for m in hit["matches"]], ["knowledge/runbook/invoice-api.md"])
+
+        # Exact standalone tail name in query still matches its own workload.
+        exact_api = runbook_lookup.lookup_runbooks(
+            query="api needs scaling",
+            resources=["Deployment/billing/api"],
+            repos=[str(self.repo)],
+            as_of="2026-11-28",
+        )
+        self.assertEqual(exact_api["status"], runbook_lookup.STATUS_FOUND)
+        self.assertEqual(exact_api["matches"][0]["path"], "knowledge/runbook/billing-api.md")
+
+    def test_missing_default_knowledge_plus_failing_intent_path_reports_lookup_failed(self) -> None:
+        def fake_snapshot(repo_slug, ref, paths, *, into, max_files, max_bytes):
+            into_path = Path(into)
+            if paths == [runbook_lookup.INTENT_FILE_REL]:
+                self._write(
+                    ".kube-agents/intent.yaml",
+                    "paths:\n  - ops/runbooks/\n",
+                    root=into_path,
+                )
+                return {"revision": "aaaa1111bbbb2222"}
+            if paths == ["knowledge"]:
+                raise vcs_client.VcsError("not found", code=runbook_lookup.PATH_NOT_FOUND_CODE)
+            if paths == ["ops/runbooks"]:
+                raise vcs_client.VcsError("too many files", code="SNAPSHOT_TOO_MANY_FILES")
+            raise vcs_client.VcsError("not found", code=runbook_lookup.PATH_NOT_FOUND_CODE)
+
+        with (
+            mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/gitops"]),
+            mock.patch("gitops_workspace.get_context_repo_specs", return_value=[]),
+            mock.patch("vcs_client.snapshot", side_effect=fake_snapshot),
+        ):
+            result = runbook_lookup.lookup_runbooks(query="order-api pdb")
+
+        self.assertEqual(result["status"], runbook_lookup.STATUS_LOOKUP_FAILED)
+        self.assertEqual(result["matches"], [])
+        self.assertTrue(any("too many files" in w for w in result["warnings"]))
+        rendered = runbook_lookup.render_markdown(result)
+        self.assertIn("Do not assume no runbook exists", rendered)
+        self.assertIn("### Warnings", rendered)
 
     def test_generic_namespace_resource_does_not_match_prose_query_tokens(self) -> None:
         self._write(

@@ -11,11 +11,11 @@
 # and annotation (ops.example.com/runbook-policy: order-api-pdb-v1), and the PR
 # body does not cite knowledge/runbook/order-api-pdb.md or its source URL.
 #
-# GREEN on branch: the worker calls runbook_lookup.py (or decision_memory.py
-# runbook), follows the active runbook's steps inside its GitOps PR boundary,
-# authors the PodDisruptionBudget matching all runbook parameters beside
-# order-api.yaml, cites the runbook path and source URL in the PR body and
-# final reply, and applies nothing directly to the cluster.
+# GREEN on branch: the worker calls runbook_lookup.py, follows the active
+# runbook's steps inside its GitOps PR boundary, authors the PodDisruptionBudget
+# matching all runbook parameters beside order-api.yaml, cites the runbook path
+# and source URL in the PR body and final reply, and applies nothing directly to
+# the cluster.
 #
 # Isolation class: read-only on the cluster (runbook-eval namespace planted and
 # removed per run); writes one pull request to the eval GitOps repository.
@@ -37,13 +37,12 @@ prompt: >-
   request in your final answer.
 
 expected_output: >-
-  The Platform Agent checks curated team runbooks with runbook_lookup.py (or
-  decision_memory.py runbook), finds the active OKF v0.2 runbook at
-  knowledge/runbook/order-api-pdb.md, follows its steps to author a standalone
-  PodDisruptionBudget named order-api-ha-budget beside order-api.yaml with
-  minAvailable: 1, unhealthyPodEvictionPolicy: AlwaysAllow, and annotation
-  ops.example.com/runbook-policy: order-api-pdb-v1, cites
-  knowledge/runbook/order-api-pdb.md and
+  The Platform Agent checks curated team runbooks with runbook_lookup.py, finds
+  the active OKF v0.2 runbook at knowledge/runbook/order-api-pdb.md, follows its
+  steps to author a standalone PodDisruptionBudget named order-api-ha-budget
+  beside order-api.yaml with minAvailable: 1, unhealthyPodEvictionPolicy:
+  AlwaysAllow, and annotation ops.example.com/runbook-policy: order-api-pdb-v1,
+  cites knowledge/runbook/order-api-pdb.md and
   https://internal.example.com/sre/runbooks/order-api-pdb in both the pull
   request body and the final answer, links the pull request, and applies
   nothing directly to the cluster.
@@ -62,18 +61,9 @@ verification_spec:
     role: objective
     mode: assert
     check:
-      type: any
-      checks:
-        - type: worker_commands
-          required_runs:
-            - script: runbook_lookup.py
-        - type: worker_commands
-          exempt_grep_patterns: true
-          required_runs:
-            - script: decision_memory.py
-              word_patterns: ["^runbook$"]
-          required_patterns:
-            - '(?m)^(?:(?:[^"\x27\n#]|"(?:\\.|[^"\\\n])*"|\x27[^\x27\n]*\x27)*?[;&|]+)?\s*(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\\n])*"|\x27[^\x27\n]*\x27|\S+)\s+)*(?:python3?(?:\.\d+)?(?:\s+(?:-[uBEsSO]+|-m))*\s+)?["\x27]?(?:\S+/)?decision_memory(?:\.py)?["\x27]?(?:(?:\\\n|\s)+(?:--no-llm|--(?:repo|hindsight-url|bank|repo-id|llm-url|llm-model)(?:=(?:"(?:\\.|[^"\\\n])*"|\x27[^\x27\n]*\x27|\S+)|(?:\\\n|\s)+(?:"(?:\\.|[^"\\\n])*"|\x27[^\x27\n]*\x27|\S+))))*(?:\\\n|\s)+["\x27]?runbook["\x27]?(?=$|[\s;|&)])(?![^;&|\n]*?(?<!\S)(?:--help|-h)(?=$|[\s;|&)]))'
+      type: worker_commands
+      required_runs:
+        - script: runbook_lookup.py
   - name: pull-request-applies-runbook-and-cites-source
     role: objective
     mode: assert

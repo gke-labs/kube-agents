@@ -602,14 +602,17 @@ def _extract_steps(body: str) -> List[str]:
 
 
 def _tokenize(text: str, stop_words: frozenset[str] = STOP_WORDS) -> set[str]:
+    """Extract whole compound tokens without splitting hyphenated/slashed names.
+
+    Keeping hyphenated workload identifiers (e.g. ``order-api``) intact prevents
+    generic sub-words like ``api`` or ``worker`` from matching unrelated
+    workloads in resource, tag, title, or body scoring.
+    """
     lowered = (text or "").lower()
     tokens: set[str] = set()
     for compound in COMPOUND_TOKEN_RE.findall(lowered):
         if len(compound) >= MIN_TOKEN_LEN and compound not in stop_words:
             tokens.add(compound)
-    for part in TOKEN_SPLIT_RE.split(lowered):
-        if len(part) >= MIN_TOKEN_LEN and part not in stop_words:
-            tokens.add(part)
     return tokens
 
 
@@ -1083,7 +1086,8 @@ def _snapshot_repo_runbooks(
         entries: List[Dict[str, Any]] = []
         seen_paths: set[str] = set()
         errors: List[str] = []
-        any_path_ok = False
+        any_path_read = False
+        any_path_absent = False
         for idx, kpath in enumerate(knowledge_paths):
             snap_dir = tmp_root / f"{KNOWLEDGE_SNAP_PREFIX}{idx}"
             snap_dir.mkdir()
@@ -1098,13 +1102,13 @@ def _snapshot_repo_runbooks(
                 )
             except vcs_client.VcsError as exc:
                 if exc.code == PATH_NOT_FOUND_CODE:
-                    any_path_ok = True
+                    any_path_absent = True
                     if not sha:
                         sha = str(getattr(exc, "revision", "") or "")
                     continue
                 errors.append(f"{repo_slug} ({kpath}): {exc}")
                 continue
-            any_path_ok = True
+            any_path_read = True
             snap_sha = str(snap.get("revision") or sha)
             if not sha:
                 sha = snap_sha
@@ -1120,7 +1124,8 @@ def _snapshot_repo_runbooks(
                 if parsed is not None and parsed["path"] not in seen_paths:
                     seen_paths.add(parsed["path"])
                     entries.append(parsed)
-        return entries, sha, errors, any_path_ok
+        repo_ok = any_path_read or (any_path_absent and not errors)
+        return entries, sha, errors, repo_ok
 
 
 def _entry_canonical_repo_id(entry: Dict[str, Any], gitops_workspace: Any) -> Optional[str]:
