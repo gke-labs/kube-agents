@@ -205,10 +205,12 @@ jobs:
           GO_VERSION: ${{ steps.setup-go.outputs.go-version }}
         run: |
           prefix="a2a-test-go-$RUNNER_OS-$RUNNER_ARCH-$GO_VERSION"
-          echo "prefix=$prefix-" >> "$GITHUB_OUTPUT"
-          echo "key=$prefix-$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
-          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          {
+            echo "prefix=$prefix-"
+            echo "key=$prefix-$(date -u +%G-%V)"
+            echo "gomodcache=$(go env GOMODCACHE)"
+            echo "gocache=$(go env GOCACHE)"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Restore the Go module and build cache
         if: steps.filter.outputs.a2a == 'true'
