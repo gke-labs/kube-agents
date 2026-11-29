@@ -654,6 +654,24 @@ class CloudBillingPricingUnitTest(unittest.TestCase):
         }
         self.assertIsNone(pricing.parse_sku_unit_rate(zero_sku))
 
+        buf_pod = io.StringIO()
+        with redirect_stdout(buf_pod):
+            exit_pod = pricing.main(["--offline", "--pod-vcpu", "24", "--format", "json"])
+        self.assertEqual(0, exit_pod)
+        self.assertIn("mode_comparison", json.loads(buf_pod.getvalue()))
+
+        buf_dup = io.StringIO()
+        with redirect_stdout(buf_dup):
+            exit_dup = pricing.main(
+                ["--offline", "--source-machine", "n1", "--target-machines", "n1,n2,n4", "--format", "json"]
+            )
+        self.assertEqual(0, exit_dup)
+        dup_rows = [row["machine_type"] for row in json.loads(buf_dup.getvalue())["vm_comparison"]["comparisons"]]
+        self.assertEqual(["n1-standard-8", "n2-standard-8", "n4-standard-8"], dup_rows)
+
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(pricing.EXIT_ERROR, pricing.main(["--offline", "--nodes", str(10**310)]))
+
 
 if __name__ == "__main__":
     unittest.main()

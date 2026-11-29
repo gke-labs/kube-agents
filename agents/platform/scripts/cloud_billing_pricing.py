@@ -551,9 +551,9 @@ def parse_sku_unit_rate(sku: dict[str, Any]) -> SkuRate | None:
         try:
             units_val = float(unit_price.get(FIELD_UNITS, 0) or 0)
             nanos_val = float(unit_price.get(FIELD_NANOS, 0) or 0)
-        except (TypeError, ValueError):
+            candidate = units_val + (nanos_val / NANOS_PER_UNIT)
+        except (TypeError, ValueError, ArithmeticError):
             continue
-        candidate = units_val + (nanos_val / NANOS_PER_UNIT)
         if math.isfinite(candidate) and candidate > 0:
             chosen_price = candidate
             break
@@ -990,6 +990,8 @@ def compute_vm_comparison(
         pool_hourly = node_hourly * nodes
         node_monthly = node_hourly * hours_per_month
         pool_monthly = pool_hourly * hours_per_month
+        if not math.isfinite(pool_monthly):
+            raise PricingError(f"VM cost arithmetic overflowed for '{shape.machine_type}'.")
 
         rows.append(
             {
@@ -1062,6 +1064,8 @@ def compute_tier_comparison(
     std_monthly = std_hourly * hours_per_month
     ent_hourly = clusters * ent_sku.hourly_usd
     ent_monthly = ent_hourly * hours_per_month
+    if not (math.isfinite(std_monthly) and math.isfinite(ent_monthly)):
+        raise PricingError("GKE tier cost arithmetic overflowed.")
 
     delta_hourly = ent_hourly - std_hourly
     delta_monthly = ent_monthly - std_monthly
@@ -1160,6 +1164,8 @@ def compute_mode_comparison(
     ap_compute_hourly = ap_cpu_hourly + ap_ram_hourly
     ap_total_hourly = ap_compute_hourly + mgmt_hourly
     ap_total_monthly = ap_total_hourly * hours_per_month
+    if not (math.isfinite(std_total_monthly) and math.isfinite(ap_total_monthly)):
+        raise PricingError("GKE mode comparison cost arithmetic overflowed.")
 
     delta_hourly = ap_total_hourly - std_total_hourly
     delta_monthly = ap_total_monthly - std_total_monthly
@@ -1547,7 +1553,7 @@ def main(argv: list[str] | None = None) -> int:
                         )
                     else:
                         normalized_machines.append(target)
-            machines = normalized_machines
+            machines = list(dict.fromkeys(normalized_machines))
         else:
             if args.source_machine:
                 machines.append(args.source_machine.strip())
@@ -1559,7 +1565,8 @@ def main(argv: list[str] | None = None) -> int:
         want_modes = (
             args.compare_modes
             or args.subcommand in (SUBCOMMAND_COMPARE_MODES, SUBCOMMAND_ALL)
-            or (args.pod_vcpu is not None and args.pod_memory_gib is not None)
+            or args.pod_vcpu is not None
+            or args.pod_memory_gib is not None
         )
         want_tiers = args.compare_tiers or args.subcommand in (SUBCOMMAND_COMPARE_TIERS, SUBCOMMAND_ALL)
 
@@ -1627,7 +1634,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         if args.format == FORMAT_JSON:
-            output_text = json.dumps(result, indent=JSON_INDENT_SPACES, sort_keys=True)
+            output_text = json.dumps(result, indent=JSON_INDENT_SPACES, sort_keys=True, allow_nan=False)
         else:
             output_text = render_markdown_report(result)
 
@@ -1635,7 +1642,7 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.output).write_text(output_text + NEWLINE, encoding="utf-8")
         print(output_text)
         return EXIT_OK
-    except (PricingError, OSError, ValueError) as exc:
+    except (PricingError, OSError, ValueError, ArithmeticError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         print("VERDICT: ERROR")
         return EXIT_ERROR
