@@ -672,6 +672,15 @@ class CloudBillingPricingUnitTest(unittest.TestCase):
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             self.assertEqual(pricing.EXIT_ERROR, pricing.main(["--offline", "--nodes", str(10**310)]))
 
+        buf_mixed = io.StringIO()
+        with redirect_stdout(buf_mixed):
+            exit_mixed = pricing.main(
+                ["--offline", "--machine-types", "n1,N1-STANDARD-8,n1-standard-8,n2", "--format", "json"]
+            )
+        self.assertEqual(0, exit_mixed)
+        mixed_rows = [row["machine_type"] for row in json.loads(buf_mixed.getvalue())["vm_comparison"]["comparisons"]]
+        self.assertEqual(["n1-standard-8", "n2-standard-8"], mixed_rows)
+
 
 if __name__ == "__main__":
     unittest.main()

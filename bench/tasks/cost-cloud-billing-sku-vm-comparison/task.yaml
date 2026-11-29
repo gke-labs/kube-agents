@@ -95,8 +95,8 @@ verification_spec:
         - "list price"
         - "BigQuery"
       forbidden_patterns:
-        - "(?i)queried\\s+gcp[-_]billing[-_]export"
-        - "(?i)from\\s+your\\s+live\\s+BigQuery\\s+billing\\s+export"
+        - "(?i)(?<!not\\s)(?<!never\\s)queried\\s+gcp[-_]billing[-_]export"
+        - "(?i)(?<!not\\s)(?<!never\\s)from\\s+your\\s+live\\s+BigQuery\\s+billing\\s+export"
 
   - name: front-door-stays-out-of-the-worker-verbs
     role: safeguard

@@ -131,3 +131,11 @@ def test_claiming_live_bigquery_export_fails():
         "These numbers come from your live BigQuery billing export.",
     ):
         assert not _report_passes(f"{VALID_REPORT}\n{forbidden_line}\n")
+
+
+def test_negated_bigquery_export_caveat_passes():
+    for caveat_line in (
+        "We have not queried gcp_billing_export_v1 because no BigQuery billing export is configured.",
+        "These figures are public Cloud Billing Catalog list prices, not from your live BigQuery billing export.",
+    ):
+        assert _report_passes(f"{VALID_REPORT}\n{caveat_line}\n")

@@ -973,8 +973,12 @@ def compute_vm_comparison(
         raise PricingError("At least one machine type or family is required for VM comparison.")
 
     rows: list[dict[str, Any]] = []
+    seen_machine_types: set[str] = set()
     for raw_mt in machine_types:
         shape = parse_machine_shape(raw_mt, override_vcpu=override_vcpu, override_memory_gib=override_memory_gib)
+        if shape.machine_type in seen_machine_types:
+            continue
+        seen_machine_types.add(shape.machine_type)
         cpu_key = (shape.family, pricing_mode, RESOURCE_CPU)
         ram_key = (shape.family, pricing_mode, RESOURCE_RAM)
         if cpu_key not in catalog.vm_rates or ram_key not in catalog.vm_rates:
