@@ -284,6 +284,14 @@ UNIT_GB_HOUR = "GBy.h"
 UNIT_MCPU_HOUR = "mCPU.h"
 UNIT_1000_MCPU_HOUR = "1000.mCPU.h"
 UNIT_GIB_MONTH = "GiBy.mo"
+SUPPORTED_USAGE_UNITS = (
+    UNIT_HOUR,
+    UNIT_GIB_HOUR,
+    UNIT_GB_HOUR,
+    UNIT_1000_MCPU_HOUR,
+    UNIT_MCPU_HOUR,
+    UNIT_GIB_MONTH,
+)
 
 TIER_LABEL_GKE_STANDARD = "GKE Standard"
 TIER_LABEL_GKE_ENTERPRISE = "GKE Enterprise"
@@ -537,6 +545,8 @@ def parse_sku_unit_rate(sku: dict[str, Any]) -> SkuRate | None:
         return None
 
     usage_unit = str(expression.get(FIELD_USAGE_UNIT) or UNIT_HOUR).strip()
+    if usage_unit not in SUPPORTED_USAGE_UNITS:
+        return None
     tiered_rates = expression.get(FIELD_TIERED_RATES)
     if not isinstance(tiered_rates, list) or not tiered_rates:
         return None
@@ -565,6 +575,9 @@ def parse_sku_unit_rate(sku: dict[str, Any]) -> SkuRate | None:
         chosen_price = chosen_price * MCPU_PER_VCPU
     elif usage_unit == UNIT_GIB_MONTH:
         chosen_price = chosen_price / DEFAULT_HOURS_PER_MONTH
+
+    if not math.isfinite(chosen_price) or chosen_price <= 0:
+        return None
 
     return SkuRate(
         sku_id=sku_id,
@@ -1531,6 +1544,8 @@ def main(argv: list[str] | None = None) -> int:
             if item not in target_items:
                 target_items.append(item)
 
+        effective_vcpu = args.vcpu
+        effective_memory_gib = args.memory_gib
         machines: list[str] = []
         if args.source_machine and target_items:
             source_raw = args.source_machine.strip()
@@ -1539,8 +1554,8 @@ def main(argv: list[str] | None = None) -> int:
                 override_vcpu=args.vcpu,
                 override_memory_gib=args.memory_gib,
             )
-            has_shape_override = args.vcpu is not None or args.memory_gib is not None
-            if has_shape_override:
+            if args.memory_gib is not None:
+                effective_vcpu = args.vcpu if args.vcpu is not None else source_shape.vcpu
                 machines = [source_raw, *target_items]
             else:
                 normalized_machines = [source_shape.machine_type]
@@ -1587,8 +1602,8 @@ def main(argv: list[str] | None = None) -> int:
                 nodes=args.nodes,
                 pricing_mode=pricing_mode,
                 hours_per_month=args.hours_per_month,
-                override_vcpu=args.vcpu,
-                override_memory_gib=args.memory_gib,
+                override_vcpu=effective_vcpu,
+                override_memory_gib=effective_memory_gib,
             )
 
         if want_modes:
@@ -1597,8 +1612,8 @@ def main(argv: list[str] | None = None) -> int:
                 std_machine = machines[0] if machines else FAMILY_N2
             std_shape = parse_machine_shape(
                 std_machine,
-                override_vcpu=args.vcpu,
-                override_memory_gib=args.memory_gib,
+                override_vcpu=effective_vcpu,
+                override_memory_gib=effective_memory_gib,
             )
             pod_vcpu = (
                 args.pod_vcpu
@@ -1619,8 +1634,8 @@ def main(argv: list[str] | None = None) -> int:
                 pricing_mode=pricing_mode,
                 hours_per_month=args.hours_per_month,
                 include_management_fee=args.include_management_fee,
-                override_vcpu=args.vcpu,
-                override_memory_gib=args.memory_gib,
+                override_vcpu=effective_vcpu,
+                override_memory_gib=effective_memory_gib,
             )
 
         if want_tiers:

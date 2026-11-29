@@ -702,6 +702,39 @@ class CloudBillingPricingUnitTest(unittest.TestCase):
         predef_rows = [row["machine_type"] for row in json.loads(buf_predef.getvalue())["vm_comparison"]["comparisons"]]
         self.assertEqual(["n1-standard-8", "n2-custom-8-30"], predef_rows)
 
+        buf_mem16 = io.StringIO()
+        with redirect_stdout(buf_mem16):
+            exit_mem16 = pricing.main(
+                ["--offline", "--source-machine", "n1-standard-16", "--target-machines", "n2,n4", "--memory-gib", "60", "--format", "json"]
+            )
+        self.assertEqual(0, exit_mem16)
+        self.assertEqual(
+            ["n1-standard-16", "n2-custom-16-60", "n4-custom-16-60"],
+            [row["machine_type"] for row in json.loads(buf_mem16.getvalue())["vm_comparison"]["comparisons"]],
+        )
+
+        buf_hm = io.StringIO()
+        with redirect_stdout(buf_hm):
+            exit_hm = pricing.main(
+                ["--offline", "--source-machine", "n1-highmem-8", "--target-machines", "n2,n4", "--vcpu", "8", "--format", "json"]
+            )
+        self.assertEqual(0, exit_hm)
+        self.assertEqual(
+            ["n1-highmem-8", "n2-highmem-8", "n4-highmem-8"],
+            [row["machine_type"] for row in json.loads(buf_hm.getvalue())["vm_comparison"]["comparisons"]],
+        )
+
+        bad_unit_sku = {
+            "skuId": "BADUNIT",
+            "pricingInfo": [{"pricingExpression": {"usageUnit": "d", "tieredRates": [{"unitPrice": {"units": "1", "nanos": 0}}]}}],
+        }
+        self.assertIsNone(pricing.parse_sku_unit_rate(bad_unit_sku))
+        overflow_mcpu_sku = {
+            "skuId": "OVERFLOWMCPU",
+            "pricingInfo": [{"pricingExpression": {"usageUnit": "mCPU.h", "tieredRates": [{"unitPrice": {"units": "1e306", "nanos": 0}}]}}],
+        }
+        self.assertIsNone(pricing.parse_sku_unit_rate(overflow_mcpu_sku))
+
 
 if __name__ == "__main__":
     unittest.main()
