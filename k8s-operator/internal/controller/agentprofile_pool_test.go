@@ -198,7 +198,7 @@ func TestWarmPoolsFollowTheProfilesInteractiveTiers(t *testing.T) {
 	if err := c.Get(ctx, types.NamespacedName{Namespace: pns, Name: profilePoolName("auditor", "read")}, read); err != nil {
 		t.Fatalf("no warm pool for the read tier: %v", err)
 	}
-	if *read.Spec.Replicas != int32(resolveProfileWarmReplicas(agent)) || read.Spec.Template.Spec.ServiceAccountName != "agentprofile-auditor-read" {
+	if *read.Spec.Replicas != int32(resolveProfileWarmReplicas(agent, &profile)) || read.Spec.Template.Spec.ServiceAccountName != "agentprofile-auditor-read" {
 		t.Errorf("the read pool: replicas %d, serviceAccount %q", *read.Spec.Replicas, read.Spec.Template.Spec.ServiceAccountName)
 	}
 	if err := pool("unattended"); !apierrors.IsNotFound(err) {
@@ -524,16 +524,20 @@ func TestGateOffRemovesThePoolsWhateverElseFails(t *testing.T) {
 // documented limit it stays inside Autopilot's 10Gi per pod, so a profile at
 // the limit still schedules.
 func TestTheWorkerFitsAutopilotUpToTheToolLimit(t *testing.T) {
-	agent := a2aTestAgent()
-	profile := testAgentProfile(agent.Namespace, "auditor", func(p *agentv1alpha1.AgentProfile) {
-		for i := 0; i < profileWorkerAutopilotToolLimit; i++ {
-			p.Spec.Tools = append(p.Spec.Tools, agentv1alpha1.AgentProfileTool{Name: fmt.Sprintf("tool%d", i), Image: fmt.Sprintf("registry.example/tool%d:1", i)})
+	// A core-agent profile's pod adds the persona render's emptyDir.
+	for _, harness := range []string{"", coreAgentHarnessType} {
+		agent := a2aTestAgent()
+		profile := testAgentProfile(agent.Namespace, "auditor", func(p *agentv1alpha1.AgentProfile) {
+			for i := 0; i < profileWorkerAutopilotToolLimit; i++ {
+				p.Spec.Tools = append(p.Spec.Tools, agentv1alpha1.AgentProfileTool{Name: fmt.Sprintf("tool%d", i), Image: fmt.Sprintf("registry.example/tool%d:1", i)})
+			}
+			p.Spec.Harness.Type = harness
+		})
+		spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false)
+		req := spec.Containers[0].Resources.Requests[corev1.ResourceEphemeralStorage]
+		if ceiling := resource.MustParse("10Gi"); req.Cmp(ceiling) > 0 {
+			t.Errorf("harness %q: with %d tools the worker requests %s of ephemeral storage, past Autopilot's 10Gi per pod", harness, profileWorkerAutopilotToolLimit, req.String())
 		}
-	})
-	spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false)
-	req := spec.Containers[0].Resources.Requests[corev1.ResourceEphemeralStorage]
-	if ceiling := resource.MustParse("10Gi"); req.Cmp(ceiling) > 0 {
-		t.Errorf("with %d tools the worker requests %s of ephemeral storage, past Autopilot's 10Gi per pod", profileWorkerAutopilotToolLimit, req.String())
 	}
 }
 

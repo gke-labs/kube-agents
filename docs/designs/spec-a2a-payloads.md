@@ -161,7 +161,7 @@ lacked.
 | `from`                 | Required; only `from.session` is a presence rule. Never the source of identity or authority - both come from the subject an envelope was delivered on (Verified identity, below). On an identity-bearing subject `from` MUST agree with the writer the subject implies, and a disagreement is a protocol error, never a re-attribution. Refused on `…supervisor`, `…in` and the directory; on `…events` advisory as shipped - counted, and the envelope still published, delivered and folded - and hard only once an operator sets `A2A_STRICT_EVENTS_WRITER=true`. `from.profile` names the AgentProfile a worker runs as; mandatory (9/9) on the directory, where it is the profile binding. On a profile-addressed executor's events either it or `from.session` may carry the addressee token; neither alone is required. Display reads it; nothing decides on it. |
 | `to`                   | Optional, on every class - nothing requires it to be present. Addresses an envelope to a named session, and consumers on a wildcard MUST ignore envelopes addressed elsewhere. Where it IS present on any task subject it MUST agree with that subject's addressee token. Event envelopes carry no `to`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `identity`             | **Reserved and permanently null** (decided 9/9). Verified identity is a property of the delivery, not a field. See below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `authority`            | Populated by the chatops gateway only. `requester`, `audience` and `via` stay advisory forever: never a reason to admit anything. The one read of `via` that acts is a refusal: the dispatcher re-checks a child whose parent is an AgentProfile task against the parent's chain and scope the gateway writes into `via` (`profileChain`, `scope`), and refuses one that breaks either or lacks them (#5686). `trigger` is a claim the verifier checks against the grant. `grants` is decision-grade **by resolution, never by reading it** - it carries a capability reference, and a consumer hands that reference to the verifier rather than trusting the block. See below.                                                                                                                                                                                         |
+| `authority`            | Populated by the chatops gateway only. `requester`, `audience` and `via` stay advisory forever: never a reason to admit anything. The one read of `via` that admits nothing but offers a tool is the worker adapter's of a wake's `via.delegate` (#6861), which the gateway's checks on the delegation stand behind. The one read of `via` that acts is a refusal: the dispatcher re-checks a child whose parent is an AgentProfile task against the parent's chain and scope the gateway writes into `via` (`profileChain`, `scope`), and refuses one that breaks either or lacks them (#5686). `trigger` is a claim the verifier checks against the grant. `grants` is decision-grade **by resolution, never by reading it** - it carries a capability reference, and a consumer hands that reference to the verifier rather than trusting the block. See below.      |
 | `kind`                 | Required. Enum below; selects the payload type.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `payload`              | The A2A object, per kind.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 
@@ -231,7 +231,9 @@ its `scope`. The dispatcher reads those for one purpose, to refuse: a child whos
 profile it dispatches is refused when it lacks `scope` (an older gateway's, which never checked),
 when its profile is already on the chain (the chain's head may start one child of its own
 profile), or when its target lies outside the parent's scope. Nothing reads `via` as a reason to
-admit.
+admit a task. The worker adapter reads a wake's `via.delegate` (#6861) only to decide whether to
+offer that wake the delegate tool. It grants nothing the gateway doesn't check again: every
+delegation the wake asks for meets the gateway's checks as any turn's does.
 
 `authority.trigger` (added 11/11, #4685) is the unattended trigger that submitted the task:
 `{"name": "schedule/compliance-audit", "origin": "builtin", "stream": "compliance-audit"}`.
@@ -475,6 +477,26 @@ artifact, and nine names are reserved so renderers and audit tooling can rely on
 | `handoff`  | The task handed work to kanban cards, which report into its conversation themselves: one TextPart, `cards`. The Hermes bridge's API executor publishes it ahead of the terminal of such a task whenever the conversation route was recorded (Slack or Google Chat). Never rendered; a delegated child's wake reads it as the cards-pending signal beside the terminal's mark, which the bridge sets only on Slack with `KAGE_SLACK_UX` on (#3258). Reserved 10/16 |
 | `usage`    | What the task's turns cost: one `data` part per finished turn, published by the executor before the turn's answer settles and never after the terminal. The object carries `model`, `inputTokens`, `outputTokens`, `costUsd` and `durationMs`, every one optional (below). Readers tolerate its absence and sum a task's parts; a reserved-name validator takes a part only when it is a usage object. Reserved 10/20                                             |
 
+**The session's tool-call capture (instrumentation, not an artifact).** A session pod's worker
+adapter also keeps every tool call its harness makes, as the driver decodes it, for the evals:
+the tool's name and its input, which the `activity` artifact may not carry. It is not published.
+It isn't on the TASKS stream, in any artifact, on a chat surface, or on disk; it stays in the
+adapter's memory and goes with the pod. Each input is scrubbed with the answer scrub's inline
+secret rules, on every string value and then on the whole input, and a secret-looking key's
+whole value is replaced. The task's seen values join once the session tracks them. An input is
+cut past 2000 bytes, a task keeps at most 2000 calls and 4 MB, and the pod keeps the last 8
+tasks within 16 MB. It is
+served read-only on the pod's loopback (`127.0.0.1:7346`, in no Service and no container port)
+and read with `kubectl exec <pod> -c worker -- worker-adapter trajectory <task>`. It's in memory
+rather than a file because the harness and every shell the agent runs share the adapter's uid, so
+a file could be rewritten and a graded trajectory forged. The adapter is marked not dumpable, so
+those processes can't reach its memory or file descriptors through `/proc` either. One residual
+remains, the same one the `activity` artifact and the answer have: a process with the agent's uid
+can write to the harness's own stdout pipe, and the adapter would decode what it wrote as the
+harness's. Only separate uids would close that. The agent in that pod can read its own
+session's scrubbed calls through the port: it made them, so nothing in it is private from the
+agent. If the port can't be bound, the session runs without a capture, and a reader sees none.
+
 Artifact names are data, so the set can grow without touching the envelope; only these
 nine carry reserved semantics. A `usage` part is one turn's figures as its producer had them:
 `model` is the model the executor asked for or was told it ran; `inputTokens` is every token the
@@ -498,14 +520,14 @@ failed (a 200 with Hermes's failure verdict, with its counts, or a 5xx, with the
 or a CLI run that exited on its own; a request the server refused before a turn ran (a 4xx), or a
 turn killed by a cancel, the deadline or a shutdown, has no figure and publishes none. Telemetry
 a producer cannot read is dropped field by field with one log line per turn, never the turn. An `activity` entry is one `data` part whose object carries
-`tool`, `input` when the call had one, and may carry `callId`, `status` (`completed`, `error`,
+`tool`, and `input` (the argument shape, on the Hermes bridge) or `title` (the worker-adapter's short scrubbed title, with no arguments), and may carry `callId`, `status` (`completed`, `error`,
 `interrupted` for a call still open at the terminal, or `truncated` on the one entry an executor
 publishes in place of the calls missing from the trace: past its budget, failed to publish,
 or unreported at its drain; `dropped` counts them all, and a delivery the executor could not
 read or refused over its body cap is outside it, logged, the call it belonged to in the trace
 as `interrupted` when its opening delivery arrived and whole from the closing one when the
 opening one was unreadable; over the cap the closing delivery is larger still, so that call is absent), `errorType` (the executor's own word for
-an error), `durationMs`, `at`, and (on the Hermes bridge's `api` executor) `title`, `sessionId`, `worker`, `cardId`, and `resultPreview` (`card_id=<id>` on a successful `kanban_create` only; no other tool output, and no error text (outside the bridge's off-by-default `BRIDGE_DEBUG_ERROR_TEXT` debugging switch), is published - `input` is the argument shape under both executors); the library
+an error), `durationMs`, `at`, and (on the Hermes bridge's `api` executor) `title` too, `sessionId`, `worker`, `cardId`, and `resultPreview` (`card_id=<id>` on a successful `kanban_create` only; no other tool output, and no error text (outside the bridge's off-by-default `BRIDGE_DEBUG_ERROR_TEXT` debugging switch), is published - `input` is the argument shape under both executors); the library
 validates the part kind (assertion 18), and a reader tolerates the keys it does not know.
 
 One unreserved name has a defined shape: `steps`, `kube-agents.step/v1` data parts
@@ -866,7 +888,8 @@ stop record for a profile task, and nothing a canceled task writes afterwards re
 agents that turn's requester may delegate to, `platform` first and then each AgentProfile whose card
 admits them, by the same checks a delegation meets (the target's list and the A2A door's own-list
 rule, for the requester and everyone else whose text reached the session, and the card's tiers). A
-wake carries none, since it runs without the tool. A profile's entry carries its card's routing
+wake carries none unless the gateway let it delegate again (#6861), and then it carries the list a turn
+by its requester would; every other wake runs without the tool. A profile's entry carries its card's routing
 blurb and the parameters the card declares (`{"name", "required"?}`). The session's delegate tool
 names them, so the model is told what it can address. The part is a hint, not a grant: the gateway
 checks the delegation again when it arrives. It rides every turn, so a reused pod keeps up with
@@ -1001,7 +1024,7 @@ carry the same chat message:
 - **`chat`** is a `kube-agents.chat/v1` object beside the request's `text`, which is its
   fallback. Every rule in this section applies to it, as on the bus. (On Slack it takes
   the place of the request's raw `blocks` for a conversation post. A home-channel request
-  may carry one too: the cron relay's fleet-audit card or the first inventory's, laid out
+  may carry one too: the cron relay's fleet-audit card, its findings-nudge card or the first inventory's, laid out
   the same way, its `update` key kept per home thread as below and its `mark` not read.)
 - **`update`** is a key the sender picks (eg `plan`, or a card's question). The first
   request with a key posts a message. A later request with the same key edits that
