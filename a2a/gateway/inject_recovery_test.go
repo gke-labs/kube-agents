@@ -528,3 +528,26 @@ func TestARebuiltCanceledTaskReadsCanceledWithNoResult(t *testing.T) {
 		})
 	}
 }
+
+// An end the relay delivered to this door before a rebuild, for a task whose
+// stream holds no terminal and the record no longer holds as active (the
+// gateway declared it never started, say), survives the rebuild: the door
+// keeps the end the stream lacks, once (the A2A door's held-stub rule, #7463).
+func TestAnEndTheRelayDeliveredSurvivesARebuildThatLacksIt(t *testing.T) {
+	t.Parallel()
+	f := startFakeDoor(t, func(InboundMessage) {})
+	const key, taskID = injectKeyPrefix + "case-held-end", "task-00000000000000ef"
+	f.door.TaskTerminal(key, taskID, lib.StateFailed, TerminalFromGateway, "never started")
+	f.door.mu.Lock()
+	f.door.tasks = func(context.Context, string) ([]string, error) { return []string{taskID}, nil }
+	f.door.probe = func(context.Context, string, string) (ConversationState, error) {
+		return ConversationState{TaskID: taskID}, nil
+	}
+	f.door.mu.Unlock()
+	f.door.recoverConversation(context.Background(), key)
+	entries, _, _ := f.door.snapshot(key, 0, "")
+	terms := terminalEntries(entries)
+	if len(terms) != 1 || terms[0].State != string(lib.StateFailed) || terms[0].Source != string(TerminalFromGateway) {
+		t.Errorf("terminals = %+v, want the relay's failed from the gateway, once", terms)
+	}
+}
