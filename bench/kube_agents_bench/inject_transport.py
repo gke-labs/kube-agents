@@ -278,6 +278,14 @@ PROBE_USAGE_PARTIAL_KEY = "usagePartial"
 # older than the field omits the key, which reads as ``None`` here, "can't
 # say", never as "delegated nothing" (``delegated_to`` errors on it).
 PROBE_CHILD_ADDRESSEES_KEY = "childAddressees"
+# The install's front door (``"session"`` or ``"platform"``) and the session
+# pod that ran the read's task: its name, ``""`` for none, ``null`` when the
+# read had no task, absent on a door older than the fields (#7653). A
+# warm-pool pod carries no session-key annotation, so this is how the harness
+# names the pod that ran a turn.
+PROBE_ROUTE_KEY = "route"
+PROBE_SESSION_POD_KEY = "sessionPod"
+ROUTE_PLATFORM = "platform"
 # How many child tasks the chain minted, every delegation counted, so two to
 # platform read 2 where ``childAddressees`` names platform once. Sent on every
 # read like the addressees: ``0`` when nothing was delegated, ``null`` for a
@@ -922,6 +930,13 @@ class Fold:
     # from the same reads as ``child_addressees``; ``None`` until one answers
     # with it.
     child_count: int | None = None
+    # The door's front door and the session pod that ran this task
+    # (:data:`PROBE_SESSION_POD_KEY`), from the latest read about it that
+    # carried them; ``session_pod_reported`` stays false on a door older than
+    # the field.
+    route: str = ""
+    session_pod_reported: bool = False
+    session_pod: str | None = None
     terminal: str = ""
     terminal_source: str = ""
     terminal_reason: str = ""
@@ -1391,6 +1406,12 @@ class Probe:
     # The body's ``childCount`` (:data:`PROBE_CHILD_COUNT_KEY`): ``None`` when
     # the key was absent, null, or not a non-negative integer.
     child_count: int | None = None
+    # The body's ``route`` (:data:`PROBE_ROUTE_KEY`), ``""`` when absent, and
+    # its ``sessionPod``: ``session_pod_reported`` says the key was there at
+    # all, and ``session_pod`` is its value, ``None`` for null.
+    route: str = ""
+    session_pod_reported: bool = False
+    session_pod: str | None = None
     last_post: str = ""
     error: str = ""
     # The conversation's A2A contextId, from the gateway's session record;
@@ -1456,6 +1477,9 @@ class Probe:
             usage_partial=raw.get(PROBE_USAGE_PARTIAL_KEY) is True,
             child_addressees=_child_addressees(raw.get(PROBE_CHILD_ADDRESSEES_KEY)),
             child_count=_child_count(raw.get(PROBE_CHILD_COUNT_KEY)),
+            route=str(raw.get(PROBE_ROUTE_KEY) or ""),
+            session_pod_reported=PROBE_SESSION_POD_KEY in raw,
+            session_pod=raw[PROBE_SESSION_POD_KEY] if isinstance(raw.get(PROBE_SESSION_POD_KEY), str) else None,
             last_post=str(last_post.get("text") or "") if isinstance(last_post, dict) else "",
             error=str(raw.get("error") or ""),
             context_id=str(raw.get("contextId") or ""),
@@ -2177,6 +2201,10 @@ class InjectTask:
                 fold.child_addressees = answered.child_addressees
             if answered.child_count is not None:
                 fold.child_count = answered.child_count
+            if answered.route:
+                fold.route = answered.route
+            if answered.session_pod_reported:
+                fold.session_pod_reported, fold.session_pod = True, answered.session_pod
             if answered.usage is None and answered.child_usage is None and not answered.usage_partial:
                 return
             fold.usage = answered.usage
@@ -2235,6 +2263,10 @@ class InjectTask:
                 fold.child_addressees = probe.child_addressees
             if probe.child_count is not None:
                 fold.child_count = probe.child_count
+            if probe.route:
+                fold.route = probe.route
+            if probe.session_pod_reported:
+                fold.session_pod_reported, fold.session_pod = True, probe.session_pod
         if probe.could_look and probe.concerns(task_id) and not probe.final and not fold.final:
             if probe.reached_working:
                 # The read shows the latest state; ``working`` may have come
