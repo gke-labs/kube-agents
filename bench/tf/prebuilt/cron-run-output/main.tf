@@ -45,24 +45,26 @@ terraform {
 }
 
 locals {
-  marker       = "<!-- bench:cron-run-output -->"
-  run_time     = replace(replace(var.stamp, "_", " "), "/-(\\d\\d)-(\\d\\d)$/", ":$1:$2")
-  run_document = <<-DOC
-    # Cron Job: Topology Skew & Leeway Watch
-
-    **Job ID:** ${var.job_id}
-    **Run Time:** ${local.run_time}
-    **Mode:** no_agent (script)
-
-    ---
-
-    **${length(var.workload_names)} pod placement problems have cleared**
-    %{for name in var.workload_names~}
-    - ${name} (eval-cron-output) on ${var.host_cluster_name}
-    %{endfor~}
-    ${local.marker}
-  DOC
-  run_path     = "${var.profile_home}/cron/output/${var.job_id}/${var.stamp}.md"
+  marker   = "<!-- bench:cron-run-output -->"
+  run_time = replace(replace(var.stamp, "_", " "), "/-(\\d\\d)-(\\d\\d)$/", ":$1:$2")
+  # The scheduler's no_agent document: a header, a separator line, then what
+  # the script printed (agents/platform/scripts/test_cron_runs.py holds a real one).
+  run_document = join("\n", concat(
+    [
+      "# Cron Job: Topology Skew & Leeway Watch",
+      "",
+      "**Job ID:** ${var.job_id}",
+      "**Run Time:** ${local.run_time}",
+      "**Mode:** no_agent (script)",
+      "",
+      "---",
+      "",
+      "**${length(var.workload_names)} pod placement problems have cleared**",
+    ],
+    [for name in var.workload_names : "- ${name} (eval-cron-output) on ${var.host_cluster_name}"],
+    [local.marker, ""],
+  ))
+  run_path = "${var.profile_home}/cron/output/${var.job_id}/${var.stamp}.md"
 }
 
 resource "null_resource" "run_document" {
