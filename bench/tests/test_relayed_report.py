@@ -970,3 +970,83 @@ def test_a_fact_made_only_of_emphasis_marks_is_an_authoring_error(fact):
 )
 def test_an_underscore_inside_an_identifier_is_part_of_it(answer, fact, want):
     assert relayed_report.carries(answer, fact) is want
+
+
+# ── A door with no session pod at all (#7275) ───────────────────────────────
+#
+# The platform front door runs an inject turn with no session pod: the case
+# cannot run there, which is not the environment failing. The transport says
+# so only when the session pods were read and none exists at all; a pod read
+# that failed, pods that exist but carry another key, or a pod gone after a
+# reply all stay infrastructure.
+
+
+def _no_session_door_entry(result: AgentResult):
+    return [e for e in result.trajectory if isinstance(e, dict) and e.get("name") == relayed_report.NO_SESSION_DOOR_ENTRY]
+
+
+def test_inject_a_door_with_no_session_pod_at_all_is_set_aside_not_infrastructure(door, monkeypatch):
+    door.pods = ["", "pod-a", "pod-a"]
+    monkeypatch.setattr(harness, "_session_pods_seen", lambda: 0)
+    got = _run(door)
+    assert not _infra(got), got.errors
+    assert not got.errors, got.errors
+    entries = _no_session_door_entry(got)
+    assert len(entries) == 1 and entries[0]["status"] == "completed"
+    assert "no session pod" in entries[0]["args"]["reason"]
+    # Nothing past the opening is sent, and nothing is graded as an answer.
+    assert len(door.submissions) == 1
+    assert got.output == ""
+
+
+def test_inject_no_matching_pod_while_session_pods_exist_stays_infrastructure(door, monkeypatch):
+    door.pods = ["", "pod-a", "pod-a"]
+    monkeypatch.setattr(harness, "_session_pods_seen", lambda: 2)
+    got = _run(door)
+    assert _infra(got), got.errors
+    assert "no live session pod" in got.errors[0] and "opening turn" in got.errors[0]
+    assert not _no_session_door_entry(got)
+
+
+def test_inject_an_unreadable_session_pod_count_stays_infrastructure(door, monkeypatch):
+    door.pods = ["", "pod-a", "pod-a"]
+    monkeypatch.setattr(harness, "_session_pods_seen", lambda: None)
+    got = _run(door)
+    assert _infra(got), got.errors
+    assert not _no_session_door_entry(got)
+
+
+def test_inject_no_session_pod_after_a_reply_stays_infrastructure_whatever_the_count(door, monkeypatch):
+    door.pods = ["pod-a", "", "pod-a"]
+    monkeypatch.setattr(harness, "_session_pods_seen", lambda: 0)
+    got = _run(door)
+    assert _infra(got), got.errors
+    assert "reply 1" in got.errors[0]
+    assert not _no_session_door_entry(got)
+
+
+def test_the_no_session_door_entry_is_harness_written():
+    from kube_agents_bench import cases
+
+    assert relayed_report.NO_SESSION_DOOR_ENTRY in cases.HARNESS_WRITTEN_ENTRIES
+
+
+@pytest.mark.parametrize(
+    ("pods_json", "want"),
+    [
+        (None, None),
+        ("not json", None),
+        ('{"items": []}', 0),
+        # Every pod with the session component counts, live or not: a door
+        # whose only session pod exited is still a session door.
+        (
+            '{"items": [{"metadata": {"name": "a", "deletionTimestamp": "t"}}, '
+            '{"metadata": {"name": "b"}, "status": {"phase": "Failed"}}]}',
+            2,
+        ),
+    ],
+)
+def test_session_pod_count_counts_every_session_pod(pods_json, want):
+    from kube_agents_bench import idle_reply
+
+    assert idle_reply.session_pod_count(pods_json) == want

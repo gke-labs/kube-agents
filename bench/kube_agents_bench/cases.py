@@ -160,6 +160,7 @@ HARNESS_WRITTEN_ENTRIES = frozenset(
         burst_reads.ENTRY,
         relayed_report.POSTED_ENTRY,
         relayed_report.REPLIES_ENTRY,
+        relayed_report.NO_SESSION_DOOR_ENTRY,
         worker_trajectory.GAP_ENTRY,
         worker_trajectory.NO_WORKER_CALLS_ENTRY,
     }
