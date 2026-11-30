@@ -14,6 +14,9 @@ REGION_PATTERN = re.compile(r"^[a-z]+-[a-z0-9]+[0-9]$")
 NAMESPACE_PATTERN = re.compile(
     r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$"
 )
+# A Pub/Sub topic or subscription id: a letter first, then letters, digits and
+# "-_.~+%", 3 to 255 characters, never "goog"-led (Pub/Sub's resource names).
+PUBSUB_NAME_PATTERN = re.compile(r"^(?!goog)[A-Za-z][A-Za-z0-9._~%+-]{2,254}$")
 STATE_KEYS = {"PROJECT_ID", "CLUSTER_NAME", "REGION", "NAMESPACE"}
 TARGET_SCOPE_HEADERS = (
     ("x-kube-agents-project", "project_id"),
@@ -50,6 +53,11 @@ def deployment_target_headers(target: DeploymentTarget) -> dict[str, str]:
 def is_valid_project_id(value: str) -> bool:
     """Return whether value is a syntactically valid Google Cloud project ID."""
     return bool(PROJECT_ID_PATTERN.fullmatch(value.strip()))
+
+
+def is_valid_pubsub_name(value: str) -> bool:
+    """Return whether value is a syntactically valid Pub/Sub topic or subscription id."""
+    return bool(PUBSUB_NAME_PATTERN.fullmatch(value))
 
 
 def is_valid_cluster_name(value: str) -> bool:

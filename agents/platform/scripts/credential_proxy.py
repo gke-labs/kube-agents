@@ -1365,6 +1365,10 @@ MEMORY_TOOL_LABEL = "tool"
 # The child peak's label for the bootstrap command's tree, reaped before the
 # broker serves and so outside every tool's count.
 CHILD_PEAK_TOOL_BOOTSTRAP = "bootstrap"
+# A GCP project id, location or GKE cluster name as spec.harness takes it
+# (HarnessSpec's Pattern and MaxLength): never a leading "-", which gcloud
+# would read as a flag.
+BOOTSTRAP_GCP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}\Z")
 ADMISSION_BOUND_LABEL = "bound"
 ADMISSION_BOUND_SLOT = "slot"
 ADMISSION_BOUND_BUDGET = "budget"
@@ -13529,6 +13533,15 @@ class CommandExecutor:
         ):
             if name in os.environ:
                 bootstrap_environment[name] = os.environ[name]
+        # The bootstrap passes these to gcloud as a positional and as separate
+        # flag values, so each must be a GCP resource name: the pattern the
+        # PlatformAgent schema holds spec.harness to.
+        for name in ("GKE_PROJECT_ID", "GKE_CLUSTER_NAME", "GKE_LOCATION"):
+            value = bootstrap_environment.get(name, "")
+            if value and not BOOTSTRAP_GCP_NAME_RE.match(value):
+                raise RuntimeError(
+                    f"credential proxy shell bootstrap refused: {name} is not a valid GCP resource name"
+                )
         result = subprocess.run(
             ["/bin/bash", "--noprofile", "--norc", "-c", command],
             cwd=self.workspace_dir,

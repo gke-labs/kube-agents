@@ -528,10 +528,14 @@ type HermesSpec struct {
 // This extracts environmental context that doesn't belong in infrastructure blocks.
 type HarnessSpec struct {
 	// ClusterName is the logical name of the cluster (either where the agent is running or the target cluster).
+	// +kubebuilder:validation:Pattern=`^[a-z0-9][a-z0-9-]*$`
+	// +kubebuilder:validation:MaxLength=63
 	// +required
 	ClusterName string `json:"clusterName,omitempty"`
 
 	// Location is the geographical location or cloud region.
+	// +kubebuilder:validation:Pattern=`^[a-z0-9][a-z0-9-]*$`
+	// +kubebuilder:validation:MaxLength=63
 	// +required
 	Location string `json:"location,omitempty"`
 
@@ -541,6 +545,8 @@ type HarnessSpec struct {
 	// that gives the agent a usable kubectl context) when all three are set.
 	// Omitting it leaves every kubectl call in the sidecar pointed at
 	// localhost:8080. See buildCredentialProxyEnv.
+	// +kubebuilder:validation:Pattern=`^[a-z0-9][a-z0-9-]*$`
+	// +kubebuilder:validation:MaxLength=63
 	// +required
 	ProjectID string `json:"projectId,omitempty"`
 

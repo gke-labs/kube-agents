@@ -9379,6 +9379,8 @@ spec:
                       description:
                         ClusterName is the logical name of the cluster (either
                         where the agent is running or the target cluster).
+                      maxLength: 63
+                      pattern: ^[a-z0-9][a-z0-9-]*$
                       type: string
                     driftDetector:
                       description: |-
@@ -9839,6 +9841,8 @@ spec:
                       type: object
                     location:
                       description: Location is the geographical location or cloud region.
+                      maxLength: 63
+                      pattern: ^[a-z0-9][a-z0-9-]*$
                       type: string
                     memory:
                       description: Memory configures agent memory settings.
@@ -9884,6 +9888,8 @@ spec:
                         that gives the agent a usable kubectl context) when all three are set.
                         Omitting it leaves every kubectl call in the sidecar pointed at
                         localhost:8080. See buildCredentialProxyEnv.
+                      maxLength: 63
+                      pattern: ^[a-z0-9][a-z0-9-]*$
                       type: string
                     retention:
                       description: |-
@@ -11116,6 +11122,8 @@ spec:
                           type: string
                         projectId:
                           description: ProjectID is the target GCP Project ID for Pub/Sub.
+                          maxLength: 63
+                          pattern: ^[a-z0-9][a-z0-9-]*$
                           type: string
                         serviceAccountEmail:
                           description: |-
@@ -11128,9 +11136,13 @@ spec:
                           description:
                             SubscriptionName is the GCP Chat Subscription
                             Name.
+                          maxLength: 255
+                          pattern: ^[A-Za-z][A-Za-z0-9._~%+-]*$
                           type: string
                         topicName:
                           description: TopicName is the GCP Chat Topic Name.
+                          maxLength: 255
+                          pattern: ^[A-Za-z][A-Za-z0-9._~%+-]*$
                           type: string
                       type: object
                       x-kubernetes-validations:
