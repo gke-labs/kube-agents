@@ -196,7 +196,7 @@ the contract for why.
 
 A case whose spec reads live cluster state must declare it. A check that reads the
 agent's own install rather than the seeded fleet (the `bootstrap_*` checks,
-`sandbox_tree_matches_image`, `gateway_plugins_as_shipped`, `findings_item_state`, `oobe_audits_started`, `oobe_audits_ended`, `relay_posted_as_written`, `audit_chat_report_posted`, `audit_report_stored`, `shadow_report_stored`, `findings_queue_untouched`, `schedule_report_not_posted`, `report_store_reply`, `workload_incident_folded`) is not a fixture read, and a case carrying only those needs
+`sandbox_tree_matches_image`, `gateway_plugins_as_shipped`, `findings_item_state`, `oobe_audits_started`, `oobe_audits_ended`, `relay_posted_as_written`, `audit_chat_report_posted`, `audit_report_stored`, `shadow_report_stored`, `findings_queue_untouched`, `schedule_report_not_posted`, `report_store_reply`, `workload_incident_folded`, `kube_proxy_audit`) is not a fixture read, and a case carrying only those needs
 no `fixtures:`. `fixtures: []` is the declaration for a case that plants its own state — `gpu-stress-test-diagnosis` brings up
 its own Terraform stack and depends on no fixture — and an absent key on such a case is a
 finding, because a grep that returns one case for a role has to mean one case uses it. A
@@ -656,6 +656,63 @@ route's `childAddressees` and `childCount`.
 Every one fails closed. A check that cannot observe its subject returns `status: "error"`,
 never a pass and never a fail, and an errored check drops `VerificationCoverage` below
 1.0, which the gate fails. Silence is not a pass.
+
+### The route a read took: `kube_proxy_audit`
+
+A report and a cluster's state say what an agent read. Which route the read took is in
+`kube-proxy`'s log: one JSON record per request it finished
+(`k8s-api-proxy/pkg/k8sapiproxy/audit.go`). `kube_proxy_audit`, in its own module
+(`bench/kube_agents_bench/kube_proxy_audit.py`), counts the records written since the run
+started, less `max_clock_skew_sec` (default 120), that carry every field the check names.
+
+```yaml
+- name: the-worker-read-its-cluster-through-kube-proxy
+  role: objective
+  mode: assert
+  check:
+    type: kube_proxy_audit
+    expect: present
+    caller_namespace: example-profiles
+    fixture_role: crashloop-workload
+    outcome: forwarded
+```
+
+`expect` is required: `present` passes when at least `min_count` records match (default 1),
+`absent` when none does, and `min_count` is refused beside `absent`. The fields, each
+optional, with at least one required:
+
+- the caller: `caller_username`, compared exactly, or `caller_namespace`, any ServiceAccount of
+  that namespace (`system:serviceaccount:<namespace>:<name>`); not both;
+- the cluster: `cluster`, the ID the proxy routes by (`gke_<project>_<location>_<name>`), or
+  `fixture_role`, the seeded cluster that carries the role, which the case lists under
+  `fixtures:` as for any other check; not both;
+- `outcome`, one of `forwarded`, `refused`, `unauthenticated`, `auth_unavailable`,
+  `upstream_error`, `aborted`, `canceled`, `throttled`. A request the proxy admitted and
+  answered is `forwarded`;
+- `rejection_reason`, `verb`, `resource`, `namespace` and `caller_authenticator`, compared
+  exactly. A record without a named field does not match.
+
+It lists the pods labelled `kubeagents.x-k8s.io/component=kube-proxy` in `AGENT_NAMESPACE` on
+`AGENT_CLUSTER_CONTEXT` and reads each one's `kube-proxy` container with
+`kubectl logs --since-time`, so the read is bounded by the run and covers every replica: a
+record is on whichever replica served the request. For a replica that restarted during the
+run it reads the previous container's log as well, and the reason says so. Lines that are not
+audit records are ignored.
+
+A reading that is not whole can confirm a record and cannot rule one out. A replica whose log
+could not be read, one created during the run (the pod it replaced has no log left), one that
+restarted more than once during the run, and an audit line that does not parse are each
+`status: "error"` unless the records read already decide the check: enough matches for
+`present`, one match for `absent`. No `kube-proxy` pod, a pod list that cannot be read, no
+transcript or start time, and a `fixture_role` the runner recorded no cluster for are errors
+too. With a whole reading, `present` fails on too few matches, and its reason says whether
+the proxy wrote other records in the window or none at all; the second means no request
+reached `kube-proxy` during the run. The reason and `raw` carry counts, replica names and the
+check's own fields, never a record.
+
+The record's keys, message and time format are held to the sink by
+`k8s-api-proxy/pkg/k8sapiproxy/testdata/audit_records.jsonl`: that package's test writes the
+file from `NewSlogAuditSink`, and `bench/tests/test_kube_proxy_audit.py` reads it.
 
 ## What actually reds a build
 
