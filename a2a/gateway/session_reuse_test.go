@@ -850,7 +850,7 @@ func TestPodReusable(t *testing.T) {
 	const deadline = 30 * time.Minute
 	base := func() *corev1.Pod {
 		return &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "p", Annotations: map[string]string{annoReuse: reuseValue, annoBusTransport: "tls-1"}},
+			ObjectMeta: metav1.ObjectMeta{Name: "p", Annotations: map[string]string{annoReuse: reuseValue, annoBusTransport: "tls-1", annoSessionHarness: "core-agent"}},
 			Spec:       corev1.PodSpec{ActiveDeadlineSeconds: ptr.To(int64((4 * time.Hour) / time.Second))},
 			Status: corev1.PodStatus{
 				Phase:     corev1.PodRunning,
@@ -884,11 +884,17 @@ func TestPodReusable(t *testing.T) {
 		// reconnects. It is not handed a task.
 		{"spawned for another bus transport", func(p *corev1.Pod) { p.Annotations[annoBusTransport] = "plaintext-0" }, false},
 		{"spawned before the stamp existed", func(p *corev1.Pod) { delete(p.Annotations, annoBusTransport) }, false},
+		// A reused pod keeps the harness it started with. After the session
+		// harness changes, an upgrade from Claude Code among them, a pod
+		// stamped with another harness, or with none (from before the stamp,
+		// when every session pod ran claude-code), is not handed a task.
+		{"no harness stamp, so claude-code", func(p *corev1.Pod) { delete(p.Annotations, annoSessionHarness) }, false},
+		{"stamped with another harness", func(p *corev1.Pod) { p.Annotations[annoSessionHarness] = "antigravity" }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := base()
 			tc.mutate(p)
-			if got := podReusable(p, "tls-1", deadline, now); got != tc.want {
+			if got := podReusable(p, "tls-1", "core-agent", deadline, now); got != tc.want {
 				t.Errorf("podReusable = %v, want %v", got, tc.want)
 			}
 		})

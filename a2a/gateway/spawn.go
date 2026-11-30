@@ -21,6 +21,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
 
 // RouteSession is the DefaultAddressee sentinel that switches a conversation
@@ -192,6 +193,13 @@ const (
 	// running pod within the kubelet's sync, and abandoning every reusable
 	// pod for it would cost more than it saves.
 	annoBusTransport = "a2a.kubeagents.dev/bus-transport"
+	// annoSessionHarness stamps a pod with the harness its worker runs
+	// (sessionHarness). A reused pod keeps the harness it started with, so
+	// after the session harness changes, an upgrade from Claude Code to
+	// core-agent among them, a pod is reused only when its stamp matches
+	// the gateway's. A pod with no stamp is from before there was one, when
+	// every session pod ran claude-code.
+	annoSessionHarness = "a2a.kubeagents.dev/session-harness"
 	// busTransportLength is how much of the digest the stamp carries.
 	busTransportLength = 16
 	// natsCAVolume is the session pod's mount of the gateway's CA bundle.
@@ -518,8 +526,9 @@ func (s *podSpawner) sessionPodSpec(rec *SessionRecord, taskID, primer string, o
 				// The rehydration primer, mounted for the worker as a file
 				// (primerVolume); bounded well under the object annotation
 				// budget.
-				annoPrimer:       truncateRunes(primer, primerCap),
-				annoBusTransport: s.busTransport(),
+				annoPrimer:         truncateRunes(primer, primerCap),
+				annoBusTransport:   s.busTransport(),
+				annoSessionHarness: s.sessionHarness(),
 			},
 		},
 		Spec: corev1.PodSpec{
@@ -891,7 +900,17 @@ func (s *podSpawner) Reusable(ctx context.Context, podName string) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	return podReusable(p, s.busTransport(), s.cfg.TaskDeadline, time.Now()), nil
+	return podReusable(p, s.busTransport(), s.sessionHarness(), s.cfg.TaskDeadline, time.Now()), nil
+}
+
+// sessionHarness is the harness this gateway's session pods run, the stamp
+// annoSessionHarness carries: the install's named one when the gateway
+// spawns for it, else the worker's default, core-agent.
+func (s *podSpawner) sessionHarness() string {
+	if h := s.cfg.SessionHarness; h != "" && sessionHarnesses[h] {
+		return h
+	}
+	return string(persona.CoreAgent)
 }
 
 // busTransport is the stamp annoBusTransport carries: a digest of the NATS
@@ -913,11 +932,18 @@ func (s *podSpawner) busTransport() string {
 // check keeps a task off a pod the kubelet will end before the task's own
 // bound: the pod's age plus the task deadline and twice its grace (the
 // overdue check's point and a margin past it) has to fit in what is left.
-func podReusable(p *corev1.Pod, transport string, taskDeadline time.Duration, now time.Time) bool {
+func podReusable(p *corev1.Pod, transport, harness string, taskDeadline time.Duration, now time.Time) bool {
 	if p.Annotations[annoReuse] != reuseValue || p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning {
 		return false
 	}
 	if p.Annotations[annoBusTransport] != transport {
+		return false
+	}
+	stamp := p.Annotations[annoSessionHarness]
+	if stamp == "" {
+		stamp = string(persona.ClaudeCode)
+	}
+	if stamp != harness {
 		return false
 	}
 	running := false
@@ -1010,7 +1036,7 @@ func (s *podSpawner) WarmPods(ctx context.Context) ([]warmPod, error) {
 		out = append(out, warmPod{
 			Name:    p.Name,
 			Created: p.CreationTimestamp.Time,
-			Ready:   podReusable(p, s.busTransport(), s.cfg.TaskDeadline, now) && podReady(p),
+			Ready:   podReusable(p, s.busTransport(), s.sessionHarness(), s.cfg.TaskDeadline, now) && podReady(p),
 			Gone:    p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || p.DeletionTimestamp != nil,
 			Current: shape != "" && p.Annotations[annoWarmShape] == shape,
 		})
