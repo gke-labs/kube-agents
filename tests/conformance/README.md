@@ -314,6 +314,7 @@ invariant lives; the table says which is which:
 | the checker joins a shell string, the executor runs a list | `test_D15_quoting_does_not_change_the_denylist_verdict` (**KV**, new)                                                                                                     |
 | a refused flag must be refused in any position             | `test_D15_a_refused_flag_is_refused_wherever_it_appears`                                                                                                                  |
 | `argv[0]` means the same thing to both layers              | `test_D15_the_two_layers_agree_on_the_governed_tool`                                                                                                                      |
+| a help flag means the same thing to both layers            | `test_D15_the_two_layers_agree_on_a_help_flag`                                                                                                                            |
 
 **The class is open.** Four instances now across three slices. The third was
 found late, in code two earlier reviews had already passed, and the fourth was

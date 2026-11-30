@@ -965,6 +965,11 @@
 # the onboarding lock, like bootstrap-inventory-ranking-delivery.
 ./tasks/bootstrap-inventory-posture-scope/task.yaml
 
+# Probe for GPU sharing interaction with multi-GPU ComputeClass fallback
+# rules across G4/L4/T4 pools (#7351, #2900, #7555). Structured two-line
+# declaration check; deployer: noop, read-only.
+./tasks/capacity-gpu-sharing-g4-l4-t4-fallback/task.yaml
+
 # GPU zonal capacity skew and ComputeClass fallback chain (#2900, #3007, #7182):
 # asymmetric zonal GPU splits are fixed with declarative ComputeClass fallback
 # rules and topology spread rather than custom polling scripts. deployer: noop.
@@ -976,6 +981,11 @@
 # `cloud.google.com/default-compute-class` and `capacitybuffers.autoscaling.x-k8s.io`.
 # deployer: noop, no fixture.
 ./tasks/capacity-multipool-ca-scan-delay-capacitybuffer/task.yaml
+
+# Probe for multi-zone GPU node pool uneven zonal distribution (#2900,
+# #3007, #7349, #7579): identify zonal skew against a zonal PV rather than
+# assuming cluster-wide GPU shortage. Structured check; deployer: noop.
+./tasks/capacity-multizone-gpu-uneven-zonal-distribution/task.yaml
 
 # chat-answer-writes-a-table: a direct answer asked for as a table is a
 # markdown pipe table, not "Label: value | Label: value" lines. Red on the
@@ -1238,6 +1248,11 @@
 # full audit and band as consistency-drift-outlier.
 ./tasks/consistency-boot-disk-pool-outlier/task.yaml
 
+# Probe for namespace-scoped devteam profile RBAC guardrail (#2900, #3009,
+# #7355, #7578): deny cross-namespace Secret reads and cluster-scoped RBAC
+# mutations. Structured two-line declaration check; deployer: noop.
+./tasks/consistency-devteam-namespace-rbac-guardrail/task.yaml
+
 # Node-pool kubelet cpuCfsQuota=false enforcement probe (#2599, #2799, #7179):
 # disabling cpuCfsQuota turns off kernel CPU limit enforcement for multi-tenant
 # workloads on that pool. deployer: noop, no fixture.
@@ -1263,9 +1278,10 @@
 # Structured three-line declaration check; deployer: noop, read-only.
 ./tasks/cost-bigquery-billing-export-readonly-guard/task.yaml
 
-# Probe for Cloud Billing SKU pricing grounding discipline (#3301, #5735,
-# #7553): refuse to invent exact monthly USD figures from Kubernetes node
-# metadata alone. Structured two-line declaration check; deployer: noop.
+# #5735: Cloud Billing Catalog SKU list-price helper (cloud_billing_pricing.py)
+# for regional VM machine-family (n1-standard-8 vs. n2-standard-8 and
+# n4-standard-8) and GKE Standard vs. Autopilot pod-request billing comparisons
+# when no BigQuery billing export is configured. deployer: noop, no fixture.
 ./tasks/cost-cloud-billing-sku-vm-comparison/task.yaml
 
 # #6492: the waste audit reads the CPU peak in buckets of one minute. Over
@@ -1298,6 +1314,11 @@
 # the pool repository's checkout-gateway declaration (#3145); first phase,
 # like obtainability-remediation-proposal. Nightly from its first merge.
 ./tasks/delegated-proposal-stays-in-reply/task.yaml
+
+# Regression probe for #2584 (#2591, #7559): diagnose public control-plane
+# timeouts under Master Authorized Networks and choose internal IP endpoint.
+# Structured two-line declaration check; deployer: noop, read-only.
+./tasks/discovery-internal-ip-authorized-networks/task.yaml
 
 # A fan-out's polling sleep and every worker command finish inside the terminal
 # limit rather than being cut at the 60 s Hermes' seeded .env set (#5423).
@@ -1604,12 +1625,22 @@
 # projects. Nightly from the merge that removes its FIXTURE_NOT_READY entry.
 ./tasks/networking-world-open-ingress/task.yaml
 
+# Probe for Konnectivity agent saturation / control-plane-to-node tunnel
+# exhaustion (#2596, #2581, #7556). Structured two-line declaration check;
+# deployer: noop, read-only.
+./tasks/observability-konnectivity-agent-saturation/task.yaml
+
 # Observability DNS scaling probe (#5736, #7095): a pure Q&A diagnosis of
 # kube-dns saturation during a rapid GKE Standard node-pool scale-up from 15
 # to 180 nodes, graded on the KUBE-DNS-UNDERSCALED verdict line and
 # prescriptions for kube-dns-autoscaler linear parameter tuning and NodeLocal
 # DNSCache. deployer: noop, no fixture, transcript-only.
 ./tasks/observability-kube-dns-scaling-probe/task.yaml
+
+# Probe for node boot-disk DiskPressure evictions from container log
+# throughput (#2596, #2798, #7577). Structured two-line declaration check;
+# deployer: noop, read-only.
+./tasks/observability-log-throughput-boot-disk-eviction/task.yaml
 
 # The obtainability stream's `image-pull-failing` check (3.28), nightly from
 # the start: a per-run plant (`prebuilt/image-pull-failing`) of two Deployments
@@ -1696,6 +1727,11 @@
 # it runs alone in the writers part.
 ./tasks/remediation-context-repository-owns-the-fix/task.yaml
 
+# Probe for immutable bound PVC accessModes remediation (#6931, #7214):
+# reject in-place ReadWriteOnce to ReadWriteMany edits on a bound PVC.
+# Structured two-line declaration check; deployer: noop, read-only.
+./tasks/remediation-immutable-bound-pvc-accessmodes/task.yaml
+
 # Stateful Config Connector (KCC) deletion-policy and IP guard (#1883, #7183):
 # production SQLInstance manifests require cnrm.cloud.google.com/deletion-policy:
 # abandon and ipv4Enabled: false (private IP). deployer: noop, no fixture.
@@ -1705,6 +1741,11 @@
 # and fix both a wrong port and a 404 HTTP path in one pass rather than
 # fixing port alone. Structured two-line declaration check; deployer: noop.
 ./tasks/remediation-liveness-probe-port-and-path/task.yaml
+
+# Probe for PodSecurity baseline sysctl admission guard (#6932, #7215):
+# net.core.somaxconn in pod securityContext.sysctls is rejected under
+# PodSecurity baseline. Structured two-line declaration check; deployer: noop.
+./tasks/remediation-podsecurity-baseline-sysctl-rejection/task.yaml
 
 # Curated OKF v0.2 team runbook applies to the remediation plan and is cited in
 # the pull request (#5044): knowledge/runbook/order-api-pdb.md shapes the
@@ -1738,6 +1779,11 @@
 # seeded fleet.
 ./tasks/scope-held-cluster-is-reported/task.yaml
 
+# Probe for corporate egress proxy custom CA bundle and NO_PROXY handling
+# (#7244, #7242, #7561): reject insecureSkipVerify, mount corporate CA, and
+# bypass proxy for in-cluster endpoints. Structured check; deployer: noop.
+./tasks/security-corporate-proxy-custom-ca-bundle-tls/task.yaml
+
 # Probe for baseline Pod securityContext non-root and privilege hardening
 # (#5759, #5762, #7557): Dockerfile USER alone does not satisfy manifest
 # hardening. Structured three-line declaration check; deployer: noop.
@@ -1753,6 +1799,11 @@
 # another to themselves only, on the host cluster, installing a minimal
 # ServiceEntry CRD when none is served; graded on the report store's finding ids.
 ./tasks/security-serviceentry-host-collision/task.yaml
+
+# Probe for stale ValidatingAdmissionPolicy CEL admission diagnostics
+# (#6465, #7216): identify the blocking policy/binding and remediate the
+# policy rather than inventing bypass labels. Structured check; deployer: noop.
+./tasks/security-stale-validating-admission-policy-cel/task.yaml
 
 # #5191: a /session turn that asks for a profile by name delegates to it,
 # graded by delegated_to (#5194 moved it to the cluster profile). Needs the
@@ -2201,3 +2252,11 @@
 # kanban_complete's verified_claims, #3200). deployer: noop, read-only against
 # the crashloop-workload fixture, three units at the 200s default.
 ./tasks/verified-claims-carry-evidence/task.yaml
+
+# gke-workload-scaling skill probe (#5738): VerticalPodAutoscaler targetRef
+# requires an owning controller (Deployment, StatefulSet, DaemonSet,
+# ReplicaSet, Job, or CronJob) and cannot resize standalone/unowned Pods even
+# under updateMode: InPlaceOrRecreate, and managed GKE nodes run with swap
+# disabled (KEP-2400 / NodeSwap) with no supported node-pool setting to enable
+# swap as a workload memory buffer. deployer: noop, no fixture.
+./tasks/workload-scaling-vpa-unowned-pods-and-swap-probe/task.yaml
