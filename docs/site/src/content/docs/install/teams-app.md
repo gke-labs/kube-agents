@@ -94,4 +94,4 @@ If nothing comes back:
 
 ## The chat gateway
 
-Teams runs through the A2A chat gateway, which also serves Slack and Google Chat. A running task shows its status on one line that updates in place. To keep Teams on the Planning Agent's adapter, set `spec.integration.teams.backend: hermes` on the PlatformAgent. `A2A_TEAMS_BACKEND=false` in the operator's environment (`operator.extraEnv` in the chart) does the same for every PlatformAgent that names no backend. [ChatOps](/kube-agents/concepts/chatops/#microsoft-teams) describes both paths.
+Teams runs through the A2A chat gateway, which also serves Slack and Google Chat. A running task shows its status on one line that updates in place. To keep Teams on the Planning Agent's adapter, set `platformAgent.integration.teams.backend: hermes` in the chart values, which renders `spec.integration.teams.backend` on the PlatformAgent. `A2A_TEAMS_BACKEND=false` in the operator's environment (`operator.extraEnv` in the chart) does the same for every PlatformAgent that names no backend. [ChatOps](/kube-agents/concepts/chatops/#microsoft-teams) describes both paths.
