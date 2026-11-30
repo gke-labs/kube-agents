@@ -2720,6 +2720,25 @@ class CollectClusterTest(unittest.TestCase):
         hits = {c["object"] for c in entry["candidates"] if c["check"] == "spot-scarcity-risk"}
         self.assertEqual(hits, {"ComputeClass/gpu"})
 
+    def test_a_machine_type_that_is_not_a_name_is_not_asked_about(self):
+        classes = [
+            compute_class("odd", [{"machineType": "--project=other", "spot": True}]),
+            compute_class("cpu", [{"machineType": "n2-standard-8", "spot": True}]),
+        ]
+        entry = self.run_with(dump_items=classes, advice=lambda mt: capacity_history([0.05] * 10, mt))
+        reads = self.issued_advice_reads()
+        self.assertEqual([r[r.index("--machine-type") + 1] for r in reads], ["n2-standard-8"])
+        unevaluated = {e["check"]: e["reason"] for e in entry["checks_unevaluated"]}
+        self.assertIn("not a valid machine type name, not asked about: ComputeClass/odd", unevaluated["spot-scarcity-risk"])
+        self.assertNotIn("--project=other", unevaluated["spot-scarcity-risk"])
+        self.assertIn("answered: n2-standard-8", unevaluated["spot-scarcity-risk"])
+
+    def test_machine_type_names(self):
+        for value in ("e2-standard-4", "n2-custom-4-8192", "a3-highgpu-8g", "c4a-highmem-72-lssd"):
+            self.assertTrue(fs.MACHINE_TYPE_RE.fullmatch(value), value)
+        for value in ("", "-x", "--project=p", "N2-standard-8", "n2 standard", "2-standard"):
+            self.assertFalse(fs.MACHINE_TYPE_RE.fullmatch(value), value)
+
     def test_shapes_past_the_ceiling_leave_the_check_unevaluated(self):
         many = [{"machineType": f"n2-standard-{n}", "spot": True} for n in (2, 4, 8, 16, 32, 48, 64, 80, 96)]
         entry = self.run_with(dump_items=[compute_class("cc1", many)], advice=lambda mt: capacity_history([0.05] * 10, mt))

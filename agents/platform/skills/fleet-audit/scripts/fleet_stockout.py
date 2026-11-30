@@ -2395,6 +2395,11 @@ def check_autoscaler_out_of_resources(
     return hits
 
 
+# A Compute Engine machine type name (e2-standard-4, n2-custom-4-8192,
+# a3-highgpu-8g): lowercase letters, digits and hyphens, a letter first.
+MACHINE_TYPE_RE = re.compile(r"[a-z][a-z0-9-]{0,62}")
+
+
 def spot_shapes(compute_classes: list[dict], node_pools: list[dict]) -> dict[str, dict]:
     """The concrete Spot machine types this cluster asks for, and who asks.
 
@@ -3391,7 +3396,14 @@ def collect_cluster(cluster: dict, *, run: RunFn) -> dict:
     failed_shapes: list[str] = []
     unmeasured_shapes: list[str] = []
     answered_shapes: list[str] = []
+    invalid_shape_owners: list[str] = []
     for machine_type in sorted(shapes)[:SPOT_MAX_SHAPES]:
+        # The machine type comes from a ComputeClass or a node pool and goes
+        # to gcloud as an argument: one that isn't a machine type name is not
+        # asked about, and its owners are named instead of the value.
+        if not MACHINE_TYPE_RE.fullmatch(machine_type):
+            invalid_shape_owners += [o for o in shapes[machine_type]["owners"] if o not in invalid_shape_owners]
+            continue
         advice_argv = [
             *CAPACITY_HISTORY_ARGV,
             "--region", region, "--machine-type", machine_type,
@@ -3470,6 +3482,8 @@ def collect_cluster(cluster: dict, *, run: RunFn) -> dict:
             gaps.append(f"not read past the {SPOT_MAX_SHAPES}-shape ceiling: {', '.join(unread_shapes)}")
         if unqueryable:
             gaps.append(f"Spot requests naming no machine type, which capacity-history cannot query: {', '.join(unqueryable)}")
+        if invalid_shape_owners:
+            gaps.append(f"Spot requests whose machine type is not a valid machine type name, not asked about: {', '.join(invalid_shape_owners)}")
     if gaps:
         unevaluated["spot-scarcity-risk"] = f"{'; '.join(gaps)}; answered: {', '.join(answered_shapes) or 'none'}"
         commands.pop("spot-scarcity-risk", None)
