@@ -175,6 +175,15 @@ api_server_key = "REPLACE_WITH_A_STRONG_RANDOM_KEY"
 # false when vertex_project_id is a project you cannot administer: you enable the
 # API and grant the gateway's service account roles/aiplatform.user by hand.
 # vertex_manage_serving_project = true
+# A custom or private Vertex AI endpoint: the serving project and location stay
+# in the two variables above, and the host goes in a Secret you create in the
+# agent's namespace under the key VERTEXAI_API_BASE, named here (README.md,
+# "What it provisions"):
+# model_provider          = "vertex_ai"
+# model_default_name      = "gemini-3.8-flash"
+# vertex_project_id       = "my-serving-project"
+# vertex_location         = "us-east4"
+# litellm_env_secret_name = "vertex-endpoint"
 
 # A server speaking the OpenAI chat-completions API (vLLM, TGI, an internal
 # gateway) instead — see variables.tf. No defaults: the model and the base URL
@@ -192,8 +201,9 @@ api_server_key = "REPLACE_WITH_A_STRONG_RANDOM_KEY"
 # A Secret you create in the agent's namespace that the gateway reads whole as
 # environment variables: the SAP AI Core service key (AICORE_SERVICE_KEY and
 # AICORE_RESOURCE_GROUP) for model_provider = "sap", another LiteLLM provider's
-# variables (then model_default_name is required), or the OAuth2 client
-# credentials of an openai_compatible gateway — see variables.tf.
+# variables (then model_default_name is required), the OAuth2 client
+# credentials of an openai_compatible gateway, or a custom Vertex AI endpoint
+# (the vertex_ai example above) — see variables.tf.
 # model_provider          = "sap"
 # litellm_env_secret_name = "sap-aicore"
 

@@ -428,7 +428,7 @@ To override the Vertex AI endpoint host through `litellm.envFromSecret`
 
 ```bash
 kubectl create secret generic vertex-endpoint -n kubeagents-system \
-  --from-literal=VERTEXAI_API_BASE=https://us-east4-aiplatform.universe.example.com
+  --from-literal=VERTEXAI_API_BASE=https://vertex.internal.example.com
 
 helm upgrade --install kube-agents ./charts/kube-agents -n kubeagents-system \
   --set platformAgent.harness.clusterName=my-cluster \
