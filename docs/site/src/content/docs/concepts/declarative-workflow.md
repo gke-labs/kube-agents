@@ -45,6 +45,35 @@ Nothing the helper runs stages a file the agent did not name. `commit` records t
 
 Sending a branch up is **fast-forward only**: a second round on the same branch extends it, and a branch somebody else has moved since you read it is refused by name rather than overwritten. The one thing the helper removes from the forge is a spent branch, the agent's own branch left behind by a closed or squash-merged pull request, so the name can be used again. The broker refuses the delete for anything else, under the rule in [Security and IAM](/kube-agents/reference/security-and-iam/#secure-write-path-gitops).
 
+### Size ceilings on the working copy
+
+In step 1 the credential broker clones the repository and sends its history to the agent as one bundle. The clone and the bundle each have a size ceiling. The broker refuses a repository over either one with a code, `prepare` fails, and no working copy is made.
+
+| Code               | What is over the ceiling                                                         | Default | Variable                            |
+| ------------------ | -------------------------------------------------------------------------------- | ------- | ----------------------------------- |
+| `CLONE_TOO_LARGE`  | The broker's own clone of the repository: the bytes of its files and its history | 256 MiB | `CREDENTIAL_PROXY_MAX_CLONE_BYTES`  |
+| `BUNDLE_TOO_LARGE` | The bundle that holds the history of the branch the copy starts from             | 64 MiB  | `CREDENTIAL_PROXY_MAX_BUNDLE_BYTES` |
+
+The broker checks the clone ceiling first. A repository over both ceilings gets `CLONE_TOO_LARGE`, and a higher bundle ceiling alone does not help it.
+
+To raise a ceiling, set its variable to a number of bytes in the chart value `platformAgent.deployment.env`, or in the `PlatformAgent` CR's `spec.deployment.env` on an install that no chart manages:
+
+```yaml
+platformAgent:
+  deployment:
+    env:
+      - name: CREDENTIAL_PROXY_MAX_BUNDLE_BYTES
+        value: "134217728" # 128 MiB
+```
+
+On an `install.sh` install, the chart value goes in the `TF_VAR_extra_helm_values` line of `install.env`. [Breaking changes in recent releases](/kube-agents/install/upgrade/#breaking-changes-in-recent-releases) shows the form of that line. A value that is not a whole number above 0 keeps the default, and the broker's log has a warning that names the variable.
+
+A higher ceiling takes more memory and disk. The broker holds a bundle in memory while it builds the answer, and it writes a clone to its scratch disk until the step ends. [`spec.deployment.credentialProxy.resources`](/kube-agents/operator/platformagent-crd/#specdeploymentcredentialproxyresources) sets its memory limit and the limit on the scratch disk. The agent's shell holds the same bundle in memory when the helper reads the answer, and [`shellSandbox.resources`](/kube-agents/operator/platformagent-crd/#shellsandbox) sets its memory limit. No figure is measured for the memory that a larger bundle takes on either side. The broker's size limit for a request to these routes follows the bundle ceiling, so there is no second variable to set.
+
+The bundle ceiling also bounds a change that the agent sends up in step 3. The agent's side refuses a change over 64 MiB before it sends it, and no setting moves that limit.
+
+The same ceilings bound the working copies that `fleet-audit` takes. The clone ceiling also bounds the clone behind a snapshot, and a snapshot has a ceiling of its own, refused as `SNAPSHOT_TOO_LARGE`. [When Config Connector is not applying a file](#when-config-connector-is-not-applying-a-file) says how to raise it.
+
 ## Answering a reviewer on the PR
 
 Opening the PR does not end the conversation. The [`github-repo-watcher` poller](/kube-agents/concepts/autonomous-watchdogs/#pollers-file-cards-watchdogs-deliver-reports) sweeps for review comments alongside issues, every 10 minutes, and hands anything it finds to the [`pr-conversation`](https://github.com/gke-labs/kube-agents/tree/main/agents/platform/skills/pr-conversation) skill, so a reviewer's question in the thread reaches the agent without anyone going back to chat to relay it.

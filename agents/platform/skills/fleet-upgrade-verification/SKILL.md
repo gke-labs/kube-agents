@@ -100,8 +100,8 @@ The script runs `gcloud container clusters list`, `gcloud container get-server-c
 project whose `clusters list` was refused as API-disabled or whose configured identifier is a
 project number), each with a 60-second timeout, and
 with `--readiness` three `gcloud` list reads per project (`compute backend-services list`,
-`compute instances list`, `container operations list`, each projected to the fields the per-entry
-rules read), one `gcloud container clusters get-credentials` and the `kubectl get`s per
+`compute instances list`, `container operations list`, projected to the fields the rules read),
+one `compute regions describe` per region for surge quota headroom, one `gcloud container clusters get-credentials` and the `kubectl get`s per
 member that "Check upgrade readiness" lists (the PDB rule's, the webhook rule's, then one paged
 read per kind the per-entry rules read), plus whatever a registered rule reads through the
 script's own runner under the same cap (the audit-log rule's paged `gcloud logging read`s).
@@ -199,8 +199,8 @@ backend, GKE's own URL-backed ones included, as a blocker.
 - **Drain-blocking PDBs** (`obtainability_audit_sop.md` §3.4). For each member the script runs
   `gcloud container clusters get-credentials` into a kubeconfig of its own under
   `${HERMES_HOME:-/opt/data}/.kubeconfigs/` (`kubeconfig_<project>_<cluster>_<location>.yaml`, one file per
-  target so concurrent reads never share a current-context; `--kubeconfig-dir` moves the
-  directory), adding `--dns-endpoint` when the cluster record says its DNS endpoint accepts
+  target so concurrent reads never share a current-context; `$KUBE_AGENTS_KUBECONFIG_DIR`, when set,
+  replaces that default, and `--kubeconfig-dir` moves the directory), adding `--dns-endpoint` when the cluster record says its DNS endpoint accepts
   external traffic, then the PDB read, the first of the member's reads: PodDisruptionBudgets,
   Deployments and StatefulSets, one kind at a time in pages of 500 through `kubectl get --raw`
   (`/apis/policy/v1/poddisruptionbudgets?limit=500`, following `continue`), so no one reply

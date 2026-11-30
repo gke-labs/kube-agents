@@ -219,16 +219,18 @@ AUDITS: dict[str, AuditSpec] = {
             "stale-image-type",
             "no-notifications",
             "upgrade-blocked",
+            "upgrade-surge-quota-insufficient",
         ),
         # §4a of the SOP: the six checks that read a knob the owner sets —
         # channel enrolment, a pool's auto-upgrade and auto-repair, the
         # maintenance window, an exclusion, upgrade notifications — and so
         # the only six a repository declaration may keep off the ledger. The
-        # other five report where the fleet ended up, not what anyone chose:
+        # other six report where the fleet ended up, not what anyone chose:
         # a master behind its channel is the effect of an exclusion or a
         # rollout, a skewed pool and a withdrawn image can take no patches,
-        # the spread is a fleet-wide signal no one object owns, and a blocked
-        # upgrade is a drain held to a forced eviction or a move GKE refuses.
+        # the spread is a fleet-wide signal no one object owns, a blocked
+        # upgrade is a drain held to a forced eviction or a move GKE refuses,
+        # and a regional quota shortfall stalls the next node-pool upgrade.
         declarable=(
             "no-channel",
             "no-autoupgrade",
@@ -271,6 +273,7 @@ AUDITS: dict[str, AuditSpec] = {
             "network-daemonset-missing-ccc-toleration",
             "image-pull-failing",
             "apiserver-configmap-lease-write-storm",
+            "missing-ephemeral-storage-limit",
         ),
         # §4a of the SOP: the four checks that judge a posture rather than a
         # fault, and so the only four a repository declaration may keep off the
@@ -521,11 +524,13 @@ AUDITS: dict[str, AuditSpec] = {
             "mig-convergence-stalled",
             "sole-tenant-headroom",
             "orphaned-snapshots",
+            "node-conntrack-saturation",
         ),
-        # Every check reads Compute Engine objects that belong to a project, so
+        # Every check reads objects that belong to a project (Compute Engine
+        # objects, and for the last one the project's serial console log), so
         # the collector names one `project/<id>` entry per project and nothing
         # else. Declaring the partition is what makes a run that enumerated
-        # some other kind of target -- and so ran none of these four anywhere --
+        # some other kind of target -- and so ran none of these five anywhere --
         # report a gap instead of passing silently.
         scopes=(
             (
@@ -535,6 +540,7 @@ AUDITS: dict[str, AuditSpec] = {
                     "mig-convergence-stalled",
                     "sole-tenant-headroom",
                     "orphaned-snapshots",
+                    "node-conntrack-saturation",
                 ),
             ),
         ),
@@ -544,9 +550,10 @@ AUDITS: dict[str, AuditSpec] = {
         # repository declaration may keep off the ledger; the waste audit
         # already lets an owner declare the same shape for a kept disk. One
         # arm, one object kind (`Snapshot/<name>`), so no arm rule. The other
-        # three are live faults no declaration excuses: a startup script that
+        # four are live faults no declaration excuses: a startup script that
         # failed on the last boot, a group creating and deleting at once, a
-        # reservation with less than one host free.
+        # reservation with less than one host free, a node whose kernel dropped
+        # connections on a full connection tracking table.
         declarable=("orphaned-snapshots",),
     ),
     "upgrade-retrospective": AuditSpec(
@@ -1302,6 +1309,7 @@ CHECK_PHRASES = {
     "stale-image-type": "{object} node pool uses a retired node image",
     "no-notifications": "upgrade notifications are off",
     "upgrade-blocked": "an upgrade is blocked",
+    "upgrade-surge-quota-insufficient": "{object} node pool lacks regional GCE quota for surge or blue-green upgrades",
     # Workload Reliability Audit
     "no-requests": "{object} sets no resource requests",
     "no-memory-limit": "{object} has no memory limit",
@@ -1332,6 +1340,7 @@ CHECK_PHRASES = {
     "network-daemonset-missing-ccc-toleration": "{object} can't start on one or more node pools",
     "image-pull-failing": "{object} cannot pull its image",
     "apiserver-configmap-lease-write-storm": "{object} disables client-side Kubernetes API rate limiting",
+    "missing-ephemeral-storage-limit": "{object} has no ephemeral-storage limit",
     # Fleet Waste Audit
     "overrequest": "{object} requests far more than it uses",
     "orphan-pv": "{object} is a volume nothing uses",
@@ -1409,6 +1418,7 @@ CHECK_PHRASES = {
     "mig-convergence-stalled": "{object} instance group isn't converging",
     "sole-tenant-headroom": "sole-tenant nodes are nearly full",
     "orphaned-snapshots": "{object} is a snapshot of a deleted disk",
+    "node-conntrack-saturation": "{object} dropped connections on a full connection tracking table",
     # Upgrade Retrospective
     "upgrade-operation-failed": "an upgrade operation failed",
     "upgrade-broke-workload": "{object} broke after the upgrade",
@@ -1874,8 +1884,8 @@ MAX_TEXT_CHARS = 1500
 MAX_NOTE_CHARS = 2000
 # A target's `notes`: what the collector read but could not show, written for
 # the reader and never counted as a coverage gap (`scope_notes`). The GCE
-# collector's rotated serial consoles are the one producer
-# (docs/designs/fleet-audit-collector-manifest.md).
+# collector is the one producer: rotated serial consoles, and what its
+# conntrack check could not see (docs/designs/fleet-audit-collector-manifest.md).
 SCOPE_NOTES_KEY = "notes"
 # The key on `finish`'s JSON line that holds the targets' notes as
 # `{target, note}` objects (`notes_payload`). It is on the line only when a
@@ -1929,10 +1939,10 @@ NOTES_LEAD = "Read but not visible, which is not a coverage gap"
 NOTES_SECTION_CAP = 6_000
 # The row that says what the cap left out, wherever the cap applied.
 MORE_NOTES_ROW = "…and {more} more; the stored report carries every full note"
-# A collected target's manifest entry may list the objects its `notes` names
+# A collected target's manifest entry may list objects that a check did not see
 # as `{check, object}` (and `namespace` where the check has one, and an
-# optional `command`, the object's own read): each one an object a check read
-# but could not see. `finish` refuses a `resolved_because`
+# optional `command`, the read that says so): each one an object whose result
+# a check could not see. `finish` refuses a `resolved_because`
 # entry for one of them (`refuse_resolved_over_notes`), because the run did
 # not see the finding go away.
 NOTED_OBJECTS_KEY = "noted_objects"

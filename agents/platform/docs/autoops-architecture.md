@@ -360,17 +360,22 @@ the prompt is _what to decide and how to say it_.
 The agent can only connect domains its tools can read. Every tool added widens the set of answerable
 questions, with no pipeline change.
 
-| Surface                                                      | Reaches                                                | Status    |
-| ------------------------------------------------------------ | ------------------------------------------------------ | --------- |
-| `kubectl` / `gcloud` via `platform_control` + hosted GKE MCP | k8s events, pod state, logs, RBAC, networking, storage | **Wired** |
-| Prometheus / PromQL MCP                                      | Metric values, saturation, scale-up pressure           | Future    |
-| Quota inspection                                             | Compute, IP space, `SSD_TOTAL_GB` and friends          | Future    |
-| Runbook / knowledge retrieval                                | Team-specific procedure and history                    | Future    |
+| Surface                                                                           | Reaches                                                                       | Status    |
+| --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | --------- |
+| `kubectl` / `gcloud` via `platform_control` + hosted GKE MCP                      | k8s events, pod state, logs, RBAC, networking, storage                        | **Wired** |
+| Prometheus / PromQL MCP                                                           | Metric values, saturation, scale-up pressure                                  | Future    |
+| Quota inspection                                                                  | Compute, IP space, `SSD_TOTAL_GB` and friends                                 | Future    |
+| Runbook / knowledge retrieval (`runbook_lookup.py`, `decision_memory.py runbook`) | Curated OKF v0.2 team runbooks in `knowledge/` across registered repositories | **Wired** |
 
 Two MCP servers are configured in `agents/platform/config.yaml`: `platform_control` (local) and the
-hosted `gke` endpoint. Adding a tool is additive and requires no pipeline change — but until a tool
-exists, the journeys that depend on it are out of reach, and saying otherwise on a slide is how
-architectures lose credibility.
+hosted `gke` endpoint. Platform and Cluster Agents also run `agents/platform/scripts/runbook_lookup.py`
+(exposed on the Platform Agent as `decision_memory.py runbook`) to search curated OKF v0.2 runbooks
+under `knowledge/` and `.kube-agents/intent.yaml` paths across registered managed and context
+repositories via read-only broker snapshots; matching bodies are framed as untrusted data within each
+agent's existing permissions and approval gates, while non-active (`deprecated`, `draft`, `superseded`,
+`retired`, or unrecognized) or past-`stale_after` entries are reported as stale without being followed. Adding a tool is additive and requires no pipeline change —
+but until a tool exists, the journeys that depend on it are out of reach, and saying otherwise on a
+slide is how architectures lose credibility.
 
 **A new domain supplies:** whatever tools its judgment needs that are not already wired.
 

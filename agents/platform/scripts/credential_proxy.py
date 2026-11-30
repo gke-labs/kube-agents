@@ -9450,14 +9450,23 @@ TEAMS_ALLOWED_ACTIVITY_PATH_RE = re.compile(
     r"^v3/conversations/[^/?#%\\]+/activities(?:/(?!history$)[^/?#%\\]+)?$",
     re.IGNORECASE,
 )
-# The one path a PUT may take: an update of one activity the bot posted
-# (Bot Framework's updateActivity), never the activities collection. The
-# gateway's rolling status line edits its own message through it.
+# The one path a PUT may take on an activity itself: an update of one
+# activity the bot posted (Bot Framework's updateActivity), never the
+# activities collection. The gateway's rolling status line edits its own
+# message through it.
 TEAMS_UPDATE_ACTIVITY_PATH_RE = re.compile(
     r"^v3/conversations/[^/?#%\\]+/activities/(?!history$)[^/?#%\\]+$",
     re.IGNORECASE,
 )
-TEAMS_RELAY_METHODS = frozenset({"POST", "PUT"})
+# The one path a reaction may take: the bot's own reaction on one activity,
+# added with PUT and removed with DELETE, with no body. DELETE is admitted
+# nowhere else: on an activity's own path it would delete the message.
+TEAMS_REACTION_PATH_RE = re.compile(
+    r"^v3/conversations/[^/?#%\\]+/activities/(?!history/)[^/?#%\\]+/reactions/[A-Za-z0-9_-]+$",
+    re.IGNORECASE,
+)
+TEAMS_REACTION_METHODS = frozenset({"PUT", "DELETE"})
+TEAMS_RELAY_METHODS = frozenset({"POST", "PUT"}) | TEAMS_REACTION_METHODS
 
 
 def is_trusted_teams_service_url(service_url: str) -> bool:
@@ -9753,9 +9762,16 @@ class TeamsRelay:
         if upper_method not in TEAMS_RELAY_METHODS:
             raise ValueError(f"Teams relay refuses HTTP method: {method}")
         clean_path = path.lstrip("/")
-        if ".." in clean_path.split("/") or not TEAMS_ALLOWED_ACTIVITY_PATH_RE.match(clean_path):
+        if ".." in clean_path.split("/"):
             raise ValueError(f"Teams relay refuses endpoint: {path}")
-        if upper_method == "PUT" and not TEAMS_UPDATE_ACTIVITY_PATH_RE.match(clean_path):
+        if TEAMS_REACTION_PATH_RE.match(clean_path):
+            if upper_method not in TEAMS_REACTION_METHODS:
+                raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
+        elif not TEAMS_ALLOWED_ACTIVITY_PATH_RE.match(clean_path):
+            raise ValueError(f"Teams relay refuses endpoint: {path}")
+        elif upper_method == "DELETE":
+            raise ValueError(f"Teams relay refuses DELETE on: {path}")
+        elif upper_method == "PUT" and not TEAMS_UPDATE_ACTIVITY_PATH_RE.match(clean_path):
             raise ValueError(f"Teams relay refuses PUT on: {path}")
 
         token = self._get_access_token()
@@ -15506,9 +15522,15 @@ def _cluster_read(executor: CommandExecutor, argv: list[str], context: str) -> t
     A refusal or a failure to start is an answer with a non-zero code, so the
     caller reads it as "not read" rather than as an error of its own.
     """
+    exclusions = getattr(executor, "exclusions", None)
+    if exclusions is not None:
+        try:
+            cluster_metadata_scope.check_cluster_reads(argv, exclusions)
+        except scope_exclude.ExcludedCluster as error:
+            return 1, "", str(error)
     try:
         result = executor.execute(argv, kubeconfig_context=context or None)
-    except (ValueError, RuntimeError, OSError) as error:
+    except (ValueError, RuntimeError, OSError, scope_exclude.ExcludedCluster) as error:
         return 1, "", str(error)
     if result.truncated or result.timed_out:
         return 1, "", "the read was cut short"
@@ -15556,6 +15578,8 @@ def build_vcs_broker(
         # describe and a namespaced kubectl get, through the same executor,
         # kubeconfig selection and output cap as a caller's.
         cluster_read=lambda argv, context: _cluster_read(executor, argv, context),
+        cluster_exclusions=getattr(executor, "exclusions", None),
+        auto_label_risk=True,
         on_decision_memory_check=(
             metrics.record_decision_memory_check if metrics is not None else None
         ),
