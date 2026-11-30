@@ -45,6 +45,13 @@ func (d *A2ADoor) recoverTask(ctx context.Context, taskID, caller string) bool {
 	}
 	d.mu.Lock()
 	locate, probe := d.locate, d.probe
+	// heldEnd is a relay stub this door holds with its end: the end the
+	// relay told it, which the stream may lack (a task the gateway declared
+	// never started publishes nothing).
+	var heldEnd lib.TaskState
+	if held := d.tasks[taskID]; held != nil && held.caller == "" && held.terminal {
+		heldEnd = held.state
+	}
 	if held := d.tasks[taskID]; held != nil && held.caller != "" {
 		// Held for someone else (taskFor already missed for caller).
 		d.mu.Unlock()
@@ -84,6 +91,11 @@ func (d *A2ADoor) recoverTask(ctx context.Context, taskID, caller string) bool {
 		if state == "" {
 			state = lib.StateSubmitted
 		}
+	case heldEnd != "":
+		// No terminal on the stream and not running, but the door holds the
+		// end the relay reported: that end, once the record has said the
+		// conversation is the caller's.
+		state = heldEnd
 	default:
 		return false
 	}
