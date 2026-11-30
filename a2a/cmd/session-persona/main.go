@@ -3,11 +3,18 @@
 // skills/<name>/SKILL.md, adapted for a session (transform.go). It runs at
 // image build time (a2a/Dockerfile.worker), so agents/cluster/skills stays
 // the one source of those skills and a2a/persona/session/persona.md the one
-// source of the persona.
+// source of the persona. It also writes the tree's content manifest
+// (persona.IntegrityManifestFile) over CLAUDE.md and skills/, which the
+// session worker checks the shipped tree against at start.
 //
-//	session-persona -skills agents/cluster/skills -persona a2a/persona/session/persona.md -out /out/claude
+//	session-persona -skills agents/cluster/skills -persona a2a/persona/session/persona.md -out /out/claude [-core-agent-out /out/core-agent-session]
 //
-// Only SKILL.md is shipped. The skills' scripts and assets are not: the
+// With -core-agent-out it also writes the same persona and skills in the
+// core-agent harness's layout (coreagent.InstructionsFile and
+// coreagent.SkillsDir, with its own content manifest), which the worker
+// image ships read-only for a core-agent session pod.
+//
+// Of each skill, only SKILL.md is shipped. The skills' scripts and assets are not: the
 // session pod has no shell beyond the cluster view's kubectl and gcloud, and
 // a file the model can see but not use is an invitation to go looking.
 package main
@@ -18,7 +25,12 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+	personafmt "github.com/gke-labs/kube-agents/a2a/lib/persona"
+	"github.com/gke-labs/kube-agents/a2a/lib/persona/coreagent"
 )
 
 const (
@@ -26,9 +38,11 @@ const (
 	skillFile = "SKILL.md"
 	// personaFile is the user-level memory file Claude Code reads from its
 	// config directory ($CLAUDE_CONFIG_DIR, else ~/.claude) on every run.
-	personaFile = "CLAUDE.md"
+	// It and skillsDir are lib's names, which the worker's start-up check of
+	// the shipped tree (lib.SessionHomeCovers) uses too.
+	personaFile = lib.SessionHomePersonaFile
 	// skillsDir is the user-level skills directory under that same root.
-	skillsDir = "skills"
+	skillsDir = lib.SessionHomeSkillsDir
 	// dirMode and fileMode leave the shipped tree readable, and the
 	// Dockerfile copies it in owned by root, so the harness (uid 1000)
 	// cannot edit a shipped file or the skills directory in place. It owns
@@ -60,6 +74,7 @@ func main() {
 	skills := flag.String("skills", "", "the cluster agent's skills directory (agents/cluster/skills)")
 	persona := flag.String("persona", "", "the session persona source (a2a/persona/session/persona.md)")
 	out := flag.String("out", "", "the directory to write CLAUDE.md and skills/ into")
+	coreAgentOut := flag.String("core-agent-out", "", "also write the persona and skills in the core-agent harness's layout into this directory")
 	flag.Parse()
 	if *skills == "" || *persona == "" || *out == "" {
 		flag.Usage()
@@ -69,10 +84,38 @@ func main() {
 		fmt.Fprintln(os.Stderr, "session-persona:", err)
 		os.Exit(1)
 	}
+	if *coreAgentOut != "" {
+		if err := buildLayout(*skills, *persona, *coreAgentOut, coreAgentLayout); err != nil {
+			fmt.Fprintln(os.Stderr, "session-persona:", err)
+			os.Exit(1)
+		}
+	}
 }
 
-// build writes the persona and every session skill under out.
+// layout names a harness's persona file and skills directory under the
+// tree's root.
+type layout struct {
+	personaFile, skillsDir string
+}
+
+var (
+	// claudeLayout is Claude Code's config directory: CLAUDE.md and skills/.
+	claudeLayout = layout{personaFile: personaFile, skillsDir: skillsDir}
+	// coreAgentLayout is a core-agent rendering: instructions.md and skills/,
+	// the names coreagent.Snapshot and coreagent.VerifyRendering accept.
+	coreAgentLayout = layout{personaFile: coreagent.InstructionsFile, skillsDir: coreagent.SkillsDir}
+)
+
+// build writes the persona and every session skill under out, then the
+// tree's content manifest (personafmt.IntegrityManifestFile), which the worker
+// checks the shipped tree against at start.
 func build(skillsSrc, personaSrc, out string) error {
+	return buildLayout(skillsSrc, personaSrc, out, claudeLayout)
+}
+
+// buildLayout is build with the file names l gives.
+func buildLayout(skillsSrc, personaSrc, out string, l layout) error {
+	written := map[string][]byte{}
 	persona, err := os.ReadFile(personaSrc) // #nosec G304 -- the -persona flag of a build-time tool
 	if err != nil {
 		return err
@@ -80,9 +123,10 @@ func build(skillsSrc, personaSrc, out string) error {
 	if err := mkdirOut(out); err != nil {
 		return err
 	}
-	if err := writeFile(filepath.Join(out, personaFile), persona); err != nil {
+	if err := writeFile(filepath.Join(out, l.personaFile), persona); err != nil {
 		return err
 	}
+	written[l.personaFile] = persona
 	for _, name := range sessionSkills {
 		src, err := os.ReadFile(filepath.Join(skillsSrc, name, skillFile)) // #nosec G304 -- the -skills flag of a build-time tool
 		if err != nil {
@@ -92,8 +136,8 @@ func build(skillsSrc, personaSrc, out string) error {
 		if err != nil {
 			return err
 		}
-		dir := filepath.Join(out, skillsDir, name)
-		if err := mkdir(filepath.Join(out, skillsDir)); err != nil {
+		dir := filepath.Join(out, l.skillsDir, name)
+		if err := mkdir(filepath.Join(out, l.skillsDir)); err != nil {
 			return err
 		}
 		if err := mkdir(dir); err != nil {
@@ -102,8 +146,9 @@ func build(skillsSrc, personaSrc, out string) error {
 		if err := writeFile(filepath.Join(dir, skillFile), adapted); err != nil {
 			return err
 		}
+		written[path.Join(l.skillsDir, name, skillFile)] = adapted
 	}
-	return nil
+	return writeFile(filepath.Join(out, personafmt.IntegrityManifestFile), personafmt.FormatIntegrityManifest(written))
 }
 
 // mkdirOut creates out if it is missing and sets its mode only then: a
