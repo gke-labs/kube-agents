@@ -505,6 +505,8 @@ var renderableHarness = agentv1alpha1.AgentProfileHarnessCoreAgent
 // agentProfileHarnessRefusal is the refusal for a profile whose harness the
 // worker image can't run.
 func agentProfileHarnessRefusal(t string) error {
+	// renderableHarness is core-agent today, so this can't fire: it guards a
+	// future build whose worker image carries no harness.
 	if renderableHarness == "" {
 		return fmt.Errorf("no harness is available for profile workers: the worker image carries none until another harness is available (spec.harness.type %q)", t)
 	}
