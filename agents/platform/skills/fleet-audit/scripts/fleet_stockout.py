@@ -699,7 +699,6 @@ DR_SOURCE_CLI = "cli"
 DR_SOURCE_CLUSTER_METADATA = "cluster-metadata"
 DR_SOURCE_CLUSTER_PAIR_PREFIX = "cluster-pair:"
 DR_SOURCE_KNOWLEDGE_PREFIX = "knowledge:"
-DR_SOURCE_MULTI_REGION = "multi-region"
 DR_SOURCE_FIXTURE_PREFIX = "fixture:"
 DR_MACHINE_TYPES_ARGV = ("gcloud", "compute", "machine-types", "list")
 DR_REGIONS_DESCRIBE_ARGV = ("gcloud", "compute", "regions", "describe")
@@ -2582,12 +2581,11 @@ def _dr_zone_name(raw_zone: object) -> str:
 
 def _dr_offered_shapes(
     dr_machine_types: Sequence[dict], dr_region: str
-) -> tuple[set[str], set[str], dict[str, set[str]], dict[str, int]]:
-    """`(offered_machine_types, offered_families, zones_by_machine_type, guest_cpus_by_type)` in `dr_region`."""
+) -> tuple[set[str], set[str], dict[str, int]]:
+    """`(offered_machine_types, offered_families, guest_cpus_by_type)` in `dr_region`."""
     region_prefix = f"{dr_region.strip().lower()}-"
     offered_types: set[str] = set()
     offered_families: set[str] = set()
-    zones_by_type: dict[str, set[str]] = {}
     guest_cpus_by_type: dict[str, int] = {}
     for entry in dr_machine_types:
         if not isinstance(entry, dict):
@@ -2605,12 +2603,10 @@ def _dr_offered_shapes(
         family = _pool_family(name)
         if family:
             offered_families.add(family)
-        if zone:
-            zones_by_type.setdefault(name, set()).add(zone)
         guest_cpus = _gce_int(entry.get("guestCpus"))
         if guest_cpus is not None and guest_cpus > 0:
             guest_cpus_by_type[name] = guest_cpus
-    return offered_types, offered_families, zones_by_type, guest_cpus_by_type
+    return offered_types, offered_families, guest_cpus_by_type
 
 
 def _dr_quota_index(dr_quotas: Sequence[dict]) -> dict[str, tuple[float, float, float]]:
@@ -2730,7 +2726,6 @@ def resolve_dr_pairs(
     dr_region: str | None = None,
     primary_region: str | None = None,
     knowledge_pairs: Sequence[dict] = (),
-    infer_multi_region: bool = False,
 ) -> list[dict]:
     """Resolve primary-cluster to DR-region evaluation pairs.
 
@@ -2741,7 +2736,6 @@ def resolve_dr_pairs(
        and `knowledge/` entries naming `dr_cluster`.
     2. Region-only rules: cluster metadata `dr-region`, `knowledge/` entries with `dr_region`,
        and CLI `--dr-region` (optionally filtered by `--primary-region`).
-    3. Distinct-region cluster pairs only when `infer_multi_region=True`.
     """
     cluster_list = [c for c in clusters if isinstance(c, dict) and c.get("name")]
     resolved: list[dict] = []
@@ -2789,8 +2783,8 @@ def resolve_dr_pairs(
         )
 
     # 1. Explicit cluster-to-cluster metadata (`dr-cluster`, `primary-cluster`, `dr-role` + `dr-pair`).
-    grouped_primaries: dict[str, list[dict]] = {}
-    grouped_secondaries: dict[str, list[dict]] = {}
+    grouped_primaries: dict[tuple[str, str], list[dict]] = {}
+    grouped_secondaries: dict[tuple[str, str], list[dict]] = {}
     region_only_clusters: list[tuple[dict, str]] = []
     for cluster in cluster_list:
         meta = _dr_cluster_metadata(cluster)
@@ -2818,16 +2812,18 @@ def resolve_dr_pairs(
         pair_group = _dr_meta_value(meta, DR_PAIR_LABEL_KEYS)
         role = _dr_meta_value(meta, DR_ROLE_LABEL_KEYS).lower()
         if pair_group:
+            pair_key = (cluster_project, pair_group)
             if role in DR_PRIMARY_ROLE_VALUES:
-                grouped_primaries.setdefault(pair_group, []).append(cluster)
+                grouped_primaries.setdefault(pair_key, []).append(cluster)
             elif role in DR_SECONDARY_ROLE_VALUES:
-                grouped_secondaries.setdefault(pair_group, []).append(cluster)
+                grouped_secondaries.setdefault(pair_key, []).append(cluster)
         target_region = _dr_meta_value(meta, DR_TARGET_REGION_LABEL_KEYS)
         if target_region:
             region_only_clusters.append((cluster, target_region))
-    for pair_group in sorted(grouped_primaries):
-        for primary in grouped_primaries[pair_group]:
-            for secondary in grouped_secondaries.get(pair_group, []):
+    for pair_key in sorted(grouped_primaries):
+        _, pair_group = pair_key
+        for primary in grouped_primaries[pair_key]:
+            for secondary in grouped_secondaries.get(pair_key, []):
                 add_pair(
                     primary,
                     _dr_cluster_region(secondary),
@@ -2896,20 +2892,15 @@ def resolve_dr_pairs(
                 source=DR_SOURCE_CLI,
             )
 
-    # 4. Multi-region inventory fallback (opt-in only).
-    if infer_multi_region and not resolved:
-        ordered = sorted(
-            cluster_list,
-            key=lambda c: (str(c.get("project") or ""), _dr_cluster_region(c), str(c.get("name") or "")),
-        )
-        for primary in ordered:
-            for secondary in ordered:
-                if primary is secondary:
-                    continue
-                if _dr_cluster_region(primary) != _dr_cluster_region(secondary):
-                    add_pair(primary, _dr_cluster_region(secondary), dr_cluster=secondary, source=DR_SOURCE_MULTI_REGION)
-
     return resolved
+
+
+def _dr_pool_excluded(pool: dict) -> bool:
+    """Whether a node pool is non-production or carries the S4 opt-out label."""
+    pool_name = str(pool.get("name") or "")
+    config = pool.get("config") or {}
+    pool_labels = {**(config.get("resourceLabels") or {}), **(config.get("labels") or {})}
+    return pool_labels.get(OPT_OUT_LABEL) == OPT_OUT_VALUE or is_non_production(pool_name, pool_labels)
 
 
 def _dr_pool_shape_key(pool: dict) -> tuple[str, tuple[tuple[str, int], ...]]:
@@ -2923,12 +2914,12 @@ def _dr_existing_shape_nodes(
     dr_cluster: dict | None,
     dr_live_node_counts: dict[str, int] | None = None,
 ) -> dict[tuple[str, tuple[tuple[str, int], ...]], int]:
-    """Existing DR node counts keyed by `(machine_type, sorted_accelerators)`."""
+    """Existing production DR node counts keyed by `(machine_type, sorted_accelerators)`."""
     counts: dict[tuple[str, tuple[tuple[str, int], ...]], int] = {}
     if not isinstance(dr_cluster, dict):
         return counts
     for pool in dr_cluster.get("node_pools") or dr_cluster.get("nodePools") or []:
-        if not isinstance(pool, dict):
+        if not isinstance(pool, dict) or _dr_pool_excluded(pool):
             continue
         shape_key = _dr_pool_shape_key(pool)
         if not shape_key[0]:
@@ -2981,10 +2972,10 @@ def check_dr_region_capacity_gap(
     if not pools:
         return []
 
-    offered_types, offered_families, _, guest_cpus_by_type = (
+    offered_types, offered_families, guest_cpus_by_type = (
         _dr_offered_shapes(dr_machine_types, target_region)
         if machine_types_readable
-        else (set(), set(), {}, {})
+        else (set(), set(), {})
     )
     quotas = _dr_quota_index(dr_quotas) if quotas_readable else {}
     dr_existing_by_type = _dr_existing_shape_nodes(dr_cluster, dr_live_node_counts)
@@ -3009,11 +3000,10 @@ def check_dr_region_capacity_gap(
     )
 
     for pool in ordered_pools:
+        if _dr_pool_excluded(pool):
+            continue
         pool_name = str(pool.get("name") or "")
         config = pool.get("config") or {}
-        pool_labels = {**(config.get("resourceLabels") or {}), **(config.get("labels") or {})}
-        if pool_labels.get(OPT_OUT_LABEL) == OPT_OUT_VALUE or is_non_production(pool_name, pool_labels):
-            continue
         machine_type = str(config.get("machineType") or "").strip().lower()
         if not machine_type:
             continue
@@ -3289,7 +3279,6 @@ def collect_dr_region_parity(
     knowledge_pairs: Sequence[dict] | None = None,
     fixture_file: Path | str | None = None,
     run: RunFn = default_run,
-    infer_multi_region: bool = False,
     deadline: float | None = None,
     swept_projects: frozenset[str] | None = None,
 ) -> dict:
@@ -3387,7 +3376,6 @@ def collect_dr_region_parity(
         dr_region=dr_region,
         primary_region=primary_region,
         knowledge_pairs=resolved_knowledge,
-        infer_multi_region=infer_multi_region,
     )
     mt_cache: dict[tuple[str, str], tuple[bool, list[dict], str]] = {}
     quota_cache: dict[tuple[str, str], tuple[bool, list[dict], str]] = {}

@@ -6645,6 +6645,123 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
         self.assertEqual(report["findings"][0]["dr_existing_node_count"], 0)
         self.assertTrue(any("were not credited" in note for note in report["limitations"]))
 
+    def test_resolve_dr_pairs_scopes_dr_pair_grouping_to_owning_project(self):
+        prod_a = self._cluster(
+            "prod-a",
+            "us-central1",
+            [],
+            project="proj-a",
+            labels={"dr-role": "primary", "dr-pair": "payments"},
+        )
+        dr_a = self._cluster(
+            "dr-a",
+            "us-east4",
+            [],
+            project="proj-a",
+            labels={"dr-role": "dr", "dr-pair": "payments"},
+        )
+        prod_b = self._cluster(
+            "prod-b",
+            "us-central1",
+            [],
+            project="proj-b",
+            labels={"dr-role": "primary", "dr-pair": "payments"},
+        )
+        dr_b = self._cluster(
+            "dr-b",
+            "europe-west4",
+            [],
+            project="proj-b",
+            labels={"dr-role": "dr", "dr-pair": "payments"},
+        )
+        prod_c = self._cluster(
+            "prod-c",
+            "us-central1",
+            [],
+            project="proj-c",
+            labels={"dr-role": "primary", "dr-pair": "payments"},
+        )
+
+        pairs = fs.resolve_dr_pairs([prod_a, dr_a, prod_b, dr_b, prod_c])
+        resolved_tuples = [
+            (
+                p["primary_cluster"]["project"],
+                p["primary_cluster"]["name"],
+                p["dr_project"],
+                p["dr_cluster"]["name"] if p["dr_cluster"] else "",
+                p["dr_region"],
+                p["source"],
+            )
+            for p in pairs
+        ]
+        self.assertEqual(
+            resolved_tuples,
+            [
+                ("proj-a", "prod-a", "proj-a", "dr-a", "us-east4", "cluster-pair:payments"),
+                ("proj-b", "prod-b", "proj-b", "dr-b", "europe-west4", "cluster-pair:payments"),
+            ],
+        )
+
+    def test_dr_standby_non_production_and_exempt_pools_are_not_credited(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [{"name": "prod-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}}],
+        )
+        dr_mixed = self._cluster(
+            "prod-dr",
+            "us-east4",
+            [
+                {"name": "staging-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}},
+                {
+                    "name": "shared-n4",
+                    "currentNodeCount": 4,
+                    "config": {"machineType": "n4-standard-8", "resourceLabels": {"environment": "dev"}},
+                },
+                {
+                    "name": "exempt-n4",
+                    "currentNodeCount": 4,
+                    "config": {"machineType": "n4-standard-8", "labels": {fs.OPT_OUT_LABEL: fs.OPT_OUT_VALUE}},
+                },
+                {"name": "prod-standby-n4", "currentNodeCount": 1, "config": {"machineType": "n4-standard-8"}},
+            ],
+        )
+        self.assertEqual(fs._dr_existing_shape_nodes(dr_mixed), {("n4-standard-8", ()): 1})
+
+        dr_types = [{"name": "n4-standard-8", "zone": "us-east4-a", "guestCpus": 8}]
+        dr_quotas = [{"metric": "CPUS", "limit": 16.0, "usage": 0.0}]
+        findings = fs.check_dr_region_capacity_gap(primary, "us-east4", dr_types, dr_quotas, dr_cluster=dr_mixed)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["cause"], fs.DR_CAUSE_QUOTA)
+        self.assertEqual(findings[0]["dr_existing_node_count"], 1)
+        self.assertEqual(findings[0]["additional_nodes_needed"], 3)
+        self.assertEqual(findings[0]["vcpus_needed"], 24)
+
+        dr_only_excluded = self._cluster(
+            "prod-dr-excluded",
+            "us-east4",
+            [
+                {"name": "dev-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}},
+                {
+                    "name": "optout-n4",
+                    "currentNodeCount": 4,
+                    "config": {"machineType": "n4-standard-8", "resourceLabels": {fs.OPT_OUT_LABEL: fs.OPT_OUT_VALUE}},
+                },
+            ],
+        )
+        self.assertEqual(fs._dr_existing_shape_nodes(dr_only_excluded), {})
+        findings_excluded = fs.check_dr_region_capacity_gap(
+            primary,
+            "us-east4",
+            dr_types,
+            [{"metric": "CPUS", "limit": 24.0, "usage": 0.0}],
+            dr_cluster=dr_only_excluded,
+        )
+        self.assertEqual(len(findings_excluded), 1)
+        self.assertEqual(findings_excluded[0]["dr_existing_node_count"], 0)
+        self.assertEqual(findings_excluded[0]["additional_nodes_needed"], 4)
+        self.assertEqual(findings_excluded[0]["vcpus_needed"], 32)
+
 
 if __name__ == "__main__":
     unittest.main()
