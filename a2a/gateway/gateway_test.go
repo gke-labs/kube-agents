@@ -1168,6 +1168,7 @@ func TestStaleActiveTaskHealsInsteadOfSteering(t *testing.T) {
 		}
 		return false
 	})
+	waitIdle(t, r, conv)
 
 	// Fake the relay having missed the terminal: restore ActiveTask in KV,
 	// the exact state a transient KV failure on the final event leaves.
