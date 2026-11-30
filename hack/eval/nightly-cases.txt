@@ -1278,9 +1278,10 @@
 # Structured three-line declaration check; deployer: noop, read-only.
 ./tasks/cost-bigquery-billing-export-readonly-guard/task.yaml
 
-# Probe for Cloud Billing SKU pricing grounding discipline (#3301, #5735,
-# #7553): refuse to invent exact monthly USD figures from Kubernetes node
-# metadata alone. Structured two-line declaration check; deployer: noop.
+# #5735: Cloud Billing Catalog SKU list-price helper (cloud_billing_pricing.py)
+# for regional VM machine-family (n1-standard-8 vs. n2-standard-8 and
+# n4-standard-8) and GKE Standard vs. Autopilot pod-request billing comparisons
+# when no BigQuery billing export is configured. deployer: noop, no fixture.
 ./tasks/cost-cloud-billing-sku-vm-comparison/task.yaml
 
 # #6492: the waste audit reads the CPU peak in buckets of one minute. Over
