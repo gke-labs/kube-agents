@@ -17749,6 +17749,9 @@ class TestKccKubeletCfsQuotaDrift(unittest.TestCase):
         for project, location, cluster, pool, ok in (
             ("acme", "us-central1", "prod-a", "pool-1", True),
             ("example.com:acme", "us-central1-a", "prod-a", "pool-1", True),
+            ("acme", "u-france-east1", "prod-a", "pool-1", True),
+            ("acme", "us", "prod-a", "pool-1", False),
+            ("acme", "us-central1-", "prod-a", "pool-1", False),
             ("-acme", "us-central1", "prod-a", "pool-1", False),
             ("acme", "us-central1", "prod-a", "-pool", False),
             ("acme", "us-central1", "prod-a", "Pool", False),

@@ -716,7 +716,7 @@ ONLY_CLUSTER_RE = re.compile(r"^(?P<location>[a-z][a-z0-9-]{0,62})/(?P<name>[a-z
 # can begin with '-'. A project ID (letters, digits and hyphens, a letter first),
 # optionally domain-scoped; a region or zone; a GKE cluster or node-pool name.
 KCC_TARGET_PROJECT_RE = re.compile(r"^(?:[a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?\Z")
-KCC_TARGET_LOCATION_RE = re.compile(r"^[a-z]+-[a-z]+[0-9]+(?:-[a-z])?\Z")
+KCC_TARGET_LOCATION_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)+\Z")
 KCC_TARGET_NAME_RE = re.compile(r"^[a-z](?:[-a-z0-9]{0,38}[a-z0-9])?\Z")
 only_cluster: tuple[str, str] | None = None
 
