@@ -230,7 +230,7 @@ Both summary copies print one line after the readings, before `lastActive`:
 whose reading is above zero in the table's order, `none` when every reading is zero, and
 `no reading` when none is present. One line rather than nine reads as the answer to one
 question. Each copy's line cap rises by one: the script's `SUMMARY_MAX_LINES` from 43 to 44, the
-gateway's `usageSummaryMaxLines` from 41 to 42. The nine field names are a list pinned between the
+summary block's `usageSummaryMaxLines` from 41 to 42. The nine field names are a list pinned between the
 copies by the existing copy test, beside the counters and the readings. The privacy audit removes
 this line before it checks the block, the removal
 [`install-model-reading.md`](install-model-reading.md) §2.2 adds for the model line and this

@@ -293,10 +293,13 @@ prints them; latency is not the gateway's to see and the block says where it is.
 string leaf of the spec's naming subtrees plus the resource's name and namespace, as whole
 tokens, with booleans, numbers, short strings and the template's own vocabulary skipped; a
 hit posts a fixed refusal instead, and a resource that cannot be read posts a fixed
-unavailability notice. No error text reaches chat. The web console classifies the turn as
+unavailability notice. No error text reaches chat. The A2A console (`a2a/web`) classifies the turn as
 settled, like the bare form, sends it from a `usage summary` button in the chat footer, and puts
 a `copy` button on any gateway notice that holds a fenced block, so the block reaches the
-clipboard in one click (the third surface #3428 asks for). No model is in the loop, so the eval
+clipboard in one click (the third surface #3428 asks for). The built-in web console
+(`a2a/cmd/web-console`) is a fourth: its `/feedback summary` prints the block from its own
+read of the resource, with the `chat turns` line `unavailable` over the default fourteen days,
+since it cannot read the gateway's session records. No model is in the loop, so the eval
 loop does not apply.
 
 ### 8. The usage summary in a report (added 2026-11-05, issue #4723)
@@ -362,7 +365,7 @@ turn files, and grades the reply to a third message; the directive and the case 
   could not be reached, refused the payload, or answered `503` leaves no marker (nothing was
   sent); a connection that broke after the request went out keeps it and exits 2, and the
   rerun asks the broker to recheck only.
-- The web console (`a2a/web`) mirrors the bare `/feedback` as a settled turn, as it does the
+- The A2A console (`a2a/web`) mirrors the bare `/feedback` as a settled turn, as it does the
   `/session` forms, so the page does not wait on a task the gateway never submits.
 - The sandbox image's script allowlist (`deploy/sandbox/Dockerfile`) stages
   `feedback_broker.py` beside the client that imports it; `test_sandbox_delivery.py` is the
