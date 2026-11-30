@@ -714,19 +714,21 @@ func extractArgWith(m map[string]any, seen *answerscrub.Seen, clean func(string,
 // space, runs of them collapsed, other non-printing characters (escape
 // sequences, bidirectional overrides, zero-width characters, U+FFFD)
 // dropped, then given the task's full scrub (answerscrub.Scrub with the
-// run's seen values, as the answer gets). The characters go first, so the
-// scrub sees a value one of them split. Callers cap the result after
+// run's seen values, as the answer gets). The text is scrubbed as it came
+// first too, so a value or shape that holds the text's own whitespace is
+// matched before that whitespace changes; the scrub after sees a value a
+// dropped character split, joined back. Callers cap the result after
 // (capRunes), so a cap can't cut a value the scrub would have matched
 // whole. Empty when nothing printable is left.
 func titleText(s string, seen *answerscrub.Seen) string {
-	return answerscrub.Scrub(strings.Join(strings.Fields(printableText(s, false)), " "), seen)
+	return answerscrub.Scrub(strings.Join(strings.Fields(printableText(answerscrub.Scrub(s, seen), false)), " "), seen)
 }
 
 // commandText is a shell command as describeShellTool parses it: as
 // titleText, but its line breaks kept, since a line break ends a command
 // as `;` does. Only the words parsed out of it reach a title.
 func commandText(s string, seen *answerscrub.Seen) string {
-	return answerscrub.Scrub(strings.TrimSpace(printableText(s, true)), seen)
+	return answerscrub.Scrub(strings.TrimSpace(printableText(answerscrub.Scrub(s, seen), true)), seen)
 }
 
 // printableText maps whitespace to a space (a line break kept as one when

@@ -259,3 +259,21 @@ func TestACardStopResultScrubsItsTitlesBeforeTheCap(t *testing.T) {
 		}
 	}
 }
+
+// A value the task has seen that holds a tab or a line break is scrubbed
+// while the text still has that whitespace, before it becomes a space.
+func TestAStepTitleScrubsBeforeItsWhitespaceChanges(t *testing.T) {
+	const withTab = "Zq8v\tT2mWc4xLp9Rb"
+	a := &activityState{sessionID: "s"}
+	a.secrets.Add(withTab)
+	for name, title := range map[string]string{
+		"read_file title":   describePlannedTool("read_file", map[string]any{"path": "/scratch/x" + withTab}, &a.secrets),
+		"tool_search title": describePlannedTool("tool_search", map[string]any{"query": withTab}, &a.secrets),
+		"shell title":       describePlannedTool("terminal", map[string]any{"command": "kubectl get pods", "cluster": withTab}, &a.secrets),
+		"card step title":   cardStep(kanbanCardRow{ID: "t_1", Title: "Check nodes for " + withTab, Status: "done"}, 1, 1, "task-1", a).Title,
+	} {
+		if strings.Contains(title, "T2mWc4xLp9Rb") {
+			t.Errorf("%s = %q, carries a seen value", name, title)
+		}
+	}
+}
