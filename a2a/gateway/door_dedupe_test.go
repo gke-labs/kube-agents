@@ -202,3 +202,60 @@ func TestARetryMatchesTheNewestAnswerableTaskForItsKey(t *testing.T) {
 		t.Errorf("%d submissions, want none", n)
 	}
 }
+
+// A retry of a send whose task never got a first event past the grace is not
+// answered with that task: the turn goes on, the heal ends the dead task as
+// never started, and the retry runs.
+func TestARetryOfANeverStartedTaskPastTheGraceRuns(t *testing.T) {
+	t.Parallel()
+	r := startA2ADoorRig(t)
+	ctx := context.Background()
+	const text, messageID = "never taken", "m-never"
+	contextID := a2aDerivedContextID(a2aTestCaller, messageID, text)
+	key := a2aConversationKey(a2aTestCaller, contextID)
+	const dead = "task-00000000000000f1"
+	if err := r.g.reg.Put(ctx, &SessionRecord{Key: key, ContextID: "ctx-bus-never", Addressee: "platform", Kind: a2aConversationKind,
+		ActiveTask: &ActiveTask{TaskID: dead, SubmittedAt: time.Now().UTC().Add(-2 * a2aTestGrace)},
+		Tasks:      []TaskRef{{ID: dead, Addressee: "platform", SubmissionKey: a2aSubmissionKey(a2aTestCaller, messageID, text)}}}); err != nil {
+		t.Fatal(err)
+	}
+	// Indexed, so the door could read the dead task back: only the grace
+	// check keeps the retry from being answered with it.
+	if err := r.g.reg.IndexDoorTask(ctx, dead, key); err != nil {
+		t.Fatal(err)
+	}
+	got := taskOf(t, r.rpc(t, a2aTestCaller, a2aMethodSend, sendParams(text, messageID, "", false)))
+	if got.ID == dead {
+		t.Fatalf("the retry was answered with the task that never started")
+	}
+	if n := submissionsOn(t, r, "platform"); n != 1 {
+		t.Errorf("%d submissions, want the retry's", n)
+	}
+}
+
+// A match the door can't read back (its index entry is gone, say) is no
+// match: the turn goes on as a new one rather than ending on an error a
+// retry would only repeat.
+func TestAMatchTheDoorCantReadBackGoesOnAsANewTurn(t *testing.T) {
+	t.Parallel()
+	before := startA2ADoorRig(t)
+	const text, messageID = "lost index", "m-lost-index"
+	first := taskOf(t, before.rpc(t, a2aTestCaller, a2aMethodSend, sendParams(text, messageID, "", false)))
+	before.complete(t, before.awaitTask(t, "platform"), "done")
+	before.getUntil(t, a2aTestCaller, first.ID, "done", func(o a2aTaskObject) bool { return o.Status.State == lib.StateCompleted })
+
+	after := handOver(t, before, func() {
+		// The door entry lost, as a failed index write leaves it; the route
+		// index went at the terminal.
+		if err := before.g.reg.DropDoorTask(context.Background(), first.ID); err != nil {
+			t.Error(err)
+		}
+	})
+	resp := after.rpc(t, a2aTestCaller, a2aMethodSend, sendParams(text, messageID, "", false))
+	if resp.Error != nil {
+		t.Fatalf("the retry ended on an error: %d %s", resp.Error.Code, resp.Error.Message)
+	}
+	if got := taskOf(t, resp); got.ID == first.ID {
+		t.Errorf("answered with a task the door couldn't read back")
+	}
+}

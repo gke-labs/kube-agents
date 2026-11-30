@@ -3545,10 +3545,12 @@ every message through either stamps its own backend.
   for anything else: a task past the read above, the caller's own task evicted so long
   ago that the door no longer remembers it (it keeps 4096 such ids), and equally another caller's
   id or one no door minted, so the answer still confirms nothing. A client that resubmits with a
-  new `messageId` starts the task again and should expect possible duplicate work. A repeated
-  `messageId` names the original task, on the same gateway and across a handover while the
-  conversation's record lists the task, so resubmitting with the original `messageId` doesn't
-  start a new run.
+  new `messageId` starts the task again and should expect possible duplicate work. After a
+  `not-held-since-serving` answer a resubmit with the original `messageId` starts it again too:
+  the door could not read the task back, and neither can the gateway's dedupe. A repeated
+  `messageId` is answered with its original task only while that task can still be read (on the
+  same gateway, or across a handover while its record lists it and its stream or the record says
+  how it stands), and on the same gateway after an `evicted` answer, whose message says so.
 - `tasks/cancel` is a cancel turn on the task's conversation - the same `kind: cancel` envelope
   the inject door's cancel route and the chat path's `stop` publish - answered once the cancel is
   on the bus (`TaskObserver.CancelPublished`) with the `Task` as it stands. The executor decides

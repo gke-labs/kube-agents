@@ -42,22 +42,24 @@ func a2aDerivedContextID(caller, messageID, text string) string {
 
 // SubmissionMatched (SubmissionObserver): the gateway found the turn's
 // submission on the conversation's record, task taskID, which it has read as
-// answerable, and started nothing. The door reads that task back for the
-// conversation's caller and files it as the turn's task, so the send that is
-// waiting answers with it. ctx is the turn's.
-func (d *A2ADoor) SubmissionMatched(ctx context.Context, conversation, taskID string) {
+// answerable. The door reads that task back for the conversation's caller and
+// files it as the turn's task, so the send that is waiting answers with it,
+// and reports whether it did: a task it can't read back is not filed, and the
+// gateway takes the turn as a new one. ctx is the turn's.
+func (d *A2ADoor) SubmissionMatched(ctx context.Context, conversation, taskID string) bool {
 	d.mu.Lock()
 	caller := d.conversationLocked(conversation).caller
 	d.mu.Unlock()
 	if caller == "" {
-		return
+		return false
 	}
 	if _, held := d.taskFor(taskID, caller); !held && !d.recoverTask(ctx, taskID, caller) {
-		return
+		return false
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	conv := d.conversationLocked(conversation)
 	conv.tasks.add(taskID)
 	d.wakeLocked()
+	return true
 }

@@ -631,9 +631,10 @@ type TaskLocator func(ctx context.Context, taskID string) (string, error)
 // SubmissionObserver is the optional extension a door implements to be told
 // that a turn repeats a submission the conversation's record already holds
 // (InboundMessage.SubmissionKey): the turn started nothing, and taskID is the
-// task the first attempt started. ctx is the turn's.
+// task the first attempt started. ctx is the turn's. It reports whether it
+// answered the turn with that task; false sends the turn on as a new one.
 type SubmissionObserver interface {
-	SubmissionMatched(ctx context.Context, conversation, taskID string)
+	SubmissionMatched(ctx context.Context, conversation, taskID string) bool
 }
 
 // TaskLocatorSink is the optional extension a door implements to find a

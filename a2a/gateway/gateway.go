@@ -1363,10 +1363,16 @@ func (g *Gateway) runTurn(ctx context.Context, msg InboundMessage, backend, prin
 		return
 	}
 	if taskID := g.matchSubmission(ctx, msg); taskID != "" {
-		g.log.Info("turn repeats a submission the record holds; answered with its task",
+		// The door answers with the task only if it can read it back; if it
+		// can't, the turn goes on as a new one, as before the key existed,
+		// rather than ending with nothing a retry could change.
+		if g.observeSubmissionMatched(ctx, msg.Conversation, taskID) {
+			g.log.Info("turn repeats a submission the record holds; answered with its task",
+				"conversation", msg.Conversation, "messageId", msg.MessageID, "taskId", taskID)
+			return
+		}
+		g.log.Info("turn repeats a submission the door can't read back; taking it as a new turn",
 			"conversation", msg.Conversation, "messageId", msg.MessageID, "taskId", taskID)
-		g.observeSubmissionMatched(ctx, msg.Conversation, taskID)
-		return
 	}
 	g.routeTurn(ctx, msg, backend, principal)
 }
@@ -1400,7 +1406,11 @@ func (g *Gateway) matchSubmission(ctx context.Context, msg InboundMessage) strin
 			continue
 		}
 		st, err := g.probeConversation(ctx, msg.Conversation, ref.ID)
-		if err != nil || !(st.Final || (st.Active && st.TaskID == ref.ID)) {
+		// An active task nothing has taken past the grace is not one to
+		// answer with: the heal in routeTurn ends it as never started, and
+		// the retry runs.
+		neverStarted := st.Active && st.ExecutorState == "" && st.Age > st.Grace
+		if err != nil || neverStarted || !(st.Final || (st.Active && st.TaskID == ref.ID)) {
 			g.log.Info("turn repeats a submission whose task can't be answered; looking further",
 				"conversation", msg.Conversation, "taskId", ref.ID, "err", err)
 			continue
@@ -1411,11 +1421,13 @@ func (g *Gateway) matchSubmission(ctx context.Context, msg InboundMessage) strin
 }
 
 // observeSubmissionMatched tells a SubmissionObserver that a turn repeated a
-// submission the record holds.
-func (g *Gateway) observeSubmissionMatched(ctx context.Context, conversation, taskID string) {
+// submission the record holds, and reports whether it answered the turn with
+// the task. No observer answers nothing.
+func (g *Gateway) observeSubmissionMatched(ctx context.Context, conversation, taskID string) bool {
 	if observer, ok := g.adapter.(SubmissionObserver); ok {
-		observer.SubmissionMatched(ctx, conversation, taskID)
+		return observer.SubmissionMatched(ctx, conversation, taskID)
 	}
+	return false
 }
 
 // droppedNoticeKey is the once-per-sender memory's key: the backend the
