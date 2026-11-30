@@ -3528,12 +3528,14 @@ func TestAWakeNotLetDelegateIsRefusedIfItDelegatesAnyway(t *testing.T) {
 func TestAGrantedWakeIsRefusedADelegationToPlatform(t *testing.T) {
 	g := &Gateway{}
 	wake := TaskRef{ID: "wake-1", Role: taskRoleWake, WakeDelegate: true, Requester: &TaskRequester{Backend: "discord", Subject: "u1"}}
-	route, no := g.delegateEntryCheck(&SessionRecord{}, wake, false, lib.DelegateTask{Addressee: targetPlatform}, true)
-	if no == nil || route != nil {
-		t.Fatalf("route %+v, refusal %+v; want a refusal and no route", route, no)
-	}
-	if no.rule != ruleDelegationTarget || !strings.Contains(no.notice, noticeWakeToPlatform) {
-		t.Errorf("refused %s %q, want %s with the wake-to-platform notice", no.rule, no.notice, ruleDelegationTarget)
+	for _, addressee := range []string{targetPlatform, " platform", "platform ", "\tplatform\n"} {
+		route, no := g.delegateEntryCheck(&SessionRecord{}, wake, false, lib.DelegateTask{Addressee: addressee}, true)
+		if no == nil || route != nil {
+			t.Fatalf("%q: route %+v, refusal %+v; want a refusal and no route", addressee, route, no)
+		}
+		if no.rule != ruleDelegationTarget || !strings.Contains(no.notice, noticeWakeToPlatform) {
+			t.Errorf("%q: refused %s %q, want %s with the wake-to-platform notice", addressee, no.rule, no.notice, ruleDelegationTarget)
+		}
 	}
 }
 

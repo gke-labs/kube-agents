@@ -93,6 +93,14 @@ func (d *profileDirectory) sortedCards() []lib.AgentCard {
 // pinned profile's cluster, an ambiguous name) is the delegation's step, not
 // the list's.
 func (g *Gateway) delegateTargets(r TaskRequester, authors []TaskRequester, authorsUnknown bool, profiles profileLister) lib.DelegateTargets {
+	return g.delegateTargetsFor("", r, authors, authorsUnknown, profiles)
+}
+
+// delegateTargetsFor is delegateTargets for a turn in role. A wake delegates
+// only to an agent profile (delegateEntryCheck), so its list leaves platform
+// out before the cap, and a wake at the cap sees as many profiles as any
+// other turn.
+func (g *Gateway) delegateTargetsFor(role string, r TaskRequester, authors []TaskRequester, authorsUnknown bool, profiles profileLister) lib.DelegateTargets {
 	out := lib.DelegateTargets{Targets: []lib.DelegateTarget{}, WidthMax: g.advertisedWidth()}
 	if authorsUnknown {
 		return out
@@ -106,7 +114,7 @@ func (g *Gateway) delegateTargets(r TaskRequester, authors []TaskRequester, auth
 		}
 		return true
 	}
-	if allowed(targetPlatform) {
+	if role != taskRoleWake && allowed(targetPlatform) {
 		out.Targets = append(out.Targets, lib.DelegateTarget{Name: targetPlatform, Description: platformTargetDescription})
 	}
 	tier, err := g.tierFor(everyone, false) // an unknown author list returned above
@@ -135,23 +143,6 @@ func (g *Gateway) delegateTargets(r TaskRequester, authors []TaskRequester, auth
 		out.Targets = append(out.Targets, next)
 	}
 	return out
-}
-
-// wakeTargets is targets as a turn in role may use them: a wake delegates
-// only to an agent profile (delegateEntryCheck), so its list leaves
-// platform out. Any other turn's list is unchanged.
-func wakeTargets(role string, targets lib.DelegateTargets) lib.DelegateTargets {
-	if role != taskRoleWake {
-		return targets
-	}
-	kept := make([]lib.DelegateTarget, 0, len(targets.Targets))
-	for _, t := range targets.Targets {
-		if t.Name != targetPlatform {
-			kept = append(kept, t)
-		}
-	}
-	targets.Targets = kept
-	return targets
 }
 
 // appendWakeNoTargets adds an empty delegate-targets part for a wake where

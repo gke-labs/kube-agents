@@ -278,14 +278,17 @@ func TestAGrantedWakesTargetsCountItsChildsSteerAuthors(t *testing.T) {
 	session := spawn.calls()[0].Session
 	r.awaitTask(t, session)
 	got := waitForRecord(t, r, rec.Key, "the record", func(rec *SessionRecord) bool { return rec.BusSession == session })
-	// platform admits everyone already in the session and the requester,
-	// so only u3, the child's steerer, can take it out.
+	// triage admits everyone already in the session and the requester, so
+	// only u3, the child's steerer, can take it out. (A profile, since a
+	// wake's list leaves platform out whoever steered.)
 	listed := map[string]bool{}
 	present, _, _ := delegateAuthors(got, TaskRequester{Backend: "discord", Subject: "u1"})
 	for _, a := range present {
 		listed[a.Subject] = true
 	}
-	r.g.targetAllowed = map[string]map[string]map[string]bool{targetPlatform: {"discord": listed}}
+	r.g.profiles.put("cluster", &lib.AgentCard{Name: "cluster"})
+	r.g.profiles.put("triage", &lib.AgentCard{Name: "triage"})
+	r.g.targetAllowed = map[string]map[string]map[string]bool{"triage": {"discord": listed}}
 	taskID, ok := r.g.startTaskWith(context.Background(), got, taskStart{Text: "the child came back", Role: taskRoleWake,
 		Requester: TaskRequester{Backend: "discord", Subject: "u1"}, WakeDelegate: true,
 		SteerAuthors: []TaskRequester{{Backend: "discord", Subject: "u3"}}})
@@ -300,8 +303,8 @@ func TestAGrantedWakesTargetsCountItsChildsSteerAuthors(t *testing.T) {
 		return wake != nil
 	})
 	targets, found, _ := lib.DelegateTargetsOf(messageParts(t, wake))
-	if !found || slices.Contains(targetNames(targets), targetPlatform) {
-		t.Fatalf("a granted wake whose child u3 steered was offered %v (found %v), want platform left out", targetNames(targets), found)
+	if names := targetNames(targets); !found || !slices.Equal(names, []string{"cluster"}) {
+		t.Fatalf("a granted wake whose child u3 steered was offered %v (found %v), want cluster alone: triage refuses u3, and a wake never gets platform", names, found)
 	}
 }
 
@@ -470,17 +473,43 @@ func TestDelegateTargetsAdvertiseAWidthOverOne(t *testing.T) {
 }
 
 // TestAWakesTargetsLeavePlatformOut: a wake's list drops platform and keeps
-// every profile; any other turn's list is unchanged.
+// every profile and the width; any other turn's list is unchanged.
 func TestAWakesTargetsLeavePlatformOut(t *testing.T) {
-	in := lib.DelegateTargets{WidthMax: 3, Targets: []lib.DelegateTarget{{Name: targetPlatform}, {Name: "cluster"}, {Name: "triage"}}}
-	if got := targetNames(wakeTargets(taskRoleWake, in)); !slices.Equal(got, []string{"cluster", "triage"}) {
+	d := newProfileDirectory()
+	d.put("cluster", &lib.AgentCard{Name: "cluster"})
+	d.put("triage", &lib.AgentCard{Name: "triage"})
+	r := TaskRequester{Backend: "discord", Subject: "u1"}
+	g := targetsGateway()
+	g.cfg.DelegationWidthMax = 3
+	wake := g.delegateTargetsFor(taskRoleWake, r, nil, false, d)
+	if got := targetNames(wake); !slices.Equal(got, []string{"cluster", "triage"}) {
 		t.Errorf("a wake's targets = %v, want the two profiles", got)
 	}
-	if got := wakeTargets(taskRoleWake, in).WidthMax; got != 3 {
-		t.Errorf("a wake's width = %d, want it kept", got)
+	if wake.WidthMax != 3 {
+		t.Errorf("a wake's width = %d, want it kept", wake.WidthMax)
 	}
-	if got := targetNames(wakeTargets("", in)); !slices.Equal(got, []string{targetPlatform, "cluster", "triage"}) {
+	if got := targetNames(g.delegateTargetsFor("", r, nil, false, d)); !slices.Equal(got, []string{targetPlatform, "cluster", "triage"}) {
 		t.Errorf("a human turn's targets = %v, want all three", got)
+	}
+}
+
+// TestAWakeAtTheCapGetsAFullListOfProfiles: platform is left out before the
+// cap, so a wake with more profiles than the cap sees the cap's worth of
+// them, not one fewer because platform took a slot.
+func TestAWakeAtTheCapGetsAFullListOfProfiles(t *testing.T) {
+	d := newProfileDirectory()
+	for i := 0; i < lib.DelegateTargetsMax; i++ {
+		name := "p" + string(rune('a'+i%26)) + string(rune('a'+i/26))
+		d.put(name, &lib.AgentCard{Name: name})
+	}
+	r := TaskRequester{Backend: "discord", Subject: "u1"}
+	got := targetsGateway().delegateTargetsFor(taskRoleWake, r, nil, false, d)
+	if len(got.Targets) != lib.DelegateTargetsMax || got.Truncated || slices.Contains(targetNames(got), targetPlatform) {
+		t.Fatalf("%d targets, truncated=%v, names %v; want all %d profiles, untruncated, no platform", len(got.Targets), got.Truncated, targetNames(got), lib.DelegateTargetsMax)
+	}
+	human := targetsGateway().delegateTargetsFor("", r, nil, false, d)
+	if len(human.Targets) != lib.DelegateTargetsMax || !human.Truncated {
+		t.Fatalf("a human turn: %d targets, truncated=%v; want the cap with platform first, truncated", len(human.Targets), human.Truncated)
 	}
 }
 

@@ -3566,7 +3566,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// A wake the gateway didn't let delegate again runs without the tool, so
 	// it carries none; one it did (WakeDelegate, #6861) carries the list a
 	// human turn by its requester would, checked against the same authors,
-	// without platform (wakeTargets: a wake delegates only to a profile).
+	// without platform (delegateTargetsFor: a wake delegates only to a profile).
 	var extra []lib.Part
 	if ts.Route == nil && (ts.Role != taskRoleWake || ts.WakeDelegate) && ownSession {
 		authors, unknown, approximate := delegateAuthors(rec, ts.Requester)
@@ -3587,8 +3587,8 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 			// it is told there is no one instead.
 			g.log.Info("delegate targets not attached: the record's people pass the author cap before the primer's turns are known", "taskId", taskID)
 			extra = appendWakeNoTargets(extra, ts.Role)
-		} else if part, err := lib.DelegateTargetsPart(wakeTargets(ts.Role, g.delegateTargets(ts.Requester, authors, unknown, g.profiles))); err != nil {
-			g.log.Warn("delegate targets not attached; the session's delegate tool falls back to platform", "taskId", taskID, "err", err)
+		} else if part, err := lib.DelegateTargetsPart(g.delegateTargetsFor(ts.Role, ts.Requester, authors, unknown, g.profiles)); err != nil {
+			g.log.Warn("delegate targets not attached; the session's delegate tool falls back to platform (a wake is told there is no one)", "taskId", taskID, "err", err)
 			extra = appendWakeNoTargets(extra, ts.Role)
 		} else {
 			extra = append(extra, part)
