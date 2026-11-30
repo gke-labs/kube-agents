@@ -487,3 +487,31 @@ func TestACancelledTasksCardStopResultSurvivesAHandover(t *testing.T) {
 		t.Errorf("the artifact's text = %q, want the gateway's card-stop text", text)
 	}
 }
+
+// A relay stub the door holds with its end, for a task whose stream holds no
+// terminal and the record no longer holds as active (the gateway declared it
+// never started, say), is read back with that end, not answered as unknown:
+// the door has the end the stream doesn't.
+func TestAHeldStubWithAnEndTheStreamLacksIsReadBack(t *testing.T) {
+	t.Parallel()
+	r := startA2ADoorRig(t)
+	ctx := context.Background()
+	const taskID = "task-00000000000000dd"
+	key := a2aConversationKey(a2aTestCaller, "ctx-00000000000000dd")
+	if err := r.g.reg.Put(ctx, &SessionRecord{Key: key, ContextID: "ctx-bus-dd", Addressee: "platform", Kind: a2aConversationKind,
+		Tasks: []TaskRef{{ID: taskID, Addressee: "platform"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.g.reg.IndexDoorTask(ctx, taskID, key); err != nil {
+		t.Fatal(err)
+	}
+	r.door.TaskTerminal(key, taskID, lib.StateFailed, TerminalFromGateway, "")
+	got := taskOf(t, r.rpc(t, a2aTestCaller, a2aMethodGet, map[string]any{"id": taskID}))
+	if got.Status.State != lib.StateFailed || got.Metadata["terminalSource"] != string(TerminalFromGateway) {
+		t.Errorf("read back as %q from %v, want the stub's failed from the gateway", got.Status.State, got.Metadata["terminalSource"])
+	}
+	// Still the caller's alone.
+	if data := notHeldData(t, r.rpc(t, a2aTestOtherCaller, a2aMethodGet, map[string]any{"id": taskID})); !data.MayHaveRun {
+		t.Errorf("another caller: data = %+v", data)
+	}
+}

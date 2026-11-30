@@ -944,7 +944,9 @@ Consequences:
   not arise there. A
   `get-credentials` given no `KUBECONFIG` destination also asks for its file
   back and lands it at
-  `${HERMES_HOME:-/opt/data}/.kubeconfigs/kubeconfig_<project>_<cluster>_<location>.yaml`,
+  `${HERMES_HOME:-/opt/data}/.kubeconfigs/kubeconfig_<project>_<cluster>_<location>.yaml`
+  (in `$KUBE_AGENTS_KUBECONFIG_DIR` instead when that is set, as on a profile
+  worker, #7462),
   and prints the `export KUBECONFIG=` and `--context` lines that reach that
   cluster from later commands. It writes the file and the pin only when its
   caller owns `.kubeconfigs`; another caller gets neither, and is told to name
