@@ -261,10 +261,12 @@ too: the verifier holds each equal to the grant's, and the dispatcher copies the
 credential-proxy credential only when the verifier's answer carries `runClaimsChecked`. An older
 verifier's permit runs the task without them (#5624, Track 7). The gateway is the one writer, and
 only once `A2A_MINT_RUN_CLAIMS=true` arms it (off in code, and nothing renders it yet): on a
-profile task a verified human's turn starts it writes `requester` (the turn's backend and the
-sender's install-salted pseudonym), and `interactive: true` on that turn's own root task alone, never
+profile task a verified human's turn starts, through a chat backend or the eval-only inject door,
+it writes `requester` (the turn's backend and the sender's install-salted pseudonym, the same one
+the block's own `requester.subject` carries), and `interactive: true` on that turn's own root task alone, never
 on a child (a delegation from a session, a wake or a profile task). A trigger's run, and every task
-below one, carries none. The task's grant binds the same values, from the one place the gateway works
+below one, carries none, and so does a turn through the A2A doors (their callers are agents) or
+the console (its users share one author). The task's grant binds the same values, from the one place the gateway works
 them out, so the verifier's comparison holds. Unarmed, the block has no `runClaims` key.
 
 **The rule.** A consumer MAY treat `authority.grants` as decision-grade, subject to all
