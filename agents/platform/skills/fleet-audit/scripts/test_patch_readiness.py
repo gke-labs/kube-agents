@@ -94,6 +94,17 @@ NOW = datetime(2026, 1, 15, tzinfo=timezone.utc)
 # stubs it, this way when it does not care what the check finds.
 REPORTER_NEEDLE = "fleet_upgrade_report.py"
 NO_REPORTER = run_of(1, "", "no reporter in this test")
+EMPTY_REGION_QUOTAS = run_of(0, json.dumps({"quotas": []}))
+
+
+def _with_default_quotas(run):
+    """Wrap a legacy test's `run` stub so `regions describe` answers with an
+    empty quota list unless the test models regional quotas explicitly."""
+    def wrapped(argv, **kwargs):
+        if len(argv) >= 4 and argv[:4] == ["gcloud", "compute", "regions", "describe"]:
+            return EMPTY_REGION_QUOTAS
+        return run(argv, **kwargs)
+    return wrapped
 # The crash fallback's reason up to its `({error})` tail: what `CollectFleetTest.fleet` refuses to find.
 PHASE_CRASHED_PREFIX = pr.UNEVALUATED_PHASE_CRASHED.split("{error}")[0]
 _SCRATCH_HOME = tempfile.TemporaryDirectory(prefix="patch-readiness-test-")
@@ -116,11 +127,12 @@ def short(entry: dict) -> str:
     return name if name.startswith(pr.PROJECT_TARGET_PREFIX) else name.rsplit(pr.QUALIFIED_TARGET_SEPARATOR, 1)[-1]
 
 
-def collect_both(project, *, run, now):
+def collect_both(project, *, run, now, default_quotas=True):
     """Both collector phases over one project, as `collect_fleet` runs them:
-    the ten metadata checks, then 3.11 over the result."""
-    entries = pr.collect_project(project, run=run, now=now)
-    pr.collect_upgrade_blocked(project, entries, run=run, now=now)
+    the metadata + surge-quota checks, then 3.11 over the result."""
+    runner = _with_default_quotas(run) if default_quotas else run
+    entries = pr.collect_project(project, run=runner, now=now)
+    pr.collect_upgrade_blocked(project, entries, run=runner, now=now)
     return entries
 
 
@@ -1096,6 +1108,8 @@ class CollectProjectTest(unittest.TestCase):
         responses = {
             "clusters list": run_of(0, json.dumps(clusters)),
             "get-server-config": run_of(0, json.dumps(server_config())),
+            "regions describe": EMPTY_REGION_QUOTAS,
+            "instance-groups managed list": run_of(0, "[]"),
         }
         entries = collect_both("acme", run=self.fake_run(responses), now=NOW)
         pr.attach_fleet_spread(entries)
@@ -1129,6 +1143,8 @@ class CollectProjectTest(unittest.TestCase):
         responses = {
             "clusters list": run_of(0, json.dumps(clusters)),
             "get-server-config": run_of(0, json.dumps(server_config())),
+            "regions describe": EMPTY_REGION_QUOTAS,
+            "instance-groups managed list": run_of(0, "[]"),
         }
         entries = collect_both("acme", run=self.fake_run(responses), now=NOW)
         roster = set(audit_report.audit_target_checks("security-patch-orchestrator", "a"))
@@ -1169,10 +1185,12 @@ class CollectFleetTest(unittest.TestCase):
         self.unmodelled_calls.append(list(argv))
         raise AssertionError(f"unexpected call: {argv}")
 
-    def fleet(self, *args, crash_planted=False, **kwargs):
+    def fleet(self, *args, crash_planted=False, default_quotas=True, **kwargs):
         """`pr.collect_fleet`, then the guard the stubs cannot enforce alone:
         no unmodelled call was made, and no cluster carries the phase-2 crash
         reason unless the test planted the crash."""
+        if default_quotas and "run" in kwargs:
+            kwargs["run"] = _with_default_quotas(kwargs["run"])
         manifest = pr.collect_fleet(*args, **kwargs)
         self.assertEqual(self.unmodelled_calls, [])
         if not crash_planted:
@@ -1349,6 +1367,8 @@ class CollectFleetTest(unittest.TestCase):
         responses = {
             "clusters list": run_of(0, json.dumps(clusters)),
             "get-server-config": run_of(0, json.dumps(server_config())),
+            "regions describe": EMPTY_REGION_QUOTAS,
+            "instance-groups managed list": run_of(0, "[]"),
         }
 
         def run(argv, **kwargs):
@@ -1401,6 +1421,10 @@ class CollectFleetTest(unittest.TestCase):
                 return clusters.get(project, run_of(0, json.dumps([cluster(name=f"{project}-c")])))
             if "get-server-config" in argv:
                 return run_of(0, json.dumps(server_config()))
+            if "regions" in argv and "describe" in argv:
+                return EMPTY_REGION_QUOTAS
+            if "instance-groups" in argv and "managed" in argv and "list" in argv:
+                return run_of(0, "[]")
             self.unmodelled(argv)
 
         return run
@@ -1624,28 +1648,30 @@ class AutopilotNodePoolChecksTest(unittest.TestCase):
 
         entries = collect_both("acme", run=run, now=NOW)
         entry = entries[0]
-        # No cluster shape rules a node-pool check out, so the only slug the
-        # collector ever declares inapplicable is 3.11's, on a cluster with no
-        # upgrade to ask about -- and no slug is both run and declared.
+        # Autopilot clusters declare 3.12 (`upgrade-surge-quota-insufficient`)
+        # inapplicable (Google manages surge quota), and current clusters declare
+        # 3.11 (`upgrade-blocked`) inapplicable -- never any of the ten metadata
+        # checks, and no slug is both run and declared.
         ran = {c["check"] for c in entry["commands"]}
         declared = {c["check"] for c in entry.get("checks_not_applicable") or []}
-        self.assertLessEqual(declared, {pr.UPGRADE_BLOCKED_CHECK})
+        self.assertLessEqual(declared, {pr.UPGRADE_BLOCKED_CHECK, pr.SURGE_QUOTA_CHECK})
         self.assertEqual(declared & ran, set())
         return entry, ran
 
     def test_autopilot_runs_all_four_pool_checks(self):
-        # `collect` holds any declaration to 3.11's slug; the four node-pool
-        # checks run on Autopilot as on a standard cluster.
+        # The four node-pool metadata checks run on Autopilot as on a standard cluster.
         _, ran = self.collect(autopilot=True)
         self.assertTrue(set(self.POOL_CHECKS) <= ran)
 
     def test_a_standard_cluster_is_treated_identically(self):
-        """The whole distinction is gone, so the two shapes now produce the
-        same dispositions -- which is the claim worth pinning, because a
-        divergence that reappears would reappear silently."""
+        """All ten metadata checks produce the same disposition on Autopilot and
+        Standard; only 3.12 (`upgrade-surge-quota-insufficient`) diverges because
+        Google manages Autopilot surge quota."""
         _, ap_ran = self.collect(autopilot=True)
         _, std_ran = self.collect(autopilot=False)
-        self.assertEqual(ap_ran, std_ran)
+        self.assertEqual(ap_ran, std_ran - {pr.SURGE_QUOTA_CHECK})
+        self.assertIn(pr.SURGE_QUOTA_CHECK, std_ran)
+        self.assertNotIn(pr.SURGE_QUOTA_CHECK, ap_ran)
 
     def test_the_checks_actually_read_the_autopilot_fields(self):
         """The point of running them. If GKE ever returns a pool with
@@ -1697,15 +1723,15 @@ class AutopilotNodePoolChecksTest(unittest.TestCase):
         self.assertNotIn("master-behind", ran_no_baseline)
 
     def test_the_run_list_accounts_for_the_whole_roster(self):
-        """An Autopilot cluster owes a disposition for all eleven checks: ten
-        ran rather than being excused, and 3.11 is declared inapplicable
-        because a current cluster has no upgrade whose completion could be
-        blocked."""
+        """An Autopilot cluster owes a disposition for all twelve checks: ten
+        metadata checks ran rather than being excused, 3.11 is declared
+        inapplicable on a current cluster, and 3.12 is declared inapplicable
+        because Google manages Autopilot surge quota."""
         entry, ran = self.collect(autopilot=True)
         roster = set(audit_report.AUDITS["security-patch-orchestrator"].checks)
         declared = {c["check"] for c in entry["checks_not_applicable"]}
-        self.assertEqual(roster - ran, {pr.UPGRADE_BLOCKED_CHECK})
-        self.assertEqual(declared, {pr.UPGRADE_BLOCKED_CHECK})
+        self.assertEqual(roster - ran, {pr.UPGRADE_BLOCKED_CHECK, pr.SURGE_QUOTA_CHECK})
+        self.assertEqual(declared, {pr.UPGRADE_BLOCKED_CHECK, pr.SURGE_QUOTA_CHECK})
 
 
 class UpgradeBlockedTest(unittest.TestCase):
@@ -1759,8 +1785,9 @@ class UpgradeBlockedTest(unittest.TestCase):
         """`collect_both`, with the readiness deadline this suite varies."""
         if deadline is None:
             return collect_both("acme", run=run, now=NOW)
-        entries = pr.collect_project("acme", run=run, now=NOW)
-        pr.collect_upgrade_blocked("acme", entries, run=run, deadline=deadline, now=NOW)
+        runner = _with_default_quotas(run)
+        entries = pr.collect_project("acme", run=runner, now=NOW)
+        pr.collect_upgrade_blocked("acme", entries, run=runner, deadline=deadline, now=NOW)
         return entries
 
     def report_path(self, name="lag", location="us-central1"):
@@ -3483,6 +3510,8 @@ class ManifestComposesWithAuditReportTest(unittest.TestCase):
             "projects list": run_of(0, "acme\n"),
             "clusters list": run_of(0, json.dumps([c])),
             "get-server-config": run_of(0, json.dumps(server_config())),
+            "regions describe": EMPTY_REGION_QUOTAS,
+            "instance-groups managed list": run_of(0, "[]"),
         }
 
         def run(argv, **kwargs):
@@ -3611,6 +3640,10 @@ class DeclaredScopeFromTheToolTest(unittest.TestCase):
                 return run_of(0, json.dumps(clusters))
             if "get-server-config" in joined:
                 return run_of(0, json.dumps(server_config()))
+            if "regions describe" in joined:
+                return EMPTY_REGION_QUOTAS
+            if "instance-groups managed list" in joined:
+                return run_of(0, "[]")
             raise AssertionError(f"unstubbed command: {joined}")
 
         with mock.patch("sys.stderr"):
@@ -3633,6 +3666,139 @@ class DeclaredScopeFromTheToolTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("--scope-projects", proc.stdout)
         self.assertIn("--scope-unread", proc.stdout)
+
+class SurgeQuotaCheckTest(unittest.TestCase):
+    """3.12 `upgrade-surge-quota-insufficient`: regional GCE quota headroom for
+    node-pool surge and blue-green upgrades."""
+
+    def _collect(self, clusters, *, quotas=None, migs=None, quotas_rc=0, quotas_stderr=""):
+        def run(argv, **kwargs):
+            joined = " ".join(argv)
+            if "clusters list" in joined:
+                return run_of(0, json.dumps(clusters))
+            if "get-server-config" in joined:
+                return run_of(0, json.dumps(server_config()))
+            if "regions describe" in joined:
+                if quotas_rc != 0:
+                    return run_of(quotas_rc, "", quotas_stderr)
+                return run_of(0, json.dumps({"quotas": quotas if quotas is not None else []}))
+            if "instance-groups managed list" in joined:
+                return run_of(0, json.dumps(migs if migs is not None else []))
+            raise AssertionError(f"unstubbed: {joined}")
+
+        return pr.collect_project("acme", run=run, now=NOW)
+
+    def test_flags_surge_and_blue_green_shortfalls_on_nodepool_objects(self):
+        c3_pool = pool(
+            "surge-quota-pool",
+            initialNodeCount=1,
+            config={"imageType": "COS_CONTAINERD", "machineType": "c3-standard-176", "diskType": "pd-balanced", "diskSizeGb": 100},
+            upgradeSettings={"strategy": "SURGE", "maxSurge": 1, "maxUnavailable": 0},
+        )
+        bg_pool = pool(
+            "bg-pool",
+            initialNodeCount=2,
+            config={"imageType": "COS_CONTAINERD", "machineType": "n2-standard-8"},
+            upgradeSettings={"strategy": "BLUE_GREEN"},
+        )
+        bg_auto = pool(
+            "bg-auto",
+            initialNodeCount=2,
+            config={"imageType": "COS_CONTAINERD", "machineType": "n2-standard-8"},
+            upgradeSettings={"strategy": "BLUE_GREEN", "blueGreenSettings": {"autoscaledRolloutPolicy": {}}},
+        )
+        reconciling_pool = pool(
+            "upgrading-pool",
+            status="RECONCILING",
+            initialNodeCount=1,
+            config={"imageType": "COS_CONTAINERD", "machineType": "c3-standard-176"},
+            upgradeSettings={"strategy": "SURGE", "maxSurge": 1},
+        )
+        c = cluster(name="prod", location="us-central1-a", node_pools=[c3_pool, bg_pool, bg_auto, reconciling_pool])
+        quotas = [
+            {"metric": "CPUS", "limit": 1000.0, "usage": 192.0},
+            {"metric": "C3_CPUS", "limit": 300.0, "usage": 176.0},
+            {"metric": "N2_CPUS", "limit": 24.0, "usage": 16.0},
+        ]
+        [entry] = self._collect([c], quotas=quotas)
+        found = [cand for cand in entry["candidates"] if cand["check"] == pr.SURGE_QUOTA_CHECK]
+        self.assertEqual([(f["object"], f["severity"]) for f in found], [("NodePool/surge-quota-pool", "major"), ("NodePool/bg-pool", "major")])
+        self.assertFalse(found[0]["impact_authoritative"])
+        self.assertIn("C3_CPUS", found[0]["excerpt"])
+        self.assertIn("N2_CPUS", found[1]["excerpt"])
+        cmd_by_check = {cmd["check"]: cmd["command"] for cmd in entry["commands"]}
+        self.assertIn("gcloud compute regions describe us-central1", cmd_by_check[pr.SURGE_QUOTA_CHECK])
+
+    def test_scale_to_zero_mig_bounds_surge_need_to_zero(self):
+        url = "https://www.googleapis.com/compute/v1/projects/acme/zones/us-central1-a/instanceGroupManagers/gke-prod-zero-grp"
+        zero_pool = pool(
+            "zero-pool",
+            initialNodeCount=2,
+            instanceGroupUrls=[url],
+            config={"imageType": "COS_CONTAINERD", "machineType": "c3-standard-176"},
+            upgradeSettings={"strategy": "SURGE", "maxSurge": 1},
+        )
+        c = cluster(name="prod", location="us-central1-a", node_pools=[zero_pool])
+        quotas = [{"metric": "C3_CPUS", "limit": 300.0, "usage": 250.0}]
+        migs = [{"selfLink": url, "targetSize": 0}]
+        [entry] = self._collect([c], quotas=quotas, migs=migs)
+        self.assertEqual([cand for cand in entry["candidates"] if cand["check"] == pr.SURGE_QUOTA_CHECK], [])
+
+    def test_autopilot_declares_surge_quota_not_applicable(self):
+        c = cluster(name="ap", location="us-central1", autopilot=True)
+        [entry] = self._collect([c], quotas=[{"metric": "CPUS", "limit": 1.0, "usage": 1.0}])
+        self.assertNotIn(pr.SURGE_QUOTA_CHECK, {cmd["check"] for cmd in entry["commands"]})
+        self.assertNotIn(pr.SURGE_QUOTA_CHECK, {u["check"] for u in entry.get("checks_unevaluated", [])})
+        na = {item["check"]: item["reason"] for item in entry.get("checks_not_applicable", [])}
+        self.assertIn(pr.SURGE_QUOTA_CHECK, na)
+        self.assertIn("Autopilot", na[pr.SURGE_QUOTA_CHECK])
+
+    def test_failed_region_quotas_read_degrades_to_checks_unevaluated(self):
+        c = cluster(name="prod", location="us-central1-a")
+        with mock.patch("sys.stderr"):
+            [entry] = self._collect([c], quotas_rc=1, quotas_stderr="PERMISSION_DENIED: compute.regions.get")
+        self.assertNotIn(pr.SURGE_QUOTA_CHECK, {cmd["check"] for cmd in entry["commands"]})
+        uneval = {item["check"]: item["reason"] for item in entry.get("checks_unevaluated", [])}
+        self.assertIn(pr.SURGE_QUOTA_CHECK, uneval)
+        self.assertIn("PERMISSION_DENIED", uneval[pr.SURGE_QUOTA_CHECK])
+
+    def test_upgrade_blocked_defers_surge_quota_blocks_and_unknowns_to_check_3_12(self):
+        # 3.11 must not duplicate a surge-capacity quota finding already owned by 3.12.
+        readiness = {
+            "status": "blocked",
+            "pdbs": {"blocking": []},
+            "skew": {"blocking": [], "unknown": []},
+            "maintenance": {"blocking_exclusions": [], "undecided_exclusions": []},
+            "rule_blocking": [
+                {"rule": "surge-capacity", "finding": "quota", "holds": "node-pool", "text": "pool p shortfall"},
+            ],
+            "unknown": [
+                {"rule": "surge-capacity", "finding": "quota", "can_block": True, "holds": "node-pool", "reason": "region_quotas not read (denied)"},
+            ],
+        }
+        self.assertEqual(pr._rule_blocks(readiness), [])
+        self.assertEqual(pr._rule_unknowns(readiness), [])
+        entry = {
+            "name": "acme/us-central1-a/prod",
+            "_bare_name": "prod",
+            "location": "us-central1-a",
+            "project": "acme",
+            "outcome": "collected",
+            "commands": [{"check": c, "command": "gcloud container clusters list --project acme --format json"} for c in pr.BEHIND_CHECKS],
+            "candidates": [{"check": pr.MASTER_BEHIND_CHECK, "object": "Cluster/prod", "severity": "major", "excerpt": "1.32.2-gke.100 is a minor behind 1.33.1-gke.100"}],
+        }
+
+        def fake_reporter(argv, **kwargs):
+            out = argv[argv.index("--output") + 1]
+            with open(out, "w", encoding="utf-8") as handle:
+                json.dump({"narrowed_to": ["us-central1-a/prod"], "members": [{"project": "acme", "location": "us-central1-a", "cluster": "prod", "readiness": readiness}]}, handle)
+            return run_of(0, "")
+
+        pr.collect_upgrade_blocked("acme", [entry], run=fake_reporter, now=NOW)
+        self.assertEqual([c for c in entry["candidates"] if c["check"] == pr.UPGRADE_BLOCKED_CHECK], [])
+        self.assertIn(pr.UPGRADE_BLOCKED_CHECK, {c["check"] for c in entry["commands"]})
+        self.assertEqual(entry.get("checks_unevaluated", []), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -229,8 +229,10 @@ jsonpath projection; StorageClasses and PersistentVolumes), plus
 `gcloud logging read` over the Admin Activity log when a registered rule reads
 it; the saved report names those objects, pods and nodes among them, and a
 fail-closed webhook with no reachable backend names its configuration and its
-Service, which is tenant-written text, so the entry declares `risk: high` as
-`stall-watch` does. A project
+Service, which is tenant-written text, and the chat message names the first
+budget, webhook configuration, maintenance exclusion, node pool or readiness
+rule that blocks each blocked cluster it lists, so the entry declares
+`risk: high` as `stall-watch` does. A project
 spelled by its number is keyed by the id `gcloud projects describe` resolves,
 learned on its first table run. A number the credential cannot resolve is
 never a key, so its clusters earn no report until it resolves: when nothing
@@ -245,8 +247,8 @@ project at all, a ledger it refuses to overwrite, and an agent image missing the
 report script end the same way. A failure a retry may clear (a timeout, a
 sandbox that failed) says instead that it tries again tomorrow, or at its next
 scheduled run when its roster entry is not daily;
-beside projects that were keyed, the table is partial, posted once with the
-reason, and the ledger's `table_errors` keeps it. The remedy is
+beside projects that were keyed, the table is partial, posted once naming the
+project, with the reason in its log line, and the ledger's `table_errors` keeps it. The remedy is
 `resourcemanager.projects.get` on the credential (every read role the install
 binds carries it, as `cluster_agent_reconcile.py` relies on, so a credential
 without it is a custom grant) or the project id in place of the number
@@ -269,10 +271,20 @@ writes the files on this side, under `<agent home>/upgrade-readiness/`:
 `reports/<version>/`, with `latest.md` pointing at the newest, the ten newest
 kept per version and a retired version's directory removed with it. Each run starts
 from an empty rollout record, so a saved report's progress table is a
-first-run baseline, not a week-over-week comparison. Its stdout, one line per
-report with the pending clusters, the blocked ones, and the file's path on the
-gateway pod, is what `deliver: "chat"` posts; the agent's own tools run in the
-sandbox and cannot open that path, which is why the line carries the verdicts.
+first-run baseline, not a week-over-week comparison. Its stdout is what
+`deliver: "chat"` posts, in plain words: per report, a bold headline that
+counts the clusters not ready for the version yet (or the ready ones, when
+none is blocked), one line per blocked cluster naming the first thing that
+blocks it and the fix where its kind has one (five, fewer when the whole post
+would pass the 1,900 bytes the A2A gateway posts as one message, then a count),
+how many more are ready or could not be fully checked, and the date the next
+report is due. The reports come first, then the lines about reads that
+failed, then the notices. The agent's own tools run in
+the sandbox and cannot open the saved report, which is why the message
+carries the verdicts and the reasons. Each line's technical twin, with the
+pending clusters, the reasons and remedies per project and the report's path
+on the gateway pod, goes to `logs/upgrade_readiness_watch.log` under the agent
+home.
 `--dry-run` prints what a tick would do and changes nothing, the failure
 marker included.
 
@@ -286,10 +298,10 @@ hour Hermes gives a `no_agent` script: the version table and the readiness
 runs go project by project, the table within the first fifteen minutes and the
 readiness runs with the rest, each run gets what its share has left, a project
 the budget cannot reach or finish is left unread and named: the partial-table
-line names each project with a read error and its reason (the budget, the
-sandbox's error, a failed listing, an unresolved project number, a refusal under the
+line names the projects, or the locations in them, with a read error (six, then a count), and its log line the reason for each (the budget, the
+sandbox's error, a failed listing or a location's server config, an unresolved project number, a refusal under the
 declared scope with the install's remedy), the
-ledger's `table_errors` keeps the last tick's, and a version's own line names
+ledger's `table_errors` keeps the last tick's, and a version's own line, or its log line, names
 the project whose readiness run was not started or was cut short (a version
 none of whose projects ran is not recorded and is retried tomorrow),
 and each sweep runs the projects least recently run first, so a budget that
@@ -301,7 +313,8 @@ that still pended it and none does, or a readiness run (which lists every
 cluster of its project, reached by the table or not) showed every cluster
 pending it as no longer below it, a report that
 graded none of a version's pending clusters is written but not recorded (the
-chat line says "none graded" and the version is tried again tomorrow), and the
+chat line says the clusters could not be read, and that it tries again tomorrow or that an admin
+must act first), and the
 weekly comparison carries ten minutes of slack so the tick's own drift cannot
 push a refresh to day eight. A partial table, an ungraded version or a failed
 tick is announced once, not daily: the ledger keeps what was announced (the
@@ -329,7 +342,7 @@ environment knobs (`UPGRADE_READINESS_REFRESH_DAYS`, `_PROJECTS`,
 ## `upgrade-readiness-weekly-review` and `upgrade-readiness-weekly-brief` are one Saturday in two jobs
 
 The daily watch reads a cluster only while a release channel offers it a version it is below, and
-posts one line per report. The weekly pair reads every cluster of the roster's projects whatever its
+posts one short message a tick, a few lines per report. The weekly pair reads every cluster of the roster's projects whatever its
 version (a declared scope refuses a project outside it), and ends in one message a person reads.
 
 `upgrade-readiness-weekly-review` (`0 6 * * 6`) is a `no_agent` script on this pod. It runs the
@@ -371,7 +384,8 @@ nothing on success: the brief speaks for the week and the queue for each finding
 not read is one line naming it; a batch the findings queue refused, or a sandbox copy that failed,
 is one line each, since both leave the week's findings where the brief cannot act on them; a
 failure of the run is one line, once per distinct failure (numbers aside), with the recovery line
-on the next clean run. The entry declares `risk: high` as the watch does: the budget, pool, exclusion and webhook names it reads are tenant-written, and they reach the queue, the report, the sandbox copy and, by queue id and object name, the brief in chat.
+on the next clean run; a record it cannot write is said every run. Each line is plain words; the reasons per project, the queue's refusals and
+the copy's error go to `logs/upgrade_readiness_review.log` under the agent home. The entry declares `risk: high` as the watch does: the budget, pool, exclusion and webhook names it reads are tenant-written, and they reach the queue, the report, the sandbox copy and, by queue id and object name, the brief in chat.
 
 `upgrade-readiness-weekly-brief` (`0 7 * * 6`, an hour after the review starts and past its
 budget) is the model turn, and the reason the pair is not one job: the review can rank by rubric
@@ -493,8 +507,9 @@ returned an error (<cause>)`), never named, and marks its project's episode as
 failed as a whole. Clusters only the budget kept from being read are
 not a failure: they post nothing, keep their findings, and are listed under
 the report's "Not Reached This Run". The partial-scan line posts when a project fails that
-has no open episode, and names the projects that failed in that run, up to
-six and then "+N more". An episode remembers the clusters that failed, and
+has no open episode, naming the projects that failed in that run, up to
+six and then "+N more", while the per-project summary goes to
+`logs/leeway_watch.log` under the agent home. An episode remembers the clusters that failed, and
 whether the project failed as a whole (its cluster list could not be read, or
 an error row matched none of its clusters). It closes once each remembered
 cluster has read cleanly since or left its project's list and, for a project
@@ -504,14 +519,17 @@ closed, and a project that leaves the sweep drops its episode without a line.
 A ledger from before per-project episodes has its signature of error kinds
 read in the first run after the upgrade and then removed, without a line: a
 project failing in that run with a kind the signature holds opens its episode
-silently, and one failing with another kind posts. A run in which no call
-returned fails the tick with one fixed sentence that names no project and no
-count, only whether the reads timed out, failed, or both; while the tick keeps
+silently, and one failing with another kind posts. When a tick fails, it posts
+one plain line ("**The topology skew check didn't run today.**" or "**The
+topology skew check didn't finish today.**" on a write failure, why, and
+whether it tries again tomorrow — or at its next scheduled run — or needs an
+admin to fix it) with the raw detail in `logs/leeway_watch.log`, keyed on the
+plain reason in `last-failure.txt` until the next clean tick posts the
+recovery, and exits 0 on every path so the scheduler never replaces the line
+with its own retry promise. A run in which no call
+returned says only whether the reads timed out, failed, or both; while the tick keeps
 failing it keeps the kinds the last line named, so it does not change with the
-rotation and posts once. A run of one project whose list failed, or whose one
-call held every cluster, keeps that project's message; under
-`LEEWAY_WATCH_CLUSTERS`, one call that held every cluster keeps that call's
-own error. A finding on a cluster its project no longer lists
+rotation and posts once. A finding on a cluster its project no longer lists
 retires once that list was read.
 `unknown`-cause topology findings at their pigeonhole floor
 (`observedSkew - minAchievableSkew < 1`) are suppressed before gating so
@@ -522,7 +540,10 @@ alerts once per refresh window. `LEEWAY_WATCH_MIN_SEVERITY`,
 `LEEWAY_WATCH_MIN_EXCESS_OVER_FLOOR`, and `LEEWAY_WATCH_REFRESH_DAYS` set the
 scheduled sweep's alert thresholds and re-post interval from the `PlatformAgent` CR's
 `spec.deployment.env` (the operator's allowlist carries them), and also work
-on runs started by hand in the pod with `--dry-run`. `LEEWAY_WATCH_CLUSTERS`,
+on runs started by hand in the pod with `--dry-run`, which previews the exact
+due and cleared chat messages prefixed with `dry run (nothing posted):` (and
+prints a failing tick's raw detail to stderr) without touching the ledger,
+reports, failure marker or log. `LEEWAY_WATCH_CLUSTERS`,
 `LEEWAY_WATCH_PROJECTS` and `LEEWAY_WATCH_HOME` are not carried, so they apply
 only to runs started by hand. The report's
 topology findings (`leeway.contract_violated`, `leeway.placement_drift`,
@@ -538,7 +559,9 @@ or its `severity` escalates, or when its 7-day refresh window
 message opens with a bold headline ("**2 pod placement problems on 2 clusters
 (1 new, 1 still open)**"), names up to three of them, most severe first, by
 workload, zone, compute class or node pool (named as one) and cluster, with
-leeway's cause in plain words (`CAUSE_PHRASES` in the script) and a share
+leeway's cause in plain words (`CAUSE_PHRASES` in the script; where leeway
+marks the fix `platform_managed`, as on kube-dns, the item says the addon
+manager can undo edits to it) and a share
 where there is one (a workload's pods or a node pool's nodes in one zone, a
 compute class's time on its last machine choice), adds "and N more" past that, and ends by pointing at the agent for
 fixes and with the date its findings are next posted if still open.
@@ -547,7 +570,8 @@ Resolved findings on cleanly scanned (`status: "ok"`) clusters are retired
 under their own headline in the same post ("**1 pod placement problem has
 cleared**", then up to three names), while clusters whose scan failed or that
 were not reached retain their ledger entries so transient errors do not erase
-state and re-page tomorrow. Lines about the scan itself follow the headlines. A run
+state and re-page tomorrow. Lines about the scan itself follow the headlines in
+plain text. A run
 with a finding due writes and publishes its own report, partial or not. The
 JSON report carries a `coverage` block: `clusters_swept`, `clusters_read`, and
 the projects `not_reached` or with `scan_errors` this run (each with its
@@ -561,7 +585,8 @@ or clusters not reached hold it back. So on a fleet too big for one run,
 keep the previous report. When `NATS_URL` is set, the watch also writes the
 JSON report it just saved to the `topology-skew`
 (`a2a.topics.agent.platform.topology-skew`) blackboard topic; if that write
-fails, it warns once in chat and retries with `latest.json` on a later run
+fails, it logs the error and remediation commands to
+`logs/leeway_watch.log`, and retries silently with `latest.json` on a later run
 that reads every project in full without a failure, until the write recovers.
 A report too large for one bus message (NATS's 1 MiB `max_payload`, less 64
 KiB held back for the envelope and encoding slack) is published capped: the
@@ -1047,6 +1072,29 @@ For `kind: "cron"`, `cron/jobs.py` sets `display` to the raw expression
 back to `display` only for interval jobs — which neither roster has. So `display`
 is a second copy of `expr` that can rot silently. Keep the two identical.
 
+## Suspending jobs on one install
+
+An install turns shipped jobs off without a new image through `PlatformAgent`
+`spec.schedules` (`suspendAll` and per-id `overrides`). The operator renders it
+into `KUBE_AGENTS_BUILTIN_SCHEDULES` on the gateway container, and the
+entrypoint passes that to `profile_scaffold.py --cron-suspend` in the platform
+scaffold and force-sync steps. `suspend_cron_jobs` then writes `enabled: false`
+on each suspended job this roster ships, in the same write as the merge. It is
+the one exception to "the image wins every key it ships": a volume can hold
+`enabled: false` for a job this file enables. It can only hold a job off, and
+it never touches a job this file does not ship.
+
+An on-demand run turns a suspended job on: `cron.jobs.trigger_job` writes
+`enabled: true`. `agents/chat/scripts/cron_suspend_policy.py` runs in
+`profile-cron-tick` on every tick and writes `enabled: false` again, with the
+same `suspend_cron_jobs` rule, once the job carries no `manual_run_at` and no
+live `fire_claim`. Hermes removes both when the run completes, so the requested
+run happens once. A requested run that never completes leaves `manual_run_at`
+in place, and the job stays on until a later run completes. The record does
+not say why a job is on, so `hermes cron resume` on a suspended job is undone
+at the next tick as well. Under `platformFrontDoor`, where `profile-cron-tick`
+never fires, none of this runs.
+
 ## Retiring a watchdog
 
 `profile_scaffold.merge_cron_store` adds and overwrites but never prunes.
@@ -1149,8 +1197,8 @@ rule outlives the memory of why:
   in-flight note per stream on the sandbox pod's own volume, at
   `/opt/data/scratch/inflight_<audit>.json` in that pod (the script runs in
   the sandbox shell, whose `/opt/data` is its own PVC, not the gateway volume
-  this README otherwise calls "the volume"), holding the stream id and a start
-  time, honoured for two hours and removed by a `finish` that published or
+  this README otherwise calls "the volume"), holding the stream id, a start
+  time and the run id, honoured for two hours and removed by a `finish` that published or
   died (exit 0 or 1); `finish --dry-run` and a `finish` that exited 2 keep it,
   so a note beside a rejected document is a live run, not a stale one. The note spans one
   `start`-`finish` pair, so a multi-repository loop reclaims it at each
@@ -1206,7 +1254,11 @@ last scheduled run's stored document when the collector manifest digests the
 same, which is what spares a static fleet the by-hand drafting every day. It
 is in the prompt and not in the SOP, because a scheduled run and an on-demand
 run read the same SOP: an SOP that passed the flag would let every on-demand
-run of its stream go silent, or be closed from a stored document.
+run of its stream go silent, or be closed from a stored document. `start`
+needs no flag: it marks the run's run-start record scheduled by itself, for a
+Hermes cron run or a profile task under a builtin schedule's trigger, so a
+reader can tell a scheduled run that did not finish from an on-demand one
+([report store design §5](../../../docs/designs/fleet-audit-report-store.md#5-liveness)).
 `test_every_audit_cron_prompt_passes_scheduled_to_finish` in
 `../skills/fleet-audit/scripts/test_audit_report.py` checks that each audit
 prompt has the phrase `pass --scheduled to precheck and finish` (`pass

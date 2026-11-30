@@ -25,6 +25,41 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
 )
 
+const (
+	serverReadyTimeout    = 30 * time.Second
+	jetStreamOpTimeout    = 15 * time.Second
+	pollUntilTimeout      = 30 * time.Second
+	pollUntilInterval     = 20 * time.Millisecond
+	envPollUntilTimeout   = "A2A_TEST_POLL_TIMEOUT"
+	connectTestAttempts   = 3
+	connectTestRetryDelay = 100 * time.Millisecond
+)
+
+// pollUntilTimeoutFor returns the polling deadline for pollUntil, reading an
+// optional positive duration from A2A_TEST_POLL_TIMEOUT so heavily loaded
+// parallel runs can widen the wait without changing the 30s default.
+func pollUntilTimeoutFor() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv(envPollUntilTimeout)); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return pollUntilTimeout
+}
+
+// isTransientDialTimeout reports whether err is a transient loopback dial or
+// handshake timeout when hundreds of embedded NATS servers start in parallel.
+func isTransientDialTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, nats.ErrTimeout) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "operation timed out") || strings.Contains(msg, "i/o timeout")
+}
+
 // ---- harness ----------------------------------------------------------
 
 func startServer(t *testing.T) *natsserver.Server {
@@ -42,19 +77,54 @@ func startServer(t *testing.T) *natsserver.Server {
 		t.Fatalf("NewServer: %v", err)
 	}
 	go s.Start()
-	if !s.ReadyForConnections(10 * time.Second) {
+	if !s.ReadyForConnections(serverReadyTimeout) {
 		t.Fatal("nats-server not ready")
 	}
 	t.Cleanup(s.Shutdown)
 	return s
 }
 
+// retryTransientDial calls dial up to connectTestAttempts times, sleeping
+// connectTestRetryDelay between attempts when dial fails with a transient
+// loopback timeout.
+func retryTransientDial[T any](dial func() (T, error)) (T, error) {
+	var zero T
+	var lastErr error
+	for attempt := 0; attempt < connectTestAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(connectTestRetryDelay)
+		}
+		conn, err := dial()
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if !isTransientDialTimeout(err) {
+			return zero, err
+		}
+	}
+	return zero, lastErr
+}
+
 // connectTest dials a test's own nats-server with the product's dial bound
-// (lib.DialTimeout) rather than nats.go's 2s default: the package's tests run
-// in parallel under -race, where a loopback dial can take longer than that,
-// and a test that fails on a slow dial is a flake, not a finding.
+// (lib.DialTimeout) rather than nats.go's 2s default, and retries transient
+// loopback dial timeouts: the package's tests run in parallel under -race,
+// where a loopback dial can time out transiently when hundreds of servers
+// start at once, and a test that fails on a slow dial is a flake, not a
+// finding.
 func connectTest(url string, opts ...nats.Option) (*nats.Conn, error) {
-	return nats.Connect(url, append([]nats.Option{nats.Timeout(lib.DialTimeout)}, opts...)...)
+	dialOpts := append([]nats.Option{nats.Timeout(lib.DialTimeout)}, opts...)
+	return retryTransientDial(func() (*nats.Conn, error) {
+		return nats.Connect(url, dialOpts...)
+	})
+}
+
+// connectClientTest wraps lib.Connect with the same transient dial-timeout
+// retry as connectTest for test rig setup.
+func connectClientTest(ctx context.Context, url string, opts ...lib.ClientOption) (*lib.Client, error) {
+	return retryTransientDial(func() (*lib.Client, error) {
+		return lib.Connect(ctx, url, opts...)
+	})
 }
 
 // provision creates the TASKS stream and the session-state and cap buckets
@@ -70,7 +140,7 @@ func provision(t *testing.T, url string) {
 	if err != nil {
 		t.Fatalf("jetstream: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), jetStreamOpTimeout)
 	defer cancel()
 	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
 		Name:      lib.TasksStream,
@@ -139,12 +209,12 @@ func deleteTasksStream(t *testing.T, url string) {
 		t.Fatalf("jetstream: %v", err)
 	}
 	waitFor(t, "the relay durable to bind", func() bool {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), jetStreamOpTimeout)
 		defer cancel()
 		_, err := js.Consumer(ctx, lib.TasksStream, relayDurable)
 		return err == nil
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), jetStreamOpTimeout)
 	defer cancel()
 	if err := js.DeleteStream(ctx, lib.TasksStream); err != nil {
 		t.Fatalf("delete TASKS: %v", err)
@@ -237,8 +307,11 @@ type fakeAdapter struct {
 	verified []string
 	// feedbacks records every PostMessage's feedback mark, when it has one,
 	// and markedTexts the text each marked post carried.
-	feedbacks   []string
-	markedTexts []string
+	feedbacks []string
+	// editFeedbacks records every EditMessage's feedback mark, when it has
+	// one: a whole answer taken on the task's line.
+	editFeedbacks []string
+	markedTexts   []string
 	// takesTerminals makes PostTerminal record the terminal in terminals, as
 	// the console adapter publishes a terminal frame; without it the fake
 	// answers errNoTerminalFrames, as a chat backend would.
@@ -395,6 +468,9 @@ func (a *fakeAdapter) EditMessage(conversation, messageID string, m OutMessage) 
 	if m.Stop != "" {
 		a.stopLines = append(a.stopLines, fakePost{conversation, messageID, m.Text})
 	}
+	if m.Feedback != "" {
+		a.editFeedbacks = append(a.editFeedbacks, m.Feedback)
+	}
 	a.mu.Unlock()
 	return nil
 }
@@ -549,12 +625,12 @@ func startRigWithLogger(t *testing.T, tweak func(*Config), logger *slog.Logger) 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	client, err := lib.Connect(ctx, url, lib.WithName("gateway-test"), lib.WithAgreementPolicy(SupervisorAgreement(nil)))
+	client, err := connectClientTest(ctx, url, lib.WithName("gateway-test"), lib.WithAgreementPolicy(SupervisorAgreement(nil)))
 	if err != nil {
 		t.Fatalf("gateway client: %v", err)
 	}
 	t.Cleanup(client.Close)
-	bus, err := lib.Connect(ctx, url, lib.WithName("executor-test"))
+	bus, err := connectClientTest(ctx, url, lib.WithName("executor-test"))
 	if err != nil {
 		t.Fatalf("executor client: %v", err)
 	}
@@ -576,18 +652,19 @@ func startRigWithLogger(t *testing.T, tweak func(*Config), logger *slog.Logger) 
 		t.Fatalf("New: %v", err)
 	}
 	go func() { _ = g.Run(ctx) }()
+	waitFor(t, "the relay to bind", g.relayBound.Load)
 
 	return &rig{g: g, adapter: adapter, client: client, bus: bus, url: url}
 }
 
-// pollUntil retries cond for up to ten seconds and reports whether it held.
+// pollUntil retries cond for up to pollUntilTimeoutFor() and reports whether it held.
 func pollUntil(cond func() bool) bool {
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(pollUntilTimeoutFor())
 	for time.Now().Before(deadline) {
 		if cond() {
 			return true
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(pollUntilInterval)
 	}
 	return false
 }
@@ -1223,8 +1300,9 @@ func TestTasklessActiveTaskInsideGraceStillSteers(t *testing.T) {
 }
 
 // TestTasklessHealPersistsAcrossCapRefusal: the release is written when the
-// heal fires, not at the end of the turn — a Delegate refused at the session
-// cap returns before the end-of-turn write, and the conversation must not be
+// heal fires, not at the end of the turn — a Delegate parked at the session
+// cap returns before the end-of-turn write, as a refused one does, and the
+// conversation must not be
 // told it is released while the record still says otherwise.
 func TestTasklessHealPersistsAcrossCapRefusal(t *testing.T) {
 	r, spawn := startRigWithSpawnerCap(t, "platform", 1, nil)
@@ -1234,14 +1312,7 @@ func TestTasklessHealPersistsAcrossCapRefusal(t *testing.T) {
 
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group",
 		AuthorID: "1001", MessageID: "t-3", Text: "Delegate: write a haiku about otters"}
-	waitFor(t, "cap refusal posted", func() bool {
-		for _, p := range r.adapter.postTexts() {
-			if strings.Contains(p, "cap 1") {
-				return true
-			}
-		}
-		return false
-	})
+	waitFor(t, "the turn queued at the cap", postedContaining(r, "**queued**"))
 	rec, err := r.g.reg.Get(context.Background(), conv)
 	if err != nil || rec == nil {
 		t.Fatal(err)
@@ -1387,6 +1458,18 @@ type fakeSpawner struct {
 	// started is each pod's start time for PodStarted; startedErr fails it.
 	started    map[string]time.Time
 	startedErr error
+	// warm is what WarmPods lists; warmSpawns records SpawnWarm's names,
+	// each added to warm as a pod not yet Ready; warmSpawnErr fails
+	// SpawnWarm and warmErr fails WarmPods.
+	warm         []warmPod
+	warmSpawns   []string
+	warmSpawnErr error
+	warmErr      error
+	// liveSpawns makes each spawn count in live, as the pod it creates
+	// would in the cluster, and maxLive the most live has been since; the
+	// session-cap line's tests free a slot by lowering live.
+	liveSpawns bool
+	maxLive    int
 }
 
 func (s *fakeSpawner) Reusable(_ context.Context, podName string) (bool, error) {
@@ -1461,6 +1544,10 @@ func (s *fakeSpawner) Spawn(_ context.Context, rec *SessionRecord, taskID, _ str
 		return "", s.spawnErr
 	}
 	s.spawns = append(s.spawns, fakeSpawn{Session: rec.BusSession, TaskID: taskID, OriginSeq: originSeq})
+	if s.liveSpawns {
+		s.live++
+		s.maxLive = max(s.maxLive, s.live)
+	}
 	return rec.BusSession, nil
 }
 
@@ -1555,12 +1642,12 @@ func startRigWithSpawnerAdapter(t *testing.T, defaultAddressee string, maxSessio
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	client, err := lib.Connect(ctx, url, lib.WithName("gateway-test"), lib.WithAgreementPolicy(SupervisorAgreement(nil)))
+	client, err := connectClientTest(ctx, url, lib.WithName("gateway-test"), lib.WithAgreementPolicy(SupervisorAgreement(nil)))
 	if err != nil {
 		t.Fatalf("gateway client: %v", err)
 	}
 	t.Cleanup(client.Close)
-	bus, err := lib.Connect(ctx, url, lib.WithName("executor-test"))
+	bus, err := connectClientTest(ctx, url, lib.WithName("executor-test"))
 	if err != nil {
 		t.Fatalf("executor client: %v", err)
 	}
@@ -1593,6 +1680,7 @@ func startRigWithSpawnerAdapter(t *testing.T, defaultAddressee string, maxSessio
 	}
 	ran := make(chan struct{})
 	go func() { _ = g.Run(ctx); close(ran) }()
+	waitFor(t, "the relay to bind", g.relayBound.Load)
 
 	return &rig{g: g, adapter: adapter, client: client, bus: bus, url: url, logs: logs, stop: cancel, ran: ran}, spawn
 }
@@ -1634,7 +1722,7 @@ func restartRigWith(t *testing.T, r *rig, wrap func(*fakeAdapter) Adapter, opts 
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	client, err := lib.Connect(ctx, r.url, lib.WithName("gateway-test-2"), lib.WithAgreementPolicy(SupervisorAgreement(nil)))
+	client, err := connectClientTest(ctx, r.url, lib.WithName("gateway-test-2"), lib.WithAgreementPolicy(SupervisorAgreement(nil)))
 	if err != nil {
 		t.Fatalf("gateway client: %v", err)
 	}
@@ -2387,8 +2475,8 @@ func TestSessionCommandOnSessionDefaultChangesNothing(t *testing.T) {
 	}
 }
 
-// TestSessionCommandWithTextHonoursTheCap: a refused first turn leaves no
-// half-written record - the cap post is the only reply.
+// TestSessionCommandWithTextHonoursTheCap: a first turn parked at the cap
+// leaves no half-written record - the queued notice is the only reply.
 func TestSessionCommandWithTextHonoursTheCap(t *testing.T) {
 	r, spawn := startRigWithSpawnerCap(t, "platform", 1, nil)
 	spawn.mu.Lock()
@@ -2396,7 +2484,7 @@ func TestSessionCommandWithTextHonoursTheCap(t *testing.T) {
 	spawn.mu.Unlock()
 	conv := "discord:g1/thread-s8"
 	sessionRigTurn(r, conv, "s-170", "/session first task")
-	waitFor(t, "cap refusal", postedContaining(r, "not started: 1 session worker is already running (cap 1)"))
+	waitFor(t, "the turn queued at the cap", postedContaining(r, "**queued**"))
 	if got := len(spawn.calls()); got != 0 {
 		t.Fatalf("spawned %d past the cap", got)
 	}
@@ -3845,5 +3933,24 @@ func TestFeedbackWithTextWhileATaskRunsIsASteer(t *testing.T) {
 	}
 	if postedContaining(r, chattext.FeedbackFormURL)() {
 		t.Fatal("the links notice was posted for a /feedback follow-up")
+	}
+}
+
+func TestPollUntilTimeoutForReadsEnvOverride(t *testing.T) {
+	t.Setenv(envPollUntilTimeout, "")
+	if got := pollUntilTimeoutFor(); got != pollUntilTimeout {
+		t.Fatalf("default pollUntilTimeoutFor() = %v, want %v", got, pollUntilTimeout)
+	}
+
+	t.Setenv(envPollUntilTimeout, "45s")
+	if got := pollUntilTimeoutFor(); got != 45*time.Second {
+		t.Fatalf("override pollUntilTimeoutFor() = %v, want 45s", got)
+	}
+
+	for _, bad := range []string{"not-a-duration", "0s", "-5s"} {
+		t.Setenv(envPollUntilTimeout, bad)
+		if got := pollUntilTimeoutFor(); got != pollUntilTimeout {
+			t.Fatalf("pollUntilTimeoutFor() with %q = %v, want default %v", bad, got, pollUntilTimeout)
+		}
 	}
 }

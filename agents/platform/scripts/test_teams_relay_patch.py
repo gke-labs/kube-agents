@@ -11,6 +11,16 @@ import urllib.error
 from pathlib import Path
 from unittest import mock
 
+_TYPING_PRIMARY_CONVERSATION_ID = "conv-1"
+_TYPING_SECONDARY_CONVERSATION_ID = "conv-2"
+_TYPING_TO_THREAD_PATCH_TARGET = "teams_relay_patch.asyncio.to_thread"
+_TYPING_TIMEOUT_ATTR = "TEAMS_TYPING_REQUEST_TIMEOUT_SECONDS"
+_LOOP_DEFAULT_EXECUTOR_ATTR = "_default_executor"
+_TYPING_WORKER_WAIT_SECONDS = 5.0
+_TYPING_CANCEL_TIMEOUT_SECONDS = 0.01
+_TYPING_SHORT_DEADLINE_SECONDS = 0.05
+_TYPING_DEADLINE_EXPIRY_SLEEP_SECONDS = 0.01
+
 
 def _register_fake_modules():
     if "gateway.platform_registry" in sys.modules:
@@ -1321,36 +1331,82 @@ class TestTeamsRelayPatch(unittest.IsolatedAsyncioTestCase):
 
         teams_relay_patch.install()
         adapter = PlatformRegistry().create_adapter("teams")
-        release = {"conv-1": threading.Event(), "conv-2": threading.Event()}
-        release["conv-2"].set()
+        entered = {
+            _TYPING_PRIMARY_CONVERSATION_ID: threading.Event(),
+            _TYPING_SECONDARY_CONVERSATION_ID: threading.Event(),
+        }
+        release = {
+            _TYPING_PRIMARY_CONVERSATION_ID: threading.Event(),
+            _TYPING_SECONDARY_CONVERSATION_ID: threading.Event(),
+        }
+        release[_TYPING_SECONDARY_CONVERSATION_ID].set()
+        self.addCleanup(release[_TYPING_PRIMARY_CONVERSATION_ID].set)
+        finished = []
         calls = []
+        real_to_thread = asyncio.to_thread
+
+        async def track_to_thread(func, /, *args, **kwargs):
+            done = threading.Event()
+            finished.append(done)
+
+            def run_worker():
+                try:
+                    return func(*args, **kwargs)
+                finally:
+                    done.set()
+
+            return await real_to_thread(run_worker)
 
         def slow_urlopen(req, timeout=None):
             del timeout
             conv = json.loads(req.data)["endpoint"].split("/")[2]
             calls.append(conv)
-            release[conv].wait(5)
+            entered[conv].set()
+            release[conv].wait(_TYPING_WORKER_WAIT_SECONDS)
             resp = mock.MagicMock()
             resp.read.return_value = b"{}"
             resp.__enter__.return_value = resp
             return resp
 
         meta = {"serviceUrl": "https://smba.trafficmanager.net/teams/"}
-        with mock.patch("urllib.request.OpenerDirector.open", side_effect=slow_urlopen):
+        with (
+            mock.patch("urllib.request.OpenerDirector.open", side_effect=slow_urlopen),
+            mock.patch(_TYPING_TO_THREAD_PATCH_TARGET, side_effect=track_to_thread),
+        ):
+            first_tick = asyncio.create_task(
+                adapter.send_typing(_TYPING_PRIMARY_CONVERSATION_ID, metadata=meta)
+            )
+            await asyncio.sleep(0)
+            self.assertTrue(
+                entered[_TYPING_PRIMARY_CONVERSATION_ID].wait(_TYPING_WORKER_WAIT_SECONDS)
+            )
             with self.assertRaises(asyncio.TimeoutError):
-                await asyncio.wait_for(adapter.send_typing("conv-1", metadata=meta), timeout=0.05)
-            self.assertIn("conv-1", adapter._typing_in_flight)
-            await adapter.send_typing("conv-1", metadata=meta)  # next tick: skipped
-            await adapter.send_typing("conv-2", metadata=meta)  # another conversation: posts
-            self.assertEqual(calls, ["conv-1", "conv-2"])
-            release["conv-1"].set()
-            for _ in range(100):  # the worker clears its own mark when the post ends
-                if not adapter._typing_in_flight:
-                    break
-                await asyncio.sleep(0.01)
+                await asyncio.wait_for(first_tick, timeout=_TYPING_CANCEL_TIMEOUT_SECONDS)
+            self.assertIn(_TYPING_PRIMARY_CONVERSATION_ID, adapter._typing_in_flight)
+            await adapter.send_typing(
+                _TYPING_PRIMARY_CONVERSATION_ID, metadata=meta
+            )  # next tick: skipped
+            await adapter.send_typing(
+                _TYPING_SECONDARY_CONVERSATION_ID, metadata=meta
+            )  # another conversation: posts
+            self.assertEqual(
+                calls,
+                [_TYPING_PRIMARY_CONVERSATION_ID, _TYPING_SECONDARY_CONVERSATION_ID],
+            )
+            release[_TYPING_PRIMARY_CONVERSATION_ID].set()
+            self.assertTrue(finished[0].wait(_TYPING_WORKER_WAIT_SECONDS))
             self.assertEqual(adapter._typing_in_flight, {})
-            await adapter.send_typing("conv-1", metadata=meta)  # the slot is free again
-        self.assertEqual(calls, ["conv-1", "conv-2", "conv-1"])
+            await adapter.send_typing(
+                _TYPING_PRIMARY_CONVERSATION_ID, metadata=meta
+            )  # the slot is free again
+        self.assertEqual(
+            calls,
+            [
+                _TYPING_PRIMARY_CONVERSATION_ID,
+                _TYPING_SECONDARY_CONVERSATION_ID,
+                _TYPING_PRIMARY_CONVERSATION_ID,
+            ],
+        )
 
     async def test_a_typing_tick_cancelled_while_queued_does_not_silence_the_conversation(self):
         """With the executor busy, the base cancels a tick before its worker
@@ -1358,17 +1414,25 @@ class TestTeamsRelayPatch(unittest.IsolatedAsyncioTestCase):
         timeout instead, and the next tick posts."""
         import concurrent.futures
         import threading
+        import time
         from gateway.platform_registry import PlatformRegistry
 
         loop = asyncio.get_running_loop()
+        previous_executor = getattr(loop, _LOOP_DEFAULT_EXECUTOR_ATTR, None)
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         loop.set_default_executor(pool)
+        busy_started = threading.Event()
         busy = threading.Event()
-        self.addCleanup(busy.set)
         self.addCleanup(pool.shutdown, wait=False)
+        self.addCleanup(setattr, loop, _LOOP_DEFAULT_EXECUTOR_ATTR, previous_executor)
+        self.addCleanup(busy.set)
         teams_relay_patch.install()
         adapter = PlatformRegistry().create_adapter("teams")
         calls = []
+
+        def hold_worker():
+            busy_started.set()
+            busy.wait(_TYPING_WORKER_WAIT_SECONDS)
 
         def fake_urlopen(req, timeout=None):
             del timeout
@@ -1379,18 +1443,31 @@ class TestTeamsRelayPatch(unittest.IsolatedAsyncioTestCase):
             return resp
 
         meta = {"serviceUrl": "https://smba.trafficmanager.net/teams/"}
-        loop.run_in_executor(None, busy.wait, 5)  # the only worker is taken
+        loop.run_in_executor(None, hold_worker)  # the only worker is taken
+        self.assertTrue(busy_started.wait(_TYPING_WORKER_WAIT_SECONDS))
         with (
             mock.patch("urllib.request.OpenerDirector.open", side_effect=fake_urlopen),
-            mock.patch.object(teams_relay_patch, "TEAMS_TYPING_REQUEST_TIMEOUT_SECONDS", 0.05),
+            mock.patch.object(
+                teams_relay_patch,
+                _TYPING_TIMEOUT_ATTR,
+                _TYPING_SHORT_DEADLINE_SECONDS,
+            ),
         ):
+            queued_tick = asyncio.create_task(
+                adapter.send_typing(_TYPING_PRIMARY_CONVERSATION_ID, metadata=meta)
+            )
+            await asyncio.sleep(0)
             with self.assertRaises(asyncio.TimeoutError):
-                await asyncio.wait_for(adapter.send_typing("conv-1", metadata=meta), timeout=0.02)
+                await asyncio.wait_for(queued_tick, timeout=_TYPING_CANCEL_TIMEOUT_SECONDS)
             self.assertEqual(calls, [])  # cancelled while queued: the worker never ran
-            self.assertIn("conv-1", adapter._typing_in_flight)
-            await asyncio.sleep(0.1)  # the mark expires with the post's timeout
+            self.assertIn(_TYPING_PRIMARY_CONVERSATION_ID, adapter._typing_in_flight)
+            while (
+                time.monotonic()
+                <= adapter._typing_in_flight[_TYPING_PRIMARY_CONVERSATION_ID]
+            ):
+                await asyncio.sleep(_TYPING_DEADLINE_EXPIRY_SLEEP_SECONDS)  # the mark expires with the post's timeout
             busy.set()
-            await adapter.send_typing("conv-1", metadata=meta)
+            await adapter.send_typing(_TYPING_PRIMARY_CONVERSATION_ID, metadata=meta)
         self.assertEqual(len(calls), 1)
         self.assertEqual(adapter._typing_in_flight, {})
 
@@ -1459,18 +1536,39 @@ class TestTeamsRelayPatch(unittest.IsolatedAsyncioTestCase):
         """A dribbling broker lets a post end after its deadline; by then a
         later tick holds the mark, and the old worker must not clear it."""
         import threading
+        import time
         from gateway.platform_registry import PlatformRegistry
 
         teams_relay_patch.install()
         adapter = PlatformRegistry().create_adapter("teams")
+        entered = [threading.Event(), threading.Event()]
         releases = [threading.Event(), threading.Event()]
+        finished = [threading.Event(), threading.Event()]
+        for release in releases:
+            self.addCleanup(release.set)
         calls = []
+        real_to_thread = asyncio.to_thread
+        worker_count = 0
+
+        async def track_to_thread(func, /, *args, **kwargs):
+            nonlocal worker_count
+            index = worker_count
+            worker_count += 1
+
+            def run_worker():
+                try:
+                    return func(*args, **kwargs)
+                finally:
+                    finished[index].set()
+
+            return await real_to_thread(run_worker)
 
         def slow_urlopen(req, timeout=None):
             del timeout
             index = len(calls)
             calls.append(req.full_url)
-            releases[index].wait(5)
+            entered[index].set()
+            releases[index].wait(_TYPING_WORKER_WAIT_SECONDS)
             resp = mock.MagicMock()
             resp.read.return_value = b"{}"
             resp.__enter__.return_value = resp
@@ -1479,24 +1577,44 @@ class TestTeamsRelayPatch(unittest.IsolatedAsyncioTestCase):
         meta = {"serviceUrl": "https://smba.trafficmanager.net/teams/"}
         with (
             mock.patch("urllib.request.OpenerDirector.open", side_effect=slow_urlopen),
-            mock.patch.object(teams_relay_patch, "TEAMS_TYPING_REQUEST_TIMEOUT_SECONDS", 0.05),
+            mock.patch(_TYPING_TO_THREAD_PATCH_TARGET, side_effect=track_to_thread),
         ):
+            with mock.patch.object(
+                teams_relay_patch,
+                _TYPING_TIMEOUT_ATTR,
+                _TYPING_SHORT_DEADLINE_SECONDS,
+            ):
+                tick_a = asyncio.create_task(
+                    adapter.send_typing(_TYPING_PRIMARY_CONVERSATION_ID, metadata=meta)
+                )
+                await asyncio.sleep(0)
+                self.assertTrue(entered[0].wait(_TYPING_WORKER_WAIT_SECONDS))
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(tick_a, timeout=_TYPING_CANCEL_TIMEOUT_SECONDS)
+                while (
+                    time.monotonic()
+                    <= adapter._typing_in_flight[_TYPING_PRIMARY_CONVERSATION_ID]
+                ):
+                    await asyncio.sleep(_TYPING_DEADLINE_EXPIRY_SLEEP_SECONDS)  # tick A's mark expires while its worker still posts
+            tick_b = asyncio.create_task(
+                adapter.send_typing(_TYPING_PRIMARY_CONVERSATION_ID, metadata=meta)
+            )
+            await asyncio.sleep(0)
+            self.assertTrue(entered[1].wait(_TYPING_WORKER_WAIT_SECONDS))
             with self.assertRaises(asyncio.TimeoutError):
-                await asyncio.wait_for(adapter.send_typing("conv-1", metadata=meta), timeout=0.02)
-            await asyncio.sleep(0.1)  # tick A's mark expires while its worker still posts
-            with self.assertRaises(asyncio.TimeoutError):
-                await asyncio.wait_for(adapter.send_typing("conv-1", metadata=meta), timeout=0.02)
+                await asyncio.wait_for(tick_b, timeout=_TYPING_CANCEL_TIMEOUT_SECONDS)
             self.assertEqual(len(calls), 2)  # tick B posted
             releases[0].set()  # worker A ends after its deadline
-            await asyncio.sleep(0.02)
-            self.assertIn("conv-1", adapter._typing_in_flight)  # B's mark survives A's finally
-            await adapter.send_typing("conv-1", metadata=meta)  # tick C: skipped, B still posting
+            self.assertTrue(finished[0].wait(_TYPING_WORKER_WAIT_SECONDS))
+            self.assertIn(
+                _TYPING_PRIMARY_CONVERSATION_ID, adapter._typing_in_flight
+            )  # B's mark survives A's finally
+            await adapter.send_typing(
+                _TYPING_PRIMARY_CONVERSATION_ID, metadata=meta
+            )  # tick C: skipped, B still posting
             self.assertEqual(len(calls), 2)
             releases[1].set()
-            for _ in range(100):
-                if not adapter._typing_in_flight:
-                    break
-                await asyncio.sleep(0.01)
+            self.assertTrue(finished[1].wait(_TYPING_WORKER_WAIT_SECONDS))
         self.assertEqual(adapter._typing_in_flight, {})
 
     async def test_send_reports_a_failure_on_a_later_chunk_without_hiding_the_earlier_posts(self):
