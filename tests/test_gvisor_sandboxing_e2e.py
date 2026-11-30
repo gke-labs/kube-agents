@@ -249,8 +249,12 @@ class AgentProfileAndA2ASessionCheckTest(unittest.TestCase):
             if args[:2] == ["get", MOD.DISPATCH_JOB_TEMPLATE_RESOURCE] and namespace == _TEST_PROFILE_NAMESPACE:
                 return _completed(json.dumps(djts))
             if args[:2] == ["get", "deployments"] and namespace == _TEST_PROFILE_NAMESPACE:
+                self.assertIn("-l", args)
+                self.assertEqual(args[args.index("-l") + 1], "kubeagents.x-k8s.io/a2a-component=agentprofile-worker")
                 return _completed(json.dumps(deps))
             if args[:2] == ["get", "pods"] and namespace == _TEST_PROFILE_NAMESPACE:
+                self.assertIn("-l", args)
+                self.assertEqual(args[args.index("-l") + 1], "kubeagents.x-k8s.io/a2a-component=agentprofile-worker")
                 return _completed(json.dumps({"items": [worker_pod]}))
             if args[0] == "exec" and namespace == _TEST_PROFILE_NAMESPACE:
                 return _completed(f"{_GVISOR_NEW_PROC_VERSION}\n{MOD.KERNEL_PROBE_SEPARATOR}\n")
@@ -258,6 +262,26 @@ class AgentProfileAndA2ASessionCheckTest(unittest.TestCase):
 
         with mock.patch.object(MOD, "run_kubectl", side_effect=fake_kubectl):
             MOD.test_agent_profile_workloads_and_job_templates_use_gvisor(_TEST_NAMESPACE)
+
+    def test_agent_profile_rbac_error_fails_loudly_while_missing_crd_skips(self) -> None:
+        rbac_err = _completed(
+            stdout="",
+            stderr="Error from server (Forbidden): agentprofiles.kubeagents.x-k8s.io is forbidden",
+            returncode=1,
+        )
+        with mock.patch.object(MOD, "run_kubectl", return_value=rbac_err):
+            with self.assertRaises(_Failed) as ctx:
+                MOD.test_agent_profile_workloads_and_job_templates_use_gvisor(_TEST_NAMESPACE)
+            self.assertIn("Forbidden", str(ctx.exception))
+
+        missing_crd = _completed(
+            stdout="",
+            stderr='error: the server doesn\'t have a resource type "agentprofiles"',
+            returncode=1,
+        )
+        with mock.patch.object(MOD, "run_kubectl", return_value=missing_crd):
+            with self.assertRaises(_Skipped):
+                MOD.test_agent_profile_workloads_and_job_templates_use_gvisor(_TEST_NAMESPACE)
 
     def test_a2a_session_warm_pool_missing_fails_loudly(self) -> None:
         gw_dep = {

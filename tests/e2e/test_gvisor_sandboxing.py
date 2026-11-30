@@ -74,7 +74,7 @@ GATEWAY_POD_POLICY_NAME = "kube-agents-a2a-gateway-pod"
 PROFILE_NAMESPACE_SUFFIX = "-profiles"
 SHELL_SANDBOX_COMPONENT_LABEL = "kubeagents.x-k8s.io/component=shell-sandbox"
 A2A_SESSION_SELECTOR = "app.kubernetes.io/part-of=a2a-next,app.kubernetes.io/component=a2a-session"
-AGENT_PROFILE_WORKER_SELECTOR = "app.kubernetes.io/component=agentprofile-worker"
+AGENT_PROFILE_WORKER_SELECTOR = "kubeagents.x-k8s.io/a2a-component=agentprofile-worker"
 OPERATOR_LABEL_SELECTOR = "app.kubernetes.io/name=kube-agents-operator"
 
 GATEWAY_CONTAINER = "platform-agent"
@@ -525,7 +525,12 @@ def test_agent_profile_workloads_and_job_templates_use_gvisor(agent_namespace: s
 
     profiles_res = run_kubectl(["get", AGENT_PROFILE_RESOURCE, "-o", "json"], namespace=agent_namespace)
     if profiles_res.returncode != 0:
-        pytest.skip(f"AgentProfile CRD unavailable in {agent_namespace}: {profiles_res.stderr.strip()}")
+        if _is_crd_missing_error(profiles_res.stderr):
+            pytest.skip(f"AgentProfile CRD unavailable in {agent_namespace}: {profiles_res.stderr.strip()}")
+        pytest.fail(
+            f"kubectl get {AGENT_PROFILE_RESOURCE} in {agent_namespace} failed "
+            f"(exit {profiles_res.returncode}): {profiles_res.stderr.strip()}"
+        )
     profiles = json.loads(profiles_res.stdout or "{}").get("items") or []
     if not profiles:
         pytest.skip(f"No AgentProfile resources present in namespace {agent_namespace}.")
