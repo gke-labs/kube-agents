@@ -570,6 +570,24 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         self.assertIn(clause, forwarded)
         self.assertIn("severity>=ERROR", forwarded)
 
+    def body_checked_lines(self, read, **kwargs):
+        """The answer of `read`, and the `api body checked` lines that it wrote."""
+        prefix = credential_proxy.API_RELAY_BODY_CHECKED_LOG.split("%", 1)[0]
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            answer = read(**kwargs)
+        return answer, [line for line in (record.getMessage() for record in logs.records) if line.startswith(prefix)]
+
+    def test_a_logging_read_that_the_profile_check_refuses_writes_no_body_checked_line(self):
+        # That line says that the relay accepted the read for the resource.
+        self.widen()
+        answer, lines = self.body_checked_lines(self.logging_read, project=OTHER_PROJECT)
+        self.assert_refused(answer, task_confinement.RULE_TASK_TARGET)
+        self.assertEqual([], lines)
+        (status, body), lines = self.body_checked_lines(self.logging_read)
+        self.assertEqual(200, status, body)
+        self.assertEqual(1, len(lines), lines)
+        self.assertTrue(lines[0].endswith(f"resource=projects/{TARGET.project}"), lines)
+
     def test_an_exec_pod_holds_a_profile_caller_the_same_way(self):
         # The exec tier serves the relay too (credential_proxy.exec_pod_serves).
         self.widen()

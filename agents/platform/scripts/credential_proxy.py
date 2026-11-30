@@ -3170,7 +3170,11 @@ def profile_api_relay_refusal(
     message); None for a read it passes, and for each other role.
 
     Checked in ``_handle_api_relay`` after the policy allowed the route and the
-    body was read. In order: the entry is one of PROFILE_API_RELAY_RULES; the
+    body was read. For the Logging read, that body step has also put the
+    install's exclusion clause on the filter, so a refusal of that step (a scope
+    rule) comes before each refusal here.
+
+    In order: the entry is one of PROFILE_API_RELAY_RULES; the
     caller has a task credential with a target (a report credential has none);
     the task names its project by ID; the query has no key of
     PROFILE_API_RELAY_REFUSED_QUERY_KEYS (api_relay_query_key reads a key, as
@@ -19424,12 +19428,6 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             if checked is None:
                 return
             forwarded_body, resource = checked
-            if resource:
-                # Before the upstream call, so each verdict of this request follows a
-                # line that names what the body reads: a read that fails after the
-                # check was still let through for that resource, and over the cap
-                # the upstream has served it.
-                LOGGER.info(API_RELAY_BODY_CHECKED_LOG, request_id, decision.rule_id, resource)
         # A profile caller's read is held to its entries, to the project of its
         # task, and to a target that is not excluded or held
         # (profile_api_relay_refusal). Each other role passes.
@@ -19452,6 +19450,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 },
             )
             return
+        if resource:
+            # Before the upstream call, so each verdict of this request follows a
+            # line that names what the body reads: a read that fails after the
+            # check was still let through for that resource, and over the cap
+            # the upstream has served it. After the profile check: a read that
+            # it refuses was not let through.
+            LOGGER.info(API_RELAY_BODY_CHECKED_LOG, request_id, decision.rule_id, resource)
         if decision.rule_id == api_policy.GKE_CLUSTER_GET_RULE and (
             self.headers.get(GET_CREDENTIALS_CHECK_HEADER) or CALLER_ROLE_SHELL in LISTING_FILTERED_ROLES
         ):
