@@ -730,13 +730,16 @@ const (
 	// gateway's (a2a/gateway/config.go, FromEnv); the relay is the broker's
 	// Teams queue and passthrough (credential_proxy.py, TeamsRelay), which
 	// the Hermes consumer reads as TEAMS_RELAY_URL when Teams stays on Hermes.
-	// a2aTeamsBackendEnvVar is the operator's own switch for the gateway's
-	// Teams backend (a2aTeamsArmed): "true" on the controller-manager
-	// Deployment arms it for every PlatformAgent with Teams enabled; unset,
-	// Teams stays on the Hermes consumer. A switch rather than a CR field
-	// while the backend is new: the Hermes path is what Teams customers
-	// run, and an upgrade must not move them without an operator's hand.
+	// a2aTeamsBackendEnvVar is the operator's own word on the gateway's
+	// Teams backend (a2aTeamsArmed) for a PlatformAgent that names none in
+	// spec.integration.teams.backend: "false" on the controller-manager
+	// Deployment keeps such an agent's Teams on the Hermes consumer; unset,
+	// or any other value, the gateway serves it. The field on the CR wins
+	// either way.
 	a2aTeamsBackendEnvVar = "A2A_TEAMS_BACKEND"
+	// The two values of spec.integration.teams.backend.
+	teamsBackendGateway = "gateway"
+	teamsBackendHermes  = "hermes"
 	// a2aNotifyPlatformTeams is Teams' name in A2A_NOTIFY_PLATFORM and
 	// A2A_NOTIFY_CONVERSATIONS, as Hermes spells it (`hermes send --to teams`).
 	a2aNotifyPlatformTeams = "teams"
@@ -748,11 +751,12 @@ const (
 	a2aTeamsTenantIDEnvVar      = "A2A_TEAMS_TENANT_ID"
 	a2aTeamsAdaptiveCardsEnvVar = "A2A_TEAMS_ADAPTIVE_CARDS"
 	// a2aTeamsAnswerFeedbackEnvVar turns answer feedback off on a gateway
-	// that holds the Teams backend: "false" on the controller-manager
-	// Deployment is carried to the gateway under the same name (a2a/gateway's
-	// envTeamsAnswerFeedback), and anything else renders nothing. An operator
-	// switch like a2aTeamsBackendEnvVar, since Teams has no answerFeedback
-	// field on the CR yet.
+	// that holds the Teams backend: "false" is carried to the gateway under
+	// this name (a2a/gateway's envTeamsAnswerFeedback) when
+	// spec.integration.teams.answerFeedback is false or the
+	// controller-manager Deployment carries the variable as "false", the
+	// install-wide switch from before the field; anything else renders
+	// nothing.
 	a2aTeamsAnswerFeedbackEnvVar = "A2A_TEAMS_ANSWER_FEEDBACK"
 	// a2aTeamsMessageMarksEnvVar turns the marks on a person's message off
 	// on a gateway that holds the Teams backend: "false" on the
@@ -1971,16 +1975,34 @@ func teamsEnabled(agent *agentv1alpha1.PlatformAgent) bool {
 }
 
 // a2aTeamsArmed reports whether this install's Teams is consumed by the A2A
-// stack: the gateway's teams backend, on the broker's Teams relay, when the
-// operator runs with A2A_TEAMS_BACKEND=true and the CR enables Teams. Unlike
-// Chat and Slack, the arm is not the CR alone: spec.mode is "next" on every
-// stored object (the webhook rewrites the rest), so a mode test would move
-// every Teams install off the Hermes consumer on the upgrade that brings the
-// backend. One consumer per install either way: the broker's queue is one,
-// and two pullers would split its activities, so the Hermes env
-// (TEAMS_RELAY_URL) renders only while this is false (teamsOnHermes).
+// stack: the gateway's teams backend, on the broker's Teams relay. The CR
+// decides when it names a backend (spec.integration.teams.backend); a CR
+// that names none gets the gateway, unless the operator runs with
+// A2A_TEAMS_BACKEND=false, which keeps it on the Hermes consumer. One
+// consumer per install either way: the broker's queue is one, and two
+// pullers would split its activities, so the Hermes env (TEAMS_RELAY_URL)
+// renders only while this is false (teamsOnHermes).
 func a2aTeamsArmed(agent *agentv1alpha1.PlatformAgent) bool {
-	return teamsEnabled(agent) && os.Getenv(a2aTeamsBackendEnvVar) == "true"
+	if !teamsEnabled(agent) {
+		return false
+	}
+	switch agent.Spec.Integration.Teams.Backend {
+	case teamsBackendGateway:
+		return true
+	case teamsBackendHermes:
+		return false
+	}
+	return os.Getenv(a2aTeamsBackendEnvVar) != strconv.FormatBool(false)
+}
+
+// teamsAnswerFeedbackOff reports whether answer feedback is turned off for
+// the gateway's Teams backend: by the CR's answerFeedback, or by the
+// operator's install-wide switch from before the field.
+func teamsAnswerFeedbackOff(teams *agentv1alpha1.TeamsSpec) bool {
+	if teams != nil && teams.AnswerFeedback != nil && !*teams.AnswerFeedback {
+		return true
+	}
+	return os.Getenv(a2aTeamsAnswerFeedbackEnvVar) == strconv.FormatBool(false)
 }
 
 // teamsOnHermes reports a Teams integration served by the Hermes consumer:
@@ -7745,9 +7767,9 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 		if teams.AdaptiveCards != nil && !*teams.AdaptiveCards {
 			chatEnv = append(chatEnv, corev1.EnvVar{Name: a2aTeamsAdaptiveCardsEnvVar, Value: strconv.FormatBool(false)})
 		}
-		// Answer feedback is on unless the operator's switch turns it off;
-		// only the off is rendered, as on Chat and Slack.
-		if os.Getenv(a2aTeamsAnswerFeedbackEnvVar) == strconv.FormatBool(false) {
+		// Answer feedback is on unless the CR or the operator's switch turns
+		// it off; only the off is rendered, as on Chat and Slack.
+		if teamsAnswerFeedbackOff(teams) {
 			chatEnv = append(chatEnv, corev1.EnvVar{Name: a2aTeamsAnswerFeedbackEnvVar, Value: strconv.FormatBool(false)})
 		}
 		// The marks on a person's message are on unless the operator's

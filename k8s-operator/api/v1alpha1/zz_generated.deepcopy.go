@@ -2767,6 +2767,11 @@ func (in *TeamsSpec) DeepCopyInto(out *TeamsSpec) {
 		*out = new(bool)
 		**out = **in
 	}
+	if in.AnswerFeedback != nil {
+		in, out := &in.AnswerFeedback, &out.AnswerFeedback
+		*out = new(bool)
+		**out = **in
+	}
 	if in.AppIdSecretRef != nil {
 		in, out := &in.AppIdSecretRef, &out.AppIdSecretRef
 		*out = new(v1.SecretKeySelector)
