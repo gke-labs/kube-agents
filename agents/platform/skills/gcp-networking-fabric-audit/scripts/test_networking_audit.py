@@ -2908,7 +2908,16 @@ class HealthCheckShadowedTest(unittest.TestCase):
         # A fix must admit every range the DENY blocks: 35.191.0.0/16 alone
         # leaves 130.211.0.0/22 blocked under a blanket DENY.
         only_main = dict(hc_allow(name="fix", priority=800), sourceRanges=["35.191.0.0/16"])
-        self.assertEqual(len(shadowed([hc_allow(), blanket_deny(), only_main])[0]), 1)
+        hits, _ = shadowed([hc_allow(), blanket_deny(), only_main])
+        self.assertEqual(len(hits), 1)
+        # ...and the excerpt names only the range still blocked, not the one the fix admits.
+        self.assertIn("probes from 130.211.0.0/22 that", hits[0]["excerpt"])
+        self.assertNotIn("35.191.0.0/16 that", hits[0]["excerpt"])
+        # The same where the fix admits per instance, on another tag.
+        tag_main = dict(hc_allow(name="fix", priority=800, targetTags=["web"]), sourceRanges=["35.191.0.0/16"])
+        hits, _ = shadowed([hc_allow(), blanket_deny(), tag_main], [backend(tags={"items": ["web"]})])
+        self.assertIn("probes from 130.211.0.0/22 that", hits[0]["excerpt"])
+        self.assertNotIn("35.191.0.0/16 that", hits[0]["excerpt"])
         both = blanket_deny(sourceRanges=["35.191.0.0/16", "130.211.0.0/22"])
         self.assertEqual(len(shadowed([hc_allow(), both])[0]), 1)
         supernet = blanket_deny(sourceRanges=["35.0.0.0/8", "130.0.0.0/8"])

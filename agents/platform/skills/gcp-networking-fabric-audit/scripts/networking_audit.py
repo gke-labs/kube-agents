@@ -1905,12 +1905,11 @@ def _covers_targets(deny: dict, allow: dict) -> bool:
 
 
 def _shadows_health_check(deny: dict, allow: dict, project: str) -> bool:
-    """Whether the DENY `deny` blocks probes that the allow `allow` admits: an
-    enabled INGRESS DENY on the same network, at the allow's priority or above
-    (a DENY wins a tie), with no destination ranges, covering at least one
-    health-check range the allow names (`_blocked_probes`), and every TCP port
-    the allow opens. Whether it reaches
-    an instance of the allow is decided per instance, in
+    """Whether the DENY `deny` can override the allow `allow`: an enabled
+    INGRESS DENY on the same network, at the allow's priority or above (a DENY
+    wins a tie), with no destination ranges, covering every TCP port the allow
+    opens. These are the cheap tests. Which probe ranges it blocks
+    (`_blocked_probes`) and which instances it reaches are decided after, in
     `health_check_shadowed`: a DENY with a narrower target still blocks the
     instances that carry both.
 
@@ -1925,13 +1924,11 @@ def _shadows_health_check(deny: dict, allow: dict, project: str) -> bool:
         return False
     if deny.get("priority", DEFAULT_FIREWALL_PRIORITY) > allow.get("priority", DEFAULT_FIREWALL_PRIORITY):
         return False
-    if not _blocked_probes(deny, allow):
-        return False
     return _ranges_cover(_tcp_port_ranges(deny.get("denied") or []), _tcp_port_ranges(allow.get("allowed") or []))
 
 
 def _admitted_first(
-    deny: dict, allow: dict, firewalls: list, project: str, inst: dict | None = None, probes: list | None = None
+    deny: dict, allow: dict, firewalls: list, project: str, inst: dict | None, probes: list
 ) -> bool:
     """Whether the other enabled INGRESS allows on the same network, at a
     higher priority than `deny` (a lower number: the DENY wins a tie), with no
@@ -1944,8 +1941,8 @@ def _admitted_first(
     are those whose target holds it, the way GCP picks the highest-priority
     rule that matches each instance. Without it, they are those whose targets
     cover the whole of the allow's, or the whole of the DENY's: either answers
-    for every instance the DENY blocks there, seen or not. With `probes`, only those ranges need admitting:
-    the ones the DENY blocks."""
+    for every instance the DENY blocks there, seen or not. Only `probes` need
+    admitting: the ranges the DENY blocks."""
     deny_priority = deny.get("priority", DEFAULT_FIREWALL_PRIORITY)
     network = _network_key(allow.get("network", ""), project)
     earlier = [
@@ -1966,7 +1963,7 @@ def _admitted_first(
     if not earlier:
         return False
     wanted = _tcp_port_ranges(allow.get("allowed") or [])
-    for probe in _health_check_networks(allow) if probes is None else probes:
+    for probe in probes:
         opened = [
             port_range
             for rule in earlier
@@ -2013,19 +2010,25 @@ def health_check_shadowed(
         # those alone, since a project can hold thousands of allows.
         if not isinstance(deny, dict) or not deny.get("denied") or deny.get("disabled"):
             continue
-        blocked_by = {id(allow): _blocked_probes(deny, allow) for allow in allows}
-        shadowed = [
-            allow for allow in allows
-            if allow is not deny
-            and _shadows_health_check(deny, allow, project)
-            and not _admitted_first(deny, allow, firewalls, project, probes=blocked_by[id(allow)])
-        ]
+        blocked_by: dict[int, list] = {}
+        shadowed = []
+        for allow in allows:
+            if allow is deny or not _shadows_health_check(deny, allow, project):
+                continue
+            blocked = _blocked_probes(deny, allow)
+            if not blocked or _admitted_first(deny, allow, firewalls, project, None, blocked):
+                continue
+            blocked_by[id(allow)] = blocked
+            shadowed.append(allow)
         if not shadowed:
             continue
         # Keyed by the instance, not its name: two projects in a Shared VPC
         # can each hold a backend of the same name. Value: (label, project, zone).
         affected: dict[str, tuple[str, str, str]] = {}
         reaching: list[dict] = []
+        # The ranges each reaching allow still loses at some instance: a range
+        # an earlier allow admits at every instance named is not named.
+        still_blocked: set[str] = set()
         unsure: list[str] = []
         for allow in shadowed:
             in_target = [
@@ -2050,6 +2053,10 @@ def health_check_shadowed(
                 label = name if origin == project else f"{name} ({origin})"
                 affected.setdefault(key, (label, origin, _last_segment(str(inst.get("zone", "")))))
             if live:
+                still_blocked.update(
+                    str(probe) for probe in blocked_by[id(allow)]
+                    if any(not _admitted_first(deny, allow, firewalls, project, inst, [probe]) for inst in live)
+                )
                 reaching.append(allow)
                 continue
             target_scoped = allow.get("targetTags") or allow.get("targetServiceAccounts")
@@ -2078,7 +2085,7 @@ def health_check_shadowed(
         )
         extra_instances = len(instance_names) - MAX_NAMED_EXPOSED_INSTANCES
         allow_ports = [r for allow in reaching for r in _tcp_port_ranges(allow.get("allowed") or [])]
-        blocked_ranges = sorted({str(probe) for allow in reaching for probe in blocked_by[id(allow)]})
+        blocked_ranges = sorted(still_blocked)
         hits.append({
             "object": f"FirewallRule/{deny.get('name', '')}",
             "excerpt": (
