@@ -360,7 +360,7 @@ Through the gateway, a message sent while the Planning Agent is still answering 
 
 ## Conversations through the A2A gateway
 
-The A2A gateway takes chat in place of the Planning Agent's chat platforms. It holds Google Chat, Slack and, under the operator's `A2A_TEAMS_BACKEND` switch, Microsoft Teams, in any combination, in one process. On a backend the gateway holds, nothing above about the Planning Agent's Slack or Google Chat platform applies. The gateway holds no model. It decides which messages are turns, keeps one status line per task, and answers a few fixed commands itself.
+The A2A gateway takes chat in place of the Planning Agent's chat platforms. It holds Google Chat, Slack and Microsoft Teams, in any combination, in one process. Microsoft Teams stays on the Planning Agent's adapter where `spec.integration.teams.backend` is `hermes`. On a backend the gateway holds, nothing above about the Planning Agent's Slack or Google Chat platform applies. The gateway holds no model. It decides which messages are turns, keeps one status line per task, and answers a few fixed commands itself.
 
 Every other message goes as a task, by default to the `platform` route. The Hermes bridge in the agent's pod runs it as a Planning Agent turn in that conversation's own Hermes session, and the Planning Agent answers it or files board cards. How the agent then answers the question is in [How a chat question is answered](#how-a-chat-question-is-answered); this section covers what you see in the conversation.
 
@@ -562,7 +562,7 @@ For an alert or report, `transcript.md` holds the post and says nobody asked, an
 
 To turn it off, set `spec.integration.slack.answerFeedback: false` or `spec.integration.googleChat.answerFeedback: false` in the `PlatformAgent` CR, or the chart's `platformAgent.integration.<slack|googleChat>.answerFeedback`. On an install made with `install.sh`, put that value in a `TF_VAR_extra_helm_values` line in `install.env`, for example `TF_VAR_extra_helm_values='{platformAgent={integration={googleChat={answerFeedback=false}}}}'`. Answers, alerts and reports then carry no buttons and nothing is kept. With both platforms on, either field turns it off on both. Tapping a button already posted counts nothing, keeps nothing and opens no box; Slack still highlights the tapped button. Ratings kept before you turned it off stay until the bucket drops them.
 
-Microsoft Teams has no field of its own. Either field above, on a platform the install has enabled, turns it off on Teams too; on an install with neither platform, set `A2A_TEAMS_ANSWER_FEEDBACK=false` on the operator, through the chart's `operator.extraEnv`. It is the same one switch: it turns feedback off on every platform the install has, not on Teams alone. On a Teams card already posted, the 👎 form still unfolds, and Send keeps nothing.
+On Microsoft Teams, set `spec.integration.teams.answerFeedback: false`. `A2A_TEAMS_ANSWER_FEEDBACK=false` on the operator, through the chart's `operator.extraEnv`, turns it off too. Each is the same one switch as the two fields above: it turns feedback off on every platform the install has, not on Teams alone. On a Teams card already posted, the 👎 form still unfolds, and Send keeps nothing.
 
 ### `/feedback`
 
@@ -702,7 +702,7 @@ The in-pod event queue (`/v1/chat/teams/events`, `/ack`, `/nack`) is wired betwe
 
 Proactive alerts and the default scheduled reports ([below](#proactive-alerts-both-channels)) go to Google Chat and Slack, and to the Teams home channel once the gateway's Teams backend is armed. Without that backend, a cron job whose `deliver` names `teams` posts its report to the Teams home channel (`TEAMS_HOME_CHANNEL`, rendered from `homeChannel`).
 
-When the operator runs with `A2A_TEAMS_BACKEND=true`, the A2A chat gateway consumes that queue instead of the Hermes adapter (`a2a/gateway/teams.go`, the `A2A_TEAMS_*` env), the broker admits the gateway pod as a caller, and the Hermes Teams platform is not rendered.
+The A2A chat gateway consumes that queue instead of the Hermes adapter unless `spec.integration.teams.backend` is `hermes`: the broker admits the gateway pod as a caller, and the Hermes Teams platform is not rendered. A PlatformAgent that names no backend gets `gateway`. `A2A_TEAMS_BACKEND=false` on the operator, through the chart's `operator.extraEnv`, keeps every such agent on the Hermes adapter.
 
 What this means for an evaluator: enabling `spec.integration.teams` alone gives you the outbound half. A cron job whose `deliver` names `teams` posts its report to the Teams home channel, as an Adaptive Card by default. A message typed in Teams reaches the agent only with the inbound receiver on (`spec.integration.teams.inbound.enabled`, with `tenantId`). The operator then runs a pod that accepts the requests Microsoft delivers for the bot, verifies Microsoft's signature on each one, and hands the message to the install. You expose its Service with your own Ingress and TLS certificate and register that address as the bot's messaging endpoint; [Microsoft Teams app setup](/kube-agents/install/teams-app/) walks through it.
 

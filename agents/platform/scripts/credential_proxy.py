@@ -2787,8 +2787,8 @@ CALLER_ROLE_SHELL = "shell"
 CALLER_ROLE_CHAT = "chat"
 CALLER_ROLE_A2A_CHAT = "a2a-chat"
 # The operator sets this to "true" on the broker when the A2A gateway's teams
-# backend is the Teams queue's consumer (A2A_TEAMS_BACKEND); only then does the
-# a2a-chat role reach the Teams routes (see _teams_route_roles).
+# backend is the Teams queue's consumer (spec.integration.teams.backend); only
+# then does the a2a-chat role reach the Teams routes (see _teams_route_roles).
 TEAMS_A2A_CALLER_ENV = "CREDENTIAL_PROXY_TEAMS_A2A_CALLER"
 # The session pod the A2A gateway spawns, under the session pods' cluster
 # view (the session route's default, or the operator's A2A_SESSION_CLUSTER_VIEW). Exec route only, and within it gcloud only
@@ -3618,15 +3618,16 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # The Teams queue intake is the one route the inbound receiver reaches,
     # and by POST alone. It sits before the Teams prefix below so the exact
     # path wins: the install's Teams consumer (TEAMS_ROUTE_ROLES: the chat
-    # role, or the a2a-chat role under A2A_TEAMS_BACKEND) plus the receiver.
+    # role, or the a2a-chat role where the A2A gateway serves Teams) plus the
+    # receiver.
     # As a prefix the entry below also covers the pull (GET on the same path)
     # and the receipts under it, so _role_permits holds the teams-inbound
     # role to the exact path and method on top of this table.
     (TEAMS_INBOUND_ROUTE, TEAMS_ROUTE_ROLES + (CALLER_ROLE_TEAMS_INBOUND,)),
     # The Teams relay serves whichever gateway the install arms on it: the
     # Hermes consumer (chat role), or the A2A gateway's teams backend
-    # (a2a-chat role) when the operator runs with A2A_TEAMS_BACKEND=true and
-    # says so to the broker (TEAMS_A2A_CALLER_ENV, _teams_route_roles). One
+    # (a2a-chat role) when the operator arms it (spec.integration.teams.backend)
+    # and says so to the broker (TEAMS_A2A_CALLER_ENV, _teams_route_roles). One
     # queue, one consumer per install; the prefix sits before the bare chat
     # prefix so it is reachable.
     ("/v1/chat/teams/", TEAMS_ROUTE_ROLES),

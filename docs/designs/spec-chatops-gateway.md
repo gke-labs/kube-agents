@@ -3171,9 +3171,10 @@ turns it off with `spec.integration.googleChat.answerFeedback: false` (default `
 operator renders as `A2A_GOOGLE_CHAT_ANSWER_FEEDBACK=false` by the same rule. Either name is
 one switch for every backend the gateway holds (`AnswerFeedbackOff`); a tap or note
 click on a Google Chat message already posted is logged and acked and changes nothing.
-Teams has no CR field yet: `A2A_TEAMS_ANSWER_FEEDBACK=false` on the controller-manager Deployment
-is carried to a gateway that holds Teams under the same name (`a2aTeamsAnswerFeedbackEnvVar`),
-and is the same one switch.
+A Teams install turns it off with `spec.integration.teams.answerFeedback: false` (default `true`),
+which the operator renders as `A2A_TEAMS_ANSWER_FEEDBACK=false` on a gateway that holds Teams
+(`teamsAnswerFeedbackOff`). `A2A_TEAMS_ANSWER_FEEDBACK=false` on the controller-manager Deployment,
+the install-wide switch from before the field, renders the same. It is the same one switch.
 
 ## The Teams adapter (added 11/16)
 
@@ -3370,16 +3371,19 @@ one tries again. Teams accepts the post in every conversation and draws it only 
 live run showed the indicator in a one-to-one chat with the bot and nothing in a channel
 thread, so a channel has the line and the plan alone.
 
-The operator arms it behind its own switch, `A2A_TEAMS_BACKEND=true` on the controller-manager
-Deployment (`a2aTeamsArmed`), not on the CR alone: `spec.mode` is `next` on every stored object
-(the webhook rewrites the rest), so an arm on the mode would move every Teams install off the
-Hermes consumer, which is what customers run, on the upgrade that brings the backend. With the
-switch on and Teams enabled, the gateway gets `A2A_TEAMS_RELAY_URL` (the broker), the gates, the
+The operator arms it from the CR (`a2aTeamsArmed`): `spec.integration.teams.backend` is `gateway`
+or `hermes`, and a CR that names neither gets the gateway. The field has no schema default, since
+the API server would write one into every stored object it reads; the operator reads absent as
+`gateway`, unless it runs with `A2A_TEAMS_BACKEND=false` on the controller-manager Deployment,
+which keeps every such agent on the Hermes consumer. The field wins over the variable either way.
+Before the field, the arm was that variable set to `true`, so the upgrade that brought the backend
+moved no Teams install. With the backend armed and Teams enabled, the gateway gets
+`A2A_TEAMS_RELAY_URL` (the broker), the gates, the
 tenant and the home channel, and the relay token volume the Chat backend shares. The broker
 admits the gateway as a caller, on its ingress NetworkPolicy and by the a2a-chat audience
 (`a2aRelayCaller`, which Chat alone used to decide), and its `/v1/chat/teams/` routes admit the
 a2a-chat role beside the chat role only while the operator renders
-`CREDENTIAL_PROXY_TEAMS_A2A_CALLER=true` on the broker beside the switch (`_teams_route_roles`),
+`CREDENTIAL_PROXY_TEAMS_A2A_CALLER=true` on the broker beside the arm (`_teams_route_roles`),
 so a Chat-armed gateway on an install whose Teams stays on Hermes cannot reach that queue. The
 agent side lists `teams` among the platforms it reports
 cards back to and posts home to (`A2A_NOTIFY_CONVERSATIONS`, `A2A_NOTIFY_PLATFORM`). The Hermes

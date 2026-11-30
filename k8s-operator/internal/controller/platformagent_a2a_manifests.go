@@ -762,8 +762,8 @@ const (
 	// on a gateway that holds the Teams backend: "false" on the
 	// controller-manager Deployment is carried to the gateway under the
 	// same name (a2a/gateway's envTeamsMessageMarks), and anything else
-	// renders nothing, which leaves the marks on. An operator switch like
-	// a2aTeamsAnswerFeedbackEnvVar, for the same reason.
+	// renders nothing, which leaves the marks on. An operator switch: the
+	// marks have no field on the CR.
 	a2aTeamsMessageMarksEnvVar = "A2A_TEAMS_MESSAGE_MARKS"
 	// The gateway's rule for a Teams home conversation id
 	// (a2a/gateway/teams.go, teamsIsHomeConversationID): one of the two shapes
