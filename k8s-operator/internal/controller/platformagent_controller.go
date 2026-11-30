@@ -1504,8 +1504,11 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// kube-proxy keeps the gate it is running with.
 	var brokerProfiles credentialProxyProfileRead
 	brokerProfiles.config, brokerProfiles.err = r.credentialProxyProfileConfigFor(ctx, renderAgent)
-	kubeProxyProfiles, err := r.reconcileKubeProxy(ctx, renderAgent, otlpEndpoint, otlpDisabled, brokerProfiles)
-	if err != nil {
+	// kube-proxy's objects in the profile namespace reconcile with it, here,
+	// so every pass that reconciles kube-proxy keeps them in step: a pass
+	// that returns below (11e's refusal, a failed step) still carries a new
+	// CA to the copy and still removes them when the gate goes off.
+	if _, err := r.reconcileKubeProxy(ctx, renderAgent, otlpEndpoint, otlpDisabled, brokerProfiles); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -1655,10 +1658,6 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// The A2A stack: NATS, the auth callout, the gateway, the capability
 	// verifier, the provisioning Job and the tiers. Every install renders it.
 	a2aState, err := r.reconcileA2A(ctx, renderAgent, homeRec)
-	// kube-proxy's pod read and CA bundle copy in the profile namespace,
-	// which wait for that namespace's fence as the broker's pod read does, on
-	// the reading of the fence kube-proxy's policy took above.
-	r.reconcileKubeProxyProfileObjects(ctx, renderAgent, kubeProxyProfiles)
 	// The A2A stack ran on the render copy and recorded what it resolved in
 	// that copy's status: the bus's server count, a migration's run record
 	// and its phases, the conditions it sets directly. The status writers

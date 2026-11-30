@@ -275,7 +275,13 @@ func buildKubeProxyProfileCABundle(agent *agentv1alpha1.PlatformAgent, data map[
 }
 
 // reconcileKubeProxyProfileObjects keeps kube-proxy's objects in the profile
-// namespace in step with state, what reconcileKubeProxy rendered this pass:
+// namespace in step with state, what reconcileKubeProxy rendered this pass.
+// reconcileKubeProxy calls it once its own objects are applied, so it runs on
+// every pass that reconciles kube-proxy, whatever the pass does afterwards. It
+// needs nothing the rest of the pass creates: a gate implies the profile
+// namespace existed when the profile configuration was read, the fence is the
+// reading kube-proxy's policy took, and a namespace that is missing has
+// nothing to remove.
 //
 //   - a gate and the fence: applied, the rule the broker's pod read there
 //     follows (reconcileCredentialBrokerProfilePodRead);
@@ -311,10 +317,10 @@ func (r *PlatformAgentReconciler) reconcileKubeProxyProfileObjects(ctx context.C
 
 // reconcileKubeProxyProfileNamespace applies kube-proxy's objects in the
 // profile namespace: the pod-read Role and binding, and the CA bundle's copy.
-// It runs every pass the gate renders, after ensureKubeProxyCABundle has
-// applied the bundle it copies, so a rotated CA reaches the copy in the pass
-// that rotates it. The bundle is read uncached, as copyProfileCABundle reads
-// the bus's.
+// It runs every pass kube-proxy reconciles with a gate and the fence, after
+// ensureKubeProxyCABundle has applied the bundle it copies, so a rotated CA
+// reaches the copy in the pass that rotates it. The bundle is read uncached,
+// as copyProfileCABundle reads the bus's.
 func (r *PlatformAgentReconciler) reconcileKubeProxyProfileNamespace(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
 	namespace := profileNamespaceName(agent)
 	for _, obj := range []client.Object{
@@ -339,7 +345,8 @@ func (r *PlatformAgentReconciler) reconcileKubeProxyProfileNamespace(ctx context
 // binding and its CA bundle copy from the profile namespace, each only if it
 // carries this agent's labels. On PlatformAgent deletion, as the broker's
 // pod-read pair goes (deleteCredentialBrokerProfilePodRead), and when the
-// gate goes off (reconcileKubeProxyProfileObjects): nothing owns them. Read uncached: Role is a kind this controller doesn't watch.
+// gate goes off (reconcileKubeProxyProfileObjects): nothing owns them. Read
+// uncached: Role is a kind this controller doesn't watch.
 func (r *PlatformAgentReconciler) deleteKubeProxyProfileNamespace(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
 	namespace := profileNamespaceName(agent)
 	for _, owned := range []struct {

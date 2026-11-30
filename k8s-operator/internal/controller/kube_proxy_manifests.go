@@ -757,8 +757,11 @@ func buildKubeProxyPodReadRoleBinding(agent *agentv1alpha1.PlatformAgent) *rbacv
 // credential broker's profile role renders from in the same pass
 // (credentialProxyProfileConfigFor); kube-proxy's task credential gate and its
 // profile peer render from it too (kube_proxy_profiles.go), and from nothing
-// on an install without profiles. It returns what it rendered for profiles,
-// for reconcileKubeProxyProfileObjects.
+// on an install without profiles. Its objects in the profile namespace are
+// reconciled last, from the same reading (reconcileKubeProxyProfileObjects),
+// so they are in step on every pass kube-proxy is; a failure there is the
+// profile namespace's and is not returned. It returns what it rendered for
+// profiles.
 func (r *PlatformAgentReconciler) reconcileKubeProxy(ctx context.Context, agent *agentv1alpha1.PlatformAgent, otlpEndpoint string, otlpDisabled bool, profileRead credentialProxyProfileRead) (kubeProxyProfileState, error) {
 	none := kubeProxyProfileState{}
 	tlsHash, err := r.ensureKubeProxyTLSSecret(ctx, agent)
@@ -771,7 +774,8 @@ func (r *PlatformAgentReconciler) reconcileKubeProxy(ctx context.Context, agent 
 	}
 	// One reading of the profile fence a pass, and none on an install that
 	// renders no gate: the peer here and the profile namespace's objects
-	// after the A2A stack both wait on it.
+	// below both wait on it. The A2A stack applies the fence later in a
+	// pass, so both follow a new fence by one pass.
 	admitProfiles := len(gateEnv) > 0 && r.kubeProxyProfilePeerFenced(ctx, agent)
 	state := kubeProxyProfileState{gate: gate, read: profileRead.err == nil, fenced: admitProfiles}
 
@@ -798,5 +802,6 @@ func (r *PlatformAgentReconciler) reconcileKubeProxy(ctx context.Context, agent 
 			return none, fmt.Errorf("failed to apply kube-proxy %T %s/%s: %w", obj, obj.GetNamespace(), obj.GetName(), err)
 		}
 	}
+	r.reconcileKubeProxyProfileObjects(ctx, agent, state)
 	return state, nil
 }

@@ -19,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -577,7 +578,6 @@ func TestKubeProxyProfileWiringWaitsForTheProfileFence(t *testing.T) {
 				if state.gate.enabled() != tc.gated || !state.read || state.fenced != tc.wantPeerAndObj {
 					t.Fatalf("reconcileKubeProxy returned %+v; want a gate: %v, read, fenced: %v", state, tc.gated, tc.wantPeerAndObj)
 				}
-				r.reconcileKubeProxyProfileObjects(ctx, agent, state)
 				for name, obj := range kubeProxyProfileNamespaceObjects(agent) {
 					err := cl.Get(ctx, types.NamespacedName{Namespace: profileNamespaceName(agent), Name: obj.GetName()}, obj)
 					switch {
@@ -651,11 +651,9 @@ func TestAProfileNamespaceFailureIsNotKubeProxys(t *testing.T) {
 		WithInterceptorFuncs(interceptors).Build()
 	recorder := record.NewFakeRecorder(4)
 	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: recorder}
-	state, err := r.reconcileKubeProxy(ctx, agent, "", true, credentialProxyProfileRead{config: kubeProxyProfileTestConfig(t, agent)})
-	if err != nil {
-		t.Fatal(err)
+	if _, err := r.reconcileKubeProxy(ctx, agent, "", true, credentialProxyProfileRead{config: kubeProxyProfileTestConfig(t, agent)}); err != nil {
+		t.Fatalf("a refused write in the profile namespace failed kube-proxy's reconcile: %v", err)
 	}
-	r.reconcileKubeProxyProfileObjects(ctx, agent, state)
 	appliedKubeProxyDeployment(t, cl, agent)
 	select {
 	case event := <-recorder.Events:
@@ -846,11 +844,9 @@ func TestKubeProxyProfileObjectsFollowTheGate(t *testing.T) {
 	}
 	pass := func(read credentialProxyProfileRead) {
 		t.Helper()
-		state, err := r.reconcileKubeProxy(ctx, agent, "", true, read)
-		if err != nil {
+		if _, err := r.reconcileKubeProxy(ctx, agent, "", true, read); err != nil {
 			t.Fatal(err)
 		}
-		r.reconcileKubeProxyProfileObjects(ctx, agent, state)
 	}
 	all := len(kubeProxyProfileNamespaceObjects(agent))
 	gated := credentialProxyProfileRead{config: kubeProxyProfileTestConfig(t, agent)}
@@ -975,5 +971,137 @@ func TestAnUnreadablePassCarriesAHandEditedGateUnchanged(t *testing.T) {
 	}
 	if got := kubeProxyLiveGateEnv(appliedKubeProxyDeployment(t, cl, agent)); !reflect.DeepEqual(got, whole) {
 		t.Errorf("a readable pass rendered gate variables %+v, want the whole gate %+v", got, whole)
+	}
+}
+
+// kube-proxy's objects in the profile namespace reconcile with kube-proxy, not
+// after the A2A stack, so a pass that returns in between keeps them in step.
+// Here every pass is refused at the egress allowlist, which returns before the
+// A2A stack and keeps doing so until the spec is edited: a new CA still
+// reaches the copy in the pass that mints it, and the objects still go when
+// the last profile does. The fence is seeded, as earlier passes left it: a
+// refused pass never reaches the step that applies it.
+func TestARefusedPassStillKeepsKubeProxysProfileObjectsInStep(t *testing.T) {
+	scheme := setupScheme()
+	agent := egressPolicyAgent(func(a *agentv1alpha1.PlatformAgent) {
+		a.Spec.Security.EgressAllowlist = &agentv1alpha1.EgressAllowlistSpec{ControlPlaneCIDRs: []string{"0.0.0.0/0"}}
+	})
+	profile := testAgentProfile(agent.Namespace, "auditor")
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(agent, profileNamespaceObject(agent), profileFenceObject(agent), &profile).
+		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+		WithInterceptorFuncs(ssaApplyInterceptor()).
+		Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: agent.Name, Namespace: agent.Namespace}}
+	ctx := context.Background()
+	refusedPass := func() {
+		t.Helper()
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		stored := &agentv1alpha1.PlatformAgent{}
+		if err := cl.Get(ctx, req.NamespacedName, stored); err != nil {
+			t.Fatal(err)
+		}
+		var reason string
+		for _, condition := range stored.Status.Conditions {
+			if condition.Type == "Ready" {
+				reason = condition.Reason
+			}
+		}
+		if reason != reasonEgressAllowlistRefused {
+			t.Fatalf("the pass was not refused at the egress allowlist (Ready reason %q), so this test proves nothing", reason)
+		}
+	}
+	caCopy := func() string {
+		t.Helper()
+		var source, copied corev1.ConfigMap
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: kubeProxyCABundleName(agent)}, &source); err != nil {
+			t.Fatal(err)
+		}
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: profileNamespaceName(agent), Name: kubeProxyCABundleName(agent)}, &copied); err != nil {
+			t.Fatalf("the CA bundle copy in the profile namespace: %v", err)
+		}
+		if source.Data["ca.crt"] == "" || copied.Data["ca.crt"] != source.Data["ca.crt"] {
+			t.Error("the profile namespace's CA bundle is not the agent namespace's")
+		}
+		return copied.Data["ca.crt"]
+	}
+
+	refusedPass()
+	if env := kubeProxyLiveGateEnv(appliedKubeProxyDeployment(t, cl, agent)); len(env) == 0 {
+		t.Fatal("kube-proxy rendered no gate for the bound profile, so there is nothing in the profile namespace to keep in step")
+	}
+	for name, obj := range kubeProxyProfileNamespaceObjects(agent) {
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: profileNamespaceName(agent), Name: obj.GetName()}, obj); err != nil {
+			t.Fatalf("the profile namespace's %s after a refused pass: %v", name, err)
+		}
+	}
+	first := caCopy()
+
+	// A new CA: the TLS Secret is gone, so the next pass mints one.
+	if err := cl.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: agent.Namespace, Name: kubeProxyTLSSecretName(agent)}}); err != nil {
+		t.Fatal(err)
+	}
+	refusedPass()
+	if rotated := caCopy(); rotated == first {
+		t.Error("a refused pass rotated kube-proxy's CA and left the old one in the profile namespace's copy")
+	}
+
+	// The last profile goes, and the gate with it.
+	if err := cl.Delete(ctx, &profile); err != nil {
+		t.Fatal(err)
+	}
+	refusedPass()
+	if env := kubeProxyLiveGateEnv(appliedKubeProxyDeployment(t, cl, agent)); len(env) != 0 {
+		t.Fatalf("kube-proxy still renders a gate with no profile bound: %+v", env)
+	}
+	for name, obj := range kubeProxyProfileNamespaceObjects(agent) {
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: profileNamespaceName(agent), Name: obj.GetName()}, obj); !apierrors.IsNotFound(err) {
+			t.Errorf("the profile namespace's %s outlived the gate on a refused pass: %v", name, err)
+		}
+	}
+}
+
+// A fresh install whose profile namespace does not exist yet when kube-proxy
+// reconciles: nothing is written there and nothing fails. Once the namespace
+// exists and a pass has fenced it, the passes after render kube-proxy's
+// objects in it.
+func TestKubeProxysProfileObjectsConvergeOnceTheProfileNamespaceExists(t *testing.T) {
+	agent := a2aTestAgent()
+	profile := testAgentProfile(agent.Namespace, "auditor")
+	r, cl, req := a2aGateTestReconciler(t, agent, &profile)
+	ctx := context.Background()
+	passes := func(n int) {
+		t.Helper()
+		for i := range n {
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatalf("Reconcile %d: %v", i+1, err)
+			}
+		}
+	}
+	passes(2)
+	if env := kubeProxyLiveGateEnv(appliedKubeProxyDeployment(t, cl, agent)); len(env) != 0 {
+		t.Errorf("kube-proxy rendered a gate with no profile namespace: %+v", env)
+	}
+	for name, obj := range kubeProxyProfileNamespaceObjects(agent) {
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: profileNamespaceName(agent), Name: obj.GetName()}, obj); !apierrors.IsNotFound(err) {
+			t.Errorf("the profile namespace's %s before the namespace exists: %v", name, err)
+		}
+	}
+
+	if err := cl.Create(ctx, profileNamespaceObject(agent)); err != nil {
+		t.Fatal(err)
+	}
+	passes(3)
+	for name, obj := range kubeProxyProfileNamespaceObjects(agent) {
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: profileNamespaceName(agent), Name: obj.GetName()}, obj); err != nil {
+			t.Errorf("the profile namespace's %s once the namespace exists and is fenced: %v", name, err)
+		}
+	}
+	if !appliedKubeProxyAdmitsProfiles(t, cl, agent) {
+		t.Error("kube-proxy does not admit the profile namespace once it is fenced")
 	}
 }
