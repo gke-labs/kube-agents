@@ -27,8 +27,9 @@ per entry of the upgrade-failure catalogue), which read the same cluster record,
 the `kubectl get`s after the PDB read, one per group in LATER_READS (the namespaced kinds;
 the Pods on their own; the Nodes through a jsonpath template; StorageClasses and
 PersistentVolumes), each failing on its own, the project reads the report makes once per
-project or location for them (`ProjectReads`: the project's backend services, compute
-instances and GKE operations, and the location's server config, each failure an error row
+project, location, or region for them (`ProjectReads`: the project's backend services, compute
+instances and GKE operations, the location's server config, and `compute regions describe` for
+each Standard cluster's region, each failure an error row
 that sets exit code 1), and, through the per-member context, whatever a rule reads itself
 (a rule that reads the audit log runs paged `gcloud logging read`s). A rule's blockers join
 the verdict and its risks get a column of their own; the add-on inventory one rule builds
@@ -42,6 +43,7 @@ number to its projectId) and, with
 `--readiness`, `container clusters get-credentials`, `compute backend-services list`,
 `compute instances list` and `container operations list` once per project (per reporter
 process: once per behind cluster under the Monday audit, which runs the reporter per cluster),
+`compute regions describe` once per `(project, region)` for Standard clusters,
 `container clusters describe` and a `container operations list` for one cluster for a member the list
 showed not RUNNING with no RUNNING operation on it (the status-age rule confirming a status and
 a holder the project's lists may predate), and, for a rule that reads the audit log,

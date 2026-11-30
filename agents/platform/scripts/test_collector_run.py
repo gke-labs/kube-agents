@@ -753,7 +753,15 @@ class SurgeQuotaHelperTest(unittest.TestCase):
             ("n2d-custom-8-32768-ext", 8, "n2d"),
             ("custom-4-16384", 4, "n1"),
             ("a2-highgpu-4g", 48, "a2"),
+            ("a3-highgpu-1g", 26, "a3"),
+            ("a3-highgpu-2g", 52, "a3"),
+            ("a3-highgpu-4g", 104, "a3"),
             ("a3-highgpu-8g", 208, "a3"),
+            ("a4-highgpu-8g", 224, "a4"),
+            ("c4d-standard-16", 16, "c4d"),
+            ("n4d-highmem-32", 32, "n4d"),
+            ("x4-megamem-960-metal", 960, "x4"),
+            ("h4d-highmem-192", 192, "h4d"),
             ("g2-standard-24", 24, "g2"),
             ("e2-micro", None, "e2"),
             ("f1-micro", None, "n1"),
@@ -903,6 +911,117 @@ class SurgeQuotaHelperTest(unittest.TestCase):
             {"metric": "SSD_TOTAL_GB", "limit": 4096.0, "usage": 400.0},
         ])
         self.assertIsNone(cr.evaluate_pool_surge_quota(spot_n2, default_net_private, spot_quotas))
+
+    def test_newer_dedicated_families_use_family_cpus_never_general_cpus(self):
+        cluster_priv = {"name": "c-priv", "location": "us-central1-a", "privateClusterConfig": {"enablePrivateNodes": True}}
+        for machine_type, expected_metric, vcpus in (
+            ("c4d-standard-16", "C4D_CPUS", 16.0),
+            ("n4d-highmem-32", "N4D_CPUS", 32.0),
+            ("x4-megamem-960-metal", "X4_CPUS", 960.0),
+            ("h4d-highmem-192", "H4D_CPUS", 192.0),
+        ):
+            pool = {
+                "name": f"pool-{expected_metric.lower()}",
+                "initialNodeCount": 1,
+                "config": {"machineType": machine_type, "diskType": "pd-balanced", "diskSizeGb": 100},
+                "upgradeSettings": {"strategy": "SURGE", "maxSurge": 1, "maxUnavailable": 0},
+            }
+            with self.subTest(case="shortfall-on-family-metric", machine_type=machine_type):
+                quotas = cr.index_region_quotas([
+                    {"metric": "CPUS", "limit": 10000.0, "usage": 0.0},
+                    {"metric": expected_metric, "limit": vcpus, "usage": vcpus},
+                    {"metric": "SSD_TOTAL_GB", "limit": 10000.0, "usage": 100.0},
+                ])
+                res = cr.evaluate_pool_surge_quota(pool, cluster_priv, quotas)
+                self.assertIsNotNone(res)
+                self.assertEqual([s["metric"] for s in res["shortfalls"]], [expected_metric])
+                self.assertEqual((res["shortfalls"][0]["needed"], res["shortfalls"][0]["headroom"]), (vcpus, 0.0))
+
+            with self.subTest(case="no-fallback-to-general-cpus", machine_type=machine_type):
+                # Even when regional CPUS is exhausted (24/24) and <FAMILY>_CPUS
+                # is absent from the quota table, dedicated families must not
+                # produce a false CPUS shortfall.
+                quotas_without_family = cr.index_region_quotas([
+                    {"metric": "CPUS", "limit": 24.0, "usage": 24.0},
+                    {"metric": "SSD_TOTAL_GB", "limit": 10000.0, "usage": 100.0},
+                ])
+                self.assertIsNone(cr.evaluate_pool_surge_quota(pool, cluster_priv, quotas_without_family))
+
+        # N1 (including custom-*) and E2 still charge regional CPUS.
+        for machine_type, expected_needed in (
+            ("e2-standard-8", 8.0),
+            ("e2-custom-4-8192", 4.0),
+            ("n1-standard-8", 8.0),
+            ("custom-4-8192", 4.0),
+        ):
+            pool = {
+                "name": "gen-pool",
+                "initialNodeCount": 1,
+                "config": {"machineType": machine_type, "diskType": "pd-balanced", "diskSizeGb": 100},
+                "upgradeSettings": {"strategy": "SURGE", "maxSurge": 1, "maxUnavailable": 0},
+            }
+            quotas = cr.index_region_quotas([
+                {"metric": "CPUS", "limit": 24.0, "usage": 22.0},
+                {"metric": "SSD_TOTAL_GB", "limit": 10000.0, "usage": 100.0},
+            ])
+            with self.subTest(case="general-cpus-family", machine_type=machine_type):
+                res = cr.evaluate_pool_surge_quota(pool, cluster_priv, quotas)
+                self.assertIsNotNone(res)
+                self.assertEqual([s["metric"] for s in res["shortfalls"]], ["CPUS"])
+                self.assertEqual(res["shortfalls"][0]["needed"], expected_needed)
+
+    def test_sub_8_gpu_a3_highgpu_shapes_check_a3_cpus_quota(self):
+        cluster_priv = {"name": "c-gpu", "location": "us-central1-a", "privateClusterConfig": {"enablePrivateNodes": True}}
+        for machine_type, expected_vcpus, gpus in (
+            ("a3-highgpu-1g", 26.0, 1),
+            ("a3-highgpu-2g", 52.0, 2),
+            ("a3-highgpu-4g", 104.0, 4),
+        ):
+            pool = {
+                "name": f"pool-{machine_type}",
+                "initialNodeCount": 1,
+                "config": {
+                    "machineType": machine_type,
+                    "accelerators": [{"acceleratorType": "nvidia-h100-80gb", "acceleratorCount": str(gpus)}],
+                    "diskType": "pd-balanced",
+                    "diskSizeGb": 100,
+                },
+                "upgradeSettings": {"strategy": "SURGE", "maxSurge": 1, "maxUnavailable": 0},
+            }
+            quotas = cr.index_region_quotas([
+                {"metric": "A3_CPUS", "limit": expected_vcpus, "usage": expected_vcpus},
+                {"metric": "NVIDIA_H100_GPUS", "limit": 32.0, "usage": float(gpus)},
+                {"metric": "SSD_TOTAL_GB", "limit": 10000.0, "usage": 100.0},
+            ])
+            with self.subTest(machine_type=machine_type):
+                res = cr.evaluate_pool_surge_quota(pool, cluster_priv, quotas)
+                self.assertIsNotNone(res)
+                self.assertEqual([s["metric"] for s in res["shortfalls"]], ["A3_CPUS"])
+                self.assertEqual((res["shortfalls"][0]["needed"], res["shortfalls"][0]["headroom"]), (expected_vcpus, 0.0))
+
+        # Spot a3-highgpu-2g pool checks PREEMPTIBLE_A3_CPUS when limit > 0.
+        spot_a3 = {
+            "name": "spot-a3-2g",
+            "initialNodeCount": 1,
+            "config": {
+                "machineType": "a3-highgpu-2g",
+                "spot": True,
+                "accelerators": [{"acceleratorType": "nvidia-h100-80gb", "acceleratorCount": "2"}],
+                "diskType": "pd-balanced",
+                "diskSizeGb": 100,
+            },
+            "upgradeSettings": {"strategy": "SURGE", "maxSurge": 1, "maxUnavailable": 0},
+        }
+        spot_quotas = cr.index_region_quotas([
+            {"metric": "PREEMPTIBLE_A3_CPUS", "limit": 52.0, "usage": 52.0},
+            {"metric": "A3_CPUS", "limit": 416.0, "usage": 0.0},
+            {"metric": "PREEMPTIBLE_NVIDIA_H100_GPUS", "limit": 16.0, "usage": 2.0},
+            {"metric": "SSD_TOTAL_GB", "limit": 10000.0, "usage": 100.0},
+        ])
+        spot_res = cr.evaluate_pool_surge_quota(spot_a3, cluster_priv, spot_quotas)
+        self.assertIsNotNone(spot_res)
+        self.assertEqual([s["metric"] for s in spot_res["shortfalls"]], ["PREEMPTIBLE_A3_CPUS"])
+        self.assertEqual(spot_res["shortfalls"][0]["needed"], 52.0)
 
 
 if __name__ == "__main__":

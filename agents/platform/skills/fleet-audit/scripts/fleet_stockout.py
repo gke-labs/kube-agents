@@ -180,8 +180,6 @@ CCC_DIMENSIONS_NEEDED = 2
 # The reservation affinity that carries its own zones, which a class-level
 # `priorityDefaults.location` cannot combine with.
 SPECIFIC_RESERVATION_AFFINITY = "Specific"
-# The field `gcloud compute regions describe --format json(quotas)` answers with.
-QUOTAS_FIELD = "quotas"
 
 # §3.8's ">20%", as a fraction, against the mean of the daily preemption
 # rates the API returns.

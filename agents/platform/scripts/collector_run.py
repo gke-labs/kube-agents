@@ -146,7 +146,10 @@ PATH_SLASH = "/"
 
 #: Machine-type parsing for surge vCPU and family-quota calculation.
 N1_FAMILY = "n1"
+E2_FAMILY = "e2"
+GENERAL_CPU_QUOTA_FAMILIES = frozenset({N1_FAMILY, E2_FAMILY})
 N1_TYPE_PREFIXES = frozenset({"custom", "f1", "g1"})
+FAMILY_CPU_QUOTA_SUFFIX = "_CPUS"
 MACHINE_TYPE_VCPU_RE = re.compile(
     r"^[a-z0-9]+-(?:standard|highmem|highcpu|megamem|ultramem|hypermem)-(\d+)(?:-\w+)?$"
 )
@@ -162,33 +165,14 @@ ACCELERATOR_MACHINE_VCPUS: dict[str, int] = {
     "a2-ultragpu-2g": 24,
     "a2-ultragpu-4g": 48,
     "a2-ultragpu-8g": 96,
+    "a3-highgpu-1g": 26,
+    "a3-highgpu-2g": 52,
+    "a3-highgpu-4g": 104,
     "a3-highgpu-8g": 208,
     "a3-megagpu-8g": 208,
     "a3-edgegpu-8g": 208,
     "a3-ultragpu-8g": 224,
-}
-# Machine families that draw exclusively from a dedicated regional `*_CPUS` quota
-# metric rather than the region's N1/E2 `CPUS` quota. N1 and E2 draw from `CPUS`.
-FAMILY_CPU_QUOTA_METRICS: dict[str, str] = {
-    "n2": "N2_CPUS",
-    "n2d": "N2D_CPUS",
-    "n4": "N4_CPUS",
-    "c2": "C2_CPUS",
-    "c2d": "C2D_CPUS",
-    "c3": "C3_CPUS",
-    "c3d": "C3D_CPUS",
-    "c4": "C4_CPUS",
-    "c4a": "C4A_CPUS",
-    "m1": "M1_CPUS",
-    "m2": "M2_CPUS",
-    "m3": "M3_CPUS",
-    "t2d": "T2D_CPUS",
-    "t2a": "T2A_CPUS",
-    "h3": "H3_CPUS",
-    "a2": "A2_CPUS",
-    "a3": "A3_CPUS",
-    "g2": "G2_CPUS",
-    "z3": "Z3_CPUS",
+    "a4-highgpu-8g": 224,
 }
 GPU_QUOTA_METRICS: dict[str, str] = {
     "nvidia-tesla-t4": "NVIDIA_T4_GPUS",
@@ -906,29 +890,34 @@ def _select_quota_metric(
 
 
 def _select_cpu_quota_metric(
-    family_base: str | None,
+    family: str,
     quota_map: dict[str, tuple[float, float]],
     *,
     preemptible: bool,
 ) -> str | None:
     """Pick the single active regional CPU quota metric for a node pool.
 
-    Dedicated machine families (`N2_CPUS`, `C3_CPUS`, etc.) do not consume the
-    regional N1/E2 `CPUS` quota. For Spot/Preemptible pools on a dedicated
+    Only N1 (including `custom-*`, `f1-*`, `g1-*`) and E2 draw from the
+    regional `CPUS` quota. Every other machine family draws from its own
+    dedicated `<FAMILY>_CPUS` metric (`N2_CPUS`, `C3_CPUS`, `C4D_CPUS`, etc.)
+    and never falls back to `CPUS`. For Spot/Preemptible pools on a dedicated
     family, Compute Engine checks `PREEMPTIBLE_<FAMILY>_CPUS` when its limit is
     positive, else `PREEMPTIBLE_CPUS` when its limit is positive, else the
-    dedicated `<FAMILY>_CPUS` metric (never falling back to N1/E2 `CPUS`).
+    dedicated `<FAMILY>_CPUS` metric.
     """
-    if family_base:
-        if preemptible:
-            family_preemptible = f"{PREEMPTIBLE_QUOTA_PREFIX}{family_base}"
-            if family_preemptible in quota_map and quota_map[family_preemptible][0] > 0:
-                return family_preemptible
-            general_preemptible = f"{PREEMPTIBLE_QUOTA_PREFIX}{QUOTA_METRIC_CPUS}"
-            if general_preemptible in quota_map and quota_map[general_preemptible][0] > 0:
-                return general_preemptible
-        return family_base if family_base in quota_map else None
-    return _select_quota_metric(QUOTA_METRIC_CPUS, quota_map, preemptible=preemptible)
+    if not family:
+        return None
+    if family in GENERAL_CPU_QUOTA_FAMILIES:
+        return _select_quota_metric(QUOTA_METRIC_CPUS, quota_map, preemptible=preemptible)
+    family_base = f"{family.upper()}{FAMILY_CPU_QUOTA_SUFFIX}"
+    if preemptible:
+        family_preemptible = f"{PREEMPTIBLE_QUOTA_PREFIX}{family_base}"
+        if family_preemptible in quota_map and quota_map[family_preemptible][0] > 0:
+            return family_preemptible
+        general_preemptible = f"{PREEMPTIBLE_QUOTA_PREFIX}{QUOTA_METRIC_CPUS}"
+        if general_preemptible in quota_map and quota_map[general_preemptible][0] > 0:
+            return general_preemptible
+    return family_base if family_base in quota_map else None
 
 
 def _pool_uses_private_nodes(pool: dict, cluster: dict) -> bool:
@@ -993,8 +982,7 @@ def evaluate_pool_surge_quota(
     if vcpus is not None and vcpus > 0:
         vcpu_needed = float(surge_nodes * vcpus)
         family = machine_family(machine_type)
-        family_base = FAMILY_CPU_QUOTA_METRICS.get(family)
-        add_demand(_select_cpu_quota_metric(family_base, quota_map, preemptible=preemptible), vcpu_needed, UNIT_VCPU)
+        add_demand(_select_cpu_quota_metric(family, quota_map, preemptible=preemptible), vcpu_needed, UNIT_VCPU)
 
     gpu_totals: dict[str, int] = {}
     for acc in config.get("accelerators") or []:

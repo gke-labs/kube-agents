@@ -117,19 +117,9 @@ RULE_ID = "surge-capacity"
 ENTRY = 2
 CAN_BLOCK = True
 
-# Upgrade settings as `nodePools[].upgradeSettings` spells them. A pool with no block is
-# on GKE's defaults; inside a block the API omits a zero `maxSurge` (the fixture catalogue's
-# state assertion for `readiness-surge-blocked` reads the same), so an absent key is 0.
-UPGRADE_SETTINGS_KEY = "upgradeSettings"
-STRATEGY_KEY = "strategy"
-STRATEGY_SURGE = "SURGE"
-STRATEGY_BLUE_GREEN = "BLUE_GREEN"
-MAX_SURGE_KEY = "maxSurge"
-MAX_UNAVAILABLE_KEY = "maxUnavailable"
-DEFAULT_MAX_SURGE = 1
-DEFAULT_MAX_UNAVAILABLE = 0
-BLUE_GREEN_SETTINGS_KEY = "blueGreenSettings"
-AUTOSCALED_ROLLOUT_KEY = "autoscaledRolloutPolicy"
+# Upgrade strategy values returned by `collector_run.pool_upgrade_settings`.
+STRATEGY_SURGE = collector_run.SURGE_STRATEGY_SURGE
+STRATEGY_BLUE_GREEN = collector_run.SURGE_STRATEGY_BLUE_GREEN
 # Autoscaler limits as `nodePools[].autoscaling` spells them: a total across zones when
 # set, else a per-zone maximum times the pool's zones.
 AUTOSCALING_KEY = "autoscaling"
