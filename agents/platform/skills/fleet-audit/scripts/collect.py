@@ -11483,11 +11483,13 @@ def _populate_kcc_cfs_quota_context(
         else:
             cache_key = (target_project, target_location, target_cluster, target_pool)
             if cache_key not in describe_cache:
+                # No `--` before the pool: the broker's command policy reads
+                # `--` as an unknown flag and refuses the command. The target
+                # regexes above, which refuse a "-"-led name, are the defence.
                 describe_argv = [
-                    "gcloud", "container", "node-pools", "describe",
+                    "gcloud", "container", "node-pools", "describe", target_pool,
                     "--cluster", target_cluster, "--location", target_location,
                     "--project", target_project, "--format", "json",
-                    "--", target_pool,
                 ]
                 parsed_pool, desc_run = run_and_gate(describe_argv, kubeconfig, run=run)
                 cmd_str = shlex.join(describe_argv)

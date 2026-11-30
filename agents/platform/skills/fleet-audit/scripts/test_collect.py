@@ -17551,7 +17551,7 @@ class TestKccKubeletCfsQuotaDrift(unittest.TestCase):
                 )
                 hits = [c for c in res_hit["candidates"] if c["check"] == collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG]
                 self.assertEqual(len(hits), 1)
-                self.assertIn("gcloud container node-pools describe --cluster ext-cluster --location us-east1 --project other-proj --format json -- ext-pool", hits[0]["command"])
+                self.assertIn("gcloud container node-pools describe ext-pool", hits[0]["command"])
                 self.assertIn("kubectl get --raw", hits[0]["command"])
                 self.assertIn("limit=500", hits[0]["command"])
 
@@ -17739,12 +17739,23 @@ class TestKccKubeletCfsQuotaDrift(unittest.TestCase):
                         self.assertIn(collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG, uneval)
                         self.assertTrue(uneval[collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG].startswith("Undetermined:"))
                         self.assertNotIn(collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG, {c["check"] for c in res["candidates"]})
-                # The well-formed target is described, the pool after `--`.
+                # The well-formed target is described, and the broker's command
+                # policy admits the argv as the collector builds it.
                 describes.clear()
                 good = self._kcc_node_pool("ext-pool", ns="infra", project="other-proj", location="us-east1", cluster_ref={"external": external})
                 collect.collect_cluster(cluster_obj, "compliance-audit", collect.COMPLIANCE_CHECKS, run=make_run([good]))
                 self.assertEqual(len(describes), 1)
-                self.assertEqual(describes[0][-2:], ["--", "ext-pool"])
+                self.assertEqual(describes[0][4], "ext-pool")
+                self.assertNotIn("--", describes[0])
+                sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+                import command_policy
+
+                import cluster_metadata_scope
+
+                decision = command_policy.evaluate(describes[0])
+                self.assertTrue(decision.allowed, decision.message)
+                # The exclusion check walks the same argv, and reads a `--` as unreadable too.
+                self.assertIsNotNone(cluster_metadata_scope._gcloud_walk(describes[0]))
 
         for project, location, cluster, pool, ok in (
             ("acme", "us-central1", "prod-a", "pool-1", True),
