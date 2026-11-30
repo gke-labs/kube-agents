@@ -564,12 +564,15 @@ gcloud compute regions describe <dr-region> --project=<project> --format="json(q
 ```
 
 - Compare each production primary node pool's machine family, exact shape,
-  accelerators, and current node count (net of matching standby nodes already
-  running in a paired DR cluster) against the DR region's offered shapes and
-  quota headroom (`limit - usage`) for aggregate `CPUS`, family `<FAMILY>_CPUS`
-  (for example `N2D_CPUS`, `N4_CPUS`), and GPU metrics (`NVIDIA_L4_GPUS`,
-  `NVIDIA_A100_GPUS`). Also check combined regional demand across all
-  production pools on the primary cluster.
+  accelerators, provisioning model (on-demand vs. Spot/preemptible), and
+  current node count (net of matching standby nodes already running in a paired
+  DR cluster) against the DR region's offered shapes and quota headroom
+  (`limit - usage`) for each pool's active metric: `CPUS` for N1/E2 families,
+  dedicated `<FAMILY>_CPUS` (for example `N2D_CPUS`, `N4_CPUS`) for all other
+  families, GPU metrics (`NVIDIA_L4_GPUS`, `NVIDIA_A100_GPUS`), and
+  `PREEMPTIBLE_*` metrics for Spot/preemptible pools when a positive
+  preemptible quota limit is configured. Also check combined regional demand
+  across all production pools sharing an active metric on the primary cluster.
 - `machine-types list` checks machine family and exact shape availability
   (including fixed-GPU machine families such as `g2`, `a2`, and `a3`). Attached
   accelerators on general-purpose shapes (such as `n1-*`) are checked through
@@ -580,7 +583,9 @@ gcloud compute regions describe <dr-region> --project=<project> --format="json(q
   same, or if the DR region offers the shape and its quota headroom covers the
   demand, report no gap for that pool.
 - **Degrade cleanly on read failures:** if either `gcloud` command fails for a
-  DR region, record an unevaluated limitation rather than a false positive.
+  DR region (or `machine-types list` returns an empty catalog, such as for an
+  invalid or misspelled DR region), record an unevaluated limitation rather
+  than a false positive.
 
 ### 3. Classify the cause and require compatibility checks before switching families
 
@@ -589,8 +594,10 @@ gcloud compute regions describe <dr-region> --project=<project> --format="json(q
   - **`capacity`** — the primary machine family or exact machine type
     (including fixed-GPU shapes such as `g2`/`a2`/`a3`) is not offered in the DR
     region.
-  - **`quota`** — the shape is offered, but regional `CPUS`, family `*_CPUS`,
-    or GPU quota headroom is below the primary's current node demand.
+  - **`quota`** — the shape is offered, but the pool's active regional quota
+    headroom (`CPUS` for N1/E2, family `*_CPUS`, `PREEMPTIBLE_*` for
+    Spot/preemptible pools with positive limits, or GPU quota) is below the
+    primary's current node demand.
   - **`capacity,quota`** — both availability and quota fail.
 - Whenever suggesting an alternative or newer-generation machine family (or a
   `ComputeClass` fallback chain), list all five workload compatibility checks

@@ -6066,11 +6066,11 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
             ],
         )
         dr_types = [{"name": "n4-standard-8", "zone": "us-east4-a"}]
-        # Each pool needs 80 vCPU (fits under 100), but combined 160 > 100.
-        dr_quotas = [{"metric": "CPUS", "limit": 120.0, "usage": 20.0}]
+        # Each pool needs 80 vCPU (fits under 100), but combined 160 > 100 on N4_CPUS.
+        dr_quotas = [{"metric": "N4_CPUS", "limit": 120.0, "usage": 20.0}]
         findings = fs.check_dr_region_capacity_gap(primary, "us-east4", dr_types, dr_quotas)
         self.assertEqual(len(findings), 1)
-        self.assertEqual(findings[0]["object"], "Quota/us-east4:CPUS")
+        self.assertEqual(findings[0]["object"], "Quota/us-east4:N4_CPUS")
         self.assertEqual(findings[0]["cause"], fs.DR_CAUSE_QUOTA)
         self.assertIn("pool-a, pool-b", findings[0]["excerpt"])
         self.assertIn("combined needed 160", findings[0]["excerpt"])
@@ -6103,9 +6103,13 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
             [{"name": "app-pool", "currentNodeCount": 6, "config": {"machineType": "n4-standard-8"}}],
         )
         dr_types = [{"name": "n4-standard-8", "zone": "us-east4-a"}]
-        # Additional demand is (10 - 6) * 8 = 32 vCPU; headroom is 40 vCPU -> fits!
-        dr_quotas = [{"metric": "CPUS", "limit": 88.0, "usage": 48.0}]
+        # Additional demand is (10 - 6) * 8 = 32 vCPU; N4_CPUS headroom is 40 vCPU -> fits!
+        dr_quotas = [{"metric": "N4_CPUS", "limit": 88.0, "usage": 48.0}]
         self.assertEqual(fs.check_dr_region_capacity_gap(primary, "us-east4", dr_types, dr_quotas, dr_cluster=dr), [])
+        # Without the 6 standby nodes, 80 vCPU > 40 headroom breaches N4_CPUS.
+        without_dr = fs.check_dr_region_capacity_gap(primary, "us-east4", dr_types, dr_quotas)
+        self.assertEqual(len(without_dr), 1)
+        self.assertEqual(without_dr[0]["quota_shortfalls"][0]["metric"], "N4_CPUS")
 
     def test_non_production_exempt_and_zero_node_pools_are_skipped(self):
         primary = self._cluster(
@@ -6178,7 +6182,7 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
             if argv[:4] == list(fs.DR_MACHINE_TYPES_ARGV):
                 return run_of(1, "", "PERMISSION_DENIED: compute.machineTypes.list denied")
             if argv[:4] == list(fs.DR_REGIONS_DESCRIBE_ARGV):
-                return run_of(0, json.dumps({"quotas": [{"metric": "CPUS", "limit": 16.0, "usage": 0.0}]}))
+                return run_of(0, json.dumps({"quotas": [{"metric": "N2D_CPUS", "limit": 16.0, "usage": 0.0}]}))
             return run_of(1, "", f"unexpected: {argv}")
 
         report = fs.collect_dr_region_parity(clusters=[primary], dr_region="europe-west9", run=fake_run)
@@ -6343,6 +6347,7 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
         ]
         dr_quotas = [
             {"metric": "CPUS", "limit": 50.0, "usage": 0.0},
+            {"metric": "X9_CPUS", "limit": 50.0, "usage": 0.0},
             {"metric": "NVIDIA_H100_GPUS", "limit": 1.0, "usage": 0.0},
         ]
         findings = fs.check_dr_region_capacity_gap(primary, "europe-west9", dr_types, dr_quotas)
@@ -6397,12 +6402,12 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
         )
         dr_types = [{"name": "n4-standard-8", "zone": "us-east4-a"}]
         # big-pool needs 120 (>100), small-pool needs 40 (<=100), combined 160 (>100).
-        dr_quotas = [{"metric": "CPUS", "limit": 100.0, "usage": 0.0}]
+        dr_quotas = [{"metric": "N4_CPUS", "limit": 100.0, "usage": 0.0}]
         findings = fs.check_dr_region_capacity_gap(primary, "us-east4", dr_types, dr_quotas)
         objects = [f["object"] for f in findings]
         self.assertIn("NodePool/big-pool", objects)
-        self.assertIn("Quota/us-east4:CPUS", objects)
-        agg = next(f for f in findings if f["object"] == "Quota/us-east4:CPUS")
+        self.assertIn("Quota/us-east4:N4_CPUS", objects)
+        agg = next(f for f in findings if f["object"] == "Quota/us-east4:N4_CPUS")
         self.assertIn("combined needed 160", agg["excerpt"])
         # Pure quota findings with no offered alternatives use quota staging advice.
         self.assertEqual(agg["staging_test"], fs.DR_QUOTA_STAGING_ADVICE)
@@ -6609,7 +6614,7 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
             list(reversed(primary_a["nodePools"])),
         )
         dr_types = [{"name": "n4-standard-8", "zone": "us-east4-a"}]
-        dr_quotas = [{"metric": "CPUS", "limit": 120.0, "usage": 20.0}]
+        dr_quotas = [{"metric": "N4_CPUS", "limit": 120.0, "usage": 20.0}]
         f1 = fs.check_dr_region_capacity_gap(primary_a, "us-east4", dr_types, dr_quotas)
         f2 = fs.check_dr_region_capacity_gap(primary_b, "us-east4", dr_types, dr_quotas)
         self.assertEqual(f1, f2)
@@ -6637,7 +6642,7 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
             if argv[:4] == list(fs.DR_MACHINE_TYPES_ARGV):
                 return run_of(0, json.dumps(dr_types))
             if argv[:4] == list(fs.DR_REGIONS_DESCRIBE_ARGV):
-                return run_of(0, json.dumps({"quotas": [{"metric": "CPUS", "limit": 40.0, "usage": 0.0}]}))
+                return run_of(0, json.dumps({"quotas": [{"metric": "N4_CPUS", "limit": 40.0, "usage": 0.0}]}))
             return run_of(1, "", f"unexpected: {argv}")
 
         report = fs.collect_dr_region_parity(clusters=[primary_paired, unreadable_dr], run=fake_run)
@@ -6729,7 +6734,7 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
         self.assertEqual(fs._dr_existing_shape_nodes(dr_mixed), {("n4-standard-8", ()): 1})
 
         dr_types = [{"name": "n4-standard-8", "zone": "us-east4-a", "guestCpus": 8}]
-        dr_quotas = [{"metric": "CPUS", "limit": 16.0, "usage": 0.0}]
+        dr_quotas = [{"metric": "N4_CPUS", "limit": 16.0, "usage": 0.0}]
         findings = fs.check_dr_region_capacity_gap(primary, "us-east4", dr_types, dr_quotas, dr_cluster=dr_mixed)
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0]["cause"], fs.DR_CAUSE_QUOTA)
@@ -6754,13 +6759,273 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
             primary,
             "us-east4",
             dr_types,
-            [{"metric": "CPUS", "limit": 24.0, "usage": 0.0}],
+            [{"metric": "N4_CPUS", "limit": 24.0, "usage": 0.0}],
             dr_cluster=dr_only_excluded,
         )
         self.assertEqual(len(findings_excluded), 1)
         self.assertEqual(findings_excluded[0]["dr_existing_node_count"], 0)
         self.assertEqual(findings_excluded[0]["additional_nodes_needed"], 4)
         self.assertEqual(findings_excluded[0]["vcpus_needed"], 32)
+
+    def test_dedicated_families_skip_cpus_and_spot_pools_check_preemptible_quotas(self):
+        # Dedicated families (n2, n4, c3) must NOT trigger a false CPUS shortfall
+        # even when regional CPUS headroom is 0, and must NOT sum into CPUS alongside e2.
+        primary_ondemand = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [
+                {"name": "n2-pool", "currentNodeCount": 4, "config": {"machineType": "n2-standard-8"}},
+                {"name": "n4-pool", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}},
+                {"name": "c3-pool", "currentNodeCount": 4, "config": {"machineType": "c3-standard-8"}},
+                {"name": "e2-pool", "currentNodeCount": 2, "config": {"machineType": "e2-standard-4"}},
+            ],
+        )
+        dr_types = [
+            {"name": "n2-standard-8", "zone": "us-east4-a", "guestCpus": 8},
+            {"name": "n4-standard-8", "zone": "us-east4-a", "guestCpus": 8},
+            {"name": "c3-standard-8", "zone": "us-east4-a", "guestCpus": 8},
+            {"name": "e2-standard-4", "zone": "us-east4-a", "guestCpus": 4},
+            {"name": "g2-standard-4", "zone": "us-east4-a", "guestCpus": 4},
+        ]
+        # CPUS headroom is 8 (enough for e2-pool alone, far below n2/n4/c3 demand);
+        # each dedicated family has ample <FAMILY>_CPUS headroom.
+        dr_quotas_tight_cpus = [
+            {"metric": "CPUS", "limit": 24.0, "usage": 16.0},
+            {"metric": "N2_CPUS", "limit": 64.0, "usage": 0.0},
+            {"metric": "N4_CPUS", "limit": 64.0, "usage": 0.0},
+            {"metric": "C3_CPUS", "limit": 64.0, "usage": 0.0},
+        ]
+        self.assertEqual(
+            fs.check_dr_region_capacity_gap(primary_ondemand, "us-east4", dr_types, dr_quotas_tight_cpus),
+            [],
+        )
+        # Even with CPUS headroom == 0, pure dedicated families produce zero findings.
+        primary_dedicated_only = self._cluster(
+            "prod-dedicated",
+            "us-central1",
+            [
+                {"name": "n2-pool", "currentNodeCount": 4, "config": {"machineType": "n2-standard-8"}},
+                {"name": "n4-pool", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}},
+                {"name": "c3-pool", "currentNodeCount": 4, "config": {"machineType": "c3-standard-8"}},
+            ],
+        )
+        dr_quotas_zero_cpus = [
+            {"metric": "CPUS", "limit": 24.0, "usage": 24.0},
+            {"metric": "N2_CPUS", "limit": 64.0, "usage": 0.0},
+            {"metric": "N4_CPUS", "limit": 64.0, "usage": 0.0},
+            {"metric": "C3_CPUS", "limit": 64.0, "usage": 0.0},
+        ]
+        self.assertEqual(
+            fs.check_dr_region_capacity_gap(primary_dedicated_only, "us-east4", dr_types, dr_quotas_zero_cpus),
+            [],
+        )
+
+        # Spot/preemptible pools must check positive PREEMPTIBLE_* quotas rather than
+        # clearing against ample on-demand limits.
+        primary_spot = self._cluster(
+            "prod-spot",
+            "us-central1",
+            [
+                {"name": "spot-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8", "spot": True}},
+                {"name": "preempt-c3", "currentNodeCount": 4, "config": {"machineType": "c3-standard-8", "preemptible": True}},
+                {"name": "spot-e2", "currentNodeCount": 4, "config": {"machineType": "e2-standard-4", "spot": True}},
+                {
+                    "name": "spot-l4",
+                    "currentNodeCount": 4,
+                    "config": {
+                        "machineType": "g2-standard-4",
+                        "spot": True,
+                        "accelerators": [{"acceleratorType": "nvidia-l4", "acceleratorCount": "1"}],
+                    },
+                },
+            ],
+        )
+        dr_quotas_spot = [
+            {"metric": "CPUS", "limit": 500.0, "usage": 0.0},
+            {"metric": "N4_CPUS", "limit": 500.0, "usage": 0.0},
+            {"metric": "C3_CPUS", "limit": 500.0, "usage": 0.0},
+            {"metric": "NVIDIA_L4_GPUS", "limit": 32.0, "usage": 0.0},
+            # Positive but insufficient preemptible limits:
+            {"metric": "PREEMPTIBLE_N4_CPUS", "limit": 16.0, "usage": 0.0},
+            # PREEMPTIBLE_C3_CPUS is 0 -> GCE falls back to positive PREEMPTIBLE_CPUS.
+            {"metric": "PREEMPTIBLE_C3_CPUS", "limit": 0.0, "usage": 0.0},
+            {"metric": "PREEMPTIBLE_CPUS", "limit": 12.0, "usage": 0.0},
+            {"metric": "PREEMPTIBLE_NVIDIA_L4_GPUS", "limit": 2.0, "usage": 0.0},
+        ]
+        spot_findings = fs.check_dr_region_capacity_gap(primary_spot, "us-east4", dr_types, dr_quotas_spot)
+        by_obj = {f["object"]: f for f in spot_findings}
+        self.assertEqual(by_obj["NodePool/spot-n4"]["quota_shortfalls"][0]["metric"], "PREEMPTIBLE_N4_CPUS")
+        self.assertEqual(by_obj["NodePool/preempt-c3"]["quota_shortfalls"][0]["metric"], "PREEMPTIBLE_CPUS")
+        self.assertEqual(by_obj["NodePool/spot-e2"]["quota_shortfalls"][0]["metric"], "PREEMPTIBLE_CPUS")
+        self.assertEqual(
+            {sf["metric"] for sf in by_obj["NodePool/spot-l4"]["quota_shortfalls"]},
+            {"PREEMPTIBLE_CPUS", "PREEMPTIBLE_NVIDIA_L4_GPUS"},
+        )
+        # Combined PREEMPTIBLE_CPUS demand across preempt-c3 (32) + spot-e2 (16) + spot-l4 (16) = 64 > 12.
+        self.assertIn("Quota/us-east4:PREEMPTIBLE_CPUS", by_obj)
+        self.assertIn("combined needed 64", by_obj["Quota/us-east4:PREEMPTIBLE_CPUS"]["excerpt"])
+
+        # When all PREEMPTIBLE_* limits are 0, Spot pools fall back to dedicated on-demand quota.
+        primary_spot_fallback = self._cluster(
+            "prod-spot-fb",
+            "us-central1",
+            [{"name": "spot-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8", "spot": True}}],
+        )
+        dr_quotas_zero_preempt = [
+            {"metric": "PREEMPTIBLE_N4_CPUS", "limit": 0.0, "usage": 0.0},
+            {"metric": "PREEMPTIBLE_CPUS", "limit": 0.0, "usage": 0.0},
+            {"metric": "N4_CPUS", "limit": 16.0, "usage": 0.0},
+        ]
+        fb_findings = fs.check_dr_region_capacity_gap(primary_spot_fallback, "us-east4", dr_types, dr_quotas_zero_preempt)
+        self.assertEqual(len(fb_findings), 1)
+        self.assertEqual(fb_findings[0]["quota_shortfalls"][0]["metric"], "N4_CPUS")
+
+    def test_empty_machine_types_list_records_unevaluated_not_capacity_gap(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [{"name": "prod-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}}],
+        )
+        for stderr_text in ("Listed 0 items.\n", "", "WARNING: region not found"):
+            with self.subTest(stderr=stderr_text):
+                def fake_run(argv: list[str], **_kwargs):
+                    if argv[:4] == list(fs.DR_MACHINE_TYPES_ARGV):
+                        return run_of(0, "[]", stderr_text)
+                    if argv[:4] == list(fs.DR_REGIONS_DESCRIBE_ARGV):
+                        return run_of(1, "", "ERROR: The resource 'regions/europe-west99' was not found")
+                    return run_of(1, "", f"unexpected: {argv}")
+
+                report = fs.collect_dr_region_parity(clusters=[primary], dr_region="europe-west99", run=fake_run)
+                # Must NOT emit a false critical capacity gap for an invalid/typoed DR region.
+                self.assertEqual(report["findings"], [])
+                self.assertEqual(len(report["unevaluated"]), 2)
+                mt_note = next(u["reason"] for u in report["unevaluated"] if "machine-type availability" in u["reason"])
+                self.assertIn("no machine types returned", mt_note)
+                self.assertIn("gcloud compute machine-types list", mt_note)
+                if "WARNING:" in stderr_text:
+                    self.assertIn("WARNING: region not found", mt_note)
+
+    def test_collect_fleet_preserves_non_running_dr_standby_and_primary_pairings(self):
+        def make_run(cluster_items: list[dict]):
+            def fake_run(argv: list[str], **_kwargs):
+                cmd = " ".join(argv)
+                if argv[:4] == ["gcloud", "container", "clusters", "list"]:
+                    return run_of(0, json.dumps(cluster_items))
+                if argv[:4] == ["gcloud", "container", "clusters", "get-credentials"]:
+                    return run_of(0, "")
+                if argv[:3] == ["kubectl", "get", fs.COMPUTECLASS_KIND]:
+                    return run_of(0, json.dumps({"items": []}))
+                if argv[:2] == ["kubectl", "get"] and "--raw" in argv:
+                    raw_path = argv[argv.index("--raw") + 1]
+                    if "/nodes" in raw_path:
+                        nodes = [
+                            {"kind": "Node", "metadata": {"name": f"n-{i}", "labels": {fs.NODEPOOL_LABEL: "n4-pool"}}}
+                            for i in range(4)
+                        ]
+                        return run_of(0, json.dumps({"metadata": {}, "items": nodes}))
+                    return run_of(0, json.dumps({"metadata": {}, "items": []}))
+                if argv[:3] == ["kubectl", "get", fs.CAPACITY_BUFFER_RESOURCE]:
+                    return run_of(0, json.dumps({"items": []}))
+                if argv[:3] == ["gcloud", "logging", "read"]:
+                    return run_of(0, "[]")
+                if argv[:4] == ["gcloud", "compute", "reservations", "list"]:
+                    return run_of(0, "[]")
+                if argv[:4] == list(fs.DR_MACHINE_TYPES_ARGV):
+                    return run_of(0, json.dumps([{"name": "n4-standard-8", "zone": "europe-west9-a", "guestCpus": 8}]))
+                if argv[:4] == list(fs.DR_REGIONS_DESCRIBE_ARGV):
+                    return run_of(0, json.dumps({"quotas": [{"metric": "N4_CPUS", "limit": 16.0, "usage": 0.0}]}))
+                return run_of(1, "", f"unexpected: {cmd}")
+
+            return fake_run
+
+        running_primary = {
+            "name": "prod-primary",
+            "location": "us-central1",
+            "locations": ["us-central1-a", "us-central1-b"],
+            "status": "RUNNING",
+            "currentMasterVersion": "1.35.8-gke.1000",
+            "autopilot": {"enabled": False},
+            "autoscaling": {"enableNodeAutoprovisioning": False},
+            "resourceLabels": {"dr-cluster": "prod-dr"},
+            "nodePools": [
+                {
+                    "name": "n4-pool",
+                    "locations": ["us-central1-a", "us-central1-b"],
+                    "initialNodeCount": 4,
+                    "config": {"machineType": "n4-standard-8"},
+                }
+            ],
+        }
+        degraded_standby = {
+            "name": "prod-dr",
+            "location": "europe-west9",
+            "status": "DEGRADED",
+            "autopilot": {"enabled": False},
+            "autoscaling": {"enableNodeAutoprovisioning": False},
+            "resourceLabels": {},
+        }
+        # Also test pairing declared ONLY on a PROVISIONING standby cluster.
+        unlabelled_primary = {**running_primary, "resourceLabels": {}}
+        provisioning_standby = {
+            **degraded_standby,
+            "status": "PROVISIONING",
+            "resourceLabels": {"primary-cluster": "prod-primary"},
+        }
+        # Also test a DEGRADED primary cluster paired via dr-region.
+        degraded_primary = {
+            "name": "prod-sick",
+            "location": "us-central1",
+            "status": "DEGRADED",
+            "autopilot": {"enabled": False},
+            "autoscaling": {"enableNodeAutoprovisioning": False},
+            "resourceLabels": {"dr-region": "europe-west9"},
+        }
+
+        with TemporaryDirectory() as tmp, patch.object(fs, "KUBECONFIG_DIR", Path(tmp)), patch.object(fs, "paged_dump", _shared_run_tests.cr.paged_dump):
+            manifest = fs.collect_fleet("acme", run=make_run([running_primary, degraded_standby]))
+            self.assertIn(fs.DR_PARITY_REPORT_KEY, manifest)
+            self.assertNotIn(fs.DR_NOT_RUNNING_CLUSTER_KEY, json.dumps(manifest))
+            parity = manifest[fs.DR_PARITY_REPORT_KEY]
+            self.assertEqual(len(parity["findings"]), 1)
+            self.assertEqual(parity["findings"][0]["dr_existing_node_count"], 0)
+            self.assertTrue(
+                any("prod-dr" in note and "DEGRADED" in note and "were not credited" in note for note in parity["limitations"]),
+                parity["limitations"],
+            )
+
+            manifest_standby_label = fs.collect_fleet("acme", run=make_run([unlabelled_primary, provisioning_standby]))
+            self.assertIn(fs.DR_PARITY_REPORT_KEY, manifest_standby_label)
+            self.assertNotIn(fs.DR_NOT_RUNNING_CLUSTER_KEY, json.dumps(manifest_standby_label))
+            parity_standby = manifest_standby_label[fs.DR_PARITY_REPORT_KEY]
+            self.assertTrue(
+                any("prod-dr" in note and "PROVISIONING" in note and "were not credited" in note for note in parity_standby["limitations"]),
+                parity_standby["limitations"],
+            )
+
+            manifest_sick_primary = fs.collect_fleet("acme", run=make_run([unlabelled_primary, degraded_primary]))
+            self.assertIn(fs.DR_PARITY_REPORT_KEY, manifest_sick_primary)
+            parity_sick = manifest_sick_primary[fs.DR_PARITY_REPORT_KEY]
+            self.assertEqual(len(parity_sick["unevaluated"]), 1)
+            self.assertEqual(parity_sick["unevaluated"][0]["primary_cluster"], "prod-sick")
+            self.assertIn("DEGRADED", parity_sick["unevaluated"][0]["reason"])
+
+    def test_parse_knowledge_dr_pairs_skips_invalid_utf8_notes(self):
+        with TemporaryDirectory() as tmp:
+            bad_utf8 = Path(tmp) / "latin1-note.md"
+            bad_utf8.write_bytes(b"\xff\xfe---\ndr_pairs:\n  - primary_cluster: broken\n---\n")
+            good = Path(tmp) / "valid.md"
+            good.write_text(
+                "---\n"
+                "dr_pairs:\n"
+                "  - primary_cluster: prod-a\n"
+                "    dr_region: europe-west9\n"
+                "---\n",
+                encoding="utf-8",
+            )
+            pairs = fs.parse_knowledge_dr_pairs(tmp)
+        self.assertEqual(len(pairs), 1)
+        self.assertEqual(pairs[0]["primary_cluster"], "prod-a")
+        self.assertEqual(pairs[0]["dr_region"], "europe-west9")
 
 
 if __name__ == "__main__":

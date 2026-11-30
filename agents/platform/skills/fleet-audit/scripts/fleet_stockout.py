@@ -659,6 +659,10 @@ RESERVATION_ZONES_KEY = "_reservation_zones"
 # Internal snapshot key populated on a cluster entry only when DR parity is
 # active for a sweep, and popped by `collect_fleet` before emitting the manifest.
 DR_CLUSTER_SNAPSHOT_KEY = "_dr_snapshot"
+# Internal raw cluster metadata carried on a `not_running_entry` so DR pairing
+# sees non-RUNNING standby/primary clusters and their `resourceLabels`, then
+# popped by `collect_fleet` before emitting `manifest["clusters"]`.
+DR_NOT_RUNNING_CLUSTER_KEY = "_dr_cluster"
 
 # §3.7 DR regional machine-family parity pre-check constants.
 DR_PARITY_REPORT_KEY = "dr_region_parity"
@@ -704,6 +708,7 @@ DR_MACHINE_TYPES_ARGV = ("gcloud", "compute", "machine-types", "list")
 DR_REGIONS_DESCRIBE_ARGV = ("gcloud", "compute", "regions", "describe")
 DR_MACHINE_TYPE_ZONE_FILTER_FMT = "zone ~ ^{region}- AND deprecated.state!=OBSOLETE"
 DR_MACHINE_TYPES_FORMAT = "json(name,zone,guestCpus,deprecated.state)"
+DR_EMPTY_LIST_STDERR = "Listed 0 items."
 DR_DEPRECATED_UNAVAILABLE_STATES = frozenset({"OBSOLETE", "DELETED"})
 DR_POOL_NODE_COUNT_FIELDS = ("currentNodeCount", "liveNodeCount", "nodeCount", "initialNodeCount")
 DR_DEFAULT_UNSPECIFIED_NODE_COUNT = 1
@@ -723,29 +728,6 @@ DR_QUOTA_STAGING_ADVICE = (
     "region before changing any production node pool or ComputeClass."
 )
 DR_QUOTA_CAPACITY_SEPARATION_NOTE = "Quota is separate from live capacity."
-# Regional family-specific vCPU quota metrics reported by `gcloud compute regions describe`.
-DR_MACHINE_FAMILY_QUOTA_METRICS = {
-    "n2": "N2_CPUS",
-    "n2d": "N2D_CPUS",
-    "n4": "N4_CPUS",
-    "c2": "C2_CPUS",
-    "c2d": "C2D_CPUS",
-    "c3": "C3_CPUS",
-    "c3d": "C3D_CPUS",
-    "c4": "C4_CPUS",
-    "c4a": "C4A_CPUS",
-    "c4d": "C4D_CPUS",
-    "t2d": "T2D_CPUS",
-    "t2a": "T2A_CPUS",
-    "m1": "M1_CPUS",
-    "m2": "M2_CPUS",
-    "m3": "M3_CPUS",
-    "a2": "A2_CPUS",
-    "a3": "A3_CPUS",
-    "g2": "G2_CPUS",
-    "h3": "H3_CPUS",
-    "z3": "Z3_CPUS",
-}
 # Regional GPU quota metrics reported by `gcloud compute regions describe`.
 DR_ACCELERATOR_QUOTA_METRICS = {
     "nvidia-l4": "NVIDIA_L4_GPUS",
@@ -936,6 +918,8 @@ region_of = collector_run.region_of
 region_quotas_argv = collector_run.region_quotas_argv
 fetch_region_quotas = collector_run.fetch_region_quotas
 QUOTAS_FIELD = collector_run.REGION_QUOTAS_FIELD
+select_cpu_quota_metric = collector_run._select_cpu_quota_metric
+select_quota_metric = collector_run._select_quota_metric
 TIMEOUT_RC = collector_run.TIMEOUT_RC
 paged_dump = collector_run.paged_dump
 paged_command_text = collector_run.paged_command_text
@@ -1049,6 +1033,24 @@ def not_running_entry(c: dict, project: str) -> dict:
         # may run Config Connector (`audit_report.kcc_health`).
         kcc_health.CLUSTER_STATUS_FIELD: c.get("status") or "",
     }
+
+
+def _not_running_with_dr(c: dict, project: str) -> dict:
+    """`not_running_entry` carrying raw DR pairing metadata for `collect_fleet` to pop."""
+    entry = not_running_entry(c, project)
+    entry[DR_NOT_RUNNING_CLUSTER_KEY] = {
+        "name": str(c.get("name") or ""),
+        "project": project,
+        "location": entry["location"],
+        "autopilot": entry["autopilot"],
+        "resource_labels": c.get("resourceLabels") or {},
+        "node_pools": [],
+        "live_node_counts": None,
+        "pools_readable": False,
+        "outcome": entry["outcome"],
+        "error": entry["error"],
+    }
+    return entry
 
 
 class NoProjectInScope(Exception):
@@ -1285,7 +1287,7 @@ def enumerate_clusters(project: str, *, run: RunFn) -> tuple[list[dict], list[di
         for c in clusters
         if c.get("status") in AUDITABLE_STATUSES
     ]
-    not_running = [not_running_entry(c, project) for c in clusters if c.get("status") not in AUDITABLE_STATUSES]
+    not_running = [_not_running_with_dr(c, project) for c in clusters if c.get("status") not in AUDITABLE_STATUSES]
     incomplete = [line.strip() for line in result.stderr.splitlines() if ZONE_TIMEOUT_MARKER in line]
     if incomplete:
         detail = " ".join(incomplete)[:ERROR_EXCERPT_CHARS]
@@ -2663,7 +2665,7 @@ def parse_knowledge_dr_pairs(knowledge_dir: Path | str | None) -> list[dict]:
     for note_path in sorted(root.rglob(DR_KNOWLEDGE_GLOB)):
         try:
             frontmatter = split_frontmatter(note_path.read_text(encoding="utf-8"))
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             continue
         if not frontmatter:
             continue
@@ -2978,6 +2980,7 @@ def check_dr_region_capacity_gap(
         else (set(), set(), {})
     )
     quotas = _dr_quota_index(dr_quotas) if quotas_readable else {}
+    quota_limits = {metric: (vals[0], vals[1]) for metric, vals in quotas.items()}
     dr_existing_by_type = _dr_existing_shape_nodes(dr_cluster, dr_live_node_counts)
     # Track consumed existing DR nodes so multiple primary pools sharing one
     # machine type do not double-count the same standby DR nodes.
@@ -3043,42 +3046,36 @@ def check_dr_region_capacity_gap(
                     )
 
         quota_shortfalls: list[dict] = []
+        preemptible = bool(config.get("spot")) or bool(config.get("preemptible"))
         if quotas_readable and additional_nodes > 0:
             if vcpus_needed is not None and vcpus_needed > 0:
-                aggregate_demand[DR_CPUS_QUOTA_METRIC] = aggregate_demand.get(DR_CPUS_QUOTA_METRIC, 0.0) + vcpus_needed
-                aggregate_pools.setdefault(DR_CPUS_QUOTA_METRIC, []).append(pool_name)
-                if DR_CPUS_QUOTA_METRIC in quotas:
-                    limit, usage, headroom = quotas[DR_CPUS_QUOTA_METRIC]
+                cpu_metric = select_cpu_quota_metric(
+                    family, quota_limits, preemptible=preemptible
+                )
+                if cpu_metric and cpu_metric in quotas:
+                    aggregate_demand[cpu_metric] = aggregate_demand.get(cpu_metric, 0.0) + vcpus_needed
+                    aggregate_pools.setdefault(cpu_metric, []).append(pool_name)
+                    limit, usage, headroom = quotas[cpu_metric]
                     if headroom < vcpus_needed:
                         quota_shortfalls.append(
                             {
-                                "metric": DR_CPUS_QUOTA_METRIC,
+                                "metric": cpu_metric,
                                 "limit": limit,
                                 "usage": usage,
                                 "headroom": headroom,
                                 "needed": float(vcpus_needed),
                             }
                         )
-                        flagged_metrics_by_pool.add(DR_CPUS_QUOTA_METRIC)
-                family_metric = DR_MACHINE_FAMILY_QUOTA_METRICS.get(family)
-                if family_metric:
-                    aggregate_demand[family_metric] = aggregate_demand.get(family_metric, 0.0) + vcpus_needed
-                    aggregate_pools.setdefault(family_metric, []).append(pool_name)
-                    if family_metric in quotas:
-                        limit, usage, headroom = quotas[family_metric]
-                        if headroom < vcpus_needed:
-                            quota_shortfalls.append(
-                                {
-                                    "metric": family_metric,
-                                    "limit": limit,
-                                    "usage": usage,
-                                    "headroom": headroom,
-                                    "needed": float(vcpus_needed),
-                                }
-                            )
-                            flagged_metrics_by_pool.add(family_metric)
+                        flagged_metrics_by_pool.add(cpu_metric)
             for accel_type, gpu_needed in sorted(accelerators_needed.items()):
-                gpu_metric = DR_ACCELERATOR_QUOTA_METRICS.get(accel_type)
+                base_gpu_metric = DR_ACCELERATOR_QUOTA_METRICS.get(accel_type)
+                gpu_metric = (
+                    select_quota_metric(
+                        base_gpu_metric, quota_limits, preemptible=preemptible
+                    )
+                    if base_gpu_metric
+                    else None
+                )
                 if gpu_metric and gpu_metric in quotas:
                     aggregate_demand[gpu_metric] = aggregate_demand.get(gpu_metric, 0.0) + gpu_needed
                     aggregate_pools.setdefault(gpu_metric, []).append(pool_name)
@@ -3097,7 +3094,7 @@ def check_dr_region_capacity_gap(
                 elif unevaluated_out is not None and not capacity_reasons:
                     reason = (
                         f"NodePool/{pool_name} ({machine_type}) requests accelerator {accel_type} "
-                        f"({gpu_needed} needed), and regional quota metric {gpu_metric or 'unknown'} "
+                        f"({gpu_needed} needed), and regional quota metric {base_gpu_metric or 'unknown'} "
                         f"was not present in {target_region} quotas; attachable accelerator "
                         f"availability and quota headroom could not be verified"
                     )
@@ -3447,8 +3444,20 @@ def collect_dr_region_parity(
             mt_cmd = shlex.join(mt_argv)
             commands_run.append(mt_cmd)
             parsed_mt, mt_res = run_and_gate(mt_argv, run=run)
-            if mt_res.rc == 0 and isinstance(parsed_mt, list) and all(isinstance(x, dict) for x in parsed_mt):
+            if (
+                mt_res.rc == 0
+                and isinstance(parsed_mt, list)
+                and parsed_mt
+                and all(isinstance(x, dict) for x in parsed_mt)
+            ):
                 mt_cache[cache_key] = (True, parsed_mt, "")
+            elif mt_res.rc == 0 and isinstance(parsed_mt, list) and not parsed_mt:
+                stderr_excerpt = mt_res.stderr.strip()[:STDERR_EXCERPT_CHARS]
+                if not stderr_excerpt or stderr_excerpt == DR_EMPTY_LIST_STDERR:
+                    detail = "no machine types returned"
+                else:
+                    detail = f"no machine types returned ({stderr_excerpt})"
+                mt_cache[cache_key] = (False, [], f"`{mt_cmd}` failed (rc={mt_res.rc}): {detail}")
             else:
                 detail = mt_res.stderr.strip()[:STDERR_EXCERPT_CHARS] or "unparseable machine-types list"
                 mt_cache[cache_key] = (False, [], f"`{mt_cmd}` failed (rc={mt_res.rc}): {detail}")
@@ -5058,6 +5067,11 @@ def collect_fleet(
         not_running.extend(enumerated[p][1])
         if enumerated[p][2]:
             enumeration_failed[p] = enumerated[p][2]
+    not_running_dr_clusters: list[dict] = []
+    for entry in not_running:
+        dr_meta = entry.pop(DR_NOT_RUNNING_CLUSTER_KEY, None)
+        if isinstance(dr_meta, dict) and dr_meta.get("name"):
+            not_running_dr_clusters.append(dr_meta)
     readable = [p for p in projects if p not in enumeration_failed]
 
     # A quota or a reservation belongs to a project rather than to a cluster,
@@ -5090,7 +5104,7 @@ def collect_fleet(
     knowledge_pairs = parse_knowledge_dr_pairs(knowledge_dir)
     dr_parity_active = bool(
         resolve_dr_pairs(
-            clusters,
+            [*clusters, *not_running_dr_clusters],
             dr_region=dr_region,
             primary_region=primary_region,
             knowledge_pairs=knowledge_pairs,
@@ -5190,6 +5204,7 @@ def collect_fleet(
                     "error": c_entry.get("error", ""),
                 }
             )
+        enriched_clusters.extend(not_running_dr_clusters)
         manifest[DR_PARITY_REPORT_KEY] = collect_dr_region_parity(
             clusters=enriched_clusters,
             dr_region=dr_region,
