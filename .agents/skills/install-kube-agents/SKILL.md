@@ -407,10 +407,10 @@ kubectl exec -it deployment/platform-agent-gateway -n kubeagents-system -c platf
 - `-p platform` reaches the Platform Agent. A bare `hermes` reaches the Planning Agent front door,
   which is where a chat message would have landed.
 - If `<agent>-gateway` itself is opted into gVisor via `availability.runtimeClassName`, `kubectl
-  port-forward` cannot see loopback listeners inside the sandbox; use `kubectl exec` instead. (When
+port-forward` cannot see loopback listeners inside the sandbox; use `kubectl exec` instead. (When
   `--enable-web-console` is enabled, the separate web console pod stays on the standard runtime and
   is reached via the `kubectl port-forward svc/kube-agents-web-console -n kubeagents-system
-  8080:8080` command the installer prints.)
+8080:8080` command the installer prints.)
 - Say what the operator does not get until they enable a platform: scheduled reports and
   alert-driven triage reach chat only; meanwhile the audit reports stay in the report store on the
   data volume and the triage runs on the board (the `NoChatPlatform` condition says so), and the first-run inventory report waits a
