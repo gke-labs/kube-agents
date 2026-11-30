@@ -1376,12 +1376,16 @@ func (g *Gateway) runTurn(ctx context.Context, msg InboundMessage, backend, prin
 // under the session lock, so a repeat racing its first attempt waits for
 // that attempt's record write and finds its entry.
 //
-// A match counts only when the task can be answered, by the door's own rule
-// (recoverTask): a terminal on its stream, or still the record's active
-// task. A task whose publish failed has neither, nor has one whose end has
-// left the stream, and a retry of it goes on as a new turn, as it did before
-// the key existed, rather than ending on an answer no retry could change. A
-// record or stream that can't be read is no match either.
+// A match counts only when the gateway can answer for the task: a terminal
+// on its stream, or still the record's active task. A task whose publish
+// failed has neither, nor has one whose end has left the stream. Such an
+// entry is skipped, not the end of the search: a retry of it was taken as a
+// new turn and stamped with the same key, so the newest entry the gateway can
+// answer for is the one a further retry is answered with. With none, the turn
+// goes on as a new one, as it did before the key existed. A record or stream
+// that can't be read is no match either. (The door can also answer from an
+// end it holds that the stream lacks; the gateway doesn't see those, and
+// takes such a retry as new.)
 func (g *Gateway) matchSubmission(ctx context.Context, msg InboundMessage) string {
 	if msg.SubmissionKey == "" {
 		return ""
@@ -1390,15 +1394,16 @@ func (g *Gateway) matchSubmission(ctx context.Context, msg InboundMessage) strin
 	if err != nil || rec == nil {
 		return ""
 	}
-	for _, ref := range rec.Tasks {
+	for i := len(rec.Tasks) - 1; i >= 0; i-- {
+		ref := rec.Tasks[i]
 		if ref.SubmissionKey != msg.SubmissionKey || ref.rootID() != ref.ID {
 			continue
 		}
 		st, err := g.probeConversation(ctx, msg.Conversation, ref.ID)
 		if err != nil || !(st.Final || (st.Active && st.TaskID == ref.ID)) {
-			g.log.Info("turn repeats a submission whose task can't be answered; taking it as a new turn",
+			g.log.Info("turn repeats a submission whose task can't be answered; looking further",
 				"conversation", msg.Conversation, "taskId", ref.ID, "err", err)
-			return ""
+			continue
 		}
 		return ref.ID
 	}

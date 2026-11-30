@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
@@ -167,5 +168,37 @@ func TestTwoRacingFirstAttemptsStartOneTask(t *testing.T) {
 	}
 	if n := submissionsOn(t, r, "platform"); n != 1 {
 		t.Errorf("%d submissions, want one", n)
+	}
+}
+
+// A key whose first task couldn't be answered, retried as a new task, stays
+// answered by that newer task: the match skips an entry it can't answer
+// and takes the newest one it can, so a further retry starts nothing.
+func TestARetryMatchesTheNewestAnswerableTaskForItsKey(t *testing.T) {
+	t.Parallel()
+	r := startA2ADoorRig(t)
+	ctx := context.Background()
+	const text, messageID = "retried twice", "m-twice"
+	contextID := a2aDerivedContextID(a2aTestCaller, messageID, text)
+	key := a2aConversationKey(a2aTestCaller, contextID)
+	sub := a2aSubmissionKey(a2aTestCaller, messageID, text)
+	const lost, live = "task-00000000000000e1", "task-00000000000000e2"
+	if err := r.g.reg.Put(ctx, &SessionRecord{Key: key, ContextID: "ctx-bus-twice", Addressee: "platform", Kind: a2aConversationKind,
+		ActiveTask: &ActiveTask{TaskID: live, SubmittedAt: time.Now().UTC()},
+		Tasks: []TaskRef{
+			{ID: lost, Addressee: "platform", SubmissionKey: sub},
+			{ID: live, Addressee: "platform", SubmissionKey: sub},
+		}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.g.reg.IndexDoorTask(ctx, live, key); err != nil {
+		t.Fatal(err)
+	}
+	got := taskOf(t, r.rpc(t, a2aTestCaller, a2aMethodSend, sendParams(text, messageID, "", false)))
+	if got.ID != live {
+		t.Errorf("the retry answered %s, want the live task %s", got.ID, live)
+	}
+	if n := submissionsOn(t, r, "platform"); n != 0 {
+		t.Errorf("%d submissions, want none", n)
 	}
 }

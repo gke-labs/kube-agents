@@ -6,6 +6,15 @@ import (
 	"encoding/hex"
 )
 
+// a2aSubmissionKeyBytes and a2aDerivedContextBytes are how much of each
+// sha256 the key and the derived contextId keep: 128 bits for a key no two
+// sends share by chance, and a derived contextId as wide as a drawn one
+// (messageIDHexWidth random bytes).
+const (
+	a2aSubmissionKeyBytes  = 16
+	a2aDerivedContextBytes = messageIDHexWidth
+)
+
 // a2aSubmissionKey is the A2A door's dedupe key for a send that names a
 // messageId: a hash over the caller, the id and the text, so two callers
 // reusing one id never collide, an id a client reuses for another message
@@ -16,7 +25,7 @@ func a2aSubmissionKey(caller, messageID, text string) string {
 		return ""
 	}
 	sum := sha256.Sum256([]byte("a2a-submission\x00" + caller + "\x00" + messageID + "\x00" + text))
-	return hex.EncodeToString(sum[:16])
+	return hex.EncodeToString(sum[:a2aSubmissionKeyBytes])
 }
 
 // a2aDerivedContextID is the contextId the door gives a send that names a
@@ -28,7 +37,7 @@ func a2aSubmissionKey(caller, messageID, text string) string {
 // it isn't the submission key.
 func a2aDerivedContextID(caller, messageID, text string) string {
 	sum := sha256.Sum256([]byte("a2a-context\x00" + caller + "\x00" + messageID + "\x00" + text))
-	return a2aContextIDPrefix + hex.EncodeToString(sum[:messageIDHexWidth])
+	return a2aContextIDPrefix + hex.EncodeToString(sum[:a2aDerivedContextBytes])
 }
 
 // SubmissionMatched (SubmissionObserver): the gateway found the turn's
