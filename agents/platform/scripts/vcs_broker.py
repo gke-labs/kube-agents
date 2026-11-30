@@ -81,6 +81,7 @@ import yaml
 import automation_rules
 import automerge_edit
 import automerge_eligibility
+import autonomy_target
 import okf_guard
 import risk_classifier
 import scope_exclude
@@ -108,6 +109,8 @@ from providers.errors import UNAVAILABLE, UNRECOGNISED
 from workspace_paths import WorkspaceError, validate_path
 
 LOGGER = logging.getLogger("credential-proxy.vcs")
+#: Scheme prefix used when constructing canonical repository URLs from a bound forge host.
+HTTPS_SCHEME_PREFIX = "https://"
 #: The key in a forge's credentials Secret that holds its read-only token.
 FORGE_READ_TOKEN_KEY = "read-token"
 
@@ -493,7 +496,6 @@ def _age_seconds(created: Any, now: datetime) -> float | None:
 
 # A GKE cluster as the fleet audit names it, `<project>/<location>/<name>`,
 # each part as GKE allows it, so none can reach gcloud as a flag.
-_GKE_CLUSTER_SHORT_NAME = re.compile(r"[a-z](?:[-a-z0-9]{0,38}[a-z0-9])?")
 _GKE_CLUSTER = re.compile(r"([a-z][a-z0-9-]{4,28}[a-z0-9])/([a-z]+-[a-z]+[0-9]+(?:-[a-z0-9]+)?)/([a-z](?:[-a-z0-9]{0,38}[a-z0-9])?)")
 _KUBERNETES_NAME = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
 
@@ -538,7 +540,6 @@ _RISK_SHALLOW_FETCH_DEPTH = 64
 _RISK_DEEPEN_STEP = 192
 _MAX_PUBLISH_RISK_PROPOSALS = 3
 _PUBLISH_SYNC_DELAYS: tuple[float, ...] = (0.5, 1.0)
-_GKE_PROJECT_ID_RE = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
 _PACKAGING_UNSUPPORTED_CODES: frozenset[str] = frozenset(
     {
         "UNRENDERED_PACKAGE_OR_OVERLAY",
@@ -4277,6 +4278,24 @@ class VcsBroker:
         finally:
             self._discard_scratch(root)
 
+    def _resolve_target(
+        self,
+        payload: dict[str, Any],
+        changed_paths: list[str],
+        *,
+        rules: automation_rules.Rules | None = None,
+        base: str = "",
+    ) -> autonomy_target.ResolvedTarget:
+        """Resolve verified cluster and environment via the shared target resolver."""
+        return autonomy_target.resolve_target(
+            changed_paths,
+            explicit_cluster=payload.get("cluster"),
+            rules=rules,
+            base=base,
+            cluster_read=self._cluster_read,
+            cluster_exclusions=self._cluster_exclusions,
+        )
+
     def _resolve_risk_environment(
         self,
         payload: dict[str, Any],
@@ -4285,138 +4304,9 @@ class VcsBroker:
         rules: automation_rules.Rules | None = None,
         base: str = "",
     ) -> tuple[str, str]:
-        """Resolve verified environment from `clusters/<name>/` cluster labels or declared `rules.environments`.
-
-        Returns `(environment, error_reason)`. Fails closed when paths span
-        multiple clusters or declared environments, touch an excluded cluster,
-        or cluster labels cannot be uniquely verified.
-        """
-        if not changed_paths:
-            return automation_rules.UNKNOWN_ENVIRONMENT, "no changed files to bind to a cluster"
-
-        explicit_target: tuple[str, str, str] | None = None
-        if "cluster" in payload and payload["cluster"] is not None:
-            explicit = payload["cluster"]
-            if not isinstance(explicit, str) or not explicit.strip():
-                return automation_rules.UNKNOWN_ENVIRONMENT, "invalid cluster coordinate"
-            explicit_target = _gke_cluster(explicit.strip())
-            if explicit_target is None:
-                return automation_rules.UNKNOWN_ENVIRONMENT, "invalid cluster coordinate"
-
-        clusters = {automerge_edit.cluster_of(p) for p in changed_paths}
-        if None in clusters or len(clusters) != 1:
-            if explicit_target is not None:
-                return (
-                    automation_rules.UNKNOWN_ENVIRONMENT,
-                    "cluster coordinate does not match changed paths",
-                )
-            if rules is not None and rules.environments:
-                decl_env, decl_err = automation_rules.resolve_declared_environment(rules, changed_paths, base)
-                if decl_err:
-                    return automation_rules.UNKNOWN_ENVIRONMENT, decl_err
-                if decl_env:
-                    try:
-                        self._cluster_exclusions.check_unnamed(include_holds=False)
-                    except scope_exclude.ExcludedCluster as exc:
-                        LOGGER.info("risk label: unnamed scope exclusion active for declared env=%s: %s", decl_env, exc)
-                        return automation_rules.UNKNOWN_ENVIRONMENT, "the cluster's labels could not be read"
-                    return decl_env, ""
-            return (
-                automation_rules.UNKNOWN_ENVIRONMENT,
-                "changed files do not all belong to a single cluster's tree (`clusters/<name>/`)",
-            )
-
-        short_name = next(iter(clusters))
-        assert short_name is not None
-        if not _GKE_CLUSTER_SHORT_NAME.fullmatch(short_name):
-            return automation_rules.UNKNOWN_ENVIRONMENT, "invalid cluster directory name"
-        if explicit_target is not None and explicit_target[2] != short_name:
-            return (
-                automation_rules.UNKNOWN_ENVIRONMENT,
-                "cluster coordinate does not match changed paths",
-            )
-        if self._cluster_read is None:
-            return automation_rules.UNKNOWN_ENVIRONMENT, "this broker has no cluster reader"
-
-        # Broker-side cluster resolution across configured fleet projects:
-        # never let a caller-supplied `cluster` steer `--project` or bypass
-        # uniqueness across same-named clusters.
-        raw_projects = os.environ.get("GKE_PROJECTS", "").strip() or os.environ.get("GKE_PROJECT_ID", "").strip()
-        project_ids: list[str] = []
-        if raw_projects:
-            for part in raw_projects.split(","):
-                cand = part.strip()
-                if not cand:
-                    continue
-                if not _GKE_PROJECT_ID_RE.fullmatch(cand):
-                    return automation_rules.UNKNOWN_ENVIRONMENT, "the cluster's labels could not be read"
-                if cand not in project_ids:
-                    project_ids.append(cand)
-
-        matches: list[tuple[str, dict[str, Any]]] = []
-        query_projects = project_ids if project_ids else [""]
-        for proj in query_projects:
-            argv = [
-                "gcloud", "container", "clusters", "list",
-                f"--filter=name={short_name}",
-                "--format=json(name,location,selfLink,resourceLabels)",
-            ]
-            if proj:
-                argv.extend(["--project", proj])
-            code, out, err = self._cluster_read(argv, "")
-            if code != 0:
-                LOGGER.info("risk label: cluster list failed name=%s project=%s exit=%s: %s", short_name, proj, code, err[:400])
-                return automation_rules.UNKNOWN_ENVIRONMENT, "the cluster's labels could not be read"
-            try:
-                items = json.loads(out or "[]")
-            except json.JSONDecodeError:
-                return automation_rules.UNKNOWN_ENVIRONMENT, "the cluster's labels could not be read"
-            if not isinstance(items, list):
-                return automation_rules.UNKNOWN_ENVIRONMENT, "the cluster's labels could not be read"
-            for item in items:
-                if isinstance(item, dict) and item.get("name") == short_name:
-                    matches.append((proj, item))
-
-        if len(matches) != 1:
-            LOGGER.info("risk label: expected 1 cluster named %r, found %s", short_name, len(matches))
-            return automation_rules.UNKNOWN_ENVIRONMENT, "the cluster's labels could not be read"
-
-        queried_proj, match = matches[0]
-        raw_loc = match.get("location")
-        item_location = raw_loc.strip() if isinstance(raw_loc, str) else ""
-        item_project = queried_proj
-        raw_link = match.get("selfLink")
-        self_link = raw_link if isinstance(raw_link, str) else ""
-        m_link = re.search(r"/projects/([^/]+)/(?:locations|zones)/([^/]+)/clusters/([^/?#]+)", self_link)
-        if m_link:
-            item_project = m_link.group(1)
-            if not item_location:
-                item_location = m_link.group(2)
-
-        try:
-            if item_project and item_location:
-                self._cluster_exclusions.check(item_project, item_location, short_name, include_holds=False)
-            else:
-                self._cluster_exclusions.check_unnamed(include_holds=False)
-        except scope_exclude.ExcludedCluster as exc:
-            LOGGER.info("risk label: excluded cluster %s: %s", short_name, exc)
-            return automation_rules.UNKNOWN_ENVIRONMENT, "the cluster's labels could not be read"
-
-        if explicit_target is not None:
-            exp_proj, exp_loc, _ = explicit_target
-            if not item_project or not item_location or exp_proj != item_project or exp_loc != item_location:
-                LOGGER.info(
-                    "risk label: caller cluster coordinate %s/%s/%s disagreed with resolved %s/%s/%s",
-                    exp_proj, exp_loc, short_name, item_project, item_location, short_name,
-                )
-                return automation_rules.UNKNOWN_ENVIRONMENT, "the cluster's labels could not be read"
-
-        labels = match.get("resourceLabels") or {}
-        env = automation_rules.cluster_environment(labels) if isinstance(labels, dict) else ""
-        if not env:
-            LOGGER.info("risk label: cluster %s declares no environment label", short_name)
-            return automation_rules.UNKNOWN_ENVIRONMENT, "the cluster declares no environment label"
-        return env, ""
+        """Resolve verified environment from `clusters/<name>/` cluster labels or declared `rules.environments`."""
+        target = self._resolve_target(payload, changed_paths, rules=rules, base=base)
+        return target.environment, target.error
 
     def _read_rules_from_bare(
         self,
@@ -4515,6 +4405,30 @@ class VcsBroker:
         except UnicodeDecodeError:
             return automation_rules.Rules(status=automation_rules.INVALID, error="not UTF-8")
 
+    @staticmethod
+    def _repo_urls_for_binding(bound: Binding | None, payload: dict[str, Any]) -> tuple[str, ...]:
+        """Candidate repository URLs (including forge `clone_url`) for reconciler repo matching."""
+        urls: list[str] = []
+        if bound is not None and bound.repo:
+            clone_fn = getattr(bound.forge, "clone_url", None)
+            if callable(clone_fn):
+                try:
+                    cloned = clone_fn(bound.repo)
+                    if isinstance(cloned, str) and cloned and cloned not in urls:
+                        urls.append(cloned)
+                except Exception:  # noqa: BLE001
+                    pass
+            hosts = getattr(bound.forge, "hosts", None)
+            host = hosts[0] if hosts else ""
+            if host:
+                canonical = f"{HTTPS_SCHEME_PREFIX}{host}/{bound.repo.lstrip('/')}"
+                if canonical not in urls:
+                    urls.append(canonical)
+        raw_repo = str(payload.get("repository") or "")
+        if raw_repo and raw_repo not in urls:
+            urls.append(raw_repo)
+        return tuple(urls)
+
     def _evaluate_risk_automerge(
         self,
         payload: dict[str, Any],
@@ -4525,8 +4439,9 @@ class VcsBroker:
         stale_base: bool,
         *,
         rules_override: automation_rules.Rules | None = None,
+        bound: Binding | None = None,
     ) -> tuple[str | None, str]:
-        """Evaluate switch, autonomy dial, stale-base guard, cluster env, and `.kube-agents/automation.yaml`."""
+        """Evaluate switch, autonomy dial, stale-base guard, cluster env, rules, and reconciler safety guard."""
         if switch not in automerge_eligibility.LABELLING_SWITCH_VALUES:
             return None, "KUBEAGENTS_AUTOMERGE is off"
         if switch == "on" and not dial_allows_automerge():
@@ -4546,9 +4461,10 @@ class VcsBroker:
             return None, f"{automation_rules.RULES_FILE} on {base} allows nothing ({rules.status})"
         if not automation_rules.has_risk_allow_rules(rules):
             return None, f"{automation_rules.RULES_FILE} has no max_risk allow rules"
-        env, env_err = self._resolve_risk_environment(payload, changed_paths, rules=rules, base=base)
-        if env_err:
-            return None, env_err
+        target = self._resolve_target(payload, changed_paths, rules=rules, base=base)
+        if target.error:
+            return None, target.error
+        env = target.environment
         ceiling = automation_rules.install_max_risk_ceiling()
         decision = automation_rules.decide_risk(
             rules,
@@ -4565,6 +4481,22 @@ class VcsBroker:
             if decision.reason.startswith(("denied by automerge.deny[", "no allow rule permits risk")):
                 return None, f"{automation_rules.RULES_FILE} does not allow this change in this cluster's environment"
             return None, decision.reason
+        reconciler_check = autonomy_target.verify_reconciler_scope(
+            target,
+            repo_url=self._repo_urls_for_binding(bound, payload),
+            base=base,
+            changed_paths=changed_paths,
+            cluster_read=self._cluster_read,
+            cluster_exclusions=self._cluster_exclusions,
+        )
+        if not reconciler_check.allowed:
+            LOGGER.info(
+                "risk automerge refused by reconciler guard env=%s level=%s: %s",
+                env,
+                verdict.risk_level,
+                reconciler_check.reason,
+            )
+            return None, reconciler_check.reason
         return automerge_eligibility.LABEL_FOR_SWITCH[switch], f"{automation_rules.RULES_FILE} allows auto-merge"
 
     def _practice_risk_qualifies(
@@ -4594,7 +4526,7 @@ class VcsBroker:
                 bound, number, proposal_override=proposal, out_context=git_ctx
             )
             want, reason = self._evaluate_risk_automerge(
-                payload, base, switch, verdict, changed_paths, stale_base, rules_override=rules
+                payload, base, switch, verdict, changed_paths, stale_base, rules_override=rules, bound=bound
             )
             if want == automerge_eligibility.AUTOMERGE_LABEL:
                 head_rev = str(proposal.get("sourceRevision") or "")
@@ -4727,6 +4659,7 @@ class VcsBroker:
                     changed_paths,
                     stale_base,
                     rules_override=git_ctx.get("rules"),
+                    bound=bound,
                 )
                 if want_eval is not None:
                     diff_view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}
@@ -4801,6 +4734,7 @@ class VcsBroker:
                 changed_paths,
                 stale_base,
                 rules_override=git_ctx.get("rules"),
+                bound=bound,
             )
             if want_auto_eval is not None:
                 diff_view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}

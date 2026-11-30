@@ -292,6 +292,7 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
         self.main_sha = self._rev("HEAD")
 
         self.forge = _FakeForge(str(self.remote))
+        self.reconcilers_by_context: dict[str, dict[str, Any]] = {}
         self.clusters_list = [
             {
                 "name": "dev-c1",
@@ -349,6 +350,15 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
         return sha
 
     def _cluster_read(self, argv: list[str], context: str) -> tuple[int, str, str]:
+        if argv and argv[0] == "kubectl" and len(argv) >= 3 and argv[1] == "get":
+            resource = argv[2]
+            cluster_map = self.reconcilers_by_context.get(context)
+            if cluster_map is None:
+                return 0, json.dumps({"items": []}), ""
+            entry = cluster_map.get(resource)
+            if isinstance(entry, tuple):
+                return entry
+            return 0, json.dumps({"items": list(entry or [])}), ""
         if "describe" in argv:
             name = argv[argv.index("describe") + 1]
             for c in self.clusters_list:
@@ -357,8 +367,11 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
             return 1, "", "not found"
         if "list" in argv:
             filt = next((a for a in argv if a.startswith("--filter=name=")), "")
-            want = filt.split("=", 2)[-1] if filt else ""
-            matches = [c for c in self.clusters_list if c["name"] == want]
+            if filt:
+                want = filt.split("=", 2)[-1]
+                matches = [c for c in self.clusters_list if c["name"] == want]
+            else:
+                matches = list(self.clusters_list)
             return 0, json.dumps(matches), ""
         return 1, "", "unsupported"
 
@@ -1560,6 +1573,8 @@ automerge:
         }
 
         def mp_cluster_read(argv: list[str], context: str) -> tuple[int, str, str]:
+            if argv and argv[0] == "kubectl":
+                return self._cluster_read(argv, context)
             proj = argv[argv.index("--project") + 1] if "--project" in argv else ""
             if proj == "empty-fleet-proj":
                 return 0, "[]", ""
@@ -1623,6 +1638,81 @@ automerge:
         self.assertEqual(r_bad["risk_level"], "unknown")
         self.assertEqual(r_bad["risk_label"], "risk:unknown")
         self.assertEqual(self.forge.proposals[151]["labels"], ["risk:unknown"])
+
+    def test_reconciler_safety_guard_blocks_cross_cluster_and_cross_env_sync(self) -> None:
+        """Pre-merge reconciler guard blocks auto-merge when another cluster/env syncs changed paths or discovery fails."""
+        import autonomy_target
+
+        sha_dev = self._push_branch(
+            "platform-agent/dev-shared-sync",
+            {"clusters/dev-c1/web.yaml": DEPLOY_V1.replace("replicas: 3", "replicas: 4")},
+        )
+        self.forge.proposals[160] = {
+            "number": 160,
+            "state": "open",
+            "author": "kube-agents-bot",
+            "source": "platform-agent/dev-shared-sync",
+            "sourceRepo": "acme/infra",
+            "sourceRevision": sha_dev,
+            "target": "main",
+            "labels": [],
+        }
+        prod_ctx = "gke_my-gcp-project_us-east4_prod-c1"
+        dev_ctx = "gke_my-gcp-project_us-east4_dev-c1"
+        self.reconcilers_by_context = {
+            dev_ctx: {
+                autonomy_target.CONFIGSYNC_ROOTSYNCS: [
+                    {
+                        "kind": "RootSync",
+                        "metadata": {"name": "root-sync", "namespace": "config-management-system"},
+                        "spec": {"git": {"repo": "https://github.com/acme/infra.git", "branch": "main", "dir": "clusters/dev-c1"}},
+                    }
+                ]
+            },
+            prod_ctx: {
+                autonomy_target.CONFIGSYNC_ROOTSYNCS: [
+                    {
+                        "kind": "RootSync",
+                        "metadata": {"name": "root-sync", "namespace": "config-management-system"},
+                        "spec": {"git": {"repo": "https://github.com/acme/infra.git", "branch": "main", "dir": "."}},
+                    }
+                ]
+            },
+        }
+        broker = self._make_broker(switch="on")
+        with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+            cls_blocked = broker.proposal_classify_risk({"repository": "acme/infra", "number": 160})
+            lbl_blocked = self._risk_label(broker, 160)
+            prac_blocked = broker.proposal_practice_label({"repository": "acme/infra", "number": 160})
+        self.assertFalse(cls_blocked["automerge"]["eligible_for_automerge"])
+        self.assertIn("another cluster", cls_blocked["automerge"]["reason"])
+        self.assertFalse(lbl_blocked["labelled"])
+        self.assertEqual(self.forge.proposals[160]["labels"], ["risk:low"])
+        self.assertFalse(prac_blocked["labelled"])
+
+        # Reconciler read failure on prod-c1 also fails closed
+        self.reconcilers_by_context[prod_ctx] = {
+            autonomy_target.CONFIGSYNC_ROOTSYNCS: (1, "", "Forbidden: cannot list rootsyncs")
+        }
+        with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+            lbl_err = self._risk_label(broker, 160)
+        self.assertFalse(lbl_err["labelled"])
+        self.assertIn("reconcilers could not be read", lbl_err["reason"])
+
+        # Scoped prod-c1 RootSync to clusters/prod-c1 allows dev-c1 auto-merge
+        self.reconcilers_by_context[prod_ctx] = {
+            autonomy_target.CONFIGSYNC_ROOTSYNCS: [
+                {
+                    "kind": "RootSync",
+                    "metadata": {"name": "root-sync", "namespace": "config-management-system"},
+                    "spec": {"git": {"repo": "https://github.com/acme/infra.git", "branch": "main", "dir": "clusters/prod-c1"}},
+                }
+            ]
+        }
+        with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+            lbl_ok = self._risk_label(broker, 160)
+        self.assertTrue(lbl_ok["labelled"])
+        self.assertEqual(sorted(self.forge.proposals[160]["labels"]), ["kube-agents:auto-merge", "risk:low"])
 
 
 class CommitStatusForgeTests(unittest.TestCase):
