@@ -15,6 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.absolute()))
 
+import chat_delivery_watch  # noqa: E402
 import cron_runs  # noqa: E402
 
 PRINTED_NO_AGENT = """# Cron Job: Topology Skew & Leeway Watch
@@ -207,6 +208,15 @@ class DocumentTests(unittest.TestCase):
         prompt = AGENT_JOB.replace("# fleet-audit\n", "# fleet-audit\n**Status:** <one word>\n")
         doc = cron_runs.read_document(prompt)
         self.assertEqual((doc["kind"], doc["text"]), (cron_runs.KIND_PRINTED, "Filed the RBAC posture ledger: 2 findings, 1 new."))
+
+    def test_a_header_marker_in_the_prompt_or_response_is_not_the_runs(self):
+        answer = "Filed the RBAC posture ledger: 2 findings, 1 new."
+        for marker in (cron_runs.NO_AGENT_MARKER, chat_delivery_watch.SILENT_STATUS_MARKER, cron_runs.WAKE_GATE_MARKER):
+            for doc in (AGENT_JOB.replace("# fleet-audit\n", f"# fleet-audit\n{marker}\n"),
+                        AGENT_JOB.replace(answer, f"{marker}\n{answer}")):
+                got = cron_runs.read_document(doc)
+                self.assertEqual((got["kind"], got["source"]), (cron_runs.KIND_PRINTED, cron_runs.SOURCE_FINAL_MESSAGE), marker)
+                self.assertTrue(got["text"].endswith(answer), marker)
 
 
 class ReadCronRunsTests(CronRunsTestCase):

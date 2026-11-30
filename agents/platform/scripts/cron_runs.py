@@ -12,7 +12,7 @@ post" from a script's own log, which records failures only, and said the run pri
 A run's status (completed, failed) is the execution ledger's word (``cronjob(action='runs')``):
 a run that fails before it saves anything leaves no document. This module says what a saved
 document holds (``read_document``): ``printed`` with its text, ``silent`` (the scheduler treated the
-run as silence; ``chat_delivery_watch.is_silent_document`` is that reading for an agent's answer),
+run as silence; ``chat_delivery_watch.is_silent_response`` is that reading for an agent's answer),
 ``failed`` with the scheduler's status, or ``no_response``.
 
 No environment is read here: the caller names the profile home, as for ``first_run_report``.
@@ -23,7 +23,7 @@ import re
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from chat_delivery_watch import RESPONSE_HEADING, is_silent_document
+from chat_delivery_watch import RESPONSE_HEADING, is_silent_response
 
 # Where the scheduler keeps a profile's roster, run documents and log.
 CRON_DIR = "cron"
@@ -107,12 +107,20 @@ class InvalidArgument(ValueError):
     """An argument the read refuses before touching the disk."""
 
 
-def _status(document: str) -> str | None:
-    """The scheduler's status line value, when its header carries one. Only the header: a run's
-    output or prompt can hold a line that looks like one."""
+def _header(document: str) -> list[str]:
+    """The scheduler's header lines, above the first of HEADER_ENDS. Markers are read here only: a
+    run's output or prompt (skill text included) can hold a line that looks like one."""
+    lines = []
     for line in document.splitlines():
         if line.strip() in HEADER_ENDS:
-            return None
+            break
+        lines.append(line)
+    return lines
+
+
+def _status(header: list[str]) -> str | None:
+    """The scheduler's status line value, when its header carries one."""
+    for line in header:
         if line.startswith(STATUS_PREFIX):
             return line[len(STATUS_PREFIX) :].strip()
     return None
@@ -138,7 +146,8 @@ def read_document(document: str) -> dict:
     `(No response generated)`), so nothing was delivered; a run its pre-run script kept from waking
     (`wakeAgent=false`) is `silent`. An agent run's prompt is never returned.
     """
-    status = _status(document)
+    header = _header(document)
+    status = _status(header)
     title = document.splitlines()[0] if document else ""
     if status is not None:
         if status.startswith(QUIET_STATUSES):
@@ -149,7 +158,7 @@ def read_document(document: str) -> dict:
             "text": _after_line(document, lambda line: line.startswith(STATUS_PREFIX)),
             "status": status,
         }
-    if NO_AGENT_MARKER in document:
+    if any(line.startswith(NO_AGENT_MARKER) for line in header):
         text = _after_line(document, lambda line: line.strip() == SEPARATOR_LINE)
         return {"kind": KIND_PRINTED, "source": SOURCE_SCRIPT, "text": text}
     if title.startswith(TITLE_PREFIX) and title.rstrip().endswith(FAILED_TITLE_SUFFIX):
@@ -158,12 +167,12 @@ def read_document(document: str) -> dict:
         refusal = _after_line(document, lambda line: line.startswith(TITLE_PREFIX))
         if refusal.startswith(REFUSAL_PREFIX):
             return {"kind": KIND_FAILED, "source": SOURCE_STATUS, "text": refusal, "status": REFUSED_STATUS}
-        if WAKE_GATE_MARKER in document:
+        if any(WAKE_GATE_MARKER in line for line in header):
             return {"kind": KIND_SILENT, "source": SOURCE_STATUS, "text": "", "status": WAKE_GATE_MARKER}
         return {"kind": KIND_NO_RESPONSE, "source": SOURCE_FINAL_MESSAGE, "text": ""}
-    if is_silent_document(document):
-        return {"kind": KIND_SILENT, "source": SOURCE_FINAL_MESSAGE, "text": ""}
     text = document.rsplit(RESPONSE_HEADING, 1)[-1].strip()
+    if is_silent_response(text):
+        return {"kind": KIND_SILENT, "source": SOURCE_FINAL_MESSAGE, "text": ""}
     if text == NO_RESPONSE_PLACEHOLDER:
         return {"kind": KIND_NO_RESPONSE, "source": SOURCE_FINAL_MESSAGE, "text": ""}
     return {"kind": KIND_PRINTED, "source": SOURCE_FINAL_MESSAGE, "text": text}
