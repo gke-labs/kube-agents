@@ -842,6 +842,11 @@ readonly BUILD_ID_RE='^[0-9a-fA-F-]+$'
 # resubmit; .github/scripts/cloud_build_submit.sh does the same for main's
 # publish and says why. Submits allowed in total: the first, plus one retry.
 readonly BUILD_FLIGHTCONTROL_ERROR="flightcontrol: exceeded retry timeout"
+# A base-image pull that mirror.gcr.io answered with "429 Too Many Requests"
+# is a registry rate limit, not the source (#7033): it earns the same one
+# resubmit, after a pause so the second build does not meet the same limit.
+readonly BUILD_RATE_LIMIT_ERROR="429 Too Many Requests"
+readonly BUILD_RATE_LIMIT_BACKOFF_SECONDS="${CI_BUILD_RATE_LIMIT_BACKOFF_SECONDS:-120}"
 readonly BUILD_MAX_ATTEMPTS=2
 
 # ─── 1. Validation & Pre-checks ───────────────────────────────────────────────
@@ -2243,8 +2248,18 @@ else
             CLOUD_BUILD_ATTEMPT=$((CLOUD_BUILD_ATTEMPT + 1))
             continue
           fi
+          if [ "${CLOUD_BUILD_ATTEMPT}" -lt "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' (#7033) (attempt ${CLOUD_BUILD_ATTEMPT} of ${BUILD_MAX_ATTEMPTS}); submitting it again in ${BUILD_RATE_LIMIT_BACKOFF_SECONDS}s" >&2
+            rm -f "${CLOUD_BUILD_LOG}"
+            sleep "${BUILD_RATE_LIMIT_BACKOFF_SECONDS}"
+            CLOUD_BUILD_ATTEMPT=$((CLOUD_BUILD_ATTEMPT + 1))
+            continue
+          fi
           if [ "${CLOUD_BUILD_ATTEMPT}" -ge "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
             echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}' again, on the one resubmit it gets (#3911)" >&2
+          fi
+          if [ "${CLOUD_BUILD_ATTEMPT}" -ge "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' again, on the one resubmit it gets (#7033)" >&2
           fi ;;
       esac
       rm -f "${CLOUD_BUILD_LOG}"

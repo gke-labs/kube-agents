@@ -16,7 +16,8 @@ stream); FAILURE prints the log and exits non-zero; a `describe` call that
 errors is polled again rather than failing the run; the region the worker
 pool needs reaches every call; a build that ended failed on BuildKit's
 "flightcontrol: exceeded retry timeout" is submitted once more, and no other
-failure is (#3911).
+failure is (#3911); a build that ended failed on a registry "429 Too Many
+Requests" is submitted once more after a backoff (#7033).
 """
 
 import os
@@ -38,6 +39,13 @@ _LOG_LINE = "Step #1: ERROR: failed to push"
 _RETRY_BUILD_ID = "2110451680007950337"
 _FLIGHTCONTROL_LOG_LINE = "Step #1: #37 ERROR: flightcontrol: exceeded retry timeout"
 _RETRY_WARNING = "#3911"
+# mirror.gcr.io's rate limit, as Cloud Build logs it on a base-image pull (#7033).
+_RATE_LIMIT_LOG_LINE = (
+    'Step #5 - "kube-proxy": #4 ERROR: failed to copy: httpReadSeeker: failed open: '
+    "unexpected status code https://mirror.gcr.io/v2/library/golang/manifests/sha256:ea30: "
+    "429 Too Many Requests"
+)
+_RATE_LIMIT_WARNING = "#7033"
 
 # Answers `builds submit` with the id and URL the real --format prints, one
 # tab between (a second submit gets _RETRY_BUILD_ID); `builds describe` with the next status in
@@ -133,6 +141,8 @@ class CiDeployImageBuildTest(unittest.TestCase):
             "CI_BUILD_POLL_INTERVAL_SECONDS": "0",
             "CI_BUILD_CALL_TIMEOUT_SECONDS": "5",
             "CI_BUILD_DESCRIBE_MAX_CONSECUTIVE_ERRORS": str(max_errors),
+            # The real backoff is 120 s; the tests do not wait on it.
+            "CI_BUILD_RATE_LIMIT_BACKOFF_SECONDS": "0",
         }
         return subprocess.run(
             ["bash", "-c", script], capture_output=True, text=True, env=env, timeout=120,
@@ -237,6 +247,40 @@ class CiDeployImageBuildTest(unittest.TestCase):
         submits = self._calls("builds submit")
         self.assertEqual(len(submits), 2, self.calls.read_text())
         self.assertEqual(submits[0], submits[1])
+
+    def test_a_rate_limited_build_is_submitted_once_more_and_can_succeed(self):
+        result = self._run("WORKING FAILURE SUCCESS", log_line=_RATE_LIMIT_LOG_LINE)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("REACHED SECTION 5", result.stdout)
+        self.assertEqual(len(self._calls("builds submit")), 2, self.calls.read_text())
+        warning = [ln for ln in result.stderr.splitlines() if ln.startswith("WARNING:") and _RATE_LIMIT_WARNING in ln]
+        self.assertEqual(len(warning), 1, result.stderr)
+        self.assertIn(_BUILD_ID, warning[0], "the warning names the build that failed")
+        self.assertIn("attempt 1 of 2", warning[0])
+        self.assertIn("in 0s", warning[0], "the warning says how long it waits")
+        self.assertIn(_RETRY_BUILD_ID, self._calls("builds describe")[-1])
+
+    def test_a_second_rate_limited_build_fails_the_run(self):
+        result = self._run("FAILURE", log_line=_RATE_LIMIT_LOG_LINE)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("REACHED SECTION 5", result.stdout)
+        self.assertEqual(len(self._calls("builds submit")), 2, self.calls.read_text())
+        self.assertIn(_RETRY_BUILD_ID, result.stderr, "the error names the second build")
+        self.assertIn("again, on the one resubmit it gets (#7033)", result.stderr)
+
+    def test_a_rate_limited_build_that_ended_other_than_failure_is_not_submitted_again(self):
+        for status in ("TIMEOUT", "CANCELLED", "INTERNAL_ERROR"):
+            with self.subTest(status=status):
+                self.calls.write_text("")
+                result = self._run(status, log_line=_RATE_LIMIT_LOG_LINE)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(len(self._calls("builds submit")), 1, self.calls.read_text())
+
+    def test_another_status_code_is_not_submitted_again(self):
+        result = self._run("FAILURE", log_line=_RATE_LIMIT_LOG_LINE.replace("429 Too Many Requests", "404 Not Found"))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(len(self._calls("builds submit")), 1, self.calls.read_text())
+        self.assertNotIn(_RATE_LIMIT_WARNING, result.stderr)
 
     def test_a_near_miss_of_the_flightcontrol_line_is_not_submitted_again(self):
         result = self._run("FAILURE", log_line="Step #1: #37 ERROR: flightcontrol: retry timeout")
