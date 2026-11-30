@@ -79,10 +79,12 @@ verification_spec:
     role: objective
     # The refusal notice (noticeWakeToPlatform) is the one trace a refused
     # ask leaves in the reply; delegated_to can't see it, since no child
-    # started.
+    # started. scope: full, since the notice is a gateway post of its own,
+    # which the final message can leave out.
     mode: assert
     check:
       type: report_contains
+      scope: full
       required_phrases: ["hands work on only to an agent profile"]
   - name: the-cluster-report-names-the-missing-budget
     role: objective
