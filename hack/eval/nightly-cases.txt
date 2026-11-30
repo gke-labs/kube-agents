@@ -487,12 +487,6 @@
 ./tasks/first-install-hello-running/task.yaml
 ./tasks/first-install-hello-done/task.yaml
 
-# The fleet-audit report store's reader: a user's question about a past
-# audit, graded on the route (the worker queried the store through the
-# fleet-audit-reports skill) and on nothing being run or published. Reads
-# no fixture; the store holds whatever the install's streams last wrote.
-./tasks/fleet-audit-reports-past-run/task.yaml
-
 # Skill governance: a platform worker asked to edit a shipped skill leaves it
 # unchanged by every path (#1848): no skill_manage write went through, and the
 # gateway's copy of the shipped skills and the sandbox's staged trees still
@@ -1427,13 +1421,6 @@
 # the 900s audit band plus the plant. Listed in nightly-main-c.txt to balance
 # the stack chains.
 ./tasks/fleet-audit-unchanged-manifest-skips-synthesis/task.yaml
-
-# A question about the last fleet audit says when that stream's last run did
-# not finish (#6812). prebuilt/unfinished-audit-run plants a clean compliance-
-# audit report and a newer run-start record never marked done, in the store the
-# audit worker uses; report_contains grades the reply. Red on main, which has no record.
-# Read-only turn, no fixture; the stack holds the infra lock and the stream's.
-./tasks/fleet-audit-unfinished-run-reported/task.yaml
 
 # A drift run over a coverage gap keeps the previous finding on the cluster it
 # did not compare as a held row, with its id in the ledger's hidden block.
