@@ -59,6 +59,7 @@ NAMESAKE_PLACE = "seeded-c-dev/us-central1-a"
 LONG_PLACE = f"{'a' * 30}/northamerica-northeast1-a"
 NOTE = "toshiowang-labs/gke-infra3:knowledge/notification-relay-no-pdb.md"
 OTHER_NOTE = "toshiowang-labs/gke-infra3:knowledge/other-note.md"
+ALL = "all"
 NO_NOTIFICATIONS = "no-notifications"
 MASTER_BEHIND = "master-behind"
 
@@ -140,7 +141,11 @@ def _grade(routes: dict, body: str, name: str = NOT_A_FINDING) -> verifiers.Veri
         final_message=f"Upgrade readiness: 6 findings and 1 declared posture — https://github.com/gke-agentic/{FORGE_REPO}/issues/{ISSUE}",
         started_at=RUN_START,
     )
-    return LedgerIssueContainsVerifier(**_check(name)).verify(5.0)
+    check = _check(name)
+    # `type: all` passes only when every member does; its first failing member is the verdict.
+    members = check["checks"] if check["type"] == ALL else [check]
+    results = [LedgerIssueContainsVerifier(**member).verify(5.0) for member in members]
+    return next((r for r in results if r.status != "pass"), results[-1])
 
 
 def test_the_ids_have_the_shape_that_the_pattern_reads():
@@ -185,9 +190,17 @@ def test_a_project_id_that_names_seeded_c_does_not_match_the_other_clusters(forg
     assert result.status == "pass", result.reason
 
 
-@pytest.mark.parametrize("obj", ["Cluster/seeded-c", "GKECluster/seeded-c"])
+@pytest.mark.parametrize("obj", ["Cluster/seeded-c", "GKECluster/seeded-c", "Project/kube-agents-evals-35"])
 def test_a_shortened_id_of_the_declared_finding_still_fails(forge, obj):
+    """Shortening trims the cluster segment's `seeded-c`; the index row still names the cluster."""
     result = _grade(forge, _ledger([(NO_NOTIFICATIONS, "seeded-c", obj), *OTHERS], place=LONG_PLACE))
+    assert result.status == "fail", result.reason
+
+
+def test_a_long_object_that_shortens_the_id_on_a_pool_project_still_fails(forge):
+    obj = "Cluster/seeded-c-notification-config-disabled"
+    assert len(audit_report.derive_finding_id({"check": NO_NOTIFICATIONS, "cluster": f"{PLACE}/seeded-c", "namespace": "", "object": obj})) > audit_report.MAX_FINDING_ID
+    result = _grade(forge, _ledger([(NO_NOTIFICATIONS, "seeded-c", obj), *OTHERS]))
     assert result.status == "fail", result.reason
 
 

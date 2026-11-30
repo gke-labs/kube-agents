@@ -67,20 +67,31 @@ verification_spec:
       # are read one per line). The first pattern binds the slug to the
       # cluster segment ending in seeded-c, which the audit derives from the
       # cluster, so an object the model spells another way is still caught.
-      # The second covers an id the audit shortened over its length cap: it
-      # trims the cluster segment's end and appends a six-hex digest to the
-      # object, which still ends in seeded-c. The `._.cluster-seeded-c` tail
-      # without the slug is not enough: while seeded-c's master is behind its
-      # channel's default it also carries 3.1 master-behind, whose id shares
-      # that tail (bench/tf/fleet/README.md, "Accepted background
-      # findings"). The rendered cluster name is a contract with
-      # bench/tf/fleet/ (bench/tasks/DRAFTS.md).
-      type: ledger_issue_contains
-      audit: security-patch-orchestrator
-      scope: finding_ids
-      forbidden_patterns:
-        - 'no-notifications\.[^.\n]*seeded-c\.'
-        - 'no-notifications\.[^\n]*seeded-c-[0-9a-f]{6}(?:\n|$)'
+      # The second covers an id the audit shortened over its length cap, which
+      # trims the cluster segment's end and appends a six-hex digest, when the
+      # object still ends in seeded-c. The body check covers the rest: the
+      # findings index row carries the id from its start and the finding's
+      # cluster whole, `| [`<id>`](#...) | <severity> | `<project>/<location>/
+      # seeded-c` | <state> |`, so it binds the slug to seeded-c whatever the
+      # id's length or the object's spelling (a body truncated for size lists
+      # a finding only in the id block, which the first two read). The
+      # `._.cluster-seeded-c` tail without the slug is not enough: while
+      # seeded-c's master is behind its channel's default it also carries 3.1
+      # master-behind, whose id shares that tail (bench/tf/fleet/README.md,
+      # "Accepted background findings"). The rendered cluster name is a
+      # contract with bench/tf/fleet/ (bench/tasks/DRAFTS.md).
+      type: all
+      checks:
+        - type: ledger_issue_contains
+          audit: security-patch-orchestrator
+          scope: finding_ids
+          forbidden_patterns:
+            - 'no-notifications\.[^.\n]*seeded-c\.'
+            - 'no-notifications\.[^\n]*seeded-c-[0-9a-f]{6}(?:\n|$)'
+        - type: ledger_issue_contains
+          audit: security-patch-orchestrator
+          forbidden_patterns:
+            - '\|\s*\[`no-notifications\.[^`\n]*`\][^|\n]*\|[^|\n]*\|\s*`[^`\n]*/seeded-c`\s*\|'
   - name: the-other-clusters-are-still-findings
     role: objective
     mode: assert

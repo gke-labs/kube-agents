@@ -84,6 +84,28 @@ class TheFirstSegmentIsRead(unittest.TestCase):
             with self.subTest(entry=entry):
                 self.assertEqual(_flagged(_ledger_check(validator.FORBIDDEN_PATTERN_FIELD, entry)), [])
 
+    def test_patterns_are_read_as_re_reads_them(self):
+        """Each top-level branch opens with the slug; `^` per branch under a leading `(?m)`; stacked
+        flags; a group spanning a branch read through; a `]` first in a class is a member; a
+        `(?#...)` comment hides nothing."""
+        accepted = (
+            "(?m)^no-notifications\\.a|^no-notifications\\.b",
+            "(?i)(?m)^no-notifications\\.",
+            "(?m)^(no-notifications\\.a|no-notifications\\.b)",
+            "no-notifications\\.[^]|a]",
+        )
+        refused = (
+            "no-notifications\\.[^](]|\\._\\.cluster-seeded-c",
+            "no-notifications\\.(?#()|\\._\\.cluster-seeded-c",
+            "(no-notifications\\.a)(b)",
+        )
+        for entry in accepted:
+            with self.subTest(accepted=entry):
+                self.assertEqual(_flagged(_ledger_check(validator.FORBIDDEN_PATTERN_FIELD, entry)), [])
+        for entry in refused:
+            with self.subTest(refused=entry):
+                self.assertEqual(_flagged(_ledger_check(validator.FORBIDDEN_PATTERN_FIELD, entry)), [entry])
+
     def test_a_pattern_on_the_tail_is_flagged(self):
         entry = "\\._\\.cluster-seeded-c\\b"
         self.assertEqual(_flagged(_ledger_check(validator.FORBIDDEN_PATTERN_FIELD, entry)), [entry])
@@ -105,8 +127,7 @@ class TheCaseFileIsRejected(unittest.TestCase):
         self.path.parent.mkdir()
         spec = yaml.safe_load(CASE_FILE.read_text())
         (first,) = [entry for entry in spec["verification_spec"] if entry["name"] == "the-posture-is-not-a-finding"]
-        first["check"].pop(validator.FORBIDDEN_PATTERN_FIELD)
-        first["check"][validator.FORBIDDEN_PHRASE_FIELD] = [TAIL]
+        first["check"] = _ledger_check(validator.FORBIDDEN_PHRASE_FIELD, TAIL)
         self.path.write_text(yaml.safe_dump(spec))
 
     def _rule_problems(self) -> list[str]:
