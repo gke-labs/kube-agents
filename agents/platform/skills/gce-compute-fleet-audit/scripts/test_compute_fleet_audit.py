@@ -3741,7 +3741,7 @@ class ConntrackInCollectProjectTest(unittest.TestCase):
 
     def test_a_line_from_late_in_the_day_is_counted(self):
         """A line 23 hours 50 minutes old: a window of 23 or 23.5 hours would drop it."""
-        late = stamp_ago(hours=cf.CONNTRACK_FRESHNESS_HOURS - 1, minutes=50)
+        late = stamp_ago(hours=23, minutes=50)
         entry, _ = self.collect(self.responses(entries=[conntrack_entry(stamp=late)]))
         (finding,) = self.conntrack(entry)
         self.assertIn("1 kernel line(s)", finding["excerpt"])
@@ -3874,14 +3874,54 @@ class ConntrackInCollectProjectTest(unittest.TestCase):
         self.assertEqual([n["object"] for n in self.noted(entry)], ["NodePool/us-central1/prod/idle-pool"])
 
     def test_the_commands_record_keeps_a_log_read_when_pool_names_are_long(self):
+        """25 pools whose group names are about 70 characters: the log read fits the
+        record alone, and the two list reads before it would leave it out."""
         nodes = []
         for index in range(cf.CONNTRACK_GROUPS_PER_READ):
-            pool = f"a-very-long-node-pool-name-for-the-probe-{index:02d}"
+            pool = f"long-node-pool-name-for-the-probe-{index:02d}"
             nodes.append(gke_node(f"gke-fleet-cluster-{pool}-{index:08x}-aaaa", cluster="fleet-cluster", pool=pool))
         entry, _ = self.collect(self.responses(nodes=nodes, entries=[conntrack_entry(nodes[0]["name"])]))
         (record,) = [c for c in entry["commands"] if c["check"] == cf.CONNTRACK_SLUG]
         self.assertLessEqual(len(record["command"]), cf.MAX_COMMAND_CHARS)
         self.assertIn("logging read", record["command"])
+
+    def test_a_pool_read_through_one_zone_only_has_a_floor_count(self):
+        """Zone a's group is in the first read set, zone b's in the second. The first
+        read returns one line on a short page and the second fails: the pool's count
+        is a floor, though no page was full."""
+        nodes = [pool_node(i) for i in range(cf.CONNTRACK_GROUPS_PER_READ - 1)]
+        zone_a, zone_b = "gke-zz-web-pool-1a2b3c4d-aaaa", "gke-zz-web-pool-5e6f7a8b-bbbb"
+        nodes += [
+            gke_node(zone_a, cluster="zz", pool="web-pool", zone="us-central1-a", location="us-central1"),
+            gke_node(zone_b, cluster="zz", pool="web-pool", zone="us-central1-b", location="us-central1"),
+        ]
+        switch = json.dumps(
+            [
+                {"name": item["name"], "zone": f"https://www.googleapis.com/compute/v1/projects/proj-1/zones/{item['zone'].rsplit('/', 1)[-1]}"}
+                for item in nodes
+            ]
+        )
+        failed = run_of(1, "", "ERROR: DEADLINE_EXCEEDED")
+        answers = self.responses(
+            nodes=nodes, entries=[conntrack_entry(zone_a)], later_pages=[failed], **{cf.SERIAL_LOGGING_KEY: run_of(0, switch)}
+        )
+        entry, issued = self.collect(answers)
+        self.assertEqual(len(self.day_reads(issued)), 2)
+        (finding,) = self.conntrack(entry)
+        self.assertEqual(finding["object"], "NodePool/us-central1/zz/web-pool")
+        self.assertTrue(finding["excerpt"].startswith("At least 1 kernel line(s)"), finding["excerpt"])
+
+    def test_a_first_log_read_too_long_for_the_record_does_not_lead_it(self):
+        nodes = []
+        for index in range(cf.CONNTRACK_GROUPS_PER_READ_MAX * 2):
+            pool = f"a-very-long-node-pool-name-for-the-probe-{index:03d}"
+            nodes.append(gke_node(f"gke-fleet-cluster-{pool}-{index:08x}-aaaa", cluster="fleet-cluster", pool=pool))
+        entry, issued = self.collect(self.responses(nodes=nodes, entries=[conntrack_entry(nodes[0]["name"])]))
+        self.assertGreater(len(self.day_reads(issued)[0]), cf.MAX_COMMAND_CHARS)
+        (record,) = [c for c in entry["commands"] if c["check"] == cf.CONNTRACK_SLUG]
+        self.assertLessEqual(len(record["command"]), cf.MAX_COMMAND_CHARS)
+        self.assertTrue(record["command"].startswith("gcloud compute instances list"), record["command"][:80])
+        self.assertIn("more read(s) of the same shape", record["command"])
 
     def test_a_read_that_fails_leaves_every_group_after_it_unread(self):
         nodes = [pool_node(i) for i in range(cf.CONNTRACK_GROUPS_PER_READ * 2 + 10)]

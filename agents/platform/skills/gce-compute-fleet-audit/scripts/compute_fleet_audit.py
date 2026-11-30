@@ -1665,13 +1665,17 @@ def shown_names(names: list[str]) -> str:
     return shown
 
 
-def check_conntrack_saturation(entries: list, units: dict[str, dict], *, at_least: bool = False) -> list[dict]:
+def check_conntrack_saturation(
+    entries: list, units: dict[str, dict], *, at_least: bool = False, floors: frozenset = frozenset()
+) -> list[dict]:
     """§2.6: one hit for each GKE node pool whose nodes' serial console log
     carries the kernel's line for a full connection tracking table.
 
     `entries` are Cloud Logging entries, `units` is `conntrack_units`' answer,
     and `at_least` says that a read filled its page, so every count is a
-    floor. A pool is the unit because a node's name changes with each repair
+    floor. `floors` holds the `ledger_segment` of each pool whose count alone
+    is a floor: a pool of several zones read through one instance group and
+    not another. A pool is the unit because a node's name changes with each repair
     and upgrade, and a finding per node would open a new one each time; the
     lines of a node that was deleted since count for its pool, because its
     name still carries the group's base name. An entry of an instance that is
@@ -1694,9 +1698,9 @@ def check_conntrack_saturation(entries: list, units: dict[str, dict], *, at_leas
         if stamp:
             group["stamps"].append(stamp)
     hits: list[dict] = []
-    prefix = CONNTRACK_AT_LEAST if at_least else ""
     for key in sorted(groups):
         group = groups[key]
+        prefix = CONNTRACK_AT_LEAST if at_least or key in floors else ""
         objects = sorted(group["objects"])
         pools = [group["objects"][obj] for obj in objects if group["objects"][obj]]
         total = sum(group["lines"].values())
@@ -2304,13 +2308,20 @@ def collect_project(project: str, *, run: RunFn = default_run) -> dict | None:
                                 unit = conntrack_unit(units, instance)
                                 if unit:
                                     first_read.setdefault(ledger_segment(units[unit]["object"]), command)
-                        # The first log read leads the record: the verdict rests on it,
-                        # and a record that is clipped to the report tool's limit keeps
-                        # its first read whole and counts the rest.
-                        reads[CONNTRACK_SLUG].lead(lines.pages[0][0])
+                        # The first log read leads the record, ahead of the two list
+                        # reads, where it fits whole with the count of the reads after
+                        # it: a clipped record keeps its first part whole and counts the
+                        # rest. A read that names hundreds of groups does not fit, and
+                        # the record keeps its run order.
+                        first_command = lines.pages[0][0]
+                        if len(first_command) <= MAX_COMMAND_CHARS - JOIN_TAIL_BUDGET_CHARS:
+                            reads[CONNTRACK_SLUG].lead(first_command)
                         # A full page anywhere makes every count a floor.
                         floor = any(len(page) >= CONNTRACK_LOG_LIMIT for _command, _result, page in lines.pages)
-                        for hit in check_conntrack_saturation(entries, units, at_least=floor):
+                        # A pool with an instance group that no read reached has a
+                        # count that is a floor of its own.
+                        partly = frozenset(ledger_segment(units[unit]["object"]) for unit in lines.unread)
+                        for hit in check_conntrack_saturation(entries, units, at_least=floor, floors=partly):
                             spelled = ledger_segment(hit["object"])
                             candidates.append(_emit(CONNTRACK_SLUG, hit, first_read[spelled]))
                             found.add(spelled)
@@ -2319,7 +2330,8 @@ def collect_project(project: str, *, run: RunFn = default_run) -> dict | None:
                             # this run, and an earlier finding on one stays open.
                             # A pool of several zones has one instance group for
                             # each, so it can be read through one and not another:
-                            # with a finding this run it was reached.
+                            # with a finding this run it was reached, and its
+                            # count says "At least".
                             missed = sorted(
                                 {
                                     units[unit]["object"]
@@ -2377,8 +2389,8 @@ def collect_project(project: str, *, run: RunFn = default_run) -> dict | None:
                     # switch read is written on an entry: it is the same text on
                     # every run. A log read names that day's groups, and its text
                     # on every entry would be most of a large manifest; the
-                    # target's `commands` record shows the first reads whole and
-                    # counts the rest.
+                    # target's `commands` record leads with the first log read
+                    # where it fits, and counts the reads that do not.
                     noted: dict[str, dict] = {}
                     for obj, command in sorted(unseen.items()):
                         if ledger_segment(obj) not in found:
