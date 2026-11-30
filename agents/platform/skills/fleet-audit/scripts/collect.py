@@ -710,6 +710,14 @@ declared_scope = fleet_scope_args.DeclaredScope()
 # collector for the one cluster its confined credential reaches). None, the
 # default, reads every cluster as before.
 ONLY_CLUSTER_RE = re.compile(r"^(?P<location>[a-z][a-z0-9-]{0,62})/(?P<name>[a-z](?:[-a-z0-9]{0,38}[a-z0-9])?)\Z")
+# The GCP names a KCC ContainerNodePool resolves to (`_resolve_kcc_node_pool_target`)
+# before they reach `gcloud container node-pools describe`: they come from objects
+# in the cluster, so each is held to the shape GCP gives it, which also means none
+# can begin with '-'. A project ID (letters, digits and hyphens, a letter first),
+# optionally domain-scoped; a region or zone; a GKE cluster or node-pool name.
+KCC_TARGET_PROJECT_RE = re.compile(r"^(?:[a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?\Z")
+KCC_TARGET_LOCATION_RE = re.compile(r"^[a-z]+-[a-z]+[0-9]+(?:-[a-z])?\Z")
+KCC_TARGET_NAME_RE = re.compile(r"^[a-z](?:[-a-z0-9]{0,38}[a-z0-9])?\Z")
 only_cluster: tuple[str, str] | None = None
 
 
@@ -9086,6 +9094,17 @@ def _resolve_kcc_node_pool_target(
     return project, location, cluster_name, pool_name
 
 
+def _kcc_node_pool_target_valid(project: str, location: str, cluster_name: str, pool_name: str) -> bool:
+    """Whether a resolved KCC node-pool target is four well-formed GCP names
+    (`KCC_TARGET_*_RE`), so each can go to gcloud as an argument."""
+    return bool(
+        KCC_TARGET_PROJECT_RE.match(project)
+        and KCC_TARGET_LOCATION_RE.match(location)
+        and KCC_TARGET_NAME_RE.match(cluster_name)
+        and KCC_TARGET_NAME_RE.match(pool_name)
+    )
+
+
 def _declared_cfs_quota_state(spec: dict) -> str | None:
     """Describe why `spec` disagrees with effective `cpuCfsQuota=false`, or
     return `None` when `spec` explicitly declares `cpuCfsQuota: false`."""
@@ -11426,7 +11445,7 @@ def _populate_kcc_cfs_quota_context(
         target_project, target_location, target_cluster, target_pool = _resolve_kcc_node_pool_target(
             item, kcc_clusters, ns_projects
         )
-        if not (target_project and target_location and target_cluster and target_pool):
+        if not _kcc_node_pool_target_valid(target_project, target_location, target_cluster, target_pool):
             ready = _kcc_ready_condition(item)
             if (
                 ready is not None
@@ -11440,7 +11459,7 @@ def _populate_kcc_cfs_quota_context(
             item_label = f"{item_ns}/{item_name}" if item_ns else item_name
             unread_reason = (
                 f"{UNDETERMINED_PREFIX} {KCC_CONTAINER_NODE_POOL_KIND} {item_label} did not "
-                "resolve to a target GCP project, location, cluster, and node pool, so effective "
+                "resolve to a valid target GCP project, location, cluster, and node pool, so effective "
                 "GKE CPU quota enforcement was not established. This check cleared nothing on this cluster."
             )
             break
@@ -11465,9 +11484,10 @@ def _populate_kcc_cfs_quota_context(
             cache_key = (target_project, target_location, target_cluster, target_pool)
             if cache_key not in describe_cache:
                 describe_argv = [
-                    "gcloud", "container", "node-pools", "describe", target_pool,
+                    "gcloud", "container", "node-pools", "describe",
                     "--cluster", target_cluster, "--location", target_location,
                     "--project", target_project, "--format", "json",
+                    "--", target_pool,
                 ]
                 parsed_pool, desc_run = run_and_gate(describe_argv, kubeconfig, run=run)
                 cmd_str = shlex.join(describe_argv)

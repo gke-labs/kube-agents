@@ -17551,7 +17551,7 @@ class TestKccKubeletCfsQuotaDrift(unittest.TestCase):
                 )
                 hits = [c for c in res_hit["candidates"] if c["check"] == collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG]
                 self.assertEqual(len(hits), 1)
-                self.assertIn("gcloud container node-pools describe ext-pool", hits[0]["command"])
+                self.assertIn("gcloud container node-pools describe --cluster ext-cluster --location us-east1 --project other-proj --format json -- ext-pool", hits[0]["command"])
                 self.assertIn("kubectl get --raw", hits[0]["command"])
                 self.assertIn("limit=500", hits[0]["command"])
 
@@ -17683,6 +17683,80 @@ class TestKccKubeletCfsQuotaDrift(unittest.TestCase):
                     collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG,
                     {e["check"] for e in res_dnf.get("checks_unevaluated") or []},
                 )
+
+    def test_kcc_node_pool_target_names_are_validated_before_gcloud(self):
+        """A target name from a KCC object that isn't a well-formed GCP name never
+        reaches the out-of-fleet `gcloud container node-pools describe`: the
+        check reports undetermined and clears nothing."""
+        cluster_obj = {"name": "hub", "project": "acme", "location": "us-central1", "autopilot": False}
+        external = "projects/other-proj/locations/us-east1/clusters/ext-cluster"
+        bad_pool = self._kcc_node_pool("ext-pool", ns="infra", project="other-proj", location="us-east1", cluster_ref={"external": external})
+        bad_pool["spec"]["resourceID"] = "--flags-file=/tmp/x"
+        bad_location = self._kcc_node_pool(
+            "ext-pool", ns="infra", project="other-proj", location="",
+            cluster_ref={"external": "projects/other-proj/locations/--configuration=x/clusters/ext-cluster"},
+        )
+        bad_project = self._kcc_node_pool("ext-pool", ns="infra", project="--impersonate-service-account=x", location="us-east1", cluster_ref={"external": external})
+        bad_cluster = self._kcc_node_pool(
+            "ext-pool", ns="infra", project="other-proj", location="us-east1",
+            cluster_ref={"external": "projects/other-proj/locations/us-east1/clusters/-c"},
+        )
+        describes: list[list[str]] = []
+
+        def make_run(items):
+            def run(argv, **kwargs):
+                if "get-credentials" in argv:
+                    return Run(argv, 0, "", "", 0.01)
+                if is_kcc_read(argv):
+                    return serve_kcc(argv, items)
+                if argv[:4] == ["gcloud", "container", "node-pools", "describe"]:
+                    describes.append(argv)
+                    return Run(argv, 0, json.dumps({"name": "ext-pool", "config": {"kubeletConfig": {"cpuCfsQuota": False}}}), "", 0.01)
+                if argv[:4] == ["gcloud", "container", "node-pools", "list"]:
+                    return Run(argv, 0, "[]", "", 0.01)
+                if argv[:4] == ["gcloud", "container", "clusters", "describe"]:
+                    return Run(argv, 0, json.dumps({"workloadIdentityConfig": {"workloadPool": "acme.svc.id.goog"}}), "", 0.01)
+                if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, collect.SERVICEENTRY_KIND, "ccnp"):
+                    return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{argv[2]}"', 0.01)
+                if argv[:2] == ["kubectl", "get"]:
+                    return Run(argv, 0, json.dumps(dump_of(compliance_pod("app"))), "", 0.01)
+                return Run(argv, 0, "", "", 0.01)
+            return run
+
+        with TemporaryDirectory() as tmp:
+            with patch.object(collect, "KUBECONFIG_DIR", Path(tmp)):
+                for label, item in (
+                    ("pool resourceID", bad_pool),
+                    ("location from clusterRef.external", bad_location),
+                    ("project annotation", bad_project),
+                    ("cluster from clusterRef.external", bad_cluster),
+                ):
+                    with self.subTest(label):
+                        describes.clear()
+                        res = collect.collect_cluster(cluster_obj, "compliance-audit", collect.COMPLIANCE_CHECKS, run=make_run([item]))
+                        self.assertEqual(describes, [])
+                        uneval = {e["check"]: e["reason"] for e in res.get("checks_unevaluated") or []}
+                        self.assertIn(collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG, uneval)
+                        self.assertTrue(uneval[collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG].startswith("Undetermined:"))
+                        self.assertNotIn(collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG, {c["check"] for c in res["candidates"]})
+                # The well-formed target is described, the pool after `--`.
+                describes.clear()
+                good = self._kcc_node_pool("ext-pool", ns="infra", project="other-proj", location="us-east1", cluster_ref={"external": external})
+                collect.collect_cluster(cluster_obj, "compliance-audit", collect.COMPLIANCE_CHECKS, run=make_run([good]))
+                self.assertEqual(len(describes), 1)
+                self.assertEqual(describes[0][-2:], ["--", "ext-pool"])
+
+        for project, location, cluster, pool, ok in (
+            ("acme", "us-central1", "prod-a", "pool-1", True),
+            ("example.com:acme", "us-central1-a", "prod-a", "pool-1", True),
+            ("-acme", "us-central1", "prod-a", "pool-1", False),
+            ("acme", "us-central1", "prod-a", "-pool", False),
+            ("acme", "us-central1", "prod-a", "Pool", False),
+            ("acme", "us central1", "prod-a", "pool-1", False),
+            ("acme", "us-central1", "a" * 41, "pool-1", False),
+            ("acme", "", "prod-a", "pool-1", False),
+        ):
+            self.assertEqual(collect._kcc_node_pool_target_valid(project, location, cluster, pool), ok, (project, location, cluster, pool))
 
     def test_emitted_hit_attaches_reconciler_and_release_metadata(self):
         item = self._kcc_node_pool("managed-pool", kubelet_config={"podPidsLimit": 4096})
