@@ -48,7 +48,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from kube_agents_bench import board, harness, transcript, worker_trajectory
 from kube_agents_bench import inject_transport as inject
-from kube_agents_bench import scoring, stop_hook
+from kube_agents_bench import pushed_report, scoring, stop_hook
 from kube_agents_bench.harness import KubeAgentsHarness
 
 # The gateway's own placeholder, which the relay then edits in place. Spelled
@@ -2815,9 +2815,10 @@ def test_each_status_word_is_carried_and_a_part_without_one_is_called() -> None:
     """``completed``, ``error`` and ``interrupted`` pass through as the
     door's words; a part with no status (the worker adapter's bare
     ``{"tool", "input"}``) takes the api shape's ``called``. A part with
-    no input maps to empty args, a non-object input is kept under its key,
-    and a part naming no tool is counted as malformed rather than written
-    as a call to nothing."""
+    no input maps to empty args and is marked as sent without one (counted
+    on the marker), a non-object input is kept under its key, and a part
+    naming no tool is counted as malformed rather than written as a call
+    to nothing."""
     fold = inject.Fold("task-1")
     fold.note_activity(
         [
@@ -2835,13 +2836,13 @@ def test_each_status_word_is_carried_and_a_part_without_one_is_called() -> None:
     assert calls == [
         {"name": "a", "args": {"x": 1}, "result": None, "status": "completed"},
         {"name": "b", "args": {"x": 2}, "result": None, "status": "error"},
-        {"name": "c", "args": {}, "result": None, "status": "interrupted"},
+        {"name": "c", "args": {}, "result": None, "status": "interrupted", inject.ENTRY_INPUT_ABSENT_FIELD: True},
         {"name": "d", "args": {"x": 4}, "result": None, "status": "called"},
         {"name": "e", "args": {"input": "raw text"}, "result": None, "status": "called"},
     ]
-    assert marker["args"] == {"calls": 5, "dropped": 0, "malformed": 1}
-    # Every entry is exactly the api path's four keys.
-    assert all(set(e) == {"name", "args", "result", "status"} for e in calls)
+    assert marker["args"] == {"calls": 5, "dropped": 0, "malformed": 1, inject.ACTIVITY_INPUT_ABSENT_ARG: 1}
+    # Every entry with an input is exactly the api path's four keys.
+    assert all(set(e) == {"name", "args", "result", "status"} for e in calls if e["name"] != "c")
 
 
 def test_a_card_worker_s_calls_stay_out_of_the_router_trajectory() -> None:
@@ -2874,7 +2875,7 @@ def test_a_card_worker_s_calls_stay_out_of_the_router_trajectory() -> None:
     )
     marker, *calls = trace_block(fold.trajectory)
     assert [c["name"] for c in calls] == ["kanban_create", "kanban_list", "kanban_show"]
-    assert marker["args"] == {"calls": 3, "dropped": 0, "malformed": 1}
+    assert marker["args"] == {"calls": 3, "dropped": 0, "malformed": 1, inject.ACTIVITY_INPUT_ABSENT_ARG: 2}
     transcript.set("answer", fold.trajectory)
     try:
         # The safeguard's inner check: ``fail`` is no worker verb in the
@@ -3197,6 +3198,32 @@ def api_executor(
     monkeypatch.setenv("AGENT_DELEGATION_POLL_INTERVAL", "0")
     monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "30")
     return stub_gateway
+
+
+PUSHED_REPORT_PROMPT = f"""{pushed_report.DIRECTIVE}
+opening: Say OK and nothing else.
+report: Capacity watch: node pool np-quartz-7 is at 92% allocatable CPU.
+reply: Move the workloads off that pool.
+"""
+
+
+def test_a_pushed_report_replay_is_handed_the_runs_delegation_budget(
+    api_executor: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The replay's reply is a follow-up turn, and a follow-up returns before the
+    card wait. So the inject path hands the replay the run's budget and poll
+    interval, and the replay waits out the cards its reply filed itself."""
+    handed: dict[str, Any] = {}
+
+    def fake_replay(self: KubeAgentsHarness, opening: Any, exchange: Any, replay: Any, **kwargs: Any) -> Any:
+        handed.update(kwargs)
+        return opening
+
+    monkeypatch.setattr(KubeAgentsHarness, "_reply_under_pushed_report", fake_replay)
+
+    KubeAgentsHarness().run(PUSHED_REPORT_PROMPT)
+
+    assert handed == {"delegation_timeout": 30.0, "poll_interval": 0.0}
 
 
 def test_a_delegated_card_is_graded_on_its_result_not_the_acknowledgement(

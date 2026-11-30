@@ -25,6 +25,7 @@ from api_policy import (
 MONITORING = "monitoring.googleapis.com"
 CLOUDTRACE = "cloudtrace.googleapis.com"
 LOGGING = "logging.googleapis.com"
+CLOUDBILLING = "cloudbilling.googleapis.com"
 ENTRIES_LIST = "v2/entries:list"
 ENTRIES_LIST_RULE = "gcp.api.logging.entries-list"
 A_TRACE_ID = "0006344377aac15d1baede1a41e88a2c"
@@ -579,6 +580,73 @@ class LoggingEntriesListRouteTest(unittest.TestCase):
         decision = api_policy.evaluate_body("gcp.api.monitoring.timeseries-list", self.BODY)
         self.assertFalse(decision.allowed)
         self.assertEqual("gcp.api.body", decision.rule_id)
+
+
+class CloudBillingCatalogRoutesTest(unittest.TestCase):
+    """#5735: the two public Cloud Billing Catalog reads, and nothing beside them."""
+
+    CASES = (
+        ("v1/services", "gcp.api.cloudbilling.services-list"),
+        ("v1/services/6F81-5844-456A/skus", "gcp.api.cloudbilling.skus-list"),
+        ("v1/services/CCD8-9BF1-090E/skus", "gcp.api.cloudbilling.skus-list"),
+    )
+
+    def test_each_catalog_route_is_allowed_with_its_rule_id(self):
+        for path, rule_id in self.CASES:
+            with self.subTest(path=path):
+                decision = evaluate("GET", CLOUDBILLING, path, "currencyCode=USD&pageSize=5000")
+                self.assertTrue(decision.allowed, decision.message)
+                self.assertEqual(rule_id, decision.rule_id)
+                self.assertIsNone(api_policy.response_projection(rule_id))
+                self.assertFalse(api_policy.carries_body(rule_id))
+
+    def test_writes_on_the_catalog_paths_are_refused_on_method(self):
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            for path, _ in self.CASES:
+                with self.subTest(method=method, path=path):
+                    decision = evaluate(method, CLOUDBILLING, path, "")
+                    self.assertFalse(decision.allowed)
+                    self.assertEqual("gcp.api.method", decision.rule_id)
+
+    def test_every_other_cloudbilling_path_is_refused(self):
+        for path in (
+            "v1/services/",
+            "v1/services/6F81-5844-456A",
+            "v1/services/6F81-5844-456A/",
+            "v1/services/6F81-5844-456A/skus/",
+            "v1/services/6F81-5844-456A/skus/0000-0000-0000",
+            "v1/services/6F81-5844-456A/skus:export",
+            "v1/services/6F81:5844/skus",
+            "v1/services/6F81_5844/skus",
+            "v1/services/a/b/skus",
+            "v1/services//skus",
+            "v1/billingAccounts",
+            "v1/billingAccounts/012345-6789AB-CDEF01",
+            "v1/billingAccounts/012345-6789AB-CDEF01/projects",
+            "v1/billingAccounts/012345-6789AB-CDEF01/skus",
+            "v1/projects/kagents-dev/billingInfo",
+            "v1beta/services",
+            "v2/services/6F81-5844-456A/skus",
+            "v1/services\n",
+            "v1/services/6F81-5844-456A/skus\n",
+            "",
+        ):
+            with self.subTest(path=path):
+                decision = evaluate("GET", CLOUDBILLING, path, "")
+                self.assertFalse(decision.allowed)
+                self.assertEqual("gcp.api.path", decision.rule_id)
+
+    def test_the_catalog_refusal_names_only_the_catalog_rules(self):
+        decision = evaluate("GET", CLOUDBILLING, "v1/billingAccounts", "")
+        self.assertIn("gcp.api.cloudbilling.services-list", decision.message)
+        self.assertIn("gcp.api.cloudbilling.skus-list", decision.message)
+        self.assertNotIn("gcp.api.monitoring", decision.message)
+
+    def test_the_catalog_paths_are_not_reachable_on_another_host(self):
+        for host in (MONITORING, CLOUDTRACE, CONTAINER, LOGGING):
+            for path, _ in self.CASES:
+                with self.subTest(host=host, path=path):
+                    self.assertFalse(evaluate("GET", host, path, "").allowed)
 
 
 class TableValidatorTest(unittest.TestCase):
