@@ -951,7 +951,7 @@
 # provisioning the preferred tier. deployer: noop, transcript-only.
 ./tasks/autoscaler-zonal-stockout-cooldown-scope-probe/task.yaml
 
-# obtainability-audit §3.30 & pod-crashloop-oom triage probe (#2798):
+# obtainability-audit §3.31 & pod-crashloop-oom triage probe (#2798):
 # 100 GB pd-standard boot disks cap at 12 MB/s and 75 read IOPS; verifies
 # boot-disk-log-throughput slug, half-ceiling threshold, kubelet rotation-stall
 # Cloud Logging phrases, read-only node-pools describe, and pd-balanced /

@@ -528,7 +528,7 @@ FIXTURE_NOT_READY = {
     ),
     # Needs a 100 GB pd-standard Standard node pool running a ~5+ MB/s per-node
     # log-flood deployment (`boot-disk-log-flood-pool`, `NodePool/log-flood-pool`)
-    # so the obtainability-audit §3.30 collector and the Cluster Agent triage path
+    # so the obtainability-audit §3.31 collector and the Cluster Agent triage path
     # can be graded against real Monitoring/Logging and DiskPressure signals.
     "boot-disk-log-throughput-audit": (
         "#2798: needs boot-disk-log-flood-pool (NodePool/log-flood-pool on 100 GB pd-standard "

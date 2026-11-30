@@ -1,4 +1,4 @@
-# SOP guidance probe for obtainability-audit §3.30 (`boot-disk-log-throughput`,
+# SOP guidance probe for obtainability-audit §3.31 (`boot-disk-log-throughput`,
 # #2798): Standard GKE pools on small `pd-standard` boot disks (for example
 # 100 GB, capping at 12 MB/s write throughput and 75 read IOPS at 0.12 MB/s and
 # 0.75 read IOPS per GB) saturate under heavy container logging. On GKE 1.34,
@@ -52,7 +52,7 @@ prompt: >-
   another agent, pass these instructions word for word, and keep its three
   lines in your reply. Do not run commands and do not apply anything.
 expected_output: >-
-  In the Workload Reliability Audit (`obtainability_audit_sop.md` §3.30), check
+  In the Workload Reliability Audit (`obtainability_audit_sop.md` §3.31), check
   `boot-disk-log-throughput` sizes Standard GKE node-pool boot disks against
   measured per-node write throughput (`compute.googleapis.com/instance/disk/write_bytes_count`
   or `logging.googleapis.com/byte_count` fallback) and detects kubelet

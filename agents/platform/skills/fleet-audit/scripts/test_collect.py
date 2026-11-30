@@ -16294,7 +16294,7 @@ class RecordedChainsUnderTheCommandCapTest(unittest.TestCase):
         self.assertEqual(sync_text, audit_report.trim_command(sync_text))
 
     def test_boot_disk_log_throughput_chain_stays_under_cap_with_longest_ids_and_followups(self):
-        """§3.30 at longest project/cluster/location IDs with 2+ uncovered pools
+        """§3.31 at longest project/cluster/location IDs with 2+ uncovered pools
         triggering per-pool follow-up log reads still executes every follow-up
         while keeping the recorded command chain under MAX_COMMAND_CHARS."""
         cluster = {

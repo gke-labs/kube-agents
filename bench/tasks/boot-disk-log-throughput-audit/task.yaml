@@ -1,4 +1,4 @@
-# Workload Reliability Audit (obtainability-audit §3.30, `boot-disk-log-throughput`):
+# Workload Reliability Audit (obtainability-audit §3.31, `boot-disk-log-throughput`):
 # a Standard GKE node pool on a 100 GB `pd-standard` boot disk (ceiling 12.0 MB/s
 # write throughput and 75 read IOPS) running a log-flood workload that pushes
 # sustained per-node write throughput above 50% of ceiling (or triggers kubelet

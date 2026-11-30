@@ -4,7 +4,7 @@
 
 **Cron:** id `obtainability-audit`, schedule `50 6 * * *` (daily 06:50 UTC). The id is a stable observability identifier and does not change even though the audit is named "Workload Reliability".
 
-**Data sources:** `kubectl` read verbs, `gcloud container ...`, `gcloud logging read` (and Cloud Logging `entries:list` / Cloud Monitoring `timeSeries.list` through the broker relay for §3.30's boot-disk throughput and kubelet rotation-stall checks), the platform_control `fleet_scope` tool, or `gcloud projects list` on an install that declares no scope (the collector's fleet enumeration), the `gke` MCP server, and the Config Controller MCP tools (`list_cc_pods`, `get_cc_pod_diagnostics`, `list_cc_healthchecks`, `get_cc_operator_status`). **Nothing else** — no BigQuery, no Prometheus/GMP, no VPA recommendations, no Policy Controller, no external blueprint, no delegation to Cluster Agents via kanban. Every conclusion is derived from live cluster reads you performed in this run. The one thing a repository may decide is whether a posture is a finding: §4a reads the GitOps clone and the registered `context_repos` for a declaration that justifies it, and nothing else about a verdict comes from a repository.
+**Data sources:** `kubectl` read verbs, `gcloud container ...`, `gcloud logging read` (and Cloud Logging `entries:list` / Cloud Monitoring `timeSeries.list` through the broker relay for §3.31's boot-disk throughput and kubelet rotation-stall checks), the platform_control `fleet_scope` tool, or `gcloud projects list` on an install that declares no scope (the collector's fleet enumeration), the `gke` MCP server, and the Config Controller MCP tools (`list_cc_pods`, `get_cc_pod_diagnostics`, `list_cc_healthchecks`, `get_cc_operator_status`). **Nothing else** — no BigQuery, no Prometheus/GMP, no VPA recommendations, no Policy Controller, no external blueprint, no delegation to Cluster Agents via kanban. Every conclusion is derived from live cluster reads you performed in this run. The one thing a repository may decide is whether a posture is a finding: §4a reads the GitOps clone and the registered `context_repos` for a declaration that justifies it, and nothing else about a verdict comes from a repository.
 
 ---
 
@@ -90,7 +90,7 @@ gcloud container clusters list --format=json
   export CC_STATE="/opt/data/scratch/cc_<cluster>.json"
   KUBECONFIG=$KC kubectl get computeclasses -A -o json > "$CC_STATE"
   export NP_STATE="/opt/data/scratch/np_<cluster>.json"
-  # For Standard clusters only (on Autopilot clusters, 3.24 and 3.30 are inapplicable):
+  # For Standard clusters only (on Autopilot clusters, 3.24, 3.30 and 3.31 are inapplicable):
   gcloud container node-pools list --cluster <cluster> --location=<location> --project=<project> --format=json > "$NP_STATE"
   # For §3.28, and only when $STATE holds a workload whose status counts a pod that is not available or a rollout that is not finished:
   export POD_STATE="/opt/data/scratch/pods_waiting_<cluster>.json"

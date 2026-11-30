@@ -20,9 +20,9 @@ so their candidates carry a marker that keeps the automatic sweep from
 opening them (`TRIAGE_BY_SLUG`). Other streams have their own
 collectors (`fleet_drift.py`, `patch_readiness.py`) or none. The three streams
 collect in different shapes: obtainability answers most checks from one
-workload dump plus supplemental CRD and node-pool reads for §3.24/§3.26/§3.30,
+workload dump plus supplemental CRD and node-pool reads for §3.24/§3.26/§3.30/§3.31,
 Cloud Monitoring boot-disk/log-throughput and Cloud Logging kubelet rotation
-reads for §3.30 on Standard clusters, a pod
+reads for §3.31 on Standard clusters, a pod
 read for §3.28 that is issued only when a workload is short of available pods
 or mid-rollout, and the reads its declaration fields need; compliance issues
 several distinct `kubectl` and `gcloud` reads per cluster, seven of them
@@ -224,7 +224,7 @@ SERVICEENTRY_HOST_COLLISION_SLUG = "serviceentry-host-collision"
 # alert's triage does.
 IMAGE_PULL_FAILING_SLUG = "image-pull-failing"
 IMAGE_PULL_TRIAGE = "image-pull"
-# §3.30: changing node-pool boot disk type/size or kubelet log-rotation config
+# §3.31: changing node-pool boot disk type/size or kubelet log-rotation config
 # recreates nodes and requires an operator-planned rollout.
 BOOT_DISK_LOG_THROUGHPUT_SLUG = "boot-disk-log-throughput"
 BOOT_DISK_SIZING_TRIAGE = "boot-disk-sizing"
@@ -238,7 +238,7 @@ TRIAGE_BY_SLUG = {
     BOOT_DISK_LOG_THROUGHPUT_SLUG: BOOT_DISK_SIZING_TRIAGE,
 }
 
-# §3.30 (`boot-disk-log-throughput`): GCE boot-disk performance ceilings,
+# §3.31 (`boot-disk-log-throughput`): GCE boot-disk performance ceilings,
 # Cloud Monitoring throughput/ephemeral-storage reads, Cloud Logging kubelet
 # rotation-stall reads, kubeletConfig log-rotation budget, and GKE 1.34
 # pd-standard page-cache regression advisory note.
@@ -318,7 +318,6 @@ MONITORING_TIMEOUT_S = 30
 MONITORING_PAGES_MAX = 20
 MONITORING_PAGE_SIZE = 500
 MONITORING_HTTP_OK = 200
-CREDENTIAL_PROXY_URL_ENV = "CREDENTIAL_PROXY_URL"
 MONITORING_CURL_PREFIX = "curl -sSG"
 MONITORING_URL_SAFE_PAIR_RE = re.compile(r"^[A-Za-z0-9_.-]+=[A-Za-z0-9_.:-]+$")
 DISK_WRITE_BYTES_METRIC = "compute.googleapis.com/instance/disk/write_bytes_count"
@@ -355,7 +354,6 @@ KUBELET_LOG_FILTER_TEMPLATE = (
     f'AND ("{KUBELET_ROTATE_FAIL_PHRASE}" OR "{KUBELET_NO_SPACE_PHRASE}")'
 )
 NODE_DISK_PRESSURE_CONDITION = "DiskPressure"
-NODE_POOL_LABEL = "cloud.google.com/gke-nodepool"
 NODE_POOL_OBJECT_PREFIX = "NodePool/"
 MAX_EXCERPT_NODES = 3
 OBTAINABILITY_AUDIT_ID = "obtainability-audit"
@@ -6861,7 +6859,7 @@ def is_gke_134_page_cache_advisory(version: object, disk_type: str) -> bool:
     return True
 
 
-def _node_has_disk_pressure(node: dict) -> bool:
+def _node_has_disk_pressure_condition(node: dict) -> bool:
     """True when a Kubernetes Node reports DiskPressure=True."""
     for cond in (node.get("status") or {}).get("conditions") or []:
         if (
@@ -7266,7 +7264,7 @@ def _collect_boot_disk_signals(
     monitoring_session=None,
     boot_disk_cache: _BootDiskMonitoringCache | None = None,
 ) -> None:
-    """Gather node-pool boot-disk telemetry (Monitoring + Logging) for §3.30."""
+    """Gather node-pool boot-disk telemetry (Monitoring + Logging) for §3.31."""
     if not node_pools_loaded:
         commands.pop(BOOT_DISK_LOG_THROUGHPUT_SLUG, None)
         context.setdefault("unevaluated", {})[BOOT_DISK_LOG_THROUGHPUT_SLUG] = (
@@ -7464,7 +7462,7 @@ def _join_boot_disk_command_chain(
 
 
 def check_boot_disk_log_throughput(context: dict) -> list[dict]:
-    """Cluster-scoped (§3.30): size node boot disks against measured log/disk
+    """Cluster-scoped (§3.31): size node boot disks against measured log/disk
     write throughput and flag kubelet log-rotation stalls, DiskPressure, and
     unset kubelet log bounds on high-throughput pools (attaching the GKE 1.34
     pd-standard page-cache advisory note when a finding fires)."""
@@ -7566,7 +7564,7 @@ def check_boot_disk_log_throughput(context: dict) -> list[dict]:
             n_name = str((node.get("metadata") or {}).get("name") or "").strip()
             if not n_name:
                 continue
-            if _node_has_disk_pressure(node):
+            if _node_has_disk_pressure_condition(node):
                 disk_pressure_nodes.append(n_name)
             if n_name in rotation_stalls:
                 stall_nodes.append(n_name)
