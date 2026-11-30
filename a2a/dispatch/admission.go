@@ -15,13 +15,15 @@ import (
 )
 
 // Verifier is the one verifier call the dispatcher makes: may the grant at
-// ref run profile at tier for target, started by trigger (nil for
-// none). It is capability.Client's
-// CheckProfileRun (#3734); a nil error means permitted, an error wrapping
-// ErrVerifierUnreachable means no verifier answered, and anything else is a
-// refusal.
+// ref run profile at tier for target, started by trigger (nil for none),
+// with the run claims the submission claims (#4685, Track 7). It is
+// capability.Client's CheckProfileRunClaims (#3734); a nil error means
+// permitted, an error wrapping ErrVerifierUnreachable means no verifier
+// answered, and anything else is a refusal. claimsChecked is the permitting
+// answer's RunClaimsChecked: a verifier from before the claims permits
+// without comparing them, and then the task runs without them.
 type Verifier interface {
-	CheckProfileRun(ctx context.Context, ref capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger) error
+	CheckProfileRun(ctx context.Context, ref capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger, claims capability.RunClaims) (claimsChecked bool, err error)
 }
 
 // The task parameters that make a cluster target, and the target shapes the
@@ -182,9 +184,15 @@ func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.Dispa
 	// The trigger the submission claims is asked about, not trusted: the
 	// verifier permits only when it is the grant's own (#4685).
 	trigger, err := capability.TriggerFromAuthority(env.Authority)
+	if err != nil {
+		return admitted{}, &refusal{ReasonVerifierRefused, "the authority block's trigger is not well-formed"}, nil
+	}
+	// So are the run claims (#4685, Track 7): each must equal the grant's,
+	// and only the ones the verifier says it compared reach the credential.
+	claims, err := capability.RunClaimsFromAuthority(env.Authority)
 	switch {
 	case err != nil:
-		return admitted{}, &refusal{ReasonVerifierRefused, "the authority block's trigger is not well-formed"}, nil
+		return admitted{}, &refusal{ReasonVerifierRefused, "the authority block's run claims are not well-formed"}, nil
 	case !present:
 		return admitted{}, &refusal{ReasonVerifierRefused, "the submission carries no capability"}, nil
 	case d.verifier == nil:
@@ -206,12 +214,13 @@ func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.Dispa
 		}
 		script = &sc
 	}
-	// The permit is for what the verifier was asked: this ref, this target.
+	// The permit is for what the verifier was asked: this ref, this target,
+	// this trigger and these run claims.
 	// The stream keeps one submission per subject and a newer one replaces
 	// it, so a retry can carry another capability or another cluster under
 	// the same key: that is a cache miss, checked afresh, never the old
 	// permit stretched over an unchecked target.
-	asked := permit{ref: ref, target: target, cluster: cluster, trigger: trigger}
+	asked := permit{ref: ref, target: target, cluster: cluster, trigger: trigger, claims: claims}
 	// changeRequested is read from this delivery every time, never cached
 	// with the permit: it is not the verifier's to answer, and a retry's
 	// newer submission says whether a change is asked for now.
@@ -220,9 +229,11 @@ func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.Dispa
 	p, cached := d.verified[hk]
 	d.mu.Unlock()
 	if cached && now.Sub(p.at) <= verifiedFor && p.covers(asked) {
+		adm.claims = credentialRunClaims(claims, p.claimsChecked)
 		return adm, nil, nil
 	}
-	if err := d.verifier.CheckProfileRun(ctx, ref, prof.Name, capability.Tier(tier), target, trigger); err != nil {
+	checked, err := d.verifier.CheckProfileRun(ctx, ref, prof.Name, capability.Tier(tier), target, trigger, claims)
+	if err != nil {
 		if ctx.Err() != nil {
 			return admitted{}, nil, errStopping
 		}
@@ -231,7 +242,8 @@ func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.Dispa
 		}
 		return admitted{}, &refusal{ReasonVerifierRefused, capability.Reason(err)}, nil
 	}
-	asked.at = now
+	asked.at, asked.claimsChecked = now, checked
+	adm.claims = credentialRunClaims(claims, checked)
 	d.mu.Lock()
 	d.verified[hk] = asked
 	d.mu.Unlock()
@@ -250,6 +262,60 @@ type admitted struct {
 	// script is the profile's entry for the trigger's script, resolved from
 	// the snapshot admission checked: what the confirm hands the worker.
 	script *lib.DispatchScript
+	// claims are the run claims the credential-proxy token carries: the
+	// submission's, and only when the verifier said it compared them with
+	// the grant's (RunClaimsChecked). The zero value, none, otherwise.
+	claims runClaims
+}
+
+// runClaims are the verifier-checked run claims (#4685, Track 7) in the
+// credential's shape. The zero value names none: no requester, not
+// interactive, no scheduled run.
+type runClaims struct {
+	requester    *taskcred.Requester
+	interactive  bool
+	scheduledRun *taskcred.ScheduledRun
+}
+
+// any says rc names at least one claim.
+func (rc runClaims) any() bool {
+	return rc.requester != nil || rc.interactive || rc.scheduledRun != nil
+}
+
+// names lists the claims rc carries by their credential keys, for a log
+// line: never a claim's value.
+func (rc runClaims) names() []string {
+	var out []string
+	if rc.requester != nil {
+		out = append(out, "requester")
+	}
+	if rc.interactive {
+		out = append(out, "interactive")
+	}
+	if rc.scheduledRun != nil {
+		out = append(out, "scheduled_run")
+	}
+	return out
+}
+
+// credentialRunClaims is the submission's run claims in the credential's
+// shape when the verifier checked them, and none when it didn't: an older
+// verifier permits without comparing them, and a claim no verifier compared
+// with the grant is never minted. The task then runs as it did before the
+// claims, with less authority, never more.
+func credentialRunClaims(c capability.RunClaims, checked bool) runClaims {
+	if !checked {
+		return runClaims{}
+	}
+	var rc runClaims
+	if c.Requester != nil {
+		rc.requester = &taskcred.Requester{Backend: c.Requester.Backend, Subject: c.Requester.Subject}
+	}
+	rc.interactive = c.Interactive
+	if c.ScheduledRun != nil {
+		rc.scheduledRun = &taskcred.ScheduledRun{Origin: c.ScheduledRun.Origin, Schedule: c.ScheduledRun.Schedule}
+	}
+	return rc
 }
 
 // credentialTrigger is the verifier-checked trigger in the credential's
@@ -262,17 +328,23 @@ func credentialTrigger(t *capability.Trigger) *taskcred.Trigger {
 }
 
 // permit is a verifier permit admission reuses: when it was given, and the
-// ref, target, cluster and trigger it was given for.
+// ref, target, cluster, trigger and run claims it was given for, and whether
+// the verifier said it compared the claims.
 type permit struct {
 	at      time.Time
 	ref     capability.Ref
 	target  capability.Scope
 	cluster *taskcred.Target
 	trigger *capability.Trigger
+	claims  capability.RunClaims
+	// claimsChecked is the permit's RunClaimsChecked; the reuse mints the
+	// claims only when it is set, as the first admission did.
+	claimsChecked bool
 }
 
 // covers says p was given for exactly what q asks: the same ref, the same
-// verifier target, the same cluster fields and the same trigger.
+// verifier target, the same cluster fields, the same trigger and the same
+// run claims.
 func (p permit) covers(q permit) bool {
 	if p.ref != q.ref || p.target != q.target || (p.cluster == nil) != (q.cluster == nil) {
 		return false
@@ -280,7 +352,22 @@ func (p permit) covers(q permit) bool {
 	if (p.trigger == nil) != (q.trigger == nil) || (p.trigger != nil && *p.trigger != *q.trigger) {
 		return false
 	}
+	if !sameRunClaims(p.claims, q.claims) {
+		return false
+	}
 	return p.cluster == nil || *p.cluster == *q.cluster
+}
+
+// sameRunClaims says a and b name the same run claims, each pointer claim
+// compared by value, nil equal only to nil.
+func sameRunClaims(a, b capability.RunClaims) bool {
+	if a.Interactive != b.Interactive {
+		return false
+	}
+	if (a.Requester == nil) != (b.Requester == nil) || (a.Requester != nil && *a.Requester != *b.Requester) {
+		return false
+	}
+	return (a.ScheduledRun == nil) == (b.ScheduledRun == nil) && (a.ScheduledRun == nil || *a.ScheduledRun == *b.ScheduledRun)
 }
 
 // taskTarget reads the submission's task parameters, checks them against

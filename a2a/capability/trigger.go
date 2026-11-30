@@ -169,3 +169,168 @@ func readTrigger(dec *json.Decoder) (*Trigger, error) {
 	}
 	return t, nil
 }
+
+// The authority block's keys for the claimed run claims (#4685, Track 7),
+// the same keys the grant's Entry spells them with, and each object claim's
+// own keys.
+const (
+	authorityRequesterKey    = "requester"
+	authorityInteractiveKey  = "interactive"
+	authorityScheduledRunKey = "scheduledRun"
+)
+
+var (
+	runClaimKeys     = []string{authorityRequesterKey, authorityInteractiveKey, authorityScheduledRunKey}
+	requesterKeys    = []string{"backend", "subject"}
+	scheduledRunKeys = []string{"origin", "schedule"}
+)
+
+// RunClaimsFromAuthority pulls the run claims a submission claims out of an
+// envelope's authority block: the top-level keys requester, interactive and
+// scheduledRun, beside trigger. The gateway is the one writer (piece 2b of
+// Track 7); like the trigger they are claims, not authority, until the
+// verifier finds each equal to the grant's (profile.run). The zero RunClaims
+// when the block names none: the block absent or null, or every key absent;
+// a requester or scheduledRun of null names none, as a null trigger does.
+//
+// It reads the block as strictly as TriggerFromAuthority: no key twice and
+// no key that equals one of these (or a claim's own keys) only under case
+// folding, at either level; no null inside a claim; interactive a JSON
+// boolean and nothing else; each claim in its shape. Anything malformed is an
+// error, never read as none, so a block another reader would see differently
+// never reaches the verifier, let alone a credential.
+func RunClaimsFromAuthority(raw json.RawMessage) (RunClaims, error) {
+	if len(raw) == 0 {
+		return RunClaims{}, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return RunClaims{}, fmt.Errorf("authority block is not a JSON object")
+	}
+	if tok == nil {
+		if _, err := dec.Token(); err != io.EOF {
+			return RunClaims{}, fmt.Errorf("authority block: trailing data")
+		}
+		return RunClaims{}, nil
+	}
+	if tok != json.Delim('{') {
+		return RunClaims{}, fmt.Errorf("authority block is not a JSON object")
+	}
+	var rc RunClaims
+	seen := map[string]bool{}
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return RunClaims{}, fmt.Errorf("authority block: %w", err)
+		}
+		key, _ := kt.(string)
+		if !slices.Contains(runClaimKeys, key) {
+			for _, k := range runClaimKeys {
+				if strings.EqualFold(key, k) {
+					return RunClaims{}, fmt.Errorf("authority block carries %q, %q in another case", key, k)
+				}
+			}
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				return RunClaims{}, fmt.Errorf("authority block: %w", err)
+			}
+			continue
+		}
+		if seen[key] {
+			return RunClaims{}, fmt.Errorf("authority block carries %q twice", key)
+		}
+		seen[key] = true
+		switch key {
+		case authorityRequesterKey:
+			v, err := readClaimObject(dec, requesterKeys)
+			if err != nil {
+				return RunClaims{}, fmt.Errorf("authority requester: %w", err)
+			}
+			if v != nil {
+				r := &Requester{Backend: v["backend"], Subject: v["subject"]}
+				if err := r.validate(); err != nil {
+					return RunClaims{}, fmt.Errorf("authority requester: %w", err)
+				}
+				rc.Requester = r
+			}
+		case authorityScheduledRunKey:
+			v, err := readClaimObject(dec, scheduledRunKeys)
+			if err != nil {
+				return RunClaims{}, fmt.Errorf("authority scheduledRun: %w", err)
+			}
+			if v != nil {
+				s := &ScheduledRun{Origin: v["origin"], Schedule: v["schedule"]}
+				if err := s.validate(); err != nil {
+					return RunClaims{}, fmt.Errorf("authority scheduledRun: %w", err)
+				}
+				rc.ScheduledRun = s
+			}
+		case authorityInteractiveKey:
+			vt, err := dec.Token()
+			if err != nil {
+				return RunClaims{}, fmt.Errorf("authority interactive: %w", err)
+			}
+			b, ok := vt.(bool)
+			if !ok {
+				return RunClaims{}, fmt.Errorf("authority interactive is not a JSON boolean")
+			}
+			rc.Interactive = b
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return RunClaims{}, fmt.Errorf("authority block: %w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return RunClaims{}, fmt.Errorf("authority block: trailing data")
+	}
+	return rc, nil
+}
+
+// readClaimObject reads an object claim at dec: nil for null, else an object
+// whose keys are among keys, each once and each a string. A missing key reads
+// as "", which the claim's validate refuses.
+func readClaimObject(dec *json.Decoder, keys []string) (map[string]string, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if tok == nil {
+		return nil, nil
+	}
+	if tok != json.Delim('{') {
+		return nil, fmt.Errorf("not a JSON object")
+	}
+	values := map[string]string{}
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, _ := kt.(string)
+		if !slices.Contains(keys, key) {
+			for _, k := range keys {
+				if strings.EqualFold(key, k) {
+					return nil, fmt.Errorf("key %q is %q in another case", key, k)
+				}
+			}
+			return nil, fmt.Errorf("unknown key %q", key)
+		}
+		if _, dup := values[key]; dup {
+			return nil, fmt.Errorf("key %q appears twice", key)
+		}
+		vt, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		v, ok := vt.(string)
+		if !ok {
+			return nil, fmt.Errorf("key %q is not a string", key)
+		}
+		values[key] = v
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	}
+	return values, nil
+}
