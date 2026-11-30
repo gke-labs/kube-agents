@@ -795,10 +795,13 @@ func (v *PlatformAgentCustomValidator) ValidateDelete(ctx context.Context, platf
 }
 
 var (
-	// gcpNameRE is HarnessSpec's and GoogleChatSpec.ProjectID's schema pattern.
+	// gcpNameRE is HarnessSpec's location and clusterName schema pattern.
 	gcpNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+	// gcpProjectRE is the projectId schema pattern: a plain, domain-scoped or
+	// partitioned project ID.
+	gcpProjectRE = regexp.MustCompile(`^([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*$`)
 	// pubsubNameRE is GoogleChatSpec's topic and subscription schema pattern.
-	pubsubNameRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._~%+-]*$`)
+	pubsubNameRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._~%+-]{2,254}$`)
 )
 
 // validateGCPResourceNames holds spec.harness's project, location and cluster
@@ -824,7 +827,7 @@ func validateGCPResourceNames(oldObj, pa *agentv1alpha1.PlatformAgent) field.Err
 		}
 		hp := field.NewPath("spec", "harness")
 		names = append(names,
-			name{hp.Child("projectId"), h.ProjectID, old.ProjectID, gcpNameRE, 63},
+			name{hp.Child("projectId"), h.ProjectID, old.ProjectID, gcpProjectRE, 128},
 			name{hp.Child("location"), h.Location, old.Location, gcpNameRE, 63},
 			name{hp.Child("clusterName"), h.ClusterName, old.ClusterName, gcpNameRE, 63},
 		)
@@ -837,7 +840,7 @@ func validateGCPResourceNames(oldObj, pa *agentv1alpha1.PlatformAgent) field.Err
 		}
 		gp := field.NewPath("spec", "integration", "googleChat")
 		names = append(names,
-			name{gp.Child("projectId"), gc.ProjectID, old.ProjectID, gcpNameRE, 63},
+			name{gp.Child("projectId"), gc.ProjectID, old.ProjectID, gcpProjectRE, 128},
 			name{gp.Child("topicName"), gc.TopicName, old.TopicName, pubsubNameRE, 255},
 			name{gp.Child("subscriptionName"), gc.SubscriptionName, old.SubscriptionName, pubsubNameRE, 255},
 		)

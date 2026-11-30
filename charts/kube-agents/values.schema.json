@@ -1233,8 +1233,8 @@
             },
             "projectId": {
               "type": "string",
-              "pattern": "^([a-z0-9][a-z0-9-]*)?$",
-              "maxLength": 63
+              "pattern": "^(([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*)?$",
+              "maxLength": 128
             },
             "universeDomain": {
               "type": "string",
@@ -2086,20 +2086,20 @@
                 },
                 "projectId": {
                   "type": "string",
-                  "pattern": "^([a-z0-9][a-z0-9-]*)?$",
-                  "maxLength": 63
+                  "pattern": "^(([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*)?$",
+                  "maxLength": 128
                 },
                 "serviceAccountEmail": {
                   "type": "string"
                 },
                 "topicName": {
                   "type": "string",
-                  "pattern": "^([A-Za-z][A-Za-z0-9._~%+-]*)?$",
+                  "pattern": "^([A-Za-z][A-Za-z0-9._~%+-]{2,254})?$",
                   "maxLength": 255
                 },
                 "subscriptionName": {
                   "type": "string",
-                  "pattern": "^([A-Za-z][A-Za-z0-9._~%+-]*)?$",
+                  "pattern": "^([A-Za-z][A-Za-z0-9._~%+-]{2,254})?$",
                   "maxLength": 255
                 },
                 "allowedUsers": {

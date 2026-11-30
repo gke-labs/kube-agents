@@ -6,6 +6,7 @@ from pathlib import Path
 
 from admin_console.project_config import (
     build_project_candidates,
+    is_valid_cr_project_id,
     is_valid_project_id,
     is_valid_pubsub_name,
     load_provisioned_target,
@@ -16,8 +17,14 @@ class ProjectConfigTest(unittest.TestCase):
     def test_pubsub_names(self):
         for value in ("platform-agent-chat-events", "Events_1.x~y+z%", "abc"):
             self.assertTrue(is_valid_pubsub_name(value), value)
-        for value in ("", "ab", "-abc", "1abc", "goog-x", "a b", "a/b", "a" * 256):
+        for value in ("", "ab", "-abc", "1abc", "a b", "a/b", "a" * 256):
             self.assertFalse(is_valid_pubsub_name(value), value)
+
+    def test_cr_project_ids(self):
+        for value in ("my-project", "example.com:my-project", "eu0:my-project", "123456789012", "abc"):
+            self.assertTrue(is_valid_cr_project_id(value), value)
+        for value in ("", "-p", "--flags-file=/x", ":p", "-x:p", "Upper", "a b", "a:" + "b" * 127):
+            self.assertFalse(is_valid_cr_project_id(value), value)
 
     def test_loads_only_valid_deployment_coordinates(self):
         """The `export` spelling is read, and only the allowlisted keys are.

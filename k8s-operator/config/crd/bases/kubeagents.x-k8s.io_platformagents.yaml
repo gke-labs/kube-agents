@@ -9888,8 +9888,9 @@ spec:
                         that gives the agent a usable kubectl context) when all three are set.
                         Omitting it leaves every kubectl call in the sidecar pointed at
                         localhost:8080. See buildCredentialProxyEnv.
-                      maxLength: 63
-                      pattern: ^[a-z0-9][a-z0-9-]*$
+                        A plain, domain-scoped (example.com:my-project) or partitioned ID.
+                      maxLength: 128
+                      pattern: ^([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*$
                       type: string
                     retention:
                       description: |-
@@ -11121,9 +11122,11 @@ spec:
                             - debug
                           type: string
                         projectId:
-                          description: ProjectID is the target GCP Project ID for Pub/Sub.
-                          maxLength: 63
-                          pattern: ^[a-z0-9][a-z0-9-]*$
+                          description: |-
+                            ProjectID is the target GCP Project ID for Pub/Sub: plain, domain-scoped
+                            (example.com:my-project) or partitioned.
+                          maxLength: 128
+                          pattern: ^([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*$
                           type: string
                         serviceAccountEmail:
                           description: |-
@@ -11137,12 +11140,12 @@ spec:
                             SubscriptionName is the GCP Chat Subscription
                             Name.
                           maxLength: 255
-                          pattern: ^[A-Za-z][A-Za-z0-9._~%+-]*$
+                          pattern: ^[A-Za-z][A-Za-z0-9._~%+-]{2,254}$
                           type: string
                         topicName:
                           description: TopicName is the GCP Chat Topic Name.
                           maxLength: 255
-                          pattern: ^[A-Za-z][A-Za-z0-9._~%+-]*$
+                          pattern: ^[A-Za-z][A-Za-z0-9._~%+-]{2,254}$
                           type: string
                       type: object
                       x-kubernetes-validations:

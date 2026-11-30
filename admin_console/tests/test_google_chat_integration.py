@@ -273,7 +273,7 @@ class GoogleChatIntegrationServiceTest(unittest.TestCase):
             ("projectId", "-p"),
             ("topicName", "--impersonate-service-account=x"),
             ("subscriptionName", "-s"),
-            ("topicName", "goog-topic"),
+            ("topicName", "ab"),
             ("subscriptionName", "a b"),
         ):
             with self.subTest(field=field, value=value):

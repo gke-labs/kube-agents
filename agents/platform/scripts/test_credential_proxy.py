@@ -9104,8 +9104,8 @@ class CommandExecutorTest(unittest.TestCase):
     def test_bootstrap_refuses_a_harness_value_that_is_not_a_gcp_name(self):
         from unittest import mock
 
-        for name in ("GKE_PROJECT_ID", "GKE_CLUSTER_NAME", "GKE_LOCATION"):
-            for value in ("--flags-file=/x", "-x", "Upper", "a b", "a" * 64):
+        for name, too_long in (("GKE_PROJECT_ID", "a" * 129), ("GKE_CLUSTER_NAME", "a" * 64), ("GKE_LOCATION", "a" * 64)):
+            for value in ("--flags-file=/x", "-x", "Upper", "a b", "-x:proj", too_long):
                 with self.subTest(name=name, value=value), mock.patch.dict("os.environ", {name: value}):
                     marker = Path(self.temp_dir.name) / "home" / "ran"
                     with self.assertRaisesRegex(RuntimeError, f"{name} is not a valid GCP resource name") as raised:
@@ -9118,6 +9118,9 @@ class CommandExecutorTest(unittest.TestCase):
         ):
             self.executor().bootstrap('touch "$HOME/ran"')
         self.assertTrue((Path(self.temp_dir.name) / "home" / "ran").exists())
+        # A domain-scoped project ID is a project ID.
+        with mock.patch.dict("os.environ", {"GKE_PROJECT_ID": "example.com:my-project"}):
+            self.executor().bootstrap("true")
 
     def test_bootstrap_failure_does_not_return_command_output(self):
         with self.assertRaisesRegex(RuntimeError, "exit code 9") as raised:

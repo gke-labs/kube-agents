@@ -1369,6 +1369,9 @@ CHILD_PEAK_TOOL_BOOTSTRAP = "bootstrap"
 # (HarnessSpec's Pattern and MaxLength): never a leading "-", which gcloud
 # would read as a flag.
 BOOTSTRAP_GCP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}\Z")
+# GKE_PROJECT_ID as spec.harness.projectId takes it: plain, domain-scoped
+# (example.com:my-project) or partitioned, at most 128 characters.
+BOOTSTRAP_GCP_PROJECT_RE = re.compile(r"^(?=.{1,128}\Z)(?:[a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*\Z")
 ADMISSION_BOUND_LABEL = "bound"
 ADMISSION_BOUND_SLOT = "slot"
 ADMISSION_BOUND_BUDGET = "budget"
@@ -13536,9 +13539,13 @@ class CommandExecutor:
         # The bootstrap passes these to gcloud as a positional and as separate
         # flag values, so each must be a GCP resource name: the pattern the
         # PlatformAgent schema holds spec.harness to.
-        for name in ("GKE_PROJECT_ID", "GKE_CLUSTER_NAME", "GKE_LOCATION"):
+        for name, pattern in (
+            ("GKE_PROJECT_ID", BOOTSTRAP_GCP_PROJECT_RE),
+            ("GKE_CLUSTER_NAME", BOOTSTRAP_GCP_NAME_RE),
+            ("GKE_LOCATION", BOOTSTRAP_GCP_NAME_RE),
+        ):
             value = bootstrap_environment.get(name, "")
-            if value and not BOOTSTRAP_GCP_NAME_RE.match(value):
+            if value and not pattern.match(value):
                 raise RuntimeError(
                     f"credential proxy shell bootstrap refused: {name} is not a valid GCP resource name"
                 )

@@ -49,7 +49,21 @@ func TestGCPResourceNamesAreRefusedOnCreate(t *testing.T) {
 	if _, err := val.ValidateCreate(context.Background(), gcpNamesAgent(goodHarness, &goodChat)); err != nil {
 		t.Fatalf("valid names refused: %v", err)
 	}
-	for _, bad := range []string{"--flags-file=/x", "-p", "Upper", "a b", "a_b", strings.Repeat("a", 64)} {
+	for _, ok := range []string{"example.com:my-project", "eu0:my-project", "123456789012"} {
+		h, gc := goodHarness, goodChat
+		h.ProjectID, gc.ProjectID = ok, ok
+		if _, err := val.ValidateCreate(context.Background(), gcpNamesAgent(h, &gc)); err != nil {
+			t.Errorf("project %q refused: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"-x:my-project", ":my-project", "a:" + strings.Repeat("b", 127)} {
+		h := goodHarness
+		h.ProjectID = bad
+		if _, err := val.ValidateCreate(context.Background(), gcpNamesAgent(h, &goodChat)); err == nil {
+			t.Errorf("project %q admitted", bad)
+		}
+	}
+	for _, bad := range []string{"--flags-file=/x", "-p", "Upper", "a b", "a_b"} {
 		for field, set := range map[string]func(h *agentv1alpha1.HarnessSpec, gc *agentv1alpha1.GoogleChatSpec){
 			"spec.harness.projectId":                func(h *agentv1alpha1.HarnessSpec, _ *agentv1alpha1.GoogleChatSpec) { h.ProjectID = bad },
 			"spec.harness.location":                 func(h *agentv1alpha1.HarnessSpec, _ *agentv1alpha1.GoogleChatSpec) { h.Location = bad },
@@ -64,7 +78,17 @@ func TestGCPResourceNamesAreRefusedOnCreate(t *testing.T) {
 			}
 		}
 	}
-	for _, bad := range []string{"--impersonate-service-account=x", "-t", "1topic", "a b", "a/b", strings.Repeat("a", 256)} {
+	for _, long := range map[string]func(h *agentv1alpha1.HarnessSpec){
+		"spec.harness.location":    func(h *agentv1alpha1.HarnessSpec) { h.Location = strings.Repeat("a", 64) },
+		"spec.harness.clusterName": func(h *agentv1alpha1.HarnessSpec) { h.ClusterName = strings.Repeat("a", 64) },
+	} {
+		h := goodHarness
+		long(&h)
+		if _, err := val.ValidateCreate(context.Background(), gcpNamesAgent(h, &goodChat)); err == nil {
+			t.Errorf("a 64-character name admitted: %+v", h)
+		}
+	}
+	for _, bad := range []string{"--impersonate-service-account=x", "-t", "1topic", "ab", "a b", "a/b", strings.Repeat("a", 256)} {
 		for field, set := range map[string]func(gc *agentv1alpha1.GoogleChatSpec){
 			"spec.integration.googleChat.topicName":        func(gc *agentv1alpha1.GoogleChatSpec) { gc.TopicName = bad },
 			"spec.integration.googleChat.subscriptionName": func(gc *agentv1alpha1.GoogleChatSpec) { gc.SubscriptionName = bad },

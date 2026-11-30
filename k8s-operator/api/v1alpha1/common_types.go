@@ -545,8 +545,9 @@ type HarnessSpec struct {
 	// that gives the agent a usable kubectl context) when all three are set.
 	// Omitting it leaves every kubectl call in the sidecar pointed at
 	// localhost:8080. See buildCredentialProxyEnv.
-	// +kubebuilder:validation:Pattern=`^[a-z0-9][a-z0-9-]*$`
-	// +kubebuilder:validation:MaxLength=63
+	// A plain, domain-scoped (example.com:my-project) or partitioned ID.
+	// +kubebuilder:validation:Pattern=`^([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*$`
+	// +kubebuilder:validation:MaxLength=128
 	// +required
 	ProjectID string `json:"projectId,omitempty"`
 

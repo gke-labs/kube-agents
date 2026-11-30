@@ -19,7 +19,7 @@ from admin_console.connections import CommandResult, CommandRunner, GcloudRunner
 from admin_console.kube_access import GKEKubeAccess, KubeCommandResult
 from admin_console.project_config import (
     DeploymentTarget,
-    is_valid_project_id,
+    is_valid_cr_project_id,
     is_valid_pubsub_name,
 )
 from admin_console.runtime_contract import (
@@ -638,7 +638,7 @@ class GoogleChatIntegrationService:
         # The three go to gcloud as positionals on the console operator's own
         # login, so each must be a resource name before any call is made.
         routing_valid = (
-            is_valid_project_id(project_id)
+            is_valid_cr_project_id(project_id)
             and is_valid_pubsub_name(topic_name)
             and is_valid_pubsub_name(subscription_name)
         )
