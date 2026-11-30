@@ -138,7 +138,7 @@ spec:
     image: <registry>/kube-agents/agent-worker:2026.08 # headless-contract runner + adapter
     model: model-default # via LiteLLM, as today
     maxTurns: 250
-    # type: claude-code # optional; absent is claude-code
+    # type: core-agent # optional; absent is core-agent
   tools: # each mounted read-only at /opt/tools/<name>, bin/ on PATH
     - name: helm
       image: <registry>/kube-agents/tools-helm:3.17 # /files/bin/helm

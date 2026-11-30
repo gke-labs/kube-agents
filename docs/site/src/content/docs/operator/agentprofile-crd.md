@@ -34,7 +34,7 @@ spec:
     image: registry.example.com/kube-agents/agent-worker:1.0
     model: model-default
     maxTurns: 50
-    # type: claude-code # optional; absent is claude-code, the only value accepted today
+    # type: core-agent # optional; absent is core-agent, the harness the worker image carries
   tools: # optional
     - name: jq # at most 24 characters
       image: registry.example.com/kube-agents/tools-jq:1.7

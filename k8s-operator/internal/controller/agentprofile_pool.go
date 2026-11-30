@@ -194,8 +194,8 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 	// harness, not this variable. Beside it, A2A_HARNESS_UNISOLATED rendered empty:
 	// it is the worker adapter's waiver for running a harness without its
 	// isolation, and pod env overrides the image's ENV, so a worker image
-	// can't set it for a type the profile names. It goes when that isolation
-	// lands (#6710).
+	// can't set it for a type the profile names. core-agent needs no waiver
+	// since #6710; it stays empty so an image can't waive Antigravity's.
 	if h := profile.Spec.Harness.Type; h != "" {
 		env = append(env,
 			corev1.EnvVar{Name: "A2A_HARNESS", Value: h},

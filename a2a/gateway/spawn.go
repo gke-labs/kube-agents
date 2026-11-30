@@ -703,8 +703,8 @@ func (s *podSpawner) sessionPodSpec(rec *SessionRecord, taskID, primer string, o
 	// The harness, and the isolation waiver rendered empty on every session
 	// pod: pod env overrides the image's ENV, so a worker image can't set
 	// the waiver. The harness is added only when the install names one;
-	// unset is the worker's default, core-agent. The waiver goes when the
-	// worker isolation lands (#6710).
+	// unset is the worker's default, core-agent. core-agent needs no waiver
+	// since #6710; it stays empty so an image can't waive Antigravity's.
 	{
 		c := &pod.Spec.Containers[0]
 		// Checked again here for a Config built without FromEnv.

@@ -53,9 +53,9 @@ RUN go run ./cmd/session-persona -skills /skills -persona persona/session/person
 FROM ${NODE_IMAGE}:${NODE_VERSION}
 
 WORKDIR /app
-# The image carries no agent harness: the prototype Claude Agent SDK harness
-# was removed (#6707), and the worker refuses to start a profile or session
-# worker until another harness is available.
+# The image's agent harness is core-agent (core-agent-harness, copied in
+# below), which an unset harness selector means. The prototype Claude Agent
+# SDK harness was removed (#6707), and a pod that names claude-code is refused.
 
 # The temporary cluster view (on by default on the session route, or the
 # operator flag A2A_SESSION_CLUSTER_VIEW): stock

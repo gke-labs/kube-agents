@@ -198,22 +198,18 @@ func (a *adapter) turnDirs(env []string) TurnDirs {
 	return dirs
 }
 
-// ErrNoHarness is DriverFor's answer for a selector that names no harness:
-// the worker image carries none until another harness is available (#6707).
-var ErrNoHarness = errors.New("no harness is available in this worker image")
-
 // ErrHarnessRemoved is DriverFor's answer for claude-code, the prototype
 // harness removed from the worker image (#6707). A pod or an older image tag
 // that still names it is refused rather than started.
 var ErrHarnessRemoved = errors.New("the claude-code harness was removed from the worker image")
 
 // DriverFor is the driver for harness h, the value of the worker's harness
-// selector. Antigravity is agyDriver and core-agent is coreAgentDriver; the
-// worker refuses either without its isolation waiver (cmd/worker-adapter's
-// selectHarness). Empty is
-// ErrNoHarness and claude-code is ErrHarnessRemoved: neither starts a
-// harness. Anything else is refused as unknown, never a fall back to another
-// harness: a typo would otherwise run the wrong harness without a word.
+// selector. Empty and core-agent are coreAgentDriver, the image's harness;
+// Antigravity is agyDriver, which the worker refuses without its isolation
+// waiver (cmd/worker-adapter's selectHarness). claude-code is
+// ErrHarnessRemoved. Anything else is refused as unknown, never a fall back
+// to another harness: a typo would otherwise run the wrong harness without a
+// word.
 func DriverFor(h persona.Harness) (Driver, error) {
 	switch h {
 	case "":

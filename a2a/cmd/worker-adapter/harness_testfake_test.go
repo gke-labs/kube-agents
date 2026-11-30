@@ -6,10 +6,10 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
-// useTestHarness selects a harness configFromEnv accepts, for tests of the
-// rest of its wiring, restoring the package's builder afterwards: the worker image carries no harness of its own
-// (#6707), so with nothing selected it refuses to start. Antigravity with its
-// isolation waiver and a stub path stands in; no task runs it.
+// useTestHarness selects a harness configFromEnv accepts without a real
+// binary, for tests of the rest of its wiring, restoring the package's
+// builder afterwards. Antigravity with its isolation waiver and a stub path
+// stands in; no task runs it.
 func useTestHarness(t *testing.T) {
 	t.Helper()
 	// configFromEnv installs the selected builder package-wide; put back the

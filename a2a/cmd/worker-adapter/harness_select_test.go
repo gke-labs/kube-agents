@@ -14,8 +14,8 @@ import (
 // TestTheHarnessSelectorReadsOneNameForBothWorkerKinds: A2A_HARNESS picks the
 // harness for a session pod and a profile worker alike. PROFILE_HARNESS, its
 // older name, counts only on a profile worker and only when A2A_HARNESS is
-// unset. Unset is refused, since the worker image carries no harness of its
-// own (#6707), and so is claude-code, the prototype harness removed from it.
+// unset. Unset is core-agent, the harness the worker image carries; claude-
+// code, the prototype harness removed from it (#6707), is refused.
 // A value the worker can't run is an error that names it, never another
 // harness in its place.
 func TestTheHarnessSelectorReadsOneNameForBothWorkerKinds(t *testing.T) {
