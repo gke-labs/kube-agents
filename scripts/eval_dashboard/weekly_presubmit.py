@@ -18,7 +18,7 @@ except ImportError:
 
 UTC, DAYS_PER_WEEK, _UNSET = timezone.utc, 7, object()
 WEEK = timedelta(days=DAYS_PER_WEEK)
-PERCENT_SCALE, SECONDS_PER_HOUR, HOURS_DECIMALS = 100.0, 3600.0, 2
+PERCENT_SCALE, SECONDS_PER_HOUR, PCT_DECIMALS, HOURS_DECIMALS = 100.0, 3600.0, 1, 2
 DATE_PREFIX_LEN, ISO_TS_FMT, JSON_INDENT = 10, "%Y-%m-%dT%H:%M:%SZ", 2
 BUCKET_PR_CAUSED, BUCKET_CONFIRMED_FLAKES, BUCKET_SHARED_MAIN, BUCKET_INFRA, BUCKET_UNCLASSIFIED = (
     "pr_caused_candidates", "confirmed_flakes", "shared_main", "infra", "unclassified",
@@ -52,7 +52,7 @@ def _pre_verdict(raw: dict, run: health.Run) -> str | None:
     if run.deadline_kill or classify.is_deadline_kill(raw): return classify.CLS_DEADLINE
     return classify.CLS_SETUP if (run.setup_death or classify.is_setup_death(raw)) else None
 
-def _pct(num: int, den: int) -> float | None: return round(PERCENT_SCALE * num / den, 1) if den else None
+def _pct(num: int, den: int) -> float | None: return round(PERCENT_SCALE * num / den, PCT_DECIMALS) if den else None
 def _diff(cur, prev, ndigits: int | None = None):
     return None if cur is None or prev is None else (round(cur - prev, ndigits) if ndigits is not None else cur - prev)
 
@@ -73,11 +73,12 @@ def _classify_red(raw: dict, run: health.Run, all_raw: list[dict], green_shas: s
         if classify.CLS_SHARED in classes:
             return BUCKET_SHARED_MAIN, None
         return (BUCKET_INFRA, classify.CLS_STORM) if classify.CLS_STORM in classes else (flake or (BUCKET_UNCLASSIFIED, None))
-    ungraded = [c for c in adm if c["outcome"] == classify.OUTCOME_INFRA]
-    if kind := next((k for k in _UNGRADED_INFRA if k in {c["cls"] for c in ungraded}), None):
-        return BUCKET_INFRA, kind
-    if ungraded and res.get("verdict") == classify.VERDICT_INFRA and run.storm_reps > 0:
-        return BUCKET_INFRA, classify.CLS_STORM
+    if res.get("verdict") == classify.VERDICT_INFRA:
+        ungraded = [c for c in adm if c["outcome"] == classify.OUTCOME_INFRA]
+        if kind := next((k for k in _UNGRADED_INFRA if k in {c["cls"] for c in ungraded}), None):
+            return BUCKET_INFRA, kind
+        if ungraded and run.storm_reps > 0:
+            return BUCKET_INFRA, classify.CLS_STORM
     return flake or (BUCKET_UNCLASSIFIED, None)
 
 def _per_case_table(concluded_pairs: list[tuple[dict, health.Run]]) -> list[dict]:
@@ -156,11 +157,11 @@ def build_report(data: dict, week_end: date | None = None, roster=_UNSET) -> dic
     cv, pv, ch, ph, cr, pr, ci, pi = cur["volume"], prev["volume"], cur["full_run_health"], prev["full_run_health"], cur["red_breakdown"], prev["red_breakdown"], cur["developer_impact"], prev["developer_impact"]
     deltas = {
         "total_runs": cv["total"] - pv["total"], "concluded_full": cv["concluded_full"]["total"] - pv["concluded_full"]["total"], "distinct_prs": ch["distinct_prs"] - ph["distinct_prs"],
-        "green_rate_pts": _diff(ch["green_rate_pct"], ph["green_rate_pct"], 1), "wall_clock_p50_s": _diff(ch["wall_clock_p50_s"], ph["wall_clock_p50_s"]), "wall_clock_p90_s": _diff(ch["wall_clock_p90_s"], ph["wall_clock_p90_s"]),
+        "green_rate_pts": _diff(ch["green_rate_pct"], ph["green_rate_pct"], PCT_DECIMALS), "wall_clock_p50_s": _diff(ch["wall_clock_p50_s"], ph["wall_clock_p50_s"]), "wall_clock_p90_s": _diff(ch["wall_clock_p90_s"], ph["wall_clock_p90_s"]),
         "total_reds": cr["total_reds"] - pr["total_reds"], BUCKET_PR_CAUSED: cr[BUCKET_PR_CAUSED]["count"] - pr[BUCKET_PR_CAUSED]["count"], BUCKET_CONFIRMED_FLAKES: cr[BUCKET_CONFIRMED_FLAKES] - pr[BUCKET_CONFIRMED_FLAKES],
         BUCKET_SHARED_MAIN: cr[BUCKET_SHARED_MAIN] - pr[BUCKET_SHARED_MAIN], "infra_reds": cr[BUCKET_INFRA]["total"] - pr[BUCKET_INFRA]["total"], BUCKET_UNCLASSIFIED: cr[BUCKET_UNCLASSIFIED] - pr[BUCKET_UNCLASSIFIED],
-        "false_reds": ci["false_reds"] - pi["false_reds"], "false_red_share_pts": _diff(ci["false_red_share_pct"], pi["false_red_share_pct"], 1), "false_red_prs": ci["false_red_prs"] - pi["false_red_prs"],
-        "false_red_pr_pts": _diff(ci["false_red_pr_pct"], pi["false_red_pr_pct"], 1), "false_red_wall_hours": _diff(ci["false_red_wall_hours"], pi["false_red_wall_hours"], HOURS_DECIMALS),
+        "false_reds": ci["false_reds"] - pi["false_reds"], "false_red_share_pts": _diff(ci["false_red_share_pct"], pi["false_red_share_pct"], PCT_DECIMALS), "false_red_prs": ci["false_red_prs"] - pi["false_red_prs"],
+        "false_red_pr_pts": _diff(ci["false_red_pr_pct"], pi["false_red_pr_pct"], PCT_DECIMALS), "false_red_wall_hours": _diff(ci["false_red_wall_hours"], pi["false_red_wall_hours"], HOURS_DECIMALS),
     }
     return {"week_end": end_day.isoformat(), "week": cur, "prior_week": prev, "deltas": deltas}
 
@@ -178,11 +179,11 @@ def render_markdown(report: dict) -> str:
         f"# Weekly Presubmit Full-Run Report ({w['start'][:DATE_PREFIX_LEN]} to {w['end'][:DATE_PREFIX_LEN]} UTC)", f"Prior week: {p['start'][:DATE_PREFIX_LEN]} to {p['end'][:DATE_PREFIX_LEN]} UTC.", "", "## Volume Split",
         *tbl(h4, [["Total presubmit runs", wv["total"], pv["total"], dl(d["total_runs"])], ["Concluded full (GREEN / RED)", cf(wv["concluded_full"]), cf(pv["concluded_full"]), dl(d["concluded_full"])], ["Revalidated", wv["revalidated"], pv["revalidated"], dl(wv["revalidated"] - pv["revalidated"])], ["Pre-eval failures", wv["pre_eval_failure"], pv["pre_eval_failure"], dl(wv["pre_eval_failure"] - pv["pre_eval_failure"])], ["Aborted runs", wv["aborted"], pv["aborted"], dl(wv["aborted"] - pv["aborted"])], ["Merge conflicts (excluded)", wv["merge_conflicts"], pv["merge_conflicts"], dl(wv["merge_conflicts"] - pv["merge_conflicts"])], ["Pre-verdict infra (setup/lost/deadline)", pv3(wv["pre_verdict_infra"]), pv3(pv["pre_verdict_infra"]), dl(wv["pre_verdict_infra"]["total"] - pv["pre_verdict_infra"]["total"])], ["Not evaluated", wv["not_evaluated"], pv["not_evaluated"], dl(wv["not_evaluated"] - pv["not_evaluated"])]]),
         "", "## Full-Run Health",
-        *tbl(h4, [["Distinct PRs", wh["distinct_prs"], ph["distinct_prs"], dl(d["distinct_prs"])], ["Green rate", pct(wh["green_rate_pct"]), pct(ph["green_rate_pct"]), dl(d["green_rate_pts"], " pts", dec=1)], ["Wall-clock p50", mins(wh["wall_clock_p50_s"]), mins(ph["wall_clock_p50_s"]), dl(d["wall_clock_p50_s"], "m", health.SECONDS_PER_MINUTE)], ["Wall-clock p90", mins(wh["wall_clock_p90_s"]), mins(ph["wall_clock_p90_s"]), dl(d["wall_clock_p90_s"], "m", health.SECONDS_PER_MINUTE)]]),
+        *tbl(h4, [["Distinct PRs", wh["distinct_prs"], ph["distinct_prs"], dl(d["distinct_prs"])], ["Green rate", pct(wh["green_rate_pct"]), pct(ph["green_rate_pct"]), dl(d["green_rate_pts"], " pts", dec=PCT_DECIMALS)], ["Wall-clock p50", mins(wh["wall_clock_p50_s"]), mins(ph["wall_clock_p50_s"]), dl(d["wall_clock_p50_s"], "m", health.SECONDS_PER_MINUTE)], ["Wall-clock p90", mins(wh["wall_clock_p90_s"]), mins(ph["wall_clock_p90_s"]), dl(d["wall_clock_p90_s"], "m", health.SECONDS_PER_MINUTE)]]),
         "", "## Red-Run Breakdown",
         *tbl(["Bucket", "This Week", "Prior Week", "WoW"], [["Total red runs", wr["total_reds"], pr["total_reds"], dl(d["total_reds"])], [f"PR-caused candidates (PRs: {prs})", wr[BUCKET_PR_CAUSED]["count"], pr[BUCKET_PR_CAUSED]["count"], dl(d[BUCKET_PR_CAUSED])], ["Confirmed flakes (same PR+SHA green)", wr[BUCKET_CONFIRMED_FLAKES], pr[BUCKET_CONFIRMED_FLAKES], dl(d[BUCKET_CONFIRMED_FLAKES])], ["Shared / main", wr[BUCKET_SHARED_MAIN], pr[BUCKET_SHARED_MAIN], dl(d[BUCKET_SHARED_MAIN])], ["Infra (total)", wr[BUCKET_INFRA]["total"], pr[BUCKET_INFRA]["total"], dl(d["infra_reds"])], *[[f"  - {k}", wr[BUCKET_INFRA][k], pr[BUCKET_INFRA][k], dl(wr[BUCKET_INFRA][k] - pr[BUCKET_INFRA][k])] for k in INFRA_BUCKETS], ["Unclassified", wr[BUCKET_UNCLASSIFIED], pr[BUCKET_UNCLASSIFIED], dl(d[BUCKET_UNCLASSIFIED])]]),
         "", "## Developer Impact",
-        *tbl(h4, [["False-red share", f"{pct(wi['false_red_share_pct'])} ({wi['false_reds']}/{wr['total_reds']})", f"{pct(pi['false_red_share_pct'])} ({pi['false_reds']}/{pr['total_reds']})", dl(d["false_red_share_pts"], " pts", dec=1)], ["PRs hit by >=1 false red", f"{wi['false_red_prs']}/{wi['active_prs']} ({pct(wi['false_red_pr_pct'])})", f"{pi['false_red_prs']}/{pi['active_prs']} ({pct(pi['false_red_pr_pct'])})", dl(d["false_red_pr_pts"], " pts", dec=1)], ["Wall-clock hours on false reds", f"{wi['false_red_wall_hours']:.1f}h", f"{pi['false_red_wall_hours']:.1f}h", dl(d["false_red_wall_hours"], "h", dec=1)]]),
+        *tbl(h4, [["False-red share", f"{pct(wi['false_red_share_pct'])} ({wi['false_reds']}/{wr['total_reds']})", f"{pct(pi['false_red_share_pct'])} ({pi['false_reds']}/{pr['total_reds']})", dl(d["false_red_share_pts"], " pts", dec=PCT_DECIMALS)], ["PRs hit by >=1 false red", f"{wi['false_red_prs']}/{wi['active_prs']} ({pct(wi['false_red_pr_pct'])})", f"{pi['false_red_prs']}/{pi['active_prs']} ({pct(pi['false_red_pr_pct'])})", dl(d["false_red_pr_pts"], " pts", dec=PCT_DECIMALS)], ["Wall-clock hours on false reds", f"{wi['false_red_wall_hours']:.1f}h", f"{pi['false_red_wall_hours']:.1f}h", dl(d["false_red_wall_hours"], "h", dec=PCT_DECIMALS)]]),
         "", "## Per-Case Breakdown (Full Runs)",
     ]
     lines += tbl(["Case", "Graded", "Failed", "Fail %", "Partial", "Collapses", "Infra"], [[c["case"], c["graded_reps"], c["failed_reps"], pct(c["fail_pct"]), c["partial_failures"], c["collapses"], c["infra_reps"]] for c in w["cases"]]) if w["cases"] else ["_No full runs recorded in this week._"]

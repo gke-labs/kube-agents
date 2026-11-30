@@ -88,6 +88,20 @@ class WeeklyPresubmitTest(unittest.TestCase):
         self.assertEqual((w["volume"]["not_evaluated"], w["volume"]["pre_verdict_infra"]["deadline_kill"], w["red_breakdown"]["infra"]["not_evaluated"], w["red_breakdown"]["infra"]["deadline-kill"]), (1, 1, 1, 1))
         self.assertEqual([c["case"] for c in w["cases"]], ["case-c"])
 
+    def test_red_with_graded_pass_and_ungraded_fixture_drift_is_unclassified(self):
+        # A FAILURE run where one admitted case passed (so classify_run returns
+        # VERDICT_RED, e.g. absolute rule tripped) and another was skipped for
+        # fixture-drift must not be billed to infra / false_reds.
+        runs = [
+            _run("mix", 420, _ts(18, 12), "FAILURE", 1800, [
+                _t3("case-a", "pass"),
+                _task("case-b", [_rep("infra", "nothing to grade (fixture-drift:role-x: bad)")]),
+            ]),
+        ]
+        w = wp.build_report({"runs": runs}, week_end=date(2026, 11, 22), roster=ROSTER)["week"]
+        self._assert_vol(w["volume"])
+        self.assertEqual((w["red_breakdown"]["unclassified"], w["red_breakdown"]["infra"]["total"], w["developer_impact"]["false_reds"]), (1, 0, 0))
+
     def test_per_case_partials_collapses_empty_week_and_cli(self):
         runs = [
             _run("c1", 301, _ts(18, 10), "SUCCESS", 1800, [

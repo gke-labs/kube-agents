@@ -30,7 +30,7 @@ issue for a case the nightly fails on every run three nights in a row, and
 kept from running. `weekly_email.py` renders the weekly health email
 from the same nightly runs, refusing when an integrity check fails, and
 `weekly_chat.py` posts its summary to the Chat space once a week.
-`weekly_presubmit.py` reports a Sun-Sun UTC week of presubmit full-run
-health, red-run buckets, and week-over-week deltas from data.json.
-docs/ci-health.md is the page for all of them.
+docs/ci-health.md is the page for all of them. `weekly_presubmit.py` is a
+standalone reader over data.json for a Sun-Sun UTC week of presubmit full-run
+health, red-run buckets, and week-over-week deltas.
 """
