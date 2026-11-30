@@ -72,8 +72,22 @@ KUBECTL_OUTPUT_JSON = "json"
 RECONCILER_CHUNK_SIZE = 100
 KUBECTL_CHUNK_SIZE_FLAG = f"--chunk-size={RECONCILER_CHUNK_SIZE}"
 
-ARGO_IN_CLUSTER_SERVERS = frozenset({"", "https://kubernetes.default.svc"})
+ARGO_IN_CLUSTER_SERVERS = frozenset(
+    {
+        "",
+        "https://kubernetes.default.svc",
+        "https://kubernetes.default.svc.cluster.local",
+    }
+)
 ARGO_IN_CLUSTER_NAMES = frozenset({"", "in-cluster"})
+EXTERNAL_REF_FILENAMES = frozenset(
+    {
+        "kustomization.yaml",
+        "kustomization.yml",
+        "Kustomization",
+        "Chart.yaml",
+    }
+)
 DEFAULT_BRANCH_REFS = frozenset({"", "HEAD"})
 NOT_SERVED_MARKERS = (
     "doesn't have a resource type",
@@ -381,11 +395,34 @@ def _flux_ref_matches(spec_ref: Any, base: str) -> bool:
         return True
     if spec_ref.get("name"):
         return _branch_matches(spec_ref.get("name"), base)
-    if spec_ref.get("branch"):
-        return _branch_matches(spec_ref.get("branch"), base)
     if any(spec_ref.get(k) for k in FLUX_NON_BRANCH_REF_KEYS):
         return False
+    if spec_ref.get("branch"):
+        return _branch_matches(spec_ref.get("branch"), base)
     return True
+
+
+def _directory_covers(
+    directory: object,
+    norm_paths: Sequence[str],
+    norm_external_refs: Sequence[str] | None,
+) -> bool:
+    """Whether a reconciler at ``directory`` covers ``norm_paths`` directly or via external-ref files."""
+    if _holds(directory, norm_paths):
+        return True
+    if norm_external_refs is None:
+        return True
+    return bool(norm_external_refs) and _holds(directory, norm_external_refs)
+
+
+def _argo_helm_has_parent_ref(src: Mapping[str, Any]) -> bool:
+    helm = src.get("helm")
+    if not isinstance(helm, dict):
+        return False
+    value_files = helm.get("valueFiles")
+    if not isinstance(value_files, list):
+        return False
+    return any(_dir_key(vf)[1] for vf in value_files)
 
 
 def _configsync_ref_matches(git: Mapping[str, Any], base: str) -> bool:
@@ -410,8 +447,18 @@ def matching_reconcilers(
     base: str,
     changed_paths: Sequence[str],
     lists: Mapping[str, Mapping[str, Any]],
+    *,
+    external_ref_paths: Sequence[str] | None = (),
 ) -> list[ReconcilerMatch]:
-    """Return every GitOps reconciler in ``lists`` syncing ``repo_url`` at ``base`` over ``changed_paths``."""
+    """Return every GitOps reconciler in ``lists`` syncing ``repo_url`` at ``base`` over ``changed_paths``.
+
+    When ``external_ref_paths`` is provided (paths in ``base`` of Kustomize
+    files, Helm ``Chart.yaml`` files, or symlinks), a same-repo, same-branch
+    reconciler whose directory contains any such file also counts because it
+    can pull in shared files outside its own directory via ``../``. Passing
+    ``external_ref_paths=None`` fails closed on every same-repo, same-branch
+    reconciler.
+    """
     keys = _repo_keys(repo_url)
     if not keys or not changed_paths:
         return []
@@ -419,6 +466,12 @@ def matching_reconcilers(
     for raw_path in changed_paths:
         norm, has_traversal = _dir_key(raw_path)
         norm_paths.append("" if has_traversal else norm)
+    norm_ext_refs: list[str] | None = None
+    if external_ref_paths is not None:
+        norm_ext_refs = []
+        for raw_ref in external_ref_paths:
+            norm_ref, ref_traversal = _dir_key(raw_ref)
+            norm_ext_refs.append("" if ref_traversal else norm_ref)
 
     matches: list[ReconcilerMatch] = []
 
@@ -433,13 +486,16 @@ def matching_reconcilers(
             isinstance(src, dict)
             and clean_merges.repo_key(src.get("repoURL")) in keys
             and _branch_matches(src.get("targetRevision"), base)
-            and _holds(src.get("path"), norm_paths)
+            and (
+                _directory_covers(src.get("path"), norm_paths, norm_ext_refs)
+                or _argo_helm_has_parent_ref(src)
+            )
             for src in sources
         )
         if not hit:
             continue
         dest = spec.get("destination") or {}
-        server = str(dest.get("server") or "").strip()
+        server = str(dest.get("server") or "").strip().rstrip(PATH_SEP)
         dest_name = str(dest.get("name") or "").strip()
         external = (server not in ARGO_IN_CLUSTER_SERVERS) or (dest_name not in ARGO_IN_CLUSTER_NAMES)
         matches.append(
@@ -472,7 +528,7 @@ def matching_reconcilers(
             continue
         if not _flux_ref_matches(git_spec.get("ref"), base):
             continue
-        if not _holds(spec.get("path"), norm_paths):
+        if not _directory_covers(spec.get("path"), norm_paths, norm_ext_refs):
             continue
         matches.append(
             ReconcilerMatch(
@@ -497,7 +553,7 @@ def matching_reconcilers(
                 continue
             if not _configsync_ref_matches(git, base):
                 continue
-            if not _holds(git.get("dir"), norm_paths):
+            if not _directory_covers(git.get("dir"), norm_paths, norm_ext_refs):
                 continue
             matches.append(
                 ReconcilerMatch(
@@ -557,6 +613,7 @@ def verify_reconciler_scope(
     changed_paths: Sequence[str],
     cluster_read: ClusterReader | None,
     cluster_exclusions: Any = None,
+    external_ref_paths: Sequence[str] | None = (),
 ) -> ReconcilerCheckResult:
     """Verify pre-merge that every GitOps reconciler syncing ``changed_paths`` belongs to ``target``.
 
@@ -599,7 +656,13 @@ def verify_reconciler_scope(
         if read_err or lists is None:
             return ReconcilerCheckResult(allowed=False, reason=read_err or ERR_RECONCILER_READ_FAILED)
         checked += 1
-        matches = matching_reconcilers(repo_url, base, changed_paths, lists)
+        matches = matching_reconcilers(
+            repo_url,
+            base,
+            changed_paths,
+            lists,
+            external_ref_paths=external_ref_paths,
+        )
         if not matches:
             continue
         matching_clusters.append(cluster.coordinate)

@@ -4244,6 +4244,9 @@ class VcsBroker:
                             status=automation_rules.INVALID,
                             error=f"not read ({type(exc).__name__})",
                         )
+                out_context["external_ref_paths"] = self._scan_external_ref_paths(
+                    bare_git, bare, target_tip
+                )
 
             return proposal, verdict, changed_paths, stale_base
         except WorkspaceError as exc:
@@ -4406,6 +4409,40 @@ class VcsBroker:
             return automation_rules.Rules(status=automation_rules.INVALID, error="not UTF-8")
 
     @staticmethod
+    def _scan_external_ref_paths(
+        bare_git: Callable[..., Any],
+        bare: Path,
+        target_tip: str,
+    ) -> tuple[str, ...] | None:
+        """List Kustomize/Helm/symlink paths in ``target_tip`` that can pull in files outside their directory."""
+        listed = bare_git(
+            bare,
+            "--literal-pathspecs",
+            "ls-tree",
+            "-r",
+            "-z",
+            target_tip,
+            check=False,
+        )
+        if listed.returncode != 0 or getattr(listed, "truncated", False):
+            return None
+        raw = listed.stdout or ""
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        found: list[str] = []
+        for entry in raw.split("\x00"):
+            if not entry:
+                continue
+            header, sep, rel_path = entry.partition("\t")
+            if not sep or not rel_path:
+                continue
+            mode = header.split(" ", 1)[0]
+            base_name = rel_path.rsplit("/", 1)[-1]
+            if mode == GIT_MODE_SYMLINK or base_name in autonomy_target.EXTERNAL_REF_FILENAMES:
+                found.append(rel_path)
+        return tuple(found)
+
+    @staticmethod
     def _repo_urls_for_binding(bound: Binding | None, payload: dict[str, Any]) -> tuple[str, ...]:
         """Candidate repository URLs (including forge `clone_url`) for reconciler repo matching."""
         urls: list[str] = []
@@ -4440,6 +4477,7 @@ class VcsBroker:
         *,
         rules_override: automation_rules.Rules | None = None,
         bound: Binding | None = None,
+        external_ref_paths: tuple[str, ...] | None = None,
     ) -> tuple[str | None, str]:
         """Evaluate switch, autonomy dial, stale-base guard, cluster env, rules, and reconciler safety guard."""
         if switch not in automerge_eligibility.LABELLING_SWITCH_VALUES:
@@ -4488,6 +4526,7 @@ class VcsBroker:
             changed_paths=changed_paths,
             cluster_read=self._cluster_read,
             cluster_exclusions=self._cluster_exclusions,
+            external_ref_paths=external_ref_paths,
         )
         if not reconciler_check.allowed:
             LOGGER.info(
@@ -4526,7 +4565,15 @@ class VcsBroker:
                 bound, number, proposal_override=proposal, out_context=git_ctx
             )
             want, reason = self._evaluate_risk_automerge(
-                payload, base, switch, verdict, changed_paths, stale_base, rules_override=rules, bound=bound
+                payload,
+                base,
+                switch,
+                verdict,
+                changed_paths,
+                stale_base,
+                rules_override=rules,
+                bound=bound,
+                external_ref_paths=git_ctx.get("external_ref_paths"),
             )
             if want == automerge_eligibility.AUTOMERGE_LABEL:
                 head_rev = str(proposal.get("sourceRevision") or "")
@@ -4660,6 +4707,7 @@ class VcsBroker:
                     stale_base,
                     rules_override=git_ctx.get("rules"),
                     bound=bound,
+                    external_ref_paths=git_ctx.get("external_ref_paths"),
                 )
                 if want_eval is not None:
                     diff_view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}
@@ -4735,6 +4783,7 @@ class VcsBroker:
                 stale_base,
                 rules_override=git_ctx.get("rules"),
                 bound=bound,
+                external_ref_paths=git_ctx.get("external_ref_paths"),
             )
             if want_auto_eval is not None:
                 diff_view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}

@@ -1714,6 +1714,32 @@ automerge:
         self.assertTrue(lbl_ok["labelled"])
         self.assertEqual(sorted(self.forge.proposals[160]["labels"]), ["kube-agents:auto-merge", "risk:low"])
 
+        # Adding kustomization.yaml under clusters/prod-c1 causes prod-c1 RootSync to block dev-c1 auto-merge
+        self._push_branch(
+            "main",
+            {"clusters/prod-c1/kustomization.yaml": "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - ../dev-c1/web.yaml\n"},
+            base="main",
+        )
+        sha_dev_after_kust = self._push_branch(
+            "platform-agent/dev-shared-sync-2",
+            {"clusters/dev-c1/web.yaml": DEPLOY_V1.replace("replicas: 3", "replicas: 5")},
+        )
+        self.forge.proposals[161] = {
+            "number": 161,
+            "state": "open",
+            "author": "kube-agents-bot",
+            "source": "platform-agent/dev-shared-sync-2",
+            "sourceRepo": "acme/infra",
+            "sourceRevision": sha_dev_after_kust,
+            "target": "main",
+            "labels": [],
+        }
+        with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+            lbl_kust_blocked = self._risk_label(broker, 161)
+        self.assertFalse(lbl_kust_blocked["labelled"])
+        self.assertIn("another cluster", lbl_kust_blocked["reason"])
+        self.assertEqual(self.forge.proposals[161]["labels"], ["risk:low"])
+
 
 class CommitStatusForgeTests(unittest.TestCase):
     """Verify broker-internal `commit_status_set` across forge providers via the public `providers` surface."""

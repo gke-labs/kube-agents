@@ -228,9 +228,50 @@ class TestMatchingReconcilers(unittest.TestCase):
         self.assertEqual(len(cs_matches), 2)
         self.assertEqual([m.kind for m in cs_matches], ["RootSync", "RootSync"])
 
-        # Flux spec.ref.name takes precedence over spec.ref.branch
+        # Flux spec.ref.name takes precedence over spec.ref.branch, and tag/semver/commit beat branch
         flux_name_wins = _flux_lists(REPO_URL, "clusters/dev-c1", ref={"branch": "other", "name": "refs/heads/main"})
         self.assertEqual(len(at.matching_reconcilers(REPO_URL, "main", ["clusters/dev-c1/web.yaml"], flux_name_wins)), 1)
+        for pinned_ref in (
+            {"branch": "main", "tag": "v1.2.3"},
+            {"branch": "main", "semver": "1.x"},
+            {"branch": "main", "commit": "abc123"},
+        ):
+            flux_pinned = _flux_lists(REPO_URL, "clusters/dev-c1", ref=pinned_ref)
+            self.assertEqual(at.matching_reconcilers(REPO_URL, "main", ["clusters/dev-c1/web.yaml"], flux_pinned), [])
+
+        # Trailing-slash and cluster.local in-cluster Argo CD destinations are in-cluster, not external
+        in_cluster_variants = {
+            at.ARGO_APPLICATIONS: {
+                "items": [
+                    _argo_app(REPO_URL, "clusters/dev-c1", server="https://kubernetes.default.svc/"),
+                    _argo_app(REPO_URL, "clusters/dev-c1", server="https://kubernetes.default.svc.cluster.local"),
+                ]
+            }
+        }
+        variant_matches = at.matching_reconcilers(REPO_URL, "main", ["clusters/dev-c1/web.yaml"], in_cluster_variants)
+        self.assertEqual([m.external_destination for m in variant_matches], [False, False])
+
+        # Argo CD helm.valueFiles with ../ counts as covering changed_paths
+        argo_helm_parent = {
+            at.ARGO_APPLICATIONS: {
+                "items": [
+                    {
+                        "kind": "Application",
+                        "metadata": {"name": "prod-app", "namespace": "argocd"},
+                        "spec": {
+                            "destination": {"server": "https://kubernetes.default.svc"},
+                            "source": {
+                                "repoURL": REPO_URL,
+                                "path": "envs/prod",
+                                "targetRevision": "main",
+                                "helm": {"valueFiles": ["../shared/values.yaml"]},
+                            },
+                        },
+                    }
+                ]
+            }
+        }
+        self.assertEqual(len(at.matching_reconcilers(REPO_URL, "main", ["envs/shared/values.yaml"], argo_helm_parent)), 1)
 
         # Traversal in changed_paths fails closed against non-root reconcilers
         prod_only = {at.CONFIGSYNC_ROOTSYNCS: {"items": [_rootsync(REPO_URL, "clusters/prod-c1")]}}
@@ -365,6 +406,35 @@ class TestVerifyReconcilerScope(unittest.TestCase):
             )
         self.assertFalse(ext.allowed)
         self.assertEqual(ext.reason, at.ERR_RECONCILER_EXTERNAL_DEST)
+
+        # prod-c1 syncing envs/prod with a kustomization.yaml blocks shared-base edit resolved to dev
+        reader_kust, _ = self._make_reader(
+            {
+                self.dev.context: {at.CONFIGSYNC_ROOTSYNCS: [_rootsync(REPO_URL, "envs/shared")]},
+                self.prod.context: {at.CONFIGSYNC_ROOTSYNCS: [_rootsync(REPO_URL, "envs/prod")]},
+            }
+        )
+        with mock.patch.dict(os.environ, {}, clear=True):
+            kust_blocked = at.verify_reconciler_scope(
+                target,
+                repo_url=REPO_URL,
+                base="main",
+                changed_paths=["envs/shared/cm.yaml"],
+                cluster_read=reader_kust,
+                external_ref_paths=("envs/prod/kustomization.yaml",),
+            )
+            unknown_tree_blocked = at.verify_reconciler_scope(
+                target,
+                repo_url=REPO_URL,
+                base="main",
+                changed_paths=["envs/shared/cm.yaml"],
+                cluster_read=reader_kust,
+                external_ref_paths=None,
+            )
+        self.assertFalse(kust_blocked.allowed)
+        self.assertEqual(kust_blocked.reason, at.ERR_RECONCILER_OTHER_ENV)
+        self.assertFalse(unknown_tree_blocked.allowed)
+        self.assertEqual(unknown_tree_blocked.reason, at.ERR_RECONCILER_OTHER_ENV)
 
     def test_discovery_errors_and_excluded_clusters(self) -> None:
         target = at.ResolvedTarget(environment="dev", cluster=self.dev, source=at.SOURCE_CLUSTER_TREE)
