@@ -288,8 +288,9 @@ whose rewrite is usually the better sentence.
 Between the two adoptions, `carry_unchanged_findings` compares each finding with the same id in the
 previous run's stored report (`ledger_document` when the previous run held the open ledger, or
 `document` otherwise; [`fleet-audit-report-store.md`](fleet-audit-report-store.md) §4). When the
-`evidence` object and the `severity` are the same, the finding keeps the previous run's `title` and
-`impact`. It also keeps the previous `recommendation` and `remediation` together, but not when
+`evidence` object (ignoring volatile `corroboration.monthly_saving` drift, while keeping stable
+corroboration identity fields) and the `severity` are the same, the finding keeps the previous
+run's `title` and `impact`. It also keeps the previous `recommendation` and `remediation` together, but not when
 either side is `manifest` or names a path, not when the previous one is `manual` and this run's is
 not, and not when `finish` wrote part of either note, other than the route notes, which are stripped
 and written again. The previous pair is also not kept when it would not pass validation (an unknown

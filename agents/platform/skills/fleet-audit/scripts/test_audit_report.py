@@ -42084,6 +42084,44 @@ class RecommenderCorroborationReportTest(unittest.TestCase):
         self.assertNotIn(audit_report.CORROBORATION_KEY, doc["findings"][0]["evidence"])
         self.assertNotIn(audit_report.UNCOVERED_RECOMMENDATIONS_KEY, doc)
 
+    def test_render_issue_body_enforces_corroboration_and_uncovered_caps(self):
+        long_subtype = "S" * (audit_report.MAX_CORROBORATION_TEXT_CHARS + 50)
+        corroboration = [
+            {
+                "recommendation": f"{self.REC_NAME}-{i}",
+                "subtype": long_subtype if i == 0 else "WORKLOAD_OVERPROVISIONED",
+                "monthly_saving": f"{i + 1}.00 USD/month",
+            }
+            for i in range(audit_report.MAX_CORROBORATION_ENTRIES + 2)
+        ]
+        uncovered = [
+            {
+                "name": f"{self.UNCOVERED_NAME}-{i}",
+                "subtype": "IDLE_CLUSTER",
+                "target": f"Cluster/idle-{i}",
+                "monthly_saving": f"{i + 10}.00 USD/month",
+            }
+            for i in range(audit_report.MAX_UNCOVERED_RECOMMENDATIONS_ROWS + 3)
+        ]
+        doc = self._cost_doc(corroboration=corroboration, uncovered=uncovered)
+        audit_report.validate_findings(doc, self.COST_AUDIT)
+        rendered = audit_report.render_issue_body(
+            doc,
+            generated_at=datetime(2026, 11, 27, tzinfo=timezone.utc),
+            audit_id=self.COST_AUDIT,
+        )
+        body = rendered.body
+        # Corroboration entries capped at MAX_CORROBORATION_ENTRIES with overflow footer.
+        self.assertIn(f"{self.REC_NAME}-{audit_report.MAX_CORROBORATION_ENTRIES - 1}", body)
+        self.assertNotIn(f"{self.REC_NAME}-{audit_report.MAX_CORROBORATION_ENTRIES}", body)
+        self.assertIn("_…and 2 more corroborating Recommender item(s)_", body)
+        # Corroboration text fields truncated to MAX_CORROBORATION_TEXT_CHARS.
+        self.assertNotIn(long_subtype, body)
+        # Uncovered recommendations table capped at MAX_UNCOVERED_RECOMMENDATIONS_ROWS.
+        self.assertIn(f"{self.UNCOVERED_NAME}-{audit_report.MAX_UNCOVERED_RECOMMENDATIONS_ROWS - 1}", body)
+        self.assertNotIn(f"{self.UNCOVERED_NAME}-{audit_report.MAX_UNCOVERED_RECOMMENDATIONS_ROWS}", body)
+        self.assertIn("| _…and 3 more_ |  |  |  |", body)
+
 
 if __name__ == "__main__":
     unittest.main()
