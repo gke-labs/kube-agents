@@ -47,8 +47,9 @@ root as its ``replyTo`` carries it as a ``pushedReport`` part. On a lane no
 transport serves the harness reports the case as infrastructure
 (``harness._relay_transport``).
 
-The run writes two trajectory entries (``cases.HARNESS_WRITTEN_ENTRIES``
-names both):
+The run writes two trajectory entries, or, on an install whose front door is
+the platform, a third in their place (``cases.HARNESS_WRITTEN_ENTRIES`` names
+all three):
 
 - :data:`POSTED_ENTRY`, ``completed``, once the report post landed in the
   conversation. A run where it never lands within
@@ -61,6 +62,10 @@ names both):
   that lacks its fact is graded: the report path ran and the answer did not
   use it. A case's ``report_contains`` checks the facts over the merged
   answer too.
+- :data:`NO_SESSION_DOOR_ENTRY`, ``completed``, in place of both when the
+  door's read reports the platform as the front door (:class:`RelayNotServed`):
+  no session pod runs the turns, so the case cannot run there, and the scorer
+  sets its objectives aside rather than recording infrastructure (#7653).
 
 An opening the transport marks ended (:attr:`RelayTurn.ended`: a terminal
 other than ``completed``, or no card filed) is graded as the opening, with
@@ -151,17 +156,17 @@ class RelayInfrastructure(RuntimeError):
 
 
 class RelayNotServed(RuntimeError):
-    """The transport's door runs no session pod at all, so the case cannot run
-    on it: the replies have no session pod to land on, and nothing can show
-    the second answered from the first's history.
+    """The transport's door runs no session pod, so the case cannot run on it:
+    the replies have no session pod to land on, and nothing can show the
+    second answered from the first's history.
 
-    Raised by an implementation only on that one fact, read rather than
-    inferred: the session pods were read after the opening turn and none
-    exists, live or not. A read that failed, pods that carry another
-    conversation's key, or a pod gone after a reply are
-    :class:`RelayUnavailable`, which stays infrastructure. Not a subclass of
-    it, so :func:`run` never records this as infrastructure. ``result`` is
-    the opening turn's, so its trajectory still shows the turn ran.
+    Raised by an implementation only on a reported fact, never an inference:
+    the inject door's read says the install's front door is the platform
+    (``route``). A session-route turn that ran on no pod, a door that doesn't
+    report its route, or a pod lost after a reply are :class:`RelayUnavailable`,
+    which stays infrastructure. Not a subclass of it, so :func:`run` never
+    records this as infrastructure. ``result`` is the opening turn's, so its
+    trajectory still shows the turn ran.
     """
 
     def __init__(self, reason: str, result: Any) -> None:
