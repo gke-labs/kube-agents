@@ -1324,6 +1324,14 @@ spec:
       {{- if hasKey $integ.teams "adaptiveCards" }}
       adaptiveCards: {{ $integ.teams.adaptiveCards }}
       {{- end }}
+      {{- with $integ.teams.backend }}
+      {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.teams.backend" "path" (list "integration" "teams") "field" "backend") }}
+      backend: {{ . | quote }}
+      {{- end }}
+      {{- if eq (toString $integ.teams.answerFeedback) "false" }}
+      {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.teams.answerFeedback" "path" (list "integration" "teams") "field" "answerFeedback") }}
+      answerFeedback: false
+      {{- end }}
       {{- if dig "inbound" "enabled" false $integ.teams }}
       {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.teams.inbound.enabled" "path" (list "integration" "teams") "field" "inbound") }}
       inbound:
