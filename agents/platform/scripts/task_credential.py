@@ -102,8 +102,11 @@ ED25519_SIGNATURE_LENGTH = 64
 # is refused at every level (taskcred refuses an unknown nats or target key in
 # decodePayload, and a case variant of an allowed one in checkStrictClaims).
 TOP_LEVEL_CLAIMS = frozenset({"jti", "iat", "iss", "name", "sub", "aud", "exp", "nbf", "nats"})
-NATS_CLAIMS = frozenset({"type", "version", "task", "profile", "tier", "pod", "pod_uid", "target", "trigger", "permits"})
-# Every nats key but target, trigger and permits is required. Permits is
+NATS_CLAIMS = frozenset({
+    "type", "version", "task", "profile", "tier", "pod", "pod_uid", "target", "trigger", "permits",
+    "requester", "interactive", "scheduled_run",
+})
+# Every nats key but target, trigger, permits and the run claims is required. Permits is
 # taskcred's Permits, which Mint omits when there is none (#3993). Target may be
 # absent only on a report credential (below), in Go as here. Trigger is optional
 # in both, except beside PERMIT_VCS_UNATTENDED_WRITE.
@@ -123,6 +126,15 @@ TRIGGER_ORIGINS = frozenset({TRIGGER_ORIGIN_BUILTIN})
 # The one source whose triggers may bind a report stream, and only their own:
 # lib.ValidateTrigger's schedule/<stream> rule.
 TRIGGER_SCHEDULE_SOURCE = "schedule"
+# The run claims (#4685, Track 7), taskcred's Requester, Interactive and
+# ScheduledRun: optional, and nothing mints them yet. requester is the verified
+# human who started the task chain, as a gateway backend token and the sender's
+# install-salted pseudonym (lib.ValidateRequester); interactive is true when a
+# human turn is at the chain's root, and present only when true; scheduled_run
+# is the user schedule a run belongs to (lib.ValidateScheduledRun).
+REQUESTER_CLAIMS = frozenset({"backend", "subject"})
+SCHEDULED_RUN_CLAIMS = frozenset({"origin", "schedule"})
+SCHEDULED_RUN_ORIGIN_USER = "user"
 HEADER_KEYS = frozenset({"typ", "alg"})
 
 # taskcred.PermitVCSProposalCreate: what a profile worker's credential carries
@@ -150,6 +162,8 @@ _BASE64URL = re.compile(r"\A[A-Za-z0-9_-]*\Z")
 _BASE32 = re.compile(r"\A[A-Z2-7]*\Z")
 _LABEL = re.compile(r"\A[a-z0-9]([a-z0-9-]*[a-z0-9])?\Z")
 _POD_UID = re.compile(r"\A[a-z0-9-]+\Z")
+# The gateway's Pseudonymizer: "hmac:" and 32 lowercase hex digits.
+_PSEUDONYM = re.compile(r"\Ahmac:[0-9a-f]{32}\Z")
 # Go's time.ParseDuration grammar: an optional sign, then one or more decimal
 # numbers each with a unit. "µs" is spelled both ways Go accepts.
 _GO_DURATION_PART = re.compile(r"([0-9]*(?:\.[0-9]*)?)(ns|us|µs|μs|ms|s|m|h)")
@@ -194,6 +208,25 @@ class TaskTrigger:
 
 
 @dataclass(frozen=True)
+class TaskRequester:
+    """The verified human who started the task chain (taskcred.Requester)."""
+
+    backend: str
+    subject: str
+
+
+@dataclass(frozen=True)
+class TaskScheduledRun:
+    """The user schedule a run belongs to (taskcred.ScheduledRun).
+
+    ``origin`` is ``user`` and ``schedule`` is ``<namespace>/<name>``.
+    """
+
+    origin: str
+    schedule: str
+
+
+@dataclass(frozen=True)
 class TaskClaims:
     """A verified credential's content (taskcred.Claims)."""
 
@@ -213,6 +246,12 @@ class TaskClaims:
     # The permits the credential carries (taskcred.Claims.Permits), empty
     # when it carries none.
     permits: frozenset[str] = frozenset()
+    # The run claims (#4685, Track 7), each None or False when absent.
+    # requester and interactive are independent: a user schedule's run
+    # carries its creator as requester with scheduled_run and no interactive.
+    requester: TaskRequester | None = None
+    interactive: bool = False
+    scheduled_run: TaskScheduledRun | None = None
 
     @property
     def report_only(self) -> bool:
@@ -545,6 +584,13 @@ def verify(
             raise TaskCredentialError(
                 f"task credential permit {PERMIT_VCS_UNATTENDED_WRITE!r} needs a builtin schedule trigger that binds its stream"
             )
+    # taskcred's rule for the run claims, as for permits: only this
+    # audience carries them.
+    if any(key in nats for key in ("requester", "interactive", "scheduled_run")) and audience != AUDIENCE:
+        raise TaskCredentialError(
+            f"task credential requester, interactive and scheduled_run may appear only on a {AUDIENCE!r} credential"
+        )
+    requester, interactive, scheduled_run = _run_claims(nats, trigger)
     if type(audience) is not str or audience != AUDIENCE:
         raise TaskCredentialError(f"task credential is not for {AUDIENCE!r}")
 
@@ -594,7 +640,71 @@ def verify(
         ),
         permits=permits,
         trigger=trigger,
+        requester=requester,
+        interactive=interactive,
+        scheduled_run=scheduled_run,
     )
+
+
+def _run_claims(
+    nats: Mapping[str, Any], trigger: TaskTrigger | None
+) -> tuple[TaskRequester | None, bool, TaskScheduledRun | None]:
+    """The run claims, shape-checked and combined as taskcred's validateRunClaims.
+
+    Stricter than Go where this verifier always is: a null requester or
+    scheduled_run is refused, not read as absent. interactive, when present,
+    must be ``true`` (taskcred's Mint omits it when false). Requester never
+    implies interactive, and interactive is never inferred.
+    """
+    requester = _requester(nats["requester"]) if "requester" in nats else None
+    scheduled_run = _scheduled_run(nats["scheduled_run"]) if "scheduled_run" in nats else None
+    interactive = False
+    if "interactive" in nats:
+        if nats["interactive"] is not True:
+            raise TaskCredentialError("task credential interactive is present and not true")
+        interactive = True
+    if interactive and requester is None:
+        raise TaskCredentialError("task credential is interactive and names no requester")
+    if interactive and trigger is not None:
+        raise TaskCredentialError("task credential is interactive and names a trigger")
+    if interactive and scheduled_run is not None:
+        raise TaskCredentialError("task credential is interactive and names a scheduled run")
+    if scheduled_run is not None and trigger is not None:
+        raise TaskCredentialError("task credential names both a scheduled run and a trigger")
+    if (interactive or scheduled_run is not None) and nats.get("tier") == REPORT_TIER:
+        raise TaskCredentialError(f"task credential is interactive or names a scheduled run at tier {REPORT_TIER!r}")
+    return requester, interactive, scheduled_run
+
+
+def _requester(claim: Any) -> TaskRequester:
+    """The nats.requester claim, lib.ValidateRequester's shape."""
+    if not isinstance(claim, dict):
+        raise TaskCredentialError("task credential requester is not an object")
+    _exact_keys(claim, REQUESTER_CLAIMS, REQUESTER_CLAIMS, "nats.requester")
+    backend = _string(claim, "backend", "nats.requester")
+    if not _is_label(backend):
+        raise TaskCredentialError("task credential requester backend is not a dot-free DNS-1123 label")
+    subject = _string(claim, "subject", "nats.requester")
+    if not _PSEUDONYM.match(subject):
+        raise TaskCredentialError("task credential requester subject is not hmac: plus 32 lowercase hex digits")
+    return TaskRequester(backend=backend, subject=subject)
+
+
+def _scheduled_run(claim: Any) -> TaskScheduledRun:
+    """The nats.scheduled_run claim, lib.ValidateScheduledRun's shape."""
+    if not isinstance(claim, dict):
+        raise TaskCredentialError("task credential scheduled_run is not an object")
+    _exact_keys(claim, SCHEDULED_RUN_CLAIMS, SCHEDULED_RUN_CLAIMS, "nats.scheduled_run")
+    origin = _string(claim, "origin", "nats.scheduled_run")
+    if origin != SCHEDULED_RUN_ORIGIN_USER:
+        raise TaskCredentialError("task credential scheduled_run origin is not user")
+    schedule = _string(claim, "schedule", "nats.scheduled_run")
+    namespace, slash, name = schedule.partition("/")
+    if not slash or not _is_label(namespace) or not _is_label(name):
+        raise TaskCredentialError(
+            "task credential scheduled_run schedule is not <namespace>/<name> of dot-free DNS-1123 labels"
+        )
+    return TaskScheduledRun(origin=origin, schedule=schedule)
 
 
 def _trigger(claim: Any) -> TaskTrigger:
