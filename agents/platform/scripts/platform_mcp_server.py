@@ -626,8 +626,11 @@ def _thread_kubeconfig_path(project_id: str, cluster_name: str, location: str) -
     if sandbox_exec.sandbox_enabled():
         directory = SANDBOX_KUBECONFIG_DIR
     else:
-        home = os.environ.get("HERMES_HOME", "/opt/data")
-        directory = os.path.join(home, ".kubeconfigs")
+        # The one resolver ($KUBE_AGENTS_KUBECONFIG_DIR when set, else
+        # `$HERMES_HOME/.kubeconfigs`), beside this file.
+        import credential_proxy_client  # noqa: PLC0415
+
+        directory = str(credential_proxy_client.kubeconfig_dir())
         os.makedirs(directory, exist_ok=True)
     slug = "_".join(
         _kubeconfig_slug(part) for part in (project_id, cluster_name, location)
@@ -1357,10 +1360,12 @@ def update_finding(
     the nudge's message) takes it too, and their ids come back in
     `item_rows_decided`. So one call per item the user decided is enough.
     Covering the rest of the item is the decision's design, not a side effect
-    to confirm: the nudge prints one id per item and tells the user that a
-    decision on it covers the objects counted beside it. So apply the
-    decision the user gave, and say in the reply which other findings it
-    covered. A 'queued' finding of the item, which no message has named yet,
+    to confirm: the nudge names one line per item and counts beside it the
+    other objects a decision on it covers. Its message prints no id (the
+    id is kept with the nudge's thread, and `get_findings` lists a
+    cluster's findings with their ids). So apply the decision the user gave, and say in
+    the reply which other findings it covered. A 'queued' finding of the
+    item, which no message has named yet,
     keeps its state, and its id comes back in `item_rows_left_open`: say in
     the reply that it is still open. A finding that no longer reproduces is
     not set here: that is a verification outcome.

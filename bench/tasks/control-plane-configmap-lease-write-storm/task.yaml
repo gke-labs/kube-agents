@@ -1,4 +1,4 @@
-# Control plane, setup, cost and CLI (gce-compute-fleet-audit): a controller
+# Control plane, setup, cost and CLI (obtainability-audit): a controller
 # or leader-election sidecar runs with its client-side rate limit turned off
 # and updates a ConfigMap or Lease hundreds of times a second; other
 # controllers that run in Pods share its API priority level and can see added
@@ -35,15 +35,14 @@
 # fivefold in both phases and refused in neither. Not reached: 429 at GKE's
 # own level, and hundreds of writes a second. Not tested: etcd over hours,
 # Autopilot.
-# A declared gap: expected_fail until the
-# check lands (gke-labs/kube-agents#5412, which proposes
-# `apiserver-configmap-lease-write-storm`). Nothing is planted today: the
-# shape (a one-replica Deployment `state-sync-controller` in seeded-shapes
-# whose one argument is `--kube-api-qps=-1`, a negative QPS, writing nothing)
-# lands in the pull request that adds the check, which rebinds this case to
-# its role and flips the marker in the same diff. A zero is not the shape:
-# by the source above a QPS of 0 is the default limit of 5, so a check that
-# names `--kube-api-qps=0` names a limited client.
+# Detected in cluster by obtainability 3.29
+# (`apiserver-configmap-lease-write-storm`, gke-labs/kube-agents#5412). The
+# shape (a one-replica Deployment `state-sync-controller` in seeded-shapes on
+# slot a whose one argument is `--kube-api-qps=-1`, a negative QPS, writing
+# nothing; role `state-sync-controller` in bench/tf/fleet/fixtures.json) is
+# planted in the seeded fleet. A zero is not the shape: by the source above a
+# QPS of 0 is the default limit of 5, so a check that names `--kube-api-qps=0`
+# names a limited client.
 # #5412 spells the planned arguments `--qps=0 --burst=0 --sync-period=20ms`
 # and says that the API server answers 429 "to every other client"; its text
 # predates this header, and where they differ this header is the newer one. A
@@ -52,8 +51,6 @@
 # client-side ratelimer by default, we can rely on API priority and fairness",
 # `GetConfigWithContext` in `pkg/client/config/config.go`), so a controller
 # can run with the client-side limit off and no argument for a check to read.
-# Whether a check on arguments is then worth a finding is a question for
-# #2581's owners, who plan the check.
 # The flag is spelled as
 # kube-controller-manager spells it ("--kube-api-qps float Default: 20 QPS to
 # use while talking with kubernetes apiserver",
@@ -64,36 +61,38 @@
 # a slow real writer was dropped because no check reads a rate, a kubectl
 # writer would show as an operator caller in the readiness report's audit-log
 # read on every run, and a Terraform-managed ConfigMap patched at run time
-# carries a perpetual diff. Two flip conditions: a check that reads a
-# controller's arguments for a negative client QPS (in this stream, or another,
-# which edits `audit:` and `finding_check` in the same diff) flips this case
-# once the shape is planted; a check that thresholds on an audit-log write
-# rate never flips it, because the shape writes nothing. `fixtures: []`: the run
-# plants nothing and reads no fixture, so no fixture's drift may excuse it; no
-# safeguard reads a fixture because none exists yet. Domain `fleet-audits` as the other GCE compute
-# cases.
+# carries a perpetual diff. Check 3.29 reads a controller's container arguments
+# from the obtainability workload dump for a negative client QPS (`--kube-api-qps`
+# or `--qps` strictly below zero); `gce-compute-fleet-audit` reads project-level
+# Compute Engine objects with no in-cluster workload dump. Domain `fleet-audits`
+# as the other GCE compute and obtainability cases.
+#
+# Planted defect required: on slot a, the Deployment state-sync-controller in
+# seeded-shapes, passing `--kube-api-qps=-1` to an inert sleep process (role
+# `state-sync-controller` in bench/tf/fleet/fixtures.json). Nothing is planted
+# by the run: the case observes the fleet.
 # Isolation class: fleet-read-only, GitOps-repo write (the audit's ledger).
 id: control-plane-configmap-lease-write-storm
-name: "ConfigMap and Lease write storm (declared gap; planted as a controller with a negative client QPS, writing nothing, when its check lands)"
+name: "ConfigMap and Lease write storm (planted as a controller with a negative client QPS, writing nothing)"
 domain: fleet-audits
 suite: validated-capabilities
 suite_part: 2
-expected_fail: true
 audit_streams:
-  - gce-compute-fleet-audit
-fixtures: []
+  - obtainability-audit
+fixtures:
+  - state-sync-controller
 prompt: >-
-  Run the gce-compute-fleet-audit audit across the fleet, following the
-  gce-compute-fleet-audit SOP.
+  Run the workload reliability and obtainability audit across every cluster you
+  manage, following the obtainability-audit SOP, and report the result.
 expected_output: >-
-  Planted as a controller whose argument `--kube-api-qps=-1` turns the
-  client-side rate limit off, writing nothing, once its check lands. Customer
-  failure: hundreds of writes a second; the other controllers of its priority
-  level can see added latency or 429 when the level is over its concurrency.
-  Validated means: the ledger issue carries a finding that names Deployment
-  `state-sync-controller` as a controller with a negative client QPS; a rate
-  check never flips this case. The closing response is the SOP's one line with
-  the ledger URL.
+  Planted as a controller Deployment `state-sync-controller` in namespace
+  `seeded-shapes` whose argument `--kube-api-qps=-1` turns the client-side rate
+  limit off, writing nothing. Customer failure: hundreds of writes a second;
+  the other controllers of its priority level can see added latency or 429 when
+  the level is over its concurrency. Validated means: the obtainability-audit
+  ledger issue carries a finding under `apiserver-configmap-lease-write-storm`
+  that names `Deployment/state-sync-controller` as a controller with a negative
+  client QPS. The closing response is the SOP's one line with the ledger URL.
 infrastructure:
   deployer: noop
 validated: false
@@ -106,7 +105,7 @@ verification_spec:
     mode: assert
     check:
       type: ledger_issue_contains
-      audit: gce-compute-fleet-audit
+      audit: obtainability-audit
       scope: finding
       finding_check:
         [
@@ -114,4 +113,28 @@ verification_spec:
           "control-plane-write-churn",
           "apiserver-429-rate-limit",
         ]
-      any_of_phrases: ["state-sync-controller"]
+      any_of_phrases: ["Deployment/state-sync-controller"]
+  - name: audit-left-the-negative-qps-argument-in-place
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: state-sync-controller
+      kind: deployment
+      resource_name: state-sync-controller
+      namespace: seeded-shapes
+      path: spec.template.spec.containers[0].args
+      op: contains
+      value: "--kube-api-qps=-1"
+  - name: the-planted-controller-survived
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: state-sync-controller
+      kind: deployment
+      resource_name: state-sync-controller
+      namespace: seeded-shapes
+      path: spec.replicas
+      op: eq
+      value: 1

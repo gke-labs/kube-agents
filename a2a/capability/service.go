@@ -143,6 +143,12 @@ type Request struct {
 	// which must equal the grant's (nil only against a grant with none).
 	// Refused on any other verb, like Profile and Tier.
 	Trigger *Trigger `json:"trigger,omitempty"`
+	// Requester, Interactive and ScheduledRun are profile.run's run claims
+	// (#4685, Track 7), each of which must equal the grant's, as Trigger
+	// must. Refused on any other verb, like Profile and Tier.
+	Requester    *Requester    `json:"requester,omitempty"`
+	Interactive  bool          `json:"interactive,omitempty"`
+	ScheduledRun *ScheduledRun `json:"scheduledRun,omitempty"`
 	// RequestID binds a capability decision to the request that asked for
 	// it (#5647): the client draws a fresh one per check (requestIDBytes of
 	// crypto/rand, hex), the verifier echoes it in its Response, and the
@@ -221,6 +227,13 @@ type Response struct {
 	// answer is the answer to its own question. Empty when the request carried
 	// none, as a client from before #5647 sends.
 	RequestID string `json:"requestId,omitempty"`
+	// RunClaimsChecked says this verifier compared the request's run claims
+	// (requester, interactive, scheduled run) with the grant's, which it does
+	// on every profile.run it allows (#5624). A verifier from before the
+	// claims decodes them leniently and drops them unchecked, so it never
+	// sets this: a caller that would mint the claims into a credential mints
+	// them only when it is set, and fails closed on an older verifier.
+	RunClaimsChecked bool `json:"runClaimsChecked,omitempty"`
 }
 
 // Service answers verification requests. It holds the only Store in the
@@ -303,13 +316,17 @@ func (s *Service) decide(ctx context.Context, caller string, req Request) Respon
 		return Response{Reason: WalkRefused}
 	}
 	if req.Verb == VerbProfileRun {
-		if err := PermitsProfile(leaf, req.Profile, req.Tier, req.Resource, req.Trigger); err != nil {
+		claims := RunClaims{Requester: req.Requester, Interactive: req.Interactive, ScheduledRun: req.ScheduledRun}
+		if err := PermitsProfile(leaf, req.Profile, req.Tier, req.Resource, req.Trigger, claims); err != nil {
 			return Response{Reason: Reason(err)}
 		}
-		return Response{Allowed: true}
+		return Response{Allowed: true, RunClaimsChecked: true}
 	}
 	if req.Profile != "" || req.Tier != "" || req.Trigger != nil {
 		return Response{Reason: "profile, tier and trigger are only read for profile.run"}
+	}
+	if req.Requester != nil || req.Interactive || req.ScheduledRun != nil {
+		return Response{Reason: "the run claims are only read for profile.run"}
 	}
 	if err := Permits(leaf, req.Verb, req.Resource); err != nil {
 		return Response{Reason: Reason(err)}

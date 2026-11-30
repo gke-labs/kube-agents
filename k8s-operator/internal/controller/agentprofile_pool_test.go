@@ -58,6 +58,8 @@ func TestTheWorkerPodIsTheContractsShape(t *testing.T) {
 		"A2A_POD_NAME": "fieldRef:metadata.name", "A2A_MODEL": "model-x", "A2A_MAX_TURNS": "7",
 		"A2A_PROFILE_CONFIG_ROOT":          profileWorkerConfigPath,
 		"A2A_WORKDIR":                      profileWorkerScratchPath,
+		"FLEET_AUDIT_SCRATCH_DIR":          profileWorkerScratchPath,
+		"KUBE_AGENTS_KUBECONFIG_DIR":       profileWorkerScratchPath + "/.kubeconfigs",
 		"CREDENTIAL_PROXY_TASK_TOKEN_FILE": profileWorkerTaskTokenPath + "/token",
 		"NATS_URL":                         a2aNATSClientURL(agent),
 	} {
@@ -69,8 +71,8 @@ func TestTheWorkerPodIsTheContractsShape(t *testing.T) {
 		t.Error("a pool pod is one-shot")
 	}
 	// The root filesystem is read-only, so every place the worker and its
-	// harness write is an emptyDir: the working directory, $HOME, /tmp, the
-	// harness config root and the task token.
+	// harness write is an emptyDir: the working directory (the fleet-audit
+	// scripts' too), $HOME, /tmp, the harness config root and the task token.
 	if sc := c.SecurityContext; sc == nil || sc.ReadOnlyRootFilesystem == nil || !*sc.ReadOnlyRootFilesystem {
 		t.Errorf("the worker container's root filesystem is writable: %+v", c.SecurityContext)
 	}
@@ -80,7 +82,7 @@ func TestTheWorkerPodIsTheContractsShape(t *testing.T) {
 			emptyDirs[v.Name] = true
 		}
 	}
-	for _, path := range []string{env["A2A_WORKDIR"], env["HOME"], "/tmp", env["A2A_PROFILE_CONFIG_ROOT"], strings.TrimSuffix(env["CREDENTIAL_PROXY_TASK_TOKEN_FILE"], "/token")} {
+	for _, path := range []string{env["A2A_WORKDIR"], env["FLEET_AUDIT_SCRATCH_DIR"], env["HOME"], "/tmp", env["A2A_PROFILE_CONFIG_ROOT"], strings.TrimSuffix(env["CREDENTIAL_PROXY_TASK_TOKEN_FILE"], "/token")} {
 		var writable bool
 		for _, m := range c.VolumeMounts {
 			if m.MountPath == path && !m.ReadOnly && emptyDirs[m.Name] {
@@ -90,6 +92,19 @@ func TestTheWorkerPodIsTheContractsShape(t *testing.T) {
 		if path == "" || !writable {
 			t.Errorf("%q is not a writable emptyDir mount under the read-only root", path)
 		}
+	}
+	// The kubeconfig directory is under a writable emptyDir mount the worker
+	// empties after every task (A2A_PROFILE_RESET_PATHS), so the collectors can
+	// create it and no kubeconfig outlives its task.
+	kubeconfigDir := env["KUBE_AGENTS_KUBECONFIG_DIR"]
+	var underScratch bool
+	for _, m := range c.VolumeMounts {
+		if !m.ReadOnly && emptyDirs[m.Name] && strings.HasPrefix(kubeconfigDir, m.MountPath+"/") && slices.Contains(strings.Split(env["A2A_PROFILE_RESET_PATHS"], ":"), m.MountPath) {
+			underScratch = true
+		}
+	}
+	if !underScratch {
+		t.Errorf("KUBE_AGENTS_KUBECONFIG_DIR %q is not under a writable emptyDir mount the worker resets (%q)", kubeconfigDir, env["A2A_PROFILE_RESET_PATHS"])
 	}
 	if !strings.HasSuffix(env["ANTHROPIC_BASE_URL"], ".svc.cluster.local") {
 		t.Errorf("the model endpoint %q isn't fully qualified; the profile namespace can't resolve the short name", env["ANTHROPIC_BASE_URL"])
@@ -524,16 +539,20 @@ func TestGateOffRemovesThePoolsWhateverElseFails(t *testing.T) {
 // documented limit it stays inside Autopilot's 10Gi per pod, so a profile at
 // the limit still schedules.
 func TestTheWorkerFitsAutopilotUpToTheToolLimit(t *testing.T) {
-	agent := a2aTestAgent()
-	profile := testAgentProfile(agent.Namespace, "auditor", func(p *agentv1alpha1.AgentProfile) {
-		for i := 0; i < profileWorkerAutopilotToolLimit; i++ {
-			p.Spec.Tools = append(p.Spec.Tools, agentv1alpha1.AgentProfileTool{Name: fmt.Sprintf("tool%d", i), Image: fmt.Sprintf("registry.example/tool%d:1", i)})
+	// A core-agent profile's pod adds the persona render's emptyDir.
+	for _, harness := range []string{"", coreAgentHarnessType} {
+		agent := a2aTestAgent()
+		profile := testAgentProfile(agent.Namespace, "auditor", func(p *agentv1alpha1.AgentProfile) {
+			for i := 0; i < profileWorkerAutopilotToolLimit; i++ {
+				p.Spec.Tools = append(p.Spec.Tools, agentv1alpha1.AgentProfileTool{Name: fmt.Sprintf("tool%d", i), Image: fmt.Sprintf("registry.example/tool%d:1", i)})
+			}
+			p.Spec.Harness.Type = harness
+		})
+		spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false)
+		req := spec.Containers[0].Resources.Requests[corev1.ResourceEphemeralStorage]
+		if ceiling := resource.MustParse("10Gi"); req.Cmp(ceiling) > 0 {
+			t.Errorf("harness %q: with %d tools the worker requests %s of ephemeral storage, past Autopilot's 10Gi per pod", harness, profileWorkerAutopilotToolLimit, req.String())
 		}
-	})
-	spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false)
-	req := spec.Containers[0].Resources.Requests[corev1.ResourceEphemeralStorage]
-	if ceiling := resource.MustParse("10Gi"); req.Cmp(ceiling) > 0 {
-		t.Errorf("with %d tools the worker requests %s of ephemeral storage, past Autopilot's 10Gi per pod", profileWorkerAutopilotToolLimit, req.String())
 	}
 }
 

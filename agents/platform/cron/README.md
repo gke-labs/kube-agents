@@ -559,7 +559,9 @@ or its `severity` escalates, or when its 7-day refresh window
 message opens with a bold headline ("**2 pod placement problems on 2 clusters
 (1 new, 1 still open)**"), names up to three of them, most severe first, by
 workload, zone, compute class or node pool (named as one) and cluster, with
-leeway's cause in plain words (`CAUSE_PHRASES` in the script) and a share
+leeway's cause in plain words (`CAUSE_PHRASES` in the script; where leeway
+marks the fix `platform_managed`, as on kube-dns, the item says the addon
+manager can undo edits to it) and a share
 where there is one (a workload's pods or a node pool's nodes in one zone, a
 compute class's time on its last machine choice), adds "and N more" past that, and ends by pointing at the agent for
 fixes and with the date its findings are next posted if still open.
@@ -1081,6 +1083,17 @@ on each suspended job this roster ships, in the same write as the merge. It is
 the one exception to "the image wins every key it ships": a volume can hold
 `enabled: false` for a job this file enables. It can only hold a job off, and
 it never touches a job this file does not ship.
+
+An on-demand run turns a suspended job on: `cron.jobs.trigger_job` writes
+`enabled: true`. `agents/chat/scripts/cron_suspend_policy.py` runs in
+`profile-cron-tick` on every tick and writes `enabled: false` again, with the
+same `suspend_cron_jobs` rule, once the job carries no `manual_run_at` and no
+live `fire_claim`. Hermes removes both when the run completes, so the requested
+run happens once. A requested run that never completes leaves `manual_run_at`
+in place, and the job stays on until a later run completes. The record does
+not say why a job is on, so `hermes cron resume` on a suspended job is undone
+at the next tick as well. Under `platformFrontDoor`, where `profile-cron-tick`
+never fires, none of this runs.
 
 ## Retiring a watchdog
 

@@ -150,10 +150,10 @@ func run() int {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	slog.SetDefault(log)
 
-	// The two subcommands are not task runs: each is a stdio MCP server the
-	// harness launches as a subprocess of itself, with none of the task env
-	// below, so they are dispatched before configFromEnv rather than folded
-	// into it.
+	// The subcommands are not task runs, so they are dispatched before
+	// configFromEnv rather than folded into it: mcp-relay and mcp are stdio
+	// MCP servers the harness launches as subprocesses of itself, with none of
+	// the task env below, and render-persona runs in an init container.
 	//
 	// `worker-adapter mcp-relay <url>` is what a profile persona's broker
 	// servers are rendered as (worker-adapter/mcprelay.go): it carries
@@ -197,6 +197,13 @@ func run() int {
 			return 1
 		}
 		return 0
+	}
+
+	// `worker-adapter render-persona` renders the profile's persona into a
+	// directory and seals it, from an init container that runs as a user the
+	// harness doesn't, before the worker starts (worker-adapter/render_persona.go).
+	if len(os.Args) > 1 && os.Args[1] == workeradapter.RenderPersonaCommand {
+		return renderPersonaMain(os.Args[2:], os.Getenv)
 	}
 
 	cfg, ok := configFromEnv(log)
@@ -353,6 +360,9 @@ func profileModeConfig(cfg workeradapter.Config) workeradapter.Config {
 	// lines are not its own.
 	cfg.Driver = workeradapter.WithInstructions(cfg.Driver, nil)
 	cfg.DelegateSocket = ""
+	// A profile's delegate tool is #6789's worker change (PR B); until it
+	// lands a profile worker gets no session delegate server.
+	cfg.DelegateMCP, cfg.DelegateInstructions = nil, nil
 	return cfg
 }
 
@@ -417,14 +427,24 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 
 	harness, driver, builder, err := selectHarness(os.Getenv)
 	if err != nil {
-		log.Error("the worker's harness is not one it can run",
+		// A refused tool grant is not a harness problem: the harness and
+		// its selection are fine, the grant is what stops the worker. It
+		// gets its own message so a reader, or an alert on the message,
+		// sees the real cause rather than finding it only in err (#7376).
+		msg := "the worker's harness is not one it can run"
+		var grantErr *toolGrantError
+		if errors.As(err, &grantErr) {
+			msg = "the worker's tool grant is refused"
+		}
+		log.Error(msg,
 			lib.EnvHarness, os.Getenv(lib.EnvHarness), lib.EnvProfileHarness, os.Getenv(lib.EnvProfileHarness), "err", err)
 		return workeradapter.Config{}, false
 	}
 	// core-agent reads a session pod's system-prompt lines from each turn's
-	// envelope, not its argv. No delegate line: core-agent has no delegate
-	// tool yet (its MCP servers aren't wired), and a model told of a tool it
-	// doesn't have calls it. A profile worker drops these (profileModeConfig).
+	// envelope, not its argv. The delegate line isn't here: the adapter adds
+	// it per turn (Config.DelegateInstructions) only on a turn that gets the
+	// delegate server, since a model told of a tool it doesn't have calls it.
+	// A profile worker drops these (profileModeConfig).
 	driver = workeradapter.WithInstructions(driver, sessionPrompts(os.Getenv))
 	// Chosen before anything below builds an argv or env from it.
 	activeHarness = builder
@@ -468,6 +488,11 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 		Namespace:       namespace,
 		Scope:           scope,
 		DelegateSocket:  delegateSocket,
+		// A harness that takes its MCP servers in the stdin envelope
+		// (core-agent) gets the delegate server, its grant and its
+		// instruction there, per turn, rather than in argv.
+		DelegateMCP:          sessionDelegateMCP(driver, delegateSocket),
+		DelegateInstructions: sessionDelegateInstructions(driver, delegateSocket),
 		// Unset means required: a submission with no capability is
 		// refused. "false" is the mixed-version window only — a gateway
 		// that predates the mint. It does not switch enforcement off; a
@@ -936,7 +961,7 @@ func selectHarness(getenv func(string) string) (persona.Harness, workeradapter.D
 		if getenv(lib.EnvProfileWorker) != "true" {
 			var err error
 			if p, err = coreAgentSessionGrant(getenv, envOrDefaultFrom(getenv, "A2A_WORKDIR", defaultWorkdir)); err != nil {
-				return "", nil, nil, fmt.Errorf("the tool grant for harness %q: %w", driver.Harness(), err)
+				return "", nil, nil, &toolGrantError{harness: driver.Harness(), err: err}
 			}
 		}
 		driver = workeradapter.NewCoreAgentDriver(p, nil)
@@ -949,6 +974,20 @@ func selectHarness(getenv func(string) string) (persona.Harness, workeradapter.D
 	}
 	return driver.Harness(), driver, builder, nil
 }
+
+// toolGrantError is selectHarness refusing a harness's tool grant, as
+// distinct from refusing the harness: configFromEnv logs it under its own
+// message.
+type toolGrantError struct {
+	harness persona.Harness
+	err     error
+}
+
+func (e *toolGrantError) Error() string {
+	return fmt.Sprintf("the tool grant for harness %q: %v", e.harness, e.err)
+}
+
+func (e *toolGrantError) Unwrap() error { return e.err }
 
 // builderFor is the argv and env builder for a harness that has a driver. A
 // harness with a driver but no builder is an error, never Claude Code's
@@ -963,4 +1002,35 @@ func builderFor(h persona.Harness) (harnessBuilder, error) {
 		return coreAgentBuilder{}, nil
 	}
 	return nil, fmt.Errorf("harness %q has no argv builder", h)
+}
+
+// delegateMCPSubcommand is the subcommand this binary serves the delegate MCP
+// server under (main's dispatch, and harness_claude.go's --mcp-config).
+const delegateMCPSubcommand = "mcp"
+
+// sessionDelegateMCP is a session pod's delegate server for a harness that
+// takes its MCP servers in the stdin envelope (core-agent): this binary's
+// delegate subcommand at the pod's socket, under the reserved name, with the
+// one delegate tool, as harnessCommand gives Claude Code's --mcp-config. The
+// adapter adds it to a turn that may delegate, with that turn's socket,
+// targets, grant and instruction. Nil for any other harness, or with the tool
+// off.
+func sessionDelegateMCP(driver workeradapter.Driver, socket string) *persona.MCPServer {
+	if driver == nil || driver.Harness() != persona.CoreAgent || socket == "" {
+		return nil
+	}
+	return &persona.MCPServer{
+		Name: persona.ReservedServer, Command: selfPath(), Args: []string{delegateMCPSubcommand},
+		Env: map[string]string{workeradapter.EnvDelegateSocket: socket}, Tools: []string{workeradapter.DelegateToolName},
+	}
+}
+
+// sessionDelegateInstructions is the line that tells a core-agent session's
+// model of the delegate tool, added on exactly the turns that get
+// sessionDelegateMCP. Nil wherever that is nil.
+func sessionDelegateInstructions(driver workeradapter.Driver, socket string) []string {
+	if sessionDelegateMCP(driver, socket) == nil {
+		return nil
+	}
+	return []string{delegatePrompt}
 }
