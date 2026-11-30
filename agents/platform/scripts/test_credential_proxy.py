@@ -23655,6 +23655,8 @@ class TeamsRelayTest(unittest.TestCase):
         url = "https://smba.trafficmanager.net/teams/"
         refused = [
             ("PUT", {"members": [{"id": person}]}),
+            # DELETE is the relay's for a reaction alone.
+            ("DELETE", {"members": [{"id": person}]}),
             ("POST", None),
             ("POST", {}),
             ("POST", {"members": []}),
