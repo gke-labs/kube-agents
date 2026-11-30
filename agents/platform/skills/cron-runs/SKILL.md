@@ -46,7 +46,7 @@ something it didn't say. Say where it went in the user's terms (the channel's na
 channel"); never quote a `delivery` line, a file path or a `platform:target` string. When delivery
 is `unknown`, say what the run printed and that its delivery couldn't be confirmed.
 
-Give times as times, such as 08:31 UTC on 24 November, never as a stamp. When `run` is null, say no
+Give times as times, such as 08:31 on 24 November, never as a stamp. When `run` is null, say no
 run was saved for that time and name the nearest run times from `recent` or `runs`. A `failed` run
 is one plain line: that it failed and, in plain words, why (`run.status`, `job.last_error`).
 

@@ -38,7 +38,6 @@ JOB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 # A run document's name is its run time; `on` is any leading part of one (a day, an hour, a minute).
 STAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$")
 ON_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(_\d{2}(-\d{2}){0,2})?$")
-STAMP_FORMAT = "%Y-%m-%d_%H-%M-%S"
 # A no_agent job's document: the header, a separator line, then the script's stdout. An agent
 # job's document carries the whole prompt (skill text included) before its last `## Response`.
 NO_AGENT_MARKER = "**Mode:** no_agent"
@@ -51,6 +50,13 @@ STATUS_PREFIX = "**Status:** "
 QUIET_STATUSES = ("silent", "no_change")
 FAILED_TITLE_SUFFIX = "(FAILED)"
 TITLE_PREFIX = "# Cron Job:"
+# Where the scheduler's header ends: the line before a no_agent script's output, an agent run's
+# prompt or its response. A status line is read above it only; below it is the run's own text.
+HEADER_ENDS = ("---", "## Prompt", "## Response")
+# What the scheduler writes under `## Response` when the agent answered nothing (nothing is
+# delivered), and the line a run refused before it started carries instead of a header.
+NO_RESPONSE_PLACEHOLDER = "(No response generated)"
+REFUSAL_PREFIX = "Error:"
 KIND_PRINTED = "printed"
 KIND_SILENT = "silent"
 KIND_FAILED = "failed"
@@ -98,8 +104,11 @@ class InvalidArgument(ValueError):
 
 
 def _status(document: str) -> str | None:
-    """The scheduler's status line value, when the document carries one."""
+    """The scheduler's status line value, when its header carries one. Only the header: a run's
+    output or prompt can hold a line that looks like one."""
     for line in document.splitlines():
+        if line.strip() in HEADER_ENDS:
+            return None
         if line.startswith(STATUS_PREFIX):
             return line[len(STATUS_PREFIX) :].strip()
     return None
@@ -120,8 +129,9 @@ def read_document(document: str) -> dict:
     treated the run as silence, so nothing was posted. `failed`: a status the scheduler writes for a
     run that did not finish (a script that failed, a blocked prompt), with the text after it; or an
     agent run that raised, whose document is its prompt and an error: neither is returned, since the
-    prompt is not output and the execution ledger has the error. `no_response`: an agent run whose
-    document has no response. An agent run's prompt is never returned.
+    prompt is not output and the execution ledger has the error; or a run refused before it started
+    (`Error:` under the title). `no_response`: an agent run that answered nothing (the scheduler's
+    `(No response generated)`), so nothing was delivered. An agent run's prompt is never returned.
     """
     status = _status(document)
     title = document.splitlines()[0] if document else ""
@@ -140,10 +150,15 @@ def read_document(document: str) -> dict:
     if title.startswith(TITLE_PREFIX) and title.rstrip().endswith(FAILED_TITLE_SUFFIX):
         return {"kind": KIND_FAILED, "source": SOURCE_FINAL_MESSAGE, "text": "", "status": FAILED_TITLE_SUFFIX.strip("()").lower()}
     if RESPONSE_HEADING not in document:
+        refusal = _after_line(document, lambda line: line.startswith(TITLE_PREFIX))
+        if refusal.startswith(REFUSAL_PREFIX):
+            return {"kind": KIND_FAILED, "source": SOURCE_STATUS, "text": refusal, "status": "refused"}
         return {"kind": KIND_NO_RESPONSE, "source": SOURCE_FINAL_MESSAGE, "text": ""}
     if is_silent_document(document):
         return {"kind": KIND_SILENT, "source": SOURCE_FINAL_MESSAGE, "text": ""}
     text = document.rsplit(RESPONSE_HEADING, 1)[-1].strip()
+    if text == NO_RESPONSE_PLACEHOLDER:
+        return {"kind": KIND_NO_RESPONSE, "source": SOURCE_FINAL_MESSAGE, "text": ""}
     return {"kind": KIND_PRINTED, "source": SOURCE_FINAL_MESSAGE, "text": text}
 
 

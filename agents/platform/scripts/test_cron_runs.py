@@ -142,7 +142,12 @@ AGENT_FAILED = AGENT_JOB.split("## Response", 1)[0].replace(
     "# Cron Job: Security & RBAC Posture Audit", "# Cron Job: Security & RBAC Posture Audit (FAILED)"
 ) + "**Error:** RuntimeError: model unreachable\n"
 
-AGENT_NO_RESPONSE = AGENT_JOB.split("## Response", 1)[0]
+AGENT_NO_RESPONSE = AGENT_JOB.rsplit("## Response", 1)[0] + "## Response\n\n(No response generated)\n"
+
+REFUSED = """# Cron Job: Security & RBAC Posture Audit
+
+Error: config.yaml is not valid YAML
+"""
 
 
 class DocumentTests(unittest.TestCase):
@@ -181,6 +186,21 @@ class DocumentTests(unittest.TestCase):
         self.assertEqual((no_response["kind"], no_response["text"]), (cron_runs.KIND_NO_RESPONSE, ""))
         for doc in (doc, no_response):
             self.assertNotIn("fleet-audit", json.dumps(doc))
+
+    def test_a_run_refused_before_it_started_is_failed_with_its_error(self):
+        doc = cron_runs.read_document(REFUSED)
+        self.assertEqual((doc["kind"], doc["status"]), (cron_runs.KIND_FAILED, "refused"))
+        self.assertIn("config.yaml is not valid YAML", doc["text"])
+
+    def test_a_status_line_in_the_output_or_prompt_is_not_the_runs_status(self):
+        report = PRINTED_NO_AGENT.replace("Ask me how", "**Status:** 3 clusters behind\nAsk me how")
+        self.assertEqual(cron_runs.read_document(report)["kind"], cron_runs.KIND_PRINTED)
+        answer = AGENT_JOB.replace("Filed the RBAC posture ledger", "**Status:** healthy\nFiled the RBAC posture ledger")
+        doc = cron_runs.read_document(answer)
+        self.assertEqual(doc["kind"], cron_runs.KIND_PRINTED)
+        prompt = AGENT_JOB.replace("# fleet-audit\n", "# fleet-audit\n**Status:** <one word>\n")
+        doc = cron_runs.read_document(prompt)
+        self.assertEqual((doc["kind"], doc["text"]), (cron_runs.KIND_PRINTED, "Filed the RBAC posture ledger: 2 findings, 1 new."))
 
 
 class ReadCronRunsTests(CronRunsTestCase):
