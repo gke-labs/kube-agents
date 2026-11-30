@@ -330,6 +330,19 @@ func TestRunClaimsFor_EachRule(t *testing.T) {
 		{"no subject", true, func(ts *taskStart) { ts.Requester.Subject = "" }, none},
 		{"a subject not in the pseudonym's shape", true, func(ts *taskStart) { ts.Requester.Subject = strings.ToUpper(rigRequester.Subject) }, none},
 		{"no backend", true, func(ts *taskStart) { ts.Requester.Backend = "" }, none},
+		// The A2A doors' callers are agents and the console's users share
+		// one author: neither mints, whatever the subject.
+		{"the A2A door", true, func(ts *taskStart) { ts.Requester.Backend = a2aBackend }, none},
+		{"the Google A2A door", true, func(ts *taskStart) { ts.Requester.Backend = a2aGoogleBackend }, none},
+		{"the Entra A2A door", true, func(ts *taskStart) { ts.Requester.Backend = a2aEntraBackend }, none},
+		{"the console", true, func(ts *taskStart) { ts.Requester.Backend = consoleBackend }, none},
+		{"a backend not listed", true, func(ts *taskStart) { ts.Requester.Backend = "matrix" }, none},
+		// Every door a person speaks through mints.
+		{"discord", true, func(ts *taskStart) { ts.Requester.Backend = discordBackend }, withBackend(full, discordBackend)},
+		{"slack", true, func(ts *taskStart) { ts.Requester.Backend = slackBackend }, withBackend(full, slackBackend)},
+		{"google chat", true, func(ts *taskStart) { ts.Requester.Backend = gchatBackend }, withBackend(full, gchatBackend)},
+		{"teams", true, func(ts *taskStart) { ts.Requester.Backend = teamsBackend }, withBackend(full, teamsBackend)},
+		{"the inject door", true, func(ts *taskStart) { ts.Requester.Backend = injectBackend }, withBackend(full, injectBackend)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -385,5 +398,33 @@ func TestFromEnvMintRunClaimsIsOffByDefault(t *testing.T) {
 		if err != nil || cfg.MintRunClaims != want {
 			t.Fatalf("%s=%q: MintRunClaims %v (err %v), want %v", EnvMintRunClaims, value, cfg != nil && cfg.MintRunClaims, err, want)
 		}
+	}
+}
+
+// withBackend is c with its requester's backend set to backend.
+func withBackend(c capability.RunClaims, backend string) capability.RunClaims {
+	r := *c.Requester
+	r.Backend = backend
+	c.Requester = &r
+	return c
+}
+
+// TestTheBlocksRequesterAndTheTasksAreOnePseudonym: for a backend whose ids
+// are case-insensitive (Google Chat, Teams), the authority block's requester
+// subject and the task's (which tier membership and the run claims use) are
+// the same pseudonym, so one person is never spelled two ways.
+func TestTheBlocksRequesterAndTheTasksAreOnePseudonym(t *testing.T) {
+	ps := NewPseudonymizer([]byte("0123456789abcdef0123456789abcdef"))
+	for _, backend := range []string{gchatBackend, teamsBackend, discordBackend, injectBackend} {
+		const author = " Users/AbC123 "
+		block := BuildAuthority(ps, func(string) string { return "" }, "p", backend, author, "v", "conv", "group", nil, true)
+		if want := requesterSubject(ps, backend, author); block.Requester.Subject != want {
+			t.Errorf("%s: block subject %q, task subject %q", backend, block.Requester.Subject, want)
+		}
+	}
+	upper := BuildAuthority(ps, func(string) string { return "" }, "p", gchatBackend, "USERS/ABC", "v", "c", "group", nil, true)
+	lower := BuildAuthority(ps, func(string) string { return "" }, "p", gchatBackend, "users/abc", "v", "c", "group", nil, true)
+	if upper.Requester.Subject != lower.Requester.Subject {
+		t.Errorf("one Google Chat user is two block subjects: %q and %q", upper.Requester.Subject, lower.Requester.Subject)
 	}
 }

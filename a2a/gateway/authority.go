@@ -184,9 +184,12 @@ func BuildAuthority(ps *Pseudonymizer, resolve func(string) string, principal, b
 	}
 	return Authority{
 		Requester: AuthorityRequester{
-			Principal:  ps.Hash(principal),
-			Backend:    backend,
-			Subject:    ps.Hash(subjectID),
+			Principal: ps.Hash(principal),
+			Backend:   backend,
+			// The requester's one pseudonym (requesterSubject): the key tier
+			// membership, the allow lists and a task's run claims use, so the
+			// block never spells one person two ways.
+			Subject:    requesterSubject(ps, backend, subjectID),
 			VerifiedBy: verifiedBy,
 		},
 		Audience: AuthorityAudience{
