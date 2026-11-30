@@ -1002,7 +1002,7 @@ def failed_line(report: str) -> str | None:
 def failed_chat(report: str) -> tuple[dict, str] | None:
     """:func:`failed_line` as a ``kube-agents.chat/v1`` message for the gateway: ``(chat, text)``, or None.
 
-    The line is the message, and the whole report folds under it ("why"): a
+    The line is the message, and the whole report folds under it ("details"): a
     reply in the thread reaches the gateway, which cannot replay the report
     the way ``incident_context`` did on the Hermes Slack platform. ``text`` is the
     report itself, the fallback the gateway posts when it does not lay the

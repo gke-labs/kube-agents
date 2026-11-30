@@ -25,7 +25,7 @@ import (
 //
 //   - the answer on the result: its first sentence as the headline, cut at
 //     a clause past the cap, or at a word with an ellipsis when no clause
-//     fits, and the rest as the detail, or under "why" when
+//     fits, and the rest as the detail, or under "details" when
 //     the rest is longer than a detail holds (split_answer); an answer that
 //     ends by asking which of its options to take offers them as choices
 //     (answer_choices, chat_choices.go), and one that declares its next step
@@ -142,7 +142,7 @@ func answerChat(answer string) (chatmsg.Message, bool) {
 // offerChat is answer_message's layout for an answer that ends by asking
 // which of its options to take (answerChoices): the detail is its opening
 // paragraph, each option's shown line and the question, the rest goes under
-// "why", and the options are choices. False when it asks none, when a label
+// "details", and the options are choices. False when it asks none, when a label
 // is one the gateway would act on as a command, or when the detail is past
 // its cap, and the answer keeps the plain layout.
 func offerChat(msg chatmsg.Message, rest string) (chatmsg.Message, bool) {

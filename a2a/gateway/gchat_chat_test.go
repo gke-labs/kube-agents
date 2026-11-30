@@ -42,7 +42,7 @@ func TestRenderGchatChat(t *testing.T) {
 		"",
 		"2 more are in the <https://github.com/o/r/issues/231|ledger>.",
 		"",
-		"*why*\nEach cluster's channel, as `gcloud` reported it.\n```\ncluster | channel\n--------+--------\nprod-eu | none\ndev     | a|b\n```",
+		"*details*\nEach cluster's channel, as `gcloud` reported it.\n```\ncluster | channel\n--------+--------\nprod-eu | none\ndev     | a|b\n```",
 	}, "\n")
 	if layout.Text != wantText {
 		t.Errorf("text =\n%s\nwant\n%s", layout.Text, wantText)
@@ -125,7 +125,7 @@ func TestRenderGchatChatPlanAndEdges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "*why*\n```\nsev          | cmd                | where\n-------------+--------------------+------------------------------\n**critical** | `kubectl get pods` | [ledger](https://x.example/l)\na|b          | < users/all>       | x\n```"; layout.Text != want {
+	if want := "*details*\n```\nsev          | cmd                | where\n-------------+--------------------+------------------------------\n**critical** | `kubectl get pods` | [ledger](https://x.example/l)\na|b          | < users/all>       | x\n```"; layout.Text != want {
 		t.Errorf("plain cells =\n%s\nwant\n%s", layout.Text, want)
 	}
 	planTitle := &chatmsg.Message{Schema: chatmsg.Schema, Plan: &chatmsg.Plan{Items: []chatmsg.PlanItem{{ID: "a", Title: "two\nlines", Status: chatmsg.StatusComplete}}}}

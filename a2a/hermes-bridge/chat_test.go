@@ -108,7 +108,7 @@ func TestAnswerChatMatchesThePresenter(t *testing.T) {
 	}
 }
 
-// The answer: the rest as the detail, under "why" past the detail's cap, and
+// The answer: the rest as the detail, under "details" past the detail's cap, and
 // no chat message where the presenter posts plain text.
 func TestAnswerChat(t *testing.T) {
 	msg, ok := answerChat("**Yes.** It restarted 14 times.\n\nRaise the limit.")
@@ -119,8 +119,8 @@ func TestAnswerChat(t *testing.T) {
 		t.Errorf("one sentence: %+v, %v; want a headline alone", msg, ok)
 	}
 	long := "X" + strings.Repeat("x", chatDetailMax)
-	if msg, ok := answerChat("Done. " + long); !ok || msg.Detail != "" || msg.Fold == nil || msg.Fold.Title != "why" || msg.Fold.Text != long {
-		t.Errorf("a rest past the detail's cap: %+v, %v; want it under why", msg, ok)
+	if msg, ok := answerChat("Done. " + long); !ok || msg.Detail != "" || msg.Fold == nil || msg.Fold.Title != "details" || msg.Fold.Text != long {
+		t.Errorf("a rest past the detail's cap: %+v, %v; want it under details", msg, ok)
 	}
 	if _, ok := answerChat("```\nkubectl get pods\n```"); ok {
 		t.Error("an answer opening on a fence has no headline, so no chat message")

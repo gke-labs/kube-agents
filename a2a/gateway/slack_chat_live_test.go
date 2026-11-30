@@ -28,7 +28,7 @@ var specExample = chatmsg.Message{
 	Tone:     chatmsg.ToneAttention,
 	Rows:     []chatmsg.Row{{Text: "`prod-eu` is on 1.30, stable is 1.31", Severity: "major", Detail: "since 9/12"}},
 	After:    []string{"2 more are in the ledger issue."},
-	Fold: &chatmsg.Fold{Title: "why", Text: "Each cluster's channel and version, as `gcloud` reported them.",
+	Fold: &chatmsg.Fold{Title: "details", Text: "Each cluster's channel and version, as `gcloud` reported them.",
 		Table: &chatmsg.Table{Columns: []string{"cluster", "channel", "version"}, Rows: [][]string{{"prod-eu", "none", "1.30.4"}}}},
 	Choices: []chatmsg.Choice{{Text: "Look at the first one", Reply: "Look at the first one: prod-eu", Primary: true}},
 	Links:   []chatmsg.Link{{Text: "Ledger issue #231", URL: "https://github.com/o/r/issues/231"}},

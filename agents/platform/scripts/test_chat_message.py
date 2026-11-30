@@ -87,16 +87,16 @@ class CommandWordTest(unittest.TestCase):
 
 
 class AnswerTest(unittest.TestCase):
-    def test_the_rest_is_the_detail_and_a_long_one_goes_under_why(self):
+    def test_the_rest_is_the_detail_and_a_long_one_goes_under_details(self):
         self.assertEqual(cm.answer_message("Yes. It restarts."),
                          {"schema": cm.SCHEMA, "headline": "Yes.", "detail": "It restarts."})
         long = "X" + "x" * cm.DETAIL_MAX
-        self.assertEqual(cm.answer_message(f"Yes. {long}")["fold"], {"title": "why", "text": long})
+        self.assertEqual(cm.answer_message(f"Yes. {long}")["fold"], {"title": "details", "text": long})
         self.assertIsNone(cm.answer_message("Yes. X" + "x" * cm.FOLD_TEXT_MAX))
         self.assertIsNone(cm.answer_message("```\nkubectl get pods\n```"))
 
     def test_an_answer_asking_which_option_offers_them(self):
-        """The payments-api answer: options as choices, the explanation under why, the question in sight."""
+        """The payments-api answer: options as choices, the explanation under details, the question in sight."""
         chat = cm.answer_message(_case("answer-offers-its-options")["input"]["markdown"])
         self.assertEqual(chat["headline"], "The payments-api workload is CrashLooping.")
         self.assertEqual(
@@ -108,10 +108,10 @@ class AnswerTest(unittest.TestCase):
         self.assertTrue(chat["detail"].endswith("Which of these options would you like to proceed with?"))
         self.assertIn("1. **Fix the command** — If the container's purpose", chat["detail"])
         self.assertNotIn("## Root Cause", chat["detail"])
-        self.assertEqual(chat["fold"]["title"], "why")
+        self.assertEqual(chat["fold"]["title"], "details")
         self.assertTrue(chat["fold"]["text"].startswith("## Root Cause"))
         self.assertIn("## Evidence", chat["fold"]["text"])
-        self.assertIn("`sleep infinity`", chat["fold"]["text"], "the options' full text stays under why")
+        self.assertIn("`sleep infinity`", chat["fold"]["text"], "the options' full text stays under details")
 
     def test_choices_the_gateway_would_read_as_commands_keep_the_plain_layout(self):
         chat = cm.answer_message("Two ways.\n\n1. **stop**\n2. **Keep going**\n\nWhich do you want?")
@@ -232,6 +232,9 @@ class ChoicesTest(unittest.TestCase):
         ])
         self.assertIsNone(cm.triage_message(triage, "x" * (cm.FOLD_TEXT_MAX + 1)))
         self.assertTrue(cm.triage_text(triage, "report").startswith("Down.\nRoll back — apply Option A\n"))
+        triage_no_title = {k: v for k, v in triage.items() if k != "fold_title"}
+        self.assertEqual(cm.triage_message(triage_no_title, "report")["fold"]["title"], "details")
+        self.assertEqual(cm.report_message("x", fold_rows=["a"])["fold"]["title"], "details")
 
     def test_a_link_whose_label_names_another_host_is_dropped(self):
         # The validator refuses the whole message for it; the composer drops the one link.

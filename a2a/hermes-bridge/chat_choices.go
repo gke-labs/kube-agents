@@ -16,7 +16,7 @@ import (
 //     leads the detail, rather than clipped;
 //   - answerChoices, slack_moments.answer_choices: an answer that ends by
 //     asking which of two to five options to take offers them as choices,
-//     with the explanation under "why";
+//     with the explanation under "details";
 //   - nextStep, slack_moments.next_step: an answer that declares its next
 //     step on a last line of its own offers that step as its one choice.
 const (

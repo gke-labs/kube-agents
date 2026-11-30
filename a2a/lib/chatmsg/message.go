@@ -45,7 +45,7 @@ const (
 const jsonNull = "null"
 
 // DefaultFoldTitle is the fold's title when the message gives none.
-const DefaultFoldTitle = "why"
+const DefaultFoldTitle = "details"
 
 // Tone values.
 const (

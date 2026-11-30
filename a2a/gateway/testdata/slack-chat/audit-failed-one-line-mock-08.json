@@ -240,7 +240,7 @@
         "default_collapsed": true,
         "is_collapsible": true,
         "title": {
-          "text": "why",
+          "text": "details",
           "type": "plain_text"
         },
         "type": "container"
