@@ -13,7 +13,7 @@ readonly KANBAN_DB_PATH="/opt/data/kanban.db" CONTAINER_PYTHON_VENV="/opt/hermes
 readonly PROBE_TIMEOUT_SECONDS=10 PF_READY_ATTEMPTS=30 INJECT_TIMEOUT_SECONDS=60 CLOCK_SKEW_SECONDS=5 SQLITE_TIMEOUT_SECONDS=10 POLL_INTERVAL_SECONDS=3 RETRY_EXIT_CODE=2
 readonly ENDPOINT_INFERENCE="inference-gateway.${NAMESPACE}.svc.cluster.local:80" ENDPOINT_K8S_API="kubernetes.default.svc.cluster.local:443" ENDPOINT_GITHUB="api.github.com:443"
 readonly ENDPOINT_CRED_PROXY="platform-agent-credential-proxy.${NAMESPACE}.svc.cluster.local:8765" ENDPOINT_KUBE_PROXY="platform-agent-kube-proxy.${NAMESPACE}.svc.cluster.local:8443"
-PF_PID=""; pf_log=""
+PF_PID=""; pf_log=""; poll_err=""
 
 deploy_model() {
   kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kubectl apply -f -
@@ -67,8 +67,8 @@ verify_install() {
   token="$(kubectl get secret "${INJECT_SECRET}" -n "${NAMESPACE}" -o jsonpath='{.data.token}' | base64 --decode)"
   holder="$(kubectl get lease "${GATEWAY_LEASE}" -n "${NAMESPACE}" -o jsonpath='{.spec.holderIdentity}' 2>/dev/null || true)"
   if [[ -n "${holder}" && "${holder}" =~ ^[a-z0-9.-]+$ ]] && kubectl get "pod/${holder}" -n "${NAMESPACE}" >/dev/null 2>&1; then target="pod/${holder}"; fi
-  pf_log="$(mktemp)"
-  trap 'kill "${PF_PID:-}" 2>/dev/null || true; rm -f "${pf_log:-}"' EXIT
+  pf_log="$(mktemp)"; poll_err="$(mktemp)"
+  trap 'kill "${PF_PID:-}" 2>/dev/null || true; rm -f "${pf_log:-}" "${poll_err:-}"' EXIT
   kubectl port-forward -n "${NAMESPACE}" "${target}" "${INJECT_LOCAL_PORT}:${INJECT_REMOTE_PORT}" >"${pf_log}" 2>&1 &
   PF_PID=$!
   for ((i = 0; i < PF_READY_ATTEMPTS; i++)); do
@@ -94,7 +94,7 @@ bk,res=(\"block_kind\" if \"block_kind\" in cols else \"NULL\"),(\"result\" if \
 row=c.execute(f\"SELECT id,status,{bk},{res} FROM tasks WHERE body LIKE ? AND created_at>=? ORDER BY created_at DESC LIMIT 1\",(pat,since)).fetchone(); s=\"\"
 if row and c.execute(\"SELECT 1 FROM sqlite_master WHERE type=? AND name=?\",(\"table\",\"task_runs\")).fetchone():
   r=c.execute(\"SELECT summary FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1\",(row[0],)).fetchone(); s=(r[0] or \"\") if r else \"\"
-print(json.dumps({\"id\":row[0],\"status\":row[1],\"block_kind\":row[2],\"result\":row[3] or \"\",\"summary\":s}) if row else \"{}\")" "$@"' sh "${CONTAINER_PYTHON_VENV}" "${since}" "${KANBAN_DB_PATH}" "${SQLITE_TIMEOUT_SECONDS}" "%${WORKER_PING_MARKER}%" 2>/dev/null || echo "{}")"
+print(json.dumps({\"id\":row[0],\"status\":row[1],\"block_kind\":row[2],\"result\":row[3] or \"\",\"summary\":s}) if row else \"{}\")" "$@"' sh "${CONTAINER_PYTHON_VENV}" "${since}" "${KANBAN_DB_PATH}" "${SQLITE_TIMEOUT_SECONDS}" "%${WORKER_PING_MARKER}%" 2>"${poll_err}" || echo "{}")"
     rc=0
     python3 -c 'import json,sys
 ok,retry=sys.argv[2],int(sys.argv[3])
@@ -106,7 +106,9 @@ if d.get("block_kind")=="capacity" or st not in ("done","review") or ok not in (
 print("OK: card", d.get("id",""), "status=" + st)' "${card}" "${WORKER_OK_MARKER}" "${RETRY_EXIT_CODE}" || rc=$?
     [ "${rc}" -eq 0 ] && return 0; [ "${rc}" -ne "${RETRY_EXIT_CODE}" ] && return 1; sleep "${POLL_INTERVAL_SECONDS}"
   done
-  echo "ERROR: smoke card did not settle within ${SMOKE_TIMEOUT_SECONDS}s (last=${card})" >&2; return 1
+  echo "ERROR: smoke card did not settle within ${SMOKE_TIMEOUT_SECONDS}s (last=${card})" >&2
+  if [ -s "${poll_err}" ]; then echo "Last poll stderr:" >&2; cat "${poll_err}" >&2; fi
+  return 1
 }
 
 case "${1:-}" in deploy-model) deploy_model ;; verify) verify_install ;; *) echo "Usage: $0 {deploy-model|verify}" >&2; exit 2 ;; esac

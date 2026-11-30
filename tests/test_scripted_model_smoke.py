@@ -1,7 +1,7 @@
 """Unit tests for the zero-token scripted model server and install smoke wiring."""
 from __future__ import annotations
 
-import importlib.util, json, pathlib, socket, subprocess, threading, unittest, urllib.error, urllib.request
+import http.server, importlib.util, json, os, pathlib, socket, stat, subprocess, tempfile, threading, unittest, urllib.error, urllib.request
 from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -94,6 +94,44 @@ class CiDeployOpenAICompatibleTest(unittest.TestCase):
         for bad in ("abc", "0", "08080", "65536", "70000", "-1"):
             self.assertNotEqual(_bash(ep_snip, {**base, "EVAL_OPENAI_COMPATIBLE_TARGET_PORT": bad}).returncode, 0, bad)
         self.assertNotEqual(_bash(ep_snip, {"MODEL_PROVIDER": "openai_compatible", "EVAL_OPENAI_COMPATIBLE_TARGET_PORT": "8080"}).returncode, 0)
+
+    def test_verify_timeout_prints_last_poll_stderr(self) -> None:
+        class _InjectHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None: return
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                if n > 0: self.rfile.read(n)
+                raw = b'{"taskId":"t_smoke"}'
+                self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _InjectHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                fake_kubectl = pathlib.Path(tmp) / "kubectl"
+                fake_kubectl.write_text(
+                    "#!/usr/bin/env bash\n"
+                    'case "$*" in\n'
+                    '  *"get secret"*) printf "dG9r" ;;\n'
+                    '  *"get lease"*|*"get statefulset"*) exit 1 ;;\n'
+                    '  *"port-forward"*) sleep 30 ;;\n'
+                    '  *"-- date +%s"*) date +%s ;;\n'
+                    '  *"kanban.db"*) echo "sqlite3.OperationalError: unable to open database file" >&2; exit 1 ;;\n'
+                    '  *) exit 0 ;;\n'
+                    "esac\n"
+                )
+                fake_kubectl.chmod(fake_kubectl.stat().st_mode | stat.S_IXUSR)
+                env = {
+                    "PATH": f"{tmp}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                    "SMOKE_INJECT_LOCAL_PORT": str(srv.server_address[1]),
+                    "SMOKE_TIMEOUT_SECONDS": "1",
+                }
+                res = subprocess.run(["bash", str(CI_SMOKE), "verify"], env=env, capture_output=True, text=True, check=False)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("Last poll stderr:", res.stderr)
+                self.assertIn("sqlite3.OperationalError: unable to open database file", res.stderr)
+        finally:
+            srv.shutdown(); srv.server_close()
 
 if __name__ == "__main__":
     unittest.main()
