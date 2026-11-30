@@ -51,6 +51,9 @@ be spelled out in the card, resolved to concrete values.
 - **A stated role goes to shared, deliberately.** Who holds which role, owns which system, or
   approves what is org knowledge the rest of the fleet needs; preferences and possessions stay
   personal. It is never automatic, and you say so when you do it — conditions in `SOUL.md` §1.6.
+- **Volunteered runbooks go to `platform`, never memory.** Team runbooks, playbooks, SOPs, and
+  operational procedures are filed to `platform` with `kanban_create` carrying the text verbatim,
+  never written to memory or claimed saved (`SOUL.md` §1.6, §3).
 - **The built-in `memory` tool does nothing.** It is visible as a side effect of how the provider
   is gated, but `memory_enabled` is off, so it is backed by no store and every call returns
   "Memory is not available". Never use it (see `config.yaml` and `SOUL.md` §1.6).
