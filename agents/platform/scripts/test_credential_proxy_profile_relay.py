@@ -98,11 +98,24 @@ def profile_principal(target=TARGET):
 class ProfileApiRelaySetTest(unittest.TestCase):
     """The set of entries, and the check that runs at import."""
 
-    def test_the_set_is_the_table_without_the_two_cluster_entries(self):
-        table = {route.rule_id for route in api_policy.API_READ_ROUTES}
+    def test_the_set_is_an_explicit_list_of_entries_of_the_table(self):
+        # Spelled here, not the table without two entries: a route that a later
+        # change adds to the relay is not a grant to the profile role.
         self.assertEqual(
-            table - {api_policy.GKE_CLUSTER_LIST_RULE, api_policy.GKE_CLUSTER_GET_RULE},
+            {
+                "gcp.api.monitoring.timeseries-list",
+                "gcp.api.monitoring.metricdescriptors-list",
+                "gcp.api.monitoring.promql-read",
+                "gcp.api.logging.entries-list",
+                "gcp.api.cloudtrace.traces-list",
+                "gcp.api.cloudtrace.traces-get",
+            },
             credential_proxy.PROFILE_API_RELAY_RULES,
+        )
+        table = {route.rule_id for route in api_policy.API_READ_ROUTES}
+        self.assertLessEqual(credential_proxy.PROFILE_API_RELAY_RULES, table)
+        self.assertFalse(
+            {api_policy.GKE_CLUSTER_LIST_RULE, api_policy.GKE_CLUSTER_GET_RULE} & credential_proxy.PROFILE_API_RELAY_RULES
         )
 
     def test_a_rule_that_the_table_does_not_have_is_refused_at_import(self):

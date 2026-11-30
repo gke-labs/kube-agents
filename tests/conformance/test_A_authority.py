@@ -1616,13 +1616,16 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         listed = frozenset(rule for rule, _, _ in self.RELAY_READS)
         self.assertEqual(listed, cp.PROFILE_API_RELAY_RULES)
         table = {route.rule_id for route in cp.api_policy.API_READ_ROUTES}
-        self.assertEqual(
-            table, listed | {rule for rule, _, _ in self.RELAY_CLUSTER_READS}, "a relay entry no row names"
+        self.assertLessEqual(
+            listed | {rule for rule, _, _ in self.RELAY_CLUSTER_READS}, table, "a row names an entry the relay does not have"
         )
         for read in self.RELAY_READS:
             with self.subTest(reached=read[0]):
                 self.assertIsNone(self._relay_refusal(read))
-        for read in self.RELAY_CLUSTER_READS + (("gcp.api.some.new-entry", "v1/projects/{project}/things", None),):
+        # Each other entry of the relay's table, also one that a later change
+        # adds, and an entry that the table does not have.
+        others = tuple((rule, "v1/projects/{project}/things", None) for rule in sorted(table - listed))
+        for read in self.RELAY_CLUSTER_READS + others + (("gcp.api.some.new-entry", "v1/projects/{project}/things", None),):
             with self.subTest(refused=read[0]):
                 self.assertEqual(cp.RULE_PROFILE_API_RELAY_ENTRY, self._relay_refusal(read)[0])
         # The import check refuses a set that names a cluster entry or a rule the table does not have.
