@@ -192,25 +192,6 @@ def session_pod(pods_json: str | None, conversation: str) -> str | None:
 
 
 
-def session_pod_count(pods_json: str | None) -> int | None:
-    """How many session pods ``pods_json`` lists, live or not, or ``None`` when
-    the read failed (``pods_json`` is ``None`` or not JSON).
-
-    Unlike :func:`session_pod`, a pod being deleted or one whose worker exited
-    counts: the question is whether this install's front door runs session
-    pods at all (the platform door never does), not which one is live. A door
-    whose only session pod just exited is still a session door.
-    """
-    import json
-
-    if pods_json is None:
-        return None
-    try:
-        items = json.loads(pods_json).get("items")
-    except (ValueError, AttributeError):
-        return None
-    return len(items or [])
-
 def merge(opening: AgentResult, reply: AgentResult, entry: dict) -> AgentResult:
     """One result for the two turns, graded on the reply turn's answer.
 

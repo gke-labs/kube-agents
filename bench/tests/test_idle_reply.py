@@ -322,3 +322,50 @@ def test_the_inject_path_refuses_a_bad_replay_before_sending_anything(monkeypatc
     monkeypatch.setattr(harness.KubeAgentsHarness, "_reply_after_idle", lambda *a, **k: pytest.fail("replayed"))
     bad = harness.KubeAgentsHarness()._execute_inject(f"{DIRECTIVE}\nopening: a\nidle_seconds: 5\nreply: c")
     assert bad.errors and "idle_seconds" in bad.errors[0]
+
+
+# ── The door names each turn's session pod (#7653) ───────────────────────────
+
+
+def _with_pod(result: AgentResult, pod) -> AgentResult:
+    result.metadata["session_pod"] = pod
+    result.metadata["route"] = "session"
+    return result
+
+
+def test_the_door_named_pods_are_used_and_the_annotation_is_not_read(monkeypatch):
+    """A warm-pool pod carries no session-key annotation; the door's read
+    names each turn's pod instead."""
+    monkeypatch.setattr(harness, "_session_pod_of", lambda conversation: pytest.fail("read the annotation"))
+    monkeypatch.setattr(harness.time, "sleep", lambda s: None)
+    monkeypatch.setattr(
+        harness.KubeAgentsHarness, "_execute_inject", lambda self, prompt, **kw: _with_pod(_answered(), "chat-warm-2")
+    )
+    got = harness.KubeAgentsHarness()._reply_after_idle(
+        _with_pod(_opening(), "chat-warm-1"), _completed_exchange(), idle_reply.parse(PROMPT)
+    )
+    entry = got.trajectory[1]
+    assert entry["result"]["opening_pod"] == "chat-warm-1" and entry["result"]["reply_pod"] == "chat-warm-2"
+    assert entry["status"] == "completed"
+
+
+def test_a_door_that_named_no_pod_is_no_pod_found(monkeypatch):
+    monkeypatch.setattr(harness, "_session_pod_of", lambda conversation: pytest.fail("read the annotation"))
+    monkeypatch.setattr(harness.time, "sleep", lambda s: None)
+    monkeypatch.setattr(
+        harness.KubeAgentsHarness, "_execute_inject", lambda self, prompt, **kw: _with_pod(_answered(), "chat-warm-2")
+    )
+    got = harness.KubeAgentsHarness()._reply_after_idle(
+        _with_pod(_opening(), ""), _completed_exchange(), idle_reply.parse(PROMPT)
+    )
+    entry = got.trajectory[1]
+    assert entry["status"] == "error" and "after the opening" in entry["result"]["reason"]
+
+
+def test_a_door_with_no_task_to_name_is_infrastructure(monkeypatch):
+    monkeypatch.setattr(harness, "_session_pod_of", lambda conversation: pytest.fail("read the annotation"))
+    monkeypatch.setattr(harness.time, "sleep", lambda s: None)
+    got = harness.KubeAgentsHarness()._reply_after_idle(
+        _with_pod(_opening(), None), _completed_exchange(), idle_reply.parse(PROMPT)
+    )
+    assert got.errors and got.errors[0].startswith(harness.INFRA_FAILURE_MARKER), got.errors

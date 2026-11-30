@@ -1495,3 +1495,45 @@ func TestTurnAnswersPostAndOnlyTheLastIsDelivered(t *testing.T) {
 		t.Fatalf("deliverables %q, want the last turn's answer once", delivered)
 	}
 }
+
+// turnSessionPod names the pod that ran a task this conversation owns: the
+// record's pod when the task was published to it, "" when it went elsewhere
+// (the platform, or an earlier pod), and nil for a task the record doesn't
+// own, so another conversation's task never yields this one's pod (#7653).
+func TestTurnSessionPodNamesOnlyTheConversationsOwnPod(t *testing.T) {
+	rec := &SessionRecord{
+		Key:     "inject:mine",
+		PodName: "chat-heron-1a2b",
+		Tasks: []TaskRef{
+			{ID: "task-now", Addressee: "chat-heron-1a2b"},
+			{ID: "task-before", Addressee: "chat-otter-9z"},
+			{ID: "task-platform", Addressee: "platform"},
+		},
+	}
+	for _, tc := range []struct {
+		task string
+		want *string
+	}{
+		{"task-now", podName("chat-heron-1a2b")},
+		{"task-before", podName("")},
+		{"task-platform", podName("")},
+		{"task-of-another-conversation", nil},
+	} {
+		got := turnSessionPod(rec, tc.task)
+		if (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want) {
+			t.Errorf("turnSessionPod(%s) = %v, want %v", tc.task, podDeref(got), podDeref(tc.want))
+		}
+	}
+	if got := turnSessionPod(&SessionRecord{Key: "inject:platform", Tasks: []TaskRef{{ID: "t", Addressee: "platform"}}}, "t"); got == nil || *got != "" {
+		t.Errorf("a record with no pod = %v, want \"\"", podDeref(got))
+	}
+}
+
+func podName(s string) *string { return &s }
+
+func podDeref(p *string) string {
+	if p == nil {
+		return "<nil>"
+	}
+	return *p
+}

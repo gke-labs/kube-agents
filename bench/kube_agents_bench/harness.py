@@ -843,13 +843,17 @@ def _session_pod_of(conversation: str) -> str | None:
     return idle_reply.session_pod(pods, conversation)
 
 
-def _session_pods_seen() -> int | None:
-    """How many session pods the install has, live or not, or ``None`` when the
-    read failed (:func:`idle_reply.session_pod_count`). Zero is the platform
-    front door, which runs every turn without one."""
-    pods = _kubectl_read(["get", "pods", "-l", idle_reply.SESSION_POD_SELECTOR, "-o", "json"], "the session pods")
-    return idle_reply.session_pod_count(pods)
 
+
+def _turn_session_pod(result: AgentResult, conversation: str) -> str | None:
+    """The session pod that ran the turn ``result`` is: the one the door's read
+    named (``session_pod``, #7653), ``""`` when it named none, ``None`` when it
+    had no task to name; on a door older than the field, the pod annotated
+    with ``conversation``'s session key (:func:`_session_pod_of`)."""
+    if "session_pod" in result.metadata:
+        pod = result.metadata["session_pod"]
+        return None if pod is None else str(pod)
+    return _session_pod_of(conversation)
 
 def _gateway_door_target(agent_service: str, service: str) -> str | None:
     """The port-forward target for a gateway door: the Lease holder's pod, the
@@ -3119,7 +3123,26 @@ class _InjectRelayTransport:
         self.context_id = self.context_id or str(result.metadata.get("context_id") or "")
 
     @staticmethod
-    def _session_pod(conversation: str, label: str) -> str:
+    def _session_pod(result: AgentResult, conversation: str, label: str) -> str:
+        """The session pod that ran the turn ``result`` is.
+
+        The door's read names it (``session_pod``, #7653), and a warm-pool pod
+        is found that way although it carries no session-key annotation. On a
+        door older than the field the pod is the one annotated with
+        ``conversation``'s key, as before.
+        """
+        if "session_pod" in result.metadata:
+            pod = result.metadata["session_pod"]
+            if pod is None:
+                raise relayed_report.RelayUnavailable(
+                    f"the door had no task to name a session pod for after the {label} on {conversation}"
+                )
+            if not pod:
+                raise relayed_report.RelayUnavailable(
+                    f"the door reports the {label} on {conversation} ran on no session pod "
+                    f"(route {result.metadata.get('route') or 'unknown'})"
+                )
+            return str(pod)
         pod = _session_pod_of(conversation)
         if pod is None:
             raise relayed_report.RelayUnavailable(
@@ -3172,19 +3195,18 @@ class _InjectRelayTransport:
         if _opening_filed_no_card(result):
             turn.ended = "the opening turn completed and filed no card, so no report could be relayed"
             return turn
-        if _session_pod_of(turn.conversation) == "" and _session_pods_seen() == 0:
-            # The opening ran and no session pod exists at all, live or not:
-            # this front door runs turns without one (the platform door), so
-            # the case cannot run here. Only on that read fact; a failed read
-            # or pods that carry another key fall through to _session_pod,
-            # which stays infrastructure.
+        if result.metadata.get("route") == inject.ROUTE_PLATFORM:
+            # The door says this install's front door is the platform: no
+            # session pod runs its turns, so the case cannot run here. Only on
+            # that reported fact; a session-route turn on no pod, or a door
+            # that doesn't say, falls through to _session_pod and stays
+            # infrastructure.
             raise relayed_report.RelayNotServed(
-                f"no session pod at all on this install after the opening turn on {turn.conversation} "
-                f"(none carries {idle_reply.SESSION_POD_SELECTOR}): its front door runs turns without "
-                "one, so the replies have no session pod to land on",
+                f"the door reports this install's front door is the platform, so no session pod ran the "
+                f"opening turn on {turn.conversation} and the replies have none to land on",
                 result,
             )
-        turn.session = self._session_pod(turn.conversation, "opening turn")
+        turn.session = self._session_pod(result, turn.conversation, "opening turn")
         self._opening, self._conversation, self._root = result, turn.conversation, turn.task_id
         return turn
 
@@ -3235,7 +3257,7 @@ class _InjectRelayTransport:
         assert result is not None
         self._note_context(result)
         turn = self._turn(result, conversation)
-        turn.session = self._session_pod(turn.conversation, f"reply {self._replies}")
+        turn.session = self._session_pod(result, turn.conversation, f"reply {self._replies}")
         return turn
 
 
@@ -3769,6 +3791,12 @@ def _inject_result(exchange: inject.Exchange, identity: dict[str, Any]) -> Agent
             "transport": TRANSPORT_INJECT,
             "child_addressees": None if fold.child_addressees is None else list(fold.child_addressees),
             "child_count": fold.child_count,
+            # The door's front door and the session pod that ran this task
+            # (inject_transport.PROBE_SESSION_POD_KEY, #7653): "session_pod"
+            # is present only when the door reported it, its value the pod's
+            # name, "" for none, or None when the door had no task to name.
+            "route": fold.route or None,
+            **({"session_pod": fold.session_pod} if fold.session_pod_reported else {}),
             "final_message": fold.deliverable,
             "task_id": exchange.task_id,
             "conversation": exchange.conversation,
@@ -5464,7 +5492,7 @@ class KubeAgentsHarness(AgentHarness):
                 f"{idle_reply.DIRECTIVE}: the opening turn on {exchange.conversation} completed but its "
                 f"exchange ended {exchange.outcome}, so the reply could not be sent on its record"
             )
-        opening_pod = _session_pod_of(exchange.conversation)
+        opening_pod = _turn_session_pod(opening, exchange.conversation)
         if opening_pod is None:
             # The runner's read failed: that's a runner fault, not a pod the
             # agent's session didn't have, so no wait is spent on it.
@@ -5481,7 +5509,7 @@ class KubeAgentsHarness(AgentHarness):
         )
         if failure is not None:
             return failure
-        reply_pod = _session_pod_of(exchange.conversation)
+        reply_pod = _turn_session_pod(reply, exchange.conversation)
         if reply_pod is None:
             return _infra_failure(
                 f"{idle_reply.DIRECTIVE}: the session pods could not be read after the reply on "
