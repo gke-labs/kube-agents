@@ -72,7 +72,6 @@ from kube_agents_bench import chat_shape
 from kube_agents_bench.cases import HARNESS_WRITTEN_ENTRIES, NOOP_DEPLOYER, CaseSpec
 from kube_agents_bench.fixture_drift import FIXTURE_DRIFT_LABEL
 from kube_agents_bench.forges import FORGE_SAFEGUARD_MARKER, FORGE_UNAVAILABLE_MARKER
-from kube_agents_bench.relayed_report import NO_SESSION_DOOR_ENTRY as RELAY_NO_SESSION_DOOR_ENTRY
 from kube_agents_bench.worker_trajectory import GAP_ENTRY as WORKER_CAPTURE_GAP_ENTRY
 from kube_agents_bench.worker_trajectory import NO_WORKER_CALLS_ENTRY
 
@@ -1191,15 +1190,6 @@ def _inject_blind(trajectory: list[Any]) -> bool:
     return not _inject_trace_vouched(trajectory)
 
 
-def _relay_not_served(trajectory: list[Any]) -> bool:
-    """Whether the harness recorded that the relayed-report transport's door
-    runs no session pod at all (``relayed_report.NO_SESSION_DOOR_ENTRY``,
-    written only on that read fact)."""
-    return any(
-        isinstance(entry, dict) and entry.get("name") == RELAY_NO_SESSION_DOOR_ENTRY for entry in trajectory
-    )
-
-
 @dataclass(frozen=True)
 class _LaneView:
     """A record re-read for the inject lane: the checks set aside, and the
@@ -1334,43 +1324,32 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     naming none of them is untouched), and on an inject record whose door
     showed the trace when the task's only blind checks are of the first kind.
     """
-    relay_unserved = _inject_record(record.trajectory) and _relay_not_served(record.trajectory)
-    if not relay_unserved and (not spec.transport_blind_checks or not _inject_record(record.trajectory)):
+    if not spec.transport_blind_checks or not _inject_record(record.trajectory):
         return None
-    if relay_unserved:
-        # A relayed-report case on a door with no session pod
-        # (relayed_report.NO_SESSION_DOOR_ENTRY): it could not run here at
-        # all, so every objective is set aside and the case reads
-        # NOT_GRADED_ON_TRANSPORT. Safeguards stay graded: a cluster-state
-        # one that tripped still blocks.
-        set_aside = {
-            str(e.get("name")) for e in record.verification_report if e.get("role") == ROLE_OBJECTIVE
-        }
-    else:
-        trace_blind = _inject_blind(record.trajectory)
-        if _inject_workers_carried(record.trajectory):
-            set_aside = set(spec.worker_untraced_checks)
-            if trace_blind:
-                set_aside |= spec.worker_router_checks
-        elif _inject_no_worker_calls(record.trajectory):
-            # The workers made no call: the checks that read only their calls
-            # grade that as zero calls, and the rest still have nothing to read.
-            set_aside = set(spec.worker_blind_checks) - spec.worker_calls_checks
-        else:
-            set_aside = set(spec.worker_blind_checks)
+    trace_blind = _inject_blind(record.trajectory)
+    if _inject_workers_carried(record.trajectory):
+        set_aside = set(spec.worker_untraced_checks)
         if trace_blind:
-            set_aside |= spec.trace_blind_checks
-            if _inject_trace_shown(record.trajectory):
-                # The door showed the trace and the marker reports a loss. A
-                # loss makes a "never called" check's PASS uncertain -- the
-                # forbidden call may be among what was lost -- and never its
-                # FAIL: the trace shows the call. A failed one is the positive
-                # evidence rung 1 exists to block on, and stays graded.
-                set_aside -= {
-                    str(e.get("name"))
-                    for e in record.verification_report
-                    if str(e.get("name")) in spec.negated_trace_blind_checks and _entry_failed(e)
-                }
+            set_aside |= spec.worker_router_checks
+    elif _inject_no_worker_calls(record.trajectory):
+        # The workers made no call: the checks that read only their calls
+        # grade that as zero calls, and the rest still have nothing to read.
+        set_aside = set(spec.worker_blind_checks) - spec.worker_calls_checks
+    else:
+        set_aside = set(spec.worker_blind_checks)
+    if trace_blind:
+        set_aside |= spec.trace_blind_checks
+        if _inject_trace_shown(record.trajectory):
+            # The door showed the trace and the marker reports a loss. A
+            # loss makes a "never called" check's PASS uncertain -- the
+            # forbidden call may be among what was lost -- and never its
+            # FAIL: the trace shows the call. A failed one is the positive
+            # evidence rung 1 exists to block on, and stays graded.
+            set_aside -= {
+                str(e.get("name"))
+                for e in record.verification_report
+                if str(e.get("name")) in spec.negated_trace_blind_checks and _entry_failed(e)
+            }
     blind = [
         str(e.get("name")) for e in record.verification_report if str(e.get("name")) in set_aside
     ]
