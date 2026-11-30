@@ -44,6 +44,7 @@ COMMENT_PREFIX = "#"
 DOUBLE_QUOTE = '"'
 SINGLE_QUOTE = "'"
 BACKSLASH = "\\"
+QUOTE_START_PREDECESSORS = frozenset({" ", "\t", ":", "[", "{", ",", "=", "(", "-"})
 MAX_WORKFLOW_FILE_BYTES = 256 * 1024
 MAX_WORKFLOW_FILES = 100
 
@@ -51,7 +52,7 @@ BLOCKED_PREFIX = "Won't merge on its own: "
 UNREADABLE_PREFIX = "Could not verify unattended merge: "
 PR_NOTE_PREFIX = "**Unattended merge check:** "
 SETUP_LINK_LABEL = "automation rules setup"
-MISSING_ADMIN_ACCESS_HINT = "missing repository administration read access"
+MISSING_ADMIN_ACCESS_HINT = "missing admin read access"
 
 
 class BlockerReport(NamedTuple):
@@ -131,7 +132,12 @@ def _iter_ci_files(tree: Path) -> list[Path]:
 
 
 def _strip_inline_comment(line: str) -> str:
-    """Return `line` up to the first `#` outside single- or double-quoted strings."""
+    """Return `line` up to the first YAML `#` comment outside single- or double-quoted strings.
+
+    In YAML, an unquoted `#` begins a comment only at column 0 or when preceded
+    by whitespace, and quotes only open a quoted scalar at a token boundary
+    (not on mid-word apostrophes such as ``Don't``).
+    """
     quote = ""
     i = 0
     length = len(line)
@@ -147,9 +153,9 @@ def _strip_inline_comment(line: str) -> str:
             if ch == quote:
                 quote = ""
         else:
-            if ch in (DOUBLE_QUOTE, SINGLE_QUOTE):
+            if ch in (DOUBLE_QUOTE, SINGLE_QUOTE) and (i == 0 or line[i - 1] in QUOTE_START_PREDECESSORS):
                 quote = ch
-            elif ch == COMMENT_PREFIX:
+            elif ch == COMMENT_PREFIX and (i == 0 or line[i - 1].isspace()):
                 return line[:i]
         i += 1
     return line
@@ -200,10 +206,10 @@ def inspect_protection(
     try:
         answer = forge(PROTECTION_VERB, {"branch": branch})
     except Exception:  # noqa: BLE001 — unreadable protection must be reported, never guessed
-        return [], [f"could not read branch protection on {branch}"]
+        return [], [f"branch protection unreadable on {branch}"]
 
     if not isinstance(answer, dict) or not isinstance(answer.get("protection"), dict):
-        return [], [f"could not read branch protection on {branch}"]
+        return [], [f"branch protection unreadable on {branch}"]
 
     prot = answer["protection"]
     approvals = _positive_int(prot.get("requiredApprovals"))
@@ -220,25 +226,25 @@ def inspect_protection(
         else:
             msg = f"{branch} requires CODEOWNERS review"
         if bypass:
-            msg += " (bypass actors configured)"
+            msg += " (bypass configured)"
         blockers.append(msg)
 
     if answer.get("allowAutoMerge") is False:
-        blockers.append("auto-merge is disabled on the repository")
+        blockers.append("auto-merge disabled")
 
     prot_unreadable = prot.get("status") == PROTECTION_UNREADABLE
     rulesets_unreadable = prot.get("rulesetsStatus") == PROTECTION_UNREADABLE
     if prot_unreadable and rulesets_unreadable:
         warnings.append(
-            f"could not read branch protection or rulesets on {branch} ({MISSING_ADMIN_ACCESS_HINT})"
+            f"branch protection or rulesets unreadable on {branch} ({MISSING_ADMIN_ACCESS_HINT})"
         )
     elif prot_unreadable:
         warnings.append(
-            f"could not read branch protection on {branch} ({MISSING_ADMIN_ACCESS_HINT})"
+            f"branch protection unreadable on {branch} ({MISSING_ADMIN_ACCESS_HINT})"
         )
     elif rulesets_unreadable:
         warnings.append(
-            f"could not read branch rulesets on {branch} ({MISSING_ADMIN_ACCESS_HINT})"
+            f"branch rulesets unreadable on {branch} ({MISSING_ADMIN_ACCESS_HINT})"
         )
 
     return blockers, warnings
@@ -252,7 +258,7 @@ def check(
     """Check branch protection, rulesets, and merge workflow presence for `branch` in `tree`."""
     blockers, warnings = inspect_protection(branch, forge)
     if not has_merge_workflow(tree):
-        blockers.append(f"no merge workflow found for {automation_rules.AUTOMERGE_LABEL}")
+        blockers.append(f"no workflow for {automation_rules.AUTOMERGE_LABEL}")
 
     if blockers:
         summary = BLOCKED_PREFIX + "; ".join(blockers)

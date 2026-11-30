@@ -187,6 +187,15 @@ compare the pull requests that carry it with the ones your team merged. Under `o
 merge a pull request that carries `kube-agents:auto-merge` or a green `kube-agents/auto-merge` commit status. kube-agents merges nothing in either
 mode.
 
+## Unattended merge checks
+
+When an install admin requests auto-merge from the autonomy dial, and periodically while a rule is on, kube-agents checks whether the target branch can merge pull requests unattended:
+
+- It inspects workflow and CI files in the repository (`.github/workflows/*.{yml,yaml}`, `.gitlab-ci.yml`, `.gitlab/**/*.{yml,yaml}`) for a job referencing `kube-agents:auto-merge` or `kube-agents/auto-merge`.
+- On GitHub, it reads the repository's auto-merge setting, classic branch protection, and active branch rulesets to check required approvals, `CODEOWNERS` reviews, and bypass actors.
+
+Reading classic branch protection on GitHub requires the repository permission `Administration: read`. A stock kube-agents installation grants only `Contents`, `Pull requests`, and `Issues` in its GitHub App and token-minter scope policy. Without `Administration: read`, kube-agents shows `Could not verify unattended merge` on the dial row and rules pull request while still checking repository workflows. Granting `Administration: read` to both the GitHub App and the token-minter scope policy enables branch-protection inspection.
+
 ## When an auto-merged fix is still broken
 
 A fix that carries the `kube-agents:auto-merge` label merged without a human review. When it has

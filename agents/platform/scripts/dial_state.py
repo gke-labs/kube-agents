@@ -310,9 +310,12 @@ def adopt_step_downs(session_db: Any, state: dict) -> dict:
             # A closed rules pull request puts the kind back on as of this fix, so the same step-down
             # is not taken up again; only a later one is.
             merged = math.ceil(down["merged_at"].timestamp())
+            before: dict[str, Any] = {"on": True, "state": STATE_ON, "set_at": merged}
+            if isinstance(entry.get(MERGE_BLOCKER_KEY), str) and entry[MERGE_BLOCKER_KEY]:
+                before[MERGE_BLOCKER_KEY] = entry[MERGE_BLOCKER_KEY]
             repos[key] = {"on": False, "state": SWITCH_PROPOSED, "url": entry.get("url"), "pr": down["pr"],
                           "number": down["number"], "stepped_down": down["fix"], "set_at": merged,
-                          "before": {"on": True, "state": STATE_ON, "set_at": merged}}
+                          "before": before}
 
     try:
         _write(change)

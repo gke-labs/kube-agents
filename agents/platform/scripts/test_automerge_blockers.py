@@ -58,13 +58,18 @@ class TestWorkflowDetection(unittest.TestCase):
             "on: push  # TODO: wire kube-agents:auto-merge\n"
             'on: "push" # TODO: add kube-agents:auto-merge\n'
             "name: 'ci' # TODO: add kube-agents/auto-merge\n"
+            "name: Don't auto-merge yet # TODO: kube-agents:auto-merge\n"
         )
         self.assertFalse(ab.has_merge_workflow(self.tree))
 
-    def test_matches_marker_after_quoted_hash(self):
+    def test_matches_marker_after_quoted_hash_or_mid_word_hash(self):
         wf = self.tree / ".github" / "workflows"
         wf.mkdir(parents=True)
         (wf / "merge.yml").write_text('run: echo "foo # bar" && echo "kube-agents:auto-merge"\n')
+        self.assertTrue(ab.has_merge_workflow(self.tree))
+        (wf / "merge.yml").write_text(
+            'run: if [[ ${LABEL#prefix} == "kube-agents:auto-merge" ]]; then gh pr merge --auto; fi\n'
+        )
         self.assertTrue(ab.has_merge_workflow(self.tree))
 
     def test_detects_gitlab_ci_commit_status_check(self):
@@ -107,7 +112,7 @@ class TestBlockerCheck(unittest.TestCase):
         self.assertEqual(report.status, ab.STATUS_BLOCKED)
         self.assertEqual(
             report.summary,
-            "Won't merge on its own: main needs 1 approval from CODEOWNERS; no merge workflow found for kube-agents:auto-merge",
+            "Won't merge on its own: main needs 1 approval from CODEOWNERS; no workflow for kube-agents:auto-merge",
         )
         self.assertIn(ab.SETUP_DOC_URL, report.pr_note)
 
@@ -118,16 +123,23 @@ class TestBlockerCheck(unittest.TestCase):
         self.assertEqual(report.status, ab.STATUS_BLOCKED)
         self.assertEqual(
             report.summary,
-            "Won't merge on its own: main needs 2 approvals (bypass actors configured); auto-merge is disabled on the repository",
+            "Won't merge on its own: main needs 2 approvals (bypass configured); auto-merge disabled",
         )
+
+    def test_three_blockers_with_bypass_stay_within_slack_home_line_limit(self):
+        ans = _protection_answer(status="ok", approvals=1, codeowners=True, bypass=True, allow_auto_merge=False)
+        report = ab.check(self.tree, "main", lambda verb, payload: ans)
+        self.assertLessEqual(len(report.summary), 150)
 
     def test_reports_unreadable_protection_without_guessing(self):
         self._add_workflow()
         ans = _protection_answer(status="unreadable", reason="HTTP 403", rulesets_status="unreadable", rulesets_reason="HTTP 403")
         report = ab.check(self.tree, "main", lambda verb, payload: ans)
         self.assertEqual(report.status, ab.STATUS_UNREADABLE)
-        self.assertIn("Could not verify unattended merge:", report.summary)
-        self.assertIn("branch protection or rulesets on main", report.summary)
+        self.assertEqual(
+            report.summary,
+            "Could not verify unattended merge: branch protection or rulesets unreadable on main (missing admin read access)",
+        )
         self.assertIn(ab.SETUP_DOC_URL, report.pr_note)
 
     def test_forge_exception_produces_unreadable_warning_never_crashes(self):
@@ -138,7 +150,7 @@ class TestBlockerCheck(unittest.TestCase):
 
         report = ab.check(self.tree, "main", failing)
         self.assertEqual(report.status, ab.STATUS_UNREADABLE)
-        self.assertEqual(report.summary, "Could not verify unattended merge: could not read branch protection on main")
+        self.assertEqual(report.summary, "Could not verify unattended merge: branch protection unreadable on main")
 
     def test_malformed_forge_answer_produces_unreadable_not_clear(self):
         self._add_workflow()
@@ -146,7 +158,7 @@ class TestBlockerCheck(unittest.TestCase):
             with self.subTest(bad=bad):
                 report = ab.check(self.tree, "main", lambda verb, payload: bad)
                 self.assertEqual(report.status, ab.STATUS_UNREADABLE)
-                self.assertIn("could not read branch protection on main", report.summary)
+                self.assertIn("branch protection unreadable on main", report.summary)
 
 
 class TestGitHubBranchProtection(unittest.TestCase):

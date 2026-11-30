@@ -629,6 +629,28 @@ class MergeBlockerTest(DialCase):
         self.assertEqual(row["merge_blocker"], blocker)
         self.assertEqual(row["note"], blocker)
 
+    def test_closed_step_down_pr_restores_merge_blocker_on_active_row(self):
+        blocker = "Won't merge on its own: main needs 1 approval from CODEOWNERS"
+        dial_state.write_repo(
+            "no-pdb", KEY, {"on": True, "state": "on", "url": REPO, "set_at": REQUESTED, "merge_blocker": blocker}
+        )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS post_merge_records (repo TEXT, number INTEGER, kind TEXT, environment TEXT, "
+            "outcome TEXT, merged_at TEXT, human_edited INTEGER, reverted_at TEXT, followup_state TEXT, followup_detail TEXT)"
+        )
+        self.db.execute(
+            "INSERT INTO post_merge_records VALUES (?, 11, 'no-pdb', 'dev', 'still_broken', '2026-11-16T11:00:00Z', 0, NULL, 'stepped-down', ?)",
+            (REPO, json.dumps({"stepDown": f"{REPO}/pull/12"})),
+        )
+        # Adopting the step-down moves the row to pending.
+        self.assertEqual(self.row()["state"], "pending")
+        self.check_answer = "closed"
+        dial_state.refresh_pending([("no-pdb", KEY, dial_state.read_state()["kinds"]["no-pdb"][KEY])])
+        row = self.row()
+        self.assertEqual(row["state"], "on")
+        self.assertEqual(row["merge_blocker"], blocker)
+        self.assertEqual(row["note"], blocker)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -335,7 +335,7 @@ class TestMain(unittest.TestCase):
         result = sw.toggle(REPO, "no-pdb", "dev", True, forge=forge, vcs=vcs, now=lambda: 0)
         self.assertEqual(result["state"], sw.PROPOSED)
         self.assertIn("Won't merge on its own: main needs 1 approval from CODEOWNERS", result["mergeBlocker"])
-        self.assertIn("no merge workflow found for kube-agents:auto-merge", result["mergeBlocker"])
+        self.assertIn("no workflow for kube-agents:auto-merge", result["mergeBlocker"])
         body = dict(forge.calls)["proposal-create"]["body"]
         self.assertIn("**Unattended merge check:**", body)
         self.assertIn("https://gke-labs.github.io/kube-agents/reference/automation-rules/", body)
@@ -373,7 +373,7 @@ class TestMain(unittest.TestCase):
         forge, vcs = FakeForge(), FakeVcs(EMPTY)
         result = sw.check_blockers(REPO, forge=forge, vcs=vcs, now=lambda: 0)
         self.assertEqual(result["mergeBlockerStatus"], "blocked")
-        self.assertIn("no merge workflow found for kube-agents:auto-merge", result["mergeBlocker"])
+        self.assertIn("no workflow for kube-agents:auto-merge", result["mergeBlocker"])
         self.assertEqual(vcs.verbs()[-1], "discard")
 
 
