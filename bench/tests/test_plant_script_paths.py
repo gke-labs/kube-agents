@@ -55,10 +55,13 @@ def _load(name: str):
 MODULES = {name: _load(name) for name in PLANTS}
 
 
+ORDER = (IMAGE_TEMPLATE, SANDBOX, GATEWAY_PROFILE)
+
+
 def layout(root: Path, holding: set[str]) -> tuple[str, ...]:
-    """The three candidate directories under `root`, with audit_report.py in those named in `holding`."""
+    """The three candidate directories under `root`, in ORDER, with audit_report.py in those named in `holding`."""
     dirs = []
-    for real in (SANDBOX, GATEWAY_PROFILE, IMAGE_TEMPLATE):
+    for real in ORDER:
         directory = root / real.lstrip("/")
         directory.mkdir(parents=True, exist_ok=True)
         if real in holding:
@@ -69,20 +72,24 @@ def layout(root: Path, holding: set[str]) -> tuple[str, ...]:
 
 @pytest.mark.parametrize("name", list(PLANTS))
 def test_every_plant_looks_in_the_three_layouts_in_order(name):
-    assert MODULES[name].SKILL_SCRIPT_DIRS == (SANDBOX, GATEWAY_PROFILE, IMAGE_TEMPLATE)
-    assert MODULES[name].PLATFORM_SCRIPT_DIRS == ("/opt/data/scripts", "/opt/defaults/scripts")
+    # Most trusted first: the image's template, then the sandbox's read-only
+    # path, then the profile copy on the writable volume.
+    assert MODULES[name].SKILL_SCRIPT_DIRS == ORDER
+    assert MODULES[name].PLATFORM_SCRIPT_DIRS == ("/opt/defaults/scripts", "/opt/data/scripts")
 
 
 @pytest.mark.parametrize("name", list(PLANTS))
 @pytest.mark.parametrize(
     ("container", "holding", "want"),
     [
-        # The shell sandbox: its image has the sandbox path (and may have the profile too).
-        ("sandbox", {SANDBOX, GATEWAY_PROFILE}, 0),
-        # The gateway's platform-agent container: the scaffolded profile, no sandbox path.
-        ("gateway profile", {GATEWAY_PROFILE, IMAGE_TEMPLATE}, 1),
-        # A gateway whose profile isn't scaffolded yet: the image's template.
-        ("image template", {IMAGE_TEMPLATE}, 2),
+        # The shell sandbox: no template; its image has the read-only sandbox
+        # path, and the profile copy too.
+        ("sandbox", {SANDBOX, GATEWAY_PROFILE}, 1),
+        # The gateway's platform-agent container: the image's template wins, even
+        # over a stray copy in the default profile's folder at the sandbox path.
+        ("gateway", {IMAGE_TEMPLATE, SANDBOX, GATEWAY_PROFILE}, 0),
+        # A container with only the scaffolded profile.
+        ("gateway profile only", {GATEWAY_PROFILE}, 2),
     ],
 )
 def test_the_right_directory_is_picked_in_each_container(name, tmp_path, container, holding, want):
@@ -106,15 +113,62 @@ def test_a_scripts_argument_without_audit_report_falls_through_to_the_layouts(na
     passed = tmp_path / "passed"
     passed.mkdir()
     dirs = layout(tmp_path, {GATEWAY_PROFILE})
-    monkeypatch.setattr(module, "SKILL_SCRIPT_DIRS", dirs)
     monkeypatch.setattr(module, "PLATFORM_SCRIPT_DIRS", ())
-    assert module.script_path((str(passed), *dirs)) == [dirs[1]]
+    assert module.script_path((*dirs, str(passed))) == [dirs[2]]
+
+
+def test_the_passed_directory_is_the_last_resort(tmp_path, monkeypatch):
+    for name in ("unchanged-finding-wording", "unchanged-manifest-digest"):
+        module = MODULES[name]
+        passed = tmp_path / name / "passed"
+        passed.mkdir(parents=True)
+        (passed / "audit_report.py").write_text("")
+        dirs = layout(tmp_path / name, {IMAGE_TEMPLATE})
+        monkeypatch.setattr(module, "PLATFORM_SCRIPT_DIRS", ())
+        assert module.script_path((*dirs, str(passed))) == [dirs[0]]
+
+
+class _Looked(Exception):
+    pass
+
+
+def _raises(*args, **kwargs):
+    raise _Looked
+
+
+@pytest.mark.parametrize("name", ["unchanged-finding-wording", "unchanged-manifest-digest"])
+def test_load_uses_the_lookup(name, monkeypatch):
+    module = MODULES[name]
+    monkeypatch.setattr(module, "script_path", _raises)
+    monkeypatch.setattr(module, "ensure_proxy_path", lambda *a, **k: None)
+    with pytest.raises(_Looked):
+        module.load("/opt/data/skills/fleet-audit/scripts")
+
+
+@pytest.mark.parametrize(
+    ("name", "argv"),
+    [
+        ("scheduled-run-report", ["scheduled_report.py", "seed", "compliance-audit", "eval-mark"]),
+        ("unfinished-audit-run", ["run_start.py", "seed", "compliance-audit"]),
+    ],
+)
+def test_main_uses_the_lookup(name, argv, monkeypatch):
+    module = MODULES[name]
+    monkeypatch.setattr(module, "script_path", _raises)
+    with pytest.raises(_Looked):
+        module.main(argv)
 
 
 def test_the_gateway_path_is_the_one_the_cron_jobs_run():
     jobs = (REPO / "agents" / "platform" / "cron" / "jobs.json").read_text(encoding="utf-8")
     assert GATEWAY_PROFILE in jobs
     assert SANDBOX not in jobs
+
+
+def test_the_entrypoint_scaffolds_the_platform_profile_from_the_template():
+    entrypoint = (REPO / "deploy" / "shared" / "docker-entrypoint.sh").read_text(encoding="utf-8")
+    assert "/opt/platform-template" in entrypoint
+    assert "profiles/platform" in entrypoint
 
 
 def test_the_image_bakes_the_template_and_the_platform_scripts():

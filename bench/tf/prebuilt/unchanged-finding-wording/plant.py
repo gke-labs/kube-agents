@@ -144,19 +144,21 @@ def ensure_proxy_path(proxy_bin: str = CREDENTIAL_PROXY_BIN) -> None:
         os.environ["PATH"] = os.pathsep.join([proxy_bin, *entries])
 
 
-
-# Where the image puts the fleet-audit skill scripts, by container: the shell
-# sandbox's image has them at /opt/data/skills; the gateway's platform-agent
-# container has them in the platform profile its entrypoint scaffolds, the
-# path the cron jobs use, with the image's template as the baked copy. The
-# platform scripts they import are at $HERMES_HOME/scripts in both, refreshed
-# from /opt/defaults/scripts at startup.
+# Where the image puts the fleet-audit skill scripts, most trusted first. The
+# gateway's platform-agent container has the image's root-owned template,
+# checked at boot (the platform profile its entrypoint scaffolds, the path the
+# cron jobs use, is a copy of it on the writable volume). The shell sandbox's
+# image has no template and keeps them read-only at /opt/data/skills, which in
+# the gateway is the default profile's writable folder: the template ahead of
+# it means the gateway never imports a stray copy from there. The platform
+# scripts they import are baked at /opt/defaults/scripts and copied to
+# $HERMES_HOME/scripts at startup.
 SKILL_SCRIPT_DIRS = (
+    "/opt/platform-template/skills/fleet-audit/scripts",
     "/opt/data/skills/fleet-audit/scripts",
     "/opt/data/profiles/platform/skills/fleet-audit/scripts",
-    "/opt/platform-template/skills/fleet-audit/scripts",
 )
-PLATFORM_SCRIPT_DIRS = ("/opt/data/scripts", "/opt/defaults/scripts")
+PLATFORM_SCRIPT_DIRS = ("/opt/defaults/scripts", "/opt/data/scripts")
 
 
 def skill_scripts(dirs=SKILL_SCRIPT_DIRS):
@@ -174,8 +176,9 @@ def script_path(dirs=SKILL_SCRIPT_DIRS):
 def load(scripts: str):
     ensure_proxy_path()
     # main.tf passes the sandbox's path; the gateway's platform-agent container
-    # keeps the scripts elsewhere, so the first directory that holds them wins.
-    sys.path[:0] = script_path((scripts, *SKILL_SCRIPT_DIRS))
+    # keeps the scripts elsewhere, so the most trusted directory that holds
+    # them wins, and the passed one is the last resort.
+    sys.path[:0] = script_path((*SKILL_SCRIPT_DIRS, scripts))
     import audit_report  # noqa: PLC0415 - the module is in the pod, not here
 
     return audit_report
