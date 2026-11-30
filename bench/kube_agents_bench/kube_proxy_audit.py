@@ -38,6 +38,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 import tempfile
 import threading
@@ -102,6 +103,10 @@ _STATE_RUNNING = "running"
 _STATE_TERMINATED = "terminated"
 _STATE_WAITING = "waiting"
 _PREVIOUS_FLAG = "--previous"
+# Pod phases: one whose containers have all exited, and one that has not
+# started any.
+_PHASES_ENDED = frozenset({"Failed", "Succeeded"})
+_PHASE_PENDING = "Pending"
 
 # The two values of `expect`.
 EXPECT_PRESENT = "present"
@@ -161,7 +166,12 @@ class Reading:
     log_lines: dict[str, int] = field(default_factory=dict)
     log_bytes: dict[str, int] = field(default_factory=dict)
     restarted: list[str] = field(default_factory=list)
+    # Of those, the ones whose earlier container's log was read with --previous.
+    previous_read: list[str] = field(default_factory=list)
     not_started: list[str] = field(default_factory=list)
+    # Pods left behind whose containers all ended before the window opened:
+    # they served nothing in it and are no part of the reading.
+    ended_before: list[str] = field(default_factory=list)
     # Why the read is not whole, one phrase per gap.
     gaps: list[str] = field(default_factory=list)
 
@@ -177,7 +187,9 @@ class Reading:
             "log_lines": self.log_lines,
             "log_bytes": self.log_bytes,
             "restarted": self.restarted,
+            "previous_read": self.previous_read,
             "not_started": self.not_started,
+            "ended_before": self.ended_before,
             "gaps": self.gaps,
         }
 
@@ -191,18 +203,45 @@ def run_kubectl(cmd: list[str], timeout: float, on_line: LineSink | None = None)
     if on_line is None:
         proc = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
         return proc.returncode, proc.stdout, proc.stderr.decode("utf-8", errors="replace")
-    with tempfile.TemporaryFile() as errors, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors) as proc:
-        timer = threading.Timer(timeout, proc.kill)
+    # Its own session, so the timeout can kill the whole group: a wrapper's
+    # child that holds stdout would otherwise keep the read open past it.
+    with (
+        tempfile.TemporaryFile() as errors,
+        subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors, start_new_session=True) as proc,
+    ):
+        lock = threading.Lock()
+        read_ended = killed = False
+
+        def kill_group() -> None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                proc.kill()
+
+        def on_timeout() -> None:
+            nonlocal killed
+            # Under the lock with the reader's own mark, so a read that
+            # reached its end as the timer fired is not called a timeout.
+            with lock:
+                if read_ended:
+                    return
+                killed = True
+                kill_group()
+
+        timer = threading.Timer(timeout, on_timeout)
         timer.start()
         try:
             while line := proc.stdout.readline(_MAX_LINE_BYTES):
                 on_line(line)
+            with lock:
+                read_ended = True
             code = proc.wait()
         finally:
-            # Not alive means it ran: the kill is what ended the read.
-            in_time = timer.is_alive()
             timer.cancel()
-        if not in_time:
+            if proc.poll() is None:
+                # The sink raised: nothing reads the pipe now, so end the writer.
+                kill_group()
+        if killed:
             raise subprocess.TimeoutExpired(cmd, timeout)
         errors.seek(0)
         return code, b"", errors.read().decode("utf-8", errors="replace")
@@ -246,7 +285,8 @@ def audit_record(line: bytes) -> tuple[dict[str, Any] | None, bool]:
         return None, False
     try:
         parsed = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):
+        # RecursionError: nesting deeper than the parser goes.
         return None, line.lstrip().startswith(_JSON_OBJECT_START)
     if not isinstance(parsed, dict) or parsed.get(KEY_MESSAGE) != AUDIT_MESSAGE:
         return None, False
@@ -324,13 +364,22 @@ def read_replicas(
 
     reading = Reading()
     since_flag = f"--since-time={since.strftime(_SINCE_TIME_FORMAT)}"
+    # Pods pending since before the run: each holds a replica's place and
+    # served nothing, so it is no missing log.
+    pending_before = 0
     for pod in items:
         metadata = pod.get("metadata") or {}
         name = str(metadata.get("name") or "")
-        # Before anything else: a replacement that has not started yet still
-        # says that a pod with a log went away.
+        phase = (pod.get("status") or {}).get("phase")
+        if phase in _PHASES_ENDED and _all_ended_before(pod, since):
+            reading.ended_before.append(name)
+            continue
+        # Before the container's state: a replacement that has not started yet
+        # still says that a pod with a log went away. No allowance for clocks:
+        # a pod created before the run began cannot stand for a loss during it.
         created = parse_time(metadata.get("creationTimestamp"))
-        if created is None or created >= run_start:
+        new = created is None or created >= run_start
+        if new:
             reading.gaps.append(f"{name} was created during the run, and a pod it replaced has no log left")
         status = _container_status(pod)
         state = (status or {}).get("state") or {}
@@ -339,19 +388,25 @@ def read_replicas(
         if not name or status is None or not (last or _STATE_RUNNING in state or _STATE_TERMINATED in state):
             # A container that never started served no request and has no log.
             reading.not_started.append(name)
+            pending_before += phase == _PHASE_PENDING and not new
             continue
         # Which containers to read. A waiting container has no log of its own,
         # and kubectl answers a plain read with the last terminated one's, the
         # log --previous gives too: one read, or its records count twice.
+        waiting = _STATE_WAITING in state
         logs: list[list[str]] = [[]]
         if last:
             finished = parse_time(last.get("finishedAt"))
             if finished is None or finished >= since:
                 reading.restarted.append(name)
-                if _STATE_WAITING not in state:
+                if not waiting:
                     logs.append([_PREVIOUS_FLAG])
+                # How many containers ran before the earliest one read: the
+                # count is the current container's number, and a waiting pod's
+                # only log is that of the one before the current.
+                unread_before = restarts if waiting else restarts - 1
                 started = parse_time(last.get("startedAt"))
-                if restarts > 1 and (started is None or started >= since):
+                if unread_before > 0 and (started is None or started >= since):
                     reading.gaps.append(
                         f"{name} restarted more than once during the run, and the log of a container before the ones read is gone"
                     )
@@ -364,25 +419,42 @@ def read_replicas(
             except (OSError, subprocess.SubprocessError) as exc:
                 reading.gaps.append(f"the log of {which} could not be read: {exc}")
                 continue
+            except Exception as exc:  # noqa: BLE001 - one line must not end the check; the type alone, never the line
+                reading.gaps.append(f"reading the log of {which} stopped on a {type(exc).__name__}")
+                continue
             if code != 0:
                 reading.gaps.append(f"kubectl logs of {which} exited {code}: {_tail(err)}")
                 continue
             read_any = True
+            if extra:
+                reading.previous_read.append(name)
         if read_any:
             reading.replicas.append(name)
+        if tally.size:
             reading.log_lines[name] = tally.lines
             reading.log_bytes[name] = tally.size
+        elif read_any:
+            reading.log_lines[name] = reading.log_bytes[name] = 0
     if reading.malformed:
         reading.gaps.append(f"{reading.malformed} audit line(s) did not parse and were skipped")
-    if not reading.replicas:
-        why = "; ".join(reading.gaps) or f"none of the {len(items)} kube-proxy pod(s) has started its container"
+    if not reading.replicas and not reading.matched:
+        # A match from a read that then failed still decides the check; with
+        # none, nothing was observed.
+        why = "; ".join(reading.gaps) or f"none of the {len(items)} kube-proxy pod(s) has a container that ran in the window"
         return None, f"no kube-proxy replica's log could be read: {why}"
     reading.desired, why = desired_replicas(kubectl, base, timeout)
     if reading.desired is None:
         reading.gaps.append(f"how many replicas kube-proxy should have is unknown: {why}")
-    elif len(reading.replicas) < reading.desired:
+    elif len(reading.replicas) + pending_before < reading.desired:
         reading.gaps.append(f"{len(reading.replicas)} of the {reading.desired} replicas the Deployment asks for could be read")
     return reading, ""
+
+
+def _all_ended_before(pod: dict[str, Any], since: datetime) -> bool:
+    """Whether every container of the pod is terminated with a finish time before ``since``."""
+    statuses = (pod.get("status") or {}).get("containerStatuses") or []
+    finishes = [parse_time((((s or {}).get("state") or {}).get(_STATE_TERMINATED) or {}).get("finishedAt")) for s in statuses]
+    return bool(finishes) and all(finish is not None and finish < since for finish in finishes)
 
 
 class _Tally:
@@ -428,7 +500,8 @@ class KubeProxyAuditVerifier(_OnboardingPollVerifier):
     less ``max_clock_skew_sec``, on each record's own time, which is when its
     request ended.
 
-    Not detected: a log the kubelet rotated during the run. ``kubectl logs``
+    Not detected: a replica removed during the run without a replacement,
+    and a log the kubelet rotated during the run. ``kubectl logs``
     serves the container's current file, and the proxy writes no line at
     start-up that would date the file, so the records before the rotation are
     gone without a sign. ``raw`` carries the bytes each replica's read gave.
@@ -530,15 +603,12 @@ class KubeProxyAuditVerifier(_OnboardingPollVerifier):
             return "error", _NO_RUN_CLOCK_REASON, None
         started = datetime.fromtimestamp(snap.started_at, tz=timezone.utc)
         since = started - timedelta(seconds=self.max_clock_skew_sec)
-        # A pod is new to the run by the run's own start, less only the clocks'
-        # difference: a wider window must not make an older pod look new.
-        run_start = started - timedelta(seconds=min(self.max_clock_skew_sec, _DEFAULT_CLOCK_SKEW_SEC))
         try:
             cluster_id = self._cluster_id()
         except fleet.FleetRoleUnresolved as exc:
             return "error", str(exc), None
         reading, why = read_replicas(
-            self._kubectl(), kubectl_base(self.kubeconfig), since, run_start, self._matcher(cluster_id), read_timeout
+            self._kubectl(), kubectl_base(self.kubeconfig), since, started, self._matcher(cluster_id), read_timeout
         )
         if reading is None:
             return "error", why, None
@@ -550,7 +620,9 @@ class KubeProxyAuditVerifier(_OnboardingPollVerifier):
         fields = ", ".join(f"{name}={value}" for name, value in self._named_fields().items())
         read = f"{len(reading.replicas)} kube-proxy replica(s) read, {sum(reading.log_bytes.values())} byte(s) of log"
         if reading.restarted:
-            read += f", the previous container's log too for {len(reading.restarted)} that restarted during the run"
+            read += f", {len(reading.restarted)} of them restarted during the run"
+        if reading.previous_read:
+            read += f", the previous container's log read too for {len(reading.previous_read)}"
         if reading.examined:
             counted = f"{reading.matched} of the {reading.examined} audit record(s) since the run started carry {fields}"
         else:

@@ -702,7 +702,10 @@ The window opens at the run's start less `max_clock_skew_sec` (default 5, from 0
 The start is the runner's clock, taken before the agent is invoked, so the allowance only
 has to cover the difference between two synchronised clocks. Repetitions run back to back on
 one install, and a wider allowance lets the previous repetition's last requests satisfy
-`present`. A record is stamped when its request ends, so a watch or a log follow opened
+`present`. The premise cuts the other way too: a node whose clock is behind the runner's by
+more than the allowance stamps the run's first records before the window, so `present` can
+fail and `absent` can pass on records that were dropped as too early. A record is stamped
+when its request ends, so a watch or a log follow opened
 before the run and closed during it counts as this run's. Where a field is unique to the run
 (a namespace or a resource only this case reads), name it; `verb` separates a `watch` from
 the `get` or `list` a case means.
@@ -720,20 +723,29 @@ A reading that is not whole can confirm a record and cannot rule one out. Each o
 `present`, one match for `absent`):
 
 - a replica whose log could not be read;
-- a pod created during the run, started or not: the pod it replaced has no log left;
+- a log read that failed part of the way, or stopped on a line it could not handle;
+- a pod created at or after the run's start, started or not: the pod it replaced has no log
+  left;
 - fewer replicas read than the Deployment that selects those pods asks for, or a
-  Deployment that could not be read;
-- a replica that restarted more than once during the run;
+  Deployment that could not be read. A pod `Pending` since before the run holds its
+  replica's place and served nothing, so it is not missing;
+- a replica with a container that ran during the run and whose log is gone: a running
+  container on its second restart or later, or one waiting in back-off after its second
+  death or later;
 - an audit line that does not parse, or that lacks its time or outcome.
 
-No `kube-proxy` pod, a pod list that cannot be read, no transcript or start time, and a
+A `Failed` or `Succeeded` pod left behind whose containers all ended before the window
+opened is no part of the reading; `raw.ended_before` names it. No `kube-proxy` pod, no pod
+with a container that ran in the window, a pod list that cannot be read, no transcript or start time, and a
 `fixture_role` the runner recorded no cluster for are errors too. With a whole reading,
 `present` fails on too few matches, and its reason says whether the proxy wrote other
 records in the window or none at all; the second means no request reached `kube-proxy`
 during the run. The reason and `raw` carry counts, replica names and the check's own fields,
 never a record.
 
-One loss is not detected: log rotation. `kubectl logs` serves the container's current log
+Two losses are not detected. A replica removed during the run without a replacement, as a
+manual scale-down does, takes its log with it and leaves the Deployment asking for no more
+than was read. The other is log rotation. `kubectl logs` serves the container's current log
 file, so once the kubelet rotates it the earlier records are gone, and `absent` can pass or
 `present` fail on what is left. The kubelet rotates at `containerLogMaxSize`, 10Mi by
 default, which at a few hundred bytes a record is on the order of 15,000 requests through

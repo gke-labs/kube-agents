@@ -31,6 +31,7 @@ import importlib.util
 import json
 import re
 import subprocess
+import time
 import tomllib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -92,13 +93,15 @@ def record(index: int = 0, at: datetime = IN_RUN, **changes) -> str:
 FORWARDED, REFUSED, UNAUTHENTICATED = 0, 1, 2
 
 
-def pod(name: str, *, created: datetime = LONG_AGO, restarts: int = 0, last: dict | None = None, state: dict | None = None) -> dict:
+def pod(
+    name: str, *, created: datetime = LONG_AGO, restarts: int = 0, last: dict | None = None, state: dict | None = None, phase: str = "Running"
+) -> dict:
     status = {"name": "kube-proxy", "restartCount": restarts, "state": state if state is not None else {"running": {}}}
     if last is not None:
         status["lastState"] = {"terminated": last}
     return {
         "metadata": {"name": name, "creationTimestamp": created.strftime("%Y-%m-%dT%H:%M:%SZ")},
-        "status": {"containerStatuses": [{"name": "istio-proxy", "restartCount": 0, "state": {"running": {}}}, status]},
+        "status": {"phase": phase, "containerStatuses": [{"name": "istio-proxy", "restartCount": 0, "state": {"running": {}}}, status]},
     }
 
 
@@ -280,7 +283,8 @@ def test_a_restarted_replicas_previous_log_is_read_and_the_reason_says_so(monkey
     kubectl = FakeKubectl([restarted, pod("kube-proxy-b")], {("kube-proxy-a", "previous"): [OTHER_LINES[1], record()]})
     result = grade(monkeypatch, _check(**ROUTE), kubectl)
     assert result.status == "pass", result.reason
-    assert "the previous container's log too for 1 that restarted during the run" in result.reason
+    assert "1 of them restarted during the run, the previous container's log read too for 1" in result.reason
+    assert result.raw["previous_read"] == ["kube-proxy-a"]
     assert result.raw["restarted"] == ["kube-proxy-a"]
     previous = [cmd for cmd in kubectl.log_calls() if "--previous" in cmd]
     assert [cmd[cmd.index("logs") + 1] for cmd in previous] == ["kube-proxy-a"]
@@ -329,17 +333,45 @@ def test_a_replica_created_during_the_run_leaves_a_gap(monkeypatch):
     assert absent.status == "error", absent.reason
 
 
-def test_a_replica_whose_container_never_started_is_not_read_and_leaves_a_gap(monkeypatch):
-    waiting = pod("kube-proxy-b", state={"waiting": {"reason": "ContainerCreating"}})
-    kubectl = FakeKubectl([pod("kube-proxy-a"), waiting], {"kube-proxy-a": [record()]})
-    result = grade(monkeypatch, _check(**ROUTE), kubectl)
+def test_a_pod_pending_since_before_the_run_is_not_read_and_is_no_gap(monkeypatch):
+    """It holds its replica's place and served nothing."""
+    pending = pod("kube-proxy-b", state={"waiting": {"reason": "ContainerCreating"}}, phase="Pending")
+    kubectl = FakeKubectl([pod("kube-proxy-a"), pending], {"kube-proxy-a": [record(REFUSED)]})
+    result = grade(monkeypatch, _check(expect="absent", **ROUTE), kubectl)
     assert result.status == "pass", result.reason
-    assert "1 of the 2 replicas the Deployment asks for could be read" in result.reason
     assert result.raw["not_started"] == ["kube-proxy-b"]
     assert [cmd[cmd.index("logs") + 1] for cmd in kubectl.log_calls()] == ["kube-proxy-a"]
-    quiet = FakeKubectl([pod("kube-proxy-a"), waiting], {"kube-proxy-a": [record(REFUSED)]})
-    for expect in ("present", "absent"):
-        assert grade(monkeypatch, _check(expect=expect, **ROUTE), quiet).status == "error"
+
+
+def test_a_pod_with_no_container_status_that_is_not_pending_holds_no_place(monkeypatch):
+    unknown = pod("kube-proxy-b", phase="Failed")
+    unknown["status"]["containerStatuses"] = []
+    kubectl = FakeKubectl([pod("kube-proxy-a"), unknown], {"kube-proxy-a": [record(REFUSED)]})
+    result = grade(monkeypatch, _check(expect="absent", **ROUTE), kubectl)
+    assert result.status == "error", result.reason
+    assert "1 of the 2 replicas the Deployment asks for could be read" in result.reason
+
+
+@pytest.mark.parametrize("phase", ["Failed", "Succeeded"])
+def test_a_leftover_pod_that_ended_before_the_run_is_no_part_of_the_reading(monkeypatch, phase):
+    ended = {"terminated": {"finishedAt": LONG_AGO.strftime("%Y-%m-%dT%H:%M:%SZ"), "exitCode": 137}}
+    leftover = pod("kube-proxy-old", state=ended, phase=phase)
+    leftover["status"]["containerStatuses"][0]["state"] = ended
+    kubectl = FakeKubectl([leftover, *TWO_REPLICAS], {"kube-proxy-a": [record(REFUSED)]}, desired=2, fail={"kube-proxy-old": (1, b"", "gone")})
+    result = grade(monkeypatch, _check(expect="absent", **ROUTE), kubectl)
+    assert result.status == "pass", result.reason
+    assert result.raw["ended_before"] == ["kube-proxy-old"]
+    assert [cmd[cmd.index("logs") + 1] for cmd in kubectl.log_calls()] == ["kube-proxy-a", "kube-proxy-b"]
+
+
+def test_a_failed_pod_that_ended_during_the_run_is_still_read(monkeypatch):
+    ended = {"terminated": {"finishedAt": IN_RUN.strftime("%Y-%m-%dT%H:%M:%SZ"), "exitCode": 137}}
+    evicted = pod("kube-proxy-old", state=ended, phase="Failed")
+    evicted["status"]["containerStatuses"][0]["state"] = ended
+    kubectl = FakeKubectl([evicted, *TWO_REPLICAS], {"kube-proxy-old": [record()]}, desired=2)
+    result = grade(monkeypatch, _check(expect="absent", **ROUTE), kubectl)
+    assert result.status == "fail", result.reason
+    assert result.raw["ended_before"] == []
 
 
 def test_a_replacement_that_has_not_started_still_says_a_pod_went_away(monkeypatch):
@@ -371,12 +403,18 @@ def test_an_unknown_replica_count_is_a_gap(monkeypatch, failure):
     assert "how many replicas kube-proxy should have is unknown" in result.reason
 
 
-def test_a_pod_created_shortly_before_the_run_is_not_new_under_a_wide_skew(monkeypatch):
-    """The window's width is for records; a pod is new by the run's own start."""
-    older = pod("kube-proxy-b", created=STARTED - timedelta(seconds=60))
+@pytest.mark.parametrize(("seconds_before", "skew"), [(60, 120), (1, 5), (1, 0)])
+def test_a_pod_created_before_the_run_is_not_new_whatever_the_skew(monkeypatch, seconds_before, skew):
+    """The skew is for records' times; a pod is new by the run's own start."""
+    older = pod("kube-proxy-b", created=STARTED - timedelta(seconds=seconds_before))
     kubectl = FakeKubectl([pod("kube-proxy-a"), older], {"kube-proxy-a": [record(REFUSED)]})
-    result = grade(monkeypatch, _check(expect="absent", max_clock_skew_sec=120, **ROUTE), kubectl)
+    result = grade(monkeypatch, _check(expect="absent", max_clock_skew_sec=skew, **ROUTE), kubectl)
     assert result.status == "pass", result.reason
+
+
+def test_a_pod_created_at_the_runs_start_is_new(monkeypatch):
+    kubectl = FakeKubectl([pod("kube-proxy-a"), pod("kube-proxy-b", created=STARTED)], {"kube-proxy-a": [record(REFUSED)]})
+    assert grade(monkeypatch, _check(expect="absent", **ROUTE), kubectl).status == "error"
 
 
 def test_a_crash_looping_container_is_read_once(monkeypatch):
@@ -387,8 +425,25 @@ def test_a_crash_looping_container_is_read_once(monkeypatch):
     result = grade(monkeypatch, _check(min_count=2, **ROUTE), kubectl)
     assert result.status == "fail", result.reason
     assert result.raw["matched"] == 1
-    assert result.raw["restarted"] == ["kube-proxy-a"]
+    assert result.raw["restarted"] == ["kube-proxy-a"] and result.raw["previous_read"] == []
+    assert "1 of them restarted during the run" in result.reason and "previous container" not in result.reason
     assert not [cmd for cmd in kubectl.log_calls() if "--previous" in cmd]
+
+
+@pytest.mark.parametrize("expect", ["present", "absent"])
+def test_a_crash_loop_in_back_off_after_its_second_death_leaves_a_gap(monkeypatch, expect):
+    """Waiting at restartCount 1, two containers have died and the one log left is the second's."""
+    looping = pod("kube-proxy-a", restarts=1, last=_terminated(IN_RUN, IN_RUN + timedelta(seconds=20)), state={"waiting": {"reason": "CrashLoopBackOff"}})
+    kubectl = FakeKubectl([looping, pod("kube-proxy-b")], {"kube-proxy-a": [record(REFUSED)]})
+    result = grade(monkeypatch, _check(expect=expect, **ROUTE), kubectl)
+    assert result.status == "error", result.reason
+    assert "restarted more than once during the run" in result.reason
+
+
+def test_a_running_container_at_its_first_restart_leaves_no_gap(monkeypatch):
+    restarted = pod("kube-proxy-a", restarts=1, last=_terminated(IN_RUN, IN_RUN + timedelta(seconds=20)))
+    kubectl = FakeKubectl([restarted, pod("kube-proxy-b")], {"kube-proxy-a": [record(REFUSED)]})
+    assert grade(monkeypatch, _check(expect="absent", **ROUTE), kubectl).status == "pass"
 
 
 def test_a_crash_loop_with_more_restarts_in_the_run_leaves_a_gap(monkeypatch):
@@ -601,6 +656,68 @@ def test_a_line_that_only_quotes_the_message_is_not_an_audit_line(monkeypatch):
     assert result.raw["malformed"] == 0 and result.raw["other_lines"] == len(QUOTING_LINES)
 
 
+# --- a read that fails part of the way ----------------------------------------
+
+
+class PartialKubectl(FakeKubectl):
+    """Hands over every staged line, then fails the read as ``fail_after`` says."""
+
+    def __init__(self, *args, fail_after, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fail_after = fail_after
+
+    def __call__(self, cmd, timeout, on_line=None):
+        result = super().__call__(cmd, timeout, on_line)
+        if "logs" not in cmd:
+            return result
+        if isinstance(self.fail_after, Exception):
+            raise self.fail_after
+        return self.fail_after
+
+
+@pytest.mark.parametrize("failure", [(1, b"", "stream reset"), subprocess.TimeoutExpired("kubectl", 30), RuntimeError("secret detail")])
+def test_records_read_before_every_read_failed_still_decide(monkeypatch, failure):
+    kubectl = PartialKubectl(TWO_REPLICAS, {"kube-proxy-a": [record()]}, fail_after=failure)
+    present = grade(monkeypatch, _check(**ROUTE), kubectl)
+    assert present.status == "pass", present.reason
+    assert "not a whole reading" in present.reason and "0 kube-proxy replica(s) read" in present.reason
+    absent = grade(monkeypatch, _check(expect="absent", **ROUTE), kubectl)
+    assert absent.status == "fail", absent.reason
+    assert absent.raw["log_lines"] == {"kube-proxy-a": 1}
+    assert "secret detail" not in present.reason + absent.reason
+    undecided = grade(monkeypatch, _check(min_count=2, **ROUTE), kubectl)
+    assert undecided.status == "error", undecided.reason
+
+
+def test_no_match_before_every_read_failed_is_an_error(monkeypatch):
+    kubectl = PartialKubectl(TWO_REPLICAS, {"kube-proxy-a": [record(REFUSED)]}, fail_after=(1, b"", "stream reset"))
+    for expect in ("present", "absent"):
+        result = grade(monkeypatch, _check(expect=expect, **ROUTE), kubectl)
+        assert result.status == "error", result.reason
+        assert "no kube-proxy replica's log could be read" in result.reason
+
+
+def test_an_exception_from_a_line_is_a_gap_named_by_its_type(monkeypatch):
+    def boom(record):
+        raise KeyError("a field of the record")
+
+    kubectl = FakeKubectl(TWO_REPLICAS, {"kube-proxy-a": [record()], "kube-proxy-b": []})
+    monkeypatch.setattr(kube_proxy_audit, "run_kubectl", kubectl)
+    since = STARTED - timedelta(seconds=SKEW_SEC)
+    reading, _ = kube_proxy_audit.read_replicas(kubectl, ["kubectl"], since, STARTED, boom, 30.0)
+    assert reading.replicas == ["kube-proxy-b"]
+    assert reading.gaps[0] == "reading the log of kube-proxy-a stopped on a KeyError"
+
+
+def test_a_line_nested_past_the_parsers_depth_is_malformed(monkeypatch):
+    deep = '{"msg":"k8s-api-proxy request","x":' + "[" * 100_000 + "]" * 100_000 + "}"
+    kubectl = FakeKubectl(TWO_REPLICAS, {"kube-proxy-a": [deep, record()]})
+    result = grade(monkeypatch, _check(**ROUTE), kubectl)
+    assert result.status == "pass", result.reason
+    assert result.raw["malformed"] == 1
+    assert grade(monkeypatch, _check(expect="absent", outcome="refused"), kubectl).status == "error"
+
+
 # --- a check that could not look ---------------------------------------------
 
 
@@ -647,7 +764,7 @@ def test_no_started_replica_is_an_error(monkeypatch):
     waiting = [pod(name, state={"waiting": {}}) for name in ("kube-proxy-a", "kube-proxy-b")]
     result = grade(monkeypatch, _check(expect="absent", **ROUTE), FakeKubectl(waiting))
     assert result.status == "error", result.reason
-    assert "none of the 2 kube-proxy pod(s) has started" in result.reason
+    assert "none of the 2 kube-proxy pod(s) has a container that ran in the window" in result.reason
 
 
 def test_a_kubectl_that_cannot_run_is_an_error(monkeypatch, tmp_path):
@@ -722,6 +839,50 @@ def test_a_real_read_counts_what_the_binary_prints(tmp_path, monkeypatch):
     result = _check(**ROUTE).verify(0.0)
     assert result.status == "pass", result.reason
     assert "1 of the 2 audit record(s)" in result.reason
+
+
+def test_a_read_that_ends_as_the_timer_fires_is_not_a_timeout(tmp_path, monkeypatch):
+    """The timer's callback runs after the read reached its end: nothing is killed and the read stands."""
+    fired = []
+
+    class LateTimer:
+        def __init__(self, interval, function):
+            self.function = function
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            self.function()
+            fired.append(True)
+
+    monkeypatch.setattr(kube_proxy_audit.threading, "Timer", LateTimer)
+    _fake_binary(tmp_path, monkeypatch, "echo one\n")
+    lines: list[bytes] = []
+    assert kube_proxy_audit.run_kubectl(["kubectl", "logs"], 30.0, lines.append)[0] == 0
+    assert fired and lines == [b"one\n"]
+
+
+def test_a_grandchild_holding_the_pipe_is_killed_with_the_group(tmp_path, monkeypatch):
+    _fake_binary(tmp_path, monkeypatch, "echo one; sleep 30 &\nexit 0\n")
+    lines: list[bytes] = []
+    began = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        kube_proxy_audit.run_kubectl(["kubectl", "logs"], 0.5, lines.append)
+    assert time.monotonic() - began < 10
+    assert lines == [b"one\n"]
+
+
+def test_a_sink_that_raises_ends_the_process(tmp_path, monkeypatch):
+    _fake_binary(tmp_path, monkeypatch, "echo one; exec sleep 30\n")
+
+    def boom(line):
+        raise KeyError("x")
+
+    began = time.monotonic()
+    with pytest.raises(KeyError):
+        kube_proxy_audit.run_kubectl(["kubectl", "logs"], 30.0, boom)
+    assert time.monotonic() - began < 10
 
 
 # --- what the result carries -------------------------------------------------
