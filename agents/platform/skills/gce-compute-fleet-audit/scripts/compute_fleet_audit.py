@@ -2311,7 +2311,7 @@ def collect_project(project: str, *, run: RunFn = default_run) -> dict | None:
                         # The first log read leads the record, ahead of the two list
                         # reads, where it fits whole with the count of the reads after
                         # it: a clipped record keeps its first part whole and counts the
-                        # rest. A read that names hundreds of groups does not fit, and
+                        # rest. A read of many long group names (about 28) does not fit, and
                         # the record keeps its run order.
                         first_command = lines.pages[0][0]
                         if len(first_command) <= MAX_COMMAND_CHARS - JOIN_TAIL_BUDGET_CHARS:

@@ -3923,6 +3923,20 @@ class ConntrackInCollectProjectTest(unittest.TestCase):
         self.assertTrue(record["command"].startswith("gcloud compute instances list"), record["command"][:80])
         self.assertIn("more read(s) of the same shape", record["command"])
 
+    def test_a_first_log_read_that_fits_the_limit_but_not_the_count_does_not_lead(self):
+        """A first log read of about 1,980 characters fits the report tool's limit
+        but not with the count of the reads after it: leading it would clip the count."""
+        nodes = []
+        for index in range(cf.CONNTRACK_GROUPS_PER_READ):
+            pool = f"long-node-pool-name-for-the-probexxx-{index:02d}"
+            nodes.append(gke_node(f"gke-fleet-cluster-{pool}-{index:08x}-aaaa", cluster="fleet-cluster", pool=pool))
+        entry, issued = self.collect(self.responses(nodes=nodes, entries=[conntrack_entry(nodes[0]["name"])]))
+        first = next(argv for argv in issued if argv[1:3] == ["logging", "read"] and cf.CONNTRACK_FULL_TEXT in argv[3])
+        self.assertGreater(len(shlex.join(first)), cf.MAX_COMMAND_CHARS - cf.JOIN_TAIL_BUDGET_CHARS)
+        self.assertLessEqual(len(shlex.join(first)), cf.MAX_COMMAND_CHARS)
+        (record,) = [c for c in entry["commands"] if c["check"] == cf.CONNTRACK_SLUG]
+        self.assertTrue(record["command"].endswith("more read(s) of the same shape"), record["command"][-60:])
+
     def test_a_read_that_fails_leaves_every_group_after_it_unread(self):
         nodes = [pool_node(i) for i in range(cf.CONNTRACK_GROUPS_PER_READ * 2 + 10)]
         failed = run_of(1, "", "ERROR: DEADLINE_EXCEEDED")
