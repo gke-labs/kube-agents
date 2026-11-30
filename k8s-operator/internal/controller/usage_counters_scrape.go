@@ -390,7 +390,7 @@ var (
 	// has none). The vocabulary lives in four places: the broker's own, the
 	// summary script's BROKER_SUBCOMMANDS (held to the broker's by its
 	// GatewayCopyTest), the A2A gateway's usageSummaryBrokerSubcommands in
-	// a2a/gateway/feedback_summary.go (held to the script's by the same test;
+	// a2a/lib/feedbacksummary/summary.go (held to the script's by the same test;
 	// it is the chat block's audit vocabulary, so a word missing there has a
 	// cluster named after it refuse the block), and this one, which
 	// tests/test_usage_counters_series_names.py holds to the broker's along

@@ -483,7 +483,7 @@ class UsageCountersSeriesNamesTest(unittest.TestCase):
         max_items = int(re.search(r"\+kubebuilder:validation:MaxItems=(\d+)", field).group(1))
         poller = (_REPO_ROOT / "k8s-operator" / "internal" / "controller" / "usage_counters_poller.go").read_text()
         operator = int(re.search(r"^\s*usageTopToolsShown\s*=\s*(\d+)", poller, re.M).group(1))
-        gateway_go = (_REPO_ROOT / "a2a" / "gateway" / "feedback_summary.go").read_text()
+        gateway_go = (_REPO_ROOT / "a2a" / "lib" / "feedbacksummary" / "summary.go").read_text()
         gateway = int(re.search(r"^\s*usageTopToolsShown\s*=\s*(\d+)", gateway_go, re.M).group(1))
         import feedback_summary as fs
 
