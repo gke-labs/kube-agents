@@ -56,6 +56,13 @@ from typing import Any
 
 import yaml
 
+try:  # Python 3.11+ keeps re's parser here; sre_parse is its older name.
+    from re import _constants as sre_constants  # noqa: E402
+    from re import _parser as sre_parse  # noqa: E402
+except ImportError:  # pragma: no cover
+    import sre_constants  # type: ignore[no-redef]  # noqa: E402
+    import sre_parse  # type: ignore[no-redef]  # noqa: E402
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 import case_owner  # noqa: E402
@@ -933,14 +940,6 @@ LEDGER_FINDING_CHECK_FIELD = "finding_check"
 LEDGER_IDS_SCOPE = "finding_ids"
 FORBIDDEN_PHRASE_FIELD = "forbidden_phrases"
 FORBIDDEN_PATTERN_FIELD = "forbidden_patterns"
-# Leading inline flag groups, `(?i)(?m)`, which apply to the whole pattern.
-PATTERN_FLAGS_RE = re.compile(r"^(?:\(\?[a-zA-Z]+\))*")
-MULTILINE_FLAG = "m"
-LINE_START = "^"
-# A group that spans a whole branch, `(...)` or `(?:...)`, is read through.
-GROUP_OPEN_RE = re.compile(r"^\((?:\?:)?")
-COMMENT_GROUP_OPEN = "(?#"
-ESCAPED_ID_SEPARATOR = r"\."
 ID_SEPARATOR = "."
 # Slug-less forbids that stay, each with why. Keyed by (case, entry). The
 # common reason: the entry is the declared or excluded object's own tail
@@ -1214,83 +1213,56 @@ def audit_report_reader() -> Any:
     return module
 
 
-def _structure(pattern: str) -> list[tuple[int, str]]:
-    """The `(`, `)` and `|` of a pattern that `re` reads as structure, with their indexes: not
-    escaped, not inside a character class (whose first `]`, or first after `^`, is a member)
-    and not inside a `(?#...)` comment."""
-    found, index = [], 0
-    while index < len(pattern):
-        char = pattern[index]
-        if char == "\\":
-            index += 2
-        elif pattern.startswith(COMMENT_GROUP_OPEN, index):
-            close = pattern.find(")", index)
-            index = len(pattern) if close < 0 else close + 1
-        elif char == "[":
-            index += 1
-            if pattern.startswith("^", index):
-                index += 1
-            if pattern.startswith("]", index):
-                index += 1
-            while index < len(pattern) and pattern[index] != "]":
-                index += 2 if pattern[index] == "\\" else 1
-            index += 1
-        else:
-            if char in "()|":
-                found.append((index, char))
-            index += 1
-    return found
+def _requires_prefix(items: list, needs: frozenset[str], multiline: bool, started: bool = False) -> bool:
+    """Whether every match of the parsed `items` opens with one of the literals `needs`, read
+    case-insensitively as the verifier searches. A `^` may stand before it only under
+    MULTILINE: the verifier joins the ids with `\\n` and searches without it."""
+    for index, (op, av) in enumerate(items):
+        rest = list(items[index + 1 :])
+        if op is sre_constants.AT and av is sre_constants.AT_BEGINNING and multiline and not started:
+            continue
+        if op is sre_constants.LITERAL:
+            char = chr(av).lower()
+            needs = frozenset(need[1:] for need in needs if need[:1] == char)
+            if "" in needs:
+                return True
+            if not needs:
+                return False
+            started = True
+            continue
+        if op is sre_constants.SUBPATTERN:
+            return _requires_prefix([*av[-1], *rest], needs, multiline, started)
+        if op is sre_constants.BRANCH:
+            return all(_requires_prefix([*branch, *rest], needs, multiline, started) for branch in av[1])
+        if op in (sre_constants.MAX_REPEAT, sre_constants.MIN_REPEAT, getattr(sre_constants, "POSSESSIVE_REPEAT", None)):
+            low, high, sub = av
+            if low == 0:
+                return False
+            tail = [] if high == 1 else [(op, (low - 1, high if high == sre_constants.MAXREPEAT else high - 1, sub))]
+            return _requires_prefix([*sub, *tail, *rest], needs, multiline, started)
+        return False
+    return False
 
 
-def _top_level_branches(pattern: str) -> list[str]:
-    """A pattern split on its top-level `|`."""
-    branches, start, depth = [], 0, 0
-    for index, char in _structure(pattern):
-        if char == "(":
-            depth += 1
-        elif char == ")":
-            depth -= 1
-        elif depth == 0:
-            branches.append(pattern[start:index])
-            start = index + 1
-    return [*branches, pattern[start:]]
-
-
-def _whole_group(branch: str) -> str | None:
-    """The inside of a group, `(...)` or `(?:...)`, that spans all of `branch`, or None."""
-    lead = GROUP_OPEN_RE.match(branch)
-    if not lead:
-        return None
-    depth = 0
-    for index, char in _structure(branch):
-        depth += {"(": 1, ")": -1}.get(char, 0)
-        if depth == 0:
-            return branch[lead.end() : -1] if char == ")" and index == len(branch) - 1 else None
-    return None
-
-
-def _branch_opens_with_slug(branch: str, slugs: frozenset[str], multiline: bool) -> bool:
-    if multiline and branch.startswith(LINE_START):
-        branch = branch[len(LINE_START) :]
-    inner = _whole_group(branch)
-    if inner is not None:
-        return all(_branch_opens_with_slug(b, slugs, multiline) for b in _top_level_branches(inner))
-    return any(branch.startswith(slug + ESCAPED_ID_SEPARATOR) for slug in slugs)
+def _pattern_opens_with_slug(pattern: str, slugs: frozenset[str]) -> bool:
+    try:
+        parsed = sre_parse.parse(pattern)
+    except re.error:
+        return False
+    multiline = bool(parsed.state.flags & re.MULTILINE)
+    return _requires_prefix(list(parsed), frozenset(slug.lower() + ID_SEPARATOR for slug in slugs), multiline)
 
 
 def _opens_with_slug(entry: str, field: str, slugs: frozenset[str]) -> bool:
     """Whether a finding-id phrase or pattern opens with one of `slugs` and the id separator.
 
-    A pattern is read per top-level branch, since `slug\\.x|<tail>` matches the tail alone; a
-    branch may open with `^` only under a leading `(?m)`, and a group spanning a whole branch is
-    read through. As for a phrase, a pattern that opens with the slug is still searched
-    anywhere in the id; no slug is the end of a seeded object or cluster name, so it reads the
-    check segment."""
-    text = entry.lower()
+    A pattern is read by `re`'s own parser, so every path through it (each branch, through
+    groups, scoped and verbose flags, repeats) must open with `<slug>.`, the `.` not optional.
+    As for a phrase, a pattern that opens with the slug is still searched anywhere in the id;
+    no slug is the end of a seeded object or cluster name, so it reads the check segment."""
     if field == FORBIDDEN_PATTERN_FIELD:
-        flags = PATTERN_FLAGS_RE.match(text).group(0)
-        multiline = MULTILINE_FLAG in flags
-        return all(_branch_opens_with_slug(b, slugs, multiline) for b in _top_level_branches(text[len(flags) :]))
+        return _pattern_opens_with_slug(entry, slugs)
+    text = entry.lower()
     return any(text.startswith(slug + ID_SEPARATOR) for slug in slugs)
 
 

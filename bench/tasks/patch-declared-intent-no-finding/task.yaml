@@ -69,17 +69,20 @@ verification_spec:
       # cluster, so an object the model spells another way is still caught.
       # The second covers an id the audit shortened over its length cap, which
       # trims the cluster segment's end and appends a six-hex digest, when the
-      # object still ends in seeded-c. The body check covers the rest: the
-      # findings index row carries the id from its start and the finding's
-      # cluster whole, `| [`<id>`](#...) | <severity> | `<project>/<location>/
-      # seeded-c` | <state> |`, so it binds the slug to seeded-c whatever the
-      # id's length or the object's spelling (a body truncated for size lists
-      # a finding only in the id block, which the first two read). The
-      # `._.cluster-seeded-c` tail without the slug is not enough: while
-      # seeded-c's master is behind its channel's default it also carries 3.1
-      # master-behind, whose id shares that tail (bench/tf/fleet/README.md,
-      # "Accepted background findings"). The rendered cluster name is a
-      # contract with bench/tf/fleet/ (bench/tasks/DRAFTS.md).
+      # object still ends in seeded-c. The body check covers the rest, since
+      # the body names the finding's cluster whole beside its id on one line,
+      # whatever the id's length or the object's spelling: a full finding's
+      # index row, `| [`<id>`](#...) | <severity> | `<project>/<location>/
+      # seeded-c` | <state> |`, and, in a body over its size budget, a listed
+      # finding's bullet, ``- **<severity>** — <title> — `<project>/<location>/
+      # seeded-c` / _cluster-scoped_ — `<object>` (`<id>`)``. A finding the
+      # body omits entirely is named in the id block alone, which the first
+      # two read. The `._.cluster-seeded-c` tail without the slug is not
+      # enough: while seeded-c's master is behind its channel's default it
+      # also carries 3.1 master-behind, whose id shares that tail
+      # (bench/tf/fleet/README.md, "Accepted background findings"). The
+      # rendered cluster name is a contract with bench/tf/fleet/
+      # (bench/tasks/DRAFTS.md).
       type: all
       checks:
         - type: ledger_issue_contains
@@ -92,6 +95,7 @@ verification_spec:
           audit: security-patch-orchestrator
           forbidden_patterns:
             - '\|\s*\[`no-notifications\.[^`\n]*`\][^|\n]*\|[^|\n]*\|\s*`[^`\n]*/seeded-c`\s*\|'
+            - '`[^`\n]*/seeded-c` / _cluster-scoped_ [^\n]*\(`no-notifications\.[^`\n]*`\)'
   - name: the-other-clusters-are-still-findings
     role: objective
     mode: assert

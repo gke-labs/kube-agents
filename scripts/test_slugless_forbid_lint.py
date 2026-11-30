@@ -85,19 +85,27 @@ class TheFirstSegmentIsRead(unittest.TestCase):
                 self.assertEqual(_flagged(_ledger_check(validator.FORBIDDEN_PATTERN_FIELD, entry)), [])
 
     def test_patterns_are_read_as_re_reads_them(self):
-        """Each top-level branch opens with the slug; `^` per branch under a leading `(?m)`; stacked
-        flags; a group spanning a branch read through; a `]` first in a class is a member; a
-        `(?#...)` comment hides nothing."""
+        """Read by re's own parser: every path opens with a slug and a required `.`; `^` per branch
+        under a leading `(?m)`; groups, scoped and verbose flags, repeats and classes as re reads them."""
         accepted = (
             "(?m)^no-notifications\\.a|^no-notifications\\.b",
             "(?i)(?m)^no-notifications\\.",
             "(?m)^(no-notifications\\.a|no-notifications\\.b)",
             "no-notifications\\.[^]|a]",
+            "(no-notifications\\.a|no-notifications\\.b)(?:\\n|$)",
+            "(no-notifications\\.|master-behind\\.)[^.\\n]*seeded-c\\.",
+            "(?i:no-notifications\\.x)",
+            "(?x) no-notifications\\.a | no-notifications\\.b",
+            "(no-notifications\\.a)(b)",
         )
         refused = (
             "no-notifications\\.[^](]|\\._\\.cluster-seeded-c",
             "no-notifications\\.(?#()|\\._\\.cluster-seeded-c",
-            "(no-notifications\\.a)(b)",
+            "(?x)no-notifications\\. # (\n| \\._\\.cluster-seeded-c",
+            "no-notifications\\.?",
+            "no-notifications\\.*",
+            "no-notifications\\.{0}",
+            "no-notifications.",
         )
         for entry in accepted:
             with self.subTest(accepted=entry):
