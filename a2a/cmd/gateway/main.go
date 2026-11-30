@@ -659,6 +659,6 @@ func logSessionHarnessRefused(log *slog.Logger, cfg *gateway.Config) {
 	if cfg.SessionHarnessRefused == "" {
 		return
 	}
-	log.Error("A2A_SESSION_HARNESS names a harness this gateway doesn't spawn sessions for; session pods run the default harness (claude-code)",
+	log.Error("A2A_SESSION_HARNESS names a harness this gateway doesn't spawn sessions for; session pods run the default harness (core-agent)",
 		"harness", cfg.SessionHarnessRefused)
 }

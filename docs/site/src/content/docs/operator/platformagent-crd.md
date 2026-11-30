@@ -245,7 +245,7 @@ here; add the key to the agent Secret and restart the pod.
 
 ### `spec.harness.sessionWorker`
 
-`type` names the harness the session pods' worker image runs. Absent is `claude-code`, which is also the only value the CRD accepts today. Leave it out for Claude Code.
+`type` names the harness the session pods' worker image runs. Absent is `core-agent`, the harness the worker image carries; leave it out for core-agent. `claude-code` is still accepted so an existing install validates, but the worker image no longer carries it: the gateway runs its session pods on `core-agent`, as described below.
 
 The operator passes a set value to the gateway as `A2A_SESSION_HARNESS`, so an install without it keeps the gateway it had. Setting or removing a supported value rolls the A2A gateway once. The gateway passes it to each session pod it spawns as `A2A_HARNESS`.
 
