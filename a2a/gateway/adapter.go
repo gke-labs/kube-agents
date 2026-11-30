@@ -744,6 +744,13 @@ type ConversationState struct {
 	SubmittedAt time.Time
 	Age         time.Duration
 	Detached    bool
+	// Canceled is the record's word that the gateway canceled TaskID
+	// (TaskRef.Canceled), active or not: the relay mutes such a task's end
+	// and reports it canceled, whatever its stream says. StatusMsgID is the
+	// active task's rolling line, the message id the relay edits; "" when
+	// TaskID isn't the active task.
+	Canceled    bool
+	StatusMsgID string
 	// ExecutorState is the state the task's stream shows -- "" when the
 	// stream has no events for it at all (no executor has touched it),
 	// otherwise the latest status event's state, which for a stream that
@@ -768,6 +775,12 @@ type ConversationState struct {
 	TerminalSource TerminalSource
 	Result         string
 	Reason         string
+	// CardStopText and CardStop are a final task's card-stop result, read
+	// off its result artifact as the relay's observeCardStop reads it: the
+	// gateway's text for it and the cardStop part. A door shows them as a
+	// canceled task's one artifact. Empty when the result carries none.
+	CardStopText string
+	CardStop     *lib.Part
 	// Activity is the task's tool-call trace as the stream holds it: the
 	// data part of every part of the activity artifact, in arrival order
 	// (stream order for an executor that appends to one artifact id),

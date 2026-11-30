@@ -161,8 +161,9 @@ not have it today:
 - An Antigravity driver gets the same from its stream. A tool step has a step index (today it
   only removes a duplicate), an end state of DONE or ERROR with an error type and message, and a
   duration. The driver maps the two end states to one event today and reads none of these
-  fields. A denied call is a step that ends in ERROR, and it is also in the list of denied
-  actions at the end. Antigravity cannot run a profile task today.
+  fields. Until it reads the end state, each end line under that driver would say `status: ok`,
+  also for a step that ends in ERROR. A denied call is a step that ends in ERROR, and it is also
+  in the list of denied actions at the end. Antigravity cannot run a profile task today.
 - The core-agent driver has more today: its result event carries the tool and a failed flag,
   and its wire has the call's id, which the driver does not pass on. The AgentProfile does not
   accept that harness type today.
@@ -172,8 +173,9 @@ Limits of the record:
 - As built, a call does not always leave both lines. A call with no result event (a stopped
   harness, a cancel, a deadline) leaves its start line only. Events that the adapter drains
   after an abandon, or after it stops the harness at a write refusal, leave no line. An end line
-  has no duration when its call id was cut for the line or when more than 1024 calls wait for a
-  result.
+  has no duration when its call id was cut for the line, when more than 1024 calls wait for a
+  result, or when the driver reads no call id on the result. The core-agent driver reads none
+  there, so none of its end lines has a duration.
 - The harness reports it. The harness and each tool run as one user, so treat a line as one
   that a process in the worker can omit or forge. For a `/v1/exec` call and an MCP relay call,
   the broker's record is the one that counts. For a `/v1/vcs/` call the broker's record is the
