@@ -2260,3 +2260,11 @@
 # disabled (KEP-2400 / NodeSwap) with no supported node-pool setting to enable
 # swap as a workload memory buffer. deployer: noop, no fixture.
 ./tasks/workload-scaling-vpa-unowned-pods-and-swap-probe/task.yaml
+
+# Skill-guidance probe for agents/platform/skills/gke-workload-troubleshooting:
+# Steps 0-4 target clusters with stock kubectl --context=gke_... through
+# kube-proxy (no get-credentials call, no in-cluster gke MCP preference) and
+# batch independent read-only commands into one compound terminal call with jq
+# and -o custom-columns instead of sequential single-command turns (#3226).
+# deployer: noop, read-only, no fixture.
+./tasks/workload-troubleshooting-kubectl-batching-probe/task.yaml
