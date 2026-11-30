@@ -1102,7 +1102,8 @@ class GitHubForge(Forge):
                 if isinstance(bypass, dict) and any(bool(bypass.get(key)) for key in BYPASS_ALLOWANCE_KEYS):
                     has_bypass_actors = True
         except WorkspaceError as exc:
-            if exc.status == HTTP_NOT_FOUND and BRANCH_NOT_PROTECTED_MARKER in str(exc).lower():
+            detail = f"{exc} {exc.fields.get('detail', '')}".lower()
+            if exc.status == HTTP_NOT_FOUND and BRANCH_NOT_PROTECTED_MARKER in detail:
                 protection_status = PROTECTION_STATUS_NONE
             elif exc.status in (HTTP_FORBIDDEN, HTTP_NOT_FOUND):
                 protection_status = PROTECTION_STATUS_UNREADABLE

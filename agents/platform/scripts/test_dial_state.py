@@ -615,6 +615,20 @@ class MergeBlockerTest(DialCase):
         self.assertNotIn("merge_blocker", self.row())
         self.assertNotIn("note", self.row())
 
+    def test_closed_stop_pr_restores_merge_blocker_on_active_row(self):
+        blocker = "Won't merge on its own: main needs 1 approval from CODEOWNERS"
+        dial_state.write_repo(
+            "no-pdb", KEY, {"on": True, "state": "on", "url": REPO, "set_at": REQUESTED, "merge_blocker": blocker}
+        )
+        self.answer = [{"repo": REPO, "state": "proposed", "pr": f"{REPO}/pull/37", "number": 37}]
+        self.assertTrue(self.request(dial_state.ACTION_STOP)["ok"])
+        self.check_answer = "closed"
+        dial_state.refresh_pending([("no-pdb", KEY, dial_state.read_state()["kinds"]["no-pdb"][KEY])])
+        row = self.row()
+        self.assertEqual(row["state"], "on")
+        self.assertEqual(row["merge_blocker"], blocker)
+        self.assertEqual(row["note"], blocker)
+
 
 if __name__ == "__main__":
     unittest.main()

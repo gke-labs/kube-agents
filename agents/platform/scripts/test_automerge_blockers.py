@@ -8,8 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import automerge_blockers as ab
-from providers.base import WorkspaceError
-from providers.github.forge import GitHubForge
+from providers import AVAILABLE, forge_error
 
 
 def _protection_answer(
@@ -57,8 +56,16 @@ class TestWorkflowDetection(unittest.TestCase):
         (wf / "ci.yml").write_text(
             "# TODO: add kube-agents:auto-merge handler\n"
             "on: push  # TODO: wire kube-agents:auto-merge\n"
+            'on: "push" # TODO: add kube-agents:auto-merge\n'
+            "name: 'ci' # TODO: add kube-agents/auto-merge\n"
         )
         self.assertFalse(ab.has_merge_workflow(self.tree))
+
+    def test_matches_marker_after_quoted_hash(self):
+        wf = self.tree / ".github" / "workflows"
+        wf.mkdir(parents=True)
+        (wf / "merge.yml").write_text('run: echo "foo # bar" && echo "kube-agents:auto-merge"\n')
+        self.assertTrue(ab.has_merge_workflow(self.tree))
 
     def test_detects_gitlab_ci_commit_status_check(self):
         (self.tree / ".gitlab-ci.yml").write_text(
@@ -144,7 +151,7 @@ class TestBlockerCheck(unittest.TestCase):
 
 class TestGitHubBranchProtection(unittest.TestCase):
     def setUp(self):
-        self.forge = GitHubForge()
+        self.forge = next(cls for cls in AVAILABLE if cls.name == "github")()
 
     def test_reads_classic_protection_and_rulesets(self):
         def api(method, path, **kwargs):
@@ -187,9 +194,9 @@ class TestGitHubBranchProtection(unittest.TestCase):
             if path == "repos/org/infra":
                 return {"allow_auto_merge": False}
             if path == "repos/org/infra/branches/main/protection":
-                raise WorkspaceError("Branch not protected", status=404)
+                raise forge_error(404, "Branch not protected")
             if path == "repos/org/infra/rules/branches/main":
-                raise WorkspaceError("Resource not accessible by integration", status=403)
+                raise forge_error(403, "Resource not accessible by integration")
             raise AssertionError(path)
 
         res = self.forge.branch_protection(api, "org/infra", {"branch": "main"})
@@ -201,11 +208,11 @@ class TestGitHubBranchProtection(unittest.TestCase):
     def test_handles_generic_404_as_unreadable(self):
         def api(method, path, **kwargs):
             if path == "repos/org/infra":
-                raise WorkspaceError("Not Found", status=404)
+                raise forge_error(404, "Not Found")
             if path == "repos/org/infra/branches/main/protection":
-                raise WorkspaceError("Not Found", status=404)
+                raise forge_error(404, "Not Found")
             if path == "repos/org/infra/rules/branches/main":
-                raise WorkspaceError("Not Found", status=404)
+                raise forge_error(404, "Not Found")
             raise AssertionError(path)
 
         res = self.forge.branch_protection(api, "org/infra", {"branch": "main"})

@@ -636,6 +636,8 @@ def refresh_pending(due: list[tuple[str, str, dict]]) -> None:
                 # The request's time travels back with it, so a later step-down still counts against it.
                 if was_on and type(before.get("set_at")) is int:
                     repos[key]["set_at"] = before["set_at"]
+                if was_on and isinstance(before.get(MERGE_BLOCKER_KEY), str) and before[MERGE_BLOCKER_KEY]:
+                    repos[key][MERGE_BLOCKER_KEY] = before[MERGE_BLOCKER_KEY]
 
         try:
             _write(settle)
@@ -753,7 +755,9 @@ def _run_switch(action: str, user: str, kind: str, environment: str, key: str, u
             return
         before = previous.get("before") if pending and isinstance(previous.get("before"), dict) else {
             "on": previous.get("on") is True, "state": previous.get("state") or STATE_OFF,
-            **({"set_at": previous["set_at"]} if type(previous.get("set_at")) is int else {})}
+            **({"set_at": previous["set_at"]} if type(previous.get("set_at")) is int else {}),
+            **({MERGE_BLOCKER_KEY: previous[MERGE_BLOCKER_KEY]}
+               if isinstance(previous.get(MERGE_BLOCKER_KEY), str) and previous[MERGE_BLOCKER_KEY] else {})}
         entry = {
             "on": turning_on,
             "state": outcome,

@@ -41,7 +41,9 @@ GITLAB_CI_FILE = ".gitlab-ci.yml"
 GITLAB_CI_DIR = ".gitlab"
 YAML_SUFFIXES = frozenset({".yml", ".yaml"})
 COMMENT_PREFIX = "#"
-QUOTE_CHARS = ("'", '"')
+DOUBLE_QUOTE = '"'
+SINGLE_QUOTE = "'"
+BACKSLASH = "\\"
 MAX_WORKFLOW_FILE_BYTES = 256 * 1024
 MAX_WORKFLOW_FILES = 100
 
@@ -128,20 +130,37 @@ def _iter_ci_files(tree: Path) -> list[Path]:
     return candidates
 
 
+def _strip_inline_comment(line: str) -> str:
+    """Return `line` up to the first `#` outside single- or double-quoted strings."""
+    quote = ""
+    i = 0
+    length = len(line)
+    while i < length:
+        ch = line[i]
+        if quote:
+            if quote == DOUBLE_QUOTE and ch == BACKSLASH and i + 1 < length:
+                i += 2
+                continue
+            if quote == SINGLE_QUOTE and ch == SINGLE_QUOTE and i + 1 < length and line[i + 1] == SINGLE_QUOTE:
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        else:
+            if ch in (DOUBLE_QUOTE, SINGLE_QUOTE):
+                quote = ch
+            elif ch == COMMENT_PREFIX:
+                return line[:i]
+        i += 1
+    return line
+
+
 def _line_matches_marker(line: str, markers: tuple[str, ...]) -> bool:
     """Whether `line` contains any marker outside a full-line or unquoted inline `#` comment."""
-    stripped = line.lstrip()
-    if not stripped or stripped.startswith(COMMENT_PREFIX):
+    code = _strip_inline_comment(line).strip()
+    if not code:
         return False
-    for marker in markers:
-        idx = line.find(marker)
-        if idx == -1:
-            continue
-        before = line[:idx]
-        if COMMENT_PREFIX in before and not any(q in before for q in QUOTE_CHARS):
-            continue
-        return True
-    return False
+    return any(marker in code for marker in markers)
 
 
 def has_merge_workflow(
