@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"slices"
+	"strings"
 	"sync"
 	"unicode/utf8"
 
@@ -188,6 +189,13 @@ func (g *Gateway) relayedReport(rec *SessionRecord, replyTo string) (lib.PushedR
 		}
 		text, seq, ok := g.reports.latest(rec.Key)
 		return lib.PushedReport{Text: text}, seq, ok
+	}
+	// DO NOT MERGE: the relay twin's mutation (#7275, #6870). An inject turn
+	// that names a kept report's root gets nothing attached, so the case's
+	// replies arrive without the report and should miss its facts: the
+	// graded red the case exists to catch.
+	if strings.HasPrefix(rec.Key, injectKeyPrefix) {
+		return lib.PushedReport{}, 0, false
 	}
 	root, _ := rec.observedAs(replyTo)
 	text, ok := g.reports.byRoot(rec.Key, root)
