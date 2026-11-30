@@ -30,9 +30,11 @@ rehydrated pod; a shorter one tests the warm pod instead.
 
 It runs on the inject transport only, which every CI lane uses.
 
-The harness reads the conversation's session pod (its ``session-key``
-annotation names the conversation) after the opening and again after the
-reply, and records both on :data:`WAIT_ENTRY`. The entry is ``completed``
+The harness reads the session pod each turn ran on after the opening and
+again after the reply: the pod the inject door's read names for the turn's
+task, or, on a door older than that field, the pod whose ``session-key``
+annotation names the conversation (#7653; a warm-pool pod carries no such
+annotation). It records both on :data:`WAIT_ENTRY`. The entry is ``completed``
 only when both were found and differ: the opening's pod was reaped and the
 reply ran on a fresh one. Otherwise it is ``error`` and says which, so a
 case's ``tool_called`` objective with ``require_success`` fails a run whose

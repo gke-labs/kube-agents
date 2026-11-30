@@ -2621,17 +2621,32 @@ func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, re
 // they were delegated. Empty, not nil, when the chain delegated nothing, so
 // the wire tells "none" from "unknown"; nil only when taskID is unknown.
 // turnSessionPod is the session pod that ran taskID, a task rec owns: the
-// record's pod when the task was published to it, "" when it went elsewhere
-// (the platform, or a pod the conversation has since replaced), and nil for
-// a task rec doesn't own, so a read never yields a pod for another
-// conversation's task (#7653).
+// record's pod when the turn's latest front-door task was published to it,
+// "" when it went elsewhere (the platform, or a pod the conversation has
+// since replaced), and nil for a task rec doesn't own, so a read never yields
+// a pod for another conversation's task (#7653).
+//
+// A delegation chain's root is read for the whole turn, and its wake can run
+// on a fresh pod when it can't reuse the live one (startWake,
+// freshIncarnation): the root stays addressed to the old pod. So for a root
+// the front-door task is its chain's last wake when there is one, as the
+// probe's own stream read follows the chain (chainLast); a child never runs
+// on the session pod, and is compared as itself.
 func turnSessionPod(rec *SessionRecord, taskID string) *string {
 	ref, ok := rec.TaskRefFor(taskID)
 	if !ok {
 		return nil
 	}
+	front := ref
+	if ref.rootID() == ref.ID {
+		for _, t := range rec.Tasks {
+			if t.Role == taskRoleWake && t.rootID() == ref.ID {
+				front = t
+			}
+		}
+	}
 	pod := ""
-	if rec.PodName != "" && ref.Addressee == rec.PodName {
+	if rec.PodName != "" && front.Addressee == rec.PodName {
 		pod = rec.PodName
 	}
 	return &pod

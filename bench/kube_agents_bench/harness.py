@@ -3079,11 +3079,15 @@ class _InjectRelayTransport:
     only to a turn that names its root: both replies carry ``replyTo`` set
     to the opening's task (:data:`inject_transport.REPLY_TO_FIELD`).
 
-    A turn's session is the live session pod carrying the conversation's
-    session key, read after the turn ends (:func:`_session_pod_of`, the read
-    :mod:`idle_reply` uses). A read that fails, or finds no live pod, is
-    infrastructure naming which: the case is about one session's history,
-    and a turn whose pod is unknown cannot show it.
+    A turn's session is the session pod the door's read names for the
+    turn's task (``session_pod``, #7653); a warm-pool pod carries no
+    session-key annotation, so the read is how it's named. On a door older
+    than the field it is the live pod carrying the conversation's session key
+    (:func:`_session_pod_of`). A door with no pod or task to name, a read that
+    fails, or no live pod, is infrastructure naming which: the case is about
+    one session's history, and a turn whose pod is unknown cannot show it. A
+    door that reports the platform as its front door is
+    :class:`relayed_report.RelayNotServed`, set aside rather than graded.
     """
 
     name = TRANSPORT_INJECT

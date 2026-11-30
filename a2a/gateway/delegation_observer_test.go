@@ -1537,3 +1537,38 @@ func podDeref(p *string) string {
 	}
 	return *p
 }
+
+// A delegating turn's wake can move the conversation to a fresh pod when it
+// can't reuse the live one (startWake → freshIncarnation): the root task stays
+// addressed to the old pod, and the wake to the new one, which finished the
+// turn. turnSessionPod follows the chain to its latest front-door task, the
+// root or its last wake, as the probe's own stream read does (#7656 review).
+func TestTurnSessionPodFollowsTheChainToTheWakesPod(t *testing.T) {
+	moved := &SessionRecord{
+		Key:     "inject:mine",
+		PodName: "chat-fresh-2",
+		Tasks: []TaskRef{
+			{ID: "root", Addressee: "chat-old-1"},
+			{ID: "child", Addressee: "platform", Role: taskRoleChild, RootTaskID: "root"},
+			{ID: "wake", Addressee: "chat-fresh-2", Role: taskRoleWake, RootTaskID: "root"},
+		},
+	}
+	if got := turnSessionPod(moved, "root"); got == nil || *got != "chat-fresh-2" {
+		t.Errorf("root read after a wake on a fresh pod = %v, want chat-fresh-2", podDeref(got))
+	}
+	running := &SessionRecord{
+		Key:     "inject:mine",
+		PodName: "chat-old-1",
+		Tasks: []TaskRef{
+			{ID: "root", Addressee: "chat-old-1"},
+			{ID: "child", Addressee: "platform", Role: taskRoleChild, RootTaskID: "root"},
+		},
+	}
+	if got := turnSessionPod(running, "root"); got == nil || *got != "chat-old-1" {
+		t.Errorf("root read while its child runs = %v, want chat-old-1 (the child's platform is not a session pod)", podDeref(got))
+	}
+	// Another conversation's chain still yields nothing.
+	if got := turnSessionPod(moved, "someone-elses-root"); got != nil {
+		t.Errorf("an unowned task = %v, want nil", podDeref(got))
+	}
+}
