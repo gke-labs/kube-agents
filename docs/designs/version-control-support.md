@@ -15,7 +15,9 @@
 > is retired (#4243); every read it served goes through `snapshot`. The CRD declares forges and repositories in `spec.integration.forges`
 > and `spec.integration.repositories`; each provider states its own hosts, grammar and credential.
 > This is the design for driving any forge, and the order the rest has to
-> happen in.
+> happen in. Not in yet: the size refusals that name their setting, and the
+> single-branch clone for a request that names no `branch`
+> ([The size of a working copy](#the-size-of-a-working-copy)).
 
 **Scope:** what it takes for a kube-agents install to read and change a
 repository, open and answer change proposals, and file and resolve issues on a
@@ -728,42 +730,48 @@ every file of it, `.git` included. `CREDENTIAL_PROXY_MAX_BUNDLE_BYTES` (64 MiB,
 both directions) measures the bundle, which holds `HEAD` and one branch: the
 branch the request names, else the pinned base, else the remote's default.
 
-A `branch` bounds the clone and not the bundle. It makes the broker's clone
-single-branch, and the bundle held one branch already. For a new change that
-branch is the base, with its whole history, and no caller can name a smaller
-one. `submit-suggestion prepare --branch` names the topic branch, which is cut
-from the base in the sandbox after the copy comes down, and it refuses the base
-itself as that name. A branch with an open proposal holds the base's history
-and its own revisions.
+A `branch` does not make the bundle smaller, because the bundle holds one
+branch in every case. For a new change that branch is the base, with its whole
+history, and no caller can name a smaller one. `submit-suggestion prepare
+--branch` names the topic branch, which is cut from the base in the sandbox
+after the copy comes down, and it refuses the base itself as that name. A
+branch with an open proposal holds the base's history and its own revisions.
 
-A base whose history is over the bundle ceiling is refused with
-`BUNDLE_TOO_LARGE`, and the refusal names the step a person can take, because
-nothing in the request makes the bundle smaller:
+So a base whose history is over the bundle ceiling is refused with
+`BUNDLE_TOO_LARGE`, and the refusal names the step a person can take, since
+nothing in the request makes the bundle smaller. The refusal's text:
 
 ```text
-<repository>'s history on <branch> is <size> bytes, over the <ceiling>-byte ceiling for a working copy. An admin can raise the ceiling: set CREDENTIAL_PROXY_MAX_BUNDLE_BYTES in the chart value platformAgent.deployment.env.
+<repository>'s history on <branch> is <size> bytes, over the <ceiling>-byte ceiling for a working copy. An admin can raise the ceiling: set CREDENTIAL_PROXY_MAX_BUNDLE_BYTES in spec.deployment.env of the PlatformAgent (the chart value platformAgent.deployment.env).
 ```
 
-On `main` the text ends "Name a `branch` to fetch one line of development.", a
-step the submit path cannot take. The site's
-[Declarative workflow](../site/src/content/docs/concepts/declarative-workflow.md)
-page tells an operator how to set the variable. Two tests hold this. A
-repository over the default bundle ceiling gets a working copy once the variable
-is raised. And the remedy the refusal names is followed from the refusal to a
-prepared working copy.
+The site's
+[Declarative workflow](../site/src/content/docs/concepts/declarative-workflow.md#size-ceilings-on-the-working-copy)
+page tells an operator how to set the variable. The tests that go with this
+text: a repository over the default bundle ceiling gets a working copy once the
+variable is raised, and the remedy the refusal names is followed from the
+refusal to a prepared working copy.
 
-The clone ceiling has a second, separate gain. The broker's clone can be
-single-branch whether or not the request names a `branch`: with none it clones
-the pinned base, else the branch the remote's `HEAD` points at. The other
-branches were never in the bundle, so fetching them spends disk, time and room
-under the clone ceiling on revisions no caller receives. A repository whose
-branches together pass the clone ceiling, with a base that fits, then gets a
-working copy. The bundle is the same either way. `main` does not have this
-clone: with no `branch` named, it fetches every branch. With it,
-`CLONE_TOO_LARGE` on `clone` names `CREDENTIAL_PROXY_MAX_CLONE_BYTES` the way
-the bundle refusal names its variable, since a `branch` no longer makes a clone
-smaller, and a third test holds that a clone with no `branch` fetches one
-branch.
+The clone ceiling has a separate gain. The broker's clone can be single-branch
+whether or not the request names a `branch`: with none it clones the pinned
+base, else the branch the remote's `HEAD` points at. The other branches are
+never in the bundle, so fetching them spends disk, time and room under the
+clone ceiling on revisions no caller receives. A repository whose branches
+together pass the clone ceiling, with a base that fits, then gets a working
+copy. The bundle is the same either way. With that clone a `branch` makes
+nothing smaller, so `CLONE_TOO_LARGE` on `clone` names
+`CREDENTIAL_PROXY_MAX_CLONE_BYTES` in place of a `branch`, and the refusal of a
+`depth` drops the same advice. A pinned base the remote lacks is still refused
+as `BASE_BRANCH_MISSING`: when the probe before the clone could not ask the
+remote, the single-branch clone fails on the missing branch, and that failure
+is read as the missing base. The test that goes with it: a clone with no
+`branch` fetches one branch.
+
+`main` has none of this section's changes yet. Its `BUNDLE_TOO_LARGE` on
+`clone` reads "`<repository>`'s history is `<size>` bytes, over the
+`<ceiling>`-byte ceiling. Name a `branch` to fetch one line of development.",
+a step the submit path cannot take for a new change. Its clone fetches every
+branch when no `branch` is named. And the tests above are not written.
 
 ### One git in the sandbox
 
@@ -3623,9 +3631,11 @@ history, because the bundle cannot carry a shallow boundary
 designed here. Three bounds stay as they are. The clone ceiling still refuses
 a repository whose clone is over it. The agent's side refuses one published
 change over 64 MiB, and no setting moves that limit. And the git commands of
-one request share the broker's request time, 300 seconds unless the broker is
-started with another, which no install setting changes: a clone that passes it
-fails as `GIT_FAILED`, with no size code.
+one request share the broker's request deadline,
+`CREDENTIAL_PROXY_TIMEOUT_SECONDS` (300 seconds;
+[`../credential-isolation-design.md`](../credential-isolation-design.md) owns
+it). The operator reserves that name, so no install setting changes it, and a
+clone that passes it fails as `GIT_FAILED`, with no size code.
 
 ## 12. Open questions
 
