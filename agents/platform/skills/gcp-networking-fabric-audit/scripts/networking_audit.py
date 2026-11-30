@@ -2349,9 +2349,75 @@ def _rule_covered_pool_indices(
     }
 
 
-def _rule_covers_source_cidr(rule: dict, cidr: ipaddress.IPv4Network) -> bool:
-    """Whether an INGRESS rule's source ranges contain `cidr`."""
-    return any(source.version == cidr.version and cidr.subnet_of(source) for source in _source_networks(rule))
+def _networks_overlap_cidr(
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+    cidr: ipaddress.IPv4Network,
+) -> bool:
+    """Whether any network in `networks` overlaps `cidr`."""
+    return any(net.version == cidr.version and cidr.overlaps(net) for net in networks)
+
+
+def _networks_cover_cidr(
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+    cidr: ipaddress.IPv4Network,
+) -> bool:
+    """Whether the union of `networks` covers every address in `cidr`."""
+    pieces = [
+        cidr if cidr.prefixlen >= net.prefixlen else net
+        for net in networks
+        if net.version == cidr.version and cidr.overlaps(net)
+    ]
+    if not pieces:
+        return False
+    return list(ipaddress.collapse_addresses(pieces)) == [cidr]
+
+
+def _rule_overlaps_source_cidr(rule: dict, cidr: ipaddress.IPv4Network) -> bool:
+    """Whether an INGRESS rule's source ranges overlap `cidr`."""
+    return _networks_overlap_cidr(_source_networks(rule), cidr)
+
+
+def _rules_cover_source_cidr(rules: list[dict], cidr: ipaddress.IPv4Network) -> bool:
+    """Whether the union of INGRESS `rules`'s source ranges covers `cidr`."""
+    return _networks_cover_cidr(
+        [source for rule in rules for source in _source_networks(rule)],
+        cidr,
+    )
+
+
+def _rules_cover_source_cidr_and_ports(
+    rules: list[dict],
+    cidr: ipaddress.IPv4Network,
+    port_ranges: list[tuple[int, int]],
+) -> bool:
+    """Whether `rules` together open every TCP port in `port_ranges` across the
+    whole of `cidr`."""
+    if not rules or not port_ranges:
+        return False
+    rule_port_ranges = [
+        (rule, ranges)
+        for rule in rules
+        if (ranges := _tcp_port_ranges(rule.get("allowed") or []))
+    ]
+    if not rule_port_ranges:
+        return False
+    for p_low, p_high in port_ranges:
+        cuts = {p_low, p_high + 1}
+        for _, ranges in rule_port_ranges:
+            for r_low, r_high in ranges:
+                if p_low < r_low <= p_high:
+                    cuts.add(r_low)
+                if p_low <= r_high < p_high:
+                    cuts.add(r_high + 1)
+        ordered = sorted(cuts)
+        for idx in range(len(ordered) - 1):
+            seg = (ordered[idx], ordered[idx + 1] - 1)
+            covering_rules = [
+                rule for rule, ranges in rule_port_ranges if _ranges_cover(ranges, [seg])
+            ]
+            if not _rules_cover_source_cidr(covering_rules, cidr):
+                return False
+    return True
 
 
 def _egress_destination_networks(rule: dict) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
@@ -2367,9 +2433,17 @@ def _egress_destination_networks(rule: dict) -> list[ipaddress.IPv4Network | ipa
     return found
 
 
-def _rule_covers_egress_cidr(rule: dict, cidr: ipaddress.IPv4Network) -> bool:
-    """Whether an EGRESS rule's destination ranges contain `cidr`."""
-    return any(dest.version == cidr.version and cidr.subnet_of(dest) for dest in _egress_destination_networks(rule))
+def _rule_overlaps_egress_cidr(rule: dict, cidr: ipaddress.IPv4Network) -> bool:
+    """Whether an EGRESS rule's destination ranges overlap `cidr`."""
+    return _networks_overlap_cidr(_egress_destination_networks(rule), cidr)
+
+
+def _rules_cover_egress_cidr(rules: list[dict], cidr: ipaddress.IPv4Network) -> bool:
+    """Whether the union of EGRESS `rules`'s destination ranges covers `cidr`."""
+    return _networks_cover_cidr(
+        [dest for rule in rules for dest in _egress_destination_networks(rule)],
+        cidr,
+    )
 
 
 def _block_covers_tcp_port(block: list, port: int) -> bool:
@@ -2633,7 +2707,7 @@ def check_default_deny_gke_rules(
                         matching_denies = [
                             d for d, pools in ingress_denies
                             if pool_idx in pools
-                            and _rule_covers_source_cidr(d, master_net)
+                            and _rule_overlaps_source_cidr(d, master_net)
                             and _block_covers_tcp_port(d.get("denied") or [], port)
                         ]
                         if not matching_denies:
@@ -2643,13 +2717,13 @@ def check_default_deny_gke_rules(
                             key=lambda d: (d.get("priority", DEFAULT_FIREWALL_PRIORITY), str(d.get("name", ""))),
                         )
                         deny_prio = best_deny.get("priority", DEFAULT_FIREWALL_PRIORITY)
-                        allowed_above = any(
-                            pool_idx in allow_pools
+                        higher_allows = [
+                            a for a, allow_pools in ingress_allows
+                            if pool_idx in allow_pools
                             and a.get("priority", DEFAULT_FIREWALL_PRIORITY) < deny_prio
-                            and _rule_covers_source_cidr(a, master_net)
                             and _block_covers_tcp_port(a.get("allowed") or [], port)
-                            for a, allow_pools in ingress_allows
-                        )
+                        ]
+                        allowed_above = _rules_cover_source_cidr(higher_allows, master_net)
                         if not allowed_above:
                             port_blocked = True
                             cp_denies.add((deny_prio, str(best_deny.get("name", ""))))
@@ -2673,7 +2747,7 @@ def check_default_deny_gke_rules(
                     matching_denies = [
                         d for d, pools in ingress_denies
                         if pool_idx in pools
-                        and _rule_covers_source_cidr(d, probe_net)
+                        and _rule_overlaps_source_cidr(d, probe_net)
                         and (
                             (
                                 bool(_health_check_networks(d))
@@ -2699,20 +2773,19 @@ def check_default_deny_gke_rules(
                             a for a, allow_pools in ingress_allows
                             if pool_idx in allow_pools
                             and a.get("priority", DEFAULT_FIREWALL_PRIORITY) < deny_prio
-                            and _rule_covers_source_cidr(a, probe_net)
+                            and _rule_overlaps_source_cidr(a, probe_net)
                         ]
-                        explicit_hc_allow = not _health_check_networks(deny) and any(
-                            bool(_health_check_networks(a))
+                        explicit_hc_allows = [
+                            a for a in higher_allows
+                            if bool(_health_check_networks(a))
                             and _covers_health_check_tcp_ports(a.get("allowed") or [])
-                            for a in higher_allows
-                        )
-                        opened_tcp_ranges = [
-                            r
-                            for a in higher_allows
-                            for r in _tcp_port_ranges(a.get("allowed") or [])
                         ]
-                        covers_deny = bool(opened_tcp_ranges) and _ranges_cover(
-                            opened_tcp_ranges, denied_hc_ranges
+                        explicit_hc_allow = (
+                            not _health_check_networks(deny)
+                            and _rules_cover_source_cidr(explicit_hc_allows, probe_net)
+                        )
+                        covers_deny = _rules_cover_source_cidr_and_ports(
+                            higher_allows, probe_net, denied_hc_ranges
                         )
                         if not (explicit_hc_allow or covers_deny):
                             probe_blocked = True
@@ -2757,7 +2830,7 @@ def check_default_deny_gke_rules(
                         matching = [
                             d for d, pools in egress_denies
                             if pool_idx in pools
-                            and _rule_covers_egress_cidr(d, vip_net)
+                            and _rule_overlaps_egress_cidr(d, vip_net)
                             and _block_covers_tcp_port(d.get("denied") or [], GOOGLE_API_HTTPS_PORT)
                         ]
                         if matching:
@@ -2773,14 +2846,13 @@ def check_default_deny_gke_rules(
                         min_deny_prio = min(
                             d.get("priority", DEFAULT_FIREWALL_PRIORITY) for d in blocking
                         )
-                        has_allow = any(
-                            pool_idx in allow_pools
+                        higher_allows = [
+                            a for a, allow_pools in egress_allows
+                            if pool_idx in allow_pools
                             and a.get("priority", DEFAULT_FIREWALL_PRIORITY) < min_deny_prio
-                            and _rule_covers_egress_cidr(a, vip_net)
                             and _block_covers_tcp_port(a.get("allowed") or [], GOOGLE_API_HTTPS_PORT)
-                            for a, allow_pools in egress_allows
-                        )
-                        if has_allow:
+                        ]
+                        if _rules_cover_egress_cidr(higher_allows, vip_net):
                             pool_vip_allowed = True
                             break
                     if not pool_vip_allowed:

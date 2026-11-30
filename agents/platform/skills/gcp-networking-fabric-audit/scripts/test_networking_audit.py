@@ -3756,6 +3756,125 @@ class DefaultDenyMissingGkeRulesTest(unittest.TestCase):
             [],
         )
 
+    def test_split_cidr_allows_and_partial_cidr_denies_across_all_three_arms(self):
+        """Split higher-priority allow rules whose CIDRs collapse to the
+        required range clear the deny, incomplete split allows remain flagged,
+        and a deny overlapping only part of a required range is caught."""
+        # 1. Control-plane ingress (`172.16.0.0/28` split into two `/29` blocks).
+        cp_half_1 = control_plane_allow(name="allow-cp-1", source="172.16.0.0/29", priority=1000)
+        cp_half_2 = control_plane_allow(name="allow-cp-2", source="172.16.0.8/29", priority=1000)
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [default_deny_ingress(priority=65534), cp_half_1, cp_half_2],
+                "p1",
+            ),
+            [],
+        )
+        # Only one `/29` allow leaves the other half of `172.16.0.0/28` blocked.
+        self.assertEqual(
+            len(
+                na.check_default_deny_gke_rules(
+                    [private_cluster()],
+                    [default_deny_ingress(priority=65534), cp_half_1],
+                    "p1",
+                )
+            ),
+            1,
+        )
+        # A partial deny on `172.16.0.0/29` overlaps `172.16.0.0/28` and is flagged.
+        partial_cp_deny = default_deny_ingress(
+            name="deny-cp-half",
+            priority=1000,
+            sourceRanges=["172.16.0.0/29"],
+        )
+        cp_hits = na.check_default_deny_gke_rules([private_cluster()], [partial_cp_deny], "p1")
+        self.assertEqual(len(cp_hits), 1)
+        self.assertIn("deny-cp-half (priority 1000)", cp_hits[0]["excerpt"])
+
+        # 2. Health-check ingress (`130.211.0.0/22` split into two `/23` blocks).
+        hc_35 = hc_allow(name="allow-hc-35", sourceRanges=["35.191.0.0/16"], priority=1000)
+        hc_130_1 = hc_allow(name="allow-hc-130-1", sourceRanges=["130.211.0.0/23"], priority=1000)
+        hc_130_2 = hc_allow(name="allow-hc-130-2", sourceRanges=["130.211.2.0/23"], priority=1000)
+        base_cp = [default_deny_ingress(priority=65534), control_plane_allow(priority=1000)]
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [*base_cp, hc_35, hc_130_1, hc_130_2],
+                "p1",
+                forwarding_rules=[passthrough()],
+            ),
+            [],
+        )
+        # Missing the second `/23` of `130.211.0.0/22` keeps `130.211.0.0/22` flagged.
+        partial_hc_allow_hits = na.check_default_deny_gke_rules(
+            [private_cluster()],
+            [*base_cp, hc_35, hc_130_1],
+            "p1",
+            forwarding_rules=[passthrough()],
+        )
+        self.assertEqual(len(partial_hc_allow_hits), 1)
+        self.assertIn("health-check ingress from 130.211.0.0/22", partial_hc_allow_hits[0]["excerpt"])
+        # A partial deny on `130.211.0.0/23` overlaps `130.211.0.0/22` and is flagged.
+        partial_hc_deny = default_deny_ingress(
+            name="deny-hc-half",
+            priority=1000,
+            sourceRanges=["130.211.0.0/23"],
+            denied=[{"IPProtocol": "tcp", "ports": ["80"]}],
+        )
+        hc_hits = na.check_default_deny_gke_rules(
+            [private_cluster()],
+            [control_plane_allow(priority=1000), partial_hc_deny],
+            "p1",
+            forwarding_rules=[passthrough()],
+        )
+        self.assertEqual(len(hc_hits), 1)
+        self.assertIn("deny-hc-half (priority 1000)", hc_hits[0]["excerpt"])
+
+        # 3. Google API VIP egress (`199.36.153.8/30` split across four `/32` rules).
+        pga_32_allows = [
+            vip_egress_allow(name=f"allow-pga-{octet}", cidr=f"199.36.153.{octet}/32", priority=1000)
+            for octet in (8, 9, 10, 11)
+        ]
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [default_deny_egress(priority=65534), *pga_32_allows],
+                "p1",
+            ),
+            [],
+        )
+        # Three of the four `/32` rules leave `199.36.153.11/32` blocked.
+        self.assertEqual(
+            len(
+                na.check_default_deny_gke_rules(
+                    [private_cluster()],
+                    [default_deny_egress(priority=65534), *pga_32_allows[:3]],
+                    "p1",
+                )
+            ),
+            1,
+        )
+        # Partial egress denies overlapping part of each VIP `/30` are caught.
+        partial_pga_deny = default_deny_egress(
+            name="deny-pga-half",
+            priority=1000,
+            destinationRanges=["199.36.153.8/31"],
+        )
+        partial_restricted_deny = default_deny_egress(
+            name="deny-restricted-half",
+            priority=1000,
+            destinationRanges=["199.36.153.4/31"],
+        )
+        vip_hits = na.check_default_deny_gke_rules(
+            [private_cluster()],
+            [partial_pga_deny, partial_restricted_deny],
+            "p1",
+        )
+        self.assertEqual(len(vip_hits), 1)
+        self.assertIn("deny-pga-half (priority 1000)", vip_hits[0]["excerpt"])
+        self.assertIn("deny-restricted-half (priority 1000)", vip_hits[0]["excerpt"])
+
 
 class DefaultDenyMissingGkeRulesCollectTest(unittest.TestCase):
     def setUp(self):
