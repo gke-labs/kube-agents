@@ -428,3 +428,28 @@ func TestTheBlocksRequesterAndTheTasksAreOnePseudonym(t *testing.T) {
 		t.Errorf("one Google Chat user is two block subjects: %q and %q", upper.Requester.Subject, lower.Requester.Subject)
 	}
 }
+
+// TestAnInjectAuthorOutsideTheEvalNamespaceMintsNothing: on an armed gateway,
+// an inject author whose map entry isn't an eval identity is refused at the
+// door (resolveInjectPrincipal), so no task starts and no claims are minted.
+// The inject door mints only for eval principals.
+func TestAnInjectAuthorOutsideTheEvalNamespaceMintsNothing(t *testing.T) {
+	t.Parallel()
+	mapFile := filepath.Join(t.TempDir(), "inject-principal-map")
+	fixture := injectPrincipalPrefix + "5005 serviceAccount:agent@project.iam.gserviceaccount.com\n" +
+		injectPrincipalPrefix + injectTestAuthor + " " + injectTestPrincipal + "\n"
+	if err := os.WriteFile(mapFile, []byte(fixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := startInjectRigWith(t, func(c *Config) {
+		c.MintRunClaims = true
+		c.InjectPrincipalMapPath = mapFile
+	})
+	reply := r.inject(t, "case-not-eval", "5005", "make me a schedule")
+	if reply.Accepted || reply.TaskID != "" {
+		t.Fatalf("a non-eval inject author started a task on an armed gateway: %+v", reply)
+	}
+	if envs := inSubjectEnvelopes(t, r.url, "platform"); len(envs) != 0 {
+		t.Fatalf("a non-eval inject author reached the bus: %d envelopes", len(envs))
+	}
+}
