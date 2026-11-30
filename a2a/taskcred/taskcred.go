@@ -299,6 +299,24 @@ type Trigger struct {
 	Script string `json:"script,omitempty"`
 }
 
+// Requester is the verified human who started the task chain (#4685, Track
+// 7), as the grant the verifier checked binds it (capability.Requester):
+// Backend is a gateway backend token and Subject the sender's install-salted
+// pseudonym ("hmac:" plus 32 lowercase hex digits). Only
+// AudienceCredentialProxy carries one.
+type Requester struct {
+	Backend string `json:"backend"`
+	Subject string `json:"subject"`
+}
+
+// ScheduledRun is the user schedule a run belongs to (#4685, Track 7), as the
+// grant binds it (capability.ScheduledRun): Origin is "user" and Schedule is
+// "<namespace>/<name>". Only AudienceCredentialProxy carries one.
+type ScheduledRun struct {
+	Origin   string `json:"origin"`
+	Schedule string `json:"schedule"`
+}
+
 // TriggerOriginBuiltin is the one trigger origin a credential may name, lib's.
 const TriggerOriginBuiltin = lib.TriggerOriginBuiltin
 
@@ -339,6 +357,17 @@ type Claims struct {
 	// beside PermitVCSUnattendedWrite: set when an unattended trigger
 	// started the task.
 	Trigger *Trigger
+	// Requester, Interactive and ScheduledRun are the run claims (#4685,
+	// Track 7), for AudienceCredentialProxy only and optional there: what
+	// the grant the verifier checked binds. Requester and Interactive are
+	// independent; Interactive needs a Requester, and neither Interactive
+	// nor ScheduledRun appears beside a Trigger or with each other. Mint
+	// omits Interactive when false, so a credential has one spelling and
+	// Verify refuses the claim present and anything but true. Nothing mints
+	// them yet.
+	Requester    *Requester
+	Interactive  bool
+	ScheduledRun *ScheduledRun
 
 	// IssuedAt, ID (the jti) and Issuer are set by Mint and read back by
 	// Verify; Mint ignores what a caller puts in them.
@@ -364,6 +393,10 @@ type payload struct {
 	Target  *Target  `json:"target,omitempty"`
 	Permits []Permit `json:"permits,omitempty"`
 	Trigger *Trigger `json:"trigger,omitempty"`
+
+	Requester    *Requester    `json:"requester,omitempty"`
+	Interactive  bool          `json:"interactive,omitempty"`
+	ScheduledRun *ScheduledRun `json:"scheduled_run,omitempty"`
 }
 
 // Mint signs a credential with a task-signing key.
@@ -418,6 +451,15 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 	if c.Trigger != nil {
 		gc.Data["trigger"] = *c.Trigger
 	}
+	if c.Requester != nil {
+		gc.Data["requester"] = *c.Requester
+	}
+	if c.Interactive {
+		gc.Data["interactive"] = true
+	}
+	if c.ScheduledRun != nil {
+		gc.Data["scheduled_run"] = *c.ScheduledRun
+	}
 	return gc.Encode(kp)
 }
 
@@ -445,6 +487,10 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 //     trigger.
 //   - PermitVCSUnattendedWrite needs a builtin schedule/<name> trigger that
 //     binds its stream, and never appears beside PermitVCSProposalCreate.
+//   - requester, interactive and scheduled_run, like trigger, may appear
+//     only under AudienceCredentialProxy; interactive, when present, is true
+//     and needs a requester; neither interactive nor scheduled_run appears
+//     beside a trigger, with each other, or at ReportTier.
 func Verify(token string, trusted []string, aud Audience, now time.Time, maxLifetime, skew time.Duration) (Claims, error) {
 	if !aud.known() {
 		return Claims{}, fmt.Errorf("audience %q is not one this package verifies", aud)
@@ -486,6 +532,10 @@ func Verify(token string, trusted []string, aud Audience, now time.Time, maxLife
 	// (or null) wasn't minted here: one credential has one spelling.
 	if _, present := gc.Data["permits"]; present && len(p.Permits) == 0 {
 		return Claims{}, fmt.Errorf("task credential permits is present but empty")
+	}
+	// The same for interactive: Mint writes it only when true.
+	if v, present := gc.Data["interactive"]; present && v != true {
+		return Claims{}, fmt.Errorf("task credential interactive is present and not true")
 	}
 	if p.Type != TokenType {
 		return Claims{}, fmt.Errorf("token type %q is not a task credential", p.Type)
@@ -533,19 +583,22 @@ func Verify(token string, trusted []string, aud Audience, now time.Time, maxLife
 	}
 
 	c := Claims{
-		Task:     p.Task,
-		Profile:  p.Profile,
-		Tier:     p.Tier,
-		Pod:      p.Pod,
-		PodUID:   p.PodUID,
-		Audience: got,
-		Expires:  exp,
-		Target:   p.Target,
-		Permits:  p.Permits,
-		Trigger:  p.Trigger,
-		IssuedAt: iat,
-		ID:       gc.ID,
-		Issuer:   gc.Issuer,
+		Task:         p.Task,
+		Profile:      p.Profile,
+		Tier:         p.Tier,
+		Pod:          p.Pod,
+		PodUID:       p.PodUID,
+		Audience:     got,
+		Expires:      exp,
+		Target:       p.Target,
+		Permits:      p.Permits,
+		Trigger:      p.Trigger,
+		Requester:    p.Requester,
+		Interactive:  p.Interactive,
+		ScheduledRun: p.ScheduledRun,
+		IssuedAt:     iat,
+		ID:           gc.ID,
+		Issuer:       gc.Issuer,
 	}
 	if err := c.validate(); err != nil {
 		return Claims{}, err
@@ -607,6 +660,9 @@ func (c Claims) validate() error {
 			return err
 		}
 	}
+	if err := c.validateRunClaims(); err != nil {
+		return err
+	}
 	if slices.Contains(c.Permits, PermitVCSUnattendedWrite) {
 		if slices.Contains(c.Permits, PermitVCSProposalCreate) {
 			return fmt.Errorf("a task credential may not carry both %q and %q", PermitVCSUnattendedWrite, PermitVCSProposalCreate)
@@ -620,6 +676,46 @@ func (c Claims) validate() error {
 	// Mint never makes a shape the broker refuses (#5619).
 	if c.Audience == AudienceCredentialProxy && c.Target == nil && (c.Tier != ReportTier || c.Trigger == nil) {
 		return fmt.Errorf("a %q task credential names no target; only a %q task started by a trigger may omit it", AudienceCredentialProxy, ReportTier)
+	}
+	return nil
+}
+
+// validateRunClaims holds the run claims (#4685, Track 7) to the rules the
+// grant that binds them holds (capability.Entry.Validate), so Mint never
+// makes, and Verify never takes, a credential no grant could have permitted:
+// only AudienceCredentialProxy carries them, as with trigger; each is in its
+// shape; interactive needs a requester and comes with no trigger and no
+// scheduled run; a scheduled run comes with no trigger; and neither is at
+// ReportTier (capability.TierUnattended). Requester alone, or beside a
+// scheduled run, is fine: it never implies interactive.
+func (c Claims) validateRunClaims() error {
+	if c.Requester == nil && !c.Interactive && c.ScheduledRun == nil {
+		return nil
+	}
+	if c.Audience != AudienceCredentialProxy {
+		return fmt.Errorf("a %q task credential may not carry a requester, interactive or a scheduled run; only %q does", c.Audience, AudienceCredentialProxy)
+	}
+	switch {
+	case c.Interactive && c.Requester == nil:
+		return fmt.Errorf("task credential is interactive and names no requester")
+	case c.Interactive && c.Trigger != nil:
+		return fmt.Errorf("task credential is interactive and names a trigger")
+	case c.Interactive && c.ScheduledRun != nil:
+		return fmt.Errorf("task credential is interactive and names a scheduled run")
+	case c.ScheduledRun != nil && c.Trigger != nil:
+		return fmt.Errorf("task credential names both a scheduled run and a trigger")
+	case (c.Interactive || c.ScheduledRun != nil) && c.Tier == ReportTier:
+		return fmt.Errorf("task credential is interactive or names a scheduled run at tier %q", ReportTier)
+	}
+	if c.Requester != nil {
+		if err := lib.ValidateRequester(c.Requester.Backend, c.Requester.Subject); err != nil {
+			return fmt.Errorf("task credential %w", err)
+		}
+	}
+	if c.ScheduledRun != nil {
+		if err := lib.ValidateScheduledRun(c.ScheduledRun.Origin, c.ScheduledRun.Schedule); err != nil {
+			return fmt.Errorf("task credential %w", err)
+		}
 	}
 	return nil
 }
@@ -656,13 +752,16 @@ func checkHeader(token string) error {
 }
 
 // The claim keys a credential may carry, exactly as spelled: the standard
-// claims jwt/v2's ClaimsData emits, the nats block's fields, the target's and
-// the trigger's. permits is a list of strings, so it has no keys of its own.
+// claims jwt/v2's ClaimsData emits, the nats block's fields, the target's,
+// the trigger's, the requester's and the scheduled run's. permits is a list of strings, so it has no keys of its own.
 var (
 	topLevelClaims = map[string]bool{"jti": true, "iat": true, "iss": true, "name": true, "sub": true, "aud": true, "exp": true, "nbf": true, "nats": true}
-	natsClaims     = map[string]bool{"type": true, "version": true, "task": true, "profile": true, "tier": true, "pod": true, "pod_uid": true, "target": true, "permits": true, "trigger": true}
-	targetClaims   = map[string]bool{"project": true, "location": true, "cluster": true}
-	triggerClaims  = map[string]bool{"name": true, "origin": true, "stream": true, "script": true}
+	natsClaims     = map[string]bool{"type": true, "version": true, "task": true, "profile": true, "tier": true, "pod": true, "pod_uid": true, "target": true, "permits": true, "trigger": true,
+		"requester": true, "interactive": true, "scheduled_run": true}
+	targetClaims       = map[string]bool{"project": true, "location": true, "cluster": true}
+	triggerClaims      = map[string]bool{"name": true, "origin": true, "stream": true, "script": true}
+	requesterClaims    = map[string]bool{"backend": true, "subject": true}
+	scheduledRunClaims = map[string]bool{"origin": true, "schedule": true}
 )
 
 // checkStrictClaims re-reads the raw payload segment before anything trusts
@@ -701,7 +800,8 @@ func strictValue(dec *json.Decoder, path string) error {
 	}
 	switch tok {
 	case json.Delim('{'):
-		allowed := map[string]map[string]bool{"": topLevelClaims, "nats": natsClaims, "nats.target": targetClaims, "nats.trigger": triggerClaims}[path]
+		allowed := map[string]map[string]bool{"": topLevelClaims, "nats": natsClaims, "nats.target": targetClaims, "nats.trigger": triggerClaims,
+			"nats.requester": requesterClaims, "nats.scheduled_run": scheduledRunClaims}[path]
 		seen := map[string]bool{}
 		for dec.More() {
 			kt, err := dec.Token()

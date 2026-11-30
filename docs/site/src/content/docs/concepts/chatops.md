@@ -42,7 +42,7 @@ Google Chat ingress is gated by `spec.integration.googleChat.allowedUsers` (a li
 
 ### Home channel
 
-`spec.integration.googleChat.homeChannel` on the PlatformAgent is the space an alert-driven report lands in when there is no thread to reply into. Set `GOOGLE_CHAT_HOME_CHANNEL` in `install.env`, pass `--google-chat-home-channel`, or set the field on the `PlatformAgent` resource. Left unset, the gateway learns the home space from the first mention (below). Until it has one, alert-driven reports have nowhere to go until the digest below. The investigation still runs and still opens its remediation PR, so the only visible symptom is silence in chat.
+`spec.integration.googleChat.homeChannel` on the PlatformAgent is the space an alert-driven report lands in when there is no thread to reply into. Set `GOOGLE_CHAT_HOME_CHANNEL` in `install.env`, pass `--google-chat-home-channel`, or set the field on the `PlatformAgent` resource. Left unset, the gateway learns the home space from the first mention (below). Until it has one, alert-driven reports have nowhere to go until the digest below. The investigation still runs (and still opens its remediation PR when a GitOps repository is configured), so the only visible symptom is silence in chat.
 
 The operator hands the field to the A2A gateway, which posts the agent's proactive messages to that space and nowhere else, and `/sethome` does not reach it. The field must name a space (`spaces/<id>`); a malformed value turns the agent's unprompted Google Chat posts off. With no home space, the PlatformAgent carries the [`HomeChannelUnset`](/kube-agents/operator/platformagent-crd/#status) condition and the installer warns before it applies.
 
@@ -67,6 +67,67 @@ A file the card produced is not attached: Chat's `media.upload` refuses app auth
 ### Session metadata
 
 Every Chat message carries session context (space, user, thread) that flows through Hermes and out as OpenTelemetry spans. The full trace is documented in [`docs/designs/gchat-session-metadata-data-flow.md`](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/gchat-session-metadata-data-flow.md).
+
+### A Google Chat app in another GCP project or organization
+
+When your Google Workspace domain lives in a different GCP organization or project from the GKE cluster, set `CHAT_PROJECT_ID` (`--chat-project-id` in `install.sh`, or `chat_project_id` in `terraform.tfvars`) to the GCP project that hosts the Google Chat app.
+
+Google Chat authenticates outbound `spaces.messages.*` API calls by the calling service account's owning GCP project, so a service account in the GKE project cannot post as a Chat app registered in the Workspace project. Across GCP organizations, Domain Restricted Sharing (`iam.allowedPolicyMemberDomains`) on the Workspace project also blocks granting `roles/pubsub.subscriber` on the Chat Pub/Sub subscription directly to `kubeagents-platform-gsa@<project_id>.iam.gserviceaccount.com`. In the other direction, the GKE organization's policy typically blocks granting `roles/iam.workloadIdentityUser` to a service account from the Workspace organization.
+
+When `CHAT_PROJECT_ID` differs from `PROJECT_ID`, the install provisions around both constraints:
+
+1. It enables `chat.googleapis.com`, `gsuiteaddons.googleapis.com`, and `pubsub.googleapis.com` in `CHAT_PROJECT_ID` instead of enabling the Chat and Workspace Add-ons APIs in `PROJECT_ID`.
+2. It creates a dedicated service account `kubeagents-chat-gsa@<chat_project_id>.iam.gserviceaccount.com` in `CHAT_PROJECT_ID`, and binds `roles/pubsub.subscriber` and `roles/pubsub.viewer` on the Chat subscription to that service account (same-org binding inside `CHAT_PROJECT_ID`).
+3. It grants `kubeagents-platform-gsa@<project_id>.iam.gserviceaccount.com` `roles/iam.serviceAccountTokenCreator` on `kubeagents-chat-gsa@<chat_project_id>.iam.gserviceaccount.com` as a service-account resource.
+4. It sets `spec.integration.googleChat.projectId` and `spec.integration.googleChat.serviceAccountEmail` on the `PlatformAgent` resource. The operator passes `GOOGLE_CHAT_SERVICE_ACCOUNT` to the credential broker, whose `GoogleChatRelay` impersonates `kubeagents-chat-gsa@<chat_project_id>.iam.gserviceaccount.com` for both Chat API calls and Pub/Sub subscription pulls.
+
+When the identity running `install.sh` or `terraform apply` cannot administer `CHAT_PROJECT_ID`, set `CHAT_MANAGE_PROJECT=false` (`--chat-manage-project=false`, or `chat_manage_project = false` in `terraform.tfvars`). The install then creates nothing in `CHAT_PROJECT_ID` and still wires `projectId` and `serviceAccountEmail` into the `PlatformAgent` resource. Have an administrator of `CHAT_PROJECT_ID` run these commands before configuring the Chat app in the console:
+
+```bash
+CHAT_PROJECT_ID="your-workspace-chat-project"
+CHAT_PROJECT_NUMBER="$(gcloud projects describe "${CHAT_PROJECT_ID}" --format='value(projectNumber)')"
+GKE_PROJECT_ID="your-gke-host-project"
+AGENT_GSA="kubeagents-platform-gsa@${GKE_PROJECT_ID}.iam.gserviceaccount.com"
+CHAT_GSA="kubeagents-chat-gsa@${CHAT_PROJECT_ID}.iam.gserviceaccount.com"
+CHAT_TOPIC="platform-agent-chat-events"
+CHAT_SUB="platform-agent-chat-events-sub"
+
+gcloud services enable chat.googleapis.com gsuiteaddons.googleapis.com pubsub.googleapis.com \
+  --project="${CHAT_PROJECT_ID}"
+gcloud beta services identity create --service=gsuiteaddons.googleapis.com --project="${CHAT_PROJECT_ID}"
+gcloud beta services identity create --service=chat.googleapis.com --project="${CHAT_PROJECT_ID}"
+
+gcloud iam service-accounts create kubeagents-chat-gsa \
+  --project="${CHAT_PROJECT_ID}" \
+  --display-name="Platform Agent Google Chat Service Account"
+gcloud iam service-accounts add-iam-policy-binding "${CHAT_GSA}" \
+  --project="${CHAT_PROJECT_ID}" \
+  --member="serviceAccount:${AGENT_GSA}" \
+  --role="roles/iam.serviceAccountTokenCreator"
+
+gcloud pubsub topics create "${CHAT_TOPIC}" --project="${CHAT_PROJECT_ID}"
+gcloud pubsub subscriptions create "${CHAT_SUB}" \
+  --topic="${CHAT_TOPIC}" --ack-deadline=60 --project="${CHAT_PROJECT_ID}"
+
+gcloud pubsub topics add-iam-policy-binding "${CHAT_TOPIC}" \
+  --project="${CHAT_PROJECT_ID}" \
+  --member="serviceAccount:chat-api-push@system.gserviceaccount.com" \
+  --role="roles/pubsub.publisher"
+gcloud pubsub topics add-iam-policy-binding "${CHAT_TOPIC}" \
+  --project="${CHAT_PROJECT_ID}" \
+  --member="serviceAccount:service-${CHAT_PROJECT_NUMBER}@gcp-sa-gsuiteaddons.iam.gserviceaccount.com" \
+  --role="roles/pubsub.publisher"
+gcloud pubsub subscriptions add-iam-policy-binding "${CHAT_SUB}" \
+  --project="${CHAT_PROJECT_ID}" \
+  --member="serviceAccount:${CHAT_GSA}" \
+  --role="roles/pubsub.subscriber"
+gcloud pubsub subscriptions add-iam-policy-binding "${CHAT_SUB}" \
+  --project="${CHAT_PROJECT_ID}" \
+  --member="serviceAccount:${CHAT_GSA}" \
+  --role="roles/pubsub.viewer"
+```
+
+See [Security and IAM](/kube-agents/reference/security-and-iam/#cross-project-google-chat-is-an-impersonated-identity) for the identity boundary and lifecycle.
 
 ## Slack
 
@@ -357,6 +418,8 @@ Each turn that becomes a task posts a status line, `⏳ submitted…`, which the
 
 On Microsoft Teams, with the gateway's Teams backend armed, the bot also shows Teams's typing indicator in the conversation while work it handed to a card is still open, from the plan's first line until the answer. While the first agent is working, its own line and Stop button show it, and the indicator stays off. The indicator stops while the agent is waiting on you, and ten minutes after the hand-off, your next message or the bot's last post or update there, whichever is latest. Teams draws the indicator in a one-to-one chat with the bot and not in a channel thread, where the status line and the plan are the signs of work.
 
+On Microsoft Teams, with the gateway's Teams backend armed, your message also gets the bot's reaction for its kind of ask, with the emoji Slack uses ([What the reaction means](#what-the-reaction-means)). It comes off when the turn ends, and a turn that failed leaves ❌. For work the agent hands to the board, the reaction comes off at the acknowledgement, returns when the board's plan posts, and comes off again when the cards finish. To turn the reactions off, set `A2A_TEAMS_MESSAGE_MARKS=false` on the operator, through the chart's `operator.extraEnv`; a reaction already on a message then stays, and the status line is unchanged either way.
+
 On the A2A console the answer posts as a message of its own, and the status line then reads `✅ **completed**`. On Google Chat the answer posts as a message of its own, with its 👍 and 👎 buttons, and the status line ends as a bare ✅. When the agent hands the work to a card, its one-line acknowledgement replaces the status line instead, and the card's plan and report follow. Nothing reads `completed`. Chat marks the edited line as edited.
 
 A task that fails posts `❌ failed — <why>`, in plain words, or `❌ failed: <text>` when the reason arrived as plain text; one that is cancelled posts `🛑 canceled`, unless you stopped it (see `stop` below); one the executor refuses posts `🚫 the executor rejected the task — <why>`. When the agent needs something from you it posts `❓ <its question>`; your next message in the conversation is the answer. On Google Chat, the gateway rewrites the markdown Chat's text format has no syntax for. A heading becomes a bold line, a rule is dropped, and a bulleted list's marker becomes the one Chat draws a bullet from. A pipe table becomes a monospace block with its columns lined up.
@@ -564,6 +627,8 @@ When an auto-merged fix is still broken, the post-merge check opens a pull reque
 
 A member listed in `KUBEAGENTS_DIAL_ADMINS` also gets the level's radio buttons and a **Request auto-merge** or **Stop** button for the repository shown. Everyone else sees the same lines read-only. The agent checks the presser on every change, and its one-line answer appears under the panel for the person who pressed. While a step-down's pull request is open, **Stop** answers that it is already stopping and opens nothing, and **Request auto-merge** is refused until that pull request is merged or closed.
 
+Risk-tier rules (`max_risk` in `.kube-agents/automation.yaml`) apply only to `dev` and `test` environments and obey the dial's top-level Auto-merge ceiling. They do not appear as per-kind clean-merge rows on the panel, and post-merge health tracking currently covers registered fix recipes only.
+
 ### People seen
 
 The gateway keeps a record of the people who write to it, so an install can count them. Each person who writes on Google Chat, Slack, Discord or, with the gateway's Teams backend armed, Microsoft Teams, once the gateway has verified them, has one hashed key and the time of their last turn, within an hour. A person is the identity the gateway attributes the turn to, so a principal map that folds two member IDs into one identity makes them one person. The key is derived for this record alone and matches no other pseudonym the install keeps.
@@ -627,7 +692,7 @@ The session pods that [Security and IAM](/kube-agents/reference/security-and-iam
 
 ## Microsoft Teams
 
-An experimental Microsoft Teams Bot Framework relay (`spec.integration.teams`) connects the gateway (`agents/platform/scripts/teams_relay_patch.py` and `agents/chat/plugins/platforms/teams/`) to `/v1/chat/teams/*` on the credential broker (`TeamsRelay` in `agents/platform/scripts/credential_proxy.py`). The broker holds `TEAMS_APP_ID` and `TEAMS_APP_PASSWORD`, mints and caches Microsoft Entra OAuth 2.0 `client_credentials` tokens, and enforces optional single-tenant isolation (`TEAMS_TENANT_ID`). Outbound calls on `/v1/chat/teams/api` are restricted to `POST v3/conversations/<id>/activities`, plus `PUT` on one `activities/<id>` for the gateway's status line (excluding `/activities/history`), on official Bot Framework hosts (`smba.trafficmanager.net` and `*.botframework.com`, with query strings, fragments, and HTTP redirects refused).
+An experimental Microsoft Teams Bot Framework relay (`spec.integration.teams`) connects the gateway (`agents/platform/scripts/teams_relay_patch.py` and `agents/chat/plugins/platforms/teams/`) to `/v1/chat/teams/*` on the credential broker (`TeamsRelay` in `agents/platform/scripts/credential_proxy.py`). The broker holds `TEAMS_APP_ID` and `TEAMS_APP_PASSWORD`, mints and caches Microsoft Entra OAuth 2.0 `client_credentials` tokens, and enforces optional single-tenant isolation (`TEAMS_TENANT_ID`). Outbound calls on `/v1/chat/teams/api` are restricted to `POST v3/conversations/<id>/activities`, plus `PUT` on one `activities/<id>` for the gateway's status line (excluding `/activities/history`), on official Bot Framework hosts (`smba.trafficmanager.net` and `*.botframework.com`, with query strings, fragments, and HTTP redirects refused). The same hosts take `PUT` and `DELETE` on one activity's `reactions/<reaction>`, for the bot's own reaction on your message.
 
 The in-pod event queue (`/v1/chat/teams/events`, `/ack`, `/nack`) is wired between the Hermes gateway and credential broker, and the gateway adapter, not the broker, applies the user allowlist (`TEAMS_ALLOWED_USERS` / `TEAMS_ALLOW_ALL_USERS`). List users by Entra ID Object ID (`from.aadObjectId`) or `from.id`: an inbound Teams activity carries no UPN or email, so such entries match no one, and display names are never matched.
 

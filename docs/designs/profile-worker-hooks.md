@@ -82,15 +82,15 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   the tool calls of a profile task. The adapter writes no file for a tool call.
 - The broker's records. An `/v1/exec` call leaves a start record and an outcome record, each
   with the task id and the credential's id in its principal and with no argument. An MCP relay
-  call leaves two lines. For a `/v1/vcs/` call that succeeds, only a metric and the HTTP request
-  line were found, with no task and no repository. The broker keeps in memory which task made
+  call leaves two lines. A `/v1/vcs/` call that succeeds leaves a metric and the HTTP request
+  line, with no task and no repository; a profile task's `publish`, `proposal-create` or
+  `proposal-update` also leaves the line of row 6. The broker keeps in memory which task made
   which branch and proposal; only its own checks read that record, and a restart loses it.
 - The opened pull request. The broker adds a one-time claim token to a `proposal-create` answer
-  that names the proposal's url and number, for each role. The version-control client in the
-  worker image prints the token on stderr in the `proposal-opened` line, and nothing in the
-  worker removes it, so the model reads it when the harness returns stderr. The profile role has
-  no `proposal-claim` verb. The gateway renders a `notice` artifact ("a PR it opened"); nothing
-  produces one.
+  that names the proposal's url and number, for each role but the profile role (row 7). The
+  version-control client in the worker image prints the `proposal-opened` line on stderr, with
+  no token for a profile task. The profile role has no `proposal-claim` verb. The gateway
+  renders a `notice` artifact ("a PR it opened"); nothing produces one.
 - Telemetry. A worker pod emits no trace and no metric. Its one structured per-tool log is the
   record of row 2.
 - The second harness. The AgentProfile accepts the harness type `claude-code` only, and the
@@ -161,8 +161,9 @@ not have it today:
 - An Antigravity driver gets the same from its stream. A tool step has a step index (today it
   only removes a duplicate), an end state of DONE or ERROR with an error type and message, and a
   duration. The driver maps the two end states to one event today and reads none of these
-  fields. A denied call is a step that ends in ERROR, and it is also in the list of denied
-  actions at the end. Antigravity cannot run a profile task today.
+  fields. Until it reads the end state, each end line under that driver would say `status: ok`,
+  also for a step that ends in ERROR. A denied call is a step that ends in ERROR, and it is also
+  in the list of denied actions at the end. Antigravity cannot run a profile task today.
 - The core-agent driver has more today: its result event carries the tool and a failed flag,
   and its wire has the call's id, which the driver does not pass on. The AgentProfile does not
   accept that harness type today.
@@ -172,12 +173,13 @@ Limits of the record:
 - As built, a call does not always leave both lines. A call with no result event (a stopped
   harness, a cancel, a deadline) leaves its start line only. Events that the adapter drains
   after an abandon, or after it stops the harness at a write refusal, leave no line. An end line
-  has no duration when its call id was cut for the line or when more than 1024 calls wait for a
-  result.
+  has no duration when its call id was cut for the line, when more than 1024 calls wait for a
+  result, or when the driver reads no call id on the result. The core-agent driver reads none
+  there, so none of its end lines has a duration.
 - The harness reports it. The harness and each tool run as one user, so treat a line as one
   that a process in the worker can omit or forge. For a `/v1/exec` call and an MCP relay call,
-  the broker's record is the one that counts. For a `/v1/vcs/` call the broker has no record
-  with the task today; row 6 adds one for each write verb, and a read verb still leaves none.
+  the broker's record is the one that counts. For a `/v1/vcs/` call the broker's record is the
+  line of row 6, for each write verb that succeeds; a read verb leaves none.
   On the platform agent, the tool commands run in a different pod and cannot write
   `audit.jsonl`.
 - The admin console and the skill-invocation metric read the `audit.jsonl` of the platform

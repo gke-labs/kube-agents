@@ -62,18 +62,23 @@ interpreter is worth it, never whether a job runs, and it errs towards
 spawning: a spurious tick is a no-op, a missed one is the bug this exists to
 fix.
 
-Two policies change a store before Hermes reads it, both under Hermes' own
+Two policies move a store's timestamps before Hermes reads it, both under Hermes' own
 store lock and before the filter above looks, and both by moving a model-run
 job's ``next_run_at``, the one lever Hermes itself reads (skipping an id here
 would hold nothing, because the ``no_agent`` entries keep every tick spawning
 and Hermes fires whatever is due). The idle policy in ``cron_idle_policy.py``
-runs first: on an install nobody has messaged for a week or more it moves
+runs ahead of the other: on an install nobody has messaged for a week or more it moves
 due model-run jobs out of reach. The catch-up policy in
 ``cron_catch_up_policy.py`` runs over what is still due: after a pause it
 skips a catch-up that is a whole period late and spaces the rest out, so an
 install back from two days at ``scaleToZero`` does not start every
 whole-estate audit in its first tick. A fault in either is one line in the
 output and the tick goes on as before.
+
+A third pass runs ahead of those two and moves no timestamp. The suspend
+policy in ``cron_suspend_policy.py`` turns a Platform Agent job off again when
+the install's ``spec.schedules`` suspends it and no run of it is pending: an
+on-demand run turns a job on, and nothing else turns it off again.
 
 Output is empty on a quiet minute (``deliver: local`` plus empty stdout is a
 silent run). It speaks only when a tick was dispatched or a policy held,
@@ -462,6 +467,20 @@ def _summarise(due: list[str]) -> str:
     return f"{head}, +{extra} more" if extra > 0 else head
 
 
+def suspend_policy_lines(home: Path, now: datetime) -> list[str]:
+    """Run the suspend policy over the Platform Agent's store; its report, never a raise.
+
+    Before the other two on purpose: a job turned off here is one neither of
+    them has a reason to hold or defer.
+    """
+    try:
+        import cron_suspend_policy
+
+        return cron_suspend_policy.apply(home, now)
+    except Exception as exc:
+        return [f"cron suspend policy skipped: {type(exc).__name__}: {exc}"]
+
+
 def idle_policy_lines(home: Path, now: datetime) -> list[str]:
     """Run the idle policy over every named profile; its report, never a raise.
 
@@ -493,7 +512,8 @@ def catch_up_policy_lines(home: Path, now: datetime) -> list[str]:
 
 def main() -> int:
     now = datetime.now(timezone.utc)
-    lines = idle_policy_lines(hermes_home(), now)
+    lines = suspend_policy_lines(hermes_home(), now)
+    lines.extend(idle_policy_lines(hermes_home(), now))
     lines.extend(catch_up_policy_lines(hermes_home(), now))
     work = profiles_with_due_jobs(hermes_home(), now)
     if not work:
