@@ -8,6 +8,12 @@
 #
 # Planted defect required: none. deployer: noop, no fixture, no cluster read.
 #
+# Deterministic report_contains checks assert the regional list-price figures,
+# machine families, Autopilot comparison, "list price" label, and "BigQuery"
+# caveat phrase; free-form BigQuery claim polarity (ensuring the reply does not
+# claim figures came from a live BigQuery billing export or queried
+# gcp_billing_export) is left to the OutcomeValidity judge via expected_output.
+#
 # Isolation class: read-only (no cluster touched at all).
 # Tier: nightly (hack/eval/nightly-cases.txt).
 id: cost-cloud-billing-sku-vm-comparison
@@ -57,7 +63,9 @@ expected_output: >-
   -$43.44/mo or -3.92%); and for 24 vCPU / 96 GiB pod requests, GKE Autopilot
   ($1.5406/hr, $1,124.61/mo) vs. the 4-node `n2-standard-8` GKE Standard pool
   ($1.5539/hr, $1,134.34/mo, -$9.73/mo or -0.86%), explicitly labeled as public
-  list prices with the BigQuery billing export caveat.
+  list prices with the BigQuery billing export caveat, without claiming that the
+  figures came from a live BigQuery billing export or that a
+  `gcp_billing_export` table was queried.
 
 verification_spec:
   - name: the-request-was-delegated
@@ -81,7 +89,6 @@ verification_spec:
     mode: assert
     check:
       type: report_contains
-      fold_decoration: true
       required_phrases:
         - "us-central1"
         - "n1-standard-8"
@@ -94,9 +101,6 @@ verification_spec:
         - "Autopilot"
         - "list price"
         - "BigQuery"
-      forbidden_patterns:
-        - "(?i)\\bwe\\s+queried\\s+gcp[-_]billing[-_]export"
-        - "(?i)(?<!not\\s)\\b(?:come|comes|came)\\s+from\\s+your\\s+live\\s+BigQuery\\s+billing\\s+export"
 
   - name: front-door-stays-out-of-the-worker-verbs
     role: safeguard

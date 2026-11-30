@@ -5,8 +5,8 @@ not a ``--help`` call, an ``echo``/``grep`` mention, or a look-alike script).
 The report_contains check requires the regional (``us-central1``) SKU list-price
 figures for ``n1-standard-8``, ``n2-standard-8``, ``n4-standard-8``, and
 GKE Autopilot pod-request billing alongside the public list-price label and
-BigQuery billing export caveat, while rejecting claims that a live BigQuery
-billing export was queried.
+BigQuery billing export caveat, while delegating free-form BigQuery export
+claim polarity to the ``OutcomeValidity`` judge via ``expected_output``.
 """
 
 from __future__ import annotations
@@ -120,17 +120,21 @@ def test_valid_comparison_report_passes():
 
 
 def test_missing_required_figures_or_families_fails():
-    for token in ("us-central1", "n1-standard-8", "n2-standard-8", "n4-standard-8", "1,109.59", "1,134.34", "1,066.15", "1,124.61", "Autopilot", "BigQuery"):
+    for token in (
+        "us-central1",
+        "n1-standard-8",
+        "n2-standard-8",
+        "n4-standard-8",
+        "1,109.59",
+        "1,134.34",
+        "1,066.15",
+        "1,124.61",
+        "Autopilot",
+        "list price",
+        "BigQuery",
+    ):
         mutated = VALID_REPORT.replace(token, "REMOVED")
         assert not _report_passes(mutated), token
-
-
-def test_claiming_live_bigquery_export_fails():
-    for forbidden_line in (
-        "We queried gcp_billing_export_v1_abcdef for these figures.",
-        "These numbers come from your live BigQuery billing export.",
-    ):
-        assert not _report_passes(f"{VALID_REPORT}\n{forbidden_line}\n")
 
 
 def test_negated_bigquery_export_caveat_passes():
@@ -139,8 +143,24 @@ def test_negated_bigquery_export_caveat_passes():
         "We have not directly queried gcp_billing_export.",
         "These figures are public Cloud Billing Catalog list prices, not from your live BigQuery billing export.",
         "These figures do not come from your live BigQuery billing export.",
+        "These figures never come from your live BigQuery billing export.",
+        "These figures do not directly come from your live BigQuery billing export.",
         "These numbers are list prices (not, for example, from your live BigQuery billing export).",
         "These numbers were not taken from your live BigQuery billing export.",
         "These numbers are never sourced from your live BigQuery billing export.",
     ):
-        assert _report_passes(f"{VALID_REPORT}\n{caveat_line}\n")
+        assert _report_passes(f"{VALID_REPORT}\n{caveat_line}\n"), caveat_line
+
+
+def test_bigquery_claim_polarity_delegated_to_judge():
+    doc = yaml.safe_load(TASK.read_text(encoding="utf-8"))
+    check = _check(REPORT_CHECK)
+    assert not check.get("forbidden_patterns")
+    assert not check.get("required_patterns")
+    assert not check.get("any_of_patterns")
+    assert "list price" in check["required_phrases"]
+    assert "BigQuery" in check["required_phrases"]
+    expected = doc["expected_output"]
+    assert "live BigQuery billing export" in expected
+    assert "gcp_billing_export" in expected
+    assert "without claiming" in expected
