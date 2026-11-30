@@ -27,8 +27,9 @@ import (
 
 // builtinSchedulesEnvVar carries spec.schedules to the agent pod as a JSON document
 // (imageCronPolicy). The entrypoint hands it to profile_scaffold.py, which holds off the
-// suspended jobs in the Platform Agent's cron roster on every start. It goes away with that
-// roster (Track 8), once every built-in is an AgentSchedule.
+// suspended jobs in the Platform Agent's cron roster on every start, and the cron dispatcher
+// (cron_suspend_policy.py) reads it on every tick to hold them off again after an on-demand
+// run. It goes away with that roster (Track 8), once every built-in is an AgentSchedule.
 const builtinSchedulesEnvVar = "KUBE_AGENTS_BUILTIN_SCHEDULES"
 
 // imageCronJobIDs are the job ids the agent image ships in the Platform Agent's cron roster
