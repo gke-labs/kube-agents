@@ -843,6 +843,14 @@ def _session_pod_of(conversation: str) -> str | None:
     return idle_reply.session_pod(pods, conversation)
 
 
+def _session_pods_seen() -> int | None:
+    """How many session pods the install has, live or not, or ``None`` when the
+    read failed (:func:`idle_reply.session_pod_count`). Zero is the platform
+    front door, which runs every turn without one."""
+    pods = _kubectl_read(["get", "pods", "-l", idle_reply.SESSION_POD_SELECTOR, "-o", "json"], "the session pods")
+    return idle_reply.session_pod_count(pods)
+
+
 def _gateway_door_target(agent_service: str, service: str) -> str | None:
     """The port-forward target for a gateway door: the Lease holder's pod, the
     door's Service when no Lease names one, or ``None`` when a read failed.
@@ -3164,6 +3172,18 @@ class _InjectRelayTransport:
         if _opening_filed_no_card(result):
             turn.ended = "the opening turn completed and filed no card, so no report could be relayed"
             return turn
+        if _session_pod_of(turn.conversation) == "" and _session_pods_seen() == 0:
+            # The opening ran and no session pod exists at all, live or not:
+            # this front door runs turns without one (the platform door), so
+            # the case cannot run here. Only on that read fact; a failed read
+            # or pods that carry another key fall through to _session_pod,
+            # which stays infrastructure.
+            raise relayed_report.RelayNotServed(
+                f"no session pod at all on this install after the opening turn on {turn.conversation} "
+                f"(none carries {idle_reply.SESSION_POD_SELECTOR}): its front door runs turns without "
+                "one, so the replies have no session pod to land on",
+                result,
+            )
         turn.session = self._session_pod(turn.conversation, "opening turn")
         self._opening, self._conversation, self._root = result, turn.conversation, turn.task_id
         return turn
