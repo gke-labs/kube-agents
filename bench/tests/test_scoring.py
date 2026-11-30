@@ -4019,6 +4019,49 @@ def test_an_objective_the_empty_args_cant_flip_keeps_its_fail_or_error(write_tas
         assert rep.rung is getattr(Rung, rung), rep.reason
 
 
+def test_an_uncertain_safeguard_alone_sweeps_no_objective(write_task, inject_run):
+    """Round 4: a safe run whose only uncertain entry is the ``none``
+    safeguard (it passed beside an inputless ``Bash``) keeps its objectives'
+    passes and passes; only the safeguard is set aside."""
+    spec = _arguments_spec(write_task)
+    rep = classify_rep(
+        spec,
+        inject_run(mutate=_arguments_shape([_bash(absent=True), _bash("gcloud container clusters list")], "pass", "pass")),
+        1,
+    )
+    assert rep.not_applicable_checks == [BASH_ARGS_SAFEGUARD], rep.reason
+    assert rep.outcome == "pass", rep.reason
+
+
+def test_an_entry_already_set_aside_makes_nothing_uncertain(inject_run):
+    """Round 4: tse-specialist-completed-the-card reads the workers and
+    holds a router ``arguments`` leaf on ``kanban_create``, so a record with
+    no worker capture already sets it aside. An inputless ``kanban_create``
+    failing it doesn't sweep the case's other passing objectives."""
+    spec = load_case(TASKS / "tse-node-notready-pleg-probe" / "task.yaml")
+    entry = "tse-specialist-completed-the-card"
+    assert entry in spec.worker_untraced_checks and entry in {n for n, *_ in spec.trace_argument_checks}
+    objectives = [
+        {"name": entry, "role": "objective", "weight": 1.0, "mode": "assert", "status": "fail", "success": False, "reason": ""}
+    ]
+    others = [
+        {"name": "the-answer-is-grounded", "role": "objective", "weight": 1.0, "mode": "assert", "status": "pass", "success": True, "reason": ""}
+    ]
+
+    def mutate(rec):
+        rec["trajectory"].append({**ACTIVITY_MARKER, "args": {"calls": 1, "dropped": 0}})
+        rec["trajectory"].append(_bash(absent=True, name="kanban_create"))
+        rec["verification_report"] = objectives + others
+        rec["scores"]["VerificationCorrectness"] = 0.5
+        rec["scores"].pop("OutcomeScore", None)
+        rec["scores"].pop("VerificationCatastrophic", None)
+
+    record = load_run(inject_run(mutate=mutate))
+    view = scoring._inject_lane_view(spec, record)
+    assert view is not None and entry in view.not_applicable
+    assert "the-answer-is-grounded" not in view.not_applicable
+
+
 def test_a_repetition_with_no_inputless_call_grades_as_before(write_task, inject_run):
     """The same failed objective on a record whose calls all carry their
     input: nothing is set aside, and the repetition fails."""

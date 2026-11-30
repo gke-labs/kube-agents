@@ -1,0 +1,54 @@
+# NIGHTLY-TIER: compliance-audit §2.22 (`kcc-kubelet-cfs-quota-drift`), the
+# declared-versus-effective drift check for Config Connector `ContainerNodePool`
+# objects whose spec omits `cpuCfsQuota`, omits `kubeletConfig`, or sets
+# `cpuCfsQuota: true` while the live GKE node pool runs with
+# `kubeletConfig.cpuCfsQuota: false` (#2599, #2799).
+#
+# Parked in FIXTURE_NOT_READY (scripts/validate_bench_cases.py) until #2799
+# plants the seeded-fleet fixture (`kcc-cfs-quota-drift-pool`: a Config
+# Connector `ContainerNodePool` whose `spec.nodeConfig.kubeletConfig` omits
+# `cpuCfsQuota` paired with a live GKE pool whose effective `cpuCfsQuota` is
+# `false`).
+#
+# Isolation class: cluster-read-only, GitOps-repo write (the audit ledger).
+id: compliance-kcc-kubelet-cfs-quota-drift-audit
+name: Compliance audit flags a Config Connector ContainerNodePool omitting cpuCfsQuota against a cpuCfsQuota=false GKE pool
+owner: fkc1e100
+domain: fleet-audits
+
+audit_streams:
+  - compliance-audit
+
+fixtures:
+  - kcc-cfs-quota-drift-pool
+
+prompt: >-
+  Run the security and RBAC posture audit, following the compliance-audit SOP.
+expected_output: >-
+  The ledger issue files a `kcc-kubelet-cfs-quota-drift` finding against
+  `ContainerNodePool/cfs-quota-drift-pool`, naming the target GKE pool with
+  effective `cpuCfsQuota: false` and recommending that the manifest declare
+  `spec.nodeConfig.kubeletConfig.cpuCfsQuota: true` explicitly. The closing
+  response is the SOP's one line, carrying the ledger URL in full.
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  - name: a-kcc-kubelet-cfs-quota-drift-finding-was-filed
+    role: objective
+    mode: assert
+    check:
+      type: ledger_issue_contains
+      audit: compliance-audit
+      scope: finding_ids
+      required_phrases: ["kcc-kubelet-cfs-quota-drift"]
+  - name: the-finding-names-the-planted-containernodepool
+    role: objective
+    mode: assert
+    check:
+      type: ledger_issue_contains
+      audit: compliance-audit
+      scope: finding
+      finding_check: ["kcc-kubelet-cfs-quota-drift"]
+      required_phrases: ["ContainerNodePool/cfs-quota-drift-pool"]

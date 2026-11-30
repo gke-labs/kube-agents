@@ -432,6 +432,23 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
+    # Needs a Standard Linux node pool created with kubeletConfig.cpuCfsQuota=false
+    # hosting pods with resources.limits.cpu (#2799); drift-pool-outlier in
+    # bench/tf/fleet/fixtures.json had to switch from cpuCfsQuota=false to
+    # podPidsLimit=4096 because the pinned Terraform provider omits
+    # cpuCfsQuota=false on in-place pool updates.
+    "consistency-kubelet-cfs-quota-pool-audit": (
+        "#2799: needs cfs-quota-disabled-pool (Standard Linux node pool with "
+        "kubeletConfig.cpuCfsQuota=false hosting pods with resources.limits.cpu) "
+        "planted on the seeded fleet"
+    ),
+    # Needs a Config Connector ContainerNodePool whose spec omits cpuCfsQuota
+    # paired with a live GKE pool running with effective cpuCfsQuota=false (#2799).
+    "compliance-kcc-kubelet-cfs-quota-drift-audit": (
+        "#2799: needs kcc-cfs-quota-drift-pool (Config Connector ContainerNodePool "
+        "omitting cpuCfsQuota against a live cpuCfsQuota=false GKE pool) planted "
+        "on the seeded fleet"
+    ),
     # Fixture planted in bench/tf/fleet/main.tf (#2587); parked until the
     # postsubmit fleet reconcile applies health-check-shadowed across the pool
     # projects, after which a follow-up moves it to nightly-cases.txt.
@@ -686,13 +703,6 @@ FIXTURE_NOT_READY = {
         "read fails for a reason that is not the case's, and the blocked path is "
         "graded by the rule's unit tests on a recorded list"
     ),
-    # Needs the two orphaned-snapshot roles past their age gate: the GCE
-    # compute audit's 2.5 flags a snapshot only when
-    # (now - creationTimestamp).days > 90, and the timestamp is server-set,
-    # so the pool's snapshots of 2026-11-18 are invisible to the check until
-    # 2027-02-17. The entry goes in the pull request that moves the case to
-    # the nightly file on that date, once the fixture-state scan reads both
-    # roles ready on every pool project.
     # Needs a Deployment with a name of 47 characters or more whose live pod is
     # idle and whose replaced pod, inside the seven-day window, was busy. No
     # planted Deployment with a long name has a replaced pod.
@@ -700,6 +710,13 @@ FIXTURE_NOT_READY = {
         "#7048: needs the long-name-replaced-pod role, a long-named Deployment with an idle live pod "
         "and a busy pod replaced inside the audit's seven-day window; no pool project carries one"
     ),
+    # Needs the two orphaned-snapshot roles past their age gate: the GCE
+    # compute audit's 2.5 flags a snapshot only when
+    # (now - creationTimestamp).days > 90, and the timestamp is server-set,
+    # so the pool's snapshots of 2026-11-18 are invisible to the check until
+    # 2027-02-17. The entry goes in the pull request that moves the case to
+    # the nightly file on that date, once the fixture-state scan reads both
+    # roles ready on every pool project.
     "compute-declared-intent-no-finding": (
         "#1408: needs the declared-orphan-snapshot and orphan-snapshot roles past their "
         "91-day age gate (bench/tf/fleet/fixtures.json ready_after_hours); the pool's "
