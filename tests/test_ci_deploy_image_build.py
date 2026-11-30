@@ -15,15 +15,16 @@ the build id (the test that keeps the loop from being simplified back into a
 stream); FAILURE prints the log and exits non-zero; a `describe` call that
 errors is polled again rather than failing the run; the region the worker
 pool needs reaches every call; a build that ended failed on BuildKit's
-"flightcontrol: exceeded retry timeout" is submitted once more, and no other
-failure is (#3911); a build that ended failed on a registry "429 Too Many
-Requests" is submitted once more after a backoff (#7033).
+"flightcontrol: exceeded retry timeout" (#3911), or on a registry "429 Too
+Many Requests" after a backoff (#7033), is submitted once more, and no other
+failure is.
 """
 
 import os
 import pathlib
 import subprocess
 import tempfile
+import time
 import unittest
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -109,7 +110,7 @@ class CiDeployImageBuildTest(unittest.TestCase):
     # A test that reaches a terminal status never waits on the cap, so the
     # default only has to outlast a slow runner: at 2 s, a loaded runner hit it
     # after two ERR polls and failed "ERR ERR SUCCESS". The cap test passes 1.
-    def _run(self, describe_sequence, cap_seconds=60, region_args="", max_errors=20, log_line=_LOG_LINE):
+    def _run(self, describe_sequence, cap_seconds=60, region_args="", max_errors=20, log_line=_LOG_LINE, backoff_seconds=0):
         script = "\n".join(
             [
                 "set -euo pipefail",
@@ -142,7 +143,7 @@ class CiDeployImageBuildTest(unittest.TestCase):
             "CI_BUILD_CALL_TIMEOUT_SECONDS": "5",
             "CI_BUILD_DESCRIBE_MAX_CONSECUTIVE_ERRORS": str(max_errors),
             # The real backoff is 120 s; the tests do not wait on it.
-            "CI_BUILD_RATE_LIMIT_BACKOFF_SECONDS": "0",
+            "CI_BUILD_RATE_LIMIT_BACKOFF_SECONDS": str(backoff_seconds),
         }
         return subprocess.run(
             ["bash", "-c", script], capture_output=True, text=True, env=env, timeout=120,
@@ -259,6 +260,12 @@ class CiDeployImageBuildTest(unittest.TestCase):
         self.assertIn("attempt 1 of 2", warning[0])
         self.assertIn("in 0s", warning[0], "the warning says how long it waits")
         self.assertIn(_RETRY_BUILD_ID, self._calls("builds describe")[-1])
+
+    def test_the_rate_limit_resubmit_waits_out_the_backoff(self):
+        start = time.monotonic()
+        result = self._run("FAILURE SUCCESS", log_line=_RATE_LIMIT_LOG_LINE, backoff_seconds=2)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertGreaterEqual(time.monotonic() - start, 2, "the resubmit waited the backoff")
 
     def test_a_second_rate_limited_build_fails_the_run(self):
         result = self._run("FAILURE", log_line=_RATE_LIMIT_LOG_LINE)
