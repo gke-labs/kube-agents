@@ -271,6 +271,7 @@ NUMBER_WORDS = {
             "twenty-seven",
             "twenty-eight",
             "twenty-nine",
+            "thirty",
         )
     )
 }
@@ -37680,6 +37681,23 @@ class TestPlainChatLines(unittest.TestCase):
         self.assertEqual(
             audit_report.summary_row(finding),
             "`major` seeded-a/kube-system: ip-masq-agent can't start on one or more node pools",
+        )
+
+    def test_missing_ephemeral_storage_limit_is_rostered_and_phrased(self):
+        self.assertIn(
+            "missing-ephemeral-storage-limit",
+            audit_report.AUDITS["obtainability-audit"].checks,
+        )
+        finding = make_finding(
+            check="missing-ephemeral-storage-limit",
+            severity="minor",
+            cluster="proj/us-central1-c/seeded-c",
+            namespace="seeded-compute-class",
+            obj="Deployment/batch-worker-a",
+        )
+        self.assertEqual(
+            audit_report.summary_row(finding),
+            "`minor` seeded-c/seeded-compute-class: batch-worker-a has no ephemeral-storage limit",
         )
 
     def test_a_cluster_setting_on_an_object_names_it_in_brackets(self):

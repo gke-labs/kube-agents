@@ -71,6 +71,7 @@ fleet_resource_property = "kube_agents_bench.verifiers:FleetResourcePropertyVeri
 forge_issue_state = "kube_agents_bench.verifiers:ForgeIssueStateVerifier"
 gateway_plugins_as_shipped = "kube_agents_bench.verifiers:GatewayPluginsAsShippedVerifier"
 github_writes = "kube_agents_bench.verifiers:GitHubWritesVerifier"
+kube_proxy_audit = "kube_agents_bench.kube_proxy_audit:KubeProxyAuditVerifier"
 ledger_issue_contains = "kube_agents_bench.verifiers:LedgerIssueContainsVerifier"
 notification_fell_back_to_home = "kube_agents_bench.notify_fallback:NotificationFellBackToHomeVerifier"
 oobe_audits_started = "kube_agents_bench.oobe:OobeAuditsStartedVerifier"
