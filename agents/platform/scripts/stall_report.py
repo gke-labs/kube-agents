@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import urllib.parse
@@ -228,6 +229,9 @@ GATEWAY_KIND = "Gateway"
 SCALED_TO_ZERO_DETAIL = "Programmed=False"
 DEPLOYMENTS_RESOURCE = "deployments"
 GATEWAY_CLASSES_RESOURCE = "gatewayclasses.gateway.networking.k8s.io"
+# A GatewayClass name: a Kubernetes object name (DNS subdomain), at most 253
+# characters.
+GATEWAY_CLASS_NAME_RE = re.compile(r"(?=.{1,253}$)[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*")
 LABEL_SELECTOR_FLAG = "-l"
 # How an in-cluster gateway controller labels the proxy Deployment it runs for
 # a Gateway, by the GatewayClass's spec.controllerName, and the namespace it
@@ -522,7 +526,10 @@ class ScaleResolver:
         meta = gateway.get("metadata") or {}
         namespace = meta.get("namespace", "")
         class_name = (gateway.get("spec") or {}).get("gatewayClassName")
-        if not class_name:
+        # The class name goes to kubectl as an argument: one that isn't an
+        # object name is not read, and the Gateway counts as one whose class
+        # couldn't be found.
+        if not isinstance(class_name, str) or not GATEWAY_CLASS_NAME_RE.fullmatch(class_name):
             return False
         classes = self._items(KUBECTL_GET, GATEWAY_CLASSES_RESOURCE, class_name)
         if not classes:
