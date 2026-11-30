@@ -4380,3 +4380,18 @@ def test_per_case_rate_rule_catches_two_of_six_against_deep_baseline():
     assert any("kanban: failed 2 of 6" in r for r in verdict.reasons)
 
 
+def test_per_case_rate_rule_outranks_wiped_case_weather():
+    regressed = _case(case="stable", passes=1, scored=3, baseline_runs=21, baseline_passes=21)
+    wiped = _case(case="wiped", passes=0, scored=0, infra=3)
+
+    advisory = grade_suite([regressed, wiped])
+    assert advisory.outcome == SUITE_OUTCOME_NOT_EVALUATED
+    assert advisory.not_evaluated == ["wiped"]
+
+    armed = grade_suite([regressed, wiped], case_rate_armed=True)
+    assert armed.outcome == SUITE_OUTCOME_RED
+    assert not armed.not_evaluated
+    assert any("stable: failed 2 of 3" in r for r in armed.reasons)
+    assert any("wiped" in r for r in armed.reasons)
+
+

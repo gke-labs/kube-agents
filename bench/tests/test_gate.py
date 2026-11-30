@@ -1925,3 +1925,47 @@ def test_per_case_rate_rule_composes_end_to_end_with_store(kanban_task, tmp_path
 
     assert main(["suite", "--case-result", str(out), "--baseline-dir", str(store)]) == 1
 
+
+@pytest.mark.parametrize(
+    ("admission_min_runs", "case_rate_min_baseline", "store_lines", "expected_case_runs"),
+    [
+        # Raising case-rate floor above the admission window (20 -> 30).
+        ("20", "30", 10, 21),
+        # Lowering admission window below the default case-rate floor (10 < 20).
+        ("10", "20", 7, 12),
+    ],
+)
+def test_per_case_rate_rule_refills_baseline_when_floor_exceeds_admission_window(
+    kanban_task,
+    tmp_path,
+    monkeypatch,
+    admission_min_runs,
+    case_rate_min_baseline,
+    store_lines,
+    expected_case_runs,
+):
+    """`_cmd_suite` refills baseline counts from the store when
+    `EVAL_CASE_RATE_MIN_BASELINE` exceeds the window `bench-gate case` pooled."""
+    monkeypatch.setenv("JUDGE_MODEL", JUDGE)
+    monkeypatch.setenv("BOOTSTRAP_ADMITTED", "agent-kanban-smoke")
+    monkeypatch.setenv("EVAL_ADMISSION_MIN_RUNS", admission_min_runs)
+    monkeypatch.setenv("EVAL_CASE_RATE_MIN_BASELINE", case_rate_min_baseline)
+    monkeypatch.setenv("EVAL_CASE_RATE_ARMED", "1")
+    lines = [
+        baseline_line(
+            "agent-kanban-smoke",
+            runs=3,
+            passes=3,
+            at=f"2026-08-{i + 1:02d}T00:00:00Z",
+        )
+        for i in range(store_lines)
+    ]
+    store = store_with(tmp_path, *lines)
+    out = tmp_path / "case.json"
+    runs = [FIXTURE_RUNS / GREEN_RUNS[0], FIXTURE_RUNS / RED_RUNS[0], FIXTURE_RUNS / RED_RUNS[1]]
+    doc = graded_case(kanban_task, runs, out, store)
+    assert doc["baseline_runs"] == expected_case_runs
+    assert doc["baseline_runs"] < int(case_rate_min_baseline)
+
+    assert main(["suite", "--case-result", str(out), "--baseline-dir", str(store)]) == 1
+

@@ -791,6 +791,40 @@ def _baseline_rate(
     return (passes / runs) if runs else None
 
 
+def _with_case_rate_baselines(
+    cases: list[dict[str, Any]], store: BaselineStore, min_baseline: int
+) -> list[dict[str, Any]]:
+    """Refill per-case baseline counts from ``store`` up to ``min_baseline``.
+
+    ``bench-gate case`` pools evidence using ``EVAL_ADMISSION_MIN_RUNS``, so
+    raising ``EVAL_CASE_RATE_MIN_BASELINE`` above the admission window (or
+    lowering ``EVAL_ADMISSION_MIN_RUNS`` below it) would otherwise cap
+    ``baseline_runs`` below ``min_baseline`` and silently disable the rule.
+    """
+    out: list[dict[str, Any]] = []
+    for case in cases:
+        existing_runs = int(case.get("baseline_runs") or 0)
+        raw_key = case.get("version_key")
+        if (
+            not case.get("admitted")
+            or existing_runs >= min_baseline
+            or not isinstance(raw_key, dict)
+        ):
+            out.append(case)
+            continue
+        case_id = str(case.get("case") or "")
+        evidence = store.evidence_for(
+            case_id, VersionKey.from_dict(raw_key), min_runs=min_baseline
+        )
+        if evidence is not None and evidence.runs > existing_runs:
+            out.append(
+                {**case, "baseline_runs": evidence.runs, "baseline_passes": evidence.passes}
+            )
+        else:
+            out.append(case)
+    return out
+
+
 def _cmd_suite(args: argparse.Namespace) -> int:
     cases = _read_case_results(args.case_result)
     if isinstance(cases, str):
@@ -813,8 +847,10 @@ def _cmd_suite(args: argparse.Namespace) -> int:
     if baseline_rate is None:
         baseline_rate = _baseline_rate(cases, store, AdmissionBar.from_env())
 
+    suite_cases = _with_case_rate_baselines(cases, store, args.case_rate_min_baseline)
+
     verdict = grade_suite(
-        cases,
+        suite_cases,
         baseline_rate=baseline_rate,
         margin=args.margin,
         min_scored=args.min_scored,
