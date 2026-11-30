@@ -97,6 +97,7 @@ class TheFirstSegmentIsRead(unittest.TestCase):
             "(?i:no-notifications\\.x)",
             "(?x) no-notifications\\.a | no-notifications\\.b",
             "(no-notifications\\.a)(b)",
+            "(?m:^no-notifications\\.)",
         )
         refused = (
             "no-notifications\\.[^](]|\\._\\.cluster-seeded-c",
@@ -106,6 +107,7 @@ class TheFirstSegmentIsRead(unittest.TestCase):
             "no-notifications\\.*",
             "no-notifications\\.{0}",
             "no-notifications.",
+            "(?m)(?-m:^no-notifications\\.)",
         )
         for entry in accepted:
             with self.subTest(accepted=entry):

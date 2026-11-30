@@ -1213,12 +1213,19 @@ def audit_report_reader() -> Any:
     return module
 
 
+# A marker the walker puts after a group's items: the MULTILINE value outside it.
+MULTILINE_RESTORE = object()
+
+
 def _requires_prefix(items: list, needs: frozenset[str], multiline: bool, started: bool = False) -> bool:
     """Whether every match of the parsed `items` opens with one of the literals `needs`, read
     case-insensitively as the verifier searches. A `^` may stand before it only under
     MULTILINE: the verifier joins the ids with `\\n` and searches without it."""
     for index, (op, av) in enumerate(items):
         rest = list(items[index + 1 :])
+        if op is MULTILINE_RESTORE:
+            multiline = av
+            continue
         if op is sre_constants.AT and av is sre_constants.AT_BEGINNING and multiline and not started:
             continue
         if op is sre_constants.LITERAL:
@@ -1231,7 +1238,10 @@ def _requires_prefix(items: list, needs: frozenset[str], multiline: bool, starte
             started = True
             continue
         if op is sre_constants.SUBPATTERN:
-            return _requires_prefix([*av[-1], *rest], needs, multiline, started)
+            # A scoped `(?m:...)` or `(?-m:...)` holds inside the group only.
+            _, add_flags, del_flags, group = av
+            inner = (multiline or bool(add_flags & re.MULTILINE)) and not del_flags & re.MULTILINE
+            return _requires_prefix([*group, (MULTILINE_RESTORE, multiline), *rest], needs, inner, started)
         if op is sre_constants.BRANCH:
             return all(_requires_prefix([*branch, *rest], needs, multiline, started) for branch in av[1])
         if op in (sre_constants.MAX_REPEAT, sre_constants.MIN_REPEAT, getattr(sre_constants, "POSSESSIVE_REPEAT", None)):
