@@ -70,6 +70,11 @@ type netpolProfile struct {
 	MetadataDaemonPort   int32
 	MetadataDaemonSource string
 	AdditionalEgress     []networkingv1.NetworkPolicyEgressRule
+	// ProxyEgress is spec.proxy.egress resolved: the rules that let LiteLLM,
+	// which the chart gives the proxy variables, reach the proxy. The agent
+	// pod's policy does not take them: nothing in that pod is given the
+	// variables.
+	ProxyEgress []networkingv1.NetworkPolicyEgressRule
 	// OperatorNamespace is the reconciler's, carried to buildNetworkPolicy
 	// for the rule admitting the operator's pods on the metrics port; "" renders
 	// none.
@@ -249,6 +254,7 @@ func (r *PlatformAgentReconciler) resolveNetpolProfile(ctx context.Context, agen
 	if agent != nil && agent.Spec.NetworkPolicy != nil && len(agent.Spec.NetworkPolicy.AdditionalEgress) > 0 {
 		p.AdditionalEgress = toEgressRules(log, agent.Spec.NetworkPolicy.AdditionalEgress)
 	}
+	p.ProxyEgress = proxyEgressRules(log, agent)
 
 	return p
 }
@@ -335,6 +341,13 @@ func normalizeCIDRTarget(entry string, enforceMinPrefix bool) (*net.IPNet, bool)
 // the CR reads exactly as it did when the rule was working, so the first symptom is a
 // connection timeout inside the agent with no thread leading back to the spec.
 func toEgressRules(log logr.Logger, rules []agentv1alpha1.EgressRule) []networkingv1.NetworkPolicyEgressRule {
+	return toEgressRulesOf(log, additionalEgressField, rules)
+}
+
+// toEgressRulesOf is toEgressRules for the egress list of any spec field:
+// field is the path a dropped entry is logged under, so the operator's log
+// names the list the entry was written in.
+func toEgressRulesOf(log logr.Logger, field string, rules []agentv1alpha1.EgressRule) []networkingv1.NetworkPolicyEgressRule {
 	if len(rules) == 0 {
 		return nil
 	}
@@ -344,7 +357,7 @@ func toEgressRules(log logr.Logger, rules []agentv1alpha1.EgressRule) []networki
 		for _, p := range r.To {
 			ipNet, ok := normalizeCIDRTarget(p.CIDR, true)
 			if !ok {
-				log.Info("Dropping peer in spec.networkPolicy.additionalEgress: not a usable CIDR, or broader than the /12 (IPv4) or /48 (IPv6) floor",
+				log.Info("Dropping peer in "+field+": not a usable CIDR, or broader than the /12 (IPv4) or /48 (IPv6) floor",
 					"rule", i, "cidr", p.CIDR)
 				continue
 			}
@@ -363,13 +376,13 @@ func toEgressRules(log logr.Logger, rules []agentv1alpha1.EgressRule) []networki
 				// else.
 				exNet, exOK := normalizeCIDRTarget(ex, false)
 				if !exOK {
-					log.Info("Dropping unparseable except block in spec.networkPolicy.additionalEgress",
+					log.Info("Dropping unparseable except block in "+field,
 						"rule", i, "cidr", ipNet.String(), "except", ex)
 					continue
 				}
 				exOnes, exBits := exNet.Mask.Size()
 				if exBits != peerBits || exOnes <= peerOnes || !ipNet.Contains(exNet.IP) {
-					log.Info("Dropping except block outside its peer CIDR in spec.networkPolicy.additionalEgress",
+					log.Info("Dropping except block outside its peer CIDR in "+field,
 						"rule", i, "cidr", ipNet.String(), "except", ex)
 					continue
 				}
@@ -387,7 +400,7 @@ func toEgressRules(log logr.Logger, rules []agentv1alpha1.EgressRule) []networki
 		var ports []networkingv1.NetworkPolicyPort
 		for _, port := range r.Ports {
 			if port.Port < 1 || port.Port > 65535 {
-				log.Info("Dropping out-of-range port in spec.networkPolicy.additionalEgress", "rule", i, "port", port.Port)
+				log.Info("Dropping out-of-range port in "+field, "rule", i, "port", port.Port)
 				continue
 			}
 			protocol := corev1.ProtocolTCP
@@ -399,7 +412,7 @@ func toEgressRules(log logr.Logger, rules []agentv1alpha1.EgressRule) []networki
 			case "TCP":
 				protocol = corev1.ProtocolTCP
 			default:
-				log.Info("Dropping unknown protocol in spec.networkPolicy.additionalEgress", "rule", i, "protocol", port.Protocol)
+				log.Info("Dropping unknown protocol in "+field, "rule", i, "protocol", port.Protocol)
 				continue
 			}
 			portVal := intstr.FromInt32(port.Port)
@@ -413,7 +426,7 @@ func toEgressRules(log logr.Logger, rules []agentv1alpha1.EgressRule) []networki
 		// to ALL destinations (0.0.0.0/0). To prevent unintentional egress widening,
 		// require at least one valid peer before emitting an additional egress rule.
 		if len(peers) == 0 {
-			log.Info("Dropping egress rule in spec.networkPolicy.additionalEgress: no peer survived validation, and a rule with ports but no peer would permit egress to every destination",
+			log.Info("Dropping egress rule in "+field+": no peer survived validation, and a rule with ports but no peer would permit egress to every destination",
 				"rule", i)
 			continue
 		}
