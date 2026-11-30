@@ -60,11 +60,12 @@ output contract a consumer reads.
 
 A project-scoped role (`cluster_slot: null`: the startup-fail VM, the
 serial-flood VM, the world-open firewall rule and its VM, the health-check
-shadow rules on that VM's tag, the peered jumbo-frame network, the two orphaned snapshots) is published as
+shadow rules on that VM's tag, the peered jumbo-frame network, the two orphaned snapshots,
+the rejected Private Service Connect endpoint) is published as
 `<role>.confirmed` alone, and its subjects
 are read with `gcloud compute instances list`, `gcloud compute firewall-rules
-list`, `gcloud compute networks list` or `gcloud compute snapshots list` in the
-project. A cluster role can carry one such subject too, `reservation/<prefix>*`,
+list`, `gcloud compute networks list`, `gcloud compute snapshots list` or
+`gcloud compute forwarding-rules list` in the project. A cluster role can carry one such subject too, `reservation/<prefix>*`,
 read with `gcloud compute reservations list`. `serial_contains` reads an instance subject's serial port 1 output as
 well, with `gcloud compute instances get-serial-port-output`: the startup-fail
 VM's failure line is printed at boot only, and the buffer that holds it rotates
@@ -196,11 +197,18 @@ BLOB_SHA_SHORT = 8
 # cluster carries. Its subjects are `<kind>/<name-prefix>*`, read with
 # `gcloud compute <collection> list` in the project, and this is the kind to
 # collection map. The runner's probe grammar (hack/fleet-kubeconfigs.sh,
-# PROJECT_PROBE) accepts the first four kinds. A network's listing carries
+# PROJECT_PROBE) accepts all but reservation. A network's listing carries
 # its `peerings`, which is how the declared-mtu-peering role reads both
 # halves of its peering, one list per network.
-PROJECT_COLLECTIONS = {"instance": "instances", "firewall": "firewall-rules", "network": "networks", "snapshot": "snapshots", "reservation": "reservations"}
-PROJECT_SUBJECT_RE = re.compile(r"(instance|firewall|network|snapshot|reservation)/(?P<prefix>[a-z0-9][a-z0-9-]*)\*")
+PROJECT_COLLECTIONS = {
+    "instance": "instances",
+    "firewall": "firewall-rules",
+    "network": "networks",
+    "snapshot": "snapshots",
+    "reservation": "reservations",
+    "forwarding-rule": "forwarding-rules",
+}
+PROJECT_SUBJECT_RE = re.compile(r"(instance|firewall|network|snapshot|reservation|forwarding-rule)/(?P<prefix>[a-z0-9][a-z0-9-]*)\*")
 # A reservation is the project's, and the node pool that names it is a
 # cluster's. So this one project subject is also for a cluster role: each of
 # the two reservation roles (missing-reservation-pool and
