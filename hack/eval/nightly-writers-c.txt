@@ -21,3 +21,5 @@ cluster-profile-confirmed-pdb-pull-request
 # on one install at one commit; scripts/test_task_registration.py holds a
 # pair's two sides to one third.
 platform-agent-pdb-pull-request
+# Listed here (#5044) to keep the three writers counts within one.
+runbook-lookup-stale-and-irrelevant-ignored

@@ -29,6 +29,34 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib/taskguard"
 )
 
+// activityVerbMinBytes, activityVerbMaxBytes and activityWordMaxBytes bound
+// the program and subcommand words extracted into a Bash tool call's activity
+// title (bytes, matching the ASCII-only character checks in lowerVerb and
+// bareWord).
+const (
+	activityVerbMinBytes = 2
+	activityVerbMaxBytes = 20
+	activityWordMaxBytes = 32
+)
+
+var (
+	// activityCallID is the shape of a call id the activity entry carries. The
+	// id is the harness's (ADK's "adk-<uuid>", Claude Code's "toolu_..."), not
+	// the model's, but it rides on a published artifact, so anything outside a
+	// short token alphabet is left off rather than scrubbed: the entry then has
+	// no callId, as from a harness that gives none.
+	activityCallID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+	// simpleAssignment is a leading NAME=value word with nothing a shell would
+	// treat specially in the value.
+	simpleAssignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:@%+,-]*$`)
+
+	// verbCLIs are the programs whose first argument is a verb worth a title
+	// (kubectl get, git status). Any other program's next word could be data, so
+	// its title is the program alone.
+	verbCLIs = map[string]bool{"kubectl": true, "gcloud": true, "git": true, "helm": true, "gh": true, "terraform": true, "docker": true, "kustomize": true}
+)
+
 // Config is the adapter's contract with its pod: everything here arrives as
 // env (spec-subagent-profiles.md: "Env is minimal" - the task content itself
 // is fetched from the stream, never passed through the pod spec).
@@ -133,9 +161,19 @@ type Config struct {
 	// Claude Code, the harness every argv below is built for.
 	Driver Driver
 	// PersonaMCP are the persona's MCP servers, for a harness that takes
-	// them in-process (core-agent): each turn's are built from these (and,
-	// once #6789 lands, the delegate server when the turn may delegate).
+	// them in-process (core-agent): each turn's are built from these, with
+	// DelegateMCP's server after them on a session turn that may delegate.
 	PersonaMCP []persona.MCPServer
+	// DelegateMCP is the delegate server for a harness that takes its MCP
+	// servers in the stdin envelope (core-agent): a turn that may delegate
+	// gets it with that turn's socket and delegateTargets part in its env
+	// (turnDelegateServer), its gate rule (withDelegateGrant) and
+	// DelegateInstructions, all three or none. Nil for any other harness and
+	// for a pod with the tool off.
+	DelegateMCP *persona.MCPServer
+	// DelegateInstructions are the system-prompt lines that tell the model of
+	// the delegate tool, added only on a turn that gets DelegateMCP.
+	DelegateInstructions []string
 	// HarnessCommand is the full argv of the harness. Tests point it at a
 	// stub; the pod default is the native binary with the stream-json flags.
 	HarnessCommand []string
@@ -989,10 +1027,22 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 
 	// A harness that takes its MCP servers in-process gets this turn's in its
 	// envelope, built from source here each turn so nothing an earlier turn
-	// added carries over. The delegate server joins later (#6789); nil now.
-	// The turn's driver stays local: a reused pod's next turn, or a wake,
-	// starts again from the pod's.
-	drv = turnDriver(drv, cfg.PersonaMCP, nil)
+	// added carries over: the persona's, then, on a turn that may delegate,
+	// the delegate server at this turn's socket with its targets, with its
+	// gate rule and the instruction that names the tool, all three together
+	// (a wake, or a pod with the tool off, gets none). The turn's driver
+	// stays local: a reused pod's next turn, or a wake, starts again from the
+	// pod's.
+	ds := turnDelegateServer(cfg.DelegateMCP, delegate, socket, origin)
+	drv = turnDriver(drv, cfg.PersonaMCP, ds)
+	if ds != nil {
+		if drv, err = withDelegateGrant(drv, ds); err != nil {
+			state := lib.StateFailed
+			ferr := a.finalize(state, "reason: delegate-grant-failed - "+err.Error(), "")
+			return broken(Result{State: state}, ferr)
+		}
+		drv = withTurnInstructions(drv, cfg.DelegateInstructions)
+	}
 
 	if delegate {
 		// The agents this turn's requester may delegate to, as the gateway
@@ -3050,13 +3100,6 @@ func activityTitle(tool string, input json.RawMessage) string {
 	return answerscrub.ScrubInline(title)
 }
 
-// activityCallID is the shape of a call id the activity entry carries. The
-// id is the harness's (ADK's "adk-<uuid>", Claude Code's "toolu_..."), not
-// the model's, but it rides on a published artifact, so anything outside a
-// short token alphabet is left off rather than scrubbed: the entry then has
-// no callId, as from a harness that gives none.
-var activityCallID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
-
 // leadingCommand is a shell command's program (its base name) and, when the
 // next word isn't a flag, an assignment or a quoted or path-like value, its
 // subcommand. Nothing after those two words is kept.
@@ -3087,18 +3130,10 @@ func leadingCommand(cmd string) (bin, sub string) {
 	return bin, sub
 }
 
-// simpleAssignment is a leading NAME=value word with nothing a shell would
-// treat specially in the value.
-var simpleAssignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:@%+,-]*$`)
-
-// verbCLIs are the programs whose first argument is a verb worth a title
-// (kubectl get, git status). Any other program's next word could be data, so
-// its title is the program alone.
-var verbCLIs = map[string]bool{"kubectl": true, "gcloud": true, "git": true, "helm": true, "gh": true, "terraform": true, "docker": true, "kustomize": true}
-
-// lowerVerb reports whether w is a lowercase verb: a-z and '-', 2 to 20 bytes.
+// lowerVerb reports whether w is a lowercase verb: a-z and '-', between
+// activityVerbMinBytes and activityVerbMaxBytes long.
 func lowerVerb(w string) bool {
-	if len(w) < 2 || len(w) > 20 {
+	if len(w) < activityVerbMinBytes || len(w) > activityVerbMaxBytes {
 		return false
 	}
 	for _, r := range w {
@@ -3111,9 +3146,10 @@ func lowerVerb(w string) bool {
 
 // bareWord reports whether w looks like a command or subcommand name:
 // letters, digits, '-', '_' and '.', not starting with '-' or '.', at most
-// 32 bytes. A flag, an assignment, a path, a URL or a quoted value isn't.
+// activityWordMaxBytes long. A flag, an assignment, a path, a URL or a quoted
+// value isn't.
 func bareWord(w string) bool {
-	if w == "" || len(w) > 32 || w[0] == '-' || w[0] == '.' {
+	if w == "" || len(w) > activityWordMaxBytes || w[0] == '-' || w[0] == '.' {
 		return false
 	}
 	for _, r := range w {
