@@ -850,6 +850,16 @@ type Config struct {
 	// checked, and no configuration makes a refused verb run.
 	CapabilityOptional bool
 
+	// MintRunClaims (A2A_MINT_RUN_CLAIMS, "true" and nothing else) has the
+	// gateway mint the run claims (#4685, Track 7) on the profile tasks a
+	// verified human's turn starts (runClaimsFor): the requester on every one
+	// of them, and interactive on the turn's own root alone, the same values
+	// on the grant and on the submission's authority block. Off, the
+	// default, neither carries any, as before the claims. Nothing renders it
+	// yet: it is flipped only once every dispatcher and verifier an install
+	// can roll back to reads the claims, so an older reader never meets them.
+	MintRunClaims bool
+
 	// MaxSessions caps how many session pods run concurrently, gateway-wide
 	// (A2A_MAX_SESSIONS). "Delegate:" makes pod creation user-triggerable and
 	// threads are free, so the principal map bounds WHO can spawn and this
@@ -1059,6 +1069,9 @@ func (c *Config) Elected() bool { return c.GatewayLease != "" }
 // A2ADoorArmed reports whether the A2A door is open.
 func (c *Config) A2ADoorArmed() bool { return c.A2ADoorListen != "" }
 
+// EnvMintRunClaims arms the run claims' mint (Config.MintRunClaims).
+const EnvMintRunClaims = "A2A_MINT_RUN_CLAIMS"
+
 // The values A2A_GATEWAY_BUS_AUTH takes.
 const (
 	BusAuthPassword = "password"
@@ -1191,6 +1204,7 @@ func FromEnv() (*Config, error) {
 	cfg.InjectToken = strings.TrimSpace(os.Getenv("A2A_INJECT_TOKEN"))
 	cfg.InjectPrincipalMapPath = envOr("A2A_INJECT_PRINCIPAL_MAP", defaultInjectPrincipalMapPath)
 	cfg.InjectConfirm = os.Getenv("A2A_INJECT_CONFIRM") == "true"
+	cfg.MintRunClaims = os.Getenv(EnvMintRunClaims) == envTrue
 	if cfg.InjectConfirm && cfg.InjectListen == "" {
 		return nil, fmt.Errorf("A2A_INJECT_CONFIRM is set but the inject door is not armed (A2A_INJECT_LISTEN)")
 	}

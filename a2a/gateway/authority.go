@@ -98,7 +98,23 @@ type Authority struct {
 	// verifier holds equal to the grant's. Only the trigger ingress sets it,
 	// and Attribution leaves it out, so no later task inherits it.
 	Trigger *capability.Trigger `json:"trigger,omitempty"`
-	Grants  json.RawMessage     `json:"grants"`
+	// RunClaims are the run claims a profile task's submission claims
+	// (#4685, Track 7), which the dispatcher reads back
+	// (capability.RunClaimsFromAuthority) and the verifier holds equal to
+	// the grant's. Only startTaskWith sets it, from runClaimsFor, the one
+	// value it also mints into the grant; it overwrites whatever the block
+	// it was handed carried, and Attribution leaves it out, so no later task
+	// inherits it. Nil, rendered as no key at all, names none.
+	RunClaims *AuthorityRunClaims `json:"runClaims,omitempty"`
+	Grants    json.RawMessage     `json:"grants"`
+}
+
+// AuthorityRunClaims is the authority block's runClaims object: the claims
+// under the keys the grant spells them with. The gateway mints requester and
+// interactive; scheduledRun waits for the user schedule's fire path.
+type AuthorityRunClaims struct {
+	Requester   *capability.Requester `json:"requester,omitempty"`
+	Interactive bool                  `json:"interactive,omitempty"`
 }
 
 // Render marshals the block for one envelope. A nil ref renders `grants: null`,
