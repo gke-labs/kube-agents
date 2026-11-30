@@ -266,6 +266,14 @@ class SpecToolRegistryTest(unittest.TestCase):
     #   runs unprompted. Neither proves the harness exposes the tool, only
     #   that this repository relies on it; the eval is what proves the rest.
     SESSION_HARNESS_TOOLS = {"Read", "Glob", "Grep", "Bash", "mcp__a2a__delegate", "Skill"}
+    # The tools a session or profile pod has under the core-agent harness that
+    # cases name as they are (bench/kube_agents_bench/session_tools.py reads
+    # core-agent's bash, load_skill, read_file, glob and grep under Claude
+    # Code's names instead). Evidence: each is a core-agent builtin in the
+    # worker's grant table, which classifies every builtin the pinned
+    # core-agent has.
+    CORE_AGENT_SESSION_TOOLS = {"read_many_files", "view_file_outline", "list_dir"}
+    CORE_AGENT_GRANT_TABLE = "a2a/lib/persona/toolgrant/toolgrant.go"
     WORKER_ADAPTER_MAIN = "a2a/cmd/worker-adapter/main.go"
     WORKER_ADAPTER_MCP = "a2a/worker-adapter/mcp.go"
     SKILL_TOOL_EVIDENCE = (
@@ -431,6 +439,7 @@ class SpecToolRegistryTest(unittest.TestCase):
             | self.HERMES_FILE_TOOLS
             | self.HERMES_CORE_TOOLS
             | self.SESSION_HARNESS_TOOLS
+            | self.CORE_AGENT_SESSION_TOOLS
             | self.TRANSPORT_MARKERS
             | self.HARNESS_ENTRIES
         )
@@ -585,6 +594,18 @@ class SpecToolRegistryTest(unittest.TestCase):
                 f"{name} is registered as a session harness tool but the worker adapter, "
                 "its delegate server and the session persona carry no evidence of it — "
                 "stale registry entry",
+            )
+
+    def test_the_core_agent_session_tools_are_builtins_in_the_grant_table(self):
+        table = (REPO_ROOT / self.CORE_AGENT_GRANT_TABLE).read_text(errors="replace")
+        builtins = re.search(r"var coreAgentBuiltins = map\[string\]coreAgentClass\{(.*?)^\}", table, re.M | re.S)
+        self.assertIsNotNone(builtins, f"{self.CORE_AGENT_GRANT_TABLE} no longer defines coreAgentBuiltins")
+        for name in sorted(self.CORE_AGENT_SESSION_TOOLS):
+            self.assertIn(
+                f'"{name}":',
+                builtins.group(1),
+                f"{name} is registered as a core-agent session tool but is no builtin in "
+                f"{self.CORE_AGENT_GRANT_TABLE} — stale registry entry",
             )
 
     def test_the_transport_markers_still_have_evidence_in_writer_and_reader(self):
