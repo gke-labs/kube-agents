@@ -18,7 +18,7 @@ record's token is presented to the broker's ``proposal-claim`` verb
 gives its url (``…/pull/7``, ``…/pulls/7``, ``…/pull-requests/7``,
 ``…/-/merge_requests/7``). The broker burns the token, checks with the forge
 that the proposal the token was minted for is open or merged, recent and authored by the
-broker's own account, and answers the forge's ``url``, ``number`` and ``title``. Only a claimed
+broker's own account, and answers the forge's ``url``, ``number``, ``title`` and ``state``. Only a claimed
 proposal counts: it is written to the Session KV ledger
 (``POST /v1/proposals/opened``) with the origin of this process
 (:func:`resolve_origin`), and in a kanban worker it is also appended to the card
@@ -97,6 +97,9 @@ PROPOSAL_OPENED_FIELDS = ("url", "number", "title", "claim", "repo", "target")
 #: The record's field that holds the broker's one-time claim token
 #: (``vcs_client.CLAIM_TOKEN_FIELD``).
 CLAIM_FIELD = "claim"
+
+#: The claim answer's field carrying the forge's proposal state (``open`` or ``merged``).
+STATE_FIELD = "state"
 
 #: The record's field that names the managed repository the broker resolved for
 #: the create (``vcs_client.REPO_FIELD``). The claim is sent to it; the broker
@@ -383,7 +386,9 @@ class ClaimUnanswered(Exception):
 
 
 def claim(record, timeout_s=None):
-    """The forge's ``{url, number, title}`` when the broker accepts ``record``'s token, else None.
+    """The forge's ``{url, number, title, state}`` when the broker accepts ``record``'s token, else None.
+
+    ``state`` is included when the broker returned it (``open`` or ``merged``).
 
     ``timeout_s`` is the ceiling on the broker call, passed to ``forge.call``;
     None keeps its default. A call that times out is an unanswered hop.
@@ -422,7 +427,11 @@ def claim(record, timeout_s=None):
     if number is None:
         match = PROPOSAL_URL.match(answer["url"])
         number = int(match.group(2)) if match else None
-    return {"url": answer["url"], "number": number, "title": str(answer.get("title") or "")[:TITLE_MAX]}
+    claimed = {"url": answer["url"], "number": number, "title": str(answer.get("title") or "")[:TITLE_MAX]}
+    state = answer.get(STATE_FIELD)
+    if isinstance(state, str) and state.strip():
+        claimed[STATE_FIELD] = state.strip()
+    return claimed
 
 
 def _first_module(names):
