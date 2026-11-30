@@ -93,6 +93,10 @@
         {
           "check": "apiserver-configmap-lease-write-storm",
           "reason": "No workload on this cluster is in scope: every Deployment, StatefulSet and DaemonSet the dump returned is in a system namespace, addon-managed, owned by another object, opted out, or scaled to zero. This check examined nothing here, which is not the same as finding nothing."
+        },
+        {
+          "check": "missing-ephemeral-storage-limit",
+          "reason": "No workload on this cluster is in scope: every Deployment, StatefulSet and DaemonSet the dump returned is in a system namespace, addon-managed, owned by another object, opted out, or scaled to zero. This check examined nothing here, which is not the same as finding nothing."
         }
       ],
       "commands": [
@@ -241,6 +245,10 @@
         },
         {
           "check": "apiserver-configmap-lease-write-storm",
+          "reason": "No workload on this cluster is in scope: every Deployment, StatefulSet and DaemonSet the dump returned is in a system namespace, addon-managed, owned by another object, opted out, or scaled to zero. This check examined nothing here, which is not the same as finding nothing."
+        },
+        {
+          "check": "missing-ephemeral-storage-limit",
           "reason": "No workload on this cluster is in scope: every Deployment, StatefulSet and DaemonSet the dump returned is in a system namespace, addon-managed, owned by another object, opted out, or scaled to zero. This check examined nothing here, which is not the same as finding nothing."
         }
       ],

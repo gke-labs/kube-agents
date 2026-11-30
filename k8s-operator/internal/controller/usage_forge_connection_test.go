@@ -213,13 +213,13 @@ func TestForgeCondition_ConnectedNamesEachProviderAndItsHosts(t *testing.T) {
 	}
 }
 
-// A provider whose check is over an hour old serves its age alone. With no
+// A provider the sweep last reported over an hour ago serves its age alone. With no
 // provider known to fail the condition is Unknown; a failing one wins.
 func TestForgeCondition_AStaleProviderIsUnknownUnlessAnotherFails(t *testing.T) {
 	agent := gitlabAgent("token")
 	cond := forgeCondition(agent, &usageForgeReading{Forges: []usageForge{connectedForge("github", 1), staleForge("gitlab")}})
 	if cond == nil || cond.Status != metav1.ConditionUnknown || cond.Reason != forgeReasonSweepStale ||
-		!strings.HasPrefix(cond.Message, "gitlab (gitlab.com): last attempted over an hour ago. ") {
+		!strings.HasPrefix(cond.Message, "gitlab (gitlab.com): the broker's readings sweep last reported over an hour ago. ") {
 		t.Fatalf("condition %+v, want Unknown SweepStale naming gitlab", cond)
 	}
 	cond = forgeCondition(agent, &usageForgeReading{Forges: []usageForge{
@@ -407,7 +407,7 @@ func TestForgeCondition_AStaleProviderMergedIntoOtherIsNotHidden(t *testing.T) {
 	} {
 		cond := forgeCondition(agent, &usageForgeReading{Forges: forges})
 		if cond == nil || cond.Status != metav1.ConditionUnknown || cond.Reason != forgeReasonSweepStale ||
-			!strings.HasPrefix(cond.Message, "other: last attempted over an hour ago. ") {
+			!strings.HasPrefix(cond.Message, "other: the broker's readings sweep last reported over an hour ago. ") {
 			t.Errorf("%s: condition %+v, want Unknown SweepStale naming other", name, cond)
 		}
 	}

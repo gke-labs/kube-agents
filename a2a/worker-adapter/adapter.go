@@ -161,9 +161,19 @@ type Config struct {
 	// Claude Code, the harness every argv below is built for.
 	Driver Driver
 	// PersonaMCP are the persona's MCP servers, for a harness that takes
-	// them in-process (core-agent): each turn's are built from these (and,
-	// once #6789 lands, the delegate server when the turn may delegate).
+	// them in-process (core-agent): each turn's are built from these, with
+	// DelegateMCP's server after them on a session turn that may delegate.
 	PersonaMCP []persona.MCPServer
+	// DelegateMCP is the delegate server for a harness that takes its MCP
+	// servers in the stdin envelope (core-agent): a turn that may delegate
+	// gets it with that turn's socket and delegateTargets part in its env
+	// (turnDelegateServer), its gate rule (withDelegateGrant) and
+	// DelegateInstructions, all three or none. Nil for any other harness and
+	// for a pod with the tool off.
+	DelegateMCP *persona.MCPServer
+	// DelegateInstructions are the system-prompt lines that tell the model of
+	// the delegate tool, added only on a turn that gets DelegateMCP.
+	DelegateInstructions []string
 	// HarnessCommand is the full argv of the harness. Tests point it at a
 	// stub; the pod default is the native binary with the stream-json flags.
 	HarnessCommand []string
@@ -1004,10 +1014,22 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 
 	// A harness that takes its MCP servers in-process gets this turn's in its
 	// envelope, built from source here each turn so nothing an earlier turn
-	// added carries over. The delegate server joins later (#6789); nil now.
-	// The turn's driver stays local: a reused pod's next turn, or a wake,
-	// starts again from the pod's.
-	drv = turnDriver(drv, cfg.PersonaMCP, nil)
+	// added carries over: the persona's, then, on a turn that may delegate,
+	// the delegate server at this turn's socket with its targets, with its
+	// gate rule and the instruction that names the tool, all three together
+	// (a wake, or a pod with the tool off, gets none). The turn's driver
+	// stays local: a reused pod's next turn, or a wake, starts again from the
+	// pod's.
+	ds := turnDelegateServer(cfg.DelegateMCP, delegate, socket, origin)
+	drv = turnDriver(drv, cfg.PersonaMCP, ds)
+	if ds != nil {
+		if drv, err = withDelegateGrant(drv, ds); err != nil {
+			state := lib.StateFailed
+			ferr := a.finalize(state, "reason: delegate-grant-failed - "+err.Error(), "")
+			return broken(Result{State: state}, ferr)
+		}
+		drv = withTurnInstructions(drv, cfg.DelegateInstructions)
+	}
 
 	if delegate {
 		// The agents this turn's requester may delegate to, as the gateway
@@ -2775,17 +2797,25 @@ func chunkString(s string, size int) []string {
 }
 
 // activityTitle is a tool call's title for the activity artifact, with none
-// of its arguments: a shell command's program and subcommand, a file tool's
-// file name, otherwise the tool's name. It goes through the scrub's shape
-// rules here, and the caller scrubs it again with the task's seen values, so
-// a seen value that looks like a bare word is redacted too.
+// of its arguments: a shell command's program and subcommand, a single-file
+// tool's file name, otherwise the tool's name. Claude Code's tools and
+// core-agent's get the same rules under their own names (Bash and bash, Read
+// and read_file); a tool whose argument is a pattern or a list, such as
+// Glob, Grep, glob or grep, keeps its name alone. It goes through the
+// scrub's shape rules here, and the caller scrubs it again with the task's
+// seen values, so a seen value that looks like a bare word is redacted too.
 func activityTitle(tool string, input json.RawMessage) string {
 	var args map[string]any
 	_ = json.Unmarshal(input, &args)
 	str := func(k string) string { v, _ := args[k].(string); return strings.TrimSpace(v) }
 	title := tool
+	file := func(path string) {
+		if path != "" {
+			title = tool + " " + filepath.Base(path)
+		}
+	}
 	switch tool {
-	case "Bash":
+	case "Bash", "bash":
 		if bin, sub := leadingCommand(str("command")); bin != "" {
 			title = strings.TrimSpace(tool + " " + bin + " " + sub)
 		}
@@ -2794,9 +2824,10 @@ func activityTitle(tool string, input json.RawMessage) string {
 		if path == "" {
 			path = str("notebook_path")
 		}
-		if path != "" {
-			title = tool + " " + filepath.Base(path)
-		}
+		file(path)
+	case "read_file", "write_file", "edit_file", "view_file_outline", "stat":
+		// core-agent's single-file tools, which name their file "path".
+		file(str("path"))
 	}
 	return answerscrub.ScrubInline(title)
 }
