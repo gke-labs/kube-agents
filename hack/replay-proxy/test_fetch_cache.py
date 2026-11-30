@@ -249,6 +249,34 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(result.left_out, {"slots": 1, "variants": 1, "messages": 5})
         for key in (1, 2, 3):
             self.assertEqual(self.weights(fp(key)), {fp(7): 3, fp(8): 1})
+        self.assertEqual(result.disk, alts_cost + weights_cost)
+        self.assertEqual(result.left_out_bytes,
+                         {"slots": FC.disk_cost(self.sizes[slot]),
+                          "variants": FC.disk_cost(self.sizes[variant]) + FC.DISK_BLOCK_BYTES,
+                          "messages": sum(FC.disk_cost(self.sizes[m]) for m in messages)})
+
+    def test_the_summary_gives_the_disk_used_and_the_disk_left_out_by_kind(self):
+        import contextlib
+        import io
+        message = f"messages/{'b' * 16}.json"
+        alts_cost, weights_cost = self.weighed_keys(1, (message,))
+        room = alts_cost + weights_cost - 1
+        original = FC.default_run
+        FC.default_run = self.bucket
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION,
+                                  "--max-bytes", str(room)])
+        finally:
+            FC.default_run = original
+        summary = json.loads(out.getvalue())
+        self.assertEqual(status, 0)
+        self.assertEqual(summary[FC.SUMMARY_DISK], alts_cost)
+        self.assertLessEqual(summary[FC.SUMMARY_DISK], room)
+        self.assertEqual(summary[FC.SUMMARY_LEFT_OUT_BYTES],
+                         {"weights": weights_cost, "messages": FC.disk_cost(self.sizes[message])})
+        self.assertEqual(summary["left_out"], {"weights": 1, "messages": 1})
 
     def test_weights_are_left_out_only_when_the_alternates_leave_no_room_for_them(self):
         message = f"messages/{'b' * 16}.json"
@@ -417,6 +445,9 @@ class FetchTest(unittest.TestCase):
         self.record("101", 1, {VERSION: [(f"answers/{fp(1)}.json", 10 ** 9, ""), slot]})
         result = self.fetcher().fetch(self.dest)
         self.assertEqual(result.left_out, {"answers": 1, "slots": 1})
+        self.assertEqual(result.left_out_bytes, {"answers": FC.disk_cost(10 ** 9),
+                                                 "slots": FC.disk_cost(self.sizes[slot])})
+        self.assertEqual(result.disk, 0)
         self.assertFalse(os.path.exists(os.path.join(self.dest, "slots")))
 
     def test_a_slot_whose_answer_did_not_arrive_is_removed(self):
