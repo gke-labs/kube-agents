@@ -183,6 +183,9 @@ func submitterRig(t *testing.T, answer func(subject string, data []byte) any) (*
 			t.Fatal(err)
 		}
 	}
+	if err := gateway.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Namespace: "kubeagents-system", Name: "platform-agent"}}
 	reader := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).Build()
 	bus := newNATSCardPublisher(reader)
@@ -238,6 +241,9 @@ func TestTheTrackerReadsARunsEndFromTheGateway(t *testing.T) {
 		{"gone", triggerStatusReplyWire{Found: false}, ScheduleTaskState{Found: false}},
 		{"delivered", triggerStatusReplyWire{Found: true, State: "completed", Terminal: true, Delivery: "posted"},
 			ScheduleTaskState{Found: true, Terminal: true, Outcome: agentv1alpha1.AgentScheduleOutcomeSucceeded, CompletedAt: time.Unix(1763100500, 0), Delivery: "posted"}},
+		{"failed with a reason", triggerStatusReplyWire{Found: true, State: "failed", Terminal: true, Reason: "deadline-exceeded"},
+			ScheduleTaskState{Found: true, Terminal: true, Outcome: agentv1alpha1.AgentScheduleOutcomeFailed, CompletedAt: time.Unix(1763100500, 0), Reason: "deadline-exceeded"}},
+		{"a reason before the end is not read", triggerStatusReplyWire{Found: true, State: "working", Reason: "deadline-exceeded"}, ScheduleTaskState{Found: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var asked triggerStatusWire

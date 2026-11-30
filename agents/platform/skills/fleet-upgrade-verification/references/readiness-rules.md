@@ -49,13 +49,26 @@ numbered rule, and is listed last here.
   add a secondary Pod range; hold a reservation for the surge node, or set the in-place strategy
   (`max-surge` 0, `max-unavailable` 1) on a pool with a spare accelerator node for the drained pods.
   No target is one unknown for the surge pools; Nodes not read, or a record with no Pod range, is
-  unknown for the range half while the accelerator half still grades. Quota is not read here: the
-  stockout-prevention audit reads it. Action: Keep `maxSurge` at least 1 and `maxUnavailable` 0 with
-  one node of headroom, or give the stranded pods a node they may schedule on. For a short Pod
-  range, lower `max-surge` or add a secondary Pod range. For an accelerator pool, hold a reservation
-  for the surge node, or set the in-place strategy (`max-surge` 0, `max-unavailable` 1) only on a
-  pool with a spare accelerator node for the drained pods: on one whose accelerators are all
-  requested, in-place strands them, the placement half's blocker.
+  unknown for the range half while the accelerator half still grades. For regional GCE quota
+  headroom (`gcloud compute regions describe <region> --format="json(quotas)"`, cached once per
+  `(project, region)` for Standard clusters), every `RUNNING` pool below the target on `SURGE`
+  (`maxSurge > 0`, default 1, bounded per zone by `min(maxSurge, live_in_zone)`) or standard
+  `BLUE_GREEN` (full live pool; `autoscaledRolloutPolicy` = 0; scale-to-zero pools = 0) is checked
+  against regional `CPUS` (for N1 and E2) or its dedicated `<FAMILY>_CPUS` metric (`C3_CPUS`,
+  `N2_CPUS`, etc.; for Spot/Preemptible pools, `PREEMPTIBLE_<FAMILY>_CPUS` when `limit > 0`, else
+  `PREEMPTIBLE_CPUS` when `limit > 0`, else the base metric, never falling back to N1/E2 `CPUS`),
+  GPU family quotas, boot disk quotas (`SSD_TOTAL_GB`, `DISKS_TOTAL_GB`, or Hyperdisk), and
+  `IN_USE_ADDRESSES` when nodes are not private. Any shortfall blocks; a failed `region_quotas`
+  read or unreadable nodes for a blue-green pool is `unknown`; `RECONCILING`/`PROVISIONING` pools
+  and Autopilot clusters are skipped. Action: Keep `maxSurge` at least 1 and `maxUnavailable` 0
+  with one node of headroom, or give the stranded pods a node they may schedule on. For a short Pod
+  range, lower `max-surge` or add a secondary Pod range. For an accelerator pool, hold a
+  reservation for the surge node, or set the in-place strategy (`max-surge` 0, `max-unavailable` 1)
+  only on a pool with a spare accelerator node for the drained pods: on one whose accelerators are
+  all requested, in-place strands them, the placement half's blocker. For a regional GCE quota
+  shortfall, request a regional quota increase before the maintenance window, move the pool to a
+  machine family with headroom, or lower `max-surge` / switch blue-green to surge (or set in-place
+  `max-surge` 0, `max-unavailable` 1 where the workload can take unavailability).
 - `data-on-the-node` (Data on the node), entry 4, risk. Reads: Deployments and StatefulSets are read
   for state, not scratch: a StatefulSet's `emptyDir` (its identity survives the rebuild, its
   node-local data does not), a `hostPath` a container mounts writable, a `hostPath` under a Local
@@ -261,7 +274,7 @@ A blocking rule declares what its mechanism holds (`HOLDS`): a control-plane mov
 
 Once per project is once per reporter process: the skill's fleet run and the daily watch grade a project in one process and make the lists once; the Monday audit runs the reporter once per behind cluster and makes them per cluster.
 
-A failed project or location read is an error row under the table (exit 1), and the rules that need it say `unknown`; a rule that can block then leaves the member `unknown`, one that cannot is reported in the note. The three list reads are projected to the fields the rules use, so a project of a few thousand instances stays under the credential proxy's output cap; a list the proxy cut is the same error, naming the cap. The three list reads need `roles/compute.viewer` (backend services, instances) and `roles/container.viewer` (operations) in each project the report reads; the default role list carries both. A custom list without them leaves the rules that need the read `unknown`, the member `unknown` where the rule can block, and the run at exit 1.
+A failed project or location read is an error row under the table (exit 1), and the rules that need it say `unknown`; a rule that can block then leaves the member `unknown`, one that cannot is reported in the note. The three list reads are projected to the fields the rules use, so a project of a few thousand instances stays under the credential proxy's output cap; a list the proxy cut is the same error, naming the cap. The three list reads and the regional quota read (`compute regions describe`) need `roles/compute.viewer` (backend services, instances, region quotas) and `roles/container.viewer` (operations) in each project the report reads; the default role list carries both. A custom list without them leaves the rules that need the read `unknown`, the member `unknown` where the rule can block, and the run at exit 1.
 
 ## A per-rule answer
 

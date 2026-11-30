@@ -247,6 +247,7 @@ for _shared_dir in SHARED_SCRIPT_DIRS:
 import fleet_scope_args  # noqa: E402
 import collector_run  # noqa: E402
 import broker_admission  # noqa: E402
+import credential_proxy_client  # noqa: E402
 
 # The install's declared scope, handed in by the SOP from the platform_control
 # `fleet_scope` tool (`--scope-projects`, `--scope-unread`), one holder per
@@ -258,7 +259,6 @@ LEDGER_VERSION = 1
 GUARDS_VERSION = 1
 
 HERMES_HOME_ENV = "HERMES_HOME"
-DEFAULT_HERMES_HOME = "/opt/data"
 # The store: ledger, guards and reports. The collector runs in the agent's
 # shell sandbox, whose /opt/data is the sandbox's own volume rather than the
 # gateway's profile volume, so the path is absolute there and not derived
@@ -994,6 +994,14 @@ SHAPE_READS_BY_ENTRY = {
 POD_HASH_SUFFIX_RE = re.compile(r"^[a-z0-9]{5}$")
 POD_ORDINAL_SUFFIX_RE = re.compile(r"^\d+$")
 PREFIX_RESOLVED_KINDS = ("ReplicaSet", "Job", "DaemonSet", "StatefulSet")
+# Kubernetes cuts a generated pod name at 63 characters: the generator keeps at
+# most 58 of `<controller>-` and appends its five with no separator. So the pod
+# of a controller named in 58 characters or more has a name of exactly 63
+# characters that does not hold the controller's whole name. A StatefulSet
+# names its pods by ordinal, with no generator, and has no cut form.
+K8S_GENERATED_NAME_MAX = 63
+K8S_GENERATED_BASE_MAX = 58
+ORDINAL_NAMED_KIND = "StatefulSet"
 # An unreadable or foreign-version state file is moved here, never overwritten.
 UNREADABLE_SUFFIX = ".unreadable-{ts}"
 # A re-check asks whether a finding is still present, not when it began, so
@@ -1089,7 +1097,7 @@ MITIGATIONS = {
     2: {
         "title": "No spare capacity for the displaced pods",
         "before": "A pool whose upgrade settings let a node go before its replacement exists, with requests near allocatable, the autoscaler at its ceiling or quota exhausted.",
-        "read_today": "the readiness mode of `fleet-upgrade-verification` grades a pool whose upgrade settings remove a node before its replacement exists by placing the pods of each of its nodes onto the nodes their selectors, affinity and tolerations admit, `blocked` when the pool cannot grow and a pod has no node to take it, a risk when a pod is stranded but the pool keeps some surge or can grow, a note when every pod is placed; the same rule blocks a pool with accelerators that surges with no reservation affinity, and a Pod range whose free per-node blocks are fewer than the surge nodes its pools need; the stockout-prevention audit flags regional GPU, TPU and CPU quota near exhaustion and pools near `autoscaling.maxNodeCount`; quota is unread by the readiness rule",
+        "read_today": "the readiness mode of `fleet-upgrade-verification` grades a pool whose upgrade settings remove a node before its replacement exists by placing the pods of each of its nodes onto the nodes their selectors, affinity and tolerations admit, `blocked` when the pool cannot grow and a pod has no node to take it, a risk when a pod is stranded but the pool keeps some surge or can grow, a note when every pod is placed; the same rule flags a pool with accelerators that surges with no reservation affinity, blocks a Pod range whose free per-node blocks are fewer than the surge nodes its pools need, and blocks any Standard `SURGE` or standard `BLUE_GREEN` pool whose upgrade exceeds remaining regional GCE quota (`gcloud compute regions describe <region> --format=\"json(quotas)\"`, checking N1/E2 `CPUS` or dedicated machine-family CPUs, Spot `PREEMPTIBLE_*` quotas, GPUs, boot disk, and public `IN_USE_ADDRESSES`); the weekly `security-patch-orchestrator` audit checks the same regional surge and blue-green quota headroom per node pool as check 3.12 (`upgrade-surge-quota-insufficient`, declaring Autopilot clusters inapplicable); the stockout-prevention audit flags regional GPU, TPU and CPU quota near exhaustion and pools near `autoscaling.maxNodeCount`",
         "mitigate_before": "Keep the pool on maxSurge at least 1 and maxUnavailable 0, with one node of headroom and quota for the extra node.",
         "mitigate_after": "Add a node or raise the ceiling and the Pending pods schedule.",
     },
@@ -1394,7 +1402,9 @@ GATE_REREAD_LINE_FORMAT = "- {cluster}: {verdict} ({reasons})"
 LEDGER_GATE_KEY = "gate"
 # The manifest's stand-in for the argv of the Monitoring read, as `fleet_waste.py`
 # labels its usage read: `finish` accepts a `checks_run` command only if it names an
-# inspection binary, so the label is the `curl` that issues the same two requests.
+# inspection binary, so the label is the `curl` that issues the same two requests on
+# the commercial domain. When the environment names a custom universe domain, the
+# relay client sends the read to that domain's host, and the label does not.
 MONITORING_PAGE_SIZE_KEY = "pageSize"
 COMMAND_CHAIN = " && "
 LOG_VOLUME_NOT_MADE_REASON = f"{LOG_VOLUME_READ} read not made"
@@ -1425,10 +1435,6 @@ def parse_ts(text: str | None) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
-
-
-def hermes_home() -> Path:
-    return Path(os.environ.get(HERMES_HOME_ENV) or DEFAULT_HERMES_HOME)
 
 
 def data_dir() -> Path:
@@ -2019,7 +2025,9 @@ def what_happened(selection: Selection, ledger: dict) -> dict:
 
 
 def kubeconfig_dir() -> Path:
-    return hermes_home() / KUBECONFIG_SUBDIR
+    """`credential_proxy_client.kubeconfig_dir`, the one resolver, at call time:
+    $KUBE_AGENTS_KUBECONFIG_DIR when set, else `$HERMES_HOME/.kubeconfigs`."""
+    return credential_proxy_client.kubeconfig_dir()
 
 
 def kubeconfig_path(project: str, cluster: str, location: str) -> Path:
@@ -2183,19 +2191,47 @@ class Resolver:
             suffix = pod_name[len(name) + 1:]
             if (kind == "StatefulSet" and POD_ORDINAL_SUFFIX_RE.match(suffix)) or (kind != "StatefulSet" and POD_HASH_SUFFIX_RE.match(suffix)):
                 return kind, name
-        return None
+        return self._controller_by_cut_name(namespace, pod_name)
 
-    def resolve(self, namespace: str, kind: str, name: str) -> tuple[str, str]:
-        if kind == "Pod" and (namespace, kind, name) not in self.parent and (namespace, name) not in self.listed:
-            by_prefix = self._controller_by_prefix(namespace, name)
-            if by_prefix:
-                kind, name = by_prefix
+    def _controller_by_cut_name(self, namespace: str, pod_name: str) -> tuple[str, str] | None:
+        """The controller of a gone pod whose name Kubernetes cut, or None.
+
+        Asked only when no controller's whole name starts the pod's name.
+        Controllers whose names agree in their first 58 characters leave pods
+        of the same shape. Here the pod is charged only when each controller
+        that fits leads to the same top owner, as the ReplicaSets of one
+        Deployment do; nothing in the name says which of two owners it was. A
+        controller that is gone is not in the list, so its pod can be charged
+        to a live controller that shares those 58 characters.
+        """
+        if len(pod_name) != K8S_GENERATED_NAME_MAX:
+            return None
+        fits = [
+            (kind, name)
+            for kind, name in self.controllers.get(namespace) or []
+            if kind != ORDINAL_NAMED_KIND
+            and len(name) >= K8S_GENERATED_BASE_MAX
+            and pod_name.startswith(f"{name}-"[:K8S_GENERATED_BASE_MAX])
+            and POD_HASH_SUFFIX_RE.match(pod_name[K8S_GENERATED_BASE_MAX:])
+        ]
+        if len({self._top_owner(namespace, kind, name) for kind, name in fits}) != 1:
+            return None
+        return fits[0]
+
+    def _top_owner(self, namespace: str, kind: str, name: str) -> tuple[str, str]:
         for _ in range(OWNER_MAX_HOPS):
             parent = self.parent.get((namespace, kind, name))
             if parent is None:
                 break
             kind, name = parent
         return kind, name
+
+    def resolve(self, namespace: str, kind: str, name: str) -> tuple[str, str]:
+        if kind == "Pod" and (namespace, kind, name) not in self.parent and (namespace, name) not in self.listed:
+            by_prefix = self._controller_by_prefix(namespace, name)
+            if by_prefix:
+                kind, name = by_prefix
+        return self._top_owner(namespace, kind, name)
 
     def pod_total(self, owner_object: str) -> int:
         return len(self.pods_of.get(owner_object) or [])
@@ -4746,8 +4782,11 @@ def fetch_log_volume(session: SessionFn | None, project: str, cluster_name: str,
 
 
 def log_volume_command(project: str, requests: list[dict]) -> str:
-    """The two Monitoring requests as the `curl` lines that issue them, for
-    `checks_run`: every parameter the collector sent but the page size."""
+    """The two Monitoring requests as the `curl` lines that issue them on the
+    commercial domain, for `checks_run`: every parameter the collector sent
+    but the page size. The URL is the commercial one: when the environment
+    names a custom universe domain, the relay client sends the read to that
+    domain's host, and the label does not."""
     url = MONITORING_TIMESERIES_URL.format(project=project)
     curls = []
     for params in requests:

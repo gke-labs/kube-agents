@@ -49,12 +49,20 @@ ROSTER_SOURCE = REPO / "agents" / "platform" / "cron" / "jobs.json"
 # one line changed and nothing else.
 ROUND_SLEEP_LINE_RE = re.compile(r"^PAUSE_ROUND_SLEEP_SECONDS = .+$", re.M)
 SHORT_ROUND_SLEEP_LINE = "PAUSE_ROUND_SLEEP_SECONDS = 0.01"
+HERMES_TIMEOUT_LINE_RE = re.compile(r"^HERMES_TIMEOUT_SECONDS = .+$", re.M)
+# The per-call bound of the test whose stand-in stalls. Seconds, not a fraction of one:
+# under load the stand-in took longer than 0.3s to start and count its call.
+STALL_TEST_TIMEOUT_SECONDS = 5
 
 
-def script_text(real_round_sleep=False):
+def script_text(real_round_sleep=False, hermes_timeout=None):
     """The script as a run gets it on stdin: its own text, or that text with the
-    gap between two read-backs made short."""
+    gap between two read-backs made short. `hermes_timeout`, when given, replaces
+    the per-call bound, for a test whose stand-in stalls."""
     text = SCRIPT.read_text()
+    if hermes_timeout is not None:
+        text, lines = HERMES_TIMEOUT_LINE_RE.subn(f"HERMES_TIMEOUT_SECONDS = {hermes_timeout}", text)
+        assert lines == 1, f"{SCRIPT} has {lines} lines that set HERMES_TIMEOUT_SECONDS; script_text() replaces exactly one"
     if real_round_sleep:
         return text
     text, lines = ROUND_SLEEP_LINE_RE.subn(SHORT_ROUND_SLEEP_LINE, text)
@@ -75,6 +83,12 @@ FAKE_HERMES = textwrap.dedent('''\
         print("boom", file=sys.stderr)
         sys.exit(1)
     assert sys.argv[1:4] == ["-p", "platform", "cron"] and sys.argv[4] in ("pause", "resume"), sys.argv
+    if mode == "stall":
+        # A wedged store: the call is counted, then outlasts the script's per-call bound.
+        import time
+        with open(os.environ["FAKE_ROSTER"] + ".calls", "a") as calls:
+            calls.write(sys.argv[5] + os.linesep)
+        time.sleep(60)
     if mode == "noop":
         sys.exit(0)
     if mode.startswith("lose-first:") and sys.argv[5] == mode.split(":", 1)[1]:
@@ -104,6 +118,48 @@ FAKE_HERMES = textwrap.dedent('''\
             if str(job["id"]) == late:
                 job.update(enabled=False, state="paused", paused_at="2026-10-14T00:00:00+00:00")
         json.dump(store, open(os.environ["FAKE_ROSTER"], "w"))
+    if mode.startswith("trigger-after-pause:") or mode.startswith("trigger-before-pause:"):
+        # A case's stack marks this job due with Hermes' trigger_job, which lifts a pause
+        # as it sets the mark: once, either while an earlier job's pause is in flight
+        # (before this job's own), or while a later job's is (after this job's own).
+        when, fired = mode.split(":", 1)
+        store = json.load(open(os.environ["FAKE_ROSTER"]))
+        mine = next(job for job in store["jobs"] if str(job["id"]) == fired)
+        flag = os.environ["FAKE_ROSTER"] + ".triggered"
+        is_paused = mine.get("state") == "paused"
+        ready = is_paused if when == "trigger-after-pause" else not is_paused
+        if sys.argv[4] == "pause" and sys.argv[5] != fired and ready and not os.path.exists(flag):
+            open(flag, "w").close()
+            from datetime import datetime, timezone
+            mark = datetime.now(timezone.utc).isoformat()
+            mine.update(enabled=True, state="scheduled", paused_at=None, next_run_at=mark, manual_run_at=mark)
+            json.dump(store, open(os.environ["FAKE_ROSTER"], "w"))
+    if mode.startswith("claim-before-pause:") and sys.argv[4] == "pause" and sys.argv[5] != mode.split(":", 1)[1]:
+        # The tick claims a case's mark on this job while an earlier job's pause is
+        # in flight: the mark is gone from the roster and a run row is under way.
+        import sqlite3
+        from datetime import datetime, timezone
+        flag = os.environ["FAKE_ROSTER"] + ".claimed"
+        if not os.path.exists(flag):
+            open(flag, "w").close()
+            ledger = os.path.join(os.path.dirname(os.environ["FAKE_ROSTER"]), "executions.db")
+            conn = sqlite3.connect(ledger)
+            conn.execute("CREATE TABLE IF NOT EXISTS executions (job_id TEXT, status TEXT, claimed_at TEXT)")
+            conn.execute(
+                "INSERT INTO executions VALUES (?, ?, ?)",
+                (mode.split(":", 1)[1], "running", datetime.now(timezone.utc).isoformat()),
+            )
+            conn.commit()
+            conn.close()
+    if mode == "break-ledger-on-first" and sys.argv[4] == "pause":
+        # The runs' ledger stops being readable while the first pause is in flight.
+        ledger = os.path.join(os.path.dirname(os.environ["FAKE_ROSTER"]), "executions.db")
+        flag = os.environ["FAKE_ROSTER"] + ".broken"
+        if not os.path.exists(flag):
+            open(flag, "w").close()
+            if os.path.exists(ledger):
+                os.remove(ledger)
+            os.mkdir(ledger)
     if mode == "arm-on-first":
         # The oobe-first-run-audits stack arms while this pause is in flight: the pause still
         # lands, and the state file is there for every later one.
@@ -142,7 +198,7 @@ class PauseTest(unittest.TestCase):
         self.roster.write_text(json.dumps({"jobs": jobs}))
         self.shipped.write_text(json.dumps({"jobs": jobs if shipped is None else shipped}))
 
-    def run_script(self, mode="ok", stage=STAGE, resume=False, chain=False, real_round_sleep=False):
+    def run_script(self, mode="ok", stage=STAGE, resume=False, chain=False, real_round_sleep=False, hermes_timeout=None):
         env = {
             **os.environ,
             "HERMES_BIN": str(self.hermes),
@@ -153,7 +209,7 @@ class PauseTest(unittest.TestCase):
         }
         result = subprocess.run(
             [sys.executable, "-", str(self.home), *(["--resume"] if resume else []), *(["--chain"] if chain else [])],
-            input=script_text(real_round_sleep),
+            input=script_text(real_round_sleep, hermes_timeout),
             capture_output=True, text=True, env=env, timeout=60,
         )
         store = {j["id"]: j for j in json.loads(self.roster.read_text())["jobs"]}
@@ -161,7 +217,7 @@ class PauseTest(unittest.TestCase):
 
     def test_the_shipped_roster(self):
         # The real roster and the real stage: every model-run watchdog is paused except the
-        # oobe stage's four, and no plumbing job is touched.
+        # oobe stage's audits, and no plumbing job is touched.
         shipped = json.loads(ROSTER_SOURCE.read_text())
         self.write_roster(shipped["jobs"])
         result, store = self.run_script()
@@ -417,6 +473,94 @@ class ChainTest(unittest.TestCase):
         self.assertTrue(store[first]["enabled"])
         self.assertIn(f"{first} (oobe stage)", result.stdout)
 
+    def test_a_due_mark_set_after_the_decision_is_left_too(self):
+        # The stack's trigger_job lands while the pause of an earlier audit is in
+        # flight: the decision read this audit as idle, and its pause would drop the run.
+        # In the watch's pass and in the lease-time one alike.
+        first, second = STAGE_FIVE[:2]
+        for chain in (True, False):
+            with self.subTest(chain=chain):
+                self.write_roster(self.five())
+                self.write_stage(fired=STAGE_FIVE, done=True)
+                triggered = pathlib.Path(f"{self.roster}.triggered")
+                if triggered.exists():
+                    triggered.unlink()
+                result, store = self.run_script(mode=f"trigger-before-pause:{second}", chain=chain)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(store[second]["enabled"])
+                self.assertNotEqual(store[second].get("state"), "paused")
+                self.assertIn(f"{second} (due or under way since the decision)", result.stdout)
+                for audit in (first, *STAGE_FIVE[2:]):
+                    self.assertEqual(store[audit]["state"], "paused", audit)
+
+    def test_a_due_mark_that_lifts_a_pause_just_made_is_not_paused_away(self):
+        # The stack fires a job this pass has just paused: trigger_job lifts the
+        # pause and marks it due, the read-back finds it un-paused, and the next
+        # round would pause it again, before the tick claims the run.
+        first, second = STAGE_FIVE[:2]
+        self.write_roster(self.five())
+        self.write_stage(fired=STAGE_FIVE, done=True)
+        result, store = self.run_script(mode=f"trigger-after-pause:{first}", chain=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(store[first]["enabled"])
+        self.assertNotEqual(store[first].get("state"), "paused")
+        self.assertIn(f"{first} (due or under way since the decision)", result.stdout)
+        for audit in STAGE_FIVE[1:]:
+            self.assertEqual(store[audit]["state"], "paused", audit)
+
+    def test_a_run_the_tick_claimed_after_the_decision_is_left_too(self):
+        # The mark is gone from the roster by then: only the ledger shows the run.
+        first, second = STAGE_FIVE[:2]
+        self.write_roster(self.five())
+        self.write_stage(fired=STAGE_FIVE, done=True)
+        self.write_runs([(first, "completed", PAST)])
+        result, store = self.run_script(mode=f"claim-before-pause:{second}", chain=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(store[second]["enabled"])
+        self.assertIn(f"{second} (due or under way since the decision)", result.stdout)
+        for audit in (first, *STAGE_FIVE[2:]):
+            self.assertEqual(store[audit]["state"], "paused", audit)
+
+    def test_a_second_read_that_fails_pauses_on_the_decision_and_says_so(self):
+        # The decision read the stage as past all five. A ledger that cannot be
+        # read again is no reason to leave an audit on for the rest of the run.
+        self.write_roster(self.five())
+        self.write_stage(fired=STAGE_FIVE, done=True)
+        self.write_runs([(STAGE_FIVE[0], "completed", PAST)])
+        result, store = self.run_script(mode="break-ledger-on-first", chain=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for audit in STAGE_FIVE:
+            self.assertEqual(store[audit]["state"], "paused", audit)
+        self.assertIn("not read again before the pause of", result.stdout)
+        self.assertIn(STAGE_FIVE[1], result.stdout.split("not read again before the pause of", 1)[1])
+
+    def test_a_marker_dropped_by_a_stale_writer_is_still_paused_again(self):
+        # The read before each pause must not undo what the rounds are for: a
+        # job un-paused by a stale rewrite has no due mark, so it is paused again.
+        first = STAGE_FIVE[0]
+        self.write_roster(self.five())
+        self.write_stage(fired=STAGE_FIVE, done=True)
+        result, store = self.run_script(mode=f"lose-first:{first}", chain=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for audit in STAGE_FIVE:
+            self.assertEqual(store[audit]["state"], "paused", audit)
+
+    def test_a_call_that_times_out_is_not_tried_again_in_the_pass(self):
+        # What the runner's bound on one exec rests on: a pass whose calls all
+        # stall spends one timeout on each job, whatever the number of rounds.
+        # Two audits and a bound of seconds: the stand-in must start and count
+        # its call before the bound ends, which a busy machine makes slow.
+        stalled = list(STAGE_FIVE[:2])
+        self.write_roster(self.five())
+        self.write_stage(fired=stalled)
+        result, store = self.run_script(mode="stall", chain=True, hermes_timeout=STALL_TEST_TIMEOUT_SECONDS)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        calls = pathlib.Path(f"{self.roster}.calls").read_text().split()
+        self.assertEqual(sorted(calls), sorted(stalled))
+        for audit in stalled:
+            self.assertIn(f"{audit} (timed out after {STALL_TEST_TIMEOUT_SECONDS}s)", result.stdout)
+            self.assertTrue(store[audit]["enabled"], audit)
+
     def test_every_audit_is_paused_once_the_chain_is_done(self):
         self.write_roster(self.five())
         self.write_stage(fired=STAGE_FIVE, done=True)
@@ -670,6 +814,27 @@ class ReadyGatewayPodTest(unittest.TestCase):
 
 
 class RunnerTest(unittest.TestCase):
+    def test_the_exec_bound_covers_a_pause_over_either_set_of_jobs(self):
+        # The runner's comment on EVAL_PAUSE_AUDITS_TIMEOUT_SECONDS says a pause whose
+        # every call stalls still names them inside the bound. A call is bounded by
+        # HERMES_TIMEOUT_SECONDS and not tried again in the pass once it has timed out
+        # (ChainTest holds that); a stage audit's pause adds one read bounded by the
+        # ledger's busy timeout. Each pass also reads the ledger once for its decision
+        # and waits one round gap before the read-back that ends it. The watch's pass
+        # pauses the stage's audits, and a lease's pass the other model-run jobs.
+        script, runner = SCRIPT.read_text(), RUNNER.read_text()
+        per_call = int(re.search(r"^HERMES_TIMEOUT_SECONDS = (\d+)$", script, re.M).group(1))
+        ledger_read = int(re.search(r"^SQLITE_BUSY_TIMEOUT_SECONDS = (\d+)$", script, re.M).group(1))
+        round_gap = int(re.search(r"^PAUSE_ROUND_SLEEP_SECONDS = (\d+)$", script, re.M).group(1))
+        bound = int(re.search(r"^readonly EVAL_PAUSE_AUDITS_TIMEOUT_SECONDS=(\d+)$", runner, re.M).group(1))
+        model_run = {job["id"] for job in json.loads(ROSTER_SOURCE.read_text())["jobs"] if not job.get("no_agent")}
+        stage_jobs, other_jobs = model_run & set(STAGE_FIVE), model_run - set(STAGE_FIVE)
+        self.assertTrue(stage_jobs)
+        self.assertTrue(other_jobs)
+        once_a_pass = ledger_read + round_gap
+        self.assertLessEqual(len(stage_jobs) * (per_call + ledger_read) + once_a_pass, bound)
+        self.assertLessEqual(len(other_jobs) * per_call + once_a_pass, bound)
+
     def test_called_at_lease_and_before_the_fan_out(self):
         text = RUNNER.read_text()
         calls = [m.start() for m in re.finditer(r'^scheduled_audits pause "lease"$', text, re.M)]
