@@ -1197,6 +1197,17 @@ class TestStateFromEnv(WorkspaceTestCase):
             self.assertEqual(gitops_workspace.gitops_repo_key_text(), "")
             run.assert_not_called()
 
+    def test_mounted_repo_entries_reads_the_env_with_no_mount(self):
+        """The hot-path reader (no kubectl) takes the projection on a pod with
+        no mount, so a forge call from a profile worker names the registered
+        URL as a platform pod would, not a bare owner/name."""
+        with patch.dict(os.environ, {"GITOPS_STATE_MANAGED_REPOS": self.repos(self.FLEET)}), patch("subprocess.run") as run:
+            self.assertEqual(
+                gitops_workspace.mounted_repo_entries(gitops_workspace.MANAGED_REPOS_KEY),
+                [{"type": "github", "url": self.FLEET}],
+            )
+            run.assert_not_called()
+
     def test_the_mount_wins_over_the_env(self):
         self.mount.mkdir()
         (self.mount / "managed_repos").write_text(self.repos(self.FLEET), encoding="utf-8")

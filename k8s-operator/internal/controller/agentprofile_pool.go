@@ -8,6 +8,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	goerrors "errors"
 	"fmt"
 	"strconv"
@@ -181,11 +182,97 @@ func (r *PlatformAgentReconciler) profileWorkerGitopsState(ctx context.Context, 
 	}
 	out := map[string]string{}
 	for _, k := range profileWorkerGitopsStateEnvNames {
-		if v, ok := cm.Data[k.key]; ok {
+		v, ok := cm.Data[k.key]
+		if !ok {
+			continue
+		}
+		switch k.key {
+		case gitopsStateManagedReposKey:
+			clean, ok := profileWorkerManagedRepos(v)
+			if !ok {
+				// A list the operator can't parse is already reported on the
+				// agent (GitOps disabled), and its text could carry anything:
+				// left out, so the worker's read fails loudly rather than
+				// copying it into a pod spec.
+				continue
+			}
+			out[k.key] = clean
+		case gitopsStateGitOpsRepoKey:
+			if clean, ok := profileWorkerGitOpsRepo(v); ok {
+				out[k.key] = clean
+			}
+		default:
 			out[k.key] = v
 		}
 	}
 	return out, nil
+}
+
+// profileWorkerManagedRepos is a managed_repos value as the profile worker
+// pods get it: each entry's URL rebuilt from its parsed host and path, so
+// userinfo an administrator pasted into the ConfigMap (a token in a clone
+// URL) never reaches a pod spec in the profile namespace, where more readers
+// see it than the ConfigMap in the agent's. false when the list doesn't
+// parse.
+func profileWorkerManagedRepos(raw string) (string, bool) {
+	entries, err := parseManagedRepoEntries(raw)
+	if err != nil {
+		return "", false
+	}
+	if len(entries) == 0 {
+		return "", true
+	}
+	clean := make([]agentv1alpha1.ManagedRepoEntry, 0, len(entries))
+	for _, e := range entries {
+		u, ok := profileWorkerRepoValue(e.URL)
+		if !ok {
+			continue
+		}
+		clean = append(clean, agentv1alpha1.ManagedRepoEntry{Type: e.Type, URL: u})
+	}
+	out, err := json.Marshal(clean)
+	if err != nil {
+		return "", false
+	}
+	return string(out), true
+}
+
+// profileWorkerGitOpsRepo is a gitops_repo value as the profile worker pods
+// get it: the {type, url} entry the operator writes, its URL rebuilt as in
+// profileWorkerManagedRepos, or a plain repository value with its userinfo
+// dropped. false when it doesn't parse.
+func profileWorkerGitOpsRepo(raw string) (string, bool) {
+	text := strings.TrimSpace(raw)
+	if strings.HasPrefix(text, "{") {
+		var e agentv1alpha1.ManagedRepoEntry
+		if err := json.Unmarshal([]byte(text), &e); err != nil {
+			return "", false
+		}
+		u, ok := profileWorkerRepoValue(e.URL)
+		if !ok {
+			return "", false
+		}
+		out, err := json.Marshal(agentv1alpha1.ManagedRepoEntry{Type: e.Type, URL: u})
+		if err != nil {
+			return "", false
+		}
+		return string(out), true
+	}
+	return profileWorkerRepoValue(text)
+}
+
+// profileWorkerRepoValue is one repository value with any userinfo dropped:
+// a URL rebuilt as https://host/path, an scp remote or a host-led path as
+// host/path, a bare path as itself. false when it doesn't parse.
+func profileWorkerRepoValue(v string) (string, bool) {
+	ref, err := agentv1alpha1.ParseRepoRef(v)
+	if err != nil {
+		return "", false
+	}
+	if ref.Host != "" && strings.Contains(v, "://") {
+		return ref.URL(), true
+	}
+	return ref.String(), true
 }
 
 // buildProfileWorkerPodSpec is the worker pod for one (profile, tier), as a

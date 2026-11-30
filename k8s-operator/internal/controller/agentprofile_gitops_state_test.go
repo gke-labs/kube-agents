@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -34,9 +35,9 @@ func gitopsStateEnvOf(t *testing.T, spec corev1.PodSpec) map[string]string {
 // A profile worker has no state mount and no kubectl read, so it gets the
 // gitops-state keys its report store key is resolved from as environment
 // (gke-labs/kube-agents#7632): the three keys, verbatim, in both the pool's
-// pod and the Job's; context_repos and any other key stay off; and a key
-// that is absent or blank renders no variable, so a ConfigMap that holds
-// none renders the pod as before.
+// pod and the Job's; context_repos and any other key stay off. With no
+// ConfigMap nothing renders; a live ConfigMap that registers no repository
+// renders managed_repos empty (no forge) and nothing else.
 func TestTheWorkerPodCarriesTheGitopsStateItsStoreKeyNeeds(t *testing.T) {
 	agent := a2aTestAgent()
 	profile := testAgentProfile(agent.Namespace, "auditor")
@@ -180,4 +181,35 @@ func TestBothWorkerRendersTakeTheLiveGitopsState(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("with no ConfigMap", map[string]string{})
+}
+
+// A credential an administrator pasted into the live ConfigMap (userinfo in a
+// clone URL) never reaches a profile worker's pod spec: each entry is rebuilt
+// from its host and path. A list that doesn't parse renders nothing.
+func TestProfileWorkerGitopsStateDropsUserinfo(t *testing.T) {
+	got, ok := profileWorkerManagedRepos(`[{"type":"github","url":"https://x:ghp_secret@github.com/acme/infra"},{"type":"gitlab","url":"git@gitlab.example.com:team/app.git"}]`)
+	if !ok {
+		t.Fatal("a parseable list was refused")
+	}
+	if strings.Contains(got, "ghp_secret") || strings.Contains(got, "x:") || strings.Contains(got, "git@") {
+		t.Errorf("rendered list keeps userinfo: %s", got)
+	}
+	if want := `[{"type":"github","url":"https://github.com/acme/infra"},{"type":"gitlab","url":"gitlab.example.com/team/app"}]`; got != want {
+		t.Errorf("rendered list = %s, want %s", got, want)
+	}
+	if _, ok := profileWorkerManagedRepos(`not json`); ok {
+		t.Error("an unparseable list rendered")
+	}
+	if got, ok := profileWorkerManagedRepos(""); !ok || got != "" {
+		t.Errorf("an empty list = %q, %v; want empty and accepted", got, ok)
+	}
+	if got, ok := profileWorkerGitOpsRepo(`{"type":"github","url":"https://tok@github.com/acme/infra"}`); !ok || got != `{"type":"github","url":"https://github.com/acme/infra"}` {
+		t.Errorf("gitops_repo entry with userinfo = %q, %v", got, ok)
+	}
+	if got, ok := profileWorkerRepoValue("https://tok@github.com/acme/infra"); !ok || got != "https://github.com/acme/infra" {
+		t.Errorf("a URL with userinfo = %q, %v", got, ok)
+	}
+	if got, ok := profileWorkerRepoValue("acme/infra"); !ok || got != "acme/infra" {
+		t.Errorf("a bare gitops_repo = %q, %v", got, ok)
+	}
 }

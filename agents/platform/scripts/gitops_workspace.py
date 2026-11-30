@@ -1361,8 +1361,16 @@ def mounted_repo_entries(key: str) -> list[dict[str, str]]:
     """One repository list from the mounted state file only; [] without one.
 
     For a caller on a hot path that must not shell out: no kubectl fallback,
-    and an unreadable or absent file answers empty rather than raising.
+    and an unreadable or absent file answers empty rather than raising. On a
+    pod with no mount, the operator's environment projection
+    (`state_from_env`) stands in for the file, as it does for `github_host`.
     """
+    projected = _state_env_text(key)
+    if projected is not None:
+        try:
+            return _parse_repos_json(projected, key)
+        except Exception:  # noqa: BLE001 - empty is the documented answer
+            return []
     state_file = _state_key_path(key)
     if not state_file.is_file():
         return []
