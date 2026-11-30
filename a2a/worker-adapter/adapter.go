@@ -29,6 +29,34 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib/taskguard"
 )
 
+// activityVerbMinBytes, activityVerbMaxBytes and activityWordMaxBytes bound
+// the program and subcommand words extracted into a Bash tool call's activity
+// title (bytes, matching the ASCII-only character checks in lowerVerb and
+// bareWord).
+const (
+	activityVerbMinBytes = 2
+	activityVerbMaxBytes = 20
+	activityWordMaxBytes = 32
+)
+
+var (
+	// activityCallID is the shape of a call id the activity entry carries. The
+	// id is the harness's (ADK's "adk-<uuid>", Claude Code's "toolu_..."), not
+	// the model's, but it rides on a published artifact, so anything outside a
+	// short token alphabet is left off rather than scrubbed: the entry then has
+	// no callId, as from a harness that gives none.
+	activityCallID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+	// simpleAssignment is a leading NAME=value word with nothing a shell would
+	// treat specially in the value.
+	simpleAssignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:@%+,-]*$`)
+
+	// verbCLIs are the programs whose first argument is a verb worth a title
+	// (kubectl get, git status). Any other program's next word could be data, so
+	// its title is the program alone.
+	verbCLIs = map[string]bool{"kubectl": true, "gcloud": true, "git": true, "helm": true, "gh": true, "terraform": true, "docker": true, "kustomize": true}
+)
+
 // Config is the adapter's contract with its pod: everything here arrives as
 // env (spec-subagent-profiles.md: "Env is minimal" - the task content itself
 // is fetched from the stream, never passed through the pod spec).
@@ -2773,13 +2801,6 @@ func activityTitle(tool string, input json.RawMessage) string {
 	return answerscrub.ScrubInline(title)
 }
 
-// activityCallID is the shape of a call id the activity entry carries. The
-// id is the harness's (ADK's "adk-<uuid>", Claude Code's "toolu_..."), not
-// the model's, but it rides on a published artifact, so anything outside a
-// short token alphabet is left off rather than scrubbed: the entry then has
-// no callId, as from a harness that gives none.
-var activityCallID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
-
 // leadingCommand is a shell command's program (its base name) and, when the
 // next word isn't a flag, an assignment or a quoted or path-like value, its
 // subcommand. Nothing after those two words is kept.
@@ -2810,18 +2831,10 @@ func leadingCommand(cmd string) (bin, sub string) {
 	return bin, sub
 }
 
-// simpleAssignment is a leading NAME=value word with nothing a shell would
-// treat specially in the value.
-var simpleAssignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:@%+,-]*$`)
-
-// verbCLIs are the programs whose first argument is a verb worth a title
-// (kubectl get, git status). Any other program's next word could be data, so
-// its title is the program alone.
-var verbCLIs = map[string]bool{"kubectl": true, "gcloud": true, "git": true, "helm": true, "gh": true, "terraform": true, "docker": true, "kustomize": true}
-
-// lowerVerb reports whether w is a lowercase verb: a-z and '-', 2 to 20 bytes.
+// lowerVerb reports whether w is a lowercase verb: a-z and '-', between
+// activityVerbMinBytes and activityVerbMaxBytes long.
 func lowerVerb(w string) bool {
-	if len(w) < 2 || len(w) > 20 {
+	if len(w) < activityVerbMinBytes || len(w) > activityVerbMaxBytes {
 		return false
 	}
 	for _, r := range w {
@@ -2834,9 +2847,10 @@ func lowerVerb(w string) bool {
 
 // bareWord reports whether w looks like a command or subcommand name:
 // letters, digits, '-', '_' and '.', not starting with '-' or '.', at most
-// 32 bytes. A flag, an assignment, a path, a URL or a quoted value isn't.
+// activityWordMaxBytes long. A flag, an assignment, a path, a URL or a quoted
+// value isn't.
 func bareWord(w string) bool {
-	if w == "" || len(w) > 32 || w[0] == '-' || w[0] == '.' {
+	if w == "" || len(w) > activityWordMaxBytes || w[0] == '-' || w[0] == '.' {
 		return false
 	}
 	for _, r := range w {
