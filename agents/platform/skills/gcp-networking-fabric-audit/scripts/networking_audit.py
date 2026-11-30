@@ -218,8 +218,9 @@ HC_SHADOW_CHECK_SLUG = "firewall-health-check-shadowed"
 # passthrough Network Load Balancer ranges (209.85.152.0/22 also serves target
 # pools), the global external passthrough Network Load Balancer ranges, and the
 # IPv6 ranges.
-# 130.211.0.0/22 has left the probe table but GKE still writes it, so a rule
-# naming it is still a health-check allow.
+# 130.211.0.0/22 has left the probe table, but GKE still writes it and the
+# managed instance group autohealing page still names it as a probe source, so
+# it counts as a probe range like the others.
 HEALTH_CHECK_SOURCE_RANGES = (
     "35.191.0.0/16",
     "130.211.0.0/22",
@@ -242,7 +243,7 @@ TCP_PORT_MAX = 65535
 # the rest.
 MAX_NAMED_SHADOWED_ALLOWS = 3
 # What the health-check check cannot see: no load balancer is read, so an
-# instance in the allow's target counts whether or not one sends to it; an
+# instance in both rules' targets counts whether or not one sends to it; an
 # allow in a hierarchical firewall policy is evaluated before the VPC rules and
 # can admit the probes,
 # and an Envoy-based load balancer's probes to hybrid or regional internet NEGs
@@ -1876,14 +1877,15 @@ def _source_networks(rule: dict) -> list:
     return found
 
 
-def _covers_probes(rule: dict, allow: dict) -> bool:
-    """Whether the sources of `rule` cover every health-check range `allow`
-    names, by subnet containment within each address family."""
-    sources = _source_networks(rule)
-    probes = _health_check_networks(allow)
-    return bool(probes) and all(
-        any(probe.version == source.version and probe.subnet_of(source) for source in sources) for probe in probes
-    )
+def _blocked_probes(deny: dict, allow: dict) -> list:
+    """The health-check ranges `allow` names that lie inside the sources of
+    `deny`, by subnet containment within each address family: the probes the
+    DENY blocks, which may be some of the allow's ranges and not all."""
+    sources = _source_networks(deny)
+    return [
+        probe for probe in _health_check_networks(allow)
+        if any(probe.version == source.version and probe.subnet_of(source) for source in sources)
+    ]
 
 
 def _covers_targets(deny: dict, allow: dict) -> bool:
@@ -1903,11 +1905,14 @@ def _covers_targets(deny: dict, allow: dict) -> bool:
 
 
 def _shadows_health_check(deny: dict, allow: dict, project: str) -> bool:
-    """Whether the DENY `deny` blocks the probes that the allow `allow` admits:
-    an enabled INGRESS DENY on the same network, at the allow's priority or
-    above (a DENY wins a tie), with no destination ranges, covering every
-    health-check range the allow names, the allow's targets, and every TCP port
-    the allow opens.
+    """Whether the DENY `deny` blocks probes that the allow `allow` admits: an
+    enabled INGRESS DENY on the same network, at the allow's priority or above
+    (a DENY wins a tie), with no destination ranges, covering at least one
+    health-check range the allow names (`_blocked_probes`), and every TCP port
+    the allow opens. Whether it reaches
+    an instance of the allow is decided per instance, in
+    `health_check_shadowed`: a DENY with a narrower target still blocks the
+    instances that carry both.
 
     A DENY with destination ranges is skipped: GKE 1.35.1+ writes
     `k8s-fw-<hash>-deny` rules from 0.0.0.0/0 aimed at one load balancer's IP,
@@ -1920,14 +1925,14 @@ def _shadows_health_check(deny: dict, allow: dict, project: str) -> bool:
         return False
     if deny.get("priority", DEFAULT_FIREWALL_PRIORITY) > allow.get("priority", DEFAULT_FIREWALL_PRIORITY):
         return False
-    if not _covers_probes(deny, allow):
-        return False
-    if not _covers_targets(deny, allow):
+    if not _blocked_probes(deny, allow):
         return False
     return _ranges_cover(_tcp_port_ranges(deny.get("denied") or []), _tcp_port_ranges(allow.get("allowed") or []))
 
 
-def _admitted_first(deny: dict, allow: dict, firewalls: list, project: str, inst: dict | None = None) -> bool:
+def _admitted_first(
+    deny: dict, allow: dict, firewalls: list, project: str, inst: dict | None = None, probes: list | None = None
+) -> bool:
     """Whether the other enabled INGRESS allows on the same network, at a
     higher priority than `deny` (a lower number: the DENY wins a tie), with no
     destination ranges, already admit every probe `allow` admits: for each
@@ -1938,8 +1943,9 @@ def _admitted_first(deny: dict, allow: dict, firewalls: list, project: str, inst
     With `inst`, the question is asked for that instance: the earlier allows
     are those whose target holds it, the way GCP picks the highest-priority
     rule that matches each instance. Without it, they are those whose targets
-    cover the whole of the allow's, which answers for every instance the allow
-    reaches, seen or not."""
+    cover the whole of the allow's, or the whole of the DENY's: either answers
+    for every instance the DENY blocks there, seen or not. With `probes`, only those ranges need admitting:
+    the ones the DENY blocks."""
     deny_priority = deny.get("priority", DEFAULT_FIREWALL_PRIORITY)
     network = _network_key(allow.get("network", ""), project)
     earlier = [
@@ -1952,12 +1958,15 @@ def _admitted_first(deny: dict, allow: dict, firewalls: list, project: str, inst
         and not rule.get("destinationRanges")
         and _network_key(rule.get("network", ""), project) == network
         and rule.get("priority", DEFAULT_FIREWALL_PRIORITY) < deny_priority
-        and (_in_target(rule, inst, project) if inst is not None else _covers_targets(rule, allow))
+        and (
+            _in_target(rule, inst, project) if inst is not None
+            else _covers_targets(rule, allow) or _covers_targets(rule, deny)
+        )
     ]
     if not earlier:
         return False
     wanted = _tcp_port_ranges(allow.get("allowed") or [])
-    for probe in _health_check_networks(allow):
+    for probe in _health_check_networks(allow) if probes is None else probes:
         opened = [
             port_range
             for rule in earlier
@@ -1981,9 +1990,10 @@ def health_check_shadowed(
     clusters_unread: list | set | None = None,
 ) -> tuple[list[dict], list[str]]:
     """`(hits, undecided)` for SOP 2.8. A hit is one DENY that shadows at least
-    one health-check allow (`_shadows_health_check`) whose target holds a live
-    instance visible to the audit identity: one hit per DENY, naming the allows
-    it shadows, because the DENY is what a reader goes and changes. A DENY that
+    one health-check allow (`_shadows_health_check`) at a live instance visible
+    to the audit identity that both rules' targets hold: one hit per DENY,
+    naming the allows it shadows and the probe ranges it blocks, because the
+    DENY is what a reader goes and changes. A DENY that
     shadows only allows reaching no visible instance is undecided when an
     instance the audit cannot see can get the allow, as in §2.6: a
     target-scoped allow whose target no visible instance carries, or an allow
@@ -1999,13 +2009,16 @@ def health_check_shadowed(
     hits = []
     undecided = []
     for deny in firewalls or []:
-        if not isinstance(deny, dict):
+        # Only an enabled DENY can shadow; the probe ranges are worked out for
+        # those alone, since a project can hold thousands of allows.
+        if not isinstance(deny, dict) or not deny.get("denied") or deny.get("disabled"):
             continue
+        blocked_by = {id(allow): _blocked_probes(deny, allow) for allow in allows}
         shadowed = [
             allow for allow in allows
             if allow is not deny
             and _shadows_health_check(deny, allow, project)
-            and not _admitted_first(deny, allow, firewalls, project)
+            and not _admitted_first(deny, allow, firewalls, project, probes=blocked_by[id(allow)])
         ]
         if not shadowed:
             continue
@@ -2020,10 +2033,14 @@ def health_check_shadowed(
                 if isinstance(inst, dict)
                 and inst.get("status", INSTANCE_RUNNING) in LIVE_INSTANCE_STATUSES
                 and _in_target(allow, inst, project)
+                and _in_target(deny, inst, project)
             ]
-            live = [inst for inst in in_target if not _admitted_first(deny, allow, firewalls, project, inst)]
+            live = [
+                inst for inst in in_target
+                if not _admitted_first(deny, allow, firewalls, project, inst, blocked_by[id(allow)])
+            ]
             if in_target and not live:
-                # Every live instance the allow reaches is admitted first by
+                # Every live instance both rules reach is admitted first by
                 # another allow that matches it: the DENY blocks none of them.
                 continue
             for inst in live:
@@ -2061,12 +2078,13 @@ def health_check_shadowed(
         )
         extra_instances = len(instance_names) - MAX_NAMED_EXPOSED_INSTANCES
         allow_ports = [r for allow in reaching for r in _tcp_port_ranges(allow.get("allowed") or [])]
+        blocked_ranges = sorted({str(probe) for allow in reaching for probe in blocked_by[id(allow)]})
         hits.append({
             "object": f"FirewallRule/{deny.get('name', '')}",
             "excerpt": (
                 f"DENY at priority {deny.get('priority', DEFAULT_FIREWALL_PRIORITY)} from "
                 f"{', '.join(deny.get('sourceRanges') or [WORLD_IPV4_RANGE])} blocks the health-check "
-                f"probes that allow rule(s) {', '.join(names[:MAX_NAMED_SHADOWED_ALLOWS])}"
+                f"probes from {', '.join(blocked_ranges)} that allow rule(s) {', '.join(names[:MAX_NAMED_SHADOWED_ALLOWS])}"
                 + (f", +{extra_allows} more" if extra_allows > 0 else "")
                 + f" admit on tcp:{_port_phrase(allow_ports)}; {_target_scope_phrase(deny)}; "
                 f"{len(instance_names)} instance(s) visible to the audit identity are in both rules' targets: "
