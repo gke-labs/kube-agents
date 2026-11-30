@@ -14,15 +14,15 @@ email is recomputed from those on each run; none is typed by hand.
 default the Sunday before today, UTC), and **last week** the seven before
 it. A night is dated as ``nightly.night_date`` dates it.
 
-**A counted night** ran to its verdict: none of its parts was cut off at
-the job deadline (``nightly.run_truncated``), it has every shard of the
-main matrix it owed (main, and main-b to main-e once those jobs run: the night's
-``verdict_withheld_by``, as the digest reads it), and it is not a
-run-level event (``classify.is_run_event``: nearly every graded
-case failed). Two counted nights on one date are one night: per case the
-newer verdict stands, as ``nightly_bugs.graded_nights`` reads a re-run. A
-repetition the classifier calls infrastructure is never graded
-(``classify.rep_kind``).
+**A counted night** has strictly more than half of its expected main shards
+running to their verdict (1 of 1 unsplit, 2 of 2 on a two-shard split, at
+least 3 of 5 on the five-shard split) and is not a run-level event
+(``classify.is_run_event``: nearly every graded case failed). Truncated or
+failed shards (``nightly.run_truncated``) never contribute cases or models,
+and a writers shard failing never discards the main shards. Two counted nights
+on one date are one night: per case the newer verdict stands, as
+``nightly_bugs.graded_nights`` reads a re-run. A repetition the classifier
+calls infrastructure is never graded (``classify.rep_kind``).
 
 **The numbers** are graded repetitions: a pass rate is passes over graded
 repetitions, over the scenarios that were graded in both weeks -- the same
@@ -37,7 +37,8 @@ reason:
 
 1. same cases: both weeks' numbers are over one set of scenarios, and the
    tile and the area rows' scenario counts add up to it;
-2. truncated nights excluded: no counted night was cut off;
+2. truncated builds excluded: no truncated build is counted and no excluded
+   night is included;
 3. not enough data: with fewer than MIN_COUNTED_NIGHTS counted nights in
    either week, nothing is called up, down or steady;
 4. few scenarios: an area with fewer than MIN_TREND_SCENARIOS scenarios
@@ -65,8 +66,9 @@ writes the week's Chat summary (``chat_card``, a Chat card, with
 needs-attention rows and open-bug counts the page printed, plus the task
 time's 90th percentile and slowest area, and the tokens line when the week
 has counts), which ``weekly_chat.py`` posts to
-the CI-health space once a week; a refused week writes none, so nothing is
-posted. TODO(#3440): mailing the page -- to whom, from which account -- is
+the weekly Chat space (``WEEKLY_HEALTH_CHAT_SPACE``, falling back to
+``CI_HEALTH_CHAT_SPACE``) once a week; a refused week writes none, so nothing
+is posted. TODO(#3440): mailing the page -- to whom, from which account -- is
 not built; it needs a mail route and permissions a maintainer decides.
 """
 
@@ -108,6 +110,9 @@ WEEK_DAYS = 7
 # Fewer counted nights than this in either week and no change is called
 # (#3440: "fewer than four good nights").
 MIN_COUNTED_NIGHTS = 4
+# A split night counts when strictly more than 1 / MAIN_SHARDS_MAJORITY_DIVISOR
+# of its expected main shards ran cleanly (1/1, 2/2, >=3/5).
+MAIN_SHARDS_MAJORITY_DIVISOR = 2
 # An area with fewer scenarios than this is "few scenarios": no trend call.
 MIN_TREND_SCENARIOS = 3
 # A change smaller than this many points is "steady"; this many or more is
@@ -239,9 +244,11 @@ TILE_TOKENS_DOWN = "; &#9660; {pct}% vs last week on the same scenarios"
 TILE_TOKENS_SAME = "; flat vs last week on the same scenarios"
 TILE_TOKENS_PARTIAL = "; {count} partial left out"
 TILE_TOKENS_CACHE = "; {pct}% of prompt tokens read from cache ({count} runs)"
-# Fewer runs than this with a prompt split say little about caching, so the
-# cache share is left off the tile and the Chat line below it.
+# Fewer runs than this, or a smaller share of the week's counted runs, say
+# little about suite-wide caching, so the cache share is left off the tile
+# and the Chat line below it.
 TOKENS_CACHE_MIN_RUNS = 30
+TOKENS_CACHE_MIN_SHARE = 0.5
 TILE_TOKENS_NONE = "n/a"
 TILE_TOKENS_NONE_SUB = "no full count; {count} partial left out"
 # Three tiles share the row, or four with the tokens tile.
@@ -313,6 +320,7 @@ BAR_CELL_PX = 170
 ROWS_JOIN = "\n"
 # Why a night is not counted, as the footer names it.
 WHY_CUT = "cut off"
+WHY_SETUP = "failed before grading"
 WHY_NO_MAIN = "no main part"
 WHY_NO_MAIN_B = "no main-b part"
 WHY_NO_MAIN_C = "no main-c part"
@@ -340,7 +348,7 @@ CHAT_NO_TREND = "No week-over-week trend: only {counted} of {dates} nights count
 CHAT_NO_TREND_PREV = "No week-over-week trend: only {counted} of last week's {dates} nights counted ({why})."
 CHAT_LEFT_OUT = "{count} {why}"
 # Why a night is not counted, as the post words it.
-CHAT_WHY = {WHY_CUT: "cut off", WHY_NO_MAIN: "missing the main part", WHY_NO_MAIN_B: "missing the main-b part", WHY_NO_MAIN_C: "missing the main-c part", WHY_NO_MAIN_D: "missing the main-d part", WHY_NO_MAIN_E: "missing the main-e part",
+CHAT_WHY = {WHY_CUT: "cut off", WHY_SETUP: "failed before grading", WHY_NO_MAIN: "missing the main part", WHY_NO_MAIN_B: "missing the main-b part", WHY_NO_MAIN_C: "missing the main-c part", WHY_NO_MAIN_D: "missing the main-d part", WHY_NO_MAIN_E: "missing the main-e part",
             WHY_RUN_EVENT: "failed run-wide", WHY_NO_RUN: "not run"}
 CHAT_ATTENTION_TITLE = "*Needs attention*"
 CHAT_ATTENTION_ITEM = "• {name}: {state}, <{url}|{bugs}>"
@@ -591,6 +599,14 @@ def tokens_figures(overall: dict) -> dict | None:
             "counted": overall["counted_runs"], "cache_pct": cache_pct, "cache_runs": overall["cache_runs"]}
 
 
+def show_cache(figures: dict) -> bool:
+    """Whether ``figures`` covers enough of the week's counted runs to show a
+    suite-wide cache hit rate."""
+    runs, counted = figures["cache_runs"], figures["counted"]
+    return (figures["cache_pct"] is not None and counted > 0
+            and runs >= TOKENS_CACHE_MIN_RUNS and runs >= counted * TOKENS_CACHE_MIN_SHARE)
+
+
 def short_date(day: datetime.date) -> str:
     return DATE_SHORT.format(day=day)
 
@@ -707,18 +723,37 @@ def bugs_url(repo: str, slug: str) -> str:
 # the nights
 
 
+def clean_night(night: dict[str, dict]) -> dict[str, dict]:
+    """The night's parts that ran to a verdict (not cut off or failed before
+    grading); truncated shards never contribute cases or models."""
+    return {part: run for part, run in night.items() if not nightly.run_truncated(run)}
+
+
+def part_cut_mid_run(run: dict) -> bool:
+    """Whether a truncated build stopped mid-run (recorded tasks or ABORTED)
+    rather than failing in setup/build before grading anything."""
+    return bool(classify.run_tasks(run)) or str(run.get("result") or "").upper() == nightly.RESULT_ABORTED
+
+
 def night_status(night: dict[str, dict], data: dict) -> str | None:
-    """None for a counted night, else why it is left out. A night without a
-    shard of the main matrix it owed is the night ``nightly`` withholds a
-    verdict for (``verdict_withheld_by``): no main part, or another main
-    shard missing while its job runs."""
-    parts = nightly.night_parts(night)
-    if any(nightly.run_truncated(run) for run in parts):
-        return WHY_CUT
-    withheld = nightly.joined_night_document(night, data, None)["verdict_withheld_by"]
-    if withheld:
-        return WHY_NO_PART[withheld]
-    if classify.is_run_event({"tasks": [t for run in parts for t in classify.run_tasks(run)]}):
+    """None for a counted night, else why it is left out.
+
+    Each shard is independent: truncated shards are stripped (``clean_night``)
+    and a writers shard failing never discards the main shards. A night counts
+    when strictly more than half of its expected main shards ran to a verdict
+    and its clean parts did not fail run-wide."""
+    doc = nightly.joined_night_document(night, data, None)
+    absent = set(doc["missing_parts"]) | set(doc["running_parts"])
+    expected_main = [p for p in nightly.MAIN_PARTS if p in night or p in absent or p == nightly.PART_MAIN]
+    clean = clean_night(night)
+    clean_main = [p for p in expected_main if p in clean]
+    if len(clean_main) * MAIN_SHARDS_MAJORITY_DIVISOR <= len(expected_main):
+        bad_main = [night[p] for p in expected_main if p in night and nightly.run_truncated(night[p])]
+        if bad_main:
+            return WHY_CUT if any(part_cut_mid_run(r) for r in bad_main) else WHY_SETUP
+        withheld = doc["verdict_withheld_by"]
+        return WHY_NO_PART[withheld] if withheld else WHY_NO_MAIN
+    if classify.is_run_event({"tasks": [t for run in nightly.night_parts(clean) for t in classify.run_tasks(run)]}):
         return WHY_RUN_EVENT
     return None
 
@@ -726,7 +761,8 @@ def night_status(night: dict[str, dict], data: dict) -> str | None:
 def nights_by_date(data: dict) -> tuple[dict[datetime.date, list[dict]], dict[datetime.date, str]]:
     """``({date: [counted night, ...] oldest first}, {date: why left out})``;
     a date with no counted night is left out with its newest night's reason.
-    A main re-run's night borrows its date's other parts (``lent_parts``)."""
+    A main re-run's night borrows its date's other parts (``lent_parts``).
+    Counted nights carry only their non-truncated parts (``clean_night``)."""
     counted: dict[datetime.date, list[dict]] = {}
     left_out: dict[datetime.date, str] = {}
     nights = nightly.group_nights(nightly.sorted_nightly_runs(data))
@@ -740,7 +776,7 @@ def nights_by_date(data: dict) -> tuple[dict[datetime.date, list[dict]], dict[da
             continue
         why = night_status(night, data)
         if why is None:
-            counted.setdefault(day, []).append(night)
+            counted.setdefault(day, []).append(clean_night(night))
             left_out.pop(day, None)
         elif day not in counted:
             left_out[day] = why
@@ -754,7 +790,7 @@ def night_reps(night: dict[str, dict]) -> dict[str, dict]:
     summed over the full counts that carry the split); a case both parts
     recorded counts as the main part recorded it."""
     out: dict[str, dict] = {}
-    for run in nightly.night_parts(night):
+    for run in nightly.night_parts(clean_night(night)):
         for task in classify.run_tasks(run):
             name = task.get("name")
             if not isinstance(name, str) or name in out:
@@ -1089,7 +1125,8 @@ def integrity_failures(week: dict, domain_rows: list[dict], bugs: dict | None,
 
     # 2. truncated nights excluded
     for day in week["counted"] + week["prev_counted"]:
-        if datetime.date.fromisoformat(day) not in counted:
+        dated = datetime.date.fromisoformat(day)
+        if dated not in counted or any(nightly.run_truncated(run) for n in counted[dated] for run in nightly.night_parts(n)):
             out.append(FAIL_TRUNCATED.format(day=day))
 
     # 3. not enough data
@@ -1290,7 +1327,7 @@ def tokens_tile_text(figures: dict | None) -> tuple[str, str] | None:
     if figures["typical"] is None:
         return TILE_TOKENS_NONE, TILE_TOKENS_NONE_SUB.format(count=partial)
     change = "" if pct is None else TILE_TOKENS_UP.format(pct=pct) if pct > 0 else TILE_TOKENS_DOWN.format(pct=-pct) if pct < 0 else TILE_TOKENS_SAME
-    cache = "" if figures["cache_pct"] is None or figures["cache_runs"] < TOKENS_CACHE_MIN_RUNS else TILE_TOKENS_CACHE.format(pct=figures["cache_pct"], count=figures["cache_runs"])
+    cache = TILE_TOKENS_CACHE.format(pct=figures["cache_pct"], count=figures["cache_runs"]) if show_cache(figures) else ""
     sub = TILE_TOKENS_SUB.format(count=figures["counted"]) + change + cache + (TILE_TOKENS_PARTIAL.format(count=partial) if partial else "")
     return figures["typical"], sub
 
@@ -1349,7 +1386,7 @@ def chat_tokens(week: dict) -> str | None:
     if figures["typical"] is None:
         return CHAT_TOKENS_NONE.format(partial=partial_text)
     change = "" if pct is None else CHAT_TOKENS_UP.format(pct=pct) if pct > 0 else CHAT_TOKENS_DOWN.format(pct=-pct) if pct < 0 else CHAT_TOKENS_SAME
-    cache = "" if figures["cache_pct"] is None or figures["cache_runs"] < TOKENS_CACHE_MIN_RUNS else CHAT_TOKENS_CACHE.format(pct=figures["cache_pct"])
+    cache = CHAT_TOKENS_CACHE.format(pct=figures["cache_pct"]) if show_cache(figures) else ""
     return CHAT_TOKENS.format(typical=figures["typical"], change=change + cache, partial=partial_text)
 
 

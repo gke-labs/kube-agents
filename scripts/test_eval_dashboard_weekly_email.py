@@ -23,9 +23,12 @@ from eval_dashboard import weekly_email as we
 
 JOB = "ci-kube-agents-eval-nightly"
 MAIN_B_JOB = "ci-kube-agents-eval-nightly-main-b"
+MAIN_C_JOB = "ci-kube-agents-eval-nightly-main-c"
+MAIN_D_JOB = "ci-kube-agents-eval-nightly-main-d"
+MAIN_E_JOB = "ci-kube-agents-eval-nightly-main-e"
 WRITERS_JOB = "ci-kube-agents-eval-nightly-writers"
 # A build id's last digit per job, so a split night's builds differ.
-JOB_DIGIT = {JOB: 1, MAIN_B_JOB: 2, WRITERS_JOB: 3}
+JOB_DIGIT = {JOB: 1, MAIN_B_JOB: 2, MAIN_C_JOB: 4, MAIN_D_JOB: 5, MAIN_E_JOB: 6, WRITERS_JOB: 3}
 REPO = "gke-labs/kube-agents"
 WEEK_END = datetime.date(2026, 10, 18)
 NOW = datetime.datetime(2026, 10, 19, 13, 0, tzinfo=datetime.timezone.utc)
@@ -255,14 +258,14 @@ class TheEmail(Base):
         step = step[:step.index("\n      - name:")]
         self.assertIn("--chat-out work/weekly-chat.json", text)
         self.assertLess(text.index(f'"$DASHBOARD_BUCKET/{we.OUT_NAME}"'), text.index("python3 scripts/eval_dashboard/weekly_chat.py"))
-        # Only after a render that passed, muted with the rest, with the
-        # token the digest's poster already mints and nothing new.
+        # Only after a render that passed, muted with the rest, reusing the
+        # token the digest's poster already mints (no new secret or token).
         self.assertIn("if: steps.weekly_email.outcome == 'success' && env.CI_HEALTH_MUTE != 'true'", step)
         self.assertIn("CI_HEALTH_CHAT_TOKEN: ${{ steps.chat_token.outputs.token }}", step)
+        self.assertIn("WEEKLY_HEALTH_CHAT_SPACE: ${{ vars.WEEKLY_HEALTH_CHAT_SPACE || '' }}", step)
         self.assertIn("--message work/weekly-chat.json", step)
         self.assertIn('--state "$DASHBOARD_BUCKET/weekly-chat-state.json"', step)
         self.assertNotIn("secrets.", step)
-        self.assertNotIn("vars.", step)
 
 
 class Nights(Base):
@@ -349,16 +352,55 @@ class SplitNights(Base):
         self.assertEqual(failures, [])
         self.assertIn(f"Oct 14 ({we.WHY_NO_MAIN_B})", page)
 
-    def test_a_truncated_writers_part_beside_a_clean_main_leaves_the_night_out(self):
+    def test_a_truncated_writers_part_drops_only_that_part_and_keeps_the_night(self):
         runs = split_runs(truncated={(WRITERS_JOB, 13)})
         week = self.week(data_of(runs), store_of(runs))
-        self.assertNotIn("2026-10-13", week["counted"])
-        self.assertEqual(week["left_out"]["2026-10-13"], we.WHY_CUT)
+        self.assertIn("2026-10-13", week["counted"])
         clean = self.week(data_of(split_runs()), store_of(split_runs()))
-        self.assertEqual(len(week["counted"]), len(clean["counted"]) - 1)
+        # Main shards keep all 7 nights; the truncated writers shard's 2 cases
+        # (6 reps) are excluded on Oct 13 so no truncated build is ever counted.
+        self.assertEqual(week["overall"]["graded"], clean["overall"]["graded"] - 6)
+        rows = {r["slug"]: r for r in week["rows"]}
+        clean_rows = {r["slug"]: r for r in clean["rows"]}
+        self.assertEqual(rows["chat"]["graded"], clean_rows["chat"]["graded"])
+        self.assertEqual(rows["cost"]["graded"], clean_rows["cost"]["graded"])
+        self.assertEqual(rows["obs"]["graded"], clean_rows["obs"]["graded"] - 6)
         page, failures = self.produce(data_of(runs), store_of(runs))
         self.assertEqual(failures, [])
-        self.assertIn("Oct 13 (cut off)", page)
+        self.assertNotIn("Oct 13 (cut off)", page)
+
+    def test_five_main_shards_tolerate_one_or_two_bad_shards_and_exclude_their_tasks(self):
+        five = {JOB: ["chat-1"], MAIN_B_JOB: ["chat-2"], MAIN_C_JOB: ["chat-3"],
+                MAIN_D_JOB: ["cost-1", "cost-2"], MAIN_E_JOB: ["cost-3"], WRITERS_JOB: ["obs-1", "obs-2"]}
+
+        def five_runs(empty=(), cut=()):
+            return [run(d, [] if (job, d) in empty else [task(c, passes_for(c, d)) for c in cases],
+                        truncated=(job, d) in empty or (job, d) in cut, job=job)
+                    for d in sorted(THIS_WEEK + LAST_WEEK) for job, cases in five.items()]
+
+        # 1 shard dies in setup (0 tasks) on Oct 13, 2 die in setup on Oct 14,
+        # 1 is cut off mid-run on Oct 15: all three nights still count with the
+        # remaining 3-4 clean main shards, and the cut shard's tasks are dropped.
+        runs = five_runs(empty={(MAIN_E_JOB, 13), (JOB, 14), (MAIN_E_JOB, 14)}, cut={(MAIN_B_JOB, 15)})
+        week = self.week(data_of(runs), store_of(runs))
+        clean = self.week(data_of(five_runs()), store_of(five_runs()))
+        self.assertEqual(week["counted"], clean["counted"])
+        # Dropped: cost-3 on Oct 13 (3), chat-1 & cost-3 on Oct 14 (6), chat-2 on Oct 15 (3) = 12 reps.
+        self.assertEqual(week["overall"]["graded"], clean["overall"]["graded"] - 12)
+        _, failures = self.produce(data_of(runs), store_of(runs))
+        self.assertEqual(failures, [])
+
+        # Fewer than half of main shards clean (3 of 5 failed in setup): night left out as WHY_SETUP.
+        setup_bad = five_runs(empty={(JOB, 13), (MAIN_C_JOB, 13), (MAIN_E_JOB, 13)})
+        week_setup = self.week(data_of(setup_bad), store_of(setup_bad))
+        self.assertNotIn("2026-10-13", week_setup["counted"])
+        self.assertEqual(week_setup["left_out"]["2026-10-13"], we.WHY_SETUP)
+
+        # If any of the 3 failing main shards recorded tasks mid-run: left out as WHY_CUT.
+        cut_bad = five_runs(empty={(MAIN_C_JOB, 13), (MAIN_E_JOB, 13)}, cut={(JOB, 13)})
+        week_cut = self.week(data_of(cut_bad), store_of(cut_bad))
+        self.assertNotIn("2026-10-13", week_cut["counted"])
+        self.assertEqual(week_cut["left_out"]["2026-10-13"], we.WHY_CUT)
 
     def test_a_main_rerun_keeps_the_other_parts_of_the_cron_night(self):
         runs = split_runs()
@@ -465,6 +507,23 @@ class TruncatedNights(Base):
         page, failures = self.produce(data_of(runs), store_of(runs))
         self.assertEqual(failures, [])
         self.assertIn("Oct 13 (cut off)", page)
+
+    def test_a_setup_failure_with_no_tasks_is_not_labelled_cut_off(self):
+        runs = [r if not r["started"].startswith("2026-10-13") else run(13, [], truncated=True)
+                for r in week_runs()]
+        week = self.week(data_of(runs), store_of(runs))
+        self.assertNotIn("2026-10-13", week["counted"])
+        self.assertEqual(week["left_out"]["2026-10-13"], we.WHY_SETUP)
+        page, failures = self.produce(data_of(runs), store_of(runs))
+        self.assertEqual(failures, [])
+        self.assertIn(f"Oct 13 ({we.WHY_SETUP})", page)
+
+    def test_an_aborted_run_with_no_tasks_is_still_labelled_cut_off(self):
+        aborted = {**run(13, [], truncated=True), "result": "ABORTED"}
+        runs = [r if not r["started"].startswith("2026-10-13") else aborted for r in week_runs()]
+        week = self.week(data_of(runs), store_of(runs))
+        self.assertNotIn("2026-10-13", week["counted"])
+        self.assertEqual(week["left_out"]["2026-10-13"], we.WHY_CUT)
 
     def test_counting_a_cut_off_night_refuses(self):
         runs = [r if not r["started"].startswith("2026-10-13") else run(13, [task(c, 0) for c in CASES], truncated=True)
@@ -1115,19 +1174,28 @@ class Tokens(Base):
         self.assertIn("one repetition of one scenario, all agents; middle of 147 counted runs; &#9650; 20% vs last week on the same scenarios; "
                       "72% of prompt tokens read from cache (105 runs); 21 partial left out<", page)
 
-    def test_a_cache_share_from_few_runs_stays_off_the_tile(self):
-        figures = {"typical": "556k", "pct": None, "partial": 0, "counted": 509, "cache_pct": 74, "cache_runs": 6}
+    def test_a_cache_share_from_few_runs_or_small_coverage_stays_off_the_tile(self):
+        # Below the absolute run floor, even at 100% coverage.
+        figures = {"typical": "556k", "pct": None, "partial": 0, "counted": 20, "cache_pct": 74, "cache_runs": 20}
         self.assertNotIn("cache", we.tokens_tile_text(figures)[1])
-        figures["cache_runs"] = we.TOKENS_CACHE_MIN_RUNS
+        # Above 30 runs, but only 50 of 2000 counted runs (2.5% < 50% floor).
+        figures = {"typical": "500k", "pct": None, "partial": 0, "counted": 2000, "cache_pct": 60, "cache_runs": 50}
+        self.assertNotIn("cache", we.tokens_tile_text(figures)[1])
+        # Meets both floors (30+ runs and >= 50% of counted runs).
+        figures = {"typical": "556k", "pct": None, "partial": 0, "counted": 60, "cache_pct": 74, "cache_runs": we.TOKENS_CACHE_MIN_RUNS}
         self.assertIn("74% of prompt tokens read from cache (30 runs)", we.tokens_tile_text(figures)[1])
 
-    def test_a_cache_share_from_few_runs_stays_off_the_chat_line(self):
+    def test_a_cache_share_from_few_runs_or_small_coverage_stays_off_the_chat_line(self):
         week, _ = self.produce_week(tokened_runs())
         figures = we.tokens_figures(week["overall"])
-        figures.update(cache_pct=74, cache_runs=6)
         with unittest.mock.patch.object(we, "tokens_figures", return_value=figures):
+            figures.update(cache_pct=74, cache_runs=6)
             self.assertNotIn("cache", we.chat_tokens(week))
+            # 30 of 168 counted runs is below the 50% coverage floor.
             figures["cache_runs"] = we.TOKENS_CACHE_MIN_RUNS
+            self.assertNotIn("cache", we.chat_tokens(week))
+            # Half of 168 counted runs meets both floors.
+            figures["cache_runs"] = figures["counted"] // 2
             self.assertIn("74% of prompt from cache", we.chat_tokens(week))
 
     def test_the_page_and_the_card_show_the_same_numbers(self):
