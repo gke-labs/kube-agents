@@ -1592,8 +1592,9 @@ def get_cron_runs(job_id: str, on: str = "", limit: int = cron_runs.DEFAULT_LIMI
     16 KiB). `kind`: `printed` (the run printed `text`), `silent` (it printed
     nothing on purpose, so nothing was posted: the only grounds for saying a
     run printed nothing), `failed` (it did not finish; `status` is the
-    scheduler's word, `text` what followed it), or `no_response` (an agent run
-    whose document holds no answer). `source`: `script_output` (a no_agent
+    scheduler's word for why, or `refused` for a run refused before it
+    started, and `text` what followed it), or `no_response` (an agent run
+    that answered nothing, so nothing was delivered). `source`: `script_output` (a no_agent
     script's output, which is what it posted) or `final_message` (an agent
     run's final message, which a skill can replace before posting: a job whose
     `skills` include `fleet-audit` posts its audit report instead).

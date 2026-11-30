@@ -187,6 +187,12 @@ class DocumentTests(unittest.TestCase):
         for doc in (doc, no_response):
             self.assertNotIn("fleet-audit", json.dumps(doc))
 
+    def test_a_run_its_pre_run_script_kept_asleep_is_silent(self):
+        gated = ("# Cron Job: Security & RBAC Posture Audit\n\n**Job ID:** compliance-audit\n"
+                 "**Run Time:** 2026-11-30 06:22:04\n\nScript gate returned `wakeAgent=false` — agent skipped.\n")
+        doc = cron_runs.read_document(gated)
+        self.assertEqual((doc["kind"], doc["text"]), (cron_runs.KIND_SILENT, ""))
+
     def test_a_run_refused_before_it_started_is_failed_with_its_error(self):
         doc = cron_runs.read_document(REFUSED)
         self.assertEqual((doc["kind"], doc["status"]), (cron_runs.KIND_FAILED, "refused"))

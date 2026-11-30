@@ -57,6 +57,10 @@ HEADER_ENDS = ("---", "## Prompt", "## Response")
 # delivered), and the line a run refused before it started carries instead of a header.
 NO_RESPONSE_PLACEHOLDER = "(No response generated)"
 REFUSAL_PREFIX = "Error:"
+REFUSED_STATUS = "refused"
+# The line an agent job's pre-run script writes when it decides the agent need not run
+# (`wakeAgent=false`): the scheduler delivers nothing, on purpose.
+WAKE_GATE_MARKER = "wakeAgent=false"
 KIND_PRINTED = "printed"
 KIND_SILENT = "silent"
 KIND_FAILED = "failed"
@@ -131,7 +135,8 @@ def read_document(document: str) -> dict:
     agent run that raised, whose document is its prompt and an error: neither is returned, since the
     prompt is not output and the execution ledger has the error; or a run refused before it started
     (`Error:` under the title). `no_response`: an agent run that answered nothing (the scheduler's
-    `(No response generated)`), so nothing was delivered. An agent run's prompt is never returned.
+    `(No response generated)`), so nothing was delivered; a run its pre-run script kept from waking
+    (`wakeAgent=false`) is `silent`. An agent run's prompt is never returned.
     """
     status = _status(document)
     title = document.splitlines()[0] if document else ""
@@ -152,7 +157,9 @@ def read_document(document: str) -> dict:
     if RESPONSE_HEADING not in document:
         refusal = _after_line(document, lambda line: line.startswith(TITLE_PREFIX))
         if refusal.startswith(REFUSAL_PREFIX):
-            return {"kind": KIND_FAILED, "source": SOURCE_STATUS, "text": refusal, "status": "refused"}
+            return {"kind": KIND_FAILED, "source": SOURCE_STATUS, "text": refusal, "status": REFUSED_STATUS}
+        if WAKE_GATE_MARKER in document:
+            return {"kind": KIND_SILENT, "source": SOURCE_STATUS, "text": "", "status": WAKE_GATE_MARKER}
         return {"kind": KIND_NO_RESPONSE, "source": SOURCE_FINAL_MESSAGE, "text": ""}
     if is_silent_document(document):
         return {"kind": KIND_SILENT, "source": SOURCE_FINAL_MESSAGE, "text": ""}

@@ -23,8 +23,8 @@ match:
 | ------------- | --------------------------------------------------------------------------------------------------------- |
 | `printed`     | it printed `run.text`                                                                                     |
 | `silent`      | it printed nothing on purpose, so nothing was posted; the only grounds for saying a run "printed nothing" |
-| `failed`      | it did not finish; `run.status` is the scheduler's word for why, `run.text` what followed it              |
-| `no_response` | an agent run whose document holds no answer                                                               |
+| `failed`      | it did not finish; `run.status` says why (`refused`: refused before it started), `run.text` what followed |
+| `no_response` | an agent run that answered nothing, so nothing was delivered                                              |
 
 `run.source` says what `text` is. `script_output` is what a no_agent script printed, which is
 what the scheduler posted. `final_message` is an agent run's last message, which is not always
@@ -46,7 +46,7 @@ something it didn't say. Say where it went in the user's terms (the channel's na
 channel"); never quote a `delivery` line, a file path or a `platform:target` string. When delivery
 is `unknown`, say what the run printed and that its delivery couldn't be confirmed.
 
-Give times as times, such as 08:31 on 24 November, never as a stamp. When `run` is null, say no
+Give times as times, in the scheduler's time zone, such as 08:31 on 24 November, never as a stamp. When `run` is null, say no
 run was saved for that time and name the nearest run times from `recent` or `runs`. A `failed` run
 is one plain line: that it failed and, in plain words, why (`run.status`, `job.last_error`).
 
