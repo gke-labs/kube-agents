@@ -406,10 +406,20 @@ func (v *fakeVerifier) CheckProfileRun(_ context.Context, ref capability.Ref, pr
 	if v.refuse[ref.Key] || v.refuseTarget[target] {
 		return false, &capability.Refusal{Rule: "the grant does not reach that target"}
 	}
-	if want, ok := v.grantClaims[ref.Key]; ok && !sameRunClaims(want, claims) {
+	// Compared field by field here, not with the dispatcher's own
+	// sameRunClaims, so a fault in that is not mirrored in the fake.
+	if want, ok := v.grantClaims[ref.Key]; ok && (!samePtr(want.Requester, claims.Requester) || want.Interactive != claims.Interactive || !samePtr(want.ScheduledRun, claims.ScheduledRun)) {
 		return false, &capability.Refusal{Rule: "the run claims are not the grant's"}
 	}
 	return !v.uncheckedClaims, nil
+}
+
+// samePtr reports whether a and b point at equal values, nil equal only to nil.
+func samePtr[T comparable](a, b *T) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }
 
 func (v *fakeVerifier) claimList() []capability.RunClaims {

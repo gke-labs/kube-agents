@@ -255,7 +255,14 @@ func TestDroppedRunClaimsAreLoggedByName(t *testing.T) {
 		t.Fatalf("confirms %d; want one with no proxy token", len(c))
 	}
 	out := logs.String()
-	if !strings.Contains(out, "run claims dropped") || !strings.Contains(out, "requester") || !strings.Contains(out, "interactive") {
+	var dropped string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "run claims dropped") {
+			dropped = line
+			break
+		}
+	}
+	if !strings.Contains(dropped, "requester") || !strings.Contains(dropped, "interactive") {
 		t.Errorf("no log line naming the dropped run claims in:\n%s", out)
 	}
 	if strings.Contains(out, testSubject) {
@@ -263,32 +270,44 @@ func TestDroppedRunClaimsAreLoggedByName(t *testing.T) {
 	}
 }
 
-// A child claiming interactive is refused: the grant a hop narrows to never
-// binds interactive (capability's Narrows), so the verifier finds the claim
-// unequal to it, and the dispatcher mints nothing. The fake models that
-// verifier with the hop's grant binding the requester alone.
+// A child claiming interactive is refused at admission, before the verifier
+// is asked: a child's grant is a fresh root, not a hop capability's Narrows
+// compares with its parent's, so a grant that binds interactive would pass the
+// verifier. The fake's grant here does bind it, as such a grant would.
 func TestAChildClaimingInteractiveIsRefused(t *testing.T) {
-	hopGrant := map[string]capability.RunClaims{"cap-ok": {Requester: &testRequester}}
+	childGrant := map[string]capability.RunClaims{"cap-ok": {Requester: &testRequester, Interactive: true}}
 
 	_, _, snap, prof, _ := triggerAdmission(t)
 	d := bareDispatcher()
 	d.breakers = newBreakers()
-	d.verifier = &fakeVerifier{grantClaims: hopGrant}
+	v := &fakeVerifier{grantClaims: childGrant}
+	d.verifier = v
 	child := holdKey{"tse", "read", lib.SubmitKindChild, "task-1"}
 	adm, ref, err := d.admit(context.Background(), &envDelivery{env: claimedEnv(t, "tse", "task-1", "cap-ok", interactiveClaims, clusterParams)}, snap, prof, child, time.Now())
-	if err != nil || ref == nil || ref.reason != ReasonVerifierRefused {
-		t.Fatalf("refusal %+v, err %v; want the verifier's refusal", ref, err)
+	if err != nil || ref == nil || ref.reason != ReasonVerifierRefused || !strings.Contains(ref.detail, "interactive") {
+		t.Fatalf("refusal %+v, err %v; want the interactive claim refused", ref, err)
 	}
 	if adm.claims.any() {
 		t.Errorf("a refused child handed on claims %+v", adm.claims)
 	}
-	// The same child claiming only its requester is admitted with it.
+	if n := len(v.callList()); n != 0 {
+		t.Errorf("the verifier was asked %d times; want the child refused before it", n)
+	}
+	// A child claiming only its requester is asked about and admitted with it.
+	d.verifier = &fakeVerifier{grantClaims: map[string]capability.RunClaims{"cap-ok": {Requester: &testRequester}}}
 	adm, ref, err = d.admit(context.Background(), &envDelivery{env: claimedEnv(t, "tse", "task-1", "cap-ok", `"requester":`+requesterJSON, clusterParams)}, snap, prof, child, time.Now())
 	if err != nil || ref != nil || adm.claims.interactive || adm.claims.requester == nil {
 		t.Fatalf("requester-only child: claims %+v, refusal %+v, err %v", adm.claims, ref, err)
 	}
+	// The interactive claims on a top task go to the verifier, which permits them.
+	d.verifier = v
+	top := holdKey{"tse", "read", lib.SubmitKindTop, "task-1"}
+	adm, ref, err = d.admit(context.Background(), &envDelivery{env: claimedEnv(t, "tse", "task-1", "cap-ok", interactiveClaims, clusterParams)}, snap, prof, top, time.Now())
+	if err != nil || ref != nil || !adm.claims.interactive {
+		t.Fatalf("top task: claims %+v, refusal %+v, err %v", adm.claims, ref, err)
+	}
 
-	w, _, _, b := claimsRun(t, &fakeVerifier{grantClaims: hopGrant}, "read", lib.SubmitKindChild, interactiveClaims, clusterParams)
+	w, _, _, b := claimsRun(t, &fakeVerifier{grantClaims: childGrant}, "read", lib.SubmitKindChild, interactiveClaims, clusterParams)
 	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateRejected || !hasReason(ts, ReasonVerifierRefused) {
 		t.Fatalf("terminal %+v; want rejected %s", ts, ReasonVerifierRefused)
 	}

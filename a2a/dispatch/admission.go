@@ -193,6 +193,12 @@ func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.Dispa
 	switch {
 	case err != nil:
 		return admitted{}, &refusal{ReasonVerifierRefused, "the authority block's run claims are not well-formed"}, nil
+	case claims.Interactive && hk.kind == lib.SubmitKindChild:
+		// A child's grant is a fresh root the gateway mints, not a hop the
+		// verifier narrows from its parent's, so nothing upstream compares
+		// the two: this is where a task below the turn is kept from the
+		// interactive claim, and with it from writing a schedule.
+		return admitted{}, &refusal{ReasonVerifierRefused, "a child task never carries the interactive claim"}, nil
 	case !present:
 		return admitted{}, &refusal{ReasonVerifierRefused, "the submission carries no capability"}, nil
 	case d.verifier == nil:
