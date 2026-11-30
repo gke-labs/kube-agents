@@ -1579,21 +1579,31 @@ def get_cron_runs(job_id: str, on: str = "", limit: int = cron_runs.DEFAULT_LIMI
 
     The only route to a run's output: the documents are on the agent pod
     (`cron/output/<job-id>/`), which the shell sandbox does not carry, and a
-    script's own log (`logs/<job>.log`, or its copy in Cloud Logging) records
-    failures only, never what a run posted. Never re-run a job to find out.
+    script's own log (`logs/<job>.log`, or its copy in Cloud Logging) is not a
+    record of what a run posted. Never re-run a job to find out.
 
-    Returns compact JSON: `job` (the roster entry: name, schedule, deliver,
-    no_agent, enabled, last_run_at, last_status, last_error,
+    Returns compact JSON: `job` (the roster entry: name, schedule, skills,
+    deliver, no_agent, enabled, last_run_at, last_status, last_error,
     last_delivery_error; null and `on_roster` false when the platform roster
     has no such job), `runs` (the run stamps matching `on`, newest first),
-    `total`, and `run`, the newest matching run: `stamp`, `kind` and `text`.
-    `kind` `printed` means the run printed `text`; `silent` means it printed
-    nothing on purpose and nothing was posted; only `silent` supports saying a
-    run printed nothing. `delivery` holds the scheduler's log lines about that
-    run (`delivered to chat:<target>`, a skip, a failure), or `unknown` when no
-    line was found. With no matching run, `run` is null and `recent` names the
-    job's newest stamps. A run's completed/failed status is the execution
-    ledger's (`cronjob(action='runs')`): a failed run may save no document.
+    `total`, `run` (the newest matching run) and `delivery`.
+
+    `run` has `stamp`, `kind`, `source`, `text` and `truncated` (`text` cut at
+    16 KiB). `kind`: `printed` (the run printed `text`), `silent` (it printed
+    nothing on purpose, so nothing was posted: the only grounds for saying a
+    run printed nothing), `failed` (it did not finish; `status` is the
+    scheduler's word, `text` what followed it), or `no_response` (an agent run
+    whose document holds no answer). `source`: `script_output` (a no_agent
+    script's output, which is what it posted) or `final_message` (an agent
+    run's final message, which a skill can replace before posting: a job whose
+    `skills` include `fleet-audit` posts its audit report instead).
+
+    `delivery` (top level) holds the scheduler's log lines about that run, from
+    the line saving its document on (`delivered to chat:<target>`, a skip, a
+    failure), or `unknown` when that line was not found. With no matching run,
+    `run` is null and `recent` names the job's newest stamps. A run that failed
+    before it saved anything has no document: the execution ledger
+    (`cronjob(action='runs')`) has it.
 
     Args:
         job_id: The job's id on the roster (`cronjob(action='list')`), for

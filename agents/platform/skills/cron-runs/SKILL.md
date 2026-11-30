@@ -5,39 +5,50 @@ description: Answer what a past scheduled (cron) job run did — whether it post
 
 # cron-runs — What a Scheduled Run Did
 
-Every run of a job on your roster saves one document: what it printed, or that it printed nothing.
-This skill answers questions off those documents. It re-runs nothing and looks at no cluster.
+The scheduler saves a document for each run of a job on your roster. This skill answers questions
+off those documents. It re-runs nothing and looks at no cluster.
 
 ## Query it; do not look for the file
 
 Call `get_cron_runs(job_id, on=…)`. It is the only route: the documents are on the agent pod, and
 your shell runs in the sandbox pod, which does not carry them. A script's own log (`logs/<job>.log`,
-or its copy in Cloud Logging) records failures only, never what a run posted, so silence there
-says nothing about the run. `cronjob(action='list')` gives the job ids.
+or its copy in Cloud Logging) is not a record of what a run posted, so finding nothing there says
+nothing about the run. `cronjob(action='list')` gives the job ids.
 
 `on` takes the run time in the stamp's own form, as much of it as you know: `2026-11-24`,
 `2026-11-24_08`, `2026-11-24_08-31`. Empty is the newest run. The result's `run` is the newest
 match:
 
-| `run.kind` | What the run did                                                                                          |
-| ---------- | --------------------------------------------------------------------------------------------------------- |
-| `printed`  | it printed `run.text`, which is what it posted where it delivers                                          |
-| `silent`   | it printed nothing on purpose, so nothing was posted; the only grounds for saying a run "printed nothing" |
+| `run.kind`    | What the run did                                                                                          |
+| ------------- | --------------------------------------------------------------------------------------------------------- |
+| `printed`     | it printed `run.text`                                                                                     |
+| `silent`      | it printed nothing on purpose, so nothing was posted; the only grounds for saying a run "printed nothing" |
+| `failed`      | it did not finish; `run.status` is the scheduler's word for why, `run.text` what followed it              |
+| `no_response` | an agent run whose document holds no answer                                                               |
 
-`delivery` is the scheduler's log lines about that run: `delivered to chat:<target>`, a skip, a
-failure. `unknown` means no line was found: say what the run printed and that its delivery could
-not be confirmed. Whether a run completed or failed is the execution ledger's word
-(`cronjob(action='runs')`): a failed run may save no document, so `run: null` with a failed
-execution is a failure, not silence. `job.last_status` and `job.last_delivery_error` are the newest
-run's only.
+`run.source` says what `text` is. `script_output` is what a no_agent script printed, which is
+what the scheduler posted. `final_message` is an agent run's last message, which is not always
+what was posted: a job whose `job.skills` include `fleet-audit` posts its audit report instead, so
+for what such a run posted, use the `fleet-audit-reports` skill. `run.truncated` means `text` was
+cut; say so.
+
+`delivery` is the scheduler's log lines about that run, from the one saving its document on: a
+delivery, a skip, a failure. `unknown` means that line was not found. Whether a run completed or
+failed is the execution ledger's word (`cronjob(action='runs')`): a run that failed before it saved
+anything has no document, so `run: null` beside a failed execution is a failure, not silence.
+`job.last_status` and `job.last_delivery_error` describe the newest run only.
 
 ## Answering
 
 Lead with the answer in one bold line: what the run posted (its headline), or that it posted
-nothing. Then the names it listed, and where it went. Give the run's time, not a file path, and
-quote the run's own words for what it said rather than summarising them into something it didn't
-say. When `run` is null, say no run was saved for that time and name the nearest stamps in
-`recent` or `runs`.
+nothing. Then the names it listed, quoting the run's own words rather than summarising them into
+something it didn't say. Say where it went in the user's terms (the channel's name, or "the home
+channel"); never quote a `delivery` line, a file path or a `platform:target` string. When delivery
+is `unknown`, say what the run printed and that its delivery couldn't be confirmed.
+
+Give times as times, such as 08:31 UTC on 24 November, never as a stamp. When `run` is null, say no
+run was saved for that time and name the nearest run times from `recent` or `runs`. A `failed` run
+is one plain line: that it failed and, in plain words, why (`run.status`, `job.last_error`).
 
 Red lines: never answer from `logs/<job>.log` or a Cloud Logging copy of it; never look for the
 job's script to guess its output; never re-run the job (`hermes cron run`, `cronjob(action='run')`,

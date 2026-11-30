@@ -1857,6 +1857,18 @@ class TestCronRunsTool(unittest.TestCase):
             self.assertEqual(platform_mcp_server.get_cron_runs("leeway-watch"),
                              "ERROR: could not read the cron run record: denied")
 
+    def test_the_description_states_the_modules_limits(self):
+        # The description is what the model reads; its numbers are cron_runs' constants.
+        doc = platform_mcp_server.get_cron_runs.__doc__ or ""
+        if not doc and hasattr(platform_mcp_server.get_cron_runs, "fn"):
+            doc = platform_mcp_server.get_cron_runs.fn.__doc__
+        import cron_runs
+        self.assertIn(f"default {cron_runs.DEFAULT_LIMIT}, at most {cron_runs.MAX_LIMIT}", doc)
+        self.assertIn(f"{cron_runs.TEXT_MAX_CHARS // 1024} KiB", doc)
+        for kind in (cron_runs.KIND_PRINTED, cron_runs.KIND_SILENT, cron_runs.KIND_FAILED, cron_runs.KIND_NO_RESPONSE,
+                     cron_runs.SOURCE_SCRIPT, cron_runs.SOURCE_FINAL_MESSAGE):
+            self.assertIn(f"`{kind}`", doc)
+
     def test_no_run_is_a_null_run_with_recent_stamps(self):
         out = json.loads(platform_mcp_server.get_cron_runs("leeway-watch", on="2026-03-02"))
         self.assertIsNone(out["run"])

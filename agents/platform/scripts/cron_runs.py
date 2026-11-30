@@ -9,10 +9,11 @@ post" from a script's own log, which records failures only, and said the run pri
 (#7228). ``read_cron_runs`` is that read; the ``platform_control`` MCP child serves it as
 ``get_cron_runs``.
 
-A run's status (completed, failed) is the execution ledger's word (``cronjob(action='runs')``), not
-this module's: a failed run may write no document at all. This module says what a saved document
-holds: ``printed`` with its text, or ``silent`` (the scheduler recognised the response as silence;
-``chat_delivery_watch.is_silent_document`` is the one reading of that).
+A run's status (completed, failed) is the execution ledger's word (``cronjob(action='runs')``):
+a run that fails before it saves anything leaves no document. This module says what a saved
+document holds (``read_document``): ``printed`` with its text, ``silent`` (the scheduler treated the
+run as silence; ``chat_delivery_watch.is_silent_document`` is that reading for an agent's answer),
+``failed`` with the scheduler's status, or ``no_response``.
 
 No environment is read here: the caller names the profile home, as for ``first_run_report``.
 """
@@ -30,7 +31,8 @@ OUTPUT_DIR = "output"
 JOBS_FILE = "jobs.json"
 OUTPUT_SUFFIX = ".md"
 LOGS_DIR = "logs"
-AGENT_LOGS = ("agent.log", "agent.log.1")
+# Oldest first, so the lines read in the order they were written.
+AGENT_LOGS = ("agent.log.1", "agent.log")
 # A job id as the roster spells it: no separator, so it cannot name a path outside its own folder.
 JOB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 # A run document's name is its run time; `on` is any leading part of one (a day, an hour, a minute).
@@ -41,12 +43,29 @@ STAMP_FORMAT = "%Y-%m-%d_%H-%M-%S"
 # job's document carries the whole prompt (skill text included) before its last `## Response`.
 NO_AGENT_MARKER = "**Mode:** no_agent"
 SEPARATOR_LINE = "---"
+# The scheduler's own status line on a run that did not end in a printed answer
+# (hermes cron/scheduler.py: `silent (…)`, `no_change (…)`, `script failed`,
+# `monitor source failed`, `BLOCKED`, `BLOCKED (configuration)`), and the title
+# suffix of an agent run that raised (`# Cron Job: <name> (FAILED)`).
+STATUS_PREFIX = "**Status:** "
+QUIET_STATUSES = ("silent", "no_change")
+FAILED_TITLE_SUFFIX = "(FAILED)"
+TITLE_PREFIX = "# Cron Job:"
 KIND_PRINTED = "printed"
 KIND_SILENT = "silent"
+KIND_FAILED = "failed"
+KIND_NO_RESPONSE = "no_response"
+# Where `text` came from: what a no_agent script printed (the scheduler posts it
+# as it is), or an agent run's final message (which a skill can replace with a
+# report of its own before posting: fleet-audit posts its audit record).
+SOURCE_SCRIPT = "script_output"
+SOURCE_FINAL_MESSAGE = "final_message"
+SOURCE_STATUS = "status"
 # The roster fields an answer about a job needs.
 JOB_FIELDS = (
     "name",
     "schedule",
+    "skills",
     "deliver",
     "no_agent",
     "enabled",
@@ -62,10 +81,13 @@ MAX_LIMIT = 50
 RECENT_WHEN_NONE = 3
 # A run's text is read by the model whole: a report past this is cut.
 TEXT_MAX_CHARS = 16 * 1024
-# The log lines about one run: within this of its stamp, at most this many, from the log's tail.
-DELIVERY_WINDOW = timedelta(minutes=10)
+# The log lines about one run: the scheduler's line saving its document, then the job's lines after
+# it, until the job's next saved document or this long after, at most this many. Each log is read
+# from its tail, which past this size is the whole of a rotated file.
+SAVED_LINE_MARKER = "Output saved to: "
+DELIVERY_WINDOW = timedelta(minutes=5)
 DELIVERY_MAX_LINES = 5
-LOG_TAIL_BYTES = 4 * 1024 * 1024
+LOG_TAIL_BYTES = 8 * 1024 * 1024
 LOG_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 LOG_TIME_CHARS = len("2026-01-01 00:00:00")
 DELIVERY_UNKNOWN = "unknown"
@@ -75,22 +97,54 @@ class InvalidArgument(ValueError):
     """An argument the read refuses before touching the disk."""
 
 
-def response_text(document: str) -> str:
-    """The part of a run document the run printed: a no_agent job's stdout, an agent job's response."""
+def _status(document: str) -> str | None:
+    """The scheduler's status line value, when the document carries one."""
+    for line in document.splitlines():
+        if line.startswith(STATUS_PREFIX):
+            return line[len(STATUS_PREFIX) :].strip()
+    return None
+
+
+def _after_line(document: str, predicate) -> str:
+    lines = document.splitlines()
+    for i, line in enumerate(lines):
+        if predicate(line):
+            return "\n".join(lines[i + 1 :]).strip()
+    return ""
+
+
+def read_document(document: str) -> dict:
+    """What a run document says: `kind`, `source`, `text` and, on a failure, `status`.
+
+    `printed`: a no_agent script's output, or an agent run's final message. `silent`: the scheduler
+    treated the run as silence, so nothing was posted. `failed`: a status the scheduler writes for a
+    run that did not finish (a script that failed, a blocked prompt), with the text after it; or an
+    agent run that raised, whose document is its prompt and an error: neither is returned, since the
+    prompt is not output and the execution ledger has the error. `no_response`: an agent run whose
+    document has no response. An agent run's prompt is never returned.
+    """
+    status = _status(document)
+    title = document.splitlines()[0] if document else ""
+    if status is not None:
+        if status.startswith(QUIET_STATUSES):
+            return {"kind": KIND_SILENT, "source": SOURCE_STATUS, "text": "", "status": status}
+        return {
+            "kind": KIND_FAILED,
+            "source": SOURCE_STATUS,
+            "text": _after_line(document, lambda line: line.startswith(STATUS_PREFIX)),
+            "status": status,
+        }
     if NO_AGENT_MARKER in document:
-        lines = document.splitlines()
-        for i, line in enumerate(lines):
-            if line.strip() == SEPARATOR_LINE:
-                return "\n".join(lines[i + 1 :]).strip()
-        return ""
-    if RESPONSE_HEADING in document:
-        return document.rsplit(RESPONSE_HEADING, 1)[-1].strip()
-    return document.strip()
-
-
-def run_kind(document: str) -> str:
-    """`silent` when the scheduler treated the run's response as silence, else `printed`."""
-    return KIND_SILENT if is_silent_document(document) else KIND_PRINTED
+        text = _after_line(document, lambda line: line.strip() == SEPARATOR_LINE)
+        return {"kind": KIND_PRINTED, "source": SOURCE_SCRIPT, "text": text}
+    if title.startswith(TITLE_PREFIX) and title.rstrip().endswith(FAILED_TITLE_SUFFIX):
+        return {"kind": KIND_FAILED, "source": SOURCE_FINAL_MESSAGE, "text": "", "status": FAILED_TITLE_SUFFIX.strip("()").lower()}
+    if RESPONSE_HEADING not in document:
+        return {"kind": KIND_NO_RESPONSE, "source": SOURCE_FINAL_MESSAGE, "text": ""}
+    if is_silent_document(document):
+        return {"kind": KIND_SILENT, "source": SOURCE_FINAL_MESSAGE, "text": ""}
+    text = document.rsplit(RESPONSE_HEADING, 1)[-1].strip()
+    return {"kind": KIND_PRINTED, "source": SOURCE_FINAL_MESSAGE, "text": text}
 
 
 def _job_entry(cron_dir: Path, job_id: str) -> dict | None:
@@ -131,26 +185,45 @@ def _log_tail(path: Path) -> list[str]:
     return data.decode("utf-8", errors="replace").splitlines()
 
 
+def _logged_at(line: str) -> datetime | None:
+    try:
+        return datetime.strptime(line[:LOG_TIME_CHARS], LOG_TIME_FORMAT)
+    except ValueError:
+        return None
+
+
 def _delivery_lines(logs_dir: Path, job_id: str, stamp: str) -> list[str] | str:
-    """The log lines about the run: its saved document and what the scheduler did with it."""
-    run_at = datetime.strptime(stamp, STAMP_FORMAT)
+    """The scheduler's lines about the run: the one saving its document, then the job's lines after
+    it, until the job's next saved document or DELIVERY_WINDOW after the save.
+
+    Anchored on the saved document's own path, which names this run alone, rather than on clock
+    time: a job that runs every few minutes has neighbours inside any window, and the document's
+    name and the log's timestamps can be in different time zones.
+    """
     job_marker = f"Job '{job_id}'"
-    saved_marker = f"/{job_id}/{stamp}{OUTPUT_SUFFIX}"
-    found: list[tuple[datetime, str]] = []
+    this_saved = f"/{job_id}/{stamp}{OUTPUT_SUFFIX}"
+    other_saved = f"/{job_id}/"
+    lines: list[str] = []
     for name in AGENT_LOGS:
-        for line in _log_tail(logs_dir / name):
-            if job_marker not in line and saved_marker not in line:
-                continue
-            try:
-                logged_at = datetime.strptime(line[:LOG_TIME_CHARS], LOG_TIME_FORMAT)
-            except ValueError:
-                continue
-            if abs(logged_at - run_at) <= DELIVERY_WINDOW:
-                found.append((logged_at, line.strip()))
-    if not found:
-        return DELIVERY_UNKNOWN
-    found.sort(key=lambda item: item[0])
-    return [line for _, line in found[:DELIVERY_MAX_LINES]]
+        lines.extend(_log_tail(logs_dir / name))
+    for i, line in enumerate(lines):
+        if SAVED_LINE_MARKER in line and this_saved in line:
+            saved_at = _logged_at(line)
+            found = [line.strip()]
+            for later in lines[i + 1 :]:
+                if SAVED_LINE_MARKER in later and other_saved in later:
+                    break
+                logged = _logged_at(later)
+                # A log only moves forward: a line dated before the save, or past the window, is
+                # another run's.
+                if saved_at is not None and logged is not None and not timedelta(0) <= logged - saved_at <= DELIVERY_WINDOW:
+                    break
+                if job_marker in later:
+                    found.append(later.strip())
+                    if len(found) >= DELIVERY_MAX_LINES:
+                        break
+            return found
+    return DELIVERY_UNKNOWN
 
 
 def read_cron_runs(home: Path, job_id: str, on: str = "", limit: int = DEFAULT_LIMIT) -> dict:
@@ -189,13 +262,10 @@ def read_cron_runs(home: Path, job_id: str, on: str = "", limit: int = DEFAULT_L
         return result
     stamp = matching[0]
     document = (output_dir / f"{stamp}{OUTPUT_SUFFIX}").read_text(encoding="utf-8", errors="replace")
-    kind = run_kind(document)
-    text = "" if kind == KIND_SILENT else response_text(document)
-    result["run"] = {
-        "stamp": stamp,
-        "kind": kind,
-        "text": text[:TEXT_MAX_CHARS],
-        "truncated": len(text) > TEXT_MAX_CHARS,
-    }
+    run = {"stamp": stamp, **read_document(document)}
+    text = run["text"]
+    run["text"] = text[:TEXT_MAX_CHARS]
+    run["truncated"] = len(text) > TEXT_MAX_CHARS
+    result["run"] = run
     result["delivery"] = _delivery_lines(home / LOGS_DIR, job_id, stamp)
     return result

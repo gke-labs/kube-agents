@@ -69,6 +69,7 @@ ROSTER = {
             "id": "leeway-watch",
             "name": "Topology Skew & Leeway Watch",
             "schedule": {"kind": "cron", "expr": "30 8 * * *", "display": "30 8 * * *"},
+            "skills": [],
             "deliver": "chat",
             "no_agent": True,
             "enabled": True,
@@ -115,23 +116,71 @@ class CronRunsTestCase(unittest.TestCase):
         (logs / name).write_text(text, encoding="utf-8")
 
 
+SCRIPT_FAILED = """# Cron Job: Topology Skew & Leeway Watch
+
+**Job ID:** leeway-watch
+**Run Time:** 2026-11-30 08:30:46
+**Mode:** no_agent (script)
+**Status:** script failed
+
+Traceback (most recent call last):
+RuntimeError: leeway exited 2
+"""
+
+BLOCKED = """# Cron Job: Security & RBAC Posture Audit
+
+**Job ID:** compliance-audit
+**Run Time:** 2026-11-30 06:22:04
+**Status:** BLOCKED
+
+The assembled prompt tripped the cron injection scanner and the agent was NOT run.
+"""
+
+NO_CHANGE = SILENT_NO_AGENT.replace("silent (empty output)", "no_change (agent run suppressed)")
+
+AGENT_FAILED = AGENT_JOB.split("## Response", 1)[0].replace(
+    "# Cron Job: Security & RBAC Posture Audit", "# Cron Job: Security & RBAC Posture Audit (FAILED)"
+) + "**Error:** RuntimeError: model unreachable\n"
+
+AGENT_NO_RESPONSE = AGENT_JOB.split("## Response", 1)[0]
+
+
 class DocumentTests(unittest.TestCase):
     def test_a_no_agent_document_returns_what_the_script_printed(self):
+        doc = cron_runs.read_document(PRINTED_NO_AGENT)
+        self.assertEqual((doc["kind"], doc["source"]), (cron_runs.KIND_PRINTED, cron_runs.SOURCE_SCRIPT))
         self.assertEqual(
-            cron_runs.response_text(PRINTED_NO_AGENT),
+            doc["text"],
             "**1 pod placement problem on cluster platform-agent-host (still open)**\n"
             "- gmp-operator (gmp-system) on platform-agent-host: 100% of its pods in one zone; no clear cause found\n"
             "Ask me how to fix any of these. If they're still open, I'll post them again on or after 2026-12-07.",
         )
-        self.assertEqual(cron_runs.run_kind(PRINTED_NO_AGENT), cron_runs.KIND_PRINTED)
 
-    def test_an_agent_document_returns_its_last_response_not_its_prompt(self):
-        self.assertEqual(cron_runs.response_text(AGENT_JOB), "Filed the RBAC posture ledger: 2 findings, 1 new.")
-        self.assertEqual(cron_runs.run_kind(AGENT_JOB), cron_runs.KIND_PRINTED)
+    def test_an_agent_document_returns_its_final_message_not_its_prompt(self):
+        doc = cron_runs.read_document(AGENT_JOB)
+        self.assertEqual((doc["kind"], doc["source"]), (cron_runs.KIND_PRINTED, cron_runs.SOURCE_FINAL_MESSAGE))
+        self.assertEqual(doc["text"], "Filed the RBAC posture ledger: 2 findings, 1 new.")
 
     def test_silence_is_the_schedulers_reading_for_both_kinds(self):
-        self.assertEqual(cron_runs.run_kind(SILENT_NO_AGENT), cron_runs.KIND_SILENT)
-        self.assertEqual(cron_runs.run_kind(SILENT_AGENT_JOB), cron_runs.KIND_SILENT)
+        for document in (SILENT_NO_AGENT, SILENT_AGENT_JOB, NO_CHANGE):
+            doc = cron_runs.read_document(document)
+            self.assertEqual((doc["kind"], doc["text"]), (cron_runs.KIND_SILENT, ""), document[:60])
+
+    def test_a_failed_or_blocked_run_is_failed_with_its_status_never_printed_nothing(self):
+        failed = cron_runs.read_document(SCRIPT_FAILED)
+        self.assertEqual((failed["kind"], failed["status"]), (cron_runs.KIND_FAILED, "script failed"))
+        self.assertIn("RuntimeError: leeway exited 2", failed["text"])
+        blocked = cron_runs.read_document(BLOCKED)
+        self.assertEqual((blocked["kind"], blocked["status"]), (cron_runs.KIND_FAILED, "BLOCKED"))
+        self.assertIn("injection scanner", blocked["text"])
+
+    def test_an_agent_run_that_raised_returns_no_prompt(self):
+        doc = cron_runs.read_document(AGENT_FAILED)
+        self.assertEqual((doc["kind"], doc["status"], doc["text"]), (cron_runs.KIND_FAILED, "failed", ""))
+        no_response = cron_runs.read_document(AGENT_NO_RESPONSE)
+        self.assertEqual((no_response["kind"], no_response["text"]), (cron_runs.KIND_NO_RESPONSE, ""))
+        for doc in (doc, no_response):
+            self.assertNotIn("fleet-audit", json.dumps(doc))
 
 
 class ReadCronRunsTests(CronRunsTestCase):
@@ -144,11 +193,13 @@ class ReadCronRunsTests(CronRunsTestCase):
         self.assertTrue(result["on_roster"])
         self.assertEqual(result["job"]["schedule"], "30 8 * * *")
         self.assertEqual(result["job"]["last_status"], "ok")
+        self.assertEqual(result["job"]["skills"], [])
         self.assertNotIn("prompt", result["job"])
         self.assertEqual(result["runs"], ["2026-11-30_08-30-46"])
         self.assertEqual(result["total"], 1)
         self.assertEqual(result["run"]["stamp"], "2026-11-30_08-30-46")
         self.assertEqual(result["run"]["kind"], cron_runs.KIND_PRINTED)
+        self.assertEqual(result["run"]["source"], cron_runs.SOURCE_SCRIPT)
         self.assertIn("still open", result["run"]["text"])
         self.assertFalse(result["run"]["truncated"])
         # The saved line and the delivery line for that run, not the day before's.
@@ -188,20 +239,59 @@ class ReadCronRunsTests(CronRunsTestCase):
         self.assertIsNone(result["run"])
         self.assertEqual(result["recent"], [])
 
-    def test_no_log_line_reads_as_unknown(self):
+    def test_no_saved_line_reads_as_unknown(self):
         self.write_run("leeway-watch", "2026-11-30_08-30-46", PRINTED_NO_AGENT)
         self.assertEqual(cron_runs.read_cron_runs(self.home, "leeway-watch")["delivery"], cron_runs.DELIVERY_UNKNOWN)
-        self.write_log(AGENT_LOG.replace("2026-11-30 08:3", "2026-11-30 09:3"))
+        self.write_log("\n".join(l for l in AGENT_LOG.splitlines() if "Output saved to" not in l))
         self.assertEqual(cron_runs.read_cron_runs(self.home, "leeway-watch")["delivery"], cron_runs.DELIVERY_UNKNOWN)
+
+    def test_delivery_is_found_by_the_documents_path_whatever_the_log_clock_says(self):
+        # The document's name is in the scheduler's time zone; the log's timestamps in the
+        # process's. Hours apart, the run's own lines are still the ones returned.
+        self.write_run("leeway-watch", "2026-11-30_08-30-46", PRINTED_NO_AGENT)
+        self.write_log(AGENT_LOG.replace("2026-11-30 08:3", "2026-11-30 13:3"))
+        delivery = cron_runs.read_cron_runs(self.home, "leeway-watch")["delivery"]
+        self.assertEqual(len(delivery), 2)
+        self.assertIn("delivered to chat:cron-reports", delivery[1])
+
+    def test_a_frequent_jobs_neighbouring_runs_are_left_out(self):
+        self.write_run("post-merge-check", "2026-11-30_08-05-02", PRINTED_NO_AGENT)
+        log = ""
+        for minute, outcome in (("55", "delivered to chat:cron-reports"), ("00", "delivered to chat:cron-reports"),
+                                ("05", "delivery failed: relay answered HTTP 503"), ("10", "delivered to chat:cron-reports")):
+            hour = "07" if minute == "55" else "08"
+            log += (f"2026-11-30 {hour}:{minute}:01,000 INFO cron.scheduler: Output saved to: "
+                    f"/opt/data/profiles/platform/cron/output/post-merge-check/2026-11-30_{hour}-{minute}-0{2 if minute == '05' else 1}.md\n"
+                    f"2026-11-30 {hour}:{minute}:03,000 INFO cron.scheduler: Job 'post-merge-check': {outcome}\n")
+        self.write_log(log)
+        delivery = cron_runs.read_cron_runs(self.home, "post-merge-check")["delivery"]
+        self.assertEqual(len(delivery), 2, delivery)
+        self.assertIn("2026-11-30_08-05-02.md", delivery[0])
+        self.assertIn("delivery failed", delivery[1])
 
     def test_the_rotated_log_is_read_too(self):
         self.write_run("leeway-watch", "2026-11-30_08-30-46", PRINTED_NO_AGENT)
         self.write_log(AGENT_LOG, name="agent.log.1")
         self.assertEqual(len(cron_runs.read_cron_runs(self.home, "leeway-watch")["delivery"]), 2)
 
+    def test_the_next_runs_lines_are_left_out_even_inside_the_window(self):
+        # A job every two minutes: its next run saves and delivers well inside the window.
+        self.write_run("kanban-block-recheck", "2026-11-30_08-00-01", PRINTED_NO_AGENT)
+        out = "/opt/data/profiles/platform/cron/output/kanban-block-recheck"
+        self.write_log(
+            f"2026-11-30 08:00:02,000 INFO cron.scheduler: Output saved to: {out}/2026-11-30_08-00-01.md\n"
+            "2026-11-30 08:00:03,000 INFO cron.scheduler: Job 'kanban-block-recheck': delivered to chat:cron-reports\n"
+            f"2026-11-30 08:02:02,000 INFO cron.scheduler: Output saved to: {out}/2026-11-30_08-02-01.md\n"
+            "2026-11-30 08:02:03,000 INFO cron.scheduler: Job 'kanban-block-recheck': delivery failed: relay down\n"
+        )
+        delivery = cron_runs.read_cron_runs(self.home, "kanban-block-recheck", on="2026-11-30_08-00")["delivery"]
+        self.assertEqual(len(delivery), 2, delivery)
+        self.assertNotIn("delivery failed", " ".join(delivery))
+
     def test_delivery_lines_are_capped(self):
         self.write_run("leeway-watch", "2026-11-30_08-30-46", PRINTED_NO_AGENT)
-        many = "".join(f"2026-11-30 08:31:{i:02d},000 INFO cron.scheduler: Job 'leeway-watch': retry {i}\n" for i in range(20))
+        many = AGENT_LOG.splitlines()[1] + "\n" + "".join(
+            f"2026-11-30 08:32:{i:02d},000 INFO cron.scheduler: Job 'leeway-watch': retry {i}\n" for i in range(20))
         self.write_log(many)
         self.assertEqual(len(cron_runs.read_cron_runs(self.home, "leeway-watch")["delivery"]), cron_runs.DELIVERY_MAX_LINES)
 
