@@ -9500,6 +9500,32 @@ def _carry_rule_failed(finding: dict, source: dict) -> str:
     return ""
 
 
+def _evidence_for_carry_comparison(evidence: object) -> object:
+    """Return a redacted copy of `evidence` with volatile `corroboration.monthly_saving` stripped."""
+    redacted = _redact_document(evidence)
+    if not isinstance(redacted, dict) or CORROBORATION_KEY not in redacted:
+        return redacted
+    corroboration = redacted[CORROBORATION_KEY]
+    if isinstance(corroboration, dict):
+        redacted[CORROBORATION_KEY] = {
+            key: value
+            for key, value in corroboration.items()
+            if key != CORROBORATION_SAVING_KEY
+        }
+    elif isinstance(corroboration, list):
+        redacted[CORROBORATION_KEY] = [
+            {
+                key: value
+                for key, value in item.items()
+                if key != CORROBORATION_SAVING_KEY
+            }
+            if isinstance(item, dict)
+            else item
+            for item in corroboration
+        ]
+    return redacted
+
+
 def carry_unchanged_findings(findings: list[dict], previous: dict | None) -> list[str]:
     """Keep the previous run's wording for a finding whose evidence did not change.
 
@@ -9514,13 +9540,19 @@ def carry_unchanged_findings(findings: list[dict], previous: dict | None) -> lis
     and keeps `CARRIED_REMEDIATION_FIELDS` (`recommendation` and `remediation`)
     together when `_remediation_may_carry` allows it.
 
-    "Evidence did not change" is a full comparison of the `evidence` object,
-    command and excerpt. `adopt_collector_evidence` runs first and puts the
-    collector's text in both, so on an unchanged fleet the two runs agree.
-    The store keeps a redacted copy, so this run's evidence is redacted the
-    same way before the comparison. A change in severity stops the carry: the
-    collector calculates severity, so a new severity is a new observation,
-    and the old impact can give the old reason.
+    "Evidence did not change" compares the redacted `evidence` object —
+    `command`, `excerpt`, and any `corroboration` entry's stable identity
+    (`recommendation`/`insight`/`name`, `recommender`, `subtype`,
+    `description`) — while ignoring Cloud Recommender's daily-recomputed
+    `corroboration.monthly_saving`. `adopt_collector_evidence` runs first and
+    puts the collector's text in `evidence`, so on an unchanged fleet the two
+    runs agree even when the rolling saving drifts; the SOP forbids carried
+    wording from citing `monthly_saving`, while a change in `command`,
+    `excerpt`, or stable `corroboration` identity (or adding/removing
+    corroboration) still stops the carry. The store keeps a redacted copy, so
+    both sides are redacted the same way before the comparison. A change in
+    severity stops the carry: the collector calculates severity, so a new
+    severity is a new observation, and the old impact can give the old reason.
 
     Evidence says nothing about the remediation, so a wrong one would stay
     for as long as the evidence does. The previous `recommendation` and
@@ -9546,7 +9578,9 @@ def carry_unchanged_findings(findings: list[dict], previous: dict | None) -> lis
         before = before_by_id.get(fid)
         if before is None:
             continue
-        if before.get("evidence") != _redact_document(finding.get("evidence")):
+        if _evidence_for_carry_comparison(before.get("evidence")) != _evidence_for_carry_comparison(
+            finding.get("evidence")
+        ):
             continue
         if before.get("severity") != finding.get("severity"):
             continue

@@ -19046,6 +19046,131 @@ class TestCarryUnchangedFindings(unittest.TestCase):
         ids, _ = self.carry(self.before(), self.before())
         self.assertEqual(ids, [])
 
+    def test_corroboration_monthly_saving_drift_still_carries_wording(self):
+        rec_name = (
+            "projects/123/locations/us-east4/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1"
+        )
+        base_corr = {
+            "recommendation": rec_name,
+            "recommender": "google.container.DiagnosisRecommender",
+            "subtype": "WORKLOAD_OVERPROVISIONED",
+            "description": "Reduce CPU request.",
+        }
+        # Single corroboration dict: rolling monthly_saving changes by 1 cent.
+        before = self.before(
+            evidence={
+                "command": "gcloud container node-pools list",
+                "excerpt": "a",
+                audit_report.CORROBORATION_KEY: {**base_corr, "monthly_saving": "59.43 USD/month"},
+            }
+        )
+        now = self.before(
+            title="rewritten title",
+            impact="rewritten impact",
+            recommendation={"action": "rewritten action"},
+            remediation={"kind": "manual", "note": "rewritten note"},
+            evidence={
+                "command": "gcloud container node-pools list",
+                "excerpt": "a",
+                audit_report.CORROBORATION_KEY: {**base_corr, "monthly_saving": "59.44 USD/month"},
+            },
+        )
+        ids, out = self.carry(before, now)
+        self.assertEqual(ids, [self.FID])
+        self.assertEqual(out["title"], before["title"])
+        self.assertEqual(out["impact"], before["impact"])
+        self.assertEqual(out["recommendation"], before["recommendation"])
+        self.assertEqual(out["remediation"], before["remediation"])
+        # Newly adopted corroboration (including updated monthly_saving) stays intact.
+        self.assertEqual(
+            out["evidence"][audit_report.CORROBORATION_KEY]["monthly_saving"],
+            "59.44 USD/month",
+        )
+
+        # List of corroboration dicts: monthly_saving drift in any entry still carries.
+        second_corr = {
+            "name": f"{rec_name}-2",
+            "description": "Resize disk.",
+        }
+        before_list = self.before(
+            evidence={
+                "command": "gcloud container node-pools list",
+                "excerpt": "a",
+                audit_report.CORROBORATION_KEY: [
+                    {**base_corr, "monthly_saving": "59.43 USD/month"},
+                    {**second_corr, "monthly_saving": "8.50 USD/month"},
+                ],
+            }
+        )
+        now_list = self.before(
+            title="rewritten title",
+            impact="rewritten impact",
+            recommendation={"action": "rewritten action"},
+            remediation={"kind": "manual", "note": "rewritten note"},
+            evidence={
+                "command": "gcloud container node-pools list",
+                "excerpt": "a",
+                audit_report.CORROBORATION_KEY: [
+                    {**base_corr, "monthly_saving": "59.44 USD/month"},
+                    second_corr,
+                ],
+            },
+        )
+        ids_list, out_list = self.carry(before_list, now_list)
+        self.assertEqual(ids_list, [self.FID])
+        self.assertEqual(out_list["title"], before_list["title"])
+        self.assertEqual(
+            out_list["evidence"][audit_report.CORROBORATION_KEY][0]["monthly_saving"],
+            "59.44 USD/month",
+        )
+
+    def test_corroboration_identity_change_stops_carry(self):
+        rec_name = (
+            "projects/123/locations/us-east4/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1"
+        )
+        base_corr = {
+            "recommendation": rec_name,
+            "recommender": "google.container.DiagnosisRecommender",
+            "subtype": "WORKLOAD_OVERPROVISIONED",
+            "description": "Reduce CPU request.",
+            "monthly_saving": "59.43 USD/month",
+        }
+        before = self.before(
+            evidence={
+                "command": "gcloud container node-pools list",
+                "excerpt": "a",
+                audit_report.CORROBORATION_KEY: base_corr,
+            }
+        )
+        for label, new_corr in (
+            ("changed recommendation name", {**base_corr, "recommendation": f"{rec_name}-new"}),
+            ("changed description", {**base_corr, "description": "Reduce memory request."}),
+            (
+                "added corroboration entry",
+                [base_corr, {**base_corr, "recommendation": f"{rec_name}-2"}],
+            ),
+            ("removed corroboration", None),
+        ):
+            with self.subTest(case=label):
+                ev = {"command": "gcloud container node-pools list", "excerpt": "a"}
+                if new_corr is not None:
+                    ev[audit_report.CORROBORATION_KEY] = new_corr
+                now = self.before(
+                    title="fresh title",
+                    impact="fresh impact",
+                    recommendation={"action": "fresh action"},
+                    remediation={"kind": "manual", "note": "fresh note"},
+                    evidence=ev,
+                )
+                ids, out = self.carry(before, now)
+                self.assertEqual(ids, [])
+                self.assertEqual(out["title"], "fresh title")
+                self.assertEqual(out["impact"], "fresh impact")
+                self.assertEqual(out["recommendation"], {"action": "fresh action"})
+                self.assertEqual(out["remediation"], {"kind": "manual", "note": "fresh note"})
+
 
 class TestCarryRules(unittest.TestCase):
     """A carried remediation that fails a `CARRY_RULES` rule gives way to this
