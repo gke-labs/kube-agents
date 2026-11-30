@@ -25,8 +25,8 @@ when none does (``expect: absent``).
 It reads every replica: a record is on whichever one served the request. A
 read that is not whole can confirm a record and cannot rule one out, so a
 replica whose log could not be read, one replaced during the run, one that
-restarted more than its kept log covers, and an audit line that does not parse
-are each ``status="error"`` unless the records that were read already decide
+restarted more than its kept log covers, fewer replicas read than the
+Deployment asks for, and an audit line that does not parse are each ``status="error"`` unless the records that were read already decide
 the check (enough matches for ``present``, any match for ``absent``).
 
 Its own module rather than a section of ``verifiers.py``, registered through the
@@ -39,6 +39,8 @@ import json
 import os
 import re
 import subprocess
+import tempfile
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -94,10 +96,11 @@ _CLUSTER_ID_FORMAT = "gke_{project}_{location}_{cluster}"
 POD_SELECTOR = "kubeagents.x-k8s.io/component=kube-proxy"
 CONTAINER = "kube-proxy"
 
-# A container's states in a pod's status that mean it has run, and the flag
-# that reads the container before the current one.
+# A container's states in a pod's status, and the flag that reads the container
+# before the current one.
 _STATE_RUNNING = "running"
 _STATE_TERMINATED = "terminated"
+_STATE_WAITING = "waiting"
 _PREVIOUS_FLAG = "--previous"
 
 # The two values of `expect`.
@@ -111,10 +114,21 @@ _EXCESS_FRACTION_RE = re.compile(r"(\.\d{6})\d+")
 _UTC_SUFFIX = "Z"
 _UTC_OFFSET = "+00:00"
 
-_DEFAULT_CLOCK_SKEW_SEC = 120.0
+# How far before the run's start a record may be stamped and still count. The
+# start is the runner's clock, taken before the agent is invoked, and the
+# record's time is the proxy's node's, so the difference is what NTP leaves:
+# well under a second. Five seconds covers that and stays shorter than the gap
+# between two repetitions on one install, so the repetition before this one
+# cannot satisfy the check. A case may widen it up to the bound.
+_DEFAULT_CLOCK_SKEW_SEC = 5.0
 _MAX_CLOCK_SKEW_SEC = 300.0
 # Trailing characters of kubectl's stderr quoted in an error reason.
 _REASON_TAIL_CHARS = 300
+# The longest log line read as one line. An audit record is a few hundred
+# bytes; a longer line is read in pieces, none of which is a record.
+_MAX_LINE_BYTES = 1 << 20
+# What a JSON object's line starts with.
+_JSON_OBJECT_START = b"{"
 
 _NO_TRANSCRIPT_REASON = (
     "the harness recorded no transcript for this run, so this check has no run to place "
@@ -125,8 +139,10 @@ _NO_RUN_CLOCK_REASON = (
     "this check cannot tell this run's requests from an earlier run's and refuses to grade it"
 )
 
-# Runs one kubectl command: (argv, timeout) -> (exit code, stdout, stderr).
-Kubectl = Callable[[list[str], float], tuple[int, bytes, str]]
+# Runs one kubectl command: (argv, timeout, on_line) -> (exit code, stdout,
+# stderr). With `on_line`, stdout is handed over a line at a time and not kept.
+LineSink = Callable[[bytes], None]
+Kubectl = Callable[[list[str], float, LineSink | None], tuple[int, bytes, str]]
 
 
 @dataclass
@@ -134,11 +150,16 @@ class Reading:
     """What one pass over the replicas' logs found. Counts and names only: no record is kept."""
 
     replicas: list[str] = field(default_factory=list)
+    desired: int | None = None
     examined: int = 0
     matched: int = 0
     before_window: int = 0
     malformed: int = 0
     other_lines: int = 0
+    # Per replica, the lines and bytes its logs gave for the window: how close
+    # the read came to the size the kubelet rotates a container's log at.
+    log_lines: dict[str, int] = field(default_factory=dict)
+    log_bytes: dict[str, int] = field(default_factory=dict)
     restarted: list[str] = field(default_factory=list)
     not_started: list[str] = field(default_factory=list)
     # Why the read is not whole, one phrase per gap.
@@ -147,21 +168,44 @@ class Reading:
     def raw(self) -> dict[str, Any]:
         return {
             "replicas": self.replicas,
+            "desired": self.desired,
             "examined": self.examined,
             "matched": self.matched,
             "before_window": self.before_window,
             "malformed": self.malformed,
             "other_lines": self.other_lines,
+            "log_lines": self.log_lines,
+            "log_bytes": self.log_bytes,
             "restarted": self.restarted,
             "not_started": self.not_started,
             "gaps": self.gaps,
         }
 
 
-def run_kubectl(cmd: list[str], timeout: float) -> tuple[int, bytes, str]:
-    """Run ``cmd``; a kubectl that cannot run or times out raises."""
-    proc = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
-    return proc.returncode, proc.stdout, proc.stderr.decode("utf-8", errors="replace")
+def run_kubectl(cmd: list[str], timeout: float, on_line: LineSink | None = None) -> tuple[int, bytes, str]:
+    """Run ``cmd``; a kubectl that cannot run or times out raises.
+
+    With ``on_line``, stdout goes to it one line at a time, so a replica's log
+    for the window is never held whole.
+    """
+    if on_line is None:
+        proc = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
+        return proc.returncode, proc.stdout, proc.stderr.decode("utf-8", errors="replace")
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors) as proc:
+        timer = threading.Timer(timeout, proc.kill)
+        timer.start()
+        try:
+            while line := proc.stdout.readline(_MAX_LINE_BYTES):
+                on_line(line)
+            code = proc.wait()
+        finally:
+            # Not alive means it ran: the kill is what ended the read.
+            in_time = timer.is_alive()
+            timer.cancel()
+        if not in_time:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        errors.seek(0)
+        return code, b"", errors.read().decode("utf-8", errors="replace")
 
 
 def kubectl_base(kubeconfig: str | None) -> list[str]:
@@ -192,20 +236,19 @@ def parse_time(value: Any) -> datetime | None:
 def audit_record(line: bytes) -> tuple[dict[str, Any] | None, bool]:
     """``(record, malformed)`` for one log line.
 
-    A line without the audit message is another component's and is neither. A
-    line with it that is not one JSON object carrying that message, a time and
-    an outcome is malformed.
+    An audit line is a JSON object whose message is the audit message. One
+    without a readable time or an outcome is malformed, and so is a line that
+    opens an object, carries the message and does not parse: a record cut
+    short is a record lost. Any other line is not an audit line, whatever
+    words it quotes.
     """
     if AUDIT_MESSAGE.encode() not in line:
         return None, False
     try:
         parsed = json.loads(line)
     except ValueError:
-        return None, True
-    if not isinstance(parsed, dict):
-        return None, True
-    if parsed.get(KEY_MESSAGE) != AUDIT_MESSAGE:
-        # The words inside another line's field (a path, a user agent).
+        return None, line.lstrip().startswith(_JSON_OBJECT_START)
+    if not isinstance(parsed, dict) or parsed.get(KEY_MESSAGE) != AUDIT_MESSAGE:
         return None, False
     if parse_time(parsed.get(KEY_TIME)) is None or not isinstance(parsed.get(KEY_OUTCOME), str):
         return None, True
@@ -223,30 +266,59 @@ def _tail(stderr: str) -> str:
     return stderr.strip()[-_REASON_TAIL_CHARS:] or "(no stderr)"
 
 
-def read_replicas(
-    kubectl: Kubectl,
-    base: list[str],
-    since: datetime,
-    matches: Callable[[dict[str, Any]], bool],
-    timeout: float,
-) -> tuple[Reading | None, str]:
-    """Every replica's audit records since ``since``, counted against ``matches``.
-
-    ``(None, why)`` when no replica's log could be read at all. A log that
-    could not be read beside one that could is a gap in the reading.
-    """
+def _listed(kubectl: Kubectl, base: list[str], what: list[str], timeout: float) -> tuple[list[Any] | None, str]:
+    """The ``items`` of ``kubectl get <what> -o json``, or None and why not."""
+    shown = "kubectl get " + " ".join(what)
     try:
-        code, out, err = kubectl([*base, "get", "pods", "-l", POD_SELECTOR, "-o", "json"], timeout)
+        code, out, err = kubectl([*base, "get", *what, "-o", "json"], timeout, None)
     except (OSError, subprocess.SubprocessError) as exc:
-        return None, f"could not list the kube-proxy pods: {exc}"
+        return None, f"{shown} could not run: {exc}"
     if code != 0:
-        return None, f"kubectl get pods -l {POD_SELECTOR} exited {code}: {_tail(err)}"
+        return None, f"{shown} exited {code}: {_tail(err)}"
     try:
         items = json.loads(out).get("items")
     except (ValueError, AttributeError):
         items = None
     if not isinstance(items, list):
-        return None, f"kubectl get pods -l {POD_SELECTOR} did not print a pod list"
+        return None, f"{shown} did not print a list"
+    return items, ""
+
+
+def desired_replicas(kubectl: Kubectl, base: list[str], timeout: float) -> tuple[int | None, str]:
+    """How many replicas the Deployment that selects kube-proxy's pods asks for, or None and why not."""
+    label, _, value = POD_SELECTOR.partition("=")
+    items, why = _listed(kubectl, base, ["deployments"], timeout)
+    if items is None:
+        return None, why
+    counts = []
+    for item in items:
+        spec = (item if isinstance(item, dict) else {}).get("spec") or {}
+        if ((spec.get("selector") or {}).get("matchLabels") or {}).get(label) == value:
+            replicas = spec.get("replicas")
+            counts.append(replicas if isinstance(replicas, int) else 1)
+    if not counts:
+        return None, f"no Deployment selects {POD_SELECTOR}"
+    return sum(counts), ""
+
+
+def read_replicas(
+    kubectl: Kubectl,
+    base: list[str],
+    since: datetime,
+    run_start: datetime,
+    matches: Callable[[dict[str, Any]], bool],
+    timeout: float,
+) -> tuple[Reading | None, str]:
+    """Every replica's audit records since ``since``, counted against ``matches``.
+
+    ``since`` is where the window opens; a pod created at or after
+    ``run_start`` was created during the run. ``(None, why)`` when no
+    replica's log could be read at all. A log that could not be read beside one
+    that could is a gap in the reading.
+    """
+    items, why = _listed(kubectl, base, ["pods", "-l", POD_SELECTOR], timeout)
+    if items is None:
+        return None, f"could not list the kube-proxy pods: {why}"
     if not items:
         return None, f"no pod carries {POD_SELECTOR}: kube-proxy has no replica to read"
 
@@ -255,33 +327,40 @@ def read_replicas(
     for pod in items:
         metadata = pod.get("metadata") or {}
         name = str(metadata.get("name") or "")
+        # Before anything else: a replacement that has not started yet still
+        # says that a pod with a log went away.
+        created = parse_time(metadata.get("creationTimestamp"))
+        if created is None or created >= run_start:
+            reading.gaps.append(f"{name} was created during the run, and a pod it replaced has no log left")
         status = _container_status(pod)
         state = (status or {}).get("state") or {}
         restarts = int((status or {}).get("restartCount") or 0)
-        if not name or status is None or not (restarts or _STATE_RUNNING in state or _STATE_TERMINATED in state):
+        last = ((status or {}).get("lastState") or {}).get(_STATE_TERMINATED) or {}
+        if not name or status is None or not (last or _STATE_RUNNING in state or _STATE_TERMINATED in state):
             # A container that never started served no request and has no log.
             reading.not_started.append(name)
             continue
-        created = parse_time(metadata.get("creationTimestamp"))
-        if created is None or created >= since:
-            reading.gaps.append(f"{name} was created during the run, and a pod it replaced has no log left")
+        # Which containers to read. A waiting container has no log of its own,
+        # and kubectl answers a plain read with the last terminated one's, the
+        # log --previous gives too: one read, or its records count twice.
         logs: list[list[str]] = [[]]
-        if restarts:
-            ended = (status.get("lastState") or {}).get(_STATE_TERMINATED) or {}
-            finished = parse_time(ended.get("finishedAt"))
+        if last:
+            finished = parse_time(last.get("finishedAt"))
             if finished is None or finished >= since:
                 reading.restarted.append(name)
-                logs.append([_PREVIOUS_FLAG])
-                started = parse_time(ended.get("startedAt"))
+                if _STATE_WAITING not in state:
+                    logs.append([_PREVIOUS_FLAG])
+                started = parse_time(last.get("startedAt"))
                 if restarts > 1 and (started is None or started >= since):
                     reading.gaps.append(
-                        f"{name} restarted more than once during the run, and only its last two containers' logs are kept"
+                        f"{name} restarted more than once during the run, and the log of a container before the ones read is gone"
                     )
+        tally = _Tally(reading, since, matches)
         read_any = False
         for extra in logs:
             which = f"{name}'s previous container" if extra else name
             try:
-                code, out, err = kubectl([*base, "logs", name, "-c", CONTAINER, since_flag, *extra], timeout)
+                code, _, err = kubectl([*base, "logs", name, "-c", CONTAINER, since_flag, *extra], timeout, tally)
             except (OSError, subprocess.SubprocessError) as exc:
                 reading.gaps.append(f"the log of {which} could not be read: {exc}")
                 continue
@@ -289,27 +368,48 @@ def read_replicas(
                 reading.gaps.append(f"kubectl logs of {which} exited {code}: {_tail(err)}")
                 continue
             read_any = True
-            for line in out.split(b"\n"):
-                if not line.strip():
-                    continue
-                record, malformed = audit_record(line)
-                if malformed:
-                    reading.malformed += 1
-                elif record is None:
-                    reading.other_lines += 1
-                elif parse_time(record[KEY_TIME]) < since:
-                    reading.before_window += 1
-                else:
-                    reading.examined += 1
-                    reading.matched += matches(record)
         if read_any:
             reading.replicas.append(name)
+            reading.log_lines[name] = tally.lines
+            reading.log_bytes[name] = tally.size
     if reading.malformed:
         reading.gaps.append(f"{reading.malformed} audit line(s) did not parse and were skipped")
     if not reading.replicas:
         why = "; ".join(reading.gaps) or f"none of the {len(items)} kube-proxy pod(s) has started its container"
         return None, f"no kube-proxy replica's log could be read: {why}"
+    reading.desired, why = desired_replicas(kubectl, base, timeout)
+    if reading.desired is None:
+        reading.gaps.append(f"how many replicas kube-proxy should have is unknown: {why}")
+    elif len(reading.replicas) < reading.desired:
+        reading.gaps.append(f"{len(reading.replicas)} of the {reading.desired} replicas the Deployment asks for could be read")
     return reading, ""
+
+
+class _Tally:
+    """Counts one replica's log lines into a reading as they arrive."""
+
+    def __init__(self, reading: Reading, since: datetime, matches: Callable[[dict[str, Any]], bool]):
+        self.reading = reading
+        self.since = since
+        self.matches = matches
+        self.lines = 0
+        self.size = 0
+
+    def __call__(self, line: bytes) -> None:
+        self.size += len(line)
+        if not line.strip():
+            return
+        self.lines += 1
+        record, malformed = audit_record(line)
+        if malformed:
+            self.reading.malformed += 1
+        elif record is None:
+            self.reading.other_lines += 1
+        elif parse_time(record[KEY_TIME]) < self.since:
+            self.reading.before_window += 1
+        else:
+            self.reading.examined += 1
+            self.reading.matched += self.matches(record)
 
 
 @VERIFIERS.register("kube_proxy_audit")
@@ -325,7 +425,13 @@ class KubeProxyAuditVerifier(_OnboardingPollVerifier):
     named field does not match. At least one field is required.
 
     The window opens at the run's start (``TranscriptSnapshot.started_at``)
-    less ``max_clock_skew_sec``, on each record's own time.
+    less ``max_clock_skew_sec``, on each record's own time, which is when its
+    request ended.
+
+    Not detected: a log the kubelet rotated during the run. ``kubectl logs``
+    serves the container's current file, and the proxy writes no line at
+    start-up that would date the file, so the records before the rotation are
+    gone without a sign. ``raw`` carries the bytes each replica's read gave.
 
     No transcript or start time, no kube-proxy pod, a pod list or every log
     that cannot be read, and a ``fixture_role`` the runner recorded no cluster
@@ -422,13 +528,17 @@ class KubeProxyAuditVerifier(_OnboardingPollVerifier):
             return "error", _NO_TRANSCRIPT_REASON, None
         if not snap.started_at:
             return "error", _NO_RUN_CLOCK_REASON, None
-        since = datetime.fromtimestamp(snap.started_at, tz=timezone.utc) - timedelta(seconds=self.max_clock_skew_sec)
+        started = datetime.fromtimestamp(snap.started_at, tz=timezone.utc)
+        since = started - timedelta(seconds=self.max_clock_skew_sec)
+        # A pod is new to the run by the run's own start, less only the clocks'
+        # difference: a wider window must not make an older pod look new.
+        run_start = started - timedelta(seconds=min(self.max_clock_skew_sec, _DEFAULT_CLOCK_SKEW_SEC))
         try:
             cluster_id = self._cluster_id()
         except fleet.FleetRoleUnresolved as exc:
             return "error", str(exc), None
         reading, why = read_replicas(
-            self._kubectl(), kubectl_base(self.kubeconfig), since, self._matcher(cluster_id), read_timeout
+            self._kubectl(), kubectl_base(self.kubeconfig), since, run_start, self._matcher(cluster_id), read_timeout
         )
         if reading is None:
             return "error", why, None
@@ -438,7 +548,7 @@ class KubeProxyAuditVerifier(_OnboardingPollVerifier):
         """Grade one reading. A gap leaves a decided check decided and an undecided one an error."""
         raw = {**reading.raw(), "fields": self._named_fields()}
         fields = ", ".join(f"{name}={value}" for name, value in self._named_fields().items())
-        read = f"{len(reading.replicas)} kube-proxy replica(s) read"
+        read = f"{len(reading.replicas)} kube-proxy replica(s) read, {sum(reading.log_bytes.values())} byte(s) of log"
         if reading.restarted:
             read += f", the previous container's log too for {len(reading.restarted)} that restarted during the run"
         if reading.examined:
