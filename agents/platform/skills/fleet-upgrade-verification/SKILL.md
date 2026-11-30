@@ -100,8 +100,8 @@ The script runs `gcloud container clusters list`, `gcloud container get-server-c
 project whose `clusters list` was refused as API-disabled or whose configured identifier is a
 project number), each with a 60-second timeout, and
 with `--readiness` three `gcloud` list reads per project (`compute backend-services list`,
-`compute instances list`, `container operations list`, each projected to the fields the per-entry
-rules read), one `gcloud container clusters get-credentials` and the `kubectl get`s per
+`compute instances list`, `container operations list`, projected to the fields the rules read),
+one `compute regions describe` per region for surge quota headroom, one `gcloud container clusters get-credentials` and the `kubectl get`s per
 member that "Check upgrade readiness" lists (the PDB rule's, the webhook rule's, then one paged
 read per kind the per-entry rules read), plus whatever a registered rule reads through the
 script's own runner under the same cap (the audit-log rule's paged `gcloud logging read`s).

@@ -191,6 +191,7 @@ AUDITS: dict[str, AuditSpec] = {
             "serviceentry-host-collision",
             "webhook-ca-bundle-expired",
             "wi-gsa-iam-binding-unverifiable",
+            "kcc-kubelet-cfs-quota-drift",
         ),
         # The three compliance checks that judge a posture an owner may choose:
         # a namespace that talks to nothing and so carries no NetworkPolicy
@@ -218,16 +219,18 @@ AUDITS: dict[str, AuditSpec] = {
             "stale-image-type",
             "no-notifications",
             "upgrade-blocked",
+            "upgrade-surge-quota-insufficient",
         ),
         # §4a of the SOP: the six checks that read a knob the owner sets —
         # channel enrolment, a pool's auto-upgrade and auto-repair, the
         # maintenance window, an exclusion, upgrade notifications — and so
         # the only six a repository declaration may keep off the ledger. The
-        # other five report where the fleet ended up, not what anyone chose:
+        # other six report where the fleet ended up, not what anyone chose:
         # a master behind its channel is the effect of an exclusion or a
         # rollout, a skewed pool and a withdrawn image can take no patches,
-        # the spread is a fleet-wide signal no one object owns, and a blocked
-        # upgrade is a drain held to a forced eviction or a move GKE refuses.
+        # the spread is a fleet-wide signal no one object owns, a blocked
+        # upgrade is a drain held to a forced eviction or a move GKE refuses,
+        # and a regional quota shortfall stalls the next node-pool upgrade.
         declarable=(
             "no-channel",
             "no-autoupgrade",
@@ -386,6 +389,9 @@ AUDITS: dict[str, AuditSpec] = {
             "boot-disk",
             # §4.16, the second facet voted by node pool.
             "kubelet-config",
+            # §4.17, cohort-independent check for Standard pools with
+            # cpuCfsQuota=false hosting pods that declare CPU limits.
+            "kubelet-cpu-cfs-quota",
         ),
         # §3 step 6's split-cluster guard: a cluster that is an outlier on six
         # or more facets is a different kind of cluster, not a drifting one, so
@@ -517,11 +523,13 @@ AUDITS: dict[str, AuditSpec] = {
             "mig-convergence-stalled",
             "sole-tenant-headroom",
             "orphaned-snapshots",
+            "node-conntrack-saturation",
         ),
-        # Every check reads Compute Engine objects that belong to a project, so
+        # Every check reads objects that belong to a project (Compute Engine
+        # objects, and for the last one the project's serial console log), so
         # the collector names one `project/<id>` entry per project and nothing
         # else. Declaring the partition is what makes a run that enumerated
-        # some other kind of target -- and so ran none of these four anywhere --
+        # some other kind of target -- and so ran none of these five anywhere --
         # report a gap instead of passing silently.
         scopes=(
             (
@@ -531,6 +539,7 @@ AUDITS: dict[str, AuditSpec] = {
                     "mig-convergence-stalled",
                     "sole-tenant-headroom",
                     "orphaned-snapshots",
+                    "node-conntrack-saturation",
                 ),
             ),
         ),
@@ -540,9 +549,10 @@ AUDITS: dict[str, AuditSpec] = {
         # repository declaration may keep off the ledger; the waste audit
         # already lets an owner declare the same shape for a kept disk. One
         # arm, one object kind (`Snapshot/<name>`), so no arm rule. The other
-        # three are live faults no declaration excuses: a startup script that
+        # four are live faults no declaration excuses: a startup script that
         # failed on the last boot, a group creating and deleting at once, a
-        # reservation with less than one host free.
+        # reservation with less than one host free, a node whose kernel dropped
+        # connections on a full connection tracking table.
         declarable=("orphaned-snapshots",),
     ),
     "upgrade-retrospective": AuditSpec(
@@ -1285,6 +1295,7 @@ CHECK_PHRASES = {
     "serviceentry-host-collision": "{object} is routed by Istio's pick in namespaces that declare none of its entries",
     "webhook-ca-bundle-expired": "{object} has an expired or expiring webhook CA bundle",
     "wi-gsa-iam-binding-unverifiable": "{object} names a Google service account this install cannot vouch for",
+    "kcc-kubelet-cfs-quota-drift": "{object} disagrees with GKE's disabled CPU quota enforcement",
     # Upgrade & Patch Readiness Audit
     "master-behind": "control plane is behind its release channel",
     "pool-skew": "{object} node pool lags the control plane",
@@ -1297,6 +1308,7 @@ CHECK_PHRASES = {
     "stale-image-type": "{object} node pool uses a retired node image",
     "no-notifications": "upgrade notifications are off",
     "upgrade-blocked": "an upgrade is blocked",
+    "upgrade-surge-quota-insufficient": "{object} node pool lacks regional GCE quota for surge or blue-green upgrades",
     # Workload Reliability Audit
     "no-requests": "{object} sets no resource requests",
     "no-memory-limit": "{object} has no memory limit",
@@ -1364,6 +1376,7 @@ CHECK_PHRASES = {
     "database-encryption": "secrets encryption differs from its peers",
     "boot-disk": "{object} node pool has a different boot disk from its peers",
     "kubelet-config": "{object} node pool has a different kubelet configuration from its peers",
+    "kubelet-cpu-cfs-quota": "{object} node pool disables CPU quota enforcement while pods set CPU limits",
     "no-environment-label": "has no environment label",
     "uncohorted": "differs from its peers on too many settings to compare",
     # AI Workload Security Audit
@@ -1403,6 +1416,7 @@ CHECK_PHRASES = {
     "mig-convergence-stalled": "{object} instance group isn't converging",
     "sole-tenant-headroom": "sole-tenant nodes are nearly full",
     "orphaned-snapshots": "{object} is a snapshot of a deleted disk",
+    "node-conntrack-saturation": "{object} dropped connections on a full connection tracking table",
     # Upgrade Retrospective
     "upgrade-operation-failed": "an upgrade operation failed",
     "upgrade-broke-workload": "{object} broke after the upgrade",
@@ -1868,8 +1882,8 @@ MAX_TEXT_CHARS = 1500
 MAX_NOTE_CHARS = 2000
 # A target's `notes`: what the collector read but could not show, written for
 # the reader and never counted as a coverage gap (`scope_notes`). The GCE
-# collector's rotated serial consoles are the one producer
-# (docs/designs/fleet-audit-collector-manifest.md).
+# collector is the one producer: rotated serial consoles, and what its
+# conntrack check could not see (docs/designs/fleet-audit-collector-manifest.md).
 SCOPE_NOTES_KEY = "notes"
 # The key on `finish`'s JSON line that holds the targets' notes as
 # `{target, note}` objects (`notes_payload`). It is on the line only when a
@@ -1923,10 +1937,10 @@ NOTES_LEAD = "Read but not visible, which is not a coverage gap"
 NOTES_SECTION_CAP = 6_000
 # The row that says what the cap left out, wherever the cap applied.
 MORE_NOTES_ROW = "…and {more} more; the stored report carries every full note"
-# A collected target's manifest entry may list the objects its `notes` names
+# A collected target's manifest entry may list objects that a check did not see
 # as `{check, object}` (and `namespace` where the check has one, and an
-# optional `command`, the object's own read): each one an object a check read
-# but could not see. `finish` refuses a `resolved_because`
+# optional `command`, the read that says so): each one an object whose result
+# a check could not see. `finish` refuses a `resolved_because`
 # entry for one of them (`refuse_resolved_over_notes`), because the run did
 # not see the finding go away.
 NOTED_OBJECTS_KEY = "noted_objects"
@@ -2630,6 +2644,8 @@ KCC_NAMESPACE_KIND = "Namespace"
 # cluster or a node pool as their own. A Kubernetes `Service/billing` is not
 # the Config Connector `Service` (serviceusage) of the same name.
 KCC_OBJECT_CHECK = "kcc-object-wedged"
+KCC_KUBELET_CFS_QUOTA_DRIFT_CHECK = "kcc-kubelet-cfs-quota-drift"
+KCC_OBJECT_CHECKS = frozenset({KCC_OBJECT_CHECK, KCC_KUBELET_CFS_QUOTA_DRIFT_CHECK})
 # How many segments a `project/location/name` cluster target has.
 CLUSTER_TARGET_SEGMENTS = 3
 # What an entry of a collector that reads Config Connector needs to be a
@@ -22433,9 +22449,9 @@ def _fix_declarations(finding: dict, index: dict[KccKey, KccDeclaration]) -> dic
             if key[0] in kinds and key[1] == name and (key[0] not in pool_kinds or key[2] == cluster)
         }
     # Only a finding about a Config Connector object has one of another kind
-    # (`KCC_OBJECT_CHECK`): a kind name alone can be a core Kubernetes kind
+    # (`KCC_OBJECT_CHECKS`): a kind name alone can be a core Kubernetes kind
     # that a Config Connector kind shares (`Service`).
-    if str(finding.get("check") or "") != KCC_OBJECT_CHECK:
+    if str(finding.get("check") or "") not in KCC_OBJECT_CHECKS:
         return {}
     return {key: declaration for key, declaration in index.items() if key[0] == prefix and declaration.name == name}
 
@@ -22502,9 +22518,10 @@ def _remediation_file_stalls(
     # nothing about the project or the location its object manages: only the
     # declaration can give those.
     about_managed_cluster = str(finding.get("object") or "").partition("/")[0] in _KCC_OBJECT_KINDS
-    # A `kcc-object-wedged` finding is raised on the cluster that holds the
+    # A Config Connector object finding (`kcc-object-wedged` or
+    # `kcc-kubelet-cfs-quota-drift`) is raised on the cluster that holds the
     # object, so only a stall read there is its object (`_on_finding_cluster`).
-    on_host = str(finding.get("cluster") or "") if str(finding.get("check") or "") == KCC_OBJECT_CHECK else None
+    on_host = str(finding.get("cluster") or "") if str(finding.get("check") or "") in KCC_OBJECT_CHECKS else None
     for (kind, _, cluster_ref, file_location, _, _), declaration in index.items():
         # The index keys a node pool on its `clusterRef`, every other kind on
         # its own name.
@@ -22595,7 +22612,7 @@ def _generic_object_stalls(
 ) -> list[KccStall]:
     """The unready objects that are the own object of a `<Kind>/<n>` finding.
 
-    Only a finding about a Config Connector object (`KCC_OBJECT_CHECK`) has
+    Only a finding about a Config Connector object (`KCC_OBJECT_CHECKS`) has
     one, and it is raised on the cluster that holds the object, so the stall
     must be on that host: a kind name alone can be a core Kubernetes kind
     (`Service`) that a Config Connector kind shares. The finding gives no
@@ -22606,7 +22623,7 @@ def _generic_object_stalls(
     matches only that namespace. Because the stall is on the finding's
     cluster, the number of hosts does not matter.
     """
-    if str(finding.get("check") or "") != KCC_OBJECT_CHECK:
+    if str(finding.get("check") or "") not in KCC_OBJECT_CHECKS:
         return []
     cluster = str(finding.get("cluster") or "")
     namespace = str(finding.get("namespace") or "")
@@ -22651,8 +22668,8 @@ def kcc_index_needed(findings: list[dict], manifest: dict | None) -> bool:
     """Whether a finding's own object can be one that the manifest records as
     not ready, so the Config Connector paragraph can need the declaration
     index: a `Cluster/` or `NodePool/` finding whose object matches a stall
-    (`_object_stalls`), or a `kcc-object-wedged` finding with a stall of its
-    kind and name on its cluster. A superset of the findings that get the
+    (`_object_stalls`), or a `kcc-object-wedged` / `kcc-kubelet-cfs-quota-drift`
+    finding with a stall of its kind and name on its cluster. A superset of the findings that get the
     paragraph, decided before the index exists, so a run with no such
     finding builds no index and makes no broker search for it."""
     health = kcc_health(manifest)
@@ -22665,7 +22682,7 @@ def kcc_index_needed(findings: list[dict], manifest: dict | None) -> bool:
         if prefix in _KCC_OBJECT_KINDS:
             if _object_stalls(finding, health.stalled, health.hosts, health.targets):
                 return True
-        elif str(finding.get("check") or "") == KCC_OBJECT_CHECK:
+        elif str(finding.get("check") or "") in KCC_OBJECT_CHECKS:
             cluster = str(finding.get("cluster") or "")
             if any(
                 _on_finding_cluster(stall, cluster) and stall.kind == prefix and stall.name == name
