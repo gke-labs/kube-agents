@@ -5,7 +5,7 @@ Readiness Audit (`security-patch-orchestrator`).
 See docs/designs/fleet-audit-collector-manifest.md for the manifest this
 emits and governance/security_patch_orchestrator_sop.md for the checks.
 
-This stream's own collector, like `fleet_drift.py`. Ten of its eleven checks
+This stream's own collector, like `fleet_drift.py`. Ten of its twelve checks
 read only GKE control-plane and node-pool *metadata* through `gcloud
 container`, with no kubeconfig at all, and that collection is flatter than
 any `kubectl`-based stream's: one `clusters list` call per project already
@@ -19,6 +19,13 @@ cached per distinct `(project, location)` pair, not re-issued per cluster --
 the SOP's own §2 instruction. The eleventh, `upgrade-blocked`, is the
 exception described below: it reads PodDisruptionBudgets through the
 fleet-upgrade-verification reporter, which fetches a kubeconfig per member.
+The twelfth, `upgrade-surge-quota-insufficient`, shares the regional GCE
+quota helper (`collector_run.fetch_region_quotas`, one `gcloud compute
+regions describe --format=json(quotas)` call per distinct `(project, region)`
+holding a Standard cluster, plus a best-effort `compute instance-groups
+managed list` for live per-zone MIG sizes) to verify surge and blue-green
+quota headroom before an upgrade runs; Autopilot clusters declare it in
+`checks_not_applicable`, and failed quota reads land in `checks_unevaluated`.
 After the sweep, with `--config-connector`, `main` also fetches credentials for each collected cluster
 and makes one Config Connector read there (`kcc_health.py`), inside the
 collector's time budget, as `kcc_unready` or `kcc_unread` on its entry.
@@ -436,6 +443,30 @@ _UNAUDITABLE_STATUSES = {
     "ERROR": "cluster status is ERROR; the object is broken and its reported version is not trustworthy",
 }
 
+# 3.12 `upgrade-surge-quota-insufficient`: cross-check each Standard node pool's
+# live surge or blue-green quota delta against regional GCE quota headroom using
+# the shared `collector_run` regional quota helper.
+SURGE_QUOTA_CHECK = "upgrade-surge-quota-insufficient"
+SURGE_CAPACITY_RULE_ID = "surge-capacity"
+SURGE_QUOTA_FINDING_KEY = "finding"
+SURGE_QUOTA_FINDING_KIND = "quota"
+IN_FLIGHT_POOL_STATUSES = (STATUS_RECONCILING, STATUS_PROVISIONING)
+AUTOPILOT_SURGE_QUOTA_NA_REASON = (
+    "Autopilot cluster: Google manages node pools and surge quota capacity, so user node-pool surge quota headroom does not apply."
+)
+UNEVALUATED_SURGE_QUOTA_NO_REGION = "cluster location is empty, so no regional GCE quota could be read"
+UNEVALUATED_SURGE_QUOTA_FAILED_FORMAT = "regional GCE quota read failed for {region} (rc={rc}: {detail})"
+SURGE_QUOTA_IMPACT_FORMAT = (
+    "Node pool {pool} needs more regional Compute Engine quota than remains ({summary}); "
+    "the next {strategy} node-pool upgrade would stall in GCE_QUOTA_EXCEEDED until regional quota "
+    "headroom is increased, the pool moves to a family with headroom, or the pool switches to an "
+    "in-place upgrade strategy."
+)
+SURGE_QUOTA_DEFAULT_IMPACT = (
+    "Regional Compute Engine quota headroom is smaller than this node pool's surge or blue-green "
+    "upgrade requirement; the next node-pool upgrade would stall in GCE_QUOTA_EXCEEDED."
+)
+
 # Default severity per check, mode-independent. A hit's own "severity" key
 # overrides this for the checks whose rule forks on which condition fired
 # (master-behind, pool-skew, blocking-exclusion) -- everything else here is
@@ -452,6 +483,7 @@ SEVERITY = {
     "stale-image-type": MAJOR,
     "no-notifications": MINOR,
     UPGRADE_BLOCKED_CHECK: CRITICAL,
+    SURGE_QUOTA_CHECK: MAJOR,
 }
 
 # `master-behind`'s only severity whose impact is a different claim rather than a
@@ -477,6 +509,7 @@ IMPACT = {
     "stale-image-type": "This node pool's image type is no longer offered at this location and cannot take node-image patches.",
     "no-notifications": "This cluster publishes no GKE upgrade notifications; upgrade-available signals reach no one between audits.",
     UPGRADE_BLOCKED_CHECK: "This cluster is behind, and the upgrade it needs would not go through cleanly: a drain-blocking budget holds each node's drain for up to an hour before GKE evicts the workload anyway, a version-skew ceiling has GKE refuse the control-plane move, or a readiness rule blocks it (a load balancer draining longer than GKE waits per node, a Node whose instance is gone, a cluster held by an operation, a withdrawn target patch).",
+    SURGE_QUOTA_CHECK: SURGE_QUOTA_DEFAULT_IMPACT,
 }
 
 
@@ -488,6 +521,17 @@ Run = collector_run.Run
 TIMEOUT_RC = collector_run.TIMEOUT_RC
 Discovery = collector_run.Discovery
 run_and_gate = collector_run.run_and_gate
+region_of = collector_run.region_of
+region_quotas_argv = collector_run.region_quotas_argv
+fetch_region_quotas = collector_run.fetch_region_quotas
+index_region_quotas = collector_run.index_region_quotas
+parse_mig_sizes = collector_run.parse_mig_sizes
+evaluate_pool_surge_quota = collector_run.evaluate_pool_surge_quota
+format_surge_quota_shortfall = collector_run.format_surge_quota_shortfall
+MIG_LIST_ARGV = collector_run.MIG_LIST_ARGV
+MIG_LIST_FORMAT = collector_run.MIG_LIST_FORMAT
+PROJECT_FLAG = collector_run.PROJECT_FLAG
+FORMAT_FLAG = collector_run.FORMAT_FLAG
 default_run = functools.partial(collector_run.default_run, timeout=DEFAULT_TIMEOUT_S)
 
 
@@ -1060,6 +1104,57 @@ def check_no_notifications(cluster: dict) -> dict | None:
     return None
 
 
+def check_surge_quota(
+    cluster: dict,
+    quotas: list[dict] | dict[str, tuple[float, float]] | None,
+    *,
+    region: str = "",
+    mig_sizes: dict[tuple[str, str], int] | None = None,
+) -> list[dict]:
+    """§3.12: cross-check each Standard node pool's surge or blue-green quota
+    requirement against regional GCE quota headroom.
+
+    Autopilot clusters return nothing (declared inapplicable at the project
+    driver). Pools currently `RECONCILING` or `PROVISIONING` are skipped
+    because their surge node is already allocated and counted in quota usage.
+    """
+    if (cluster.get("autopilot") or {}).get("enabled"):
+        return []
+    quota_map = quotas if isinstance(quotas, dict) else index_region_quotas(quotas)
+    if not quota_map:
+        return []
+    resolved_region = region or region_of(cluster.get("location") or cluster.get("zone") or "")
+    hits = []
+    for pool in cluster.get("nodePools") or []:
+        if not isinstance(pool, dict):
+            continue
+        if (pool.get("status") or "") in IN_FLIGHT_POOL_STATUSES:
+            continue
+        shortfall = evaluate_pool_surge_quota(
+            pool,
+            cluster,
+            quota_map,
+            region=resolved_region,
+            mig_sizes=mig_sizes,
+        )
+        if shortfall is None:
+            continue
+        summary = format_surge_quota_shortfall(shortfall)
+        hits.append(
+            {
+                "object": f"NodePool/{shortfall['pool']}",
+                "excerpt": summary,
+                "severity": MAJOR,
+                "impact": SURGE_QUOTA_IMPACT_FORMAT.format(
+                    pool=shortfall["pool"],
+                    summary=summary,
+                    strategy=shortfall["strategy"],
+                ),
+            }
+        )
+    return hits
+
+
 def _emit(slug: str, hit: dict) -> dict:
     return {
         "check": slug,
@@ -1111,9 +1206,10 @@ def collect_one_cluster(cluster: dict, baseline: dict | None, *, now: datetime) 
     the SOP tells the agent to name in `limitations`, not a gate failure. No cluster shape
     rules any of these ten out -- the comment above explains why Autopilot does
     not -- so none of them is ever written to `checks_not_applicable`; only
-    3.11 is (`collect_upgrade_blocked`), in the two cases the SOP's 3.11 lists
-    (a cluster the version checks judged current; a behind cluster on no
-    release channel), and it is the one check written to `checks_unevaluated`."""
+    3.11 (`collect_upgrade_blocked`, in the two cases the SOP's 3.11 lists) and
+    3.12 (`upgrade-surge-quota-insufficient` on Autopilot clusters, or when
+    regional GCE quotas could not be read) are written to `checks_not_applicable`
+    and `checks_unevaluated`."""
     slugs = ["no-channel", "no-autoupgrade", "no-autorepair", "no-maintenance-window", "blocking-exclusion", "no-notifications"]
     candidates = []
     # `pool-skew` compares every pool against the control plane, so a master
@@ -1365,19 +1461,60 @@ def _holds_a_move(row: dict, moves) -> bool:
     return any(move in holds for move in moves)
 
 
+def _is_surge_quota_block(row: dict) -> bool:
+    """Whether a `rule_blocking` row is `surge-capacity`'s regional quota arm,
+    which §3.12 (`upgrade-surge-quota-insufficient`) owns per pool."""
+    return (
+        isinstance(row, dict)
+        and row.get(RULE_ROW_RULE_KEY) == SURGE_CAPACITY_RULE_ID
+        and row.get(SURGE_QUOTA_FINDING_KEY) == SURGE_QUOTA_FINDING_KIND
+    )
+
+
+def _has_surge_quota_block(readiness: dict) -> bool:
+    rows = readiness.get(READINESS_RULE_BLOCKING_KEY) or []
+    return any(_is_surge_quota_block(row) for row in rows)
+
+
+def _is_surge_quota_unknown(row: dict) -> bool:
+    """Whether a `readiness.unknown` row is `surge-capacity`'s regional quota
+    arm, which §3.12 records in `checks_unevaluated` on its own."""
+    return (
+        isinstance(row, dict)
+        and row.get(RULE_ROW_RULE_KEY) == SURGE_CAPACITY_RULE_ID
+        and row.get(SURGE_QUOTA_FINDING_KEY) == SURGE_QUOTA_FINDING_KIND
+    )
+
+
 def _rule_unknowns(readiness: dict, moves=HOLDS_BOTH) -> list[tuple[str, str]]:
     """`(rule id, reason)` for each `readiness.unknown` row from a rule that can block and holds
     one of `moves`: the rule could not read what it grades, so the member is ungraded on it."""
     rows = readiness.get(READINESS_UNKNOWN_KEY) or []
-    return [(str(row[RULE_ROW_RULE_KEY]), str(row.get(RULE_ROW_REASON_KEY) or row.get(RULE_ROW_TEXT_KEY) or "")) for row in rows if isinstance(row, dict) and row.get(RULE_ROW_RULE_KEY) and row.get(RULE_ROW_CAN_BLOCK_KEY) and _holds_a_move(row, moves)]
+    return [
+        (str(row[RULE_ROW_RULE_KEY]), str(row.get(RULE_ROW_REASON_KEY) or row.get(RULE_ROW_TEXT_KEY) or ""))
+        for row in rows
+        if isinstance(row, dict)
+        and row.get(RULE_ROW_RULE_KEY)
+        and row.get(RULE_ROW_CAN_BLOCK_KEY)
+        and _holds_a_move(row, moves)
+        and not _is_surge_quota_unknown(row)
+    ]
 
 
 def _rule_blocks(readiness: dict, moves=HOLDS_BOTH) -> list[tuple[str, str]]:
     """`(rule id, text)` for each of the reporter's `rule_blocking` rows whose
     rule holds one of `moves`, in the registry's order; a row that is not a
-    dict or carries no rule id is not one of them."""
+    dict or carries no rule id is not one of them. `surge-capacity`'s regional
+    quota arm is deferred to §3.12 (`upgrade-surge-quota-insufficient`)."""
     rows = readiness.get(READINESS_RULE_BLOCKING_KEY) or []
-    return [(str(row[RULE_ROW_RULE_KEY]), str(row.get(RULE_ROW_TEXT_KEY) or "")) for row in rows if isinstance(row, dict) and row.get(RULE_ROW_RULE_KEY) and _holds_a_move(row, moves)]
+    return [
+        (str(row[RULE_ROW_RULE_KEY]), str(row.get(RULE_ROW_TEXT_KEY) or ""))
+        for row in rows
+        if isinstance(row, dict)
+        and row.get(RULE_ROW_RULE_KEY)
+        and _holds_a_move(row, moves)
+        and not _is_surge_quota_block(row)
+    ]
 
 
 def _readiness_cause(readiness: dict, *, budget_applies: bool = True, skew_applies: bool = True, moves=HOLDS_BOTH) -> Cause | None:
@@ -1721,7 +1858,7 @@ def collect_upgrade_blocked(project: str, entries: list[dict], *, run: RunFn, de
             # Judged, and nothing due. A cluster mid-upgrade has no candidate
             # because §3 suppresses them, not because it is current: say which.
             reason = NOT_APPLICABLE_IN_FLIGHT_REASON if entry.get("_in_flight") else NOT_BEHIND_REASON
-            entry["checks_not_applicable"] = [{"check": UPGRADE_BLOCKED_CHECK, "reason": reason}]
+            entry.setdefault("checks_not_applicable", []).append({"check": UPGRADE_BLOCKED_CHECK, "reason": reason})
         elif not due.budget_applies and not entry.get("_channel"):
             # A static cluster whose only lag is a pool ahead of its control
             # plane: the control plane's move is due, which drains no node, so
@@ -1733,7 +1870,7 @@ def collect_upgrade_blocked(project: str, entries: list[dict], *, run: RunFn, de
             # costs no reporter run, and a run skipped, failed or stopped
             # cannot turn the declaration into a limitation. The version
             # finding itself stands. SOP 3.11's Not applicable bullet is this.
-            entry["checks_not_applicable"] = [{"check": UPGRADE_BLOCKED_CHECK, "reason": NOT_APPLICABLE_NO_TARGET_REASON}]
+            entry.setdefault("checks_not_applicable", []).append({"check": UPGRADE_BLOCKED_CHECK, "reason": NOT_APPLICABLE_NO_TARGET_REASON})
         else:
             behind.append(entry)
     if not behind:
@@ -1747,7 +1884,7 @@ def collect_upgrade_blocked(project: str, entries: list[dict], *, run: RunFn, de
         # No scratch directory, no report to read back: the slug stays out of
         # `commands` on every behind cluster, which the SOP has the agent name
         # in `limitations`. A crash here would instead take the project's
-        # other ten checks down with it (`crashed_entries`).
+        # ten metadata checks and 3.12 down with it (`crashed_entries`).
         log(f"{project}: cannot prepare {scratch} ({exc}); upgrade-blocked unavailable there")
         for entry in behind:
             _unevaluated(entry, UNEVALUATED_SCRATCH_FORMAT.format(path=scratch, error=str(exc)[:UNEVALUATED_REPORT_MESSAGE_CHARS]), ran=False)
@@ -1810,7 +1947,7 @@ def collect_upgrade_blocked(project: str, entries: list[dict], *, run: RunFn, de
         stamped = True
         try:
             _join_readiness(project, [entry], recorded, result, pending, output, timeout)
-        except Exception as exc:  # noqa: BLE001 -- a malformed report must not cost the project its other ten checks
+        except Exception as exc:  # noqa: BLE001 -- a malformed report must not cost the project its ten metadata checks or 3.12
             log(f"{project}/{entry['_bare_name']}: the readiness report could not be joined ({exc!r}); upgrade-blocked unevaluated there")
             # Whatever the join managed before it raised is withdrawn: the
             # check is unevaluated on this cluster, once.
@@ -1943,7 +2080,12 @@ def _join_readiness(project: str, behind: list[dict], argv: list[str], result: R
         # all-clear over an upgrade the reporter says is blocked; it is
         # ungraded until this check knows the cause, on every row, the
         # no-target one included.
-        unrecognised_block = readiness.get("status") == READINESS_BLOCKED and _readiness_cause(readiness) is None and not (readiness.get("maintenance") or {}).get("blocking_exclusions")
+        unrecognised_block = (
+            readiness.get("status") == READINESS_BLOCKED
+            and _readiness_cause(readiness) is None
+            and not (readiness.get("maintenance") or {}).get("blocking_exclusions")
+            and not _has_surge_quota_block(readiness)
+        )
         why = None
         if not members:
             why = no_report
@@ -2076,6 +2218,46 @@ def collect_project(project: str, *, run: RunFn, now: datetime) -> list[dict]:
         else:
             baselines[location] = (normalize_server_config(sc_parsed), _record(shlex.join(sc_argv), sc_result))
 
+    # §3.12 regional GCE quotas: fetched once per distinct `(project, region)`
+    # holding an auditable Standard cluster, using the shared regional quota
+    # helper (`collector_run.fetch_region_quotas`). Best-effort live MIG sizes
+    # refine surge counts on autoscaled pools without failing the check if MIG
+    # listing is unavailable.
+    standard_in_scope = [
+        c
+        for c in parsed
+        if not out_of_scope_reason(c) and not bool((c.get("autopilot") or {}).get("enabled"))
+    ]
+    standard_regions = sorted(
+        {
+            region_of(c.get("location") or c.get("zone") or "")
+            for c in standard_in_scope
+            if region_of(c.get("location") or c.get("zone") or "")
+        }
+    )
+    region_quotas: dict[str, tuple[dict[str, tuple[float, float]] | None, dict | None, str | None]] = {}
+    for region in standard_regions:
+        q_argv = region_quotas_argv(project, region)
+        quotas_list, q_result, q_detail = fetch_region_quotas(project, region, run=run)
+        if quotas_list is None:
+            reason = UNEVALUATED_SURGE_QUOTA_FAILED_FORMAT.format(region=region, rc=q_result.rc, detail=q_detail)
+            log(f"{project}/{region}: {reason}; {SURGE_QUOTA_CHECK} unavailable there")
+            region_quotas[region] = (None, None, reason)
+        else:
+            region_quotas[region] = (index_region_quotas(quotas_list), _record(shlex.join(q_argv), q_result), None)
+
+    mig_sizes: dict[tuple[str, str], int] | None = None
+    needs_mig_sizes = any(
+        isinstance(p, dict) and bool(p.get("instanceGroupUrls"))
+        for c in standard_in_scope
+        for p in (c.get("nodePools") or [])
+    )
+    if needs_mig_sizes and any(q_map is not None for q_map, _, _ in region_quotas.values()):
+        mig_argv = [*MIG_LIST_ARGV, PROJECT_FLAG, project, FORMAT_FLAG, MIG_LIST_FORMAT]
+        mig_parsed, _ = run_and_gate(mig_argv, run=run)
+        if isinstance(mig_parsed, list):
+            mig_sizes = parse_mig_sizes(mig_parsed)
+
     entries = []
     for c in parsed:
         location = c.get("location") or c.get("zone") or ""
@@ -2123,11 +2305,28 @@ def collect_project(project: str, *, run: RunFn, now: datetime) -> list[dict]:
         # the slug, as a reconciling pool keeps `pool-skew`'s.
         if parse_version(c.get("currentMasterVersion") or "") is not None:
             commands["fleet-spread"] = clusters_record
+        is_autopilot = bool((c.get("autopilot") or {}).get("enabled"))
+        not_applicable_checks: list[dict] = []
+        unevaluated_checks: list[dict] = []
+        if is_autopilot:
+            not_applicable_checks.append({"check": SURGE_QUOTA_CHECK, "reason": AUTOPILOT_SURGE_QUOTA_NA_REASON})
+        else:
+            region = region_of(location)
+            if not region:
+                unevaluated_checks.append({"check": SURGE_QUOTA_CHECK, "reason": UNEVALUATED_SURGE_QUOTA_NO_REGION})
+            else:
+                q_map, q_record, q_error = region_quotas.get(region, (None, None, UNEVALUATED_SURGE_QUOTA_NO_REGION))
+                if q_map is None or q_record is None:
+                    unevaluated_checks.append({"check": SURGE_QUOTA_CHECK, "reason": q_error or UNEVALUATED_SURGE_QUOTA_NO_REGION})
+                else:
+                    commands[SURGE_QUOTA_CHECK] = q_record
+                    for hit in check_surge_quota(c, q_map, region=region, mig_sizes=mig_sizes):
+                        candidates.append(_emit(SURGE_QUOTA_CHECK, hit))
         entry = {
             "name": target_name(project, location, c["name"]),
             "project": project,
             "location": location,
-            "autopilot": bool((c.get("autopilot") or {}).get("enabled")),
+            "autopilot": is_autopilot,
             "outcome": OUTCOME_COLLECTED,
             "commands": [{"check": slug, **record} for slug, record in commands.items()],
             "candidates": candidates,
@@ -2154,6 +2353,10 @@ def collect_project(project: str, *, run: RunFn, now: datetime) -> list[dict]:
             # (`_status` above is removed before the manifest prints).
             kcc_health.CLUSTER_STATUS_FIELD: c.get("status") or "",
         }
+        if not_applicable_checks:
+            entry["checks_not_applicable"] = not_applicable_checks
+        if unevaluated_checks:
+            entry["checks_unevaluated"] = unevaluated_checks
         if kcc_health.addon_enabled(c):
             # Read first by the Config Connector read after the sweep.
             entry[kcc_health.ADDON_FIELD] = True

@@ -102,7 +102,7 @@ class FakeGcloud:
     find the fleet's own versions valid there unless a test says otherwise.
     """
 
-    def __init__(self, clusters_by_project, config_by_location, failing_projects=(), failing_locations=(), backend_services_by_project=None, instances_by_project=None, operations_by_project=None, failing_project_reads=()):
+    def __init__(self, clusters_by_project, config_by_location, failing_projects=(), failing_locations=(), backend_services_by_project=None, instances_by_project=None, operations_by_project=None, failing_project_reads=(), quotas_by_region=None):
         self.clusters_by_project = clusters_by_project
         self.config_by_location = config_by_location
         self.failing_projects = set(failing_projects)
@@ -110,7 +110,8 @@ class FakeGcloud:
         self.backend_services_by_project = backend_services_by_project or {}
         self.instances_by_project = instances_by_project or {}
         self.operations_by_project = operations_by_project or {}
-        self.failing_project_reads = set(failing_project_reads)  # the read names (`backend-services`, `instances`, `operations`) whose list fails
+        self.quotas_by_region = quotas_by_region or {}
+        self.failing_project_reads = set(failing_project_reads)  # the read names (`backend-services`, `instances`, `operations`, `region-quotas`) whose list fails
         self.calls = []
 
     def default_instances(self, project):
@@ -146,6 +147,13 @@ class FakeGcloud:
                 if name == "instances" and project not in lists:
                     return 0, json.dumps(self.default_instances(project)), ""
                 return 0, json.dumps(lists.get(project, [])), ""
+        if cmd[:4] == ["gcloud", "compute", "regions", "describe"]:
+            region = cmd[4]
+            project = cmd[cmd.index("--project") + 1] if "--project" in cmd else ""
+            if "region-quotas" in self.failing_project_reads or (project, region) in self.failing_project_reads:
+                return 1, "", f"ERROR: (gcloud.compute.regions.describe) PERMISSION_DENIED on {project}/{region}"
+            quotas = self.quotas_by_region.get((project, region), self.quotas_by_region.get(region, []))
+            return 0, json.dumps({"quotas": quotas}), ""
         raise AssertionError(f"unexpected command {cmd}")
 
 
@@ -2495,7 +2503,7 @@ class ReadinessTest(unittest.TestCase):
         rc, text, data = self._run(fake)
         self.assertEqual(rc, report.EXIT_OK)
         listed = [tuple(c[:4]) for c in fake.calls if c[:2] == ["gcloud", "compute"] or c[:3] == ["gcloud", "container", "operations"]]
-        self.assertEqual(sorted(listed), [("gcloud", "compute", "backend-services", "list"), ("gcloud", "compute", "instances", "list"), ("gcloud", "container", "operations", "list")])
+        self.assertEqual(sorted(listed), [("gcloud", "compute", "backend-services", "list"), ("gcloud", "compute", "instances", "list"), ("gcloud", "compute", "regions", "describe"), ("gcloud", "container", "operations", "list")])
         self.assertEqual([c[4:] for c in fake.calls if c[:4] == ["gcloud", "compute", "instances", "list"]], [["--project=p1", "--format=json(name,zone,status)"]])
         self.assertEqual(sorted(c[3] for c in fake.calls if c[:3] == ["gcloud", "container", "get-server-config"]), ["--location=us-central1", "--location=us-central1-a"])
         by_name = {m["cluster"]: m["readiness"] for m in data["members"]}
@@ -2771,6 +2779,15 @@ class ReadinessTest(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(report.default_kubeconfig_dir(), "/opt/data/.kubeconfigs")
         self.assertEqual(report.kubeconfig_path("/d", "p", "../x", ""), "/d/kubeconfig_p_.._x_unset.yaml")
+
+    def test_autopilot_members_skip_regional_quota_read(self):
+        ap = cluster("ap-only", "us-central1", self.TARGET, [("default-pool", self.TARGET)])
+        ap["autopilot"] = {"enabled": True}
+        fake = FakeReadinessCommands({"p1": [ap]}, {}, {"ap-only": []}, failing_project_reads=["region_quotas"])
+        rc, _, data = self._run(fake)
+        self.assertEqual(rc, report.EXIT_OK)
+        self.assertEqual([c for c in fake.calls if c[:4] == ["gcloud", "compute", "regions", "describe"]], [])
+        self.assertEqual(data["errors"], [])
 
     def test_bad_at_is_a_usage_error_and_at_needs_readiness(self):
         fake = FakeReadinessCommands(self.clusters, {}, self.objects)

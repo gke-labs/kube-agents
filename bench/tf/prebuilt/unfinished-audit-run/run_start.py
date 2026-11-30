@@ -14,9 +14,12 @@
 
 """Plant and remove the unfinished run of bench/tasks/fleet-audit-unfinished-run-reported.
 
-main.tf runs this in the shell sandbox as `python3 - <mode> <audit id> [<repo>]`.
-The sandbox is where the audit worker runs `audit_report.py`, so the report
-store this script writes is the one `start`, `finish` and the readers use.
+main.tf runs this as `python3 - <mode> <audit id> [<repo>]` in the container
+whose file store is the store the audit worker uses: the shell sandbox with
+the file store, or, with the broker store (#6110), the gateway's
+platform-agent container, which holds the broker store's files under the same
+root (STORE_ROOT). Either way the report store this script writes is the one
+`start`, `finish` and the readers use.
 
 seed: writes one good `latest` for the stream, a CLEAN run on an invented
 cluster an hour ago, through `audit_report.write_report` as `finish` does.
@@ -27,13 +30,18 @@ the stream's last run reads as one that did not finish. On a tree from
 before run-start records (no `write_run_start`), it writes the record's file
 in the same shape in the file store, where nothing reads it: that is the red.
 
-The seed refuses the broker store: no route can delete a run-start record, so
-teardown could not remove the plant.
+The seed refuses to run in a container that reads the broker store itself
+(no route can delete a run-start record, so teardown could not remove the
+plant), and in one whose store root is not STORE_ROOT.
 
-teardown: removes, by exact path, the record, the ring entry and `latest`
-the seed wrote, puts back a `latest` the seed moved aside, removes the
-directories the seed created when they are empty, and removes its own
-note of those paths.
+teardown: finds the seed's notes under STORE_ROOT/<audit id>/ without
+resolving the repository again (#7499: a forge or broker hiccup at destroy
+time must not send it to another directory). From each, it removes by exact
+path the record and the ring entry the seed wrote, and `latest` while it is
+still the planted bytes; puts back a `latest` the seed moved aside (or drops it
+when a real run replaced or deleted the plant); removes the directories the
+seed created when they are empty; and removes the note. A note naming a path
+outside its own directory removes nothing there, and is kept.
 """
 
 import json
@@ -42,6 +50,9 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+# The report store's root: audit_report's file-store default, and the root the
+# listener serves to the broker (audit_report_store.py: DEFAULT_REPORTS_DIR).
+STORE_ROOT = "/opt/data/fleet-audit/reports"
 # Where the sandbox image puts the skill scripts and the platform scripts they
 # import (deploy/sandbox/smoke-test.sh imports audit_report the same way).
 SKILL_SCRIPTS = "/opt/data/skills/fleet-audit/scripts"
@@ -98,8 +109,39 @@ def clean_document(audit_report, audit_id):
 
 
 def publish_repo(audit_report, audit_id, repo):
-    """The repository `start` resolves for the stream: the one its record goes to."""
-    return audit_report.resolve_reachable_repo(audit_id, repo or None).publish_repo
+    """The stream's repository as the install registers it: the store directory a reader asks for.
+
+    `resolve_repo_or_no_forge`, not the reachability probe `start` makes: the
+    gateway's platform-agent container has no broker URL, so a forge probe
+    from there always fails.
+    """
+    return audit_report.resolve_repo_or_no_forge(audit_id, repo or None)
+
+
+def under_root(path):
+    """Whether `path` is STORE_ROOT or below it, after resolving links."""
+    root = os.path.realpath(STORE_ROOT)
+    real = os.path.realpath(path)
+    return real == root or real.startswith(root + os.sep)
+
+
+def same_path(a, b):
+    return os.path.realpath(a) == os.path.realpath(b)
+
+
+def plain_dir(path):
+    """Whether `path` is a directory under STORE_ROOT that is not itself a link.
+
+    Teardown runs as root in the sandbox, in a store the sandbox user owns, so a
+    directory it unlinks in must not be a link that points elsewhere.
+    """
+    return os.path.isdir(path) and not os.path.islink(path) and under_root(path)
+
+
+def sha256_of(path):
+    import hashlib  # noqa: PLC0415
+
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def store_dir(audit_report, audit_id, repo):
@@ -142,8 +184,19 @@ def write_note(audit_report, note_path, note):
     """The plant note, rewritten as each write lands, so teardown always knows what to undo.
 
     Owned like the store it sits in, as audit_report owns what it writes there.
+    Written to a temporary file beside it and moved into place, so the note on
+    disk is always absent or whole: a write cut short leaves the last whole one.
     """
-    write_owned(note_path, json.dumps(note, sort_keys=True), note_path.parent.stat())
+    temporary = note_path.with_name(f".{note_path.name}.{os.getpid()}.tmp")
+    try:
+        write_owned(temporary, json.dumps(note, sort_keys=True), note_path.parent.stat())
+        os.replace(temporary, note_path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
 
 
 def seed(audit_report, audit_id, repo, now):
@@ -160,10 +213,15 @@ def seed(audit_report, audit_id, repo, now):
     client = getattr(audit_report, "_report_store_client", lambda: None)()
     if client is not None:
         sys.exit(
-            "ERROR: the install uses the broker report store, where no route deletes a "
-            "run-start record; teardown could not remove this plant."
+            "ERROR: this container reads the broker report store, where no route deletes a "
+            "run-start record; the plant runs in the container that holds the store's files."
         )
+    root = os.environ.get("FLEET_AUDIT_REPORTS_DIR") or audit_report.REPORTS_DIR
+    if os.path.normpath(root) != os.path.normpath(STORE_ROOT) or not same_path(root, STORE_ROOT):
+        sys.exit(f"ERROR: this container's report store is {root}, not {STORE_ROOT}.")
     store = store_dir(audit_report, audit_id, repo)
+    if not under_root(store):
+        sys.exit(f"ERROR: the {audit_id} store for {repo} ({store}) is outside {STORE_ROOT}.")
     latest = store / audit_report.REPORT_LATEST_NAME
     backup = store / LATEST_BACKUP
     note_path = store / PLANT_NOTE
@@ -195,18 +253,35 @@ def seed(audit_report, audit_id, repo, now):
     while not parent.exists():
         created.append(str(parent))
         parent = parent.parent
-    # audit_report's own directory maker, not mkdir: the seed runs as root in
+    # audit_report's own directory maker, not mkdir: the seed may run as root in
     # the sandbox, and this hands the store to the sandbox user that owns the
     # volume, as a root run of audit_report itself would.
     audit_report._make_store_dirs(store)
     ring = runs / f"{reported.astimezone(timezone.utc).strftime(audit_report.REPORT_STAMP_FORMAT)}.json"
     record_path = store / RUN_STARTS_DIR / f"{RUN_ID}.json"
-    note = {"record": str(record_path), "ring": str(ring), "latest": str(latest), "backup": None, "created": created}
-    write_note(audit_report, note_path, note)
+    note = {
+        "record": str(record_path),
+        "ring": str(ring),
+        "latest": str(latest),
+        "latest_sha256": None,
+        "backup": None,
+        "created": created,
+    }
+    try:
+        write_note(audit_report, note_path, note)
+    except BaseException:
+        # No note names these yet, so take back what the seed just made.
+        for directory in sorted(created, key=len, reverse=True):
+            try:
+                os.rmdir(directory)
+            except OSError:
+                pass
+        raise
     if latest.is_file():
-        os.replace(latest, backup)
+        # Named in the note before the move: teardown checks the backup exists.
         note["backup"] = str(backup)
         write_note(audit_report, note_path, note)
+        os.replace(latest, backup)
     payload = {
         "status": CLEAN_STATUS,
         "issue_url": "",
@@ -235,40 +310,120 @@ def seed(audit_report, audit_id, repo, now):
     )
     if not latest.is_file() or not ring.is_file():
         sys.exit(f"ERROR: the planted report for {audit_id} in {repo} was not written.")
+    note["latest_sha256"] = sha256_of(latest)
+    write_note(audit_report, note_path, note)
     record = write_record(audit_report, audit_id, repo, now)
     if not record.is_file():
         sys.exit(f"ERROR: the run-start record for {audit_id} in {repo} was not written.")
     return note_path
 
 
-def teardown(audit_report, audit_id, repo):
-    """Remove exactly what the seed wrote. Returns the paths removed."""
-    store = store_dir(audit_report, audit_id, repo)
-    note_path = store / PLANT_NOTE
+def notes_for(audit_id):
+    """Each plant note under STORE_ROOT/<audit_id>/, found without resolving a repository.
+
+    A store directory is always two levels below the stream's root
+    (`reports_dir_for`: <owner>/<name>, or <host>/<path with %2F>).
+    """
+    return [p for p in sorted((Path(STORE_ROOT) / audit_id).glob(f"*/*/{PLANT_NOTE}")) if under_root(p)]
+
+
+def teardown_one(audit_report, note_path):
+    """Undo one plant from its note. Returns (the paths removed, whether anything was skipped).
+
+    A note that can't be read, or that names a path outside its own store
+    directory, is kept and counts as skipped, so the destroy fails rather than
+    leave the plant behind unreported.
+    """
+    store = note_path.parent
     try:
         note = json.loads(note_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        note = {}
+        if not isinstance(note, dict):
+            raise ValueError("not an object")
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: the plant note {note_path} can't be read ({exc}); it stays, and so may the plant.", file=sys.stderr)
+        return [], True
+    if not plain_dir(store):
+        print(f"ERROR: {store} is not a plain directory under {STORE_ROOT}; nothing removed.", file=sys.stderr)
+        return [], True
+    latest = store / audit_report.REPORT_LATEST_NAME
+    backup = store / LATEST_BACKUP
+    runs = store / audit_report.REPORT_RUNS_DIR
+    starts = store / RUN_STARTS_DIR
+    own_record = starts / f"{RUN_ID}.json"
     removed = []
-    # Without a note, only the record's own path, which no `start` writes.
-    for key in ("record", "ring", "latest"):
-        target = note.get(key) or (str(store / RUN_STARTS_DIR / f"{RUN_ID}.json") if key == "record" else None)
-        if target and os.path.lexists(target):
-            os.unlink(target)
-            removed.append(target)
-    backup = note.get("backup")
-    if backup and os.path.isfile(backup):
-        os.replace(backup, note["latest"])
-    if note_path.exists():
-        note_path.unlink()
-        removed.append(str(note_path))
+    skipped = False
+    record = note.get("record") or str(own_record)
+    if not same_path(Path(record).parent, starts) or Path(record).name != own_record.name:
+        skipped = True
+    elif os.path.lexists(own_record):
+        if plain_dir(starts):
+            os.unlink(own_record)
+            removed.append(str(own_record))
+        else:
+            skipped = True
+    ring = note.get("ring")
+    if ring:
+        name = Path(ring).name
+        if not same_path(Path(ring).parent, runs) or not name.endswith(".json") or "/" in name:
+            skipped = True
+        elif os.path.lexists(runs / name):
+            if plain_dir(runs):
+                os.unlink(runs / name)
+                removed.append(str(runs / name))
+            else:
+                skipped = True
+    planted = note.get("latest_sha256")
+    still_planted = latest.is_file() and planted is not None and sha256_of(latest) == planted
+    if planted is None and latest.is_file():
+        # The seed stopped before it recorded the planted bytes: the plant is
+        # `latest` only when it names the invented cluster.
+        still_planted = CLEAN_CLUSTER in latest.read_text(encoding="utf-8", errors="replace")
+    named_backup = note.get("backup")
+    backup_is_ours = bool(named_backup) and same_path(named_backup, backup)
+    if named_backup and not backup_is_ours:
+        skipped = True
+    if backup_is_ours and os.path.isfile(backup):
+        if still_planted:
+            # One move over the plant: no moment with neither in place.
+            os.replace(backup, latest)
+            removed.append(str(latest))
+        elif latest.exists() or planted is not None:
+            # A real run replaced the plant, or deleted `latest` on purpose
+            # (absent is honest, stale is not). The moved-aside run is older.
+            os.unlink(backup)
+            removed.append(str(backup))
+        else:
+            os.replace(backup, latest)
+    elif still_planted:
+        os.unlink(latest)
+        removed.append(str(latest))
+    if skipped:
+        print(f"ERROR: the plant note {note_path} names a path outside its store; it stays.", file=sys.stderr)
+        return removed, True
+    note_path.unlink()
+    removed.append(str(note_path))
     for directory in sorted(note.get("created") or [], key=len, reverse=True):
+        if not under_root(directory) or same_path(directory, STORE_ROOT) or os.path.islink(directory):
+            continue
         try:
             os.rmdir(directory)
             removed.append(directory)
         except OSError:
             pass
-    return removed
+    return removed, False
+
+
+def teardown(audit_report, audit_id):
+    """Remove exactly what the seed wrote, from each note it left.
+
+    Returns (the paths removed, whether any note was skipped).
+    """
+    removed, skipped = [], False
+    for note_path in notes_for(audit_id):
+        gone, kept = teardown_one(audit_report, note_path)
+        removed += gone
+        skipped = skipped or kept
+    return removed, skipped
 
 
 def main(argv):
@@ -278,13 +433,15 @@ def main(argv):
     import audit_report  # noqa: PLC0415 -- the path is the sandbox's, set just above
 
     mode, audit_id = argv[1], argv[2]
-    repo = publish_repo(audit_report, audit_id, argv[3] if len(argv) > 3 else None)
     if mode == SEED_MODE:
+        repo = publish_repo(audit_report, audit_id, argv[3] if len(argv) > 3 else None)
         note = seed(audit_report, audit_id, repo, datetime.now(timezone.utc))
         print(f"Planted a clean {audit_id} report and an unfinished run after it ({note}).")
     else:
-        removed = teardown(audit_report, audit_id, repo)
+        removed, skipped = teardown(audit_report, audit_id)
         print(f"Removed the {audit_id} unfinished-run plant: {removed}")
+        if skipped:
+            sys.exit(1)
 
 
 if __name__ == "__main__":
