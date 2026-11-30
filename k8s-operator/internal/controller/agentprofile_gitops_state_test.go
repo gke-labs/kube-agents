@@ -77,19 +77,23 @@ func TestTheWorkerPodCarriesTheGitopsStateItsStoreKeyNeeds(t *testing.T) {
 		}
 	}
 
+	// No ConfigMap yet: nothing rendered, the pod as before.
 	bare := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false, nil)
+	if got := gitopsStateEnvOf(t, bare); len(got) != 0 {
+		t.Errorf("no ConfigMap: gitops-state env %v, want none", got)
+	}
+	// A live ConfigMap that registers no repository (an install with no
+	// forge leaves the key out): managed_repos rendered empty, which the
+	// reader takes as no forge, and nothing else.
 	for name, state := range map[string]map[string]string{
-		"no ConfigMap":       nil,
 		"no keys":            {},
 		"blank keys":         {gitopsStateManagedReposKey: "", gitopsStateGitOpsRepoKey: "  ", gitopsStateGitHubHostKey: ""},
 		"context_repos only": {gitopsStateContextReposKey: `[{"type":"github","url":"https://github.com/acme/docs"}]`},
 	} {
 		spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false, state)
-		if got := gitopsStateEnvOf(t, spec); len(got) != 0 {
-			t.Errorf("%s: gitops-state env %v, want none", name, got)
-		}
-		if len(spec.Containers[0].Env) != len(bare.Containers[0].Env) {
-			t.Errorf("%s: the pod's env differs from one rendered with no state", name)
+		got := gitopsStateEnvOf(t, spec)
+		if v, ok := got["GITOPS_STATE_MANAGED_REPOS"]; len(got) != 1 || !ok || v != "" {
+			t.Errorf("%s: gitops-state env %v, want GITOPS_STATE_MANAGED_REPOS empty and nothing else", name, got)
 		}
 	}
 	only := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false,

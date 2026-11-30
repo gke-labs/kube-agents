@@ -147,8 +147,17 @@ var profileWorkerGitopsStateEnvNames = []struct{ key, env string }{
 func profileWorkerGitopsStateEnv(gitopsState map[string]string) []corev1.EnvVar {
 	var env []corev1.EnvVar
 	for _, k := range profileWorkerGitopsStateEnvNames {
-		if v := gitopsState[k.key]; strings.TrimSpace(v) != "" {
+		v := gitopsState[k.key]
+		switch {
+		case strings.TrimSpace(v) != "":
 			env = append(env, corev1.EnvVar{Name: k.env, Value: v})
+		case gitopsState != nil && k.key == gitopsStateManagedReposKey:
+			// The live ConfigMap exists and registers no repository (an
+			// install with no forge leaves the key out): rendered empty,
+			// which the reader takes as a known-empty list (no forge),
+			// rather than left unset, which would send it to the kubectl
+			// read a profile task can't make.
+			env = append(env, corev1.EnvVar{Name: k.env, Value: ""})
 		}
 	}
 	return env
