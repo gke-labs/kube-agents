@@ -53,10 +53,31 @@ from pathlib import Path
 # The report store's root: audit_report's file-store default, and the root the
 # listener serves to the broker (audit_report_store.py: DEFAULT_REPORTS_DIR).
 STORE_ROOT = "/opt/data/fleet-audit/reports"
-# Where the sandbox image puts the skill scripts and the platform scripts they
-# import (deploy/sandbox/smoke-test.sh imports audit_report the same way).
-SKILL_SCRIPTS = "/opt/data/skills/fleet-audit/scripts"
-PLATFORM_SCRIPTS = "/opt/data/scripts"
+# Where the image puts the fleet-audit skill scripts, by container: the shell
+# sandbox's image has them at /opt/data/skills; the gateway's platform-agent
+# container has them in the platform profile its entrypoint scaffolds, the
+# path the cron jobs use, with the image's template as the baked copy. The
+# platform scripts they import are at $HERMES_HOME/scripts in both, refreshed
+# from /opt/defaults/scripts at startup.
+SKILL_SCRIPT_DIRS = (
+    "/opt/data/skills/fleet-audit/scripts",
+    "/opt/data/profiles/platform/skills/fleet-audit/scripts",
+    "/opt/platform-template/skills/fleet-audit/scripts",
+)
+PLATFORM_SCRIPT_DIRS = ("/opt/data/scripts", "/opt/defaults/scripts")
+
+
+def skill_scripts(dirs=SKILL_SCRIPT_DIRS):
+    """The first of `dirs` that holds audit_report.py; exits naming them all when none does."""
+    for directory in dirs:
+        if os.path.isfile(os.path.join(directory, "audit_report.py")):
+            return directory
+    sys.exit(f"ERROR: no fleet-audit scripts (audit_report.py) in any of {', '.join(dirs)}.")
+
+
+def script_path(dirs=SKILL_SCRIPT_DIRS):
+    """sys.path entries for audit_report: its skill directory, then each platform scripts directory that exists."""
+    return [skill_scripts(dirs), *(d for d in PLATFORM_SCRIPT_DIRS if os.path.isdir(d))]
 # The planted run id: a DNS-1123 label no `start` makes (theirs start with a
 # task id, `cron-` or `local-`).
 RUN_ID = "eval-unfinished-run"
@@ -429,7 +450,7 @@ def teardown(audit_report, audit_id):
 def main(argv):
     if len(argv) < 3 or argv[1] not in MODES:
         sys.exit(f"usage: run_start.py {{{'|'.join(MODES)}}} <audit id> [<repo>]")
-    sys.path[:0] = [SKILL_SCRIPTS, PLATFORM_SCRIPTS]
+    sys.path[:0] = script_path()
     import audit_report  # noqa: PLC0415 -- the path is the sandbox's, set just above
 
     mode, audit_id = argv[1], argv[2]

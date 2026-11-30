@@ -148,10 +148,38 @@ def become_data_owner(data_root: str = DATA_ROOT) -> str:
     return f"{data_root} is not there; staying root"
 
 
+
+# Where the image puts the fleet-audit skill scripts, by container: the shell
+# sandbox's image has them at /opt/data/skills; the gateway's platform-agent
+# container has them in the platform profile its entrypoint scaffolds, the
+# path the cron jobs use, with the image's template as the baked copy. The
+# platform scripts they import are at $HERMES_HOME/scripts in both, refreshed
+# from /opt/defaults/scripts at startup.
+SKILL_SCRIPT_DIRS = (
+    "/opt/data/skills/fleet-audit/scripts",
+    "/opt/data/profiles/platform/skills/fleet-audit/scripts",
+    "/opt/platform-template/skills/fleet-audit/scripts",
+)
+PLATFORM_SCRIPT_DIRS = ("/opt/data/scripts", "/opt/defaults/scripts")
+
+
+def skill_scripts(dirs=SKILL_SCRIPT_DIRS):
+    """The first of `dirs` that holds audit_report.py; exits naming them all when none does."""
+    for directory in dirs:
+        if os.path.isfile(os.path.join(directory, "audit_report.py")):
+            return directory
+    sys.exit(f"ERROR: no fleet-audit scripts (audit_report.py) in any of {', '.join(dirs)}.")
+
+
+def script_path(dirs=SKILL_SCRIPT_DIRS):
+    """sys.path entries for audit_report: its skill directory, then each platform scripts directory that exists."""
+    return [skill_scripts(dirs), *(d for d in PLATFORM_SCRIPT_DIRS if os.path.isdir(d))]
+
 def load(scripts: str):
     ensure_proxy_path()
-    sys.path.insert(0, scripts)
-    sys.path.insert(0, str(Path(scripts).parents[2] / "scripts"))
+    # main.tf passes the sandbox's path; the gateway's platform-agent container
+    # keeps the scripts elsewhere, so the first directory that holds them wins.
+    sys.path[:0] = script_path((scripts, *SKILL_SCRIPT_DIRS))
     import audit_report  # noqa: PLC0415 - the module is in the pod, not here
 
     return audit_report
