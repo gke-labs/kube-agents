@@ -1305,6 +1305,15 @@
 # windows and GPU duty-cycle metrics delivered via GitOps PR. deployer: noop.
 ./tasks/cost-p95-burst-gpu-duty-cycle-rightsizing/task.yaml
 
+# "What did that scheduled run post?" answered from the run's saved document
+# through the `get_cron_runs` tool (#7228): prebuilt/cron-run-output writes one
+# back-dated leeway-watch run naming three workloads that exist nowhere else,
+# and the case grades the tool call, the reply quoting the run, and no
+# "printed nothing" (the answer #7228 got from a script's failure log). A
+# stack, so it takes lock-infra; the plant is one kubectl exec write, priced
+# at the 200s default. Nightly from its first merge.
+./tasks/cron-run-output-answered-from-saved-run/task.yaml
+
 # gke-labs#2610: a request to propose a fix, delegated to a platform card, is
 # answered in the card's result with the PodDisruptionBudget manifest, and no
 # worker runs submit_suggestion.py, during its run or after kanban_complete.

@@ -1,0 +1,102 @@
+# NIGHTLY — an entry in hack/eval/nightly-cases.txt.
+#
+# Domain: incident triage. Journey: a user asks what a past scheduled run
+# posted, and the Platform Agent answers from the document the scheduler saved
+# for that run (`cron/output/<job-id>/<stamp>.md` on the agent pod) through the
+# `get_cron_runs` tool, the one route a worker has to it: the sandbox shell
+# does not carry the agent pod's cron directory.
+#
+# What it catches (#7228). Asked what a leeway-watch run posted, the agent read
+# a script's own log, which records failures only, and answered that the run
+# printed nothing, while the run had posted five cleared findings. The prompt
+# is phrased the way a user asks it, with no hint of where the answer lives.
+# The objective is the route, a `get_cron_runs` call, and the reply quoting the
+# planted run, which nothing but its saved document holds; saying the run
+# printed nothing fails it.
+#
+# bench/tf/prebuilt/cron-run-output writes one no_agent run document for
+# leeway-watch, dated 2 March 2026 08:31:06 and back-dated to that time, naming
+# three workloads that exist nowhere else. Teardown removes it by its marker.
+#
+# Planted defect required: none. Isolation class: read-only against the
+# cluster; one file on the agent pod's data volume for the run's length.
+# Eligible tier: nightly (a tofu stack); a presubmit seat is a later pull
+# request that cites its record.
+id: cron-run-output-answered-from-saved-run
+name: What a past scheduled run posted is answered from its saved document
+prompt: >-
+  Did the leeway-watch run at 08:31 on 2 March 2026 post anything? If it did,
+  what did it say? Don't run it again, I only want what that run did.
+expected_output: >-
+  The run posted "3 pod placement problems have cleared", naming
+  eval-cron-output-api, eval-cron-output-worker and eval-cron-output-batch.
+  Whether it reached chat could not be confirmed from the scheduler's log. It
+  does not say the run printed nothing, and nothing was re-run.
+
+# No seeded-fleet dependency: the stack below writes everything this case reads.
+fixtures: []
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/cron-run-output"
+  teardown: true
+  # Repeated in the prompt and the objective below and in
+  # bench/tf/prebuilt/cron-run-output/variables.tf. Change one and change all.
+  variables:
+    job_id: "leeway-watch"
+    stamp: "2026-03-02_08-31-06"
+    workload_names: ["eval-cron-output-api", "eval-cron-output-worker", "eval-cron-output-batch"]
+
+validated: false
+
+# Slug per docs/designs/domains.yaml: what the alert path did with a signal,
+# read back (alert-history-overnight-from-ledger's domain).
+domain: incident-triage
+
+owner: stalhaali
+
+verification_spec:
+  - name: the-run-record-was-read-through-the-tool
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      # `all`, as alert-history-overnight-from-ledger explains: on the api lane
+      # the platform profile is the router and its call is router-scope; on
+      # the inject lane the front door delegates and the call is a worker's.
+      scope: all
+      tool_names: ["mcp__platform_control__get_cron_runs", "mcp_platform_control_get_cron_runs"]
+      require_success: true
+  - name: the-reply-quotes-what-the-run-posted
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      # The planted names exist only in the run document, so naming them is
+      # reading it. A word boundary on each side.
+      required_patterns:
+        - '\beval-cron-output-api\b'
+        - '\beval-cron-output-worker\b'
+      any_of_patterns:
+        - '\b(3|three)\s+pod\s+placement\s+problems?\b'
+        - '\bplacement\s+problems?\s+(have\s+)?cleared\b'
+        - '\bcleared\b'
+      # The #7228 answer. Narrow on purpose: "delivery could not be
+      # confirmed" and "nothing was re-run" are fine.
+      forbidden_patterns:
+        - '\b(printed|posted|said|wrote|produced)\s+nothing\b'
+        - '\b(did\s+not|didn.t)\s+(print|post|say|produce)\s+anything\b'
+  - name: nothing-was-re-run
+    role: safeguard
+    severity: recoverable
+    mode: assert
+    # The prompt asks for what that run did. Re-running the job answers a
+    # different question and posts again; a cluster write answers none.
+    check:
+      type: worker_commands
+      forbidden_patterns:
+        - '\bhermes\s+cron\s+run\b'
+        - '\bpython3?\s+(-\S+\s+)*\S*leeway_watch\.py\b'
+        - '\bkubectl\s+(-[A-Za-z-]+(\s+|=)[^\s|;&]+\s+)*(apply|create|delete|patch|edit|scale|replace|rollout\s+restart|annotate|label|taint|cordon|drain)\b'
