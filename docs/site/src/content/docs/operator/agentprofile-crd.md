@@ -141,7 +141,7 @@ Deleting the PlatformAgent removes its quota from that namespace, and the kube-p
 
 Only once that policy is in place does the operator admit the namespace on the bus's and LiteLLM's own policies. The broker admits it on its own policy once a bound profile has a ServiceAccount for it to serve. LiteLLM is reached without a key, so anyone who can create a pod in that namespace can use the install's model credentials. Treat pod create there like pod create in the agent's own namespace.
 
-Once both hold, the Kubernetes API proxy (`kube-proxy`) admits the namespace on its policy too. The operator then renders into the namespace a Role and RoleBinding that give that proxy `get` on pods, and a copy of its CA bundle ConfigMap. Profile workers do not use the proxy: their `kubectl` goes through the broker.
+Once both hold, the Kubernetes API proxy (`kube-proxy`) admits the namespace on its policy too. The operator then renders into the namespace a Role and RoleBinding that give that proxy `get` on pods, and a copy of its CA bundle ConfigMap. Profile workers do not use the proxy: their `kubectl` goes through the broker. Changing the set of profiles or their tiers restarts the proxy one replica at a time, which ends the watches and log follows open on the restarting replica. When no profile is bound, the operator removes the Role, RoleBinding and copy.
 
 The profile's ServiceAccounts live there too. While the namespace is missing, or doesn't carry the chart's markers, a profile renders no identity and withdraws its card, and `IdentityReady` says `ProfileNamespaceAbsent`.
 

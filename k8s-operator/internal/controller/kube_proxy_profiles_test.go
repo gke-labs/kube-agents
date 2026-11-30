@@ -7,6 +7,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -55,8 +56,12 @@ type kubeProxyGateFixtureCase struct {
 		Profile        string `json:"profile"`
 		Tier           string `json:"tier"`
 	} `json:"identities"`
-	SigningKey  string            `json:"signingKey"`
-	MaxLifetime string            `json:"maxLifetime"`
+	// SessionView is whether the session pods' cluster view is on, which
+	// decides whether kube-proxy renders the session audience and callers.
+	SessionView bool   `json:"sessionView"`
+	SigningKey  string `json:"signingKey"`
+	// MaxLifetime is the lifetime variable's value; nil renders none.
+	MaxLifetime *string           `json:"maxLifetime"`
 	Env         map[string]string `json:"env"`
 }
 
@@ -66,8 +71,8 @@ func (c kubeProxyGateFixtureCase) config() credentialProxyProfileConfig {
 	for _, id := range c.Identities {
 		cfg.Identities = append(cfg.Identities, credentialProxyProfileIdentity{ServiceAccount: id.ServiceAccount, Profile: id.Profile, Tier: id.Tier})
 	}
-	if c.MaxLifetime != "" {
-		cfg.MaxLifetime = corev1.EnvVar{Name: credentialProxyTaskCredentialMaxLifetimeEnvVar, Value: c.MaxLifetime}
+	if c.MaxLifetime != nil {
+		cfg.MaxLifetime = corev1.EnvVar{Name: credentialProxyTaskCredentialMaxLifetimeEnvVar, Value: *c.MaxLifetime}
 	}
 	return cfg
 }
@@ -421,10 +426,9 @@ func TestProfileWorkersAreNotPointedAtKubeProxy(t *testing.T) {
 // and the file is what keeps them together: a kube-proxy that cannot start
 // takes every agent kubectl in the install down.
 func TestKubeProxyGateRendersAndWithholdsWhatTheSharedFixtureSays(t *testing.T) {
-	t.Setenv(a2aSessionClusterViewEnvVar, "true")
 	agent := a2aTestAgent()
-	withoutProfiles := mustJSON(t, buildKubeProxyDeployment(agent, "", true, "tls-hash"))
 	seen := map[string]int{}
+	views := map[bool]int{}
 	names := map[string]bool{}
 	installLifetimeStarts := false
 	for _, c := range kubeProxyGateFixture(t) {
@@ -433,7 +437,10 @@ func TestKubeProxyGateRendersAndWithholdsWhatTheSharedFixtureSays(t *testing.T) 
 		}
 		names[c.Name] = true
 		seen[c.Outcome]++
+		views[c.SessionView]++
 		t.Run(c.Name, func(t *testing.T) {
+			t.Setenv(a2aSessionClusterViewEnvVar, strconv.FormatBool(c.SessionView))
+			withoutProfiles := mustJSON(t, buildKubeProxyDeployment(agent, "", true, "tls-hash"))
 			cfg := c.config()
 			// What the operator renders from the configuration with no guard
 			// in the way is the case's environment, variable for variable.
@@ -451,7 +458,7 @@ func TestKubeProxyGateRendersAndWithholdsWhatTheSharedFixtureSays(t *testing.T) 
 				if got := kubeProxyFixtureEnv(rendered.Spec.Template.Spec.Containers[0].Env); !reflect.DeepEqual(got, c.Env) {
 					t.Errorf("past the guard the operator renders\n%v\nthe fixture holds\n%v", got, c.Env)
 				}
-				if c.MaxLifetime == a2aTaskCredentialMaxLifetimeEnv(agent).Value && len(c.Identities) > 0 {
+				if c.MaxLifetime != nil && *c.MaxLifetime == a2aTaskCredentialMaxLifetimeEnv(agent).Value && len(c.Identities) > 0 {
 					installLifetimeStarts = true
 				}
 			case kubeProxyFixtureWithheld:
@@ -468,6 +475,9 @@ func TestKubeProxyGateRendersAndWithholdsWhatTheSharedFixtureSays(t *testing.T) 
 	}
 	if seen[kubeProxyFixtureStarts] == 0 || seen[kubeProxyFixtureWithheld] == 0 {
 		t.Errorf("the fixture holds %v; want cases of both outcomes", seen)
+	}
+	if views[true] == 0 || views[false] == 0 {
+		t.Errorf("the fixture holds %v cases by session view; want both agent shapes", views)
 	}
 	if !installLifetimeStarts {
 		t.Errorf("no starting case carries the lifetime an install renders (%s)", a2aTaskCredentialMaxLifetimeEnv(agent).Value)
@@ -560,14 +570,14 @@ func TestKubeProxyProfileWiringWaitsForTheProfileFence(t *testing.T) {
 			}
 			pass := func() string {
 				t.Helper()
-				gate, err := r.reconcileKubeProxy(ctx, agent, "", true, read)
+				state, err := r.reconcileKubeProxy(ctx, agent, "", true, read)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if gate.enabled() != tc.gated {
-					t.Fatalf("reconcileKubeProxy returned gate %+v, want one: %v", gate, tc.gated)
+				if state.gate.enabled() != tc.gated || !state.read || state.fenced != tc.wantPeerAndObj {
+					t.Fatalf("reconcileKubeProxy returned %+v; want a gate: %v, read, fenced: %v", state, tc.gated, tc.wantPeerAndObj)
 				}
-				r.reconcileKubeProxyProfileObjects(ctx, agent, gate)
+				r.reconcileKubeProxyProfileObjects(ctx, agent, state)
 				for name, obj := range kubeProxyProfileNamespaceObjects(agent) {
 					err := cl.Get(ctx, types.NamespacedName{Namespace: profileNamespaceName(agent), Name: obj.GetName()}, obj)
 					switch {
@@ -641,11 +651,11 @@ func TestAProfileNamespaceFailureIsNotKubeProxys(t *testing.T) {
 		WithInterceptorFuncs(interceptors).Build()
 	recorder := record.NewFakeRecorder(4)
 	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: recorder}
-	gate, err := r.reconcileKubeProxy(ctx, agent, "", true, credentialProxyProfileRead{config: kubeProxyProfileTestConfig(t, agent)})
+	state, err := r.reconcileKubeProxy(ctx, agent, "", true, credentialProxyProfileRead{config: kubeProxyProfileTestConfig(t, agent)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.reconcileKubeProxyProfileObjects(ctx, agent, gate)
+	r.reconcileKubeProxyProfileObjects(ctx, agent, state)
 	appliedKubeProxyDeployment(t, cl, agent)
 	select {
 	case event := <-recorder.Events:
@@ -672,11 +682,14 @@ func TestAFailedProfileReadKeepsKubeProxysGate(t *testing.T) {
 	r, cl := kubeProxyProfileTestReconciler(agent, true)
 	reconcile := func(read credentialProxyProfileRead) (credentialProxyProfileConfig, string) {
 		t.Helper()
-		gate, err := r.reconcileKubeProxy(ctx, agent, "", true, read)
+		state, err := r.reconcileKubeProxy(ctx, agent, "", true, read)
 		if err != nil {
 			t.Fatalf("reconcileKubeProxy: %v", err)
 		}
-		return gate, mustJSON(t, appliedKubeProxyDeployment(t, cl, agent).Spec)
+		if state.read != (read.err == nil) {
+			t.Errorf("reconcileKubeProxy reports the configuration read: %v, with read error %v", state.read, read.err)
+		}
+		return state.gate, mustJSON(t, appliedKubeProxyDeployment(t, cl, agent).Spec)
 	}
 	gateEnv := func() []corev1.EnvVar { return kubeProxyLiveGateEnv(appliedKubeProxyDeployment(t, cl, agent)) }
 
@@ -803,5 +816,164 @@ func TestTheReconcileKeepsKubeProxyAndTheShellWhenProfilesAreUnreadable(t *testi
 	}
 	if err := cl.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: credentialProxyName(agent)}, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
 		t.Errorf("the broker's Deployment rendered from an unreadable configuration: %v", err)
+	}
+}
+
+// kube-proxy's objects in the profile namespace follow the gate while the
+// PlatformAgent lives: applied with it, removed when the profile configuration
+// is read and renders no gate (the last profile gone, or a withheld gate), and
+// applied again when it returns. An unreadable configuration leaves them, as
+// it leaves the gate. Objects under those names without this agent's labels
+// are someone else's, and stay.
+func TestKubeProxyProfileObjectsFollowTheGate(t *testing.T) {
+	ctx := context.Background()
+	agent := a2aTestAgent()
+	agent.UID = "agent-uid"
+	r, cl := kubeProxyProfileTestReconciler(agent, true)
+	present := func() int {
+		t.Helper()
+		n := 0
+		for name, obj := range kubeProxyProfileNamespaceObjects(agent) {
+			err := cl.Get(ctx, types.NamespacedName{Namespace: profileNamespaceName(agent), Name: obj.GetName()}, obj)
+			switch {
+			case err == nil:
+				n++
+			case !apierrors.IsNotFound(err):
+				t.Fatalf("the profile namespace's %s: %v", name, err)
+			}
+		}
+		return n
+	}
+	pass := func(read credentialProxyProfileRead) {
+		t.Helper()
+		state, err := r.reconcileKubeProxy(ctx, agent, "", true, read)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.reconcileKubeProxyProfileObjects(ctx, agent, state)
+	}
+	all := len(kubeProxyProfileNamespaceObjects(agent))
+	gated := credentialProxyProfileRead{config: kubeProxyProfileTestConfig(t, agent)}
+	withheld := gated
+	withheld.config.MaxLifetime.Value = "169h"
+	unreadable := credentialProxyProfileRead{err: errors.New("the profile configuration is unreadable")}
+
+	for _, step := range []struct {
+		name string
+		read credentialProxyProfileRead
+		want int
+	}{
+		{"a gate", gated, all},
+		{"an unreadable configuration", unreadable, all},
+		{"no profile identity", credentialProxyProfileRead{}, 0},
+		{"no profile identity again", credentialProxyProfileRead{}, 0},
+		{"an unreadable configuration with nothing there", unreadable, 0},
+		{"the gate back", gated, all},
+		{"a withheld gate", withheld, 0},
+		{"the gate back once more", gated, all},
+	} {
+		pass(step.read)
+		if got := present(); got != step.want {
+			t.Fatalf("after %s: %d of kube-proxy's objects in the profile namespace, want %d", step.name, got, step.want)
+		}
+	}
+
+	// Another agent's objects under the same names.
+	other := a2aTestAgent()
+	other.UID = "agent-uid"
+	foreign := []client.Object{
+		buildKubeProxyProfilePodReadRole(other),
+		buildKubeProxyProfilePodReadRoleBinding(other),
+		buildKubeProxyProfileCABundle(other, map[string]string{"ca.crt": "pem"}),
+	}
+	for _, obj := range foreign {
+		obj.SetLabels(map[string]string{labelInstance: "foreign-agent"})
+	}
+	scheme := setupScheme()
+	fcl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append([]client.Object{other}, foreign...)...).Build()
+	fr := &PlatformAgentReconciler{Client: fcl, Scheme: scheme}
+	fr.reconcileKubeProxyProfileObjects(ctx, other, kubeProxyProfileState{read: true})
+	for _, obj := range foreign {
+		if err := fcl.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+			t.Errorf("a foreign %T under kube-proxy's name was removed: %v", obj, err)
+		}
+	}
+}
+
+// With the profile configuration unreadable, a failure to read kube-proxy's
+// Deployment back (other than its absence) fails kube-proxy's reconcile for
+// the pass and applies nothing: rendering without the answer would either
+// drop a gate that is on or invent one.
+func TestAFailedReadBackOfKubeProxysDeploymentFailsThePass(t *testing.T) {
+	ctx := context.Background()
+	scheme := setupScheme()
+	agent := a2aTestAgent()
+	agent.UID = "agent-uid"
+	down := true
+	interceptors := fakeServerSideApplyInterceptors()
+	interceptors.Get = func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if _, isDeployment := obj.(*appsv1.Deployment); isDeployment && down && key.Name == kubeProxyName(agent) {
+			return apierrors.NewServiceUnavailable("the API server is unavailable")
+		}
+		return c.Get(ctx, key, obj, opts...)
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent).WithInterceptorFuncs(interceptors).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+	unreadable := credentialProxyProfileRead{err: errors.New("the profile configuration is unreadable")}
+	_, err := r.reconcileKubeProxy(ctx, agent, "", true, unreadable)
+	if err == nil || !apierrors.IsServiceUnavailable(err) {
+		t.Fatalf("reconcileKubeProxy returned %v, want the Deployment read's error", err)
+	}
+	down = false
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: kubeProxyName(agent)}, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
+		t.Errorf("kube-proxy's Deployment was applied without the read-back: %v", err)
+	}
+}
+
+// With the profile configuration unreadable, the gate variables on the live
+// Deployment are carried as they are, a partial or hand-edited set included:
+// the operator does not judge or repair them without the configuration. The
+// next readable pass renders the gate whole again.
+func TestAnUnreadablePassCarriesAHandEditedGateUnchanged(t *testing.T) {
+	ctx := context.Background()
+	agent := a2aTestAgent()
+	agent.UID = "agent-uid"
+	r, cl := kubeProxyProfileTestReconciler(agent, true)
+	readable := credentialProxyProfileRead{config: kubeProxyProfileTestConfig(t, agent)}
+	unreadable := credentialProxyProfileRead{err: errors.New("the profile configuration is unreadable")}
+	if _, err := r.reconcileKubeProxy(ctx, agent, "", true, readable); err != nil {
+		t.Fatal(err)
+	}
+	whole := kubeProxyLiveGateEnv(appliedKubeProxyDeployment(t, cl, agent))
+
+	// By hand: the audience removed and the lifetime changed.
+	const edited = "1h0m0s"
+	live := appliedKubeProxyDeployment(t, cl, agent)
+	container := &live.Spec.Template.Spec.Containers[0]
+	container.Env = slices.DeleteFunc(container.Env, func(e corev1.EnvVar) bool { return e.Name == credentialProxyProfileAudienceEnvVar })
+	for i := range container.Env {
+		if container.Env[i].Name == credentialProxyTaskCredentialMaxLifetimeEnvVar {
+			container.Env[i].Value = edited
+		}
+	}
+	if err := cl.Update(ctx, live); err != nil {
+		t.Fatal(err)
+	}
+	partial := kubeProxyLiveGateEnv(appliedKubeProxyDeployment(t, cl, agent))
+	if len(partial) != len(whole)-1 {
+		t.Fatalf("the hand edit left gate variables %+v", partial)
+	}
+
+	if _, err := r.reconcileKubeProxy(ctx, agent, "", true, unreadable); err != nil {
+		t.Fatal(err)
+	}
+	if got := kubeProxyLiveGateEnv(appliedKubeProxyDeployment(t, cl, agent)); !reflect.DeepEqual(got, partial) {
+		t.Errorf("an unreadable pass rendered gate variables %+v, want the live ones carried unchanged %+v", got, partial)
+	}
+	if _, err := r.reconcileKubeProxy(ctx, agent, "", true, readable); err != nil {
+		t.Fatal(err)
+	}
+	if got := kubeProxyLiveGateEnv(appliedKubeProxyDeployment(t, cl, agent)); !reflect.DeepEqual(got, whole) {
+		t.Errorf("a readable pass rendered gate variables %+v, want the whole gate %+v", got, whole)
 	}
 }

@@ -663,6 +663,13 @@ type PlatformAgentReconciler struct {
 	// a2aChartPodsWarning; cleared when the CR is deleted.
 	a2aChartPodsWarned sync.Map
 
+	// kubeProxyProfileObjectsAbsent records, per CR, that kube-proxy's
+	// objects in the profile namespace were found gone or removed while its
+	// gate was off, so the passes after it don't read for them again
+	// (reconcileKubeProxyProfileObjects). In memory: an operator restart
+	// looks once more.
+	kubeProxyProfileObjectsAbsent sync.Map
+
 	// sessionCapWarned records, per CR, the SessionCapFitted Warning last
 	// recorded (resolveA2ASessionCap), so a cap fitted to the same width
 	// warns once rather than on every pass. Keyed by ObjectKey, value the
@@ -1497,7 +1504,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// kube-proxy keeps the gate it is running with.
 	var brokerProfiles credentialProxyProfileRead
 	brokerProfiles.config, brokerProfiles.err = r.credentialProxyProfileConfigFor(ctx, renderAgent)
-	kubeProxyGate, err := r.reconcileKubeProxy(ctx, renderAgent, otlpEndpoint, otlpDisabled, brokerProfiles)
+	kubeProxyProfiles, err := r.reconcileKubeProxy(ctx, renderAgent, otlpEndpoint, otlpDisabled, brokerProfiles)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -1649,9 +1656,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// verifier, the provisioning Job and the tiers. Every install renders it.
 	a2aState, err := r.reconcileA2A(ctx, renderAgent, homeRec)
 	// kube-proxy's pod read and CA bundle copy in the profile namespace,
-	// after the pass that applies that namespace's fence, which they wait for
-	// as the broker's pod read does.
-	r.reconcileKubeProxyProfileObjects(ctx, renderAgent, kubeProxyGate)
+	// which wait for that namespace's fence as the broker's pod read does, on
+	// the reading of the fence kube-proxy's policy took above.
+	r.reconcileKubeProxyProfileObjects(ctx, renderAgent, kubeProxyProfiles)
 	// The A2A stack ran on the render copy and recorded what it resolved in
 	// that copy's status: the bus's server count, a migration's run record
 	// and its phases, the conditions it sets directly. The status writers
@@ -2016,6 +2023,7 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 		if err := r.deleteKubeProxyProfileNamespace(ctx, agent); err != nil {
 			r.profileNamespaceFailure(ctx, agent, "delete kube-proxy's pod-read Role or CA bundle copy on deletion", err)
 		}
+		r.kubeProxyProfileObjectsAbsent.Delete(client.ObjectKeyFromObject(agent))
 		// The profile tiers' inference gateway keys there go too: nothing
 		// else reclaims them. The ones in the agent's namespace go with
 		// their owner reference.

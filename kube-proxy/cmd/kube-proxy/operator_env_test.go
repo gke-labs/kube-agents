@@ -39,10 +39,11 @@ type operatorEnvFixture struct {
 // Every environment the operator renders for kube-proxy starts the binary, and every one
 // the operator withholds is one the binary refuses: through options and the server's own
 // startup checks (proxyserver.NewHandler), on the process environment, as main runs them.
-// The operator's guard is a copy of these startup rules in another module; this fixture is
-// what keeps the copy and the rules together, so a rule added here without the guard
-// fails this test on a "starts" case, and a guard stricter than the binary fails it on a
-// "withheld" one.
+// The operator's guard is a copy of these startup rules in another module, and this
+// fixture holds the copy and the rules together for the cases it lists, no further: a
+// startup rule added here that refuses a listed "starts" environment fails this test, and
+// so does a listed "withheld" environment the binary starts on. A rule or a guard branch
+// no case exercises is not checked, so each new one needs a case in the fixture.
 func TestTheBinaryStartsOnExactlyWhatTheOperatorRenders(t *testing.T) {
 	raw, err := os.ReadFile(operatorGateEnvFixture)
 	if err != nil {

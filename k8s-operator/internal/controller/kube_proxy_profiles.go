@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nkeys"
@@ -76,6 +77,17 @@ var kubeProxyGateEnvVars = []string{
 // accepts: taskgate's serviceAccountUser.
 var kubeProxyWorkerUser = regexp.MustCompile(`\Asystem:serviceaccount:[a-z0-9]([a-z0-9-]*[a-z0-9])?:[a-z0-9]([a-z0-9.-]*[a-z0-9])?\z`)
 
+// kubeProxyProfileState is what one pass of reconcileKubeProxy rendered for
+// profiles: the gate it rendered from (the zero value when it rendered none,
+// or carried the live Deployment's over a failed read), whether the profile
+// configuration was read at all, and whether the profile namespace's fence
+// was in place when kube-proxy's policy was rendered.
+type kubeProxyProfileState struct {
+	gate   credentialProxyProfileConfig
+	read   bool
+	fenced bool
+}
+
 // kubeProxyProfileEnv is the task credential gate's environment on kube-proxy:
 // the broker's profile-role variables, unchanged. The binary reads those four
 // and no other for the gate, and takes the profile audience's callers from the
@@ -95,9 +107,12 @@ func kubeProxyProfileEnv(gate credentialProxyProfileConfig) []corev1.EnvVar {
 // with it, and a CRD edited or older than this operator can admit what the
 // current one refuses.
 func kubeProxyProfileGateProblem(agent *agentv1alpha1.PlatformAgent, c credentialProxyProfileConfig) string {
-	own := map[string]string{
-		kubeProxyAllowedCaller(agent): "CREDENTIAL_PROXY_ALLOWED_CALLERS",
-		a2aSessionBrokerCaller(agent): "CREDENTIAL_PROXY_SESSION_CALLERS",
+	own := map[string]string{kubeProxyAllowedCaller(agent): "CREDENTIAL_PROXY_ALLOWED_CALLERS"}
+	// The session callers reach the binary only under the session pods'
+	// cluster view (buildKubeProxyDeploymentWithGateEnv); without it the
+	// session ServiceAccount is no caller of kube-proxy's to collide with.
+	if a2aSessionClusterViewEnabled(agent) {
+		own[a2aSessionBrokerCaller(agent)] = "CREDENTIAL_PROXY_SESSION_CALLERS"
 	}
 	for _, id := range c.Identities {
 		if list, taken := own[id.ServiceAccount]; taken {
@@ -113,8 +128,10 @@ func kubeProxyProfileGateProblem(agent *agentv1alpha1.PlatformAgent, c credentia
 	if c.TaskSigningPublic != "" && !nkeys.IsValidPublicClusterKey(c.TaskSigningPublic) {
 		return "the task-signing public key is not a cluster public key (C...)"
 	}
-	if c.MaxLifetime.Name != "" {
-		lifetime, err := time.ParseDuration(c.MaxLifetime.Value)
+	// As taskgate.ParseMaxLifetime reads it: surrounding space is trimmed, and
+	// blank is the binary's default.
+	if value := strings.TrimSpace(c.MaxLifetime.Value); c.MaxLifetime.Name != "" && value != "" {
+		lifetime, err := time.ParseDuration(value)
 		if err != nil || lifetime <= 0 || lifetime > kubeProxyTaskLifetimeCeiling {
 			return fmt.Sprintf("%s=%q is not a duration above zero and at most %s", c.MaxLifetime.Name, c.MaxLifetime.Value, kubeProxyTaskLifetimeCeiling)
 		}
@@ -257,21 +274,38 @@ func buildKubeProxyProfileCABundle(agent *agentv1alpha1.PlatformAgent, data map[
 	}
 }
 
-// reconcileKubeProxyProfileObjects applies kube-proxy's objects in the profile
-// namespace when gate renders and that namespace is fenced, the rule the
-// broker's pod read there follows (reconcileCredentialBrokerProfilePodRead).
+// reconcileKubeProxyProfileObjects keeps kube-proxy's objects in the profile
+// namespace in step with state, what reconcileKubeProxy rendered this pass:
+//
+//   - a gate and the fence: applied, the rule the broker's pod read there
+//     follows (reconcileCredentialBrokerProfilePodRead);
+//   - a gate before the fence: left as they are;
+//   - the profile configuration read and no gate (no profile identity, or a
+//     withheld gate): removed, so no pod read outlives the workers it was for
+//     and no CA copy sits there going stale. Once they are gone the passes
+//     after don't look again (kubeProxyProfileObjectsAbsent);
+//   - the profile configuration unreadable: left as they are, as the gate is.
+//
 // A failure is the profile namespace's: logged, written as an Event, and no
 // cost to the agent's own namespace (profileNamespaceFailure).
-func (r *PlatformAgentReconciler) reconcileKubeProxyProfileObjects(ctx context.Context, agent *agentv1alpha1.PlatformAgent, gate credentialProxyProfileConfig) {
-	if !gate.enabled() {
-		return
-	}
-	fenced, err := r.profileFenced(ctx, agent)
-	if err == nil && fenced {
-		err = r.reconcileKubeProxyProfileNamespace(ctx, agent)
-	}
-	if err != nil {
-		r.profileNamespaceFailure(ctx, agent, "apply kube-proxy's pod-read Role or CA bundle copy", err)
+func (r *PlatformAgentReconciler) reconcileKubeProxyProfileObjects(ctx context.Context, agent *agentv1alpha1.PlatformAgent, state kubeProxyProfileState) {
+	key := client.ObjectKeyFromObject(agent)
+	switch {
+	case !state.read:
+	case !state.gate.enabled():
+		if _, absent := r.kubeProxyProfileObjectsAbsent.Load(key); absent {
+			return
+		}
+		if err := r.deleteKubeProxyProfileNamespace(ctx, agent); err != nil {
+			r.profileNamespaceFailure(ctx, agent, "delete kube-proxy's pod-read Role or CA bundle copy", err)
+			return
+		}
+		r.kubeProxyProfileObjectsAbsent.Store(key, true)
+	case state.fenced:
+		r.kubeProxyProfileObjectsAbsent.Delete(key)
+		if err := r.reconcileKubeProxyProfileNamespace(ctx, agent); err != nil {
+			r.profileNamespaceFailure(ctx, agent, "apply kube-proxy's pod-read Role or CA bundle copy", err)
+		}
 	}
 }
 
@@ -304,8 +338,8 @@ func (r *PlatformAgentReconciler) reconcileKubeProxyProfileNamespace(ctx context
 // deleteKubeProxyProfileNamespace removes kube-proxy's pod-read Role and
 // binding and its CA bundle copy from the profile namespace, each only if it
 // carries this agent's labels. On PlatformAgent deletion, as the broker's
-// pod-read pair goes (deleteCredentialBrokerProfilePodRead): nothing owns
-// them. Read uncached: Role is a kind this controller doesn't watch.
+// pod-read pair goes (deleteCredentialBrokerProfilePodRead), and when the
+// gate goes off (reconcileKubeProxyProfileObjects): nothing owns them. Read uncached: Role is a kind this controller doesn't watch.
 func (r *PlatformAgentReconciler) deleteKubeProxyProfileNamespace(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
 	namespace := profileNamespaceName(agent)
 	for _, owned := range []struct {

@@ -1,9 +1,10 @@
 {
-  "description": "kube-proxy's caller and task credential gate environment as the operator renders it for PlatformAgent test-agent in namespace test-ns with the session pods' cluster view on. Each case holds the profile configuration it is rendered from, the environment, and whether the kube-proxy binary starts on it. A withheld case is the environment the operator would render if it did not withhold the gate. k8s-operator/internal/controller/kube_proxy_profiles_test.go holds the operator's renderer and its withhold guard to this file; kube-proxy/cmd/kube-proxy/operator_env_test.go holds the binary's startup to it.",
+  "description": "kube-proxy's caller and task credential gate environment as the operator renders it for PlatformAgent test-agent in namespace test-ns, with the session pods' cluster view on or off (sessionView). Each case holds the profile configuration it is rendered from (maxLifetime null renders no lifetime variable), the environment, and whether the kube-proxy binary starts on it. A withheld case is the environment the operator would render if it did not withhold the gate. k8s-operator/internal/controller/kube_proxy_profiles_test.go holds the operator's renderer and its withhold guard to this file; kube-proxy/cmd/kube-proxy/operator_env_test.go holds the binary's startup to it. The file pins the two for the cases it lists and no others: a new branch in the operator's guard, or a new startup rule in the binary, needs a case here.",
   "cases": [
     {
       "name": "no profile identity",
       "outcome": "starts",
+      "sessionView": true,
       "identities": [],
       "signingKey": "CCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPA2ZU",
       "maxLifetime": "6h0m0s",
@@ -17,6 +18,7 @@
     {
       "name": "identities, one key, the install's lifetime",
       "outcome": "starts",
+      "sessionView": true,
       "identities": [
         {
           "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-read",
@@ -45,6 +47,7 @@
     {
       "name": "identities and no signing key",
       "outcome": "starts",
+      "sessionView": true,
       "identities": [
         {
           "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-read",
@@ -72,6 +75,35 @@
     {
       "name": "identities and no lifetime",
       "outcome": "starts",
+      "sessionView": true,
+      "identities": [
+        {
+          "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-read",
+          "profile": "auditor",
+          "tier": "read"
+        },
+        {
+          "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-unattended",
+          "profile": "auditor",
+          "tier": "unattended"
+        }
+      ],
+      "signingKey": "CCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPA2ZU",
+      "maxLifetime": null,
+      "env": {
+        "CREDENTIAL_PROXY_AUDIENCE": "kubeagents-credential-proxy",
+        "CREDENTIAL_PROXY_ALLOWED_CALLERS": "system:serviceaccount:test-ns:test-agent-shell",
+        "CREDENTIAL_PROXY_SESSION_AUDIENCE": "kubeagents-credential-proxy-session",
+        "CREDENTIAL_PROXY_SESSION_CALLERS": "system:serviceaccount:test-ns:test-agent-a2a-session",
+        "CREDENTIAL_PROXY_PROFILE_AUDIENCE": "kubeagents-credential-proxy-profile",
+        "CREDENTIAL_PROXY_PROFILE_IDENTITIES": "{\"system:serviceaccount:test-ns-profiles:agentprofile-auditor-read\":{\"profile\":\"auditor\",\"tier\":\"read\"},\"system:serviceaccount:test-ns-profiles:agentprofile-auditor-unattended\":{\"profile\":\"auditor\",\"tier\":\"unattended\"}}",
+        "A2A_TASK_SIGNING_PUBLIC_KEYS": "CCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPA2ZU"
+      }
+    },
+    {
+      "name": "a blank lifetime",
+      "outcome": "starts",
+      "sessionView": true,
       "identities": [
         {
           "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-read",
@@ -93,12 +125,43 @@
         "CREDENTIAL_PROXY_SESSION_CALLERS": "system:serviceaccount:test-ns:test-agent-a2a-session",
         "CREDENTIAL_PROXY_PROFILE_AUDIENCE": "kubeagents-credential-proxy-profile",
         "CREDENTIAL_PROXY_PROFILE_IDENTITIES": "{\"system:serviceaccount:test-ns-profiles:agentprofile-auditor-read\":{\"profile\":\"auditor\",\"tier\":\"read\"},\"system:serviceaccount:test-ns-profiles:agentprofile-auditor-unattended\":{\"profile\":\"auditor\",\"tier\":\"unattended\"}}",
-        "A2A_TASK_SIGNING_PUBLIC_KEYS": "CCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPA2ZU"
+        "A2A_TASK_SIGNING_PUBLIC_KEYS": "CCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPA2ZU",
+        "A2A_TASK_CREDENTIAL_MAX_LIFETIME": ""
+      }
+    },
+    {
+      "name": "a lifetime padded with spaces",
+      "outcome": "starts",
+      "sessionView": true,
+      "identities": [
+        {
+          "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-read",
+          "profile": "auditor",
+          "tier": "read"
+        },
+        {
+          "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-unattended",
+          "profile": "auditor",
+          "tier": "unattended"
+        }
+      ],
+      "signingKey": "CCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPA2ZU",
+      "maxLifetime": " 6h0m0s ",
+      "env": {
+        "CREDENTIAL_PROXY_AUDIENCE": "kubeagents-credential-proxy",
+        "CREDENTIAL_PROXY_ALLOWED_CALLERS": "system:serviceaccount:test-ns:test-agent-shell",
+        "CREDENTIAL_PROXY_SESSION_AUDIENCE": "kubeagents-credential-proxy-session",
+        "CREDENTIAL_PROXY_SESSION_CALLERS": "system:serviceaccount:test-ns:test-agent-a2a-session",
+        "CREDENTIAL_PROXY_PROFILE_AUDIENCE": "kubeagents-credential-proxy-profile",
+        "CREDENTIAL_PROXY_PROFILE_IDENTITIES": "{\"system:serviceaccount:test-ns-profiles:agentprofile-auditor-read\":{\"profile\":\"auditor\",\"tier\":\"read\"},\"system:serviceaccount:test-ns-profiles:agentprofile-auditor-unattended\":{\"profile\":\"auditor\",\"tier\":\"unattended\"}}",
+        "A2A_TASK_SIGNING_PUBLIC_KEYS": "CCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPA2ZU",
+        "A2A_TASK_CREDENTIAL_MAX_LIFETIME": " 6h0m0s "
       }
     },
     {
       "name": "the lifetime at the binary's ceiling",
       "outcome": "starts",
+      "sessionView": true,
       "identities": [
         {
           "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-read",
@@ -125,8 +188,80 @@
       }
     },
     {
+      "name": "no profile identity, session view off",
+      "outcome": "starts",
+      "sessionView": false,
+      "identities": [],
+      "signingKey": "CCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPA2ZU",
+      "maxLifetime": "6h0m0s",
+      "env": {
+        "CREDENTIAL_PROXY_AUDIENCE": "kubeagents-credential-proxy",
+        "CREDENTIAL_PROXY_ALLOWED_CALLERS": "system:serviceaccount:test-ns:test-agent-shell"
+      }
+    },
+    {
+      "name": "identities, session view off",
+      "outcome": "starts",
+      "sessionView": false,
+      "identities": [
+        {
+          "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-read",
+          "profile": "auditor",
+          "tier": "read"
+        },
+        {
+          "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-unattended",
+          "profile": "auditor",
+          "tier": "unattended"
+        }
+      ],
+      "signingKey": "CCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPA2ZU",
+      "maxLifetime": "6h0m0s",
+      "env": {
+        "CREDENTIAL_PROXY_AUDIENCE": "kubeagents-credential-proxy",
+        "CREDENTIAL_PROXY_ALLOWED_CALLERS": "system:serviceaccount:test-ns:test-agent-shell",
+        "CREDENTIAL_PROXY_PROFILE_AUDIENCE": "kubeagents-credential-proxy-profile",
+        "CREDENTIAL_PROXY_PROFILE_IDENTITIES": "{\"system:serviceaccount:test-ns-profiles:agentprofile-auditor-read\":{\"profile\":\"auditor\",\"tier\":\"read\"},\"system:serviceaccount:test-ns-profiles:agentprofile-auditor-unattended\":{\"profile\":\"auditor\",\"tier\":\"unattended\"}}",
+        "A2A_TASK_SIGNING_PUBLIC_KEYS": "CCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPA2ZU",
+        "A2A_TASK_CREDENTIAL_MAX_LIFETIME": "6h0m0s"
+      }
+    },
+    {
+      "name": "a worker that is the session ServiceAccount, session view off",
+      "outcome": "starts",
+      "sessionView": false,
+      "identities": [
+        {
+          "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-read",
+          "profile": "auditor",
+          "tier": "read"
+        },
+        {
+          "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-unattended",
+          "profile": "auditor",
+          "tier": "unattended"
+        },
+        {
+          "serviceAccount": "system:serviceaccount:test-ns:test-agent-a2a-session",
+          "profile": "auditor",
+          "tier": "read"
+        }
+      ],
+      "signingKey": "CCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPA2ZU",
+      "maxLifetime": "6h0m0s",
+      "env": {
+        "CREDENTIAL_PROXY_AUDIENCE": "kubeagents-credential-proxy",
+        "CREDENTIAL_PROXY_ALLOWED_CALLERS": "system:serviceaccount:test-ns:test-agent-shell",
+        "CREDENTIAL_PROXY_PROFILE_AUDIENCE": "kubeagents-credential-proxy-profile",
+        "CREDENTIAL_PROXY_PROFILE_IDENTITIES": "{\"system:serviceaccount:test-ns-profiles:agentprofile-auditor-read\":{\"profile\":\"auditor\",\"tier\":\"read\"},\"system:serviceaccount:test-ns-profiles:agentprofile-auditor-unattended\":{\"profile\":\"auditor\",\"tier\":\"unattended\"},\"system:serviceaccount:test-ns:test-agent-a2a-session\":{\"profile\":\"auditor\",\"tier\":\"read\"}}",
+        "A2A_TASK_SIGNING_PUBLIC_KEYS": "CCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPA2ZU",
+        "A2A_TASK_CREDENTIAL_MAX_LIFETIME": "6h0m0s"
+      }
+    },
+    {
       "name": "a worker that is kube-proxy's own allowed caller",
       "outcome": "withheld",
+      "sessionView": true,
       "identities": [
         {
           "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-read",
@@ -158,8 +293,41 @@
       }
     },
     {
+      "name": "a worker that is kube-proxy's own allowed caller, session view off",
+      "outcome": "withheld",
+      "sessionView": false,
+      "identities": [
+        {
+          "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-read",
+          "profile": "auditor",
+          "tier": "read"
+        },
+        {
+          "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-unattended",
+          "profile": "auditor",
+          "tier": "unattended"
+        },
+        {
+          "serviceAccount": "system:serviceaccount:test-ns:test-agent-shell",
+          "profile": "auditor",
+          "tier": "read"
+        }
+      ],
+      "signingKey": "CCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPA2ZU",
+      "maxLifetime": "6h0m0s",
+      "env": {
+        "CREDENTIAL_PROXY_AUDIENCE": "kubeagents-credential-proxy",
+        "CREDENTIAL_PROXY_ALLOWED_CALLERS": "system:serviceaccount:test-ns:test-agent-shell",
+        "CREDENTIAL_PROXY_PROFILE_AUDIENCE": "kubeagents-credential-proxy-profile",
+        "CREDENTIAL_PROXY_PROFILE_IDENTITIES": "{\"system:serviceaccount:test-ns-profiles:agentprofile-auditor-read\":{\"profile\":\"auditor\",\"tier\":\"read\"},\"system:serviceaccount:test-ns-profiles:agentprofile-auditor-unattended\":{\"profile\":\"auditor\",\"tier\":\"unattended\"},\"system:serviceaccount:test-ns:test-agent-shell\":{\"profile\":\"auditor\",\"tier\":\"read\"}}",
+        "A2A_TASK_SIGNING_PUBLIC_KEYS": "CCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPA2ZU",
+        "A2A_TASK_CREDENTIAL_MAX_LIFETIME": "6h0m0s"
+      }
+    },
+    {
       "name": "a worker that is the session caller",
       "outcome": "withheld",
+      "sessionView": true,
       "identities": [
         {
           "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-read",
@@ -193,6 +361,7 @@
     {
       "name": "a key that is not a ServiceAccount user",
       "outcome": "withheld",
+      "sessionView": true,
       "identities": [
         {
           "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-read",
@@ -226,6 +395,7 @@
     {
       "name": "a dotted profile name",
       "outcome": "withheld",
+      "sessionView": true,
       "identities": [
         {
           "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-read",
@@ -259,6 +429,7 @@
     {
       "name": "an empty tier",
       "outcome": "withheld",
+      "sessionView": true,
       "identities": [
         {
           "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-read",
@@ -292,6 +463,7 @@
     {
       "name": "a signing key that is not a cluster public key",
       "outcome": "withheld",
+      "sessionView": true,
       "identities": [
         {
           "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-read",
@@ -320,6 +492,7 @@
     {
       "name": "a lifetime above the binary's ceiling",
       "outcome": "withheld",
+      "sessionView": true,
       "identities": [
         {
           "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-read",
@@ -348,6 +521,7 @@
     {
       "name": "a zero lifetime",
       "outcome": "withheld",
+      "sessionView": true,
       "identities": [
         {
           "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-read",
@@ -376,6 +550,7 @@
     {
       "name": "a lifetime that is not a duration",
       "outcome": "withheld",
+      "sessionView": true,
       "identities": [
         {
           "serviceAccount": "system:serviceaccount:test-ns-profiles:agentprofile-auditor-read",
