@@ -2384,6 +2384,10 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 		Backend:    g.backend,
 		InjectOnly: g.backend == injectBackend,
 		Grace:      g.cfg.FirstEventGrace,
+		Route:      "platform",
+	}
+	if g.cfg.DefaultAddressee == RouteSession {
+		state.Route = RouteSession
 	}
 	rec, err := g.reg.Get(ctx, key)
 	if err != nil {
@@ -2550,6 +2554,7 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 		state.Usage, state.ChildUsage, state.UsagePartial = g.chainUsage(ctx, rec, taskID, read, readTask)
 	}
 	state.ChildAddressees = chainChildAddressees(rec, taskID)
+	state.SessionPod = turnSessionPod(rec, taskID)
 	state.ChildCount = chainChildCount(rec, taskID)
 	// A session turn whose request minted no child: its own completed is
 	// the hand-off line, and the observers were told the root failed with
@@ -2636,6 +2641,38 @@ func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, re
 // profile's own name, or platform), once each, in the record's order, which is the order
 // they were delegated. Empty, not nil, when the chain delegated nothing, so
 // the wire tells "none" from "unknown"; nil only when taskID is unknown.
+// turnSessionPod is the session pod that ran taskID, a task rec owns: the
+// record's pod when the turn's latest front-door task was published to it,
+// "" when it went elsewhere (the platform, or a pod the conversation has
+// since replaced), and nil for a task rec doesn't own, so a read never yields
+// a pod for another conversation's task (#7653).
+//
+// A delegation chain's root is read for the whole turn, and its wake can run
+// on a fresh pod when it can't reuse the live one (startWake,
+// freshIncarnation): the root stays addressed to the old pod. So for a root
+// the front-door task is its chain's last wake when there is one, as the
+// probe's own stream read follows the chain (chainLast); a child never runs
+// on the session pod, and is compared as itself.
+func turnSessionPod(rec *SessionRecord, taskID string) *string {
+	ref, ok := rec.TaskRefFor(taskID)
+	if !ok {
+		return nil
+	}
+	front := ref
+	if ref.rootID() == ref.ID {
+		for _, t := range rec.Tasks {
+			if t.Role == taskRoleWake && t.rootID() == ref.ID {
+				front = t
+			}
+		}
+	}
+	pod := ""
+	if rec.PodName != "" && front.Addressee == rec.PodName {
+		pod = rec.PodName
+	}
+	return &pod
+}
+
 func chainChildAddressees(rec *SessionRecord, taskID string) []string {
 	ref, ok := rec.TaskRefFor(taskID)
 	if !ok {
