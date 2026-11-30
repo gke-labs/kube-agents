@@ -737,9 +737,13 @@ history, and no caller can name a smaller one. `submit-suggestion prepare
 after the copy comes down, and it refuses the base itself as that name. A
 branch with an open proposal holds the base's history and its own revisions.
 
-So a base whose history is over the bundle ceiling is refused with
-`BUNDLE_TOO_LARGE`, and the refusal names the step a person can take, since
-nothing in the request makes the bundle smaller. The refusal's text:
+Today, on `main`, a base whose history is over the bundle ceiling is refused
+with `BUNDLE_TOO_LARGE`, and the refusal reads "`<repository>`'s history is
+`<size>` bytes, over the `<ceiling>`-byte ceiling. Name a `branch` to fetch one
+line of development.", a step the submit path cannot take for a new change.
+
+The design, not on `main` yet: the refusal names the step a person can take,
+since nothing in the request makes the bundle smaller. Its new text:
 
 ```text
 <repository>'s history on <branch> is <size> bytes, over the <ceiling>-byte ceiling for a working copy. An admin can raise the ceiling: set CREDENTIAL_PROXY_MAX_BUNDLE_BYTES in spec.deployment.env of the PlatformAgent (the chart value platformAgent.deployment.env).
@@ -757,8 +761,10 @@ whether or not the request names a `branch`: with none it clones the pinned
 base, else the branch the remote's `HEAD` points at. The other branches are
 never in the bundle, so fetching them spends disk, time and room under the
 clone ceiling on revisions no caller receives. A repository whose branches
-together pass the clone ceiling, with a base that fits, then gets a working
-copy. The bundle is the same either way. With that clone a `branch` makes
+together pass the clone ceiling then gets a working copy, if its base alone
+fits under the clone ceiling and under the bundle ceiling. The bundle is the
+same either way, so a base over the bundle ceiling still needs the setting.
+With that clone a `branch` makes
 nothing smaller, so `CLONE_TOO_LARGE` on `clone` names
 `CREDENTIAL_PROXY_MAX_CLONE_BYTES` in place of a `branch`, and the refusal of a
 `depth` drops the same advice. A pinned base the remote lacks is still refused
@@ -767,11 +773,9 @@ remote, the single-branch clone fails on the missing branch, and that failure
 is read as the missing base. The test that goes with it: a clone with no
 `branch` fetches one branch.
 
-`main` has none of this section's changes yet. Its `BUNDLE_TOO_LARGE` on
-`clone` reads "`<repository>`'s history is `<size>` bytes, over the
-`<ceiling>`-byte ceiling. Name a `branch` to fetch one line of development.",
-a step the submit path cannot take for a new change. Its clone fetches every
-branch when no `branch` is named. And the tests above are not written.
+`main` has none of this section's changes yet. Its refusal reads as quoted
+above, its clone fetches every branch when no `branch` is named, and the tests
+above are not written.
 
 ### One git in the sandbox
 
