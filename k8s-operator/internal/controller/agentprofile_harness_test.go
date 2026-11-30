@@ -28,8 +28,8 @@ func TestAProfilesHarnessTypeReachesItsWorkersOnlyWhenSet(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			p := testAgentProfile(agent.Namespace, "auditor", func(p *agentv1alpha1.AgentProfile) { p.Spec.Harness.Type = c.harness })
-			pool := buildProfilePool(agent, &p, "read", agentProfileServiceAccountName(&p, "read"), true)
-			job := buildProfileJobTemplateAt(agent, &p, "read", true, "")
+			pool := buildProfilePool(agent, &p, "read", agentProfileServiceAccountName(&p, "read"), true, nil)
+			job := buildProfileJobTemplateAt(agent, &p, "read", true, "", nil)
 			for kind, spec := range map[string]corev1.PodSpec{"pool": pool.Spec.Template.Spec, "job": job.Spec} {
 				var got string
 				var set, unisolatedSet bool

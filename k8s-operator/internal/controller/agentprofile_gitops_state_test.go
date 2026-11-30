@@ -1,0 +1,179 @@
+package controller
+
+import (
+	"context"
+	"testing"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+const (
+	gitopsStateTestManaged = `[{"type":"github","url":"https://github.com/acme/gitops"},{"type":"github","url":"https://github.com/acme/apps"}]`
+	gitopsStateTestGitOps  = `{"type":"github","url":"https://github.com/acme/gitops"}`
+)
+
+// gitopsStateEnvOf is the worker container's gitops-state variables, by name.
+func gitopsStateEnvOf(t *testing.T, spec corev1.PodSpec) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, e := range spec.Containers[0].Env {
+		for _, k := range profileWorkerGitopsStateEnvNames {
+			if e.Name == k.env {
+				out[e.Name] = e.Value
+			}
+		}
+	}
+	return out
+}
+
+// A profile worker has no state mount and no kubectl read, so it gets the
+// gitops-state keys its report store key is resolved from as environment
+// (gke-labs/kube-agents#7632): the three keys, verbatim, in both the pool's
+// pod and the Job's; context_repos and any other key stay off; and a key
+// that is absent or blank renders no variable, so a ConfigMap that holds
+// none renders the pod as before.
+func TestTheWorkerPodCarriesTheGitopsStateItsStoreKeyNeeds(t *testing.T) {
+	agent := a2aTestAgent()
+	profile := testAgentProfile(agent.Namespace, "auditor")
+	full := map[string]string{
+		gitopsStateManagedReposKey: gitopsStateTestManaged,
+		gitopsStateGitOpsRepoKey:   gitopsStateTestGitOps,
+		gitopsStateGitHubHostKey:   "ghe.example.com",
+		gitopsStateContextReposKey: `[{"type":"github","url":"https://github.com/acme/docs"}]`,
+		"something_else":           "x",
+	}
+	want := map[string]string{
+		"GITOPS_STATE_MANAGED_REPOS": gitopsStateTestManaged,
+		"GITOPS_STATE_GITOPS_REPO":   gitopsStateTestGitOps,
+		"GITOPS_STATE_GITHUB_HOST":   "ghe.example.com",
+	}
+	for _, mode := range []profileWorkerMode{profileWorkerPool, profileWorkerOneShot} {
+		spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", mode, false, full)
+		got := gitopsStateEnvOf(t, spec)
+		if len(got) != len(want) {
+			t.Errorf("mode %v: gitops-state env %v, want %v", mode, got, want)
+		}
+		for k, v := range want {
+			if got[k] != v {
+				t.Errorf("mode %v: %s=%q, want %q", mode, k, got[k], v)
+			}
+		}
+		for _, e := range spec.Containers[0].Env {
+			if e.Value == full[gitopsStateContextReposKey] || e.Value == "x" {
+				t.Errorf("mode %v: %s carries a key the store key doesn't read", mode, e.Name)
+			}
+		}
+	}
+	pool := buildProfilePool(agent, &profile, "read", "agentprofile-auditor-read", false, full)
+	job := buildProfileJobTemplateAt(agent, &profile, "read", false, "", full)
+	for name, spec := range map[string]corev1.PodSpec{"pool": pool.Spec.Template.Spec, "Job template": job.Spec} {
+		if got := gitopsStateEnvOf(t, spec)["GITOPS_STATE_MANAGED_REPOS"]; got != gitopsStateTestManaged {
+			t.Errorf("the %s: GITOPS_STATE_MANAGED_REPOS=%q, want the ConfigMap's list", name, got)
+		}
+	}
+
+	bare := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false, nil)
+	for name, state := range map[string]map[string]string{
+		"no ConfigMap":       nil,
+		"no keys":            {},
+		"blank keys":         {gitopsStateManagedReposKey: "", gitopsStateGitOpsRepoKey: "  ", gitopsStateGitHubHostKey: ""},
+		"context_repos only": {gitopsStateContextReposKey: `[{"type":"github","url":"https://github.com/acme/docs"}]`},
+	} {
+		spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false, state)
+		if got := gitopsStateEnvOf(t, spec); len(got) != 0 {
+			t.Errorf("%s: gitops-state env %v, want none", name, got)
+		}
+		if len(spec.Containers[0].Env) != len(bare.Containers[0].Env) {
+			t.Errorf("%s: the pod's env differs from one rendered with no state", name)
+		}
+	}
+	only := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false,
+		map[string]string{gitopsStateManagedReposKey: gitopsStateTestManaged})
+	if got := gitopsStateEnvOf(t, only); len(got) != 1 || got["GITOPS_STATE_MANAGED_REPOS"] != gitopsStateTestManaged {
+		t.Errorf("managed_repos alone renders %v, want that one variable", got)
+	}
+}
+
+// Both renderings of a profile worker, the warm pool and the Job template,
+// take the gitops state from the live ConfigMap, repositories the reconcile
+// merged in since the seed included, and the next pass after the ConfigMap
+// changes renders the change into both. With no ConfigMap neither carries
+// any.
+func TestBothWorkerRendersTakeTheLiveGitopsState(t *testing.T) {
+	agent := a2aTestAgent()
+	live := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: agent.Name + gitopsStateConfigMapSuffix, Namespace: agent.Namespace},
+		Data: map[string]string{
+			gitopsStateManagedReposKey: gitopsStateTestManaged,
+			gitopsStateGitOpsRepoKey:   gitopsStateTestGitOps,
+		},
+	}
+	r, c := jobTemplateTestReconciler(t, agent, live)
+	ctx := context.Background()
+	profiles := []agentv1alpha1.AgentProfile{unattendedProfile(agent, "tse")}
+	pns := profileNamespaceName(agent)
+	renders := func() map[string]corev1.PodSpec {
+		t.Helper()
+		if profileErr, err := r.reconcileA2ADispatcher(ctx, agent, profiles, true); err != nil || profileErr != nil {
+			t.Fatalf("reconcile: %v / %v", err, profileErr)
+		}
+		var pool appsv1.Deployment
+		if err := c.Get(ctx, types.NamespacedName{Namespace: pns, Name: profilePoolName("tse", agentv1alpha1.AgentProfileTierRead)}, &pool); err != nil {
+			t.Fatalf("the read tier's warm pool: %v", err)
+		}
+		out := map[string]corev1.PodSpec{"pool": pool.Spec.Template.Spec}
+		for _, name := range []string{dispatchJobTemplatePrefix + "tse", dispatchJobTierTemplatePrefix + "tse.read"} {
+			var param agentv1alpha1.DispatchJobTemplate
+			if err := c.Get(ctx, types.NamespacedName{Namespace: pns, Name: name}, &param); err != nil {
+				t.Fatalf("the param %s: %v", name, err)
+			}
+			held, ok := dispatchJobParamTemplate(&param)
+			if !ok {
+				t.Fatalf("%s holds no template", name)
+			}
+			out[name] = held.Spec
+		}
+		return out
+	}
+	check := func(stage string, want map[string]string) {
+		t.Helper()
+		for name, spec := range renders() {
+			got := gitopsStateEnvOf(t, spec)
+			if len(got) != len(want) {
+				t.Errorf("%s: the %s carries %v, want %v", stage, name, got, want)
+				continue
+			}
+			for k, v := range want {
+				if got[k] != v {
+					t.Errorf("%s: the %s has %s=%q, want %q", stage, name, k, got[k], v)
+				}
+			}
+		}
+	}
+
+	check("first pass", map[string]string{
+		"GITOPS_STATE_MANAGED_REPOS": gitopsStateTestManaged,
+		"GITOPS_STATE_GITOPS_REPO":   gitopsStateTestGitOps,
+	})
+
+	// A repository registered since, and the gitops role gone.
+	added := `[{"type":"github","url":"https://github.com/acme/gitops"},{"type":"github","url":"https://github.com/acme/apps"},{"type":"github","url":"https://github.com/acme/infra"}]`
+	if err := c.Get(ctx, types.NamespacedName{Namespace: live.Namespace, Name: live.Name}, live); err != nil {
+		t.Fatal(err)
+	}
+	live.Data = map[string]string{gitopsStateManagedReposKey: added}
+	if err := c.Update(ctx, live); err != nil {
+		t.Fatal(err)
+	}
+	check("after the ConfigMap changed", map[string]string{"GITOPS_STATE_MANAGED_REPOS": added})
+
+	if err := c.Delete(ctx, live); err != nil {
+		t.Fatal(err)
+	}
+	check("with no ConfigMap", map[string]string{})
+}

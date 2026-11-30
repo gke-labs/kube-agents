@@ -426,7 +426,7 @@ func TestJobTemplatesCarryTheirTiersKey(t *testing.T) {
 	profile := testAgentProfile(agent.Namespace, "auditor", func(p *agentv1alpha1.AgentProfile) {
 		p.Spec.AllowedTiers = []string{agentv1alpha1.AgentProfileTierRead, agentv1alpha1.AgentProfileTierUnattended}
 	})
-	templates := dispatchJobTemplates(agent, []agentv1alpha1.AgentProfile{profile}, false, "")
+	templates := dispatchJobTemplates(agent, []agentv1alpha1.AgentProfile{profile}, false, "", nil)
 	if len(templates["auditor"]) != 2 {
 		t.Fatalf("templates %v, want one per tier", templates)
 	}

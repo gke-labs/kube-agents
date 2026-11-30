@@ -1025,12 +1025,17 @@ def github_host() -> str:
     administrator-writable, and one hand-added URL must not move the host
     every refresh and publish goes to. github.com when the key is absent,
     unreadable, or not a fully qualified hostname. No kubectl fallback, so a
-    hot path such as a chat message parser can ask.
+    hot path such as a chat message parser can ask. On a pod with no mount,
+    the operator's environment projection (`state_from_env`) stands in for it.
     """
-    try:
-        value = _state_key_path(GITHUB_HOST_KEY).read_text(encoding="utf-8").strip().lower()
-    except (OSError, UnicodeDecodeError):
-        return repo_ref.GITHUB_CANONICAL_HOST
+    projected = _state_env_text(GITHUB_HOST_KEY)
+    if projected is not None:
+        value = projected.strip().lower()
+    else:
+        try:
+            value = _state_key_path(GITHUB_HOST_KEY).read_text(encoding="utf-8").strip().lower()
+        except (OSError, UnicodeDecodeError):
+            return repo_ref.GITHUB_CANONICAL_HOST
     if not HOSTNAME_RE.fullmatch(value) or value in repo_ref.GITHUB_HOSTS:
         return repo_ref.GITHUB_CANONICAL_HOST
     return value
@@ -1179,6 +1184,59 @@ def in_operator_pod() -> bool:
     return Path(GITOPS_STATE_DIR).is_dir()
 
 
+#: The environment variables that carry a gitops-state ConfigMap key on a pod
+#: with no state mount: an AgentProfile worker, which runs in the profile
+#: namespace (the ConfigMap is in the agent's) and whose task credential is
+#: refused the kubectl read (gke-labs/kube-agents#7632). The operator renders
+#: them from the live ConfigMap (`profileWorkerGitopsStateEnv` in
+#: `agentprofile_pool.go`), each only when the ConfigMap holds the key. Only
+#: the keys the report store key is resolved from (`audit_report.resolve_repo`
+#: through `get_managed_repos`, `get_gitops_repo` and `github_host`).
+STATE_ENV_NAMES = {
+    MANAGED_REPOS_KEY: "GITOPS_STATE_MANAGED_REPOS",
+    GITOPS_REPO_KEY: "GITOPS_STATE_GITOPS_REPO",
+    GITHUB_HOST_KEY: "GITOPS_STATE_GITHUB_HOST",
+}
+
+
+def state_from_env() -> bool:
+    """Whether the gitops state comes from `STATE_ENV_NAMES` rather than a mount or kubectl.
+
+    Precedence, per read:
+
+    1. The mount (`in_operator_pod`). Where it exists it is the only source,
+       and the variables are not read at all: in the pod the model's shell
+       can set environment (gke-labs/kube-agents#2989), and a variable must
+       not redirect a read the mount answers. Every platform pod has it.
+    2. With no mount, the variables, when any of them is set. They are the
+       operator's projection of the ConfigMap, as the mount is, so they are
+       read the way the mount is read: a set variable is the key's value, an
+       empty one included (a known-empty key, the same answer as a mounted
+       key file that is empty), and an unset one is a key the ConfigMap does
+       not hold (as a missing file under the mount reads "") rather than a
+       reason to try kubectl. A model that sets one here can only point the
+       run at a store key the broker's own check (`report_write_permitted`,
+       read from the broker's mount) refuses; with no mount, today's path
+       already takes its ConfigMap, namespace and context from environment.
+    3. With neither, today's path: the `GITOPS_STATE_PATH` file, then kubectl.
+    """
+    if in_operator_pod():
+        return False
+    return any(name in os.environ for name in STATE_ENV_NAMES.values())
+
+
+def _state_env_text(key: str) -> str | None:
+    """Key `key` from the operator's environment projection, or None when that is not the source.
+
+    See `state_from_env` for the precedence. "" for a key the projection
+    leaves unset or sets empty, and for a key it does not carry at all.
+    """
+    if not state_from_env():
+        return None
+    name = STATE_ENV_NAMES.get(key)
+    return os.environ.get(name, "") if name else ""
+
+
 def _state_key_path(key: str) -> Path:
     """Where ConfigMap key `key` lands on disk.
 
@@ -1213,7 +1271,11 @@ def _read_state_key(key: str) -> list[dict[str, str]]:
 
 
 def _read_state_text(key: str) -> str:
-    """One key's raw value: the mounted state file, else the ConfigMap via kubectl."""
+    """One key's raw value: the mounted state file, else the operator's
+    environment projection (`state_from_env`), else the ConfigMap via kubectl."""
+    projected = _state_env_text(key)
+    if projected is not None:
+        return projected
     state_file = _state_key_path(key)
     if state_file.is_file():
         try:
@@ -1976,7 +2038,10 @@ def resolve_repo(workspace: str | Path | None = None) -> str:
             "please specify the target repository explicitly (e.g. via --repo <owner/repo>)."
         )
 
-    if in_operator_pod():
+    # The operator's environment projection counts as the mount does here:
+    # either way the operator said what the install manages, so the cwd's
+    # origin is no answer.
+    if in_operator_pod() or state_from_env():
         if managed_repos_registered():
             raise RuntimeError(
                 "Could not resolve the target repository as owner/name: managed_repos in "

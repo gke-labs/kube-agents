@@ -13,15 +13,21 @@ import (
 var updateProfileWorkerGolden = flag.Bool("update-profile-worker-golden", false, "rewrite testdata/profile-worker-templates.json from the current render")
 
 // profileWorkerGoldenCases are the profiles the golden renders: the test
-// profile as is, without model or turns, and with a tools image.
+// profile as is, without model or turns, with a tools image, and on an
+// install whose gitops-state ConfigMap registers repositories (#7632).
 var profileWorkerGoldenCases = []struct {
-	Name   string
-	Mutate func(*agentv1alpha1.AgentProfile)
+	Name        string
+	Mutate      func(*agentv1alpha1.AgentProfile)
+	GitopsState map[string]string
 }{
-	{"default", nil},
-	{"no model or turns", func(p *agentv1alpha1.AgentProfile) { p.Spec.Harness.Model, p.Spec.Harness.MaxTurns = "", 0 }},
-	{"tools", func(p *agentv1alpha1.AgentProfile) {
+	{Name: "default"},
+	{Name: "no model or turns", Mutate: func(p *agentv1alpha1.AgentProfile) { p.Spec.Harness.Model, p.Spec.Harness.MaxTurns = "", 0 }},
+	{Name: "tools", Mutate: func(p *agentv1alpha1.AgentProfile) {
 		p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "kubectl", Image: "registry.example/tools-kubectl:1"}}
+	}},
+	{Name: "gitops state", GitopsState: map[string]string{
+		gitopsStateManagedReposKey: `[{"type":"github","url":"https://github.com/acme/gitops"},{"type":"github","url":"https://github.com/acme/apps"}]`,
+		gitopsStateGitOpsRepoKey:   `{"type":"github","url":"https://github.com/acme/gitops"}`,
 	}},
 }
 
@@ -43,8 +49,8 @@ func renderProfileWorkerGolden(t *testing.T) []profileWorkerGolden {
 		p := testAgentProfile(agent.Namespace, "auditor", mutate...)
 		out = append(out, profileWorkerGolden{
 			Name:        c.Name,
-			Pool:        buildProfilePool(agent, &p, "read", agentProfileServiceAccountName(&p, "read"), true),
-			JobTemplate: buildProfileJobTemplateAt(agent, &p, "read", true, ""),
+			Pool:        buildProfilePool(agent, &p, "read", agentProfileServiceAccountName(&p, "read"), true, c.GitopsState),
+			JobTemplate: buildProfileJobTemplateAt(agent, &p, "read", true, "", c.GitopsState),
 		})
 	}
 	return out

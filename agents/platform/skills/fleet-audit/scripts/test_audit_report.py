@@ -36781,6 +36781,64 @@ class TestShadowRun(BaseTestCase):
             self.assertNotIn(audit_report.NOTED_CHANGED_KEY, self.stdout_json())
 
 
+class TestShadowStoreKeyOnAProfileWorker(BaseTestCase):
+    """gke-labs/kube-agents#7632: a profile worker has no state mount and its
+    task credential is refused the kubectl read, so the store key resolves
+    from the operator's environment projection (gitops_workspace.STATE_ENV_NAMES)."""
+
+    GITOPS = "https://github.com/acme/gitops"
+    APPS = "https://github.com/acme/apps"
+
+    def setUp(self):
+        super().setUp()
+        self.patch_attr("GITOPS_WORKSPACE", str(self.tmp_path / "gitops"))
+        no_remote = type(sys)("github_token_refresh")
+        no_remote.get_current_git_repo = lambda cwd=None: "acme/cwd-origin"
+        for name in gitops_workspace.STATE_ENV_NAMES.values():
+            if name in os.environ:
+                self.addCleanup(os.environ.__setitem__, name, os.environ.pop(name))
+        for patcher in (
+            patch("gitops_workspace.GITOPS_STATE_DIR", str(self.tmp_path / "no-mount")),
+            patch.dict(sys.modules, {"github_token_refresh": no_remote}),
+            # Any kubectl read fails the test: the worker has none.
+            patch("subprocess.run", side_effect=AssertionError("the store key read kubectl")),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def repos(*urls):
+        return json.dumps([{"type": "github", "url": u} for u in urls])
+
+    def key(self, env):
+        with patch.dict(os.environ, env):
+            return audit_report.shadow_store_repo(AUDIT)
+
+    def test_the_shadow_store_key_resolves_from_the_env_with_no_kubectl(self):
+        self.assertEqual(self.key({"GITOPS_STATE_MANAGED_REPOS": self.repos(self.GITOPS)}), "acme/gitops")
+        self.assertEqual(self.key({
+            "GITOPS_STATE_MANAGED_REPOS": self.repos(self.APPS, self.GITOPS),
+            "GITOPS_STATE_GITOPS_REPO": json.dumps({"type": "github", "url": self.GITOPS}),
+        }), "acme/gitops")
+
+    def test_several_repositories_and_no_gitops_repo_in_the_env_is_no_forge(self):
+        self.assertEqual(
+            self.key({"GITOPS_STATE_MANAGED_REPOS": self.repos(self.APPS, self.GITOPS)}),
+            audit_report.NO_FORGE_REPO,
+        )
+
+    def test_an_empty_env_value_is_no_forge(self):
+        for empty in ("", "[]"):
+            with self.subTest(value=empty):
+                self.assertEqual(self.key({"GITOPS_STATE_MANAGED_REPOS": empty}), audit_report.NO_FORGE_REPO)
+                with patch.dict(os.environ, {"GITOPS_STATE_MANAGED_REPOS": empty}):
+                    self.assertEqual(audit_report.resolve_repo_or_no_forge(AUDIT), audit_report.NO_FORGE_REPO)
+
+    def test_with_no_env_and_no_mount_the_kubectl_read_is_still_tried(self):
+        with self.assertRaises(AssertionError):
+            self.key({})
+
+
 class TestForgeWithoutIssuesOrLabels(HarnessTestCase):
     """A forge with proposals and no issue tracker and no labels: Bitbucket's shape.
 

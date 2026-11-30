@@ -1109,7 +1109,14 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to ensure the A2A task-signing key for the dispatcher: %w", err)
 	}
-	jobTemplates := dispatchJobTemplates(agent, profiles, imageVolumes, signingKey.Public)
+	// The gitops-state values the profile workers resolve their report
+	// store key from, read once for both renderings below, the Job
+	// templates and the warm pools, so the two carry the same values.
+	gitopsState, err := r.profileWorkerGitopsState(ctx, agent)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read the gitops state for the profile workers: %w", err)
+	}
+	jobTemplates := dispatchJobTemplates(agent, profiles, imageVolumes, signingKey.Public, gitopsState)
 	// Each tier's inference gateway key, once the gateway serves it, into the
 	// one rendering both readers take (inference_key_callers.go).
 	withTierInferenceKeys(jobTemplates, inferenceKeyCallersFrom(ctx))
@@ -1288,7 +1295,7 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.
 	// signalled: a revoke or a transient failure above leaves templates out
 	// but running Jobs in place, and their pods mount it. Only the gate-off
 	// sweep, once it has deleted the Jobs, lets it go.
-	poolErr := r.reconcileProfilePools(ctx, agent, profiles, resolved, bundleCopied, signal || sweepErr != nil)
+	poolErr := r.reconcileProfilePools(ctx, agent, profiles, resolved, bundleCopied, signal || sweepErr != nil, gitopsState)
 	if !signal {
 		if sweepErr == nil {
 			jobModeVerdict = jobModeTornDown

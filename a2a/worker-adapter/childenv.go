@@ -127,6 +127,11 @@ var (
 		// read by the fleet-audit skill's report_status.py and the fleet
 		// scope arguments (fleet_scope_args.py)
 		"FLEET_AUDIT_REPORT_STORE", "KUBEAGENTS_SCOPE_DECLARED",
+		// the gitops-state values a profile worker's audit_report.py resolves
+		// its report store key from, which the operator renders on the pod in
+		// place of the state mount it doesn't have (gitops_workspace.py's
+		// STATE_ENV_NAMES)
+		"GITOPS_STATE_MANAGED_REPOS", "GITOPS_STATE_GITOPS_REPO", "GITOPS_STATE_GITHUB_HOST",
 		// read by gitops_workspace.py: the commit author, the forge org, the
 		// lease and state store, and the kube context
 		"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GITHUB_ORG", "GITOPS_ORG",

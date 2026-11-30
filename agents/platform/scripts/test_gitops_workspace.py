@@ -1160,6 +1160,112 @@ class TestReadersIgnoreWorkerSources(WorkspaceTestCase):
             self.assertEqual(gitops_workspace.resolve_repo(), "gke-labs/kube-agents-gitops-dummy")
 
 
+class TestStateFromEnv(WorkspaceTestCase):
+    """gke-labs/kube-agents#7632: a profile worker has no state mount and no
+    kubectl read, so the operator renders the keys the report store key needs
+    as environment (`STATE_ENV_NAMES`). With no mount they are the source; the
+    mount, where there is one, still wins (#2989)."""
+
+    FLEET = "https://github.com/acme/fleet"
+    OTHER = "https://github.com/acme/apps"
+
+    def setUp(self):
+        super().setUp()
+        for name in gitops_workspace.STATE_ENV_NAMES.values():
+            if name in os.environ:
+                self.addCleanup(os.environ.__setitem__, name, os.environ.pop(name))
+        self.mount = self.tmp_path / "etc-gitops"
+        mount = patch("gitops_workspace.GITOPS_STATE_DIR", str(self.mount))
+        mount.start()
+        self.addCleanup(mount.stop)
+        self.state_file = self.tmp_path / "state" / "managed_repos"
+        self.state_file.parent.mkdir()
+        self.state_file.write_text(json.dumps([{"type": "github", "url": self.OTHER}]), encoding="utf-8")
+        self.cwd_origin = type(sys)("github_token_refresh")
+        self.cwd_origin.get_current_git_repo = lambda cwd=None: "acme/cwd-origin"
+
+    @staticmethod
+    def repos(*urls):
+        return json.dumps([{"type": "github", "url": u} for u in urls])
+
+    def test_with_no_mount_the_env_is_read_before_the_file_and_kubectl(self):
+        env = {"GITOPS_STATE_MANAGED_REPOS": self.repos(self.FLEET), "GITOPS_STATE_PATH": str(self.state_file)}
+        with patch.dict(os.environ, env), patch("subprocess.run") as run:
+            self.assertEqual(gitops_workspace.get_managed_repos(), ["acme/fleet"])
+            # A key the projection leaves unset is one the ConfigMap lacks,
+            # as a missing file under the mount is: absent, not a kubectl read.
+            self.assertEqual(gitops_workspace.gitops_repo_key_text(), "")
+            run.assert_not_called()
+
+    def test_the_mount_wins_over_the_env(self):
+        self.mount.mkdir()
+        (self.mount / "managed_repos").write_text(self.repos(self.FLEET), encoding="utf-8")
+        env = {"GITOPS_STATE_MANAGED_REPOS": self.repos(self.OTHER),
+               "GITOPS_STATE_GITHUB_HOST": "ghe.example.com"}
+        with patch.dict(os.environ, env), patch("subprocess.run") as run:
+            self.assertFalse(gitops_workspace.state_from_env())
+            self.assertEqual(gitops_workspace.get_managed_repos(), ["acme/fleet"])
+            self.assertEqual(gitops_workspace.github_host(), "github.com")
+            run.assert_not_called()
+
+    def test_the_mount_wins_even_when_it_is_empty(self):
+        self.mount.mkdir()
+        with patch.dict(os.environ, {"GITOPS_STATE_MANAGED_REPOS": self.repos(self.OTHER)}), \
+                patch("subprocess.run") as run:
+            self.assertEqual(gitops_workspace.get_managed_repos(), [])
+            run.assert_not_called()
+
+    def test_an_empty_env_value_is_a_known_empty_list_not_a_kubectl_read(self):
+        for empty in ("", "[]"):
+            with self.subTest(value=empty), \
+                    patch.dict(os.environ, {"GITOPS_STATE_MANAGED_REPOS": empty}), \
+                    patch.dict(sys.modules, {"github_token_refresh": self.cwd_origin}), \
+                    patch("subprocess.run") as run:
+                self.assertEqual(gitops_workspace.get_managed_repos(), [])
+                self.assertFalse(gitops_workspace.managed_repos_registered())
+                # Like the mount: the operator said what the install manages,
+                # so the cwd's origin is not the repository.
+                with self.assertRaises(RuntimeError) as caught:
+                    gitops_workspace.resolve_repo()
+                self.assertIn("no repository is registered", str(caught.exception))
+                run.assert_not_called()
+
+    def test_unset_keeps_the_file_then_kubectl(self):
+        with patch.dict(os.environ, {"GITOPS_STATE_PATH": str(self.state_file)}), patch("subprocess.run") as run:
+            self.assertFalse(gitops_workspace.state_from_env())
+            self.assertEqual(gitops_workspace.get_managed_repos(), ["acme/apps"])
+            run.assert_not_called()
+        cm = CompletedProcess(
+            args=["kubectl"], returncode=0,
+            stdout=json.dumps({"data": {"managed_repos": self.repos(self.FLEET)}}), stderr="",
+        )
+        missing = str(self.tmp_path / "nowhere" / "managed_repos")
+        with patch.dict(os.environ, {"GITOPS_STATE_PATH": missing}), \
+                patch("subprocess.run", return_value=cm) as run:
+            self.assertEqual(gitops_workspace.get_managed_repos(), ["acme/fleet"])
+            self.assertEqual(run.call_args.args[0][:3], ["kubectl", "get", "configmap"])
+
+    def test_the_github_host_and_gitops_repo_come_from_the_env(self):
+        ghe = "https://ghe.example.com/acme/fleet"
+        env = {
+            "GITOPS_STATE_MANAGED_REPOS": self.repos(ghe, "https://ghe.example.com/acme/apps"),
+            "GITOPS_STATE_GITHUB_HOST": "GHE.example.com",
+            "GITOPS_STATE_GITOPS_REPO": json.dumps({"type": "github", "url": ghe}),
+        }
+        with patch.dict(os.environ, env), patch("subprocess.run") as run:
+            self.assertEqual(gitops_workspace.github_host(), "ghe.example.com")
+            managed = gitops_workspace.get_managed_repos()
+            self.assertEqual(managed, ["ghe.example.com/acme/fleet", "ghe.example.com/acme/apps"])
+            self.assertEqual(gitops_workspace.get_gitops_repo(managed), "ghe.example.com/acme/fleet")
+            run.assert_not_called()
+
+    def test_context_repos_is_not_projected(self):
+        env = {"GITOPS_STATE_MANAGED_REPOS": self.repos(self.FLEET), "GITOPS_STATE_CONTEXT_REPOS": self.repos(self.OTHER)}
+        with patch.dict(os.environ, env), patch("subprocess.run") as run:
+            self.assertEqual(gitops_workspace.get_context_repo_entries(), [])
+            run.assert_not_called()
+
+
 # --------------------------------------------------------------------------- #
 # Context repositories — read for declared intent, never written
 # --------------------------------------------------------------------------- #
