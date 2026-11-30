@@ -5589,13 +5589,17 @@ class TestSweepMemoryDream(unittest.TestCase):
                 self.assertEqual(res, gate.SweepResult())
                 self.assertEqual(len(posted_messages), 1)
                 body = posted_messages[0][2]
-                self.assertIn("acme/gitops", body)
+                first_line = body.splitlines()[0]
+                self.assertTrue(first_line.startswith("**") and first_line.endswith("**"))
+                self.assertLessEqual(len(first_line), gate.DREAM_HEADLINE_MAX_CHARS)
+                self.assertIn("acme/gitops", first_line)
                 self.assertIn("LES-2026-002", body)
                 self.assertIn("LES-2026-003", body)
-                self.assertIn("LES-2026-001", body)
-                self.assertIn("DEC-2026-005", body)
-                self.assertIn("clusters/*/app.yaml:spec.replicas", body)
+                self.assertIn("LES-2026-001 (missing reverse link with DEC-2026-005)", body)
+                self.assertIn("DEC-2026-001 vs DEC-2026-002", body)
                 self.assertIn("DEC-2026-009", body)
+                for forbidden in ("at_risk", "supersedes", ".yaml", "clusters/", "knowledge/", "rev-2"):
+                    self.assertNotIn(forbidden, body)
                 self.assertTrue(saved["repos"]["acme/gitops"]["dream"]["last_report_hash"])
                 self.assertEqual(
                     saved["repos"]["acme/gitops"]["dream"]["last_notified_at"],
@@ -5661,13 +5665,117 @@ class TestSweepMemoryDream(unittest.TestCase):
         mock_chat.assert_not_called()
         self.assertFalse(state_exists)
 
+    def test_failed_notify_does_not_persist_state_and_retries_next_tick(self):
+        t0 = datetime(2026, 11, 27, 2, 0, tzinfo=timezone.utc)
+        t_retry = datetime(2026, 11, 27, 2, 5, tzinfo=timezone.utc)
+        report = self._findings_report(revision="rev-2")
+        notify_attempts = [0]
+
+        def fake_run(cmd, **kw):
+            if cmd[0] == "/usr/local/bin/curator":
+                return _completed(json.dumps(report))
+            notify_attempts[0] += 1
+            if notify_attempts[0] == 1:
+                raise subprocess.CalledProcessError(1, cmd, stderr="chat backend unavailable")
+            return _completed("{}")
+
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.dict(
+                 "os.environ",
+                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222"},
+                 clear=True,
+             ), \
+             mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
+             mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/gitops"]), \
+             mock.patch("chat_platforms.enabled_chat_platforms", return_value=["google_chat"]), \
+             mock.patch("chat_notify.command", side_effect=lambda p, m, json_output=False: ["notify", p, m]), \
+             mock.patch("chat_notify.subprocess_timeout", return_value=30), \
+             mock.patch("subprocess.run", side_effect=fake_run):
+            state_path = Path(td) / "memory" / "repo_scan_state.json"
+
+            # Tick 1 fails chat delivery: dream state must not be written.
+            gate.sweep_memory_dream(now=t0)
+            self.assertEqual(notify_attempts[0], 1)
+            self.assertFalse(state_path.exists())
+
+            # Tick 2 (+5m) retries immediately and persists state once delivery succeeds.
+            gate.sweep_memory_dream(now=t_retry)
+            self.assertEqual(notify_attempts[0], 2)
+            saved = json.loads(state_path.read_text())
+
+        dream = saved["repos"]["acme/gitops"]["dream"]
+        self.assertEqual(dream["last_dream_at"], "2026-11-27T02:05:00Z")
+        self.assertEqual(dream["last_revision"], "rev-2")
+        self.assertEqual(dream["last_notified_at"], "2026-11-27T02:05:00Z")
+        self.assertTrue(dream["last_report_hash"])
+
+    def test_failed_notify_on_new_revision_does_not_poison_dedup(self):
+        t0 = datetime(2026, 11, 27, 2, 0, tzinfo=timezone.utc)
+        t1 = datetime(2026, 11, 28, 2, 0, tzinfo=timezone.utc)
+        t2 = datetime(2026, 11, 28, 2, 5, tzinfo=timezone.utc)
+        reports = [
+            self._findings_report(revision="rev-1"),
+            self._findings_report(revision="rev-2"),
+            self._findings_report(revision="rev-2"),
+        ]
+        curator_idx = [0]
+        notify_calls = []
+
+        def fake_run(cmd, **kw):
+            if cmd[0] == "/usr/local/bin/curator":
+                rep = reports[curator_idx[0]]
+                curator_idx[0] += 1
+                return _completed(json.dumps(rep))
+            notify_calls.append(len(notify_calls) + 1)
+            if len(notify_calls) == 2:
+                raise subprocess.CalledProcessError(1, cmd, stderr="transient failure")
+            return _completed("{}")
+
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.dict(
+                 "os.environ",
+                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222"},
+                 clear=True,
+             ), \
+             mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
+             mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/gitops"]), \
+             mock.patch("chat_platforms.enabled_chat_platforms", return_value=["slack"]), \
+             mock.patch("chat_notify.command", side_effect=lambda p, m, json_output=False: ["notify", p, m]), \
+             mock.patch("chat_notify.subprocess_timeout", return_value=30), \
+             mock.patch("subprocess.run", side_effect=fake_run):
+            state_path = Path(td) / "memory" / "repo_scan_state.json"
+
+            # Run 1 delivers (rev-1, H1).
+            gate.sweep_memory_dream(now=t0)
+            after_run1 = json.loads(state_path.read_text())["repos"]["acme/gitops"]["dream"]
+            self.assertEqual(after_run1["last_revision"], "rev-1")
+            self.assertEqual(after_run1["last_dream_at"], "2026-11-27T02:00:00Z")
+
+            # Run 2 at (rev-2, H1) fails delivery: last_revision must remain rev-1.
+            gate.sweep_memory_dream(now=t1)
+            after_run2 = json.loads(state_path.read_text())["repos"]["acme/gitops"]["dream"]
+            self.assertEqual(after_run2["last_revision"], "rev-1")
+            self.assertEqual(after_run2["last_dream_at"], "2026-11-27T02:00:00Z")
+            self.assertEqual(after_run2["last_report_hash"], after_run1["last_report_hash"])
+
+            # Run 3 at (rev-2, H1) must not be suppressed by dedup and delivers when chat recovers.
+            gate.sweep_memory_dream(now=t2)
+            after_run3 = json.loads(state_path.read_text())["repos"]["acme/gitops"]["dream"]
+
+        self.assertEqual(len(notify_calls), 3)
+        self.assertEqual(after_run3["last_revision"], "rev-2")
+        self.assertEqual(after_run3["last_dream_at"], "2026-11-28T02:05:00Z")
+        self.assertEqual(after_run3["last_notified_at"], "2026-11-28T02:05:00Z")
+
     def test_diary_sanitizes_control_chars_and_bounds_long_lists(self):
         report = {
             "repo": "acme/gitops\nFAKE_HEADER",
             "revision": "abc123\r\ninjected",
             "demoted_drifted": [f"LES-2026-00{i}\n" for i in range(1, 8)],
             "obsolete": [{"id": "LES-2026-099\x00\x1b[31m", "reason": "UNTRUSTED PROSE DO NOT ECHO"}],
-            "supersession_issues": [],
+            "supersession_issues": [
+                {"id": "LES-2026-010", "superseded_by": "DEC-2026-020", "current_status": "active"}
+            ],
             "conflicts": [
                 {
                     "file": "clusters/a.yaml\n**alert**",
@@ -5680,13 +5788,37 @@ class TestSweepMemoryDream(unittest.TestCase):
         }
         diary = gate._format_dream_diary("acme/gitops\nFAKE_HEADER", report)
         lines = diary.splitlines()
+        first_line = lines[0]
         self.assertLessEqual(len(lines), 10)
+        self.assertTrue(first_line.startswith("**") and first_line.endswith("**"))
+        self.assertLessEqual(len(first_line), gate.DREAM_HEADLINE_MAX_CHARS)
+        self.assertIn("acme/gitops FAKE_HEADER", first_line)
+        self.assertIn("7 drifted rules", first_line)
         self.assertNotIn("UNTRUSTED PROSE DO NOT ECHO", diary)
         self.assertNotIn("\x00", diary)
         self.assertNotIn("\x1b", diary)
         self.assertIn("(+2 more)", diary)
-        self.assertIn("`acme/gitops FAKE_HEADER`", lines[0])
-        self.assertIn("`clusters/a.yaml **alert**:spec.replicas evil`", diary)
+        self.assertIn("DEC-1 vs DEC-2", diary)
+        self.assertIn("LES-2026-010 (missing reverse link with DEC-2026-020)", diary)
+        for forbidden in (
+            "at_risk",
+            "supersedes",
+            ".yaml",
+            "clusters/",
+            "knowledge/",
+            "spec.replicas",
+            "abc123",
+            "exit ",
+            "--",
+        ):
+            self.assertNotIn(forbidden, diary)
+
+        # Long repository names still produce a bold headline within 150 characters.
+        long_repo = "acme/" + ("very-long-repository-segment-" * 6)
+        long_diary = gate._format_dream_diary(long_repo, report)
+        long_first = long_diary.splitlines()[0]
+        self.assertTrue(long_first.startswith("**") and long_first.endswith("**"))
+        self.assertLessEqual(len(long_first), gate.DREAM_HEADLINE_MAX_CHARS)
 
 
 if __name__ == "__main__":

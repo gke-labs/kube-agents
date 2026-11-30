@@ -400,7 +400,7 @@ CURATOR_NO_RESPONDERS_EXIT_CODE = 2
 DREAM_NOTIFY_SEND_TIMEOUT_SECONDS = 30
 DREAM_NO_RESPONDERS_BACKOFF_SECONDS = 3600
 DREAM_DIARY_MAX_ITEMS_PER_SECTION = 5
-DREAM_REVISION_SHORT_CHARS = 12
+DREAM_HEADLINE_MAX_CHARS = 150
 DREAM_TOKEN_MAX_CHARS = 120
 _DREAM_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
@@ -3819,9 +3819,9 @@ def _ensure_repo_dream_entry(repos_map: dict, repo: str) -> dict[str, str]:
 
 
 def _sanitize_dream_token(value: object) -> str:
-    """Remove control characters and newlines from a dream report token."""
+    """Remove control characters, newlines, and markdown emphasis from a dream token."""
     cleaned = _DREAM_CONTROL_CHARS_RE.sub(" ", str(value or ""))
-    cleaned = " ".join(cleaned.replace("`", "").split())
+    cleaned = " ".join(cleaned.replace("`", "").replace("*", "").split())
     return cleaned[:DREAM_TOKEN_MAX_CHARS]
 
 
@@ -3891,37 +3891,56 @@ def _dream_report_hash(repo: str, report: dict) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _join_dream_summary(parts: list[str]) -> str:
+    """Join finding counts into a plain English phrase."""
+    if len(parts) == 1:
+        return parts[0]
+    if len(parts) == 2:
+        return f"{parts[0]} and {parts[1]}"
+    return f"{', '.join(parts[:-1])}, and {parts[-1]}"
+
+
+def _build_dream_headline(safe_repo: str, category_counts: list[tuple[int, str, str]]) -> str:
+    """Build one bold summary line within `DREAM_HEADLINE_MAX_CHARS`."""
+    parts = [
+        f"{count} {singular if count == 1 else plural}"
+        for count, singular, plural in category_counts
+        if count > 0
+    ]
+    if parts:
+        candidate = f"**Nightly memory review for {safe_repo} found {_join_dream_summary(parts)}.**"
+        if len(candidate) <= DREAM_HEADLINE_MAX_CHARS:
+            return candidate
+        total = sum(count for count, _, _ in category_counts)
+        noun = "finding" if total == 1 else "findings"
+        suffix = f" found {total} {noun}.**"
+    else:
+        suffix = " reported repository updates.**"
+
+    prefix = "**Nightly memory review for "
+    candidate = f"{prefix}{safe_repo}{suffix}"
+    if len(candidate) <= DREAM_HEADLINE_MAX_CHARS:
+        return candidate
+    max_repo_chars = max(1, DREAM_HEADLINE_MAX_CHARS - len(prefix) - len(suffix) - 3)
+    return f"{prefix}{safe_repo[:max_repo_chars]}...{suffix}"
+
+
 def _format_dream_diary(repo: str, report: dict) -> str:
-    """Format a concise, sanitized plain-English dream diary message."""
+    """Format a plain-English dream diary message that follows chat UX rules."""
     safe_repo = _sanitize_dream_token(repo) or "repository"
-    safe_rev = _sanitize_dream_token(report.get("revision"))
-    header = f"**Decision Memory nightly dream — `{safe_repo}`**"
-    if safe_rev:
-        header += f" (`{safe_rev[:DREAM_REVISION_SHORT_CHARS]}`)"
-    lines = [header]
 
     demoted = [
-        f"`{tok}`"
+        tok
         for tok in (_sanitize_dream_token(x) for x in (report.get("demoted_drifted") or []))
         if tok
     ]
-    if demoted:
-        lines.append(
-            f"- Drifted guards (`at_risk`, demoted to `warn`, {len(demoted)}): "
-            f"{_format_dream_items(demoted)}"
-        )
 
     obsolete: list[str] = []
     for item in report.get("obsolete") or []:
         raw_id = item.get("id") if isinstance(item, dict) else item
         tok = _sanitize_dream_token(raw_id)
         if tok:
-            obsolete.append(f"`{tok}`")
-    if obsolete:
-        lines.append(
-            f"- Obsolete records (scoped files removed, {len(obsolete)}): "
-            f"{_format_dream_items(obsolete)}"
-        )
+            obsolete.append(tok)
 
     supersessions: list[str] = []
     for item in report.get("supersession_issues") or []:
@@ -3929,60 +3948,73 @@ def _format_dream_diary(repo: str, report: dict) -> str:
             rec_id = _sanitize_dream_token(item.get("id"))
             sup_by = _sanitize_dream_token(item.get("superseded_by"))
             if rec_id and sup_by:
-                supersessions.append(f"`{rec_id}` -> `{sup_by}`")
+                supersessions.append(f"{rec_id} (missing reverse link with {sup_by})")
             elif rec_id:
-                supersessions.append(f"`{rec_id}`")
+                supersessions.append(rec_id)
         else:
             tok = _sanitize_dream_token(item)
             if tok:
-                supersessions.append(f"`{tok}`")
-    if supersessions:
-        lines.append(
-            f"- Asymmetric `supersedes` links ({len(supersessions)}): "
-            f"{_format_dream_items(supersessions)}"
-        )
+                supersessions.append(tok)
 
     conflicts: list[str] = []
     for item in report.get("conflicts") or []:
         if isinstance(item, dict):
-            c_file = _sanitize_dream_token(item.get("file"))
-            c_path = _sanitize_dream_token(item.get("path"))
             rec_ids = [
                 tok
                 for tok in (_sanitize_dream_token(r) for r in (item.get("record_ids") or []))
                 if tok
             ]
-            target = f"{c_file}:{c_path}" if c_file and c_path else (c_file or c_path)
-            if target and rec_ids:
-                conflicts.append(f"`{target}` ({', '.join(rec_ids)})")
-            elif target:
-                conflicts.append(f"`{target}`")
-            elif rec_ids:
-                conflicts.append(f"({', '.join(rec_ids)})")
+            if len(rec_ids) >= 2:
+                conflicts.append(" vs ".join(rec_ids))
+            elif len(rec_ids) == 1:
+                conflicts.append(rec_ids[0])
+            else:
+                conflicts.append("overlapping rules")
         else:
             tok = _sanitize_dream_token(item)
             if tok:
-                conflicts.append(f"`{tok}`")
-    if conflicts:
-        lines.append(
-            f"- Conflicting active guards ({len(conflicts)}): "
-            f"{_format_dream_items(conflicts)}"
-        )
+                conflicts.append(tok)
 
     graduated = [
-        f"`{tok}`"
+        tok
         for tok in (_sanitize_dream_token(x) for x in (report.get("graduated_decisions") or []))
         if tok
     ]
+
+    headline = _build_dream_headline(
+        safe_repo,
+        [
+            (len(demoted), "drifted rule", "drifted rules"),
+            (len(obsolete), "obsolete rule", "obsolete rules"),
+            (len(supersessions), "broken replacement link", "broken replacement links"),
+            (len(conflicts), "conflict", "conflicts"),
+            (len(graduated), "fleet proposal", "fleet proposals"),
+        ],
+    )
+    lines = [headline]
+
+    if demoted:
+        lines.append(
+            f"- **Drifted rules (switched to advisory):** {_format_dream_items(demoted)}"
+        )
+    if obsolete:
+        lines.append(
+            f"- **Obsolete rules (targets removed):** {_format_dream_items(obsolete)}"
+        )
+    if supersessions:
+        lines.append(
+            f"- **Broken replacement links:** {_format_dream_items(supersessions)}"
+        )
+    if conflicts:
+        lines.append(
+            f"- **Conflicting active rules:** {_format_dream_items(conflicts)}"
+        )
     if graduated:
         lines.append(
-            f"- Graduated fleet-wide `DEC-*` proposals ({len(graduated)}): "
-            f"{_format_dream_items(graduated)}"
+            f"- **Proposed fleet-wide rules:** {_format_dream_items(graduated)}"
         )
 
-    if len(lines) == 1:
-        lines.append("- Dream reconciliation reported repository updates.")
-
+    lines.append(f"Review these records in {safe_repo} before the next scheduled check.")
     return "\n".join(lines)
 
 
@@ -4124,7 +4156,8 @@ def sweep_memory_dream(
             )
             continue
 
-        state.pop("dream_no_responders_at", None)
+        if state.pop("dream_no_responders_at", None) is not None:
+            state_dirty = True
         stdout = (proc.stdout or "").strip()
         try:
             report = json.loads(stdout)
@@ -4139,27 +4172,46 @@ def sweep_memory_dream(
             )
             continue
 
-        dream_entry = _ensure_repo_dream_entry(repos_state, repo)
-        prev_revision = str(dream_entry.get("last_revision") or "")
-        prev_hash = str(dream_entry.get("last_report_hash") or "")
+        existing_repo = repos_state.get(repo) if isinstance(repos_state.get(repo), dict) else {}
+        existing_dream = (
+            existing_repo.get("dream") if isinstance(existing_repo.get("dream"), dict) else {}
+        )
+        prev_revision = str(existing_dream.get("last_revision") or "")
+        prev_hash = str(existing_dream.get("last_report_hash") or "")
         revision = str(report.get("revision") or "").strip()
 
-        dream_entry["last_dream_at"] = now_iso
-        dream_entry["last_revision"] = revision
-        state_dirty = True
-
         if not _dream_report_has_findings(report):
+            dream_entry = _ensure_repo_dream_entry(repos_state, repo)
+            dream_entry["last_dream_at"] = now_iso
+            dream_entry["last_revision"] = revision
             dream_entry["last_report_hash"] = ""
+            state_dirty = True
             continue
 
         report_hash = _dream_report_hash(repo, report)
         if report_hash == prev_hash and revision == prev_revision:
+            dream_entry = _ensure_repo_dream_entry(repos_state, repo)
+            dream_entry["last_dream_at"] = now_iso
+            state_dirty = True
             continue
 
         diary = _format_dream_diary(repo, report)
+        if not diary:
+            dream_entry = _ensure_repo_dream_entry(repos_state, repo)
+            dream_entry["last_dream_at"] = now_iso
+            dream_entry["last_revision"] = revision
+            dream_entry["last_report_hash"] = ""
+            state_dirty = True
+            continue
+
+        # Commit dream state only after chat delivery succeeds so failed posts retry.
         if _notify_dream_diary(diary):
+            dream_entry = _ensure_repo_dream_entry(repos_state, repo)
+            dream_entry["last_dream_at"] = now_iso
+            dream_entry["last_revision"] = revision
             dream_entry["last_report_hash"] = report_hash
             dream_entry["last_notified_at"] = now_iso
+            state_dirty = True
 
     if state_dirty:
         _save_repo_scan_state(state, dry_run=dry_run)

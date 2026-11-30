@@ -4909,13 +4909,13 @@ func TestBrokerBackedDreamCleanDriftedObsoleteSupersessionConflictsAndGraduation
 	if len(rep.Conflicts) != 1 || rep.Conflicts[0].File != "clusters/a/pay.yaml" || !reflect.DeepEqual(rep.Conflicts[0].RecordIDs, []string{"DEC-2026-004", "DEC-2026-005"}) {
 		t.Fatalf("unexpected Conflicts: %+v", rep.Conflicts)
 	}
-	// Cross-cluster recurrence graduation: LES-2026-010 + LES-2026-011 -> 1 proposed DEC-*.
-	if len(rep.GraduatedDecisions) != 1 {
-		t.Fatalf("expected 1 graduated decision, got %v", rep.GraduatedDecisions)
+	// Cross-cluster recurrence graduation: LES-2026-010 + LES-2026-011 -> DEC-2026-006 (no collision with DEC-2026-002..005).
+	if !reflect.DeepEqual(rep.GraduatedDecisions, []string{"DEC-2026-006"}) {
+		t.Fatalf("expected graduated decision [DEC-2026-006], got %v", rep.GraduatedDecisions)
 	}
 	gradFound := false
 	for _, r := range localRecs {
-		if r.Meta.ID == rep.GraduatedDecisions[0] {
+		if r.Meta.ID == "DEC-2026-006" {
 			gradFound = true
 			if r.Meta.Status != StatusProposed {
 				t.Fatalf("expected graduated decision %s to be status:proposed, got %s", r.Meta.ID, r.Meta.Status)
@@ -4923,8 +4923,18 @@ func TestBrokerBackedDreamCleanDriftedObsoleteSupersessionConflictsAndGraduation
 		}
 	}
 	if !gradFound {
-		t.Fatalf("graduated decision %s not saved in local store", rep.GraduatedDecisions[0])
+		t.Fatalf("graduated decision DEC-2026-006 not saved in local store")
 	}
+	// Verify Hindsight keeps DEC-2026-006 alongside DEC-2026-002..005 after SyncRecordListToHindsight.
+	mockHS.mu.Lock()
+	for _, id := range []string{"DEC-2026-002", "DEC-2026-003", "DEC-2026-004", "DEC-2026-005", "DEC-2026-006"} {
+		docKey := "okf:acme/gitops:" + id
+		if _, ok := mockHS.docs[docKey]; !ok {
+			mockHS.mu.Unlock()
+			t.Fatalf("expected Hindsight to retain %s after sync", docKey)
+		}
+	}
+	mockHS.mu.Unlock()
 }
 
 func TestBrokerBackedDreamLargeRepo413TargetedPrefixAndSafeFallback(t *testing.T) {
@@ -5016,6 +5026,241 @@ func TestBrokerBackedDreamLargeRepo413TargetedPrefixAndSafeFallback(t *testing.T
 	}
 	if len(resp2.Dream.DemotedDrifted) != 0 || len(resp2.Dream.Obsolete) != 0 || !resp2.Dream.Silent {
 		t.Fatalf("expected safe silent skip when targeted prefix also returns 413, got %+v", resp2.Dream)
+	}
+}
+
+func TestBrokerBackedDreamWidenedGraduatedGuardViolationFullTar(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	t.Setenv("GITOPS_STATE_PATH", filepath.Join(t.TempDir(), "nonexistent"))
+
+	// cluster-a and cluster-b pass replicas >= 2, while cluster-c violates the widened glob.
+	fullTar := makeSnapshotTarBase64(t, map[string]string{
+		"clusters/cluster-a/app.yaml": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 3\n",
+		"clusters/cluster-b/app.yaml": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 3\n",
+		"clusters/cluster-c/app.yaml": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 1\n",
+		"knowledge/lesson/LES-2026-001.md": "---\ntype: lesson\nid: LES-2026-001\ntitle: Keep web replicas >= 2 on cluster-a\nstatus: active\ndate: \"2026-11-25\"\nevidence:\n  pull_request: \"#30\"\nscope:\n  clusters:\n    - cluster-a\n  paths:\n    - clusters/cluster-a/app.yaml\nguard:\n  rule: Keep replicas >= 2\n  severity: block\n  expect:\n    file: clusters/cluster-a/app.yaml\n    path: spec.replicas\n    op: \">=\"\n    value: 2\n---\n\nLesson A.\n",
+		"knowledge/lesson/LES-2026-002.md": "---\ntype: lesson\nid: LES-2026-002\ntitle: Keep web replicas >= 2 on cluster-b\nstatus: active\ndate: \"2026-11-26\"\nevidence:\n  pull_request: \"#31\"\nscope:\n  clusters:\n    - cluster-b\n  paths:\n    - clusters/cluster-b/app.yaml\nguard:\n  rule: Keep replicas >= 2\n  severity: block\n  expect:\n    file: clusters/cluster-b/app.yaml\n    path: spec.replicas\n    op: \">=\"\n    value: 2\n---\n\nLesson B.\n",
+	})
+
+	brokerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"revision":      "rev-widened-full",
+			"archiveBase64": fullTar,
+		})
+	}))
+	defer brokerSrv.Close()
+
+	storeDir := t.TempDir()
+	cur, err := NewCurator(CuratorConfig{
+		RepoDir:   storeDir,
+		BrokerURL: brokerSrv.URL,
+		RepoID:    "acme/gitops",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp := cur.HandleDream(ctx, MemoryQueryRequest{Action: "dream", Repo: "acme/gitops"})
+	if !resp.OK || resp.Dream == nil {
+		t.Fatalf("HandleDream failed: %+v", resp)
+	}
+	if len(resp.Dream.GraduatedDecisions) != 1 {
+		t.Fatalf("expected 1 graduated decision, got %v", resp.Dream.GraduatedDecisions)
+	}
+	localRecs, err := LoadRecords(storeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var grad *Record
+	for i := range localRecs {
+		if localRecs[i].Meta.ID == resp.Dream.GraduatedDecisions[0] {
+			grad = &localRecs[i]
+			break
+		}
+	}
+	if grad == nil {
+		t.Fatalf("graduated decision %s not found in local store", resp.Dream.GraduatedDecisions[0])
+	}
+	if grad.Meta.Status != StatusProposed {
+		t.Fatalf("expected status:proposed, got %s", grad.Meta.Status)
+	}
+	if grad.Meta.Guard != nil && grad.Meta.Guard.Expect != nil {
+		t.Fatalf("expected no failing Expect guard when cluster-c violates widened glob, got %+v", grad.Meta.Guard.Expect)
+	}
+}
+
+func TestBrokerBackedDreamWidenedGraduatedGuardViolation413(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	t.Setenv("GITOPS_STATE_PATH", filepath.Join(t.TempDir(), "nonexistent"))
+
+	// Part 1: 413 path fetches clusters for clusters/*/app.yaml and detects cluster-c violation.
+	docTarLiteral := makeSnapshotTarBase64(t, map[string]string{
+		"knowledge/lesson/LES-2026-001.md": "---\ntype: lesson\nid: LES-2026-001\ntitle: Keep web replicas >= 2 on cluster-a\nstatus: active\ndate: \"2026-11-25\"\nevidence:\n  pull_request: \"#40\"\nscope:\n  clusters:\n    - cluster-a\n  paths:\n    - clusters/cluster-a/app.yaml\nguard:\n  rule: Keep replicas >= 2\n  severity: block\n  expect:\n    file: clusters/cluster-a/app.yaml\n    path: spec.replicas\n    op: \">=\"\n    value: 2\n---\n\nLesson A.\n",
+		"knowledge/lesson/LES-2026-002.md": "---\ntype: lesson\nid: LES-2026-002\ntitle: Keep web replicas >= 2 on cluster-b\nstatus: active\ndate: \"2026-11-26\"\nevidence:\n  pull_request: \"#41\"\nscope:\n  clusters:\n    - cluster-b\n  paths:\n    - clusters/cluster-b/app.yaml\nguard:\n  rule: Keep replicas >= 2\n  severity: block\n  expect:\n    file: clusters/cluster-b/app.yaml\n    path: spec.replicas\n    op: \">=\"\n    value: 2\n---\n\nLesson B.\n",
+	})
+	clustersTar := makeSnapshotTarBase64(t, map[string]string{
+		"clusters/cluster-a/app.yaml": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 3\n",
+		"clusters/cluster-b/app.yaml": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 3\n",
+		"clusters/cluster-c/app.yaml": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 1\n",
+	})
+
+	var clustersFetches atomic.Int32
+	brokerSrv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Paths []string `json:"paths"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		if len(body.Paths) == 0 {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":     "SNAPSHOT_TOO_LARGE",
+				"revision": "rev-413-widened",
+				"entries": []map[string]string{
+					{"path": "knowledge", "type": "dir"},
+					{"path": "clusters", "type": "dir"},
+				},
+			})
+			return
+		}
+		if len(body.Paths) == 1 && body.Paths[0] == "knowledge" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"revision":      "rev-413-widened",
+				"archiveBase64": docTarLiteral,
+			})
+			return
+		}
+		if len(body.Paths) == 1 && body.Paths[0] == "clusters" {
+			clustersFetches.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"revision":      "rev-413-widened",
+				"archiveBase64": clustersTar,
+			})
+			return
+		}
+		http.Error(w, "unexpected paths", http.StatusBadRequest)
+	}))
+	defer brokerSrv1.Close()
+
+	storeDir1 := t.TempDir()
+	cur1, err := NewCurator(CuratorConfig{
+		RepoDir:   storeDir1,
+		BrokerURL: brokerSrv1.URL,
+		RepoID:    "acme/large-gitops",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp1 := cur1.HandleDream(ctx, MemoryQueryRequest{Action: "dream", Repo: "acme/large-gitops"})
+	if !resp1.OK || resp1.Dream == nil {
+		t.Fatalf("413 widened HandleDream failed: %+v", resp1)
+	}
+	if clustersFetches.Load() == 0 {
+		t.Fatalf("expected broker fetch for literal root clusters")
+	}
+	if len(resp1.Dream.GraduatedDecisions) != 1 {
+		t.Fatalf("expected 1 graduated decision, got %v", resp1.Dream.GraduatedDecisions)
+	}
+	recs1, err := LoadRecords(storeDir1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var grad1 *Record
+	for i := range recs1 {
+		if recs1[i].Meta.ID == resp1.Dream.GraduatedDecisions[0] {
+			grad1 = &recs1[i]
+			break
+		}
+	}
+	if grad1 == nil || grad1.Meta.Status != StatusProposed {
+		t.Fatalf("expected proposed graduated decision, got %+v", grad1)
+	}
+	if grad1.Meta.Guard != nil && grad1.Meta.Guard.Expect != nil {
+		t.Fatalf("expected no failing Expect guard on 413 widened glob violation, got %+v", grad1.Meta.Guard.Expect)
+	}
+
+	// Part 2: wildcard-rooted glob (**/app.yaml) fails closed on 413.
+	docTarWildcard := makeSnapshotTarBase64(t, map[string]string{
+		"knowledge/lesson/LES-2026-001.md": "---\ntype: lesson\nid: LES-2026-001\ntitle: Keep web replicas >= 2 on cluster-a\nstatus: active\ndate: \"2026-11-25\"\nevidence:\n  pull_request: \"#50\"\nscope:\n  clusters:\n    - cluster-a\n  paths:\n    - \"**/app.yaml\"\nguard:\n  rule: Keep replicas >= 2\n  severity: block\n  expect:\n    file: \"**/app.yaml\"\n    path: spec.replicas\n    op: \">=\"\n    value: 2\n---\n\nLesson A.\n",
+		"knowledge/lesson/LES-2026-002.md": "---\ntype: lesson\nid: LES-2026-002\ntitle: Keep web replicas >= 2 on cluster-b\nstatus: active\ndate: \"2026-11-26\"\nevidence:\n  pull_request: \"#51\"\nscope:\n  clusters:\n    - cluster-b\n  paths:\n    - \"**/app.yaml\"\nguard:\n  rule: Keep replicas >= 2\n  severity: block\n  expect:\n    file: \"**/app.yaml\"\n    path: spec.replicas\n    op: \">=\"\n    value: 2\n---\n\nLesson B.\n",
+	})
+	passingClustersTar := makeSnapshotTarBase64(t, map[string]string{
+		"cluster-a/app.yaml": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 3\n",
+		"cluster-b/app.yaml": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 3\n",
+	})
+
+	brokerSrv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Paths []string `json:"paths"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		if len(body.Paths) == 0 {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":     "SNAPSHOT_TOO_LARGE",
+				"revision": "rev-413-wildcard",
+				"entries": []map[string]string{
+					{"path": "knowledge", "type": "dir"},
+					{"path": "cluster-a", "type": "dir"},
+					{"path": "cluster-b", "type": "dir"},
+				},
+			})
+			return
+		}
+		if len(body.Paths) == 1 && body.Paths[0] == "knowledge" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"revision":      "rev-413-wildcard",
+				"archiveBase64": docTarWildcard,
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"revision":      "rev-413-wildcard",
+			"archiveBase64": passingClustersTar,
+		})
+	}))
+	defer brokerSrv2.Close()
+
+	storeDir2 := t.TempDir()
+	cur2, err := NewCurator(CuratorConfig{
+		RepoDir:   storeDir2,
+		BrokerURL: brokerSrv2.URL,
+		RepoID:    "acme/large-gitops",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp2 := cur2.HandleDream(ctx, MemoryQueryRequest{Action: "dream", Repo: "acme/large-gitops"})
+	if !resp2.OK || resp2.Dream == nil {
+		t.Fatalf("413 wildcard HandleDream failed: %+v", resp2)
+	}
+	if len(resp2.Dream.GraduatedDecisions) != 1 {
+		t.Fatalf("expected 1 graduated decision, got %v", resp2.Dream.GraduatedDecisions)
+	}
+	recs2, err := LoadRecords(storeDir2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var grad2 *Record
+	for i := range recs2 {
+		if recs2[i].Meta.ID == resp2.Dream.GraduatedDecisions[0] {
+			grad2 = &recs2[i]
+			break
+		}
+	}
+	if grad2 == nil || grad2.Meta.Status != StatusProposed {
+		t.Fatalf("expected proposed graduated decision, got %+v", grad2)
+	}
+	if grad2.Meta.Guard != nil && grad2.Meta.Guard.Expect != nil {
+		t.Fatalf("expected wildcard-rooted glob to fail closed on 413, got %+v", grad2.Meta.Guard.Expect)
 	}
 }
 

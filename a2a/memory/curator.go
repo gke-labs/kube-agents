@@ -4456,7 +4456,7 @@ type dreamSnapshot struct {
 	allFiles            []string
 	fullTree            bool
 	rawTar              []byte
-	guardFiles          map[string]string
+	targetedTar         []byte
 	guardFilesAvailable bool
 	fetchedRoots        map[string]bool
 	entries413          []snapshotEntry
@@ -4723,6 +4723,26 @@ func (c *Curator) syncAndCaptureDreamSnapshot(ctx context.Context, repoID string
 	}
 }
 
+// fetchDreamRootTar requests a targeted broker snapshot for roots and decodes its tar archive.
+func (c *Curator) fetchDreamRootTar(ctx context.Context, repoID string, snap *dreamSnapshot, roots []string) ([]byte, bool) {
+	if snap == nil || snap.httpClient == nil || len(roots) == 0 {
+		return nil, false
+	}
+	status, _, respSnap, err := c.postBrokerSnapshotRequest(ctx, snap.httpClient, snap.endpoint, snap.bearerToken, map[string]any{
+		"repository": strings.TrimSpace(repoID),
+		"paths":      roots,
+		"maxBytes":   maxBrokerSnapshotBytes,
+	})
+	if err != nil || status != http.StatusOK || respSnap.ArchiveBase64 == "" {
+		return nil, false
+	}
+	tarBytes, dErr := base64.StdEncoding.DecodeString(respSnap.ArchiveBase64)
+	if dErr != nil {
+		return nil, false
+	}
+	return tarBytes, true
+}
+
 func (c *Curator) fetchTargetedDreamGuardFiles(ctx context.Context, repoID string, snap *dreamSnapshot, records []Record) {
 	if snap == nil || len(snap.entries413) == 0 || snap.httpClient == nil {
 		return
@@ -4764,23 +4784,14 @@ func (c *Curator) fetchTargetedDreamGuardFiles(ctx context.Context, repoID strin
 	}
 	sort.Strings(guardRoots)
 
-	status, _, respSnap, err := c.postBrokerSnapshotRequest(ctx, snap.httpClient, snap.endpoint, snap.bearerToken, map[string]any{
-		"repository": strings.TrimSpace(repoID),
-		"paths":      guardRoots,
-		"maxBytes":   maxBrokerSnapshotBytes,
-	})
-	if err != nil || status != http.StatusOK || respSnap.ArchiveBase64 == "" {
+	tarBytes, ok := c.fetchDreamRootTar(ctx, repoID, snap, guardRoots)
+	if !ok {
 		return
 	}
-	tarBytes, dErr := base64.StdEncoding.DecodeString(respSnap.ArchiveBase64)
-	if dErr != nil {
+	if _, complete := extractGuardFilesFromTar(tarBytes, globs); !complete {
 		return
 	}
-	extracted, complete := extractGuardFilesFromTar(tarBytes, globs)
-	if !complete {
-		return
-	}
-	snap.guardFiles = extracted
+	snap.targetedTar = tarBytes
 	snap.guardFilesAvailable = true
 	if snap.fetchedRoots == nil {
 		snap.fetchedRoots = make(map[string]bool, len(guardRoots))
@@ -5210,37 +5221,30 @@ func (c *Curator) RunDreamForRepo(ctx context.Context, repoID string) (DreamRepo
 		guardFilesAvailable = true
 	}
 
-	var activeGuardFiles map[string]string
-	if brokerBacked && len(snap.rawTar) > 0 {
-		var globs []string
-		for _, r := range mergedRecords {
-			if r.Meta.Status == StatusActive && r.Meta.Guard != nil && r.Meta.Guard.Expect != nil && r.Meta.Guard.Expect.File != "" {
-				globs = append(globs, r.Meta.Guard.Expect.File)
-			}
+	present413Roots := map[string]bool{}
+	for _, e := range snap.entries413 {
+		clean := strings.Trim(filepath.ToSlash(strings.TrimSpace(e.Path)), "/")
+		if clean == "" {
+			continue
 		}
-		extracted, complete := extractGuardFilesFromTar(snap.rawTar, globs)
-		if complete {
-			activeGuardFiles = extracted
-		} else {
-			guardFilesAvailable = false
-		}
-	} else {
-		activeGuardFiles = snap.guardFiles
+		top, _, _ := strings.Cut(clean, "/")
+		present413Roots[top] = true
 	}
+	rootTarCache := map[string][]byte{}
+	rootTarFailed := map[string]bool{}
 
 	guardPasses := func(g *RecordGuard, scopeResources []string) bool {
 		if g == nil || g.Expect == nil {
 			return false
 		}
-		if !brokerBacked && vDir != "" {
+		// Local VerifiedRepoDir-only mode evaluates guards directly on disk.
+		if len(snap.rawTar) == 0 && !brokerBacked && vDir != "" {
 			return GuardPassesOnHead(vDir, g, scopeResources)
 		}
+		// Full-tar broker mode extracts every file that matches g.Expect.File.
 		if len(snap.rawTar) > 0 {
 			if !guardFilesAvailable {
 				return false
-			}
-			if GuardPassesOnFiles(activeGuardFiles, g, scopeResources) {
-				return true
 			}
 			extracted, complete := extractGuardFilesFromTar(snap.rawTar, []string{g.Expect.File})
 			if !complete {
@@ -5248,8 +5252,37 @@ func (c *Curator) RunDreamForRepo(ctx context.Context, repoID string) (DreamRepo
 			}
 			return GuardPassesOnFiles(extracted, g, scopeResources)
 		}
-		if guardFilesAvailable {
-			return GuardPassesOnFiles(snap.guardFiles, g, scopeResources)
+		// Targeted 413 broker mode requires a literal top-level root.
+		if brokerBacked {
+			root, ok := guardFileLiteralRoot(g.Expect.File)
+			if !ok {
+				return false
+			}
+			var tarBytes []byte
+			switch {
+			case snap.fetchedRoots[root] && len(snap.targetedTar) > 0:
+				tarBytes = snap.targetedTar
+			case rootTarFailed[root]:
+				return false
+			case len(rootTarCache[root]) > 0:
+				tarBytes = rootTarCache[root]
+			default:
+				if !present413Roots[root] {
+					return false
+				}
+				fetched, fetchedOK := c.fetchDreamRootTar(ctx, cleanRepo, &snap, []string{root})
+				if !fetchedOK {
+					rootTarFailed[root] = true
+					return false
+				}
+				rootTarCache[root] = fetched
+				tarBytes = fetched
+			}
+			extracted, complete := extractGuardFilesFromTar(tarBytes, []string{g.Expect.File})
+			if !complete {
+				return false
+			}
+			return GuardPassesOnFiles(extracted, g, scopeResources)
 		}
 		return false
 	}
@@ -5307,6 +5340,23 @@ func (c *Curator) RunDreamForRepo(ctx context.Context, repoID string) (DreamRepo
 	now := time.Now().UTC()
 	dateStr := now.Format("2006-01-02")
 	year := now.Year()
+
+	// Seed knownIDs with snapshot and merged records so graduated IDs do not collide.
+	c.mu.Lock()
+	if c.knownIDs == nil {
+		c.knownIDs = map[string]bool{}
+	}
+	for _, r := range verifiedRecords {
+		if reRecordID.MatchString(r.Meta.ID) {
+			c.knownIDs[r.Meta.ID] = true
+		}
+	}
+	for _, r := range mergedRecords {
+		if reRecordID.MatchString(r.Meta.ID) {
+			c.knownIDs[r.Meta.ID] = true
+		}
+	}
+	c.mu.Unlock()
 
 	graduated, err := c.graduateRecurrencesWithChecker(ctx, cleanRepo, mergedRecords, year, dateStr, guardPasses, true)
 	if err != nil {
