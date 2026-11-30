@@ -43,7 +43,7 @@ import (
 //	cd agents/platform/scripts && python3 -m unittest test_task_credential
 //
 // Every hand-signed token is deterministic (Ed25519 signatures are, and the
-// times are fixed), so regenerating changes nothing but the one case minted
+// times are fixed), so regenerating changes nothing but the cases minted
 // through Mint, whose iat and nonce are the wall clock's and crypto/rand's.
 var updateProxyFixtures = flag.Bool("update-proxy-fixtures", false, "rewrite testdata/credential_proxy_fixtures.json")
 
@@ -95,6 +95,11 @@ type proxyFixtureClaims struct {
 	// (null in the file) for a credential that carries none.
 	Permits []Permit `json:"permits"`
 	Trigger *Trigger `json:"trigger,omitempty"`
+	// The run claims (#4685, Track 7), each omitted when the credential
+	// carries none.
+	Requester    *Requester    `json:"requester,omitempty"`
+	Interactive  bool          `json:"interactive,omitempty"`
+	ScheduledRun *ScheduledRun `json:"scheduled_run,omitempty"`
 }
 
 // fixtureKey is a task-signing key from a fixed 32-byte seed.
@@ -313,6 +318,82 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	add(refused("a duplicate permits key", edited(permitted, `"cluster":"cluster-a"},"permits":["x"],"permits":["vcs:proposal-create"]`)))
 	add(refused("a case-variant Permits", edited(permitted, `"cluster":"cluster-a"},"Permits":["vcs:proposal-create"]`)))
 
+	// The unattended write permit (docs/designs/unattended-write-permit.md,
+	// rows 1 and 2): only beside a builtin schedule trigger that binds its
+	// stream, never beside the confirmed permit. Nothing mints it yet.
+	const (
+		unattendedOnly  = `["vcs:unattended-write"]`
+		scheduleTrigger = `{"name":"schedule/compliance-audit","origin":"builtin","stream":"compliance-audit"}`
+	)
+	// withPermits puts a permits claim, and a trigger when one is given, on
+	// the credential with a cluster target.
+	withPermits := func(permits, trigger string) string {
+		tail := `"cluster":"cluster-a"},"permits":` + permits
+		if trigger != "" {
+			tail += `,"trigger":` + trigger
+		}
+		return edited(permitted, tail)
+	}
+	// reportWithPermits is the same on a report credential: no target.
+	reportWithPermits := func(permits, trigger string) string {
+		return edited(`"tier":"read"`, `"tier":"unattended"`, trig, `,"permits":`+permits+`,"trigger":`+trigger)
+	}
+	unattendedClaims := func(c proxyFixtureClaims) *proxyFixtureClaims {
+		c.Permits = []Permit{PermitVCSUnattendedWrite}
+		return &c
+	}
+	add(proxyFixture{Name: "the unattended permit, a builtin schedule trigger with a stream", Token: withPermits(unattendedOnly, scheduleTrigger),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: unattendedClaims(builtinClaims)})
+	add(proxyFixture{Name: "the unattended permit on a report credential", Token: reportWithPermits(unattendedOnly, scheduleTrigger),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: unattendedClaims(*reportClaims(builtin))})
+	add(proxyFixture{Name: "the unattended permit, a schedule trigger with a stream and a script",
+		Token: withPermits(unattendedOnly, `{"name":"schedule/compliance-audit","origin":"builtin","stream":"compliance-audit","script":"compliance-audit"}`),
+		Now:   fixtureNow, GoOK: true, ProxyOK: true, Claims: unattendedClaims(scriptedClaims)})
+	mintedUnattended, err := Mint(kp, Claims{
+		Task: "task-1", Profile: "auditor", Tier: "read", Pod: "auditor-read-x7k2p",
+		PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: AudienceCredentialProxy,
+		Expires: mintNow.Add(10 * time.Minute), Target: &fixtureTarget, Trigger: &builtin,
+		Permits: []Permit{PermitVCSUnattendedWrite},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	add(proxyFixture{Name: "minted by taskcred.Mint with the unattended permit", Token: mintedUnattended, Now: mintNow.Unix(),
+		GoOK: true, ProxyOK: true, Claims: unattendedClaims(mintedTriggerClaims)})
+	// As before this permit existed: no verifier rule joins the confirmed
+	// permit and a trigger. The design's "a task whose grant binds a trigger
+	// never gets vcs:proposal-create" is a rule for the mint (row 1 names
+	// a2a/dispatch/admission.go), which a later change adds; today the
+	// trigger ingress's fixed changeRequested=false holds it.
+	confirmedWithTrigger := builtinClaims
+	confirmedWithTrigger.Permits = []Permit{PermitVCSProposalCreate}
+	add(proxyFixture{Name: "the confirmed permit beside a builtin schedule trigger with a stream",
+		Token: withPermits(`["vcs:proposal-create"]`, scheduleTrigger), Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: &confirmedWithTrigger})
+	add(refused("the unattended permit and no trigger", withPermits(unattendedOnly, "")))
+	add(refused("the unattended permit, a collector trigger", withPermits(unattendedOnly, `{"name":"stall-watch","origin":"builtin"}`)))
+	add(refused("the unattended permit, a schedule trigger with no stream",
+		withPermits(unattendedOnly, `{"name":"schedule/compliance-audit","origin":"builtin"}`)))
+	add(refused("the unattended permit, a schedule trigger with an explicit empty stream",
+		withPermits(unattendedOnly, `{"name":"schedule/compliance-audit","origin":"builtin","stream":""}`)))
+	add(refused("the unattended permit, a schedule trigger with a script and no stream",
+		withPermits(unattendedOnly, `{"name":"schedule/compliance-audit","origin":"builtin","script":"compliance-audit"}`)))
+	add(refused("the unattended permit on a report credential with a collector trigger",
+		reportWithPermits(unattendedOnly, `{"name":"stall-watch","origin":"builtin"}`)))
+	add(refused("both permits, the unattended one first", withPermits(`["vcs:unattended-write","vcs:proposal-create"]`, scheduleTrigger)))
+	add(refused("both permits, the confirmed one first", withPermits(`["vcs:proposal-create","vcs:unattended-write"]`, scheduleTrigger)))
+	add(refused("the unattended permit twice", withPermits(`["vcs:unattended-write","vcs:unattended-write"]`, scheduleTrigger)))
+	add(refused("a case variant of the unattended permit", withPermits(`["VCS:unattended-write"]`, scheduleTrigger)))
+	add(refused("the unattended permit on the nats audience",
+		edited(`"aud":"credential-proxy"`, `"aud":"nats"`, permitted, `"cluster":"cluster-a"},"permits":`+unattendedOnly+`,"trigger":`+scheduleTrigger)))
+	add(refused("the unattended permit, a trigger with a user origin",
+		withPermits(unattendedOnly, `{"name":"schedule/compliance-audit","origin":"user","stream":"compliance-audit"}`)))
+	// Without the permit Go reads a null trigger, or a null stream, as none
+	// and accepts the credential (above); with the permit it must refuse,
+	// as the proxy does.
+	add(refused("the unattended permit and a null trigger", withPermits(unattendedOnly, `null`)))
+	add(refused("the unattended permit and a null trigger stream",
+		withPermits(unattendedOnly, `{"name":"schedule/compliance-audit","origin":"builtin","stream":null}`)))
+
 	// Types.
 	add(refused("version 1", edited(`"version":2`, `"version":1`)))
 	add(refused("version as a string", edited(`"version":2`, `"version":"2"`)))
@@ -376,6 +457,79 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	add(proxyFixture{Name: "a null trigger script", Token: withTrigger(`{"name":"schedule/nightly","origin":"builtin","script":null}`), Now: fixtureNow, GoOK: true})
 	add(refused("a trigger origin as a number", withTrigger(`{"name":"schedule/a","origin":1}`)))
 	add(refused("an empty target field", edited(`"cluster":"cluster-a"`, `"cluster":""`)))
+
+	// The run claims (#4685, Track 7): optional, read by both verifiers, and
+	// refused when present and malformed.
+	withRun := func(claims string) string { return edited(trig, trig+claims) }
+	requesterJSON := `"requester":{"backend":"slack","subject":"hmac:0123456789abcdef0123456789abcdef"}`
+	scheduledJSON := `"scheduled_run":{"origin":"user","schedule":"kubeagents-system/daily-report"}`
+	requester := Requester{Backend: "slack", Subject: "hmac:0123456789abcdef0123456789abcdef"}
+	scheduledRun := ScheduledRun{Origin: "user", Schedule: "kubeagents-system/daily-report"}
+	runClaims := func(r *Requester, interactive bool, s *ScheduledRun) *proxyFixtureClaims {
+		c := *wantClaims
+		c.Requester, c.Interactive, c.ScheduledRun = r, interactive, s
+		return &c
+	}
+	add(proxyFixture{Name: "an interactive credential with its requester", Token: withRun(`,` + requesterJSON + `,"interactive":true`),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: runClaims(&requester, true, nil)})
+	add(proxyFixture{Name: "a requester alone", Token: withRun(`,` + requesterJSON),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: runClaims(&requester, false, nil)})
+	add(proxyFixture{Name: "a scheduled run alone", Token: withRun(`,` + scheduledJSON),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: runClaims(nil, false, &scheduledRun)})
+	add(proxyFixture{Name: "a user scheduled run with its creator as requester", Token: withRun(`,` + requesterJSON + `,` + scheduledJSON),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: runClaims(&requester, false, &scheduledRun)})
+	mintedRun, err := Mint(kp, Claims{
+		Task: "task-1", Profile: "auditor", Tier: "read", Pod: "auditor-read-x7k2p",
+		PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: AudienceCredentialProxy,
+		Expires: mintNow.Add(10 * time.Minute), Target: &fixtureTarget, Requester: &requester, Interactive: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mintedRunClaims := mintedClaims
+	mintedRunClaims.Requester, mintedRunClaims.Interactive = &requester, true
+	add(proxyFixture{Name: "run claims minted by taskcred.Mint", Token: mintedRun, Now: mintNow.Unix(), GoOK: true, ProxyOK: true, Claims: &mintedRunClaims})
+	// Go reads a null object claim as none, as it does a null trigger; the
+	// proxy refuses a null.
+	add(proxyFixture{Name: "a null requester", Token: withRun(`,"requester":null`), Now: fixtureNow, GoOK: true})
+	add(proxyFixture{Name: "a null scheduled run", Token: withRun(`,"scheduled_run":null`), Now: fixtureNow, GoOK: true})
+	scheduleTriggerJSON := `"trigger":{"name":"schedule/a","origin":"builtin","stream":"a"}`
+	for _, c := range []struct{ name, claims string }{
+		{"interactive with no requester", `,"interactive":true`},
+		{"interactive false", `,` + requesterJSON + `,"interactive":false`},
+		{"interactive null", `,` + requesterJSON + `,"interactive":null`},
+		{"interactive as a string", `,` + requesterJSON + `,"interactive":"true"`},
+		{"interactive as a number", `,` + requesterJSON + `,"interactive":1`},
+		{"interactive with a trigger", `,` + requesterJSON + `,"interactive":true,` + scheduleTriggerJSON},
+		{"interactive with a scheduled run", `,` + requesterJSON + `,"interactive":true,` + scheduledJSON},
+		{"a scheduled run with a trigger", `,` + scheduledJSON + `,` + scheduleTriggerJSON},
+		{"a requester with a raw user id", `,"requester":{"backend":"slack","subject":"U012ABCDEF"}`},
+		{"a requester with uppercase hex", `,"requester":{"backend":"slack","subject":"hmac:0123456789ABCDEF0123456789abcdef"}`},
+		{"a requester with 31 hex digits", `,"requester":{"backend":"slack","subject":"hmac:0123456789abcdef0123456789abcde"}`},
+		{"a requester with a dotted backend", `,"requester":{"backend":"sl.ack","subject":"hmac:0123456789abcdef0123456789abcdef"}`},
+		{"a requester with an uppercase backend", `,"requester":{"backend":"Slack","subject":"hmac:0123456789abcdef0123456789abcdef"}`},
+		{"a requester with no subject", `,"requester":{"backend":"slack"}`},
+		{"a requester with an unknown key", `,"requester":{"backend":"slack","subject":"hmac:0123456789abcdef0123456789abcdef","name":"x"}`},
+		{"a requester with a case-variant key", `,"requester":{"Backend":"slack","subject":"hmac:0123456789abcdef0123456789abcdef"}`},
+		{"a requester that is a string", `,"requester":"slack"`},
+		{"a requester subject as a number", `,"requester":{"backend":"slack","subject":1}`},
+		{"a scheduled run with a builtin origin", `,"scheduled_run":{"origin":"builtin","schedule":"kubeagents-system/daily-report"}`},
+		{"a scheduled run with no namespace", `,"scheduled_run":{"origin":"user","schedule":"daily-report"}`},
+		{"a scheduled run with a dotted name", `,"scheduled_run":{"origin":"user","schedule":"kubeagents-system/daily.report"}`},
+		{"a scheduled run with three segments", `,"scheduled_run":{"origin":"user","schedule":"kubeagents-system/a/b"}`},
+		{"a scheduled run with no origin", `,"scheduled_run":{"schedule":"kubeagents-system/daily-report"}`},
+		{"a scheduled run with an unknown key", `,"scheduled_run":{"origin":"user","schedule":"kubeagents-system/daily-report","stream":"x"}`},
+		{"a scheduled run with a case-variant key", `,"scheduled_run":{"origin":"user","SCHEDULE":"kubeagents-system/daily-report"}`},
+		{"a case-variant scheduled_run claim", `,"Scheduled_Run":{"origin":"user","schedule":"kubeagents-system/daily-report"}`},
+		{"a camelCase scheduledRun claim", `,"scheduledRun":{"origin":"user","schedule":"kubeagents-system/daily-report"}`},
+		{"a duplicate requester", `,` + requesterJSON + `,` + requesterJSON},
+	} {
+		add(refused(c.name, withRun(c.claims)))
+	}
+	add(refused("interactive at the unattended tier", edited(`"tier":"read"`, `"tier":"unattended"`, trig, trig+`,`+requesterJSON+`,"interactive":true`)))
+	add(refused("a scheduled run at the unattended tier", edited(`"tier":"read"`, `"tier":"unattended"`, trig, trig+`,`+scheduledJSON)))
+	add(refused("a requester on the nats audience", edited(`"aud":"credential-proxy"`, `"aud":"nats"`, trig, trig+`,`+requesterJSON)))
+	add(refused("a scheduled run on the nats audience", edited(`"aud":"credential-proxy"`, `"aud":"nats"`, trig, trig+`,`+scheduledJSON)))
 
 	return proxyFixtureFile{
 		Comment: "Task credentials for the credential-proxy audience, with the verdict taskcred.Verify gives each (go_ok) " +
@@ -453,6 +607,9 @@ func TestCredentialProxyFixtures(t *testing.T) {
 				got.PodUID != w.PodUID || got.Expires.Unix() != w.Expires ||
 				(got.Target == nil) != (w.Target == nil) || (got.Target != nil && *got.Target != *w.Target) ||
 				(got.Trigger == nil) != (w.Trigger == nil) || (got.Trigger != nil && *got.Trigger != *w.Trigger) ||
+				(got.Requester == nil) != (w.Requester == nil) || (got.Requester != nil && *got.Requester != *w.Requester) ||
+				got.Interactive != w.Interactive ||
+				(got.ScheduledRun == nil) != (w.ScheduledRun == nil) || (got.ScheduledRun != nil && *got.ScheduledRun != *w.ScheduledRun) ||
 				!slices.Equal(got.Permits, w.Permits) {
 				t.Errorf("%s: claims = %+v (target %+v), fixture says %+v", c.Name, got, got.Target, w)
 			}

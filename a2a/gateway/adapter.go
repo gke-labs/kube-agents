@@ -99,8 +99,8 @@ type InboundMessage struct {
 	// message of its own: MessageID then names the click (the audit chain's
 	// join), not a message anything can be drawn on. A chain a click starts
 	// carries its mark on the conversation's previous ask instead (mark.go).
-	// False for a typed message, and for every backend but Slack and Google
-	// Chat.
+	// False for a typed message, and for every backend but Slack, Google
+	// Chat and Teams.
 	Click bool
 	// Answer marks a typed message that answers a question the conversation
 	// has open (one the adapter laid out with choices). Like a click, it
@@ -135,6 +135,15 @@ type InboundMessage struct {
 	// name, so nothing is addressed to a name that is not a user's; empty
 	// on a typed message, and on every backend but Google Chat.
 	Viewer string
+
+	// capRetry is set by the gateway, never an adapter: the id of one try
+	// of a session-cap waiter (session_cap_queue.go), the parked turn
+	// re-delivered to try for a slot again. Zero on every message a backend
+	// delivers. capReplay marks any message the line delivers again, the
+	// parked turn and the follow-ups behind it, which were counted as
+	// inbound when they first arrived.
+	capRetry  uint64
+	capReplay bool
 }
 
 // IntentCancel stops the conversation's running
@@ -309,8 +318,8 @@ type LineAnswerer interface {
 // WholeLineAnswerer is a LineAnswerer that takes a completed task's whole
 // answer on the task's live message when it fits one piece (PieceSizer):
 // the line becomes the answer, in place of a post under a bare mark. Teams
-// implements it: it draws no reaction, so without it every direct answer
-// sits under a card holding ✅ alone. An answer past the piece size posts
+// implements it: without it every direct answer sits under a card holding
+// ✅ alone. An answer past the piece size posts
 // as on any backend, and the line ends as lineDoneMark. An edit raises no
 // notification where a post does; a backend takes that trade knowingly.
 type WholeLineAnswerer interface {
@@ -374,8 +383,9 @@ type OutMessage struct {
 // ErrTextOnly is a backend's answer to a message value with a chat message
 // when it renders none: Discord, the inject door, the console and the A2A
 // door. The gateway posts the text instead, so every one of them posts
-// exactly what it posted before chat messages existed. Slack and Google
-// Chat render one (slack_chat.go, gchat_chat.go).
+// exactly what it posted before chat messages existed. Slack, Google Chat
+// and Teams render one (slack_chat.go, gchat_chat.go, teams_chat.go); Teams
+// with its cards turned off answers as these do.
 var ErrTextOnly = errors.New("this backend posts text only")
 
 // ErrLayoutRefused wraps a backend's refusal of one chat message's layout:
@@ -604,6 +614,19 @@ type ProbeSink interface {
 	SetProbe(ConversationProbe)
 }
 
+// TaskLocator answers which door conversation's record lists a task, or ""
+// when none does (Registry.LocateDoorTask). It says where a task is, not
+// whose: the door checks the conversation is its caller's before it reads
+// the task. It may delete an index entry it finds leading nowhere, so only
+// the active gateway hands it out.
+type TaskLocator func(ctx context.Context, taskID string) (string, error)
+
+// TaskLocatorSink is the optional extension a door implements to find a
+// task it didn't see start, as after a gateway handover (#7454).
+type TaskLocatorSink interface {
+	SetTaskLocator(TaskLocator)
+}
+
 // SessionLookup answers whether the gateway has started a task in a
 // conversation and the session is not idle past the idle TTL, and, with a
 // true, the moment that answer stops being trustworthy. A running task
@@ -706,6 +729,13 @@ type ConversationState struct {
 	SubmittedAt time.Time
 	Age         time.Duration
 	Detached    bool
+	// Canceled is the record's word that the gateway canceled TaskID
+	// (TaskRef.Canceled), active or not: the relay mutes such a task's end
+	// and reports it canceled, whatever its stream says. StatusMsgID is the
+	// active task's rolling line, the message id the relay edits; "" when
+	// TaskID isn't the active task.
+	Canceled    bool
+	StatusMsgID string
 	// ExecutorState is the state the task's stream shows -- "" when the
 	// stream has no events for it at all (no executor has touched it),
 	// otherwise the latest status event's state, which for a stream that
@@ -730,6 +760,12 @@ type ConversationState struct {
 	TerminalSource TerminalSource
 	Result         string
 	Reason         string
+	// CardStopText and CardStop are a final task's card-stop result, read
+	// off its result artifact as the relay's observeCardStop reads it: the
+	// gateway's text for it and the cardStop part. A door shows them as a
+	// canceled task's one artifact. Empty when the result carries none.
+	CardStopText string
+	CardStop     *lib.Part
 	// Activity is the task's tool-call trace as the stream holds it: the
 	// data part of every part of the activity artifact, in arrival order
 	// (stream order for an executor that appends to one artifact id),
@@ -766,6 +802,12 @@ type ConversationState struct {
 	// record, so it costs no stream read. Only the inject door's read
 	// route carries it, for a harness grading which agent a turn chose.
 	ChildAddressees []string
+	// ChildCount is how many child tasks the chain minted under TaskID's
+	// root (chainChildCount): every delegation, so it counts the repeats
+	// ChildAddressees names once. Zero when the chain delegated nothing,
+	// nil when the task is unknown. Read from the record, and carried only
+	// by the inject door's read route, like ChildAddressees.
+	ChildCount *int
 }
 
 // chainUsageKey marks a probe's context as asking for
