@@ -200,6 +200,13 @@ func (a *InjectAdapter) restoreTaskLocked(conv *injectConversation, task injectR
 		return
 	}
 	state := task.st.ExecutorState
+	// A task the gateway canceled (the record's mark, or a cancel already
+	// published for an active task) ends canceled, with no result, whatever
+	// its executor's final said, as the relay and the A2A door read it
+	// (recoverTask).
+	if task.st.Canceled || task.st.Detached {
+		state = lib.StateCanceled
+	}
 	if state == lib.StateCompleted && task.st.Result != "" {
 		a.nextID++
 		a.appendLocked(conv, InjectEntry{

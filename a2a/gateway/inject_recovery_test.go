@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -489,5 +490,41 @@ func TestARebuildLeavesAnUnrenderedEndToTheRelay(t *testing.T) {
 	entries, _, _ = f.door.snapshot(key, 0, "")
 	if terms := terminalEntries(entries); len(terms) != 1 {
 		t.Errorf("terminals = %+v, want the relay's one", terms)
+	}
+}
+
+// A task the gateway canceled is rebuilt canceled, with no result, whether
+// the record marks it (Canceled) or a cancel was published while it was
+// active (Detached), whatever its executor's final said (recoverTask's
+// rule).
+func TestARebuiltCanceledTaskReadsCanceledWithNoResult(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		canceled bool
+		detached bool
+	}{{"marked canceled", true, false}, {"cancel published while active", false, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := startFakeDoor(t, func(InboundMessage) {})
+			key := injectKeyPrefix + "case-canceled-" + strings.ReplaceAll(tc.name, " ", "-")
+			const taskID = "task-00000000000000ff"
+			f.door.mu.Lock()
+			f.door.tasks = func(context.Context, string) ([]string, error) { return []string{taskID}, nil }
+			f.door.probe = func(context.Context, string, string) (ConversationState, error) {
+				return ConversationState{TaskID: taskID, Final: true, ExecutorState: lib.StateCompleted,
+					Result: "should not show", Canceled: tc.canceled, Detached: tc.detached}, nil
+			}
+			f.door.mu.Unlock()
+			if !f.door.recoverConversation(context.Background(), key) {
+				t.Fatal("the rebuild failed")
+			}
+			entries, _, terminal := f.door.snapshot(key, 0, taskID)
+			if terminal != string(lib.StateCanceled) {
+				t.Errorf("terminal = %q, want canceled", terminal)
+			}
+			if posts := entryTexts(entries, InjectEntryPost); len(posts) != 0 {
+				t.Errorf("a canceled task's result was posted: %q", posts)
+			}
+		})
 	}
 }
