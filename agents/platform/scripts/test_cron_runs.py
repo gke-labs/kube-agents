@@ -341,6 +341,7 @@ class ReadCronRunsTests(CronRunsTestCase):
         folder.mkdir(parents=True)
         (folder / "notes.md").write_text("x", encoding="utf-8")
         (folder / "2026-11-30_08-30-46.txt").write_text("x", encoding="utf-8")
+        (folder / "2026-11-30_08-30-46\n.md").write_text("x", encoding="utf-8")
         self.assertEqual(cron_runs.read_cron_runs(self.home, "leeway-watch")["total"], 0)
 
     def test_an_unreadable_roster_reads_as_off_the_roster(self):
@@ -348,10 +349,10 @@ class ReadCronRunsTests(CronRunsTestCase):
         self.assertFalse(cron_runs.read_cron_runs(self.home, "leeway-watch")["on_roster"])
 
     def test_malformed_arguments_are_refused_before_any_read(self):
-        for bad in ("../../etc", "leeway/watch", "", "Leeway", ".hidden", "a" * 65, None):
+        for bad in ("../../etc", "leeway/watch", "", "Leeway", ".hidden", "a" * 65, None, "leeway-watch\n"):
             with self.assertRaises(cron_runs.InvalidArgument, msg=repr(bad)):
                 cron_runs.read_cron_runs(self.home, bad)
-        for bad in ("2026-11-30/../x", "30-11-2026", "2026-11-30_8", "today", "2026-11-30_08-30-46-1"):
+        for bad in ("2026-11-30/../x", "30-11-2026", "2026-11-30_8", "today", "2026-11-30_08-30-46-1", "2026-11-30\n"):
             with self.assertRaises(cron_runs.InvalidArgument, msg=repr(bad)):
                 cron_runs.read_cron_runs(self.home, "leeway-watch", on=bad)
         with self.assertRaises(cron_runs.InvalidArgument):

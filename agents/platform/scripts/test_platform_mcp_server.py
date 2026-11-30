@@ -1853,6 +1853,9 @@ class TestCronRunsTool(unittest.TestCase):
     def test_a_refused_argument_and_an_unreadable_record_are_error_lines(self):
         self.assertTrue(platform_mcp_server.get_cron_runs("../secrets").startswith("ERROR: job_id must be"))
         self.assertTrue(platform_mcp_server.get_cron_runs("leeway-watch", on="yesterday").startswith("ERROR: on must be"))
+        # A trailing newline is refused, not read as a job off the roster or a day with no runs.
+        self.assertTrue(platform_mcp_server.get_cron_runs("leeway-watch\n").startswith("ERROR: job_id must be"))
+        self.assertTrue(platform_mcp_server.get_cron_runs("leeway-watch", on="2026-11-30\n").startswith("ERROR: on must be"))
         with patch.object(platform_mcp_server.cron_runs, "read_cron_runs", side_effect=PermissionError("denied")):
             self.assertEqual(platform_mcp_server.get_cron_runs("leeway-watch"),
                              "ERROR: could not read the cron run record: denied")

@@ -34,10 +34,10 @@ LOGS_DIR = "logs"
 # Oldest first, so the lines read in the order they were written.
 AGENT_LOGS = ("agent.log.1", "agent.log")
 # A job id as the roster spells it: no separator, so it cannot name a path outside its own folder.
-JOB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+JOB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
 # A run document's name is its run time; `on` is any leading part of one (a day, an hour, a minute).
-STAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$")
-ON_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(_\d{2}(-\d{2}){0,2})?$")
+STAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\Z")
+ON_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(_\d{2}(-\d{2}){0,2})?\Z")
 # A no_agent job's document: the header, a separator line, then the script's stdout. An agent
 # job's document carries the whole prompt (skill text included) before its last `## Response`.
 NO_AGENT_MARKER = "**Mode:** no_agent"
