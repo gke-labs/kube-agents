@@ -576,6 +576,19 @@ fixtures:
       fixtures; GKE re-creates the pool's node once for the change, inside the
       maintenance window.
 
+  - role: declared-no-notifications-cluster
+    slot: c
+    available_from_day: 0
+    objects:
+      - cluster/self
+    defect: >-
+      Nothing planted: slot c publishes no GKE upgrade notifications, as no
+      seeded cluster does, and the pool project's GitOps knowledge/ note
+      declares slot c's on purpose, so the upgrade audit lists it under
+      Declared intent. The role asserts the posture and the note as seeded,
+      so a drifted fixture or a stale note is infrastructure for the patch
+      stream's declared-intent case, not a red.
+
   - role: drift-peer-a
     slot: a
     available_from_day: 1

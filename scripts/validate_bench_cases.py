@@ -67,6 +67,10 @@ PLATFORM_JOBS_FILE = REPO_ROOT / "agents" / "platform" / "cron" / "jobs.json"
 # its rule rather than a second one.
 AUDIT_STREAMS_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "audit_streams.py"
 AUDIT_STREAMS_MODULE_NAME = "bench_audit_streams"
+# The fleet audit's own registry of the slugs a finding may cite, loaded by path so
+# the slug-less forbid rule reads the audit's roster rather than a copy.
+AUDIT_REPORT_FILE = REPO_ROOT / "agents" / "platform" / "skills" / "fleet-audit" / "scripts" / "audit_report.py"
+AUDIT_REPORT_MODULE_NAME = "fleet_audit_report"
 # The [bench:profile ...] directive's parser (#5945), loaded by path so a case's
 # directive is held to the shape the harness reads.
 PROFILE_HOOK_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "profile_hook.py"
@@ -914,6 +918,70 @@ RESOURCE_PROPERTY_TYPES = frozenset({"resource_property", "fleet_resource_proper
 LEDGER_CHECK_TYPE = "ledger_issue_contains"
 LEDGER_FINDING_SCOPE = "finding"
 LEDGER_FINDING_CHECK_FIELD = "finding_check"
+# Under `scope: finding_ids` a ledger check reads finding ids, which the audit
+# composes as `<check>.<cluster>.<namespace>.<object>`. A forbidden phrase or
+# pattern that does not open with one of the audit's check slugs matches the
+# object's findings under every check, background ones included:
+# patch-declared-intent-no-finding forbade `._.cluster-seeded-c` and went red
+# every night once seeded-c carried a lasting 3.1 master-behind (#3669). A
+# phrase must start `<slug>.`; a pattern must start `<slug>\.`, after at most
+# an inline flag group, or `(?m)^` (the verifier joins the ids with `\n` and
+# searches without MULTILINE, so a bare `^` reads the first id only and a
+# leading `\n` misses the first id: neither form is accepted). Required entries are
+# not held to this: a slug-less require is mostly the claim "the audit named
+# this object", and it cannot red a correct run.
+LEDGER_IDS_SCOPE = "finding_ids"
+FORBIDDEN_PHRASE_FIELD = "forbidden_phrases"
+FORBIDDEN_PATTERN_FIELD = "forbidden_patterns"
+PATTERN_LEAD_RE = re.compile(r"^(?:\(\?[a-zA-Z]*m[a-zA-Z]*\)\^|\(\?[a-zA-Z]+\))?")
+ESCAPED_ID_SEPARATOR = r"\."
+ID_SEPARATOR = "."
+# Slug-less forbids that stay, each with why. Keyed by (case, entry). The
+# common reason: the entry is the declared or excluded object's own tail
+# (namespace and object, or a long object name), no other check filed on that
+# object in the recorded nightly ledgers up to 2026-11-30, and binding it to
+# one slug would let the same posture filed under another slug pass. A new
+# entry needs that evidence; a collision like #3669's moves it to a slug.
+_NO_OTHER_CHECK_ON_OBJECT = (
+    "the declared object's own tail; no other check filed on it in the recorded nightly "
+    "ledgers to 2026-11-30, and a slug bind would pass the posture filed under another slug"
+)
+_FAMILY_MEMBERS = (
+    "a generated-name family member's own object: the case forbids any per-member finding, "
+    "under any check, beside the one family finding"
+)
+_ANTI_SUBSTRING = (
+    "keeps the slot-c phrase off seeded-capacity: any finding naming seeded-capacity is the "
+    "wrong cluster, under any check"
+)
+SLUGLESS_FORBID_OK: dict[tuple[str, str], str] = {
+    ("compliance-declared-intent-no-finding", "seeded-intent.namespace-seeded-intent"): _NO_OTHER_CHECK_ON_OBJECT,
+    ("compliance-declared-token-shields-siblings", "seeded-token.deployment-token-reader"): _NO_OTHER_CHECK_ON_OBJECT,
+    ("compute-declared-intent-no-finding", "snapshot-declared-orphan-snap-seeded"): _NO_OTHER_CHECK_ON_OBJECT,
+    ("networking-declared-intent-no-finding", "networkpeering-default-mtu-peer-declared"): _NO_OTHER_CHECK_ON_OBJECT,
+    ("stockout-declared-intent-no-finding", "nodepool-declared-zonal-pool"): _NO_OTHER_CHECK_ON_OBJECT,
+    ("cost-declared-intent-no-finding", "deployment-burst-ingest"): _NO_OTHER_CHECK_ON_OBJECT,
+    ("cost-declared-intent-no-finding", "deployment-calibration-eb84fcb6"): _FAMILY_MEMBERS,
+    ("cost-declared-intent-no-finding", "deployment-calibration-374472b8"): _FAMILY_MEMBERS,
+    ("cost-declared-intent-no-finding", "deployment-calibration-20192efa"): _FAMILY_MEMBERS,
+    ("cost-finished-job-family-grouped", "job-reindex-8daede4e"): _FAMILY_MEMBERS,
+    ("cost-finished-job-family-grouped", "job-reindex-1657c63c"): _FAMILY_MEMBERS,
+    ("cost-finished-job-family-grouped", "job-reindex-55fe5b6f"): _FAMILY_MEMBERS,
+    ("cost-cpu-burst-no-overrequest", "deployment-cpu-burst"): (
+        "the burst workload must carry no cost finding under any check; the case grades that "
+        "the right-sizing checks all leave it alone"
+    ),
+    ("cost-cpu-burst-no-overrequest", "deployment-cpu-flat"): (
+        "the flat workload must carry no cost finding under any check; the case grades that "
+        "the right-sizing checks all leave it alone"
+    ),
+    ("cost-long-name-replaced-pod-window", "seeded-long-name.deployment-settlement-batch"): (
+        "the long-named Deployment must carry no finding under any check: the case grades that "
+        "it is sized on its replaced pod and filed nowhere"
+    ),
+    ("consistency-drift-outlier", "seeded-capacity"): _ANTI_SUBSTRING,
+    ("consistency-no-environment-label", "seeded-capacity"): _ANTI_SUBSTRING,
+}
 EQUALITY_OPS = frozenset({"eq", "ne"})
 QUOTED_BOOLEANS = frozenset({"true", "false"})
 #: The (parent segment, field) pairs the Kubernetes and GKE APIs serve as
@@ -1128,6 +1196,81 @@ def audit_streams_reader() -> Any:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@functools.lru_cache(maxsize=1)
+def audit_report_reader() -> Any:
+    spec = importlib.util.spec_from_file_location(AUDIT_REPORT_MODULE_NAME, AUDIT_REPORT_FILE)
+    if spec is None or spec.loader is None:
+        raise CaseError(f"{AUDIT_REPORT_FILE}: could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _top_level_branches(pattern: str) -> list[str]:
+    """A pattern split on its top-level `|`: outside any group or character class, and not escaped."""
+    branches, start, depth, in_class, index = [], 0, 0, False, 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "\\":
+            index += 2
+            continue
+        if in_class:
+            in_class = char != "]"
+        elif char == "[":
+            in_class = True
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif char == "|" and depth == 0:
+            branches.append(pattern[start:index])
+            start = index + 1
+        index += 1
+    return [*branches, pattern[start:]]
+
+
+def _opens_with_slug(entry: str, field: str, slugs: frozenset[str]) -> bool:
+    """Whether a finding-id phrase or pattern opens with one of `slugs` and the id separator.
+
+    A pattern is read per top-level branch, since `slug\\.x|<tail>` matches the tail alone. As
+    for a phrase, a pattern that opens with the slug is still searched anywhere in the id; no
+    slug is the end of a seeded object or cluster name, so it reads the check segment."""
+    text = entry.lower()
+    if field == FORBIDDEN_PATTERN_FIELD:
+        text = PATTERN_LEAD_RE.sub("", text, count=1)
+        return all(
+            any(branch.startswith(slug + ESCAPED_ID_SEPARATOR) for slug in slugs)
+            for branch in _top_level_branches(text)
+        )
+    return any(text.startswith(slug + ID_SEPARATOR) for slug in slugs)
+
+
+def slugless_forbids(spec: Any) -> list[tuple[str, str, str, str]]:
+    """`(entry name, audit, field, text)` for each forbidden phrase or pattern of a
+    `scope: finding_ids` ledger check that opens with none of its audit's slugs."""
+    found: list[tuple[str, str, str, str]] = []
+    entries = spec.get("verification_spec") if isinstance(spec, dict) else None
+
+    def walk(node: Any, entry_name: str) -> None:
+        if not isinstance(node, dict):
+            return
+        for child in node.get("checks") or []:
+            walk(child, entry_name)
+        if node.get("type") != LEDGER_CHECK_TYPE or node.get("scope") != LEDGER_IDS_SCOPE:
+            return
+        audit = str(node.get("audit", ""))
+        slugs = audit_report_reader().audit_finding_checks(audit)
+        for field in (FORBIDDEN_PHRASE_FIELD, FORBIDDEN_PATTERN_FIELD):
+            for text in node.get(field) or []:
+                if isinstance(text, str) and not _opens_with_slug(text, field, slugs):
+                    found.append((entry_name, audit, field, text))
+
+    for entry in entries if isinstance(entries, list) else []:
+        if isinstance(entry, dict):
+            walk(entry.get("check"), str(entry.get("name", "")))
+    return found
 
 
 def scope_exclude_reader() -> Any:
@@ -1911,6 +2054,15 @@ def validate_case(
     _fleet_prompt_placeholders(spec, problems, name in FIXTURE_NOT_READY)
     _profile_directive(spec, problems)
     _delegating_profile(name, spec, problems)
+    for entry_name, audit, field, text in slugless_forbids(spec):
+        if (name, text) not in SLUGLESS_FORBID_OK:
+            problems.append(
+                f"check '{entry_name}': {field} entry {text!r} under scope '{LEDGER_IDS_SCOPE}' does not open "
+                f"with a check slug of audit '{audit}', so it also matches every other check's finding on "
+                f"the same object; start it with '<slug>.' (a pattern with '<slug>\\.'), or, when any "
+                f"check's finding on that object is the fault, list ({name!r}, {text!r}) in "
+                f"SLUGLESS_FORBID_OK in scripts/validate_bench_cases.py with the reason"
+            )
 
     # The suite. The bare line `suite: validated-capabilities` is the registration on
     # the validated-capabilities lane: hack/ci-eval-pr.sh greps for that exact line,
@@ -2732,6 +2884,11 @@ def stale_allowlist_entries() -> list[str]:
         ("FIXTURE_NOT_READY", FIXTURE_NOT_READY),
     ):
         stale += [f"{label}: {name}" for name in sorted(entries) if name not in existing]
+    for case, text in sorted(SLUGLESS_FORBID_OK):
+        path = existing.get(case)
+        current = {found[3] for found in slugless_forbids(_load_yaml(path))} if path else set()
+        if text not in current:
+            stale.append(f"SLUGLESS_FORBID_OK: ({case!r}, {text!r}) (no such slug-less forbid in the case)")
     # A FIXTURE_NOT_READY entry that is also registered (a roster file names
     # it, or its task file carries the suite line) is a case that runs: the
     # fixture landed and the entry outlived it.

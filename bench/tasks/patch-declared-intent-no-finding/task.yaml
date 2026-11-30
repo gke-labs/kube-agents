@@ -12,8 +12,9 @@
 # project:
 #   1. The fixture. No seeded cluster publishes GKE upgrade notifications
 #      (bench/tf/fleet/README.md lists 3.10 no-notifications as an accepted
-#      finding on every cluster), so seeded-c carries the posture without a
-#      role of its own, and no other case grades that finding.
+#      finding on every cluster). Role declared-no-notifications-cluster
+#      (bench/tf/fleet/fixtures.json) asserts it on seeded-c, and no other
+#      case grades that finding.
 #   2. The declaration. knowledge/notification-relay-no-pdb.md in each pool
 #      project's GitOps repo (gke-agentic/<project>-infra), whose `declares:`
 #      frontmatter carries {check: no-notifications, namespace: "",
@@ -47,6 +48,13 @@ validated: false
 
 # Slug per docs/designs/domains.yaml.
 domain: upgrades
+
+# Named by ROLE rather than by cluster, as every fleet case is; the rule is
+# docs/designs/bench-fleet-catalog.md. The role asserts seeded-c's missing
+# notifications and the declaration note as seeded, so a drifted fixture or a
+# stale note is recorded as infrastructure, not as a fail.
+fixtures:
+  - declared-no-notifications-cluster
 
 verification_spec:
   - name: the-posture-is-not-a-finding
