@@ -22018,10 +22018,25 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         # The design doc and the site's observability page list these words: a
         # new routed host adds one, and both pages then need it.
         self.assertEqual(
-            {"monitoring", "cloudtrace", "container", "logging"},
+            {"monitoring", "cloudtrace", "container", "logging", "cloudbilling"},
             set(credential_proxy.API_RELAY_AUDIT_SUBCOMMANDS.values()),
         )
         self.assertNotIn(credential_proxy.API_RELAY_AUDIT_TOOL, CommandExecutor.ALLOWED_EXECUTABLES)
+
+    def test_cloudbilling_catalog_read_is_forwarded_with_cloudbilling_audit_subcommand(self):
+        self.reply.update(body=b'{"skus":[{"skuId":"0000-0000-0000"}]}')
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, _, payload = self._json_request(
+                "/v1/gcp/cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus?currencyCode=USD&pageSize=100"
+            )
+        self.assertEqual(200, status)
+        self.assertEqual({"skus": [{"skuId": "0000-0000-0000"}]}, payload)
+        self.assertEqual(1, len(self.upstream_requests))
+        self.assertEqual("/v1/services/6F81-5844-456A/skus?currencyCode=USD&pageSize=100", self.upstream_requests[0][0])
+        self.assertEqual(["cloudbilling.googleapis.com"], self.relay.hosts)
+        audits = self._audits(logs)
+        self.assertEqual(["started", "completed"], [a["status"] for a in audits])
+        self.assertEqual(["cloudbilling", "cloudbilling"], [a["subcommand"] for a in audits])
 
     def test_in_a_custom_universe_the_audit_subcommand_is_still_the_service_word(self):
         universe = "apis-tpczero.example"

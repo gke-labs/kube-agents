@@ -111,7 +111,7 @@ The three `kubeagents_vcs_forge_` series say which forge the install's managed r
 
 The state comes from the first reads of each attempt: the credential, the account and the listing. A later read of one pull request that fails does not change it, except a refusal for the request quota.
 
-A provider's connected and repository series are omitted once its last attempt is more than an hour old. Its age series stays, so a sweep that stopped shows as stale. A provider whose repositories are all in the `identity` state is not attempted again, so its age grows from the time they were found.
+The connected and repository series are omitted once the sweep's last report is more than an hour old. The age series stay, so a sweep that stopped shows as stale. A provider whose repositories are all in the `identity` state is not attempted again. It stays at `0` while the sweep reports, and its age grows from the time they were found.
 
 Two limits apply. A forge with no managed repository, such as one that holds only context repositories, is not attempted and has no series. The attempt reads the repository; it does not prove that the credential can write to it.
 
@@ -280,7 +280,7 @@ The origin fields (`proposalsFromChat` to `proposalsFromOther`) clear on the sam
 
 The same poll reads the watcher's `kubeagents_data_volume_bytes` into `status.storageStatus.capacityBytes` and `freeBytes` and the `DataVolumeNearlyFull` condition. It also reads the labels of the `k8s_event_watcher_cluster_up` series into the `ScopeUndeclared` condition, which names the clusters the reconcile adopted beyond the host while `spec.scope` declares no membership.
 
-The poll reads the broker's three `kubeagents_vcs_forge_` series into the `ForgeConnected` condition. It is `True` when every managed repository on every forge answered the last sweep. It is `False` when one did not, with the worst state as the reason. It is `Unknown` when a forge was last attempted over an hour ago and none reports a failure. [Forge connection](#forge-connection) says what the series cover.
+The poll reads the broker's three `kubeagents_vcs_forge_` series into the `ForgeConnected` condition. It is `True` when every managed repository on every forge answered the last sweep. It is `False` when one did not, with the worst state as the reason. It is `Unknown` when the sweep last reported over an hour ago. [Forge connection](#forge-connection) says what the series cover.
 
 On Slack-enabled installs, the poll reads the A2A gateway's `kubeagents_a2a_gateway_slack_connected` gauge into the `SlackConnected` condition (`True` on the first `1`; `False` and `Degraded` with `SlackConnectionFailed` after two consecutive `0` polls, without changing `Ready` or `phase`; see the [CRD reference](/kube-agents/operator/platformagent-crd/#what-degraded-reports)).
 
@@ -394,7 +394,7 @@ All container `stdout`/`stderr` is ingested by Cloud Logging by the GKE log agen
 
 The credential broker's own log is one JSON object per line, the record that says why it refused to start included — `severity`, `timestamp`, `logger`, `message`, and `exception` when a traceback is attached — and each command on the broker's exec route adds `tool_execution_audit` records whose `request_id`, `principal`, `tool`, `subcommand`, `status`, `broker_tier`, `class` and `broker_pod` are fields of their own (plus `pod`, the caller's pod when its token was pod-bound, which is how a session pod's command is tied to its conversation), with `exit_code` and `duration_ms` once a command has run (a command killed after its caller left has the duration only) and `rule` on a refusal.
 
-A read through the broker's Cloud API relay adds the same records, with `tool` set to `gcp-api`. Its `subcommand` is the Google service: `monitoring`, `cloudtrace`, `container`, `logging`, or `other` for a host the relay does not serve. A forwarded read carries `upstream_status`, the HTTP status Google returned, in place of `exit_code`. The `message` of a relay record names the host and the path as the caller sent them, cut to a fixed length, and never the query.
+A read through the broker's Cloud API relay adds the same records, with `tool` set to `gcp-api`. Its `subcommand` is the Google service: `monitoring`, `cloudtrace`, `container`, `logging`, `cloudbilling`, or `other` for a host the relay does not serve. A forwarded read carries `upstream_status`, the HTTP status Google returned, in place of `exit_code`. The `message` of a relay record names the host and the path as the caller sent them, cut to a fixed length, and never the query.
 
 A log read that the relay accepts writes one more broker log line, `api body checked`, before it asks Google. That line ends with `resource=projects/<project>`, the project whose entries the read asked for, so a read that fails after that point still names its project. The line is not a `tool_execution_audit` record and has no fields of its own: its `message` carries `request_id=<id>`, so search the message text for the `request_id` of the read's records. The record of a forwarded log read ends its `message` with the same `resource=`. A refused log read names no project.
 
