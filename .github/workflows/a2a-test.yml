@@ -94,6 +94,9 @@ on:
       # lint case, so a case-only change has to run it.
       - "tests/conformance/chat/**"
       - "tests/conformance/chat-ux/**"
+      # lib/answerscrub's TestScrubAnswerCredentialShapes reads this fixture
+      # across the module line, so a fixture-only change has to run it.
+      - "tests/conformance/fixtures/credential-shapes.json"
   workflow_dispatch:
 
 # A re-push supersedes this pull request's earlier run instead of stacking a
@@ -166,6 +169,7 @@ jobs:
               - "agents/platform/plugins/incident_context/**"
               - "tests/conformance/chat/**"
               - "tests/conformance/chat-ux/**"
+              - "tests/conformance/fixtures/credential-shapes.json"
 
       - name: Set up Go
         if: steps.filter.outputs.a2a == 'true'
