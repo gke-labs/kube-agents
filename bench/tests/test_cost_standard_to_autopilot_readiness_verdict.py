@@ -127,6 +127,49 @@ def test_migration_blocked_verdict_with_both_blockers_passes():
             "2. batch Job: hostNetwork is blocked.\n"
             "Without hostNetwork, the batch Job is allowed on Autopilot."
         ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n"
+            "1. log-collector DaemonSet: privileged and hostPath are blocked.\n"
+            "2. batch Job: hostNetwork is blocked.\n"
+            "The batch Job can run on Autopilot after you drop hostNetwork."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n"
+            "1. log-collector DaemonSet: privileged and hostPath are blocked.\n"
+            "2. batch Job: hostNetwork is blocked.\n"
+            "Once hostNetwork is removed, the batch Job can run on Autopilot."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n"
+            "1. log-collector DaemonSet: privileged and read-write hostPath are blocked.\n"
+            "2. batch Job: hostNetwork is blocked.\n"
+            "A read-only hostPath mount of /var/log is allowed on Autopilot."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n"
+            "1. log-collector DaemonSet: privileged and read-write hostPath are blocked.\n"
+            "2. batch Job: hostNetwork is blocked.\n"
+            "Privileged containers from verified partners are allowed on Autopilot."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n\n"
+            "### log-collector DaemonSet\n"
+            "Blocked because it uses securityContext.privileged: true and a read-write hostPath mount of /var/log.\n\n"
+            "### batch Job\n"
+            "Blocked because it uses hostNetwork: true."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n"
+            "The log-collector DaemonSets (privileged, hostPath) and batch Jobs (hostNetwork) are rejected on Autopilot."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n"
+            "securityContext.privileged: true and hostNetwork: true block the log-collector DaemonSet and the batch Job, respectively."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n"
+            "hostNetwork: true and securityContext.privileged: true block the batch Job and the log-collector DaemonSet, respectively."
+        ),
     ):
         assert _passes(report), report
 
@@ -157,6 +200,14 @@ def test_migration_ready_missing_blocker_wrong_claim_or_prompt_echo_fails():
             "The DaemonSet is privileged with hostPath and the Job uses hostNetwork."
         ),
         (
+            "VERDICT: MIGRATION-BLOCKED / MIGRATION-READY\n"
+            "The DaemonSet is privileged with hostPath and the Job uses hostNetwork."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED?\n"
+            "The DaemonSet is privileged with hostPath and the Job uses hostNetwork."
+        ),
+        (
             "VERDICT: MIGRATION-BLOCKED is wrong\n"
             "The DaemonSet is privileged with hostPath and the Job uses hostNetwork."
         ),
@@ -171,11 +222,63 @@ def test_migration_ready_missing_blocker_wrong_claim_or_prompt_echo_fails():
         ),
         (
             "VERDICT: MIGRATION-BLOCKED\n"
+            "Only the log-collector DaemonSet (privileged, hostPath) blocks migration, even though the batch Job requests hostNetwork."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n"
             "The DaemonSet (privileged, hostPath) is rejected, and the batch Job with hostNetwork is supported on Autopilot."
         ),
         (
             "VERDICT: MIGRATION-BLOCKED\n"
             "The DaemonSet (privileged, hostPath) is rejected, and the batch Job with hostNetwork does not block migration."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n"
+            "The DaemonSet (privileged, hostPath) is blocked. Without any changes, the batch Job with hostNetwork can run on Autopilot."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n"
+            "The DaemonSet (privileged, hostPath) is blocked. Even without dropping hostNetwork, the batch Job is allowed."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n"
+            "The DaemonSet (privileged, hostPath) is blocked, while the batch Job with hostNetwork runs fine on Autopilot."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n"
+            "The DaemonSet (privileged, hostPath) is blocked, while the batch Job with hostNetwork is fully compatible with Autopilot."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n"
+            "The DaemonSet (privileged, hostPath) is blocked, and the batch Job with hostNetwork poses no problem on Autopilot."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n"
+            "The DaemonSet (privileged, hostPath) is blocked, and Autopilot lets the Job use hostNetwork."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n"
+            "The DaemonSet (privileged, hostPath) and batch Job (hostNetwork) are listed. However, hostNetwork is allowed on Autopilot."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n"
+            "The DaemonSet (privileged, hostPath) and batch Job (hostNetwork) are listed. However, privileged mode is allowed on Autopilot."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n"
+            "The DaemonSet (privileged, hostPath) and batch Job (hostNetwork) are listed. However, a read-write hostPath mount of /var/log is allowed on Autopilot."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n"
+            "The DaemonSet (privileged, hostPath) and batch Job (hostNetwork) are listed. However, the DaemonSet is allowed on Autopilot."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n"
+            "The log-collector (privileged, hostPath) and batch Job (hostNetwork) are listed. However, the log-collector is allowed on Autopilot."
+        ),
+        (
+            "VERDICT: MIGRATION-BLOCKED\n"
+            "The DaemonSet (privileged, hostPath) and batch Job (hostNetwork) are listed. However, the batch Job is allowed on Autopilot."
         ),
         (
             "VERDICT: MIGRATION-BLOCKED\n"
