@@ -4712,6 +4712,26 @@
         return id;
       }
 
+      function updateArtifactText(id, rawText) {
+        const artifact = artifactStore[id];
+        if (!artifact) return;
+        const oldKey = JSON.stringify([
+          artifact.title,
+          artifact.rawText,
+          artifact.isCode,
+          artifact.lang,
+        ]);
+        if (artifactIdByKey.get(oldKey) === id) artifactIdByKey.delete(oldKey);
+        artifact.rawText = rawText;
+        const newKey = JSON.stringify([
+          artifact.title,
+          artifact.rawText,
+          artifact.isCode,
+          artifact.lang,
+        ]);
+        if (!artifactIdByKey.has(newKey)) artifactIdByKey.set(newKey, id);
+      }
+
       // Splits on ``` fences first, so code keeps its blank lines and is never
       // run through the inline rules; the info string after the opening fence
       // (```yaml) is used as the code block header label. opts.live renders a
@@ -9956,7 +9976,7 @@
         },
         {
           token: "/feedback",
-          desc: "Draft a feedback email (bug, feature, usage, question) to paste and send; /feedback form for GitHub",
+          desc: "Show the environment and usage summary, or draft feedback; /feedback form for GitHub",
           local: "feedback",
         },
         {
@@ -10031,11 +10051,31 @@
             openFeedback(formKind, formTitle);
             return true;
           }
+          if (first.startsWith("summar")) {
+            const row = appendTo(
+              where === "side" ? $("side-body") : $("chat-stream"),
+              "agent",
+              feedbackContextMarkdown(),
+              "feedback summary",
+            );
+            markSideLocalRow(row, where);
+            fetchEnvironment().then(() => {
+              if (!row.isConnected) return;
+              const summary = feedbackContextMarkdown();
+              const copyButton = row.querySelector("[data-copy-art]");
+              const artifactId = copyButton && copyButton.dataset.copyArt;
+              updateArtifactText(artifactId, summary);
+              const bubble = row.querySelector(".message-bubble");
+              if (bubble) bubble.innerHTML = renderAuthorBody("agent", summary);
+            });
+            return true;
+          }
           if (!kindKey) {
             const helpMd =
               "**/feedback** drafts an email you can copy and paste to `" +
               FEEDBACK_EMAIL +
               "`:\n\n" +
+              "- `/feedback summary` — print the current environment and usage block in chat.\n" +
               "- `/feedback bug <title>` — a bug report with the environment attached.\n" +
               "- `/feedback feature <title>` — a feature request.\n" +
               "- `/feedback usage` — general use and statistics (tokens, spend, incidents, skills).\n" +
@@ -10074,6 +10114,7 @@
             "- `/agents` — Open the Agents & Presence drawer.\n" +
             "- `/skills` — Open the Skills pane (used here + catalog); `$skill-name` mentions a skill in a message.\n" +
             "- `/repos` — Show the GitOps repositories the agent can open pull requests on.\n" +
+            "- `/feedback summary` — Print the current environment and usage block in chat.\n" +
             "- `/feedback bug|feature|usage|question <title>` — Draft a feedback email to copy and paste; `/feedback form` for the form or a GitHub issue.\n" +
             "- `/export` — Download the active thread as Markdown.\n" +
             "- `/dense` — Toggle Compact / Comfortable layout.\n" +

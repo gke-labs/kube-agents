@@ -1377,7 +1377,8 @@ func pageSource(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return string(page)
+	// Checkouts on Windows may carry CRLF; the extractors match LF-only text.
+	return strings.ReplaceAll(string(page), "\r\n", "\n")
 }
 
 // pageJS returns the source of each named top-level function (four-space
@@ -1531,6 +1532,131 @@ console.log(JSON.stringify([
 	handler := pageSnippet(t, `$("feedback-kind-bar").addEventListener("click"`, "\n      });\n")
 	if strings.Contains(handler, `.value = ""`) || strings.Contains(handler, `template = "1"`) {
 		t.Errorf("the feedback kind bar resets the Details body:\n%s", handler)
+	}
+}
+
+// "/feedback summary" prints the environment and usage block in place, as the
+// gateway's "/feedback summary" does in chat, rather than the command help.
+func TestPageFeedbackSummaryPrintsTheEnvironmentBlock(t *testing.T) {
+	script := `const SLASH_COMMANDS = [{ token: "/feedback", local: "feedback" }];
+const FEEDBACK_EMAIL = "kube-agents-feedback@google.com";
+const pending = { centre: null, side: null };
+const calls = [];
+const chatRows = [];
+const artifactStore = {};
+let artifactSeq = 0;
+const artifactIdByKey = new Map();
+` + pageJS(t, "registerArtifact", "updateArtifactText") + `
+let environment = "STALE-ENV-BLOCK";
+let feedbackVersion = 0;
+const environmentFetches = [];
+const $ = id => ({ id, dataset: {} });
+const messageRow = (role, text, tag) => {
+  const artId = registerArtifact("Platform Agent (12:00 PM)", text, false, "markdown");
+  return { innerHTML: role + ":" + tag + ":" + text, artId };
+};
+const appendTo = (container, role, text, tag) => {
+  const rendered = messageRow(role, text, tag);
+  const bubble = { innerHTML: role + ":" + text };
+  const copyButton = { dataset: { copyArt: rendered.artId } };
+  const openButton = { dataset: { openArt: rendered.artId } };
+  const row = {
+    role,
+    text,
+    tag,
+    container: container.id,
+    dataset: {},
+    isConnected: true,
+    bubble,
+    copyButton,
+    openButton,
+    querySelector: selector => selector === "[data-copy-art]"
+      ? copyButton
+      : selector === "[data-open-art]"
+        ? openButton
+        : bubble,
+  };
+  chatRows.push(row);
+  return row;
+};
+const renderAuthorBody = (role, text) => role + ":" + text;
+const markSideLocalRow = () => {};
+const feedbackContextMarkdown = () => environment + "-" + ++feedbackVersion;
+const fetchEnvironment = () => {
+  const fetch = Promise.resolve().then(() => { environment = "FRESH-ENV-BLOCK"; });
+  environmentFetches.push(fetch);
+  return fetch;
+};
+const postFeedbackDraft = (where, kindKey, title) => calls.push(["draft", kindKey, title]);
+const openFeedback = (kind, title) => calls.push(["form", kind, title]);
+` + pageJS(t, "findSlashCommand", "handleSlashCommand") + `
+handleSlashCommand("/feedback summary", "centre");
+handleSlashCommand("/feedback summary", "side");
+await Promise.all(environmentFetches);
+
+console.log(JSON.stringify({
+  row: chatRows.map(r => r.bubble.innerHTML),
+  artifacts: Object.entries(artifactStore).map(([id, a]) => [id, a.rawText]),
+  artifactCount: Object.keys(artifactStore).length,
+  copyIds: chatRows.map(r => r.copyButton.dataset.copyArt),
+  openIds: chatRows.map(r => r.openButton.dataset.openArt),
+  where: chatRows.map(r => r.container),
+  calls,
+}));`
+	want := `{"row":["agent:FRESH-ENV-BLOCK-3","agent:FRESH-ENV-BLOCK-4"],"artifacts":[["art_1","FRESH-ENV-BLOCK-3"],["art_2","FRESH-ENV-BLOCK-4"]],"artifactCount":2,"copyIds":["art_1","art_2"],"openIds":["art_1","art_2"],"where":["chat-stream","side-body"],"calls":[]}`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("/feedback summary did not refresh the environment block in each pane: got %s, want %s", got, want)
+	}
+}
+
+// The helpers the summary path calls must exist as top-level functions in the
+// real page; the test above stubs them, so this guards against a rename.
+func TestPageFeedbackSummaryHelpersExist(t *testing.T) {
+	for _, name := range []string{
+		"appendTo",
+		"markSideLocalRow",
+		"feedbackContextMarkdown",
+		"updateArtifactText",
+	} {
+		if src := pageJS(t, name); !strings.Contains(src, name) {
+			t.Errorf("index.html does not define %s", name)
+		}
+	}
+}
+
+func TestPageHelpListsFeedbackSummary(t *testing.T) {
+	script := `const SLASH_COMMANDS = [
+  { token: "/help", local: "help" },
+  { token: "/feedback", local: "feedback" },
+];
+const FEEDBACK_EMAIL = "kube-agents-feedback@google.com";
+const rows = [];
+const $ = id => ({ id, dataset: {} });
+const appendTo = (_container, _role, text) => { rows.push(text); return {}; };
+const markSideLocalRow = () => {};
+` + pageJS(t, "findSlashCommand", "handleSlashCommand") + `
+handleSlashCommand("/help", "centre");
+handleSlashCommand("/feedback", "centre");
+console.log(JSON.stringify(rows.map(text => text.includes("` + "`/feedback summary`" + `"))));`
+	want := `[true,true]`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("help command summary entries = %s, want %s", got, want)
+	}
+}
+
+func TestPageFeedbackSummaryRefreshesItsExistingArtifact(t *testing.T) {
+	script := `let artifactSeq = 0;
+const artifactStore = {};
+const artifactIdByKey = new Map();
+` + pageJS(t, "registerArtifact", "updateArtifactText") + `
+const id = registerArtifact("Platform Agent (12:00 PM)", "STALE", false, "markdown");
+updateArtifactText(id, "FRESH");
+const refreshed = registerArtifact("Platform Agent (12:00 PM)", "FRESH", false, "markdown");
+const stale = registerArtifact("Platform Agent (12:00 PM)", "STALE", false, "markdown");
+console.log(JSON.stringify({ id, refreshed, stale, count: Object.keys(artifactStore).length }));`
+	want := `{"id":"art_1","refreshed":"art_1","stale":"art_2","count":2}`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("refreshed artifact mapping = %s, want %s", got, want)
 	}
 }
 
