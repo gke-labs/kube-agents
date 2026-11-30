@@ -378,8 +378,8 @@ leave open:
   admission. When an unattended trigger submitted the
   task, `proxyToken` also carries that `trigger` (`{name, origin, stream, script}`), which the verifier
   found equal to the grant's at admission (added 11/11, #4685). The submission's run claims
-  (`requester`, `interactive`, `scheduledRun` beside `trigger` in the authority block, read as
-  strictly) go to the verifier the same way, and `proxyToken` carries them (as `requester`,
+  (`requester`, `interactive`, `scheduledRun` in the authority block's `runClaims` object, beside
+  `trigger` and apart from the block's own top-level `requester`, read as strictly) go to the verifier the same way, and `proxyToken` carries them (as `requester`,
   `interactive`, `scheduled_run`) only when the verifier's answer says it compared them with the
   grant's (`runClaimsChecked`). Past an older verifier the task runs without them, as before the
   claims, and is never refused for it; a task that gets no `proxyToken` drops them, logged by

@@ -170,10 +170,13 @@ func readTrigger(dec *json.Decoder) (*Trigger, error) {
 	return t, nil
 }
 
-// The authority block's keys for the claimed run claims (#4685, Track 7),
-// the same keys the grant's Entry spells them with, and each object claim's
-// own keys.
+// The authority block's key for the claimed run claims (#4685, Track 7): one
+// object, so the claims never meet a key the gateway already writes there
+// (its top-level requester is the ingress's AuthorityRequester, another
+// shape). Inside it the claims take the keys the grant's Entry spells them
+// with, and each object claim has its own keys.
 const (
+	authorityRunClaimsKey    = "runClaims"
 	authorityRequesterKey    = "requester"
 	authorityInteractiveKey  = "interactive"
 	authorityScheduledRunKey = "scheduledRun"
@@ -186,19 +189,22 @@ var (
 )
 
 // RunClaimsFromAuthority pulls the run claims a submission claims out of an
-// envelope's authority block: the top-level keys requester, interactive and
-// scheduledRun, beside trigger. The gateway is the one writer (piece 2b of
-// Track 7); like the trigger they are claims, not authority, until the
-// verifier finds each equal to the grant's (profile.run). The zero RunClaims
-// when the block names none: the block absent or null, or every key absent;
-// a requester or scheduledRun of null names none, as a null trigger does.
+// envelope's authority block: the runClaims object beside trigger, holding
+// requester, interactive and scheduledRun. The gateway is the one writer
+// (piece 2b of Track 7); like the trigger they are claims, not authority,
+// until the verifier finds each equal to the grant's (profile.run). The zero
+// RunClaims when the block names none: the block absent or null, runClaims
+// absent or null, or every claim in it absent; a requester or scheduledRun of
+// null names none, as a null trigger does. Every other top-level key, the
+// gateway's own requester included, is skipped.
 //
 // It reads the block as strictly as TriggerFromAuthority: no key twice and
-// no key that equals one of these (or a claim's own keys) only under case
-// folding, at either level; no null inside a claim; interactive a JSON
-// boolean and nothing else; each claim in its shape. Anything malformed is an
-// error, never read as none, so a block another reader would see differently
-// never reaches the verifier, let alone a credential.
+// no key that equals runClaims, one of its claims, or a claim's own keys only
+// under case folding, at any level; no null inside a claim; interactive a JSON
+// boolean and nothing else; no key in runClaims but its three claims; each
+// claim in its shape. Anything malformed is an error, never read as none, so
+// a block another reader would see differently never reaches the verifier,
+// let alone a credential.
 func RunClaimsFromAuthority(raw json.RawMessage) (RunClaims, error) {
 	if len(raw) == 0 {
 		return RunClaims{}, nil
@@ -218,18 +224,16 @@ func RunClaimsFromAuthority(raw json.RawMessage) (RunClaims, error) {
 		return RunClaims{}, fmt.Errorf("authority block is not a JSON object")
 	}
 	var rc RunClaims
-	seen := map[string]bool{}
+	seen := false
 	for dec.More() {
 		kt, err := dec.Token()
 		if err != nil {
 			return RunClaims{}, fmt.Errorf("authority block: %w", err)
 		}
 		key, _ := kt.(string)
-		if !slices.Contains(runClaimKeys, key) {
-			for _, k := range runClaimKeys {
-				if strings.EqualFold(key, k) {
-					return RunClaims{}, fmt.Errorf("authority block carries %q, %q in another case", key, k)
-				}
+		if key != authorityRunClaimsKey {
+			if strings.EqualFold(key, authorityRunClaimsKey) {
+				return RunClaims{}, fmt.Errorf("authority block carries %q, %q in another case", key, authorityRunClaimsKey)
 			}
 			var skip json.RawMessage
 			if err := dec.Decode(&skip); err != nil {
@@ -237,8 +241,54 @@ func RunClaimsFromAuthority(raw json.RawMessage) (RunClaims, error) {
 			}
 			continue
 		}
-		if seen[key] {
+		if seen {
 			return RunClaims{}, fmt.Errorf("authority block carries %q twice", key)
+		}
+		seen = true
+		if rc, err = readRunClaims(dec); err != nil {
+			return RunClaims{}, err
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return RunClaims{}, fmt.Errorf("authority block: %w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return RunClaims{}, fmt.Errorf("authority block: trailing data")
+	}
+	return rc, nil
+}
+
+// readRunClaims reads the runClaims value at dec: the zero RunClaims for
+// null, else an object whose keys are among its three claims, each once.
+func readRunClaims(dec *json.Decoder) (RunClaims, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return RunClaims{}, fmt.Errorf("authority runClaims: %w", err)
+	}
+	if tok == nil {
+		return RunClaims{}, nil
+	}
+	if tok != json.Delim('{') {
+		return RunClaims{}, fmt.Errorf("authority runClaims is not a JSON object")
+	}
+	var rc RunClaims
+	seen := map[string]bool{}
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return RunClaims{}, fmt.Errorf("authority runClaims: %w", err)
+		}
+		key, _ := kt.(string)
+		if !slices.Contains(runClaimKeys, key) {
+			for _, k := range runClaimKeys {
+				if strings.EqualFold(key, k) {
+					return RunClaims{}, fmt.Errorf("authority runClaims carries %q, %q in another case", key, k)
+				}
+			}
+			return RunClaims{}, fmt.Errorf("authority runClaims: unknown key %q", key)
+		}
+		if seen[key] {
+			return RunClaims{}, fmt.Errorf("authority runClaims carries %q twice", key)
 		}
 		seen[key] = true
 		switch key {
@@ -279,10 +329,7 @@ func RunClaimsFromAuthority(raw json.RawMessage) (RunClaims, error) {
 		}
 	}
 	if _, err := dec.Token(); err != nil {
-		return RunClaims{}, fmt.Errorf("authority block: %w", err)
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return RunClaims{}, fmt.Errorf("authority block: trailing data")
+		return RunClaims{}, fmt.Errorf("authority runClaims: %w", err)
 	}
 	return rc, nil
 }

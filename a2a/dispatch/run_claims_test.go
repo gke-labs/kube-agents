@@ -33,7 +33,7 @@ func claimedEnv(t *testing.T, profile, taskID, capKey, claims string, params map
 	t.Helper()
 	env := submissionEnv(t, profile, taskID, capKey, params)
 	if claims != "" {
-		claims = "," + claims
+		claims = `,"runClaims":{` + claims + `}`
 	}
 	env.Authority = json.RawMessage(fmt.Sprintf(`{"grants":{"capability":{"key":%q,"revision":1}}%s}`, capKey, claims))
 	return env

@@ -12,7 +12,14 @@ const (
 	authRequester    = `{"backend":"slack","subject":"hmac:0123456789abcdef0123456789abcdef"}`
 	authScheduledRun = `{"origin":"user","schedule":"kubeagents-system/daily-report"}`
 	authGrants       = `"grants":{"capability":{"key":"root.t","revision":1}}`
+	// authGatewayRequester is the requester the gateway's ingress writes at
+	// the block's top level today (gateway.AuthorityRequester), another shape
+	// from the run claim's, which lives under runClaims.
+	authGatewayRequester = `"requester":{"principal":"slack:U1","backend":"slack","subject":"hmac:0123456789abcdef0123456789abcdef","verifiedBy":"slack-signature"}`
 )
+
+// rc wraps run claims in the authority block's runClaims object.
+func rc(inner string) string { return `{"runClaims":{` + inner + `}}` }
 
 // RunClaimsFromAuthority reads the block's requester, interactive and
 // scheduledRun, and a block naming none reads as none.
@@ -21,15 +28,18 @@ func TestRunClaimsFromAuthorityReadsTheClaims(t *testing.T) {
 		raw  string
 		want RunClaims
 	}{
-		"absent block":          {"", RunClaims{}},
-		"null block":            {`null`, RunClaims{}},
-		"no claims":             {`{` + authGrants + `,"trigger":null}`, RunClaims{}},
-		"requester":             {`{` + authGrants + `,"requester":` + authRequester + `}`, RunClaims{Requester: ptr(testRequester)}},
-		"interactive":           {`{"requester":` + authRequester + `,"interactive":true}`, RunClaims{Requester: ptr(testRequester), Interactive: true}},
-		"interactive false":     {`{"interactive":false}`, RunClaims{}},
-		"scheduled run":         {`{"scheduledRun":` + authScheduledRun + `}`, RunClaims{ScheduledRun: ptr(testScheduledRun)}},
-		"null object claims":    {`{"requester":null,"scheduledRun":null}`, RunClaims{}},
-		"all three, keys mixed": {`{"scheduledRun":` + authScheduledRun + `,` + authGrants + `,"interactive":true,"requester":` + authRequester + `}`, RunClaims{Requester: ptr(testRequester), Interactive: true, ScheduledRun: ptr(testScheduledRun)}},
+		"absent block":           {"", RunClaims{}},
+		"null block":             {`null`, RunClaims{}},
+		"no claims":              {`{` + authGrants + `,"trigger":null}`, RunClaims{}},
+		"null runClaims":         {`{` + authGrants + `,"runClaims":null}`, RunClaims{}},
+		"empty runClaims":        {`{"runClaims":{}}`, RunClaims{}},
+		"gateway requester only": {`{` + authGrants + `,` + authGatewayRequester + `,"trigger":null}`, RunClaims{}},
+		"requester":              {`{` + authGrants + `,` + authGatewayRequester + `,"runClaims":{"requester":` + authRequester + `}}`, RunClaims{Requester: ptr(testRequester)}},
+		"interactive":            {rc(`"requester":` + authRequester + `,"interactive":true`), RunClaims{Requester: ptr(testRequester), Interactive: true}},
+		"interactive false":      {rc(`"interactive":false`), RunClaims{}},
+		"scheduled run":          {rc(`"scheduledRun":` + authScheduledRun), RunClaims{ScheduledRun: ptr(testScheduledRun)}},
+		"null object claims":     {rc(`"requester":null,"scheduledRun":null`), RunClaims{}},
+		"all three, keys mixed":  {`{"runClaims":{"scheduledRun":` + authScheduledRun + `,"interactive":true,"requester":` + authRequester + `},` + authGrants + `}`, RunClaims{Requester: ptr(testRequester), Interactive: true, ScheduledRun: ptr(testScheduledRun)}},
 	} {
 		got, err := RunClaimsFromAuthority(json.RawMessage(tc.raw))
 		if err != nil {
@@ -45,32 +55,38 @@ func TestRunClaimsFromAuthorityReadsTheClaims(t *testing.T) {
 // Anything malformed is an error, never read as none.
 func TestRunClaimsFromAuthorityIsStrict(t *testing.T) {
 	for name, raw := range map[string]string{
-		"not an object":             `[]`,
-		"trailing data":             `{"interactive":true} {}`,
-		"trailing data after null":  `null {}`,
-		"truncated":                 `{"interactive":true`,
-		"malformed requester":       `{"requester":{"backend":"slack","subject":"alice"}}`,
-		"requester bad backend":     `{"requester":{"backend":"a.b","subject":"hmac:0123456789abcdef0123456789abcdef"}}`,
-		"requester missing subject": `{"requester":{"backend":"slack"}}`,
-		"requester unknown key":     `{"requester":{"backend":"slack","subject":"hmac:0123456789abcdef0123456789abcdef","tier":"write"}}`,
-		"requester not an object":   `{"requester":"slack"}`,
-		"requester key twice":       `{"requester":{"backend":"slack","backend":"slack","subject":"hmac:0123456789abcdef0123456789abcdef"}}`,
-		"requester key case twin":   `{"requester":{"Backend":"slack","subject":"hmac:0123456789abcdef0123456789abcdef"}}`,
-		"null inside requester":     `{"requester":{"backend":"slack","subject":null}}`,
-		"null inside scheduled run": `{"scheduledRun":{"origin":null,"schedule":"kubeagents-system/daily-report"}}`,
-		"malformed scheduled run":   `{"scheduledRun":{"origin":"builtin","schedule":"kubeagents-system/daily-report"}}`,
-		"scheduled run bad name":    `{"scheduledRun":{"origin":"user","schedule":"daily-report"}}`,
-		"interactive a string":      `{"interactive":"true"}`,
-		"interactive a number":      `{"interactive":1}`,
-		"interactive null":          `{"interactive":null}`,
-		"interactive an object":     `{"interactive":{}}`,
-		"interactive twice":         `{"interactive":false,"interactive":true}`,
-		"requester twice":           `{"requester":` + authRequester + `,"requester":` + authRequester + `}`,
-		"scheduled run twice":       `{"scheduledRun":null,"scheduledRun":` + authScheduledRun + `}`,
-		"interactive case twin":     `{"Interactive":true}`,
-		"requester case twin":       `{"REQUESTER":` + authRequester + `}`,
-		"scheduled run case twin":   `{"scheduledrun":` + authScheduledRun + `}`,
-		"a twin beside the key":     `{"interactive":false,"INTERACTIVE":true}`,
+		"not an object":                     `[]`,
+		"trailing data":                     rc(`"interactive":true`) + ` {}`,
+		"trailing data after null":          `null {}`,
+		"truncated":                         `{"runClaims":{"interactive":true}`,
+		"malformed requester":               rc(`"requester":{"backend":"slack","subject":"alice"}`),
+		"requester bad backend":             rc(`"requester":{"backend":"a.b","subject":"hmac:0123456789abcdef0123456789abcdef"}`),
+		"requester missing subject":         rc(`"requester":{"backend":"slack"}`),
+		"requester unknown key":             rc(`"requester":{"backend":"slack","subject":"hmac:0123456789abcdef0123456789abcdef","tier":"write"}`),
+		"requester not an object":           rc(`"requester":"slack"`),
+		"requester key twice":               rc(`"requester":{"backend":"slack","backend":"slack","subject":"hmac:0123456789abcdef0123456789abcdef"}`),
+		"requester key case twin":           rc(`"requester":{"Backend":"slack","subject":"hmac:0123456789abcdef0123456789abcdef"}`),
+		"null inside requester":             rc(`"requester":{"backend":"slack","subject":null}`),
+		"null inside scheduled run":         rc(`"scheduledRun":{"origin":null,"schedule":"kubeagents-system/daily-report"}`),
+		"malformed scheduled run":           rc(`"scheduledRun":{"origin":"builtin","schedule":"kubeagents-system/daily-report"}`),
+		"scheduled run bad name":            rc(`"scheduledRun":{"origin":"user","schedule":"daily-report"}`),
+		"interactive a string":              rc(`"interactive":"true"`),
+		"interactive a number":              rc(`"interactive":1`),
+		"interactive null":                  rc(`"interactive":null`),
+		"interactive an object":             rc(`"interactive":{}`),
+		"interactive twice":                 rc(`"interactive":false,"interactive":true`),
+		"requester twice":                   rc(`"requester":` + authRequester + `,"requester":` + authRequester),
+		"scheduled run twice":               rc(`"scheduledRun":null,"scheduledRun":` + authScheduledRun),
+		"interactive case twin":             rc(`"Interactive":true`),
+		"requester case twin":               rc(`"REQUESTER":` + authRequester),
+		"scheduled run case twin":           rc(`"scheduledrun":` + authScheduledRun),
+		"a twin beside the key":             rc(`"interactive":false,"INTERACTIVE":true`),
+		"runClaims not an object":           `{"runClaims":[]}`,
+		"runClaims a string":                `{"runClaims":"x"}`,
+		"runClaims twice":                   `{"runClaims":{},"runClaims":{}}`,
+		"runClaims case twin":               `{"RunClaims":{}}`,
+		"runClaims unknown key":             rc(`"tier":"write"`),
+		"runClaims gateway requester shape": rc(authGatewayRequester),
 	} {
 		got, err := RunClaimsFromAuthority(json.RawMessage(raw))
 		if err == nil {

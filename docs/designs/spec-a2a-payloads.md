@@ -252,8 +252,9 @@ the grant itself binds, both ways (a trigger the grant lacks, and a grant trigge
 omits, are each refused). Only then does the dispatcher copy it into the task's
 credential-proxy credential, where the broker reads it ([`scheduling-on-profiles.md`](scheduling-on-profiles.md)).
 A block whose `trigger` is present but malformed is refused at admission, never read as none.
-The run claims sit beside it under the grant's own keys: `requester` (`{backend, subject}`),
-`interactive` (a JSON boolean) and `scheduledRun` (`{origin, schedule}`), read as strictly
+The run claims sit beside it in one `runClaims` object, under the grant's own keys: `requester`
+(`{backend, subject}`), `interactive` (a JSON boolean) and `scheduledRun` (`{origin, schedule}`),
+read as strictly
 (`capability.RunClaimsFromAuthority`) and refused at admission when malformed. They are claims
 too: the verifier holds each equal to the grant's, and the dispatcher copies them into the
 credential-proxy credential only when the verifier's answer carries `runClaimsChecked`. An older
