@@ -614,6 +614,19 @@ type ProbeSink interface {
 	SetProbe(ConversationProbe)
 }
 
+// TaskLocator answers which door conversation's record lists a task, or ""
+// when none does (Registry.LocateDoorTask). It says where a task is, not
+// whose: the door checks the conversation is its caller's before it reads
+// the task. It may delete an index entry it finds leading nowhere, so only
+// the active gateway hands it out.
+type TaskLocator func(ctx context.Context, taskID string) (string, error)
+
+// TaskLocatorSink is the optional extension a door implements to find a
+// task it didn't see start, as after a gateway handover (#7454).
+type TaskLocatorSink interface {
+	SetTaskLocator(TaskLocator)
+}
+
 // SessionLookup answers whether the gateway has started a task in a
 // conversation and the session is not idle past the idle TTL, and, with a
 // true, the moment that answer stops being trustworthy. A running task
@@ -716,6 +729,13 @@ type ConversationState struct {
 	SubmittedAt time.Time
 	Age         time.Duration
 	Detached    bool
+	// Canceled is the record's word that the gateway canceled TaskID
+	// (TaskRef.Canceled), active or not: the relay mutes such a task's end
+	// and reports it canceled, whatever its stream says. StatusMsgID is the
+	// active task's rolling line, the message id the relay edits; "" when
+	// TaskID isn't the active task.
+	Canceled    bool
+	StatusMsgID string
 	// ExecutorState is the state the task's stream shows -- "" when the
 	// stream has no events for it at all (no executor has touched it),
 	// otherwise the latest status event's state, which for a stream that
@@ -740,6 +760,12 @@ type ConversationState struct {
 	TerminalSource TerminalSource
 	Result         string
 	Reason         string
+	// CardStopText and CardStop are a final task's card-stop result, read
+	// off its result artifact as the relay's observeCardStop reads it: the
+	// gateway's text for it and the cardStop part. A door shows them as a
+	// canceled task's one artifact. Empty when the result carries none.
+	CardStopText string
+	CardStop     *lib.Part
 	// Activity is the task's tool-call trace as the stream holds it: the
 	// data part of every part of the activity artifact, in arrival order
 	// (stream order for an executor that appends to one artifact id),
