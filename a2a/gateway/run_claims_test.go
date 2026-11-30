@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -409,23 +410,54 @@ func withBackend(c capability.RunClaims, backend string) capability.RunClaims {
 	return c
 }
 
-// TestTheBlocksRequesterAndTheTasksAreOnePseudonym: for a backend whose ids
-// are case-insensitive (Google Chat, Teams), the authority block's requester
-// subject and the task's (which tier membership and the run claims use) are
-// the same pseudonym, so one person is never spelled two ways.
-func TestTheBlocksRequesterAndTheTasksAreOnePseudonym(t *testing.T) {
-	ps := NewPseudonymizer([]byte("0123456789abcdef0123456789abcdef"))
-	for _, backend := range []string{gchatBackend, teamsBackend, discordBackend, injectBackend} {
-		const author = " Users/AbC123 "
-		block := BuildAuthority(ps, func(string) string { return "" }, "p", backend, author, "v", "conv", "group", nil, true)
-		if want := requesterSubject(ps, backend, author); block.Requester.Subject != want {
-			t.Errorf("%s: block subject %q, task subject %q", backend, block.Requester.Subject, want)
-		}
+// TestTheAuditAndMembershipPseudonymsStaySeparate: the block's requester
+// subject is the audit pseudonym (the raw id's hash, which the audit join
+// keys on), and the run claims' requester is the membership pseudonym
+// (requesterSubject, which tier membership and the allow lists key on). For a
+// mixed-case Google Chat id the two differ, and each is what its consumer
+// expects.
+func TestTheAuditAndMembershipPseudonymsStaySeparate(t *testing.T) {
+	ps := NewPseudonymizer([]byte("test-salt"))
+	const author = "Alice@Corp.example"
+	block := BuildAuthority(ps, func(string) string { return "" }, author, gchatBackend, author, "v", "conv", "group", nil, true)
+	if want := AuditSubject(ps.Hash(author)); block.Requester.Subject != want {
+		t.Errorf("block subject %q, want the raw id's hash %q (the audit join keys on it)", block.Requester.Subject, want)
 	}
-	upper := BuildAuthority(ps, func(string) string { return "" }, "p", gchatBackend, "USERS/ABC", "v", "c", "group", nil, true)
-	lower := BuildAuthority(ps, func(string) string { return "" }, "p", gchatBackend, "users/abc", "v", "c", "group", nil, true)
-	if upper.Requester.Subject != lower.Requester.Subject {
-		t.Errorf("one Google Chat user is two block subjects: %q and %q", upper.Requester.Subject, lower.Requester.Subject)
+	membership := requesterSubject(ps, gchatBackend, author)
+	if membership != ps.Hash("alice@corp.example") {
+		t.Fatalf("membership subject %q isn't the lowercased id's hash", membership)
+	}
+	ts := humanRoot()
+	ts.Requester = TaskRequester{Backend: gchatBackend, Subject: membership}
+	got := claimsGateway(true).runClaimsFor(ts)
+	if got.Requester == nil || got.Requester.Subject != membership {
+		t.Fatalf("run claims requester %+v, want the membership subject %q", got.Requester, membership)
+	}
+	if string(block.Requester.Subject) == got.Requester.Subject {
+		t.Fatal("the audit and membership subjects agree for a mixed-case id, so this test no longer shows they are separate")
+	}
+}
+
+// TestTheAuditSubjectIsItsOwnType: the block's requester subject is an
+// AuditSubject, and every subject an authorization check reads (a task's
+// requester, which tier membership, the allow lists and the delegation
+// checks take, and the run claims' requester, which the schedule creator and
+// #6791's write rule will take) is a plain string. So handing the audit
+// pseudonym to one of those checks doesn't compile without a visible
+// conversion: nothing compares the two by accident.
+func TestTheAuditSubjectIsItsOwnType(t *testing.T) {
+	audit := reflect.TypeOf(AuthorityRequester{}).Field(2)
+	if audit.Name != "Subject" || audit.Type != reflect.TypeOf(AuditSubject("")) {
+		t.Fatalf("AuthorityRequester.%s is %v, want Subject of type AuditSubject", audit.Name, audit.Type)
+	}
+	for name, typ := range map[string]reflect.Type{
+		"TaskRequester":        reflect.TypeOf(TaskRequester{}),
+		"capability.Requester": reflect.TypeOf(capability.Requester{}),
+	} {
+		f, ok := typ.FieldByName("Subject")
+		if !ok || f.Type.Kind() != reflect.String || f.Type == reflect.TypeOf(AuditSubject("")) {
+			t.Errorf("%s.Subject is %v, want a plain string (the membership pseudonym)", name, f.Type)
+		}
 	}
 }
 

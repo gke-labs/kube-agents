@@ -36,11 +36,23 @@ const rosterCap = 32
 // AuthorityRequester identifies who asked. All identifiers are pseudonymous:
 // HMAC under the install salt (decided 8/24).
 type AuthorityRequester struct {
-	Principal  string `json:"principal"`
-	Backend    string `json:"backend"`
-	Subject    string `json:"subject"`
-	VerifiedBy string `json:"verifiedBy"`
+	Principal  string       `json:"principal"`
+	Backend    string       `json:"backend"`
+	Subject    AuditSubject `json:"subject"`
+	VerifiedBy string       `json:"verifiedBy"`
 }
+
+// AuditSubject is the block's requester subject: the hash of the raw,
+// case-preserved author id, which the cross-surface audit join keys on
+// (resolvePrincipal's Google Chat case says why it keeps the case). It is the
+// AUDIT pseudonym, not the MEMBERSHIP one: tier membership, the allow lists,
+// the schedule creator and a task's run claims key on requesterSubject
+// (TaskRequester.Subject, runClaims.requester.subject), which normalizes the
+// id per backend, so the two differ for a mixed-case Google Chat or Teams id.
+// Its own type, so an authorization check that takes a membership subject (a
+// string) can't be handed this one without a visible conversion; nothing
+// should compare the two.
+type AuditSubject string
 
 // AuthorityAudience snapshots the room at the moment of the ask. Snapshots,
 // deliberately: when the classifier later asks "who could have read this,"
@@ -184,12 +196,9 @@ func BuildAuthority(ps *Pseudonymizer, resolve func(string) string, principal, b
 	}
 	return Authority{
 		Requester: AuthorityRequester{
-			Principal: ps.Hash(principal),
-			Backend:   backend,
-			// The requester's one pseudonym (requesterSubject): the key tier
-			// membership, the allow lists and a task's run claims use, so the
-			// block never spells one person two ways.
-			Subject:    requesterSubject(ps, backend, subjectID),
+			Principal:  ps.Hash(principal),
+			Backend:    backend,
+			Subject:    AuditSubject(ps.Hash(subjectID)),
 			VerifiedBy: verifiedBy,
 		},
 		Audience: AuthorityAudience{
