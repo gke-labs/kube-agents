@@ -60,6 +60,7 @@ _spec.loader.exec_module(plant)
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     monkeypatch.setenv("FLEET_AUDIT_REPORTS_DIR", str(tmp_path / "reports"))
+    monkeypatch.setattr(plant, "STORE_ROOT", str(tmp_path / "reports"))
     monkeypatch.delenv(report_status.REPORT_STORE_ENV, raising=False)
     return tmp_path / "reports"
 
@@ -113,7 +114,7 @@ def test_teardown_removes_exactly_the_plant(store):
     before = files_under(store)
     plant.seed(audit_report, AUDIT, GITOPS, NOW)
     assert files_under(store) != before
-    plant.teardown(audit_report, AUDIT, GITOPS)
+    plant.teardown(audit_report, AUDIT)
     assert files_under(store) == before
 
 
@@ -125,7 +126,7 @@ def test_teardown_puts_back_a_latest_the_seed_moved_aside(store):
     before = {name: (store / name).read_bytes() for name in files_under(store) if (store / name).is_file()}
     plant.seed(audit_report, AUDIT, GITOPS, NOW)
     assert json.loads((stream / "latest.json").read_text())["status"] == plant.CLEAN_STATUS
-    plant.teardown(audit_report, AUDIT, GITOPS)
+    plant.teardown(audit_report, AUDIT)
     after = {name: (store / name).read_bytes() for name in files_under(store) if (store / name).is_file()}
     assert after == before
 
@@ -149,7 +150,7 @@ def test_a_second_seed_without_teardown_refuses_and_keeps_the_real_latest(store)
     plant.seed(audit_report, AUDIT, GITOPS, NOW)
     with pytest.raises(SystemExit, match="not torn down"):
         plant.seed(audit_report, AUDIT, GITOPS, NOW)
-    plant.teardown(audit_report, AUDIT, GITOPS)
+    plant.teardown(audit_report, AUDIT)
     assert snapshot(store) == before
     assert json.loads((stream / "latest.json").read_text())["status"] == "REAL"
 
@@ -164,7 +165,7 @@ def test_a_seed_that_fails_part_way_leaves_teardown_what_it_needs(store, monkeyp
     monkeypatch.setattr(plant, "write_record", boom)
     with pytest.raises(RuntimeError):
         plant.seed(audit_report, AUDIT, GITOPS, NOW)
-    plant.teardown(audit_report, AUDIT, GITOPS)
+    plant.teardown(audit_report, AUDIT)
     assert snapshot(store) == before
 
 
@@ -314,3 +315,175 @@ def test_the_stack_runs_both_modes():
     main_tf = (STACK / "main.tf").read_text(encoding="utf-8")
     assert f'- {plant.SEED_MODE} "${{var.audit_id}}"' in main_tf
     assert f'- {plant.TEARDOWN_MODE} "${{self.triggers.audit_id}}"' in main_tf
+
+
+# --- #6110 and #7499: the store's root, the note and a teardown that never resolves ---
+
+
+def stream_dir():
+    return audit_report.reports_dir_for(AUDIT, GITOPS)
+
+
+def test_teardown_finds_the_plant_without_resolving_the_repository(store, monkeypatch):
+    # #7499: a teardown that resolved the repository again could land in
+    # another store directory on a forge or broker hiccup and remove nothing.
+    real_stream()
+    before = snapshot(store)
+    plant.seed(audit_report, AUDIT, GITOPS, NOW)
+
+    def resolves(*args, **kwargs):
+        raise AssertionError("teardown resolved the repository")
+
+    monkeypatch.setattr(audit_report, "resolve_reachable_repo", resolves)
+    monkeypatch.setattr(audit_report, "resolve_repo_or_no_forge", resolves)
+    plant.main(["run_start.py", plant.TEARDOWN_MODE, AUDIT])
+    assert snapshot(store) == before
+
+
+def failing_on_call(monkeypatch, nth):
+    """Make the `nth` note write fail after its file was opened and half written."""
+    real = plant.write_owned
+    calls = {"n": 0}
+
+    def write_owned(path, text, owner):
+        if Path(path).name.endswith(".tmp") or Path(path).name == plant.PLANT_NOTE:
+            calls["n"] += 1
+            if calls["n"] == nth:
+                real(path, text[: len(text) // 2], owner)
+                raise OSError("no space left on device")
+        real(path, text, owner)
+
+    monkeypatch.setattr(plant, "write_owned", write_owned)
+
+
+@pytest.mark.parametrize("nth", [1, 2, 3])
+def test_a_note_write_cut_short_leaves_a_whole_note_or_none(store, monkeypatch, nth):
+    # Writes: 1 the first note, 2 the backup's name before the move, 3 the
+    # planted bytes' digest after the report.
+    real_stream()
+    before = snapshot(store)
+    failing_on_call(monkeypatch, nth)
+    with pytest.raises(OSError):
+        plant.seed(audit_report, AUDIT, GITOPS, NOW)
+    note_path = stream_dir() / plant.PLANT_NOTE
+    if note_path.exists():
+        json.loads(note_path.read_text())
+    assert not list(stream_dir().glob(f".{plant.PLANT_NOTE}.*"))
+    monkeypatch.undo()
+    monkeypatch.setenv("FLEET_AUDIT_REPORTS_DIR", str(store))
+    monkeypatch.setattr(plant, "STORE_ROOT", str(store))
+    plant.teardown(audit_report, AUDIT)
+    assert snapshot(store) == before
+
+
+def test_teardown_keeps_a_real_latest_that_replaced_the_plant(store):
+    real_stream()
+    plant.seed(audit_report, AUDIT, GITOPS, NOW)
+    (stream_dir() / "latest.json").write_text('{"status": "NEWER"}')
+    plant.teardown(audit_report, AUDIT)
+    assert json.loads((stream_dir() / "latest.json").read_text()) == {"status": "NEWER"}
+    assert not (stream_dir() / plant.LATEST_BACKUP).exists()
+    assert not (stream_dir() / plant.PLANT_NOTE).exists()
+
+
+def test_teardown_does_not_bring_back_a_latest_a_real_run_deleted(store):
+    real_stream()
+    plant.seed(audit_report, AUDIT, GITOPS, NOW)
+    (stream_dir() / "latest.json").unlink()
+    plant.teardown(audit_report, AUDIT)
+    assert not (stream_dir() / "latest.json").exists()
+    assert not (stream_dir() / plant.LATEST_BACKUP).exists()
+
+
+def test_teardown_ignores_a_note_naming_paths_outside_its_store_and_keeps_it(store, tmp_path):
+    real_stream()
+    before = snapshot(store)
+    outside = tmp_path / "outside.json"
+    outside.write_text("keep")
+    note_path = stream_dir() / plant.PLANT_NOTE
+    note_path.write_text(json.dumps({"record": str(outside), "ring": str(outside), "backup": str(outside), "created": []}))
+    plant.teardown(audit_report, AUDIT)
+    assert outside.read_text() == "keep"
+    assert note_path.exists()
+    note_path.unlink()
+    assert snapshot(store) == before
+
+
+def test_the_seed_refuses_a_store_root_that_is_not_the_stores(store, tmp_path, monkeypatch):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.setenv("FLEET_AUDIT_REPORTS_DIR", str(elsewhere))
+    with pytest.raises(SystemExit, match="not "):
+        plant.seed(audit_report, AUDIT, GITOPS, NOW)
+    assert not any(elsewhere.iterdir())
+
+
+def test_the_seed_refuses_a_root_named_through_a_link(store, tmp_path, monkeypatch):
+    store.mkdir(parents=True, exist_ok=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(store)
+    monkeypatch.setenv("FLEET_AUDIT_REPORTS_DIR", str(alias))
+    with pytest.raises(SystemExit):
+        plant.seed(audit_report, AUDIT, GITOPS, NOW)
+    assert not any(store.iterdir())
+
+
+def test_the_repository_comes_from_the_registration_not_a_forge_probe(monkeypatch):
+    def probe(*args, **kwargs):
+        raise AssertionError("the seed probed the forge")
+
+    monkeypatch.setattr(audit_report, "resolve_reachable_repo", probe)
+    monkeypatch.setattr(audit_report, "resolve_repo_or_no_forge", lambda audit_id, repo=None: repo or GITOPS)
+    assert plant.publish_repo(audit_report, AUDIT, "") == GITOPS
+
+
+def test_the_store_root_is_the_listeners():
+    store_module = REPO / "agents" / "platform" / "scripts" / "audit_report_store.py"
+    assert f'DEFAULT_REPORTS_DIR = "{plant.STORE_ROOT}"' in store_module.read_text(encoding="utf-8")
+
+
+def test_teardown_will_not_unlink_through_a_linked_runs_directory(store, tmp_path):
+    # Teardown runs as root in the sandbox, in a store the sandbox user owns: a
+    # runs/ swapped for a link must not steer an unlink outside the store.
+    real_stream()
+    plant.seed(audit_report, AUDIT, GITOPS, NOW)
+    victim_dir = tmp_path / "victim"
+    victim_dir.mkdir()
+    victim = victim_dir / "x.json"
+    victim.write_text("keep")
+    runs = stream_dir() / "runs"
+    for entry in runs.iterdir():
+        entry.unlink()
+    runs.rmdir()
+    runs.symlink_to(victim_dir)
+    note_path = stream_dir() / plant.PLANT_NOTE
+    note = json.loads(note_path.read_text())
+    note["ring"] = str(runs / "x.json")
+    note_path.write_text(json.dumps(note))
+    removed, skipped = plant.teardown(audit_report, AUDIT)
+    assert victim.read_text() == "keep"
+    assert skipped and note_path.exists()
+
+
+def test_an_unreadable_note_is_kept_and_fails_the_teardown(store):
+    real_stream()
+    plant.seed(audit_report, AUDIT, GITOPS, NOW)
+    note_path = stream_dir() / plant.PLANT_NOTE
+    note_path.write_text("{not json")
+    with pytest.raises(SystemExit) as stop:
+        plant.main(["run_start.py", plant.TEARDOWN_MODE, AUDIT])
+    assert stop.value.code == 1
+    assert note_path.exists()
+
+
+def test_a_note_that_cannot_be_written_leaves_no_directories(store, monkeypatch):
+    def boom(*args, **kwargs):
+        raise OSError("read-only store")
+
+    monkeypatch.setattr(plant, "write_note", boom)
+    before = files_under(store)
+    with pytest.raises(OSError):
+        plant.seed(audit_report, AUDIT, GITOPS, NOW)
+    # Directories too: a store directory no note names would change what
+    # `start` answers about a stream's first run.
+    assert files_under(store) == before

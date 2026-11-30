@@ -104,8 +104,10 @@ echo '{"type":"result","subtype":"success","result":"ok"}'
 // call's arguments are not published (no input key, and the title stops at
 // the subcommand). So does a Claude Code tool call's, whose id the driver
 // reads from the tool_use block. A call with no id, or with an id outside
-// activityCallID's alphabet, gets no callId key at all.
+// activityCallID's alphabet or length bound, gets no callId key at all.
 func TestACoreAgentToolCallsActivityCarriesItsCallID(t *testing.T) {
+	maxLenID := strings.Repeat("a", 128)
+	overLenID := strings.Repeat("a", 129)
 	for _, c := range []struct {
 		name, script string
 		driver       Driver
@@ -131,6 +133,16 @@ echo '{"type":"result","subtype":"success","result":"done"}'
 		{"off-shape-id", `
 read first || exit 1
 echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu 1/../x","name":"Bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}]}}'
+echo '{"type":"result","subtype":"success","result":"done"}'
+`, nil, ""},
+		{"max-len-id", `
+read first || exit 1
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"` + maxLenID + `","name":"Bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}]}}'
+echo '{"type":"result","subtype":"success","result":"done"}'
+`, nil, maxLenID},
+		{"over-len-id", `
+read first || exit 1
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"` + overLenID + `","name":"Bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}]}}'
 echo '{"type":"result","subtype":"success","result":"done"}'
 `, nil, ""},
 	} {
@@ -170,7 +182,7 @@ echo '{"type":"result","subtype":"success","result":"done"}'
 			raw, has := entry["callId"]
 			if c.wantCallID == "" {
 				if has {
-					t.Errorf("entry %s has a callId the harness never gave", a.Parts[0].Data)
+					t.Errorf("entry %s has a callId, want none", a.Parts[0].Data)
 				}
 				return
 			}
