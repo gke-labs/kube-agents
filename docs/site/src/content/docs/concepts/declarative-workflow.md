@@ -47,7 +47,7 @@ Sending a branch up is **fast-forward only**: a second round on the same branch 
 
 ### Size ceilings on the working copy
 
-In step 1 the credential broker clones the repository and sends its history to the agent as one bundle. Two ceilings bound that step. The broker refuses a repository over either one with a code, `prepare` fails, and no working copy is made.
+In step 1 the credential broker clones the repository and sends its history to the agent as one bundle. The clone and the bundle each have a size ceiling. The broker refuses a repository over either one with a code, `prepare` fails, and no working copy is made.
 
 | Code               | What is over the ceiling                                                         | Default | Variable                            |
 | ------------------ | -------------------------------------------------------------------------------- | ------- | ----------------------------------- |
@@ -63,16 +63,16 @@ platformAgent:
   deployment:
     env:
       - name: CREDENTIAL_PROXY_MAX_BUNDLE_BYTES
-        value: "268435456" # 256 MiB
+        value: "134217728" # 128 MiB
 ```
 
 On an `install.sh` install, the chart value goes in the `TF_VAR_extra_helm_values` line of `install.env`. [Breaking changes in recent releases](/kube-agents/install/upgrade/#breaking-changes-in-recent-releases) shows the form of that line. A value that is not a whole number above 0 keeps the default, and the broker's log has a warning that names the variable.
 
-A higher ceiling takes more of the broker's memory and disk. The broker holds a bundle in memory while it builds the answer, and it writes a clone to its scratch disk until the step ends. No figure is measured for the memory that a larger bundle takes. [`spec.deployment.credentialProxy.resources`](/kube-agents/operator/platformagent-crd/#specdeploymentcredentialproxyresources) sets the memory limit and the limit on the scratch disk. The broker's size limit for a request to these routes follows the bundle ceiling, so there is no second variable to set.
+A higher ceiling takes more memory and disk. The broker holds a bundle in memory while it builds the answer, and it writes a clone to its scratch disk until the step ends. [`spec.deployment.credentialProxy.resources`](/kube-agents/operator/platformagent-crd/#specdeploymentcredentialproxyresources) sets its memory limit and the limit on the scratch disk. The agent's shell holds the same bundle in memory when the helper reads the answer, and [`shellSandbox.resources`](/kube-agents/operator/platformagent-crd/#shellsandbox) sets its memory limit. No figure is measured for the memory that a larger bundle takes on either side. The broker's size limit for a request to these routes follows the bundle ceiling, so there is no second variable to set.
 
 The bundle ceiling also bounds a change that the agent sends up in step 3. The agent's side refuses a change over 64 MiB before it sends it, and no setting moves that limit.
 
-A snapshot has a ceiling of its own, refused as `SNAPSHOT_TOO_LARGE`. [When Config Connector is not applying a file](#when-config-connector-is-not-applying-a-file) says how to raise it.
+The same ceilings bound the working copies that `fleet-audit` takes. The clone ceiling also bounds the clone behind a snapshot, and a snapshot has a ceiling of its own, refused as `SNAPSHOT_TOO_LARGE`. [When Config Connector is not applying a file](#when-config-connector-is-not-applying-a-file) says how to raise it.
 
 ## Answering a reviewer on the PR
 
