@@ -14,7 +14,7 @@
     },
     "annotations": {
       "kubeagents.x-k8s.io/dispatch-profile": "tse",
-      "kubeagents.x-k8s.io/dispatch-template-hash": "d542c9ee3a391d92",
+      "kubeagents.x-k8s.io/dispatch-template-hash": "313e6d7036c666b4",
       "kubeagents.x-k8s.io/dispatch-tier": "unattended"
     }
   },
@@ -206,6 +206,10 @@
               {
                 "name": "FLEET_AUDIT_SCRATCH_DIR",
                 "value": "/scratch"
+              },
+              {
+                "name": "KUBE_AGENTS_KUBECONFIG_DIR",
+                "value": "/scratch/.kubeconfigs"
               },
               {
                 "name": "A2A_DELEGATE_TOOL",

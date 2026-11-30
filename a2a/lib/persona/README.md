@@ -182,7 +182,9 @@ worker refuses `antigravity`, which has no persona adapter yet.
     grant takes the server's `include` list. The worker sends them in each
     turn's stdin envelope.
   - Tools pass through as the manifest names them, for the harness's tool
-    grant to map. `coreagent.ScriptPaths` names the scripts the shell may run.
+    grant to map. `coreagent.ScriptPaths` lists the scripts' absolute paths;
+    a persona's shell runs any command, so the list tells the model where the
+    scripts are rather than limiting what the shell runs.
   - A profile worker's core-agent tool grant is read from this rendering
     (`workeradapter.PersonaToolPolicy`) and grants what the Claude Code
     rendering does: `read_file` the read tools, `shell` any command
@@ -217,8 +219,8 @@ worker refuses `antigravity`, which has no persona adapter yet.
     `metadata` values, a script whose path isn't letters, digits, `.`, `_`,
     `-` and `/`, and a script when the persona doesn't grant `shell`.
   - The server name `a2a` is reserved, for every harness, for the worker's
-    own delegate server, which the worker adds per turn (a core-agent turn
-    doesn't carry it yet).
+    own delegate server, which the worker adds per turn (core-agent: on a
+    session turn that may delegate; a profile turn's waits on #6789).
 
 ## An example
 

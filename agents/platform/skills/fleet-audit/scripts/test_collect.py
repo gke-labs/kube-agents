@@ -6180,6 +6180,532 @@ class TestImagePullFailingCollection(unittest.TestCase):
         self.assertEqual(self.candidates(result), [])
 
 
+class TestMissingEphemeralStorageLimit(unittest.TestCase):
+    """§3.30 (`missing-ephemeral-storage-limit`): Standard-cluster workloads
+    whose containers or native sidecars omit a positive
+    `resources.limits["ephemeral-storage"]` (with no namespace LimitRange default)."""
+
+    SLUG = "missing-ephemeral-storage-limit"
+    CLUSTER = {"name": "prod-usc1", "project": "acme", "location": "us-central1", "autopilot": False}
+
+    def _run_check(self, items, *, autopilot=False, compute_classes=None):
+        dump = dump_of(*items)
+        workloads = collect.normalize_workloads(dump)
+        context = collect.build_context(dump, workloads)
+        context[collect.CONTEXT_AUTOPILOT] = autopilot
+        if compute_classes is not None:
+            context["compute_classes"] = compute_classes
+        hits = []
+        for workload in workloads:
+            hit = collect.check_missing_ephemeral_storage_limit(workload, context)
+            if hit is not None:
+                hits.append((workload["ns"], hit))
+        return hits
+
+    def _node(self, name, *, disk_pressure=False, labels=None, taints=None):
+        conditions = []
+        if disk_pressure:
+            conditions.append({"type": "DiskPressure", "status": "True"})
+        else:
+            conditions.append({"type": "DiskPressure", "status": "False"})
+        return {
+            "kind": "Node",
+            "metadata": {"name": name, "labels": labels or {}},
+            "spec": {"taints": taints or []},
+            "status": {"conditions": conditions},
+        }
+
+    def test_spec_is_registered_as_workload_minor(self):
+        spec = next(s for s in collect.OBTAINABILITY_CHECKS if s.slug == self.SLUG)
+        self.assertEqual((spec.kind, spec.severity, spec.autopilot_severity), ("workload", "minor", None))
+
+    def test_flags_workload_missing_ephemeral_request_and_limit(self):
+        dep = with_container_resources(
+            deployment("batch-worker-a", ns="seeded-compute-class", **{"spec.replicas": 1}),
+            {"requests": {"cpu": "10m", "memory": "8Mi"}, "limits": {"memory": "16Mi"}},
+        )
+        dep["spec"]["template"]["spec"]["containers"][0]["name"] = "worker"
+        hits = self._run_check([dep, self._node("node-1")])
+        self.assertEqual(len(hits), 1)
+        ns, hit = hits[0]
+        self.assertEqual(ns, "seeded-compute-class")
+        self.assertEqual(hit["object"], "Deployment/batch-worker-a")
+        self.assertEqual(hit["severity"], "minor")
+        self.assertEqual(hit["excerpt"], "containers missing ephemeral-storage request and limit: worker")
+        self.assertEqual(hit["impact"], collect._IMPACT_EPHEMERAL_STORAGE_UNBOUNDED)
+
+    def test_flags_container_with_request_but_no_limit(self):
+        dep = with_container_resources(
+            deployment("worker"),
+            {"requests": {"cpu": "100m", "memory": "64Mi", "ephemeral-storage": "500Mi"}, "limits": {"memory": "128Mi"}},
+        )
+        hits = self._run_check([dep])
+        self.assertEqual(len(hits), 1)
+        _, hit = hits[0]
+        self.assertEqual(hit["severity"], "minor")
+        self.assertEqual(hit["excerpt"], "containers missing ephemeral-storage limit (request declared): app")
+
+    def test_multi_container_distinguishes_missing_both_missing_limit_only_and_bounded(self):
+        dep = deployment("multi")
+        dep["spec"]["template"]["spec"]["containers"] = [
+            {"name": "api", "image": "app:1", "resources": {"limits": {"memory": "128Mi"}}},
+            {"name": "worker", "image": "app:1", "resources": {"requests": {"ephemeral-storage": "256Mi"}}},
+            {"name": "bounded", "image": "app:1", "resources": {"limits": {"ephemeral-storage": "1Gi"}}},
+        ]
+        hits = self._run_check([dep])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(
+            hits[0][1]["excerpt"],
+            "containers missing ephemeral-storage request and limit: api; missing limit only (request declared): worker",
+        )
+
+    def test_positive_limit_without_request_is_not_flagged(self):
+        dep = with_container_resources(
+            deployment("bounded"),
+            {"limits": {"ephemeral-storage": "1Gi"}},
+        )
+        self.assertEqual(self._run_check([dep]), [])
+
+    def test_zero_ephemeral_storage_limit_is_still_flagged(self):
+        dep = with_container_resources(
+            deployment("zero-limit"),
+            {"limits": {"ephemeral-storage": "0"}},
+        )
+        hits = self._run_check([dep])
+        self.assertEqual(len(hits), 1)
+        self.assertIn("app", hits[0][1]["excerpt"])
+
+    def test_native_sidecar_is_checked_while_plain_init_container_is_skipped(self):
+        dep = with_container_resources(
+            deployment("sidecar-pod"),
+            {"limits": {"ephemeral-storage": "1Gi"}},
+        )
+        dep["spec"]["template"]["spec"]["initContainers"] = [
+            {"name": "plain-init", "image": "busybox:1"},
+            {"name": "log-shipper", "image": "fluentbit:1", "restartPolicy": "Always"},
+        ]
+        hits = self._run_check([dep])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(
+            hits[0][1]["excerpt"],
+            "containers missing ephemeral-storage request and limit: log-shipper",
+        )
+
+    def test_plain_init_container_alone_is_not_flagged(self):
+        dep = with_container_resources(
+            deployment("init-only"),
+            {"limits": {"ephemeral-storage": "1Gi"}},
+        )
+        dep["spec"]["template"]["spec"]["initContainers"] = [
+            {"name": "migrate", "image": "busybox:1"},
+        ]
+        self.assertEqual(self._run_check([dep]), [])
+
+    def test_limitrange_default_limit_suppresses_finding(self):
+        dep = deployment("api", ns="team-a")
+        lr = {
+            "kind": "LimitRange",
+            "metadata": {"name": "defaults", "namespace": "team-a"},
+            "spec": {"limits": [{"type": "Container", "default": {"ephemeral-storage": "2Gi"}}]},
+        }
+        self.assertEqual(self._run_check([dep, lr]), [])
+
+    def test_limitrange_default_request_only_still_flags_missing_limit_and_notes_limitrange(self):
+        dep = deployment("api", ns="team-a")
+        lr = {
+            "kind": "LimitRange",
+            "metadata": {"name": "defaults", "namespace": "team-a"},
+            "spec": {"limits": [{"type": "Container", "defaultRequest": {"ephemeral-storage": "500Mi"}}]},
+        }
+        hits = self._run_check([dep, lr])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(
+            hits[0][1]["excerpt"],
+            "containers missing ephemeral-storage request and limit: app; "
+            "namespace LimitRange sets defaultRequest for ephemeral-storage",
+        )
+
+    def test_standard_exclusions_apply(self):
+        sys_dep = deployment("sys-app", ns="kube-system")
+        addon_dep = deployment("addon-app")
+        addon_dep["metadata"]["labels"] = {"addonmanager.kubernetes.io/mode": "Reconcile"}
+        exempt_dep = deployment("exempt-app")
+        exempt_dep["metadata"]["annotations"] = {collect.OPT_OUT_KEY: "exempt"}
+        scaled_zero = deployment("idle-app", **{"spec.replicas": 0})
+        self.assertEqual(self._run_check([sys_dep, addon_dep, exempt_dep, scaled_zero]), [])
+
+    def test_covers_statefulset_and_daemonset(self):
+        sts = {
+            "kind": "StatefulSet",
+            "metadata": {"name": "db", "namespace": "prod"},
+            "spec": {"replicas": 1, "template": {"metadata": {}, "spec": {"containers": [{"name": "pg"}]}}},
+        }
+        ds = {
+            "kind": "DaemonSet",
+            "metadata": {"name": "agent", "namespace": "prod"},
+            "spec": {"template": {"metadata": {}, "spec": {"containers": [{"name": "collector"}]}}},
+        }
+        hits = self._run_check([sts, ds])
+        self.assertEqual({h["object"] for _, h in hits}, {"StatefulSet/db", "DaemonSet/agent"})
+
+    def test_unbounded_disk_emptydir_volumes_are_named_while_ram_and_bounded_are_skipped(self):
+        dep = deployment("scratch")
+        dep["spec"]["template"]["spec"]["volumes"] = [
+            {"name": "tmp-disk", "emptyDir": {}},
+            {"name": "null-disk", "emptyDir": None},
+            {"name": "zero-disk", "emptyDir": {"sizeLimit": "0"}},
+            {"name": "bounded-disk", "emptyDir": {"sizeLimit": "500Mi"}},
+            {"name": "tmpfs-ram", "emptyDir": {"medium": "Memory"}},
+            {"name": "hp-ram", "emptyDir": {"medium": "HugePages"}},
+            {"name": "hp2m-ram", "emptyDir": {"medium": "HugePages-2Mi"}},
+        ]
+        hits = self._run_check([dep])
+        self.assertEqual(len(hits), 1)
+        self.assertIn(
+            "unbounded disk-backed emptyDir volume(s): tmp-disk, null-disk, zero-disk",
+            hits[0][1]["excerpt"],
+        )
+        for skipped in ("bounded-disk", "tmpfs-ram", "hp-ram", "hp2m-ram"):
+            self.assertNotIn(skipped, hits[0][1]["excerpt"])
+
+    def test_elevates_to_major_when_eligible_node_reports_disk_pressure_condition(self):
+        dep = deployment("api")
+        nodes = [self._node("node-healthy"), self._node("node-full", disk_pressure=True)]
+        hits = self._run_check([dep, *nodes])
+        self.assertEqual(len(hits), 1)
+        _, hit = hits[0]
+        self.assertEqual(hit["severity"], "major")
+        self.assertEqual(hit["impact"], collect._IMPACT_EPHEMERAL_STORAGE_DISK_PRESSURE)
+        self.assertIn("eligible node(s) under DiskPressure: node-full", hit["excerpt"])
+        self.assertNotIn("node-healthy", hit["excerpt"])
+
+    def test_elevates_to_major_on_disk_pressure_taint_alone(self):
+        dep = deployment("api")
+        tainted_node = self._node(
+            "node-tainted-dp",
+            disk_pressure=False,
+            taints=[{"key": "node.kubernetes.io/disk-pressure", "effect": "NoSchedule"}],
+        )
+        hits = self._run_check([dep, tainted_node])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0][1]["severity"], "major")
+        self.assertIn("node-tainted-dp", hits[0][1]["excerpt"])
+
+    def test_disk_pressure_on_ineligible_node_does_not_elevate(self):
+        dep = deployment("cpu-app")
+        dep["spec"]["template"]["spec"]["nodeSelector"] = {"pool": "cpu"}
+        wrong_label_node = self._node("node-other", disk_pressure=True, labels={"pool": "batch"})
+        tainted_gpu_node = self._node(
+            "node-gpu",
+            disk_pressure=True,
+            labels={"pool": "cpu"},
+            taints=[{"key": "dedicated", "value": "gpu", "effect": "NoSchedule"}],
+        )
+        hits = self._run_check([dep, wrong_label_node, tainted_gpu_node])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0][1]["severity"], "minor")
+        self.assertEqual(hits[0][1]["impact"], collect._IMPACT_EPHEMERAL_STORAGE_UNBOUNDED)
+        self.assertNotIn("DiskPressure", hits[0][1]["excerpt"])
+
+    def test_disk_pressure_elevates_when_compute_class_selector_admits_tainted_node(self):
+        dep = deployment("cc-app")
+        dep["spec"]["template"]["spec"]["nodeSelector"] = {collect.COMPUTE_CLASS_LABEL: "general-ccc"}
+        cc_node = self._node(
+            "node-ccc",
+            disk_pressure=True,
+            labels={collect.COMPUTE_CLASS_LABEL: "general-ccc"},
+            taints=[{"key": collect.COMPUTE_CLASS_LABEL, "value": "general-ccc", "effect": "NoSchedule"}],
+        )
+        hits = self._run_check([dep, cc_node])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0][1]["severity"], "major")
+        self.assertIn("node-ccc", hits[0][1]["excerpt"])
+
+    def test_disk_pressure_elevates_for_compute_class_node_affinity_and_arm64(self):
+        cc_dep = deployment("cc-affinity")
+        cc_dep["spec"]["template"]["spec"]["affinity"] = {
+            "nodeAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": {
+                    "nodeSelectorTerms": [
+                        {
+                            "matchExpressions": [
+                                {"key": collect.COMPUTE_CLASS_LABEL, "operator": "In", "values": ["general-ccc"]},
+                            ]
+                        }
+                    ]
+                }
+            }
+        }
+        cc_node = self._node(
+            "node-ccc-aff",
+            disk_pressure=True,
+            labels={collect.COMPUTE_CLASS_LABEL: "general-ccc"},
+            taints=[{"key": collect.COMPUTE_CLASS_LABEL, "value": "general-ccc", "effect": "NoSchedule"}],
+        )
+        cc_hits = self._run_check([cc_dep, cc_node])
+        self.assertEqual(len(cc_hits), 1)
+        self.assertEqual(cc_hits[0][1]["severity"], "major")
+        self.assertIn("node-ccc-aff", cc_hits[0][1]["excerpt"])
+
+        arm_dep = deployment("arm-app")
+        arm_dep["spec"]["template"]["spec"]["nodeSelector"] = {"kubernetes.io/arch": "arm64"}
+        arm_node = self._node(
+            "node-arm64",
+            disk_pressure=True,
+            labels={"kubernetes.io/arch": "arm64"},
+            taints=[{"key": "kubernetes.io/arch", "value": "arm64", "effect": "NoSchedule"}],
+        )
+        arm_hits = self._run_check([arm_dep, arm_node])
+        self.assertEqual(len(arm_hits), 1)
+        self.assertEqual(arm_hits[0][1]["severity"], "major")
+        self.assertIn("node-arm64", arm_hits[0][1]["excerpt"])
+
+    def test_disk_pressure_elevates_for_gvisor_gpu_explicit_toleration_and_node_affinity(self):
+        gvisor_dep = deployment("sandbox-app")
+        gvisor_dep["spec"]["template"]["spec"]["runtimeClassName"] = "gvisor"
+        gvisor_node = self._node(
+            "node-gvisor",
+            disk_pressure=True,
+            taints=[{"key": "sandbox.gke.io/runtime", "value": "gvisor", "effect": "NoSchedule"}],
+        )
+        self.assertEqual(self._run_check([gvisor_dep, gvisor_node])[0][1]["severity"], "major")
+
+        gpu_dep = with_container_resources(deployment("gpu-app"), {"limits": {"nvidia.com/gpu": "1"}})
+        gpu_node = self._node(
+            "node-gpu",
+            disk_pressure=True,
+            taints=[{"key": "nvidia.com/gpu", "value": "present", "effect": "NoSchedule"}],
+        )
+        self.assertEqual(self._run_check([gpu_dep, gpu_node])[0][1]["severity"], "major")
+
+        tol_dep = deployment("tol-app")
+        tol_dep["spec"]["template"]["spec"]["tolerations"] = [
+            {"key": "dedicated", "operator": "Equal", "value": "batch", "effect": "NoSchedule"},
+        ]
+        tol_dep["spec"]["template"]["spec"]["affinity"] = {
+            "nodeAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": {
+                    "nodeSelectorTerms": [
+                        {"matchExpressions": [{"key": "tier", "operator": "In", "values": ["batch"]}]}
+                    ]
+                }
+            }
+        }
+        matching_node = self._node(
+            "node-batch",
+            disk_pressure=True,
+            labels={"tier": "batch"},
+            taints=[{"key": "dedicated", "value": "batch", "effect": "NoSchedule"}],
+        )
+        excluded_node = self._node(
+            "node-web",
+            disk_pressure=True,
+            labels={"tier": "web"},
+            taints=[{"key": "dedicated", "value": "batch", "effect": "NoSchedule"}],
+        )
+        self.assertEqual(self._run_check([tol_dep, matching_node])[0][1]["severity"], "major")
+        self.assertEqual(self._run_check([tol_dep, excluded_node])[0][1]["severity"], "minor")
+
+    def test_disk_pressure_respects_nodename_pinning(self):
+        dep_healthy = deployment("pinned-healthy")
+        dep_healthy["spec"]["template"]["spec"]["nodeName"] = "node-healthy"
+        nodes = [self._node("node-healthy"), self._node("node-full", disk_pressure=True)]
+        self.assertEqual(self._run_check([dep_healthy, *nodes])[0][1]["severity"], "minor")
+
+        dep_tainted_full = deployment("pinned-tainted-full")
+        dep_tainted_full["spec"]["template"]["spec"]["nodeName"] = "node-gpu-full"
+        tainted_full = self._node(
+            "node-gpu-full",
+            disk_pressure=True,
+            taints=[{"key": "dedicated", "value": "gpu", "effect": "NoSchedule"}],
+        )
+        hits = self._run_check([dep_tainted_full, tainted_full])
+        self.assertEqual(hits[0][1]["severity"], "major")
+        self.assertIn("node-gpu-full", hits[0][1]["excerpt"])
+
+    def test_disk_pressure_respects_namespace_default_compute_class(self):
+        ns = {
+            "kind": "Namespace",
+            "metadata": {
+                "name": "cc-ns",
+                "labels": {collect.DEFAULT_COMPUTE_CLASS_LABEL: "general-ccc"},
+            },
+        }
+        dep = deployment("app", ns="cc-ns")
+        cc_pressured = self._node(
+            "node-ccc-full",
+            disk_pressure=True,
+            labels={collect.COMPUTE_CLASS_LABEL: "general-ccc"},
+            taints=[{"key": collect.COMPUTE_CLASS_LABEL, "value": "general-ccc", "effect": "NoSchedule"}],
+        )
+        other_pressured = self._node("node-other-full", disk_pressure=True)
+
+        cc_hits = self._run_check([ns, dep, cc_pressured])
+        self.assertEqual(cc_hits[0][1]["severity"], "major")
+        self.assertIn("node-ccc-full", cc_hits[0][1]["excerpt"])
+
+        other_hits = self._run_check([ns, dep, other_pressured])
+        self.assertEqual(other_hits[0][1]["severity"], "minor")
+        self.assertNotIn("node-other-full", other_hits[0][1]["excerpt"])
+
+    def test_disk_pressure_respects_namespace_non_daemonset_default_compute_class(self):
+        ns = {
+            "kind": "Namespace",
+            "metadata": {
+                "name": "app-ns",
+                "labels": {collect.DEFAULT_COMPUTE_CLASS_NON_DAEMONSET_LABEL: "app-ccc"},
+            },
+        }
+        dep = deployment("web", ns="app-ns")
+        ds = {
+            "kind": "DaemonSet",
+            "metadata": {"namespace": "app-ns", "name": "agent", "labels": {}, "annotations": {}},
+            "spec": {"template": {"spec": {"containers": [{"name": "agent", "resources": {}}]}}},
+        }
+        cluster_default_cc = [{"metadata": {"name": "default"}}]
+        app_cc_pressured = self._node(
+            "node-app-ccc-full",
+            disk_pressure=True,
+            labels={collect.COMPUTE_CLASS_LABEL: "app-ccc"},
+            taints=[{"key": collect.COMPUTE_CLASS_LABEL, "value": "app-ccc", "effect": "NoSchedule"}],
+        )
+        plain_pressured = self._node("node-plain-full", disk_pressure=True)
+
+        # Deployment receives the namespace non-daemonset ComputeClass default.
+        dep_cc_hits = self._run_check([ns, dep, app_cc_pressured], compute_classes=cluster_default_cc)
+        self.assertEqual(dep_cc_hits[0][1]["severity"], "major")
+        self.assertIn("node-app-ccc-full", dep_cc_hits[0][1]["excerpt"])
+
+        dep_plain_hits = self._run_check([ns, dep, plain_pressured], compute_classes=cluster_default_cc)
+        self.assertEqual(dep_plain_hits[0][1]["severity"], "minor")
+
+        # DaemonSet is exempted by the non-daemonset label and does not fall through
+        # to the cluster-level default ComputeClass, so a plain pressured node stays eligible.
+        ds_plain_hits = self._run_check([ns, ds, plain_pressured], compute_classes=cluster_default_cc)
+        self.assertEqual(ds_plain_hits[0][1]["severity"], "major")
+        self.assertIn("node-plain-full", ds_plain_hits[0][1]["excerpt"])
+
+        ds_cc_hits = self._run_check([ns, ds, app_cc_pressured], compute_classes=cluster_default_cc)
+        self.assertEqual(ds_cc_hits[0][1]["severity"], "minor")
+
+    def test_disk_pressure_respects_cluster_default_compute_class(self):
+        dep = deployment("api", ns="team-cc")
+        for label, compute_classes, cc_name in (
+            ("named-default", [{"metadata": {"name": "default"}}], "default"),
+            (
+                "annotated-default",
+                [
+                    {
+                        "metadata": {
+                            "name": "platform-default",
+                            "annotations": {collect.DEFAULT_COMPUTE_CLASS_ANNOTATION: "true"},
+                        }
+                    }
+                ],
+                "platform-default",
+            ),
+        ):
+            with self.subTest(label=label):
+                cc_pressured = self._node(
+                    "node-cc-full",
+                    disk_pressure=True,
+                    labels={collect.COMPUTE_CLASS_LABEL: cc_name},
+                    taints=[{"key": collect.COMPUTE_CLASS_LABEL, "value": cc_name, "effect": "NoSchedule"}],
+                )
+                other_pressured = self._node("node-other-full", disk_pressure=True)
+
+                cc_hits = self._run_check([dep, cc_pressured], compute_classes=compute_classes)
+                self.assertEqual(cc_hits[0][1]["severity"], "major")
+                self.assertIn("node-cc-full", cc_hits[0][1]["excerpt"])
+
+                other_hits = self._run_check([dep, other_pressured], compute_classes=compute_classes)
+                self.assertEqual(other_hits[0][1]["severity"], "minor")
+                self.assertNotIn("node-other-full", other_hits[0][1]["excerpt"])
+
+    def test_limitrange_zero_default_does_not_suppress_or_claim_request(self):
+        dep = deployment("api", ns="team-z")
+        lr_zero = {
+            "kind": "LimitRange",
+            "metadata": {"name": "zero-defaults", "namespace": "team-z"},
+            "spec": {
+                "limits": [
+                    {
+                        "type": "Container",
+                        "default": {"ephemeral-storage": "0"},
+                        "defaultRequest": {"ephemeral-storage": "0"},
+                    }
+                ]
+            },
+        }
+        hits = self._run_check([dep, lr_zero])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0][1]["excerpt"], "containers missing ephemeral-storage request and limit: app")
+
+    def test_disk_pressure_excerpt_caps_named_nodes(self):
+        dep = deployment("api")
+        nodes = [self._node(f"node-{i}", disk_pressure=True) for i in range(7)]
+        hits = self._run_check([dep, *nodes])
+        self.assertEqual(len(hits), 1)
+        self.assertIn(
+            "eligible node(s) under DiskPressure: node-0, node-1, node-2, node-3, node-4 (+2 more)",
+            hits[0][1]["excerpt"],
+        )
+
+    def test_autopilot_marks_check_not_applicable(self):
+        dep = deployment("api")
+        pressured = self._node("node-ap", disk_pressure=True)
+        # Direct check function returns None on Autopilot defensively.
+        self.assertEqual(self._run_check([dep, pressured], autopilot=True), [])
+
+        # Full collect_cluster records the check in checks_not_applicable and omits it from commands.
+        autopilot_cluster = {**self.CLUSTER, "autopilot": True}
+
+        def run(argv, **kwargs):
+            if "get-credentials" in argv:
+                return Run(argv, 0, "", "", 0.01)
+            if argv[:2] == ["kubectl", "get"] and len(argv) >= 3 and argv[2] in (
+                collect.HTTPROUTE_CRD_RESOURCE,
+                collect.BACKEND_CONFIG_CRD_RESOURCE,
+                collect.HEALTH_CHECK_POLICY_CRD_RESOURCE,
+            ):
+                return Run(argv, 1, "", 'error: the server doesn\'t have a resource type "x"', 0.01)
+            if argv[:2] == ["kubectl", "get"]:
+                return Run(argv, 0, json.dumps(dump_of(dep, pressured)), "", 0.01)
+            return Run(argv, 0, "", "", 0.01)
+
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)):
+            res = collect.collect_cluster(autopilot_cluster, "obtainability-audit", collect.OBTAINABILITY_CHECKS, run=run)
+        na = {entry["check"]: entry["reason"] for entry in res.get("checks_not_applicable") or []}
+        self.assertIn(self.SLUG, na)
+        self.assertEqual(na[self.SLUG], collect.EPHEMERAL_STORAGE_AUTOPILOT_NA_REASON)
+        self.assertNotIn(self.SLUG, {c["check"] for c in res["commands"]})
+        self.assertNotIn(self.SLUG, {c["check"] for c in res["candidates"]})
+
+    def test_collect_cluster_emits_authoritative_impact_for_check(self):
+        dep = deployment("api")
+
+        def run(argv, **kwargs):
+            if "get-credentials" in argv:
+                return Run(argv, 0, "", "", 0.01)
+            if argv[:2] == ["kubectl", "get"] and len(argv) >= 3 and argv[2] in (
+                collect.HTTPROUTE_CRD_RESOURCE,
+                collect.BACKEND_CONFIG_CRD_RESOURCE,
+                collect.HEALTH_CHECK_POLICY_CRD_RESOURCE,
+                "computeclasses",
+            ):
+                return Run(argv, 1, "", 'error: the server doesn\'t have a resource type "x"', 0.01)
+            if argv[:2] == ["kubectl", "get"]:
+                return Run(argv, 0, json.dumps(dump_of(dep)), "", 0.01)
+            return Run(argv, 0, "", "", 0.01)
+
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)):
+            res = collect.collect_cluster(self.CLUSTER, "obtainability-audit", collect.OBTAINABILITY_CHECKS, run=run)
+        by_slug = {c["check"]: c for c in res["candidates"]}
+        self.assertIn(self.SLUG, by_slug)
+        self.assertEqual(by_slug[self.SLUG]["severity"], "minor")
+        self.assertIs(by_slug[self.SLUG]["impact_authoritative"], True)
+
+
 class TestCollectCluster(unittest.TestCase):
     CLUSTER = {"name": "prod-usc1", "project": "acme", "location": "us-central1", "autopilot": False}
 
@@ -6233,14 +6759,17 @@ class TestCollectCluster(unittest.TestCase):
             slugs,
             {
                 "no-requests", "no-memory-limit", "no-pdb", "no-spread",
-                "probes-liveness",
+                "probes-liveness", "missing-ephemeral-storage-limit",
             },
         )
 
     def test_a_fully_compliant_workload_trips_nothing_in_the_full_roster(self):
         d = with_container_resources(
             deployment("api", **{"spec.replicas": 1}),
-            {"requests": {"cpu": "1", "memory": "1Gi"}, "limits": {"memory": "1Gi"}},
+            {
+                "requests": {"cpu": "1", "memory": "1Gi", "ephemeral-storage": "1Gi"},
+                "limits": {"memory": "1Gi", "ephemeral-storage": "1Gi"},
+            },
         )
         d["spec"]["template"]["spec"]["containers"][0]["readinessProbe"] = {"httpGet": {"path": "/", "port": 80}}
         # §3.18: one handler serving both probes is fine, and is the shape most
@@ -17165,6 +17694,98 @@ class TestOnlyCluster(unittest.TestCase):
         with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
             collect.main(["compliance-audit", "--cluster", "us-east1/c2"])
 
+
+class KubeconfigDirOverrideTest(unittest.TestCase):
+    """$KUBE_AGENTS_KUBECONFIG_DIR (#7462): a profile worker has no HERMES_HOME and a read-only root,
+    so the operator names a directory on its scratch mount. Every fleet-audit collector resolves the
+    directory through `credential_proxy_client.kubeconfig_dir`, the one resolver; the directory is
+    made 0700 when missing, and the no-symlink rule holds for it."""
+
+    # The import-time constants and call-time resolvers, read in a fresh interpreter per case so the
+    # environment the module was imported under is the one under test.
+    PROBE = textwrap.dedent(
+        """
+        import json, sys
+        sys.path.insert(0, sys.argv[1])
+        import collect, fleet_stockout, fleet_waste, autopilot_migration_scan, upgrade_retrospective
+        import credential_proxy_client
+        print(json.dumps({
+            "resolver": str(credential_proxy_client.kubeconfig_dir()),
+            "collect.KUBECONFIG_DIR": str(collect.KUBECONFIG_DIR),
+            "fleet_stockout.KUBECONFIG_DIR": str(fleet_stockout.KUBECONFIG_DIR),
+            "fleet_waste.KUBECONFIG_DIR": str(fleet_waste.KUBECONFIG_DIR),
+            "autopilot_migration_scan.DEFAULT_KUBECONFIG_DIR": str(autopilot_migration_scan.DEFAULT_KUBECONFIG_DIR),
+            "upgrade_retrospective.kubeconfig_dir()": str(upgrade_retrospective.kubeconfig_dir()),
+        }))
+        """
+    )
+    CASES = (
+        ("unset", {}, "/opt/data/.kubeconfigs"),
+        ("empty", {"KUBE_AGENTS_KUBECONFIG_DIR": ""}, "/opt/data/.kubeconfigs"),
+        ("override", {"KUBE_AGENTS_KUBECONFIG_DIR": "/scratch/.kubeconfigs"}, "/scratch/.kubeconfigs"),
+        ("home only", {"HERMES_HOME": "/home/h"}, "/home/h/.kubeconfigs"),
+        ("both", {"HERMES_HOME": "/home/h", "KUBE_AGENTS_KUBECONFIG_DIR": "/scratch/k"}, "/scratch/k"),
+    )
+
+    def mode(self, path):
+        return path.stat().st_mode & collect.KUBECONFIG_DIR_MODE_MASK
+
+    def test_every_collector_resolves_the_directory_as_the_shim_does(self):
+        base = {k: v for k, v in os.environ.items() if k not in ("HERMES_HOME", "KUBE_AGENTS_KUBECONFIG_DIR")}
+        here = str(Path(__file__).resolve().parent)
+        for name, env, want in self.CASES:
+            with self.subTest(name):
+                out = subprocess.run(
+                    [sys.executable, "-c", self.PROBE, here],
+                    env={**base, **env, "PYTHONDONTWRITEBYTECODE": "1"},
+                    capture_output=True, text=True, timeout=120, check=False,
+                )
+                self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+                got = json.loads(out.stdout.strip().splitlines()[-1])
+                self.assertEqual(got, dict.fromkeys(got, want))
+
+    def test_a_missing_override_directory_is_made_0700_whatever_the_umask(self):
+        for umask in (0o022, 0o077, 0o000):
+            with self.subTest(umask=oct(umask)), TemporaryDirectory() as tmp:
+                directory = Path(tmp) / "scratch" / ".kubeconfigs"
+                kc = directory / "kubeconfig_p_c_l.yaml"
+                previous = os.umask(umask)
+                try:
+                    with patch.dict(os.environ, {"KUBE_AGENTS_KUBECONFIG_DIR": str(directory)}):
+                        self.assertIsNone(collect.prepare_kubeconfig(kc))
+                finally:
+                    os.umask(previous)
+                self.assertEqual(self.mode(directory), 0o700)
+
+    def test_a_wider_override_directory_is_brought_to_0700(self):
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp) / ".kubeconfigs"
+            directory.mkdir()
+            directory.chmod(0o755)
+            with patch.dict(os.environ, {"KUBE_AGENTS_KUBECONFIG_DIR": str(directory)}):
+                self.assertIsNone(collect.usable_kubeconfig_dir(directory))
+            self.assertEqual(self.mode(directory), 0o700)
+
+    def test_without_the_override_the_shared_directory_keeps_0755(self):
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp) / ".kubeconfigs"
+            env = {k: v for k, v in os.environ.items() if k != "KUBE_AGENTS_KUBECONFIG_DIR"}
+            with patch.dict(os.environ, env, clear=True):
+                self.assertIsNone(collect.usable_kubeconfig_dir(directory))
+            self.assertEqual(self.mode(directory), collect.KUBECONFIG_DIR_MODE)
+
+    def test_a_symlinked_override_directory_is_refused_not_followed(self):
+        with TemporaryDirectory() as tmp:
+            elsewhere = Path(tmp) / "elsewhere"
+            elsewhere.mkdir(0o755)
+            directory = Path(tmp) / ".kubeconfigs"
+            directory.symlink_to(elsewhere)
+            kc = directory / "kubeconfig_p_c_l.yaml"
+            with patch.dict(os.environ, {"KUBE_AGENTS_KUBECONFIG_DIR": str(directory)}):
+                for euid in (os.geteuid(), collect.ROOT_UID):
+                    with self.subTest(euid=euid), patch.object(os, "geteuid", return_value=euid):
+                        self.assertEqual(collect.prepare_kubeconfig(kc), collect.KUBECONFIG_IS_SYMLINK_FORMAT.format(directory=directory))
+            self.assertEqual((self.mode(elsewhere), directory.is_symlink(), list(elsewhere.iterdir())), (0o755, True, []))
 
 class TestApiserverConfigmapLeaseWriteStorm(unittest.TestCase):
     """§3.29 `apiserver-configmap-lease-write-storm`: negative client QPS flags."""

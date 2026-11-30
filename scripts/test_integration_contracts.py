@@ -25,6 +25,7 @@ Contracts that each fail silently today when the two sides drift:
 
 from __future__ import annotations
 
+import ast
 import copy
 import contextlib
 import fnmatch
@@ -192,13 +193,16 @@ class SpecToolRegistryTest(unittest.TestCase):
     # `terminal` is the tool a worker's shell commands go through, which
     # delegated-proposal-stays-in-reply's safeguard reads (#2610); `web_search`
     # is the built-in web lookup tool forbidden on the Autopilot headroom
-    # invariant check (#3141).
-    HERMES_CORE_TOOLS = {"skill_view", "terminal", "execute_code", "web_search"}
+    # invariant check (#3141); `memory` is the inert built-in memory tool
+    # exposed alongside the chat memory provider toolset (`agents/chat/AGENTS.md`,
+    # `agents/chat/config.yaml`) and forbidden on volunteered-runbook turns (#2285).
+    HERMES_CORE_TOOLS = {"skill_view", "terminal", "execute_code", "web_search", "memory"}
     CORE_TOOL_EVIDENCE = (
         "agents/platform/skills/github-issue-resolver/SKILL.md",
         "agents/platform/AGENTS.md",
         "agents/cluster/SOUL.md",
         "agents/platform/SOUL.md",
+        "agents/chat/AGENTS.md",
     )
 
     # Tools behind a remote MCP proxy (`/opt/mcp-remote/dist/proxy.js <url>`),
@@ -399,6 +403,45 @@ class SpecToolRegistryTest(unittest.TestCase):
         self.assertIn("mcp_platform_control_verify_gke_cluster", registered)
         self.assertNotIn("verify_gke_cluster", registered)
 
+    def _registered_memory_plugin_tools(self):
+        """Tool names declared by in-repo memory provider plugins.
+
+        Each memory provider plugin under `agents/*/plugins/memory/` defines
+        tool schema dicts carrying `"name"`, `"description"`, and `"parameters"`
+        (for example `memory_retain` in `kube_agents_memory/prompts.py` and
+        `multiuser_memory` in `multiuser_memory/__init__.py`). Unlike MCP
+        tools, memory provider tools are registered directly on the agent
+        without a server-alias prefix.
+        """
+        names = set()
+        for plugins_dir in (REPO_ROOT / "agents").glob("*/plugins/memory"):
+            for path in sorted(plugins_dir.rglob("*.py")):
+                if path.name.startswith("test_"):
+                    continue
+                tree = ast.parse(path.read_text(errors="replace"), filename=str(path))
+                for node in ast.walk(tree):
+                    if not isinstance(node, ast.Dict):
+                        continue
+                    keys = {}
+                    for k, v in zip(node.keys, node.values):
+                        if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                            keys[k.value] = v
+                    if {"name", "description", "parameters"} <= keys.keys():
+                        val = keys["name"]
+                        if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                            names.add(val.value)
+        return names
+
+    def test_the_memory_plugin_tools_still_resolve(self):
+        """Pin the memory-plugin schema extraction so an empty scan fails loudly."""
+        registered = self._registered_memory_plugin_tools()
+        for tool in ("memory_retain", "memory_recall", "memory_reflect", "multiuser_memory"):
+            self.assertIn(
+                tool,
+                registered,
+                f"{tool} was not extracted from agents/*/plugins/memory/ tool schemas",
+            )
+
     def _spec_tool_names(self):
         yaml = _yaml()
         wanted = []
@@ -426,6 +469,7 @@ class SpecToolRegistryTest(unittest.TestCase):
     def test_every_spec_tool_name_resolves_to_a_registry(self):
         registry = (
             self._registered_mcp_tools()
+            | self._registered_memory_plugin_tools()
             | self._remote_mcp_tools()
             | self.HERMES_BUILTIN_TOOLS
             | self.HERMES_FILE_TOOLS

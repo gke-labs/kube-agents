@@ -940,6 +940,10 @@ INJECT_LANE_REQUESTING = [
     # objective's pull_request_opened leaf allows one.
     "platform-agent-pdb-pull-request",
     "rca-remediation-pr",
+    # runbook-lookup-applies-and-cites-pr: follows the active runbook in
+    # knowledge/runbook/order-api-pdb.md and submits the PDB pull request
+    # citing the runbook (#5044); its pull_request_opened leaf allows one.
+    "runbook-lookup-applies-and-cites-pr",
     # scale-request-proposes-pr: asked to scale a Deployment, it may propose
     # the change as a pull request; its objective's pull_request_opened leaf
     # allows one.

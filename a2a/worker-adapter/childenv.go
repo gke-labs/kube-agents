@@ -132,6 +132,10 @@ var (
 		// place of the state mount it doesn't have (gitops_workspace.py's
 		// STATE_ENV_NAMES)
 		"GITOPS_STATE_MANAGED_REPOS", "GITOPS_STATE_GITOPS_REPO", "GITOPS_STATE_GITHUB_HOST",
+		// read by credential_proxy_client.kubeconfig_dir and the fleet-audit
+		// collectors: the per-cluster kubeconfig directory, on a profile
+		// worker's scratch mount
+		"KUBE_AGENTS_KUBECONFIG_DIR",
 		// read by gitops_workspace.py: the commit author, the forge org, the
 		// lease and state store, and the kube context
 		"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GITHUB_ORG", "GITOPS_ORG",
