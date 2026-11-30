@@ -23,14 +23,14 @@ var fileTools = []struct{ tool, key string }{
 // characters leaves the bare tool name.
 func TestAnActivityTitleDropsAFileNamesNonPrintingCharacters(t *testing.T) {
 	for _, c := range []struct{ name, want string }{
-		{"deploy\n.yaml", "deploy.yaml"},
-		{"report\r\n\tfinal.md", "reportfinal.md"},
+		{"deploy\n.yaml", "deploy .yaml"},
+		{"report\r\n\tfinal.md", "report final.md"},
 		{"\x1b[31mred\x1b[0m.txt", "[31mred[0m.txt"},
 		{"invoice\u202egpj.exe", "invoicegpj.exe"},
 		{"zero\u200bwidth.go", "zerowidth.go"},
 		{"\n\t\u202e", ""},
 		// A line or paragraph separator is a line break too.
-		{"two\u2028lines.md", "twolines.md"},
+		{"two\u2028lines.md", "two lines.md"},
 	} {
 		for _, f := range fileTools {
 			got := titleOf(t, f.tool, map[string]any{f.key: "/scratch/" + c.name})
@@ -154,6 +154,32 @@ func TestAPublishedTitleRedactsASeenValueBeforeClippingTheFileName(t *testing.T)
 		}
 		if len(strings.TrimPrefix(got, f.tool+" ")) > activityFileNameMaxBytes {
 			t.Errorf("published title for %s = %q, file name over %d bytes", f.tool, got, activityFileNameMaxBytes)
+		}
+	}
+}
+
+// A secret whose shape needs the whitespace around it (an auth scheme word,
+// a CLI flag, prose) is scrubbed while the name still has that whitespace,
+// and so is a seen value holding a tab: line breaks and tabs become spaces
+// only after the first scrub.
+func TestAnActivityTitleScrubsAFileNameBeforeItsWhitespaceChanges(t *testing.T) {
+	const seen = "Zq8v\tT2mWc4xLp9Rb"
+	a := &adapter{}
+	a.seen.Add(seen)
+	for name, secret := range map[string]string{
+		"Bearer\tmySecretToken123":      "mySecretToken123",
+		"--password\tmySecretPass123":   "mySecretPass123",
+		"password\tis\tmySecretPass123": "mySecretPass123",
+		"x" + seen:                      "T2mWc4xLp9Rb",
+	} {
+		for _, f := range fileTools {
+			input, err := json.Marshal(map[string]any{f.key: "/scratch/" + name})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := a.scrub(activityTitleScrubbed(f.tool, input, a.scrub)); strings.Contains(got, secret) {
+				t.Errorf("published title for %s of %q = %q, carries the secret", f.tool, name, got)
+			}
 		}
 	}
 }

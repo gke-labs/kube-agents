@@ -40,6 +40,16 @@ const (
 	activityWordMaxBytes = 32
 )
 
+// activityFileNameMaxBytes bounds the file name an activity title carries,
+// clip mark included; a longer one is cut on a rune boundary and ends in
+// activityFileNameClipMark. The title is one line in a chat card or console
+// step, and a name that long is a path the model made up, not one a reader
+// needs whole.
+const (
+	activityFileNameMaxBytes = 80
+	activityFileNameClipMark = "…"
+)
+
 var (
 	// activityCallID is the shape of a call id the activity entry carries. The
 	// id is the harness's (ADK's "adk-<uuid>", Claude Code's "toolu_..."), not
@@ -463,16 +473,6 @@ const steerRefusalPublishTimeout = 5 * time.Second
 // WHICH one missed; the full text is already on the task's own `.in` subject,
 // so this is a pointer, not a second copy of the content.
 const steerEchoCap = 200
-
-// activityFileNameMaxBytes bounds the file name an activity title carries,
-// clip mark included; a longer one is cut on a rune boundary and ends in
-// activityFileNameClipMark. The title is one line in a chat card or console
-// step, and a name that long is a path the model made up, not one a reader
-// needs whole.
-const (
-	activityFileNameMaxBytes = 80
-	activityFileNameClipMark = "…"
-)
 
 // adapter is one task's run state.
 type adapter struct {
@@ -2855,27 +2855,28 @@ func activityTitleScrubbed(tool string, input json.RawMessage, scrub func(string
 }
 
 // activityFileName is a file's base name as an activity title carries it:
-// any space character as a plain space, other non-printing characters (line
-// breaks, escape sequences, bidirectional overrides, zero-width characters,
-// U+FFFD) dropped, scrubbed by scrub, and clipped to
-// activityFileNameMaxBytes on a rune boundary. The characters go first, so
-// the scrub sees a secret one of them split; the scrub comes before the
-// clip, so a cut can't leave part of a secret, by its shape or one the task
-// has seen, that a later scrub no longer recognises. Empty when nothing
-// printable is left.
+// scrubbed by scrub as it came, then every run of whitespace (line breaks
+// and tabs included) as one space, trimmed, and other non-printing characters
+// (escape sequences, bidirectional overrides, zero-width characters, U+FFFD)
+// dropped, scrubbed again, and clipped to activityFileNameMaxBytes on a rune
+// boundary. The first scrub sees the name with its whitespace, which some
+// shapes and a seen value may hold; the second sees a value a dropped
+// character split, joined back. Both come before the clip, so a cut can't
+// leave part of a secret, by its shape or one the task has seen, that a
+// later scrub no longer recognises. Empty when nothing printable is left.
 func activityFileName(base string, scrub func(string) string) string {
 	name := strings.Map(func(r rune) rune {
 		switch {
 		case r == utf8.RuneError:
 			return -1
-		case unicode.Is(unicode.Zs, r):
+		case unicode.IsSpace(r):
 			return ' '
 		case !unicode.IsPrint(r):
 			return -1
 		}
 		return r
-	}, base)
-	name = scrub(name)
+	}, scrub(base))
+	name = scrub(strings.Join(strings.Fields(name), " "))
 	if len(name) <= activityFileNameMaxBytes {
 		return name
 	}
