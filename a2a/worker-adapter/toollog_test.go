@@ -374,9 +374,9 @@ func TestTheDriverReadsThePersonasSkillToolAsASkillCall(t *testing.T) {
 
 // End to end: a profile worker's task leaves the two lines on the worker's
 // log, with the task's id and the persona's skill name, and with nothing of
-// the tool's input or result. The activity entry on the bus keeps the tool
-// and its input, and it carries the call's id beside them, as it does for
-// each driver that reads one.
+// the tool's input or result. The activity entry on the bus keeps the tool,
+// its scrubbed title and the call's id, and none of the tool's input, as it
+// does for each driver that reads a call id.
 func TestAProfileTaskLeavesItsToolLinesOnTheWorkersLog(t *testing.T) {
 	url := startServer(t)
 	d := newFakeDispatcher(t, url)
