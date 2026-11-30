@@ -696,11 +696,9 @@ proposal it opened. A later task can't continue an earlier task's branch or prop
 There is no `depth`. This is a property of the transport rather than an
 omission: `git bundle create` inside a shallow repository succeeds and writes a
 bundle whose boundary revisions name parents the bundle does not carry, and a
-clone from it fails with `remote did not send all necessary objects`. Naming a
-`branch` is the size control that works, because it makes the broker's clone
-single-branch. The two ceilings — `CREDENTIAL_PROXY_MAX_CLONE_BYTES` (256 MiB
-of working tree) and `CREDENTIAL_PROXY_MAX_BUNDLE_BYTES` (64 MiB of bundle, both
-directions) — say so in their refusals.
+clone from it fails with `remote did not send all necessary objects`. So the
+bundle `clone` returns holds the full history of one branch, and
+[The size of a working copy](#the-size-of-a-working-copy) says what bounds it.
 
 `snapshot` clones with `--depth 1` and has no boundary problem, because no
 history leaves the broker. It runs `git archive` on the one revision of a bare,
@@ -721,6 +719,51 @@ a compressed pack: a few MB of repeated bytes can be GB as a tar, on the volume
 the broker shares with its own state. The clone's `info/attributes` unsets
 `export-subst`, `export-ignore`, `ident`, `text` and `working-tree-encoding`, so the tar holds every file of the tree as it was
 committed, and the measured size holds.
+
+### The size of a working copy
+
+Two ceilings bound `clone`, and they measure different things.
+`CREDENTIAL_PROXY_MAX_CLONE_BYTES` (256 MiB) measures the broker's own clone:
+every file of it, `.git` included. `CREDENTIAL_PROXY_MAX_BUNDLE_BYTES` (64 MiB,
+both directions) measures the bundle, which holds `HEAD` and one branch: the
+branch the request names, else the pinned base, else the remote's default.
+
+A `branch` bounds the clone and not the bundle. It makes the broker's clone
+single-branch, and the bundle held one branch already. For a new change that
+branch is the base, with its whole history, and no caller can name a smaller
+one. `submit-suggestion prepare --branch` names the topic branch, which is cut
+from the base in the sandbox after the copy comes down, and it refuses the base
+itself as that name. A branch with an open proposal holds the base's history
+and its own revisions.
+
+A base whose history is over the bundle ceiling is refused with
+`BUNDLE_TOO_LARGE`, and the refusal names the step a person can take, because
+nothing in the request makes the bundle smaller:
+
+```text
+<repository>'s history on <branch> is <size> bytes, over the <ceiling>-byte ceiling for a working copy. An admin can raise the ceiling: set CREDENTIAL_PROXY_MAX_BUNDLE_BYTES in the chart value platformAgent.deployment.env.
+```
+
+On `main` the text ends "Name a `branch` to fetch one line of development.", a
+step the submit path cannot take. The site's
+[Declarative workflow](../site/src/content/docs/concepts/declarative-workflow.md)
+page tells an operator how to set the variable. Two tests hold this. A
+repository over the default bundle ceiling gets a working copy once the variable
+is raised. And the remedy the refusal names is followed from the refusal to a
+prepared working copy.
+
+The clone ceiling has a second, separate gain. The broker's clone can be
+single-branch whether or not the request names a `branch`: with none it clones
+the pinned base, else the branch the remote's `HEAD` points at. The other
+branches were never in the bundle, so fetching them spends disk, time and room
+under the clone ceiling on revisions no caller receives. A repository whose
+branches together pass the clone ceiling, with a base that fits, then gets a
+working copy. The bundle is the same either way. `main` does not have this
+clone: with no `branch` named, it fetches every branch. With it,
+`CLONE_TOO_LARGE` on `clone` names `CREDENTIAL_PROXY_MAX_CLONE_BYTES` the way
+the bundle refusal names its variable, since a `branch` no longer makes a clone
+smaller, and a third test holds that a clone with no `branch` fetches one
+branch.
 
 ### One git in the sandbox
 
@@ -3570,6 +3613,19 @@ The write gate does not consult the role, so a context repository stays refused
 by every `/v1/vcs` verb but `capabilities` and `snapshot`, and by the refresh
 route. The read-only credential is minted under the request's own memory
 reservation.
+
+**A base with more history than the bundle ceiling needs an admin.** The
+ceiling can be raised ([The size of a working copy](#the-size-of-a-working-copy)),
+and a higher one costs memory on both sides of the transfer, which nothing has
+measured. A working copy cannot be cut from less than the base's whole
+history, because the bundle cannot carry a shallow boundary
+([No shallow clones](#no-shallow-clones)), and a transport that could is not
+designed here. Three bounds stay as they are. The clone ceiling still refuses
+a repository whose clone is over it. The agent's side refuses one published
+change over 64 MiB, and no setting moves that limit. And the git commands of
+one request share the broker's request time, 300 seconds unless the broker is
+started with another, which no install setting changes: a clone that passes it
+fails as `GIT_FAILED`, with no size code.
 
 ## 12. Open questions
 
