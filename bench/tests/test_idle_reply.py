@@ -29,6 +29,9 @@ def pods(monkeypatch):
         return seen.pop(0) if seen else pytest.fail("the session pod was read more than twice")
 
     monkeypatch.setattr(harness, "_session_pod_of", read)
+    # No unannotated (warm-pool) pod knows the turn's task, unless a test
+    # says so (#7653).
+    monkeypatch.setattr(harness, "_unbound_pod_that_ran", lambda conversation, task_id: "")
     return seen
 
 
@@ -322,3 +325,46 @@ def test_the_inject_path_refuses_a_bad_replay_before_sending_anything(monkeypatc
     monkeypatch.setattr(harness.KubeAgentsHarness, "_reply_after_idle", lambda *a, **k: pytest.fail("replayed"))
     bad = harness.KubeAgentsHarness()._execute_inject(f"{DIRECTIVE}\nopening: a\nidle_seconds: 5\nreply: c")
     assert bad.errors and "idle_seconds" in bad.errors[0]
+
+
+# ── A warm-pool pod carries no session-key annotation (#7653) ────────────────
+#
+# The gateway claims a warm pod for a conversation in its claim index only, so
+# the annotation read finds no pod. The harness then asks the unannotated
+# session pods which one ran the turn's own task (harness._unbound_pod_that_ran).
+
+
+def test_a_warm_opening_and_a_warm_reply_are_found_by_their_task_ids(monkeypatch, pods):
+    pods[:] = ["", ""]
+    asked: list = []
+
+    def ran(conversation, task_id):
+        asked.append(task_id)
+        return {"task-1": "chat-warm-1", "task-2": "chat-warm-2"}[task_id]
+
+    monkeypatch.setattr(harness, "_unbound_pod_that_ran", ran)
+    monkeypatch.setattr(harness.time, "sleep", lambda s: None)
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject", lambda self, prompt, **kw: _answered())
+    got = harness.KubeAgentsHarness()._reply_after_idle(_opening(), _completed_exchange(), idle_reply.parse(PROMPT))
+    entry = got.trajectory[1]
+    assert asked == ["task-1", "task-2"]
+    assert entry["result"]["opening_pod"] == "chat-warm-1" and entry["result"]["reply_pod"] == "chat-warm-2"
+    assert entry["status"] == "completed"
+
+
+def test_a_warm_pod_no_unbound_pod_knows_is_still_no_pod_found(monkeypatch, pods):
+    pods[:] = ["", "chat-otter-2"]
+    monkeypatch.setattr(harness, "_unbound_pod_that_ran", lambda conversation, task_id: "")
+    monkeypatch.setattr(harness.time, "sleep", lambda s: None)
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject", lambda self, prompt, **kw: _answered())
+    got = harness.KubeAgentsHarness()._reply_after_idle(_opening(), _completed_exchange(), idle_reply.parse(PROMPT))
+    entry = got.trajectory[1]
+    assert entry["status"] == "error" and "after the opening" in entry["result"]["reason"]
+
+
+def test_an_annotated_pod_is_never_second_guessed_by_the_task_lookup(monkeypatch, pods):
+    monkeypatch.setattr(harness, "_unbound_pod_that_ran", lambda *a: pytest.fail("looked past an annotated pod"))
+    monkeypatch.setattr(harness.time, "sleep", lambda s: None)
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject", lambda self, prompt, **kw: _answered())
+    got = harness.KubeAgentsHarness()._reply_after_idle(_opening(), _completed_exchange(), idle_reply.parse(PROMPT))
+    assert got.trajectory[1]["status"] == "completed"

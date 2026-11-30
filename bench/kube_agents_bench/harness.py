@@ -851,6 +851,32 @@ def _session_pods_seen() -> int | None:
     return idle_reply.session_pod_count(pods)
 
 
+def _unbound_pod_that_ran(conversation: str, task_id: str) -> str | None:
+    """The session pod that ran ``task_id`` among those carrying no
+    conversation's session-key annotation, ``""`` when none of them knows the
+    task, or ``None`` when the session pods could not be read (#7653).
+
+    A pod the gateway claimed from its warm pool serves ``conversation``
+    without the annotation: the claim lives only in the gateway's claim index,
+    and the gateway's Role has no pods patch to stamp it. So when no pod
+    carries ``conversation``'s annotation, the unannotated live pods are asked
+    for ``task_id``'s capture, as :func:`_fill_session_args` does; only the pod
+    that ran the task answers ``known``, and task ids are unique. A pod
+    annotated with any conversation is never asked, so another conversation's
+    pod can't be named.
+    """
+    pods = _kubectl_read(
+        ["get", "pods", "-l", idle_reply.SESSION_POD_SELECTOR, "-o", "json"], f"the session pods for {conversation}"
+    )
+    if pods is None:
+        return None
+    for pod in session_trajectory.unbound_pods(pods, idle_reply.SESSION_KEY_ANNOTATION):
+        captured = session_trajectory.capture(_kubectl_target(f"pod/{pod}"), task_id, _EXEC_TIMEOUT)
+        if captured is not None and captured.known:
+            return pod
+    return ""
+
+
 def _gateway_door_target(agent_service: str, service: str) -> str | None:
     """The port-forward target for a gateway door: the Lease holder's pod, the
     door's Service when no Lease names one, or ``None`` when a read failed.
@@ -3119,8 +3145,12 @@ class _InjectRelayTransport:
         self.context_id = self.context_id or str(result.metadata.get("context_id") or "")
 
     @staticmethod
-    def _session_pod(conversation: str, label: str) -> str:
+    def _session_pod(conversation: str, label: str, task_id: str = "") -> str:
         pod = _session_pod_of(conversation)
+        if pod == "" and task_id:
+            # A warm-pool pod carries no session-key annotation (#7653): ask
+            # the unannotated pods which one ran this turn's own task.
+            pod = _unbound_pod_that_ran(conversation, task_id)
         if pod is None:
             raise relayed_report.RelayUnavailable(
                 f"the session pods could not be read after the {label} on {conversation}, so which pod ran it is unknown"
@@ -3184,7 +3214,7 @@ class _InjectRelayTransport:
                 "one, so the replies have no session pod to land on",
                 result,
             )
-        turn.session = self._session_pod(turn.conversation, "opening turn")
+        turn.session = self._session_pod(turn.conversation, "opening turn", turn.task_id)
         self._opening, self._conversation, self._root = result, turn.conversation, turn.task_id
         return turn
 
@@ -3235,7 +3265,7 @@ class _InjectRelayTransport:
         assert result is not None
         self._note_context(result)
         turn = self._turn(result, conversation)
-        turn.session = self._session_pod(turn.conversation, f"reply {self._replies}")
+        turn.session = self._session_pod(turn.conversation, f"reply {self._replies}", turn.task_id)
         return turn
 
 
@@ -5465,6 +5495,9 @@ class KubeAgentsHarness(AgentHarness):
                 f"exchange ended {exchange.outcome}, so the reply could not be sent on its record"
             )
         opening_pod = _session_pod_of(exchange.conversation)
+        if opening_pod == "" and exchange.task_id:
+            # A warm-pool pod carries no session-key annotation (#7653).
+            opening_pod = _unbound_pod_that_ran(exchange.conversation, exchange.task_id)
         if opening_pod is None:
             # The runner's read failed: that's a runner fault, not a pod the
             # agent's session didn't have, so no wait is spent on it.
@@ -5482,6 +5515,9 @@ class KubeAgentsHarness(AgentHarness):
         if failure is not None:
             return failure
         reply_pod = _session_pod_of(exchange.conversation)
+        reply_task = str(reply.metadata.get("task_id") or "")
+        if reply_pod == "" and reply_task:
+            reply_pod = _unbound_pod_that_ran(exchange.conversation, reply_task)
         if reply_pod is None:
             return _infra_failure(
                 f"{idle_reply.DIRECTIVE}: the session pods could not be read after the reply on "

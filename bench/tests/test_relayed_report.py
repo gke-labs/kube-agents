@@ -542,6 +542,9 @@ def door(monkeypatch: pytest.MonkeyPatch) -> Generator[_StubDoor, None, None]:
     monkeypatch.setattr(relayed_report, "REPORT_POST_WAIT_SECONDS", 1.5)
     # The session pod after the latest turn, as the stub scripts it.
     monkeypatch.setattr(harness, "_session_pod_of", lambda conversation: server.pods[len(server.submissions) - 1])
+    # No unannotated (warm-pool) pod knows the turn's task, unless a test
+    # says so (#7653).
+    monkeypatch.setattr(harness, "_unbound_pod_that_ran", lambda conversation, task_id: "")
     # The opening's session store: it filed a card, unless a test says not.
     server.session_cards = board.SessionCards(session_found=True, card_ids=["card-1"])
     # Any other session's cards, by session id: a sibling unit's on the
@@ -1050,3 +1053,76 @@ def test_session_pod_count_counts_every_session_pod(pods_json, want):
     from kube_agents_bench import idle_reply
 
     assert idle_reply.session_pod_count(pods_json) == want
+
+
+# ── A warm-pool pod carries no session-key annotation (#7653) ────────────────
+
+
+def test_inject_warm_pods_with_no_key_are_found_by_each_turns_task_id(door, monkeypatch):
+    door.pods = ["", "", ""]
+    asked: list = []
+    monkeypatch.setattr(harness, "_session_pods_seen", lambda: 1)
+    monkeypatch.setattr(harness, "_unbound_pod_that_ran", lambda conversation, task_id: asked.append(task_id) or "pod-w")
+    got = _run(door)
+    assert not got.errors, got.errors
+    assert got.metadata["relayed_report"]["sessions"] == ["pod-w", "pod-w", "pod-w"]
+    assert len(asked) == 3 and len(set(asked)) == 3 and all(asked)
+
+
+def test_inject_no_unbound_pod_knowing_the_task_stays_infrastructure(door, monkeypatch):
+    door.pods = ["", "", ""]
+    monkeypatch.setattr(harness, "_session_pods_seen", lambda: 1)
+    monkeypatch.setattr(harness, "_unbound_pod_that_ran", lambda conversation, task_id: "")
+    got = _run(door)
+    assert _infra(got), got.errors
+    assert "no live session pod" in got.errors[0] and "opening turn" in got.errors[0]
+
+
+def test_inject_an_unreadable_unbound_lookup_stays_infrastructure(door, monkeypatch):
+    door.pods = ["", "", ""]
+    monkeypatch.setattr(harness, "_session_pods_seen", lambda: 1)
+    monkeypatch.setattr(harness, "_unbound_pod_that_ran", lambda conversation, task_id: None)
+    got = _run(door)
+    assert _infra(got), got.errors
+    assert "could not be read" in got.errors[0]
+
+
+def _pod(name, key=None):
+    meta = {"name": name, "creationTimestamp": name}
+    if key:
+        meta["annotations"] = {"a2a.kubeagents.dev/session-key": key}
+    return {"metadata": meta, "status": {"phase": "Running"}}
+
+
+def test_the_unbound_lookup_takes_the_pod_that_knows_the_task_and_never_an_annotated_one(monkeypatch):
+    """Only pods with no conversation's annotation are asked, so another
+    conversation's pod is never named; of those, the one whose capture knows
+    this task id is the one that ran it."""
+    import json
+
+    from kube_agents_bench import session_trajectory
+
+    pods = json.dumps({"items": [_pod("p1-other", key="inject:someone-else"), _pod("p2-warm"), _pod("p3-warm")]})
+    monkeypatch.setattr(harness, "_kubectl_read", lambda args, label, **kw: pods)
+    asked: list = []
+
+    def capture(target, task_id, timeout):
+        pod = target[0].removeprefix("pod/")
+        asked.append(pod)
+        return session_trajectory.SessionCapture(task=task_id, known=pod in ("p1-other", "p3-warm"))
+
+    monkeypatch.setattr(session_trajectory, "capture", capture)
+    assert harness._unbound_pod_that_ran("inject:mine", "task-9") == "p3-warm"
+    assert "p1-other" not in asked
+
+
+def test_the_unbound_lookup_is_empty_when_no_pod_knows_and_none_when_the_read_fails(monkeypatch):
+    import json
+
+    from kube_agents_bench import session_trajectory
+
+    monkeypatch.setattr(session_trajectory, "capture", lambda target, task_id, timeout: None)
+    monkeypatch.setattr(harness, "_kubectl_read", lambda args, label, **kw: json.dumps({"items": [_pod("p2-warm")]}))
+    assert harness._unbound_pod_that_ran("inject:mine", "task-9") == ""
+    monkeypatch.setattr(harness, "_kubectl_read", lambda args, label, **kw: None)
+    assert harness._unbound_pod_that_ran("inject:mine", "task-9") is None
