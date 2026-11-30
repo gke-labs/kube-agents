@@ -87,8 +87,16 @@ class VersionParsingTest(unittest.TestCase):
         self.assertEqual(msc.parse_version_minor("gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2")[0], (1, 20))
         self.assertEqual(msc.parse_version_minor("docker.io/istio/proxyv2:1.19.8-distroless@sha256:abc")[0], (1, 19))
         self.assertEqual(msc.parse_version_minor("asm-120-2")[0], (1, 20))
+        self.assertEqual(msc.parse_version_minor("asm-120-5")[0], (1, 20))
         self.assertEqual(msc.parse_version_minor("asm-119-5")[0], (1, 19))
+        self.assertEqual(msc.parse_version_minor("asm-1228-5")[0], (1, 22))
+        self.assertEqual(msc.parse_version_minor("asm-11910-9")[0], (1, 19))
+        self.assertEqual(msc.parse_version_minor("istiod-asm-1228-5")[0], (1, 22))
+        self.assertEqual(msc.parse_version_minor("istio-sidecar-injector-asm-11910-9")[0], (1, 19))
+        self.assertEqual(msc.parse_version_minor("asm-1-22-8")[0], (1, 22))
         self.assertEqual(msc.parse_version_minor("1-20-4")[0], (1, 20))
+        self.assertIsNone(msc.parse_version_minor("gcr.io/gke-release/asm/proxyv2@sha256:abcdef123456")[0])
+        self.assertIsNone(msc.parse_version_minor("my-rev-2026-11")[0])
         self.assertIsNone(msc.parse_version_minor("asm-managed-stable")[0])
         self.assertIsNone(msc.parse_version_minor("")[0])
 
@@ -140,7 +148,8 @@ class AnalyzeMeshSkewTest(unittest.TestCase):
             },
             istiod_logs={
                 "istio-system/istiod-asm-119-5-abc": (
-                    "2026-10-01T10:00:01Z warn ads ADS:LDS: ACK ERROR auth-gw-1.auth NACK: "
+                    "2026-10-01T10:00:01Z warn ads ADS:LDS: ACK ERROR auth-gw-1.auth-1 "
+                    "Internal:Error adding/updating listener(s) 0.0.0.0_8080: "
                     "Didn't find a registered implementation for 'istio_authn'\n"
                 )
             },
@@ -168,7 +177,8 @@ class AnalyzeMeshSkewTest(unittest.TestCase):
         self.assertEqual(skew["severity"], msc.SEVERITY_CRITICAL)
         self.assertIn("1.19", skew["summary"])
         self.assertIn("1.20", skew["summary"])
-        self.assertIn("release channel", skew["cause"])
+        self.assertIn("release-channel", skew["cause"])
+        self.assertIn("provisioning channel", skew["cause"])
         self.assertIn("Do not treat istio-proxy OOMKilled", skew["recommendation"])
 
         nack = by_check[msc.CHECK_ENVOY_XDS_NACK_LOOP]
@@ -346,6 +356,138 @@ class AnalyzeMeshSkewTest(unittest.TestCase):
         )
         self.assertEqual(report["status"], msc.STATUS_UNREAD)
         self.assertEqual(len(report["unread"]), 1)
+
+    def test_compact_asm_revision_tags_do_not_false_positive_major_skew(self):
+        # Regression for multi-digit patch suffixes (asm-1228-5 -> 1.22, asm-11910-9 -> 1.19)
+        # with digest-pinned control plane / proxy images.
+        cps = msc.extract_control_plane_records(
+            deployments=[
+                _istiod_deployment(
+                    name="istiod-asm-1228-5",
+                    image="gcr.io/gke-release/asm/pilot@sha256:deadbeef",
+                    rev="asm-1228-5",
+                )
+            ]
+        )
+        self.assertEqual(cps[0].minor, (1, 22))
+        sidecars = msc.extract_sidecar_records(
+            [
+                _sidecar_pod(
+                    name="app-1",
+                    namespace="prod",
+                    image="gcr.io/gke-release/asm/proxyv2:1.22.8-asm.5",
+                    rev="asm-1228-5",
+                ),
+                _sidecar_pod(
+                    name="app-digest",
+                    namespace="prod",
+                    image="gcr.io/gke-release/asm/proxyv2@sha256:feedface",
+                    rev="asm-1228-5",
+                ),
+            ]
+        )
+        self.assertEqual([sc.minor for sc in sidecars], [(1, 22), (1, 22)])
+        report = msc.analyze_mesh_skew(control_planes=cps, sidecars=sidecars)
+        self.assertEqual(report["status"], msc.STATUS_OK)
+        self.assertEqual(report["findings"], [])
+
+    def test_istiod_ack_error_matches_real_istiod_logs_and_ignores_normal_ack(self):
+        xds = msc.scan_xds_signals(
+            istiod_logs={
+                "istio-system/istiod-1": "\n".join(
+                    [
+                        "2026-10-01T10:00:00Z info ads ADS:LDS: ACK auth-gw-1.auth-1 version:2026-10-01",
+                        "2026-10-01T10:00:01Z warn ads ADS:LDS: ACK ERROR auth-gw-1.auth-1 Internal:Didn't find a registered implementation for 'istio_authn'",
+                        "2026-10-01T10:00:02Z warn ads ADS:RDS: ACK ERROR app-1.prod-2 Internal:route error",
+                        "2026-10-01T10:00:03Z warn ads ADS:CDS: ACK ERROR app-1.prod-2 Internal:cluster error",
+                        "2026-10-01T10:00:04Z warn ads ADS:EDS: ACK ERROR app-1.prod-2 Internal:endpoint error",
+                    ]
+                )
+            }
+        )
+        self.assertEqual(xds.istiod_nack_count, 4)
+        self.assertTrue(xds.istio_authn_seen)
+        self.assertEqual(xds.xds_types, ["CDS", "EDS", "LDS", "RDS"])
+
+    def test_mixed_versioned_and_unversioned_control_planes_do_not_misbind_sidecars(self):
+        # Regression for in-cluster-to-managed migration: versioned istiod-asm-119-5 alongside
+        # unversioned managed ControlPlaneRevision asm-managed-rapid / asm-managed.
+        cps = msc.extract_control_plane_records(
+            deployments=[
+                _istiod_deployment(
+                    name="istiod-asm-119-5",
+                    image="gcr.io/gke-release/asm/pilot:1.19.5-asm.1",
+                    rev="asm-119-5",
+                )
+            ],
+            control_plane_revisions=[
+                {
+                    "metadata": {
+                        "name": "asm-managed-rapid",
+                        "namespace": "istio-system",
+                        "labels": {"mesh.cloud.google.com/managed-cpr": "true"},
+                    },
+                    "spec": {"channel": "RAPID"},
+                },
+                {
+                    "metadata": {
+                        "name": "asm-managed",
+                        "namespace": "istio-system",
+                        "labels": {"mesh.cloud.google.com/managed-cpr": "true"},
+                    },
+                    "spec": {"channel": "REGULAR"},
+                },
+            ],
+        )
+        sidecars = msc.extract_sidecar_records(
+            [
+                _sidecar_pod(
+                    name="migrated-rapid",
+                    namespace="ns-rapid",
+                    image="gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2",
+                    rev="asm-managed-rapid",
+                ),
+                _sidecar_pod(
+                    name="migrated-regular-alias",
+                    namespace="ns-regular",
+                    image="gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2",
+                    rev="asm-managed-regular",
+                ),
+                _sidecar_pod(
+                    name="migrated-via-proxy-config",
+                    namespace="ns-proxycfg",
+                    image="gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2",
+                    rev="",
+                    proxy_config="discoveryAddress: istiod-asm-managed-rapid.istio-system.svc:15012",
+                ),
+                _sidecar_pod(
+                    name="still-in-cluster",
+                    namespace="ns-legacy",
+                    image="gcr.io/gke-release/asm/proxyv2:1.19.5-asm.1",
+                    rev="asm-119-5",
+                ),
+            ]
+        )
+        report = msc.analyze_mesh_skew(control_planes=cps, sidecars=sidecars)
+        self.assertEqual(report["status"], msc.STATUS_OK)
+        self.assertEqual(report["findings"], [])
+        self.assertTrue(any("gcloud container fleet mesh describe" in note for note in report["notes"]))
+
+        # An orphaned sidecar pinned to a removed revision still falls back to the active
+        # versioned control plane and flags skew.
+        orphaned = msc.extract_sidecar_records(
+            [
+                _sidecar_pod(
+                    name="orphaned-1",
+                    namespace="ns-orphaned",
+                    image="gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2",
+                    rev="asm-120-4",
+                )
+            ]
+        )
+        orphaned_report = msc.analyze_mesh_skew(control_planes=cps, sidecars=orphaned)
+        self.assertEqual(orphaned_report["status"], msc.STATUS_FINDINGS)
+        self.assertEqual(orphaned_report["findings"][0]["check"], msc.CHECK_CP_OLDER_THAN_SIDECAR)
 
 
 class CollectAndCliTest(unittest.TestCase):

@@ -24,9 +24,9 @@ diff --git a/SKILL.md b/SKILL.md
 +  operations for both Standard and Autopilot clusters. Produces upgrade plans,
 +  pre/post-upgrade checklists, maintenance runbooks with gcloud commands,
 +  release channel strategy (including managed Cloud Service Mesh / Istio
-+  control-plane downgrade pre-flight and Envoy xDS NACK / istio-proxy OOMKilled
-+  triage), and troubleshooting guides. Handles node pool upgrade strategies
-+  (surge, blue-green), version compatibility, PDB management, and
++  channel-change / version-skew pre-flight and Envoy xDS NACK / istio-proxy
++  OOMKilled triage), and troubleshooting guides. Handles node pool upgrade
++  strategies (surge, blue-green), version compatibility, PDB management, and
 +  workload-specific concerns (stateful, GPU, operators). Use this skill
 +  whenever the user mentions GKE upgrades, Kubernetes version bumps, node pool
 +  maintenance, GKE patching, cluster version management, release channel

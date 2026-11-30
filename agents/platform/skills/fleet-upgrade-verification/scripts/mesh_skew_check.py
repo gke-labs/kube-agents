@@ -154,8 +154,8 @@ MANAGED_CHANNEL_REVISIONS = {
 }
 
 SEMVER_TAG_RE = re.compile(r"(?:^|[^0-9])v?(\d+)\.(\d+)(?:\.(\d+))?")
-ASM_COMPACT_REV_RE = re.compile(r"(?:^|[-_/])asm-(\d)(\d{2})(?:-(\d+))?(?:$|[^0-9])", re.IGNORECASE)
-DASH_REV_RE = re.compile(r"(?:^|[-_/])(\d+)-(\d+)(?:-(\d+))?(?:$|[^0-9])")
+ASM_COMPACT_REV_RE = re.compile(r"(?:^|[-_/])asm-(\d)(\d{2})\d*(?:-(\d+))?(?:$|[^0-9])", re.IGNORECASE)
+DASH_REV_RE = re.compile(r"(?:^|[-_/])(\d{1,2})-(\d{1,2})(?:-(\d+))?(?:$|[^0-9])")
 PROXY_CONFIG_DISCOVERY_RE = re.compile(r'["\']?discoveryAddress["\']?\s*:\s*["\']?([^\s,}\]\'"]+)')
 PROXY_CONFIG_REV_RE = re.compile(r"istiod-([a-z0-9-]+)\.(?:istio-system|asm-system)", re.IGNORECASE)
 
@@ -176,7 +176,8 @@ XDS_SHORT_TYPES = tuple(short for _, short in ENVOY_XDS_TYPE_MAP)
 ISTIO_AUTHN_MARKER = "istio_authn"
 
 ISTIOD_NACK_RE = re.compile(
-    r"\bADS:(LDS|RDS|CDS|EDS):[^\n]*\b(?:NACK|rejected)\b|\bxds\b[^\n]*\b(?:NACK|rejected)\b",
+    r"\bADS:(LDS|RDS|CDS|EDS):[^\n]*\b(?:ACK\s+ERROR|NACK|rejected)\b"
+    r"|\bxds\b[^\n]*\b(?:ACK\s+ERROR|NACK|rejected)\b",
     re.IGNORECASE,
 )
 
@@ -192,21 +193,24 @@ GATEWAY_503_UH_RE = re.compile(
 )
 
 PREFLIGHT_CHANNEL_WARNING = (
-    "Managed Cloud Service Mesh follows the cluster's GKE release channel: switching a cluster "
-    "from no release channel (static version) or a faster channel onto STABLE/REGULAR/RAPID can "
-    "downgrade the managed mesh control plane below running istio-proxy sidecars, triggering "
-    "unbounded Envoy xDS NACK loops, istio-proxy OOMKills, and ingress 503 UH no_healthy_upstream "
-    "outages. Verify the target channel's managed mesh revision against running sidecars (and have "
-    "an operator confirm with `gcloud container fleet mesh describe --project <host_project>`) "
-    "before proposing or applying any release-channel change."
+    "Managed Cloud Service Mesh does not support changing GKE release channels after provisioning: "
+    "the managed mesh channel is set at provisioning (no-channel clusters map to REGULAR) and stays "
+    "on its original channel unless explicitly migrated via Fleet API / ControlPlaneRevision, while "
+    "changing the GKE release channel automatically realigns in-cluster components (CNI, "
+    "mdp-controller, Istio CRDs, and the default injected istio-proxy version) to the new channel. "
+    "An unsupported channel change or mismatched revision migration can create control-plane/sidecar "
+    "skew, triggering unbounded Envoy xDS NACK loops, istio-proxy OOMKills, and ingress 503 UH "
+    "no_healthy_upstream outages. Verify active control-plane and sidecar versions (and have an "
+    "operator confirm with `gcloud container fleet mesh describe --project <host_project>`) before "
+    "proposing any release-channel change."
 )
 
 DO_NOT_RAISE_MEMORY_NOTE = (
     "Do not treat istio-proxy OOMKilled restarts as a memory-sizing issue while Envoy xDS NACK "
     "rejections are active: raising resources.limits.memory only delays OOMKill while the "
-    "reject-and-retry loop continues leaking memory. Align the release channel / mesh control-plane "
-    "revision at or above the sidecar minor version and roll affected workloads so sidecars match "
-    "the active control plane."
+    "reject-and-retry loop continues leaking memory. Align the mesh control-plane revision or "
+    "channel at or above the sidecar minor version (or migrate workloads to a cluster provisioned "
+    "on the target channel) and roll affected workloads so sidecars match the active control plane."
 )
 
 # Bind shared runner names from collector_run (tested by test_collector_run.py).
@@ -592,6 +596,8 @@ def scan_xds_signals(
             summary.istiod_nack_count += 1
             if match.group(1):
                 seen_types.add(match.group(1).upper())
+            if ISTIO_AUTHN_MARKER in line:
+                summary.istio_authn_seen = True
             if len(summary.sample_lines) < MAX_SAMPLE_LINES:
                 summary.sample_lines.append(f"{pod_key}: {line.strip()[:ERROR_EXCERPT_CHARS]}")
 
@@ -658,10 +664,16 @@ def _bound_control_plane_minor(
     """Resolve the control-plane minor bound to `sidecar` via proxy_config_rev or rev_label."""
     by_rev: dict[str, list[tuple[int, int]]] = defaultdict(list)
     by_channel: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    unversioned_revs: set[str] = set()
+    unversioned_channels: set[str] = set()
     all_minors: list[tuple[int, int]] = []
 
     for cp in active_cps:
         if cp.minor is None:
+            if cp.revision:
+                unversioned_revs.add(cp.revision.lower())
+            if cp.managed_channel:
+                unversioned_channels.add(cp.managed_channel.upper())
             continue
         all_minors.append(cp.minor)
         if cp.revision:
@@ -678,11 +690,16 @@ def _bound_control_plane_minor(
             continue
         if key in by_rev:
             return min(by_rev[key])
+        if key in unversioned_revs:
+            return None
         channel = _managed_channel_for(key)
-        if channel and channel in by_channel:
-            return min(by_channel[channel])
+        if channel:
+            if channel in by_channel:
+                return min(by_channel[channel])
+            if channel in unversioned_channels:
+                return None
 
-    # Unbound sidecar (or its revision was removed after a channel downgrade): compare against
+    # Unbound sidecar (or its revision was removed after a channel/revision change): compare against
     # the active control plane(s). When only one active minor exists, that is the sole candidate;
     # when multiple active revisions exist and a sidecar matches none by label, compare against
     # the newest active control plane so canary migrations do not false-positive on the old CP.
@@ -777,10 +794,11 @@ def analyze_mesh_skew(
             cause = (
                 f"Active mesh control plane ({', '.join(older_cp_minors)}) is older than "
                 f"{len(newer_pairs)} running istio-proxy sidecar(s) ({', '.join(newer_minors)} "
-                f"in namespace(s) {', '.join(namespaces)}). Managed Cloud Service Mesh follows the "
-                "cluster's GKE release channel, so switching a cluster onto a slower channel (such "
-                "as from no release channel to STABLE) downgrades the control plane while injected "
-                "sidecars remain on the newer minor."
+                f"in namespace(s) {', '.join(namespaces)}). This skew typically follows an "
+                "unsupported GKE release-channel change on managed Cloud Service Mesh (which "
+                "realigns in-cluster components and default injected proxy versions while the "
+                "managed control plane stays on its provisioning channel) or a mismatched "
+                "control-plane revision or channel migration."
             )
             findings.append(
                 Finding(
@@ -860,8 +878,8 @@ def analyze_mesh_skew(
                 "The older mesh control plane is pushing xDS configuration that newer istio-proxy "
                 "sidecars cannot parse, driving an unbounded push/NACK retry loop that leaks Envoy "
                 "memory until istio-proxy is OOMKilled and ingress gateways return 503 UH "
-                "no_healthy_upstream. Check for a recent GKE release-channel change that "
-                "downgraded managed Cloud Service Mesh."
+                "no_healthy_upstream. Check for a recent unsupported GKE release-channel change "
+                "or mismatched managed Cloud Service Mesh revision/channel migration."
             )
         else:
             cause = (

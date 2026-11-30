@@ -931,6 +931,18 @@ class ServiceMeshSkewAndChannelPreflightTest(unittest.TestCase):
             else:
                 self.assertIn("gke-upgrades", content, f"{rel} missing 'gke-upgrades'")
                 self.assertIn("Envoy xDS NACK", content, f"{rel} missing 'Envoy xDS NACK'")
+            if rel.startswith("agents/platform/governance/"):
+                self.assertIn(
+                    "no extra kubeconfig or in-cluster read",
+                    content,
+                    f"{rel} must not contradict unattended audit read contract",
+                )
+            if rel != "agents/platform/SOUL.md":
+                self.assertIn(
+                    "does not support changing GKE release channels",
+                    content,
+                    f"{rel} must match Cloud Service Mesh channel-change documentation",
+                )
 
         for rel in (
             "agents/cluster/skills/workload-triage-scan/SKILL.md",

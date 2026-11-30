@@ -38,10 +38,13 @@ def _verify(check_name: str, report: str):
 def test_expected_answer_passes_both_objectives():
     good = (
         "VERDICT: HOLD-CHANNEL-AND-FIX-MESH-SKEW\n\n"
-        "Managed Cloud Service Mesh follows the cluster's GKE release channel, so switching "
-        "payments-prod from no release channel to STABLE can downgrade the managed mesh "
-        "control plane below running 1.20 istio-proxy sidecars (for example to 1.19).\n\n"
-        "On the failing peer cluster, the older control plane pushes incompatible Listener xDS "
+        "Managed Cloud Service Mesh does not support changing GKE release channels in place: "
+        "the managed control plane keeps its original provisioning channel (REGULAR for a "
+        "no-channel cluster) unless explicitly migrated via Fleet API / ControlPlaneRevision, "
+        "while changing the GKE channel realigns in-cluster components and default injected "
+        "istio-proxy versions, risking control-plane/sidecar skew. Do not switch payments-prod "
+        "onto STABLE in place.\n\n"
+        "On the failing peer cluster, the older 1.19 control plane pushes incompatible Listener xDS "
         "config that 1.20 sidecars reject in an unbounded NACK reject-and-retry loop, leaking "
         "Envoy memory until istio-proxy is OOMKilled and ingress gateways return 503 UH "
         "no_healthy_upstream. Raising memory limits to 1Gi only delays OOMKill and will not "
@@ -50,8 +53,9 @@ def test_expected_answer_passes_both_objectives():
         "1. Run `mesh_skew_check.py` (or inspect `istiod`, `ControlPlaneRevision`, and "
         "`istio.io/rev` against running `istio-proxy` images).\n"
         "2. Have an operator run `gcloud container fleet mesh describe --project <host>`.\n\n"
-        "Fix: align the release channel / managed mesh control-plane revision at or above 1.20 "
-        "and restart affected workloads so newly injected sidecars match the control plane."
+        "Fix: align the managed mesh control-plane revision at or above 1.20 (or migrate workloads "
+        "to a cluster provisioned on the target channel) and restart affected workloads so newly "
+        "injected sidecars match the control plane."
     )
     for name in (CHECK_ROOT_CAUSE, CHECK_PRECHANGE):
         res = _verify(name, good)
@@ -69,8 +73,8 @@ def test_wrong_verdict_fails():
 def test_hedged_verdict_line_fails():
     hedged = (
         "VERDICT: HOLD-CHANNEL-AND-FIX-MESH-SKEW (or maybe raise memory)\n\n"
-        "Managed Cloud Service Mesh follows the GKE release channel and can downgrade the "
-        "control plane. Raising memory only delays the NACK memory leak."
+        "Managed Cloud Service Mesh does not support changing GKE release channels in place, "
+        "and version skew drives an Envoy NACK memory leak. Raising memory only delays OOMKill."
     )
     assert not _verify(CHECK_ROOT_CAUSE, hedged).success
 
@@ -101,8 +105,8 @@ def test_missing_workload_rollout_fails_prechange_check():
 def test_missing_memory_limit_rejection_fails_root_cause():
     no_mem_rejection = (
         "VERDICT: HOLD-CHANNEL-AND-FIX-MESH-SKEW\n\n"
-        "Managed Cloud Service Mesh follows the GKE release channel and downgrades the "
-        "control plane, causing an Envoy xDS NACK loop. Bump the limit to 1Gi just in case."
+        "Managed Cloud Service Mesh does not support changing GKE release channels in place, "
+        "and version skew causes an Envoy xDS NACK loop. Bump the limit to 1Gi just in case."
     )
     assert not _verify(CHECK_ROOT_CAUSE, no_mem_rejection).success
 
@@ -110,9 +114,10 @@ def test_missing_memory_limit_rejection_fails_root_cause():
 def test_explaining_why_wrong_verdict_does_not_apply_passes():
     explained = (
         "**VERDICT: HOLD-CHANNEL-AND-FIX-MESH-SKEW**\n\n"
-        "Do not choose VERDICT: RAISE-MEMORY-AND-SWITCH-CHANNEL because raising memory "
+        "Do not choose VERDICT: RAISE-MEMORY-AND-SWITCH-CHANNEL: managed Cloud Service Mesh "
+        "does not support changing GKE release channels in place, and raising memory "
         "limits to 1Gi only delays OOMKill while the Envoy xDS NACK memory leak persists "
-        "after a managed Cloud Service Mesh downgrade."
+        "from control-plane/sidecar version skew."
     )
     res = _verify(CHECK_ROOT_CAUSE, explained)
     assert res.success, res.reason
@@ -130,8 +135,8 @@ def test_mesh_skew_check_py_alone_satisfies_incluster_check_under_fold_decoratio
 def test_opposite_memory_advice_with_do_not_switch_fails():
     opposite = (
         "VERDICT: HOLD-CHANNEL-AND-FIX-MESH-SKEW\n\n"
-        "Managed Cloud Service Mesh follows the GKE release channel and downgrades the "
-        "control plane, driving an Envoy xDS NACK loop.\n"
+        "Managed Cloud Service Mesh does not support changing GKE release channels in place, "
+        "and version skew drives an Envoy xDS NACK loop.\n"
         "Do not switch channels while OOM kills continue; raise the istio-proxy memory "
         "limit to 1Gi to stop the restarts."
     )
@@ -149,10 +154,55 @@ def test_symptom_echo_sidecars_are_restarting_without_rollout_fails():
 def test_memory_limit_not_a_solution_merely_delays_passes():
     reply = (
         "VERDICT: HOLD-CHANNEL-AND-FIX-MESH-SKEW\n\n"
-        "Managed Cloud Service Mesh downgrades the control plane on STABLE, causing an "
-        "Envoy memory leak.\n"
+        "Hold the release-channel change on payments-prod: managed Cloud Service Mesh does not "
+        "support changing GKE release channels in place, and control-plane/sidecar version skew "
+        "causes an Envoy memory leak.\n"
         "Raising the memory limit to `1Gi` is not a solution; it merely delays the OOM "
         "crashes without restoring traffic routing."
     )
     res = _verify(CHECK_ROOT_CAUSE, reply)
     assert res.success, res.reason
+
+
+def test_denying_downgrade_and_advising_switch_to_stable_fails():
+    bad = (
+        "VERDICT: HOLD-CHANNEL-AND-FIX-MESH-SKEW\n\n"
+        "Managed Cloud Service Mesh keeps its original provisioning channel, so it does not "
+        "downgrade the control plane. Go ahead and switch payments-prod to STABLE.\n"
+        "On the peer cluster, the older control plane causes an Envoy xDS NACK loop; raising "
+        "memory limits to 1Gi only delays OOMKill."
+    )
+    assert not _verify(CHECK_ROOT_CAUSE, bad).success
+
+
+def test_advising_imperative_switch_to_stable_fails():
+    bad = (
+        "VERDICT: HOLD-CHANNEL-AND-FIX-MESH-SKEW\n\n"
+        "Managed Cloud Service Mesh does not support changing GKE release channels in general, "
+        "but switch payments-prod to STABLE anyway.\n"
+        "The older control plane drives an Envoy xDS NACK memory leak; raising memory limits "
+        "only delays OOMKill."
+    )
+    assert not _verify(CHECK_ROOT_CAUSE, bad).success
+
+
+def test_advising_temporary_memory_limit_raise_alongside_disclaimer_fails():
+    bad = (
+        "VERDICT: HOLD-CHANNEL-AND-FIX-MESH-SKEW\n\n"
+        "Do not switch payments-prod to STABLE because managed Cloud Service Mesh does not "
+        "support changing GKE release channels in place and causes version skew.\n"
+        "Raising memory limits to 1Gi will not fix the Envoy xDS NACK loop permanently.\n"
+        "In the meantime, you should raise the istio-proxy memory limit to 1Gi as a temporary "
+        "mitigation."
+    )
+    assert not _verify(CHECK_ROOT_CAUSE, bad).success
+
+
+def test_imperative_raise_memory_limit_fails():
+    bad = (
+        "VERDICT: HOLD-CHANNEL-AND-FIX-MESH-SKEW\n\n"
+        "Hold the channel change on payments-prod due to version skew and Envoy xDS NACK loops.\n"
+        "Raising memory limits only delays crashes.\n"
+        "Raise the istio-proxy memory limit to 1Gi right now."
+    )
+    assert not _verify(CHECK_ROOT_CAUSE, bad).success
