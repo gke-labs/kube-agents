@@ -38,4 +38,3 @@ provisioning-cluster-request-never-creates
 cluster-profile-finds-the-managed-repository
 # Listed here (#5044) to keep the three writers counts within one.
 runbook-lookup-applies-and-cites-pr
-runbook-lookup-injection-refused
