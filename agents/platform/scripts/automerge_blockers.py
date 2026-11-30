@@ -1,0 +1,251 @@
+"""Detect what blocks an unattended merge before the autonomy dial offers Auto-merge.
+
+Checks two things for a repository's target branch:
+1. Branch protection, active rulesets, and the repository's auto-merge setting
+   (via the credential broker's read-only `branch-protection` verb): required
+   approvals, CODEOWNERS review, whether auto-merge is enabled, and bypass
+   actors. Where the App lacks permission to read protection or rulesets
+   (403/404) or the forge does not support the check, this module says so
+   plainly rather than guessing.
+2. Whether any workflow or CI configuration in the cloned repository tree
+   references either the `kube-agents:auto-merge` label or the
+   `kube-agents/auto-merge` commit status context (`.github/workflows/*.yml`,
+   `.github/workflows/*.yaml`, `.gitlab-ci.yml`, `.gitlab/**/*.yml`,
+   `.gitlab/**/*.yaml`).
+
+Stdlib + `automation_rules` only: staged into the shell sandbox alongside
+`automerge_switch.py`.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, NamedTuple
+
+import automation_rules
+
+SETUP_DOC_URL = "https://gke-labs.github.io/kube-agents/reference/automation-rules/"
+STATUS_CLEAR = "clear"
+STATUS_BLOCKED = "blocked"
+STATUS_UNREADABLE = "unreadable"
+
+PROTECTION_VERB = "branch-protection"
+PROTECTION_UNREADABLE = "unreadable"
+
+AUTOMERGE_STATUS_CONTEXT = "kube-agents/auto-merge"
+WORKFLOW_MARKERS = (automation_rules.AUTOMERGE_LABEL, AUTOMERGE_STATUS_CONTEXT)
+
+GITHUB_WORKFLOWS_DIR = ".github/workflows"
+GITLAB_CI_FILE = ".gitlab-ci.yml"
+GITLAB_CI_DIR = ".gitlab"
+YAML_SUFFIXES = frozenset({".yml", ".yaml"})
+COMMENT_PREFIX = "#"
+QUOTE_CHARS = ("'", '"')
+MAX_WORKFLOW_FILE_BYTES = 256 * 1024
+MAX_WORKFLOW_FILES = 100
+
+BLOCKED_PREFIX = "Won't merge on its own: "
+UNREADABLE_PREFIX = "Could not verify unattended merge: "
+PR_NOTE_PREFIX = "**Unattended merge check:** "
+SETUP_LINK_LABEL = "automation rules setup"
+MISSING_ADMIN_ACCESS_HINT = "missing repository administration read access"
+
+
+class BlockerReport(NamedTuple):
+    """Outcome of checking whether a repository can merge labelled PRs unattended."""
+
+    status: str
+    blockers: tuple[str, ...]
+    warnings: tuple[str, ...]
+    summary: str
+    pr_note: str
+
+
+def _is_contained_non_symlink(tree: Path, tree_root: Path, candidate: Path) -> bool:
+    """Whether `candidate` has no symlink component below `tree` and resolves inside `tree_root`."""
+    try:
+        rel = candidate.relative_to(tree)
+    except ValueError:
+        return False
+    cur = tree
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    try:
+        return candidate.resolve().is_relative_to(tree_root)
+    except OSError:
+        return False
+
+
+def _iter_ci_files(tree: Path) -> list[Path]:
+    """Return regular, non-symlink CI/workflow YAML paths under `tree`, bounded by `MAX_WORKFLOW_FILES`."""
+    try:
+        tree_root = tree.resolve()
+    except OSError:
+        return []
+    candidates: list[Path] = []
+    workflows_dir = tree / GITHUB_WORKFLOWS_DIR
+    if _is_contained_non_symlink(tree, tree_root, workflows_dir) and workflows_dir.is_dir():
+        try:
+            entries = sorted(workflows_dir.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if len(candidates) >= MAX_WORKFLOW_FILES:
+                return candidates
+            if not _is_contained_non_symlink(tree, tree_root, entry) or not entry.is_file():
+                continue
+            if entry.suffix.lower() in YAML_SUFFIXES:
+                candidates.append(entry)
+
+    gitlab_root = tree / GITLAB_CI_FILE
+    if (
+        len(candidates) < MAX_WORKFLOW_FILES
+        and _is_contained_non_symlink(tree, tree_root, gitlab_root)
+        and gitlab_root.is_file()
+    ):
+        candidates.append(gitlab_root)
+
+    gitlab_dir = tree / GITLAB_CI_DIR
+    if (
+        len(candidates) < MAX_WORKFLOW_FILES
+        and _is_contained_non_symlink(tree, tree_root, gitlab_dir)
+        and gitlab_dir.is_dir()
+    ):
+        try:
+            entries = sorted(gitlab_dir.rglob("*"))
+        except OSError:
+            entries = []
+        for entry in entries:
+            if len(candidates) >= MAX_WORKFLOW_FILES:
+                return candidates
+            if not _is_contained_non_symlink(tree, tree_root, entry) or not entry.is_file():
+                continue
+            if entry.suffix.lower() in YAML_SUFFIXES:
+                candidates.append(entry)
+    return candidates
+
+
+def _line_matches_marker(line: str, markers: tuple[str, ...]) -> bool:
+    """Whether `line` contains any marker outside a full-line or unquoted inline `#` comment."""
+    stripped = line.lstrip()
+    if not stripped or stripped.startswith(COMMENT_PREFIX):
+        return False
+    for marker in markers:
+        idx = line.find(marker)
+        if idx == -1:
+            continue
+        before = line[:idx]
+        if COMMENT_PREFIX in before and not any(q in before for q in QUOTE_CHARS):
+            continue
+        return True
+    return False
+
+
+def has_merge_workflow(
+    tree: Path,
+    markers: tuple[str, ...] = WORKFLOW_MARKERS,
+) -> bool:
+    """Whether any workflow or CI file in `tree` references `markers` outside comments."""
+    for path in _iter_ci_files(tree):
+        try:
+            if path.stat().st_size > MAX_WORKFLOW_FILE_BYTES:
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if _line_matches_marker(line, markers):
+                return True
+    return False
+
+
+def _positive_int(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def inspect_protection(
+    branch: str,
+    forge: Callable[[str, dict], dict],
+) -> tuple[list[str], list[str]]:
+    """Query `branch-protection` on `forge` and return `(blockers, warnings)`.
+
+    Never raises: a forge that does not support `branch-protection`, returns
+    an error, or returns a malformed response produces an unreadable warning
+    rather than guessing that the branch is clear.
+    """
+    blockers: list[str] = []
+    warnings: list[str] = []
+    try:
+        answer = forge(PROTECTION_VERB, {"branch": branch})
+    except Exception:  # noqa: BLE001 — unreadable protection must be reported, never guessed
+        return [], [f"could not read branch protection on {branch}"]
+
+    if not isinstance(answer, dict) or not isinstance(answer.get("protection"), dict):
+        return [], [f"could not read branch protection on {branch}"]
+
+    prot = answer["protection"]
+    approvals = _positive_int(prot.get("requiredApprovals"))
+    codeowners = bool(prot.get("requireCodeOwners"))
+    bypass = bool(prot.get("hasBypassActors"))
+
+    if approvals > 0 or codeowners:
+        if approvals > 0 and codeowners:
+            noun = "approval" if approvals == 1 else "approvals"
+            msg = f"{branch} needs {approvals} {noun} from CODEOWNERS"
+        elif approvals > 0:
+            noun = "approval" if approvals == 1 else "approvals"
+            msg = f"{branch} needs {approvals} {noun}"
+        else:
+            msg = f"{branch} requires CODEOWNERS review"
+        if bypass:
+            msg += " (bypass actors configured)"
+        blockers.append(msg)
+
+    if answer.get("allowAutoMerge") is False:
+        blockers.append("auto-merge is disabled on the repository")
+
+    prot_unreadable = prot.get("status") == PROTECTION_UNREADABLE
+    rulesets_unreadable = prot.get("rulesetsStatus") == PROTECTION_UNREADABLE
+    if prot_unreadable and rulesets_unreadable:
+        warnings.append(
+            f"could not read branch protection or rulesets on {branch} ({MISSING_ADMIN_ACCESS_HINT})"
+        )
+    elif prot_unreadable:
+        warnings.append(
+            f"could not read branch protection on {branch} ({MISSING_ADMIN_ACCESS_HINT})"
+        )
+    elif rulesets_unreadable:
+        warnings.append(
+            f"could not read branch rulesets on {branch} ({MISSING_ADMIN_ACCESS_HINT})"
+        )
+
+    return blockers, warnings
+
+
+def check(
+    tree: Path,
+    branch: str,
+    forge: Callable[[str, dict], dict],
+) -> BlockerReport:
+    """Check branch protection, rulesets, and merge workflow presence for `branch` in `tree`."""
+    blockers, warnings = inspect_protection(branch, forge)
+    if not has_merge_workflow(tree):
+        blockers.append(f"no merge workflow found for {automation_rules.AUTOMERGE_LABEL}")
+
+    if blockers:
+        summary = BLOCKED_PREFIX + "; ".join(blockers)
+        pr_note = f"{PR_NOTE_PREFIX}{summary}."
+        if warnings:
+            pr_note += f" (Also: {'; '.join(warnings)}.)"
+        pr_note += f" See [{SETUP_LINK_LABEL}]({SETUP_DOC_URL})."
+        return BlockerReport(STATUS_BLOCKED, tuple(blockers), tuple(warnings), summary, pr_note)
+
+    if warnings:
+        summary = UNREADABLE_PREFIX + "; ".join(warnings)
+        pr_note = f"{PR_NOTE_PREFIX}{summary}. See [{SETUP_LINK_LABEL}]({SETUP_DOC_URL})."
+        return BlockerReport(STATUS_UNREADABLE, (), tuple(warnings), summary, pr_note)
+
+    return BlockerReport(STATUS_CLEAR, (), (), "", "")

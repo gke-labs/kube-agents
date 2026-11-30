@@ -3350,6 +3350,11 @@ class VcsBroker:
         # closer authority check. A library verb: no `vcs.py` command runs it.
         return self._forge_verb("proposal-closer", payload)
 
+    def branch_protection(self, payload):
+        # Branch protection, rulesets, and repository auto-merge setting for
+        # unattended merge blocker detection. A library verb: no `vcs.py` command runs it.
+        return self._forge_verb("branch-protection", payload)
+
     def proposal_acknowledge(self, payload):
         return self._forge_verb("proposal-acknowledge", payload)
 
@@ -5370,6 +5375,7 @@ VCS_VERBS = frozenset(
         "identity",
         "branch-view",
         "branch-delete",
+        "branch-protection",
         "revision-contains",
         "proposal-practice-label",
         "proposal-classify-risk",
@@ -5411,6 +5417,7 @@ def route_table(broker: VcsBroker) -> dict[str, Callable[[dict], dict]]:
         "identity": broker.identity,
         "branch-view": broker.branch_view,
         "branch-delete": broker.branch_delete,
+        "branch-protection": broker.branch_protection,
         "revision-contains": broker.revision_contains,
         "proposal-practice-label": broker.proposal_practice_label,
         "proposal-classify-risk": broker.proposal_classify_risk,
