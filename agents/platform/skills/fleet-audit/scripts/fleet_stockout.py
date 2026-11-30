@@ -3396,14 +3396,16 @@ def collect_cluster(cluster: dict, *, run: RunFn) -> dict:
     failed_shapes: list[str] = []
     unmeasured_shapes: list[str] = []
     answered_shapes: list[str] = []
+    # The machine type comes from a ComputeClass or a node pool and goes to
+    # gcloud as an argument: one that isn't a machine type name is not asked
+    # about, takes no slot under the ceiling, and is reported by its owners,
+    # never by its value.
+    valid_shapes = sorted(mt for mt in shapes if MACHINE_TYPE_RE.fullmatch(mt))
     invalid_shape_owners: list[str] = []
-    for machine_type in sorted(shapes)[:SPOT_MAX_SHAPES]:
-        # The machine type comes from a ComputeClass or a node pool and goes
-        # to gcloud as an argument: one that isn't a machine type name is not
-        # asked about, and its owners are named instead of the value.
-        if not MACHINE_TYPE_RE.fullmatch(machine_type):
+    for machine_type in sorted(shapes):
+        if machine_type not in valid_shapes:
             invalid_shape_owners += [o for o in shapes[machine_type]["owners"] if o not in invalid_shape_owners]
-            continue
+    for machine_type in valid_shapes[:SPOT_MAX_SHAPES]:
         advice_argv = [
             *CAPACITY_HISTORY_ARGV,
             "--region", region, "--machine-type", machine_type,
@@ -3453,7 +3455,7 @@ def collect_cluster(cluster: dict, *, run: RunFn) -> dict:
         if limitation:
             limitations.append(limitation)
     candidates += [_emit("spot-scarcity-risk", hit) for hit in spot_hits.values()]
-    unread_shapes = sorted(shapes)[SPOT_MAX_SHAPES:]
+    unread_shapes = valid_shapes[SPOT_MAX_SHAPES:]
     unqueryable, unpinned, inert = spot_without_a_shape(
         compute_classes,
         node_pools if pools_readable else [],
@@ -3490,8 +3492,13 @@ def collect_cluster(cluster: dict, *, run: RunFn) -> dict:
     if unread_shapes:
         limitations.append(
             f"spot-scarcity-risk read {SPOT_MAX_SHAPES} of this cluster's "
-            f"{len(shapes)} distinct Spot machine shapes; the rest were not "
+            f"{len(valid_shapes)} distinct Spot machine shapes; the rest were not "
             f"measured: {', '.join(unread_shapes)}"
+        )
+    if invalid_shape_owners:
+        limitations.append(
+            f"spot-scarcity-risk was not measured for Spot requests whose "
+            f"machine type is not a valid machine type name: {', '.join(invalid_shape_owners)}"
         )
     if unqueryable:
         limitations.append(

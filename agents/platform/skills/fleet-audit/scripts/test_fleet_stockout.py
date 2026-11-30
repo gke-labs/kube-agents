@@ -2732,6 +2732,17 @@ class CollectClusterTest(unittest.TestCase):
         self.assertIn("not a valid machine type name, not asked about: ComputeClass/odd", unevaluated["spot-scarcity-risk"])
         self.assertNotIn("--project=other", unevaluated["spot-scarcity-risk"])
         self.assertIn("answered: n2-standard-8", unevaluated["spot-scarcity-risk"])
+        self.assertIn("not a valid machine type name: ComputeClass/odd", entry["limitations"])
+
+    def test_an_invalid_machine_type_takes_no_slot_and_is_never_printed(self):
+        many = [{"machineType": f"n2-standard-{n}", "spot": True} for n in (2, 4, 8, 16, 32, 48, 64, 80)]
+        classes = [compute_class("cc1", many), compute_class("odd", [{"machineType": "n2-standard-8 --project=x", "spot": True}])]
+        entry = self.run_with(dump_items=classes, advice=lambda mt: capacity_history([0.05] * 10, mt))
+        self.assertEqual(len(self.issued_advice_reads()), fs.SPOT_MAX_SHAPES)
+        unevaluated = {e["check"]: e["reason"] for e in entry["checks_unevaluated"]}
+        self.assertNotIn("not read past", unevaluated["spot-scarcity-risk"])
+        self.assertNotIn("--project=x", unevaluated["spot-scarcity-risk"])
+        self.assertNotIn("--project=x", entry["limitations"])
 
     def test_machine_type_names(self):
         for value in ("e2-standard-4", "n2-custom-4-8192", "a3-highgpu-8g", "c4a-highmem-72-lssd"):
