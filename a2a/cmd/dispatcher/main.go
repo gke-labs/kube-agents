@@ -80,7 +80,7 @@ const (
 )
 
 // busVerifier is the dispatcher's verifier: capability.Client's
-// CheckProfileRun (profile.run, #3734), asked as natsUser on the bus
+// CheckProfileRunClaims (profile.run, #3734), asked as natsUser on the bus
 // client's current connection. A capability.Client is bound to one
 // connection, and the dispatcher replaces its connection when its grants
 // change (lib.Client.Reconnect), so one is built per check: it is only the
@@ -93,21 +93,21 @@ type busVerifier struct {
 	log  *slog.Logger
 }
 
-func (v busVerifier) CheckProfileRun(ctx context.Context, ref capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger) error {
+func (v busVerifier) CheckProfileRun(ctx context.Context, ref capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger, claims capability.RunClaims) (bool, error) {
 	nc := v.conn()
 	if nc == nil {
-		return fmt.Errorf("%w: the dispatcher is not connected to the bus", dispatch.ErrVerifierUnreachable)
+		return false, fmt.Errorf("%w: the dispatcher is not connected to the bus", dispatch.ErrVerifierUnreachable)
 	}
 	c, err := capability.NewClient(nc, natsUser)
 	if err != nil {
-		return err
+		return false, err
 	}
 	c.Log = v.log
-	err = c.CheckProfileRun(ctx, ref, profile, tier, target, trigger)
+	checked, err := c.CheckProfileRunClaims(ctx, ref, profile, tier, target, trigger, claims)
 	if capability.IsUnreachable(err) {
-		return fmt.Errorf("%w: %w", dispatch.ErrVerifierUnreachable, err)
+		return false, fmt.Errorf("%w: %w", dispatch.ErrVerifierUnreachable, err)
 	}
-	return err
+	return checked, err
 }
 
 // errProfileNamespaceMoved ends the process when the config's profile

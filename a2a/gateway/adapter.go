@@ -318,8 +318,8 @@ type LineAnswerer interface {
 // WholeLineAnswerer is a LineAnswerer that takes a completed task's whole
 // answer on the task's live message when it fits one piece (PieceSizer):
 // the line becomes the answer, in place of a post under a bare mark. Teams
-// implements it: it draws no reaction, so without it every direct answer
-// sits under a card holding ✅ alone. An answer past the piece size posts
+// implements it: without it every direct answer sits under a card holding
+// ✅ alone. An answer past the piece size posts
 // as on any backend, and the line ends as lineDoneMark. An edit raises no
 // notification where a post does; a backend takes that trade knowingly.
 type WholeLineAnswerer interface {
@@ -614,6 +614,19 @@ type ProbeSink interface {
 	SetProbe(ConversationProbe)
 }
 
+// TaskLocator answers which door conversation's record lists a task, or ""
+// when none does (Registry.LocateDoorTask). It says where a task is, not
+// whose: the door checks the conversation is its caller's before it reads
+// the task. It may delete an index entry it finds leading nowhere, so only
+// the active gateway hands it out.
+type TaskLocator func(ctx context.Context, taskID string) (string, error)
+
+// TaskLocatorSink is the optional extension a door implements to find a
+// task it didn't see start, as after a gateway handover (#7454).
+type TaskLocatorSink interface {
+	SetTaskLocator(TaskLocator)
+}
+
 // SessionLookup answers whether the gateway has started a task in a
 // conversation and the session is not idle past the idle TTL, and, with a
 // true, the moment that answer stops being trustworthy. A running task
@@ -716,6 +729,13 @@ type ConversationState struct {
 	SubmittedAt time.Time
 	Age         time.Duration
 	Detached    bool
+	// Canceled is the record's word that the gateway canceled TaskID
+	// (TaskRef.Canceled), active or not: the relay mutes such a task's end
+	// and reports it canceled, whatever its stream says. StatusMsgID is the
+	// active task's rolling line, the message id the relay edits; "" when
+	// TaskID isn't the active task.
+	Canceled    bool
+	StatusMsgID string
 	// ExecutorState is the state the task's stream shows -- "" when the
 	// stream has no events for it at all (no executor has touched it),
 	// otherwise the latest status event's state, which for a stream that
@@ -740,6 +760,12 @@ type ConversationState struct {
 	TerminalSource TerminalSource
 	Result         string
 	Reason         string
+	// CardStopText and CardStop are a final task's card-stop result, read
+	// off its result artifact as the relay's observeCardStop reads it: the
+	// gateway's text for it and the cardStop part. A door shows them as a
+	// canceled task's one artifact. Empty when the result carries none.
+	CardStopText string
+	CardStop     *lib.Part
 	// Activity is the task's tool-call trace as the stream holds it: the
 	// data part of every part of the activity artifact, in arrival order
 	// (stream order for an executor that appends to one artifact id),
@@ -782,6 +808,16 @@ type ConversationState struct {
 	// nil when the task is unknown. Read from the record, and carried only
 	// by the inject door's read route, like ChildAddressees.
 	ChildCount *int
+	// Route is the install's front door, RouteSession or "platform"
+	// (Config.DefaultAddressee), and SessionPod the session pod that ran
+	// TaskID: the record's pod when TaskID was published to it, "" when it
+	// ran on none (the platform, or an earlier pod), nil when the task is
+	// unknown (turnSessionPod). A warm-pool pod carries no session-key
+	// annotation, so this is how a caller names the pod that ran a turn
+	// (#7653). Carried only by the inject door's read route, like
+	// ChildAddressees: no other door or route reports a pod name.
+	Route      string
+	SessionPod *string
 }
 
 // chainUsageKey marks a probe's context as asking for

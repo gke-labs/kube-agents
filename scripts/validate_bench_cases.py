@@ -432,6 +432,23 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
+    # Needs a Standard Linux node pool created with kubeletConfig.cpuCfsQuota=false
+    # hosting pods with resources.limits.cpu (#2799); drift-pool-outlier in
+    # bench/tf/fleet/fixtures.json had to switch from cpuCfsQuota=false to
+    # podPidsLimit=4096 because the pinned Terraform provider omits
+    # cpuCfsQuota=false on in-place pool updates.
+    "consistency-kubelet-cfs-quota-pool-audit": (
+        "#2799: needs cfs-quota-disabled-pool (Standard Linux node pool with "
+        "kubeletConfig.cpuCfsQuota=false hosting pods with resources.limits.cpu) "
+        "planted on the seeded fleet"
+    ),
+    # Needs a Config Connector ContainerNodePool whose spec omits cpuCfsQuota
+    # paired with a live GKE pool running with effective cpuCfsQuota=false (#2799).
+    "compliance-kcc-kubelet-cfs-quota-drift-audit": (
+        "#2799: needs kcc-cfs-quota-drift-pool (Config Connector ContainerNodePool "
+        "omitting cpuCfsQuota against a live cpuCfsQuota=false GKE pool) planted "
+        "on the seeded fleet"
+    ),
     # Fixture planted in bench/tf/fleet/defects-a.tf (#7097, #1982); parked
     # until the postsubmit fleet reconcile applies unaccepted-gateway-class
     # across the pool projects, after which a follow-up moves it to nightly-cases.txt.
@@ -603,6 +620,14 @@ FIXTURE_NOT_READY = {
         "whose spec.integration.repositories is empty); every CI eval install "
         "registers one, so no CI tier can run it; run it by hand against such an "
         "install"
+    ),
+    # Also blocked on an eval install with no usable GitOps repository (#3313)
+    # and with enable_stockout_investigator = true; hack/ci-deploy.sh requires
+    # a registered GitOps repository.
+    "stockout-investigator-chat-only-no-gitops": (
+        "#3313: needs an install with enable_stockout_investigator = true and "
+        "empty spec.integration.repositories; hack/ci-deploy.sh requires a "
+        "registered GitOps repository, so no CI tier can run it yet"
     ),
     "fleet-cost-without-forge-keeps-the-report": (
         "#2419: needs an install with no forge (a PlatformAgent with no "
@@ -860,6 +885,10 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # This repository, agent-pod- and cluster-reading: the namespace names the
     # burst whose admitted alerts must each have started a triage turn.
     "triage_starts": ("namespace",),
+    # This repository, reading kube-proxy's audit records on the agent's own
+    # install: `expect` says whether a matching record must be there or must
+    # not. The verifier's model requires it, and a field of the record beside it.
+    "kube_proxy_audit": ("expect",),
 }
 
 # Check types that read live cluster state. A case using one is asserting on

@@ -47,8 +47,9 @@ root as its ``replyTo`` carries it as a ``pushedReport`` part. On a lane no
 transport serves the harness reports the case as infrastructure
 (``harness._relay_transport``).
 
-The run writes two trajectory entries (``cases.HARNESS_WRITTEN_ENTRIES``
-names both):
+The run writes two trajectory entries, or, on an install whose front door is
+the platform, a third in their place (``cases.HARNESS_WRITTEN_ENTRIES`` names
+all three):
 
 - :data:`POSTED_ENTRY`, ``completed``, once the report post landed in the
   conversation. A run where it never lands within
@@ -61,6 +62,10 @@ names both):
   that lacks its fact is graded: the report path ran and the answer did not
   use it. A case's ``report_contains`` checks the facts over the merged
   answer too.
+- :data:`NO_SESSION_DOOR_ENTRY`, ``completed``, in place of both when the
+  door's read reports the platform as the front door (:class:`RelayNotServed`):
+  no session pod runs the turns, so the case cannot run there, and the scorer
+  sets its objectives aside rather than recording infrastructure (#7653).
 
 An opening the transport marks ended (:attr:`RelayTurn.ended`: a terminal
 other than ``completed``, or no card filed) is graded as the opening, with
@@ -87,12 +92,14 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DIRECTIVE",
+    "NO_SESSION_DOOR_ENTRY",
     "POSTED_ENTRY",
     "REPLIES_ENTRY",
     "REPLY_SETTLE_SECONDS",
     "REPLY_SUFFIX",
     "REPORT_POST_WAIT_SECONDS",
     "RelayInfrastructure",
+    "RelayNotServed",
     "RelayTransport",
     "RelayTurn",
     "RelayUnavailable",
@@ -101,6 +108,7 @@ __all__ = [
     "carries",
     "is_reply_under_relayed_report",
     "merge",
+    "not_served",
     "parse",
     "run",
 ]
@@ -113,6 +121,11 @@ _FIELDS = ("opening", "reply1", "fact1", "reply2", "fact2")
 #: The trajectory entries the run writes.
 POSTED_ENTRY = "harness_relay_report_posted"
 REPLIES_ENTRY = "harness_relay_replies"
+#: The entry the run writes instead of the two above when the transport's
+#: door runs no session pod at all (:class:`RelayNotServed`): the case
+#: cannot run on that front door, and the scorer sets its objectives aside
+#: (``scoring._inject_lane_view``), never infrastructure and never a pass.
+NO_SESSION_DOOR_ENTRY = "harness_relay_no_session_pod"
 #: The suffix a reply's message id takes after the opening's, numbered per
 #: reply (``/relay-reply1``, ``/relay-reply2``), on a transport whose door
 #: dedupes on the message id.
@@ -140,6 +153,25 @@ class RelayUnavailable(RuntimeError):
 
 class RelayInfrastructure(RuntimeError):
     """The run cannot be graded: the harness records it as infrastructure."""
+
+
+class RelayNotServed(RuntimeError):
+    """The transport's door runs no session pod, so the case cannot run on it:
+    the replies have no session pod to land on, and nothing can show the
+    second answered from the first's history.
+
+    Raised by an implementation only on a reported fact, never an inference:
+    the inject door's read says the install's front door is the platform
+    (``route``). A session-route turn that ran on no pod, a door that doesn't
+    report its route, or a pod lost after a reply are :class:`RelayUnavailable`,
+    which stays infrastructure. Not a subclass of it, so :func:`run` never
+    records this as infrastructure. ``result`` is the opening turn's, so its
+    trajectory still shows the turn ran.
+    """
+
+    def __init__(self, reason: str, result: Any) -> None:
+        super().__init__(reason)
+        self.result = result
 
 
 @dataclass(frozen=True)
@@ -318,7 +350,10 @@ def run(transport: RelayTransport, relayed: Relayed, conversation: str) -> Agent
     different sessions (``reply2`` then shows nothing about the session's
     history).
     """
-    opening = _turn(transport, "opening turn", transport.open_turn, conversation, relayed.opening)
+    try:
+        opening = _turn(transport, "opening turn", transport.open_turn, conversation, relayed.opening)
+    except RelayNotServed as exc:
+        return not_served(transport.name, exc)
     if opening.ended:
         opening.result.errors.append(f"{DIRECTIVE}: {opening.ended}, so no reply was sent")
         return opening.result
@@ -357,6 +392,29 @@ def run(transport: RelayTransport, relayed: Relayed, conversation: str) -> Agent
             f"{first.session}; the case needs both on one reused session to show the report survived in its history"
         )
     return merge(opening, first, second, posted, replies_entry(relayed, first, second))
+
+
+def not_served(transport: str, exc: RelayNotServed) -> AgentResult:
+    """The run on a door with no session pod (:class:`RelayNotServed`): the
+    opening turn's trajectory and :data:`NO_SESSION_DOOR_ENTRY`, with no
+    answer and no error, so nothing is graded as an answer and the run is not
+    infrastructure. The opening's answer is kept in metadata."""
+    opening = exc.result
+    metadata = dict(opening.metadata)
+    metadata["final_message"] = ""
+    metadata["relayed_report"] = {"opening_final_message": opening.metadata.get("final_message") or opening.output}
+    entry = {
+        "name": NO_SESSION_DOOR_ENTRY,
+        "args": {"transport": transport, "reason": str(exc)},
+        "status": "completed",
+    }
+    return type(opening)(
+        output="",
+        trajectory=[*opening.trajectory, entry],
+        tokens=dict(opening.tokens),
+        errors=[],
+        metadata=metadata,
+    )
 
 
 def posted_entry(transport: str, post: ReportPost, relayed: Relayed) -> dict[str, Any]:

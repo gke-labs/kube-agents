@@ -79,7 +79,8 @@ func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule { return n
 // The BuiltinSchedules condition's reasons.
 const (
 	builtinSchedulesConditionType = "BuiltinSchedules"
-	// builtinSchedulesReasonOverrideUnknown: an override names no built-in schedule.
+	// builtinSchedulesReasonOverrideUnknown: an override names no built-in schedule and no job in
+	// the image's cron roster.
 	builtinSchedulesReasonOverrideUnknown = "OverrideUnknown"
 	// builtinSchedulesReasonOverrideRefused: an override would unsuspend a run-now-only schedule.
 	builtinSchedulesReasonOverrideRefused = "OverrideRefused"
@@ -111,6 +112,16 @@ func (r *PlatformAgentReconciler) builtinScheduleRows(agent *agentv1alpha1.Platf
 		return nil
 	}
 	return builtinSchedules(agent)
+}
+
+// shippedBuiltinNames is every name the table holds, whether or not the schedule reconciler is
+// on: BuiltinSchedules' when a test sets it, the shipped table's otherwise. An override naming
+// one names something, even while nothing renders it.
+func (r *PlatformAgentReconciler) shippedBuiltinNames(agent *agentv1alpha1.PlatformAgent) []string {
+	if r.BuiltinSchedules != nil {
+		return builtinScheduleNames(r.BuiltinSchedules(agent))
+	}
+	return builtinScheduleNames(builtinSchedules(agent))
 }
 
 // builtinScheduleNames is the table's names.
@@ -220,11 +231,13 @@ func directlySetSuspend(s *agentv1alpha1.AgentSchedule) bool {
 	return ok && applied != strconv.FormatBool(s.Spec.Suspend)
 }
 
-// builtinOverrideProblems is what the condition reports about the overrides: entries naming no
-// built-in, and entries that would unsuspend a run-now-only one. With schedules off nothing
-// renders, so no entry is reported as naming nothing. An entry naming a job in the image's cron
-// roster (imageCronJobIDs) names something: the agent pod applies it.
-func builtinOverrideProblems(agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule, schedulesOn bool) (unknown, refused []string) {
+// builtinOverrideProblems is what the condition reports about the overrides: entries naming
+// nothing, and entries that would unsuspend a run-now-only one. An entry names something when it
+// names a rendered row, a job in the image's cron roster (imageCronJobIDs: the agent pod applies
+// it, whether or not schedules are on), or a name in shipped, the built-in table as it renders
+// with schedules on: with schedules off or unreadable that entry applies once they are on, so
+// it isn't a mistyped name. Any other entry can never apply, and is reported in every state.
+func builtinOverrideProblems(agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule, shipped []string) (unknown, refused []string) {
 	if agent.Spec.Schedules == nil {
 		return nil, nil
 	}
@@ -235,8 +248,8 @@ func builtinOverrideProblems(agent *agentv1alpha1.PlatformAgent, rows []builtinS
 	for _, o := range agent.Spec.Schedules.Overrides {
 		row, ok := byName[o.Name]
 		switch {
-		case !ok && imageCronJob(o.Name):
-		case !ok && schedulesOn:
+		case !ok && (imageCronJob(o.Name) || slices.Contains(shipped, o.Name)):
+		case !ok:
 			unknown = append(unknown, o.Name)
 		case ok && row.RunNowOnly && !o.Suspend:
 			refused = append(refused, o.Name)
@@ -255,12 +268,14 @@ const builtinSchedulesTerminatingRequeue = time.Minute
 // and spec) when it drifted. A schedule on a row's name that the operator didn't render is
 // deleted, with an Event, and created again on a later pass once it is gone. A schedule the
 // operator rendered whose row is gone (or every row, with schedules off) is deleted. Nothing
-// else is touched. It does nothing when the CRD is missing or the role can't read schedules
-// (schedulesUnreadable). It returns the BuiltinSchedules condition to write (nil: none), and how
+// else is touched. It reads and writes no schedule when the CRD is missing or the role can't read
+// schedules (schedulesUnreadable): the condition then carries only what the PlatformAgent's own
+// spec shows, an override naming nothing. It returns the BuiltinSchedules condition to write (nil: none), and how
 // soon to look again (zero: no need).
 func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (condition *metav1.Condition, requeue time.Duration, err error) {
+	shipped := r.shippedBuiltinNames(agent)
 	if r.schedulesUnreadable {
-		return nil, 0, nil
+		return builtinSchedulesCondition(agent, nil, nil, nil, shipped), 0, nil
 	}
 	log := logf.FromContext(ctx)
 	rows := r.builtinScheduleRows(agent)
@@ -353,7 +368,7 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 			}
 		}
 	}
-	return builtinSchedulesCondition(agent, rows, replaced, forbidden, len(rows) > 0 || AgentSchedulesEnabled()), requeue, nil
+	return builtinSchedulesCondition(agent, rows, replaced, forbidden, shipped), requeue, nil
 }
 
 func (r *PlatformAgentReconciler) createBuiltinSchedule(ctx context.Context, agent *agentv1alpha1.PlatformAgent, row builtinSchedule) error {
@@ -400,8 +415,9 @@ func (r *PlatformAgentReconciler) updateBuiltinSchedule(ctx context.Context, age
 // builtinSchedulesCondition is the BuiltinSchedules condition while something needs saying, and
 // nil otherwise. The reason is the most serious that holds: a refused write, a squatter
 // replaced, an override refused, an override naming nothing. The message lists all of them.
-func builtinSchedulesCondition(agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule, replaced, forbidden []string, schedulesOn bool) *metav1.Condition {
-	unknown, refused := builtinOverrideProblems(agent, rows, schedulesOn)
+// shipped is builtinOverrideProblems's.
+func builtinSchedulesCondition(agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule, replaced, forbidden, shipped []string) *metav1.Condition {
+	unknown, refused := builtinOverrideProblems(agent, rows, shipped)
 	var reason string
 	var parts []string
 	note := func(r, part string) {
@@ -420,7 +436,7 @@ func builtinSchedulesCondition(agent *agentv1alpha1.PlatformAgent, rows []builti
 		note(builtinSchedulesReasonOverrideRefused, "refused suspend: false for run-now-only schedule(s) "+strings.Join(refused, ", ")+", which would put them on their nominal cron")
 	}
 	if len(unknown) > 0 {
-		note(builtinSchedulesReasonOverrideUnknown, "override(s) naming no built-in schedule: "+strings.Join(unknown, ", "))
+		note(builtinSchedulesReasonOverrideUnknown, "override(s) naming no built-in schedule and no job in the Platform Agent's cron roster: "+strings.Join(unknown, ", "))
 	}
 	if reason == "" {
 		return nil

@@ -390,7 +390,8 @@ class ForgeHealth:
     repositories: tuple[tuple[str, int], ...]
     # When a repository of the provider was last attempted. A repository
     # whose credential cannot name itself is not attempted again, so a
-    # provider that holds only such repositories keeps the time they were found.
+    # provider that holds only such repositories keeps the time they were
+    # found. The report is stale by when the sweep made it, not by this time.
     checked_at: float
 
     @property

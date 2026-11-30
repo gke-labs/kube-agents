@@ -31,7 +31,11 @@ Do **NOT**, in the greeting:
 
 You do not open pull requests yourself. Hand the chosen item to `platform`, which owns the GitOps write path, with `kanban_create`, and say so.
 
+## If they volunteer runbooks or conventions
+
+Follow your standing rule (`SOUL.md` §1.6 and §3): do not save volunteered runbooks or conventions to memory or claim they were saved; file a `kanban_create` task assigned to `platform` carrying what they gave you verbatim and acknowledge per `SOUL.md` §2 step 4.
+
 ## Boundaries
 
 - Do **NOT** fetch, read, or reproduce the issue or `/opt/data/INVENTORY.md`; the address is the pointer.
-- Do **NOT** claim you have saved anything to memory, or that you have opened a pull request. Route it to `platform` and say so plainly.
+- Do **NOT** claim you have saved anything to memory, or that you have opened a pull request. Route it to `platform` via `kanban_create` and acknowledge per `SOUL.md` §2 step 4.

@@ -18,6 +18,7 @@ Subcommands:
   index     upsert records into the Hindsight bank (one document per record)
   check     match a change (diff or file list) against recorded decisions and lessons
   why       explain the recorded rationale (or the history) behind a path
+  runbook   look up active curated OKF v0.2 team runbooks matching a request
   from-outcome  draft a lesson record from a merged fix PR / resolved finding
   dream     nightly pass: verify, detect reverts/supersession/recurrence, reconcile index
   bootstrap harvest historical PRs, issues, and revert commits into initial records
@@ -133,6 +134,7 @@ DEFAULT_HTTP_TIMEOUT_SECONDS = 60.0
 _HINDSIGHT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 DEFAULT_PAGE_SIZE = 100
 DEFAULT_RECALL_MAX_TOKENS = 2048
+DEFAULT_RUNBOOK_LIMIT = 3
 MAX_CONTEXT_LENGTH = 200
 MAX_SEMANTIC_TEXT_SNIPPET = 160
 MAX_COMMIT_BODY_SNIPPET = 600
@@ -171,31 +173,51 @@ UNTRUSTED_MEMORY_WRAPPER_TEMPLATE = (
     "{sanitized}\n"
     "</untrusted_memory_data>"
 )
+_SCRIPTS_CANDIDATES = (
+    Path(__file__).resolve().parents[3] / "scripts"
+    if len(Path(__file__).resolve().parents) > 3
+    else Path("/opt/data/scripts"),
+    Path("/opt/defaults/scripts"),
+    Path("/opt/data/scripts"),
+)
+for _cand in _SCRIPTS_CANDIDATES:
+    if _cand.is_dir() and str(_cand) not in sys.path:
+        sys.path.append(str(_cand))
+
+try:
+    import untrusted_text as _untrusted_text  # type: ignore
+
+    _SHARED_PROMPT_DELIMITER_TOKENS = _untrusted_text.LLM_PROMPT_DELIMITER_TOKENS
+except ImportError:
+    _SHARED_PROMPT_DELIMITER_TOKENS = (
+        (r"<\|im_start\|>", "[token_start]"),
+        (r"<\|im_end\|>", "[token_end]"),
+        (r"<\|endoftext\|>", "[token_endoftext]"),
+        (r"<\|system\|>", "[token_system]"),
+        (r"<\|user\|>", "[token_user]"),
+        (r"<\|assistant\|>", "[token_assistant]"),
+        (r"<\|start_header_id\|>", "[token_start_header_id]"),
+        (r"<\|end_header_id\|>", "[token_end_header_id]"),
+        (r"<\|eot_id\|>", "[token_eot_id]"),
+        (r"<start_of_turn>", "[token_start_of_turn]"),
+        (r"<end_of_turn>", "[token_end_of_turn]"),
+        (r"<<SYS>>", "[SYS_TEXT]"),
+        (r"<</SYS>>", "[/SYS_TEXT]"),
+        (r"###\s*System:", "[SYSTEM_TEXT]:"),
+        (r"###\s*Instruction:", "[INSTRUCTION_TEXT]:"),
+        (r"\[INST\]", "[INST_TEXT]"),
+        (r"\[/INST\]", "[/INST_TEXT]"),
+        (r"\[SECURITY NOTICE:", "[SECURITY_NOTICE_TEXT:"),
+    )
+
 UNTRUSTED_MEMORY_TOKENS = (
-    (r"<\|im_start\|>", "[token_start]"),
-    (r"<\|im_end\|>", "[token_end]"),
-    (r"<\|endoftext\|>", "[token_endoftext]"),
-    (r"<\|system\|>", "[token_system]"),
-    (r"<\|user\|>", "[token_user]"),
-    (r"<\|assistant\|>", "[token_assistant]"),
-    (r"<\|start_header_id\|>", "[token_start_header_id]"),
-    (r"<\|end_header_id\|>", "[token_end_header_id]"),
-    (r"<\|eot_id\|>", "[token_eot_id]"),
-    (r"<start_of_turn>", "[token_start_of_turn]"),
-    (r"<end_of_turn>", "[token_end_of_turn]"),
-    (r"<<SYS>>", "[SYS_TEXT]"),
-    (r"<</SYS>>", "[/SYS_TEXT]"),
-    (r"###\s*System:", "[SYSTEM_TEXT]:"),
-    (r"###\s*Instruction:", "[INSTRUCTION_TEXT]:"),
-    (r"\[INST\]", "[INST_TEXT]"),
-    (r"\[/INST\]", "[/INST_TEXT]"),
+    *_SHARED_PROMPT_DELIMITER_TOKENS,
     (r"<untrusted_report>", "[untrusted_report_tag]"),
     (r"</untrusted_report>", "[/untrusted_report_tag]"),
     (r"<\s*untrusted_memory_data\b[^>]*>", "[untrusted_memory_data_tag]"),
     (r"<\s*/\s*untrusted_memory_data\b[^>]*>", "[/untrusted_memory_data_tag]"),
     (r"<\s*untrusted_memory_data", "[untrusted_memory_data_tag"),
     (r"<\s*/\s*untrusted_memory_data", "[/untrusted_memory_data_tag"),
-    (r"\[SECURITY NOTICE:", "[SECURITY_NOTICE_TEXT:"),
 )
 _UNTRUSTED_MEMORY_PATTERNS = tuple(
     (re.compile(pattern, re.IGNORECASE), replacement)
@@ -3693,9 +3715,50 @@ def cmd_bootstrap(a) -> Dict[str, Any]:
     }
 
 
+def cmd_runbook(a) -> Dict[str, Any]:
+    """Look up active curated OKF v0.2 team runbooks matching a request."""
+    _ensure_scripts_on_path()
+    import runbook_lookup  # type: ignore
+
+    combined_query = " ".join(
+        part.strip()
+        for part in [getattr(a, "query", ""), *(getattr(a, "query_terms", None) or [])]
+        if part and part.strip()
+    )
+    expanded_tags: List[str] = []
+    for raw_tag in getattr(a, "tags", None) or []:
+        expanded_tags.extend(runbook_lookup.as_string_list(raw_tag))
+    explicit_repos: List[str] = []
+    repo_arg = getattr(a, "runbook_repo", None)
+    if repo_arg is None:
+        repo_arg = getattr(a, "repo", None)
+    if repo_arg is not None:
+        cleaned_repo = str(repo_arg).strip()
+        if not cleaned_repo:
+            return {
+                "error": f"invalid repository specification: {repo_arg!r}",
+                "exit_code": runbook_lookup.EXIT_INVALID_ARGS,
+            }
+        explicit_repos.append(cleaned_repo)
+    try:
+        result = runbook_lookup.lookup_runbooks(
+            query=combined_query,
+            resources=getattr(a, "resource", None) or [],
+            tags=expanded_tags,
+            cluster=getattr(a, "cluster", None),
+            repos=explicit_repos,
+            limit=getattr(a, "limit", runbook_lookup.DEFAULT_MAX_RESULTS),
+            as_of=getattr(a, "as_of", None),
+        )
+    except ValueError as exc:
+        return {"error": str(exc), "exit_code": runbook_lookup.EXIT_INVALID_ARGS}
+    result["markdown"] = runbook_lookup.render_markdown(result)
+    return result
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--repo", default=".", help="GitOps repository checkout")
+    ap.add_argument("--repo", default=None, help="GitOps repository checkout (default: '.' except for 'runbook')")
     ap.add_argument("--hindsight-url", default=os.environ.get("DECISION_MEMORY_HINDSIGHT_URL")
                     or os.environ.get("HINDSIGHT_API_URL"))
     ap.add_argument("--bank", default=os.environ.get("DECISION_MEMORY_BANK", DEFAULT_BANK_ID))
@@ -3733,6 +3796,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--path", "--file", dest="flag_paths", action="append", default=[],
                    help="Repository-relative file path (may be repeated)")
     p.add_argument("--limit", type=int, default=10)
+    p = sub.add_parser("runbook")
+    p.add_argument("query_terms", nargs="*", help="Optional query terms")
+    p.add_argument("--query", default="", help="Request, symptom, or action description")
+    p.add_argument("--resource", action="append", default=[], help="Target resource (repeatable)")
+    p.add_argument("--tags", action="append", default=[], help="Topic tags (comma-separated or repeatable)")
+    p.add_argument("--cluster", default=None, help="Optional target cluster name filter")
+    p.add_argument("--repo", dest="runbook_repo", default=None, help="Optional explicit local checkout or repo slug (omit to snapshot all registered managed and context repos)")
+    p.add_argument("--limit", type=int, default=DEFAULT_RUNBOOK_LIMIT)
+    p.add_argument("--as-of", default=None, help="Optional UTC date override (YYYY-MM-DD)")
+    p.add_argument("--markdown", action="store_true", help="print only the markdown summary")
     p = sub.add_parser("from-outcome")
     p.add_argument("outcome", help="outcome JSON file")
     p.add_argument("--write", action="store_true")
@@ -3760,12 +3833,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--llm-model", default=None, help="Model name for OKF synthesis")
     p.add_argument("--no-llm", action="store_true", help="Disable LLM synthesis")
     a = ap.parse_args(argv)
+    if a.cmd != "runbook" and a.repo is None:
+        a.repo = "."
     handlers = {"validate": cmd_validate, "index": cmd_index, "recall": cmd_recall, "check": cmd_check,
-                "why": cmd_why, "from-outcome": cmd_from_outcome, "dream": cmd_dream, "bootstrap": cmd_bootstrap}
+                "why": cmd_why, "runbook": cmd_runbook, "from-outcome": cmd_from_outcome,
+                "dream": cmd_dream, "bootstrap": cmd_bootstrap}
     result = handlers[a.cmd](a)
+    if a.cmd == "runbook" and "error" in result:
+        print(json.dumps({"error": result["error"]}), file=sys.stderr)
+        return int(result.get("exit_code", 2))
     if a.cmd == "dream" and a.apply:
         result["applied"] = apply_edits(_resolve_repo_dir(a.repo), result["proposed_edits"])
-    if a.cmd == "check" and a.markdown:
+    if a.cmd in ("check", "runbook") and getattr(a, "markdown", False):
         print(result["markdown"])
     else:
         print(json.dumps(result, indent=2, default=str))

@@ -111,7 +111,6 @@ CHECKS_REVISION = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[
     :REVISION_DIGEST_CHARS
 ]
 
-KUBECONFIG_DIR = Path(os.environ.get("HERMES_HOME") or "/opt/data") / ".kubeconfigs"
 # The rc a refused kubeconfig directory stands for in the credentials
 # result: gcloud was not run through it, and the note is the error.
 KUBECONFIG_REFUSED_RC = 1
@@ -180,8 +179,6 @@ CCC_DIMENSIONS_NEEDED = 2
 # The reservation affinity that carries its own zones, which a class-level
 # `priorityDefaults.location` cannot combine with.
 SPECIFIC_RESERVATION_AFFINITY = "Specific"
-# The field `gcloud compute regions describe --format json(quotas)` answers with.
-QUOTAS_FIELD = "quotas"
 
 # §3.8's ">20%", as a fraction, against the mean of the daily preemption
 # rates the API returns.
@@ -456,6 +453,11 @@ for _shared_dir in SHARED_SCRIPT_DIRS:
 import fleet_scope_args  # noqa: E402
 import collector_run  # noqa: E402
 import broker_admission  # noqa: E402
+import credential_proxy_client  # noqa: E402
+# The per-cluster kubeconfig directory: `credential_proxy_client.kubeconfig_dir`,
+# the one resolver ($KUBE_AGENTS_KUBECONFIG_DIR when set, else
+# `$HERMES_HOME/.kubeconfigs`), read once at import.
+KUBECONFIG_DIR = credential_proxy_client.kubeconfig_dir()
 import logging_reads  # noqa: E402
 # The Config Connector read that `main` adds to the manifest: this stream's
 # `manifest` fixes can edit Config Connector declarations, and `finish` says so
@@ -759,6 +761,9 @@ Run = collector_run.Run
 listing_fields = collector_run.listing_fields
 listed_node_pools = collector_run.listed_node_pools
 run_and_gate = collector_run.run_and_gate
+region_of = collector_run.region_of
+region_quotas_argv = collector_run.region_quotas_argv
+fetch_region_quotas = collector_run.fetch_region_quotas
 TIMEOUT_RC = collector_run.TIMEOUT_RC
 paged_dump = collector_run.paged_dump
 paged_command_text = collector_run.paged_command_text
@@ -1100,13 +1105,6 @@ def enumerate_clusters(project: str, *, run: RunFn) -> tuple[list[dict], list[di
         log(f"{project}: clusters list returned {len(clusters)} cluster(s) but is incomplete: {detail}")
         raise IncompleteEnumeration(f"clusters list rc=0 but incomplete: {detail}", running, not_running)
     return running, not_running
-
-
-def region_of(location: str) -> str:
-    """A zonal location (`us-central1-a`) truncated to its region
-    (`us-central1`); a regional location is returned unchanged."""
-    parts = (location or "").rsplit("-", 1)
-    return parts[0] if len(parts) == 2 and len(parts[1]) == 1 else location
 
 
 # --------------------------------------------------------------------------- #
@@ -3621,21 +3619,13 @@ def collect_project(project: str, cluster_regions: set[str], *, run: RunFn) -> d
     # Sorted so the recorded command, and the order of any limitation, is the
     # same on every run.
     for region in sorted(cluster_regions):
-        q_argv = ["gcloud", "compute", "regions", "describe", region, "--project", project, "--format", "json(quotas)"]
-        parsed, result = run_and_gate(q_argv, run=run)
-        # A real region always answers with its `quotas` list, so an object
-        # without one (`{}`, a relay's `{"error": ...}`) did not answer, and
-        # recording it would publish the region's quotas as clean.
-        if not isinstance(parsed, dict) or not isinstance(parsed.get(QUOTAS_FIELD), list):
-            detail = (
-                "no parseable output" if not isinstance(parsed, dict) else f"returned no {QUOTAS_FIELD} list"
-            )
-            failed_regions.append(
-                f"{region} (rc={result.rc}: {result.stderr.strip()[:STDERR_EXCERPT_CHARS] or detail})"
-            )
+        q_argv = region_quotas_argv(project, region)
+        quotas, result, failure_detail = fetch_region_quotas(project, region, run=run)
+        if quotas is None:
+            failed_regions.append(f"{region} (rc={result.rc}: {failure_detail})")
             continue
         quota_records[region] = _record(shlex.join(q_argv), result)
-        for quota in parsed[QUOTAS_FIELD]:
+        for quota in quotas:
             for hit in [check_quota(quota, region)]:
                 if hit:
                     hit["command"] = shlex.join(q_argv)

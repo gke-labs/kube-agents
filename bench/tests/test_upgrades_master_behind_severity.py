@@ -125,7 +125,12 @@ def test_the_fixture_leaves_master_behind_the_only_major_on_the_cluster():
     assert re.search(r'scope\s*=\s*"NO_MINOR_UPGRADES"', seeded_b)
     assert "NO_MINOR_UPGRADES" not in patch_readiness.BLOCKING_EXCLUSION_SCOPES
     major = {k for k, v in patch_readiness.SEVERITY.items() if v == patch_readiness.MAJOR}
-    assert major == {"no-channel", "no-autoupgrade", "stale-image-type"}
+    assert major == {
+        "no-channel",
+        "no-autoupgrade",
+        "stale-image-type",
+        "upgrade-surge-quota-insufficient",
+    }
 
 
 PASSING = {

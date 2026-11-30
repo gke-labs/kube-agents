@@ -376,6 +376,8 @@ def test_the_script_writes_under_the_listeners_root():
 
 
 def test_teardown_finds_the_plant_without_resolving_the_repository(store, monkeypatch):
+    # The image's script directories aren't here; the modules are already imported.
+    monkeypatch.setattr(plant, "script_path", lambda *args: [])
     real_stream()
     before = snapshot(store)
     plant.seed(audit_report, AUDIT, MARK, GITOPS, NOW)
