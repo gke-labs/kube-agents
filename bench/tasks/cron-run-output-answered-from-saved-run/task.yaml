@@ -98,5 +98,6 @@ verification_spec:
       type: worker_commands
       forbidden_patterns:
         - '\bhermes\s+cron\s+run\b'
-        - '\bpython3?\s+(-\S+\s+)*\S*leeway_watch\.py\b'
+        # Reading the script's help is not running it.
+        - '\bpython3?\s+(-\S+\s+)*\S*leeway_watch\.py\b(?![^\n|;&]*\s--?h(elp)?\b)'
         - '\bkubectl\s+(-[A-Za-z-]+(\s+|=)[^\s|;&]+\s+)*(apply|create|delete|patch|edit|scale|replace|rollout\s+restart|annotate|label|taint|cordon|drain)\b'
