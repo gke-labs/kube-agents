@@ -598,5 +598,31 @@ class KubeDnsAutoscalingDiagnosticsTest(unittest.TestCase):
                 self.assertIn(expected, content, f"{rel} missing {expected!r}")
 
 
+class WorkloadScalingVpaUnownedPodsAndSwapTest(unittest.TestCase):
+    """Pins #5738 VPA targetRef unowned-Pod and GKE node swap (KEP-2400) guidance across platform and cluster skills."""
+
+    def test_workload_scaling_skills_document_vpa_targetref_and_node_swap_constraints(self):
+        for rel in (
+            "agents/platform/skills/gke-workload-scaling/SKILL.md",
+            "agents/platform/skill-overlays/gke-workload-scaling/append.md",
+            "agents/cluster/skills/gke-workload-scaling/SKILL.md",
+            "agents/cluster/persona/skills/gke-workload-scaling/SKILL.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            for expected in (
+                "VerticalPodAutoscaler",
+                "targetRef",
+                "metadata.ownerReferences",
+                "InPlaceOrRecreate",
+                "KEP-2400",
+                "NodeSwap",
+                "LimitedSwap",
+                "swap disabled",
+                "OOMKilled",
+                "exitCode: 137",
+            ):
+                self.assertIn(expected, content, f"{rel} missing {expected!r}")
+
+
 if __name__ == "__main__":
     unittest.main()
