@@ -108,13 +108,17 @@ class CiDeployOpenAICompatibleTest(unittest.TestCase):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             with tempfile.TemporaryDirectory() as tmp:
+                pf_targets = pathlib.Path(tmp) / "pf_targets.log"
                 fake_kubectl = pathlib.Path(tmp) / "kubectl"
                 fake_kubectl.write_text(
                     "#!/usr/bin/env bash\n"
                     'case "$*" in\n'
                     '  *"get secret"*) printf "dG9r" ;;\n'
-                    '  *"get lease"*|*"get statefulset"*) exit 1 ;;\n'
-                    '  *"port-forward"*) sleep 30 ;;\n'
+                    '  *"get lease"*) printf "rogue-pod" ;;\n'
+                    '  *"get svc"*) printf "app=platform-agent," ;;\n'
+                    '  *"get pods"*) printf "pod/platform-agent-gateway-0\\n" ;;\n'
+                    '  *"get statefulset"*) exit 1 ;;\n'
+                    f'  *"port-forward"*) printf "%s\\n" "$*" >> "{pf_targets}"; sleep 2 ;;\n'
                     '  *"-- date +%s"*) date +%s ;;\n'
                     '  *"kanban.db"*) echo "sqlite3.OperationalError: unable to open database file" >&2; exit 1 ;;\n'
                     '  *) exit 0 ;;\n'
@@ -130,6 +134,9 @@ class CiDeployOpenAICompatibleTest(unittest.TestCase):
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn("Last poll stderr:", res.stderr)
                 self.assertIn("sqlite3.OperationalError: unable to open database file", res.stderr)
+                targets = pf_targets.read_text()
+                self.assertIn("svc/platform-agent-a2a-inject", targets)
+                self.assertNotIn("pod/rogue-pod", targets)
         finally:
             srv.shutdown(); srv.server_close()
 

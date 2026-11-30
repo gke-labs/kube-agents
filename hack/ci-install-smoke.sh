@@ -8,7 +8,7 @@ readonly INJECT_LOCAL_PORT="${SMOKE_INJECT_LOCAL_PORT:-28099}" SMOKE_TIMEOUT_SEC
 readonly MODEL_APP="scripted-model" MODEL_CONFIGMAP="scripted-model-code" MODEL_PORT=8080 MODEL_UID=65534 MODEL_HEALTHZ="/healthz" MODEL_PROBE_PERIOD=3 ROLLOUT_TIMEOUT="180s"
 readonly MODEL_CPU_REQ="100m" MODEL_CPU_LIM="500m" MODEL_MEM_REQ="128Mi" MODEL_MEM_LIM="256Mi" MODEL_EPHEM="64Mi"
 readonly GATEWAY_WORKLOAD="deployment/platform-agent-gateway" GATEWAY_CONTAINER="platform-agent" SHELL_WORKLOAD="statefulset/platform-agent-shell" SHELL_CONTAINER="shell"
-readonly INJECT_SECRET="platform-agent-a2a-inject" INJECT_SERVICE="svc/platform-agent-a2a-inject" GATEWAY_LEASE="platform-agent-a2a-gateway" INJECT_HOST="127.0.0.1" INJECT_REMOTE_PORT=8099 INJECT_PATH="/inject"
+readonly INJECT_SECRET="platform-agent-a2a-inject" INJECT_HOST="127.0.0.1" INJECT_REMOTE_PORT=8099 INJECT_PATH="/inject"
 readonly KANBAN_DB_PATH="/opt/data/kanban.db" CONTAINER_PYTHON_VENV="/opt/hermes/.venv/bin/python3" DISPATCH_MARKER="[SMOKE_DISPATCH_CARD]" WORKER_PING_MARKER="[SMOKE_WORKER_PING]" WORKER_OK_MARKER="SMOKE_WORKER_OK" SMOKE_AUTHOR="devops-bench"
 readonly PROBE_TIMEOUT_SECONDS=10 PF_READY_ATTEMPTS=30 INJECT_TIMEOUT_SECONDS=60 CLOCK_SKEW_SECONDS=5 SQLITE_TIMEOUT_SECONDS=10 POLL_INTERVAL_SECONDS=3 RETRY_EXIT_CODE=2
 readonly ENDPOINT_INFERENCE="inference-gateway.${NAMESPACE}.svc.cluster.local:80" ENDPOINT_K8S_API="kubernetes.default.svc.cluster.local:443" ENDPOINT_GITHUB="api.github.com:443"
@@ -63,17 +63,15 @@ print(\"OK:\",\", \".join(sys.argv[2:]))" "$@"' sh "${CONTAINER_PYTHON_VENV}" "$
 verify_install() {
   probe_endpoints "${GATEWAY_WORKLOAD}" "${GATEWAY_CONTAINER}" "${ENDPOINT_INFERENCE}" "${ENDPOINT_K8S_API}" "${ENDPOINT_GITHUB}"
   if kubectl get "${SHELL_WORKLOAD}" -n "${NAMESPACE}" >/dev/null 2>&1; then probe_endpoints "${SHELL_WORKLOAD}" "${SHELL_CONTAINER}" "${ENDPOINT_CRED_PROXY}" "${ENDPOINT_KUBE_PROXY}"; fi
-  local token holder target="${INJECT_SERVICE}" since deadline card="" rc=0 i ready=0
+  local token since deadline card="" rc=0 i ready=0
   token="$(kubectl get secret "${INJECT_SECRET}" -n "${NAMESPACE}" -o jsonpath='{.data.token}' | base64 --decode)"
-  holder="$(kubectl get lease "${GATEWAY_LEASE}" -n "${NAMESPACE}" -o jsonpath='{.spec.holderIdentity}' 2>/dev/null || true)"
-  if [[ -n "${holder}" && "${holder}" =~ ^[a-z0-9.-]+$ ]] && kubectl get "pod/${holder}" -n "${NAMESPACE}" >/dev/null 2>&1; then target="pod/${holder}"; fi
   pf_log="$(mktemp)"; poll_err="$(mktemp)"
   trap 'kill "${PF_PID:-}" 2>/dev/null || true; rm -f "${pf_log:-}" "${poll_err:-}"' EXIT
-  kubectl port-forward -n "${NAMESPACE}" "${target}" "${INJECT_LOCAL_PORT}:${INJECT_REMOTE_PORT}" >"${pf_log}" 2>&1 &
+  env NAMESPACE="${NAMESPACE}" "${SCRIPT_DIR}/gateway-port-forward.sh" "${INJECT_REMOTE_PORT}" "${INJECT_LOCAL_PORT}" >"${pf_log}" 2>&1 &
   PF_PID=$!
   for ((i = 0; i < PF_READY_ATTEMPTS; i++)); do
     if python3 -c 'import socket,sys; socket.create_connection((sys.argv[1],int(sys.argv[2])),timeout=1).close()' "${INJECT_HOST}" "${INJECT_LOCAL_PORT}" 2>/dev/null; then ready=1; break; fi
-    if ! kill -0 "${PF_PID}" 2>/dev/null; then echo "ERROR: kubectl port-forward exited early:" >&2; cat "${pf_log}" >&2; return 1; fi
+    if ! kill -0 "${PF_PID}" 2>/dev/null; then echo "ERROR: gateway-port-forward.sh exited early:" >&2; cat "${pf_log}" >&2; return 1; fi
     sleep 1
   done
   if [ "${ready}" -ne 1 ]; then echo "ERROR: inject port-forward not ready:" >&2; cat "${pf_log}" >&2; return 1; fi
