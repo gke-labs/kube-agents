@@ -83,6 +83,8 @@ ERROR_EXCERPT_CHARS = 240
 JSON_INDENT = 2
 
 PROXY_TRUNCATION_MARKER = readiness_rules.PROXY_TRUNCATION_MARKER
+TERMINAL_PHASES = readiness_rules.TERMINAL_PHASES
+POD_PHASE_RUNNING = "Running"
 
 SOURCE_DEPLOYMENT = "Deployment"
 SOURCE_CPR = "ControlPlaneRevision"
@@ -94,9 +96,12 @@ CONTAINER_KIND_INIT = "initContainer"
 PROM_COMMENT_PREFIX = "#"
 PROM_PUSHES_METRIC = "pilot_xds_pushes"
 PROM_REJECTED_MARKER = "rejected"
+PROM_TYPE_LABEL_KEY = "type"
 
 MESH_CONTROL_PLANE_NAMESPACES = ("istio-system", "asm-system")
 ISTIOD_NAME_PREFIX = "istiod"
+ISTIOD_CONTAINER_NAMES = ("discovery", "istiod", "pilot")
+ISTIOD_IMAGE_REPOS = frozenset({"pilot", "istiod"})
 INJECTOR_WEBHOOK_PREFIX = "istio-sidecar-injector"
 ISTIO_PROXY_CONTAINER = "istio-proxy"
 ISTIO_REV_LABEL = "istio.io/rev"
@@ -154,8 +159,11 @@ MANAGED_CHANNEL_REVISIONS = {
 }
 
 SEMVER_TAG_RE = re.compile(r"(?:^|[^0-9])v?(\d+)\.(\d+)(?:\.(\d+))?")
-ASM_COMPACT_REV_RE = re.compile(r"(?:^|[-_/])asm-(\d)(\d{2})\d*(?:-(\d+))?(?:$|[^0-9])", re.IGNORECASE)
-DASH_REV_RE = re.compile(r"(?:^|[-_/])(\d{1,2})-(\d{1,2})(?:-(\d+))?(?:$|[^0-9])")
+ASM_COMPACT_REV_RE = re.compile(
+    r"(?:^|(?<!\d)[-_/])asm-(1)(\d{2})\d*(?:-(\d+))?(?:$|[^0-9])",
+    re.IGNORECASE,
+)
+DASH_REV_RE = re.compile(r"(?:^|(?<!\d)[-_/])(1)-(\d{1,2})(?:-(\d+))?(?:$|[^0-9])")
 PROXY_CONFIG_DISCOVERY_RE = re.compile(r'["\']?discoveryAddress["\']?\s*:\s*["\']?([^\s,}\]\'"]+)')
 PROXY_CONFIG_REV_RE = re.compile(r"istiod-([a-z0-9-]+)\.(?:istio-system|asm-system)", re.IGNORECASE)
 
@@ -183,9 +191,10 @@ ISTIOD_NACK_RE = re.compile(
 
 PROM_XDS_REJECT_RE = re.compile(
     r"^(pilot_total_xds_rejects|pilot_xds_pushes|envoy_cluster_update_rejected)"
-    r"(?:\{([^}]*)\})?\s+([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?\d+)?)\s*$"
+    r'(?:\{((?:[^"}]|"(?:\\.|[^"\\])*")*)\})?'
+    r"\s+([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?\d+)?)(?:\s+-?\d+(?:\.\d+)?)?\s*$"
 )
-PROM_METRIC_TYPE_RE = re.compile(r'type="([^"]+)"')
+PROM_LABEL_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"((?:\\.|[^"\\])*)"')
 
 GATEWAY_503_UH_RE = re.compile(
     r'(?:"response_flag"\s*:\s*"UH"|response_flag:\s*"?UH"?|\b503\s+UH\b|\bno_healthy_upstream\b)',
@@ -339,6 +348,26 @@ def _managed_channel_for(revision: str) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+def _image_repo_name(image: str) -> str:
+    """Return the final repository path segment of a container image, lowercase."""
+    without_digest = (image or "").strip().split("@", 1)[0]
+    last_segment = without_digest.rsplit("/", 1)[-1]
+    return last_segment.split(":", 1)[0].lower()
+
+
+def _select_istiod_container(containers: list[Any] | None) -> dict[str, Any] | None:
+    """Prefer the discovery/istiod/pilot container over helper sidecars in an istiod Deployment or Pod."""
+    valid = [c for c in (containers or []) if isinstance(c, dict) and c.get("image")]
+    for preferred_name in ISTIOD_CONTAINER_NAMES:
+        for container in valid:
+            if str(container.get("name") or "").lower() == preferred_name:
+                return container
+    for container in valid:
+        if _image_repo_name(str(container["image"])) in ISTIOD_IMAGE_REPOS:
+            return container
+    return valid[0] if valid else None
+
+
 def extract_control_plane_records(
     deployments: list[dict[str, Any]],
     control_plane_revisions: list[dict[str, Any]] | None = None,
@@ -362,11 +391,8 @@ def extract_control_plane_records(
         labels = meta.get("labels") or {}
         rev_label = str(labels.get(ISTIO_REV_LABEL) or "")
         containers = ((spec.get("template") or {}).get("spec") or {}).get("containers") or []
-        image = ""
-        for container in containers:
-            if isinstance(container, dict) and container.get("image"):
-                image = str(container["image"])
-                break
+        selected = _select_istiod_container(containers)
+        image = str(selected["image"]) if selected else ""
         minor, version_text = parse_version_minor(image)
         if minor is None and rev_label:
             minor, version_text = parse_version_minor(rev_label)
@@ -483,11 +509,58 @@ def _oom_details(status_entry: dict[str, Any] | None) -> tuple[int, bool, int | 
     return restarts, oom, last_exit
 
 
+def _pod_phase(pod: dict[str, Any]) -> str:
+    status = pod.get("status")
+    if not isinstance(status, dict):
+        return ""
+    return str(status.get("phase") or "")
+
+
+def _is_running_pod(pod: dict[str, Any]) -> bool:
+    phase = _pod_phase(pod)
+    return phase not in TERMINAL_PHASES and phase == POD_PHASE_RUNNING
+
+
+def _container_has_logs(pod: dict[str, Any], container_name: str | None) -> bool:
+    """Return True when a Running pod's target container has started at least once."""
+    if not _is_running_pod(pod):
+        return False
+    status = pod.get("status") or {}
+    statuses = [
+        entry
+        for key in ("containerStatuses", "initContainerStatuses")
+        for entry in (status.get(key) or [])
+        if isinstance(entry, dict)
+    ]
+    matching = (
+        [entry for entry in statuses if str(entry.get("name") or "") == container_name]
+        if container_name is not None
+        else statuses
+    )
+    if not matching:
+        return True
+    for entry in matching:
+        state = entry.get("state") or {}
+        last_state = entry.get("lastState") or {}
+        restarts = int(entry.get("restartCount") or 0)
+        if (
+            restarts > 0
+            or (isinstance(last_state, dict) and last_state.get("terminated") is not None)
+            or (isinstance(state, dict) and (state.get("running") is not None or state.get("terminated") is not None))
+        ):
+            return True
+        if not state:
+            return True
+    return False
+
+
 def extract_sidecar_records(pods: list[dict[str, Any]]) -> list[SidecarRecord]:
-    """Extract running/existing istio-proxy sidecars (regular + native initContainer)."""
+    """Extract running istio-proxy sidecars (regular + native initContainer), skipping terminal/non-Running pods."""
     records: list[SidecarRecord] = []
     for pod in pods or []:
         if not isinstance(pod, dict):
+            continue
+        if not _is_running_pod(pod):
             continue
         meta = pod.get("metadata") or {}
         spec = pod.get("spec") or {}
@@ -562,6 +635,11 @@ def _pod_has_istio_proxy(pod: dict[str, Any]) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _parse_prom_labels(labels_str: str) -> dict[str, str]:
+    """Parse Prometheus metric label key="value" pairs."""
+    return {match.group(1): match.group(2) for match in PROM_LABEL_RE.finditer(labels_str or "")}
+
+
 def scan_xds_signals(
     proxy_logs: dict[str, str] | None = None,
     istiod_logs: dict[str, str] | None = None,
@@ -609,7 +687,9 @@ def scan_xds_signals(
         if not match:
             continue
         metric_name, labels_str, value_str = match.group(1), match.group(2) or "", match.group(3)
-        if metric_name == PROM_PUSHES_METRIC and PROM_REJECTED_MARKER not in labels_str.lower():
+        labels = _parse_prom_labels(labels_str)
+        type_val = labels.get(PROM_TYPE_LABEL_KEY, "")
+        if metric_name == PROM_PUSHES_METRIC and PROM_REJECTED_MARKER not in type_val.lower():
             continue
         try:
             value = float(value_str)
@@ -618,9 +698,8 @@ def scan_xds_signals(
         if value <= 0:
             continue
         summary.metric_reject_total += value
-        type_match = PROM_METRIC_TYPE_RE.search(labels_str)
-        if type_match:
-            raw_type = type_match.group(1).upper()
+        if type_val:
+            raw_type = type_val.upper()
             for candidate in XDS_SHORT_TYPES:
                 if candidate in raw_type:
                     seen_types.add(candidate)
@@ -1143,8 +1222,18 @@ def collect_and_analyze(
     gateway_logs: dict[str, str] = {}
 
     if not skip_logs and (control_planes or sidecars):
+        running_pods = [pod for pod in pods if _is_running_pod(pod)]
+        running_pods_by_key = {
+            f"{(pod.get('metadata') or {}).get('namespace') or ''}/{(pod.get('metadata') or {}).get('name') or ''}": pod
+            for pod in running_pods
+        }
+        loggable_sidecars = [
+            sc
+            for sc in sidecars
+            if _container_has_logs(running_pods_by_key.get(f"{sc.namespace}/{sc.pod}") or {}, ISTIO_PROXY_CONTAINER)
+        ]
         ordered_sidecars = sorted(
-            sidecars,
+            loggable_sidecars,
             key=lambda sc: (not sc.oom_killed, -sc.restart_count, sc.namespace, sc.pod),
         )
         for sc in ordered_sidecars[:MAX_SAMPLED_SIDECAR_LOG_PODS]:
@@ -1167,32 +1256,52 @@ def collect_and_analyze(
 
         istiod_pods = [
             pod
-            for pod in pods
+            for pod in running_pods
             if str((pod.get("metadata") or {}).get("namespace") or "") in MESH_CONTROL_PLANE_NAMESPACES
             and str((pod.get("metadata") or {}).get("name") or "").startswith(ISTIOD_NAME_PREFIX)
         ]
-        for pod in istiod_pods[:MAX_SAMPLED_ISTIOD_LOG_PODS]:
+        sampled_istiod_logs = 0
+        for pod in istiod_pods:
+            if sampled_istiod_logs >= MAX_SAMPLED_ISTIOD_LOG_PODS:
+                break
             meta = pod.get("metadata") or {}
             ns = str(meta.get("namespace") or "")
             name = str(meta.get("name") or "")
+            pod_containers = (pod.get("spec") or {}).get("containers") or []
+            istiod_container = _select_istiod_container(pod_containers)
+            container_name = (
+                str(istiod_container.get("name") or "") or None
+                if istiod_container and len(pod_containers) > 1
+                else None
+            )
+            if not _container_has_logs(pod, container_name):
+                continue
+            sampled_istiod_logs += 1
             log_text, log_err = _fetch_container_logs(
-                ns, name, None, previous=False, run=runner, env=env, context=context
+                ns, name, container_name, previous=False, run=runner, env=env, context=context
             )
             if log_err:
                 unread.append(log_err)
             if log_text:
                 istiod_logs[f"{ns}/{name}"] = log_text
 
-        gateway_pods = [pod for pod in pods if is_ingress_gateway_pod(pod)]
-        for pod in gateway_pods[:MAX_SAMPLED_GATEWAY_LOG_PODS]:
+        gateway_pods = [pod for pod in running_pods if is_ingress_gateway_pod(pod)]
+        sampled_gateway_logs = 0
+        for pod in gateway_pods:
+            if sampled_gateway_logs >= MAX_SAMPLED_GATEWAY_LOG_PODS:
+                break
             meta = pod.get("metadata") or {}
             ns = str(meta.get("namespace") or "")
             name = str(meta.get("name") or "")
             pod_key = f"{ns}/{name}"
             if pod_key in proxy_logs:
                 gateway_logs[pod_key] = proxy_logs[pod_key]
+                sampled_gateway_logs += 1
                 continue
             container_name = ISTIO_PROXY_CONTAINER if _pod_has_istio_proxy(pod) else None
+            if not _container_has_logs(pod, container_name):
+                continue
+            sampled_gateway_logs += 1
             log_text, log_err = _fetch_container_logs(
                 ns, name, container_name, previous=False, run=runner, env=env, context=context
             )

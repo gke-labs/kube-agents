@@ -47,9 +47,11 @@ def _sidecar_pod(
     image: str = "gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2",
     rev: str = "asm-120-4",
     *,
+    phase: str = "Running",
     native_sidecar: bool = False,
     oom_killed: bool = False,
     restart_count: int = 0,
+    proxy_state: dict | None = None,
     proxy_config: str | None = None,
     extra_labels: dict | None = None,
 ) -> dict:
@@ -60,10 +62,12 @@ def _sidecar_pod(
     proxy_container = {"name": "istio-proxy", "image": image}
     app_container = {"name": "app", "image": "example.invalid/app:1.0"}
     proxy_status: dict = {"name": "istio-proxy", "restartCount": restart_count}
+    if proxy_state is not None:
+        proxy_status["state"] = proxy_state
     if oom_killed:
         proxy_status["lastState"] = {"terminated": {"reason": "OOMKilled", "exitCode": 137}}
     spec: dict = {"containers": [app_container]}
-    status: dict = {"containerStatuses": []}
+    status: dict = {"phase": phase, "containerStatuses": []}
     if native_sidecar:
         spec["initContainers"] = [proxy_container]
         status["initContainerStatuses"] = [proxy_status]
@@ -94,9 +98,17 @@ class VersionParsingTest(unittest.TestCase):
         self.assertEqual(msc.parse_version_minor("istiod-asm-1228-5")[0], (1, 22))
         self.assertEqual(msc.parse_version_minor("istio-sidecar-injector-asm-11910-9")[0], (1, 19))
         self.assertEqual(msc.parse_version_minor("asm-1-22-8")[0], (1, 22))
+        self.assertEqual(msc.parse_version_minor("1-20-3")[0], (1, 20))
         self.assertEqual(msc.parse_version_minor("1-20-4")[0], (1, 20))
+        self.assertEqual(msc.parse_version_minor("istiod-1-20-3")[0], (1, 20))
         self.assertIsNone(msc.parse_version_minor("gcr.io/gke-release/asm/proxyv2@sha256:abcdef123456")[0])
         self.assertIsNone(msc.parse_version_minor("my-rev-2026-11")[0])
+        self.assertIsNone(msc.parse_version_minor("my-rev-2026-11-30")[0])
+        self.assertIsNone(msc.parse_version_minor("canary-2026-05-01")[0])
+        self.assertIsNone(msc.parse_version_minor("asm-2026-11")[0])
+        self.assertIsNone(msc.parse_version_minor("my-rev-2026-1-30")[0])
+        self.assertIsNone(msc.parse_version_minor("2026-11-30")[0])
+        self.assertIsNone(msc.parse_version_minor("rev-1-2026")[0])
         self.assertIsNone(msc.parse_version_minor("asm-managed-stable")[0])
         self.assertIsNone(msc.parse_version_minor("")[0])
 
@@ -489,6 +501,168 @@ class AnalyzeMeshSkewTest(unittest.TestCase):
         self.assertEqual(orphaned_report["status"], msc.STATUS_FINDINGS)
         self.assertEqual(orphaned_report["findings"][0]["check"], msc.CHECK_CP_OLDER_THAN_SIDECAR)
 
+    def test_date_stamped_revision_labels_with_digest_images_do_not_false_positive(self):
+        # Sidecar with digest-only image + date-stamped rev must not parse as (11, 30) and trigger skew.
+        cps = msc.extract_control_plane_records(
+            deployments=[_istiod_deployment(image="gcr.io/gke-release/asm/pilot:1.19.5-asm.1", rev="asm-119-5")]
+        )
+        sidecars = msc.extract_sidecar_records(
+            [
+                _sidecar_pod(
+                    name="app-digest",
+                    namespace="prod",
+                    image="gcr.io/gke-release/asm/proxyv2@sha256:abcdef",
+                    rev="my-rev-2026-11-30",
+                )
+            ]
+        )
+        self.assertIsNone(sidecars[0].minor)
+        report = msc.analyze_mesh_skew(control_planes=cps, sidecars=sidecars)
+        self.assertEqual(report["status"], msc.STATUS_OK)
+        self.assertEqual(report["findings"], [])
+
+        # Control plane with digest-only image + date-stamped rev must not parse as (5, 1) or (2, 2).
+        date_cps = msc.extract_control_plane_records(
+            deployments=[
+                _istiod_deployment(
+                    name="istiod-canary-2026-05-01",
+                    image="gcr.io/gke-release/asm/pilot@sha256:123456",
+                    rev="canary-2026-05-01",
+                ),
+                _istiod_deployment(
+                    name="istiod-asm-2026-11",
+                    image="gcr.io/gke-release/asm/pilot@sha256:654321",
+                    rev="asm-2026-11",
+                ),
+            ]
+        )
+        self.assertEqual([cp.minor for cp in date_cps], [None, None])
+
+    def test_istiod_deployment_prefers_discovery_or_pilot_over_helper_container(self):
+        helper = {"name": "kube-rbac-proxy", "image": "gcr.io/kubebuilder/kube-rbac-proxy:v0.14.0"}
+        dep_discovery = {
+            "metadata": {
+                "name": "istiod-asm-120-4",
+                "namespace": "istio-system",
+                "labels": {"istio.io/rev": "asm-120-4"},
+            },
+            "spec": {
+                "replicas": 2,
+                "template": {
+                    "spec": {
+                        "containers": [
+                            helper,
+                            {"name": "discovery", "image": "gcr.io/gke-release/asm/pilot:1.20.4-asm.2"},
+                        ]
+                    }
+                },
+            },
+        }
+        dep_pilot_image = {
+            "metadata": {
+                "name": "istiod-asm-119-5",
+                "namespace": "istio-system",
+                "labels": {"istio.io/rev": "asm-119-5"},
+            },
+            "spec": {
+                "replicas": 2,
+                "template": {
+                    "spec": {
+                        "containers": [
+                            helper,
+                            {"name": "custom-cp", "image": "gcr.io/gke-release/asm/pilot:1.19.5-asm.1"},
+                        ]
+                    }
+                },
+            },
+        }
+        dep_digest_discovery = {
+            "metadata": {
+                "name": "istiod-asm-1228-5",
+                "namespace": "istio-system",
+                "labels": {"istio.io/rev": "asm-1228-5"},
+            },
+            "spec": {
+                "replicas": 2,
+                "template": {
+                    "spec": {
+                        "containers": [
+                            helper,
+                            {"name": "discovery", "image": "gcr.io/gke-release/asm/pilot@sha256:deadbeef"},
+                        ]
+                    }
+                },
+            },
+        }
+        cps = msc.extract_control_plane_records(
+            deployments=[dep_discovery, dep_pilot_image, dep_digest_discovery]
+        )
+        self.assertEqual([cp.minor for cp in cps], [(1, 20), (1, 19), (1, 22)])
+
+        # Against 1.20 sidecars on dep_discovery alone, no false control-plane-older-than-sidecar finding.
+        single_cp = msc.extract_control_plane_records(deployments=[dep_discovery])
+        sidecars = msc.extract_sidecar_records(
+            [_sidecar_pod(image="gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2", rev="asm-120-4")]
+        )
+        report = msc.analyze_mesh_skew(control_planes=single_cp, sidecars=sidecars)
+        self.assertEqual(report["status"], msc.STATUS_OK)
+        self.assertEqual(report["findings"], [])
+
+    def test_terminal_and_pending_pods_skipped_in_extract_sidecar_records(self):
+        pods = [
+            _sidecar_pod(name="live-ok", namespace="prod", image="gcr.io/gke-release/asm/proxyv2:1.19.5-asm.1", rev="asm-119-5", phase="Running"),
+            _sidecar_pod(
+                name="live-crashloop",
+                namespace="prod",
+                image="gcr.io/gke-release/asm/proxyv2:1.19.5-asm.1",
+                rev="asm-119-5",
+                phase="Running",
+                oom_killed=True,
+                restart_count=3,
+                proxy_state={"waiting": {"reason": "CrashLoopBackOff"}},
+            ),
+            _sidecar_pod(name="job-done", namespace="batch", image="gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2", rev="asm-120-4", phase="Succeeded"),
+            _sidecar_pod(
+                name="evicted-oom",
+                namespace="prod",
+                image="gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2",
+                rev="asm-120-4",
+                phase="Failed",
+                oom_killed=True,
+                restart_count=50,
+            ),
+            _sidecar_pod(name="starting-pod", namespace="prod", image="gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2", rev="asm-120-4", phase="Pending"),
+            _sidecar_pod(name="unknown-pod", namespace="prod", image="gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2", rev="asm-120-4", phase="Unknown"),
+        ]
+        sidecars = msc.extract_sidecar_records(pods)
+        self.assertEqual([sc.pod for sc in sidecars], ["live-ok", "live-crashloop"])
+
+    def test_prometheus_metrics_checks_type_label_only_and_accepts_timestamps(self):
+        xds = msc.scan_xds_signals(
+            metrics_text=(
+                "# TYPE pilot_xds_pushes counter\n"
+                'pilot_xds_pushes{namespace="rejected-orders",type="cds"} 50\n'
+                'pilot_xds_pushes{app="rejected-orders",type="lds"} 120 1732989520000\n'
+                'pilot_xds_pushes{workload_type="rds_rejected",type="rds"} 75\n'
+                'pilot_xds_pushes{namespace="rejected-orders"} 42\n'
+                'pilot_total_xds_rejects{type="lds"} 12 1732989520000\n'
+                'pilot_xds_pushes{namespace="orders",type="rds_rejected"} 4 1732989520000\n'
+                'envoy_cluster_update_rejected{cluster="outbound"} 3 1732989520000\n'
+            )
+        )
+        self.assertEqual(xds.metric_reject_total, 19.0)
+        self.assertEqual(xds.xds_types, ["LDS", "RDS"])
+
+        # Normal push counters with "rejected" only in non-type labels must produce zero rejects.
+        clean = msc.scan_xds_signals(
+            metrics_text=(
+                'pilot_xds_pushes{namespace="rejected-orders",type="cds"} 50 1732989520000\n'
+                'pilot_xds_pushes{app="rejected-orders",type="lds"} 120\n'
+            )
+        )
+        self.assertEqual(clean.metric_reject_total, 0.0)
+        self.assertEqual(clean.xds_types, [])
+
 
 class CollectAndCliTest(unittest.TestCase):
     def test_every_kubectl_command_is_admitted_by_command_policy(self):
@@ -535,7 +709,10 @@ class CollectAndCliTest(unittest.TestCase):
                             ],
                             "containers": [{"name": "app", "image": "example.invalid/gw:1"}],
                         },
-                        "status": {"initContainerStatuses": [{"name": "istio-proxy", "restartCount": 0}]},
+                        "status": {
+                            "phase": "Running",
+                            "initContainerStatuses": [{"name": "istio-proxy", "restartCount": 0}],
+                        },
                     }
                     return msc.Run(argv, 0, json.dumps({"metadata": {}, "items": [gw_pod]}), "", 0.01)
             if argv[:2] == ["kubectl", "logs"]:
@@ -595,6 +772,96 @@ class CollectAndCliTest(unittest.TestCase):
         prev_report = msc.collect_and_analyze(run=fake_prev_truncated)
         self.assertEqual(prev_report["status"], msc.STATUS_UNREAD)
         self.assertTrue(any("--previous" in err and "truncated" in err for err in prev_report["unread"]))
+
+    def test_collect_skips_logs_for_non_running_and_waiting_pods_and_uses_discovery_container(self):
+        log_calls: list[list[str]] = []
+        pods = [
+            _sidecar_pod(
+                name="live-1",
+                namespace="prod",
+                image="gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2",
+                rev="asm-120-4",
+                phase="Running",
+                proxy_state={"running": {"startedAt": "2026-11-30T00:00:00Z"}},
+            ),
+            _sidecar_pod(
+                name="creating-in-running",
+                namespace="prod",
+                image="gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2",
+                rev="asm-120-4",
+                phase="Running",
+                restart_count=0,
+                proxy_state={"waiting": {"reason": "ContainerCreating"}},
+            ),
+            _sidecar_pod(name="job-succeeded", namespace="batch", image="gcr.io/gke-release/asm/proxyv2:1.19.5-asm.1", rev="asm-119-5", phase="Succeeded"),
+            _sidecar_pod(name="pod-failed", namespace="prod", image="gcr.io/gke-release/asm/proxyv2:1.19.5-asm.1", rev="asm-119-5", phase="Failed", oom_killed=True, restart_count=9),
+            _sidecar_pod(name="pod-pending", namespace="prod", image="gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2", rev="asm-120-4", phase="Pending"),
+            {
+                "metadata": {"name": "istiod-asm-120-4-pending", "namespace": "istio-system"},
+                "spec": {"containers": [{"name": "discovery", "image": "gcr.io/gke-release/asm/pilot:1.20.4-asm.2"}]},
+                "status": {"phase": "Pending"},
+            },
+            {
+                "metadata": {"name": "istiod-asm-120-4-live", "namespace": "istio-system"},
+                "spec": {
+                    "containers": [
+                        {"name": "kube-rbac-proxy", "image": "gcr.io/kubebuilder/kube-rbac-proxy:v0.14.0"},
+                        {"name": "discovery", "image": "gcr.io/gke-release/asm/pilot:1.20.4-asm.2"},
+                    ]
+                },
+                "status": {
+                    "phase": "Running",
+                    "containerStatuses": [
+                        {"name": "kube-rbac-proxy", "restartCount": 0, "state": {"running": {}}},
+                        {"name": "discovery", "restartCount": 0, "state": {"running": {}}},
+                    ],
+                },
+            },
+            {
+                "metadata": {
+                    "name": "istio-ingressgateway-pending",
+                    "namespace": "istio-system",
+                    "labels": {"istio": "ingressgateway"},
+                },
+                "spec": {"containers": [{"name": "istio-proxy", "image": "gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2"}]},
+                "status": {"phase": "Pending"},
+            },
+            {
+                "metadata": {
+                    "name": "istio-ingressgateway-failed",
+                    "namespace": "istio-system",
+                    "labels": {"istio": "ingressgateway"},
+                },
+                "spec": {"containers": [{"name": "istio-proxy", "image": "gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2"}]},
+                "status": {"phase": "Failed"},
+            },
+        ]
+
+        def fake_run(argv: list[str], **_kwargs) -> msc.Run:
+            if argv[:4] == ["kubectl", "get", "deployments", "-n"] and argv[4] == "istio-system":
+                return msc.Run(
+                    argv,
+                    0,
+                    json.dumps({"items": [_istiod_deployment(image="gcr.io/gke-release/asm/pilot:1.20.4-asm.2", rev="asm-120-4")]}),
+                    "",
+                    0.01,
+                )
+            if argv[:3] == ["kubectl", "get", "--raw"] and argv[3].startswith("/api/v1/pods"):
+                return msc.Run(argv, 0, json.dumps({"items": pods}), "", 0.01)
+            if argv[:2] == ["kubectl", "logs"]:
+                log_calls.append(argv)
+                decision = command_policy.evaluate(argv)
+                self.assertTrue(decision.allowed, f"command_policy refused {argv}: {decision}")
+                return msc.Run(argv, 0, "", "", 0.01)
+            return msc.Run(argv, 0, json.dumps({"items": []}), "", 0.01)
+
+        report = msc.collect_and_analyze(run=fake_run)
+        self.assertEqual(report["status"], msc.STATUS_OK)
+        self.assertEqual(report["unread"], [])
+        self.assertEqual(report["findings"], [])
+        logged_pods = [argv[2] for argv in log_calls]
+        self.assertEqual(logged_pods, ["live-1", "istiod-asm-120-4-live"])
+        self.assertIn("discovery", log_calls[1])
 
     def test_cli_input_json_and_exit_codes(self):
         bundle = {
