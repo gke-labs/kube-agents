@@ -141,8 +141,8 @@ SOURCES: dict[str, Source] = {
     # and MCP relay replies. The gateway hook's test
     # (tests/test_litellm_redaction_shapes.py) reads the same file, so a case
     # is added here once for both; a tool-output keep case the gateway masks on
-    # purpose goes on that test's DELIBERATELY_WIDER list. No test reads the
-    # answer cases yet (#7610).
+    # purpose goes on that test's DELIBERATELY_WIDER list. Its answer cases
+    # hold the answer scrubber (a2a/lib/answerscrub/shapes_test.go).
     "credential_shapes_fixture": Source(
         "tests/conformance/fixtures/credential-shapes.json",
         ('"version": 1', '"cases"', '"tool-output"'),
