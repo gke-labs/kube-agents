@@ -102,7 +102,7 @@ project number), each with a 60-second timeout, and
 with `--readiness` three `gcloud` list reads per project (`compute backend-services list`,
 `compute instances list`, `container operations list`, projected to the fields the rules read),
 one `compute regions describe` per region for surge quota headroom, cached `recommender insights list`
-per `(project, location)` (skipped with `--skip-diagnosis-insights`), one `gcloud container clusters get-credentials` and the `kubectl get`s per
+per `(project, location)` (unless `--skip-diagnosis-insights`), one `gcloud container clusters get-credentials` and the `kubectl get`s per
 member that "Check upgrade readiness" lists (the PDB rule's, the webhook rule's, then one paged
 read per kind the per-entry rules read), plus whatever a registered rule reads through the
 script's own runner under the same cap (the audit-log rule's paged `gcloud logging read`s).
@@ -115,8 +115,8 @@ per kind in the member's note and JSON and set no exit code (see "Check upgrade 
 exit 0 says the version table, the PDB rule and the webhook rule were read on every member, not
 that every later read was. A project whose own Kubernetes
 Engine API is off holds no cluster and is not a failed read; a refusal naming another project,
-such as a quota project, is one. The weekly upgrade audit's collector runs the script with
-`--readiness --cluster <location>/<name> --skip-diagnosis-insights` per behind cluster (fetching
+such as a quota project, is one. The weekly upgrade audit's collector runs
+`--readiness --cluster <location>/<name> --skip-diagnosis-insights` per behind cluster (reading
 `DiagnosisInsight` once per `(project, location)`): that run writes
 `upgrade-readiness_<project>_<location>_<name>.json` under `/opt/data/scratch/`, and a `--cluster` run
 neither reads nor writes the rollout record, so the record above is untouched by it.
@@ -419,12 +419,11 @@ not read; a clean section with either is clean for what it read, so say that. A 
 the section gives, and never answer for it from a scan file this run did not write or from another
 card's result.
 
-The scan reads Git only. Live usage comes from GKE Deprecation Insights (footer link or
+The scan reads Git only; live usage comes from GKE Deprecation Insights (footer link or
 `gcloud recommender insights list --insight-type=google.container.DiagnosisInsight`).
-`--readiness` caches that read per `(project, location)` and attaches active webhook,
-deprecated-API, or node-pool insights under `diagnosis_insights`; without
-`roles/recommender.viewer`, `diagnosis_insights_limitation` notes the gap without changing the
-verdict. Never present the Git scan alone as live-client proof.
+`--readiness` caches it per `(project, location)` into `diagnosis_insights` (or
+`diagnosis_insights_limitation` without `roles/recommender.viewer`, preserving the verdict). Never
+cite the Git scan as live-client proof.
 
 ## Report
 
