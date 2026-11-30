@@ -303,6 +303,8 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(result.by_kind, {"alts": 2, "weights": 1})
         self.assertEqual(result.removed, {"messages": 1})
         self.assertEqual(self.weights(fp(1)), {fp(7): 4, fp(8): 1})
+        self.assertEqual(result.left_out_bytes, {"messages": FC.disk_cost(self.sizes[message])},
+                         "a file removed at download for want of room counts at its real size")
 
     def test_a_weights_file_the_real_alternates_leave_no_room_for_is_left_out_at_download(self):
         # fp(7) is planned at no size (its confirming record aged out); its
@@ -442,10 +444,11 @@ class FetchTest(unittest.TestCase):
         slot = f"slots/{fp(10)}.json"
         self.targets[slot] = fp(1)
         self.objects(VERSION, f"answers/{fp(1)}.json", slot)
-        self.record("101", 1, {VERSION: [(f"answers/{fp(1)}.json", 10 ** 9, ""), slot]})
+        too_big = FC.DEFAULT_MAX_BYTES + 1
+        self.record("101", 1, {VERSION: [(f"answers/{fp(1)}.json", too_big, ""), slot]})
         result = self.fetcher().fetch(self.dest)
         self.assertEqual(result.left_out, {"answers": 1, "slots": 1})
-        self.assertEqual(result.left_out_bytes, {"answers": FC.disk_cost(10 ** 9),
+        self.assertEqual(result.left_out_bytes, {"answers": FC.disk_cost(too_big),
                                                  "slots": FC.disk_cost(self.sizes[slot])})
         self.assertEqual(result.disk, 0)
         self.assertFalse(os.path.exists(os.path.join(self.dest, "slots")))

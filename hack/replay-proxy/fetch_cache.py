@@ -81,9 +81,12 @@ class as collect_shadow.error_class names it, never gcloud's own text), so the
 lane stops before it spends a cluster on nothing. A bucket with no records
 lists empty (`records: 0`), not as a failure. Beside the counts by kind
 (`fetched`, `left_out`, `removed`), the line gives the disk the written cache
-takes as costed against `--max-bytes` (`disk`) and, per kind, the disk the
-left-out objects would have taken (`left_out_bytes`), so a limit the cache
-has outgrown shows as a number.
+takes as costed against `--max-bytes` (`disk`) and, per kind, the disk that
+what did not fit would have taken (`left_out_bytes`): the objects the plan
+left out, at the size their record gives (an alternate no in-window record
+sizes is charged as an empty file), and those removed after the download for
+want of room, at their real size. A slot removed for naming no arrived answer
+is not counted there. A limit the cache has outgrown shows as a number.
 
 `--print-commit` downloads nothing but records, and prints the commit the
 newest recording night ran (each record's `job.commit`, publish_cache.py), so
@@ -166,7 +169,8 @@ SECONDS_PER_DAY = 86400
 # an empty bucket, not a failure.
 LS_MATCHED_NOTHING_RE = re.compile(r"matched no objects", re.IGNORECASE)
 LIST_FAILED = "list_failed"
-DEFAULT_MAX_BYTES = 512 * 1024 * 1024
+# The replay lane's limit (REPLAY_LANE_CACHE_MAX_BYTES in hack/ci-env.sh), which it passes.
+DEFAULT_MAX_BYTES = 1024 * 1024 * 1024
 # The cost of an object on the pod's disk: whole blocks, and a block for its
 # directory entry (spool.py counts blocks for the same reason).
 DISK_BLOCK_BYTES = 4096
@@ -235,7 +239,8 @@ class Fetched:
     bytes: int = 0
     by_kind: Dict[str, int] = field(default_factory=dict)
     left_out: Dict[str, int] = field(default_factory=dict)
-    # Per kind, what the left-out objects would have taken on disk (disk_cost).
+    # Per kind, what did not fit would have taken on disk (disk_cost): left out
+    # by the plan at the record's size, or removed at download at the real size.
     left_out_bytes: Dict[str, int] = field(default_factory=dict)
     # What the written objects take on disk (disk_cost), the figure --max-bytes bounds.
     disk: int = 0
@@ -736,6 +741,7 @@ class Fetcher:
                         cost += DISK_BLOCK_BYTES
                     if used + cost > self.max_bytes:
                         result.count(result.removed, kind)
+                        result.count(result.left_out_bytes, kind, cost)
                         continue
                     used += cost
                     if context:

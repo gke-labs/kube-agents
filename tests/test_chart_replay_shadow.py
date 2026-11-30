@@ -51,6 +51,9 @@ _JOB_KINDS = ("nightly", "nightly-untrusted", "presubmit", "replay-lane")
 _PROXY_CONTAINER = "replay-shadow-proxy"
 _LITELLM_CONTAINER = "litellm-container"
 _HELM_TIMEOUT_SECONDS = 120
+# What replay mode's volume keeps free beyond the lane's cache and the proxy's
+# budget (charts/kube-agents/templates/litellm.yaml says why).
+_REPLAY_VOLUME_HEADROOM_BYTES = 256 * 1024 ** 2
 
 _PROBE_TEMPLATE = """
 apiVersion: v1
@@ -363,6 +366,7 @@ class ModesTest(unittest.TestCase):
     def test_the_lanes_cache_and_replays_budget_fit_the_volume_together(self):
         # The lane's cache limit as CI sets it, not a copy that could drift.
         match = re.search(r"REPLAY_LANE_CACHE_MAX_BYTES=\$\(\((\d+(?: \* \d+)*)\)\)", _CI_ENV.read_text())
+        self.assertIsNotNone(match, "hack/ci-env.sh sets REPLAY_LANE_CACHE_MAX_BYTES=$((a * b * ...)), which this reads")
         cache = 1
         for factor in match.group(1).split(" * "):
             cache *= int(factor)
@@ -371,7 +375,7 @@ class ModesTest(unittest.TestCase):
         self.assertTrue(size.endswith("Gi"), size)
         volume = int(size[:-len("Gi")]) * 1024 ** 3
         budget = int(_proxy_env(_REPLAY)["REPLAY_DATA_MAX_BYTES"])
-        self.assertLess(cache + budget, volume)
+        self.assertGreaterEqual(volume - cache - budget, _REPLAY_VOLUME_HEADROOM_BYTES)
 
     def test_replay_without_allow_serve_or_allow_serve_without_replay_is_refused(self):
         without = [s for s in _REPLAY if "allowServe" not in s]

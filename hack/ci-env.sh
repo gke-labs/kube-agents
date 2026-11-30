@@ -332,8 +332,8 @@ readonly REPLAY_MODE_FINAL_DEADLINE_SECONDS=240
 readonly REPLAY_MODE_STOP_WAIT_SECONDS=255
 # The lane replays what nightlies selected in the last 30 hours (the night's
 # three jobs), at most 1 GiB of it on disk. What replay serves (alternates,
-# weights, slots, variants) is chosen first and takes about half; the rest
-# holds the stored messages a miss is diagnosed from, with headroom. The
+# weights, slots, variants) is chosen first; the rest holds the stored
+# messages a miss is diagnosed from, with headroom. The
 # proxy's data volume holds the cache beside its logs, and the chart's
 # replay-mode budget for those leaves room for this
 # (charts/kube-agents/templates/litellm.yaml; tests/test_chart_replay_shadow.py).
