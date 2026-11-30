@@ -96,7 +96,7 @@ const (
 )
 
 // coreAgentBuiltins classifies every core-agent built-in tool (pkg/tools
-// BuiltinToolNames, v3.2.0 as go.mod pins it). The harness seam's test fails when
+// BuiltinToolNames, at the version go.mod pins). The harness seam's test fails when
 // core-agent has a built-in this table doesn't name, so a new tool is never
 // registered by default.
 var coreAgentBuiltins = map[string]coreAgentClass{
