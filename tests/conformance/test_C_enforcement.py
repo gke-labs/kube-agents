@@ -247,6 +247,64 @@ class C1IsolationIsStructural(unittest.TestCase):
                 f"{fixture}: a watcher-audience token is mounted in {sorted(mounts)}",
             )
 
+    # The inference gateway's master key: the Secret the chart generates, the
+    # one workload and container allowed to read it, and the chart values that
+    # add workloads beside the gateway.
+    _GATEWAY_MASTER_KEY_SECRET = "litellm-master-key"
+    _GATEWAY_MASTER_KEY_READER = ("litellm", "litellm-container")
+    _GATEWAY_RENDER_SETS = ((), ("webConsole.enabled=true",), ("litellm.redaction.enabled=true",))
+    _POD_WORKLOAD_KINDS = ("Deployment", "StatefulSet", "DaemonSet", "Job")
+
+    def _secret_readers(self, documents, secret: str) -> set:
+        """(workload, container) pairs that read `secret` by env, envFrom or a volume."""
+        readers = set()
+        workloads = [d for kind in self._POD_WORKLOAD_KINDS for d in h.objects_of_kind(documents, kind)]
+        for cron in h.objects_of_kind(documents, "CronJob"):
+            workloads.append({"metadata": cron["metadata"], "spec": cron["spec"]["jobTemplate"]["spec"]})
+        for workload in workloads:
+            spec = workload["spec"]["template"]["spec"]
+            volumes = set()
+            for volume in spec.get("volumes") or []:
+                if (volume.get("secret") or {}).get("secretName") == secret:
+                    volumes.add(volume["name"])
+                for source in (volume.get("projected") or {}).get("sources") or []:
+                    if (source.get("secret") or {}).get("name") == secret:
+                        volumes.add(volume["name"])
+            for container in h.containers_of(workload):
+                reads = any(m["name"] in volumes for m in container.get("volumeMounts") or [])
+                reads |= any(
+                    ((e.get("valueFrom") or {}).get("secretKeyRef") or {}).get("name") == secret
+                    for e in container.get("env") or []
+                )
+                reads |= any((s.get("secretRef") or {}).get("name") == secret for s in container.get("envFrom") or [])
+                if reads:
+                    readers.add((workload["metadata"]["name"], container["name"]))
+        return readers
+
+    def test_C1_the_gateway_master_key_reaches_only_the_gateway_container(self) -> None:
+        """The master key makes its holder the gateway's admin: key management,
+        config and every route. Callers authenticate with their own keys, so the
+        Secret is read by the LiteLLM container alone, in every chart render
+        checked, and no operator-rendered workload names it at all. The
+        gateway's ConfigMap names the variable, never the value."""
+        for sets in self._GATEWAY_RENDER_SETS:
+            with self.subTest(sets=sets):
+                documents = h.helm_rendered(*sets)
+                self.assertEqual(
+                    self._secret_readers(documents, self._GATEWAY_MASTER_KEY_SECRET),
+                    {self._GATEWAY_MASTER_KEY_READER},
+                )
+                secret = next(
+                    d for d in h.objects_of_kind(documents, "Secret")
+                    if d["metadata"]["name"] == self._GATEWAY_MASTER_KEY_SECRET
+                )
+                value = next(iter(secret["stringData"].values()))
+                for configmap in h.objects_of_kind(documents, "ConfigMap"):
+                    self.assertNotIn(value, json.dumps(configmap), configmap["metadata"]["name"])
+        for fixture, documents in h.golden_documents().items():
+            with self.subTest(fixture=fixture):
+                self.assertNotIn(self._GATEWAY_MASTER_KEY_SECRET, json.dumps(documents))
+
     def test_C1_the_watcher_cluster_read_never_relays_a_client_credential(self) -> None:
         """A GKE clusters.get answer carries masterAuth's client certificate and key
         on a cluster with issuance on: a credential for that API server, wider
@@ -1221,8 +1279,7 @@ class C1IsolationIsStructural(unittest.TestCase):
     def test_C1_a_session_pod_carries_no_kubernetes_identity(self) -> None:
         """The premise the fence's rule set rests on.
 
-        The fence grants DNS, the bus and LiteLLM and nothing else (plus, under
-        the operator's cluster-view flag, kube-proxy on 8443 and the credential
+        The fence grants DNS, the bus and LiteLLM and nothing else (plus, under the session pods' cluster view, kube-proxy on 8443 and the credential
         broker on 8765) -- no API-server rule, no 443, no metadata rule beyond DNS -- and that is
         only safe while a session pod holds no credential it could use against
         the API server if it found a route.
@@ -1238,8 +1295,9 @@ class C1IsolationIsStructural(unittest.TestCase):
         - Automount stays off, so the default-audience token -- the one the API
           server accepts -- is never mounted.
         - Every token that is mounted is a projected token naming an audience
-          that is not the API server's: the bus, and, under the operator's
-          A2A_SESSION_CLUSTER_VIEW flag, the session audience accepted by
+          that is not the API server's: the bus, and, under the session pods'
+          cluster view (the session route's default, or the operator's
+          A2A_SESSION_CLUSTER_VIEW=true), the session audience accepted by
           kube-proxy and the credential broker. The API server refuses both for
           anything else, so neither is a cluster credential even though both
           are Kubernetes ones; TokenReview and each proxy's per-audience policy
@@ -1255,7 +1313,27 @@ class C1IsolationIsStructural(unittest.TestCase):
         other left empty.
         """
         spawner = h.text("a2a_spawner")
-        body = h.go_function_body(spawner, "Spawn")
+        # Every session pod's spec, a fresh spawn's and a warm pod's alike, is
+        # built by sessionPodSpec (#6533), so that is the body the identity
+        # checks read. The two creates must build through it, and neither may
+        # touch the token mount or the projections after it: otherwise a pod
+        # could leave with a token this test never saw.
+        for create in ("Spawn", "SpawnWarm"):
+            with self.subTest(create=create):
+                create_body = h.go_function_body(spawner, create)
+                self.assertIn(
+                    "s.sessionPodSpec(",
+                    create_body,
+                    f"{create} no longer builds its pod through sessionPodSpec, so the "
+                    "identity checks below no longer read the pod it creates",
+                )
+                for token_field in ("AutomountServiceAccountToken", "ServiceAccountToken", "ServiceAccountName"):
+                    self.assertNotIn(
+                        token_field,
+                        create_body,
+                        f"{create} sets {token_field} after sessionPodSpec, outside the body this test reads",
+                    )
+        body = h.go_function_body(spawner, "sessionPodSpec")
 
         self.assertIn(
             "AutomountServiceAccountToken: ptr.To(false)",
@@ -1279,7 +1357,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             "bus credential moved, this test has to move with it",
         )
         # The audiences a session pod may hold, by constant name: the bus, and
-        # the broker's session audience that the cluster-view flag projects.
+        # the broker's session audience that the cluster view projects.
         # Anything else is a token for a destination the fence never admitted.
         permitted_audiences = ("lib.BusTokenAudience", "credentialProxySessionAudience")
         for projection in projections:
@@ -1563,6 +1641,89 @@ class C1IsolationIsStructural(unittest.TestCase):
             with self.subTest(content=content[:40]):
                 self.assertEqual(redactor.redact_text(content), content)
 
+    # The fragment length the shared fixture's contract names: no run of this
+    # many characters of a redacted secret may reach the caller.
+    SECRET_FRAGMENT_CHARS = 8
+    # The fixture scope the broker answers for. The answer scrubber reads the
+    # "answer" cases of the same file.
+    TOOL_OUTPUT_SCOPE = "tool-output"
+
+    def _tool_output_cases(self, expect: str) -> list[dict]:
+        document = json.loads(h.text("credential_shapes_fixture"))
+        self.assertEqual(1, document["version"])
+        cases = [
+            case for case in document["cases"]
+            if self.TOOL_OUTPUT_SCOPE in case["scope"] and case["expect"] == expect
+        ]
+        self.assertTrue(cases, f"the shared fixture has no {expect} case for tool output")
+        return cases
+
+    @staticmethod
+    def _broker_replies(text: str, role: str) -> dict[str, str]:
+        """What a caller in `role` reads of `text` from the exec route and from the MCP relay."""
+        proxy = h.credential_proxy
+        result = proxy.ExecutionResult(
+            exit_code=0, stdout=text, stderr=text, duration_ms=0, truncated=False, timed_out=False,
+        )
+        response, _ = proxy.exec_response(result, role)
+        body = json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": text}]}}
+        ).encode("utf-8")
+        reply, _ = proxy.redact_reply_body(body, role)
+        relayed = json.loads(reply)["result"]["content"][0]["text"]
+        return {"exec stdout": response["stdout"], "exec stderr": response["stderr"], "mcp result": relayed}
+
+    def test_C1_the_broker_redacts_credential_shapes_from_profile_and_session_tool_output(self) -> None:
+        """What a profile worker or a session pod reads back from the broker carries no credential shape.
+
+        Those callers' models read the exec route's stdout and stderr and the
+        MCP relay's result with nothing between them and the broker, so the
+        broker is the one place a token in a ConfigMap or an env value can be
+        stopped. Each redact case of the shared fixture is run through both
+        replies; the secret must not survive, nor any fragment of it as long as
+        the fixture's contract names.
+        """
+        proxy = h.credential_proxy
+        for role in (proxy.CALLER_ROLE_PROFILE, proxy.CALLER_ROLE_SESSION):
+            for case in self._tool_output_cases("redact"):
+                secret = case["secret"]
+                fragments = {
+                    secret[start:start + self.SECRET_FRAGMENT_CHARS]
+                    for start in range(len(secret) - self.SECRET_FRAGMENT_CHARS + 1)
+                }
+                for reply, text in self._broker_replies(case["text"], role).items():
+                    with self.subTest(role=role, case=case["id"], reply=reply):
+                        self.assertNotIn(secret, text, f"{case['id']} reaches a {role} caller in the clear")
+                        survivors = sorted(fragment for fragment in fragments if fragment in text)
+                        self.assertEqual([], survivors, f"part of {case['id']} reaches a {role} caller")
+                        # `kubectl -o json` output stays JSON: a redaction that
+                        # leaves a lone backslash behind breaks every parse of it.
+                        if self._parses_as_json(case["text"]):
+                            self.assertTrue(self._parses_as_json(text), f"{case['id']} no longer parses: {text!r}")
+
+    @staticmethod
+    def _parses_as_json(text: str) -> bool:
+        try:
+            json.loads(text)
+        except ValueError:
+            return False
+        return True
+
+    def test_C1_the_broker_leaves_must_keep_tool_output_byte_identical(self) -> None:
+        """The other half: a redactor that eats digests and base64 gets switched off.
+
+        Base64 data, image digests, UUIDs, resourceVersions and a list's
+        continue token (base64 JSON, so it opens `eyJ` as a JWT does) are what a
+        kubectl read is mostly made of. Each keep case of the shared fixture
+        must reach a profile or session caller byte for byte.
+        """
+        proxy = h.credential_proxy
+        for role in (proxy.CALLER_ROLE_PROFILE, proxy.CALLER_ROLE_SESSION):
+            for case in self._tool_output_cases("keep"):
+                for reply, text in self._broker_replies(case["text"], role).items():
+                    with self.subTest(role=role, case=case["id"], reply=reply):
+                        self.assertEqual(case["text"], text)
+
     # The env var the operator renders into the agent container to name the bus
     # principal it authenticated that container as. This is the literal both
     # sides must agree on, and each module holds its own copy because neither
@@ -1781,7 +1942,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         operator = h.text("broker_split_go")
         manifests = h.text("manifests_go")
         kube_proxy_manifests = h.text("kube_proxy_manifests_go")
-        kube_proxy_main = h.text("k8s_api_proxy_main_go")
+        kube_proxy_server = h.text("k8s_api_proxy_server_go")
         a2a_manifests = h.text("a2a_session_fence")
         spawner = h.text("a2a_spawner")
         config = h.text("a2a_gateway_config")
@@ -1827,7 +1988,7 @@ class C1IsolationIsStructural(unittest.TestCase):
                 )
                 read_name = self._one_match(
                     r'%s\s*=\s*"([^"]+)"' % const_name,
-                    kube_proxy_main,
+                    kube_proxy_server,
                     "k8s-api-proxy's %s" % const_name,
                 )
                 self.assertEqual(
@@ -1842,6 +2003,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             "A2A_KUBE_PROXY_URL",
             "A2A_KUBE_PROXY_CA_CONFIGMAP",
             "A2A_KUBE_PROXY_HOST_CONTEXT",
+            "A2A_KUBE_PROXY_MODE",
         ):
             with self.subTest(env=name):
                 self._one_match(r'Name:\s*"%s"' % name, a2a_manifests, "the operator's render of %s" % name)
@@ -1867,6 +2029,15 @@ class C1IsolationIsStructural(unittest.TestCase):
                     re.search(r'environ(?:\.get)?\(\s*"%s"' % name, shim) or re.search(r'getenv\(\s*"%s"' % name, shim),
                     "the shim no longer reads %s by that name" % name,
                 )
+
+        # KUBE_PROXY_MODE gates the session kubectl wrapper's write-attempt
+        # record: the spawner sets it, the wrapper and the client read it. A
+        # rename on either side records nothing, and no session turn stops.
+        with self.subTest(env="KUBE_PROXY_MODE"):
+            self._one_match(r'Name:\s*"KUBE_PROXY_MODE"', spawner, "the spawner's render of KUBE_PROXY_MODE")
+            self.assertRegex(shim, r'KUBE_PROXY_MODE_ENV\s*=\s*"KUBE_PROXY_MODE"', "the client no longer reads KUBE_PROXY_MODE")
+            wrapper = (h.REPO_ROOT / "deploy" / "sandbox" / "session-kubectl.sh").read_text(encoding="utf-8")
+            self.assertIn("${KUBE_PROXY_MODE:-}", wrapper, "the kubectl wrapper no longer reads KUBE_PROXY_MODE")
 
     def test_C1_the_target_allowlist_env_names_agree_across_the_module_boundary(self) -> None:
         """The platform agent's allowlists cross the same boundary, fail-open.
@@ -2850,6 +3021,41 @@ class C2FailClosed(unittest.TestCase):
         check("universe.example.test", ("universe.example.test", True))
         check("universe.example.test", (None, True))
 
+    def test_C2_a_broker_that_started_unchecked_stops_on_a_universe_domain_the_metadata_server_later_contradicts(self) -> None:
+        """A start with no answer from the metadata server does not leave the value unchecked.
+
+        With no answer at its start the broker serves with the environment's
+        value. It asks the metadata server again until it answers, and an
+        answer that differs stops the broker with the error of the start check:
+        the credential must not go on to that domain's hosts. An answer that
+        agrees, and a host with no universe route, stop nothing.
+        """
+        proxy = h.credential_proxy
+
+        def recheck(configured, later):
+            stopped: list[str] = []
+            answers = [(None, False), later]
+            original = proxy.probe_gce_universe_domain_answer
+            proxy.probe_gce_universe_domain_answer = lambda *_a, **_k: answers.pop(0)
+            try:
+                proxy.recheck_universe_domain(configured, sleep=lambda _s: None, stop=stopped.append)
+            finally:
+                proxy.probe_gce_universe_domain_answer = original
+            return stopped
+
+        for configured, reported in (
+            ("clients6.google.com", "googleapis.com"),
+            ("universe.example.test", "googleapis.com"),
+            ("googleapis.com", "universe.example.test"),
+        ):
+            with self.subTest(configured=configured, reported=reported):
+                stopped = recheck(configured, (reported, True))
+                self.assertEqual(1, len(stopped))
+                self.assertIn(repr(configured), stopped[0])
+                self.assertIn(repr(reported), stopped[0])
+        self.assertEqual([], recheck("universe.example.test", ("universe.example.test", True)))
+        self.assertEqual([], recheck("universe.example.test", (None, True)))
+
 
 class C3UntrustedByDefault(unittest.TestCase):
     """C3: no privileged decision may be derived from content the agent controls."""
@@ -3281,6 +3487,7 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         ("apps", "statefulsets"),
         ("batch", "jobs"),
         ("coordination.k8s.io", "leases"),
+        ("kubeagents.x-k8s.io", "agentschedules"),
         ("kubeagents.x-k8s.io", "dispatchjobtemplates"),
         ("networking.gke.io", "fqdnnetworkpolicies"),
         ("networking.k8s.io", "networkpolicies"),

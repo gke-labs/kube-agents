@@ -116,9 +116,11 @@ keeps the repetition on rung 2: an unchecked safeguard isn't weather. The wait i
 
 **Rung 3's signals are what the fixtures proved are populated** — `status == "success"`, a
 non-empty `trajectory`, `tokens.total > 0`, and `latency > 0`. One exception to the token signal:
-a record the harness's inject transport produced carries a null total when the gateway reports
-no usage for the chain (a gateway older than the probe's `usage` field, or turns that published
-none). The harness keeps that total null even when the delegated workers billed, so the rung
+a record the harness's inject transport produced carries a null total when the harness holds
+no usage for the chain (the gateway reported none, as a gateway older than the probe's `usage`
+field or turns that published none do, or the harness made no usage read after the terminal, or
+got none from it).
+The harness keeps that total null even when the delegated workers billed, so the rung
 never passes on the workers' spend alone; its liveness signal is the executor's own events instead — a trajectory entry named
 `a2a.status-update` whose `args.final` is true (the task ended) or whose `args.state` is `working`
 (the executor spawned the persona; a task the harness cancelled at its budget has no final entry)
@@ -220,7 +222,19 @@ than one task, a pushed-report replay's, needs a clean marker per task), since g
 it could fail a call that happened or pass a safeguard over one. One exception runs the other way:
 a `none`-wrapped check ("this tool was never called", `CaseSpec.negated_trace_blind_checks`) that
 _failed_ on a record carrying the marker stays graded whatever the loss, because the trace shows
-the forbidden call and a loss cannot unmake it; rung 1 blocks on it as on the api transport. The worker
+the forbidden call and a loss cannot unmake it; rung 1 blocks on it as on the api transport. A
+trace with no loss can still hold a call whose executor sent no input (the core-agent executor
+publishes none): the transport writes it with empty args and `input_absent: true`, and counts it on
+the marker, not as a loss. An entry with a router-scope `arguments` leaf naming that call's tool
+(`CaseSpec.trace_argument_checks`, compound or not) is set aside when the empty args could have
+changed its grade, since they match no pattern: a positive entry that failed, a `none`-wrapped one
+that passed, and one with both kinds of leaf that passed or failed; an error stays graded. Such an
+entry can carry the only grade of the answer (a phrase beside the call in one compound), so when any
+objective is set aside this way, every other objective of the repetition that passed is too, and
+the repetition can't pass on what remains (an uncertain safeguard alone sweeps nothing, and an entry
+another rule already set aside makes nothing uncertain); an objective that failed or errored outside that set stays
+graded, since the empty args can't have flipped it, and with nothing left the repetition reports not
+graded on the transport. Safeguards the empty args can't flip still grade. #7453 tracks a precise version that re-grades the entry instead. The worker
 half is keyed on what the record carries (`_inject_workers_carried()`). The delegation wait for
 this path reads the workers' calls from the pod and puts them on the trajectory tagged with their
 profile, and the harness writes a `harness_worker_capture_gaps` entry when that read could not
@@ -1156,7 +1170,8 @@ graded cases into `eval-verdict.md` under a PARTIAL banner and prints a cut-off 
 deliberately not a verdict line, so the Nightly report counts the cases and still calls the night
 truncated. The presubmit grades per case too and gets the same table on a deadline kill, holding
 the cases graded before the SIGTERM: on a presubmit or batch run the TERM trap stops the stackless
-units and scales LiteLLM to zero at once, since a cancelled run's verdict is discarded. Its store
+units, drops a cancellation marker under STATE_DIR so in-flight stack units skip judge scoring,
+and scales LiteLLM to zero at once, since a cancelled run's verdict is discarded. Its store
 stays read-only, as `PULL_NUMBER` and the viewer-only identity already guarantee.
 
 Whether the shared `prowjob-default-sa` or a dedicated identity should hold the bucket grants is

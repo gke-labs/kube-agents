@@ -271,7 +271,17 @@ func TestSlogAuditSink(t *testing.T) {
 				auditKeyUsername: "system:serviceaccount:agents:shell", auditKeyUID: "u1",
 				auditKeyGroups: []any{"system:serviceaccounts"}, auditKeyCache: "hit",
 			},
-			absent: []string{auditKeyAPIGroup, auditKeyNamespace, auditKeyName, auditKeyReason, auditKeyDryRun, auditKeyError},
+			absent: []string{auditKeyAPIGroup, auditKeyNamespace, auditKeyName, auditKeyReason, auditKeyDryRun, auditKeyError, auditKeyPartition, auditKeyAuthenticator},
+		},
+		{
+			name: "caller with a partition and its authenticator",
+			event: AuditEvent{
+				Caller:  &CallerIdentity{Username: "agent-1", Partition: "team-a", Authenticator: "jwt"},
+				Outcome: OutcomeForwarded, StatusCode: http.StatusOK,
+			},
+			wantLevel: "INFO",
+			want:      map[string]any{auditKeyUsername: "agent-1", auditKeyPartition: "team-a", auditKeyAuthenticator: "jwt"},
+			absent:    []string{auditKeyUID, auditKeyGroups},
 		},
 		{
 			name:      "refused",
@@ -285,6 +295,12 @@ func TestSlogAuditSink(t *testing.T) {
 			event:     AuditEvent{Outcome: OutcomeThrottled, StatusCode: http.StatusTooManyRequests},
 			wantLevel: "WARN",
 			want:      map[string]any{auditKeyOutcome: "throttled", auditKeyStatus: 429.0},
+		},
+		{
+			name:      "throttled by a caller's limit",
+			event:     AuditEvent{Outcome: OutcomeThrottled, Reason: ReasonCallerLongRunningLimit, StatusCode: http.StatusTooManyRequests},
+			wantLevel: "WARN",
+			want:      map[string]any{auditKeyOutcome: "throttled", auditKeyReason: "caller_long_running_limit", auditKeyStatus: 429.0},
 		},
 		{
 			name:      "unauthenticated",

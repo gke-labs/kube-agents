@@ -379,6 +379,18 @@ variable "litellm_service_account_id" {
   default     = "kubeagents-litellm-gsa"
 }
 
+variable "chat_service_account_id" {
+  description = "IAM service account ID for the dedicated Google Chat service account created in chat_project_id when enable_google_chat is true and chat_project_id differs from project_id. One fixed name per Chat project, so a second install targeting the same Chat project must set its own (CHAT_GSA_NAME in install.env, or TF_VAR_chat_service_account_id / chat_service_account_id in terraform.tfvars)."
+  type        = string
+  default     = "kubeagents-chat-gsa"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{4,28}[a-z0-9]$", var.chat_service_account_id))
+    error_message = "chat_service_account_id must be 6–30 lowercase letters, digits, or hyphens, starting with a letter and ending with a letter or digit."
+  }
+}
+
 variable "image_tag" {
   description = "Image tag for both the operator and the platform agent. Required because a checkout's Chart.yaml carries an appVersion placeholder that never matches a published image tag, so the chart's tag defaulting cannot work from a checkout. `latest` is fine for evaluation; set an `X.Y.Z` release tag for production."
   type        = string
@@ -652,6 +664,25 @@ variable "enable_google_chat" {
   description = "Provision the Google Chat backend (Pub/Sub topic and subscription, Chat APIs) and enable the CR's googleChat integration with the created topic/subscription."
   type        = bool
   default     = false
+}
+
+variable "chat_project_id" {
+  description = "GCP project hosting the Google Workspace Chat app and its Pub/Sub topic and subscription when enable_google_chat is true. Empty (default) uses project_id. When set to a different project (including one in another GCP organization), the composition enables the Chat, Workspace Add-ons, and Pub/Sub APIs there, creates a dedicated Chat service account (chat_service_account_id, default kubeagents-chat-gsa) in that project, grants the Platform Agent GSA roles/iam.serviceAccountTokenCreator on it, and binds the Pub/Sub subscription to it unless chat_manage_project is false."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.chat_project_id == "" || can(regex("^[a-z][a-z0-9-]{4,28}[a-z0-9]$", var.chat_project_id))
+    error_message = "chat_project_id must be empty or a valid GCP project ID (6–30 lowercase letters, digits, or hyphens, starting with a letter and ending with a letter or digit)."
+  }
+}
+
+variable "chat_manage_project" {
+  description = "Enable the Google Chat, Google Workspace Add-ons, and Pub/Sub APIs and provision the Pub/Sub topic, subscription, dedicated Chat service account (when chat_project_id differs from project_id), and IAM bindings in the Chat project when enable_google_chat is true. Set false when the installing identity cannot administer the Chat project and a project admin has provisioned them out of band."
+  type        = bool
+  default     = true
+  nullable    = false
 }
 
 variable "google_chat_allowed_users" {
@@ -993,7 +1024,7 @@ variable "enable_pubsub_platform" {
 }
 
 variable "enable_stockout_investigator" {
-  description = "Enable the GKE Stockout Investigator AgentPlugin (diagnoses autoscaler capacity failures and proposes GitOps PRs). Automatically enables pubsub_platform for alert ingress."
+  description = "Enable the GKE Stockout Investigator AgentPlugin (diagnoses autoscaler capacity failures and proposes GitOps PRs, or posts chat-only diagnostic reports without a GitOps repository). Automatically enables the `pubsub-platform` adapter (`AgentPlugin/pubsubplatform`) for alert ingress."
   type        = bool
   default     = false
 }
@@ -1014,6 +1045,39 @@ variable "stockout_pubsub_sink" {
   description = "Log sink name for GKE stockout alerts. Only used when enable_stockout_investigator is true."
   type        = string
   default     = "gke-stockout-alerts-sink"
+}
+
+variable "stockout_pubsub_sink_writer_identity_override" {
+  description = "The principal to grant roles/pubsub.publisher on the stockout topic, overriding the service-<project-number>@gcp-sa-logging.iam.gserviceaccount.com derived for the sink. Include the \"serviceAccount:\" prefix. Only used when enable_stockout_investigator is true. Because the publish grant precedes the sink, a project where Logging reports some other writer identity fails the sink's postcondition until this override moves the grant and check onto the identity Logging reported (data.google_project.stockout omits depends_on on required APIs so the derived identity stays known at plan time across API changes, and setting this override pins member statically too). Through the install.sh / upgrade.sh front doors, set it as TF_VAR_stockout_pubsub_sink_writer_identity_override in install.env rather than in terraform.tfvars (the front doors regenerate terraform.tfvars wholesale on every run). A hand-driven apply sets it in terraform.tfvars instead. Leave null unless an apply has told you to set it."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.stockout_pubsub_sink_writer_identity_override == null || var.stockout_pubsub_sink_writer_identity_override == "" || can(regex("^serviceAccount:.+@.+$", var.stockout_pubsub_sink_writer_identity_override))
+    error_message = "stockout_pubsub_sink_writer_identity_override must carry the \"serviceAccount:\" prefix, as writer_identity does. Leave it unset, or empty, to use the derived identity."
+  }
+}
+
+variable "stockout_pubsub_sink_drain_duration" {
+  description = "How long a destroy waits, after deleting the stockout sink, before removing the topic and the sink's publish grant. Only used when enable_stockout_investigator is true. Cloud Logging keeps exporting for some minutes after a sink is deleted, and an export that lands in that gap mails every project owner a sink configuration error. The 120s default is a chosen margin rather than a measured convergence time; raise it if the mail still arrives (apply first so time_sleep records the new destroy_duration in state before running destroy)."
+  type        = string
+  default     = "120s"
+
+  validation {
+    condition     = can(regex("^[0-9]+(\\.[0-9]+)?(ms|s|m|h)$", var.stockout_pubsub_sink_drain_duration))
+    error_message = "stockout_pubsub_sink_drain_duration must be a number followed by one of ms, s, m or h, e.g. 120s or 2m. time_sleep does not accept the multi-unit form (2m30s). An empty value is not the default: remove a blank TF_VAR_ line rather than exporting \"\"."
+  }
+}
+
+variable "stockout_pubsub_logging_identity_propagation_duration" {
+  description = "How long the apply waits, after asking Service Usage to mint the project's Logging service agent, before granting it publisher on the stockout topic. Only used when enable_stockout_investigator is true. A project that did not already have the agent cannot bind it the instant the call returns, so the wait is a timer keyed on both the minted identity and this duration. The 60s default is a chosen margin; raise it if the grant still fails with a missing service account, or lower it before the first apply that carries the wait on a project whose Logging agent already exists."
+  type        = string
+  default     = "60s"
+
+  validation {
+    condition     = can(regex("^[0-9]+(\\.[0-9]+)?(ms|s|m|h)$", var.stockout_pubsub_logging_identity_propagation_duration))
+    error_message = "stockout_pubsub_logging_identity_propagation_duration must be a number followed by one of ms, s, m or h, e.g. 60s or 2m. time_sleep does not accept the multi-unit form (1m30s). An empty value is not the default: remove a blank TF_VAR_ line rather than exporting \"\"."
+  }
 }
 
 variable "enable_drift_pubsub" {

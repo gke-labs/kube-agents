@@ -98,7 +98,6 @@ CHECKS_REVISION = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[
     :REVISION_DIGEST_CHARS
 ]
 
-KUBECONFIG_DIR = Path(os.environ.get("HERMES_HOME") or "/opt/data") / ".kubeconfigs"
 # The rc a refused kubeconfig directory stands for in the credentials
 # result: gcloud was not run through it, and the note is the error.
 KUBECONFIG_REFUSED_RC = 1
@@ -157,6 +156,11 @@ for _shared_dir in SHARED_SCRIPT_DIRS:
 import fleet_scope_args  # noqa: E402
 import collector_run  # noqa: E402
 import broker_admission  # noqa: E402
+import credential_proxy_client  # noqa: E402
+# The per-cluster kubeconfig directory: `credential_proxy_client.kubeconfig_dir`,
+# the one resolver ($KUBE_AGENTS_KUBECONFIG_DIR when set, else
+# `$HERMES_HOME/.kubeconfigs`), read once at import.
+KUBECONFIG_DIR = credential_proxy_client.kubeconfig_dir()
 from collect import declaration_for, indexed_workspace, release_declaration_for, release_declarations, workload_declarations  # noqa: E402
 
 # The scope this collector was handed, set by main from the scope flags.
@@ -303,13 +307,48 @@ REPLACED_POD_PATTERNS = {
     "StatefulSet": r"^{name}-[0-9]+$",
     "ReplicaSet": rf"^{{name}}-{K8S_GENERATED_CHARS}{{{{5}}}}$",
 }
+# The patterns above are the names of a controller with a short name. Kubernetes
+# cuts a generated name at 63 characters: the generator keeps at most 58 of the
+# base it is given -- `<replicaset>-`, which for a Deployment's pod is
+# `<deployment>-<hash>-` -- and appends its five with no separator. With a
+# ten-character hash, a Deployment named in 47 characters loses the hyphen
+# before the suffix, one of 48 ends `-55c6d97c65q5rw`, and from 57 no character
+# of the hash is left. No pattern above matches such a name, so the controller
+# was sized on its live pods alone, which is the defect the patterns exist to
+# prevent. `_cut_pod_pattern` builds the cut form.
+K8S_GENERATED_NAME_MAX = 63
+K8S_GENERATED_SUFFIX_CHARS = 5
+K8S_GENERATED_BASE_MAX = K8S_GENERATED_NAME_MAX - K8S_GENERATED_SUFFIX_CHARS
+# A pod-template-hash is the decimal form of a 32-bit number, re-encoded one
+# character for one from the alphabet above: ten characters at most, and only
+# the ten the digits map to. A name with room for more than a whole hash before
+# the cut has no cut form, which is what keeps `web` from claiming every
+# 63-character name that starts `web-`.
+POD_TEMPLATE_HASH_CHARS = "[4-9bcdf]"
+POD_TEMPLATE_HASH_MAX_CHARS = 10
+# How much of the hash a cut name must keep to tell this controller's pods from
+# a sibling's. `<name>-worker`, named in 58 characters or more, leaves pods that
+# start `<name>-w`. With one or two characters of hash to match, the start of a
+# tail such as `db` or `cache` passes for them; four characters of a ten-letter
+# alphabet with no vowel in it are no word. A tail that does start with four of
+# them (`c5d9`) still passes: nothing in a name tells it from a hash.
+CUT_NAME_HASH_MIN_CHARS = 4
+# The kinds in `REPLACED_POD_PATTERNS` whose pods the generator names, and
+# whether a pod-template-hash sits between the controller's name and the pod's
+# suffix.
+CUT_NAME_KINDS = {"Deployment": True, "ReplicaSet": False}
 # Alignment happens twice. The primary period buckets each container's raw
 # points before they are summed across the containers of a pod -- it has to
 # be short enough that a spike stays a spike, since a wide bucket averages
 # one away and understates the peak. The secondary pass then takes the max
 # across those buckets, which is the number we want, and collapses the
 # response to one point per pod: measured on a 137-pod cluster, one page and
-# 0.3s rather than ten pages and 3.3s, with both routes agreeing on all 137.
+# 0.3s rather than ten pages and 3.3s, with both routes agreeing on all 137
+# (measured with this period for CPU and memory).
+#
+# This is the period of the memory reads (the peak and the mean), where
+# `ALIGN_MAX` averages nothing. The averaging reason above is the CPU rate's,
+# and the CPU rate has its own period, `CPU_USAGE_ALIGNMENT_S`.
 USAGE_ALIGNMENT_S = 300
 MONITORING_SCOPE = "https://www.googleapis.com/auth/monitoring.read"
 CREDENTIAL_PROXY_URL_ENV = "CREDENTIAL_PROXY_URL"
@@ -342,6 +381,25 @@ POD_GROUP_BY_FIELDS = ["resource.labels.namespace_name", "resource.labels.pod_na
 MONITORING_CURL_PREFIX = 'curl -sG --oauth2-bearer "$(gcloud auth print-access-token)"'
 CPU_METRIC = "kubernetes.io/container/cpu/core_usage_time"
 MEM_METRIC = "kubernetes.io/container/memory/used_bytes"
+# The CPU peak's primary period. `ALIGN_RATE` averages the counter over its
+# bucket, so `USAGE_ALIGNMENT_S` reads a 45-second burst at the limit as 15%
+# of that limit. 60 seconds is the period the metric is sampled at; memory's
+# `ALIGN_MAX` averages nothing and keeps the wider bucket.
+#
+# The cost of the short bucket: the counter has about one sample per bucket,
+# so one bucket can take more than its share of a steady use and the next
+# one less, and the peak is the largest bucket of the window. Measured on a
+# workload held at a constant use by its limit, the peak reads up to about
+# 30% high at 60 seconds (about 5% at 300). The error has one direction: a
+# finding just under the bar can be missed and a proposed resize is larger;
+# no finding is wrong and no proposed cut is deeper.
+#
+# The same direction for a start burst: the read covers each pod's whole
+# series, its first hour too, so a pod that is at its limit for some tens of
+# seconds at its start reads that as the week's peak for seven days, where
+# the wider bucket averaged it away. Such a workload gets a larger target or
+# no finding in that time.
+CPU_USAGE_ALIGNMENT_S = 60
 # Cloud Monitoring's aggregation enums, as the query string spells them.
 ALIGN_RATE = "ALIGN_RATE"
 ALIGN_MAX = "ALIGN_MAX"
@@ -745,12 +803,7 @@ GENERATED_NAME_RE = re.compile(rf"^(?P<stem>.+?)(?:-{UUID_PATTERN})+$")
 # One member is a family: a spawner that keeps one instance alive has a new
 # name each run, which is the case where the finding's identity moves most.
 GENERATED_FAMILY_MIN_MEMBERS = 1
-# The longest name that Kubernetes generates for a pod. The ReplicaSet's name
-# and its hyphen are cut to this length less the five random characters, and
-# those follow at once: a pod of a 48-character member is
-# `<member>-55c6d97c65q5rw`, with no hyphen before its suffix.
-K8S_GENERATED_NAME_MAX = 63
-# What is left of a UUID that such a cut ended in.
+# What is left of a UUID that the cut at `K8S_GENERATED_NAME_MAX` characters ended in.
 UUID_PREFIX_PATTERN = (
     "(?:[0-9a-f]{8}-(?:[0-9a-f]{4}-(?:[0-9a-f]{4}-(?:[0-9a-f]{4}-[0-9a-f]{0,12}|[0-9a-f]{0,4})|[0-9a-f]{0,4})|[0-9a-f]{0,4})|[0-9a-f]{0,8})"
 )
@@ -774,8 +827,9 @@ FAMILY_POD_PATTERN = (
     rf"(?:-{UUID_PATTERN}(?:-{K8S_GENERATED_CHARS}*)?|(?:-{UUID_PATTERN})?-{UUID_PREFIX_PATTERN})"
     rf"{K8S_GENERATED_CHARS}{{5}})$"
 )
-# Labels that say where a family's template is, when each member carries the
-# same value. They go into the excerpt and never decide the family.
+# Labels that say where a family's template is, when each member with a
+# Deployment object in the dump carries the same value. They go into the
+# excerpt and never decide the family.
 FAMILY_POINTER_LABELS = (_MANAGED_BY_LABEL, "app.kubernetes.io/part-of", "helm.sh/chart")
 # Said in a family's excerpt when the run read no repository declaration: a week with no index
 # and a week with one can then name one Deployment in two ways. It is not a `limitations` line:
@@ -1335,11 +1389,12 @@ def _pod_series_params(
     primary: str, secondary: str, window_hours: int,
 ) -> dict:
     """The query `_read_pod_series` sends, less paging; its label renders the same dict."""
+    alignment_s = CPU_USAGE_ALIGNMENT_S if metric == CPU_METRIC else USAGE_ALIGNMENT_S
     return {
         "filter": f'metric.type="{metric}" AND {_cluster_filter(cluster, location)}' + (MEM_NON_EVICTABLE_FILTER if metric == MEM_METRIC else ""),
         "interval.startTime": start.strftime(MONITORING_TIME_FORMAT),
         "interval.endTime": now.strftime(MONITORING_TIME_FORMAT),
-        "aggregation.alignmentPeriod": f"{USAGE_ALIGNMENT_S}s",
+        "aggregation.alignmentPeriod": f"{alignment_s}s",
         "aggregation.perSeriesAligner": primary,
         "aggregation.crossSeriesReducer": REDUCE_SUM,
         "aggregation.groupByFields": POD_GROUP_BY_FIELDS,
@@ -2946,8 +3001,9 @@ def _generated_families(context: dict) -> dict[tuple[str, str], dict]:
     """`(namespace, Deployment name) -> family`, for each member of a family.
 
     A family is the Deployments of one namespace named `<stem>-<uuid>` with
-    one stem. Its `owner` and `labels` are what each member carries alike:
-    they tell a reader where the template is, and take no part in the grouping.
+    one stem. Its `owner` and `labels` are what each member with a Deployment
+    object in the dump carries alike: they tell a reader where the template
+    is, and take no part in the grouping. `unread` counts the other members.
 
     A live Deployment that has the stem's own name keeps that name, and the
     members then stay single: two findings may not share one identity.
@@ -2988,7 +3044,9 @@ def _generated_families(context: dict) -> dict[tuple[str, str], dict]:
         for stem, members in stems.items():
             if stem in lasting or len(members) < GENERATED_FAMILY_MIN_MEMBERS:
                 continue
-            metas = [deployments[member] for member in members]
+            # A member that only a pod names has no metadata here: it says nothing
+            # on what the members carry, so it does not hide what the others share.
+            metas = [deployments[member] for member in members if deployments[member]]
             owners = {_owner_key(meta.get("ownerReferences") or []) for meta in metas}
             owner = next(iter(owners)) if len(owners) == 1 else None
             labels = []
@@ -3003,6 +3061,7 @@ def _generated_families(context: dict) -> dict[tuple[str, str], dict]:
                 # either, and names no place to look.
                 "owner": f"{owner[0]}/{owner[1]}" if owner and not GENERATED_NAME_RE.match(owner[1]) else "",
                 "labels": labels,
+                "unread": len(members) - len(metas),
                 "no_index": no_index,
             }
             for member in members:
@@ -3071,7 +3130,9 @@ def _family_sentence(entry: dict, name: str, *, uncounted: int = 0) -> str:
     if family["labels"]:
         carried.append("carries " + " and ".join(f"`{label}`" for label in family["labels"]))
     if carried:
-        text += f" Each member {' and '.join(carried)}."
+        # The sentence speaks only for the members that the dump holds as a Deployment.
+        who = "Each member whose Deployment this audit read" if family["unread"] else "Each member"
+        text += f" {who} {' and '.join(carried)}."
     spread = _request_spread(entry["pods"])
     if spread:
         text += f" The members declare different requests ({spread} per pod), and the figures above take the hottest pod of any member."
@@ -3274,8 +3335,46 @@ def _live_pod_owners(context: dict) -> dict[tuple[str, str], tuple[str, str]]:
     return owners
 
 
+def _cut_pod_pattern(kind: str, name: str) -> tuple[re.Pattern, bool] | None:
+    """This controller's pod names that Kubernetes cut at 63 characters, and whether they are its own alone.
+
+    None for a kind the generator does not name and for a name too short to be
+    cut. Otherwise the pattern, by how much of the base `<name>-<hash>-`
+    (`<name>-` for a bare ReplicaSet) fits in its 58 characters:
+
+    - `<name>-` fits: the name, its hyphen, as much of the hash as fits (none
+      of it, where `<name>-` fills the 58), then the five. Deployment only, and
+      only when the room is no more than a hash can fill.
+    - `<name>-` runs past the 58: the first 58 characters of it, then the five.
+
+    The flag is whether `CUT_NAME_HASH_MIN_CHARS` of the hash are left. Short of
+    that, another controller whose name starts the same way leaves pods of the
+    same shape -- every `<name>-<tail>` Deployment, Job or DaemonSet once no
+    hash is left -- and nothing in a gone pod's name says whose it was.
+    `_observed_pod_keys` decides what a name like that may count for.
+    """
+    hashed = CUT_NAME_KINDS.get(kind)
+    if hashed is None:
+        return None
+    head = f"{name}-"
+    hash_room = K8S_GENERATED_BASE_MAX - len(head)
+    suffix = f"{K8S_GENERATED_CHARS}{{{K8S_GENERATED_SUFFIX_CHARS}}}"
+    if hash_room < 0:
+        return re.compile(rf"^{re.escape(head[:K8S_GENERATED_BASE_MAX])}{suffix}$"), False
+    if not hashed or hash_room > POD_TEMPLATE_HASH_MAX_CHARS:
+        return None
+    pattern = re.compile(rf"^{re.escape(head)}{POD_TEMPLATE_HASH_CHARS}{{{hash_room}}}{suffix}$")
+    return pattern, hash_room >= CUT_NAME_HASH_MIN_CHARS
+
+
+def _measured_on_every_dimension(series: Any, keys: list[tuple[str, str]]) -> bool:
+    """Whether these pods, between them, have a figure on every dimension the read reports."""
+    values = [value if isinstance(value, tuple) else (value,) for value in map(series.get, keys) if value is not None]
+    return bool(values) and all(any(value[index] is not None for value in values) for index in range(len(values[0])))
+
+
 def _observed_pod_keys(
-    entry: dict, kind: str, name: str, metric_keys: Any, live_owners: dict
+    entry: dict, kind: str, name: str, metric_keys: Any, live_owners: dict, *, shared_names: bool = False
 ) -> tuple[list[tuple[str, str]], int]:
     """Every pod of this controller the metric read saw, live or since replaced.
 
@@ -3297,6 +3396,21 @@ def _observed_pod_keys(
     that the sizing checks skipped is live, not replaced. And a controller kind absent
     from `REPLACED_POD_PATTERNS` is not widened at all, because a bare `Pod` and
     the kinds this does not model name their pods by rules this does not know.
+
+    A cut name that another controller's pod can also carry is read for each
+    controller it fits, on two conditions. The caller asks for it
+    (`shared_names`), which is for a check where a higher figure withholds a
+    proposal or makes it smaller, never one where it makes the finding or
+    enlarges a number the finding writes. And this controller's live pods are
+    measured on every dimension, so the borrowed figure can raise what the
+    controller measured and never stand in for it. Such a pod sits in `keys`
+    and not in `replaced_count`: whose it was is not known, so it may not
+    widen the window the excerpt claims.
+
+    That paragraph is for a single controller. A family (`entry["family"]`)
+    reads its gone pods by `FAMILY_POD_PATTERN`, whose own rules are stated at
+    its definition: a name that fits is in `keys` and in `replaced_count`,
+    whatever `shared_names` says.
     """
     live = [(pod["ns"], pod["name"]) for pod in entry["pods"]]
     template = REPLACED_POD_PATTERNS.get(kind)
@@ -3304,23 +3418,27 @@ def _observed_pod_keys(
         return live, 0
     ns = entry["ns"]
     seen = set(live)
+    family = entry.get("family")
     # A family's pods carry a member's UUID before the two generated segments,
     # and a member that is gone left its series under such a name.
-    pattern = re.compile(
-        FAMILY_POD_PATTERN % {"stem": re.escape(name)} if entry.get("family") else template.format(name=re.escape(name))
-    )
-    extra = [
-        key
-        for key in metric_keys
-        if key not in seen
-        and key[0] == ns
-        and pattern.match(key[1])
+    pattern = re.compile(FAMILY_POD_PATTERN % {"stem": re.escape(name)} if family else template.format(name=re.escape(name)))
+    # A family reads its gone pods with `FAMILY_POD_PATTERN` and takes no cut
+    # form by the stem's name: that form is for the pods of a Deployment named
+    # as the stem. The limits of a family's pattern are stated at its definition.
+    cut_pattern, own_alone = (None, False) if family else (_cut_pod_pattern(kind, name) or (None, False))
+    borrow = cut_pattern is not None and not own_alone and shared_names and _measured_on_every_dimension(metric_keys, live)
+    own, shared = [], []
+    for key in metric_keys:
         # A pod still in the dump is not replaced, whoever owns it: another
         # controller's, or this one's that the sizing checks skipped (under an
         # hour old, terminating, Pending).
-        and key not in live_owners
-    ]
-    return live + sorted(extra), len(extra)
+        if key in seen or key[0] != ns or key in live_owners:
+            continue
+        if pattern.match(key[1]) or (own_alone and cut_pattern.match(key[1])):
+            own.append(key)
+        elif borrow and cut_pattern.match(key[1]):
+            shared.append(key)
+    return live + sorted(own) + sorted(shared), len(own)
 
 
 def _with_uncounted_member_pods(
@@ -3631,7 +3749,7 @@ def check_overrequest(context: dict, usage_peaks: dict, *, now: datetime, autopi
         replicas = len(entry["pods"])
         guaranteed = _is_guaranteed(entry)
 
-        keys, replaced = _observed_pod_keys(entry, kind, name, usage_peaks, live_owners)
+        keys, replaced = _observed_pod_keys(entry, kind, name, usage_peaks, live_owners, shared_names=True)
         # A family's gone pods are found by name, and such a name can be another workload's. A pod
         # like that must not be the one witness: the family's own pods (`keys` starts with them)
         # are measured first.
@@ -4145,7 +4263,7 @@ def check_idle_workload(
             continue
         replicas = len(entry["pods"])
 
-        keys, replaced = _observed_pod_keys(entry, kind, name, usage_peaks, live_owners)
+        keys, replaced = _observed_pod_keys(entry, kind, name, usage_peaks, live_owners, shared_names=True)
         # Same guard as §3.1, and it matters more here. Zero is the most idle a
         # workload can read, and an unmeasured controller would read as zero on
         # both dimensions -- so without this, a metrics agent down on one node

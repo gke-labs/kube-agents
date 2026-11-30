@@ -507,5 +507,165 @@ class KccCollectorSoulRoutingTest(unittest.TestCase):
         self.assertIn("could not be read or is unserved/unestablished", cluster_soul)
 
 
+class KubeDnsAutoscalingDiagnosticsTest(unittest.TestCase):
+    """Pins #5736 DNS autoscaling and NodeLocal DNSCache diagnostics across cluster and platform skills."""
+
+    def test_service_connectivity_diagnoses_kube_dns_autoscaler_and_nodelocal(self):
+        for rel in (
+            "agents/cluster/skills/service-connectivity/SKILL.md",
+            "agents/cluster/persona/skills/service-connectivity/SKILL.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            for expected in (
+                "lookup ... i/o timeout",
+                "Temporary failure in name resolution",
+                "SERVFAIL",
+                "Deployment/kube-dns",
+                "Deployment/kube-dns-autoscaler",
+                "ConfigMap/kube-dns-autoscaler",
+                "--ignore-not-found",
+                "nodesPerReplica",
+                "coresPerReplica",
+                "preventSinglePointFailure",
+                "includeUnschedulableNodes",
+                "DaemonSet/node-local-dns",
+                "kubectl top pods -n kube-system -l k8s-app=kube-dns",
+                "autopilot,networkConfig.dnsConfig,addonsConfig.dnsCacheConfig",
+                "GKE 1.36+",
+                "capped at `500`",
+                "NodeLocal DNSCache",
+                "CLOUD_DNS",
+                "do **not** propose `ConfigMap/kube-dns-autoscaler` edits",
+                "169.254.20.10",
+                "169.254.169.254",
+            ):
+                self.assertIn(expected, content, f"{rel} missing {expected!r}")
+
+    def test_triage_scan_soul_router_and_session_persona_do_not_skip_kube_system_for_dns(self):
+        cluster_soul = (REPO_ROOT / "agents/cluster/SOUL.md").read_text(encoding="utf-8")
+        section = cluster_soul[cluster_soul.index("## 3. Skill Discovery") : cluster_soul.index("## 4.")]
+        self.assertIn("DNS resolution symptoms", section)
+        self.assertIn("service-connectivity", section)
+
+        session_persona = (REPO_ROOT / "a2a/persona/session/persona.md").read_text(encoding="utf-8")
+        self.assertIn("DNS resolution timeouts", session_persona)
+        self.assertIn("kube-dns", session_persona)
+
+        for rel in (
+            "agents/cluster/skills/workload-triage-scan/SKILL.md",
+            "agents/cluster/persona/skills/workload-triage-scan/SKILL.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("DNS resolution symptoms", content, rel)
+            self.assertIn("kube-dns-autoscaler", content, rel)
+            self.assertIn("service-connectivity", content, rel)
+            step3 = content[content.index("3. If the scan ends") : content.index("4. Otherwise,")]
+            self.assertIn("do not stop on a healthy pod scan", step3, rel)
+            self.assertIn("system namespaces or DNS", step3, rel)
+
+        for rel in (
+            "agents/cluster/skills/gke-workload-troubleshooting/SKILL.md",
+            "agents/cluster/persona/skills/gke-workload-troubleshooting/SKILL.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("DNS resolution timeouts", content, rel)
+            self.assertIn("kube-dns-autoscaler", content, rel)
+            self.assertIn("node-local-dns", content, rel)
+
+    def test_gke_networking_appends_kube_dns_autoscaler_and_nodelocal_guidance(self):
+        for rel in (
+            "agents/platform/skills/gke-networking/SKILL.md",
+            "agents/platform/skill-overlays/gke-networking/append.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            for expected in (
+                "autopilot,networkConfig.dnsConfig,addonsConfig.dnsCacheConfig",
+                "ConfigMap/kube-dns-autoscaler",
+                "nodesPerReplica",
+                "coresPerReplica",
+                "preventSinglePointFailure",
+                "includeUnschedulableNodes",
+                '"max":100',
+                "capped at `500`",
+                "NodeLocal DNSCache",
+                "hostNetwork: false",
+                "hostNetwork: true",
+                "ClusterIP/32",
+                "addonsConfig.dnsCacheConfig.enabled",
+                "networkConfig.dnsConfig.clusterDns: CLOUD_DNS",
+                "until manually scaled to 0",
+            ):
+                self.assertIn(expected, content, f"{rel} missing {expected!r}")
+
+
+class WorkloadScalingVpaUnownedPodsAndSwapTest(unittest.TestCase):
+    """Pins #5738 VPA targetRef unowned-Pod and GKE node swap (KEP-2400) guidance across platform and cluster skills."""
+
+    def test_workload_scaling_skills_document_vpa_targetref_and_node_swap_constraints(self):
+        for rel in (
+            "agents/platform/skills/gke-workload-scaling/SKILL.md",
+            "agents/platform/skill-overlays/gke-workload-scaling/append.md",
+            "agents/cluster/skills/gke-workload-scaling/SKILL.md",
+            "agents/cluster/persona/skills/gke-workload-scaling/SKILL.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            for expected in (
+                "VerticalPodAutoscaler",
+                "targetRef",
+                "metadata.ownerReferences",
+                "InPlaceOrRecreate",
+                "KEP-2400",
+                "NodeSwap",
+                "LimitedSwap",
+                "swap disabled",
+                "OOMKilled",
+                "exitCode: 137",
+            ):
+                self.assertIn(expected, content, f"{rel} missing {expected!r}")
+
+
+class PlatformPluginSkillRoutingTest(unittest.TestCase):
+    @staticmethod
+    def _h2_section(markdown: str, heading: str) -> str:
+        marker = f"\n## {heading}\n"
+        start = markdown.index(marker) + 1
+        next_heading = markdown.find("\n## ", start + len(marker))
+        return markdown[start:] if next_heading == -1 else markdown[start:next_heading]
+
+    def test_platform_soul_loads_plugin_skills_before_delegating(self):
+        soul_text = (REPO_ROOT / "agents/platform/SOUL.md").read_text(encoding="utf-8")
+        agents_text = (REPO_ROOT / "agents/platform/AGENTS.md").read_text(encoding="utf-8")
+        chat_soul_text = (REPO_ROOT / "agents/chat/SOUL.md").read_text(encoding="utf-8")
+
+        soul_delegation = self._h2_section(soul_text, "6. Delegation & Cluster-Agent Lifecycle")
+        agents_delegation = self._h2_section(agents_text, "Delegation")
+        chat_routing = self._h2_section(chat_soul_text, "3. What Lives Behind You")
+
+        self.assertNotIn("the exception is a cluster that has no Cluster Agent", soul_delegation)
+        self.assertNotIn("non-alert scheduling or autoscaling failures", soul_delegation)
+        self.assertIn("observability gaps, scheduling or autoscaling failures", soul_delegation)
+        for section in (soul_delegation, agents_delegation):
+            self.assertIn("skill_view", section)
+            self.assertIn("GKE Scale-up Failure Alert", section)
+            self.assertIn("noScaleUp", section)
+            self.assertIn("gkestockoutinvestigator:gke-stockout-investigator", section)
+            self.assertIn("platform-scoped plugin skill", section)
+            self.assertIn("Cluster Agents lack platform-scoped plugins", section)
+        self.assertIn("gitops_preflight.py --list", agents_delegation)
+        self.assertIn("No GitOps repository is configured, so no pull request was opened.", agents_delegation)
+        self.assertIn(
+            "No pull request was opened because this request asked for diagnosis only; <repo> is registered if you want a remediation PR.",
+            agents_delegation,
+        )
+        self.assertIn("[next: open a remediation PR", agents_delegation)
+        self.assertIn("MANAGED: none usable", agents_delegation)
+        self.assertIn("GKE Scale-up Failure Alert", chat_routing)
+        self.assertIn("installed plugins:", chat_routing)
+        self.assertIn("gkestockoutinvestigator:gke-stockout-investigator", chat_routing)
+        self.assertIn("skill's report format", chat_routing)
+        self.assertIn("if `platform` does not list `gkestockoutinvestigator`", chat_routing)
+        self.assertIn("Cluster Agents do not have platform-scoped plugins", chat_routing)
+
+
 if __name__ == "__main__":
     unittest.main()

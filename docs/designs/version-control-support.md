@@ -908,7 +908,8 @@ whole requests anyway would make a clone of one repository wait on a publish of
 another for no property gained.
 
 `proposal-claim` is the one exception. `proposal-create` mints a one-time claim
-token with each answer that names its proposal, and the broker keeps it, with
+token with each answer that names its proposal, except an answer to the profile
+role, and the broker keeps it, with
 the proposal's url, number and repository, in an in-memory store under its own
 lock. The first `proposal-claim` that presents the token burns it, whatever the
 forge check then answers. A token lives 15 minutes, the window the forge check
@@ -919,7 +920,7 @@ proposal, which no caller-supplied field can prove.
 
 The broker checks what the create kept with the token, never a repository or
 number the caller sends. The claim answers 200 with `{url, number, title}` when
-the forge confirms the proposal: open, at that url, authored by this
+the forge confirms the proposal: open or already merged, at that url, authored by this
 credential, and created inside the window. It answers 404 `CLAIM_UNKNOWN` for a
 token that is unknown, already burned or expired, or whose `url` does not
 match. It answers 409 `CLAIM_NOT_CONFIRMED` when the forge check fails, 502
@@ -3643,6 +3644,9 @@ reservation.
   leased shared checkout this replaces for repository reads.
 - [`docs/designs/memory.md`](memory.md) — the document structure and the
   experiment format this follows.
+- [`docs/designs/pluggable-knowledge-backend.md`](pluggable-knowledge-backend.md) —
+  proposed broker and provider design for operational knowledge and agent output
+  stores, modeled on this seam.
 - [`docs/designs/live-test-lease.md`](live-test-lease.md) — how to take the
   install before validating any of this against it.
 - Issue #1154 — the GitLab/Bitbucket tracking issue.
