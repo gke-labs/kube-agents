@@ -17,5 +17,3 @@ first-run-report-on-demand
 # Added when the case joined the nightly with the image-pull-failing check: the
 # shortest chain then.
 obtainability-image-pull-failing
-# Added when the case joined the nightly (#6110): the shortest chain then.
-fleet-audit-scheduled-run-report-is-read
