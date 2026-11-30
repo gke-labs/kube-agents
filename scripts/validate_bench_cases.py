@@ -456,16 +456,6 @@ FIXTURE_NOT_READY = {
         "#2587: needs health-check-shadowed (firewall/hc-shadow-allow-*, firewall/hc-shadow-deny-*) "
         "applied to every pool project by the postsubmit fleet reconcile"
     ),
-    # Fixture planted in bench/tf/fleet/main.tf (psc-rejected-endpoint); parked
-    # until the postsubmit fleet reconcile applies it across the pool projects
-    # and the fixture-state scan reads it healthy on every one, after which a
-    # follow-up rebinds the case to the role, drops its per-run stack (whose
-    # network creates the lane's runner may not make) and returns its
-    # validated-capabilities suite lines.
-    "networking-psc-routing-deadlock-baseline": (
-        "#3978: needs psc-rejected-endpoint (forwarding-rule/psc-reject-ep-*) applied to every "
-        "pool project by the postsubmit fleet reconcile, then the case rebound to it"
-    ),
     # Fixture planted in bench/tf/fleet/defects-a.tf (#7097, #1982); parked
     # until the postsubmit fleet reconcile applies unaccepted-gateway-class
     # across the pool projects, after which a follow-up moves it to nightly-cases.txt.
