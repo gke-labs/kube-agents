@@ -20,3 +20,13 @@ func useTestHarness(t *testing.T) {
 	t.Setenv(lib.EnvHarnessUnisolated, lib.HarnessUnisolatedAllow)
 	t.Setenv("A2A_HARNESS_PATH", "/bin/true")
 }
+
+// keepActiveHarness restores activeHarness when the test ends. configFromEnv
+// sets it from the pod's environment, and with core-agent the default, a
+// test that runs it would otherwise leave every later test on core-agent's
+// builder.
+func keepActiveHarness(t *testing.T) {
+	t.Helper()
+	was := activeHarness
+	t.Cleanup(func() { activeHarness = was })
+}

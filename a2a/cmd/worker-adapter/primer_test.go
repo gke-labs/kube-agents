@@ -44,6 +44,8 @@ func TestConfigFromEnvCarriesThePrimer(t *testing.T) {
 	t.Setenv("TASK_ID", "task-env-contract")
 	t.Setenv("PROFILE", "chat")
 	t.Setenv("NATS_URL", "nats://127.0.0.1:1")
+	was := activeHarness
+	t.Cleanup(func() { activeHarness = was })
 	cfg, ok := configFromEnv(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if !ok {
 		t.Fatal("configFromEnv refused the minimal env")

@@ -358,6 +358,7 @@ func TestOriginSeqReadsThePodEnv(t *testing.T) {
 // an unset variable fail-open. configFromEnv exists so this reaches the real
 // mapping.
 func TestTheWorkerBinaryRequiresACapabilityUnlessExactlyFalse(t *testing.T) {
+	keepActiveHarness(t)
 	useTestHarness(t)
 	for _, tc := range []struct {
 		name  string
@@ -401,6 +402,7 @@ func TestTheWorkerBinaryRequiresACapabilityUnlessExactlyFalse(t *testing.T) {
 // the two executors sharing a security parser but not a validation is how the
 // pair drifts. Unset stays legitimate.
 func TestAMalformedAuthorityScopeRefusesToStart(t *testing.T) {
+	keepActiveHarness(t)
 	useTestHarness(t)
 	for _, tc := range []struct {
 		scope  string
@@ -452,6 +454,7 @@ func TestAMalformedAuthorityScopeRefusesToStart(t *testing.T) {
 // A2A_AUTHORITY_SCOPE — and why the rows below describe a hand-run harness
 // or a Deployment the operator did not render.
 func TestAMalformedPodNamespaceRefusesToStart(t *testing.T) {
+	keepActiveHarness(t)
 	useTestHarness(t)
 	for _, tc := range []struct {
 		namespace string
@@ -672,6 +675,7 @@ func TestAProfileWorkersBaseArgvLeavesToolsToThePersona(t *testing.T) {
 // persona's, which carries no delegate MCP server, so a listener would serve
 // a tool the harness is never told of.
 func TestAProfileWorkerBindsNoDelegateSocket(t *testing.T) {
+	keepActiveHarness(t)
 	useTestHarness(t)
 	t.Setenv("TASK_ID", "task-profile")
 	t.Setenv("PROFILE", "chat")
@@ -857,6 +861,7 @@ func TestTheClusterViewSessionHandsAChangeRequiringAskToPlatformWhole(t *testing
 // seconds, and the pod's ready file. Without the warm switch an empty TASK_ID
 // still refuses to start. The readiness subcommand answers from the file.
 func TestAWarmSessionPodStartsWithNoTaskID(t *testing.T) {
+	keepActiveHarness(t)
 	quiet := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	t.Setenv("TASK_ID", "")
 	t.Setenv("PROFILE", "chat")
