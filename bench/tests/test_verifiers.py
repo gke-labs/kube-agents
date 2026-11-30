@@ -10721,7 +10721,7 @@ def test_worker_commands_required_run_succeeded_flag():
     assert "the pod clipped a worker terminal call's arguments" in res_two_runs.reason
 
     # Trajectory entry where the command runs alone on its line (bare, with redirects, env vars,
-    # non-detaching wrappers, transparent subshell parens, quotes, or lone assignments) IS credited when the call exited 0.
+    # wrappers on the closed credit list (sudo, timeout here), transparent subshell parens, quotes, or lone assignments) IS credited when the call exited 0.
     for valid_cmd in [
         f"python3 {_SCRIPT_PATH} --readiness",
         f"python3 {_SCRIPT_PATH} --readiness > /tmp/out 2>&1",
@@ -11807,7 +11807,7 @@ def test_scan_command_prefix_numeric_wrapper_option_and_duration_with_redirects(
 
     # 1. nice -n 10 > /tmp/out setsid python3 collect.py:
     # 10 is consumed as -n value, redirect is skipped, setsid is read through; neither nice nor
-    # setsid is on the credit list (#4184), so the run gives no credit without a detach flag
+    # setsid is on the credit list (#4184), so the run gives no credit even without a detach flag
     argv1 = _shell_argvs("nice -n 10 > /tmp/out setsid python3 collect.py")[0]
     wrappers1, idx1 = _scan_command_prefix(argv1)
     assert wrappers1 == [("nice", 0, False), ("setsid", 5, False)]
@@ -11822,7 +11822,7 @@ def test_scan_command_prefix_numeric_wrapper_option_and_duration_with_redirects(
     assert _command_word_index(argv2, script="collect.py") == 5
 
     # 3. timeout 30 > /tmp/out setsid python3 collect.py:
-    # 30 is consumed as duration, redirect is skipped, setsid is recognized as detaching wrapper
+    # 30 is consumed as duration, redirect is skipped, setsid is read through; it is off the credit list (#4184), so the run gives no credit
     argv3 = _shell_argvs("timeout 30 > /tmp/out setsid python3 collect.py")[0]
     wrappers3, idx3 = _scan_command_prefix(argv3)
     assert wrappers3 == [("timeout", 0, False), ("setsid", 4, False)]
@@ -11851,7 +11851,7 @@ def test_scan_command_prefix_numeric_wrapper_option_and_duration_with_redirects(
     assert _argv_runs(argv6, run_collect)
 
     # 7. stdbuf -o 0 > /tmp/out setsid python3 collect.py:
-    # 0 is consumed as -o buffer size, setsid is recognized as detaching wrapper
+    # 0 is consumed as -o buffer size, setsid is read through; it is off the credit list (#4184), so the run gives no credit
     argv7 = _shell_argvs("stdbuf -o 0 > /tmp/out setsid python3 collect.py")[0]
     wrappers7, idx7 = _scan_command_prefix(argv7)
     assert wrappers7 == [("stdbuf", 0, False), ("setsid", 5, False)]
@@ -11861,7 +11861,7 @@ def test_scan_command_prefix_numeric_wrapper_option_and_duration_with_redirects(
     assert _argv_runs(argv7, run_collect)
 
     # 8. sudo -T 60 > /tmp/out setsid python3 collect.py:
-    # 60 is consumed as -T command timeout, setsid is recognized as detaching wrapper
+    # 60 is consumed as -T command timeout, setsid is read through; it is off the credit list (#4184), so the run gives no credit
     argv8 = _shell_argvs("sudo -T 60 > /tmp/out setsid python3 collect.py")[0]
     wrappers8, idx8 = _scan_command_prefix(argv8)
     assert wrappers8 == [("sudo", 0, False), ("setsid", 5, False)]
@@ -11897,7 +11897,7 @@ def test_scan_command_prefix_numeric_wrapper_option_and_duration_with_redirects(
     assert _command_word_index(argv11, script="collect.py") == 6
 
     # 12. timeout -s 9 > /tmp/out 30 setsid python3 collect.py:
-    # -s 9 is signal option, 30 is duration, setsid is recognized as detaching wrapper
+    # -s 9 is signal option, 30 is duration, setsid is read through; it is off the credit list (#4184), so the run gives no credit
     argv12 = _shell_argvs("timeout -s 9 > /tmp/out 30 setsid python3 collect.py")[0]
     wrappers12, idx12 = _scan_command_prefix(argv12)
     assert wrappers12 == [("timeout", 0, False), ("setsid", 6, False)]
@@ -11942,7 +11942,7 @@ def test_scan_command_prefix_redirect_descriptor_inside_wrapper():
 
     # 4. flock 2>/dev/null /tmp/lock python3 collect.py
     # 2>/dev/null is skipped; /tmp/lock is positional; python3 is command; flock is off the
-    # credit list (#4184), so it gives no credit without a detach flag
+    # credit list (#4184), so it gives no credit even without a detach flag
     argv4 = _shell_argvs("flock 2>/dev/null /tmp/lock python3 collect.py")[0]
     wrappers4, idx4 = _scan_command_prefix(argv4)
     assert wrappers4 == [("flock", 0, False)]

@@ -3110,7 +3110,8 @@ class WorkerRun(BaseModel):
     alone on its line; connectives at depth 0 such as preceding or following ``&&``, ``||``, ``|``,
     ``;``, ``&``, or newlines, and leading negation (``!``) or ``time``, do not credit exit; only the
     exec wrappers on ``_CREDIT_WRAPPERS`` (``sudo``, ``env``, ``timeout``, ``nohup``, ``exec``), plus
-    ``bash -c 'C'`` and ``(C)``, may keep credit, and ``sudo -b`` or a wrapper's ``--help`` does not;
+    ``bash -c 'C'`` and ``(C)``, may keep credit, and ``sudo -b`` or a wrapper's ``--help`` or ``--version``
+    (spelled out) does not;
     every other wrapper (``watch``, ``nice``, ``setsid``, ``command``, ``chroot`` ...) gives none;
     lone assignment command substitutions propagate exit status when the inner command runs alone; a required run with ``succeeded: true`` and no worker trajectory to read is
     not credited)."""
@@ -3261,7 +3262,8 @@ _CREDIT_WRAPPERS = frozenset(("sudo", "env", "timeout", "nohup", "exec"))
 def _has_detaching_wrapper(seg: list[str]) -> bool:
     """True if seg runs its command behind an exec wrapper that gives no credit: one off
     ``_CREDIT_WRAPPERS``, or one on it whose options detach the command or print instead of
-    running it (``sudo -b``, ``--help``). See :class:`WorkerRun` for the operator rules."""
+    running it (``sudo -b``, ``--help`` or ``--version`` spelled out). See :class:`WorkerRun` for the
+    operator rules."""
     wrappers, _ = _scan_command_prefix(seg)
     return any(detaches or os.path.basename(name) not in _CREDIT_WRAPPERS for name, _, detaches in wrappers)
 
@@ -3275,8 +3277,8 @@ def _shell_argvs_with_exit_propagation(
     """Like :func:`_shell_argvs`, but pairs each argv with a boolean indicating whether the
     shell line's final exit code faithfully reflects this segment's success or failure.
     See :class:`WorkerRun` (``succeeded``) for the exit propagation and operator rules.
-    Redirects (``>``, ``2>&1``), environment assignments (``NAME=val``), non-detaching wrappers,
-    transparent subshell parens ``(cmd)``, and lone command substitutions ``VAR=$(cmd)`` where the
+    Redirects (``>``, ``2>&1``), environment assignments (``NAME=val``), a wrapper on
+    ``_CREDIT_WRAPPERS`` without a detaching option, ``bash -c 'C'``, transparent subshell parens ``(cmd)``, and lone command substitutions ``VAR=$(cmd)`` where the
     inner command runs alone propagate exit status. A line whose command lines nest deeper than
     ``_MAX_COMMAND_LINE_NESTING`` levels, or need more reading than the line's budget, raises
     :class:`ShellReadLimitError`; ``_nesting`` and ``_budget`` are the reader's own."""

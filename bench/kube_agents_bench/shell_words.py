@@ -531,8 +531,10 @@ def _extract_shell_command_string(
 def _scan_command_prefix(
     argv: list[str],
 ) -> tuple[list[tuple[str, int, bool]], int | None]:
-    """Scan the wrapper prefix of an argv, tracking each exec wrapper and whether it detaches or
-    breaks exit propagation. Returns (wrappers, command_index), where wrappers is a list of
+    """Scan the wrapper prefix of an argv, tracking each exec wrapper and whether its options stop
+    its exit status from being the command's (``sudo -b``, an option sudo doesn't table, a spelled-out
+    ``--help``/``--version``). Whether a wrapper may keep a run's credit at all is
+    ``verifiers._CREDIT_WRAPPERS``. Returns (wrappers, command_index), where wrappers is a list of
     (wrapper_name, wrapper_index, detaches), and command_index is the index of the wrapped command word
     in argv, or None if no command word follows."""
     idx = 0
@@ -587,7 +589,7 @@ def _scan_command_prefix(
         # Whether this wrapper, though on the credit list (verifiers._CREDIT_WRAPPERS), runs the
         # command so its exit status says nothing about it: ``sudo -b`` (background), an option
         # sudo doesn't table, or a wrapper's ``--help``/``--version``. A wrapper off the list
-        # never credits, so its options carry no such bookkeeping.
+        # never credits, so beyond ``--help``/``--version`` its options are not tracked.
         detaches = False
 
         while idx < len(argv):

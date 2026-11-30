@@ -156,7 +156,7 @@ def test_collector_run_is_credited(command):
         f"python3 {COLLECT} compliance-audit 2>&1 | tee /opt/data/scratch/collect.log",
         f"python3 {COLLECT} compliance-audit 2>&1 | head -n 5",
         f"python3 {COLLECT} compliance-audit > out.json &",
-        # Inverted exit via ! or detaching wrappers are not credited under succeeded: true.
+        # Inverted exit via !, time, sudo -b, a detaching option, or a wrapper off the credit list is not credited under succeeded: true.
         f"time ! {COLLECT} compliance-audit",
         f"time python3 {COLLECT} compliance-audit",
         f"time -p python3 {COLLECT} compliance-audit",
