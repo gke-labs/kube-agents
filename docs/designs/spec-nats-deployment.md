@@ -174,7 +174,7 @@ Streams bind to the payload spec's subjects and topic classes:
 | :---------------- | :------------------- | :--------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `TASKS`           | `a2a.tasks.>`        | Age window W (72h dev default), `max_msgs_per_subject: 4096`, R3 | One durable per profile, held by the dispatcher, on `a2a.tasks.{profile}.*.in`, `MaxAckPending` ~50 per profile - per-profile consumers so one capped or crash-looping profile's unacked backlog cannot head-of-line block another profile's dispatch. `tasks/get` is an ephemeral replay of `…events` and `…supervisor` together, in stream order, never a consume; the supervisor's terminal has its own subject token since 9/9, and both match this stream's filter. |
 | `PROFILE_SUBMITS` | `a2a.submit.>`       | 72h, `max_msgs_per_subject: 1`, 1GiB (amended 10/28, #4121)      | The AgentProfile submissions. One durable per (profile, tier, kind), made only by the operator and read only by the dispatcher, which holds each submission for its task's life. A bus migration deletes and recreates them with the stream, and its restore reads them; the console holds direct get by subject, to show a profile task's prompt. `max_consumers` is the durables' allowance (64).                                                                      |
-| `DISPATCH_STOPS`  | `a2a.stop.>`         | 24h, `max_msgs_per_subject: 1`, 64MiB (amended 10/30, #3655)     | The gateway's stop records for AgentProfile tasks, one per task, written only by the gateway (its grant comes with #4127) and read by the dispatcher by subject, per profile it dispatches for. Outside `a2a.dispatch.`, because the dispatcher publishes there. No consumers. The browser credentials are denied it, and the dispatch subjects.                                                                                                                         |
+| `DISPATCH_STOPS`  | `a2a.stop.>`         | 24h, `max_msgs_per_subject: 1`, 64MiB (amended 10/30, #3655)     | The gateway's stop records for AgentProfile tasks, one per task, written only by the gateway and read by the dispatcher by subject, per profile it dispatches for. Outside `a2a.dispatch.`, because the dispatcher publishes there. No consumers. The browser credentials are denied it, and the dispatch subjects.                                                                                                                                                      |
 | `DIRECTORY`       | `a2a.agents.>`       | `max_msgs_per_subject: 1`, R3                                    | Last-value; the tombstone replaces the card                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `TOPICS-STATE`    | state-class topics   | `max_msgs_per_subject: 8`, no age limit, R3                      | Read latest-per-subject                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `TOPICS-JOURNAL`  | journal-class topics | `max_age: 30d`, R3                                               |                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
@@ -667,7 +667,11 @@ Layout:
   ephemerals. A replay's ordered consumer holds a slot for five seconds after the call
   returns, its inactive threshold, so the term counts what the replaying callers can hold
   in flight at once and one tail each; the callers that replay in a loop with nothing
-  between calls are named there as what the term does not size for. Amended 9/28: the
+  between calls are named there as what the term does not size for. The supervisor
+  cutoff's stored-time ephemerals (#6466; up to four per gateway or MCP server process, each
+  held about five seconds) are deliberately not in `a2aTasksReservedConsumersFor` and come
+  out of the stream's headroom: an existing `TASKS` stream can't grow to a wider reserve,
+  and the provision check would refuse it on the upgrade. Amended 9/28: the
   replay term scales with the bridge's worker count, which the render reads as
   `BRIDGE_CONCURRENCY` off `spec.deployment.sidecars` and, when the operator renders the
   bridge itself, off the operator's `A2A_BRIDGE_CONCURRENCY` setting, read by the same rule
@@ -788,8 +792,7 @@ Layout:
   ever forming. The topic-grant corollary that two edits
   travel together, applied to the fence. A second policy in the same amendment
   fences the session pods' egress (DNS, 4222 by label, LiteLLM - a spawned worker has no
-  other legitimate destination, save the credential broker on its one port when the
-  operator's `A2A_SESSION_CLUSTER_VIEW` flag is on; see `spec-mode-switch.md`). **Amended 9/8:** a session pod now carries a
+  other legitimate destination, save the credential broker on its one port under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it); see `spec-mode-switch.md`). **Amended 9/8:** a session pod now carries a
   ServiceAccount and a projected bus token, so the reason for the fence's shape changed
   while the fence did not. The kubelet delivers that token through a volume, so the
   credential arrives without the pod dialling anything, and this policy is what withholds
@@ -921,7 +924,7 @@ keeping its consumer-create wildcard on `TASKS` off the pre-created durables is 
 deny naming them. It uses the entry only at `A2A_GATEWAY_BUS_AUTH=token`; its static user
 stays until a release after that flip, so rolling back across it is the flag. **Amended 10/6:** the `AgentProfile` CRD adds two kinds of entry. The
 operator has one for itself, keyed on the manager's own ServiceAccount: publish on
-`a2a.agents.*` and direct-get on the directory, for the agent cards, plus its own inbox. Each
+`a2a.agents.*` and direct-get on the directory, for the agent cards, plus its own inbox. **Amended 11/26:** the operator's entry also carries `$JS.API.STREAM.INFO.TOPICS-STATE` and `$JS.API.STREAM.UPDATE.TOPICS-STATE` so the operator can append missing rendered subjects to `TOPICS-STATE` on upgrade while `provision` stays create-only. At the NATS layer, `STREAM.UPDATE.TOPICS-STATE` permits changing any `TOPICS-STATE` config field (including limits, retention, subject removal, and `RePublish` onto `a2a.tasks.>`); only `StreamPolicy.CheckSubjectAppend` in operator code holds the update to added subjects, accepted on the operator because it already renders the callout identity map. Each
 profile gets one narrowed entry, `narrowing: "profile"`, carrying the profile's name and topic
 grants and no subjects. The callout derives that profile pod's task subjects from the
 profile, and its consumer names and inbox from the attested pod name (see the subagent
@@ -1255,13 +1258,19 @@ process, with concurrent presentations of one token sharing one review; a failur
 never remembered, and the identity-map lookup is not cached, so a map change reaches the
 next connection as before. A reconnecting fleet therefore costs one review per distinct
 token per thirty seconds, its retries are free, and the log line for an authorized
-connection says whether its review was `fresh` or `cached`. Measured, not read off the
-code, by two tests in `a2a/authcallout`: `TestTheCalloutAnswersSixteenAuthorizationsAtOnce`
+connection says whether its review was `fresh` or `cached`. Three tests in
+`a2a/authcallout` measure the pool. `TestTheCalloutAnswersSixteenAuthorizationsAtOnce`
 connects sixty-four clients with distinct tokens to the operator's rendered server, holds
-every review until sixteen are in flight, and asserts the peak is exactly sixteen; and
-`TestSixtyFourCallbacksFinishInsideASecondSixteenAbreast` hands sixty-four requests to the
-handler directly with a 50ms review each and asserts every one is answered inside a
-second, sixteen abreast. Before this the
+every review until sixteen are in flight, and asserts the peak is exactly sixteen.
+`TestSixtyFourCallbacksAreDecidedInFourRoundsSixteenAbreast` starts sixty-four decisions
+with no server and no handler in front of them, holds every review, and releases the
+reviews one round at a time; it asserts that each round is exactly sixteen reviews, that
+no request waiting behind a held round is reviewed or answered, and that sixty-four
+requests take four rounds. `TestHandleReturnsBeforeTheDecisionIsMade` asserts that the
+handler returns while its request's review is still waiting. No test asserts a wall
+clock. Sixty-four connections answered inside a second at a 50ms review is derived from
+the four rounds, which are 200ms of review against 3.2s one at a time; what a decision
+costs outside its review is logged by the round test and has no bound. Before this the
 handler did its TokenReview inline and a replica answered one request at a time, and
 twelve A2A workers reconnecting per replica were enough to queue past the first-ping
 timer, each failed connect reconnecting and reviewing again; that outage was the

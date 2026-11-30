@@ -175,6 +175,7 @@ func agentProfileSpecPaths() []string {
 		p.Spec.AllowedTiers = []string{agentv1alpha1.AgentProfileTierRead}
 		p.Spec.Parameters = []agentv1alpha1.AgentProfileParameter{{Name: "cluster", Required: true}}
 		p.Spec.YieldToPinned = true
+		p.Spec.Delegates = true
 		p.Spec.Harness.Type = agentv1alpha1.AgentProfileHarnessClaudeCode
 	})
 	raw, _ := json.Marshal(p.Spec)
@@ -532,7 +533,8 @@ func TestAMalformedOperatorPrincipalRendersNoEntryAndFailsNothing(t *testing.T) 
 	}
 }
 
-// With them, its entry is the directory and its inbox, nothing else.
+// With them, its entry is the directory, TOPICS-STATE subject convergence, and
+// its inbox, nothing else.
 func TestTheOperatorsBusIdentityIsTheDirectoryAndNothingElse(t *testing.T) {
 	withOperatorBusPrincipal(t)
 	// With the dispatcher off: on, the operator also syncs the profiles'
@@ -546,7 +548,12 @@ func TestTheOperatorsBusIdentityIsTheDirectoryAndNothingElse(t *testing.T) {
 	if e.ServiceAccount != "system:serviceaccount:"+testOperatorNamespace+":"+testOperatorSA {
 		t.Errorf("serviceAccount = %q", e.ServiceAccount)
 	}
-	wantPub := []string{"a2a.agents.*", "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*"}
+	wantPub := []string{
+		"a2a.agents.*",
+		"$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
+		"$JS.API.STREAM.INFO.TOPICS-STATE",
+		"$JS.API.STREAM.UPDATE.TOPICS-STATE",
+	}
 	wantSub := []string{"_INBOX.operator.>"}
 	if !slices.Equal(e.Grants.Publish, wantPub) || !slices.Equal(e.Grants.Subscribe, wantSub) {
 		t.Errorf("grants = %+v, want publish %v subscribe %v", e.Grants, wantPub, wantSub)
@@ -619,11 +626,12 @@ func checkFixture(t *testing.T, path, rendered string) {
 // holds its hand-built envelope to the protocol.
 func TestTheAgentCardFixtureIsWhatTheOperatorRenders(t *testing.T) {
 	at := time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC)
-	// With declared parameters and yieldToPinned, so the a2a contract test
-	// can hold the routing fields' names to lib.AgentCard's.
+	// With declared parameters, yieldToPinned and delegates, so the a2a
+	// contract test can hold the routing fields' names to lib.AgentCard's.
 	card := desiredAgentCard(ptr.To(testAgentProfile("ns", "auditor", func(p *agentv1alpha1.AgentProfile) {
 		p.Spec.Parameters = []agentv1alpha1.AgentProfileParameter{{Name: "project", Required: true}, {Name: "location", Required: true}, {Name: "cluster", Required: true}}
 		p.Spec.YieldToPinned = true
+		p.Spec.Delegates = true
 	})))
 	body, err := renderDirectoryEnvelope("auditor", &card, at, "000000000000000000000000")
 	if err != nil {
@@ -1583,10 +1591,17 @@ func TestTheCardCarriesWhatTheGatewayRoutesOn(t *testing.T) {
 		p.Spec.ClusterRef = &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p", Location: "us-central1", Cluster: "a"}
 		p.Spec.Parameters = []agentv1alpha1.AgentProfileParameter{{Name: "namespace"}}
 		p.Spec.YieldToPinned = true
+		p.Spec.Delegates = true
 	})
 	card := desiredAgentCard(&p)
 	if !card.YieldToPinned {
 		t.Error("yieldToPinned didn't reach the card")
+	}
+	if !card.Delegates {
+		t.Error("delegates didn't reach the card")
+	}
+	if desiredAgentCard(ptr.To(testAgentProfile("ns", "plain"))).Delegates {
+		t.Error("a profile without spec.delegates has a card that delegates")
 	}
 	if !slices.Equal(card.Tiers, []string{"read", "unattended"}) {
 		t.Errorf("tiers = %v", card.Tiers)

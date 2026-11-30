@@ -7,6 +7,7 @@ dump, a truncated one, one cluster's get-credentials failing under
 parallelism, and both never reading as a shorter candidate list.
 """
 
+import ast
 import base64
 import errno
 import hashlib
@@ -26,6 +27,7 @@ import types
 import unittest
 from contextlib import contextmanager, redirect_stderr
 from datetime import datetime, timedelta, timezone
+import argparse
 from unittest import mock
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
@@ -4939,6 +4941,585 @@ class TestIngressGatewayHealthcheckMismatch(unittest.TestCase):
         )
 
 
+def cluster_node(name, pool="default-pool", taints=None, labels=None):
+    doc = {
+        "kind": "Node",
+        "metadata": {"name": name, "labels": {"cloud.google.com/gke-nodepool": pool, **(labels or {})}},
+        "spec": {},
+    }
+    if taints:
+        doc["spec"]["taints"] = taints
+    return doc
+
+
+def node_agent(
+    name="cni-shaped-agent",
+    ns="seeded-shapes",
+    *,
+    host_network=True,
+    host_paths=("/etc/cni/net.d",),
+    tolerations=None,
+    node_selector=None,
+    affinity=None,
+    labels=None,
+    annotations=None,
+    status=None,
+    capabilities=(),
+):
+    spec = {"containers": [{"name": "agent", "image": "registry.k8s.io/pause:3.10"}]}
+    if capabilities:
+        spec["containers"][0]["securityContext"] = {"capabilities": {"drop": ["ALL"], "add": list(capabilities)}}
+    if host_network:
+        spec["hostNetwork"] = True
+    if host_paths:
+        spec["volumes"] = [{"name": f"host-{i}", "hostPath": {"path": p}} for i, p in enumerate(host_paths)]
+    if tolerations is not None:
+        spec["tolerations"] = tolerations
+    if node_selector is not None:
+        spec["nodeSelector"] = node_selector
+    if affinity is not None:
+        spec["affinity"] = affinity
+    doc = {
+        "kind": "DaemonSet",
+        "metadata": {"namespace": ns, "name": name, "labels": labels or {}, "annotations": annotations or {}},
+        "spec": {"template": {"spec": spec}},
+    }
+    if status is not None:
+        doc["status"] = status
+    return doc
+
+
+# What GKE's documented ip-masq-agent manifest adds to its container.
+IP_MASQ_CAPABILITIES = ("NET_ADMIN", "NET_RAW")
+
+
+class TestNetworkDaemonsetMissingToleration(unittest.TestCase):
+    """§3.27 (`network-daemonset-missing-ccc-toleration`). A DaemonSet on the
+    node's network, or mounting a network plug-in directory, against the taints
+    of every node pool that has a node."""
+
+    IDLE = {"key": "seeded-role", "value": "idle-batch", "effect": "NoSchedule"}
+    PINNED = {"key": "seeded-role", "value": "pinned-inference", "effect": "NoSchedule"}
+
+    def fleet_nodes(self):
+        return [
+            cluster_node("default-1"),
+            cluster_node("default-2"),
+            cluster_node("default-3"),
+            cluster_node("idle-1", pool="idle-batch-pool", taints=[self.IDLE]),
+            cluster_node("pinned-1", pool="pinned-inference-pool", taints=[self.PINNED]),
+        ]
+
+    def hits(self, *items, nodes=None):
+        nodes = self.fleet_nodes() if nodes is None else nodes
+        return collect.check_network_daemonset_missing_toleration(context_of(dump_of(*items, *nodes)))
+
+    def test_the_fleet_shape_names_both_uncovered_pools_on_one_finding(self):
+        agent = node_agent(status={"desiredNumberScheduled": 3, "numberReady": 3})
+        hits = self.hits(agent)
+        self.assertEqual(len(hits), 1)
+        hit = hits[0]
+        self.assertEqual((hit["namespace"], hit["object"]), ("seeded-shapes", "DaemonSet/cni-shaped-agent"))
+        self.assertEqual(
+            hit["excerpt"],
+            "DaemonSet (checked here because of: mounts /etc/cni/net.d from the node) "
+            "cannot be placed on 2 of the cluster's 5 nodes. "
+            "It reports 3 of 3 pods ready, which counts only the nodes it can be placed on. "
+            "It has no toleration for seeded-role=idle-batch:NoSchedule (node pool idle-batch-pool, 1 node); "
+            "seeded-role=pinned-inference:NoSchedule (node pool pinned-inference-pool, 1 node).",
+        )
+
+    def test_the_documented_ip_masq_agent_without_its_tolerations_is_flagged_in_kube_system(self):
+        # GKE's manifest: kube-system, hostNetwork, a ConfigMap volume and no host mount.
+        agent = node_agent("ip-masq-agent", "kube-system", host_paths=(), capabilities=IP_MASQ_CAPABILITIES)
+        hits = self.hits(agent)
+        self.assertEqual([(h["namespace"], h["object"]) for h in hits], [("kube-system", "DaemonSet/ip-masq-agent")])
+        self.assertIn("(checked here because of: hostNetwork: true with NET_ADMIN, NET_RAW)", hits[0]["excerpt"])
+
+    def test_kube_system_is_the_one_system_namespace_read(self):
+        """GKE's documented manifest is applied to `kube-system` by the owner.
+        The other system namespaces hold objects that are not the owner's to
+        edit, whether or not they carry the add-on label."""
+        for ns in ("gke-managed-system", "gmp-system", "gke-gmp-system", "config-management-system", "istio-system"):
+            with self.subTest(namespace=ns):
+                self.assertEqual(self.hits(node_agent("collector", ns)), [])
+        self.assertEqual(len(self.hits(node_agent("ip-masq-agent", "kube-system", capabilities=IP_MASQ_CAPABILITIES))), 1)
+
+    def test_the_host_network_alone_does_not_make_a_node_networking_agent(self):
+        """Log, metrics and security agents use the host network to reach the
+        node's ports. Without a network capability or a plug-in mount they are
+        not this check's subject, in any namespace and whatever the taint."""
+        gpu = {"key": "nvidia.com/gpu", "value": "present", "effect": "NoSchedule"}
+        evict = {"key": "dedicated", "value": "batch", "effect": "NoExecute"}
+        nodes = [cluster_node("n1"), cluster_node("g1", pool="gpu-pool", taints=[gpu]), cluster_node("e1", pool="evict-pool", taints=[evict])]
+        privileged = node_agent("security-agent", "security", host_paths=())
+        privileged["spec"]["template"]["spec"]["containers"][0]["securityContext"] = {"privileged": True}
+        for agent in (
+            node_agent("filebeat", "kube-system", host_paths=()),
+            node_agent("node-exporter", "monitoring", host_paths=(), tolerations=[{"effect": "NoSchedule", "operator": "Exists"}]),
+            node_agent("otel-agent", "observability", host_paths=(), capabilities=("SYS_PTRACE",)),
+            privileged,
+        ):
+            with self.subTest(agent=agent["metadata"]["name"]):
+                self.assertEqual(self.hits(agent, nodes=nodes), [])
+
+    def test_the_host_network_with_a_network_capability_is_flagged(self):
+        for capabilities in (("NET_ADMIN",), ("NET_RAW",), ("NET_ADMIN", "NET_RAW"), ("SYS_TIME", "NET_ADMIN")):
+            with self.subTest(capabilities=capabilities):
+                hits = self.hits(node_agent("snat-agent", "kube-system", host_paths=(), capabilities=capabilities))
+                self.assertEqual(len(hits), 1)
+                named = ", ".join(c for c in ("NET_ADMIN", "NET_RAW") if c in capabilities)
+                self.assertIn(f"(checked here because of: hostNetwork: true with {named})", hits[0]["excerpt"])
+        # The capability on an init container counts: it sets the rules before the agent starts.
+        agent = node_agent("snat-agent", "kube-system", host_paths=())
+        agent["spec"]["template"]["spec"]["initContainers"] = [
+            {"name": "rules", "securityContext": {"capabilities": {"add": ["NET_ADMIN"]}}}
+        ]
+        self.assertEqual(len(self.hits(agent)), 1)
+        # The capability without the host network is not the mark.
+        self.assertEqual(self.hits(node_agent("in-pod", "apps", host_network=False, host_paths=(), capabilities=("NET_ADMIN",))), [])
+
+    def test_a_network_plugin_mount_without_host_network_is_flagged(self):
+        for path in ("/etc/cni/net.d", "/opt/cni/bin", "/home/kubernetes/bin", "/etc/cni/net.d/"):
+            with self.subTest(path=path):
+                hits = self.hits(node_agent(host_network=False, host_paths=(path,)))
+                self.assertEqual(len(hits), 1)
+                self.assertIn(f"mounts {path} from the node", hits[0]["excerpt"])
+                self.assertNotIn("hostNetwork", hits[0]["excerpt"])
+
+    def test_a_compute_class_taint_is_named_as_any_other_taint(self):
+        taint = {"key": "cloud.google.com/compute-class", "value": "batch", "effect": "NoSchedule"}
+        hits = self.hits(node_agent(), nodes=[cluster_node("n1"), cluster_node("n2", pool="batch-pool", taints=[taint])])
+        self.assertEqual(len(hits), 1)
+        self.assertIn("cloud.google.com/compute-class=batch:NoSchedule (node pool batch-pool, 1 node)", hits[0]["excerpt"])
+
+    def test_a_no_execute_taint_and_a_valueless_taint_are_flagged(self):
+        nodes = [
+            cluster_node("n1", pool="evict-pool", taints=[{"key": "dedicated", "effect": "NoExecute"}]),
+            cluster_node("n2", pool="evict-pool", taints=[{"key": "dedicated", "effect": "NoExecute"}]),
+        ]
+        hits = self.hits(node_agent(), nodes=nodes)
+        self.assertEqual(len(hits), 1)
+        self.assertIn("dedicated:NoExecute (node pool evict-pool, 2 nodes)", hits[0]["excerpt"])
+        self.assertIn("cannot be placed on 2 of the cluster's 2 nodes", hits[0]["excerpt"])
+
+    def test_a_partly_tolerating_agent_names_only_the_pool_it_misses(self):
+        tolerations = [{"key": "seeded-role", "operator": "Equal", "value": "idle-batch", "effect": "NoSchedule"}]
+        hits = self.hits(node_agent(tolerations=tolerations))
+        self.assertEqual(len(hits), 1)
+        self.assertIn("(node pool pinned-inference-pool, 1 node)", hits[0]["excerpt"])
+        self.assertNotIn("idle-batch-pool", hits[0]["excerpt"])
+        self.assertIn("cannot be placed on 1 of the cluster's 5 nodes", hits[0]["excerpt"])
+
+    def test_a_blanket_or_matching_toleration_is_clean(self):
+        clean = [
+            [{"operator": "Exists"}],
+            [{"effect": "NoSchedule", "operator": "Exists"}, {"effect": "NoExecute", "operator": "Exists"}],
+            [{"key": "seeded-role", "operator": "Exists"}],
+            [
+                {"key": "seeded-role", "operator": "Equal", "value": "idle-batch", "effect": "NoSchedule"},
+                {"key": "seeded-role", "operator": "Equal", "value": "pinned-inference", "effect": "NoSchedule"},
+            ],
+        ]
+        for tolerations in clean:
+            with self.subTest(tolerations=tolerations):
+                self.assertEqual(self.hits(node_agent(tolerations=tolerations)), [])
+
+    def test_a_cluster_with_no_tainted_node_is_clean(self):
+        self.assertEqual(self.hits(node_agent(), nodes=[cluster_node("n1"), cluster_node("n2")]), [])
+
+    def test_a_tainted_pool_with_no_node_cannot_appear(self):
+        # The pool exists in GKE but holds no Node object: nothing to cover.
+        self.assertEqual(self.hits(node_agent(), nodes=self.fleet_nodes()[:3]), [])
+
+    def test_a_daemonset_that_is_no_node_networking_agent_is_clean(self):
+        for host_paths in (
+            (),
+            ("/var/log",),
+            ("/etc/cni-backup",),
+            ("/etc/cni",),
+            ("/etc/cni/net.d-old",),
+            ("/opt/cni/binaries",),
+            ("/home/kubernetes/bin/nvidia",),
+        ):
+            with self.subTest(host_paths=host_paths):
+                self.assertEqual(self.hits(node_agent(host_network=False, host_paths=host_paths)), [])
+
+    def test_a_deployment_on_the_host_network_is_clean(self):
+        dep = deployment("host-net-api", ns="seeded-shapes")
+        dep["spec"]["template"]["spec"]["hostNetwork"] = True
+        dep["spec"]["template"]["spec"]["containers"][0]["securityContext"] = {"capabilities": {"add": list(IP_MASQ_CAPABILITIES)}}
+        self.assertEqual(self.hits(dep), [])
+
+    def test_a_pool_the_agents_own_selector_excludes_is_clean(self):
+        selector = {"cloud.google.com/gke-nodepool": "default-pool"}
+        self.assertEqual(self.hits(node_agent(node_selector=selector)), [])
+        affinity = {
+            "nodeAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": {
+                    "nodeSelectorTerms": [
+                        {
+                            "matchExpressions": [
+                                {
+                                    "key": "cloud.google.com/gke-nodepool",
+                                    "operator": "NotIn",
+                                    "values": ["idle-batch-pool", "pinned-inference-pool"],
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }
+        self.assertEqual(self.hits(node_agent(affinity=affinity)), [])
+
+    def test_a_selector_on_a_node_label_reads_the_nodes_own_labels(self):
+        nodes = [
+            cluster_node("n1", labels={"sandbox.gke.io/runtime": "gvisor"}),
+            cluster_node("n2", pool="idle-batch-pool", taints=[self.IDLE]),
+        ]
+        selector = {"sandbox.gke.io/runtime": "gvisor"}
+        self.assertEqual(self.hits(node_agent(node_selector=selector), nodes=nodes), [])
+        nodes[1]["metadata"]["labels"]["sandbox.gke.io/runtime"] = "gvisor"
+        self.assertEqual(len(self.hits(node_agent(node_selector=selector), nodes=nodes)), 1)
+
+    def affinity_of(self, *terms):
+        return {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": list(terms)}}}
+
+    def test_a_node_name_field_in_the_affinity_decides_which_nodes_count(self):
+        only_idle = self.affinity_of({"matchFields": [{"key": "metadata.name", "operator": "In", "values": ["idle-1"]}]})
+        hits = self.hits(node_agent(affinity=only_idle))
+        self.assertEqual(len(hits), 1)
+        self.assertIn("(node pool idle-batch-pool, 1 node)", hits[0]["excerpt"])
+        self.assertNotIn("pinned-inference-pool", hits[0]["excerpt"])
+        not_tainted = self.affinity_of(
+            {"matchFields": [{"key": "metadata.name", "operator": "NotIn", "values": ["idle-1", "pinned-1"]}]}
+        )
+        self.assertEqual(self.hits(node_agent(affinity=not_tainted)), [])
+
+    def test_a_numeric_affinity_operator_is_decided_from_the_label(self):
+        nodes = [
+            cluster_node("old-1", pool="old-pool", taints=[self.IDLE], labels={"example.com/generation": "2"}),
+            cluster_node("new-1", pool="new-pool", taints=[self.PINNED], labels={"example.com/generation": "5"}),
+            cluster_node("plain-1", pool="plain-pool", taints=[self.IDLE]),
+        ]
+        newer = self.affinity_of({"matchExpressions": [{"key": "example.com/generation", "operator": "Gt", "values": ["3"]}]})
+        hits = self.hits(node_agent(affinity=newer), nodes=nodes)
+        self.assertEqual(len(hits), 1)
+        self.assertIn("(node pool new-pool, 1 node)", hits[0]["excerpt"])
+        self.assertIn("cannot be placed on 1 of the cluster's 3 nodes", hits[0]["excerpt"])
+        older = self.affinity_of({"matchExpressions": [{"key": "example.com/generation", "operator": "Lt", "values": ["3"]}]})
+        self.assertIn("(node pool old-pool, 1 node)", self.hits(node_agent(affinity=older), nodes=nodes)[0]["excerpt"])
+
+    def test_each_affinity_operator_reads_a_present_and_an_absent_label(self):
+        """Per operator: which of three tainted nodes the affinity admits, where
+        one node carries the label with the wanted value, one with another
+        value, and one does not carry it at all."""
+        nodes = [
+            cluster_node("gpu-1", pool="gpu-pool", taints=[self.IDLE], labels={"example.com/tier": "7"}),
+            cluster_node("cpu-1", pool="cpu-pool", taints=[self.IDLE], labels={"example.com/tier": "2"}),
+            cluster_node("bare-1", pool="bare-pool", taints=[self.IDLE]),
+        ]
+        admitted = {
+            ("In", ("7",)): {"gpu-pool"},
+            ("NotIn", ("7",)): {"cpu-pool", "bare-pool"},
+            ("Exists", ()): {"gpu-pool", "cpu-pool"},
+            ("DoesNotExist", ()): {"bare-pool"},
+            ("Gt", ("5",)): {"gpu-pool"},
+            ("Lt", ("5",)): {"cpu-pool"},
+            ("In", ("",)): set(),
+            ("Gt", ("x",)): set(),
+        }
+        for (operator, values), pools in admitted.items():
+            with self.subTest(operator=operator, values=values):
+                expression = {"key": "example.com/tier", "operator": operator}
+                if values:
+                    expression["values"] = list(values)
+                hits = self.hits(node_agent(affinity=self.affinity_of({"matchExpressions": [expression]})), nodes=nodes)
+                named = set(re.findall(r"node pools? ([a-z, -]+?), \d+ node", hits[0]["excerpt"])[0].split(", ")) if hits else set()
+                self.assertEqual(named, pools)
+
+    def test_affinity_terms_are_alternatives_when_the_first_one_fails(self):
+        # The first term names a pool that does not exist; the second admits the tainted pool.
+        either = self.affinity_of(
+            {"matchExpressions": [{"key": "cloud.google.com/gke-nodepool", "operator": "In", "values": ["no-such-pool"]}]},
+            {"matchExpressions": [{"key": "cloud.google.com/gke-nodepool", "operator": "In", "values": ["idle-batch-pool"]}]},
+        )
+        hits = self.hits(node_agent(affinity=either))
+        self.assertEqual(len(hits), 1)
+        self.assertIn("(node pool idle-batch-pool, 1 node)", hits[0]["excerpt"])
+        # Within one term every expression must hold.
+        both = self.affinity_of(
+            {
+                "matchExpressions": [
+                    {"key": "cloud.google.com/gke-nodepool", "operator": "In", "values": ["idle-batch-pool"]},
+                    {"key": "cloud.google.com/gke-nodepool", "operator": "In", "values": ["pinned-inference-pool"]},
+                ]
+            }
+        )
+        self.assertEqual(self.hits(node_agent(affinity=both)), [])
+
+    def test_the_marks_are_read_as_the_api_writes_them(self):
+        # GKE's binary directory with a trailing slash is still that directory.
+        hits = self.hits(node_agent(host_network=False, host_paths=("/home/kubernetes/bin/",)))
+        self.assertEqual(len(hits), 1)
+        # Two volumes of one path are one mark.
+        twice = self.hits(node_agent(host_network=False, host_paths=("/etc/cni/net.d", "/etc/cni/net.d")))
+        self.assertEqual(twice[0]["excerpt"].count("mounts /etc/cni/net.d from the node"), 1)
+        # `hostNetwork` is a boolean; a string is not the host network.
+        agent = node_agent(host_network=False, host_paths=(), capabilities=IP_MASQ_CAPABILITIES)
+        agent["spec"]["template"]["spec"]["hostNetwork"] = "true"
+        self.assertEqual(self.hits(agent), [])
+
+    def test_a_long_list_of_plugin_mounts_is_cut_and_counted(self):
+        paths = tuple(f"/etc/cni/net.d/conf-{i}" for i in range(collect.NETWORK_DAEMONSET_MAX_MOUNTS_NAMED + 3))
+        excerpt = self.hits(node_agent(host_paths=paths))[0]["excerpt"]
+        self.assertIn(f"mounts /etc/cni/net.d/conf-{collect.NETWORK_DAEMONSET_MAX_MOUNTS_NAMED - 1} from the node; 3 more plug-in mounts) cannot be placed on", excerpt)
+        self.assertNotIn(f"conf-{collect.NETWORK_DAEMONSET_MAX_MOUNTS_NAMED} ", excerpt)
+        one_more = self.hits(node_agent(host_paths=paths[: collect.NETWORK_DAEMONSET_MAX_MOUNTS_NAMED + 1]))[0]["excerpt"]
+        self.assertIn("; 1 more plug-in mount) cannot be placed on", one_more)
+        self.assertEqual(collect.NETWORK_DAEMONSET_MAX_MOUNTS_NAMED, 4)
+
+    def test_a_status_taint_of_the_autoscaler_is_a_finding(self):
+        # Unlike its start-up prefix, the status prefix marks a node that "should not be used to run pods for the time being".
+        taint = {"key": "status-taint.cluster-autoscaler.kubernetes.io/hold", "effect": "NoSchedule"}
+        self.assertEqual(len(self.hits(node_agent(), nodes=[cluster_node("n1"), cluster_node("n2", pool="held", taints=[taint])])), 1)
+
+    def test_ten_node_pools_are_named_per_taint(self):
+        self.assertEqual(collect.NETWORK_DAEMONSET_MAX_POOLS_NAMED, 10)
+
+    def test_affinity_terms_are_alternatives_and_an_empty_or_unknown_one_admits_no_node(self):
+        for terms in ([{}], [{"matchExpressions": [{"key": "seeded-role", "operator": "Near", "values": ["x"]}]}]):
+            with self.subTest(terms=terms):
+                self.assertEqual(self.hits(node_agent(affinity=self.affinity_of(*terms))), [])
+        either = self.affinity_of(
+            {},
+            {"matchExpressions": [{"key": "cloud.google.com/gke-nodepool", "operator": "In", "values": ["pinned-inference-pool"]}]},
+        )
+        hits = self.hits(node_agent(affinity=either))
+        self.assertEqual(len(hits), 1)
+        self.assertIn("cannot be placed on 1 of the cluster's 5 nodes", hits[0]["excerpt"])
+
+    def test_taints_the_daemonset_controller_tolerates_by_itself_are_ignored(self):
+        own = [
+            {"key": "node.kubernetes.io/unschedulable", "effect": "NoSchedule"},
+            {"key": "node.kubernetes.io/not-ready", "effect": "NoExecute"},
+            {"key": "node.kubernetes.io/network-unavailable", "effect": "NoSchedule"},
+            {"key": "ToBeDeletedByClusterAutoscaler", "effect": "NoSchedule"},
+            {"key": "node.kubernetes.io/out-of-service", "effect": "NoExecute"},
+            {"key": "node.cloudprovider.kubernetes.io/shutdown", "effect": "NoSchedule"},
+            # Start-up taints a node sheds once it is ready.
+            {"key": "node.cilium.io/agent-not-ready", "value": "true", "effect": "NoExecute"},
+            {"key": "startup-taint.cluster-autoscaler.kubernetes.io/driver", "effect": "NoSchedule"},
+            {"key": "ignore-taint.cluster-autoscaler.kubernetes.io/driver", "effect": "NoSchedule"},
+        ]
+        nodes = [cluster_node("n1"), cluster_node("n2", taints=own)]
+        self.assertEqual(self.hits(node_agent(), nodes=nodes), [])
+
+    def test_a_node_tainted_for_another_platform_is_none_of_the_agents_nodes(self):
+        """GKE taints Windows Server and Arm nodes to keep software built for
+        another platform off them. An agent that does not tolerate that taint
+        is not reported there, whatever else the node carries: the toleration
+        would start an image the node cannot run."""
+        dedicated = {"key": "dedicated", "value": "batch", "effect": "NoSchedule"}
+        platforms = {
+            "windows-pool": {"key": "node.kubernetes.io/os", "value": "windows", "effect": "NoSchedule"},
+            "arm-pool": {"key": "kubernetes.io/arch", "value": "arm64", "effect": "NoSchedule"},
+        }
+        for pool, platform in platforms.items():
+            with self.subTest(pool=pool):
+                nodes = [cluster_node("plain-1"), cluster_node("other-1", pool=pool, taints=[platform, dedicated])]
+                self.assertEqual(self.hits(node_agent(), nodes=nodes), [])
+                # An agent built for that platform says so with the toleration;
+                # the pool's other taint then counts as on any pool.
+                built_for_it = [{"key": platform["key"], "operator": "Exists"}]
+                hits = self.hits(node_agent(tolerations=built_for_it), nodes=nodes)
+                self.assertEqual(len(hits), 1)
+                self.assertIn(f"dedicated=batch:NoSchedule (node pool {pool}, 1 node)", hits[0]["excerpt"])
+
+    def test_a_gpu_or_dedicated_pool_taint_is_a_finding(self):
+        # Taints that keep ordinary workloads off a pool, not node agents.
+        for taint in (
+            {"key": "nvidia.com/gpu", "value": "present", "effect": "NoSchedule"},
+            {"key": "sandbox.gke.io/runtime", "value": "gvisor", "effect": "NoSchedule"},
+            {"key": "dedicated", "value": "payments", "effect": "NoSchedule"},
+        ):
+            with self.subTest(taint=taint["key"]):
+                nodes = [cluster_node("plain-1"), cluster_node("special-1", pool="special-pool", taints=[taint])]
+                self.assertEqual(len(self.hits(node_agent(), nodes=nodes)), 1)
+
+    def test_a_prefer_no_schedule_taint_is_ignored(self):
+        nodes = [cluster_node("n1", pool="soft-pool", taints=[{"key": "soft", "effect": "PreferNoSchedule"}])]
+        self.assertEqual(self.hits(node_agent(), nodes=nodes), [])
+
+    def test_gke_managed_and_opted_out_agents_are_skipped(self):
+        skipped = [
+            node_agent("netd", "kube-system", labels={"addonmanager.kubernetes.io/mode": "Reconcile"}),
+            node_agent(labels={"kubeagents.x-k8s.io/reliability-audit": "exempt"}),
+            node_agent(annotations={"kubeagents.x-k8s.io/reliability-audit": "exempt"}),
+            node_agent("anetd", "kube-system", annotations={"components.gke.io/component-name": "advanceddatapath"}),
+        ]
+        for agent in skipped:
+            with self.subTest(agent=agent["metadata"]):
+                self.assertEqual(self.hits(agent), [])
+
+    def test_the_excerpt_omits_the_ready_count_when_status_is_absent(self):
+        hits = self.hits(node_agent())
+        self.assertIn("cannot be placed on 2 of the cluster's 5 nodes. It has no toleration for ", hits[0]["excerpt"])
+        self.assertNotIn("pods ready", hits[0]["excerpt"])
+
+    def test_every_taint_is_named_however_many_pools_carry_it(self):
+        """The fix is one toleration per taint, so no taint may fall off the end
+        of a long pool list: the pools of one taint are cut and counted, the
+        taints are not."""
+        cap = collect.NETWORK_DAEMONSET_MAX_POOLS_NAMED
+        batch = {"key": "cloud.google.com/compute-class", "value": "batch", "effect": "NoSchedule"}
+        gpu = {"key": "nvidia.com/gpu", "value": "present", "effect": "NoSchedule"}
+        nodes = [cluster_node(f"n{i}", pool=f"nap-{i:02d}", taints=[batch]) for i in range(cap + 3)]
+        nodes.append(cluster_node("g1", pool="zz-gpu", taints=[gpu]))
+        hits = self.hits(node_agent(), nodes=nodes)
+        self.assertEqual(len(hits), 1)
+        excerpt = hits[0]["excerpt"]
+        self.assertIn(f"nap-{cap - 1:02d} and 3 more, {cap + 3} nodes); nvidia.com/gpu=present:NoSchedule (node pool zz-gpu, 1 node).", excerpt)
+        self.assertNotIn(f"nap-{cap:02d}", excerpt)
+        self.assertEqual(excerpt.count("cloud.google.com/compute-class=batch:NoSchedule"), 1)
+        self.assertIn(f"cannot be placed on {cap + 4} of the cluster's {cap + 4} nodes.", excerpt)
+
+    def test_a_node_with_two_untolerated_taints_is_one_node_under_each_taint(self):
+        both = [self.IDLE, {"key": "dedicated", "value": "batch", "effect": "NoExecute"}]
+        hits = self.hits(node_agent(), nodes=[cluster_node("n1"), cluster_node("n2", pool="batch-pool", taints=both)])
+        self.assertIn(
+            "cannot be placed on 1 of the cluster's 2 nodes. "
+            "It has no toleration for dedicated=batch:NoExecute (node pool batch-pool, 1 node); "
+            "seeded-role=idle-batch:NoSchedule (node pool batch-pool, 1 node).",
+            hits[0]["excerpt"],
+        )
+
+    def test_the_counts_come_before_a_long_list_of_taints(self):
+        # The report cuts a long excerpt at its end; what it cuts must be taints, not the counts.
+        taints = [{"key": f"team-{i:02d}", "value": "x" * 60, "effect": "NoSchedule"} for i in range(25)]
+        nodes = [cluster_node("n0")] + [cluster_node(f"n{i + 1}", pool=f"pool-{i:02d}", taints=[taint]) for i, taint in enumerate(taints)]
+        excerpt = self.hits(node_agent(status={"desiredNumberScheduled": 1, "numberReady": 1}), nodes=nodes)[0]["excerpt"]
+        self.assertGreater(len(excerpt), audit_report.MAX_EXCERPT_CHARS)
+        self.assertLess(excerpt.index("pods ready"), excerpt.index("team-00"))
+        self.assertLess(excerpt.index("cannot be placed on 25 of the cluster's 26 nodes"), excerpt.index("team-00"))
+
+    def test_a_node_with_no_node_pool_label_is_named_as_such(self):
+        bare = cluster_node("bare-1", taints=[self.IDLE])
+        del bare["metadata"]["labels"]["cloud.google.com/gke-nodepool"]
+        hits = self.hits(node_agent(), nodes=[cluster_node("n1"), bare, cluster_node("idle-1", pool="idle-batch-pool", taints=[self.IDLE])])
+        self.assertEqual(len(hits), 1)
+        self.assertIn(
+            "seeded-role=idle-batch:NoSchedule (node pool idle-batch-pool and nodes with no node pool label, 2 nodes).",
+            hits[0]["excerpt"],
+        )
+        only_bare = self.hits(node_agent(), nodes=[bare])
+        self.assertIn("seeded-role=idle-batch:NoSchedule (nodes with no node pool label, 1 node).", only_bare[0]["excerpt"])
+
+    def test_the_finding_carries_what_reconciles_the_agent(self):
+        agent = node_agent(labels={"app.kubernetes.io/managed-by": "Helm"}, annotations={"meta.helm.sh/release-name": "cni"})
+        hit = self.hits(agent)[0]
+        self.assertEqual(hit["reconciler"], collect.reconciler_of(agent["metadata"]))
+        self.assertIsNotNone(hit["reconciler"])
+        # And the release that renders it, which is what finds the values file for the fix.
+        self.assertEqual(hit["release"], collect.release_of(agent["metadata"]))
+        self.assertIsNotNone(hit["release"])
+
+    def test_it_is_rostered_as_a_major_cluster_check(self):
+        spec = next(s for s in collect.OBTAINABILITY_CHECKS if s.slug == "network-daemonset-missing-ccc-toleration")
+        self.assertEqual((spec.kind, spec.severity, spec.autopilot_severity), ("cluster", "major", None))
+        self.assertEqual(len(spec.run(context_of(dump_of(node_agent(), *self.fleet_nodes())))), 1)
+        self.assertNotIn("SNAT", spec.impact)
+
+    def test_the_plugin_directories_match_the_upgrade_readiness_table(self):
+        """`collect.py` ships standalone, so it copies the three directories of
+        `CNI_HOST_PATHS` in fleet-upgrade-verification's table; this holds the
+        copy to it."""
+        table = Path(__file__).resolve().parents[2] / "fleet-upgrade-verification" / "scripts" / "upgrade_shape_tables.py"
+        declared = next(
+            ast.literal_eval(node.value)
+            for node in ast.parse(table.read_text(encoding="utf-8")).body
+            if isinstance(node, ast.Assign) and any(getattr(target, "id", "") == "CNI_HOST_PATHS" for target in node.targets)
+        )
+        self.assertEqual(tuple(declared), (*collect.CNI_HOST_DIRECTORIES, collect.GKE_CNI_BINARY_DIRECTORY))
+
+    def test_collect_cluster_files_it_from_the_dump_alone_where_only_system_workloads_exist(self):
+        """The whole path, on a cluster whose only workload is the documented
+        agent in kube-system: no workload survives S1, so the workload checks
+        are inapplicable, and this check still runs, files the finding at
+        `major`, and records the dump as its command with no read of its own."""
+        agent = node_agent("ip-masq-agent", "kube-system", host_paths=(), capabilities=IP_MASQ_CAPABILITIES)
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            if "get-credentials" in argv:
+                return Run(argv, 0, "", "", 0.01)
+            if argv[:3] == ["kubectl", "get", "computeclasses"] or (
+                argv[:2] == ["kubectl", "get"] and argv[2] in collect.INGRESS_GATEWAY_CRD_RESOURCES
+            ):
+                return Run(argv, 1, "", 'error: the server doesn\'t have a resource type "x"', 0.01)
+            if argv[:2] == ["kubectl", "get"]:
+                return Run(argv, 0, json.dumps(dump_of(agent, *self.fleet_nodes())), "", 0.01)
+            return Run(argv, 0, "", "", 0.01)
+
+        slug = "network-daemonset-missing-ccc-toleration"
+        cluster = {"name": "c", "project": "acme", "location": "us-central1", "autopilot": False}
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)):
+            result = collect.collect_cluster(cluster, "obtainability-audit", collect.OBTAINABILITY_CHECKS, run=run)
+            kubeconfig = collect.kubeconfig_path("acme", "c", "us-central1")
+        self.assertEqual(result["outcome"], "collected", result.get("error"))
+        found = [c for c in result["candidates"] if c["check"] == slug]
+        self.assertEqual([(c["namespace"], c["object"], c["severity"]) for c in found], [("kube-system", "DaemonSet/ip-masq-agent", "major")])
+        self.assertEqual(found[0]["impact"], collect.IMPACT_NETWORK_DAEMONSET_MISSING_TOLERATION)
+        command = next(c["command"] for c in result["commands"] if c["check"] == slug)
+        self.assertEqual(command, collect.paged_command_text(collect.DUMP_COMMAND_KINDS.split(","), kubeconfig=kubeconfig))
+        inapplicable = {e["check"] for e in result.get("checks_not_applicable", [])}
+        self.assertIn("no-requests", inapplicable)
+        self.assertNotIn(slug, inapplicable)
+        self.assertFalse([argv for argv in calls if "node-pools" in argv])
+
+        # Autopilot: S1 binds, so GKE's own kube-system is not read. With no
+        # workload in scope the check examined the same empty set as the
+        # workload checks, and says so with them.
+        cluster["autopilot"] = True
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)):
+            result = collect.collect_cluster(cluster, "obtainability-audit", collect.OBTAINABILITY_CHECKS, run=run)
+        self.assertEqual(result["outcome"], "collected", result.get("error"))
+        self.assertEqual([c for c in result["candidates"] if c["check"] == slug], [])
+        self.assertNotIn(slug, {c["check"] for c in result["commands"]})
+        reasons = {e["check"]: e["reason"] for e in result["checks_not_applicable"]}
+        self.assertEqual(reasons[slug], reasons["no-requests"])
+        self.assertNotIn(slug, {e["check"] for e in result.get("checks_unevaluated", [])})
+
+        # Autopilot with a workload in scope: the check ran, as on any cluster.
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)):
+            result = collect.collect_cluster(
+                cluster,
+                "obtainability-audit",
+                collect.OBTAINABILITY_CHECKS,
+                run=lambda argv, **kwargs: (
+                    Run(argv, 0, json.dumps(dump_of(agent, deployment("api"), *self.fleet_nodes())), "", 0.01)
+                    if argv[:2] == ["kubectl", "get"] and argv[2] not in collect.INGRESS_GATEWAY_CRD_RESOURCES and argv[2] != "computeclasses"
+                    else run(argv, **kwargs)
+                ),
+            )
+        self.assertIn(slug, {c["check"] for c in result["commands"]})
+        self.assertNotIn(slug, {e["check"] for e in result.get("checks_not_applicable", [])})
+
+    def test_on_autopilot_a_host_network_daemonset_in_a_user_namespace_is_still_filed(self):
+        """An allowlist can admit a host-network workload to an Autopilot
+        cluster. That one is its owner's, so it is read; the system namespaces,
+        which hold GKE's own agents there, are not."""
+        partner = node_agent("partner-agent", "monitoring")
+        gke_own = node_agent("ip-masq-agent", "kube-system", host_paths=(), capabilities=IP_MASQ_CAPABILITIES)
+        dump = dump_of(partner, gke_own, *self.fleet_nodes())
+        hits = collect.check_network_daemonset_missing_toleration(context_of(dump, autopilot=True))
+        self.assertEqual([(h["namespace"], h["object"]) for h in hits], [("monitoring", "DaemonSet/partner-agent")])
+        both = collect.check_network_daemonset_missing_toleration(context_of(dump, autopilot=False))
+        self.assertEqual({h["namespace"] for h in both}, {"monitoring", "kube-system"})
+
+
 def fake_run(replies, calls):
     def run(argv, **kwargs):
         calls.append(argv)
@@ -5599,6 +6180,532 @@ class TestImagePullFailingCollection(unittest.TestCase):
         self.assertEqual(self.candidates(result), [])
 
 
+class TestMissingEphemeralStorageLimit(unittest.TestCase):
+    """§3.30 (`missing-ephemeral-storage-limit`): Standard-cluster workloads
+    whose containers or native sidecars omit a positive
+    `resources.limits["ephemeral-storage"]` (with no namespace LimitRange default)."""
+
+    SLUG = "missing-ephemeral-storage-limit"
+    CLUSTER = {"name": "prod-usc1", "project": "acme", "location": "us-central1", "autopilot": False}
+
+    def _run_check(self, items, *, autopilot=False, compute_classes=None):
+        dump = dump_of(*items)
+        workloads = collect.normalize_workloads(dump)
+        context = collect.build_context(dump, workloads)
+        context[collect.CONTEXT_AUTOPILOT] = autopilot
+        if compute_classes is not None:
+            context["compute_classes"] = compute_classes
+        hits = []
+        for workload in workloads:
+            hit = collect.check_missing_ephemeral_storage_limit(workload, context)
+            if hit is not None:
+                hits.append((workload["ns"], hit))
+        return hits
+
+    def _node(self, name, *, disk_pressure=False, labels=None, taints=None):
+        conditions = []
+        if disk_pressure:
+            conditions.append({"type": "DiskPressure", "status": "True"})
+        else:
+            conditions.append({"type": "DiskPressure", "status": "False"})
+        return {
+            "kind": "Node",
+            "metadata": {"name": name, "labels": labels or {}},
+            "spec": {"taints": taints or []},
+            "status": {"conditions": conditions},
+        }
+
+    def test_spec_is_registered_as_workload_minor(self):
+        spec = next(s for s in collect.OBTAINABILITY_CHECKS if s.slug == self.SLUG)
+        self.assertEqual((spec.kind, spec.severity, spec.autopilot_severity), ("workload", "minor", None))
+
+    def test_flags_workload_missing_ephemeral_request_and_limit(self):
+        dep = with_container_resources(
+            deployment("batch-worker-a", ns="seeded-compute-class", **{"spec.replicas": 1}),
+            {"requests": {"cpu": "10m", "memory": "8Mi"}, "limits": {"memory": "16Mi"}},
+        )
+        dep["spec"]["template"]["spec"]["containers"][0]["name"] = "worker"
+        hits = self._run_check([dep, self._node("node-1")])
+        self.assertEqual(len(hits), 1)
+        ns, hit = hits[0]
+        self.assertEqual(ns, "seeded-compute-class")
+        self.assertEqual(hit["object"], "Deployment/batch-worker-a")
+        self.assertEqual(hit["severity"], "minor")
+        self.assertEqual(hit["excerpt"], "containers missing ephemeral-storage request and limit: worker")
+        self.assertEqual(hit["impact"], collect._IMPACT_EPHEMERAL_STORAGE_UNBOUNDED)
+
+    def test_flags_container_with_request_but_no_limit(self):
+        dep = with_container_resources(
+            deployment("worker"),
+            {"requests": {"cpu": "100m", "memory": "64Mi", "ephemeral-storage": "500Mi"}, "limits": {"memory": "128Mi"}},
+        )
+        hits = self._run_check([dep])
+        self.assertEqual(len(hits), 1)
+        _, hit = hits[0]
+        self.assertEqual(hit["severity"], "minor")
+        self.assertEqual(hit["excerpt"], "containers missing ephemeral-storage limit (request declared): app")
+
+    def test_multi_container_distinguishes_missing_both_missing_limit_only_and_bounded(self):
+        dep = deployment("multi")
+        dep["spec"]["template"]["spec"]["containers"] = [
+            {"name": "api", "image": "app:1", "resources": {"limits": {"memory": "128Mi"}}},
+            {"name": "worker", "image": "app:1", "resources": {"requests": {"ephemeral-storage": "256Mi"}}},
+            {"name": "bounded", "image": "app:1", "resources": {"limits": {"ephemeral-storage": "1Gi"}}},
+        ]
+        hits = self._run_check([dep])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(
+            hits[0][1]["excerpt"],
+            "containers missing ephemeral-storage request and limit: api; missing limit only (request declared): worker",
+        )
+
+    def test_positive_limit_without_request_is_not_flagged(self):
+        dep = with_container_resources(
+            deployment("bounded"),
+            {"limits": {"ephemeral-storage": "1Gi"}},
+        )
+        self.assertEqual(self._run_check([dep]), [])
+
+    def test_zero_ephemeral_storage_limit_is_still_flagged(self):
+        dep = with_container_resources(
+            deployment("zero-limit"),
+            {"limits": {"ephemeral-storage": "0"}},
+        )
+        hits = self._run_check([dep])
+        self.assertEqual(len(hits), 1)
+        self.assertIn("app", hits[0][1]["excerpt"])
+
+    def test_native_sidecar_is_checked_while_plain_init_container_is_skipped(self):
+        dep = with_container_resources(
+            deployment("sidecar-pod"),
+            {"limits": {"ephemeral-storage": "1Gi"}},
+        )
+        dep["spec"]["template"]["spec"]["initContainers"] = [
+            {"name": "plain-init", "image": "busybox:1"},
+            {"name": "log-shipper", "image": "fluentbit:1", "restartPolicy": "Always"},
+        ]
+        hits = self._run_check([dep])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(
+            hits[0][1]["excerpt"],
+            "containers missing ephemeral-storage request and limit: log-shipper",
+        )
+
+    def test_plain_init_container_alone_is_not_flagged(self):
+        dep = with_container_resources(
+            deployment("init-only"),
+            {"limits": {"ephemeral-storage": "1Gi"}},
+        )
+        dep["spec"]["template"]["spec"]["initContainers"] = [
+            {"name": "migrate", "image": "busybox:1"},
+        ]
+        self.assertEqual(self._run_check([dep]), [])
+
+    def test_limitrange_default_limit_suppresses_finding(self):
+        dep = deployment("api", ns="team-a")
+        lr = {
+            "kind": "LimitRange",
+            "metadata": {"name": "defaults", "namespace": "team-a"},
+            "spec": {"limits": [{"type": "Container", "default": {"ephemeral-storage": "2Gi"}}]},
+        }
+        self.assertEqual(self._run_check([dep, lr]), [])
+
+    def test_limitrange_default_request_only_still_flags_missing_limit_and_notes_limitrange(self):
+        dep = deployment("api", ns="team-a")
+        lr = {
+            "kind": "LimitRange",
+            "metadata": {"name": "defaults", "namespace": "team-a"},
+            "spec": {"limits": [{"type": "Container", "defaultRequest": {"ephemeral-storage": "500Mi"}}]},
+        }
+        hits = self._run_check([dep, lr])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(
+            hits[0][1]["excerpt"],
+            "containers missing ephemeral-storage request and limit: app; "
+            "namespace LimitRange sets defaultRequest for ephemeral-storage",
+        )
+
+    def test_standard_exclusions_apply(self):
+        sys_dep = deployment("sys-app", ns="kube-system")
+        addon_dep = deployment("addon-app")
+        addon_dep["metadata"]["labels"] = {"addonmanager.kubernetes.io/mode": "Reconcile"}
+        exempt_dep = deployment("exempt-app")
+        exempt_dep["metadata"]["annotations"] = {collect.OPT_OUT_KEY: "exempt"}
+        scaled_zero = deployment("idle-app", **{"spec.replicas": 0})
+        self.assertEqual(self._run_check([sys_dep, addon_dep, exempt_dep, scaled_zero]), [])
+
+    def test_covers_statefulset_and_daemonset(self):
+        sts = {
+            "kind": "StatefulSet",
+            "metadata": {"name": "db", "namespace": "prod"},
+            "spec": {"replicas": 1, "template": {"metadata": {}, "spec": {"containers": [{"name": "pg"}]}}},
+        }
+        ds = {
+            "kind": "DaemonSet",
+            "metadata": {"name": "agent", "namespace": "prod"},
+            "spec": {"template": {"metadata": {}, "spec": {"containers": [{"name": "collector"}]}}},
+        }
+        hits = self._run_check([sts, ds])
+        self.assertEqual({h["object"] for _, h in hits}, {"StatefulSet/db", "DaemonSet/agent"})
+
+    def test_unbounded_disk_emptydir_volumes_are_named_while_ram_and_bounded_are_skipped(self):
+        dep = deployment("scratch")
+        dep["spec"]["template"]["spec"]["volumes"] = [
+            {"name": "tmp-disk", "emptyDir": {}},
+            {"name": "null-disk", "emptyDir": None},
+            {"name": "zero-disk", "emptyDir": {"sizeLimit": "0"}},
+            {"name": "bounded-disk", "emptyDir": {"sizeLimit": "500Mi"}},
+            {"name": "tmpfs-ram", "emptyDir": {"medium": "Memory"}},
+            {"name": "hp-ram", "emptyDir": {"medium": "HugePages"}},
+            {"name": "hp2m-ram", "emptyDir": {"medium": "HugePages-2Mi"}},
+        ]
+        hits = self._run_check([dep])
+        self.assertEqual(len(hits), 1)
+        self.assertIn(
+            "unbounded disk-backed emptyDir volume(s): tmp-disk, null-disk, zero-disk",
+            hits[0][1]["excerpt"],
+        )
+        for skipped in ("bounded-disk", "tmpfs-ram", "hp-ram", "hp2m-ram"):
+            self.assertNotIn(skipped, hits[0][1]["excerpt"])
+
+    def test_elevates_to_major_when_eligible_node_reports_disk_pressure_condition(self):
+        dep = deployment("api")
+        nodes = [self._node("node-healthy"), self._node("node-full", disk_pressure=True)]
+        hits = self._run_check([dep, *nodes])
+        self.assertEqual(len(hits), 1)
+        _, hit = hits[0]
+        self.assertEqual(hit["severity"], "major")
+        self.assertEqual(hit["impact"], collect._IMPACT_EPHEMERAL_STORAGE_DISK_PRESSURE)
+        self.assertIn("eligible node(s) under DiskPressure: node-full", hit["excerpt"])
+        self.assertNotIn("node-healthy", hit["excerpt"])
+
+    def test_elevates_to_major_on_disk_pressure_taint_alone(self):
+        dep = deployment("api")
+        tainted_node = self._node(
+            "node-tainted-dp",
+            disk_pressure=False,
+            taints=[{"key": "node.kubernetes.io/disk-pressure", "effect": "NoSchedule"}],
+        )
+        hits = self._run_check([dep, tainted_node])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0][1]["severity"], "major")
+        self.assertIn("node-tainted-dp", hits[0][1]["excerpt"])
+
+    def test_disk_pressure_on_ineligible_node_does_not_elevate(self):
+        dep = deployment("cpu-app")
+        dep["spec"]["template"]["spec"]["nodeSelector"] = {"pool": "cpu"}
+        wrong_label_node = self._node("node-other", disk_pressure=True, labels={"pool": "batch"})
+        tainted_gpu_node = self._node(
+            "node-gpu",
+            disk_pressure=True,
+            labels={"pool": "cpu"},
+            taints=[{"key": "dedicated", "value": "gpu", "effect": "NoSchedule"}],
+        )
+        hits = self._run_check([dep, wrong_label_node, tainted_gpu_node])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0][1]["severity"], "minor")
+        self.assertEqual(hits[0][1]["impact"], collect._IMPACT_EPHEMERAL_STORAGE_UNBOUNDED)
+        self.assertNotIn("DiskPressure", hits[0][1]["excerpt"])
+
+    def test_disk_pressure_elevates_when_compute_class_selector_admits_tainted_node(self):
+        dep = deployment("cc-app")
+        dep["spec"]["template"]["spec"]["nodeSelector"] = {collect.COMPUTE_CLASS_LABEL: "general-ccc"}
+        cc_node = self._node(
+            "node-ccc",
+            disk_pressure=True,
+            labels={collect.COMPUTE_CLASS_LABEL: "general-ccc"},
+            taints=[{"key": collect.COMPUTE_CLASS_LABEL, "value": "general-ccc", "effect": "NoSchedule"}],
+        )
+        hits = self._run_check([dep, cc_node])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0][1]["severity"], "major")
+        self.assertIn("node-ccc", hits[0][1]["excerpt"])
+
+    def test_disk_pressure_elevates_for_compute_class_node_affinity_and_arm64(self):
+        cc_dep = deployment("cc-affinity")
+        cc_dep["spec"]["template"]["spec"]["affinity"] = {
+            "nodeAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": {
+                    "nodeSelectorTerms": [
+                        {
+                            "matchExpressions": [
+                                {"key": collect.COMPUTE_CLASS_LABEL, "operator": "In", "values": ["general-ccc"]},
+                            ]
+                        }
+                    ]
+                }
+            }
+        }
+        cc_node = self._node(
+            "node-ccc-aff",
+            disk_pressure=True,
+            labels={collect.COMPUTE_CLASS_LABEL: "general-ccc"},
+            taints=[{"key": collect.COMPUTE_CLASS_LABEL, "value": "general-ccc", "effect": "NoSchedule"}],
+        )
+        cc_hits = self._run_check([cc_dep, cc_node])
+        self.assertEqual(len(cc_hits), 1)
+        self.assertEqual(cc_hits[0][1]["severity"], "major")
+        self.assertIn("node-ccc-aff", cc_hits[0][1]["excerpt"])
+
+        arm_dep = deployment("arm-app")
+        arm_dep["spec"]["template"]["spec"]["nodeSelector"] = {"kubernetes.io/arch": "arm64"}
+        arm_node = self._node(
+            "node-arm64",
+            disk_pressure=True,
+            labels={"kubernetes.io/arch": "arm64"},
+            taints=[{"key": "kubernetes.io/arch", "value": "arm64", "effect": "NoSchedule"}],
+        )
+        arm_hits = self._run_check([arm_dep, arm_node])
+        self.assertEqual(len(arm_hits), 1)
+        self.assertEqual(arm_hits[0][1]["severity"], "major")
+        self.assertIn("node-arm64", arm_hits[0][1]["excerpt"])
+
+    def test_disk_pressure_elevates_for_gvisor_gpu_explicit_toleration_and_node_affinity(self):
+        gvisor_dep = deployment("sandbox-app")
+        gvisor_dep["spec"]["template"]["spec"]["runtimeClassName"] = "gvisor"
+        gvisor_node = self._node(
+            "node-gvisor",
+            disk_pressure=True,
+            taints=[{"key": "sandbox.gke.io/runtime", "value": "gvisor", "effect": "NoSchedule"}],
+        )
+        self.assertEqual(self._run_check([gvisor_dep, gvisor_node])[0][1]["severity"], "major")
+
+        gpu_dep = with_container_resources(deployment("gpu-app"), {"limits": {"nvidia.com/gpu": "1"}})
+        gpu_node = self._node(
+            "node-gpu",
+            disk_pressure=True,
+            taints=[{"key": "nvidia.com/gpu", "value": "present", "effect": "NoSchedule"}],
+        )
+        self.assertEqual(self._run_check([gpu_dep, gpu_node])[0][1]["severity"], "major")
+
+        tol_dep = deployment("tol-app")
+        tol_dep["spec"]["template"]["spec"]["tolerations"] = [
+            {"key": "dedicated", "operator": "Equal", "value": "batch", "effect": "NoSchedule"},
+        ]
+        tol_dep["spec"]["template"]["spec"]["affinity"] = {
+            "nodeAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": {
+                    "nodeSelectorTerms": [
+                        {"matchExpressions": [{"key": "tier", "operator": "In", "values": ["batch"]}]}
+                    ]
+                }
+            }
+        }
+        matching_node = self._node(
+            "node-batch",
+            disk_pressure=True,
+            labels={"tier": "batch"},
+            taints=[{"key": "dedicated", "value": "batch", "effect": "NoSchedule"}],
+        )
+        excluded_node = self._node(
+            "node-web",
+            disk_pressure=True,
+            labels={"tier": "web"},
+            taints=[{"key": "dedicated", "value": "batch", "effect": "NoSchedule"}],
+        )
+        self.assertEqual(self._run_check([tol_dep, matching_node])[0][1]["severity"], "major")
+        self.assertEqual(self._run_check([tol_dep, excluded_node])[0][1]["severity"], "minor")
+
+    def test_disk_pressure_respects_nodename_pinning(self):
+        dep_healthy = deployment("pinned-healthy")
+        dep_healthy["spec"]["template"]["spec"]["nodeName"] = "node-healthy"
+        nodes = [self._node("node-healthy"), self._node("node-full", disk_pressure=True)]
+        self.assertEqual(self._run_check([dep_healthy, *nodes])[0][1]["severity"], "minor")
+
+        dep_tainted_full = deployment("pinned-tainted-full")
+        dep_tainted_full["spec"]["template"]["spec"]["nodeName"] = "node-gpu-full"
+        tainted_full = self._node(
+            "node-gpu-full",
+            disk_pressure=True,
+            taints=[{"key": "dedicated", "value": "gpu", "effect": "NoSchedule"}],
+        )
+        hits = self._run_check([dep_tainted_full, tainted_full])
+        self.assertEqual(hits[0][1]["severity"], "major")
+        self.assertIn("node-gpu-full", hits[0][1]["excerpt"])
+
+    def test_disk_pressure_respects_namespace_default_compute_class(self):
+        ns = {
+            "kind": "Namespace",
+            "metadata": {
+                "name": "cc-ns",
+                "labels": {collect.DEFAULT_COMPUTE_CLASS_LABEL: "general-ccc"},
+            },
+        }
+        dep = deployment("app", ns="cc-ns")
+        cc_pressured = self._node(
+            "node-ccc-full",
+            disk_pressure=True,
+            labels={collect.COMPUTE_CLASS_LABEL: "general-ccc"},
+            taints=[{"key": collect.COMPUTE_CLASS_LABEL, "value": "general-ccc", "effect": "NoSchedule"}],
+        )
+        other_pressured = self._node("node-other-full", disk_pressure=True)
+
+        cc_hits = self._run_check([ns, dep, cc_pressured])
+        self.assertEqual(cc_hits[0][1]["severity"], "major")
+        self.assertIn("node-ccc-full", cc_hits[0][1]["excerpt"])
+
+        other_hits = self._run_check([ns, dep, other_pressured])
+        self.assertEqual(other_hits[0][1]["severity"], "minor")
+        self.assertNotIn("node-other-full", other_hits[0][1]["excerpt"])
+
+    def test_disk_pressure_respects_namespace_non_daemonset_default_compute_class(self):
+        ns = {
+            "kind": "Namespace",
+            "metadata": {
+                "name": "app-ns",
+                "labels": {collect.DEFAULT_COMPUTE_CLASS_NON_DAEMONSET_LABEL: "app-ccc"},
+            },
+        }
+        dep = deployment("web", ns="app-ns")
+        ds = {
+            "kind": "DaemonSet",
+            "metadata": {"namespace": "app-ns", "name": "agent", "labels": {}, "annotations": {}},
+            "spec": {"template": {"spec": {"containers": [{"name": "agent", "resources": {}}]}}},
+        }
+        cluster_default_cc = [{"metadata": {"name": "default"}}]
+        app_cc_pressured = self._node(
+            "node-app-ccc-full",
+            disk_pressure=True,
+            labels={collect.COMPUTE_CLASS_LABEL: "app-ccc"},
+            taints=[{"key": collect.COMPUTE_CLASS_LABEL, "value": "app-ccc", "effect": "NoSchedule"}],
+        )
+        plain_pressured = self._node("node-plain-full", disk_pressure=True)
+
+        # Deployment receives the namespace non-daemonset ComputeClass default.
+        dep_cc_hits = self._run_check([ns, dep, app_cc_pressured], compute_classes=cluster_default_cc)
+        self.assertEqual(dep_cc_hits[0][1]["severity"], "major")
+        self.assertIn("node-app-ccc-full", dep_cc_hits[0][1]["excerpt"])
+
+        dep_plain_hits = self._run_check([ns, dep, plain_pressured], compute_classes=cluster_default_cc)
+        self.assertEqual(dep_plain_hits[0][1]["severity"], "minor")
+
+        # DaemonSet is exempted by the non-daemonset label and does not fall through
+        # to the cluster-level default ComputeClass, so a plain pressured node stays eligible.
+        ds_plain_hits = self._run_check([ns, ds, plain_pressured], compute_classes=cluster_default_cc)
+        self.assertEqual(ds_plain_hits[0][1]["severity"], "major")
+        self.assertIn("node-plain-full", ds_plain_hits[0][1]["excerpt"])
+
+        ds_cc_hits = self._run_check([ns, ds, app_cc_pressured], compute_classes=cluster_default_cc)
+        self.assertEqual(ds_cc_hits[0][1]["severity"], "minor")
+
+    def test_disk_pressure_respects_cluster_default_compute_class(self):
+        dep = deployment("api", ns="team-cc")
+        for label, compute_classes, cc_name in (
+            ("named-default", [{"metadata": {"name": "default"}}], "default"),
+            (
+                "annotated-default",
+                [
+                    {
+                        "metadata": {
+                            "name": "platform-default",
+                            "annotations": {collect.DEFAULT_COMPUTE_CLASS_ANNOTATION: "true"},
+                        }
+                    }
+                ],
+                "platform-default",
+            ),
+        ):
+            with self.subTest(label=label):
+                cc_pressured = self._node(
+                    "node-cc-full",
+                    disk_pressure=True,
+                    labels={collect.COMPUTE_CLASS_LABEL: cc_name},
+                    taints=[{"key": collect.COMPUTE_CLASS_LABEL, "value": cc_name, "effect": "NoSchedule"}],
+                )
+                other_pressured = self._node("node-other-full", disk_pressure=True)
+
+                cc_hits = self._run_check([dep, cc_pressured], compute_classes=compute_classes)
+                self.assertEqual(cc_hits[0][1]["severity"], "major")
+                self.assertIn("node-cc-full", cc_hits[0][1]["excerpt"])
+
+                other_hits = self._run_check([dep, other_pressured], compute_classes=compute_classes)
+                self.assertEqual(other_hits[0][1]["severity"], "minor")
+                self.assertNotIn("node-other-full", other_hits[0][1]["excerpt"])
+
+    def test_limitrange_zero_default_does_not_suppress_or_claim_request(self):
+        dep = deployment("api", ns="team-z")
+        lr_zero = {
+            "kind": "LimitRange",
+            "metadata": {"name": "zero-defaults", "namespace": "team-z"},
+            "spec": {
+                "limits": [
+                    {
+                        "type": "Container",
+                        "default": {"ephemeral-storage": "0"},
+                        "defaultRequest": {"ephemeral-storage": "0"},
+                    }
+                ]
+            },
+        }
+        hits = self._run_check([dep, lr_zero])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0][1]["excerpt"], "containers missing ephemeral-storage request and limit: app")
+
+    def test_disk_pressure_excerpt_caps_named_nodes(self):
+        dep = deployment("api")
+        nodes = [self._node(f"node-{i}", disk_pressure=True) for i in range(7)]
+        hits = self._run_check([dep, *nodes])
+        self.assertEqual(len(hits), 1)
+        self.assertIn(
+            "eligible node(s) under DiskPressure: node-0, node-1, node-2, node-3, node-4 (+2 more)",
+            hits[0][1]["excerpt"],
+        )
+
+    def test_autopilot_marks_check_not_applicable(self):
+        dep = deployment("api")
+        pressured = self._node("node-ap", disk_pressure=True)
+        # Direct check function returns None on Autopilot defensively.
+        self.assertEqual(self._run_check([dep, pressured], autopilot=True), [])
+
+        # Full collect_cluster records the check in checks_not_applicable and omits it from commands.
+        autopilot_cluster = {**self.CLUSTER, "autopilot": True}
+
+        def run(argv, **kwargs):
+            if "get-credentials" in argv:
+                return Run(argv, 0, "", "", 0.01)
+            if argv[:2] == ["kubectl", "get"] and len(argv) >= 3 and argv[2] in (
+                collect.HTTPROUTE_CRD_RESOURCE,
+                collect.BACKEND_CONFIG_CRD_RESOURCE,
+                collect.HEALTH_CHECK_POLICY_CRD_RESOURCE,
+            ):
+                return Run(argv, 1, "", 'error: the server doesn\'t have a resource type "x"', 0.01)
+            if argv[:2] == ["kubectl", "get"]:
+                return Run(argv, 0, json.dumps(dump_of(dep, pressured)), "", 0.01)
+            return Run(argv, 0, "", "", 0.01)
+
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)):
+            res = collect.collect_cluster(autopilot_cluster, "obtainability-audit", collect.OBTAINABILITY_CHECKS, run=run)
+        na = {entry["check"]: entry["reason"] for entry in res.get("checks_not_applicable") or []}
+        self.assertIn(self.SLUG, na)
+        self.assertEqual(na[self.SLUG], collect.EPHEMERAL_STORAGE_AUTOPILOT_NA_REASON)
+        self.assertNotIn(self.SLUG, {c["check"] for c in res["commands"]})
+        self.assertNotIn(self.SLUG, {c["check"] for c in res["candidates"]})
+
+    def test_collect_cluster_emits_authoritative_impact_for_check(self):
+        dep = deployment("api")
+
+        def run(argv, **kwargs):
+            if "get-credentials" in argv:
+                return Run(argv, 0, "", "", 0.01)
+            if argv[:2] == ["kubectl", "get"] and len(argv) >= 3 and argv[2] in (
+                collect.HTTPROUTE_CRD_RESOURCE,
+                collect.BACKEND_CONFIG_CRD_RESOURCE,
+                collect.HEALTH_CHECK_POLICY_CRD_RESOURCE,
+                "computeclasses",
+            ):
+                return Run(argv, 1, "", 'error: the server doesn\'t have a resource type "x"', 0.01)
+            if argv[:2] == ["kubectl", "get"]:
+                return Run(argv, 0, json.dumps(dump_of(dep)), "", 0.01)
+            return Run(argv, 0, "", "", 0.01)
+
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)):
+            res = collect.collect_cluster(self.CLUSTER, "obtainability-audit", collect.OBTAINABILITY_CHECKS, run=run)
+        by_slug = {c["check"]: c for c in res["candidates"]}
+        self.assertIn(self.SLUG, by_slug)
+        self.assertEqual(by_slug[self.SLUG]["severity"], "minor")
+        self.assertIs(by_slug[self.SLUG]["impact_authoritative"], True)
+
+
 class TestCollectCluster(unittest.TestCase):
     CLUSTER = {"name": "prod-usc1", "project": "acme", "location": "us-central1", "autopilot": False}
 
@@ -5652,14 +6759,17 @@ class TestCollectCluster(unittest.TestCase):
             slugs,
             {
                 "no-requests", "no-memory-limit", "no-pdb", "no-spread",
-                "probes-liveness",
+                "probes-liveness", "missing-ephemeral-storage-limit",
             },
         )
 
     def test_a_fully_compliant_workload_trips_nothing_in_the_full_roster(self):
         d = with_container_resources(
             deployment("api", **{"spec.replicas": 1}),
-            {"requests": {"cpu": "1", "memory": "1Gi"}, "limits": {"memory": "1Gi"}},
+            {
+                "requests": {"cpu": "1", "memory": "1Gi", "ephemeral-storage": "1Gi"},
+                "limits": {"memory": "1Gi", "ephemeral-storage": "1Gi"},
+            },
         )
         d["spec"]["template"]["spec"]["containers"][0]["readinessProbe"] = {"httpGet": {"path": "/", "port": 80}}
         # §3.18: one handler serving both probes is fine, and is the shape most
@@ -5699,7 +6809,8 @@ class TestCollectCluster(unittest.TestCase):
         # true of a cluster whose *workload* set is empty. 3.12, 3.15, 3.16 and
         # 3.17 in particular are only ever reachable this way -- neither a
         # CronJob nor a Service is a workload, so a cluster that holds nothing
-        # else still owes all four an answer.
+        # else still owes all four an answer. 3.27 reads DaemonSets in the
+        # system namespaces too, which S1 keeps out of the workload set.
         cluster_slugs = {s.slug for s in collect.OBTAINABILITY_CHECKS if s.kind != "workload"} - anchored
         self.assertEqual(
             cluster_slugs,
@@ -5710,6 +6821,7 @@ class TestCollectCluster(unittest.TestCase):
                 "service-selects-nothing",
                 "service-port-unresolved",
                 "ingress-gateway-healthcheck-mismatch",
+                "network-daemonset-missing-ccc-toleration",
             },
         )
         self.assertFalse(cluster_slugs & set(na))
@@ -6358,11 +7470,29 @@ class TestManifestComposesWithAuditReport(unittest.TestCase):
                 # rightly rejected for naming checks that examined nothing.
                 return Run(argv, 0, json.dumps(dump_of(compliance_pod("app"))), "", 0.1)
             if is_kcc_read(argv):
-                # One healthy Config Connector object. An empty list here is
-                # not the same thing: it declares `kcc-object-wedged`
-                # inapplicable, and the full roster this test asserts against
-                # would then rightly be rejected for naming a check nothing ran.
-                return serve_kcc(argv, [kcc_object("ComputeFirewall", "allow-ssh")])
+                # One healthy Config Connector ContainerNodePool so both
+                # `kcc-object-wedged` and `kcc-kubelet-cfs-quota-drift` run
+                # rather than being declared inapplicable.
+                return serve_kcc(
+                    argv,
+                    [
+                        kcc_object("ComputeFirewall", "allow-ssh"),
+                        {
+                            "apiVersion": "container.cnrm.cloud.google.com/v1beta1",
+                            "kind": "ContainerNodePool",
+                            "metadata": {
+                                "name": "default-pool",
+                                "namespace": "infra",
+                                "annotations": {"cnrm.cloud.google.com/project-id": "acme"},
+                            },
+                            "spec": {
+                                "location": "us-central1",
+                                "clusterRef": {"external": "projects/acme/locations/us-central1/clusters/c1"},
+                            },
+                            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+                        },
+                    ],
+                )
             if argv[:2] == ["kubectl", "get"] and argv[2] in collect.CONFIGSYNC_SYNC_KINDS:
                 # One healthy RootSync, for the reason the `gcp` read above
                 # answers with one healthy object: served and empty would
@@ -9755,7 +10885,7 @@ class TestComplianceCollectCluster(unittest.TestCase):
         }
         return pod
 
-    def run_with(self, workload_items=None, rbac_items=(), netpol_items=(), sa_items=(), describe=None, node_pools=(), ccnp_run=None, cluster=None, allowlist_items=None, kcc_items=None, svc_items=(), configsync_items=None, webhook_items=(), endpointslice_items=(), webhook_run=None, endpointslice_run=None, serviceentry_items=None, configsync_pod_items=()):
+    def run_with(self, workload_items=None, rbac_items=(), netpol_items=(), sa_items=(), describe=None, node_pools=(), ccnp_run=None, cluster=None, allowlist_items=None, kcc_items=None, svc_items=(), configsync_items=None, webhook_items=(), endpointslice_items=(), webhook_run=None, endpointslice_run=None, serviceentry_items=None, configsync_pod_items=(), project_describe_runs=None):
         # §2.17's reconciler pods are pods of the workload dump like any other.
         workload_items = ([self.benign_pod()] if workload_items is None else list(workload_items)) + list(configsync_pod_items)
         describe = describe if describe is not None else {}
@@ -9838,6 +10968,12 @@ class TestComplianceCollectCluster(unittest.TestCase):
                 if target.get("autopilot"):
                     return Run(argv, 1, "", self.AUTOPILOT_NODE_POOLS_ERROR, 0.1)
                 return Run(argv, 0, json.dumps(list(node_pools)), "", 0.1)
+            if argv[:3] == ["gcloud", "projects", "describe"] and project_describe_runs is not None:
+                if callable(project_describe_runs):
+                    return project_describe_runs(argv, **kwargs)
+                described = project_describe_runs.get(argv[3])
+                if described is not None:
+                    return described
             return Run(argv, 0, "", "", 0.01)
 
         with TemporaryDirectory() as tmp:
@@ -9853,7 +10989,7 @@ class TestComplianceCollectCluster(unittest.TestCase):
         )
         self.assertEqual(result["outcome"], "collected")
         self.assertEqual(result["candidates"], [])
-        self.assertEqual(len(result["commands"]), 17)
+        self.assertEqual(len(result["commands"]), 18)
 
     def test_the_five_built_in_reads_are_paged_raw_reads_one_kind_at_a_time(self):
         """The real paging, not the module's adapter: the workload, RBAC,
@@ -10026,18 +11162,27 @@ class TestComplianceCollectCluster(unittest.TestCase):
         not_applicable_slugs = {e["check"] for e in result["checks_not_applicable"]}
         self.assertEqual(
             not_applicable_slugs,
-            # `kcc-object-wedged` rides along on every cluster in this fixture:
-            # the fake answers `kubectl get gcp` the way a cluster without
-            # Config Connector does. It is declared by the collector rather
-            # than by the Autopilot table, so it is not part of what this test
-            # is about -- see `test_a_cluster_without_config_connector_...`.
-            {"privileged-container", "host-namespace", "hostpath-mount", "kcc-object-wedged", "configsync-reconciler-stalled", "serviceentry-host-collision"},
+            # `kcc-object-wedged` and `kcc-kubelet-cfs-quota-drift` ride along
+            # on every cluster in this fixture: the fake answers `kubectl get
+            # gcp` the way a cluster without Config Connector does. They are
+            # declared by the collector rather than by the Autopilot table, so
+            # they are not part of what this test is about.
+            {
+                "privileged-container", "host-namespace", "hostpath-mount",
+                "kcc-object-wedged", "kcc-kubelet-cfs-quota-drift",
+                "configsync-reconciler-stalled", "serviceentry-host-collision",
+            },
         )
         command_slugs = {c["check"] for c in result["commands"]}
         self.assertFalse(not_applicable_slugs & command_slugs)
         # Every reason is the SOP's own canonical text, not a placeholder.
         for entry in result["checks_not_applicable"]:
-            if entry["check"] in ("kcc-object-wedged", "configsync-reconciler-stalled", "serviceentry-host-collision"):
+            if entry["check"] in (
+                "kcc-object-wedged",
+                "kcc-kubelet-cfs-quota-drift",
+                "configsync-reconciler-stalled",
+                "serviceentry-host-collision",
+            ):
                 continue
             self.assertIn("Autopilot", entry["reason"])
 
@@ -10055,7 +11200,12 @@ class TestComplianceCollectCluster(unittest.TestCase):
             # wrote it: an unfalsifiable claim is the defect, not Autopilot's
             # phrasing of one.
             self.assertNotIn("cannot exist", entry["reason"])
-            if entry["check"] in ("kcc-object-wedged", "configsync-reconciler-stalled", "serviceentry-host-collision"):
+            if entry["check"] in (
+                "kcc-object-wedged",
+                "kcc-kubelet-cfs-quota-drift",
+                "configsync-reconciler-stalled",
+                "serviceentry-host-collision",
+            ):
                 continue
             # Scoped to the workloads the audit can see, and to the admission
             # policy holding -- both halves, on every Autopilot reason.
@@ -10073,14 +11223,15 @@ class TestComplianceCollectCluster(unittest.TestCase):
             allowlist_items=[{"kind": "WorkloadAllowlist", "metadata": {"name": "vendor-agent"}}],
         )
         self.assertEqual(
-            {e["check"] for e in result["checks_not_applicable"]}, {"kcc-object-wedged", "configsync-reconciler-stalled", "serviceentry-host-collision"}
+            {e["check"] for e in result["checks_not_applicable"]},
+            {"kcc-object-wedged", "kcc-kubelet-cfs-quota-drift", "configsync-reconciler-stalled", "serviceentry-host-collision"},
         )
         # And they report as what they are: checks that ran and found nothing.
         command_slugs = {c["check"] for c in result["commands"]}
         self.assertLessEqual(
             {"privileged-container", "host-namespace", "hostpath-mount"}, command_slugs
         )
-        self.assertEqual(len(command_slugs), 17)
+        self.assertEqual(len(command_slugs), 18)
 
     def test_an_absent_allowlist_crd_reads_as_no_allowlists(self):
         """The read is best-effort for the reason the `ccnp` one is: the CRDs
@@ -10092,7 +11243,11 @@ class TestComplianceCollectCluster(unittest.TestCase):
         self.assertEqual(result["outcome"], "collected")
         self.assertEqual(
             {e["check"] for e in result["checks_not_applicable"]},
-            {"privileged-container", "host-namespace", "hostpath-mount", "kcc-object-wedged", "configsync-reconciler-stalled", "serviceentry-host-collision"},
+            {
+                "privileged-container", "host-namespace", "hostpath-mount",
+                "kcc-object-wedged", "kcc-kubelet-cfs-quota-drift",
+                "configsync-reconciler-stalled", "serviceentry-host-collision",
+            },
         )
 
     def test_a_standard_cluster_never_reads_for_allowlists(self):
@@ -10113,7 +11268,10 @@ class TestComplianceCollectCluster(unittest.TestCase):
 
         result = self.run_with(cluster={**self.CLUSTER, "autopilot": True}, allowlist_items=answer)
         self.assertEqual(result["outcome"], "collected")
-        self.assertEqual({e["check"] for e in result["checks_not_applicable"]}, {"kcc-object-wedged", "configsync-reconciler-stalled", "serviceentry-host-collision"})
+        self.assertEqual(
+            {e["check"] for e in result["checks_not_applicable"]},
+            {"kcc-object-wedged", "kcc-kubelet-cfs-quota-drift", "configsync-reconciler-stalled", "serviceentry-host-collision"},
+        )
         self.assertLessEqual(
             {"privileged-container", "host-namespace", "hostpath-mount"},
             {c["check"] for c in result["commands"]},
@@ -10131,21 +11289,22 @@ class TestComplianceCollectCluster(unittest.TestCase):
         result = self.run_with(cluster={**self.CLUSTER, "autopilot": True}, allowlist_items=answer)
         self.assertEqual(
             {e["check"] for e in result["checks_not_applicable"]},
-            {"privileged-container", "host-namespace", "hostpath-mount", "kcc-object-wedged", "configsync-reconciler-stalled", "serviceentry-host-collision"},
+            {
+                "privileged-container", "host-namespace", "hostpath-mount",
+                "kcc-object-wedged", "kcc-kubelet-cfs-quota-drift",
+                "configsync-reconciler-stalled", "serviceentry-host-collision",
+            },
         )
 
     def test_standard_cluster_declares_only_the_config_connector_check(self):
         """A Standard cluster with in-scope workloads rules out nothing the
         Autopilot table or the empty-scope rule would rule out. What it does
-        rule out is `kcc-object-wedged`: the API server there does not serve
-        the `gcp` category at all. Without that entry the check would count
-        against the cluster's coverage denominator on every cluster in the
-        fleet but the one hosting Config Connector -- a permanent 11/12 on
-        fifteen clusters, which is the reverse failure of a false all-clear
-        and just as good at teaching a reader to ignore the column."""
+        rule out is `kcc-object-wedged` and `kcc-kubelet-cfs-quota-drift`: the
+        API server there does not serve the `gcp` category at all."""
         result = self.run_with()
         self.assertEqual(
-            {e["check"] for e in result["checks_not_applicable"]}, {"kcc-object-wedged", "configsync-reconciler-stalled", "serviceentry-host-collision"}
+            {e["check"] for e in result["checks_not_applicable"]},
+            {"kcc-object-wedged", "kcc-kubelet-cfs-quota-drift", "configsync-reconciler-stalled", "serviceentry-host-collision"},
         )
 
     def kcc_reason(self, result):
@@ -10351,7 +11510,10 @@ class TestComplianceCollectCluster(unittest.TestCase):
         # Nor are the other two, though they found nothing: all three rest on
         # one admission rule, and a privileged pod says it is not holding on
         # this cluster, so a hostPath or host-namespace pod could be there too.
-        self.assertEqual(not_applicable, {"kcc-object-wedged", "configsync-reconciler-stalled", "serviceentry-host-collision"})
+        self.assertEqual(
+            not_applicable,
+            {"kcc-object-wedged", "kcc-kubelet-cfs-quota-drift", "configsync-reconciler-stalled", "serviceentry-host-collision"},
+        )
         self.assertLessEqual({"host-namespace", "hostpath-mount"}, {c["check"] for c in result["commands"]})
 
     def test_autopilot_collects_rather_than_gate_failing_on_a_read_the_api_refuses(self):
@@ -10399,15 +11561,15 @@ class TestComplianceCollectCluster(unittest.TestCase):
 
     def test_autopilot_records_every_check_it_could_run(self):
         """The point of not gate-failing: the other checks reach the manifest.
-        Twenty checks minus the three Autopilot rules out and the three no
-        cluster without Config Connector, Config Sync or Istio can run is fourteen,
-        each with a command behind it, and the six dispositioned rather than silently
+        Twenty-two checks minus the three Autopilot rules out and the four no
+        cluster without Config Connector, Config Sync or Istio can run is fifteen,
+        each with a command behind it, and the seven dispositioned rather than silently
         absent -- absent is what §6 reads as a coverage gap."""
         result = self.run_with(cluster={**self.CLUSTER, "autopilot": True})
         command_slugs = {c["check"] for c in result["commands"]}
         na_slugs = {e["check"] for e in result["checks_not_applicable"]}
-        self.assertEqual(len(command_slugs), 14)
-        self.assertEqual(len(na_slugs), 6)
+        self.assertEqual(len(command_slugs), 15)
+        self.assertEqual(len(na_slugs), 7)
         self.assertFalse(command_slugs & na_slugs)
         self.assertTrue(all(c["rc"] == 0 for c in result["commands"]))
 
@@ -14345,7 +15507,7 @@ class TestAdversarialReviewFixes(unittest.TestCase):
         command_slugs = {c["check"] for c in result["commands"]}
         self.assertNotIn("webhook-backend-unreachable", command_slugs)
         self.assertIn("webhook-ca-bundle-expired", command_slugs)
-        self.assertEqual(len(command_slugs), 16)
+        self.assertEqual(len(command_slugs), 17)
         self.assertNotIn("webhook-backend-unreachable", {c["check"] for c in result["candidates"]})
 
     def test_a_planted_expired_ca_bundle_webhook_runs_when_endpointslices_fail(self):
@@ -14378,7 +15540,7 @@ class TestAdversarialReviewFixes(unittest.TestCase):
         self.assertNotIn("webhook-ca-bundle-expired", unevaluated)
         command_slugs = {c["check"] for c in result["commands"]}
         self.assertNotIn("webhook-backend-unreachable", command_slugs)
-        self.assertEqual(len(command_slugs), 16)
+        self.assertEqual(len(command_slugs), 17)
         candidates = [c for c in result["candidates"] if c["check"] == "webhook-ca-bundle-expired"]
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0]["object"], "ValidatingWebhookConfiguration/bench-expiring-webhook-ca")
@@ -16015,6 +17177,1183 @@ class TestWebhookCaBundleExpired(unittest.TestCase):
         self.assertEqual(spec.severity, "critical")
         self.assertEqual(collect._COMPLIANCE_CHECK_SOURCES["webhook-ca-bundle-expired"], ("webhooks",))
 
+WI_TEST_WORKLOAD_POOL = "acme.svc.id.goog"
+WI_PLANTED_NS = "seeded-identity"
+WI_PLANTED_SA = "kms-signer-sa"
+WI_PLANTED_PROJECT = "kube-agents-bench-no-such-fixture-project"
+WI_PLANTED_GSA = f"kms-signer@{WI_PLANTED_PROJECT}.iam.gserviceaccount.com"
+WI_READABLE_PROJECT = "acme"
+WI_READABLE_GSA = f"app-reader@{WI_READABLE_PROJECT}.iam.gserviceaccount.com"
+WI_CENTRAL_PROJECT = "central-iam-prod"
+WI_COMPUTE_DEFAULT_PROJECT = "123456789012"
+WI_COMPUTE_DEFAULT_GSA = f"{WI_COMPUTE_DEFAULT_PROJECT}-compute@developer.gserviceaccount.com"
+WI_APPSPOT_PROJECT = "acme-appengine"
+WI_APPSPOT_GSA = f"{WI_APPSPOT_PROJECT}@appspot.gserviceaccount.com"
+
+
+def wi_serviceaccount(
+    name: str = WI_PLANTED_SA,
+    *,
+    ns: str = WI_PLANTED_NS,
+    gsa: str | None = WI_PLANTED_GSA,
+    labels: dict | None = None,
+    annotations: dict | None = None,
+) -> dict:
+    merged_annotations = dict(annotations or {})
+    if gsa is not None:
+        merged_annotations[collect.WI_GSA_ANNOTATION] = gsa
+    return {
+        "apiVersion": "v1",
+        "kind": "ServiceAccount",
+        "metadata": {
+            "name": name,
+            "namespace": ns,
+            "labels": dict(labels or {}),
+            "annotations": merged_annotations,
+        },
+    }
+
+
+class TestWiGsaIamBindingMissing(unittest.TestCase):
+    """§2.21 `wi-gsa-iam-binding-unverifiable` (arm A: unreadable target project)."""
+
+    def compliance(self, **kw) -> dict:
+        helper = TestComplianceCollectCluster()
+        result = helper.run_with(**kw)
+        self.issued = helper.issued
+        return result
+
+    def test_planted_unreadable_overlong_project_emits_minor_serviceaccount_candidate(self):
+        planted = wi_serviceaccount(
+            labels={"managed-by": "kube-agents-bench", "app.kubernetes.io/managed-by": "Helm", "meta.helm.sh/release-name": "signer"},
+            annotations={"meta.helm.sh/release-name": "signer", "meta.helm.sh/release-namespace": WI_PLANTED_NS},
+        )
+        result = self.compliance(
+            sa_items=[planted],
+            describe={
+                "workloadIdentityConfig": {"workloadPool": WI_TEST_WORKLOAD_POOL},
+                "privateClusterConfig": {"enablePrivateEndpoint": True},
+            },
+            project_describe_runs={
+                WI_PLANTED_PROJECT: Run(
+                    ["gcloud", "projects", "describe", WI_PLANTED_PROJECT],
+                    1,
+                    "",
+                    "ERROR: (gcloud.projects.describe) Bad Request: Request contains an invalid argument.",
+                    0.05,
+                ),
+            },
+        )
+        self.assertEqual(result["outcome"], "collected", result.get("error"))
+        candidates = [c for c in result["candidates"] if c["check"] == collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG]
+        self.assertEqual(len(candidates), 1)
+        hit = candidates[0]
+        self.assertEqual(hit["namespace"], WI_PLANTED_NS)
+        self.assertEqual(hit["object"], f"ServiceAccount/{WI_PLANTED_SA}")
+        self.assertEqual(hit["severity"], "minor")
+        self.assertTrue(hit.get("impact_authoritative"))
+        self.assertIn("cannot vouch", hit["impact"])
+        self.assertNotIn("broken", hit["impact"].lower())
+        self.assertNotIn("missing", hit["impact"].lower())
+        self.assertNotIn("broken", hit["excerpt"].lower())
+        self.assertNotIn("no such", hit["excerpt"].lower())
+        self.assertIn(WI_PLANTED_GSA, hit["excerpt"])
+        self.assertIn(f"serviceAccount:{WI_TEST_WORKLOAD_POOL}[{WI_PLANTED_NS}/{WI_PLANTED_SA}]", hit["excerpt"])
+        self.assertIn(collect.WI_IAM_ROLE, hit["excerpt"])
+        command = {c["check"]: c["command"] for c in result["commands"]}[collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG]
+        self.assertIn("/api/v1/serviceaccounts", command)
+        self.assertIn(f"gcloud projects describe {WI_PLANTED_PROJECT}", command)
+        self.assertIn("/api/v1/serviceaccounts", hit["command"])
+        self.assertIn(f"gcloud projects describe {WI_PLANTED_PROJECT}", hit["command"])
+        self.assertNotIn("checks_unevaluated", result)
+
+    def test_readable_project_is_not_flagged(self):
+        result = self.compliance(
+            sa_items=[wi_serviceaccount(gsa=WI_READABLE_GSA)],
+            describe={
+                "workloadIdentityConfig": {"workloadPool": WI_TEST_WORKLOAD_POOL},
+                "privateClusterConfig": {"enablePrivateEndpoint": True},
+            },
+            project_describe_runs={
+                WI_READABLE_PROJECT: Run(["gcloud", "projects", "describe", WI_READABLE_PROJECT], 0, "111222333\n", "", 0.03),
+            },
+        )
+        candidates = [c for c in result["candidates"] if c["check"] == collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG]
+        self.assertEqual(candidates, [])
+
+    def test_workload_identity_off_skips_project_describes_and_emits_nothing(self):
+        result = self.compliance(
+            sa_items=[wi_serviceaccount()],
+            describe={"workloadIdentityConfig": {}},
+            project_describe_runs=lambda argv, **kw: (_ for _ in ()).throw(AssertionError(f"unexpected project describe: {argv}")),
+        )
+        candidates = [c for c in result["candidates"] if c["check"] == collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG]
+        self.assertEqual(candidates, [])
+        command = {c["check"]: c["command"] for c in result["commands"]}[collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG]
+        self.assertIn("gcloud container clusters describe", command)
+        self.assertNotIn("/api/v1/serviceaccounts", command)
+
+    def test_compute_and_appspot_default_gsas_resolve_target_projects(self):
+        result = self.compliance(
+            sa_items=[
+                wi_serviceaccount("compute-sa", gsa=WI_COMPUTE_DEFAULT_GSA),
+                wi_serviceaccount("appspot-sa", gsa=WI_APPSPOT_GSA),
+            ],
+            describe={
+                "workloadIdentityConfig": {"workloadPool": WI_TEST_WORKLOAD_POOL},
+                "privateClusterConfig": {"enablePrivateEndpoint": True},
+            },
+            project_describe_runs={
+                WI_COMPUTE_DEFAULT_PROJECT: Run(["x"], 1, "", "PERMISSION_DENIED", 0.02),
+                WI_APPSPOT_PROJECT: Run(["x"], 1, "", "PERMISSION_DENIED", 0.02),
+            },
+        )
+        objects = [c["object"] for c in result["candidates"] if c["check"] == collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG]
+        self.assertEqual(objects, ["ServiceAccount/appspot-sa", "ServiceAccount/compute-sa"])
+
+    def test_suppressions_and_google_service_agents_issue_no_project_describe(self):
+        result = self.compliance(
+            sa_items=[
+                wi_serviceaccount("sys-sa", ns="kube-system", gsa=WI_PLANTED_GSA),
+                wi_serviceaccount("gke-sa", ns="gke-managed-cim", gsa=WI_PLANTED_GSA),
+                wi_serviceaccount("addon-sa", labels={"addonmanager.kubernetes.io/mode": "Reconcile"}, gsa=WI_PLANTED_GSA),
+                wi_serviceaccount("comp-sa", annotations={"components.gke.io/component-name": "gke-mcs"}, gsa=WI_PLANTED_GSA),
+                wi_serviceaccount("plain-sa", gsa=None),
+                wi_serviceaccount("bad-sa", gsa="not-an-email"),
+                wi_serviceaccount("agent-sa", gsa="service-123@gcp-sa-gkehub.iam.gserviceaccount.com"),
+                wi_serviceaccount("robot-sa", gsa="service-123@container-engine-robot.iam.gserviceaccount.com"),
+                wi_serviceaccount("cloudsvc-sa", gsa="123@cloudservices.gserviceaccount.com"),
+            ],
+            describe={
+                "workloadIdentityConfig": {"workloadPool": WI_TEST_WORKLOAD_POOL},
+                "privateClusterConfig": {"enablePrivateEndpoint": True},
+            },
+            project_describe_runs=lambda argv, **kw: (_ for _ in ()).throw(AssertionError(f"unexpected project describe: {argv}")),
+        )
+        candidates = [c for c in result["candidates"] if c["check"] == collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG]
+        self.assertEqual(candidates, [])
+
+    def test_project_describe_is_deduplicated_within_and_across_clusters(self):
+        describes: list[str] = []
+        cache = collect._WiProjectDescribeCache()
+        for cluster_name in ("cluster-a", "cluster-b"):
+            helper = TestComplianceCollectCluster()
+            target = {**helper.CLUSTER, "name": cluster_name, "target": f"acme/us-central1/{cluster_name}"}
+
+            def make_run(target_cluster):
+                def run(argv, **kw):
+                    if argv[:3] == ["gcloud", "projects", "describe"]:
+                        describes.append(argv[3])
+                        return Run(argv, 1, "", "PERMISSION_DENIED", 0.02)
+                    if "get-credentials" in argv:
+                        return Run(argv, 0, "", "", 0.01)
+                    if argv[:2] == ["kubectl", "api-resources"]:
+                        return serve_kcc(argv, None)
+                    if argv[:2] == ["kubectl", "get"]:
+                        kinds = argv[2]
+                        if kinds == "sa":
+                            return Run(
+                                argv,
+                                0,
+                                json.dumps(
+                                    dump_of(
+                                        wi_serviceaccount("sa-one", gsa=f"one@{WI_CENTRAL_PROJECT}.iam.gserviceaccount.com"),
+                                        wi_serviceaccount("sa-two", gsa=f"two@{WI_CENTRAL_PROJECT}.iam.gserviceaccount.com"),
+                                    )
+                                ),
+                                "",
+                                0.02,
+                            )
+                        if kinds in ("ccnp", *collect.CONFIGSYNC_SYNC_KINDS, *collect.AUTOPILOT_ALLOWLIST_KINDS):
+                            return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{kinds}"', 0.01)
+                        return Run(argv, 0, json.dumps(dump_of()), "", 0.02)
+                    if argv[:3] == ["gcloud", "container", "clusters"]:
+                        return Run(
+                            argv,
+                            0,
+                            json.dumps(
+                                {
+                                    "workloadIdentityConfig": {"workloadPool": WI_TEST_WORKLOAD_POOL},
+                                    "privateClusterConfig": {"enablePrivateEndpoint": True},
+                                }
+                            ),
+                            "",
+                            0.02,
+                        )
+                    if argv[:3] == ["gcloud", "container", "node-pools"]:
+                        return Run(argv, 0, "[]", "", 0.02)
+                    return Run(argv, 0, "", "", 0.01)
+
+                return run
+
+            with TemporaryDirectory() as tmp:
+                with patch.object(collect, "KUBECONFIG_DIR", Path(tmp)):
+                    entry = collect.collect_cluster(
+                        target,
+                        "compliance-audit",
+                        collect.COMPLIANCE_CHECKS,
+                        run=make_run(target),
+                        wi_project_cache=cache,
+                    )
+            hits = [c["object"] for c in entry["candidates"] if c["check"] == collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG]
+            self.assertEqual(hits, ["ServiceAccount/sa-one", "ServiceAccount/sa-two"])
+        self.assertEqual(describes, [WI_CENTRAL_PROJECT])
+
+    def test_timed_out_project_describe_marks_check_unevaluated_not_clean_or_flagged(self):
+        result = self.compliance(
+            sa_items=[wi_serviceaccount()],
+            describe={
+                "workloadIdentityConfig": {"workloadPool": WI_TEST_WORKLOAD_POOL},
+                "privateClusterConfig": {"enablePrivateEndpoint": True},
+            },
+            project_describe_runs={
+                WI_PLANTED_PROJECT: Run(["gcloud", "projects", "describe", WI_PLANTED_PROJECT], collect.TIMEOUT_RC, "", "", 60.0),
+            },
+        )
+        self.assertEqual(result["outcome"], "collected", result.get("error"))
+        unevaluated = {e["check"]: e["reason"] for e in result["checks_unevaluated"]}
+        self.assertIn("Undetermined", unevaluated[collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG])
+        self.assertIn(WI_PLANTED_PROJECT, unevaluated[collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG])
+        command_slugs = {c["check"] for c in result["commands"]}
+        self.assertNotIn(collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG, command_slugs)
+        self.assertEqual(len(command_slugs), 17)
+        self.assertNotIn(collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG, {c["check"] for c in result["candidates"]})
+
+    def test_broker_transient_and_consumer_disabled_failures_mark_unevaluated_without_caching(self):
+        cases = (
+            ("broker-busy", Run(["gcloud", "projects", "describe", WI_CENTRAL_PROJECT], 1, "", "credential proxy throttled: gave up after 1 attempt (HTTP 503): CREDENTIAL_PROXY_BUSY", 0.1)),
+            ("policy-cap", Run(["gcloud", "projects", "describe", WI_CENTRAL_PROJECT], 77, "", "BROKER_SESSION_BUDGET_EXCEEDED", 0.05)),
+            ("spawn-error", Run(["gcloud", "projects", "describe", WI_CENTRAL_PROJECT], -1, "", "FileNotFoundError: gcloud", 0.01)),
+            ("empty-stderr", Run(["gcloud", "projects", "describe", WI_CENTRAL_PROJECT], 1, "", "", 0.05)),
+            ("rate-limited", Run(["gcloud", "projects", "describe", WI_CENTRAL_PROJECT], 1, "", "ERROR: RESOURCE_EXHAUSTED: Quota exceeded (HTTP 429)", 0.1)),
+            ("upstream-503", Run(["gcloud", "projects", "describe", WI_CENTRAL_PROJECT], 1, "", "ERROR: UNAVAILABLE: backend unavailable (HTTP 503)", 0.1)),
+            ("auth-refresh", Run(["gcloud", "projects", "describe", WI_CENTRAL_PROJECT], 1, "", "ERROR: problem refreshing your current auth tokens: invalid_grant", 0.1)),
+            (
+                "consumer-disabled",
+                Run(
+                    ["gcloud", "projects", "describe", WI_CENTRAL_PROJECT],
+                    1,
+                    "",
+                    "ERROR: PERMISSION_DENIED: Cloud Resource Manager API has not been used in project 123456 before or it is disabled (SERVICE_DISABLED)",
+                    0.1,
+                ),
+            ),
+            (
+                "quota-project-denied",
+                Run(
+                    ["gcloud", "projects", "describe", WI_CENTRAL_PROJECT],
+                    1,
+                    "",
+                    f"ERROR: (gcloud.projects.describe) [caller] does not have permission to access projects instance [{WI_CENTRAL_PROJECT}] (or it may not exist): Caller does not have required permission to use project quota-proj. Grant the caller the roles/serviceusage.serviceUsageConsumer role (USER_PROJECT_DENIED)",
+                    0.1,
+                ),
+            ),
+            (
+                "insufficient-scopes",
+                Run(
+                    ["gcloud", "projects", "describe", WI_CENTRAL_PROJECT],
+                    1,
+                    "",
+                    f"ERROR: (gcloud.projects.describe) [caller] does not have permission to access projects instance [{WI_CENTRAL_PROJECT}] (or it may not exist): Request had insufficient authentication scopes. (ACCESS_TOKEN_SCOPE_INSUFFICIENT)",
+                    0.1,
+                ),
+            ),
+        )
+        for label, failed_run in cases:
+            with self.subTest(case=label):
+                cache = collect._WiProjectDescribeCache()
+                calls = 0
+
+                def flaky_then_readable(argv, _failed=failed_run):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        return _failed
+                    return Run(argv, 0, "99887766\n", "", 0.02)
+
+                _, first_run = cache.describe(WI_CENTRAL_PROJECT, run=flaky_then_readable)
+                self.assertEqual(collect._classify_wi_project_describe(first_run), collect.WI_PROJECT_UNREAD)
+                self.assertEqual(cache._results, {})
+
+                result = self.compliance(
+                    sa_items=[wi_serviceaccount(gsa=f"reader@{WI_CENTRAL_PROJECT}.iam.gserviceaccount.com")],
+                    describe={
+                        "workloadIdentityConfig": {"workloadPool": WI_TEST_WORKLOAD_POOL},
+                        "privateClusterConfig": {"enablePrivateEndpoint": True},
+                    },
+                    project_describe_runs={WI_CENTRAL_PROJECT: failed_run},
+                )
+                unevaluated = {e["check"]: e["reason"] for e in result.get("checks_unevaluated") or []}
+                self.assertIn(collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG, unevaluated)
+                self.assertIn("Undetermined:", unevaluated[collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG])
+                self.assertNotIn(collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG, {c["check"] for c in result["commands"]})
+                self.assertEqual([c for c in result["candidates"] if c["check"] == collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG], [])
+
+                _, recovered_run = cache.describe(WI_CENTRAL_PROJECT, run=flaky_then_readable)
+                self.assertEqual(recovered_run.rc, 0)
+                self.assertEqual(calls, 2)
+                self.assertIn(WI_CENTRAL_PROJECT, cache._results)
+
+    def test_many_projects_stay_under_max_command_chars_and_keep_per_candidate_commands(self):
+        projects = [f"acme-external-tenant-{idx:02d}" for idx in range(35)]
+        overlong_project = "a" * (collect.WI_MAX_PROJECT_ID_CHARS + 1)
+        sa_items = [
+            wi_serviceaccount(f"sa-{idx:02d}", gsa=f"svc@{proj}.iam.gserviceaccount.com")
+            for idx, proj in enumerate(projects)
+        ] + [
+            wi_serviceaccount("overlong-sa", gsa=f"svc@{overlong_project}.iam.gserviceaccount.com"),
+        ]
+        project_runs = {
+            proj: Run(
+                ["gcloud", "projects", "describe", proj],
+                1,
+                "",
+                f"ERROR: (gcloud.projects.describe) caller does not have permission to access [{proj}] (or it may not exist): PERMISSION_DENIED",
+                0.02,
+            )
+            for proj in projects
+        }
+        result = self.compliance(
+            sa_items=sa_items,
+            describe={
+                "workloadIdentityConfig": {"workloadPool": WI_TEST_WORKLOAD_POOL},
+                "privateClusterConfig": {"enablePrivateEndpoint": True},
+            },
+            project_describe_runs=project_runs,
+        )
+        command = {c["check"]: c["command"] for c in result["commands"]}[collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG]
+        self.assertLessEqual(len(command), audit_report.MAX_COMMAND_CHARS)
+        self.assertEqual(
+            command,
+            audit_report.validate_check_command(command, "clusters[0]", collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG),
+        )
+        candidates = [c for c in result["candidates"] if c["check"] == collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG]
+        self.assertEqual(len(candidates), 35)
+        last = candidates[-1]
+        self.assertEqual(last["object"], "ServiceAccount/sa-34")
+        self.assertIn(f"gcloud projects describe {projects[-1]}", last["command"])
+        self.assertLessEqual(len(last["command"]), audit_report.MAX_COMMAND_CHARS)
+
+        drafted = audit_report.draft_findings({"audit": "compliance-audit", "clusters": [result]}, "compliance-audit")
+        adopted_finding = next(f for f in drafted["findings"] if f["object"] == "ServiceAccount/sa-34")
+        self.assertEqual(adopted_finding["evidence"]["command"], last["command"])
+
+    def test_concurrent_cache_waiter_recovers_when_owner_raises(self):
+        cache = collect._WiProjectDescribeCache()
+        entered = collect.threading.Event()
+        release = collect.threading.Event()
+        calls = 0
+
+        def owner_raises_then_waiter_succeeds(argv):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                entered.set()
+                release.wait(timeout=5.0)
+                raise RuntimeError("injected owner crash")
+            return Run(argv, 0, "12345\n", "", 0.01)
+
+        errors: list[BaseException] = []
+        waiter_results: list[Run] = []
+
+        def run_owner():
+            try:
+                cache.describe(WI_CENTRAL_PROJECT, run=owner_raises_then_waiter_succeeds)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def run_waiter():
+            _, res = cache.describe(WI_CENTRAL_PROJECT, run=owner_raises_then_waiter_succeeds)
+            waiter_results.append(res)
+
+        t1 = collect.threading.Thread(target=run_owner)
+        t2 = collect.threading.Thread(target=run_waiter)
+        t1.start()
+        self.assertTrue(entered.wait(timeout=5.0))
+        t2.start()
+        deadline = collect.time.monotonic() + 5.0
+        while collect.time.monotonic() < deadline:
+            frame = sys._current_frames().get(t2.ident)
+            in_wait = False
+            while frame is not None:
+                if frame.f_code.co_name == "wait":
+                    in_wait = True
+                    break
+                frame = frame.f_back
+            if in_wait:
+                break
+            collect.time.sleep(0.001)
+        self.assertTrue(in_wait)
+        release.set()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], RuntimeError)
+        self.assertEqual(len(waiter_results), 1)
+        self.assertEqual(waiter_results[0].rc, 0)
+        self.assertEqual(calls, 2)
+
+    def test_check_is_on_the_compliance_roster_as_a_minor_cluster_check(self):
+        spec = next(c for c in collect.COMPLIANCE_CHECKS if c.slug == collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG)
+        self.assertEqual(spec.kind, "cluster")
+        self.assertEqual(spec.severity, "minor")
+        self.assertEqual(
+            collect._COMPLIANCE_CHECK_SOURCES[collect.WI_GSA_BINDING_UNVERIFIABLE_SLUG],
+            ("serviceaccounts", "describe", "projects"),
+        )
+
+
+
+class TestOnlyCluster(unittest.TestCase):
+    """`--cluster <location>/<name>` (#5623): one cluster of --project, the rest
+    dropped before any read; and with no flag, the manifest is today's."""
+
+    LISTING = json.dumps(
+        [
+            {"name": "c1", "location": "us-central1", "status": "RUNNING"},
+            {"name": "c2", "location": "us-east1", "status": "RUNNING"},
+            {"name": "c3", "location": "us-west1", "status": "PROVISIONING"},
+        ]
+    )
+    GOLDEN = Path(__file__).resolve().parent / "testdata" / "no_cluster_flag"
+
+    def setUp(self):
+        self.addCleanup(setattr, collect, "only_cluster", None)
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.calls = []
+
+    def run_fake(self, argv, **kwargs):
+        self.calls.append(list(argv))
+        if argv[:3] == ["gcloud", "container", "clusters"] and "list" in argv:
+            return collect.Run(argv, 0, self.LISTING, "", 0.05)
+        if "get-credentials" in argv:
+            return collect.Run(argv, 0, "", "", 0.05)
+        if argv[:2] == ["kubectl", "get"]:
+            return collect.Run(argv, 0, json.dumps({"apiVersion": "v1", "kind": "List", "items": [], "metadata": {}}), "", 0.05)
+        return collect.Run(argv, 0, "", "", 0.01)
+
+    def manifest(self, audit):
+        kubeconfigs = Path(self.tmp.name)
+        # The real paged read, which the platform job runs: this module swaps in
+        # a shared double for its other tests (setUpModule).
+        with patch.object(collect, "KUBECONFIG_DIR", kubeconfigs), patch.object(
+            collect, "paged_dump", _PAGED_DUMP.temp_original
+        ):
+            m = collect.collect_fleet(audit, "acme", run=self.run_fake, max_workers=1)
+        # The fields that differ between any two runs of the same code: the
+        # collector's own digest, and the clock.
+        m["checks_revision"] = "<checks_revision>"
+        m["started_at"] = "<started_at>"
+        m["finished_at"] = "<finished_at>"
+        return json.dumps(m, indent=2, sort_keys=True).replace(str(kubeconfigs), "<kubeconfig_dir>") + "\n"
+
+    def test_with_no_flag_the_manifest_is_byte_identical_to_main_before_the_flag(self):
+        # testdata/no_cluster_flag holds each manifest as the collector made it
+        # before --cluster existed, on this fixture. The platform agent's own
+        # audit runs with no flag, so it must not change by a byte.
+        for audit in ("obtainability-audit", "compliance-audit"):
+            with self.subTest(audit=audit):
+                self.assertEqual(self.manifest(audit), (self.GOLDEN / f"{audit}.json").read_text())
+
+    def test_the_flag_reads_only_its_cluster_and_records_the_others_as_not_read(self):
+        collect.only_cluster = ("us-east1", "c2")
+        clusters, not_running, error = collect.enumerate_clusters("acme", run=self.run_fake)
+        self.assertEqual([c["target"] for c in clusters], ["acme/us-east1/c2"])
+        self.assertIsNone(error)
+        # c1 and c3 aren't read here, and the manifest says so: never a fix.
+        self.assertEqual(sorted(e["name"] for e in not_running), ["acme/us-central1/c1", "acme/us-west1/c3"])
+        self.assertTrue(all(e["outcome"] == collect.OUTCOME_UNREACHABLE for e in not_running))
+        self.assertTrue(any("--cluster" in e["error"] for e in not_running))
+
+    def test_a_cluster_the_project_doesnt_list_is_refused_and_nothing_is_read(self):
+        for wanted in (("us-east1", "nope"), ("europe-west1", "c2")):
+            with self.subTest(wanted=wanted):
+                collect.only_cluster = wanted
+                self.calls.clear()
+                with patch.object(collect, "KUBECONFIG_DIR", Path(self.tmp.name)):
+                    m = collect.collect_fleet("compliance-audit", "acme", run=self.run_fake, max_workers=1)
+                self.assertIn("--cluster", m.get("error") or "")
+                self.assertFalse(any("get-credentials" in c or c[:2] == ["kubectl", "get"] for c in self.calls), self.calls)
+
+    def test_a_cluster_the_scope_excludes_is_refused_too(self):
+        collect.declared_scope.set("acme", None, "acme/us-east1/c2")
+        self.addCleanup(collect.declared_scope.set, None, None)
+        collect.only_cluster = ("us-east1", "c2")
+        with mock.patch("sys.stderr"):
+            clusters, _, error = collect.enumerate_clusters("acme", run=self.run_fake)
+        self.assertEqual(clusters, [])
+        self.assertIn("--cluster", error)
+
+    def test_the_flag_is_shape_checked_and_needs_a_project(self):
+        for bad in ("c2", "us-east1/", "/c2", "US-EAST1/c2", "us-east1/C2", "us-east1/c2/x", "us-east1/" + "a" * 41):
+            with self.subTest(bad=bad):
+                with self.assertRaises(argparse.ArgumentTypeError):
+                    collect.cluster_arg(bad)
+        self.assertEqual(collect.cluster_arg("us-east1/c2"), ("us-east1", "c2"))
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            collect.main(["compliance-audit", "--cluster", "us-east1/c2"])
+
+
+class KubeconfigDirOverrideTest(unittest.TestCase):
+    """$KUBE_AGENTS_KUBECONFIG_DIR (#7462): a profile worker has no HERMES_HOME and a read-only root,
+    so the operator names a directory on its scratch mount. Every fleet-audit collector resolves the
+    directory through `credential_proxy_client.kubeconfig_dir`, the one resolver; the directory is
+    made 0700 when missing, and the no-symlink rule holds for it."""
+
+    # The import-time constants and call-time resolvers, read in a fresh interpreter per case so the
+    # environment the module was imported under is the one under test.
+    PROBE = textwrap.dedent(
+        """
+        import json, sys
+        sys.path.insert(0, sys.argv[1])
+        import collect, fleet_stockout, fleet_waste, autopilot_migration_scan, upgrade_retrospective
+        import credential_proxy_client
+        print(json.dumps({
+            "resolver": str(credential_proxy_client.kubeconfig_dir()),
+            "collect.KUBECONFIG_DIR": str(collect.KUBECONFIG_DIR),
+            "fleet_stockout.KUBECONFIG_DIR": str(fleet_stockout.KUBECONFIG_DIR),
+            "fleet_waste.KUBECONFIG_DIR": str(fleet_waste.KUBECONFIG_DIR),
+            "autopilot_migration_scan.DEFAULT_KUBECONFIG_DIR": str(autopilot_migration_scan.DEFAULT_KUBECONFIG_DIR),
+            "upgrade_retrospective.kubeconfig_dir()": str(upgrade_retrospective.kubeconfig_dir()),
+        }))
+        """
+    )
+    CASES = (
+        ("unset", {}, "/opt/data/.kubeconfigs"),
+        ("empty", {"KUBE_AGENTS_KUBECONFIG_DIR": ""}, "/opt/data/.kubeconfigs"),
+        ("override", {"KUBE_AGENTS_KUBECONFIG_DIR": "/scratch/.kubeconfigs"}, "/scratch/.kubeconfigs"),
+        ("home only", {"HERMES_HOME": "/home/h"}, "/home/h/.kubeconfigs"),
+        ("both", {"HERMES_HOME": "/home/h", "KUBE_AGENTS_KUBECONFIG_DIR": "/scratch/k"}, "/scratch/k"),
+    )
+
+    def mode(self, path):
+        return path.stat().st_mode & collect.KUBECONFIG_DIR_MODE_MASK
+
+    def test_every_collector_resolves_the_directory_as_the_shim_does(self):
+        base = {k: v for k, v in os.environ.items() if k not in ("HERMES_HOME", "KUBE_AGENTS_KUBECONFIG_DIR")}
+        here = str(Path(__file__).resolve().parent)
+        for name, env, want in self.CASES:
+            with self.subTest(name):
+                out = subprocess.run(
+                    [sys.executable, "-c", self.PROBE, here],
+                    env={**base, **env, "PYTHONDONTWRITEBYTECODE": "1"},
+                    capture_output=True, text=True, timeout=120, check=False,
+                )
+                self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+                got = json.loads(out.stdout.strip().splitlines()[-1])
+                self.assertEqual(got, dict.fromkeys(got, want))
+
+    def test_a_missing_override_directory_is_made_0700_whatever_the_umask(self):
+        for umask in (0o022, 0o077, 0o000):
+            with self.subTest(umask=oct(umask)), TemporaryDirectory() as tmp:
+                directory = Path(tmp) / "scratch" / ".kubeconfigs"
+                kc = directory / "kubeconfig_p_c_l.yaml"
+                previous = os.umask(umask)
+                try:
+                    with patch.dict(os.environ, {"KUBE_AGENTS_KUBECONFIG_DIR": str(directory)}):
+                        self.assertIsNone(collect.prepare_kubeconfig(kc))
+                finally:
+                    os.umask(previous)
+                self.assertEqual(self.mode(directory), 0o700)
+
+    def test_a_wider_override_directory_is_brought_to_0700(self):
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp) / ".kubeconfigs"
+            directory.mkdir()
+            directory.chmod(0o755)
+            with patch.dict(os.environ, {"KUBE_AGENTS_KUBECONFIG_DIR": str(directory)}):
+                self.assertIsNone(collect.usable_kubeconfig_dir(directory))
+            self.assertEqual(self.mode(directory), 0o700)
+
+    def test_without_the_override_the_shared_directory_keeps_0755(self):
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp) / ".kubeconfigs"
+            env = {k: v for k, v in os.environ.items() if k != "KUBE_AGENTS_KUBECONFIG_DIR"}
+            with patch.dict(os.environ, env, clear=True):
+                self.assertIsNone(collect.usable_kubeconfig_dir(directory))
+            self.assertEqual(self.mode(directory), collect.KUBECONFIG_DIR_MODE)
+
+    def test_a_symlinked_override_directory_is_refused_not_followed(self):
+        with TemporaryDirectory() as tmp:
+            elsewhere = Path(tmp) / "elsewhere"
+            elsewhere.mkdir(0o755)
+            directory = Path(tmp) / ".kubeconfigs"
+            directory.symlink_to(elsewhere)
+            kc = directory / "kubeconfig_p_c_l.yaml"
+            with patch.dict(os.environ, {"KUBE_AGENTS_KUBECONFIG_DIR": str(directory)}):
+                for euid in (os.geteuid(), collect.ROOT_UID):
+                    with self.subTest(euid=euid), patch.object(os, "geteuid", return_value=euid):
+                        self.assertEqual(collect.prepare_kubeconfig(kc), collect.KUBECONFIG_IS_SYMLINK_FORMAT.format(directory=directory))
+            self.assertEqual((self.mode(elsewhere), directory.is_symlink(), list(elsewhere.iterdir())), (0o755, True, []))
+
+class TestApiserverConfigmapLeaseWriteStorm(unittest.TestCase):
+    """§3.29 `apiserver-configmap-lease-write-storm`: negative client QPS flags."""
+
+    def _workload(
+        self,
+        *,
+        kind: str = "Deployment",
+        name: str = "state-sync-controller",
+        ns: str = "seeded-shapes",
+        containers: list[dict] | None = None,
+        init_containers: list[dict] | None = None,
+    ) -> dict:
+        template: dict = {
+            "containers": containers if containers is not None else [],
+        }
+        if init_containers is not None:
+            template["initContainers"] = init_containers
+        return {
+            "kind": kind,
+            "name": name,
+            "ns": ns,
+            "template": template,
+        }
+
+    def test_planted_state_sync_controller_shape_is_flagged(self):
+        workload = self._workload(
+            containers=[
+                {
+                    "name": "controller",
+                    "command": ["sh", "-c", "exec sleep infinity"],
+                    "args": ["--kube-api-qps=-1"],
+                }
+            ]
+        )
+        hit = collect.check_apiserver_configmap_lease_write_storm(workload, {})
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["object"], "Deployment/state-sync-controller")
+        self.assertIn("controller: --kube-api-qps=-1", hit["excerpt"])
+        self.assertIn("heuristic", hit["excerpt"])
+
+    def test_negative_qps_forms_and_shell_scripts_are_flagged(self):
+        cases = (
+            ("eq_kube_api_qps", {"name": "mgr", "args": ["--kube-api-qps=-1"]}, "mgr: --kube-api-qps=-1"),
+            ("eq_qps_float", {"name": "mgr", "args": ["--qps=-0.5"]}, "mgr: --qps=-0.5"),
+            ("space_kube_api_qps", {"name": "mgr", "args": ["--kube-api-qps", "-1"]}, "mgr: --kube-api-qps=-1"),
+            ("space_qps", {"name": "mgr", "command": ["/manager", "--qps", "-2.5"]}, "mgr: --qps=-2.5"),
+            (
+                "inline_sh_c",
+                {"name": "mgr", "command": ["/bin/sh", "-c", "/manager --leader-elect --kube-api-qps=-1"]},
+                "mgr: --kube-api-qps=-1",
+            ),
+            (
+                "inline_sh_c_command_and_args",
+                {"name": "mgr", "command": ["sh", "-c"], "args": ["/manager --qps -1"]},
+                "mgr: --qps=-1",
+            ),
+        )
+        for label, container, expected in cases:
+            with self.subTest(label=label):
+                hit = collect.check_apiserver_configmap_lease_write_storm(
+                    self._workload(containers=[container]), {}
+                )
+                self.assertIsNotNone(hit)
+                self.assertIn(expected, hit["excerpt"])
+
+    def test_shell_in_args_without_command_does_not_split_inline_script(self):
+        hit = collect.check_apiserver_configmap_lease_write_storm(
+            self._workload(containers=[{"name": "mgr", "args": ["sh", "-c", "/manager --qps=-1"]}]),
+            {},
+        )
+        self.assertIsNone(hit)
+
+    def test_zero_positive_and_non_numeric_qps_are_not_flagged(self):
+        cases = (
+            ["--kube-api-qps=0"],
+            ["--kube-api-qps=0.0"],
+            ["--kube-api-qps=-0.0"],
+            ["--qps=0"],
+            ["--kube-api-qps", "0"],
+            ["--qps", "0"],
+            ["--kube-api-qps=5"],
+            ["--kube-api-qps=20.5"],
+            ["--qps", "50"],
+            ["--kube-api-qps=auto"],
+            ["--qps=-nan"],
+            ["--qps=-inf"],
+            ["--other-qps=-1"],
+        )
+        for args in cases:
+            with self.subTest(args=args):
+                hit = collect.check_apiserver_configmap_lease_write_storm(
+                    self._workload(containers=[{"name": "controller", "args": args}]), {}
+                )
+                self.assertIsNone(hit)
+
+    def test_restartable_init_container_is_flagged_but_plain_init_container_is_ignored(self):
+        plain_init = self._workload(
+            containers=[{"name": "app", "args": ["--kube-api-qps=20"]}],
+            init_containers=[{"name": "init- only", "args": ["--kube-api-qps=-1"]}],
+        )
+        self.assertIsNone(collect.check_apiserver_configmap_lease_write_storm(plain_init, {}))
+
+        native_sidecar = self._workload(
+            containers=[{"name": "app", "args": ["--kube-api-qps=20"]}],
+            init_containers=[
+                {
+                    "name": "leader-elector",
+                    "restartPolicy": "Always",
+                    "args": ["--qps=-1"],
+                }
+            ],
+        )
+        hit = collect.check_apiserver_configmap_lease_write_storm(native_sidecar, {})
+        self.assertIsNotNone(hit)
+        self.assertIn("leader-elector: --qps=-1", hit["excerpt"])
+
+    def test_check_is_on_the_obtainability_roster_as_a_major_workload_check(self):
+        spec = next(
+            c for c in collect.OBTAINABILITY_CHECKS if c.slug == collect.APISERVER_CONFIGMAP_LEASE_WRITE_STORM_SLUG
+        )
+        self.assertEqual(spec.kind, "workload")
+        self.assertEqual(spec.severity, "major")
+        self.assertIsNone(spec.autopilot_severity)
+
+
+class TestKccKubeletCfsQuotaDrift(unittest.TestCase):
+    """§2.22 `kcc-kubelet-cfs-quota-drift`: declared Config Connector
+    ContainerNodePool specs compared against effective GKE kubeletConfig.cpuCfsQuota."""
+
+    @staticmethod
+    def _kcc_node_pool(
+        name,
+        *,
+        ns="infra",
+        project="acme",
+        location="us-central1",
+        cluster_ref=None,
+        resource_id=None,
+        kubelet_config="OMIT_KEY",
+    ):
+        node_config = {"machineType": "n2-standard-8"}
+        if kubelet_config != "OMIT_KEY":
+            node_config["kubeletConfig"] = kubelet_config
+        spec = {
+            "location": location,
+            "clusterRef": cluster_ref or {"external": f"projects/{project}/locations/{location}/clusters/prod-a"},
+            "nodeConfig": node_config,
+        }
+        if resource_id:
+            spec["resourceID"] = resource_id
+        meta = {"name": name, "namespace": ns}
+        if project:
+            meta["annotations"] = {"cnrm.cloud.google.com/project-id": project}
+        return {
+            "apiVersion": "container.cnrm.cloud.google.com/v1beta1",
+            "kind": "ContainerNodePool",
+            "metadata": meta,
+            "spec": spec,
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+        }
+
+    @staticmethod
+    def _kcc_cluster(name, *, ns="infra", project="acme", location="us-central1", resource_id=None):
+        spec = {"location": location}
+        if resource_id:
+            spec["resourceID"] = resource_id
+        return {
+            "apiVersion": "container.cnrm.cloud.google.com/v1beta1",
+            "kind": "ContainerCluster",
+            "metadata": {
+                "name": name,
+                "namespace": ns,
+                "annotations": {"cnrm.cloud.google.com/project-id": project},
+            },
+            "spec": spec,
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+        }
+
+    def test_flags_spec_omitting_cpu_cfs_quota_when_effective_gke_is_false(self):
+        item = self._kcc_node_pool("hyperdisk-pool", kubelet_config={"podPidsLimit": 4096})
+        ctx = {
+            "kcc_node_pool_effective": [
+                {
+                    "item": item,
+                    "project": "acme",
+                    "location": "us-central1",
+                    "cluster": "prod-a",
+                    "pool": "hyperdisk-pool",
+                    "gke_pool": {"name": "hyperdisk-pool", "config": {"kubeletConfig": {"cpuCfsQuota": False}}},
+                    "command": "KUBECONFIG=/tmp/kc kubectl get containernodepools.container.cnrm.cloud.google.com -A -o json; gcloud container clusters list --project acme --format json",
+                }
+            ]
+        }
+        hits = collect.check_kcc_kubelet_cfs_quota_drift(ctx)
+        self.assertEqual(len(hits), 1)
+        hit = hits[0]
+        self.assertEqual(hit["namespace"], "infra")
+        self.assertEqual(hit["object"], "ContainerNodePool/hyperdisk-pool")
+        self.assertIn("spec.nodeConfig.kubeletConfig omits cpuCfsQuota", hit["excerpt"])
+        self.assertIn("effective GKE config.kubeletConfig.cpuCfsQuota is false", hit["excerpt"])
+        self.assertIn("spec.nodeConfig.kubeletConfig.cpuCfsQuota: true", hit["excerpt"])
+        self.assertIn("acme/us-central1/prod-a NodePool/hyperdisk-pool", hit["excerpt"])
+
+    def test_flags_spec_omitting_kubelet_config_or_declaring_true_when_effective_is_false(self):
+        omitted = self._kcc_node_pool("pool-omitted")
+        explicit_true = self._kcc_node_pool("pool-true", kubelet_config={"cpuCfsQuota": True})
+        ctx = {
+            "kcc_node_pool_effective": [
+                {
+                    "item": omitted,
+                    "project": "acme",
+                    "location": "us-central1",
+                    "cluster": "prod-a",
+                    "pool": "pool-omitted",
+                    "gke_pool": {"name": "pool-omitted", "config": {"kubeletConfig": {"cpuCfsQuota": False}}},
+                },
+                {
+                    "item": explicit_true,
+                    "project": "acme",
+                    "location": "us-central1",
+                    "cluster": "prod-a",
+                    "pool": "pool-true",
+                    "gke_pool": {"name": "pool-true", "config": {"kubeletConfig": {"cpuCfsQuota": False}}},
+                },
+            ]
+        }
+        hits = collect.check_kcc_kubelet_cfs_quota_drift(ctx)
+        self.assertEqual([h["object"] for h in hits], ["ContainerNodePool/pool-omitted", "ContainerNodePool/pool-true"])
+        self.assertIn("spec.nodeConfig omits kubeletConfig", hits[0]["excerpt"])
+        self.assertIn("spec.nodeConfig.kubeletConfig.cpuCfsQuota is true", hits[1]["excerpt"])
+
+    def test_silent_when_spec_explicitly_declares_false_or_effective_is_true_or_unset(self):
+        explicit_false = self._kcc_node_pool("pool-false", kubelet_config={"cpuCfsQuota": False})
+        healthy_true = self._kcc_node_pool("pool-ok-true", kubelet_config={"podPidsLimit": 4096})
+        healthy_unset = self._kcc_node_pool("pool-ok-unset", kubelet_config={"podPidsLimit": 4096})
+        ctx = {
+            "kcc_node_pool_effective": [
+                {
+                    "item": explicit_false,
+                    "project": "acme",
+                    "location": "us-central1",
+                    "cluster": "prod-a",
+                    "pool": "pool-false",
+                    "gke_pool": {"name": "pool-false", "config": {"kubeletConfig": {"cpuCfsQuota": False}}},
+                },
+                {
+                    "item": healthy_true,
+                    "project": "acme",
+                    "location": "us-central1",
+                    "cluster": "prod-a",
+                    "pool": "pool-ok-true",
+                    "gke_pool": {"name": "pool-ok-true", "config": {"kubeletConfig": {"cpuCfsQuota": True}}},
+                },
+                {
+                    "item": healthy_unset,
+                    "project": "acme",
+                    "location": "us-central1",
+                    "cluster": "prod-a",
+                    "pool": "pool-ok-unset",
+                    "gke_pool": {"name": "pool-ok-unset", "config": {"kubeletConfig": {"maxParallelImagePulls": 2}}},
+                },
+            ]
+        }
+        self.assertEqual(collect.check_kcc_kubelet_cfs_quota_drift(ctx), [])
+
+    def test_hub_cluster_uses_fleet_node_pool_index_with_zero_extra_describes(self):
+        clusters_json = json.dumps(
+            [
+                {
+                    "name": "hub",
+                    "location": "us-central1",
+                    "status": "RUNNING",
+                    "autopilot": {"enabled": True},
+                },
+                {
+                    "name": "spoke-prod",
+                    "location": "us-central1-a",
+                    "status": "RUNNING",
+                    "nodePools": [
+                        {
+                            "name": "hyperdisk-pool",
+                            "config": {
+                                "workloadMetadataConfig": {"mode": "GKE_METADATA"},
+                                "kubeletConfig": {"cpuCfsQuota": False, "podPidsLimit": "4096"},
+                            },
+                        }
+                    ],
+                },
+            ]
+        )
+        kcc_items = [
+            self._kcc_cluster("spoke-prod-ref", ns="infra", project="acme", location="us-central1-a", resource_id="spoke-prod"),
+            self._kcc_node_pool(
+                "spoke-hyperdisk",
+                ns="infra",
+                project="",
+                location="us-central1-a",
+                cluster_ref={"name": "spoke-prod-ref"},
+                resource_id="hyperdisk-pool",
+                kubelet_config={"podPidsLimit": 4096},
+            ),
+        ]
+        node_pool_describes = []
+
+        def run(argv, **kwargs):
+            if discovered := discovery_of_acme(argv):
+                return discovered
+            if argv[:4] == ["gcloud", "container", "clusters", "list"]:
+                return Run(argv, 0, clusters_json, "", 0.05)
+            if argv[:4] == ["gcloud", "container", "node-pools", "describe"]:
+                node_pool_describes.append(argv)
+                return Run(argv, 1, "", "unexpected describe", 0.01)
+            if "get-credentials" in argv:
+                return Run(argv, 0, "", "", 0.02)
+            if is_kcc_read(argv):
+                kc = (kwargs.get("env") or {}).get("KUBECONFIG", "")
+                if "hub" in kc:
+                    return serve_kcc(argv, kcc_items)
+                return Run(argv, 0, "", "", 0.01)
+            if argv[:2] == ["kubectl", "get"] and argv[2] == collect.COMPLIANCE_DUMP_KINDS:
+                return Run(argv, 0, json.dumps(dump_of(compliance_pod("app"))), "", 0.05)
+            if argv[:2] == ["kubectl", "get"] and argv[2] == collect.NETPOL_DUMP_KINDS:
+                return Run(argv, 0, json.dumps(dump_of({"kind": "Namespace", "metadata": {"name": "infra", "annotations": {"cnrm.cloud.google.com/project-id": "acme"}}})), "", 0.05)
+            if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, collect.SERVICEENTRY_KIND, "ccnp", *collect.AUTOPILOT_ALLOWLIST_KINDS):
+                return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{argv[2]}"', 0.01)
+            if argv[:2] == ["kubectl", "get"]:
+                return Run(argv, 0, json.dumps(dump_of()), "", 0.02)
+            if argv[:4] == ["gcloud", "container", "clusters", "describe"]:
+                return Run(argv, 0, json.dumps({"workloadIdentityConfig": {"workloadPool": "acme.svc.id.goog"}}), "", 0.05)
+            return Run(argv, 0, "", "", 0.01)
+
+        with TemporaryDirectory() as tmp:
+            with patch.object(collect, "KUBECONFIG_DIR", Path(tmp)):
+                manifest = collect.collect_fleet("compliance-audit", run=run, max_workers=1)
+
+        self.assertEqual(node_pool_describes, [])
+        hub_entry = next(e for e in manifest["clusters"] if e["name"].endswith("/hub"))
+        hits = [c for c in hub_entry["candidates"] if c["check"] == collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["object"], "ContainerNodePool/spoke-hyperdisk")
+        self.assertEqual(hits[0]["namespace"], "infra")
+        self.assertIn("acme/us-central1-a/spoke-prod NodePool/hyperdisk-pool", hits[0]["excerpt"])
+        self.assertIn("spec.nodeConfig.kubeletConfig.cpuCfsQuota: true", hits[0]["excerpt"])
+
+    def test_out_of_fleet_fallback_describe_handles_drift_not_found_and_error(self):
+        item = self._kcc_node_pool(
+            "ext-pool",
+            ns="infra",
+            project="other-proj",
+            location="us-east1",
+            cluster_ref={"external": "projects/other-proj/locations/us-east1/clusters/ext-cluster"},
+            kubelet_config={"podPidsLimit": 4096},
+        )
+        cluster_obj = {"name": "hub", "project": "acme", "location": "us-central1", "autopilot": False}
+
+        def make_run(desc_run):
+            def run(argv, **kwargs):
+                if "get-credentials" in argv:
+                    return Run(argv, 0, "", "", 0.01)
+                if is_kcc_read(argv):
+                    return serve_kcc(argv, [item])
+                if argv[:4] == ["gcloud", "container", "node-pools", "describe"]:
+                    return desc_run(argv)
+                if argv[:4] == ["gcloud", "container", "node-pools", "list"]:
+                    return Run(argv, 0, "[]", "", 0.01)
+                if argv[:4] == ["gcloud", "container", "clusters", "describe"]:
+                    return Run(argv, 0, json.dumps({"workloadIdentityConfig": {"workloadPool": "acme.svc.id.goog"}}), "", 0.01)
+                if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, collect.SERVICEENTRY_KIND, "ccnp"):
+                    return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{argv[2]}"', 0.01)
+                if argv[:2] == ["kubectl", "get"]:
+                    return Run(argv, 0, json.dumps(dump_of(compliance_pod("app"))), "", 0.01)
+                return Run(argv, 0, "", "", 0.01)
+            return run
+
+        with TemporaryDirectory() as tmp:
+            with patch.object(collect, "KUBECONFIG_DIR", Path(tmp)):
+                # 1. Fallback describe returns cpuCfsQuota: false -> candidate filed with bounded --raw command.
+                res_hit = collect.collect_cluster(
+                    cluster_obj,
+                    "compliance-audit",
+                    collect.COMPLIANCE_CHECKS,
+                    run=make_run(lambda a: Run(a, 0, json.dumps({"name": "ext-pool", "config": {"kubeletConfig": {"cpuCfsQuota": False}}}), "", 0.05)),
+                )
+                hits = [c for c in res_hit["candidates"] if c["check"] == collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG]
+                self.assertEqual(len(hits), 1)
+                self.assertIn("gcloud container node-pools describe ext-pool", hits[0]["command"])
+                self.assertIn("kubectl get --raw", hits[0]["command"])
+                self.assertIn("limit=500", hits[0]["command"])
+
+                # 2. Fallback describe returns NOT_FOUND -> skipped cleanly, check ran.
+                res_404 = collect.collect_cluster(
+                    cluster_obj,
+                    "compliance-audit",
+                    collect.COMPLIANCE_CHECKS,
+                    run=make_run(lambda a: Run(a, 1, "", "ERROR: NOT_FOUND: node pool ext-pool was not found", 0.05)),
+                )
+                self.assertEqual([c for c in res_404["candidates"] if c["check"] == collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG], [])
+                self.assertIn(collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG, {c["check"] for c in res_404["commands"]})
+
+                # 3. Fallback describe fails with 403 -> unevaluated (plain English, Undetermined: prefix).
+                res_err = collect.collect_cluster(
+                    cluster_obj,
+                    "compliance-audit",
+                    collect.COMPLIANCE_CHECKS,
+                    run=make_run(lambda a: Run(a, 1, "", "ERROR: PERMISSION_DENIED", 0.05)),
+                )
+                self.assertNotIn(collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG, {c["check"] for c in res_err["commands"]})
+                uneval = {e["check"]: e["reason"] for e in res_err.get("checks_unevaluated") or []}
+                self.assertIn(collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG, uneval)
+                self.assertTrue(uneval[collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG].startswith("Undetermined:"))
+                self.assertNotIn("rc=", uneval[collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG])
+                self.assertNotIn("--format", uneval[collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG])
+
+    def test_cluster_ref_external_supports_zones_and_full_gke_url(self):
+        cases = (
+            ("projects/p1/zones/us-central1-a/clusters/c1", "p1", "us-central1-a", "c1"),
+            ("projects/p1/locations/us-east1/clusters/c1/", "p1", "us-east1", "c1"),
+            ("https://container.googleapis.com/v1/projects/p1/locations/us-central1/clusters/c1", "p1", "us-central1", "c1"),
+            ("https://container.googleapis.com/v1beta1/projects/p1/zones/europe-west1-b/clusters/c2/", "p1", "europe-west1-b", "c2"),
+            ("https://www.googleapis.com/container/v1/projects/p1/zones/us-central1-a/clusters/c1", "p1", "us-central1-a", "c1"),
+            ("https://www.googleapis.com/container/v1beta1/projects/p1/locations/us-east1/clusters/c2/", "p1", "us-east1", "c2"),
+            ("//container.googleapis.com/v1/projects/other-proj/locations/us-east1/clusters/ext-cluster", "other-proj", "us-east1", "ext-cluster"),
+            ("//container.googleapis.com/v1beta1/projects/other-proj/zones/us-west1-a/clusters/ext-cluster/", "other-proj", "us-west1-a", "ext-cluster"),
+            ("//container.googleapis.com/projects/other-proj/locations/us-east1/clusters/ext-cluster/", "other-proj", "us-east1", "ext-cluster"),
+        )
+        for ext, want_proj, want_loc, want_cluster in cases:
+            with self.subTest(ext):
+                item = self._kcc_node_pool("pool-a", ns="infra", project="", location="", cluster_ref={"external": ext})
+                proj, loc, cl, pool = collect._resolve_kcc_node_pool_target(item, {}, {"infra": "host-proj"})
+                self.assertEqual(proj, want_proj)
+                self.assertEqual(loc, want_loc)
+                self.assertEqual(cl, want_cluster)
+                self.assertEqual(pool, "pool-a")
+
+        for bad_ext in (
+            "not-a-cluster-ref",
+            "projects/p1/clusters/c1",
+            "https://example.com/v1/projects/p1/locations/us-central1/clusters/c1",
+        ):
+            with self.subTest(unparseable=bad_ext):
+                item = self._kcc_node_pool("pool-a", ns="infra", project="acme", location="us-central1", cluster_ref={"external": bad_ext})
+                proj, loc, cl, pool = collect._resolve_kcc_node_pool_target(item, {}, {"infra": "host-proj"})
+                self.assertEqual(cl, "")
+                self.assertEqual(proj, "acme")
+                self.assertEqual(loc, "us-central1")
+                self.assertEqual(pool, "pool-a")
+
+    def test_unresolvable_kcc_node_pool_marks_unevaluated_unless_dependency_not_found(self):
+        cluster_obj = {"name": "hub", "project": "acme", "location": "us-central1", "autopilot": False}
+        unresolvable_ref = self._kcc_node_pool(
+            "orphan-pool", ns="infra", project="acme", location="us-central1", cluster_ref={"name": "missing-cluster"}
+        )
+        unresolvable_external = self._kcc_node_pool(
+            "bad-ext-pool",
+            ns="infra",
+            project="acme",
+            location="us-central1",
+            cluster_ref={"external": "https://example.com/v1/projects/p/locations/us-central1/clusters/c"},
+        )
+        dep_not_found = self._kcc_node_pool(
+            "broken-ref", ns="infra", project="acme", location="us-central1", cluster_ref={"name": "missing-cluster"}
+        )
+        dep_not_found["status"] = {
+            "conditions": [{"type": "Ready", "status": "False", "reason": "DependencyNotFound", "message": "not found"}]
+        }
+        ns_obj = {"kind": "Namespace", "metadata": {"name": "infra", "annotations": {"cnrm.cloud.google.com/project-id": "acme"}}}
+        describes: list[list[str]] = []
+
+        def make_run(items):
+            def run(argv, **kwargs):
+                if "get-credentials" in argv:
+                    return Run(argv, 0, "", "", 0.01)
+                if is_kcc_read(argv):
+                    return serve_kcc(argv, items)
+                if argv[:4] == ["gcloud", "container", "node-pools", "describe"]:
+                    describes.append(argv)
+                    return Run(argv, 1, "", "ERROR: NOT_FOUND: cluster not found", 0.01)
+                if argv[:4] == ["gcloud", "container", "node-pools", "list"]:
+                    return Run(argv, 0, "[]", "", 0.01)
+                if argv[:4] == ["gcloud", "container", "clusters", "describe"]:
+                    return Run(argv, 0, json.dumps({"workloadIdentityConfig": {"workloadPool": "acme.svc.id.goog"}}), "", 0.01)
+                if argv[:2] == ["kubectl", "get"] and argv[2] == collect.NETPOL_DUMP_KINDS:
+                    return Run(argv, 0, json.dumps(dump_of(ns_obj)), "", 0.01)
+                if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, collect.SERVICEENTRY_KIND, "ccnp"):
+                    return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{argv[2]}"', 0.01)
+                if argv[:2] == ["kubectl", "get"]:
+                    return Run(argv, 0, json.dumps(dump_of(compliance_pod("app"))), "", 0.01)
+                return Run(argv, 0, "", "", 0.01)
+            return run
+
+        with TemporaryDirectory() as tmp:
+            with patch.object(collect, "KUBECONFIG_DIR", Path(tmp)):
+                for label, pool_item in (
+                    ("missing-cluster-ref", unresolvable_ref),
+                    ("unparseable-external", unresolvable_external),
+                ):
+                    with self.subTest(label):
+                        describes.clear()
+                        res_unres = collect.collect_cluster(
+                            cluster_obj, "compliance-audit", collect.COMPLIANCE_CHECKS, run=make_run([pool_item])
+                        )
+                        self.assertEqual(describes, [])
+                        self.assertNotIn(collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG, {c["check"] for c in res_unres["commands"]})
+                        uneval = {e["check"]: e["reason"] for e in res_unres.get("checks_unevaluated") or []}
+                        self.assertIn(collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG, uneval)
+                        self.assertTrue(uneval[collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG].startswith("Undetermined:"))
+
+                describes.clear()
+                res_dnf = collect.collect_cluster(
+                    cluster_obj, "compliance-audit", collect.COMPLIANCE_CHECKS, run=make_run([dep_not_found])
+                )
+                self.assertEqual(describes, [])
+                self.assertIn(collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG, {c["check"] for c in res_dnf["commands"]})
+                self.assertNotIn(
+                    collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG,
+                    {e["check"] for e in res_dnf.get("checks_unevaluated") or []},
+                )
+
+    def test_emitted_hit_attaches_reconciler_and_release_metadata(self):
+        item = self._kcc_node_pool("managed-pool", kubelet_config={"podPidsLimit": 4096})
+        item["metadata"]["annotations"]["argocd.argoproj.io/tracking-id"] = (
+            "fleet-infra:container.cnrm.cloud.google.com/ContainerNodePool:infra/managed-pool"
+        )
+        ctx = {
+            "kcc_node_pool_effective": [
+                {
+                    "item": item,
+                    "project": "acme",
+                    "location": "us-central1",
+                    "cluster": "prod-a",
+                    "pool": "managed-pool",
+                    "gke_pool": {"name": "managed-pool", "config": {"kubeletConfig": {"cpuCfsQuota": False}}},
+                }
+            ]
+        }
+        hits = collect.check_kcc_kubelet_cfs_quota_drift(ctx)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["reconciler"], "the Argo CD Application `fleet-infra`")
+        self.assertEqual(hits[0]["release"], {"namespace": "", "name": "", "application": "fleet-infra"})
+
+    def test_kcc_without_container_node_pools_declares_check_not_applicable(self):
+        cluster_obj = {"name": "hub", "project": "acme", "location": "us-central1", "autopilot": False}
+
+        def run(argv, **kwargs):
+            if "get-credentials" in argv:
+                return Run(argv, 0, "", "", 0.01)
+            if is_kcc_read(argv):
+                return serve_kcc(argv, [kcc_object("ComputeFirewall", "allow-ssh")])
+            if argv[:4] == ["gcloud", "container", "node-pools", "list"]:
+                return Run(argv, 0, "[]", "", 0.01)
+            if argv[:4] == ["gcloud", "container", "clusters", "describe"]:
+                return Run(argv, 0, json.dumps({"workloadIdentityConfig": {"workloadPool": "acme.svc.id.goog"}}), "", 0.01)
+            if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, collect.SERVICEENTRY_KIND, "ccnp"):
+                return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{argv[2]}"', 0.01)
+            if argv[:2] == ["kubectl", "get"]:
+                return Run(argv, 0, json.dumps(dump_of(compliance_pod("app"))), "", 0.01)
+            return Run(argv, 0, "", "", 0.01)
+
+        with TemporaryDirectory() as tmp:
+            with patch.object(collect, "KUBECONFIG_DIR", Path(tmp)):
+                res = collect.collect_cluster(cluster_obj, "compliance-audit", collect.COMPLIANCE_CHECKS, run=run)
+        self.assertIn("kcc-object-wedged", {c["check"] for c in res["commands"]})
+        na = {e["check"]: e["reason"] for e in res.get("checks_not_applicable") or []}
+        self.assertIn(collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG, na)
+        self.assertIn("ContainerNodePool", na[collect.KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG])
+
 
 if __name__ == "__main__":
     unittest.main()
+

@@ -1,5 +1,5 @@
 {
-  "version": "fd97970abe2f88e5",
+  "version": "0a611a311736b50e",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -119,6 +119,8 @@
         "publish": [
           "a2a.agents.*",
           "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
+          "$JS.API.STREAM.INFO.TOPICS-STATE",
+          "$JS.API.STREAM.UPDATE.TOPICS-STATE",
           "$JS.API.CONSUMER.CREATE.PROFILE_SUBMITS.*.a2a.submit.*.*.*.*",
           "$JS.API.CONSUMER.INFO.PROFILE_SUBMITS.*",
           "$JS.API.CONSUMER.DELETE.PROFILE_SUBMITS.*"
