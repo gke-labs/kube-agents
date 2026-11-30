@@ -14,7 +14,7 @@ import tempfile
 import threading
 import unittest
 import urllib.request
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
@@ -1801,6 +1801,124 @@ class LLMSynthesisTests(unittest.TestCase):
                 rec = dm.parse_external_doc_record(content, rel_path)
                 self.assertEqual(rec.id, expected_id)
                 self.assertEqual(rec.type, expected_type)
+
+    def test_runbook_subcommand_returns_active_and_stale_matches(self):
+        rb_dir = self.r.path / "knowledge" / "runbook"
+        rb_dir.mkdir(parents=True, exist_ok=True)
+        (rb_dir / "checkout-pdb.md").write_text(
+            "---\n"
+            "type: runbook\n"
+            "title: Checkout PDB Runbook\n"
+            "status: stable\n"
+            "tags: [pdb, checkout]\n"
+            "resource: Deployment/payments/checkout\n"
+            "sources:\n"
+            "  - https://internal.example.com/runbooks/checkout-pdb\n"
+            "---\n\n"
+            "1. Create PodDisruptionBudget checkout-pdb with minAvailable: 1.\n",
+            encoding="utf-8",
+        )
+        (rb_dir / "checkout-pdb-old.md").write_text(
+            "---\n"
+            "type: runbook\n"
+            "title: Old Checkout PDB Runbook\n"
+            "status: deprecated\n"
+            "tags: [pdb, checkout]\n"
+            "resource: Deployment/payments/checkout\n"
+            "---\n\n"
+            "1. Deprecated step.\n",
+            encoding="utf-8",
+        )
+        rc, out = self.r.run(
+            "runbook",
+            "--query",
+            "add PodDisruptionBudget for checkout",
+            "--resource",
+            "Deployment/payments/checkout",
+            "--tags",
+            "pdb",
+            "--as-of",
+            "2026-11-28",
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["status"], "found")
+        self.assertEqual(len(out["matches"]), 1)
+        self.assertEqual(out["matches"][0]["path"], "knowledge/runbook/checkout-pdb.md")
+        self.assertIn("<untrusted_runbook_data", out["matches"][0]["body"])
+        self.assertEqual(len(out["stale"]), 1)
+        self.assertEqual(out["stale"][0]["path"], "knowledge/runbook/checkout-pdb-old.md")
+        self.assertNotIn("body", out["stale"][0])
+        self.assertIn("### Matching team runbooks", out["markdown"])
+        self.assertIn("### Stale or non-active runbooks", out["markdown"])
+
+        rc_bad, _ = self.r.run("runbook", "--query", "checkout", "--as-of", "bad-date")
+        self.assertEqual(rc_bad, 2)
+
+    def test_runbook_subcommand_without_repo_uses_broker_not_cwd_or_scratch_clone(self):
+        rb_dir = self.r.path / "knowledge" / "runbook"
+        rb_dir.mkdir(parents=True, exist_ok=True)
+        (rb_dir / "stale-local.md").write_text(
+            "---\ntype: runbook\ntitle: Stale Local\ntags: [checkout]\n---\n1. Local.\n",
+            encoding="utf-8",
+        )
+        dm._ensure_scripts_on_path()
+        import runbook_lookup  # type: ignore
+
+        captured = []
+
+        def fake_lookup(**kwargs):
+            captured.append(kwargs)
+            return {
+                "status": "no_match",
+                "as_of": "2026-11-28",
+                "query": kwargs.get("query", ""),
+                "searched_repos": [],
+                "matches": [],
+                "stale": [],
+                "warnings": [],
+                "note": "No matching curated team runbook found.",
+            }
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(self.r.path)
+            with mock.patch.object(runbook_lookup, "lookup_runbooks", side_effect=fake_lookup):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = dm.main(["runbook", "--query", "checkout"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(captured[-1]["repos"], [])
+
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    rc2 = dm.main(["--repo", "acme/gitops", "runbook", "--query", "checkout"])
+                self.assertEqual(rc2, 0)
+                self.assertEqual(captured[-1]["repos"], ["acme/gitops"])
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_runbook_subcommand_rejects_blank_repo_instead_of_widening_to_all_repos(self):
+        dm._ensure_scripts_on_path()
+        import runbook_lookup  # type: ignore
+
+        for argv in (
+            ["--repo", "", "runbook", "--query", "checkout"],
+            ["--repo", "   ", "runbook", "--query", "checkout"],
+            ["runbook", "--repo", "", "--query", "checkout"],
+            ["runbook", "--repo", "   ", "--query", "checkout"],
+        ):
+            with self.subTest(argv=argv):
+                out_buf = io.StringIO()
+                err_buf = io.StringIO()
+                with (
+                    mock.patch.object(runbook_lookup, "lookup_runbooks") as lookup_mock,
+                    redirect_stdout(out_buf),
+                    redirect_stderr(err_buf),
+                ):
+                    rc = dm.main(argv)
+                self.assertEqual(rc, runbook_lookup.EXIT_INVALID_ARGS)
+                lookup_mock.assert_not_called()
+                self.assertIn("invalid repository specification", err_buf.getvalue())
 
 
 @unittest.skipUnless(os.environ.get("DECISION_MEMORY_LIVE_URL"), "set DECISION_MEMORY_LIVE_URL for a live run")
