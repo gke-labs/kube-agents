@@ -9451,20 +9451,21 @@ def test_shell_argvs_split_segments_quotes_and_sh_c_strings():
     assert _shell_argvs_with_exit_propagation("setsid 2>/dev/null python3 f.py --readiness") == [
         (["setsid", "2", ">", "/dev/null", "python3", "f.py", "--readiness"], False),
     ]
+    # setsid is off the closed credit list (#4184), with or without -w.
     assert _shell_argvs_with_exit_propagation("setsid -w python3 f.py --readiness") == [
-        (["setsid", "-w", "python3", "f.py", "--readiness"], True),
+        (["setsid", "-w", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("setsid --wait python3 f.py --readiness") == [
-        (["setsid", "--wait", "python3", "f.py", "--readiness"], True),
+        (["setsid", "--wait", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("setsid --wai python3 f.py --readiness") == [
-        (["setsid", "--wai", "python3", "f.py", "--readiness"], True),
+        (["setsid", "--wai", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("setsid -fw python3 f.py --readiness") == [
-        (["setsid", "-fw", "python3", "f.py", "--readiness"], True),
+        (["setsid", "-fw", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("setsid -wf python3 f.py --readiness") == [
-        (["setsid", "-wf", "python3", "f.py", "--readiness"], True),
+        (["setsid", "-wf", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("setsid -w -V python3 f.py --readiness") == [
         (["setsid", "-w", "-V", "python3", "f.py", "--readiness"], False),
@@ -9537,10 +9538,10 @@ def test_shell_argvs_split_segments_quotes_and_sh_c_strings():
         (["env", "-i", "python3", "-m", "pkg.collect", "--readiness", "--out", "/tmp/setsid"], True),
     ]
     assert _shell_argvs_with_exit_propagation("nice -n10 ./f.py --readiness --out /tmp/setsid") == [
-        (["nice", "-n10", "./f.py", "--readiness", "--out", "/tmp/setsid"], True),
+        (["nice", "-n10", "./f.py", "--readiness", "--out", "/tmp/setsid"], False),
     ]
     assert _shell_argvs_with_exit_propagation("nice -n 10 ./f.py --readiness --out /tmp/setsid") == [
-        (["nice", "-n", "10", "./f.py", "--readiness", "--out", "/tmp/setsid"], True),
+        (["nice", "-n", "10", "./f.py", "--readiness", "--out", "/tmp/setsid"], False),
     ]
     assert _shell_argvs_with_exit_propagation("env -C /tmp setsid python3 f.py --readiness") == [
         (["env", "-C", "/tmp", "setsid", "python3", "f.py", "--readiness"], False),
@@ -9558,10 +9559,10 @@ def test_shell_argvs_split_segments_quotes_and_sh_c_strings():
         (["exec", "-a", "watch", "python3", "f.py", "--readiness"], True),
     ]
     assert _shell_argvs_with_exit_propagation('nice "$DIR/f.py" --readiness -v time') == [
-        (["nice", "$DIR/f.py", "--readiness", "-v", "time"], True),
+        (["nice", "$DIR/f.py", "--readiness", "-v", "time"], False),
     ]
     assert _shell_argvs_with_exit_propagation('chroot "$NEWROOT" ./f.py --readiness -v time') == [
-        (["chroot", "$NEWROOT", "./f.py", "--readiness", "-v", "time"], True),
+        (["chroot", "$NEWROOT", "./f.py", "--readiness", "-v", "time"], False),
     ]
     assert _shell_argvs_with_exit_propagation('bash -nc "python3 f.py --readiness"') == [
         (["bash", "-nc", "python3 f.py --readiness"], True),
@@ -9616,7 +9617,7 @@ def test_shell_argvs_split_segments_quotes_and_sh_c_strings():
         (["chroot", "--", "/mnt", "setsid", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("chroot /tmp/time python3 /opt/chat-collector/collect.py compliance-audit") == [
-        (["chroot", "/tmp/time", "python3", "/opt/chat-collector/collect.py", "compliance-audit"], True),
+        (["chroot", "/tmp/time", "python3", "/opt/chat-collector/collect.py", "compliance-audit"], False),
     ]
     assert _shell_argvs_with_exit_propagation("env -C/tmp/u ./collect.py --out /tmp/setsid compliance-audit") == [
         (["env", "-C/tmp/u", "./collect.py", "--out", "/tmp/setsid", "compliance-audit"], True),
@@ -9660,10 +9661,10 @@ def test_shell_argvs_split_segments_quotes_and_sh_c_strings():
         (["command", "2", ">", "/dev/null", "-v", "python3", "/opt/security_auditor/collect.py", "compliance-audit"], False),
     ]
     assert _shell_argvs_with_exit_propagation("command 2>/dev/null python3 f.py --readiness") == [
-        (["command", "2", ">", "/dev/null", "python3", "f.py", "--readiness"], True),
+        (["command", "2", ">", "/dev/null", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("command 2>/dev/null -p python3 f.py --readiness") == [
-        (["command", "2", ">", "/dev/null", "-p", "python3", "f.py", "--readiness"], True),
+        (["command", "2", ">", "/dev/null", "-p", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("command -v python3 /opt/security_auditor/collect.py compliance-audit") == [
         (["command", "-v", "python3", "/opt/security_auditor/collect.py", "compliance-audit"], False),
@@ -9675,13 +9676,13 @@ def test_shell_argvs_split_segments_quotes_and_sh_c_strings():
         (["command", "-pv", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("command -p python3 f.py --readiness") == [
-        (["command", "-p", "python3", "f.py", "--readiness"], True),
+        (["command", "-p", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("command python3 f.py --readiness") == [
-        (["command", "python3", "f.py", "--readiness"], True),
+        (["command", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("command -- python3 f.py --readiness") == [
-        (["command", "--", "python3", "f.py", "--readiness"], True),
+        (["command", "--", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("./f.py --readiness --exclude watch") == [
         (["./f.py", "--readiness", "--exclude", "watch"], True),
@@ -10730,14 +10731,20 @@ def test_worker_commands_required_run_succeeded_flag():
         f"(python3 {_SCRIPT_PATH} --readiness)",
         f'python3 {_SCRIPT_PATH} --readiness "with && and ; in quotes"',
         f"OUT=$(python3 {_SCRIPT_PATH} --readiness)",
-        f"command python3 {_SCRIPT_PATH} --readiness",
-        f"command -p python3 {_SCRIPT_PATH} --readiness",
     ]:
         traj_valid = [
             {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": valid_cmd}, "result": '{"exit_code": 0, "output": "ok"}', "exit_code": 0, "status": "completed", "at": 1.0}
         ]
         transcript.set("ok", traj_valid, worker_commands=[{"task": "t_1", "command": valid_cmd}])
         assert v.verify(5.0).status == "pass"
+
+    # command is off the closed credit list (#4184), with or without -p: the run is not credited.
+    for off_list_cmd in [f"command python3 {_SCRIPT_PATH} --readiness", f"command -p python3 {_SCRIPT_PATH} --readiness"]:
+        traj_off = [
+            {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": off_list_cmd}, "result": '{"exit_code": 0, "output": "ok"}', "exit_code": 0, "status": "completed", "at": 1.0}
+        ]
+        transcript.set("ok", traj_off, worker_commands=[{"task": "t_1", "command": off_list_cmd}])
+        assert v.verify(5.0).status == "fail"
 
     # Card log only (no worker trajectory) yields status="error" under succeeded: true.
     transcript.set("ok", [], worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
@@ -11799,10 +11806,11 @@ def test_scan_command_prefix_numeric_wrapper_option_and_duration_with_redirects(
     run_collect = WorkerRun(script="collect.py")
 
     # 1. nice -n 10 > /tmp/out setsid python3 collect.py:
-    # 10 is consumed as -n value, redirect is skipped, setsid is recognized as detaching wrapper
+    # 10 is consumed as -n value, redirect is skipped, setsid is read through; neither nice nor
+    # setsid is on the credit list (#4184), so the run gives no credit without a detach flag
     argv1 = _shell_argvs("nice -n 10 > /tmp/out setsid python3 collect.py")[0]
     wrappers1, idx1 = _scan_command_prefix(argv1)
-    assert wrappers1 == [("nice", 0, False), ("setsid", 5, True)]
+    assert wrappers1 == [("nice", 0, False), ("setsid", 5, False)]
     assert idx1 == 6 and argv1[idx1] == "python3"
     assert _has_detaching_wrapper(argv1)
 
@@ -11817,7 +11825,7 @@ def test_scan_command_prefix_numeric_wrapper_option_and_duration_with_redirects(
     # 30 is consumed as duration, redirect is skipped, setsid is recognized as detaching wrapper
     argv3 = _shell_argvs("timeout 30 > /tmp/out setsid python3 collect.py")[0]
     wrappers3, idx3 = _scan_command_prefix(argv3)
-    assert wrappers3 == [("timeout", 0, False), ("setsid", 4, True)]
+    assert wrappers3 == [("timeout", 0, False), ("setsid", 4, False)]
     assert idx3 == 5 and argv3[idx3] == "python3"
     assert _has_detaching_wrapper(argv3)
 
@@ -11846,7 +11854,7 @@ def test_scan_command_prefix_numeric_wrapper_option_and_duration_with_redirects(
     # 0 is consumed as -o buffer size, setsid is recognized as detaching wrapper
     argv7 = _shell_argvs("stdbuf -o 0 > /tmp/out setsid python3 collect.py")[0]
     wrappers7, idx7 = _scan_command_prefix(argv7)
-    assert wrappers7 == [("stdbuf", 0, False), ("setsid", 5, True)]
+    assert wrappers7 == [("stdbuf", 0, False), ("setsid", 5, False)]
     assert idx7 == 6 and argv7[idx7] == "python3"
     assert _has_detaching_wrapper(argv7)
     assert _command_word_index(argv7, script="collect.py") == 6
@@ -11856,7 +11864,7 @@ def test_scan_command_prefix_numeric_wrapper_option_and_duration_with_redirects(
     # 60 is consumed as -T command timeout, setsid is recognized as detaching wrapper
     argv8 = _shell_argvs("sudo -T 60 > /tmp/out setsid python3 collect.py")[0]
     wrappers8, idx8 = _scan_command_prefix(argv8)
-    assert wrappers8 == [("sudo", 0, False), ("setsid", 5, True)]
+    assert wrappers8 == [("sudo", 0, False), ("setsid", 5, False)]
     assert idx8 == 6 and argv8[idx8] == "python3"
     assert _has_detaching_wrapper(argv8)
     assert _command_word_index(argv8, script="collect.py") == 6
@@ -11866,7 +11874,7 @@ def test_scan_command_prefix_numeric_wrapper_option_and_duration_with_redirects(
     # 2>/dev/null is skipped as redirect; /mnt is consumed as -R chroot directory
     argv9 = _shell_argvs("sudo -R 2>/dev/null /mnt setsid python3 collect.py")[0]
     wrappers9, idx9 = _scan_command_prefix(argv9)
-    assert wrappers9 == [("sudo", 0, False), ("setsid", 6, True)]
+    assert wrappers9 == [("sudo", 0, False), ("setsid", 6, False)]
     assert idx9 == 7 and argv9[idx9] == "python3"
     assert _has_detaching_wrapper(argv9)
     assert _command_word_index(argv9, script="collect.py") == 7
@@ -11892,7 +11900,7 @@ def test_scan_command_prefix_numeric_wrapper_option_and_duration_with_redirects(
     # -s 9 is signal option, 30 is duration, setsid is recognized as detaching wrapper
     argv12 = _shell_argvs("timeout -s 9 > /tmp/out 30 setsid python3 collect.py")[0]
     wrappers12, idx12 = _scan_command_prefix(argv12)
-    assert wrappers12 == [("timeout", 0, False), ("setsid", 6, True)]
+    assert wrappers12 == [("timeout", 0, False), ("setsid", 6, False)]
     assert idx12 == 7 and argv12[idx12] == "python3"
     assert _has_detaching_wrapper(argv12)
     assert _command_word_index(argv12, script="collect.py") == 7
@@ -11933,10 +11941,11 @@ def test_scan_command_prefix_redirect_descriptor_inside_wrapper():
     assert _argv_runs(argv3, run_collect)
 
     # 4. flock 2>/dev/null /tmp/lock python3 collect.py
-    # 2>/dev/null is skipped; /tmp/lock is positional; flock detaches; python3 is command
+    # 2>/dev/null is skipped; /tmp/lock is positional; python3 is command; flock is off the
+    # credit list (#4184), so it gives no credit without a detach flag
     argv4 = _shell_argvs("flock 2>/dev/null /tmp/lock python3 collect.py")[0]
     wrappers4, idx4 = _scan_command_prefix(argv4)
-    assert wrappers4 == [("flock", 0, True)]
+    assert wrappers4 == [("flock", 0, False)]
     assert idx4 == 5 and argv4[idx4] == "python3"
     assert _command_word_index(argv4, script="collect.py") == 5
     assert _has_detaching_wrapper(argv4)
