@@ -1241,6 +1241,20 @@ class TestStateFromEnv(WorkspaceTestCase):
                 self.assertIn("no repository is registered", str(caught.exception))
                 run.assert_not_called()
 
+    def test_the_operators_unusable_marker_is_refused_not_read_as_no_forge(self):
+        # The operator renders this text (profileWorkerUnusableRepos) for a
+        # managed_repos value it can't use; the reader refuses it the way it
+        # refuses an unusable value on the mount.
+        marker = "unusable: see the PlatformAgent's GitOps condition"
+        with patch.dict(os.environ, {"GITOPS_STATE_MANAGED_REPOS": marker}), \
+                patch.dict(sys.modules, {"github_token_refresh": self.cwd_origin}), \
+                patch("subprocess.run") as run:
+            self.assertTrue(gitops_workspace.managed_repos_registered())
+            with self.assertRaises(RuntimeError) as caught:
+                gitops_workspace.resolve_repo()
+            self.assertIn("cannot use", str(caught.exception))
+            run.assert_not_called()
+
     def test_unset_keeps_the_file_then_kubectl(self):
         with patch.dict(os.environ, {"GITOPS_STATE_PATH": str(self.state_file)}), patch("subprocess.run") as run:
             self.assertFalse(gitops_workspace.state_from_env())

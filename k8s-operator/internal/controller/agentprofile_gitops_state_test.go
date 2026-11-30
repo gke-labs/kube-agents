@@ -177,6 +177,22 @@ func TestBothWorkerRendersTakeTheLiveGitopsState(t *testing.T) {
 	}
 	check("after the ConfigMap changed", map[string]string{"GITOPS_STATE_MANAGED_REPOS": added})
 
+	// A list the operator can't use reaches the worker as the marker, which
+	// its reader refuses, never as an empty list (no forge).
+	for stage, bad := range map[string]string{
+		"an unparseable list":      `not json`,
+		"one entry not a repo URL": `[{"type":"github","url":"https://github.com/acme/infra"},{"type":"github","url":"::"}]`,
+	} {
+		if err := c.Get(ctx, types.NamespacedName{Namespace: live.Namespace, Name: live.Name}, live); err != nil {
+			t.Fatal(err)
+		}
+		live.Data = map[string]string{gitopsStateManagedReposKey: bad}
+		if err := c.Update(ctx, live); err != nil {
+			t.Fatal(err)
+		}
+		check(stage, map[string]string{"GITOPS_STATE_MANAGED_REPOS": profileWorkerUnusableRepos})
+	}
+
 	if err := c.Delete(ctx, live); err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +201,8 @@ func TestBothWorkerRendersTakeTheLiveGitopsState(t *testing.T) {
 
 // A credential an administrator pasted into the live ConfigMap (userinfo in a
 // clone URL) never reaches a profile worker's pod spec: each entry is rebuilt
-// from its host and path. A list that doesn't parse renders nothing.
+// from its host and path. A list that doesn't parse, or holds an entry that
+// doesn't, renders nothing.
 func TestProfileWorkerGitopsStateDropsUserinfo(t *testing.T) {
 	got, ok := profileWorkerManagedRepos(`[{"type":"github","url":"https://x:ghp_secret@github.com/acme/infra"},{"type":"gitlab","url":"git@gitlab.example.com:team/app.git"}]`)
 	if !ok {
@@ -194,11 +211,17 @@ func TestProfileWorkerGitopsStateDropsUserinfo(t *testing.T) {
 	if strings.Contains(got, "ghp_secret") || strings.Contains(got, "x:") || strings.Contains(got, "git@") {
 		t.Errorf("rendered list keeps userinfo: %s", got)
 	}
-	if want := `[{"type":"github","url":"https://github.com/acme/infra"},{"type":"gitlab","url":"gitlab.example.com/team/app"}]`; got != want {
+	if want := `[{"type":"github","url":"https://github.com/acme/infra"},{"type":"gitlab","url":"https://gitlab.example.com/team/app"}]`; got != want {
 		t.Errorf("rendered list = %s, want %s", got, want)
 	}
 	if _, ok := profileWorkerManagedRepos(`not json`); ok {
 		t.Error("an unparseable list rendered")
+	}
+	if got, ok := profileWorkerManagedRepos(`[{"type":"github","url":"https://github.com/acme/infra"},{"type":"github","url":"::"}]`); ok {
+		t.Errorf("a list with an entry that doesn't parse rendered shorter: %s", got)
+	}
+	if got, ok := profileWorkerRepoValue("git@gitlab.example.com:team/app.git"); !ok || got != "https://gitlab.example.com/team/app" {
+		t.Errorf("an scp remote = %q, %v; want it rebuilt with its host", got, ok)
 	}
 	if got, ok := profileWorkerManagedRepos(""); !ok || got != "" {
 		t.Errorf("an empty list = %q, %v; want empty and accepted", got, ok)

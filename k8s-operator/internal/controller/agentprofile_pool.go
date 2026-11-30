@@ -190,10 +190,13 @@ func (r *PlatformAgentReconciler) profileWorkerGitopsState(ctx context.Context, 
 		case gitopsStateManagedReposKey:
 			clean, ok := profileWorkerManagedRepos(v)
 			if !ok {
-				// A list the operator can't parse is already reported on the
-				// agent (GitOps disabled), and its text could carry anything:
-				// left out, so the worker's read fails loudly rather than
-				// copying it into a pod spec.
+				// A list the operator can't use is already reported on the
+				// agent (GitOps disabled), and its text could carry anything,
+				// so it isn't copied into a pod spec. A marker that parses as
+				// no list stands in for it: the worker's reader then fails the
+				// way it does on the mount ("holds a value this image cannot
+				// use") rather than reading no forge.
+				out[k.key] = profileWorkerUnusableRepos
 				continue
 			}
 			out[k.key] = clean
@@ -226,7 +229,11 @@ func profileWorkerManagedRepos(raw string) (string, bool) {
 	for _, e := range entries {
 		u, ok := profileWorkerRepoValue(e.URL)
 		if !ok {
-			continue
+			// One entry the operator can't rebuild makes the list unusable
+			// rather than shorter: a list that silently lost a repository
+			// would resolve another store key, or none, where the mount's
+			// reader would refuse it.
+			return "", false
 		}
 		clean = append(clean, agentv1alpha1.ManagedRepoEntry{Type: e.Type, URL: u})
 	}
@@ -261,15 +268,21 @@ func profileWorkerGitOpsRepo(raw string) (string, bool) {
 	return profileWorkerRepoValue(text)
 }
 
-// profileWorkerRepoValue is one repository value with any userinfo dropped:
-// a URL rebuilt as https://host/path, an scp remote or a host-led path as
-// host/path, a bare path as itself. false when it doesn't parse.
+// profileWorkerUnusableRepos stands in for a managed_repos value the operator
+// can't use: text that parses as no list, so the worker's reader refuses it as
+// it refuses an unusable value on the mount.
+const profileWorkerUnusableRepos = "unusable: see the PlatformAgent's GitOps condition"
+
+// profileWorkerRepoValue is one repository value with any userinfo dropped: a
+// value naming a host (a URL, an scp remote) rebuilt as https://host/path,
+// which every reader parses with its host, whatever the forge; a bare path as
+// itself. false when it doesn't parse.
 func profileWorkerRepoValue(v string) (string, bool) {
 	ref, err := agentv1alpha1.ParseRepoRef(v)
 	if err != nil {
 		return "", false
 	}
-	if ref.Host != "" && strings.Contains(v, "://") {
+	if ref.Host != "" {
 		return ref.URL(), true
 	}
 	return ref.String(), true
