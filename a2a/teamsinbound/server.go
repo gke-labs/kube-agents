@@ -50,14 +50,14 @@ const (
 	challengeInvalidToken = `Bearer error="invalid_token"` // #nosec G101 -- a WWW-Authenticate challenge, not a credential
 	acceptedBody          = `{"status":"accepted"}`
 	// invokeActivity and fetchTaskInvoke name a message action's click, and
-	// fetchTaskBody is its answer: a one-line pop-up. Teams waits five
+	// fetchTaskBody is its answer: a one-word pop-up. Teams waits five
 	// seconds for it and shows "Unable to reach app" on anything else, so
-	// the receiver answers once the install has taken the click; the
-	// agent's answer follows in the conversation. The line names no agent:
-	// the receiver does not know the app's name.
+	// the receiver answers once the install has taken the click. It is a
+	// receipt and promises nothing: the receiver answers before the
+	// install has decided whether the click is an ask it serves.
 	invokeActivity  = "invoke"
 	fetchTaskInvoke = "composeExtension/fetchTask"
-	fetchTaskBody   = `{"task":{"type":"message","value":"Sent. The answer is posted in this conversation."}}`
+	fetchTaskBody   = `{"task":{"type":"message","value":"Sent."}}`
 	// metricsNamespace prefixes the receiver's metrics.
 	metricsNamespace = "kubeagents_teams_inbound"
 )

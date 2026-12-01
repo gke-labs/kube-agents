@@ -564,7 +564,7 @@ func TestAMessageActionsClickIsAnsweredWithItsPopUpOnceTheInstallHasIt(t *testin
 	if err := json.Unmarshal(rec.Body.Bytes(), &answer); err != nil {
 		t.Fatalf("the answer is not JSON: %v: %q", err, rec.Body.String())
 	}
-	if answer.Task.Type != "message" || answer.Task.Value != "Sent. The answer is posted in this conversation." {
+	if answer.Task.Type != "message" || answer.Task.Value != "Sent." {
 		t.Fatalf("answer = %+v", answer)
 	}
 	if got := rec.Header().Get("Content-Type"); got != "application/json" {
