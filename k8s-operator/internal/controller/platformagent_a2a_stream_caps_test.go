@@ -153,15 +153,10 @@ func TestTheProvisionScriptReportsTheJournalCap(t *testing.T) {
 }
 
 // TestTheProvisionerNeverEditsAStream pins option B (#4476): the provision
-// principal holds no stream update or delete, and no purge but the one on
-// session-state the hourly compact runs (a2aSessionStateCompactGrants), so it
-// cannot tighten a limit and evict, and its script runs no stream edit.
+// principal holds no stream update, delete or purge, so it cannot tighten a
+// limit and evict, and its script runs no stream edit.
 func TestTheProvisionerNeverEditsAStream(t *testing.T) {
-	compactPurge := "$JS.API.STREAM.PURGE." + a2aKVStreamPrefix + a2aSessionStateBucket
 	for _, subject := range provisionIdentity(a2aTestAgent(), "test-ns").publish {
-		if subject == compactPurge {
-			continue
-		}
 		for _, verb := range []string{"STREAM.UPDATE", "STREAM.DELETE", "STREAM.PURGE"} {
 			if strings.Contains(subject, verb) || subject == "$JS.API.>" || subject == "$JS.API.STREAM.>" {
 				t.Errorf("the provisioner may %s: %s", verb, subject)

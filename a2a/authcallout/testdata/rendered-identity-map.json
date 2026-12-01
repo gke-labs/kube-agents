@@ -1,5 +1,5 @@
 {
-  "version": "b3611a6db15c4784",
+  "version": "19e1b12e8330dcc2",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -46,15 +46,29 @@
           "$JS.API.CONSUMER.INFO.TASKS.bridge-platform",
           "$JS.API.CONSUMER.CREATE.TASKS.bridge-platform",
           "$JS.API.CONSUMER.CREATE.TASKS.bridge-platform.>",
-          "$JS.API.CONSUMER.CREATE.KV_session-state.*.$KV.session-state.>",
-          "$JS.API.CONSUMER.DELETE.KV_session-state.*",
-          "$JS.FC.KV_session-state.>",
-          "$JS.API.STREAM.PURGE.KV_session-state",
           "_INBOX.provision.>"
         ],
         "subscribe": [
           "a2a.topics.>",
           "_INBOX.provision.>"
+        ]
+      }
+    },
+    {
+      "serviceAccount": "system:serviceaccount:kubeagents-system:agent-a2a-kv-compact",
+      "user": "kv-compact",
+      "account": "TRUSTED",
+      "grants": {
+        "publish": [
+          "$JS.API.STREAM.INFO.KV_session-state",
+          "$JS.API.CONSUMER.CREATE.KV_session-state.*.$KV.session-state.>",
+          "$JS.API.CONSUMER.DELETE.KV_session-state.*",
+          "$JS.FC.KV_session-state.>",
+          "$JS.API.STREAM.PURGE.KV_session-state",
+          "_INBOX.kv-compact.>"
+        ],
+        "subscribe": [
+          "_INBOX.kv-compact.>"
         ]
       }
     },

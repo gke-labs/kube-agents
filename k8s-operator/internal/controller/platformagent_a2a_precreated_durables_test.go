@@ -143,12 +143,10 @@ func TestTheFixedDurablesMatchTheirReaders(t *testing.T) {
 	}
 }
 
-// TestProvisionHoldsConsumerGrantsOnlyOnTheFixedDurables: on TASKS the
-// provision Job may read and create the two durables and no other consumer,
-// and may delete none. Its grant-row entry allows CONSUMER.INFO and
-// CONSUMER.CREATE on TASKS as verbs; this holds the names. The only other
-// consumer grants are the session-state compact's, on that bucket alone and
-// with the whole bucket as the filter (a2aSessionStateCompactGrants).
+// TestProvisionHoldsConsumerGrantsOnlyOnTheFixedDurables: the provision Job
+// may read and create the two durables and no other consumer, and may delete
+// none. Its grant-row entry allows CONSUMER.INFO and CONSUMER.CREATE on TASKS
+// as verbs; this holds the names.
 func TestProvisionHoldsConsumerGrantsOnlyOnTheFixedDurables(t *testing.T) {
 	var got []string
 	for _, g := range provisionIdentity(a2aTestAgent(), a2aTestAgent().Namespace).publish {
@@ -163,8 +161,6 @@ func TestProvisionHoldsConsumerGrantsOnlyOnTheFixedDurables(t *testing.T) {
 		"$JS.API.CONSUMER.INFO.TASKS.bridge-platform",
 		"$JS.API.CONSUMER.CREATE.TASKS.bridge-platform",
 		"$JS.API.CONSUMER.CREATE.TASKS.bridge-platform.>",
-		"$JS.API.CONSUMER.CREATE.KV_session-state.*.$KV.session-state.>",
-		"$JS.API.CONSUMER.DELETE.KV_session-state.*",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("provision's consumer grants:\n got  %q\n want %q", got, want)

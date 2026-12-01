@@ -1779,6 +1779,10 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		if a2aState.builtinSchedulesRequeue > 0 {
 			requeue = min(requeue, a2aState.builtinSchedulesRequeue)
 		}
+		// And the next session-state compact Job (the hour).
+		if a2aState.kvCompactRequeue > 0 {
+			requeue = min(requeue, a2aState.kvCompactRequeue)
+		}
 		// So can the TASKS wait's threshold pass (a2aGatewayTasksWaitMessage).
 		return ctrl.Result{RequeueAfter: earlyRequeue(minPositive(tasksWaitRequeue, requeue))}, nil
 	}
@@ -1816,6 +1820,10 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// And a tier drain's end (#5850), which nothing watched marks.
 		if a2aState.drainEndRequeue > 0 {
 			requeue = min(requeue, a2aState.drainEndRequeue)
+		}
+		// And the next session-state compact Job (the hour).
+		if a2aState.kvCompactRequeue > 0 {
+			requeue = min(requeue, a2aState.kvCompactRequeue)
 		}
 		// And the TASKS wait's threshold pass (a2aGatewayTasksWaitMessage).
 		return ctrl.Result{RequeueAfter: earlyRequeue(minPositive(tasksWaitRequeue, requeue))}, nil

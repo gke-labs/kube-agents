@@ -258,6 +258,10 @@ const (
 	a2aAccountSys     = "SYS"
 )
 
+// a2aKVCompactUser is the session-state compact's bus principal
+// (kvCompactIdentity), and so its inbox prefix (_INBOX.kv-compact).
+const a2aKVCompactUser = "kv-compact"
+
 // The two principal names A5 split `worker` into. They are spelled once here
 // because each is used three times over — the identity's user field, the inbox
 // prefix its own grants carry, and (for the agent) the value the operator
@@ -572,6 +576,7 @@ func a2aIdentities(agent *agentv1alpha1.PlatformAgent) []a2aIdentity {
 	ids := []a2aIdentity{
 		gatewayIdentity(agent, ns),
 		provisionIdentity(agent, ns),
+		kvCompactIdentity(agent, ns),
 		sessionIdentity(agent, ns),
 		agentIdentity(agent, ns),
 		bridgeIdentity(),
@@ -822,7 +827,7 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 	return a2aIdentity{
 		user:           "provision",
 		account:        a2aAccountControl,
-		comment:        "creates the streams, buckets and starter topics, and compacts session-state's delete markers; nothing on the task plane",
+		comment:        "creates the streams, buckets and starter topics; nothing on the task plane",
 		auth:           a2aAuthCallout,
 		serviceAccount: a2aServiceAccountName(ns, a2aProvisionServiceAccountName(agent)),
 		// Enumerated per object, for the reason spelled out in
@@ -835,21 +840,12 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 		// bucket is a stream named KV_<bucket>, which is why those appear
 		// in stream form.
 		//
-		// Notably absent: STREAM.DELETE everywhere, STREAM.PURGE on every
-		// stream but KV_session-state, and the CONSUMER surface beyond the
-		// two TASKS durables it pre-creates (#4173), which it may read and
-		// create but not delete, and the compact's consumer on
-		// KV_session-state. A provisioner that can delete what it created
-		// is a provisioner that can destroy the audit substrate.
-		//
-		// The one exception is session-state's purge
-		// (a2aSessionStateCompactGrants): that bucket's delete markers never
-		// age out, so something has to purge them or it fills, and the
-		// purge runs as this principal from the hourly kv-compact Job
-		// rather than as the gateway, which writes the bucket and holds no
-		// purge. session-state is a registry, not audit: a purged marker is
-		// a key that was already gone.
-		publish: append(append([]string{
+		// Notably absent: STREAM.DELETE, STREAM.PURGE and the CONSUMER
+		// surface beyond the two TASKS durables it pre-creates (#4173),
+		// which it may read and create but not delete. A provisioner that
+		// can delete what it created is a provisioner that can destroy the
+		// audit substrate.
+		publish: []string{
 			"a2a.topics.agent.platform.upgrade-readiness",
 			"a2a.topics.agent.platform.topology-skew",
 			"a2a.topics.shared.blueprint",
@@ -901,7 +897,8 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			"$JS.API.CONSUMER.INFO." + a2aTasksStream + ".bridge-" + a2aBridgeAddressee,
 			"$JS.API.CONSUMER.CREATE." + a2aTasksStream + ".bridge-" + a2aBridgeAddressee,
 			"$JS.API.CONSUMER.CREATE." + a2aTasksStream + ".bridge-" + a2aBridgeAddressee + ".>",
-		}, a2aSessionStateCompactGrants()...), "_INBOX.provision.>"),
+			"_INBOX.provision.>",
+		},
 		subscribe: []string{
 			"a2a.topics.>",
 			"_INBOX.provision.>",
@@ -909,46 +906,62 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 	}
 }
 
-// a2aSessionStateCompactGrants is what `nats kv compact session-state -f`
-// asks of the bus, measured rather than read off the CLI's source
-// (TestProvisionCompactsSessionStateOnARealServer): natscli v0.1.5's compact
-// is the legacy nats.go KeyValue.PurgeDeletes, which watches the whole bucket
-// through an ordered push consumer, answers its flow control, deletes the
-// consumer when the watch ends, and then purges each deleted key's subject,
-// keeping a marker younger than thirty minutes.
+// kv-compact: the hourly Job that purges session-state's delete markers
+// (platformagent_a2a_kv_compact.go), and nothing else.
 //
-// session-state is the one bucket that needs it. It keeps one message per
-// key (history 1) and nothing ages out (no max age), and the gateway deletes
-// keys as a matter of course - a task's, a door task's, a session's, a warm
-// pod's - so every delete leaves a marker that stays until something purges
-// it, and DiscardNew means the bucket refuses every write once markers fill
-// it. The bus runs nats 2.10, which has no marker TTL, so the only bound is a
-// filtered purge, run hourly by the kv-compact Job
-// (buildA2ASessionStateCompactJob) as provision.
+// session-state keeps one message per key (history 1) and nothing ages out
+// (no max age), and the gateway deletes keys as a matter of course - a
+// task's, a door task's, a session's, a warm pod's - so every delete leaves a
+// marker that stays until something purges it, and DiscardNew means the
+// bucket refuses every write once markers fill it. The bus runs nats 2.10,
+// which has no marker TTL, so the only bound is a filtered purge.
 //
-// Each grant is as narrow as the measurement allows. The consumer create
-// names any consumer (the ordered consumer's name is random) but only with
-// the whole bucket as its filter; the delete takes any consumer name for the
-// same reason, which reaches the gateway's consumers on this bucket too;
-// those are its key listings and watches, ephemeral ordered consumers that
-// end or re-create themselves, not durables. The create's deliver subject
-// and durability are body fields, so it carries the deliver-subject residue
-// every consumer-create grant on this bus does (spec-nats-deployment.md).
-// $JS.FC is the flow-control reply: a watch over a bucket big enough to need
-// compacting reaches it, and a refused reply stalls the watch until the
-// Job's deadline. The purge is this stream's alone.
+// Its own principal rather than a verb on provision or the gateway: provision
+// creates every stream and holds no purge anywhere, which is what keeps it
+// from destroying what it made, and the gateway writes the bucket and holds no
+// purge either. What this principal can reach is exactly the compact.
 //
-// What it adds to provision's reach: the watch delivers values as well as
-// markers into provision's inbox, so the Job can read the session registry
-// it compacts. It could already list every key (STREAM.INFO with a
-// subjects_filter, which it holds for provisioning).
-func a2aSessionStateCompactGrants() []string {
-	stream := a2aKVStreamPrefix + a2aSessionStateBucket
-	return []string{
-		"$JS.API.CONSUMER.CREATE." + stream + ".*.$KV." + a2aSessionStateBucket + ".>",
-		"$JS.API.CONSUMER.DELETE." + stream + ".*",
-		"$JS.FC." + stream + ".>",
-		"$JS.API.STREAM.PURGE." + stream,
+// The grants are what `nats kv compact session-state -f` was measured to ask
+// (TestKVCompactCompactsSessionStateOnARealServer): natscli v0.1.5's compact is
+// the legacy nats.go KeyValue.PurgeDeletes. It binds the bucket (STREAM.INFO),
+// watches the whole bucket through an ordered push consumer (CONSUMER.CREATE
+// with the bucket as the filter; the consumer's name is random, hence the
+// wildcard), answers that consumer's flow control ($JS.FC), deletes it when
+// the watch ends (CONSUMER.DELETE, any name for the same reason), and then
+// purges each deleted key's subject (STREAM.PURGE), keeping a marker younger
+// than thirty minutes.
+//
+// The residue, which subject permissions cannot take away:
+//   - It reads every session-state value, the bounded copy of a task's ask
+//     included: the watch delivers values as well as markers into its inbox.
+//   - The purge's subject filter and keep count are request-body fields, so
+//     it can purge the whole bucket, live keys included, not only markers.
+//   - The consumer's deliver subject is a body field too, so its consumer
+//     create carries the deliver-subject residue every consumer-create grant
+//     on this bus does (spec-nats-deployment.md), and its delete reaches the
+//     gateway's consumers on this bucket - ephemeral key listings and
+//     watches, which end or re-create themselves.
+//
+// Nothing on any other stream, no topic, no account-level request.
+//
+// Spelled as literals, as provision's are, so the conformance reader
+// (tests/conformance) reads the list exactly.
+func kvCompactIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
+	return a2aIdentity{
+		user:           a2aKVCompactUser,
+		account:        a2aAccountControl,
+		comment:        "the hourly session-state compact: purges the bucket's old delete markers; nothing on any other stream",
+		auth:           a2aAuthCallout,
+		serviceAccount: a2aServiceAccountName(ns, a2aKVCompactServiceAccountName(agent)),
+		publish: []string{
+			"$JS.API.STREAM.INFO.KV_session-state",
+			"$JS.API.CONSUMER.CREATE.KV_session-state.*.$KV.session-state.>",
+			"$JS.API.CONSUMER.DELETE.KV_session-state.*",
+			"$JS.FC.KV_session-state.>",
+			"$JS.API.STREAM.PURGE.KV_session-state",
+			"_INBOX.kv-compact.>",
+		},
+		subscribe: []string{"_INBOX.kv-compact.>"},
 	}
 }
 

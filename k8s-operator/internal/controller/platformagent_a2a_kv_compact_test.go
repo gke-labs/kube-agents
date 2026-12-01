@@ -9,6 +9,7 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -62,8 +63,11 @@ func TestBuildA2ASessionStateCompactJob(t *testing.T) {
 	if pod.RestartPolicy != corev1.RestartPolicyNever {
 		t.Errorf("restartPolicy %q", pod.RestartPolicy)
 	}
-	if pod.ServiceAccountName != a2aProvisionServiceAccountName(agent) {
-		t.Errorf("serviceAccountName %q, want the provision identity's %q", pod.ServiceAccountName, a2aProvisionServiceAccountName(agent))
+	if pod.ServiceAccountName != a2aKVCompactServiceAccountName(agent) || pod.ServiceAccountName == provision.ServiceAccountName {
+		t.Errorf("serviceAccountName %q, want the kv-compact identity's %q", pod.ServiceAccountName, a2aKVCompactServiceAccountName(agent))
+	}
+	if id := kvCompactIdentity(agent, agent.Namespace); id.serviceAccount != a2aServiceAccountName(agent.Namespace, pod.ServiceAccountName) || id.user != a2aKVCompactUser {
+		t.Errorf("the Job runs as %s; the kv-compact principal is keyed on %s", pod.ServiceAccountName, id.serviceAccount)
 	}
 	if pod.AutomountServiceAccountToken == nil || *pod.AutomountServiceAccountToken {
 		t.Error("the API token is automounted; the pod's only credential is the projected bus token")
@@ -78,7 +82,7 @@ func TestBuildA2ASessionStateCompactJob(t *testing.T) {
 	script := strings.Join(c.Command, " ")
 	for _, want := range []string{
 		"kv compact session-state -f",
-		"--inbox-prefix=_INBOX.provision",
+		"--inbox-prefix=_INBOX.kv-compact ",
 		"--user ${BUS_USER} --password ${BUS_TOKEN}",
 		"--tlsca " + a2aNATSCAFile(),
 		a2aBusTokenPath + "/" + a2aBusTokenFile,
@@ -87,13 +91,24 @@ func TestBuildA2ASessionStateCompactJob(t *testing.T) {
 			t.Errorf("command lacks %q:\n%s", want, script)
 		}
 	}
-	// The provision Job's pod in everything but the command and the
-	// replica count the script reads.
+	// The provision Job's pod in everything but the identity, the command,
+	// the replica count the script reads, and memory.
 	pc := provision.Containers[0]
 	if !reflect.DeepEqual(pod.Volumes, provision.Volumes) || !reflect.DeepEqual(c.VolumeMounts, pc.VolumeMounts) ||
-		!reflect.DeepEqual(c.Resources, pc.Resources) || !reflect.DeepEqual(c.SecurityContext, pc.SecurityContext) ||
+		!reflect.DeepEqual(c.SecurityContext, pc.SecurityContext) ||
 		!reflect.DeepEqual(pod.SecurityContext, provision.SecurityContext) {
-		t.Error("the compact pod's volumes, mounts, resources or security contexts differ from the provision Job's")
+		t.Error("the compact pod's volumes, mounts or security contexts differ from the provision Job's")
+	}
+	// Memory for a full bucket's markers (a2aKVCompactMemoryLimit), and the
+	// provision Job's own limit left where it was.
+	if got := c.Resources.Limits[corev1.ResourceMemory]; got.Cmp(resource.MustParse("768Mi")) != 0 {
+		t.Errorf("memory limit %s, want 768Mi", got.String())
+	}
+	if got := pc.Resources.Limits[corev1.ResourceMemory]; got.Cmp(resource.MustParse(a2aProvisionMemoryLimit)) != 0 {
+		t.Errorf("the provision Job's memory limit moved to %s", got.String())
+	}
+	if c.Resources.Limits[corev1.ResourceCPU] != pc.Resources.Limits[corev1.ResourceCPU] {
+		t.Error("the compact's CPU limit differs from the provision Job's")
 	}
 	var busUser string
 	for _, e := range c.Env {
@@ -101,20 +116,77 @@ func TestBuildA2ASessionStateCompactJob(t *testing.T) {
 			busUser = e.Value
 		}
 	}
-	if want := a2aServiceAccountName(agent.Namespace, a2aProvisionServiceAccountName(agent)); busUser != want {
+	if want := a2aServiceAccountName(agent.Namespace, a2aKVCompactServiceAccountName(agent)); busUser != want {
 		t.Errorf("BUS_USER %q, want %q", busUser, want)
 	}
 }
 
+// A long name fits a label, keeps its hour, and two agents whose names share
+// everything that fits still get different Jobs.
 func TestA2AKVCompactJobNameFitsALabel(t *testing.T) {
 	agent := a2aTestAgent()
 	agent.Name = strings.Repeat("a", 60) + "-b"
+	other := a2aTestAgent()
+	other.Name = strings.Repeat("a", 60) + "-c"
 	name := a2aKVCompactJobName(agent, kvCompactTestHour)
-	if errs := validation.IsDNS1123Label(name); len(errs) != 0 {
-		t.Errorf("%q: %v", name, errs)
+	for _, n := range []string{name, a2aKVCompactJobName(other, kvCompactTestHour)} {
+		if errs := validation.IsDNS1123Label(n); len(errs) != 0 {
+			t.Errorf("%q: %v", n, errs)
+		}
+		if !strings.HasSuffix(n, a2aKVCompactJobNameInfix+"2026120114") {
+			t.Errorf("%q lost its hour", n)
+		}
 	}
-	if !strings.HasSuffix(name, a2aKVCompactJobNameInfix+"2026120114") {
-		t.Errorf("%q lost its hour", name)
+	if name == a2aKVCompactJobName(other, kvCompactTestHour) {
+		t.Errorf("two agents sharing a long prefix share the Job name %q", name)
+	}
+	if name != a2aKVCompactJobName(agent, kvCompactTestHour.Add(30*time.Minute)) {
+		t.Error("a long name is not one per hour")
+	}
+	// A name that fits is left as it is.
+	if got := a2aKVCompactJobName(a2aTestAgent(), kvCompactTestHour); got != "test-agent-a2a-kv-compact-2026120114" {
+		t.Errorf("short name %q", got)
+	}
+}
+
+// Two agents in one namespace whose names share every character the Job
+// name keeps each get their own Job.
+func TestTwoAgentsSharingALongPrefixEachCompact(t *testing.T) {
+	scheme := setupScheme()
+	a, b := a2aTestAgent(), a2aTestAgent()
+	a.Name, a.UID = strings.Repeat("x", 50)+"-one", types.UID("uid-a")
+	b.Name, b.UID = strings.Repeat("x", 50)+"-two", types.UID("uid-b")
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(a, b).WithStatusSubresource(&batchv1.Job{}).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+	for _, agent := range []*agentv1alpha1.PlatformAgent{a, b} {
+		r.reconcileA2ASessionStateCompact(context.Background(), agent, kvCompactTestHour)
+	}
+	jobs := kvCompactJobs(t, cl)
+	if len(jobs) != 2 {
+		t.Fatalf("%d compact Jobs for two agents, want 2", len(jobs))
+	}
+	for _, agent := range []*agentv1alpha1.PlatformAgent{a, b} {
+		job := &batchv1.Job{}
+		if err := cl.Get(context.Background(), types.NamespacedName{Namespace: agent.Namespace, Name: a2aKVCompactJobName(agent, kvCompactTestHour)}, job); err != nil || !metav1.IsControlledBy(job, agent) {
+			t.Errorf("%s has no Job of its own this hour: %v", agent.Name, err)
+		}
+	}
+}
+
+// A Job under this hour's name that the agent doesn't control is not taken
+// for its run: nothing is created over it, nothing errors, and the reconcile
+// comes back at the next hour rather than spinning.
+func TestAForeignJobUnderTheHoursNameIsLeftAlone(t *testing.T) {
+	foreign := buildA2ASessionStateCompactJob(a2aTestAgent(), kvCompactTestHour)
+	foreign.OwnerReferences = nil
+	r, cl := kvCompactRig(t, foreign)
+	agent := kvCompactAgent(t, cl)
+	if got, want := r.reconcileA2ASessionStateCompact(context.Background(), agent, kvCompactTestHour), 40*time.Minute+a2aKVCompactHourSlack; got != want {
+		t.Errorf("requeue %v, want %v", got, want)
+	}
+	jobs := kvCompactJobs(t, cl)
+	if len(jobs) != 1 || metav1.IsControlledBy(&jobs[0], agent) {
+		t.Errorf("compact Jobs %+v, want the foreign one alone", jobs)
 	}
 }
 
@@ -234,9 +306,15 @@ func TestAFailedCompactDoesNotStopTheNextHour(t *testing.T) {
 }
 
 // Through Reconcile: nothing before the provision Job succeeds, one Job
-// after, the same one on the next pass, and the result requeues before the
-// next hour.
+// after, the same one on the next pass, and the result requeues for the
+// compact's next hour. The clock stands ten seconds before an hour, so the
+// compact's requeue (fifteen seconds) is below every other requeue the pass
+// can take, and the result is decisive about it.
 func TestTheReconcileCreatesTheCompactOnlyOnAProvisionedBus(t *testing.T) {
+	standAt := time.Date(2026, 12, 1, 14, 59, 50, 0, time.UTC)
+	restore := a2aKVCompactClock
+	a2aKVCompactClock = func() time.Time { return standAt }
+	t.Cleanup(func() { a2aKVCompactClock = restore })
 	agent := a2aTestAgent()
 	r, cl, req := a2aGateTestReconciler(t, agent)
 	ctx := context.Background()
@@ -261,10 +339,40 @@ func TestTheReconcileCreatesTheCompactOnlyOnAProvisionedBus(t *testing.T) {
 	if len(jobs) != 1 {
 		t.Fatalf("%d compact Jobs on a provisioned bus after two passes, want 1", len(jobs))
 	}
-	if !strings.HasPrefix(jobs[0].Name, agent.Name+a2aKVCompactJobNameInfix) {
-		t.Errorf("compact Job %q", jobs[0].Name)
+	if want := a2aKVCompactJobName(agent, standAt); jobs[0].Name != want {
+		t.Errorf("compact Job %q, want %q", jobs[0].Name, want)
 	}
-	if res.RequeueAfter <= 0 || res.RequeueAfter > time.Hour+a2aKVCompactHourSlack {
-		t.Errorf("RequeueAfter %v, want a requeue no later than the next hour", res.RequeueAfter)
+	if want := 10*time.Second + a2aKVCompactHourSlack; res.RequeueAfter != want {
+		t.Errorf("RequeueAfter %v, want %v, the compact's next hour", res.RequeueAfter, want)
+	}
+}
+
+// A bus migration holding provisioning holds the compact too: the streams
+// are being taken apart underneath it. Asked of the hook's gate, with the
+// same agent before, during and after a run.
+func TestABusMigrationHoldSuppressesTheCompact(t *testing.T) {
+	agent := a2aTestAgent()
+	if !a2aKVCompactWanted(agent, true) {
+		t.Fatal("a provisioned bus with no migration does not compact")
+	}
+	if a2aKVCompactWanted(agent, false) {
+		t.Error("an unprovisioned bus compacts")
+	}
+	agent.Status.BusMigration = &agentv1alpha1.BusMigrationStatus{
+		Leg: string(busMigrationGrow), RunID: "1-1", Phase: string(busMigrationSnapshot),
+		Deadline: metav1.NewTime(kvCompactTestHour.Add(time.Hour)),
+	}
+	if !busMigrationHoldsProvision(agent) {
+		t.Fatal("precondition: the run does not hold provisioning")
+	}
+	if a2aKVCompactWanted(agent, true) {
+		t.Error("the compact runs during a bus migration that holds provisioning")
+	}
+	agent.Status.BusMigration.Phase = string(busMigrationDone)
+	if busMigrationHoldsProvision(agent) {
+		t.Skip("a Done run still holds provisioning here; the during-case above is the assertion")
+	}
+	if !a2aKVCompactWanted(agent, true) {
+		t.Error("the compact stays held after the migration finished")
 	}
 }

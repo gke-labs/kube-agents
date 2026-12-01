@@ -244,6 +244,8 @@ func TestSystemUsersAckGrantsAreScopedPerStream(t *testing.T) {
 		a2aBridgeUser:   {"$JS.ACK.TASKS.>"},
 		a2aAgentBusUser: nil,
 		"provision":     nil,
+		// The compact's watch is an ordered consumer, which acks nothing.
+		a2aKVCompactUser: nil,
 		// The session's grants are derived, so it holds no listed grant of
 		// any kind, ack included. What it actually gets at mint time is
 		// also ack-free: its three consumers are ack-none pulls, and an ack
@@ -2076,7 +2078,7 @@ func TestEveryA2AContainerLandsInAWorkingDirectoryItsUserCanUse(t *testing.T) {
 		{render: "provision", builder: "buildA2AProvisionJob", container: "provision", spec: job.Spec.Template.Spec,
 			imageWorkDir: "/root", usable: []string{a2aProvisionWritablePath}, wantWritable: true},
 		// The same nats-box pod as provision (a2aProvisionPodSpec).
-		{render: "kv-compact", builder: "buildA2ASessionStateCompactJob", container: "provision",
+		{render: "kv-compact", builder: "buildA2ASessionStateCompactJob", container: a2aKVCompactContainerName,
 			spec:         buildA2ASessionStateCompactJob(agent, time.Time{}).Spec.Template.Spec,
 			imageWorkDir: "/root", usable: []string{a2aProvisionWritablePath}, wantWritable: true},
 		// distroless static nonroot -- WORKDIR /home/nonroot, drwx------
@@ -4839,16 +4841,22 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 			callout: true,
 			// Plus CONSUMER.INFO and CONSUMER.CREATE on TASKS, naming only
 			// the two durables it pre-creates (#4173,
-			// TestProvisionHoldsConsumerGrantsOnlyOnTheFixedDurables), and
-			// the session-state compact's watch and purge on that one
-			// bucket (a2aSessionStateCompactGrants).
+			// TestProvisionHoldsConsumerGrantsOnlyOnTheFixedDurables).
 			streams: func() map[string][]string {
 				m := a2aSameVerbsOn(a2aProvisionedStreams, "STREAM.CREATE", "STREAM.INFO")
 				m[a2aTasksStream] = append(m[a2aTasksStream], "CONSUMER.INFO", "CONSUMER.CREATE")
-				m[kvSessionState] = append(m[kvSessionState], "CONSUMER.CREATE", "CONSUMER.DELETE", "FC", "STREAM.PURGE")
 				return m
 			}(),
 			accountLevel: []string{"$JS.API.INFO", "$JS.API.STREAM.NAMES", "$JS.API.STREAM.LIST"},
+		},
+		// The session-state compact, on that one bucket and nothing else:
+		// the bind, the watch's ordered consumer and its flow control, and
+		// the purge (kvCompactIdentity). No account-level request.
+		a2aKVCompactUser: {
+			callout: true,
+			streams: map[string][]string{
+				kvSessionState: {"STREAM.INFO", "CONSUMER.CREATE", "CONSUMER.DELETE", "FC", "STREAM.PURGE"},
+			},
 		},
 		"session": {
 			// sessionIdentity lists nothing: the callout derives each

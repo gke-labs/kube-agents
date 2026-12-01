@@ -138,6 +138,7 @@ _A2A_GATEWAY = "a2aGateway"
 _A2A_DISPATCHER = "a2aDispatcher"
 _A2A_MCP = "a2aMcp"
 _A2A_PROVISION = "a2aProvision"
+_A2A_KV_COMPACT = "a2aKvCompact"
 _HERMES_BRIDGE = "hermesBridge"
 # The agent container's resources, which the operator copies onto the bridge under
 # A2A_BRIDGE_EXECUTOR=cli with no A2A_BRIDGE_RESOURCES (a2aRenderedBridgeResources). The
@@ -152,6 +153,12 @@ _BRIDGE_CONTAINER = "hermes-bridge"
 # the whole stack standing, and quota admission has to have room for it then.
 _A2A_PROVISION_JOB_PREFIX = "platformagent-a2a-provision-"
 _A2A_PROVISION_CONTAINER = "provision"
+# The hourly session-state compact Job, named for the hour (redacted in the golden), so
+# found by this prefix. Counted for the provisioning Job's reason: it starts with the whole
+# stack standing, its memory limit (768Mi, room for a full bucket's markers) is its own, and
+# a quota with no room for it refuses every run, which leaves the bucket to fill.
+_A2A_KV_COMPACT_JOB_PREFIX = "platformagent-a2a-kv-compact-"
+_A2A_KV_COMPACT_CONTAINER = "kv-compact"
 # On an A2A entry: its Deployment rolls with a surge Pod (RollingUpdate), so the
 # preflight's remediation patch has to leave room for one of its pods.
 _SURGES = "surges"
@@ -298,20 +305,10 @@ _CRED_PROXY_WORKLOAD_KEY = _workload_key(_KIND_DEPLOYMENT, _CRED_PROXY_WORKLOAD)
 _KUBE_PROXY_WORKLOAD_KEY = _workload_key(_KIND_DEPLOYMENT, _KUBE_PROXY_WORKLOAD)
 _GATEWAY_WORKLOAD_KEY = _workload_key(_KIND_DEPLOYMENT, _GATEWAY_WORKLOAD)
 
-# The hourly session-state compact Job, as the operator goldens name it (the hour its name
-# ends in is redacted there).
-_A2A_KV_COMPACT_WORKLOAD_KEY = _workload_key(_KIND_JOB, "platformagent-a2a-kv-compact-<UTC_HOUR>")
-
-# Pod-bearing workloads the footprint deliberately leaves out, and why. An entry here
-# excludes the workload and everything in it, so it needs a reason the release does not
-# pay for those pods.
-_IGNORED_WORKLOADS: dict[str, str] = {
-    _A2A_KV_COMPACT_WORKLOAD_KEY: (
-        "the provisioning Job's pod, run only once the current provisioning Job has"
-        " completed, so it takes the slot and requests that Job's finished pod no longer"
-        " holds; a quota refusal fails one hour's run and nothing else"
-    ),
-}
+# Pod-bearing workloads the footprint deliberately leaves out, and why. Empty: every
+# pod-bearing workload the golden renders is summed. An entry here excludes the workload
+# and everything in it, so it needs a reason the release does not pay for those pods.
+_IGNORED_WORKLOADS: dict[str, str] = {}
 
 # Containers inside the summed workloads that deliberately do not change the totals, and
 # why. A pod's effective request is max(largest init container, sum of the regular and
@@ -756,6 +753,7 @@ def _extract(golden: pathlib.Path) -> dict:
         _workload_key(kind, name): key for key, (kind, name, _) in _A2A_WORKLOADS.items()
     }
     provision_jobs = []
+    kv_compact_jobs = []
     nats_claims = 0
     nats_storage_bytes = 0
 
@@ -790,6 +788,10 @@ def _extract(golden: pathlib.Path) -> dict:
             )
         if kind == _KIND_JOB and str(name).startswith(_A2A_PROVISION_JOB_PREFIX):
             provision_jobs.append(
+                ({c.get(_NAME_FIELD): c for c in spec.get(_CONTAINERS_FIELD, [])}, workload_key)
+            )
+        if kind == _KIND_JOB and str(name).startswith(_A2A_KV_COMPACT_JOB_PREFIX):
+            kv_compact_jobs.append(
                 ({c.get(_NAME_FIELD): c for c in spec.get(_CONTAINERS_FIELD, [])}, workload_key)
             )
 
@@ -903,6 +905,12 @@ def _extract(golden: pathlib.Path) -> dict:
             f" {_A2A_PROVISION_CONTAINER!r} in the golden, found {len(provision_jobs)}"
         )
     summed_containers.add(_container_key(provision_jobs[0][1], _A2A_PROVISION_CONTAINER))
+    if len(kv_compact_jobs) != 1 or _A2A_KV_COMPACT_CONTAINER not in kv_compact_jobs[0][0]:
+        raise ValueError(
+            f"expected one {_A2A_KV_COMPACT_JOB_PREFIX}* Job running"
+            f" {_A2A_KV_COMPACT_CONTAINER!r} in the golden, found {len(kv_compact_jobs)}"
+        )
+    summed_containers.add(_container_key(kv_compact_jobs[0][1], _A2A_KV_COMPACT_CONTAINER))
     if nats_claims == 0:
         raise ValueError(f"no volumeClaimTemplate on {_A2A_NATS_WORKLOAD} in the golden")
     _check_completeness(pod_workloads, summed_containers)
@@ -949,6 +957,9 @@ def _extract(golden: pathlib.Path) -> dict:
         operator_rendered[key][_SURGES] = surges
     operator_rendered[_A2A_PROVISION] = _workload_entry(
         [provision_jobs[0][0][_A2A_PROVISION_CONTAINER]], pods=1
+    )
+    operator_rendered[_A2A_KV_COMPACT] = _workload_entry(
+        [kv_compact_jobs[0][0][_A2A_KV_COMPACT_CONTAINER]], pods=1
     )
     # Claims are release-scoped rather than per-agent-replica: scaling the agent does
     # not create more of them, so the preflight must not multiply these.

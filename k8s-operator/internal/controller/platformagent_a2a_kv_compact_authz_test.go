@@ -11,33 +11,62 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
+// a2aKVCompactStandInPW is the password of the static stand-in for the
+// kv-compact principal, which authenticates through the auth callout an
+// embedded server can't run: the same grants, by password
+// (a2aProvisionStandInPW's reason).
+const a2aKVCompactStandInPW = "pw-kv-compact-stand-in"
+
+// a2aWithKVCompactStandIn returns conf with the kv-compact stand-in added to
+// the TRUSTED account's users, as a2aWithProvisionStandIn adds provision's.
+func a2aWithKVCompactStandIn(t *testing.T, conf string) string {
+	t.Helper()
+	trusted := strings.Index(conf, "\n  TRUSTED {\n")
+	if trusted < 0 {
+		t.Fatal("no TRUSTED account in the rendered nats.conf")
+	}
+	const usersOpen = "\n    users [\n"
+	users := strings.Index(conf[trusted:], usersOpen)
+	if users < 0 {
+		t.Fatal("no users list in the TRUSTED account")
+	}
+	at := trusted + users + len(usersOpen)
+	id := kvCompactIdentity(a2aTestAgent(), a2aTestAgent().Namespace)
+	conf = conf[:at] + renderA2AStaticUser(id, func(string) string { return a2aKVCompactStandInPW }) + conf[at:]
+	const bypass = "auth_users: [ "
+	if strings.Count(conf, bypass) != 1 {
+		t.Fatal("no single auth_users list in the rendered nats.conf")
+	}
+	return strings.Replace(conf, bypass, bypass+a2aKVCompactUser+", ", 1)
+}
+
 // a2aKVCompactTestMarkers is how many delete markers the gateway leaves in
 // session-state before the compact runs: enough that the purge's ordered
 // consumer has to answer push flow control, so a missing $JS.FC grant shows
 // up here as a stalled watch and a violation rather than on a full bucket.
 const a2aKVCompactTestMarkers = 8000
 
-// TestProvisionCompactsSessionStateOnARealServer is the measurement behind
-// provision's session-state compact grants (a2aSessionStateCompactGrants).
+// TestKVCompactCompactsSessionStateOnARealServer is the measurement behind
+// the kv-compact principal's grants (kvCompactIdentity).
 // The operator's nats.conf, run by an embedded server, the streams
 // provisioned as the script provisions them; the gateway puts and deletes
 // session-state keys the way it does in production, leaving a delete marker
 // per deleted key; then provision runs what `nats kv compact session-state
-// -f` runs (natscli v0.1.5 wraps the legacy nats.KeyValue.PurgeDeletes), on a
-// connection with the script's inbox prefix.
+// -f` runs (natscli v0.1.5 wraps the legacy nats.KeyValue.PurgeDeletes) as
+// kv-compact, on a connection with the Job's inbox prefix.
 //
 // Twice. First at the library's default threshold, which is the one natscli
 // passes: every marker is younger than thirty minutes, so every one survives
 // and the live keys are untouched. Then with the threshold off, which purges
-// every marker. Zero publish or subscription violations for provision across
+// every marker. Zero publish or subscription violations for kv-compact across
 // both is the grant list being complete.
 //
-// The refusal half is read from the server's log: provision may purge
-// session-state and no other stream, and the gateway, which writes the
-// bucket, may not purge it.
-func TestProvisionCompactsSessionStateOnARealServer(t *testing.T) {
+// The refusal half is read from the server's log: kv-compact may purge
+// session-state and no other stream and may publish no topic, and neither
+// provision nor the gateway may purge session-state.
+func TestKVCompactCompactsSessionStateOnARealServer(t *testing.T) {
 	creds := a2aFullCreds("a", "1")
-	conf := a2aWithProvisionStandIn(t, string(buildA2ANATSConfigSecret(a2aTestAgent(), creds, a2aTestCalloutKeys(t), nil).Data["nats.conf"]))
+	conf := a2aWithKVCompactStandIn(t, a2aWithProvisionStandIn(t, string(buildA2ANATSConfigSecret(a2aTestAgent(), creds, a2aTestCalloutKeys(t), nil).Data["nats.conf"])))
 	s, log := a2aStartRenderedServer(t, conf)
 	a2aProvisionLikeTheScript(t, s.ClientURL(), string(creds.Data["seed-password"]))
 
@@ -91,21 +120,21 @@ func TestProvisionCompactsSessionStateOnARealServer(t *testing.T) {
 		t.Fatalf("session-state holds %d messages before the compact, want %d (live keys plus one marker per delete)", got, want)
 	}
 
-	// Provision, as the Job connects: its own inbox prefix, the legacy
+	// kv-compact, as the Job connects: its own inbox prefix, the legacy
 	// JetStream context natscli v0.1.5 builds its KV on.
-	provision, _ := a2aConnectAs(t, s.ClientURL(), "provision", a2aProvisionStandInPW)
-	legacy, err := provision.JetStream(nats.Context(ctx))
+	compact, _ := a2aConnectAs(t, s.ClientURL(), a2aKVCompactUser, a2aKVCompactStandInPW)
+	legacy, err := compact.JetStream(nats.Context(ctx))
 	if err != nil {
 		t.Fatal(err)
 	}
 	kv, err := legacy.KeyValue(a2aSessionStateBucket)
 	if err != nil {
-		t.Fatalf("provision binds session-state (STREAM.INFO): %v\nserver log for provision: %q", err, log.publishViolations("provision"))
+		t.Fatalf("kv-compact binds session-state (STREAM.INFO): %v\nserver log: %q", err, log.publishViolations(a2aKVCompactUser))
 	}
 
 	// The default threshold, as `nats kv compact` runs it.
 	if err := kv.PurgeDeletes(nats.Context(ctx)); err != nil {
-		t.Fatalf("provision PurgeDeletes at the default threshold: %v\nserver log for provision: %q", err, log.publishViolations("provision"))
+		t.Fatalf("kv-compact PurgeDeletes at the default threshold: %v\nserver log: %q", err, log.publishViolations(a2aKVCompactUser))
 	}
 	if got, want := msgs(), uint64(len(live)+markers); got != want {
 		t.Errorf("after a default-threshold compact session-state holds %d messages, want %d: markers younger than thirty minutes are kept", got, want)
@@ -113,7 +142,7 @@ func TestProvisionCompactsSessionStateOnARealServer(t *testing.T) {
 
 	// Every marker, whatever its age.
 	if err := kv.PurgeDeletes(nats.Context(ctx), nats.DeleteMarkersOlderThan(-1)); err != nil {
-		t.Fatalf("provision PurgeDeletes of every marker: %v\nserver log for provision: %q", err, log.publishViolations("provision"))
+		t.Fatalf("kv-compact PurgeDeletes of every marker: %v\nserver log: %q", err, log.publishViolations(a2aKVCompactUser))
 	}
 	if got, want := msgs(), uint64(len(live)); got != want {
 		t.Errorf("after compacting every marker session-state holds %d messages, want %d (the live keys alone)", got, want)
@@ -128,26 +157,34 @@ func TestProvisionCompactsSessionStateOnARealServer(t *testing.T) {
 		t.Errorf("a compacted key reads %v, want not found", err)
 	}
 
-	if v := log.publishViolations("provision"); len(v) != 0 {
-		t.Errorf("the compact tripped %d publish violations for provision; each is a grant it is missing:\n%s", len(v), strings.Join(v, "\n"))
+	if v := log.publishViolations(a2aKVCompactUser); len(v) != 0 {
+		t.Errorf("the compact tripped %d publish violations for kv-compact; each is a grant it is missing:\n%s", len(v), strings.Join(v, "\n"))
 	}
-	if v := log.subscriptionViolations("provision"); len(v) != 0 {
-		t.Errorf("the compact tripped %d subscription violations for provision:\n%s", len(v), strings.Join(v, "\n"))
+	if v := log.subscriptionViolations(a2aKVCompactUser); len(v) != 0 {
+		t.Errorf("the compact tripped %d subscription violations for kv-compact:\n%s", len(v), strings.Join(v, "\n"))
 	}
 
-	// The refusals. Provision purges session-state and nothing else; the
+	// The refusals. kv-compact purges session-state and nothing else, and
+	// publishes no topic; provision, which creates the bucket, and the
 	// gateway, which writes it, cannot purge it.
+	provision, _ := a2aConnectAs(t, s.ClientURL(), "provision", a2aProvisionStandInPW)
 	for _, c := range []struct {
 		user string
 		conn *nats.Conn
 		subj string
 	}{
-		{"provision", provision, "$JS.API.STREAM.PURGE." + a2aTasksStream},
-		{"provision", provision, "$JS.API.STREAM.PURGE.DIRECTORY"},
-		{"provision", provision, "$JS.API.STREAM.PURGE." + a2aKVStreamPrefix + "cap"},
-		{"provision", provision, "$JS.API.STREAM.PURGE." + a2aKVStreamPrefix + a2aRuntimeStateBucket},
-		{"provision", provision, "$JS.API.STREAM.DELETE." + a2aKVStreamPrefix + a2aSessionStateBucket},
-		{"provision", provision, "$JS.API.CONSUMER.CREATE." + a2aTasksStream + ".peek." + "a2a.tasks.>"},
+		{a2aKVCompactUser, compact, "$JS.API.STREAM.PURGE." + a2aTasksStream},
+		{a2aKVCompactUser, compact, "$JS.API.STREAM.PURGE.DIRECTORY"},
+		{a2aKVCompactUser, compact, "$JS.API.STREAM.PURGE." + a2aKVStreamPrefix + "cap"},
+		{a2aKVCompactUser, compact, "$JS.API.STREAM.PURGE." + a2aKVStreamPrefix + a2aRuntimeStateBucket},
+		{a2aKVCompactUser, compact, "$JS.API.STREAM.DELETE." + a2aKVStreamPrefix + a2aSessionStateBucket},
+		{a2aKVCompactUser, compact, "$JS.API.STREAM.INFO." + a2aTasksStream},
+		{a2aKVCompactUser, compact, "$JS.API.CONSUMER.CREATE." + a2aTasksStream + ".peek." + "a2a.tasks.>"},
+		{a2aKVCompactUser, compact, "$JS.API.INFO"},
+		{a2aKVCompactUser, compact, a2aSharedBlueprintSubject},
+		{a2aKVCompactUser, compact, a2aUpgradeReadinessSubject},
+		{a2aKVCompactUser, compact, "a2a.topics.shared.annotations"},
+		{"provision", provision, "$JS.API.STREAM.PURGE." + a2aKVStreamPrefix + a2aSessionStateBucket},
 		{"gateway", gateway, "$JS.API.STREAM.PURGE." + a2aKVStreamPrefix + a2aSessionStateBucket},
 	} {
 		msg, err := c.conn.Request(c.subj, nil, 250*time.Millisecond)

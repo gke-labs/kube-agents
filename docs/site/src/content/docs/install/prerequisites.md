@@ -150,14 +150,14 @@ Totals by install profile, as the chart's quota preflight sums them (the operato
 
 | Profile | Pods | CPU requests | Memory requests | CPU limits | Memory limits | Ephemeral storage requests / limits | Claims | `requests.storage` | Session quota `pods` |
 | ------- | ---- | ------------ | --------------- | ---------- | ------------- | ----------------------------------- | ------ | ------------------ | -------------------- |
-| GKE Standard | 32 | 6036m | 18448Mi | 43550m | 53792Mi | 26432Mi / 26432Mi | 7 | 228Gi | 40 |
-| GKE Autopilot | 32 | 8536m | 21392Mi | 43550m | 53792Mi | 26432Mi / 26432Mi | 7 | 228Gi | 40 |
-| One NATS server, GKE Standard | 30 | 5416m | 17200Mi | 40450m | 51296Mi | 26176Mi / 26176Mi | 5 | 148Gi | 38 |
-| Hindsight and the GitHub minter, GKE Standard | 36 | 6886m | 20880Mi | 49550m | 59424Mi | 27584Mi / 27584Mi | 8 | 236Gi | 46 |
+| GKE Standard | 33 | 6086m | 18576Mi | 43750m | 54560Mi | 26560Mi / 26560Mi | 7 | 228Gi | 41 |
+| GKE Autopilot | 33 | 8586m | 21520Mi | 43750m | 54560Mi | 26560Mi / 26560Mi | 7 | 228Gi | 41 |
+| One NATS server, GKE Standard | 31 | 5466m | 17328Mi | 40650m | 52064Mi | 26304Mi / 26304Mi | 5 | 148Gi | 39 |
+| Hindsight and the GitHub minter, GKE Standard | 37 | 6936m | 21008Mi | 49750m | 60192Mi | 27712Mi / 27712Mi | 8 | 236Gi | 47 |
 
 Of those totals, the session pods at the default cap of 10 are 10 pods, 1500m CPU and 3200Mi memory requested, 20 CPU and 20Gi memory in limits, and 10880Mi of ephemeral storage: one `a2a-worker` row below per session. `spec.harness.tuning.maxSessions` scales them. On GKE Autopilot without Pod bursting, Autopilot admits each pod at its per-Pod minimums where those exceed the request, with limits equal to requests: 2500m CPU and 5Gi memory at the same cap, the figures the quota preflight uses on Autopilot (the Autopilot profile's row above carries them).
 
-The session quota is `spec.harness.tuning.maxSessions` (10 by default) plus the pods the operator runs for the agent, the chart's pods in the namespace with their rollout surges (5 when the operator cannot read the chart's count), and a margin of 7 for the operator's rollout surges, its Jobs and the gateway's transient overshoot at the cap.
+The session quota is `spec.harness.tuning.maxSessions` (10 by default) plus the pods the operator runs for the agent, the chart's pods in the namespace with their rollout surges (5 when the operator cannot read the chart's count), and a margin of 8 for the operator's rollout surges, its Jobs and the gateway's transient overshoot at the cap.
 
 The A2A stack, per pod:
 
@@ -171,6 +171,7 @@ The A2A stack, per pod:
 | Profile dispatcher | 1 | 50m | 64Mi | 500m | 256Mi | 64Mi / 64Mi | Standing, unless `operator.profileDispatcher.enabled` is `false`, when the quota check still counts it |
 | MCP server | 1 | 100m | 128Mi | 500m | 256Mi | 64Mi / 64Mi | Standing, unless `operator.mcpServer.enabled` is `false`, when the quota check still counts it |
 | Bus provisioning Job | 1 | 50m | 64Mi | 200m | 256Mi | 128Mi / 128Mi | At install, again whenever its spec changes, and about daily |
+| Session-state compact Job | 1 | 50m | 128Mi | 200m | 768Mi | 128Mi / 128Mi | Hourly, for at most five minutes, once the bus is provisioned |
 | `hermes-bridge` container | in the agent pod | 250m | 512Mi | 1 | 1Gi | — | Under the default `api` executor; `A2A_BRIDGE_EXECUTOR=cli` raises it to 1 CPU and 4Gi memory (limits 3 and 8Gi), and `A2A_BRIDGE_RESOURCES` overrides either |
 | OKF memory curator | 1 | 50m | 64Mi | 500m | 256Mi | 128Mi / 128Mi | With the operator's `A2A_CURATOR=true` |
 | Scope publisher Job | 1 | 50m | 192Mi | 500m | 512Mi | — | One pod at a time, every 15 minutes, where `platformAgent.scope` names a folder, organization, Shared VPC host or Metrics Scope |

@@ -2,12 +2,15 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -20,27 +23,44 @@ import (
 )
 
 // The session-state compact: an hourly Job, created by the reconcile, that
-// purges the delete markers session-state accumulates. Why the bucket needs
-// it, and why as provision, is a2aSessionStateCompactGrants'.
+// purges the delete markers session-state accumulates, as its own bus
+// principal. Why the bucket needs it, and what the principal may do, is
+// kvCompactIdentity's.
 const (
-	// a2aKVCompactComponent is the a2aComponentLabel value the compact Jobs
-	// carry, and the selector the reconcile lists them by. Not "provision":
-	// the provision Job's sweep (deleteA2AProvisionJobs) and readers list by
-	// that value, and a compact Job they found would read as a provision run.
+	// a2aKVCompactInboxPrefix is the inbox the CLI is told to use, the one
+	// the principal's subscribe grant covers.
+	a2aKVCompactInboxPrefix = "_INBOX." + a2aKVCompactUser
+	// a2aKVCompactComponent is the a2aComponentLabel value the compact Jobs,
+	// their pods and their ServiceAccount carry, and the selector the
+	// reconcile lists the Jobs by. Not "provision": the provision Job's sweep
+	// (deleteA2AProvisionJobs) and readers list by that value, and a compact
+	// Job they found would read as a provision run.
 	a2aKVCompactComponent = "kv-compact"
+	// a2aKVCompactContainerName is the Job pod's one container.
+	a2aKVCompactContainerName = "kv-compact"
+	// a2aKVCompactServiceAccountSuffix names the principal's ServiceAccount.
+	a2aKVCompactServiceAccountSuffix = "-a2a-kv-compact"
 	// a2aKVCompactJobNameInfix sits between the agent's name and the hour.
 	a2aKVCompactJobNameInfix = "-a2a-kv-compact-"
 	// a2aKVCompactHourLayout is the hour a Job is for, in UTC, which is what
 	// makes its name one per hour: the reconcile creates the current hour's
 	// name if it is absent, and AlreadyExists is the run already made.
 	a2aKVCompactHourLayout = "2006010215"
+	// a2aKVCompactNameHashLength is the digest of the agent's full name that
+	// replaces the cut end of a name too long to fit, so two agents whose
+	// names share the kept prefix don't share a Job name.
+	a2aKVCompactNameHashLength = 8
 	// a2aKVCompactBackoffLimit: no retry. The next hour's run is the retry,
-	// and a Job that cannot succeed (an older bus or identity map without
-	// the purge grant) fails once an hour rather than in a loop.
+	// and a Job that cannot succeed (a bus whose identity map does not yet
+	// carry the principal) fails once an hour rather than in a loop.
 	a2aKVCompactBackoffLimit = 0
-	// a2aKVCompactDeadlineSeconds bounds a run. A refused grant does not fail
-	// the CLI, it stalls it (a refused consumer create or flow-control reply
-	// is a missing reply), so the deadline is what ends that run.
+	// a2aKVCompactDeadlineSeconds bounds a run. Two things make a run long:
+	// a refused request, which the CLI sees as a reply that never comes and
+	// waits on (a missing consumer-create grant hangs the watch outright),
+	// and a bucket with markers in the millions, where the compact purges
+	// one key per request after reading them all. The deadline ends the
+	// first; the second keeps every purge it made before the deadline, so
+	// the next hour's run starts from fewer.
 	a2aKVCompactDeadlineSeconds = 300
 	// a2aKVCompactTTLSeconds removes a finished Job, its pod and the pod's
 	// mounted bus token. At least an hour, so a Job finished inside its hour
@@ -48,47 +68,92 @@ const (
 	// not run twice.
 	a2aKVCompactTTLSeconds = 3600
 	// a2aKVCompactActiveRecheck is how soon the reconcile looks again while
-	// an earlier hour's run is still going.
+	// an earlier hour's run is still going, or after a pass that could not
+	// list or create.
 	a2aKVCompactActiveRecheck = time.Minute
 	// a2aKVCompactHourSlack puts the requeue just past the hour, so the pass
 	// it schedules renders the next hour's name and not this one's.
 	a2aKVCompactHourSlack = 5 * time.Second
+	// The compact's memory, apart from the provision Job's. The compact holds
+	// every delete marker it read before it purges any, about 233 bytes of
+	// heap each; a full 256 MiB bucket is about 2.1 million markers, so about
+	// 512 MiB. Under the provision Job's 256Mi limit it would be killed past
+	// about 1.1 million and never get further. The request stays modest:
+	// most runs find a few hundred markers.
+	a2aKVCompactMemoryRequest = "128Mi"
+	a2aKVCompactMemoryLimit   = "768Mi"
 )
 
-// a2aKVCompactScript runs the compact as the provision principal: the
+// a2aKVCompactClock is the reconcile's clock for the compact's hour, a
+// variable so a test can stand the reconcile at a known instant.
+var a2aKVCompactClock = time.Now
+
+// a2aKVCompactServiceAccountName is the compact principal's ServiceAccount.
+func a2aKVCompactServiceAccountName(agent *agentv1alpha1.PlatformAgent) string {
+	return agent.Name + a2aKVCompactServiceAccountSuffix
+}
+
+// buildA2AKVCompactServiceAccount is the compact Job's identity. Like the
+// provisioner's it holds no RBAC: the token exists so the auth callout has
+// something to resolve, not so the Job can talk to the API server.
+func buildA2AKVCompactServiceAccount(agent *agentv1alpha1.PlatformAgent) *corev1.ServiceAccount {
+	return &corev1.ServiceAccount{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceAccount"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      a2aKVCompactServiceAccountName(agent),
+			Namespace: agent.Namespace,
+			Labels:    a2aLabels(agent, a2aKVCompactComponent),
+		},
+	}
+}
+
+// a2aKVCompactResources is the provision Job's resources with the compact's
+// own memory.
+func a2aKVCompactResources() corev1.ResourceRequirements {
+	resources := a2aProvisionResources()
+	resources.Requests[corev1.ResourceMemory] = resource.MustParse(a2aKVCompactMemoryRequest)
+	resources.Limits[corev1.ResourceMemory] = resource.MustParse(a2aKVCompactMemoryLimit)
+	return resources
+}
+
+// a2aKVCompactScript runs the compact as the kv-compact principal, at the
 // library's default threshold, which keeps a marker younger than thirty
 // minutes, so a key deleted a moment ago still reads as deleted to a watcher
 // that has not caught up.
 func a2aKVCompactScript(agent *agentv1alpha1.PlatformAgent) string {
 	return `set -eu
 BUS_TOKEN="$(cat ` + a2aBusTokenPath + `/` + a2aBusTokenFile + `)"
-exec ` + a2aProvisionNATSCommand(agent) + ` kv compact ` + a2aSessionStateBucket + ` -f
+exec ` + a2aBusCLICommand(agent, a2aKVCompactInboxPrefix) + ` kv compact ` + a2aSessionStateBucket + ` -f
 `
 }
 
-// a2aKVCompactJobName is the hour's Job name, the agent's name cut to fit
-// a DNS-1123 label (the Job controller copies the name into a pod label).
+// a2aKVCompactJobName is the hour's Job name, fitted to a DNS-1123 label (the
+// Job controller copies the name into a pod label). A name too long to fit
+// keeps what fits and ends in a digest of the whole name, so it stays one
+// name per agent per hour.
 func a2aKVCompactJobName(agent *agentv1alpha1.PlatformAgent, now time.Time) string {
 	suffix := a2aKVCompactJobNameInfix + now.UTC().Format(a2aKVCompactHourLayout)
 	prefix := agent.Name
 	if limit := validation.DNS1123LabelMaxLength - len(suffix); len(prefix) > limit {
-		prefix = strings.TrimRight(prefix[:limit], "-")
+		sum := sha256.Sum256([]byte(agent.Name))
+		digest := hex.EncodeToString(sum[:])[:a2aKVCompactNameHashLength]
+		prefix = strings.TrimRight(prefix[:limit-len(digest)-1], "-") + "-" + digest
 	}
 	return prefix + suffix
 }
 
-// buildA2ASessionStateCompactJob is the hour's compact run: the provision
-// Job's pod (a2aProvisionPodSpec) running `nats kv compact session-state -f`,
-// no retry, a bounded deadline, and a TTL that takes it away an hour after it
-// finishes. The caller sets the controller reference.
+// buildA2ASessionStateCompactJob is the hour's compact run: the operator's
+// nats-box pod (a2aBusJobPodSpec) as the kv-compact principal, running `nats
+// kv compact session-state -f`, with no retry, a bounded deadline, and a TTL
+// that takes it away an hour after it finishes. The caller sets the
+// controller reference.
 func buildA2ASessionStateCompactJob(agent *agentv1alpha1.PlatformAgent, now time.Time) *batchv1.Job {
-	labels := a2aLabels(agent, a2aKVCompactComponent)
 	return &batchv1.Job{
 		TypeMeta: metav1.TypeMeta{APIVersion: "batch/v1", Kind: "Job"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      a2aKVCompactJobName(agent, now),
 			Namespace: agent.Namespace,
-			Labels:    labels,
+			Labels:    a2aLabels(agent, a2aKVCompactComponent),
 		},
 		Spec: batchv1.JobSpec{
 			BackoffLimit:            ptr.To(int32(a2aKVCompactBackoffLimit)),
@@ -96,10 +161,19 @@ func buildA2ASessionStateCompactJob(agent *agentv1alpha1.PlatformAgent, now time
 			TTLSecondsAfterFinished: ptr.To(int32(a2aKVCompactTTLSeconds)),
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: a2aLabels(agent, a2aKVCompactComponent)},
-				Spec:       a2aProvisionPodSpec(agent, a2aKVCompactScript(agent)),
+				Spec: a2aBusJobPodSpec(agent, a2aKVCompactContainerName, a2aKVCompactServiceAccountName(agent),
+					a2aKVCompactResources(), a2aKVCompactScript(agent)),
 			},
 		},
 	}
+}
+
+// a2aKVCompactWanted reports whether this pass may start the compact: the
+// current provision Job completed (provisioned), so the bucket exists, and no
+// bus migration holds provisioning, since a migration takes the streams
+// apart underneath.
+func a2aKVCompactWanted(agent *agentv1alpha1.PlatformAgent, provisioned bool) bool {
+	return provisioned && !busMigrationHoldsProvision(agent)
 }
 
 // a2aJobFinished reports whether job has a true Complete or Failed
@@ -124,6 +198,9 @@ func a2aJobFinished(job *batchv1.Job) (finished, failed bool) {
 // caller runs it only on a provisioned bus (the current provision Job
 // complete) with no bus migration holding provisioning.
 //
+// Only Jobs this agent controls count. A Job under this hour's name that it
+// does not control is logged and left; no Job is made for that hour.
+//
 // Best effort, and it never returns an error: the compact is housekeeping,
 // and a pass that cannot list or create a Job logs it and tries again on the
 // next pass rather than failing a reconcile or moving a condition. A failed
@@ -147,10 +224,13 @@ func (r *PlatformAgentReconciler) reconcileA2ASessionStateCompact(ctx context.Co
 	listed := make(map[types.UID]bool, len(jobs.Items))
 	for i := range jobs.Items {
 		job := &jobs.Items[i]
+		if !metav1.IsControlledBy(job, agent) {
+			continue
+		}
 		if job.Name == want.Name {
 			present = true
 		}
-		if !metav1.IsControlledBy(job, agent) || job.DeletionTimestamp != nil {
+		if job.DeletionTimestamp != nil {
 			continue
 		}
 		listed[job.UID] = true
@@ -183,7 +263,19 @@ func (r *PlatformAgentReconciler) reconcileA2ASessionStateCompact(ctx context.Co
 		return nextHour
 	}
 	withCommonLabels(want, agent)
-	if err := r.Create(ctx, want); err != nil && !apierrors.IsAlreadyExists(err) {
+	err := r.Create(ctx, want)
+	switch {
+	case err == nil:
+	case apierrors.IsAlreadyExists(err):
+		// Not in the list above, so not this agent's: a Job under this
+		// hour's name that something else made, or this agent's own that a
+		// stale list missed. Either way nothing is created; a foreign one is
+		// said once a pass and the next hour's name is tried at the hour.
+		existing := &batchv1.Job{}
+		if gerr := r.a2aReader().Get(ctx, client.ObjectKeyFromObject(want), existing); gerr == nil && !metav1.IsControlledBy(existing, agent) {
+			log.Info("a Job under this hour's session-state compact name exists and this agent does not control it; skipping this hour's run", "job", want.Name)
+		}
+	default:
 		log.Error(err, "could not create the session-state compact Job; trying again next pass", "job", want.Name)
 		return a2aKVCompactActiveRecheck
 	}
