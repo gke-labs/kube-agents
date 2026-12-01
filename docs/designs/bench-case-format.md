@@ -477,7 +477,7 @@ from the route's `childCount`, which counts a repeated addressee each time where
 inject transport alone, and a bound is an error on a door older than `childCount`), `reply_chat` (the kube-agents.chat/v1 message the delivered answer was laid out with,
 which the inject door records as a chat entry ahead of the answer's text posts: `headline`, that it
 has one; `next_step`, exactly one `next: true` choice; `min_choices`, at least that many other
-choices; an answer posted as text alone fails, and the check errors on the api transport),
+choices; an answer posted as text alone fails, and the check errors on the api transport and on an answer the door rebuilt after a restart, which keeps no chat entry),
 `worker_budget` (the turn budget a delegated worker ran under,
 read from two records: Hermes' one-shot checkpoint notice, `You have used N of M iterations`,
 which a kanban worker gets in its newest tool result at 90% of a finite cap and the worker

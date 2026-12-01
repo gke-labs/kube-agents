@@ -390,7 +390,9 @@ type OutMessage struct {
 // ErrTextOnly is a backend's answer to a message value with a chat message
 // when it renders none: Discord, the inject door, the console and the A2A
 // door. The gateway posts the text instead, so every one of them posts
-// exactly what it posted before chat messages existed. Slack, Google Chat
+// exactly what it posted before chat messages existed (the inject door also
+// records the declined chat message as a transcript entry, InjectEntryChat,
+// ahead of the text). Slack, Google Chat
 // and Teams render one (slack_chat.go, gchat_chat.go, teams_chat.go); Teams
 // with its cards turned off answers as these do.
 var ErrTextOnly = errors.New("this backend posts text only")
