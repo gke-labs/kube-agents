@@ -225,7 +225,7 @@ class CredentialShapesTest(unittest.TestCase):
         # Go writes `&` in a password as \\u0026; any encoder writes `"` and `\\`
         # as \\" and \\\\. The log form reads them too (#7129).
         for password in ("hunt&er2xx", 'hunt"er2xx', "hunt\\er2xx", "p<w>rd12"):
-            for user in ("admin", "ad&min"):
+            for user in ("admin", "ad&min", "ad\\min"):
                 url = f"postgres://{user}:{password}@db/x"
                 text = json.dumps({"url": url}).replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
                 with self.subTest(password=password, user=user):
@@ -234,6 +234,12 @@ class CredentialShapesTest(unittest.TestCase):
                     self.assertEqual({"url": f"{cs.REDACTED}db/x"}, json.loads(out))
                     self.assertEqual({"url": f"{cs.REDACTED}db/x"}, json.loads(cs.redact(text)))
                     self.assertEqual(cs.URL_PASSWORD_SHAPE_NAME, cs.find_credential_shape(text))
+
+    def test_an_escaped_slash_counts_in_the_user_and_the_password(self) -> None:
+        # Some encoders write `/` as `\\/`; the raw `/` would end the userinfo.
+        for text in ('{"u":"https://a\\/b:pa\\/ss@h"}', '{"u":"https://ab:pa\\/ss@h"}'):
+            with self.subTest(text=text):
+                self.assertEqual(f'{{"u":"{cs.REDACTED}h"}}', cs.redact(text))
 
     def test_the_log_form_url_password_stops_where_the_chart_redactor_does(self) -> None:
         # #7101's grammar: a control escape stops a match as its whitespace

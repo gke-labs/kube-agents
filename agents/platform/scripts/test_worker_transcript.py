@@ -516,8 +516,8 @@ class TestScrubStepText(unittest.TestCase):
         # Known limits, pinned so a fix flips them: the URL userinfo rules
         # end the password at the space an even run leaves unescaped, as no
         # password grammar reads across whitespace (an odd run's last
-        # backslash escapes the space, and its pairs read as JSON escapes, so
-        # the password is masked), and inside a quoted
+        # backslash escapes the space, so the value stays in the word and an
+        # earlier rule masks it), and inside a quoted
         # `bash -c "…"` script the short and user:pass flag rules do not run
         # (`sub_shell_segments`).
         def known_limit(shape, run, wrapper):
@@ -556,11 +556,13 @@ class TestScrubStepText(unittest.TestCase):
 
         # Go writes `&` as \u0026; any encoder writes `"` and `\` as \" and \\.
         for password in ("hunt&er2xx", 'hunt"er2xx', "hunt\\er2xx", "p<w>rd12"):
-            for user in ("admin", "ad&min"):
+            for user in ("admin", "ad&min", "ad\\min"):
                 text = json.dumps({"url": f"postgres://{user}:{password}@db/x"})
                 text = text.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
                 with self.subTest(password=password, user=user):
                     self.assertEqual({"url": f"postgres://{user}:{MARKER}@db/x"}, json.loads(mask(text)))
+        # Some encoders write `/` as `\\/`, in the user or the password.
+        self.assertEqual(f'{{"u":"https://a\\/b:{MARKER}@h"}}', mask('{"u":"https://a\\/b:pa\\/ss@h"}'))
         # A control escape stops it, as its whitespace does, and `\"` sits in
         # the password only; a backslash that starts no escape stops it too.
         for text in (
