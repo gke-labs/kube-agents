@@ -67,6 +67,7 @@ on:
           - "agent-plugin"
           - "gchat"
           - "slack"
+          - "gvisor"
           - "stockout-full"
           - "all"
       stockout_scenarios:

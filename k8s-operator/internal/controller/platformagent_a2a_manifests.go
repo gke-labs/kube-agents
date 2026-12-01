@@ -313,6 +313,11 @@ const (
 	// a2aSessionHarnessEnvVar carries spec.harness.sessionWorker.type to
 	// the gateway (a2a/gateway/config.go reads it).
 	a2aSessionHarnessEnvVar = "A2A_SESSION_HARNESS"
+	// a2aSessionRuntimeClassEnvVar carries
+	// spec.harness.experimental.shellSandbox.runtimeClassName to the gateway
+	// so spawned A2A session pods run under the same kernel sandbox as
+	// <agent>-shell and AgentProfile workers (a2a/gateway/config.go reads it).
+	a2aSessionRuntimeClassEnvVar = "A2A_SESSION_RUNTIME_CLASS"
 	// sessionHarnessCondition is False (reason sessionHarnessReasonNotSupported)
 	// while spec.harness.sessionWorker.type names a harness this operator
 	// doesn't render, and absent otherwise.
@@ -1500,8 +1505,8 @@ const a2aGatewayProgressDeadlineSeconds int32 = 1800
 
 // a2aGatewayProxyEnvNames is the set of HTTP/HTTPS proxy environment variable
 // names forwarded as literals from spec.deployment.env onto the A2A gateway
-// container so outbound chat adapters (such as Slack Socket Mode and Web API)
-// inherit corporate proxy settings across upgrades without new CRD fields.
+// container, where spec.proxy sets no proxy, so outbound chat adapters (such
+// as Slack Socket Mode and Web API) inherit corporate proxy settings.
 var a2aGatewayProxyEnvNames = map[string]bool{
 	"HTTP_PROXY":  true,
 	"HTTPS_PROXY": true,
@@ -7471,11 +7476,19 @@ func a2aRequiredSecretRef(ref *corev1.SecretKeySelector, defaultKey string) *cor
 	return out
 }
 
-// a2aGatewayProxyEnv returns the literal HTTP/HTTPS proxy environment entries
-// from spec.deployment.env in declaration order. ValueFrom entries and all
-// non-proxy variables are ignored so the gateway container receives corporate
-// proxy settings without inheriting unrelated agent configuration or Secret refs.
+// a2aGatewayProxyEnv returns the gateway's proxy variables: spec.proxy's
+// (proxyEnv) where a proxy is set there, else the literal HTTP/HTTPS proxy
+// entries from spec.deployment.env in declaration order. ValueFrom entries and
+// all non-proxy variables are ignored so the gateway container receives
+// corporate proxy settings without inheriting unrelated agent configuration or
+// Secret refs.
 func a2aGatewayProxyEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
+	// spec.proxy, where set, is the whole answer: it carries its own NO_PROXY,
+	// and a literal entry of spec.deployment.env beside it would be a second
+	// value for the same name.
+	if env := proxyEnv(agent); env != nil {
+		return env
+	}
 	if agent == nil || agent.Spec.Deployment == nil {
 		return nil
 	}
@@ -7943,6 +7956,13 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	if t := a2aSessionHarness(agent); t != "" {
 		env = append(env, corev1.EnvVar{Name: a2aSessionHarnessEnvVar, Value: t})
 	}
+	// The session pod's RuntimeClass (spec.harness.experimental.shellSandbox.runtimeClassName),
+	// only when set: an install that leaves it out renders the gateway it had,
+	// so an operator upgrade doesn't roll the gateway when no runtime class is
+	// configured. Matches <agent>-shell and AgentProfile worker pods.
+	if rc := shellSandboxRuntimeClassName(agent); rc != nil {
+		env = append(env, corev1.EnvVar{Name: a2aSessionRuntimeClassEnvVar, Value: *rc})
+	}
 	// The election (a2a/gateway/election.go): the Lease the gateway
 	// campaigns for and its identity there, with the election on.
 	env = append(env, leaseEnv...)
@@ -7956,6 +7976,8 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	// unlatched gateway's template is unchanged.
 	env = append(env, a2aProfileSupervisorCutoffEnv(agent)...)
 	env = append(env, a2aGatewayProxyEnv(agent)...)
+	// The proxy's CA bundle (spec.proxy.caBundleRef), beside the public roots.
+	env = append(env, outboundCAGoEnv(agent)...)
 	pullRefs := resolveImagePullSecrets(agent.Spec.Deployment)
 	if len(pullRefs) > 0 {
 		refNames := make([]string, 0, len(pullRefs))
@@ -8036,10 +8058,10 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 						},
 						VolumeMounts: append(append([]corev1.VolumeMount{{
 							Name: a2aPrincipalMapVolume, MountPath: a2aPrincipalMapDir, ReadOnly: true,
-						}, a2aNATSCABundleMount(), a2aGatewayScopeMount()}, append(chatMounts, homeMounts...)...), append(injectMounts, reportMounts...)...),
+						}, a2aNATSCABundleMount(), a2aGatewayScopeMount()}, append(chatMounts, homeMounts...)...), append(append(injectMounts, reportMounts...), outboundCAMounts(agent)...)...),
 						SecurityContext: hardenedSecurityContext(),
 					}},
-					Volumes: append(append([]corev1.Volume{a2aPrincipalMapVolumeSource(agent), a2aNATSCABundleVolume(agent), a2aGatewayScopeVolume(agent)}, append(chatVolumes, homeVolumes...)...), append(injectVolumes, reportVolumes...)...),
+					Volumes: append(append([]corev1.Volume{a2aPrincipalMapVolumeSource(agent), a2aNATSCABundleVolume(agent), a2aGatewayScopeVolume(agent)}, append(chatVolumes, homeVolumes...)...), append(append(injectVolumes, reportVolumes...), outboundCAVolumes(agent)...)...),
 				},
 			},
 		},

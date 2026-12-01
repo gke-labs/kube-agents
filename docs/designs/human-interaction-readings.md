@@ -235,7 +235,7 @@ this design's second pull request adds the answers to the observability page.
   `platformAgent.telemetry.peopleSeen` rendered into `spec.telemetry`, with the `lookup`-gated
   `fail` against a served CRD that lacks the field, beside the guards the other new spec fields
   carry, and a test beside theirs in `tests/`.
-- **Feedback summary** (`feedback_summary.py` and `a2a/gateway/feedback_summary.go`): the three
+- **Feedback summary** (`feedback_summary.py` and `a2a/lib/feedbacksummary/summary.go`): the three
   fields, the two readings with their source suffix, the two copies held in step by
   `GatewayCopyTest` in `test_feedback_summary.py`, which reads the Go copy (added with the proposal
   readings' implementation; this design extends its expected lists).

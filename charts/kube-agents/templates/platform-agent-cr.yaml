@@ -985,6 +985,31 @@ spec:
   networkPolicy:
     {{- toYaml . | nindent 4 }}
   {{- end }}
+  {{- /* spec.proxy, less the keys left empty: an override file blanks one
+         proxy URL with "", which the CRD's pattern would refuse. */}}
+  {{- $proxy := dict }}
+  {{- range $key, $value := (.Values.platformAgent.proxy | default dict) }}
+  {{- if $value }}
+  {{- $_ := set $proxy $key $value }}
+  {{- end }}
+  {{- end }}
+  {{- if and $proxy (not (or $proxy.httpProxy $proxy.httpsProxy)) }}
+  {{- fail "platformAgent.proxy sets noProxy or egress but names no proxy: set httpsProxy, httpProxy or both, or remove the block" }}
+  {{- end }}
+  {{- if $proxy.caBundleRef }}
+  {{- if not $proxy.httpsProxy }}
+  {{- fail "platformAgent.proxy.caBundleRef is set but platformAgent.proxy.httpsProxy is not: the CA bundle is for a proxy that re-signs HTTPS. Set httpsProxy, or remove caBundleRef" }}
+  {{- end }}
+  {{- if not $proxy.caBundleRef.name }}
+  {{- fail "platformAgent.proxy.caBundleRef names no Secret: set caBundleRef.name, or remove caBundleRef" }}
+  {{- end }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.proxy.caBundleRef" "path" (list "proxy") "field" "caBundleRef") }}
+  {{- end }}
+  {{- with $proxy }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.proxy" "path" (list) "field" "proxy") }}
+  proxy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   {{- with .Values.platformAgent.schedules }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules" "path" (list) "field" "schedules") }}
   {{- if hasKey . "suspendAll" }}

@@ -118,6 +118,12 @@ const (
 	// relays: v3/conversations/<id>/activities.
 	teamsConversationsPath = "v3/conversations/"
 	teamsActivitiesSuffix  = "/activities"
+	// teamsCreateConversationPath is Bot Framework's Create Conversation,
+	// which the passthrough relays for a one-to-one chat with one person
+	// and writes the body of itself: the adapter names the member only.
+	teamsCreateConversationPath = "v3/conversations"
+	teamsCreateMembersKey       = "members"
+	teamsCreateMemberIDKey      = "id"
 	// teamsCardContentType is an Adaptive Card attachment's content type.
 	teamsCardContentType = "application/vnd.microsoft.card.adaptive"
 	// teamsCardVersion and teamsCardSchema are the Adaptive Card version
@@ -146,9 +152,12 @@ var teamsBotFrameworkHosts = []string{"smba.trafficmanager.net", "api.botframewo
 // preview; an underscore stays, since it is part of a name as often as a mark.
 var teamsSummaryMarks = []string{"#", "*", "`", "|", ">"}
 
-// errTeamsNoOpenDirect is OpenDirect's answer: creating a conversation is a
-// POST to v3/conversations, outside the passthrough's allowed paths.
-var errTeamsNoOpenDirect = errors.New("teams: opening a direct conversation is not served by the relay")
+// The errors OpenDirect answers before it calls the relay, or when the
+// relay's answer names no personal chat.
+var (
+	errTeamsOpenDirectNoUser = errors.New("teams: opening a direct conversation needs a user id")
+	errTeamsOpenDirectNoChat = errors.New("teams: the relay opened no personal conversation")
+)
 
 // teamsActivity is the part of a Bot Framework activity the adapter reads.
 type teamsActivity struct {
@@ -264,6 +273,15 @@ type TeamsAdapter struct {
 	editing map[string]*teamsEditLock
 	// rating counts the ratings in flight, for a test to wait on.
 	rating sync.WaitGroup
+	// boardActor and boardAdmits are the board route and the admission
+	// rule a press of a board row's Retry or Drop takes (SetBoardActor,
+	// SetBoardAdmits); boardTaps is the rows being pressed, by message and
+	// row, and boarding counts the presses in flight, for a test to wait
+	// on (teams_board.go).
+	boardActor  BoardActor
+	boardAdmits BoardAdmits
+	boardTaps   map[string]bool
+	boarding    sync.WaitGroup
 	// ux is the adapter's record of its laid-out messages: the questions
 	// open, the answers waiting on the gateway's verdict, and what each
 	// card shows (teams_clicks.go). rewrites counts the answered
@@ -978,9 +996,47 @@ func (a *TeamsAdapter) EditNotifyMessage(home, thread, messageID string, m OutMe
 // conversation member read, and guessing would be worse than saying so.
 func (a *TeamsAdapter) Roster(string) ([]string, bool, error) { return nil, false, nil }
 
-// OpenDirect is not served (errTeamsNoOpenDirect); everything posts to the
-// conversation it came from.
-func (a *TeamsAdapter) OpenDirect(string) (string, error) { return "", errTeamsNoOpenDirect }
+// OpenDirect opens the personal chat between the bot and one person and
+// returns its conversation key (Adapter.OpenDirect). userID is the id an
+// inbound message carried for them, the Microsoft Entra object id or the
+// bot-scoped user id; Teams takes no email. The relay writes the request
+// (the bot, the tenant, one member, no group, no first activity) and refuses
+// any other, so the adapter sends the member's id and nothing else.
+// Microsoft documents a 403 for a person the app is not installed for. The
+// call goes to the global service URL, since no activity has named a
+// regional one for the person; posts to the chat go there too until an
+// inbound activity names its own (serviceURLFor). Like the other backends'
+// OpenDirect, it does not consult the user allowlist.
+func (a *TeamsAdapter) OpenDirect(userID string) (string, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return "", errTeamsOpenDirectNoUser
+	}
+	payload, err := json.Marshal(map[string]any{
+		"serviceUrl": teamsDefaultServiceURL, "endpoint": teamsCreateConversationPath, "method": http.MethodPost,
+		"payload": map[string]any{teamsCreateMembersKey: []map[string]any{{teamsCreateMemberIDKey: userID}}},
+	})
+	if err != nil {
+		return "", fmt.Errorf("teams: encoding the conversation to open: %w", err)
+	}
+	raw, err := a.apiPost(context.Background(), http.MethodPost, teamsCreateConversationPath, payload)
+	if err != nil {
+		return "", fmt.Errorf("teams: openDirect: %w", err)
+	}
+	var body struct {
+		Response struct {
+			ID string `json:"id"`
+		} `json:"response"`
+	}
+	chat := ""
+	if json.Unmarshal(raw, &body) == nil {
+		chat = strings.TrimSpace(body.Response.ID)
+	}
+	if !strings.HasPrefix(chat, teamsPersonalConversationPrefix) || !teamsIsConversationID(chat) {
+		return "", errTeamsOpenDirectNoChat
+	}
+	return teamsConversationID(chat), nil
+}
 
 // AnswersOnLine is true for every Teams conversation (LineAnswerer): the
 // adapter draws no Working… status and its reaction on the ask comes off
@@ -1051,6 +1107,8 @@ func teamsCardActivity(text string) map[string]any {
 // the card's own actions key; none leaves the card as it was.
 func teamsCardActivityWith(text string, actions []map[string]any) map[string]any {
 	card := teamsMarkdownToCard(text)
+	// A board row's buttons go in the body, under their row (teams_board.go).
+	actions = teamsPlaceBoardRows(card, actions)
 	if len(actions) > 0 {
 		card[teamsCardActionsKey] = actions
 	}

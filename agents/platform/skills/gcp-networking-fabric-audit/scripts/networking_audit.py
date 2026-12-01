@@ -218,8 +218,9 @@ HC_SHADOW_CHECK_SLUG = "firewall-health-check-shadowed"
 # passthrough Network Load Balancer ranges (209.85.152.0/22 also serves target
 # pools), the global external passthrough Network Load Balancer ranges, and the
 # IPv6 ranges.
-# 130.211.0.0/22 has left the probe table but GKE still writes it, so a rule
-# naming it is still a health-check allow.
+# 130.211.0.0/22 has left the probe table, but GKE still writes it and the
+# managed instance group autohealing page still names it as a probe source, so
+# it counts as a probe range like the others.
 HEALTH_CHECK_SOURCE_RANGES = (
     "35.191.0.0/16",
     "130.211.0.0/22",
@@ -242,7 +243,7 @@ TCP_PORT_MAX = 65535
 # the rest.
 MAX_NAMED_SHADOWED_ALLOWS = 3
 # What the health-check check cannot see: no load balancer is read, so an
-# instance in the allow's target counts whether or not one sends to it; an
+# instance in both rules' targets counts whether or not one sends to it; an
 # allow in a hierarchical firewall policy is evaluated before the VPC rules and
 # can admit the probes,
 # and an Envoy-based load balancer's probes to hybrid or regional internet NEGs
@@ -264,6 +265,24 @@ DNS_CACHE_EXCERPT = "addonsConfig.dnsCacheConfig.enabled is not true on a Standa
 CLOUD_DNS_PROVIDER = "CLOUD_DNS"
 # A project with the Kubernetes Engine API off holds no cluster to read.
 DNS_CACHE_NO_GKE_REASON = "the Kubernetes Engine API is not enabled in this project, so it holds no cluster"
+# A declared Shared VPC host outside the sweep: the install holds
+# roles/compute.viewer there and no cluster read, so the cluster check does not
+# apply. Its clusters, if any, are audited when the host is also in `projects`.
+DNS_CACHE_NETWORK_HOST_REASON = (
+    "a declared Shared VPC host read for its Compute objects only: the install holds no cluster read there; "
+    "name it in spec.scope.projects to audit its own clusters"
+)
+# The limitation on a project target whose clusters sit on a Shared VPC host
+# the scope does not declare: that host's firewall rules were not read, and
+# reading outside the declared scope is what the scope boundary forbids.
+UNDECLARED_NETWORK_HOST_LIMITATION = (
+    "{count} cluster(s) here use a Shared VPC network in {host}, which this run did not read, so its firewall "
+    "rules were not measured; unless spec.scope excludes it or the install cannot read it, declare it in "
+    "spec.scope.sharedVpcHosts: {clusters}"
+)
+# The reason a declared Shared VPC host's subnet goes unmeasured on its primary
+# range: the host is read for its firewall rules, and its subnets are not swept.
+NETWORK_HOST_SUBNETS_UNSWEPT = "{owner} is a declared Shared VPC host whose subnets this run does not sweep"
 # A listing with no `addonsConfig` says nothing about the add-on: unread, not off.
 DNS_CACHE_UNDECIDED_LIMITATION = "{check} was not decided for {clusters}: the clusters listing does not report their add-ons"
 # Between cluster names in that limitation; limitations themselves join with `; `.
@@ -1105,7 +1124,8 @@ def audit_subnet_capacity(projects: list[str], usage: dict, skipped_targets: lis
     for key in sorted(set(pods_by_subnet) - evaluated):
         owner, region, name = key
         why = unlisted.get(owner) or (
-            f"{owner} is outside this run's scope" if owner not in projects
+            NETWORK_HOST_SUBNETS_UNSWEPT.format(owner=owner) if owner in declared_scope.network_hosts
+            else f"{owner} is outside this run's scope" if owner not in projects
             else f"the subnet listing of {owner} did not name it among the subnets this sweep counts"
         )
         target = f"{owner}/{region}/{name}"
@@ -1876,14 +1896,15 @@ def _source_networks(rule: dict) -> list:
     return found
 
 
-def _covers_probes(rule: dict, allow: dict) -> bool:
-    """Whether the sources of `rule` cover every health-check range `allow`
-    names, by subnet containment within each address family."""
-    sources = _source_networks(rule)
-    probes = _health_check_networks(allow)
-    return bool(probes) and all(
-        any(probe.version == source.version and probe.subnet_of(source) for source in sources) for probe in probes
-    )
+def _blocked_probes(deny: dict, allow: dict) -> list:
+    """The health-check ranges `allow` names that lie inside the sources of
+    `deny`, by subnet containment within each address family: the probes the
+    DENY blocks, which may be some of the allow's ranges and not all."""
+    sources = _source_networks(deny)
+    return [
+        probe for probe in _health_check_networks(allow)
+        if any(probe.version == source.version and probe.subnet_of(source) for source in sources)
+    ]
 
 
 def _covers_targets(deny: dict, allow: dict) -> bool:
@@ -1903,11 +1924,13 @@ def _covers_targets(deny: dict, allow: dict) -> bool:
 
 
 def _shadows_health_check(deny: dict, allow: dict, project: str) -> bool:
-    """Whether the DENY `deny` blocks the probes that the allow `allow` admits:
-    an enabled INGRESS DENY on the same network, at the allow's priority or
-    above (a DENY wins a tie), with no destination ranges, covering every
-    health-check range the allow names, the allow's targets, and every TCP port
-    the allow opens.
+    """Whether the DENY `deny` can override the allow `allow`: an enabled
+    INGRESS DENY on the same network, at the allow's priority or above (a DENY
+    wins a tie), with no destination ranges, covering every TCP port the allow
+    opens. These are the cheap tests. Which probe ranges it blocks
+    (`_blocked_probes`) and which instances it reaches are decided after, in
+    `health_check_shadowed`: a DENY with a narrower target still blocks the
+    instances that carry both.
 
     A DENY with destination ranges is skipped: GKE 1.35.1+ writes
     `k8s-fw-<hash>-deny` rules from 0.0.0.0/0 aimed at one load balancer's IP,
@@ -1920,14 +1943,12 @@ def _shadows_health_check(deny: dict, allow: dict, project: str) -> bool:
         return False
     if deny.get("priority", DEFAULT_FIREWALL_PRIORITY) > allow.get("priority", DEFAULT_FIREWALL_PRIORITY):
         return False
-    if not _covers_probes(deny, allow):
-        return False
-    if not _covers_targets(deny, allow):
-        return False
     return _ranges_cover(_tcp_port_ranges(deny.get("denied") or []), _tcp_port_ranges(allow.get("allowed") or []))
 
 
-def _admitted_first(deny: dict, allow: dict, firewalls: list, project: str, inst: dict | None = None) -> bool:
+def _admitted_first(
+    deny: dict, allow: dict, firewalls: list, project: str, inst: dict | None, probes: list
+) -> bool:
     """Whether the other enabled INGRESS allows on the same network, at a
     higher priority than `deny` (a lower number: the DENY wins a tie), with no
     destination ranges, already admit every probe `allow` admits: for each
@@ -1938,8 +1959,9 @@ def _admitted_first(deny: dict, allow: dict, firewalls: list, project: str, inst
     With `inst`, the question is asked for that instance: the earlier allows
     are those whose target holds it, the way GCP picks the highest-priority
     rule that matches each instance. Without it, they are those whose targets
-    cover the whole of the allow's, which answers for every instance the allow
-    reaches, seen or not."""
+    cover the whole of the allow's, or the whole of the DENY's: either answers
+    for every instance the DENY blocks there, seen or not. Only `probes` need
+    admitting: the ranges the DENY blocks."""
     deny_priority = deny.get("priority", DEFAULT_FIREWALL_PRIORITY)
     network = _network_key(allow.get("network", ""), project)
     earlier = [
@@ -1952,12 +1974,15 @@ def _admitted_first(deny: dict, allow: dict, firewalls: list, project: str, inst
         and not rule.get("destinationRanges")
         and _network_key(rule.get("network", ""), project) == network
         and rule.get("priority", DEFAULT_FIREWALL_PRIORITY) < deny_priority
-        and (_in_target(rule, inst, project) if inst is not None else _covers_targets(rule, allow))
+        and (
+            _in_target(rule, inst, project) if inst is not None
+            else _covers_targets(rule, allow) or _covers_targets(rule, deny)
+        )
     ]
     if not earlier:
         return False
     wanted = _tcp_port_ranges(allow.get("allowed") or [])
-    for probe in _health_check_networks(allow):
+    for probe in probes:
         opened = [
             port_range
             for rule in earlier
@@ -1981,9 +2006,10 @@ def health_check_shadowed(
     clusters_unread: list | set | None = None,
 ) -> tuple[list[dict], list[str]]:
     """`(hits, undecided)` for SOP 2.8. A hit is one DENY that shadows at least
-    one health-check allow (`_shadows_health_check`) whose target holds a live
-    instance visible to the audit identity: one hit per DENY, naming the allows
-    it shadows, because the DENY is what a reader goes and changes. A DENY that
+    one health-check allow (`_shadows_health_check`) at a live instance visible
+    to the audit identity that both rules' targets hold: one hit per DENY,
+    naming the allows it shadows and the probe ranges it blocks, because the
+    DENY is what a reader goes and changes. A DENY that
     shadows only allows reaching no visible instance is undecided when an
     instance the audit cannot see can get the allow, as in §2.6: a
     target-scoped allow whose target no visible instance carries, or an allow
@@ -1999,20 +2025,29 @@ def health_check_shadowed(
     hits = []
     undecided = []
     for deny in firewalls or []:
-        if not isinstance(deny, dict):
+        # Only an enabled DENY can shadow; the probe ranges are worked out for
+        # those alone, since a project can hold thousands of allows.
+        if not isinstance(deny, dict) or not deny.get("denied") or deny.get("disabled"):
             continue
-        shadowed = [
-            allow for allow in allows
-            if allow is not deny
-            and _shadows_health_check(deny, allow, project)
-            and not _admitted_first(deny, allow, firewalls, project)
-        ]
+        blocked_by: dict[int, list] = {}
+        shadowed = []
+        for allow in allows:
+            if allow is deny or not _shadows_health_check(deny, allow, project):
+                continue
+            blocked = _blocked_probes(deny, allow)
+            if not blocked or _admitted_first(deny, allow, firewalls, project, None, blocked):
+                continue
+            blocked_by[id(allow)] = blocked
+            shadowed.append(allow)
         if not shadowed:
             continue
         # Keyed by the instance, not its name: two projects in a Shared VPC
         # can each hold a backend of the same name. Value: (label, project, zone).
         affected: dict[str, tuple[str, str, str]] = {}
         reaching: list[dict] = []
+        # The ranges each reaching allow still loses at some instance: a range
+        # an earlier allow admits at every instance named is not named.
+        still_blocked: set[str] = set()
         unsure: list[str] = []
         for allow in shadowed:
             in_target = [
@@ -2020,10 +2055,14 @@ def health_check_shadowed(
                 if isinstance(inst, dict)
                 and inst.get("status", INSTANCE_RUNNING) in LIVE_INSTANCE_STATUSES
                 and _in_target(allow, inst, project)
+                and _in_target(deny, inst, project)
             ]
-            live = [inst for inst in in_target if not _admitted_first(deny, allow, firewalls, project, inst)]
+            live = [
+                inst for inst in in_target
+                if not _admitted_first(deny, allow, firewalls, project, inst, blocked_by[id(allow)])
+            ]
             if in_target and not live:
-                # Every live instance the allow reaches is admitted first by
+                # Every live instance both rules reach is admitted first by
                 # another allow that matches it: the DENY blocks none of them.
                 continue
             for inst in live:
@@ -2033,6 +2072,10 @@ def health_check_shadowed(
                 label = name if origin == project else f"{name} ({origin})"
                 affected.setdefault(key, (label, origin, _last_segment(str(inst.get("zone", "")))))
             if live:
+                still_blocked.update(
+                    str(probe) for probe in blocked_by[id(allow)]
+                    if any(not _admitted_first(deny, allow, firewalls, project, inst, [probe]) for inst in live)
+                )
                 reaching.append(allow)
                 continue
             target_scoped = allow.get("targetTags") or allow.get("targetServiceAccounts")
@@ -2061,12 +2104,13 @@ def health_check_shadowed(
         )
         extra_instances = len(instance_names) - MAX_NAMED_EXPOSED_INSTANCES
         allow_ports = [r for allow in reaching for r in _tcp_port_ranges(allow.get("allowed") or [])]
+        blocked_ranges = sorted(still_blocked)
         hits.append({
             "object": f"FirewallRule/{deny.get('name', '')}",
             "excerpt": (
                 f"DENY at priority {deny.get('priority', DEFAULT_FIREWALL_PRIORITY)} from "
                 f"{', '.join(deny.get('sourceRanges') or [WORLD_IPV4_RANGE])} blocks the health-check "
-                f"probes that allow rule(s) {', '.join(names[:MAX_NAMED_SHADOWED_ALLOWS])}"
+                f"probes from {', '.join(blocked_ranges)} that allow rule(s) {', '.join(names[:MAX_NAMED_SHADOWED_ALLOWS])}"
                 + (f", +{extra_allows} more" if extra_allows > 0 else "")
                 + f" admit on tcp:{_port_phrase(allow_ports)}; {_target_scope_phrase(deny)}; "
                 f"{len(instance_names)} instance(s) visible to the audit identity are in both rules' targets: "
@@ -2276,7 +2320,7 @@ def router_commands(project: str, router: str, region: str, nat: str | None = No
 
 
 def collect_project_target(
-    project: str, instance_cache: dict | None = None, cluster_cache: dict | None = None
+    project: str, instance_cache: dict | None = None, cluster_cache: dict | None = None, network_host: bool = False
 ) -> dict | None:
     """The `project/<project>` entry for the seven project-level checks, or None
     for a project whose own Compute Engine API is off.
@@ -2287,6 +2331,8 @@ def collect_project_target(
     read that passed. `instance_cache` holds the `instances list` result that
     the subnet sweep already read for this project, so the run reads it once;
     `cluster_cache` holds its `clusters list` result the same way.
+    `network_host` marks a declared Shared VPC host outside the sweep: its
+    Compute checks run, and the cluster check is not applicable.
     """
     name = f"{PROJECT_TARGET_PREFIX}{project}"
     reads: dict[str, SlugReads] = {}
@@ -2433,6 +2479,9 @@ def collect_project_target(
         hc_undecided.extend(rules)
 
     def dns_cache() -> None:
+        if network_host:
+            not_applicable.append({"check": DNS_CACHE_CHECK_SLUG, "reason": DNS_CACHE_NETWORK_HOST_REASON})
+            return
         cmd = subnet_commands(project)["clusters"]
         cached = (cluster_cache or {}).get(project)
         if cached is None:
@@ -2575,6 +2624,48 @@ def unenumerated_entry(notes: list[str], declared_sweep: bool = False) -> dict:
     }
 
 
+def undeclared_network_hosts(project: str, clusters: list, known: set[str]) -> dict[str, list[str]]:
+    """The Shared VPC hosts `project`'s clusters sit on that are not in
+    `known`, each with its clusters' names: read from each cluster's
+    `networkConfig.network` (`projects/<host>/global/networks/<name>`), so it
+    costs no read."""
+    found: dict[str, list[str]] = {}
+    for cluster in clusters:
+        if not isinstance(cluster, dict):
+            continue
+        network = (cluster.get("networkConfig") or {}).get("network") or cluster.get("network", "")
+        host = _network_key(network, project).split("/")[1]
+        if host and host != project.lower() and host not in {k.lower() for k in known}:
+            found.setdefault(host, []).append(str(cluster.get("name", "")))
+    return found
+
+
+def note_undeclared_network_hosts(entries: list[dict], cluster_cache: dict, known: set[str]) -> None:
+    """Adds to each collected project target a limitation per Shared VPC host
+    its clusters use that the scope does not declare."""
+    for entry in entries:
+        project = entry.get("project", "")
+        if entry.get("outcome") != OUTCOME_COLLECTED or project not in cluster_cache:
+            continue
+        clusters, error, _ = cluster_cache[project]
+        if error is not None or not isinstance(clusters, list):
+            continue
+        # A cluster the operator excluded is not named in this line.
+        clusters = [
+            cluster for cluster in clusters
+            if not isinstance(cluster, dict) or (
+                project, cluster.get("location") or cluster.get("zone") or "", cluster.get("name") or ""
+            ) not in declared_scope.excluded_clusters
+        ]
+        notes = [
+            UNDECLARED_NETWORK_HOST_LIMITATION.format(count=len(names), host=host, clusters=", ".join(sorted(names)))
+            for host, names in sorted(undeclared_network_hosts(project, clusters, known).items())
+        ]
+        if notes:
+            # `limitations` is one string, joined as the target writes it.
+            entry["limitations"] = LIMITATION_JOINER.join([text for text in [entry.get("limitations", ""), *notes] if text])
+
+
 def collect_fleet(project_id: str | None = None, check: str = CHECK_ALL) -> dict:
     """The run manifest for every project in scope."""
     started_at = time.strftime(TIMESTAMP_FORMAT, time.gmtime())
@@ -2594,16 +2685,25 @@ def collect_fleet(project_id: str | None = None, check: str = CHECK_ALL) -> dict
         if check in (CHECK_ALL, SUBNET_CHECK_SLUG)
         else None
     )
+    # The declared Shared VPC hosts outside the sweep: read for their Compute
+    # objects, so a host's firewall rules are measured against its service
+    # projects' instances. Not on a run scoped to one project, and not when no
+    # declared project is readable: that run reports and publishes nothing.
+    narrowed = bool((project_id or "").strip())
+    hosts = [] if narrowed or not projects else [h for h in declared_scope.network_hosts if h not in projects]
     if check in (CHECK_ALL, PROJECT_CHECKS_CHOICE):
-        for project in projects:
-            entry = collect_project_target(project, instance_cache, cluster_cache)
+        for project in [*projects, *hosts]:
+            host_kw = {"network_host": True} if project in hosts else {}
+            entry = collect_project_target(project, instance_cache, cluster_cache, **host_kw)
             if entry is None:
                 api_off.append(project)
             else:
                 entries.append(entry)
         apply_fleet_firewall_reads(
-            entries, projects, api_off, (usage or {}).get("autopilot_networks"), (usage or {}).get("clusters_unread")
+            entries, [*projects, *hosts], api_off, (usage or {}).get("autopilot_networks"), (usage or {}).get("clusters_unread")
         )
+        if declared_scope.declared and not narrowed:
+            note_undeclared_network_hosts(entries, cluster_cache, {*projects, *hosts})
     if check in (CHECK_ALL, SUBNET_CHECK_SLUG):
         entries.extend(subnet_targets(projects, usage))
     if notes:
@@ -2659,7 +2759,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", choices=CHECK_CHOICES, default=CHECK_ALL,
                         help=f"run the subnet sweep, the project-level checks ({PROJECT_CHECKS_CHOICE}), or both")
     args = parser.parse_args(argv)
-    declared_scope.set(args.scope_projects, args.scope_unread, args.scope_exclude_clusters)
+    declared_scope.set(args.scope_projects, args.scope_unread, args.scope_exclude_clusters, args.scope_network_hosts)
     # A run killed before it writes must not leave the last run's manifest to
     # be read as this one's.
     if args.output:
