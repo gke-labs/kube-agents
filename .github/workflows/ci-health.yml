@@ -1055,6 +1055,23 @@ jobs:
             --message work/weekly-chat.json \
             --state "$DASHBOARD_BUCKET/weekly-chat-state.json"
 
+      # Weekly presubmit full-run health and red-run report (docs/ci-health.md,
+      # "The weekly presubmit full-run report"), published beside data.json as
+      # weekly-presubmit.json and weekly-presubmit.md. Reads data.json (and the
+      # checkout's hack/eval/blocking-roster.txt) only -- no GitHub API and no
+      # extra credentials. Same gate as the render: a failed collect has nothing
+      # new to publish. Best-effort.
+      - name: Render the weekly presubmit full-run report
+        if: steps.collect.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          python3 scripts/eval_dashboard/weekly_presubmit.py \
+            --data work/data.json \
+            --json-out work/weekly-presubmit.json \
+            --md-out work/weekly-presubmit.md
+          gcloud storage cp --cache-control=no-cache work/weekly-presubmit.json work/weekly-presubmit.md "$DASHBOARD_BUCKET/"
+
       - name: Fail the run if the collect or the post failed
         if: steps.collect.outcome == 'failure' || steps.post.outcome == 'failure'
         env:
