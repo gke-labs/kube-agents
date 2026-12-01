@@ -25,6 +25,7 @@ import io
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -39,7 +40,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import gitops_workspace  # noqa: E402
+import vcs_broker  # noqa: E402
 import vcs_client  # noqa: E402
+from test_vcs_broker import LocalForge, git_runner  # noqa: E402
+from workspace_paths import WorkspaceError  # noqa: E402
 
 #: The real `call`, which the setUp replaces with the stub broker; the record tests put it back.
 REAL_CALL = vcs_client.call
@@ -470,6 +474,70 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         self.assertEqual(prepared["proposal"], "")
         copy = Path(prepared["workspace"])
         self.assertTrue((copy / "app.yaml").is_file())
+        self.assertEqual(
+            git(copy, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(),
+            "platform-agent/scale-web",
+        )
+
+    def test_the_setting_a_too_large_refusal_names_leads_to_a_prepared_copy(self):
+        """The remedy in `BUNDLE_TOO_LARGE` is one the submit path accepts (#7646).
+
+        The real broker answers `clone` here, because the refusal's text is the
+        broker's and the fake has none; the fake keeps every other verb. The
+        test does only what the refusal says: it reads the setting's name and
+        the size out of the text, starts a broker with that setting above that
+        size, and runs the same `prepare` again. The default is lowered in
+        place of a history over 64 MiB, as in `test_vcs_broker.py`.
+        """
+        repo = "local.test/acme/infra"
+        for name, value in (
+            ("get_managed_repos", lambda: [repo]),
+            ("resolve_repo", lambda workspace=None: repo),
+            ("validate_repo_org", lambda named: named),
+        ):
+            patch = mock.patch.object(gitops_workspace, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        forges = Path(self.tmp.name) / "forges"
+        (forges / "acme").mkdir(parents=True)
+        (forges / "acme" / "infra").symlink_to(self.origin)
+
+        def prepare_through(environ: dict[str, str]) -> dict:
+            """`prepare`, with a broker that started under `environ` behind `clone`."""
+            with mock.patch.object(vcs_broker, "DEFAULT_MAX_BUNDLE_BYTES", 1), \
+                    mock.patch.dict(os.environ, environ):
+                if not environ:
+                    os.environ.pop(vcs_broker.MAX_BUNDLE_BYTES_ENV, None)
+                real = vcs_broker.VcsBroker(
+                    Path(self.tmp.name) / f"broker-{len(environ)}", git_runner=git_runner
+                )
+            real.registry.hosts["local.test"] = LocalForge(forges)
+
+            def call(verb, payload, *rest, **more):
+                if verb != "clone":
+                    return self.broker(verb, payload)
+                try:
+                    return real.clone(payload)
+                except WorkspaceError as refused:
+                    # What `vcs_client._call` keeps of a refusal: its text and its code.
+                    raise vcs_client.VcsError(
+                        str(refused), code=refused.fields.get("code")
+                    ) from refused
+
+            with mock.patch.object(vcs_client, "call", call):
+                return self.prepare(repo=repo)
+
+        with self.assertRaises(vcs_client.VcsError) as refused:
+            prepare_through({})
+        self.assertEqual(refused.exception.code, "BUNDLE_TOO_LARGE")
+        text = str(refused.exception)
+        setting = re.search(r"\bset (\w+) in spec\.deployment\.env\b", text).group(1)
+        size = int(re.search(r"\bis (\d+) bytes\b", text).group(1))
+
+        prepared = prepare_through({setting: str(2 * size)})
+        copy = Path(prepared["workspace"])
+        self.assertTrue((copy / "app.yaml").is_file())
+        self.assertEqual(prepared["started_from"], "main")
         self.assertEqual(
             git(copy, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(),
             "platform-agent/scale-web",

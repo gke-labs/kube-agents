@@ -15,9 +15,9 @@
 > is retired (#4243); every read it served goes through `snapshot`. The CRD declares forges and repositories in `spec.integration.forges`
 > and `spec.integration.repositories`; each provider states its own hosts, grammar and credential.
 > This is the design for driving any forge, and the order the rest has to
-> happen in. Not in yet: the size refusals that name their setting, and the
-> single-branch clone for a request that names no `branch`
-> ([The size of a working copy](#the-size-of-a-working-copy)).
+> happen in. Not in yet: the single-branch clone for a request that names no
+> `branch`, and the `CLONE_TOO_LARGE` and `depth` refusals that stop naming a
+> `branch` ([The size of a working copy](#the-size-of-a-working-copy)).
 
 **Scope:** what it takes for a kube-agents install to read and change a
 repository, open and answer change proposals, and file and resolve issues on a
@@ -737,13 +737,9 @@ history, and no caller can name a smaller one. `submit-suggestion prepare
 after the copy comes down, and it refuses the base itself as that name. A
 branch with an open proposal holds the base's history and its own revisions.
 
-Today, on `main`, a base whose history is over the bundle ceiling is refused
-with `BUNDLE_TOO_LARGE`, and the refusal reads "`<repository>`'s history is
-`<size>` bytes, over the `<ceiling>`-byte ceiling. Name a `branch` to fetch one
-line of development.", a step the submit path cannot take for a new change.
-
-The design, not on `main` yet: the refusal names the step a person can take,
-since nothing in the request makes the bundle smaller. Its new text:
+A base whose history is over the bundle ceiling is refused with
+`BUNDLE_TOO_LARGE`. The refusal names the step a person can take, since nothing
+in the request makes the bundle smaller:
 
 ```text
 <repository>'s history on <branch> is <size> bytes, over the <ceiling>-byte ceiling for a working copy. An admin can raise the ceiling: set CREDENTIAL_PROXY_MAX_BUNDLE_BYTES in spec.deployment.env of the PlatformAgent (the chart value platformAgent.deployment.env).
@@ -751,8 +747,8 @@ since nothing in the request makes the bundle smaller. Its new text:
 
 The site's
 [Declarative workflow](../site/src/content/docs/concepts/declarative-workflow.md#size-ceilings-on-the-working-copy)
-page tells an operator how to set the variable. The tests that go with this
-text: a repository over the default bundle ceiling gets a working copy once the
+page tells an operator how to set the variable. Two tests go with this text: a
+repository over the default bundle ceiling gets a working copy once the
 variable is raised, and the remedy the refusal names is followed from the
 refusal to a prepared working copy.
 
@@ -773,9 +769,9 @@ remote, the single-branch clone fails on the missing branch, and that failure
 is read as the missing base. The test that goes with it: a clone with no
 `branch` fetches one branch.
 
-`main` has none of this section's changes yet. Its refusal reads as quoted
-above, its clone fetches every branch when no `branch` is named, and the tests
-above are not written.
+The clone part is not on `main` yet: its clone fetches every branch when no
+`branch` is named, `CLONE_TOO_LARGE` and the refusal of a `depth` still name a
+`branch`, and the test of the single-branch clone is not written.
 
 ### One git in the sandbox
 
