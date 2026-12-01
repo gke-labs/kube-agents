@@ -143,6 +143,17 @@ GOOGLE_CHAT_SERVICE_ACCOUNT_ENV = "GOOGLE_CHAT_SERVICE_ACCOUNT"
 GOOGLE_CHAT_SUBSCRIPTION_PREFIX = "projects/"
 GOOGLE_CHAT_DISCOVERY_SERVICE = "chat"
 GOOGLE_CHAT_DISCOVERY_VERSION = "v1"
+# The platform namespace, as the operator names it in the pod spec. With the
+# namespace of a profile caller's own ServiceAccount (the profile namespace) it
+# is what a profile task's log read leaves out (withheld_log_namespaces).
+PLATFORM_NAMESPACE_ENV = "KUBE_DEFAULT_NAMESPACE"
+# A ServiceAccount's user name is `system:serviceaccount:<namespace>:<name>`.
+SERVICE_ACCOUNT_USER_PREFIX = "system:serviceaccount:"
+SERVICE_ACCOUNT_USER_SEPARATOR = ":"
+SERVICE_ACCOUNT_USER_PARTS = 2
+# A namespace's name is a DNS label; held to it here, so the names need no
+# escaping in the Logging clause that carries them.
+NAMESPACE_NAME_RE = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 
 # A kubectl read that names no cluster -- no `--context`, no `--kubeconfig`, no
 # KUBECONFIG forwarded by the shim -- runs on the host cluster through the
@@ -3223,6 +3234,46 @@ def profile_api_relay_refusal(
     return None
 
 
+def withheld_log_namespaces(workload: str, environ: Mapping[str, str]) -> frozenset[str] | None:
+    """The namespaces whose container logs a profile task's log read leaves out:
+    the profile namespace and the platform namespace. None when the broker can't
+    name both, and then the read is refused.
+
+    The profile namespace is the namespace of the caller's attested
+    ServiceAccount (``workload``); the platform namespace is the one the
+    operator renders as PLATFORM_NAMESPACE_ENV.
+    """
+    if not workload.startswith(SERVICE_ACCOUNT_USER_PREFIX):
+        return None
+    parts = workload[len(SERVICE_ACCOUNT_USER_PREFIX):].split(SERVICE_ACCOUNT_USER_SEPARATOR)
+    if len(parts) != SERVICE_ACCOUNT_USER_PARTS:
+        return None
+    names = (parts[0], environ.get(PLATFORM_NAMESPACE_ENV, "").strip())
+    if not all(NAMESPACE_NAME_RE.fullmatch(name) for name in names):
+        return None
+    return frozenset(names)
+
+
+def withhold_own_logs(argv: list[str], workload: str, environ: Mapping[str, str]) -> list[str]:
+    """A profile caller's argv held to the log read rule, or ConfinementRefusal.
+
+    A log read by the profile role does not return the container logs of the
+    profile namespace or of the platform namespace, on each route that gives
+    the role one: a ``logging read`` gets the clause that leaves them out
+    (cluster_metadata_scope.without_namespace_logs), and a ``kubectl logs``
+    there is refused (task_confinement.check_log_namespaces). Each other
+    command comes back as it was.
+    """
+    namespaces = withheld_log_namespaces(workload, environ)
+    task_confinement.check_log_namespaces(argv, namespaces)
+    try:
+        return cluster_metadata_scope.without_namespace_logs(argv, namespaces)
+    except cluster_metadata_scope.WithheldLogs as exc:
+        raise task_confinement.ConfinementRefusal(
+            str(exc), rule=task_confinement.RULE_PROFILE_LOG_READ,
+        ) from exc
+
+
 def profile_vcs_refusal(principal: Any, verb: str) -> str | None:
     """Why a profile caller may not reach ``POST /v1/vcs/<verb>``, or None.
 
@@ -6281,7 +6332,8 @@ class Principal:
     ``caller`` stays None until then for every role but one: a profile
     caller's verified task credential (#3889) fills it with the task and the
     credential's jti, and ``task`` and ``task_target`` with its claims
-    (``task_target`` is None for a report credential, #5619). That
+    (``task_target`` is None for a report credential, #5619; a claims-only
+    credential, #5624, fills none of them, ProfileTaskGate.admit). That
     credential arrives in a request header (TASK_CREDENTIAL_HEADER), never the
     body, and is bound to the pod the TokenReview attested before anything
     reads it (ProfileTaskGate). What must hold is that none of these fields is
@@ -7282,7 +7334,8 @@ PROFILE_IDENTITIES_ENV = "CREDENTIAL_PROXY_PROFILE_IDENTITIES"
 TASK_SIGNING_KEYS_ENV = "A2A_TASK_SIGNING_PUBLIC_KEYS"
 TASK_CREDENTIAL_MAX_LIFETIME_ENV = "A2A_TASK_CREDENTIAL_MAX_LIFETIME"
 # The audit rule a refused task credential is recorded under. Confinement
-# refusals are task_confinement.RULE_TASK_TARGET, except a local-only-shaped
+# refusals are task_confinement.RULE_TASK_TARGET, or RULE_PROFILE_LOG_READ for
+# the log read rule (withhold_own_logs), except a local-only-shaped
 # command the read-only policy refuses, which carries a denylist or policy rule.
 RULE_TASK_CREDENTIAL = "caller.task-credential"
 # A report credential on a route outside REPORT_CREDENTIAL_ROUTES.
@@ -7335,8 +7388,15 @@ class ProfileTaskGate:
         Raises TaskCredentialRefused for a credential that is present and
         fails: one that doesn't verify, is bound to another pod, UID, profile
         or tier, or names a target that isn't a GKE cluster. A report
-        credential (no target) is admitted with no ``task_target``; the
-        handler holds it to REPORT_CREDENTIAL_ROUTES.
+        credential (no target, ``report_only``) is admitted with no
+        ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES.
+
+        A claims-only credential (no target, ``claims_only``, #5624) is bound
+        like any other, so one minted for another pod, UID, profile or tier is
+        refused, and is then no task: ``principal`` comes back unchanged, as
+        with no credential, so its holder gets local-only commands and nothing
+        a task, or a report credential, reaches. No reader downstream sees its
+        claims; a later piece that reads them adds the field it needs.
         """
         if token is None or not token.strip():
             return principal
@@ -7357,8 +7417,14 @@ class ProfileTaskGate:
             )
         except verifier.TaskCredentialError as exc:
             raise TaskCredentialRefused(f"{exc} (jti {claims.jti})") from exc
+        if claims.claims_only:
+            return principal
         if claims.report_only:
             return replace(principal, caller=f"task {claims.task} jti {claims.jti}", task=claims, task_target=None)
+        if claims.target is None:
+            # The verifier admits no other targetless shape; refused here too
+            # so a later one it learns is no task with a target of None.
+            raise TaskCredentialRefused(f"the task credential names no target (jti {claims.jti})")
         target = task_confinement.target_from_claims(
             claims.target.project, claims.target.location, claims.target.cluster
         )
@@ -17733,7 +17799,8 @@ def mcp_relay_decision(
     A profile worker (#3658) reaches the relay only inside a task: a warm pod
     between tasks holds no task credential, so it gets no reads. With one, it
     is held to mcp_policy.PROFILE_SERVER_TOOLS; a report credential counts as
-    none. Everyone else gets the table.
+    none, and a claims-only one never arrives as a task (ProfileTaskGate.admit).
+    Everyone else gets the table.
     """
     if principal is None or principal.role != CALLER_ROLE_PROFILE:
         return mcp_policy.evaluate(server_name, message), None
@@ -18919,6 +18986,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         confined: task_confinement.Confined | None = None
         if principal.role == CALLER_ROLE_PROFILE:
             try:
+                # A profile task's log read leaves out the container logs of
+                # the profile namespace and of the platform namespace
+                # (withhold_own_logs), whether or not the install excludes
+                # a cluster.
+                argv = withhold_own_logs(argv, principal.workload, os.environ)
                 confined = task_confinement.confine(argv, kubeconfig_context, principal.task_target)
             except task_confinement.ConfinementRefusal as exc:
                 # A local-only-shaped command the read-only policy refused is

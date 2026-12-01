@@ -123,6 +123,36 @@ MUTATIONS: list[Mutation] = [
         "holds one context anyway -- until the broker regenerates the one it names",
     ),
     Mutation(
+        "A3-profile-logging-read-clause-dropped",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        return cluster_metadata_scope.without_namespace_logs(argv, namespaces)\n",
+         "        return argv\n"),
+        "test_A3_a_profile_logging_read_leaves_out_the_logs_of_the_profile_and_platform_namespaces",
+        "pass a profile task's logging read on with the filter it wrote, since "
+        "the task's project confinement already bounds it -- the project is the "
+        "install's own for a task on the install's cluster",
+    ),
+    Mutation(
+        "A3-profile-log-rule-unwired",
+        "agents/platform/scripts/credential_proxy.py",
+        ("                argv = withhold_own_logs(argv, principal.workload, os.environ)\n",
+         "                pass\n"),
+        "test_A3_the_exec_route_holds_a_profile_call_to_the_log_read_rule_before_confinement",
+        "drop the call from the exec route while the helper and its tests stay, "
+        "since confinement runs right after it -- confinement holds the project "
+        "and the cluster, and neither is the namespace",
+    ),
+    Mutation(
+        "A3-profile-kubectl-logs-unchecked",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    task_confinement.check_log_namespaces(argv, namespaces)\n",
+         "    pass\n"),
+        "test_A3_a_profile_kubectl_logs_in_the_profile_or_platform_namespace_is_refused",
+        "leave kubectl logs to the logging filter's clause, since that is where "
+        "the log rule lives -- kubectl reads the same container logs from the "
+        "API server with no filter at all",
+    ),
+    Mutation(
         "A3-profile-no-credential-runs",
         "agents/platform/scripts/task_confinement.py",
         ("    if target is None:\n        if not local:\n            raise ConfinementRefusal(\n"

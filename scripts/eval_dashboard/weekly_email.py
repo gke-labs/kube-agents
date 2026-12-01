@@ -141,12 +141,6 @@ TOKENS_TOTAL = "total"
 TOKENS_INPUT = "input"
 TOKENS_OUTPUT = "output"
 TOKENS_PARTIAL = "partial"
-# The cache hit rate: cache reads over the whole prompt, ``cached / (input +
-# cached + cache_write)`` summed over the full counts that carry ``cached``
-# (SCHEMA.md: only a record whose ``input`` excludes cache reads does), so a
-# long run weighs by its tokens. A missing ``cache_write`` counts as zero.
-TOKENS_CACHED = "cached"
-TOKENS_CACHE_WRITE = "cache_write"
 THOUSAND = 1_000
 MILLION = 1_000_000
 TOKENS_UNITS = "{count}"
@@ -244,12 +238,6 @@ TILE_TOKENS_UP = "; &#9650; {pct}% vs last week on the same scenarios"
 TILE_TOKENS_DOWN = "; &#9660; {pct}% vs last week on the same scenarios"
 TILE_TOKENS_SAME = "; flat vs last week on the same scenarios"
 TILE_TOKENS_PARTIAL = "; {count} partial left out"
-TILE_TOKENS_CACHE = "; {pct}% of prompt tokens read from cache ({count} runs)"
-# Fewer runs than this, or a smaller share of the week's counted runs, say
-# little about suite-wide caching, so the cache share is left off the tile
-# and the Chat line below it.
-TOKENS_CACHE_MIN_RUNS = 30
-TOKENS_CACHE_MIN_SHARE = 0.5
 TILE_TOKENS_NONE = "n/a"
 TILE_TOKENS_NONE_SUB = "no full count; {count} partial left out"
 # Three tiles share the row, or four with the tokens tile.
@@ -374,7 +362,6 @@ CHAT_TOKENS_UP = " (▲ {pct}% vs last week on the same scenarios)"
 CHAT_TOKENS_DOWN = " (▼ {pct}% vs last week on the same scenarios)"
 CHAT_TOKENS_SAME = " (flat vs last week on the same scenarios)"
 CHAT_TOKENS_PARTIAL = " · {count} partial"
-CHAT_TOKENS_CACHE = " · {pct}% of prompt from cache"
 CHAT_LINKS = "<{report}|full report> · <{dashboard}|dashboard>"
 CHAT_JOIN = " · "
 CHAT_BLOCK_JOIN = "\n\n"
@@ -548,23 +535,6 @@ def rep_tokens(rep: dict) -> tuple[int | None, bool] | None:
     return None
 
 
-def rep_cache(rep: dict) -> tuple[int, int] | None:
-    """``(cached, prompt)`` for a repetition whose token record carries the
-    prompt split, or None: ``prompt`` is ``input + cached + cache_write``."""
-    tokens = rep.get(TOKENS_KEY)
-    if not isinstance(tokens, dict):
-        return None
-
-    def count(key):
-        value = tokens.get(key)
-        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
-
-    cached, inp, write = count(TOKENS_CACHED), count(TOKENS_INPUT), count(TOKENS_CACHE_WRITE)
-    if cached is None or inp is None:
-        return None
-    return cached, inp + cached + (write or 0)
-
-
 def tokens_text(count: float) -> str:
     """135000 -> "135k", 1250000 -> "1.2M"; rounded before the unit is
     picked, so 999600 is "1.0M", not "1000k"."""
@@ -594,18 +564,8 @@ def tokens_figures(overall: dict) -> dict | None:
     if overall["tokens_median"] is None and not partial:
         return None
     typical = tokens_text(overall["tokens_median"]) if overall["tokens_median"] is not None else None
-    prompt = overall["prompt_tokens"]
-    cache_pct = round(overall["cached_tokens"] * PERCENT / prompt) if prompt else None
     return {"typical": typical, "pct": tokens_change(overall) if typical else None, "partial": partial,
-            "counted": overall["counted_runs"], "cache_pct": cache_pct, "cache_runs": overall["cache_runs"]}
-
-
-def show_cache(figures: dict) -> bool:
-    """Whether ``figures`` covers enough of the week's counted runs to show a
-    suite-wide cache hit rate."""
-    runs, counted = figures["cache_runs"], figures["counted"]
-    return (figures["cache_pct"] is not None and counted > 0
-            and runs >= TOKENS_CACHE_MIN_RUNS and runs >= counted * TOKENS_CACHE_MIN_SHARE)
+            "counted": overall["counted_runs"]}
 
 
 def short_date(day: datetime.date) -> str:
@@ -790,11 +750,9 @@ def nights_by_date(data: dict) -> tuple[dict[datetime.date, list[dict]], dict[da
 
 
 def night_reps(night: dict[str, dict]) -> dict[str, dict]:
-    """``{case: {passed, graded, agent_s: [...], tokens: [...], tokens_partial,
-    cached, prompt, cache_runs}}`` for every case the night graded
-    (``rep_tokens``: full counts listed, short ones counted; ``rep_cache``
-    summed over the full counts that carry the split); a case both parts
-    recorded counts as the main part recorded it."""
+    """``{case: {passed, graded, agent_s: [...], tokens: [...], tokens_partial}}``
+    for every case the night graded (``rep_tokens``: full counts listed, short
+    ones counted); a case both parts recorded counts as the main part recorded it."""
     out: dict[str, dict] = {}
     for run in nightly.night_parts(clean_night(night)):
         for task in classify.run_tasks(run):
@@ -807,12 +765,9 @@ def night_reps(night: dict[str, dict]) -> dict[str, dict]:
                 continue
             reps = [rep for rep in classify.task_reps(task) if classify.rep_kind(rep) in (classify.REP_PASS, classify.REP_FAIL)]
             times = [rep["agent_s"] for rep in reps if isinstance(rep.get("agent_s"), (int, float))]
-            counted = [(rep, t) for rep, t in zip(reps, map(rep_tokens, reps)) if t is not None]
-            tokens = [t for _, t in counted]
-            cache = [c for c in (rep_cache(rep) for rep, (_, short) in counted if not short) if c is not None]
+            tokens = [t for t in map(rep_tokens, reps) if t is not None]
             out[name] = {"passed": counts["pass"], "graded": graded, "agent_s": times,
-                         "tokens": [n for n, short in tokens if not short], "tokens_partial": sum(short for _, short in tokens),
-                         "cached": sum(c for c, _ in cache), "prompt": sum(p for _, p in cache), "cache_runs": len(cache)}
+                         "tokens": [n for n, short in tokens if not short], "tokens_partial": sum(short for _, short in tokens)}
     return out
 
 
@@ -827,21 +782,17 @@ def date_reps(nights: list[dict]) -> dict[str, dict]:
 
 
 def week_cases(counted: dict[datetime.date, list[dict]], days: list[datetime.date]) -> dict[str, dict]:
-    """``{case: {passed, graded, agent_s, tokens, tokens_partial, cached,
-    prompt, cache_runs}}`` summed over the week's counted dates."""
+    """``{case: {passed, graded, agent_s, tokens, tokens_partial}}`` summed over
+    the week's counted dates."""
     out: dict[str, dict] = {}
     for day in days:
         for name, reps in date_reps(counted.get(day, [])).items():
-            row = out.setdefault(name, {"passed": 0, "graded": 0, "agent_s": [], "tokens": [], "tokens_partial": 0,
-                                        "cached": 0, "prompt": 0, "cache_runs": 0})
+            row = out.setdefault(name, {"passed": 0, "graded": 0, "agent_s": [], "tokens": [], "tokens_partial": 0})
             row["passed"] += reps["passed"]
             row["graded"] += reps["graded"]
             row["agent_s"] += reps["agent_s"]
             row["tokens"] += reps["tokens"]
             row["tokens_partial"] += reps["tokens_partial"]
-            row["cached"] += reps["cached"]
-            row["prompt"] += reps["prompt"]
-            row["cache_runs"] += reps["cache_runs"]
     return out
 
 
@@ -996,9 +947,6 @@ def build_week(data: dict, store: dict | None, domain_rows: list[dict], week_end
     overall["prev_paired_tokens_median"] = statistics.median(prev_paired_tokens) if prev_paired_tokens else None
     overall["counted_runs"] = len(tokens)
     overall["tokens_partial"] = sum(this_cases[c]["tokens_partial"] for c in common)
-    overall["cached_tokens"] = sum(this_cases[c]["cached"] for c in common)
-    overall["prompt_tokens"] = sum(this_cases[c]["prompt"] for c in common)
-    overall["cache_runs"] = sum(this_cases[c]["cache_runs"] for c in common)
     week["overall"] = overall
 
     known = {row["slug"]: row for row in domain_rows}
@@ -1333,8 +1281,7 @@ def tokens_tile_text(figures: dict | None) -> tuple[str, str] | None:
     if figures["typical"] is None:
         return TILE_TOKENS_NONE, TILE_TOKENS_NONE_SUB.format(count=partial)
     change = "" if pct is None else TILE_TOKENS_UP.format(pct=pct) if pct > 0 else TILE_TOKENS_DOWN.format(pct=-pct) if pct < 0 else TILE_TOKENS_SAME
-    cache = TILE_TOKENS_CACHE.format(pct=figures["cache_pct"], count=figures["cache_runs"]) if show_cache(figures) else ""
-    sub = TILE_TOKENS_SUB.format(count=figures["counted"]) + change + cache + (TILE_TOKENS_PARTIAL.format(count=partial) if partial else "")
+    sub = TILE_TOKENS_SUB.format(count=figures["counted"]) + change + (TILE_TOKENS_PARTIAL.format(count=partial) if partial else "")
     return figures["typical"], sub
 
 
@@ -1392,8 +1339,7 @@ def chat_tokens(week: dict) -> str | None:
     if figures["typical"] is None:
         return CHAT_TOKENS_NONE.format(partial=partial_text)
     change = "" if pct is None else CHAT_TOKENS_UP.format(pct=pct) if pct > 0 else CHAT_TOKENS_DOWN.format(pct=-pct) if pct < 0 else CHAT_TOKENS_SAME
-    cache = CHAT_TOKENS_CACHE.format(pct=figures["cache_pct"]) if show_cache(figures) else ""
-    return CHAT_TOKENS.format(typical=figures["typical"], change=change + cache, partial=partial_text)
+    return CHAT_TOKENS.format(typical=figures["typical"], change=change, partial=partial_text)
 
 
 def chat_text(week: dict) -> str:
