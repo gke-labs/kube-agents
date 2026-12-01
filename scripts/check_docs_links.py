@@ -101,6 +101,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 REPO = Path(__file__).resolve().parent.parent
+UTF8_ENCODING = "utf-8"
 
 MARKDOWN_GLOBS = ("*.md", "*.mdx")
 MARKDOWN_SUFFIXES = (".md", ".mdx")
@@ -871,7 +872,7 @@ def code_citations(path: Path, lines: Sequence[str] | None = None) -> Iterator[t
     is a specimen. ``lines`` avoids re-reading ``path`` when the caller has
     already read it.
     """
-    source = path.read_text(encoding="utf-8").splitlines() if lines is None else lines
+    source = path.read_text(encoding=UTF8_ENCODING).splitlines() if lines is None else lines
     for lineno, line in enumerate(source, start=1):
         for m in CITATION_RE.finditer(line):
             yield lineno, m.group(0)
@@ -885,12 +886,12 @@ def code_site_urls(path: Path, lines: Sequence[str] | None = None) -> Iterator[t
     misread as literal routes. ``lines`` avoids re-reading ``path`` when the
     caller has already read it.
     """
-    source = path.read_text(encoding="utf-8").splitlines() if lines is None else lines
+    source = path.read_text(encoding=UTF8_ENCODING).splitlines() if lines is None else lines
     for lineno, line in enumerate(source, start=1):
         for m in SITE_PUBLISHED_URL_RE.finditer(line):
             raw = m.group(0)
             if (
-                raw.endswith(SITE_URL_ELLIPSIS)
+                SITE_URL_ELLIPSIS in raw
                 or any(ch in raw for ch in SITE_URL_TEMPLATE_CHARS)
                 or SITE_URL_FORMAT_RE.search(raw)
             ):
@@ -1121,7 +1122,7 @@ def site_config_text() -> str:
     config = REPO / SITE_CONFIG
     if not config.is_file():
         return ""
-    return strip_js_comments(config.read_text(encoding="utf-8"))
+    return strip_js_comments(config.read_text(encoding=UTF8_ENCODING))
 
 
 def site_redirects(config_text: str | None = None) -> frozenset[str]:
@@ -1161,8 +1162,16 @@ def site_sidebar(config_text: str | None = None) -> tuple[frozenset[str], frozen
         for d in sidebar_values(SITE_AUTOGENERATE_RE, text)
     )
     routes = [r for r in sidebar_values(SITE_SIDEBAR_LINK_RE, text) if r.startswith(SITE_ROUTE_SEPARATOR)]
+    index_suffix = f"{SITE_ROUTE_SEPARATOR}{SITE_INDEX_STEM}"
     for pattern in (SITE_SIDEBAR_SLUG_RE, SITE_SIDEBAR_SHORTHAND_RE):
-        routes += [SITE_ROUTE_SEPARATOR + slug + SITE_ROUTE_SEPARATOR for slug in sidebar_values(pattern, text)]
+        for slug in sidebar_values(pattern, text):
+            stripped_slug = slug.strip(SITE_ROUTE_SEPARATOR)
+            if stripped_slug == SITE_INDEX_STEM:
+                routes.append(SITE_ROUTE_SEPARATOR)
+            elif stripped_slug.endswith(index_suffix):
+                routes.append(SITE_ROUTE_SEPARATOR + stripped_slug[: -len(index_suffix)] + SITE_ROUTE_SEPARATOR)
+            else:
+                routes.append(SITE_ROUTE_SEPARATOR + stripped_slug + SITE_ROUTE_SEPARATOR)
     pages = frozenset(site_route_page(route).resolve() for route in routes)
     return directories, pages
 
@@ -1277,7 +1286,7 @@ def main() -> int:
     code = tracked_code()
     citations: dict[Path, tuple[tuple[int, str], ...]] = {}
     for f in code:
-        lines = f.read_text(encoding="utf-8").splitlines()
+        lines = f.read_text(encoding=UTF8_ENCODING).splitlines()
         file_citations = tuple(code_citations(f, lines))
         file_urls = tuple(code_site_urls(f, lines))
         citations[f] = file_citations

@@ -111,7 +111,8 @@ SITE_CONFIG_COMMENTED_LINES = (
 SITE_CONFIG_OTHER_FORMS_LINES = (
     "sidebar: [",
     "  { label: 'Install', items: [",
-    "    { label: 'Home', link: '/' },",
+    "    { label: 'Home', slug: 'index' },",
+    "    { label: 'Concepts', slug: 'concepts/index' },",
     "    { label: 'Slugged', slug: 'install/slugged' },",
     "    'install/shorthand',",
     '    { label: "Templated", link: `/install/templated/` },',
@@ -757,7 +758,7 @@ class SyntheticRepoTest(unittest.TestCase):
 
     def test_every_sidebar_form_that_names_a_page_reaches_it(self) -> None:
         _write(self.root, cdl.SITE_CONFIG, "\n".join(SITE_CONFIG_OTHER_FORMS_LINES) + "\n")
-        self._track(SITE_INDEX, SITE_SLUGGED, SITE_SHORTHAND, SITE_TEMPLATED, SITE_ROUTED, SITE_UNLISTED)
+        self._track(SITE_INDEX, SITE_CONCEPTS_INDEX, SITE_SLUGGED, SITE_SHORTHAND, SITE_TEMPLATED, SITE_ROUTED, SITE_UNLISTED)
         self.assertEqual(self._unlinked(), [f"{SITE_UNLISTED}: {cdl.UNLINKED_MESSAGE}"])
 
     def test_reach_follows_an_href_a_reference_definition_and_an_autolink(self) -> None:
@@ -1124,7 +1125,7 @@ class SyntheticRepoTest(unittest.TestCase):
                     f'TMPL_SH="{SITE_URL}/install/${{PAGE}}"',
                     f'TMPL_PY="{SITE_URL}/install/{{page}}"',
                     f'TMPL_FMT="{SITE_URL}/install/%s"',
-                    f'# specimen {SITE_URL}/install/<page> and {SITE_URL}/install/...',
+                    f'# specimen {SITE_URL}/install/<page>, {SITE_URL}/install/..., and {SITE_URL}/install/.../page',
                     f'MISSING="{SITE_URL}/concepts/missing/"',
                     f'UNTRACKED="{SITE_URL}/concepts/untracked/"',
                     f'BAD_ANCHOR="{SITE_URL}/concepts/anchored/#gone"',
