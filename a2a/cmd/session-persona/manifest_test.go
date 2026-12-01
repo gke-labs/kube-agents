@@ -82,9 +82,9 @@ func TestShippedTreeCatchesAChangedSkillNotHarnessState(t *testing.T) {
 }
 
 // The core-agent layout holds the persona and skills, with core-agent's tool
-// names, under the file names a core-agent rendering has, and once its write bits are cleared, as the
-// worker image does, it passes the harness's required-persona check and
-// reads as every session skill.
+// names, under the file names a core-agent rendering has. Once its write bits
+// are cleared, as the worker image does, it passes the harness's
+// required-persona check and reads as every session skill.
 func TestTheCoreAgentTreeIsARenderingTheHarnessAccepts(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "core-agent-session")
 	if err := buildLayout(repoSkillsDir, repoPersona, out, coreAgentLayout); err != nil {
