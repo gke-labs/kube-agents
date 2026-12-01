@@ -1764,6 +1764,9 @@ RULE_VCS_WRITE_MODE = "vcs.write-mode"
 # The route the autonomy dial's level is reported on (vcs_broker.set_dial_level).
 DIAL_PATH = "/v1/dial"
 DIAL_MAX_REQUEST_BYTES = 1024
+# The route the agent pod reports per-(repo, kind) post-merge track-record counts on.
+TRACK_RECORD_PATH = "/v1/track-record"
+TRACK_RECORD_MAX_REQUEST_BYTES = 256 * 1024
 RULE_GIT_ARGUMENT_REFUSED = "git.argument.refused"
 RULE_GIT_WORKSPACE_LEASE = "git.workspace.lease"
 RULE_SCOPED_SA_UNMAPPED_SCOPE = "gcp.scoped-sa.unmapped-scope"
@@ -3691,6 +3694,10 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # that token and the sandbox the model drives does not, so no command the
     # model runs can move the dial, in either direction.
     (DIAL_PATH, (CALLER_ROLE_CHAT,)),
+    # Post-merge clean-merge/revert counts per (repo, kind), reported from the
+    # agent pod's Session KV server so the broker stamps fix PR bodies
+    # deterministically without trusting model self-report.
+    (TRACK_RECORD_PATH, (CALLER_ROLE_CHAT,)),
 )
 
 # The failure kind a 5xx on a route family counts under, keyed by the family
@@ -15847,6 +15854,7 @@ def build_vcs_broker(
         cluster_read=lambda argv, context: _cluster_read(executor, argv, context),
         cluster_exclusions=getattr(executor, "exclusions", None),
         auto_label_risk=True,
+        track_record_reader=vcs_broker.read_track_record,
         on_decision_memory_check=(
             metrics.record_decision_memory_check if metrics is not None else None
         ),
@@ -18679,6 +18687,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if self.path == DIAL_PATH:
             self._handle_dial_post(principal)
             return
+        if self.path == TRACK_RECORD_PATH:
+            self._handle_track_record_post(principal)
+            return
         if self.path != "/v1/exec":
             self._json(HTTPStatus.NOT_FOUND, {"status": "not_found"})
             return
@@ -20625,6 +20636,35 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             HTTPStatus.OK,
             {"level": level, "writeMode": vcs_broker.write_mode()[0], "automerge": vcs_broker.dial_allows_automerge()},
         )
+
+    def _handle_track_record_post(self, principal: Principal | None) -> None:
+        """`POST /v1/track-record` — the agent pod reports per-(repo, kind) clean-merge counts.
+
+        Restricted to `CALLER_ROLE_CHAT`, matching `_handle_dial_post`, so no
+        command in the sandbox can fabricate a fix PR's track record.
+        """
+        if getattr(principal, "role", "") != CALLER_ROLE_CHAT:
+            LOGGER.warning(
+                "refused a track-record report from role=%s",
+                _sanitize_for_logging(getattr(principal, "role", "") or "none"),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "only the agent pod's chat role may report the track record", "code": "CALLER_ROLE_FORBIDDEN"},
+            )
+            return
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+            if content_length <= 0 or content_length > TRACK_RECORD_MAX_REQUEST_BYTES:
+                raise ValueError("invalid request size")
+            payload = json.loads(self.rfile.read(content_length))
+            if not isinstance(payload, dict):
+                raise ValueError("request body must be an object")
+            stored = vcs_broker.set_track_record(payload.get("counts"))
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        self._json(HTTPStatus.OK, {"entries": len(stored)})
 
     def _handle_forge_refresh(self, provider: str = "") -> None:
         """`POST /v1/forge/refresh` — make a credential current before it is spent.

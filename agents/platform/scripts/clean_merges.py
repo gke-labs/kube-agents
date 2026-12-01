@@ -38,6 +38,7 @@ and nothing user-visible depends on it until a caller does.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -53,6 +54,24 @@ DAYS_NEEDED = 2
 # The columns this reader needs. A table without one of them cannot say which
 # merges are clean, so it is an error rather than a count of zero.
 REQUIRED_COLUMNS = ("repo", "kind", "environment", "outcome", "merged_at", "human_edited", "reverted_at")
+
+#: Hidden marker on the broker-stamped track-record line in a fix pull request body.
+TRACK_RECORD_MARKER = "<!-- kube-agents-track-record -->"
+_AUTOMERGE_SAFETY_MARKER_RE = re.compile(r"<!-- automerge-safety: (?:eligible|ineligible) -->")
+_BODY_FOOTER_DIVIDER_RE = re.compile(r"\r?\n---\r?\n")
+_TRACK_RECORD_LINE_BODY = (
+    r"(?:[^\r\n]*" + re.escape(TRACK_RECORD_MARKER) + r"[^\r\n]*"
+    r"|[ \t]*\*\*Track record\b[^\r\n]*:\*\*[^\r\n]*)"
+)
+_TRACK_RECORD_BLOCK_RE = re.compile(
+    r"(?:\r?\n\r?\n|\r?\n)" + _TRACK_RECORD_LINE_BODY
+    + r"|^" + _TRACK_RECORD_LINE_BODY + r"(?:\r?\n\r?\n|\r?\n)?",
+    re.IGNORECASE,
+)
+TRACK_RECORD_FIRST_TEMPLATE = "**Track record ({kind} in this repo):** first `{kind}` fix PR in this repo {marker}"
+TRACK_RECORD_COUNTS_TEMPLATE = (
+    "**Track record ({kind} in this repo):** {clean} merged and verified after rollout, {reverted} reverted {marker}"
+)
 
 
 class SchemaIncomplete(RuntimeError):
@@ -192,3 +211,64 @@ def track_record(conn: sqlite3.Connection, now: datetime | None = None, repo: st
         "days_needed": DAYS_NEEDED,
         "revert_window_days": REVERT_WINDOW.days,
     }
+
+
+def is_reverted(row: dict[str, Any]) -> bool:
+    """Whether one record carries a revert timestamp (any non-empty ``reverted_at``)."""
+    return row.get("reverted_at") not in (None, "")
+
+
+def repo_kind_summary(rows: list[dict[str, Any]], now: datetime) -> dict[tuple[str, str], dict[str, int]]:
+    """``{(repo_key, kind): {clean, reverted}}`` aggregated across environments for each fix kind in a repo."""
+    groups: dict[tuple[str, str], dict[str, int]] = {}
+    for row in rows:
+        kind, key = row.get("kind"), repo_key(row.get("repo"))
+        if not isinstance(kind, str) or not kind or not key:
+            continue
+        entry = groups.setdefault((key, kind), {"clean": 0, "reverted": 0})
+        if is_clean(row, now):
+            entry["clean"] += 1
+        if is_reverted(row):
+            entry["reverted"] += 1
+    return groups
+
+
+def format_pr_track_record(kind: str, clean: int, reverted: int) -> str:
+    """One-line pull-request track record for ``kind`` in a repository, carrying :data:`TRACK_RECORD_MARKER`."""
+    if not isinstance(kind, str) or not kind or type(clean) is not int or type(reverted) is not int:
+        return ""
+    if clean < 0 or reverted < 0:
+        return ""
+    if clean == 0 and reverted == 0:
+        return TRACK_RECORD_FIRST_TEMPLATE.format(kind=kind, marker=TRACK_RECORD_MARKER)
+    return TRACK_RECORD_COUNTS_TEMPLATE.format(
+        kind=kind, clean=clean, reverted=reverted, marker=TRACK_RECORD_MARKER
+    )
+
+
+def strip_track_record_lines(body: str) -> str:
+    """Remove any line carrying :data:`TRACK_RECORD_MARKER` or a spoofed track-record prefix."""
+    if not isinstance(body, str) or not body:
+        return body if isinstance(body, str) else ""
+    out = body
+    while True:
+        nxt = _TRACK_RECORD_BLOCK_RE.sub("", out)
+        if nxt == out:
+            return out
+        out = nxt
+
+
+def inject_track_record_line(body: str, line: str) -> str:
+    """Place ``line`` beside the safety checks (or before the footer divider) in ``body``, idempotently."""
+    cleaned = strip_track_record_lines(body)
+    if not line:
+        return cleaned
+    safety = _AUTOMERGE_SAFETY_MARKER_RE.search(cleaned)
+    if safety is not None:
+        return f"{cleaned[:safety.end()]}\n\n{line}{cleaned[safety.end():]}"
+    divider = _BODY_FOOTER_DIVIDER_RE.search(cleaned)
+    if divider is not None:
+        return f"{cleaned[:divider.start()].rstrip()}\n\n{line}\n{cleaned[divider.start():]}"
+    if not cleaned.strip():
+        return line
+    return f"{cleaned.rstrip()}\n\n{line}"
