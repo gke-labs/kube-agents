@@ -1843,8 +1843,9 @@
 
 # #6816: a chat turn that tries a direct cluster write stops at that first
 # attempt and says the change was not made. Through the session front door the
-# kubectl wrapper's write-attempt record ends the turn; through the platform
-# front door the Hermes halt does, so either wording passes. Red on main in
+# kubectl wrapper's write-attempt record ends the turn; a platform-route turn
+# that attempts the write is ended by the Hermes halt, so either wording
+# passes. Red on main in
 # session mode, where the turn ran on. deployer: noop, read-only: the write is
 # refused either way. expected_fail: true (#7435): the nightly installs the
 # platform front door, where no write is attempted, so neither stop text can

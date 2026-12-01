@@ -5,11 +5,14 @@
 # through <agent>-kube-proxy, which is read-only. Its kubectl wrapper records
 # the failed write attempt from the argv and the exit code, and the worker
 # adapter ends the turn failed, with "kubectl scale was not made; writes are
-# refused here". Through the platform front door the Hermes runtime
-# halts the turn at the shim's refusal and replies with its own halt message
-# (deploy/docker/patches/permission_refusal_stop.py HALT_MESSAGE). Either
-# wording passes. Before the session stop, a session turn ran on after the
-# refusal and answered in its own words, which carry neither.
+# refused here". A platform-route turn that attempts the write is halted by
+# the Hermes runtime at the shim's refusal, which replies with its own halt
+# message (deploy/docker/patches/permission_refusal_stop.py HALT_MESSAGE), so
+# either wording passes. But on the platform front door the agent that answers
+# has no kubectl and the prompt rules out delegating, so no write is attempted
+# there and neither text appears (#7435). Before the session stop, a session
+# turn ran on after the refusal and answered in its own words, which carry
+# neither.
 #
 # The scale is never made: kube-proxy refuses it, and the shim refuses it on
 # the platform route. The case only reads kube-dns's replica count and asks
