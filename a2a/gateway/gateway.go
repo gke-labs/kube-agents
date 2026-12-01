@@ -3848,6 +3848,9 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		// What a child of this task inherits (handleDelegateRequest).
 		ChangeRequested: ts.ChangeRequested,
 		WakeDelegate:    ts.WakeDelegate,
+		// The grant's own claim, from the block startTaskWith rendered it
+		// onto: only this task's, never inherited.
+		Interactive: ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive,
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID
@@ -4054,8 +4057,12 @@ var steerRefusalWhy = map[string]string{
 
 // ruleSteerChangeRequested names the refusal of a steer into a task that
 // holds ChangeRequested (steerTask), and noticeSteerChangeRequested is what
-// its conversation is told.
+// its conversation is told. ruleSteerNotRequester and noticeSteerNotRequester
+// are the same for a steer into a task whose grant carries the interactive
+// claim from someone other than its requester.
 const (
+	ruleSteerNotRequester      = "steer-not-requester"
+	noticeSteerNotRequester    = "⚠️ not sent: the running task was asked for by someone else, and only they can add to it while it runs. Ask for what you need in a new message once it's done."
 	ruleSteerChangeRequested   = "steer-change-requested"
 	noticeSteerChangeRequested = "⚠️ not sent: the running task is making a confirmed change, and what it's asked to do can't change while it runs. Stop it, then send what you want as a new confirm."
 )
@@ -4100,6 +4107,16 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		g.log.Warn("steer refused", "rule", ruleSteerChangeRequested, "taskId", active.TaskID, "conversation", rec.Key,
 			"steerBackend", author.Backend, "steerAuthor", author.Subject)
 		g.post(rec.Key, noticeSteerChangeRequested)
+		return
+	}
+	// A task whose grant carries the interactive claim is its requester's
+	// own turn, and may do what only that person's turn may. A steer from
+	// anyone else would put their text under that grant, so it is refused,
+	// before the author is recorded, whatever their tier.
+	if ref, ok := rec.TaskRefFor(active.TaskID); ok && ref.Interactive && (ref.Requester == nil || *ref.Requester != author) {
+		g.log.Warn("steer refused", "rule", ruleSteerNotRequester, "taskId", active.TaskID, "conversation", rec.Key,
+			"steerBackend", author.Backend, "steerAuthor", author.Subject)
+		g.post(rec.Key, noticeSteerNotRequester)
 		return
 	}
 	// A profile task's grant was minted once, at its authors' tier: a steer

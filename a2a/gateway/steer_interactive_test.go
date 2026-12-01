@@ -1,0 +1,87 @@
+package gateway
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+)
+
+// startSteerClaimsRig is a profile rig with the run-claims mint armed and
+// the gateway's log kept, so a person's own profile turn carries the
+// interactive claim and a test can read a refusal's audit line.
+func startSteerClaimsRig(t *testing.T) *rig {
+	t.Helper()
+	scope := filepath.Join(t.TempDir(), "scope.json")
+	if err := os.WriteFile(scope, []byte(`{"present":true,"projects":["p1"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logs := &lockedBuffer{}
+	r := startRigWithLogger(t, func(c *Config) {
+		c.ScopeFile, c.Namespace, c.MintRunClaims = scope, "kubeagents-system", true
+	}, slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, logs), nil)))
+	r.logs = logs
+	r.g.profiles.put("cluster", &lib.AgentCard{Name: "cluster", Parameters: clusterParams})
+	return r
+}
+
+// startInteractiveTask opens a profile turn by 1001 on conv and waits for its
+// entry to record the interactive claim.
+func startInteractiveTask(t *testing.T, r *rig, conv string) string {
+	t.Helper()
+	turn := profileTurn(conv, "cluster", targetParams("p1", "us-east1", "prod"))
+	turn.Kind = "group"
+	r.adapter.inbox <- turn
+	var taskID string
+	waitForRecord(t, r, conv, "the interactive entry", func(rec *SessionRecord) bool {
+		if rec.ActiveTask == nil {
+			return false
+		}
+		ref, ok := rec.TaskRefFor(rec.ActiveTask.TaskID)
+		taskID = rec.ActiveTask.TaskID
+		return ok && ref.Interactive
+	})
+	return taskID
+}
+
+// A steer from another person, at the same tier, into a task whose grant
+// carries the interactive claim is refused: their text would otherwise ride
+// the requester's own-turn grant. The author isn't recorded, the
+// conversation is told, and an audit line names the rule.
+func TestASteerFromAnotherPersonIntoAnInteractiveTaskIsRefused(t *testing.T) {
+	r := startSteerClaimsRig(t)
+	conv := "discord:steer-int/1"
+	taskID := startInteractiveTask(t, r, conv)
+
+	steerAs(r, conv, "st-1", "1002", "and make it a daily schedule")
+	waitFor(t, "the refusal", postedContaining(r, noticeSteerNotRequester))
+	waitFor(t, "the audit line", loggedContaining(r, "steer refused", "rule="+ruleSteerNotRequester, taskID))
+	if got := steerAuthors(t, r, conv, taskID); len(got) != 0 {
+		t.Fatalf("a refused steer recorded its author: %+v", got)
+	}
+}
+
+// The requester's own steer into their interactive task still goes through.
+func TestTheRequestersOwnSteerIntoAnInteractiveTaskGoes(t *testing.T) {
+	r := startSteerClaimsRig(t)
+	conv := "discord:steer-int/2"
+	taskID := startInteractiveTask(t, r, conv)
+
+	steerAs(r, conv, "st-1", "1001", "only the prod namespace")
+	rec, _ := r.g.reg.Get(context.Background(), conv)
+	waitFor(t, "the steer on the task's input", func() bool {
+		for _, e := range streamEnvelopes(t, r.url, lib.TaskInSubject(rec.Addressee, taskID)) {
+			if e.env.Kind == lib.KindMessage {
+				return true
+			}
+		}
+		return false
+	})
+	if loggedContaining(r, "steer refused")() {
+		t.Fatal("the requester's own steer was refused")
+	}
+}

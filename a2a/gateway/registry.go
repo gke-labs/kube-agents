@@ -415,6 +415,13 @@ type TaskRef struct {
 	// which copy it from here rather than from anything the session wrote.
 	// False on entries written before it existed.
 	ChangeRequested bool `json:"changeRequested,omitempty"`
+	// Interactive records that the task's grant carries the interactive run
+	// claim (runClaimsFor): it is a person's own turn, which may do what only
+	// that person's turn may (#6791's schedule writes). A steer from anyone
+	// but its requester is refused (steerTask), so no one else's text rides
+	// that grant. Never copied to a child or a wake. False on entries written
+	// before it existed, and on every task while the mint is off.
+	Interactive bool `json:"interactive,omitempty"`
 	// WakeDelegate marks a wake the gateway let delegate again
 	// (wakeMayDelegate): its pod is started with the delegate tool on
 	// (delegateToolFor), and its submission's via says so to a reused pod's
