@@ -361,6 +361,45 @@ func TestAnActivityTitleSkipsAssignmentsAndNonWords(t *testing.T) {
 	}
 }
 
+// A shell subcommand must be a lowercase verb, not a flag (leading or trailing
+// '-'), and both program names and subcommands respect their byte-length bounds
+// while still allowing internal hyphens such as api-resources.
+func TestAnActivityTitleRejectsFlagsAndRespectsWordBounds(t *testing.T) {
+	verbMin := strings.Repeat("a", activityVerbMinBytes)
+	verbUnderMin := strings.Repeat("a", activityVerbMinBytes-1)
+	verbMax := strings.Repeat("a", activityVerbMaxBytes)
+	verbOverMax := strings.Repeat("a", activityVerbMaxBytes+1)
+	progMax := strings.Repeat("p", activityWordMaxBytes)
+	progOverMax := strings.Repeat("p", activityWordMaxBytes+1)
+	cases := []struct {
+		cmd  string
+		want string // suffix after "<tool>"
+	}{
+		{"kubectl -n prod get pods", " kubectl"},
+		{"kubectl -nprod get pods", " kubectl"},
+		{"kubectl --all-namespaces get pods", " kubectl"},
+		{"kubectl -- get pods", " kubectl"},
+		{"git -c core.pager=cat status", " git"},
+		{"helm --namespace prod list", " helm"},
+		{"kubectl foo- bar", " kubectl"},
+		{"kubectl api-resources", " kubectl api-resources"},
+		{"kubectl " + verbMin + " a b", " kubectl " + verbMin},
+		{"kubectl " + verbUnderMin + " b", " kubectl"},
+		{"kubectl " + verbMax + " pods", " kubectl " + verbMax},
+		{"kubectl " + verbOverMax + " pods", " kubectl"},
+		{progMax + " arg", " " + progMax},
+		{progOverMax + " arg", ""},
+	}
+	for _, tool := range []string{"Bash", "bash"} {
+		for _, tc := range cases {
+			want := tool + tc.want
+			if got := titleOf(t, tool, map[string]any{"command": tc.cmd}); got != want {
+				t.Errorf("activityTitle(%q, %q) = %q, want %q", tool, tc.cmd, got, want)
+			}
+		}
+	}
+}
+
 // An activity title is scrubbed with the task's seen values too: a value
 // seen in a tool result that looks like a bare word can't pass as a
 // subcommand.

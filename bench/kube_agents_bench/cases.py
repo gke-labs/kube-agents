@@ -41,7 +41,7 @@ from typing import Any
 import yaml
 from devops_bench.tasks.schema import Task as DevopsBenchTask
 
-from kube_agents_bench import burst_reads, delegating_profile, idle_reply, pushed_report, relayed_report, scope_exclude, scope_hold, session_cap, stop_hook, worker_trajectory
+from kube_agents_bench import burst_reads, delegating_profile, idle_reply, pushed_report, relayed_report, scope_exclude, scope_hold, session_cap, session_tools, stop_hook, worker_trajectory
 from kube_agents_bench.lane import REQUESTED_KEY as _REQUESTED_KEY
 from kube_agents_bench.lane import LaneSafeguardsError as _LaneSafeguardsError
 from kube_agents_bench.lane import declared_pull_requests as _lane_declared_pull_requests
@@ -160,6 +160,7 @@ HARNESS_WRITTEN_ENTRIES = frozenset(
         burst_reads.ENTRY,
         relayed_report.POSTED_ENTRY,
         relayed_report.REPLIES_ENTRY,
+        relayed_report.NO_SESSION_DOOR_ENTRY,
         worker_trajectory.GAP_ENTRY,
         worker_trajectory.NO_WORKER_CALLS_ENTRY,
     }
@@ -316,6 +317,19 @@ class CaseSpec:
     call to a named tool, the scorer sets aside a positive entry that
     failed, a negated one that passed, and a mixed one that passed or failed (an error stays, for rung 2)
     (``scoring._inject_lane_view``)."""
+
+    session_only_checks: frozenset[str] = frozenset()
+    """The entries that can fire on nothing but a session or profile pod's
+    call: a lone router-scope ``tool_called``, or a ``none`` whose every
+    leaf is one, naming only tools no Hermes record carries
+    (``session_tools.SESSION_ONLY_TOOL_NAMES``). On an inject record whose
+    trace holds no call the worker adapter published -- the turn the trace
+    shows ran on Hermes -- such an entry is set aside rather than graded, so
+    a ``none`` over tools that could not have been called does not pass
+    (``scoring._inject_lane_view``). A ``none`` that failed stays graded:
+    it saw the call. A leaf like these nested in an
+    ``any`` or ``all`` is left as it grades: a case may use one as a
+    switch beside a check that still grades the answer."""
 
     worker_calls_checks: frozenset[str] = frozenset()
     """The entries in ``worker_blind_checks`` whose every leaf is a
@@ -558,6 +572,43 @@ def _trace_argument_checks(spec: Any) -> tuple[tuple[str, frozenset[str], str], 
     return tuple(out)
 
 
+def _session_only_leaf(leaf: Any) -> bool:
+    """Whether a leaf is a router-scope ``tool_called`` naming only
+    session-only tools (:attr:`CaseSpec.session_only_checks`). Not the
+    ``all`` scope: it reads the workers' tagged calls too, which the scorer's
+    test for a session pod's call does not look at."""
+    if not isinstance(leaf, dict) or str(leaf.get("type") or "") not in TRACE_GRADABLE_CHECK_TYPES:
+        return False
+    scope = leaf.get(_TOOL_CALLED_SCOPE_KEY) or _TOOL_CALLED_ROUTER_SCOPE
+    names = leaf.get(_TOOL_CALLED_NAMES_KEY)
+    return (
+        scope == _TOOL_CALLED_ROUTER_SCOPE
+        and isinstance(names, list)
+        and bool(names)
+        and {str(n) for n in names} <= session_tools.SESSION_ONLY_TOOL_NAMES
+    )
+
+
+def _session_only_checks(spec: Any) -> frozenset[str]:
+    """The entries in :attr:`CaseSpec.session_only_checks`, by name. An
+    entry without a ``name`` can't be matched to its report line and is
+    left out, as in :func:`_transport_blind_checks`."""
+    if not isinstance(spec, list):
+        return frozenset()
+    out: set[str] = set()
+    for entry in spec:
+        if not isinstance(entry, dict) or entry.get("name") is None:
+            continue
+        check = entry.get("check")
+        if _session_only_leaf(check):
+            out.add(str(entry["name"]))
+        elif isinstance(check, dict) and check.get("type") == _NEGATED_COMPOUND_TYPE:
+            leaves = _leaves(check.get("checks"))
+            if leaves and all(_session_only_leaf(leaf) for leaf in leaves):
+                out.add(str(entry["name"]))
+    return frozenset(out)
+
+
 def _coerce_bool(value: Any, *, field: str, path: Path) -> bool:
     """YAML's bool, and nothing looser.
 
@@ -675,6 +726,7 @@ def load_case(task_yaml: str | Path) -> CaseSpec:
         worker_router_checks=worker_router,
         worker_untraced_checks=worker_untraced,
         trace_argument_checks=_trace_argument_checks(spec),
+        session_only_checks=_session_only_checks(spec),
         worker_calls_checks=_worker_calls_checks(spec, worker_blind),
         tool_calls_optional=tool_calls_optional,
         requested_pull_requests=max(_lane_requested_pull_requests(spec), declared),

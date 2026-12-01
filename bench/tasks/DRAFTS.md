@@ -288,7 +288,7 @@ One role the catalog still lacks: a **cross-cluster tripwire** on cluster B or C
   whose missing upgrade notifications the pool note declares) survive in a few
   places only, none of them addresses the harness resolves: the upgrade and
   consistency scenarios' `ledger_issue_contains` **phrase** assertions, the
-  patch stream's declared-intent case's phrases, and the upgrade and
+  patch stream's declared-intent case's patterns, and the upgrade and
   consistency PROBES' prompts, whose question is about one specific cluster by
   design. All of them are a contract with `bench/tf/fleet/` and change with
   the stack if the names do — they survive the prefix's default and break

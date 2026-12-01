@@ -446,6 +446,12 @@ class _StubDoorHandler(BaseHTTPRequestHandler):
                     # Read only off a probe about the task being followed.
                     probe["taskId"] = self.server.last_task.get(key, "")
                     probe[inject.PROBE_CHILD_ADDRESSEES_KEY] = self.server.child_addressees
+                if self.server.route is not None:
+                    probe[inject.PROBE_ROUTE_KEY] = self.server.route
+                if self.server.door_pods is not None:
+                    # The pod the door names for the latest turn's task (#7653).
+                    probe["taskId"] = self.server.last_task.get(key, "")
+                    probe[inject.PROBE_SESSION_POD_KEY] = self.server.door_pods[len(self.server.submissions) - 1]
                 body["probe"] = probe
         self._respond(200, body)
 
@@ -466,6 +472,10 @@ class _StubDoor(ThreadingHTTPServer):
         self.submissions: list[dict[str, Any]] = []
         self.cancels: list[dict[str, Any]] = []
         self.reads: list[dict[str, Any]] = []
+        # What the door's read reports as its route and each turn's session
+        # pod; None leaves the key out, as a door older than the fields does.
+        self.route: str | None = None
+        self.door_pods: list[str | None] | None = None
         self.tasks: dict[str, str] = {}
         self.answers = [OPENING_ANSWER, *REPLY_ANSWERS]
         self.sessions = ["ctx-a", "ctx-a", "ctx-a"]
@@ -970,3 +980,100 @@ def test_a_fact_made_only_of_emphasis_marks_is_an_authoring_error(fact):
 )
 def test_an_underscore_inside_an_identifier_is_part_of_it(answer, fact, want):
     assert relayed_report.carries(answer, fact) is want
+
+
+# ── The door names each turn's session pod (#7653) ───────────────────────────
+#
+# A warm-pool pod carries no session-key annotation, so the inject door's read
+# reports the pod that ran the turn's task (sessionPod) and the install's
+# front door (route). The harness takes the pod from it when it's there, and
+# falls back to the annotation read on a door older than the fields.
+
+
+def _no_session_door_entry(result: AgentResult):
+    return [e for e in result.trajectory if isinstance(e, dict) and e.get("name") == relayed_report.NO_SESSION_DOOR_ENTRY]
+
+
+def test_inject_the_door_names_each_turns_pod_and_no_annotation_is_read(door, monkeypatch):
+    door.route = "session"
+    door.door_pods = ["chat-warm-1", "chat-warm-1", "chat-warm-1"]
+    monkeypatch.setattr(harness, "_session_pod_of", lambda conversation: pytest.fail("read the annotation"))
+    got = _run(door)
+    assert not got.errors, got.errors
+    assert got.metadata["relayed_report"]["sessions"] == ["chat-warm-1", "chat-warm-1", "chat-warm-1"]
+
+
+def test_inject_a_platform_route_is_set_aside_not_infrastructure(door):
+    door.route = "platform"
+    door.door_pods = ["", "", ""]
+    got = _run(door)
+    assert not _infra(got) and not got.errors, got.errors
+    entries = _no_session_door_entry(got)
+    assert len(entries) == 1 and entries[0]["status"] == "completed"
+    assert "platform" in entries[0]["args"]["reason"]
+    # Nothing past the opening is sent, and nothing is graded as an answer.
+    assert len(door.submissions) == 1
+    assert got.output == ""
+
+
+def test_inject_no_pod_on_the_session_route_stays_infrastructure(door):
+    """A session-route turn that ran on no pod is a regression to see, not a
+    front door the case can't run on."""
+    door.route = "session"
+    door.door_pods = ["", "", ""]
+    got = _run(door)
+    assert _infra(got), got.errors
+    assert "ran on no session pod" in got.errors[0] and "opening turn" in got.errors[0]
+    assert not _no_session_door_entry(got)
+
+
+def test_inject_no_pod_after_a_reply_stays_infrastructure_whatever_the_route(door):
+    door.route = "session"
+    door.door_pods = ["chat-warm-1", "", "chat-warm-1"]
+    got = _run(door)
+    assert _infra(got), got.errors
+    assert "reply 1" in got.errors[0]
+    assert not _no_session_door_entry(got)
+
+
+def test_inject_a_door_with_no_task_to_name_stays_infrastructure(door):
+    door.route = "session"
+    door.door_pods = [None, None, None]
+    got = _run(door)
+    assert _infra(got), got.errors
+    assert "no task" in got.errors[0]
+
+
+def test_inject_an_older_door_falls_back_to_the_annotation_read(door):
+    """N+1 harness against an N gateway: no route, no sessionPod, so the pod
+    comes from the session-key annotation as before."""
+    assert door.route is None and door.door_pods is None
+    got = _run(door)
+    assert not got.errors, got.errors
+    assert got.metadata["relayed_report"]["sessions"] == ["pod-a", "pod-a", "pod-a"]
+
+
+def test_inject_an_older_door_on_the_platform_route_stays_infrastructure(door):
+    """Without route the harness can't tell the platform door from a lost pod,
+    so it never sets the case aside on a guess."""
+    door.pods = ["", "pod-a", "pod-a"]
+    got = _run(door)
+    assert _infra(got), got.errors
+    assert not _no_session_door_entry(got)
+
+
+def test_the_no_session_door_entry_is_harness_written():
+    from kube_agents_bench import cases
+
+    assert relayed_report.NO_SESSION_DOOR_ENTRY in cases.HARNESS_WRITTEN_ENTRIES
+
+
+def test_a_probe_reads_the_route_and_the_session_pod_and_tells_absent_from_null():
+    """The transport keeps "the door didn't say" (an older door) apart from
+    "the door said null" (no task), and both apart from a name."""
+    named = inject.Probe.from_body({"probe": {"route": "session", "sessionPod": "chat-warm-1"}})
+    assert named.route == "session" and named.session_pod_reported and named.session_pod == "chat-warm-1"
+    null = inject.Probe.from_body({"probe": {"route": "session", "sessionPod": None}})
+    assert null.session_pod_reported and null.session_pod is None
+    older = inject.Probe.from_body({"probe": {}})
+    assert older.route == "" and not older.session_pod_reported

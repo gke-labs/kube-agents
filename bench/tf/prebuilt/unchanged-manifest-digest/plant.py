@@ -148,10 +148,41 @@ def become_data_owner(data_root: str = DATA_ROOT) -> str:
     return f"{data_root} is not there; staying root"
 
 
+# Where the image puts the fleet-audit skill scripts, most trusted first. The
+# gateway's platform-agent container has the image's root-owned template,
+# checked at boot (the platform profile its entrypoint scaffolds, the path the
+# cron jobs use, is a copy of it on the writable volume). The shell sandbox's
+# image has no template and keeps them read-only at /opt/data/skills, which in
+# the gateway is the default profile's writable folder: the template ahead of
+# it means the gateway never imports a stray copy from there. The platform
+# scripts they import are baked at /opt/defaults/scripts and copied to
+# $HERMES_HOME/scripts at startup.
+SKILL_SCRIPT_DIRS = (
+    "/opt/platform-template/skills/fleet-audit/scripts",
+    "/opt/data/skills/fleet-audit/scripts",
+    "/opt/data/profiles/platform/skills/fleet-audit/scripts",
+)
+PLATFORM_SCRIPT_DIRS = ("/opt/defaults/scripts", "/opt/data/scripts")
+
+
+def skill_scripts(dirs=SKILL_SCRIPT_DIRS):
+    """The first of `dirs` that holds audit_report.py; exits naming them all when none does."""
+    for directory in dirs:
+        if os.path.isfile(os.path.join(directory, "audit_report.py")):
+            return directory
+    sys.exit(f"ERROR: no fleet-audit scripts (audit_report.py) in any of {', '.join(dirs)}.")
+
+
+def script_path(dirs=SKILL_SCRIPT_DIRS):
+    """sys.path entries for audit_report: its skill directory, then each platform scripts directory that exists."""
+    return [skill_scripts(dirs), *(d for d in PLATFORM_SCRIPT_DIRS if os.path.isdir(d))]
+
 def load(scripts: str):
     ensure_proxy_path()
-    sys.path.insert(0, scripts)
-    sys.path.insert(0, str(Path(scripts).parents[2] / "scripts"))
+    # main.tf passes the sandbox's path; the gateway's platform-agent container
+    # keeps the scripts elsewhere, so the most trusted directory that holds
+    # them wins, and the passed one is the last resort.
+    sys.path[:0] = script_path((*SKILL_SCRIPT_DIRS, scripts))
     import audit_report  # noqa: PLC0415 - the module is in the pod, not here
 
     return audit_report

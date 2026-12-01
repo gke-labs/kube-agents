@@ -452,7 +452,10 @@ type GoogleChatSpec struct {
 	// +optional
 	Enabled *bool `json:"enabled,omitempty"`
 
-	// ProjectID is the target GCP Project ID for Pub/Sub.
+	// ProjectID is the target GCP Project ID for Pub/Sub: plain, domain-scoped
+	// (example.com:my-project) or partitioned.
+	// +kubebuilder:validation:Pattern=`^([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*$`
+	// +kubebuilder:validation:MaxLength=128
 	// +optional
 	ProjectID string `json:"projectId,omitempty"`
 
@@ -464,10 +467,14 @@ type GoogleChatSpec struct {
 	ServiceAccountEmail string `json:"serviceAccountEmail,omitempty"`
 
 	// TopicName is the GCP Chat Topic Name.
+	// +kubebuilder:validation:Pattern=`^[A-Za-z][A-Za-z0-9._~%+-]{2,254}$`
+	// +kubebuilder:validation:MaxLength=255
 	// +optional
 	TopicName string `json:"topicName,omitempty"`
 
 	// SubscriptionName is the GCP Chat Subscription Name.
+	// +kubebuilder:validation:Pattern=`^[A-Za-z][A-Za-z0-9._~%+-]{2,254}$`
+	// +kubebuilder:validation:MaxLength=255
 	// +optional
 	SubscriptionName string `json:"subscriptionName,omitempty"`
 
