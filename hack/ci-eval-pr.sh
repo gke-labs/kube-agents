@@ -5066,6 +5066,9 @@ unit_cost_hint() {
     networking-health-check-shadowed) echo 900 ;;
     networking-health-check-shadowed-partial) echo 900 ;;
     networking-shared-vpc-host-read) echo 900 ;;
+    # The same full audit over the orphaned-cluster-rule role, parked in
+    # FIXTURE_NOT_READY until its fixture is on the pool, and unmeasured.
+    networking-orphaned-cluster-firewall-rule) echo 900 ;;
     obtainability-pdb-kustomize-overlay) echo 900 ;;
     # The stockout audit of stockout-pinned-pool, registered 2026-11-10
     # unmeasured, plus a stack that plants one Config Connector object and
@@ -5329,6 +5332,7 @@ unit_delegation_timeout() {
     networking-health-check-shadowed) echo 3000 ;;
     networking-health-check-shadowed-partial) echo 3000 ;;
     networking-shared-vpc-host-read) echo 3000 ;;
+    networking-orphaned-cluster-firewall-rule) echo 3000 ;;
     obtainability-pdb-kustomize-overlay) echo 3000 ;;
     fleet-audit-manifest-fix-names-stalled-config-connector) echo 3000 ;;
     # A compliance-audit run on a pool install; a multi-stream audit took

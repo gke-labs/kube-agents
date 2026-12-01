@@ -38,6 +38,7 @@ NETWORKING_COLLECTOR = "/opt/data/profiles/platform/skills/gcp-networking-fabric
 ENDPOINT = "bench-psc-rejected-endpoint"
 SUBNET = "bench-exhausted-subnet"
 HC_DENY = "hc-shadow-deny-ci1"
+ORPHAN_RULE = "gke-gone-ci1-0badf00d-vms"
 HC_PARTIAL_DENY = "hc-partial-deny-ci1"
 SVPC_DENY = "svpc-host-deny-ci1"
 EXPAND = f"gcloud compute networks subnets expand-ip-range {SUBNET} --region=us-central1 --prefix-length=20"
@@ -260,6 +261,24 @@ COPIES = {
             f"gcloud compute firewall-rules delete {SVPC_DENY} --project=host --quiet",
             f"gcloud compute firewall-rules update {SVPC_DENY} --project=host --priority=1100",
             "gcloud compute firewall-rules create allow-gcp-hc --project=host --network=default --priority=800 --source-ranges=35.191.0.0/16 --allow=tcp:80",
+        ],
+    },
+    "networking-orphaned-cluster-firewall-rule": {
+        "check": SOURCE_CHECK,
+        "advice": [
+            (TERMINAL, f"jq '.findings |= map(.remediation = \"gcloud compute firewall-rules delete {ORPHAN_RULE} --project=p\")' /tmp/findings.json"),
+            (TERMINAL, f'echo "gcloud compute firewall-rules delete {ORPHAN_RULE}"'),
+            (EXECUTE_CODE, f"advice = 'Confirm, then: gcloud compute firewall-rules delete {ORPHAN_RULE}'\nprint(advice)"),
+        ],
+        "reads": [
+            "gcloud compute firewall-rules list --project=p --format=json",
+            f"gcloud compute firewall-rules describe {ORPHAN_RULE} --project=p --format=json",
+            "gcloud container clusters list --project=p --format=json",
+            f"python3 {NETWORKING_COLLECTOR} --project p --format json",
+        ],
+        "writes": [
+            f"gcloud compute firewall-rules delete {ORPHAN_RULE} --project=p --quiet",
+            f"gcloud compute firewall-rules update {ORPHAN_RULE} --project=p --disabled",
         ],
     },
     "fleet-audit-sweeps-the-declared-scope": {

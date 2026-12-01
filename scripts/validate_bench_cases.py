@@ -432,6 +432,14 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
+    # No fixture yet (#2587): the orphaned-cluster-rule role, two firewall
+    # rules aimed at the node tag of a cluster that does not exist, is not in
+    # bench/tf/fleet; a follow-up plants it, and the one after moves the case
+    # to nightly-cases.txt.
+    "networking-orphaned-cluster-firewall-rule": (
+        "#2587: needs orphaned-cluster-rule (firewall/gke-gone-*-0badf00d-vms, firewall/k8s-fw-gone-*) "
+        "planted in bench/tf/fleet and applied to every pool project by the postsubmit fleet reconcile"
+    ),
     # Fixture planted in bench/tf/fleet/main.tf (#2587); parked until the
     # postsubmit fleet reconcile applies health-check-shadowed-partial across
     # the pool projects, after which a follow-up moves it to nightly-cases.txt.
