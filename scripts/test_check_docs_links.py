@@ -125,9 +125,12 @@ SITE = cdl.SITE_CONTENT_DIR
 SITE_PUBLIC = cdl.SITE_PUBLIC_DIR
 SITE_URL = cdl.SITE_PUBLISHED_URL
 SITE_INDEX = SITE + "index.mdx"
+SITE_CONCEPTS_INDEX = SITE + "concepts/index.mdx"
 SITE_404 = SITE + "404.md"
 SITE_PUBLIC_ASSET = SITE_PUBLIC + "agent-icon.png"
 SITE_PUBLIC_UNTRACKED = SITE_PUBLIC + "untracked.png"
+SITE_PUBLIC_DIR_INDEX = SITE_PUBLIC + "demo/index.html"
+SITE_PUBLIC_UNTRACKED_DIR_INDEX = SITE_PUBLIC + "untracked-dir/index.html"
 SITE_UNTRACKED_PAGE = SITE + "concepts/untracked.md"
 SITE_CONFIG_REDIRECTS_LINES = (
     "redirects: {",
@@ -985,18 +988,27 @@ class SyntheticRepoTest(unittest.TestCase):
         _write(self.root, cdl.SITE_CONFIG, "\n".join(SITE_CONFIG_LINES) + "\n")
         self._track(UNLINKED)
         reads: Counter[str] = Counter()
+        disk_reads: Counter[Path] = Counter()
+        real_read_text = Path.read_text
 
-        def counted(name: str, real):  # a wrapper for zero- and one-arg readers
-            def wrapper(*args):
-                reads[f"{name} {args[0]}" if args else name] += 1
-                return real(*args)
+        def counted_read_text(path: Path, *args, **kwargs):
+            disk_reads[path.resolve()] += 1
+            return real_read_text(path, *args, **kwargs)
+
+        def counted(name: str, real):  # a wrapper for zero-, one-, and two-arg readers
+            def wrapper(*args, **kwargs):
+                key = f"{name} {args[0]}" if args and isinstance(args[0], Path) else name
+                reads[key] += 1
+                return real(*args, **kwargs)
 
             return wrapper
 
         with (
+            mock.patch.object(Path, "read_text", counted_read_text),
             mock.patch.object(cdl, "markdown_links", counted("links", cdl.markdown_links)),
             mock.patch.object(cdl, "code_citations", counted("citations", cdl.code_citations)),
             mock.patch.object(cdl, "code_site_urls", counted("site_urls", cdl.code_site_urls)),
+            mock.patch.object(cdl, "site_config_text", counted("config", cdl.site_config_text)),
             mock.patch.object(cdl, "site_sidebar", counted("sidebar", cdl.site_sidebar)),
             mock.patch.object(cdl, "site_redirects", counted("redirects", cdl.site_redirects)),
             contextlib.redirect_stdout(io.StringIO()),
@@ -1004,20 +1016,25 @@ class SyntheticRepoTest(unittest.TestCase):
         ):
             cdl.main()
         self.assertEqual({key: n for key, n in reads.items() if n != 1}, {}, reads)
+        self.assertEqual({path: n for path, n in disk_reads.items() if n != 1}, {}, disk_reads)
         self.assertEqual(sum(key.startswith("links ") for key in reads), len(cdl.tracked_markdown()))
         self.assertEqual(sum(key.startswith("citations ") for key in reads), len(cdl.tracked_code()))
         self.assertEqual(sum(key.startswith("site_urls ") for key in reads), len(cdl.tracked_code()))
+        self.assertIn("config", reads)
         self.assertIn("sidebar", reads)
         self.assertIn("redirects", reads)
+        self.assertEqual(disk_reads[(self.root / cdl.SITE_CONFIG).resolve()], 1)
 
     def test_site_routes_and_published_urls_are_validated_in_markdown(self) -> None:
         _write(self.root, cdl.SITE_CONFIG, "\n".join(SITE_CONFIG_REDIRECTS_LINES) + "\n")
-        self._track(SITE_INDEX, SITE_LISTED, SITE_ANCHORED)
+        self._track(SITE_INDEX, SITE_CONCEPTS_INDEX, SITE_LISTED, SITE_ANCHORED)
         _write(self.root, SITE_ANCHORED, "\n".join(SITE_ANCHORED_LINES) + "\n")
         _write(self.root, SITE_PUBLIC_ASSET, "png\n")
-        _git(self.root, "add", SITE_PUBLIC_ASSET)
+        _write(self.root, SITE_PUBLIC_DIR_INDEX, "<html/>\n")
+        _git(self.root, "add", SITE_PUBLIC_ASSET, SITE_PUBLIC_DIR_INDEX)
         _write(self.root, SITE_UNTRACKED_PAGE, "# untracked\n")
         _write(self.root, SITE_PUBLIC_UNTRACKED, "png\n")
+        _write(self.root, SITE_PUBLIC_UNTRACKED_DIR_INDEX, "<html/>\n")
         prefix = cdl.SITE_ROUTE_PREFIX
         doc = _write(
             self.root,
@@ -1027,9 +1044,12 @@ class SyntheticRepoTest(unittest.TestCase):
                     "# site links",
                     f"[home]({prefix})",
                     f"[home bare]({cdl.SITE_ROUTE_BASE})",
+                    f"[dir index]({prefix}concepts/)",
                     f"[page]({prefix}concepts/anchored/)",
                     f"[page anchor]({prefix}concepts/anchored/#what-next)",
                     f"[public asset]({prefix}agent-icon.png)",
+                    f"[public dir index]({prefix}demo/)",
+                    f"[public dir index bare]({prefix}demo)",
                     f"[redirect]({prefix}feedback/)",
                     f"[redirect bare]({prefix}feedback)",
                     f"[object redirect]({prefix}moved/)",
@@ -1040,11 +1060,17 @@ class SyntheticRepoTest(unittest.TestCase):
                     f"[pub asset]({SITE_URL}/agent-icon.png)",
                     f"[pub redirect]({SITE_URL}/feedback)",
                     f"[missing route]({prefix}concepts/missing/)",
+                    f"[explicit root index]({prefix}index/)",
+                    f"[explicit dir index]({prefix}concepts/index/)",
                     f"[dir without index]({prefix}install/)",
                     f"[untracked page]({prefix}concepts/untracked/)",
                     f"[untracked asset]({prefix}untracked.png)",
+                    f"[untracked public dir]({prefix}untracked-dir/)",
+                    f"[asset trailing slash]({prefix}agent-icon.png/)",
                     f"[traversal]({prefix}../../../../README)",
+                    f"[cross-root traversal]({prefix}../src/content/docs/index.mdx)",
                     f"[commented redirect]({prefix}retired/)",
+                    f"[block commented redirect]({prefix}block-retired/)",
                     f"[nested redirect key]({prefix}status/)",
                     f"[pub missing]({SITE_URL}/concepts/missing/)",
                     f"[pub bad anchor]({SITE_URL}/concepts/anchored/#gone)",
@@ -1058,16 +1084,22 @@ class SyntheticRepoTest(unittest.TestCase):
         self.assertEqual(
             problems,
             [
-                f"site-links.md:16: broken link -> {prefix}concepts/missing/",
-                f"site-links.md:17: broken link -> {prefix}install/",
-                f"site-links.md:18: broken link -> {prefix}concepts/untracked/",
-                f"site-links.md:19: broken link -> {prefix}untracked.png",
-                f"site-links.md:20: broken link -> {prefix}../../../../README",
-                f"site-links.md:21: broken link -> {prefix}retired/",
-                f"site-links.md:22: broken link -> {prefix}status/",
-                f"site-links.md:23: broken link -> {SITE_URL}/concepts/missing/",
-                f"site-links.md:24: broken anchor -> {SITE_URL}/concepts/anchored/#gone",
-                f"site-links.md:25: broken anchor -> {SITE_URL}/concepts/anchored/#what-next-",
+                f"site-links.md:19: broken link -> {prefix}concepts/missing/",
+                f"site-links.md:20: broken link -> {prefix}index/",
+                f"site-links.md:21: broken link -> {prefix}concepts/index/",
+                f"site-links.md:22: broken link -> {prefix}install/",
+                f"site-links.md:23: broken link -> {prefix}concepts/untracked/",
+                f"site-links.md:24: broken link -> {prefix}untracked.png",
+                f"site-links.md:25: broken link -> {prefix}untracked-dir/",
+                f"site-links.md:26: broken link -> {prefix}agent-icon.png/",
+                f"site-links.md:27: broken link -> {prefix}../../../../README",
+                f"site-links.md:28: broken link -> {prefix}../src/content/docs/index.mdx",
+                f"site-links.md:29: broken link -> {prefix}retired/",
+                f"site-links.md:30: broken link -> {prefix}block-retired/",
+                f"site-links.md:31: broken link -> {prefix}status/",
+                f"site-links.md:32: broken link -> {SITE_URL}/concepts/missing/",
+                f"site-links.md:33: broken anchor -> {SITE_URL}/concepts/anchored/#gone",
+                f"site-links.md:34: broken anchor -> {SITE_URL}/concepts/anchored/#what-next-",
             ],
         )
 
@@ -1092,6 +1124,7 @@ class SyntheticRepoTest(unittest.TestCase):
                     f'TMPL_SH="{SITE_URL}/install/${{PAGE}}"',
                     f'TMPL_PY="{SITE_URL}/install/{{page}}"',
                     f'TMPL_FMT="{SITE_URL}/install/%s"',
+                    f'# specimen {SITE_URL}/install/<page> and {SITE_URL}/install/...',
                     f'MISSING="{SITE_URL}/concepts/missing/"',
                     f'UNTRACKED="{SITE_URL}/concepts/untracked/"',
                     f'BAD_ANCHOR="{SITE_URL}/concepts/anchored/#gone"',
@@ -1105,10 +1138,10 @@ class SyntheticRepoTest(unittest.TestCase):
         self.assertEqual(
             problems,
             [
-                f"help.sh:10: broken link -> {SITE_URL}/concepts/missing/",
-                f"help.sh:11: broken link -> {SITE_URL}/concepts/untracked/",
-                f"help.sh:12: broken anchor -> {SITE_URL}/concepts/anchored/#gone",
-                f"help.sh:13: broken anchor -> {SITE_URL}/concepts/anchored/#what-next-",
+                f"help.sh:11: broken link -> {SITE_URL}/concepts/missing/",
+                f"help.sh:12: broken link -> {SITE_URL}/concepts/untracked/",
+                f"help.sh:13: broken anchor -> {SITE_URL}/concepts/anchored/#gone",
+                f"help.sh:14: broken anchor -> {SITE_URL}/concepts/anchored/#what-next-",
             ],
         )
 
