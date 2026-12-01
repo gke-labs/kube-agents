@@ -122,8 +122,22 @@ SITE_CONFIG_OTHER_FORMS_LINES = (
     "themes: ['install/unlisted'],",
 )
 SITE = cdl.SITE_CONTENT_DIR
+SITE_PUBLIC = cdl.SITE_PUBLIC_DIR
+SITE_URL = cdl.SITE_PUBLISHED_URL
 SITE_INDEX = SITE + "index.mdx"
 SITE_404 = SITE + "404.md"
+SITE_PUBLIC_ASSET = SITE_PUBLIC + "agent-icon.png"
+SITE_PUBLIC_UNTRACKED = SITE_PUBLIC + "untracked.png"
+SITE_UNTRACKED_PAGE = SITE + "concepts/untracked.md"
+SITE_CONFIG_REDIRECTS_LINES = (
+    "redirects: {",
+    "  '/feedback': 'https://example.invalid/form',",
+    "  '/moved/': { status: 302, destination: '/concepts/anchored/' },",
+    "  // '/retired': 'https://example.invalid/retired',",
+    "  /* '/block-retired': 'https://example.invalid/block-retired', */",
+    "},",
+    *SITE_CONFIG_LINES,
+)
 SITE_LISTED = SITE + "install/listed.md"
 SITE_UNLISTED = SITE + "install/unlisted.md"
 SITE_SLUGGED = SITE + "install/slugged.md"
@@ -961,7 +975,7 @@ class SyntheticRepoTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         # README.md, the present design doc and the unlinked one are the tracked
         # Markdown; tool.py is the code.
-        self.assertIn("3 Markdown files and design-doc citations in 1 code files", out.getvalue())
+        self.assertIn("3 Markdown files and design-doc citations and published site URLs in 1 code files", out.getvalue())
         self.assertEqual(err.getvalue().count("broken link ->"), 1)
         self.assertEqual(err.getvalue().count("broken citation ->"), 2)
         self.assertEqual(err.getvalue().count(cdl.UNLINKED_MESSAGE), 1)
@@ -972,7 +986,7 @@ class SyntheticRepoTest(unittest.TestCase):
         self._track(UNLINKED)
         reads: Counter[str] = Counter()
 
-        def counted(name: str, real):  # a wrapper for three signatures
+        def counted(name: str, real):  # a wrapper for zero- and one-arg readers
             def wrapper(*args):
                 reads[f"{name} {args[0]}" if args else name] += 1
                 return real(*args)
@@ -982,7 +996,9 @@ class SyntheticRepoTest(unittest.TestCase):
         with (
             mock.patch.object(cdl, "markdown_links", counted("links", cdl.markdown_links)),
             mock.patch.object(cdl, "code_citations", counted("citations", cdl.code_citations)),
+            mock.patch.object(cdl, "code_site_urls", counted("site_urls", cdl.code_site_urls)),
             mock.patch.object(cdl, "site_sidebar", counted("sidebar", cdl.site_sidebar)),
+            mock.patch.object(cdl, "site_redirects", counted("redirects", cdl.site_redirects)),
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
         ):
@@ -990,7 +1006,117 @@ class SyntheticRepoTest(unittest.TestCase):
         self.assertEqual({key: n for key, n in reads.items() if n != 1}, {}, reads)
         self.assertEqual(sum(key.startswith("links ") for key in reads), len(cdl.tracked_markdown()))
         self.assertEqual(sum(key.startswith("citations ") for key in reads), len(cdl.tracked_code()))
+        self.assertEqual(sum(key.startswith("site_urls ") for key in reads), len(cdl.tracked_code()))
         self.assertIn("sidebar", reads)
+        self.assertIn("redirects", reads)
+
+    def test_site_routes_and_published_urls_are_validated_in_markdown(self) -> None:
+        _write(self.root, cdl.SITE_CONFIG, "\n".join(SITE_CONFIG_REDIRECTS_LINES) + "\n")
+        self._track(SITE_INDEX, SITE_LISTED, SITE_ANCHORED)
+        _write(self.root, SITE_ANCHORED, "\n".join(SITE_ANCHORED_LINES) + "\n")
+        _write(self.root, SITE_PUBLIC_ASSET, "png\n")
+        _git(self.root, "add", SITE_PUBLIC_ASSET)
+        _write(self.root, SITE_UNTRACKED_PAGE, "# untracked\n")
+        _write(self.root, SITE_PUBLIC_UNTRACKED, "png\n")
+        prefix = cdl.SITE_ROUTE_PREFIX
+        doc = _write(
+            self.root,
+            "site-links.md",
+            "\n".join(
+                (
+                    "# site links",
+                    f"[home]({prefix})",
+                    f"[home bare]({cdl.SITE_ROUTE_BASE})",
+                    f"[page]({prefix}concepts/anchored/)",
+                    f"[page anchor]({prefix}concepts/anchored/#what-next)",
+                    f"[public asset]({prefix}agent-icon.png)",
+                    f"[redirect]({prefix}feedback/)",
+                    f"[redirect bare]({prefix}feedback)",
+                    f"[object redirect]({prefix}moved/)",
+                    f"[pub home]({SITE_URL})",
+                    f"[pub home slash]({SITE_URL}/)",
+                    f"[pub page]({SITE_URL}/concepts/anchored/#what-next)",
+                    f"[pub title]({SITE_URL}/concepts/anchored/#_top)",
+                    f"[pub asset]({SITE_URL}/agent-icon.png)",
+                    f"[pub redirect]({SITE_URL}/feedback)",
+                    f"[missing route]({prefix}concepts/missing/)",
+                    f"[dir without index]({prefix}install/)",
+                    f"[untracked page]({prefix}concepts/untracked/)",
+                    f"[untracked asset]({prefix}untracked.png)",
+                    f"[traversal]({prefix}../../../../README)",
+                    f"[commented redirect]({prefix}retired/)",
+                    f"[nested redirect key]({prefix}status/)",
+                    f"[pub missing]({SITE_URL}/concepts/missing/)",
+                    f"[pub bad anchor]({SITE_URL}/concepts/anchored/#gone)",
+                    f"[pub github anchor]({SITE_URL}/concepts/anchored/#what-next-)",
+                )
+            )
+            + "\n",
+        )
+        _git(self.root, "add", "site-links.md")
+        problems = cdl.check_file(doc, cdl.tracked_paths())
+        self.assertEqual(
+            problems,
+            [
+                f"site-links.md:16: broken link -> {prefix}concepts/missing/",
+                f"site-links.md:17: broken link -> {prefix}install/",
+                f"site-links.md:18: broken link -> {prefix}concepts/untracked/",
+                f"site-links.md:19: broken link -> {prefix}untracked.png",
+                f"site-links.md:20: broken link -> {prefix}../../../../README",
+                f"site-links.md:21: broken link -> {prefix}retired/",
+                f"site-links.md:22: broken link -> {prefix}status/",
+                f"site-links.md:23: broken link -> {SITE_URL}/concepts/missing/",
+                f"site-links.md:24: broken anchor -> {SITE_URL}/concepts/anchored/#gone",
+                f"site-links.md:25: broken anchor -> {SITE_URL}/concepts/anchored/#what-next-",
+            ],
+        )
+
+    def test_published_site_urls_in_code_are_validated_with_anchors(self) -> None:
+        _write(self.root, cdl.SITE_CONFIG, "\n".join(SITE_CONFIG_REDIRECTS_LINES) + "\n")
+        self._track(SITE_INDEX, SITE_ANCHORED)
+        _write(self.root, SITE_ANCHORED, "\n".join(SITE_ANCHORED_LINES) + "\n")
+        _write(self.root, SITE_PUBLIC_ASSET, "png\n")
+        _git(self.root, "add", SITE_PUBLIC_ASSET)
+        _write(self.root, SITE_UNTRACKED_PAGE, "# untracked\n")
+        script = _write(
+            self.root,
+            "help.sh",
+            "\n".join(
+                (
+                    "#!/bin/sh",
+                    f'ROOT="{SITE_URL}"',
+                    f'PAGE="{SITE_URL}/concepts/anchored/#what-next\\n"',
+                    f'ASSET="{SITE_URL}/agent-icon.png."',
+                    f'FEEDBACK="{SITE_URL}/feedback"',
+                    f'OTHER="{SITE_URL}-fork/missing/"',
+                    f'TMPL_SH="{SITE_URL}/install/${{PAGE}}"',
+                    f'TMPL_PY="{SITE_URL}/install/{{page}}"',
+                    f'TMPL_FMT="{SITE_URL}/install/%s"',
+                    f'MISSING="{SITE_URL}/concepts/missing/"',
+                    f'UNTRACKED="{SITE_URL}/concepts/untracked/"',
+                    f'BAD_ANCHOR="{SITE_URL}/concepts/anchored/#gone"',
+                    f'GH_ANCHOR="{SITE_URL}/concepts/anchored/#what-next-"',
+                )
+            )
+            + "\n",
+        )
+        _git(self.root, "add", "help.sh")
+        problems = cdl.check_code_file(script, cdl.tracked_paths())
+        self.assertEqual(
+            problems,
+            [
+                f"help.sh:10: broken link -> {SITE_URL}/concepts/missing/",
+                f"help.sh:11: broken link -> {SITE_URL}/concepts/untracked/",
+                f"help.sh:12: broken anchor -> {SITE_URL}/concepts/anchored/#gone",
+                f"help.sh:13: broken anchor -> {SITE_URL}/concepts/anchored/#what-next-",
+            ],
+        )
+
+    def test_published_url_in_markdown_reaches_its_site_page(self) -> None:
+        _write(self.root, cdl.SITE_CONFIG, "\n".join(SITE_CONFIG_LINES) + "\n")
+        self._track(SITE_INDEX, SITE_UNLISTED)
+        _write(self.root, "README.md", f"# root\n[unlisted]({SITE_URL}/install/unlisted/)\n")
+        self.assertEqual(self._unlinked(), [])
 
     def test_main_is_clean_once_every_citation_is_tracked(self) -> None:
         _write(self.root, MISSING, "# now present\n")
@@ -1096,6 +1222,10 @@ class RealRepoTest(unittest.TestCase):
         self.assertTrue(directories)
         self.assertTrue(pages)
         self.assertTrue(all(p.is_file() for p in pages), sorted(pages))
+
+    def test_the_site_config_still_yields_redirects(self) -> None:
+        """A reworded redirects block would break every link to a redirect route; pin what ships."""
+        self.assertIn("feedback", cdl.site_redirects())
 
     def test_every_exempt_family_still_has_members(self) -> None:
         """A family whose directory moved would exempt nothing and hide nothing; say so."""
