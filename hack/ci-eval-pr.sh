@@ -4629,6 +4629,11 @@ mkdir -p "${TWIN_WORKER_LOG_DIR}" || true
                 --all-containers --prefix --timestamps --ignore-errors --max-log-requests=10 \
                 >> "${twin_f}" 2>&1 || true ) &
           done
+      # Which runtime each scheduled pod got: namespace, pod, runtimeClassName
+      # (empty = the node's default, runc), node, and the node's sandbox label.
+      "${twin_kctl[@]}" --request-timeout=20s get pods -A -l "${twin_sel}" \
+        -o jsonpath='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.spec.runtimeClassName}{"\t"}{.spec.nodeName}{"\t"}{.spec.nodeSelector.sandbox\.gke\.io/runtime}{"\n"}{end}' 2>/dev/null \
+        | awk -F'\t' '$4 != ""' >> "${TWIN_WORKER_LOG_DIR}/pod-runtimes.tsv"
     done
     sleep 15
   done

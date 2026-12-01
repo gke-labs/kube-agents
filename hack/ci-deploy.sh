@@ -2318,6 +2318,15 @@ fi
 STEP_START=$SECONDS
 echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Deploying the kube-agents chart ==="
 
+# harness decision-run twin (never merges): sandbox the model-executing
+# workloads under gVisor when the leased cluster has the RuntimeClass, as an
+# install's default does; otherwise keep the empty pin above.
+SANDBOX_RUNTIME_CLASS=""
+if kubectl get runtimeclass gvisor >/dev/null 2>&1; then
+  SANDBOX_RUNTIME_CLASS="gvisor"
+fi
+echo "SANDBOX_RUNTIME=${SANDBOX_RUNTIME_CLASS:-runc}"
+
 # ─── 5a. Heal a poisoned release record (#1172, #2382) ─────────────────────────
 # A failed or killed prior run can leave the release record behind with no
 # deployed revision: its teardown's `helm uninstall` failed, or the teardown
@@ -2561,7 +2570,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set-string "litellm.vertex.serviceAccountAnnotations.iam\.gke\.io/gcp-service-account=${LITELLM_GSA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com" \
     --set "litellm.vertex.sessionAffinity.enabled=${EVAL_LITELLM_SESSION_AFFINITY}" \
     --set "litellm.vertex.sessionAffinity.slots=${EVAL_LITELLM_SESSION_AFFINITY_SLOTS}" \
-    --set "platformAgent.harness.experimental.shellSandbox.runtimeClassName=" \
+    --set "platformAgent.harness.experimental.shellSandbox.runtimeClassName=${SANDBOX_RUNTIME_CLASS}" \
     --set "platformAgent.harness.tuning.maxInProgress=${EVAL_KANBAN_MAX_IN_PROGRESS}" \
     ${MAX_SESSIONS_HELM_SETS[@]+"${MAX_SESSIONS_HELM_SETS[@]}"} \
     ${FRONT_DOOR_HELM_SETS[@]+"${FRONT_DOOR_HELM_SETS[@]}"} \
