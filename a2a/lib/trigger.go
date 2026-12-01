@@ -11,6 +11,11 @@ import (
 // the wire for a later source but admits nothing else yet.
 const TriggerOriginBuiltin = "builtin"
 
+// TriggerOriginUser is a user schedule's submission (#5624, Track 7): its
+// run goes at its creator's tier and binds no trigger to its grant, so it is
+// a submission's origin only (ValidateTriggerSubmit), never a trigger's.
+const TriggerOriginUser = "user"
+
 // triggerScheduleSource is the source whose triggers name a schedule, and the
 // only one that may bind a report stream.
 const triggerScheduleSource = "schedule"
