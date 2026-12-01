@@ -52,9 +52,9 @@ var manifestsLog = logf.Log.WithName("platformagent-manifests")
 
 const (
 	// kindLocation is the spec.harness.location a kind install sets (with
-	// "kind" for projectId and clusterName as well). No GKE location looks like
-	// this. It means: there is no GKE cluster to fetch credentials for, use the
-	// cluster the pod runs in.
+	// "kind" for projectId as well). No GKE location looks like this. It means:
+	// there is no GKE cluster to fetch credentials for, use the cluster the pod
+	// runs in.
 	kindLocation = "kind"
 	// inClusterContextName is the kubectl context the credential proxy and the
 	// agent use on kind.
@@ -91,8 +91,9 @@ const (
 	// it admits from that limit, so the limit is the CR's knob and the admitted
 	// count follows it; the two caps stay the operator's constants, and a CR
 	// override of either would detach them from the limit again.
-	credentialProxyMaxOutputBytes        = "8388608"
-	credentialProxyMaxConcurrentCommands = "8"
+	credentialProxyMaxOutputBytes           = "8388608"
+	credentialProxyMaxConcurrentCommands    = "8"
+	credentialProxyMaxConcurrentCommandsEnv = "CREDENTIAL_PROXY_MAX_CONCURRENT_COMMANDS" // #nosec G101 -- Environment variable name, not a credential
 	// hermesHomeMode is what HERMES_HOME_MODE carries into every container that runs
 	// Hermes against the agent PVC. Octal, and read by Hermes as such. See the comment
 	// on the HERMES_HOME_MODE env var for why 0700 does not work here and why a chmod
@@ -188,10 +189,12 @@ const (
 	dataVolumeBaseSize       = "8Gi"
 	perClusterProfileStorage = "400Mi"
 	credentialProxyPort      = 8765
-	// The Chat consumers' broker env: the project id both carry, the legacy
-	// consumer's subscription name, and the fully qualified subscription
-	// form both consumers' env carries.
+	// The Chat consumers' broker env: the project id both carry, the optional
+	// service account email the broker impersonates for cross-project Chat,
+	// the legacy consumer's subscription name, and the fully qualified
+	// subscription form both consumers' env carries.
 	googleChatProjectIDEnvVar          = "GOOGLE_CHAT_PROJECT_ID"
+	googleChatServiceAccountEnvVar     = "GOOGLE_CHAT_SERVICE_ACCOUNT"
 	legacyGoogleChatSubscriptionEnvVar = "GOOGLE_CHAT_SUBSCRIPTION_NAME"
 	googleChatSubscriptionFormat       = "projects/%s/subscriptions/%s"
 	// credentialProxyMetricsPort is the broker's metrics-only listener, beside
@@ -343,6 +346,16 @@ const (
 	driftDetectorClusterNameEnv    = "DRIFT_DETECTOR_CLUSTER_NAME"
 	driftDetectorSubscriptionEnv   = "DRIFT_DETECTOR_SUBSCRIPTION"
 	driftDetectorGitopsManagersEnv = "DRIFT_DETECTOR_GITOPS_MANAGERS"
+	driftDetectorOwnReleaseEnv     = "DRIFT_DETECTOR_OWN_RELEASE"
+
+	// helmReleaseNameAnnotation is, with helmReleaseNamespaceAnnotation, what
+	// Helm stamps on the PlatformAgent it renders; the two name the release
+	// the detector is told is the install's own.
+	helmReleaseNameAnnotation = "meta.helm.sh/release-name"
+
+	// driftDetectorOwnReleaseSeparator joins namespace and name in
+	// DRIFT_DETECTOR_OWN_RELEASE, as the detector's --own-release splits them.
+	driftDetectorOwnReleaseSeparator = "/"
 
 	// driftDetectorProjectNumberDigits is the character set a GCP project number
 	// is made of, and the whole of the test for one: a project ID must start with
@@ -635,6 +648,12 @@ func renderScopeJSON(agent *agentv1alpha1.PlatformAgent) string {
 
 // buildConfigMap generates the ConfigMap manifest containing config.yaml
 func buildConfigMap(agent *agentv1alpha1.PlatformAgent, agentPlugins []*agentv1alpha1.AgentPlugin) *corev1.ConfigMap {
+	return buildConfigMapWith(agent, agentPlugins, agentPlaceholderAPIKey)
+}
+
+// buildConfigMapWith is buildConfigMap with the managed config's
+// model.api_key set to apiKey (renderConfigYAMLWith).
+func buildConfigMapWith(agent *agentv1alpha1.PlatformAgent, agentPlugins []*agentv1alpha1.AgentPlugin, apiKey string) *corev1.ConfigMap {
 	return &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: "v1",
@@ -644,7 +663,7 @@ func buildConfigMap(agent *agentv1alpha1.PlatformAgent, agentPlugins []*agentv1a
 			Name:      agent.Name + "-config",
 			Namespace: agent.Namespace,
 		},
-		Data: buildConfigMapData(agent, agentPlugins),
+		Data: buildConfigMapDataWith(agent, agentPlugins, apiKey),
 	}
 }
 
@@ -676,8 +695,14 @@ func buildConfigMap(agent *agentv1alpha1.PlatformAgent, agentPlugins []*agentv1a
 // agent could still repoint its own model endpoint and keep that across restarts. Hence
 // the split: immutable keys are pinned, mutable operator-owned keys are merged.
 func buildConfigMapData(agent *agentv1alpha1.PlatformAgent, agentPlugins []*agentv1alpha1.AgentPlugin) map[string]string {
+	return buildConfigMapDataWith(agent, agentPlugins, agentPlaceholderAPIKey)
+}
+
+// buildConfigMapDataWith is buildConfigMapData with the managed config's
+// model.api_key set to apiKey.
+func buildConfigMapDataWith(agent *agentv1alpha1.PlatformAgent, agentPlugins []*agentv1alpha1.AgentPlugin, apiKey string) map[string]string {
 	data := map[string]string{
-		managedConfigKey:  renderConfigYAML(agent, agentPlugins),
+		managedConfigKey:  renderConfigYAMLWith(agent, agentPlugins, apiKey),
 		managedEnvKey:     renderManagedEnvForPlugins(agent, agentPlugins),
 		"leader_elect.py": leaderElectScript,
 	}
@@ -1058,6 +1083,7 @@ var DefaultBuiltInPlugins = []string{
 	"pr_opened",
 	"chat_metrics",
 	"eval_run_tag",
+	"model_identity",
 }
 
 // pluginNamePattern mirrors the CEL rule on AgentPlugin.metadata.name. The name becomes
@@ -2269,7 +2295,22 @@ type managedDatabaseConfig struct {
 	JournalMode string `json:"journal_mode"`
 }
 
+// managedSecurityConfig is the `security` block rendered into the managed scope.
+// Every required dependency ships in the sealed image, so Hermes' runtime
+// package downloads (`tools/lazy_deps.py` into /opt/data/lazy-packages) are
+// pinned off unconditionally without exposing a Hermes-specific CRD knob.
+type managedSecurityConfig struct {
+	AllowLazyInstalls bool `json:"allow_lazy_installs"`
+}
+
 func renderConfigYAML(agent *agentv1alpha1.PlatformAgent, agentPlugins []*agentv1alpha1.AgentPlugin) string {
+	return renderConfigYAMLWith(agent, agentPlugins, agentPlaceholderAPIKey)
+}
+
+// renderConfigYAMLWith is renderConfigYAML with model.api_key set to apiKey:
+// the placeholder, or agentInferenceKeyConfigRef once the agent sends its
+// inference gateway key (reconcileConfigMap).
+func renderConfigYAMLWith(agent *agentv1alpha1.PlatformAgent, agentPlugins []*agentv1alpha1.AgentPlugin, apiKey string) string {
 	agentPlugins = filterValidAgentPlugins(agentPlugins)
 
 	cfg := struct {
@@ -2357,6 +2398,11 @@ func renderConfigYAML(agent *agentv1alpha1.PlatformAgent, agentPlugins []*agentv
 		// its own retention would keep conversation history past the period the
 		// install promises to delete it after.
 		Sessions managedSessionsConfig `json:"sessions"`
+		// Security pins Hermes' `security.allow_lazy_installs` to false unconditionally.
+		// Every required dependency ships in the sealed image, so no profile needs
+		// runtime PyPI downloads into /opt/data/lazy-packages and no Hermes-specific
+		// CRD knob is exposed. No omitempty so `false` is always rendered and pinned.
+		Security managedSecurityConfig `json:"security"`
 	}{}
 
 	// Model. The endpoint every profile in the pod reasons through, and the setting
@@ -2365,7 +2411,7 @@ func renderConfigYAML(agent *agentv1alpha1.PlatformAgent, agentPlugins []*agentv
 	cfg.Model.Default = agentModelName
 	cfg.Model.Model = agentModelName
 	cfg.Model.BaseURL = fmt.Sprintf("http://%s.%s.svc.cluster.local/v1", inferenceGatewayServiceName, agent.Namespace)
-	cfg.Model.APIKey = "none"
+	cfg.Model.APIKey = apiKey
 	// What `provider: custom` against a non-OpenAI base_url already resolves to
 	// (_resolve_plain_custom_api_mode in hermes_cli/runtime_provider.py), so this
 	// changes no behaviour — it only makes the value one the agent cannot rewrite.
@@ -2436,6 +2482,10 @@ func renderConfigYAML(agent *agentv1alpha1.PlatformAgent, agentPlugins []*agentv
 	// reconcile.
 	cfg.Kanban.Admission = resolveKanbanAdmission(agent)
 	cfg.Sessions = managedSessionsConfig{AutoPrune: true, RetentionDays: resolveSessionRetentionDays(agent)}
+	// Security. Pin runtime package downloads off across every profile: every
+	// required dependency ships in the sealed image, and pinning this directly
+	// avoids exposing a Hermes-specific CRD knob.
+	cfg.Security = managedSecurityConfig{AllowLazyInstalls: false}
 
 	cfg.Display.Platforms = map[string]map[string]any{}
 
@@ -2852,6 +2902,10 @@ type renderOptions struct {
 	// PlatformAgent in `mode: next`. Empty when no optional profiles are bound,
 	// so the zero value renders byte-identical manifests.
 	enabledProfiles []string
+	// inferenceKeys is the classes whose callers this pass gives their
+	// inference gateway key (inference_key_callers.go). The zero value gives
+	// none, so it renders the agent as an install without keys.
+	inferenceKeys inferenceKeyCallers
 }
 
 const enabledProfilesEnvVar = "KUBE_AGENTS_ENABLED_PROFILES"
@@ -3742,6 +3796,15 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		Name:  "MEMORY_PROVIDER",
 		Value: resolveMemoryProvider(agent),
 	})
+	// The agent class's inference gateway key, once the gateway serves it: the
+	// managed config's model.api_key expands it (renderConfigYAMLWith), and the
+	// pod's other in-process callers read it by this name. After the plugin
+	// merge, so a plugin's entry of the same name gives way (lastWinsEnv in
+	// buildBaseContainers). The platform-agent container alone: the shell
+	// sandbox stays keyless.
+	if env, ok := opts.inferenceKeys.envVar(inferenceKeyClassAgent, agentInferenceKeyEnv); ok {
+		envVars = append(envVars, env)
+	}
 
 	var runtimeClassName *string
 	if agent.Spec.Deployment != nil && agent.Spec.Deployment.Availability != nil {
@@ -4472,6 +4535,19 @@ func driftDetectorGitopsManagers(agent *agentv1alpha1.PlatformAgent) string {
 	return ""
 }
 
+// driftDetectorOwnRelease names the Helm release that rendered this
+// PlatformAgent, as <namespace>/<name>, or "" when the CR does not carry both
+// of Helm's annotations (a kustomize or hand install) or either is not a name.
+// The detector refuses to start on a malformed value, so one is never passed.
+func driftDetectorOwnRelease(agent *agentv1alpha1.PlatformAgent) string {
+	namespace := agent.Annotations[helmReleaseNamespaceAnnotation]
+	name := agent.Annotations[helmReleaseNameAnnotation]
+	if len(validation.IsDNS1123Label(namespace)) > 0 || len(validation.IsDNS1123Subdomain(name)) > 0 {
+		return ""
+	}
+	return namespace + driftDetectorOwnReleaseSeparator + name
+}
+
 // driftDetectorHarness returns the project, location and cluster name the detector
 // is given, empty when the harness does not name them.
 //
@@ -4615,7 +4691,7 @@ func buildAgentAPIAuthSidecar(agent *agentv1alpha1.PlatformAgent, homeDir string
 	// drift-pubsub module is off, so writing these unconditionally would put the
 	// harness triple a second time on a container that does not read it — the same
 	// three values, under different names, on every credential proxy in the fleet,
-	// for a process that is not running. All six names are reserved in
+	// for a process that is not running. All seven names are reserved in
 	// mergeCredentialProxyEnv whether or not this branch writes them, so the CR
 	// cannot supply the ones this skips.
 	//
@@ -4630,6 +4706,7 @@ func buildAgentAPIAuthSidecar(agent *agentv1alpha1.PlatformAgent, homeDir string
 			corev1.EnvVar{Name: driftDetectorClusterNameEnv, Value: driftClusterName},
 			corev1.EnvVar{Name: driftDetectorSubscriptionEnv, Value: driftDetectorSubscription(agent)},
 			corev1.EnvVar{Name: driftDetectorGitopsManagersEnv, Value: driftDetectorGitopsManagers(agent)},
+			corev1.EnvVar{Name: driftDetectorOwnReleaseEnv, Value: driftDetectorOwnRelease(agent)},
 		)
 	}
 	envVars = append(envVars, corev1.EnvVar{Name: "CREDENTIAL_PROXY_ROLE", Value: "api-proxy"})
@@ -4892,10 +4969,12 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 		// rendered env, so believe it over this paragraph if they ever
 		// disagree.
 		{Name: "CREDENTIAL_PROXY_MAX_OUTPUT_BYTES", Value: credentialProxyMaxOutputBytes},
-		// The most brokered commands that run at once; the child memory budget
-		// decides how many of them the limit admits. The broker's own default
-		// is the same figure; setting it here is what makes it the operator's.
-		{Name: "CREDENTIAL_PROXY_MAX_CONCURRENT_COMMANDS", Value: credentialProxyMaxConcurrentCommands},
+		// The most brokered commands that run at once: default/fixed profiles
+		// stay pinned at 8, while sizingProfile=auto steps 8 small, 12 medium,
+		// 16 fleet; the child memory budget further caps admission if a custom
+		// override lowers memory. Setting it here pins it as the operator's
+		// value rather than an overridable spec.deployment.env key.
+		{Name: credentialProxyMaxConcurrentCommandsEnv, Value: credentialProxySlotCapForAgent(agent, renderedSizingTier(agent))},
 		// The container's own memory limit, for the broker's child memory
 		// budget. See credentialProxyMemoryLimitEnv for why it is a
 		// resourceFieldRef and why it is reserved.
@@ -4934,6 +5013,15 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 	// credentialProxyStateLimitEnv for why they are values and why reserved;
 	// in the managed set, so the merge below reserves both names.
 	envVars = append(envVars, credentialProxyVolumeLimitEnv(agent)...)
+	// The kubectl cost tier, for the broker's kubectl cost gate: a brokered
+	// cluster-wide read reserves its profiled peak from this column of the
+	// cost table, beside the output cap above in the child memory budget's
+	// terms. Normalised as the shell sandbox's copy is (kubectlCostTier),
+	// and reserved in mergeCredentialProxyEnv, so a value the normalisation
+	// refuses never reaches the broker raw.
+	if tier, ok := kubectlCostTier(agent); ok {
+		envVars = append(envVars, corev1.EnvVar{Name: envKubectlCostTier, Value: tier})
+	}
 	// Set in both directions, deliberately. The broker's own default is off, so
 	// the "0" changes nothing on its own — what it buys is that the credential
 	// mode an install is in can be read off the Deployment rather than inferred
@@ -4983,8 +5071,9 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 		envVars = append(envVars, corev1.EnvVar{Name: watcherSubscriptionEnvVar, Value: watcherPubsubSubscription(agent)})
 	}
 	if a2aSessionClusterViewEnabled(agent) {
-		// The session pods' audience. Rendered only with the flag, so a
-		// broker on an install without it has no session role to confer
+		// The session pods' audience. Rendered only under the session pods'
+		// cluster view (the session route's default, or the operator's flag),
+		// so a broker on an install without it has no session role to confer
 		// and a stray session token is "another audience", 401.
 		envVars = append(envVars,
 			corev1.EnvVar{Name: "CREDENTIAL_PROXY_SESSION_AUDIENCE", Value: credentialProxySessionAudience},
@@ -5061,6 +5150,9 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 		if gchat := integration.GoogleChat; googleChatEnabled(agent) {
 			subscription := fmt.Sprintf(googleChatSubscriptionFormat, gchat.ProjectID, gchat.SubscriptionName)
 			envVars = append(envVars, corev1.EnvVar{Name: googleChatProjectIDEnvVar, Value: gchat.ProjectID})
+			if sa := strings.TrimSpace(gchat.ServiceAccountEmail); sa != "" {
+				envVars = append(envVars, corev1.EnvVar{Name: googleChatServiceAccountEnvVar, Value: sa})
+			}
 			if a2aChatArmed(agent) {
 				// The next stack takes Chat: the install's one subscription
 				// goes to the A2A relay instance and the legacy instance is
@@ -5114,6 +5206,10 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 			if teams.TenantId != "" {
 				envVars = append(envVars, corev1.EnvVar{Name: "TEAMS_TENANT_ID", Value: teams.TenantId})
 			}
+			// The inbound receiver's audience and caller binding, while it runs
+			// (platformagent_teams_inbound.go): the one caller of the Teams
+			// intake that is not a chat consumer.
+			envVars = append(envVars, teamsInboundBrokerEnv(agent)...)
 		}
 	}
 	// Rendered here, in the broker's managed env and nowhere else: the broker
@@ -5130,8 +5226,17 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 	// configs (platformagent_pubsub_relay.go). Absent when no plugin configures
 	// a Pub/Sub platform, and the broker refuses every relayed Pub/Sub call.
 	envVars = append(envVars, platformPubsubEnv(pluginPubsubSubscriptions(agent, agentPlugins))...)
+	// The outbound proxy (spec.proxy). With one set, no literal proxy entry
+	// of spec.deployment.env passes, whichever of the six names it has: a
+	// literal HTTP_PROXY beside spec.proxy's HTTPS pair would be a second
+	// proxy, with spec.proxy's NO_PROXY applied to it.
+	envVars = append(envVars, proxyEnv(agent)...)
 	if agent.Spec.Deployment != nil {
-		envVars = mergeCredentialProxyEnv(envVars, agent.Spec.Deployment.Env)
+		custom := agent.Spec.Deployment.Env
+		if proxyConfigured(agent) {
+			custom = withoutProxyEnv(custom)
+		}
+		envVars = mergeCredentialProxyEnv(envVars, custom)
 	}
 	return envVars
 }
@@ -5212,6 +5317,10 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// the a2a-chat role. Rendered only while a relay is armed, so reserved
 		// by name.
 		credentialProxyA2AChatCallersEnvVar,
+		// The Teams inbound receiver's audience and callers: one that could
+		// set them would choose who may post onto the Teams queue.
+		credentialProxyTeamsInboundAudienceEnvVar,
+		credentialProxyTeamsInboundCallersEnvVar,
 		// The report reader's audience, callers and the gateway's pair
 		// (a2a_report_reader.go, a2aReportsEnvNames).
 		credentialProxyA2AReportsAudienceEnvVar,
@@ -5236,13 +5345,17 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// And one that could set the MCP callers could unbind the MCP
 		// ServiceAccount from its audience, or bind another to it.
 		credentialProxyMCPCallersEnvVar,
-		// The scope role's three: one that could set the audience or the
-		// callers would decide who holds the scope role, and one that could
+		// The scope role's four: one that could set the audience or the
+		// callers would decide who holds the scope role, one that could
 		// set the file would choose the declaration that bounds its
-		// arguments.
+		// arguments, and one that could set the management project would
+		// add a project its `clusters list` takes.
 		credentialProxyScopeAudienceEnvVar,
 		credentialProxyScopeCallersEnvVar,
 		credentialProxyScopeFileEnvVar,
+		credentialProxyScopeManagementProjectEnvVar,
+		// One that could set the hold file would lift an operator's hold.
+		credentialProxyHoldFileEnvVar,
 		credentialProxyCuratorAudienceEnvVar,
 		credentialProxyCuratorCallersEnvVar,
 		a2aMCPBrokerURLEnvVar,
@@ -5276,6 +5389,8 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// that set it would open the relay to whatever the broker's
 		// credential can pull.
 		platformPubsubSubscriptionsEnvVar,
+		googleChatProjectIDEnvVar,
+		googleChatServiceAccountEnvVar,
 		"A2A_GOOGLE_CHAT_SUBSCRIPTION_NAME",
 		// And the legacy subscription name by name, not only as a managed
 		// name: under next with Chat the render no longer sets it, and a
@@ -5313,6 +5428,10 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// what still holds when that happens.
 		"CREDENTIAL_PROXY_ENFORCE_READ_ONLY",
 		"CREDENTIAL_PROXY_MAX_OUTPUT_BYTES",
+		// In `managed` only when spec.deployment.env names a tier the
+		// normalisation keeps (kubectlCostTier); reserved by name so a
+		// valueFrom or an unnormalised literal never reaches the broker.
+		envKubectlCostTier,
 		"CREDENTIAL_PROXY_MAX_REQUEST_BYTES",
 		"CREDENTIAL_PROXY_POLICY",
 		// Both port variables are in the broker's `managed` (buildCredentialProxyEnv)
@@ -5344,7 +5463,7 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		"CREDENTIAL_PROXY_TIMEOUT_SECONDS",
 		"CREDENTIAL_PROXY_UNIX_SOCKET",
 		"CREDENTIAL_PROXY_WORKSPACE_ROOT",
-		// These ten are appended by buildAgentAPIAuthSidecar after this merge
+		// These eleven are appended by buildAgentAPIAuthSidecar after this merge
 		// runs, so none is in `managed` above and none reserves its own name.
 		// Without them here a same-named entry in spec.deployment.env is kept
 		// and the operator's is appended alongside it — two entries with one
@@ -5361,7 +5480,8 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		driftDetectorClusterNameEnv,
 		driftDetectorSubscriptionEnv,
 		driftDetectorGitopsManagersEnv,
-		// Not every DRIFT_DETECTOR_* name belongs on this list, and the six
+		driftDetectorOwnReleaseEnv,
+		// Not every DRIFT_DETECTOR_* name belongs on this list, and the seven
 		// above are not here for being drift variables. They are here because
 		// buildAgentAPIAuthSidecar appends each one after this merge, so an
 		// unreserved name would duplicate and stall the apply, as the note
@@ -5379,10 +5499,14 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 	} {
 		reserved[name] = struct{}{}
 	}
-	// The audit-report store's names (auditReportStoreEnvNames).
+	// The audit-report store's names (auditReportStoreEnvNames) and broker
+	// active-standby control env vars.
 	for _, name := range auditReportStoreEnvNames {
 		reserved[name] = struct{}{}
 	}
+	reserved[credentialProxyStandbyEnv] = struct{}{}
+	reserved[credentialProxyControlFileEnv] = struct{}{}
+	reserved[credentialProxyPeerHealthURLEnv] = struct{}{}
 
 	result := append([]corev1.EnvVar{}, managed...)
 	for _, env := range custom {
@@ -5980,6 +6104,11 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 	if platformFrontDoorEnabled(agent) {
 		frontDoorProfile = platformProfileName
 	}
+	// On the gateway container, which owns the shared-state setup: that is where the
+	// entrypoint merges the Platform Agent's cron roster and applies this. The hermes-bridge
+	// sidecar copies this container's env and so carries it too, unread; the dashboard
+	// sidecar, which runs the entrypoint without the setup, does not.
+	gatewayEnvVars = append(gatewayEnvVars, builtinSchedulesEnv(agent))
 	gatewayEnvVars = append(gatewayEnvVars, corev1.EnvVar{
 		Name:  gatewayProfileEnvVar,
 		Value: frontDoorProfile,
@@ -7472,25 +7601,7 @@ func buildNetworkPolicy(agent *agentv1alpha1.PlatformAgent, apiCIDRs []string, p
 	// Note: When FQDNNetworkPolicy is enabled on Dataplane V2, this open IPBlock is omitted
 	// so domain-level filtering is strictly enforced by FQDNNetworkPolicy.
 	if !fqdnEnabled {
-		egressRules = append(egressRules, networkingv1.NetworkPolicyEgressRule{
-			Ports: []networkingv1.NetworkPolicyPort{
-				{Protocol: &tcp, Port: ptr.To(intstr.FromInt32(443))},
-			},
-			To: []networkingv1.NetworkPolicyPeer{
-				{
-					IPBlock: &networkingv1.IPBlock{
-						CIDR:   "0.0.0.0/0",
-						Except: []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16"},
-					},
-				},
-				{
-					IPBlock: &networkingv1.IPBlock{
-						CIDR:   "::/0",
-						Except: []string{"fc00::/7", "fe80::/10", "ff00::/8"},
-					},
-				},
-			},
-		})
+		egressRules = append(egressRules, publicHTTPSEgressRule())
 	}
 
 	// 8. GKE Managed OpenTelemetry Collector (Trace Export). Skipped when the agent is

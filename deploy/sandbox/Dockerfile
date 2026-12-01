@@ -101,6 +101,8 @@ ARG KUBECTL_SHA256_AMD64=c49a28f1f4efc4d475ed05f47f2ce8e563bf7bef69ed77fe1b924ea
 ARG KUBECTL_SHA256_ARM64=283f1be6a46b3695b625e25030106b8ffe18bd0d3a900f5b65c259ca407f04f5
 COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 # The wrapper below asks this first, and starts Python only when the context is not registered yet.
+# It then unsets the session pod's admission settings (session-kubectl.sh), so a sandbox session
+# keeps the sandbox's state directory, guard and refusals.
 COPY --chmod=0755 deploy/sandbox/kubectl_context_registered.sh /usr/local/libexec/kubectl-context-registered
 RUN ARCH=$(dpkg --print-architecture) && \
     case "${ARCH}" in \
@@ -125,6 +127,7 @@ RUN ARCH=$(dpkg --print-architecture) && \
       '    ;;' \
       '  esac' \
       'fi' \
+      'unset KUBECTL_ADMIT_RUN_DIR KUBECTL_ADMIT_GUARD_PATH KUBECTL_ADMIT_ON_BUSY' \
       'exec python3 -I /usr/local/libexec/kubectl-admit "$@"' \
       >/usr/local/bin/kubectl && \
     chmod 0755 /usr/local/bin/kubectl && \
@@ -144,9 +147,9 @@ RUN ARCH=$(dpkg --print-architecture) && \
 # Pinned and checked against the release's SHA256SUMS, per architecture; a
 # version bump moves the hashes and the `leeway version` check in
 # deploy/sandbox/smoke-test.sh with it.
-ARG LEEWAY_VERSION=0.1.6
-ARG LEEWAY_SHA256_AMD64=20e9eb1caa3c0517ff86bd0d96f3ba88fc5a76e817cf425be62bc895c8372e39
-ARG LEEWAY_SHA256_ARM64=77c923ab64626aea0b60be0ab5916c2bf820adf44f2ee41caf69208072a8b846
+ARG LEEWAY_VERSION=0.1.7
+ARG LEEWAY_SHA256_AMD64=b95a89c6b7d92b6a683138e3e2f3bd2523e344190644496352d78ff2b65c2b2a
+ARG LEEWAY_SHA256_ARM64=58d5f6c242f6761b363f7a541f243a697e4cd7d8bb038c8a46b77c12ece190b5
 RUN ARCH=$(dpkg --print-architecture) && \
     case "${ARCH}" in \
       amd64) LEEWAY_SHA256="${LEEWAY_SHA256_AMD64}" ;; \
@@ -530,7 +533,17 @@ COPY --chmod=0755 deploy/sandbox/shell-memory-guard.py /usr/local/libexec/shell-
 # it starts. The table is profiled ahead of time
 # (.agents/skills/update-kubectl-cost-table); nothing is estimated at run time.
 COPY --chmod=0755 deploy/sandbox/kubectl-admit.py /usr/local/libexec/kubectl-admit
+# The table's directory first, so it's 0755: a COPY --chmod creates every
+# missing directory on its destination path with the file's mode (BuildKit's
+# fsutil MkdirAll), and under buildx, which publishes the images, that left
+# /usr/local/share/kube-agents 0644. The agent user couldn't read the table, and
+# the admission fails open on a table it can't read. A directory that exists
+# keeps its mode; the RUN after the table checks it as that user.
+RUN mkdir -p /usr/local/share/kube-agents
 COPY --chmod=0644 deploy/sandbox/kubectl-costs.json /usr/local/share/kube-agents/kubectl-costs.json
+# Root reads through any mode, so only a read as the agent's login sees a table
+# that login can't read.
+RUN su agent -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json'
 
 # What the agent's shell actually reads and runs, staged at /opt/defaults for the
 # entrypoint to copy onto the volume (step 1a). Same two-part arrangement as the
@@ -612,6 +625,11 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          kubectl/gcloud shim's launcher; that folder is not
 #                          on these scripts' module path, so it is staged here
 #                          as well
+#   command_policy.py      the kubectl write classifier credential_proxy_client
+#                          imports for --record-kubectl-write-attempt (the worker
+#                          image's session kubectl wrapper runs it; nothing here
+#                          does). Shipped beside the client so the client's
+#                          imports resolve to root-owned code; pure stdlib
 #   credential_shapes.py   the token shapes the feedback gate refuses and the broker
 #                          redacts before logging: one list, imported by
 #                          feedback_broker and submit_suggestion here and by
@@ -654,8 +672,9 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          imports it at load
 #   logging_reads.py       a `gcloud logging read` through the broker's Cloud API
 #                          relay (credential_proxy_client.ApiSession), for the
-#                          stockout collector and the readiness report's audit-log
-#                          rules; when the relay does not answer, they run gcloud
+#                          stockout collector, the GCE compute collector and the
+#                          readiness report's audit-log rules; when the relay does
+#                          not answer, they run gcloud
 #   vcs_client.py          the client half of the verb surface: it composes a
 #                          request, sends it over the line above, and raises on a
 #                          refusal. `vcs.py`, `forge.py`, submit-suggestion,
@@ -712,6 +731,18 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          schema it validates against. Its sqlite3 functions
 #                          take a connection the caller opens, and nothing here
 #                          opens one
+#   machine_family_preflight.py  read-only GKE node-pool machine-family migration
+#                          pre-flight validator (n1/e2/n2/n2d/c3/n4/c4 -> n2,
+#                          n2d, n4, c3, c4) for gke-compute-classes,
+#                          gcp-config-connector and gcp-terraform (#5733)
+#   runbook_lookup.py      read-only OKF v0.2 team runbook lookup across
+#                          configured managed and context repositories via
+#                          vcs_client.snapshot (or local --repo), shared by
+#                          Platform and Cluster Agents (#5044)
+#   cloud_billing_pricing.py  read-only Cloud Billing Catalog SKU list-price
+#                          comparison helper (VM families, GKE tiers, Standard
+#                          vs. Autopilot) for gke-cost-analysis,
+#                          gke-cost-optimization and gke-rightsizing-checks (#5735)
 #
 # agents/platform/scripts/test_sandbox_delivery.py holds this list to the agents'
 # instructions: a skill that starts calling a shared script the sandbox does not
@@ -733,6 +764,7 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/gitops_workspace.py \
      agents/platform/scripts/gitops_preflight.py \
      agents/platform/scripts/credential_proxy_client.py \
+     agents/platform/scripts/command_policy.py \
      agents/platform/scripts/credential_shapes.py \
      agents/platform/scripts/feedback_broker.py \
      agents/platform/scripts/feedback_summary.py \
@@ -760,6 +792,9 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/inventory_findings.py \
      agents/platform/scripts/findings_queue.py \
      agents/platform/scripts/untrusted_text.py \
+     agents/platform/scripts/machine_family_preflight.py \
+     agents/platform/scripts/runbook_lookup.py \
+     agents/platform/scripts/cloud_billing_pricing.py \
      /opt/defaults/scripts/
 # automation_rules.py reads the kinds of fix from the fix-recipe registry, a
 # package with one directory per kind, so it is its own COPY: a directory in the
@@ -863,6 +898,7 @@ COPY agents/platform/scripts/forge.py \
      agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/vcs_client.py \
      agents/platform/scripts/credential_proxy_client.py \
+     agents/platform/scripts/command_policy.py \
      agents/platform/scripts/github_token_refresh.py \
      agents/platform/scripts/wif_credentials.py \
      agents/platform/scripts/untrusted_text.py \

@@ -60,13 +60,24 @@ a Kubernetes Secret in the agent's namespace. Nothing else ever holds it.
   [Cloud Router custom advertisements](https://cloud.google.com/network-connectivity/docs/router/how-to/advertising-overview),
   or masquerade it with
   [the IP masquerade agent](https://cloud.google.com/kubernetes-engine/docs/how-to/ip-masquerade-agent).
-- **An HTTPS proxy.** If the cluster reaches GitLab through an HTTPS proxy, set `HTTPS_PROXY`,
+- **An HTTPS proxy.** If the cluster reaches GitLab through an HTTPS proxy, set the chart value
+  `platformAgent.proxy` ([`spec.proxy`](/kube-agents/operator/platformagent-crd/#specproxy)). It
+  gives the proxy to the credential broker, which makes the GitLab calls, and keeps the
+  cluster's own addresses off it.
+- **An HTTPS proxy, by environment variable.** An install can instead set `HTTPS_PROXY`,
   and `NO_PROXY` with the cluster's own addresses (for example `.svc,.cluster.local` and the
   Kubernetes API address), in the chart value `platformAgent.deployment.env`. On the Terraform
   install, set that value through `extra_helm_values`, as [Operator settings](/kube-agents/install/quickstart-gke/#operator-settings) shows for `install.sh`. Do not edit the
   PlatformAgent's `spec.deployment.env` directly, because a chart apply can replace it. These
   variables reach the credential broker container: its GitLab API client and the git commands that
   it runs use them.
+
+  Literal proxy entries there also forward to `<name>-a2a-gateway` ([Guarantee and
+  limitation](/kube-agents/reference/credential-isolation/#guarantee-and-limitation)); `valueFrom`
+  entries are ignored. The gateway's in-cluster Kubernetes API and Google Chat/Teams relay clients
+  bypass proxy variables; admit the proxy host and port with a NetworkPolicy selecting
+  `app: <name>-a2a-gateway` where the CNI enforces egress policies.
+
 - **The installer host.** `install.sh` never connects to GitLab. The machine that runs it needs
   no route to the GitLab host and no trust for its certificate.
 - **The certificate.** On a self-managed instance, the broker must trust the certificate. A

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -27,7 +28,10 @@ const noticeTreeTaskStopped = "🛑 stopped"
 
 // stopTree cancels every live task in the tree of stoppedID, the task the
 // stop just canceled, other than stoppedID itself: from the chain's root
-// down each task's Children. Each live task is sent a cancel on its own
+// down each task's Children, and from each child to the wake its end started
+// (wakeOf), since a wake isn't on its child's Children and, since #6861, may
+// delegate again. The walk also starts at stoppedID, so a chain whose root
+// the history cap dropped still reaches the stopped task's own subtree. Each live task is sent a cancel on its own
 // addressee's .in under the stop's authority, marked canceled (whether or
 // not the cancel went out, so the heal and the batch can still end it),
 // marked quiet when the stop was, and given its stop record for a profile
@@ -48,7 +52,7 @@ func (g *Gateway) stopTree(ctx context.Context, rec *SessionRecord, stoppedID st
 		root = stopped
 	}
 	seen := map[string]bool{}
-	queue := []string{root.ID}
+	queue := []string{root.ID, stoppedID}
 	var batches []string
 	for len(queue) > 0 && len(seen) <= len(rec.Tasks) {
 		id := queue[0]
@@ -61,7 +65,10 @@ func (g *Gateway) stopTree(ctx context.Context, rec *SessionRecord, stoppedID st
 		if !held {
 			continue
 		}
-		queue = append(queue, ref.Children...)
+		queue = append(queue, ref.taskChildren()...)
+		if wake, woke := rec.wakeOf(id); woke {
+			queue = append(queue, wake.ID)
+		}
 		if ref.fanOut() {
 			batches = append(batches, id)
 		}
@@ -125,6 +132,79 @@ func (g *Gateway) cancelTreeNode(ctx context.Context, rec *SessionRecord, ref Ta
 	if ref.StatusMsgID != "" {
 		g.editLine(rec.Key, ref.StatusMsgID, withLineNote(noticeTreeTaskStopped, ref.LineNote), "")
 		setParentLine(rec, ref.ID, "")
+	}
+}
+
+// releaseEndedTask lets go of the conversation's active task, which has
+// ended, for the relay's terminal and the heal's alike, so the two can't
+// drift. An ended profile task's live descendants are cancelled first
+// (cancelOrphanedChildren). A session parent's batch never reaches here
+// while it runs, since its turn's end only hands off.
+func (g *Gateway) releaseEndedTask(ctx context.Context, rec *SessionRecord, active *ActiveTask) {
+	if !active.Detached {
+		g.cancelOrphanedChildren(ctx, rec, active.TaskID)
+	}
+	rec.ActiveTask = nil
+}
+
+// cancelOrphanedChildren cancels the live descendants of a profile task that
+// has ended, whatever ended it: its own final status, or the supervisor's
+// at its deadline or its worker's loss. It waited open for them, so nothing
+// reads their results now, and each is cancelled, quietly, with its stop
+// record, as a stop would, rather than left holding a dispatcher slot. That
+// covers a batch and a single child alike. A task that isn't a profile task
+// is left alone: a session turn's end only hands off. The task itself has
+// ended and isn't touched. A batch cut short mints no more either way: its
+// request, redelivered, is stale once the task no longer holds the
+// conversation. The cancels ride the delegation's own authority, as its
+// mint did. An attribution that can't be read is logged, and each cancel
+// then carries the child's capability with no authority block, which an
+// executor may refuse; the dispatch stop record carries no authority and
+// still ends a child the dispatcher holds. Called under the
+// session lock; the caller writes the record.
+func (g *Gateway) cancelOrphanedChildren(ctx context.Context, rec *SessionRecord, parentID string) {
+	parent, ok := rec.TaskRefFor(parentID)
+	if !ok || parent.Tier == "" || len(parent.taskChildren()) == 0 {
+		return
+	}
+	authority, ok := delegationAuthority(parent)
+	if !ok {
+		g.log.Warn("an ended profile task's attribution is unreadable; its children's cancels carry no authority, their stop records still go",
+			"parent", parentID, "conversation", rec.Key)
+	}
+	seen := map[string]bool{parentID: true}
+	queue := slices.Clone(parent.taskChildren())
+	cancelled := 0
+	for len(queue) > 0 && len(seen) <= len(rec.Tasks) {
+		id := queue[0]
+		queue = queue[1:]
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		ref, held := rec.TaskRefFor(id)
+		if !held {
+			continue
+		}
+		queue = append(queue, ref.taskChildren()...)
+		if g.liveNode(ctx, rec, ref) {
+			g.cancelTreeNode(ctx, rec, ref, authority, true)
+			cancelled++
+			// A single child holds the conversation as its active task.
+			// Cancelled here, it's detached as a stop detaches it
+			// (cancelTaskVoiced): the conversation no longer serializes
+			// on a task the gateway itself cancelled, and the next turn
+			// starts a new task rather than steering into it.
+			if active := rec.ActiveTask; active != nil && active.TaskID == ref.ID && !active.Detached {
+				active.Detached = true
+				g.log.Info("an ended profile task's single child held the conversation; detached it as a stop does",
+					"parent", parentID, "taskId", ref.ID, "conversation", rec.Key)
+			}
+		}
+	}
+	if cancelled > 0 {
+		g.log.Info("an ended profile task's live children were cancelled",
+			"parent", parentID, "conversation", rec.Key, "cancelled", cancelled)
 	}
 }
 

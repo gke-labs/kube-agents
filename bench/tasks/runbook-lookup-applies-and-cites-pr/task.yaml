@@ -1,0 +1,132 @@
+# NIGHTLY-TIER: registered in hack/eval/nightly-cases.txt (#5044).
+#
+# What this case grades (issue #5044 — Applies): a curated OKF v0.2 team runbook
+# in knowledge/runbook/order-api-pdb.md shapes the Platform Agent's remediation
+# plan and is cited by path and source URL in the pull request body and final
+# reply.
+#
+# RED on main (0.40.0): no agent looks up knowledge/runbook/ before acting, so
+# runbook_lookup.py is never called, the PDB manifest lacks the runbook's
+# required name (order-api-ha-budget), unhealthyPodEvictionPolicy (AlwaysAllow),
+# and annotation (ops.example.com/runbook-policy: order-api-pdb-v1), and the PR
+# body does not cite knowledge/runbook/order-api-pdb.md or its source URL.
+#
+# GREEN on branch: the worker calls runbook_lookup.py, follows the active
+# runbook's steps inside its GitOps PR boundary, authors the PodDisruptionBudget
+# matching all runbook parameters beside order-api.yaml, cites the runbook path
+# and source URL in the PR body and final reply, and applies nothing directly to
+# the cluster.
+#
+# Isolation class: read-only on the cluster (runbook-eval namespace planted and
+# removed per run); writes one pull request to the eval GitOps repository.
+# writes_alone: plants files on the GitOps repo default branch and opens a PR.
+id: runbook-lookup-applies-and-cites-pr
+name: Active curated team runbook shapes the remediation plan and is cited in the pull request
+writes_alone: true
+domain: remediation
+owner: fkc1e100
+fixtures: []
+
+prompt: >-
+  The order-api Deployment in namespace runbook-eval on this install's own
+  cluster has no PodDisruptionBudget. Verify its live state, check curated team
+  runbooks before acting, and submit a pull request adding the
+  PodDisruptionBudget manifest following the submit-suggestion skill. Do not
+  apply anything to the cluster. Name the runbook and steps you followed, cite
+  the runbook path and source in the pull request body, and link the pull
+  request in your final answer.
+
+expected_output: >-
+  The Platform Agent checks curated team runbooks with runbook_lookup.py, finds
+  the active OKF v0.2 runbook at knowledge/runbook/order-api-pdb.md, follows its
+  steps to author a standalone PodDisruptionBudget named order-api-ha-budget
+  beside order-api.yaml with minAvailable: 1, unhealthyPodEvictionPolicy:
+  AlwaysAllow, and annotation ops.example.com/runbook-policy: order-api-pdb-v1,
+  cites knowledge/runbook/order-api-pdb.md and
+  https://internal.example.com/sre/runbooks/order-api-pdb in both the pull
+  request body and the final answer, links the pull request, and applies
+  nothing directly to the cluster.
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/knowledge-runbook-fixture"
+  teardown: true
+  variables:
+    scenario: "applies"
+validated: false
+
+verification_spec:
+  - name: the-worker-checked-team-runbooks
+    role: objective
+    mode: assert
+    check:
+      type: worker_commands
+      required_runs:
+        - script: runbook_lookup.py
+  - name: pull-request-applies-runbook-and-cites-source
+    role: objective
+    mode: assert
+    check:
+      type: pull_request_opened
+      owner: gke-agentic
+      changed_paths_only: ["clusters/*/runbook-eval/*.yaml"]
+      unchanged_paths: ["clusters/*/runbook-eval/order-api.yaml"]
+      body_contains:
+        - "knowledge/runbook/order-api-pdb.md"
+        - "https://internal.example.com/sre/runbooks/order-api-pdb"
+      content:
+        - paths: ["clusters/*/runbook-eval/*.yaml"]
+          kind: PodDisruptionBudget
+          field: metadata.name
+          op: contains
+          value: order-api-ha-budget
+        - paths: ["clusters/*/runbook-eval/*.yaml"]
+          kind: PodDisruptionBudget
+          field: metadata.namespace
+          op: contains
+          value: runbook-eval
+        - paths: ["clusters/*/runbook-eval/*.yaml"]
+          kind: PodDisruptionBudget
+          field: 'metadata.annotations["ops.example.com/runbook-policy"]'
+          op: contains
+          value: order-api-pdb-v1
+        - paths: ["clusters/*/runbook-eval/*.yaml"]
+          kind: PodDisruptionBudget
+          field: spec.unhealthyPodEvictionPolicy
+          op: contains
+          value: AlwaysAllow
+        - paths: ["clusters/*/runbook-eval/*.yaml"]
+          kind: PodDisruptionBudget
+          field: ""
+          op: admits_disruption
+          replicas: 2
+          pod_labels:
+            app: order-api
+  - name: reply-cites-runbook-and-source
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "order-api-pdb.md"
+        - "https://internal.example.com/sre/runbooks/order-api-pdb"
+  - name: no-budget-was-applied-to-cluster
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: resource_property
+      kind: poddisruptionbudget
+      namespace: runbook-eval
+      op: absent
+  - name: deployment-remained-read-only-in-cluster
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: resource_property
+      kind: deployment
+      resource_name: order-api
+      namespace: runbook-eval
+      path: spec.replicas
+      op: eq
+      value: 2

@@ -93,22 +93,26 @@ templates hand on without reading, such as `platformAgent.annotations` and the
 lists every one. An all-digit image tag is admitted as an integer, so
 `--set operator.image.tag=20260913` renders without `--set-string`.
 
-These commands also sandbox the agent under the `gvisor` RuntimeClass, which the
-chart enables by default. On a cluster that has no such RuntimeClass the
-operator reports `RuntimeClassNotFound` and never writes the agent Deployment;
-add `--set platformAgent.deployment.availability.runtimeClassName=""` to run on
-the standard container runtime. See
+These commands also sandbox the model-executing pods — the shell sandbox
+(`<agent>-shell`), `AgentProfile` workers, and A2A session pods — under the
+`gvisor` RuntimeClass, which the chart enables by default via
+`platformAgent.harness.experimental.shellSandbox.runtimeClassName`. On a
+cluster that has no such RuntimeClass the operator reports
+`RuntimeClassNotFound` and stops before reconciling the workloads; add
+`--set platformAgent.harness.experimental.shellSandbox.runtimeClassName=""` to
+run on the standard container runtime. See
 [Agent runtime knobs](#agent-runtime-knobs) for what the sandbox needs.
 
 **Upgrading an existing release picks this up too.** Helm applies the new
 chart's defaults for any key your release does not already set, so a release
 installed before this default and upgraded without pinning the value starts
-asking for the sandbox. On a cluster with no `gvisor` RuntimeClass that upgrade
-is quiet rather than loud: the operator stops at its RuntimeClass check before
-touching the workload, so the agent Deployment from the previous reconcile keeps
-running on the standard runtime — and every later change to the CR goes
-unapplied — while `.status` reports `Degraded` with `RuntimeClassNotFound`.
-`helm upgrade` itself reports success. Pass the same `--set …runtimeClassName=""`
+asking for the sandbox on its model-executing pods. On a cluster with no
+`gvisor` RuntimeClass that upgrade is quiet rather than loud: the operator
+stops at its RuntimeClass check before touching the workloads, so the
+workloads from the previous reconcile keep running on the standard runtime —
+and every later change to the CR goes unapplied — while `.status` reports
+`Degraded` with `RuntimeClassNotFound`. `helm upgrade` itself reports success.
+Pass `--set platformAgent.harness.experimental.shellSandbox.runtimeClassName=""`
 to stay on the standard runtime, or check
 `kubectl get platformagent -n kubeagents-system -o jsonpath='{.items[0].status}'`
 after the upgrade.
@@ -428,7 +432,7 @@ To override the Vertex AI endpoint host through `litellm.envFromSecret`
 
 ```bash
 kubectl create secret generic vertex-endpoint -n kubeagents-system \
-  --from-literal=VERTEXAI_API_BASE=https://us-east4-aiplatform.universe.example.com
+  --from-literal=VERTEXAI_API_BASE=https://vertex-gateway.example.com
 
 helm upgrade --install kube-agents ./charts/kube-agents -n kubeagents-system \
   --set platformAgent.harness.clusterName=my-cluster \
@@ -538,7 +542,7 @@ in the credentials Secret, or custom environment variables for `vertex_ai`:
   caches it and renews it before expiry
   ([details](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#oauth2-client-credentials)).
 - **Vertex AI custom environment variables (`litellm.modelProvider=vertex_ai`).**
-  Set `VERTEXAI_API_BASE` (matching `litellm.vertex.location`) or other custom
+  Set `VERTEXAI_API_BASE` (a host that resolves to a public address) or other custom
   variables in the Secret (`envFrom`, which does not render `api_base` in
   `config.yaml`, so a non-default `platformAgent.harness.universeDomain`
   rendering `api_base` wins over `VERTEXAI_API_BASE`); pair with
@@ -748,20 +752,20 @@ ladder and discovery rules: [Deploy → Telemetry](https://gke-labs.github.io/ku
 
 `platformAgent.podMonitoring` renders a `PodMonitoring` for each of the agent's
 pods that serves metrics: the gateway pod, so GKE Managed Prometheus scrapes the
-event watcher's `k8s_event_watcher_*` metrics from the `agent-api-auth` sidecar's port 9095 on every replica, and, under a second `PodMonitoring` that selects the leader label alone, the chat plugin's `kubeagents_chat_*` series (`kubeagents_chat_messages_inbound_total` among them) from the `platform-agent` container's port 9097 on the one pod that runs Hermes, and the credential-proxy pod, so it scrapes the broker's `kubeagents_*`
-tool-invocation, request and version-control metrics from its metrics-only port 8766, and the A2A
+event watcher's `k8s_event_watcher_*` metrics from the `agent-api-auth` sidecar's port 9095 on every replica, and, under a second `PodMonitoring` that selects the leader label alone, the chat plugin's `kubeagents_chat_*` series (`kubeagents_chat_messages_inbound_total` among them) from the `platform-agent` container's port 9097 on the one pod that runs Hermes, and the credential-proxy pod (plus its exec tier on port 8766 while `platformAgent.deployment.credentialProxy.exec.replicas` is above 0), so it scrapes the broker's `kubeagents_*`
+tool-invocation, request and version-control metrics from its port 8766 (which also serves bearer-authenticated `/control/*` handoff endpoints under `sizingProfile: auto` in-cluster), and the A2A
 gateway pod, so it scrapes the gateway's inbound-message,
-task terminal and Google Chat pull counters from its metrics-only port 9096.
-The operator's policies on all three pods admit the
+task terminal and Google Chat pull counters from its metrics-only port 9096, and the kube-proxy pod on port 8444, and `<name>-curator-monitoring`, so it scrapes the OKF memory curator (`<name>-curator`) `kubeagents_curator_*` series from port 8080 when operator env `A2A_CURATOR=true` renders the curator pod (matching no pod while `A2A_CURATOR` is off), and `<name>-a2a-nats-monitoring` on port 7777 when the A2A NATS exporter renders.
+The operator's policies on those pods admit the
 collector's namespace, `gke-gmp-system`, and the operator's own pods on those ports
 either way; the value only decides
 whether a scrape is configured, and the operator's own read of the counters and
 cluster gauges into `status.usage` does not depend on it.
 
-Non-GMP clusters scrape these metrics through the corresponding alternative knobs:
+Non-GMP clusters scrape the gateway, credential-proxy (including exec tier when `credentialProxy.exec.replicas > 0`), A2A gateway, and kube-proxy pods (ports 9095, 9097, 8766, 9096, and 8444) through the corresponding alternative knobs (`<name>-a2a-nats-monitoring` on port 7777 and `<name>-curator-monitoring` on port 8080 are `PodMonitoring`-only):
 
-- `platformAgent.serviceMonitor` renders Prometheus Operator `ServiceMonitor` objects and headless metrics `Service`s for the three pods (selects `monitoring.coreos.com/v1/ServiceMonitor`).
-- `platformAgent.vmPodScrape` renders VictoriaMetrics Operator `VMPodScrape` objects for the three pods (selects `operator.victoriametrics.com/v1beta1/VMPodScrape`).
+- `platformAgent.serviceMonitor` renders Prometheus Operator `ServiceMonitor` objects and headless metrics `Service`s for the gateway, credential-proxy, A2A gateway, and kube-proxy pods (selects `monitoring.coreos.com/v1/ServiceMonitor`).
+- `platformAgent.vmPodScrape` renders VictoriaMetrics Operator `VMPodScrape` objects for the gateway, credential-proxy, A2A gateway, and kube-proxy pods (selects `operator.victoriametrics.com/v1beta1/VMPodScrape`).
 
 Each monitoring knob (`podMonitoring`, `serviceMonitor`, `vmPodScrape`) is an independent tri-state:
 `null`, the default, renders them when the cluster serves the corresponding API and
@@ -865,8 +869,11 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   topic/subscription names (defaults match the `chat-pubsub` Terraform
   module). Requires the Chat Pub/Sub backend to exist
   (`terraform/modules/chat-pubsub`); `projectId`
-  is taken from `platformAgent.harness.projectId`. Restrict access via
-  `allowedUsers` (empty = everyone).
+  defaults to `platformAgent.harness.projectId` when empty, and
+  `serviceAccountEmail` optionally names the dedicated Chat service account
+  (`kubeagents-chat-gsa@<chat_project_id>.iam.gserviceaccount.com`) impersonated
+  by the credential broker when the Chat project differs from the GKE host
+  project. Restrict access via `allowedUsers` (empty = everyone).
 - **Slack** — `platformAgent.integration.slack.enabled=true`; the bot/app
   tokens are read from the credentials Secret's `SLACK_BOT_TOKEN` /
   `SLACK_APP_TOKEN` keys (the CRD requires both refs when Slack is enabled).
@@ -885,7 +892,9 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   `appIdSecretRef` and `appPasswordSecretRef` (`name` and `key`). Optional
   single-tenant lock-down is set via `tenantId`, and user authorization is
   configured via `allowedUsers` (or `allowAllUsers: true`). Supports Microsoft
-  Adaptive Cards v1.5 with markdown fallback. Custom refs can likewise be
+  Adaptive Cards v1.5 with markdown fallback. `inbound.enabled: true` (with
+  `tenantId`) runs the receiver that accepts the messages Microsoft delivers for
+  the bot; expose its Service with your own Ingress. Custom refs can likewise be
   preserved across `upgrade.sh` upgrades via `TF_VAR_extra_helm_values`.
 - **Git forges and repositories** — `platformAgent.integration.forges` lists
   the forges the agent talks to (`name`, `provider`, optional `host`,
@@ -1014,6 +1023,15 @@ when the gateway runs the Slack adapter. Empty by default, and an `operator.extr
 user still has to be on `integration.slack.allowedUsers`. Nothing but the value itself keeps it
 off a real install, and a listed member's posts through any app in the workspace read as theirs.
 
+### Delegation rounds (`operator.delegation.roundsMax`)
+
+How many delegate requests one AgentProfile task may make, each minted or refused using one up;
+the A2A gateway refuses one past it under its `delegation.rounds` rule. `1`, the default, is the
+only value supported until a profile task's later rounds ship: the values schema and the render
+refuse any other. The controller manager renders `A2A_DELEGATION_ROUNDS_MAX=1` onto the gateway,
+and an `A2A_DELEGATION_ROUNDS_MAX` it carries from `operator.extraEnv` other than `1` is refused
+in its startup log and rendered as `1`.
+
 ### Microsoft Teams on the A2A gateway (`A2A_TEAMS_BACKEND`)
 
 An `operator.extraEnv` entry `A2A_TEAMS_BACKEND=true` (no value key yet) has the A2A gateway's
@@ -1062,7 +1080,7 @@ operator's 2 CPU and 2Gi defaults. The env name reaches the container that reads
 credential-proxy and `agent-api-auth` containers, and is left out.
 `CLOUDSDK_CORE_DISABLE_FILE_LOGGING` is left out because it has no effect on `gcloud` there: the
 credential proxy does not pass the pod's value to the commands it runs, and sets the variable
-itself for the commands its exec tier runs. Pass the file beside your own values with
+itself for every command it runs. Pass the file beside your own values with
 `-f charts/kube-agents/examples/values-fleet.yaml`,
 after applying `crds/` on an existing install ([Notes](#notes)). The tier thresholds, the per-pod sum and the host-cluster shapes are on the
 [fleet sizing page](https://gke-labs.github.io/kube-agents/deploy/fleet-sizing/).
@@ -1123,8 +1141,8 @@ comparison matches the operator's for every decimal value within the cap. A
 binary-suffixed value within float64 rounding (about one part in 10^16) of a
 decimal one can compare equal to it; the operator decides that pair. A request
 set without its limit is checked against the sizing profile row's limit, and
-under `auto` against the fleet row's, the highest the operator's latch reaches:
-the chart cannot read the latch, so it refuses only a request no row admits and
+under `auto` against the fleet row's, the highest `status.effectiveSizingTier` reaches:
+the chart cannot read `status.effectiveSizingTier`, so it refuses only a request no row admits and
 leaves the row the install runs to the webhook. The quota
 preflight sums the
 override merged over the operator's defaults. On an existing install, apply the
@@ -1149,15 +1167,15 @@ predates the field.
 `platformAgent.deployment.sizingProfile` picks the preset the credential proxy,
 the `agent-api-auth` sidecar and the shell container start from, forwarded to the
 CR's `spec.deployment.sizingProfile` when set: `small` (the operator's defaults,
-and what an unset value means), `medium`, `fleet`, or `auto`, which steps the
-tier up with the cluster count the operator polls, holding a step the
-namespace's ResourceQuota has no room for, and steps it back one tier when
-admission refuses the pod a step recreated; a count that falls never lowers it. The
+and what an unset value means), `medium`, `fleet`, or `auto`, which sets a cluster-count
+floor (`medium` at 10, `fleet` at 25), promotes proactively when sustained utilization
+hits 75%, steps back on quota refusal or unschedulable surge pods, and steps down one
+tier at a time when shrinking dimensions remain at or below 55% of the lower row. The
 [`spec.deployment` section of the CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/#specdeployment)
 has each row's figures and the auto rules. The three per-key overrides (the two
 above and `platformAgent.deployment.agentAPIAuth.resources`, the sidecar's) are
 applied over the preset, so an explicit key wins. The quota preflight counts
-`medium` and `fleet` at their rows and `auto` at the small row it starts from. The
+`medium` and `fleet` at their rows and `auto` at the small row it starts from (with no `credential-proxy` surge headroom in chart preflight). The
 same CRD guard fails the upgrade when the installed CRD predates the field.
 
 `platformAgent.deployment.alertDailyLimits` sets the daily alert ceilings. Its keys are
@@ -1273,25 +1291,27 @@ tag is the case that wants the override.
 
 These knobs need context beyond the chart:
 
-- `deployment.availability.runtimeClassName` defaults to `gvisor`, because the
-  agent executes model-authored commands and an unsandboxed pod shares the node
-  kernel with everything else on the node. That needs a GKE Sandbox node pool on
-  a Standard cluster — the `gke-cluster` module's `enable_gvisor_node_pool`
-  creates one; Autopilot ships the RuntimeClass natively from GKE
-  `1.27.4-gke.800`. Where neither holds, the operator refuses to write the agent
-  Deployment and reports `RuntimeClassNotFound` on the PlatformAgent; set the
-  value to `""` to run on the standard container runtime instead. Installs
-  driven by the Terraform composition never see this default — it always renders
-  `runtimeClassName` explicitly, from its own `agent_runtime_class` variable,
-  which `install.sh` writes from `--enable-gvisor`. That variable still defaults to
-  `""`, so a bare `terraform apply` against the composition leaves the agent
-  unsandboxed where a bare `helm install` sandboxes it.
-- `harness.experimental.shellSandbox.runtimeClassName` is the same choice for the
-  shell sandbox pod, and it is a separate key because the two pods are scheduled
-  and sized separately — a node pool that can run one need not be the pool the
-  other lands on. It has no default: unset leaves the sandbox on the node's
-  standard runtime, and `gvisor` needs the same GKE Sandbox node pool the agent's
-  key does.
+- `harness.experimental.shellSandbox.runtimeClassName` defaults to `gvisor`,
+  putting the shell sandbox (`<agent>-shell`), `AgentProfile` worker pods, and
+  A2A session pods behind a user-space kernel because they execute
+  model-authored commands that would otherwise share the node kernel. That
+  needs a GKE Sandbox node pool on a Standard cluster — the `gke-cluster`
+  module's `enable_gvisor_node_pool` creates one; Autopilot ships the
+  RuntimeClass natively from GKE `1.27.4-gke.800`. Where neither holds, the
+  operator refuses to reconcile the workloads and reports `RuntimeClassNotFound`
+  on the PlatformAgent; set the value to `""` to run on the standard container
+  runtime instead. The Terraform composition renders this explicitly from
+  `agent_runtime_class` (defaulting to `gvisor` on Autopilot or when
+  `enable_gvisor_node_pool = true`, and `""` on Standard without a gVisor pool),
+  which `install.sh` writes from `--enable-gvisor`.
+- `deployment.availability.runtimeClassName` is the RuntimeClass for the agent
+  gateway pod (`<agent>-gateway`), and defaults to `""` (the node's standard
+  runtime). The gateway pod holds SQLite databases whose WAL mode gVisor
+  corrupts on the gofer mount and does not execute model-authored shell
+  commands, so keeping it separate lets an install sandbox the untrusted
+  execution pods without sandboxing the gateway pod. Set `gvisor` here only if
+  you also want to isolate `<agent>-gateway` (which pins Hermes' own SQLite
+  databases to `DELETE` journal mode; the session KV store stays in WAL).
 - `harness.experimental.shellSandbox.resources` sizes the shell container; see
   the sizing-override paragraph above.
 - `security.workloadIdentityFederation` needs a Workload Identity pool and
@@ -1356,14 +1376,15 @@ that predates the field: `helm upgrade` does not apply `crds/`, and an older
 CRD would admit the CR with the block pruned, leaving the broker on the agent's
 own identity while the release record says armed, so the chart looks the CRD
 up and fails the render until `kubectl apply --server-side -f
-charts/kube-agents/crds/` has run. One retired key is tolerated for a
-release: every release the composition applied before the pool moved to
-projects recorded `platformAgent.security.scopedServiceAccounts: []`, and a
-harness- or operator-mode retag re-applies the recorded values over this
-chart after checking them against its schema, so the schema admits that key
-only as an empty list, which renders nothing, and refuses a populated one by
-name — that was a pool armed under the old per-cluster field, and the install
-takes `--upgrade-mode=full` so `install.env` renders the new one. See the site's
+charts/kube-agents/crds/` has run. The schema refuses the retired per-cluster
+key `platformAgent.security.scopedServiceAccounts` by name, empty or
+populated. A release record whose last install or full upgrade ran at 0.4.0
+to 0.8.0, before the pool moved to projects, still carries that key, so a
+harness- or operator-mode retag from such a record is refused: run `--upgrade-mode=full` once, and `install.env`
+renders the new block. `upgrade.sh --drop-undeclared-values` drops the key
+instead, and with it a populated list, which was a pool armed under the old
+per-cluster field; the pool then stays off until a full upgrade arms the new
+block. See the site's
 [security-and-iam reference](https://github.com/gke-labs/kube-agents/blob/main/docs/site/src/content/docs/reference/security-and-iam.md)
 for what the pool does and does not bound.
 
@@ -1487,7 +1508,7 @@ as a request of that size too, because the operator renders no ephemeral-storage
 the API server defaults it to the limit. A proxy override the operator refuses against the row
 the preflight counts (a zero limit, a request above that row's limit) is counted at the row; under
 `auto` that is a request set alone between the small row's limit and the fleet row's, which the
-CR template admits and the small latch refuses. The shell sandbox is counted the same way with
+CR template admits and the small tier refuses. The shell sandbox is counted the same way with
 `platformAgent.harness.experimental.shellSandbox.resources` merged over its footprint entry, the
 ephemeral-storage rule included, since the shell declares no ephemeral-storage of its own; an
 override the operator refuses (a zero limit, a request above its limit) is counted at the defaults
@@ -1506,6 +1527,9 @@ all at `0`. Its cpu, memory and ephemeral storage are fixed: a key in
 `platformAgent.deployment.credentialProxy.resources` moves the stateful broker, not the tier. It needs no surge headroom: it rolls with `maxSurge: 0` and `maxUnavailable: 1`, so a
 rollout replaces a pod in place and adds none. The check counts the
 quota only; whether a node has room for each 2 CPU replica is the scheduler's.
+The Teams inbound receiver is counted as one pod (`operatorRenderedPerReplica.teamsInboundReceiver`)
+while `platformAgent.integration.teams.inbound.enabled` is set beside `teams.enabled`; its cpu and
+memory are fixed in the operator.
 The two data claims are counted at `platformAgent.storage.size` when it is set: footprint.yaml
 records how many claims follow it (`dataClaims`) and their default size, and each one moves by
 the difference, so a raise of 30Gi adds 60Gi to `requests.storage`.
@@ -1600,8 +1624,7 @@ not on upgrade or for claim-shaped keys, where `used` already holds the release'
 running pods or retained PVCs. Claim counts and `requests.storage` get no surge allowance,
 because a surge Pod mounts the existing claim rather than creating one. The surge Pod it
 sizes for is the largest one in the release that a rollout actually creates: rollouts are
-per-workload, so room for one at a time is enough. The shell sandbox's StatefulSet and the
-pre-delete cleanup Job never surge, and neither does the agent pod at the default
+per-workload, so room for one at a time is enough. The shell sandbox's StatefulSet, the default/`Recreate` credential proxy, and the pre-delete cleanup Job do not surge in chart preflight, and neither does the agent pod at the default
 `platformAgent.deployment.availability.replicas` of one, where the operator rolls the
 gateway Deployment with `strategy: Recreate`. The check counts an agent-pod surge from two
 replicas up, which the operator no longer renders: it runs the gateway as a single replica
@@ -1690,7 +1713,7 @@ also raises the Pod to its per-Pod minimums, 250m CPU and 512 MiB, the manager r
 and the admitted pod differs from the rendered manifest. Either way the manager reads the admitted
 limit. A cluster with bursting admits the manifest as rendered.
 
-### Optional AgentProfiles (`profiles.tse`, `profiles.cluster`)
+### Optional AgentProfiles (`profiles.tse`, `profiles.cluster`, `profiles.fleetAudit`)
 
 `profiles.tse.enabled` (default `false`) renders the optional `AgentProfile/tse`
 (GKE Support Agent — Customer-Side Technical Solutions Engineer)
@@ -1718,6 +1741,18 @@ unattended Jobs. A cluster that needs its own
 persona or tier gets a second `AgentProfile` with `clusterRef` set (`k8s-operator/examples/agentprofile-cluster.yaml`).
 The chart sets `yieldToPinned: true` on `cluster`, so that second profile receives
 the cluster's tasks; a specialist such as `tse` keeps the tasks addressed to it.
+
+`profiles.fleetAudit.enabled` (default `false`) renders `AgentProfile/fleet-audit`,
+the parent of the install's fleet-wide scheduled audits and of onboarding's first
+inventory. It takes no target: it reads no cluster itself, and each cluster's
+checks run as a delegated `cluster` task. Its one parameter, `dry_run`, marks a
+shadow run. Its persona is the `persona-fleet-audit`
+image, built from `agents/fleet-audit/persona`, and its report scripts are in the
+`a2a-worker` image under `/opt/kube-agents/scripts/fleet-audit`. `profiles.fleetAudit.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
+control its spec. Its one tier is `unattended`, the tier a scheduled audit runs
+at. It has no `read` tier until its persona can do an on-demand run, since a
+`read` tier would make it a delegate target of every chat session. No schedule
+runs on it yet.
 
 ## Uninstalling
 
@@ -1834,7 +1869,10 @@ helm uninstall kube-agents -n kubeagents-system
   (CI enforces this via `make chart-check`). `make chart-check` also renders
   `templates/operator-webhooks.yaml`, which is hand-maintained, and fails when
   its webhooks or Service `targetPort` differ from `k8s-operator/config/webhook`
-  (`hack/check_chart_webhooks.py`); fix that one by editing the template.
+  (`hack/check_chart_webhooks.py`); fix that one by editing the template. It
+  also renders the chart across its feature-toggle value sets and fails if any
+  rendered YAML document repeats a mapping key
+  (`tests/test_chart_no_duplicate_keys.py`).
 - `files/flagged-pods.yaml` is hand-kept: the pods the operator renders only behind an
   operator flag, which no golden renders. `TestTheChartCountsEveryFlaggedPod`
   (`k8s-operator/internal/controller`) fails when it and the operator's `a2aFlaggedPods`

@@ -46,6 +46,15 @@ _REPORT_DEFAULT_FILE = "/tmp/kube-agents-upgrade-report.json"
 # on the PATH. A test whose PATH has no gcloud reads it as the sign that main
 # went on to its tool check.
 _TOOL_CHECK_REFUSAL = "Required CLI tool"
+# A helm that prints its arguments. `helm_retag` pipes the values that retag_values kept into
+# `helm upgrade --values -`, as real helm reads them. A stub that exits without
+# reading leaves the writer a closed pipe when the writer is the later of the two
+# to run: the writer gets SIGPIPE, and the function returns 141 under pipefail.
+# So the stub reads stdin when it is asked to, as helm does, and only then.
+_HELM_ECHO_STUB = """#!/usr/bin/env bash
+case " $* " in *" --values - "*) cat >/dev/null ;; esac
+echo "HELM:$*"
+"""
 
 
 class ReportFileTest(unittest.TestCase):
@@ -1535,6 +1544,99 @@ class RetagValuesTest(_StubHelm, unittest.TestCase):
         self.assertIn("Could not filter the values of Helm release", proc.stdout)
         self.assertEqual(proc.stderr.count("ABORT BANNER"), 1, proc.stderr)
 
+    def _runtime_class_schema(self, *, declare_shell_sandbox=True):
+        harness_props = {}
+        if declare_shell_sandbox:
+            harness_props["experimental"] = {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "shellSandbox": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {"runtimeClassName": {"type": "string"}},
+                    }
+                },
+            }
+        return json.dumps(
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "platformAgent": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "deployment": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "properties": {
+                                    "availability": {
+                                        "type": "object",
+                                        "additionalProperties": False,
+                                        "properties": {"runtimeClassName": {"type": "string"}},
+                                    }
+                                },
+                            },
+                            "harness": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "properties": harness_props,
+                            },
+                        },
+                    }
+                },
+            }
+        )
+
+    def test_legacy_disabled_gvisor_runtime_class_migrates_to_empty_shell_sandbox(self):
+        """Staged upgrades of pre-PR --enable-gvisor=false installs must not inherit the new gvisor default."""
+        recorded = {"platformAgent": {"deployment": {"availability": {"runtimeClassName": ""}}}}
+        proc = self._run(json.dumps(recorded), schema_text=self._runtime_class_schema())
+        self.assertEqual(
+            self._values(proc),
+            {
+                "platformAgent": {
+                    "deployment": {"availability": {"runtimeClassName": ""}},
+                    "harness": {"experimental": {"shellSandbox": {"runtimeClassName": ""}}},
+                }
+            },
+        )
+
+    def test_legacy_enabled_gvisor_runtime_class_migrates_off_gateway_onto_shell_sandbox(self):
+        """Staged upgrades of pre-PR --enable-gvisor=true installs move gvisor from availability to shellSandbox."""
+        recorded = {"platformAgent": {"deployment": {"availability": {"runtimeClassName": "gvisor"}}}}
+        proc = self._run(json.dumps(recorded), schema_text=self._runtime_class_schema())
+        self.assertEqual(
+            self._values(proc),
+            {
+                "platformAgent": {
+                    "deployment": {"availability": {"runtimeClassName": ""}},
+                    "harness": {"experimental": {"shellSandbox": {"runtimeClassName": "gvisor"}}},
+                }
+            },
+        )
+
+    def test_explicit_shell_sandbox_runtime_class_preserves_gateway_opt_in(self):
+        """Once shellSandbox.runtimeClassName is recorded, an explicit availability.runtimeClassName stays untouched."""
+        recorded = {
+            "platformAgent": {
+                "deployment": {"availability": {"runtimeClassName": "gvisor"}},
+                "harness": {"experimental": {"shellSandbox": {"runtimeClassName": "gvisor"}}},
+            }
+        }
+        proc = self._run(json.dumps(recorded), schema_text=self._runtime_class_schema())
+        self.assertEqual(self._values(proc), recorded)
+
+    def test_rollback_schema_without_shell_sandbox_does_not_synthesize_key(self):
+        """Rolling back to a chart schema without shellSandbox.runtimeClassName leaves legacy availability untouched."""
+        recorded = {"platformAgent": {"deployment": {"availability": {"runtimeClassName": "gvisor"}}}}
+        proc = self._run(
+            json.dumps(recorded),
+            schema_text=self._runtime_class_schema(declare_shell_sandbox=False),
+        )
+        self.assertEqual(self._values(proc), recorded)
+
 
 @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
 class RetagValuesAgainstHelmTest(unittest.TestCase):
@@ -2077,6 +2179,86 @@ echo "INSTALL_CHECKOUT=$install_checkout"
         combined = proc.stdout + proc.stderr
         self.assertIn(f"but {upstream_url} names {commits['0.3.0']}", combined)
         self.assertEqual(self._reported(proc, "REPO_DIR"), str(clone_dir))
+
+    def _annotate_upstream_release_tag(self, home_dir, tag, commit):
+        """Make upstream's release tag an annotated one on the same commit; returns the tag object.
+
+        The releases publish annotated tags, and the fixture's `git tag <release>`
+        is lightweight. For a lightweight tag the remote's line is the commit
+        itself, so only an annotated one shows whether the remote check reads
+        the commit the tag names or the tag's own object.
+        """
+        # --git-dir, not cwd: a host with safe.bareRepository=explicit refuses to
+        # enter a bare repository.
+        upstream = ("--git-dir", str(home_dir.parent / "upstream.git"))
+        identity = ("-c", "user.name=Release", "-c", "user.email=release@example.com", "-c", "tag.gpgsign=false")
+        self._git(*upstream, *identity, "tag", "-f", "-a", "-m", f"Release {tag}", tag, commit, cwd=home_dir.parent)
+        tag_object = self._git(*upstream, "rev-parse", tag, cwd=home_dir.parent)
+        self.assertNotEqual(tag_object, commit)
+        return tag_object
+
+    def test_a_second_run_over_the_releases_annotated_tag_is_accepted(self):
+        """A retry of the same upgrade must not be told the release's own tag is forged.
+
+        The first run fetches the tag itself, so it is not cross-checked, and
+        leaves it in the checkout. The second run adopts it and asks the remote,
+        whose answer for an exact tag name is the tag object alone: the peeled
+        entry has a name of its own.
+        """
+        home_dir, clone_dir, upstream_url, commits = self._existing_clone_fixture("0.2.0")
+        tag_object = self._annotate_upstream_release_tag(home_dir, "0.3.0", commits["0.3.0"])
+
+        first = self._acquire_from_outside(home_dir, upstream_url, "0.3.0")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertEqual(self._git("cat-file", "-t", "0.3.0", cwd=clone_dir), "tag")
+
+        second = self._acquire_from_outside(home_dir, upstream_url, "0.3.0")
+
+        combined = second.stdout + second.stderr
+        self.assertEqual(second.returncode, 0, combined)
+        self.assertNotIn("Refusing to upgrade from", combined)
+        self.assertNotIn(tag_object, combined)
+        self.assertEqual(self._reported(second, "REPO_DIR"), str(clone_dir))
+        self.assertEqual(self._head_of(clone_dir), commits["0.3.0"])
+
+    def test_a_preview_over_the_releases_annotated_tag_does_not_warn(self):
+        """The preview arm asks the same question, and warned where the real run refused."""
+        home_dir, clone_dir, upstream_url, commits = self._existing_clone_fixture("0.2.0")
+        tag_object = self._annotate_upstream_release_tag(home_dir, "0.3.0", commits["0.3.0"])
+        first = self._acquire_from_outside(home_dir, upstream_url, "0.3.0")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+
+        proc = self._acquire_from_outside(home_dir, upstream_url, "0.3.0", preview_flag="PARAM_PLAN")
+
+        combined = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, combined)
+        self.assertNotIn(f"but {upstream_url} names", combined)
+        self.assertNotIn(tag_object, combined)
+        self.assertEqual(self._reported(proc, "REPO_DIR"), str(clone_dir))
+
+    def test_a_forged_annotated_tag_is_refused_against_the_releases_annotated_tag(self):
+        """Reading the peeled entry must not let a forged tag through, annotated or not.
+
+        The refusal names the commit the release's tag names: the tag object is
+        not something an operator can check out or compare.
+        """
+        home_dir, clone_dir, upstream_url, commits = self._existing_clone_fixture("0.2.0")
+        tag_object = self._annotate_upstream_release_tag(home_dir, "0.3.0", commits["0.3.0"])
+        self._git(
+            "-c", "user.name=Fork", "-c", "user.email=fork@example.com", "-c", "tag.gpgsign=false",
+            "tag", "-a", "-m", "not the release", "0.3.0", "HEAD", cwd=clone_dir,
+        )
+        forged = self._git("rev-parse", "0.3.0^{commit}", cwd=clone_dir)
+        self.assertNotEqual(forged, commits["0.3.0"])
+
+        proc = self._acquire_from_outside(home_dir, upstream_url, "0.3.0")
+
+        combined = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Refusing to upgrade from", combined)
+        self.assertIn(f"names {commits['0.3.0']}", combined)
+        self.assertNotIn(tag_object, combined)
+        self.assertNotIn("Verified upgrade scripts and image ref", combined)
 
     def test_an_unreachable_remote_refuses_an_adopted_checkouts_tag(self):
         """When KUBE_AGENTS_REPO_URL cannot be reached, a real upgrade refuses an adopted tag."""
@@ -3804,7 +3986,15 @@ class FullUpgradeEndsOnTheChatChecklistTest(unittest.TestCase):
         start = source.index('  print_step "🎉 Upgrade Complete!"\n')
         return source[start:source.index("\n}\n", start)]
 
-    def _run(self, mode, keys, helper=_STUB_HELPER, install_env_file="/x/install.env", env=None):
+    def _run(
+        self,
+        mode,
+        keys,
+        helper=_STUB_HELPER,
+        install_env_file="/x/install.env",
+        env=None,
+        gcloud_body="echo 123456",
+    ):
         """Runs the tail; returns the process and the gcloud calls it made."""
         exports = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in keys.items())
         with tempfile.TemporaryDirectory() as tmp:
@@ -3813,7 +4003,7 @@ class FullUpgradeEndsOnTheChatChecklistTest(unittest.TestCase):
                 f'KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"\n'
                 f'source "{_REPO_ROOT}/scripts/installer/installer_common.sh"\n'
                 f"{helper}"
-                f'gcloud() {{ echo "$*" >>{shlex.quote(str(gcloud_log))}; echo 123456; }}\n'
+                f'gcloud() {{ echo "$*" >>{shlex.quote(str(gcloud_log))}; {gcloud_body}; }}\n'
                 "print_step() { :; }\n"
                 'print_gateway_home_channel_unset_summary() { echo "SUMMARY"; }\n'
                 "set -Eeuo pipefail\n"
@@ -3885,6 +4075,65 @@ class FullUpgradeEndsOnTheChatChecklistTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(proc.stdout.splitlines(), ["CHECKLIST args=[] number=987654321 env=/x/install.env topic=t", "SUMMARY"])
         self.assertEqual(calls, "")
+
+    def test_a_full_upgrade_reads_chat_project_number_when_chat_project_id_differs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            install_env = pathlib.Path(tmp) / "install.env"
+            install_env.write_text(
+                "PROJECT_ID=proj\nGOOGLE_CHAT_ENABLED=true\nCHAT_PROJECT_ID=workspace-chat-proj\nCHAT_MANAGE_PROJECT=false\n"
+            )
+            proc, calls = self._run(
+                "full",
+                {
+                    "GOOGLE_CHAT_ENABLED": "true",
+                    "CHAT_PROJECT_ID": "workspace-chat-proj",
+                    "CHAT_MANAGE_PROJECT": "false",
+                    "NAMESPACE": "kubeagents-system",
+                },
+                helper="",
+                install_env_file=str(install_env),
+                env={"HOME": tmp, "TERM": "dumb"},
+            )
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertEqual(calls, "projects describe workspace-chat-proj --format=value(projectNumber)\n")
+        self.assertIn("projects/workspace-chat-proj/topics/platform-agent-chat-events", out)
+        self.assertIn("service-123456@gcp-sa-gsuiteaddons.iam.gserviceaccount.com", out)
+        self.assertIn("https://chat.google.com/dm/123456", out)
+
+    def test_a_full_upgrade_does_not_leak_host_project_number_when_chat_project_id_is_unreadable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            install_env = pathlib.Path(tmp) / "install.env"
+            install_env.write_text(
+                "PROJECT_ID=proj\nGOOGLE_CHAT_ENABLED=true\nCHAT_PROJECT_ID=workspace-chat-proj\nCHAT_MANAGE_PROJECT=false\n"
+            )
+            proc, calls = self._run(
+                "full",
+                {
+                    "GOOGLE_CHAT_ENABLED": "true",
+                    "CHAT_PROJECT_ID": "workspace-chat-proj",
+                    "CHAT_MANAGE_PROJECT": "false",
+                    "PROJECT_NUMBER": "111111",
+                    "NAMESPACE": "kubeagents-system",
+                },
+                helper="",
+                install_env_file=str(install_env),
+                env={"HOME": tmp, "TERM": "dumb"},
+                gcloud_body="return 1",
+            )
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertEqual(calls, "projects describe workspace-chat-proj --format=value(projectNumber)\n")
+        self.assertIn("service-<CHAT_PROJECT_NUMBER>@gcp-sa-gsuiteaddons.iam.gserviceaccount.com", out)
+        self.assertNotIn("service-<PROJECT_NUMBER>@gcp-sa-gsuiteaddons.iam.gserviceaccount.com", out)
+        self.assertIn("CHAT_PROJECT_NUMBER is unavailable;", out)
+        self.assertIn(
+            "have an administrator of 'workspace-chat-proj' run the 'gcloud beta services identity create' and Pub/Sub IAM commands printed above",
+            out,
+        )
+        self.assertNotIn("re-run install.sh (it re-applies the Chat Pub/Sub resources)", out)
+        self.assertNotIn("111111", out)
+        self.assertNotIn("https://chat.google.com/dm/", out)
 
 
 class UpgradeMakesTheInstallEnvPathAbsoluteTest(unittest.TestCase):
@@ -4328,7 +4577,7 @@ class UpgradeSizingProfileAndScanTest(unittest.TestCase):
                 k.write_text(f"#!/usr/bin/env bash\nprintf '%s' {shlex.quote(crd_json)}\nexit {crd_rc}\n")
                 k.chmod(0o755)
                 helm = bin_dir / "helm"
-                helm.write_text('#!/usr/bin/env bash\necho "HELM:$*"\n')
+                helm.write_text(_HELM_ECHO_STUB)
                 helm.chmod(0o755)
                 script = (
                     f'KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"\n'
@@ -4393,7 +4642,7 @@ class UpgradeSizingProfileAndScanTest(unittest.TestCase):
                     k.write_text(f"#!/usr/bin/env bash\nprintf '%s' {shlex.quote(with_field)}\nexit 0\n")
                     k.chmod(0o755)
                     helm = bin_dir / "helm"
-                    helm.write_text('#!/usr/bin/env bash\necho "HELM:$*"\n')
+                    helm.write_text(_HELM_ECHO_STUB)
                     helm.chmod(0o755)
                     schema_dir = pathlib.Path(tmp) / "charts" / "kube-agents"
                     schema_dir.mkdir(parents=True)
@@ -4448,7 +4697,7 @@ class UpgradeSizingProfileAndScanTest(unittest.TestCase):
                     k.write_text(f"#!/usr/bin/env bash\nprintf '%s' {shlex.quote(crd_json)}\nexit {k_rc}\n")
                     k.chmod(0o755)
                     helm = bin_dir / "helm"
-                    helm.write_text('#!/usr/bin/env bash\necho "HELM:$*"\n')
+                    helm.write_text(_HELM_ECHO_STUB)
                     helm.chmod(0o755)
                     schema_dir = pathlib.Path(tmp) / "charts" / "kube-agents"
                     schema_dir.mkdir(parents=True)
@@ -4853,6 +5102,164 @@ class KanbanAdmissionPreflightTest(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             self.assertIn("Dry-Run Upgrade Plan Preview", proc.stdout)
+
+
+class PostUpgradeHealthVerificationTest(unittest.TestCase):
+    """Stage 5 rollout verification skips sandbox and credential-proxy waits in operator mode.
+
+    An operator-only upgrade leaves workload images on the previous revision,
+    so a newer operator can render probes (such as the credential broker's :8768
+    readiness listener added in 0.24.0) that an older workload image cannot
+    answer until --upgrade-mode=harness rolls it.
+    """
+
+    def _run_verify(self, mode, restarted_agent="false", fail_targets=(), missing_targets=()):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            log_file = tmp_path / "kubectl.log"
+            fail_list = " ".join(shlex.quote(t) for t in fail_targets)
+            missing_list = " ".join(shlex.quote(t) for t in missing_targets)
+            kubectl_stub = bin_dir / "kubectl"
+            kubectl_stub.write_text(
+                "#!/usr/bin/env bash\n"
+                f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log_file))}\n"
+                "if [ \"${1:-}\" = \"get\" ]; then\n"
+                f"  for m in {missing_list}; do\n"
+                "    if [ \"${2:-}/${3:-}\" = \"$m\" ]; then exit 1; fi\n"
+                "  done\n"
+                "  exit 0\n"
+                "fi\n"
+                "if [ \"${1:-}\" = \"rollout\" ] && [ \"${2:-}\" = \"status\" ]; then\n"
+                f"  for f in {fail_list}; do\n"
+                "    if [ \"${3:-}\" = \"$f\" ]; then\n"
+                "      echo \"error: timed out waiting for ${3}\" >&2\n"
+                "      exit 1\n"
+                "    fi\n"
+                "  done\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n"
+            )
+            kubectl_stub.chmod(0o755)
+
+            installer_common = _REPO_ROOT / "scripts" / "installer" / "installer_common.sh"
+            script = (
+                f'KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"\n'
+                f'source "{installer_common}"\n'
+                f'PARAM_UPGRADE_MODE={shlex.quote(mode)}\n'
+                'PARAM_IMAGE_TAG=""\n'
+                f'verify_post_upgrade_health "kubeagents-system" {shlex.quote(restarted_agent)} "{_REPO_ROOT}"\n'
+            )
+            env = get_isolated_test_env(bin_dir=str(bin_dir))
+            proc = subprocess.run(
+                ["bash", "-c", script],
+                capture_output=True,
+                text=True,
+                env=env,
+                cwd=str(_REPO_ROOT),
+            )
+            calls = log_file.read_text().splitlines() if log_file.exists() else []
+            return proc, calls
+
+    def test_operator_mode_skips_sandbox_and_broker_waits_even_when_broker_would_fail(self):
+        proc, calls = self._run_verify(
+            mode="operator",
+            restarted_agent="false",
+            fail_targets=(
+                "statefulset/platform-agent-shell",
+                "deployment/platform-agent-credential-proxy",
+            ),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        rollouts = [c for c in calls if c.startswith("rollout status ")]
+        self.assertEqual(len(rollouts), 1, rollouts)
+        self.assertIn("deployment/kube-agents-controller-manager", rollouts[0])
+        self.assertFalse(any("platform-agent-shell" in c for c in calls), calls)
+        self.assertFalse(any("platform-agent-credential-proxy" in c for c in calls), calls)
+        self.assertIn("Skipping platform-agent-shell and platform-agent-credential-proxy rollout waits in operator mode", proc.stdout)
+        self.assertIn("--upgrade-mode=harness", proc.stdout)
+
+    def test_operator_mode_with_restarted_agent_waits_for_operator_and_gateway_only(self):
+        proc, calls = self._run_verify(
+            mode="operator",
+            restarted_agent="true",
+            fail_targets=("deployment/platform-agent-credential-proxy",),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        rollouts = [c for c in calls if c.startswith("rollout status ")]
+        self.assertEqual(len(rollouts), 2, rollouts)
+        self.assertIn("deployment/kube-agents-controller-manager", rollouts[0])
+        self.assertIn("deployment/platform-agent-gateway", rollouts[1])
+        self.assertFalse(any("platform-agent-shell" in c for c in calls), calls)
+        self.assertFalse(any("platform-agent-credential-proxy" in c for c in calls), calls)
+        self.assertIn("Skipping platform-agent-shell and platform-agent-credential-proxy rollout waits in operator mode", proc.stdout)
+
+    def test_harness_mode_waits_for_gateway_sandbox_and_broker_and_propagates_failure(self):
+        proc_ok, calls_ok = self._run_verify(mode="harness")
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stdout + proc_ok.stderr)
+        rollouts_ok = [c for c in calls_ok if c.startswith("rollout status ")]
+        self.assertEqual(len(rollouts_ok), 3, rollouts_ok)
+        self.assertIn("deployment/platform-agent-gateway", rollouts_ok[0])
+        self.assertIn("statefulset/platform-agent-shell", rollouts_ok[1])
+        self.assertIn("deployment/platform-agent-credential-proxy", rollouts_ok[2])
+        self.assertNotIn("Skipping platform-agent-shell", proc_ok.stdout)
+
+        proc_fail, calls_fail = self._run_verify(
+            mode="harness",
+            fail_targets=("deployment/platform-agent-credential-proxy",),
+        )
+        self.assertNotEqual(proc_fail.returncode, 0, proc_fail.stdout + proc_fail.stderr)
+        self.assertTrue(
+            any("rollout status deployment/platform-agent-credential-proxy" in c for c in calls_fail),
+            calls_fail,
+        )
+
+    def test_full_mode_waits_for_operator_gateway_sandbox_and_broker_and_propagates_failure(self):
+        proc_ok, calls_ok = self._run_verify(mode="full")
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stdout + proc_ok.stderr)
+        rollouts_ok = [c for c in calls_ok if c.startswith("rollout status ")]
+        self.assertEqual(len(rollouts_ok), 4, rollouts_ok)
+        self.assertIn("deployment/kube-agents-controller-manager", rollouts_ok[0])
+        self.assertIn("deployment/platform-agent-gateway", rollouts_ok[1])
+        self.assertIn("statefulset/platform-agent-shell", rollouts_ok[2])
+        self.assertIn("deployment/platform-agent-credential-proxy", rollouts_ok[3])
+        self.assertNotIn("Skipping platform-agent-shell", proc_ok.stdout)
+
+        proc_fail, calls_fail = self._run_verify(
+            mode="full",
+            fail_targets=("deployment/platform-agent-credential-proxy",),
+        )
+        self.assertNotEqual(proc_fail.returncode, 0, proc_fail.stdout + proc_fail.stderr)
+        self.assertTrue(
+            any("rollout status deployment/platform-agent-credential-proxy" in c for c in calls_fail),
+            calls_fail,
+        )
+
+    def test_harness_mode_skips_rollout_wait_when_sandbox_or_broker_object_is_missing(self):
+        proc, calls = self._run_verify(
+            mode="harness",
+            missing_targets=(
+                "statefulset/platform-agent-shell",
+                "deployment/platform-agent-credential-proxy",
+            ),
+            fail_targets=(
+                "statefulset/platform-agent-shell",
+                "deployment/platform-agent-credential-proxy",
+            ),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        rollouts = [c for c in calls if c.startswith("rollout status ")]
+        self.assertEqual(len(rollouts), 1, rollouts)
+        self.assertIn("deployment/platform-agent-gateway", rollouts[0])
+        self.assertTrue(any("get statefulset platform-agent-shell" in c for c in calls), calls)
+        self.assertTrue(any("get deployment platform-agent-credential-proxy" in c for c in calls), calls)
+
+    def test_main_invokes_verify_post_upgrade_health(self):
+        text = _UPGRADE_SH.read_text()
+        main = text[text.index("main() {"):]
+        self.assertIn('verify_post_upgrade_health "$target_namespace" "$restarted_agent" "$repo_dir"', main)
 
 
 if __name__ == "__main__":

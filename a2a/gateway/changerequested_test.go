@@ -70,14 +70,14 @@ func TestChangeRequested_OnlyAConfirmIntentSetsIt(t *testing.T) {
 // requested, and then with an empty parameter set beside the flag.
 func TestChangeRequested_ThePartIsAttachedWhenOnlyTheFlagIsSet(t *testing.T) {
 	r := startProfileRig(t)
-	r.g.profiles.put("chat", &lib.AgentCard{Name: "chat"})
+	r.g.profiles.put("chat", &lib.AgentCard{Name: "chat", Delegates: true})
 	r.adapter.inbox <- profileTurn("discord:cr/4", "chat", nil)
 	if found, _ := submittedChange(t, submissionOn(t, r, "chat")); found {
 		t.Fatal("a parameterless free-text submission carries a taskParameters part")
 	}
 
 	r2 := startProfileRig(t)
-	r2.g.profiles.put("chat", &lib.AgentCard{Name: "chat"})
+	r2.g.profiles.put("chat", &lib.AgentCard{Name: "chat", Delegates: true})
 	r2.adapter.inbox <- confirmTurn("discord:cr/5", "chat", nil)
 	params, found, err := lib.TaskParametersOf(messageParts(t, submissionOn(t, r2, "chat")))
 	if err != nil || !found || !params.ChangeRequested || len(params.Parameters) != 0 {
@@ -140,7 +140,7 @@ func TestChangeRequested_AChildInheritsItsParentsAndCannotRaiseIt(t *testing.T) 
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := startProfileRig(t)
-			r.g.profiles.put("chat", &lib.AgentCard{Name: "chat"})
+			r.g.profiles.put("chat", &lib.AgentCard{Name: "chat", Delegates: true})
 			ctx := context.Background()
 			conv := "discord:cr-child/" + string(rune('a'+i))
 			turn := profileTurn(conv, "chat", nil)
@@ -408,7 +408,7 @@ func TestTheIngressLineRecordsChangeRequested(t *testing.T) {
 			r := startRigWithLogger(t, func(c *Config) { c.ScopeFile = scope; c.Namespace = "kubeagents-system" },
 				slog.New(slog.NewTextHandler(logs, nil)))
 			r.g.profiles.put("cluster", &lib.AgentCard{Name: "cluster", Parameters: clusterParams, YieldToPinned: true})
-			r.g.profiles.put("prod-east", &lib.AgentCard{Name: "prod-east", Parameters: clusterParams,
+			r.g.profiles.put("prod-east", &lib.AgentCard{Name: "prod-east", Parameters: clusterParams, Delegates: true,
 				ClusterRef: &lib.ClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}})
 			r.adapter.inbox <- tc.turn
 			_ = submissionOn(t, r, "prod-east")
@@ -474,5 +474,64 @@ func TestChangeRequested_AParameterNamedForItIsNeverAChangeRequest(t *testing.T)
 				t.Fatalf("published %d message(s) for a refused turn: %s", len(got), got[0].subject)
 			}
 		})
+	}
+}
+
+// TestChangeRequested_NeverReachesBelowAWake: the confirm's permit goes to a
+// confirmed turn's child (the first hop, as before #6861), but never to a
+// wake's child: a session-route confirm names no target to match a second
+// step against. A child's own children inherit from it, so the permit is gone
+// at depth 3 too.
+func TestChangeRequested_NeverReachesBelowAWake(t *testing.T) {
+	turn := TaskRef{ID: "turn", ChangeRequested: true}
+	if !childChangeRequested(turn) {
+		t.Fatal("a confirmed turn's child lost the permit (the first hop)")
+	}
+	wake := TaskRef{ID: "wake", Role: taskRoleWake, WakeDelegate: true, ChangeRequested: true}
+	if childChangeRequested(wake) {
+		t.Fatal("a wake's child (depth 2) carries the permit")
+	}
+	depth2 := TaskRef{ID: "child", Role: taskRoleChild, ParentTaskID: "wake", ChangeRequested: childChangeRequested(wake)}
+	if childChangeRequested(depth2) {
+		t.Fatal("the wake's child's child (depth 3) carries the permit")
+	}
+}
+
+// TestChangeRequested_AWakesProfileChildGetsNoPermit is the review's probe
+// (toshiowang, #7246): a woken session that carries its delegating turn's
+// confirm delegates to the cluster profile on a cluster nobody confirmed, and
+// the child is submitted without the permit, on its entry and its
+// submission's taskParameters, so it needs a fresh confirm.
+func TestChangeRequested_AWakesProfileChildGetsNoPermit(t *testing.T) {
+	t.Parallel()
+	r, spawn, _ := startFanOutRig(t, 2)
+	ctx := context.Background()
+	conv := "discord:g1/cr-wake-child"
+	wake, _, wexec, _ := wokenSession(t, r, spawn, conv, "prod-east needs a PodDisruptionBudget")
+	putRecord(t, r, conv, func(rec *SessionRecord) {
+		for i := range rec.Tasks {
+			if rec.Tasks[i].ID == wake.TaskID {
+				rec.Tasks[i].ChangeRequested = true
+			}
+		}
+	})
+	if err := wexec.PublishArtifact(ctx, delegateArtifactWithParameters(t, "cluster", "apply the PodDisruptionBudget", targetParams("p1", "us-east1", "prod-west"))); err != nil {
+		t.Fatal(err)
+	}
+	var child TaskRef
+	waitForRecord(t, r, conv, "the wake's child", func(rec *SessionRecord) bool {
+		for _, ref := range rec.Tasks {
+			if ref.ParentTaskID == wake.TaskID && ref.Role == taskRoleChild {
+				child = ref
+				return true
+			}
+		}
+		return false
+	})
+	if child.ChangeRequested {
+		t.Fatal("the wake's child is on record with the permit")
+	}
+	if _, got := submittedChange(t, childEnv(t, r, child)); got {
+		t.Fatal("the wake's profile child was submitted with changeRequested")
 	}
 }

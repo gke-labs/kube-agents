@@ -6655,14 +6655,16 @@ class BootstrapRecordsIdentityKeysOnlyWhenSetTest(unittest.TestCase):
 
     def test_a_configured_name_is_recorded(self):
         out = self._bootstrap({"PLATFORM_AGENT_GSA_NAME": "agent-two-gsa",
+                               "CHAT_GSA_NAME": "chat-two-gsa",
                                "GKE_DB_KMS_KEYRING": "ring-two"})
         self.assertIn("PLATFORM_AGENT_GSA_NAME=agent-two-gsa\n", out)
+        self.assertIn("CHAT_GSA_NAME=chat-two-gsa\n", out)
         self.assertIn("GKE_DB_KMS_KEYRING=ring-two\n", out)
 
     def test_an_unset_name_is_not_frozen_as_a_default(self):
         out = self._bootstrap({})
         for key in ("PLATFORM_AGENT_GSA_NAME", "GITHUB_MINTER_GSA_NAME", "LITELLM_GSA_NAME",
-                    "GKE_DB_KMS_KEYRING", "GKE_DB_KMS_KEY", "NAMESPACE"):
+                    "CHAT_GSA_NAME", "GKE_DB_KMS_KEYRING", "GKE_DB_KMS_KEY", "NAMESPACE"):
             with self.subTest(key=key):
                 # re.MULTILINE, or `^` anchors at offset 0 only -- which is the
                 # file's comment header, so the assertion could never fail.
@@ -8067,31 +8069,31 @@ class SlackGatewaySettingsWiringTest(unittest.TestCase):
                 self.assertIn("PROMPT: Continue without a home channel for now? (y/N)", out)
                 self.assertIn("HOME=[C0123ABCD]", proc.stdout, out)
             with self.subTest(locale=locale, platform="google_chat"):
-                proc = self._interview("", "", ["", "", "", "\u3000\u202f", "y"], choice="1", locale=locale)
+                proc = self._interview("", "", ["", "", "", "", "\u3000\u202f", "y"], choice="1", locale=locale)
                 out = proc.stdout + proc.stderr
                 self.assertIn("PROMPT: Continue without a home channel for now? (y/N)", out)
-                self.assertIn("went on ASKED=5", proc.stdout, out)
+                self.assertIn("went on ASKED=6", proc.stdout, out)
 
     def test_the_google_chat_home_channel_is_confirmed_too(self):
         # #3320 on Chat, which the gateway takes whenever it is enabled under
-        # next. Allowlist, topic, subscription, then the home channel.
-        lead = ["", "", ""]
+        # next. Allowlist, Chat project ID, topic, subscription, then the home channel.
+        lead = ["", "", "", ""]
         proc = self._interview("", "", lead + ["", "n", "spaces/AAA"], choice="1")
         out = proc.stdout + proc.stderr
-        self.assertIn("went on ASKED=6", proc.stdout, out)
+        self.assertIn("went on ASKED=7", proc.stdout, out)
         self.assertIn("PROMPT: Google Chat Home Channel / Space ID (e.g. spaces/AAAA...; alerts and reports post there)", out)
         self.assertIn("GOOGLE_CHAT_HOME_CHANNEL is empty", out)
         self.assertIn("PROMPT: Continue without a home channel for now? (y/N)", out)
         proc = self._interview("", "", lead + ["", "y"], choice="1")
-        self.assertIn("went on ASKED=5", proc.stdout, proc.stdout + proc.stderr)
+        self.assertIn("went on ASKED=6", proc.stdout, proc.stdout + proc.stderr)
 
     def test_choosing_both_asks_the_gateway_prompts(self):
-        # Allowlist, topic, subscription and home for Chat, then Slack's five.
-        chat = ["", "", "", "spaces/AAA"]
+        # Allowlist, Chat project ID, topic, subscription and home for Chat, then Slack's five.
+        chat = ["", "", "", "", "spaces/AAA"]
         answers = ["xoxb-1-secretpart", "xapp-1", "U0123ABCD", "C0123ABCD", "#ops"]
         proc = self._interview("", "", chat + answers, choice="3")
         out = proc.stdout + proc.stderr
-        self.assertIn("went on ASKED=9", proc.stdout, out)
+        self.assertIn("went on ASKED=10", proc.stdout, out)
         self.assertIn("PROMPT: Slack Bot Token (xoxb-..., one workspace: the A2A gateway takes a single token)", out)
         self.assertNotIn("comma-separated for several workspaces", out)
 
@@ -8101,7 +8103,7 @@ class SlackGatewaySettingsWiringTest(unittest.TestCase):
         # digest, not that they go to Slack's home channel.
         for seeded, there in (("#general", None), ("C0123ABCD", "Slack's home channel")):
             with self.subTest(seeded=seeded):
-                chat = ["", "", "", "", "y"]
+                chat = ["", "", "", "", "", "y"]
                 answers = ["xoxb-1-secretpart", "xapp-1", "U0123ABCD", "C0123ABCD", "#ops"]
                 proc = self._interview("", f"SLACK_HOME_CHANNEL={seeded}\n", chat + answers, choice="3")
                 out = proc.stdout + proc.stderr
@@ -8336,6 +8338,14 @@ class SlackGatewaySettingsWiringTest(unittest.TestCase):
                                    'gcloud() { return 1; }')
         self.assertIn("rc=0", out)
         self.assertIn("CHECKLIST args=[] number=[]", out)
+
+    def test_the_menu_reads_the_chat_project_number_when_chat_project_id_is_set(self):
+        out = self._menu_checklist(
+            'google_chat_enabled=true\nexport CHAT_PROJECT_ID=workspace-chat-proj\n'
+            'gcloud() { if [ "$1 $2 $3" = "projects describe workspace-chat-proj" ]; then echo 777888999; else echo 111222333; fi; }'
+        )
+        self.assertIn("rc=0", out)
+        self.assertIn("CHECKLIST args=[] number=[777888999]", out)
 
     def test_the_menu_reads_google_chat_on_the_way_the_generator_does(self):
         out = self._menu_checklist("google_chat_enabled=yes slack_enabled=false")
@@ -8624,7 +8634,7 @@ class SlackPromptsKeepTheirCurrentValuesTest(unittest.TestCase):
         )
 
     def test_each_google_chat_prompt_defaults_to_its_own_current_value(self):
-        for var in ("allowed_users", "chat_topic_name", "chat_sub_name", "google_chat_home_channel"):
+        for var in ("allowed_users", "chat_project_id", "chat_topic_name", "chat_sub_name", "google_chat_home_channel"):
             with self.subTest(var=var):
                 self.assertRegex(
                     self._SOURCE,
@@ -9048,7 +9058,7 @@ class ChatFlagsAgreeWithInstallEnvTest(unittest.TestCase):
     # integration's settings and nothing in the test exported them.
     _EMPTY_COMPANIONS = {
         "SLACK_ENABLED": "SLACK_ALLOWED_USERS=''\nSLACK_HOME_CHANNEL=''\nSLACK_HOME_CHANNEL_NAME=''\nSLACK_HOME_CHANNEL_POLICY=''\n",
-        "GOOGLE_CHAT_ENABLED": "ALLOWED_USERS=''\nCHAT_TOPIC_NAME=''\nGOOGLE_CHAT_HOME_CHANNEL=''\nGOOGLE_CHAT_HOME_CHANNEL_POLICY=''\nGOOGLE_CHAT_MODE=''\n",
+        "GOOGLE_CHAT_ENABLED": "ALLOWED_USERS=''\nCHAT_PROJECT_ID=''\nCHAT_MANAGE_PROJECT=''\nCHAT_TOPIC_NAME=''\nGOOGLE_CHAT_HOME_CHANNEL=''\nGOOGLE_CHAT_HOME_CHANNEL_POLICY=''\nGOOGLE_CHAT_MODE=''\n",
     }
 
     def _check(self, tmp, content, flags, extra_env=None):
@@ -9437,6 +9447,8 @@ class ChatFlagsAgreeWithInstallEnvTest(unittest.TestCase):
                 ("--slack-home-channel-name", "SLACK_HOME_CHANNEL_NAME", "#gke alerts"),
                 ("--slack-home-channel-policy", "SLACK_HOME_CHANNEL_POLICY", "manual"),
                 ("--google-chat-allowed-users", "ALLOWED_USERS", "a@example.com b@example.com"),
+                ("--chat-project-id", "CHAT_PROJECT_ID", "workspace-chat-proj"),
+                ("--chat-manage-project", "CHAT_MANAGE_PROJECT", "false"),
                 ("--google-chat-home-channel", "GOOGLE_CHAT_HOME_CHANNEL", "spaces/AAAA"),
                 ("--google-chat-home-channel-policy", "GOOGLE_CHAT_HOME_CHANNEL_POLICY", "manual"),
                 ("--chat-topic-name", "CHAT_TOPIC_NAME", "my-topic"),
@@ -9499,10 +9511,12 @@ class ChatFlagsAgreeWithInstallEnvTest(unittest.TestCase):
                 ),
                 (
                     "--enable-google-chat",
-                    "GOOGLE_CHAT_ENABLED=true ALLOWED_USERS=a@example.com CHAT_TOPIC_NAME=my-topic "
+                    "GOOGLE_CHAT_ENABLED=true ALLOWED_USERS=a@example.com CHAT_PROJECT_ID=chat-proj "
+                    "CHAT_MANAGE_PROJECT=false CHAT_TOPIC_NAME=my-topic "
                     "GOOGLE_CHAT_HOME_CHANNEL=spaces/A GOOGLE_CHAT_HOME_CHANNEL_POLICY=manual "
                     "GOOGLE_CHAT_MODE=debug CHAT_SUB_NAME=my-sub",
-                    ["ALLOWED_USERS=a@example.com", "CHAT_TOPIC_NAME=my-topic",
+                    ["ALLOWED_USERS=a@example.com", "CHAT_PROJECT_ID=chat-proj",
+                     "CHAT_MANAGE_PROJECT=false", "CHAT_TOPIC_NAME=my-topic",
                      "GOOGLE_CHAT_HOME_CHANNEL=spaces/A", "GOOGLE_CHAT_HOME_CHANNEL_POLICY=manual",
                      "GOOGLE_CHAT_MODE=debug", "GOOGLE_CHAT_ENABLED=true"],
                     ("CHAT_SUB_NAME",),
@@ -9627,7 +9641,14 @@ class ChatFlagsAgreeWithInstallEnvTest(unittest.TestCase):
 
     def test_the_menu_refuses_a_chat_flag_it_would_drop(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for flag in ("--enable-slack", "--enable-google-chat=false", "--slack-allowed-users=U1", "--chat-topic-name=t"):
+            for flag in (
+                "--enable-slack",
+                "--enable-google-chat=false",
+                "--slack-allowed-users=U1",
+                "--chat-topic-name=t",
+                "--chat-project-id=chat-proj",
+                "--chat-manage-project=false",
+            ):
                 with self.subTest(flag=flag):
                     proc = self._run(
                         f'run_menu_system() {{ echo "MENU RAN"; }}; print_banner() {{ :; }}; main --menu {flag}',
@@ -10192,6 +10213,10 @@ KUBE_AGENTS_SOURCE_ONLY=true source "{_INSTALL_SH}"
             self.assertIn("Tool 'gke-gcloud-auth-plugin' is still missing", proc.stderr + proc.stdout)
 
 
+# How the error banner names the log's tee when that is the command it blames.
+_TEE_NAMED_IN_BANNER = '): tee "'
+
+
 class RunLifecycleApplyTrapTest(unittest.TestCase):
     """Verifies that run_lifecycle_apply does not trigger duplicate ERR traps or
     misleading 'tee' error banners when lifecycle.sh fails (#1298)."""
@@ -10311,6 +10336,107 @@ KUBE_AGENTS_SOURCE_ONLY=true source "{_INSTALL_SH}"
         self.assertEqual(proc.returncode, 0, f"Stderr: {proc.stderr}")
         self.assertTrue(log_file.exists())
         self.assertIn("Apply complete", log_file.read_text())
+
+    def _wait_for(self, condition, what, proc):
+        deadline = time.monotonic() + _INSTALLER_RUN_TIMEOUT_SECONDS
+        while not condition():
+            # A run that ended cannot meet the condition later: say so at once.
+            if proc.poll() is not None and not condition():
+                raise AssertionError(f"{what}: the run ended with {proc.returncode} first")
+            if time.monotonic() > deadline:
+                os.killpg(proc.pid, signal.SIGKILL)
+                raise AssertionError(f"{what} within {_INSTALLER_RUN_TIMEOUT_SECONDS}s")
+            time.sleep(0.05)
+
+    def test_one_ctrl_c_lets_the_apply_shut_down_and_log_it(self):
+        """Ctrl-C reaches every process in the foreground group. The tee that
+        copies the apply to the log must outlive it, or the next line
+        lifecycle.sh prints meets a closed pipe and SIGPIPE ends the apply
+        before Terraform has saved state and released the lock (#6902).
+
+        The stub lifecycle.sh stands in for that shutdown: it holds a lock
+        file, traps INT, and after the signal prints, removes the lock and
+        prints again. It writes nothing after the signal until the test lets
+        it, so on a tee that dies of SIGINT the pipe is closed by then."""
+        repo_dir = self._tmp_path / "mock-repo"
+        compose_dir = repo_dir / "terraform" / "examples" / "full-install"
+        compose_dir.mkdir(parents=True)
+        lock = self._tmp_path / "state.lock"
+        trapped = self._tmp_path / "trapped"
+        release = self._tmp_path / "release"
+        wait_fifo = self._tmp_path / "wait.fifo"
+        lifecycle_sh = compose_dir / "lifecycle.sh"
+        # Wait for SIGINT via a shell-builtin `read` on a self-opened FIFO
+        # rather than a foreground `sleep` loop: while bash waits for an
+        # external child (`sleep`), it runs the `INT` trap only if the child
+        # reports `WIFSIGNALED` with `SIGINT`, so a signal arriving as `sleep`
+        # exits normally with status 0 is discarded under load (#7512).
+        lifecycle_sh.write_text(f"""#!/bin/bash
+interrupted=""
+trap 'interrupted=1' INT
+mkfifo "{wait_fifo}"
+exec 3<>"{wait_fifo}"
+: > "{lock}"
+echo "apply started"
+while [ -z "$interrupted" ]; do read -r -t 1 <&3 || true; done
+: > "{trapped}"
+while [ ! -e "{release}" ]; do sleep 0.1; done
+echo "Interrupt received. Gracefully shutting down..."
+rm -f "{lock}"
+echo "state saved, lock released"
+exit 1
+""")
+        lifecycle_sh.chmod(0o755)
+        log_file = self._tmp_path / "provision.log"
+        script = f"""
+source "{_INSTALLER_COMMON}"
+KUBE_AGENTS_SOURCE_ONLY=true source "{_INSTALL_SH}"
+run_lifecycle_apply "{repo_dir}" "{log_file}"
+"""
+        env = get_isolated_test_env(overrides={
+            "KUBE_AGENTS_INSTALL_ENV": str(self._empty_install_env),
+            "KUBE_AGENTS_INSTALL_REPORT_FILE": str(self._report_file),
+        })
+        out_path = self._tmp_path / "stdout"
+        err_path = self._tmp_path / "stderr"
+        with open(out_path, "w") as out, open(err_path, "w") as err:
+            # A process group of its own, so the signal reaches what a
+            # terminal's Ctrl-C reaches and not the test runner. SIGINT at its
+            # default: a runner started with it ignored (a `&` job of a
+            # non-interactive shell) would hand that on, and nothing here
+            # would then see the signal.
+            proc = subprocess.Popen(
+                ["bash", "-c", script], stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                env=env, cwd=str(_REPO_ROOT), start_new_session=True,
+                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+            )
+            try:
+                self._wait_for(
+                    lambda: log_file.exists() and "apply started" in log_file.read_text(),
+                    "the apply's first line never reached the log", proc)
+                os.killpg(proc.pid, signal.SIGINT)
+                self._wait_for(trapped.exists, "the stub never saw SIGINT", proc)
+                # Only how surely an unfixed tee is gone before the stub's next
+                # write depends on this pause; a tee that ignores SIGINT is
+                # there however long it is.
+                time.sleep(0.5)
+                release.write_text("")
+                returncode = proc.wait(timeout=_INSTALLER_RUN_TIMEOUT_SECONDS)
+            finally:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+        log = log_file.read_text()
+        stderr = err_path.read_text()
+        self.assertFalse(lock.exists(), f"the apply died holding the lock; log:\n{log}\nstderr:\n{stderr}")
+        self.assertIn("Gracefully shutting down", log)
+        self.assertIn("state saved, lock released", log)
+        self.assertIn("state saved, lock released", out_path.read_text())
+        # The interrupted apply is reported as the failed command, as any
+        # other apply that exits non-zero is.
+        self.assertEqual(returncode, 1, stderr)
+        self.assertIn("(exit code 1): ./lifecycle.sh apply -auto-approve -input=false", stderr)
+        self.assertNotIn(_TEE_NAMED_IN_BANNER, stderr)
 
     def test_a_failure_inside_a_sourced_library_names_its_file_and_function(self):
         """The abort banner points at the frame that failed.
@@ -12778,6 +12904,15 @@ class DomainScopedFlagsTest(unittest.TestCase):
             help_text,
         )
 
+    def test_chat_project_id_and_chat_manage_project_flags_reach_parameters(self):
+        """--chat-project-id and --chat-manage-project populate their PARAM_* vars."""
+        proc = self._parse(
+            "--chat-project-id=chat-host-proj --chat-manage-project=false",
+            'echo "P=[$PARAM_CHAT_PROJECT_ID] M=[$PARAM_CHAT_MANAGE_PROJECT]"',
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("P=[chat-host-proj] M=[false]", proc.stdout)
+
 
 class SlackRequiresTokensNonInteractivelyTest(unittest.TestCase):
     """--enable-slack with nobody to ask for the tokens is refused.
@@ -12994,6 +13129,7 @@ class ToggleValuesAreValidatedTest(unittest.TestCase):
     # is applied with ${VAR:-...}, which reads the empty assignment as "unset".
     PARSE_TIME_CHECKED_TOGGLES = [
         "--enable-google-chat",
+        "--chat-manage-project",
         "--enable-slack",
         "--enable-gke-backup-plan",
         "--disallow-secrets-read",
@@ -13051,6 +13187,7 @@ class ToggleValuesAreValidatedTest(unittest.TestCase):
     # The environment key each toggle is seeded from, before parse_args runs.
     SEEDED_TOGGLE_ENV_KEYS = {
         "--enable-google-chat": "GOOGLE_CHAT_ENABLED",
+        "--chat-manage-project": "CHAT_MANAGE_PROJECT",
         "--enable-slack": "SLACK_ENABLED",
         "--enable-gke-backup-plan": "ENABLE_GKE_BACKUP_PLAN",
         "--disallow-secrets-read": "DISALLOW_SECRETS_READ",
@@ -13115,6 +13252,7 @@ class ToggleValuesAreValidatedTest(unittest.TestCase):
         )
         seeded_params = [
             "PARAM_ENABLE_GOOGLE_CHAT",
+            "PARAM_CHAT_MANAGE_PROJECT",
             "PARAM_ENABLE_SLACK",
             "PARAM_ENABLE_GKE_BACKUP_PLAN",
             "PARAM_DISALLOW_SECRETS_READ",

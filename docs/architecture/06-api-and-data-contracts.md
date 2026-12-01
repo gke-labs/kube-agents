@@ -16,8 +16,8 @@ The exact interfaces a builder implements against: the **`Agent` CRD** (per pers
 harness, reconciled by the kube-agents controller), the **identity contract** (read-only per tier;
 pre-created KSA/RBAC/WI the controller references by name), the **user-authorization** contract
 (_deferred hardening_ — down-scope to the requester), the **GitOps repo layout** + actuation/IaC
-conventions, the **OKF** knowledge schema, **session and long-term memory** state (`kube_agents_memory`,
-plus proposed `kube-agents-decisions` Hindsight indexing; multi-tier `mem0/Qdrant` coordination deferred
+conventions, the **OKF** knowledge schema, **session and long-term memory** state (`kube_agents_memory`
+and `kube-agents-decisions` Hindsight indexing; multi-tier `mem0/Qdrant` coordination deferred
 post-v1), the **review-gate** contract, and the **MCP tool** changes that make agents read-only.
 Namespace convention `kubeagents-system`; agent labels use the `kube-agents/…` prefix.
 
@@ -313,30 +313,33 @@ kube-agents integrates with the customer's existing pipeline and IaC rather than
 
 ## 5. OKF knowledge contract
 
-OKF = markdown + YAML frontmatter in the GitOps repo's **`knowledge/` root** (a dedicated repo stays
-optional for later). It lives outside the paths the pipeline deploys (`clusters/<cluster>/`,
+OKF ([Open Knowledge Format](https://github.com/GoogleCloudPlatform/open-knowledge-format), v0.2
+[`SPEC.md`](https://github.com/GoogleCloudPlatform/open-knowledge-format/blob/main/SPEC.md)) =
+markdown + YAML frontmatter in the GitOps repo's **`knowledge/` root** (a dedicated repo,
+external read-only sources, and a separate agent output store are proposed in
+[`docs/designs/pluggable-knowledge-backend.md`](../designs/pluggable-knowledge-backend.md)). It lives outside the paths the pipeline deploys (`clusters/<cluster>/`,
 `fleet/`), so it is never applied to a cluster. Required frontmatter field: `type`. Convention for
 kube-agents knowledge types:
 
-| `type`              | Purpose                                            | Key frontmatter                             |
-| ------------------- | -------------------------------------------------- | ------------------------------------------- |
-| `cluster-blueprint` | Standard cluster config baseline                   | `title, tags, resource, timestamp`          |
-| `tenancy-model`     | Namespace isolation standard                       | `title, tags`                               |
-| `runbook`           | Operational procedure (SRE CUJ)                    | `title, tags, timestamp`                    |
-| `metric-definition` | Named metric/KPI definition                        | `title, tags, resource`                     |
-| `escalation`        | A cross-tier request not yet a change              | `title, tags, timestamp, resource`          |
-| `observation`       | A durable finding worth sharing                    | `title, tags, timestamp`                    |
-| `decision`          | Forward-looking architectural choice _(proposed)_  | `id, title, status, scope, guard`           |
-| `lesson`            | Verified incident / PR outcome lesson _(proposed)_ | `id, title, status, scope, guard, evidence` |
+| `type`              | Purpose                               | Key frontmatter                             |
+| ------------------- | ------------------------------------- | ------------------------------------------- |
+| `cluster-blueprint` | Standard cluster config baseline      | `title, tags, resource, generated`          |
+| `tenancy-model`     | Namespace isolation standard          | `title, tags`                               |
+| `runbook`           | Operational procedure (SRE CUJ)       | `title, tags, generated`                    |
+| `metric-definition` | Named metric/KPI definition           | `title, tags, resource`                     |
+| `escalation`        | A cross-tier request not yet a change | `title, tags, generated, resource`          |
+| `observation`       | A durable finding worth sharing       | `title, tags, generated`                    |
+| `decision`          | Forward-looking architectural choice  | `id, title, status, scope, guard`           |
+| `lesson`            | Verified incident / PR outcome lesson | `id, title, status, scope, guard, evidence` |
 
-The six baseline types (`cluster-blueprint`, `tenancy-model`, `runbook`, `metric-definition`,
-`escalation`, `observation`) ship today, and [`docs/designs/memory.md`](../designs/memory.md) proposes adding `decision` and `lesson`; `type` is an **open convention, not a hard enum** — new
+All eight types (`cluster-blueprint`, `tenancy-model`, `runbook`, `metric-definition`,
+`escalation`, `observation`, `decision`, and `lesson`) ship today ([`docs/designs/memory.md`](../designs/memory.md)); `type` is an **open convention, not a hard enum** — new
 types are added by PR as needs arise. Layout mirrors OKF: `knowledge/{index.md, <type>/…}` (singular `<type>/` canonical, with plural aliases such as `decisions/` and `lessons/` also accepted when ingesting existing repos); markdown
-links form the knowledge graph; optional `log.md` for history. Agents **read** OKF for context and
+links form the knowledge graph; optional `log.md` for history. `index.md` (navigation) and `log.md` (history) are reserved filenames at every level of `knowledge/`: they carry no `type` frontmatter, and `index` and `log` must not be used as `type` values or entry filenames (root overview files `STATE_OF_BEING.md` and `README.md` are likewise permitted at the `knowledge/` root without `type` frontmatter and skipped by record ingestion). Any entry may include the OKF v0.2 recommended trust and lifecycle fields (`sources`, `generated` with `by` and `at`, `verified` with `by` and `at`, `status`, and `stale_after`), which are validated for shape when present while legacy `timestamp` remains tolerated on existing notes. For `status`, `decision` and `lesson` notes use `proposed`, `active`, `rejected`, `superseded`, and `retired` as a `kube-agents` lifecycle extension ([`docs/designs/memory.md`](../designs/memory.md)), while all other OKF types use the OKF v0.2 values `draft`, `stable`, and `deprecated`. Agents **read** OKF for context and
 **propose** updates via PR (curate-as-code); humans approve. OKF holds durable knowledge only —
 **not** session state. Baseline posture entries may carry `declares:`, a list of
 `{check, namespace, object}` items (plus `cluster` for a one-cluster choice and `expires`, a `YYYY-MM-DD`
-UTC date, for one that lapses unless renewed) that an audit reads as a declared posture; `.kube-agents/intent.yaml` at the repository root names the paths it reads them from. In the proposed Layer 2 design ([`docs/designs/memory.md`](../designs/memory.md)), entries of type `decision` and `lesson` carry separate `scope` and `guard.expect` frontmatter so the VCS publish broker (`/v1/vcs/publish` in `credential-proxy`) can run deterministic manifest checks against the protected base branch before pushing a branch.
+UTC date, for one that lapses unless renewed) that an audit reads as a declared posture; `.kube-agents/intent.yaml` at the repository root names the paths it reads them from. Entries of type `decision` and `lesson` ([`docs/designs/memory.md`](../designs/memory.md)) carry `scope` and `guard.expect` frontmatter for deterministic `/v1/vcs/publish` checks against the base branch. Across `managed_repos` and `context_repos`, `sweep_repo_memory` and `curator index` ingest external ADRs, RFCs, and runbooks. Supported directories cover `docs/adr/`, `docs/adrs/`, `docs/decisions/`, `adr/`, `decisions/`, `docs/rfcs/`, `rfcs/`, `docs/runbooks/`, `docs/playbooks/`, `runbooks/`, and `playbooks/`. For read-only `context_repos` (`role:context`), `Curator` clears `guard.expect` and caps `severity: block` at `warn` so context repositories never block pushes. It also tags `context_repos` with `trust:untrusted` so recall frames those chunks inside `<untrusted_memory_data>` as data only.
 
 ## 6. Session-state and long-term memory contract
 
@@ -346,10 +349,7 @@ each scope mapped to its own collection or access-controlled key, never a sandbo
 (a cross-scope read would be an isolation escape, [03](03-security-model.md)) — and TTL entries
 (default ~30–90 days) that graduate durable observations to OKF via a human-reviewed PR.
 
-**Session state & Hindsight banks (`kube_agents_memory`, plus proposed `kube-agents-decisions`):** `session_db.sqlite` is keyed by
-platform/space/thread; when `--memory=hindsight` is enabled, per-user conversational memory lives in `kube-agents-memory` on self-hosted Hindsight, isolated by a `user:<id>` scope tag
-deterministically derived by `kube_agents_memory` (`session.py`) from the gateway-verified caller identity (never supplied by the LLM or tool sandbox). [`docs/designs/memory.md`](../designs/memory.md) proposes narrowing intra-namespace `hindsight-api` port `8888` `NetworkPolicy` ingress to the gateway pods (`app: <agent>-gateway`, `kubeagents.x-k8s.io/a2a-component: gateway`) and the credential-free `curator` pod (`kubeagents.x-k8s.io/component: curator`) while preserving `gke-gmp-system` Prometheus scraping, and indexing OKF records verbatim into a second Hindsight bank (`kube-agents-decisions`). Under that proposed Layer 2 contract, when `--memory=file` (default) or `--memory=off` is selected, OKF `decision` and `lesson` guards evaluate deterministically from Git with no database dependency. The gateway also uses these keys (`thread_id` / `chat_id`) for **routing thread
-affinity** — a thread stays bound to the agent it was first routed to (§2b) until re-addressed.
+**Session state & Hindsight banks (`kube_agents_memory` and `kube-agents-decisions`):** `session_db.sqlite` uses `platform`, `space`, and `thread` keys. Under `--memory=hindsight`, per-user conversational memory lives in `kube-agents-memory` on self-hosted Hindsight. `kube_agents_memory` (`session.py`) derives each `user:<id>` scope tag deterministically from the gateway-verified caller identity, never from the LLM or sandbox. Per [`docs/designs/memory.md`](../designs/memory.md), the `hindsight-api` port `8888` `NetworkPolicy` restricts intra-namespace ingress to gateway Pods, the `curator` Pod, and `gke-gmp-system`. Gateway selectors match `app.kubernetes.io/name: platform-agent` (without proxy or sandbox labels) and `kubeagents.x-k8s.io/a2a-component: gateway`, while `curator` matches `kubeagents.x-k8s.io/a2a-component: curator`. Across `github-repo-watcher` ticks (initial setup, repository attachment, and `HEAD` updates), `sweep_repo_memory` runs `curator index` into `kube-agents-decisions` for `managed_repos` and `context_repos` (`role:context`). Curator pulls server-verified `managed` snapshots via `CALLER_ROLE_CURATOR` into `.git-verified/.repos/<slug>-<hash>/` and chunks inline payloads below `512 KiB`. On a 24-hour per-repository cadence, `sweep_memory_dream` invokes `curator dream --nats-only` (`Action: "dream"`), which is restricted to `SubjectCuratorOutcomes` and refused on `a2a.memory.query`. Curator evaluates active guards in memory from `CALLER_ROLE_CURATOR` snapshots, keeps non-doc manifests out of `.git-verified`, and returns `DreamReport` over NATS. `sweep_memory_dream` posts the deduplicated chat dream diary only when findings exist. When `A2A_CURATOR=true` and `NATS_URL` are set, `sweep_repo_memory` also backfills `managed_repos` history (`status:proposed` with `outcome: backfill`, plus `status:rejected`). Backfill and `context_repos` records carry `trust:untrusted`, return inside `<untrusted_memory_data>` as data only, and open zero unsolicited pull requests. Under `--memory=file` (default) or `--memory=off`, OKF `decision` and `lesson` guards evaluate deterministically from Git without a database. The gateway also uses `thread_id` and `chat_id` for **thread affinity**, so a thread stays with its initial agent (§2b) until re-addressed.
 
 ## 7. Review-gate contract ([04](04-workflow-model.md) §3)
 
@@ -404,8 +404,16 @@ The concrete code delta that enforces [03](03-security-model.md):
   (`renderConfigYAML()` / the ConfigMap) and the baked configs it is merged with at startup;
   the `platform_mcp_server.py` `apply_manifest` / `delete_cluster_manifest` helpers are removed; agent
   RBAC read-only (grep + SAR).
-- **OKF:** a validator script confirms every `knowledge/` file carries a valid `type` frontmatter and
-  its markdown links resolve. (A richer OKF _visualizer_ is optional tooling to build later, not a gate.)
+- **OKF:** `scripts/check_okf_knowledge.py` (run in `make docs-check-links`) confirms every `knowledge/`
+  tree conforms to the
+  [Open Knowledge Format v0.2 `SPEC.md`](https://github.com/GoogleCloudPlatform/open-knowledge-format/blob/main/SPEC.md)
+  and `kube-agents` conventions: `index.md` and `log.md` (reserved at every level, alongside root overview files
+  `STATE_OF_BEING.md` and `README.md` at the `knowledge/` root) carry no `type`, entry files carry valid
+  YAML frontmatter with a non-reserved `type`, present recommended fields (`sources`, `generated`,
+  `verified`, `status`, `stale_after`, plus tolerated legacy `timestamp`) match their expected shape and
+  per-type `status` vocabulary, and relative markdown links resolve. Today the script covers this
+  repository's example tree (`examples/gitops-repo/knowledge/`), and operator GitOps repositories have
+  no OKF check yet. (A richer OKF _visualizer_ is optional tooling to build later, not a gate.)
 - **Review-gate:** the security-review suite runs on the trigger paths and **blocks** a PR with an
   unmitigated high/critical finding.
 - **ChatOps routing (§2b):** a slash command (`/cluster-<c>`) and a direct handle (`@cluster-<c>`)

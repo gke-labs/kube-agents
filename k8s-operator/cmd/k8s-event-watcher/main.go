@@ -229,7 +229,7 @@ func parseFlags(args []string) (*flags, error) {
 	fs.DurationVar(&f.dedupWindow, "dedup-window", 5*time.Minute, "Rolling window for (uid,reason) dedup.")
 	fs.StringVar(&f.dedupPersist, "dedup-persist", "", "Optional path to persist dedup cache across sidecar restart.")
 	fs.IntVar(&f.unhealthyMinCount, "unhealthy-min-count", 3, "Require this many consecutive Unhealthy events before firing.")
-	fs.IntVar(&f.backoffMinCount, "backoff-min-count", 3, "Require this many consecutive crash-loop (BackOff/CrashLoopBackOff) events before firing. Suppresses startup races that resolve on their own. 1 = fire on the first event.")
+	fs.IntVar(&f.backoffMinCount, "backoff-min-count", 3, "Require this many consecutive crash-loop (BackOff/CrashLoopBackOff) events before firing. Suppresses startup races that resolve on their own. 1, with --settle=0, = fire on the first event.")
 	fs.IntVar(&f.imagePullTransientMinCount, "imagepull-transient-min-count", 3, "Require this many consecutive image-pull failures before firing, when the error looks self-clearing (registry 429/5xx, timeouts). Terminal causes such as a bad tag, and any cause the classifier does not recognize, always fire on the first event. 1 = fire on the first event.")
 	fs.IntVar(&f.failedSchedulingMinCount, "failedscheduling-min-count", defaultFailedSchedulingMinCount, "Require this many consecutive FailedScheduling events before firing, when cluster-autoscaler has recorded no verdict on the pod. A NotTriggerScaleUp on the pod fires at any count; a TriggeredScaleUp holds at any count for --scaleup-hold. Both need their reason in --reason. 1, with --failedscheduling-min-span=0, = fire on the first event.")
 	fs.DurationVar(&f.failedSchedulingMinSpan, "failedscheduling-min-span", defaultFailedSchedulingMinSpan, "How long a FailedScheduling with no cluster-autoscaler verdict has to have lasted, by the event's own first and last sighting, before it fires, on top of --failedscheduling-min-count. Holds the burst a node scale-down drives the count through for a pod placed seconds later. 0 = off.")
@@ -1376,16 +1376,16 @@ func realMain(argv []string) error {
 		return err
 	}
 
+	// Publish cluster_up at 0 and flip watch_set_ready to 1 atomically, so any
+	// scrape that sees watch_set_ready=1 already sees every initial cluster's
+	// series even when waiting on --gateway-url or running under --dry-run.
+	m.publishWatchSet(clusters)
+
 	// After buildWatchSet, so a watch set that cannot be built still exits
 	// at once and counts as a failed start to the entrypoint's supervisor;
 	// before any dedup cache, so nothing is restored or snapshotted while
-	// the process may yet be a standby. cluster_up is published at 0 first,
-	// so the wait reads as "registered, not yet watching" rather than as no
-	// watcher at all.
+	// the process may yet be a standby.
 	if f.gatewayURL != "" && !f.dryRun {
-		for _, tc := range clusters {
-			m.clusterUp.WithLabelValues(tc.Name, tc.ProjectID, tc.Location).Set(0)
-		}
 		waitForGateway(ctx, f.gatewayURL, f.gatewayWait, gatewayProbeInterval)
 		if ctx.Err() != nil {
 			return nil
