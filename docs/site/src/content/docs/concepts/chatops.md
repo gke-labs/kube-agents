@@ -631,7 +631,7 @@ When an auto-merged fix is still broken, the post-merge check opens a pull reque
 
 A member listed in `KUBEAGENTS_DIAL_ADMINS` also gets the level's radio buttons and a **Request auto-merge** or **Stop** button for the repository shown. Everyone else sees the same lines read-only. The agent checks the presser on every change, and its one-line answer appears under the panel for the person who pressed. While a step-down's pull request is open, **Stop** answers that it is already stopping and opens nothing, and **Request auto-merge** is refused until that pull request is merged or closed.
 
-Risk-tier rules (`max_risk` in `.kube-agents/automation.yaml`) apply only to `dev` and `test` environments and obey the dial's top-level Auto-merge ceiling. They do not yet appear as per-kind clean-merge rows on the panel, though `KUBEAGENTS_POST_MERGE_CHECK` verifies merged risk-classified changes (`verified_healthy`) and opens a `reason:` step-down pull request if an auto-merged change is still broken.
+Risk-tier rules (`max_risk` in `.kube-agents/automation.yaml`) apply only to `dev` and `test` environments and obey the dial's top-level Auto-merge ceiling. They do not yet appear as per-kind clean-merge rows on the panel. For changes under `clusters/<cluster>/`, `KUBEAGENTS_POST_MERGE_CHECK` verifies merged risk-classified pull requests (`verified_healthy`) and opens a `reason:` step-down pull request if an auto-merged change is still broken.
 
 ### People seen
 

@@ -213,6 +213,8 @@ def _extract_risk_record_fields(
     if not cluster:
         return None
     project, location = resolve_cluster(cluster)
+    if not (project and location):
+        return None
 
     namespace = str(chosen.get("namespace") or DEFAULT_NAMESPACE)
     obj = f"{chosen['kind']}/{chosen['name']}"

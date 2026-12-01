@@ -1436,6 +1436,27 @@ class RiskPostMergeCheckTest(unittest.TestCase):
         self.assertEqual(seen["closed"], [url])
         self.assertIsNone(self.conn.execute("SELECT * FROM post_merge_records WHERE url = ?", (url,)).fetchone())
 
+    def test_notice_merges_drops_risk_verdict_without_resolved_coordinates(self):
+        url = self._insert_pending(111)
+        forge = FakeForge({111: {"state": "merged", "closed": NOW.isoformat(), "mergeCommit": "abc", "labels": []}})
+        classify = lambda repo, number, proposal: {
+            "risk_level": "low",
+            "supported": True,
+            "effective_changes": True,
+            "reasons": [{"code": "REPLICA_COUNT_CHANGE"}],
+            "files": [{"path": "clusters/base/app.yaml", "category": "kubernetes_manifest"}],
+            "resources": [{"file": "clusters/base/app.yaml", "kind": "Deployment", "namespace": "shop", "name": "web"}],
+        }
+        seen = post_merge_check.notice_merges(
+            self.conn,
+            forge,
+            NOW,
+            classify_risk=classify,
+            resolve_cluster=lambda _: ("", ""),
+        )
+        self.assertEqual(seen["closed"], [url])
+        self.assertIsNone(self.conn.execute("SELECT * FROM post_merge_records WHERE url = ?", (url,)).fetchone())
+
 
 if __name__ == "__main__":
     unittest.main()
