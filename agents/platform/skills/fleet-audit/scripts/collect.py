@@ -7,8 +7,8 @@ docs/designs/fleet-audit-collector-manifest.md, which `audit_report.py finish
 --manifest-file` cross-checks the published document against.
 
 **Scope: three streams' check tables in full.** `obtainability-audit`'s
-twenty-eight-check roster (§3.1–§3.28 of `governance/obtainability_audit_sop.md`),
-`compliance-audit`'s twenty-check roster (§2.1–§2.20 of
+thirty-check roster (§3.1–§3.30 of `governance/obtainability_audit_sop.md`),
+`compliance-audit`'s twenty-two-check roster (§2.1–§2.22 of
 `governance/compliance_audit_sop.md`), and `ai-security-audit`'s six-check
 roster (§3.1–§3.6 of `governance/ai_security_audit_sop.md`). Every check the
 three SOPs define is mechanical — none needed a `needs_triage` judgment call
@@ -24,8 +24,11 @@ workload dump plus supplemental CRD and node-pool reads for §3.24/§3.26, a pod
 read for §3.28 that is issued only when a workload is short of available pods
 or mid-rollout, and the reads its declaration fields need; compliance issues
 several distinct `kubectl` and `gcloud` reads per cluster, seven of them
-best-effort (five because their CRDs are not installed everywhere, two because
-an identity may not list webhook configurations or EndpointSlices); ai-security reads
+best-effort cluster reads (five because their CRDs are not installed everywhere, two because
+an identity may not list webhook configurations or EndpointSlices), one deduplicated
+best-effort `gcloud projects describe` per unique project §2.21's Workload Identity annotations name,
+and a fallback `gcloud container node-pools describe` for §2.22 when a Config Connector
+`ContainerNodePool` targets a cluster outside the swept fleet; ai-security reads
 a workload dump and a Service dump, the second backing exactly one check
 (`inference-endpoint-public`) that joins it against the first.
 `collect_cluster` is a thin dispatcher over a per-stream *context builder* for
@@ -91,6 +94,7 @@ import stat
 import subprocess  # noqa: F401 -- the tests patch subprocess.run through this module's name
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path, PurePosixPath
@@ -110,7 +114,8 @@ CHECKS_REVISION = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[
     :REVISION_DIGEST_CHARS
 ]
 
-KUBECONFIG_DIR = Path(os.environ.get("HERMES_HOME") or "/opt/data") / ".kubeconfigs"
+# The per-cluster kubeconfig directory, `KUBECONFIG_DIR`, is set below once
+# `credential_proxy_client` is importable.
 # The shared kubeconfig directory is this uid's and closed to every other
 # uid: 0755, so only its owner (and root, which no mode binds) creates
 # entries in it. The file names are public and fixed, so a directory other
@@ -123,6 +128,11 @@ KUBECONFIG_DIR = Path(os.environ.get("HERMES_HOME") or "/opt/data") / ".kubeconf
 # brought back to this one.
 KUBECONFIG_DIR_MODE = 0o755
 KUBECONFIG_DIR_MODE_MASK = 0o7777
+# The directory $KUBE_AGENTS_KUBECONFIG_DIR names is not shared: a profile
+# worker's scratch mount, this uid's alone and emptied after every task
+# (#7462). It is made and kept at 0700
+# (`credential_proxy_client.KUBECONFIG_OVERRIDE_DIR_MODE`); the shared
+# `$HERMES_HOME/.kubeconfigs` keeps the 0755 above.
 # A chmod the filesystem refuses (mode bits it does not carry, a read-only
 # mount) on a directory this uid owns alone -- the owner able to write and
 # search it, no other uid able to write in it (0700, say) -- keeps the
@@ -359,7 +369,8 @@ NODE_STARTUP_TAINT_KEY_PREFIXES = (
 TAINT_EFFECTS_KEEPING_PODS_OFF = frozenset({"NOSCHEDULE", "NOEXECUTE"})
 # The one node field a node affinity term may match on.
 NODE_NAME_FIELD = "metadata.name"
-# The node selector operators beside `NODE_SELECTOR_OP_IN`.
+# The node selector operators.
+NODE_SELECTOR_OP_IN = "In"
 NODE_SELECTOR_OP_NOT_IN = "NotIn"
 NODE_SELECTOR_OP_EXISTS = "Exists"
 NODE_SELECTOR_OP_DOES_NOT_EXIST = "DoesNotExist"
@@ -445,7 +456,9 @@ PLATFORM_SCRIPT_DIR_DEPTH = 3
 # half the running replicas in one period.
 HPA_AGGRESSIVE_SCALEDOWN_SLUG = "hpa-aggressive-scaledown"
 CHECK_KIND_CLUSTER = "cluster"
+CHECK_KIND_WORKLOAD = "workload"
 SEVERITY_MAJOR = "major"
+SEVERITY_MINOR = "minor"
 # S2, the label GKE stamps on the add-ons it manages; shared by HPA, Service
 # and compliance checks whose objects do not pass through `normalize_workloads`.
 _ADDON_MANAGER_MODE_LABEL = "addonmanager.kubernetes.io/mode"
@@ -464,6 +477,62 @@ IMPACT_HPA_AGGRESSIVE_SCALEDOWN = (
     "of running pods in a single period with little or no stabilization window "
     "while the containers receive SIGTERM immediately with no preStop wait, "
     "dropping connections in flight and flapping capacity on brief load dips."
+)
+
+# §3.30 (`missing-ephemeral-storage-limit`): workloads whose containers omit
+# `resources.limits["ephemeral-storage"]` (with no namespace LimitRange
+# default), leaving container logs, writable layers, and disk-backed emptyDir
+# volumes uncapped until the node hits DiskPressure and evicts pods.
+MISSING_EPHEMERAL_STORAGE_LIMIT_SLUG = "missing-ephemeral-storage-limit"
+EPHEMERAL_STORAGE_RESOURCE = "ephemeral-storage"
+LIMITRANGE_DEFAULT_LIMIT_FIELD = "default"
+LIMITRANGE_DEFAULT_REQUEST_FIELD = "defaultRequest"
+RESOURCES_REQUESTS_FIELD = "requests"
+RESOURCES_LIMITS_FIELD = "limits"
+NODE_CONDITION_DISK_PRESSURE = "DiskPressure"
+NODE_CONDITION_TRUE = "True"
+DISK_PRESSURE_TAINT_KEY = "node.kubernetes.io/disk-pressure"
+TAINT_EFFECT_NO_SCHEDULE = "NoSchedule"
+TAINT_OPERATOR_EQUAL = "Equal"
+TAINT_OPERATOR_EXISTS = "Exists"
+GVISOR_RUNTIME_CLASS = "gvisor"
+GVISOR_SANDBOX_TAINT_KEY = "sandbox.gke.io/runtime"
+ARCH_LABEL_KEYS = ("kubernetes.io/arch", "beta.kubernetes.io/arch")
+ARCH_PRIMARY_LABEL_KEY = "kubernetes.io/arch"
+ARCH_ARM64_VALUE = "arm64"
+NODE_AFFINITY_VALUE_OPS = (NODE_SELECTOR_OP_IN, TAINT_OPERATOR_EQUAL)
+DEFAULT_COMPUTE_CLASS_NAME = "default"
+DEFAULT_COMPUTE_CLASS_ANNOTATION = "computeclass.cloud.google.com/is-default-class"
+DEFAULT_COMPUTE_CLASS_ANNOTATION_TRUE = "true"
+CONTEXT_DISK_PRESSURE_NODES = "disk_pressure_nodes"
+EMPTY_DIR_VOLUME_KEY = "emptyDir"
+EMPTY_DIR_MEDIUM_KEY = "medium"
+EMPTY_DIR_SIZE_LIMIT_KEY = "sizeLimit"
+EPHEMERAL_DISK_PRESSURE_MAX_NODES_NAMED = 5
+EPHEMERAL_EXCERPT_PART_JOIN = "; "
+EPHEMERAL_NAME_JOIN = ", "
+EPHEMERAL_MISSING_BOTH_EXCERPT = "containers missing ephemeral-storage request and limit: {names}"
+EPHEMERAL_MISSING_LIMIT_ONLY_EXCERPT = "containers missing ephemeral-storage limit (request declared): {names}"
+EPHEMERAL_MISSING_LIMIT_ONLY_TAIL = "missing limit only (request declared): {names}"
+EPHEMERAL_LIMITRANGE_DEFAULT_REQUEST_EXCERPT = "namespace LimitRange sets defaultRequest for ephemeral-storage"
+EPHEMERAL_EMPTYDIR_EXCERPT = "unbounded disk-backed emptyDir volume(s): {names}"
+EPHEMERAL_DISK_PRESSURE_EXCERPT = "eligible node(s) under DiskPressure: {names}"
+EPHEMERAL_DISK_PRESSURE_MORE_NODES = " (+{more} more)"
+_IMPACT_EPHEMERAL_STORAGE_UNBOUNDED = (
+    "Nothing caps container ephemeral storage here, so container logs, writable "
+    "layer writes, or disk-backed emptyDir volumes can grow until the node hits "
+    "DiskPressure and the kubelet evicts pods on that node — this workload's or "
+    "a neighbour's."
+)
+_IMPACT_EPHEMERAL_STORAGE_DISK_PRESSURE = (
+    "Nothing caps container ephemeral storage here and one or more eligible nodes "
+    "already report DiskPressure, so unbounded container logs, writable layer "
+    "writes, or disk-backed emptyDir volumes can trigger or worsen cascading pod "
+    "evictions across workloads on those nodes."
+)
+EPHEMERAL_STORAGE_AUTOPILOT_NA_REASON = (
+    "Autopilot admission injects a default ephemeral-storage request and limit onto "
+    "every container, so workloads cannot run with unbounded ephemeral storage on Autopilot clusters."
 )
 
 # §2.18 and §2.20 admission-webhook constants, plus §2.20's PEM / X.509 DER
@@ -526,6 +595,138 @@ _IMPACT_WEBHOOK_CA_IGNORE_EXPIRING = (
     "on every call and skip the webhook in silence."
 )
 
+COMPLIANCE_AUDIT_ID = "compliance-audit"
+# §2.21 `wi-gsa-iam-binding-unverifiable` (arm A): on a cluster with Workload
+# Identity enabled, a ServiceAccount whose `iam.gke.io/gcp-service-account`
+# annotation names a Google service account in a project this install cannot
+# read (`gcloud projects describe <project>` is explicitly refused).
+# Informational (`minor`), never "missing" or "broken": the IAM binding may be
+# in place in a project outside this install's read scope, and central-IAM
+# installs may declare intentional accounts under §3a. Arm B (a readable
+# account whose IAM policy lacks `roles/iam.workloadIdentityUser`) reserves
+# `wi-gsa-iam-binding-missing` and waits on the
+# `iam service-accounts get-iam-policy` allowlist entry (`#5027`).
+WI_GSA_BINDING_UNVERIFIABLE_SLUG = "wi-gsa-iam-binding-unverifiable"
+WI_GSA_ANNOTATION = "iam.gke.io/gcp-service-account"
+WI_IAM_ROLE = "roles/iam.workloadIdentityUser"
+WI_GSA_BINDING_SEVERITY = "minor"
+WI_PROJECT_DESCRIBE_FORMAT_FLAG = "--format"
+WI_PROJECT_DESCRIBE_FORMAT = "value(projectNumber)"
+WI_SERVICEACCOUNT_KIND = "ServiceAccount"
+WI_COMMAND_JOIN = "; "
+# GCP project IDs are 6-30 characters; 128 admits intentionally overlong invalid
+# project IDs (such as the 41-character certification fixture) while bounding
+# malformed annotations so a single label cannot blow `MAX_COMMAND_CHARS`.
+WI_MAX_PROJECT_ID_CHARS = 128
+# Below `audit_report.MAX_COMMAND_CHARS` (2000), which `finish` enforces on
+# every `checks_run` command copied from `commands[]`.
+WI_MAX_COMMAND_CHARS = 1900
+WI_CACHE_KWARG = "wi_project_cache"
+WI_PROJECT_RUNS_KEY = "wi_gsa_project_runs"
+WI_SA_COMMAND_KEY = "wi_sa_command"
+WI_PROJECT_READABLE = "readable"
+WI_PROJECT_REFUSED = "refused"
+WI_PROJECT_UNREAD = "unread"
+WI_GSA_IAM_DOMAIN_RE = re.compile(
+    r"^[^@\s]+@([a-z0-9](?:[a-z0-9-]{0,126}[a-z0-9])?)\.iam\.gserviceaccount\.com$",
+    re.IGNORECASE,
+)
+WI_GSA_COMPUTE_DEFAULT_RE = re.compile(
+    r"^([0-9]{1,30})-compute@developer\.gserviceaccount\.com$",
+    re.IGNORECASE,
+)
+WI_GSA_APPSPOT_DEFAULT_RE = re.compile(
+    r"^([a-z0-9](?:[a-z0-9-]{0,126}[a-z0-9])?)@appspot\.gserviceaccount\.com$",
+    re.IGNORECASE,
+)
+WI_GOOGLE_MANAGED_PROJECT_PREFIX = "gcp-sa-"
+WI_GOOGLE_MANAGED_PROJECTS = frozenset({"container-engine-robot"})
+# Failures that mean `gcloud projects describe` never established whether the
+# install's IAM identity may read the target project: credential-broker
+# throttling or transport errors, caller quota-project or OAuth-scope errors,
+# auth refresh failures, gRPC/HTTP 429 or 5xx, or gcloud crashes (same classes
+# as `scripts/verify_ci_pool_project.py` and `scripts/installer/installer_common.sh`).
+WI_PROJECT_UNREAD_PATTERNS = (
+    re.compile(r"\bcredential proxy\b|CREDENTIAL_PROXY_", re.IGNORECASE),
+    re.compile(
+        r"USER_PROJECT_DENIED|quota project|serviceusage\.services\.use"
+        r"|ACCESS_TOKEN_SCOPE_INSUFFICIENT|insufficient authentication scopes",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"invalid_grant|problem refreshing your current auth|reauthentication (?:required|failed)"
+        r"|\bUNAUTHENTICATED\b|invalid authentication credentials",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED|\bUNAVAILABLE\b|\bINTERNAL\b"
+        r"|\bABORTED\b|\bUNKNOWN\b|\bCANCELLED\b|database is locked"
+    ),
+    re.compile(
+        r"(?:HTTPError|HTTP Error|HTTP|code|status)(?:['\"]?\s*[=:]\s*['\"]?|\s+\(?|\s*\()"
+        r"(?:401|408|429|500|502|503|504)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bgcloud crashed\b|Temporary failure in name resolution|Name or service not known"
+        r"|Connection reset by peer|Unable to find the server at|dial tcp|TLS handshake timeout"
+        r"|unexpected EOF|server closed idle connection|timed out",
+        re.IGNORECASE,
+    ),
+)
+# Explicit target-project refusals from Cloud Resource Manager (`gcloud projects
+# describe`): caller lacks `resourcemanager.projects.get` (or project does not
+# exist — gcloud prints both together), 404/NOT_FOUND, or 400 Bad Request /
+# INVALID_ARGUMENT on an invalid project ID.
+WI_PROJECT_REFUSAL_PATTERNS = (
+    re.compile(
+        r"permission[ _]denied|does not have permission|not authorized to access project"
+        r"|denied on resource|403 forbidden"
+        r"|(?:httperror|http Error|http|code|status)(?:['\"]?\s*[=:]\s*['\"]?|\s+\(?|\s*\()403\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bnot[ _]found\b|may not exist"
+        r"|(?:httperror|http Error|http|code|status)(?:['\"]?\s*[=:]\s*['\"]?|\s+\(?|\s*\()404\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\binvalid[ _]argument\b|\bbad request\b|invalid project(?:\s+id)?|project id must|invalid value"
+        r"|(?:httperror|http Error|http|code|status)(?:['\"]?\s*[=:]\s*['\"]?|\s+\(?|\s*\()400\b",
+        re.IGNORECASE,
+    ),
+)
+_IMPACT_WI_GSA_BINDING_MISSING = (
+    "This ServiceAccount's iam.gke.io/gcp-service-account annotation names a Google "
+    "service account in a project this install cannot read, so this audit cannot "
+    "vouch that the account's IAM policy grants roles/iam.workloadIdentityUser to "
+    "this namespace and ServiceAccount; the binding may exist in a project outside "
+    "this install's read scope."
+)
+
+# §3.29 `apiserver-configmap-lease-write-storm`: a container or restartable
+# initContainer (native sidecar) passing a negative client QPS (`--kube-api-qps`
+# or `--qps` strictly below zero). In client-go (`rest.Config.QPS`), a zero QPS
+# uses `DefaultQPS: 5` while a negative value disables client-side rate limiting.
+APISERVER_CONFIGMAP_LEASE_WRITE_STORM_SLUG = "apiserver-configmap-lease-write-storm"
+CLIENT_QPS_FLAGS: tuple[str, ...] = ("--kube-api-qps", "--qps")
+CLIENT_QPS_FLAG_EQ_PREFIXES: tuple[str, ...] = ("--kube-api-qps=", "--qps=")
+CLIENT_QPS_CONTAINER_DEFAULT_NAME = "container"
+CLIENT_QPS_LIST_JOINER = ", "
+CLIENT_QPS_CONTAINER_JOINER = "; "
+CLIENT_QPS_EXCERPT_TEMPLATE = (
+    "{containers} sets a negative client QPS (flag heuristic; in client-go a "
+    "negative QPS disables client-side Kubernetes API rate limiting)"
+)
+_IMPACT_APISERVER_CONFIGMAP_LEASE_WRITE_STORM = (
+    "Client-side Kubernetes API rate limiting is disabled on this container "
+    "(a negative QPS in client-go turns the client limiter off), so a reconciliation "
+    "or Lease/ConfigMap write loop can send unthrottled requests to kube-apiserver "
+    "and contend with peer controllers sharing its API Priority and Fairness "
+    "priority level (such as workload-low), causing elevated request latency or "
+    "HTTP 429 Too Many Requests responses."
+)
+
 
 def _platform_script_dirs() -> tuple[str, ...]:
     checkout = Path(__file__).resolve().parents
@@ -556,6 +757,11 @@ for _shared_dir in _platform_script_dirs():
 import fleet_scope_args  # noqa: E402
 import collector_run  # noqa: E402
 import broker_admission  # noqa: E402
+import credential_proxy_client  # noqa: E402
+# The per-cluster kubeconfig directory: `credential_proxy_client.kubeconfig_dir`,
+# the one resolver ($KUBE_AGENTS_KUBECONFIG_DIR when set, else
+# `$HERMES_HOME/.kubeconfigs`), read once at import.
+KUBECONFIG_DIR = credential_proxy_client.kubeconfig_dir()
 # The Config Connector read that the collectors share: this file's `gcp` read
 # gives the compliance stream's entries their `kcc_unready` keys through it.
 # It sits beside this file, which a caller can load by path with this
@@ -573,6 +779,14 @@ declared_scope = fleet_scope_args.DeclaredScope()
 # collector for the one cluster its confined credential reaches). None, the
 # default, reads every cluster as before.
 ONLY_CLUSTER_RE = re.compile(r"^(?P<location>[a-z][a-z0-9-]{0,62})/(?P<name>[a-z](?:[-a-z0-9]{0,38}[a-z0-9])?)\Z")
+# The GCP names a KCC ContainerNodePool resolves to (`_resolve_kcc_node_pool_target`)
+# before they reach `gcloud container node-pools describe`: they come from objects
+# in the cluster, so each is held to the shape GCP gives it, which also means none
+# can begin with '-'. A project ID (letters, digits and hyphens, a letter first),
+# optionally domain-scoped; a region or zone; a GKE cluster or node-pool name.
+KCC_TARGET_PROJECT_RE = re.compile(r"^(?:[a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?\Z")
+KCC_TARGET_LOCATION_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)+\Z")
+KCC_TARGET_NAME_RE = re.compile(r"^[a-z](?:[-a-z0-9]{0,38}[a-z0-9])?\Z")
 only_cluster: tuple[str, str] | None = None
 
 
@@ -793,6 +1007,36 @@ MAX_KCC_WEDGE_MESSAGE_CHARS = 240
 # How many blocked objects an excerpt names before it stops and counts. Naming
 # all fifteen is not more informative than naming three and saying fifteen.
 MAX_KCC_BLOCKED_NAMED = 3
+# §2.22 `kcc-kubelet-cfs-quota-drift`: declared-versus-effective check for
+# Config Connector `ContainerNodePool` objects whose spec does not disable
+# `cpuCfsQuota` (omits `cpuCfsQuota` under `spec.nodeConfig.kubeletConfig`,
+# omits `kubeletConfig`, or sets `true`) while the target GKE node pool's
+# effective `config.kubeletConfig.cpuCfsQuota` is `false`.
+KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG = "kcc-kubelet-cfs-quota-drift"
+KCC_KUBELET_CFS_QUOTA_SEVERITY = "major"
+KCC_CONTAINER_NODE_POOL_KIND = "ContainerNodePool"
+KCC_CONTAINER_CLUSTER_KIND = "ContainerCluster"
+KCC_DEPENDENCY_NOT_FOUND_REASON = "DependencyNotFound"
+KCC_NODE_POOL_RAW_PATH = (
+    f"/apis/{kcc_health.CONTAINER_GROUP}/v1beta1/containernodepools?limit={kcc_health.KIND_PAGE_LIMIT}"
+)
+KCC_NODE_POOL_REPRODUCER_ARGV = ("kubectl", "get", "--raw", KCC_NODE_POOL_RAW_PATH)
+KCC_CFS_QUOTA_FIELD = "cpuCfsQuota"
+KCC_PROJECT_ANNOTATION = kcc_health.KCC_PROJECT_ANNOTATION
+KCC_CLUSTER_REF_EXTERNAL_RE = re.compile(
+    r"^(?:(?:https://)?(?:container\.googleapis\.com|www\.googleapis\.com/container)/(?:v1(?:beta1)?/)?)?"
+    r"projects/(?P<project>[^/]+)/(?:locations|zones)/(?P<location>[^/]+)/clusters/(?P<cluster>[^/]+)$"
+)
+KCC_GKE_NOT_FOUND_MARKERS = ("NOT_FOUND", "Not found", "was not found", "does not exist")
+KCC_CFS_QUOTA_COMMAND_JOIN = "; "
+KCC_CFS_QUOTA_MAX_COMMAND_CHARS = 1800
+FLEET_NODE_POOLS_KWARG = "fleet_node_pools"
+_IMPACT_KCC_KUBELET_CFS_QUOTA_DRIFT = (
+    "The live GKE node pool runs with kubeletConfig.cpuCfsQuota=false while its "
+    "Config Connector ContainerNodePool spec does not declare it false, so CPU "
+    "limits on pods scheduled to this pool are not enforced by the kubelet and "
+    "workloads can exceed CPU limits or trigger JVM thread-pool OOMKills."
+)
 # `check_configsync_reconciler_stalled`. The two Config Sync sync kinds, fully
 # qualified so the read cannot land on another group's `rootsyncs`. Read one
 # at a time: a comma-joined `kubectl get` fails wholesale when either kind is
@@ -1241,6 +1485,15 @@ def prepare_kubeconfig(kc: Path) -> str | None:
     return None
 
 
+def kubeconfig_dir_mode(directory: Path) -> int:
+    """The mode `usable_kubeconfig_dir` holds `directory` at: 0700 for the
+    directory $KUBE_AGENTS_KUBECONFIG_DIR names, else `KUBECONFIG_DIR_MODE`."""
+    override = credential_proxy_client.kubeconfig_dir_override()
+    if override is not None and Path(directory) == override:
+        return credential_proxy_client.KUBECONFIG_OVERRIDE_DIR_MODE
+    return KUBECONFIG_DIR_MODE
+
+
 def usable_kubeconfig_dir(directory: Path) -> str | None:
     """`directory` at `KUBECONFIG_DIR_MODE`, owned by this uid or root: made
     fresh and chmodded (its missing ancestors keep the caller's umask);
@@ -1248,7 +1501,9 @@ def usable_kubeconfig_dir(directory: Path) -> str | None:
     mode, said on stderr, when the chmod fails and the directory is this
     uid's alone; moved aside and remade when it is another uid's, since this
     uid could not write into it. A note when none of that is possible,
-    naming the owner."""
+    naming the owner. The directory $KUBE_AGENTS_KUBECONFIG_DIR names is held
+    at `kubeconfig_dir_mode`'s 0700 instead."""
+    wanted = kubeconfig_dir_mode(directory)
     euid = os.geteuid()
     if os.path.islink(directory):
         return KUBECONFIG_IS_SYMLINK_FORMAT.format(directory=directory)
@@ -1288,7 +1543,7 @@ def usable_kubeconfig_dir(directory: Path) -> str | None:
             # A parent this uid cannot create in: the note, as the reporter's
             # copy of this rule and every other refusal here.
             return f"{directory} could not be made ({exc})"
-    if (current.st_mode & KUBECONFIG_DIR_MODE_MASK) != KUBECONFIG_DIR_MODE:
+    if (current.st_mode & KUBECONFIG_DIR_MODE_MASK) != wanted:
         # Through a descriptor opened without following, so a symlink swapped
         # in between the stat and here is refused rather than chased.
         try:
@@ -1296,18 +1551,18 @@ def usable_kubeconfig_dir(directory: Path) -> str | None:
         except OSError as exc:
             return f"{directory} could not be opened as a directory ({exc})"
         try:
-            os.fchmod(opened, KUBECONFIG_DIR_MODE)
+            os.fchmod(opened, wanted)
         except OSError as exc:
             # Judged on the directory the descriptor holds, not the earlier stat.
             actual = os.fstat(opened)
             mode = actual.st_mode & KUBECONFIG_DIR_MODE_MASK
             private = actual.st_uid == euid and (mode & KUBECONFIG_DIR_OWNER_WRITE_SEARCH) == KUBECONFIG_DIR_OWNER_WRITE_SEARCH and not mode & KUBECONFIG_DIR_OTHERS_WRITE
             if not private:
-                return f"{directory} is at mode {oct(mode)}, not {oct(KUBECONFIG_DIR_MODE)}, and could not be changed ({exc})"
+                return f"{directory} is at mode {oct(mode)}, not {oct(wanted)}, and could not be changed ({exc})"
             # This uid's alone: closed to other uids as the rule asks, so
             # kept; refusing would read no cluster on every tick over such a
             # filesystem.
-            log(KUBECONFIG_MODE_KEPT_FORMAT.format(directory=directory, mode=oct(mode), wanted=oct(KUBECONFIG_DIR_MODE), error=exc))
+            log(KUBECONFIG_MODE_KEPT_FORMAT.format(directory=directory, mode=oct(mode), wanted=oct(wanted), error=exc))
         finally:
             os.close(opened)
     return None
@@ -1360,8 +1615,9 @@ DUMP_COMMAND_KINDS = (
     # volume and no credential of any kind; a claim is a request for storage,
     # not the storage.
     ",persistentvolumeclaims"
-    # `namespaces,nodes` serve 3.24 (untargeted-compute-class-workload); `nodes`
-    # and `daemonsets` also serve 3.27 (network-daemonset-missing-ccc-toleration).
+    # `namespaces,nodes` serve 3.24 (untargeted-compute-class-workload) and 3.30
+    # (missing-ephemeral-storage-limit); `nodes` and `daemonsets` also serve 3.27
+    # (network-daemonset-missing-ccc-toleration).
     ",namespaces,nodes"
     # `ingresses` serves 3.26 (ingress-gateway-healthcheck-mismatch).
     ",ingresses"
@@ -2106,6 +2362,7 @@ def claims_by_key(dump: dict) -> dict[tuple[str, str], dict]:
 
 
 def build_context(dump: dict, workloads: list[dict]) -> dict:
+    nodes = [i for i in (dump.get("items") or []) if i.get("kind") == "Node"]
     return {
         "claims": claims_by_key(dump),
         "limitranges": limitranges_by_namespace(dump),
@@ -2121,7 +2378,8 @@ def build_context(dump: dict, workloads: list[dict]) -> dict:
         "workload_keys": workload_keys(dump),
         "compute_classes": [i for i in (dump.get("items") or []) if i.get("kind") == "ComputeClass"],
         "namespaces": [i for i in (dump.get("items") or []) if i.get("kind") == "Namespace"],
-        "nodes": [i for i in (dump.get("items") or []) if i.get("kind") == "Node"],
+        "nodes": nodes,
+        CONTEXT_DISK_PRESSURE_NODES: [n for n in nodes if isinstance(n, dict) and _node_has_disk_pressure(n)],
         "ingresses": [i for i in (dump.get("items") or []) if i.get("kind") == INGRESS_KIND],
         "http_routes": [i for i in (dump.get("items") or []) if i.get("kind") == HTTPROUTE_KIND],
         "backend_configs": [i for i in (dump.get("items") or []) if i.get("kind") == BACKEND_CONFIG_KIND],
@@ -3092,9 +3350,6 @@ def check_hpa_aggressive_scaledown(context: dict) -> list[dict]:
 
 _HOSTNAME_KEY = "kubernetes.io/hostname"
 _ZONE_KEY = "topology.kubernetes.io/zone"
-
-
-NODE_SELECTOR_OP_IN = "In"
 
 
 def check_rigid_scheduling(workload: dict, context: dict) -> dict | None:
@@ -5212,6 +5467,69 @@ def _pool_satisfies_scheduling_selectors(template: dict, pool: dict) -> bool:
     return True
 
 
+def _gke_effective_tolerations(template: dict) -> list[dict]:
+    """Pod template tolerations plus GKE admission-injected tolerations for
+    ComputeClass selection (nodeSelector or required nodeAffinity), gVisor,
+    accelerators, and ARM64."""
+    pod_tolerations = [t for t in template.get("tolerations") or [] if isinstance(t, dict)]
+
+    def _append_unique(tol: dict) -> None:
+        if tol not in pod_tolerations:
+            pod_tolerations.append(tol)
+
+    node_sel = template.get("nodeSelector") or {}
+    cc_value = node_sel.get(COMPUTE_CLASS_LABEL)
+    if cc_value:
+        _append_unique(
+            {
+                "key": COMPUTE_CLASS_LABEL,
+                "operator": TAINT_OPERATOR_EQUAL,
+                "value": str(cc_value),
+                "effect": TAINT_EFFECT_NO_SCHEDULE,
+            }
+        )
+    if template.get("runtimeClassName") == GVISOR_RUNTIME_CLASS:
+        _append_unique({"key": GVISOR_SANDBOX_TAINT_KEY, "operator": TAINT_OPERATOR_EXISTS})
+    for container in _qos_containers({"template": template}):
+        if not isinstance(container, dict):
+            continue
+        resources = container.get("resources") or {}
+        for res_name in _ACCELERATOR_RESOURCE_KEYS:
+            if _declared(resources, RESOURCES_REQUESTS_FIELD, res_name) or _declared(
+                resources, RESOURCES_LIMITS_FIELD, res_name
+            ):
+                _append_unique({"key": res_name, "operator": TAINT_OPERATOR_EXISTS})
+    is_arm64 = any(node_sel.get(arch_key) == ARCH_ARM64_VALUE for arch_key in ARCH_LABEL_KEYS)
+    affinity = template.get("affinity") or {}
+    node_affinity = affinity.get("nodeAffinity") or {}
+    required = node_affinity.get("requiredDuringSchedulingIgnoredDuringExecution") or {}
+    for term in required.get("nodeSelectorTerms") or []:
+        if not isinstance(term, dict):
+            continue
+        for expr in term.get("matchExpressions") or []:
+            if not isinstance(expr, dict):
+                continue
+            key = expr.get("key")
+            operator = expr.get("operator")
+            values = expr.get("values") or []
+            if key == COMPUTE_CLASS_LABEL and operator in NODE_AFFINITY_VALUE_OPS:
+                for value in values:
+                    if value:
+                        _append_unique(
+                            {
+                                "key": COMPUTE_CLASS_LABEL,
+                                "operator": TAINT_OPERATOR_EQUAL,
+                                "value": str(value),
+                                "effect": TAINT_EFFECT_NO_SCHEDULE,
+                            }
+                        )
+            elif key in ARCH_LABEL_KEYS and operator in NODE_AFFINITY_VALUE_OPS and ARCH_ARM64_VALUE in values:
+                is_arm64 = True
+    if is_arm64:
+        _append_unique({"key": ARCH_PRIMARY_LABEL_KEY, "operator": TAINT_OPERATOR_EQUAL, "value": ARCH_ARM64_VALUE})
+    return pod_tolerations
+
+
 def check_untargeted_compute_class_workload(workload: dict, context: dict) -> dict | None:
     """A workload on a ComputeClass cluster omitting cloud.google.com/compute-class.
 
@@ -5284,39 +5602,7 @@ def check_untargeted_compute_class_workload(workload: dict, context: dict) -> di
         if _pool_is_active_capacity(p)
         and not ((p.get("config") or {}).get("labels") or {}).get(COMPUTE_CLASS_LABEL)
     ]
-    pod_tolerations = list(template.get("tolerations") or [])
-    if template.get("runtimeClassName") == "gvisor":
-        pod_tolerations.append({"key": "sandbox.gke.io/runtime", "operator": "Exists"})
-    for container in (template.get("containers") or []) + (template.get("initContainers") or []):
-        resources = container.get("resources") or {}
-        for res_name in _ACCELERATOR_RESOURCE_KEYS:
-            if _declared(resources, "requests", res_name) or _declared(resources, "limits", res_name):
-                tol = {"key": res_name, "operator": "Exists"}
-                if tol not in pod_tolerations:
-                    pod_tolerations.append(tol)
-    node_sel = template.get("nodeSelector") or {}
-    is_arm64 = False
-    for arch_key in ("kubernetes.io/arch", "beta.kubernetes.io/arch"):
-        if node_sel.get(arch_key) == "arm64":
-            is_arm64 = True
-            break
-    if not is_arm64:
-        affinity = template.get("affinity") or {}
-        node_affinity = affinity.get("nodeAffinity") or {}
-        required = node_affinity.get("requiredDuringSchedulingIgnoredDuringExecution") or {}
-        for term in required.get("nodeSelectorTerms") or []:
-            for expr in term.get("matchExpressions") or []:
-                if (
-                    expr.get("key") in ("kubernetes.io/arch", "beta.kubernetes.io/arch")
-                    and expr.get("operator") in ("In", "Equal")
-                    and "arm64" in (expr.get("values") or [])
-                ):
-                    is_arm64 = True
-                    break
-            if is_arm64:
-                break
-    if is_arm64:
-        pod_tolerations.append({"key": "kubernetes.io/arch", "operator": "Equal", "value": "arm64"})
+    pod_tolerations = _gke_effective_tolerations(template)
     if non_cc_pools and any(
         _tolerates_pool(pod_tolerations, p) and _pool_satisfies_scheduling_selectors(template, p)
         for p in non_cc_pools
@@ -6012,8 +6298,290 @@ def read_pull_waiting_pods(
     )
 
 
+def _is_negative_qps(raw: str) -> bool:
+    """True when `raw` parses as a finite float strictly below zero."""
+    text = raw.strip()
+    if not text:
+        return False
+    try:
+        value = float(text)
+    except ValueError:
+        return False
+    return math.isfinite(value) and value < 0
+
+
+def _negative_qps_flags(container: dict) -> list[str]:
+    """Negative client QPS flags (`--kube-api-qps` or `--qps` < 0) on `container`.
+
+    Reads `_resolve_argv(container).tokens` so inline `sh -c` command strings
+    and trailing `args` (including the seeded `state-sync-controller` fixture's
+    `command: ["sh", "-c", "exec sleep infinity"]`, `args: ["--kube-api-qps=-1"]`)
+    are scanned without duplicating `_resolve_argv`'s shell option parser or
+    misreading `args` as a shell command when `command` is omitted.
+    """
+    tokens = _resolve_argv(container).tokens
+    found: list[str] = []
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        matched_eq = False
+        for prefix in CLIENT_QPS_FLAG_EQ_PREFIXES:
+            if token.startswith(prefix):
+                matched_eq = True
+                val_str = token[len(prefix) :]
+                if _is_negative_qps(val_str):
+                    found.append(token)
+                break
+        if not matched_eq and token in CLIENT_QPS_FLAGS and i + 1 < len(tokens):
+            val_str = tokens[i + 1]
+            if _is_negative_qps(val_str):
+                found.append(f"{token}={val_str.strip()}")
+                i += 2
+                continue
+        i += 1
+    return found
+
+
+def check_apiserver_configmap_lease_write_storm(workload: dict, context: dict) -> dict | None:
+    """§3.29 -- a workload container or restartable initContainer passing a negative
+    client QPS flag (`--kube-api-qps` or `--qps` < 0), which disables client-side
+    Kubernetes API rate limiting in client-go (`rest.Config.QPS`).
+    """
+    del context
+    bad: list[str] = []
+    for container in _effective_containers(workload):
+        flags = _negative_qps_flags(container)
+        if flags:
+            name = container.get("name") or CLIENT_QPS_CONTAINER_DEFAULT_NAME
+            bad.append(f"{name}: {CLIENT_QPS_LIST_JOINER.join(flags)}")
+    if not bad:
+        return None
+    return {
+        "object": f"{workload['kind']}/{workload['name']}",
+        "excerpt": CLIENT_QPS_EXCERPT_TEMPLATE.format(
+            containers=CLIENT_QPS_CONTAINER_JOINER.join(bad),
+        ),
+    }
+
+
 # --------------------------------------------------------------------------- #
-# compliance-audit: all twenty checks of §2.
+# obtainability-audit §3.29 `missing-ephemeral-storage-limit`: a workload whose
+# containers omit `resources.limits["ephemeral-storage"]` (with no namespace
+# LimitRange default), leaving container logs, writable layers, and disk-backed
+# emptyDir volumes unbounded until kubelet DiskPressure evicts pods on the node.
+# --------------------------------------------------------------------------- #
+
+
+def _unbounded_disk_emptydirs(template: dict) -> list[str]:
+    """Names of disk-backed `emptyDir` volumes in `template` that set no
+    positive `sizeLimit`.
+
+    In Kubernetes core/v1, only the default empty medium (`""` / omitted) is
+    backed by node ephemeral disk. Non-empty mediums (`Memory`, `HugePages`,
+    `HugePages-*`) are RAM-backed and are skipped.
+    """
+    unbounded: list[str] = []
+    for volume in template.get("volumes") or []:
+        if not isinstance(volume, dict) or EMPTY_DIR_VOLUME_KEY not in volume:
+            continue
+        vol_name = str(volume.get("name") or "")
+        if not vol_name:
+            continue
+        spec = volume.get(EMPTY_DIR_VOLUME_KEY)
+        if spec is None:
+            unbounded.append(vol_name)
+            continue
+        if not isinstance(spec, dict):
+            continue
+        if str(spec.get(EMPTY_DIR_MEDIUM_KEY) or "").strip():
+            continue
+        size_limit = spec.get(EMPTY_DIR_SIZE_LIMIT_KEY)
+        if size_limit is None or str(size_limit).strip() == "" or _is_zero_quantity(size_limit):
+            unbounded.append(vol_name)
+    return unbounded
+
+
+def _node_has_disk_pressure(node: dict) -> bool:
+    """Whether a Node object currently reports `DiskPressure=True` or carries
+    the `node.kubernetes.io/disk-pressure` taint."""
+    cond = _condition(node, NODE_CONDITION_DISK_PRESSURE)
+    if cond is not None and str(cond.get("status") or "") == NODE_CONDITION_TRUE:
+        return True
+    taints = (node.get("spec") or {}).get("taints") or []
+    return any(isinstance(t, dict) and t.get("key") == DISK_PRESSURE_TAINT_KEY for t in taints)
+
+
+def _has_positive_default(limitranges: dict, ns: str, field: str, resource: str) -> bool:
+    """Whether any LimitRange in `ns` sets a positive `field[resource]`."""
+    for lr in limitranges.get(ns, []):
+        for limit in (lr.get("spec") or {}).get("limits") or []:
+            if _declared(limit, field, resource):
+                return True
+    return False
+
+
+def _default_compute_class_for_workload(workload: dict, context: dict) -> str:
+    """The namespace- or cluster-default ComputeClass GKE admission applies to
+    `workload`, or `""` when the workload already targets a ComputeClass or no
+    default ComputeClass applies."""
+    template = workload["template"]
+    node_selector = template.get("nodeSelector") or {}
+    if COMPUTE_CLASS_LABEL in node_selector:
+        return ""
+    node_affinity = (template.get("affinity") or {}).get("nodeAffinity") or {}
+    if _has_compute_class_affinity(node_affinity):
+        return ""
+    ns_labels = _namespace_labels(context, workload["ns"])
+    ns_default = str(ns_labels.get(DEFAULT_COMPUTE_CLASS_LABEL) or "")
+    if ns_default:
+        return ns_default
+    ns_non_ds = str(ns_labels.get(DEFAULT_COMPUTE_CLASS_NON_DAEMONSET_LABEL) or "")
+    if ns_non_ds:
+        return "" if workload["kind"] == DAEMONSET_KIND else ns_non_ds
+    for cc in context.get("compute_classes") or []:
+        if not isinstance(cc, dict):
+            continue
+        meta = cc.get("metadata") or {}
+        cc_name = str(meta.get("name") or "")
+        annotations = meta.get("annotations") or {}
+        if cc_name == DEFAULT_COMPUTE_CLASS_NAME or (
+            annotations.get(DEFAULT_COMPUTE_CLASS_ANNOTATION) == DEFAULT_COMPUTE_CLASS_ANNOTATION_TRUE and cc_name
+        ):
+            return cc_name
+    return ""
+
+
+def _eligible_disk_pressure_nodes(workload: dict, context: dict, pressured_nodes: list[dict]) -> list[str]:
+    """Sorted names of pre-filtered `DiskPressure` nodes that `workload` can
+    run on, accounting for `nodeName` pinning, namespace/cluster default
+    ComputeClasses, `nodeSelector`, required node affinity, and effective
+    tolerations."""
+    if not pressured_nodes:
+        return []
+    template = workload["template"]
+    pinned_node = str(template.get("nodeName") or "")
+    if pinned_node:
+        # `spec.nodeName` bypasses scheduling selectors and taint checks; only
+        # the named node is eligible.
+        return [
+            pinned_node
+            for node in pressured_nodes
+            if isinstance(node, dict)
+            and _node_has_disk_pressure(node)
+            and str((node.get("metadata") or {}).get("name") or "") == pinned_node
+        ][:1]
+    effective_template = template
+    default_cc = _default_compute_class_for_workload(workload, context)
+    if default_cc:
+        effective_selector = dict(template.get("nodeSelector") or {})
+        effective_selector[COMPUTE_CLASS_LABEL] = default_cc
+        effective_template = {**template, "nodeSelector": effective_selector}
+    tolerations = _gke_effective_tolerations(effective_template)
+    eligible: list[str] = []
+    for node in pressured_nodes:
+        if not isinstance(node, dict) or not _node_has_disk_pressure(node):
+            continue
+        if not _node_admits_daemon_pod(effective_template, node):
+            continue
+        blocking_taints = [
+            t
+            for t in (node.get("spec") or {}).get("taints") or []
+            if isinstance(t, dict)
+            and _normalize_taint_effect(t.get("effect")) in TAINT_EFFECTS_KEEPING_PODS_OFF
+            and not _is_node_state_taint(t.get("key"))
+        ]
+        if any(not _tolerates_taint(tolerations, taint) for taint in blocking_taints):
+            continue
+        name = str((node.get("metadata") or {}).get("name") or "")
+        if name:
+            eligible.append(name)
+    return sorted(eligible)
+
+
+def check_missing_ephemeral_storage_limit(workload: dict, context: dict) -> dict | None:
+    """§3.30 -- a Standard-cluster workload with a container or native sidecar
+    omitting a positive `resources.limits["ephemeral-storage"]` (and no
+    namespace LimitRange default).
+
+    Inapplicable on Autopilot clusters, where GKE admission injects a default
+    ephemeral-storage request and limit onto every container.
+
+    Kubernetes copies `limits["ephemeral-storage"]` into `requests` when a
+    request is omitted, so a container declaring a positive limit is both
+    reserved and bounded and is not flagged. A container declaring a request
+    with no limit remains unbounded and is flagged, with the excerpt naming
+    whether each container misses both request and limit or the limit alone.
+    """
+    if context.get(CONTEXT_AUTOPILOT):
+        return None
+    limitranges = context["limitranges"]
+    namespace = workload["ns"]
+    if _has_positive_default(limitranges, namespace, LIMITRANGE_DEFAULT_LIMIT_FIELD, EPHEMERAL_STORAGE_RESOURCE):
+        return None
+    has_default_request = _has_positive_default(
+        limitranges, namespace, LIMITRANGE_DEFAULT_REQUEST_FIELD, EPHEMERAL_STORAGE_RESOURCE
+    )
+    missing_both: list[str] = []
+    missing_limit_only: list[str] = []
+    for container in _effective_containers(workload):
+        if not isinstance(container, dict):
+            continue
+        resources = container.get("resources") or {}
+        if _declared(resources, RESOURCES_LIMITS_FIELD, EPHEMERAL_STORAGE_RESOURCE):
+            continue
+        name = str(container.get("name") or "")
+        if _declared(resources, RESOURCES_REQUESTS_FIELD, EPHEMERAL_STORAGE_RESOURCE):
+            missing_limit_only.append(name)
+        else:
+            missing_both.append(name)
+    if not missing_both and not missing_limit_only:
+        return None
+
+    parts: list[str] = []
+    if missing_both:
+        parts.append(EPHEMERAL_MISSING_BOTH_EXCERPT.format(names=EPHEMERAL_NAME_JOIN.join(missing_both)))
+        if missing_limit_only:
+            parts.append(EPHEMERAL_MISSING_LIMIT_ONLY_TAIL.format(names=EPHEMERAL_NAME_JOIN.join(missing_limit_only)))
+        if has_default_request:
+            parts.append(EPHEMERAL_LIMITRANGE_DEFAULT_REQUEST_EXCERPT)
+    else:
+        parts.append(EPHEMERAL_MISSING_LIMIT_ONLY_EXCERPT.format(names=EPHEMERAL_NAME_JOIN.join(missing_limit_only)))
+
+    unbounded_emptydirs = _unbounded_disk_emptydirs(workload["template"])
+    if unbounded_emptydirs:
+        parts.append(EPHEMERAL_EMPTYDIR_EXCERPT.format(names=EPHEMERAL_NAME_JOIN.join(unbounded_emptydirs)))
+
+    raw_pressured = context.get(CONTEXT_DISK_PRESSURE_NODES)
+    if raw_pressured is None:
+        raw_pressured = [
+            n for n in context.get(CONTEXT_NODES) or [] if isinstance(n, dict) and _node_has_disk_pressure(n)
+        ]
+    pressured_nodes = _eligible_disk_pressure_nodes(workload, context, raw_pressured)
+    if pressured_nodes:
+        named = pressured_nodes[:EPHEMERAL_DISK_PRESSURE_MAX_NODES_NAMED]
+        more = len(pressured_nodes) - len(named)
+        node_text = EPHEMERAL_NAME_JOIN.join(named) + (
+            EPHEMERAL_DISK_PRESSURE_MORE_NODES.format(more=more) if more else ""
+        )
+        parts.append(EPHEMERAL_DISK_PRESSURE_EXCERPT.format(names=node_text))
+
+    if pressured_nodes:
+        severity = SEVERITY_MAJOR
+        impact = _IMPACT_EPHEMERAL_STORAGE_DISK_PRESSURE
+    else:
+        severity = SEVERITY_MINOR
+        impact = _IMPACT_EPHEMERAL_STORAGE_UNBOUNDED
+
+    return {
+        "object": f"{workload['kind']}/{workload['name']}",
+        "excerpt": EPHEMERAL_EXCERPT_PART_JOIN.join(parts),
+        "severity": severity,
+        "impact": impact,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# compliance-audit: all twenty-two checks of §2.
 #
 # Unlike obtainability's Deployment/StatefulSet/DaemonSet templates, this
 # stream's workload dump includes bare Pods (owned ones excluded — audit the
@@ -8775,6 +9343,162 @@ def check_kcc_object_wedged(context: dict) -> list[dict]:
     return hits
 
 
+def _kcc_namespace_project_map(namespaces: list[dict]) -> dict[str, str]:
+    """Map namespace name -> GCP project ID (annotation if present, else name)."""
+    mapping: dict[str, str] = {}
+    for ns in namespaces or []:
+        if not isinstance(ns, dict):
+            continue
+        meta = ns.get("metadata") if isinstance(ns.get("metadata"), dict) else {}
+        ns_name = str(meta.get("name") or "")
+        if not ns_name:
+            continue
+        annotations = meta.get("annotations") if isinstance(meta.get("annotations"), dict) else {}
+        mapping[ns_name] = str(annotations.get(KCC_PROJECT_ANNOTATION) or "") or ns_name
+    return mapping
+
+
+def _kcc_cluster_index(
+    kcc_objects: list[dict], ns_projects: dict[str, str]
+) -> dict[tuple[str, str], tuple[str, str, str]]:
+    """Index Config Connector `ContainerCluster` objects by `(namespace, name)`
+    to `(project, location, gke_cluster_name)`."""
+    index: dict[tuple[str, str], tuple[str, str, str]] = {}
+    for item in kcc_objects:
+        if not isinstance(item, dict) or item.get("kind") != KCC_CONTAINER_CLUSTER_KIND:
+            continue
+        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
+        ns = str(meta.get("namespace") or "")
+        name = str(meta.get("name") or "")
+        if not name:
+            continue
+        annotations = meta.get("annotations") if isinstance(meta.get("annotations"), dict) else {}
+        project = str(annotations.get(KCC_PROJECT_ANNOTATION) or "") or ns_projects.get(ns, "")
+        location = str(spec.get("location") or "")
+        gke_name = str(spec.get("resourceID") or "") or name
+        index[(ns, name)] = (project, location, gke_name)
+    return index
+
+
+def _resolve_kcc_node_pool_target(
+    item: dict,
+    kcc_clusters: dict[tuple[str, str], tuple[str, str, str]],
+    ns_projects: dict[str, str],
+) -> tuple[str, str, str, str]:
+    """Resolve `(project, location, cluster_name, pool_name)` for a KCC
+    `ContainerNodePool` object."""
+    meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
+    ns = str(meta.get("namespace") or "")
+    name = str(meta.get("name") or "")
+    pool_name = str(spec.get("resourceID") or "") or name
+    annotations = meta.get("annotations") if isinstance(meta.get("annotations"), dict) else {}
+    project = str(annotations.get(KCC_PROJECT_ANNOTATION) or "")
+    location = str(spec.get("location") or "")
+    cluster_name = ""
+
+    ref = spec.get("clusterRef") if isinstance(spec.get("clusterRef"), dict) else {}
+    external = str(ref.get("external") or "").strip()
+    if external:
+        match = KCC_CLUSTER_REF_EXTERNAL_RE.match(external.strip("/"))
+        if match:
+            project = project or match.group("project")
+            location = location or match.group("location")
+            cluster_name = match.group("cluster")
+    elif ref.get("name"):
+        ref_name = str(ref.get("name") or "")
+        ref_ns = str(ref.get("namespace") or "") or ns
+        resolved = kcc_clusters.get((ref_ns, ref_name))
+        if resolved is not None:
+            ref_project, ref_location, ref_cluster = resolved
+            project = project or ref_project
+            location = location or ref_location
+            cluster_name = ref_cluster
+
+    if not project and ns:
+        project = ns_projects.get(ns, "")
+    return project, location, cluster_name, pool_name
+
+
+def _kcc_node_pool_target_valid(project: str, location: str, cluster_name: str, pool_name: str) -> bool:
+    """Whether a resolved KCC node-pool target is four well-formed GCP names
+    (`KCC_TARGET_*_RE`), so each can go to gcloud as an argument."""
+    return bool(
+        KCC_TARGET_PROJECT_RE.match(project)
+        and KCC_TARGET_LOCATION_RE.match(location)
+        and KCC_TARGET_NAME_RE.match(cluster_name)
+        and KCC_TARGET_NAME_RE.match(pool_name)
+    )
+
+
+def _declared_cfs_quota_state(spec: dict) -> str | None:
+    """Describe why `spec` disagrees with effective `cpuCfsQuota=false`, or
+    return `None` when `spec` explicitly declares `cpuCfsQuota: false`."""
+    node_config = spec.get("nodeConfig") if isinstance(spec.get("nodeConfig"), dict) else {}
+    kubelet = node_config.get("kubeletConfig")
+    if isinstance(kubelet, dict):
+        value = kubelet.get(KCC_CFS_QUOTA_FIELD)
+        if value is False:
+            return None
+        if value is True:
+            return f"spec.nodeConfig.kubeletConfig.{KCC_CFS_QUOTA_FIELD} is true"
+        return f"spec.nodeConfig.kubeletConfig omits {KCC_CFS_QUOTA_FIELD} (GKE default is true)"
+    return f"spec.nodeConfig omits kubeletConfig (GKE default for {KCC_CFS_QUOTA_FIELD} is true)"
+
+
+def check_kcc_kubelet_cfs_quota_drift(context: dict) -> list[dict]:
+    """Cluster-scoped: Config Connector `ContainerNodePool` resources whose
+    declared `spec.nodeConfig.kubeletConfig` does not set `cpuCfsQuota: false`
+    while the target GKE node pool's effective `config.kubeletConfig.cpuCfsQuota`
+    is `false`."""
+    entries = context.get("kcc_node_pool_effective") or []
+    hits: list[dict] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        item = entry.get("item")
+        gke_pool = entry.get("gke_pool")
+        if not isinstance(item, dict) or not isinstance(gke_pool, dict):
+            continue
+        config = gke_pool.get("config") if isinstance(gke_pool.get("config"), dict) else {}
+        kubelet = config.get("kubeletConfig") if isinstance(config.get("kubeletConfig"), dict) else {}
+        if kubelet.get(KCC_CFS_QUOTA_FIELD) is not False:
+            continue
+        spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
+        declared_desc = _declared_cfs_quota_state(spec)
+        if declared_desc is None:
+            continue
+        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        ns = str(meta.get("namespace") or "")
+        name = str(meta.get("name") or "")
+        if not name:
+            continue
+        target_project = str(entry.get("project") or "")
+        target_location = str(entry.get("location") or "")
+        target_cluster = str(entry.get("cluster") or "")
+        target_pool = str(entry.get("pool") or name)
+        target_ref = target_name(target_project, target_location, target_cluster)
+        hit = {
+            "namespace": ns,
+            "object": f"{KCC_CONTAINER_NODE_POOL_KIND}/{name}",
+            "excerpt": (
+                f"Config Connector {KCC_CONTAINER_NODE_POOL_KIND}/{ns}/{name} targets "
+                f"{target_ref} NodePool/{target_pool}: declared {declared_desc}, "
+                f"while effective GKE config.kubeletConfig.{KCC_CFS_QUOTA_FIELD} is false; "
+                f"set spec.nodeConfig.kubeletConfig.{KCC_CFS_QUOTA_FIELD}: true explicitly "
+                "in the ContainerNodePool spec."
+            ),
+            "reconciler": reconciler_of(meta),
+            "release": release_of(meta),
+        }
+        cmd = str(entry.get("command") or "").strip()
+        if cmd:
+            hit["command"] = cmd
+        hits.append(hit)
+    return sorted(hits, key=lambda h: (h["namespace"], h["object"]))
+
+
 # A tag that moves. `latest` is the one everybody names; the other five are
 # the branch- and channel-shaped tags that move exactly as often and get
 # treated as though they do not. Deliberately not a general "does this tag
@@ -9300,6 +10024,22 @@ OBTAINABILITY_CHECKS: tuple[CheckSpec, ...] = (
         None,
         _IMPACT_IMAGE_PULL_FAILING,
     ),
+    CheckSpec(
+        APISERVER_CONFIGMAP_LEASE_WRITE_STORM_SLUG,
+        "workload",
+        check_apiserver_configmap_lease_write_storm,
+        SEVERITY_MAJOR,
+        None,
+        _IMPACT_APISERVER_CONFIGMAP_LEASE_WRITE_STORM,
+    ),
+    CheckSpec(
+        MISSING_EPHEMERAL_STORAGE_LIMIT_SLUG,
+        CHECK_KIND_WORKLOAD,
+        check_missing_ephemeral_storage_limit,
+        SEVERITY_MINOR,
+        None,
+        _IMPACT_EPHEMERAL_STORAGE_UNBOUNDED,
+    ),
 )
 
 def _condition(item: dict, condition_type: str) -> dict | None:
@@ -9689,8 +10429,8 @@ def check_serviceentry_host_collision(context: dict) -> list[dict]:
 # one, because a fail-closed webhook with a dead backend refuses every request
 # its rules match today, and a config-management system is the first caller to
 # find out. Both reads are best-effort, like `ccnp` above: a cluster whose
-# identity cannot list webhook configurations keeps its other eighteen checks
-# (or nineteen when EndpointSlices alone fails), and any uncovered check reads
+# identity cannot list webhook configurations keeps its other nineteen checks
+# (or twenty when EndpointSlices alone fails), and any uncovered check reads
 # `Undetermined` there.
 WEBHOOK_DUMP_KINDS = "validatingwebhookconfigurations,mutatingwebhookconfigurations"
 ENDPOINTSLICE_DUMP_KINDS = "endpointslices"
@@ -10084,6 +10824,172 @@ def check_webhook_ca_bundle_expired(
     return hits
 
 
+# §2.21 `wi-gsa-iam-binding-unverifiable` (arm A): on a cluster with Workload
+def _classify_wi_project_describe(proj_run: Run) -> str:
+    """Classify a `gcloud projects describe` `Run` as readable, refused, or unread.
+
+    Only an explicit target-project refusal (`PERMISSION_DENIED`, `NOT_FOUND`,
+    or `INVALID_ARGUMENT` / `Bad Request` on the project ID, without consumer
+    `SERVICE_DISABLED`, `USER_PROJECT_DENIED`, or insufficient auth scopes)
+    establishes Arm A. Any timeout, spawn failure, policy/session-cap refusal,
+    credential-broker error, auth refresh failure, consumer/quota-project error,
+    429/5xx, or unrecognized stderr leaves the project unread (`Undetermined`).
+    """
+    if proj_run.rc == 0:
+        return WI_PROJECT_READABLE
+    if proj_run.rc < 0 or proj_run.rc in (
+        TIMEOUT_RC,
+        credential_proxy_client.EXIT_SECURITY_POLICY_BLOCKED,
+    ):
+        return WI_PROJECT_UNREAD
+    stderr = str(proj_run.stderr or "").strip()
+    if not stderr:
+        return WI_PROJECT_UNREAD
+    if any(code in stderr for code in credential_proxy_client.POLICY_BLOCKED_CODES):
+        return WI_PROJECT_UNREAD
+    if any(marker in stderr for marker in API_DISABLED_MARKERS):
+        return WI_PROJECT_UNREAD
+    if any(pattern.search(stderr) for pattern in WI_PROJECT_UNREAD_PATTERNS):
+        return WI_PROJECT_UNREAD
+    if any(pattern.search(stderr) for pattern in WI_PROJECT_REFUSAL_PATTERNS):
+        return WI_PROJECT_REFUSED
+    return WI_PROJECT_UNREAD
+
+
+class _WiProjectDescribeCache:
+    """Deduplicates `gcloud projects describe <project>` across a collector sweep."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._inflight: dict[str, threading.Event] = {}
+        self._results: dict[str, Run] = {}
+
+    def describe(self, gsa_project: str, *, run: RunFn) -> tuple[str, Run]:
+        argv = [
+            *PROJECT_DESCRIBE_ARGV,
+            gsa_project,
+            WI_PROJECT_DESCRIBE_FORMAT_FLAG,
+            WI_PROJECT_DESCRIBE_FORMAT,
+        ]
+        cmd_text = shlex.join(argv)
+        while True:
+            with self._lock:
+                cached = self._results.get(gsa_project)
+                if cached is not None:
+                    return cmd_text, cached
+                waiter = self._inflight.get(gsa_project)
+                if waiter is None:
+                    waiter = threading.Event()
+                    self._inflight[gsa_project] = waiter
+                    owner = True
+                else:
+                    owner = False
+            if not owner:
+                waiter.wait()
+                continue
+            cacheable = False
+            result: Run | None = None
+            try:
+                result = run(argv)
+                verdict = _classify_wi_project_describe(result)
+                cacheable = verdict != WI_PROJECT_UNREAD or result.rc == TIMEOUT_RC
+            finally:
+                with self._lock:
+                    if cacheable and result is not None:
+                        self._results[gsa_project] = result
+                    self._inflight.pop(gsa_project, None)
+                    waiter.set()
+            return cmd_text, result
+
+
+def _wi_gsa_project(gsa_email: str) -> str:
+    """The GCP project id or number `gsa_email` belongs to, or `""` when none."""
+    email = str(gsa_email or "").strip()
+    if not email:
+        return ""
+    iam_match = WI_GSA_IAM_DOMAIN_RE.match(email)
+    if iam_match:
+        project = iam_match.group(1).lower()
+        if (
+            len(project) > WI_MAX_PROJECT_ID_CHARS
+            or project.startswith(WI_GOOGLE_MANAGED_PROJECT_PREFIX)
+            or project in WI_GOOGLE_MANAGED_PROJECTS
+        ):
+            return ""
+        return project
+    compute_match = WI_GSA_COMPUTE_DEFAULT_RE.match(email)
+    if compute_match:
+        return compute_match.group(1)
+    appspot_match = WI_GSA_APPSPOT_DEFAULT_RE.match(email)
+    if appspot_match:
+        project = appspot_match.group(1).lower()
+        return project if len(project) <= WI_MAX_PROJECT_ID_CHARS else ""
+    return ""
+
+
+def _in_scope_annotated_serviceaccounts(
+    serviceaccounts: list[dict],
+) -> list[tuple[dict, str, str, str, str]]:
+    """In-scope ServiceAccounts carrying a Workload Identity GSA annotation."""
+    annotated: list[tuple[dict, str, str, str, str]] = []
+    for item in serviceaccounts or []:
+        meta = item.get("metadata") or {}
+        ns = str(meta.get("namespace") or "")
+        sa_name = str(meta.get("name") or "")
+        if not ns or not sa_name or _is_system_namespace(ns):
+            continue
+        if _ADDON_MANAGER_MODE_LABEL in (meta.get("labels") or {}):
+            continue
+        annotations = meta.get("annotations") or {}
+        if annotations.get(_GKE_COMPONENT_ANNOTATION):
+            continue
+        gsa_email = str(annotations.get(WI_GSA_ANNOTATION) or "").strip()
+        gsa_project = _wi_gsa_project(gsa_email)
+        if not gsa_project:
+            continue
+        annotated.append((meta, ns, sa_name, gsa_email, gsa_project))
+    return annotated
+
+
+def check_wi_gsa_iam_binding_unverifiable(context: dict) -> list[dict]:
+    """§2.21 (arm A): a ServiceAccount naming a GSA in a project this install cannot read."""
+    describe = context.get("cluster_describe") or {}
+    workload_pool = ((describe.get("workloadIdentityConfig") or {}).get("workloadPool") or "").strip()
+    if not workload_pool:
+        return []
+    project_runs = context.get(WI_PROJECT_RUNS_KEY) or {}
+    if not project_runs:
+        return []
+    sa_cmd = str(context.get(WI_SA_COMMAND_KEY) or "").strip()
+    hits = []
+    for meta, ns, sa_name, gsa_email, gsa_project in _in_scope_annotated_serviceaccounts(
+        context.get("serviceaccounts") or []
+    ):
+        entry = project_runs.get(gsa_project)
+        if entry is None:
+            continue
+        cmd_text, proj_run = entry
+        if _classify_wi_project_describe(proj_run) != WI_PROJECT_REFUSED:
+            continue
+        hits.append(
+            {
+                "namespace": ns,
+                "object": f"{WI_SERVICEACCOUNT_KIND}/{sa_name}",
+                "command": f"{sa_cmd}{WI_COMMAND_JOIN}{cmd_text}" if sa_cmd else cmd_text,
+                "excerpt": (
+                    f"{WI_GSA_ANNOTATION}={gsa_email}; `{cmd_text}` exited {proj_run.rc}, "
+                    f"so this install cannot read project {gsa_project} or vouch that {gsa_email} "
+                    f"grants {WI_IAM_ROLE} to serviceAccount:{workload_pool}[{ns}/{sa_name}]"
+                ),
+                "severity": WI_GSA_BINDING_SEVERITY,
+                "impact": _IMPACT_WI_GSA_BINDING_MISSING,
+                "reconciler": reconciler_of(meta),
+                "release": release_of(meta),
+            }
+        )
+    return sorted(hits, key=lambda h: (h["namespace"], h["object"]))
+
+
 COMPLIANCE_CHECKS: tuple[CheckSpec, ...] = (
     CheckSpec(
         "privileged-container",
@@ -10283,6 +11189,22 @@ COMPLIANCE_CHECKS: tuple[CheckSpec, ...] = (
         None,
         _IMPACT_WEBHOOK_CA_FAIL_EXPIRED,
     ),
+    CheckSpec(
+        WI_GSA_BINDING_UNVERIFIABLE_SLUG,
+        "cluster",
+        check_wi_gsa_iam_binding_unverifiable,
+        WI_GSA_BINDING_SEVERITY,
+        None,
+        _IMPACT_WI_GSA_BINDING_MISSING,
+    ),
+    CheckSpec(
+        KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG,
+        "cluster",
+        check_kcc_kubelet_cfs_quota_drift,
+        KCC_KUBELET_CFS_QUOTA_SEVERITY,
+        None,
+        _IMPACT_KCC_KUBELET_CFS_QUOTA_DRIFT,
+    ),
 )
 
 AI_SECURITY_CHECKS: tuple[CheckSpec, ...] = (
@@ -10450,6 +11372,10 @@ def _collect_obtainability(cluster: dict, kubeconfig: Path, checks: tuple[CheckS
             "Autopilot clusters manage node provisioning automatically and do not support "
             "user-managed node pools bound to custom ComputeClasses."
         )
+        commands.pop(MISSING_EPHEMERAL_STORAGE_LIMIT_SLUG, None)
+        context.setdefault("not_applicable", {})[MISSING_EPHEMERAL_STORAGE_LIMIT_SLUG] = (
+            EPHEMERAL_STORAGE_AUTOPILOT_NA_REASON
+        )
         return CollectedContext(context, workloads, commands)
 
     cc_argv = ["kubectl", "get", "computeclasses", "-A", "-o", "json"]
@@ -10567,6 +11493,8 @@ _COMPLIANCE_CHECK_SOURCES: dict[str, tuple[str, ...]] = {
     "webhook-backend-unreachable": ("webhooks", "services", "endpointslices"),
     SERVICEENTRY_HOST_COLLISION_SLUG: ("serviceentries",),
     WEBHOOK_CA_BUNDLE_EXPIRED_SLUG: ("webhooks",),
+    WI_GSA_BINDING_UNVERIFIABLE_SLUG: ("serviceaccounts", "describe", "projects"),
+    KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG: ("kcc", "node_pools"),
 }
 
 # The category Config Connector registers across every CRD it installs.
@@ -10783,7 +11711,188 @@ def _serviceentry_disposition(items: list[dict] | None, result: Run) -> str:
     )
 
 
-def _collect_compliance(cluster: dict, kubeconfig: Path, checks: tuple[CheckSpec, ...], *, run: RunFn) -> CollectedContext:
+def _build_fleet_node_pool_index(
+    clusters: list[dict],
+) -> dict[tuple[str, str, str], tuple[list[dict], str]]:
+    """Index `(project, location, name) -> (node_pools, listing_command)` from
+    the `clusters list` records already collected during fleet enumeration."""
+    index: dict[tuple[str, str, str], tuple[list[dict], str]] = {}
+    for c in clusters:
+        result, _ = listed_node_pools(c)
+        if result is None:
+            continue
+        try:
+            pools = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(pools, list):
+            key = (str(c.get("project") or ""), str(c.get("location") or ""), str(c.get("name") or ""))
+            index[key] = (pools, shlex.join(result.argv))
+    return index
+
+
+def _populate_kcc_cfs_quota_context(
+    context: dict,
+    commands: dict[str, dict],
+    *,
+    cluster: dict,
+    kubeconfig: Path,
+    kcc_read: kcc_health.KccRead,
+    kcc_reason: str,
+    kcc_started: float,
+    fleet_node_pools: dict[tuple[str, str, str], tuple[list[dict], str]] | None,
+    run: RunFn,
+) -> None:
+    """Populate `context["kcc_node_pool_effective"]` and the disposition
+    (`commands`, `not_applicable`, or `unevaluated`) for §2.22
+    `kcc-kubelet-cfs-quota-drift`."""
+    context["kcc_node_pool_effective"] = []
+    if kcc_reason.startswith(UNDETERMINED_PREFIX):
+        context.setdefault("unevaluated", {})[KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG] = kcc_reason
+        return
+    if kcc_read.status == kcc_health.READ_ABSENT:
+        context.setdefault("not_applicable", {})[KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG] = kcc_reason
+        return
+
+    kcc_objects = [i for i in context.get("kcc_objects") or [] if isinstance(i, dict)]
+    kcc_node_pools = [i for i in kcc_objects if i.get("kind") == KCC_CONTAINER_NODE_POOL_KIND]
+    if not kcc_node_pools:
+        context.setdefault("not_applicable", {})[KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG] = (
+            "Config Connector is installed on this cluster, but it declares no "
+            f"{KCC_CONTAINER_NODE_POOL_KIND} resources, so there is no declared-versus-effective "
+            "node-pool CPU quota enforcement setting to compare."
+        )
+        return
+
+    ns_projects = _kcc_namespace_project_map(context.get("namespaces") or [])
+    kcc_clusters = _kcc_cluster_index(kcc_objects, ns_projects)
+    current_key = (
+        str(cluster.get("project") or ""),
+        str(cluster.get("location") or ""),
+        str(cluster.get("name") or ""),
+    )
+    current_pools = context.get("node_pools") or []
+    current_pools_cmd = (commands.get("legacy-metadata") or {}).get("command", "")
+    kcc_reproducer = f"KUBECONFIG={kubeconfig} {shlex.join(KCC_NODE_POOL_REPRODUCER_ARGV)}"
+
+    describe_cache: dict[tuple[str, str, str, str], tuple[dict | None, str, str]] = {}
+    gke_commands_used: list[str] = []
+    effective_entries: list[dict] = []
+    unread_reason = ""
+
+    for item in kcc_node_pools:
+        target_project, target_location, target_cluster, target_pool = _resolve_kcc_node_pool_target(
+            item, kcc_clusters, ns_projects
+        )
+        if not _kcc_node_pool_target_valid(target_project, target_location, target_cluster, target_pool):
+            ready = _kcc_ready_condition(item)
+            if (
+                ready is not None
+                and str(ready.get("status")) == "False"
+                and str(ready.get("reason") or "").strip() == KCC_DEPENDENCY_NOT_FOUND_REASON
+            ):
+                continue
+            item_meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            item_ns = str(item_meta.get("namespace") or "")
+            item_name = str(item_meta.get("name") or "") or "unnamed"
+            item_label = f"{item_ns}/{item_name}" if item_ns else item_name
+            unread_reason = (
+                f"{UNDETERMINED_PREFIX} {KCC_CONTAINER_NODE_POOL_KIND} {item_label} did not "
+                "resolve to a valid target GCP project, location, cluster, and node pool, so effective "
+                "GKE CPU quota enforcement was not established. This check cleared nothing on this cluster."
+            )
+            break
+
+        gke_pool: dict | None = None
+        gke_cmd = ""
+        lookup_key = (target_project, target_location, target_cluster)
+        if fleet_node_pools and lookup_key in fleet_node_pools:
+            pools_list, list_cmd = fleet_node_pools[lookup_key]
+            gke_cmd = list_cmd
+            gke_pool = next(
+                (p for p in pools_list if isinstance(p, dict) and p.get("name") == target_pool),
+                None,
+            )
+        elif lookup_key == current_key:
+            gke_cmd = current_pools_cmd
+            gke_pool = next(
+                (p for p in current_pools if isinstance(p, dict) and p.get("name") == target_pool),
+                None,
+            )
+        else:
+            cache_key = (target_project, target_location, target_cluster, target_pool)
+            if cache_key not in describe_cache:
+                # No `--` before the pool: the broker's command policy reads
+                # `--` as an unknown flag and refuses the command. The target
+                # regexes above, which refuse a "-"-led name, are the defence.
+                describe_argv = [
+                    "gcloud", "container", "node-pools", "describe", target_pool,
+                    "--cluster", target_cluster, "--location", target_location,
+                    "--project", target_project, "--format", "json",
+                ]
+                parsed_pool, desc_run = run_and_gate(describe_argv, kubeconfig, run=run)
+                cmd_str = shlex.join(describe_argv)
+                if parsed_pool is not None and isinstance(parsed_pool, dict):
+                    describe_cache[cache_key] = (parsed_pool, cmd_str, "")
+                elif desc_run.rc != 0 and any(m in desc_run.stderr for m in KCC_GKE_NOT_FOUND_MARKERS):
+                    describe_cache[cache_key] = (None, cmd_str, "")
+                else:
+                    target_ref = target_name(target_project, target_location, target_cluster)
+                    describe_cache[cache_key] = (
+                        None,
+                        cmd_str,
+                        f"{UNDETERMINED_PREFIX} could not read live GKE node-pool settings for "
+                        f"{KCC_CONTAINER_NODE_POOL_KIND} {target_pool} in {target_ref}, so effective "
+                        "CPU quota enforcement was not established. This check cleared nothing on this cluster.",
+                    )
+            gke_pool, gke_cmd, err = describe_cache[cache_key]
+            if err:
+                unread_reason = err
+                break
+
+        if gke_cmd and gke_cmd not in gke_commands_used:
+            gke_commands_used.append(gke_cmd)
+        if gke_pool is not None:
+            combined = f"{kcc_reproducer}{KCC_CFS_QUOTA_COMMAND_JOIN}{gke_cmd}" if gke_cmd else kcc_reproducer
+            effective_entries.append(
+                {
+                    "item": item,
+                    "project": target_project,
+                    "location": target_location,
+                    "cluster": target_cluster,
+                    "pool": target_pool,
+                    "gke_pool": gke_pool,
+                    "command": combined,
+                }
+            )
+
+    if unread_reason:
+        context.setdefault("unevaluated", {})[KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG] = unread_reason
+        return
+
+    context["kcc_node_pool_effective"] = effective_entries
+    cmd_parts = [kcc_reproducer]
+    for gke_cmd in sorted(gke_commands_used):
+        candidate_chain = KCC_CFS_QUOTA_COMMAND_JOIN.join([*cmd_parts, gke_cmd])
+        if len(candidate_chain) > KCC_CFS_QUOTA_MAX_COMMAND_CHARS:
+            break
+        cmd_parts.append(gke_cmd)
+    commands[KCC_KUBELET_CFS_QUOTA_DRIFT_SLUG] = {
+        "command": KCC_CFS_QUOTA_COMMAND_JOIN.join(cmd_parts),
+        "rc": 0,
+        "duration_s": round(time.monotonic() - kcc_started, 2),
+    }
+
+
+def _collect_compliance(
+    cluster: dict,
+    kubeconfig: Path,
+    checks: tuple[CheckSpec, ...],
+    *,
+    run: RunFn,
+    wi_project_cache: _WiProjectDescribeCache | None = None,
+    fleet_node_pools: dict[tuple[str, str, str], tuple[list[dict], str]] | None = None,
+) -> CollectedContext:
     name, project, location = cluster["name"], cluster["project"], cluster["location"]
     commands: dict[str, dict] = {}
     # `cluster_name` is here for the two cluster-scoped checks, whose object is
@@ -11094,11 +12203,11 @@ def _collect_compliance(cluster: dict, kubeconfig: Path, checks: tuple[CheckSpec
     # workload names, and a read narrowed to `default` left it nothing to find
     # -- every named account read as absent, so the check returned no hits on
     # any cluster while its command recorded a clean run.
-    parsed, result = paged(SERVICEACCOUNT_DUMP_KINDS)
+    parsed, sa_result = paged(SERVICEACCOUNT_DUMP_KINDS)
     if parsed is None:
-        raise GateFailure(f"ServiceAccount dump gate failed (rc={result.rc}): {result.stderr.strip()[:ERROR_EXCERPT_CHARS]}")
+        raise GateFailure(f"ServiceAccount dump gate failed (rc={sa_result.rc}): {sa_result.stderr.strip()[:ERROR_EXCERPT_CHARS]}")
     context["serviceaccounts"] = parsed.get("items", [])
-    sa_record = _record(paged_text(SERVICEACCOUNT_DUMP_KINDS), result)
+    sa_record = _record(paged_text(SERVICEACCOUNT_DUMP_KINDS), sa_result)
     commands["default-sa-automount"] = sa_record
     commands["unbound-sa-automount"] = sa_record
 
@@ -11115,6 +12224,73 @@ def _collect_compliance(cluster: dict, kubeconfig: Path, checks: tuple[CheckSpec
     describe_record = _record(describe_command, result)
     for slug in ("workload-identity-off", "public-control-plane"):
         commands[slug] = describe_record
+
+    # §2.19 `wi-gsa-iam-binding-unverifiable` (arm A): one `gcloud projects describe`
+    # per unique project named by an in-scope ServiceAccount's Workload Identity
+    # annotation when Workload Identity is enabled on the cluster, deduplicated
+    # across the sweep. Only an explicit target-project refusal (`WI_PROJECT_REFUSED`)
+    # is the positive observation that this install cannot read the project to
+    # vouch for its binding; any timeout, broker/auth/429/5xx error, or consumer
+    # `SERVICE_DISABLED` (`WI_PROJECT_UNREAD`) leaves §2.19 `Undetermined` here.
+    context[WI_SA_COMMAND_KEY] = sa_record["command"]
+    wi_pool = ((parsed.get("workloadIdentityConfig") or {}).get("workloadPool") or "").strip()
+    wi_annotated = _in_scope_annotated_serviceaccounts(context["serviceaccounts"]) if wi_pool else []
+    wi_projects = sorted({gsa_project for _, _, _, _, gsa_project in wi_annotated})
+    project_cache = wi_project_cache if wi_project_cache is not None else _WiProjectDescribeCache()
+    wi_project_runs: dict[str, tuple[str, Run]] = {}
+    wi_unread_reason = ""
+    for gsa_project in wi_projects:
+        cmd_text, proj_run = project_cache.describe(gsa_project, run=run)
+        verdict = _classify_wi_project_describe(proj_run)
+        if verdict == WI_PROJECT_UNREAD:
+            if proj_run.rc == TIMEOUT_RC:
+                wi_unread_reason = (
+                    f"{UNDETERMINED_PREFIX} `{cmd_text}` did not finish within "
+                    f"{DEFAULT_TIMEOUT_S}s and was killed, so whether project {gsa_project!r} "
+                    "is readable by this install was not established. This check cleared "
+                    "nothing on this cluster."
+                )
+            else:
+                err_detail = proj_run.stderr.strip()[:ERROR_EXCERPT_CHARS]
+                detail_clause = f" ({err_detail})" if err_detail else ""
+                wi_unread_reason = (
+                    f"{UNDETERMINED_PREFIX} `{cmd_text}` failed without a target-project "
+                    f"refusal (rc={proj_run.rc}{detail_clause}), so whether project "
+                    f"{gsa_project!r} is readable by this install was not established. "
+                    "This check cleared nothing on this cluster."
+                )
+            break
+        wi_project_runs[gsa_project] = (cmd_text, proj_run)
+    if wi_unread_reason:
+        context.setdefault("unevaluated", {})[WI_GSA_BINDING_UNVERIFIABLE_SLUG] = wi_unread_reason
+        context[WI_PROJECT_RUNS_KEY] = {}
+    else:
+        context[WI_PROJECT_RUNS_KEY] = wi_project_runs
+        if wi_project_runs:
+            wi_command_parts = [sa_record["command"]]
+            for _, (cmd_text, _) in sorted(wi_project_runs.items()):
+                candidate_chain = WI_COMMAND_JOIN.join([*wi_command_parts, cmd_text])
+                if len(candidate_chain) > WI_MAX_COMMAND_CHARS:
+                    break
+                wi_command_parts.append(cmd_text)
+            commands[WI_GSA_BINDING_UNVERIFIABLE_SLUG] = _record(
+                WI_COMMAND_JOIN.join(wi_command_parts),
+                Run(
+                    [],
+                    0,
+                    sa_result.stdout
+                    + "".join(
+                        f"\n{proj}:{proj_run.rc}:{proj_run.stdout}"
+                        for proj, (_, proj_run) in sorted(wi_project_runs.items())
+                    ),
+                    "",
+                    sa_result.duration_s + sum(proj_run.duration_s for _, proj_run in wi_project_runs.values()),
+                ),
+            )
+        elif wi_pool:
+            commands[WI_GSA_BINDING_UNVERIFIABLE_SLUG] = sa_record
+        else:
+            commands[WI_GSA_BINDING_UNVERIFIABLE_SLUG] = describe_record
 
     # Not attempted on Autopilot, where the API refuses it outright:
     # `node-pools list` answers HTTP 400 "Autopilot node pools cannot be
@@ -11161,6 +12337,22 @@ def _collect_compliance(cluster: dict, kubeconfig: Path, checks: tuple[CheckSpec
             raise GateFailure(f"node-pools list gate failed (rc={result.rc}): {result.stderr.strip()[:ERROR_EXCERPT_CHARS]}")
         context["node_pools"] = parsed if isinstance(parsed, list) else []
         commands["legacy-metadata"] = _record(node_pools_command, result)
+
+    # §2.22 `kcc-kubelet-cfs-quota-drift`: compares declared Config Connector
+    # `ContainerNodePool` specs (already listed in `kcc_objects`) against
+    # effective GKE `nodePools[].config.kubeletConfig.cpuCfsQuota` (from the
+    # fleet listing index, this cluster's node pools, or a fallback describe).
+    _populate_kcc_cfs_quota_context(
+        context,
+        commands,
+        cluster=cluster,
+        kubeconfig=kubeconfig,
+        kcc_read=kcc_read,
+        kcc_reason=kcc_reason,
+        kcc_started=kcc_started,
+        fleet_node_pools=fleet_node_pools,
+        run=run,
+    )
 
     # Whether the three admission premises `_COMPLIANCE_AUTOPILOT_NOT_APPLICABLE`
     # rests on are still intact on this cluster. They hold only while nothing
@@ -11996,6 +13188,8 @@ def collect_cluster(
     declarations: dict[tuple[str, str, str, str], set[str]] | None = None,
     releases: dict[tuple, dict] | None = None,
     namespaces: dict[tuple[str, str], dict] | None = None,
+    wi_project_cache: _WiProjectDescribeCache | None = None,
+    fleet_node_pools: dict[tuple[str, str, str], tuple[list[dict], str]] | None = None,
 ) -> dict:
     """One manifest `clusters[]` entry: every enumerated cluster gets
     one, whatever happened — `outcome` says which of the three shapes it is.
@@ -12018,7 +13212,12 @@ def collect_cluster(
             }
 
         try:
-            collected = _COLLECTORS[audit_id](cluster, kubeconfig, checks, run=run)
+            collector_kwargs: dict[str, object] = {"run": run}
+            if wi_project_cache is not None and audit_id == COMPLIANCE_AUDIT_ID:
+                collector_kwargs[WI_CACHE_KWARG] = wi_project_cache
+            if fleet_node_pools is not None and audit_id == COMPLIANCE_AUDIT_ID:
+                collector_kwargs[FLEET_NODE_POOLS_KWARG] = fleet_node_pools
+            collected = _COLLECTORS[audit_id](cluster, kubeconfig, checks, **collector_kwargs)
         except GateFailure as exc:
             return {
                 "name": target, "project": project, "location": location,
@@ -12061,6 +13260,8 @@ def collect_cluster(
         }
         if arm_specific:
             emitted["impact_authoritative"] = True
+        if isinstance(hit.get("command"), str) and hit["command"].strip():
+            emitted["command"] = hit["command"].strip()
         if isinstance(hit.get("pod_selector"), dict):
             emitted["pod_selector"] = hit["pod_selector"]
         if isinstance(hit.get("namespace_pdbs"), list):
@@ -12388,6 +13589,8 @@ def collect_fleet(
         if shared_note:
             log(f"{KUBECONFIG_DIR}: {shared_note}")
 
+    wi_project_cache = _WiProjectDescribeCache() if audit_id == COMPLIANCE_AUDIT_ID else None
+    fleet_node_pools = _build_fleet_node_pool_index(clusters) if audit_id == COMPLIANCE_AUDIT_ID else None
     results = [None] * len(clusters)
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = {
@@ -12400,6 +13603,8 @@ def collect_fleet(
                 declarations=declarations,
                 releases=releases,
                 namespaces=namespaces,
+                wi_project_cache=wi_project_cache,
+                fleet_node_pools=fleet_node_pools,
             ): index
             for index, cluster in enumerate(clusters)
         }

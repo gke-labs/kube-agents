@@ -1222,13 +1222,19 @@
           "additionalProperties": false,
           "properties": {
             "clusterName": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^([a-z0-9][a-z0-9-]*)?$",
+              "maxLength": 63
             },
             "location": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^([a-z0-9][a-z0-9-]*)?$",
+              "maxLength": 63
             },
             "projectId": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^(([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*)?$",
+              "maxLength": 128
             },
             "universeDomain": {
               "type": "string",
@@ -1445,6 +1451,16 @@
                   "minimum": 1,
                   "maximum": 10000
                 },
+                "sessionIdleMinutes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 10080
+                },
+                "dmSessionIdleMinutes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 10080
+                },
                 "sessionResources": {
                   "type": "object",
                   "additionalProperties": false,
@@ -1486,6 +1502,11 @@
                 "defaultRoute": {
                   "type": "string",
                   "enum": ["session", "platform"]
+                },
+                "warmSessions": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 100
                 },
                 "admission": {
                   "type": "object",
@@ -1951,6 +1972,30 @@
         "networkPolicy": {
           "type": "object"
         },
+        "proxy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "httpProxy": {
+              "type": "string"
+            },
+            "httpsProxy": {
+              "type": "string"
+            },
+            "noProxy": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "egress": {
+              "type": "array"
+            }
+          }
+        },
+        "schedules": {
+          "type": "object"
+        },
         "integration": {
           "type": "object",
           "additionalProperties": false,
@@ -2060,11 +2105,23 @@
                 "enabled": {
                   "type": "boolean"
                 },
-                "topicName": {
+                "projectId": {
+                  "type": "string",
+                  "pattern": "^(([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*)?$",
+                  "maxLength": 128
+                },
+                "serviceAccountEmail": {
                   "type": "string"
                 },
+                "topicName": {
+                  "type": "string",
+                  "pattern": "^([A-Za-z][A-Za-z0-9._~%+-]{2,254})?$",
+                  "maxLength": 255
+                },
                 "subscriptionName": {
-                  "type": "string"
+                  "type": "string",
+                  "pattern": "^([A-Za-z][A-Za-z0-9._~%+-]{2,254})?$",
+                  "maxLength": 255
                 },
                 "allowedUsers": {
                   "type": "array",

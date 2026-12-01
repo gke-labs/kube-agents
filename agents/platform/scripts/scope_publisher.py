@@ -86,9 +86,11 @@ ROW_CONFIRMED_AT = "confirmedAt"
 # declared source still lists every member it admits.
 DOC_NUMBERS = rec.NUMBERS_KEY
 DOC_CARRIED = "carried"
-# A third optional key the gateway and the operator do not read (#5621): the clusters of each
-# **member project** a probe listed, for the agent's helper scripts (their reader in
-# `fleet_scope_targets.py` comes next, #5621). It counts toward the document's budget, and goes
+# A third optional key the operator does not read (#5621): the clusters of each **member
+# project** a probe listed. Its readers are the agent's helper scripts
+# (`fleet_scope_targets.list_scope_clusters`) and the A2A gateway's scopeClusters page for a
+# delegating profile task (spec-a2a-payloads.md, "Scope clusters"); the gateway admits targets on
+# the rows alone, never on this map. It counts toward the document's budget, and goes
 # first when the document is over it (encode_document). It also holds the management project and
 # the explicit projects the reconcile keeps (not excluded, not over the cap), probed for this map
 # alone: the broker's `scope` role runs `clusters list` for those directly
@@ -333,7 +335,7 @@ def broker_run(argv: list[str], *, check: bool, timeout: float) -> subprocess.Co
 def _kube_request(method: str, namespace: str, name: str, body: dict | None = None) -> dict:
     """One call on the ConfigMap through the Kubernetes API, and its decoded JSON body.
 
-    Raises what `urlopen` raises (HTTPError for an API refusal, URLError and OSError for the
+    Raises what the opener raises (HTTPError for an API refusal, URLError and OSError for the
     rest); the caller treats each as "not read" or "not written".
     """
     host = os.environ.get(KUBE_HOST_ENV, "").strip()
@@ -349,7 +351,13 @@ def _kube_request(method: str, namespace: str, name: str, body: dict | None = No
         headers["Content-Type"] = MERGE_PATCH_CONTENT_TYPE
     request = urllib.request.Request(url, data=data, method=method, headers=headers)
     context = ssl.create_default_context(cafile=str(KUBE_CA_FILE))
-    with urllib.request.urlopen(request, timeout=KUBE_API_TIMEOUT_SECONDS, context=context) as response:
+    # The API server is inside the cluster: a proxy from the environment must not
+    # be in the path of the call. The opener is built for each call, because it
+    # carries this call's TLS context.
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context)
+    )
+    with opener.open(request, timeout=KUBE_API_TIMEOUT_SECONDS) as response:
         return json.loads(response.read() or b"{}")
 
 
@@ -462,9 +470,11 @@ def write_document(namespace: str, name: str, text: str, resource_version: str |
 def encode_document(document: dict) -> str:
     """The document as compact JSON, or the `too-large` document when it is over the budget.
 
-    The `clusters` map goes first: it is for the helper scripts, and the rows are what the
-    gateway admits on, so a document whose rows fit is published without the map rather than
-    as `too-large` with no rows. A reader then finds every member unread until a run fits.
+    The `clusters` map goes first: it is for cluster listings (the helper scripts and the A2A
+    gateway's scopeClusters page), and the rows are what the gateway admits on, so a document
+    whose rows fit is published without the map rather than as `too-large` with no rows. A
+    helper-script reader then finds every member unread until a run fits, and the gateway's
+    page reads its cluster count as unknown.
     """
     text = json.dumps(document, separators=(",", ":"), ensure_ascii=False)
     if len(text.encode("utf-8")) <= MAX_DOCUMENT_BYTES:

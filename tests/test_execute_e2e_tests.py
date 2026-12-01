@@ -18,7 +18,7 @@ _CONFIG = _REPO_ROOT / "tests" / "e2e" / "e2e_config.yaml"
 
 # Read by the runner from the ambient environment, so a shell that exports one would
 # shadow the YAML block these tests assert about. Cleared per call rather than trusted.
-_SHADOWING_KEYS = ("FLEET_AUDIT_STREAMS", "STOCKOUT_SCENARIOS", "GITHUB_ORG", "GITHUB_REPO")
+_SHADOWING_KEYS = ("STOCKOUT_SCENARIOS", "GITHUB_ORG", "GITHUB_REPO")
 
 
 def _load_runner():
@@ -63,7 +63,7 @@ class ChildEnvironmentTest(unittest.TestCase):
                 mock.patch.object(self.runner, "find_pytest_executable", return_value="pytest"):
             # The runner builds {**custom_env_vars, **os.environ, ...}, so an exported
             # value deliberately shadows the YAML block's. Without this, a developer who
-            # has FLEET_AUDIT_STREAMS set reds `make test-python` on a change they did
+            # has STOCKOUT_SCENARIOS set reds `make test-python` on a change they did
             # not make. patch.dict restores whatever we pop here on exit.
             for key in _SHADOWING_KEYS:
                 if key not in ambient:
@@ -103,15 +103,42 @@ class ChildEnvironmentTest(unittest.TestCase):
         self.assertEqual(captured.get("E2E_SUITE"), "audit")
         self.assertEqual(captured.get("E2E_ENV"), "audit")
 
+    def test_the_push_registry_is_never_the_registry_published_images_are_read_from(self) -> None:
+        """REGISTRY_PREFIX names where an environment reads published images, and
+        its identity may hold read alone there. The suites push what they build,
+        so the child's REGISTRY is the explicit one, else the project's own."""
+        suite = {"name": "agent-plugin", "tests": ["tests/e2e/x.py"]}
+        read_prefix = "us-docker.pkg.dev/some-project/published-images"
+        captured = self._run(suite, ambient={"REGISTRY": "", "REGISTRY_PREFIX": read_prefix})
+        self.assertEqual(captured.get("REGISTRY"), "us-east4-docker.pkg.dev/test-project/kube-agents")
+        captured = self._run(suite, ambient={"REGISTRY": "example.test/push-here", "REGISTRY_PREFIX": read_prefix})
+        self.assertEqual(captured.get("REGISTRY"), "example.test/push-here")
+
+    def test_the_manual_runner_forwards_the_push_registry_and_not_the_read_prefix(self) -> None:
+        import yaml
+
+        workflow = yaml.safe_load((_REPO_ROOT / ".github" / "workflows" / "e2e-manual-runner.yml").read_text())
+        steps = [step for job in workflow["jobs"].values() for step in job.get("steps", [])]
+        (run_step,) = [step for step in steps if step.get("name") == "Execute E2E Tests"]
+        self.assertEqual(run_step["env"]["REGISTRY"], "${{ vars.REGISTRY }}")
+        inherited = [workflow.get("env") or {}] + [job.get("env") or {} for job in workflow["jobs"].values()]
+        for env in [run_step["env"], *inherited]:
+            self.assertNotIn("REGISTRY_PREFIX", env)
+
+    def test_the_plugin_suite_does_not_fall_back_to_the_read_prefix(self) -> None:
+        """The suite needs a live cluster, so its source is read."""
+        suite = (_REPO_ROOT / "tests" / "e2e" / "operator" / "agentplugins_e2e_test.py").read_text()
+        self.assertNotIn("REGISTRY_PREFIX", suite)
+
     def test_suite_specific_env_vars_still_reach_the_child(self) -> None:
         captured = self._run(
             {
                 "name": "audit",
                 "tests": ["tests/e2e/x.py"],
-                "env_vars": {"FLEET_AUDIT_STREAMS": "compliance-audit"},
+                "env_vars": {"STOCKOUT_SCENARIOS": "04-missing-zone-fallback"},
             }
         )
-        self.assertEqual(captured.get("FLEET_AUDIT_STREAMS"), "compliance-audit")
+        self.assertEqual(captured.get("STOCKOUT_SCENARIOS"), "04-missing-zone-fallback")
         self.assertEqual(captured.get("E2E_SUITE"), "audit")
 
 

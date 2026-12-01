@@ -65,6 +65,14 @@ var backendArms = []backendArm{
 // comment carries the sizing rationale.
 const defaultMaxSessions = 10
 
+// defaultWarmSessions is what WarmSessions means when A2A_WARM_SESSIONS is
+// unset: no warm pool. The operator renders the variable from
+// spec.harness.tuning.warmSessions (default 1) only on an install that
+// resolves to the session route, so unset is the platform route, where a
+// warm pod would serve nothing, or a gateway run by hand, which spends
+// nothing it was not asked to.
+const defaultWarmSessions = 0
+
 // defaultDelegationDepthMax is what DelegationDepthMax means when unset; the
 // field's comment carries the rationale.
 const defaultDelegationDepthMax = 3
@@ -114,11 +122,20 @@ const (
 	envTeamsHomeChannel   = "A2A_TEAMS_HOME_CHANNEL"
 	envTeamsTenantID      = "A2A_TEAMS_TENANT_ID"
 	envTeamsAdaptiveCards = "A2A_TEAMS_ADAPTIVE_CARDS"
+	// envTeamsMessageMarks turns the marks on a person's message off when
+	// "false" (teams_reactions.go). No CRD field renders it yet, so the
+	// operator carries it from its own environment, as it does
+	// envTeamsAnswerFeedback.
+	envTeamsMessageMarks = "A2A_TEAMS_MESSAGE_MARKS"
 )
 
 // envSlackHomeChannel carries the Slack home channel's id the chat.notify
 // route posts to; the operator renders it from slack.homeChannel.
 const envSlackHomeChannel = "A2A_SLACK_HOME_CHANNEL"
+
+// envSessionRuntimeClass names the RuntimeClass every spawned session pod runs
+// under (Config.SessionRuntimeClass).
+const envSessionRuntimeClass = "A2A_SESSION_RUNTIME_CLASS"
 
 // EnvSlackTestUsers carries Config.SlackTestUsers, comma-separated; the
 // operator renders it from its own environment of the same name, never from
@@ -158,10 +175,14 @@ const (
 // off when "false" (feedback.go); the operator renders each only from its
 // backend's answerFeedback=false. The gateway keeps one switch for every
 // backend it holds, so either name turns feedback off on Chat and Slack
-// alike.
+// alike. envTeamsAnswerFeedback is the same switch under Teams's name; no
+// CRD field renders it yet, so the operator carries it from its own
+// environment (A2A_TEAMS_ANSWER_FEEDBACK=false on the controller-manager,
+// the chart's operator.extraEnv) onto a gateway that holds Teams.
 const (
 	envSlackAnswerFeedback = "A2A_SLACK_ANSWER_FEEDBACK"
 	envGchatAnswerFeedback = "A2A_GOOGLE_CHAT_ANSWER_FEEDBACK"
+	envTeamsAnswerFeedback = "A2A_TEAMS_ANSWER_FEEDBACK"
 )
 
 // envPeopleSeen turns the people bucket's records off when "false"
@@ -356,6 +377,10 @@ type Config struct {
 	// TeamsAdaptiveCards renders Teams replies as Adaptive Cards; off, they
 	// post as plain text. On unless the env says false.
 	TeamsAdaptiveCards bool
+	// TeamsMessageMarks draws the kind of ask, and a blocked or failed end,
+	// as the bot's reaction on the person's message. On unless the env says
+	// false.
+	TeamsMessageMarks bool
 	// SlackHomeChannel is the install's Slack home channel id ("C0123"),
 	// the one place a Slack chat.notify home post may land (notify.go). Empty
 	// leaves the route serving conversation requests only.
@@ -378,8 +403,9 @@ type Config struct {
 	GatewayLease string
 	PodName      string
 	// AnswerFeedbackOff is the install's slack.answerFeedback=false or
-	// googleChat.answerFeedback=false: no rating controls are drawn on any
-	// backend and nothing is kept, whatever the feedback bucket holds.
+	// googleChat.answerFeedback=false, or A2A_TEAMS_ANSWER_FEEDBACK=false:
+	// no rating controls are drawn on any backend and nothing is kept,
+	// whatever the feedback bucket holds.
 	AnswerFeedbackOff bool
 	// PeopleSeenOff is the install's spec.telemetry.peopleSeen=false: the
 	// gateway records no one it sees in the people bucket.
@@ -574,6 +600,17 @@ type Config struct {
 	// its last answer landed. A running task still exempts its pod.
 	IdleTTL time.Duration
 
+	// DMIdleTTL replaces IdleTTL for a single-turn DM: a "dm" conversation
+	// whose current pod has taken at most one human turn (#2371,
+	// A2A_DM_IDLE_TTL, default 5m). Most DMs are one question, and under
+	// sessions by default each holds a session pod, and a slot of the session
+	// cap, for the full IdleTTL after its answer. A second turn for the pod
+	// puts the conversation back on IdleTTL. A reply after the reap still
+	// works: the next turn gets a new pod, rehydrated from the context's
+	// history. Never longer than IdleTTL (Config.idleTTLFor), and counted from
+	// the answer as well as the message (Config.idleExpired).
+	DMIdleTTL time.Duration
+
 	// SessionReuse keeps one pod per conversation across turns
 	// (A2A_SESSION_REUSE, on unless "false"): a turn whose pod is live and
 	// idle goes to it, and only a conversation with no live pod gets a new
@@ -725,6 +762,12 @@ type Config struct {
 	// start and taking the whole chat surface down.
 	SessionHarnessRefused string
 
+	// SessionRuntimeClass is the RuntimeClass every spawned session pod runs
+	// under (A2A_SESSION_RUNTIME_CLASS, from the PlatformAgent's
+	// spec.harness.experimental.shellSandbox.runtimeClassName). Empty leaves
+	// spec.runtimeClassName unset so the pod runs on the node's default runtime.
+	SessionRuntimeClass string
+
 	// SessionServiceAccount is the ServiceAccount every session pod runs
 	// as, rendered by the operator as <agent>-a2a-session and passed here
 	// so the two cannot disagree. It carries no RBAC; its only purpose is
@@ -817,6 +860,16 @@ type Config struct {
 	// checked, and no configuration makes a refused verb run.
 	CapabilityOptional bool
 
+	// MintRunClaims (A2A_MINT_RUN_CLAIMS, "true" and nothing else) has the
+	// gateway mint the run claims (#4685, Track 7) on the profile tasks a
+	// verified human's turn starts (runClaimsFor): the requester on every one
+	// of them, and interactive on the turn's own root alone, the same values
+	// on the grant and on the submission's authority block. Off, the
+	// default, neither carries any, as before the claims. Nothing renders it
+	// yet: it is flipped only once every dispatcher and verifier an install
+	// can roll back to reads the claims, so an older reader never meets them.
+	MintRunClaims bool
+
 	// MaxSessions caps how many session pods run concurrently, gateway-wide
 	// (A2A_MAX_SESSIONS). "Delegate:" makes pod creation user-triggerable and
 	// threads are free, so the principal map bounds WHO can spawn and this
@@ -842,6 +895,17 @@ type Config struct {
 	// margin absorbs.
 	MaxSessions int
 
+	// WarmSessions is how many warm session pods the leader keeps ready
+	// (A2A_WARM_SESSIONS, warm_pool.go): pods started before a conversation
+	// needs one, so a new conversation's first turn is handed a running pod
+	// instead of waiting on scheduling and the image pull. Each costs one
+	// session pod's requests while it waits. The pool keeps
+	// min(WarmSessions, MaxSessions - 1 - live sessions) of them, so it never
+	// takes the last slot, and none below a cap of 2; 0 turns it off. It runs
+	// only with SessionReuse, since a claimed warm pod serves its
+	// conversation the way a reused pod does.
+	WarmSessions int
+
 	// SessionResources are the session pod's CPU and memory requests and
 	// limits (#2371), from A2A_SESSION_{CPU,MEMORY}_{REQUEST,LIMIT}, which
 	// the operator renders resolved from spec.harness.tuning.sessionResources
@@ -857,10 +921,10 @@ type Config struct {
 	// parent's depth plus one, and a turn already at the bound may not
 	// delegate again. One child at a time means the chain is a line, and
 	// this bounds its length: a harness that delegates in a loop stops at
-	// the bound instead of walking the session cap. Since a wake's pod has
-	// no delegate tool (delegateToolFor), a chain from a stock worker is a
-	// human turn and its child, so the bound is the backstop for a worker
-	// that delegates without the tool, not the everyday limit.
+	// the bound instead of walking the session cap. Since #6861 a session
+	// wake under the bound may delegate again (wakeMayDelegate), so the
+	// bound is the everyday limit on a session's chain: a wake's child is
+	// one level deeper, and a wake at the bound gets no tool and is refused.
 	//
 	// Zero means 3. FromEnv refuses a value under 1 rather than clamping
 	// it: 0 would be "delegation off", which is a different switch
@@ -886,10 +950,11 @@ type Config struct {
 
 	// DelegationRoundsMax bounds how many delegate requests one profile
 	// task may make (A2A_DELEGATION_ROUNDS_MAX), each minted or refused
-	// using up one; a request past it is refused under delegation.rounds.
-	// With rounds left, a request while the last round's children still run
-	// is no new round and stays a busy ignore; with none left (the default
-	// of one) it is refused like any other. A profile task's delegateTargets part
+	// (but for a busy refusal) using up one; a request past it is refused
+	// under delegation.rounds. With rounds left, a request while the last
+	// round's children still run is no new round: it is refused as busy
+	// (delegation.busy) and uses none. With none left (the default of one)
+	// it is refused like any other. A profile task's delegateTargets part
 	// advertises it when over one.
 	//
 	// Zero means 1. New clamps it to 1 to lib.DelegateRoundsCeiling, and
@@ -1014,6 +1079,9 @@ func (c *Config) Elected() bool { return c.GatewayLease != "" }
 // A2ADoorArmed reports whether the A2A door is open.
 func (c *Config) A2ADoorArmed() bool { return c.A2ADoorListen != "" }
 
+// EnvMintRunClaims arms the run claims' mint (Config.MintRunClaims).
+const EnvMintRunClaims = "A2A_MINT_RUN_CLAIMS"
+
 // The values A2A_GATEWAY_BUS_AUTH takes.
 const (
 	BusAuthPassword = "password"
@@ -1025,20 +1093,21 @@ const (
 // FromEnv loads the config from the environment.
 func FromEnv() (*Config, error) {
 	cfg := &Config{
-		NATSURL:          os.Getenv("NATS_URL"),
-		NATSCAFile:       os.Getenv(lib.EnvNATSCAFile),
-		NATSCAConfigMap:  os.Getenv(EnvNATSCAConfigMap),
-		NATSUser:         os.Getenv("NATS_USER"),
-		NATSPassword:     os.Getenv("NATS_PASSWORD"),
-		DiscordToken:     os.Getenv("DISCORD_TOKEN"),
-		SlackBotToken:    pyStrip(os.Getenv("SLACK_BOT_TOKEN")),
-		SlackAppToken:    pyStrip(os.Getenv("SLACK_APP_TOKEN")),
-		PrincipalMapPath: envOr("A2A_PRINCIPAL_MAP", "/etc/a2a/principal-map"),
-		DefaultAddressee: envOr("A2A_DEFAULT_ADDRESSEE", "platform"),
-		SpawnSessions:    os.Getenv("A2A_SPAWN_SESSIONS") == "true",
-		Namespace:        envOr("POD_NAMESPACE", "kubeagents-system"),
-		WorkerImage:      envOr("A2A_WORKER_IMAGE", defaultWorkerRepository+":"+defaultWorkerTag),
-		SessionHarness:   os.Getenv(envSessionHarness),
+		NATSURL:             os.Getenv("NATS_URL"),
+		NATSCAFile:          os.Getenv(lib.EnvNATSCAFile),
+		NATSCAConfigMap:     os.Getenv(EnvNATSCAConfigMap),
+		NATSUser:            os.Getenv("NATS_USER"),
+		NATSPassword:        os.Getenv("NATS_PASSWORD"),
+		DiscordToken:        os.Getenv("DISCORD_TOKEN"),
+		SlackBotToken:       pyStrip(os.Getenv("SLACK_BOT_TOKEN")),
+		SlackAppToken:       pyStrip(os.Getenv("SLACK_APP_TOKEN")),
+		PrincipalMapPath:    envOr("A2A_PRINCIPAL_MAP", "/etc/a2a/principal-map"),
+		DefaultAddressee:    envOr("A2A_DEFAULT_ADDRESSEE", "platform"),
+		SpawnSessions:       os.Getenv("A2A_SPAWN_SESSIONS") == "true",
+		Namespace:           envOr("POD_NAMESPACE", "kubeagents-system"),
+		WorkerImage:         envOr("A2A_WORKER_IMAGE", defaultWorkerRepository+":"+defaultWorkerTag),
+		SessionHarness:      os.Getenv(envSessionHarness),
+		SessionRuntimeClass: strings.TrimSpace(os.Getenv(envSessionRuntimeClass)),
 
 		SessionServiceAccount:  os.Getenv("A2A_SESSION_SERVICE_ACCOUNT"),
 		StrictEventsWriter:     os.Getenv("A2A_STRICT_EVENTS_WRITER") == "true",
@@ -1095,6 +1164,7 @@ func FromEnv() (*Config, error) {
 	cfg.TeamsHomeChannel = strings.TrimSpace(os.Getenv(envTeamsHomeChannel))
 	cfg.TeamsTenantID = strings.TrimSpace(os.Getenv(envTeamsTenantID))
 	cfg.TeamsAdaptiveCards = strings.TrimSpace(os.Getenv(envTeamsAdaptiveCards)) != strconv.FormatBool(false)
+	cfg.TeamsMessageMarks = strings.TrimSpace(os.Getenv(envTeamsMessageMarks)) != strconv.FormatBool(false)
 	cfg.SlackHomeChannel = strings.TrimSpace(os.Getenv(envSlackHomeChannel))
 	cfg.SlackHomePolicy = strings.TrimSpace(os.Getenv(envSlackHomePolicy))
 	cfg.GchatHomePolicy = strings.TrimSpace(os.Getenv(envGchatHomePolicy))
@@ -1109,7 +1179,8 @@ func FromEnv() (*Config, error) {
 		return nil, fmt.Errorf("%s is set but %s is empty: the election needs the pod's name as its identity", envGatewayLease, envPodName)
 	}
 	cfg.AnswerFeedbackOff = strings.TrimSpace(os.Getenv(envSlackAnswerFeedback)) == strconv.FormatBool(false) ||
-		strings.TrimSpace(os.Getenv(envGchatAnswerFeedback)) == strconv.FormatBool(false)
+		strings.TrimSpace(os.Getenv(envGchatAnswerFeedback)) == strconv.FormatBool(false) ||
+		strings.TrimSpace(os.Getenv(envTeamsAnswerFeedback)) == strconv.FormatBool(false)
 	cfg.PeopleSeenOff = strings.TrimSpace(os.Getenv(envPeopleSeen)) == strconv.FormatBool(false)
 	cfg.TargetAllowedUsers = map[string]map[string][]string{}
 	platformLists := map[string][]string{}
@@ -1144,6 +1215,7 @@ func FromEnv() (*Config, error) {
 	cfg.InjectToken = strings.TrimSpace(os.Getenv("A2A_INJECT_TOKEN"))
 	cfg.InjectPrincipalMapPath = envOr("A2A_INJECT_PRINCIPAL_MAP", defaultInjectPrincipalMapPath)
 	cfg.InjectConfirm = os.Getenv("A2A_INJECT_CONFIRM") == "true"
+	cfg.MintRunClaims = os.Getenv(EnvMintRunClaims) == envTrue
 	if cfg.InjectConfirm && cfg.InjectListen == "" {
 		return nil, fmt.Errorf("A2A_INJECT_CONFIRM is set but the inject door is not armed (A2A_INJECT_LISTEN)")
 	}
@@ -1294,6 +1366,12 @@ func FromEnv() (*Config, error) {
 		return nil, fmt.Errorf("A2A_MAX_SESSIONS %q: need an integer >= 1", maxSessions)
 	}
 	cfg.MaxSessions = n
+	warmSessions := envOr("A2A_WARM_SESSIONS", strconv.Itoa(defaultWarmSessions))
+	warm, err := strconv.Atoi(warmSessions)
+	if err != nil || warm < 0 {
+		return nil, fmt.Errorf("A2A_WARM_SESSIONS %q: need an integer >= 0", warmSessions)
+	}
+	cfg.WarmSessions = warm
 	sessionResources, err := sessionResourcesFromEnv()
 	if err != nil {
 		return nil, err
@@ -1336,6 +1414,15 @@ func FromEnv() (*Config, error) {
 		return nil, fmt.Errorf("A2A_IDLE_TTL %q is under the 1m floor; an instant reap deletes pods mid-conversation", ttl)
 	}
 	cfg.IdleTTL = d
+	dmTTL := envOr("A2A_DM_IDLE_TTL", defaultDMIdleTTL.String())
+	dmIdle, err := time.ParseDuration(dmTTL)
+	if err != nil {
+		return nil, fmt.Errorf("A2A_DM_IDLE_TTL %q: %w", dmTTL, err)
+	}
+	if dmIdle < time.Minute {
+		return nil, fmt.Errorf("A2A_DM_IDLE_TTL %q is under the 1m floor; an instant reap deletes pods mid-conversation", dmTTL)
+	}
+	cfg.DMIdleTTL = dmIdle
 
 	// The adapter's deadline, in the adapter's own units (integer seconds) —
 	// see the field comment for why the env name is shared.
@@ -1558,6 +1645,66 @@ func (c *Config) validateCapabilityCeiling() error {
 		return fmt.Errorf("A2A_AUTHORITY_TIER/A2A_AUTHORITY_SCOPE: %w", err)
 	}
 	return nil
+}
+
+// defaultDMIdleTTL is A2A_DM_IDLE_TTL's default (#2371).
+const defaultDMIdleTTL = 5 * time.Minute
+
+// singleTurnDM reports whether rec is a DM whose current pod has taken at
+// most one human turn and no steer (SteeredSession). Two things are left out
+// of the count:
+//   - a wake (Role set): a session pod without cluster access delegates every
+//     cluster read, and the child's result comes back as a wake addressed to
+//     the pod, so counting wakes would put nearly every one-question DM on
+//     IdleTTL (seen live on ka-fleet-dev-1). A delegation still running holds
+//     the conversation's active slot (the child, or a fan-out's parent), which
+//     already exempts the pod from the reap, so leaving it out of the count
+//     never reaps a pod with a result still to come;
+//   - a turn addressed to an earlier pod: a DM keyed by its channel or space
+//     (Discord, an unthreaded Google Chat DM) keeps one record across every
+//     question the user asks, and each pod mints a fresh bus session.
+func (rec *SessionRecord) singleTurnDM() bool {
+	if rec.Kind != sessionKindDM {
+		return false
+	}
+	// A follow-up steered into the running task is a second message for this
+	// pod even though it started no task.
+	if rec.SteeredSession != "" && rec.SteeredSession == rec.BusSession {
+		return false
+	}
+	n := 0
+	for _, t := range rec.Tasks {
+		if t.Role == "" && t.Addressee == rec.BusSession {
+			n++
+		}
+	}
+	return n <= 1
+}
+
+// idleTTLFor is the reap threshold for rec: DMIdleTTL for a single-turn DM,
+// IdleTTL otherwise. DMIdleTTL is capped at IdleTTL, so setting it higher
+// never keeps a DM's pod longer than any other conversation's, and zero (a
+// Config built without it) reads as IdleTTL.
+func (c *Config) idleTTLFor(rec *SessionRecord) time.Duration {
+	if c.DMIdleTTL > 0 && c.DMIdleTTL < c.IdleTTL && rec.singleTurnDM() {
+		return c.DMIdleTTL
+	}
+	return c.IdleTTL
+}
+
+// idleExpired reports whether rec's pod has been idle past its TTL at now.
+// The clock is the last user message (idleSince). Under the short DM TTL it
+// is the answer too, whichever is later (LastTaskActivity, which an
+// executor's terminal moves): a DM task that ran longer than DMIdleTTL would
+// otherwise lose its pod the moment the answer posts, leaving no time to
+// follow up. Under IdleTTL the answer does not move it, as before.
+func (c *Config) idleExpired(rec *SessionRecord, now time.Time) bool {
+	ttl := c.idleTTLFor(rec)
+	since := rec.idleSince()
+	if ttl < c.IdleTTL && rec.LastTaskActivity.After(since) {
+		since = rec.LastTaskActivity
+	}
+	return now.Sub(since) >= ttl
 }
 
 // sessionResourcesFromEnv reads the session pod's requests and limits from

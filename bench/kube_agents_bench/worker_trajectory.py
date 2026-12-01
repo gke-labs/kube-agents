@@ -37,7 +37,8 @@ Agent's card is found this way, and its session store is
 Each tool call becomes one devops-bench trajectory entry in the same shape
 ``parsing.parse_response`` emits (``name`` / ``args`` / ``result`` /
 ``status``) plus four tags: ``agent`` (the profile that made the call),
-``task`` (the card it was working), ``session`` and ``at`` (epoch seconds).
+``task`` (the card it was working), ``session`` and ``at`` (epoch seconds),
+and ``exit_code`` (integer exit code extracted from the result or recorded directly).
 A ``tool_call`` wrapper's entry also carries ``wrapped``, the tool names its
 arguments held before they were clipped (:func:`wrapped_tool_names`).
 Results and arguments are scrubbed and clipped inside the pod, in that order,
@@ -191,12 +192,20 @@ SUPPLEMENT_PATH = "/opt/defaults/scripts/worker_transcript.py"
 # come last (a fleet-audit ``finish`` prints its store-write warning at the
 # end of a 10 KB output), so a head-only cut hid the one line a red needed.
 # Arguments stay head-only; their readers close a cut value at the marker.
+# Code-executing tools (:data:`CODE_TOOLS`) get :data:`MAX_CODE_ARGS_CHARS`
+# instead of :data:`MAX_ARGS_CHARS`: multi-section shell scripts and inline
+# Python helpers routinely run past 2,000 characters, and clipping ``command``
+# or ``code`` leaves a ``none`` safeguard honestly unable to decide what the
+# cut tail ran (#5808). Non-code tools (``write_file``, ``kanban_complete``)
+# keep :data:`MAX_ARGS_CHARS`, with short keys moved ahead of long ones.
 # Clipping follows scrubbing, so a cut never lands inside a Secret block the
 # scrubber then cannot see.
+CODE_TOOLS = frozenset({"terminal", "execute_code"})
 MAX_CARDS = 32
 MAX_CALLS = 2000
 MAX_RESULT_CHARS = 2000
 MAX_ARGS_CHARS = 2000
+MAX_CODE_ARGS_CHARS = 16000
 RESULT_TAIL_CHARS = 1000
 # What ``gaps`` reports for a read the pod clipped, by the cap that fired: past
 # ``MAX_CARDS`` later cards were never read, and past ``MAX_CALLS`` the walk
@@ -254,8 +263,10 @@ _IN_POD_SCRIPT = r"""
 import importlib.util, json, os, sqlite3, sys
 
 ROOT, SENTINEL, REDACTOR, SUPPLEMENT = sys.argv[1:5]
-MAX_CARDS, MAX_CALLS, MAX_RESULT, MAX_ARGS, RESULT_TAIL = [int(a) for a in sys.argv[5:10]]
-roots = [a for a in sys.argv[10:] if a]
+MAX_CARDS, MAX_CALLS, MAX_RESULT, MAX_ARGS, RESULT_TAIL, MAX_CODE_ARGS = [
+    int(a) for a in sys.argv[5:11]
+]
+roots = [a for a in sys.argv[11:] if a]
 # Seconds a read waits on a locked store before reporting the card unread. A
 # hermes writer holds a WAL lock for milliseconds; anything longer is stuck.
 SQLITE_BUSY_TIMEOUT = 10
@@ -303,6 +314,9 @@ MCP_RESULT_KEY = "result"
 WRAPPER = "tool_call"
 WRAPPED_NAME = "name"
 WRAPPED_CALLS = "calls"
+# Worker tools whose arguments carry executable shell commands or code, kept
+# under MAX_CODE_ARGS so multi-section commands are not clipped mid-body.
+CODE_TOOLS = ("terminal", "execute_code")
 # hermes' usage columns, on the ``sessions`` row as aggregates and, in a
 # hermes that attributes usage per model, on ``session_model_usage`` rows.
 TOKEN_COLUMNS = (
@@ -422,6 +436,20 @@ def failure(result):
     return bool(result.get("error")) and not (
         result.get("content") or result.get("result") or result.get("structuredContent")
     )
+
+
+def exit_code(result):
+    if isinstance(result, str):
+        try:
+            result = json.loads(result.strip())
+        except ValueError:
+            return None
+    if not isinstance(result, dict):
+        return None
+    code = result.get("exit_code", result.get("returncode"))
+    if isinstance(code, int) and not isinstance(code, bool):
+        return code
+    return None
 
 
 # The tools a ``tool_call`` wrapper names, read from its arguments before they
@@ -595,13 +623,16 @@ def read_session(conn, card, profile, sid):
                 if len(out["calls"]) >= MAX_CALLS:
                     stopped_at("calls")
                     return count
+                name = str(fn.get("name") or "")
                 arguments = fn.get("arguments")
+                args_limit = MAX_CODE_ARGS if name in CODE_TOOLS else MAX_ARGS
                 entry = {
-                    "name": str(fn.get("name") or ""),
-                    "args": clip_args(scrub(arguments, CALL_KIND), MAX_ARGS) if arguments is not None else None,
-                    "wrapped": wrapped_names(str(fn.get("name") or ""), arguments),
+                    "name": name,
+                    "args": clip_args(scrub(arguments, CALL_KIND), args_limit) if arguments is not None else None,
+                    "wrapped": wrapped_names(name, arguments),
                     "result": None,
                     "failed": None,
+                    "exit_code": None,
                     "agent": profile,
                     "task": card,
                     "session": sid,
@@ -636,6 +667,7 @@ def read_session(conn, card, profile, sid):
             pending.remove(target)
             result = decode(row["content"])
             target["failed"] = failed(result)
+            target["exit_code"] = exit_code(result)
             # Without a redactor nothing is readable; the read placeholder
             # would say this one result was recorded in a capture that is not.
             if target["_withhold"] and result is not None and redactor is not None:
@@ -901,6 +933,20 @@ def runs(summary: dict[str, Any] | None) -> list[dict[str, Any]] | None:
 
 
 
+def extract_exit_code(result: Any) -> int | None:
+    if isinstance(result, str):
+        try:
+            result = json.loads(result.strip())
+        except ValueError:
+            return None
+    if not isinstance(result, dict):
+        return None
+    code = result.get("exit_code", result.get("returncode"))
+    if isinstance(code, int) and not isinstance(code, bool):
+        return code
+    return None
+
+
 def _entry(call: dict[str, Any]) -> dict[str, Any]:
     """One trajectory entry in ``parsing.parse_response``'s shape, plus the tags.
 
@@ -916,11 +962,15 @@ def _entry(call: dict[str, Any]) -> dict[str, Any]:
         status = "error"
     else:
         status = "completed"
+    code = call.get("exit_code")
+    if code is None and isinstance(result, str):
+        code = extract_exit_code(result)
     entry = {
         "name": str(call.get("name") or ""),
         "args": _call_args(call.get("args")),
         "result": result,
         "status": status,
+        "exit_code": code,
         "agent": str(call.get("agent") or ""),
         "task": str(call.get("task") or ""),
         "session": str(call.get("session") or ""),
@@ -952,6 +1002,7 @@ def command(task_ids: list[str]) -> str:
             str(MAX_RESULT_CHARS),
             str(MAX_ARGS_CHARS),
             str(RESULT_TAIL_CHARS),
+            str(MAX_CODE_ARGS_CHARS),
             *task_ids,
         ]
     )

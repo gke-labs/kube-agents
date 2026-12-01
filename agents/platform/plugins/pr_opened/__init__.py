@@ -17,7 +17,7 @@ record's token is presented to the broker's ``proposal-claim`` verb
 (:func:`claim`), addressed to the record's ``repo`` whatever shape the forge
 gives its url (``…/pull/7``, ``…/pulls/7``, ``…/pull-requests/7``,
 ``…/-/merge_requests/7``). The broker burns the token, checks with the forge
-that the proposal the token was minted for is open, recent and authored by the
+that the proposal the token was minted for is open or merged, recent and authored by the
 broker's own account, and answers the forge's ``url``, ``number`` and ``title``. Only a claimed
 proposal counts: it is written to the Session KV ledger
 (``POST /v1/proposals/opened``) with the origin of this process
@@ -48,7 +48,7 @@ the sandbox hop outlasts the hook, and a claim that times out is an unanswered
 hop. The claim is one broker call through the sandbox
 (``forge.call``), made in line rather than on a thread because a worker leaves
 through ``os._exit``, which would drop a thread still
-waiting on the broker. A claim or a write that fails is logged: the PR is open
+waiting on the broker. A claim or a write that fails is logged: the PR exists
 either way, and it counts as missed. Background processes are not covered,
 since this hook runs on foreground output only. Design:
 ``docs/designs/proposal-origin.md`` §2.2.
@@ -226,6 +226,9 @@ NO_ORIGIN = ("other", "")
 SESSION_KV_URL = "http://127.0.0.1:8699"
 SESSION_KV_KEY_ENV = "SESSION_KV_API_KEY"
 LEDGER_PATH = "/v1/proposals/opened"
+#: A proxy from the environment must not get a request to the server and its
+#: key, and urllib does not leave out a loopback host by itself.
+_SESSION_KV_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 #: The ledger write waits at most this long, on loopback.
 LEDGER_TIMEOUT_SECONDS = 2.0
@@ -461,7 +464,7 @@ def _session_kv_post(path, payload, timeout_s=LEDGER_TIMEOUT_SECONDS):
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=timeout_s) as response:
+    with _SESSION_KV_OPENER.open(request, timeout=timeout_s) as response:
         loaded = json.loads(response.read() or b"{}")
     return loaded if isinstance(loaded, dict) else {}
 

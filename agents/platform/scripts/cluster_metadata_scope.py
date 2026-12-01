@@ -48,7 +48,7 @@ LOCATION_FLAGS = frozenset({"--location", "--region", "--zone"})
 # gcloud's short aliases, read as the flag they stand for (task_confinement's
 # GCLOUD_LONG_NAMES), so `--zone a -z b` is one flag whose last value wins, as
 # gcloud reads it.
-FLAG_ALIASES = {"-z": "--zone", "-h": "--help"}
+FLAG_ALIASES = {"-z": "--zone"}
 PROJECT_FLAG = "--project"
 CLUSTER_FLAG = "--cluster"
 # The bootstrap sets gcloud's default project to this, so it is the project a
@@ -80,8 +80,6 @@ _RESOURCE_PROJECTS = "projects"
 _RESOURCE_LOCATION_KEYS = frozenset({"locations", "zones"})
 _RESOURCE_CLUSTERS = "clusters"
 _RESOURCE_NODE_POOLS = "nodePools"
-# `--help` (and `-h`) prints gcloud's own synopsis and reads nothing.
-HELP_FLAGS = frozenset({"--help"})
 _RESOURCE_PARTS = 6
 GCLOUD = "gcloud"
 # The words that mark an argv this module would act on, for an argv whose flags
@@ -301,8 +299,8 @@ def scoped_argv(argv: list[str], exclusions: scope_exclude.Exclusions) -> list[s
     walked = _gcloud_walk(argv)
     if walked is None:
         return argv
-    flags, surface, words = walked
-    if words[:len(LOGGING_READ)] != LOGGING_READ or _is_help(flags):
+    _, surface, words = walked
+    if words[:len(LOGGING_READ)] != LOGGING_READ or _is_help(argv):
         return argv
     clause = exclusions.log_exclusion_clause()
     if clause is None:
@@ -328,7 +326,7 @@ def check_cluster_reads(argv: list[str], exclusions: scope_exclude.Exclusions) -
             raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, UNREADABLE_COMMAND)
         return
     flags, surface, words = walked
-    if _is_help(flags):
+    if _is_help(argv):
         return
     if words[:len(CLUSTERS_DESCRIBE)] == CLUSTERS_DESCRIBE:
         names = words[len(CLUSTERS_DESCRIBE):]
@@ -369,8 +367,12 @@ def _gcloud_walk(argv: list[str]) -> tuple[dict[str, str], list[tuple[int, str]]
     return flags, surface, tuple(word for _, word in surface)
 
 
-def _is_help(flags: dict[str, str]) -> bool:
-    return any(name in flags for name in HELP_FLAGS)
+def _is_help(argv: list[str]) -> bool:
+    """Whether argv is a help query as the policy gate reads one
+    (command_policy._gcloud_asks_for_help): a bare `--help` or `-h`, or one
+    valued true. Another value (`--help=false`, `--help=`) is a read for the
+    policy gate, so it is a read here."""
+    return command_policy._gcloud_asks_for_help(argv)
 
 
 def _names_target_command(argv: list[str]) -> bool:
@@ -399,7 +401,7 @@ def scoped_listing_argv(argv: list[str], exclusions: scope_exclude.Exclusions) -
     if walked is None:
         return argv
     flags, _, words = walked
-    if _is_help(flags):
+    if _is_help(argv):
         return argv
     if words[:len(CLUSTERS_LIST)] == CLUSTERS_LIST:
         template = LISTING_NAME_CLAUSE

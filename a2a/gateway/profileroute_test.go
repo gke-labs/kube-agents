@@ -153,13 +153,13 @@ func TestProfileTurn_IsMintedForTheResolvedProfileAndSubmittedOnSubmit(t *testin
 		t.Fatalf("grant = %+v, want read for prod-east at its cluster, delegated to the dispatcher", entry)
 	}
 	// The grant answers the dispatcher's question for this task and no other.
-	if err := capability.PermitsProfile(entry, "prod-east", capability.TierRead, "project/p1/location/us-east1/cluster/prod", nil); err != nil {
+	if err := capability.PermitsProfile(entry, "prod-east", capability.TierRead, "project/p1/location/us-east1/cluster/prod", nil, capability.RunClaims{}); err != nil {
 		t.Fatalf("PermitsProfile for the minted target: %v", err)
 	}
-	if err := capability.PermitsProfile(entry, "prod-east", capability.TierRead, "project/p1/location/us-east1/cluster/dev", nil); err == nil {
+	if err := capability.PermitsProfile(entry, "prod-east", capability.TierRead, "project/p1/location/us-east1/cluster/dev", nil, capability.RunClaims{}); err == nil {
 		t.Fatal("the grant permits a cluster it wasn't minted for")
 	}
-	if err := capability.PermitsProfile(entry, "cluster", capability.TierRead, "project/p1/location/us-east1/cluster/prod", nil); err == nil {
+	if err := capability.PermitsProfile(entry, "cluster", capability.TierRead, "project/p1/location/us-east1/cluster/prod", nil, capability.RunClaims{}); err == nil {
 		t.Fatal("the grant permits a profile it wasn't minted for")
 	}
 }
@@ -585,12 +585,17 @@ func TestACancelByIDOfAReleasedProfileTaskWritesItsStopRecord(t *testing.T) {
 
 // TestARefusedDelegationLeavesAProfileTasksResultAlone: a session turn's
 // completed after a refused delegation is only its hand-off line; a profile
-// task keeps running after a refusal, and its completed is its own result.
+// task keeps running after a refusal, and its completed is its own result;
+// and a wake's completed is the person's answer (#6861), so it stands too.
 func TestARefusedDelegationLeavesAProfileTasksResultAlone(t *testing.T) {
 	rec := &SessionRecord{Tasks: []TaskRef{
 		{ID: "task-session", DelegationEnd: "delegation-refused"},
 		{ID: "task-profile", Tier: "read", DelegationEnd: "delegation-refused"},
+		{ID: "task-wake", Role: taskRoleWake, WakeDelegate: true, DelegationEnd: "delegation-refused"},
 	}}
+	if state, _, handOff := rec.handOffEnd("task-wake", lib.StateCompleted); handOff || state != lib.StateCompleted {
+		t.Fatalf("wake: %s, %v; want its answer to stand", state, handOff)
+	}
 	if state, _, handOff := rec.handOffEnd("task-session", lib.StateCompleted); !handOff || state != lib.StateFailed {
 		t.Fatalf("session turn: %s, %v; want the hand-off rewritten to failed", state, handOff)
 	}

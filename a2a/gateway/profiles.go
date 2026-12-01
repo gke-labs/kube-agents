@@ -70,6 +70,17 @@ const (
 	// noticeUnattendedChild refuses a scheduled run's child whose profile
 	// doesn't allow unattended runs (#6744).
 	noticeUnattendedChild = "%s doesn't take scheduled work, so a scheduled run can't hand it a task"
+	// noticeBelowScheduleSession refuses a delegation from a session turn
+	// in a chain a schedule started: such a turn never gets the delegate
+	// tool (wakeMayDelegate), so one arriving anyway is refused here too.
+	noticeBelowScheduleSession = "a turn in a chain a schedule started doesn't delegate"
+	// noticeWakeNotGranted refuses a delegation from a wake the gateway
+	// didn't let delegate again (wakeMayDelegate): it has no delegate tool,
+	// so one arriving anyway is refused.
+	noticeWakeNotGranted = "this turn reports what came back and wasn't let delegate again"
+	// noticeWakeToPlatform refuses a wake's delegation to platform: a wake
+	// delegates only to an agent profile.
+	noticeWakeToPlatform = "a turn that reports what came back hands work on only to an agent profile; a change still needed is for the person to ask for"
 	// The profile parent's chain and scope refusals (#5686). The chain and
 	// scope named are the parent's own.
 	noticeProfileCycle         = "%s is already working on this request above this task (%s), so it can't take it again"
@@ -113,6 +124,12 @@ const (
 	// noticeDelegationRoundsChildren follows noticeDelegationRounds when
 	// the rounds used minted children: they still report back.
 	noticeDelegationRoundsChildren = "; the tasks it started will still report back"
+	// noticeDelegationRoundBusy refuses a profile parent's request made
+	// with rounds left while its current round hasn't settled on the
+	// gateway (delegation.busy): an end still to send, or a child still
+	// routed. No "still report back" here: the worker has had an end for
+	// every entry by then, and drops a later one (#7547).
+	noticeDelegationRoundBusy = "this task's last round of delegated tasks hasn't finished on the gateway, so another round can't start yet"
 )
 
 // How noticeParamUndeclared and noticeParamMissing spell a profile's
@@ -137,16 +154,20 @@ const childResultCutNote = " … (cut; the child's full result is on its own tas
 const profileGrantDelegate = "dispatcher"
 
 // mintTaskCapability mints a task's root grant: against the resolved profile
-// for a profile route, and as mintCapability does for everything else.
-func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee string, route *profileRoute) (*capability.Ref, error) {
+// for a profile route, binding claims (runClaimsFor, the same value the
+// submission's authority block claims), and as mintCapability does for
+// everything else.
+func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee string, route *profileRoute, claims capability.RunClaims) (*capability.Ref, error) {
 	if route == nil {
 		return g.mintCapability(ctx, taskID, addressee)
 	}
 	ref, err := capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, capability.Entry{
-		Tier:     route.Tier,
-		Scope:    route.Scope,
-		Profile:  route.Profile,
-		Delegate: profileGrantDelegate,
+		Tier:        route.Tier,
+		Scope:       route.Scope,
+		Profile:     route.Profile,
+		Delegate:    profileGrantDelegate,
+		Requester:   claims.Requester,
+		Interactive: claims.Interactive,
 	})
 	if err != nil {
 		return nil, err
@@ -760,6 +781,11 @@ func (g *Gateway) deliverChildResult(ctx context.Context, rec *SessionRecord, ch
 // not when a stop cancelled it with its child, or it has ended. It logs a
 // result it won't deliver.
 func (g *Gateway) profileParentListens(ctx context.Context, parent *TaskRef, child string) bool {
+	if parent.endedUnread {
+		g.log.Info("child result not delivered: the parent has ended (its terminal is on the stream, not yet handled)",
+			"child", child, "parent", parent.ID)
+		return false
+	}
 	if !parent.Canceled && !parent.TerminalObserved && g.parentEnded(ctx, parent.ID) {
 		// The relay retires a task's index entry on its terminal and sets
 		// no flag on the history entry.
@@ -812,6 +838,15 @@ func profileBatchEndState(end BatchEnd) lib.TaskState {
 	return end.State
 }
 
+// wireRound is a child's round as its end carries it (lib.ChildResult.Round):
+// omitted for round one, as an end from before rounds is.
+func wireRound(r int) int {
+	if r <= 1 {
+		return 0
+	}
+	return r
+}
+
 // endWithdrawnProfileBatch ends each entry of a profile parent's batch that
 // was withdrawn (it was cut short, or a child couldn't reach the bus) and
 // had no end yet, so a parent counting its batch's ends isn't left waiting
@@ -845,7 +880,7 @@ func (g *Gateway) endWithdrawnProfileBatch(ctx context.Context, rec *SessionReco
 		}
 		child, ok := kept[i]
 		if !ok {
-			child = TaskRef{BatchIndex: i}
+			child = TaskRef{BatchIndex: i, BatchRound: parent.DelegationRound}
 		}
 		g.sendWithdrawnEnd(ctx, rec, parent, child, lib.StateFailed, "", why)
 	}
@@ -896,7 +931,7 @@ func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, pa
 		return errors.New("publish: failed by the test hook")
 	}
 	part, err := lib.ChildResultPart(lib.ChildResult{ChildTaskID: child.ID, Addressee: child.Addressee, State: state, Text: text,
-		Entry: child.BatchIndex})
+		Entry: child.BatchIndex, Round: wireRound(child.BatchRound)})
 	if err != nil {
 		return fmt.Errorf("build: %w", err)
 	}
@@ -935,11 +970,11 @@ func truncateBytes(s string, n int) string {
 
 // publishDispatchStop writes the stop record for a profile task, beside the
 // cancel already sent on its `…in`, for the dispatcher, which has no read on
-// `…in` (addendum 9 on #3655). The stream and the dispatcher's reader aren't
-// in this tree yet: until they are, the publish gets no ack and is logged,
-// and a task still queued runs when a slot frees. A task addressed to platform or a session has no record. A
-// failed publish is logged and leaves the cancel standing: a held task still
-// gets the cancel, and only one still queued would run.
+// `…in` (addendum 9 on #3655). The dispatcher ends a task it still holds
+// queued when it finds the record (a2a/dispatch/stop.go). A task addressed
+// to platform or a session has no record. A failed publish is logged and
+// leaves the cancel standing: a held task still gets the cancel, and only
+// one still queued would run.
 func (g *Gateway) publishDispatchStop(ctx context.Context, ref TaskRef) {
 	if ref.Tier == "" {
 		return

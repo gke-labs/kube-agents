@@ -672,8 +672,9 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          imports it at load
 #   logging_reads.py       a `gcloud logging read` through the broker's Cloud API
 #                          relay (credential_proxy_client.ApiSession), for the
-#                          stockout collector and the readiness report's audit-log
-#                          rules; when the relay does not answer, they run gcloud
+#                          stockout collector, the GCE compute collector and the
+#                          readiness report's audit-log rules; when the relay does
+#                          not answer, they run gcloud
 #   vcs_client.py          the client half of the verb surface: it composes a
 #                          request, sends it over the line above, and raises on a
 #                          refusal. `vcs.py`, `forge.py`, submit-suggestion,
@@ -730,6 +731,18 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          schema it validates against. Its sqlite3 functions
 #                          take a connection the caller opens, and nothing here
 #                          opens one
+#   machine_family_preflight.py  read-only GKE node-pool machine-family migration
+#                          pre-flight validator (n1/e2/n2/n2d/c3/n4/c4 -> n2,
+#                          n2d, n4, c3, c4) for gke-compute-classes,
+#                          gcp-config-connector and gcp-terraform (#5733)
+#   runbook_lookup.py      read-only OKF v0.2 team runbook lookup across
+#                          configured managed and context repositories via
+#                          vcs_client.snapshot (or local --repo), shared by
+#                          Platform and Cluster Agents (#5044)
+#   cloud_billing_pricing.py  read-only Cloud Billing Catalog SKU list-price
+#                          comparison helper (VM families, GKE tiers, Standard
+#                          vs. Autopilot) for gke-cost-analysis,
+#                          gke-cost-optimization and gke-rightsizing-checks (#5735)
 #
 # agents/platform/scripts/test_sandbox_delivery.py holds this list to the agents'
 # instructions: a skill that starts calling a shared script the sandbox does not
@@ -779,6 +792,9 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/inventory_findings.py \
      agents/platform/scripts/findings_queue.py \
      agents/platform/scripts/untrusted_text.py \
+     agents/platform/scripts/machine_family_preflight.py \
+     agents/platform/scripts/runbook_lookup.py \
+     agents/platform/scripts/cloud_billing_pricing.py \
      /opt/defaults/scripts/
 # automation_rules.py reads the kinds of fix from the fix-recipe registry, a
 # package with one directory per kind, so it is its own COPY: a directory in the

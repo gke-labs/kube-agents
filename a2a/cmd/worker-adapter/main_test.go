@@ -5,14 +5,18 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 	workeradapter "github.com/gke-labs/kube-agents/a2a/worker-adapter"
 )
 
@@ -699,8 +703,8 @@ func TestResetPathsTakeOnlyAbsoluteDirectories(t *testing.T) {
 	}
 }
 
-// harnessConfigDir is where the session check and the settings lookup both
-// look: $CLAUDE_CONFIG_DIR, else ~/.claude, else unknown.
+// For the default harness, Claude Code, harnessConfigDir is
+// $CLAUDE_CONFIG_DIR, else ~/.claude, else unknown.
 func TestHarnessConfigDir(t *testing.T) {
 	t.Setenv(claudeConfigDirEnv, "/cfg")
 	t.Setenv("HOME", "/home/u")
@@ -734,6 +738,54 @@ func TestSessionWriteRefusalDir(t *testing.T) {
 				t.Fatalf("sessionWriteRefusalDir(%q) = %q, want %q", tc.session, got, tc.want)
 			}
 		})
+	}
+}
+
+// On a core-agent worker the session check reads the rendered persona the
+// harness reads, never Claude Code's config directory, whatever the Claude
+// variables say, and it checks only the names a rendering holds.
+func TestACoreAgentWorkerChecksItsOwnPersonaTree(t *testing.T) {
+	prev := activeHarness
+	t.Cleanup(func() { activeHarness = prev })
+	activeHarness = coreAgentBuilder{}
+	t.Setenv(claudeConfigDirEnv, "/cfg")
+	t.Setenv("HOME", "/home/u")
+	t.Setenv(lib.EnvProfileWorker, "")
+	if got := harnessConfigDir(); got != coreAgentSessionPersonaDir {
+		t.Errorf("harnessConfigDir() on a session pod = %q, want %q", got, coreAgentSessionPersonaDir)
+	}
+	t.Setenv(lib.EnvProfileWorker, "true")
+	if got := harnessConfigDir(); got != coreAgentProfilePersonaDir {
+		t.Errorf("harnessConfigDir() on a profile pod = %q, want %q", got, coreAgentProfilePersonaDir)
+	}
+	for rel, want := range map[string]bool{
+		"instructions.md": true, "skills/triage/SKILL.md": true,
+		"CLAUDE.md": false, "GEMINI.md": false, "hooks.json": false,
+	} {
+		if got := activeHarness.personaCovers(rel); got != want {
+			t.Errorf("personaCovers(%q) = %v, want %v", rel, got, want)
+		}
+	}
+}
+
+// The session check takes its scope from the active harness: a core-agent
+// rendering with a manifest over instructions.md passes, where Claude Code's
+// scope would refuse instructions.md as outside the files it covers.
+func TestTheSessionCheckUsesTheActiveHarnessScope(t *testing.T) {
+	files := map[string][]byte{"instructions.md": []byte("persona\n")}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "instructions.md"), files["instructions.md"], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, persona.IntegrityManifestFile), persona.FormatIntegrityManifest(files), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if err := checkSessionPersona(coreAgentBuilder{}, dir, log); err != nil {
+		t.Errorf("core-agent's scope: %v", err)
+	}
+	if err := checkSessionPersona(claudeBuilder{}, dir, log); err == nil {
+		t.Error("Claude Code's scope passed a manifest naming instructions.md")
 	}
 }
 
@@ -794,5 +846,50 @@ func TestTheClusterViewSessionHandsAChangeRequiringAskToPlatformWhole(t *testing
 	}
 	if strings.Contains(p, "hand the whole ask") {
 		t.Errorf("a pod without the delegate tool is told to hand asks over: %q", p)
+	}
+}
+
+// A warm session pod's env: no TASK_ID, warm and reuse on, the idle bound in
+// seconds, and the pod's ready file. Without the warm switch an empty TASK_ID
+// still refuses to start. The readiness subcommand answers from the file.
+func TestAWarmSessionPodStartsWithNoTaskID(t *testing.T) {
+	quiet := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	t.Setenv("TASK_ID", "")
+	t.Setenv("PROFILE", "chat")
+	t.Setenv("NATS_URL", "nats://127.0.0.1:1")
+	t.Setenv(lib.EnvSessionReuse, "true")
+	t.Setenv(lib.EnvSessionWarm, "")
+	if _, ok := configFromEnv(quiet); ok {
+		t.Fatal("an empty TASK_ID started without the warm switch")
+	}
+	t.Setenv(lib.EnvSessionWarm, "true")
+	t.Setenv(lib.EnvSessionWarmIdleSeconds, "1800")
+	cfg, ok := configFromEnv(quiet)
+	if !ok {
+		t.Fatal("a warm pod's environment was refused")
+	}
+	if !cfg.Warm || !cfg.SessionReuse || cfg.WarmIdle != 30*time.Minute || cfg.WarmStatusAddr != warmStatusHostPort() {
+		t.Errorf("warm config = Warm %v SessionReuse %v WarmIdle %v WarmStatusAddr %q", cfg.Warm, cfg.SessionReuse, cfg.WarmIdle, cfg.WarmStatusAddr)
+	}
+	if !strings.HasPrefix(cfg.WarmStatusAddr, warmStatusHost+":") {
+		t.Errorf("the warm status endpoint binds %q, not the loopback interface alone", cfg.WarmStatusAddr)
+	}
+	// The probe waits out the adapter's start rather than failing during it,
+	// so a routine warm pod start records no Unhealthy Event, and fails only
+	// when nothing ever answers.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := "http://" + ln.Addr().String() + lib.SessionWarmReadyPath
+	if warmReady(url, 0) == 0 {
+		t.Error("the readiness probe passed with nothing answering")
+	}
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		_ = http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	}()
+	if warmReady(url, 10*time.Second) != 0 {
+		t.Error("the readiness probe failed while the endpoint was on its way")
 	}
 }

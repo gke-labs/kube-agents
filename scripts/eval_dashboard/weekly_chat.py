@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Post the weekly health summary to the CI-health Chat space, once a week.
+"""Post the weekly health summary to Google Chat, once a week.
 
 weekly_email.py writes the summary (``--chat-out``: ``{week_end, text,
 card}``) when the week's page passes every integrity check; a refused week writes
@@ -14,8 +14,9 @@ ends the Sunday before today, UTC: Sunday 7 or 8 PM Toronto).
 It posts the card (cardsV2) with the text as its fallback, or the text alone
 when the summary has no card or Chat refuses the card (HTTP 400: nothing was
 posted), the way post_health.py posts: the Smoke Health app's token in
-CI_HEALTH_CHAT_TOKEN and the space in CI_HEALTH_CHAT_SPACE (or the webhook
-alternative), through post_health.Sender. CI_HEALTH_MUTE=true posts nothing
+CI_HEALTH_CHAT_TOKEN and the space in WEEKLY_HEALTH_CHAT_SPACE (falling back
+to CI_HEALTH_CHAT_SPACE, or the webhook alternative when no dedicated weekly
+space is set), through post_health.Sender. CI_HEALTH_MUTE=true posts nothing
 and records nothing, so a week muted on Monday posts once unmuted, within
 the week. A state object it cannot read (anything but a NotFound, or not
 JSON) posts nothing that tick, rather than risk posting a week twice. The
@@ -54,6 +55,7 @@ except ImportError:  # run as a script: scripts/eval_dashboard/weekly_chat.py
 POST_DAYS_AFTER_WEEK_END = 1
 POST_HOUR = post_health.DEFAULT_DIGEST_HOUR
 
+SPACE_ENV = "WEEKLY_HEALTH_CHAT_SPACE"
 MUTE_ENV = "CI_HEALTH_MUTE"
 MUTE_ON = "true"
 STATE_WEEK_KEY = "week_end"
@@ -99,6 +101,16 @@ def read_posted(location: str, runner=subprocess.run) -> tuple[dict, bool]:
     return (loaded, True) if isinstance(loaded, dict) else ({}, False)
 
 
+def sender_from_env(environ=os.environ, opener=urllib.request.urlopen) -> post_health.Sender:
+    """Route to ``WEEKLY_HEALTH_CHAT_SPACE`` when set, falling back to
+    ``CI_HEALTH_CHAT_SPACE`` (and the webhook alternative only when no
+    dedicated weekly space is configured)."""
+    weekly_space = environ.get(SPACE_ENV, "").strip()
+    if weekly_space:
+        return post_health.Sender(space=weekly_space, token=environ.get(post_health.TOKEN_ENV, ""), opener=opener)
+    return post_health.Sender.from_env(environ, opener)
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--message", required=True, type=pathlib.Path, help="the summary weekly_email.py --chat-out wrote")
@@ -136,7 +148,7 @@ def main(argv=None, environ=os.environ, opener=urllib.request.urlopen, runner=su
     if args.dry_run:
         print(text if card is None else json.dumps(post_health.Sender.body(text, card), indent=2, ensure_ascii=False))
         return 0
-    sender = post_health.Sender.from_env(environ, opener)
+    sender = sender_from_env(environ, opener)
     if not sender.configured:
         log(post_health.NOT_CONFIGURED)
         return 0

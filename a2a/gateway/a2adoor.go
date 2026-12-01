@@ -80,7 +80,9 @@ const (
 	// gateway posts; a2aInboundIDPrefix the ids it mints for an inbound
 	// message a caller did not name (the protocol requires one, but the
 	// door would rather mint than refuse); a2aContextIDPrefix the context
-	// ids it mints when a caller starts a conversation without one.
+	// ids it gives a caller that starts a conversation without one: drawn,
+	// or derived from the send when it names a messageId
+	// (a2aDerivedContextID).
 	a2aMessageIDPrefix = "a2a-"
 	a2aInboundIDPrefix = "a2a-msg-"
 	a2aContextIDPrefix = "ctx-"
@@ -105,13 +107,13 @@ const (
 	// a2aNotHeldEvicted: the door held the caller's task and evicted it to
 	// stay inside its bounds, running or not.
 	a2aNotHeldEvicted = "evicted"
-	// a2aNotHeldSinceServing: this gateway holds no record of the id. The
-	// door keeps tasks in the active gateway's memory only, so a task
-	// submitted before servingSince, before a restart or failover, is
-	// unknown here: its executor may have finished it or may still be
-	// running it. Also the answer for an id that is another caller's or
-	// that no door minted, so it confirms nothing about ids the caller
-	// can't read.
+	// a2aNotHeldSinceServing: this gateway holds no record of the id. A
+	// task the door doesn't hold in memory is read from its conversation's
+	// session record and the stream (recoverTask) while the record lists it
+	// and its end is on the stream, so this is a task past that: its
+	// executor may have finished it or may still be running it. Also the
+	// answer for an id that is another caller's or that no door minted, so
+	// it confirms nothing about ids the caller can't read.
 	a2aNotHeldSinceServing = "not-held-since-serving"
 
 	// a2aMaxEvictedIDs bounds the ids the door remembers having evicted,
@@ -203,8 +205,12 @@ type a2aTask struct {
 	// cancelPublished: a cancel for this task reached the bus, so a retried
 	// tasks/cancel is answered with the task, not refused.
 	cancelPublished bool
-	created         time.Time
-	updated         time.Time
+	// recovered: the door rebuilt this task from the record and the stream
+	// rather than seeing it start (recoverTask), so its posts and rolling
+	// line aren't there; metadata.recovered says so.
+	recovered bool
+	created   time.Time
+	updated   time.Time
 }
 
 // a2aConversation is one caller's context: the turn accounting message/send
@@ -347,10 +353,12 @@ type A2ADoor struct {
 
 	handlerMu sync.RWMutex
 	handler   func(InboundMessage)
-	// probe is the gateway's ConversationProbe (ProbeSink), set before Run
-	// and not read yet: the read that consults it, for a task the door
-	// stopped holding across a restart, is a later change.
+	// probe is the gateway's ConversationProbe (ProbeSink), set before Run:
+	// recoverTask's read of a task the door doesn't hold.
 	probe ConversationProbe
+	// locate is the gateway's door task index (TaskLocatorSink), under mu:
+	// how a task this door didn't see start is found (recoverTask).
+	locate TaskLocator
 
 	// listener, when set, is an already-bound listener Run serves on. Test
 	// injection only.
@@ -745,7 +753,7 @@ func (d *A2ADoor) send(r *http.Request, verified string, handler func(InboundMes
 		// A follow-up onto a task: it lands on that task's conversation,
 		// where the gateway treats it as a steer. The task must be the
 		// caller's own and still running.
-		task, ok := d.taskFor(msg.TaskID, caller)
+		task, ok := d.heldOrRecovered(r.Context(), msg.TaskID, caller)
 		if !ok {
 			return d.a2aTaskNotHeld(req.ID, msg.TaskID, caller)
 		}
@@ -768,13 +776,20 @@ func (d *A2ADoor) send(r *http.Request, verified string, handler func(InboundMes
 		}
 		contextID = task.contextID
 	}
+	messageID := strings.TrimSpace(msg.MessageID)
 	if contextID == "" {
-		contextID = a2aContextIDPrefix + randHex(messageIDHexWidth)
+		if messageID != "" {
+			// Derived, not drawn: a retry of this send after a handover
+			// reaches the same conversation, whose record holds the task the
+			// first attempt started (a2aSubmissionKey).
+			contextID = a2aDerivedContextID(caller, messageID, text)
+		} else {
+			contextID = a2aContextIDPrefix + randHex(messageIDHexWidth)
+		}
 	}
 	key := a2aConversationKey(caller, contextID)
 	blocking := params.Configuration != nil && params.Configuration.Blocking != nil && *params.Configuration.Blocking
 
-	messageID := strings.TrimSpace(msg.MessageID)
 	// The wait for the turn's answer. A named message id is the dedupe key,
 	// and a retry after a dropped connection must be answered with the
 	// task the first attempt started, so the turn waits on a context the
@@ -817,13 +832,14 @@ func (d *A2ADoor) send(r *http.Request, verified string, handler func(InboundMes
 		return rpcFail(req.ID, rerr.Code, rerr.Message, nil)
 	}
 	handler(InboundMessage{
-		Conversation: key,
-		Kind:         a2aConversationKind,
-		AuthorID:     caller,
-		MessageID:    messageID,
-		Text:         text,
-		Backend:      a2aBackendForCaller(caller),
-		TaskID:       msg.TaskID,
+		Conversation:  key,
+		Kind:          a2aConversationKind,
+		AuthorID:      caller,
+		MessageID:     messageID,
+		Text:          text,
+		Backend:       a2aBackendForCaller(caller),
+		TaskID:        msg.TaskID,
+		SubmissionKey: a2aSubmissionKey(caller, strings.TrimSpace(msg.MessageID), text),
 	})
 	taskID, reply, rerr := d.awaitTurn(turnCtx, key, prior, deadline)
 	d.completeOutcome(outcome, taskID, reply, rerr)
@@ -890,7 +906,7 @@ func (d *A2ADoor) get(r *http.Request, verified string, req rpcRequest) rpcRespo
 	if strings.TrimSpace(params.ID) == "" {
 		return rpcFail(req.ID, rpcInvalidParams, "id is required", nil)
 	}
-	if _, ok := d.taskFor(params.ID, caller); !ok {
+	if _, ok := d.heldOrRecovered(r.Context(), params.ID, caller); !ok {
 		return d.a2aTaskNotHeld(req.ID, params.ID, caller)
 	}
 	obj := d.taskObject(params.ID)
@@ -916,7 +932,7 @@ func (d *A2ADoor) cancel(r *http.Request, verified string, handler func(InboundM
 	if strings.TrimSpace(params.ID) == "" {
 		return rpcFail(req.ID, rpcInvalidParams, "id is required", nil)
 	}
-	task, ok := d.taskFor(params.ID, caller)
+	task, ok := d.heldOrRecovered(r.Context(), params.ID, caller)
 	if !ok {
 		return d.a2aTaskNotHeld(req.ID, params.ID, caller)
 	}
@@ -1487,10 +1503,11 @@ func (d *A2ADoor) TaskTerminal(conversation, taskID string, state lib.TaskState,
 	if !ok {
 		// A task the door did not see start: a restart between the two
 		// ends. Recorded so the line edit and the conversation's log have
-		// somewhere to land; no caller can read it (the conversation knows
-		// no caller after a restart), which is the restart gap the read
-		// through the gateway's probe will close.
-		task = &a2aTask{id: taskID, key: conversation, contextID: conv.contextID, caller: conv.caller, created: time.Now()}
+		// somewhere to land, with no caller, even on a conversation whose
+		// caller the door knows: no caller reads it as it stands, and the
+		// first read goes through recoverTask, which checks it against the
+		// record and brings back what the stub lacks, its cancel included.
+		task = &a2aTask{id: taskID, key: conversation, contextID: conv.contextID, created: time.Now(), recovered: true}
 		d.tasks[taskID] = task
 		d.taskOrder = append(d.taskOrder, taskID)
 	}
@@ -1514,7 +1531,7 @@ func (d *A2ADoor) TaskCardStop(conversation, taskID, text string, cardStop lib.P
 	task, ok := d.tasks[taskID]
 	if !ok {
 		conv := d.conversationLocked(conversation)
-		task = &a2aTask{id: taskID, key: conversation, contextID: conv.contextID, caller: conv.caller, created: time.Now()}
+		task = &a2aTask{id: taskID, key: conversation, contextID: conv.contextID, created: time.Now(), recovered: true}
 		d.tasks[taskID] = task
 		d.taskOrder = append(d.taskOrder, taskID)
 	}
@@ -1550,7 +1567,7 @@ func (d *A2ADoor) TaskDelivered(conversation, taskID, result string) {
 	task, ok := d.tasks[taskID]
 	if !ok {
 		conv := d.conversationLocked(conversation)
-		task = &a2aTask{id: taskID, key: conversation, contextID: conv.contextID, caller: conv.caller, created: time.Now()}
+		task = &a2aTask{id: taskID, key: conversation, contextID: conv.contextID, created: time.Now(), recovered: true}
 		d.tasks[taskID] = task
 		d.taskOrder = append(d.taskOrder, taskID)
 	}
@@ -1617,11 +1634,10 @@ func (d *A2ADoor) rememberEvictedLocked(taskID, caller string) {
 // a2aNotHeldData is the data of a door not-found error: why the door
 // doesn't hold the task, when this gateway started serving the door, and
 // that the task's outcome is unknown here (MayHaveRun): a caller that
-// resubmits with a new messageId starts it again, possibly twice. The
-// door's messageId dedupe is in the same memory, so a repeated messageId
-// doesn't dedupe across a restart either; on the same gateway it still
-// names the original task, so reusing an evicted task's messageId doesn't
-// start a fresh run.
+// resubmits with a new messageId starts it again, possibly twice. A
+// repeated messageId is answered with its original task only while that
+// task can be read (matchSubmission); a task this answer is given for
+// can't be, so a repeat of its messageId starts it again too.
 type a2aNotHeldData struct {
 	Reason       string `json:"reason"`
 	ServingSince string `json:"servingSince"`
@@ -1642,14 +1658,15 @@ func (d *A2ADoor) a2aTaskNotHeld(id json.RawMessage, taskID, caller string) rpcR
 	if wasEvicted && evictedCaller == caller {
 		data.Reason = a2aNotHeldEvicted
 		return rpcFail(id, a2aErrTaskNotFound, "no such task for this caller: "+taskID+
-			"; the door held it and evicted it to stay inside its bounds, so its outcome is unknown here: "+
+			"; the door held it and evicted it to stay inside its bounds, and its conversation's record no longer lists it, so its outcome is unknown here: "+
 			"it may have run or may still be running. Resubmitting with a new messageId starts it again; "+
 			"reusing the original messageId does not", data)
 	}
 	return rpcFail(id, a2aErrTaskNotFound, "no such task for this caller: "+taskID+
-		"; the A2A door keeps tasks in the active gateway's memory only, and this gateway has served the door since "+
-		data.ServingSince+": a task submitted before then is unknown here and may have run or may still be running. "+
-		"Resubmitting starts it again, and a repeated messageId doesn't dedupe across a restart", data)
+		"; this gateway has served the A2A door since "+data.ServingSince+
+		", and no conversation of this caller's still lists the task: one that has left its conversation's record, or whose end is no longer on the bus, "+
+		"is unknown here and may have run or may still be running. "+
+		"Resubmitting starts it again, with a new messageId or the original one", data)
 }
 
 // CancelPublished records that a cancel reached the bus.
@@ -1743,6 +1760,9 @@ func (d *A2ADoor) taskObjectLocked(task *a2aTask) a2aTaskObject {
 	}
 	if task.terminal {
 		metadata["terminalSource"] = string(task.source)
+	}
+	if task.recovered {
+		metadata["recovered"] = true
 	}
 	return a2aTaskObject{
 		ID: task.id, ContextID: task.contextID, Status: status,

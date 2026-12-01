@@ -118,6 +118,12 @@ const (
 	// relays: v3/conversations/<id>/activities.
 	teamsConversationsPath = "v3/conversations/"
 	teamsActivitiesSuffix  = "/activities"
+	// teamsCreateConversationPath is Bot Framework's Create Conversation,
+	// which the passthrough relays for a one-to-one chat with one person
+	// and writes the body of itself: the adapter names the member only.
+	teamsCreateConversationPath = "v3/conversations"
+	teamsCreateMembersKey       = "members"
+	teamsCreateMemberIDKey      = "id"
 	// teamsCardContentType is an Adaptive Card attachment's content type.
 	teamsCardContentType = "application/vnd.microsoft.card.adaptive"
 	// teamsCardVersion and teamsCardSchema are the Adaptive Card version
@@ -146,9 +152,12 @@ var teamsBotFrameworkHosts = []string{"smba.trafficmanager.net", "api.botframewo
 // preview; an underscore stays, since it is part of a name as often as a mark.
 var teamsSummaryMarks = []string{"#", "*", "`", "|", ">"}
 
-// errTeamsNoOpenDirect is OpenDirect's answer: creating a conversation is a
-// POST to v3/conversations, outside the passthrough's allowed paths.
-var errTeamsNoOpenDirect = errors.New("teams: opening a direct conversation is not served by the relay")
+// The errors OpenDirect answers before it calls the relay, or when the
+// relay's answer names no personal chat.
+var (
+	errTeamsOpenDirectNoUser = errors.New("teams: opening a direct conversation needs a user id")
+	errTeamsOpenDirectNoChat = errors.New("teams: the relay opened no personal conversation")
+)
 
 // teamsActivity is the part of a Bot Framework activity the adapter reads.
 type teamsActivity struct {
@@ -217,6 +226,10 @@ type TeamsAdapter struct {
 	// adaptiveCards renders a reply as an Adaptive Card when true; plain
 	// text when false (spec.integration.teams.adaptiveCards).
 	adaptiveCards bool
+	// messageMarks draws the marks on a person's message as the bot's own
+	// reactions (teams_reactions.go); on unless SetMessageMarks turns it
+	// off. Guarded by mu.
+	messageMarks bool
 	// allowed is the allowed-users list, lowercased, and allowAll its
 	// explicit off switch (SetAllowedUsers). A sender may be listed by the
 	// Entra object id or the Bot Framework user id; classify hands the
@@ -241,10 +254,51 @@ type TeamsAdapter struct {
 	// to the global host; serviceURLOrder is its eviction queue.
 	serviceURLs     map[string]string
 	serviceURLOrder []string
+	// recorder is the gateway's feedback desk, nil until it is handed over
+	// (SetFeedbackRecorder): without one no rating controls are drawn.
+	// rated remembers each message posted with them, by its id, so a press
+	// can be recorded with the answer's text and the card redrawn;
+	// ratedOrder is its eviction queue (teams_feedback.go).
+	recorder   FeedbackRecorder
+	rated      map[string]teamsRated
+	ratedOrder []string
+	// rateMu runs the ratings, which are off the pull loop, one at a time,
+	// so a rating and the redraw it causes are never interleaved with
+	// another's. It does not order two presses pulled back to back.
+	rateMu sync.Mutex
+	// editing is the lock each message's edits hold, by message id, from
+	// reading what the message shows to writing it back: the gateway's
+	// edit, a rating's redraw and an answered question's (lockEdit). An
+	// entry lives only while an edit holds or waits on it.
+	editing map[string]*teamsEditLock
+	// rating counts the ratings in flight, for a test to wait on.
+	rating sync.WaitGroup
+	// boardActor and boardAdmits are the board route and the admission
+	// rule a press of a board row's Retry or Drop takes (SetBoardActor,
+	// SetBoardAdmits); boardTaps is the rows being pressed, by message and
+	// row, and boarding counts the presses in flight, for a test to wait
+	// on (teams_board.go).
+	boardActor  BoardActor
+	boardAdmits BoardAdmits
+	boardTaps   map[string]bool
+	boarding    sync.WaitGroup
+	// ux is the adapter's record of its laid-out messages: the questions
+	// open, the answers waiting on the gateway's verdict, and what each
+	// card shows (teams_clicks.go). rewrites counts the answered
+	// questions being drawn again, for a test to wait on.
+	ux       *teamsUX
+	rewrites sync.WaitGroup
 
 	// countInterval paces the received-events summary line (tests shorten
 	// it). Read and written by Run's goroutine only.
 	countInterval time.Duration
+	// typing is the conversations with a task running or an ask open,
+	// each with the loop that keeps Teams's typing indicator on while only
+	// the ask is (teams_typing.go);
+	// typingInterval and typingMax pace and bound it (tests shorten both).
+	typing         map[string]*teamsTyping
+	typingInterval time.Duration
+	typingMax      time.Duration
 }
 
 // NewTeamsAdapter builds the adapter against the credential proxy's relay
@@ -258,16 +312,22 @@ func NewTeamsAdapter(relayURL, tokenPath, tenantID string, adaptiveCards bool, l
 		return nil, fmt.Errorf("teams: relay token path is required")
 	}
 	return &TeamsAdapter{
-		relayURL:      strings.TrimSuffix(relayURL, "/"),
-		tokenPath:     tokenPath,
-		tenantID:      strings.TrimSpace(tenantID),
-		adaptiveCards: adaptiveCards,
-		client:        &http.Client{Timeout: teamsRelayTimeout},
-		log:           log,
-		seen:          map[string]bool{},
-		serviceURLs:   map[string]string{},
-		allowed:       map[string]bool{},
-		countInterval: teamsEventCountInterval,
+		relayURL:       strings.TrimSuffix(relayURL, "/"),
+		tokenPath:      tokenPath,
+		tenantID:       strings.TrimSpace(tenantID),
+		adaptiveCards:  adaptiveCards,
+		messageMarks:   true,
+		client:         newRelayHTTPClient(teamsRelayTimeout),
+		log:            log,
+		seen:           map[string]bool{},
+		serviceURLs:    map[string]string{},
+		rated:          map[string]teamsRated{},
+		editing:        map[string]*teamsEditLock{},
+		allowed:        map[string]bool{},
+		countInterval:  teamsEventCountInterval,
+		typing:         map[string]*teamsTyping{},
+		typingInterval: teamsTypingInterval,
+		typingMax:      teamsTypingMax,
 	}, nil
 }
 
@@ -394,6 +454,7 @@ func (a *TeamsAdapter) classify(act *teamsActivity) (InboundMessage, string) {
 	if dup {
 		return InboundMessage{}, "duplicate delivery of " + act.ID
 	}
+	a.noteTypedAnswer(teamsConversationID(conversation), act.ID, text, act.From.Name)
 	return InboundMessage{
 		Conversation: teamsConversationID(conversation),
 		Kind:         kind,
@@ -685,10 +746,13 @@ func (a *TeamsAdapter) post(conversation, text string, actions []map[string]any)
 	if err != nil {
 		return "", fmt.Errorf("teams: encoding activity: %w", err)
 	}
+	a.quietTyping(conversation)
 	raw, err := a.apiPost(context.Background(), http.MethodPost, endpoint, payload)
+	a.quietTyping(conversation)
 	if err != nil {
 		return "", err
 	}
+	a.typingShown(conversation, false)
 	var body struct {
 		Response struct {
 			ID string `json:"id"`
@@ -716,16 +780,46 @@ func (a *TeamsAdapter) PostNotify(space, thread, text string) (message, landed s
 	if err != nil {
 		return "", "", err
 	}
-	// A top-level post in a channel starts a thread Teams addresses as the
-	// channel id with the post's activity id; later chunks and a person's
-	// reply under it key that thread, so that is where it landed. A thread
-	// post, a post into a home that is itself a thread, and a post in a group
-	// or personal chat (which Teams does not thread) landed where they were
-	// sent.
-	if strings.TrimSpace(thread) == "" && message != "" && teamsIsChannelID(conversation) {
-		return message, conversation + teamsThreadToken + message, nil
+	return message, teamsNotifyLanded(conversation, thread, message), nil
+}
+
+// PostNotifyMessage is PostMessage for the chat.notify route's home posts
+// (notifyChatPoster): the message laid out as a card when it carries a
+// chat message, with the rating controls when the notifier marked it for
+// rating (an alert or a report the agent posted on its own), into the same
+// conversation PostNotify posts into, and where it landed back.
+func (a *TeamsAdapter) PostNotifyMessage(home, thread string, m OutMessage) (message, landed string, err error) {
+	conversation := strings.TrimSpace(thread)
+	if conversation == "" {
+		conversation = strings.TrimSpace(home)
 	}
-	return message, conversation, nil
+	if !teamsIsConversationID(conversation) {
+		return "", "", fmt.Errorf("teams: not a conversation id: %q", conversation)
+	}
+	message, err = a.PostMessage(teamsConversationID(conversation), m)
+	if err != nil {
+		return "", "", err
+	}
+	landed = teamsNotifyLanded(conversation, thread, message)
+	if landed != conversation {
+		// A press on the post, and a reply typed under it, arrive keyed by
+		// the thread the post started, so its question is filed there.
+		a.rehomeQuestion(message, teamsConversationID(conversation), teamsConversationID(landed))
+	}
+	return message, landed, nil
+}
+
+// teamsNotifyLanded is where a home post landed. A top-level post in a
+// channel starts a thread Teams addresses as the channel id with the
+// post's activity id; later chunks and a person's reply under it key that
+// thread, so that is where it landed. A thread post, a post into a home
+// that is itself a thread, and a post in a group or personal chat (which
+// Teams does not thread) landed where they were sent.
+func teamsNotifyLanded(conversation, thread, message string) string {
+	if strings.TrimSpace(thread) == "" && message != "" && teamsIsChannelID(conversation) {
+		return conversation + teamsThreadToken + message
+	}
+	return conversation
 }
 
 // teamsIsConversationID reports a Teams conversation id: one token with no
@@ -822,32 +916,71 @@ func (a *TeamsAdapter) edit(conversation, messageID, text string, actions []map[
 	if err != nil {
 		return fmt.Errorf("teams: encoding activity update: %w", err)
 	}
-	_, err = a.apiPost(context.Background(), http.MethodPut, endpoint, payload)
-	return err
+	if _, err = a.apiPost(context.Background(), http.MethodPut, endpoint, payload); err != nil {
+		return err
+	}
+	a.typingShown(conversation, true)
+	return nil
 }
 
-// PostMessage and EditMessage post text only: a chat message falls back to
-// its text (ErrTextOnly), rendered as an Adaptive Card by Post. A running
+// PostMessage and EditMessage lay a chat message out as an Adaptive Card
+// with its buttons (teams_chat.go), or refuse the layout (ErrLayoutRefused)
+// so the gateway posts its text; with cards off a chat message falls back
+// to its text (ErrTextOnly). Text is rendered as a card by Post. A running
 // task's line (m.Stop) carries the Stop button on that card
-// (teams_press.go); an edit that names no task removes it.
+// (teams_press.go); an edit that names no task removes it. A message marked
+// for feedback (m.Feedback) carries the rating controls on its card, once
+// the gateway has handed the adapter its recorder (teams_feedback.go).
 func (a *TeamsAdapter) PostMessage(conversation string, m OutMessage) (string, error) {
-	if m.Chat == nil && m.Stop != "" {
+	switch {
+	case m.Chat != nil && a.adaptiveCards:
+		return a.postChat(conversation, m)
+	case m.Chat == nil && m.Stop != "":
 		return a.post(conversation, m.Text, teamsStopActions(m.Stop))
+	case a.rates(m):
+		return a.postRated(conversation, m)
 	}
 	return postTextOnly(a.Post, conversation, m)
 }
 
 func (a *TeamsAdapter) EditMessage(conversation, messageID string, m OutMessage) error {
-	if m.Chat == nil && m.Stop != "" {
-		return a.edit(conversation, messageID, m.Text, teamsStopActions(m.Stop))
+	// One edit of a message at a time, in step with the redraws a rating
+	// and an answered question cause (teams_feedback.go, teams_clicks.go):
+	// each reads what the message shows and writes it back, and two of
+	// them interleaved would leave the older text or lose the answered
+	// line. The lock is the message's own, so a slow call on one message
+	// holds up no other.
+	defer a.lockEdit(messageID)()
+	if m.Chat != nil && a.adaptiveCards {
+		return a.editChat(conversation, messageID, m)
 	}
-	return editTextOnly(a.Edit, conversation, messageID, m)
+	if m.Chat != nil {
+		return ErrTextOnly
+	}
+	// The message is text from here: an answered question keeps its line,
+	// and once the edit has landed it asks nothing any more
+	// (teams_clicks.go).
+	m.Text = a.withAnsweredLine(messageID, m.Text)
+	var err error
+	switch {
+	case m.Stop != "":
+		err = a.edit(conversation, messageID, m.Text, teamsStopActions(m.Stop))
+	case a.rates(m):
+		err = a.editRated(conversation, messageID, m)
+	default:
+		err = a.Edit(conversation, messageID, m.Text)
+	}
+	if err == nil {
+		a.trackQuestion(messageID, conversation, nil, nil)
+	}
+	return err
 }
 
 // EditNotifyMessage is EditMessage for the chat.notify route's home posts
 // (notifyChatEditor): the activity messageID in the thread when one is
 // named, else in home, edited in place, so a keyed home post (an alert its
-// triage updates) stays one message rather than one per update.
+// triage updates) stays one message rather than one per update, and keeps
+// its rating controls.
 func (a *TeamsAdapter) EditNotifyMessage(home, thread, messageID string, m OutMessage) error {
 	conversation := strings.TrimSpace(thread)
 	if conversation == "" {
@@ -863,13 +996,51 @@ func (a *TeamsAdapter) EditNotifyMessage(home, thread, messageID string, m OutMe
 // conversation member read, and guessing would be worse than saying so.
 func (a *TeamsAdapter) Roster(string) ([]string, bool, error) { return nil, false, nil }
 
-// OpenDirect is not served (errTeamsNoOpenDirect); everything posts to the
-// conversation it came from.
-func (a *TeamsAdapter) OpenDirect(string) (string, error) { return "", errTeamsNoOpenDirect }
+// OpenDirect opens the personal chat between the bot and one person and
+// returns its conversation key (Adapter.OpenDirect). userID is the id an
+// inbound message carried for them, the Microsoft Entra object id or the
+// bot-scoped user id; Teams takes no email. The relay writes the request
+// (the bot, the tenant, one member, no group, no first activity) and refuses
+// any other, so the adapter sends the member's id and nothing else.
+// Microsoft documents a 403 for a person the app is not installed for. The
+// call goes to the global service URL, since no activity has named a
+// regional one for the person; posts to the chat go there too until an
+// inbound activity names its own (serviceURLFor). Like the other backends'
+// OpenDirect, it does not consult the user allowlist.
+func (a *TeamsAdapter) OpenDirect(userID string) (string, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return "", errTeamsOpenDirectNoUser
+	}
+	payload, err := json.Marshal(map[string]any{
+		"serviceUrl": teamsDefaultServiceURL, "endpoint": teamsCreateConversationPath, "method": http.MethodPost,
+		"payload": map[string]any{teamsCreateMembersKey: []map[string]any{{teamsCreateMemberIDKey: userID}}},
+	})
+	if err != nil {
+		return "", fmt.Errorf("teams: encoding the conversation to open: %w", err)
+	}
+	raw, err := a.apiPost(context.Background(), http.MethodPost, teamsCreateConversationPath, payload)
+	if err != nil {
+		return "", fmt.Errorf("teams: openDirect: %w", err)
+	}
+	var body struct {
+		Response struct {
+			ID string `json:"id"`
+		} `json:"response"`
+	}
+	chat := ""
+	if json.Unmarshal(raw, &body) == nil {
+		chat = strings.TrimSpace(body.Response.ID)
+	}
+	if !strings.HasPrefix(chat, teamsPersonalConversationPrefix) || !teamsIsConversationID(chat) {
+		return "", errTeamsOpenDirectNoChat
+	}
+	return teamsConversationID(chat), nil
+}
 
 // AnswersOnLine is true for every Teams conversation (LineAnswerer): the
-// adapter draws no reaction and no Working… status, so the task's line is
-// the ask's one receipt, and it ends as the hand-off acknowledgement or a
+// adapter draws no Working… status and its reaction on the ask comes off
+// with the turn, so the task's line is the ask's lasting receipt, and it ends as the hand-off acknowledgement or a
 // bare mark rather than "✅ completed" under the question, as on Chat.
 func (a *TeamsAdapter) AnswersOnLine(string) bool { return true }
 
@@ -881,11 +1052,6 @@ func (a *TeamsAdapter) AnswersWholeOnLine(string) bool { return true }
 
 // PieceSize is teamsPieceBytes for every conversation (PieceSizer).
 func (a *TeamsAdapter) PieceSize(string) int { return teamsPieceBytes }
-
-// React and RemoveReaction draw no mark on Teams: a nil no-op, as the
-// Adapter contract allows a backend that does not react.
-func (a *TeamsAdapter) React(string, string, string) error          { return nil }
-func (a *TeamsAdapter) RemoveReaction(string, string, string) error { return nil }
 
 // teamsFitActivity builds the outbound activity for text and keeps it under
 // cap bytes: the card as asked, then plain text (a card adds a TextBlock per
@@ -941,6 +1107,8 @@ func teamsCardActivity(text string) map[string]any {
 // the card's own actions key; none leaves the card as it was.
 func teamsCardActivityWith(text string, actions []map[string]any) map[string]any {
 	card := teamsMarkdownToCard(text)
+	// A board row's buttons go in the body, under their row (teams_board.go).
+	actions = teamsPlaceBoardRows(card, actions)
 	if len(actions) > 0 {
 		card[teamsCardActionsKey] = actions
 	}

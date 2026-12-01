@@ -292,7 +292,8 @@ ClusterRole counts nodes, namespaces, pods and controllers with list calls and
 discards the items; the namespaced Role lists ReplicaSets for the last rollout
 and gets/patches the named PlatformAgent resource (recording repository
 topology, preferred model annotations, and applied PR annotations; reading
-status.usage for the banner's totals and the feedback attachment). No secrets
+status.usage for the banner's totals and the feedback attachment, and the
+resource for the block /feedback summary prints). No secrets
 or configmaps are read or modified.
 */}}
 apiVersion: v1

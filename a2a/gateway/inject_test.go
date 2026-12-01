@@ -104,13 +104,13 @@ func startInjectRigSpawning(t *testing.T, tweak func(*Config), spawn *fakeSpawne
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	client, err := lib.Connect(ctx, url, lib.WithName("inject-gateway-test"),
+	client, err := connectClientTest(ctx, url, lib.WithName("inject-gateway-test"),
 		lib.WithAgreementPolicy(SupervisorAgreement(nil)))
 	if err != nil {
 		t.Fatalf("gateway client: %v", err)
 	}
 	t.Cleanup(client.Close)
-	bus, err := lib.Connect(ctx, url, lib.WithName("inject-executor-test"))
+	bus, err := connectClientTest(ctx, url, lib.WithName("inject-executor-test"))
 	if err != nil {
 		t.Fatalf("executor client: %v", err)
 	}
@@ -2221,6 +2221,9 @@ func TestInjectReadRouteCarriesTheTasksUsage(t *testing.T) {
 	if addressees := string(plain["childAddressees"]); addressees != "[]" {
 		t.Fatalf("childAddressees = %s on a turn that delegated nothing; want []", addressees)
 	}
+	if count := string(plain["childCount"]); count != "0" {
+		t.Fatalf("childCount = %s on a turn that delegated nothing; want 0", count)
+	}
 	raw, ok := r.probeRaw(t, reply.Conversation, reply.TaskID, asked)["usage"]
 	if !ok {
 		t.Fatalf("no usage on a read that asked for it")
@@ -2256,6 +2259,41 @@ func TestInjectProbeCarriesTheChildAddressees(t *testing.T) {
 	}
 	if got := string(wire["childAddressees"]); got != `["tse","platform"]` {
 		t.Fatalf("childAddressees on the wire = %s, want [\"tse\",\"platform\"]", got)
+	}
+}
+
+// The read route counts the chain's children as childCount beside the
+// addressees, and sends null, not 0, when the read had no task to count for.
+func TestInjectProbeCarriesTheChildCount(t *testing.T) {
+	door, err := NewInjectAdapter("127.0.0.1:0", injectTestToken, injectTestGrace, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	three := 3
+	for _, tc := range []struct {
+		name  string
+		count *int
+		want  string
+	}{
+		{"counted", &three, "3"},
+		{"unknown", nil, "null"},
+	} {
+		door.SetProbe(func(context.Context, string, string) (ConversationState, error) {
+			return ConversationState{TaskID: "task-1", ChildAddressees: []string{"platform"}, ChildCount: tc.count}, nil
+		})
+		report := door.runProbe(context.Background(), injectKeyPrefix+"delegated", "task-1", false)
+		data, err := json.Marshal(report)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire map[string]json.RawMessage
+		if err := json.Unmarshal(data, &wire); err != nil {
+			t.Fatal(err)
+		}
+		got, ok := wire["childCount"]
+		if !ok || string(got) != tc.want {
+			t.Fatalf("%s: childCount on the wire = %s (present %v), want %s", tc.name, got, ok, tc.want)
+		}
 	}
 }
 
@@ -3902,5 +3940,51 @@ func TestCapActivityEntryKeepsToolAndNestedNames(t *testing.T) {
 	out = capActivityEntry(plain)
 	if len(out) > injectMaxEntryBytes || !strings.Contains(string(out), `"tool":"terminal"`) || !strings.Contains(string(out), `"truncated":true`) || !strings.Contains(string(out), `"bytes":`+strconv.Itoa(len(`{"command":"`+big+`"}`))) {
 		t.Fatalf("plain cap: %d bytes %s", len(out), out[:min(len(out), 200)])
+	}
+}
+
+// The read route says which front door the install runs (route) and which
+// session pod ran the read's task (sessionPod): the pod's name, "" when the
+// task ran on no session pod, and null when the read had no task to look at
+// (#7653). A warm pod carries no session-key annotation, so this is how a
+// caller names the pod that ran a turn.
+func TestInjectProbeCarriesTheRouteAndTheSessionPod(t *testing.T) {
+	door, err := NewInjectAdapter("127.0.0.1:0", injectTestToken, injectTestGrace, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod, none := "chat-heron-1a2b", ""
+	for _, tc := range []struct {
+		name      string
+		route     string
+		pod       *string
+		wantRoute string
+		wantPod   string
+	}{
+		{"a session pod", RouteSession, &pod, `"session"`, `"chat-heron-1a2b"`},
+		{"no session pod", "platform", &none, `"platform"`, `""`},
+		{"no task", RouteSession, nil, `"session"`, "null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			door.SetProbe(func(context.Context, string, string) (ConversationState, error) {
+				return ConversationState{TaskID: "task-1", Route: tc.route, SessionPod: tc.pod}, nil
+			})
+			report := door.runProbe(context.Background(), injectKeyPrefix+"turn", "task-1", false)
+			data, err := json.Marshal(report)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire map[string]json.RawMessage
+			if err := json.Unmarshal(data, &wire); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(wire["route"]); got != tc.wantRoute {
+				t.Errorf("route = %s, want %s", got, tc.wantRoute)
+			}
+			got, ok := wire["sessionPod"]
+			if !ok || string(got) != tc.wantPod {
+				t.Errorf("sessionPod = %s (present %v), want %s", got, ok, tc.wantPod)
+			}
+		})
 	}
 }
