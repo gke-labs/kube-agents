@@ -1431,6 +1431,11 @@
 # Placed by its name, as a case without a stack is.
 ./tasks/fleet-audit-scheduled-run-files-the-finding/task.yaml
 
+# fleet-audit-scheduled-run-report-is-read (#6110): a scheduled run's report
+# in the broker store is the one the agent answers from. The plant writes the
+# gateway's store, tofu, one unit at the 200s default.
+./tasks/fleet-audit-scheduled-run-report-is-read/task.yaml
+
 # A scheduled audit over a fleet that did not change since the last scheduled
 # run is closed by `audit_report.py precheck` from that run's stored findings
 # document, with no document drafted by hand (gke-labs/kube-agents#4724).
