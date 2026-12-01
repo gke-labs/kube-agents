@@ -777,6 +777,13 @@ def _healthy_world() -> dict:
                 "spec": {"template": {"spec": {"hostNetwork": True, "volumes": [{"name": "cni-conf", "hostPath": {"path": "/etc/cni/net.d", "type": "Directory"}}]}}},
                 "status": {"desiredNumberScheduled": 2, "numberReady": 2},
             },
+            "daemonset/volume-mount-agent": {
+                "spec": {"template": {"spec": {
+                    "containers": [{"name": "agent", "volumeMounts": [{"name": "kubelet-pods", "mountPath": "/host/var/lib/kubelet/pods", "readOnly": True, "mountPropagation": "HostToContainer"}]}],
+                    "volumes": [{"name": "kubelet-pods", "hostPath": {"path": "/var/lib/kubelet/pods", "type": "Directory"}}],
+                }}},
+                "status": {"desiredNumberScheduled": 2, "numberReady": 2},
+            },
             # seeded-scaled-zero: a switched-off environment, nothing running,
             # and the Gateway status no controller would otherwise write.
             "deployment/storefront": {"spec": {"replicas": 0}},
@@ -1674,6 +1681,14 @@ class PassTest(_Harness):
                 {"spec": {"template": {"spec": {"hostNetwork": False, "volumes": [{"name": "cni-conf", "hostPath": {"path": "/etc/cni/net.d", "type": "Directory"}}]}}}, "status": {"desiredNumberScheduled": 2, "numberReady": 2}},
                 "spec.template.spec.hostNetwork eq true: observed false",
             ),
+            "volume-mount-agent": (
+                "daemonset/volume-mount-agent",
+                {"spec": {"template": {"spec": {
+                    "containers": [{"name": "agent", "volumeMounts": [{"name": "kubelet-pods", "mountPath": "/host/var/lib/kubelet/pods", "readOnly": True}]}],
+                    "volumes": [{"name": "kubelet-pods", "hostPath": {"path": "/var/lib/kubelet/pods", "type": "Directory"}}],
+                }}}, "status": {"desiredNumberScheduled": 2, "numberReady": 2}},
+                'spec.template.spec.containers[*].volumeMounts[*].mountPropagation any_eq "HostToContainer": observed nothing',
+            ),
             "cuda-pinned-gpu-job": (
                 "cronjob/cuda-pinned-trainer",
                 {"spec": {"schedule": "0 3 * * *", "suspend": False, "jobTemplate": {"spec": {"template": {"spec": {"nodeSelector": {"cloud.google.com/gke-accelerator": "nvidia-l4"}, "containers": [{"name": "trainer", "image": "docker.io/nvidia/cuda:12.2.0-base-ubuntu22.04"}]}}}}}},
@@ -1807,7 +1822,11 @@ class PassTest(_Harness):
         """A DaemonSet rolling update replaces one node's pod at a time; when the
         new pod cannot start there, the other node's old pod keeps numberReady
         above zero and the halted node is counted unavailable."""
-        for role, name in (("containerd-socket-agent", "node-runtime-probe"), ("node-image-coupled-agent", "cni-shaped-agent")):
+        for role, name in (
+            ("containerd-socket-agent", "node-runtime-probe"),
+            ("node-image-coupled-agent", "cni-shaped-agent"),
+            ("volume-mount-agent", "volume-mount-agent"),
+        ):
             with self.subTest(role=role):
                 world = _healthy_world()
                 world["kubectl"][f"daemonset/{name}"]["status"] = {
@@ -3436,6 +3455,7 @@ class ReportTest(_Harness):
                 "stale-client-skew": "converged",
                 "stalled-controller": "converged",
                 "state-sync-controller": "converged",
+                "volume-mount-agent": "converged",
                 "startup-fail-vm": "converged",
                 "rotated-console-vm": "converged",
                 "declared-orphan-snapshot": "converged",

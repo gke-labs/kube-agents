@@ -70,19 +70,22 @@ RECORD_LAST_FULL_RUN_AT_KEY = "last_full_run_at"
 # run's `precheck` republishes the document of the run whose digest it read.
 RECORD_ENVELOPE_KEY = "envelope_finished_at"
 
-# Manifest keys that say when the collector ran, not what it found.
-VOLATILE_MANIFEST_KEYS = frozenset({"started_at", "finished_at"})
+# Manifest keys that say when the collector ran, or carry volatile daily-recomputed
+# Cloud Recommender cost projections (`uncovered_recommendations`), not what the
+# audit checks found (`finish` adopts the fresh list on every run).
+VOLATILE_MANIFEST_KEYS = frozenset({"started_at", "finished_at", "uncovered_recommendations"})
 # Per-command keys that say how long a read took and what bytes it returned,
 # and the literal command, whose kubeconfig and workspace paths are per run.
 # The `check` and `rc` of each command are what `finish` reads, and they stay.
 VOLATILE_COMMAND_KEYS = frozenset({"command", "duration_s", "output_sha256"})
 # Per-candidate keys that are prose about a finding rather than the finding:
 # the collectors put ages ("AGE=12d"), log-window stamps and counts in them,
-# so a static fleet would digest differently every day. A candidate counts by
+# and Cloud Recommender recomputes rolling monthly savings in `corroboration`
+# daily, so a static fleet would digest differently every day. A candidate counts by
 # everything else it carries (check, cluster, namespace, object, severity, the
-# route and triage fields), and `finish` adopts the fresh manifest's excerpt
-# and authoritative impact on a close, so the ledger shows today's text.
-VOLATILE_CANDIDATE_KEYS = frozenset({"excerpt", "impact"})
+# route and triage fields), and `finish` adopts the fresh manifest's excerpt,
+# corroboration, and authoritative impact on a close, so the ledger shows today's text.
+VOLATILE_CANDIDATE_KEYS = frozenset({"excerpt", "impact", "corroboration"})
 # Except the impact a collector marks authoritative: on a check with more than
 # one arm that sentence reports which arm fired (`adopt_arm_impact` in
 # audit_report), and on some of those checks it is the only key that does, so

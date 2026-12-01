@@ -677,7 +677,7 @@ booleans and therefore settles it outright on a deployed pod), then `CONFIG_PATH
 — `/opt/data/config.yaml`, the front door's own writable file rather than a named
 profile's — then per-platform environment signals for an install neither file
 describes. Microsoft Teams is route-only (`ROUTE_ONLY_PLATFORMS`): the gateway's
-Teams backend, armed by the operator's `A2A_TEAMS_BACKEND` switch, is a
+Teams backend, which serves Teams unless `spec.integration.teams.backend` is `hermes`, is a
 destination; the Hermes Teams platform never was one here (its cron delivery is
 `deliver: teams`), and no file or environment signal makes it one.
 

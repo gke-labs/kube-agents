@@ -78,6 +78,9 @@ const (
 	// didn't let delegate again (wakeMayDelegate): it has no delegate tool,
 	// so one arriving anyway is refused.
 	noticeWakeNotGranted = "this turn reports what came back and wasn't let delegate again"
+	// noticeWakeToPlatform refuses a wake's delegation to platform: a wake
+	// delegates only to an agent profile.
+	noticeWakeToPlatform = "a turn that reports what came back hands work on only to an agent profile; a change still needed is for the person to ask for"
 	// The profile parent's chain and scope refusals (#5686). The chain and
 	// scope named are the parent's own.
 	noticeProfileCycle         = "%s is already working on this request above this task (%s), so it can't take it again"

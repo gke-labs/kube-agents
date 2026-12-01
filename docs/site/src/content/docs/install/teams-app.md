@@ -58,7 +58,7 @@ TF_VAR_extra_helm_values='{platformAgent={integration={teams={enabled=true,tenan
 
 - `tenantId` limits the bot to your tenant. The receiver below needs it.
 - `allowedUsers` lists who may talk to the bot. A message from anyone else gets a refusal.
-- `homeChannel` is the conversation the agent's own posts go to, by its Teams conversation id: a channel's starts with `19:` and ends in `@thread.tacv2`, a group chat's ends in `@thread.v2`, and a personal chat's starts with `a:`. By default only a scheduled job whose `deliver` names `teams` posts there. Alerts and the built-in scheduled reports reach it once Teams runs on the chat gateway (below). Leave it out and Teams gets replies only.
+- `homeChannel` is the conversation the agent's own posts go to, by its Teams conversation id: a channel's starts with `19:` and ends in `@thread.tacv2`, a group chat's ends in `@thread.v2`, and a personal chat's starts with `a:`. Alerts and the built-in scheduled reports reach it while Teams runs on the chat gateway (below). On the Planning Agent's adapter only a scheduled job whose `deliver` names `teams` posts there. Leave it out and Teams gets replies only.
 - `inbound.enabled` runs the receiver that takes messages from Teams.
 
 ## Give Teams an address
@@ -89,9 +89,9 @@ If nothing comes back:
 
 - An accepted message leaves no line in the receiver's log, so a quiet log does not tell you whether Teams reached the address. The receiver counts every request that reaches it in `kubeagents_teams_inbound_requests_total`, by `outcome`, with `accepted` for the ones it took; the install's metrics collection scrapes it with the other pods. If no outcome has moved, Teams did not reach the address: check the messaging endpoint, the certificate and the route.
 - The receiver logs each kind of refusal with its reason, such as a request from another tenant or one not signed for your bot.
-- A person outside the allowlist does get a reply, a short refusal. On the chat gateway the refusal comes the first time they write and names their id, which is the value to add to `allowedUsers`. On the default path the id is in the agent's log instead, on the line that says it rejected an unauthorized user.
+- A person outside the allowlist does get a reply, a short refusal. On the chat gateway the refusal comes the first time they write and names their id, which is the value to add to `allowedUsers`. On the Planning Agent's adapter the id is in the agent's log instead, on the line that says it rejected an unauthorized user.
 - In a channel, check that the bot's name was a mention and not plain text.
 
 ## The chat gateway
 
-Teams runs through the Planning Agent's adapter by default. An operator can move it to the A2A chat gateway, which also serves Slack and Google Chat, with `A2A_TEAMS_BACKEND=true` in the operator's environment (`operator.extraEnv` in the chart). A running task then shows its status on one line that updates in place. [ChatOps](/kube-agents/concepts/chatops/#microsoft-teams) describes both paths.
+Teams runs through the A2A chat gateway, which also serves Slack and Google Chat. A running task shows its status on one line that updates in place. To keep Teams on the Planning Agent's adapter, set `platformAgent.integration.teams.backend: hermes` in the chart values, which renders `spec.integration.teams.backend` on the PlatformAgent. `A2A_TEAMS_BACKEND=false` in the operator's environment (`operator.extraEnv` in the chart) does the same for every PlatformAgent that names no backend. [ChatOps](/kube-agents/concepts/chatops/#microsoft-teams) describes both paths.

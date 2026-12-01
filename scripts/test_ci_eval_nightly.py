@@ -743,6 +743,7 @@ class ArrayHygieneTest(unittest.TestCase):
             "networking-world-open-ingress",
             "networking-health-check-shadowed",
             "networking-health-check-shadowed-partial",
+            "networking-shared-vpc-host-read",
             "obtainability-pdb-kustomize-overlay",
             "gce-chat-request-runs-collector",
             "fleet-audit-manifest-fix-names-stalled-config-connector",
