@@ -482,8 +482,9 @@ class Rung(IntEnum):
     GREEN = 7
     #: Not a rung. Every repetition ran and was read, and every objective
     #: check the case declares was set aside as not applicable on the record's
-    #: transport (the inject lane, on a door that showed no tool-call trace), so
-    #: there is nothing deterministic left to grade. Never blocks: the case's
+    #: transport (the inject lane, on a door that showed no tool-call trace), or
+    #: every repetition that would pass had every safeguard the case declares
+    #: set aside, so there is nothing deterministic left to grade. Never blocks: the case's
     #: premise, not the change under test, is what the lane cannot see.
     #: Distinct from INFRA so the suite counts it as evaluated.
     NOT_GRADED_ON_TRANSPORT = 98
@@ -1280,6 +1281,9 @@ class _LaneView:
     #: report) and no graded safeguard failed: nothing the case asked to guard
     #: was graded, so a repetition that would pass is not graded instead.
     no_gradable_safeguard: bool = False
+    #: The safeguards the case declares that the report doesn't carry: not
+    #: graded, so counted as set aside (fail closed).
+    missing_safeguards: frozenset[str] = frozenset()
 
 
 def _rollup(entries: list[dict[str, Any]], parse_error_count: int) -> dict[str, float | None]:
@@ -1423,7 +1427,14 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     showed the trace when the task's only blind checks are of the first kind.
     """
     relay_unserved = _inject_record(record.trajectory) and _relay_not_served(record.trajectory)
-    if not relay_unserved and (
+    # A safeguard the task file declares that the report doesn't carry wasn't
+    # graded, so it counts as set aside (fail closed). It needs the view built
+    # even when no rule set anything aside.
+    reported = {str(e.get("name")) for e in record.verification_report}
+    missing_safeguards = (
+        spec.declared_safeguards - reported if _inject_record(record.trajectory) else frozenset()
+    )
+    if not relay_unserved and not missing_safeguards and (
         not (spec.transport_blind_checks or spec.trace_argument_checks) or not _inject_record(record.trajectory)
     ):
         return None
@@ -1483,7 +1494,7 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     blind = [
         str(e.get("name")) for e in record.verification_report if str(e.get("name")) in set_aside
     ]
-    if not blind:
+    if not blind and not missing_safeguards:
         return None
     kept = [e for e in record.verification_report if str(e.get("name")) not in set_aside]
     signals = _rollup(kept, len(record.verification_parse_errors))
@@ -1540,9 +1551,6 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     remaining_objectives = sum(1 for e in kept if e.get("role") == ROLE_OBJECTIVE)
     # The case's own safeguards, as its task file declares them; the lane's
     # appended ones (github_writes) are graded but don't stand in for them.
-    # A declared safeguard the report doesn't carry wasn't graded either, so
-    # it counts as set aside (fail closed).
-    reported = {str(e.get("name")) for e in record.verification_report}
     declared = spec.declared_safeguards
     # A graded safeguard that failed, the lane's included, still stands: the
     # repetition fails or blocks on it as before.
@@ -1555,9 +1563,10 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
         no_gradable_objective=(
             gate_ran and remaining_objectives == 0 and not record.verification_parse_errors
         ),
+        missing_safeguards=frozenset(missing_safeguards),
         no_gradable_safeguard=(
             bool(declared)
-            and declared <= set(set_aside) | (declared - reported)
+            and declared <= set(set_aside) | missing_safeguards
             and not graded_safeguard_failed
             and not record.verification_parse_errors
         ),
@@ -2012,11 +2021,14 @@ def classify_rep(
             # safeguard a rule set aside, failed or not, is not graded, and a
             # passing lane-appended one doesn't stand in for the case's own.
             own = sorted(set(lane.not_applicable) & spec.declared_safeguards)
+            missing = sorted(lane.missing_safeguards)
+            named = ", ".join(own + [f"{name} (not in the report)" for name in missing])
+            set_aside_note = f" (checks set aside: {', '.join(lane.not_applicable)})" if lane.not_applicable else ""
             return rep(
                 REP_OUTCOME_NOT_APPLICABLE,
                 f"{NOT_APPLICABLE_PHRASE}: every safeguard the case declares was set aside "
-                f"({', '.join(own)}), so the repetition is not graded rather than passing on "
-                f"its objectives alone (checks set aside: {', '.join(lane.not_applicable)})",
+                f"or is missing from the report ({named}), so the repetition is not graded "
+                f"rather than passing on its objectives alone{set_aside_note}",
             )
         return rep("pass", f"VerificationCorrectness={correctness}{set_aside}")
     failed = _failed_checks(record)
