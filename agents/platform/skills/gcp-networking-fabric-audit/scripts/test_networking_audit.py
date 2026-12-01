@@ -3875,6 +3875,150 @@ class DefaultDenyMissingGkeRulesTest(unittest.TestCase):
         self.assertIn("deny-pga-half (priority 1000)", vip_hits[0]["excerpt"])
         self.assertIn("deny-restricted-half (priority 1000)", vip_hits[0]["excerpt"])
 
+        # 4. A higher-priority partial-CIDR deny cleared by an equally narrow
+        # allow above it does not cause a false positive when a lower-priority
+        # full-CIDR allow covers the blanket deny below, and does not mask the
+        # lower-priority blanket deny when the full-CIDR allow is absent.
+        cp_allow_narrow_400 = control_plane_allow(name="allow-cp-narrow", source="172.16.0.0/29", priority=400)
+        cp_deny_narrow_500 = default_deny_ingress(
+            name="deny-cp-narrow", priority=500, sourceRanges=["172.16.0.0/29"]
+        )
+        cp_allow_full_1000 = control_plane_allow(name="allow-cp-full", source="172.16.0.0/28", priority=1000)
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [cp_allow_narrow_400, cp_deny_narrow_500, cp_allow_full_1000, default_deny_ingress(priority=65534)],
+                "p1",
+            ),
+            [],
+        )
+        layered_cp_hits = na.check_default_deny_gke_rules(
+            [private_cluster()],
+            [cp_allow_narrow_400, cp_deny_narrow_500, default_deny_ingress(priority=65534)],
+            "p1",
+        )
+        self.assertEqual(len(layered_cp_hits), 1)
+        self.assertIn("deny-all-ingress (priority 65534)", layered_cp_hits[0]["excerpt"])
+        self.assertNotIn("deny-cp-narrow", layered_cp_hits[0]["excerpt"])
+
+        # Same layered partial-deny behavior on health-check ingress and VIP egress.
+        hc_allow_narrow_400 = hc_allow(name="allow-hc-narrow", sourceRanges=["130.211.0.0/23"], priority=400)
+        hc_deny_narrow_500 = default_deny_ingress(
+            name="deny-hc-narrow",
+            priority=500,
+            sourceRanges=["130.211.0.0/23"],
+            denied=[{"IPProtocol": "tcp", "ports": ["80"]}],
+        )
+        hc_allow_full_1000 = hc_allow(name="allow-hc-full", priority=1000)
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [*base_cp, hc_allow_narrow_400, hc_deny_narrow_500, hc_allow_full_1000],
+                "p1",
+                forwarding_rules=[passthrough()],
+            ),
+            [],
+        )
+        layered_hc_hits = na.check_default_deny_gke_rules(
+            [private_cluster()],
+            [*base_cp, hc_allow_narrow_400, hc_deny_narrow_500, hc_35],
+            "p1",
+            forwarding_rules=[passthrough()],
+        )
+        self.assertEqual(len(layered_hc_hits), 1)
+        self.assertIn("deny-all-ingress (priority 65534)", layered_hc_hits[0]["excerpt"])
+        self.assertNotIn("deny-hc-narrow", layered_hc_hits[0]["excerpt"])
+
+        vip_allow_narrow_400 = vip_egress_allow(name="allow-pga-narrow", cidr="199.36.153.8/31", priority=400)
+        vip_deny_narrow_500 = default_deny_egress(
+            name="deny-pga-narrow", priority=500, destinationRanges=["199.36.153.8/31"]
+        )
+        vip_allow_full_1000 = vip_egress_allow(name="allow-pga-full", cidr="199.36.153.8/30", priority=1000)
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [vip_allow_narrow_400, vip_deny_narrow_500, vip_allow_full_1000, default_deny_egress(priority=65534)],
+                "p1",
+            ),
+            [],
+        )
+        layered_vip_hits = na.check_default_deny_gke_rules(
+            [private_cluster()],
+            [vip_allow_narrow_400, vip_deny_narrow_500, default_deny_egress(priority=65534)],
+            "p1",
+        )
+        self.assertEqual(len(layered_vip_hits), 1)
+        self.assertIn("deny-all-egress (priority 65534)", layered_vip_hits[0]["excerpt"])
+        self.assertNotIn("deny-pga-narrow", layered_vip_hits[0]["excerpt"])
+
+    def test_health_check_split_allows_on_disjoint_ports_and_probe_family_denies(self):
+        """Split probe-range allows opening different ports across `/23` halves
+        of `130.211.0.0/22` stay flagged because no single health-check port is
+        open across the entire probe range, while a deny naming probe ranges on
+        `all` protocols is cleared by an allow opening every standard GKE
+        health-check and NodePort TCP port (`80,443,8080,10256,30000-32767`)."""
+        base_cp = [default_deny_ingress(priority=65534), control_plane_allow(priority=1000)]
+        hc_35 = hc_allow(name="allow-hc-35", sourceRanges=["35.191.0.0/16"], priority=1000)
+        # Half of 130.211.0.0/22 opened on tcp:80 and the other half on tcp:10256.
+        hc_130_port80 = hc_allow(
+            name="allow-hc-130-80", sourceRanges=["130.211.0.0/23"], ports=("80",), priority=1000
+        )
+        hc_130_port10256 = hc_allow(
+            name="allow-hc-130-10256", sourceRanges=["130.211.2.0/23"], ports=("10256",), priority=1000
+        )
+        disjoint_hits = na.check_default_deny_gke_rules(
+            [private_cluster()],
+            [*base_cp, hc_35, hc_130_port80, hc_130_port10256],
+            "p1",
+            forwarding_rules=[passthrough()],
+        )
+        self.assertEqual(len(disjoint_hits), 1)
+        self.assertIn("health-check ingress from 130.211.0.0/22", disjoint_hits[0]["excerpt"])
+
+        # A deny naming the probe ranges on `all` protocols is cleared when
+        # higher-priority allows open all standard GKE health-check and NodePort
+        # TCP ports (`80`, `443`, `8080`, `10256`, `30000-32767`), without
+        # demanding non-health-check TCP ports 1-65535.
+        probe_deny_all = default_deny_ingress(
+            name="deny-probes-all",
+            priority=5000,
+            sourceRanges=list(HC_RANGES),
+            denied=[{"IPProtocol": "all"}],
+        )
+        probe_allow_hc_ports = hc_allow(
+            name="allow-probes-hc-ports",
+            ports=("80", "443", "8080", "10256", "30000-32767"),
+            priority=1000,
+        )
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [control_plane_allow(priority=1000), probe_deny_all, probe_allow_hc_ports],
+                "p1",
+                forwarding_rules=[passthrough()],
+            ),
+            [],
+        )
+
+        # Adding an unrelated `HEALTH_CHECK_NETWORKS` range (`209.85.152.0/22`)
+        # to a blanket `0.0.0.0/0` deny does not disable the single-port
+        # explicit health-check allow shortcut for `35.191.0.0/16` and
+        # `130.211.0.0/22`.
+        blanket_plus_other_hc = default_deny_ingress(
+            name="deny-all-plus-legacy-hc",
+            priority=65534,
+            sourceRanges=["0.0.0.0/0", "209.85.152.0/22"],
+        )
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [private_cluster()],
+                [control_plane_allow(priority=1000), blanket_plus_other_hc, hc_allow(ports=("10256",), priority=1000)],
+                "p1",
+                forwarding_rules=[passthrough()],
+            ),
+            [],
+        )
+
 
 class DefaultDenyMissingGkeRulesCollectTest(unittest.TestCase):
     def setUp(self):
