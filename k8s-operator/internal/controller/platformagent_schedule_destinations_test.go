@@ -342,3 +342,31 @@ func TestPlatformAgentReconciler_Reconcile_ScheduleDestinationsTable(t *testing.
 		}
 	}
 }
+
+// TestADeclaredBridgeCanMountTheScheduleDestinationsTable: a CR that declares
+// its own bridge sidecar gets no mount from the operator, which renders no
+// bridge then, but the pod still carries the volume, so the declared bridge
+// can mount the table by name, as it can the home-channel projection.
+func TestADeclaredBridgeCanMountTheScheduleDestinationsTable(t *testing.T) {
+	agent := slackTestAgent("next", true)
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Sidecars: []corev1.Container{{
+		Name: a2aBridgeContainerName, Image: "registry.example/declared-bridge:1",
+	}}}
+	pod := bridgeTestPod(agent)
+	var found bool
+	for _, v := range pod.Spec.Volumes {
+		if v.Name == scheduleDestinationsVolumeName {
+			found = v.ConfigMap != nil && v.ConfigMap.Name == agent.Name+"-schedule-destinations"
+		}
+	}
+	if !found {
+		t.Fatal("the pod of a declared bridge carries no schedule destinations volume to mount")
+	}
+	for _, c := range pod.Spec.Containers {
+		for _, m := range c.VolumeMounts {
+			if m.Name == scheduleDestinationsVolumeName {
+				t.Errorf("container %s mounts the table; the operator renders no bridge to mount it on", c.Name)
+			}
+		}
+	}
+}

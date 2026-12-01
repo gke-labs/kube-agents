@@ -30,9 +30,11 @@ import (
 // the home channel, in a ConfigMap the operator owns and mounts as a
 // directory in the A2A gateway pod and, for the Hermes bridge, in the agent
 // pod. It is the home-channel projection's shape
-// (platformagent_home_channel_record.go) with one difference: nothing but the
-// operator writes it, so no Role names it. No API field fills it yet and no
-// reader opens it, so the table is always the empty document.
+// (platformagent_home_channel_record.go) with two differences: it is mounted
+// for any chat backend on the gateway, the gateway's Teams backend included,
+// and in the agent pod only the bridge mounts it, never the agent container.
+// Nothing but the operator writes it. No API field fills it yet and no reader
+// opens it, so the table is always the empty document.
 const (
 	// scheduleDestinationsSuffix names the ConfigMap after the agent.
 	scheduleDestinationsSuffix = "-schedule-destinations"
