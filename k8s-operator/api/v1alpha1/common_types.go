@@ -2894,6 +2894,59 @@ type AgentSpec struct {
 	// NetworkPolicy configures the operator-generated egress NetworkPolicy.
 	// +optional
 	NetworkPolicy *NetworkPolicySpec `json:"networkPolicy,omitempty"`
+
+	// Proxy is the outbound HTTP proxy for the requests that leave the cluster.
+	// +optional
+	Proxy *ProxySpec `json:"proxy,omitempty"`
+}
+
+// ProxySpec is the install's outbound HTTP proxy. The operator sets the proxy
+// variables (HTTP_PROXY, HTTPS_PROXY, NO_PROXY and their lowercase forms) on
+// the credential broker, the A2A gateway and the Teams inbound receiver, and
+// the chart sets them on LiteLLM. The agent container gets none. Egress is
+// added to the egress policies of the A2A gateway, the Teams inbound receiver
+// and LiteLLM, so a pod that is told to use the proxy can also reach it; the
+// broker's policy limits no egress. With a proxy set here, literal proxy
+// entries in spec.deployment.env reach neither the broker nor the gateway.
+// +kubebuilder:validation:XValidation:rule="has(self.httpProxy) || has(self.httpsProxy)",message="spec.proxy names no proxy: set httpsProxy, httpProxy or both"
+type ProxySpec struct {
+	// HTTPProxy is the proxy for plain HTTP requests, as HTTP_PROXY takes it:
+	// a URL with a host and no path, such as http://proxy.corp.example:3128.
+	// The host is a name, an IPv4 address or a bracketed IPv6 address. It
+	// carries no credentials: the value is written into pod specs, which
+	// are readable far more widely than a Secret.
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern=`^https?://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.?|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?/?$`
+	// +optional
+	HTTPProxy string `json:"httpProxy,omitempty"`
+
+	// HTTPSProxy is the proxy for HTTPS requests, as HTTPS_PROXY takes it, in
+	// the same form as HTTPProxy.
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern=`^https?://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.?|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?/?$`
+	// +optional
+	HTTPSProxy string `json:"httpsProxy,omitempty"`
+
+	// NoProxy lists further hosts that bypass the proxy: a host name, a domain
+	// suffix with a leading dot, an IP address or a CIDR block. The operator
+	// always bypasses localhost, names ending in .svc or .cluster.local, the
+	// metadata server and the Kubernetes API's Service address; this adds to
+	// that list. An in-cluster host written as <svc> or <svc>.<ns> matches
+	// none of those and belongs here.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=253
+	// +kubebuilder:validation:items:Pattern=`^[A-Za-z0-9.*:/_\[\]-]+$`
+	// +optional
+	NoProxy []string `json:"noProxy,omitempty"`
+
+	// Egress says where the proxy listens, as CIDR-and-port rules in the form
+	// spec.networkPolicy.additionalEgress takes and with the same checks. A
+	// NetworkPolicy cannot name a host, so a proxy on a private address is
+	// unreachable from the pods' egress policies until its address is listed
+	// here. A proxy on a public address and port 443 needs none.
+	// +kubebuilder:validation:MaxItems=8
+	// +optional
+	Egress []EgressRule `json:"egress,omitempty"`
 }
 
 type DeploymentStatus struct {

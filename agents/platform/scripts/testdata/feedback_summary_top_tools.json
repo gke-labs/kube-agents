@@ -1,5 +1,5 @@
 {
-  "_comment": "status.usage.topTools as the operator writes it, and the lines both renderers print for it: a2a/gateway/feedback_summary_test.go renders it through renderTopTools and test_feedback_summary.py through the status fallback, each against lines.",
+  "_comment": "status.usage.topTools as the operator writes it, and the lines both renderers print for it: a2a/lib/feedbacksummary/summary_test.go renders it through renderTopTools and test_feedback_summary.py through the status fallback, each against lines.",
   "topTools": [
     {
       "tool": "kubectl",

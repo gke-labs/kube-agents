@@ -387,8 +387,10 @@ litellm:
   # AICORE_RESOURCE_GROUP for sap, AZURE_API_KEY and AZURE_API_BASE for azure,
   # and for openai_compatible the OAuth2 client-credentials trio
   # OPENAI_COMPATIBLE_OAUTH_TOKEN_URL / _CLIENT_ID / _CLIENT_SECRET, which turns
-  # on the gateway's token-exchange hook. A key the chart also sets from the
-  # credentials Secret (GEMINI_API_KEY, HOSTED_VLLM_API_KEY, ...) wins over the
+  # on the gateway's token-exchange hook; and for vertex_ai a custom endpoint
+  # host in VERTEXAI_API_BASE (README, "Vertex AI"). A key the chart also sets
+  # (GEMINI_API_KEY, HOSTED_VLLM_API_KEY, ... from the credentials Secret;
+  # VERTEXAI_PROJECT and VERTEXAI_LOCATION from vertex below) wins over the
   # same name here. envFrom does not roll the pods on a Secret change:
   # `kubectl rollout restart deployment/litellm` after rotating it.
   envFromSecret: ""
@@ -2013,6 +2015,35 @@ platformAgent:
   #
   # Reference: docs/site/src/content/docs/operator/platformagent-crd.md
   networkPolicy: {}
+  # The outbound HTTP proxy, for an install whose traffic leaves the cluster
+  # through one (PlatformAgent.spec.proxy). The operator sets HTTP_PROXY,
+  # HTTPS_PROXY and NO_PROXY, in both spellings, on the credential broker, the
+  # A2A gateway and the Teams inbound receiver, and this chart sets them on
+  # LiteLLM. The agent container and the GitHub token minter get none.
+  # NO_PROXY always holds localhost, the cluster's .svc and .cluster.local
+  # names, the metadata server and the Kubernetes API address, and on LiteLLM
+  # the host of a litellm.openaiCompatible.apiBase the chart reaches directly
+  # (an in-cluster Service, or egressCIDRs); noProxy adds to that list.
+  # An in-cluster host written in a shorter form (<svc> or <svc>.<ns>) matches
+  # none of those: list it in noProxy. egress says where the proxy listens,
+  # in the form networkPolicy.additionalEgress takes: a NetworkPolicy cannot
+  # name a host, so the egress policies of the A2A gateway, the Teams inbound
+  # receiver and LiteLLM reach a proxy on a private address only through these
+  # rules (the broker's policy limits no egress). A proxy needs the operator
+  # and the PlatformAgent enabled, which manage LiteLLM's policy, unless
+  # litellm.networkPolicy is off. A proxy URL
+  # carries no credentials. Empty, the default, sets nothing; literal proxy
+  # entries in deployment.env then pass as before, and with a proxy set here
+  # none of them reaches the broker or the gateway.
+  #
+  #   proxy:
+  #     httpsProxy: http://proxy.corp.example:3128
+  #     httpProxy: http://proxy.corp.example:3128
+  #     noProxy: [".corp.example"]
+  #     egress:
+  #       - to: [{ cidr: "10.50.0.10/32" }]
+  #         ports: [{ protocol: TCP, port: 3128 }]
+  proxy: {}
   # PlatformAgent.spec.schedules, passed through as written: which built-in
   # scheduled jobs run. Unset, every built-in follows its shipped default.
   # suspendAll turns every built-in off; an entry in overrides wins over it, so

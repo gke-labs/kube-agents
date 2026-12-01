@@ -34,7 +34,7 @@ spec:
   mode: next # deprecated and ignored; every install runs the A2A stack (optional; absent reads next)
 ```
 
-`spec.deployment`, `spec.security`, `spec.telemetry`, and `spec.networkPolicy` are inlined from the shared `AgentSpec`, so they are common to every agent type. `spec.harness` is required; `spec.integration`, `spec.telemetry`, `spec.networkPolicy`, `spec.scope`, and `spec.hold` are optional.
+`spec.deployment`, `spec.security`, `spec.telemetry`, `spec.networkPolicy`, and `spec.proxy` are inlined from the shared `AgentSpec`, so they are common to every agent type. `spec.harness` is required; `spec.integration`, `spec.telemetry`, `spec.networkPolicy`, `spec.proxy`, `spec.scope`, and `spec.hold` are optional.
 
 `spec.mode` is deprecated and ignored: every install runs the A2A stack. The enum still accepts `today` and `next`, so a stored object that carries `today` stays valid, and the schema defaults an absent field to `next`. The mutating webhook rewrites `today` to `next` on create and update. The operator patches a stored `today` to `next` once and records an Event with reason `ModeMigrated`. A later release removes the field.
 
@@ -1650,6 +1650,33 @@ Configures the operator-generated egress `NetworkPolicy`.
 
 Annotations (`kubeagents.x-k8s.io/dns-cluster-ip` and `kubeagents.x-k8s.io/metadata-daemon-ip`) remain
 available as escape hatches and take precedence over `spec.networkPolicy`.
+
+## `spec.proxy`
+
+The outbound HTTP proxy, for an install whose traffic leaves the cluster through one. Set it through the chart value `platformAgent.proxy`, which also gives the same variables to LiteLLM.
+
+```yaml
+spec:
+  proxy:
+    httpsProxy: http://proxy.corp.example:3128
+    httpProxy: http://proxy.corp.example:3128
+    noProxy: [".corp.example"]
+    egress:
+      - to: [{ cidr: "10.50.0.10/32" }]
+        ports: [{ protocol: TCP, port: 3128 }]
+```
+
+- `httpsProxy`, `httpProxy` (string, at least one) — the proxy URL for HTTPS and for plain HTTP requests: a scheme, a host (a name, an IPv4 address or a bracketed IPv6 address) and an optional port, with no path. A URL carries no credentials, because it is written into pod specs.
+- `noProxy` ([]string, optional, max 64 items) — further hosts that bypass the proxy: a host name, a domain suffix with a leading dot, an IP address or a CIDR block.
+- `egress` ([]EgressRule, optional, max 8 items) — where the proxy listens, in the form `spec.networkPolicy.additionalEgress` takes and with the same checks.
+
+The operator sets `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, each also in lowercase, on the credential broker, the A2A gateway and the Teams inbound receiver. The agent container gets none, and neither does the GitHub token minter.
+
+`NO_PROXY` always holds `localhost`, `127.0.0.1`, `::1`, `.svc`, `.cluster.local`, the metadata server (`metadata.google.internal`, `169.254.169.254`, `169.254.169.252`) and the Kubernetes API's Service address, so Workload Identity token requests and traffic to in-cluster names ending in `.svc` or `.cluster.local` never go to the proxy. `noProxy` adds to that list and cannot remove from it. An in-cluster host written as `<svc>` or `<svc>.<ns>` matches none of the defaults: list it in `noProxy`.
+
+A NetworkPolicy cannot name a host. The egress policies of the A2A gateway, the Teams inbound receiver and LiteLLM admit public addresses on port 443, so a proxy on a private address, or on another port, is reachable from them only through `egress`. Each of those policies gains exactly the rules listed there. The broker's policy limits no egress, and the agent Pod's policy gains nothing.
+
+With `spec.proxy` set, no literal proxy entry in `spec.deployment.env` reaches the broker or the gateway. Without it, those entries pass as before.
 
 ## `spec.integration`
 

@@ -1972,6 +1972,27 @@
         "networkPolicy": {
           "type": "object"
         },
+        "proxy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "httpProxy": {
+              "type": "string"
+            },
+            "httpsProxy": {
+              "type": "string"
+            },
+            "noProxy": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "egress": {
+              "type": "array"
+            }
+          }
+        },
         "schedules": {
           "type": "object"
         },

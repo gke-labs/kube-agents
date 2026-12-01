@@ -808,6 +808,16 @@ type ConversationState struct {
 	// nil when the task is unknown. Read from the record, and carried only
 	// by the inject door's read route, like ChildAddressees.
 	ChildCount *int
+	// Route is the install's front door, RouteSession or "platform"
+	// (Config.DefaultAddressee), and SessionPod the session pod that ran
+	// TaskID: the record's pod when TaskID was published to it, "" when it
+	// ran on none (the platform, or an earlier pod), nil when the task is
+	// unknown (turnSessionPod). A warm-pool pod carries no session-key
+	// annotation, so this is how a caller names the pod that ran a turn
+	// (#7653). Carried only by the inject door's read route, like
+	// ChildAddressees: no other door or route reports a pod name.
+	Route      string
+	SessionPod *string
 }
 
 // chainUsageKey marks a probe's context as asking for
