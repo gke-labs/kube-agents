@@ -514,9 +514,10 @@ class TestScrubStepText(unittest.TestCase):
             "curl https://admin:pre{run} S3cretValue9@host/x",
         )
         # Known limits, pinned so a fix flips them: the URL userinfo rules
-        # stop at a literal backslash the redactor can't read as a JSON escape
-        # (an even run leaves one before the space; an odd run's pairs now
-        # read as escapes, so the password is masked), and inside a quoted
+        # end the password at the space an even run leaves unescaped, as no
+        # password grammar reads across whitespace (an odd run's last
+        # backslash escapes the space, and its pairs read as JSON escapes, so
+        # the password is masked), and inside a quoted
         # `bash -c "…"` script the short and user:pass flag rules do not run
         # (`sub_shell_segments`).
         def known_limit(shape, run, wrapper):
@@ -535,6 +536,41 @@ class TestScrubStepText(unittest.TestCase):
                                 self.assertIn("S3cretValue9", out)
                             else:
                                 self.assertNotIn("S3cretValue9", out)
+
+    def test_url_userinfo_is_the_credential_shapes_grammar(self):
+        # #7129: one grammar for a password in a URL. This file ships alone in
+        # the replay proxy's image, so it holds a copy; the copy is pinned.
+        spec = importlib.util.spec_from_file_location(
+            "credential_shapes", Path(worker_transcript.__file__).with_name("credential_shapes.py")
+        )
+        shapes = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(shapes)
+        self.assertEqual(
+            "(://" + shapes.URL_USER_GRAMMAR + ":)" + shapes.URL_PASSWORD_GRAMMAR + "(?=@)",
+            worker_transcript.URL_USERINFO_RE.pattern,
+        )
+
+    def test_url_userinfo_masks_a_password_holding_json_escapes(self):
+        def mask(text):
+            return worker_transcript.URL_USERINFO_RE.sub(lambda m: m.group(1) + MARKER, text)
+
+        # Go writes `&` as \u0026; any encoder writes `"` and `\` as \" and \\.
+        for password in ("hunt&er2xx", 'hunt"er2xx', "hunt\\er2xx", "p<w>rd12"):
+            for user in ("admin", "ad&min"):
+                text = json.dumps({"url": f"postgres://{user}:{password}@db/x"})
+                text = text.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+                with self.subTest(password=password, user=user):
+                    self.assertEqual({"url": f"postgres://{user}:{MARKER}@db/x"}, json.loads(mask(text)))
+        # A control escape stops it, as its whitespace does, and `\"` sits in
+        # the password only; a backslash that starts no escape stops it too.
+        for text in (
+            '{"a":"https://host:8443\\nnext@y"}',
+            '{"a":"https://u\\":\\"pw@h"}',
+            '{"a":"https://u:p\\tw@h"}',
+            "https://u:p\\qw@h",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(text, mask(text))
 
     def test_a_flag_after_an_even_backslash_run_starts_a_word(self):
         # The fold joins `a\\ --password` into one token, where bash reads the

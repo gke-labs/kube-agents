@@ -223,8 +223,7 @@ class CredentialShapesTest(unittest.TestCase):
 
     def test_a_url_password_holding_json_escapes_is_redacted_in_tool_output(self) -> None:
         # Go writes `&` in a password as \\u0026; any encoder writes `"` and `\\`
-        # as \\" and \\\\. The log form's classes keep a backslash out, and so
-        # does the log form still.
+        # as \\" and \\\\. The log form reads them too (#7129).
         for password in ("hunt&er2xx", 'hunt"er2xx', "hunt\\er2xx", "p<w>rd12"):
             for user in ("admin", "ad&min"):
                 url = f"postgres://{user}:{password}@db/x"
@@ -233,10 +232,22 @@ class CredentialShapesTest(unittest.TestCase):
                     out, count = cs.redact_tool_output_counted(text)
                     self.assertEqual(1, count, out)
                     self.assertEqual({"url": f"{cs.REDACTED}db/x"}, json.loads(out))
-        self.assertEqual(
-            '{"url": "postgres://admin:hunt\\u0026er2xx@db/x"}',
-            cs.redact('{"url": "postgres://admin:hunt\\u0026er2xx@db/x"}'),
-        )
+                    self.assertEqual({"url": f"{cs.REDACTED}db/x"}, json.loads(cs.redact(text)))
+                    self.assertEqual(cs.URL_PASSWORD_SHAPE_NAME, cs.find_credential_shape(text))
+
+    def test_the_log_form_url_password_stops_where_the_chart_redactor_does(self) -> None:
+        # #7101's grammar: a control escape stops a match as its whitespace
+        # does, and `\\"` may sit in the password but not the user, so neither
+        # runs across a line or a closing quote to a later `@`.
+        for text in (
+            '{"a":"https://host:8443\\nnext@y"}',
+            '{"a":"https://u\\":\\"pw@h"}',
+            '{"a":"https://u:p\\tw@h"}',
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(text, cs.redact(text))
+        # A lone backslash that starts no JSON escape stops it too.
+        self.assertEqual("https://u:p\\qw@h", cs.redact("https://u:p\\qw@h"))
 
     def test_a_url_after_a_json_escape_leaves_the_escape_whole(self) -> None:
         text = '{"v": "x\\nhttps://u:pw12345@h", "w": "\\u0041ftp://u:pw12345@h"}'
