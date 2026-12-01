@@ -223,6 +223,19 @@ func TestProfileWorkerGitopsStateDropsUserinfo(t *testing.T) {
 	if got, ok := profileWorkerRepoValue("git@gitlab.example.com:team/app.git"); !ok || got != "https://gitlab.example.com/team/app" {
 		t.Errorf("an scp remote = %q, %v; want it rebuilt with its host", got, ok)
 	}
+	for _, unusable := range []string{`[{"url":"https://github.com/acme/fleet"}]`, `[{"type":"github"}]`, `[null]`, `[{"type":" ","url":" "}]`} {
+		if got, ok := profileWorkerManagedRepos(unusable); ok {
+			t.Errorf("%s, whose entries are all unusable, rendered %q; want refused, so the worker gets the marker", unusable, got)
+		}
+	}
+	if got, ok := profileWorkerManagedRepos(`[{"type":"github"},{"type":"github","url":"https://github.com/acme/fleet"}]`); !ok || got != `[{"type":"github","url":"https://github.com/acme/fleet"}]` {
+		t.Errorf("a blank entry beside a usable one = %q, %v; want the usable one, as the mount's reader reads it", got, ok)
+	}
+	for _, empty := range []string{"", "[]", " [] "} {
+		if got, ok := profileWorkerManagedRepos(empty); !ok || got != "" {
+			t.Errorf("%q = %q, %v; want empty and accepted (no forge)", empty, got, ok)
+		}
+	}
 	if got, ok := profileWorkerManagedRepos(""); !ok || got != "" {
 		t.Errorf("an empty list = %q, %v; want empty and accepted", got, ok)
 	}

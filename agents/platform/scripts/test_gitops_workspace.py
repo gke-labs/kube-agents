@@ -1245,7 +1245,7 @@ class TestStateFromEnv(WorkspaceTestCase):
         # The operator renders this text (profileWorkerUnusableRepos) for a
         # managed_repos value it can't use; the reader refuses it the way it
         # refuses an unusable value on the mount.
-        marker = "unusable: see the PlatformAgent's GitOps condition"
+        marker = "unusable: the operator could not use managed_repos from the gitops-state ConfigMap"
         with patch.dict(os.environ, {"GITOPS_STATE_MANAGED_REPOS": marker}), \
                 patch.dict(sys.modules, {"github_token_refresh": self.cwd_origin}), \
                 patch("subprocess.run") as run:

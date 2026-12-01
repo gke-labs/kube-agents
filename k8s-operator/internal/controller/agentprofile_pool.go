@@ -197,12 +197,13 @@ func (r *PlatformAgentReconciler) profileWorkerGitopsState(ctx context.Context, 
 		case gitopsStateManagedReposKey:
 			clean, ok := profileWorkerManagedRepos(v)
 			if !ok {
-				// A list the operator can't use is already reported on the
-				// agent (GitOps disabled), and its text could carry anything,
-				// so it isn't copied into a pod spec. A marker that parses as
-				// no list stands in for it: the worker's reader then fails the
-				// way it does on the mount ("holds a value this image cannot
-				// use") rather than reading no forge.
+				// A list the operator can't use (one that doesn't parse, which
+				// the agent also reports as CorruptManagedRepos, or one with
+				// no usable entry or an entry it can't rebuild) could carry
+				// anything, so it isn't copied into a pod spec. A marker that
+				// parses as no list stands in for it: the worker's reader then
+				// fails the way it does on the mount ("holds a value this
+				// image cannot use") rather than reading no forge.
 				out[k.key] = profileWorkerUnusableRepos
 				continue
 			}
@@ -230,6 +231,14 @@ func profileWorkerManagedRepos(raw string) (string, bool) {
 		return "", false
 	}
 	if len(entries) == 0 {
+		// An empty list registers no repository (no forge). A list with
+		// entries of which none is usable (a blank type or url, a null) is
+		// not empty: the mount's reader refuses it, so the worker gets the
+		// marker, never the no-forge answer.
+		var items []json.RawMessage
+		if err := json.Unmarshal([]byte(strings.TrimSpace(raw)), &items); err == nil && len(items) > 0 {
+			return "", false
+		}
 		return "", true
 	}
 	clean := make([]agentv1alpha1.ManagedRepoEntry, 0, len(entries))
@@ -278,7 +287,7 @@ func profileWorkerGitOpsRepo(raw string) (string, bool) {
 // profileWorkerUnusableRepos stands in for a managed_repos value the operator
 // can't use: text that parses as no list, so the worker's reader refuses it as
 // it refuses an unusable value on the mount.
-const profileWorkerUnusableRepos = "unusable: see the PlatformAgent's GitOps condition"
+const profileWorkerUnusableRepos = "unusable: the operator could not use managed_repos from the gitops-state ConfigMap"
 
 // profileWorkerRepoValue is one repository value with any userinfo dropped: a
 // value naming a host (a URL, an scp remote) rebuilt as https://host/path,
