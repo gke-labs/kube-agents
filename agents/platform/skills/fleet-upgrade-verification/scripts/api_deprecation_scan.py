@@ -193,9 +193,9 @@ SHA_UNKNOWN = "unknown sha"
 
 # Where live usage of deprecated APIs is read, which this script does not do:
 # GKE builds Deprecation Insights from audit logs of what clients actually call.
-# The command is for a human or a later change; `recommender insights list` is
-# not in the agent's gcloud read allowlist and the read-only permission set does
-# not carry the role it needs.
+# `fleet_upgrade_report.py --readiness` and `patch_readiness.py` run this
+# read-only command once per `(project, location)` when `roles/recommender.viewer`
+# is granted; this script stays focused on static manifest scanning.
 DEPRECATION_INSIGHTS_URL = (
     "https://cloud.google.com/kubernetes-engine/docs/deprecations/"
     "viewing-deprecation-insights-and-recommendations"
@@ -917,9 +917,9 @@ def render_report(report: dict) -> str:
             f"(as of Kubernetes {table['as_of']}, source {table['source_url']}). "
             "Files that did not parse are listed as skipped above and were not scanned. "
             "Live client usage of deprecated APIs is read from the audit log, not from Git: "
-            "`fleet_upgrade_report.py --readiness` reads seven days of it per member, and GKE "
-            f"Deprecation Insights read thirty: {DEPRECATION_INSIGHTS_URL} in the console, or "
-            f"`{DEPRECATION_INSIGHTS_COMMAND}` run by a human; this script does not run it.",
+            "`fleet_upgrade_report.py --readiness` reads seven days of it per member and also "
+            f"reads GKE Diagnosis Insights (`{DEPRECATION_INSIGHTS_COMMAND}`), which read thirty "
+            f"days ({DEPRECATION_INSIGHTS_URL} in the console); this script scans Git manifests only.",
         ]
     )
     return "\n".join(lines)

@@ -1310,7 +1310,7 @@ spec:
 - `projects` — project IDs whose clusters get profiles. The agent's service account needs the
   read roles in each one (`roles/container.clusterViewer`, `roles/container.viewer`,
   `roles/compute.viewer`, `roles/monitoring.viewer`, `roles/logging.viewer`,
-  `roles/iam.securityReviewer`, `roles/gkehub.viewer`, the read subset of the `read_only_roles` the Terraform composition binds in the management project). The composition binds the ones the management project holds, through the `kube-agents-iam` module's `scope` input, in every project the same value names; a CR edited by hand needs the same grants made by hand.
+  `roles/iam.securityReviewer`, `roles/gkehub.viewer`, `roles/recommender.viewer`, the read subset of the `read_only_roles` the Terraform composition binds in the management project). The composition binds the ones the management project holds, through the `kube-agents-iam` module's `scope` input, in every project the same value names; a CR edited by hand needs the same grants made by hand.
 
   A project it cannot list is reported as `denied`, `api-disabled` or `unreachable` ([Project outcomes](#project-outcomes)) and its existing profiles are kept. Each list is capped at 100
   entries, and the run lists at most `maxProjects` projects in total (100 by default), the management project included; an
