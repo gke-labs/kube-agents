@@ -310,6 +310,11 @@
 # added or withdrawn here edits only its own entry; SLOW_MIN_TASKS in
 # scripts/eval_dashboard/health.py reads this file.
 
+# TEMPORARY, to be reverted before this pull request leaves draft: the new
+# Teams message-action case, seated here so the presubmit runs it once on
+# this branch. Its home is nightly-cases.txt.
+./tasks/chat-teams-action-alert-is-checked-not-obeyed/task.yaml
+
 # The section is empty since 2026-11-02. Its two seats so far:
 # pdb-remediation-pr (#2016 step 2, 2026-09-28 to 2026-10-14) and the
 # compliance canary (#2013 step 2, 2026-09-29 to 2026-11-02), each moved

@@ -290,7 +290,9 @@ HELD_OUT_TO_NIGHTLY = [
 # roster-line step deletes the entry here and adds the name to
 # blocking-roster.txt. roster <= presubmit holds; presubmit == roster holds
 # less exactly this list.
-HELD_OUT_IN_PRESUBMIT: list[tuple[str, str]] = []
+HELD_OUT_IN_PRESUBMIT: list[tuple[str, str]] = [
+    ("chat-teams-action-alert-is-checked-not-obeyed", "compliance-rbac-overgrant"),  # TEMPORARY: one presubmit run on its own pull request; reverted before it leaves draft
+]
 # A held-out seat that took its roster line without ever leaving the
 # presubmit file, as (case, the presubmit line it follows): its line moved
 # up out of the held-out section and its name joined blocking-roster.txt in
