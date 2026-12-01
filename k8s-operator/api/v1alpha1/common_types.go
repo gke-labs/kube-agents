@@ -2909,6 +2909,7 @@ type AgentSpec struct {
 // broker's policy limits no egress. With a proxy set here, literal proxy
 // entries in spec.deployment.env reach neither the broker nor the gateway.
 // +kubebuilder:validation:XValidation:rule="has(self.httpProxy) || has(self.httpsProxy)",message="spec.proxy names no proxy: set httpsProxy, httpProxy or both"
+// +kubebuilder:validation:XValidation:rule="!has(self.caBundleRef) || has(self.httpsProxy)",message="spec.proxy.caBundleRef needs spec.proxy.httpsProxy: the bundle is for a proxy that re-signs HTTPS"
 type ProxySpec struct {
 	// HTTPProxy is the proxy for plain HTTP requests, as HTTP_PROXY takes it:
 	// a URL with a host and no path, such as http://proxy.corp.example:3128.
@@ -2947,6 +2948,39 @@ type ProxySpec struct {
 	// +kubebuilder:validation:MaxItems=8
 	// +optional
 	Egress []EgressRule `json:"egress,omitempty"`
+
+	// CABundleRef names the CA certificates of a proxy that re-signs HTTPS.
+	// The credential broker, the A2A gateway and the Teams inbound receiver
+	// trust them beside the public CAs for every request they make out of the
+	// cluster, and the chart does the same for LiteLLM. The agent container
+	// gets nothing. It needs httpsProxy.
+	// +optional
+	CABundleRef *ProxyCABundleRef `json:"caBundleRef,omitempty"`
+}
+
+// ProxyCABundleRef names the Secret key that holds the CA certificates of a
+// proxy that re-signs HTTPS. Whoever holds the private key of a CA in it can
+// answer for any host to the pods that trust it. A CA certificate is public,
+// but it is kept in a Secret for its integrity, as ForgeCABundleRef's is:
+// changing it then needs the same rights as changing the token Secrets.
+//
+// The key rule is ForgeCABundleRef's.
+// +kubebuilder:validation:XValidation:rule="!has(self.key) || !(self.key == '.' || self.key.startsWith('..'))",message="caBundleRef.key may not be . or start with .."
+type ProxyCABundleRef struct {
+	// Name is the Secret's name, in the PlatformAgent's namespace: a
+	// lowercase DNS subdomain.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	Name string `json:"name"`
+
+	// Key is the Secret key that holds the PEM certificates. Defaults to
+	// "ca.crt".
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[-._a-zA-Z0-9]+$`
+	// +kubebuilder:default="ca.crt"
+	// +optional
+	Key string `json:"key,omitempty"`
 }
 
 type DeploymentStatus struct {
@@ -3796,7 +3830,8 @@ type AgentUsageStatus struct {
 	// person's last message ages out of the window. A 0 is a reading. Absent
 	// until the first reading, after two polls in a row without one, while a
 	// chat platform the install enables is served through Hermes (Microsoft
-	// Teams, unless the operator arms the gateway's Teams backend), and
+	// Teams on the Hermes path: spec.integration.teams.backend: hermes, or the
+	// operator's A2A_TEAMS_BACKEND=false with no backend named), and
 	// while the served CRD
 	// predates the field. Moves neither LastActiveTime nor
 	// LastHumanActiveTime.

@@ -280,6 +280,8 @@ GCLOUD_CONFINED_COMMANDS: dict[tuple[str, ...], str] = {
     ("monitoring", "policies", "list"): NAMES_BY_FLAG,
     ("projects", "describe"): NAMES_BY_POSITIONAL,
     ("projects", "get-iam-policy"): NAMES_BY_POSITIONAL,
+    ("recommender", "insights", "list"): NAMES_BY_FLAG,
+    ("recommender", "recommendations", "list"): NAMES_BY_FLAG,
 }
 _LONGEST_CONFINED_COMMAND = max(len(key) for key in GCLOUD_CONFINED_COMMANDS)
 

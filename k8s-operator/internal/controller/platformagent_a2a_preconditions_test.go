@@ -40,6 +40,7 @@ func everyRenderedRole(agent *agentv1alpha1.PlatformAgent) []renderedRole {
 		{"buildCredentialBrokerTokenReviewRole", buildCredentialBrokerTokenReviewRole(agent).Rules},
 		{"buildCredentialBrokerPodReadRole", buildCredentialBrokerPodReadRole(agent, agent.Namespace).Rules},
 		{"buildKubeProxyPodReadRole", buildKubeProxyPodReadRole(agent).Rules},
+		{"buildKubeProxyProfilePodReadRole", buildKubeProxyProfilePodReadRole(agent).Rules},
 		{"buildMinimalPlatformRole", buildMinimalPlatformRole(agent).Rules},
 		{"buildMinimalPlatformRoleWithSecrets", buildMinimalPlatformRoleWithSecrets(agent, true).Rules},
 		{"buildPlatformLocalRole", buildPlatformLocalRole(agent).Rules},
