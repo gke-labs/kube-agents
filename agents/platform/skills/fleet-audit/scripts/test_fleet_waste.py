@@ -10318,5 +10318,84 @@ class RecommenderCorroborationTest(unittest.TestCase):
         self.assertEqual([u["name"] for u in uncovered], [other_rec["name"]])
         self.assertNotIn(fw.ROLLUP_FAMILY_MEMBERS_KEY, cluster_entry["candidates"][0])
 
+    def test_k8s_plural_uris_for_jobs_cronjobs_and_pods_corroborate_label_and_deduplicate(self):
+        """`jobs`, `cronjobs`, and `pods` targetResources URIs normalize to singular kinds."""
+        base_cluster = "//container.googleapis.com/projects/123/locations/us-central1/clusters/c1"
+        cases = [
+            ("batch", "jobs", "Job", "nightly-etl"),
+            ("batch", "cronjobs", "CronJob", "hourly-sync"),
+            ("core", "pods", "Pod", "standalone-worker"),
+        ]
+        # 1. Corroboration matching via targetResources URI (without targetWorkloads).
+        for group, plural, kind, name in cases:
+            uri = f"{base_cluster}/k8s/namespaces/prod/{group}/{plural}/{name}"
+            rec = {
+                "name": f"projects/123/locations/us-central1/recommenders/google.container.DiagnosisRecommender/recommendations/rec-{plural}",
+                "recommenderSubtype": "WORKLOAD_RIGHTSIZING",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-11, 0),
+                "targetResources": [uri],
+                "content": {
+                    "overview": {
+                        "targetClusters": [{"clusterUri": base_cluster}],
+                    },
+                },
+            }
+            cluster_entry = {
+                "name": "acme/c1",
+                "project": "acme",
+                "location": "us-central1",
+                "outcome": "collected",
+                "candidates": [
+                    {
+                        "check": "overrequest",
+                        "namespace": "prod",
+                        "object": f"{kind}/{name}",
+                        "summary": f"{kind}/{name} over-requested",
+                    }
+                ],
+            }
+            uncovered = fw.enrich_manifest_with_recommender(
+                [cluster_entry], [], run=lambda argv, r=rec, **kw: run_of(0, json.dumps([r]))
+            )
+            corr = cluster_entry["candidates"][0].get(fw.RECOMMENDER_CORROBORATION_KEY)
+            self.assertIsNotNone(corr, f"{plural} URI failed to corroborate {kind}/{name}")
+            self.assertEqual(corr["recommendation"], rec["name"])
+            self.assertEqual(uncovered, [])
+
+            # 2. Uncovered target labels use singular CamelCase kinds.
+            empty_cluster = {
+                "name": "acme/c1",
+                "project": "acme",
+                "location": "us-central1",
+                "outcome": "collected",
+                "candidates": [],
+            }
+            uncovered_only = fw.enrich_manifest_with_recommender(
+                [empty_cluster], [], run=lambda argv, r=rec, **kw: run_of(0, json.dumps([r]))
+            )
+            self.assertEqual(len(uncovered_only), 1)
+            self.assertEqual(uncovered_only[0]["target"], f"{kind}/prod/{name}")
+
+        # 3. Recommendation with both targetWorkloads and plural URI deduplicates to one tuple.
+        for group, plural, kind, name in cases:
+            uri = f"{base_cluster}/k8s/namespaces/prod/{group}/{plural}/{name}"
+            both_rec = {
+                "targetResources": [uri],
+                "content": {
+                    "overview": {
+                        "targetWorkloads": [
+                            {
+                                "kubernetesNamespace": "prod",
+                                "workloadType": kind,
+                                "workloadName": name,
+                            }
+                        ]
+                    },
+                },
+            }
+            self.assertEqual(fw._rec_workloads(both_rec), {("prod", kind.lower(), name)})
+
+
 if __name__ == "__main__":
     unittest.main()

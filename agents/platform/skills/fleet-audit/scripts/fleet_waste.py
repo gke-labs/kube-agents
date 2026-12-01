@@ -793,12 +793,12 @@ RECOMMENDER_K8S_PLURAL_TO_KIND = {
     "statefulsets": "StatefulSet",
     "daemonsets": "DaemonSet",
     "replicasets": "ReplicaSet",
+    "cronjobs": "CronJob",
+    "jobs": "Job",
+    "pods": "Pod",
 }
 RECOMMENDER_K8S_KIND_DISPLAY = {
-    **{kind.lower(): kind for kind in RECOMMENDER_K8S_PLURAL_TO_KIND.values()},
-    "cronjob": "CronJob",
-    "job": "Job",
-    "pod": "Pod",
+    kind.lower(): kind for kind in RECOMMENDER_K8S_PLURAL_TO_KIND.values()
 }
 RECOMMENDER_NODEPOOL_URI_RE = re.compile(r"/(?:locations|zones)/([^/]+)/clusters/([^/]+)/nodePools/([^/]+)")
 RECOMMENDER_DISK_URI_RE = re.compile(r"/(?:zones|regions)/([^/]+)/disks/([^/]+)$")
