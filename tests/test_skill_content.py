@@ -598,6 +598,42 @@ class KubeDnsAutoscalingDiagnosticsTest(unittest.TestCase):
                 self.assertIn(expected, content, f"{rel} missing {expected!r}")
 
 
+    def test_cluster_skills_diagnose_boot_disk_log_rotation_stalls(self):
+        for rel in (
+            "agents/cluster/skills/workload-triage-scan/SKILL.md",
+            "agents/cluster/persona/skills/workload-triage-scan/SKILL.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            for expected in (
+                "NodeHasDiskPressure",
+                "EvictionThresholdMet",
+                "FreeDiskSpaceFailed",
+                "Failed to rotate log for container",
+                "no space left on device",
+                "pod-crashloop-oom",
+            ):
+                self.assertIn(expected, content, f"{rel} missing {expected!r}")
+
+        for rel in (
+            "agents/cluster/skills/pod-crashloop-oom/SKILL.md",
+            "agents/cluster/persona/skills/pod-crashloop-oom/SKILL.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            for expected in (
+                "Failed to rotate log for container",
+                "no space left on device",
+                "gcloud container node-pools describe",
+                "pd-standard",
+                "0.12 MB/s",
+                "0.75",
+                "pd-balanced",
+                "hyperdisk-balanced",
+                "containerLogMaxSize",
+                "containerLogMaxFiles",
+            ):
+                self.assertIn(expected, content, f"{rel} missing {expected!r}")
+
+
 class WorkloadScalingVpaUnownedPodsAndSwapTest(unittest.TestCase):
     """Pins #5738 VPA targetRef unowned-Pod and GKE node swap (KEP-2400) guidance across platform and cluster skills."""
 
