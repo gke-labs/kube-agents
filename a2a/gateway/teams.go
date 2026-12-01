@@ -133,6 +133,10 @@ const (
 	// passthrough relays. The broker writes the query and answers member
 	// ids only.
 	teamsMembersSuffix = "/pagedmembers"
+	// The keys of the envelope a passthrough call posts to the broker.
+	teamsEnvelopeServiceURLKey = "serviceUrl"
+	teamsEnvelopeEndpointKey   = "endpoint"
+	teamsEnvelopeMethodKey     = "method"
 	// teamsBotIDPrefix starts a bot's Bot Framework id; a person's is "29:…".
 	teamsBotIDPrefix = "28:"
 	// teamsCardContentType is an Adaptive Card attachment's content type.
@@ -1027,9 +1031,9 @@ func (a *TeamsAdapter) Roster(conversation string) ([]string, bool, error) {
 	}
 	endpoint := teamsConversationsPath + convID + teamsMembersSuffix
 	payload, err := json.Marshal(map[string]any{
-		"serviceUrl": a.serviceURLFor(keyed),
-		"endpoint":   endpoint,
-		"method":     http.MethodGet,
+		teamsEnvelopeServiceURLKey: a.serviceURLFor(keyed),
+		teamsEnvelopeEndpointKey:   endpoint,
+		teamsEnvelopeMethodKey:     http.MethodGet,
 	})
 	if err != nil {
 		return nil, false, fmt.Errorf("teams: encoding the members read: %w", err)
@@ -1046,7 +1050,8 @@ func (a *TeamsAdapter) Roster(conversation string) ([]string, bool, error) {
 				ID          string `json:"id"`
 				AadObjectID string `json:"aadObjectId"`
 			} `json:"members"`
-			More bool `json:"more"`
+			// A pointer: an answer without the flag is not a complete list.
+			More *bool `json:"more"`
 		} `json:"response"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
@@ -1066,7 +1071,7 @@ func (a *TeamsAdapter) Roster(conversation string) ([]string, bool, error) {
 			ids = append(ids, id)
 		}
 	}
-	return ids, !body.Response.More, nil
+	return ids, body.Response.More != nil && !*body.Response.More, nil
 }
 
 // OpenDirect opens the personal chat between the bot and one person and

@@ -3271,8 +3271,10 @@ thread token and reads the channel. Each member is named as an inbound message n
 (the object id, or the Bot Framework id when `allowedUsers` names that one), so a member who is
 also the requester hashes to the same pseudonym; a bot's id (`28:…`) is left out. Complete only
 when the broker reports no further page: past a page the roster reports incomplete rather than
-paging, as on Slack and Google Chat. A read the broker refuses or Microsoft fails is an error, and
-the gateway snapshots the requester alone.
+paging, as on Slack and Google Chat, and an answer without the more flag is recorded as incomplete.
+A read the broker refuses or Microsoft fails is an error, and so is a relay answer with no member
+list. The read has its own 5-second limit; past it, as on any error, the gateway snapshots the
+requester alone and the turn goes on.
 
 `OpenDirect` opens the personal chat between the bot and
 one person through Bot Framework's Create Conversation, which the passthrough admits in one

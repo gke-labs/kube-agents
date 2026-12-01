@@ -23891,6 +23891,17 @@ class TeamsRelayTest(unittest.TestCase):
                         "https://smba.trafficmanager.net/teams/v3/conversations/19:abc@thread.tacv2/pagedmembers?pageSize=100",
                     )
                     self.assertIsNone(sent.data)
+            for conversation in ("19:abc@thread.tacv2", "a:1Uxx_-Abc", "19:meeting_Abc@thread.v2"):
+                with self.subTest(conversation=conversation):
+                    relay.api_call(
+                        service_url="https://smba.trafficmanager.net/teams/",
+                        path=f"v3/conversations/{conversation}/pagedmembers",
+                        method="GET",
+                    )
+                    self.assertEqual(
+                        mock_open.call_args.args[0].full_url,
+                        f"https://smba.trafficmanager.net/teams/v3/conversations/{conversation}/pagedmembers?pageSize=100",
+                    )
 
     def test_teams_relay_cuts_the_members_answer_down_to_ids_and_a_more_flag(self):
         """Names, emails, UPNs, roles and the tenant stay in the broker; the
@@ -23965,6 +23976,11 @@ class TeamsRelayTest(unittest.TestCase):
             ("v3/conversations/19:a\x00bc/pagedmembers", "GET", None),
             ("v3/conversations/19:a\x1fbc/pagedmembers", "GET", None),
             ("v3/conversations/19:a\x7fbc/pagedmembers", "GET", None),
+            ("v3/conversations/19:é/pagedmembers", "GET", None),
+            ("v3/conversations/19:a\xa0bc/pagedmembers", "GET", None),
+            ("v3/conversations/19:a\x85bc/pagedmembers", "GET", None),
+            # The Kelvin sign folds to an ASCII k under IGNORECASE.
+            ("v3/conversations/19:a\u212abc/pagedmembers", "GET", None),
             ("v3/conversations/./pagedmembers", "GET", None),
             ("v3/conversations/../pagedmembers", "GET", None),
             ("v3/conversations/19:abc/../19:other/pagedmembers", "GET", None),

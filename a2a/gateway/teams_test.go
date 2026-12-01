@@ -794,6 +794,18 @@ func TestTeamsRosterIsIncompleteWhenThereAreMoreMembers(t *testing.T) {
 	}
 }
 
+// A relay answer that names members and carries no more flag is not known to
+// be the whole list: the members are returned and the roster is incomplete.
+func TestTeamsRosterWithoutTheMoreFlagIsIncomplete(t *testing.T) {
+	relay := newFakeTeamsRelay(t, nil)
+	relay.members = map[string]any{"members": []map[string]any{{"id": "29:1abc", "aadObjectId": testTeamsUser}}}
+	a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
+	ids, complete, err := a.Roster(teamsConversationID(testTeamsDM))
+	if err != nil || complete || !slices.Equal(ids, []string{testTeamsUser}) {
+		t.Fatalf("roster: %v complete=%v err=%v", ids, complete, err)
+	}
+}
+
 // A channel thread's key names the channel's members: the thread token is
 // not in the path, and the call goes to the service URL the thread's
 // activities named.
