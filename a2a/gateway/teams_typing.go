@@ -34,7 +34,9 @@ import (
 // after a task ends, in case the mark settles just behind it.
 //
 // All of these calls arrive under the session lock, so they only record
-// and return; one loop per conversation posts a `typing` activity through
+// and return, but for one post: a message action's line naming who asked,
+// which TaskStarted makes itself so that it lands ahead of the task's first
+// post (teams_shortcut.go). One loop per conversation posts a `typing` activity through
 // the broker's passthrough every teamsTypingInterval until the ask is no
 // longer open or teamsTypingMax has passed since the ask opened, the newest
 // task started or ended, or the adapter last posted or edited a message

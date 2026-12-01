@@ -101,6 +101,9 @@ on:
       # message action to the id the Teams adapter serves, read from this
       # file across the module line, so a manifest-only edit has to run it.
       - "docs/samples/teams-manifest.json"
+      # The same test file holds the Teams message action's ask to the prompt
+      # of the eval case that grades the agent's reading of it.
+      - "bench/tasks/chat-teams-action-alert-is-checked-not-obeyed/**"
   workflow_dispatch:
 
 # A re-push supersedes this pull request's earlier run instead of stacking a
@@ -181,6 +184,7 @@ jobs:
               - "tests/conformance/chat-ux/**"
               - "tests/conformance/fixtures/credential-shapes.json"
               - "docs/samples/teams-manifest.json"
+              - "bench/tasks/chat-teams-action-alert-is-checked-not-obeyed/**"
 
       # setup-go's own cache is off, because it saves only when the whole job
       # succeeds and only to the ref it ran on. A pull request's entry is
