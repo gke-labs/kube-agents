@@ -324,7 +324,8 @@ structured confirm started, or its child or wake) is refused from every door (ru
 told to stop the task and confirm again. That covers an `input-required` answer and a choice
 click too, since both arrive as steers. A steer into a running task whose grant carries the
 `interactive` run claim (a person's own profile turn, #5624) from anyone but that task's
-requester is refused too (rule `steer-not-requester`), whatever their tier: it is not published,
+requester is refused too (rule `steer-not-requester`), whatever their tier, and so is a steer into
+any task below such a turn (its owner is copied down the chain as each task is minted): it is not published,
 its author is not recorded, and the room is told only the requester can add to it.
 
 **The busy notice.** The gateway tells a person when their turn is going to wait, on the
