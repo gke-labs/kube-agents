@@ -341,6 +341,7 @@ SKILL_GROUPS: dict[str, list[str]] = {
     "Meta": [
         "alert-history",
         "chat-delivery",
+        "cron-runs",
         "decision-memory",
         "first-run-report",
         "fleet-audit",

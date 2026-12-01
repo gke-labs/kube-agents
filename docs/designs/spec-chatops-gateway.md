@@ -322,7 +322,11 @@ target is not reachable from here. A steer into a running task that holds `Chang
 structured confirm started, or its child or wake) is refused from every door (rule
 `steer-change-requested`): it is not published, its author is not recorded, and the room is
 told to stop the task and confirm again. That covers an `input-required` answer and a choice
-click too, since both arrive as steers.
+click too, since both arrive as steers. A steer into a running task whose grant carries the
+`interactive` run claim (a person's own profile turn, #5624) from anyone but that task's
+requester is refused too (rule `steer-not-requester`), whatever their tier, and so is a steer into
+any task below such a turn (its owner is copied down the chain as each task is minted): it is not published,
+its author is not recorded, and the room is told only the requester can add to it.
 
 **The busy notice.** The gateway tells a person when their turn is going to wait, on the
 turn's own status line. Once a fixed-route turn's task is on the bus, the gateway counts the
@@ -734,7 +738,7 @@ link in the mint's own write, the refusal in its own - so neither path runs a re
 child's result is already posted, so it tells the session to reply with what it means rather than
 repeat it; to a program behind a door, which sees only the wake's reply, it asks for the whole
 answer. Either way it says to state plainly when the child failed or reports more work still
-running. When the child handed its work to kanban cards, a line after the header says a Cluster Agent card's report posts into the conversation on its own (#3258). Two signals count: the terminal's chat mark with `ask` set and no `settle` (Slack with `KAGE_SLACK_UX` on), and the `handoff` artifact (spec-a2a-payloads), which the bridge's API executor publishes on any recorded route, Google Chat and Slack with the flag off included. Since #6861 a session wake may delegate again, within the depth bound. The gateway grants it only when the wake is in a session's chain and not below a schedule, its depth is under `A2A_DELEGATION_DEPTH_MAX`, and no Cluster Agent card report is still to come. The grant is `delegate: true` on the wake's `via`, which only the gateway can publish. A pod spawned for a granted wake gets the delegate tool, and a pod that serves every turn keeps it for that task. The granted wake's guide says not to delegate again for anything the result says is still running or will follow, only for a different next step, such as a change the result didn't make. Every other wake runs without the tool: a pod spawned for one gets `A2A_DELEGATE_TOOL=off` from the spawner, and a pod that serves every turn turns it off for any task whose `via` lacks the grant. Its guide says it can't delegate on this turn, and the gateway refuses a delegation from it anyway (`delegation.wake`). A wake that could delegate on any interim answer such as "still checking, the results will post here" asked again, and each ask woke another pod until the depth bound refused, with nothing answered (#2819). A wake's delegations are held to the depth and width bounds like any turn's. A message the person sends while the wake runs steers the wake like any other running turn. A question sent after the wake answers is a new human turn and has the tool.
+running. When the child handed its work to kanban cards, a line after the header says a Cluster Agent card's report posts into the conversation on its own (#3258). Two signals count: the terminal's chat mark with `ask` set and no `settle` (Slack with `KAGE_SLACK_UX` on), and the `handoff` artifact (spec-a2a-payloads), which the bridge's API executor publishes on any recorded route, Google Chat and Slack with the flag off included. Since #6861 a session wake may delegate again, within the depth bound. The gateway grants it only when the wake is in a session's chain and not below a schedule, its depth is under `A2A_DELEGATION_DEPTH_MAX`, and no Cluster Agent card report is still to come. The grant is `delegate: true` on the wake's `via`, which only the gateway can publish. A pod spawned for a granted wake gets the delegate tool, and a pod that serves every turn keeps it for that task. A granted wake delegates only to an agent profile: a delegation to `platform` from a wake is refused (`delegation.target`), its delegate-targets list leaves `platform` out, and a change the person still needs is theirs to ask for on their own turn. The granted wake's guide says not to delegate again for anything the result says is still running or will follow, only for a different read, and to name any change still needed rather than ask for it. Every other wake runs without the tool: a pod spawned for one gets `A2A_DELEGATE_TOOL=off` from the spawner, and a pod that serves every turn turns it off for any task whose `via` lacks the grant. Its guide says it can't delegate on this turn, and the gateway refuses a delegation from it anyway (`delegation.wake`). A wake that could delegate on any interim answer such as "still checking, the results will post here" asked again, and each ask woke another pod until the depth bound refused, with nothing answered (#2819). A wake's delegations are held to the depth and width bounds like any turn's. A message the person sends while the wake runs steers the wake like any other running turn. A question sent after the wake answers is a new human turn and has the tool.
 
 **To a program behind a door, the chain is one task.** A caller through the A2A door (or the
 inject door) submitted one task, so the gateway tells the adapter's task observers about the chain
@@ -1632,7 +1636,9 @@ task id. The door also dedupes an accepted POST on that id, bounded like the Goo
 redelivery set: a retry of a POST whose connection dropped carries the same body and id - by then
 `startTask` has written the active task, so an undeduped retry would be routed as a steer on it -
 and is answered with the task the first POST started, starting nothing, including a retry that
-arrives while the first turn is still in flight. The id is unique per invocation, so a rerun is
+arrives while the first turn is still in flight. Past the door's memory, as across a gateway
+handover, the retry is matched through a submission key on the session record: a hash over the
+conversation, the id, the intent, the profile and the text (#7456). The id is unique per invocation, so a rerun is
 never mistaken for a retry, and each status turn of the harness's delegation wait carries its own,
 `<run>/<case>/<rep>/status-<n>`, so the dedupe does not fold it into the opening task.
 
@@ -3171,9 +3177,10 @@ turns it off with `spec.integration.googleChat.answerFeedback: false` (default `
 operator renders as `A2A_GOOGLE_CHAT_ANSWER_FEEDBACK=false` by the same rule. Either name is
 one switch for every backend the gateway holds (`AnswerFeedbackOff`); a tap or note
 click on a Google Chat message already posted is logged and acked and changes nothing.
-Teams has no CR field yet: `A2A_TEAMS_ANSWER_FEEDBACK=false` on the controller-manager Deployment
-is carried to a gateway that holds Teams under the same name (`a2aTeamsAnswerFeedbackEnvVar`),
-and is the same one switch.
+A Teams install turns it off with `spec.integration.teams.answerFeedback: false` (default `true`),
+which the operator renders as `A2A_TEAMS_ANSWER_FEEDBACK=false` on a gateway that holds Teams
+(`teamsAnswerFeedbackOff`). `A2A_TEAMS_ANSWER_FEEDBACK=false` on the controller-manager Deployment,
+the install-wide switch from before the field, renders the same. It is the same one switch.
 
 ## The Teams adapter (added 11/16)
 
@@ -3370,16 +3377,19 @@ one tries again. Teams accepts the post in every conversation and draws it only 
 live run showed the indicator in a one-to-one chat with the bot and nothing in a channel
 thread, so a channel has the line and the plan alone.
 
-The operator arms it behind its own switch, `A2A_TEAMS_BACKEND=true` on the controller-manager
-Deployment (`a2aTeamsArmed`), not on the CR alone: `spec.mode` is `next` on every stored object
-(the webhook rewrites the rest), so an arm on the mode would move every Teams install off the
-Hermes consumer, which is what customers run, on the upgrade that brings the backend. With the
-switch on and Teams enabled, the gateway gets `A2A_TEAMS_RELAY_URL` (the broker), the gates, the
+The operator arms it from the CR (`a2aTeamsArmed`): `spec.integration.teams.backend` is `gateway`
+or `hermes`, and a CR that names neither gets the gateway. The field has no schema default, since
+the API server would write one into every stored object it reads; the operator reads absent as
+`gateway`, unless it runs with `A2A_TEAMS_BACKEND=false` on the controller-manager Deployment,
+which keeps every such agent on the Hermes consumer. The field wins over the variable either way.
+Before the field, the arm was that variable set to `true`, so the upgrade that brought the backend
+moved no Teams install. With the backend armed and Teams enabled, the gateway gets
+`A2A_TEAMS_RELAY_URL` (the broker), the gates, the
 tenant and the home channel, and the relay token volume the Chat backend shares. The broker
 admits the gateway as a caller, on its ingress NetworkPolicy and by the a2a-chat audience
 (`a2aRelayCaller`, which Chat alone used to decide), and its `/v1/chat/teams/` routes admit the
 a2a-chat role beside the chat role only while the operator renders
-`CREDENTIAL_PROXY_TEAMS_A2A_CALLER=true` on the broker beside the switch (`_teams_route_roles`),
+`CREDENTIAL_PROXY_TEAMS_A2A_CALLER=true` on the broker beside the arm (`_teams_route_roles`),
 so a Chat-armed gateway on an install whose Teams stays on Hermes cannot reach that queue. The
 agent side lists `teams` among the platforms it reports
 cards back to and posts home to (`A2A_NOTIFY_CONVERSATIONS`, `A2A_NOTIFY_PLATFORM`). The Hermes

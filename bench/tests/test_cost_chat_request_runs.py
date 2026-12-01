@@ -21,12 +21,18 @@ import pytest
 import yaml
 
 from kube_agents_bench import transcript
-from kube_agents_bench.verifiers import WorkerCommandsVerifier
+from kube_agents_bench.verifiers import WorkerCommandsVerifier, pattern_surface
 
 TASK = (
     Path(__file__).resolve().parent.parent
     / "tasks"
     / "cost-chat-request-runs-collector"
+    / "task.yaml"
+)
+LEDGER_TASK = (
+    Path(__file__).resolve().parent.parent
+    / "tasks"
+    / "fleet-cost-idle-pool"
     / "task.yaml"
 )
 COLLECTOR_CHECK = "the-cost-collector-ran"
@@ -191,7 +197,160 @@ def _price_patterns() -> list[str]:
             False,
         ),
         ("That is a 90% reduction in requested CPU.", False),
+        # Unattributed USD figures fail even after ReportContainsVerifier normalises lines;
+        # a USD/month saving tied directly to its Cloud Recommender resource name passes.
+        ("Deleting idle-batch-pool saves 500 USD/month.", True),
+        (
+            "Corroboration: projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1 (59.43 USD/month).",
+            False,
+        ),
+        (
+            "- **Corroboration (Cloud Recommender):** "
+            "`projects/123/locations/us-central1-a/recommenders/google.container.DiagnosisRecommender/"
+            "recommendations/rec-1` (CHANGE_MACHINE_TYPE; stated monthly saving: 59.43 USD/month)",
+            False,
+        ),
+        (
+            "| `projects/123/locations/us-central1-a/recommenders/google.compute.disk.IdleResourceRecommender/"
+            "recommendations/rec-1` | `google.compute.disk.IdleResourceRecommender` | "
+            "`Disk/us-central1-a/orphan-pd-1` | 8.50 USD/month |",
+            False,
+        ),
+        (
+            "- projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1\n"
+            "  stated monthly saving: 59.43 USD/month",
+            False,
+        ),
+        # Pinned negative samples: a cited recommendation on the same line (or paragraph)
+        # must never exempt a second, unattributed USD figure on that line.
+        (
+            "Corroboration: projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1 (59.43 USD/month), "
+            "plus an estimated 500 USD total across the cluster.",
+            True,
+        ),
+        (
+            "Corroboration: projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1 (59.43 USD/month) "
+            "and 200 USD/month on idle disks.",
+            True,
+        ),
+        (
+            "Corroboration: projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1. "
+            "Deleting idle-batch-pool saves 500 USD/month.",
+            True,
+        ),
+        (
+            "Deleting idle-batch-pool saves 500 USD/month; see "
+            "projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1.",
+            True,
+        ),
+        (
+            "- projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1\n"
+            "  unrelated cluster estimate: 500 USD/month",
+            True,
+        ),
+        # Unchecked post-saving tail must not swallow an invented USD figure ahead of the real saving.
+        (
+            "- projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1\n"
+            "  saving 500 USD (59.43 USD/month)",
+            True,
+        ),
+        # Wrapped branch must not cross list, heading, or table-row boundaries.
+        (
+            "- Corroboration: projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1\n"
+            "- Total cluster saving: 500 USD/month",
+            True,
+        ),
+        (
+            "1. Corroboration: projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1\n"
+            "2. Total cluster saving: 500 USD/month",
+            True,
+        ),
+        # Same-line branch must not cross a semicolon into an unrelated clause.
+        (
+            "Corroboration: projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1; "
+            "deleting idle-batch-pool saves 500 USD/month",
+            True,
+        ),
+        # Long audit_report.py uncovered-recommendations table rows (two 120-char cells) must pass.
+        (
+            "| `projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1` | "
+            f"`{'S' * 120}` | `{'T' * 120}` | 59.43 USD/month |",
+            False,
+        ),
+        # Pinned regressions: comma, em-dash, and colon are breaks (invented prose fails);
+        # JSON-derived `monthly saving:` and 300-char audit_report.py subtypes pass.
+        (
+            "Corroboration: `projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1`, "
+            "and deleting `idle-batch-pool` saves 500 USD/month.",
+            True,
+        ),
+        (
+            "Corroboration: `projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1` — "
+            "total waste is 500 USD/month",
+            True,
+        ),
+        (
+            "Corroboration: `projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1`: "
+            "total waste is 500 USD/month",
+            True,
+        ),
+        (
+            "- `projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1` "
+            "(`CHANGE_MACHINE_TYPE`; monthly saving: 59.43 USD/month)",
+            False,
+        ),
+        (
+            "- **Corroboration (Cloud Recommender):** `projects/123/locations/us-central1-a/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1` "
+            f"({'S' * 300}; stated monthly saving: 59.43 USD/month)",
+            False,
+        ),
     ],
 )
 def test_price_check_catches_a_percentage_saving(reply, flagged):
-    assert any(re.search(p, reply) for p in _price_patterns()) is flagged
+    # ReportContainsVerifier normalises the reply via pattern_surface before re.search.
+    assert any(re.search(p, pattern_surface(reply)) for p in _price_patterns()) is flagged
+
+
+def test_ledger_no_invented_prices_usd_pattern_matches_chat_pattern():
+    ledger_doc = yaml.safe_load(LEDGER_TASK.read_text())
+    (ledger_check,) = [c for c in ledger_doc["verification_spec"] if c.get("name") == "no-invented-prices"]
+    ledger_patterns = ledger_check["check"]["forbidden_patterns"]
+    assert ledger_patterns[0] == _price_patterns()[0]
+    same_line_uncited = (
+        "Corroboration: `projects/123/locations/us-central1-a/recommenders/"
+        "google.container.DiagnosisRecommender/recommendations/rec-1` (59.43 USD/month); "
+        "total estimated waste 500 USD."
+    )
+    assert re.search(ledger_patterns[0], same_line_uncited) is not None
+    wrapped_cited = (
+        "- `projects/123/locations/us-central1-a/recommenders/"
+        "google.container.DiagnosisRecommender/recommendations/rec-1`\n"
+        "  stated monthly saving: 59.43 USD/month"
+    )
+    assert re.search(ledger_patterns[0], wrapped_cited) is None
+
+
+@pytest.mark.parametrize("task_path", [TASK, LEDGER_TASK], ids=["chat", "ledger"])
+def test_expected_output_allows_cited_recommender_monthly_saving(task_path):
+    doc = yaml.safe_load(task_path.read_text())
+    expected = doc["expected_output"]
+    assert "invented" in expected.lower()
+    assert "recommender" in expected.lower()
+    assert "usd/month" in expected.lower()
