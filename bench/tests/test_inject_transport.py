@@ -5393,3 +5393,37 @@ def test_an_adopted_stream_result_has_no_chat_message() -> None:
     fold.apply(entry(2, inject.ENTRY_CHAT, text="answer", chat=_ANSWER_CHAT))
     fold.stream_result = "answer"
     assert fold.answer_chat == {}
+
+
+def test_a_split_answer_still_matches_its_chat_entry() -> None:
+    """The gateway cuts a long text into pieces, closing a code fence at the
+    cut and opening it again, so the pieces joined are not the text; each
+    piece is still part of it (gateway/text.go, chatChunks)."""
+    text = "payments-api is OOMKilled.\n\n```\nline one\nline two\n```\n\nRaise the limit."
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_POST, text="⏳ submitted…", messageId="inj-1"))
+    fold.apply(entry(3, inject.ENTRY_CHAT, text=text, chat=_ANSWER_CHAT))
+    fold.apply(entry(4, inject.ENTRY_POST, text="payments-api is OOMKilled.\n\n```\nline one\n```", messageId="inj-2"))
+    fold.apply(entry(5, inject.ENTRY_POST, text="```\nline two\n```\n\nRaise the limit.", messageId="inj-3"))
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_a_split_answer_does_not_fall_back_to_an_earlier_chat_entry() -> None:
+    """An acknowledgement's chat entry earlier in the window is not the answer's."""
+    ack = {"schema": "kube-agents.chat/v1", "headline": "Asking the cluster agent."}
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="Asking the cluster agent.", chat=ack))
+    fold.apply(entry(3, inject.ENTRY_POST, text="Asking the cluster agent.", messageId="inj-1"))
+    fold.apply(entry(4, inject.ENTRY_CHAT, text="The answer.\n\n| a | b |\n|---|---|\n| 1 | 2 |", chat=_ANSWER_CHAT))
+    fold.apply(entry(5, inject.ENTRY_POST, text="The answer.\n\n| a | b |\n|---|---|", messageId="inj-2"))
+    fold.apply(entry(6, inject.ENTRY_POST, text="| a | b |\n|---|---|\n| 1 | 2 |", messageId="inj-3"))
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_an_answer_the_door_rebuilt_cannot_say() -> None:
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_POST, text="the answer", messageId="inj-1", recovered=True))
+    assert fold.answer_chat is None

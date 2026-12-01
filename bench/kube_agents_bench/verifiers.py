@@ -4803,7 +4803,8 @@ class DelegatedToVerifier(BaseVerifier):
 
 _NO_ANSWER_CHAT_REASON = (
     "the run did not report the chat message its answer was laid out with: the record came "
-    "through a transport other than the inject door, so this check could not be evaluated"
+    "through a transport other than the inject door, or the door rebuilt the answer after a "
+    "restart and kept no chat entry, so this check could not be evaluated"
 )
 
 
@@ -4826,8 +4827,9 @@ class ReplyChatVerifier(BaseVerifier):
 
     An answer laid out with no chat message fails every check. Fails closed: a
     run that could not say (the api transport, which no CI lane uses) is
-    ``status="error"``, never a pass or a fail. A door older than the chat
-    entry records none, which reads as an answer with none.
+    ``status="error"``, never a pass or a fail, and so is an answer the door
+    rebuilt after a restart, which keeps no chat entry. A door older than the
+    chat entry records none, which reads as an answer with none.
     """
 
     type: Literal["reply_chat"]

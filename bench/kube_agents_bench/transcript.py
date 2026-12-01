@@ -134,7 +134,8 @@ class TranscriptSnapshot:
     # The chat message the answer was laid out with (kube-agents.chat/v1), as
     # the inject door recorded it (``inject_transport.Fold.answer_chat``):
     # ``{}`` when the answer had none, ``None`` when the run could not say --
-    # the api transport -- which ``reply_chat`` reports as ``status="error"``.
+    # the api transport, or an answer the door rebuilt after a restart --
+    # which ``reply_chat`` reports as ``status="error"``.
     answer_chat: dict[str, Any] | None = None
 
 
