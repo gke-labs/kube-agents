@@ -202,6 +202,19 @@ def _layout_free(text: str) -> str:
     """Text with its whitespace and backticks dropped, for matching a piece
     of a split post against the whole text it came from."""
     return _LAYOUT_NOISE.sub("", text)
+
+
+def _piece_of(piece: str, text: str) -> bool:
+    """Whether ``piece`` is a piece of ``text`` as the gateway splits one: each
+    of its lines, with whitespace and backticks dropped, inside the text so
+    dropped. Line by line, because a cut can put lines next to each other
+    that never were (a table's repeated header ahead of the rows after the
+    cut, a reopened fence); a line the cut fell inside is still part of one.
+    A piece with nothing left once dropped is no evidence either way."""
+    whole = _layout_free(text)
+    lines = [_layout_free(line) for line in piece.splitlines()]
+    lines = [line for line in lines if line]
+    return bool(whole) and bool(lines) and all(line in whole for line in lines)
 # A post or edit the door marks `report`: a relayed report (a kanban card's,
 # delivered over the inject notify route), not the turn's reply. It is kept
 # apart (`Fold.reports`) and never read into the deliverable, so a card report
@@ -1196,13 +1209,15 @@ class Fold:
         The door records a chat entry just ahead of the text posts it falls
         back to (ENTRY_CHAT). The answer's is the last chat entry in this
         task's window (every chat entry when its marker never appeared, as
-        :attr:`window_posts` reads posts) whose following posts, up to the
-        next chat entry, are its text: each one, with whitespace and
-        backticks dropped, inside the entry's text so dropped. The gateway
-        splits a long text into pieces and closes and reopens a code fence,
-        or repeats a table's header, at a cut, so the pieces joined are not
-        the text, but each piece is part of it. A notice whose text never
-        posted has no posts after it and is passed over.
+        :attr:`window_posts` reads posts) that the post right after it comes
+        from (:func:`_piece_of`). The gateway splits a long text into
+        pieces, closing and reopening a code fence at a cut, or repeating a
+        table's header ahead of the rows after one, so a piece is read line by
+        line against the text rather than whole. The posts that come from the
+        entry are the run of them right after it; a post after the run that
+        doesn't (a notice the relay posted after the answer) ends it rather
+        than counting against it. A notice whose text never posted has no post
+        from it after it, and is passed over.
 
         ``{}`` when the relay delivered nothing and the stream's result was
         adopted, since no layout was drawn; ``None`` when the answer's posts
@@ -1217,13 +1232,9 @@ class Fold:
         if any(p.get("recovered") for p in posts):
             return None
         candidates = [c for c in self.chats if c["inWindow"]] if self.saw_task_marker else self.chats
-        seqs = sorted(c["seq"] for c in self.chats)
         for chat in reversed(candidates):
-            later = [q for q in seqs if q > chat["seq"]]
-            until = later[0] if later else None
-            following = [p for p in posts if p.get("seq", -1) > chat["seq"] and (until is None or p["seq"] < until)]
-            text = _layout_free(chat["text"])
-            if following and text and all(_layout_free(p["text"]) in text for p in following):
+            after = [p for p in posts if p.get("seq", -1) > chat["seq"]]
+            if after and _piece_of(after[0]["text"], chat["text"]):
                 return dict(chat["chat"])
         return {}
 

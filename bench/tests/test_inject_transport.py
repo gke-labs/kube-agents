@@ -5427,3 +5427,27 @@ def test_an_answer_the_door_rebuilt_cannot_say() -> None:
     fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
     fold.apply(entry(2, inject.ENTRY_POST, text="the answer", messageId="inj-1", recovered=True))
     assert fold.answer_chat is None
+
+
+def test_a_cut_past_a_tables_first_row_still_matches() -> None:
+    """The gateway repeats a table's header ahead of the rows after a cut, so
+    the second piece puts the header next to row three, which the text never
+    does (gateway/text.go, tableHeadAtCut)."""
+    text = "Three nodes are NotReady.\n\n| node | state |\n|---|---|\n| n1 | NotReady |\n| n2 | NotReady |\n| n3 | NotReady |"
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text=text, chat=_ANSWER_CHAT))
+    fold.apply(entry(3, inject.ENTRY_POST, text="Three nodes are NotReady.\n\n| node | state |\n|---|---|\n| n1 | NotReady |\n| n2 | NotReady |", messageId="inj-1"))
+    fold.apply(entry(4, inject.ENTRY_POST, text="| node | state |\n|---|---|\n| n3 | NotReady |", messageId="inj-2"))
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_a_notice_posted_after_the_answer_does_not_hide_its_chat_message() -> None:
+    """The relay posts a deferred notice or a steer shortfall after the answer,
+    as text with no chat entry (gateway/relay.go, flushNotices)."""
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="The answer.", chat=_ANSWER_CHAT))
+    fold.apply(entry(3, inject.ENTRY_POST, text="The answer.", messageId="inj-1"))
+    fold.apply(entry(4, inject.ENTRY_POST, text="ℹ️ One of your messages arrived too late to apply.", messageId="inj-2"))
+    assert fold.answer_chat == _ANSWER_CHAT
