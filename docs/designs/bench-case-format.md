@@ -474,7 +474,10 @@ inject read route's `childAddressees`: the profile each child resolved to, or `p
 `min_children` / `max_children`, inclusive bounds on how many child tasks the chain minted, read
 from the route's `childCount`, which counts a repeated addressee each time where
 `childAddressees` names it once; an error on the api transport, so a case using it runs over the
-inject transport alone, and a bound is an error on a door older than `childCount`),
+inject transport alone, and a bound is an error on a door older than `childCount`), `reply_chat` (the kube-agents.chat/v1 message the delivered answer was laid out with,
+which the inject door records as a chat entry ahead of the answer's text posts: `headline`, that it
+has one; `next_step`, exactly one `next: true` choice; `min_choices`, at least that many other
+choices; an answer posted as text alone fails, and the check errors on the api transport),
 `worker_budget` (the turn budget a delegated worker ran under,
 read from two records: Hermes' one-shot checkpoint notice, `You have used N of M iterations`,
 which a kanban worker gets in its newest tool result at 90% of a finite cap and the worker
@@ -658,7 +661,8 @@ written against the rendering can miss that card's command behind a `cd … &&` 
 line, and a capture gap on that card does not change the result (#3406). `worker_agents` reads only which profile made the workers' tagged entries, and the
 judged metrics receive those entries as the execution trace. `delegated_to` reads only whom the
 delegating turn's chain delegated to, by profile name, and how many times, from the inject read
-route's `childAddressees` and `childCount`.
+route's `childAddressees` and `childCount`. `reply_chat` reads only the answer's chat message as the inject door
+recorded it, never its words.
 
 Every one fails closed. A check that cannot observe its subject returns `status: "error"`,
 never a pass and never a fail, and an errored check drops `VerificationCoverage` below

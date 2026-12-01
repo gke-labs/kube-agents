@@ -17,6 +17,7 @@ import (
 	"unicode"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 )
 
 // The inject backend: an HTTP door into handleInbound, for a harness that has
@@ -251,6 +252,12 @@ const (
 	InjectEntryEdit     = "edit"
 	InjectEntryTask     = "task"
 	InjectEntryTerminal = "terminal"
+	// InjectEntryChat is the chat message a post was laid out with on a
+	// backend that renders one (spec-a2a-payloads.md, "Chat messages"),
+	// recorded just ahead of the text posts it falls back to, with that text
+	// whole. It is a record for a reader that grades the layout, not a
+	// message: the posts after it are the reply, as they always were.
+	InjectEntryChat = "chat"
 )
 
 // Why a POST was answered with no task id. The note beside it is prose for a
@@ -327,8 +334,12 @@ type InjectEntry struct {
 	// Recovered marks an entry the door rebuilt from the session record
 	// and the task's stream, for a conversation it didn't hold (#7456),
 	// rather than one it saw happen.
-	Recovered bool   `json:"recovered,omitempty"`
-	TS        string `json:"ts"`
+	Recovered bool `json:"recovered,omitempty"`
+	// Chat is set on a chat entry only (InjectEntryChat): the
+	// kube-agents.chat/v1 message the gateway would have drawn, already read
+	// and validated for its carrier. Text holds its whole text fallback.
+	Chat *chatmsg.Message `json:"chat,omitempty"`
+	TS   string           `json:"ts"`
 }
 
 // injectRequest is the POST /inject body.
@@ -939,10 +950,18 @@ func (a *InjectAdapter) Edit(conversation, messageID, text string) error {
 	return nil
 }
 
-// PostMessage and EditMessage record text only: a chat message falls back
-// to its text (ErrTextOnly), so a transcript reads as it did before chat
-// messages existed.
+// PostMessage and EditMessage post text only: a chat message falls back to
+// its text (ErrTextOnly), so the posts read as they did before chat messages
+// existed. PostMessage first records the chat message it declines as a chat
+// entry (InjectEntryChat), with its text fallback whole, so an eval can grade
+// the layout a chat user would have seen; the text posts follow it as before.
+// An edit's chat message (a running task's plan) is not recorded.
 func (a *InjectAdapter) PostMessage(conversation string, m OutMessage) (string, error) {
+	if m.Chat != nil {
+		a.mu.Lock()
+		a.appendLocked(a.conversationLocked(conversation), InjectEntry{Kind: InjectEntryChat, Text: m.Text, Chat: m.Chat})
+		a.mu.Unlock()
+	}
 	return postTextOnly(a.Post, conversation, m)
 }
 

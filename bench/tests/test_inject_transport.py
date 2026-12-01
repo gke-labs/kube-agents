@@ -5331,3 +5331,65 @@ def test_a_queued_turn_given_up_on_is_taken_out_of_the_line(
     assert len(stub_gateway.cancels) == 1
     assert "taskId" not in stub_gateway.cancels[0]
     assert stub_gateway.cancels[0]["messageId"].endswith(inject.LEAVE_LINE_MESSAGE_ID_SUFFIX)
+
+
+# ------------------------------------------------------------ chat entries
+
+_ANSWER_CHAT = {"schema": "kube-agents.chat/v1", "headline": "The fleet is fine.", "choices": [{"text": "check pools", "next": True}]}
+
+
+def test_the_answers_chat_message_is_the_chat_entry_its_text_falls_back_to() -> None:
+    """A chat entry is kept apart from the posts, the reply is unchanged, and
+    the answer's chat message is the windowed one whose text the answer holds."""
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="The fleet is fine. All good.", chat=_ANSWER_CHAT))
+    fold.apply(entry(3, inject.ENTRY_POST, text="The fleet is fine. All good.", messageId="inj-1"))
+    assert fold.deliverable == "The fleet is fine. All good."
+    assert fold.answer_chat == _ANSWER_CHAT
+    assert fold.malformed == 0
+
+
+def test_a_notice_beside_the_answer_is_not_the_answers_chat_message() -> None:
+    notice = {"schema": "kube-agents.chat/v1", "headline": "Heads up."}
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="The answer.", chat=_ANSWER_CHAT))
+    fold.apply(entry(3, inject.ENTRY_POST, text="The answer.", messageId="inj-1"))
+    # Not in the deliverable's text: a notice whose own text never posted.
+    fold.apply(entry(4, inject.ENTRY_CHAT, text="Heads up: something else.", chat=notice))
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_an_earlier_tasks_chat_message_is_not_this_answers() -> None:
+    fold = inject.Fold("task-two")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="same words", chat=_ANSWER_CHAT))
+    fold.apply(entry(3, inject.ENTRY_POST, text="same words", messageId="inj-1"))
+    fold.apply(entry(4, inject.ENTRY_TASK, taskId="task-two"))
+    fold.apply(entry(5, inject.ENTRY_POST, text="same words", messageId="inj-2"))
+    assert fold.deliverable == "same words"
+    assert fold.answer_chat == {}
+
+
+def test_an_answer_with_no_chat_entry_has_no_chat_message() -> None:
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_POST, text="plain text answer", messageId="inj-1"))
+    assert fold.answer_chat == {}
+
+
+def test_a_chat_entry_without_a_chat_object_is_malformed() -> None:
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_CHAT, text="x", chat="not an object"))
+    assert fold.malformed == 1
+    assert fold.chats == []
+
+
+def test_an_adopted_stream_result_has_no_chat_message() -> None:
+    """The relay drew nothing, so nothing was laid out."""
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="answer", chat=_ANSWER_CHAT))
+    fold.stream_result = "answer"
+    assert fold.answer_chat == {}

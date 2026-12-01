@@ -19,6 +19,7 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
 )
 
@@ -4014,5 +4015,101 @@ func TestInjectProbeCarriesTheRouteAndTheSessionPod(t *testing.T) {
 				t.Errorf("sessionPod = %s (present %v), want %s", got, ok, tc.wantPod)
 			}
 		})
+	}
+}
+
+// A result laid out with a chat message is recorded as a chat entry, its
+// text whole beside it, just ahead of the text post that is the reply, which
+// is unchanged; a result without one records none.
+func TestInjectRecordsAResultsChatMessageAheadOfItsText(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	answer := "The fleet is fine. All 12 clusters are on the stable channel."
+	part, err := chatmsg.Part(chatmsg.Result, chatmsg.Message{
+		Schema:   chatmsg.Schema,
+		Headline: "The fleet is fine.",
+		Detail:   "All 12 clusters are on the stable channel.",
+		Choices:  []chatmsg.Choice{{Text: "check the node pools", Next: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		key   string
+		parts []lib.Part
+		chat  bool
+	}{
+		{"case-chat", []lib.Part{{Kind: "text", Text: answer}, part}, true},
+		{"case-plain", []lib.Part{{Kind: "text", Text: answer}}, false},
+	} {
+		r := startInjectRig(t)
+		reply := r.inject(t, c.key, injectTestAuthor, "is the fleet fine")
+		origin := r.awaitTask(t, "platform")
+		exec := r.execFor(t, origin, "platform")
+		if err := exec.PublishStatus(ctx, lib.StateWorking, false); err != nil {
+			t.Fatal(err)
+		}
+		// The result as one chunk, marked last: a chat message rides only a
+		// result's last chunk.
+		payload, err := json.Marshal(lib.ArtifactUpdate{TaskID: origin.TaskID, ContextID: origin.ContextID,
+			Artifact:  lib.Artifact{ArtifactID: "artifact-" + origin.TaskID, Name: lib.ArtifactResult, Parts: c.parts},
+			LastChunk: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, err := lib.NewArtifactUpdateEnvelope(lib.Party{Session: "platform", AgentType: "test-executor"},
+			origin.TaskID, origin.ContextID, origin.CorrelationID, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.bus.Publish(ctx, lib.TaskEventsSubject("platform", origin.TaskID), env); err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.PublishStatus(ctx, lib.StateCompleted, true); err != nil {
+			t.Fatal(err)
+		}
+		var entries []InjectEntry
+		after, terminal := 0, ""
+		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline) && terminal == ""; {
+			page := r.conversation(t, reply.Conversation, after, reply.TaskID, injectTestWait)
+			entries = append(entries, page.Entries...)
+			after, terminal = page.LastSeq, page.Terminal
+		}
+		if terminal != string(lib.StateCompleted) {
+			t.Fatalf("%s: terminal = %q, want completed", c.key, terminal)
+		}
+		posts := entryTexts(entries, InjectEntryPost)
+		if len(posts) == 0 || posts[len(posts)-1] != answer {
+			t.Fatalf("%s: the reply is not the text post it always was: %v", c.key, posts)
+		}
+		var chats []InjectEntry
+		for _, e := range entries {
+			if e.Kind == InjectEntryChat {
+				chats = append(chats, e)
+			}
+		}
+		if !c.chat {
+			if len(chats) != 0 {
+				t.Fatalf("%s: a result with no chat message recorded %d chat entries", c.key, len(chats))
+			}
+			continue
+		}
+		if len(chats) != 1 {
+			t.Fatalf("%s: chat entries = %d, want 1", c.key, len(chats))
+		}
+		got := chats[0]
+		if got.Text != answer || got.Chat == nil || got.Chat.Headline != "The fleet is fine." ||
+			len(got.Chat.Choices) != 1 || !got.Chat.Choices[0].Next {
+			t.Fatalf("%s: chat entry = %+v (chat %+v)", c.key, got, got.Chat)
+		}
+		var answerSeq int
+		for _, e := range entries {
+			if e.Kind == InjectEntryPost && e.Text == answer {
+				answerSeq = e.Seq
+			}
+		}
+		if got.Seq >= answerSeq {
+			t.Fatalf("%s: the chat entry (seq %d) does not come ahead of its text post (seq %d)", c.key, got.Seq, answerSeq)
+		}
 	}
 }

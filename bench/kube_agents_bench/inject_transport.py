@@ -188,6 +188,12 @@ ENTRY_POST = "post"
 ENTRY_EDIT = "edit"
 ENTRY_TASK = "task"
 ENTRY_TERMINAL = "terminal"
+# The chat message a post was laid out with (kube-agents.chat/v1), recorded by
+# the door just ahead of the text posts it falls back to, with that text whole
+# (``gateway/inject.go``, InjectEntryChat). Not a message: kept apart
+# (`Fold.chats`) and never read into the deliverable.
+ENTRY_CHAT = "chat"
+ENTRY_CHAT_FIELD = "chat"
 # A post or edit the door marks `report`: a relayed report (a kanban card's,
 # delivered over the inject notify route), not the turn's reply. It is kept
 # apart (`Fold.reports`) and never read into the deliverable, so a card report
@@ -901,6 +907,10 @@ class Fold:
     posts: list[dict[str, Any]] = field(default_factory=list)
     # Relayed reports (ENTRY_REPORT_FIELD), in arrival order: never the reply.
     reports: list[dict[str, Any]] = field(default_factory=list)
+    # Chat entries (ENTRY_CHAT), in arrival order: each the chat message a
+    # post was laid out with, its text fallback, and whether it fell in this
+    # task's window. Never the reply; ``answer_chat`` picks the answer's.
+    chats: list[dict[str, Any]] = field(default_factory=list)
     edited: set[str] = field(default_factory=set)
     # The lifecycle and conversation entries, in the order they were folded.
     # :attr:`trajectory` is these plus the activity block.
@@ -1171,6 +1181,30 @@ class Fold:
         return "".join(post["text"] for post in self.window_posts if post["messageId"] not in self.edited)
 
     @property
+    def answer_chat(self) -> dict[str, Any]:
+        """The chat message the answer was laid out with, or ``{}`` for none.
+
+        The last chat entry in this task's window (every chat entry when its
+        marker never appeared, as :attr:`window_posts` reads posts) whose text
+        fallback is part of the deliverable: a notice the task posted beside
+        its answer carries a chat message of its own, and is not the answer.
+        ``{}`` too when the relay delivered nothing and the stream's result
+        was adopted, since no layout was drawn. A door older than the chat
+        entry records none, and reads the same as an answer laid out with
+        none.
+        """
+        if self.stream_result:
+            return {}
+        # Once this task's marker was seen, its window alone: an earlier
+        # task's answer may share this one's words.
+        candidates = [c for c in self.chats if c["inWindow"]] if self.saw_task_marker else self.chats
+        answer = self.deliverable
+        for chat in reversed(candidates):
+            if chat["text"].strip() and chat["text"] in answer:
+                return dict(chat["chat"])
+        return {}
+
+    @property
     def window_posts(self) -> list[dict[str, Any]]:
         """The messages this task posted: its window when its marker appeared,
         every post otherwise. A post a later edit rewrote (the status
@@ -1298,6 +1332,12 @@ class Fold:
             })
             self._record(EVENT_ENTRY_POST if kind == ENTRY_POST else EVENT_ENTRY_EDIT,
                          {"messageId": entry_message_id, ENTRY_REPORT_FIELD: True}, text)
+        elif kind == ENTRY_CHAT:
+            chat = entry.get(ENTRY_CHAT_FIELD)
+            if not isinstance(chat, dict):
+                self.malformed += 1
+                return
+            self.chats.append({"text": text, "chat": chat, "inWindow": self.in_window, "seq": entry["seq"]})
         elif kind == ENTRY_POST:
             self.posts.append(
                 {"messageId": entry_message_id, "text": text, "inWindow": self.in_window}

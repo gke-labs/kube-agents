@@ -4801,6 +4801,83 @@ class DelegatedToVerifier(BaseVerifier):
         )
 
 
+_NO_ANSWER_CHAT_REASON = (
+    "the run did not report the chat message its answer was laid out with: the record came "
+    "through a transport other than the inject door, so this check could not be evaluated"
+)
+
+
+@VERIFIERS.register("reply_chat")
+class ReplyChatVerifier(BaseVerifier):
+    """Checks the chat message the answer was laid out with (kube-agents.chat/v1).
+
+    A chat user reads the answer's layout, not only its words: a bold
+    headline, the rest folded, its options as buttons, and one button for a
+    declared next step (spec-a2a-payloads.md, "Chat messages"). The inject
+    door records the chat message each post was laid out with, and the
+    harness keeps the answer's (``TranscriptSnapshot.answer_chat``). This
+    reads that and nothing else.
+
+    ``headline``: the answer has a non-empty headline.
+    ``next_step``: exactly one choice is a next step (``next: true``).
+    ``min_choices``: at least this many choices that are not a next step,
+    the options an answer offers to choose between.
+    At least one is set.
+
+    An answer laid out with no chat message fails every check. Fails closed: a
+    run that could not say (the api transport, which no CI lane uses) is
+    ``status="error"``, never a pass or a fail. A door older than the chat
+    entry records none, which reads as an answer with none.
+    """
+
+    type: Literal["reply_chat"]
+    headline: bool = False
+    next_step: bool = False
+    min_choices: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _one_check_set(self) -> "ReplyChatVerifier":
+        if not self.headline and not self.next_step and self.min_choices is None:
+            raise ValueError("reply_chat needs at least one of headline, next_step, min_choices")
+        return self
+
+    def verify(self, timeout_sec: float) -> VerificationResult:
+        start = time.monotonic()
+        snap = transcript.get()
+        if snap is None:
+            return VerificationResult(
+                success=False, status="error", elapsed_time=time.monotonic() - start, reason=_NO_TRANSCRIPT_REASON
+            )
+        if snap.answer_chat is None:
+            return VerificationResult(
+                success=False, status="error", elapsed_time=time.monotonic() - start, reason=_NO_ANSWER_CHAT_REASON
+            )
+        chat = snap.answer_chat
+        if not chat:
+            return VerificationResult(
+                success=False,
+                elapsed_time=time.monotonic() - start,
+                reason="the answer was posted as text alone: it carried no chat message to lay it out",
+            )
+        choices = [c for c in chat.get("choices") or [] if isinstance(c, dict)]
+        steps = [c for c in choices if c.get("next") is True]
+        options = [c for c in choices if c.get("next") is not True]
+        headline = str(chat.get("headline") or "").strip()
+        problems = []
+        if self.headline and not headline:
+            problems.append("the answer's chat message has no headline")
+        if self.next_step and len(steps) != 1:
+            problems.append(f"the answer offers {len(steps)} next-step button(s), not exactly one")
+        if self.min_choices is not None and len(options) < self.min_choices:
+            problems.append(f"the answer offers {len(options)} choice(s), fewer than {self.min_choices}")
+        seen = f"headline {headline[:80]!r}, {len(options)} choice(s), {len(steps)} next step(s)"
+        if problems:
+            return VerificationResult(
+                success=False, elapsed_time=time.monotonic() - start, reason=f"{'; '.join(problems)} ({seen})"
+            )
+        return VerificationResult(success=True, elapsed_time=time.monotonic() - start, reason=seen)
+
+
 # The dispatcher's record of a worker that ran out of its turn budget: the
 # run closes ``timed_out`` with this at the head of ``error`` (hermes
 # ``agent/turn_finalizer.py``, ``_record_kanban_budget_exhausted``). The two
