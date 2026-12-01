@@ -544,7 +544,7 @@ func TestServiceURLComparison(t *testing.T) {
 	}
 }
 
-func TestAMessageActionsClickIsAnsweredWithItsPopUpOnceTheInstallHasIt(t *testing.T) {
+func TestAMessageActionsClickIsAnsweredWithItsDialogOnceTheInstallHasIt(t *testing.T) {
 	r := newRig(t)
 	tok := r.ms.mint(t, testKid, signingAlgorithm, claimsAt(r.now))
 	click := activityJSON(map[string]any{
@@ -555,16 +555,36 @@ func TestAMessageActionsClickIsAnsweredWithItsPopUpOnceTheInstallHasIt(t *testin
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body %q", rec.Code, rec.Body.String())
 	}
+	// The answer is a dialog (task type continue) holding a card with one
+	// line: the one shape Teams takes for this click without an error.
 	var answer struct {
 		Task struct {
 			Type  string `json:"type"`
-			Value string `json:"value"`
+			Value struct {
+				Title  string `json:"title"`
+				Height string `json:"height"`
+				Width  string `json:"width"`
+				Card   struct {
+					ContentType string `json:"contentType"`
+					Content     struct {
+						Type string `json:"type"`
+						Body []struct {
+							Type string `json:"type"`
+							Text string `json:"text"`
+						} `json:"body"`
+					} `json:"content"`
+				} `json:"card"`
+			} `json:"value"`
 		} `json:"task"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &answer); err != nil {
 		t.Fatalf("the answer is not JSON: %v: %q", err, rec.Body.String())
 	}
-	if answer.Task.Type != "message" || answer.Task.Value != "Sent." {
+	v := answer.Task.Value
+	if answer.Task.Type != "continue" || v.Title != "Ask about this message" || v.Height != "small" || v.Width != "small" ||
+		v.Card.ContentType != "application/vnd.microsoft.card.adaptive" || v.Card.Content.Type != "AdaptiveCard" ||
+		len(v.Card.Content.Body) != 1 || v.Card.Content.Body[0].Type != "TextBlock" ||
+		v.Card.Content.Body[0].Text != "Sent. You can close this." {
 		t.Fatalf("answer = %+v", answer)
 	}
 	if got := rec.Header().Get("Content-Type"); got != "application/json" {
@@ -576,7 +596,7 @@ func TestAMessageActionsClickIsAnsweredWithItsPopUpOnceTheInstallHasIt(t *testin
 	}
 }
 
-func TestOnlyAMessageActionsClickGetsThePopUp(t *testing.T) {
+func TestOnlyAMessageActionsClickGetsTheDialog(t *testing.T) {
 	r := newRig(t)
 	tok := r.ms.mint(t, testKid, signingAlgorithm, claimsAt(r.now))
 	for name, overrides := range map[string]map[string]any{
@@ -592,7 +612,7 @@ func TestOnlyAMessageActionsClickGetsThePopUp(t *testing.T) {
 	}
 }
 
-func TestAMessageActionsClickTheInstallDidNotTakeGetsNoPopUp(t *testing.T) {
+func TestAMessageActionsClickTheInstallDidNotTakeGetsNoDialog(t *testing.T) {
 	r := newRig(t)
 	tok := r.ms.mint(t, testKid, signingAlgorithm, claimsAt(r.now))
 	click := activityJSON(map[string]any{"type": "invoke", "name": "composeExtension/fetchTask"})

@@ -76,7 +76,7 @@ If your ingress can restrict sources, Microsoft publishes Bot Framework's addres
 2. Rename it `manifest.json` and zip it with two icons, `color.png` (192x192) and `outline.png` (32x32).
 3. In Teams, open **Apps**, then **Manage your apps**, then **Upload an app**, and add the bot to the team or chat.
 
-The sample declares one message action, "Ask Kage about this message", which only the chat gateway serves. Where the Planning Agent serves Teams, remove the `composeExtensions` block before you upload: a click there shows a confirmation and is never answered. An app uploaded from an earlier sample has no such entry. To add it, put the sample's `composeExtensions` block in your manifest, raise its `version`, and upload the package again.
+The sample declares one message action, "Ask Kage about this message", which only the chat gateway serves. Where the Planning Agent serves Teams, remove the `composeExtensions` block before you upload: a click there shows the "sent" dialog and is never answered. An app uploaded from an earlier sample has no such entry. To add it, put the sample's `composeExtensions` block in your manifest, raise its `version`, and upload the package again.
 
 ## Talk to the bot
 

@@ -12,7 +12,7 @@ import (
 // Slack's "ask about this" shortcut (slack_shortcut.go). A member picks it
 // from a message's menu, and Teams delivers an invoke that carries the
 // picked message whole, so the adapter reads nothing back. The receiver has
-// already answered the click with its one-line confirmation
+// already answered the click with its small dialog
 // (teamsinbound); what arrives here becomes a turn that quotes the message
 // under the rule every such ask carries (shortcut_ask.go), answered where
 // the message is: its thread in a channel, the chat otherwise.

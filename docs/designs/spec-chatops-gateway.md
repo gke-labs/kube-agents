@@ -2673,7 +2673,9 @@ attachments, and `replyToId` when it is a reply in a channel thread (measured 20
 live tenant, in a personal chat and a channel). The adapter reads nothing back
 (`teams_shortcut.go`). Teams gives the endpoint five seconds and shows "Unable to reach app" on
 any other answer, so the receiver answers the click itself, once the broker has queued it, with
-a one-word pop-up, and the invoke then travels the queue like any activity. The pop-up is a
+a small dialog (a task of type `continue` holding a card with one line), and the invoke then
+travels the queue like any activity. A bare message task is not an answer Teams takes for this
+click: it showed "Unable to reach app" for one (measured the same day). The dialog is a
 receipt: the receiver cannot know whether the gateway will take the click as an ask. The turn
 is a `Shortcut` framed as the Slack shortcut frames one, with the poster's name inside the
 quote, every line quoted, the same clip and the same closing rule; the click names no channel,
@@ -2688,7 +2690,7 @@ sender is dropped. In a channel or a group chat the adapter posts Slack's credit
 the clicker, inside `TaskStarted`, before the task's first post, once the gateway has verified
 the sender; another verified turn there before the task starts clears it. Only the gateway's
 Teams backend serves the action: the Planning Agent's adapter drops every activity that is not a
-message, so there a click gets the pop-up and nothing more.
+message, so there a click gets the dialog and nothing more.
 
 A quote of the gateway's own message is Chat's ordinary reply gesture, a "yes" to its question
 or a "why?" to its answer, so it gets the quote as context and no rule sentence. Own means a
@@ -2794,7 +2796,7 @@ info-level log line only and does not count as the sender's notice. A shortcut's
 conversation is a thread under someone else's message, so the gateway posts no notice
 there either (`Shortcut`); the Slack adapter sends it to the clicker alone through the
 shortcut's `response_url`, every time, and a Teams clicker, who has no such private
-channel, gets the receiver's pop-up and nothing more. Nor for a press of a Stop button, Slack's, Google
+channel, gets the receiver's dialog and nothing more. Nor for a press of a Stop button, Slack's, Google
 Chat's or Teams's: the press asked the bot for nothing, and the notice, which names the presser, would land
 in a thread the channel reads; the press is dropped with the log line, does not count as the
 sender's notice, and their first typed message gets it. A silent drop of a real user is a support burden. Per sender, not per
@@ -3265,7 +3267,7 @@ rendered by the operator under `spec.integration.teams.inbound`, behind an Ingre
 owns): it verifies Bot Framework's JWT against Microsoft's published keys, pins the tenant, and
 posts the activity to the broker's intake under a role that reaches that one route by POST
 (`teams-inbound`). It answers each activity the broker queues "accepted", except a message
-action's click, which it answers with the pop-up Teams waits for ("The message shortcut"). The authority block still names what the gateway itself checked
+action's click, which it answers with the dialog Teams waits for ("The message shortcut"). The authority block still names what the gateway itself checked
 (`teams-relay+allowlist`); the JWT was verified a pod earlier, by the receiver.
 
 Identity is Chat's rule with one allowance: the Entra object id Bot Framework asserts

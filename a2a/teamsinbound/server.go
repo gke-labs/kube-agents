@@ -50,14 +50,19 @@ const (
 	challengeInvalidToken = `Bearer error="invalid_token"` // #nosec G101 -- a WWW-Authenticate challenge, not a credential
 	acceptedBody          = `{"status":"accepted"}`
 	// invokeActivity and fetchTaskInvoke name a message action's click, and
-	// fetchTaskBody is its answer: a one-word pop-up. Teams waits five
-	// seconds for it and shows "Unable to reach app" on anything else, so
-	// the receiver answers once the install has taken the click. It is a
-	// receipt and promises nothing: the receiver answers before the
-	// install has decided whether the click is an ask it serves.
+	// fetchTaskBody is its answer: a small dialog holding one line, which
+	// the member closes. Teams waits five seconds for a dialog and shows
+	// "Unable to reach app" on anything else, a bare message included
+	// (seen on a live tenant), so the receiver answers once the install has
+	// taken the click. The line is a receipt and promises nothing: the
+	// receiver answers before the install has decided whether the click is
+	// an ask it serves.
 	invokeActivity  = "invoke"
 	fetchTaskInvoke = "composeExtension/fetchTask"
-	fetchTaskBody   = `{"task":{"type":"message","value":"Sent."}}`
+	fetchTaskBody   = `{"task":{"type":"continue","value":{"title":"Ask about this message","height":"small","width":"small",` +
+		`"card":{"contentType":"application/vnd.microsoft.card.adaptive","content":{"type":"AdaptiveCard",` +
+		`"$schema":"http://adaptivecards.io/schemas/adaptive-card.json","version":"1.5",` +
+		`"body":[{"type":"TextBlock","text":"Sent. You can close this.","wrap":true}]}}}}}`
 	// metricsNamespace prefixes the receiver's metrics.
 	metricsNamespace = "kubeagents_teams_inbound"
 )
