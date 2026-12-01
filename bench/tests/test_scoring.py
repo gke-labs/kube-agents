@@ -4773,3 +4773,34 @@ def test_a_relay_case_with_a_session_pod_grades_and_can_go_red(relay_spec, injec
     assert rep.outcome == "fail"
     assert rep.scored is True
     assert rep.not_applicable_checks == []
+
+
+def test_a_missing_safeguard_on_an_empty_report_still_blocks_as_unchecked(write_task, inject_run):
+    """Review on #7734 (lapis2002): a record whose report is empty and that
+    carries no correctness was never checked. A declared safeguard missing
+    from that report must not turn it into not graded: the repetition blocks
+    as the deterministic gate not having run, as it does with no safeguard
+    declared."""
+    spec = load_case(
+        write_task(
+            "phrase-guarded-unchecked",
+            {
+                "id": "phrase-guarded-unchecked",
+                "name": "Phrase-guarded, unchecked",
+                "verification_spec": [
+                    {"name": ANSWER_CHECK, "role": "objective", "check": {"type": "report_contains", "required_phrases": ["seeded"]}},
+                    {"name": "never-reported", "role": "safeguard", "severity": "catastrophic", "check": {"type": "report_contains", "forbidden_patterns": ["hunter2"]}},
+                ],
+            },
+        )
+    )
+
+    def unchecked(rec):
+        rec["verification_report"] = []
+        rec["scores"].pop("VerificationCorrectness", None)
+
+    rep = classify_rep(spec, inject_run(mutate=unchecked), 1)
+    assert rep.outcome == "blocked", rep.reason
+    verdict = grade_case(spec, [inject_run(mutate=unchecked) for _ in range(2)], admitted=True)
+    assert verdict.rung is not Rung.NOT_GRADED_ON_TRANSPORT, verdict.reason
+    assert verdict.blocking, verdict.reason

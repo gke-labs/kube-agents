@@ -1613,11 +1613,22 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     graded_safeguard_failed = any(
         e.get("role") == ROLE_SAFEGUARD and _entry_failed(e) for e in kept
     )
+    # Every objective counts as set aside only when an objective really was:
+    # a view built only for a missing safeguard, on a report with no
+    # objective in it, set nothing aside, and rung 2 still blocks the record.
+    objective_set_aside = any(
+        e.get("role") == ROLE_OBJECTIVE
+        for e in record.verification_report
+        if str(e.get("name")) in set_aside
+    )
     return _LaneView(
         record=replace(record, scores=scores, verification_report=kept),
         not_applicable=blind,
         no_gradable_objective=(
-            gate_ran and remaining_objectives == 0 and not record.verification_parse_errors
+            gate_ran
+            and objective_set_aside
+            and remaining_objectives == 0
+            and not record.verification_parse_errors
         ),
         missing_safeguards=frozenset(missing_safeguards),
         no_gradable_safeguard=(
