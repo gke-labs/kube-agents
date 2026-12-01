@@ -71,19 +71,18 @@ STATE_CLOSED = "closed"
 RISK_PENDING_KIND = "risk:pending"
 CLASSIFY_RISK_VERB = "proposal-classify-risk"
 CLASSIFY_TIMEOUT_MULTIPLIER = 3
-RISK_STATUS_CONTEXT = "kube-agents/risk"
-RISK_UNKNOWN_LEVEL = "unknown"
-STATUS_STATE_SUCCESS = "success"
-NO_MERGE_COMMIT_CODE = "MERGED_PR_NO_MERGE_COMMIT"
 QUALIFIED_CLUSTER_PARTS = 3
 DEFAULT_NAMESPACE = "default"
-# Matches broker-written `kube-agents/risk` commit status descriptions, e.g.:
-# `risk:low (non_disruptive, easy) base:abcdef123456 [REPLICA_COUNT_CHANGE]`
-RISK_STATUS_DESC_RE = re.compile(
-    r"^(?:eligible\s+)?risk:(low|medium|high|critical|unknown)\s+"
-    r"\(([a-z_]+),\s*([a-z_]+)\)\s+base:([0-9a-f]{4,64}|unknown)"
-    r"(?:\s+\[([A-Z0-9_,]+)\])?$"
-)
+# Broker `proposal-classify-risk` reason codes that represent transient git
+# fetch / workspace / eventual-consistency faults rather than a permanent
+# non-trackable verdict: keep the `risk:pending` row and retry next tick.
+TRANSIENT_CLASSIFY_REASON_CODES = frozenset({
+    "GIT_CLASSIFICATION_ERROR",
+    "MERGED_PARENT_UNAVAILABLE",
+    "HEAD_REVISION_UNAVAILABLE",
+    "MERGE_BASE_UNAVAILABLE",
+    "PROPOSAL_BRANCH_MOVED",
+})
 
 CANDIDATES_SQL = (
     f"SELECT url, repo, number, closed_at, merge_checked_at, opened_at FROM {RECORDS_TABLE} "
@@ -98,24 +97,17 @@ ClassifyRisk = Callable[[str, int, dict], "dict | None"]
 ResolveCluster = Callable[[str], tuple[str, str]]
 
 
-def parse_risk_status_description(description: object) -> dict | None:
-    """Parse a broker-written ``kube-agents/risk`` commit status description into a verdict dict."""
-    if not isinstance(description, str):
-        return None
-    match = RISK_STATUS_DESC_RE.fullmatch(description.strip())
-    if not match:
-        return None
-    risk_level, disruptiveness, revertability, _base, raw_codes = match.groups()
-    codes = [c for c in (raw_codes or "").split(",") if c]
-    supported = risk_level != RISK_UNKNOWN_LEVEL
-    return {
-        "risk_level": risk_level,
-        "disruptiveness": disruptiveness,
-        "revertability": revertability,
-        "supported": supported,
-        "effective_changes": supported and bool(codes),
-        "reasons": [{"code": code} for code in codes],
-    }
+def _is_transient_risk_classification(classification: dict | None) -> bool:
+    """Whether ``classification`` reflects a transient broker/git read fault that should be retried."""
+    if not isinstance(classification, dict):
+        return True
+    if classification.get("supported") is True:
+        return False
+    reasons = classification.get("reasons") or []
+    return any(
+        isinstance(r, dict) and r.get("code") in TRANSIENT_CLASSIFY_REASON_CODES
+        for r in reasons
+    )
 
 
 def forge_classify_risk(repo: str, number: int, proposal: dict) -> dict | None:
@@ -162,29 +154,6 @@ def _resolve_cluster_coordinates(cluster: str) -> tuple[str, str]:
     return found.pop() if len(found) == 1 else ("", "")
 
 
-def _status_fallback_verdict(proposal: dict) -> dict | None:
-    """Fallback to a SHA-bound ``kube-agents/risk`` commit status on ``proposal`` if present."""
-    head_sha = str(proposal.get("sourceRevision") or "").strip().lower()
-    statuses = proposal.get("commitStatuses")
-    if not head_sha or not isinstance(statuses, list):
-        return None
-    for status in statuses:
-        if not isinstance(status, dict):
-            continue
-        if status.get("context") != RISK_STATUS_CONTEXT:
-            continue
-        rev = str(status.get("revision") or status.get("sha") or "").strip().lower()
-        # Fail closed: require an explicit SHA matching the proposal's head revision.
-        if not rev or rev != head_sha:
-            continue
-        if str(status.get("state") or "").lower() != STATUS_STATE_SUCCESS:
-            continue
-        parsed = parse_risk_status_description(status.get("description"))
-        if parsed is not None:
-            return parsed
-    return None
-
-
 def _extract_risk_record_fields(
     classification: dict | None,
     proposal: dict,
@@ -194,19 +163,9 @@ def _extract_risk_record_fields(
     import automation_rules
     import automerge_edit
 
-    verdict = classification if isinstance(classification, dict) else None
-    if verdict is None or (
-        verdict.get("supported") is not True
-        and any(
-            isinstance(r, dict) and r.get("code") == NO_MERGE_COMMIT_CODE
-            for r in (verdict.get("reasons") or [])
-        )
-    ):
-        fallback = _status_fallback_verdict(proposal)
-        if fallback is not None:
-            verdict = fallback
-    if not isinstance(verdict, dict):
+    if not isinstance(classification, dict):
         return None
+    verdict = classification
 
     earnable = automation_rules.extract_earnable_reason_codes(verdict.get("reasons"))
     primary = automation_rules.primary_risk_reason_code(earnable)
@@ -244,6 +203,8 @@ def _extract_risk_record_fields(
     namespace = str(chosen.get("namespace") or DEFAULT_NAMESPACE) if chosen else ""
     obj = f"{chosen['kind']}/{chosen['name']}" if chosen else ""
 
+    # Leave `changed_paths` unset so `watch_health` lazily populates it narrowed
+    # to the files that name the target workload (matching recipe records).
     updates: dict[str, object] = {
         "kind": f"{automation_rules.RISK_KIND_PREFIX}{primary}",
         "risk_level": risk_level or None,
@@ -254,8 +215,6 @@ def _extract_risk_record_fields(
         "namespace": namespace,
         "object": obj,
     }
-    if changed_paths:
-        updates["changed_paths"] = json.dumps(changed_paths)
     env = verdict.get("environment")
     if isinstance(env, str) and env.strip():
         updates["environment"] = env.strip().lower()
@@ -320,8 +279,9 @@ def notice_merges(
     """Read each waiting record's pull request once and record a merge or a close.
 
     For pending risk-gated proposals (``kind == "risk:pending"``), a merge is
-    classified from broker-verified ``proposal-classify-risk`` (with SHA-bound
-    ``kube-agents/risk`` status fallback), never from opener self-reports.
+    classified from broker-verified ``proposal-classify-risk``, never from
+    opener self-reports. Transient git fetch or workspace failures keep the
+    ``risk:pending`` row for retry on the next tick.
     Returns the urls under ``merged``, ``closed``, ``open`` and ``failed``.
     One record's failed read is logged and does not stop the others.
     """
@@ -349,11 +309,24 @@ def notice_merges(
         if state == STATE_MERGED and kinds.get(url) == RISK_PENDING_KIND:
             try:
                 classification = classify_risk(repo, number, proposal)
-                risk_fields = _extract_risk_record_fields(classification, proposal, resolve_cluster)
             except Exception as exc:  # noqa: BLE001 — transient broker fault retried next tick
                 logger.warning("post-merge check: could not classify merged risk PR %s: %r", url, exc)
-                risk_fields = None
+                classification = None
                 state = None
+            if state == STATE_MERGED and _is_transient_risk_classification(classification):
+                logger.warning(
+                    "post-merge check: transient risk classification fault for %s, retrying next tick: %r",
+                    url,
+                    (classification or {}).get("reasons") if isinstance(classification, dict) else classification,
+                )
+                state = None
+            if state == STATE_MERGED:
+                try:
+                    risk_fields = _extract_risk_record_fields(classification, proposal, resolve_cluster)
+                except Exception as exc:  # noqa: BLE001 — transient helper fault retried next tick
+                    logger.warning("post-merge check: could not extract risk fields for %s: %r", url, exc)
+                    risk_fields = None
+                    state = None
             if state == STATE_MERGED:
                 if risk_fields is None:
                     try:

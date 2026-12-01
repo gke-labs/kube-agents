@@ -1251,56 +1251,41 @@ class RiskPostMergeCheckTest(unittest.TestCase):
         self.assertEqual(row["location"], "us-central1")
         self.assertEqual(row["namespace"], "shop")
         self.assertEqual(row["object"], "Deployment/web")
-        self.assertEqual(json.loads(row["changed_paths"]), ["clusters/dev-us/apps/web/deployment.yaml"])
+        # Leave `changed_paths` unset so `watch_health` lazily filters paths to the target workload.
+        self.assertIsNone(row["changed_paths"])
 
-    def test_notice_merges_falls_back_to_sha_bound_risk_status_on_fast_forward_merge(self):
-        url = self._insert_pending(102)
-        forge = FakeForge(
-            {
-                102: {
-                    "state": "merged",
-                    "closed": NOW.isoformat(),
-                    "mergeCommit": "",
-                    "sourceRevision": "aaa111222333",
-                    "labels": ["kube-agents:auto-merge"],
-                    "commitStatuses": [
-                        {
-                            "context": "kube-agents/risk",
-                            "state": "success",
-                            "revision": "wrongsha",
-                            "description": "risk:low (non_disruptive, easy) base:111111111111 [WRONG_CODE]",
-                        },
-                        {
-                            "context": "kube-agents/risk",
-                            "state": "success",
-                            "revision": "aaa111222333",
-                            "description": "risk:low (non_disruptive, easy) base:111111111111 [RESOURCE_LIMIT_INCREASE]",
-                        },
-                    ],
+    def test_notice_merges_retries_transient_git_classification_errors_without_deleting(self):
+        for idx, code in enumerate(("GIT_CLASSIFICATION_ERROR", "MERGED_PARENT_UNAVAILABLE"), start=102):
+            with self.subTest(code=code):
+                self.conn.execute("DELETE FROM post_merge_records")
+                url = self._insert_pending(idx)
+                forge = FakeForge(
+                    {
+                        idx: {
+                            "state": "merged",
+                            "closed": NOW.isoformat(),
+                            "mergeCommit": "abc123456789",
+                            "labels": ["kube-agents:auto-merge"],
+                        }
+                    }
+                )
+                classify = lambda repo, number, proposal, c=code: {
+                    "risk_level": "unknown",
+                    "supported": False,
+                    "effective_changes": False,
+                    "reasons": [{"code": c}],
                 }
-            }
-        )
-
-        def classify(repo, number, proposal):
-            return {
-                "risk_level": "unknown",
-                "supported": False,
-                "effective_changes": False,
-                "reasons": [{"code": "MERGED_PR_NO_MERGE_COMMIT"}],
-            }
-
-        seen = post_merge_check.notice_merges(
-            self.conn, forge, NOW, classify_risk=classify, resolve_cluster=lambda _: ("", "")
-        )
-        self.assertEqual(seen["merged"], [url])
-        row = dict(self.conn.execute("SELECT * FROM post_merge_records WHERE url = ?", (url,)).fetchone())
-        self.assertEqual(row["kind"], "risk:RESOURCE_LIMIT_INCREASE")
-        self.assertEqual(row["risk_level"], "low")
-        self.assertEqual(json.loads(row["reason_codes"]), ["RESOURCE_LIMIT_INCREASE"])
+                with self.assertLogs("post_merge_check", level="WARNING"):
+                    seen = post_merge_check.notice_merges(self.conn, forge, NOW, classify_risk=classify)
+                self.assertEqual(seen["failed"], [url])
+                self.assertEqual(seen["closed"], [])
+                row = dict(self.conn.execute("SELECT * FROM post_merge_records WHERE url = ?", (url,)).fetchone())
+                self.assertEqual(row["kind"], "risk:pending")
+                self.assertIsNone(row["merged_at"])
 
     def test_notice_merges_drops_non_risk_docs_only_pending_row(self):
-        url = self._insert_pending(103)
-        forge = FakeForge({103: {"state": "merged", "closed": NOW.isoformat(), "mergeCommit": "abc", "labels": []}})
+        url = self._insert_pending(104)
+        forge = FakeForge({104: {"state": "merged", "closed": NOW.isoformat(), "mergeCommit": "abc", "labels": []}})
         classify = lambda repo, number, proposal: {
             "risk_level": "low",
             "supported": True,
@@ -1312,8 +1297,8 @@ class RiskPostMergeCheckTest(unittest.TestCase):
         self.assertIsNone(self.conn.execute("SELECT * FROM post_merge_records WHERE url = ?", (url,)).fetchone())
 
     def test_notice_merges_retries_when_classify_risk_raises(self):
-        url = self._insert_pending(104)
-        forge = FakeForge({104: {"state": "merged", "closed": NOW.isoformat(), "mergeCommit": "abc", "labels": []}})
+        url = self._insert_pending(105)
+        forge = FakeForge({105: {"state": "merged", "closed": NOW.isoformat(), "mergeCommit": "abc", "labels": []}})
         with self.assertLogs("post_merge_check", level="WARNING"):
             seen = post_merge_check.notice_merges(
                 self.conn, forge, NOW, classify_risk=lambda *_: (_ for _ in ()).throw(RuntimeError("broker down"))
@@ -1324,10 +1309,10 @@ class RiskPostMergeCheckTest(unittest.TestCase):
         self.assertIsNone(row["merged_at"])
 
     def test_watch_health_passes_non_workload_risk_record_after_apply(self):
-        url = f"{REPO}/pull/105"
+        url = f"{REPO}/pull/106"
         self.conn.execute(
             "INSERT INTO post_merge_records (url, repo, number, kind, project, location, cluster, namespace, "
-            "object, merged_at, merge_commit, applied_at) VALUES (?, ?, 105, 'risk:CONFIGMAP_DATA_CHANGE', "
+            "object, merged_at, merge_commit, applied_at) VALUES (?, ?, 106, 'risk:CONFIGMAP_DATA_CHANGE', "
             "'p', 'us-central1', 'dev-c', 'shop', 'ConfigMap/app-cfg', ?, 'abc123', ?)",
             (url, REPO, (NOW - timedelta(minutes=10)).isoformat(), (NOW - timedelta(minutes=5)).isoformat()),
         )
@@ -1341,25 +1326,16 @@ class RiskPostMergeCheckTest(unittest.TestCase):
         self.assertEqual(row["health_result"], post_merge_check.HEALTH_PASSED)
         self.assertIn("ConfigMap/app-cfg", row["health_detail"])
 
-
-    def test_notice_merges_rejects_missing_sha_status_and_unsupported_error_code(self):
-        url = self._insert_pending(106)
+    def test_notice_merges_drops_permanent_no_merge_commit_verdict(self):
+        url = self._insert_pending(107)
         forge = FakeForge(
             {
-                106: {
+                107: {
                     "state": "merged",
                     "closed": NOW.isoformat(),
                     "mergeCommit": "",
                     "sourceRevision": "aaa111222333",
                     "labels": ["kube-agents:auto-merge"],
-                    "commitStatuses": [
-                        {
-                            "context": "kube-agents/risk",
-                            "state": "success",
-                            # Missing revision/sha: must fail closed and NOT be trusted.
-                            "description": "risk:low (non_disruptive, easy) base:111111111111 [REPLICA_COUNT_CHANGE]",
-                        },
-                    ],
                 }
             }
         )

@@ -99,7 +99,6 @@ PROPOSAL_OPENED_AT_MAX_CHARS = 64
 # pr_opened plugin read the kinds from fix_recipes/registry.py.
 POST_MERGE_KINDS = tuple(sorted(fix_recipes_registry.kinds()))
 POST_MERGE_RISK_PENDING_KIND = "risk:pending"
-POST_MERGE_MIGRATION_COLUMNS = ("changed_paths", "risk_level", "reason_codes")
 POST_MERGE_FIELD_MAX_CHARS = 256
 # The upward compression walk `_session_origin` takes, as
 # deploy/docker/patches/kanban_event_routing.py `_compression_ancestors` takes it.
@@ -2160,14 +2159,27 @@ def init_db() -> None:
             # Columns added after the initial table: `changed_paths` (files changed
             # by a merged fix), `risk_level`, and `reason_codes` (broker-verified
             # classification metadata populated on merge for risk-gated proposals).
+            # Each ALTER TABLE stays a string literal so check_sqlite_query_plans.py
+            # does not count it as an unreadable dynamic statement.
             existing_pm_cols = {row[1] for row in conn.execute("PRAGMA table_info(post_merge_records)")}
-            for col in POST_MERGE_MIGRATION_COLUMNS:
-                if col not in existing_pm_cols:
-                    try:
-                        conn.execute(f"ALTER TABLE post_merge_records ADD COLUMN {col} TEXT")
-                    except sqlite3.OperationalError as exc:
-                        if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
-                            raise
+            if "changed_paths" not in existing_pm_cols:
+                try:
+                    conn.execute("ALTER TABLE post_merge_records ADD COLUMN changed_paths TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if "risk_level" not in existing_pm_cols:
+                try:
+                    conn.execute("ALTER TABLE post_merge_records ADD COLUMN risk_level TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if "reason_codes" not in existing_pm_cols:
+                try:
+                    conn.execute("ALTER TABLE post_merge_records ADD COLUMN reason_codes TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
             # One-time stamp tickets for a card's board origin; spent or
             # expired rows are removed by `cleanup_old_records`.
             conn.execute(
@@ -9148,7 +9160,7 @@ def post_post_merge_record(request_data: Dict[str, Any]) -> Dict[str, bool]:
     if track_risk:
         # Never trust opener-supplied kind, risk_level, reason_codes, cluster,
         # object, or environment: post_merge_check populates them on merge from
-        # broker-verified `proposal-classify-risk` / SHA-bound `kube-agents/risk`.
+        # broker-verified `proposal-classify-risk`.
         kind = POST_MERGE_RISK_PENDING_KIND
         cluster = ""
         workload = ""
