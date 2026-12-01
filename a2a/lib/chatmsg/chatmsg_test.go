@@ -22,7 +22,7 @@ func full() Message {
 		Rows:     []Row{{Text: "`prod-eu` is on 1.30, stable is 1.31", Severity: "major", Detail: "since 9/12"}},
 		After:    []string{"2 more are in the ledger issue."},
 		Fold: &Fold{
-			Title: "why",
+			Title: "details",
 			Text:  "Each cluster's channel and version, as `gcloud` reported them.",
 			Table: &Table{Columns: []string{"cluster", "channel", "version"}, Rows: [][]string{{"prod-eu", "none", "1.30.4"}}},
 		},

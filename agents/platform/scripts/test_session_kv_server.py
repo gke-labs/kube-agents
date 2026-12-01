@@ -7268,7 +7268,7 @@ class TestSlackAuditHeadline(unittest.TestCase):
         self.assertEqual(calls, [])
         chat, text = via.call_args.args[3:5]
         self.assertEqual(chat["detail"], self.FAILED_LINE)
-        self.assertEqual(chat["fold"], {"title": "why", "text": self.FAILED.strip()})
+        self.assertEqual(chat["fold"], {"title": "details", "text": self.FAILED.strip()})
         self.assertEqual(text, self.FAILED.strip())
 
     def test_under_next_a_failed_audit_whose_card_did_not_post_goes_out_whole(self):

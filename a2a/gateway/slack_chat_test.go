@@ -221,6 +221,9 @@ func TestSlackChatSideBarStartsAfterTheFold(t *testing.T) {
 	if len(layout.Blocks) != 3 || layout.Blocks[2]["type"] != "container" {
 		t.Fatalf("top-level blocks = %v, want headline, detail, fold", layout.Blocks)
 	}
+	if title, _ := layout.Blocks[2]["title"].(map[string]any); title["text"] != "details" {
+		t.Fatalf("default fold title = %v, want details", title)
+	}
 	if len(layout.Attachments) != 1 || layout.Attachments[0]["color"] != "#E01E5A" {
 		t.Fatalf("attachments = %v, want the buttons in a red bar", layout.Attachments)
 	}

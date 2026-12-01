@@ -53,7 +53,7 @@ NOTE_MAX = 300
 DETAIL_MAX = 2000
 ROWS_MAX = 20
 AFTER_MAX = 5
-FOLD_TITLE_DEFAULT = "why"
+FOLD_TITLE_DEFAULT = "details"
 FOLD_TITLE_MAX = 40
 FOLD_TEXT_MAX = 12000
 CHOICES_MAX = 10
@@ -392,13 +392,13 @@ def answer_message(markdown: str) -> dict | None:
     """An answer laid out: its first sentence as the headline, the rest as the detail.
 
     ``slack_presenter.split_answer``'s rules. A rest longer than a detail holds
-    goes under "why" instead. None when today posts it plain: no headline (an
+    goes under "details" instead. None when today posts it plain: no headline (an
     answer that opens on a code fence) or a rest past :data:`FOLD_TEXT_MAX`.
 
     An answer that ends by asking which of its options to take
     (``slack_moments.answer_choices``) offers them as choices instead: the
     detail is its opening paragraph, each option's shown line and the question,
-    and the rest goes under "why". A choice the gateway would read as a command,
+    and the rest goes under "details". A choice the gateway would read as a command,
     or a detail past :data:`DETAIL_MAX`, keeps the layout above.
 
     An answer is laid out without any step-shaped line at its end

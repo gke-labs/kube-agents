@@ -79,7 +79,7 @@ BLOCK_KIT = Path(__file__).resolve().parents[1] / "plugins" / "platforms" / "sla
 
 SLACK = "slack"
 COMPLETED = "completed"
-FOLD_TITLE = "why"
+FOLD_TITLE = "details"
 #: The adapter's ``config.extra`` switches for its own Block Kit: the local
 #: renderer the fold is rendered with, and Slack's native ``markdown`` block,
 #: which upstream prefers over it.

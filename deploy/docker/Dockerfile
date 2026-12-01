@@ -963,7 +963,7 @@ RUN cp /tmp/channel-directory/channel_directory_threads.py /opt/hermes/gateway/c
 # flag off. Anchors on apply_kanban_progress_lines' call above. Also rides this
 # COPY and RUN. See deploy/docker/patches/slack_ux_incident.py.
 # Same flag: a finished card's answer posts as its first sentence in bold and
-# the rest in a collapsed "why" fold. gateway/slack_ux_answer.py's adapter sits
+# the rest in a collapsed "details" fold. gateway/slack_ux_answer.py's adapter sits
 # inside the incident one, so it anchors on that patch's line and applies
 # after it. Also rides this COPY and RUN. See
 # deploy/docker/patches/slack_ux_answer.py.

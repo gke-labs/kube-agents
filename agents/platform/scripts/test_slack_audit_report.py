@@ -1356,7 +1356,7 @@ class FailedLineTest(unittest.TestCase):
         self.assertEqual(chat, {
             "schema": "kube-agents.chat/v1",
             "detail": "The daily workload reliability audit could not run because no GitOps repository is registered.",
-            "fold": {"title": "why", "text": WALL_LABEL.strip()},
+            "fold": {"title": "details", "text": WALL_LABEL.strip()},
         })
         self.assertEqual(text, WALL_LABEL)
         self.assertIsNone(sar.failed_chat(REPORT))

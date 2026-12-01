@@ -457,7 +457,7 @@ func TestTeamsChatTextSurvivesTheCardBuilder(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := teamsCallText(t, relay, 1)
-	for _, want := range []string{"**What is wrong**", "**Evidence**", "# not a heading"} {
+	for _, want := range []string{"**What is wrong**", "**details**", "**Evidence**", "# not a heading"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the card's text lacks %q:\n%s", want, text)
 		}

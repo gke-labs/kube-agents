@@ -401,7 +401,7 @@ class SendTest(unittest.TestCase):
             headline["elements"][0]["elements"], [{"type": "text", "text": HEADLINE, "style": {"bold": True}}]
         )
         self.assertEqual(fold["type"], "container")
-        self.assertEqual(fold["title"], {"type": "plain_text", "text": runtime.FOLD_TITLE})
+        self.assertEqual(fold["title"], {"type": "plain_text", "text": "details"})
         self.assertTrue(fold["is_collapsible"] and fold["default_collapsed"])
         self.assertEqual(fold["child_blocks"], _render_blocks(REST, adapter.format_message))
         self.assertTrue(result.success)
