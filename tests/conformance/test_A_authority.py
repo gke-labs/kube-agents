@@ -506,7 +506,7 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
         self.assertEqual(
             listed, self._MINTING_DOORS,
             "the doors that may mint run claims changed; an A2A door, the console or an "
-            "unlisted backend minting them would name a person no platform verified for us",
+            "unlisted backend minting them would name a requester no decision has admitted",
         )
         mint = self._code(source, "runClaimsFor")
         guard = (

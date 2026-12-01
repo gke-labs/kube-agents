@@ -2970,9 +2970,10 @@ Mutation(
          "\tcase discordBackend, slackBackend, gchatBackend, teamsBackend, injectBackend, a2aGoogleBackend:"),
         "test_A3_only_the_listed_doors_mint_run_claims",
         "let the Google A2A door mint run claims because it can serve a "
-        "signed-in person. No platform verifies its callers as people the way "
-        "a chat backend does, so its requester would name someone a rule that "
-        "writes on a person's behalf then trusts",
+        "signed-in person. That person reaches the door through a program, "
+        "and a door caller is admitted under a rule of its own, so a "
+        "requester minted there would name someone no decision has admitted "
+        "for a rule that writes on a person's behalf",
     ),
     Mutation(
         "A3-run-claims-allow-list-defaults-open",
