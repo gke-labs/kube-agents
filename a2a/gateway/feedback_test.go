@@ -646,3 +646,36 @@ func TestDeskReRatingWithoutAnAnswerKeepsTheKeptAnswer(t *testing.T) {
 		t.Fatalf("record = %+v, %v; want the 👎 to keep the answer the 👍 kept", rec, err)
 	}
 }
+
+// The inject door's final-answer tag follows feedbackTarget's rule whatever
+// the install's feedback (answerTarget), so it can't tag what the rating
+// skips: a hand-off turn, a wake in a chain handed to cards; and it tags the
+// chain's real final answer with its root.
+func TestAnswerTargetIsFeedbackTargetsRuleWithFeedbackOff(t *testing.T) {
+	g := &Gateway{} // feedback off: feedbackTarget names nothing
+	rec := &SessionRecord{Tasks: []TaskRef{
+		{ID: "root", Children: []string{"child"}},
+		{ID: "child", Role: taskRoleChild, RootTaskID: "root"},
+		{ID: "wake", Role: taskRoleWake, RootTaskID: "root"},
+		{ID: "handoff", DelegationEnd: "reason: delegation-refused - no"},
+		{ID: "plain"},
+	}}
+	if got := g.feedbackTarget(rec, "wake"); got != "" {
+		t.Fatalf("feedback off: feedbackTarget = %q, want none", got)
+	}
+	for task, want := range map[string]string{
+		"wake":    "root",  // the chain's real final answer
+		"plain":   "plain", // a turn that is its own root
+		"handoff": "",      // a delegation that minted no child ends failed: no answer
+		"root":    "",      // a turn that delegated does not end its chain
+		"child":   "",      // a child is never the chain's answer
+	} {
+		if got := rec.answerTarget(task); got != want {
+			t.Errorf("answerTarget(%s) = %q, want %q", task, got, want)
+		}
+	}
+	rec.markCardsAnswer("child")
+	if got := rec.answerTarget("wake"); got != "" {
+		t.Errorf("a chain handed to cards: the wake's answerTarget = %q, want none: the card's report answers", got)
+	}
+}

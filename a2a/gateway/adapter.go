@@ -369,11 +369,10 @@ type OutMessage struct {
 	// feedback, feedback.go). A backend that draws rating controls draws
 	// them on this message; every other backend ignores it.
 	Feedback string
-	// AnswerTo, when set, is the chain root a completed task's answer ends:
-	// the chain's final answer, whose end is the one its requester is told
-	// (SessionRecord.observedAs), and not a hand-off to cards. Set whatever
-	// the install's feedback; only the inject door reads it, to tag the chat
-	// entry it records (InjectEntry.AnswerTo).
+	// AnswerTo, when set, is the chain root a completed task's answer is the
+	// final answer of (SessionRecord.answerTarget, feedbackTarget's rule
+	// whatever the install's feedback). Only the inject door reads it, to tag
+	// the chat entry it records (InjectEntry.AnswerTo).
 	AnswerTo string
 	// Stop, when set, is the id of the running task whose live message
 	// this is: the status line the gateway posts for a task and edits as

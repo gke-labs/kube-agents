@@ -5340,7 +5340,7 @@ _ANSWER_CHAT = {"schema": "kube-agents.chat/v1", "headline": "The fleet is fine.
 
 def test_the_answers_chat_message_is_the_chat_entry_its_text_falls_back_to() -> None:
     """A chat entry is kept apart from the posts, the reply is unchanged, and
-    the answer's chat message is the windowed one whose text the answer holds."""
+    the answer's chat message is the entry tagged with this task (answerTo)."""
     fold = inject.Fold("task-one")
     fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
     fold.apply(entry(2, inject.ENTRY_CHAT, text="The fleet is fine. All good.", chat=_ANSWER_CHAT, answerTo="task-one"))
@@ -5396,9 +5396,9 @@ def test_an_adopted_stream_result_has_no_chat_message() -> None:
 
 
 def test_a_split_answer_still_matches_its_chat_entry() -> None:
-    """The gateway cuts a long text into pieces, closing a code fence at the
-    cut and opening it again, so the pieces joined are not the text; each
-    piece is still part of it (gateway/text.go, chatChunks)."""
+    """A long answer the gateway posts in pieces, a code fence closed and
+    reopened at the cut (gateway/text.go, chatChunks), still reads its tagged
+    chat entry: the tag, not the posts' text, names the answer's layout."""
     text = "payments-api is OOMKilled.\n\n```\nline one\nline two\n```\n\nRaise the limit."
     fold = inject.Fold("task-one")
     fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
@@ -5430,9 +5430,9 @@ def test_an_answer_the_door_rebuilt_cannot_say() -> None:
 
 
 def test_a_cut_past_a_tables_first_row_still_matches() -> None:
-    """The gateway repeats a table's header ahead of the rows after a cut, so
-    the second piece puts the header next to row three, which the text never
-    does (gateway/text.go, tableHeadAtCut)."""
+    """A table cut past its first row, its header repeated ahead of the rows
+    after the cut (gateway/text.go, tableHeadAtCut), still reads the tagged
+    chat entry."""
     text = "Three nodes are NotReady.\n\n| node | state |\n|---|---|\n| n1 | NotReady |\n| n2 | NotReady |\n| n3 | NotReady |"
     fold = inject.Fold("task-one")
     fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
