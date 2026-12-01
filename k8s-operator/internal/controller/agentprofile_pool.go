@@ -257,6 +257,12 @@ func profileWorkerRepoList(raw string) (string, bool) {
 	if text == "" {
 		return "", true
 	}
+	// A list starts with "[", as parseManagedRepoEntriesAt requires: JSON's
+	// null would otherwise unmarshal to no entries and copy as an empty list,
+	// which the reader takes as none where it refuses the source's value.
+	if !strings.HasPrefix(text, "[") {
+		return "", false
+	}
 	var items []json.RawMessage
 	if err := json.Unmarshal([]byte(text), &items); err != nil {
 		return "", false

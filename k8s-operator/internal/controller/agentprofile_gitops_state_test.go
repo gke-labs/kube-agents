@@ -13,6 +13,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
@@ -250,6 +254,8 @@ func TestProfileWorkerRepoListCutsOnlyTheUserinfo(t *testing.T) {
 	// unusable (the copy then holds the marker), never a copy that keeps it.
 	for name, bad := range map[string]string{
 		"not json":               `not json`,
+		"JSON null":              `null`,
+		"JSON null, spaced":      ` null `,
 		"not a list":             `{"type":"github"}`,
 		"only nulls":             `[null]`,
 		"only non-objects":       `["https://tok@github.com/acme/infra"]`,
@@ -282,6 +288,12 @@ func TestProfileWorkerRepoListCutsOnlyTheUserinfo(t *testing.T) {
 	if got, ok := profileWorkerGitOpsRepo(`{"type":"github","url":"https://tok@github.com:8443/acme/infra"}`); !ok || got != `{"type":"github","url":"https://github.com:8443/acme/infra"}` {
 		t.Errorf("gitops_repo entry with userinfo = %q, %v", got, ok)
 	}
+	if got, ok := profileWorkerGitOpsRepo("https://ghp_secret@github.com/acme/infra"); !ok || got != "https://github.com/acme/infra" {
+		t.Errorf("a plain gitops_repo URL with userinfo = %q, %v; want the userinfo cut", got, ok)
+	}
+	if got, ok := profileWorkerStripUserinfo("ghp_secret@github.com/acme/fleet://x"); ok {
+		t.Errorf("a value with \"://\" but no scheme prefix copies %q; want refused", got)
+	}
 	if got, ok := profileWorkerGitOpsRepo("acme/infra"); !ok || got != "acme/infra" {
 		t.Errorf("a bare gitops_repo = %q, %v", got, ok)
 	}
@@ -290,5 +302,28 @@ func TestProfileWorkerRepoListCutsOnlyTheUserinfo(t *testing.T) {
 	}
 	if got := profileWorkerGitopsStateData(map[string]string{gitopsStateGitHubHostKey: "--flags-file=/x"}); len(got) != 0 {
 		t.Errorf("a github_host that isn't a hostname copies %v", got)
+	}
+}
+
+// A failed read of the source is an error, which withholds the pass's pools
+// and Job templates, never an empty copy, which the reader would take as no
+// repository registered.
+func TestAFailedSourceReadWritesNoCopy(t *testing.T) {
+	agent := a2aTestAgent()
+	scheme := setupScheme()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, chartProfileNamespace(agent)).
+		WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if key.Namespace == agent.Namespace && key.Name == agent.Name+gitopsStateConfigMapSuffix {
+				return apierrors.NewServiceUnavailable("source read refused")
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		}}).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: scheme}
+	if err := r.copyProfileGitopsState(context.Background(), agent); err == nil {
+		t.Fatal("a failed source read returned no error")
+	}
+	var cp corev1.ConfigMap
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: profileNamespaceName(agent), Name: profileGitopsStateName(agent)}, &cp); !apierrors.IsNotFound(err) {
+		t.Errorf("a failed source read wrote a copy (%v): %v", err, cp.Data)
 	}
 }
