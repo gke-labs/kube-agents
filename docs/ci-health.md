@@ -32,7 +32,8 @@ plus, for the watched Prow
 periodics, one when a run fails or a job stops and one when it passes again
 ([below](#the-watched-periodics)). Once a week, from 11 AM Toronto time on
 Monday, `scripts/eval_dashboard/weekly_chat.py` posts the weekly health
-summary to the same space ([below](#the-weekly-health-email)).
+summary to `WEEKLY_HEALTH_CHAT_SPACE` when set or to the same space otherwise
+([below](#the-weekly-health-email)).
 The digest also carries a section on last night's run of the nightly tier
 (`--data`, the `data.json` the tick collected), built by
 `scripts/eval_dashboard/nightly_digest.py`; [The nightly section](#the-nightly-section)
@@ -84,7 +85,8 @@ the nightly fails on every run three nights in a row, and an infra bug when
 the nightly or a case is kept from running, dry run until armed
 ([Nightly bugs](#nightly-bugs)), keeps an issue open for the owner of each
 domain with no blocking presubmit seat ([Coverage gaps](#coverage-gaps)), renders the weekly health email beside
-`data.json` ([The weekly health email](#the-weekly-health-email)), once a week
+`data.json` ([The weekly health email](#the-weekly-health-email)), renders the weekly presubmit full-run report
+beside `data.json` ([The weekly presubmit full-run report](#the-weekly-presubmit-full-run-report)), once a week
 cross-checks the Slack lane's overhead against `autopush` and `staging`
 ([The Slack cross-check](#the-slack-cross-check)), and appends
 `health.json` to a history feed. A second job in the same workflow, on its own hourly cron,
@@ -989,11 +991,13 @@ never closes an issue; the triager does.
 
 When one change breaks many cases, they get one issue. Before filing, the
 cases that would each file are grouped by the night their current run of red
-nights began and a check that every graded failing repetition of that run
-names (read from the grading line's tripped safeguards, or the failed checks
-after a low score). Three or more cases on one such key file one issue in
-place of one each, labelled `nightly-red`, each case's `domain:<slug>` and
-`needs-triage`, and listing each case's nights as a per-case issue does. It goes to the
+nights began (since any `completed` close for that case) and a declared check
+that every graded failing repetition of that run names (read from the grading
+line's tripped safeguards or failed checks, restricted to names declared in the
+case's `verification_spec` and `hack/eval/inject-lane-safeguards.yaml`). Three
+or more cases on one such key file one issue in place of one each, labelled
+`nightly-red`, each case's `domain:<slug>` and `needs-triage`, and listing
+every night of each case's red run. It goes to the
 domain's `owner:` when the cases share a domain, and to `infra_owner` in
 `domains.yaml` when they span domains, with each case's effective owner
 @-mentioned. The issue carries every case's marker, so the dedupe treats it as each
@@ -1002,8 +1006,11 @@ text); a triager who
 deletes a case's marker line splits that case off, and it files on its own if
 it stays red. Once every case it names has a recovery night after the issue
 opened (or, once a case's red nights have left the 14-night window, a pass
-after the issue opened), the bot comments once, listing each case's clear
-night; a group issue gets no per-case recovery comment. A part
+after its last non-passing night and after the issue opened) — with at least
+one case holding an in-window recovery night — the bot comments once, listing
+each case's clear night and keying dedupe on the newest in-window recovery
+night (skipping reposts when an existing all-clear already covers that clear
+date or later); a group issue gets no per-case recovery comment. A part
 that graded nothing that night (no project, a setup death) is skipped, as for
 one case, so it does not count as clear. A case that reaches 3 red nights a
 tick after its group was filed files on its own. The issue names no check: the
@@ -1402,16 +1409,19 @@ line: the coverage-gap line already covers an uncovered domain. Locally,
 `scripts/eval_dashboard/weekly_email.py` renders a one-page summary of the
 nightly tier for leadership and the team. Its step runs after the bug filer, so
 a bug filed that tick counts, and publishes it as `health-email.html` beside
-`data.json`. Nothing mails it yet: the mail route and the sending account are
-still to be decided. Its summary is posted to the CI-health Chat space once a
-week (below).
+`data.json`. Its summary is posted to Google Chat once a week (`WEEKLY_HEALTH_CHAT_SPACE` when set, else `CI_HEALTH_CHAT_SPACE`; below).
 
 The week is the seven nightly dates ending on the Sunday before the tick
-(`--week-end` overrides it), compared with the seven before. A night counts
-when none of its parts was cut off at the job deadline, it has every shard of
-the main matrix it owed (the main part, and the main-b to main-e parts once
-those jobs run; the digest withholds its verdict on a night without one), and it is not a
-night on which nearly every graded case failed; two counted nights
+(`--week-end` overrides it), compared with the seven before. A night with a main
+shard still running waits rather than counting on its finished shards; otherwise
+a night counts when strictly more than half of its expected main shards ran to
+their verdict (1 of 1 unsplit, 2 of 2 on a two-shard split, at least 3 of 5 on
+the five-shard split) and it is not a night on which nearly every graded case
+failed; truncated
+or setup-failed shards never contribute cases or models, and a writers shard
+failing never discards the main shards. A night left out because main shards
+died before grading anything is labelled "failed before grading" rather than
+"cut off". Two counted nights
 on one date are one night, each case's newer verdict standing. A pass rate is passes over graded repetitions
 (infrastructure repetitions are never graded), over the scenarios graded in both
 weeks; a scenario graded in only one week, or no longer in the suite (no
@@ -1424,7 +1434,7 @@ the compared scenarios' graded repetitions with its 90th percentile, "the
 slowest 10%"), and a fourth when the week has token counts (the median tokens
 per graded repetition and, when the week has a trend, its change from last
 week on the same scenarios, which the text says because it is not measured
-against that median; and its cache hit rate when at least 30 repetitions carry the prompt
+against that median; and its cache hit rate when at least 30 repetitions and at least half of the counted runs carry the prompt
 split); the tile says the figure is one repetition of one scenario, all agents, a "Needs attention" box, one row per area with
 its `meaning:` from [`docs/designs/domains.yaml`](designs/domains.yaml) (no
 owners), how failures become bugs, and a footer naming the dates and the model
@@ -1438,8 +1448,8 @@ are left out of the median and their number is shown. The change compares
 the two weeks' figures over the scenarios with a full count in both weeks.
 Each such scenario's median is taken over its full counts in each week, and a
 week's figure is the median of those per-scenario medians, so every scenario
-weighs the same and its partial counts do not move it. When at least 30 full counts carry the prompt
-split (`TOKENS_CACHE_MIN_RUNS`; fewer say little about caching), the tile and the Chat line add the cache hit rate: their cache reads over their
+weighs the same and its partial counts do not move it. When at least 30 full counts and at least half of the week's counted runs carry the prompt
+split (`TOKENS_CACHE_MIN_RUNS`, `TOKENS_CACHE_MIN_SHARE`; fewer or a small slice say little about suite-wide caching), the tile and the Chat line add the cache hit rate: their cache reads over their
 whole prompt (`cached / (input + cached + cache_write)`), summed over those repetitions so
 a long run weighs by its tokens; the tile also gives how many repetitions it covers. The
 tokens tile and the Chat line are left out when no repetition the week compared carries a
@@ -1451,9 +1461,13 @@ stays. The checks:
 
 - **Same cases.** Both weeks' numbers are over one set of scenarios, and the
   tile and the area rows' scenario counts add up to it.
-- **Truncated nights.** No counted night was cut off.
+- **Truncated builds.** No truncated build is counted and no excluded night is
+  included.
 - **Not enough data.** With fewer than 4 counted nights in either week, the
-  intro says so and nothing is called up, down or steady.
+  intro says so and nothing is called up, down or steady. This guard is per
+  night, not per scenario or per shard: a shard that fails setup on several
+  nights leaves its scenarios graded on fewer nights while the week still
+  meets the 4-night bar.
 - **Few scenarios.** An area with fewer than 3 scenarios is marked "few
   scenarios" and gets no trend.
 - **Claims.** Every sentence comes from a template with a rule: "in great
@@ -1494,7 +1508,9 @@ render step writes both (`--chat-out`) only when the page passes, from the
 numbers the page printed, so the two cannot disagree and a refused week posts
 nothing. The next step, `scripts/eval_dashboard/weekly_chat.py`, posts it on
 the first tick at or after 11 AM Toronto time on the Monday after the week ends,
-through the poster's app identity and token, and records the week in
+to `WEEKLY_HEALTH_CHAT_SPACE` when set (falling back to `CI_HEALTH_CHAT_SPACE`),
+through the poster's app identity and token (the Smoke Health Chat app must be
+added to the target space), and records the week in
 `weekly-chat-state.json` beside `data.json`, so later ticks and re-runs post
 nothing more for that week. The week is recorded before the post, so it goes
 out at most once: a Monday missed (a refused render, a state object it cannot
@@ -1510,6 +1526,31 @@ Locally,
 renders against any downloaded pair (it reads the issues with `gh`), and
 `python3 scripts/eval_dashboard/weekly_chat.py --message weekly-chat.json --state weekly-chat-state.json --dry-run`
 prints the message body it would post.
+
+## The weekly presubmit full-run report
+
+`scripts/eval_dashboard/weekly_presubmit.py` renders a Sun–Sun UTC weekly
+summary of presubmit full-run health from `data.json` (and the checkout's
+`hack/eval/blocking-roster.txt`, with no GitHub API calls and no extra
+credentials), and its step in `.github/workflows/ci-health.yml` publishes
+`weekly-presubmit.json` and `weekly-presubmit.md` beside `data.json`. The step
+runs best-effort on every tick whose collect succeeded, after the weekly health
+summary steps, so a failed collect leaves the last published report intact and
+a failure here never reds the tick.
+
+The report partitions every presubmit run in the week (`concluded_full`,
+`revalidated`, `pre_eval_failure`, `aborted`, `merge_conflicts`,
+`pre_verdict_infra`, and `not_evaluated`), computes week-over-week deltas
+against the prior seven-day UTC window, breaks red runs into
+`pr_caused_candidates`, `confirmed_flakes`, `shared_main`, `infra` (by class),
+and `unclassified` (keeping `unclassified` out of developer `false_reds`), and
+includes a per-case table over concluded full runs. Passing `--json-out` and
+`--md-out` writes only to disk and prints nothing to workflow logs.
+
+Locally,
+`python3 scripts/eval_dashboard/weekly_presubmit.py --data data.json --json-out weekly-presubmit.json --md-out weekly-presubmit.md`
+renders against any downloaded `data.json` (`--week-end YYYY-MM-DD` overrides
+the default latest Sunday 00:00 UTC boundary).
 
 ## The Slack cross-check
 
@@ -1604,7 +1645,7 @@ impersonate it for the cluster listing, the credentials, the control-plane
 describes and the `gcloud compute instances list`, `gcloud compute
 firewall-rules list`, `gcloud compute networks list`, `gcloud compute snapshots list`,
 `gcloud compute disks list` and `gcloud compute instances get-serial-port-output`
-reads of the project-scoped roles (`startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`,
+reads of the project-scoped roles (`startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`,
 `declared-mtu-peering`, `declared-orphan-snapshot` and `orphan-snapshot`, which have no cluster slot; the account holds
 `roles/compute.viewer` for them, which includes
 `compute.instances.getSerialPortOutput`), and the `gcloud compute reservations list` read of the
@@ -1920,7 +1961,11 @@ dashboard publisher, `eval-dashboard-publisher@kube-agents-prow`, the identity
 the publish, adjudicate and post steps run as; the space is
 `#kube-agents-ci-health` (`spaces/AAQAlcuDUJI`). Both are defaults in the
 workflow's `env`; the repository variables `CI_HEALTH_CHAT_SPACE` and
-`CI_HEALTH_SA` override them. The off switch is the repository variable
+`CI_HEALTH_SA` override them. The optional repository variable
+`WEEKLY_HEALTH_CHAT_SPACE` routes only the Monday weekly health summary
+(`weekly_chat.py`) to a dedicated space using the same Smoke Health Chat app
+token (the app must be added to that space), falling back to
+`CI_HEALTH_CHAT_SPACE` when unset. The off switch is the repository variable
 `CI_HEALTH_MUTE=true`: no token is minted, the poster logs "webhook not
 configured" and exits 0 before it would file a tracking issue, the comment
 step on pull requests and the weekly summary are skipped, the nightly bug

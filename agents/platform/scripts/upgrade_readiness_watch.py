@@ -57,7 +57,8 @@ scope on this pod, where the reconcile's snapshot is
 render until a reconcile tick writes a snapshot that answers), and hands the report the resolved
 scope beside each ``--project``, the ``collector_args`` the platform_control
 ``fleet_scope`` tool hands the SOPs less ``--scope-exclude-clusters``, which the
-watch omits beside ``--project`` (``--scope-projects``, ``--scope-unread``):
+watch omits beside ``--project`` (``--scope-projects``, ``--scope-unread``, and
+``--scope-network-hosts``, which the report ignores):
 the report reads a project inside the scope and refuses one outside it with
 the reason, which the table carries as that project's failure; an install
 that declares none keeps the bare flag, and a render this pod cannot read

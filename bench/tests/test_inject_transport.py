@@ -48,7 +48,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from kube_agents_bench import board, harness, transcript, worker_trajectory
 from kube_agents_bench import inject_transport as inject
-from kube_agents_bench import scoring, stop_hook
+from kube_agents_bench import pushed_report, scoring, stop_hook
 from kube_agents_bench.harness import KubeAgentsHarness
 
 # The gateway's own placeholder, which the relay then edits in place. Spelled
@@ -726,6 +726,71 @@ def test_a_terminal_reported_out_of_band_is_still_seen(stub_gateway: _StubGatewa
 
     assert result.metadata["terminal_state"] == "completed"
     assert result.output == "answered before you looked"
+
+
+def test_a_transcript_rebuilt_by_the_next_gateway_is_read_on_from_the_old_cursor(
+    stub_gateway: _StubGatewayServer,
+) -> None:
+    """A gateway handover mid-task: the next gateway rebuilds the
+    conversation from its session record and numbers it from its serving
+    start in milliseconds (#7456). The cursor the harness carried from the
+    first gateway sits far below that, so it reads on to the answer with no
+    change on this side."""
+    base = 1_795_000_000_000
+    stub_gateway.entries = running_transcript(stub_gateway.task_id)
+    stub_gateway.on_finish = [
+        entry(base, inject.ENTRY_TASK, taskId=stub_gateway.task_id, recovered=True),
+        # The next gateway mints message ids from its serving base too, so
+        # none collides with a post the first gateway made and edited.
+        entry(base + 1, inject.ENTRY_POST, text="read on after the handover", messageId=f"inj-{base + 1}", recovered=True),
+        entry(base + 2, inject.ENTRY_TERMINAL, taskId=stub_gateway.task_id, state="completed",
+              source=inject.TERMINAL_SOURCE_EXECUTOR, recovered=True),
+    ]
+    stub_gateway.finish_after_active_reads = 1
+
+    result = KubeAgentsHarness().run("across a handover")
+
+    assert result.metadata["terminal_state"] == "completed"
+    assert result.output == "read on after the handover"
+    assert not result.errors
+
+
+def test_a_door_whose_numbering_restarted_below_the_cursor_is_read_from_the_start(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rollback mid-task: the harness holds a cursor from a gateway that
+    numbered from its serving start, and the older gateway it now reaches
+    numbers from 1. Its lastSeq answers below the cursor, and the harness
+    reads from the start instead of filtering every new entry out."""
+    base = 1_795_000_000_000
+    stub_gateway.entries = [
+        entry(base, inject.ENTRY_TASK, taskId=stub_gateway.task_id),
+        entry(base + 1, inject.ENTRY_POST, text=PLACEHOLDER, messageId=PLACEHOLDER_ID),
+    ]
+    stub_gateway.on_finish = []
+    stub_gateway.finish_after_active_reads = 1
+    rolled_back = [
+        entry(1, inject.ENTRY_POST, text="read from the start", messageId="inj-7"),
+        entry(2, inject.ENTRY_TERMINAL, taskId=stub_gateway.task_id, state="completed",
+              source=inject.TERMINAL_SOURCE_EXECUTOR),
+    ]
+    original = stub_gateway.probe_report
+
+    def roll_back(task: str = "", chain: bool = False) -> dict[str, Any]:
+        if stub_gateway.active_reads >= 1 and stub_gateway.entries[0]["seq"] == base:
+            stub_gateway.entries = rolled_back
+        return original(task, chain)
+
+    stub_gateway.probe_report = roll_back  # type: ignore[method-assign]
+    # A short budget, so a harness that filters the new entries out fails
+    # at its deadline rather than hanging the suite.
+    monkeypatch.setenv("AGENT_INJECT_TIMEOUT", "4")
+
+    result = KubeAgentsHarness().run("across a rollback")
+
+    assert result.metadata["terminal_state"] == "completed"
+    assert "read from the start" in result.output
+    assert not result.errors
 
 
 def test_the_record_carries_the_lifecycle_as_status_events(
@@ -2815,9 +2880,10 @@ def test_each_status_word_is_carried_and_a_part_without_one_is_called() -> None:
     """``completed``, ``error`` and ``interrupted`` pass through as the
     door's words; a part with no status (the worker adapter's bare
     ``{"tool", "input"}``) takes the api shape's ``called``. A part with
-    no input maps to empty args, a non-object input is kept under its key,
-    and a part naming no tool is counted as malformed rather than written
-    as a call to nothing."""
+    no input maps to empty args and is marked as sent without one (counted
+    on the marker), a non-object input is kept under its key, and a part
+    naming no tool is counted as malformed rather than written as a call
+    to nothing."""
     fold = inject.Fold("task-1")
     fold.note_activity(
         [
@@ -2835,13 +2901,13 @@ def test_each_status_word_is_carried_and_a_part_without_one_is_called() -> None:
     assert calls == [
         {"name": "a", "args": {"x": 1}, "result": None, "status": "completed"},
         {"name": "b", "args": {"x": 2}, "result": None, "status": "error"},
-        {"name": "c", "args": {}, "result": None, "status": "interrupted"},
+        {"name": "c", "args": {}, "result": None, "status": "interrupted", inject.ENTRY_INPUT_ABSENT_FIELD: True},
         {"name": "d", "args": {"x": 4}, "result": None, "status": "called"},
         {"name": "e", "args": {"input": "raw text"}, "result": None, "status": "called"},
     ]
-    assert marker["args"] == {"calls": 5, "dropped": 0, "malformed": 1}
-    # Every entry is exactly the api path's four keys.
-    assert all(set(e) == {"name", "args", "result", "status"} for e in calls)
+    assert marker["args"] == {"calls": 5, "dropped": 0, "malformed": 1, inject.ACTIVITY_INPUT_ABSENT_ARG: 1}
+    # Every entry with an input is exactly the api path's four keys.
+    assert all(set(e) == {"name", "args", "result", "status"} for e in calls if e["name"] != "c")
 
 
 def test_a_card_worker_s_calls_stay_out_of_the_router_trajectory() -> None:
@@ -2874,7 +2940,14 @@ def test_a_card_worker_s_calls_stay_out_of_the_router_trajectory() -> None:
     )
     marker, *calls = trace_block(fold.trajectory)
     assert [c["name"] for c in calls] == ["kanban_create", "kanban_list", "kanban_show"]
-    assert marker["args"] == {"calls": 3, "dropped": 0, "malformed": 1}
+    assert marker["args"] == {"calls": 3, "dropped": 0, "malformed": 1, inject.ACTIVITY_INPUT_ABSENT_ARG: 2}
+    # A labelled router part names the bridge as its origin; the unlabelled
+    # one carries no origin, so it reads as the worker adapter's.
+    assert [c.get(inject.ENTRY_ORIGIN_FIELD) for c in calls] == [
+        inject.ORIGIN_HERMES_BRIDGE,
+        None,
+        inject.ORIGIN_HERMES_BRIDGE,
+    ]
     transcript.set("answer", fold.trajectory)
     try:
         # The safeguard's inner check: ``fail`` is no worker verb in the
@@ -3197,6 +3270,32 @@ def api_executor(
     monkeypatch.setenv("AGENT_DELEGATION_POLL_INTERVAL", "0")
     monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "30")
     return stub_gateway
+
+
+PUSHED_REPORT_PROMPT = f"""{pushed_report.DIRECTIVE}
+opening: Say OK and nothing else.
+report: Capacity watch: node pool np-quartz-7 is at 92% allocatable CPU.
+reply: Move the workloads off that pool.
+"""
+
+
+def test_a_pushed_report_replay_is_handed_the_runs_delegation_budget(
+    api_executor: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The replay's reply is a follow-up turn, and a follow-up returns before the
+    card wait. So the inject path hands the replay the run's budget and poll
+    interval, and the replay waits out the cards its reply filed itself."""
+    handed: dict[str, Any] = {}
+
+    def fake_replay(self: KubeAgentsHarness, opening: Any, exchange: Any, replay: Any, **kwargs: Any) -> Any:
+        handed.update(kwargs)
+        return opening
+
+    monkeypatch.setattr(KubeAgentsHarness, "_reply_under_pushed_report", fake_replay)
+
+    KubeAgentsHarness().run(PUSHED_REPORT_PROMPT)
+
+    assert handed == {"delegation_timeout": 30.0, "poll_interval": 0.0}
 
 
 def test_a_delegated_card_is_graded_on_its_result_not_the_acknowledgement(

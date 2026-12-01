@@ -94,11 +94,14 @@ Five behaviours worth knowing before the first run:
   controls cloud-plane writes only — Kubernetes RBAC is read-only in every set, and the GitOps
   pull-request path works in every set. See the site's
   [security and IAM reference](docs/site/src/content/docs/reference/security-and-iam.md).
-- **The agent runs sandboxed under gVisor**, because it executes model-authored commands and an
-  unsandboxed pod shares the node kernel with everything else on the node. Autopilot, the shape a
-  fresh install creates, ships the RuntimeClass and needs no node pool, from GKE `1.27.4-gke.800`
-  on — so the sandbox costs nothing there. On a Standard cluster it provisions a `gvisor-pool`
-  node pool of one `e2-standard-4` per zone, autoscaling to two. The module's
+- **Model-executing pods run sandboxed under gVisor** (`<agent>-shell`, `AgentProfile` workers, and
+  A2A session pods, via `platformAgent.harness.experimental.shellSandbox.runtimeClassName`),
+  because they execute model-authored commands that would otherwise share the node kernel. The
+  gateway pod (`<agent>-gateway`) stays on the standard container runtime by default so its SQLite
+  databases are not served over gVisor's gofer mount. Autopilot, the shape a fresh install creates,
+  ships the RuntimeClass and needs no node pool, from GKE `1.27.4-gke.800` on — so the sandbox
+  costs nothing there. On a Standard cluster it provisions a `gvisor-pool` node pool of one
+  `e2-standard-4` per zone, autoscaling to two. The module's
   [sizing inputs](terraform/modules/gke-cluster/README.md#sizing-the-node-pools) resize it;
   `install.sh` writes none of the explicit `standard_*` or `gvisor_*` inputs, and sets or offers
   `TF_VAR_sizing_profile=fleet` on a fresh Standard install with 25 or more visible clusters when
@@ -448,7 +451,7 @@ An agent given that prompt, or reading this file on its own, follows these steps
    their credentials from a Secret the operator creates in the agent's namespace and names with
    `--litellm-env-secret` (the SAP service key under `AICORE_SERVICE_KEY`; a slug outside the menu
    also needs `--model-default-name`); the same flag carries an `openai_compatible` gateway's OAuth2
-   client credentials. [Inference gateway](docs/site/src/content/docs/concepts/inference-gateway.md#a-credentials-secret-for-the-gateway)
+   client credentials, and a custom Vertex AI endpoint host (`VERTEXAI_API_BASE`) for `vertex_ai`. [Inference gateway](docs/site/src/content/docs/concepts/inference-gateway.md#a-credentials-secret-for-the-gateway)
    has every setting. For a GitOps repository on
    GitLab or Bitbucket, do not ask the operator to paste the token. The two safe ways are in
    [GitOps Repository on GitLab](#gitops-repository-on-gitlab) and
@@ -738,12 +741,12 @@ If you enabled Google Chat or Slack during the install, perform the following re
 ##### 1. Google Chat Configuration (`GOOGLE_CHAT_ENABLED=true`)
 
 1. **Configure the Google Chat API endpoint in GCP Console**:
-   - Open the Google Chat API configuration page: `https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=<PROJECT_ID>`
+   - Open the Google Chat API configuration page: `https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=<CHAT_PROJECT_ID>` (where `<CHAT_PROJECT_ID>` is `<PROJECT_ID>` unless `--chat-project-id` / `CHAT_PROJECT_ID` was set to a separate project; when `--chat-manage-project=false` was used, first have the Chat project administrator run the `gcloud` commands printed by the installer)
    - Set the **App name** to `GKE Platform Agent Bot`.
    - Optionally set an **Avatar URL** pointing at an image you host.
    - Under **Connection settings**, select **Cloud Pub/Sub** and enter the Cloud Pub/Sub topic created during provisioning:
      ```text
-     projects/<PROJECT_ID>/topics/<CHAT_TOPIC_NAME>
+     projects/<CHAT_PROJECT_ID>/topics/<CHAT_TOPIC_NAME>
      ```
    - Under **Visibility**, select **Specific people and groups in your domain** and enter your email address (`ALLOWED_USERS`).
 2. **Send a Test Direct Message**:
@@ -791,8 +794,8 @@ kubectl exec -it deployment/platform-agent-gateway -n kubeagents-system -c platf
   front door, which is where a chat message would have landed. See the site's
   [ChatOps](docs/site/src/content/docs/concepts/chatops.md) for the difference and for what a
   chat-less install does not exercise.
-- `kubectl port-forward` is not an alternative here: the agent runs sandboxed under gVisor by
-  default and the forward cannot see into the sandbox. `kubectl exec` enters it.
+- If you also isolate `<agent>-gateway` itself via `deployment.availability.runtimeClassName: gvisor`,
+  `kubectl port-forward` cannot see into the sandbox; use `kubectl exec` instead.
 
 To add a chat platform later, edit `install.env` and re-run `./install.sh`, then follow Step 5:
 
@@ -832,7 +835,7 @@ The agent can use a GitOps repository on a GitHub Enterprise Server instance: a 
 
     The first command prints the instance's address. The second prints `200`, or `401` on an instance in private mode, which asks for a credential even here; both mean that the cluster reaches the instance and trusts its certificate. A curl error (no route, a DNS failure, or a certificate error) means that the path is not ready: fix the route, the firewall rule or the DNS zone, and run the check again. Until it passes, the agent's calls to the instance fail. For an instance whose certificate a public CA signed, drop `--cacert /tmp/ca.crt` and the `< /path/to/ca.pem`.
 
-- **The GitHub App, on the instance.** An App belongs to one GitHub host, so create it on the GitHub Enterprise Server, not on github.com, as an App that the organization owns (the organization's **Settings → Developer settings → GitHub Apps → New GitHub App** on the instance). Give it the repository permissions `Contents: Read & write`, `Pull requests: Read & write` and `Issues: Read & write`. It needs no webhook: clear "Active" under Webhook. Install it on the organization that owns the GitOps repository, and give the installation access to the GitOps repository and to each repository that the agent reads as context ("All repositories", or "Only select repositories" with those repositories). The repository must be owned by an organization, and it must exist before the install: the installer does not create it. Record the App ID, and download the App's private key (a `.pem` file).
+- **The GitHub App, on the instance.** An App belongs to one GitHub host, so create it on the GitHub Enterprise Server, not on github.com, as an App that the organization owns (the organization's **Settings → Developer settings → GitHub Apps → New GitHub App** on the instance). Give it the repository permissions `Contents: Read & write`, `Pull requests: Read & write` and `Issues: Read & write`. It needs no webhook: clear "Active" under Webhook. Install it on the organization that owns the GitOps repository, and give the installation access to the GitOps repository, to each managed repository and to each repository that the agent reads as context ("All repositories", or "Only select repositories" with those repositories). The repository must be owned by an organization, and it must exist before the install: the installer does not create it. Record the App ID, and download the App's private key (a `.pem` file).
 - **The CA file.** Only when a private CA signed the instance's certificate: a regular PEM file with the root CA, and also the intermediate CAs if the server does not send them. It holds certificates only, no private key. Do not use `/dev/stdin` or a process substitution for it.
 - **The tools.** The tools of Method 0 (`install.sh` also checks for the GitHub CLI, `gh`, and installs it when it is missing, but does not use it for the instance), and `go` 1.21 or later for the key import (`install.sh` offers to install it). The Terraform + Helm method does not need `gh`.
 - **The release.** Use a release whose `install.sh --help` describes `--gitops-host` for a GitHub Enterprise Server.
@@ -950,7 +953,7 @@ The composition declares the github forge at `gitops_host` in `spec.integration.
 3. **Apply** from `terraform/examples/full-install` with `KUBE_AGENTS_STATE_BUCKET=auto ./lifecycle.sh apply`. `lifecycle.sh` adopts a key ring and key that already exist; a bare `terraform apply` does not. On a new cluster, create the CA Secret after the apply, and restart the minter: `kubectl rollout restart deployment/github-token-minter -n kubeagents-system`.
 4. **Check the install** as above. To upgrade, move the checkout to the new release, apply `charts/kube-agents/crds/`, and apply again. To remove it, run `KUBE_AGENTS_STATE_BUCKET=auto ./lifecycle.sh destroy`.
 
-With Helm alone (no Terraform), put the forge in `platformAgent.integration.forges` and `repositories` in your values file (`provider: github`, `host`, `namespace`, and `caBundleRef`), with `githubMinter.enabled`, `githubMinter.org`, `githubMinter.repo` and `githubMinter.appId`, and provision the minter's Google Cloud resources with the [`github-minter`](terraform/modules/github-minter) module. The manual kustomize path (`make deploy-github`, Method 2) does not set the minter's API URL or CA.
+With Helm alone (no Terraform), put the forge in `platformAgent.integration.forges` and `repositories` in your values file (`provider: github`, `host`, `namespace`, and `caBundleRef`), with `githubMinter.enabled`, `githubMinter.org`, `githubMinter.repo` and `githubMinter.appId`, and provision the minter's Google Cloud resources with the [`github-minter`](terraform/modules/github-minter) module. [Path 3: Helm with no installer](docs/site/src/content/docs/deploy/token-minter.md#path-3-helm-with-no-installer) in the token minter guide lists each item in order. The manual kustomize path (`make deploy-github`, Method 2) does not set the minter's API URL or CA.
 
 How the broker and the minter use the instance, and what is not supported (a port other than 443, a renamed repository, github.com and an instance in one install): see the [token minter guide](docs/site/src/content/docs/deploy/token-minter.md#github-enterprise-server) and the [PlatformAgent CRD reference](docs/site/src/content/docs/operator/platformagent-crd.md).
 
@@ -966,26 +969,22 @@ keypair it needs is minted for you by `install.sh`, by the Terraform composition
 `upgrade.sh` on an install that predates it, so there is no key ceremony; on Method 2 you mint it
 yourself in [Step 2](#step-2-create-api-key--access-secrets).
 
-The one thing left to choose is the container runtime. `gvisor` puts a user-space kernel under the
-sandbox pod and needs a GKE Sandbox node pool; on Standard clusters `enable_gvisor_node_pool = true`
-builds one, and Autopilot ships the `gvisor` RuntimeClass with no pool to manage. Leave it empty to
-run on the node's standard runtime.
+The container runtime defaults to `gvisor` for the shell sandbox (`<agent>-shell`), `AgentProfile`
+workers, and A2A session pods, putting a user-space kernel between model-authored code and the node
+kernel. Autopilot ships the `gvisor` RuntimeClass natively with no pool to manage; on Standard
+clusters `enable_gvisor_node_pool = true` provisions a GKE Sandbox node pool. To opt out and run on
+the node's standard runtime, set `agent_runtime_class = ""` in `terraform.tfvars` (with
+`enable_gvisor_node_pool = false`) or pass
+`--set platformAgent.harness.experimental.shellSandbox.runtimeClassName=""` to Helm.
 
-Set it on a new install by adding this to `terraform.tfvars` before the first apply
-([Method 1](#method-1-the-install-engine--terraform--helm), Step 3).
+To enable it on a Standard cluster with bare Terraform ([Method 1](#method-1-the-install-engine--terraform--helm), Step 3):
 
 ```hcl
 cluster_mode            = "standard" # omit both lines on Autopilot, which
-enable_gvisor_node_pool = true       # provides the gvisor RuntimeClass natively
-
-extra_helm_values = {
-  platformAgent = { harness = { experimental = { shellSandbox = {
-    runtimeClassName = "gvisor"
-  } } } }
-}
+enable_gvisor_node_pool = true       # defaults to gvisor natively
 ```
 
-Or on an existing one:
+Or on an existing Helm release:
 
 ```bash
 helm upgrade kube-agents ./charts/kube-agents \
@@ -996,12 +995,13 @@ helm upgrade kube-agents ./charts/kube-agents \
 
 Confirm it took: `kubectl get pod platform-agent-shell-0 -n kubeagents-system -o jsonpath='{.spec.runtimeClassName}'`.
 
-On an install that came from `install.sh`, set `ENABLE_GVISOR=true` in `install.env` instead. A
-first install writes it as true; a file without the key is read from the live install (the
-Terraform state, then the node pools), and a re-run with `--enable-gvisor=true` does not record it. The next `upgrade.sh` or
-`install.sh` run regenerates `terraform.tfvars` from `install.env` and writes
-`agent_runtime_class = "gvisor"` from that key, plus the sandbox node pool on Standard, so a value
-set only on the Helm release or only in `terraform.tfvars` is reverted.
+On an install that came from `install.sh`, set `ENABLE_GVISOR=true` (or `false` to opt out) in
+`install.env` instead. A first install writes it as true; a file without the key is read from the
+live install (the Terraform state, then the node pools), and a re-run with `--enable-gvisor=true`
+does not record it. The next `upgrade.sh` or `install.sh` run regenerates `terraform.tfvars` from
+`install.env` and writes `agent_runtime_class = "gvisor"` from that key (rendered onto
+`platformAgent.harness.experimental.shellSandbox.runtimeClassName`), plus the sandbox node pool on
+Standard, so a value set only on the Helm release or only in `terraform.tfvars` is reverted.
 
 Installing the chart directly with `helm install` gives you a sandbox the agent cannot log into: the
 chart cannot generate an `authorized_keys`-form public key, so `platform-agent-shell-authorized-keys`
@@ -1214,7 +1214,10 @@ kubectl apply -f config/admission/agentschedule-builtin-policy.yaml
 ```
 
 [Method 1](#method-1-the-install-engine--terraform--helm) gets these from the chart and needs no
-such step. Skipping it here leaves agent RBAC without its admission backstop, and leaves the
+such step. On a manual Method 2 upgrade (or a shared cluster with multiple installs), re-apply
+`config/admission/a2a-gateway-pod-policy.yaml` **before** rolling the operator or setting
+`shellSandbox.runtimeClassName: gvisor` so the cluster-singleton policy admits gVisor A2A session
+pods. Skipping it here leaves agent RBAC without its admission backstop, and leaves the
 pods the A2A gateway creates free to run as any ServiceAccount in the
 namespace. The operator on this path does not get the chart's `A2A_GATEWAY_POD_POLICY` signal, so
 an operator feature that needs the second policy stays off. Likewise `A2A_DISPATCHER_JOB_POLICY`:

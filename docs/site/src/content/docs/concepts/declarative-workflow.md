@@ -45,6 +45,35 @@ Nothing the helper runs stages a file the agent did not name. `commit` records t
 
 Sending a branch up is **fast-forward only**: a second round on the same branch extends it, and a branch somebody else has moved since you read it is refused by name rather than overwritten. The one thing the helper removes from the forge is a spent branch, the agent's own branch left behind by a closed or squash-merged pull request, so the name can be used again. The broker refuses the delete for anything else, under the rule in [Security and IAM](/kube-agents/reference/security-and-iam/#secure-write-path-gitops).
 
+### Size ceilings on the working copy
+
+In step 1 the credential broker clones the repository and sends its history to the agent as one bundle. The clone and the bundle each have a size ceiling. The broker refuses a repository over either one with a code, `prepare` fails, and no working copy is made.
+
+| Code               | What is over the ceiling                                                         | Default | Variable                            |
+| ------------------ | -------------------------------------------------------------------------------- | ------- | ----------------------------------- |
+| `CLONE_TOO_LARGE`  | The broker's own clone of the repository: the bytes of its files and its history | 256 MiB | `CREDENTIAL_PROXY_MAX_CLONE_BYTES`  |
+| `BUNDLE_TOO_LARGE` | The bundle that holds the history of the branch the copy starts from             | 64 MiB  | `CREDENTIAL_PROXY_MAX_BUNDLE_BYTES` |
+
+The broker checks the clone ceiling first. A repository over both ceilings gets `CLONE_TOO_LARGE`, and a higher bundle ceiling alone does not help it.
+
+To raise a ceiling, set its variable to a number of bytes in the chart value `platformAgent.deployment.env`, or in the `PlatformAgent` CR's `spec.deployment.env` on an install that no chart manages:
+
+```yaml
+platformAgent:
+  deployment:
+    env:
+      - name: CREDENTIAL_PROXY_MAX_BUNDLE_BYTES
+        value: "134217728" # 128 MiB
+```
+
+On an `install.sh` install, the chart value goes in the `TF_VAR_extra_helm_values` line of `install.env`. [Breaking changes in recent releases](/kube-agents/install/upgrade/#breaking-changes-in-recent-releases) shows the form of that line. A value that is not a whole number above 0 keeps the default, and the broker's log has a warning that names the variable.
+
+A higher ceiling takes more memory and disk. The broker holds a bundle in memory while it builds the answer, and it writes a clone to its scratch disk until the step ends. [`spec.deployment.credentialProxy.resources`](/kube-agents/operator/platformagent-crd/#specdeploymentcredentialproxyresources) sets its memory limit and the limit on the scratch disk. The agent's shell holds the same bundle in memory when the helper reads the answer, and [`shellSandbox.resources`](/kube-agents/operator/platformagent-crd/#shellsandbox) sets its memory limit. No figure is measured for the memory that a larger bundle takes on either side. The broker's size limit for a request to these routes follows the bundle ceiling, so there is no second variable to set.
+
+The bundle ceiling also bounds a change that the agent sends up in step 3. The agent's side refuses a change over 64 MiB before it sends it, and no setting moves that limit.
+
+The same ceilings bound the working copies that `fleet-audit` takes. The clone ceiling also bounds the clone behind a snapshot, and a snapshot has a ceiling of its own, refused as `SNAPSHOT_TOO_LARGE`. [When Config Connector is not applying a file](#when-config-connector-is-not-applying-a-file) says how to raise it.
+
 ## Answering a reviewer on the PR
 
 Opening the PR does not end the conversation. The [`github-repo-watcher` poller](/kube-agents/concepts/autonomous-watchdogs/#pollers-file-cards-watchdogs-deliver-reports) sweeps for review comments alongside issues, every 10 minutes, and hands anything it finds to the [`pr-conversation`](https://github.com/gke-labs/kube-agents/tree/main/agents/platform/skills/pr-conversation) skill, so a reviewer's question in the thread reaches the agent without anyone going back to chat to relay it.
@@ -161,7 +190,7 @@ A `manifest` fix that edits a Config Connector declaration changes the cloud res
 
 The compliance collector always reads Config Connector, because its own check needs the read. The drift, patch readiness and stockout collectors read it when the audit's SOP command passes `--config-connector`, or while an audit run of their stream is in flight, scheduled or on demand. A fleet question in chat about drift or stockout reads it only while that stream's audit is in flight; the patch posture chat route never reads it.
 
-The paragraph goes on a fix whose finding's own object Config Connector does not apply: the object of a cluster or node pool finding, or the object of a `kcc-object-wedged` finding on that finding's cluster. A finding with no Config Connector object of its own (a `Deployment`, for example) never gets the paragraph, also when its file declares a Config Connector object. When the file of a `manifest` fix declares the object, the fix gets a last paragraph like this:
+The paragraph goes on a fix whose finding's own object Config Connector does not apply: the object of a cluster or node pool finding, or the object of a `kcc-object-wedged` or `kcc-kubelet-cfs-quota-drift` finding on that finding's cluster. A finding with no Config Connector object of its own (a `Deployment`, for example) never gets the paragraph, also when its file declares a Config Connector object. When the file of a `manifest` fix declares the object, the fix gets a last paragraph like this:
 
 ```text
 **Config Connector is not applying this file.** When the audit ran, Config Connector reported `Ready=False` on `ContainerCluster infra/prod-usc1` (`DependencyNotReady: reference PubSubTopic infra/fleet-events is not ready`), which waits on `PubSubTopic infra/fleet-events` (`UpdateFailed: …`). The cloud resource does not change after the merge until Config Connector applies the object again. If the reason rejects the change in this file, correct the declaration. Otherwise the change takes effect when Config Connector applies the object again, and this finding comes back on each run until then.
@@ -233,7 +262,7 @@ A refusal says which of the reasons applies. A request the parser cannot honour 
 Each finding's state is recomputed every run from two facts — whether it still reproduces, and what its remediation PR is doing — and never stored. The ledger renders exactly one of `open`, `fix proposed`, `⚠ fix merged, still reproduces`, `resolved (fix merged)`, `resolved`, `fix refused`, or `fix withdrawn, awaiting re-proposal`. Two of those act on the PR side, and the second is one the old PR-as-report model had no way to express:
 
 - A remediation PR whose finding no longer reproduces is **closed automatically**, with a comment naming the command that no longer reproduces. The branch is deliberately **not** deleted, so any human fixup pushed to it survives and the PR can be reopened.
-- A finding that still reproduces after its PR merged is rendered with a **"fix merged, still reproduces"** warning and the merged PR gets one comment. It is never reopened. The warning and the comment say that either the fix was not complete or something outside the repository reverted it. When Config Connector does not apply the finding's own object, in the fix's file or elsewhere, they name the object and the reason instead. They do the same, for a fix of any kind, when the finding's own object is not ready: its cluster, its node pool, or the Config Connector object of a `kcc-object-wedged` finding ([details](#when-config-connector-is-not-applying-a-file)). If the reason rejects the change, they say to correct the declaration.
+- A finding that still reproduces after its PR merged is rendered with a **"fix merged, still reproduces"** warning and the merged PR gets one comment. It is never reopened. The warning and the comment say that either the fix was not complete or something outside the repository reverted it. When Config Connector does not apply the finding's own object, in the fix's file or elsewhere, they name the object and the reason instead. They do the same, for a fix of any kind, when the finding's own object is not ready: its cluster, its node pool, or the Config Connector object of a `kcc-object-wedged` or `kcc-kubelet-cfs-quota-drift` finding ([details](#when-config-connector-is-not-applying-a-file)). If the reason rejects the change, they say to correct the declaration.
 
 The last two states are the same event seen from opposite sides: a fix PR that is closed, unmerged, while the finding is still there. Who closed it decides everything, and the `audit:stale-closed` label is how the harness tells its own work apart from a person's. Its own stale-closes carry that label and render as **`fix withdrawn, awaiting re-proposal`** — the finding is treated as having no PR at all, so it is promotable again on the usual terms.
 

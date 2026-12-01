@@ -122,8 +122,8 @@ type PlatformAgentSchedulesSpec struct {
 	// entry under its job id, applied when the agent pod restarts; suspend:
 	// false does not start a job the image ships disabled. An entry naming no
 	// built-in and no such job is ignored, and is reported on the
-	// PlatformAgent's BuiltinSchedules condition while the operator runs
-	// AgentSchedules. A run-now-only
+	// PlatformAgent's BuiltinSchedules condition, whether or not the
+	// operator runs AgentSchedules. A run-now-only
 	// built-in, such as onboarding, takes only suspend: true, which stops
 	// the operator from starting its run; suspend: false is refused and
 	// reported, since it would put the schedule on its nominal cron.
@@ -452,15 +452,29 @@ type GoogleChatSpec struct {
 	// +optional
 	Enabled *bool `json:"enabled,omitempty"`
 
-	// ProjectID is the target GCP Project ID for Pub/Sub.
+	// ProjectID is the target GCP Project ID for Pub/Sub: plain, domain-scoped
+	// (example.com:my-project) or partitioned.
+	// +kubebuilder:validation:Pattern=`^([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*$`
+	// +kubebuilder:validation:MaxLength=128
 	// +optional
 	ProjectID string `json:"projectId,omitempty"`
 
+	// ServiceAccountEmail is an optional Google Service Account email in ProjectID
+	// that the credential broker impersonates for Google Chat API calls and
+	// Pub/Sub subscription pulls when the Chat project lives in a different GCP
+	// project or organization from the Platform Agent.
+	// +optional
+	ServiceAccountEmail string `json:"serviceAccountEmail,omitempty"`
+
 	// TopicName is the GCP Chat Topic Name.
+	// +kubebuilder:validation:Pattern=`^[A-Za-z][A-Za-z0-9._~%+-]{2,254}$`
+	// +kubebuilder:validation:MaxLength=255
 	// +optional
 	TopicName string `json:"topicName,omitempty"`
 
 	// SubscriptionName is the GCP Chat Subscription Name.
+	// +kubebuilder:validation:Pattern=`^[A-Za-z][A-Za-z0-9._~%+-]{2,254}$`
+	// +kubebuilder:validation:MaxLength=255
 	// +optional
 	SubscriptionName string `json:"subscriptionName,omitempty"`
 

@@ -93,6 +93,14 @@ func (d *profileDirectory) sortedCards() []lib.AgentCard {
 // pinned profile's cluster, an ambiguous name) is the delegation's step, not
 // the list's.
 func (g *Gateway) delegateTargets(r TaskRequester, authors []TaskRequester, authorsUnknown bool, profiles profileLister) lib.DelegateTargets {
+	return g.delegateTargetsFor("", r, authors, authorsUnknown, profiles)
+}
+
+// delegateTargetsFor is delegateTargets for a turn in role. A wake delegates
+// only to an agent profile (delegateEntryCheck), so its list leaves platform
+// out before the cap, and a wake at the cap sees as many profiles as any
+// other turn.
+func (g *Gateway) delegateTargetsFor(role string, r TaskRequester, authors []TaskRequester, authorsUnknown bool, profiles profileLister) lib.DelegateTargets {
 	out := lib.DelegateTargets{Targets: []lib.DelegateTarget{}, WidthMax: g.advertisedWidth()}
 	if authorsUnknown {
 		return out
@@ -106,7 +114,7 @@ func (g *Gateway) delegateTargets(r TaskRequester, authors []TaskRequester, auth
 		}
 		return true
 	}
-	if allowed(targetPlatform) {
+	if role != taskRoleWake && allowed(targetPlatform) {
 		out.Targets = append(out.Targets, lib.DelegateTarget{Name: targetPlatform, Description: platformTargetDescription})
 	}
 	tier, err := g.tierFor(everyone, false) // an unknown author list returned above
@@ -135,6 +143,21 @@ func (g *Gateway) delegateTargets(r TaskRequester, authors []TaskRequester, auth
 		out.Targets = append(out.Targets, next)
 	}
 	return out
+}
+
+// appendWakeNoTargets adds an empty delegate-targets part for a wake where
+// no list could be attached: without one the session's delegate tool falls
+// back to platform, which a wake may not ask (delegateEntryCheck), so a wake
+// is told there is no one instead. Any other turn keeps the fallback.
+func appendWakeNoTargets(parts []lib.Part, role string) []lib.Part {
+	if role != taskRoleWake {
+		return parts
+	}
+	part, err := lib.DelegateTargetsPart(lib.DelegateTargets{Targets: []lib.DelegateTarget{}})
+	if err != nil {
+		return parts
+	}
+	return append(parts, part)
 }
 
 // advertisedWidth is the batch width a delegateTargets part offers: the

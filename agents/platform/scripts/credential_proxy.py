@@ -138,6 +138,11 @@ SLACK_ERROR_DIAGNOSTIC_FIELDS = ("ok", "error", "needed", "provided")
 # request that names no cluster resolves to this rather than to whatever the
 # base kubeconfig currently points at.
 HOST_CONTEXT_ENV = "KUBE_CONTEXT_NAME"
+GOOGLE_CHAT_PROJECT_ID_ENV = "GOOGLE_CHAT_PROJECT_ID"
+GOOGLE_CHAT_SERVICE_ACCOUNT_ENV = "GOOGLE_CHAT_SERVICE_ACCOUNT"
+GOOGLE_CHAT_SUBSCRIPTION_PREFIX = "projects/"
+GOOGLE_CHAT_DISCOVERY_SERVICE = "chat"
+GOOGLE_CHAT_DISCOVERY_VERSION = "v1"
 
 # A kubectl read that names no cluster -- no `--context`, no `--kubeconfig`, no
 # KUBECONFIG forwarded by the shim -- runs on the host cluster through the
@@ -1002,6 +1007,11 @@ API_RELAY_RESOURCE_LOG_SUFFIX = " resource={}"
 # names the same resource, which the check held to the route's grammar, and it
 # carries no audit mapping: the audit fields stay identifiers and outcomes.
 API_RELAY_BODY_CHECKED_LOG = "api body checked request_id=%s rule=%s resource=%s"
+# The line of a read that the profile check refused (profile_api_relay_refusal),
+# and the status word of its answer. The audit mapping carries `blocked` and
+# the rule, as on the policy's own refusal.
+API_RELAY_PROFILE_REFUSED_LOG = "api refused for a profile caller request_id=%s rule=%s"
+API_RELAY_REFUSED_STATUS = "blocked"
 # The width a principal is logged at, on the exec route's audit records and
 # the relay's lines alike. The value comes from the TokenReview, not from the
 # request, and a ServiceAccount username truncated at the default 64 loses
@@ -1360,6 +1370,13 @@ MEMORY_TOOL_LABEL = "tool"
 # The child peak's label for the bootstrap command's tree, reaped before the
 # broker serves and so outside every tool's count.
 CHILD_PEAK_TOOL_BOOTSTRAP = "bootstrap"
+# A GCP project id, location or GKE cluster name as spec.harness takes it
+# (HarnessSpec's Pattern and MaxLength): never a leading "-", which gcloud
+# would read as a flag.
+BOOTSTRAP_GCP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}\Z")
+# GKE_PROJECT_ID as spec.harness.projectId takes it: plain, domain-scoped
+# (example.com:my-project) or partitioned, at most 128 characters.
+BOOTSTRAP_GCP_PROJECT_RE = re.compile(r"^(?=.{1,128}\Z)(?:[a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*\Z")
 ADMISSION_BOUND_LABEL = "bound"
 ADMISSION_BOUND_SLOT = "slot"
 ADMISSION_BOUND_BUDGET = "budget"
@@ -1435,9 +1452,10 @@ DECISION_MEMORY_VERDICTS = frozenset({
     DECISION_MEMORY_VERDICT_BLOCK,
     DECISION_MEMORY_VERDICT_ERROR,
 })
-# The one-time claim token minted with each `proposal-create` answer, under
-# CLAIM_TOKEN_FIELD, and burned by the first `proposal-claim` that presents it
-# (`ClaimTokens`). It lives CLAIM_TOKEN_TTL_SECONDS, the window
+# The one-time claim token minted with a `proposal-create` answer to each role
+# but the profile role (`mints_claim_token`), under CLAIM_TOKEN_FIELD, and
+# burned by the first `proposal-claim` that presents it (`ClaimTokens`). It
+# lives CLAIM_TOKEN_TTL_SECONDS, the window
 # `vcs_broker.CLAIM_WINDOW_SECONDS` holds the proposal's creation time to, and
 # is CLAIM_TOKEN_BYTES of os.urandom, spelled in hex.
 PROPOSAL_CREATE_VERB = "proposal-create"
@@ -1656,6 +1674,33 @@ API_RELAY_AUDIT_SUBCOMMANDS = {
 }
 FEEDBACK_REASON_FAULT = "the broker could not complete the filing ({error}); nothing was sent"
 AUDIT_STATUS_BUSY = "busy"
+# The broker's record of a profile task's version-control write: one log line
+# for each write verb of PROFILE_PERMIT_GATED_VCS_VERBS that succeeds, with these
+# fields in its `audit` mapping (`profile_write_record`). It is a log line and
+# no stored state. `publish` names its branch; the two proposal verbs name the
+# proposal's number and url.
+PROFILE_VCS_WRITE_EVENT = "profile_vcs_write"
+PROFILE_VCS_WRITE_MESSAGE = "profile vcs write"
+PROFILE_WRITE_EVENT_FIELD = "event_type"
+PROFILE_WRITE_VERB_FIELD = "verb"
+PROFILE_WRITE_TASK_FIELD = "task"
+PROFILE_WRITE_CREDENTIAL_ID_FIELD = "jti"
+PROFILE_WRITE_REPOSITORY_FIELD = "repository"
+PROFILE_WRITE_BRANCH_FIELD = "branch"
+PROFILE_WRITE_NUMBER_FIELD = "number"
+PROFILE_WRITE_URL_FIELD = "url"
+PROFILE_WRITE_PUBLISH_VERB = "publish"
+# The answer's keys the record reads: a publish answer's branch, and the
+# number and url of the proposal a proposal verb answers with.
+PROFILE_WRITE_ANSWER_BRANCH_KEY = "branch"
+PROFILE_WRITE_ANSWER_PROPOSAL_KEY = "proposal"
+PROFILE_WRITE_ANSWER_NUMBER_KEY = "number"
+PROFILE_WRITE_ANSWER_URL_KEY = "url"
+# The cap on a logged value that the verified credential, the registry or the
+# forge supplies, and the smaller one on the branch, which is the caller's own
+# text: above any branch name the broker's own check admits.
+PROFILE_WRITE_VALUE_LOG_LENGTH = 512
+PROFILE_WRITE_BRANCH_LOG_LENGTH = 256
 # Rule ids for the refusals the exec route decides itself rather than by a
 # policy rule. The response body and the audit record name the same constant,
 # so the two cannot drift apart.
@@ -2795,7 +2840,8 @@ CALLER_ROLE_CURATOR = "curator"
 # token for token (scope_policy.SHAPES), and the reconcile leaves excluded
 # clusters out by itself.
 LISTING_FILTERED_ROLES = frozenset({CALLER_ROLE_SESSION, CALLER_ROLE_PROFILE})
-# The project segment of a relayed GKE path (v1/projects/<project>/...).
+# The project segment of a relayed path that names its project
+# (v1/projects/<project>/..., v3/projects/<project>/...).
 API_RELAY_PROJECT_SEGMENT = 2
 CALLER_ROLE_TEAMS_INBOUND = "teams-inbound"
 
@@ -2828,6 +2874,38 @@ CALLER_ROLES = (
     CALLER_ROLE_CURATOR,
     CALLER_ROLE_TEAMS_INBOUND,
 )
+
+# The roles whose `/v1/exec` output and MCP relay replies the broker passes
+# through `redact_tool_output` before answering: the callers whose model reads
+# the answer with nothing between it and the broker. The shell is not one: the
+# Hermes runtime behind it redacts tool results on its own side
+# (deploy/docker/patches/credential_redaction.py), and its answers reach the
+# model through that. The scope Job's answers feed scope_policy, not a model.
+REDACTED_OUTPUT_ROLES: frozenset[str] = frozenset({CALLER_ROLE_PROFILE, CALLER_ROLE_SESSION})
+# The version-control verbs whose answers those roles get redacted: the reads
+# whose answer is a forge's text. Left out: `clone`, whose answer is a git
+# bundle in base64 (redacting it would corrupt the bundle; the files reach the
+# model through the worker's own file tools, which the broker does not see);
+# `identity`, the install's own repository names; and the writes, whose answer
+# is the broker's account of what it did, which `proposal-create`'s claim
+# reads.
+REDACTED_VCS_READ_VERBS: frozenset[str] = frozenset(
+    {"proposal-view", "proposal-list", "proposal-commits", "branch-view", "issue-list", "issue-view"}
+)
+# The roles those answers are redacted for: the two above, and the A2A MCP
+# server's, whose one verb is `proposal-view` (ROLE_VCS_VERBS). That pod
+# answers MCP clients outside the cluster, whose model reads a proposal's body,
+# comments and diff as the install's forge credential fetched them, from a
+# repository the client may hold no read on of its own.
+REDACTED_VCS_READ_ROLES: frozenset[str] = REDACTED_OUTPUT_ROLES | {CALLER_ROLE_MCP}
+# The roles an audit-report read is redacted for: the two above, and the A2A
+# gateway's report relay, which posts the report it reads to chat. `finish`
+# redacts a report's strings before it stores them, but a profile worker's raw
+# store PUT does not go through `finish`, so the read is redacted here too. The
+# listener checks the writer stamp's sha256 against the stored bytes before it
+# answers, so the redaction comes after that check, and the X-Report-Writer
+# header is passed on unchanged. A body with nothing to redact passes as it came.
+REDACTED_REPORT_READ_ROLES: frozenset[str] = REDACTED_OUTPUT_ROLES | {CALLER_ROLE_A2A_REPORTS}
 
 # Which executables a role may hand to /v1/exec. A role absent here keeps
 # whatever the route carries (`EXEC_ROUTE_EXECUTABLES`); the profile role keeps
@@ -2997,6 +3075,154 @@ def vcs_verb_permitted(role: str, verb: str) -> bool:
     return narrowed is None or verb in narrowed
 
 
+# The entries of the Cloud API relay that the profile check passes
+# (docs/designs/profile-broker-surface.md): the Monitoring reads, the Logging
+# read and the Trace reads. The route table does not admit the role on the
+# relay yet (ROUTE_ROLES). The two GKE cluster entries stay the shell's.
+PROFILE_API_RELAY_RULES = frozenset({
+    "gcp.api.monitoring.timeseries-list",
+    "gcp.api.monitoring.metricdescriptors-list",
+    "gcp.api.monitoring.promql-read",
+    api_policy.LOGGING_ENTRIES_LIST_RULE,
+    # The two Trace reads, on a line of their own: one line takes them out.
+    "gcp.api.cloudtrace.traces-list", "gcp.api.cloudtrace.traces-get",
+})
+# A relay entry outside PROFILE_API_RELAY_RULES, asked by a profile caller.
+RULE_PROFILE_API_RELAY_ENTRY = "caller.profile-api-entry"
+PROFILE_API_RELAY_ENTRY_REFUSED = (
+    "the profile role reaches the Monitoring, Trace and Logging reads of the Cloud API relay"
+    " and no other entry"
+)
+PROFILE_API_RELAY_NO_TASK = "a profile caller needs a task credential that names a cluster for a Cloud API read"
+PROFILE_API_RELAY_NO_PROJECT = (
+    "the broker can't read the project of this Cloud API read, so a profile caller doesn't get it"
+)
+PROFILE_API_RELAY_PROJECT_NUMBER = (
+    "a profile caller names the project of a Cloud API read by its ID, not by its number"
+)
+PROFILE_API_RELAY_OTHER_PROJECT = (
+    "this Cloud API read names a project other than the project of the caller's task"
+)
+PROFILE_API_RELAY_TASK_PROJECT_NUMBER = (
+    "this task names its project by number, and a Cloud API read needs a task that names the"
+    " project by its ID, so a profile caller on this task gets no such read"
+)
+PROFILE_API_RELAY_UNFILTERED = (
+    "this install excludes clusters, and the broker has no filter for a Monitoring or Trace read"
+    " that leaves an excluded cluster out, so a profile caller gets no such read"
+)
+# Query keys that can name a project other than the one in the path, or charge
+# another project: the fields that the path binds (`name`, `parent`, and the
+# project field in its two spellings) and the quota project. They are held
+# in lower case, and a key is compared in lower case: no read of
+# PROFILE_API_RELAY_RULES needs one of them in its query in any letter case.
+PROFILE_API_RELAY_REFUSED_QUERY_KEYS = frozenset({
+    "name", "parent", "projectid", "project_id", "userproject", "user_project", "$userproject",
+})
+PROFILE_API_RELAY_QUERY_KEY = (
+    "this Cloud API read has a query key that can name another project (one of "
+    + ", ".join(sorted(PROFILE_API_RELAY_REFUSED_QUERY_KEYS))
+    + ", in any letter case), so a profile caller doesn't get it"
+)
+# A query is split at `&` and at `;` for this check: a front end that takes
+# `;` as a separator must not see a key that the check did not see.
+PROFILE_API_RELAY_QUERY_SEPARATORS = re.compile("[&;]")
+# The collection word before a project, and where the project is in the one
+# resource name of a Logging body (`projects/<project>`).
+API_RELAY_PROJECTS_COLLECTION = "projects"
+API_RELAY_RESOURCE_PROJECT_SEGMENT = 1
+
+
+def _validate_profile_api_relay_rules(rules: frozenset[str], routes: tuple[Any, ...]) -> None:
+    """Refuse at import a profile set that names a rule the relay's table does
+    not have, or a GKE cluster rule: a renamed rule id must not drop an entry
+    in silence, and the cluster entries are not the profile role's."""
+    unknown = rules - {route.rule_id for route in routes}
+    if unknown:
+        raise ValueError(f"PROFILE_API_RELAY_RULES names rules the relay does not have: {sorted(unknown)}")
+    cluster_rules = rules & {api_policy.GKE_CLUSTER_LIST_RULE, api_policy.GKE_CLUSTER_GET_RULE}
+    if cluster_rules:
+        raise ValueError(f"PROFILE_API_RELAY_RULES holds a GKE cluster rule: {sorted(cluster_rules)}")
+
+
+_validate_profile_api_relay_rules(PROFILE_API_RELAY_RULES, api_policy.API_READ_ROUTES)
+
+
+def profile_api_relay_project(rule_id: str, path: str, resource: str | None) -> str | None:
+    """The project that the relay read ``rule_id`` names, or None.
+
+    The Logging read names it in its body's one resource name (``resource``,
+    which the route's body check passed); each other entry names it in its
+    path, whose shape the route's pattern fixed.
+    """
+    if rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE:
+        named, index = resource or "", API_RELAY_RESOURCE_PROJECT_SEGMENT
+    else:
+        named, index = path, API_RELAY_PROJECT_SEGMENT
+    segments = named.split("/")
+    if len(segments) <= index or segments[index - 1] != API_RELAY_PROJECTS_COLLECTION:
+        return None
+    return segments[index] or None
+
+
+def profile_api_relay_refusal(
+    principal: Any,
+    rule_id: str,
+    path: str,
+    query: str,
+    resource: str | None,
+    exclusions: "scope_exclude.Exclusions",
+) -> tuple[str, str] | None:
+    """Why the profile check refuses the relay read ``rule_id``, as (rule,
+    message); None for a read it passes, and for each other role.
+
+    Checked in ``_handle_api_relay`` after the policy allowed the route and the
+    body was read. For the Logging read, that body step has also put the
+    install's exclusion clause on the filter, so a refusal of that step (a scope
+    rule) comes before each refusal here.
+
+    In order: the entry is one of PROFILE_API_RELAY_RULES; the
+    caller has a task credential with a target (a report credential has none);
+    the task names its project by ID; the query has no key of
+    PROFILE_API_RELAY_REFUSED_QUERY_KEYS (api_relay_query_key reads a key, as
+    for the keys that the relay strips); the read names its project by ID; the
+    project is the task's project; the task's target is not excluded or held,
+    as on the exec route; and a Monitoring or Trace read, for which the broker
+    has no filter that leaves an excluded cluster out, is refused while the
+    install excludes one.
+
+    The hold is on the project that the read names. A Monitoring read on the
+    scoping project of a metrics scope can also return the series of the
+    monitored projects; nothing here holds that.
+    """
+    if getattr(principal, "role", "") != CALLER_ROLE_PROFILE:
+        return None
+    if rule_id not in PROFILE_API_RELAY_RULES:
+        return RULE_PROFILE_API_RELAY_ENTRY, PROFILE_API_RELAY_ENTRY_REFUSED
+    target = getattr(principal, "task_target", None)
+    if target is None:
+        return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_NO_TASK
+    if scope_exclude.PROJECT_NUMBER.fullmatch(target.project):
+        return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_TASK_PROJECT_NUMBER
+    for pair in PROFILE_API_RELAY_QUERY_SEPARATORS.split(query):
+        if api_relay_query_key(pair).lower() in PROFILE_API_RELAY_REFUSED_QUERY_KEYS:
+            return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_QUERY_KEY
+    project = profile_api_relay_project(rule_id, path, resource)
+    if project is None:
+        return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_NO_PROJECT
+    if scope_exclude.PROJECT_NUMBER.fullmatch(project):
+        return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_PROJECT_NUMBER
+    if project != target.project:
+        return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_OTHER_PROJECT
+    try:
+        exclusions.check(target.project, target.location, target.cluster)
+        if rule_id != api_policy.LOGGING_ENTRIES_LIST_RULE and exclusions.log_exclusion_clause() is not None:
+            return scope_exclude.RULE_EXCLUDED_CLUSTER, PROFILE_API_RELAY_UNFILTERED
+    except scope_exclude.ExcludedCluster as exc:
+        return exc.rule, str(exc)
+    return None
+
+
 def profile_vcs_refusal(principal: Any, verb: str) -> str | None:
     """Why a profile caller may not reach ``POST /v1/vcs/<verb>``, or None.
 
@@ -3018,6 +3244,64 @@ def profile_vcs_refusal(principal: Any, verb: str) -> str | None:
             "published only for a request that asked for one"
         )
     return None
+
+
+def mints_claim_token(role: str, verb: str) -> bool:
+    """Whether a ``POST /v1/vcs/<verb>`` answer to ``role`` gets a claim token.
+
+    Only a ``proposal-create`` answer gets one, and not for the profile role:
+    that role has no ``proposal-claim`` verb to present it to, and the broker
+    writes the record of a profile task's write itself (``profile_write_record``).
+    A caller with no role, the socket posture, keeps the token.
+    """
+    return verb == PROPOSAL_CREATE_VERB and role != CALLER_ROLE_PROFILE
+
+
+def profile_write_record(principal: Any, verb: str, result: Any, repository: str) -> dict[str, Any] | None:
+    """The fields of the log line for a profile task's write that succeeded, or None.
+
+    None for every other role and every verb outside
+    PROFILE_PERMIT_GATED_VCS_VERBS. The task and the credential's id come from
+    the verified task credential, the repository from the registry's resolve,
+    and the branch, number and url from the forge's answer; an answer that
+    names none of them still gives a record of the task and the verb. Every text
+    value is sanitised for a log line here.
+    """
+    if getattr(principal, "role", "") != CALLER_ROLE_PROFILE or verb not in PROFILE_PERMIT_GATED_VCS_VERBS:
+        return None
+    task = getattr(principal, "task", None)
+    record: dict[str, Any] = {
+        PROFILE_WRITE_EVENT_FIELD: PROFILE_VCS_WRITE_EVENT,
+        PROFILE_WRITE_VERB_FIELD: verb,
+        PROFILE_WRITE_TASK_FIELD: _profile_write_text(getattr(task, "task", "")),
+        PROFILE_WRITE_CREDENTIAL_ID_FIELD: _profile_write_text(getattr(task, "jti", "")),
+        PROFILE_WRITE_REPOSITORY_FIELD: _profile_write_text(repository),
+    }
+    answer = result if isinstance(result, dict) else {}
+    if verb == PROFILE_WRITE_PUBLISH_VERB:
+        branch = answer.get(PROFILE_WRITE_ANSWER_BRANCH_KEY)
+        if isinstance(branch, str) and branch:
+            record[PROFILE_WRITE_BRANCH_FIELD] = _profile_write_text(branch, PROFILE_WRITE_BRANCH_LOG_LENGTH)
+        return record
+    proposal = answer.get(PROFILE_WRITE_ANSWER_PROPOSAL_KEY)
+    if isinstance(proposal, dict):
+        number, url = proposal.get(PROFILE_WRITE_ANSWER_NUMBER_KEY), proposal.get(PROFILE_WRITE_ANSWER_URL_KEY)
+        if isinstance(number, int) and not isinstance(number, bool):
+            record[PROFILE_WRITE_NUMBER_FIELD] = number
+        if isinstance(url, str) and url:
+            record[PROFILE_WRITE_URL_FIELD] = _profile_write_text(url)
+    return record
+
+
+def _profile_write_text(value: Any, max_length: int = PROFILE_WRITE_VALUE_LOG_LENGTH) -> str:
+    """One text field of ``profile_write_record``: a string, sanitised and capped; else empty.
+
+    Whitespace is dropped too. None of these values holds any, and the line's
+    text is ``key=value`` words, so a value with a space could add a word.
+    """
+    if not isinstance(value, str):
+        return ""
+    return _sanitize_for_logging("".join(value.split()), max_length=max_length)
 
 
 # What a profile caller's issue-list `query` may not hold, because each can
@@ -6561,9 +6845,13 @@ class ServiceAccountAuthenticator:
             # the request as a dropped connection with no 401, where the
             # caller deserves one.
             context = ssl.create_default_context(cafile=self.ca_file or None)
-            with urllib.request.urlopen(
-                request, timeout=self.timeout_seconds, context=context
-            ) as response:
+            # The API server is inside the cluster: a proxy from the environment
+            # must not be in the path of the review. The opener is built for each
+            # call, because it carries this call's TLS context.
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context)
+            )
+            with opener.open(request, timeout=self.timeout_seconds) as response:
                 review = json.load(response)
         except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException, RecursionError) as exc:
             # A TokenReview that cannot be completed is a rejection, not an
@@ -8754,19 +9042,38 @@ class GoogleChatRelay:
         "https://www.googleapis.com/auth/pubsub",
     )
 
-    def __init__(self, project_id: str, subscription_name: str) -> None:
+    def __init__(
+        self,
+        project_id: str,
+        subscription_name: str,
+        service_account_email: str = "",
+    ) -> None:
         import google.auth
         from google.cloud import pubsub_v1
         from googleapiclient.discovery import build
 
         credentials, _ = google.auth.default(scopes=self.SCOPES)
+        target_principal = service_account_email.strip()
+        if target_principal:
+            from google.auth import impersonated_credentials
+
+            credentials = impersonated_credentials.Credentials(
+                source_credentials=credentials,
+                target_principal=target_principal,
+                target_scopes=list(self.SCOPES),
+            )
         self.subscriber = pubsub_v1.SubscriberClient(credentials=credentials)
         self.subscription_path = (
             subscription_name
-            if subscription_name.startswith("projects/")
+            if subscription_name.startswith(GOOGLE_CHAT_SUBSCRIPTION_PREFIX)
             else self.subscriber.subscription_path(project_id, subscription_name)
         )
-        self.chat = build("chat", "v1", credentials=credentials, cache_discovery=False)
+        self.chat = build(
+            GOOGLE_CHAT_DISCOVERY_SERVICE,
+            GOOGLE_CHAT_DISCOVERY_VERSION,
+            credentials=credentials,
+            cache_discovery=False,
+        )
         self._credentials = credentials
         # build() hands the discovery resource a single AuthorizedHttp, and so
         # a single httplib2.Http holding a single TLS socket. httplib2 is not
@@ -9304,14 +9611,49 @@ TEAMS_ALLOWED_ACTIVITY_PATH_RE = re.compile(
     r"^v3/conversations/[^/?#%\\]+/activities(?:/(?!history$)[^/?#%\\]+)?$",
     re.IGNORECASE,
 )
-# The one path a PUT may take: an update of one activity the bot posted
-# (Bot Framework's updateActivity), never the activities collection. The
-# gateway's rolling status line edits its own message through it.
+# The one path a PUT may take on an activity itself: an update of one
+# activity the bot posted (Bot Framework's updateActivity), never the
+# activities collection. The gateway's rolling status line edits its own
+# message through it.
 TEAMS_UPDATE_ACTIVITY_PATH_RE = re.compile(
     r"^v3/conversations/[^/?#%\\]+/activities/(?!history$)[^/?#%\\]+$",
     re.IGNORECASE,
 )
-TEAMS_RELAY_METHODS = frozenset({"POST", "PUT"})
+# The one path a reaction may take: the bot's own reaction on one activity,
+# added with PUT and removed with DELETE, with no body. DELETE is admitted
+# nowhere else: on an activity's own path it would delete the message.
+TEAMS_REACTION_PATH_RE = re.compile(
+    r"^v3/conversations/[^/?#%\\]+/activities/(?!history/)[^/?#%\\]+/reactions/[A-Za-z0-9_-]+$",
+    re.IGNORECASE,
+)
+TEAMS_REACTION_METHODS = frozenset({"PUT", "DELETE"})
+TEAMS_RELAY_METHODS = frozenset({"POST", "PUT"}) | TEAMS_REACTION_METHODS
+# Bot Framework's Create Conversation: the one call outside a conversation's
+# activities. The relay serves it for a one-to-one chat between the bot and
+# one person of the install's tenant, and writes the request body itself from
+# the member's id, so a caller can name who the chat is with and nothing else:
+# no group, no other tenant, no first activity.
+TEAMS_CREATE_CONVERSATION_PATH = "v3/conversations"
+TEAMS_CREATE_CONVERSATION_METHOD = "POST"
+TEAMS_CREATE_MEMBERS_KEY = "members"
+TEAMS_CREATE_MEMBER_ID_KEY = "id"
+TEAMS_CREATE_CONVERSATION_KEYS = frozenset({TEAMS_CREATE_MEMBERS_KEY})
+TEAMS_CREATE_MEMBER_KEYS = frozenset({TEAMS_CREATE_MEMBER_ID_KEY})
+# The rest of the Create Conversation body, which the relay writes itself.
+TEAMS_CREATE_BOT_KEY = "bot"
+TEAMS_CREATE_CHANNEL_DATA_KEY = "channelData"
+TEAMS_CREATE_TENANT_KEY = "tenant"
+TEAMS_CREATE_TENANT_ID_KEY = "tenantId"
+TEAMS_CREATE_IS_GROUP_KEY = "isGroup"
+# A person's id as Teams hands it to a bot: the Microsoft Entra object id (a
+# GUID) or the bot-scoped user id ("29:..."). Never an email or a UPN, which
+# Teams refuses, and never a bot ("28:...") or a conversation. Matched whole
+# and in ASCII only: no case folding, which admits letters outside it, and no
+# "$", which stops before a trailing newline.
+TEAMS_MEMBER_ID_RE = re.compile(
+    r"(?:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|29:[A-Za-z0-9_-]{1,200})"
+)
+TEAMS_BOT_ID_PREFIX = "28:"
 
 
 def is_trusted_teams_service_url(service_url: str) -> bool:
@@ -9592,6 +9934,40 @@ class TeamsRelay:
         with self._lock:
             return self._events.qsize() + len(self._receipts)
 
+    def _create_conversation_body(
+        self, upper_method: str, payload: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """The Create Conversation body for a one-to-one chat with the one member `payload` names.
+
+        The caller supplies ``{"members": [{"id": <person>}]}`` and nothing
+        else; the bot, the tenant and ``isGroup`` are the relay's own. Refused:
+        any method but POST, an install with no ``TEAMS_TENANT_ID`` (the chat
+        would have no tenant to be held to), any other key, more or fewer than
+        one member, and an id that is not a person's.
+        """
+        if upper_method != TEAMS_CREATE_CONVERSATION_METHOD:
+            raise ValueError(f"Teams relay refuses {upper_method} on: {TEAMS_CREATE_CONVERSATION_PATH}")
+        if not self.tenant_id:
+            raise ValueError("Teams relay opens a conversation only with TEAMS_TENANT_ID set")
+        if not isinstance(payload, dict) or set(payload) != TEAMS_CREATE_CONVERSATION_KEYS:
+            raise ValueError("Teams relay opens a conversation from its one member only")
+        members = payload[TEAMS_CREATE_MEMBERS_KEY]
+        if not isinstance(members, list) or len(members) != 1:
+            raise ValueError("Teams relay opens a conversation with exactly one member")
+        member = members[0]
+        if not isinstance(member, dict) or set(member) != TEAMS_CREATE_MEMBER_KEYS:
+            raise ValueError("Teams relay opens a conversation from its member's id only")
+        member_id = member[TEAMS_CREATE_MEMBER_ID_KEY]
+        if not isinstance(member_id, str) or not TEAMS_MEMBER_ID_RE.fullmatch(member_id):
+            raise ValueError("Teams relay opens a conversation with a person's id only")
+        return {
+            TEAMS_CREATE_BOT_KEY: {TEAMS_CREATE_MEMBER_ID_KEY: TEAMS_BOT_ID_PREFIX + self.app_id},
+            TEAMS_CREATE_MEMBERS_KEY: [{TEAMS_CREATE_MEMBER_ID_KEY: member_id}],
+            TEAMS_CREATE_CHANNEL_DATA_KEY: {TEAMS_CREATE_TENANT_KEY: {TEAMS_CREATE_MEMBER_ID_KEY: self.tenant_id}},
+            TEAMS_CREATE_TENANT_ID_KEY: self.tenant_id,
+            TEAMS_CREATE_IS_GROUP_KEY: False,
+        }
+
     def api_call(
         self,
         service_url: str,
@@ -9607,10 +9983,21 @@ class TeamsRelay:
         if upper_method not in TEAMS_RELAY_METHODS:
             raise ValueError(f"Teams relay refuses HTTP method: {method}")
         clean_path = path.lstrip("/")
-        if ".." in clean_path.split("/") or not TEAMS_ALLOWED_ACTIVITY_PATH_RE.match(clean_path):
-            raise ValueError(f"Teams relay refuses endpoint: {path}")
-        if upper_method == "PUT" and not TEAMS_UPDATE_ACTIVITY_PATH_RE.match(clean_path):
-            raise ValueError(f"Teams relay refuses PUT on: {path}")
+        if clean_path.lower() == TEAMS_CREATE_CONVERSATION_PATH:
+            clean_path = TEAMS_CREATE_CONVERSATION_PATH
+            payload = self._create_conversation_body(upper_method, payload)
+        else:
+            if ".." in clean_path.split("/"):
+                raise ValueError(f"Teams relay refuses endpoint: {path}")
+            if TEAMS_REACTION_PATH_RE.match(clean_path):
+                if upper_method not in TEAMS_REACTION_METHODS:
+                    raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
+            elif not TEAMS_ALLOWED_ACTIVITY_PATH_RE.match(clean_path):
+                raise ValueError(f"Teams relay refuses endpoint: {path}")
+            elif upper_method == "DELETE":
+                raise ValueError(f"Teams relay refuses DELETE on: {path}")
+            elif upper_method == "PUT" and not TEAMS_UPDATE_ACTIVITY_PATH_RE.match(clean_path):
+                raise ValueError(f"Teams relay refuses PUT on: {path}")
 
         token = self._get_access_token()
         url = f"{service_url.rstrip('/')}/{clean_path}"
@@ -9888,6 +10275,157 @@ class ExecutionResult:
     # Whether the cut fell on stdout. `truncated` covers either stream; the
     # shim's non-zero exit is for a cut payload, not for cut diagnostics.
     stdout_truncated: bool = False
+    # Where stderr was cut, as an offset into `stderr`, or None when it was
+    # not: by the cap, or by the command being killed mid-write for a timeout
+    # or a stop (the drain, a caller's ceiling), which ends the output
+    # mid-token as a cap does. What follows the offset is the broker's own note
+    # (a kubectl timeout, a drain), appended after the bound. `exec_response`
+    # redacts across the cut at this offset.
+    stderr_cut_at: int | None = None
+    # The same for stdout, which takes no note, so a cut is at its end.
+    # `stdout_truncated` alone stays the cap's flag the caller sees; this one
+    # also covers a timeout or a stop.
+    stdout_cut_at: int | None = None
+
+
+def redact_tool_output(text: str, cut_at: int | None = None) -> tuple[str, int]:
+    """A command's output as a profile or session caller receives it, and how many shapes went.
+
+    `redact_credentials`' shapes in their tool-output form
+    (`credential_shapes.TOOL_OUTPUT_SHAPES`: a token after a JSON escape is
+    matched, and a private key is its whole PEM block), replaced on the text
+    the caller would otherwise receive. The output cap is applied while the command runs
+    (`_capture_output` drops what is past it as it arrives), so the bytes past
+    a cut never reach this process and cannot be redacted first. Instead the
+    redaction is carried across the cut: `cut_at` is where the cap cut the
+    text, and the characters just before it get `credential_shapes.redact_cut_tail`
+    as well, so a token the cut left shorter than its shape's minimum length is
+    replaced and its prefix does not pass, and a private key whose END line
+    the cut took goes from its BEGIN line to the cut
+    (`credential_shapes.redact_cut_private_key`). Text after `cut_at` (the
+    broker's own note) gets the whole-shape pass alone.
+    """
+    if cut_at is None:
+        return credential_shapes.redact_tool_output_counted(text)
+    head, key_count = credential_shapes.redact_cut_private_key(text[:cut_at])
+    head, head_count = credential_shapes.redact_tool_output_counted(head)
+    head, tail_count = credential_shapes.redact_cut_tail(head)
+    rest, rest_count = credential_shapes.redact_tool_output_counted(text[cut_at:])
+    return head + rest, key_count + head_count + tail_count + rest_count
+
+
+def exec_response(result: ExecutionResult, role: str | None) -> tuple[dict[str, Any], int]:
+    """The `/v1/exec` reply for a completed command, and how many shapes were redacted from it.
+
+    For a role in REDACTED_OUTPUT_ROLES, stdout and stderr go through
+    `redact_tool_output`; every other role gets the command's text as it was
+    captured. Nothing else in the reply changes: the exit code, the flags, and
+    `bytesWritten`, which counts the command's own stdout bytes the cap kept,
+    not the length of the redacted text.
+    """
+    stdout, stderr, redacted = result.stdout, result.stderr, 0
+    if role in REDACTED_OUTPUT_ROLES:
+        stdout_cut_at = result.stdout_cut_at
+        if stdout_cut_at is None and (result.stdout_truncated or result.timed_out):
+            stdout_cut_at = len(stdout)
+        stdout, stdout_count = redact_tool_output(stdout, stdout_cut_at)
+        stderr, stderr_count = redact_tool_output(stderr, result.stderr_cut_at)
+        redacted = stdout_count + stderr_count
+    response: dict[str, Any] = {
+        "status": "completed",
+        "exitCode": result.exit_code,
+        "stdout": stdout,
+        "stderr": stderr,
+        "durationMs": result.duration_ms,
+        "truncated": result.truncated,
+        # Beside `truncated`: how much of stdout survived the cap,
+        # and the cap. The shim prints both on a cut, so a caller
+        # knows how much it holds and that the rest is to be paged.
+        "bytesWritten": result.stdout_bytes,
+        "limit": result.output_limit,
+        "stdoutTruncated": result.stdout_truncated,
+        "timedOut": result.timed_out,
+    }
+    # Only `get-credentials` fills this, and only when the caller
+    # asked for the file. It is gcloud's own output, not anything
+    # the agent wrote.
+    if result.kubeconfig:
+        response["kubeconfig"] = result.kubeconfig
+    return response, redacted
+
+
+# The separator before the ordinal a redacted object key takes when another key
+# of the same object already redacted to the same text.
+REDACTED_KEY_ORDINAL_SEPARATOR = "#"
+
+
+def _redact_json_strings(value: Any) -> tuple[Any, int]:
+    """Every string in a parsed JSON document, object keys included, through `redact_tool_output`.
+
+    A key that comes out the same as a key already kept (two keys that
+    redact to the same text, or one that redacts to a key the object holds
+    literally) is kept as well: it takes `#2`, `#3`, ... after it, the first
+    of those the object does not hold, so no value is dropped.
+    """
+    if isinstance(value, str):
+        return redact_tool_output(value)
+    if isinstance(value, list):
+        items, total = [], 0
+        for item in value:
+            redacted, count = _redact_json_strings(item)
+            items.append(redacted)
+            total += count
+        return items, total
+    if isinstance(value, dict):
+        fields, total = {}, 0
+        for key, item in value.items():
+            redacted, count = _redact_json_strings(item)
+            new_key, key_count = redact_tool_output(key)
+            ordinal, base = 1, new_key
+            while new_key in fields:
+                ordinal += 1
+                new_key = f"{base}{REDACTED_KEY_ORDINAL_SEPARATOR}{ordinal}"
+            fields[new_key] = redacted
+            total += count + key_count
+        return fields, total
+    return value, 0
+
+
+def redact_reply_body(
+    body: bytes, role: str | None, roles: frozenset[str] = REDACTED_OUTPUT_ROLES
+) -> tuple[bytes, int]:
+    """A JSON reply body (the MCP relay's, an audit report read) as the caller receives it, and the count.
+
+    For a role in ``roles`` (REDACTED_OUTPUT_ROLES unless the caller names
+    another set) the reply is parsed and every string value redacted, so a token inside a tool result's text is matched on the
+    text the tool wrote rather than on its JSON escaping (where a `\\n` before a
+    token would hide its word boundary). The document is re-serialised only
+    when something was replaced. When nothing was, the bytes are still
+    redacted as text before they pass: a parser keeps the last of two equal
+    keys in an object, so a token in the first never reaches the parsed pass
+    while the upstream's bytes carry it. A reply that does not parse is
+    redacted as UTF-8 text too, undecodable bytes kept as they were. The
+    tool-output form keeps a JSON escape whole, so the text pass leaves JSON
+    that parses. The MCP relay refuses an over-cap reply whole
+    rather than cutting it, and the report store answers whole reports, so
+    there is no cut to carry the redaction across.
+    """
+    if role not in roles or not body:
+        return body, 0
+    try:
+        document = json.loads(body)
+    except ValueError:
+        return _redact_body_as_text(body)
+    redacted, count = _redact_json_strings(document)
+    if not count:
+        return _redact_body_as_text(body)
+    return json.dumps(redacted, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), count
+
+
+def _redact_body_as_text(body: bytes) -> tuple[bytes, int]:
+    """A reply body redacted as UTF-8 text, and the count; the bytes as they came when nothing went."""
+    text, count = redact_tool_output(body.decode("utf-8", errors="surrogateescape"))
+    return (text.encode("utf-8", errors="surrogateescape"), count) if count else (body, 0)
 
 
 # A kubeconfig is not passive data. `users[].user.exec.command` runs a program
@@ -10561,8 +11099,9 @@ def forge_ca_git_config(entries) -> tuple[tuple[str, str], ...]:
     and `followRedirects=false` for the same host, so a redirect cannot carry
     the CA to another host. git matches the key's URL against the remote's, so the
     file is the CA bundle for that host and nothing else: github.com and
-    gitlab.com go on using the system bundle. This works with git built on
-    either OpenSSL or GnuTLS, which `SSL_CERT_FILE` does not.
+    gitlab.com go on using the system bundle, or the outbound proxy's combined
+    file when one is set (`outbound_ca_git_config`). This works with git built
+    on either OpenSSL or GnuTLS, which `SSL_CERT_FILE` does not.
     """
     pairs: list[tuple[str, str]] = []
     for entry in entries or ():
@@ -10580,6 +11119,28 @@ def forge_ca_git_config(entries) -> tuple[tuple[str, str], ...]:
         # end in .git, so none of its git traffic needs a redirect.
         pairs.append((f"http.https://{host}/.followRedirects", "false"))
     return tuple(pairs)
+
+
+# The file that holds the public roots and the CA bundle of a proxy that
+# re-signs HTTPS (spec.proxy.caBundleRef), as the operator names it. Read from
+# the broker's own environment, which spec.deployment.env cannot set once the
+# operator does.
+OUTBOUND_CA_BUNDLE_ENV = "CREDENTIAL_PROXY_OUTBOUND_CA_BUNDLE"
+
+
+def outbound_ca_git_config(environ=None) -> tuple[tuple[str, str], ...]:
+    """git config that trusts the outbound proxy's CA bundle on every host.
+
+    The host-less `http.sslCAInfo`: git in the broker image is built on GnuTLS
+    and reads neither `SSL_CERT_FILE` nor `REQUESTS_CA_BUNDLE`, which carry
+    the same file to the broker's other clients. A forge's own
+    `http.https://<host>/.sslCAInfo` (`forge_ca_git_config`) is the more
+    specific key and wins for that host.
+    """
+    ca_file = str((os.environ if environ is None else environ).get(OUTBOUND_CA_BUNDLE_ENV) or "").strip()
+    if not ca_file:
+        return ()
+    return (("http.sslCAInfo", ca_file),)
 
 
 def forge_ca_sources(entries) -> dict[str, str]:
@@ -11781,6 +12342,8 @@ class _CapturedOutput:
     # Whether the cut fell on stdout: the caller's payload, as against its
     # diagnostics. `truncated` covers either stream.
     stdout_truncated: bool = False
+    # Whether the cut fell on stderr.
+    stderr_truncated: bool = False
     # The child's own peak resident set from the rusage its reap returned, in
     # bytes; None when the reap did not go through `_reap` (already reaped).
     peak_rss_bytes: int | None = None
@@ -11998,6 +12561,7 @@ def _capture_output(
     outputs: dict[Any, bytearray] = {process.stdout: bytearray(), process.stderr: bytearray()}
     truncated = False
     stdout_truncated = False
+    stderr_truncated = False
     pending = memoryview(stdin) if stdin else None
     written = 0
     stopped = False
@@ -12022,7 +12586,7 @@ def _capture_output(
 
         Returns (timed_out, abandoned).
         """
-        nonlocal truncated, stdout_truncated, written
+        nonlocal truncated, stdout_truncated, stderr_truncated, written
         if not watch_caller and caller is not None:
             with contextlib.suppress(KeyError, ValueError):
                 selector.unregister(caller)
@@ -12082,6 +12646,8 @@ def _capture_output(
                     truncated = True
                     if stream is process.stdout:
                         stdout_truncated = True
+                    else:
+                        stderr_truncated = True
         return False, False
 
     try:
@@ -12136,6 +12702,7 @@ def _capture_output(
         peak_rss_bytes=getattr(process, REAPED_PEAK_RSS_ATTRIBUTE, None),
         stopped=stopped,
         stdout_truncated=stdout_truncated,
+        stderr_truncated=stderr_truncated,
     )
 
 
@@ -12370,6 +12937,8 @@ class CommandExecutor:
         # disagree about a host's certificate.
         entries = _ca_reading_entries(_configured_forge_entries())
         self.forge_ca_config = forge_ca_git_config(entries)
+        # The outbound proxy's CA bundle, for every host, in the same layer.
+        self.outbound_ca_config = outbound_ca_git_config()
         self.forge_ca_sources = forge_ca_sources(entries)
         self.forge_ca_files = {entry["host"]: entry["ca_file"] for entry in entries}
         self.environment = {
@@ -12441,6 +13010,7 @@ class CommandExecutor:
             "GIT_SEQUENCE_EDITOR": "false",
             **_git_forced_config_environment(
                 (
+                    *self.outbound_ca_config,
                     *self.forge_ca_config,
                     ("core.hooksPath", str(self.git_hooks_dir)),
                     *GIT_FORCED_CONFIG,
@@ -12459,6 +13029,8 @@ class CommandExecutor:
             "SSL_CERT_FILE",
             "SSL_CERT_DIR",
             "REQUESTS_CA_BUNDLE",
+            "HTTPLIB2_CA_CERTS",
+            "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
             "LANG",
             "LC_ALL",
             "TOKEN_BROKER_URL",
@@ -13226,6 +13798,19 @@ class CommandExecutor:
         ):
             if name in os.environ:
                 bootstrap_environment[name] = os.environ[name]
+        # The bootstrap passes these to gcloud as a positional and as separate
+        # flag values, so each must be a GCP resource name: the pattern the
+        # PlatformAgent schema holds spec.harness to.
+        for name, pattern in (
+            ("GKE_PROJECT_ID", BOOTSTRAP_GCP_PROJECT_RE),
+            ("GKE_CLUSTER_NAME", BOOTSTRAP_GCP_NAME_RE),
+            ("GKE_LOCATION", BOOTSTRAP_GCP_NAME_RE),
+        ):
+            value = bootstrap_environment.get(name, "")
+            if value and not pattern.match(value):
+                raise RuntimeError(
+                    f"credential proxy shell bootstrap refused: {name} is not a valid GCP resource name"
+                )
         result = subprocess.run(
             ["/bin/bash", "--noprofile", "--norc", "-c", command],
             cwd=self.workspace_dir,
@@ -15040,6 +15625,7 @@ class CommandExecutor:
                 _git_forced_config_environment(
                     (
                         *extra_config,
+                        *self.outbound_ca_config,
                         *self.forge_ca_config,
                         ("core.hooksPath", str(self.git_hooks_dir)),
                         *GIT_FORCED_CONFIG,
@@ -15125,6 +15711,13 @@ class CommandExecutor:
             )
         stdout_text, stdout_cut = _bounded_text(captured.stdout, self.max_output_bytes)
         stderr_text, stderr_cut = _bounded_text(captured.stderr, self.max_output_bytes)
+        # Taken before the notes below are appended, which is where the output
+        # was cut: by the cap, or by the kill of a command that timed out or was
+        # stopped (the drain, a caller's ceiling) mid-write, which can end
+        # either stream mid-token just as the cap can.
+        killed = captured.timed_out or captured.stopped
+        stdout_cut_at = len(stdout_text) if captured.stdout_truncated or stdout_cut or killed else None
+        stderr_cut_at = len(stderr_text) if captured.stderr_truncated or stderr_cut or killed else None
         if captured.timed_out and argv and Path(argv[0]).name == "kubectl":
             target_str = (
                 f"target kubeconfig {kubeconfig_path}"
@@ -15161,6 +15754,8 @@ class CommandExecutor:
             stdout_bytes=len(stdout_text.encode("utf-8")) if stdout_cut else len(captured.stdout),
             output_limit=self.max_output_bytes,
             stdout_truncated=captured.stdout_truncated or stdout_cut,
+            stdout_cut_at=stdout_cut_at,
+            stderr_cut_at=stderr_cut_at,
         )
 
     def _truncate(self, value: bytes) -> tuple[bytes, bool]:
@@ -15194,9 +15789,15 @@ def _cluster_read(executor: CommandExecutor, argv: list[str], context: str) -> t
     A refusal or a failure to start is an answer with a non-zero code, so the
     caller reads it as "not read" rather than as an error of its own.
     """
+    exclusions = getattr(executor, "exclusions", None)
+    if exclusions is not None:
+        try:
+            cluster_metadata_scope.check_cluster_reads(argv, exclusions)
+        except scope_exclude.ExcludedCluster as error:
+            return 1, "", str(error)
     try:
         result = executor.execute(argv, kubeconfig_context=context or None)
-    except (ValueError, RuntimeError, OSError) as error:
+    except (ValueError, RuntimeError, OSError, scope_exclude.ExcludedCluster) as error:
         return 1, "", str(error)
     if result.truncated or result.timed_out:
         return 1, "", "the read was cut short"
@@ -15244,6 +15845,8 @@ def build_vcs_broker(
         # describe and a namespaced kubectl get, through the same executor,
         # kubeconfig selection and output cap as a caller's.
         cluster_read=lambda argv, context: _cluster_read(executor, argv, context),
+        cluster_exclusions=getattr(executor, "exclusions", None),
+        auto_label_risk=True,
         on_decision_memory_check=(
             metrics.record_decision_memory_check if metrics is not None else None
         ),
@@ -15745,6 +16348,11 @@ def api_relay_audit_subcommand(host: str, universe_domain: str) -> str:
     return LABEL_OTHER
 
 
+def api_relay_query_key(pair: str) -> str:
+    """The key of one `key=value` pair of a relayed query, decoded once."""
+    return urllib.parse.unquote_plus(pair.partition("=")[0])
+
+
 def strip_credential_query_keys(query: str) -> str:
     """The query with API_RELAY_STRIPPED_QUERY_KEYS removed and nothing else touched.
 
@@ -15756,7 +16364,7 @@ def strip_credential_query_keys(query: str) -> str:
     for pair in query.split("&"):
         if not pair:
             continue
-        key = urllib.parse.unquote_plus(pair.partition("=")[0])
+        key = api_relay_query_key(pair)
         if key in API_RELAY_STRIPPED_QUERY_KEYS:
             continue
         kept.append(pair)
@@ -16000,6 +16608,11 @@ class ProxyMetrics:
         # None until the sweep first reports; an empty tuple once it has and
         # no managed repository names a forge.
         self._forge_health: tuple[vcs_readings.ForgeHealth, ...] | None = None
+        # When the sweep made that report. A report is stale by this time, not
+        # by a provider's last attempt: a repository whose credential cannot
+        # name itself is not attempted again, and a sweep that still runs
+        # still reports it.
+        self._forge_health_reported_at = 0.0
         self._failures: dict[tuple[str, str], int] = {}
         # Per (tool, class): cumulative bucket counts (one per
         # TOOL_DURATION_BUCKETS bound, the +Inf bucket being the count), the
@@ -16152,24 +16765,30 @@ class ProxyMetrics:
             )
             for provider, (counts, checked_at) in sorted(merged.items())
         )
+        reported_at = time.time()
         with self._lock:
             self._forge_health = report
+            self._forge_health_reported_at = reported_at
 
     @staticmethod
-    def _render_forge_health(lines: list[str], health: tuple[vcs_readings.ForgeHealth, ...] | None, now: float) -> None:
+    def _render_forge_health(
+        lines: list[str], health: tuple[vcs_readings.ForgeHealth, ...] | None, reported_at: float, now: float
+    ) -> None:
         """The forges the managed repositories live on, by provider. Absent
-        before the first sweep and on an install with no managed repository. A
-        provider's connected and repository series are omitted once its last
-        attempt is older than VCS_READINGS_STALE_SECONDS; its age gauge stays,
+        before the first sweep and on an install with no managed repository.
+        The connected and repository series are omitted once the sweep's last
+        report is older than VCS_READINGS_STALE_SECONDS; the age gauges stay,
         so a sweep that stopped shows as stale rather than as a forge still
-        connected."""
+        connected. A provider whose repositories are not attempted again (a
+        credential that cannot name itself) keeps its series while the sweep
+        reports, and its age gauge says how old its last attempt is."""
         if not health:
             return
 
         def labels(forge: vcs_readings.ForgeHealth) -> str:
             return f'{VCS_PROVIDER_LABEL}="{_escape_label_value(forge.provider)}"'
 
-        fresh = [forge for forge in health if now - forge.checked_at <= vcs_readings.VCS_READINGS_STALE_SECONDS]
+        fresh = health if now - reported_at <= vcs_readings.VCS_READINGS_STALE_SECONDS else ()
         if fresh:
             lines += [
                 f"# HELP {vcs_readings.VCS_FORGE_CONNECTED_METRIC} Whether every managed repository on the provider's forges answered the last readings sweep (1) or one did not (0).",
@@ -16317,6 +16936,7 @@ class ProxyMetrics:
             details = self._details
             reading_failures = sorted(self._reading_failures.items())
             forge_health = self._forge_health
+            forge_health_reported_at = self._forge_health_reported_at
             failures = sorted(self._failures.items())
             durations = {
                 key: (list(self._duration_buckets[key]), self._duration_sum[key], self._duration_count[key])
@@ -16448,7 +17068,7 @@ class ProxyMetrics:
         # Wall clock, as the readings' `taken_at` is.
         now = time.time()
         self._render_readings(lines, outcomes, details, reading_failures, now)
-        self._render_forge_health(lines, forge_health, now)
+        self._render_forge_health(lines, forge_health, forge_health_reported_at, now)
         lines += [
             f"# HELP {BROKER_FAILURES_METRIC} Brokered work the broker could not carry out, by kind (a command past its deadline, a broker fault, a git failure, a failed token mint or an upstream relay error) and, for a command past its deadline, the tool it ran; every other kind carries tool={BROKER_FAILURE_TOOL_NONE}.",
             f"# TYPE {BROKER_FAILURES_METRIC} counter",
@@ -17943,6 +18563,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 {"error": "the audit-report store failed", "code": "AUDIT_REPORT_STORE_FAILED"},
             )
             return
+        if not write:
+            # A report is agent-written text a profile caller reads back as
+            # tool output, and the a2a-reports relay posts to chat
+            # (REDACTED_REPORT_READ_ROLES); the writer stamp still names who
+            # wrote the stored one.
+            payload, redacted = redact_reply_body(payload, role, REDACTED_REPORT_READ_ROLES)
+            if redacted:
+                LOGGER.info("audit-report read redacted shapes=%d", redacted)
         self._log_audit_report(status, "relayed")
         self._write_audit_report_answer(status, payload, answered_writer)
 
@@ -18586,26 +19214,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         scope_file=os.getenv(scope_policy.SCOPE_FILE_ENV, ""),
                         window=self.scope_window,
                     )
-                response = {
-                    "status": "completed",
-                    "exitCode": result.exit_code,
-                    "stdout": result.stdout,
-                    "stderr": result.stderr,
-                    "durationMs": result.duration_ms,
-                    "truncated": result.truncated,
-                    # Beside `truncated`: how much of stdout survived the cap,
-                    # and the cap. The shim prints both on a cut, so a caller
-                    # knows how much it holds and that the rest is to be paged.
-                    "bytesWritten": result.stdout_bytes,
-                    "limit": result.output_limit,
-                    "stdoutTruncated": result.stdout_truncated,
-                    "timedOut": result.timed_out,
-                }
-                # Only `get-credentials` fills this, and only when the caller
-                # asked for the file. It is gcloud's own output, not anything
-                # the agent wrote.
-                if result.kubeconfig:
-                    response["kubeconfig"] = result.kubeconfig
+                # A profile or session caller's output loses its credential
+                # shapes here (REDACTED_OUTPUT_ROLES); the log carries the
+                # count, never what was replaced.
+                response, redacted = exec_response(result, principal.role if principal else None)
+                if redacted:
+                    LOGGER.info("command output redacted request_id=%s shapes=%d", request_id, redacted)
                 self._json(HTTPStatus.OK, response)
         except CallerHungUp as exc:
             # The exception names what the request was queued for: a slot, or
@@ -18872,8 +19486,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         The second shape the broker speaks, beside the argv of `/v1/exec`. The
         caller is already authenticated and its role checked against
         ROUTE_ROLES by `_authenticated`; what happens here, in order, is the
-        normal-form check on the caller's text, the `api_policy` decision, the
-        upstream request with exactly the broker's two headers (and its own
+        normal-form check on the caller's text, the `api_policy` decision, for
+        a profile caller `profile_api_relay_refusal`, the upstream request with exactly the broker's two headers (and its own
         `Content-Type` on a read with a body), and the
         passthrough of the upstream's status, `Content-Type` and body (a 2xx body
         cut down by the route's projection, when it has one). Two
@@ -18963,12 +19577,35 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             if checked is None:
                 return
             forwarded_body, resource = checked
-            if resource:
-                # Before the upstream call, so each verdict of this request follows a
-                # line that names what the body reads: a read that fails after the
-                # check was still let through for that resource, and over the cap
-                # the upstream has served it.
-                LOGGER.info(API_RELAY_BODY_CHECKED_LOG, request_id, decision.rule_id, resource)
+        # A profile caller's read is held to its entries, to the project of its
+        # task, and to a target that is not excluded or held
+        # (profile_api_relay_refusal). Each other role passes.
+        profile_refusal = profile_api_relay_refusal(
+            principal, decision.rule_id, path, parts.query, resource, self.exclusions,
+        )
+        if profile_refusal is not None:
+            refused_rule, refused_message = profile_refusal
+            LOGGER.warning(
+                API_RELAY_PROFILE_REFUSED_LOG, request_id, refused_rule,
+                extra=audit(AUDIT_STATUS_BLOCKED, rule=refused_rule),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": API_RELAY_REFUSED_STATUS,
+                    "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                    "rule": refused_rule,
+                    "message": refused_message,
+                },
+            )
+            return
+        if resource:
+            # Before the upstream call, so each verdict of this request follows a
+            # line that names what the body reads: a read that fails after the
+            # check was still let through for that resource, and over the cap
+            # the upstream has served it. After the profile check: a read that
+            # it refuses was not let through.
+            LOGGER.info(API_RELAY_BODY_CHECKED_LOG, request_id, decision.rule_id, resource)
         if decision.rule_id == api_policy.GKE_CLUSTER_GET_RULE and (
             self.headers.get(GET_CREDENTIALS_CHECK_HEADER) or CALLER_ROLE_SHELL in LISTING_FILTERED_ROLES
         ):
@@ -19378,6 +20015,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             self._json(HTTPStatus.BAD_GATEWAY, {"error": reason, "code": code})
             return
+        # A profile caller's reply loses its credential shapes here
+        # (REDACTED_OUTPUT_ROLES); the log carries the count alone.
+        reply_body, redacted = redact_reply_body(reply_body, principal.role if principal else None)
+        if redacted:
+            LOGGER.info("mcp reply redacted request_id=%s shapes=%d", request_id, redacted)
         LOGGER.info(
             "mcp forwarded request_id=%s server=%s method=%s status=%d bytes=%d duration_ms=%d",
             request_id,
@@ -20246,6 +20888,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             expires_at = float(getattr(task, "expires", 0) or 0) + PROFILE_TASK_RECORD_MARGIN_SECONDS
             self.profile_task_writes.record_proposal(task_id, expires_at, repository, number)
 
+    def _log_profile_write(self, principal: Any, verb: str, result: Any, repository: str) -> None:
+        """Write the one log line for a profile task's write that succeeded. It stores nothing."""
+        record = profile_write_record(principal, verb, result, repository)
+        if record is None:
+            return
+        fields = " ".join(f"{key}={value}" for key, value in record.items() if key != PROFILE_WRITE_EVENT_FIELD)
+        LOGGER.info("%s %s", PROFILE_VCS_WRITE_MESSAGE, fields, extra={AUDIT_EXTRA_KEY: record})
+
     def _mint_claim(self, result: Any, repository: Any) -> None:
         """Add a one-time claim token to a `proposal-create` answer that names its proposal.
 
@@ -20575,8 +21225,15 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     raise
                 if role == CALLER_ROLE_PROFILE and verb == PROPOSAL_CREATE_VERB:
                     self._record_task_proposal(principal, result, task_key)
-                if verb == PROPOSAL_CREATE_VERB:
+                if mints_claim_token(role, verb):
                     self._mint_claim(result, payload.get("repository"))
+                self._log_profile_write(principal, verb, result, task_key)
+                if role in REDACTED_VCS_READ_ROLES and verb in REDACTED_VCS_READ_VERBS:
+                    # A forge's text (proposal and issue bodies, comments,
+                    # diffs, commit messages) is read back as tool output.
+                    result, redacted = _redact_json_strings(result)
+                    if redacted:
+                        LOGGER.info("vcs %s answer redacted shapes=%d", verb, redacted)
                 self._json(HTTPStatus.OK, result)
                 return TOOL_STATUS_SUCCESS
         except CallerHungUp as exc:
@@ -21814,18 +22471,23 @@ def serve(args: argparse.Namespace) -> None:
         CredentialProxyHandler.slack_max_request_bytes = int(
             os.getenv("SLACK_RELAY_MAX_REQUEST_BYTES", str(28 * 1024 * 1024))
         )
-        chat_project = os.getenv("GOOGLE_CHAT_PROJECT_ID", "").strip()
+        chat_project = os.getenv(GOOGLE_CHAT_PROJECT_ID_ENV, "").strip()
+        chat_service_account = os.getenv(GOOGLE_CHAT_SERVICE_ACCOUNT_ENV, "").strip()
         chat_subscription, a2a_subscription = chat_relay_subscriptions(chat_project)
         if chat_project and chat_subscription:
             CredentialProxyHandler.chat_relay = GoogleChatRelay(
-                chat_project, chat_subscription
+                chat_project,
+                chat_subscription,
+                service_account_email=chat_service_account,
             )
             LOGGER.info("Google Chat relay enabled project=%s subscription=<redacted>", chat_project)
         # The A2A gateway's relay instance on the same topic and credential;
         # armed independently so an install can run either consumer alone.
         if chat_project and a2a_subscription:
             CredentialProxyHandler.a2a_chat_relay = GoogleChatRelay(
-                chat_project, a2a_subscription
+                chat_project,
+                a2a_subscription,
+                service_account_email=chat_service_account,
             )
             LOGGER.info(
                 "A2A Google Chat relay enabled project=%s subscription=<redacted>", chat_project
