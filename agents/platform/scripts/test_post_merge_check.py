@@ -1170,10 +1170,14 @@ class ReconcilersForTest(unittest.TestCase):
         helm_chart_app = argo_app()
         helm_chart_app["spec"]["source"]["chart"] = "shop-chart"
         oci_app = argo_app(repo="oci://github.com/acme/fleet")
+        empty_repo_app = argo_app(repo="   ")
         git_helm_app = argo_app()
         git_helm_app["spec"]["source"]["helm"] = {"valueFiles": ["values-prod.yaml"]}
-        lists = {post_merge_check.ARGO_APPLICATIONS: {"items": [helm_chart_app, oci_app, git_helm_app]}}
+        lists = {post_merge_check.ARGO_APPLICATIONS: {"items": [helm_chart_app, oci_app, empty_repo_app, git_helm_app]}}
         self.assertEqual(post_merge_check.reconcilers_for(REPO, "shop", lists), [git_helm_app])
+        self.assertFalse(post_merge_check._argo_is_git_source({}))
+        self.assertFalse(post_merge_check._argo_is_git_source({"repoURL": ""}))
+        self.assertFalse(post_merge_check._argo_is_git_source({"repoURL": "   "}))
 
     def test_combined_sync_passes_repo_for_multi_source_argo(self):
         other_sha = "c" * 40

@@ -408,9 +408,10 @@ def _holds(directory: object, paths: list[str]) -> bool:
 
 def _argo_is_git_source(source: dict) -> bool:
     """Whether an Argo CD ApplicationSource is a Git repository (not a Helm chart or OCI source)."""
-    if str(source.get("chart") or "").strip():
+    repo_url = str(source.get("repoURL") or "").strip()
+    if not repo_url or repo_url.lower().startswith("oci://") or str(source.get("chart") or "").strip():
         return False
-    return not str(source.get("repoURL") or "").strip().lower().startswith("oci://")
+    return True
 
 
 def _argo_source_paths(source: dict, all_sources: list[dict]) -> list[object]:

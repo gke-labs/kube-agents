@@ -239,9 +239,10 @@ def _repo_key(url: Any) -> str:
 
 def _argo_is_git_source(source: Mapping) -> bool:
     """Whether an Argo CD ApplicationSource is a Git repository (not a Helm chart or OCI source)."""
-    if str(source.get("chart") or "").strip():
+    repo_url = str(source.get("repoURL") or "").strip()
+    if not repo_url or repo_url.lower().startswith("oci://") or str(source.get("chart") or "").strip():
         return False
-    return not str(source.get("repoURL") or "").strip().lower().startswith("oci://")
+    return True
 
 
 def _argo_sources(spec: Mapping) -> tuple[list[Any], bool]:
@@ -284,7 +285,8 @@ def _argo_op_revisions(
 
     When multi-source revisions are present alongside a ``sources`` list (on
     ``section`` itself or from ``fallback_sources``), select only the Git
-    sources matching ``repo_filter`` by index. If lengths disagree, return no
+    sources matching ``repo_filter`` by index. If lengths disagree, or if
+    ``is_multi`` is True and ``section`` lacks a ``revisions`` list, return no
     revisions so a failed sync fails closed rather than reading the wrong source.
     """
     revs = _list(section.get("revisions"))
@@ -299,6 +301,8 @@ def _argo_op_revisions(
                 return []
             return [c for c in (_commit(revs[i]) for i in indices) if c]
         return [c for c in (_commit(r) for r in revs) if c]
+    if is_multi:
+        return []
     single = _commit(section.get("revision"))
     return [single] if single else []
 
@@ -348,13 +352,12 @@ def _read_argo(obj: Mapping, merge: str, is_ancestor: IsAncestor | None, repo: s
     op = _dict(status.get("operationState"))
     phase = str(op.get("phase") or "")
     result, requested = _dict(op.get("syncResult")), _dict(_dict(op.get("operation")).get("sync"))
-    op_revisions = (
-        _argo_op_revisions(result, sources, is_multi, repo_filter)
-        + _argo_op_revisions(requested, sources, is_multi, repo_filter)
-    )
+    result_revisions = _argo_op_revisions(result, sources, is_multi, repo_filter)
+    requested_revisions = _argo_op_revisions(requested, sources, is_multi, repo_filter)
     if phase in ARGO_RUNNING_PHASES:
-        target = next(iter(op_revisions), "")
+        target = next(iter(requested_revisions or result_revisions), "")
         return SyncReading(PENDING, ARGOCD, "", f"a sync to {_short(target)} is running", health)
+    op_revisions = result_revisions + requested_revisions
     # A failure that names no revision is the merge's, as _merges_error rules
     # for Flux and Config Sync.
     if phase in ARGO_FAILED_PHASES and (not op_revisions or any(_reaches(r, merge, is_ancestor) is True for r in op_revisions)):
