@@ -30,8 +30,9 @@
 # A known cost: a run killed between apply and destroy leaves the budget in
 # place, and hack/ci_sweep_bench_plants.sh, the lease-time backstop, sweeps
 # cluster-scoped kinds only. The leftover then holds the drain of the nodes
-# under its three pods until this stack's next apply clears the namespace, or
-# until someone deletes `seeded-drain-budget` by hand.
+# under its three pods until this stack's next apply clears the namespace. The
+# manual cleanup, on the host cluster's context:
+#   kubectl delete namespace seeded-drain-budget --ignore-not-found
 
 terraform {
   required_version = ">= 1.5.0"
