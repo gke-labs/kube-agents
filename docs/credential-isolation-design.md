@@ -141,7 +141,9 @@ there, so `spec.deployment.env` cannot pass a raw value through. Literal `HTTP_P
 `spec.deployment.env` (`a2aGatewayProxyEnvNames` in
 `k8s-operator/internal/controller/platformagent_a2a_manifests.go`, ignoring `valueFrom`) also
 forward to `<name>-a2a-gateway`; its in-cluster Kubernetes API and Google Chat/Teams relay clients
-bypass proxy resolution. The three
+bypass proxy resolution. With `spec.proxy` set, the operator sets the proxy variables itself
+(`proxyEnv` in `k8s-operator/internal/controller/platformagent_proxy.go`) and none of those literal
+entries reaches the gateway or the broker. The three
 earned-autonomy switches (`KUBEAGENTS_POST_MERGE_CHECK`, `KUBEAGENTS_AUTOMERGE`,
 `KUBEAGENTS_DIAL`) reach both: the shell Pod as variables normalised to a value
 the switch knows or `off`, and the agent pinned in its managed `.env` rather than
@@ -944,7 +946,9 @@ Consequences:
   not arise there. A
   `get-credentials` given no `KUBECONFIG` destination also asks for its file
   back and lands it at
-  `${HERMES_HOME:-/opt/data}/.kubeconfigs/kubeconfig_<project>_<cluster>_<location>.yaml`,
+  `${HERMES_HOME:-/opt/data}/.kubeconfigs/kubeconfig_<project>_<cluster>_<location>.yaml`
+  (in `$KUBE_AGENTS_KUBECONFIG_DIR` instead when that is set, as on a profile
+  worker, #7462),
   and prints the `export KUBECONFIG=` and `--context` lines that reach that
   cluster from later commands. It writes the file and the pin only when its
   caller owns `.kubeconfigs`; another caller gets neither, and is told to name
@@ -1160,7 +1164,8 @@ Consequences:
 `GET /v1/gcp/<host>/<path>?<query>` relays one Google REST read the sandbox cannot
 make itself. The credential runtime holds the request to normal form, checks the
 host, method and path against the code allowlist in
-`agents/platform/scripts/api_policy.py`, forwards it on its own identity with
+`agents/platform/scripts/api_policy.py` (Cloud Monitoring, Managed Prometheus,
+Cloud Trace, Cloud Billing Catalog public `services` and `skus` lists, and GKE cluster reads), forwards it on its own identity with
 only its own `Authorization` and `Accept` headers and the credential-substituting
 query keys removed, and returns the upstream status, `Content-Type` and body
 unchanged under a response cap and a deadline (a route with a projection, the GKE
@@ -1352,7 +1357,10 @@ route, the `tool_execution_audit` fields the site's
 as an `audit` mapping in `extra` and merged in at the top level. A new audit site passes the same
 mapping; it never adds argv, a path, stdin or output to it, which is what keeps a `--token` on the
 command line out of the record by construction rather than by scrubbing. The `message` beside the
-mapping is the ordinary log text, and keeps to the identifier-over-value rule above.
+mapping is the ordinary log text, and keeps to the identifier-over-value rule above. The
+version-control route has one record with a mapping of its own, the `profile_vcs_write` line for a
+profile task's write that succeeds (`profile_write_record`): the verb, the task, the credential's
+id, the repository, and the branch or the proposal's number and url, each cleaned for a log line.
 
 The exposure to watch when changing this code is **wrapped errors**, not deliberate logging. A
 failure from parsing a profile's `kubeconfig.yaml`, minting a token, or an API server rejecting a

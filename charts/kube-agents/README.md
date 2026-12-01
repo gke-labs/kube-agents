@@ -93,22 +93,26 @@ templates hand on without reading, such as `platformAgent.annotations` and the
 lists every one. An all-digit image tag is admitted as an integer, so
 `--set operator.image.tag=20260913` renders without `--set-string`.
 
-These commands also sandbox the agent under the `gvisor` RuntimeClass, which the
-chart enables by default. On a cluster that has no such RuntimeClass the
-operator reports `RuntimeClassNotFound` and never writes the agent Deployment;
-add `--set platformAgent.deployment.availability.runtimeClassName=""` to run on
-the standard container runtime. See
+These commands also sandbox the model-executing pods — the shell sandbox
+(`<agent>-shell`), `AgentProfile` workers, and A2A session pods — under the
+`gvisor` RuntimeClass, which the chart enables by default via
+`platformAgent.harness.experimental.shellSandbox.runtimeClassName`. On a
+cluster that has no such RuntimeClass the operator reports
+`RuntimeClassNotFound` and stops before reconciling the workloads; add
+`--set platformAgent.harness.experimental.shellSandbox.runtimeClassName=""` to
+run on the standard container runtime. See
 [Agent runtime knobs](#agent-runtime-knobs) for what the sandbox needs.
 
 **Upgrading an existing release picks this up too.** Helm applies the new
 chart's defaults for any key your release does not already set, so a release
 installed before this default and upgraded without pinning the value starts
-asking for the sandbox. On a cluster with no `gvisor` RuntimeClass that upgrade
-is quiet rather than loud: the operator stops at its RuntimeClass check before
-touching the workload, so the agent Deployment from the previous reconcile keeps
-running on the standard runtime — and every later change to the CR goes
-unapplied — while `.status` reports `Degraded` with `RuntimeClassNotFound`.
-`helm upgrade` itself reports success. Pass the same `--set …runtimeClassName=""`
+asking for the sandbox on its model-executing pods. On a cluster with no
+`gvisor` RuntimeClass that upgrade is quiet rather than loud: the operator
+stops at its RuntimeClass check before touching the workloads, so the
+workloads from the previous reconcile keep running on the standard runtime —
+and every later change to the CR goes unapplied — while `.status` reports
+`Degraded` with `RuntimeClassNotFound`. `helm upgrade` itself reports success.
+Pass `--set platformAgent.harness.experimental.shellSandbox.runtimeClassName=""`
 to stay on the standard runtime, or check
 `kubectl get platformagent -n kubeagents-system -o jsonpath='{.items[0].status}'`
 after the upgrade.
@@ -428,7 +432,7 @@ To override the Vertex AI endpoint host through `litellm.envFromSecret`
 
 ```bash
 kubectl create secret generic vertex-endpoint -n kubeagents-system \
-  --from-literal=VERTEXAI_API_BASE=https://us-east4-aiplatform.universe.example.com
+  --from-literal=VERTEXAI_API_BASE=https://vertex-gateway.example.com
 
 helm upgrade --install kube-agents ./charts/kube-agents -n kubeagents-system \
   --set platformAgent.harness.clusterName=my-cluster \
@@ -538,7 +542,7 @@ in the credentials Secret, or custom environment variables for `vertex_ai`:
   caches it and renews it before expiry
   ([details](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#oauth2-client-credentials)).
 - **Vertex AI custom environment variables (`litellm.modelProvider=vertex_ai`).**
-  Set `VERTEXAI_API_BASE` (matching `litellm.vertex.location`) or other custom
+  Set `VERTEXAI_API_BASE` (a host that resolves to a public address) or other custom
   variables in the Secret (`envFrom`, which does not render `api_base` in
   `config.yaml`, so a non-default `platformAgent.harness.universeDomain`
   rendering `api_base` wins over `VERTEXAI_API_BASE`); pair with
@@ -865,8 +869,11 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   topic/subscription names (defaults match the `chat-pubsub` Terraform
   module). Requires the Chat Pub/Sub backend to exist
   (`terraform/modules/chat-pubsub`); `projectId`
-  is taken from `platformAgent.harness.projectId`. Restrict access via
-  `allowedUsers` (empty = everyone).
+  defaults to `platformAgent.harness.projectId` when empty, and
+  `serviceAccountEmail` optionally names the dedicated Chat service account
+  (`kubeagents-chat-gsa@<chat_project_id>.iam.gserviceaccount.com`) impersonated
+  by the credential broker when the Chat project differs from the GKE host
+  project. Restrict access via `allowedUsers` (empty = everyone).
 - **Slack** — `platformAgent.integration.slack.enabled=true`; the bot/app
   tokens are read from the credentials Secret's `SLACK_BOT_TOKEN` /
   `SLACK_APP_TOKEN` keys (the CRD requires both refs when Slack is enabled).
@@ -1284,25 +1291,27 @@ tag is the case that wants the override.
 
 These knobs need context beyond the chart:
 
-- `deployment.availability.runtimeClassName` defaults to `gvisor`, because the
-  agent executes model-authored commands and an unsandboxed pod shares the node
-  kernel with everything else on the node. That needs a GKE Sandbox node pool on
-  a Standard cluster — the `gke-cluster` module's `enable_gvisor_node_pool`
-  creates one; Autopilot ships the RuntimeClass natively from GKE
-  `1.27.4-gke.800`. Where neither holds, the operator refuses to write the agent
-  Deployment and reports `RuntimeClassNotFound` on the PlatformAgent; set the
-  value to `""` to run on the standard container runtime instead. Installs
-  driven by the Terraform composition never see this default — it always renders
-  `runtimeClassName` explicitly, from its own `agent_runtime_class` variable,
-  which `install.sh` writes from `--enable-gvisor`. That variable still defaults to
-  `""`, so a bare `terraform apply` against the composition leaves the agent
-  unsandboxed where a bare `helm install` sandboxes it.
-- `harness.experimental.shellSandbox.runtimeClassName` is the same choice for the
-  shell sandbox pod, and it is a separate key because the two pods are scheduled
-  and sized separately — a node pool that can run one need not be the pool the
-  other lands on. It has no default: unset leaves the sandbox on the node's
-  standard runtime, and `gvisor` needs the same GKE Sandbox node pool the agent's
-  key does.
+- `harness.experimental.shellSandbox.runtimeClassName` defaults to `gvisor`,
+  putting the shell sandbox (`<agent>-shell`), `AgentProfile` worker pods, and
+  A2A session pods behind a user-space kernel because they execute
+  model-authored commands that would otherwise share the node kernel. That
+  needs a GKE Sandbox node pool on a Standard cluster — the `gke-cluster`
+  module's `enable_gvisor_node_pool` creates one; Autopilot ships the
+  RuntimeClass natively from GKE `1.27.4-gke.800`. Where neither holds, the
+  operator refuses to reconcile the workloads and reports `RuntimeClassNotFound`
+  on the PlatformAgent; set the value to `""` to run on the standard container
+  runtime instead. The Terraform composition renders this explicitly from
+  `agent_runtime_class` (defaulting to `gvisor` on Autopilot or when
+  `enable_gvisor_node_pool = true`, and `""` on Standard without a gVisor pool),
+  which `install.sh` writes from `--enable-gvisor`.
+- `deployment.availability.runtimeClassName` is the RuntimeClass for the agent
+  gateway pod (`<agent>-gateway`), and defaults to `""` (the node's standard
+  runtime). The gateway pod holds SQLite databases whose WAL mode gVisor
+  corrupts on the gofer mount and does not execute model-authored shell
+  commands, so keeping it separate lets an install sandbox the untrusted
+  execution pods without sandboxing the gateway pod. Set `gvisor` here only if
+  you also want to isolate `<agent>-gateway` (which pins Hermes' own SQLite
+  databases to `DELETE` journal mode; the session KV store stays in WAL).
 - `harness.experimental.shellSandbox.resources` sizes the shell container; see
   the sizing-override paragraph above.
 - `security.workloadIdentityFederation` needs a Workload Identity pool and

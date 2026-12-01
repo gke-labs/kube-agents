@@ -247,6 +247,7 @@ for _shared_dir in SHARED_SCRIPT_DIRS:
 import fleet_scope_args  # noqa: E402
 import collector_run  # noqa: E402
 import broker_admission  # noqa: E402
+import credential_proxy_client  # noqa: E402
 
 # The install's declared scope, handed in by the SOP from the platform_control
 # `fleet_scope` tool (`--scope-projects`, `--scope-unread`), one holder per
@@ -258,7 +259,6 @@ LEDGER_VERSION = 1
 GUARDS_VERSION = 1
 
 HERMES_HOME_ENV = "HERMES_HOME"
-DEFAULT_HERMES_HOME = "/opt/data"
 # The store: ledger, guards and reports. The collector runs in the agent's
 # shell sandbox, whose /opt/data is the sandbox's own volume rather than the
 # gateway's profile volume, so the path is absolute there and not derived
@@ -1097,7 +1097,7 @@ MITIGATIONS = {
     2: {
         "title": "No spare capacity for the displaced pods",
         "before": "A pool whose upgrade settings let a node go before its replacement exists, with requests near allocatable, the autoscaler at its ceiling or quota exhausted.",
-        "read_today": "the readiness mode of `fleet-upgrade-verification` grades a pool whose upgrade settings remove a node before its replacement exists by placing the pods of each of its nodes onto the nodes their selectors, affinity and tolerations admit, `blocked` when the pool cannot grow and a pod has no node to take it, a risk when a pod is stranded but the pool keeps some surge or can grow, a note when every pod is placed; the same rule blocks a pool with accelerators that surges with no reservation affinity, and a Pod range whose free per-node blocks are fewer than the surge nodes its pools need; the stockout-prevention audit flags regional GPU, TPU and CPU quota near exhaustion and pools near `autoscaling.maxNodeCount`; quota is unread by the readiness rule",
+        "read_today": "the readiness mode of `fleet-upgrade-verification` grades a pool whose upgrade settings remove a node before its replacement exists by placing the pods of each of its nodes onto the nodes their selectors, affinity and tolerations admit, `blocked` when the pool cannot grow and a pod has no node to take it, a risk when a pod is stranded but the pool keeps some surge or can grow, a note when every pod is placed; the same rule flags a pool with accelerators that surges with no reservation affinity, blocks a Pod range whose free per-node blocks are fewer than the surge nodes its pools need, and blocks any Standard `SURGE` or standard `BLUE_GREEN` pool whose upgrade exceeds remaining regional GCE quota (`gcloud compute regions describe <region> --format=\"json(quotas)\"`, checking N1/E2 `CPUS` or dedicated machine-family CPUs, Spot `PREEMPTIBLE_*` quotas, GPUs, boot disk, and public `IN_USE_ADDRESSES`); the weekly `security-patch-orchestrator` audit checks the same regional surge and blue-green quota headroom per node pool as check 3.12 (`upgrade-surge-quota-insufficient`, declaring Autopilot clusters inapplicable); the stockout-prevention audit flags regional GPU, TPU and CPU quota near exhaustion and pools near `autoscaling.maxNodeCount`",
         "mitigate_before": "Keep the pool on maxSurge at least 1 and maxUnavailable 0, with one node of headroom and quota for the extra node.",
         "mitigate_after": "Add a node or raise the ceiling and the Pending pods schedule.",
     },
@@ -1132,7 +1132,7 @@ MITIGATIONS = {
     7: {
         "title": "A fail-closed webhook whose backend is not up",
         "before": "A webhook with failurePolicy Fail, a long timeout, a Service with no endpoints and no namespaceSelector exempting kube-system.",
-        "read_today": "the readiness mode of `fleet-upgrade-verification` grades a fail-closed webhook whose backend the API server cannot reach now, `blocked` when its rules reach the upgrade's path or a bootstrap RBAC write a new master reconciles (ClusterRoles and ClusterRoleBindings always; Roles and RoleBindings in `kube-system` or `kube-public` when its namespace selector admits that namespace), and an outage otherwise; the backend that would fail once drained, and the object selector, are unread ([the readiness checks](upgrade-readiness-checks.md))",
+        "read_today": "the readiness mode of `fleet-upgrade-verification` grades a fail-closed webhook whose backend the API server cannot reach now, `blocked` when its rules reach the upgrade's path, a bootstrap RBAC write a new master reconciles (ClusterRoles and ClusterRoleBindings always; Roles and RoleBindings in `kube-system` or `kube-public` when its namespace selector admits that namespace), or (on GKE `>= 1.35`) a non-add-on system CRD write (`system_crd_write_matches`), and an outage otherwise; `security-patch-orchestrator` check 3.13 (`upgrade-system-crd-webhook-block`) also audits GKE 1.35+ system CRD webhooks across the fleet; the backend that would fail once drained, and the object selector, are unread ([the readiness checks](upgrade-readiness-checks.md))",
         "mitigate_before": "Exempt kube-system, a timeout of a few seconds, failurePolicy Ignore for webhooks that are not security controls, two backend replicas behind a budget.",
         "mitigate_after": "Set failurePolicy Ignore or remove the configuration to unwedge the cluster, then restore it once the backend is up.",
     },
@@ -1435,10 +1435,6 @@ def parse_ts(text: str | None) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
-
-
-def hermes_home() -> Path:
-    return Path(os.environ.get(HERMES_HOME_ENV) or DEFAULT_HERMES_HOME)
 
 
 def data_dir() -> Path:
@@ -2029,7 +2025,9 @@ def what_happened(selection: Selection, ledger: dict) -> dict:
 
 
 def kubeconfig_dir() -> Path:
-    return hermes_home() / KUBECONFIG_SUBDIR
+    """`credential_proxy_client.kubeconfig_dir`, the one resolver, at call time:
+    $KUBE_AGENTS_KUBECONFIG_DIR when set, else `$HERMES_HOME/.kubeconfigs`."""
+    return credential_proxy_client.kubeconfig_dir()
 
 
 def kubeconfig_path(project: str, cluster: str, location: str) -> Path:

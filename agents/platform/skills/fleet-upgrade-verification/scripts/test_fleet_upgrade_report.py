@@ -102,7 +102,7 @@ class FakeGcloud:
     find the fleet's own versions valid there unless a test says otherwise.
     """
 
-    def __init__(self, clusters_by_project, config_by_location, failing_projects=(), failing_locations=(), backend_services_by_project=None, instances_by_project=None, operations_by_project=None, failing_project_reads=()):
+    def __init__(self, clusters_by_project, config_by_location, failing_projects=(), failing_locations=(), backend_services_by_project=None, instances_by_project=None, operations_by_project=None, failing_project_reads=(), quotas_by_region=None):
         self.clusters_by_project = clusters_by_project
         self.config_by_location = config_by_location
         self.failing_projects = set(failing_projects)
@@ -110,7 +110,8 @@ class FakeGcloud:
         self.backend_services_by_project = backend_services_by_project or {}
         self.instances_by_project = instances_by_project or {}
         self.operations_by_project = operations_by_project or {}
-        self.failing_project_reads = set(failing_project_reads)  # the read names (`backend-services`, `instances`, `operations`) whose list fails
+        self.quotas_by_region = quotas_by_region or {}
+        self.failing_project_reads = set(failing_project_reads)  # the read names (`backend-services`, `instances`, `operations`, `region-quotas`) whose list fails
         self.calls = []
 
     def default_instances(self, project):
@@ -146,6 +147,13 @@ class FakeGcloud:
                 if name == "instances" and project not in lists:
                     return 0, json.dumps(self.default_instances(project)), ""
                 return 0, json.dumps(lists.get(project, [])), ""
+        if cmd[:4] == ["gcloud", "compute", "regions", "describe"]:
+            region = cmd[4]
+            project = cmd[cmd.index("--project") + 1] if "--project" in cmd else ""
+            if "region-quotas" in self.failing_project_reads or (project, region) in self.failing_project_reads:
+                return 1, "", f"ERROR: (gcloud.compute.regions.describe) PERMISSION_DENIED on {project}/{region}"
+            quotas = self.quotas_by_region.get((project, region), self.quotas_by_region.get(region, []))
+            return 0, json.dumps({"quotas": quotas}), ""
         raise AssertionError(f"unexpected command {cmd}")
 
 
@@ -1257,6 +1265,50 @@ def owned_by(path, uid):
         yield
 
 
+class KubeconfigDirOverrideTest(unittest.TestCase):
+    """$KUBE_AGENTS_KUBECONFIG_DIR (#7462): the default directory is the one
+    `credential_proxy_client.kubeconfig_dir` resolves, made 0700 when the override names it, and a
+    symlink there is refused as at `$HERMES_HOME/.kubeconfigs`."""
+
+    CASES = (
+        ("unset", {}, "/opt/data/.kubeconfigs"),
+        ("empty", {"KUBE_AGENTS_KUBECONFIG_DIR": ""}, "/opt/data/.kubeconfigs"),
+        ("override", {"KUBE_AGENTS_KUBECONFIG_DIR": "/scratch/.kubeconfigs"}, "/scratch/.kubeconfigs"),
+        ("home only", {"HERMES_HOME": "/home/h"}, "/home/h/.kubeconfigs"),
+        ("both", {"HERMES_HOME": "/home/h", "KUBE_AGENTS_KUBECONFIG_DIR": "/scratch/k"}, "/scratch/k"),
+    )
+
+    def test_the_default_directory_is_the_shims(self):
+        for name, env, want in self.CASES:
+            with self.subTest(name), patch.dict(os.environ, env, clear=True):
+                self.assertEqual((report.default_kubeconfig_dir(), str(credential_proxy_client.kubeconfig_dir())), (want, want))
+
+    def test_a_missing_override_directory_is_made_0700_whatever_the_umask(self):
+        for umask in (0o022, 0o077, 0o000):
+            with self.subTest(umask=oct(umask)), tempfile.TemporaryDirectory() as tmp:
+                directory = os.path.join(tmp, "scratch", ".kubeconfigs")
+                previous = os.umask(umask)
+                try:
+                    with patch.dict(os.environ, {"KUBE_AGENTS_KUBECONFIG_DIR": directory}):
+                        shared = report.default_kubeconfig_dir()
+                        self.assertIsNone(report.prepare_kubeconfig(shared, report.kubeconfig_path(shared, "p1", "c", "l")))
+                finally:
+                    os.umask(previous)
+                self.assertEqual((shared, os.stat(directory).st_mode & report.KUBECONFIG_DIR_MODE_MASK), (directory, 0o700))
+
+    def test_a_symlinked_override_directory_is_refused_not_followed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            elsewhere = os.path.join(tmp, "elsewhere")
+            os.mkdir(elsewhere, 0o755)
+            directory = os.path.join(tmp, ".kubeconfigs")
+            os.symlink(elsewhere, directory)
+            with patch.dict(os.environ, {"KUBE_AGENTS_KUBECONFIG_DIR": directory}):
+                shared = report.default_kubeconfig_dir()
+                note = report.prepare_kubeconfig(shared, report.kubeconfig_path(shared, "p1", "c", "l"))
+            self.assertEqual(note, report.KUBECONFIG_IS_SYMLINK_FORMAT.format(directory=directory))
+            self.assertEqual((os.stat(elsewhere).st_mode & 0o7777, os.listdir(elsewhere)), (0o755, []))
+
+
 class PrepareKubeconfigTest(unittest.TestCase):
     def test_the_default_directory_is_shared_and_a_named_one_keeps_the_umask(self):
         # The default `$HERMES_HOME/.kubeconfigs` follows the fleet-audit collectors' rule: sticky and
@@ -2207,6 +2259,33 @@ class ReadinessTest(unittest.TestCase):
         blocking = {f["webhook"]: f["upgrade_path"] for f in webhooks["robot-host"]["blocking"]}
         self.assertEqual(blocking["policy-gate/roles.example.com"], ["CREATE roles in kube-system,kube-public"])
 
+    def test_system_crd_webhook_blocks_on_gke_1_35_and_stays_outage_below_1_35(self):
+        crd_gate = k8s_webhook(
+            "ValidatingWebhookConfiguration",
+            "seeded-crd-gate",
+            "crd-gate.seeded.invalid",
+            "Fail",
+            ("seeded-upgrade", "nonexistent-crd-gate"),
+            ["capacitybuffers"],
+        )
+        crd_gate["webhooks"][0]["rules"][0]["apiGroups"] = ["autoscaling.x-k8s.io"]
+        crd_gate["webhooks"][0]["rules"][0]["apiVersions"] = ["*"]
+        crd_gate["webhooks"][0]["rules"][0]["operations"] = ["CREATE", "UPDATE"]
+        crd_gate["webhooks"][0]["rules"][0]["scope"] = "Namespaced"
+        objects = {**self.objects, "seeded-a": self.objects["seeded-a"] + [crd_gate]}
+        # Default self.clusters has seeded-a on 1.35.1-gke.1000 (self.TARGET >= 1.35): graded blocking.
+        _, on135_text, on135_data = self._run(FakeReadinessCommands(self.clusters, {}, objects))
+        on135_a = next(m for m in on135_data["members"] if m["cluster"] == "seeded-a")["readiness"]
+        self.assertEqual([f["webhook"] for f in on135_a["webhooks"]["blocking"]], ["seeded-crd-gate/crd-gate.seeded.invalid"])
+        self.assertEqual(on135_a["status"], "blocked")
+        self.assertIn("or (on clusters running or upgrading to GKE >= 1.35) intercepting non-add-on system CRD writes", on135_text)
+        # Both master and target below 1.35: stays outage, not blocking.
+        below_clusters = {"p1": [cluster("seeded-a", "us-central1-a", "1.34.11-gke.1000", [("default-pool", "1.34.11-gke.1000")])]}
+        _, _, below_data = self._run(FakeReadinessCommands(below_clusters, {}, objects), "--target-version", "1.34.11-gke.1000")
+        below_a = next(m for m in below_data["members"] if m["cluster"] == "seeded-a")["readiness"]
+        self.assertEqual([f["webhook"] for f in below_a["webhooks"]["outage"]], ["seeded-crd-gate/crd-gate.seeded.invalid"])
+        self.assertEqual(below_a["webhooks"]["blocking"], [])
+
     def test_url_backend_is_counted_in_the_json_and_not_noted(self):
         url_hook = {"kind": "ValidatingWebhookConfiguration", "metadata": {"name": "warden"}, "webhooks": [{"name": "warden.example.com", "failurePolicy": "Fail", "rules": [{"apiGroups": [""], "operations": ["CREATE"], "resources": ["pods"]}], "clientConfig": {"url": "https://localhost:5443/validate"}}]}
         objects = {**self.objects, "seeded-a": self.objects["seeded-a"] + [url_hook]}
@@ -2256,7 +2335,7 @@ class ReadinessTest(unittest.TestCase):
         self.assertIn("retry with backoff", cells[risks])
         host_row = next(l for l in lines if l.startswith("| p1 | robot-host |") and "| blocked |" in l)
         self.assertNotIn("control plane is zonal", host_row)
-        self.assertIn(f"Readiness at 2026-09-14T15:00:00Z: 2 blocked, 1 ready, 0 unknown; {with_risks} with risks; a maintenance exclusion holds back GKE's automatic upgrades only, a drain-blocking PDB, a fail-closed webhook with an unreachable backend in the upgrade's path or able to refuse the control plane's bootstrap RBAC writes (ClusterRoles and ClusterRoleBindings; Roles and RoleBindings in kube-system and kube-public), skew or an other blocker any upgrade; a risk does not block.", text)
+        self.assertIn(f"Readiness at 2026-09-14T15:00:00Z: 2 blocked, 1 ready, 0 unknown; {with_risks} with risks; a maintenance exclusion holds back GKE's automatic upgrades only, a drain-blocking PDB, a fail-closed webhook with an unreachable backend in the upgrade's path, able to refuse the control plane's bootstrap RBAC writes (ClusterRoles and ClusterRoleBindings; Roles and RoleBindings in kube-system and kube-public), or (on clusters running or upgrading to GKE >= 1.35) intercepting non-add-on system CRD writes, skew or an other blocker any upgrade; a risk does not block.", text)
 
     def test_an_unknown_from_a_rule_that_cannot_block_stays_in_the_note(self):
         odd = cluster("odd", "everywhere", self.TARGET, [("p", self.TARGET)])
@@ -2495,7 +2574,7 @@ class ReadinessTest(unittest.TestCase):
         rc, text, data = self._run(fake)
         self.assertEqual(rc, report.EXIT_OK)
         listed = [tuple(c[:4]) for c in fake.calls if c[:2] == ["gcloud", "compute"] or c[:3] == ["gcloud", "container", "operations"]]
-        self.assertEqual(sorted(listed), [("gcloud", "compute", "backend-services", "list"), ("gcloud", "compute", "instances", "list"), ("gcloud", "container", "operations", "list")])
+        self.assertEqual(sorted(listed), [("gcloud", "compute", "backend-services", "list"), ("gcloud", "compute", "instances", "list"), ("gcloud", "compute", "regions", "describe"), ("gcloud", "container", "operations", "list")])
         self.assertEqual([c[4:] for c in fake.calls if c[:4] == ["gcloud", "compute", "instances", "list"]], [["--project=p1", "--format=json(name,zone,status)"]])
         self.assertEqual(sorted(c[3] for c in fake.calls if c[:3] == ["gcloud", "container", "get-server-config"]), ["--location=us-central1", "--location=us-central1-a"])
         by_name = {m["cluster"]: m["readiness"] for m in data["members"]}
@@ -2771,6 +2850,15 @@ class ReadinessTest(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(report.default_kubeconfig_dir(), "/opt/data/.kubeconfigs")
         self.assertEqual(report.kubeconfig_path("/d", "p", "../x", ""), "/d/kubeconfig_p_.._x_unset.yaml")
+
+    def test_autopilot_members_skip_regional_quota_read(self):
+        ap = cluster("ap-only", "us-central1", self.TARGET, [("default-pool", self.TARGET)])
+        ap["autopilot"] = {"enabled": True}
+        fake = FakeReadinessCommands({"p1": [ap]}, {}, {"ap-only": []}, failing_project_reads=["region_quotas"])
+        rc, _, data = self._run(fake)
+        self.assertEqual(rc, report.EXIT_OK)
+        self.assertEqual([c for c in fake.calls if c[:4] == ["gcloud", "compute", "regions", "describe"]], [])
+        self.assertEqual(data["errors"], [])
 
     def test_bad_at_is_a_usage_error_and_at_needs_readiness(self):
         fake = FakeReadinessCommands(self.clusters, {}, self.objects)

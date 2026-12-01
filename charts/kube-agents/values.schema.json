@@ -1222,13 +1222,19 @@
           "additionalProperties": false,
           "properties": {
             "clusterName": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^([a-z0-9][a-z0-9-]*)?$",
+              "maxLength": 63
             },
             "location": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^([a-z0-9][a-z0-9-]*)?$",
+              "maxLength": 63
             },
             "projectId": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^(([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*)?$",
+              "maxLength": 128
             },
             "universeDomain": {
               "type": "string",
@@ -1966,6 +1972,27 @@
         "networkPolicy": {
           "type": "object"
         },
+        "proxy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "httpProxy": {
+              "type": "string"
+            },
+            "httpsProxy": {
+              "type": "string"
+            },
+            "noProxy": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "egress": {
+              "type": "array"
+            }
+          }
+        },
         "schedules": {
           "type": "object"
         },
@@ -2078,11 +2105,23 @@
                 "enabled": {
                   "type": "boolean"
                 },
-                "topicName": {
+                "projectId": {
+                  "type": "string",
+                  "pattern": "^(([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*)?$",
+                  "maxLength": 128
+                },
+                "serviceAccountEmail": {
                   "type": "string"
                 },
+                "topicName": {
+                  "type": "string",
+                  "pattern": "^([A-Za-z][A-Za-z0-9._~%+-]{2,254})?$",
+                  "maxLength": 255
+                },
                 "subscriptionName": {
-                  "type": "string"
+                  "type": "string",
+                  "pattern": "^([A-Za-z][A-Za-z0-9._~%+-]{2,254})?$",
+                  "maxLength": 255
                 },
                 "allowedUsers": {
                   "type": "array",

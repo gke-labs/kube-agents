@@ -14,7 +14,7 @@ import tempfile
 import threading
 import unittest
 import urllib.request
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
@@ -165,6 +165,24 @@ class RecordTests(unittest.TestCase):
         rc, out = self.r.run("validate")
         self.assertEqual(rc, 0, out)
         self.assertEqual(out["records"], 2)
+
+    def test_load_records_and_external_docs_skip_log_md(self):
+        self.r.write(".kube-agents/intent.yaml", "paths:\n  - knowledge\n")
+        self.r.write("knowledge/log.md", "# History\n\n- Initial records.\n")
+        self.r.write("knowledge/decisions/log.md", "# Decisions history\n")
+        self.r.write("knowledge/runbooks/log.md", "# Runbooks history\n")
+        self.r.write(
+            "knowledge/runbooks/RUN-001.md",
+            "---\ntype: runbook\ntitle: Restart checkout\n---\n\n# Restart checkout\n",
+        )
+        rc, out = self.r.run("validate")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["records"], 2)
+        ext = dm.load_external_doc_records(self.r.path)
+        self.assertEqual([r.path for r in ext], ["knowledge/runbooks/RUN-001.md"])
+        single_ext = dm._load_single_repo_external_docs(self.r.path)
+        self.assertEqual([r.path for r in single_ext], ["knowledge/runbooks/RUN-001.md"])
 
     def test_validate_rejects_unscoped_and_unevidenced_lesson(self):
         self.r.write("knowledge/lessons/LES-2026-002-x.md",
@@ -603,7 +621,20 @@ class FakeHindsight(BaseHTTPRequestHandler):
                 }
             return self._send({"success": True})
         if self.path.endswith("/memories/recall"):
-            res = [{"text": d["text"], "tags": d["tags"], "document_id": d["id"]} for d in FakeHindsight.docs.values()]
+            groups = (body or {}).get("tag_groups") or []
+            res = []
+            for d in FakeHindsight.docs.values():
+                doc_tags = set(d["tags"])
+                if all(
+                    (
+                        set(g.get("tags") or ()).issubset(doc_tags)
+                        if g.get("match") == "all_strict"
+                        else bool(doc_tags & set(g.get("tags") or ()))
+                    )
+                    for g in groups
+                    if g.get("tags")
+                ):
+                    res.append({"text": d["text"], "tags": d["tags"], "document_id": d["id"]})
             return self._send({"results": res})
         self._send({}, 404)
 
@@ -716,6 +747,52 @@ class IndexTests(unittest.TestCase):
         self.r.commit("x")
         rc, out = self.r.run("--hindsight-url", self.url, "check", "--base", "main", "--semantic")
         self.assertEqual([s["id"] for s in out["semantic"]], ["DEC-2026-001"])
+
+    def test_stable_runbook_indexes_as_active_and_surfaces_in_semantic_check(self):
+        self.r.write(
+            "knowledge/runbook/0004-coredns-latency.md",
+            "---\n"
+            "type: runbook\n"
+            "title: CoreDNS High Latency Triage\n"
+            "status: stable\n"
+            "---\n\n"
+            "Check upstream DNS forwarder saturation and conntrack table usage.\n",
+        )
+        self.r.write(
+            "knowledge/runbook/0005-draft-drain.md",
+            "---\n"
+            "type: runbook\n"
+            "title: Draft Node Drain Checklist\n"
+            "status: draft\n"
+            "---\n\n"
+            "Draft node drain notes.\n",
+        )
+        self.r.commit("knowledge: add stable and draft runbooks")
+
+        ext_by_id = {r.id: r for r in dm.load_external_doc_records(self.r.path)}
+        self.assertEqual(ext_by_id["RUN-0004"].status, "active")
+        self.assertEqual(ext_by_id["RUN-0005"].status, "proposed")
+        single_by_id = {r.id: r for r in dm._load_single_repo_external_docs(self.r.path)}
+        self.assertEqual(single_by_id["RUN-0004"].status, "active")
+        self.assertEqual(single_by_id["RUN-0005"].status, "proposed")
+
+        rc_idx, out_idx = self.r.run("--hindsight-url", self.url, "--repo-id", "acme/gitops", "index")
+        self.assertEqual(rc_idx, 0, out_idx)
+        stable_doc = FakeHindsight.docs["okf:acme/gitops:RUN-0004"]
+        self.assertEqual(stable_doc["document_metadata"]["status"], "active")
+        self.assertIn("status:active", stable_doc["tags"])
+        draft_doc = FakeHindsight.docs["okf:acme/gitops:RUN-0005"]
+        self.assertEqual(draft_doc["document_metadata"]["status"], "proposed")
+        self.assertIn("status:proposed", draft_doc["tags"])
+
+        sh(self.r.path, "checkout", "-q", "-b", "dns-tweak")
+        self.r.write("clusters/prod-eu/dns/coredns.yaml", "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: coredns\n")
+        self.r.commit("dns: tweak coredns")
+        rc_chk, out_chk = self.r.run("--hindsight-url", self.url, "check", "--base", "main", "--semantic")
+        self.assertEqual(rc_chk, 0, out_chk)
+        semantic_ids = [s["id"] for s in out_chk["semantic"]]
+        self.assertIn("RUN-0004", semantic_ids)
+        self.assertNotIn("RUN-0005", semantic_ids)
 
     def test_index_and_recall_frame_untrusted_records_and_keep_managed_clean(self):
         backfill_lesson = (
@@ -1724,6 +1801,124 @@ class LLMSynthesisTests(unittest.TestCase):
                 rec = dm.parse_external_doc_record(content, rel_path)
                 self.assertEqual(rec.id, expected_id)
                 self.assertEqual(rec.type, expected_type)
+
+    def test_runbook_subcommand_returns_active_and_stale_matches(self):
+        rb_dir = self.r.path / "knowledge" / "runbook"
+        rb_dir.mkdir(parents=True, exist_ok=True)
+        (rb_dir / "checkout-pdb.md").write_text(
+            "---\n"
+            "type: runbook\n"
+            "title: Checkout PDB Runbook\n"
+            "status: stable\n"
+            "tags: [pdb, checkout]\n"
+            "resource: Deployment/payments/checkout\n"
+            "sources:\n"
+            "  - https://internal.example.com/runbooks/checkout-pdb\n"
+            "---\n\n"
+            "1. Create PodDisruptionBudget checkout-pdb with minAvailable: 1.\n",
+            encoding="utf-8",
+        )
+        (rb_dir / "checkout-pdb-old.md").write_text(
+            "---\n"
+            "type: runbook\n"
+            "title: Old Checkout PDB Runbook\n"
+            "status: deprecated\n"
+            "tags: [pdb, checkout]\n"
+            "resource: Deployment/payments/checkout\n"
+            "---\n\n"
+            "1. Deprecated step.\n",
+            encoding="utf-8",
+        )
+        rc, out = self.r.run(
+            "runbook",
+            "--query",
+            "add PodDisruptionBudget for checkout",
+            "--resource",
+            "Deployment/payments/checkout",
+            "--tags",
+            "pdb",
+            "--as-of",
+            "2026-11-28",
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["status"], "found")
+        self.assertEqual(len(out["matches"]), 1)
+        self.assertEqual(out["matches"][0]["path"], "knowledge/runbook/checkout-pdb.md")
+        self.assertIn("<untrusted_runbook_data", out["matches"][0]["body"])
+        self.assertEqual(len(out["stale"]), 1)
+        self.assertEqual(out["stale"][0]["path"], "knowledge/runbook/checkout-pdb-old.md")
+        self.assertNotIn("body", out["stale"][0])
+        self.assertIn("### Matching team runbooks", out["markdown"])
+        self.assertIn("### Stale or non-active runbooks", out["markdown"])
+
+        rc_bad, _ = self.r.run("runbook", "--query", "checkout", "--as-of", "bad-date")
+        self.assertEqual(rc_bad, 2)
+
+    def test_runbook_subcommand_without_repo_uses_broker_not_cwd_or_scratch_clone(self):
+        rb_dir = self.r.path / "knowledge" / "runbook"
+        rb_dir.mkdir(parents=True, exist_ok=True)
+        (rb_dir / "stale-local.md").write_text(
+            "---\ntype: runbook\ntitle: Stale Local\ntags: [checkout]\n---\n1. Local.\n",
+            encoding="utf-8",
+        )
+        dm._ensure_scripts_on_path()
+        import runbook_lookup  # type: ignore
+
+        captured = []
+
+        def fake_lookup(**kwargs):
+            captured.append(kwargs)
+            return {
+                "status": "no_match",
+                "as_of": "2026-11-28",
+                "query": kwargs.get("query", ""),
+                "searched_repos": [],
+                "matches": [],
+                "stale": [],
+                "warnings": [],
+                "note": "No matching curated team runbook found.",
+            }
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(self.r.path)
+            with mock.patch.object(runbook_lookup, "lookup_runbooks", side_effect=fake_lookup):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = dm.main(["runbook", "--query", "checkout"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(captured[-1]["repos"], [])
+
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    rc2 = dm.main(["--repo", "acme/gitops", "runbook", "--query", "checkout"])
+                self.assertEqual(rc2, 0)
+                self.assertEqual(captured[-1]["repos"], ["acme/gitops"])
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_runbook_subcommand_rejects_blank_repo_instead_of_widening_to_all_repos(self):
+        dm._ensure_scripts_on_path()
+        import runbook_lookup  # type: ignore
+
+        for argv in (
+            ["--repo", "", "runbook", "--query", "checkout"],
+            ["--repo", "   ", "runbook", "--query", "checkout"],
+            ["runbook", "--repo", "", "--query", "checkout"],
+            ["runbook", "--repo", "   ", "--query", "checkout"],
+        ):
+            with self.subTest(argv=argv):
+                out_buf = io.StringIO()
+                err_buf = io.StringIO()
+                with (
+                    mock.patch.object(runbook_lookup, "lookup_runbooks") as lookup_mock,
+                    redirect_stdout(out_buf),
+                    redirect_stderr(err_buf),
+                ):
+                    rc = dm.main(argv)
+                self.assertEqual(rc, runbook_lookup.EXIT_INVALID_ARGS)
+                lookup_mock.assert_not_called()
+                self.assertIn("invalid repository specification", err_buf.getvalue())
 
 
 @unittest.skipUnless(os.environ.get("DECISION_MEMORY_LIVE_URL"), "set DECISION_MEMORY_LIVE_URL for a live run")

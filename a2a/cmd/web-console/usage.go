@@ -22,25 +22,25 @@ limitations under the License.
 // report drafted here says the same about the install as "/feedback summary"
 // in chat, and GET /api/insights reads the three totals so the banner's
 // token and spend figures survive a LiteLLM restart. The field lists below are
-// a copy of a2a/gateway/feedback_summary.go's, and
-// tests/test_web_console_usage_parity.py holds the two equal, as the gateway's
+// the decoder's allowlist, a copy of a2a/lib/feedbacksummary/summary.go's, and
+// tests/test_web_console_usage_parity.py holds the two equal, as that file's
 // own pin test holds it to agents/platform/scripts/feedback_summary.py. The
 // decoder copies only the fields named here off the status: a field the
 // operator adds later reaches the response once it is added to a list, never
 // before, so a status field that one day holds a name cannot leak into a
-// report. The render is the gateway block's usage, tools and performance
-// lines, verbatim, less the latency note that points at the workstation
-// script; the block's environment lines, chat-turns roll-up and feedback
-// template are the gateway's alone. The totals are as of the operator's last
-// poll of LiteLLM, so a live scrape can run ahead of them.
+// report. The render is lib/feedbacksummary's, the one the gateway's block is
+// made of: its usage, tools and performance lines, less the latency note that
+// points at the workstation script. The whole block is GET
+// /api/feedback-summary's (feedback_summary.go). The totals are as of the
+// operator's last poll of LiteLLM, so a live scrape can run ahead of them.
 
 package main
 
 import (
-	"fmt"
 	"sort"
 	"strconv"
-	"strings"
+
+	"github.com/gke-labs/kube-agents/a2a/lib/feedbacksummary"
 )
 
 const (
@@ -54,39 +54,14 @@ const (
 	// status.usage.topTools, the broker's five most-invoked tool and
 	// subcommand pairs since its pod started, and the row fields it carries.
 	usageTopToolsKey         = "topTools"
-	usageTopToolsShown       = 5
 	usageToolField           = "tool"
 	usageToolSubcommandField = "subcommand"
 	usageToolTotalField      = "total"
-	// A bare tool's subcommand, printed as the tool alone; the pair's
-	// separator otherwise.
-	usageToolSubcommandNone = "none"
-	usageToolPairSeparator  = "/"
-	// The tools block's label, the gateway's line verbatim.
-	usageTopToolsLabel = "tools (top 5, since broker start)"
 
 	// The timestamps and the interface list the block reads by name.
 	usageLastActiveField       = "lastActiveTime"
 	usageLastHumanActiveField  = "lastHumanActiveTime"
 	usageActiveInterfacesField = "activeInterfaces"
-
-	// The block's words, the gateway's verbatim.
-	usageHeader               = "usage:"
-	usagePerformanceHeader    = "performance:"
-	usageInferenceLabel       = "  tokens (since install): " // named without the word gosec G101 reads as a credential
-	usageSpendLabel           = "  spend (since install): "
-	usageSpendCurrency        = "USD"
-	usageOriginLinePrefix     = "  proposals by origin: "
-	usageOriginFieldPrefix    = "proposalsFrom"
-	usageLastActiveLabel      = "  lastActive: "
-	usageLastHumanActiveLabel = "  lastHumanActive: "
-	usageNoReading            = "no reading"
-	usageNever                = "never"
-	usageNone                 = "none"
-	usageUnavailable          = "unavailable"
-	usageForgeReadingSuffix   = " (as the forge reports)"
-	usageGatewayReadingSuffix = " (as the gateway reports)"
-	usageAgentReadingSuffix   = " (as the agent reports)"
 
 	// What GET /api/insights says the banner's headline figures are:
 	// the operator's totals since install off status.usage, or the sum of
@@ -99,9 +74,8 @@ const (
 	usageAbsentReason = "the PlatformAgent status carries no usage block"
 )
 
-// usageCounters are the status.usage fields the block prints in this order;
-// a missing counter prints 0, a missing reading (usageReadings) prints
-// usageNoReading. The gateway's usageSummaryCounters verbatim.
+// usageCounters are the status.usage counters and readings the block prints,
+// in its order. lib/feedbacksummary's usageSummaryCounters verbatim.
 var usageCounters = []string{
 	"clustersRegistered", "clustersMonitored", "chatMessagesInboundTotal", "sessionsTotal",
 	"chatSessionsTotal", "toolExecutionsTotal", "toolExecutionsBlockedTotal", "brokerFailuresTotal",
@@ -111,34 +85,20 @@ var usageCounters = []string{
 	"peopleSeen7d", "peopleSeen30d",
 }
 
-// usageReadings are the counters read off a source rather than counted, each
-// to the suffix naming that source: absent means no reading yet, which is
-// not 0. The gateway's usageSummaryReadings verbatim.
-var usageReadings = map[string]string{
-	"remediationsMergedTotal":         usageForgeReadingSuffix,
-	"proposalsAuthored":               usageForgeReadingSuffix,
-	"remediationsOpen":                usageForgeReadingSuffix,
-	"remediationsClosedUnmergedTotal": usageForgeReadingSuffix,
-	"proposalHumanTouches":            usageForgeReadingSuffix,
-	"proposalsMergedUntouched":        usageForgeReadingSuffix,
-	"peopleSeen7d":                    usageGatewayReadingSuffix,
-	"peopleSeen30d":                   usageGatewayReadingSuffix,
-}
-
 // usageOriginFields are the nine proposal-origin readings, in the origin
-// table's order; the block prints them as one line. The gateway's
-// usageSummaryOriginFields verbatim.
+// table's order; the block prints them as one line.
+// lib/feedbacksummary's usageSummaryOriginFields verbatim.
 var usageOriginFields = []string{
 	"proposalsFromChat", "proposalsFromConsole", "proposalsFromApi", "proposalsFromEvent", "proposalsFromDrift",
 	"proposalsFromAudit", "proposalsFromScheduled", "proposalsFromIssue", "proposalsFromOther",
 }
 
 // usageToolStatusOrder is the broker's outcome vocabulary in the order a
-// tools row prints its breakdown, and the row's field names. The gateway's
-// usageSummaryToolStatusOrder verbatim.
+// tools row prints its breakdown, and the row's field names.
+// lib/feedbacksummary's usageSummaryToolStatusOrder verbatim.
 var usageToolStatusOrder = []string{"success", "error", "blocked", "busy", "abandoned"}
 
-// usageTotalFields are the three totals, in the gateway's render order.
+// usageTotalFields are the three totals, in the render's order.
 var usageTotalFields = []string{usageInputTokensField, usageOutputTokensField, usageSpendMicrosField}
 
 // usageTimestampFields are the two activity timestamps the block prints.
@@ -150,7 +110,7 @@ type usageStatus struct {
 	// them: integers, the two RFC 3339 timestamps, the interface words and the
 	// topTools rows. Nothing else is copied.
 	Fields map[string]any `json:"fields"`
-	// Lines is the gateway block's usage, tools and performance lines.
+	// Lines is the summary block's usage, tools and performance lines.
 	Lines []string `json:"lines"`
 }
 
@@ -259,103 +219,23 @@ func usageTotalsOf(fields map[string]any) (usageTotals, bool) {
 	return t, true
 }
 
-// usageOriginLine lists the origins whose reading is above zero in the
-// table's order, "none" when every reading is zero, and "no reading" when the
-// readings are absent, as the gateway's line.
-func usageOriginLine(fields map[string]any) string {
-	var parts []string
-	present := false
-	for _, field := range usageOriginFields {
-		value, ok := fields[field]
-		if !ok {
-			continue
-		}
-		present = true
-		if n := usageAsInt(value); n != 0 {
-			parts = append(parts, fmt.Sprintf("%s %d", strings.ToLower(strings.TrimPrefix(field, usageOriginFieldPrefix)), n))
-		}
-	}
-	shown := strings.Join(parts, ", ")
-	switch {
-	case !present:
-		shown = usageNoReading
-	case shown == "":
-		shown = usageNone
-	}
-	return usageOriginLinePrefix + shown + usageAgentReadingSuffix
-}
-
-// renderTopTools is the tools block from the decoded topTools rows, the
-// gateway's lines verbatim: the label and unavailable when the status carries
-// no list, the label and none for an empty one, else the label and one row
-// per entry in the status's order, at most usageTopToolsShown of them: the
-// tool, or tool/subcommand for a subcommand other than none, its total, and
-// in parentheses each outcome above zero in usageToolStatusOrder.
-func renderTopTools(fields map[string]any) []string {
-	rows, ok := fields[usageTopToolsKey].([]map[string]any)
-	if !ok {
-		return []string{usageTopToolsLabel + ": " + usageUnavailable}
-	}
-	var lines []string
-	for _, entry := range rows {
-		if len(lines) >= usageTopToolsShown {
-			break
-		}
-		pair := usageAsString(entry[usageToolField])
-		if subcommand := usageAsString(entry[usageToolSubcommandField]); subcommand != usageToolSubcommandNone {
-			pair += usageToolPairSeparator + subcommand
-		}
-		var parts []string
-		for _, status := range usageToolStatusOrder {
-			if n := usageAsInt(entry[status]); n > 0 {
-				parts = append(parts, fmt.Sprintf("%s %d", status, n))
-			}
-		}
-		line := fmt.Sprintf("  %s: %d", pair, usageAsInt(entry[usageToolTotalField]))
-		if len(parts) > 0 {
-			line += " (" + strings.Join(parts, ", ") + ")"
-		}
-		lines = append(lines, line)
-	}
-	if len(lines) == 0 {
-		return []string{usageTopToolsLabel + ": " + usageNone}
-	}
-	return append([]string{usageTopToolsLabel + ":"}, lines...)
-}
-
-// renderUsageLines prints the decoded status as the gateway block's usage,
-// tools and performance sections.
+// renderUsageLines prints the decoded status as the summary block's usage,
+// tools and performance sections, through the one render the gateway's block
+// uses. The render reads status.usage as the API serves it, so the decoded
+// rows go back to that shape; everything else it reads by name off the map.
 func renderUsageLines(fields map[string]any) []string {
-	lines := []string{usageHeader}
-	for _, counter := range usageCounters {
-		value, present := fields[counter]
-		suffix, isReading := usageReadings[counter]
-		if !isReading {
-			lines = append(lines, fmt.Sprintf("  %s: %d", counter, usageAsInt(value)))
-			continue
+	usage := make(map[string]any, len(fields))
+	for field, value := range fields {
+		usage[field] = value
+	}
+	if rows, ok := fields[usageTopToolsKey].([]map[string]any); ok {
+		items := make([]any, 0, len(rows))
+		for _, row := range rows {
+			items = append(items, row)
 		}
-		shown := usageNoReading
-		if present {
-			shown = strconv.FormatInt(usageAsInt(value), 10)
-		}
-		lines = append(lines, fmt.Sprintf("  %s: %s%s", counter, shown, suffix))
+		usage[usageTopToolsKey] = items
 	}
-	lines = append(lines, usageOriginLine(fields))
-	last := usageAsString(fields[usageLastActiveField])
-	if last == "" {
-		last = usageNever
-	}
-	lastHuman := usageAsString(fields[usageLastHumanActiveField])
-	if lastHuman == "" {
-		lastHuman = usageNever
-	}
-	lines = append(lines, usageLastActiveLabel+last, usageLastHumanActiveLabel+lastHuman)
-	lines = append(lines, renderTopTools(fields)...)
-	totals, _ := usageTotalsOf(fields)
-	lines = append(lines, usagePerformanceHeader,
-		fmt.Sprintf("%sin %d / out %d", usageInferenceLabel, totals.InputTokens, totals.OutputTokens),
-		fmt.Sprintf("%s%.2f %s", usageSpendLabel, float64(totals.SpendMicrosUSD)/usageMicrosPerUSD, usageSpendCurrency))
-	return lines
+	return feedbacksummary.UsageLines(usage)
 }
 
 // newUsageStatus decodes and renders status.usage; nil when the status

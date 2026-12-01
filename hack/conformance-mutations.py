@@ -199,6 +199,16 @@ MUTATIONS: list[Mutation] = [
         "the permit says a change was asked for -- though not which one",
     ),
     Mutation(
+        "A3-profile-create-claim-token",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    return verb == PROPOSAL_CREATE_VERB and role != CALLER_ROLE_PROFILE\n",
+         "    return verb == PROPOSAL_CREATE_VERB\n"),
+        "test_A3_a_profile_callers_proposal_create_answer_carries_no_claim_token",
+        "mint the claim token for every role again, since the profile role has no "
+        "proposal-claim verb to spend it on -- which hands a task a token that a "
+        "caller with the verb can spend",
+    ),
+    Mutation(
         "A3-profile-reads-another-verb",
         "agents/platform/scripts/credential_proxy.py",
         ('            "issue-view",\n            "publish",\n',
@@ -1971,6 +1981,29 @@ Mutation(
         "had before the toggles were split",
     ),
     Mutation(
+        "C1-default-shell-sandbox-runtime-class-empty",
+        "charts/kube-agents/values.yaml",
+        (
+            '        runtimeClassName: "gvisor"\n',
+            '        runtimeClassName: ""\n',
+        ),
+        "test_C1_default_install_sandboxes_model_executing_workloads_under_gvisor",
+        "clear the chart's shellSandbox.runtimeClassName default, which drops "
+        "gVisor kernel isolation from <agent>-shell, AgentProfile workers, and "
+        "A2A session pods on default installs",
+    ),
+    Mutation(
+        "C1-a2a-session-runtime-class-env-drift",
+        "a2a/gateway/config.go",
+        (
+            'const envSessionRuntimeClass = "A2A_SESSION_RUNTIME_CLASS"',
+            'const envSessionRuntimeClass = "A2A_SESSION_RUNTIME_CLASS_DRIFT"',
+        ),
+        "test_C1_default_install_sandboxes_model_executing_workloads_under_gvisor",
+        "misspell the A2A session RuntimeClass env var on the gateway side so "
+        "spawned session pods silently fall back to the host kernel",
+    ),
+    Mutation(
         "C1-cidr-guard-inert",
         "k8s-operator/internal/controller/platformagent_egress_policy.go",
         ("\tif reason := ipv4MappedRefusal(prefix, cidr); reason != \"\" {\n\t\treturn reason\n\t}\n", ""),
@@ -2714,6 +2747,16 @@ Mutation(
         "flag precedes the verb. cobra does not agree: the post-verb spelling "
         "falls through to the identity check and earns a different rule id, so "
         "the verdict now depends on where the flag sits",
+    ),
+    Mutation(
+        "D15-help-flag-read-by-name",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    return command_policy._gcloud_asks_for_help(argv)\n",
+         "    return any(token.partition(\"=\")[0] in (\"--help\", \"-h\") for token in argv[1:])\n"),
+        "test_D15_the_two_layers_agree_on_a_help_flag",
+        "read a help flag by its name alone in the exclusion checks, since "
+        "--help reads nothing -- the policy gate takes --help=false as a read, "
+        "so the two layers read one argv in two ways",
     ),
     Mutation(
         "D15-differential-loses-its-test",

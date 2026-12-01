@@ -985,6 +985,22 @@ spec:
   networkPolicy:
     {{- toYaml . | nindent 4 }}
   {{- end }}
+  {{- /* spec.proxy, less the keys left empty: an override file blanks one
+         proxy URL with "", which the CRD's pattern would refuse. */}}
+  {{- $proxy := dict }}
+  {{- range $key, $value := (.Values.platformAgent.proxy | default dict) }}
+  {{- if $value }}
+  {{- $_ := set $proxy $key $value }}
+  {{- end }}
+  {{- end }}
+  {{- if and $proxy (not (or $proxy.httpProxy $proxy.httpsProxy)) }}
+  {{- fail "platformAgent.proxy sets noProxy or egress but names no proxy: set httpsProxy, httpProxy or both, or remove the block" }}
+  {{- end }}
+  {{- with $proxy }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.proxy" "path" (list) "field" "proxy") }}
+  proxy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   {{- with .Values.platformAgent.schedules }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules" "path" (list) "field" "schedules") }}
   {{- if hasKey . "suspendAll" }}
@@ -1209,7 +1225,11 @@ spec:
     {{- if $integ.googleChat.enabled }}
     googleChat:
       enabled: true
-      projectId: {{ .Values.platformAgent.harness.projectId | quote }}
+      projectId: {{ ($integ.googleChat.projectId | default .Values.platformAgent.harness.projectId) | quote }}
+      {{- with $integ.googleChat.serviceAccountEmail }}
+      {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.googleChat.serviceAccountEmail" "path" (list "integration" "googleChat") "field" "serviceAccountEmail") }}
+      serviceAccountEmail: {{ . | quote }}
+      {{- end }}
       topicName: {{ required "platformAgent.integration.googleChat.topicName is required when googleChat is enabled" $integ.googleChat.topicName | quote }}
       subscriptionName: {{ required "platformAgent.integration.googleChat.subscriptionName is required when googleChat is enabled" $integ.googleChat.subscriptionName | quote }}
       {{- with $integ.googleChat.allowedUsers }}
