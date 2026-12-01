@@ -107,11 +107,13 @@ jobs:
           cache-dependency-path: a2a/go.sum
 
       # The renderers' side: chatmsg's validator and lint (the chat UX rules
-      # code can check, run over tests/conformance/chat-ux), the bridge's port
-      # of the presenter, and the Slack and Google Chat golden layouts.
+      # code can check, run over tests/conformance/chat-ux), the port of the
+      # presenter (lib/chatanswer, which the bridge lays its answers out with),
+      # and the Slack and Google Chat golden layouts.
       - name: Run the Go chat lint and golden tests
         working-directory: a2a
         run: |
           go test ./lib/chatmsg/...
+          go test ./lib/chatanswer/...
           go test ./hermes-bridge/ -run 'Presenter|SharedCases|AnswerChat'
           go test ./gateway/ -run 'ChatGolden'

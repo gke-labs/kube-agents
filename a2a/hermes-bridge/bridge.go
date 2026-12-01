@@ -38,6 +38,7 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatanswer"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/stepmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/taskguard"
@@ -1272,7 +1273,7 @@ func (b *Bridge) publishTurnArtifact(run *taskRun, turn int, text string) (runni
 	if !running || run.panicked.Load() {
 		return false, nil
 	}
-	visible := visibleOr(scrubAnswer(run, text))
+	visible := chatanswer.VisibleOr(scrubAnswer(run, text))
 	if run.panicked.Load() {
 		return false, nil
 	}
@@ -2135,7 +2136,7 @@ func (b *Bridge) finalizeLocked(run *taskRun, state lib.TaskState, msg string, r
 		// The chat message is read from the scrubbed answer (resultOutput was
 		// replaced with scrubAnswer's copy above); the text a person sees
 		// carries no step line (visibleText).
-		if err := b.resultPublish(ctx, run, visibleOr(*resultOutput), chat); err != nil && copyOnly {
+		if err := b.resultPublish(ctx, run, chatanswer.VisibleOr(*resultOutput), chat); err != nil && copyOnly {
 			b.cfg.Logger.Error("result publish failed; the answer is on the stream as a turn, so the terminal keeps its state",
 				"task", run.origin.TaskID, "state", state, "err", err)
 		} else if err != nil {

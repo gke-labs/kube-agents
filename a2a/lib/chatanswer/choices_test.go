@@ -1,4 +1,4 @@
-package hermesbridge
+package chatanswer
 
 import (
 	"strings"
