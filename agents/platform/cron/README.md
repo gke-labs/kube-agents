@@ -212,7 +212,7 @@ its in-cluster reads (`--scope-readiness-excluded-clusters`). On an install that
 pod (`fleet_scope_targets.declared_scope_targets()`) and hands the script the
 resolved scope beside each `--project`, the `collector_args` the
 platform_control `fleet_scope` tool hands the SOPs less the cluster exclusion
-(`--scope-projects`, `--scope-unread`): the script reads a project inside the scope and refuses one
+(`--scope-projects`, `--scope-unread`, `--scope-network-hosts`): the script reads a project inside the scope and refuses one
 outside it, one listed but unread, a project number it cannot resolve, and any project in a
 sandbox still marked scoped after the scope is gone, each with the reason; the watch adds the
 install's remedy, and the table carries each as that project's failure, and a tick whose every project is

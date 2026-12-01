@@ -644,7 +644,7 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          in-pod sources are left off (exec is a write verb to
 #                          the broker's command policy)
 #   fleet_scope_args.py    the flags (`--scope-projects`, `--scope-unread`,
-#                          `--scope-exclude-clusters`) the
+#                          `--scope-exclude-clusters`, `--scope-network-hosts`) the
 #                          fleet-audit collectors take the install's declared scope
 #                          by. The scope's snapshot sits on the agent pod's data
 #                          volume, which this container does not share, so the agent

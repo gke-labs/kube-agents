@@ -492,7 +492,9 @@ def fleet_scope() -> str:
     out: leave it out of fleet answers and audits, so do not list, describe, audit or report
     on it, even though its project is in `projects`. `collector_args` is the string to append to
     a collector command verbatim (`--scope-projects ... --scope-unread ...
-    --scope-exclude-clusters ...`);
+    --scope-exclude-clusters ... --scope-network-hosts ...`, the last naming
+    declared Shared VPC hosts outside `projects`, which the networking audit
+    reads for their Compute objects only);
     when nothing is readable it carries `--scope-unread` alone, and the
     collector then reports that and sweeps nothing. When no snapshot answers
     that a boundary is in force (before the reconcile's first tick, or when

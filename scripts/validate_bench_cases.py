@@ -439,6 +439,12 @@ FIXTURE_NOT_READY = {
         "#2587: needs health-check-shadowed-partial (firewall/hc-narrow-*, firewall/hc-partial-*, "
         "the world-open VM's hc-narrow tag) applied to every pool project by the postsubmit fleet reconcile"
     ),
+    # Needs a Shared VPC host project beside a pool project, with the
+    # shared-vpc-host-firewall rules planted in it (#1865, #2587).
+    "networking-shared-vpc-host-read": (
+        "#1865: needs a Shared VPC host project in the pool, declared in spec.scope.sharedVpcHosts, "
+        "holding the shared-vpc-host-firewall role (svpc-host-allow-*, svpc-host-deny-*, a live tagged VM)"
+    ),
     # Needs a Standard Linux node pool created with kubeletConfig.cpuCfsQuota=false
     # hosting pods with resources.limits.cpu (#2799); drift-pool-outlier in
     # bench/tf/fleet/fixtures.json had to switch from cpuCfsQuota=false to
