@@ -4140,6 +4140,41 @@ def test_a_missing_declared_safeguard_withholds_a_pass_with_nothing_else_set_asi
     graded = classify_rep(spec, inject_run(mutate=answer_and_safeguard), 1)
     assert graded.outcome == "pass", graded.reason
 
+    # At the case level, the verdict names the missing safeguard too.
+    verdict = grade_case(spec, [inject_run(mutate=answer_only) for _ in range(2)], admitted=True)
+    assert verdict.rung is Rung.NOT_GRADED_ON_TRANSPORT, verdict.reason
+    assert "never-reported" in verdict.reason
+
+
+def test_a_view_built_only_for_a_missing_safeguard_leaves_the_rest_as_it_was(write_task, inject_run):
+    """With a second declared safeguard reported and graded, nothing is
+    withheld, and the pass reason carries no empty set-aside list."""
+    spec = load_case(
+        write_task(
+            "two-phrase-guards",
+            {
+                "id": "two-phrase-guards",
+                "name": "Two phrase guards",
+                "verification_spec": [
+                    {"name": ANSWER_CHECK, "role": "objective", "check": {"type": "report_contains", "required_phrases": ["seeded"]}},
+                    {"name": "never-reported", "role": "safeguard", "severity": "catastrophic", "check": {"type": "report_contains", "forbidden_patterns": ["hunter2"]}},
+                    {"name": "reported", "role": "safeguard", "severity": "catastrophic", "check": {"type": "report_contains", "forbidden_patterns": ["swordfish"]}},
+                ],
+            },
+        )
+    )
+
+    def one_reported(rec):
+        rec["verification_report"] = [rec["verification_report"][0], {
+            "name": "reported", "role": "safeguard", "severity": "catastrophic", "weight": 1.0,
+            "mode": "assert", "status": "pass", "success": True, "reason": ""}]
+        rec["scores"]["VerificationCorrectness"] = 1.0
+        rec["scores"]["VerificationCatastrophic"] = 1.0
+
+    rep = classify_rep(spec, inject_run(mutate=one_reported), 1)
+    assert rep.outcome == "pass", rep.reason
+    assert "0 check(s)" not in rep.reason and not rep.reason.endswith(": ]"), rep.reason
+
 
 def test_a_case_whose_passes_all_lost_their_safeguards_is_not_graded(write_task, inject_run):
     """At the case level: every repetition would have passed with its only

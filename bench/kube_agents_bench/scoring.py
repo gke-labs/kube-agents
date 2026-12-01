@@ -1507,7 +1507,9 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     # key the record did carry is replaced by its value over the kept
     # entries, or removed when no kept entry of that role remains, as
     # upstream omits the key.
-    for key, value in signals.items():
+    # A view built only for a missing safeguard set nothing aside: the record's
+    # own signals and OutcomeScore stand.
+    for key, value in (signals.items() if blind else ()):
         if key not in record.scores:
             continue
         if value is None:
@@ -1527,7 +1529,9 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     # correctness beside it; absent, as upstream leaves it, when there is no
     # correctness to build it from.
     correctness = scores.get(SCORE_KEY_CORRECTNESS) if gate_ran else None
-    if SCORE_KEY_OUTCOME_SCORE in record.scores and isinstance(correctness, float):
+    if not blind:
+        pass  # nothing set aside: the record's own OutcomeScore stands
+    elif SCORE_KEY_OUTCOME_SCORE in record.scores and isinstance(correctness, float):
         catastrophic = scores.get(SCORE_KEY_CATASTROPHIC) == 0.0
         recoverable = None
         if not catastrophic:
@@ -1640,7 +1644,7 @@ def classify_rep(
             reasoning_tokens=_split_count(record.tokens, _TOKENS_REASONING_KEY) if record else None,
             report=record.output if record else "",
             shape=record.shape if record else None,
-            not_applicable_checks=list(lane.not_applicable) if lane else [],
+            not_applicable_checks=(list(lane.not_applicable) + sorted(lane.missing_safeguards)) if lane else [],
         )
 
     has_infra = spec.deployer != NOOP_DEPLOYER
@@ -1998,7 +2002,7 @@ def classify_rep(
     set_aside = (
         f" [{len(lane.not_applicable)} check(s) {NOT_APPLICABLE_PHRASE}: "
         f"{', '.join(lane.not_applicable)}]"
-        if lane is not None
+        if lane is not None and lane.not_applicable
         else ""
     )
     correctness = record.correctness
