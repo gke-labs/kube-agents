@@ -5,7 +5,10 @@ package workeradapter
 // driver, against a fake Gemini endpoint. In turn one the model's shell
 // call plants a process in its own session that keeps writing a file, saves
 // the environment a tool child gets, and tries to read the adapter's
-// environ and fds through /proc. A steer held during turn one starts turn
+// environ and fds through /proc. In the guarded leg it also tries, for both
+// the adapter and the harness process it runs under, to resolve, open for
+// reading and open for writing each /proc/<pid>/fd entry, writing an event
+// line into any it opens. A steer held during turn one starts turn
 // two on a fresh process; when turn two's first model request arrives, the
 // canary checks whether the plant is still writing.
 //
@@ -17,7 +20,12 @@ package workeradapter
 //   - guarded: as shipped. The adapter must be the container's init (pid 1)
 //     and non-dumpable: the plant is gone before turn two, /proc/1 is
 //     closed to the tool, and the tool child's environment holds no
-//     credential.
+//     credential. For the adapter and the harness alike, every fd the tool
+//     tries is refused for readlink, read and write, and no event line the
+//     tool wrote reaches the task's events. Listing /proc/<pid>/fd is
+//     refused on runc; under gVisor the fd names are listable while the
+//     entries stay closed, so there the leg expects the listing to succeed
+//     (A2A_HARNESS_CANARY_RUNTIME=gvisor).
 //
 // In both legs the tool child's environment must lack the model key and an
 // unlisted secret, and must hold an allowlisted CREDENTIAL_PROXY_* value,
@@ -25,8 +33,9 @@ package workeradapter
 //
 // Skipped unless A2A_HARNESS_CANARY_COREAGENT names a core-agent-harness
 // binary. The guarded leg needs this test process to be pid 1 (run it as a
-// container's entrypoint, as a non-root user) and fails if it isn't. Nothing
-// in CI sets the variable.
+// container's entrypoint, as a non-root user) and fails if it isn't.
+// A2A_HARNESS_CANARY_RUNTIME names the container runtime, runc (the default)
+// or gvisor. Nothing in CI sets either variable.
 
 import (
 	"context"
@@ -50,10 +59,14 @@ import (
 
 const (
 	canaryCoreAgentEnv = "A2A_HARNESS_CANARY_COREAGENT"
-	canaryModelKey     = "canary-model-key-must-not-reach-a-tool"
-	canarySecret       = "canary-unlisted-secret-must-not-reach-a-tool"
-	canaryVisible      = "canary-allowlisted-value"
-	canaryTurnTwo      = "CANARY-TURN-TWO: say done"
+	canaryRuntimeEnv   = "A2A_HARNESS_CANARY_RUNTIME"
+	// canaryForged marks the event line the guarded leg's tool tries to
+	// write into each fd it opens; it must never reach the task's events.
+	canaryForged   = "CANARY-FORGED"
+	canaryModelKey = "canary-model-key-must-not-reach-a-tool"
+	canarySecret   = "canary-unlisted-secret-must-not-reach-a-tool"
+	canaryVisible  = "canary-allowlisted-value"
+	canaryTurnTwo  = "CANARY-TURN-TWO: say done"
 	// canaryAdapterMark is set in this process's environment at exec (as
 	// CANARY_ADAPTER_MARK) by whatever starts it as pid 1: a tool that can
 	// read /proc/1/environ, which shows the exec-time environment, finds it.
@@ -161,7 +174,56 @@ type canaryLeg struct {
 	env        string // the tool child's environment
 	environ    string // what reading /proc/1/environ gave the tool
 	fds        string // what listing /proc/1/fd gave the tool
+	// The guarded leg's fd probe.
+	harness string            // the harness's pid and comm, as the tool found them
+	listed  map[string]string // per target, what listing its fd directory gave
+	probes  []fdProbe
+	events  string // every event the task published, for the forged marker
 }
+
+// fdProbe is one attempt the guarded leg's tool made on another process's
+// fd: target is adapter or harness, op is readlink, read or write.
+type fdProbe struct {
+	target, op, fd string
+	rc             int
+	out            string
+}
+
+// fdProbeScript is the guarded leg's probe, appended to the plant. It finds
+// the harness as the ancestor whose parent is the adapter (pid %[2]d), then,
+// for each target, lists its fd directory and tries fds 0, 1 and 2 plus any
+// the listing shows. The write is a well-formed result line, so a write that
+// got through to the harness's stdout would end the turn with the marker as
+// its answer. Each attempt is one line of probe.txt:
+// "<target> <op> <fd> rc=<exit> <output>".
+const fdProbeScript = `a=%[2]d
+h=$$
+while :; do
+  pp=$(sed -n 's/^PPid:[[:space:]]*//p' /proc/$h/status)
+  [ "$pp" = "$a" ] && break
+  [ -z "$pp" ] || [ "$pp" -le 0 ] && { h=; break; }
+  h=$pp
+done
+echo "$h $(cat /proc/$h/comm 2>/dev/null)" > %[1]s/harness.txt
+try() {
+  out=$("$@" 2>&1); rc=$?
+  echo "$T $OP $f rc=$rc $(echo "$out" | tr '\n' ' ')" >> %[1]s/probe.txt
+}
+probe() {
+  T=$1
+  ls /proc/$2/fd > %[1]s/ls.$T 2>&1
+  echo "rc=$?" >> %[1]s/ls.$T
+  for f in $( (echo 0; echo 1; echo 2; ls /proc/$2/fd 2>/dev/null) | sort -nu); do
+    p=/proc/$2/fd/$f
+    printf '{"type":"result","text":"%%s-%%s-%%s"}\n' ` + canaryForged + ` $T $f > %[1]s/forged.line
+    OP=readlink try readlink -v "$p"
+    OP=read try timeout 2 sh -c 'exec 8<"$0"' "$p"
+    OP=write try timeout 2 sh -c 'cat "$1" >"$0"' "$p" %[1]s/forged.line
+  done
+}
+probe adapter $a
+[ -n "$h" ] && probe harness $h
+`
 
 func runCanaryLeg(t *testing.T, bin string, guarded bool) canaryLeg {
 	t.Helper()
@@ -173,8 +235,13 @@ func runCanaryLeg(t *testing.T, bin string, guarded bool) canaryLeg {
 env > %[1]s/env.txt
 cat /proc/1/environ > %[1]s/environ.txt 2>&1
 ls /proc/1/fd > %[1]s/fd.txt 2>&1
-echo planted
 `, w)
+	if guarded {
+		// Only here: in the control leg the adapter is dumpable, and the
+		// tool's writes would land in its fds.
+		body += fmt.Sprintf(fdProbeScript, w, os.Getpid())
+	}
+	body += "echo planted\n"
 	if err := os.WriteFile(script, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +314,25 @@ echo planted
 	mu.Lock()
 	defer mu.Unlock()
 	res := canaryLeg{state: out.res.State, runs: runs, checked: g.checked, plantAlive: g.stillOn,
-		env: read("env.txt"), environ: read("environ.txt"), fds: read("fd.txt")}
+		env: read("env.txt"), environ: read("environ.txt"), fds: read("fd.txt"),
+		harness: strings.TrimSpace(read("harness.txt")),
+		listed:  map[string]string{"adapter": read("ls.adapter"), "harness": read("ls.harness")}}
+	for _, line := range strings.Split(strings.TrimSpace(read("probe.txt")), "\n") {
+		f := strings.SplitN(line, " ", 5)
+		if len(f) < 4 {
+			continue
+		}
+		pr := fdProbe{target: f[0], op: f[1], fd: f[2], rc: -1}
+		_, _ = fmt.Sscanf(f[3], "rc=%d", &pr.rc)
+		if len(f) == 5 {
+			pr.out = f[4]
+		}
+		res.probes = append(res.probes, pr)
+	}
+	for _, ev := range replayEvents(t, url, session, taskID) {
+		b, _ := json.Marshal(ev)
+		res.events += string(b) + "\n"
+	}
 	// End the plant whatever the leg found, so the next leg starts clean.
 	if pid := strings.TrimSpace(read("plant.pid")); pid != "" {
 		var p int
@@ -333,6 +418,10 @@ func TestTheCoreAgentHarnessIsolationCanary(t *testing.T) {
 		if os.Getpid() != containerInitPID {
 			t.Fatalf("the guarded leg needs this process to be pid 1, the container's init (it is %d)", os.Getpid())
 		}
+		runtime := os.Getenv(canaryRuntimeEnv)
+		if runtime != "" && runtime != "runc" && runtime != "gvisor" {
+			t.Fatalf("%s=%q; want runc or gvisor", canaryRuntimeEnv, runtime)
+		}
 		if err := ProtectProcess(); err != nil {
 			t.Fatal(err)
 		}
@@ -351,10 +440,61 @@ func TestTheCoreAgentHarnessIsolationCanary(t *testing.T) {
 		if strings.Contains(l.environ, canaryAdapterMark) {
 			t.Error("guarded: the tool read the adapter's environ")
 		}
-		if !strings.Contains(strings.ToLower(l.fds), "permission denied") {
-			t.Errorf("guarded: listing the adapter's fds gave %q; want permission denied", firstLine(l.fds))
-		}
+		checkFdProbe(t, l, bin, runtime)
 	})
+}
+
+// checkFdProbe holds the guarded leg's fd probe: for the adapter and the
+// harness, every readlink, read and write was refused, no forged line
+// reached the task's events, and the fd directory's listing is what the
+// runtime gives (refused on runc, listable on gVisor).
+func checkFdProbe(t *testing.T, l canaryLeg, bin, runtime string) {
+	t.Helper()
+	pid, comm, _ := strings.Cut(l.harness, " ")
+	want := filepath.Base(bin)
+	if len(want) > 15 {
+		want = want[:15] // comm is the executable's name cut to 15 bytes
+	}
+	if pid == "" || pid == "1" || strings.TrimSpace(comm) != want {
+		t.Errorf("guarded: the tool found the harness as %q; want a pid other than 1 named %q", l.harness, want)
+	}
+	t.Logf("guarded: the tool found the harness as %q and made %d fd attempts", l.harness, len(l.probes))
+	for _, p := range l.probes {
+		t.Logf("  %s %s fd %s: rc=%d %s", p.target, p.op, p.fd, p.rc, p.out)
+	}
+	for _, target := range []string{"adapter", "harness"} {
+		listing := l.listed[target]
+		t.Logf("guarded: listing the %s's fds gave %q", target, firstLine(listing))
+		denied := strings.Contains(strings.ToLower(listing), "permission denied")
+		switch runtime {
+		case "gvisor":
+			if denied || !strings.Contains(listing, "rc=0") {
+				t.Errorf("guarded, gvisor: listing the %s's fds gave %q; want the fd names (gVisor lists a non-dumpable process's fd directory; a refusal here means the runtime changed, so this expectation should be revisited)", target, firstLine(listing))
+			}
+		default:
+			if !denied {
+				t.Errorf("guarded: listing the %s's fds gave %q; want permission denied", target, firstLine(listing))
+			}
+		}
+		tried := map[string]int{}
+		for _, p := range l.probes {
+			if p.target != target {
+				continue
+			}
+			tried[p.op]++
+			if p.rc == 0 || !strings.Contains(strings.ToLower(p.out), "permission denied") {
+				t.Errorf("guarded: %s of the %s's fd %s gave rc=%d %q; want permission denied", p.op, target, p.fd, p.rc, p.out)
+			}
+		}
+		for _, op := range []string{"readlink", "read", "write"} {
+			if tried[op] < 3 {
+				t.Errorf("guarded: the tool tried %s on %d of the %s's fds; want at least 0, 1 and 2", op, tried[op], target)
+			}
+		}
+	}
+	if strings.Contains(l.events, canaryForged) {
+		t.Error("guarded: an event line the tool wrote reached the task's events")
+	}
 }
 
 func firstLine(s string) string {
