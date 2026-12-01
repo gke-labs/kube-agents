@@ -679,6 +679,9 @@ func (s *podSpawner) sessionPodSpec(rec *SessionRecord, taskID, primer string, o
 			},
 		},
 	}
+	if s.cfg.SessionRuntimeClass != "" {
+		pod.Spec.RuntimeClassName = ptr.To(s.cfg.SessionRuntimeClass)
+	}
 	// The bus's CA, from the ConfigMap the gateway mounts it from, at the
 	// same path, so the worker's lib.TLSOptions trusts what the gateway does.
 	// The URL above is tls:// on a rendered install, and without the CA the
@@ -891,7 +894,7 @@ func (s *podSpawner) Reusable(ctx context.Context, podName string) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	return podReusable(p, s.busTransport(), s.cfg.TaskDeadline, time.Now()), nil
+	return podReusable(p, s.busTransport(), s.cfg.SessionRuntimeClass, s.cfg.TaskDeadline, time.Now()), nil
 }
 
 // busTransport is the stamp annoBusTransport carries: a digest of the NATS
@@ -909,15 +912,20 @@ func (s *podSpawner) busTransport() string {
 	return hex.EncodeToString(sum[:])[:busTransportLength]
 }
 
-// podReusable is Reusable's judgement on a pod already read. The lifetime
-// check keeps a task off a pod the kubelet will end before the task's own
-// bound: the pod's age plus the task deadline and twice its grace (the
+// podReusable is Reusable's judgement on a pod already read. The runtimeClass
+// check ensures an existing pod spawned on another runtime (for example an
+// unsandboxed pre-upgrade pod after gVisor is enabled) is never reused. The
+// lifetime check keeps a task off a pod the kubelet will end before the task's
+// own bound: the pod's age plus the task deadline and twice its grace (the
 // overdue check's point and a margin past it) has to fit in what is left.
-func podReusable(p *corev1.Pod, transport string, taskDeadline time.Duration, now time.Time) bool {
+func podReusable(p *corev1.Pod, transport, runtimeClass string, taskDeadline time.Duration, now time.Time) bool {
 	if p.Annotations[annoReuse] != reuseValue || p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning {
 		return false
 	}
 	if p.Annotations[annoBusTransport] != transport {
+		return false
+	}
+	if ptr.Deref(p.Spec.RuntimeClassName, "") != runtimeClass {
 		return false
 	}
 	running := false
@@ -1010,7 +1018,7 @@ func (s *podSpawner) WarmPods(ctx context.Context) ([]warmPod, error) {
 		out = append(out, warmPod{
 			Name:    p.Name,
 			Created: p.CreationTimestamp.Time,
-			Ready:   podReusable(p, s.busTransport(), s.cfg.TaskDeadline, now) && podReady(p),
+			Ready:   podReusable(p, s.busTransport(), s.cfg.SessionRuntimeClass, s.cfg.TaskDeadline, now) && podReady(p),
 			Gone:    p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || p.DeletionTimestamp != nil,
 			Current: shape != "" && p.Annotations[annoWarmShape] == shape,
 		})

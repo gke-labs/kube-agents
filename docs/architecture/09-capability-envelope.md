@@ -131,7 +131,7 @@ four is necessary rather than sufficient. Against that:
   fully carry it -- so read this bullet as the target rather than as a claim of conformance. The
   root is minted from the requester's verified identity and every hop descends from it, so the
   chain ties the work to one origin without a correlation exercise across logs. Two gaps, both in
-  §5. The chain terminates at a request id and no entry holds a requester, so turning that origin
+  §5. The chain terminates at a request id, and an entry holds a requester (`Entry.Requester`, #4685 Track 7) only once the gateway mints one, so turning that origin
   into "which human" is still a lookup elsewhere, and `02` §2.3 asks for the human by name. And it
   is conditional on a request-scoped caller identity: where one identity serves several requests at
   once a resolution can attach to the wrong chain, and the walk then names the wrong origin
@@ -255,14 +255,17 @@ built-in schedule's run, names the profile script it executes: a label, only on 
 trigger. The readers accept it; resolving it against a profile allowlist, and writing it, are
 later changes. Only that tier
 carries one, and a hop carries it unchanged, as it does `profile`. The dispatcher asks the verb
-`profile.run` with three request fields of its own, `profile`, `tier` and an optional `trigger`
-(the one the submission claims), and a target scope (`project/P/location/L/cluster/C`, or the install's
+`profile.run` with request fields of its own: `profile`, `tier`, an optional `trigger` (the one
+the submission claims) and the run claims the submission's `authority.runClaims` names
+(`requester`, `interactive`, `scheduledRun`, #4685 Track 7), and a target scope (`project/P/location/L/cluster/C`, or the install's
 `namespace/N` for a task with no target, never empty). The verifier allows it only when the verb is
 in the grant's tier set, the target is inside the grant's scope, `tier` is the grant's own tier and
-`profile` is the grant's profile, and `trigger` equals the grant's in both directions (a claimed
-trigger the grant lacks, or a grant trigger the request omits, is refused). It still answers yes or
-no, and the dispatcher never reads a tier or a trigger out of the grant. Any other verb carrying
-`profile`, `tier` or `trigger` is refused rather than having the fields ignored. These refusals are verb refusals, so they keep their reasons. That tells the asker
+`profile` is the grant's profile, and `trigger` and each run claim equal the grant's in both directions (a claimed
+trigger the grant lacks, or a grant trigger the request omits, is refused). It answers yes or no,
+and on a yes says it compared the run claims (`runClaimsChecked`), so the dispatcher puts them on
+the task's credential only past a verifier that checked them; the dispatcher never reads a tier, a
+trigger or a claim out of the grant. Any other verb carrying `profile`, `tier`, `trigger` or a run
+claim is refused rather than having the fields ignored. These refusals are verb refusals, so they keep their reasons. That tells the asker
 which tier and profile the grant carries, which the split above allows: the asker is the leaf
 delegate, already holding the capability.
 

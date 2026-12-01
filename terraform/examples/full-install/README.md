@@ -156,7 +156,10 @@ install without the interview.
   slug (its driver's variables; `model_default_name` is then required and the
   plan fails without it) and an `openai_compatible` gateway behind OAuth2
   client credentials (`OPENAI_COMPATIBLE_OAUTH_TOKEN_URL`, `_CLIENT_ID`,
-  `_CLIENT_SECRET`) get their credentials.
+  `_CLIENT_SECRET`) get their credentials. With `model_provider = "vertex_ai"`
+  it carries a custom endpoint host under `VERTEXAI_API_BASE`, beside
+  `vertex_project_id` and `vertex_location`:
+  [Vertex AI and Model Garden](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#vertex-ai-and-model-garden).
 - Optionally (`model_provider = "vertex_ai"`) the Vertex AI / Model Garden path:
   a second [`kube-agents-iam`](../../modules/kube-agents-iam) instantiation for
   the gateway's service account, `roles/aiplatform.user` on

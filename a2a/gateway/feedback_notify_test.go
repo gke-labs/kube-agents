@@ -106,10 +106,9 @@ func TestAnswerFeedbackTargetIsTheAskItsPlanNames(t *testing.T) {
 	}
 	// The chain handed its ask to cards, as the relay records it.
 	ctx := context.Background()
-	rec, err := r.g.reg.Get(ctx, "discord:g1/fb12")
-	if err != nil || rec == nil {
-		t.Fatalf("session = %v, %v", rec, err)
-	}
+	rec := waitForRecord(t, r, "discord:g1/fb12", "the turn to end", func(rec *SessionRecord) bool {
+		return rec.ActiveTask == nil
+	})
 	rec.markCardsAnswer(origin.TaskID)
 	if err := r.g.reg.Put(ctx, rec); err != nil {
 		t.Fatal(err)
