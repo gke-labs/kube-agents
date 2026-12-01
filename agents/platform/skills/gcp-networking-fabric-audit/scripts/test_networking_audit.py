@@ -3300,7 +3300,7 @@ class SharedVpcNetworkHostTest(unittest.TestCase):
         # Declared, the host is read rather than named.
         per_project["other-host"] = project_answers()
         target = self.run_fleet("other-host", per_project)["project/svc"]
-        self.assertNotIn("does not declare", target.get("limitations", ""))
+        self.assertNotIn("did not read", target.get("limitations", ""))
 
 
 if __name__ == "__main__":
