@@ -569,14 +569,17 @@ Three things about this are worth stating rather than assuming:
 
 Each audit of this fleet returns its planted finding **plus** the rows below —
 nothing else, once the fleet is at steady state. Two conditions qualify that:
-enrolling `seeded-a`/`seeded-c`/`seeded-d` in REGULAR can surface a transient upgrade 3.1
-`master-behind` on them until GKE auto-upgrades their masters in the 03:00
-window, and upgrade 3.3 `fleet-spread` is computed over **every** cluster the
+enrolling `seeded-a`/`seeded-c`/`seeded-d` in REGULAR surfaces upgrade 3.1
+`master-behind` on them while their masters are behind the channel default (by a
+patch or by one or more minors). That is not a one-night state: it can last for weeks, and why their
+masters stay behind is not known. Upgrade 3.3 `fleet-spread` is computed over **every** cluster the
 audit reads, in every project the credential can list, not just the seeded
 clusters — a `platform-agent-host` or transient `eval-pr*` cluster running a minor
 ahead of the channel default pushes fleet-wide spread to two and attaches an undeclared `minor` to
-`seeded-b`. Neither breaks any scenario (the objectives are `report_contains`,
-not exclusivity checks), but both make this table temporarily incomplete. Everything else the baseline used to trip is closed in the stack
+`seeded-b`. Neither breaks a `report_contains` objective, but both make this
+table incomplete, and a check that forbids a cluster-scoped finding on one of
+these clusters names the check slug in its pattern: the id's `._.cluster-<name>`
+tail alone also matches `master-behind`. Everything else the baseline used to trip is closed in the stack
 itself (Workload Identity and `GKE_METADATA` everywhere, legacy metadata endpoints
 disabled, non-root-with-seccomp on all planted workloads and
 `automountServiceAccountToken: false` on every one that uses no API (the
@@ -647,7 +650,8 @@ lower-severity is dropped by the ladder at r = 3/4, as it was at 2/3 before slot
 findings are the two planted, age-gated fixtures (the right-sizing check's
 floor sits above every other planted pod but `cpu-flat`, which is on the floor and uses its whole request, and `cpu-burst`, whose burst is above the bar in the audit's bucket of one minute; `burst-ingest`, the generated-name
 family and the long-named Deployment clear it on purpose, the first declared and the others in the table above). The upgrade audit's
-remaining absolute checks are clean by construction: every cluster now has a
+remaining absolute checks, 3.1 `master-behind` on `seeded-a`/`seeded-c`/`seeded-d`
+aside (see "Accepted background findings"), are clean by construction: every cluster now has a
 channel and a window, the fleet's minor spread is one (below the two-minor
 threshold — which is also why `seeded-b`'s master is re-pinned forward rather
 than frozen: a frozen master would fall two minors behind at the next REGULAR
