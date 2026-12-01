@@ -352,7 +352,10 @@ var profileWorkerSchemeRE = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*://`)
 // login is not told apart from a name). A URL's user and password both go;
 // an scp remote keeps a "git" login, as the readers parse it.
 func profileWorkerStripUserinfo(v string) (string, bool) {
-	if strings.ContainsAny(v, "?#") {
+	// Trimmed first, as the readers trim it, so the value classified here
+	// is the one they parse.
+	v = strings.TrimSpace(v)
+	if strings.ContainsAny(v, "?# \t\r\n") {
 		return "", false
 	}
 	if profileWorkerSchemeRE.MatchString(v) {
@@ -366,16 +369,20 @@ func profileWorkerStripUserinfo(v string) (string, bool) {
 		u.User = nil
 		return u.String(), true
 	}
-	at := strings.Index(v, "@")
-	if at < 0 {
+	if !strings.Contains(v, "@") {
 		return v, true
 	}
-	if strings.ContainsAny(v[:at], "/") || v[:at] == "git" {
-		// An "@" past the first "/" is in the path, not a login.
+	// Past a scheme URL, an "@" is accepted only as an scp remote's "git"
+	// login; any other is refused rather than told apart from a credential.
+	if profileWorkerGitSCPRE.MatchString(v) {
 		return v, true
 	}
 	return "", false
 }
+
+// profileWorkerGitSCPRE is an scp remote with the "git" login, the one "@" a
+// schemeless repository value may carry.
+var profileWorkerGitSCPRE = regexp.MustCompile(`^git@[^/:@\s]+:[^@\s]+$`)
 
 // buildProfileWorkerPodSpec is the worker pod for one (profile, tier), as a
 // warm pool or a Job renders it. serviceAccount is the (profile, tier)'s,

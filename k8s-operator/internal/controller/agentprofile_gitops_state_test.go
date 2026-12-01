@@ -235,6 +235,7 @@ func TestProfileWorkerRepoListCutsOnlyTheUserinfo(t *testing.T) {
 		"ref kept, others dropped":           {`[{"type":"github","url":"github.com/acme/docs","ref":"main","note":"x"}]`, `[{"ref":"main","type":"github","url":"github.com/acme/docs"}]`},
 		"non-object entry left out":          {`[1,"https://tok@github.com/x/y",{"type":"github","url":"github.com/acme/apps"}]`, `[{"type":"github","url":"github.com/acme/apps"}]`},
 		"unusable entry kept for the reader": {`[{"type":"github"},{"type":"github","url":123}]`, `[{"type":"github"},{"type":"github"}]`},
+		"trimmed, then userinfo cut":         {`[{"type":"github","url":" https://tok@github.com/acme/infra"}]`, `[{"type":"github","url":"https://github.com/acme/infra"}]`},
 		"empty list":                         {`[]`, `[]`},
 		"empty value":                        {``, ``},
 	} {
@@ -246,16 +247,19 @@ func TestProfileWorkerRepoListCutsOnlyTheUserinfo(t *testing.T) {
 	// A value that can't be cleaned with certainty makes the whole list
 	// unusable (the copy then holds the marker), never a copy that keeps it.
 	for name, bad := range map[string]string{
-		"not json":             `not json`,
-		"not a list":           `{"type":"github"}`,
-		"only nulls":           `[null]`,
-		"only non-objects":     `["https://tok@github.com/acme/infra"]`,
-		"scp password":         `[{"type":"github","url":"user:tok@github.com:o/r"},{"type":"github","url":"github.com/acme/apps"}]`,
-		"scp token as login":   `[{"type":"github","url":"ghp_secret@github.com:o/r"}]`,
-		"token in a query":     `[{"type":"gitlab","url":"https://gitlab.corp/g/p.git?private_token=glpat-secret"}]`,
-		"fragment":             `[{"type":"github","url":"github.com/acme/fleet#x"},{"type":"github","url":"github.com/acme/apps"}]`,
-		"\"://\" not a scheme": `[{"type":"github","url":"user:tok@github.com:o/r#://"}]`,
-		"opaque scheme":        `[{"type":"github","url":"user:tok@github.com:o/r"}]`,
+		"not json":               `not json`,
+		"not a list":             `{"type":"github"}`,
+		"only nulls":             `[null]`,
+		"only non-objects":       `["https://tok@github.com/acme/infra"]`,
+		"scp password":           `[{"type":"github","url":"user:tok@github.com:o/r"},{"type":"github","url":"github.com/acme/apps"}]`,
+		"scp token as login":     `[{"type":"github","url":"ghp_secret@github.com:o/r"}]`,
+		"token in a query":       `[{"type":"gitlab","url":"https://gitlab.corp/g/p.git?private_token=glpat-secret"}]`,
+		"fragment":               `[{"type":"github","url":"github.com/acme/fleet#x"},{"type":"github","url":"github.com/acme/apps"}]`,
+		"\"://\" not a scheme":   `[{"type":"github","url":"user:tok@github.com:o/r#://"}]`,
+		"opaque scheme":          `[{"type":"github","url":"user:tok@github.com:o/r"}]`,
+		"inner space":            `[{"type":"github","url":"https://github.com/acme/infra x@y"}]`,
+		"@ in a schemeless path": `[{"type":"github","url":"github.com/acme/tok@infra"}]`,
+		"git login, extra @":     `[{"type":"github","url":"git@github.com:o/r@tok"}]`,
 	} {
 		if got, ok := profileWorkerRepoList(bad); ok {
 			t.Errorf("%s: %s copies %q; want refused, so the copy holds the marker", name, bad, got)
@@ -266,6 +270,8 @@ func TestProfileWorkerRepoListCutsOnlyTheUserinfo(t *testing.T) {
 		`[{"type":"github","url":"ghp_secret@github.com:o/r"}]`,
 		`[{"type":"gitlab","url":"https://gitlab.corp/g/p.git?private_token=ghp_secret"}]`,
 		`[{"type":"github","url":"user:ghp_secret@github.com:o/r#://"}]`,
+		`[{"type":"github","url":" https://ghp_secret@github.com/acme/infra"}]`,
+		`[{"type":"github","url":"\thttps://x:ghp_secret@github.com/acme/infra"}]`,
 	} {
 		if got := profileWorkerGitopsStateData(map[string]string{gitopsStateManagedReposKey: src})[gitopsStateManagedReposKey]; strings.Contains(got, "ghp_secret") {
 			t.Errorf("%s: the copy carries the secret: %q", src, got)
