@@ -2809,6 +2809,10 @@ problem from the administrator who set it. On a GitHub Enterprise Server the
 token minter reads the same CA too: see
 [GitHub Enterprise Server](#github-enterprise-server).
 
+A CA for one forge host does not serve an install whose proxy re-signs every
+HTTPS call; [outbound-ca-bundle.md](outbound-ca-bundle.md) designs the bundle
+for that.
+
 ### GitLab in the snapshot verb
 
 The broker's `snapshot` verb (`/v1/vcs/snapshot`) reads a repository on any forge
