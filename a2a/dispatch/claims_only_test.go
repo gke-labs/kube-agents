@@ -93,23 +93,31 @@ func TestAChildNeverGetsAClaimsOnlyCredential(t *testing.T) {
 	interactive := runClaims{requester: req, interactive: true}
 	for _, tc := range []struct {
 		name string
-		h    holding
+		h    func() *holding
 		mint bool
 	}{
-		{"a top-level interactive turn", holding{kind: lib.SubmitKindTop, tier: "read", claims: interactive}, true},
-		{"a child", holding{kind: lib.SubmitKindChild, tier: "read", claims: interactive}, false},
-		{"a task of no known kind", holding{tier: "read", claims: interactive}, false},
-		{"a requester alone", holding{kind: lib.SubmitKindTop, tier: "read", claims: runClaims{requester: req}}, false},
-		{"interactive with no requester", holding{kind: lib.SubmitKindTop, tier: "read", claims: runClaims{interactive: true}}, false},
-		{"no claims", holding{kind: lib.SubmitKindTop, tier: "read"}, false},
-		{"the report tier", holding{kind: lib.SubmitKindTop, tier: taskcred.ReportTier, claims: interactive}, false},
-		{"a trigger off the report tier", holding{kind: lib.SubmitKindTop, tier: "read", claims: interactive,
-			trigger: &taskcred.Trigger{Name: "nightly", Origin: "builtin"}}, false},
+		{"a top-level interactive turn", func() *holding { return &holding{kind: lib.SubmitKindTop, tier: "read", claims: interactive} }, true},
+		{"a child", func() *holding { return &holding{kind: lib.SubmitKindChild, tier: "read", claims: interactive} }, false},
+		{"a task of no known kind", func() *holding { return &holding{tier: "read", claims: interactive} }, false},
+		{"a requester alone", func() *holding {
+			return &holding{kind: lib.SubmitKindTop, tier: "read", claims: runClaims{requester: req}}
+		}, false},
+		{"interactive with no requester", func() *holding {
+			return &holding{kind: lib.SubmitKindTop, tier: "read", claims: runClaims{interactive: true}}
+		}, false},
+		{"no claims", func() *holding { return &holding{kind: lib.SubmitKindTop, tier: "read"} }, false},
+		{"the report tier", func() *holding {
+			return &holding{kind: lib.SubmitKindTop, tier: taskcred.ReportTier, claims: interactive}
+		}, false},
+		{"a trigger off the report tier", func() *holding {
+			return &holding{kind: lib.SubmitKindTop, tier: "read", claims: interactive,
+				trigger: &taskcred.Trigger{Name: "nightly", Origin: "builtin"}}
+		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := tc.h
+			h := tc.h()
 			h.profile, h.taskID = "tse", "task-1"
-			_, proxy, err := d.taskCredentials(quietLog(), &h, "tse-0", "uid-0", time.Now().Add(time.Hour))
+			_, proxy, err := d.taskCredentials(quietLog(), h, "tse-0", "uid-0", time.Now().Add(time.Hour))
 			if err != nil {
 				t.Fatal(err)
 			}
