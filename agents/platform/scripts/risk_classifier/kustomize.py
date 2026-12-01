@@ -1052,11 +1052,9 @@ def resolve_kustomize_changes(
 
         kust_path = head_res.kustomization_path if head_res is not None else base_res.kustomization_path  # type: ignore[union-attr]
         kust_sig = _path_boundary_sig(kust_path)
-        referenced: set[str] = set()
-        if base_res is not None:
-            referenced.update(base_res.referenced_paths)
-        if head_res is not None:
-            referenced.update(head_res.referenced_paths)
+        base_referenced: set[str] = set(base_res.referenced_paths) if base_res is not None else set()
+        head_referenced: set[str] = set(head_res.referenced_paths) if head_res is not None else set()
+        referenced: set[str] = base_referenced | head_referenced
 
         # Refuse parent/root aggregation that would strip child prod/cluster/sync-root path context
         if any(
@@ -1088,9 +1086,14 @@ def resolve_kustomize_changes(
                     )
                 ):
                     continue
-            p_in = _is_under_dir(fc.path, overlay_dir) and fc.path in referenced
-            old_ok = (not fc.old_path) or (_is_under_dir(fc.old_path, overlay_dir) and fc.old_path in referenced)
-            if p_in and old_ok:
+            before_path = fc.old_path or fc.path
+            before_ok = (fc.change_type == CHANGE_ADDED and not fc.old_path) or (
+                _is_under_dir(before_path, overlay_dir) and before_path in base_referenced
+            )
+            after_ok = fc.change_type == CHANGE_DELETED or (
+                _is_under_dir(fc.path, overlay_dir) and fc.path in head_referenced
+            )
+            if before_ok and after_ok:
                 matched_indices.append(idx)
 
         if not matched_indices:

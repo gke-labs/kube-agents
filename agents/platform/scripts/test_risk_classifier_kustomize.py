@@ -464,6 +464,121 @@ class KustomizeAdversarialAndFailClosedTests(unittest.TestCase):
             self.assertEqual(res.risk_level, RISK_CRITICAL)
             self.assertIn("CRITICAL_PRIVILEGED_RBAC", {r.code for r in res.reasons})
 
+    def test_unreferenced_on_one_side_modified_file_is_not_consumed(self) -> None:
+        # 1. Head unreferences a patch file while modifying it into a ClusterRoleBinding:
+        #    head render never reads the new content, so the modified file must stay raw.
+        with tempfile.TemporaryDirectory() as td:
+            repo, base_sha = _init_repo(
+                Path(td),
+                {
+                    "base/deployment.yaml": BASE_DEPLOYMENT,
+                    "overlays/dev/patches/p.yaml": (
+                        "apiVersion: apps/v1\n"
+                        "kind: Deployment\n"
+                        "metadata:\n"
+                        "  name: web\n"
+                        "spec:\n"
+                        "  replicas: 3\n"
+                    ),
+                    "overlays/dev/kustomization.yaml": (
+                        "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                        "kind: Kustomization\n"
+                        "namespace: dev\n"
+                        "resources:\n"
+                        "  - ../../base/deployment.yaml\n"
+                        "patches:\n"
+                        "  - path: patches/p.yaml\n"
+                    ),
+                },
+            )
+            head_sha = _commit_changes(
+                repo,
+                {
+                    "overlays/dev/kustomization.yaml": (
+                        "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                        "kind: Kustomization\n"
+                        "namespace: dev\n"
+                        "resources:\n"
+                        "  - ../../base/deployment.yaml\n"
+                    ),
+                    "overlays/dev/patches/p.yaml": CLUSTER_ADMIN_CRB,
+                },
+            )
+            res, _ = classify_git_range(repo, base_sha, head_sha, disable_gitattributes=True)
+            self.assertFalse(res.supported)
+            self.assertEqual(res.risk_level, RISK_CRITICAL)
+            self.assertIn("CRITICAL_PRIVILEGED_RBAC", {r.code for r in res.reasons})
+
+        # 2. PR deletes kustomization.yaml while modifying a previously referenced member file:
+        #    head_res is None, so the modified member must stay raw and be classified.
+        with tempfile.TemporaryDirectory() as td:
+            repo, base_sha = _init_repo(
+                Path(td),
+                {
+                    "overlays/dev/deployment.yaml": BASE_DEPLOYMENT,
+                    "overlays/dev/kustomization.yaml": (
+                        "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                        "kind: Kustomization\n"
+                        "namespace: dev\n"
+                        "resources:\n"
+                        "  - deployment.yaml\n"
+                    ),
+                },
+            )
+            head_sha = _commit_changes(
+                repo,
+                {
+                    "overlays/dev/kustomization.yaml": None,
+                    "overlays/dev/deployment.yaml": CLUSTER_ADMIN_CRB,
+                },
+            )
+            res, _ = classify_git_range(repo, base_sha, head_sha, disable_gitattributes=True)
+            self.assertEqual(res.risk_level, RISK_CRITICAL)
+            self.assertIn("CRITICAL_PRIVILEGED_RBAC", {r.code for r in res.reasons})
+
+        # 3. Head starts referencing a previously unreferenced file while modifying it:
+        #    base render never read its before content, so the file must stay raw.
+        with tempfile.TemporaryDirectory() as td:
+            repo, base_sha = _init_repo(
+                Path(td),
+                {
+                    "base/deployment.yaml": BASE_DEPLOYMENT,
+                    "overlays/dev/patches/p.yaml": BASE_PVC,
+                    "overlays/dev/kustomization.yaml": (
+                        "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                        "kind: Kustomization\n"
+                        "namespace: dev\n"
+                        "resources:\n"
+                        "  - ../../base/deployment.yaml\n"
+                    ),
+                },
+            )
+            head_sha = _commit_changes(
+                repo,
+                {
+                    "overlays/dev/patches/p.yaml": (
+                        "apiVersion: apps/v1\n"
+                        "kind: Deployment\n"
+                        "metadata:\n"
+                        "  name: web\n"
+                        "spec:\n"
+                        "  replicas: 3\n"
+                    ),
+                    "overlays/dev/kustomization.yaml": (
+                        "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                        "kind: Kustomization\n"
+                        "namespace: dev\n"
+                        "resources:\n"
+                        "  - ../../base/deployment.yaml\n"
+                        "patches:\n"
+                        "  - path: patches/p.yaml\n"
+                    ),
+                },
+            )
+            res, _ = classify_git_range(repo, base_sha, head_sha, disable_gitattributes=True)
+            self.assertFalse(res.supported)
+            self.assertIn("overlays/dev/patches/p.yaml", {fv.path for fv in res.files})
+
     def test_unsupported_kustomize_features_fail_closed_to_unsupported_status(self) -> None:
         base_files = {
             "base/deployment.yaml": BASE_DEPLOYMENT,
@@ -818,7 +933,7 @@ class KustomizeAdversarialAndFailClosedTests(unittest.TestCase):
             self.assertIn(res_img.risk_level, (RISK_HIGH, RISK_CRITICAL))
 
     def test_secret_single_redaction_for_base_and_patched_values(self) -> None:
-        base_secret = (
+        base_manifest = (
             "apiVersion: v1\n"
             "kind: Secret\n"
             "metadata:\n"
@@ -841,12 +956,12 @@ class KustomizeAdversarialAndFailClosedTests(unittest.TestCase):
             repo, base_sha = _init_repo(
                 Path(td),
                 {
-                    "overlays/dev/secret.yaml": base_secret,
+                    "overlays/dev/secret.yaml": base_manifest,
                     "overlays/dev/kustomization.yaml": base_kust,
                 },
             )
-            moved_secret = base_secret.replace("  token: c2VjcmV0\n", "")
-            secret_patch = (
+            trimmed_manifest = base_manifest.replace("  token: c2VjcmV0\n", "")
+            patch_manifest = (
                 "apiVersion: v1\n"
                 "kind: Secret\n"
                 "metadata:\n"
@@ -857,8 +972,8 @@ class KustomizeAdversarialAndFailClosedTests(unittest.TestCase):
             head_sha = _commit_changes(
                 repo,
                 {
-                    "overlays/dev/secret.yaml": moved_secret,
-                    "overlays/dev/patches/secret.yaml": secret_patch,
+                    "overlays/dev/secret.yaml": trimmed_manifest,
+                    "overlays/dev/patches/secret.yaml": patch_manifest,
                     "overlays/dev/kustomization.yaml": base_kust + "patches:\n  - path: patches/secret.yaml\n",
                 },
             )
@@ -873,7 +988,7 @@ class KustomizeAdversarialAndFailClosedTests(unittest.TestCase):
             repo, base_sha = _init_repo(
                 Path(td),
                 {
-                    "base/secret.yaml": base_secret,
+                    "base/secret.yaml": base_manifest,
                     "overlays/dev/kustomization.yaml": (
                         "apiVersion: kustomize.config.k8s.io/v1beta1\n"
                         "kind: Kustomization\n"
@@ -883,14 +998,14 @@ class KustomizeAdversarialAndFailClosedTests(unittest.TestCase):
                     ),
                 },
             )
-            forged_token = _redact_secret_value("c2VjcmV0")
+            forged_marker = _redact_secret_value("c2VjcmV0")
             forge_patch = (
                 "apiVersion: v1\n"
                 "kind: Secret\n"
                 "metadata:\n"
                 "  name: app-creds\n"
                 "data:\n"
-                f"  token: '{forged_token}'\n"
+                f"  token: '{forged_marker}'\n"
             )
             head_sha = _commit_changes(
                 repo,
