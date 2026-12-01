@@ -543,3 +543,71 @@ func TestServiceURLComparison(t *testing.T) {
 		}
 	}
 }
+
+func TestAMessageActionsClickIsAnsweredWithItsPopUpOnceTheInstallHasIt(t *testing.T) {
+	r := newRig(t)
+	tok := r.ms.mint(t, testKid, signingAlgorithm, claimsAt(r.now))
+	click := activityJSON(map[string]any{
+		"type": "invoke", "name": "composeExtension/fetchTask", "text": nil,
+		"value": map[string]any{"commandId": "askAboutMessage", "commandContext": "message"},
+	})
+	rec := r.post(t, tok, click)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %q", rec.Code, rec.Body.String())
+	}
+	var answer struct {
+		Task struct {
+			Type  string `json:"type"`
+			Value string `json:"value"`
+		} `json:"task"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &answer); err != nil {
+		t.Fatalf("the answer is not JSON: %v: %q", err, rec.Body.String())
+	}
+	if answer.Task.Type != "message" || answer.Task.Value != "Sent. The answer is posted in this conversation." {
+		t.Fatalf("answer = %+v", answer)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("content type = %q", got)
+	}
+	// The click is still handed to the install, whole.
+	if r.br.calls.Load() != 1 || !strings.Contains(r.br.body.Load().(string), `"commandId":"askAboutMessage"`) {
+		t.Fatalf("broker calls = %d, body %v", r.br.calls.Load(), r.br.body.Load())
+	}
+}
+
+func TestOnlyAMessageActionsClickGetsThePopUp(t *testing.T) {
+	r := newRig(t)
+	tok := r.ms.mint(t, testKid, signingAlgorithm, claimsAt(r.now))
+	for name, overrides := range map[string]map[string]any{
+		"a message":                   nil,
+		"another invoke":              {"type": "invoke", "name": "adaptiveCard/action"},
+		"an invoke with no name":      {"type": "invoke"},
+		"a message named like one":    {"name": "composeExtension/fetchTask"},
+		"an invoke, name in capitals": {"type": "invoke", "name": "COMPOSEEXTENSION/FETCHTASK"},
+	} {
+		if rec := r.post(t, tok, activityJSON(overrides)); rec.Code != http.StatusAccepted || rec.Body.String() != acceptedBody {
+			t.Fatalf("%s: %d %q", name, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestAMessageActionsClickTheInstallDidNotTakeGetsNoPopUp(t *testing.T) {
+	r := newRig(t)
+	tok := r.ms.mint(t, testKid, signingAlgorithm, claimsAt(r.now))
+	click := activityJSON(map[string]any{"type": "invoke", "name": "composeExtension/fetchTask"})
+	r.br.status.Store(http.StatusServiceUnavailable)
+	if rec := r.post(t, tok, click); rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), `"task"`) {
+		t.Fatalf("queue full: %d %s", rec.Code, rec.Body.String())
+	}
+	r.br.status.Store(http.StatusInternalServerError)
+	if rec := r.post(t, tok, click); rec.Code != http.StatusBadGateway || strings.Contains(rec.Body.String(), `"task"`) {
+		t.Fatalf("broker 500: %d %s", rec.Code, rec.Body.String())
+	}
+	// A click the token does not vouch for never reaches the install, and is not answered.
+	r.br.status.Store(http.StatusAccepted)
+	before := r.br.calls.Load()
+	if rec := r.post(t, "not-a-token", click); rec.Code != http.StatusUnauthorized || r.br.calls.Load() != before {
+		t.Fatalf("bad token: %d, broker calls %d -> %d", rec.Code, before, r.br.calls.Load())
+	}
+}

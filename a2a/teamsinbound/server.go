@@ -49,6 +49,15 @@ const (
 	challengeNoBearer     = `Bearer realm="teams-inbound"` // #nosec G101 -- a WWW-Authenticate challenge, not a credential
 	challengeInvalidToken = `Bearer error="invalid_token"` // #nosec G101 -- a WWW-Authenticate challenge, not a credential
 	acceptedBody          = `{"status":"accepted"}`
+	// invokeActivity and fetchTaskInvoke name a message action's click, and
+	// fetchTaskBody is its answer: a one-line pop-up. Teams waits five
+	// seconds for it and shows "Unable to reach app" on anything else, so
+	// the receiver answers once the install has taken the click; the
+	// agent's answer follows in the conversation. The line names no agent:
+	// the receiver does not know the app's name.
+	invokeActivity  = "invoke"
+	fetchTaskInvoke = "composeExtension/fetchTask"
+	fetchTaskBody   = `{"task":{"type":"message","value":"Sent. The answer is posted in this conversation."}}`
 	// metricsNamespace prefixes the receiver's metrics.
 	metricsNamespace = "kubeagents_teams_inbound"
 )
@@ -214,6 +223,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		s.requests.WithLabelValues(outcomeRelay).Inc()
 		s.log.Error("teams inbound: the broker did not take the activity", "err", err)
 		http.Error(w, "the activity could not be handed to the install", http.StatusBadGateway)
+	case status == http.StatusAccepted && act.fetchesTask():
+		s.requests.WithLabelValues(outcomeAccepted).Inc()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(fetchTaskBody))
 	case status == http.StatusAccepted:
 		s.requests.WithLabelValues(outcomeAccepted).Inc()
 		w.Header().Set("Content-Type", "application/json")

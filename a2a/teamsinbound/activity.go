@@ -10,6 +10,10 @@ import (
 // broker validates the whole shape again on arrival (validate_teams_activity);
 // this reads only what the token check and the tenant pin need.
 type activity struct {
+	// Type and Name tell a message action's click from every other
+	// activity: the one request Teams wants answered, not only accepted.
+	Type         string `json:"type"`
+	Name         string `json:"name"`
 	ChannelID    string `json:"channelId"`
 	ServiceURL   string `json:"serviceUrl"`
 	Conversation struct {
@@ -20,6 +24,12 @@ type activity struct {
 			ID string `json:"id"`
 		} `json:"tenant"`
 	} `json:"channelData"`
+}
+
+// fetchesTask reports a message action's click: an invoke asking the app
+// what to show.
+func (a activity) fetchesTask() bool {
+	return a.Type == invokeActivity && a.Name == fetchTaskInvoke
 }
 
 // errNotAnObject is decodeActivity's answer to a body that parses as JSON
