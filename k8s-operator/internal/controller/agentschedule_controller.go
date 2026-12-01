@@ -1137,7 +1137,7 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 	if r.OperatorUsername != nil {
 		self = r.OperatorUsername
 	}
-	inPlace, why, err := creatorPolicyInPlace(ctx, signalled(), r.APIReader, self)
+	inPlace, why, err := creatorPolicyInPlace(ctx, signalled(), r.APIReader, self, sched.Namespace)
 	if err != nil {
 		return "", "", err
 	}

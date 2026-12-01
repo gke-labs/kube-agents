@@ -73,7 +73,7 @@ func TestTheCreatorPolicyLeavesTheCreatorToTheOperator(t *testing.T) {
 	// As the API server stores them, defaults and all, the operator reads the
 	// policy and binding as in place: creatorPolicyInPlace on the real objects.
 	self := func(context.Context) (string, error) { return testOperatorUsername, nil }
-	if inPlace, why, err := creatorPolicyInPlace(ctx, true, admin, self); err != nil || !inPlace {
+	if inPlace, why, err := creatorPolicyInPlace(ctx, true, admin, self, "kubeagents-system"); err != nil || !inPlace {
 		t.Fatalf("the stored creator policy reads as not in place: %s %v", why, err)
 	}
 	operator := impersonatedClientWith(t, cfg, scheme, ns, "kubeagents-controller")
@@ -84,11 +84,11 @@ func TestTheCreatorPolicyLeavesTheCreatorToTheOperator(t *testing.T) {
 	if name, err := asOperator.operatorUsername(ctx); err != nil || name != testOperatorUsername {
 		t.Fatalf("operatorUsername = %q, %v; want %q", name, err, testOperatorUsername)
 	}
-	if inPlace, why, err := creatorPolicyInPlace(ctx, true, admin, asOperator.operatorUsername); err != nil || !inPlace {
+	if inPlace, why, err := creatorPolicyInPlace(ctx, true, admin, asOperator.operatorUsername, "kubeagents-system"); err != nil || !inPlace {
 		t.Fatalf("run as the operator, the stored creator policy reads as not in place: %s %v", why, err)
 	}
 	asOther := &AgentScheduleReconciler{Client: otherOperator}
-	if inPlace, _, err := creatorPolicyInPlace(ctx, true, admin, asOther.operatorUsername); err != nil || inPlace {
+	if inPlace, _, err := creatorPolicyInPlace(ctx, true, admin, asOther.operatorUsername, "kubeagents-system"); err != nil || inPlace {
 		t.Fatalf("run as an operator the policy doesn't exempt, it reads as in place (%v)", err)
 	}
 	writer := impersonatedClientWith(t, cfg, scheme, ns, "schedule-writer")

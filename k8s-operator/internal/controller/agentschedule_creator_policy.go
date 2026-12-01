@@ -74,7 +74,7 @@ func agentScheduleCreatorPolicySignalled() bool {
 }
 
 // creatorPolicyInPlace reports, for a chart that signalled the policy
-// (signalled), whether the creator admission policy and its
+// (signalled) and a schedule in namespace, whether the creator admission policy and its
 // binding hold in the cluster as the chart renders them, and if not, why. The
 // chart's signal says only that it rendered them: a Helm disable deletes them,
 // and anyone with the rights can delete or loosen either. So before a user
@@ -88,7 +88,7 @@ func agentScheduleCreatorPolicySignalled() bool {
 // Gone (NotFound), unreadable for want of the grant (Forbidden), or loosened
 // is not in place. Any other read error says nothing either way and comes back
 // as err, for a requeue.
-func creatorPolicyInPlace(ctx context.Context, signalled bool, reader client.Reader, self func(context.Context) (string, error)) (bool, string, error) {
+func creatorPolicyInPlace(ctx context.Context, signalled bool, reader client.Reader, self func(context.Context) (string, error), namespace string) (bool, string, error) {
 	if !signalled {
 		return false, fmt.Sprintf("the install didn't render the AgentSchedule creator admission policy (%s is unset; it needs Kubernetes 1.30 or later and admissionPolicy.enabled)", AgentScheduleCreatorPolicyEnvVar), nil
 	}
@@ -107,21 +107,21 @@ func creatorPolicyInPlace(ctx context.Context, signalled bool, reader client.Rea
 	if err != nil {
 		return false, "", fmt.Errorf("ask the API server who the operator is: %w", err)
 	}
-	if why := creatorPolicyLoosened(&policy, &binding, operator); why != "" {
+	if why := creatorPolicyLoosened(&policy, &binding, operator, namespace); why != "" {
 		return false, "the AgentSchedule creator admission policy is not as shipped: " + why, nil
 	}
 	return true, "", nil
 }
 
 // creatorPolicyLoosened is why policy and binding don't hold the creator
-// annotations as shipped, or "".
-func creatorPolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissionPolicy, binding *admissionregistrationv1.ValidatingAdmissionPolicyBinding, operator string) string {
+// annotations as shipped for a schedule in namespace, or "".
+func creatorPolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissionPolicy, binding *admissionregistrationv1.ValidatingAdmissionPolicyBinding, operator, namespace string) string {
 	ps := policy.Spec
 	switch {
 	case ps.FailurePolicy == nil || *ps.FailurePolicy != admissionregistrationv1.Fail:
 		return "its failurePolicy is not Fail"
-	case !creatorPolicyMatchesEverySchedule(ps.MatchConstraints):
-		return "it doesn't match every create and update of an AgentSchedule"
+	case !creatorPolicyMatchesEverySchedule(ps.MatchConstraints, namespace):
+		return "it doesn't match every create and update of an AgentSchedule in namespace " + namespace
 	case len(ps.MatchConditions) != 1:
 		return fmt.Sprintf("it has %d match conditions, not the one that exempts the operator", len(ps.MatchConditions))
 	case stripSpace(ps.MatchConditions[0].Expression) != creatorPolicyMatchCondition(operator):
@@ -151,7 +151,7 @@ func creatorPolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissionPo
 		return "its binding does not deny"
 	case bs.ParamRef != nil:
 		return "its binding takes params"
-	case !matchResourcesSelectsEverything(bs.MatchResources):
+	case !matchResourcesSelectsEverything(bs.MatchResources, namespace):
 		return "its binding narrows the schedules it applies to"
 	}
 	return ""
@@ -159,9 +159,9 @@ func creatorPolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissionPo
 
 // creatorPolicyMatchesEverySchedule is whether mc matches every CREATE and
 // UPDATE of agentschedules in the operator's group, at every version and by
-// any name, and excludes none.
-func creatorPolicyMatchesEverySchedule(mc *admissionregistrationv1.MatchResources) bool {
-	if mc == nil || len(mc.ExcludeResourceRules) != 0 || !selectsEveryUserNamespace(mc.NamespaceSelector) || !selectsEverything(mc.ObjectSelector) {
+// any name, in namespace, and excludes none.
+func creatorPolicyMatchesEverySchedule(mc *admissionregistrationv1.MatchResources, namespace string) bool {
+	if mc == nil || len(mc.ExcludeResourceRules) != 0 || !coversNamespace(mc.NamespaceSelector, namespace) || !selectsEverything(mc.ObjectSelector) {
 		return false
 	}
 	for _, r := range mc.ResourceRules {
@@ -194,15 +194,16 @@ func selectsEverything(s *metav1.LabelSelector) bool {
 	return s == nil || (len(s.MatchLabels) == 0 && len(s.MatchExpressions) == 0)
 }
 
-// selectsEveryUserNamespace is whether s selects every namespace but the
-// platform's own: everything (selectsEverything), or only expressions that
-// leave out namespaces by name (kubernetes.io/metadata.name NotIn) where
-// every name left out is kube-system or a gke- namespace. GKE Autopilot
-// writes that expression onto every admission policy it admits (its
-// AdmissionWebhookController), and a policy that skips the platform's own
-// namespaces still holds every namespace an install's schedules live in.
-// Leaving out any other namespace, or selecting by label, narrows it.
-func selectsEveryUserNamespace(s *metav1.LabelSelector) bool {
+// coversNamespace is whether s, a namespace selector, keeps namespace in:
+// it selects everything (selectsEverything), or holds only expressions that
+// leave out namespaces by name (kubernetes.io/metadata.name NotIn), none of
+// them namespace. GKE Autopilot writes such an expression onto every
+// admission policy it admits (its AdmissionWebhookController leaves out
+// kube-system and its gke- namespaces), and the policy then still holds the
+// schedule's own namespace. Selecting by label or by any other operator is
+// read as narrowing, since the operator can't tell what it keeps in without
+// the namespace's labels.
+func coversNamespace(s *metav1.LabelSelector, namespace string) bool {
 	if selectsEverything(s) {
 		return true
 	}
@@ -210,27 +211,23 @@ func selectsEveryUserNamespace(s *metav1.LabelSelector) bool {
 		return false
 	}
 	for _, e := range s.MatchExpressions {
-		if e.Key != corev1.LabelMetadataName || e.Operator != metav1.LabelSelectorOpNotIn {
+		if e.Key != corev1.LabelMetadataName || e.Operator != metav1.LabelSelectorOpNotIn || slices.Contains(e.Values, namespace) {
 			return false
-		}
-		for _, ns := range e.Values {
-			if ns != metav1.NamespaceSystem && !strings.HasPrefix(ns, "gke-") {
-				return false
-			}
 		}
 	}
 	return true
 }
 
 // matchResourcesSelectsEverything is whether a binding's matchResources
-// narrows nothing: absent, or with no resource rules, no exclusions and
-// selectors that select every object.
-func matchResourcesSelectsEverything(mr *admissionregistrationv1.MatchResources) bool {
+// narrows nothing that holds namespace: absent, or with no resource rules, no
+// exclusions, an object selector that selects everything and a namespace
+// selector that keeps namespace in (coversNamespace).
+func matchResourcesSelectsEverything(mr *admissionregistrationv1.MatchResources, namespace string) bool {
 	if mr == nil {
 		return true
 	}
 	return len(mr.ResourceRules) == 0 && len(mr.ExcludeResourceRules) == 0 &&
-		selectsEveryUserNamespace(mr.NamespaceSelector) && selectsEverything(mr.ObjectSelector)
+		coversNamespace(mr.NamespaceSelector, namespace) && selectsEverything(mr.ObjectSelector)
 }
 
 // normalizeCEL is expr with its whitespace runs folded to one space, so a

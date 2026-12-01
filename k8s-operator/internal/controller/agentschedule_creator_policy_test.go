@@ -88,7 +88,7 @@ func shippedCreatorPolicy(t *testing.T) (*admissionregistrationv1.ValidatingAdmi
 // rather than deferring every user schedule on every install.
 func TestTheShippedCreatorPolicyIsInPlace(t *testing.T) {
 	policy, binding := shippedCreatorPolicy(t)
-	if why := creatorPolicyLoosened(policy, binding, testOperatorUsername); why != "" {
+	if why := creatorPolicyLoosened(policy, binding, testOperatorUsername, "kubeagents-system"); why != "" {
 		t.Fatalf("the shipped creator policy reads as loosened: %s", why)
 	}
 	// The chart's copy names its release's operator in place of the
@@ -97,12 +97,12 @@ func TestTheShippedCreatorPolicyIsInPlace(t *testing.T) {
 	chartOperator := "system:serviceaccount:agents-prod:kagents-operator-sa"
 	chart.Spec.MatchConditions[0].Expression = strings.Replace(chart.Spec.MatchConditions[0].Expression,
 		testOperatorUsername, chartOperator, 1)
-	if why := creatorPolicyLoosened(chart, binding, chartOperator); why != "" {
+	if why := creatorPolicyLoosened(chart, binding, chartOperator, "kubeagents-system"); why != "" {
 		t.Fatalf("the chart's copy reads as loosened: %s", why)
 	}
 	// And run by any other identity, it doesn't: the policy exempts someone
 	// who isn't this operator.
-	if why := creatorPolicyLoosened(policy, binding, chartOperator); why == "" {
+	if why := creatorPolicyLoosened(policy, binding, chartOperator, "kubeagents-system"); why == "" {
 		t.Fatal("a policy exempting another operator reads as in place")
 	}
 }
@@ -121,7 +121,7 @@ func TestTheCreatorPolicyAsAutopilotStoresItIsInPlace(t *testing.T) {
 	policy, binding := shippedCreatorPolicy(t)
 	policy.Spec.MatchConstraints.NamespaceSelector = autopilot
 	binding.Spec.MatchResources = &admissionregistrationv1.MatchResources{NamespaceSelector: autopilot.DeepCopy()}
-	if why := creatorPolicyLoosened(policy, binding, testOperatorUsername); why != "" {
+	if why := creatorPolicyLoosened(policy, binding, testOperatorUsername, "kubeagents-system"); why != "" {
 		t.Fatalf("the policy as Autopilot stores it reads as loosened: %s", why)
 	}
 }
@@ -158,6 +158,12 @@ func TestALoosenedCreatorPolicyIsNotInPlace(t *testing.T) {
 			x.p.Spec.MatchConstraints.NamespaceSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
 				Key: "kubernetes.io/metadata.name", Operator: metav1.LabelSelectorOpNotIn, Values: []string{"kube-system", "kubeagents-system"},
 			}}}
+		}},
+		{"the schedule's namespace left out among gke- names", func(x pb) {
+			x.p.Spec.MatchConstraints.NamespaceSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+				{Key: "kubernetes.io/metadata.name", Operator: metav1.LabelSelectorOpNotIn, Values: []string{"gke-gmp-system"}},
+				{Key: "kubernetes.io/metadata.name", Operator: metav1.LabelSelectorOpNotIn, Values: []string{"kubeagents-system"}},
+			}}
 		}},
 		{"namespaces chosen by name", func(x pb) {
 			x.p.Spec.MatchConstraints.NamespaceSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
@@ -220,7 +226,7 @@ func TestALoosenedCreatorPolicyIsNotInPlace(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p, b := shippedCreatorPolicy(t)
 			tc.loosen(pb{p, b})
-			if why := creatorPolicyLoosened(p, b, testOperatorUsername); why == "" {
+			if why := creatorPolicyLoosened(p, b, testOperatorUsername, "kubeagents-system"); why == "" {
 				t.Fatal("reads as in place")
 			}
 		})
@@ -280,20 +286,20 @@ func TestAUserScheduleIsAdmittedOnlyWithTheCreatorPolicyInPlace(t *testing.T) {
 func TestACreatorPolicyReadFailureIsAnError(t *testing.T) {
 	self := func(context.Context) (string, error) { return testOperatorUsername, nil }
 	reader := failingReader{err: errors.New("the API server is restarting")}
-	if _, _, err := creatorPolicyInPlace(context.Background(), true, reader, self); err == nil {
+	if _, _, err := creatorPolicyInPlace(context.Background(), true, reader, self, "kubeagents-system"); err == nil {
 		t.Fatal("no error")
 	}
 	// Forbidden, the operator's role lacking the grant, is a verdict: not in
 	// place.
 	forbidden := failingReader{err: apierrors.NewForbidden(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "validatingadmissionpolicies"}, agentScheduleCreatorPolicyName, errors.New("no"))}
-	if inPlace, why, err := creatorPolicyInPlace(context.Background(), true, forbidden, self); err != nil || inPlace || why == "" {
+	if inPlace, why, err := creatorPolicyInPlace(context.Background(), true, forbidden, self, "kubeagents-system"); err != nil || inPlace || why == "" {
 		t.Fatalf("Forbidden read: in place %v, %q, %v; want not in place with a reason", inPlace, why, err)
 	}
 	// Not knowing who the operator is says nothing either way.
 	p, b := shippedCreatorPolicy(t)
 	present := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(p, b).Build()
 	unknown := func(context.Context) (string, error) { return "", errors.New("no review") }
-	if _, _, err := creatorPolicyInPlace(context.Background(), true, present, unknown); err == nil {
+	if _, _, err := creatorPolicyInPlace(context.Background(), true, present, unknown, "kubeagents-system"); err == nil {
 		t.Fatal("no error when the operator's username can't be read")
 	}
 }
