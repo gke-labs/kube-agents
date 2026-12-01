@@ -264,6 +264,24 @@ DNS_CACHE_EXCERPT = "addonsConfig.dnsCacheConfig.enabled is not true on a Standa
 CLOUD_DNS_PROVIDER = "CLOUD_DNS"
 # A project with the Kubernetes Engine API off holds no cluster to read.
 DNS_CACHE_NO_GKE_REASON = "the Kubernetes Engine API is not enabled in this project, so it holds no cluster"
+# A declared Shared VPC host outside the sweep: the install holds
+# roles/compute.viewer there and no cluster read, so the cluster check does not
+# apply. Its clusters, if any, are audited when the host is also in `projects`.
+DNS_CACHE_NETWORK_HOST_REASON = (
+    "a declared Shared VPC host read for its Compute objects only: the install holds no cluster read there; "
+    "name it in spec.scope.projects to audit its own clusters"
+)
+# The limitation on a project target whose clusters sit on a Shared VPC host
+# the scope does not declare: that host's firewall rules were not read, and
+# reading outside the declared scope is what the scope boundary forbids.
+UNDECLARED_NETWORK_HOST_LIMITATION = (
+    "{count} cluster(s) here use a Shared VPC network in {host}, which this run did not read, so its firewall "
+    "rules were not measured; unless spec.scope excludes it or the install cannot read it, declare it in "
+    "spec.scope.sharedVpcHosts: {clusters}"
+)
+# The reason a declared Shared VPC host's subnet goes unmeasured on its primary
+# range: the host is read for its firewall rules, and its subnets are not swept.
+NETWORK_HOST_SUBNETS_UNSWEPT = "{owner} is a declared Shared VPC host whose subnets this run does not sweep"
 # A listing with no `addonsConfig` says nothing about the add-on: unread, not off.
 DNS_CACHE_UNDECIDED_LIMITATION = "{check} was not decided for {clusters}: the clusters listing does not report their add-ons"
 # Between cluster names in that limitation; limitations themselves join with `; `.
@@ -1105,7 +1123,8 @@ def audit_subnet_capacity(projects: list[str], usage: dict, skipped_targets: lis
     for key in sorted(set(pods_by_subnet) - evaluated):
         owner, region, name = key
         why = unlisted.get(owner) or (
-            f"{owner} is outside this run's scope" if owner not in projects
+            NETWORK_HOST_SUBNETS_UNSWEPT.format(owner=owner) if owner in declared_scope.network_hosts
+            else f"{owner} is outside this run's scope" if owner not in projects
             else f"the subnet listing of {owner} did not name it among the subnets this sweep counts"
         )
         target = f"{owner}/{region}/{name}"
@@ -2276,7 +2295,7 @@ def router_commands(project: str, router: str, region: str, nat: str | None = No
 
 
 def collect_project_target(
-    project: str, instance_cache: dict | None = None, cluster_cache: dict | None = None
+    project: str, instance_cache: dict | None = None, cluster_cache: dict | None = None, network_host: bool = False
 ) -> dict | None:
     """The `project/<project>` entry for the seven project-level checks, or None
     for a project whose own Compute Engine API is off.
@@ -2287,6 +2306,8 @@ def collect_project_target(
     read that passed. `instance_cache` holds the `instances list` result that
     the subnet sweep already read for this project, so the run reads it once;
     `cluster_cache` holds its `clusters list` result the same way.
+    `network_host` marks a declared Shared VPC host outside the sweep: its
+    Compute checks run, and the cluster check is not applicable.
     """
     name = f"{PROJECT_TARGET_PREFIX}{project}"
     reads: dict[str, SlugReads] = {}
@@ -2433,6 +2454,9 @@ def collect_project_target(
         hc_undecided.extend(rules)
 
     def dns_cache() -> None:
+        if network_host:
+            not_applicable.append({"check": DNS_CACHE_CHECK_SLUG, "reason": DNS_CACHE_NETWORK_HOST_REASON})
+            return
         cmd = subnet_commands(project)["clusters"]
         cached = (cluster_cache or {}).get(project)
         if cached is None:
@@ -2575,6 +2599,48 @@ def unenumerated_entry(notes: list[str], declared_sweep: bool = False) -> dict:
     }
 
 
+def undeclared_network_hosts(project: str, clusters: list, known: set[str]) -> dict[str, list[str]]:
+    """The Shared VPC hosts `project`'s clusters sit on that are not in
+    `known`, each with its clusters' names: read from each cluster's
+    `networkConfig.network` (`projects/<host>/global/networks/<name>`), so it
+    costs no read."""
+    found: dict[str, list[str]] = {}
+    for cluster in clusters:
+        if not isinstance(cluster, dict):
+            continue
+        network = (cluster.get("networkConfig") or {}).get("network") or cluster.get("network", "")
+        host = _network_key(network, project).split("/")[1]
+        if host and host != project.lower() and host not in {k.lower() for k in known}:
+            found.setdefault(host, []).append(str(cluster.get("name", "")))
+    return found
+
+
+def note_undeclared_network_hosts(entries: list[dict], cluster_cache: dict, known: set[str]) -> None:
+    """Adds to each collected project target a limitation per Shared VPC host
+    its clusters use that the scope does not declare."""
+    for entry in entries:
+        project = entry.get("project", "")
+        if entry.get("outcome") != OUTCOME_COLLECTED or project not in cluster_cache:
+            continue
+        clusters, error, _ = cluster_cache[project]
+        if error is not None or not isinstance(clusters, list):
+            continue
+        # A cluster the operator excluded is not named in this line.
+        clusters = [
+            cluster for cluster in clusters
+            if not isinstance(cluster, dict) or (
+                project, cluster.get("location") or cluster.get("zone") or "", cluster.get("name") or ""
+            ) not in declared_scope.excluded_clusters
+        ]
+        notes = [
+            UNDECLARED_NETWORK_HOST_LIMITATION.format(count=len(names), host=host, clusters=", ".join(sorted(names)))
+            for host, names in sorted(undeclared_network_hosts(project, clusters, known).items())
+        ]
+        if notes:
+            # `limitations` is one string, joined as the target writes it.
+            entry["limitations"] = LIMITATION_JOINER.join([text for text in [entry.get("limitations", ""), *notes] if text])
+
+
 def collect_fleet(project_id: str | None = None, check: str = CHECK_ALL) -> dict:
     """The run manifest for every project in scope."""
     started_at = time.strftime(TIMESTAMP_FORMAT, time.gmtime())
@@ -2594,16 +2660,25 @@ def collect_fleet(project_id: str | None = None, check: str = CHECK_ALL) -> dict
         if check in (CHECK_ALL, SUBNET_CHECK_SLUG)
         else None
     )
+    # The declared Shared VPC hosts outside the sweep: read for their Compute
+    # objects, so a host's firewall rules are measured against its service
+    # projects' instances. Not on a run scoped to one project, and not when no
+    # declared project is readable: that run reports and publishes nothing.
+    narrowed = bool((project_id or "").strip())
+    hosts = [] if narrowed or not projects else [h for h in declared_scope.network_hosts if h not in projects]
     if check in (CHECK_ALL, PROJECT_CHECKS_CHOICE):
-        for project in projects:
-            entry = collect_project_target(project, instance_cache, cluster_cache)
+        for project in [*projects, *hosts]:
+            host_kw = {"network_host": True} if project in hosts else {}
+            entry = collect_project_target(project, instance_cache, cluster_cache, **host_kw)
             if entry is None:
                 api_off.append(project)
             else:
                 entries.append(entry)
         apply_fleet_firewall_reads(
-            entries, projects, api_off, (usage or {}).get("autopilot_networks"), (usage or {}).get("clusters_unread")
+            entries, [*projects, *hosts], api_off, (usage or {}).get("autopilot_networks"), (usage or {}).get("clusters_unread")
         )
+        if declared_scope.declared and not narrowed:
+            note_undeclared_network_hosts(entries, cluster_cache, {*projects, *hosts})
     if check in (CHECK_ALL, SUBNET_CHECK_SLUG):
         entries.extend(subnet_targets(projects, usage))
     if notes:
@@ -2659,7 +2734,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", choices=CHECK_CHOICES, default=CHECK_ALL,
                         help=f"run the subnet sweep, the project-level checks ({PROJECT_CHECKS_CHOICE}), or both")
     args = parser.parse_args(argv)
-    declared_scope.set(args.scope_projects, args.scope_unread, args.scope_exclude_clusters)
+    declared_scope.set(args.scope_projects, args.scope_unread, args.scope_exclude_clusters, args.scope_network_hosts)
     # A run killed before it writes must not leave the last run's manifest to
     # be read as this one's.
     if args.output:

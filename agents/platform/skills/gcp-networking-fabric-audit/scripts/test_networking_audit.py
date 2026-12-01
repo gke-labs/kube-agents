@@ -917,6 +917,16 @@ class SharedVpcTest(unittest.TestCase):
         self.assertEqual(by_name["svc/UNREAD_SUBNET_USAGE"]["outcome"], "gate-failed")
         self.assertIn("PERMISSION_DENIED", by_name["svc/UNREAD_SUBNET_USAGE"]["error"])
 
+    def test_a_declared_host_subnet_says_it_is_not_swept(self):
+        """A declared Shared VPC host is read for its firewall rules, so its
+        unswept subnet must not read as outside the run's scope."""
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set("svc", None, None, "host")
+        self.addCleanup(networking_audit.declared_scope.set, None, None)
+        _, _, active, _ = subnet_sweep(["svc"], fleet_reads({"svc": self.service_reads()}))
+        self.assertIn(networking_audit.NETWORK_HOST_SUBNETS_UNSWEPT.format(owner="host"), active[0]["limitations"])
+        self.assertNotIn("outside this run's scope", active[0]["limitations"])
+
     def test_pod_range_on_out_of_scope_host_subnet_keeps_its_finding(self):
         findings, skipped, active, _ = subnet_sweep(["svc"], fleet_reads({"svc": self.service_reads()}))
         self.assertEqual(skipped, [])
@@ -2753,11 +2763,11 @@ class DeclaredScopeFromTheToolTest(unittest.TestCase):
         self.assertFalse(any("could not resolve" in n for n in notes), notes)
 
     def test_main_hands_the_flags_to_the_resolver(self):
-        # The wiring the SOP relies on: the three flags main parses reach the
+        # The wiring the SOP relies on: the four flags main parses reach the
         # holder the resolver reads, before anything else runs.
         with mock.patch.object(networking_audit.declared_scope, "set", side_effect=SystemExit(0)) as handed, self.assertRaises(SystemExit):
-            networking_audit.main(["--scope-projects", "ops-mgmt,payments-prod", "--scope-unread", "payments-staging=denied", "--scope-exclude-clusters", "ops-mgmt/us-central1/lane-b"])
-        handed.assert_called_once_with("ops-mgmt,payments-prod", "payments-staging=denied", "ops-mgmt/us-central1/lane-b")
+            networking_audit.main(["--scope-projects", "ops-mgmt,payments-prod", "--scope-unread", "payments-staging=denied", "--scope-exclude-clusters", "ops-mgmt/us-central1/lane-b", "--scope-network-hosts", "net-host"])
+        handed.assert_called_once_with("ops-mgmt,payments-prod", "payments-staging=denied", "ops-mgmt/us-central1/lane-b", "net-host")
 
     def test_a_declared_scope_with_nothing_readable_sweeps_nothing_and_lists_nothing(self):
         # `--scope-unread` alone (what collector_args carries when no declared
@@ -3166,6 +3176,131 @@ class HealthCheckShadowedCollectTest(unittest.TestCase):
             networking_audit.hc_shadow_limitation(["deny-web (shadowing allow-hc)"]),
             self.fleet_target().get("limitations", []),
         )
+
+
+
+class SharedVpcNetworkHostTest(unittest.TestCase):
+    """A declared Shared VPC host outside the sweep (--scope-network-hosts) is
+    read for its Compute objects; an undeclared one is named, not read."""
+
+    def setUp(self):
+        networking_audit.PROJECT_NUMBERS.clear()
+        self.addCleanup(networking_audit.PROJECT_NUMBERS.clear)
+        self.addCleanup(networking_audit.FIREWALL_READS.clear)
+        self.addCleanup(networking_audit.declared_scope.set, None, None)
+
+    def run_fleet(self, network_hosts, per_project, calls=None):
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set("svc", None, None, network_hosts)
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project, calls)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet()
+        return {e["name"]: e for e in manifest["clusters"]}
+
+    def host_fleet(self):
+        allow = dict(hc_allow(name="host-allow-hc"), network=HOST_NETWORK)
+        deny = dict(blanket_deny(name="host-deny-web"), network=HOST_NETWORK)
+        vm = {"name": "svc-backend", "status": "RUNNING", "networkInterfaces": [{"network": HOST_NETWORK}]}
+        return {
+            "host": project_answers(**{"firewall-rules list": [allow, deny]}),
+            "svc": project_answers(**{"instances list": [vm]}),
+        }
+
+    def test_a_declared_host_is_read_and_its_rules_meet_the_service_projects_instances(self):
+        calls = []
+        by_name = self.run_fleet("host", self.host_fleet(), calls)
+        host = by_name["project/host"]
+        found = [c for c in host["candidates"] if c["check"] == "firewall-health-check-shadowed"]
+        self.assertEqual([c["object"] for c in found], ["FirewallRule/host-deny-web"])
+        self.assertIn("svc-backend", found[0]["excerpt"])
+        # The cluster check does not apply, and no cluster read is made there.
+        self.assertIn(
+            {"check": "missing-nodelocal-dnscache", "reason": networking_audit.DNS_CACHE_NETWORK_HOST_REASON},
+            host["checks_not_applicable"],
+        )
+        host_reads = [" ".join(c) for c in calls if networking_audit.project_flag_value(c) == "host"]
+        self.assertFalse([r for r in host_reads if "clusters list" in r], host_reads)
+        self.assertTrue([r for r in host_reads if "firewall-rules list" in r], host_reads)
+
+    def test_a_host_whose_reads_failed_is_named_as_a_gap_on_the_other_targets(self):
+        per_project = self.host_fleet()
+        per_project["host"]["firewall-rules list"] = (1, "ERROR: PERMISSION_DENIED")
+        per_project["host"]["instances list"] = (1, "ERROR: PERMISSION_DENIED")
+        svc = self.run_fleet("host", per_project)["project/svc"]
+        self.assertIn(networking_audit.FLEET_INSTANCES_UNREAD_LIMITATION.format(count=1, names="host"), svc["limitations"])
+
+    def test_nothing_readable_reads_no_host_and_publishes_nothing(self):
+        calls = []
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set(None, "svc=denied", None, "host")
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(self.host_fleet(), calls)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet()
+        self.assertTrue(manifest.get("error"))
+        self.assertNotIn("project/host", {e["name"] for e in manifest["clusters"]})
+        self.assertFalse([c for c in calls if networking_audit.project_flag_value(c) == "host"])
+
+    def test_a_run_scoped_to_one_project_reads_no_host_and_names_none(self):
+        calls = []
+        cluster = {"name": "pay-1", "location": "us-central1", "networkConfig": {"network": "projects/host/global/networks/shared"}}
+        per_project = self.host_fleet()
+        per_project["svc"]["clusters list"] = [cluster]
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set("svc", None, None, "host")
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project, calls)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet("svc")
+        by_name = {e["name"]: e for e in manifest["clusters"]}
+        self.assertNotIn("project/host", by_name)
+        self.assertNotIn("did not read", by_name["project/svc"].get("limitations", ""))
+
+    def test_an_excluded_cluster_is_not_named_in_the_limitation(self):
+        clusters = [
+            {"name": name, "location": "us-central1", "networkConfig": {"network": "projects/other-host/global/networks/shared"}}
+            for name in ("pay-1", "secret-excl")
+        ]
+        per_project = {"svc": project_answers(**{"clusters list": clusters})}
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set("svc", None, "svc/us-central1/secret-excl", None)
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            target = {e["name"]: e for e in networking_audit.collect_fleet()["clusters"]}["project/svc"]
+        self.assertIn("pay-1", target["limitations"])
+        self.assertNotIn("secret-excl", target["limitations"])
+
+    def test_an_install_with_no_declared_scope_gets_no_undeclared_host_line(self):
+        cluster = {"name": "pay-1", "location": "us-central1", "networkConfig": {"network": "projects/other-host/global/networks/shared"}}
+        per_project = {"svc": project_answers(**{"clusters list": [cluster]})}
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set(None, None)
+        with patch.object(networking_audit, "get_target_projects", return_value=["svc"]), \
+                patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            target = {e["name"]: e for e in networking_audit.collect_fleet()["clusters"]}["project/svc"]
+        self.assertNotIn("did not read", target.get("limitations", ""))
+
+    def test_without_the_flag_the_host_is_not_read(self):
+        calls = []
+        by_name = self.run_fleet(None, self.host_fleet(), calls)
+        self.assertNotIn("project/host", by_name)
+        self.assertFalse([c for c in calls if networking_audit.project_flag_value(c) == "host"])
+
+    def test_a_cluster_on_an_undeclared_host_is_named_in_a_limitation(self):
+        cluster = {
+            "name": "pay-1",
+            "location": "us-central1",
+            "networkConfig": {"network": "projects/other-host/global/networks/shared", "subnetwork": "projects/other-host/regions/us-central1/subnetworks/s"},
+        }
+        per_project = {"svc": project_answers(**{"clusters list": [cluster]})}
+        target = self.run_fleet(None, per_project)["project/svc"]
+        self.assertIn(
+            networking_audit.UNDECLARED_NETWORK_HOST_LIMITATION.format(count=1, host="other-host", clusters="pay-1"),
+            target["limitations"],
+        )
+        # Declared, the host is read rather than named.
+        per_project["other-host"] = project_answers()
+        target = self.run_fleet("other-host", per_project)["project/svc"]
+        self.assertNotIn("does not declare", target.get("limitations", ""))
 
 
 if __name__ == "__main__":
