@@ -1624,6 +1624,175 @@ automerge:
         self.assertEqual(r_bad["risk_label"], "risk:unknown")
         self.assertEqual(self.forge.proposals[151]["labels"], ["risk:unknown"])
 
+    def _seed_okf_on_main(self, rel_path: str, content: str, msg: str) -> None:
+        subprocess.run(["git", "checkout", "-q", "main"], cwd=self.work, check=True)
+        target = self.work / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "add", rel_path], cwd=self.work, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", msg], cwd=self.work, check=True)
+        subprocess.run(["git", "push", "-q", "origin", "main"], cwd=self.work, check=True)
+        self.main_sha = self._rev("HEAD")
+
+    def test_okf_warn_holds_back_risk_automerge_label_and_status(self) -> None:
+        """OKF `severity: warn` allows PR creation but holds back auto-merge label and status."""
+        self._seed_okf_on_main(
+            "knowledge/decisions/DEC-2026-091-replicas-warn.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-091\n"
+            "title: Warn when web replicas is below 5\n"
+            "status: active\n"
+            "date: 2026-11-20\n"
+            "scope:\n"
+            "  paths:\n"
+            "    - clusters/test-c1/web.yaml\n"
+            "guard:\n"
+            "  rule: Keep web replicas >= 5.\n"
+            "  severity: warn\n"
+            "  expect:\n"
+            "    file: clusters/test-c1/web.yaml\n"
+            "    path: spec.replicas\n"
+            "    op: \">=\"\n"
+            "    value: 5\n"
+            "---\n\nDouble-check replica count before merging.\n",
+            "add warn okf decision on test-c1 web",
+        )
+        # Low-risk non-disruptive replica bump to 4: violates DEC-2026-091 (warn, < 5)
+        sha = self._push_branch(
+            "platform-agent/okf-warn-replicas",
+            {"clusters/test-c1/web.yaml": DEPLOY_V1.replace("replicas: 3", "replicas: 4")},
+        )
+        broker = self._make_broker(switch="on", auto_label_risk=True)
+        with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+            # Opening the PR still succeeds under severity: warn, while holding back auto-merge.
+            created = broker.proposal_create(
+                {
+                    "repository": "acme/infra",
+                    "title": "bump replicas to 4",
+                    "body": "replica scaling update",
+                    "source": "platform-agent/okf-warn-replicas",
+                    "target": "main",
+                }
+            )
+            num = created["proposal"]["number"]
+            self.assertFalse(created["risk"]["labelled"])
+            self.assertIn("DEC-2026-091", created["risk"]["reason"])
+            self.assertEqual(self.forge.proposals[num]["labels"], ["risk:low"])
+            am_state, am_desc = self.forge.statuses[(sha, vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT)]
+            self.assertEqual(am_state, "pending")
+            self.assertIn("held:", am_desc)
+            self.assertIn("DEC-2026-091", am_desc)
+
+            cls_res = broker.proposal_classify_risk(
+                {"repository": "acme/infra", "number": num, "expected_head_sha": sha}
+            )
+            self.assertEqual(cls_res["risk_level"], "low")
+            self.assertFalse(cls_res["automerge"]["eligible_for_automerge"])
+            self.assertIsNone(cls_res["automerge"]["would_label"])
+            self.assertIn("DEC-2026-091", cls_res["automerge"]["reason"])
+            self.assertIn("Decision Memory warn finding", cls_res["automerge"]["reason"])
+
+            lbl_res = self._risk_label(broker, num)
+            self.assertEqual(lbl_res["risk_level"], "low")
+            self.assertEqual(lbl_res["risk_label"], "risk:low")
+            self.assertFalse(lbl_res["labelled"])
+            self.assertIsNone(lbl_res["label"])
+            self.assertIn("DEC-2026-091", lbl_res["reason"])
+            self.assertEqual(self.forge.proposals[num]["labels"], ["risk:low"])
+            self.assertIn((sha, vcs_broker.RISK_VERDICT_STATUS_CONTEXT), self.forge.statuses)
+            am_state, am_desc = self.forge.statuses[(sha, vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT)]
+            self.assertEqual(am_state, "pending")
+            self.assertIn("held:", am_desc)
+            self.assertIn("DEC-2026-091", am_desc)
+
+            # proposal_practice_label fallback must also hold back & strip any carried label
+            self.forge.proposals[num]["labels"] = ["risk:low", automerge_eligibility.AUTOMERGE_LABEL]
+            prac_res = broker.proposal_practice_label({"repository": "acme/infra", "number": num})
+            self.assertFalse(prac_res["labelled"])
+            self.assertIsNone(prac_res["label"])
+            self.assertIn("DEC-2026-091", prac_res["reason"])
+            self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[num]["labels"])
+
+    def test_okf_consistent_guard_allows_risk_automerge_normally(self) -> None:
+        """A satisfied (`consistent`) OKF `severity: warn` guard does NOT hold back auto-merge."""
+        self._seed_okf_on_main(
+            "knowledge/decisions/DEC-2026-092-replicas-ok.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-092\n"
+            "title: Warn when web replicas is below 4\n"
+            "status: active\n"
+            "date: 2026-11-20\n"
+            "scope:\n"
+            "  paths:\n"
+            "    - clusters/test-c1/web.yaml\n"
+            "guard:\n"
+            "  rule: Keep web replicas >= 4.\n"
+            "  severity: warn\n"
+            "  expect:\n"
+            "    file: clusters/test-c1/web.yaml\n"
+            "    path: spec.replicas\n"
+            "    op: \">=\"\n"
+            "    value: 4\n"
+            "---\n\nCompliant at >= 4.\n",
+            "add warn okf decision satisfied at 4 replicas",
+        )
+        sha = self._push_branch(
+            "platform-agent/okf-ok-replicas",
+            {"clusters/test-c1/web.yaml": DEPLOY_V1.replace("replicas: 3", "replicas: 5")},
+        )
+        self.forge.proposals[161] = {
+            "number": 161, "state": "open", "author": "kube-agents-bot",
+            "source": "platform-agent/okf-ok-replicas", "sourceRepo": "acme/infra",
+            "sourceRevision": sha, "target": "main", "labels": [],
+        }
+        broker = self._make_broker(switch="on")
+        with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+            lbl_res = self._risk_label(broker, 161)
+            self.assertTrue(lbl_res["labelled"])
+            self.assertEqual(lbl_res["label"], automerge_eligibility.AUTOMERGE_LABEL)
+            self.assertIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[161]["labels"])
+            am_state, _ = self.forge.statuses[(sha, vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT)]
+            self.assertEqual(am_state, "success")
+
+    def test_okf_malformed_record_fails_closed_for_risk_automerge(self) -> None:
+        """A malformed active OKF record on main fails closed and holds back auto-merge."""
+        self._seed_okf_on_main(
+            "knowledge/decisions/DEC-2026-093-bad.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-093\n"
+            "title: Broken active guard\n"
+            "status: active\n"
+            "scope:\n"
+            "  paths:\n"
+            "    - clusters/test-c1/web.yaml\n"
+            "guard:\n"
+            "  severity: invalid-level\n"
+            "---\n\nMalformed.\n",
+            "add malformed active okf decision",
+        )
+        sha = self._push_branch(
+            "platform-agent/okf-err-replicas",
+            {"clusters/test-c1/web.yaml": DEPLOY_V1.replace("replicas: 3", "replicas: 4")},
+        )
+        self.forge.proposals[162] = {
+            "number": 162, "state": "open", "author": "kube-agents-bot",
+            "source": "platform-agent/okf-err-replicas", "sourceRepo": "acme/infra",
+            "sourceRevision": sha, "target": "main", "labels": [],
+        }
+        broker = self._make_broker(switch="on")
+        with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+            lbl_res = self._risk_label(broker, 162)
+            self.assertFalse(lbl_res["labelled"])
+            self.assertIsNone(lbl_res["label"])
+            self.assertEqual(lbl_res["reason"], vcs_broker.DECISION_MEMORY_HOLDBACK_ERROR_REASON)
+            self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[162]["labels"])
+            am_state, am_desc = self.forge.statuses[(sha, vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT)]
+            self.assertEqual(am_state, "pending")
+            self.assertIn("held:", am_desc)
+
 
 class CommitStatusForgeTests(unittest.TestCase):
     """Verify broker-internal `commit_status_set` across forge providers via the public `providers` surface."""
