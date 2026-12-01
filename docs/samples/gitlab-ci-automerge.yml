@@ -10,6 +10,11 @@
 #   GitLab MR pipelines execute `.gitlab-ci.yml` from the MR source branch, so
 #   any branch pusher could edit `.gitlab-ci.yml` to bypass checks and read an
 #   unprotected token.
+# - Scope `GITLAB_AUTOMERGE_TOKEN` to the `automerge` environment (not `All`).
+#   Hosting the CI file externally protects the pipeline definition, not what
+#   `validate-manifests` runs: an unprotected variable scoped to `All`
+#   environments is exposed to every job, so MR-controlled scripts or
+#   Helm/Kustomize plugins run during validation could exfiltrate the token.
 #
 # Why commit status instead of MR labels:
 # - On GitLab, any commenter or MR description can apply labels via `/label`
@@ -26,13 +31,17 @@
 #
 # Required CI/CD variables on the dedicated dev/test project
 # (Settings -> CI/CD -> Variables):
-# - GITLAB_AUTOMERGE_TOKEN (Masked): Project Access Token on THIS project only,
-#   Maintainer role, `api` scope. Keep it separate from kube-agents' own
-#   Developer token so kube-agents still cannot merge its own MRs.
+# - GITLAB_AUTOMERGE_TOKEN (Masked, Environment scope: `automerge`): Project
+#   Access Token on THIS project only, Maintainer role, `api` scope. Keep it
+#   separate from kube-agents' own Developer token so kube-agents still cannot
+#   merge its own MRs.
 #   Note: `platform-agent/*` branches must stay unprotected so kube-agents can
 #   push to them, so this variable cannot be marked Protected for MR pipelines.
-#   Use this pipeline only in a dedicated non-production (dev/test) project and
-#   host the CI config externally as noted above.
+#   Scoping it to the `automerge` environment ensures earlier validation jobs
+#   never receive the token; only `kube-agents-automerge` declares
+#   `environment: automerge`. Use this pipeline only in a dedicated
+#   non-production (dev/test) project and host the CI config externally as
+#   noted above.
 # - KUBE_AGENTS_BOT_USERNAME: GitLab username of kube-agents' forge token
 #   (check with `GET /api/v4/user` using kube-agents' token).
 # - KUBE_AGENTS_GIT_EMAILS (optional): Comma-separated git author/committer
@@ -69,6 +78,9 @@ validate-manifests:
 
 kube-agents-automerge:
   stage: automerge
+  # Only this job declares `environment: automerge` so validation jobs cannot
+  # read the environment-scoped GITLAB_AUTOMERGE_TOKEN.
+  environment: automerge
   # Replace with an approved internal image that ships curl and jq if your
   # runners cannot pull from Docker Hub.
   image: alpine:3.21
@@ -89,7 +101,7 @@ kube-agents-automerge:
     - |
       set -eu
 
-      : "${GITLAB_AUTOMERGE_TOKEN:?Set masked CI/CD variable GITLAB_AUTOMERGE_TOKEN}"
+      : "${GITLAB_AUTOMERGE_TOKEN:?Set masked CI/CD variable GITLAB_AUTOMERGE_TOKEN (environment scope: automerge)}"
       : "${KUBE_AGENTS_BOT_USERNAME:?Set CI/CD variable KUBE_AGENTS_BOT_USERNAME}"
 
       # Pass the token via a private JSON-escaped curl config file so it never
@@ -216,9 +228,19 @@ kube-agents-automerge:
         exit 1
       fi
 
-      # 4. Refuse unattended merge if any changed path touches .kube-agents/
-      # or GitLab CI configuration. Fall back to omitting `per_page` on
-      # GitLab 16.11, where `/diffs?per_page=...` returns HTTP 500.
+      # 4. Refuse unattended merge if GitLab truncated the diff list (for
+      # example `changes_count: "24+"`, where `/diffs` drops files without
+      # paginating) or if any changed path touches .kube-agents/ or GitLab CI
+      # configuration. Fall back to omitting `per_page` on GitLab 16.11, where
+      # `/diffs?per_page=...` returns HTTP 500.
+      MR_CHANGES_COUNT="$(printf '%s' "$MR_JSON" | jq -r '.changes_count // "" | tostring')"
+      case "$MR_CHANGES_COUNT" in
+        "" | *+)
+          echo "Refusing auto-merge: MR !${MR_IID} diff list is incomplete or truncated (changes_count=${MR_CHANGES_COUNT:-empty})." >&2
+          exit 1
+          ;;
+      esac
+
       if ! DIFFS_JSON="$(curl -fsS -K "$CURL_CFG" -D "$HDR_OUT" \
         "${API}/merge_requests/${MR_IID}/diffs?per_page=100" 2>/dev/null)"; then
         DIFFS_JSON="$(curl -fsS -K "$CURL_CFG" -D "$HDR_OUT" \

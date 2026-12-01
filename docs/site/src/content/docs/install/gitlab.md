@@ -602,7 +602,7 @@ The repository includes a reference pipeline at [`docs/samples/gitlab-ci-automer
 
 Configure three CI/CD variables on that dedicated non-production project:
 
-- `GITLAB_AUTOMERGE_TOKEN` (Masked): a Project Access Token scoped only to that project, with the Maintainer role and `api` scope. Keep it separate from kube-agents' Developer token. Because `platform-agent/*` branches must stay unprotected so kube-agents can push to them, do not mark this variable Protected.
+- `GITLAB_AUTOMERGE_TOKEN` (Masked, Environment scope: `automerge`): a Project Access Token scoped only to that project, with the Maintainer role and `api` scope. Keep it separate from kube-agents' Developer token. Do not mark it Protected because `platform-agent/*` branches must stay unprotected for kube-agents to push. Scope it to environment `automerge` (not `All`) so validation jobs running merge-request code or plugins cannot read the token; only `kube-agents-automerge` declares `environment: automerge`.
 - `KUBE_AGENTS_BOT_USERNAME`: the GitLab username returned by `GET /api/v4/user` for kube-agents' token.
 - `KUBE_AGENTS_GIT_EMAILS`: optional comma-separated override if you changed `CREDENTIAL_PROXY_GIT_AUTHOR_EMAIL` (`platform-agent@kube-agents.invalid`) or `KUBE_AGENTS_VCS_AUTHOR_EMAIL` (`kube-agents@users.noreply.invalid`).
 
