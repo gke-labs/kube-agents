@@ -14,9 +14,10 @@ and cannot import the Go package. So this is a second implementation of
     TestCredentialProxyFixtures -update-proxy-fixtures`` regenerates them) and
     verified again here by ``test_task_credential.py``, so the two verifiers
     are held to one verdict per token.
-  * ``target`` is required except on a report credential (a proxy credential
-    with no target confines nothing; see REPORT_TIER), and Go holds the same
-    rule, so the dispatcher never mints one this refuses.
+  * ``target`` is required except on a report credential and a claims-only one
+    (a proxy credential with no target confines nothing; see REPORT_TIER and
+    ``TaskClaims.claims_only``), and Go holds the same rule, so the dispatcher
+    never mints one this refuses.
   * Where this is stricter it says so: base64url must be canonical, the header
     must carry exactly ``typ`` and ``alg``, and a JSON ``null`` is refused where
     Go would read the zero value (a null target included). Each of those is a
@@ -108,7 +109,8 @@ NATS_CLAIMS = frozenset({
 })
 # Every nats key but target, trigger, permits and the run claims is required. Permits is
 # taskcred's Permits, which Mint omits when there is none (#3993). Target may be
-# absent only on a report credential (below), in Go as here. Trigger is optional
+# absent only on a report credential (below) or a claims-only one
+# (``TaskClaims.claims_only``), in Go as here. Trigger is optional
 # in both, except beside PERMIT_VCS_UNATTENDED_WRITE.
 NATS_REQUIRED = frozenset({"type", "version", "task", "profile", "tier", "pod", "pod_uid"})
 # A report credential (#5619): a proxy credential with no target, which only an
@@ -116,6 +118,8 @@ NATS_REQUIRED = frozenset({"type", "version", "task", "profile", "tier", "pod", 
 # cluster, so it confines nothing; the broker admits it to the audit-report
 # routes alone (credential_proxy.REPORT_CREDENTIAL_ROUTES) and refuses it on
 # every other route, /v1/exec and the relays included. capability.TierUnattended.
+# A claims-only credential (#5624), the other shape with no target, is never at
+# this tier.
 REPORT_TIER = "unattended"
 TARGET_CLAIMS = frozenset({"project", "location", "cluster"})
 TRIGGER_CLAIMS = frozenset({"name", "origin", "stream", "script"})
@@ -240,7 +244,8 @@ class TaskClaims:
     issued_at: int
     jti: str
     issuer: str
-    # None only on a report credential: see REPORT_TIER and ``report_only``.
+    # None only on a report or claims-only credential: see ``report_only`` and
+    # ``claims_only``.
     target: TaskTarget | None
     # The unattended trigger that started the task, when one did (#4685).
     trigger: TaskTrigger | None = None
@@ -256,8 +261,33 @@ class TaskClaims:
 
     @property
     def report_only(self) -> bool:
-        """True for a report credential: no target, so no cluster to confine to."""
-        return self.target is None
+        """True for a report credential (#5619, taskcred's ReportOnly).
+
+        No target, at REPORT_TIER, started by a trigger: it confines no
+        cluster, and the broker holds it to the audit-report routes.
+        """
+        return self.target is None and self.tier == REPORT_TIER and self.trigger is not None
+
+    @property
+    def claims_only(self) -> bool:
+        """True for a claims-only credential (#5624, taskcred's ClaimsOnly).
+
+        No target, a requester and interactive, and no permit, trigger or
+        scheduled run, at any tier but REPORT_TIER: a person's own turn's run
+        claims and nothing else. It confines no cluster and grants nothing;
+        the broker treats its holder as a pod with no task, bound to its pod,
+        UID, profile and tier. Stated in full, as in Go, so a later change to
+        the run-claims rules cannot widen what may omit a target.
+        """
+        return (
+            self.target is None
+            and self.requester is not None
+            and self.interactive
+            and not self.permits
+            and self.trigger is None
+            and self.scheduled_run is None
+            and self.tier != REPORT_TIER
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -561,12 +591,6 @@ def verify(
             raise TaskCredentialError("task credential target is not an object")
         _exact_keys(target_claim, TARGET_CLAIMS, TARGET_CLAIMS, "nats.target")
     trigger = _trigger(nats["trigger"]) if "trigger" in nats else None
-    # Only a report credential omits the target: an unattended task that a
-    # trigger started. Anything else with no target is refused as before.
-    if target_claim is None and (_string(nats, "tier", "nats") != REPORT_TIER or trigger is None):
-        raise TaskCredentialError(
-            "task credential names no target; only an unattended task started by a trigger may omit it"
-        )
 
     audience = claims["aud"]
     # taskcred's rule for permits, stated here although the audience check
@@ -594,6 +618,26 @@ def verify(
     requester, interactive, scheduled_run = _run_claims(nats, trigger)
     if type(audience) is not str or audience != AUDIENCE:
         raise TaskCredentialError(f"task credential is not for {AUDIENCE!r}")
+    # Only two shapes omit the target, taskcred's ReportOnly and ClaimsOnly: a
+    # report credential (an unattended task that a trigger started) and a
+    # claims-only one (a requester, interactive, and nothing else, at any tier
+    # but REPORT_TIER). Anything else with no target is refused as before.
+    if target_claim is None:
+        tier = _string(nats, "tier", "nats")
+        report = tier == REPORT_TIER and trigger is not None
+        claims_only = (
+            requester is not None
+            and interactive
+            and not permits
+            and trigger is None
+            and scheduled_run is None
+            and tier != REPORT_TIER
+        )
+        if not report and not claims_only:
+            raise TaskCredentialError(
+                "task credential names no target; only an unattended task started by a trigger, "
+                "or an interactive one naming its requester and nothing else, may omit it"
+            )
 
     if "name" in claims:
         _string(claims, "name", "payload")
