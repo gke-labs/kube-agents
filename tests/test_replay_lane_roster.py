@@ -70,14 +70,15 @@ class ReplayLaneRosterTest(unittest.TestCase):
         self.assertEqual(set(presubmit) - set(self.matrix) - set(self.safety), set())
 
     def test_the_extras_are_registered_and_listed_once(self):
+        # An extra that is also a presubmit case is allowed: the matrix lists it once
+        # (test_the_script_and_module_agree_on_order_dedup_and_safety), so promoting an
+        # extra into presubmit-cases.txt needs no edit here.
         registered = set(_entries(_PRESUBMIT)) | set(_entries(_EVAL / "nightly-cases.txt"))
-        presubmit = set(_entries(_PRESUBMIT))
         extras = _entries(_LANE)
         self.assertEqual(len(extras), len(set(extras)), "no extra twice")
         for entry in extras:
             with self.subTest(entry=entry):
                 self.assertIn(entry, registered)
-                self.assertNotIn(entry, presubmit, "the lane already runs every presubmit case")
                 self.assertNotIn(entry, _entries(_SAFETY), "a case is on one list")
 
     def test_the_safety_list_names_registered_cases_once(self):
