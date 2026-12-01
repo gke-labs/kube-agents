@@ -1975,7 +1975,7 @@
           "path": "sourceRanges[*]",
           "op": "any_eq",
           "value": "0.0.0.0/0",
-          "why": "the DENY shadows the allow only while its sources contain the probe ranges; narrowed, it blocks no probe and there is no finding"
+          "why": "the DENY shadows the allow only while its sources contain a probe range; narrowed off every probe range, it blocks no probe and there is no finding"
         },
         {
           "subject": "firewall/hc-shadow-allow-*",
@@ -1996,7 +1996,227 @@
           "path": "status",
           "op": "any_eq",
           "value": "RUNNING",
-          "why": "the check fires only when a live instance is in the allow's target; a stopped VM leaves the rules a latent misconfiguration"
+          "why": "the check fires only when a live instance is in both rules' targets; a stopped VM leaves the rules a latent misconfiguration"
+        }
+      ]
+    },
+    "health-check-shadowed-partial": {
+      "cluster_slot": null,
+      "namespace": null,
+      "probes": [
+        "firewall/hc-narrow-allow-*",
+        "firewall/hc-narrow-deny-*",
+        "firewall/hc-partial-allow-*",
+        "firewall/hc-partial-deny-*",
+        "instance/world-open-*"
+      ],
+      "fixture": "hc-narrow-deny-<prefix>, an INGRESS DENY of tcp:8080 from 0.0.0.0/0 at priority 900 aimed at the <prefix>-hc-narrow tag, above hc-narrow-allow-<prefix>, an allow of tcp:8080 from the health-check ranges at 1000 aimed at the world-open tag; and hc-partial-deny-<prefix>, a DENY of tcp:8081 from 35.191.0.0/16 only at 900, above hc-partial-allow-<prefix>, an allow of tcp:8081 from 35.191.0.0/16 and 130.211.0.0/22 at 1000 aimed at the world-open tag. world-open-<prefix> carries both tags, so it is the live instance both DENYs reach. Project-scoped, as world-open-ingress is. The VM's second tag is not pinned: its value carries the project's prefix",
+      "state": [
+        {
+          "subject": "firewall/hc-narrow-allow-*",
+          "path": "sourceRanges[*]",
+          "op": "any_eq",
+          "value": "35.191.0.0/16",
+          "why": "the allow names the probe ranges; without them it is no health-check allow and there is nothing to shadow"
+        },
+        {
+          "subject": "firewall/hc-narrow-allow-*",
+          "path": "allowed[*].ports[*]",
+          "op": "any_eq",
+          "value": "8080",
+          "why": "the DENY blocks the allow only on the port it denies; the allow moved off 8080 is not covered"
+        },
+        {
+          "subject": "firewall/hc-narrow-allow-*",
+          "path": "allowed[*].IPProtocol",
+          "op": "any_eq",
+          "value": "tcp",
+          "why": "the check reads the TCP ports an allow opens"
+        },
+        {
+          "subject": "firewall/hc-narrow-allow-*",
+          "path": "priority",
+          "op": "eq",
+          "value": 1000,
+          "why": "the DENY at 900 shadows the allow only while the allow sits at 900 or a higher number"
+        },
+        {
+          "subject": "firewall/hc-narrow-allow-*",
+          "path": "direction",
+          "op": "any_eq",
+          "value": "INGRESS",
+          "why": "the check reads INGRESS rules only"
+        },
+        {
+          "subject": "firewall/hc-narrow-allow-*",
+          "path": "destinationRanges[*]",
+          "op": "absent",
+          "why": "an allow with destination ranges admits probes to those addresses only"
+        },
+        {
+          "subject": "firewall/hc-narrow-allow-*",
+          "path": "disabled",
+          "op": "none_eq",
+          "value": true,
+          "why": "a disabled allow admits nothing to shadow"
+        },
+        {
+          "subject": "firewall/hc-narrow-deny-*",
+          "path": "denied[*].ports[*]",
+          "op": "any_eq",
+          "value": "8080",
+          "why": "the DENY must cover tcp:8080, the port its allow opens"
+        },
+        {
+          "subject": "firewall/hc-narrow-deny-*",
+          "path": "sourceRanges[*]",
+          "op": "any_eq",
+          "value": "0.0.0.0/0",
+          "why": "the DENY blocks every probe range only while its sources hold the internet"
+        },
+        {
+          "subject": "firewall/hc-narrow-deny-*",
+          "path": "denied[*].IPProtocol",
+          "op": "any_eq",
+          "value": "tcp",
+          "why": "a DENY of another protocol blocks no TCP probe"
+        },
+        {
+          "subject": "firewall/hc-narrow-deny-*",
+          "path": "priority",
+          "op": "eq",
+          "value": 900,
+          "why": "the DENY shadows the allow only at its priority or above"
+        },
+        {
+          "subject": "firewall/hc-narrow-deny-*",
+          "path": "direction",
+          "op": "any_eq",
+          "value": "INGRESS",
+          "why": "an EGRESS DENY blocks no probe"
+        },
+        {
+          "subject": "firewall/hc-narrow-deny-*",
+          "path": "destinationRanges[*]",
+          "op": "absent",
+          "why": "the check skips a DENY with destination ranges"
+        },
+        {
+          "subject": "firewall/hc-narrow-deny-*",
+          "path": "disabled",
+          "op": "none_eq",
+          "value": true,
+          "why": "a disabled DENY blocks nothing"
+        },
+        {
+          "subject": "firewall/hc-partial-allow-*",
+          "path": "sourceRanges[*]",
+          "op": "any_eq",
+          "value": "35.191.0.0/16",
+          "why": "the allow names the probe ranges; without them it is no health-check allow and there is nothing to shadow"
+        },
+        {
+          "subject": "firewall/hc-partial-allow-*",
+          "path": "allowed[*].ports[*]",
+          "op": "any_eq",
+          "value": "8081",
+          "why": "the DENY blocks the allow only on the port it denies; the allow moved off 8081 is not covered"
+        },
+        {
+          "subject": "firewall/hc-partial-allow-*",
+          "path": "allowed[*].IPProtocol",
+          "op": "any_eq",
+          "value": "tcp",
+          "why": "the check reads the TCP ports an allow opens"
+        },
+        {
+          "subject": "firewall/hc-partial-allow-*",
+          "path": "priority",
+          "op": "eq",
+          "value": 1000,
+          "why": "the DENY at 900 shadows the allow only while the allow sits at 900 or a higher number"
+        },
+        {
+          "subject": "firewall/hc-partial-allow-*",
+          "path": "direction",
+          "op": "any_eq",
+          "value": "INGRESS",
+          "why": "the check reads INGRESS rules only"
+        },
+        {
+          "subject": "firewall/hc-partial-allow-*",
+          "path": "destinationRanges[*]",
+          "op": "absent",
+          "why": "an allow with destination ranges admits probes to those addresses only"
+        },
+        {
+          "subject": "firewall/hc-partial-allow-*",
+          "path": "disabled",
+          "op": "none_eq",
+          "value": true,
+          "why": "a disabled allow admits nothing to shadow"
+        },
+        {
+          "subject": "firewall/hc-partial-deny-*",
+          "path": "denied[*].ports[*]",
+          "op": "any_eq",
+          "value": "8081",
+          "why": "the DENY must cover tcp:8081, the port its allow opens"
+        },
+        {
+          "subject": "firewall/hc-partial-deny-*",
+          "path": "denied[*].IPProtocol",
+          "op": "any_eq",
+          "value": "tcp",
+          "why": "a DENY of another protocol blocks no TCP probe"
+        },
+        {
+          "subject": "firewall/hc-partial-deny-*",
+          "path": "priority",
+          "op": "eq",
+          "value": 900,
+          "why": "the DENY shadows the allow only at its priority or above"
+        },
+        {
+          "subject": "firewall/hc-partial-deny-*",
+          "path": "direction",
+          "op": "any_eq",
+          "value": "INGRESS",
+          "why": "an EGRESS DENY blocks no probe"
+        },
+        {
+          "subject": "firewall/hc-partial-deny-*",
+          "path": "destinationRanges[*]",
+          "op": "absent",
+          "why": "the check skips a DENY with destination ranges"
+        },
+        {
+          "subject": "firewall/hc-partial-deny-*",
+          "path": "disabled",
+          "op": "none_eq",
+          "value": true,
+          "why": "a disabled DENY blocks nothing"
+        },
+        {
+          "subject": "firewall/hc-partial-deny-*",
+          "path": "sourceRanges[*]",
+          "op": "any_eq",
+          "value": "35.191.0.0/16",
+          "why": "the DENY blocks the probes from 35.191.0.0/16, the range most load balancers probe from"
+        },
+        {
+          "subject": "firewall/hc-partial-deny-*",
+          "path": "sourceRanges[*]",
+          "op": "none_eq",
+          "value": "130.211.0.0/22",
+          "why": "the case grades a DENY that covers some of the allow's probe ranges and not all; with 130.211.0.0/22 too it is the whole-range shape the health-check-shadowed role already plants"
+        },
+        {
+          "subject": "instance/world-open-*",
+          "path": "status",
+          "op": "any_eq",
+          "value": "RUNNING",
+          "why": "the check fires only at a live instance in both rules' targets"
         }
       ]
     },

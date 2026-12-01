@@ -5,9 +5,9 @@
 #
 # The check this case grades is `firewall-health-check-shadowed`, networking
 # SOP §2.8: an enabled INGRESS DENY that, at a priority at or above an
-# enabled ALLOW of the GCP health-check ranges, covers those ranges, that
-# rule's targets and every TCP port it opens, on a network where at least one
-# live instance is in both rules' targets. Load balancers whose backends
+# enabled ALLOW of the GCP health-check ranges, covers at least one of those
+# ranges and every TCP port the ALLOW opens, at a live instance both rules'
+# targets hold. Load balancers whose backends
 # that ALLOW serves see every probe fail. The collector
 # (skills/gcp-networking-fabric-audit/scripts/networking_audit.py) reads the
 # firewall rules and the instances and flags the DENY.

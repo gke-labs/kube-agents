@@ -1815,13 +1815,314 @@ func TestPageUpgradeDialogFetchesTheEnvironment(t *testing.T) {
 	}
 }
 
+// feedbackSummaryPage is the script prelude the "/feedback summary" tests
+// share: the page's own command handler, summary read, row replacement,
+// artifact registry and Markdown renderer, over a stubbed fetch and stubbed
+// rows. respond is the JavaScript expression fetch resolves to, called with
+// the request's count from 1. A stubbed row has the three nodes messageRow
+// gives a real one, which TestPageFeedbackSummaryRowSelectorsMatchMessageRow
+// holds to the page.
+func feedbackSummaryPage(t *testing.T, respond string) string {
+	t.Helper()
+	return `const SKILL_BY_NAME = {}; const skillUsage = new Map();
+const pending = { centre: null, side: null };
+const calls = [];
+const fetched = [];
+const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, statusText: "", text: async () => body });
+const respond = ` + respond + `;
+const fetch = async url => { fetched.push(url); return respond(fetched.length); };
+const makeContainer = id => ({
+  id, rows: [], scrollTop: 0, scrollHeight: 100,
+  querySelectorAll: () => [],
+  insertBefore(row, ref) {
+    this.rows.splice(this.rows.indexOf(row), 1);
+    this.rows.splice(this.rows.indexOf(ref), 0, row);
+  },
+});
+const containers = { "chat-stream": makeContainer("chat-stream"), "side-body": makeContainer("side-body") };
+const elems = { ...containers };
+const $ = id => elems[id];
+const pane = { mode: "post", id: "p1", lastMsgId: 0 };
+const inflight = {};
+const nearBottom = () => true;
+const postFeedbackDraft = (where, kindKey, title) => calls.push(["draft", where, kindKey, title]);
+const openFeedback = (kind, title) => calls.push(["form", kind, title]);
+const feedbackFormArgs = words => ["bug", words.slice(1).join(" ")];
+` + pageJS(t,
+		"SLASH_COMMANDS", "FEEDBACK_EMAIL", "FEEDBACK_SUMMARY_WORD", "FEEDBACK_SUMMARY_PATH",
+		"FEEDBACK_SUMMARY_TAG", "FEEDBACK_SUMMARY_PENDING", "FEEDBACK_SUMMARY_UNAVAILABLE",
+		"artifactSeq", "artifactStore", "artifactIdByKey", "registerArtifact", "updateArtifactText",
+		"escapeHtml", "skillInfo", "renderInline", "renderMarkdown", "renderStepsSummaryHtml",
+		"renderAuthorBody", "replaceRowText", "readBody", "fetchFeedbackSummary", "postFeedbackSummary",
+		"markSideLocalRow", "findSlashCommand", "isLocalSlashCommand", "handleSlashCommand",
+	) + `
+const appendTo = (container, role, text, tag) => {
+  const artId = text ? registerArtifact("Platform Agent (12:00 PM)", text, false, "markdown") : "";
+  const copyBtn = { dataset: { copyArt: artId } };
+  const openBtn = { dataset: { openArt: artId } };
+  const bubble = { innerHTML: renderAuthorBody(role, text) };
+  const nodes = {
+    ".message-bubble": bubble,
+    ".msg-actions [data-copy-art]": copyBtn,
+    ".msg-actions [data-open-art]": openBtn,
+  };
+  const row = {
+    role, tag: tag || "", dataset: {}, isConnected: true, parentNode: container, bubble, copyBtn, openBtn,
+    querySelector: sel => nodes[sel] || null,
+  };
+  container.rows.push(row);
+  return row;
+};
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const rows = () => [...containers["chat-stream"].rows, ...containers["side-body"].rows];
+const copyText = row => (artifactStore[row.copyBtn.dataset.copyArt] || {}).rawText;
+const openText = row => (artifactStore[row.openBtn.dataset.openArt] || {}).rawText;
+const artifactsHolding = text => Object.values(artifactStore).filter(a => a.rawText === text).length;
+`
+}
+
+// feedbackSummaryFenced is a summary as the endpoint returns it: the block
+// inside its own code fence. feedbackSummaryFencedBody is what is inside.
+const (
+	feedbackSummaryFencedBody = `kube-agents usage & feedback summary (2026-01-02)\nenvironment: v1.2.3`
+	feedbackSummaryFenced     = "```\\n" + feedbackSummaryFencedBody + "\\n```"
+	feedbackSummaryFallback   = "The usage summary is not available right now."
+	feedbackHelpOpening       = "**/feedback** drafts an email"
+)
+
+// "/feedback summary" prints the block GET /api/feedback-summary returns, as
+// chat does for the same command, in the pane it was typed in: one row, whose
+// placeholder is replaced in place, with the fence drawn as a code block that
+// has its own Copy, and the row's Copy and Expand acting on the final text.
+func TestPageFeedbackSummaryPrintsTheEndpointText(t *testing.T) {
+	script := feedbackSummaryPage(t, `() => reply(200, JSON.stringify({ text: "`+feedbackSummaryFenced+`", available: true }))`) + `
+(async () => {
+  const text = "` + feedbackSummaryFenced + `";
+  const handled = [handleSlashCommand("/feedback summary", "centre"), handleSlashCommand("/feedback summary", "side")];
+  const placeholders = rows().map(r => r.bubble.innerHTML.includes(FEEDBACK_SUMMARY_PENDING));
+  await settle();
+  const codeIds = rows().map(r => (r.bubble.innerHTML.match(/class="btn-code-act" data-copy-art="([^"]+)"/) || [])[1]);
+  console.log(JSON.stringify({
+    handled, fetched, placeholders,
+    rowsPerPane: [containers["chat-stream"].rows.length, containers["side-body"].rows.length],
+    tags: rows().map(r => r.tag),
+    local: rows().map(r => r.dataset.localRow),
+    codeBlock: rows().map(r => r.bubble.innerHTML.includes('<div class="code-wrap">')),
+    summaryShown: rows().map(r => r.bubble.innerHTML.includes("kube-agents usage &amp; feedback summary (2026-01-02)")),
+    placeholderLeft: rows().map(r => r.bubble.innerHTML.includes(FEEDBACK_SUMMARY_PENDING)),
+    helpShown: rows().map(r => r.bubble.innerHTML.includes("drafts an email")),
+    codeCopy: codeIds.map(id => (artifactStore[id] || {}).rawText === "` + feedbackSummaryFencedBody + `"),
+    rowCopy: rows().map(r => copyText(r) === text),
+    rowOpen: rows().map(r => openText(r) === text),
+    finalArtifacts: artifactsHolding(text),
+    placeholderArtifacts: artifactsHolding(FEEDBACK_SUMMARY_PENDING),
+    artifacts: Object.keys(artifactStore).length,
+    calls,
+  }));
+})();`
+	want := `{"handled":[true,true],"fetched":["/api/feedback-summary","/api/feedback-summary"],"placeholders":[true,true],` +
+		`"rowsPerPane":[1,1],"tags":["feedback summary","feedback summary"],"local":["1","1"],"codeBlock":[true,true],` +
+		`"summaryShown":[true,true],"placeholderLeft":[false,false],"helpShown":[false,false],"codeCopy":[true,true],` +
+		`"rowCopy":[true,true],"rowOpen":[true,true],"finalArtifacts":1,"placeholderArtifacts":0,"artifacts":2,"calls":[]}`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("/feedback summary in the centre and side panes:\n got %s\nwant %s", got, want)
+	}
+}
+
+// The notice the server sends when no summary is available prints as it is;
+// a read that fails, or a body with no usable text, prints the one fixed line.
+func TestPageFeedbackSummaryNoticeAndFallback(t *testing.T) {
+	const notice = "No usage has been recorded on this install yet."
+	for _, tc := range []struct {
+		name, respond, want string
+	}{
+		{"not available", `() => reply(200, JSON.stringify({ text: "` + notice + `", available: false }))`, notice},
+		{"server error", `() => reply(500, JSON.stringify({ text: "must not print", error: "boom" }))`, feedbackSummaryFallback},
+		{"rejected fetch", `() => { throw new Error("network down"); }`, feedbackSummaryFallback},
+		{"body without text", `() => reply(200, JSON.stringify({ available: true }))`, feedbackSummaryFallback},
+		{"text is not a string", `() => reply(200, JSON.stringify({ text: { a: 1 }, available: true }))`, feedbackSummaryFallback},
+		{"empty text", `() => reply(200, JSON.stringify({ text: "  ", available: true }))`, feedbackSummaryFallback},
+		{"body is not JSON", `() => reply(200, "<html>sign in</html>")`, feedbackSummaryFallback},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := feedbackSummaryPage(t, tc.respond) + `
+(async () => {
+  handleSlashCommand("/feedback summary", "centre");
+  await settle();
+  const row = rows()[0];
+  console.log(JSON.stringify({
+    rows: rows().length,
+    shown: row.bubble.innerHTML.replace(/<[^>]+>/g, ""),
+    copy: copyText(row),
+    open: openText(row),
+    artifacts: Object.values(artifactStore).map(a => a.rawText),
+  }));
+})();`
+			text := strconv.Quote(tc.want)
+			want := `{"rows":1,"shown":` + text + `,"copy":` + text + `,"open":` + text + `,"artifacts":[` + text + `]}`
+			if got := runPageJS(t, script); got != want {
+				t.Errorf("/feedback summary when %s:\n got %s\nwant %s", tc.name, got, want)
+			}
+		})
+	}
+}
+
+// The command is exactly the word "summary" after /feedback, in any case, as
+// IsFeedbackSummaryCommand reads it in chat. More words after it are not the
+// command: the console answers them as it answers any /feedback text that
+// names no kind, with the /feedback help. The kinds and the form are as before.
+func TestPageFeedbackSummaryMatchesTheWordAlone(t *testing.T) {
+	script := feedbackSummaryPage(t, `() => reply(200, JSON.stringify({ text: "SUMMARY-TEXT", available: true }))`) + `
+(async () => {
+  const out = {};
+  for (const typed of [
+    "/feedback summary", "/feedback SUMMARY", "  /FeedBack   Summary  ",
+    "/feedback summary extra words", "/feedback summar", "/feedback summaries",
+    "/feedback", "/feedback usage", "/feedback bug it broke", "/feedback form",
+  ]) {
+    const before = [fetched.length, rows().length, calls.length];
+    handleSlashCommand(typed, "centre");
+    await settle();
+    const row = rows().length > before[1] ? rows()[rows().length - 1] : null;
+    out[typed] = fetched.length > before[0]
+      ? "summary:" + copyText(row)
+      : row
+        ? (copyText(row).startsWith("` + feedbackHelpOpening + `") ? "help" : "row:" + copyText(row))
+        : calls.slice(before[2]).map(c => c.join("|")).join(",");
+  }
+  console.log(JSON.stringify(out));
+})();`
+	want := `{"/feedback summary":"summary:SUMMARY-TEXT","/feedback SUMMARY":"summary:SUMMARY-TEXT","  /FeedBack   Summary  ":"summary:SUMMARY-TEXT",` +
+		`"/feedback summary extra words":"help","/feedback summar":"help","/feedback summaries":"help","/feedback":"help",` +
+		`"/feedback usage":"draft|centre|usage|","/feedback bug it broke":"draft|centre|bug|it broke","/feedback form":"form|bug|"}`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("what each /feedback text ran:\n got %s\nwant %s", got, want)
+	}
+}
+
+// Two summaries typed in the same minute start from one shared placeholder
+// artifact. Each row ends with its own text behind its Copy and Expand, and a
+// row that left the page before its summary arrived is not written to.
+func TestPageFeedbackSummaryRowsKeepTheirOwnText(t *testing.T) {
+	script := feedbackSummaryPage(t, `n => reply(200, JSON.stringify({ text: "SUMMARY-" + n, available: true }))`) + `
+(async () => {
+  handleSlashCommand("/feedback summary", "centre");
+  handleSlashCommand("/feedback summary", "side");
+  handleSlashCommand("/feedback summary", "centre");
+  const shared = new Set(rows().map(r => r.copyBtn.dataset.copyArt)).size;
+  containers["chat-stream"].rows[1].isConnected = false;
+  await settle();
+  console.log(JSON.stringify({
+    shared,
+    shown: rows().map(r => r.bubble.innerHTML.replace(/<[^>]+>/g, "")),
+    copy: rows().map(copyText),
+    open: rows().map(openText),
+    placeholderArtifacts: artifactsHolding(FEEDBACK_SUMMARY_PENDING),
+  }));
+})();`
+	want := `{"shared":1,"shown":["SUMMARY-1","Reading the usage summary…","SUMMARY-2"],"copy":["SUMMARY-1","SUMMARY-1","SUMMARY-2"],` +
+		`"open":["SUMMARY-1","SUMMARY-1","SUMMARY-2"],"placeholderArtifacts":0}`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("three summaries sharing a placeholder:\n got %s\nwant %s", got, want)
+	}
+}
+
+// replaceRowText reads a row through three selectors; the stubbed rows above
+// answer them, so this holds them to the markup messageRow builds.
+func TestPageFeedbackSummaryRowSelectorsMatchMessageRow(t *testing.T) {
+	row := pageJS(t, "messageRow")
+	for _, markup := range []string{
+		`<span class="msg-actions">`,
+		`class="btn-msg-act" data-copy-art="${msgArtId}"`,
+		`class="btn-msg-act" data-open-art="${msgArtId}"`,
+		`<div class="message-bubble">`,
+	} {
+		if !strings.Contains(row, markup) {
+			t.Errorf("messageRow no longer builds %s, which replaceRowText selects", markup)
+		}
+	}
+	replace := pageJS(t, "replaceRowText")
+	for _, sel := range []string{`".message-bubble"`, `".msg-actions [data-copy-art]"`, `".msg-actions [data-open-art]"`} {
+		if !strings.Contains(replace, sel) {
+			t.Errorf("replaceRowText no longer selects %s, which the stubbed rows answer", sel)
+		}
+	}
+}
+
+// /help, the bare /feedback help and the autocomplete entry each name the
+// command.
+func TestPageHelpListsFeedbackSummary(t *testing.T) {
+	script := feedbackSummaryPage(t, `() => reply(500, "")`) + `
+(async () => {
+  handleSlashCommand("/help", "centre");
+  handleSlashCommand("/feedback", "centre");
+  await settle();
+  console.log(JSON.stringify({
+    help: rows().map(r => copyText(r).includes("` + "- `/feedback summary` — " + `")),
+    autocomplete: SLASH_COMMANDS.find(c => c.token === "/feedback").desc.includes("/feedback summary"),
+    fetched: fetched.length,
+  }));
+})();`
+	want := `{"help":[true,true],"autocomplete":true,"fetched":0}`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("where /feedback summary is listed:\n got %s\nwant %s", got, want)
+	}
+}
+
+// "/feedback summary" is a local command: both composers keep Send enabled
+// for it and run it while a turn is in flight, and the row lands above the
+// working row rather than starting a turn.
+func TestPageFeedbackSummaryRunsWhileTheThreadIsBusy(t *testing.T) {
+	script := feedbackSummaryPage(t, `() => reply(200, JSON.stringify({ text: "SUMMARY-TEXT", available: true }))`) + `
+const inputs = { "prompt-input": { value: "" }, "side-input": { value: "" }, "btn-send": {}, "side-send": {} };
+Object.assign(elems, inputs);
+` + pageJS(t, "updateComposer", "updateSideComposer", "sendFromInput", "sendFromSide") + `
+const document = { querySelectorAll: () => [] };
+const activeId = "t1";
+inflight.p1 = { text: "fix it" };
+const findThread = id => ({ id });
+const isThreadBusy = () => true;
+const submitMessage = text => calls.push(["submit", text]);
+const startInflight = (id, text) => { calls.push(["turn", id, text]); return {}; };
+(async () => {
+  pending.centre = { row: appendTo(containers["chat-stream"], "agent", "", "working"), id: "t1" };
+  pending.side = { row: appendTo(containers["side-body"], "agent", "", "working"), id: "p1" };
+  const typed = "/feedback summary";
+  inputs["prompt-input"].value = typed;
+  updateComposer();
+  const centreSend = inputs["btn-send"].disabled;
+  sendFromInput();
+  inputs["side-input"].value = typed;
+  updateSideComposer();
+  const sideSend = inputs["side-send"].disabled;
+  await sendFromSide();
+  await settle();
+  inputs["prompt-input"].value = "/status";
+  updateComposer();
+  console.log(JSON.stringify({
+    centreSend, sideSend, promptCommandSend: inputs["btn-send"].disabled,
+    cleared: [inputs["prompt-input"].value === "/status", inputs["side-input"].value],
+    centre: containers["chat-stream"].rows.map(r => r.tag + ":" + (copyText(r) || "")),
+    side: containers["side-body"].rows.map(r => r.tag + ":" + (copyText(r) || "")),
+    fetched: fetched.length,
+    calls,
+  }));
+})();`
+	want := `{"centreSend":false,"sideSend":false,"promptCommandSend":true,"cleared":[true,""],` +
+		`"centre":["feedback summary:SUMMARY-TEXT","working:"],"side":["feedback summary:SUMMARY-TEXT","working:"],` +
+		`"fetched":2,"calls":[]}`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("/feedback summary while a turn is in flight:\n got %s\nwant %s", got, want)
+	}
+}
+
 // Local slash commands such as /feedback and /help must still run from the
 // centre and side composers when the active thread has a turn in flight,
 // while prompt commands and regular messages remain blocked until idle, and
 // side-pane local cards stay anchored to the transcript message they followed.
 func TestPageLocalSlashCommandsBypassBusyGuard(t *testing.T) {
 	fns := []string{
-		"SLASH_COMMANDS", "updateComposer", "updateSideComposer", "refreshPane",
+		"SLASH_COMMANDS", "FEEDBACK_SUMMARY_WORD", "updateComposer", "updateSideComposer", "refreshPane",
 		"postFeedbackDraft", "handleSlashCommand", "insideCodeFence",
 		"wireAutocomplete", "useSkillInChat", "sendFromInput", "sendFromSide",
 	}

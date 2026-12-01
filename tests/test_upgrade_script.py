@@ -46,6 +46,15 @@ _REPORT_DEFAULT_FILE = "/tmp/kube-agents-upgrade-report.json"
 # on the PATH. A test whose PATH has no gcloud reads it as the sign that main
 # went on to its tool check.
 _TOOL_CHECK_REFUSAL = "Required CLI tool"
+# A helm that prints its arguments. `helm_retag` pipes the values that retag_values kept into
+# `helm upgrade --values -`, as real helm reads them. A stub that exits without
+# reading leaves the writer a closed pipe when the writer is the later of the two
+# to run: the writer gets SIGPIPE, and the function returns 141 under pipefail.
+# So the stub reads stdin when it is asked to, as helm does, and only then.
+_HELM_ECHO_STUB = """#!/usr/bin/env bash
+case " $* " in *" --values - "*) cat >/dev/null ;; esac
+echo "HELM:$*"
+"""
 
 
 class ReportFileTest(unittest.TestCase):
@@ -1534,6 +1543,99 @@ class RetagValuesTest(_StubHelm, unittest.TestCase):
         self.assertNotIn(self._VALUES_PREFIX, proc.stdout)
         self.assertIn("Could not filter the values of Helm release", proc.stdout)
         self.assertEqual(proc.stderr.count("ABORT BANNER"), 1, proc.stderr)
+
+    def _runtime_class_schema(self, *, declare_shell_sandbox=True):
+        harness_props = {}
+        if declare_shell_sandbox:
+            harness_props["experimental"] = {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "shellSandbox": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {"runtimeClassName": {"type": "string"}},
+                    }
+                },
+            }
+        return json.dumps(
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "platformAgent": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "deployment": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "properties": {
+                                    "availability": {
+                                        "type": "object",
+                                        "additionalProperties": False,
+                                        "properties": {"runtimeClassName": {"type": "string"}},
+                                    }
+                                },
+                            },
+                            "harness": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "properties": harness_props,
+                            },
+                        },
+                    }
+                },
+            }
+        )
+
+    def test_legacy_disabled_gvisor_runtime_class_migrates_to_empty_shell_sandbox(self):
+        """Staged upgrades of pre-PR --enable-gvisor=false installs must not inherit the new gvisor default."""
+        recorded = {"platformAgent": {"deployment": {"availability": {"runtimeClassName": ""}}}}
+        proc = self._run(json.dumps(recorded), schema_text=self._runtime_class_schema())
+        self.assertEqual(
+            self._values(proc),
+            {
+                "platformAgent": {
+                    "deployment": {"availability": {"runtimeClassName": ""}},
+                    "harness": {"experimental": {"shellSandbox": {"runtimeClassName": ""}}},
+                }
+            },
+        )
+
+    def test_legacy_enabled_gvisor_runtime_class_migrates_off_gateway_onto_shell_sandbox(self):
+        """Staged upgrades of pre-PR --enable-gvisor=true installs move gvisor from availability to shellSandbox."""
+        recorded = {"platformAgent": {"deployment": {"availability": {"runtimeClassName": "gvisor"}}}}
+        proc = self._run(json.dumps(recorded), schema_text=self._runtime_class_schema())
+        self.assertEqual(
+            self._values(proc),
+            {
+                "platformAgent": {
+                    "deployment": {"availability": {"runtimeClassName": ""}},
+                    "harness": {"experimental": {"shellSandbox": {"runtimeClassName": "gvisor"}}},
+                }
+            },
+        )
+
+    def test_explicit_shell_sandbox_runtime_class_preserves_gateway_opt_in(self):
+        """Once shellSandbox.runtimeClassName is recorded, an explicit availability.runtimeClassName stays untouched."""
+        recorded = {
+            "platformAgent": {
+                "deployment": {"availability": {"runtimeClassName": "gvisor"}},
+                "harness": {"experimental": {"shellSandbox": {"runtimeClassName": "gvisor"}}},
+            }
+        }
+        proc = self._run(json.dumps(recorded), schema_text=self._runtime_class_schema())
+        self.assertEqual(self._values(proc), recorded)
+
+    def test_rollback_schema_without_shell_sandbox_does_not_synthesize_key(self):
+        """Rolling back to a chart schema without shellSandbox.runtimeClassName leaves legacy availability untouched."""
+        recorded = {"platformAgent": {"deployment": {"availability": {"runtimeClassName": "gvisor"}}}}
+        proc = self._run(
+            json.dumps(recorded),
+            schema_text=self._runtime_class_schema(declare_shell_sandbox=False),
+        )
+        self.assertEqual(self._values(proc), recorded)
 
 
 @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
@@ -4475,7 +4577,7 @@ class UpgradeSizingProfileAndScanTest(unittest.TestCase):
                 k.write_text(f"#!/usr/bin/env bash\nprintf '%s' {shlex.quote(crd_json)}\nexit {crd_rc}\n")
                 k.chmod(0o755)
                 helm = bin_dir / "helm"
-                helm.write_text('#!/usr/bin/env bash\necho "HELM:$*"\n')
+                helm.write_text(_HELM_ECHO_STUB)
                 helm.chmod(0o755)
                 script = (
                     f'KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"\n'
@@ -4540,7 +4642,7 @@ class UpgradeSizingProfileAndScanTest(unittest.TestCase):
                     k.write_text(f"#!/usr/bin/env bash\nprintf '%s' {shlex.quote(with_field)}\nexit 0\n")
                     k.chmod(0o755)
                     helm = bin_dir / "helm"
-                    helm.write_text('#!/usr/bin/env bash\necho "HELM:$*"\n')
+                    helm.write_text(_HELM_ECHO_STUB)
                     helm.chmod(0o755)
                     schema_dir = pathlib.Path(tmp) / "charts" / "kube-agents"
                     schema_dir.mkdir(parents=True)
@@ -4595,7 +4697,7 @@ class UpgradeSizingProfileAndScanTest(unittest.TestCase):
                     k.write_text(f"#!/usr/bin/env bash\nprintf '%s' {shlex.quote(crd_json)}\nexit {k_rc}\n")
                     k.chmod(0o755)
                     helm = bin_dir / "helm"
-                    helm.write_text('#!/usr/bin/env bash\necho "HELM:$*"\n')
+                    helm.write_text(_HELM_ECHO_STUB)
                     helm.chmod(0o755)
                     schema_dir = pathlib.Path(tmp) / "charts" / "kube-agents"
                     schema_dir.mkdir(parents=True)

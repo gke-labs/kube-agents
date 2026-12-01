@@ -471,6 +471,27 @@ func (s *sideDoorAdapter) SetProbe(probe ConversationProbe) {
 	}
 }
 
+// SubmissionMatched goes to the door that owns the conversation, as the
+// task observers do; the primary never sets a submission key.
+func (s *sideDoorAdapter) SubmissionMatched(ctx context.Context, conversation, taskID string) bool {
+	if d := s.doorFor(conversation); d != nil {
+		if observer, ok := d.(SubmissionObserver); ok {
+			return observer.SubmissionMatched(ctx, conversation, taskID)
+		}
+	}
+	return false
+}
+
+// SetTaskLocator hands the door task index to every door that can use it
+// (TaskLocatorSink); implemented unconditionally, as SetProbe is.
+func (s *sideDoorAdapter) SetTaskLocator(locate TaskLocator) {
+	for _, d := range s.doors {
+		if sink, ok := d.Door.(TaskLocatorSink); ok {
+			sink.SetTaskLocator(locate)
+		}
+	}
+}
+
 // SetHome hands the Home tab's admission rule and board reader to the
 // primary, the half with a home view; implemented unconditionally for the
 // same reason as SetProbe.

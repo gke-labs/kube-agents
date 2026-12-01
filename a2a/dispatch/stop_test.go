@@ -427,17 +427,17 @@ type stopDuringVerify struct {
 	b *bus
 }
 
-func (v *stopDuringVerify) CheckProfileRun(_ context.Context, _ capability.Ref, profile string, _ capability.Tier, _ capability.Scope, _ *capability.Trigger) error {
+func (v *stopDuringVerify) CheckProfileRun(_ context.Context, _ capability.Ref, profile string, _ capability.Tier, _ capability.Scope, _ *capability.Trigger, _ capability.RunClaims) (bool, error) {
 	body, err := json.Marshal(lib.DispatchStop{V: 1, TaskID: "task-1"})
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := v.b.admin.Publish(lib.DispatchStopSubject(profile, "task-1"), body); err != nil {
-		return err
+		return false, err
 	}
 	_ = v.b.admin.Flush()
 	time.Sleep(300 * time.Millisecond) // the dispatcher hears it
-	return nil
+	return true, nil
 }
 
 // A stop heard between admission's read of the stream and the task's

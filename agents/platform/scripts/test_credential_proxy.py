@@ -9101,6 +9101,27 @@ class CommandExecutorTest(unittest.TestCase):
         )
         self.assertNotIn("GKE_PROJECT_ID", executor.environment)
 
+    def test_bootstrap_refuses_a_harness_value_that_is_not_a_gcp_name(self):
+        from unittest import mock
+
+        for name, too_long in (("GKE_PROJECT_ID", "a" * 129), ("GKE_CLUSTER_NAME", "a" * 64), ("GKE_LOCATION", "a" * 64)):
+            for value in ("--flags-file=/x", "-x", "Upper", "a b", "-x:proj", too_long):
+                with self.subTest(name=name, value=value), mock.patch.dict("os.environ", {name: value}):
+                    marker = Path(self.temp_dir.name) / "home" / "ran"
+                    with self.assertRaisesRegex(RuntimeError, f"{name} is not a valid GCP resource name") as raised:
+                        self.executor().bootstrap('touch "$HOME/ran"')
+                    self.assertNotIn(value, str(raised.exception))
+                    self.assertFalse(marker.exists(), "the bootstrap ran past a refused value")
+        with mock.patch.dict(
+            "os.environ",
+            {"GKE_PROJECT_ID": "my-project-1", "GKE_CLUSTER_NAME": "c1", "GKE_LOCATION": "us-central1-a"},
+        ):
+            self.executor().bootstrap('touch "$HOME/ran"')
+        self.assertTrue((Path(self.temp_dir.name) / "home" / "ran").exists())
+        # A domain-scoped project ID is a project ID.
+        with mock.patch.dict("os.environ", {"GKE_PROJECT_ID": "example.com:my-project"}):
+            self.executor().bootstrap("true")
+
     def test_bootstrap_failure_does_not_return_command_output(self):
         with self.assertRaisesRegex(RuntimeError, "exit code 9") as raised:
             self.executor().bootstrap("printf secret >&2; exit 9")
@@ -22018,10 +22039,25 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         # The design doc and the site's observability page list these words: a
         # new routed host adds one, and both pages then need it.
         self.assertEqual(
-            {"monitoring", "cloudtrace", "container", "logging"},
+            {"monitoring", "cloudtrace", "container", "logging", "cloudbilling"},
             set(credential_proxy.API_RELAY_AUDIT_SUBCOMMANDS.values()),
         )
         self.assertNotIn(credential_proxy.API_RELAY_AUDIT_TOOL, CommandExecutor.ALLOWED_EXECUTABLES)
+
+    def test_cloudbilling_catalog_read_is_forwarded_with_cloudbilling_audit_subcommand(self):
+        self.reply.update(body=b'{"skus":[{"skuId":"0000-0000-0000"}]}')
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, _, payload = self._json_request(
+                "/v1/gcp/cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus?currencyCode=USD&pageSize=100"
+            )
+        self.assertEqual(200, status)
+        self.assertEqual({"skus": [{"skuId": "0000-0000-0000"}]}, payload)
+        self.assertEqual(1, len(self.upstream_requests))
+        self.assertEqual("/v1/services/6F81-5844-456A/skus?currencyCode=USD&pageSize=100", self.upstream_requests[0][0])
+        self.assertEqual(["cloudbilling.googleapis.com"], self.relay.hosts)
+        audits = self._audits(logs)
+        self.assertEqual(["started", "completed"], [a["status"] for a in audits])
+        self.assertEqual(["cloudbilling", "cloudbilling"], [a["subcommand"] for a in audits])
 
     def test_in_a_custom_universe_the_audit_subcommand_is_still_the_service_word(self):
         universe = "apis-tpczero.example"
@@ -23611,6 +23647,88 @@ class TeamsRelayTest(unittest.TestCase):
             )
             self.assertEqual(res, {"id": "act-resp-1"})
 
+    def test_teams_relay_opens_a_one_to_one_conversation_and_writes_the_body_itself(self):
+        relay = TeamsRelay(app_id="app-id-123", app_password="secret-password", tenant_id="tenant-1")
+        relay._token, relay._token_expires_at = "cached", 9999999999.0
+        person = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        with mock.patch.object(credential_proxy._TEAMS_OPENER, "open") as mock_open:
+            mock_resp = mock.MagicMock()
+            mock_resp.read.return_value = json.dumps({"id": "a:1chat"}).encode("utf-8")
+            mock_resp.__enter__.return_value = mock_resp
+            mock_open.return_value = mock_resp
+            for path in ("v3/conversations", "/V3/Conversations"):
+                res = relay.api_call(
+                    service_url="https://smba.trafficmanager.net/teams/",
+                    path=path,
+                    method="POST",
+                    payload={"members": [{"id": person}]},
+                )
+                self.assertEqual(res, {"id": "a:1chat"})
+                request = mock_open.call_args.args[0]
+                self.assertEqual(request.full_url, "https://smba.trafficmanager.net/teams/v3/conversations")
+                self.assertEqual(request.get_method(), "POST")
+                self.assertEqual(
+                    json.loads(request.data),
+                    {
+                        "bot": {"id": "28:app-id-123"},
+                        "members": [{"id": person}],
+                        "channelData": {"tenant": {"id": "tenant-1"}},
+                        "tenantId": "tenant-1",
+                        "isGroup": False,
+                    },
+                )
+            relay.api_call(
+                service_url="https://smba.trafficmanager.net/teams/",
+                path="v3/conversations",
+                payload={"members": [{"id": "29:1aBc_d-E"}]},
+            )
+            self.assertEqual(json.loads(mock_open.call_args.args[0].data)["members"], [{"id": "29:1aBc_d-E"}])
+
+    def test_teams_relay_refuses_any_other_conversation_to_open(self):
+        relay = TeamsRelay(app_id="app-id-123", app_password="secret-password", tenant_id="tenant-1")
+        relay._token, relay._token_expires_at = "cached", 9999999999.0
+        person = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        url = "https://smba.trafficmanager.net/teams/"
+        refused = [
+            ("PUT", {"members": [{"id": person}]}),
+            # DELETE is the relay's for a reaction alone.
+            ("DELETE", {"members": [{"id": person}]}),
+            ("POST", None),
+            ("POST", {}),
+            ("POST", {"members": []}),
+            ("POST", {"members": [{"id": person}, {"id": person}]}),
+            ("POST", {"members": [{"id": person}], "isGroup": True}),
+            ("POST", {"members": [{"id": person}], "activity": {"type": "message", "text": "hi"}}),
+            ("POST", {"members": [{"id": person}], "channelData": {"tenant": {"id": "other"}}}),
+            ("POST", {"members": [{"id": person}], "tenantId": "other"}),
+            ("POST", {"members": [{"id": person}], "bot": {"id": "28:someone-else"}}),
+            ("POST", {"members": [{"id": person, "name": "x"}]}),
+            ("POST", {"members": [{"id": "someone@example.com"}]}),
+            # A person's id is matched whole and in ASCII: no trailing
+            # newline, no letter that only case folding makes one.
+            ("POST", {"members": [{"id": "0f8fad5b-d9cb-469f-a165-70867728950e\n"}]}),
+            ("POST", {"members": [{"id": "29:abc\n"}]}),
+            ("POST", {"members": [{"id": "29:\u017f"}]}),
+            ("POST", {"members": [{"id": "29:\u212a"}]}),
+            ("POST", {"members": [{"id": "28:another-bot"}]}),
+            ("POST", {"members": [{"id": "19:meeting@thread.v2"}]}),
+            ("POST", {"members": [{"id": 7}]}),
+            ("POST", {"members": ["" + person]}),
+        ]
+        with mock.patch.object(credential_proxy._TEAMS_OPENER, "open") as mock_open:
+            for method, payload in refused:
+                with self.subTest(method=method, payload=payload), self.assertRaises(ValueError):
+                    relay.api_call(service_url=url, path="v3/conversations", method=method, payload=payload)
+            for path in ("v3/conversations/", "v3/conversations?x=1", "v3/conversations/..", "v3//conversations"):
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    relay.api_call(service_url=url, path=path, payload={"members": [{"id": person}]})
+            # An install with no tenant configured has nothing to hold the chat to.
+            open_tenant = TeamsRelay(app_id="app-id-123", app_password="secret-password")
+            open_tenant._token, open_tenant._token_expires_at = "cached", 9999999999.0
+            with self.assertRaises(ValueError):
+                open_tenant.api_call(service_url=url, path="v3/conversations", payload={"members": [{"id": person}]})
+            mock_open.assert_not_called()
+
     def test_teams_relay_upstream_rejection_carries_the_error_code(self):
         import io
         relay = TeamsRelay(app_id="app-id-123", app_password="secret-password")
@@ -23704,6 +23822,50 @@ class TeamsRelayTest(unittest.TestCase):
             with self.subTest(path=path, method=method):
                 with self.assertRaises(ValueError):
                     relay.api_call(service_url="https://smba.trafficmanager.net/teams/", path=path, method=method, payload={})
+
+    def test_teams_relay_admits_put_and_delete_on_one_reaction_only(self):
+        """The gateway marks a person's message with the bot's own reaction:
+        a PUT adds it and a DELETE removes it, on the reactions path of one
+        activity and nowhere else, each with its method kept and no body."""
+        relay = TeamsRelay(app_id="app-id-123", app_password="secret-password")
+        reaction = "v3/conversations/19:abc@thread.tacv2;messageid=1/activities/act-1/reactions/like"
+        with mock.patch.object(credential_proxy._TEAMS_OPENER, "open") as mock_open:
+            mock_resp = mock.MagicMock()
+            mock_resp.read.return_value = json.dumps({"access_token": "token1", "expires_in": 3600}).encode("utf-8")
+            mock_resp.__enter__.return_value = mock_resp
+            mock_open.return_value = mock_resp
+            relay._get_access_token()
+            mock_resp.read.return_value = b""
+            mock_resp.status = 200
+            for method in ("put", "DELETE"):
+                with self.subTest(method=method):
+                    res = relay.api_call(service_url="https://smba.trafficmanager.net/teams/", path=reaction, method=method)
+                    self.assertEqual(res, {"status": "ok", "statusCode": 200})
+                    sent = mock_open.call_args[0][0]
+                    self.assertEqual(sent.get_method(), method.upper())
+                    self.assertTrue(sent.full_url.endswith("/activities/act-1/reactions/like"))
+                    self.assertIsNone(sent.data)
+            calls = mock_open.call_count
+            for path, method in (
+                (reaction, "POST"),
+                (reaction, "PATCH"),
+                (reaction, "GET"),
+                ("v3/conversations/19:abc/activities/act-1", "DELETE"),
+                ("v3/conversations/19:abc/activities", "DELETE"),
+                ("v3/conversations/19:abc/activities/act-1/reactions", "PUT"),
+                ("v3/conversations/19:abc/activities/act-1/reactions/", "PUT"),
+                ("v3/conversations/19:abc/activities/act-1/reactions/like/more", "PUT"),
+                ("v3/conversations/19:abc/activities/act-1/reactions/li%6Be", "PUT"),
+                ("v3/conversations/19:abc/activities/act-1/reactions/..", "DELETE"),
+                ("v3/conversations/19:abc/activities/history/reactions/like", "PUT"),
+                ("v3/conversations/19:abc/activities/History/reactions/like", "DELETE"),
+                ("v3/conversations/19:abc/activities/act-1/members/like", "DELETE"),
+                ("v3/conversations/19:abc/reactions/like", "PUT"),
+            ):
+                with self.subTest(path=path, method=method):
+                    with self.assertRaises(ValueError):
+                        relay.api_call(service_url="https://smba.trafficmanager.net/teams/", path=path, method=method)
+            self.assertEqual(mock_open.call_count, calls, "a refused call reached the network")
 
     def test_teams_relay_api_call_refuses_http_redirects_over_real_socket(self):
         class RedirectingHandler(http.server.BaseHTTPRequestHandler):
