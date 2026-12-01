@@ -99,18 +99,25 @@ const (
 	teamsSummaryMax = 140
 
 	// teamsSeenCap bounds the inbound dedupe map; teamsServiceURLCap bounds
-	// the per-conversation serviceUrl memory.
-	teamsSeenCap       = 2048
-	teamsServiceURLCap = 1024
+	// the per-conversation serviceUrl memory; teamsRosterCacheCap bounds the
+	// per-conversation memory of the members read.
+	teamsSeenCap        = 2048
+	teamsServiceURLCap  = 1024
+	teamsRosterCacheCap = 1024
 
 	teamsRelayTimeout       = 60 * time.Second
 	teamsPullRetryDelay     = 2 * time.Second
 	teamsPullIdleDelay      = 200 * time.Millisecond
 	teamsEventCountInterval = 5 * time.Minute
-	// teamsRosterTimeout bounds the members read (Roster), which runs before
-	// each turn under the turn's own budget; past it the turn goes on with
-	// the requester alone.
+	// teamsRosterTimeout bounds the members read (Roster), which a turn
+	// waits on under its own budget when the conversation has no fresh
+	// answer kept; past it the turn goes on with the requester alone.
 	teamsRosterTimeout = 5 * time.Second
+	// teamsRosterCacheTTL is how long a conversation's members read is
+	// served again without a call: the read takes over a second at
+	// Microsoft, so a turn waits on it at most once in this time, and the
+	// membership a turn records may be this old.
+	teamsRosterCacheTTL = 5 * time.Minute
 	// teamsRelayErrorBodyMaxBytes bounds a refused call's body read.
 	teamsRelayErrorBodyMaxBytes = 4096
 
@@ -177,6 +184,14 @@ var (
 // errTeamsRosterNoMembers is Roster's answer to a relay response that
 // carries no member list: an error, never an empty complete membership.
 var errTeamsRosterNoMembers = errors.New("teams: the relay answered no member list")
+
+// teamsRosterEntry is one conversation's last successful members read: the
+// ids and the complete flag Roster answered, and when it was read.
+type teamsRosterEntry struct {
+	ids      []string
+	complete bool
+	read     time.Time
+}
 
 // teamsActivity is the part of a Bot Framework activity the adapter reads.
 type teamsActivity struct {
@@ -276,6 +291,14 @@ type TeamsAdapter struct {
 	// to the global host; serviceURLOrder is its eviction queue.
 	serviceURLs     map[string]string
 	serviceURLOrder []string
+	// rosters keeps each conversation's last successful members read for
+	// teamsRosterCacheTTL, keyed by the conversation id the members path
+	// names (a channel's threads share the channel's entry); rosterOrder is
+	// its eviction queue. now is the clock an entry's age is read from
+	// (time.Now; a test moves it).
+	rosters     map[string]teamsRosterEntry
+	rosterOrder []string
+	now         func() time.Time
 	// recorder is the gateway's feedback desk, nil until it is handed over
 	// (SetFeedbackRecorder): without one no rating controls are drawn.
 	// rated remembers each message posted with them, by its id, so a press
@@ -344,6 +367,8 @@ func NewTeamsAdapter(relayURL, tokenPath, tenantID string, adaptiveCards bool, l
 		log:            log,
 		seen:           map[string]bool{},
 		serviceURLs:    map[string]string{},
+		rosters:        map[string]teamsRosterEntry{},
+		now:            time.Now,
 		rated:          map[string]teamsRated{},
 		editing:        map[string]*teamsEditLock{},
 		allowed:        map[string]bool{},
@@ -527,6 +552,32 @@ func (a *TeamsAdapter) rememberServiceURLLocked(conversation, serviceURL string)
 		}
 	}
 	a.serviceURLs[conversation] = serviceURL
+}
+
+// cachedRoster is the members read kept for convID, as a copy the caller may
+// append to, when it is younger than teamsRosterCacheTTL.
+func (a *TeamsAdapter) cachedRoster(convID string) (ids []string, complete, ok bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	entry, known := a.rosters[convID]
+	if !known || a.now().Sub(entry.read) >= teamsRosterCacheTTL {
+		return nil, false, false
+	}
+	return append(entry.ids[:0:0], entry.ids...), entry.complete, true
+}
+
+// rememberRosterLocked keeps a successful members read for convID, its own
+// copy of ids, in place of any earlier one, bounded at teamsRosterCacheCap.
+// Caller holds a.mu.
+func (a *TeamsAdapter) rememberRosterLocked(convID string, ids []string, complete bool) {
+	if _, known := a.rosters[convID]; !known {
+		a.rosterOrder = append(a.rosterOrder, convID)
+		if len(a.rosterOrder) > teamsRosterCacheCap {
+			delete(a.rosters, a.rosterOrder[0])
+			a.rosterOrder = a.rosterOrder[1:]
+		}
+	}
+	a.rosters[convID] = teamsRosterEntry{ids: append(ids[:0:0], ids...), complete: complete, read: a.now()}
 }
 
 // serviceURLFor is the serviceUrl a reply to conversation goes to: the one
@@ -1021,13 +1072,20 @@ func (a *TeamsAdapter) EditNotifyMessage(home, thread, messageID string, m OutMe
 // exists. A channel thread has no membership of its own, so the thread
 // token is dropped and the channel is read. Each member is named as an
 // inbound message names its author (authorForLocked), never a bot.
-// Complete only when the broker reports no further page; one page, no cache,
-// and an error once the read has taken teamsRosterTimeout.
+// Complete only when the broker reports no further page; one page, and an
+// error once the read has taken teamsRosterTimeout. A successful read is
+// kept per conversation for teamsRosterCacheTTL and answered from there, as
+// a copy, without a call; an error is returned and never kept, and no kept
+// answer is served past its time.
 func (a *TeamsAdapter) Roster(conversation string) ([]string, bool, error) {
 	keyed := teamsConversationFromID(conversation)
 	convID, _, _ := strings.Cut(keyed, teamsThreadToken)
 	if !teamsIsConversationID(convID) {
 		return nil, false, fmt.Errorf("teams: not a teams conversation: %q", conversation)
+	}
+	// No single flight: two first messages at once may both read.
+	if ids, complete, ok := a.cachedRoster(convID); ok {
+		return ids, complete, nil
 	}
 	endpoint := teamsConversationsPath + convID + teamsMembersSuffix
 	payload, err := json.Marshal(map[string]any{
@@ -1071,7 +1129,9 @@ func (a *TeamsAdapter) Roster(conversation string) ([]string, bool, error) {
 			ids = append(ids, id)
 		}
 	}
-	return ids, body.Response.More != nil && !*body.Response.More, nil
+	complete := body.Response.More != nil && !*body.Response.More
+	a.rememberRosterLocked(convID, ids, complete)
+	return ids, complete, nil
 }
 
 // OpenDirect opens the personal chat between the bot and one person and

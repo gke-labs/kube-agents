@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -873,6 +874,204 @@ func TestTeamsRosterGivesUpOnAStalledMembersRead(t *testing.T) {
 	}
 	if took := time.Since(start); took >= teamsRosterTimeout {
 		t.Fatalf("a stalled read took %v, the adapter's limit was %v", took, a.rosterTimeout)
+	}
+}
+
+// teamsRosterCalls is how many calls the relay has taken.
+func teamsRosterCalls(relay *fakeTeamsRelay) int {
+	relay.mu.Lock()
+	defer relay.mu.Unlock()
+	return len(relay.apiCall)
+}
+
+// setTeamsRosterMembers has the relay answer the next members read with one
+// member and the more flag.
+func setTeamsRosterMembers(relay *fakeTeamsRelay, member string, more bool) {
+	relay.mu.Lock()
+	defer relay.mu.Unlock()
+	relay.members = map[string]any{"members": []map[string]any{{"id": "29:x", "aadObjectId": member}}, "more": more}
+}
+
+// A second read of a conversation within teamsRosterCacheTTL makes no relay
+// call and answers the same members and flag, though Microsoft's answer has
+// changed; a read after it calls the relay again and answers the new one.
+func TestTeamsRosterIsKeptForTheCacheTTL(t *testing.T) {
+	relay := newFakeTeamsRelay(t, nil)
+	setTeamsRosterMembers(relay, testTeamsUser, false)
+	a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
+	now := time.Now()
+	a.now = func() time.Time { return now }
+	key := teamsConversationID(testTeamsDM)
+	if ids, complete, err := a.Roster(key); err != nil || !complete || !slices.Equal(ids, []string{testTeamsUser}) {
+		t.Fatalf("first read: %v complete=%v err=%v", ids, complete, err)
+	}
+	setTeamsRosterMembers(relay, "someone-else", true)
+	now = now.Add(teamsRosterCacheTTL - time.Second)
+	if ids, complete, err := a.Roster(key); err != nil || !complete || !slices.Equal(ids, []string{testTeamsUser}) {
+		t.Fatalf("read within the TTL: %v complete=%v err=%v", ids, complete, err)
+	}
+	if n := teamsRosterCalls(relay); n != 1 {
+		t.Fatalf("api calls %d within the TTL, want 1", n)
+	}
+	now = now.Add(time.Second)
+	if ids, complete, err := a.Roster(key); err != nil || complete || !slices.Equal(ids, []string{"someone-else"}) {
+		t.Fatalf("read after the TTL: %v complete=%v err=%v", ids, complete, err)
+	}
+	if n := teamsRosterCalls(relay); n != 2 {
+		t.Fatalf("api calls %d after the TTL, want 2", n)
+	}
+	// The new answer is kept from its own read, not from the first.
+	now = now.Add(teamsRosterCacheTTL - time.Second)
+	if ids, _, err := a.Roster(key); err != nil || !slices.Equal(ids, []string{"someone-else"}) || teamsRosterCalls(relay) != 2 {
+		t.Fatalf("the replaced entry: %v err=%v calls=%d", ids, err, teamsRosterCalls(relay))
+	}
+}
+
+// A failed read is not kept: the next read calls the relay again. It is not
+// answered from an expired entry either, and it leaves another
+// conversation's kept answer, and the next success, as they were.
+func TestTeamsRosterDoesNotKeepAFailedRead(t *testing.T) {
+	relay := newFakeTeamsRelay(t, nil)
+	a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
+	now := time.Now()
+	a.now = func() time.Time { return now }
+	key, other := teamsConversationID(testTeamsDM), teamsConversationID("19:meeting_abc@thread.v2")
+	setTeamsRosterMembers(relay, "other-member", false)
+	if _, _, err := a.Roster(other); err != nil {
+		t.Fatal(err)
+	}
+	relay.mu.Lock()
+	relay.apiStatus = http.StatusBadGateway
+	relay.apiBody = map[string]any{"error": "Teams operation failed", "teams": map[string]any{"status": http.StatusForbidden}}
+	relay.mu.Unlock()
+	for want := 2; want <= 3; want++ {
+		if ids, complete, err := a.Roster(key); err == nil || complete || ids != nil {
+			t.Fatalf("a refused read answered %v complete=%v err=%v", ids, complete, err)
+		}
+		if n := teamsRosterCalls(relay); n != want {
+			t.Fatalf("api calls %d, want %d: a failed read was kept", n, want)
+		}
+	}
+	if ids, complete, err := a.Roster(other); err != nil || !complete || !slices.Equal(ids, []string{"other-member"}) || teamsRosterCalls(relay) != 3 {
+		t.Fatalf("the other conversation after a failure: %v complete=%v err=%v calls=%d", ids, complete, err, teamsRosterCalls(relay))
+	}
+	relay.mu.Lock()
+	relay.apiStatus = 0
+	relay.mu.Unlock()
+	setTeamsRosterMembers(relay, testTeamsUser, false)
+	for range 2 {
+		if ids, complete, err := a.Roster(key); err != nil || !complete || !slices.Equal(ids, []string{testTeamsUser}) {
+			t.Fatalf("the read after the failures: %v complete=%v err=%v", ids, complete, err)
+		}
+	}
+	if n := teamsRosterCalls(relay); n != 4 {
+		t.Fatalf("api calls %d, want 4: the success after a failure was not kept", n)
+	}
+	// Past the TTL a failure is the answer, never the expired entry.
+	now = now.Add(teamsRosterCacheTTL)
+	relay.mu.Lock()
+	relay.apiStatus = http.StatusBadGateway
+	relay.mu.Unlock()
+	if ids, complete, err := a.Roster(key); err == nil || complete || ids != nil {
+		t.Fatalf("a failed read past the TTL answered %v complete=%v err=%v", ids, complete, err)
+	}
+}
+
+// Two conversations are kept apart: each is read once and answered its own
+// members.
+func TestTeamsRosterKeepsEachConversationApart(t *testing.T) {
+	relay := newFakeTeamsRelay(t, nil)
+	a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
+	key, other := teamsConversationID(testTeamsDM), teamsConversationID("19:meeting_abc@thread.v2")
+	setTeamsRosterMembers(relay, testTeamsUser, false)
+	if _, _, err := a.Roster(key); err != nil {
+		t.Fatal(err)
+	}
+	setTeamsRosterMembers(relay, "other-member", true)
+	if ids, complete, err := a.Roster(other); err != nil || complete || !slices.Equal(ids, []string{"other-member"}) {
+		t.Fatalf("the second conversation: %v complete=%v err=%v", ids, complete, err)
+	}
+	if ids, complete, err := a.Roster(key); err != nil || !complete || !slices.Equal(ids, []string{testTeamsUser}) {
+		t.Fatalf("the first conversation again: %v complete=%v err=%v", ids, complete, err)
+	}
+	if n := teamsRosterCalls(relay); n != 2 {
+		t.Fatalf("api calls %d, want one per conversation", n)
+	}
+}
+
+// A channel's threads and the channel itself share one entry: the members
+// path names the channel, so one read serves them all.
+func TestTeamsRosterOfAChannelThreadSharesTheChannelsEntry(t *testing.T) {
+	relay := newFakeTeamsRelay(t, nil)
+	setTeamsRosterMembers(relay, testTeamsUser, false)
+	a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
+	channel, _, _ := strings.Cut(testTeamsChannel, teamsThreadToken)
+	for _, conversation := range []string{testTeamsChannel, channel, channel + teamsThreadToken + "1794603999999"} {
+		if ids, complete, err := a.Roster(teamsConversationID(conversation)); err != nil || !complete || !slices.Equal(ids, []string{testTeamsUser}) {
+			t.Fatalf("%s: %v complete=%v err=%v", conversation, ids, complete, err)
+		}
+	}
+	if n := teamsRosterCalls(relay); n != 1 {
+		t.Fatalf("api calls %d, want one for the channel and its threads", n)
+	}
+}
+
+// Each answer is the caller's own slice: writing to one, or appending to it
+// as the gateway does, changes neither the kept entry nor another answer,
+// the first read's included.
+func TestTeamsRosterAnswersACopy(t *testing.T) {
+	relay := newFakeTeamsRelay(t, nil)
+	relay.members = map[string]any{
+		"members": []map[string]any{{"id": "29:1", "aadObjectId": "m1"}, {"id": "29:2", "aadObjectId": "m2"}, {"id": "29:3", "aadObjectId": "m3"}},
+		"more":    false,
+	}
+	a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
+	key, want := teamsConversationID(testTeamsDM), []string{"m1", "m2", "m3"}
+	var held [][]string
+	for read := range 3 {
+		ids, _, err := a.Roster(key)
+		if err != nil || !slices.Equal(ids, want) {
+			t.Fatalf("read %d: %v err=%v", read, ids, err)
+		}
+		ids[0] = "overwritten"
+		held = append(held, append(ids, fmt.Sprintf("requester-%d", read)))
+	}
+	for read, got := range held {
+		if wantHeld := []string{"overwritten", "m2", "m3", fmt.Sprintf("requester-%d", read)}; !slices.Equal(got, wantHeld) {
+			t.Fatalf("read %d's slice is %v, want %v: answers share an array", read, got, wantHeld)
+		}
+	}
+	if n := teamsRosterCalls(relay); n != 1 {
+		t.Fatalf("api calls %d, want 1", n)
+	}
+}
+
+// The cache holds teamsRosterCacheCap conversations: one more evicts the
+// oldest, which is read again, and the others are still answered from it.
+func TestTeamsRosterCacheEvictsTheOldestConversation(t *testing.T) {
+	relay := newFakeTeamsRelay(t, nil)
+	setTeamsRosterMembers(relay, testTeamsUser, false)
+	a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
+	key := func(i int) string { return teamsConversationID(fmt.Sprintf("19:meeting_%d@thread.v2", i)) }
+	for i := range teamsRosterCacheCap + 1 {
+		if _, _, err := a.Roster(key(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := teamsRosterCalls(relay); n != teamsRosterCacheCap+1 {
+		t.Fatalf("api calls %d, want %d", n, teamsRosterCacheCap+1)
+	}
+	a.mu.Lock()
+	kept, queued := len(a.rosters), len(a.rosterOrder)
+	a.mu.Unlock()
+	if kept != teamsRosterCacheCap || queued != teamsRosterCacheCap {
+		t.Fatalf("cache holds %d entries, %d queued, want %d", kept, queued, teamsRosterCacheCap)
+	}
+	if _, _, err := a.Roster(key(1)); err != nil || teamsRosterCalls(relay) != teamsRosterCacheCap+1 {
+		t.Fatalf("the second-oldest was read again: err=%v calls=%d", err, teamsRosterCalls(relay))
+	}
+	if _, _, err := a.Roster(key(0)); err != nil || teamsRosterCalls(relay) != teamsRosterCacheCap+2 {
+		t.Fatalf("the oldest was not evicted: err=%v calls=%d", err, teamsRosterCalls(relay))
 	}
 }
 
