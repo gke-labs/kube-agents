@@ -1276,7 +1276,7 @@ def _inject_blind(trajectory: list[Any]) -> bool:
     with no marker at all (no shipped transport writes that; it grades as
     it did before the marker existed). The entries the harness writes itself
     (``cases.HARNESS_WRITTEN_ENTRIES``: a stopped ask's, a pushed-report
-    replay's plant) are part of the envelope here: they are not calls the
+    replay's plant, a relayed or planted report's) are part of the envelope here: they are not calls the
     door showed, so a record with one and no marker is still a trace the
     door never showed.
     """

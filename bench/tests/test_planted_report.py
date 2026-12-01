@@ -267,3 +267,39 @@ def test_the_run_cleans_the_conversations_cards_whatever_its_outcome(monkeypatch
     got = harness.KubeAgentsHarness()._execute_planted_report(PROMPT)
     assert got.errors and got.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
     assert cleaned == ["ctx-7"]
+
+
+# ── Round 1: the tunnel before the plant, and a near-miss first line ─────────
+
+
+def test_the_plant_opens_the_door_tunnel_before_it_posts(monkeypatch):
+    """On a lane with no AGENT_INJECT_URL the plant is the run's first request
+    to the door, so it has to open the port-forward itself."""
+    order: list[str] = []
+    monkeypatch.setattr(
+        harness,
+        "_inject_door_access",
+        lambda: ("http://127.0.0.1:1", "tok", lambda **kw: order.append(f"tunnel reset={kw.get('reset')}")),
+    )
+    monkeypatch.setattr(inject, "_request", lambda *a, **k: order.append("post") or {"root": "task-plant-1"})
+    t = harness._InjectPlantTransport(harness.KubeAgentsHarness(), "run-1", "case-1", "1")
+    assert t.plant_report("inject:c", "the report") == "task-plant-1"
+    assert order == ["tunnel reset=False", "post"]
+
+
+def test_a_tunnel_that_cannot_open_is_unavailable(monkeypatch):
+    def _respawn(**kw):
+        raise RuntimeError("kubectl port-forward exited")
+
+    monkeypatch.setattr(harness, "_inject_door_access", lambda: ("http://127.0.0.1:1", "tok", _respawn))
+    monkeypatch.setattr(inject, "_request", lambda *a, **k: pytest.fail("posted without a tunnel"))
+    t = harness._InjectPlantTransport(harness.KubeAgentsHarness(), "run-1", "case-1", "1")
+    with pytest.raises(planted_report.PlantUnavailable):
+        t.plant_report("inject:c", "the report")
+
+
+def test_a_near_miss_first_line_is_the_directive_and_parse_refuses_it():
+    near = f"{DIRECTIVE} report: glued onto the directive line\nreply: which?\nfact1: a\nfact2: b"
+    assert planted_report.is_reply_under_planted_report(near)
+    with pytest.raises(ValueError):
+        planted_report.parse(near)

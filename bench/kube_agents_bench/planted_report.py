@@ -142,8 +142,11 @@ class PlantTransport(Protocol):
 
 
 def is_reply_under_planted_report(prompt: str) -> bool:
-    """Whether ``prompt``'s first line is :data:`DIRECTIVE`."""
-    return prompt.strip().partition("\n")[0].strip() == DIRECTIVE
+    """Whether ``prompt``'s first line starts with :data:`DIRECTIVE`. A near miss
+    (fields glued onto the directive's line) is one here too, so :func:`parse`
+    refuses it rather than the ask reaching the agent as text, as
+    :func:`relayed_report.is_reply_under_relayed_report` does."""
+    return prompt.strip().partition("\n")[0].startswith(DIRECTIVE)
 
 
 def parse(prompt: str) -> Planted | None:
@@ -156,6 +159,8 @@ def parse(prompt: str) -> Planted | None:
     """
     if not is_reply_under_planted_report(prompt):
         return None
+    if prompt.strip().partition("\n")[0].strip() != DIRECTIVE:
+        raise ValueError(f"{DIRECTIVE}: the directive must be alone on the first line")
     fields: dict[str, str] = {}
     for line in prompt.strip().splitlines()[1:]:
         line = line.strip()

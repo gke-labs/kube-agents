@@ -3068,9 +3068,16 @@ class _InjectPlantTransport:
 
     def plant_report(self, conversation: str, text: str) -> str:
         try:
-            base_url, token, _respawn = _inject_door_access()
+            base_url, token, respawn = _inject_door_access()
         except relayed_report.RelayUnavailable as exc:
             raise planted_report.PlantUnavailable(str(exc)) from exc
+        # The plant is the run's first request to the door, ahead of the
+        # reply that would open the tunnel in _execute_inject, so it opens the
+        # port-forward itself (a no-op when AGENT_INJECT_URL names one).
+        try:
+            respawn(reset=False)
+        except RuntimeError as exc:
+            raise planted_report.PlantUnavailable(f"the inject door's tunnel did not open: {exc}") from exc
         return _plant_on_inject_door(base_url, token, conversation, text)
 
     def reply(self, conversation: str, text: str, reply_to: str) -> planted_report.PlantedTurn:

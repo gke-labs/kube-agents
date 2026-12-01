@@ -146,7 +146,7 @@ TRACE_GRADABLE_CHECK_TYPES = frozenset({"tool_called"})
 WORKER_BLIND_CHECK_TYPES = frozenset({"worker_commands", "worker_agents", "worker_budget", "report_times_in_window"})
 TRANSPORT_BLIND_CHECK_TYPES = TRACE_GRADABLE_CHECK_TYPES | WORKER_BLIND_CHECK_TYPES
 # Entries the harness writes on the trajectory itself (``stop_hook.py``,
-# ``pushed_report.py``, ``idle_reply.py``, ``worker_trajectory.py``, ``burst_reads.py``), not calls read off the door's trace, so a lossy
+# ``pushed_report.py``, ``relayed_report.py``, ``planted_report.py``, ``idle_reply.py``, ``worker_trajectory.py``, ``burst_reads.py``), not calls read off the door's trace, so a lossy
 # trace says nothing about them: a ``tool_called`` leaf naming only these is
 # graded on every record.
 HARNESS_WRITTEN_ENTRIES = frozenset(
