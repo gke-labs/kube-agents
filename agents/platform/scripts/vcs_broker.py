@@ -3815,6 +3815,7 @@ class VcsBroker:
         expected_head_sha: str = "",
         out_context: dict[str, Any] | None = None,
         read_rules: bool = False,
+        scan_external_refs: bool = False,
     ) -> tuple[dict[str, Any], risk_classifier.ClassificationResult, list[str], bool]:
         """Fetch target & proposal refs into one bare scratch repo and classify in-process.
 
@@ -4244,9 +4245,23 @@ class VcsBroker:
                             status=automation_rules.INVALID,
                             error=f"not read ({type(exc).__name__})",
                         )
-                out_context["external_ref_paths"] = self._scan_external_ref_paths(
-                    bare_git, bare, target_tip
+                rules_read = out_context.get("rules")
+                need_ext_scan = scan_external_refs or (
+                    read_rules
+                    and bool(resolved_base)
+                    and target_branch == resolved_base
+                    and (
+                        rules_read is None
+                        or (
+                            rules_read.status == automation_rules.LOADED
+                            and automation_rules.has_risk_allow_rules(rules_read)
+                        )
+                    )
                 )
+                if need_ext_scan:
+                    out_context["external_ref_paths"] = self._scan_external_ref_paths(
+                        bare_git, bare, target_tip
+                    )
 
             return proposal, verdict, changed_paths, stale_base
         except WorkspaceError as exc:
@@ -4562,7 +4577,7 @@ class VcsBroker:
                 return False, "", None
             git_ctx: dict[str, Any] = {}
             _, verdict, changed_paths, stale_base = self._classify_proposal_from_git(
-                bound, number, proposal_override=proposal, out_context=git_ctx
+                bound, number, proposal_override=proposal, out_context=git_ctx, scan_external_refs=True
             )
             want, reason = self._evaluate_risk_automerge(
                 payload,

@@ -1740,6 +1740,17 @@ automerge:
         self.assertIn("another cluster", lbl_kust_blocked["reason"])
         self.assertEqual(self.forge.proposals[161]["labels"], ["risk:low"])
 
+        # Switch=off skips _scan_external_ref_paths entirely on proposal_risk_label
+        broker_off = self._make_broker(switch="off")
+        with mock.patch.object(
+            broker_off,
+            "_scan_external_ref_paths",
+            side_effect=AssertionError("external ref scan ran while automerge is off"),
+        ):
+            lbl_off = self._risk_label(broker_off, 161)
+        self.assertEqual(lbl_off["risk_level"], "low")
+        self.assertFalse(lbl_off["labelled"])
+
 
 class CommitStatusForgeTests(unittest.TestCase):
     """Verify broker-internal `commit_status_set` across forge providers via the public `providers` surface."""
