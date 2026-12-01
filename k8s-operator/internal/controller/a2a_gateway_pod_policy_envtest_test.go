@@ -62,6 +62,11 @@ const (
 	// The annotation the operator reads off the live policy before it hands the
 	// gateway the session key's Secret name.
 	gatewayPodPolicySessionKeyAnnotation = "kubeagents.x-k8s.io/allows-session-inference-key"
+	// GKE's gVisor RuntimeClass and the scheduling fields its RuntimeClass
+	// mutating admission injects onto every pod that selects it.
+	gvisorRuntimeClassName = "gvisor"
+	otherRuntimeClassName  = "kata"
+	gvisorRuntimeLabelKey  = "sandbox.gke.io/runtime"
 )
 
 // TestTheGatewayPodPolicyHoldsGatewayPodsToTheSessionShape runs the shipped
@@ -110,8 +115,26 @@ func TestTheGatewayPodPolicyHoldsGatewayPodsToTheSessionShape(t *testing.T) {
 	// preempts nothing.
 	mustCreate(ctx, t, admin, &schedulingv1.PriorityClass{ObjectMeta: metav1.ObjectMeta{Name: "high"}, Value: 1000})
 	mustCreate(ctx, t, admin, &schedulingv1.PriorityClass{ObjectMeta: metav1.ObjectMeta{Name: "zero"}, Value: 0})
-	// A runtime the gateway might pick; the API server refuses one that doesn't exist.
-	mustCreate(ctx, t, admin, &nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "gvisor"}, Handler: "runsc"})
+	// GKE's gvisor RuntimeClass carries nodeSelector and toleration scheduling
+	// fields that RuntimeClass mutating admission injects before our VAP runs;
+	// another RuntimeClass exercises the non-gvisor refusal.
+	mustCreate(ctx, t, admin, &nodev1.RuntimeClass{
+		ObjectMeta: metav1.ObjectMeta{Name: gvisorRuntimeClassName},
+		Handler:    "runsc",
+		Scheduling: &nodev1.Scheduling{
+			NodeSelector: map[string]string{gvisorRuntimeLabelKey: gvisorRuntimeClassName},
+			Tolerations: []corev1.Toleration{{
+				Key:      gvisorRuntimeLabelKey,
+				Operator: corev1.TolerationOpEqual,
+				Value:    gvisorRuntimeClassName,
+				Effect:   corev1.TaintEffectNoSchedule,
+			}},
+		},
+	})
+	mustCreate(ctx, t, admin, &nodev1.RuntimeClass{
+		ObjectMeta: metav1.ObjectMeta{Name: otherRuntimeClassName},
+		Handler:    "kata",
+	})
 	gateway := impersonatedClient(t, cfg, ns, gatewayPodPolicyAgent+"-a2a-gateway")
 
 	// The policy is stored before it is enforced; wait until a pod with the
@@ -155,6 +178,11 @@ func TestTheGatewayPodPolicyHoldsGatewayPodsToTheSessionShape(t *testing.T) {
 		// What mutating admission adds to every pod on GKE Autopilot, read off
 		// a live install's pods.
 		"the session pod as autopilot admits it": func(p *corev1.Pod) {
+			p.Spec.SchedulerName = "gke.io/optimize-utilization-scheduler"
+			p.Spec.Tolerations = autopilotTolerations()
+		},
+		"the session pod under gvisor as autopilot admits it": func(p *corev1.Pod) {
+			p.Spec.RuntimeClassName = ptr.To(gvisorRuntimeClassName)
 			p.Spec.SchedulerName = "gke.io/optimize-utilization-scheduler"
 			p.Spec.Tolerations = autopilotTolerations()
 		},
@@ -283,9 +311,39 @@ func TestTheGatewayPodPolicyHoldsGatewayPodsToTheSessionShape(t *testing.T) {
 				SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "platform-agent-secrets"}, Key: "k"},
 			}}}}}
 		}, host},
-		"no session label":   {func(p *corev1.Pod) { delete(p.Labels, "app.kubernetes.io/component") }, labels},
-		"an extra label":     {func(p *corev1.Pod) { p.Labels["app"] = "pa-gateway" }, labels},
-		"a runtimeClassName": {func(p *corev1.Pod) { p.Spec.RuntimeClassName = ptr.To("gvisor") }, scheduling},
+		"no session label":                     {func(p *corev1.Pod) { delete(p.Labels, "app.kubernetes.io/component") }, labels},
+		"an extra label":                       {func(p *corev1.Pod) { p.Labels["app"] = "pa-gateway" }, labels},
+		"a runtimeClassName other than gvisor": {func(p *corev1.Pod) { p.Spec.RuntimeClassName = ptr.To(otherRuntimeClassName) }, scheduling},
+		"the gvisor nodeSelector without runtimeClassName": {func(p *corev1.Pod) {
+			p.Spec.NodeSelector = map[string]string{gvisorRuntimeLabelKey: gvisorRuntimeClassName}
+		}, selector},
+		"an extra nodeSelector beside gvisor": {func(p *corev1.Pod) {
+			p.Spec.RuntimeClassName = ptr.To(gvisorRuntimeClassName)
+			p.Spec.NodeSelector = map[string]string{"cloud.google.com/gke-nodepool": "system"}
+		}, selector},
+		"the gvisor toleration without runtimeClassName": {func(p *corev1.Pod) {
+			p.Spec.Tolerations = []corev1.Toleration{{
+				Key: gvisorRuntimeLabelKey, Operator: corev1.TolerationOpEqual, Value: gvisorRuntimeClassName, Effect: corev1.TaintEffectNoSchedule,
+			}}
+		}, scheduling},
+		"the gvisor toleration matched by Exists": {func(p *corev1.Pod) {
+			p.Spec.RuntimeClassName = ptr.To(gvisorRuntimeClassName)
+			p.Spec.Tolerations = []corev1.Toleration{{
+				Key: gvisorRuntimeLabelKey, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule,
+			}}
+		}, scheduling},
+		"the gvisor toleration with another value": {func(p *corev1.Pod) {
+			p.Spec.RuntimeClassName = ptr.To(gvisorRuntimeClassName)
+			p.Spec.Tolerations = []corev1.Toleration{{
+				Key: gvisorRuntimeLabelKey, Operator: corev1.TolerationOpEqual, Value: otherRuntimeClassName, Effect: corev1.TaintEffectNoSchedule,
+			}}
+		}, scheduling},
+		"the gvisor toleration with another effect": {func(p *corev1.Pod) {
+			p.Spec.RuntimeClassName = ptr.To(gvisorRuntimeClassName)
+			p.Spec.Tolerations = []corev1.Toleration{{
+				Key: gvisorRuntimeLabelKey, Operator: corev1.TolerationOpEqual, Value: gvisorRuntimeClassName, Effect: corev1.TaintEffectNoExecute,
+			}}
+		}, scheduling},
 		"a nodeSelector": {func(p *corev1.Pod) {
 			p.Spec.NodeSelector = map[string]string{"cloud.google.com/gke-nodepool": "system"}
 		}, selector},

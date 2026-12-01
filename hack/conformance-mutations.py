@@ -1981,6 +1981,29 @@ Mutation(
         "had before the toggles were split",
     ),
     Mutation(
+        "C1-default-shell-sandbox-runtime-class-empty",
+        "charts/kube-agents/values.yaml",
+        (
+            '        runtimeClassName: "gvisor"\n',
+            '        runtimeClassName: ""\n',
+        ),
+        "test_C1_default_install_sandboxes_model_executing_workloads_under_gvisor",
+        "clear the chart's shellSandbox.runtimeClassName default, which drops "
+        "gVisor kernel isolation from <agent>-shell, AgentProfile workers, and "
+        "A2A session pods on default installs",
+    ),
+    Mutation(
+        "C1-a2a-session-runtime-class-env-drift",
+        "a2a/gateway/config.go",
+        (
+            'const envSessionRuntimeClass = "A2A_SESSION_RUNTIME_CLASS"',
+            'const envSessionRuntimeClass = "A2A_SESSION_RUNTIME_CLASS_DRIFT"',
+        ),
+        "test_C1_default_install_sandboxes_model_executing_workloads_under_gvisor",
+        "misspell the A2A session RuntimeClass env var on the gateway side so "
+        "spawned session pods silently fall back to the host kernel",
+    ),
+    Mutation(
         "C1-cidr-guard-inert",
         "k8s-operator/internal/controller/platformagent_egress_policy.go",
         ("\tif reason := ipv4MappedRefusal(prefix, cidr); reason != \"\" {\n\t\treturn reason\n\t}\n", ""),
