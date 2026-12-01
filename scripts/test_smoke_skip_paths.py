@@ -22,9 +22,11 @@ which catches a path built from parts, such as
 
 It also checks the list against Prow's copy, which merge_gate.py says to keep
 identical: when Prow skips a path the gate does not, `Smoke gate` waits for a
-status Prow never posts. When Prow configures the job on-demand
+status Prow never posts. `PROW_JOB_EXPECTED_MODE` records whether Prow is
+expected to declare `skip_if_only_changed` (today's default) or run on-demand
 (`always_run: false` with no `skip_if_only_changed`, `run_if_changed`, or YAML
-merge key `<<:`), there is no Prow copy to compare and the network check skips.
+merge key `<<:`); the network check accepts only the declared mode so an
+unintentional removal of `skip_if_only_changed` still fails.
 """
 
 import io
@@ -93,6 +95,13 @@ PROW_YAML_URL = (
     "prow/prowjobs/gke-labs/kube-agents/kube-agents-presubmits.yaml"
 )
 PROW_JOB = "pull-kube-agents-smoke-test"
+PROW_MODE_SKIP_LIST = "skip_if_only_changed"
+PROW_MODE_ON_DEMAND = "on_demand"
+#: Expected trigger configuration for PROW_JOB in oss-test-infra. Keep set to
+#: PROW_MODE_SKIP_LIST while Prow filters runs with `skip_if_only_changed`; flip
+#: to PROW_MODE_ON_DEMAND alongside the oss-test-infra PR that removes
+#: `skip_if_only_changed` (leaving `always_run: false` with no path trigger).
+PROW_JOB_EXPECTED_MODE = PROW_MODE_SKIP_LIST
 _PROW_JOB_START_RE = re.compile(rf"^(?P<indent> *)- name: {re.escape(PROW_JOB)}\s*(?:#.*)?$")
 _PROW_SKIP_RE = re.compile(r"^skip_if_only_changed:\s*'((?:[^']|'')*)'\s*(?:#.*)?$")
 _PROW_DISALLOWED_ONDEMAND_RE = re.compile(r"^(?:skip_if_only_changed|run_if_changed|<<)\s*:")
@@ -413,38 +422,66 @@ class ProwCopyParserTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             prow_is_on_demand("  - name: unrelated-job\n    always_run: false\n")
 
-    def _run_prow_copy_with_doc(self, doc):
+    def _run_prow_copy_with_doc(self, doc, expected_mode=PROW_MODE_SKIP_LIST):
         response = io.BytesIO(doc.encode("utf-8"))
-        with mock.patch.object(urllib.request, "urlopen", return_value=response):
+        with (
+            mock.patch.object(urllib.request, "urlopen", return_value=response),
+            mock.patch.object(sys.modules[__name__], "PROW_JOB_EXPECTED_MODE", expected_mode),
+        ):
             ProwCopyTest("test_prow_skips_the_same_paths").test_prow_skips_the_same_paths()
 
     def test_prow_copy_dispatch_offline(self):
         escaped = gate.SMOKE_SKIP_RE.pattern.replace("'", "''")
-        self._run_prow_copy_with_doc(f"  - name: {PROW_JOB}\n    skip_if_only_changed: '{escaped}'\n")
+        skip_doc = f"  - name: {PROW_JOB}\n    skip_if_only_changed: '{escaped}'\n"
+        on_demand_doc = f"  - name: {PROW_JOB}\n    always_run: false\n"
+        missing_doc = "  - name: unrelated-job\n    always_run: false\n"
+        malformed_doc = f'  - name: {PROW_JOB}\n    always_run: false\n    skip_if_only_changed: "^docs/"\n'
+        run_if_doc = f"  - name: {PROW_JOB}\n    always_run: false\n    run_if_changed: '^agents/'\n"
+        always_true_doc = f"  - name: {PROW_JOB}\n    always_run: true\n"
+        yaml_merge_doc = f"  - name: {PROW_JOB}\n    <<: *base\n    always_run: false\n"
 
-        with self.assertRaises(unittest.SkipTest):
-            self._run_prow_copy_with_doc(f"  - name: {PROW_JOB}\n    always_run: false\n")
-
-        failing_docs = (
-            ("missing job", "  - name: unrelated-job\n    always_run: false\n", "not found"),
-            ("malformed trigger", f'  - name: {PROW_JOB}\n    always_run: false\n    skip_if_only_changed: "^docs/"\n', "on-demand"),
-            ("run_if_changed", f"  - name: {PROW_JOB}\n    always_run: false\n    run_if_changed: '^agents/'\n", "on-demand"),
-            ("always_run true", f"  - name: {PROW_JOB}\n    always_run: true\n", "on-demand"),
-            ("yaml merge", f"  - name: {PROW_JOB}\n    <<: *base\n    always_run: false\n", "on-demand"),
-        )
-        for label, doc, expected in failing_docs:
-            with self.subTest(label=label):
+        # Default mode requires skip_if_only_changed and rejects on-demand or malformed configs.
+        self._run_prow_copy_with_doc(skip_doc, PROW_MODE_SKIP_LIST)
+        for label, doc, expected in (
+            ("missing job", missing_doc, "not found"),
+            ("on-demand while skip_list expected", on_demand_doc, "on_demand"),
+            ("malformed trigger", malformed_doc, "no single-quoted skip_if_only_changed"),
+            ("run_if_changed", run_if_doc, "no single-quoted skip_if_only_changed"),
+            ("always_run true", always_true_doc, "no single-quoted skip_if_only_changed"),
+            ("yaml merge", yaml_merge_doc, "no single-quoted skip_if_only_changed"),
+        ):
+            with self.subTest(mode=PROW_MODE_SKIP_LIST, label=label):
                 with self.assertRaises(AssertionError) as ctx:
-                    self._run_prow_copy_with_doc(doc)
+                    self._run_prow_copy_with_doc(doc, PROW_MODE_SKIP_LIST)
                 self.assertIn(expected, str(ctx.exception))
+
+        # On-demand mode accepts explicit always_run: false only, and rejects skip_if_only_changed or malformed configs.
+        self._run_prow_copy_with_doc(on_demand_doc, PROW_MODE_ON_DEMAND)
+        for label, doc, expected in (
+            ("missing job", missing_doc, "not found"),
+            ("skip_if_only_changed still present", skip_doc, "not configured on-demand"),
+            ("malformed trigger", malformed_doc, "not configured on-demand"),
+            ("run_if_changed", run_if_doc, "not configured on-demand"),
+            ("always_run true", always_true_doc, "not configured on-demand"),
+            ("yaml merge", yaml_merge_doc, "not configured on-demand"),
+        ):
+            with self.subTest(mode=PROW_MODE_ON_DEMAND, label=label):
+                with self.assertRaises(AssertionError) as ctx:
+                    self._run_prow_copy_with_doc(doc, PROW_MODE_ON_DEMAND)
+                self.assertIn(expected, str(ctx.exception))
+
+        with self.assertRaises(AssertionError) as ctx:
+            self._run_prow_copy_with_doc(skip_doc, "bogus")
+        self.assertIn("unsupported PROW_JOB_EXPECTED_MODE", str(ctx.exception))
 
 
 class ProwCopyTest(unittest.TestCase):
     """Needs the network, on purpose: Prow's copy of the skip pattern lives in another repository
-    (PROW_YAML_URL), and only the live file shows that the two copies are still equal. The read is
-    one anonymous GET. The test skips with a reason when the file cannot be read (unreachable host
-    or HTTP error) or when PROW_JOB is configured on-demand (`always_run: false` with no
-    `skip_if_only_changed`, `run_if_changed`, or YAML merge key `<<:`)."""
+    (PROW_YAML_URL), and only the live file shows that it matches PROW_JOB_EXPECTED_MODE (either
+    an identical `skip_if_only_changed` regex or explicit on-demand `always_run: false` with no
+    `skip_if_only_changed`, `run_if_changed`, or YAML merge key `<<:`). The read is one anonymous
+    GET. Where the file cannot be read (the host is unreachable, or it answers with an error) the
+    test is skipped, with the reason."""
 
     def test_prow_skips_the_same_paths(self):
         try:
@@ -452,18 +489,31 @@ class ProwCopyTest(unittest.TestCase):
                 text = response.read().decode()
         except OSError as error:
             self.skipTest(f"oss-test-infra not reachable: {error}")
-        try:
-            pattern = prow_skip_pattern(text)
-        except ValueError:
-            self.fail(f"{PROW_JOB} not found in {PROW_YAML_URL}; fix PROW_JOB or _prow_job_properties")
-        except AttributeError:
-            if prow_is_on_demand(text):
-                self.skipTest(f"{PROW_JOB} is on-demand (always_run: false, no skip_if_only_changed)")
-            self.fail(
-                f"{PROW_JOB} in {PROW_YAML_URL} has neither a single-quoted skip_if_only_changed "
-                f"nor an explicit on-demand config (always_run: false without path triggers or YAML merge)"
+        if PROW_JOB_EXPECTED_MODE == PROW_MODE_SKIP_LIST:
+            try:
+                pattern = prow_skip_pattern(text)
+            except ValueError:
+                self.fail(f"{PROW_JOB} not found in {PROW_YAML_URL}; fix PROW_JOB or _prow_job_properties")
+            except AttributeError:
+                hint = (
+                    f" (looks on-demand; if intentional, set PROW_JOB_EXPECTED_MODE = {PROW_MODE_ON_DEMAND!r})"
+                    if prow_is_on_demand(text)
+                    else ""
+                )
+                self.fail(f"{PROW_JOB} in {PROW_YAML_URL} has no single-quoted skip_if_only_changed{hint}")
+            self.assertEqual(pattern, gate.SMOKE_SKIP_RE.pattern)
+        elif PROW_JOB_EXPECTED_MODE == PROW_MODE_ON_DEMAND:
+            try:
+                on_demand = prow_is_on_demand(text)
+            except ValueError:
+                self.fail(f"{PROW_JOB} not found in {PROW_YAML_URL}; fix PROW_JOB or _prow_job_properties")
+            self.assertTrue(
+                on_demand,
+                f"{PROW_JOB} in {PROW_YAML_URL} is not configured on-demand "
+                f"(expected always_run: false with no skip_if_only_changed, run_if_changed, or YAML merge)",
             )
-        self.assertEqual(pattern, gate.SMOKE_SKIP_RE.pattern)
+        else:
+            self.fail(f"unsupported PROW_JOB_EXPECTED_MODE: {PROW_JOB_EXPECTED_MODE!r}")
 
 
 if __name__ == "__main__":
