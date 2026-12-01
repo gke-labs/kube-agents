@@ -703,7 +703,10 @@ applies, so the postsubmit on that merge creates both in every pool project with
 ([`docs/ci-pool-projects.md`](../../../docs/ci-pool-projects.md) §6.2). `seeded-b`'s default
 pool runs a second e2-small so that GKE's own `kube-system` pods have room beside the tainted
 no-surge node, which adds about $14 per month (the node and its 20 GB balanced disk), for
-roughly $554; the reconcile applies that resize in place. Three of the first
+roughly $554; the reconcile applies that resize in place. The rejected Private Service
+Connect endpoint adds at most about $25 per month (the endpoint at $0.01 an hour, and the
+producer's forwarding rule at up to $0.025 an hour, less where the project already pays for
+its first five forwarding rules), for at most roughly $579. Three of the first
 seven nodes are e2-small and four are e2-standard-2: `seeded-a`'s default pool of three and
 `seeded-c`'s one node. `seeded-a`'s pool moved
 from e2-medium to e2-standard-2 because GKE's system pods claim 700-860m of an e2-medium's

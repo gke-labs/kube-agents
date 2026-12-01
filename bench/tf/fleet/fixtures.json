@@ -2266,7 +2266,7 @@
       "cluster_slot": null,
       "namespace": null,
       "probes": ["forwarding-rule/psc-reject-ep-*"],
-      "fixture": "psc-reject-ep-<prefix>, a Private Service Connect endpoint in the consumer VPC psc-consumer-<prefix>, targeting the service attachment psc-producer-<prefix>, which publishes an internal passthrough load balancer in the producer VPC psc-producer-<prefix> and lists the project itself on its reject list, so the endpoint reads pscConnectionStatus REJECTED: the networking SOP's 2.3 psc-routing-deadlock (object ForwardingRule/<region>/psc-reject-ep-<prefix>). The backend service's one backend is an empty unmanaged instance group, so the cost audit's orphan-lb does not fire on the plant. Project-scoped, as world-open-ingress is; the probe lists forwarding rules, and only the endpoint's forwarding rule starts with psc-reject-ep- (its internal address shares the name)",
+      "fixture": "psc-reject-ep-<prefix>, a Private Service Connect endpoint in the consumer VPC psc-consumer-<prefix>, targeting the service attachment psc-producer-<prefix>, which publishes an internal passthrough load balancer in the producer VPC psc-producer-<prefix> and lists the project itself on its reject list, so the endpoint reads pscConnectionStatus REJECTED: the networking SOP's 2.3 psc-routing-deadlock (object ForwardingRule/<region>/psc-reject-ep-<prefix>). The backend service's one backend is an empty unmanaged instance group, so the cost audit's orphan-lb does not fire on the plant. Project-scoped, as world-open-ingress is; only the endpoint's name starts with psc-reject-ep- (its internal address is psc-consumer-<prefix>-ep)",
       "state": [
         {
           "subject": "forwarding-rule/psc-reject-ep-*",

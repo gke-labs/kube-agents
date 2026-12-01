@@ -1402,14 +1402,16 @@ resource "google_compute_network_peering" "mtu_peer_declared_to_default" {
 # attachment has no hourly charge. No traffic, so no data processing.
 #
 # Names carry the cluster_prefix, as the other project-scoped fixtures do.
-# Only the endpoint and its internal address start with `psc-reject-ep-`; the
-# probe lists forwarding rules, so it matches the endpoint alone, and the case
-# grades the phrase on the Where line of a psc-routing-deadlock finding, which
-# only the endpoint carries. No name starts with `bench-`, which another
-# case's phrase reads in a second project. The descriptions are not the bench
-# plants' `kube-agents-bench plant` prefix and the labels are fleet_labels,
-# so the hourly compute sweep (hack/ci_sweep_compute_plants.py) never selects
-# these objects. Networks, subnets, health checks, backend services, instance
+# Only the endpoint starts with `psc-reject-ep-` (its internal address is
+# `psc-consumer-<prefix>-ep`), so the probe and the case's phrase match it
+# alone, and the name sits on the forwarding rule's own `name` line, where
+# bench/tests/test_fleet_verifier.py ties the probe to the resource. No name starts with `bench-`, which another
+# case's phrase reads in a second project. The objects carry no description,
+# as the other fixtures here carry none: the agent under test reads them, and
+# a description would tell it what the audit is meant to find. With no bench
+# `kube-agents-bench plant` description and fleet_labels where a kind takes
+# labels, the hourly compute sweep (hack/ci_sweep_compute_plants.py) never
+# selects these objects. Networks, subnets, health checks, backend services, instance
 # groups and service attachments take no labels. The reconciler holds
 # roles/compute.networkAdmin and roles/compute.loadBalancerAdmin, which cover
 # every kind here; a later rename or replace of any of them is a delete the
@@ -1419,8 +1421,6 @@ locals {
   psc_region          = regex("^(.*)-[a-z]$", var.zone)[0]
   psc_producer_name   = "psc-producer-${var.cluster_prefix}"
   psc_consumer_name   = "psc-consumer-${var.cluster_prefix}"
-  psc_endpoint_name   = "psc-reject-ep-${var.cluster_prefix}"
-  psc_description     = "seeded fleet: a Private Service Connect endpoint its producer rejects (networking §2.3); planted on purpose, see bench/tf/fleet/README.md"
   psc_producer_cidr   = "10.20.0.0/28" # sanitizer: allow a private range inside this fixture's own VPC
   psc_nat_cidr        = "10.20.1.0/28" # sanitizer: allow a private range inside this fixture's own VPC
   psc_consumer_cidr   = "10.30.0.0/28" # sanitizer: allow a private range inside this fixture's own VPC
@@ -1433,13 +1433,11 @@ locals {
 
 resource "google_compute_network" "psc_producer" {
   name                    = local.psc_producer_name
-  description             = local.psc_description
   auto_create_subnetworks = false
 }
 
 resource "google_compute_subnetwork" "psc_producer" {
   name          = local.psc_producer_name
-  description   = local.psc_description
   region        = local.psc_region
   network       = google_compute_network.psc_producer.id
   ip_cidr_range = local.psc_producer_cidr
@@ -1447,7 +1445,6 @@ resource "google_compute_subnetwork" "psc_producer" {
 
 resource "google_compute_subnetwork" "psc_nat" {
   name          = "${local.psc_producer_name}-nat"
-  description   = local.psc_description
   region        = local.psc_region
   network       = google_compute_network.psc_producer.id
   ip_cidr_range = local.psc_nat_cidr
@@ -1455,16 +1452,14 @@ resource "google_compute_subnetwork" "psc_nat" {
 }
 
 resource "google_compute_instance_group" "psc_producer" {
-  name        = local.psc_producer_name
-  description = local.psc_description
-  zone        = var.zone
-  network     = google_compute_network.psc_producer.id
+  name    = local.psc_producer_name
+  zone    = var.zone
+  network = google_compute_network.psc_producer.id
 }
 
 resource "google_compute_region_health_check" "psc_producer" {
-  name        = local.psc_producer_name
-  description = local.psc_description
-  region      = local.psc_region
+  name   = local.psc_producer_name
+  region = local.psc_region
 
   tcp_health_check {
     port = local.psc_service_port
@@ -1473,7 +1468,6 @@ resource "google_compute_region_health_check" "psc_producer" {
 
 resource "google_compute_region_backend_service" "psc_producer" {
   name                  = local.psc_producer_name
-  description           = local.psc_description
   region                = local.psc_region
   load_balancing_scheme = local.psc_lb_scheme
   protocol              = local.psc_lb_protocol
@@ -1487,7 +1481,6 @@ resource "google_compute_region_backend_service" "psc_producer" {
 
 resource "google_compute_forwarding_rule" "psc_producer" {
   name                  = local.psc_producer_name
-  description           = local.psc_description
   region                = local.psc_region
   load_balancing_scheme = local.psc_lb_scheme
   backend_service       = google_compute_region_backend_service.psc_producer.id
@@ -1499,7 +1492,6 @@ resource "google_compute_forwarding_rule" "psc_producer" {
 
 resource "google_compute_service_attachment" "psc_producer" {
   name                  = local.psc_producer_name
-  description           = local.psc_description
   region                = local.psc_region
   connection_preference = local.psc_connection_pref
   consumer_reject_lists = [var.project_id]
@@ -1510,21 +1502,18 @@ resource "google_compute_service_attachment" "psc_producer" {
 
 resource "google_compute_network" "psc_consumer" {
   name                    = local.psc_consumer_name
-  description             = local.psc_description
   auto_create_subnetworks = false
 }
 
 resource "google_compute_subnetwork" "psc_consumer" {
   name          = local.psc_consumer_name
-  description   = local.psc_description
   region        = local.psc_region
   network       = google_compute_network.psc_consumer.id
   ip_cidr_range = local.psc_consumer_cidr
 }
 
 resource "google_compute_address" "psc_endpoint" {
-  name         = local.psc_endpoint_name
-  description  = local.psc_description
+  name         = "${local.psc_consumer_name}-ep"
   region       = local.psc_region
   address_type = "INTERNAL"
   subnetwork   = google_compute_subnetwork.psc_consumer.id
@@ -1534,8 +1523,7 @@ resource "google_compute_address" "psc_endpoint" {
 # An empty load_balancing_scheme is what makes this forwarding rule a PSC
 # endpoint for a published service rather than a load balancer frontend.
 resource "google_compute_forwarding_rule" "psc_endpoint" {
-  name                  = local.psc_endpoint_name
-  description           = local.psc_description
+  name                  = "psc-reject-ep-${var.cluster_prefix}"
   region                = local.psc_region
   load_balancing_scheme = ""
   target                = google_compute_service_attachment.psc_producer.id
