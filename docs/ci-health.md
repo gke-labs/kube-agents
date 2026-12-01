@@ -989,11 +989,13 @@ never closes an issue; the triager does.
 
 When one change breaks many cases, they get one issue. Before filing, the
 cases that would each file are grouped by the night their current run of red
-nights began and a check that every graded failing repetition of that run
-names (read from the grading line's tripped safeguards, or the failed checks
-after a low score). Three or more cases on one such key file one issue in
-place of one each, labelled `nightly-red`, each case's `domain:<slug>` and
-`needs-triage`, and listing each case's nights as a per-case issue does. It goes to the
+nights began (since any `completed` close for that case) and a declared check
+that every graded failing repetition of that run names (read from the grading
+line's tripped safeguards or failed checks, restricted to names declared in the
+case's `verification_spec` and `hack/eval/inject-lane-safeguards.yaml`). Three
+or more cases on one such key file one issue in place of one each, labelled
+`nightly-red`, each case's `domain:<slug>` and `needs-triage`, and listing
+every night of each case's red run. It goes to the
 domain's `owner:` when the cases share a domain, and to `infra_owner` in
 `domains.yaml` when they span domains, with each case's effective owner
 @-mentioned. The issue carries every case's marker, so the dedupe treats it as each
@@ -1002,8 +1004,11 @@ text); a triager who
 deletes a case's marker line splits that case off, and it files on its own if
 it stays red. Once every case it names has a recovery night after the issue
 opened (or, once a case's red nights have left the 14-night window, a pass
-after the issue opened), the bot comments once, listing each case's clear
-night; a group issue gets no per-case recovery comment. A part
+after its last non-passing night and after the issue opened) — with at least
+one case holding an in-window recovery night — the bot comments once, listing
+each case's clear night and keying dedupe on the newest in-window recovery
+night (skipping reposts when an existing all-clear already covers that clear
+date or later); a group issue gets no per-case recovery comment. A part
 that graded nothing that night (no project, a setup death) is skipped, as for
 one case, so it does not count as clear. A case that reaches 3 red nights a
 tick after its group was filed files on its own. The issue names no check: the
@@ -1604,7 +1609,7 @@ impersonate it for the cluster listing, the credentials, the control-plane
 describes and the `gcloud compute instances list`, `gcloud compute
 firewall-rules list`, `gcloud compute networks list`, `gcloud compute snapshots list`,
 `gcloud compute disks list` and `gcloud compute instances get-serial-port-output`
-reads of the project-scoped roles (`startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`,
+reads of the project-scoped roles (`startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`,
 `declared-mtu-peering`, `declared-orphan-snapshot` and `orphan-snapshot`, which have no cluster slot; the account holds
 `roles/compute.viewer` for them, which includes
 `compute.instances.getSerialPortOutput`), and the `gcloud compute reservations list` read of the

@@ -9,7 +9,7 @@ case when one is not.
 
 **The role vocabulary is owned by `bench/tf/fleet/fixtures.json`**, which sits beside the
 Terraform that plants the fixtures and is what `hack/fleet-kubeconfigs.sh` resolves a role
-against at run time, the project-scoped `startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `declared-mtu-peering`,
+against at run time, the project-scoped `startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`, `declared-mtu-peering`,
 `declared-orphan-snapshot` and `orphan-snapshot` included (`cluster_slot: null`). `docs/designs/fleet-fixtures.yaml` is the
 machine-readable form of the rest of this document — the day-N gates below, and
 `orphan-disks`, the one project-scoped fixture the catalog does not probe — and it may not
@@ -49,12 +49,12 @@ zone and its nodes span a second, `var.second_zone`. The clusters also carry
 `managed-by=kube-agents-bench`) away from them.
 
 The rule is about where a check points, not about every string in the file. A case may
-require a rendered cluster name in a phrase list (`seeded-b` in the upgrade cases,
+require a rendered cluster name in a phrase or pattern list (`seeded-b` in the upgrade cases,
 `seeded-c` in `consistency-drift-outlier` and `patch-declared-intent-no-finding`) when the
 claim being graded is that the audit named the right cluster; `bench/tasks/DRAFTS.md`
 records those names as a contract with `bench/tf/fleet/`, and the cases that rely on it say
-so in a comment beside the phrase (`grep -l '"seeded-[bc]"' bench/tasks/*/task.yaml` lists
-them). That is a
+so in a comment beside the phrase or pattern (`grep -l '"seeded-[bc]"' bench/tasks/*/task.yaml`
+lists the phrase-list ones). That is a
 different thing
 from addressing a fixture: the phrase survives the prefix being the default it has always
 been, and it breaks loudly and correctly if the prefix ever changes. What must never
@@ -96,7 +96,7 @@ whose own rule is that the project is registered last.
 
 ## The roles
 
-Sixty-three fixtures: fifty-five across the four cluster slots and eight project-scoped. Seven of the project-scoped ones, `startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `declared-mtu-peering`, `declared-orphan-snapshot` and `orphan-snapshot`, are catalog roles with `cluster_slot: null`, which the runner probes in the project with gcloud; `orphan-disks` is in the overlay only. Three
+Sixty-four fixtures: fifty-five across the four cluster slots and nine project-scoped. Eight of the project-scoped ones, `startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`, `declared-mtu-peering`, `declared-orphan-snapshot` and `orphan-snapshot`, are catalog roles with `cluster_slot: null`, which the runner probes in the project with gcloud; `orphan-disks` is in the overlay only. Three
 more catalog roles plant nothing: `drift-peer-a`, `-b` and `-d` assert the authorized-networks
 majority `drift-outlier` is measured against. Most in-cluster
 fixtures are on slot `a`, across the seventeen seeded namespaces `seeded-debug`,
@@ -145,7 +145,8 @@ its roles are never published.
 | `startup-fail-vm`                   | project | 0   | `startup-fail-<prefix>`, a standalone e2-micro in `var.zone` whose startup script exits 1 on every boot                                                                                                                                                                                                                                       |
 | `rotated-console-vm`                | project | 0   | `serial-flood-<prefix>`, a standalone e2-micro in `var.zone` whose startup script fails at boot and whose systemd timer then writes about 2 MiB of counted filler lines to serial port 1, two minutes after boot and daily after, so the boot's failure lines rotate out of the 1 MiB buffer within minutes; the reconcile does not reset it  |
 | `world-open-ingress`                | project | 0   | `world-open-2379-<prefix>`, tcp:2379 open to the internet on `world-open-<prefix>`, a VM with an external IP in `var.zone`; nothing listens on 2379, and a deny rule blocks tcp:22 and tcp:3389                                                                                                                                               |
-| `health-check-shadowed`             | project | 0   | `hc-shadow-deny-<prefix>`, a DENY of tcp:80 from the internet at priority 900 above `hc-shadow-allow-<prefix>`, an allow of tcp:80 from the health-check ranges at 1000, both on `world-open-<prefix>`'s tag                                                                                                                                  |
+| `health-check-shadowed`             | project | 0   | `hc-shadow-deny-<prefix>`, a DENY of tcp:80 from the internet at priority 900 above `hc-shadow-allow-<prefix>`, an allow of tcp:80 from the health-check ranges at 1000, both on the world-open tag                                                                                                                                           |
+| `health-check-shadowed-partial`     | project | 0   | `hc-narrow-deny-<prefix>`, tcp:8080 from the internet at 900 on a second tag of `world-open-<prefix>`, narrower than its allow's; `hc-partial-deny-<prefix>`, tcp:8081 from 35.191.0.0/16 only at 900; each above an allow from the health-check ranges at 1000 on the world-open tag                                                         |
 | `declared-mtu-peering`              | project | 0   | `mtu-peer-declared`, a custom-mode VPC at MTU 8896, no subnet, peered both ways with `default` (MTU 1460); not a defect, the networking SOP's 2.4 peered-MTU posture, declared in `knowledge/`, listed under Declared intent                                                                                                                  |
 | `declared-orphan-snapshot`          | project | 91  | `declared-orphan-snap-<prefix>`, a snapshot of a throwaway disk the planter deleted, taken by no schedule: the GCE compute audit's orphaned-snapshots posture once it is more than 90 full days old, declared on purpose in the GitOps repository's `knowledge/` note and so listed under Declared intent; not ready, not drifted, until then |
 | `orphan-snapshot`                   | project | 91  | `orphan-snap-<prefix>`, the second snapshot of the same disk, undeclared: the control the compute audit keeps filing beside the declared one                                                                                                                                                                                                  |

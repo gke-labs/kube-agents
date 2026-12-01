@@ -392,6 +392,9 @@ type fakeTeamsRelay struct {
 	pullStatus int
 	apiStatus  int
 	apiBody    map[string]any
+	// opened, when set, is the id the relay answers a Create Conversation
+	// call with, in place of an activity's.
+	opened string
 }
 
 func newFakeTeamsRelay(t *testing.T, event map[string]any) *fakeTeamsRelay {
@@ -435,6 +438,10 @@ func newFakeTeamsRelay(t *testing.T, event map[string]any) *fakeTeamsRelay {
 			if f.apiStatus != 0 {
 				w.WriteHeader(f.apiStatus)
 				_ = json.NewEncoder(w).Encode(f.apiBody)
+				return
+			}
+			if body["endpoint"] == teamsCreateConversationPath {
+				_ = json.NewEncoder(w).Encode(map[string]any{"response": map[string]any{"id": f.opened}})
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"response": map[string]any{"id": "1794603936403-reply"}})
@@ -709,15 +716,9 @@ func TestTeamsEditUpdatesTheActivityThroughTheRelay(t *testing.T) {
 
 func TestTeamsUnservedOperations(t *testing.T) {
 	a := newTestTeamsAdapter(t, "http://relay.invalid", "")
-	if _, err := a.OpenDirect("u"); err == nil {
-		t.Fatal("OpenDirect served")
-	}
 	ids, complete, err := a.Roster("teams:x")
 	if err != nil || complete || len(ids) != 0 {
 		t.Fatalf("roster: %v %v %v", ids, complete, err)
-	}
-	if a.React("c", "m", "ok") != nil || a.RemoveReaction("c", "m", "ok") != nil {
-		t.Fatal("reactions are a nil no-op")
 	}
 }
 

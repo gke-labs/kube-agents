@@ -53,8 +53,8 @@ const (
 	forgeReasonRateLimited     = "RateLimited"
 	forgeReasonFailed          = "Failed"
 	// forgeReasonSweepStale is the Unknown reason: no provider is known to
-	// fail, and at least one was last attempted over an hour ago, so the
-	// broker serves its age alone.
+	// fail, and the broker serves a provider's age alone, which it does once
+	// its readings sweep last reported over an hour ago.
 	forgeReasonSweepStale = "SweepStale"
 
 	// forgeProviderOther is the provider the broker reports a managed
@@ -84,14 +84,14 @@ const (
 	forgeAnsweringFormat    = "%s: %s %s"
 	forgeAnswerVerb         = "answer"
 	forgeAnswersVerb        = "answers"
-	forgeStaleClause        = ": last attempted over an hour ago. "
+	forgeStaleClause        = ": the broker's readings sweep last reported over an hour ago. "
 	forgeProviderSeparator  = "; "
 	forgeListSeparator      = ", "
 	forgeSentenceEnd        = "."
 	forgeSentenceBreak      = ". "
 
 	forgeNotConnectedHint = "The agent cannot read those repositories, so its proposals and their outcomes are not seen. Check the forge's credential, and for a GitHub App its installation on the repository; the broker's log names each repository under \"proposal readings\"."
-	forgeStaleHint        = "The broker's readings sweep has not attempted it since; a repository whose credential cannot name its account is not attempted again until the broker restarts."
+	forgeStaleHint        = "The broker serves no connection state for it until the sweep reports again; check the broker's log. A broker older than this operator also does this, until it restarts, for a repository whose credential cannot name its account."
 )
 
 // forgeReasons is the False reason for each connection state.
@@ -198,8 +198,8 @@ type forgeProviderSummary struct {
 	provider  string
 	connected bool
 	hasState  bool
-	// stale is set when an entry merged here has no state: the broker last
-	// attempted it over an hour ago. A fresh entry beside it does not hide it.
+	// stale is set when an entry merged here has no state: the sweep last
+	// reported it over an hour ago. A fresh entry beside it does not hide it.
 	stale        bool
 	repositories map[string]int64
 }
@@ -263,7 +263,7 @@ func forgeFailing(summary forgeProviderSummary) (clause, worst string) {
 
 // forgeCondition is the condition a reading calls for. False when a provider
 // is not connected, with the worst state as the reason; Unknown when none is
-// known to fail and one was last attempted over an hour ago; True when every
+// known to fail and the sweep last reported one over an hour ago; True when every
 // provider's repositories answered. nil for a reading that names no provider:
 // the caller removes the condition, since there is no forge to report.
 func forgeCondition(agent *agentv1alpha1.PlatformAgent, reading *usageForgeReading) *metav1.Condition {

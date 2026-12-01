@@ -532,7 +532,8 @@ func IsUnreachable(err error) bool { return errors.Is(err, errUnreachable) }
 // ctx ends the wait too, with the unreachable refusal, so a caller that is
 // shutting down or was canceled tells the two apart by ctx.Err() as before.
 func (c *Client) Check(ctx context.Context, ref Ref, v Verb, r Scope) error {
-	return c.check(ctx, Request{Ref: ref, Verb: v, Resource: r})
+	_, err := c.check(ctx, Request{Ref: ref, Verb: v, Resource: r})
+	return err
 }
 
 // CheckProfileRun asks profile.run: may the grant at ref run profile at tier
@@ -541,20 +542,41 @@ func (c *Client) Check(ctx context.Context, ref Ref, v Verb, r Scope) error {
 // is the one the submission claims (TriggerFromAuthority), nil when it claims
 // none; the verifier permits only when it equals the grant's.
 func (c *Client) CheckProfileRun(ctx context.Context, ref Ref, profile string, tier Tier, target Scope, trigger *Trigger) error {
-	return c.check(ctx, Request{Ref: ref, Verb: VerbProfileRun, Resource: target, Profile: profile, Tier: tier, Trigger: trigger})
+	_, err := c.CheckProfileRunClaims(ctx, ref, profile, tier, target, trigger, RunClaims{})
+	return err
 }
 
-func (c *Client) check(ctx context.Context, req Request) error {
+// CheckProfileRunClaims is CheckProfileRun with the run claims the
+// submission claims (RunClaimsFromAuthority) on the request, each of which
+// the verifier holds equal to the grant's. claimsChecked is the permitting
+// answer's RunClaimsChecked: true only when err is nil and the verifier says
+// it compared the claims. A verifier from before the claims permits without
+// it, having dropped them unchecked, so a caller mints the claims into a
+// credential only when claimsChecked is set.
+func (c *Client) CheckProfileRunClaims(ctx context.Context, ref Ref, profile string, tier Tier, target Scope, trigger *Trigger, claims RunClaims) (claimsChecked bool, err error) {
+	resp, err := c.check(ctx, Request{
+		Ref: ref, Verb: VerbProfileRun, Resource: target, Profile: profile, Tier: tier, Trigger: trigger,
+		Requester: claims.Requester, Interactive: claims.Interactive, ScheduledRun: claims.ScheduledRun,
+	})
+	if err != nil {
+		return false, err
+	}
+	return resp.RunClaimsChecked, nil
+}
+
+// check asks req and returns the permitting answer, or the zero Response and
+// the error that denied it.
+func (c *Client) check(ctx context.Context, req Request) (Response, error) {
 	// One id per check. Every ask of the check is the same question, so the
 	// answer to any of them, late or not, is the answer to this one.
 	id, err := newRequestID()
 	if err != nil {
-		return err
+		return Response{}, err
 	}
 	req.RequestID = id
 	b, err := json.Marshal(req)
 	if err != nil {
-		return err
+		return Response{}, err
 	}
 	timeout := c.Timeout
 	if timeout <= 0 {
@@ -583,7 +605,7 @@ func (c *Client) check(ctx context.Context, req Request) error {
 	// for again.
 	reply, err := ReplySubject(c.self)
 	if err != nil {
-		return err
+		return Response{}, err
 	}
 	var sub *nats.Subscription
 	defer func() {
@@ -603,8 +625,9 @@ func (c *Client) check(ctx context.Context, req Request) error {
 			}
 		}
 		err := errUnreachable
+		var resp Response
 		if sub != nil {
-			err = c.ask(reach, timeout, reply, sub, b, id)
+			resp, err = c.ask(reach, timeout, reply, sub, b, id)
 		}
 		if !errors.Is(err, errUnreachable) {
 			if attempt > 1 && c.Log != nil {
@@ -613,16 +636,16 @@ func (c *Client) check(ctx context.Context, req Request) error {
 					"waited", time.Since(start).Round(time.Millisecond),
 					"allowed", err == nil)
 			}
-			return err
+			return resp, err
 		}
 		// A closed connection will not come back, and a caller whose ctx
 		// ended has stopped asking.
 		if window < 0 || c.nc.IsClosed() || reach.Err() != nil {
-			return err
+			return Response{}, err
 		}
 		select {
 		case <-reach.Done():
-			return err
+			return Response{}, err
 		case <-time.After(backoff):
 		}
 		backoff = min(backoff*2, reachBackoffMax)
@@ -638,11 +661,11 @@ func (c *Client) check(ctx context.Context, req Request) error {
 // on, and with none the ask ends as every unanswered ask does, in
 // errUnreachable and, once the window is spent, a refusal. A reply with no id
 // is dropped the same way (acceptUnechoedReply).
-func (c *Client) ask(ctx context.Context, timeout time.Duration, reply string, sub *nats.Subscription, body []byte, id string) error {
+func (c *Client) ask(ctx context.Context, timeout time.Duration, reply string, sub *nats.Subscription, body []byte, id string) (Response, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := c.nc.PublishRequest(c.subject, reply, body); err != nil {
-		return errUnreachable
+		return Response{}, errUnreachable
 	}
 	for {
 		// No responders arrives here as nats.ErrNoResponders, within a
@@ -652,11 +675,11 @@ func (c *Client) ask(ctx context.Context, timeout time.Duration, reply string, s
 		// retry.
 		msg, err := sub.NextMsgWithContext(ctx)
 		if err != nil {
-			return errUnreachable
+			return Response{}, errUnreachable
 		}
 		var resp Response
 		if err := json.Unmarshal(msg.Data, &resp); err != nil {
-			return refuse(malformedAnswerRule)
+			return Response{}, refuse(malformedAnswerRule)
 		}
 		if !isAnswerTo(resp, id, acceptUnechoedReply) {
 			if c.Log != nil {
@@ -666,8 +689,8 @@ func (c *Client) ask(ctx context.Context, timeout time.Duration, reply string, s
 			continue
 		}
 		if !resp.Allowed {
-			return &Refusal{Rule: resp.Reason}
+			return Response{}, &Refusal{Rule: resp.Reason}
 		}
-		return nil
+		return resp, nil
 	}
 }

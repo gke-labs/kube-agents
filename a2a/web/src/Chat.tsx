@@ -24,7 +24,7 @@ const EMPTY_CONSOLE = "watching the bus - type below to ask the agent something,
 const INPUT_ROWS = 2;
 /**
  * The one turn the footer sends on a click: the gateway answers it with the
- * install's usage and feedback block (a2a/gateway/feedback_summary.go), the
+ * install's usage and feedback block (a2a/lib/feedbacksummary renders it), the
  * third surface of #3428 after the script and the chat command. It goes
  * through onSend like a typed line, so the link rules and the settled
  * classification (console.ts) apply to it unchanged.
