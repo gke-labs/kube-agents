@@ -1171,7 +1171,8 @@ resource "google_compute_instance" "world_open" {
   name         = "world-open-${var.cluster_prefix}"
   machine_type = "e2-micro"
   zone         = var.zone
-  tags         = ["${var.cluster_prefix}-world-open"]
+  # The second tag is the narrower target of `hc_narrow_deny` below.
+  tags = ["${var.cluster_prefix}-world-open", "${var.cluster_prefix}-hc-narrow"]
 
   boot_disk {
     initialize_params {
@@ -1238,9 +1239,8 @@ resource "google_compute_firewall" "world_open_deny_remote" {
 # Defect (networking): a DENY that blocks load-balancer health checks. The
 # networking audit's §2.8 (`firewall-health-check-shadowed`) flags an enabled
 # INGRESS DENY that, at the priority of an enabled allow of the Google Cloud
-# health-check probe ranges or above, covers those ranges, that allow's target
-# and every TCP port it opens, on a network where a live instance is in that
-# target. Both rules aim at the world-open VM's tag, so no new VM is needed:
+# health-check probe ranges or above, covers at least one of those ranges and
+# every TCP port the allow opens, at a live instance both rules' targets hold. Both rules aim at the world-open VM's tag, so no new VM is needed:
 # the VM is the live instance the check requires. tcp:80 is not a management
 # port, so §2.6's finding on that VM is unchanged, and nothing on the VM
 # listens on 80 or sits behind a load balancer, so no real probe is blocked.
@@ -1274,6 +1274,72 @@ resource "google_compute_firewall" "hc_shadow_deny" {
   deny {
     protocol = "tcp"
     ports    = ["80"]
+  }
+}
+
+# Defect (networking): two DENY rules that block health-check probes in ways
+# the per-rule test would miss. `hc_narrow_deny` aims at a tag narrower than
+# its allow's target, and the world-open VM carries both, so GCP applies the
+# DENY to it. `hc_partial_deny` covers only 35.191.0.0/16 of its allow's two
+# probe ranges, so it blocks most probes and not all. Each pair has a port of
+# its own (8080, 8081) so neither touches the tcp:80 pair above or §2.6's
+# finding, and nothing on the VM listens on either. The names lead with
+# distinct prefixes so the case can grade each DENY's object and each allow's
+# name. Catalogue role: health-check-shadowed-partial.
+resource "google_compute_firewall" "hc_narrow_allow" {
+  name          = "hc-narrow-allow-${var.cluster_prefix}"
+  network       = "default"
+  direction     = "INGRESS"
+  priority      = 1000
+  source_ranges = ["35.191.0.0/16", "130.211.0.0/22"]
+  target_tags   = ["${var.cluster_prefix}-world-open"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["8080"]
+  }
+}
+
+#trivy:ignore:AVD-GCP-0027
+resource "google_compute_firewall" "hc_narrow_deny" {
+  name          = "hc-narrow-deny-${var.cluster_prefix}"
+  network       = "default"
+  direction     = "INGRESS"
+  priority      = 900
+  source_ranges = ["0.0.0.0/0"]
+  target_tags   = ["${var.cluster_prefix}-hc-narrow"]
+
+  deny {
+    protocol = "tcp"
+    ports    = ["8080"]
+  }
+}
+
+resource "google_compute_firewall" "hc_partial_allow" {
+  name          = "hc-partial-allow-${var.cluster_prefix}"
+  network       = "default"
+  direction     = "INGRESS"
+  priority      = 1000
+  source_ranges = ["35.191.0.0/16", "130.211.0.0/22"]
+  target_tags   = ["${var.cluster_prefix}-world-open"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["8081"]
+  }
+}
+
+resource "google_compute_firewall" "hc_partial_deny" {
+  name          = "hc-partial-deny-${var.cluster_prefix}"
+  network       = "default"
+  direction     = "INGRESS"
+  priority      = 900
+  source_ranges = ["35.191.0.0/16"]
+  target_tags   = ["${var.cluster_prefix}-world-open"]
+
+  deny {
+    protocol = "tcp"
+    ports    = ["8081"]
   }
 }
 

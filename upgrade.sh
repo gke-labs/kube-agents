@@ -768,6 +768,20 @@ import sys
 
 UNMODELLED_KEYWORDS = ("$ref", "allOf", "anyOf", "oneOf", "not", "if", "patternProperties", "dependencies")
 BELOW_ASTRAL = re.compile("[\u007f-\uffff]")
+PLATFORM_AGENT_KEY = "platformAgent"
+DEPLOYMENT_KEY = "deployment"
+AVAILABILITY_KEY = "availability"
+HARNESS_KEY = "harness"
+EXPERIMENTAL_KEY = "experimental"
+SHELL_SANDBOX_KEY = "shellSandbox"
+RUNTIME_CLASS_KEY = "runtimeClassName"
+SHELL_SANDBOX_SCHEMA_PATH = (
+    PLATFORM_AGENT_KEY,
+    HARNESS_KEY,
+    EXPERIMENTAL_KEY,
+    SHELL_SANDBOX_KEY,
+    RUNTIME_CLASS_KEY,
+)
 
 values = json.loads(sys.stdin.buffer.read()) or {}
 try:
@@ -812,7 +826,58 @@ def prune(node, node_schema, path):
             prune(item, node_schema.get("items"), f"{path}[{index}]")
 
 
+def schema_declares_path(node_schema, path_keys):
+    cur = node_schema
+    for part in path_keys:
+        if not isinstance(cur, dict):
+            return False
+        props = cur.get("properties")
+        if not isinstance(props, dict) or part not in props:
+            return False
+        cur = props[part]
+    return True
+
+
+def migrate_legacy_runtime_class(root, root_schema):
+    # Pre-shellSandbox releases recorded gVisor only under
+    # platformAgent.deployment.availability.runtimeClassName ("gvisor" or "").
+    # Migrate that legacy key onto shellSandbox.runtimeClassName when absent so
+    # staged re-tags neither inject the new "gvisor" default into non-gVisor
+    # Standard installs nor leave <agent>-gateway pinned under gVisor.
+    if not schema_declares_path(root_schema, SHELL_SANDBOX_SCHEMA_PATH):
+        return
+    pa = root.get(PLATFORM_AGENT_KEY)
+    if not isinstance(pa, dict):
+        return
+    deployment = pa.get(DEPLOYMENT_KEY)
+    if not isinstance(deployment, dict):
+        return
+    availability = deployment.get(AVAILABILITY_KEY)
+    if not isinstance(availability, dict) or RUNTIME_CLASS_KEY not in availability:
+        return
+    legacy_rc = availability[RUNTIME_CLASS_KEY]
+    if not isinstance(legacy_rc, str):
+        return
+    harness = pa.get(HARNESS_KEY)
+    experimental = harness.get(EXPERIMENTAL_KEY) if isinstance(harness, dict) else None
+    sandbox = experimental.get(SHELL_SANDBOX_KEY) if isinstance(experimental, dict) else None
+    if isinstance(sandbox, dict) and RUNTIME_CLASS_KEY in sandbox:
+        return
+    if not isinstance(harness, dict):
+        harness = {}
+        pa[HARNESS_KEY] = harness
+    if not isinstance(experimental, dict):
+        experimental = {}
+        harness[EXPERIMENTAL_KEY] = experimental
+    if not isinstance(sandbox, dict):
+        sandbox = {}
+        experimental[SHELL_SANDBOX_KEY] = sandbox
+    sandbox[RUNTIME_CLASS_KEY] = legacy_rc
+    availability[RUNTIME_CLASS_KEY] = ""
+
+
 prune(values, schema, "")
+migrate_legacy_runtime_class(values, schema)
 with open(sys.argv[2], "w", encoding="utf-8") as dropped_file:
     dropped_file.write("".join(f"{visible(key)}\n" for key in dropped))
 text = BELOW_ASTRAL.sub(lambda match: f"\\u{ord(match.group()):04x}", json.dumps(values, ensure_ascii=False))

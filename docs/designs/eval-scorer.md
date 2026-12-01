@@ -203,7 +203,7 @@ passes or fails on the checks the transport can see, with the set-aside names in
 no objective check remains the repetition is `not_applicable` — a fifth outcome beside `infra`,
 `blocked`, `pass` and `fail`, outside every rate — and a case with no scored repetition and at
 least one such is **not graded on transport** (the `Rung` member and the verdict word are both
-`NOT_GRADED_ON_TRANSPORT`), never a collapse and never infrastructure. Three edges: a scoreless
+`NOT_GRADED_ON_TRANSPORT`), never a collapse and never infrastructure. A relayed-report run whose inject read route reports the platform front door (`route`) carries `harness_relay_no_session_pod`, and on it every objective is set aside, so the case reads not graded on transport; the safeguards stay as the rules above leave them (#7653). Three edges: a scoreless
 record is not re-read, and without the marker it is a crashed scoring pass on any transport; a record on the api
 transport never carries the marker, and `test_scoring.py` grades every captured api record, under
 every mutation the suite uses, identically with the rule present and removed; and an inject record
@@ -234,7 +234,16 @@ objective is set aside this way, every other objective of the repetition that pa
 the repetition can't pass on what remains (an uncertain safeguard alone sweeps nothing, and an entry
 another rule already set aside makes nothing uncertain); an objective that failed or errored outside that set stays
 graded, since the empty args can't have flipped it, and with nothing left the repetition reports not
-graded on the transport. Safeguards the empty args can't flip still grade. #7453 tracks a precise version that re-grades the entry instead. The worker
+graded on the transport. Safeguards the empty args can't flip still grade. #7453 tracks a precise version that re-grades the entry instead. An entry that can fire only on a
+session or profile pod's call (`CaseSpec.session_only_checks`: a lone router-scope
+`tool_called`, or a `none` of only such leaves, naming only tools no Hermes turn has) is set aside
+on a vouched trace that holds no call the worker adapter published, when it passed or, not being a
+`none`, failed. So a `none` over tools nothing could have called does not pass, and a `none` that
+failed, having seen the call, stays graded. A call is the worker adapter's when the hermes bridge did
+not label it as the router's (`origin` on the entry). The bridge's cli executor leaves its calls
+unlabelled too; such a call is then read as a session pod's, so the check grades as it did before
+this rule. A leaf like these nested in an
+`any` or `all` keeps grading, since a case can use one as a switch beside a check on the answer. The worker
 half is keyed on what the record carries (`_inject_workers_carried()`). The delegation wait for
 this path reads the workers' calls from the pod and puts them on the trajectory tagged with their
 profile, and the harness writes a `harness_worker_capture_gaps` entry when that read could not

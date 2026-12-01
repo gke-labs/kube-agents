@@ -517,7 +517,7 @@ Sets that withhold auto-promotion and nothing else. An explicit `/remediate <id>
 - **Needs triage:** a finding whose candidate carries a `needs_triage` value in `NO_SWEEP_TRIAGE`
   (`service-fronted`, `new-computeclass`, `class-status`, `reserved-pool`, `autopilot-bumped`, `scale-to-zero`, `guaranteed-qos`,
   `default-deny`, `namespace-token`, `service-selector`, `hard-spread`, `serviceentry-owner`, `manual-pool-fallback`,
-  `image-pull`). The collector stands behind the finding; the _fix_ has a consequence
+  `image-pull`, `boot-disk-sizing`). The collector stands behind the finding; the _fix_ has a consequence
   it could not measure. Named in its own paragraph, worded differently from the one above because
   the two say opposite things about the collector, each row followed by the marker and the
   consequence it stands for (`TRIAGE_REASONS`).
@@ -585,8 +585,8 @@ every run (`PRECHECK_STREAMS` in the fleet-audit test suite pins the set).
 `excerpt` and `impact`, which the collectors fill with ages (`AGE=12d`), log-window stamps and
 counts that move on a static fleet, and which §3.2 takes from the fresh manifest on a close. An
 `impact` the candidate marks `impact_authoritative` stays: on a check with more than one arm it
-says which arm fired (§3.2), and on `single-zone-nodepool`, `public-control-plane` and
-`upgrade-blocked` nothing else in the candidate does, so an object that moved arm would otherwise
+says which arm fired (§3.2), and on `single-zone-nodepool`, `public-control-plane`,
+`upgrade-blocked` and `upgrade-system-crd-webhook-block` nothing else in the candidate does, so an object that moved arm would otherwise
 be closed with the previous arm's title and remediation under this arm's sentence.
 Everything else is in it — every cluster's `outcome`, candidates by identity, severity and their
 route and triage fields,

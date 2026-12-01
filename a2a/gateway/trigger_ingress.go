@@ -614,7 +614,7 @@ func (g *Gateway) triggerAuthority(rec *SessionRecord, triggerName string, trigg
 		Requester: AuthorityRequester{
 			Principal:  g.ps.Hash("trigger:" + triggerName),
 			Backend:    triggerRequesterBackend,
-			Subject:    triggerName,
+			Subject:    AuditSubject(triggerName),
 			VerifiedBy: triggerRequesterVerifiedBy,
 		},
 		Audience: AuthorityAudience{Conversation: rec.Key, Kind: triggerAudienceKind},

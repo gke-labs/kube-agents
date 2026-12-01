@@ -17,6 +17,7 @@ from pathlib import Path
 from mcp.server import MCPServer
 import sandbox_exec
 import first_run_report
+import cron_runs
 from agent_common_server import _run_env
 from untrusted_text import strip_unsafe
 from chat_platforms import HOME_CHANNEL_ENV_SUFFIX, enabled_chat_platforms
@@ -119,6 +120,11 @@ ALERT_HISTORY_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 # What a failed Session KV call is named in the ERROR line each tool returns.
 FINDINGS_SUBJECT = "the findings queue"
 ALERT_HISTORY_SUBJECT = "the alert ledger"
+CRON_RUNS_SUBJECT = "the cron run record"
+# The profile whose roster the governance jobs run on (profile_cron_tick.py).
+CRON_RUNS_PROFILE = "platform"
+# The roster and log fields carry a script's stderr and tenant names: bounded like a pod's.
+CRON_RUNS_FIELD_MAX_CHARS = 500
 
 # Session KV is on the pod's loopback address: a proxy from the environment must
 # not get a request and its bearer token, and urllib does not leave out a
@@ -486,7 +492,9 @@ def fleet_scope() -> str:
     out: leave it out of fleet answers and audits, so do not list, describe, audit or report
     on it, even though its project is in `projects`. `collector_args` is the string to append to
     a collector command verbatim (`--scope-projects ... --scope-unread ...
-    --scope-exclude-clusters ...`);
+    --scope-exclude-clusters ... --scope-network-hosts ...`, the last naming
+    declared Shared VPC hosts outside `projects`, which the networking audit
+    reads for their Compute objects only);
     when nothing is readable it carries `--scope-unread` alone, and the
     collector then reports that and sweeps nothing. When no snapshot answers
     that a boundary is in force (before the reconcile's first tick, or when
@@ -1564,6 +1572,65 @@ def get_alert_history(
         },
         separators=(",", ":"),
     )
+
+
+@mcp.tool()
+def get_cron_runs(job_id: str, on: str = "", limit: int = cron_runs.DEFAULT_LIMIT) -> str:
+    """
+    What a scheduled (cron) job's run printed, read from the document the scheduler saved for it.
+
+    The only route to a run's output: the documents are on the agent pod
+    (`cron/output/<job-id>/`), which the shell sandbox does not carry, and a
+    script's own log (`logs/<job>.log`, or its copy in Cloud Logging) is not a
+    record of what a run posted. Never re-run a job to find out.
+
+    Returns compact JSON: `job` (the roster entry: name, schedule, skills,
+    deliver, no_agent, enabled, last_run_at, last_status, last_error,
+    last_delivery_error; null and `on_roster` false when the platform roster
+    has no such job), `runs` (the run stamps matching `on`, newest first),
+    `total`, `run` (the newest matching run) and `delivery`.
+
+    `run` has `stamp`, `kind`, `source`, `text` and `truncated` (`text` cut at
+    16 KiB). `kind`: `printed` (the run printed `text`), `silent` (it printed
+    nothing on purpose, so nothing was posted: the only grounds for saying a
+    run printed nothing), `failed` (it did not finish; `status` is the
+    scheduler's word for why, or `refused` for a run refused before it
+    started, and `text` what followed it), or `no_response` (an agent run
+    that answered nothing, so nothing was delivered). `source`: `script_output` (a no_agent
+    script's output, which is what it posted) or `final_message` (an agent
+    run's final message, which a skill can replace before posting: a job whose
+    `skills` include `fleet-audit` posts its audit report instead).
+
+    `delivery` (top level) holds the scheduler's log lines about that run, from
+    the line saving its document on (`delivered to chat:<target>`, a skip, a
+    failure), or `unknown` when that line was not found. With no matching run,
+    `run` is null and `recent` names the job's newest stamps. A run that failed
+    before it saved anything has no document: the execution ledger
+    (`cronjob(action='runs')`) has it.
+
+    Args:
+        job_id: The job's id on the roster (`cronjob(action='list')`), for
+            example `leeway-watch`.
+        on: A run time or its leading part, in the stamp's own form:
+            `2026-11-24`, `2026-11-24_08`, `2026-11-24_08-31`. Empty for the
+            newest run.
+        limit: Most stamps to list in `runs` (default 10, at most 50).
+    """
+    try:
+        result = cron_runs.read_cron_runs(_profiles_dir() / CRON_RUNS_PROFILE, job_id, on=on, limit=limit)
+    except cron_runs.InvalidArgument as exc:
+        return f"ERROR: {exc}"
+    except OSError as exc:
+        return f"ERROR: could not read {CRON_RUNS_SUBJECT}: {exc}"
+    run = result.get("run")
+    text = run.pop("text") if run else ""
+    # A run prints what a script or a worker wrote from cluster data, and the roster and log
+    # carry stderr, as a pod's logs do. The bound cuts every field but the run's text, which
+    # read_cron_runs has already cut.
+    result = _sanitize_json_value(result, max_len=CRON_RUNS_FIELD_MAX_CHARS)
+    if run:
+        result["run"]["text"] = _neutralize_tokens(_strip_unsafe_chars(text))
+    return json.dumps(result, separators=(",", ":"))
 
 
 def start_session_kv_server() -> None:
