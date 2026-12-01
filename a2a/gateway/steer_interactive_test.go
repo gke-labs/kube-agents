@@ -111,3 +111,39 @@ func TestASteerIntoATaskBelowAnInteractiveTurnIsTheRootRequestersAlone(t *testin
 		}
 	}
 }
+
+// A task minted below an interactive turn carries that turn's requester as
+// its steer owner, so the rule holds once the turn's own entry has left the
+// history; its grant still carries no interactive claim.
+func TestAChildOfAnInteractiveTurnCarriesItsOwner(t *testing.T) {
+	t.Parallel()
+	r := startClaimsProfileRig(t, true)
+	ctx := context.Background()
+	conv := "discord:steer-int/owner"
+	r.adapter.inbox <- profileTurn(conv, "chat", nil)
+	origin := submissionOn(t, r, "chat")
+	parent := r.execFor(t, origin, "chat")
+	if err := parent.PublishStatus(ctx, lib.StateWorking, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := parent.PublishArtifact(ctx, delegateArtifactWithParameters(t, "prod-east", "look at prod", nil)); err != nil {
+		t.Fatal(err)
+	}
+	child := submissionOn(t, r, "prod-east")
+	want := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	waitForRecord(t, r, conv, "the child's owner", func(rec *SessionRecord) bool {
+		ref, ok := rec.TaskRefFor(child.TaskID)
+		return ok && !ref.Interactive && ref.InteractiveOwner != nil && *ref.InteractiveOwner == want
+	})
+	// With the turn's entry gone from the history, the child is still owned.
+	rec, _ := r.g.reg.Get(ctx, conv)
+	trimmed := &SessionRecord{}
+	for _, ref := range rec.Tasks {
+		if ref.ID != origin.TaskID {
+			trimmed.Tasks = append(trimmed.Tasks, ref)
+		}
+	}
+	if owner, owned := interactiveOwner(trimmed, child.TaskID); !owned || owner == nil || *owner != want {
+		t.Fatalf("with the root trimmed: owner %+v owned %v, want the turn's requester", owner, owned)
+	}
+}

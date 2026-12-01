@@ -3855,6 +3855,12 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID
 	}
+	if ts.ParentTaskID != "" {
+		if owner, ok := interactiveOwner(rec, ts.ParentTaskID); ok && owner != nil {
+			o := *owner
+			ref.InteractiveOwner = &o
+		}
+	}
 	if ts.KeepActive {
 		ref.StatusMsgID, ref.LineNote = statusMsgID, ts.LineNote
 	}
@@ -4067,10 +4073,11 @@ const (
 	noticeSteerChangeRequested = "⚠️ not sent: the running task is making a confirmed change, and what it's asked to do can't change while it runs. Stop it, then send what you want as a new confirm."
 )
 
-// interactiveOwner reports whether taskID, or the root of its chain,
-// carries the interactive run claim, and if so whose turn it is: that
-// task's requester (nil when the entry records none, which refuses every
-// steer).
+// interactiveOwner reports whether taskID is, or sits below, a turn whose
+// grant carries the interactive run claim, and if so whose turn it is: the
+// task's own requester, the owner copied onto it when it was minted
+// (TaskRef.InteractiveOwner), or its chain root's requester (nil when the
+// entry records none, which refuses every steer).
 func interactiveOwner(rec *SessionRecord, taskID string) (*TaskRequester, bool) {
 	ref, ok := rec.TaskRefFor(taskID)
 	if !ok {
@@ -4078,6 +4085,9 @@ func interactiveOwner(rec *SessionRecord, taskID string) (*TaskRequester, bool) 
 	}
 	if ref.Interactive {
 		return ref.Requester, true
+	}
+	if ref.InteractiveOwner != nil {
+		return ref.InteractiveOwner, true
 	}
 	if ref.RootTaskID != "" && ref.RootTaskID != ref.ID {
 		if root, ok := rec.TaskRefFor(ref.RootTaskID); ok && root.Interactive {

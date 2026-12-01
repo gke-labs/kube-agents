@@ -422,6 +422,12 @@ type TaskRef struct {
 	// that grant. Never copied to a child or a wake. False on entries written
 	// before it existed, and on every task while the mint is off.
 	Interactive bool `json:"interactive,omitempty"`
+	// InteractiveOwner is, on a task below a turn whose grant carries the
+	// interactive claim, that turn's requester: the one person who may steer
+	// it (steerTask). Copied down the chain when each task is minted, so the
+	// rule holds even once the turn's own entry has left the history. It
+	// marks nothing on the task's grant.
+	InteractiveOwner *TaskRequester `json:"interactiveOwner,omitempty"`
 	// WakeDelegate marks a wake the gateway let delegate again
 	// (wakeMayDelegate): its pod is started with the delegate tool on
 	// (delegateToolFor), and its submission's via says so to a reused pod's
