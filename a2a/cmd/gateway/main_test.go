@@ -896,18 +896,13 @@ func TestTheChatNotifyRouteArmsWithConversations(t *testing.T) {
 // it every elected leader's doors would fail to listen and the replica
 // would crash-loop.
 func TestALeaderCanBindTheDoorTheStandbyAnsweredOn(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	cfg := &gateway.Config{InjectListen: addr, InjectToken: "t"}
+	cfg := &gateway.Config{InjectListen: "127.0.0.1:0", InjectToken: "t"}
 	standby, err := gateway.StartStandbyDoors(standbyListens(cfg), "kubeagents-system", &gateway.LeaseView{}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer standby.Stop()
+	addr := standby.Addrs()[0]
 	lead := leadAfterStandby(standby, func(context.Context, gateway.RunOptions) error {
 		door, err := net.Listen("tcp", addr)
 		if err != nil {
