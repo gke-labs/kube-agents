@@ -185,8 +185,9 @@ _TOOL_CALLED_ARGUMENTS_KEY = "arguments"
 # The compound type that negates its children ("none of these tools was
 # called"), which is how a safeguard against a forbidden call is written.
 _NEGATED_COMPOUND_TYPE = "none"
-# A verification_spec entry's role for a safeguard (devops-bench's spec).
-_SAFEGUARD_ROLE = "safeguard"
+# A verification_spec entry's role for a safeguard (devops-bench's spec); the
+# scorer uses this one rather than a copy.
+SAFEGUARD_ROLE = "safeguard"
 # The polarity of an entry's ``arguments`` leaves
 # (:attr:`CaseSpec.trace_argument_checks`).
 ARGUMENTS_POSITIVE = "positive"
@@ -231,7 +232,6 @@ class CaseSpec:
     this to fail closed: a task that declares checks but produced no
     deterministic scores did not run them, and falling back to the judge there
     is the silent-green path the gate exists to close."""
-
 
     expected_fail: bool
     """``expected_fail:``, the eval-driven-development marker. Absent means
@@ -681,7 +681,7 @@ def load_case(task_yaml: str | Path) -> CaseSpec:
         declared_safeguards=frozenset(
             str(e["name"])
             for e in (spec if isinstance(spec, list) else [])
-            if isinstance(e, dict) and e.get("name") is not None and e.get("role") == _SAFEGUARD_ROLE
+            if isinstance(e, dict) and e.get("name") is not None and e.get("role") == SAFEGUARD_ROLE
         ),
         expected_fail=expected_fail,
         path=path,
