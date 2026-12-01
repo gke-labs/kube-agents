@@ -452,9 +452,9 @@ Enabling is necessary and not sufficient. Outside the gateway the detector verif
 it was given against the cluster its credentials actually reach and exits on a mismatch. Inside it,
 where the metadata server is closed, that probe times out and the triple is taken on trust (see the
 detector's README). So the operator starts it only when `projectId`, `location`, and `clusterName` are all set on `spec.harness` as well. The API
-server already rejects a `PlatformAgent` that omits any of the three, so the case to watch for is one
-present but empty — that stays off however `enabled` reads, and unlike the watcher, nothing
-substitutes a placeholder name for it.
+server already rejects a `PlatformAgent` that omits any of the three or sets one empty, so the case
+to watch for is an object stored empty before that pattern existed. It stays off however `enabled`
+reads, and unlike the watcher, nothing substitutes a placeholder name for it.
 
 `projectId` has to be the project ID, not the project number. The detector matches it against the
 project on each audit record, which is always the ID, so a value that is nothing but digits can
