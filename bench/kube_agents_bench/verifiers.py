@@ -4801,6 +4801,10 @@ class DelegatedToVerifier(BaseVerifier):
         )
 
 
+# How much of the answer's headline a reply_chat reason quotes, so a failure
+# names the message it read without echoing a long answer.
+_REPLY_CHAT_HEADLINE_ECHO = 80
+
 _NO_ANSWER_CHAT_REASON = (
     "the run did not report the chat message its answer was laid out with: the record came "
     "through a transport other than the inject door, or the door rebuilt the answer after a "
@@ -4872,7 +4876,7 @@ class ReplyChatVerifier(BaseVerifier):
             problems.append(f"the answer offers {len(steps)} next-step button(s), not exactly one")
         if self.min_choices is not None and len(options) < self.min_choices:
             problems.append(f"the answer offers {len(options)} choice(s), fewer than {self.min_choices}")
-        seen = f"headline {headline[:80]!r}, {len(options)} choice(s), {len(steps)} next step(s)"
+        seen = f"headline {headline[:_REPLY_CHAT_HEADLINE_ECHO]!r}, {len(options)} choice(s), {len(steps)} next step(s)"
         if problems:
             return VerificationResult(
                 success=False, elapsed_time=time.monotonic() - start, reason=f"{'; '.join(problems)} ({seen})"

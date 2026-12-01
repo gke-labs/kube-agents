@@ -53,7 +53,6 @@ import http.client
 import json
 import logging
 import math
-import re
 import time
 import urllib.error
 import urllib.parse
@@ -195,26 +194,10 @@ ENTRY_TERMINAL = "terminal"
 # (`Fold.chats`) and never read into the deliverable.
 ENTRY_CHAT = "chat"
 ENTRY_CHAT_FIELD = "chat"
-_LAYOUT_NOISE = re.compile(r"[\s`]+")
-
-
-def _layout_free(text: str) -> str:
-    """Text with its whitespace and backticks dropped, for matching a piece
-    of a split post against the whole text it came from."""
-    return _LAYOUT_NOISE.sub("", text)
-
-
-def _piece_of(piece: str, text: str) -> bool:
-    """Whether ``piece`` is a piece of ``text`` as the gateway splits one: each
-    of its lines, with whitespace and backticks dropped, inside the text so
-    dropped. Line by line, because a cut can put lines next to each other
-    that never were (a table's repeated header ahead of the rows after the
-    cut, a reopened fence); a line the cut fell inside is still part of one.
-    A piece with nothing left once dropped is no evidence either way."""
-    whole = _layout_free(text)
-    lines = [_layout_free(line) for line in piece.splitlines()]
-    lines = [line for line in lines if line]
-    return bool(whole) and bool(lines) and all(line in whole for line in lines)
+# On a chat entry that lays out a chain's final answer: the chain root's task
+# id, the task the caller submitted (InjectEntry.AnswerTo). A question, a
+# notice or an earlier turn's answer carries none.
+ENTRY_ANSWER_TO_FIELD = "answerTo"
 # A post or edit the door marks `report`: a relayed report (a kanban card's,
 # delivered over the inject notify route), not the turn's reply. It is kept
 # apart (`Fold.reports`) and never read into the deliverable, so a card report
@@ -1207,23 +1190,18 @@ class Fold:
         ``None`` when the transcript cannot say.
 
         The door records a chat entry just ahead of the text posts it falls
-        back to (ENTRY_CHAT). The answer's is the last chat entry in this
-        task's window (every chat entry when its marker never appeared, as
-        :attr:`window_posts` reads posts) that the post right after it comes
-        from (:func:`_piece_of`). The gateway splits a long text into
-        pieces, closing and reopening a code fence at a cut, or repeating a
-        table's header ahead of the rows after one, so a piece is read line by
-        line against the text rather than whole. The posts that come from the
-        entry are the run of them right after it; a post after the run that
-        doesn't (a notice the relay posted after the answer) ends it rather
-        than counting against it. A notice whose text never posted has no post
-        from it after it, and is passed over.
+        back to (ENTRY_CHAT), and tags the one that lays out a chain's final
+        answer with the chain root's task id, the task this fold reads
+        (ENTRY_ANSWER_TO_FIELD). The answer's chat message is the last entry
+        tagged with this task. A question, a notice or an earlier turn's
+        answer carries no tag, so an answer posted as text alone reads as
+        ``{}`` even when the window holds other laid-out messages.
 
-        ``{}`` when the relay delivered nothing and the stream's result was
-        adopted, since no layout was drawn; ``None`` when the answer's posts
-        were rebuilt by the door after a restart (``recovered``), which keeps
-        no chat entry, so the check says it cannot tell rather than fail. A
-        door older than the chat entry records none, and reads as an answer
+        ``{}`` too when the relay delivered nothing and the stream's result
+        was adopted, since no layout was drawn; ``None`` when the answer's
+        posts were rebuilt by the door after a restart (``recovered``), which
+        keeps no chat entry, so the check says it cannot tell rather than
+        fail. A door older than the tag records none, and reads as an answer
         laid out with none.
         """
         if self.stream_result:
@@ -1231,10 +1209,8 @@ class Fold:
         posts = [p for p in self.window_posts if p["messageId"] not in self.edited]
         if any(p.get("recovered") for p in posts):
             return None
-        candidates = [c for c in self.chats if c["inWindow"]] if self.saw_task_marker else self.chats
-        for chat in reversed(candidates):
-            after = [p for p in posts if p.get("seq", -1) > chat["seq"]]
-            if after and _piece_of(after[0]["text"], chat["text"]):
+        for chat in reversed(self.chats):
+            if chat["answerTo"] and chat["answerTo"] == self.task_id:
                 return dict(chat["chat"])
         return {}
 
@@ -1371,7 +1347,8 @@ class Fold:
             if not isinstance(chat, dict):
                 self.malformed += 1
                 return
-            self.chats.append({"text": text, "chat": chat, "inWindow": self.in_window, "seq": entry["seq"]})
+            self.chats.append({"text": text, "chat": chat, "inWindow": self.in_window, "seq": entry["seq"],
+                               "answerTo": str(entry.get(ENTRY_ANSWER_TO_FIELD) or "")})
         elif kind == ENTRY_POST:
             self.posts.append(
                 {"messageId": entry_message_id, "text": text, "inWindow": self.in_window,

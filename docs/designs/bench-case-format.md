@@ -475,7 +475,7 @@ inject read route's `childAddressees`: the profile each child resolved to, or `p
 from the route's `childCount`, which counts a repeated addressee each time where
 `childAddressees` names it once; an error on the api transport, so a case using it runs over the
 inject transport alone, and a bound is an error on a door older than `childCount`), `reply_chat` (the kube-agents.chat/v1 message the delivered answer was laid out with,
-which the inject door records as a chat entry ahead of the answer's text posts: `headline`, that it
+which the inject door records as a chat entry tagged with the task it answers, ahead of the answer's text posts: `headline`, that it
 has one; `next_step`, exactly one `next: true` choice; `min_choices`, at least that many other
 choices; an answer posted as text alone fails, and the check errors on the api transport and on an answer the door rebuilt after a restart, which keeps no chat entry),
 `worker_budget` (the turn budget a delegated worker ran under,

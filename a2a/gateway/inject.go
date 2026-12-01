@@ -339,7 +339,13 @@ type InjectEntry struct {
 	// kube-agents.chat/v1 message the gateway would have drawn, already read
 	// and validated for its carrier. Text holds its whole text fallback.
 	Chat *chatmsg.Message `json:"chat,omitempty"`
-	TS   string           `json:"ts"`
+	// AnswerTo is set on a chat entry that lays out a chain's final answer
+	// (OutMessage.AnswerTo): the chain root's task id, which is the task the
+	// door's caller submitted. A question, a notice or an earlier turn's
+	// answer carries none, so a reader grading the answer's layout reads
+	// only the entry tagged with its task.
+	AnswerTo string `json:"answerTo,omitempty"`
+	TS       string `json:"ts"`
 }
 
 // injectRequest is the POST /inject body.
@@ -953,13 +959,14 @@ func (a *InjectAdapter) Edit(conversation, messageID, text string) error {
 // PostMessage and EditMessage post text only: a chat message falls back to
 // its text (ErrTextOnly), so the posts read as they did before chat messages
 // existed. PostMessage first records the chat message it declines as a chat
-// entry (InjectEntryChat), with its text fallback whole, so an eval can grade
-// the layout a chat user would have seen; the text posts follow it as before.
+// entry (InjectEntryChat), with its text fallback whole and, for a chain's
+// final answer, the task it answers (AnswerTo), so an eval can grade the
+// layout a chat user would have seen; the text posts follow it as before.
 // An edit's chat message (a running task's plan) is not recorded.
 func (a *InjectAdapter) PostMessage(conversation string, m OutMessage) (string, error) {
 	if m.Chat != nil {
 		a.mu.Lock()
-		a.appendLocked(a.conversationLocked(conversation), InjectEntry{Kind: InjectEntryChat, Text: m.Text, Chat: m.Chat})
+		a.appendLocked(a.conversationLocked(conversation), InjectEntry{Kind: InjectEntryChat, Text: m.Text, Chat: m.Chat, AnswerTo: m.AnswerTo})
 		a.mu.Unlock()
 	}
 	return postTextOnly(a.Post, conversation, m)

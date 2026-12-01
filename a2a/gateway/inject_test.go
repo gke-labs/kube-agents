@@ -4098,6 +4098,9 @@ func TestInjectRecordsAResultsChatMessageAheadOfItsText(t *testing.T) {
 			t.Fatalf("%s: chat entries = %d, want 1", c.key, len(chats))
 		}
 		got := chats[0]
+		if got.AnswerTo != reply.TaskID {
+			t.Fatalf("%s: chat entry answerTo = %q, want the submitted task %q: it lays out the chain's final answer", c.key, got.AnswerTo, reply.TaskID)
+		}
 		if got.Text != answer || got.Chat == nil || got.Chat.Headline != "The fleet is fine." ||
 			len(got.Chat.Choices) != 1 || !got.Chat.Choices[0].Next {
 			t.Fatalf("%s: chat entry = %+v (chat %+v)", c.key, got, got.Chat)
@@ -4111,5 +4114,48 @@ func TestInjectRecordsAResultsChatMessageAheadOfItsText(t *testing.T) {
 		if got.Seq >= answerSeq {
 			t.Fatalf("%s: the chat entry (seq %d) does not come ahead of its text post (seq %d)", c.key, got.Seq, answerSeq)
 		}
+	}
+}
+
+// A notice's chat message is recorded untagged: it is no chain's final
+// answer, so a reader grading the answer's layout passes over it.
+func TestInjectANoticesChatEntryIsNotTaggedAsTheAnswer(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	r := startInjectRig(t)
+	reply := r.inject(t, "case-notice", injectTestAuthor, "is the fleet fine")
+	origin := r.awaitTask(t, "platform")
+	exec := r.execFor(t, origin, "platform")
+	if err := exec.PublishStatus(ctx, lib.StateWorking, false); err != nil {
+		t.Fatal(err)
+	}
+	notice, err := chatmsg.Parts(chatmsg.Notice, "Heads up: one cluster is still upgrading.", chatmsg.Message{Schema: chatmsg.Schema, Headline: "Heads up: one cluster is still upgrading."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.PublishArtifact(ctx, lib.Artifact{Name: lib.ArtifactNotice, Parts: notice}); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.PublishArtifact(ctx, lib.Artifact{Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: "the fleet is fine"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.PublishStatus(ctx, lib.StateCompleted, true); err != nil {
+		t.Fatal(err)
+	}
+	var entries []InjectEntry
+	after, terminal := 0, ""
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline) && terminal == ""; {
+		page := r.conversation(t, reply.Conversation, after, reply.TaskID, injectTestWait)
+		entries = append(entries, page.Entries...)
+		after, terminal = page.LastSeq, page.Terminal
+	}
+	var chats []InjectEntry
+	for _, e := range entries {
+		if e.Kind == InjectEntryChat {
+			chats = append(chats, e)
+		}
+	}
+	if len(chats) != 1 || chats[0].Chat == nil || chats[0].AnswerTo != "" {
+		t.Fatalf("chat entries %+v, want the notice's alone, untagged", chats)
 	}
 }
