@@ -2862,10 +2862,11 @@ func leadingCommand(cmd string) (bin, sub string) {
 	return bin, sub
 }
 
-// lowerVerb reports whether w is a lowercase verb: a-z and '-', between
-// activityVerbMinBytes and activityVerbMaxBytes long.
+// lowerVerb reports whether w is a lowercase verb: a-z and '-', not starting
+// or ending with '-', between activityVerbMinBytes and activityVerbMaxBytes
+// long. A flag (such as -n or --all-namespaces) is rejected.
 func lowerVerb(w string) bool {
-	if len(w) < activityVerbMinBytes || len(w) > activityVerbMaxBytes {
+	if len(w) < activityVerbMinBytes || len(w) > activityVerbMaxBytes || w[0] == '-' || w[len(w)-1] == '-' {
 		return false
 	}
 	for _, r := range w {

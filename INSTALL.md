@@ -448,7 +448,7 @@ An agent given that prompt, or reading this file on its own, follows these steps
    their credentials from a Secret the operator creates in the agent's namespace and names with
    `--litellm-env-secret` (the SAP service key under `AICORE_SERVICE_KEY`; a slug outside the menu
    also needs `--model-default-name`); the same flag carries an `openai_compatible` gateway's OAuth2
-   client credentials. [Inference gateway](docs/site/src/content/docs/concepts/inference-gateway.md#a-credentials-secret-for-the-gateway)
+   client credentials, and a custom Vertex AI endpoint host (`VERTEXAI_API_BASE`) for `vertex_ai`. [Inference gateway](docs/site/src/content/docs/concepts/inference-gateway.md#a-credentials-secret-for-the-gateway)
    has every setting. For a GitOps repository on
    GitLab or Bitbucket, do not ask the operator to paste the token. The two safe ways are in
    [GitOps Repository on GitLab](#gitops-repository-on-gitlab) and

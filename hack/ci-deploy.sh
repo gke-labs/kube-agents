@@ -309,6 +309,8 @@ readonly EVAL_LITELLM_SESSION_AFFINITY_SLOTS="${EVAL_LITELLM_SESSION_AFFINITY_SL
 readonly EVAL_AGENT_GEMINI_KEY_SECRET="${EVAL_AGENT_GEMINI_KEY_SECRET:-kube-agents-eval-gemini-api-key}"
 # The MODEL_PROVIDER value under which the agent reads that key.
 readonly MODEL_PROVIDER_GEMINI="gemini"
+readonly MODEL_PROVIDER_OPENAI_COMPATIBLE="openai_compatible"
+readonly MAX_TCP_PORT=65535
 # Both reach `helm --set` and the chart's schema, which refuses anything but a
 # boolean and a positive integer only at step 5c, after the image build. This
 # check is stricter than Helm: lowercase true/false, at most three digits.
@@ -845,14 +847,17 @@ readonly BUILD_FLIGHTCONTROL_ERROR="flightcontrol: exceeded retry timeout"
 readonly BUILD_MAX_ATTEMPTS=2
 
 # ─── 1. Validation & Pre-checks ───────────────────────────────────────────────
-# Required on every provider: the judge reads it (JUDGE_API_KEY in
+# Required on every eval provider: the judge reads it (JUDGE_API_KEY in
 # ci-eval-pr.sh). Under vertex_ai the chart's credentials secret also carries it;
 # under gemini the agent uses the leased project's own key instead
-# (resolve_agent_gemini_api_key below).
-if [ -z "${GEMINI_API_KEY:-}" ]; then
+# (resolve_agent_gemini_api_key below). Exempt under openai_compatible (used by
+# zero-token install smoke, which runs no judge).
+# --- gemini api key required: begin
+if [ "${MODEL_PROVIDER:-}" != "${MODEL_PROVIDER_OPENAI_COMPATIBLE}" ] && [ -z "${GEMINI_API_KEY:-}" ]; then
   echo "ERROR: GEMINI_API_KEY environment variable is required"
   exit 1
 fi
+# --- gemini api key required: end
 
 # Checked here rather than where the key is generated, because the failure it
 # prevents is invisible for fifteen minutes: with no public half in
@@ -1160,7 +1165,7 @@ export MODEL_PROVIDER="${MODEL_PROVIDER:-vertex_ai}"
 # stored value (a trailing newline, a CRLF's \r) is dropped.
 resolve_agent_gemini_api_key() {
   if [ "${MODEL_PROVIDER}" != "${MODEL_PROVIDER_GEMINI}" ]; then
-    AGENT_GEMINI_API_KEY="${GEMINI_API_KEY}"
+    AGENT_GEMINI_API_KEY="${GEMINI_API_KEY:-}"
     return 0
   fi
   local key=""
@@ -1197,6 +1202,23 @@ case "${EVAL_REASONING_EFFORT}" in
 esac
 echo "Agent model for this install: ${MODEL_PROVIDER}/${MODEL_DEFAULT_NAME}, reasoning effort: ${EVAL_REASONING_EFFORT:-model default}"
 # --- reasoning effort: end
+# --- openai_compatible endpoint: begin
+OPENAI_COMPATIBLE_HELM_ARGS=()
+if [ "${MODEL_PROVIDER}" = "${MODEL_PROVIDER_OPENAI_COMPATIBLE}" ]; then
+  if [ -z "${EVAL_OPENAI_COMPATIBLE_API_BASE:-}" ]; then
+    echo "FATAL: MODEL_PROVIDER=openai_compatible requires EVAL_OPENAI_COMPATIBLE_API_BASE." >&2
+    exit 1
+  fi
+  OPENAI_COMPATIBLE_HELM_ARGS=(--set-string "litellm.openaiCompatible.apiBase=${EVAL_OPENAI_COMPATIBLE_API_BASE}")
+  if [ -n "${EVAL_OPENAI_COMPATIBLE_TARGET_PORT:-}" ]; then
+    if [[ ! "${EVAL_OPENAI_COMPATIBLE_TARGET_PORT}" =~ ^[1-9][0-9]{0,4}$ ]] || [ "${EVAL_OPENAI_COMPATIBLE_TARGET_PORT}" -gt "${MAX_TCP_PORT}" ]; then
+      echo "FATAL: EVAL_OPENAI_COMPATIBLE_TARGET_PORT must be numeric (1-${MAX_TCP_PORT})." >&2
+      exit 1
+    fi
+    OPENAI_COMPATIBLE_HELM_ARGS+=(--set "litellm.openaiCompatible.targetPort=${EVAL_OPENAI_COMPATIBLE_TARGET_PORT}")
+  fi
+fi
+# --- openai_compatible endpoint: end
 # Default to enforcing CMEK database encryption on CI evaluation clusters.
 # Set ALLOW_UNENCRYPTED_SECRETS=true to bypass CMEK checks on unencrypted test clusters.
 export ALLOW_UNENCRYPTED_SECRETS="${ALLOW_UNENCRYPTED_SECRETS:-false}"
@@ -2522,6 +2544,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set-string "litellm.modelProvider=${MODEL_PROVIDER}" \
     --set-string "litellm.modelDefaultName=${MODEL_DEFAULT_NAME}" \
     --set-string "litellm.reasoningEffort=${EVAL_REASONING_EFFORT:-}" \
+    ${OPENAI_COMPATIBLE_HELM_ARGS[@]+"${OPENAI_COMPATIBLE_HELM_ARGS[@]}"} \
     --set "litellm.fallback.numRetries=${EVAL_LITELLM_NUM_RETRIES}" \
     --set "litellm.fallback.retryAfterSeconds=${EVAL_LITELLM_RETRY_AFTER_SECONDS}" \
     --set-string "litellm.vertex.serviceAccountAnnotations.iam\.gke\.io/gcp-service-account=${LITELLM_GSA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com" \

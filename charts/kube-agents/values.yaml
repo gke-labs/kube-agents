@@ -387,8 +387,10 @@ litellm:
   # AICORE_RESOURCE_GROUP for sap, AZURE_API_KEY and AZURE_API_BASE for azure,
   # and for openai_compatible the OAuth2 client-credentials trio
   # OPENAI_COMPATIBLE_OAUTH_TOKEN_URL / _CLIENT_ID / _CLIENT_SECRET, which turns
-  # on the gateway's token-exchange hook. A key the chart also sets from the
-  # credentials Secret (GEMINI_API_KEY, HOSTED_VLLM_API_KEY, ...) wins over the
+  # on the gateway's token-exchange hook; and for vertex_ai a custom endpoint
+  # host in VERTEXAI_API_BASE (README, "Vertex AI"). A key the chart also sets
+  # (GEMINI_API_KEY, HOSTED_VLLM_API_KEY, ... from the credentials Secret;
+  # VERTEXAI_PROJECT and VERTEXAI_LOCATION from vertex below) wins over the
   # same name here. envFrom does not roll the pods on a Secret change:
   # `kubectl rollout restart deployment/litellm` after rotating it.
   envFromSecret: ""

@@ -53,7 +53,7 @@ import subprocess
 import sys
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, TextIO, Tuple
 
-# Independent of the gateway's usageSummaryMaxLines: this block has lines the
+# Independent of the chat block's usageSummaryMaxLines (a2a/lib/feedbacksummary): this block has lines the
 # gateway's lacks.
 SUMMARY_MAX_LINES = 61
 SUMMARY_TITLE = "kube-agents usage & feedback summary"
