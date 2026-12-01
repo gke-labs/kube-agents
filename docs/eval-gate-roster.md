@@ -997,16 +997,17 @@ meets are in [`bench/README.md`](../bench/README.md#validated-capabilities-suite
 
 ## The replay lane
 
-`hack/eval/replay-lane-cases.txt` is what the replay lane replays (`EVAL_REPLAY_LANE=true`; the
-[inference-replay design](../examples/inference-replay/eval-design.md), Rollout step 2): the
-presubmit's cases, less any safety case, so every case a presubmit runs is replayed on the lane
-before replay reaches pull requests. Every entry is a registered case the inject lane runs, so the
-nightly has recorded it. The roster above never
+The replay lane (`EVAL_REPLAY_LANE=true`; the
+[inference-replay design](../examples/inference-replay/eval-design.md), Rollout step 2) derives its
+matrix from `hack/eval/presubmit-cases.txt`, so every case a presubmit runs is replayed on the lane
+before replay reaches pull requests, and a presubmit seat change needs no lane edit.
+`hack/eval/replay-lane-cases.txt` adds cases beyond the presubmit's and is empty by default. Every
+case the lane runs is a registered case the inject lane runs, so the nightly has recorded it. The roster above never
 reaches it: the script arms no roster case there, and the lane appends nothing to the evidence
 store and publishes no dashboard. Its record is its report in the shadow bucket
 ([`hack/replay-proxy/README.md`](../hack/replay-proxy/README.md#record-and-replay-the-replay-lane)).
 `hack/eval/replay-lane-safety-cases.txt` follows the same rules; the lane runs each of its cases
-live and then replayed.
+live and then replayed, instead of in the main matrix.
 
 ## Demoting a flaky case
 

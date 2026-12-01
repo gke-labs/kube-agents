@@ -7,7 +7,8 @@
 # failing runs' answers by a seeded weighted draw, keeps a flaky case as flaky
 # as it is live (hack/replay-proxy/README.md, "In CI").
 #
-# Same format and rules as replay-lane-cases.txt, and no case in both:
+# Same format as replay-lane-cases.txt, and no case in both; a presubmit case
+# listed here leaves the lane's main matrix and runs here instead. Each is
 # registered and on the inject lane (tests/test_replay_lane_roster.py), and
 # running in the fan-out's first phase (no pull request, no stopped ask, no
 # writes_alone, no scope exclusion), which the script checks.

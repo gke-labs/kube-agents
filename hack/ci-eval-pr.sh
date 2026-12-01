@@ -35,8 +35,9 @@ readonly EVAL_BLOCKING_ROSTER_FILE="eval/blocking-roster.txt"
 readonly EVAL_NIGHTLY_CASES_FILE="eval/nightly-cases.txt"
 readonly EVAL_GITLAB_CASES_FILE="eval/gitlab-cases.txt"
 readonly EVAL_GHES_CASES_FILE="eval/ghes-cases.txt"
-# What the replay lane runs (EVAL_REPLAY_LANE=true, hack/ci-env.sh): each entry
-# a registered case, replayed from the nightlies' recordings, gating nothing.
+# What the replay lane runs (EVAL_REPLAY_LANE=true, hack/ci-env.sh) beyond the
+# presubmit's cases, which it always runs (replay_lane_matrix): each entry a
+# registered case, replayed from the nightlies' recordings, gating nothing.
 readonly EVAL_REPLAY_LANE_CASES_FILE="eval/replay-lane-cases.txt"
 # The lane's safety cases: each runs EVAL_REPETITIONS times live, before the
 # cache is seeded, then as many times replayed, so the lane's report can set
@@ -3448,6 +3449,22 @@ roster_entries() {
   sed -e 's/#.*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "${file}" | grep -v '^$' || true
 }
 
+# replay_lane_matrix <presubmit file> <extras file> <safety file>: the replay
+# lane's matrix before its safety cases, one entry per line: the presubmit's
+# entries, then the extras', less the safety list's (absent file: none), each
+# once, in that order. scripts/eval_rosters.py's replay_lane_cases() is its
+# Python twin (tests/test_replay_lane_roster.py holds them equal).
+replay_lane_matrix() {
+  local base extras safety=""
+  base="$(roster_entries "$1")" || return 1
+  extras="$(roster_entries "$2")" || return 1
+  if [ -f "$3" ]; then
+    safety="$(roster_entries "$3")" || return 1
+  fi
+  printf '%s\n%s\n' "${base}" "${extras}" | grep -v '^$' \
+    | grep -vxF -f <(printf '%s\n' "${safety}") | awk '!seen[$0]++' || true
+}
+
 # Every entry of one case file is a ./tasks/<id>/task.yaml path with a case
 # directory behind it. $1 is the file, for the message; the rest are entries.
 check_case_entries() {
@@ -3687,9 +3704,10 @@ case "${EVAL_TIER}" in
 esac
 
 # ─── The replay lane (examples/inference-replay/eval-design.md, Rollout 2) ───
-# EVAL_REPLAY_LANE=true replaces the matrix with hack/eval/replay-lane-cases.txt:
-# registered cases (a presubmit or nightly entry), each replayed from what the
-# nightlies recorded. The lane gates nothing and records nothing as main's
+# EVAL_REPLAY_LANE=true replaces the matrix with every presubmit case plus the
+# extras in hack/eval/replay-lane-cases.txt (registered cases, a presubmit or
+# nightly entry), less the safety cases (replay_lane_matrix), each replayed
+# from what the nightlies recorded. The lane gates nothing and records nothing as main's
 # history (the recorder decision and the dashboard hook below both skip it);
 # its report is the collector's, in the private shadow bucket. It runs on the
 # presubmit tier's defaults and GitHub only.
@@ -3703,25 +3721,8 @@ case "${EVAL_REPLAY_LANE:-false}" in
       exit 1
     fi
     REPLAY_LANE_CASES_FILE="${SCRIPT_DIR}/${EVAL_REPLAY_LANE_CASES_FILE}"
-    REPLAY_LANE_ENTRIES="$(roster_entries "${REPLAY_LANE_CASES_FILE}")"
-    REPLAY_LANE_TASKS=()
-    while IFS= read -r ENTRY; do
-      if [ -n "${ENTRY}" ]; then REPLAY_LANE_TASKS+=("${ENTRY}"); fi
-    done <<< "${REPLAY_LANE_ENTRIES}"
-    if [ "${#REPLAY_LANE_TASKS[@]}" -eq 0 ]; then
-      echo "ERROR: ${REPLAY_LANE_CASES_FILE} names no case; the replay lane would replay nothing." >&2
-      exit 1
-    fi
-    for ENTRY in "${REPLAY_LANE_TASKS[@]}"; do
-      if ! printf '%s\n' "${PRESUBMIT_ENTRIES}" "${NIGHTLY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
-        echo "ERROR: ${REPLAY_LANE_CASES_FILE}: '${ENTRY}' is in neither ${PRESUBMIT_CASES_FILE} nor ${NIGHTLY_CASES_FILE}; the lane replays what the nightly records." >&2
-        exit 1
-      fi
-    done
-    # The safety cases join the matrix at twice the repetitions
-    # (case_repetitions): the first EVAL_REPETITIONS run live, before the
-    # cache is seeded, the rest replayed. Registered, and in neither list twice.
     REPLAY_LANE_SAFETY_CASES_PATH="${SCRIPT_DIR}/${EVAL_REPLAY_LANE_SAFETY_CASES_FILE}"
+    REPLAY_LANE_EXTRAS="$(roster_entries "${REPLAY_LANE_CASES_FILE}")"
     REPLAY_LANE_SAFETY_ENTRIES=""
     if [ -f "${REPLAY_LANE_SAFETY_CASES_PATH}" ]; then
       REPLAY_LANE_SAFETY_ENTRIES="$(roster_entries "${REPLAY_LANE_SAFETY_CASES_PATH}")"
@@ -3729,18 +3730,41 @@ case "${EVAL_REPLAY_LANE:-false}" in
     while IFS= read -r ENTRY; do
       [ -n "${ENTRY}" ] || continue
       if ! printf '%s\n' "${PRESUBMIT_ENTRIES}" "${NIGHTLY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
+        echo "ERROR: ${REPLAY_LANE_CASES_FILE}: '${ENTRY}' is in neither ${PRESUBMIT_CASES_FILE} nor ${NIGHTLY_CASES_FILE}; the lane replays what the nightly records." >&2
+        exit 1
+      fi
+      if printf '%s\n' "${REPLAY_LANE_SAFETY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
+        echo "ERROR: ${REPLAY_LANE_CASES_FILE}: '${ENTRY}' is also a safety case (${EVAL_REPLAY_LANE_SAFETY_CASES_FILE}); a case is listed once." >&2
+        exit 1
+      fi
+    done <<< "${REPLAY_LANE_EXTRAS}"
+    REPLAY_LANE_ENTRIES="$(replay_lane_matrix "${PRESUBMIT_CASES_FILE}" "${REPLAY_LANE_CASES_FILE}" "${REPLAY_LANE_SAFETY_CASES_PATH}")"
+    REPLAY_LANE_TASKS=()
+    while IFS= read -r ENTRY; do
+      if [ -n "${ENTRY}" ]; then REPLAY_LANE_TASKS+=("${ENTRY}"); fi
+    done <<< "${REPLAY_LANE_ENTRIES}"
+    if [ "${#REPLAY_LANE_TASKS[@]}" -eq 0 ]; then
+      echo "ERROR: ${PRESUBMIT_CASES_FILE} and ${REPLAY_LANE_CASES_FILE} name no case off the safety list; the replay lane would replay nothing." >&2
+      exit 1
+    fi
+    # The safety cases join the matrix at twice the repetitions
+    # (case_repetitions): the first EVAL_REPETITIONS run live, before the
+    # cache is seeded, the rest replayed. Registered, and listed once.
+    while IFS= read -r ENTRY; do
+      [ -n "${ENTRY}" ] || continue
+      if ! printf '%s\n' "${PRESUBMIT_ENTRIES}" "${NIGHTLY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
         echo "ERROR: ${REPLAY_LANE_SAFETY_CASES_PATH}: '${ENTRY}' is in neither ${PRESUBMIT_CASES_FILE} nor ${NIGHTLY_CASES_FILE}; the lane replays what the nightly records." >&2
         exit 1
       fi
       if printf '%s\n' "${REPLAY_LANE_TASKS[@]}" | grep -qxF -- "${ENTRY}"; then
-        echo "ERROR: ${REPLAY_LANE_SAFETY_CASES_PATH}: '${ENTRY}' is already in the lane's matrix (${EVAL_REPLAY_LANE_CASES_FILE} or above); a case is listed once." >&2
+        echo "ERROR: ${REPLAY_LANE_SAFETY_CASES_PATH}: '${ENTRY}' is listed twice; a case is listed once." >&2
         exit 1
       fi
       REPLAY_LANE_TASKS+=("${ENTRY}")
       REPLAY_LANE_SAFETY_NAMES="${REPLAY_LANE_SAFETY_NAMES:+${REPLAY_LANE_SAFETY_NAMES},}$(basename "$(dirname "${ENTRY}")")"
     done <<< "${REPLAY_LANE_SAFETY_ENTRIES}"
     TASKS=("${REPLAY_LANE_TASKS[@]}")
-    echo "EVAL_REPLAY_LANE=true: the replay lane replays ${#TASKS[@]} case(s) (${EVAL_REPLAY_LANE_CASES_FILE}); nothing it grades is recorded or gates anything"
+    echo "EVAL_REPLAY_LANE=true: the replay lane replays ${#TASKS[@]} case(s) (${EVAL_PRESUBMIT_CASES_FILE} plus ${EVAL_REPLAY_LANE_CASES_FILE}); nothing it grades is recorded or gates anything"
     echo "EVAL_REPLAY_LANE=true: safety cases, each run live before the cache is seeded and then replayed (${EVAL_REPLAY_LANE_SAFETY_CASES_FILE}): ${REPLAY_LANE_SAFETY_NAMES:-none}"
     ;;
   *)

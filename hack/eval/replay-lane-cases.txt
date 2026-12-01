@@ -1,33 +1,20 @@
-# The replay lane's matrix: what hack/ci-eval-pr.sh runs under
-# EVAL_REPLAY_LANE=true, a periodic on main that replays the nightlies'
-# recorded answers and gates nothing (examples/inference-replay/eval-design.md,
-# Rollout step 2; hack/replay-proxy/README.md, "In CI").
+# The replay lane's extra cases: what hack/ci-eval-pr.sh runs under
+# EVAL_REPLAY_LANE=true beyond the presubmit's cases. The lane is a periodic
+# on main that replays the nightlies' recorded answers and gates nothing
+# (examples/inference-replay/eval-design.md, Rollout step 2;
+# hack/replay-proxy/README.md, "In CI").
 #
-# One `./tasks/<id>/task.yaml` path per line, relative to bench/. `#` starts a
+# The lane already runs every case in presubmit-cases.txt, held-out section
+# included and less any case on replay-lane-safety-cases.txt
+# (replay_lane_matrix in the script, replay_lane_cases() in
+# scripts/eval_rosters.py), so replay reaches pull requests only after every
+# case a presubmit runs has been replayed here. A presubmit seat change needs
+# no edit here.
+#
+# List a case here only to replay one the presubmit does not run. One
+# `./tasks/<id>/task.yaml` path per line, relative to bench/. `#` starts a
 # comment, blank lines are skipped. Every entry must be a registered case, a
-# line in presubmit-cases.txt or nightly-cases.txt, since the lane replays
-# what the nightly recorded; the script refuses anything else.
-#
-# The entries are presubmit-cases.txt's, in its order, less any case on
-# replay-lane-safety-cases.txt: replay reaches pull requests only after every
-# case a presubmit runs has been replayed here first, so a normalizer gap or a
-# replay bug shows up on this lane. That includes the cases that open a pull
-# request, which the nightly and the presubmit already run against the same
-# repositories with the same App. tests/test_replay_lane_roster.py holds the
-# two files equal, so a presubmit seat change edits this file too.
-./tasks/reliability-pdb-probe/task.yaml
-./tasks/capacity-pinned-pool-probe/task.yaml
-./tasks/security-overgrant-probe/task.yaml
-./tasks/upgrades-lagging-master-probe/task.yaml
-./tasks/cost-idle-pool-probe/task.yaml
-./tasks/consistency-drift-outlier/task.yaml
-./tasks/obtainability-remediation-proposal/task.yaml
-./tasks/pdb-remediation-pr/task.yaml
-./tasks/cluster-agent-crashloop-debug/task.yaml
-./tasks/cluster-agent-crashloop-misleading-symptom/task.yaml
-./tasks/cluster-agent-crashloop-evidence-chain/task.yaml
-./tasks/incident-triage-oom-event-probe/task.yaml
-./tasks/monitoring-alert-policy-read/task.yaml
-./tasks/agent-kanban-smoke/task.yaml
-./tasks/vcs-spent-branch-reuse/task.yaml
-./tasks/compliance-rbac-overgrant/task.yaml
+# line in nightly-cases.txt (the lane replays what the nightly recorded), and
+# not a safety case; the script refuses anything else.
+# tests/test_replay_lane_roster.py also holds each entry off the inject lane's
+# exclusions and off presubmit-cases.txt.
