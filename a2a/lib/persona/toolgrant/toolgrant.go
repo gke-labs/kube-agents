@@ -50,8 +50,9 @@ type Policy struct {
 	// unmatched call (CoreAgentGrant.AnyShellCommand), keeping deny rules,
 	// core-agent's built-in denylist and its best-effort write-target and
 	// search checks.
-	// That mode also drops the read tools' workspace scope, so the harness
-	// refuses a grant that pairs Shell with a file write. Its boundary is
+	// That mode also drops the read tools' workspace scope. No persona
+	// grants a file write, and the harness refuses a grant that pairs Shell
+	// with one. Its boundary is
 	// the sandbox and the credential broker, as on Claude Code. A session's
 	// shell is ShellPrefixes, never this.
 	Shell bool
@@ -96,7 +97,7 @@ const (
 )
 
 // coreAgentBuiltins classifies every core-agent built-in tool (pkg/tools
-// BuiltinToolNames, v3.2.0 as go.mod pins it). The harness seam's test fails when
+// BuiltinToolNames, at the version go.mod pins). The harness seam's test fails when
 // core-agent has a built-in this table doesn't name, so a new tool is never
 // registered by default.
 var coreAgentBuiltins = map[string]coreAgentClass{

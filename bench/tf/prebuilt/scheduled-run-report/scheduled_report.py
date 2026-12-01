@@ -53,9 +53,34 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-# Where the image puts the skill scripts and the platform scripts they import.
-SKILL_SCRIPTS = "/opt/data/skills/fleet-audit/scripts"
-PLATFORM_SCRIPTS = "/opt/data/scripts"
+# Where the image puts the fleet-audit skill scripts, most trusted first. The
+# gateway's platform-agent container has the image's root-owned template,
+# checked at boot (the platform profile its entrypoint scaffolds, the path the
+# cron jobs use, is a copy of it on the writable volume). The shell sandbox's
+# image has no template and keeps them read-only at /opt/data/skills, which in
+# the gateway is the default profile's writable folder: the template ahead of
+# it means the gateway never imports a stray copy from there. The platform
+# scripts they import are baked at /opt/defaults/scripts and copied to
+# $HERMES_HOME/scripts at startup.
+SKILL_SCRIPT_DIRS = (
+    "/opt/platform-template/skills/fleet-audit/scripts",
+    "/opt/data/skills/fleet-audit/scripts",
+    "/opt/data/profiles/platform/skills/fleet-audit/scripts",
+)
+PLATFORM_SCRIPT_DIRS = ("/opt/defaults/scripts", "/opt/data/scripts")
+
+
+def skill_scripts(dirs=SKILL_SCRIPT_DIRS):
+    """The first of `dirs` that holds audit_report.py; exits naming them all when none does."""
+    for directory in dirs:
+        if os.path.isfile(os.path.join(directory, "audit_report.py")):
+            return directory
+    sys.exit(f"ERROR: no fleet-audit scripts (audit_report.py) in any of {', '.join(dirs)}.")
+
+
+def script_path(dirs=SKILL_SCRIPT_DIRS):
+    """sys.path entries for audit_report: its skill directory, then each platform scripts directory that exists."""
+    return [skill_scripts(dirs), *(d for d in PLATFORM_SCRIPT_DIRS if os.path.isdir(d))]
 # The root the listener serves to the broker (audit_report_store.py:
 # DEFAULT_REPORTS_DIR), which it does not read from the environment.
 BROKER_STORE_ROOT = "/opt/data/fleet-audit/reports"
@@ -462,7 +487,7 @@ def main(argv):
     mode, audit_id, mark = argv[1], argv[2], argv[3]
     if not MARK_RE.match(mark):
         sys.exit(f"ERROR: mark {mark!r} is not a DNS-1123 label of 3 to 32 characters.")
-    sys.path[:0] = [SKILL_SCRIPTS, PLATFORM_SCRIPTS]
+    sys.path[:0] = script_path()
     import audit_report  # noqa: PLC0415 -- the path is the image's, set just above
 
     if mode == SEED_MODE:

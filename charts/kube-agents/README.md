@@ -428,7 +428,7 @@ To override the Vertex AI endpoint host through `litellm.envFromSecret`
 
 ```bash
 kubectl create secret generic vertex-endpoint -n kubeagents-system \
-  --from-literal=VERTEXAI_API_BASE=https://us-east4-aiplatform.universe.example.com
+  --from-literal=VERTEXAI_API_BASE=https://vertex-gateway.example.com
 
 helm upgrade --install kube-agents ./charts/kube-agents -n kubeagents-system \
   --set platformAgent.harness.clusterName=my-cluster \
@@ -538,7 +538,7 @@ in the credentials Secret, or custom environment variables for `vertex_ai`:
   caches it and renews it before expiry
   ([details](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#oauth2-client-credentials)).
 - **Vertex AI custom environment variables (`litellm.modelProvider=vertex_ai`).**
-  Set `VERTEXAI_API_BASE` (matching `litellm.vertex.location`) or other custom
+  Set `VERTEXAI_API_BASE` (a host that resolves to a public address) or other custom
   variables in the Secret (`envFrom`, which does not render `api_base` in
   `config.yaml`, so a non-default `platformAgent.harness.universeDomain`
   rendering `api_base` wins over `VERTEXAI_API_BASE`); pair with

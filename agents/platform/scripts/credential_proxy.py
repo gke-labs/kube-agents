@@ -9450,14 +9450,49 @@ TEAMS_ALLOWED_ACTIVITY_PATH_RE = re.compile(
     r"^v3/conversations/[^/?#%\\]+/activities(?:/(?!history$)[^/?#%\\]+)?$",
     re.IGNORECASE,
 )
-# The one path a PUT may take: an update of one activity the bot posted
-# (Bot Framework's updateActivity), never the activities collection. The
-# gateway's rolling status line edits its own message through it.
+# The one path a PUT may take on an activity itself: an update of one
+# activity the bot posted (Bot Framework's updateActivity), never the
+# activities collection. The gateway's rolling status line edits its own
+# message through it.
 TEAMS_UPDATE_ACTIVITY_PATH_RE = re.compile(
     r"^v3/conversations/[^/?#%\\]+/activities/(?!history$)[^/?#%\\]+$",
     re.IGNORECASE,
 )
-TEAMS_RELAY_METHODS = frozenset({"POST", "PUT"})
+# The one path a reaction may take: the bot's own reaction on one activity,
+# added with PUT and removed with DELETE, with no body. DELETE is admitted
+# nowhere else: on an activity's own path it would delete the message.
+TEAMS_REACTION_PATH_RE = re.compile(
+    r"^v3/conversations/[^/?#%\\]+/activities/(?!history/)[^/?#%\\]+/reactions/[A-Za-z0-9_-]+$",
+    re.IGNORECASE,
+)
+TEAMS_REACTION_METHODS = frozenset({"PUT", "DELETE"})
+TEAMS_RELAY_METHODS = frozenset({"POST", "PUT"}) | TEAMS_REACTION_METHODS
+# Bot Framework's Create Conversation: the one call outside a conversation's
+# activities. The relay serves it for a one-to-one chat between the bot and
+# one person of the install's tenant, and writes the request body itself from
+# the member's id, so a caller can name who the chat is with and nothing else:
+# no group, no other tenant, no first activity.
+TEAMS_CREATE_CONVERSATION_PATH = "v3/conversations"
+TEAMS_CREATE_CONVERSATION_METHOD = "POST"
+TEAMS_CREATE_MEMBERS_KEY = "members"
+TEAMS_CREATE_MEMBER_ID_KEY = "id"
+TEAMS_CREATE_CONVERSATION_KEYS = frozenset({TEAMS_CREATE_MEMBERS_KEY})
+TEAMS_CREATE_MEMBER_KEYS = frozenset({TEAMS_CREATE_MEMBER_ID_KEY})
+# The rest of the Create Conversation body, which the relay writes itself.
+TEAMS_CREATE_BOT_KEY = "bot"
+TEAMS_CREATE_CHANNEL_DATA_KEY = "channelData"
+TEAMS_CREATE_TENANT_KEY = "tenant"
+TEAMS_CREATE_TENANT_ID_KEY = "tenantId"
+TEAMS_CREATE_IS_GROUP_KEY = "isGroup"
+# A person's id as Teams hands it to a bot: the Microsoft Entra object id (a
+# GUID) or the bot-scoped user id ("29:..."). Never an email or a UPN, which
+# Teams refuses, and never a bot ("28:...") or a conversation. Matched whole
+# and in ASCII only: no case folding, which admits letters outside it, and no
+# "$", which stops before a trailing newline.
+TEAMS_MEMBER_ID_RE = re.compile(
+    r"(?:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|29:[A-Za-z0-9_-]{1,200})"
+)
+TEAMS_BOT_ID_PREFIX = "28:"
 
 
 def is_trusted_teams_service_url(service_url: str) -> bool:
@@ -9738,6 +9773,40 @@ class TeamsRelay:
         with self._lock:
             return self._events.qsize() + len(self._receipts)
 
+    def _create_conversation_body(
+        self, upper_method: str, payload: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """The Create Conversation body for a one-to-one chat with the one member `payload` names.
+
+        The caller supplies ``{"members": [{"id": <person>}]}`` and nothing
+        else; the bot, the tenant and ``isGroup`` are the relay's own. Refused:
+        any method but POST, an install with no ``TEAMS_TENANT_ID`` (the chat
+        would have no tenant to be held to), any other key, more or fewer than
+        one member, and an id that is not a person's.
+        """
+        if upper_method != TEAMS_CREATE_CONVERSATION_METHOD:
+            raise ValueError(f"Teams relay refuses {upper_method} on: {TEAMS_CREATE_CONVERSATION_PATH}")
+        if not self.tenant_id:
+            raise ValueError("Teams relay opens a conversation only with TEAMS_TENANT_ID set")
+        if not isinstance(payload, dict) or set(payload) != TEAMS_CREATE_CONVERSATION_KEYS:
+            raise ValueError("Teams relay opens a conversation from its one member only")
+        members = payload[TEAMS_CREATE_MEMBERS_KEY]
+        if not isinstance(members, list) or len(members) != 1:
+            raise ValueError("Teams relay opens a conversation with exactly one member")
+        member = members[0]
+        if not isinstance(member, dict) or set(member) != TEAMS_CREATE_MEMBER_KEYS:
+            raise ValueError("Teams relay opens a conversation from its member's id only")
+        member_id = member[TEAMS_CREATE_MEMBER_ID_KEY]
+        if not isinstance(member_id, str) or not TEAMS_MEMBER_ID_RE.fullmatch(member_id):
+            raise ValueError("Teams relay opens a conversation with a person's id only")
+        return {
+            TEAMS_CREATE_BOT_KEY: {TEAMS_CREATE_MEMBER_ID_KEY: TEAMS_BOT_ID_PREFIX + self.app_id},
+            TEAMS_CREATE_MEMBERS_KEY: [{TEAMS_CREATE_MEMBER_ID_KEY: member_id}],
+            TEAMS_CREATE_CHANNEL_DATA_KEY: {TEAMS_CREATE_TENANT_KEY: {TEAMS_CREATE_MEMBER_ID_KEY: self.tenant_id}},
+            TEAMS_CREATE_TENANT_ID_KEY: self.tenant_id,
+            TEAMS_CREATE_IS_GROUP_KEY: False,
+        }
+
     def api_call(
         self,
         service_url: str,
@@ -9753,10 +9822,21 @@ class TeamsRelay:
         if upper_method not in TEAMS_RELAY_METHODS:
             raise ValueError(f"Teams relay refuses HTTP method: {method}")
         clean_path = path.lstrip("/")
-        if ".." in clean_path.split("/") or not TEAMS_ALLOWED_ACTIVITY_PATH_RE.match(clean_path):
-            raise ValueError(f"Teams relay refuses endpoint: {path}")
-        if upper_method == "PUT" and not TEAMS_UPDATE_ACTIVITY_PATH_RE.match(clean_path):
-            raise ValueError(f"Teams relay refuses PUT on: {path}")
+        if clean_path.lower() == TEAMS_CREATE_CONVERSATION_PATH:
+            clean_path = TEAMS_CREATE_CONVERSATION_PATH
+            payload = self._create_conversation_body(upper_method, payload)
+        else:
+            if ".." in clean_path.split("/"):
+                raise ValueError(f"Teams relay refuses endpoint: {path}")
+            if TEAMS_REACTION_PATH_RE.match(clean_path):
+                if upper_method not in TEAMS_REACTION_METHODS:
+                    raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
+            elif not TEAMS_ALLOWED_ACTIVITY_PATH_RE.match(clean_path):
+                raise ValueError(f"Teams relay refuses endpoint: {path}")
+            elif upper_method == "DELETE":
+                raise ValueError(f"Teams relay refuses DELETE on: {path}")
+            elif upper_method == "PUT" and not TEAMS_UPDATE_ACTIVITY_PATH_RE.match(clean_path):
+                raise ValueError(f"Teams relay refuses PUT on: {path}")
 
         token = self._get_access_token()
         url = f"{service_url.rstrip('/')}/{clean_path}"
@@ -16320,6 +16400,11 @@ class ProxyMetrics:
         # None until the sweep first reports; an empty tuple once it has and
         # no managed repository names a forge.
         self._forge_health: tuple[vcs_readings.ForgeHealth, ...] | None = None
+        # When the sweep made that report. A report is stale by this time, not
+        # by a provider's last attempt: a repository whose credential cannot
+        # name itself is not attempted again, and a sweep that still runs
+        # still reports it.
+        self._forge_health_reported_at = 0.0
         self._failures: dict[tuple[str, str], int] = {}
         # Per (tool, class): cumulative bucket counts (one per
         # TOOL_DURATION_BUCKETS bound, the +Inf bucket being the count), the
@@ -16472,24 +16557,30 @@ class ProxyMetrics:
             )
             for provider, (counts, checked_at) in sorted(merged.items())
         )
+        reported_at = time.time()
         with self._lock:
             self._forge_health = report
+            self._forge_health_reported_at = reported_at
 
     @staticmethod
-    def _render_forge_health(lines: list[str], health: tuple[vcs_readings.ForgeHealth, ...] | None, now: float) -> None:
+    def _render_forge_health(
+        lines: list[str], health: tuple[vcs_readings.ForgeHealth, ...] | None, reported_at: float, now: float
+    ) -> None:
         """The forges the managed repositories live on, by provider. Absent
-        before the first sweep and on an install with no managed repository. A
-        provider's connected and repository series are omitted once its last
-        attempt is older than VCS_READINGS_STALE_SECONDS; its age gauge stays,
+        before the first sweep and on an install with no managed repository.
+        The connected and repository series are omitted once the sweep's last
+        report is older than VCS_READINGS_STALE_SECONDS; the age gauges stay,
         so a sweep that stopped shows as stale rather than as a forge still
-        connected."""
+        connected. A provider whose repositories are not attempted again (a
+        credential that cannot name itself) keeps its series while the sweep
+        reports, and its age gauge says how old its last attempt is."""
         if not health:
             return
 
         def labels(forge: vcs_readings.ForgeHealth) -> str:
             return f'{VCS_PROVIDER_LABEL}="{_escape_label_value(forge.provider)}"'
 
-        fresh = [forge for forge in health if now - forge.checked_at <= vcs_readings.VCS_READINGS_STALE_SECONDS]
+        fresh = health if now - reported_at <= vcs_readings.VCS_READINGS_STALE_SECONDS else ()
         if fresh:
             lines += [
                 f"# HELP {vcs_readings.VCS_FORGE_CONNECTED_METRIC} Whether every managed repository on the provider's forges answered the last readings sweep (1) or one did not (0).",
@@ -16637,6 +16728,7 @@ class ProxyMetrics:
             details = self._details
             reading_failures = sorted(self._reading_failures.items())
             forge_health = self._forge_health
+            forge_health_reported_at = self._forge_health_reported_at
             failures = sorted(self._failures.items())
             durations = {
                 key: (list(self._duration_buckets[key]), self._duration_sum[key], self._duration_count[key])
@@ -16768,7 +16860,7 @@ class ProxyMetrics:
         # Wall clock, as the readings' `taken_at` is.
         now = time.time()
         self._render_readings(lines, outcomes, details, reading_failures, now)
-        self._render_forge_health(lines, forge_health, now)
+        self._render_forge_health(lines, forge_health, forge_health_reported_at, now)
         lines += [
             f"# HELP {BROKER_FAILURES_METRIC} Brokered work the broker could not carry out, by kind (a command past its deadline, a broker fault, a git failure, a failed token mint or an upstream relay error) and, for a command past its deadline, the tool it ran; every other kind carries tool={BROKER_FAILURE_TOOL_NONE}.",
             f"# TYPE {BROKER_FAILURES_METRIC} counter",

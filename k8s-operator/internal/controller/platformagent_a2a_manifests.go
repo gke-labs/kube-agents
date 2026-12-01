@@ -749,6 +749,13 @@ const (
 	// switch like a2aTeamsBackendEnvVar, since Teams has no answerFeedback
 	// field on the CR yet.
 	a2aTeamsAnswerFeedbackEnvVar = "A2A_TEAMS_ANSWER_FEEDBACK"
+	// a2aTeamsMessageMarksEnvVar turns the marks on a person's message off
+	// on a gateway that holds the Teams backend: "false" on the
+	// controller-manager Deployment is carried to the gateway under the
+	// same name (a2a/gateway's envTeamsMessageMarks), and anything else
+	// renders nothing, which leaves the marks on. An operator switch like
+	// a2aTeamsAnswerFeedbackEnvVar, for the same reason.
+	a2aTeamsMessageMarksEnvVar = "A2A_TEAMS_MESSAGE_MARKS"
 	// The gateway's rule for a Teams home conversation id
 	// (a2a/gateway/teams.go, teamsIsHomeConversationID): one of the two shapes
 	// Teams issues, "19:…" (a channel, group or meeting chat) or "a:…" (a
@@ -1490,8 +1497,8 @@ const a2aGatewayProgressDeadlineSeconds int32 = 1800
 
 // a2aGatewayProxyEnvNames is the set of HTTP/HTTPS proxy environment variable
 // names forwarded as literals from spec.deployment.env onto the A2A gateway
-// container so outbound chat adapters (such as Slack Socket Mode and Web API)
-// inherit corporate proxy settings across upgrades without new CRD fields.
+// container, where spec.proxy sets no proxy, so outbound chat adapters (such
+// as Slack Socket Mode and Web API) inherit corporate proxy settings.
 var a2aGatewayProxyEnvNames = map[string]bool{
 	"HTTP_PROXY":  true,
 	"HTTPS_PROXY": true,
@@ -7437,11 +7444,19 @@ func a2aRequiredSecretRef(ref *corev1.SecretKeySelector, defaultKey string) *cor
 	return out
 }
 
-// a2aGatewayProxyEnv returns the literal HTTP/HTTPS proxy environment entries
-// from spec.deployment.env in declaration order. ValueFrom entries and all
-// non-proxy variables are ignored so the gateway container receives corporate
-// proxy settings without inheriting unrelated agent configuration or Secret refs.
+// a2aGatewayProxyEnv returns the gateway's proxy variables: spec.proxy's
+// (proxyEnv) where a proxy is set there, else the literal HTTP/HTTPS proxy
+// entries from spec.deployment.env in declaration order. ValueFrom entries and
+// all non-proxy variables are ignored so the gateway container receives
+// corporate proxy settings without inheriting unrelated agent configuration or
+// Secret refs.
 func a2aGatewayProxyEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
+	// spec.proxy, where set, is the whole answer: it carries its own NO_PROXY,
+	// and a literal entry of spec.deployment.env beside it would be a second
+	// value for the same name.
+	if env := proxyEnv(agent); env != nil {
+		return env
+	}
 	if agent == nil || agent.Spec.Deployment == nil {
 		return nil
 	}
@@ -7729,6 +7744,11 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 		// only the off is rendered, as on Chat and Slack.
 		if os.Getenv(a2aTeamsAnswerFeedbackEnvVar) == strconv.FormatBool(false) {
 			chatEnv = append(chatEnv, corev1.EnvVar{Name: a2aTeamsAnswerFeedbackEnvVar, Value: strconv.FormatBool(false)})
+		}
+		// The marks on a person's message are on unless the operator's
+		// switch turns them off; only the off is rendered.
+		if os.Getenv(a2aTeamsMessageMarksEnvVar) == strconv.FormatBool(false) {
+			chatEnv = append(chatEnv, corev1.EnvVar{Name: a2aTeamsMessageMarksEnvVar, Value: strconv.FormatBool(false)})
 		}
 		if len(chatVolumes) == 0 {
 			chatMounts, chatVolumes = a2aChatRelayToken()
