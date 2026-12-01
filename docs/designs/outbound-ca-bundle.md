@@ -63,15 +63,22 @@ What the measurements ruled out:
   setting.
 
 So "added" needs a combined file in the two Python pods, and their root filesystems are
+read-only. In both, an init container from the pod's own image writes that image's bundle
+followed by the mounted CA into an `emptyDir`, and the main container mounts the `emptyDir`
 read-only:
 
-- In LiteLLM, an init container from the same image writes the image's bundle followed by the
-  mounted CA into an `emptyDir`, and the main container reads it from there.
-- In the broker, `start-services`, which the repo owns, writes the combined file under `/tmp`
-  before it starts anything. Child commands already inherit `SSL_CERT_FILE` and
-  `REQUESTS_CA_BUNDLE` (the executor's forwarded list); git gets `http.sslCAInfo` in the
-  configuration layer the broker forces on every git it runs, beside the per-forge entries.
+- The file is not written by the main container, and not into a volume it can write. A brokered
+  command can write the broker's scratch volumes, so a trust file there could be changed by one.
+- In the broker, child commands already inherit `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` (the
+  executor's forwarded list); git gets `http.sslCAInfo` in the configuration layer the broker
+  forces on every git it runs, beside the per-forge entries.
+- The exec tier, the pods that run the brokered commands, is a copy of the broker's Deployment
+  with every Secret-backed volume dropped. It keeps the proxy variables, so it keeps this one
+  Secret volume, by name: the bundle holds public certificates, and a brokered command sent
+  through the proxy fails on the certificate without it.
 - The gateway and the Teams receiver take a volume and one variable. No file is built.
+- The `agent-api-auth` container in the agent's pod runs from the broker's image; it gets no
+  proxy variables and gets no bundle.
 
 The named key, and no other key of the Secret, is mounted read-only as `ca.crt` at
 `/etc/kube-agents/outbound-ca` under the volume name `outbound-ca` in every pod. That name is
@@ -112,11 +119,6 @@ and `ghes-ca`, so it cannot collide with a per-forge bundle or the bus CA.
   entries and the chart sets no process-wide TLS variable beside it today. The build decides what
   an endpoint that names its own CA and is reached through the proxy trusts. The site page and
   the chart test that state today's rule are updated in the same change.
-- The broker's exec tier: the pods that run the brokered commands are a copy of the broker's
-  Deployment with every Secret-backed volume dropped, CA bundles included. The bundle is a
-  Secret, so that rule would drop it there. The build decides how the exec tier gets the bundle,
-  so that no pod gets the variables without the file. The `agent-api-auth` container in the
-  agent's pod runs from the same image; it gets no proxy variables and gets no bundle.
 - The volume name: `outbound-ca` is not reserved against volumes an install adds itself. The build
   decides whether it joins the reserved names.
 - The CRD guard: `helm upgrade` does not update CRDs, so the chart's existing guard must fail the
