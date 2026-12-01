@@ -2036,6 +2036,15 @@ platformAgent:
   # entries in deployment.env then pass as before, and with a proxy set here
   # none of them reaches the broker or the gateway.
   #
+  # caBundleRef is for a proxy that re-signs HTTPS with a private CA: it names
+  # a Secret key, in the release namespace, holding that CA's certificates in
+  # PEM (key defaults to ca.crt). The same four pods trust them beside the
+  # public CAs for every request they make out of the cluster, so whoever
+  # holds that CA's private key can read and change those requests. It needs
+  # httpsProxy. A pod reads the bundle when it starts: restart the credential
+  # broker and its exec tier, the A2A gateway, the Teams inbound receiver and
+  # LiteLLM after creating or changing the Secret.
+  #
   #   proxy:
   #     httpsProxy: http://proxy.corp.example:3128
   #     httpProxy: http://proxy.corp.example:3128
@@ -2043,6 +2052,8 @@ platformAgent:
   #     egress:
   #       - to: [{ cidr: "10.50.0.10/32" }]
   #         ports: [{ protocol: TCP, port: 3128 }]
+  #     caBundleRef:
+  #       name: corp-proxy-ca
   proxy: {}
   # PlatformAgent.spec.schedules, passed through as written: which built-in
   # scheduled jobs run. Unset, every built-in follows its shipped default.

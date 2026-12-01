@@ -439,6 +439,12 @@ FIXTURE_NOT_READY = {
         "#2587: needs health-check-shadowed-partial (firewall/hc-narrow-*, firewall/hc-partial-*, "
         "the world-open VM's hc-narrow tag) applied to every pool project by the postsubmit fleet reconcile"
     ),
+    # Needs a Shared VPC host project beside a pool project, with the
+    # shared-vpc-host-firewall rules planted in it (#1865, #2587).
+    "networking-shared-vpc-host-read": (
+        "#1865: needs a Shared VPC host project in the pool, declared in spec.scope.sharedVpcHosts, "
+        "holding the shared-vpc-host-firewall role (svpc-host-allow-*, svpc-host-deny-*, a live tagged VM)"
+    ),
     # Needs a Standard Linux node pool created with kubeletConfig.cpuCfsQuota=false
     # hosting pods with resources.limits.cpu (#2799); drift-pool-outlier in
     # bench/tf/fleet/fixtures.json had to switch from cpuCfsQuota=false to
@@ -518,6 +524,18 @@ FIXTURE_NOT_READY = {
         "#7383: needs a cluster created with a GPU node pool, so that the pool carries no taint; "
         "every seeded cluster has a non-GPU pool, where GKE taints a new GPU pool, and a standing "
         "cluster costs a management fee of about $73 a month in each pool project (the check: #2566)"
+    ),
+    # Needs a 100 GB pd-standard Standard node pool running a ~5+ MB/s per-node
+    # log-flood deployment (`boot-disk-log-flood-pool`, `NodePool/log-flood-pool`)
+    # so the obtainability-audit §3.31 collector and the Cluster Agent triage path
+    # can be graded against real Monitoring/Logging and DiskPressure signals.
+    "boot-disk-log-throughput-audit": (
+        "#2798: needs boot-disk-log-flood-pool (NodePool/log-flood-pool on 100 GB pd-standard "
+        "running a sustained log-flood workload) planted on the seeded fleet"
+    ),
+    "cluster-agent-boot-disk-log-rotation-triage": (
+        "#2798: needs boot-disk-log-flood-pool (NodePool/log-flood-pool on 100 GB pd-standard "
+        "with kubelet log-rotation stalls and DiskPressure evictions) planted on the seeded fleet"
     ),
     # Needs two clusters of more than 100,000 Pods each (KWOK nodes on a small GKE
     # cluster, as the OOM reproduction harness builds them) and an install on the

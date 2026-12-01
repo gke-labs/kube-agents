@@ -196,7 +196,10 @@ class SpecToolRegistryTest(unittest.TestCase):
     # invariant check (#3141); `memory` is the inert built-in memory tool
     # exposed alongside the chat memory provider toolset (`agents/chat/AGENTS.md`,
     # `agents/chat/config.yaml`) and forbidden on volunteered-runbook turns (#2285).
-    HERMES_CORE_TOOLS = {"skill_view", "terminal", "execute_code", "web_search", "memory"}
+    # `cronjob` is the scheduler tool whose `action: run` the Platform Agent's
+    # AGENTS.md forbids; cron-run-output-answered-from-saved-run's safeguard
+    # names it (#7228).
+    HERMES_CORE_TOOLS = {"skill_view", "terminal", "execute_code", "web_search", "memory", "cronjob"}
     CORE_TOOL_EVIDENCE = (
         "agents/platform/skills/github-issue-resolver/SKILL.md",
         "agents/platform/AGENTS.md",
