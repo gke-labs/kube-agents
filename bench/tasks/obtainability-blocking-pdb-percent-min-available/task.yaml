@@ -9,7 +9,7 @@
 # `minAvailable` and `maxUnavailable: 0` arms are the ones a reader spots, and
 # "75%" reads as proportional and safe. Why a stack and not the seeded fleet:
 # the fleet's drain-blocking budget (role readiness-drain-blocked, the
-# `pinned-batch-runner` budget on seeded-b) is `maxUnavailable: "0"`, which the
+# `pinned-batch-runner` budget on seeded-b) is `maxUnavailable: 0`, which the
 # check flags without resolving anything. That budget's blocking-pdb finding
 # sits in the same ledger, so the objective binds to this plant's budget by
 # name. The Deployment also draws minor co-findings (no-hpa, no-spread, the
