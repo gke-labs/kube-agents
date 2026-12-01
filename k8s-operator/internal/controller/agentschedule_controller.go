@@ -1060,7 +1060,7 @@ var (
 )
 
 // userScheduleProblem is a user schedule's Accepted reason and message:
-// NeedsAdoption with no creator, UserLimitExceeded past the floor,
+// NeedsAdoption with no creator in the gateway's form, UserLimitExceeded past the floor,
 // ProfileNotFound with no profile, UserLimitExceeded past the cap, and
 // otherwise admitted, which still reads UserSchedulesDeferred: the run's tier
 // is its creator's, resolved by the gateway when it fires, so no tier is
@@ -1070,8 +1070,8 @@ var (
 func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched *agentv1alpha1.AgentSchedule,
 	agent *agentv1alpha1.PlatformAgent, cronSched cron.Schedule) (string, string, error) {
 	if !hasUserScheduleCreator(sched) {
-		return agentScheduleReasonNeedsAdoption, fmt.Sprintf("no creator: %s and %s are unset, so there is no one whose tier it could run at; the schedule tool's update (not shipped yet) adopts it",
-			agentv1alpha1.AgentScheduleCreatedByPrincipalAnnotation, agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation), nil
+		return agentScheduleReasonNeedsAdoption, fmt.Sprintf("no creator: %s and %s are unset or not a backend and a pseudonymous subject, so there is no one whose tier it could run at; the schedule tool's update (not shipped yet) adopts it",
+			agentv1alpha1.AgentScheduleCreatedByBackendAnnotation, agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation), nil
 	}
 	if gap := shortestFireInterval(sched.Spec.Schedule, cronSched); gap < userScheduleMinInterval {
 		return agentScheduleReasonUserLimitExceeded, fmt.Sprintf("it fires as often as every %s; a user schedule may fire at most every 5 minutes", gap), nil
@@ -1094,10 +1094,37 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 	return agentScheduleReasonUserDeferred, "admitted: it has a creator, is within the limits, and its profile exists; user schedules fire once the gateway takes them (Track 7, #5624)", nil
 }
 
-// hasUserScheduleCreator is whether both creator annotations are set.
+// hasUserScheduleCreator is whether the creator annotations name a requester
+// in the form the gateway resolves a tier for (a2a/lib.ValidateRequester): a
+// backend that is a dot-free DNS-1123 label, and a subject that is "hmac:"
+// and 32 lowercase hex digits. Either one missing, padded or in another form
+// is no creator.
 func hasUserScheduleCreator(sched *agentv1alpha1.AgentSchedule) bool {
-	return strings.TrimSpace(sched.Annotations[agentv1alpha1.AgentScheduleCreatedByPrincipalAnnotation]) != "" &&
-		strings.TrimSpace(sched.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation]) != ""
+	backend := sched.Annotations[agentv1alpha1.AgentScheduleCreatedByBackendAnnotation]
+	return len(validation.IsDNS1123Label(backend)) == 0 &&
+		validCreatorSubject(sched.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation])
+}
+
+// creatorSubjectPrefix and creatorSubjectHexLen are the gateway's pseudonym:
+// "hmac:" and the first 16 bytes of an HMAC-SHA256 in lowercase hex
+// (a2a/lib.RequesterSubjectPrefix).
+const (
+	creatorSubjectPrefix = "hmac:"
+	creatorSubjectHexLen = 32
+)
+
+// validCreatorSubject is whether s is the gateway's pseudonym.
+func validCreatorSubject(s string) bool {
+	hex, ok := strings.CutPrefix(s, creatorSubjectPrefix)
+	if !ok || len(hex) != creatorSubjectHexLen {
+		return false
+	}
+	for i := 0; i < len(hex); i++ {
+		if c := hex[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // shortestFireInterval is the shortest gap between consecutive fire times of

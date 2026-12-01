@@ -1490,6 +1490,9 @@ func TestARunNowRunsASuspendedSchedule(t *testing.T) {
 	}
 }
 
+// testCreatorSubject is a creator subject in the gateway's pseudonym form.
+const testCreatorSubject = "hmac:0123456789abcdef0123456789abcdef"
+
 // userScheduleMut turns the fixture's schedule into a user one: labelled user,
 // controlled by nothing, stamped with a creator unless stamped is false.
 func userScheduleMut(stamped bool) func(*agentv1alpha1.AgentSchedule) {
@@ -1498,8 +1501,8 @@ func userScheduleMut(stamped bool) func(*agentv1alpha1.AgentSchedule) {
 		s.OwnerReferences = nil
 		if stamped {
 			s.Annotations = map[string]string{
-				agentv1alpha1.AgentScheduleCreatedByPrincipalAnnotation: "slack",
-				agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation:   "hmac:3f1c",
+				agentv1alpha1.AgentScheduleCreatedByBackendAnnotation: "slack",
+				agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation: testCreatorSubject,
 			}
 		}
 	}
@@ -1510,18 +1513,42 @@ func acceptedOf(t *testing.T, f *scheduleFixture) *metav1.Condition {
 	return meta.FindStatusCondition(f.get(t).Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted)
 }
 
+// creator is creator annotations with backend and subject, each left off when
+// empty.
+func creator(backend, subject string) map[string]string {
+	ann := map[string]string{}
+	if backend != "" {
+		ann[agentv1alpha1.AgentScheduleCreatedByBackendAnnotation] = backend
+	}
+	if subject != "" {
+		ann[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = subject
+	}
+	return ann
+}
+
 // A user schedule with no creator stamped on it (a migrated job, or one
-// written around the broker) has no one whose tier it could run at: it reads
-// NeedsAdoption and fires nothing.
+// written around the broker), or one the gateway couldn't resolve a tier for
+// (not a backend and its pseudonym), has no one whose tier it could run at:
+// it reads NeedsAdoption and fires nothing.
 func TestAUserScheduleWithNoCreatorNeedsAdoption(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		ann  map[string]string
 	}{
 		{"neither", nil},
-		{"principal only", map[string]string{agentv1alpha1.AgentScheduleCreatedByPrincipalAnnotation: "slack"}},
-		{"subject only", map[string]string{agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation: "hmac:3f1c"}},
-		{"blank", map[string]string{agentv1alpha1.AgentScheduleCreatedByPrincipalAnnotation: " ", agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation: "hmac:3f1c"}},
+		{"backend only", creator("slack", "")},
+		{"subject only", creator("", testCreatorSubject)},
+		{"blank backend", creator(" ", testCreatorSubject)},
+		{"padded backend", creator(" slack", testCreatorSubject)},
+		{"backend with a dot", creator("slack.x", testCreatorSubject)},
+		{"upper-case backend", creator("Slack", testCreatorSubject)},
+		{"subject not a pseudonym", creator("slack", "U0123ABCD")},
+		{"subject another prefix", creator("slack", "sha1:0123456789abcdef0123456789abcdef")},
+		{"subject short", creator("slack", "hmac:0123456789abcdef0123456789abcde")},
+		{"subject long", creator("slack", testCreatorSubject+"0")},
+		{"subject upper-case hex", creator("slack", "hmac:0123456789ABCDEF0123456789abcdef")},
+		{"subject not hex", creator("slack", "hmac:0123456789abcdef0123456789abcdeg")},
+		{"subject padded", creator("slack", testCreatorSubject+" ")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
@@ -1681,6 +1708,9 @@ func TestTheCapCountsOnlyUserSchedulesThatWouldRun(t *testing.T) {
 		{"unadopted", func(s *agentv1alpha1.AgentSchedule) { s.Annotations = nil }},
 		{"blank subject", func(s *agentv1alpha1.AgentSchedule) {
 			s.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = "  "
+		}},
+		{"subject not a pseudonym", func(s *agentv1alpha1.AgentSchedule) {
+			s.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = "U0123ABCD"
 		}},
 		{"over the floor", func(s *agentv1alpha1.AgentSchedule) { s.Spec.Schedule = "*/2 * * * *" }},
 		{"names a script", func(s *agentv1alpha1.AgentSchedule) { s.Spec.Prompt, s.Spec.Script = "", "stall-watch" }},

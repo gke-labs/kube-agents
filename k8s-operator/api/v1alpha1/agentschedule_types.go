@@ -29,15 +29,18 @@ const (
 	// AgentScheduleOriginUser is a schedule a person created.
 	AgentScheduleOriginUser = "user"
 
-	// AgentScheduleCreatedByPrincipalAnnotation and
+	// AgentScheduleCreatedByBackendAnnotation and
 	// AgentScheduleCreatedBySubjectAnnotation name a user schedule's creator:
-	// the verified backend and pseudonymous subject of the person who last
-	// defined what its runs do, stamped by the broker's schedule tool from
-	// that person's credential (docs/designs/scheduling-on-profiles.md,
-	// section 6). A user schedule runs at that person's tier, resolved when
-	// it fires, and one with no creator reads NeedsAdoption.
-	AgentScheduleCreatedByPrincipalAnnotation = "kubeagents.x-k8s.io/created-by-principal"
-	AgentScheduleCreatedBySubjectAnnotation   = "kubeagents.x-k8s.io/created-by-subject"
+	// the verified backend (a dot-free DNS-1123 label, such as slack) and the
+	// pseudonymous subject ("hmac:" and 32 lowercase hex digits, the
+	// gateway's install-salted pseudonym) of the person who last defined what
+	// its runs do, stamped by the broker's schedule tool from the requester
+	// on that person's credential (docs/designs/scheduling-on-profiles.md,
+	// section 6). Tier membership is keyed on the same pair, so the gateway
+	// resolves the person's tier when the schedule fires. A user schedule
+	// with no creator, or one in another form, reads NeedsAdoption.
+	AgentScheduleCreatedByBackendAnnotation = "kubeagents.x-k8s.io/created-by-backend"
+	AgentScheduleCreatedBySubjectAnnotation = "kubeagents.x-k8s.io/created-by-subject"
 
 	// AgentScheduleRunNowAnnotation asks for one run now: setting it to a
 	// token the status has not handled yet starts a run, or adopts the one
