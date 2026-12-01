@@ -178,3 +178,92 @@ def test_a_plant_answer_without_a_root_is_unavailable(monkeypatch):
     monkeypatch.setattr(inject, "_request", lambda *a, **k: {"conversation": "inject:c"})
     with pytest.raises(planted_report.PlantUnavailable):
         harness._plant_on_inject_door("http://door", "tok", "inject:c", "the report")
+
+
+# ── Review fixes: equal facts, an errored reply, the reply mapping, cleanup ──
+
+
+@pytest.mark.parametrize(
+    ("fact1", "fact2"),
+    [("np-quartz-7", "np-quartz-7"), ("42", "42 GiB"), ("42 GiB", "42")],
+)
+def test_two_facts_one_of_which_carries_the_other_are_refused(fact1, fact2):
+    prompt = f"{DIRECTIVE}\nreport: the pool np-quartz-7 sits at 42 GiB\nreply: which?\nfact1: {fact1}\nfact2: {fact2}"
+    with pytest.raises(ValueError):
+        planted_report.parse(prompt)
+
+
+def test_a_reply_that_errored_before_any_task_is_graded_as_it_stands():
+    """A reply refused before anything was sent (a budget below the gateway's
+    floor, a non-numeric setting) is the run's own error, graded as it stands,
+    as the relayed directive grades its opening."""
+
+    @dataclass
+    class _Ended(_Fake):
+        def reply(self, conversation, text, reply_to):
+            res = _result("", errors=["AGENT_INJECT_TIMEOUT is below the gateway's floor"])
+            return planted_report.PlantedTurn(result=res, conversation=conversation, task_id="", answer="", ended="the reply errored before the door started a task")
+
+    got = planted_report.run(_Ended(), planted_report.parse(PROMPT), "inject:c")
+    assert got.errors[0] == "AGENT_INJECT_TIMEOUT is below the gateway's floor"
+    assert any("errored before the door started a task" in e for e in got.errors)
+    assert not [e for e in got.trajectory if isinstance(e, dict) and e.get("name") == planted_report.REPLY_ENTRY]
+
+
+def _transport(monkeypatch, result: AgentResult) -> harness._InjectPlantTransport:
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject", lambda self, prompt, **kw: result)
+    return harness._InjectPlantTransport(harness.KubeAgentsHarness(), "run-1", "case-1", "1")
+
+
+def test_the_reply_maps_an_infrastructure_result_to_unavailable(monkeypatch):
+    t = _transport(monkeypatch, harness._infra_failure("the door was unreachable"))
+    with pytest.raises(planted_report.PlantUnavailable):
+        t.reply("inject:c", "which?", "task-plant-1")
+
+
+def test_the_reply_maps_a_refused_submission_to_unavailable(monkeypatch):
+    res = _result("")
+    res.metadata.update({"outcome": inject.OUTCOME_NOT_ACCEPTED, "task_id": ""})
+    with pytest.raises(planted_report.PlantUnavailable):
+        _transport(monkeypatch, res).reply("inject:c", "which?", "task-plant-1")
+
+
+def test_the_reply_that_errored_with_no_task_ends_the_turn(monkeypatch):
+    res = _result("", errors=["a non-numeric AGENT_INJECT_TIMEOUT"])
+    res.metadata["task_id"] = ""
+    turn = _transport(monkeypatch, res).reply("inject:c", "which?", "task-plant-1")
+    assert turn.ended and not turn.task_id
+
+
+def test_the_reply_notes_the_conversation_context(monkeypatch):
+    res = _result("np-quartz-7 is at 92%.")
+    res.metadata["context_id"] = "ctx-9"
+    t = _transport(monkeypatch, res)
+    turn = t.reply("inject:c", "which?", "task-plant-1")
+    assert turn.task_id == "task-reply" and t.context_id == "ctx-9"
+
+
+def test_the_run_cleans_the_conversations_cards_whatever_its_outcome(monkeypatch):
+    """The reply skips the delegation wait, so cards the session filed are
+    archived after the run, as the relayed directive does."""
+    cleaned: list[str] = []
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_INJECT)
+    monkeypatch.setattr(harness, "_write_eval_run", lambda record: None)
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_clean_session_cards", lambda self, cid: cleaned.append(cid))
+
+    class _T:
+        name = "fake"
+        context_id = "ctx-7"
+
+        def __init__(self, *a):
+            pass
+
+    monkeypatch.setattr(harness, "_InjectPlantTransport", _T)
+
+    def _boom(transport, planted, conversation):
+        raise planted_report.PlantInfrastructure("the plant failed")
+
+    monkeypatch.setattr(planted_report, "run", _boom)
+    got = harness.KubeAgentsHarness()._execute_planted_report(PROMPT)
+    assert got.errors and got.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert cleaned == ["ctx-7"]

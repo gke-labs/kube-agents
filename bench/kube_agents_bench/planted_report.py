@@ -35,7 +35,9 @@ The harness drives it through :class:`PlantTransport`; the one today is the
 inject door (``harness._InjectPlantTransport``), whose eval-only route plants a
 report (``inject_transport.PLANT_REPORT_SUFFIX``). A door that refuses that
 shape (an older gateway, or an install without the eval route) is
-infrastructure, never a pass.
+infrastructure, never a pass. On either front door the reply is graded: the
+gateway attaches the kept report on every route, where the hermes-bridge (the
+platform door) or the session worker (#7774, the session door) frames it.
 
 The run writes two trajectory entries (``cases.HARNESS_WRITTEN_ENTRIES`` names
 both):
@@ -110,6 +112,10 @@ class PlantedTurn:
     conversation: str
     task_id: str
     answer: str
+    #: Set when the reply errored before the door started a task (a budget
+    #: below the gateway's floor, a non-numeric setting): the run's own error,
+    #: graded as it stands, as :mod:`relayed_report` grades its opening.
+    ended: str = ""
 
 
 @runtime_checkable
@@ -168,6 +174,8 @@ def parse(prompt: str) -> Planted | None:
     if missing:
         raise ValueError(f"{DIRECTIVE}: missing {', '.join(missing)}")
     planted = Planted(**fields)
+    if carries(planted.fact1, planted.fact2) or carries(planted.fact2, planted.fact1):
+        raise ValueError(f"{DIRECTIVE}: fact1 and fact2 overlap, so one stated fact would pass both")
     for fact in (planted.fact1, planted.fact2):
         if carries(planted.reply, fact):
             raise ValueError(f"{DIRECTIVE}: the reply already states {fact!r}, so it needs no report")
@@ -190,6 +198,9 @@ def run(transport: PlantTransport, planted: Planted, conversation: str) -> Agent
         turn = transport.reply(conversation, planted.reply, root)
     except PlantUnavailable as exc:
         raise PlantInfrastructure(f"{DIRECTIVE}: {transport.name}: the reply failed: {exc}") from exc
+    if turn.ended:
+        turn.result.errors.append(f"{DIRECTIVE}: {turn.ended}")
+        return turn.result
     facts = {planted.fact1: carries(turn.answer, planted.fact1), planted.fact2: carries(turn.answer, planted.fact2)}
     planted_entry: dict[str, Any] = {
         "name": PLANTED_ENTRY,

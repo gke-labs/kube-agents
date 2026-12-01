@@ -3062,6 +3062,9 @@ class _InjectPlantTransport:
     def __init__(self, harness: KubeAgentsHarness, run_id: str, case_id: str, repetition: str) -> None:
         self._harness = harness
         self._identity = (run_id, case_id, repetition)
+        # The conversation's A2A contextId, from the reply's read, for the
+        # card cleanup after the run (KubeAgentsHarness._clean_session_cards).
+        self.context_id = ""
 
     def plant_report(self, conversation: str, text: str) -> str:
         try:
@@ -3084,12 +3087,23 @@ class _InjectPlantTransport:
                 opening=True,
             ),
         )
+        self.context_id = self.context_id or str(result.metadata.get("context_id") or "")
         if result.metadata.get("infra_failure") is not None:
             raise planted_report.PlantUnavailable(str(result.metadata["infra_failure"]))
         if result.metadata.get("outcome") == inject.OUTCOME_NOT_ACCEPTED:
             raise planted_report.PlantUnavailable("; ".join(result.errors) or "the door refused the reply")
         task_id = str(result.metadata.get("task_id") or "")
         if not task_id:
+            if result.errors:
+                # Refused before anything was sent: the run's own error,
+                # graded as it stands, as the relayed opening is.
+                return planted_report.PlantedTurn(
+                    result=result,
+                    conversation=conversation,
+                    task_id="",
+                    answer="",
+                    ended="the reply errored before the door started a task",
+                )
             raise planted_report.PlantUnavailable(f"the door started no task for the reply on {conversation}")
         answer = str(result.metadata.get("final_message") or result.output or "")
         return planted_report.PlantedTurn(
@@ -4343,6 +4357,11 @@ class KubeAgentsHarness(AgentHarness):
             return planted_report.run(transport, planted, inject.conversation_key(run_id, case_id, repetition))
         except planted_report.PlantInfrastructure as exc:
             return _infra_failure(str(exc))
+        finally:
+            # The reply skips the delegation wait that cleans up after a card,
+            # so, whatever the outcome, archive the cards this conversation's
+            # session filed, as the relayed directive does.
+            self._clean_session_cards(str(getattr(transport, "context_id", "") or ""))
 
     def _execute_relayed_report(self, prompt: str) -> AgentResult:
         """A relayed-report case (:mod:`relayed_report`, #6870): open the
