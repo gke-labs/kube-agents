@@ -840,3 +840,103 @@ func TestSpawnPropagatesImagePullRefsAndUniverseDomain(t *testing.T) {
 		t.Fatalf("spawned pod %s = %q, want universe.example.test", envGoogleCloudUniverseDomain, gotUniverse)
 	}
 }
+
+// TestSpawnSetsSessionRuntimeClass verifies that SessionRuntimeClass sets
+// spec.runtimeClassName on both cold and warm session pods, omits it when
+// empty, and changes warmShape so a runtime-class rollout rotates warm pods.
+func TestSpawnSetsSessionRuntimeClass(t *testing.T) {
+	const (
+		ns                 = "test-ns"
+		gvisorRuntimeClass = "gvisor"
+		coldPodName        = "chat-otter-cold"
+		warmPodName        = "chat-otter-warm"
+	)
+	newSpawner := func(runtimeClass string) (*podSpawner, *k8sfake.Clientset) {
+		cs := k8sfake.NewSimpleClientset()
+		cfg := &Config{
+			Namespace:             ns,
+			WorkerImage:           "img",
+			SessionServiceAccount: "agent-a2a-session",
+			SessionReuse:          true,
+			SessionRuntimeClass:   runtimeClass,
+			TaskDeadline:          15 * time.Minute,
+		}
+		return &podSpawner{cfg: cfg, client: cs, log: slog.Default()}, cs
+	}
+
+	plainSpawner, plainCS := newSpawner("")
+	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-1", BusSession: coldPodName, Addressee: coldPodName, SessionRouted: true}
+	if _, err := plainSpawner.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := plainSpawner.SpawnWarm(context.Background(), warmPodName); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{coldPodName, warmPodName} {
+		pod, err := plainCS.CoreV1().Pods(ns).Get(context.Background(), name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pod.Spec.RuntimeClassName != nil {
+			t.Errorf("plain %s RuntimeClassName = %q, want nil", name, *pod.Spec.RuntimeClassName)
+		}
+	}
+
+	gvisorSpawner, gvisorCS := newSpawner(gvisorRuntimeClass)
+	if _, err := gvisorSpawner.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := gvisorSpawner.SpawnWarm(context.Background(), warmPodName); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{coldPodName, warmPodName} {
+		pod, err := gvisorCS.CoreV1().Pods(ns).Get(context.Background(), name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pod.Spec.RuntimeClassName == nil || *pod.Spec.RuntimeClassName != gvisorRuntimeClass {
+			t.Errorf("gvisor %s RuntimeClassName = %v, want %q", name, pod.Spec.RuntimeClassName, gvisorRuntimeClass)
+		}
+	}
+	if plainSpawner.warmShape() == gvisorSpawner.warmShape() {
+		t.Fatalf("warmShape() unchanged (%q) when SessionRuntimeClass switched to %q; warm pool would not rotate", plainSpawner.warmShape(), gvisorRuntimeClass)
+	}
+}
+
+// TestSessionRuntimeClassEnvIsTheOperators holds envSessionRuntimeClass equal
+// to the operator's a2aSessionRuntimeClassEnvVar across the two Go modules.
+func TestSessionRuntimeClassEnvIsTheOperators(t *testing.T) {
+	const operatorConst = "a2aSessionRuntimeClassEnvVar"
+	file := filepath.Join("..", "..", "k8s-operator", "internal", "controller", "platformagent_a2a_manifests.go")
+	parsed, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, decl := range parsed.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			values := spec.(*ast.ValueSpec)
+			for i, ident := range values.Names {
+				if ident.Name != operatorConst {
+					continue
+				}
+				lit, ok := values.Values[i].(*ast.BasicLit)
+				if !ok {
+					t.Fatalf("%s is not a string literal", operatorConst)
+				}
+				got, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != envSessionRuntimeClass {
+					t.Fatalf("%s = %q in %s, gateway reads %q", operatorConst, got, file, envSessionRuntimeClass)
+				}
+				return
+			}
+		}
+	}
+	t.Fatalf("%s not found in %s", operatorConst, file)
+}

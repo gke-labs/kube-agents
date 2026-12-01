@@ -370,6 +370,12 @@ type TaskRef struct {
 	// submission's, and a later run's must not route this one's report.
 	// nil on every other task.
 	Delivery *lib.ScheduleDelivery `json:"delivery,omitempty"`
+	// SubmissionKey is the door's hash of the caller, the messageId and the
+	// text of the turn that started this task (InboundMessage.SubmissionKey),
+	// on a chain's root only. A repeat of it on the conversation is answered with
+	// this task (matchSubmission). An older gateway drops it when it
+	// rewrites the record, and a repeat then starts the task again.
+	SubmissionKey string `json:"submissionKey,omitempty"`
 	// RelayedSeqs are the stream sequences of this task's most recent
 	// events the relay rendered (at most relayedSeqCap), written with the
 	// render. A redelivered event found here was rendered by a gateway that

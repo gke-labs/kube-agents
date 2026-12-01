@@ -47,7 +47,8 @@ differently:
   snapshot resolved it to and could read, which the agent reads through its
   platform tools and hands to each collector, so `spec.scope`
   is what sets their scope too, and a project the identity can list but the
-  scope never named is not swept. Every install the installer or the Terraform
+  scope never named is not swept. The networking audit also reads declared
+  Shared VPC hosts' firewall rules and other Compute objects. Every install the installer or the Terraform
   composition makes declares a scope: the chart renders `spec.scope` on each,
   empty lists included, so with no `SCOPE_*` key set the audits sweep the
   host project alone, and a project reached by an IAM grant alone is not swept
