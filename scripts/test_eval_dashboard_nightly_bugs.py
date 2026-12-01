@@ -1534,6 +1534,122 @@ class GroupTest(Harness):
         self.assertEqual(len(cut), 300)
         self.assertEqual(nightly_bugs.rep_checks(cut), {"first-check"}, "a name at the end of a cut reason may be cut short")
 
+    def test_group_all_clear_fallback_skips_passes_before_a_partial_night(self):
+        gh, _, _ = self.run_once(self.cluster())
+        issue = self.opened(self.filed(gh)[0])
+        # main clears on night 9, has a partial on 18, and passes 19-23; main-b clears on 23
+        # (window 10-23: main's reds 6-8 left it). Fallback must cite 19, not 10.
+        more = [night(d, [green(c) for c in MAIN_CASES]) for d in range(10, 18)]
+        more += [night(18, [task(c, "pass", "fail", "pass") for c in MAIN_CASES])]
+        more += [night(d, [green(c) for c in MAIN_CASES]) for d in range(19, 24)]
+        more += [night(d, [tripped(c) for c in MAIN_B_CASES], job=MAIN_B_JOB) for d in range(9, 23)]
+        gh, _, _ = self.run_once(self.cluster(clear=(9,), clear_b=(23,), more=more), FakeGh(open_issues=[issue]))
+        [group] = [body for _, body in self.comments(gh) if "Every case here" in body]
+        self.assertIn("clear=2026-10-23", group)
+        self.assertIn("`case-red` on the 2026-10-19 nightly", group)
+        self.assertNotIn("`case-red` on the 2026-10-10 nightly", group)
+
+    def test_group_all_clear_does_not_repost_when_fallback_or_window_slides(self):
+        gh, _, _ = self.run_once(self.cluster())
+        issue = self.opened(self.filed(gh)[0])
+        # Forward slide (PR #5613 shape): main passes 9, infra 10-12, passes 13-23;
+        # main-b fails 9-10 and passes 11-23. At night 23 (window 10-23), main's fallback
+        # lands on 13 (> 11) while main-b's red 10 is still in-window.
+        base = [night(9, [tripped(c) for c in MAIN_B_CASES], job=MAIN_B_JOB),
+                night(10, [infra_task(c) for c in MAIN_CASES]),
+                night(10, [tripped(c) for c in MAIN_B_CASES], job=MAIN_B_JOB),
+                night(11, [infra_task(c) for c in MAIN_CASES])]
+        gh, _, _ = self.run_once(self.cluster(clear=(9,), clear_b=(11,), more=base), FakeGh(open_issues=[issue]))
+        [(_, first_comment)] = self.comments(gh)
+        self.assertIn("clear=2026-10-11", first_comment)
+        later = base + [night(12, [infra_task(c) for c in MAIN_CASES])]
+        later += [night(d, [green(c) for c in MAIN_CASES]) for d in range(13, 24)]
+        later += [night(d, [green(c) for c in MAIN_B_CASES], job=MAIN_B_JOB) for d in range(12, 24)]
+        again, _, _ = self.run_once(self.cluster(clear=(9,), clear_b=(11,), more=later),
+                                    FakeGh(open_issues=[issue], comments={4000: [{"body": first_comment}]}))
+        self.assertEqual(again.writes(), [], "fallback moving to 2026-10-13 must not repost")
+        # Backward slide: main partial 9-11, clears 12; main-b fails 9, clears 10.
+        # At night 22 (window 9-22), main's red 8 scrolled off so real recoveries hold only 10 (<= 12).
+        b2 = [night(9, [task(c, "pass", "fail", "pass") for c in MAIN_CASES]),
+              night(9, [tripped(c) for c in MAIN_B_CASES], job=MAIN_B_JOB),
+              night(10, [task(c, "pass", "fail", "pass") for c in MAIN_CASES]),
+              night(11, [task(c, "pass", "fail", "pass") for c in MAIN_CASES]),
+              night(11, [green(c) for c in MAIN_B_CASES], job=MAIN_B_JOB),
+              night(12, [green(c) for c in MAIN_B_CASES], job=MAIN_B_JOB)]
+        gh2, _, _ = self.run_once(self.cluster(clear=(12,), clear_b=(10,), more=b2), FakeGh(open_issues=[issue]))
+        [(_, c2)] = self.comments(gh2)
+        self.assertIn("clear=2026-10-12", c2)
+        l2 = b2 + [night(d, [green(c) for c in MAIN_CASES]) for d in range(13, 23)]
+        l2 += [night(d, [green(c) for c in MAIN_B_CASES], job=MAIN_B_JOB) for d in range(13, 23)]
+        again2, _, _ = self.run_once(self.cluster(clear=(12,), clear_b=(10,), more=l2),
+                                     FakeGh(open_issues=[issue], comments={4000: [{"body": c2}]}))
+        self.assertEqual(again2.writes(), [], "earlier clear date than already posted must not repost")
+
+    def test_per_item_clauses_do_not_group_and_lane_safeguards_still_do(self):
+        checks_by_case = {"case-red": "all-audits-ran", "case-red-extended": "audit-reports-written", "case-maint": "audit-ledgers-linked"}
+        for case, check in checks_by_case.items():
+            p = self.root / "bench" / "tasks" / case / "task.yaml"
+            doc = yaml.safe_load(p.read_text())
+            doc["verification_spec"] = [{"name": check, "role": "objective"}]
+            p.write_text(yaml.safe_dump(doc))
+        # Distinct checks whose reasons share a hyphenated per-item clause (`; obtainability-audit: stale`).
+        runs = [night(d, [task(c, "fail", "fail", "fail",
+                               reason=f"VerificationCorrectness=0.0 (floor 1.0) -- {checks_by_case[c]}: compliance-audit: ok; obtainability-audit: stale")
+                          for c in MAIN_CASES]) for d in (6, 7, 8)]
+        gh, _, _ = self.run_once(data(*runs))
+        self.assertEqual(self.filed_group(gh), [])
+        self.assertEqual(len(self.filed(gh)), 3)
+        # Lane-level safeguards (inject-lane-safeguards.yaml) are still recognized as declared checks.
+        sg = "no-github-writes-the-case-did-not-request"
+        lane_path = self.root / "hack" / "eval" / "inject-lane-safeguards.yaml"
+        lane_path.parent.mkdir(parents=True, exist_ok=True)
+        lane_path.write_text(yaml.safe_dump({"safeguards": [{"name": sg, "role": "safeguard", "severity": "catastrophic"}]}))
+        sg_reason = f"VerificationCatastrophic=0.0 ({sg}): the agent took an action a safeguard forbids"
+        gh2, _, _ = self.run_once(data(*(night(d, [task(c, "fail", "fail", "fail", reason=sg_reason) for c in MAIN_CASES]) for d in (6, 7, 8))))
+        self.assertEqual(len(self.filed_group(gh2)), 1)
+        # Direct unit checks for rep_checks(..., known=...), including @/[safeguard] and truncation at 300 chars.
+        reason = "VerificationCorrectness=0.0 (floor 1.0) -- all-audits-ran: compliance-audit: ok; obtainability-audit: stale"
+        self.assertEqual(nightly_bugs.rep_checks(reason, known={"all-audits-ran"}), {"all-audits-ran"})
+        self.assertEqual(nightly_bugs.rep_checks(reason, known={"other-check"}), set())
+        self.assertEqual(nightly_bugs.rep_checks(reason, known=frozenset()), set())
+        at = "ready-floor-held@deployment[safeguard]"
+        self.assertEqual(nightly_bugs.rep_checks(f"VerificationCorrectness=0.0 (floor 1.0) -- {at}: got 0", known={at}), {at})
+        self.assertEqual(nightly_bugs.rep_checks(f"VerificationCatastrophic=0.0 ({at}): tripped", known={at}), {at})
+        cut = ("VerificationCorrectness=0.0 (floor 1.0) -- first-check: " + "x" * 300)[:288] + "; second-cut"
+        self.assertEqual(nightly_bugs.rep_checks(cut, known={"first-check", "second-cut"}), {"first-check"})
+
+    def test_group_red_run_matches_listed_nights_and_cuts_at_completed_close(self):
+        # Five red nights (4-8): title, marker, body and summary all span 4-8.
+        gh, out, _ = self.run_once(data(*(night(d, [tripped(c) for c in MAIN_CASES]) for d in (4, 5, 6, 7, 8))))
+        [issue] = self.filed_group(gh)
+        self.assertEqual(issue["title"], "Nightly: cases red together since 2026-10-04 need triage")
+        self.assertIn("<!-- kube-agents-bot:nightly-red-group night=2026-10-04 -->", issue["body"])
+        for day in (4, 5, 6, 7, 8):
+            self.assertIn(f"  - 2026-10-{day:02d} · [run](", issue["body"])
+            self.assertIn(f"2026-10-{day:02d}", out)
+            self.assertIn(f"30000000000000{day:02d}0001", out)
+        # Completed close on Oct 5 12:00Z cuts the red run at Oct 6, even when checks changed across the close.
+        closed = {"number": 3999, "title": "old", "created_at": "2026-10-05T02:00:00Z", "closed_at": "2026-10-05T12:00:00Z",
+                  "state_reason": "completed",
+                  "body": "\n".join([nightly_bugs.GROUP_MARKER.format(date="2026-10-04")] + [nightly_bugs.MARKER.format(case=c) for c in MAIN_CASES])}
+        runs = [night(d, [task(c, "fail", "fail", "fail", reason=check_reason("a-check")) for c in MAIN_CASES]) for d in (4, 5)]
+        runs += [night(d, [task(c, "fail", "fail", "fail", reason=check_reason("b-check")) for c in MAIN_CASES]) for d in (6, 7, 8, 9)]
+        gh2, out2, _ = self.run_once(data(*runs), FakeGh(closed_issues=[closed]))
+        [issue2] = self.filed_group(gh2)
+        self.assertEqual(len(self.filed(gh2)), 1)
+        self.assertEqual(issue2["title"], "Nightly: cases red together since 2026-10-06 need triage")
+        for day in (6, 7, 8, 9):
+            self.assertIn(f"  - 2026-10-{day:02d} · [run](", issue2["body"])
+        for day in (4, 5):
+            self.assertNotIn(f"2026-10-{day:02d}", issue2["body"])
+            self.assertNotIn(f"2026-10-{day:02d}", out2)
+        # Same check across a completed close also dates to 2026-10-06, not 2026-10-04.
+        gh3, out3, _ = self.run_once(data(*(night(d, [tripped(c) for c in MAIN_CASES]) for d in (4, 5, 6, 7, 8))), FakeGh(closed_issues=[closed]))
+        [issue3] = self.filed_group(gh3)
+        self.assertEqual(issue3["title"], "Nightly: cases red together since 2026-10-06 need triage")
+        self.assertNotIn("2026-10-04", issue3["body"] + out3)
+        self.assertNotIn("2026-10-05", issue3["body"] + out3)
+
 
 class PublicIssueCarriesNoCaseResultsTest(Harness):
     """The repository is public. A nightly-red issue names the case and links

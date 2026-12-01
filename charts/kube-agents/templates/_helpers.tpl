@@ -3138,6 +3138,79 @@ quoted. The caller indents it under its `resources:` key with nindent. Takes the
 {{- end }}
 
 {{/*
+The proxy variables platformAgent.proxy sets on the LiteLLM container, as env
+entries; nothing when no proxy is set. The operator renders the same variables
+on the pods it owns (proxyEnv in
+k8s-operator/internal/controller/platformagent_proxy.go), and
+tests/test_chart_proxy.py holds the NO_PROXY defaults here equal to its list:
+the loopback names, the cluster's DNS suffixes, the metadata server under its
+name and both addresses, and the Kubernetes API's Service address, which the
+kubelet expands from the container's service environment.
+
+LiteLLM's list also holds the host of litellm.openaiCompatible.apiBase when
+the chart reaches that model server directly, that is, when
+kube-agents.openaiCompatibleEgress renders an egress rule for it (an
+in-cluster Service, or egressCIDRs): an in-cluster one may be written as a
+bare Service name, which no default matches. A public endpoint gets no such
+rule and stays behind the proxy.
+
+The operator adds the proxy's egress rules to the litellm-policy it manages.
+The chart's own static litellm-policy, rendered when the operator or the
+PlatformAgent is off, takes none, and the render cannot tell a proxy that
+policy already admits (a public address on port 443) from one it blocks: a
+NetworkPolicy matches addresses, and the proxy is given as a name. So a proxy
+is refused there, whatever its address, rather than leaving LiteLLM with
+variables that may point at an address its policy blocks.
+*/}}
+{{- define "kube-agents.litellmProxyEnv" -}}
+{{- $proxy := .Values.platformAgent.proxy | default dict -}}
+{{- if or $proxy.httpProxy $proxy.httpsProxy -}}
+{{- if and .Values.litellm.networkPolicy (not (and .Values.platformAgent.enabled .Values.operator.enabled)) -}}
+{{- fail "platformAgent.proxy is set, but the operator-managed litellm-policy is off (platformAgent.enabled or operator.enabled is false): the chart's static litellm-policy takes no rule for the proxy, so LiteLLM may not reach it. Enable both, set litellm.networkPolicy=false, or unset platformAgent.proxy." -}}
+{{- end -}}
+{{- $noProxy := list "localhost" "127.0.0.1" "::1" ".svc" ".cluster.local" "metadata.google.internal" "169.254.169.254" "169.254.169.252" "$(KUBERNETES_SERVICE_HOST)" -}}
+{{- $apiBase := "" -}}
+{{- if eq (.Values.litellm.modelProvider | default "" | toString) "openai_compatible" -}}
+{{- if include "kube-agents.openaiCompatibleEgress" . -}}
+{{- $apiBase = (.Values.litellm.openaiCompatible | default dict).apiBase | default "" | toString -}}
+{{- end -}}
+{{- end -}}
+{{- if $apiBase -}}
+{{- $hostport := $apiBase | trimPrefix "https://" | trimPrefix "http://" | splitList "/" | first -}}
+{{- $host := splitList ":" $hostport | first -}}
+{{- if hasPrefix "[" $hostport -}}
+{{- $host = regexFind "^\\[[^\\]]*\\]" $hostport | trimPrefix "[" | trimSuffix "]" -}}
+{{- end -}}
+{{- $host = lower $host -}}
+{{- if and $host (not (has $host $noProxy)) -}}
+{{- $noProxy = append $noProxy $host -}}
+{{- end -}}
+{{- end -}}
+{{- range $proxy.noProxy | default list -}}
+{{- if not (has . $noProxy) -}}
+{{- $noProxy = append $noProxy . -}}
+{{- end -}}
+{{- end -}}
+{{- with $proxy.httpProxy }}
+- name: HTTP_PROXY
+  value: {{ . | quote }}
+- name: http_proxy
+  value: {{ . | quote }}
+{{- end }}
+{{- with $proxy.httpsProxy }}
+- name: HTTPS_PROXY
+  value: {{ . | quote }}
+- name: https_proxy
+  value: {{ . | quote }}
+{{- end }}
+- name: NO_PROXY
+  value: {{ join "," $noProxy | quote }}
+- name: no_proxy
+  value: {{ join "," $noProxy | quote }}
+{{- end -}}
+{{- end }}
+
+{{/*
 Fails the render when the installed PlatformAgent CRD does not declare a field a set value
 needs. `helm upgrade` never applies crds/, and an API server serving a CRD from before the
 field admits the CR with the value pruned, so the operator reads nothing while the release

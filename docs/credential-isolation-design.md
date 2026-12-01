@@ -141,7 +141,9 @@ there, so `spec.deployment.env` cannot pass a raw value through. Literal `HTTP_P
 `spec.deployment.env` (`a2aGatewayProxyEnvNames` in
 `k8s-operator/internal/controller/platformagent_a2a_manifests.go`, ignoring `valueFrom`) also
 forward to `<name>-a2a-gateway`; its in-cluster Kubernetes API and Google Chat/Teams relay clients
-bypass proxy resolution. The three
+bypass proxy resolution. With `spec.proxy` set, the operator sets the proxy variables itself
+(`proxyEnv` in `k8s-operator/internal/controller/platformagent_proxy.go`) and none of those literal
+entries reaches the gateway or the broker. The three
 earned-autonomy switches (`KUBEAGENTS_POST_MERGE_CHECK`, `KUBEAGENTS_AUTOMERGE`,
 `KUBEAGENTS_DIAL`) reach both: the shell Pod as variables normalised to a value
 the switch knows or `off`, and the agent pinned in its managed `.env` rather than
