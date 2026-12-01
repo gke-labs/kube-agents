@@ -35,8 +35,17 @@
 #   host the CI config externally as noted above.
 # - KUBE_AGENTS_BOT_USERNAME: GitLab username of kube-agents' forge token
 #   (check with `GET /api/v4/user` using kube-agents' token).
-# - KUBE_AGENTS_GIT_EMAIL (optional): Git author/committer email set by
-#   kube-agents' credential broker (default: platform-agent@kube-agents.invalid).
+# - KUBE_AGENTS_GIT_EMAILS (optional): Comma-separated git author/committer
+#   emails allowed for kube-agents commits (default:
+#   platform-agent@kube-agents.invalid,kube-agents@users.noreply.invalid,
+#   matching CREDENTIAL_PROXY_GIT_AUTHOR_EMAIL and
+#   KUBE_AGENTS_VCS_AUTHOR_EMAIL).
+#
+# Project merge method:
+# - Configure Settings -> Merge requests -> Merge method to "Fast-forward merge"
+#   or "Merge commit with semi-linear history" (or enable Merge Trains) so
+#   GitLab enforces an up-to-date target branch atomically at merge time in
+#   addition to the base-SHA check below.
 #
 # GitLab version note:
 # - GitLab 17.11+ (including 19.x): uses `"auto_merge": true`.
@@ -65,7 +74,7 @@ kube-agents-automerge:
   image: alpine:3.21
   variables:
     AUTOMERGE_TARGET_BRANCH: "main"
-    KUBE_AGENTS_GIT_EMAIL: "platform-agent@kube-agents.invalid"
+    KUBE_AGENTS_GIT_EMAILS: "platform-agent@kube-agents.invalid,kube-agents@users.noreply.invalid"
     AUTOMERGE_STATUS_POLL_ATTEMPTS: "6"
     AUTOMERGE_STATUS_POLL_SECONDS: "10"
   rules:
@@ -97,11 +106,13 @@ kube-agents-automerge:
       # Use the MR source branch SHA when Merged Results Pipelines are enabled.
       HEAD_SHA="${CI_MERGE_REQUEST_SOURCE_BRANCH_SHA:-$CI_COMMIT_SHA}"
 
-      # 1. Verify live MR state, same-project origin, author, and head SHA.
+      # 1. Verify live MR state, same-project origin, author, head SHA, and
+      # up-to-date target branch base.
       MR_JSON="$(curl -fsS -K "$CURL_CFG" "${API}/merge_requests/${MR_IID}")"
       MR_STATE="$(printf '%s' "$MR_JSON" | jq -r '.state')"
       MR_DRAFT="$(printf '%s' "$MR_JSON" | jq -r '.draft // .work_in_progress // false')"
       MR_SHA="$(printf '%s' "$MR_JSON" | jq -r '.sha')"
+      MR_BASE_SHA="$(printf '%s' "$MR_JSON" | jq -r '.diff_refs.base_sha // ""')"
       MR_AUTHOR="$(printf '%s' "$MR_JSON" | jq -r '.author.username')"
       MR_SRC_PROJ="$(printf '%s' "$MR_JSON" | jq -r '.source_project_id')"
       MR_TGT_PROJ="$(printf '%s' "$MR_JSON" | jq -r '.target_project_id')"
@@ -121,6 +132,12 @@ kube-agents-automerge:
       fi
       if [ "$MR_SHA" != "$HEAD_SHA" ]; then
         echo "Skipping auto-merge: MR head moved (${MR_SHA} != ${HEAD_SHA}); a newer pipeline will evaluate."
+        exit 0
+      fi
+      TARGET_BRANCH_ENC="$(jq -nr --arg b "$AUTOMERGE_TARGET_BRANCH" '$b | @uri')"
+      TARGET_SHA="$(curl -fsS -K "$CURL_CFG" "${API}/repository/branches/${TARGET_BRANCH_ENC}" | jq -r '.commit.id // ""')"
+      if [ -z "$MR_BASE_SHA" ] || [ -z "$TARGET_SHA" ] || [ "$MR_BASE_SHA" != "$TARGET_SHA" ]; then
+        echo "Skipping auto-merge: MR !${MR_IID} base (${MR_BASE_SHA:-unknown}) is behind ${AUTOMERGE_TARGET_BRANCH} (${TARGET_SHA:-unknown}); rebase required."
         exit 0
       fi
 
@@ -175,17 +192,27 @@ kube-agents-automerge:
         exit 1
       fi
 
-      OUTSIDE_COMMITS="$(printf '%s' "$COMMITS_JSON" | jq -r --arg email "$KUBE_AGENTS_GIT_EMAIL" '
+      ALLOWED_EMAILS_JSON="$(printf '%s' "$KUBE_AGENTS_GIT_EMAILS" | jq -Rc '
+        split(",")
+        | map(gsub("^\\s+|\\s+$"; "") | ascii_downcase)
+        | map(select(length > 0))
+      ')"
+      if [ "$(printf '%s' "$ALLOWED_EMAILS_JSON" | jq 'length')" -eq 0 ]; then
+        echo "Refusing auto-merge: KUBE_AGENTS_GIT_EMAILS is empty." >&2
+        exit 1
+      fi
+
+      OUTSIDE_COMMITS="$(printf '%s' "$COMMITS_JSON" | jq -r --argjson allowed "$ALLOWED_EMAILS_JSON" '
         [ .[]
           | select(
-              ((.author_email // "") | ascii_downcase) != ($email | ascii_downcase)
-              or ((.committer_email // "") | ascii_downcase) != ($email | ascii_downcase)
+              (((.author_email // "") | ascii_downcase) as $a | ($allowed | index($a) | not))
+              or (((.committer_email // "") | ascii_downcase) as $c | ($allowed | index($c) | not))
             )
           | "\(.short_id) (author=\(.author_email), committer=\(.committer_email))"
         ] | join(", ")
       ')"
       if [ -n "$OUTSIDE_COMMITS" ]; then
-        echo "Refusing auto-merge: commit(s) not authored/committed by ${KUBE_AGENTS_GIT_EMAIL}: ${OUTSIDE_COMMITS}" >&2
+        echo "Refusing auto-merge: commit(s) not authored/committed by allowed kube-agents identity (${KUBE_AGENTS_GIT_EMAILS}): ${OUTSIDE_COMMITS}" >&2
         exit 1
       fi
 
