@@ -734,7 +734,7 @@ link in the mint's own write, the refusal in its own - so neither path runs a re
 child's result is already posted, so it tells the session to reply with what it means rather than
 repeat it; to a program behind a door, which sees only the wake's reply, it asks for the whole
 answer. Either way it says to state plainly when the child failed or reports more work still
-running. When the child handed its work to kanban cards, a line after the header says a Cluster Agent card's report posts into the conversation on its own (#3258). Two signals count: the terminal's chat mark with `ask` set and no `settle` (Slack with `KAGE_SLACK_UX` on), and the `handoff` artifact (spec-a2a-payloads), which the bridge's API executor publishes on any recorded route, Google Chat and Slack with the flag off included. Since #6861 a session wake may delegate again, within the depth bound. The gateway grants it only when the wake is in a session's chain and not below a schedule, its depth is under `A2A_DELEGATION_DEPTH_MAX`, and no Cluster Agent card report is still to come. The grant is `delegate: true` on the wake's `via`, which only the gateway can publish. A pod spawned for a granted wake gets the delegate tool, and a pod that serves every turn keeps it for that task. The granted wake's guide says not to delegate again for anything the result says is still running or will follow, only for a different next step, such as a change the result didn't make. Every other wake runs without the tool: a pod spawned for one gets `A2A_DELEGATE_TOOL=off` from the spawner, and a pod that serves every turn turns it off for any task whose `via` lacks the grant. Its guide says it can't delegate on this turn, and the gateway refuses a delegation from it anyway (`delegation.wake`). A wake that could delegate on any interim answer such as "still checking, the results will post here" asked again, and each ask woke another pod until the depth bound refused, with nothing answered (#2819). A wake's delegations are held to the depth and width bounds like any turn's. A message the person sends while the wake runs steers the wake like any other running turn. A question sent after the wake answers is a new human turn and has the tool.
+running. When the child handed its work to kanban cards, a line after the header says a Cluster Agent card's report posts into the conversation on its own (#3258). Two signals count: the terminal's chat mark with `ask` set and no `settle` (Slack with `KAGE_SLACK_UX` on), and the `handoff` artifact (spec-a2a-payloads), which the bridge's API executor publishes on any recorded route, Google Chat and Slack with the flag off included. Since #6861 a session wake may delegate again, within the depth bound. The gateway grants it only when the wake is in a session's chain and not below a schedule, its depth is under `A2A_DELEGATION_DEPTH_MAX`, and no Cluster Agent card report is still to come. The grant is `delegate: true` on the wake's `via`, which only the gateway can publish. A pod spawned for a granted wake gets the delegate tool, and a pod that serves every turn keeps it for that task. A granted wake delegates only to an agent profile: a delegation to `platform` from a wake is refused (`delegation.target`), its delegate-targets list leaves `platform` out, and a change the person still needs is theirs to ask for on their own turn. The granted wake's guide says not to delegate again for anything the result says is still running or will follow, only for a different read, and to name any change still needed rather than ask for it. Every other wake runs without the tool: a pod spawned for one gets `A2A_DELEGATE_TOOL=off` from the spawner, and a pod that serves every turn turns it off for any task whose `via` lacks the grant. Its guide says it can't delegate on this turn, and the gateway refuses a delegation from it anyway (`delegation.wake`). A wake that could delegate on any interim answer such as "still checking, the results will post here" asked again, and each ask woke another pod until the depth bound refused, with nothing answered (#2819). A wake's delegations are held to the depth and width bounds like any turn's. A message the person sends while the wake runs steers the wake like any other running turn. A question sent after the wake answers is a new human turn and has the tool.
 
 **To a program behind a door, the chain is one task.** A caller through the A2A door (or the
 inject door) submitted one task, so the gateway tells the adapter's task observers about the chain
@@ -1632,7 +1632,9 @@ task id. The door also dedupes an accepted POST on that id, bounded like the Goo
 redelivery set: a retry of a POST whose connection dropped carries the same body and id - by then
 `startTask` has written the active task, so an undeduped retry would be routed as a steer on it -
 and is answered with the task the first POST started, starting nothing, including a retry that
-arrives while the first turn is still in flight. The id is unique per invocation, so a rerun is
+arrives while the first turn is still in flight. Past the door's memory, as across a gateway
+handover, the retry is matched through a submission key on the session record: a hash over the
+conversation, the id, the intent, the profile and the text (#7456). The id is unique per invocation, so a rerun is
 never mistaken for a retry, and each status turn of the harness's delegation wait carries its own,
 `<run>/<case>/<rep>/status-<n>`, so the dedupe does not fold it into the opening task.
 
@@ -3539,7 +3541,17 @@ every message through either stamps its own backend.
   until the task's terminal, bounded, which is the one-call `curl` demo. `message.taskId` names
   a running task of the caller's own and lands the text on its conversation, where the gateway
   treats it as a steer. `message.messageId` is the dedupe key: a retry after a dropped
-  connection is answered with the task the first attempt started, and starts nothing.
+  connection is answered with the task the first attempt started, and starts nothing. Across a
+  gateway handover this holds for a send whose first attempt started a task: the gateway stamps
+  a hash of the caller, the `messageId` and the text on the task's entry in the conversation's
+  record, and answers a repeat on that conversation with the task while the record lists it and
+  the task can still be read (a terminal on its stream, or still running). A retry of a turn
+  that started no task (a steer, a status answer, a refusal) runs again, and so does a retry of
+  a task that can't be read. A send that names a `messageId` and no `contextId` is given a
+  `contextId` derived from the same three, so its retry reaches the same conversation, while a
+  reused `messageId` with other text gets a conversation of its own. On one gateway a
+  `messageId` reused on another context is refused; across a handover it starts a new task,
+  since the record that would refuse it is the other context's.
 - `tasks/get` returns the `Task` as the door holds it. Scoped to the caller: a task another
   caller started is not found rather than forbidden, so the door confirms no id it will not
   serve. A task the door doesn't hold in memory (after a gateway restart, a failover to
@@ -3559,10 +3571,12 @@ every message through either stamps its own backend.
   for anything else: a task past the read above, the caller's own task evicted so long
   ago that the door no longer remembers it (it keeps 4096 such ids), and equally another caller's
   id or one no door minted, so the answer still confirms nothing. A client that resubmits with a
-  new `messageId` starts the task again and should expect possible duplicate work: the
-  `messageId` dedupe lives in the gateway's memory, so a repeated `messageId` doesn't dedupe across a
-  restart. On the same gateway a repeated `messageId` still names the original task, so
-  resubmitting an evicted task with its original `messageId` doesn't start a new run.
+  new `messageId` starts the task again and should expect possible duplicate work. After a
+  `not-held-since-serving` answer a resubmit with the original `messageId` starts it again too:
+  the door could not read the task back, and neither can the gateway's dedupe. A repeated
+  `messageId` is answered with its original task only while that task can still be read (on the
+  same gateway, or across a handover while its record lists it and its stream or the record says
+  how it stands), and on the same gateway after an `evicted` answer, whose message says so.
 - `tasks/cancel` is a cancel turn on the task's conversation - the same `kind: cancel` envelope
   the inject door's cancel route and the chat path's `stop` publish - answered once the cancel is
   on the bus (`TaskObserver.CancelPublished`) with the `Task` as it stands. The executor decides

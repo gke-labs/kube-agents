@@ -223,11 +223,11 @@ Set `googleapis.com` or omit the field.
 
 `dashboardEnabled` publishes port `9119` on the agent Service, but nothing answers there: `hermes
 dashboard` binds `127.0.0.1`, so a request arriving over the pod network gets connection refused.
-Reaching it means getting inside the pod's network namespace — `kubectl port-forward svc/<agent>
-9119:9119` on an ordinary node pool, and
+Reaching it means getting inside the pod's network namespace. On the default standard runtime,
+`kubectl port-forward svc/<agent> 9119:9119` works directly. If you opt `<agent>-gateway` into
+GKE Sandbox (gVisor) via `availability.runtimeClassName`, use
 [`scripts/hermes-dashboard-tunnel.py`](https://github.com/gke-labs/kube-agents/blob/main/scripts/hermes-dashboard-tunnel.py)
-on a GKE Sandbox (gVisor) one, where port-forward is set up in the host-side netns and cannot see
-the sandbox's listener.
+instead, because port-forward binds in the host-side netns and cannot see the sandbox's listener.
 
 That script is canonical on the dashboard's access path and on why the loopback bind is deliberate.
 The exec relay it uses to get inside the sandbox lives in
@@ -452,9 +452,9 @@ Enabling is necessary and not sufficient. Outside the gateway the detector verif
 it was given against the cluster its credentials actually reach and exits on a mismatch. Inside it,
 where the metadata server is closed, that probe times out and the triple is taken on trust (see the
 detector's README). So the operator starts it only when `projectId`, `location`, and `clusterName` are all set on `spec.harness` as well. The API
-server already rejects a `PlatformAgent` that omits any of the three, so the case to watch for is one
-present but empty — that stays off however `enabled` reads, and unlike the watcher, nothing
-substitutes a placeholder name for it.
+server already rejects a `PlatformAgent` that omits any of the three or sets one empty, so the case
+to watch for is an object stored empty before that pattern existed. It stays off however `enabled`
+reads, and unlike the watcher, nothing substitutes a placeholder name for it.
 
 `projectId` has to be the project ID, not the project number. The detector matches it against the
 project on each audit record, which is always the ID, so a value that is nothing but digits can
@@ -1026,9 +1026,9 @@ leave the Platform Agent unable to do the work the flag exists to let it do.
 
 - `enabled` — the agent's shell runs in a StatefulSet of its own, reached over SSH with the keypair in the agent's credential Secret (`SANDBOX_SSH_PRIVATE_KEY` and its public half in `<name>-shell-authorized-keys`). **This is not a toggle: `false` is refused** with `Degraded`/`ShellSandboxCannotBeDisabled`, which changes nothing about the running workload. Absent or `true` are the same thing. With no keypair the sandbox Pod cannot start at all — the Secret it mounts is not optional — so the operator reports `Degraded`/`ShellSandboxKeysMissing` rather than leaving the Pod in `ContainerCreating` with the reason only in a Pod event. `install.sh`, `upgrade.sh` and the Terraform composition generate the pair; a bare `helm install` that passes none, or a kustomize install (INSTALL.md Method 2) that skipped its Step 2, reaches that state.
 - `image` — overrides the sandbox image. Empty takes the operator's default. A pinned image must be at least as new as the operator. The operator runs the image's entrypoint in an init container that stages the image-shipped trees, and an older image does not have that mode, so the sandbox Pod never starts. A pin also survives every upgrade, and a sandbox older than the agent fails its `kubectl` calls at the credential proxy, so the operator reports the [`ShellSandboxPinned`](#status) condition while the pin differs from its own image.
-- `runtimeClassName` — runs the sandbox Pod under a sandboxed container runtime, `gvisor` being the one GKE offers. Unset by default. Separate from [`spec.deployment.availability.runtimeClassName`](#specdeployment), which governs the agent Pod: that Pod holds SQLite databases whose WAL mode gVisor corrupts on the gofer-backed mount, and setting the agent Pod's field pins Hermes' own databases to the DELETE journal mode (the Session KV store is not covered; see `availability.runtimeClassName` under [`spec.deployment`](#specdeployment)), while the sandbox Pod holds none — so an install can sandbox the untrusted Pod without sandboxing, or slowing, the trusted one.
+- `runtimeClassName` — runs the model-executing Pods — the shell sandbox (`<name>-shell-0`), `AgentProfile` workers, and A2A session Pods (passed to `<name>-a2a-gateway` as `A2A_SESSION_RUNTIME_CLASS`) — under a sandboxed container runtime, `gvisor` being the one GKE offers. The Helm chart and Autopilot Terraform composition default this to `gvisor`; unset on the raw CRD uses the node default. Separate from [`spec.deployment.availability.runtimeClassName`](#specdeployment), which governs the gateway Pod: that Pod holds SQLite databases whose WAL mode gVisor corrupts on the gofer-backed mount, while the model-executing Pods hold none — so an install sandboxes the untrusted Pods without sandboxing the gateway Pod.
 
-  On GKE Standard the cluster needs a node pool created with `--sandbox type=gvisor`; Autopilot ships the RuntimeClass natively. A RuntimeClass the cluster does not have leaves the CR `Degraded` naming it, rather than a Pod sitting `Pending`.
+  On GKE Standard the cluster needs a node pool created with `--sandbox type=gvisor`; Autopilot ships the RuntimeClass natively. A RuntimeClass the cluster does not have leaves the CR `Degraded` naming it, rather than a Pod sitting `Pending`. When the `kube-agents-a2a-gateway-pod` admission policy is installed, A2A session Pods only admit unset or `gvisor`; custom RuntimeClasses require customizing or disabling that policy.
 
 - `resources` — requests and limits for the shell container. Merged per key over the operator's defaults, or over the [`sizingProfile`](#specdeployment) row when one is set, like `credentialProxy.resources` under [`spec.deployment`](#specdeployment): a CR that sets only the memory pair keeps the default 200m CPU request and 2 CPU limit. The defaults are a 512Mi memory request and a 2Gi memory limit. Only `cpu`, `memory` and `ephemeral-storage` are accepted.
 
@@ -1090,7 +1090,10 @@ Abstracts the pod/deployment configuration. The controller synthesises a `Deploy
   control-plane upgrade is several minutes of that. Run a regional control plane where the gateway
   must stay up through one.
 
-- `availability.runtimeClassName` — pod runtime class (e.g. `gvisor`) for the agent Pod. Nested under `availability` alongside `replicas`, `nodeSelector`, `tolerations` and `affinity`. When set, the managed config also carries `database.journal_mode: delete`, and the entrypoint converts Hermes' existing databases out of WAL once at start-up — `state.db`, `kanban.db` and the cron, project, evidence, response, memory and Discord stores Hermes opens through the same journal-mode helper. A sandboxed runtime serves the data volume over a gofer mount that accepts SQLite's WAL mode and then corrupts it. The Session KV store (`session_kv.db` on the `system-metadata` volume) sets WAL itself and is not covered by either. Clearing the field drops the pin, and the databases return to WAL on their next open.
+- `availability.runtimeClassName` — pod runtime class (e.g. `gvisor`) for the gateway Pod (`<name>-gateway`), unset by default. Nested under `availability` alongside `replicas`, `nodeSelector`, `tolerations` and `affinity`. Model-executing Pods (`<name>-shell-0`, `AgentProfile` workers, and A2A sessions) use `harness.experimental.shellSandbox.runtimeClassName` instead.
+
+  When set on the gateway Pod, the managed config carries `database.journal_mode: delete`, and the entrypoint converts Hermes' existing databases out of WAL once at start-up — `state.db`, `kanban.db` and the cron, project, evidence, response, memory and Discord stores Hermes opens through the same journal-mode helper. A sandboxed runtime serves the data volume over a gofer mount that accepts SQLite's WAL mode and then corrupts it. The Session KV store (`session_kv.db` on the `system-metadata` volume) sets WAL itself and is not covered by either. Clearing the field drops the pin, and the databases return to WAL on their next open.
+
 - `env` — additional container environment variables.
 - `resources` — requests and limits for the agent container, replacing the operator's defaults as a block. The memory request is also the dispatcher's default admission budget ([`tuning.admission`](#specharnesstuning)), so raising it admits more workers at once. Setting it below `workerRssCapMiB` without raising `admission.memoryBudgetMiB` or lowering `workerRssCapMiB` is rejected where the validating webhook is enabled, or reported as `Degraded` (`InvalidKanbanAdmission`).
 - `credentialProxy.resources` — requests and limits for the credential-proxy container, the broker that runs every credentialed command in a pod of its own. Merged over the operator's defaults per key, unlike `resources`; [`spec.deployment.credentialProxy.resources`](#specdeploymentcredentialproxyresources) has the defaults it keeps, what the operator refuses, and what admission warns about.
@@ -1421,7 +1424,7 @@ Those projects then take the `projects` path above: each lists its own clusters,
 
 It binds the read roles in every project resolved and in each scoping project, and `roles/compute.viewer` alone in a host not otherwise in scope, through the `kube-agents-iam` module. A read that identity cannot make fails the plan before anything is applied, naming the selector, and a monitored project it cannot name is left out by naming its project number in `exclude.projects`. A project attached or linked after the last apply reads `denied` until the next one binds it; a CR edited by hand needs the same grants made by hand.
 
-The lookups themselves need `compute.projects.get` in the host project (`roles/compute.viewer` carries it) and, for a Metrics Scope, to read the scope in the scoping project: `roles/monitoring.metricsScopesViewer` (`resourcemanager.projects.get` and `resourcemanager.projects.list`) is the narrowest role that grants it, and the read roles above carry both between them, with the Monitoring API enabled in the scoping project (a scope whose API is off reads `api-disabled`).
+The networking audit also reads a declared host not otherwise in scope, for its firewall rules and other project-level Compute objects, with that same role and no cluster read. The lookups themselves need `compute.projects.get` in the host project (`roles/compute.viewer` carries it) and, for a Metrics Scope, to read the scope in the scoping project: `roles/monitoring.metricsScopesViewer` (`resourcemanager.projects.get` and `resourcemanager.projects.list`) is the narrowest role that grants it, and the read roles above carry both between them, with the Monitoring API enabled in the scoping project (a scope whose API is off reads `api-disabled`).
 
 **Monitored projects named by number.** The Monitoring API names monitored projects by project number, so the run names each with `gcloud projects describe <number>`, which needs `resourcemanager.projects.get` in that project. A monitored project the account cannot read cannot be named either, and is reported by number under the naming call's outcome (`denied` for a 403), or under its ID once an earlier run has named it (every row a scope named by number keeps the number, `retiring` rows included). One that a Shared VPC host, a folder, an explicit entry or the management project names by ID is listed on that route, and its own listing decides its outcome.
 
@@ -1664,11 +1667,14 @@ spec:
     egress:
       - to: [{ cidr: "10.50.0.10/32" }]
         ports: [{ protocol: TCP, port: 3128 }]
+    caBundleRef:
+      name: corp-proxy-ca
 ```
 
 - `httpsProxy`, `httpProxy` (string, at least one) — the proxy URL for HTTPS and for plain HTTP requests: a scheme, a host (a name, an IPv4 address or a bracketed IPv6 address) and an optional port, with no path. A URL carries no credentials, because it is written into pod specs.
 - `noProxy` ([]string, optional, max 64 items) — further hosts that bypass the proxy: a host name, a domain suffix with a leading dot, an IP address or a CIDR block.
 - `egress` ([]EgressRule, optional, max 8 items) — where the proxy listens, in the form `spec.networkPolicy.additionalEgress` takes and with the same checks.
+- `caBundleRef` (optional; needs `httpsProxy`) — the CA certificates of a proxy that re-signs HTTPS: `name` is a Secret in the agent's namespace, and `key` (default `ca.crt`) is the key that holds them in PEM.
 
 The operator sets `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, each also in lowercase, on the credential broker, the A2A gateway and the Teams inbound receiver. The agent container gets none, and neither does the GitHub token minter.
 
@@ -1677,6 +1683,24 @@ The operator sets `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, each also in lower
 A NetworkPolicy cannot name a host. The egress policies of the A2A gateway, the Teams inbound receiver and LiteLLM admit public addresses on port 443, so a proxy on a private address, or on another port, is reachable from them only through `egress`. Each of those policies gains exactly the rules listed there. The broker's policy limits no egress, and the agent Pod's policy gains nothing.
 
 With `spec.proxy` set, no literal proxy entry in `spec.deployment.env` reaches the broker or the gateway. Without it, those entries pass as before.
+
+### A proxy that re-signs HTTPS
+
+Some proxies open each HTTPS request and answer it with a certificate their own CA signed. A pod that trusts only the public CAs refuses that certificate, so every request through such a proxy fails. `caBundleRef` names that CA:
+
+```bash
+kubectl -n kubeagents-system create secret generic corp-proxy-ca --from-file=ca.crt=corp-proxy-ca.pem
+```
+
+The credential broker with its exec tier, the A2A gateway and the Teams inbound receiver then trust the bundle beside the public CAs, for every request they make out of the cluster. The chart value `platformAgent.proxy.caBundleRef` does the same for LiteLLM. The agent container gets nothing, and neither does the GitHub token minter. A host on `noProxy` that presents a public certificate keeps working.
+
+Whoever holds the private key of a CA in the bundle can answer for any host to those pods, and so read and change their requests, including the ones that carry credentials. Set it only to the CA of a proxy you run. The bundle is read from a Secret so that changing it needs the same rights as changing the token Secrets. Where the web console's [admission policy](/kube-agents/deploy/web-console/) is on, the console cannot set or change `caBundleRef`.
+
+Only the named key is mounted. The broker and LiteLLM each run an init container, `outbound-ca-trust`, that writes the image's own CA bundle followed by yours into one file, which the main container mounts read-only. A pod reads the bundle when it starts: after creating or changing the Secret, restart the credential broker and its exec tier, the A2A gateway, the Teams inbound receiver and LiteLLM. If the Secret or the key is missing, the pods start and their requests through the proxy fail on its certificate.
+
+A forge that sets its own [`caBundleRef`](#specintegrationforges) keeps that CA for git on its host. Reached through the re-signing proxy, such a forge needs the proxy's CA in its own bundle too, or no `caBundleRef` of its own.
+
+The same holds for any host a client checks against that host's own CA. `kubectl` checks a fleet cluster's control plane, reached by IP address, against the cluster's CA. LiteLLM checks an `openai_compatible` model server that has its own `caBundleSecretRef` against that bundle. List such a host in `noProxy`, or exempt it from re-signing at the proxy.
 
 ## `spec.integration`
 

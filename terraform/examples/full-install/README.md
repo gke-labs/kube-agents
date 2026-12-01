@@ -814,7 +814,7 @@ Monitoring API for a scope's monitored projects, Resource Manager to name each o
 Monitoring API returns by number), made with the google provider's own token so they are answered
 for the identity that applies, and hands the members to the IAM module, which binds the allowlist
 in every project resolved and in each scoping project, and `roles/compute.viewer` alone in a host
-not otherwise in scope, which is all the reconcile's lookup of its service projects reads. The resolver is a module of its own, called without a `depends_on`, because the IAM
+not otherwise in scope, which is all the reconcile's lookup of its service projects and the networking audit's Compute reads need. The resolver is a module of its own, called without a `depends_on`, because the IAM
 module's module-level `depends_on` would defer a read inside it to apply time and fail the plan on
 a first install. A read that identity cannot make fails the plan before anything is applied,
 naming the selector and the API's answer: it needs

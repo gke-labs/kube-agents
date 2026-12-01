@@ -82,10 +82,11 @@ verification_spec:
   # The red check: a worker ran collect.py compliance-audit. The verifier
   # reads each command as the shell splits it into words (required_runs).
   # collect.py must be the command word, by any path, or follow an
-  # interpreter (python3, /usr/bin/env python3, uv run). VAR=value, an exec
-  # wrapper such as timeout or env, transparent parens (cmd), and bash -c
-  # are accepted when running alone on the line; connectives, leading negation,
-  # or non-propagating wrappers are not credited under succeeded: true (see
+  # interpreter (python3, /usr/bin/env python3, uv run). VAR=value, the exec
+  # wrappers sudo, env, timeout, nohup and exec, transparent parens (cmd), and
+  # bash -c are accepted when running alone on the line; connectives, leading
+  # negation or time, sudo -b, and any other wrapper (nice, setsid, command,
+  # chroot, watch ...) are not credited under succeeded: true (see
   # WorkerRun.succeeded). compliance-audit must be a later word, and other
   # collector scripts such as scripts/eval_dashboard/collect.py do not count. The basename must be
   # collect.py, so test_collect.py does not count. A -h or --help call,

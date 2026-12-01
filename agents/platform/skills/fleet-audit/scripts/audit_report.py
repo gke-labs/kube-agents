@@ -277,6 +277,7 @@ AUDITS: dict[str, AuditSpec] = {
             "image-pull-failing",
             "apiserver-configmap-lease-write-storm",
             "missing-ephemeral-storage-limit",
+            "boot-disk-log-throughput",
         ),
         # §4a of the SOP: the four checks that judge a posture rather than a
         # fault, and so the only four a repository declaration may keep off the
@@ -1345,6 +1346,7 @@ CHECK_PHRASES = {
     "image-pull-failing": "{object} cannot pull its image",
     "apiserver-configmap-lease-write-storm": "{object} disables client-side Kubernetes API rate limiting",
     "missing-ephemeral-storage-limit": "{object} has no ephemeral-storage limit",
+    "boot-disk-log-throughput": "{object} boot disk throughput or kubelet log rotation at risk",
     # Fleet Waste Audit
     "overrequest": "{object} requests far more than it uses",
     "orphan-pv": "{object} is a volume nothing uses",
@@ -3433,6 +3435,7 @@ TRIAGE_REASONS = {
     "serviceentry-owner": "narrows one team's ServiceEntry, and which team keeps the host is the owners' call",
     "manual-pool-fallback": "creates node pools or turns on automatic node pool creation, and which of the two is the owners' call",
     "image-pull": "follows from why the pull fails, which the alert's triage establishes and this audit does not",
+    "boot-disk-sizing": "changes node-pool boot disk type/size or kubelet config, which recreates nodes and requires operator rollout",
 }
 NO_SWEEP_TRIAGE = frozenset(TRIAGE_REASONS)
 

@@ -41,6 +41,9 @@
     "sizingProfile": "auto"
   "harness":
     "clusterName": "c"
+    "experimental":
+      "shellSandbox":
+        "runtimeClassName": "gvisor"
     "hermes":
       "dashboardEnabled": null
     "location": "us-central1"

@@ -9379,6 +9379,8 @@ spec:
                       description:
                         ClusterName is the logical name of the cluster (either
                         where the agent is running or the target cluster).
+                      maxLength: 63
+                      pattern: ^[a-z0-9][a-z0-9-]*$
                       type: string
                     driftDetector:
                       description: |-
@@ -9839,6 +9841,8 @@ spec:
                       type: object
                     location:
                       description: Location is the geographical location or cloud region.
+                      maxLength: 63
+                      pattern: ^[a-z0-9][a-z0-9-]*$
                       type: string
                     memory:
                       description: Memory configures agent memory settings.
@@ -9884,6 +9888,9 @@ spec:
                         that gives the agent a usable kubectl context) when all three are set.
                         Omitting it leaves every kubectl call in the sidecar pointed at
                         localhost:8080. See buildCredentialProxyEnv.
+                        A plain, domain-scoped (example.com:my-project) or partitioned ID.
+                      maxLength: 128
+                      pattern: ^([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*$
                       type: string
                     retention:
                       description: |-
@@ -11115,7 +11122,11 @@ spec:
                             - debug
                           type: string
                         projectId:
-                          description: ProjectID is the target GCP Project ID for Pub/Sub.
+                          description: |-
+                            ProjectID is the target GCP Project ID for Pub/Sub: plain, domain-scoped
+                            (example.com:my-project) or partitioned.
+                          maxLength: 128
+                          pattern: ^([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*$
                           type: string
                         serviceAccountEmail:
                           description: |-
@@ -11128,9 +11139,13 @@ spec:
                           description:
                             SubscriptionName is the GCP Chat Subscription
                             Name.
+                          maxLength: 255
+                          pattern: ^[A-Za-z][A-Za-z0-9._~%+-]{2,254}$
                           type: string
                         topicName:
                           description: TopicName is the GCP Chat Topic Name.
+                          maxLength: 255
+                          pattern: ^[A-Za-z][A-Za-z0-9._~%+-]{2,254}$
                           type: string
                       type: object
                       x-kubernetes-validations:
@@ -11707,6 +11722,36 @@ spec:
                     Proxy is the outbound HTTP proxy for the requests that
                     leave the cluster.
                   properties:
+                    caBundleRef:
+                      description: |-
+                        CABundleRef names the CA certificates of a proxy that re-signs HTTPS.
+                        The credential broker, the A2A gateway and the Teams inbound receiver
+                        trust them beside the public CAs for every request they make out of the
+                        cluster, and the chart does the same for LiteLLM. The agent container
+                        gets nothing. It needs httpsProxy.
+                      properties:
+                        key:
+                          default: ca.crt
+                          description: |-
+                            Key is the Secret key that holds the PEM certificates. Defaults to
+                            "ca.crt".
+                          maxLength: 253
+                          pattern: ^[-._a-zA-Z0-9]+$
+                          type: string
+                        name:
+                          description: |-
+                            Name is the Secret's name, in the PlatformAgent's namespace: a
+                            lowercase DNS subdomain.
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                      required:
+                        - name
+                      type: object
+                      x-kubernetes-validations:
+                        - message: caBundleRef.key may not be . or start with ..
+                          rule: "!has(self.key) || !(self.key == '.' || self.key.startsWith('..'))"
                     egress:
                       description: |-
                         Egress says where the proxy listens, as CIDR-and-port rules in the form
@@ -11842,6 +11887,10 @@ spec:
                         "spec.proxy names no proxy: set httpsProxy, httpProxy or
                         both"
                       rule: has(self.httpProxy) || has(self.httpsProxy)
+                    - message:
+                        "spec.proxy.caBundleRef needs spec.proxy.httpsProxy: the
+                        bundle is for a proxy that re-signs HTTPS"
+                      rule: "!has(self.caBundleRef) || has(self.httpsProxy)"
                 schedules:
                   description: |-
                     Schedules suspends built-in schedules: the built-in AgentSchedules the
