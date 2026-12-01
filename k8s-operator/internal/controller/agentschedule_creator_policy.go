@@ -61,7 +61,8 @@ var agentScheduleCreatorPolicyValidations = []string{
 // agentScheduleCreatorPolicyVariables are the policy's variables, name and
 // expression, as the source file spells them.
 var agentScheduleCreatorPolicyVariables = [][2]string{
-	{"creatorKeys", "['" + agentv1alpha1.AgentScheduleCreatedByBackendAnnotation + "', '" + agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation + "']"},
+	{"creatorKeys", "['" + agentv1alpha1.AgentScheduleCreatedByBackendAnnotation + "', '" + agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation +
+		"', '" + agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation + "']"},
 	{"newAnnotations", "has(object.metadata.annotations) ? object.metadata.annotations : {}"},
 	{"oldAnnotations", "request.operation == 'UPDATE' && has(oldObject.metadata.annotations) ?\noldObject.metadata.annotations : {}"},
 	{"specChanged", "request.operation == 'UPDATE' &&\n!(object.spec.all(k, k == 'suspend' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])) &&\n  oldObject.spec.all(k, k == 'suspend' || k in object.spec))"},
@@ -85,15 +86,16 @@ func agentScheduleCreatorPolicySignalled() bool {
 // the API server reports it (self), and carries exactly the shipped
 // variables and rules; and
 // its binding names it, denies, and narrows it to no subset of schedules.
-// Gone (NotFound), unreadable for want of the grant (Forbidden), or loosened
-// is not in place. Any other read error says nothing either way and comes back
+// In place, it returns the policy's uid, which a creator's provenance must
+// name; otherwise "" and why. Gone (NotFound), unreadable for want of the
+// grant (Forbidden), or loosened is not in place. Any other read error says nothing either way and comes back
 // as err, for a requeue.
-func creatorPolicyInPlace(ctx context.Context, signalled bool, reader client.Reader, self func(context.Context) (string, error), namespace string) (bool, string, error) {
+func creatorPolicyInPlace(ctx context.Context, signalled bool, reader client.Reader, self func(context.Context) (string, error), namespace string) (types.UID, string, error) {
 	if !signalled {
-		return false, fmt.Sprintf("the install didn't render the AgentSchedule creator admission policy (%s is unset; it needs Kubernetes 1.30 or later and admissionPolicy.enabled)", AgentScheduleCreatorPolicyEnvVar), nil
+		return "", fmt.Sprintf("the install didn't render the AgentSchedule creator admission policy (%s is unset; it needs Kubernetes 1.30 or later and admissionPolicy.enabled)", AgentScheduleCreatorPolicyEnvVar), nil
 	}
 	if reader == nil {
-		return false, "the operator has no reader for the AgentSchedule creator admission policy", nil
+		return "", "the operator has no reader for the AgentSchedule creator admission policy", nil
 	}
 	var policy admissionregistrationv1.ValidatingAdmissionPolicy
 	if err := reader.Get(ctx, types.NamespacedName{Name: agentScheduleCreatorPolicyName}, &policy); err != nil {
@@ -105,12 +107,15 @@ func creatorPolicyInPlace(ctx context.Context, signalled bool, reader client.Rea
 	}
 	operator, err := self(ctx)
 	if err != nil {
-		return false, "", fmt.Errorf("ask the API server who the operator is: %w", err)
+		return "", "", fmt.Errorf("ask the API server who the operator is: %w", err)
 	}
 	if why := creatorPolicyLoosened(&policy, &binding, operator, namespace); why != "" {
-		return false, "the AgentSchedule creator admission policy is not as shipped: " + why, nil
+		return "", "the AgentSchedule creator admission policy is not as shipped: " + why, nil
 	}
-	return true, "", nil
+	if policy.UID == "" {
+		return "", "the AgentSchedule creator admission policy has no uid", nil
+	}
+	return policy.UID, "", nil
 }
 
 // creatorPolicyLoosened is why policy and binding don't hold the creator
@@ -236,14 +241,14 @@ func normalizeCEL(expr string) string {
 	return strings.Join(strings.Fields(expr), " ")
 }
 
-func creatorPolicyReadFailure(kind string, err error) (bool, string, error) {
+func creatorPolicyReadFailure(kind string, err error) (types.UID, string, error) {
 	switch {
 	case apierrors.IsNotFound(err):
-		return false, fmt.Sprintf("the %s %s is not in the cluster", kind, agentScheduleCreatorPolicyName), nil
+		return "", fmt.Sprintf("the %s %s is not in the cluster", kind, agentScheduleCreatorPolicyName), nil
 	case apierrors.IsForbidden(err):
-		return false, fmt.Sprintf("the operator can't read the %s %s (its role lacks the get grant)", kind, agentScheduleCreatorPolicyName), nil
+		return "", fmt.Sprintf("the operator can't read the %s %s (its role lacks the get grant)", kind, agentScheduleCreatorPolicyName), nil
 	}
-	return false, "", fmt.Errorf("read the %s %s: %w", kind, agentScheduleCreatorPolicyName, err)
+	return "", "", fmt.Errorf("read the %s %s: %w", kind, agentScheduleCreatorPolicyName, err)
 }
 
 // operatorUsername is the operator's own username as the API server reports

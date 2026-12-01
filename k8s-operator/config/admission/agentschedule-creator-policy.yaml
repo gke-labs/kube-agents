@@ -17,10 +17,10 @@
 # WHAT IT CHECKS, for a CREATE or UPDATE of an AgentSchedule by anyone but the operator's
 # ServiceAccount:
 #
-#   1. Neither creator annotation is set or changed: a create may not carry one, and an update may
+#   1. Neither creator annotation, nor the creator's provenance (below), is set or changed: a create may not carry one, and an update may
 #      not add one or change its value. Removing one is allowed; a schedule without a creator
 #      reads NeedsAdoption and never fires.
-#   2. An update that changes the spec, other than spec.suspend, leaves no creator annotation: a
+#   2. An update that changes the spec, other than spec.suspend, leaves none of those annotations: a
 #      change to what a run does needs a new creator, so it clears the old one in the same write
 #      or is refused. Pausing and resuming (spec.suspend) keep the creator, as the design says.
 #
@@ -36,11 +36,13 @@
 # while either is missing or loosened, as on a Kubernetes 1.29 cluster, where the chart doesn't
 # render it.
 #
-# KNOWN GAP, gated on the schedule tool (#5624): the annotations don't say when they were written,
-# so a creator stamped before this policy was in place (before an upgrade to it, or while it was
-# deleted or loosened) is still read once it is. Today no writer is exempt and nothing fires, so
-# every creator is written around the tool; how to tell a creator written under the policy is open
-# with the maintainers, and must be settled before the tool's writer exists.
+# PROVENANCE (decided on #5624, 2026-12-01): the creator's writer also stamps
+# `kubeagents.x-k8s.io/created-under-policy` with this policy's metadata.uid, and the rules below
+# hold that key as they hold the creator's. The operator admits a user schedule only when it equals
+# the live policy's uid, so a creator stamped before this policy was in place, or under an earlier
+# copy of it (a reinstall recreates it with a new uid), reads NeedsAdoption until it is adopted
+# again. Someone who can edit this policy in place, keeping its uid, could still stamp one while it
+# was loosened; that takes admin over admission policies and is accepted.
 #
 # The operator's identity is listed below: the kustomize path's here, and the release's in the
 # chart's copy (hack/sync-chart-manifests.sh). DELETE is not matched: deleting a schedule names
@@ -76,7 +78,7 @@ spec:
           'system:serviceaccount:kubeagents-system:kubeagents-controller'])
   variables:
     - name: creatorKeys
-      expression: "['kubeagents.x-k8s.io/created-by-backend', 'kubeagents.x-k8s.io/created-by-subject']"
+      expression: "['kubeagents.x-k8s.io/created-by-backend', 'kubeagents.x-k8s.io/created-by-subject', 'kubeagents.x-k8s.io/created-under-policy']"
     - name: newAnnotations
       expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
     - name: oldAnnotations
@@ -92,11 +94,11 @@ spec:
     - expression: >-
         variables.creatorKeys.all(k, !(k in variables.newAnnotations) ||
           (k in variables.oldAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k]))
-      message: "only the operator may set or change an AgentSchedule's kubeagents.x-k8s.io/created-by-backend or created-by-subject annotation"
+      message: "only the operator may set or change an AgentSchedule's kubeagents.x-k8s.io/created-by-backend, created-by-subject or created-under-policy annotation"
       reason: Forbidden
     - expression: >-
         !variables.specChanged || variables.creatorKeys.all(k, !(k in variables.newAnnotations))
-      message: "a change to an AgentSchedule's spec (spec.suspend excepted) must remove its kubeagents.x-k8s.io/created-by-backend and created-by-subject annotations: a run's tier is its creator's, and the creator is whoever last defined what it does"
+      message: "a change to an AgentSchedule's spec (spec.suspend excepted) must remove its kubeagents.x-k8s.io/created-by-backend, created-by-subject and created-under-policy annotations: a run's tier is its creator's, and the creator is whoever last defined what it does"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

@@ -40,6 +40,10 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
+// testPolicyUID is the creator policy's uid in the fake readers, which a
+// creator's provenance names.
+const testPolicyUID = "0c4a2b1e-creator-policy"
+
 // testOperatorUsername is the kustomize path's operator, the identity the source file exempts.
 const testOperatorUsername = "system:serviceaccount:kubeagents-system:kubeagents-controller"
 
@@ -80,6 +84,7 @@ func shippedCreatorPolicy(t *testing.T) (*admissionregistrationv1.ValidatingAdmi
 	if policy == nil || binding == nil {
 		t.Fatalf("%s holds no policy and binding", agentScheduleCreatorPolicyFile)
 	}
+	policy.UID = testPolicyUID
 	return policy, binding
 }
 
@@ -292,7 +297,7 @@ func TestACreatorPolicyReadFailureIsAnError(t *testing.T) {
 	// Forbidden, the operator's role lacking the grant, is a verdict: not in
 	// place.
 	forbidden := failingReader{err: apierrors.NewForbidden(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "validatingadmissionpolicies"}, agentScheduleCreatorPolicyName, errors.New("no"))}
-	if inPlace, why, err := creatorPolicyInPlace(context.Background(), true, forbidden, self, "kubeagents-system"); err != nil || inPlace || why == "" {
+	if inPlace, why, err := creatorPolicyInPlace(context.Background(), true, forbidden, self, "kubeagents-system"); err != nil || inPlace != "" || why == "" {
 		t.Fatalf("Forbidden read: in place %v, %q, %v; want not in place with a reason", inPlace, why, err)
 	}
 	// Not knowing who the operator is says nothing either way.
@@ -314,3 +319,38 @@ func (r failingReader) Get(context.Context, client.ObjectKey, client.Object, ...
 }
 
 var _ = agentv1alpha1.GroupVersion
+
+// A creator counts only if it was written under the creator admission policy
+// in force (decided on #5624, 2026-12-01): its provenance names the live
+// policy's uid. Without it, or naming another (a creator stamped before the
+// policy, or under a copy since reinstalled), the schedule reads
+// NeedsAdoption, and nothing is submitted.
+func TestACreatorNotWrittenUnderTheLivePolicyNeedsAdoption(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		provenance *string
+	}{
+		{"no provenance", nil},
+		{"an earlier policy's uid", ptr.To("a-reinstalled-policy-uid")},
+		{"blank", ptr.To("")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+				userScheduleMut(true)(s)
+				delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation)
+				if tc.provenance != nil {
+					s.Annotations[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = *tc.provenance
+				}
+			})
+			f.at(t, hourAt(0, 45))
+			f.at(t, hourAt(1, 0))
+			cond := acceptedOf(t, f)
+			if cond == nil || cond.Reason != agentScheduleReasonNeedsAdoption || !strings.Contains(cond.Message, agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation) {
+				t.Fatalf("Accepted = %+v, want NeedsAdoption naming the provenance", cond)
+			}
+			if len(f.gw.sends) != 0 {
+				t.Fatalf("submitted %d runs, want none", len(f.gw.sends))
+			}
+		})
+	}
+}

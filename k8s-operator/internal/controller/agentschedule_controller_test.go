@@ -1507,8 +1507,9 @@ func userScheduleMut(stamped bool) func(*agentv1alpha1.AgentSchedule) {
 		s.OwnerReferences = nil
 		if stamped {
 			s.Annotations = map[string]string{
-				agentv1alpha1.AgentScheduleCreatedByBackendAnnotation: "slack",
-				agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation: testCreatorSubject,
+				agentv1alpha1.AgentScheduleCreatedByBackendAnnotation:   "slack",
+				agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation:   testCreatorSubject,
+				agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation: testPolicyUID,
 			}
 		}
 	}
@@ -1714,6 +1715,9 @@ func TestTheCapCountsOnlyUserSchedulesThatWouldRun(t *testing.T) {
 		{"unadopted", func(s *agentv1alpha1.AgentSchedule) { s.Annotations = nil }},
 		{"blank subject", func(s *agentv1alpha1.AgentSchedule) {
 			s.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = "  "
+		}},
+		{"a creator not written under the live policy", func(s *agentv1alpha1.AgentSchedule) {
+			s.Annotations[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "a-reinstalled-policy-uid"
 		}},
 		{"subject not a pseudonym", func(s *agentv1alpha1.AgentSchedule) {
 			s.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = "U0123ABCD"

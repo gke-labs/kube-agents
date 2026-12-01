@@ -73,7 +73,7 @@ func TestTheCreatorPolicyLeavesTheCreatorToTheOperator(t *testing.T) {
 	// As the API server stores them, defaults and all, the operator reads the
 	// policy and binding as in place: creatorPolicyInPlace on the real objects.
 	self := func(context.Context) (string, error) { return testOperatorUsername, nil }
-	if inPlace, why, err := creatorPolicyInPlace(ctx, true, admin, self, "kubeagents-system"); err != nil || !inPlace {
+	if inPlace, why, err := creatorPolicyInPlace(ctx, true, admin, self, "kubeagents-system"); err != nil || inPlace == "" {
 		t.Fatalf("the stored creator policy reads as not in place: %s %v", why, err)
 	}
 	operator := impersonatedClientWith(t, cfg, scheme, ns, "kubeagents-controller")
@@ -84,11 +84,11 @@ func TestTheCreatorPolicyLeavesTheCreatorToTheOperator(t *testing.T) {
 	if name, err := asOperator.operatorUsername(ctx); err != nil || name != testOperatorUsername {
 		t.Fatalf("operatorUsername = %q, %v; want %q", name, err, testOperatorUsername)
 	}
-	if inPlace, why, err := creatorPolicyInPlace(ctx, true, admin, asOperator.operatorUsername, "kubeagents-system"); err != nil || !inPlace {
+	if inPlace, why, err := creatorPolicyInPlace(ctx, true, admin, asOperator.operatorUsername, "kubeagents-system"); err != nil || inPlace == "" {
 		t.Fatalf("run as the operator, the stored creator policy reads as not in place: %s %v", why, err)
 	}
 	asOther := &AgentScheduleReconciler{Client: otherOperator}
-	if inPlace, _, err := creatorPolicyInPlace(ctx, true, admin, asOther.operatorUsername, "kubeagents-system"); err != nil || inPlace {
+	if inPlace, _, err := creatorPolicyInPlace(ctx, true, admin, asOther.operatorUsername, "kubeagents-system"); err != nil || inPlace != "" {
 		t.Fatalf("run as an operator the policy doesn't exempt, it reads as in place (%v)", err)
 	}
 	writer := impersonatedClientWith(t, cfg, scheme, ns, "schedule-writer")
@@ -102,7 +102,11 @@ func TestTheCreatorPolicyLeavesTheCreatorToTheOperator(t *testing.T) {
 			},
 		}
 	}
-	stamped := func() map[string]string { return creator("slack", testCreatorSubject) }
+	stamped := func() map[string]string {
+		ann := creator("slack", testCreatorSubject)
+		ann[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "the-live-policy-uid"
+		return ann
+	}
 	refusedWith := func(err error, want, what string) {
 		t.Helper()
 		if err == nil || !strings.Contains(err.Error(), want) {
@@ -139,6 +143,8 @@ func TestTheCreatorPolicyLeavesTheCreatorToTheOperator(t *testing.T) {
 	refusedWith(writer.Create(ctx, schedule("w-subject", creator("", testCreatorSubject))), setRefusal, "a writer's create naming a subject")
 	refusedWith(writer.Create(ctx, schedule("w-blank", map[string]string{agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation: ""})), setRefusal,
 		"a writer's create with a blank creator subject")
+	refusedWith(writer.Create(ctx, schedule("w-provenance", map[string]string{agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation: "some-uid"})), setRefusal,
+		"a writer's create naming a provenance")
 	allowed(writer.Create(ctx, schedule("w-none", nil)), "a writer's schedule with no creator")
 	allowed(operator.Create(ctx, schedule("stamped", stamped())), "the operator's schedule with a creator")
 	allowed(operator.Create(ctx, schedule("stamped-k", stamped())), "the operator's second schedule with a creator")
@@ -174,6 +180,17 @@ func TestTheCreatorPolicyLeavesTheCreatorToTheOperator(t *testing.T) {
 	refusedWith(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) {
 		s.Annotations[agentv1alpha1.AgentScheduleCreatedByBackendAnnotation] = "gchat"
 	}), setRefusal, "a writer changing the creator's backend")
+	refusedWith(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Annotations[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "another-policy-uid"
+	}), setRefusal, "a writer changing a stamped schedule's provenance")
+	refusedWith(update(writer, "w-none", func(s *agentv1alpha1.AgentSchedule) {
+		s.Annotations[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "the-live-policy-uid"
+	}), setRefusal, "a writer stamping a provenance on a schedule with no creator")
+	refusedWith(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Prompt = "Do something else as them."
+		delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedByBackendAnnotation)
+		delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation)
+	}), specRefusal, "a writer rewriting a stamped schedule and clearing the creator but not its provenance")
 	refusedWith(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) { s.Spec.Prompt = "Do something else as them." }),
 		specRefusal, "a writer rewriting what a stamped schedule runs")
 	refusedWith(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) { s.Spec.Schedule = "30 * * * *" }),
@@ -199,7 +216,8 @@ func TestTheCreatorPolicyLeavesTheCreatorToTheOperator(t *testing.T) {
 		s.Spec.Prompt = "Mine now, with no one's tier."
 		delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedByBackendAnnotation)
 		delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation)
-	}), "a writer rewriting a stamped schedule and clearing its creator")
+		delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation)
+	}), "a writer rewriting a stamped schedule and clearing its creator and provenance")
 	allowed(update(writer, "stamped-k", func(s *agentv1alpha1.AgentSchedule) {
 		delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation)
 	}), "a writer clearing half a creator without other change")
