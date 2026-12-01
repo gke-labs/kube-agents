@@ -106,6 +106,13 @@
                 }
               },
               {
+                "name": "gitops-state",
+                "configMap": {
+                  "name": "test-agent-gitops-state",
+                  "optional": true
+                }
+              },
+              {
                 "name": "persona",
                 "image": {
                   "reference": "registry.example/persona-cluster:1",
@@ -270,6 +277,11 @@
                     "mountPath": "/etc/a2a-nats-ca"
                   },
                   {
+                    "name": "gitops-state",
+                    "readOnly": true,
+                    "mountPath": "/etc/gitops"
+                  },
+                  {
                     "name": "persona",
                     "readOnly": true,
                     "mountPath": "/persona",
@@ -409,6 +421,13 @@
             "name": "a2a-nats-ca",
             "configMap": {
               "name": "test-agent-a2a-nats-ca-bundle"
+            }
+          },
+          {
+            "name": "gitops-state",
+            "configMap": {
+              "name": "test-agent-gitops-state",
+              "optional": true
             }
           },
           {
@@ -578,6 +597,11 @@
                 "name": "a2a-nats-ca",
                 "readOnly": true,
                 "mountPath": "/etc/a2a-nats-ca"
+              },
+              {
+                "name": "gitops-state",
+                "readOnly": true,
+                "mountPath": "/etc/gitops"
               },
               {
                 "name": "persona",
@@ -752,6 +776,13 @@
                 }
               },
               {
+                "name": "gitops-state",
+                "configMap": {
+                  "name": "test-agent-gitops-state",
+                  "optional": true
+                }
+              },
+              {
                 "name": "persona",
                 "image": {
                   "reference": "registry.example/persona-cluster:1",
@@ -908,6 +939,11 @@
                     "mountPath": "/etc/a2a-nats-ca"
                   },
                   {
+                    "name": "gitops-state",
+                    "readOnly": true,
+                    "mountPath": "/etc/gitops"
+                  },
+                  {
                     "name": "persona",
                     "readOnly": true,
                     "mountPath": "/persona",
@@ -1047,6 +1083,13 @@
             "name": "a2a-nats-ca",
             "configMap": {
               "name": "test-agent-a2a-nats-ca-bundle"
+            }
+          },
+          {
+            "name": "gitops-state",
+            "configMap": {
+              "name": "test-agent-gitops-state",
+              "optional": true
             }
           },
           {
@@ -1208,6 +1251,11 @@
                 "name": "a2a-nats-ca",
                 "readOnly": true,
                 "mountPath": "/etc/a2a-nats-ca"
+              },
+              {
+                "name": "gitops-state",
+                "readOnly": true,
+                "mountPath": "/etc/gitops"
               },
               {
                 "name": "persona",
@@ -1379,6 +1427,13 @@
                 "name": "a2a-nats-ca",
                 "configMap": {
                   "name": "test-agent-a2a-nats-ca-bundle"
+                }
+              },
+              {
+                "name": "gitops-state",
+                "configMap": {
+                  "name": "test-agent-gitops-state",
+                  "optional": true
                 }
               },
               {
@@ -1557,6 +1612,11 @@
                     "mountPath": "/etc/a2a-nats-ca"
                   },
                   {
+                    "name": "gitops-state",
+                    "readOnly": true,
+                    "mountPath": "/etc/gitops"
+                  },
+                  {
                     "name": "persona",
                     "readOnly": true,
                     "mountPath": "/persona",
@@ -1702,6 +1762,13 @@
             "name": "a2a-nats-ca",
             "configMap": {
               "name": "test-agent-a2a-nats-ca-bundle"
+            }
+          },
+          {
+            "name": "gitops-state",
+            "configMap": {
+              "name": "test-agent-gitops-state",
+              "optional": true
             }
           },
           {
@@ -1882,6 +1949,11 @@
                 "name": "a2a-nats-ca",
                 "readOnly": true,
                 "mountPath": "/etc/a2a-nats-ca"
+              },
+              {
+                "name": "gitops-state",
+                "readOnly": true,
+                "mountPath": "/etc/gitops"
               },
               {
                 "name": "persona",
