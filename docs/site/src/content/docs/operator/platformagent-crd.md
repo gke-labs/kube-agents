@@ -1664,11 +1664,14 @@ spec:
     egress:
       - to: [{ cidr: "10.50.0.10/32" }]
         ports: [{ protocol: TCP, port: 3128 }]
+    caBundleRef:
+      name: corp-proxy-ca
 ```
 
 - `httpsProxy`, `httpProxy` (string, at least one) — the proxy URL for HTTPS and for plain HTTP requests: a scheme, a host (a name, an IPv4 address or a bracketed IPv6 address) and an optional port, with no path. A URL carries no credentials, because it is written into pod specs.
 - `noProxy` ([]string, optional, max 64 items) — further hosts that bypass the proxy: a host name, a domain suffix with a leading dot, an IP address or a CIDR block.
 - `egress` ([]EgressRule, optional, max 8 items) — where the proxy listens, in the form `spec.networkPolicy.additionalEgress` takes and with the same checks.
+- `caBundleRef` (optional; needs `httpsProxy`) — the CA certificates of a proxy that re-signs HTTPS: `name` is a Secret in the agent's namespace, and `key` (default `ca.crt`) is the key that holds them in PEM.
 
 The operator sets `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, each also in lowercase, on the credential broker, the A2A gateway and the Teams inbound receiver. The agent container gets none, and neither does the GitHub token minter.
 
@@ -1677,6 +1680,24 @@ The operator sets `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, each also in lower
 A NetworkPolicy cannot name a host. The egress policies of the A2A gateway, the Teams inbound receiver and LiteLLM admit public addresses on port 443, so a proxy on a private address, or on another port, is reachable from them only through `egress`. Each of those policies gains exactly the rules listed there. The broker's policy limits no egress, and the agent Pod's policy gains nothing.
 
 With `spec.proxy` set, no literal proxy entry in `spec.deployment.env` reaches the broker or the gateway. Without it, those entries pass as before.
+
+### A proxy that re-signs HTTPS
+
+Some proxies open each HTTPS request and answer it with a certificate their own CA signed. A pod that trusts only the public CAs refuses that certificate, so every request through such a proxy fails. `caBundleRef` names that CA:
+
+```bash
+kubectl -n kubeagents-system create secret generic corp-proxy-ca --from-file=ca.crt=corp-proxy-ca.pem
+```
+
+The credential broker with its exec tier, the A2A gateway and the Teams inbound receiver then trust the bundle beside the public CAs, for every request they make out of the cluster. The chart value `platformAgent.proxy.caBundleRef` does the same for LiteLLM. The agent container gets nothing, and neither does the GitHub token minter. A host on `noProxy` that presents a public certificate keeps working.
+
+Whoever holds the private key of a CA in the bundle can answer for any host to those pods, and so read and change their requests, including the ones that carry credentials. Set it only to the CA of a proxy you run. The bundle is read from a Secret so that changing it needs the same rights as changing the token Secrets. Where the web console's [admission policy](/kube-agents/deploy/web-console/) is on, the console cannot set or change `caBundleRef`.
+
+Only the named key is mounted. The broker and LiteLLM each run an init container, `outbound-ca-trust`, that writes the image's own CA bundle followed by yours into one file, which the main container mounts read-only. A pod reads the bundle when it starts: after creating or changing the Secret, restart the credential broker and its exec tier, the A2A gateway, the Teams inbound receiver and LiteLLM. If the Secret or the key is missing, the pods start and their requests through the proxy fail on its certificate.
+
+A forge that sets its own [`caBundleRef`](#specintegrationforges) keeps that CA for git on its host. Reached through the re-signing proxy, such a forge needs the proxy's CA in its own bundle too, or no `caBundleRef` of its own.
+
+The same holds for any host a client checks against that host's own CA. `kubectl` checks a fleet cluster's control plane, reached by IP address, against the cluster's CA. LiteLLM checks an `openai_compatible` model server that has its own `caBundleSecretRef` against that bundle. List such a host in `noProxy`, or exempt it from re-signing at the proxy.
 
 ## `spec.integration`
 

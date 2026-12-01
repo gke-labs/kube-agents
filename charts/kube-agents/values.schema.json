@@ -1990,6 +1990,18 @@
             },
             "egress": {
               "type": "array"
+            },
+            "caBundleRef": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string"
+                }
+              }
             }
           }
         },
