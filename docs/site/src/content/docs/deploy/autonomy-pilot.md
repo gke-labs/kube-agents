@@ -139,7 +139,7 @@ Complete these checks before switching `KUBEAGENTS_AUTOMERGE` from `practice` to
 2. In Slack, an admin listed in `KUBEAGENTS_DIAL_ADMINS` selects **Auto-merge proven fixes** on the Home tab's Autonomy dial panel.
 3. For recipe fixes such as `no-pdb`, click **Request auto-merge** on the repository row (or merge an allow rule directly in `.kube-agents/automation.yaml`).
 
-If an auto-merged `no-pdb` fix or `max_risk` pull request is still broken after merge, kube-agents opens a revert pull request and a step-down pull request that adds a deny rule (`fix:` for recipes, `reason:` for risk-classified changes) to `.kube-agents/automation.yaml` ([When an auto-merged fix is still broken](/kube-agents/reference/automation-rules/#when-an-auto-merged-fix-is-still-broken)).
+If an auto-merged `no-pdb` fix or `max_risk` pull request is still broken after merge, kube-agents opens a revert pull request and a step-down pull request. The step-down pull request adds a deny rule (`fix:` for recipes, `reason:` for risk-classified changes) to `.kube-agents/automation.yaml` ([When an auto-merged fix is still broken](/kube-agents/reference/automation-rules/#when-an-auto-merged-fix-is-still-broken)).
 
 ## Reverting or pausing
 

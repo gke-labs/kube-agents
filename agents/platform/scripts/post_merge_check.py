@@ -182,29 +182,56 @@ def _extract_risk_record_fields(
     if not eligible:
         return None
 
-    files = verdict.get("files") or []
-    changed_paths = [
-        str(item["path"])
-        for item in files
-        if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"]
-    ]
+    resources = [r for r in (verdict.get("resources") or []) if isinstance(r, dict) and r.get("kind") and r.get("name")]
+    chosen = next((r for r in resources if r.get("kind") in WORKLOAD_RESOURCES), resources[0] if resources else None)
+    if chosen is None:
+        return None
+
+    # Derive the cluster from resource-bearing manifest paths so a PR touching
+    # README.md or other docs alongside a cluster manifest still resolves.
+    resource_paths = [str(r["file"]) for r in resources if isinstance(r.get("file"), str) and r["file"]]
+    if resource_paths:
+        cluster_paths = resource_paths
+    else:
+        files = verdict.get("files") or []
+        cluster_paths = [
+            str(item["path"])
+            for item in files
+            if isinstance(item, dict)
+            and isinstance(item.get("path"), str)
+            and item["path"]
+            and item.get("category") != "documentation"
+        ]
     cluster = ""
     raw_cluster = verdict.get("cluster")
     if isinstance(raw_cluster, str) and raw_cluster.strip():
         cluster = raw_cluster.strip()
-    elif changed_paths:
-        clusters = {automerge_edit.cluster_of(p) for p in changed_paths}
+    elif cluster_paths:
+        clusters = {automerge_edit.cluster_of(p) for p in cluster_paths}
         if len(clusters) == 1 and None not in clusters:
             cluster = next(iter(clusters)) or ""
-    project, location = resolve_cluster(cluster) if cluster else ("", "")
+    if not cluster:
+        return None
+    project, location = resolve_cluster(cluster)
 
-    resources = [r for r in (verdict.get("resources") or []) if isinstance(r, dict) and r.get("kind") and r.get("name")]
-    chosen = next((r for r in resources if r.get("kind") in WORKLOAD_RESOURCES), resources[0] if resources else None)
-    namespace = str(chosen.get("namespace") or DEFAULT_NAMESPACE) if chosen else ""
-    obj = f"{chosen['kind']}/{chosen['name']}" if chosen else ""
+    namespace = str(chosen.get("namespace") or DEFAULT_NAMESPACE)
+    obj = f"{chosen['kind']}/{chosen['name']}"
 
-    # Leave `changed_paths` unset so `watch_health` lazily populates it narrowed
-    # to the files that name the target workload (matching recipe records).
+    # Populate `changed_paths` from the classifier's parsed `file` entries for the
+    # chosen target so RootSync matching works even when an edit leaves metadata.name
+    # on unchanged context lines; leave unset to fall back to diff matching if absent.
+    target_paths = list(
+        dict.fromkeys(
+            str(r["file"])
+            for r in resources
+            if r.get("kind") == chosen["kind"]
+            and r.get("name") == chosen["name"]
+            and str(r.get("namespace") or DEFAULT_NAMESPACE) == namespace
+            and isinstance(r.get("file"), str)
+            and r["file"]
+        )
+    )
+
     updates: dict[str, object] = {
         "kind": f"{automation_rules.RISK_KIND_PREFIX}{primary}",
         "risk_level": risk_level or None,
@@ -215,6 +242,8 @@ def _extract_risk_record_fields(
         "namespace": namespace,
         "object": obj,
     }
+    if target_paths:
+        updates["changed_paths"] = json.dumps(target_paths)
     env = verdict.get("environment")
     if isinstance(env, str) and env.strip():
         updates["environment"] = env.strip().lower()

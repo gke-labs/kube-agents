@@ -74,7 +74,7 @@ merges unattended because of a rule written before it existed.
 Risk-based auto-merge stays off by default even when `KUBEAGENTS_AUTOMERGE` is `on` for `no-pdb`.
 An install admin must set `KUBEAGENTS_AUTOMERGE_MAX_RISK` to `low` or `medium` to opt in (`off` or unset disables it).
 `max_risk` rules obey the Autonomy dial's top-level Auto-merge ceiling.
-When `KUBEAGENTS_POST_MERGE_CHECK` is enabled, non-recipe pull requests are tracked as `risk:pending`, classified on merge from broker-verified `proposal-classify-risk`, verified as `verified_healthy` after reconciler apply and health-window checks, and stepped down with a `reason:` deny rule if an auto-merged workload does not stay healthy.
+When `KUBEAGENTS_POST_MERGE_CHECK` is enabled, non-recipe pull requests under `clusters/<cluster>/` are tracked as `risk:pending`, classified on merge from broker-verified `proposal-classify-risk`, and verified as `verified_healthy` after reconciler apply and health-window checks. If an auto-merged workload does not stay healthy, kube-agents opens a step-down pull request with a `reason:` deny rule.
 Run `KUBEAGENTS_AUTOMERGE=practice` in `dev` or `test` before turning `on`.
 
 The credential broker computes `risk:low`, `risk:medium`, `risk:high`, `risk:critical`, or `risk:unknown` labels on GitHub and Gitea; callers cannot modify any `risk:*` label.

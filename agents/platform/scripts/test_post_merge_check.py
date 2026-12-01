@@ -1352,6 +1352,90 @@ class RiskPostMergeCheckTest(unittest.TestCase):
         self.assertEqual(seen["closed"], [url])
         self.assertIsNone(self.conn.execute("SELECT * FROM post_merge_records WHERE url = ?", (url,)).fetchone())
 
+    def test_notice_merges_populates_changed_paths_from_chosen_resource_and_ignores_docs(self):
+        url = self._insert_pending(108)
+        forge = FakeForge(
+            {
+                108: {
+                    "state": "merged",
+                    "closed": NOW.isoformat(),
+                    "mergeCommit": "def456789012",
+                    "labels": [],
+                }
+            }
+        )
+
+        def classify(repo, number, proposal):
+            return {
+                "risk_level": "low",
+                "supported": True,
+                "effective_changes": True,
+                "reasons": [{"code": "REPLICA_COUNT_CHANGE"}],
+                "files": [
+                    {"path": "README.md", "category": "documentation"},
+                    {"path": "clusters/dev-us/apps/workloads.yaml", "category": "kubernetes_manifest"},
+                    {"path": "clusters/dev-us/apps/other.yaml", "category": "kubernetes_manifest"},
+                ],
+                "resources": [
+                    {
+                        "file": "clusters/dev-us/apps/workloads.yaml",
+                        "kind": "Deployment",
+                        "namespace": "shop",
+                        "name": "web",
+                    },
+                    {
+                        "file": "clusters/dev-us/apps/other.yaml",
+                        "kind": "ConfigMap",
+                        "namespace": "shop",
+                        "name": "settings",
+                    },
+                ],
+            }
+
+        seen = post_merge_check.notice_merges(
+            self.conn,
+            forge,
+            NOW,
+            classify_risk=classify,
+            resolve_cluster=lambda c: ("proj-a", "us-central1") if c == "dev-us" else ("", ""),
+        )
+        self.assertEqual(seen["merged"], [url])
+        row = dict(self.conn.execute("SELECT * FROM post_merge_records WHERE url = ?", (url,)).fetchone())
+        self.assertEqual(row["cluster"], "dev-us")
+        self.assertEqual(row["object"], "Deployment/web")
+        # Only the chosen workload's file is stored so RootSync matches without relying on +/- diff lines.
+        self.assertEqual(json.loads(row["changed_paths"]), ["clusters/dev-us/apps/workloads.yaml"])
+
+    def test_notice_merges_drops_rename_only_verdict_without_resources(self):
+        url = self._insert_pending(109)
+        forge = FakeForge({109: {"state": "merged", "closed": NOW.isoformat(), "mergeCommit": "abc", "labels": []}})
+        classify = lambda repo, number, proposal: {
+            "risk_level": "low",
+            "supported": True,
+            "effective_changes": True,
+            "reasons": [{"code": "MANIFEST_RENAMED"}],
+            "files": [{"path": "clusters/dev-us/apps/web.yaml", "category": "kubernetes_manifest"}],
+            "resources": [],
+        }
+        seen = post_merge_check.notice_merges(self.conn, forge, NOW, classify_risk=classify)
+        self.assertEqual(seen["closed"], [url])
+        self.assertIsNone(self.conn.execute("SELECT * FROM post_merge_records WHERE url = ?", (url,)).fetchone())
+
+    def test_notice_merges_drops_risk_verdict_without_resolved_cluster(self):
+        url = self._insert_pending(110)
+        forge = FakeForge({110: {"state": "merged", "closed": NOW.isoformat(), "mergeCommit": "abc", "labels": []}})
+        classify = lambda repo, number, proposal: {
+            "risk_level": "low",
+            "supported": True,
+            "effective_changes": True,
+            "reasons": [{"code": "REPLICA_COUNT_CHANGE"}],
+            "files": [{"path": "envs/dev/app.yaml", "category": "kubernetes_manifest"}],
+            "resources": [{"file": "envs/dev/app.yaml", "kind": "Deployment", "namespace": "shop", "name": "web"}],
+        }
+        seen = post_merge_check.notice_merges(self.conn, forge, NOW, classify_risk=classify)
+        self.assertEqual(seen["closed"], [url])
+        self.assertIsNone(self.conn.execute("SELECT * FROM post_merge_records WHERE url = ?", (url,)).fetchone())
+
 
 if __name__ == "__main__":
     unittest.main()
