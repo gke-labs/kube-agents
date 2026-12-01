@@ -563,10 +563,46 @@ func (n *Notifier) postHomeReport(ctx context.Context, home, thread, text string
 		if r.Error != "" {
 			return homePost{}, errors.New(r.Error)
 		}
+		n.keepHomeReport(home, r, text)
 		return homePost{Platform: n.backend, ChatID: home, ThreadID: r.ThreadID, MessageID: r.MessageID}, nil
 	case <-ctx.Done():
 		return homePost{}, fmt.Errorf("%w: %w", errPostOutcomeUnknown, ctx.Err())
 	}
+}
+
+// keepHomeReport keeps a scheduled report that landed for the reply under it,
+// as the notify route keeps a card's report (reply, Report): under the thread
+// it landed in, with no root, for the next human turn there to take once. A
+// reply in the thread names no task, so the thread's key is what finds it.
+func (n *Notifier) keepHomeReport(home string, r lib.NotifyReply, text string) {
+	if r.MessageID == "" {
+		return
+	}
+	conversation := n.homeThreadConversation(home, r.ThreadID)
+	if conversation == "" || !lib.ThreadKeyedConversation(conversation) {
+		return
+	}
+	if keeper, ok := n.conv.(notifyReportKeeper); ok {
+		keeper.KeepReport(conversation, "", text)
+	}
+}
+
+// homeThreadConversation is the session key a reply in the home thread a post
+// landed in arrives under (landed: the poster's thread), or "" when there is
+// none to name. Teams is left out: a channel reply's key is the conversation id
+// with the message id of the thread's root, which the notify post does not
+// answer with.
+func (n *Notifier) homeThreadConversation(home, landed string) string {
+	if home == "" || landed == "" {
+		return ""
+	}
+	switch n.backend {
+	case lib.NotifyPlatformSlack:
+		return slackConversationID("", home, landed)
+	case lib.NotifyPlatformGchat:
+		return gchatConversationID(home, landed, "group")
+	}
+	return ""
 }
 
 // errPostOutcomeUnknown is postHomeReport's answer when it stopped waiting:
