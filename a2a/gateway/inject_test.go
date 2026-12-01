@@ -3970,3 +3970,49 @@ func TestCapActivityEntryKeepsToolAndNestedNames(t *testing.T) {
 		t.Fatalf("plain cap: %d bytes %s", len(out), out[:min(len(out), 200)])
 	}
 }
+
+// The read route says which front door the install runs (route) and which
+// session pod ran the read's task (sessionPod): the pod's name, "" when the
+// task ran on no session pod, and null when the read had no task to look at
+// (#7653). A warm pod carries no session-key annotation, so this is how a
+// caller names the pod that ran a turn.
+func TestInjectProbeCarriesTheRouteAndTheSessionPod(t *testing.T) {
+	door, err := NewInjectAdapter("127.0.0.1:0", injectTestToken, injectTestGrace, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod, none := "chat-heron-1a2b", ""
+	for _, tc := range []struct {
+		name      string
+		route     string
+		pod       *string
+		wantRoute string
+		wantPod   string
+	}{
+		{"a session pod", RouteSession, &pod, `"session"`, `"chat-heron-1a2b"`},
+		{"no session pod", "platform", &none, `"platform"`, `""`},
+		{"no task", RouteSession, nil, `"session"`, "null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			door.SetProbe(func(context.Context, string, string) (ConversationState, error) {
+				return ConversationState{TaskID: "task-1", Route: tc.route, SessionPod: tc.pod}, nil
+			})
+			report := door.runProbe(context.Background(), injectKeyPrefix+"turn", "task-1", false)
+			data, err := json.Marshal(report)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire map[string]json.RawMessage
+			if err := json.Unmarshal(data, &wire); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(wire["route"]); got != tc.wantRoute {
+				t.Errorf("route = %s, want %s", got, tc.wantRoute)
+			}
+			got, ok := wire["sessionPod"]
+			if !ok || string(got) != tc.wantPod {
+				t.Errorf("sessionPod = %s (present %v), want %s", got, ok, tc.wantPod)
+			}
+		})
+	}
+}

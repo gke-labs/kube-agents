@@ -143,6 +143,7 @@ jobs:
           # owner/repo against GITHUB_ORG.
           GITHUB_ORG: ${{ vars.GITOPS_ORG }}
           GITHUB_REPO: ${{ vars.GITOPS_REPO }}
+          ENABLE_GVISOR: ${{ vars.ENABLE_GVISOR }}
           # gchat_agent_test.py's wait for the reply: 300s, because the
           # readiness gate does not cover the first turn's cold start.
           TEST_TIMEOUT_SEC: "300"
@@ -172,6 +173,7 @@ jobs:
           E2E_SLACK_BOT_USER_ID: ${{ vars.E2E_SLACK_BOT_USER_ID }}
           GITHUB_ORG: ${{ vars.GITOPS_ORG }}
           GITHUB_REPO: ${{ vars.GITOPS_REPO }}
+          ENABLE_GVISOR: ${{ vars.ENABLE_GVISOR }}
           # 300s, as the blocking gate gives it.
           TEST_TIMEOUT_SEC: "300"
         run: ./scripts/release/run_optional_e2e_suites.sh

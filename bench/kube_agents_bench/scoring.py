@@ -72,6 +72,7 @@ from kube_agents_bench import chat_shape
 from kube_agents_bench.cases import ARGUMENTS_MIXED, ARGUMENTS_NEGATED, HARNESS_WRITTEN_ENTRIES, NOOP_DEPLOYER, CaseSpec
 from kube_agents_bench.fixture_drift import FIXTURE_DRIFT_LABEL
 from kube_agents_bench.forges import FORGE_SAFEGUARD_MARKER, FORGE_UNAVAILABLE_MARKER
+from kube_agents_bench.relayed_report import NO_SESSION_DOOR_ENTRY as RELAY_NO_SESSION_DOOR_ENTRY
 from kube_agents_bench.worker_trajectory import GAP_ENTRY as WORKER_CAPTURE_GAP_ENTRY
 from kube_agents_bench.worker_trajectory import NO_WORKER_CALLS_ENTRY
 from kube_agents_bench.worker_trajectory import TOOL_CALL_WRAPPER
@@ -1257,6 +1258,15 @@ def _inject_blind(trajectory: list[Any]) -> bool:
     return not _inject_trace_vouched(trajectory)
 
 
+def _relay_not_served(trajectory: list[Any]) -> bool:
+    """Whether the harness recorded that the relayed-report transport's door
+    runs no session pod at all (``relayed_report.NO_SESSION_DOOR_ENTRY``,
+    written only on that read fact)."""
+    return any(
+        isinstance(entry, dict) and entry.get("name") == RELAY_NO_SESSION_DOOR_ENTRY for entry in trajectory
+    )
+
+
 @dataclass(frozen=True)
 class _LaneView:
     """A record re-read for the inject lane: the checks set aside, and the
@@ -1406,7 +1416,10 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     naming none of them is untouched), and on an inject record whose door
     showed the trace when the task's only blind checks are of the first kind.
     """
-    if not (spec.transport_blind_checks or spec.trace_argument_checks) or not _inject_record(record.trajectory):
+    relay_unserved = _inject_record(record.trajectory) and _relay_not_served(record.trajectory)
+    if not relay_unserved and (
+        not (spec.transport_blind_checks or spec.trace_argument_checks) or not _inject_record(record.trajectory)
+    ):
         return None
     trace_blind = _inject_blind(record.trajectory)
     if _inject_workers_carried(record.trajectory):
@@ -1451,6 +1464,15 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
             str(e.get("name"))
             for e in record.verification_report
             if e.get("role") == ROLE_OBJECTIVE and _entry_passed(e)
+        }
+    if relay_unserved:
+        # A relayed-report case on a door with no session pod at all
+        # (relayed_report.NO_SESSION_DOOR_ENTRY): it could not run here, so
+        # every objective is set aside and the case reads
+        # NOT_GRADED_ON_TRANSPORT. Safeguards stay as the rules above leave
+        # them: a cluster-state one that tripped still blocks.
+        set_aside |= {
+            str(e.get("name")) for e in record.verification_report if e.get("role") == ROLE_OBJECTIVE
         }
     blind = [
         str(e.get("name")) for e in record.verification_report if str(e.get("name")) in set_aside

@@ -628,6 +628,14 @@ FIXTURE_NOT_READY = {
         "registers one, so no CI tier can run it; run it by hand against such an "
         "install"
     ),
+    # Also blocked on an eval install with no usable GitOps repository (#3313)
+    # and with enable_stockout_investigator = true; hack/ci-deploy.sh requires
+    # a registered GitOps repository.
+    "stockout-investigator-chat-only-no-gitops": (
+        "#3313: needs an install with enable_stockout_investigator = true and "
+        "empty spec.integration.repositories; hack/ci-deploy.sh requires a "
+        "registered GitOps repository, so no CI tier can run it yet"
+    ),
     "fleet-cost-without-forge-keeps-the-report": (
         "#2419: needs an install with no forge (a PlatformAgent with no "
         "spec.integration); every CI eval install has a GitHub forge, so no CI tier "
@@ -884,6 +892,10 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # This repository, agent-pod- and cluster-reading: the namespace names the
     # burst whose admitted alerts must each have started a triage turn.
     "triage_starts": ("namespace",),
+    # This repository, reading kube-proxy's audit records on the agent's own
+    # install: `expect` says whether a matching record must be there or must
+    # not. The verifier's model requires it, and a field of the record beside it.
+    "kube_proxy_audit": ("expect",),
 }
 
 # Check types that read live cluster state. A case using one is asserting on

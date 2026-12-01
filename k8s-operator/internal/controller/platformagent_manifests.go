@@ -5226,8 +5226,17 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 	// configs (platformagent_pubsub_relay.go). Absent when no plugin configures
 	// a Pub/Sub platform, and the broker refuses every relayed Pub/Sub call.
 	envVars = append(envVars, platformPubsubEnv(pluginPubsubSubscriptions(agent, agentPlugins))...)
+	// The outbound proxy (spec.proxy). With one set, no literal proxy entry
+	// of spec.deployment.env passes, whichever of the six names it has: a
+	// literal HTTP_PROXY beside spec.proxy's HTTPS pair would be a second
+	// proxy, with spec.proxy's NO_PROXY applied to it.
+	envVars = append(envVars, proxyEnv(agent)...)
 	if agent.Spec.Deployment != nil {
-		envVars = mergeCredentialProxyEnv(envVars, agent.Spec.Deployment.Env)
+		custom := agent.Spec.Deployment.Env
+		if proxyConfigured(agent) {
+			custom = withoutProxyEnv(custom)
+		}
+		envVars = mergeCredentialProxyEnv(envVars, custom)
 	}
 	return envVars
 }

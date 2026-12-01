@@ -119,7 +119,7 @@ helm --kube-context "${CONTEXT}" upgrade --install kube-agents "${REPO_ROOT}/cha
   --set-string "platformAgent.deployment.image.pullPolicy=IfNotPresent" \
   --set-string "agentSandbox.image.repository=kind.local/agent-sandbox" --set-string "agentSandbox.image.tag=${SANDBOX_TAG}" \
   --set-string "platformAgent.harness.projectId=kind" --set-string "platformAgent.harness.location=kind" --set-string "platformAgent.harness.clusterName=${CLUSTER_NAME}" \
-  --set "platformAgent.deployment.availability.runtimeClassName=" \
+  --set "platformAgent.harness.experimental.shellSandbox.runtimeClassName=" \
   --set "platformAgent.harness.hermes.dashboardEnabled=false" \
   --set "platformAgent.harness.tuning.busReplicas=1" \
   --set "platformAgent.credentials.create=true" \

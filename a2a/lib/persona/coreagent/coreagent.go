@@ -68,7 +68,7 @@ func (Adapter) Render(p *persona.Persona, t persona.Target) (persona.Output, err
 	out := persona.Output{Model: p.Manifest.Model, Allowed: slices.Clone(p.Manifest.Tools), MCPServers: servers}
 	out.Files = append(out.Files, persona.File{Path: InstructionsFile, Data: []byte(p.Instructions)})
 	for _, s := range p.Skills {
-		if !skillNameRE.MatchString(s.Name) || strings.Contains(s.Name, "--") {
+		if !ValidSkillName(s.Name) {
 			return persona.Output{}, fmt.Errorf("skills/%s: not a skill name core-agent takes (lowercase letters, digits and single '-')", s.Name)
 		}
 		for _, f := range s.Files {
@@ -170,6 +170,12 @@ var toolNameRE = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
 // it; the harness's loader also refuses a name with "--".
 var skillNameRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,62}[a-z0-9])?$`)
 
+// ValidSkillName reports whether core-agent's skill loader takes name as a
+// skill's name: the Agent Skills rule, and no "--".
+func ValidSkillName(name string) bool {
+	return skillNameRE.MatchString(name) && !strings.Contains(name, "--")
+}
+
 // urlPlaceholder is what the relay's args carry where the server's address
 // goes, as for Claude Code.
 const urlPlaceholder = "{url}"
@@ -244,9 +250,11 @@ func grantedTools(grants []string, server string) ([]string, bool) {
 func IsScriptPath(rel string) bool { return scriptPathRE.MatchString(rel) }
 
 // ScriptPaths are the absolute paths, under personaDir, of a rendering's
-// executable skill files: the only commands the harness's shell may run from
-// the persona, each directly by its path. A path outside personaDir's skills
-// directory, or one that isn't clean, is refused.
+// executable skill files: where a skill's scripts are. A persona that ships
+// scripts grants the shell, which runs any command, so the paths limit
+// nothing; they are what toolgrant.Policy.Scripts would take for a shell
+// limited to command prefixes. A path outside personaDir's skills directory,
+// or one that isn't clean, is refused.
 func ScriptPaths(out persona.Output, personaDir string) ([]string, error) {
 	var paths []string
 	for _, f := range out.Files {

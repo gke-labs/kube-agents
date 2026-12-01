@@ -169,6 +169,37 @@ class MetadataScopeTest(unittest.TestCase):
                 f"projects/{PROJECT}/locations/us-central1/clusters/prod/nodePools/default-pool"]
         self.assertIs(scoped_argv(argv, exclusions), argv)
 
+    def test_a_help_flag_with_another_value_is_a_read(self):
+        # The policy gate reads a help flag as help only when it is bare or
+        # valued true (command_policy._gcloud_asks_for_help). Each other
+        # spelling is a read there, so it is one here.
+        exclusions = self.exclusions(EXCLUDED)
+        for flag in ("--help=false", "--help=", "--help=0", "-h=false", "--help=no"):
+            with self.subTest(flag=flag):
+                out = scoped_argv(["gcloud", "logging", "read", flag, "severity>=ERROR"], exclusions)
+                self.assertIn(f"(\nseverity>=ERROR\n) AND {EXCLUDED_CLAUSE}", out)
+                with self.assertRaises(ExcludedCluster):
+                    scoped_argv([
+                        "gcloud", "container", "clusters", "describe", EXCLUDED["clusterName"], flag,
+                        f"--location={EXCLUDED['location']}", f"--project={EXCLUDED['projectId']}",
+                    ], exclusions)
+                with self.assertRaises(ExcludedCluster):
+                    scoped_argv([
+                        "gcloud", "container", "node-pools", "list", f"--cluster={EXCLUDED['clusterName']}", flag,
+                        f"--location={EXCLUDED['location']}", f"--project={EXCLUDED['projectId']}",
+                    ], exclusions)
+                listing = ["gcloud", "container", "clusters", "list", flag]
+                self.assertNotEqual(listing, cluster_metadata_scope.scoped_listing_argv(listing, exclusions))
+
+    def test_a_help_flag_valued_true_is_help(self):
+        exclusions = self.exclusions(EXCLUDED)
+        for flag in ("--help", "-h", "--help=true", "--help=1"):
+            with self.subTest(flag=flag):
+                argv = ["gcloud", "logging", "read", flag, "severity>=ERROR"]
+                self.assertEqual(argv, scoped_argv(argv, exclusions))
+                listing = ["gcloud", "container", "clusters", "list", flag]
+                self.assertEqual(listing, cluster_metadata_scope.scoped_listing_argv(listing, exclusions))
+
     def test_help_reads_nothing_and_passes(self):
         exclusions = self.exclusions(EXCLUDED)
         for argv in (

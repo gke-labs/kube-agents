@@ -1635,10 +1635,9 @@ func (d *A2ADoor) rememberEvictedLocked(taskID, caller string) {
 // doesn't hold the task, when this gateway started serving the door, and
 // that the task's outcome is unknown here (MayHaveRun): a caller that
 // resubmits with a new messageId starts it again, possibly twice. A
-// repeated messageId names the original task on the same gateway, and
-// across a handover while the conversation's record lists the task
-// (matchSubmission); a task this answer is given for has left its record,
-// so a repeat of its messageId starts it again too.
+// repeated messageId is answered with its original task only while that
+// task can be read (matchSubmission); a task this answer is given for
+// can't be, so a repeat of its messageId starts it again too.
 type a2aNotHeldData struct {
 	Reason       string `json:"reason"`
 	ServingSince string `json:"servingSince"`

@@ -631,9 +631,10 @@ type TaskLocator func(ctx context.Context, taskID string) (string, error)
 // SubmissionObserver is the optional extension a door implements to be told
 // that a turn repeats a submission the conversation's record already holds
 // (InboundMessage.SubmissionKey): the turn started nothing, and taskID is the
-// task the first attempt started. ctx is the turn's.
+// task the first attempt started. ctx is the turn's. It reports whether it
+// answered the turn with that task; false sends the turn on as a new one.
 type SubmissionObserver interface {
-	SubmissionMatched(ctx context.Context, conversation, taskID string)
+	SubmissionMatched(ctx context.Context, conversation, taskID string) bool
 }
 
 // TaskLocatorSink is the optional extension a door implements to find a
@@ -842,6 +843,16 @@ type ConversationState struct {
 	// nil when the task is unknown. Read from the record, and carried only
 	// by the inject door's read route, like ChildAddressees.
 	ChildCount *int
+	// Route is the install's front door, RouteSession or "platform"
+	// (Config.DefaultAddressee), and SessionPod the session pod that ran
+	// TaskID: the record's pod when TaskID was published to it, "" when it
+	// ran on none (the platform, or an earlier pod), nil when the task is
+	// unknown (turnSessionPod). A warm-pool pod carries no session-key
+	// annotation, so this is how a caller names the pod that ran a turn
+	// (#7653). Carried only by the inject door's read route, like
+	// ChildAddressees: no other door or route reports a pod name.
+	Route      string
+	SessionPod *string
 }
 
 // chainUsageKey marks a probe's context as asking for

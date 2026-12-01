@@ -409,16 +409,16 @@ Where Workload Identity is not available, the chart can read a service-account k
 
 Both fields are chart-only and read only with `modelProvider: vertex_ai`; the render fails if either is set for another provider or omits `name` or `key`. Mint the key for a dedicated service account holding only `roles/aiplatform.user` on the serving project (see [Security & IAM](/kube-agents/reference/security-and-iam/#the-vertex-ai-gateway-is-a-separate-identity)), rotate it in the Secret, and prefer Workload Identity wherever the cluster supports it. Changing either Secret does not roll the gateway: run `kubectl rollout restart deployment/litellm -n kubeagents-system` after rotating it so the process reloads `VERTEXAI_PROJECT` and the key file.
 
-To override the Vertex AI endpoint host through the [gateway environment Secret](#a-credentials-secret-for-the-gateway), set `VERTEXAI_API_BASE` in the Secret to a host matching `--vertex-location` (`VERTEX_LOCATION` / `litellm.vertex.location`) and pair `--litellm-env-secret` (`LITELLM_ENV_SECRET_NAME` / `litellm.envFromSecret`) with `--vertex-project-id` (`VERTEX_PROJECT_ID` / `litellm.vertex.projectId`):
+To override the Vertex AI endpoint host through the [gateway environment Secret](#a-credentials-secret-for-the-gateway), set `VERTEXAI_API_BASE` in the Secret to the endpoint's host. Pair `--litellm-env-secret` (`LITELLM_ENV_SECRET_NAME` / `litellm.envFromSecret`) with `--vertex-project-id` (`VERTEX_PROJECT_ID` / `litellm.vertex.projectId`) and `--vertex-location` (`VERTEX_LOCATION` / `litellm.vertex.location`). The host must resolve to a public address: the gateway's NetworkPolicy allows HTTPS to public addresses only, and no setting opens a private range for `vertex_ai`.
 
 ```bash
 kubectl create secret generic vertex-endpoint -n kubeagents-system \
-  --from-literal=VERTEXAI_API_BASE=https://us-east4-aiplatform.universe.example.com
+  --from-literal=VERTEXAI_API_BASE=https://vertex-gateway.example.com
 
 curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSION>/install.sh | bash -s -- \
   --model-provider=vertex_ai \
   --model-default-name=gemini-3.8-flash \
-  --vertex-project-id=my-gcp-project \
+  --vertex-project-id=my-serving-project \
   --vertex-location=us-east4 \
   --litellm-env-secret=vertex-endpoint
 ```
@@ -441,7 +441,7 @@ helm upgrade --install kube-agents ./charts/kube-agents -n kubeagents-system \
 
 ### A credentials Secret for the gateway
 
-`LITELLM_ENV_SECRET_NAME` (`--litellm-env-secret`, chart value `litellm.envFromSecret`, Terraform `litellm_env_secret_name`) names a Secret in the agent's namespace that the gateway container reads whole as environment variables. You create it with `kubectl`; the install only names it, so the credentials never pass through `install.env`, `terraform.tfvars` or Terraform state, and `upgrade.sh` never rewrites them. The mount is optional: the pod starts without the Secret, and the first model call, not the rollout, reports a missing credential. It carries credentials for the two provider shapes below and for an OAuth2 gateway, as well as custom environment variables on `vertex_ai`.
+`LITELLM_ENV_SECRET_NAME` (`--litellm-env-secret`, chart value `litellm.envFromSecret`, Terraform `litellm_env_secret_name`) names a Secret in the agent's namespace that the gateway container reads whole as environment variables. You create it with `kubectl`; the install only names it, so the credentials never pass through `install.env`, `terraform.tfvars` or Terraform state, and `upgrade.sh` never rewrites them. The mount is optional: the pod starts without the Secret, and the first model call, not the rollout, reports a missing credential. It carries credentials for the two provider shapes below and for an OAuth2 gateway, as well as custom environment variables on `vertex_ai`, such as the [endpoint override](#vertex-ai-and-model-garden) above.
 
 A variable the chart sets directly in container `env` — keys from `platform-agent-secrets` (`GEMINI_API_KEY`, `HOSTED_VLLM_API_KEY` and the others), `VERTEXAI_PROJECT` and `VERTEXAI_LOCATION` on `vertex_ai`, and `GOOGLE_CLOUD_UNIVERSE_DOMAIN` when `platformAgent.harness.universeDomain` is non-default — wins over the same name in this Secret. Changing the Secret does not roll the gateway: run `kubectl rollout restart deployment/litellm -n kubeagents-system` after rotating it.
 

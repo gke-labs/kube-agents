@@ -44,15 +44,28 @@ func (a *InjectAdapter) SetConversationTasks(tasks ConversationTasks) {
 // submission on the conversation's record, task taskID, and started
 // nothing. The POST waiting on the turn answers with taskID (awaitTurn).
 // The POST rebuilt the conversation before it handed the turn over, so the
-// task's entries are already in the transcript.
-func (a *InjectAdapter) SubmissionMatched(_ context.Context, conversation, taskID string) {
+// task's entries are normally in the transcript already.
+//
+// It always reports that it answered. Unlike the A2A door, which has to read
+// a task back for its caller before it can file it, this door answers with
+// the task id alone, from the record the gateway matched. Reporting false
+// would send a retried message on as a new turn and start the task a second
+// time, which is what the submission key exists to stop, even when an old
+// entry has aged out of the transcript.
+func (a *InjectAdapter) SubmissionMatched(_ context.Context, conversation, taskID string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	conv := a.conversationLocked(conversation)
 	conv.matched.add(taskID)
 	close(a.notify)
 	a.notify = make(chan struct{})
+	return true
 }
+
+// The gateway finds this door's SubmissionMatched through a type assertion,
+// so a signature that drifts from the interface would silently stop it
+// being called. This makes that a compile error.
+var _ SubmissionObserver = (*InjectAdapter)(nil)
 
 // injectRecoveredTask is one task a rebuild found answerable, with what the
 // probe read for it. ended is whether the rebuild shows its end: a terminal

@@ -547,6 +547,14 @@ type probeReport struct {
 	// chain delegated nothing, null when the read had no task to look at,
 	// and absent only on a door older than the field.
 	ChildCount *int `json:"childCount"`
+	// Route is the install's front door ("session" or "platform"), and
+	// SessionPod the session pod that ran the read's task
+	// (ConversationState): its name, "" when the task ran on no session pod,
+	// null when the read had no task to look at, and absent only on a door
+	// older than the field. The inject door's alone, an eval install's: no
+	// chat surface, the console or the A2A door reports a pod name.
+	Route      string  `json:"route,omitempty"`
+	SessionPod *string `json:"sessionPod"`
 	// LastPost is the newest post entry on this conversation, if any: the
 	// last thing the relay said, for a caller deciding what a stalled task
 	// was doing.
@@ -2153,6 +2161,8 @@ func (a *InjectAdapter) runProbe(ctx context.Context, key, taskID string, chainU
 		UsagePartial:    state.UsagePartial,
 		ChildAddressees: state.ChildAddressees,
 		ChildCount:      state.ChildCount,
+		Route:           state.Route,
+		SessionPod:      state.SessionPod,
 	}
 	// Non-nil is the fact that the stream was read (ConversationState.
 	// Activity), and the pointer carries that fact onto the wire.

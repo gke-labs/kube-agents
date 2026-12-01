@@ -791,8 +791,9 @@ func New(o Options) (*Gateway, error) {
 	if sink, ok := o.Adapter.(BoardActSink); ok {
 		sink.SetBoardActor(busBoardActor(o.Client))
 	}
-	// On a backend with no Home tab (Google Chat), a tap is admitted by the
-	// rule an inbound message is (gchat_board.go).
+	// On a backend with no Home tab (Google Chat, Microsoft Teams), a tap is
+	// admitted by the rule an inbound message is (gchat_board.go,
+	// teams_board.go).
 	if sink, ok := o.Adapter.(BoardAdmitSink); ok {
 		sink.SetBoardAdmits(func(backend, author string) bool { return g.resolvePrincipal(backend, author) != "" })
 	}
@@ -1368,10 +1369,16 @@ func (g *Gateway) runTurn(ctx context.Context, msg InboundMessage, backend, prin
 		return
 	}
 	if taskID := g.matchSubmission(ctx, msg); taskID != "" {
-		g.log.Info("turn repeats a submission the record holds; answered with its task",
+		// The door answers with the task only if it can read it back; if it
+		// can't, the turn goes on as a new one, as before the key existed,
+		// rather than ending with nothing a retry could change.
+		if g.observeSubmissionMatched(ctx, msg.Conversation, taskID) {
+			g.log.Info("turn repeats a submission the record holds; answered with its task",
+				"conversation", msg.Conversation, "messageId", msg.MessageID, "taskId", taskID)
+			return
+		}
+		g.log.Info("turn repeats a submission the door can't read back; taking it as a new turn",
 			"conversation", msg.Conversation, "messageId", msg.MessageID, "taskId", taskID)
-		g.observeSubmissionMatched(ctx, msg.Conversation, taskID)
-		return
 	}
 	g.routeTurn(ctx, msg, backend, principal)
 }
@@ -1381,12 +1388,16 @@ func (g *Gateway) runTurn(ctx context.Context, msg InboundMessage, backend, prin
 // under the session lock, so a repeat racing its first attempt waits for
 // that attempt's record write and finds its entry.
 //
-// A match counts only when the task can be answered, by the door's own rule
-// (recoverTask): a terminal on its stream, or still the record's active
-// task. A task whose publish failed has neither, nor has one whose end has
-// left the stream, and a retry of it goes on as a new turn, as it did before
-// the key existed, rather than ending on an answer no retry could change. A
-// record or stream that can't be read is no match either.
+// A match counts only when the gateway can answer for the task: a terminal
+// on its stream, or still the record's active task. A task whose publish
+// failed has neither, nor has one whose end has left the stream. Such an
+// entry is skipped, not the end of the search: a retry of it was taken as a
+// new turn and stamped with the same key, so the newest entry the gateway can
+// answer for is the one a further retry is answered with. With none, the turn
+// goes on as a new one, as it did before the key existed. A record or stream
+// that can't be read is no match either. (The door can also answer from an
+// end it holds that the stream lacks; the gateway doesn't see those, and
+// takes such a retry as new.)
 func (g *Gateway) matchSubmission(ctx context.Context, msg InboundMessage) string {
 	if msg.SubmissionKey == "" {
 		return ""
@@ -1395,15 +1406,20 @@ func (g *Gateway) matchSubmission(ctx context.Context, msg InboundMessage) strin
 	if err != nil || rec == nil {
 		return ""
 	}
-	for _, ref := range rec.Tasks {
+	for i := len(rec.Tasks) - 1; i >= 0; i-- {
+		ref := rec.Tasks[i]
 		if ref.SubmissionKey != msg.SubmissionKey || ref.rootID() != ref.ID {
 			continue
 		}
 		st, err := g.probeConversation(ctx, msg.Conversation, ref.ID)
-		if err != nil || !(st.Final || (st.Active && st.TaskID == ref.ID)) {
-			g.log.Info("turn repeats a submission whose task can't be answered; taking it as a new turn",
+		// An active task nothing has taken past the grace is not one to
+		// answer with: the heal in routeTurn ends it as never started, and
+		// the retry runs.
+		neverStarted := st.Active && st.ExecutorState == "" && st.Age > st.Grace
+		if err != nil || neverStarted || !(st.Final || (st.Active && st.TaskID == ref.ID)) {
+			g.log.Info("turn repeats a submission whose task can't be answered; looking further",
 				"conversation", msg.Conversation, "taskId", ref.ID, "err", err)
-			return ""
+			continue
 		}
 		return ref.ID
 	}
@@ -1436,11 +1452,13 @@ func (g *Gateway) conversationTasks(ctx context.Context, conversation string) ([
 }
 
 // observeSubmissionMatched tells a SubmissionObserver that a turn repeated a
-// submission the record holds.
-func (g *Gateway) observeSubmissionMatched(ctx context.Context, conversation, taskID string) {
+// submission the record holds, and reports whether it answered the turn with
+// the task. No observer answers nothing.
+func (g *Gateway) observeSubmissionMatched(ctx context.Context, conversation, taskID string) bool {
 	if observer, ok := g.adapter.(SubmissionObserver); ok {
-		observer.SubmissionMatched(ctx, conversation, taskID)
+		return observer.SubmissionMatched(ctx, conversation, taskID)
 	}
+	return false
 }
 
 // droppedNoticeKey is the once-per-sender memory's key: the backend the
@@ -2462,6 +2480,10 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 		Backend:    g.backend,
 		InjectOnly: g.backend == injectBackend,
 		Grace:      g.cfg.FirstEventGrace,
+		Route:      "platform",
+	}
+	if g.cfg.DefaultAddressee == RouteSession {
+		state.Route = RouteSession
 	}
 	rec, err := g.reg.Get(ctx, key)
 	if err != nil {
@@ -2628,6 +2650,7 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 		state.Usage, state.ChildUsage, state.UsagePartial = g.chainUsage(ctx, rec, taskID, read, readTask)
 	}
 	state.ChildAddressees = chainChildAddressees(rec, taskID)
+	state.SessionPod = turnSessionPod(rec, taskID)
 	state.ChildCount = chainChildCount(rec, taskID)
 	// A session turn whose request minted no child: its own completed is
 	// the hand-off line, and the observers were told the root failed with
@@ -2714,6 +2737,38 @@ func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, re
 // profile's own name, or platform), once each, in the record's order, which is the order
 // they were delegated. Empty, not nil, when the chain delegated nothing, so
 // the wire tells "none" from "unknown"; nil only when taskID is unknown.
+// turnSessionPod is the session pod that ran taskID, a task rec owns: the
+// record's pod when the turn's latest front-door task was published to it,
+// "" when it went elsewhere (the platform, or a pod the conversation has
+// since replaced), and nil for a task rec doesn't own, so a read never yields
+// a pod for another conversation's task (#7653).
+//
+// A delegation chain's root is read for the whole turn, and its wake can run
+// on a fresh pod when it can't reuse the live one (startWake,
+// freshIncarnation): the root stays addressed to the old pod. So for a root
+// the front-door task is its chain's last wake when there is one, as the
+// probe's own stream read follows the chain (chainLast); a child never runs
+// on the session pod, and is compared as itself.
+func turnSessionPod(rec *SessionRecord, taskID string) *string {
+	ref, ok := rec.TaskRefFor(taskID)
+	if !ok {
+		return nil
+	}
+	front := ref
+	if ref.rootID() == ref.ID {
+		for _, t := range rec.Tasks {
+			if t.Role == taskRoleWake && t.rootID() == ref.ID {
+				front = t
+			}
+		}
+	}
+	pod := ""
+	if rec.PodName != "" && front.Addressee == rec.PodName {
+		pod = rec.PodName
+	}
+	return &pod
+}
+
 func chainChildAddressees(rec *SessionRecord, taskID string) []string {
 	ref, ok := rec.TaskRefFor(taskID)
 	if !ok {

@@ -30,10 +30,10 @@
 # var.cluster_prefix's default — the same contract the domain probes'
 # seeded-name assertions carry (docs/designs/bench-fleet-catalog.md, "The
 # rule is about where a check points"): it survives the default prefix and
-# breaks loudly and correctly if the prefix ever changes. No `fixtures:`
-# list, deliberately: both checks read the run's transcript, not a cluster,
-# and no catalog role means "the trio exists" — the dependency is on the
-# fleet stack itself and on the prefix rendering, stated here.
+# breaks loudly and correctly if the prefix ever changes. The `fixtures:`
+# list names one asserted catalog role per slot the checks read (a, b and c)
+# so the hourly seeded-fleet scan covers all three clusters (seat bar rule c,
+# #3984); the roles stand for their slots, not for a planted defect.
 #
 # Expected cost bracket: ~100-300s — one delegation round trip plus a single
 # fleet read, the shape the six domain probes budget at 150-350s, instead of
@@ -68,6 +68,14 @@ validated: false
 # door's delegation plumbing -- receive, plan, file a kanban card, and fold
 # the worker's delivered answer back into the thread.
 domain: chat-and-routing
+
+# One role per seeded slot the checks name (a, b and c), standing for the
+# slots whose names the answer must report (bench/tf/fleet/fixtures.json);
+# no check grades a planted defect.
+fixtures:
+  - crashloop-workload
+  - version-laggard
+  - drift-outlier
 
 # The answer is graded, not the receipt. The three seeded names are planted
 # facts we chose (see the header's rendering contract), so an exact match is

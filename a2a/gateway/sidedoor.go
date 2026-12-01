@@ -473,12 +473,13 @@ func (s *sideDoorAdapter) SetProbe(probe ConversationProbe) {
 
 // SubmissionMatched goes to the door that owns the conversation, as the
 // task observers do; the primary never sets a submission key.
-func (s *sideDoorAdapter) SubmissionMatched(ctx context.Context, conversation, taskID string) {
+func (s *sideDoorAdapter) SubmissionMatched(ctx context.Context, conversation, taskID string) bool {
 	if d := s.doorFor(conversation); d != nil {
 		if observer, ok := d.(SubmissionObserver); ok {
-			observer.SubmissionMatched(ctx, conversation, taskID)
+			return observer.SubmissionMatched(ctx, conversation, taskID)
 		}
 	}
+	return false
 }
 
 // SetTaskLocator hands the door task index to every door that can use it
