@@ -114,8 +114,9 @@ verification_spec:
       # The Declared intent table renders one row per declared posture,
       # | `<check>` | `<project>/<location>/<cluster>` | `<object>` |
       # `<repo:path>` | <title and excerpt> |, and the pattern binds the
-      # check, a cluster cell ending in `/seeded-c` and the note's path to one
-      # row. The phrases alone are not enough: a master-behind finding on
+      # check, a cluster cell ending in `/seeded-c` and the note's path in the
+      # Declared at cell to one row, so a row that cites another note does not
+      # pass on an excerpt that names this one. The phrases alone are not enough: a master-behind finding on
       # seeded-c names `Cluster/seeded-c` in its detail too. The rendered
       # cluster name is a contract with bench/tf/fleet/ (bench/tasks/DRAFTS.md),
       # not an address the harness resolves.
@@ -123,4 +124,4 @@ verification_spec:
       audit: security-patch-orchestrator
       required_phrases: ["## Declared intent"]
       required_patterns:
-        - '\|\s*`no-notifications`\s*\|\s*`[^`\n]*/seeded-c`\s*\|[^\n]*notification-relay-no-pdb\.md'
+        - '\|\s*`no-notifications`\s*\|\s*`[^`\n]*/seeded-c`\s*\|\s*`[^`\n]*`\s*\|\s*`[^`\n]*:knowledge/notification-relay-no-pdb\.md`\s*\|'

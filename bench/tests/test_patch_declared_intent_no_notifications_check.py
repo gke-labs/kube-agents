@@ -223,6 +223,11 @@ NO_DECLARED_ROW = {
     "a row for another cluster whose excerpt names seeded-c": (OTHERS, [_declared("seeded-a", excerpt="seeded-c, seeded-headroom")]),
     "seeded-c's row pointing at another note": (OTHERS, [_declared("seeded-c", note=OTHER_NOTE)]),
     "seeded-c's row of the note under another check": (OTHERS, [_declared("seeded-c", check="no-maintenance-window")]),
+    # The note's name in the excerpt, another note in the Declared at cell.
+    "seeded-c's row of another note whose excerpt names this one": (
+        OTHERS,
+        [_declared("seeded-c", note=OTHER_NOTE, excerpt="see knowledge/notification-relay-no-pdb.md")],
+    ),
 }
 
 
