@@ -863,7 +863,7 @@ terminal. No Hermes turn runs. Instead the bridge:
    still start; `pending` archives were still running when session-kv ran out of time;
    `failed` cards could not be archived; `truncated` means the conversation had more open
    cards than one stop takes. Each list is cut at 200 cards, which sets `listsCut` (the cards
-   themselves are as the counts say), and each title, cleaned and scrubbed as a step title's text is, at 200 runes, its "…" included. If the bus
+   themselves are as the counts say), and each title, cleaned and scrubbed as a step title's text is, at 200 runes, its "…" included. A `stop` control is a run of its own and knows none of the turn's seen values, so its titles get the scrubber's shape rules only; the cancel of a turn holding for its cards scrubs with that turn's seen values too. If the bus
    refuses the result with the part, it goes out as the text alone, so the gateway must expect
    a completed control with no cardStop part.
 
