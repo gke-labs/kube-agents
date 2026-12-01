@@ -411,6 +411,19 @@ SOURCES: dict[str, Source] = {
         "a2a/gateway/gchat.go",
         ("func (g *Gateway) resolveInjectPrincipal", "injectEvalPrincipalPrefix"),
     ),
+    # The run claims the gateway mints into a person's profile tasks (#4685,
+    # Track 7): which doors may mint them, and which task carries the
+    # interactive claim.
+    "a2a_run_claims": Source(
+        "a2a/gateway/run_claims.go",
+        ("func (g *Gateway) runClaimsFor", "func isTurnRoot", "func mintsRunClaims"),
+    ),
+    # The dispatcher's admission, which refuses an interactive child
+    # submission: the backstop to isTurnRoot.
+    "a2a_dispatch_admission": Source(
+        "a2a/dispatch/admission.go",
+        ("func (d *Dispatcher) admit", "a child task never carries the interactive claim"),
+    ),
     # The operator-rendered Hermes bridge: built from the agent container, so
     # what it drops from that copy is the whole of what keeps it a separate
     # principal from the agent beside it.

@@ -2964,6 +2964,71 @@ Mutation(
         "passes on a resolver that defaults",
     ),
     Mutation(
+        "A3-run-claims-a2a-door-listed",
+        "a2a/gateway/run_claims.go",
+        ("\tcase discordBackend, slackBackend, gchatBackend, teamsBackend, injectBackend:",
+         "\tcase discordBackend, slackBackend, gchatBackend, teamsBackend, injectBackend, a2aGoogleBackend:"),
+        "test_A3_only_the_listed_doors_mint_run_claims",
+        "let the Google A2A door mint run claims because it can serve a "
+        "signed-in person. No platform verifies its callers as people the way "
+        "a chat backend does, so its requester would name someone a rule that "
+        "writes on a person's behalf then trusts",
+    ),
+    Mutation(
+        "A3-run-claims-allow-list-defaults-open",
+        "a2a/gateway/run_claims.go",
+        ("\treturn false\n}", "\treturn true\n}"),
+        "test_A3_only_the_listed_doors_mint_run_claims",
+        "turn the allow list into a deny list by defaulting to true. Every "
+        "backend added later, and the console and the A2A doors today, would "
+        "mint run claims without anyone listing them",
+    ),
+    Mutation(
+        "A3-run-claims-door-unchecked",
+        "a2a/gateway/run_claims.go",
+        ("\tif !mintsRunClaims(ts.Requester.Backend) || ", "\tif "),
+        "test_A3_only_the_listed_doors_mint_run_claims",
+        "drop the door check from the mint while keeping the allow list "
+        "itself. The list still reads right; nothing consults it, so any door "
+        "with a well-formed requester mints claims",
+    ),
+    Mutation(
+        "A3-interactive-role-unchecked",
+        "a2a/gateway/run_claims.go",
+        ('ts.Role == "" && ', ""),
+        "test_A3_only_a_turn_root_carries_the_interactive_claim",
+        "stop checking the role in isTurnRoot. A wake or a child, which the "
+        "gateway starts with a role, would carry the interactive claim of the "
+        "turn above it",
+    ),
+    Mutation(
+        "A3-interactive-via-unchecked",
+        "a2a/gateway/run_claims.go",
+        ("ts.Authority.Via == nil && ", ""),
+        "test_A3_only_a_turn_root_carries_the_interactive_claim",
+        "stop checking the via in isTurnRoot. A delegated task, which names "
+        "the hop it came through, would carry the interactive claim",
+    ),
+    Mutation(
+        "A3-interactive-always-set",
+        "a2a/gateway/run_claims.go",
+        ("Interactive: isTurnRoot(ts),", "Interactive: true,"),
+        "test_A3_only_a_turn_root_carries_the_interactive_claim",
+        "mint the interactive claim on every task of a person's chain. A "
+        "profile task's child, whose fresh root grant nothing narrows from "
+        "its parent's, would carry it and could write a schedule",
+    ),
+    Mutation(
+        "A3-dispatch-admits-interactive-child",
+        "a2a/dispatch/admission.go",
+        ("\tcase claims.Interactive && hk.kind == lib.SubmitKindChild:",
+         "\tcase false && claims.Interactive && hk.kind == lib.SubmitKindChild:"),
+        "test_A3_only_a_turn_root_carries_the_interactive_claim",
+        "switch off the dispatcher's refusal of an interactive child "
+        "submission. The gateway's check would then be the only thing keeping "
+        "the claim off a task below the turn, with no backstop if it slips",
+    ),
+    Mutation(
         "A3-a2a-door-always-rendered",
         "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
         ("\tif a2aAgentDoorEnabled() {\n\t\tinjectEnv = append(injectEnv,",
