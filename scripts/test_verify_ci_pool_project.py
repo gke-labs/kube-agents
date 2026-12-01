@@ -5028,7 +5028,7 @@ FLEET_RESOURCE_ROLES = {
     # script grants secretAccessor on that one secret
     # (scripts/provision_ci_pool_post_merge_sync.sh), so the reconciler reads
     # no other secret in the project.
-    "google_secret_manager_secret_version": set(),
+    "google_secret_manager_secret_version_access": set(),
 }
 # Every kubernetes_* resource is an in-cluster write, which container.admin
 # grants through the GKE IAM webhook.

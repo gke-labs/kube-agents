@@ -69,8 +69,10 @@ locals {
 
 # The deploy key's private half and GitHub's SSH host keys, as JSON. Read on
 # every plan, and stored in this stack's state, which only the reconciler and
-# the project's owners can read.
-data "google_secret_manager_secret_version" "post_merge_deploy_key" {
+# the project's owners can read. Uses _access (secretmanager.versions.access
+# only) rather than google_secret_manager_secret_version, which also calls
+# secretmanager.versions.get (not included in roles/secretmanager.secretAccessor).
+data "google_secret_manager_secret_version_access" "post_merge_deploy_key" {
   count = local.post_merge_sync_enabled ? 1 : 0
 
   secret = local.post_merge_deploy_key_secret
@@ -85,8 +87,8 @@ resource "kubernetes_secret_v1" "post_merge_git_creds" {
   }
   # known_hosts turns on host key checking, so the reconciler talks to GitHub alone.
   data = {
-    ssh         = jsondecode(data.google_secret_manager_secret_version.post_merge_deploy_key[0].secret_data).ssh
-    known_hosts = jsondecode(data.google_secret_manager_secret_version.post_merge_deploy_key[0].secret_data).known_hosts
+    ssh         = jsondecode(data.google_secret_manager_secret_version_access.post_merge_deploy_key[0].secret_data).ssh
+    known_hosts = jsondecode(data.google_secret_manager_secret_version_access.post_merge_deploy_key[0].secret_data).known_hosts
   }
   depends_on = [kubernetes_namespace_v1.seeded_post_merge]
 }
