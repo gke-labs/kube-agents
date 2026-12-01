@@ -246,6 +246,7 @@ LEDGER_TIMEOUT_SECONDS = 2.0
 #: scripts), which ``session_kv_server.POST_MERGE_KINDS`` reads too.
 POST_MERGE_PATH = "/v1/post-merge/records"
 POST_MERGE_SWITCH = "POST_MERGE_CHECK"
+RISK_CEILING_OFF = "off"
 #: What the record costs at most: the card's thread read and the write, plus
 #: half a second of margin. Skipped when less than this is left before the claim
 #: deadline, so the ledger write, the card record and the strip keep their
@@ -514,21 +515,38 @@ def post_merge_target(target):
     return {key: target[key] for key in TARGET_KEYS}
 
 
-def write_post_merge_record(confirmed, target, origin, task_id):
-    """Record the claimed fix at ``confirmed`` for the post-merge check. Logged, never raised.
+def risk_tracking_on():
+    """Whether risk-gated auto-merge is enabled on this install (``KUBEAGENTS_AUTOMERGE_MAX_RISK`` != ``off``)."""
+    try:
+        _on_scripts_path()
+        import automation_rules
 
-    Nothing is written unless ``target`` names a finding of a kind the check
-    knows and the switch is on. A scheduled run is not a kanban worker, so its
-    record has no thread.
+        return automation_rules.install_max_risk_ceiling() != RISK_CEILING_OFF
+    except Exception as exc:  # noqa: BLE001 — fail closed when unreadable
+        logger.warning("pr_opened: could not read risk ceiling: %r", exc)
+        return False
+
+
+def write_post_merge_record(confirmed, target, origin, task_id):
+    """Record the claimed proposal at ``confirmed`` for the post-merge check. Logged, never raised.
+
+    Recipe fixes carry a ``target`` naming a known finding kind. Non-recipe
+    proposals (``target is None``) are recorded as ``track_risk=True`` with no
+    opener-supplied classification when ``KUBEAGENTS_AUTOMERGE_MAX_RISK`` is
+    enabled so ``post_merge_check.py`` populates their broker-verified risk
+    metadata on merge. Nothing is written while the switch is off. A scheduled
+    run is not a kanban worker, so its record has no thread.
     """
+    if not post_merge_check_on():
+        return
     found = post_merge_target(target)
-    if found is None or not post_merge_check_on():
+    if found is None and (target is not None or not risk_tracking_on()):
         return
     platform, chat_id, thread_id = card_thread(task_id)
     payload = {
         "url": confirmed["url"],
         "number": confirmed.get("number"),
-        **found,
+        **(found if found is not None else {"track_risk": True}),
         "origin": origin[0],
         "platform": origin[1],
         "task_id": task_id,

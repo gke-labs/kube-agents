@@ -68,6 +68,22 @@ CLOSED_GRACE = timedelta(days=1)
 
 STATE_MERGED = "merged"
 STATE_CLOSED = "closed"
+RISK_PENDING_KIND = "risk:pending"
+CLASSIFY_RISK_VERB = "proposal-classify-risk"
+CLASSIFY_TIMEOUT_MULTIPLIER = 3
+RISK_STATUS_CONTEXT = "kube-agents/risk"
+RISK_UNKNOWN_LEVEL = "unknown"
+STATUS_STATE_SUCCESS = "success"
+NO_MERGE_COMMIT_CODE = "MERGED_PR_NO_MERGE_COMMIT"
+QUALIFIED_CLUSTER_PARTS = 3
+DEFAULT_NAMESPACE = "default"
+# Matches broker-written `kube-agents/risk` commit status descriptions, e.g.:
+# `risk:low (non_disruptive, easy) base:abcdef123456 [REPLICA_COUNT_CHANGE]`
+RISK_STATUS_DESC_RE = re.compile(
+    r"^(?:eligible\s+)?risk:(low|medium|high|critical|unknown)\s+"
+    r"\(([a-z_]+),\s*([a-z_]+)\)\s+base:([0-9a-f]{4,64}|unknown)"
+    r"(?:\s+\[([A-Z0-9_,]+)\])?$"
+)
 
 CANDIDATES_SQL = (
     f"SELECT url, repo, number, closed_at, merge_checked_at, opened_at FROM {RECORDS_TABLE} "
@@ -76,6 +92,174 @@ CANDIDATES_SQL = (
 
 #: Reads one pull request: ``view(repo_url, number)`` -> the forge's proposal dict.
 View = Callable[[str, int], dict]
+#: Classifies one merged pull request from broker-verified git state: ``classify_risk(repo, number, proposal)`` -> dict | None.
+ClassifyRisk = Callable[[str, int, dict], "dict | None"]
+#: Resolves a cluster short name or qualified name to ``(project, location)``.
+ResolveCluster = Callable[[str], tuple[str, str]]
+
+
+def parse_risk_status_description(description: object) -> dict | None:
+    """Parse a broker-written ``kube-agents/risk`` commit status description into a verdict dict."""
+    if not isinstance(description, str):
+        return None
+    match = RISK_STATUS_DESC_RE.fullmatch(description.strip())
+    if not match:
+        return None
+    risk_level, disruptiveness, revertability, _base, raw_codes = match.groups()
+    codes = [c for c in (raw_codes or "").split(",") if c]
+    supported = risk_level != RISK_UNKNOWN_LEVEL
+    return {
+        "risk_level": risk_level,
+        "disruptiveness": disruptiveness,
+        "revertability": revertability,
+        "supported": supported,
+        "effective_changes": supported and bool(codes),
+        "reasons": [{"code": code} for code in codes],
+    }
+
+
+def forge_classify_risk(repo: str, number: int, proposal: dict) -> dict | None:
+    """Broker-verified ``proposal-classify-risk`` for ``repo`` ``number``."""
+    import forge
+
+    answer = forge.call(
+        CLASSIFY_RISK_VERB,
+        {"number": number},
+        repo,
+        retry_transient=True,
+        timeout_s=VIEW_TIMEOUT_SECONDS * CLASSIFY_TIMEOUT_MULTIPLIER,
+    )
+    return answer if isinstance(answer, dict) else None
+
+
+def _resolve_cluster_coordinates(cluster: str) -> tuple[str, str]:
+    """``(project, location)`` of ``cluster`` from Cluster Agent profiles, else ``("", "")``."""
+    if not cluster:
+        return "", ""
+    try:
+        import board_snapshot
+        import cluster_agent_profile
+    except ImportError:
+        return "", ""
+    profiles = board_snapshot.PROFILES_DIR
+    if not profiles.is_dir():
+        return "", ""
+    parts = cluster.split("/")
+    if len(parts) == QUALIFIED_CLUSTER_PARTS and all(parts):
+        want = {"project": parts[0], "location": parts[1], "cluster": parts[2]}
+    elif len(parts) == 1:
+        want = {"cluster": cluster}
+    else:
+        return "", ""
+    found: set[tuple[str, str]] = set()
+    for home in sorted(profiles.iterdir()):
+        try:
+            identity = cluster_agent_profile.read_cluster_identity(home)
+        except Exception:  # noqa: BLE001
+            continue
+        if identity and all(identity.get(k) == v for k, v in want.items()):
+            found.add((identity["project"], identity["location"]))
+    return found.pop() if len(found) == 1 else ("", "")
+
+
+def _status_fallback_verdict(proposal: dict) -> dict | None:
+    """Fallback to a SHA-bound ``kube-agents/risk`` commit status on ``proposal`` if present."""
+    head_sha = str(proposal.get("sourceRevision") or "").strip().lower()
+    statuses = proposal.get("commitStatuses")
+    if not head_sha or not isinstance(statuses, list):
+        return None
+    for status in statuses:
+        if not isinstance(status, dict):
+            continue
+        if status.get("context") != RISK_STATUS_CONTEXT:
+            continue
+        rev = str(status.get("revision") or status.get("sha") or "").strip().lower()
+        # Fail closed: require an explicit SHA matching the proposal's head revision.
+        if not rev or rev != head_sha:
+            continue
+        if str(status.get("state") or "").lower() != STATUS_STATE_SUCCESS:
+            continue
+        parsed = parse_risk_status_description(status.get("description"))
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _extract_risk_record_fields(
+    classification: dict | None,
+    proposal: dict,
+    resolve_cluster: ResolveCluster,
+) -> dict[str, object] | None:
+    """Derive post-merge record columns from broker-verified classification, or None if not trackable."""
+    import automation_rules
+    import automerge_edit
+
+    verdict = classification if isinstance(classification, dict) else None
+    if verdict is None or (
+        verdict.get("supported") is not True
+        and any(
+            isinstance(r, dict) and r.get("code") == NO_MERGE_COMMIT_CODE
+            for r in (verdict.get("reasons") or [])
+        )
+    ):
+        fallback = _status_fallback_verdict(proposal)
+        if fallback is not None:
+            verdict = fallback
+    if not isinstance(verdict, dict):
+        return None
+
+    earnable = automation_rules.extract_earnable_reason_codes(verdict.get("reasons"))
+    primary = automation_rules.primary_risk_reason_code(earnable)
+    risk_level = str(verdict.get("risk_level") or "").strip().lower()
+    supported = verdict.get("supported") is True
+    effective = verdict.get("effective_changes") is True
+    labels = proposal.get("labels") or []
+    auto_merged = automation_rules.AUTOMERGE_LABEL in labels
+    # Require supported + effective even when auto-merged so internal error codes
+    # (e.g. MERGED_PR_NO_MERGE_COMMIT) can never be stored as `risk:<ERROR_CODE>`.
+    eligible = bool(primary) and supported and effective and (
+        risk_level in automation_rules.ALLOWABLE_RISK_LEVELS or auto_merged
+    )
+    if not eligible:
+        return None
+
+    files = verdict.get("files") or []
+    changed_paths = [
+        str(item["path"])
+        for item in files
+        if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"]
+    ]
+    cluster = ""
+    raw_cluster = verdict.get("cluster")
+    if isinstance(raw_cluster, str) and raw_cluster.strip():
+        cluster = raw_cluster.strip()
+    elif changed_paths:
+        clusters = {automerge_edit.cluster_of(p) for p in changed_paths}
+        if len(clusters) == 1 and None not in clusters:
+            cluster = next(iter(clusters)) or ""
+    project, location = resolve_cluster(cluster) if cluster else ("", "")
+
+    resources = [r for r in (verdict.get("resources") or []) if isinstance(r, dict) and r.get("kind") and r.get("name")]
+    chosen = next((r for r in resources if r.get("kind") in WORKLOAD_RESOURCES), resources[0] if resources else None)
+    namespace = str(chosen.get("namespace") or DEFAULT_NAMESPACE) if chosen else ""
+    obj = f"{chosen['kind']}/{chosen['name']}" if chosen else ""
+
+    updates: dict[str, object] = {
+        "kind": f"{automation_rules.RISK_KIND_PREFIX}{primary}",
+        "risk_level": risk_level or None,
+        "reason_codes": json.dumps(earnable),
+        "cluster": cluster,
+        "project": project,
+        "location": location,
+        "namespace": namespace,
+        "object": obj,
+    }
+    if changed_paths:
+        updates["changed_paths"] = json.dumps(changed_paths)
+    env = verdict.get("environment")
+    if isinstance(env, str) and env.strip():
+        updates["environment"] = env.strip().lower()
+    return updates
 
 
 def forge_view(repo: str, number: int) -> dict:
@@ -125,23 +309,80 @@ def waiting(conn: sqlite3.Connection, now: datetime, limit: int = READS_PER_TICK
 
 
 def notice_merges(
-    conn: sqlite3.Connection, view: View = forge_view, now: datetime | None = None, limit: int = READS_PER_TICK
+    conn: sqlite3.Connection,
+    view: View = forge_view,
+    now: datetime | None = None,
+    limit: int = READS_PER_TICK,
+    *,
+    classify_risk: ClassifyRisk = forge_classify_risk,
+    resolve_cluster: ResolveCluster = _resolve_cluster_coordinates,
 ) -> dict[str, list[str]]:
     """Read each waiting record's pull request once and record a merge or a close.
 
+    For pending risk-gated proposals (``kind == "risk:pending"``), a merge is
+    classified from broker-verified ``proposal-classify-risk`` (with SHA-bound
+    ``kube-agents/risk`` status fallback), never from opener self-reports.
     Returns the urls under ``merged``, ``closed``, ``open`` and ``failed``.
     One record's failed read is logged and does not stop the others.
     """
     now = now or datetime.now(timezone.utc)
     stamp = _now_text(now)
     seen: dict[str, list[str]] = {"merged": [], "closed": [], "open": [], "failed": []}
-    for url, repo, number in waiting(conn, now, limit):
+    candidates = waiting(conn, now, limit)
+    kinds = (
+        dict(
+            conn.execute(
+                f"SELECT url, kind FROM {RECORDS_TABLE} WHERE url IN ({','.join('?' for _ in candidates)})",
+                [u for u, _, _ in candidates],
+            ).fetchall()
+        )
+        if candidates
+        else {}
+    )
+    for url, repo, number in candidates:
         try:
             proposal = view(repo, number)
             state = proposal.get("state")
         except Exception as exc:  # noqa: BLE001 — one unreadable pull request must not stop the tick
             logger.warning("post-merge check: could not read %s: %r", url, exc)
             state, proposal = None, {}
+        if state == STATE_MERGED and kinds.get(url) == RISK_PENDING_KIND:
+            try:
+                classification = classify_risk(repo, number, proposal)
+                risk_fields = _extract_risk_record_fields(classification, proposal, resolve_cluster)
+            except Exception as exc:  # noqa: BLE001 — transient broker fault retried next tick
+                logger.warning("post-merge check: could not classify merged risk PR %s: %r", url, exc)
+                risk_fields = None
+                state = None
+            if state == STATE_MERGED:
+                if risk_fields is None:
+                    try:
+                        with conn:
+                            conn.execute(f"DELETE FROM {RECORDS_TABLE} WHERE url = ?", (url,))
+                        seen["closed"].append(url)
+                    except sqlite3.Error as exc:
+                        logger.warning("post-merge check: could not drop non-risk record %s: %r", url, exc)
+                        seen["failed"].append(url)
+                    continue
+                merge_commit = proposal.get("mergeCommit")
+                risk_updates = {
+                    **risk_fields,
+                    "merged_at": str(proposal.get("closed") or stamp),
+                    "merge_commit": merge_commit if isinstance(merge_commit, str) and merge_commit else None,
+                    "closed_at": None,
+                    "merge_checked_at": stamp,
+                }
+                try:
+                    with conn:
+                        conn.execute(
+                            f"UPDATE {RECORDS_TABLE} SET {', '.join(f'{k} = ?' for k in risk_updates)} WHERE url = ?",
+                            (*risk_updates.values(), url),
+                        )
+                    seen["merged"].append(url)
+                except sqlite3.Error as exc:
+                    logger.warning("post-merge check: could not record merged risk PR %s: %r", url, exc)
+                    seen["failed"].append(url)
+                continue
         if state == STATE_MERGED:
             merge_commit = proposal.get("mergeCommit")
             update = (
@@ -702,6 +943,19 @@ def _names_workload(record: dict) -> bool:
     return str(record["object"] or "").partition("/")[0] in WORKLOAD_RESOURCES
 
 
+def _holds_health_window(record: dict) -> bool:
+    """Whether ``watch_health`` holds a pod-health window for ``record``.
+
+    Risk-gated records hold a health window when they target a Deployment or
+    StatefulSet; non-workload risk changes pass once reconciler sync confirms apply.
+    """
+    import automation_rules
+
+    if automation_rules.is_risk_kind(record["kind"] or ""):
+        return _names_workload(record)
+    return probes.holds_health_window(_recipe(record))
+
+
 def observed_directly(kubectl_json: KubectlJson, record: dict, workload: dict | None) -> tuple[bool, str]:
     """Whether the fix is on the cluster, by the recipe's ``applied`` probe (``fix_recipes/probes.py``):
     for ``no-pdb``, a PodDisruptionBudget selecting the workload (design: "the driver observes the object
@@ -870,7 +1124,7 @@ def watch_health(
                     return found
 
                 objects = reconcilers_for(record["repo"], record["namespace"] or "default", lists, changed)
-                watched = probes.holds_health_window(_recipe(record))
+                watched = _holds_health_window(record)
                 # A kind with no health window reads a workload only when the record names one, for
                 # an ``object_present`` probe that matches on its selector.
                 if watched or _names_workload(record):
@@ -911,10 +1165,14 @@ def watch_health(
                 applied_at = _parse_time(record["applied_at"])
                 if applied_at is None:
                     raise WorkloadGone("the apply time is unreadable")
-                if not probes.holds_health_window(_recipe(record)):
-                    # ``health: none``: the fix's object is not a workload, so applied is the whole check.
-                    updates.update(health_result=HEALTH_PASSED, health_at=stamp,
-                                   health_detail=f"no health window: {record['kind']} declares health: none")
+                if not _holds_health_window(record):
+                    # ``health: none`` recipe or non-workload risk change: applied is the whole check.
+                    detail = (
+                        f"no workload health window: {record['object']} is not a Deployment or StatefulSet"
+                        if not _recipe(record)
+                        else f"no health window: {record['kind']} declares health: none"
+                    )
+                    updates.update(health_result=HEALTH_PASSED, health_at=stamp, health_detail=detail)
                     raise _Judged("passed")
                 window = max(HEALTH_WINDOW.get(record["kind"] or "", max(HEALTH_WINDOW.values())), HEALTHY_AFTER_SYNC)
                 last = record["health_detail"]

@@ -98,6 +98,8 @@ PROPOSAL_OPENED_AT_MAX_CHARS = 64
 # derived from that id here, never taken from the caller. Both this and the
 # pr_opened plugin read the kinds from fix_recipes/registry.py.
 POST_MERGE_KINDS = tuple(sorted(fix_recipes_registry.kinds()))
+POST_MERGE_RISK_PENDING_KIND = "risk:pending"
+POST_MERGE_MIGRATION_COLUMNS = ("changed_paths", "risk_level", "reason_codes")
 POST_MERGE_FIELD_MAX_CHARS = 256
 # The upward compression walk `_session_origin` takes, as
 # deploy/docker/patches/kanban_event_routing.py `_compression_ancestors` takes it.
@@ -2149,19 +2151,23 @@ def init_db() -> None:
                     followup_state  TEXT,
                     followup_attempts INTEGER,
                     followup_detail TEXT,
-                    changed_paths   TEXT
+                    changed_paths   TEXT,
+                    risk_level      TEXT,
+                    reason_codes    TEXT
                 )
                 """
             )
-            # `changed_paths` arrived after the table did: the files a merged fix
-            # changed, read from its diff once by `post_merge_check.py health`
-            # and kept, since a merged pull request's files never change.
-            if "changed_paths" not in {row[1] for row in conn.execute("PRAGMA table_info(post_merge_records)")}:
-                try:
-                    conn.execute("ALTER TABLE post_merge_records ADD COLUMN changed_paths TEXT")
-                except sqlite3.OperationalError as exc:
-                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
-                        raise
+            # Columns added after the initial table: `changed_paths` (files changed
+            # by a merged fix), `risk_level`, and `reason_codes` (broker-verified
+            # classification metadata populated on merge for risk-gated proposals).
+            existing_pm_cols = {row[1] for row in conn.execute("PRAGMA table_info(post_merge_records)")}
+            for col in POST_MERGE_MIGRATION_COLUMNS:
+                if col not in existing_pm_cols:
+                    try:
+                        conn.execute(f"ALTER TABLE post_merge_records ADD COLUMN {col} TEXT")
+                    except sqlite3.OperationalError as exc:
+                        if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                            raise
             # One-time stamp tickets for a card's board origin; spent or
             # expired rows are removed by `cleanup_old_records`.
             conn.execute(
@@ -9138,22 +9144,39 @@ def post_post_merge_record(request_data: Dict[str, Any]) -> Dict[str, bool]:
     if sent_number is not None and sent_number != number:
         raise HTTPException(status_code=400, detail="number must match the pull request url")
     finding_id = _bounded_text(request_data, "finding_id")
-    kind = finding_id.split(".", 1)[0]
-    if kind not in POST_MERGE_KINDS:
-        raise HTTPException(
-            status_code=400, detail=f"finding_id must name a finding of one of {list(POST_MERGE_KINDS)}"
-        )
-    cluster = _bounded_text(request_data, "cluster")
-    workload = _bounded_text(request_data, "object")
-    if not cluster or not workload:
-        raise HTTPException(status_code=400, detail="cluster and object must name the workload the fix is for")
+    track_risk = not finding_id and request_data.get("track_risk") is True
+    if track_risk:
+        # Never trust opener-supplied kind, risk_level, reason_codes, cluster,
+        # object, or environment: post_merge_check populates them on merge from
+        # broker-verified `proposal-classify-risk` / SHA-bound `kube-agents/risk`.
+        kind = POST_MERGE_RISK_PENDING_KIND
+        cluster = ""
+        workload = ""
+        project = ""
+        location = ""
+        namespace = ""
+        environment = None
+    else:
+        kind = finding_id.split(".", 1)[0]
+        if kind not in POST_MERGE_KINDS:
+            raise HTTPException(
+                status_code=400, detail=f"finding_id must name a finding of one of {list(POST_MERGE_KINDS)}"
+            )
+        cluster = _bounded_text(request_data, "cluster")
+        workload = _bounded_text(request_data, "object")
+        if not cluster or not workload:
+            raise HTTPException(status_code=400, detail="cluster and object must name the workload the fix is for")
+        project, location = _cluster_coordinates(cluster)
+        namespace = _bounded_text(request_data, "namespace")
+        # NULL when not sent, so post_merge_environment.py can tell "not read
+        # yet" from a cluster read and found unlabelled, which it stores as "".
+        environment = _bounded_text(request_data, "environment") or None
     origin, platform = _origin_fields(request_data)
     opened_at = request_data.get("opened_at") or datetime.now(timezone.utc).isoformat()
     if not isinstance(opened_at, str) or len(opened_at) > PROPOSAL_OPENED_AT_MAX_CHARS:
         raise HTTPException(
             status_code=400, detail=f"opened_at must be a string of at most {PROPOSAL_OPENED_AT_MAX_CHARS} characters"
         )
-    project, location = _cluster_coordinates(cluster)
     row = (
         url.strip(),
         repository,
@@ -9163,11 +9186,9 @@ def post_post_merge_record(request_data: Dict[str, Any]) -> Dict[str, bool]:
         project,
         location,
         cluster,
-        _bounded_text(request_data, "namespace"),
+        namespace,
         workload,
-        # NULL when not sent, so post_merge_environment.py can tell "not read
-        # yet" from a cluster read and found unlabelled, which it stores as "".
-        _bounded_text(request_data, "environment") or None,
+        environment,
         origin,
         platform,
         opened_at,

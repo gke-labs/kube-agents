@@ -4559,6 +4559,7 @@ class VcsBroker:
             effective_changes=verdict.effective_changes,
             supported=verdict.supported,
             install_max_risk=ceiling,
+            reason_codes=[r.code for r in verdict.reasons if r.code],
         )
         if not decision.allowed:
             LOGGER.info("risk automerge refused env=%s level=%s: %s", env, verdict.risk_level, decision.reason)

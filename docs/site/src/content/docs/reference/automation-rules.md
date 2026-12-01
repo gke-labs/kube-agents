@@ -61,6 +61,9 @@ Each rule has `environments` plus one target selector:
 - `risk` (in `deny` rules only): denies risk-based auto-merge at or above that risk level (`low`,
   `medium`, `high`, `critical`, or `*`). A `deny` rule with `fix: "*"` denies both recipe fixes and
   risk-based rules in those environments.
+- `reason` (in `deny` rules only): denies risk-based auto-merge for pull requests carrying a
+  specific uppercase classifier reason code (such as `REPLICA_COUNT_CHANGE`) without disabling the
+  entire risk tier.
 - `environments`: a non-empty list of environment names, written as GKE label values (lowercase
   letters, digits, `_` and `-`, at most 63 characters).
 
@@ -70,9 +73,9 @@ merges unattended because of a rule written before it existed.
 
 Risk-based auto-merge stays off by default even when `KUBEAGENTS_AUTOMERGE` is `on` for `no-pdb`.
 An install admin must set `KUBEAGENTS_AUTOMERGE_MAX_RISK` to `low` or `medium` to opt in (`off` or unset disables it).
-`max_risk` rules obey the Autonomy dial's top-level Auto-merge ceiling, while sitting outside per-recipe clean-merge counters on the dial panel.
-Post-merge health verification and automatic step-down currently cover registered fix recipes (`no-pdb`) only, not `max_risk` merges.
-Run `KUBEAGENTS_AUTOMERGE=practice` in `dev` or `test` before turning `on` (reason-code post-merge health tracking is a planned follow-up).
+`max_risk` rules obey the Autonomy dial's top-level Auto-merge ceiling.
+When `KUBEAGENTS_POST_MERGE_CHECK` is enabled alongside `KUBEAGENTS_AUTOMERGE_MAX_RISK`, risk-gated merges are tracked under `risk:<PRIMARY_REASON_CODE>` from broker-verified `proposal-classify-risk` classification, verified as `verified_healthy` after reconciler apply and health-window checks, and stepped down with a `reason:` deny rule if the workload does not stay healthy.
+Run `KUBEAGENTS_AUTOMERGE=practice` in `dev` or `test` before turning `on`.
 
 The credential broker computes `risk:low`, `risk:medium`, `risk:high`, `risk:critical`, or `risk:unknown` labels on GitHub and Gitea; callers cannot modify any `risk:*` label.
 Unrendered Helm, Kustomize, or Terraform changes record an `unsupported` `kube-agents/risk` commit status without adding a `risk:unknown` label.
@@ -114,7 +117,7 @@ Every changed file in the pull request must match at least one glob in `paths` (
      Auto-merge also requires `supported: true`, `effective_changes: true`, and `stale_base: false`
      (if the base branch modified any of the same files since the pull request branched, a rebase is
      required). Registered fix-recipe pull requests (both added and edited manifests, such as `no-pdb`) are always evaluated under their recipe rule and live cluster safety checks, never via `max_risk`.
-6. A deny rule matches the fix or risk level and the environment: not allowed.
+6. A deny rule matches the fix, risk level, or reason code and the environment: not allowed.
 7. An allow rule matches the fix or `max_risk` threshold and the environment: allowed.
 8. Otherwise: not allowed.
 
@@ -128,8 +131,8 @@ cannot be caught this way: it is a valid label value that matches no cluster.
 - `.kube-agents` or the file is a symbolic link.
 - `version` is missing or is not the number `1`.
 - A key is unknown or appears twice, at any level. YAML merge keys (`<<`) are not supported.
-- A rule is missing `environments`, omits a selector (`fix` or `max_risk` in `allow`; `fix` or `risk`
-  in `deny`), or sets more than one selector on the same rule.
+- A rule is missing `environments`, omits a selector (`fix` or `max_risk` in `allow`; `fix`, `risk`,
+  or `reason` in `deny`), or sets more than one selector on the same rule.
 - A rule names an unknown fix kind or invalid risk level, has an environment that is not a label
   value, sets `max_risk` on a non-dev/test environment (such as `staging` or `prod`), or uses `*`
   inside an `allow` rule.
@@ -197,10 +200,10 @@ against the branch the fix merged into, and comments once on the fix to link the
   squash or a rebase. The label decides this, so turning the switch off after a bad auto-merge still
   gets the revert.
 - With the switch `on`, `platform-agent/automerge-step-down-<number>` adds a deny rule for that kind
-  of fix in that environment to this file. It edits the file in place and keeps everything else you
-  wrote; in a block-style file a comment above the rule names the fix. Delete the rule later to
-  allow those fixes again. Under `off` or `practice` nothing else merges unattended, so no rule is
-  proposed and the comment says so.
+  of fix (or a `reason: <REASON_CODE>` deny rule for a risk-gated change) in that environment to
+  this file. It edits the file in place and keeps everything else you wrote; in a block-style file a
+  comment above the rule names the fix. Delete the rule later to allow those changes again. Under
+  `off` or `practice` nothing else merges unattended, so no rule is proposed and the comment says so.
 
 Both go through your normal review; kube-agents merges neither. Until the rules change merges, fixes
 of that kind can still merge on their own. A fix a person merged gets only the after-merge report.

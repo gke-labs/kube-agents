@@ -241,6 +241,19 @@ class PrOpenedTest(unittest.TestCase):
                     self.run_hook(broker.line(target=target), _Kanban(), broker=broker)
                     self.assertEqual([path for path, _ in self.ledger], ["/v1/proposals/opened"])
 
+    def test_non_recipe_proposal_records_track_risk_when_max_risk_enabled(self):
+        with mock.patch.object(plugin, "post_merge_check_on", return_value=True), \
+                mock.patch.object(plugin, "risk_tracking_on", return_value=True), \
+                mock.patch.object(plugin, "card_thread", return_value=plugin.NO_THREAD):
+            self.ledger.clear()
+            broker = _Broker()
+            self.run_hook(broker.line(target=None), _Kanban(), broker=broker)
+        self.assertEqual([path for path, _ in self.ledger], ["/v1/proposals/opened", "/v1/post-merge/records"])
+        pm_payload = self.ledger[1][1]
+        self.assertTrue(pm_payload.get("track_risk"))
+        self.assertNotIn("finding_id", pm_payload)
+        self.assertNotIn("risk_level", pm_payload)
+
     def test_no_post_merge_record_when_the_claim_left_too_little_time(self):
         with mock.patch.object(plugin, "post_merge_check_on", return_value=True), \
                 mock.patch.object(plugin, "card_thread", return_value=plugin.NO_THREAD), \
