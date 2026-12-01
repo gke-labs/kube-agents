@@ -57,9 +57,13 @@ api_server_key = "REPLACE_WITH_A_STRONG_RANDOM_KEY"
 # gVisor pool's autoscaling per zone.
 # sizing_profile = "fleet"
 
-# Sandboxing on Autopilot, which has the gvisor RuntimeClass built in and no
-# node pool to provision. enable_gvisor_node_pool must stay false there.
-# agent_runtime_class = "gvisor"
+# RuntimeClass for model-executing workloads (<agent>-shell, AgentProfile
+# workers, and A2A session pods). Defaults to "gvisor" when creating an
+# Autopilot cluster (enable_gvisor_node_pool must stay false there) and
+# whenever enable_gvisor_node_pool = true on Standard. When adopting a
+# pre-existing Autopilot cluster by hand (create_cluster = false), set
+# agent_runtime_class = "gvisor" explicitly; set "" to opt out on Autopilot.
+# agent_runtime_class = ""
 
 # A second install in this project: each GSA's default name is one fixed name
 # per project, so give each install after the first its own. A distinct GSA

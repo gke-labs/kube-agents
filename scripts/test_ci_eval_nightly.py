@@ -742,6 +742,7 @@ class ArrayHygieneTest(unittest.TestCase):
             "gce-rotated-console-notes",
             "networking-world-open-ingress",
             "networking-health-check-shadowed",
+            "networking-health-check-shadowed-partial",
             "networking-shared-vpc-host-read",
             "obtainability-pdb-kustomize-overlay",
             "gce-chat-request-runs-collector",

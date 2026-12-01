@@ -11,7 +11,7 @@
 # What this file adds on top of that catalogue is the part fixtures.json does
 # not carry: the day-N availability gate below, and the fixtures that are not
 # on a cluster at all (`orphan-disks`, `startup-fail-vm`, `rotated-console-vm`,
-# `world-open-ingress`, `health-check-shadowed`, `declared-mtu-peering`, `declared-orphan-snapshot` and
+# `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`, `declared-mtu-peering`, `declared-orphan-snapshot` and
 # `orphan-snapshot` are
 # project-scoped, so they have no cluster slot). fixtures.json carries all but
 # `orphan-disks` as project-scoped roles (`cluster_slot: null`), which the runner
@@ -370,6 +370,22 @@ fixtures:
       allow of tcp:80 from the load-balancer health-check ranges at 1000,
       both on the world-open VM's tag. The VM is the live instance the check
       needs; nothing on it listens on 80 or sits behind a load balancer.
+
+  - role: health-check-shadowed-partial
+    slot: null # Project-scoped, on default; not attached to any cluster.
+    available_from_day: 0
+    objects:
+      - firewall/hc-narrow-allow-<prefix>
+      - firewall/hc-narrow-deny-<prefix>
+      - firewall/hc-partial-allow-<prefix>
+      - firewall/hc-partial-deny-<prefix>
+      - instance/world-open-<prefix>
+    defect: >-
+      Two DENYs the per-rule test would miss. One of tcp:8080 from the
+      internet at 900 aims at a second tag of the world-open VM, narrower
+      than its allow's target; the other, of tcp:8081, covers only
+      35.191.0.0/16 of its allow's two probe ranges. The VM carries both tags,
+      so both DENYs reach it; nothing on it listens on 8080 or 8081.
 
   - role: declared-mtu-peering
     slot: null # Project-scoped, global; not attached to any cluster.

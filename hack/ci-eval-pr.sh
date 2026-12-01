@@ -5065,6 +5065,7 @@ unit_cost_hint() {
     # FIXTURE_NOT_READY until its fixture is on the pool, and unmeasured: the
     # same full audit as networking-world-open-ingress.
     networking-health-check-shadowed) echo 900 ;;
+    networking-health-check-shadowed-partial) echo 900 ;;
     networking-shared-vpc-host-read) echo 900 ;;
     obtainability-pdb-kustomize-overlay) echo 900 ;;
     # The stockout audit of stockout-pinned-pool, registered 2026-11-10
@@ -5327,6 +5328,7 @@ unit_delegation_timeout() {
     obtainability-planted-orphan-service | obtainability-image-pull-failing) echo 3000 ;;
     gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress) echo 3000 ;;
     networking-health-check-shadowed) echo 3000 ;;
+    networking-health-check-shadowed-partial) echo 3000 ;;
     networking-shared-vpc-host-read) echo 3000 ;;
     obtainability-pdb-kustomize-overlay) echo 3000 ;;
     fleet-audit-manifest-fix-names-stalled-config-connector) echo 3000 ;;

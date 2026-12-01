@@ -16,10 +16,11 @@ except ImportError:
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
     import classify, health, tiers
 
-UTC, DAYS_PER_WEEK, _UNSET = timezone.utc, 7, object()
-WEEK = timedelta(days=DAYS_PER_WEEK)
+UTC, DAYS_PER_WEEK, CLASSIFY_LOOKBACK_DAYS, _UNSET = timezone.utc, 7, 2, object()
+WEEK, CLASSIFY_LOOKBACK = timedelta(days=DAYS_PER_WEEK), timedelta(days=CLASSIFY_LOOKBACK_DAYS)
 PERCENT_SCALE, SECONDS_PER_HOUR, PCT_DECIMALS, HOURS_DECIMALS = 100.0, 3600.0, 1, 2
 DATE_PREFIX_LEN, ISO_TS_FMT, JSON_INDENT = 10, "%Y-%m-%dT%H:%M:%SZ", 2
+OUT_JSON_NAME, OUT_MD_NAME = "weekly-presubmit.json", "weekly-presubmit.md"
 BUCKET_PR_CAUSED, BUCKET_CONFIRMED_FLAKES, BUCKET_SHARED_MAIN, BUCKET_INFRA, BUCKET_UNCLASSIFIED = (
     "pr_caused_candidates", "confirmed_flakes", "shared_main", "infra", "unclassified",
 )
@@ -56,12 +57,12 @@ def _pct(num: int, den: int) -> float | None: return round(PERCENT_SCALE * num /
 def _diff(cur, prev, ndigits: int | None = None):
     return None if cur is None or prev is None else (round(cur - prev, ndigits) if ndigits is not None else cur - prev)
 
-def _classify_red(raw: dict, run: health.Run, all_raw: list[dict], green_shas: set, roster: health.Roster | None) -> tuple[str, str | None]:
+def _classify_red(raw: dict, run: health.Run, all_raw: list[dict], green_shas: set, roster: health.Roster | None, now: datetime | None = None) -> tuple[str, str | None]:
     if run.not_evaluated:
         return BUCKET_INFRA, classify.VERDICT_NOT_EVALUATED
     if pre := _pre_verdict(raw, run):
         return BUCKET_INFRA, pre
-    res = classify.classify_run(raw, all_raw, admitted=roster.at(run.started or run.finished) if roster is not None else None)
+    res = classify.classify_run(raw, all_raw, now=now, admitted=roster.at(run.started or run.finished) if roster is not None else None)
     if res.get("cls") == classify.CLS_FORGE:
         return BUCKET_INFRA, classify.CLS_FORGE
     flake = (BUCKET_CONFIRMED_FLAKES, None) if _sha_key(raw) in green_shas else None
@@ -98,7 +99,7 @@ def _per_case_table(concluded_pairs: list[tuple[dict, health.Run]]) -> list[dict
                 row["collapses" if passes == 0 else "partial_failures"] += 1
     return sorted(({**r, "fail_pct": _pct(r["failed_reps"], r["graded_reps"])} for r in by_case.values()), key=lambda r: (-r["failed_reps"], -r["infra_reps"], r["case"]))
 
-def summarize_week(pairs: list, all_raw: list[dict], green_shas: set, start: datetime, end: datetime, roster: health.Roster | None) -> dict:
+def summarize_week(pairs: list, all_raw: list[dict], green_shas: set, start: datetime, end: datetime, roster: health.Roster | None, now: datetime | None = None) -> dict:
     in_week = [(raw, r) for raw, r in pairs if (ts := r.finished or r.started) is not None and start <= ts < end]
     vol, red_c, infra_sub = Counter(), Counter(), dict.fromkeys(INFRA_BUCKETS, 0)
     concluded_pairs, pr_caused, false_reds = [], [], []
@@ -119,7 +120,7 @@ def summarize_week(pairs: list, all_raw: list[dict], green_shas: set, start: dat
         else:
             vol["revalidated" if r.result == health.RUN_SUCCESS else "pre_eval_failure"] += 1
         if r.result == health.RUN_FAILURE:
-            bucket, sub = _classify_red(raw, r, all_raw, green_shas, roster)
+            bucket, sub = _classify_red(raw, r, all_raw, green_shas, roster, now=now)
             if bucket == BUCKET_PR_CAUSED:
                 pr_caused.append(r)
             else:
@@ -153,7 +154,10 @@ def build_report(data: dict, week_end: date | None = None, roster=_UNSET) -> dic
     end_dt = datetime(end_day.year, end_day.month, end_day.day, tzinfo=UTC)
     start_dt = end_dt - WEEK
     green_shas = {k for raw, r in pairs if r.result == health.RUN_SUCCESS and (r.full or r.eval_verdict == health.GREEN) and (k := _sha_key(raw))}
-    cur, prev = summarize_week(pairs, all_raw, green_shas, start_dt, end_dt, res_roster), summarize_week(pairs, all_raw, green_shas, start_dt - WEEK, start_dt, res_roster)
+    classify_start = start_dt - WEEK - CLASSIFY_LOOKBACK
+    classify_runs = [raw for raw, r in pairs if (ts := r.finished or r.started) is not None and classify_start <= ts <= end_dt]
+    cur = summarize_week(pairs, classify_runs, green_shas, start_dt, end_dt, res_roster, now=end_dt)
+    prev = summarize_week(pairs, classify_runs, green_shas, start_dt - WEEK, start_dt, res_roster, now=end_dt)
     cv, pv, ch, ph, cr, pr, ci, pi = cur["volume"], prev["volume"], cur["full_run_health"], prev["full_run_health"], cur["red_breakdown"], prev["red_breakdown"], cur["developer_impact"], prev["developer_impact"]
     deltas = {
         "total_runs": cv["total"] - pv["total"], "concluded_full": cv["concluded_full"]["total"] - pv["concluded_full"]["total"], "distinct_prs": ch["distinct_prs"] - ph["distinct_prs"],

@@ -131,7 +131,7 @@ When the install finishes, forward the `kube-agents-web-console` Service in the 
 kubectl port-forward -n kubeagents-system svc/kube-agents-web-console 8080:8080
 ```
 
-The console pod runs outside the gVisor sandbox, so `kubectl port-forward` works on sandboxed installs as well.
+The console pod runs on the standard runtime, so `kubectl port-forward` works even if you opt the gateway pod into gVisor.
 
 ## Triage cluster alerts
 
