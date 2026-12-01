@@ -2297,6 +2297,13 @@
                 },
                 "adaptiveCards": {
                   "type": "boolean"
+                },
+                "backend": {
+                  "type": "string",
+                  "enum": ["", "gateway", "hermes"]
+                },
+                "answerFeedback": {
+                  "type": "boolean"
                 }
               }
             }
