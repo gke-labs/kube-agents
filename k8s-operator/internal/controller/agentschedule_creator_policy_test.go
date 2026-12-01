@@ -1,0 +1,233 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+// The creator policy source the chart's copy is generated from, relative to this package.
+var agentScheduleCreatorPolicyFile = filepath.Join("..", "..", "config", "admission", "agentschedule-creator-policy.yaml")
+
+// shippedCreatorPolicy is the policy and binding the source file ships.
+func shippedCreatorPolicy(t *testing.T) (*admissionregistrationv1.ValidatingAdmissionPolicy, *admissionregistrationv1.ValidatingAdmissionPolicyBinding) {
+	t.Helper()
+	raw, err := os.ReadFile(agentScheduleCreatorPolicyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var policy *admissionregistrationv1.ValidatingAdmissionPolicy
+	var binding *admissionregistrationv1.ValidatingAdmissionPolicyBinding
+	dec := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), len(raw))
+	for {
+		u := &unstructured.Unstructured{}
+		if err := dec.Decode(&u.Object); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			t.Fatal(err)
+		}
+		switch u.GetKind() {
+		case "ValidatingAdmissionPolicy":
+			policy = &admissionregistrationv1.ValidatingAdmissionPolicy{}
+			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, policy); err != nil {
+				t.Fatal(err)
+			}
+		case "ValidatingAdmissionPolicyBinding":
+			binding = &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}
+			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, binding); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if policy == nil || binding == nil {
+		t.Fatalf("%s holds no policy and binding", agentScheduleCreatorPolicyFile)
+	}
+	return policy, binding
+}
+
+// The operator's idea of the shipped policy is the file's: its rules and
+// variables, word for word, so editing one without the other fails here
+// rather than deferring every user schedule on every install.
+func TestTheShippedCreatorPolicyIsInPlace(t *testing.T) {
+	policy, binding := shippedCreatorPolicy(t)
+	if why := creatorPolicyLoosened(policy, binding); why != "" {
+		t.Fatalf("the shipped creator policy reads as loosened: %s", why)
+	}
+	// The chart's copy names its release's operator in place of the
+	// kustomize path's second name; that reads as in place too.
+	chart := policy.DeepCopy()
+	chart.Spec.MatchConditions[0].Expression = strings.Replace(chart.Spec.MatchConditions[0].Expression,
+		"kubeagents-system:kube-agents-operator-sa", "agents-prod:kagents-operator-sa", 1)
+	if why := creatorPolicyLoosened(chart, binding); why != "" {
+		t.Fatalf("the chart's copy reads as loosened: %s", why)
+	}
+}
+
+// Each way of loosening the policy or its binding that would let anyone but
+// the operator name a creator is not in place.
+func TestALoosenedCreatorPolicyIsNotInPlace(t *testing.T) {
+	type pb = struct {
+		p *admissionregistrationv1.ValidatingAdmissionPolicy
+		b *admissionregistrationv1.ValidatingAdmissionPolicyBinding
+	}
+	ignore := admissionregistrationv1.Ignore
+	cluster := admissionregistrationv1.ClusterScope
+	for _, tc := range []struct {
+		name   string
+		loosen func(pb)
+	}{
+		{"failurePolicy Ignore", func(x pb) { x.p.Spec.FailurePolicy = &ignore }},
+		{"failurePolicy unset", func(x pb) { x.p.Spec.FailurePolicy = nil }},
+		{"no match constraints", func(x pb) { x.p.Spec.MatchConstraints = nil }},
+		{"create only", func(x pb) {
+			x.p.Spec.MatchConstraints.ResourceRules[0].Operations = []admissionregistrationv1.OperationType{admissionregistrationv1.Create}
+		}},
+		{"one version", func(x pb) { x.p.Spec.MatchConstraints.ResourceRules[0].APIVersions = []string{"v1alpha1"} }},
+		{"another resource", func(x pb) { x.p.Spec.MatchConstraints.ResourceRules[0].Resources = []string{"agentprofiles"} }},
+		{"cluster scope only", func(x pb) { x.p.Spec.MatchConstraints.ResourceRules[0].Scope = &cluster }},
+		{"an exclusion", func(x pb) {
+			x.p.Spec.MatchConstraints.ExcludeResourceRules = x.p.Spec.MatchConstraints.ResourceRules
+		}},
+		{"a namespace selector", func(x pb) {
+			x.p.Spec.MatchConstraints.NamespaceSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"policed": "true"}}
+		}},
+		{"an object selector", func(x pb) {
+			x.p.Spec.MatchConstraints.ObjectSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"policed": "true"}}
+		}},
+		{"a second match condition", func(x pb) {
+			x.p.Spec.MatchConditions = append(x.p.Spec.MatchConditions, admissionregistrationv1.MatchCondition{Name: "never", Expression: "false"})
+		}},
+		{"no match condition", func(x pb) { x.p.Spec.MatchConditions = nil }},
+		{"a third exempt name", func(x pb) {
+			x.p.Spec.MatchConditions[0].Expression = strings.Replace(x.p.Spec.MatchConditions[0].Expression,
+				"'])", "', 'system:serviceaccount:kubeagents-system:platform-agent'])", 1)
+		}},
+		{"the condition matches nobody", func(x pb) { x.p.Spec.MatchConditions[0].Expression = "false" }},
+		{"a wildcard name", func(x pb) {
+			x.p.Spec.MatchConditions[0].Expression = strings.Replace(x.p.Spec.MatchConditions[0].Expression,
+				"kubeagents-system:kube-agents-operator-sa", "kubeagents-system:kube-agents-operator-sa' || true || 'x:x", 1)
+		}},
+		{"a rule loosened", func(x pb) { x.p.Spec.Validations[0].Expression = "true" }},
+		{"a rule removed", func(x pb) { x.p.Spec.Validations = x.p.Spec.Validations[:1] }},
+		{"a variable changed", func(x pb) { x.p.Spec.Variables[0].Expression = "[]" }},
+		{"a variable renamed", func(x pb) { x.p.Spec.Variables[3].Name = "unused" }},
+		{"params", func(x pb) { x.p.Spec.ParamKind = &admissionregistrationv1.ParamKind{APIVersion: "v1", Kind: "ConfigMap"} }},
+		{"binding names another policy", func(x pb) { x.b.Spec.PolicyName = "something-else" }},
+		{"binding warns only", func(x pb) {
+			x.b.Spec.ValidationActions = []admissionregistrationv1.ValidationAction{admissionregistrationv1.Warn}
+		}},
+		{"binding takes params", func(x pb) { x.b.Spec.ParamRef = &admissionregistrationv1.ParamRef{Name: "p"} }},
+		{"binding narrows by namespace", func(x pb) {
+			x.b.Spec.MatchResources = &admissionregistrationv1.MatchResources{NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"policed": "true"}}}
+		}},
+		{"binding narrows by object", func(x pb) {
+			x.b.Spec.MatchResources = &admissionregistrationv1.MatchResources{ObjectSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"policed": "true"}}}
+		}},
+		{"binding excludes schedules", func(x pb) {
+			x.b.Spec.MatchResources = &admissionregistrationv1.MatchResources{ExcludeResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{}}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, b := shippedCreatorPolicy(t)
+			tc.loosen(pb{p, b})
+			if why := creatorPolicyLoosened(p, b); why == "" {
+				t.Fatal("reads as in place")
+			}
+		})
+	}
+}
+
+// An admitted user schedule needs the creator policy in place: without the
+// chart's signal, with the policy or its binding gone, unreadable or
+// loosened, it reads CreatorPolicyMissing; with it in place, admitted. A read
+// that fails otherwise is an error, for a requeue, not a verdict.
+func TestAUserScheduleIsAdmittedOnlyWithTheCreatorPolicyInPlace(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		signalled bool
+		objects   func(*testing.T) []client.Object
+		want      string
+	}{
+		{"in place", true, func(t *testing.T) []client.Object { p, b := shippedCreatorPolicy(t); return []client.Object{p, b} }, agentScheduleReasonUserDeferred},
+		{"not signalled", false, func(t *testing.T) []client.Object { p, b := shippedCreatorPolicy(t); return []client.Object{p, b} }, agentScheduleReasonCreatorPolicyMissing},
+		{"no policy", true, func(t *testing.T) []client.Object { _, b := shippedCreatorPolicy(t); return []client.Object{b} }, agentScheduleReasonCreatorPolicyMissing},
+		{"no binding", true, func(t *testing.T) []client.Object { p, _ := shippedCreatorPolicy(t); return []client.Object{p} }, agentScheduleReasonCreatorPolicyMissing},
+		{"loosened", true, func(t *testing.T) []client.Object {
+			p, b := shippedCreatorPolicy(t)
+			p.Spec.FailurePolicy = ptr.To(admissionregistrationv1.Ignore)
+			return []client.Object{p, b}
+		}, agentScheduleReasonCreatorPolicyMissing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newScheduleFixture(t, userScheduleMut(true))
+			f.r.CreatorPolicySignalled = func() bool { return tc.signalled }
+			f.r.APIReader = fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(tc.objects(t)...).Build()
+			f.at(t, hourAt(0, 45))
+			f.at(t, hourAt(1, 0))
+			cond := acceptedOf(t, f)
+			if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != tc.want {
+				t.Fatalf("Accepted = %+v, want False/%s", cond, tc.want)
+			}
+			if tc.want == agentScheduleReasonUserDeferred && !strings.HasPrefix(cond.Message, "admitted") {
+				t.Fatalf("message %q, want admitted", cond.Message)
+			}
+			if len(f.gw.sends) != 0 {
+				t.Fatalf("submitted %d runs, want none", len(f.gw.sends))
+			}
+		})
+	}
+}
+
+// A read of the policy that fails for any reason but NotFound or Forbidden
+// says nothing either way: it is an error, so the schedule is retried rather
+// than flipped to CreatorPolicyMissing on a passing blip.
+func TestACreatorPolicyReadFailureIsAnError(t *testing.T) {
+	reader := failingReader{err: errors.New("the API server is restarting")}
+	if _, _, err := creatorPolicyInPlace(context.Background(), true, reader); err == nil {
+		t.Fatal("no error")
+	}
+}
+
+type failingReader struct {
+	client.Reader
+	err error
+}
+
+func (r failingReader) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+	return r.err
+}
+
+var _ = agentv1alpha1.GroupVersion

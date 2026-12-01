@@ -1,0 +1,188 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+// TestTheCreatorPolicyLeavesTheCreatorToTheOperator runs the shipped creator
+// policy in a real API server (#5624). Anyone but the operator is refused when
+// a write would set or change either creator annotation, or would change a
+// schedule's spec (spec.suspend aside) while keeping a creator. Removing the
+// creator, pausing, annotating run-now and writing a schedule with no creator
+// all pass, and the operator, by either of its usernames, may do anything.
+func TestTheCreatorPolicyLeavesTheCreatorToTheOperator(t *testing.T) {
+	cfg, scheme := startEnvtestConfig(t)
+	admin, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	ns := agentScheduleBuiltinPolicyNamespace
+	mustCreate(ctx, t, admin, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})
+	for _, sa := range []string{agentScheduleBuiltinPolicyOperator, "kubeagents-controller", "schedule-writer"} {
+		mustCreate(ctx, t, admin, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: sa, Namespace: ns}})
+	}
+	// Every identity may write schedules, so only the policy tells them apart.
+	mustCreate(ctx, t, admin, &rbacv1.Role{
+		ObjectMeta: metav1.ObjectMeta{Name: "schedules", Namespace: ns},
+		Rules: []rbacv1.PolicyRule{{
+			APIGroups: []string{agentv1alpha1.GroupVersion.Group}, Resources: []string{"agentschedules"},
+			Verbs: []string{"get", "create", "update", "patch"},
+		}},
+	})
+	mustCreate(ctx, t, admin, &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "schedules", Namespace: ns},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "schedules"},
+		Subjects: []rbacv1.Subject{
+			{Kind: "ServiceAccount", Name: agentScheduleBuiltinPolicyOperator, Namespace: ns},
+			{Kind: "ServiceAccount", Name: "kubeagents-controller", Namespace: ns},
+			{Kind: "ServiceAccount", Name: "schedule-writer", Namespace: ns},
+		},
+	})
+	applyAdmissionPolicyFile(ctx, t, admin, agentScheduleCreatorPolicyFile)
+	// As the API server stores them, defaults and all, the operator reads the
+	// policy and binding as in place: creatorPolicyInPlace on the real objects.
+	if inPlace, why, err := creatorPolicyInPlace(ctx, true, admin); err != nil || !inPlace {
+		t.Fatalf("the stored creator policy reads as not in place: %s %v", why, err)
+	}
+	operator := impersonatedClientWith(t, cfg, scheme, ns, agentScheduleBuiltinPolicyOperator)
+	kustomizeOperator := impersonatedClientWith(t, cfg, scheme, ns, "kubeagents-controller")
+	writer := impersonatedClientWith(t, cfg, scheme, ns, "schedule-writer")
+
+	schedule := func(name string, ann map[string]string) *agentv1alpha1.AgentSchedule {
+		return &agentv1alpha1.AgentSchedule{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Annotations: ann,
+				Labels: map[string]string{agentv1alpha1.AgentScheduleOriginLabel: agentv1alpha1.AgentScheduleOriginUser}},
+			Spec: agentv1alpha1.AgentScheduleSpec{
+				Schedule: "0 * * * *", ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: "fleet-audit"}, Prompt: "Run the audit.",
+			},
+		}
+	}
+	stamped := func() map[string]string { return creator("slack", testCreatorSubject) }
+	refusedWith := func(err error, want, what string) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want the policy's refusal (%q)", what, err, want)
+		}
+	}
+	const setRefusal, specRefusal = "only the operator may set or change", "must remove its kubeagents.x-k8s.io/created-by-backend"
+	allowed := func(err error, what string) {
+		t.Helper()
+		if err != nil {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+
+	// The policy takes a moment to be enforced after it's stored.
+	deadline := time.Now().Add(agentScheduleBuiltinPolicyActivation)
+	for {
+		err := writer.Create(ctx, schedule("probe", stamped()))
+		if err != nil && strings.Contains(err.Error(), setRefusal) {
+			break
+		}
+		if err == nil {
+			_ = admin.Delete(ctx, schedule("probe", nil))
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the policy was not enforced within %s (last create: %v)", agentScheduleBuiltinPolicyActivation, err)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+
+	// Create.
+	refusedWith(writer.Create(ctx, schedule("w-both", stamped())), setRefusal, "a writer's create naming a creator")
+	refusedWith(writer.Create(ctx, schedule("w-backend", creator("slack", ""))), setRefusal, "a writer's create naming a backend")
+	refusedWith(writer.Create(ctx, schedule("w-subject", creator("", testCreatorSubject))), setRefusal, "a writer's create naming a subject")
+	refusedWith(writer.Create(ctx, schedule("w-blank", map[string]string{agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation: ""})), setRefusal,
+		"a writer's create with a blank creator subject")
+	allowed(writer.Create(ctx, schedule("w-none", nil)), "a writer's schedule with no creator")
+	allowed(operator.Create(ctx, schedule("stamped", stamped())), "the operator's schedule with a creator")
+	allowed(kustomizeOperator.Create(ctx, schedule("stamped-k", stamped())), "the kustomize operator's schedule with a creator")
+	withDeadline := schedule("stamped-d", stamped())
+	withDeadline.Spec.ActiveDeadlineSeconds = ptr.To[int64](900)
+	allowed(operator.Create(ctx, withDeadline), "the operator's schedule with a creator and a deadline")
+
+	update := func(c client.Client, name string, mutate func(*agentv1alpha1.AgentSchedule)) error {
+		var s agentv1alpha1.AgentSchedule
+		if err := admin.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, &s); err != nil {
+			t.Fatal(err)
+		}
+		if s.Annotations == nil {
+			s.Annotations = map[string]string{}
+		}
+		mutate(&s)
+		return c.Update(ctx, &s)
+	}
+
+	// A schedule with no creator: anyone may write it, but not give it one.
+	allowed(update(writer, "w-none", func(s *agentv1alpha1.AgentSchedule) { s.Spec.Prompt = "Run it differently." }),
+		"a writer editing a schedule with no creator")
+	refusedWith(update(writer, "w-none", func(s *agentv1alpha1.AgentSchedule) {
+		s.Annotations[agentv1alpha1.AgentScheduleCreatedByBackendAnnotation] = "slack"
+		s.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = testCreatorSubject
+	}), setRefusal, "a writer adopting a schedule as its creator")
+
+	// A stamped schedule.
+	refusedWith(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = "hmac:ffffffffffffffffffffffffffffffff"
+	}), setRefusal, "a writer changing the creator's subject")
+	refusedWith(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Annotations[agentv1alpha1.AgentScheduleCreatedByBackendAnnotation] = "gchat"
+	}), setRefusal, "a writer changing the creator's backend")
+	refusedWith(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) { s.Spec.Prompt = "Do something else as them." }),
+		specRefusal, "a writer rewriting what a stamped schedule runs")
+	refusedWith(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) { s.Spec.Schedule = "30 * * * *" }),
+		specRefusal, "a writer moving a stamped schedule's time")
+	refusedWith(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Prompt = "Do something else as them."
+		delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedByBackendAnnotation)
+	}), specRefusal, "a writer rewriting a stamped schedule and clearing half its creator")
+	refusedWith(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) { s.Spec.ActiveDeadlineSeconds = ptr.To[int64](900) }),
+		specRefusal, "a writer changing a stamped schedule's deadline")
+	refusedWith(update(writer, "stamped-d", func(s *agentv1alpha1.AgentSchedule) { s.Spec.ActiveDeadlineSeconds = nil }),
+		specRefusal, "a writer removing a stamped schedule's deadline")
+	allowed(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) { s.Spec.Suspend = true }),
+		"a writer pausing a stamped schedule")
+	allowed(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) { s.Spec.Suspend = false }),
+		"a writer resuming a stamped schedule")
+	allowed(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "t1"
+	}), "a writer asking a stamped schedule to run now")
+	allowed(update(operator, "stamped", func(s *agentv1alpha1.AgentSchedule) { s.Spec.Prompt = "The operator's change." }),
+		"the operator changing a stamped schedule's spec")
+	allowed(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Prompt = "Mine now, with no one's tier."
+		delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedByBackendAnnotation)
+		delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation)
+	}), "a writer rewriting a stamped schedule and clearing its creator")
+	allowed(update(writer, "stamped-k", func(s *agentv1alpha1.AgentSchedule) {
+		delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation)
+	}), "a writer clearing half a creator without other change")
+}

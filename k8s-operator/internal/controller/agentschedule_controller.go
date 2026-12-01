@@ -80,6 +80,10 @@ const (
 	// userScheduleMinInterval (design section 6; the reconciler is the
 	// backstop for anything written around the broker).
 	agentScheduleReasonUserLimitExceeded = "UserLimitExceeded"
+	// agentScheduleReasonCreatorPolicyMissing: the AgentSchedule creator
+	// admission policy isn't in place as shipped (creatorPolicyInPlace), so
+	// no user schedule is admitted.
+	agentScheduleReasonCreatorPolicyMissing = "CreatorPolicyMissing"
 	// agentScheduleReasonBuiltinNotFromOperator: labelled builtin, but not
 	// one of the built-in schedules the install's PlatformAgent renders (a
 	// schedule someone else labelled, say, before the admission policy
@@ -238,6 +242,14 @@ type AgentScheduleReconciler struct {
 	// BuiltinNames, when set, replaces the built-in set the PlatformAgent
 	// renders (agentScheduleBuiltinNames). Tests set it.
 	BuiltinNames func(*agentv1alpha1.PlatformAgent) []string
+	// APIReader reads the AgentSchedule creator admission policy uncached
+	// (creatorPolicyInPlace): the operator may get it by name and nothing
+	// more, so a cached read, which lists and watches, would be refused.
+	APIReader client.Reader
+	// CreatorPolicySignalled, when set, replaces the chart's signal that it
+	// rendered the creator admission policy (A2A_AGENTSCHEDULE_CREATOR_POLICY).
+	// Tests set it.
+	CreatorPolicySignalled func() bool
 }
 
 func (r *AgentScheduleReconciler) now() time.Time {
@@ -350,6 +362,7 @@ func runNowKey(sched *agentv1alpha1.AgentSchedule, token string) string {
 	return fmt.Sprintf("run-now/%s/%s/%s", sched.Namespace, sched.Name, token)
 }
 
+// +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,resourceNames=kube-agents-agentschedule-creator,verbs=get
 // +kubebuilder:rbac:groups=kubeagents.x-k8s.io,resources=agentschedules,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kubeagents.x-k8s.io,resources=agentschedules/status,verbs=get;update
 
@@ -1061,7 +1074,8 @@ var (
 
 // userScheduleProblem is a user schedule's Accepted reason and message:
 // NeedsAdoption with no creator in the gateway's form, UserLimitExceeded past the floor,
-// ProfileNotFound with no profile, UserLimitExceeded past the cap, and
+// ProfileNotFound with no profile, UserLimitExceeded past the cap,
+// CreatorPolicyMissing without the creator admission policy in place, and
 // otherwise admitted, which still reads UserSchedulesDeferred: the run's tier
 // is its creator's, resolved by the gateway when it fires, so no tier is
 // checked here, and the gateway takes user submissions only from Track 7's
@@ -1090,6 +1104,21 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 	}
 	if over {
 		return agentScheduleReasonUserLimitExceeded, fmt.Sprintf("beyond the install's %d oldest user schedules", maxUserSchedules), nil
+	}
+	// Last, since it says nothing about this schedule: a run's tier is its
+	// creator's, and only the creator admission policy keeps anyone but the
+	// schedule tool from naming one, so without it in place no user schedule
+	// is admitted.
+	signalled := agentScheduleCreatorPolicySignalled
+	if r.CreatorPolicySignalled != nil {
+		signalled = r.CreatorPolicySignalled
+	}
+	inPlace, why, err := creatorPolicyInPlace(ctx, signalled(), r.APIReader)
+	if err != nil {
+		return "", "", err
+	}
+	if !inPlace {
+		return agentScheduleReasonCreatorPolicyMissing, why + "; until it is in place no user schedule is admitted, because anyone who can write an AgentSchedule could name its creator", nil
 	}
 	return agentScheduleReasonUserDeferred, "admitted: it has a creator, is within the limits, and its profile exists; user schedules fire once the gateway takes them (Track 7, #5624)", nil
 }

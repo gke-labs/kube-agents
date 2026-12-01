@@ -168,7 +168,12 @@ func newScheduleFixtureWith(t *testing.T, mutate func(*agentv1alpha1.AgentSchedu
 	// controlled one runs as built-in.
 	builtin := sched.Name
 	f.r = &AgentScheduleReconciler{Client: c, Scheme: c.Scheme(), Submitter: f.gw, Tracker: f.tracker, Stopper: f.stopper, Now: func() time.Time { return f.clock },
-		BuiltinNames: func(*agentv1alpha1.PlatformAgent) []string { return []string{builtin} }}
+		BuiltinNames: func(*agentv1alpha1.PlatformAgent) []string { return []string{builtin} },
+		// The creator admission policy in place, as the chart ships it, so a
+		// user schedule that passes everything else is admitted.
+		CreatorPolicySignalled: func() bool { return true }}
+	policy, binding := shippedCreatorPolicy(t)
+	f.r.APIReader = fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(policy, binding).Build()
 	return f
 }
 
