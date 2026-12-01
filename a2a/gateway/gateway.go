@@ -3665,7 +3665,14 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// A mint that fails refuses the turn. The alternative is a submission
 	// with no capability, which the executor refuses anyway, one round trip
 	// and a pod later, with the reason in a different component's log.
-	capRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route)
+	//
+	// A profile task's run claims are worked out once, here, and go both
+	// into its grant and onto its submission's authority block, which the
+	// verifier holds equal both ways. Whatever block the caller handed in
+	// is overwritten, so none is ever carried from another task.
+	claims := g.runClaimsFor(ts)
+	ts.Authority.RunClaims = authorityRunClaims(claims)
+	capRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)
 	if err != nil {
 		g.log.Error("capability mint failed", "taskId", taskID, "addressee", addressee, "err", err)
 		// A profile task never goes without its grant, whatever the switch
