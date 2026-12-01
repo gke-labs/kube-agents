@@ -45,7 +45,7 @@ HERMES_BRIDGE_IMAGE_ARGS := $(foreach v,$(HERMES_BRIDGE_IMAGE_VARS),$(if $($(v))
 KUBE_AGENTS_VERSION ?= dev
 VERSION_ARG := --build-arg KUBE_AGENTS_VERSION=$(KUBE_AGENTS_VERSION)
 
-.PHONY: default help gosec docker-build docker-build-agents docker-build-credential-proxy docker-build-hermes-bridge docker-build-kube-proxy docker-build-sandbox docker-smoke-sandbox dev-rebuild-agent mirror-images images-check prettier-check prettier-write shellcheck lint-python test-python test-python-deps test-bench test-bench-deps bench-case-check recipe-new recipe-check e2e-tests test-e2e-deps validate prompt-check skills-sync skills-continue skills-import skills-refresh skills-generate skills-check skills-status skills-verify-upstream docs-generate docs-check docs-check-generated docs-check-links docs-check-terminology docs-check-audience docs-check-prose docs-check-context-budget docs-check-pr-template docs-check-upgrade-releases docs-check-cron-inventory chart-sync chart-check iac-parity-check cluster-reads-check concurrency-check sqlite-plan-check tfvar-check terraform-test tf-apply tf-destroy fleet-audit-view coverage coverage-merge coverage-check test-integration conformance
+.PHONY: default help gosec docker-build docker-build-agents docker-build-credential-proxy docker-build-hermes-bridge docker-build-kube-proxy docker-build-k8s-api-proxy docker-build-sandbox docker-smoke-sandbox dev-rebuild-agent mirror-images images-check prettier-check prettier-write shellcheck lint-python test-python test-python-deps test-bench test-bench-deps bench-case-check recipe-new recipe-check e2e-tests test-e2e-deps validate prompt-check skills-sync skills-continue skills-import skills-refresh skills-generate skills-check skills-status skills-verify-upstream docs-generate docs-check docs-check-generated docs-check-links docs-check-terminology docs-check-audience docs-check-prose docs-check-context-budget docs-check-pr-template docs-check-upgrade-releases docs-check-cron-inventory chart-sync chart-check iac-parity-check cluster-reads-check concurrency-check sqlite-plan-check tfvar-check terraform-test tf-apply tf-destroy fleet-audit-view coverage coverage-merge coverage-check test-integration conformance persona-manifests
 
 # The agent images this repository builds -- one per `--target` stage in
 # deploy/docker/Dockerfile, which is not the same thing as one per directory
@@ -65,7 +65,7 @@ help: ## Display this help.
 	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make \033[36m<target>\033[0m\n\n"} /^[a-zA-Z_0-9][a-zA-Z_0-9 -]*:.*##/ { printf "  \033[36m%-28s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 
 # Docker builds
-docker-build: docker-build-agents docker-build-credential-proxy docker-build-hermes-bridge docker-build-kube-proxy docker-build-sandbox ## Build every image this repository ships (the default target).
+docker-build: docker-build-agents docker-build-credential-proxy docker-build-hermes-bridge docker-build-kube-proxy docker-build-k8s-api-proxy docker-build-sandbox ## Build every image this repository ships (the default target).
 docker-build-agents: $(foreach agent,$(AGENTS),docker-build-$(agent)) ## Build the agent images (see the AGENTS variable).
 
 .PHONY: $(foreach agent,$(AGENTS),docker-build-$(agent))
@@ -88,6 +88,11 @@ docker-build-hermes-bridge: docker-build-platform ## Build the Hermes bridge sid
 
 docker-build-kube-proxy: ## Build the kube-proxy image.
 	docker build --platform linux/amd64 $(KUBE_PROXY_IMAGE_ARGS) $(VERSION_ARG) -t $(REPO)/kube-proxy:latest -f deploy/kube-proxy/Dockerfile .
+
+# The stock proxy binary, published for use outside an install. Its Dockerfile
+# declares the same base-image args as the kube-proxy one, so it takes that list.
+docker-build-k8s-api-proxy: ## Build the k8s-api-proxy image (the stock proxy, which no install runs).
+	docker build --platform linux/amd64 $(KUBE_PROXY_IMAGE_ARGS) $(VERSION_ARG) -t $(REPO)/k8s-api-proxy:latest -f deploy/k8s-api-proxy/Dockerfile .
 
 # Context is the repository root, not deploy/sandbox: the image ships the same
 # credential-proxy client and PATH script the agent image does, and copying
@@ -541,7 +546,7 @@ test-e2e-deps: ## Install dependencies required to run the E2E test suite.
 GOSEC_PIN_MODULE := k8s-operator
 GOSEC_BIN := $(CURDIR)/$(GOSEC_PIN_MODULE)/bin/gosec
 GOSEC_OPERATOR_EXCLUDE := G703,G706
-GOSEC_UNEXCLUDED_MODULES := a2a hack/ghes-proxy k8s-api-proxy
+GOSEC_UNEXCLUDED_MODULES := a2a hack/ghes-proxy k8s-api-proxy kube-proxy
 
 gosec: ## Run gosec from k8s-operator/go.mod's pin over every Go module, the scan CI runs on each.
 	@echo "==> build gosec"; cd "$(GOSEC_PIN_MODULE)" && go build -o "$(GOSEC_BIN)" github.com/securego/gosec/v2/cmd/gosec
@@ -569,6 +574,9 @@ verify: ## Run everything a PR must pass offline: go build, go vet, go test, pyt
 	@echo "==> go build (k8s-api-proxy)"; cd k8s-api-proxy && go build ./...
 	@echo "==> go vet (k8s-api-proxy)";   cd k8s-api-proxy && go vet ./...
 	@echo "==> go test (k8s-api-proxy)";  cd k8s-api-proxy && go test ./...
+	@echo "==> go build (kube-proxy)"; cd kube-proxy && go build ./...
+	@echo "==> go vet (kube-proxy)";   cd kube-proxy && go vet ./...
+	@echo "==> go test (kube-proxy)";  cd kube-proxy && go test ./...
 	@echo "==> go vet (ghes-proxy)";  cd hack/ghes-proxy && go vet ./...
 	@echo "==> go test (ghes-proxy)"; cd hack/ghes-proxy && go test ./...
 	@echo "==> python (k8s-operator)"; $(MAKE) --no-print-directory -C k8s-operator test-python
@@ -885,9 +893,10 @@ scale-run: ## Run the harness-scale measurement in SCALE_CONFIG against the targ
 # scripts/test_task_registration.py (the tree-level scans, the sanitizer and
 # the run-record guard, as assertions of their own there); this target is the
 # fast path to them. One rule loads each check entry with the harness's own
-# parser, which is in the bench package (`make test-bench-deps`): without the
-# package it does not run and the last line of the output says so, and its
-# gate in CI is bench/tests/test_case_entries_load.py.
+# parser, which is in the bench package (`make test-bench-deps`): without this
+# checkout's package, or with one whose installed data is behind
+# bench/pyproject.toml, it does not run and the last line of the output says
+# so, and its gate in CI is bench/tests/test_case_entries_load.py.
 bench-case-check: ## Validate every bench task.yaml against the case-format contract (no cluster).
 	@python3 -c "import yaml" 2>/dev/null || { \
 		echo "bench-case-check needs PyYAML: python3 -m pip install pyyaml (or make test-python-deps)"; \
@@ -973,9 +982,21 @@ skills-verify-upstream: ## Compare each upstream copy with google/skills at its 
 # <!-- BEGIN GENERATED --> regions.
 # The SOP line numbers each governance cron prompt cites are recomputed first,
 # so the cron-job-example regions below render the prompt with them current.
-docs-generate: ## Regenerate the generated doc regions and files from their sources.
+docs-generate: persona-manifests ## Regenerate the generated doc regions and files from their sources, and the shipped personas' content manifests.
 	@python3 scripts/generate_sop_geography.py
 	@python3 scripts/generate_docs.py
+
+# A shipped persona's skills_manifest.sha256 is committed beside it, because a
+# persona image's Dockerfile is only FROM and COPY (hack/check-image-inventory.sh);
+# a2a/cmd/persona's tests fail while one doesn't match its persona. --git
+# covers only the files a clean checkout holds, which is what CI builds the
+# image from, so an ignored local file (a __pycache__) is left out and left
+# alone.
+PERSONA_DIRS := $(wildcard agents/*/persona)
+persona-manifests: ## Rewrite each shipped persona's content manifest (agents/*/persona/skills_manifest.sha256).
+	@for d in $(PERSONA_DIRS); do \
+		go -C a2a run ./cmd/persona manifest --git --in "../$$d" || exit 1; \
+	done
 
 # Everything CI enforces about the docs, in one command.
 docs-check: docs-check-generated docs-check-links docs-check-terminology docs-check-audience docs-check-prose docs-check-context-budget docs-check-pr-template docs-check-upgrade-releases docs-check-cron-inventory ## Run every documentation check CI runs.
@@ -986,6 +1007,7 @@ docs-check-generated:
 
 docs-check-links:
 	@python3 scripts/check_docs_links.py
+	@python3 scripts/check_okf_knowledge.py
 
 docs-check-cron-inventory: ## Fail when a cron roster job has no row in docs/designs/scheduling-on-profiles-inventory.md, or (on a pull request, the merge queue, or locally against main) a roster change didn't update its row (#5626).
 	@python3 scripts/check_cron_inventory.py
@@ -1011,8 +1033,9 @@ docs-check-pr-template: ## Fail when a section of .github/PULL_REQUEST_TEMPLATE.
 chart-sync: ## Sync the chart's CRD, RBAC-rule and admission-policy copies from k8s-operator/config, write config/profiles/role.yaml (the Role document's copy for the profile namespace), and regenerate files/footprint.yaml from the operator goldens (today and next mode); the webhook template is hand-maintained and only checked.
 	@./hack/sync-chart-manifests.sh
 
-chart-check: ## Verify the chart's CRD/RBAC/admission-policy copies and config/profiles/role.yaml match k8s-operator/config, its hand-written webhook template matches config/webhook, and files/footprint.yaml matches the operator goldens (CI runs this; needs helm and PyYAML).
+chart-check: ## Verify the chart's CRD/RBAC/admission-policy copies and config/profiles/role.yaml match k8s-operator/config, its hand-written webhook template matches config/webhook, files/footprint.yaml matches the operator goldens, and rendered manifests contain no duplicate YAML keys (CI runs this; needs helm and PyYAML).
 	@./hack/sync-chart-manifests.sh --check
+	@python3 -m unittest discover -s tests -p 'test_chart_no_duplicate_keys.py' -v
 
 iac-parity-check: ## Verify DNS egress rule parity across static NetworkPolicy copies (CI runs this via scripts/test_check_iac_parity.py).
 	@python3 -c "import yaml" 2>/dev/null || { \

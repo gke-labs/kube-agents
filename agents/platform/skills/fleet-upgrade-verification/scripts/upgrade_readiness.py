@@ -356,6 +356,43 @@ CONTROL_PLANE_CLUSTER_WRITES = (
 # server's fact, not the selector's; the selector decides which rows the webhook is graded
 # blocked on and whether a pinned namespaced write is labelled with the namespaces admitted.
 GRADED_TARGETS = UPGRADE_PATH_TARGETS + CONTROL_PLANE_CLUSTER_WRITES + CONTROL_PLANE_KUBE_SYSTEM_WRITES
+# GKE 1.35+ installs and watches `capacitybuffers.autoscaling.x-k8s.io` (served at v1beta1,
+# forward-compatible with v1) and reconciles system CRDs through `apiextensions.k8s.io/v1`
+# `customresourcedefinitions`. A fail-closed admission webhook intercepting either without
+# exempting `kube-system` (or on cluster-scoped CRDs, which `namespaceSelector` cannot
+# exempt) can stall Cluster Autoscaler informer initialization and upgrades across GKE 1.35+.
+GKE_SYSTEM_CRD_MIN_MINOR = (1, 35)
+GKE_CAPACITY_BUFFER_MIN_PATCH = (1, 35, 2)
+GROUP_APIEXTENSIONS = "apiextensions.k8s.io"
+GROUP_AUTOSCALING_XK8S = "autoscaling.x-k8s.io"
+VERSION_V1BETA1 = "v1beta1"
+RESOURCE_CRDS = "customresourcedefinitions"
+RESOURCE_CAPACITYBUFFERS = "capacitybuffers"
+SYSTEM_CRD_CAPACITYBUFFER_VERSIONS = (VERSION_V1BETA1, VERSION_V1)
+SYSTEM_CRD_WRITE_OPERATIONS = (OP_CREATE, OP_UPDATE)
+SYSTEM_CRD_CLUSTER_WRITES = (
+    (GROUP_APIEXTENSIONS, VERSION_V1, RESOURCE_CRDS, OP_CREATE, SCOPE_CLUSTER),
+    (GROUP_APIEXTENSIONS, VERSION_V1, RESOURCE_CRDS, OP_UPDATE, SCOPE_CLUSTER),
+)
+GROUP_SUFFIX_GKE_IO = ".gke.io"
+GROUP_SUFFIX_XK8S_IO = ".x-k8s.io"
+SYSTEM_CRD_ADDON_LABEL = "addonmanager.kubernetes.io/mode"
+SYSTEM_CRD_GKE_COMPONENT_ANNOTATION = "components.gke.io/component-name"
+CAPACITY_BUFFER_CRD_NAME = "capacitybuffers.autoscaling.x-k8s.io"
+CRD_KIND = "CustomResourceDefinition"
+CRD_CONDITION_ESTABLISHED = "Established"
+CRD_CONDITION_TRUE = "True"
+SYSTEM_CRD_MATCH_LABEL = "{operation} {resource} in {group}"
+SYSTEM_CRD_RULE_LABEL = "{operations} {resources} in {group}"
+SYSTEM_CRD_SEVERITY_CRITICAL = "critical"
+SYSTEM_CRD_SEVERITY_MAJOR = "major"
+SYSTEM_CRD_OBJECT_FORMAT = "{kind}/{name}"
+SYSTEM_CRD_HOOK_UNREACHABLE_FORMAT = "{name}: failurePolicy Fail and {problem}; intercepts {matches}"
+SYSTEM_CRD_HOOK_REACHABLE_FORMAT = "{name}: failurePolicy Fail (Service {service} reachable); intercepts {matches}"
+SYSTEM_CRD_HOOK_JOIN = " | "
+SYSTEM_CRD_UNESTABLISHED_SUFFIX = f"; {CAPACITY_BUFFER_CRD_NAME} CRD is not Established"
+SYSTEM_CRD_ABSENT_SUFFIX = f"; {CAPACITY_BUFFER_CRD_NAME} CRD is absent"
+SYSTEM_CRD_UNESTABLISHED_EXCERPT = f"{CAPACITY_BUFFER_CRD_NAME} CRD condition {CRD_CONDITION_ESTABLISHED} is not {CRD_CONDITION_TRUE}"
 KUBE_SYSTEM_WRITE_LABEL = "{operation} {resource} in {namespaces}"
 BOOTSTRAP_WRITE_LABEL = "{operation} {resource}"
 # A pinned rule whose operations (or scope) reach no graded row is labelled at the resource: the
@@ -530,6 +567,28 @@ CACHE_DEFECT_REASON = "the rule left the audit-log cache unreadable: {defect}"
 # rule that cannot block is reported in the note and moves nothing, and the contract test
 # over EXTRA_RULES is what keeps a duplicate registration from merging.
 DUPLICATE_RULE_REASON = "a second module registers RULE_ID {rule}; the duplicate was not evaluated"
+
+# Cloud Recommender `google.container.DiagnosisInsight` corroboration. Insights are read-only
+# evidence attached alongside the cluster's readiness verdict; they never change `readiness_status`
+# or create new finding types. Only active webhook, deprecated-API, and node-pool insights are
+# attached; cost or unrelated operational insights are ignored here.
+DIAGNOSIS_INSIGHT_TYPE = "google.container.DiagnosisInsight"
+DIAGNOSIS_INSIGHT_ACTIVE_STATE = "ACTIVE"
+DIAGNOSIS_INSIGHT_CATEGORY_WEBHOOK = "webhook"
+DIAGNOSIS_INSIGHT_CATEGORY_DEPRECATED_API = "deprecated-api"
+DIAGNOSIS_INSIGHT_CATEGORY_NODE_POOL = "node-pool"
+DIAGNOSIS_WEBHOOK_SUBTYPE_MARKERS = ("WEBHOOK",)
+DIAGNOSIS_DEPRECATED_API_SUBTYPE_MARKERS = ("DEPRECATION", "DEPRECATED", "API_REMOVAL", "REMOVED_API")
+DIAGNOSIS_NODE_POOL_SUBTYPE_MARKERS = ("NODE_POOL", "NODEPOOL", "NODE_IMAGE", "NODE_UPGRADE", "NODE_SA")
+DIAGNOSIS_WEBHOOK_CONTENT_KEY = "admissionWebhookInsight"
+DIAGNOSIS_DEPRECATED_API_CONTENT_KEY = "deprecationInsight"
+DIAGNOSIS_CLUSTER_URI_RE = re.compile(r"/(?:locations|zones)/([^/]+)/clusters/([^/]+)(?:/|$)")
+DIAGNOSIS_NODE_POOL_URI_RE = re.compile(r"/(?:locations|zones)/([^/]+)/clusters/([^/]+)/nodePools/([^/]+)(?:/|$)")
+DIAGNOSIS_INSIGHT_SUMMARY_MAX_CHARS = 200
+DIAGNOSIS_INSIGHT_NOTE_PREFIX = "diagnosis-insights: "
+DIAGNOSIS_INSIGHT_LIMITATION_PREFIX = "diagnosis-insights not read: "
+DIAGNOSIS_INSIGHT_NOTE_ITEM_FORMAT = "{subtype} ({category}; {name})"
+DIAGNOSIS_INSIGHT_NOTE_SEPARATOR = ", "
 
 
 # ---------------------------------------------------------------------------- PDBs
@@ -1268,7 +1327,223 @@ def _rule_served_class(rule: dict, targets: tuple) -> str:
     return RULE_UNKNOWN if versions else RULE_LIVE
 
 
-def grade_webhooks(configs: list[dict], services: list[dict], slices: list[dict], namespaces: list[dict] | None = None) -> dict:
+def gke_system_crd_applies(master: tuple | None, target: tuple | None) -> bool:
+    """Whether the cluster runs or upgrades to GKE >= 1.35 (where GKE installs
+    and watches `capacitybuffers.autoscaling.x-k8s.io`)."""
+    return (master is not None and _minor(master) >= GKE_SYSTEM_CRD_MIN_MINOR) or (
+        target is not None and _minor(target) >= GKE_SYSTEM_CRD_MIN_MINOR
+    )
+
+
+def crd_is_established(crd: dict | None) -> bool:
+    """Whether a CustomResourceDefinition object reports condition Established=True."""
+    if not isinstance(crd, dict):
+        return False
+    conditions = (crd.get("status") or {}).get("conditions") or []
+    return any(
+        isinstance(cond, dict)
+        and cond.get("type") == CRD_CONDITION_ESTABLISHED
+        and cond.get("status") == CRD_CONDITION_TRUE
+        for cond in conditions
+    )
+
+
+def is_gke_managed_webhook(config: dict) -> bool:
+    """Whether a webhook configuration carries GKE's own add-on label or component annotation."""
+    meta = config.get("metadata") if isinstance(config, dict) else None
+    meta = meta if isinstance(meta, dict) else {}
+    labels = meta.get("labels") if isinstance(meta.get("labels"), dict) else {}
+    annotations = meta.get("annotations") if isinstance(meta.get("annotations"), dict) else {}
+    return SYSTEM_CRD_ADDON_LABEL in labels or bool(annotations.get(SYSTEM_CRD_GKE_COMPONENT_ANNOTATION))
+
+
+def _rule_write_ops(rule: dict) -> list[str]:
+    ops = set(rule.get("operations") or [])
+    if WILDCARD in ops:
+        return list(SYSTEM_CRD_WRITE_OPERATIONS)
+    return [op for op in SYSTEM_CRD_WRITE_OPERATIONS if op in ops]
+
+
+def system_crd_write_matches(hook: dict, namespace_labels: dict[str, dict] | None = None) -> list[str]:
+    """The GKE 1.35+ system CRD writes this webhook's rules can intercept, as labels.
+
+    Checks:
+    1. Cluster-scoped `apiextensions.k8s.io/v1` `customresourcedefinitions` CREATE/UPDATE
+       writes, regardless of `namespaceSelector` (admission matches cluster-scoped objects
+       before evaluating `namespaceSelector`).
+    2. Namespaced `autoscaling.x-k8s.io` `capacitybuffers` CREATE/UPDATE writes (at
+       `v1beta1`, `v1`, or `*`) when `namespaceSelector` admits `kube-system`.
+    3. Write rules targeting `*.gke.io` groups, or wildcard-resource write rules targeting
+       other `*.x-k8s.io` groups, when cluster-scoped or when `namespaceSelector` admits
+       `kube-system`.
+
+    `objectSelector` and `matchConditions` are not evaluated, matching `upgrade_readiness.py`'s
+    webhook rule convention.
+    """
+    rules = _rules(hook)
+    labels = namespace_labels or bootstrap_namespace_labels(None)
+    reaches_kube_system = namespace_selector_reaches(hook, labels[KUBE_SYSTEM_NAMESPACE])
+    matched: list[str] = []
+
+    def _add(label: str) -> None:
+        if label not in matched:
+            matched.append(label)
+
+    for group, version, resource, operation, scope in SYSTEM_CRD_CLUSTER_WRITES:
+        if any(_rule_reaches(rule, group, version, resource, operation, scope) for rule in rules):
+            _add(SYSTEM_CRD_MATCH_LABEL.format(operation=operation, resource=resource, group=group))
+
+    if reaches_kube_system:
+        for operation in SYSTEM_CRD_WRITE_OPERATIONS:
+            if any(
+                _rule_reaches(rule, GROUP_AUTOSCALING_XK8S, version, RESOURCE_CAPACITYBUFFERS, operation, SCOPE_NAMESPACED)
+                for rule in rules
+                for version in SYSTEM_CRD_CAPACITYBUFFER_VERSIONS
+            ):
+                _add(
+                    SYSTEM_CRD_MATCH_LABEL.format(
+                        operation=operation, resource=RESOURCE_CAPACITYBUFFERS, group=GROUP_AUTOSCALING_XK8S
+                    )
+                )
+
+    for rule in rules:
+        ops = _rule_write_ops(rule)
+        if not ops:
+            continue
+        rule_scope = rule.get("scope") or SCOPE_ANY
+        if rule_scope != SCOPE_CLUSTER and not reaches_kube_system:
+            continue
+        specs = [spec for spec in rule.get("resources") or [] if isinstance(spec, str) and spec]
+        if not specs:
+            continue
+        has_wildcard_resource = any(_resource_parent(spec) == WILDCARD for spec in specs)
+        ops_text = RULE_OPERATION_JOIN.join(ops)
+        resources_text = RULE_RESOURCE_JOIN.join(specs)
+        for group in rule.get("apiGroups") or []:
+            if not isinstance(group, str) or group in (WILDCARD, GROUP_APIEXTENSIONS, GROUP_AUTOSCALING_XK8S):
+                continue
+            if group.endswith(GROUP_SUFFIX_GKE_IO):
+                _add(SYSTEM_CRD_RULE_LABEL.format(operations=ops_text, resources=resources_text, group=group))
+            elif group.endswith(GROUP_SUFFIX_XK8S_IO) and has_wildcard_resource:
+                _add(SYSTEM_CRD_RULE_LABEL.format(operations=ops_text, resources=resources_text, group=group))
+
+    return matched
+
+
+def grade_system_crd_webhooks(
+    configs: list[dict],
+    services: list[dict],
+    slices: list[dict],
+    namespaces: list[dict] | None = None,
+    *,
+    crd_established: bool | None = None,
+    crd_present: bool | None = None,
+) -> list[dict]:
+    """Fail-closed Service-backed webhooks that can block GKE 1.35+ system CRDs, plus an
+    unestablished `capacitybuffers.autoscaling.x-k8s.io` CRD when present.
+
+    Returns one finding per offending webhook configuration (`ValidatingWebhookConfiguration/<name>`
+    or `MutatingWebhookConfiguration/<name>`), graded `critical` when any matching webhook's
+    backend Service is unreachable or `crd_established` is False, and `major` when its backend
+    is reachable and the CRD is established (or not yet expected pre-1.35.2). Skips fail-open
+    webhooks, URL-backed webhooks, webhooks with no rules, and GKE-managed add-on configurations.
+    """
+    namespace_labels = bootstrap_namespace_labels(namespaces)
+    findings: list[dict] = []
+    for config in configs:
+        if not isinstance(config, dict) or is_gke_managed_webhook(config):
+            continue
+        config_kind = config.get("kind") or ""
+        config_name = (config.get("metadata") or {}).get("name", "")
+        if not config_kind or not config_name:
+            continue
+        hook_entries: list[dict] = []
+        lines: list[str] = []
+        any_unreachable = False
+        for hook in config.get("webhooks") or []:
+            if not isinstance(hook, dict):
+                continue
+            if hook.get("failurePolicy", FAILURE_POLICY_FAIL) != FAILURE_POLICY_FAIL:
+                continue
+            service_ref = (hook.get("clientConfig") or {}).get("service")
+            if not isinstance(service_ref, dict):
+                continue
+            if not _rules(hook):
+                continue
+            matches = system_crd_write_matches(hook, namespace_labels)
+            if not matches:
+                continue
+            service_label = WEBHOOK_SERVICE_FORMAT.format(
+                namespace=service_ref.get("namespace", ""), name=service_ref.get("name", "")
+            )
+            problem = backend_problem(service_ref, services, slices)
+            if problem is not None:
+                any_unreachable = True
+                lines.append(
+                    SYSTEM_CRD_HOOK_UNREACHABLE_FORMAT.format(
+                        name=hook.get("name", ""), problem=problem, matches=LIST_SEPARATOR.join(matches)
+                    )
+                )
+            else:
+                lines.append(
+                    SYSTEM_CRD_HOOK_REACHABLE_FORMAT.format(
+                        name=hook.get("name", ""), service=service_label, matches=LIST_SEPARATOR.join(matches)
+                    )
+                )
+            hook_entries.append(
+                {
+                    "name": hook.get("name", ""),
+                    "service": service_label,
+                    "backend_problem": problem,
+                    "matches": matches,
+                }
+            )
+        if not hook_entries:
+            continue
+        severity = (
+            SYSTEM_CRD_SEVERITY_CRITICAL
+            if any_unreachable or crd_established is False
+            else SYSTEM_CRD_SEVERITY_MAJOR
+        )
+        excerpt = SYSTEM_CRD_HOOK_JOIN.join(lines)
+        if crd_established is False:
+            excerpt += SYSTEM_CRD_ABSENT_SUFFIX if crd_present is False else SYSTEM_CRD_UNESTABLISHED_SUFFIX
+        findings.append(
+            {
+                "object": SYSTEM_CRD_OBJECT_FORMAT.format(kind=config_kind, name=config_name),
+                "config_kind": config_kind,
+                "config": config_name,
+                "severity": severity,
+                "backend_unreachable": any_unreachable,
+                "crd_established": crd_established,
+                "hooks": hook_entries,
+                "excerpt": excerpt,
+            }
+        )
+    if not findings and crd_present is True and crd_established is False:
+        findings.append(
+            {
+                "object": SYSTEM_CRD_OBJECT_FORMAT.format(kind=CRD_KIND, name=CAPACITY_BUFFER_CRD_NAME),
+                "config_kind": CRD_KIND,
+                "config": CAPACITY_BUFFER_CRD_NAME,
+                "severity": SYSTEM_CRD_SEVERITY_CRITICAL,
+                "backend_unreachable": False,
+                "crd_established": False,
+                "hooks": [],
+                "excerpt": SYSTEM_CRD_UNESTABLISHED_EXCERPT,
+            }
+        )
+    return sorted(findings, key=lambda item: item["object"])
+
+
+def grade_webhooks(
+    configs: list[dict],
+    services: list[dict],
+    slices: list[dict],
+    namespaces: list[dict] | None = None,
+    *,
+    system_crd_applies: bool = False,
+) -> dict:
     """Fail-closed webhooks whose backend is unreachable, split by whether they break an upgrade.
 
     `blocking`: the webhook's rules can match a write in `UPGRADE_PATH_TARGETS`, one the
@@ -1277,7 +1552,10 @@ def grade_webhooks(configs: list[dict], services: list[dict], slices: list[dict]
     start-up reconciles and fatals without: a ClusterRole or ClusterRoleBinding write whatever
     the `namespaceSelector` says (`CONTROL_PLANE_CLUSTER_WRITES`), or a Role or RoleBinding
     write in `kube-system` or `kube-public` when the selector admits that namespace
-    (`CONTROL_PLANE_KUBE_SYSTEM_WRITES`), so the control-plane upgrade cannot complete either.
+    (`CONTROL_PLANE_KUBE_SYSTEM_WRITES`), so the control-plane upgrade cannot complete either;
+    or, when `system_crd_applies` is True (cluster running or upgrading to GKE >= 1.35) and
+    the configuration is not a GKE-managed add-on, its rules match a GKE 1.35+ system CRD
+    write (`system_crd_write_matches`).
     `outage`: the backend is unreachable but the rules match none of those; the member is not graded on it, with
     what it does match named so the operator can judge it, because the list is what this
     rule knows of the path, not a proof of safety. Each rule of a finding, blocking or outage, is
@@ -1304,6 +1582,7 @@ def grade_webhooks(configs: list[dict], services: list[dict], slices: list[dict]
     for config in configs:
         config_kind = config.get("kind")
         config_name = (config.get("metadata") or {}).get("name", "")
+        managed_addon = is_gke_managed_webhook(config)
         for hook in config.get("webhooks") or []:
             if not isinstance(hook, dict):
                 continue
@@ -1329,7 +1608,8 @@ def grade_webhooks(configs: list[dict], services: list[dict], slices: list[dict]
             if reason is None:
                 result["answered"].append(identity)
                 continue
-            matches = upgrade_path_matches(hook) + kube_system_write_matches(hook, namespace_labels)
+            crd_matches = system_crd_write_matches(hook, namespace_labels) if (system_crd_applies and not managed_addon) else []
+            matches = upgrade_path_matches(hook) + kube_system_write_matches(hook, namespace_labels) + crd_matches
             # Every rule is classed by what the server serves it, whichever bucket the finding
             # lands in: the cell describes a blocking webhook by the path writes it matches and an
             # outage one by its classes, and the record says of each rule what is true of it.
@@ -1342,6 +1622,7 @@ def grade_webhooks(configs: list[dict], services: list[dict], slices: list[dict]
                 **identity,
                 "reason": reason,
                 "upgrade_path": matches,
+                "system_crd_matches": crd_matches,
                 "version_pinned": version_pinned,
                 "unserved_pairs": unserved_pairs,
                 "rules": describe_rules(hook),
@@ -1703,3 +1984,166 @@ def readiness_status(pdbs: dict | None, webhooks: dict | None, maintenance: dict
     if rules and any(_unknown_moves_verdict(item) for item in rules["unknown"]):
         return READINESS_UNKNOWN
     return READINESS_READY
+
+
+# ------------------------------------------------------------------ DiagnosisInsight
+
+
+def classify_diagnosis_insight_category(insight: dict) -> str | None:
+    """Category of an active `google.container.DiagnosisInsight`, or None if unrelated.
+
+    Only active webhook, deprecated-API, and node-pool insights are attached as
+    upgrade-readiness corroboration; dismissed/accepted insights and unrelated
+    subtypes (such as cost or PDB insights) return None.
+    """
+    if not isinstance(insight, dict):
+        return None
+    state_info = insight.get("stateInfo")
+    state = str(state_info.get("state") or "").upper() if isinstance(state_info, dict) else ""
+    if state != DIAGNOSIS_INSIGHT_ACTIVE_STATE:
+        return None
+    subtype = str(insight.get("insightSubtype") or "").upper()
+    content = insight.get("content") if isinstance(insight.get("content"), dict) else {}
+    if DIAGNOSIS_WEBHOOK_CONTENT_KEY in content or any(marker in subtype for marker in DIAGNOSIS_WEBHOOK_SUBTYPE_MARKERS):
+        return DIAGNOSIS_INSIGHT_CATEGORY_WEBHOOK
+    if DIAGNOSIS_DEPRECATED_API_CONTENT_KEY in content:
+        return DIAGNOSIS_INSIGHT_CATEGORY_DEPRECATED_API
+    if any(marker in subtype for marker in DIAGNOSIS_NODE_POOL_SUBTYPE_MARKERS):
+        return DIAGNOSIS_INSIGHT_CATEGORY_NODE_POOL
+    if any(marker in subtype for marker in DIAGNOSIS_DEPRECATED_API_SUBTYPE_MARKERS):
+        return DIAGNOSIS_INSIGHT_CATEGORY_DEPRECATED_API
+    return None
+
+
+def _diagnosis_insight_clusters(insight: dict) -> set[tuple[str, str]]:
+    """Every `(location, cluster_name)` pair named in an insight's targets or content."""
+    pairs: set[tuple[str, str]] = set()
+    target_resources = insight.get("targetResources")
+    if isinstance(target_resources, list):
+        for resource in target_resources:
+            if isinstance(resource, str):
+                match = DIAGNOSIS_CLUSTER_URI_RE.search(resource)
+                if match:
+                    pairs.add((match.group(1), match.group(2)))
+    content = insight.get("content") if isinstance(insight.get("content"), dict) else {}
+    target_clusters = content.get("targetClusters")
+    if isinstance(target_clusters, list):
+        for target in target_clusters:
+            if not isinstance(target, dict):
+                continue
+            uri = target.get("clusterUri")
+            if isinstance(uri, str):
+                match = DIAGNOSIS_CLUSTER_URI_RE.search(uri)
+                if match:
+                    pairs.add((match.group(1), match.group(2)))
+            loc = str(target.get("location") or "")
+            cname = str(target.get("clusterName") or "")
+            if cname:
+                pairs.add((loc, cname))
+    cluster_uri = content.get("clusterUri")
+    if isinstance(cluster_uri, str):
+        match = DIAGNOSIS_CLUSTER_URI_RE.search(cluster_uri)
+        if match:
+            pairs.add((match.group(1), match.group(2)))
+    return pairs
+
+
+def _diagnosis_insight_node_pools(insight: dict, location: str, cluster_name: str) -> list[str]:
+    """Every node-pool name explicitly targeted on `(location, cluster_name)`, or `[]`."""
+    pools: set[str] = set()
+    target_resources = insight.get("targetResources")
+    if isinstance(target_resources, list):
+        for resource in target_resources:
+            if not isinstance(resource, str):
+                continue
+            match = DIAGNOSIS_NODE_POOL_URI_RE.search(resource)
+            if match and match.group(2) == cluster_name and (not location or match.group(1) == location):
+                pools.add(match.group(3))
+    content = insight.get("content") if isinstance(insight.get("content"), dict) else {}
+    cluster_uri = content.get("clusterUri")
+    if isinstance(cluster_uri, str):
+        match = DIAGNOSIS_NODE_POOL_URI_RE.search(cluster_uri)
+        if match and match.group(2) == cluster_name and (not location or match.group(1) == location):
+            pools.add(match.group(3))
+    single_pool = str(content.get("nodePool") or content.get("nodePoolName") or "").strip()
+    if single_pool:
+        pools.add(single_pool)
+    target_pools = content.get("targetNodePools")
+    if isinstance(target_pools, list):
+        for item in target_pools:
+            if isinstance(item, dict):
+                name = str(item.get("nodePoolName") or item.get("name") or "").strip()
+                if name:
+                    pools.add(name)
+            elif isinstance(item, str) and item.strip():
+                pools.add(item.strip())
+    return sorted(pools)
+
+
+def diagnosis_insight_matches_cluster(insight: dict, location: str, cluster_name: str) -> bool:
+    """Whether `insight` targets `(location, cluster_name)`."""
+    if not cluster_name:
+        return False
+    pairs = _diagnosis_insight_clusters(insight)
+    return (location, cluster_name) in pairs or ("", cluster_name) in pairs
+
+
+def extract_cluster_diagnosis_insights(insights: list | None, location: str, cluster_name: str) -> list[dict]:
+    """Active webhook, deprecated-API, and node-pool DiagnosisInsights for one cluster.
+
+    Returns a deterministic list sorted by `(category, subtype, insight)` and
+    deduplicated by insight resource name.
+    """
+    if not isinstance(insights, list) or not cluster_name:
+        return []
+    seen: set[str] = set()
+    matched: list[dict] = []
+    for raw in insights:
+        category = classify_diagnosis_insight_category(raw)
+        if category is None or not diagnosis_insight_matches_cluster(raw, location, cluster_name):
+            continue
+        name = str(raw.get("name") or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        subtype = str(raw.get("insightSubtype") or "").strip()
+        severity = str(raw.get("severity") or "").strip()
+        description = readiness_rules.one_line(str(raw.get("description") or ""), DIAGNOSIS_INSIGHT_SUMMARY_MAX_CHARS)
+        raw_assoc = raw.get("associatedRecommendations")
+        associated = [
+            str(entry["recommendation"]).strip()
+            for entry in (raw_assoc if isinstance(raw_assoc, list) else [])
+            if isinstance(entry, dict) and str(entry.get("recommendation") or "").strip()
+        ]
+        item: dict[str, object] = {
+            "insight": name,
+            "subtype": subtype,
+            "category": category,
+        }
+        if severity:
+            item["severity"] = severity
+        if description:
+            item["description"] = description
+        if associated:
+            item["associated_recommendations"] = associated
+        node_pools = _diagnosis_insight_node_pools(raw, location, cluster_name)
+        if node_pools:
+            item["node_pools"] = node_pools
+        matched.append(item)
+    matched.sort(key=lambda item: (str(item.get("category") or ""), str(item.get("subtype") or ""), str(item.get("insight") or "")))
+    return matched
+
+
+def format_diagnosis_insight_note(insights: list[dict]) -> str | None:
+    """One-line summary of corroborating DiagnosisInsights for `readiness.note`."""
+    if not insights:
+        return None
+    parts = [
+        DIAGNOSIS_INSIGHT_NOTE_ITEM_FORMAT.format(
+            subtype=item.get("subtype") or item.get("category") or "",
+            category=item.get("category") or "",
+            name=item.get("insight") or "",
+        )
+        for item in insights
+    ]
+    return DIAGNOSIS_INSIGHT_NOTE_PREFIX + DIAGNOSIS_INSIGHT_NOTE_SEPARATOR.join(parts)

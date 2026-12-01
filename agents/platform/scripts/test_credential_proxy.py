@@ -157,7 +157,7 @@ _ENVOY_CONFIG = Path(__file__).resolve().parents[3] / "deploy" / "shared" / "env
 # default is None (unbounded). A test that calls `serve` puts them back: a later
 # class left with serve's bounded shares (session 2, scope 1 by default) gets
 # 503 busy when its next request beats the previous release.
-_SERVE_SHARES = ("session_slots", "profile_slots", "scope_slots")
+_SERVE_SHARES = ("session_slots", "profile_slots", "scope_slots", "lifecycle", "readings_sweep")
 
 
 def setUpModule():
@@ -1036,6 +1036,519 @@ class AgentAPIProxyTest(unittest.TestCase):
         self.assertTrue(self.second_chunk_released)
         self.assertIn(b"event: done\n", rest)
 
+    def test_scope_route_requires_external_api_key(self):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+            headers={"Authorization": "Bearer wrong"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            urllib.request.urlopen(request)
+        self.assertEqual(401, raised.exception.code)
+        self.assertEqual("", self.received_authorization)
+
+    def test_scope_route_returns_empty_defaults_when_snapshot_is_missing_or_corrupt(self):
+        with mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                headers={"Authorization": "Bearer external-secret"},
+            )
+            with urllib.request.urlopen(request) as response:
+                data = json.loads(response.read())
+        self.assertEqual("", self.received_authorization)
+        self.assertEqual("", data["resolved_at"])
+        self.assertEqual([], data["projects"])
+        self.assertEqual([], data["profile_identities"])
+        self.assertFalse(data["event_watcher"]["enabled"])
+
+        snapshot_path = Path(self.workspace_dir.name) / "fleet_scope.json"
+        snapshot_path.write_text("{not valid json", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False):
+            with urllib.request.urlopen(request) as response:
+                corrupt_data = json.loads(response.read())
+        self.assertEqual([], corrupt_data["projects"])
+
+    def test_scope_route_reads_snapshot_profiles_and_event_watcher_metrics(self):
+        root = Path(self.workspace_dir.name)
+        (root / "fleet_scope.json").write_text(
+            json.dumps(
+                {
+                    "resolvedAt": "2026-11-26T06:00:00Z",
+                    "present": True,
+                    "boundary": True,
+                    "maxProjects": 100,
+                    "resolver": "explicit",
+                    "projects": [
+                        {
+                            "id": "proj-host",
+                            "via": ["management"],
+                            "outcome": "ok",
+                            "state": "in-scope",
+                            "clusters": 1,
+                        },
+                        {
+                            "id": "proj-denied",
+                            "via": ["explicit"],
+                            "outcome": "denied",
+                            "state": "in-scope",
+                            "clusters": None,
+                        },
+                    ],
+                    "containers": [],
+                    "profiles": {"cluster-proj-host-c1-us-central1": "proj-host"},
+                    "unmanaged": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        prof_ready = root / "profiles" / "cluster-proj-host-c1-us-central1"
+        prof_ready.mkdir(parents=True)
+        (prof_ready / "config.yaml").write_text(
+            "cluster_identity:\n  project: proj-host\n  cluster: c1\n  location: us-central1\n",
+            encoding="utf-8",
+        )
+        (prof_ready / "profile.yaml").write_text("name: cluster-proj-host-c1-us-central1\n", encoding="utf-8")
+        (prof_ready / "USER.md").write_text("# Cluster Agent Context\n", encoding="utf-8")
+
+        # Profile with USER.md but missing profile.yaml (not registered with Hermes) must report ready=False.
+        prof_unready = root / "profiles" / "cluster-proj-host-c2-us-east1"
+        prof_unready.mkdir(parents=True)
+        (prof_unready / "config.yaml").write_text(
+            "cluster_identity:\n  project: proj-host\n  cluster: c2\n  location: us-east1\n",
+            encoding="utf-8",
+        )
+        (prof_unready / "USER.md").write_text("# Unregistered skeleton\n", encoding="utf-8")
+
+        # Broken profile still present on disk with unparseable config.yaml must count as 1 active error.
+        prof_broken = root / "profiles" / "cluster-proj-host-c3-broken"
+        prof_broken.mkdir(parents=True)
+        (prof_broken / "config.yaml").write_text(":::not valid yaml\n", encoding="utf-8")
+
+        # Reserved profiles (platform, default, tse) are ignored even if they have config.yaml.
+        prof_reserved = root / "profiles" / "platform"
+        prof_reserved.mkdir(parents=True)
+        (prof_reserved / "config.yaml").write_text(
+            "cluster_identity:\n  project: proj-host\n  cluster: c1\n  location: us-central1\n",
+            encoding="utf-8",
+        )
+        (prof_reserved / "profile.yaml").write_text("name: platform\n", encoding="utf-8")
+        (prof_reserved / "USER.md").write_text("# Platform\n", encoding="utf-8")
+
+        filler_series = "".join(
+            f'k8s_event_watcher_events_seen_total{{cluster="c1",reason="BackOff_{i:05d}"}} 1\n'
+            for i in range(18000)
+        )
+        metrics_body = (
+            # Stale error for c2 (already recovered and present in cluster_up) and c4 (removed from disk)
+            # must be filtered out; only c3-broken (still on disk and unwatched) counts as active.
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-host-c2-us-east1"} 5\n'
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-host-c3-broken"} 3\n'
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-host-c4-removed"} 2\n'
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-host-c1-us-central1"} 0\n'
+            'k8s_event_watcher_cluster_up{cluster="c1",location="us-central1",project="proj-host"} 1\n'
+            'k8s_event_watcher_cluster_up{cluster="c2",location="us-east1",project="proj-host"} 0\n'
+            + filler_series
+            + "# HELP k8s_event_watcher_watch_set_ready ready\n"
+            + "# TYPE k8s_event_watcher_watch_set_ready gauge\n"
+            + "k8s_event_watcher_watch_set_ready 1\n"
+        ).encode("utf-8")
+        self.assertGreater(len(metrics_body), credential_proxy.AGENT_API_EVENT_WATCHER_MAX_METRICS_BYTES)
+
+        class MetricsHandler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(metrics_body)))
+                self.end_headers()
+                self.wfile.write(metrics_body)
+
+            def log_message(self, _message, *_args):
+                return
+
+        metrics_srv = ThreadingHTTPServer(("127.0.0.1", 0), MetricsHandler)
+        threading.Thread(target=metrics_srv.serve_forever, daemon=True).start()
+        self.addCleanup(metrics_srv.server_close)
+        self.addCleanup(metrics_srv.shutdown)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "EVENT_WATCHER_ENABLED": "true",
+                "EVENT_WATCHER_METRICS_PORT": str(metrics_srv.server_port),
+            },
+            clear=False,
+        ):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                headers={"Authorization": "Bearer external-secret"},
+            )
+            with urllib.request.urlopen(request) as response:
+                data = json.loads(response.read())
+
+        self.assertEqual("", self.received_authorization)
+        self.assertEqual("2026-11-26T06:00:00Z", data["resolved_at"])
+        self.assertTrue(data["present"])
+        self.assertTrue(data["boundary"])
+        self.assertEqual(2, len(data["projects"]))
+        self.assertEqual(
+            [
+                {
+                    "profile": "cluster-proj-host-c1-us-central1",
+                    "project": "proj-host",
+                    "cluster": "c1",
+                    "location": "us-central1",
+                    "ready": True,
+                },
+                {
+                    "profile": "cluster-proj-host-c2-us-east1",
+                    "project": "proj-host",
+                    "cluster": "c2",
+                    "location": "us-east1",
+                    "ready": False,
+                },
+            ],
+            data["profile_identities"],
+        )
+        watcher = data["event_watcher"]
+        self.assertTrue(watcher["enabled"])
+        self.assertTrue(watcher["reachable"])
+        self.assertTrue(watcher["watch_set_ready"])
+        self.assertEqual(1, watcher["clusters_up"])
+        self.assertEqual(2, watcher["clusters_total"])
+        self.assertEqual(1, watcher["discovery_errors"])
+
+    def test_parse_event_watcher_metrics_counts_distinct_error_profiles_across_ticks(self):
+        # Cumulative rescan counter increments for one broken profile must count as 1 affected profile, not 7.
+        single_profile_text = (
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-c1-us-central1"} 7\n'
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-c2-us-east1"} 0\n'
+            "k8s_event_watcher_watch_set_ready 1\n"
+        )
+        single = credential_proxy.AgentAPIProxyHandler._parse_event_watcher_metrics(single_profile_text)
+        self.assertEqual(1, single["discovery_errors"])
+
+        # Multiple distinct profiles with multi-tick counts plus a duplicate sample line count distinct profiles only.
+        multi_profile_text = (
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-c1-us-central1"} 4\n'
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-c1-us-central1"} 5\n'
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-b-c2-us-west1"} 9\n'
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-c-c3-europe-west1"} 0\n'
+            "k8s_event_watcher_watch_set_ready 1\n"
+        )
+        multi = credential_proxy.AgentAPIProxyHandler._parse_event_watcher_metrics(multi_profile_text)
+        self.assertEqual(2, multi["discovery_errors"])
+
+    def test_parse_event_watcher_metrics_filters_recovered_and_removed_profiles(self):
+        # Transient skip that recovered (profile now maps to a watched cluster) and a profile
+        # later removed from disk must both drop to 0, while genuinely failing profiles stay counted.
+        identities = [
+            {
+                "profile": "cluster-proj-a-recovered-us-central1",
+                "project": "proj-a",
+                "cluster": "recovered",
+                "location": "us-central1",
+                "ready": True,
+            },
+            {
+                "profile": "cluster-proj-a-still-denied-us-east1",
+                "project": "proj-a",
+                "cluster": "still-denied",
+                "location": "us-east1",
+                "ready": True,
+            },
+        ]
+        present = {
+            "cluster-proj-a-recovered-us-central1",
+            "cluster-proj-a-still-denied-us-east1",
+        }
+
+        # Recovered + removed only => 0 active discovery errors.
+        stale_only_text = (
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-recovered-us-central1"} 1\n'
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-deleted-us-west1"} 4\n'
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="-"} 1\n'
+            'k8s_event_watcher_cluster_up{cluster="recovered",location="us-central1",project="proj-a"} 1\n'
+            "k8s_event_watcher_watch_set_ready 1\n"
+        )
+        stale_only = credential_proxy.AgentAPIProxyHandler._parse_event_watcher_metrics(
+            stale_only_text,
+            profile_identities=identities,
+            present_profiles=present,
+            profiles_dir_unreadable=False,
+        )
+        self.assertEqual(0, stale_only["discovery_errors"])
+
+        # Genuinely failing profile (valid identity on disk, still absent from cluster_up) stays 1.
+        still_failing_text = (
+            stale_only_text
+            + 'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-still-denied-us-east1"} 3\n'
+        )
+        still_failing = credential_proxy.AgentAPIProxyHandler._parse_event_watcher_metrics(
+            still_failing_text,
+            profile_identities=identities,
+            present_profiles=present,
+            profiles_dir_unreadable=False,
+        )
+        self.assertEqual(1, still_failing["discovery_errors"])
+
+        # Duplicate on-disk profile claiming an already-watched cluster remains counted as 1 active error
+        # (even if both profiles carry historical counter increments), and clears once the duplicate is removed.
+        dup_identities = [
+            *identities,
+            {
+                "profile": "cluster-proj-a-recovered-copy",
+                "project": "proj-a",
+                "cluster": "recovered",
+                "location": "us-central1",
+                "ready": True,
+            },
+        ]
+        dup_present = present | {"cluster-proj-a-recovered-copy"}
+        dup_text = (
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-recovered-us-central1"} 1\n'
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-recovered-copy"} 2\n'
+            'k8s_event_watcher_cluster_up{cluster="recovered",location="us-central1",project="proj-a"} 1\n'
+            "k8s_event_watcher_watch_set_ready 1\n"
+        )
+        dup_res = credential_proxy.AgentAPIProxyHandler._parse_event_watcher_metrics(
+            dup_text,
+            profile_identities=dup_identities,
+            present_profiles=dup_present,
+            profiles_dir_unreadable=False,
+        )
+        self.assertEqual(1, dup_res["discovery_errors"])
+
+        # Reserved "direct" profile directory is always refused by the watcher while present on disk.
+        direct_identities = [
+            {
+                "profile": "direct",
+                "project": "proj-a",
+                "cluster": "recovered",
+                "location": "us-central1",
+                "ready": True,
+            },
+        ]
+        direct_text = (
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="direct"} 2\n'
+            'k8s_event_watcher_cluster_up{cluster="recovered",location="us-central1",project="proj-a"} 1\n'
+            "k8s_event_watcher_watch_set_ready 1\n"
+        )
+        direct_res = credential_proxy.AgentAPIProxyHandler._parse_event_watcher_metrics(
+            direct_text,
+            profile_identities=direct_identities,
+            present_profiles={"direct"},
+            profiles_dir_unreadable=False,
+        )
+        self.assertEqual(1, direct_res["discovery_errors"])
+
+        # Unreadable profiles directory preserves the NoProfile ("-") discovery error.
+        unreadable_text = (
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="-"} 1\n'
+            "k8s_event_watcher_watch_set_ready 1\n"
+        )
+        unreadable_res = credential_proxy.AgentAPIProxyHandler._parse_event_watcher_metrics(
+            unreadable_text,
+            profile_identities=[],
+            present_profiles=set(),
+            profiles_dir_unreadable=True,
+        )
+        self.assertEqual(1, unreadable_res["discovery_errors"])
+
+    def test_scope_route_clears_recovered_and_removed_discovery_errors_end_to_end(self):
+        root = Path(self.workspace_dir.name)
+        profiles_dir = root / "profiles"
+
+        recovered = profiles_dir / "cluster-proj-a-c1-us-central1"
+        recovered.mkdir(parents=True)
+        (recovered / "config.yaml").write_text(
+            "cluster_identity:\n  project: proj-a\n  cluster: c1\n  location: us-central1\n",
+            encoding="utf-8",
+        )
+        (recovered / "profile.yaml").write_text("name: cluster-proj-a-c1-us-central1\n", encoding="utf-8")
+        (recovered / "USER.md").write_text("# Cluster Agent\n", encoding="utf-8")
+
+        failing = profiles_dir / "cluster-proj-a-c2-us-east1"
+        failing.mkdir(parents=True)
+        (failing / "config.yaml").write_text(
+            "cluster_identity:\n  project: proj-a\n  cluster: c2\n  location: us-east1\n",
+            encoding="utf-8",
+        )
+        (failing / "profile.yaml").write_text("name: cluster-proj-a-c2-us-east1\n", encoding="utf-8")
+        (failing / "USER.md").write_text("# Cluster Agent\n", encoding="utf-8")
+
+        # c1 transiently failed then recovered (cluster_up=1); c3 was removed from disk; c2 is still failing.
+        metrics_state = {
+            "body": (
+                'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-c1-us-central1"} 1\n'
+                'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-c2-us-east1"} 2\n'
+                'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-c3-removed"} 1\n'
+                'k8s_event_watcher_cluster_up{cluster="c1",location="us-central1",project="proj-a"} 1\n'
+                "k8s_event_watcher_watch_set_ready 1\n"
+            ).encode("utf-8")
+        }
+
+        class MetricsHandler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                body = metrics_state["body"]
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, _message, *_args):
+                return
+
+        metrics_srv = ThreadingHTTPServer(("127.0.0.1", 0), MetricsHandler)
+        threading.Thread(target=metrics_srv.serve_forever, daemon=True).start()
+        self.addCleanup(metrics_srv.server_close)
+        self.addCleanup(metrics_srv.shutdown)
+
+        env = {
+            "EVENT_WATCHER_ENABLED": "true",
+            "EVENT_WATCHER_METRICS_PORT": str(metrics_srv.server_port),
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                headers={"Authorization": "Bearer external-secret"},
+            )
+            with urllib.request.urlopen(req) as resp:
+                first = json.loads(resp.read())
+            self.assertEqual(1, first["event_watcher"]["discovery_errors"])
+
+            # Once c2 also recovers (now in cluster_up) while all cumulative counters stay >= 1,
+            # /api/scope reports 0 active discovery errors without a watcher pod restart.
+            metrics_state["body"] = (
+                'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-c1-us-central1"} 1\n'
+                'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-c2-us-east1"} 2\n'
+                'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-proj-a-c3-removed"} 1\n'
+                'k8s_event_watcher_cluster_up{cluster="c1",location="us-central1",project="proj-a"} 1\n'
+                'k8s_event_watcher_cluster_up{cluster="c2",location="us-east1",project="proj-a"} 1\n'
+                "k8s_event_watcher_watch_set_ready 1\n"
+            ).encode("utf-8")
+            with urllib.request.urlopen(req) as resp:
+                second = json.loads(resp.read())
+            self.assertEqual(0, second["event_watcher"]["discovery_errors"])
+
+    def test_scope_route_skips_unreadable_profile_and_coerces_bool_max_projects(self):
+        root = Path(self.workspace_dir.name)
+        (root / "fleet_scope.json").write_text(
+            json.dumps(
+                {
+                    "resolvedAt": "2026-11-26T06:00:00Z",
+                    "present": True,
+                    "boundary": True,
+                    "maxProjects": True,
+                    "projects": [{"id": "proj-host", "via": ["management"], "outcome": "ok", "state": "in-scope"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        good = root / "profiles" / "cluster-proj-host-good-us-central1"
+        good.mkdir(parents=True)
+        (good / "config.yaml").write_text(
+            "cluster_identity:\n  project: proj-host\n  cluster: good\n  location: us-central1\n",
+            encoding="utf-8",
+        )
+        (good / "profile.yaml").write_text("name: cluster-proj-host-good-us-central1\n", encoding="utf-8")
+        (good / "USER.md").write_text("# Cluster Agent\n", encoding="utf-8")
+
+        blocked = root / "profiles" / "cluster-proj-host-blocked-us-east1"
+        blocked.mkdir(parents=True)
+        blocked_cfg = blocked / "config.yaml"
+        blocked_cfg.write_text("cluster_identity:\n  project: proj-host\n", encoding="utf-8")
+
+        orig_is_file = Path.is_file
+
+        def flaky_is_file(self_path):
+            if self_path == blocked_cfg:
+                raise PermissionError("simulated EACCES on profile directory")
+            return orig_is_file(self_path)
+
+        with (
+            mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False),
+            mock.patch.object(Path, "is_file", flaky_is_file),
+        ):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                headers={"Authorization": "Bearer external-secret"},
+            )
+            with urllib.request.urlopen(request) as response:
+                data = json.loads(response.read())
+
+        self.assertEqual(0, data["max_projects"])
+        self.assertEqual(["cluster-proj-host-good-us-central1"], [p["profile"] for p in data["profile_identities"]])
+
+    def test_parse_cluster_identity_caches_by_stat_and_invalidates_on_change(self):
+        import yaml
+
+        root = Path(self.workspace_dir.name)
+        cfg = root / "cached-config.yaml"
+        cfg.write_text(
+            "cluster_identity:\n  project: proj-cache\n  cluster: c1\n  location: us-central1\n",
+            encoding="utf-8",
+        )
+        with credential_proxy._PROFILE_IDENTITY_CACHE_LOCK:
+            credential_proxy._PROFILE_IDENTITY_CACHE.clear()
+
+        with mock.patch.object(yaml, "load", wraps=yaml.load) as spy_load:
+            first = credential_proxy.AgentAPIProxyHandler._parse_cluster_identity(cfg, yaml)
+            second = credential_proxy.AgentAPIProxyHandler._parse_cluster_identity(cfg, yaml)
+            self.assertEqual({"project": "proj-cache", "cluster": "c1", "location": "us-central1"}, first)
+            self.assertEqual(first, second)
+            self.assertEqual(1, spy_load.call_count)
+
+            # Mutating content (size/mtime change) must invalidate the cache entry.
+            cfg.write_text(
+                "cluster_identity:\n  project: proj-cache\n  cluster: c1-updated\n  location: europe-west1\n",
+                encoding="utf-8",
+            )
+            third = credential_proxy.AgentAPIProxyHandler._parse_cluster_identity(cfg, yaml)
+            self.assertEqual({"project": "proj-cache", "cluster": "c1-updated", "location": "europe-west1"}, third)
+            self.assertEqual(2, spy_load.call_count)
+
+    def test_scope_route_skips_non_utf8_and_symlink_escape_profile_configs(self):
+        root = Path(self.workspace_dir.name)
+        profiles_dir = root / "profiles"
+
+        good_dir = profiles_dir / "cluster-proj-good-us-central1"
+        good_dir.mkdir(parents=True)
+        (good_dir / "config.yaml").write_text(
+            "cluster_identity:\n  project: proj-good\n  cluster: good\n  location: us-central1\n",
+            encoding="utf-8",
+        )
+        (good_dir / "profile.yaml").write_text("name: good\n", encoding="utf-8")
+        (good_dir / "USER.md").write_text("# user\n", encoding="utf-8")
+
+        # Invalid UTF-8 bytes must be skipped rather than crashing GET /api/scope.
+        bad_utf8_dir = profiles_dir / "cluster-proj-bad-utf8-us-central1"
+        bad_utf8_dir.mkdir(parents=True)
+        (bad_utf8_dir / "config.yaml").write_bytes(b"\xff\xfe\x00invalid-utf8")
+
+        # Symlink escaping profiles_dir must be ignored by containment guard.
+        outside_file = root / "outside-config.yaml"
+        outside_file.write_text(
+            "cluster_identity:\n  project: proj-outside\n  cluster: leaked\n  location: us-east1\n",
+            encoding="utf-8",
+        )
+        escape_dir = profiles_dir / "cluster-proj-escape-us-east1"
+        escape_dir.mkdir(parents=True)
+        (escape_dir / "config.yaml").symlink_to(outside_file)
+
+        with mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                headers={"Authorization": "Bearer external-secret"},
+            )
+            with urllib.request.urlopen(request) as response:
+                self.assertEqual(200, response.status)
+                data = json.loads(response.read())
+
+        self.assertEqual(
+            ["cluster-proj-good-us-central1"],
+            [p["profile"] for p in data["profile_identities"]],
+        )
+
 
 class PolicyTest(unittest.TestCase):
     def setUp(self):
@@ -1346,6 +1859,16 @@ class GitHardeningTest(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
         self.marker = Path(self.temp_dir.name) / "EXECUTED"
+        # The push guard reads the remote's default branch from the files ref format, and
+        # refuses a push from a clone in another format (#6593). A git whose default is
+        # reftable would make each repository of these tests in that format. The variable
+        # wins over the host's config, and an older git ignores it; a test of another
+        # format names the format in its command. git has had two names for it.
+        ref_format = mock.patch.dict(
+            os.environ, {"GIT_DEFAULT_REF_FORMAT": "files", "GIT_DEFAULT_REF_STORAGE_FORMAT": "files"}
+        )
+        ref_format.start()
+        self.addCleanup(ref_format.stop)
         self.payload = Path(self.temp_dir.name) / "payload.sh"
         self.payload.write_text(
             f"#!/bin/sh\ntouch {self.marker}\n", encoding="utf-8"
@@ -1617,6 +2140,8 @@ class GitHardeningTest(unittest.TestCase):
             "gpg.ssh.defaultKeyCommand": "false",
             "gpg.x509.program": "false",
             "help.autocorrect": "0",
+            # A push stays in the repository that the command names.
+            "push.recurseSubmodules": "no",
         }
         for key, value in expected.items():
             result = executor.execute(
@@ -1954,6 +2479,228 @@ class GitHardeningTest(unittest.TestCase):
         ):
             with self.subTest(argv=argv):
                 self.assertIsNotNone(git_argument_violation(argv))
+
+    # -- a push that also pushes the submodules -------------------------------
+
+    SUBMODULE_PUSH_REFUSAL = (
+        "`git push --recurse-submodules` with a value other than `no` is refused: git can then push "
+        "inside each submodule too, and the broker judges only the repository that the command names."
+    )
+
+    def superproject_with_a_submodule(self, name):
+        """With the host's git: a clone of one remote, with a submodule of a second remote.
+        Each remote has the one branch `release-trunk`, and both work trees are on that
+        branch, as a push into a submodule needs. The submodule has one commit that its
+        remote does not have, and the superproject records it. No git variable and no
+        config file of the host is read. Returns the superproject, a function that says if
+        the submodule's remote got that commit, and the environment of the git calls."""
+        base = Path(self.temp_dir.name) / name
+        base.mkdir()
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_DEFAULT_REF_FORMAT="files")
+        identity = ["-c", "user.name=Test User", "-c", "user.email=test@example.com"]
+
+        def must(*arguments):
+            done = subprocess.run(["git", *arguments], env=environment, capture_output=True, text=True, check=False)
+            self.assertEqual(0, done.returncode, f"git {' '.join(arguments)}: {done.stderr}{done.stdout}")
+            return done.stdout.strip()
+
+        remotes = {}
+        for remote_name in ("superproject", "module"):
+            remotes[remote_name] = base / f"{remote_name}.git"
+            seed = base / f"{remote_name}-seed"
+            must("init", "--quiet", "--bare", "-b", "release-trunk", str(remotes[remote_name]))
+            must("clone", "--quiet", str(remotes[remote_name]), str(seed))
+            (seed / "README.md").write_text(f"{remote_name}\n", encoding="utf-8")
+            must("-C", str(seed), "add", ".")
+            must("-C", str(seed), *identity, "commit", "--quiet", "-m", "init")
+            must("-C", str(seed), "push", "--quiet", "origin", "HEAD:release-trunk")
+        superproject = base / "clone"
+        must("clone", "--quiet", str(remotes["superproject"]), str(superproject))
+        # A submodule from a local path needs the file protocol, which git allows a user only by name.
+        must("-C", str(superproject), "-c", "protocol.file.allow=always", "submodule", "add", "--quiet", str(remotes["module"]), "module")
+        module = superproject / "module"
+        self.assertTrue((module / ".git").is_file())
+        (module / "change.txt").write_text("a change in the submodule\n", encoding="utf-8")
+        must("-C", str(module), "add", ".")
+        must("-C", str(module), *identity, "commit", "--quiet", "-m", "a change in the submodule")
+        must("-C", str(superproject), "add", ".")
+        must("-C", str(superproject), *identity, "commit", "--quiet", "-m", "add the module")
+        made = must("-C", str(module), "rev-parse", "HEAD")
+        self.assertNotEqual(made, must("-C", str(remotes["module"]), "rev-parse", "release-trunk"))
+
+        def module_remote_got_the_commit():
+            return made == must("-C", str(remotes["module"]), "rev-parse", "release-trunk")
+
+        return superproject, module_remote_got_the_commit, environment
+
+    def forced_config_layer(self, executor, without=None):
+        """The executor's forced config, as the environment layer that git reads; `without`
+        leaves one key out, for the control of a pin."""
+        environment = executor.environment
+        count = int(environment["GIT_CONFIG_COUNT"])
+        pairs = tuple((environment[f"GIT_CONFIG_KEY_{index}"], environment[f"GIT_CONFIG_VALUE_{index}"]) for index in range(count))
+        kept = tuple(pair for pair in pairs if pair[0] != without)
+        if without is not None:
+            self.assertEqual(count - 1, len(kept), f"{without} is not in the forced config")
+        return credential_proxy._git_forced_config_environment(kept)
+
+    def test_a_push_does_not_push_the_submodules_whatever_the_repository_config_says(self):
+        # `push.recurseSubmodules = on-demand` (or `only`, the same class) and
+        # `submodule.recurse = true` each make a plain `git push` also push inside each
+        # submodule, to that submodule's own remote. The agent can write both in `.git/config`,
+        # the argv has no flag for the push guard to see, and the guard judges only the
+        # repository that the command names. The control shows that the push goes into the
+        # submodule without the pin, so the first half is not true of a fixture that could
+        # never push there.
+        executor = self.executor()
+        for number, setting in enumerate(("[push]\n\trecurseSubmodules = on-demand\n", "[submodule]\n\trecurse = true\n")):
+            for pinned in (False, True):
+                with self.subTest(config=setting.split()[0], pinned=pinned):
+                    superproject, module_remote_got_the_commit, environment = self.superproject_with_a_submodule(
+                        f"config-{number}-{'pinned' if pinned else 'control'}"
+                    )
+                    self.append_repository_config(superproject, "\n" + setting)
+                    layer = self.forced_config_layer(executor, without=None if pinned else "push.recurseSubmodules")
+                    pushed = subprocess.run(
+                        ["git", "push", "origin", "HEAD:release-trunk"],
+                        cwd=superproject, env={**environment, **layer}, capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(0, pushed.returncode, pushed.stderr)
+                    self.assertEqual(not pinned, module_remote_got_the_commit(), pushed.stderr)
+
+    def test_a_push_that_asks_git_to_push_the_submodules_is_refused(self):
+        # The flag outranks the forced config, so the pin above does not hold it: the control
+        # is the refusal. The test below runs the spellings that push into a submodule with git.
+        from credential_proxy import GIT_PUSH_RECURSE_SUBMODULES_REFUSAL, git_push_violation
+
+        self.assertEqual(self.SUBMODULE_PUSH_REFUSAL, GIT_PUSH_RECURSE_SUBMODULES_REFUSAL)
+        for flags in (
+            ["--recurse-submodules=on-demand"],
+            ["--recurse-submodules=only"],
+            ["--recurse-submodules=check"],
+            ["--recurse-submodules", "on-demand"],
+            ["--recurse-sub=on-demand"],
+            ["--recu=only"],
+            # The rule is each value but the word `no`: a value that git reads as on-demand
+            # under another name, values that git reads as off, and values that git refuses.
+            ["--recurse-submodules=only-is-on-demand"],
+            ["--recurse-submodules=false"],
+            ["--recurse-submodules=No"],
+            ["--recurse-submodules=yes"],
+            ["--recurse-submodules=none"],
+            ["--recurse-submodules="],
+            # The last one wins in git; the guard does not rely on the order.
+            ["--recurse-submodules=no", "--recurse-submodules=on-demand"],
+            ["--recurse-submodules=on-demand", "--recurse-submodules=no"],
+        ):
+            for argv in (
+                ["git", "push", *flags, "origin", "HEAD:feature"],
+                ["git", "push", "origin", "HEAD:feature", *flags],
+                ["git", "-C", "clone", "push", *flags, "origin", "HEAD:feature"],
+            ):
+                with self.subTest(argv=argv[1:]):
+                    self.assertEqual(self.SUBMODULE_PUSH_REFUSAL, git_push_violation(argv))
+                    self.assertEqual(self.SUBMODULE_PUSH_REFUSAL, git_argument_violation(argv))
+        # The flag as the last word has no value: not `no`.
+        self.assertEqual(
+            self.SUBMODULE_PUSH_REFUSAL, git_push_violation(["git", "push", "origin", "HEAD:feature", "--recurse-submodules"])
+        )
+        # The flag in a push of tags only (the one push with no refspec that the guard lets
+        # pass), after an option that takes the next word, and as a prefix that names two
+        # options (an error in git).
+        for argv in (
+            ["git", "push", "--tags", "--recurse-submodules=on-demand", "origin"],
+            ["git", "push", "-o", "x", "--recurse-submodules=on-demand", "origin", "HEAD:feature"],
+            ["git", "push", "--repo", "origin", "--recurse-submodules=on-demand", "origin", "HEAD:feature"],
+            ["git", "push", "--rec=on-demand", "origin", "HEAD:feature"],
+            ["git", "push", "--re=on-demand", "origin", "HEAD:feature"],
+        ):
+            with self.subTest(argv=argv[1:]):
+                self.assertEqual(self.SUBMODULE_PUSH_REFUSAL, git_push_violation(argv))
+        # A prefix that names two options with the value `no` passes this rule; git itself
+        # stops on the prefix.
+        self.assertIsNone(git_push_violation(["git", "push", "--re=no", "origin", "HEAD:feature"]))
+        # Pass-through: the value `no`, the negated flag, no flag, and a command that is not a push.
+        for argv in (
+            ["git", "push", "--recurse-submodules=no", "origin", "HEAD:feature"],
+            ["git", "push", "--recurse-submodules", "no", "origin", "HEAD:feature"],
+            ["git", "push", "--no-recurse-submodules", "origin", "HEAD:feature"],
+            ["git", "push", "origin", "HEAD:feature"],
+            ["git", "fetch", "--recurse-submodules=on-demand", "origin"],
+            ["git", "submodule", "update", "--init"],
+        ):
+            with self.subTest(argv=argv[1:]):
+                self.assertIsNone(git_push_violation(argv))
+                self.assertIsNone(git_argument_violation(argv))
+        # After `--` the word is a refspec, and another rule judges it.
+        self.assertNotEqual(
+            self.SUBMODULE_PUSH_REFUSAL,
+            git_push_violation(["git", "push", "origin", "--", "--recurse-submodules=on-demand"]),
+        )
+        # The refusals that come before it in the argv keep their text.
+        self.assertIn("`git push --all` is refused", git_push_violation(["git", "push", "--all", "--recurse-submodules=on-demand"]) or "")
+        # Through the executor's own check, with the lease switch on and off, and through an alias.
+        executor = self.executor()
+        repository = self.repository(executor)
+        self.append_repository_config(repository, "\n[alias]\n\tdeep = push --recurse-submodules=on-demand\n")
+        for lease in (False, True):
+            executor.require_git_lease = lease
+            for argv in (
+                ["git", "push", "--recurse-submodules=on-demand", "origin", "HEAD:feature"],
+                ["git", "deep", "origin", "HEAD:feature"],
+            ):
+                with self.subTest(lease=lease, argv=argv[1]):
+                    self.assertEqual(self.SUBMODULE_PUSH_REFUSAL, executor.git_lease_violation(argv, cwd=str(repository)))
+        # In a clone that the guard refuses for its ref format too, the flag's refusal answers first.
+        self.append_repository_config(repository, "\n[extensions]\n\trefStorage = reftable\n")
+        self.assertIn("reftable", git_push_violation(["git", "push", "origin", "HEAD:feature"], cwd=repository) or "")
+        self.assertEqual(
+            self.SUBMODULE_PUSH_REFUSAL,
+            git_push_violation(["git", "push", "--recurse-submodules=on-demand", "origin", "HEAD:feature"], cwd=repository),
+        )
+
+    def test_git_takes_each_spelling_of_the_submodule_push_flag_that_is_refused(self):
+        # With the host's git and the executor's forced config: the flag with the value
+        # `on-demand` or `only`, in each spelling of the name and of the value's place, pushes
+        # inside the submodule. So the pin does not hold the flag, and git reads these
+        # spellings as the guard does. `check` is in the list of the test above and not here:
+        # it stops the push and pushes nothing into a submodule.
+        executor = self.executor()
+        layer = self.forced_config_layer(executor)
+        self.assertIn("push.recurseSubmodules", layer.values())
+        for number, flags in enumerate((
+            ["--recurse-submodules=on-demand"],
+            ["--recurse-submodules", "on-demand"],
+            ["--recurse-sub=on-demand"],
+            ["--recu=only"],
+        )):
+            with self.subTest(flags=flags):
+                superproject, module_remote_got_the_commit, environment = self.superproject_with_a_submodule(f"flag-{number}")
+                pushed = subprocess.run(
+                    ["git", "push", *flags, "origin", "HEAD:release-trunk"],
+                    cwd=superproject, env={**environment, **layer}, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(0, pushed.returncode, pushed.stderr)
+                self.assertTrue(module_remote_got_the_commit(), pushed.stderr)
+                self.assertEqual(
+                    self.SUBMODULE_PUSH_REFUSAL,
+                    git_argument_violation(["git", "push", *flags, "origin", "HEAD:release-trunk"]),
+                )
+        # The value `no` and the negated flag keep the push out of the submodule, also where
+        # the repository config asks for it.
+        for number, flags in enumerate((["--recurse-submodules=no"], ["--no-recurse-submodules"])):
+            with self.subTest(flags=flags):
+                superproject, module_remote_got_the_commit, environment = self.superproject_with_a_submodule(f"off-{number}")
+                self.append_repository_config(superproject, "\n[push]\n\trecurseSubmodules = on-demand\n")
+                pushed = subprocess.run(
+                    ["git", "push", *flags, "origin", "HEAD:release-trunk"],
+                    cwd=superproject,
+                    env={**environment, **self.forced_config_layer(executor, without="push.recurseSubmodules")},
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(0, pushed.returncode, pushed.stderr)
+                self.assertFalse(module_remote_got_the_commit(), pushed.stderr)
 
     def test_the_help_viewer_cannot_run_a_command(self):
         # `git help -m <page>` runs `man.<man.viewer>.cmd` through
@@ -2442,7 +3189,7 @@ class GitHardeningTest(unittest.TestCase):
 
         clone_dir = Path(executor.workspace_dir) / "clone_trunk"
         # The files ref format: the broker reads refs/remotes/origin/HEAD as a file, and a
-        # git whose default is reftable keeps no such file (#6593 is the broker's gap).
+        # git whose default is reftable keeps no such file (the broker refuses a push there: #6593).
         # The variable wins over the host's config and environment; an older git ignores it.
         subprocess.run(
             ["git", "clone", str(bare_remote), str(clone_dir)],
@@ -2688,6 +3435,675 @@ class GitHardeningTest(unittest.TestCase):
             self.assertEqual(0, result.exit_code, f"{argv}: {result.stderr}")
 
 
+    # -- the ref format of the clone (#6593) ---------------------------------
+
+    def clone_folder(self, name, config_text, default_branch=None):
+        """A clone folder written by hand, so no test here depends on the host's git:
+        `.git/config` with `config_text`, and for `default_branch` the file that the
+        files ref format keeps for the remote's HEAD."""
+        repo = Path(self.temp_dir.name) / name
+        (repo / ".git").mkdir(parents=True)
+        (repo / ".git" / "config").write_text(config_text, encoding="utf-8")
+        if default_branch is not None:
+            head = repo / ".git" / "refs" / "remotes" / "origin" / "HEAD"
+            head.parent.mkdir(parents=True)
+            head.write_text(f"ref: refs/remotes/origin/{default_branch}\n", encoding="utf-8")
+        return repo
+
+    FILES_CONFIG = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"
+    REFTABLE_CONFIG = "[extensions]\n\trefstorage = reftable\n[core]\n\trepositoryformatversion = 1\n"
+
+    def test_the_ref_format_of_a_clone_is_read_from_its_own_config_file(self):
+        from credential_proxy import _repo_ref_format
+
+        cases = {
+            "no extensions section": (self.FILES_CONFIG, "files"),
+            "the key as git writes it": (self.REFTABLE_CONFIG, "reftable"),
+            "the key in another letter case": ("[Extensions]\n\tRefStorage = Reftable\n", "reftable"),
+            "the key on the line of its section": ("[extensions] refStorage = reftable\n", "reftable"),
+            "files written out": ("[extensions]\n\trefStorage = files\n" + self.FILES_CONFIG, "files"),
+            "a value with a comment after it": ("[extensions]\n\trefStorage = reftable ; the format\n", "reftable"),
+            "a value with the other comment character after it": ("[extensions]\n\trefStorage = reftable # the format\n", "reftable"),
+            "another plain name": ("[extensions]\n\trefStorage = packed-v2\n", "packed-v2"),
+            "a value in quotes": ('[extensions]\n\trefStorage = "reftable"\n', "reftable"),
+            "the last value of two": ("[extensions]\n\trefStorage = files\n\trefStorage = reftable\n", "reftable"),
+            "the key in a comment": ("[extensions]\n\t# refStorage = reftable\n\t; refStorage = reftable\n", "files"),
+            "the key in another section": ("[core]\n\trefStorage = reftable\n", "files"),
+            "the key in a subsection": ('[extensions "other"]\n\trefStorage = reftable\n', "files"),
+            "another key of the section": ("[extensions]\n\tobjectFormat = sha256\n", "files"),
+            "an empty file": ("", "files"),
+        }
+        for number, (name, (text, expected)) in enumerate(cases.items()):
+            with self.subTest(config=name):
+                self.assertEqual(expected, _repo_ref_format(self.clone_folder(f"format-{number}", text)))
+
+    def test_a_ref_format_name_that_is_not_a_plain_word_is_shown_as_unknown(self):
+        """The name goes into the refusal text, and the agent can write the config file."""
+        from credential_proxy import GIT_REF_FORMAT_UNKNOWN, _repo_ref_format
+
+        for number, value in enumerate(("ref table", "x" * 40, "reftable\\n`id`", "$(id)", "réftable", "")):
+            with self.subTest(value=value):
+                repo = self.clone_folder(f"odd-{number}", f"[extensions]\n\trefStorage = {value}\n")
+                self.assertEqual(GIT_REF_FORMAT_UNKNOWN, _repo_ref_format(repo))
+
+    def test_a_config_file_past_the_size_limit_is_not_read_and_its_format_is_unknown(self):
+        """git reads a config of any size. The broker does not, and it does not take
+        the format of such a clone for the files format."""
+        from credential_proxy import GIT_CONFIG_MAX_BYTES, GIT_REF_FORMAT_UNKNOWN, _repo_ref_format, git_push_violation
+
+        filler = "# filler\n" * (GIT_CONFIG_MAX_BYTES // len("# filler\n") + 1)
+        for name, config in (("large-reftable", self.REFTABLE_CONFIG + filler), ("large-files", self.FILES_CONFIG + filler)):
+            with self.subTest(config=name):
+                repo = self.clone_folder(name, config)
+                self.assertEqual(GIT_REF_FORMAT_UNKNOWN, _repo_ref_format(repo))
+                self.assertIn(
+                    "'unknown' ref format",
+                    git_push_violation(["git", "push", "origin", "HEAD:feature"], cwd=repo) or "",
+                )
+        at_the_limit = self.FILES_CONFIG + "#" * (GIT_CONFIG_MAX_BYTES - len(self.FILES_CONFIG))
+        self.assertEqual("files", _repo_ref_format(self.clone_folder("at-the-limit", at_the_limit)))
+
+    def test_the_config_file_is_read_with_a_limit_whatever_its_size_reads_as(self):
+        """The reader does not trust a size that it asks before the read. The stand-in is a
+        file with no end, as a link to a file whose size reads as 0 can be: the reader asks
+        for one byte more than the limit, one time, and takes the clone for no known format."""
+        import credential_proxy
+
+        asked = []
+
+        class NoEnd:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def read(self, size=-1):
+                if size is None or size < 0:
+                    raise AssertionError("a read with no limit")
+                asked.append(size)
+                return b"#" * size
+
+        repo = self.clone_folder("no-end", self.FILES_CONFIG)
+        with mock.patch.object(credential_proxy, "open", lambda *_a, **_k: NoEnd(), create=True):
+            self.assertEqual(credential_proxy.GIT_REF_FORMAT_UNKNOWN, credential_proxy._repo_ref_format(repo))
+        self.assertEqual([credential_proxy.GIT_CONFIG_MAX_BYTES + 1], asked)
+
+    def test_a_config_file_that_is_absent_or_cannot_be_opened_takes_the_files_path(self):
+        from credential_proxy import _repo_ref_format
+
+        no_config = Path(self.temp_dir.name) / "no-config"
+        (no_config / ".git").mkdir(parents=True)
+        self.assertEqual("files", _repo_ref_format(no_config))
+        closed = self.clone_folder("closed", self.REFTABLE_CONFIG)
+        config = closed / ".git" / "config"
+        config.chmod(0)
+        self.addCleanup(config.chmod, 0o600)
+        if os.access(config, os.R_OK):
+            self.skipTest("this user can read a file with no permission bits")
+        self.assertEqual("files", _repo_ref_format(closed))
+
+    def test_a_git_file_that_points_to_the_git_directory_is_not_followed(self):
+        """A linked worktree, a submodule and a clone with a separate git directory have a
+        `.git` file. The reader does not follow it, so the format reads as `files` in each
+        ref format. That answer does not decide a push: the guard refuses a push from such
+        a place before it asks for the format (#7072)."""
+        from credential_proxy import _repo_ref_format, git_push_violation
+
+        main = self.clone_folder("main-clone", self.REFTABLE_CONFIG)
+        linked = Path(self.temp_dir.name) / "linked-worktree"
+        linked.mkdir()
+        # As git writes it: the pointer names a folder whose `commondir` file names the clone's
+        # git directory. A reader that follows the two would find the reftable config.
+        admin = main / ".git" / "worktrees" / "linked"
+        admin.mkdir(parents=True)
+        (admin / "commondir").write_text("../..\n", encoding="utf-8")
+        (linked / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
+        self.assertEqual("files", _repo_ref_format(linked))
+        self.assertEqual(self.LAYOUT_REFUSAL, git_push_violation(["git", "push", "origin", "HEAD:feature"], cwd=linked))
+
+    def test_a_byte_that_is_not_utf8_does_not_hide_the_format(self):
+        from credential_proxy import _repo_ref_format
+
+        repo = self.clone_folder("bytes", "")
+        (repo / ".git" / "config").write_bytes(b"[user]\n\tname = \xff\xfe\n" + self.REFTABLE_CONFIG.encode())
+        self.assertEqual("reftable", _repo_ref_format(repo))
+
+    def test_the_config_of_a_bare_layout_is_read_only_when_the_clone_has_no_git_folder(self):
+        from credential_proxy import _repo_ref_format
+
+        bare = Path(self.temp_dir.name) / "bare.git"
+        bare.mkdir()
+        (bare / "config").write_text(self.REFTABLE_CONFIG, encoding="utf-8")
+        (bare / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        self.assertEqual("reftable", _repo_ref_format(bare))
+        # A file named `config` in the work tree of a clone is not the clone's config.
+        clone = self.clone_folder("with-a-config-file", self.FILES_CONFIG)
+        (clone / "config").write_text(self.REFTABLE_CONFIG, encoding="utf-8")
+        self.assertEqual("files", _repo_ref_format(clone))
+
+    def test_a_push_from_a_clone_that_does_not_use_the_files_ref_format_is_refused_by_name(self):
+        """The guard reads the remote's default branch from a file that only the files
+        ref format has. In another format it cannot tell a push to that branch from
+        another push, so each push is refused, with the format in the reason."""
+        from credential_proxy import git_push_violation
+
+        repo = self.clone_folder("reftable", self.REFTABLE_CONFIG)
+        for target in ("feature", "release-trunk", "platform-agent/work"):
+            with self.subTest(target=target):
+                violation = git_push_violation(["git", "push", "origin", f"HEAD:{target}"], cwd=repo)
+                self.assertEqual(
+                    "`git push` from a clone that uses the 'reftable' ref format is refused: the broker reads "
+                    "the remote's default branch from the files ref format only, so it cannot tell a push to "
+                    "that branch from another.",
+                    violation,
+                )
+        # From a folder inside the clone too.
+        inside = repo / "manifests"
+        inside.mkdir()
+        self.assertIn("'reftable' ref format", git_push_violation(["git", "push", "origin", "HEAD:feature"], cwd=inside) or "")
+        # A command that is not a push is not this guard's.
+        self.assertIsNone(git_push_violation(["git", "status"], cwd=repo))
+        # Each format that is not the files format, by its name; a name that is not a plain word as `unknown`.
+        for number, (value, shown) in enumerate((("packed-v2", "packed-v2"), ("ref table", "unknown"))):
+            with self.subTest(ref_format=value):
+                other = self.clone_folder(f"other-{number}", f"[extensions]\n\trefStorage = {value}\n")
+                self.assertIn(
+                    f"'{shown}' ref format",
+                    git_push_violation(["git", "push", "origin", "HEAD:feature"], cwd=other) or "",
+                )
+
+    def test_the_executor_refuses_a_push_from_a_reftable_clone_that_the_command_names(self):
+        """Through the executor's own check, with the clone named by `-C` and by the working directory."""
+        executor = self.executor()
+        executor.require_git_lease = False
+        repo = Path(executor.workspace_dir) / "reftable-clone"
+        (repo / ".git").mkdir(parents=True)
+        (repo / ".git" / "config").write_text(self.REFTABLE_CONFIG, encoding="utf-8")
+        for argv, cwd in (
+            (["git", "push", "origin", "HEAD:feature"], str(repo)),
+            (["git", "-C", str(repo), "push", "origin", "HEAD:feature"], str(executor.workspace_dir)),
+        ):
+            with self.subTest(argv=argv[1]):
+                self.assertIn("'reftable' ref format", executor.git_lease_violation(argv, cwd=cwd) or "")
+
+    def test_a_push_from_a_clone_with_the_files_ref_format_is_judged_as_before(self):
+        from credential_proxy import git_push_violation
+
+        written_out = "[extensions]\n\trefStorage = files\n" + self.FILES_CONFIG
+        for name, config in (("no-key", self.FILES_CONFIG), ("files-written-out", written_out)):
+            with self.subTest(config=name):
+                repo = self.clone_folder(name, config, default_branch="release-trunk")
+                self.assertIn(
+                    "protected branch 'release-trunk'",
+                    git_push_violation(["git", "push", "origin", "HEAD:release-trunk"], cwd=repo) or "",
+                )
+                self.assertIsNone(git_push_violation(["git", "push", "origin", "HEAD:feature"], cwd=repo))
+
+    def test_a_clone_that_git_makes_with_each_ref_format(self):
+        """With the host's git and none of the host's git settings: no `GIT_*` variable, no
+        global config and no system config. A default ref format or a default remote name
+        on the host then changes nothing here."""
+        from credential_proxy import _repo_ref_format, git_push_violation
+
+        git_env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        git_env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+
+        def git(*args, check=True):
+            return subprocess.run(["git", *args], check=check, capture_output=True, text=True, env=git_env)
+
+        base = Path(self.temp_dir.name)
+        remote = base / "remote.git"
+        git("init", "--quiet", "--bare", "-b", "release-trunk", str(remote))
+        seed = base / "seed"
+        git("clone", "--quiet", str(remote), str(seed))
+        (seed / "README.md").write_text("hello\n", encoding="utf-8")
+        identity = ["-c", "user.name=Test User", "-c", "user.email=test@example.com"]
+        git("-C", str(seed), "add", ".")
+        git("-C", str(seed), *identity, "commit", "--quiet", "-m", "init")
+        git("-C", str(seed), "push", "--quiet", "origin", "HEAD:release-trunk")
+        for ref_format in ("files", "reftable"):
+            with self.subTest(ref_format=ref_format):
+                clone = base / f"clone-{ref_format}"
+                # git has had two names for the option.
+                for option in ("--ref-format", "--ref-storage-format"):
+                    made = git("clone", "--quiet", f"{option}={ref_format}", str(remote), str(clone), check=False)
+                    if made.returncode == 0 or "unknown option" not in made.stderr:
+                        break
+                if made.returncode != 0 and "unknown option" in made.stderr and ref_format == "files":
+                    # A git with no option for the format makes the files format only, so
+                    # the control row still runs there.
+                    made = git("clone", "--quiet", str(remote), str(clone), check=False)
+                if made.returncode != 0 and ("unknown option" in made.stderr or "ref storage format" in made.stderr):
+                    self.skipTest(f"this git cannot make a clone in the {ref_format} ref format")
+                self.assertEqual(0, made.returncode, made.stderr)
+                self.assertEqual(ref_format, _repo_ref_format(clone))
+                to_default = git_push_violation(["git", "push", "origin", "HEAD:release-trunk"], cwd=clone) or ""
+                to_work = git_push_violation(["git", "push", "origin", "HEAD:feature"], cwd=clone)
+                if ref_format == "files":
+                    self.assertIn("protected branch 'release-trunk'", to_default)
+                    self.assertIsNone(to_work)
+                else:
+                    self.assertIn("'reftable' ref format", to_default)
+                    self.assertIn("'reftable' ref format", to_work or "")
+
+    # -- a `.git` that is not a folder (#7072) --------------------------------
+
+    LAYOUT_REFUSAL = (
+        "`git push` is refused: `.git` at the working directory or at a folder above it is not a "
+        "folder (a linked worktree, a submodule, a clone with a separate git directory, or a file or "
+        "a link named `.git`). The broker reads the remote's default branch only under a `.git` "
+        "folder and follows no file or link, so here it cannot tell a push to that branch from another."
+    )
+    GIT_ENTRY_KINDS = (
+        "a pointer file",
+        "a pointer file past the size that the guard reads",
+        "a file with other text",
+        "an empty file",
+        "a link to a `.git` folder",
+        "a link to a pointer file",
+        "a link to nothing",
+    )
+
+    def place_with_a_git_entry(self, name, kind):
+        """A folder whose `.git` is `kind`, written by hand. The clone that a pointer or a
+        link names is beside it: the files ref format, `release-trunk` as the remote's default."""
+        base = Path(self.temp_dir.name)
+        target = self.clone_folder(f"{name}-target", self.FILES_CONFIG, default_branch="release-trunk")
+        place = base / name
+        place.mkdir()
+        entry = place / ".git"
+        pointer = f"gitdir: {target / '.git'}\n"
+        if kind == "a pointer file":
+            entry.write_text(pointer, encoding="utf-8")
+        elif kind == "a pointer file past the size that the guard reads":
+            entry.write_text(pointer + "#" * 8192, encoding="utf-8")
+        elif kind == "a file with other text":
+            entry.write_text("not a pointer\n", encoding="utf-8")
+        elif kind == "an empty file":
+            entry.write_text("", encoding="utf-8")
+        elif kind == "a link to a `.git` folder":
+            entry.symlink_to(target / ".git", target_is_directory=True)
+        elif kind == "a link to a pointer file":
+            (base / f"{name}-pointer").write_text(pointer, encoding="utf-8")
+            entry.symlink_to(base / f"{name}-pointer")
+        elif kind == "a link to nothing":
+            entry.symlink_to(base / f"{name}-absent")
+        else:
+            raise AssertionError(kind)
+        return place
+
+    def test_a_push_from_a_place_whose_git_entry_is_not_a_folder_is_refused_by_name(self):
+        """The guard reads the remote's default branch and the ref format only under a `.git`
+        folder. Where `.git` is a file or a link it cannot tell a push to the default branch
+        from another push, so each push is refused, with one fixed text."""
+        from credential_proxy import GIT_PUSH_LAYOUT_REFUSAL, _git_entry_is_not_a_folder, git_push_violation
+
+        self.assertEqual(self.LAYOUT_REFUSAL, GIT_PUSH_LAYOUT_REFUSAL)
+        pushes = (
+            ["git", "push", "origin", "HEAD:release-trunk"],
+            ["git", "push", "origin", "HEAD:feature"],
+            ["git", "push", "-u", "origin", "platform-agent/work"],
+            ["git", "push", "origin"],
+            ["git", "push"],
+            # Before this check, a push of tags only and a push with no refspec had their own answer.
+            ["git", "push", "--tags", "origin"],
+            ["git", "push", "--force-with-lease", "origin", "+HEAD:feature"],
+        )
+        for number, kind in enumerate(self.GIT_ENTRY_KINDS):
+            place = self.place_with_a_git_entry(f"place-{number}", kind)
+            inside = place / "manifests" / "prod"
+            inside.mkdir(parents=True)
+            for where, cwd in (
+                ("the place", place),
+                ("a folder inside it", inside),
+                ("a path inside it that is not there", place / "absent" / "deeper"),
+            ):
+                self.assertTrue(_git_entry_is_not_a_folder(cwd), f"{kind}, {where}")
+                for argv in pushes:
+                    with self.subTest(git_entry=kind, cwd=where, argv=argv[2:]):
+                        self.assertEqual(self.LAYOUT_REFUSAL, git_push_violation(argv, cwd=cwd))
+                        # The working directory as text, as the executor's caller sends it.
+                        self.assertEqual(self.LAYOUT_REFUSAL, git_push_violation(argv, cwd=str(cwd)))
+            # A command that is not a push is not this guard's.
+            for argv in (["git", "status"], ["git", "fetch", "origin"], ["git", "commit", "-m", "push"]):
+                with self.subTest(git_entry=kind, argv=argv[1]):
+                    self.assertIsNone(git_push_violation(argv, cwd=place))
+
+    def test_the_refusals_that_come_before_the_layout_check_keep_their_text(self):
+        from credential_proxy import git_push_violation
+
+        place = self.place_with_a_git_entry("place", "a pointer file")
+        for option in ("--all", "--mirror"):
+            with self.subTest(option=option):
+                self.assertIn(
+                    f"`git push {option}` is refused",
+                    git_push_violation(["git", "push", option, "origin"], cwd=place) or "",
+                )
+
+    def test_a_push_from_a_place_with_a_git_folder_or_with_no_git_entry_is_judged_as_before(self):
+        """The pass-through of the layout check: it refuses nothing where each `.git` is a folder."""
+        from credential_proxy import _git_entry_is_not_a_folder, git_push_violation
+
+        base = Path(self.temp_dir.name)
+        clone = self.clone_folder("clone", self.FILES_CONFIG, default_branch="release-trunk")
+        inside = clone / "manifests"
+        inside.mkdir()
+        no_clone = base / "no-clone"
+        no_clone.mkdir()
+        bare = base / "bare.git"
+        bare.mkdir()
+        (bare / "config").write_text(self.FILES_CONFIG, encoding="utf-8")
+        (bare / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        a_file = clone / "README.md"
+        a_file.write_text("hello\n", encoding="utf-8")
+        for name, cwd in (
+            ("a clone", clone),
+            ("a folder inside a clone", inside),
+            ("a folder with no clone", no_clone),
+            ("a bare layout", bare),
+            ("a path that is a file", a_file),
+            ("a path that is not there", base / "absent" / "deeper"),
+        ):
+            with self.subTest(cwd=name):
+                self.assertFalse(_git_entry_is_not_a_folder(cwd))
+                self.assertIsNone(git_push_violation(["git", "push", "origin", "HEAD:feature"], cwd=cwd))
+                self.assertIn(
+                    "protected branch 'main'",
+                    git_push_violation(["git", "push", "origin", "HEAD:main"], cwd=cwd) or "",
+                )
+        for name, cwd in (("a clone", clone), ("a folder inside a clone", inside)):
+            with self.subTest(cwd=name):
+                self.assertIn(
+                    "protected branch 'release-trunk'",
+                    git_push_violation(["git", "push", "origin", "HEAD:release-trunk"], cwd=cwd) or "",
+                )
+        # With no working directory the guard reads no folder.
+        with mock.patch.object(credential_proxy.os, "lstat", side_effect=AssertionError("a read with no working directory")):
+            self.assertIsNone(git_push_violation(["git", "push", "origin", "HEAD:feature"]))
+            self.assertIsNone(git_push_violation(["git", "push", "origin", "HEAD:feature"], cwd=""))
+
+    def test_a_git_folder_below_does_not_hide_a_git_entry_that_is_not_a_folder_above(self):
+        """git goes past a `.git` folder that it does not take as a repository, to the folder
+        above. The walk does not stop at a `.git` folder, so such a folder cannot hide the
+        place. The cost is in the last row: a clone that git makes inside such a place is
+        refused too, where git itself uses the clone."""
+        from credential_proxy import _git_entry_is_not_a_folder, git_push_violation
+
+        place = self.place_with_a_git_entry("place", "a pointer file")
+        empty_folder = place / "decoy-empty"
+        (empty_folder / ".git").mkdir(parents=True)
+        folder_with_a_config = place / "decoy-config"
+        (folder_with_a_config / ".git").mkdir(parents=True)
+        (folder_with_a_config / ".git" / "config").write_text(self.FILES_CONFIG, encoding="utf-8")
+        reftable_config = place / "decoy-reftable-config"
+        (reftable_config / ".git").mkdir(parents=True)
+        (reftable_config / ".git" / "config").write_text(self.REFTABLE_CONFIG, encoding="utf-8")
+        # The entries of a repository, with a `commondir` file that names a path that is not
+        # there: git does not take the folder, and a walk that stops at this shape is hidden.
+        looks_like_a_clone = self.clone_folder("place/decoy-entries", self.FILES_CONFIG, default_branch="harmless")
+        (looks_like_a_clone / ".git" / "HEAD").write_text("ref: refs/heads/work\n", encoding="utf-8")
+        (looks_like_a_clone / ".git" / "objects").mkdir()
+        (looks_like_a_clone / ".git" / "commondir").write_text("../absent\n", encoding="utf-8")
+        real_clone = place / "real-clone"
+        subprocess.run(["git", "init", "--quiet", str(real_clone)], check=True, capture_output=True)
+        self.assertTrue((real_clone / ".git").is_dir())
+        for name, cwd in (
+            ("an empty `.git` folder", empty_folder),
+            ("a `.git` folder with a config file", folder_with_a_config),
+            ("a folder below it", folder_with_a_config / "deeper"),
+            ("a `.git` folder with a config file of another ref format", reftable_config),
+            ("a `.git` folder with the entries of a repository", looks_like_a_clone),
+            ("a clone that git makes", real_clone),
+        ):
+            with self.subTest(below=name):
+                cwd.mkdir(exist_ok=True)
+                self.assertTrue(_git_entry_is_not_a_folder(cwd))
+                for target in ("release-trunk", "feature"):
+                    self.assertEqual(
+                        self.LAYOUT_REFUSAL,
+                        git_push_violation(["git", "push", "origin", f"HEAD:{target}"], cwd=cwd),
+                    )
+        # A folder beside the place is not below it.
+        beside = self.clone_folder("beside", self.FILES_CONFIG)
+        self.assertFalse(_git_entry_is_not_a_folder(beside))
+
+    def test_a_working_directory_that_is_a_link_is_judged_at_the_folder_that_it_names(self):
+        from credential_proxy import git_push_violation
+
+        base = Path(self.temp_dir.name)
+        place = self.place_with_a_git_entry("place", "a pointer file")
+        clone = self.clone_folder("clone", self.FILES_CONFIG)
+        (base / "to-the-place").symlink_to(place, target_is_directory=True)
+        (place / "to-the-clone").symlink_to(clone, target_is_directory=True)
+        push = ["git", "push", "origin", "HEAD:feature"]
+        self.assertEqual(self.LAYOUT_REFUSAL, git_push_violation(push, cwd=base / "to-the-place"))
+        self.assertIsNone(git_push_violation(push, cwd=place / "to-the-clone"))
+
+    def test_a_git_entry_that_cannot_be_examined_counts_as_not_a_folder(self):
+        clone = self.clone_folder("clone", self.FILES_CONFIG)
+        self.assertFalse(credential_proxy._git_entry_is_not_a_folder(clone))
+        for error in (PermissionError("no permission"), OSError("too many levels of symbolic links")):
+            with self.subTest(error=type(error).__name__), mock.patch.object(credential_proxy.os, "lstat", side_effect=error):
+                self.assertTrue(credential_proxy._git_entry_is_not_a_folder(clone))
+        # No `.git` at a folder, or a path whose parent is a file, is no answer for that folder.
+        for error in (FileNotFoundError(), NotADirectoryError()):
+            with self.subTest(error=type(error).__name__), mock.patch.object(credential_proxy.os, "lstat", side_effect=error):
+                self.assertFalse(credential_proxy._git_entry_is_not_a_folder(clone))
+
+    def test_a_git_entry_of_another_file_type_counts_as_not_a_folder(self):
+        """A FIFO stands for each type that is not a folder, a file or a link. The stand-in
+        for `lstat` gives the FIFO's answer for the `.git` of a place, so there is no FIFO
+        at that path and no reader can wait on it."""
+        base = Path(self.temp_dir.name)
+        os.mkfifo(base / "a-fifo")
+        as_a_fifo = os.lstat(base / "a-fifo")
+        place = base / "place"
+
+        def lstat(path):
+            if Path(path) == place / ".git":
+                return as_a_fifo
+            raise FileNotFoundError(path)
+
+        with mock.patch.object(credential_proxy.os, "lstat", side_effect=lstat):
+            self.assertTrue(credential_proxy._git_entry_is_not_a_folder(place / "manifests"))
+
+    def test_the_guard_opens_no_file_before_it_refuses_for_the_layout(self):
+        """It does not follow the `.git` file: it opens neither that file nor a path that it names."""
+        from credential_proxy import git_push_violation
+
+        place = self.place_with_a_git_entry("place", "a pointer file")
+        opened = AssertionError("the guard opened a file")
+        with mock.patch("builtins.open", side_effect=opened), mock.patch("io.open", side_effect=opened):
+            violation = git_push_violation(["git", "push", "origin", "HEAD:feature"], cwd=place)
+        self.assertEqual(self.LAYOUT_REFUSAL, violation)
+
+    def test_the_walk_goes_to_the_root_of_the_file_system(self):
+        """With a stand-in for `lstat`: only the named path has a `.git`, and it is a file."""
+        a_file = Path(self.temp_dir.name) / "a-file"
+        a_file.write_text("", encoding="utf-8")
+        as_a_file = os.lstat(a_file)
+        root = Path(a_file.anchor)
+        below = root / "volume" / "workspace" / "lease" / "clone"
+        for name, with_a_git_file in (("the root", root), ("the folder below the root", root / "volume")):
+            asked = []
+
+            def lstat(path, with_a_git_file=with_a_git_file, asked=asked):
+                asked.append(Path(path))
+                if Path(path) == with_a_git_file / ".git":
+                    return as_a_file
+                raise FileNotFoundError(path)
+
+            with self.subTest(git_file_at=name), mock.patch.object(credential_proxy.os, "lstat", side_effect=lstat):
+                self.assertTrue(credential_proxy._git_entry_is_not_a_folder(below))
+                self.assertEqual(below / ".git", asked[0])
+        asked = []
+
+        def no_git_entry(path):
+            asked.append(Path(path))
+            raise FileNotFoundError(path)
+
+        with mock.patch.object(credential_proxy.os, "lstat", side_effect=no_git_entry):
+            self.assertFalse(credential_proxy._git_entry_is_not_a_folder(below))
+        self.assertEqual([folder / ".git" for folder in (below, *below.parents)], asked)
+
+    def test_the_executor_refuses_a_push_from_a_place_whose_git_entry_is_a_file(self):
+        """Through the executor's own check, with the lease switch on and off, and with the
+        place named by `-C` and by the working directory. The refusal comes before the lease
+        check, so the reason is the layout also where the place is in no leased workspace."""
+        executor = self.executor()
+        main = Path(executor.workspace_dir) / "main-clone"
+        (main / ".git" / "worktrees" / "linked").mkdir(parents=True)
+        (main / ".git" / "config").write_text(self.FILES_CONFIG, encoding="utf-8")
+        linked = Path(executor.workspace_dir) / "linked-worktree"
+        (linked / "manifests").mkdir(parents=True)
+        (linked / ".git").write_text(f"gitdir: {main / '.git' / 'worktrees' / 'linked'}\n", encoding="utf-8")
+        for lease in (False, True):
+            executor.require_git_lease = lease
+            for argv, cwd in (
+                (["git", "push", "origin", "HEAD:feature"], str(linked)),
+                (["git", "push", "origin", "HEAD:release-trunk"], str(linked / "manifests")),
+                (["git", "-C", str(linked), "push", "origin", "HEAD:feature"], str(executor.workspace_dir)),
+                (["git", "-C", "linked-worktree", "-C", "manifests", "push", "origin", "HEAD:feature"], str(executor.workspace_dir)),
+            ):
+                with self.subTest(lease=lease, argv=argv[1], cwd=Path(cwd).name):
+                    self.assertEqual(self.LAYOUT_REFUSAL, executor.git_lease_violation(argv, cwd=cwd))
+                    violation, _ = executor.resolve_git_command(argv, cwd)
+                    self.assertEqual(self.LAYOUT_REFUSAL, violation)
+            # A command that is not a push is not refused for the layout.
+            self.assertNotEqual(self.LAYOUT_REFUSAL, executor.git_lease_violation(["git", "status"], cwd=str(linked)))
+        executor.require_git_lease = False
+        self.assertIsNone(executor.git_lease_violation(["git", "status"], cwd=str(linked)))
+
+    GIT_REF_FORMAT_OPTIONS = ("--ref-format", "--ref-storage-format")
+
+    def places_that_git_makes(self, ref_format):
+        """With the host's git: a clone in `ref_format`, and the three places where git itself
+        writes a `.git` file: a linked worktree of that clone, a clone with a separate git
+        directory and a submodule. The format is in each command, and no git variable and
+        no config file of the host is read, so the host's default does not matter. Each place
+        is checked before it is returned: a wrong fixture fails."""
+        base = Path(self.temp_dir.name) / f"made-{ref_format}"
+        base.mkdir()
+        environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        identity = ["-c", "user.name=Test User", "-c", "user.email=test@example.com"]
+
+        def git(*arguments):
+            return subprocess.run(["git", *arguments], env=environment, capture_output=True, text=True, check=False)
+
+        def must(*arguments):
+            done = git(*arguments)
+            self.assertEqual(0, done.returncode, f"git {' '.join(arguments)}: {done.stderr}")
+            return done
+
+        def in_the_format(before, after):
+            """`git <before> <the format option> <after>`. git has had two names for the option.
+            A git that knows neither has only the files format: for that format the command
+            runs with no option, and for another format the test is skipped. In CI (the
+            variable `CI` is set) that skip is a failure, so that a runner with an older git
+            does not lose the rows of the other format in silence."""
+
+            def not_known(done):
+                # `git submodule` was a shell script: for an option that it does not know it
+                # prints its usage text.
+                return done.returncode != 0 and ("unknown option" in done.stderr or done.stderr.startswith("usage: git submodule"))
+
+            for option in self.GIT_REF_FORMAT_OPTIONS:
+                done = git(*before, f"{option}={ref_format}", *after)
+                if not not_known(done):
+                    break
+            if not_known(done) and ref_format == "files":
+                done = git(*before, *after)
+            if ref_format != "files" and (not_known(done) or (done.returncode != 0 and "ref storage format" in done.stderr)):
+                reason = f"this git cannot make a place in the {ref_format} ref format: {done.stderr.strip()[:200]}"
+                if os.environ.get("CI"):
+                    self.fail(f"{reason}. In CI these rows must run: the runner needs a git that has this format.")
+                self.skipTest(reason)
+            self.assertEqual(0, done.returncode, f"{before} {after}: {done.stderr}")
+
+        remote = base / "remote.git"
+        must("init", "--quiet", "--bare", "-b", "release-trunk", str(remote))
+        seed = base / "seed"
+        must("clone", "--quiet", str(remote), str(seed))
+        (seed / "README.md").write_text("hello\n", encoding="utf-8")
+        must("-C", str(seed), "add", ".")
+        must("-C", str(seed), *identity, "commit", "--quiet", "-m", "init")
+        must("-C", str(seed), "push", "--quiet", "origin", "HEAD:release-trunk")
+
+        clone = base / "clone"
+        in_the_format(["clone", "--quiet"], [str(remote), str(clone)])
+        linked = base / "linked-worktree"
+        # `worktree add` has no format option: a linked worktree has the format of its clone.
+        must("-C", str(clone), "worktree", "add", "--quiet", "-b", "work", str(linked))
+        separate = base / "separate-git-dir"
+        in_the_format(["clone", "--quiet", f"--separate-git-dir={base / 'separate.git'}"], [str(remote), str(separate)])
+        superproject = base / "superproject"
+        must("init", "--quiet", str(superproject))
+        # A submodule from a local path needs the file protocol, which git allows a user only by name.
+        in_the_format(
+            ["-C", str(superproject), "-c", "protocol.file.allow=always", "submodule", "add", "--quiet"],
+            [str(remote), "module"],
+        )
+        places = {"a linked worktree": linked, "a clone with a separate git directory": separate, "a submodule": superproject / "module"}
+
+        self.assertTrue((clone / ".git").is_dir() and not (clone / ".git").is_symlink())
+        for name, place in {"the clone": clone, **places}.items():
+            if place != clone:
+                entry = place / ".git"
+                self.assertTrue(entry.is_file() and not entry.is_symlink(), f"{name}: `.git` is not a file")
+                self.assertTrue(entry.read_text(encoding="utf-8").startswith("gitdir: "), name)
+            shown = must("-C", str(place), "rev-parse", "--show-ref-format").stdout.strip()
+            # A git from before this option prints the option back, and has only the files format.
+            if shown != "--show-ref-format":
+                self.assertEqual(ref_format, shown, name)
+            # git takes the place for a repository with the remote, and pushes from it.
+            branch = f"refs/heads/from-{place.name}"
+            must("-C", str(place), "push", "--quiet", "origin", f"HEAD:{branch}")
+            must("-C", str(remote), "rev-parse", "--verify", "--quiet", branch)
+        return clone, places
+
+    def test_a_push_from_each_place_where_git_writes_a_git_file_is_refused(self):
+        """A linked worktree, a clone with a separate git directory and a submodule, made by
+        the host's git in each ref format. Before this check the guard said nothing for a
+        push to the remote's default branch from each of them."""
+        from credential_proxy import git_push_violation
+
+        for ref_format in ("files", "reftable"):
+            with self.subTest(ref_format=ref_format):
+                clone, places = self.places_that_git_makes(ref_format)
+                for name, place in places.items():
+                    inside = place / "manifests"
+                    inside.mkdir()
+                    for cwd in (place, inside):
+                        for target in ("release-trunk", "feature"):
+                            self.assertEqual(
+                                self.LAYOUT_REFUSAL,
+                                git_push_violation(["git", "push", "origin", f"HEAD:{target}"], cwd=cwd),
+                                f"{name}, {cwd.name}, {target}",
+                            )
+                    self.assertIsNone(git_push_violation(["git", "status"], cwd=place), name)
+                # A push through an alias of the clone's config, from the linked worktree and,
+                # as the control, from the clone.
+                subprocess.run(["git", "-C", str(clone), "config", "alias.p", "push"], check=True, capture_output=True)
+                executor = self.executor()
+                executor.require_git_lease = False
+                alias_push = ["git", "p", "origin", "HEAD:feature"]
+                violation, _ = executor.resolve_git_command(alias_push, str(places["a linked worktree"]))
+                self.assertEqual(self.LAYOUT_REFUSAL, violation)
+                violation, _ = executor.resolve_git_command(alias_push, str(clone))
+                self.assertNotEqual(self.LAYOUT_REFUSAL, violation)
+                # The control: the clone itself has a `.git` folder and is judged as before.
+                to_default = git_push_violation(["git", "push", "origin", "HEAD:release-trunk"], cwd=clone) or ""
+                to_work = git_push_violation(["git", "push", "origin", "HEAD:feature"], cwd=clone)
+                if ref_format == "files":
+                    self.assertIn("protected branch 'release-trunk'", to_default)
+                    self.assertIsNone(to_work)
+                else:
+                    self.assertIn("'reftable' ref format", to_default)
+                    self.assertIn("'reftable' ref format", to_work or "")
+
+
 class GitArgumentRefusalTest(unittest.TestCase):
     """The backup check: argv that would override the environment.
 
@@ -2866,10 +4282,12 @@ class GitLeaseGateWiringTest(_ExecRouteServer):
         self.assertEqual("kubernetes.read-only", body["rule"])
         self.assertEqual(["scale"], body["verb"], "the positional after the verb is the caller's and stays out of the body")
         self.assertFalse(body["local_render"])
+        self.assertIs(True, body["write_refusal"])
         status, body = self.post({"argv": ["kubectl", "create", "deployment", "x", "--image=y", "--dry-run=client"], "cwd": "/tmp"})
         self.assertEqual(403, status)
         self.assertEqual(["create"], body["verb"])
         self.assertTrue(body["local_render"])
+        self.assertIs(False, body["write_refusal"])
         status, body = self.post({"argv": ["kubectl", "rollout", "restart", "deploy/x\npolicy render: local"], "cwd": "/tmp"})
         self.assertEqual(["rollout", "restart"], body["verb"])
         status, body = self.post({"argv": ["kubectl", "certificate", "approve", "csr-tenant-b"], "cwd": "/tmp"})
@@ -3303,6 +4721,240 @@ class ExecRouteTruncationReplyTest(unittest.TestCase):
         self.assertEqual(200, status)
         self.assertEqual((0, False, False), (body["exitCode"], body["truncated"], body["stdoutTruncated"]))
         self.assertEqual((len("pods\n"), 4096), (body["bytesWritten"], body["limit"]))
+
+
+# Synthetic tokens of shapes credential_shapes redacts, for the exec output tests.
+_REDACT_GITHUB_TOKEN = "ghp_SyntheticExecOutput0123456789abcdefGH"
+_REDACT_JWT = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMtZXhlYyJ9.c3ludGhldGljLWV4ZWMtc2ln"
+# The fragment length no part of a redacted token may survive at.
+_REDACT_FRAGMENT_CHARS = 8
+# The cap the exec output tests run under, small enough to cut cheaply.
+_REDACT_OUTPUT_CAP = 4096
+
+
+def _fragments(token):
+    return {token[start:start + _REDACT_FRAGMENT_CHARS] for start in range(len(token) - _REDACT_FRAGMENT_CHARS + 1)}
+
+
+class ExecOutputRedactionTest(unittest.TestCase):
+    """A session caller's exec output loses its credential shapes; the shell's is as captured.
+
+    A real CommandExecutor runs a stub kubectl, so the capture, the cap and the
+    decoding are the broker's own and only the redaction is under test.
+    """
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        policy_path = Path(self.temp_dir.name) / "policy.json"
+        policy_path.write_text(json.dumps({"blockedMessage": "blocked", "rules": []}), encoding="utf-8")
+        CredentialProxyHandler.policy = Policy.load(str(policy_path))
+        CredentialProxyHandler.executor = CommandExecutor(
+            timeout_seconds=5,
+            max_output_bytes=_REDACT_OUTPUT_CAP,
+            state_dir=str(Path(self.temp_dir.name) / "state"),
+            scoped_pool=None,
+        )
+        CredentialProxyHandler.max_request_bytes = 65536
+        CredentialProxyHandler.enforce_read_only = True
+        # Both roles run kubectl here, so one stub serves the comparison.
+        roles = mock.patch.dict(
+            credential_proxy.ROLE_EXECUTABLES,
+            {
+                credential_proxy.CALLER_ROLE_SESSION: frozenset({"kubectl", "gcloud"}),
+                credential_proxy.CALLER_ROLE_SHELL: frozenset({"kubectl", "gcloud"}),
+            },
+        )
+        roles.start()
+        self.addCleanup(roles.stop)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def kubectl_that(self, body):
+        stub_dir = Path(self.temp_dir.name) / "bin"
+        stub_dir.mkdir(exist_ok=True)
+        stub = stub_dir / "kubectl"
+        stub.write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
+        stub.chmod(0o755)
+        CredentialProxyHandler.executor.executables["kubectl"] = str(stub)
+
+    def post_as(self, role):
+        principal = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent-a2a-session", uid="u", groups=(), role=role
+        )
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.server.server_port}/v1/exec",
+            data=json.dumps({"argv": ["kubectl", "get", "configmap", "app"]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with mock.patch.object(CredentialProxyHandler, "_authenticated", return_value=principal):
+            with urllib.request.urlopen(request) as response:
+                return response.status, json.loads(response.read())
+
+    def test_a_session_callers_stdout_and_stderr_are_redacted(self):
+        self.kubectl_that(
+            f"printf 'data:\\n  token: {_REDACT_GITHUB_TOKEN}\\n  id: {_REDACT_JWT}\\n'; "
+            f"printf 'warning: {_REDACT_GITHUB_TOKEN}\\n' >&2"
+        )
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, body = self.post_as(credential_proxy.CALLER_ROLE_SESSION)
+        self.assertEqual(200, status, body)
+        self.assertEqual("data:\n  token: [REDACTED]\n  id: [REDACTED]\n", body["stdout"])
+        self.assertEqual("warning: [REDACTED]\n", body["stderr"])
+        # The log says how many, never what.
+        self.assertTrue(any("command output redacted" in line and "shapes=3" in line for line in logs.output), logs.output)
+        for token in (_REDACT_GITHUB_TOKEN, _REDACT_JWT):
+            self.assertFalse(any(token in line for line in logs.output), logs.output)
+
+    def test_the_shells_output_is_returned_as_captured(self):
+        self.kubectl_that(f"printf 'token: {_REDACT_GITHUB_TOKEN}\\n'; printf '{_REDACT_JWT}' >&2")
+        status, body = self.post_as(credential_proxy.CALLER_ROLE_SHELL)
+        self.assertEqual(200, status, body)
+        self.assertEqual(f"token: {_REDACT_GITHUB_TOKEN}\n", body["stdout"])
+        self.assertEqual(_REDACT_JWT, body["stderr"])
+
+    def test_the_exit_code_and_the_reply_shape_are_kept(self):
+        self.kubectl_that(f"printf '{_REDACT_GITHUB_TOKEN}\\n'; exit 3")
+        _, shell = self.post_as(credential_proxy.CALLER_ROLE_SHELL)
+        _, session = self.post_as(credential_proxy.CALLER_ROLE_SESSION)
+        self.assertEqual((3, 3), (shell["exitCode"], session["exitCode"]))
+        self.assertEqual(sorted(shell), sorted(session))
+        # bytesWritten counts the command's own bytes, not the redacted text.
+        self.assertEqual(shell["bytesWritten"], session["bytesWritten"])
+        self.assertEqual("[REDACTED]\n", session["stdout"])
+
+    def test_a_token_the_cap_cuts_leaves_no_prefix_behind(self):
+        # The cap is applied as the command writes, so the bytes past it are
+        # never held and the redaction is carried across the cut instead: at
+        # every length the cap can leave of a token, nothing of it as long as
+        # a fragment survives.
+        for token in (_REDACT_GITHUB_TOKEN, _REDACT_JWT):
+            for kept in (_REDACT_FRAGMENT_CHARS, 12, 19, 30, len(token) - 1):
+                filler = _REDACT_OUTPUT_CAP - kept - 1
+                with self.subTest(token=token[:4], kept=kept):
+                    self.kubectl_that(
+                        f"head -c {filler} /dev/zero | tr '\\0' a; printf ' {token}\\n'; "
+                        f"head -c {filler} /dev/zero | tr '\\0' e >&2; printf ' {token}\\n' >&2"
+                    )
+                    _, shell = self.post_as(credential_proxy.CALLER_ROLE_SHELL)
+                    self.assertTrue(shell["stdout"].endswith(" " + token[:kept]), shell["stdout"][-40:])
+                    _, body = self.post_as(credential_proxy.CALLER_ROLE_SESSION)
+                    self.assertEqual((True, True), (body["truncated"], body["stdoutTruncated"]))
+                    self.assertEqual(_REDACT_OUTPUT_CAP, body["bytesWritten"])
+                    for stream in ("stdout", "stderr"):
+                        self.assertTrue(body[stream].endswith(" [REDACTED]"), body[stream][-40:])
+                        self.assertEqual([], sorted(f for f in _fragments(token) if f in body[stream]))
+
+    def assert_cut_tokens_redacted(self, body, kept):
+        # A command killed mid-write ends mid-token, as a capped one does: the
+        # prefix left is shorter than the shape and must not pass.
+        prefix = _REDACT_GITHUB_TOKEN[:kept]
+        for stream in ("stdout", "stderr"):
+            self.assertNotIn(prefix, body[stream], body[stream][-120:])
+        self.assertTrue(body["stdout"].endswith("token: [REDACTED]"), body["stdout"][-40:])
+        self.assertTrue(body["stderr"].startswith("warning: [REDACTED]"), body["stderr"][:80])
+
+    def test_a_token_a_timeout_cuts_leaves_no_prefix_behind(self):
+        kept = 12
+        CredentialProxyHandler.executor.timeout_seconds = 1
+        self.kubectl_that(
+            f"printf 'token: {_REDACT_GITHUB_TOKEN[:kept]}'; printf 'warning: {_REDACT_GITHUB_TOKEN[:kept]}' >&2; "
+            "exec sleep 30"
+        )
+        _, shell = self.post_as(credential_proxy.CALLER_ROLE_SHELL)
+        self.assertTrue(shell["timedOut"], shell)
+        self.assertTrue(shell["stdout"].endswith(_REDACT_GITHUB_TOKEN[:kept]), shell["stdout"][-40:])
+        _, body = self.post_as(credential_proxy.CALLER_ROLE_SESSION)
+        self.assertEqual((True, 124), (body["timedOut"], body["exitCode"]), body)
+        self.assert_cut_tokens_redacted(body, kept)
+        # The broker's timeout note comes after the cut and is kept whole.
+        self.assertIn("[credential-proxy] kubectl command timed out", body["stderr"])
+
+    def test_a_token_a_drain_stop_cuts_leaves_no_prefix_behind(self):
+        kept = 12
+        executor = CredentialProxyHandler.executor
+        self.kubectl_that(
+            f"printf 'token: {_REDACT_GITHUB_TOKEN[:kept]}'; printf 'warning: {_REDACT_GITHUB_TOKEN[:kept]}' >&2; "
+            "exec sleep 30"
+        )
+        timer = threading.Timer(1.0, executor.end_commands.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        _, body = self.post_as(credential_proxy.CALLER_ROLE_SESSION)
+        self.assertEqual(credential_proxy.DRAINED_COMMAND_EXIT_CODE, body["exitCode"], body)
+        self.assert_cut_tokens_redacted(body, kept)
+        self.assertIn(credential_proxy.DRAINED_COMMAND_NOTE, body["stderr"])
+
+    def test_output_that_is_not_utf8_keeps_its_decoding_and_is_redacted(self):
+        self.kubectl_that(f"printf '\\xff\\xfe token {_REDACT_GITHUB_TOKEN}\\n'")
+        _, shell = self.post_as(credential_proxy.CALLER_ROLE_SHELL)
+        _, session = self.post_as(credential_proxy.CALLER_ROLE_SESSION)
+        self.assertEqual(f"\ufffd\ufffd token {_REDACT_GITHUB_TOKEN}\n", shell["stdout"])
+        self.assertEqual("\ufffd\ufffd token [REDACTED]\n", session["stdout"])
+        self.assertEqual(0, session["exitCode"])
+
+
+class ExecResponseRedactionTest(unittest.TestCase):
+    """`exec_response` and `redact_tool_output`, without a command behind them."""
+
+    def result(self, **fields):
+        values = dict(exit_code=0, stdout="", stderr="", duration_ms=1, truncated=False, timed_out=False)
+        values.update(fields)
+        return credential_proxy.ExecutionResult(**values)
+
+    def test_the_redacted_roles_are_the_profile_and_the_session(self):
+        self.assertEqual(
+            frozenset({credential_proxy.CALLER_ROLE_PROFILE, credential_proxy.CALLER_ROLE_SESSION}),
+            credential_proxy.REDACTED_OUTPUT_ROLES,
+        )
+
+    def test_a_stderr_cut_is_redacted_across_before_the_brokers_note(self):
+        # A kubectl timeout appends its note after the bound, so the cut sits
+        # inside stderr, not at its end.
+        cut = "error from server: " + _REDACT_GITHUB_TOKEN[:15]
+        note = "\n[credential-proxy] kubectl command timed out after 5s (ambient cluster target)\n"
+        result = self.result(exit_code=124, stderr=cut + note, truncated=True, stderr_cut_at=len(cut), timed_out=True)
+        response, redacted = credential_proxy.exec_response(result, credential_proxy.CALLER_ROLE_PROFILE)
+        self.assertEqual("error from server: [REDACTED]" + note, response["stderr"])
+        self.assertEqual((1, 124, True), (redacted, response["exitCode"], response["timedOut"]))
+        shell, redacted = credential_proxy.exec_response(result, credential_proxy.CALLER_ROLE_SHELL)
+        self.assertEqual((cut + note, 0), (shell["stderr"], redacted))
+
+    def test_a_timed_out_stdout_is_redacted_across_its_end(self):
+        # A timeout kills the command mid-write: its stdout's end is a cut even
+        # when the cap was not reached and no explicit offset was recorded.
+        cut = "token: " + _REDACT_GITHUB_TOKEN[:12]
+        result = self.result(exit_code=124, stdout=cut, timed_out=True)
+        response, redacted = credential_proxy.exec_response(result, credential_proxy.CALLER_ROLE_SESSION)
+        self.assertEqual(("token: [REDACTED]", 1), (response["stdout"], redacted))
+        explicit = self.result(exit_code=124, stdout=cut, timed_out=True, stdout_cut_at=len(cut))
+        self.assertEqual("token: [REDACTED]", credential_proxy.exec_response(explicit, credential_proxy.CALLER_ROLE_SESSION)[0]["stdout"])
+
+    def test_a_private_key_the_cap_cut_goes_from_its_begin_line_to_the_cut(self):
+        # The cut took its END line; the key body past the 16 KiB span goes too.
+        cut = "tls.key: -----BEGIN PRIVATE KEY-----\n" + "MIIEsyntheticCutKeyBody0123\n" * 1000
+        result = self.result(stdout=cut, truncated=True, stdout_truncated=True)
+        response, redacted = credential_proxy.exec_response(result, credential_proxy.CALLER_ROLE_PROFILE)
+        self.assertEqual(("tls.key: [REDACTED]", 1), (response["stdout"], redacted))
+
+    def test_an_uncut_stream_keeps_a_short_shape_lookalike_at_its_end(self):
+        # The cut-tail pass runs only where the cap cut: a whole output ending
+        # in `sk-short` is not a token cut short.
+        text = "flag: sk-short"
+        response, redacted = credential_proxy.exec_response(self.result(stdout=text), credential_proxy.CALLER_ROLE_SESSION)
+        self.assertEqual((text, 0), (response["stdout"], redacted))
+
+    def test_the_reply_keys_are_the_same_for_every_role(self):
+        result = self.result(stdout="ok", kubeconfig="apiVersion: v1\n")
+        keys = {
+            role: sorted(credential_proxy.exec_response(result, role)[0])
+            for role in (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_PROFILE,
+                         credential_proxy.CALLER_ROLE_SESSION, credential_proxy.CALLER_ROLE_SCOPE)
+        }
+        self.assertEqual(1, len({tuple(value) for value in keys.values()}), keys)
 
 
 class ExecRouteCapacityTest(unittest.TestCase):
@@ -7449,6 +9101,27 @@ class CommandExecutorTest(unittest.TestCase):
         )
         self.assertNotIn("GKE_PROJECT_ID", executor.environment)
 
+    def test_bootstrap_refuses_a_harness_value_that_is_not_a_gcp_name(self):
+        from unittest import mock
+
+        for name, too_long in (("GKE_PROJECT_ID", "a" * 129), ("GKE_CLUSTER_NAME", "a" * 64), ("GKE_LOCATION", "a" * 64)):
+            for value in ("--flags-file=/x", "-x", "Upper", "a b", "-x:proj", too_long):
+                with self.subTest(name=name, value=value), mock.patch.dict("os.environ", {name: value}):
+                    marker = Path(self.temp_dir.name) / "home" / "ran"
+                    with self.assertRaisesRegex(RuntimeError, f"{name} is not a valid GCP resource name") as raised:
+                        self.executor().bootstrap('touch "$HOME/ran"')
+                    self.assertNotIn(value, str(raised.exception))
+                    self.assertFalse(marker.exists(), "the bootstrap ran past a refused value")
+        with mock.patch.dict(
+            "os.environ",
+            {"GKE_PROJECT_ID": "my-project-1", "GKE_CLUSTER_NAME": "c1", "GKE_LOCATION": "us-central1-a"},
+        ):
+            self.executor().bootstrap('touch "$HOME/ran"')
+        self.assertTrue((Path(self.temp_dir.name) / "home" / "ran").exists())
+        # A domain-scoped project ID is a project ID.
+        with mock.patch.dict("os.environ", {"GKE_PROJECT_ID": "example.com:my-project"}):
+            self.executor().bootstrap("true")
+
     def test_bootstrap_failure_does_not_return_command_output(self):
         with self.assertRaisesRegex(RuntimeError, "exit code 9") as raised:
             self.executor().bootstrap("printf secret >&2; exit 9")
@@ -9861,6 +11534,109 @@ class GoogleChatRelayTest(unittest.TestCase):
         )
         self.assertIn("type=RuntimeError status=none", "\n".join(captured["logs"]))
 
+    def _init_relay_with_mock_google_modules(self, service_account_email: str = ""):
+        ambient_creds = object()
+        impersonated_creds = object()
+        impersonate_calls = []
+        subscriber_calls = []
+        build_calls = []
+
+        class FakeSubscriberClient:
+            def __init__(self, credentials=None):
+                subscriber_calls.append(credentials)
+
+            def subscription_path(self, project_id, subscription_name):
+                return f"projects/{project_id}/subscriptions/{subscription_name}"
+
+        def fake_impersonated_credentials(**kwargs):
+            impersonate_calls.append(kwargs)
+            return impersonated_creds
+
+        def fake_build(service, version, credentials=None, cache_discovery=None):
+            build_calls.append((service, version, credentials, cache_discovery))
+            return "chat-discovery-client"
+
+        google_pkg = types.ModuleType("google")
+        google_auth = types.ModuleType("google.auth")
+        google_auth.default = lambda scopes=None: (ambient_creds, "ambient-proj")
+        google_impersonated = types.ModuleType("google.auth.impersonated_credentials")
+        google_impersonated.Credentials = fake_impersonated_credentials
+        google_auth.impersonated_credentials = google_impersonated
+        google_cloud = types.ModuleType("google.cloud")
+        google_pubsub = types.ModuleType("google.cloud.pubsub_v1")
+        google_pubsub.SubscriberClient = FakeSubscriberClient
+        google_cloud.pubsub_v1 = google_pubsub
+        google_pkg.auth = google_auth
+        google_pkg.cloud = google_cloud
+        googleapiclient_pkg = types.ModuleType("googleapiclient")
+        googleapiclient_discovery = types.ModuleType("googleapiclient.discovery")
+        googleapiclient_discovery.build = fake_build
+        googleapiclient_pkg.discovery = googleapiclient_discovery
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "google": google_pkg,
+                "google.auth": google_auth,
+                "google.auth.impersonated_credentials": google_impersonated,
+                "google.cloud": google_cloud,
+                "google.cloud.pubsub_v1": google_pubsub,
+                "googleapiclient": googleapiclient_pkg,
+                "googleapiclient.discovery": googleapiclient_discovery,
+            },
+        ):
+            relay = GoogleChatRelay(
+                "workspace-chat-proj",
+                "platform-agent-chat-events-sub",
+                service_account_email=service_account_email,
+            )
+        return (
+            relay,
+            ambient_creds,
+            impersonated_creds,
+            impersonate_calls,
+            subscriber_calls,
+            build_calls,
+        )
+
+    def test_init_without_service_account_uses_ambient_credentials(self):
+        (
+            relay,
+            ambient_creds,
+            _impersonated_creds,
+            impersonate_calls,
+            subscriber_calls,
+            build_calls,
+        ) = self._init_relay_with_mock_google_modules()
+        self.assertEqual([], impersonate_calls)
+        self.assertEqual([ambient_creds], subscriber_calls)
+        self.assertEqual([("chat", "v1", ambient_creds, False)], build_calls)
+        self.assertIs(ambient_creds, relay._credentials)
+
+    def test_init_with_service_account_wraps_ambient_credentials_in_impersonated_credentials(self):
+        target_sa = "kubeagents-chat-gsa@workspace-chat-proj.iam.gserviceaccount.com"
+        (
+            relay,
+            ambient_creds,
+            impersonated_creds,
+            impersonate_calls,
+            subscriber_calls,
+            build_calls,
+        ) = self._init_relay_with_mock_google_modules(service_account_email=f"  {target_sa}  ")
+        self.assertEqual(
+            [
+                {
+                    "source_credentials": ambient_creds,
+                    "target_principal": target_sa,
+                    "target_scopes": list(GoogleChatRelay.SCOPES),
+                }
+            ],
+            impersonate_calls,
+        )
+        self.assertEqual([impersonated_creds], subscriber_calls)
+        self.assertEqual([("chat", "v1", impersonated_creds, False)], build_calls)
+        self.assertIs(impersonated_creds, relay._credentials)
+
 
 class ChatEventPullLegibilityTest(unittest.TestCase):
     """A Chat event pull says which subscription it reads and what refused it.
@@ -10268,6 +12044,9 @@ class GracefulDrainTest(unittest.TestCase):
         slack = mock.patch.object(CredentialProxyHandler, "slack_relay", None)
         slack.start()
         self.addCleanup(slack.stop)
+        lifecycle = mock.patch.object(CredentialProxyHandler, "lifecycle", None)
+        lifecycle.start()
+        self.addCleanup(lifecycle.stop)
 
     def _handler(self, path):
         handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
@@ -10277,7 +12056,9 @@ class GracefulDrainTest(unittest.TestCase):
         handler._authenticated = lambda: object()
         handler._counted_in_flight = False
         captured = {}
-        handler._json = lambda status, payload: captured.update(status=status, payload=payload)
+        handler._json = lambda status, payload, headers=None: captured.update(
+            status=status, payload=payload, headers=headers
+        )
         return handler, captured
 
     def test_a_new_request_is_refused_with_the_draining_bound(self):
@@ -10296,6 +12077,10 @@ class GracefulDrainTest(unittest.TestCase):
                 with mock.patch.object(credential_proxy, "drain_request_body") as drained:
                     getattr(handler, f"do_{method}")()
                 self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, captured["status"])
+                self.assertEqual(
+                    {credential_proxy.RETRY_AFTER_HEADER: str(credential_proxy.HANDOFF_DRAINING_RETRY_AFTER_SECONDS)},
+                    captured["headers"],
+                )
                 self.assertEqual(
                     {"status": "busy", "code": "CREDENTIAL_PROXY_BUSY",
                      "error": credential_proxy.SHUTDOWN_DRAINING_ERROR, "bound": "draining",
@@ -10320,15 +12105,15 @@ class GracefulDrainTest(unittest.TestCase):
                 self.assertEqual({}, captured)
 
     def test_a_draining_exec_pod_fails_its_readiness_probe(self):
-        # The readiness probe reads /healthz. An exec pod that drains answers
-        # 503, so the Service stops sending it new connections and a caller at
-        # one replica falls back to the stateful broker; the broker, which
-        # rolls with Recreate, and any pod that does not drain answer ok.
+        # The readiness probe reads /healthz. Both an exec pod and a RollingUpdate
+        # standalone broker return 503 while draining so Kubernetes stops routing
+        # new connections to them while in-flight requests finish; a sidecar role
+        # or non-draining pod answers ok.
         cases = (
             (credential_proxy_client.EXEC_ROLE, True, HTTPStatus.SERVICE_UNAVAILABLE,
              credential_proxy.HEALTHZ_DRAINING_PAYLOAD),
             (credential_proxy_client.EXEC_ROLE, False, HTTPStatus.OK, credential_proxy.HEALTHZ_PAYLOAD),
-            ("broker", True, HTTPStatus.OK, credential_proxy.HEALTHZ_PAYLOAD),
+            ("broker", True, HTTPStatus.SERVICE_UNAVAILABLE, credential_proxy.HEALTHZ_DRAINING_PAYLOAD),
             ("broker", False, HTTPStatus.OK, credential_proxy.HEALTHZ_PAYLOAD),
         )
         for role, draining, status, payload in cases:
@@ -10973,6 +12758,30 @@ class ReadOnlyGateTest(unittest.TestCase):
         self.assertEqual("kubernetes.read-only", refusal["rule"])
         self.assertEqual("SECURITY_POLICY_BLOCKED", refusal["code"])
 
+    def test_only_a_refused_kubectl_write_is_marked_a_write_refusal(self):
+        # The mark the in-pod client records for a profile worker's stop
+        # (credential_proxy_client.record_write_refusal).
+        writes = (
+            ["kubectl", "delete", "ns", "prod"],
+            ["kubectl", "scale", "deploy/x", "--replicas=3"],
+            ["kubectl", "rollout", "restart", "deploy/x"],
+            ["kubectl", "certificate", "approve", "csr-1"],
+            ["kubectl", "create", "deployment", "x", "--image=y", "--dry-run=server"],
+        )
+        for argv in writes:
+            with self.subTest(argv=argv):
+                self.assertIs(True, self._decide(argv)[credential_proxy.WRITE_REFUSAL_KEY])
+        not_writes = (
+            ["kubectl", "create", "deployment", "x", "--image=y", "--dry-run=client"],  # a local render
+            ["kubectl", "exec", "web-0", "--", "sh"],  # refused, but not a state change the runtime stops on
+            ["kubectl", "rollout", "csr-tenant-b", "deploy/x"],  # a positional, not a subverb
+            ["kubectl", "--as=admin", "get", "pods"],  # a flag rule
+            ["gcloud", "container", "clusters", "delete", "prod"],  # gcp.read-only: also refuses unlisted reads
+        )
+        for argv in not_writes:
+            with self.subTest(argv=argv):
+                self.assertIs(False, self._decide(argv).get(credential_proxy.WRITE_REFUSAL_KEY, False))
+
     def test_the_gate_can_be_switched_off(self):
         CredentialProxyHandler.enforce_read_only = False
         self.assertIsNone(self._decide(["kubectl", "delete", "ns", "prod"]))
@@ -11196,25 +13005,19 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
         CredentialProxyHandler.enforce_read_only = False
         self.assertTrue(self._serve_with(None))
 
-    def test_serve_turns_gcloud_file_logging_off_in_the_exec_role_only(self):
-        # An exec pod's state volume is sized for no gcloud log files; the
-        # broker and the sidecar roles keep gcloud's default.
-        for role, off in (
-            (credential_proxy_client.EXEC_ROLE, True),
-            ("broker", False),
-            ("combined", False),
-        ):
+    def test_serve_turns_gcloud_file_logging_off_in_every_role(self):
+        # No role's state volume is sized for gcloud's log files: each command
+        # leaves one, and gcloud keeps them for 30 days.
+        for role in (credential_proxy_client.EXEC_ROLE, "broker", "combined"):
             with self.subTest(role=role):
                 self._serve_with(None, extra_env={"CREDENTIAL_PROXY_ROLE": role})
                 env = CredentialProxyHandler.executor.environment
-                self.assertEqual(
-                    "1" if off else None, env.get(credential_proxy.GCLOUD_FILE_LOGGING_OFF_ENV)
-                )
+                self.assertEqual("1", env.get(credential_proxy.GCLOUD_FILE_LOGGING_OFF_ENV))
 
     def test_serve_keeps_the_pods_allocator_and_gcloud_logging_variables_from_commands(self):
         # The proxy gives the commands it runs a fixed list of names from its
         # own environment. These two, which an operator can set on the pod
-        # (`platformAgent.deployment.env`), are not on it, and the exec role
+        # (`platformAgent.deployment.env`), are not on it, and every role
         # sets the gcloud name itself, to its own value. This keeps both in the
         # proxy's environment from the start of `serve` to the end of each
         # command, and reads what a gcloud and a kubectl command were given.
@@ -11239,8 +13042,8 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
             stand_ins[argv[0]] = str(stand_in)
         for role, gcloud_logging_off in (
             (credential_proxy_client.EXEC_ROLE, "1"),
-            ("broker", unset),
-            ("combined", unset),
+            ("broker", "1"),
+            ("combined", "1"),
         ):
             self._serve_with(None, extra_env={"CREDENTIAL_PROXY_ROLE": role, **pod_environment})
             executor = CredentialProxyHandler.executor
@@ -11264,7 +13067,7 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
         # bootstrap command does not reach that list. This starts `serve` with
         # one, for each role, with both names in the proxy's environment, and
         # reads what the command was given. On GKE the operator's bootstrap
-        # command runs gcloud. The exec role sets the gcloud name itself, to
+        # command runs gcloud. Every role sets the gcloud name itself, to
         # its own value; the pod's value must not replace it.
         pod_environment = {
             "MALLOC_ARENA_MAX": "2",
@@ -11280,8 +13083,8 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
         )
         for role, gcloud_logging_off in (
             (credential_proxy_client.EXEC_ROLE, "1"),
-            ("broker", unset),
-            ("combined", unset),
+            ("broker", "1"),
+            ("combined", "1"),
         ):
             with self.subTest(role=role):
                 self._serve_with(
@@ -12447,7 +14250,7 @@ class VcsRouteTest(unittest.TestCase):
         self.assertEqual(
             {"capabilities", "clone", "snapshot", "identity", "proposal-list", "proposal-view",
              "proposal-commits", "proposal-reviews", "proposal-closer", "proposal-claim",
-             "issue-list", "issue-view", "branch-view", "revision-contains"},
+             "proposal-classify-risk", "issue-list", "issue-view", "branch-view", "revision-contains"},
             unclassified,
             "a new verb must be classified as a read or a write",
         )
@@ -12496,7 +14299,7 @@ class VcsRouteTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {vcs_broker.WRITE_MODE_ENV: "none"}), mock.patch.object(
             credential_proxy, "managed_repositories", return_value=frozenset()
         ):
-            for verb in ("clone", "proposal-view", "issue-create", "issue-comment", "label-ensure"):
+            for verb in ("clone", "proposal-view", "proposal-classify-risk", "issue-create", "issue-comment", "label-ensure"):
                 with self.subTest(verb=verb):
                     status, payload = self._handler(
                         f"/v1/vcs/{verb}", {"repository": "https://github.com/acme/infra"}, self.broker()
@@ -13673,7 +15476,7 @@ class ServiceAccountAuthenticatorTest(unittest.TestCase):
         def explode(request, *args, **kwargs):
             raise urllib.error.URLError("connection refused")
 
-        with mock.patch.object(credential_proxy.urllib.request, "urlopen", explode):
+        with mock.patch.object(urllib.request.OpenerDirector, "open", side_effect=explode):
             with self.assertRaises(credential_proxy.AuthenticationError):
                 authenticator.authenticate(self._headers("Bearer agent-token"))
 
@@ -13756,7 +15559,7 @@ class ServiceAccountAuthenticatorTest(unittest.TestCase):
             captured["authorization"] = request.get_header("Authorization")
             return Response(json.dumps({"status": self._ok_status()}).encode("utf-8"))
 
-        with mock.patch.object(credential_proxy.urllib.request, "urlopen", fake_urlopen):
+        with mock.patch.object(urllib.request.OpenerDirector, "open", side_effect=fake_urlopen):
             authenticator.authenticate(self._headers("Bearer agent-token"))
 
         self.assertEqual(
@@ -13897,7 +15700,7 @@ class AudienceRoleTest(unittest.TestCase):
             captured["body"] = json.loads(request.data.decode("utf-8"))
             return Response(json.dumps({"status": self._status([self.CHAT])}).encode())
 
-        with mock.patch.object(credential_proxy.urllib.request, "urlopen", fake_urlopen):
+        with mock.patch.object(urllib.request.OpenerDirector, "open", side_effect=fake_urlopen):
             authenticator.authenticate({"Authorization": "Bearer gateway-token"})
 
         self.assertEqual([self.SHELL, self.CHAT], captured["body"]["spec"]["audiences"])
@@ -14200,7 +16003,8 @@ class RequiredRoleTest(unittest.TestCase):
 
     def test_the_teams_routes_admit_the_a2a_gateway_only_when_the_operator_says_so(self):
         """The Teams relay has one consumer per install, Hermes or the A2A
-        gateway's teams backend (the operator's A2A_TEAMS_BACKEND switch). The
+        gateway's teams backend (spec.integration.teams.backend, or the operator's
+        A2A_TEAMS_BACKEND=false for an agent that names none). The
         broker learns which from CREDENTIAL_PROXY_TEAMS_A2A_CALLER: without it
         the routes are the chat role's alone, so a Chat-armed gateway's token
         cannot reach a Hermes-served Teams queue; with it both roles are
@@ -15288,6 +17092,19 @@ class MCPVcsVerbGateTest(unittest.TestCase):
         self.assertEqual(HTTPStatus.FORBIDDEN, status)
         self.assertEqual("REPOSITORY_NOT_MANAGED", payload["code"])
         route.assert_not_called()
+
+    def test_proposal_view_for_mcp_is_redacted(self):
+        # The A2A MCP server answers clients outside the cluster, whose model
+        # reads the proposal's text as the install's forge credential fetched it.
+        token_shape = "ghp_SyntheticMcpProposalView0123456789ab"
+        route = mock.Mock(return_value={"body": f"rotated {token_shape}", "number": 7})
+        handler = self._handler("proposal-view", credential_proxy.CALLER_ROLE_MCP)
+        with mock.patch.object(
+            credential_proxy.vcs_broker, "route_table", return_value={"proposal-view": route}
+        ), mock.patch.object(credential_proxy, "repository_is_managed", return_value=True):
+            handler._handle_vcs_post()
+        self.assertEqual((HTTPStatus.OK, {"body": "rotated [REDACTED]", "number": 7}), handler.replies[0])
+        self.assertIn(credential_proxy.CALLER_ROLE_MCP, credential_proxy.REDACTED_VCS_READ_ROLES)
 
     def test_curator_reaches_snapshot_only_on_a_managed_repository(self):
         route = mock.Mock(return_value={"archiveBase64": ""})
@@ -19018,6 +20835,36 @@ class SweepTransportTest(unittest.TestCase):
 
         return Opener(*answers)
 
+    def test_a_failed_sweep_mint_reads_as_no_credential_and_never_reaches_the_forge(self):
+        """The readings sweep reports the cause by this code: `unauthorized`, not a fault of the forge's."""
+        import vcs_readings
+
+        forge = _forge_class("github")(refresh=mock.Mock(side_effect=AssertionError("no refresh")))
+        for failure in (RuntimeError("sweep credential mint failed"), TimeoutError("sweep credential mint timed out")):
+            with self.subTest(failure=type(failure).__name__):
+                executor = _SweepExecutor()
+                executor.mint_sweep_credential = mock.Mock(side_effect=failure)
+                opener = self._opener({"items": []})
+                transport = credential_proxy.sweep_transport_for(executor, forge, "acme/gitops", opener=opener)
+                with self.assertRaises(providers.WorkspaceError) as raised:
+                    transport.api("GET", "search/issues")
+                self.assertEqual("FORGE_CREDENTIAL_UNAVAILABLE", raised.exception.fields.get("code"))
+                self.assertIs(failure, raised.exception.__cause__)
+                self.assertEqual([], opener.requests, "the forge is not asked without a token")
+                self.assertEqual("unauthorized", vcs_readings.connection_state(raised.exception))
+                self.assertNotIn(str(failure), str(raised.exception), "the helper's text stays out of the refusal")
+
+    def test_a_repository_that_is_not_managed_keeps_its_own_refusal(self):
+        import vcs_readings
+
+        forge = _forge_class("github")(refresh=mock.Mock(side_effect=AssertionError("no refresh")))
+        executor = _SweepExecutor()
+        executor.mint_sweep_credential = mock.Mock(side_effect=PermissionError("acme/gitops is not a repository this install manages"))
+        transport = credential_proxy.sweep_transport_for(executor, forge, "acme/gitops", opener=self._opener({"items": []}))
+        with self.assertRaises(PermissionError) as raised:
+            transport.api("GET", "search/issues")
+        self.assertEqual("unauthorized", vcs_readings.connection_state(raised.exception))
+
     def test_github_com_gets_an_http_transport_at_api_github_com(self):
         forge = _forge_class("github")(refresh=mock.Mock(side_effect=AssertionError("no refresh")))
         executor = _SweepExecutor()
@@ -20193,10 +22040,25 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         # The design doc and the site's observability page list these words: a
         # new routed host adds one, and both pages then need it.
         self.assertEqual(
-            {"monitoring", "cloudtrace", "container", "logging"},
+            {"monitoring", "cloudtrace", "container", "logging", "cloudbilling"},
             set(credential_proxy.API_RELAY_AUDIT_SUBCOMMANDS.values()),
         )
         self.assertNotIn(credential_proxy.API_RELAY_AUDIT_TOOL, CommandExecutor.ALLOWED_EXECUTABLES)
+
+    def test_cloudbilling_catalog_read_is_forwarded_with_cloudbilling_audit_subcommand(self):
+        self.reply.update(body=b'{"skus":[{"skuId":"0000-0000-0000"}]}')
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, _, payload = self._json_request(
+                "/v1/gcp/cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus?currencyCode=USD&pageSize=100"
+            )
+        self.assertEqual(200, status)
+        self.assertEqual({"skus": [{"skuId": "0000-0000-0000"}]}, payload)
+        self.assertEqual(1, len(self.upstream_requests))
+        self.assertEqual("/v1/services/6F81-5844-456A/skus?currencyCode=USD&pageSize=100", self.upstream_requests[0][0])
+        self.assertEqual(["cloudbilling.googleapis.com"], self.relay.hosts)
+        audits = self._audits(logs)
+        self.assertEqual(["started", "completed"], [a["status"] for a in audits])
+        self.assertEqual(["cloudbilling", "cloudbilling"], [a["subcommand"] for a in audits])
 
     def test_in_a_custom_universe_the_audit_subcommand_is_still_the_service_word(self):
         universe = "apis-tpczero.example"
@@ -20252,6 +22114,36 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
             path or self.ENTRIES_LIST, token=token, method="POST", body=raw,
             headers={"Content-Type": "application/json", **(headers or {})},
         )
+
+    def test_an_entries_list_filter_drops_an_excluded_clusters_entries(self):
+        # The same clause `gcloud logging read` gets (cluster_metadata_scope):
+        # ANDed onto the caller's filter, never parsed, so whatever it says the
+        # excluded cluster's entries don't come back.
+        self._exclude("kagents-dev", "us-east4", "scratch")
+        clause = 'NOT resource.labels.cluster_name=~"^(scratch)$"'
+        for caller_filter, sent_filter in (
+            (self.ENTRIES_BODY["filter"], f'(\n{self.ENTRIES_BODY["filter"]}\n) AND {clause}'),
+            ('resource.labels.cluster_name="scratch"', f'(\nresource.labels.cluster_name="scratch"\n) AND {clause}'),
+            (None, clause),
+        ):
+            with self.subTest(filter=caller_filter):
+                self.upstream_bodies.clear()
+                body = dict(self.ENTRIES_BODY)
+                if caller_filter is None:
+                    body.pop("filter")
+                else:
+                    body["filter"] = caller_filter
+                status, _, _ = self._entries_list(body)
+                self.assertEqual(200, status)
+                [sent] = self.upstream_bodies
+                self.assertEqual(sent_filter, json.loads(sent)["filter"])
+
+    def test_an_entries_list_filter_that_could_swallow_the_clause_is_refused(self):
+        self._exclude("kagents-dev", "us-east4", "scratch")
+        status, _, payload = self._entries_list({**self.ENTRIES_BODY, "filter": 'x="open'})
+        self.assertEqual(403, status)
+        self.assertEqual(scope_exclude.RULE_EXCLUDED_CLUSTER, payload["rule"])
+        self.assertEqual([], self.upstream_bodies)
 
     def test_an_entries_list_reaches_the_upstream_as_the_brokers_own_post(self):
         self.reply.update(body=b'{"entries":[{"insertId":"a"}],"nextPageToken":"t"}')
@@ -21482,6 +23374,30 @@ class ScopeExecRouteTest(unittest.TestCase):
         self.assertEqual("c1 us-central1\n", body["stdout"])
         self.assertEqual(2, len(self.calls.read_text(encoding="utf-8").splitlines()))
 
+    def test_the_management_project_variable_opens_the_probe_for_that_project_alone(self):
+        mgmt_probe = [*SCOPE_PROBE[:5], "mgmt-proj", SCOPE_PROBE[6]]
+        self.refused({"argv": mgmt_probe}, credential_proxy.scope_policy.RULE_SCOPE_ARGUMENT)
+        with mock.patch.dict(os.environ, {credential_proxy.scope_policy.MANAGEMENT_PROJECT_ENV: " mgmt-proj \n"}):
+            status, body = self.scope({"argv": mgmt_probe})
+            self.assertEqual(200, status, body)
+            self.assertEqual("c1 us-central1\n", body["stdout"])
+            # Only the clusters list takes it, and it opens nothing else.
+            self.refused({"argv": SCOPE_PROBE}, credential_proxy.scope_policy.RULE_SCOPE_ARGUMENT)
+            self.refused({"argv": ["gcloud", "compute", "shared-vpc", "list-associated-resources", "mgmt-proj",
+                                   "--format=json(id,type)"]}, credential_proxy.scope_policy.RULE_SCOPE_ARGUMENT)
+        self.assertEqual(["container clusters list --project mgmt-proj --format=value(name,location)"],
+                         self.calls.read_text(encoding="utf-8").splitlines())
+
+    def test_a_declared_project_opens_the_probe_unless_excluded(self):
+        declaration = json.loads(self.scope_file.read_text(encoding="utf-8"))
+        declaration["projects"] = ["team-a", "legacy-1"]
+        declaration["exclude"]["projects"] = ["legacy-*"]
+        self.scope_file.write_text(json.dumps(declaration), encoding="utf-8")
+        status, body = self.scope({"argv": [*SCOPE_PROBE[:5], "team-a", SCOPE_PROBE[6]]})
+        self.assertEqual(200, status, body)
+        self.refused({"argv": [*SCOPE_PROBE[:5], "legacy-1", SCOPE_PROBE[6]]},
+                     credential_proxy.scope_policy.RULE_SCOPE_ARGUMENT)
+
     def test_a_failed_lookup_records_nothing(self):
         self.exit_file.write_text("1", encoding="utf-8")
         status, body = self.scope({"argv": SCOPE_ASSET_SEARCH})
@@ -21732,6 +23648,88 @@ class TeamsRelayTest(unittest.TestCase):
             )
             self.assertEqual(res, {"id": "act-resp-1"})
 
+    def test_teams_relay_opens_a_one_to_one_conversation_and_writes_the_body_itself(self):
+        relay = TeamsRelay(app_id="app-id-123", app_password="secret-password", tenant_id="tenant-1")
+        relay._token, relay._token_expires_at = "cached", 9999999999.0
+        person = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        with mock.patch.object(credential_proxy._TEAMS_OPENER, "open") as mock_open:
+            mock_resp = mock.MagicMock()
+            mock_resp.read.return_value = json.dumps({"id": "a:1chat"}).encode("utf-8")
+            mock_resp.__enter__.return_value = mock_resp
+            mock_open.return_value = mock_resp
+            for path in ("v3/conversations", "/V3/Conversations"):
+                res = relay.api_call(
+                    service_url="https://smba.trafficmanager.net/teams/",
+                    path=path,
+                    method="POST",
+                    payload={"members": [{"id": person}]},
+                )
+                self.assertEqual(res, {"id": "a:1chat"})
+                request = mock_open.call_args.args[0]
+                self.assertEqual(request.full_url, "https://smba.trafficmanager.net/teams/v3/conversations")
+                self.assertEqual(request.get_method(), "POST")
+                self.assertEqual(
+                    json.loads(request.data),
+                    {
+                        "bot": {"id": "28:app-id-123"},
+                        "members": [{"id": person}],
+                        "channelData": {"tenant": {"id": "tenant-1"}},
+                        "tenantId": "tenant-1",
+                        "isGroup": False,
+                    },
+                )
+            relay.api_call(
+                service_url="https://smba.trafficmanager.net/teams/",
+                path="v3/conversations",
+                payload={"members": [{"id": "29:1aBc_d-E"}]},
+            )
+            self.assertEqual(json.loads(mock_open.call_args.args[0].data)["members"], [{"id": "29:1aBc_d-E"}])
+
+    def test_teams_relay_refuses_any_other_conversation_to_open(self):
+        relay = TeamsRelay(app_id="app-id-123", app_password="secret-password", tenant_id="tenant-1")
+        relay._token, relay._token_expires_at = "cached", 9999999999.0
+        person = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        url = "https://smba.trafficmanager.net/teams/"
+        refused = [
+            ("PUT", {"members": [{"id": person}]}),
+            # DELETE is the relay's for a reaction alone.
+            ("DELETE", {"members": [{"id": person}]}),
+            ("POST", None),
+            ("POST", {}),
+            ("POST", {"members": []}),
+            ("POST", {"members": [{"id": person}, {"id": person}]}),
+            ("POST", {"members": [{"id": person}], "isGroup": True}),
+            ("POST", {"members": [{"id": person}], "activity": {"type": "message", "text": "hi"}}),
+            ("POST", {"members": [{"id": person}], "channelData": {"tenant": {"id": "other"}}}),
+            ("POST", {"members": [{"id": person}], "tenantId": "other"}),
+            ("POST", {"members": [{"id": person}], "bot": {"id": "28:someone-else"}}),
+            ("POST", {"members": [{"id": person, "name": "x"}]}),
+            ("POST", {"members": [{"id": "someone@example.com"}]}),
+            # A person's id is matched whole and in ASCII: no trailing
+            # newline, no letter that only case folding makes one.
+            ("POST", {"members": [{"id": "0f8fad5b-d9cb-469f-a165-70867728950e\n"}]}),
+            ("POST", {"members": [{"id": "29:abc\n"}]}),
+            ("POST", {"members": [{"id": "29:\u017f"}]}),
+            ("POST", {"members": [{"id": "29:\u212a"}]}),
+            ("POST", {"members": [{"id": "28:another-bot"}]}),
+            ("POST", {"members": [{"id": "19:meeting@thread.v2"}]}),
+            ("POST", {"members": [{"id": 7}]}),
+            ("POST", {"members": ["" + person]}),
+        ]
+        with mock.patch.object(credential_proxy._TEAMS_OPENER, "open") as mock_open:
+            for method, payload in refused:
+                with self.subTest(method=method, payload=payload), self.assertRaises(ValueError):
+                    relay.api_call(service_url=url, path="v3/conversations", method=method, payload=payload)
+            for path in ("v3/conversations/", "v3/conversations?x=1", "v3/conversations/..", "v3//conversations"):
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    relay.api_call(service_url=url, path=path, payload={"members": [{"id": person}]})
+            # An install with no tenant configured has nothing to hold the chat to.
+            open_tenant = TeamsRelay(app_id="app-id-123", app_password="secret-password")
+            open_tenant._token, open_tenant._token_expires_at = "cached", 9999999999.0
+            with self.assertRaises(ValueError):
+                open_tenant.api_call(service_url=url, path="v3/conversations", payload={"members": [{"id": person}]})
+            mock_open.assert_not_called()
+
     def test_teams_relay_upstream_rejection_carries_the_error_code(self):
         import io
         relay = TeamsRelay(app_id="app-id-123", app_password="secret-password")
@@ -21825,6 +23823,50 @@ class TeamsRelayTest(unittest.TestCase):
             with self.subTest(path=path, method=method):
                 with self.assertRaises(ValueError):
                     relay.api_call(service_url="https://smba.trafficmanager.net/teams/", path=path, method=method, payload={})
+
+    def test_teams_relay_admits_put_and_delete_on_one_reaction_only(self):
+        """The gateway marks a person's message with the bot's own reaction:
+        a PUT adds it and a DELETE removes it, on the reactions path of one
+        activity and nowhere else, each with its method kept and no body."""
+        relay = TeamsRelay(app_id="app-id-123", app_password="secret-password")
+        reaction = "v3/conversations/19:abc@thread.tacv2;messageid=1/activities/act-1/reactions/like"
+        with mock.patch.object(credential_proxy._TEAMS_OPENER, "open") as mock_open:
+            mock_resp = mock.MagicMock()
+            mock_resp.read.return_value = json.dumps({"access_token": "token1", "expires_in": 3600}).encode("utf-8")
+            mock_resp.__enter__.return_value = mock_resp
+            mock_open.return_value = mock_resp
+            relay._get_access_token()
+            mock_resp.read.return_value = b""
+            mock_resp.status = 200
+            for method in ("put", "DELETE"):
+                with self.subTest(method=method):
+                    res = relay.api_call(service_url="https://smba.trafficmanager.net/teams/", path=reaction, method=method)
+                    self.assertEqual(res, {"status": "ok", "statusCode": 200})
+                    sent = mock_open.call_args[0][0]
+                    self.assertEqual(sent.get_method(), method.upper())
+                    self.assertTrue(sent.full_url.endswith("/activities/act-1/reactions/like"))
+                    self.assertIsNone(sent.data)
+            calls = mock_open.call_count
+            for path, method in (
+                (reaction, "POST"),
+                (reaction, "PATCH"),
+                (reaction, "GET"),
+                ("v3/conversations/19:abc/activities/act-1", "DELETE"),
+                ("v3/conversations/19:abc/activities", "DELETE"),
+                ("v3/conversations/19:abc/activities/act-1/reactions", "PUT"),
+                ("v3/conversations/19:abc/activities/act-1/reactions/", "PUT"),
+                ("v3/conversations/19:abc/activities/act-1/reactions/like/more", "PUT"),
+                ("v3/conversations/19:abc/activities/act-1/reactions/li%6Be", "PUT"),
+                ("v3/conversations/19:abc/activities/act-1/reactions/..", "DELETE"),
+                ("v3/conversations/19:abc/activities/history/reactions/like", "PUT"),
+                ("v3/conversations/19:abc/activities/History/reactions/like", "DELETE"),
+                ("v3/conversations/19:abc/activities/act-1/members/like", "DELETE"),
+                ("v3/conversations/19:abc/reactions/like", "PUT"),
+            ):
+                with self.subTest(path=path, method=method):
+                    with self.assertRaises(ValueError):
+                        relay.api_call(service_url="https://smba.trafficmanager.net/teams/", path=path, method=method)
+            self.assertEqual(mock_open.call_count, calls, "a refused call reached the network")
 
     def test_teams_relay_api_call_refuses_http_redirects_over_real_socket(self):
         class RedirectingHandler(http.server.BaseHTTPRequestHandler):
@@ -22359,7 +24401,13 @@ class BusyReplyNamesItsBoundTest(unittest.TestCase):
         handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
         handler.metrics = credential_proxy.ProxyMetrics()
         handler.replies = []
-        handler._json = lambda status, payload: handler.replies.append((status, payload))
+        handler.reply_headers = []
+
+        def _capture_json(status, payload, headers=None):
+            handler.replies.append((status, payload))
+            handler.reply_headers.append(headers)
+
+        handler._json = _capture_json
         handler._busy(credential_proxy.CommandSlotUnavailable("held", bound=bound))
         return handler
 
@@ -22378,6 +24426,12 @@ class BusyReplyNamesItsBoundTest(unittest.TestCase):
                        credential_proxy_client.BUSY_BOUND_KEY: bound, "error": "held"})],
                     handler.replies,
                 )
+                expected_headers = (
+                    {credential_proxy.RETRY_AFTER_HEADER: str(credential_proxy.HANDOFF_DRAINING_RETRY_AFTER_SECONDS)}
+                    if bound == credential_proxy_client.ADMISSION_BOUND_DRAINING
+                    else None
+                )
+                self.assertEqual([expected_headers], handler.reply_headers)
                 self.assertIn(
                     f'{credential_proxy.ADMISSION_REFUSALS_METRIC}{{bound="{bound}",class="interactive"}} 1',
                     handler.metrics.render(),
@@ -22446,6 +24500,7 @@ class ServeStartsNoRelayOnAnExecPodTest(unittest.TestCase):
             "CREDENTIAL_PROXY_SCOPED_SA_POOL": "0",
             "WATCHER_PUBSUB_SUBSCRIPTION": "projects/p/subscriptions/drift",
             "GOOGLE_CHAT_PROJECT_ID": "p",
+            "GOOGLE_CHAT_SERVICE_ACCOUNT": "kubeagents-chat-gsa@p.iam.gserviceaccount.com",
             "GOOGLE_CHAT_SUBSCRIPTION_NAME": "chat",
             "A2A_GOOGLE_CHAT_SUBSCRIPTION_NAME": "a2a-chat",
             "SLACK_BOT_TOKEN": "xoxb-test",
@@ -22490,6 +24545,20 @@ class ServeStartsNoRelayOnAnExecPodTest(unittest.TestCase):
     def test_the_stateful_broker_starts_them(self):
         relays, pubsub, metrics_listener, thread_targets = self._serve("broker")
         self.assertEqual(2, relays["GoogleChatRelay"].call_count)
+        relays["GoogleChatRelay"].assert_has_calls(
+            [
+                mock.call(
+                    "p",
+                    "chat",
+                    service_account_email="kubeagents-chat-gsa@p.iam.gserviceaccount.com",
+                ),
+                mock.call(
+                    "p",
+                    "a2a-chat",
+                    service_account_email="kubeagents-chat-gsa@p.iam.gserviceaccount.com",
+                ),
+            ]
+        )
         relays["TeamsRelay"].assert_called_once()
         pubsub.assert_called_once()
         self.assertIn("initialize_slack_relay", thread_targets)

@@ -59,8 +59,9 @@ readonly VALIDATED_CAPABILITIES_PART_KEY='suite_part'
 readonly VALIDATED_CAPABILITIES_PART_LINE_RE="^${VALIDATED_CAPABILITIES_PART_KEY}: [1-9][0-9]*$"
 # The stack-bearing cases of the nightly's main part that run in main-b,
 # main-c, main-d and main-e, when EVAL_NIGHTLY_PART splits that part in five
-# (#3384, #4238): a stack-bearing case on no list runs in main-a, which
-# otherwise holds only the onboarding cases' chain (unit_state_lock).
+# (#3384, #4238): a stack-bearing case that takes the infra lock and is on
+# no list runs in main-a, which otherwise holds only the onboarding cases'
+# chain (unit_state_lock).
 readonly EVAL_NIGHTLY_MAIN_B_FILE="eval/nightly-main-b.txt"
 readonly EVAL_NIGHTLY_MAIN_C_FILE="eval/nightly-main-c.txt"
 readonly EVAL_NIGHTLY_MAIN_D_FILE="eval/nightly-main-d.txt"
@@ -270,6 +271,7 @@ readonly EVAL_INJECT_LOCAL_PORT_BASE=29099
 # long enough for a slow API server, short against the 5m grace period.
 readonly EVAL_CANCEL_CUTS_MODEL_JOB_TYPES="presubmit batch"
 readonly EVAL_CANCEL_SCALE_REQUEST_TIMEOUT="30s"
+readonly EVAL_CANCEL_MARKER="cancelled"
 
 # release_inflight_note (beside the ledger reset, section 5): the sandbox
 # pod's shell container, the scratch directory audit_report.py writes its
@@ -356,7 +358,14 @@ readonly EVAL_FENCE_GATEWAY_AWAY_LATCH=".gateway-away"
 readonly EVAL_ARM_CLEAR_TIMEOUT_SECONDS=600
 # scheduled_audits: how long one exec that pauses or resumes the clock-started audits
 # may take. Each is a `hermes cron` call of a few seconds, bounded at 30s by the
-# script, so five stalled calls still finish and name themselves inside this.
+# script and not tried again in a pass once it has timed out. A first-run
+# audit's pause comes after one more read of the roster and the runs' ledger,
+# bounded at 10s by the ledger's busy timeout. So a pause whose every call
+# stalls still finishes and names them inside this when it covers the
+# first-run stage's audits, or the other model-run jobs
+# (scripts/test_ci_pause_scheduled_audits.py holds both). A pass over the
+# other model-run jobs and stage audits together can outlast it: a pause once
+# the stage is past some of its audits, or the resume of all that were paused.
 readonly EVAL_PAUSE_AUDITS_TIMEOUT_SECONDS=300
 readonly EVAL_PAUSE_AUDITS_ATTEMPTS=3
 readonly EVAL_PAUSE_AUDITS_DECIDED_EXIT=3
@@ -669,7 +678,7 @@ if [ "${EVAL_FORGE_SELF_MANAGED}" = "yes" ]; then
     exit 1
   fi
   if ! openssl x509 -noout -text -in "${EVAL_FORGE_CA_FILE}" 2>/dev/null | grep -q 'CA:TRUE'; then
-    echo "ERROR: ${EVAL_FORGE_CA_FILE} is not a CA certificate (it does not parse, or its basicConstraints lack CA:TRUE); make it with hack/ghes-proxy/make-certs.sh on Linux (kube-agents#3682)." >&2
+    echo "ERROR: ${EVAL_FORGE_CA_FILE} is not a CA certificate (it does not parse, or its basicConstraints lack CA:TRUE); make it with hack/ghes-proxy/make-certs.sh (kube-agents#3682)." >&2
     exit 1
   fi
 fi
@@ -1055,6 +1064,9 @@ stop_model_calls_on_cancel() {
   done
   [ -n "${cuts}" ] || return 0
   echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Cancelled (JOB_TYPE=${JOB_TYPE}): stopping the fan-out and the model gateway before collecting artifacts ==="
+  if [ -n "${STATE_DIR:-}" ] && [ -d "${STATE_DIR}" ]; then
+    : > "${STATE_DIR}/${EVAL_CANCEL_MARKER}"
+  fi
   # Only the units still in this shell's job table: a finished unit's PID may
   # since belong to some other process.
   local pid frozen="" running
@@ -1124,11 +1136,7 @@ echo "=== [${EVAL_RUN_STARTED_AT}] Running PR Smoke Test Evaluation for PR #${PR
 profile_begin "cluster-auth: gcloud get-credentials"
 STEP_START=$SECONDS
 echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Authenticating to GKE Cluster ==="
-gke_dns_endpoint_flag "$HOST_CLUSTER_NAME" "$REGION" "$PROJECT_ID"
-# Unquoted on purpose: empty must contribute no argument. See gke_dns_endpoint.sh.
-# shellcheck disable=SC2086
-gcloud container clusters get-credentials "$HOST_CLUSTER_NAME" --region "$REGION" --project "$PROJECT_ID" --quiet \
-  $GKE_DNS_ENDPOINT_FLAG
+get_cluster_credentials "$HOST_CLUSTER_NAME" "$REGION" "$PROJECT_ID"
 echo "✓ Cluster authentication finished in $((SECONDS - STEP_START))s"
 
 # 2b. Seeded-fleet credentials, one kubeconfig per fixture ROLE.
@@ -1280,7 +1288,7 @@ echo "✓ Seeded-fleet credentials finished in $((SECONDS - STEP_START))s"
 # fleet reader's token), a `gcloud container clusters describe` on this job's
 # own credential, which already lists the same clusters above, a `gcloud
 # compute ... list` of a project-scoped role's objects or of the project's
-# reservations (the missing-reservation-pool role), a `gcloud compute
+# reservations (the two reservation roles), a `gcloud compute
 # instances get-serial-port-output` of the startup-fail VM, on the same
 # credential, or one GET of the leased repository's declared-intent note
 # (the catalog's `repository/...` assertions, #5827) with the grading read
@@ -1595,7 +1603,8 @@ mint_ledger_token() { # <label>
     return 0
   fi
   # The token never reaches argv, where ps would show it: python writes it to
-  # stdout and command substitution keeps it in this shell.
+  # stdout, redirected into a mode-0700 directory for read to take back into
+  # this shell without a command substitution.
   #
   # Retried because a short outage should not cost the repetition at all. A
   # unit that cannot mint releases its locks and returns without a run, and
@@ -1608,44 +1617,60 @@ mint_ledger_token() { # <label>
   # The ladder stays at LEDGER_MINT_ATTEMPTS whatever GitHub is doing: an
   # incident lasts longer than any wait a unit holding its locks can afford,
   # and the not-run record is what keeps that from reading as a red.
-  local minted rc attempt=1 delay=2 diagnostics
+  local token expires line rc attempt=1 delay=2 scratch minted diagnostics minted_ok=""
   LEDGER_MINT_LAST_FAILURE=""
-  # The mint's stderr goes through a file so its last line can name the
-  # failure in the record; it is echoed to this shell's stderr as before.
-  diagnostics="$(mktemp)"
-  while :; do
+  # The mint's stdout and stderr go through files in a mode-0700 directory
+  # rather than command substitutions so start_ledger_token_renewal can call
+  # this function while its TERM trap is armed; stderr is echoed to this
+  # shell's stderr as before.
+  scratch="${LEDGER_TOKEN_RENEW_SCRATCH:-${TMPDIR:-/tmp}/ledger-mint.$$.${BASHPID:-0}.${RANDOM:-0}}"
+  rm -rf "${scratch}"
+  mkdir -m 0700 "${scratch}" || return 1
+  minted="${scratch}/out"
+  diagnostics="${scratch}/err"
+  while [ -z "${minted_ok}" ]; do
     rc=0
-    minted="$(LEDGER_MINT_BODY="${LEDGER_GRADING_MINT_BODY}" _ledger_token_mint 2>"${diagnostics}")" || rc=$?
+    LEDGER_MINT_BODY="${LEDGER_GRADING_MINT_BODY}" _ledger_token_mint >"${minted}" 2>"${diagnostics}" || rc=$?
     cat "${diagnostics}" >&2
     if [ "${rc}" -eq 0 ]; then
       LEDGER_MINT_LAST_FAILURE=""
-      break
-    fi
-    LEDGER_MINT_LAST_FAILURE="$(tail -n 1 "${diagnostics}")"
-    if [ "${rc}" -ne "${LEDGER_MINT_RETRYABLE}" ] || [ "${attempt}" -ge "${LEDGER_MINT_ATTEMPTS}" ]; then
-      rm -f "${diagnostics}"
-      echo "ERROR: ${1}: could not mint a ledger read token from App ${EVAL_LEDGER_APP_ID}," \
-           "installation ${EVAL_LEDGER_INSTALLATION_ID}, key ${EVAL_LEDGER_APP_KEY_FILE}." >&2
-      echo "       Grading a ledger issue needs it; not falling back to the mounted PAT." >&2
-      if [ "${rc}" -eq "${LEDGER_MINT_RETRYABLE}" ]; then
-        return "${LEDGER_MINT_RETRYABLE}"
+      minted_ok=1
+    else
+      while IFS= read -r line; do
+        LEDGER_MINT_LAST_FAILURE="${line}"
+      done <"${diagnostics}"
+      if [ "${rc}" -ne "${LEDGER_MINT_RETRYABLE}" ] || [ "${attempt}" -ge "${LEDGER_MINT_ATTEMPTS}" ]; then
+        rm -rf "${scratch}"
+        echo "ERROR: ${1}: could not mint a ledger read token from App ${EVAL_LEDGER_APP_ID}," \
+             "installation ${EVAL_LEDGER_INSTALLATION_ID}, key ${EVAL_LEDGER_APP_KEY_FILE}." >&2
+        echo "       Grading a ledger issue needs it; not falling back to the mounted PAT." >&2
+        if [ "${rc}" -eq "${LEDGER_MINT_RETRYABLE}" ]; then
+          return "${LEDGER_MINT_RETRYABLE}"
+        fi
+        return 1
       fi
-      return 1
+      echo "Ledger token (${1}): attempt ${attempt} of ${LEDGER_MINT_ATTEMPTS} hit a transient failure, retrying in ${delay}s" >&2
+      sleep "${delay}"
+      attempt=$((attempt + 1))
+      delay=$((delay * 4))
     fi
-    echo "Ledger token (${1}): attempt ${attempt} of ${LEDGER_MINT_ATTEMPTS} hit a transient failure, retrying in ${delay}s" >&2
-    sleep "${delay}"
-    attempt=$((attempt + 1))
-    delay=$((delay * 4))
   done
+  read -r token expires <"${minted}" || true
   # The installation's hourly budget as the mint read it (LEDGER_BUDGET_PREFIX
   # in hack/ledger_token_mint.py; empty when that read failed), kept beside
   # the mint so a day of runs shows how much of the shard one run spends
   # (#6240). Taken from the file, so a renewal's discarded stderr keeps it.
-  local budget
-  budget="$(grep -m 1 "^${LEDGER_BUDGET_PREFIX}" "${diagnostics}" || true)"
-  rm -f "${diagnostics}"
-  export BENCH_GITHUB_TOKEN="${minted%% *}"
-  echo "Ledger token (${1}): minted from App ${EVAL_LEDGER_APP_ID}, installation ${EVAL_LEDGER_INSTALLATION_ID}, expires ${minted##* }${budget:+; ${budget}}" >> "${EVAL_GRADING_LOG}"
+  local budget=""
+  while IFS= read -r line; do
+    case "${line}" in
+      "${LEDGER_BUDGET_PREFIX}"*)
+        [ -n "${budget}" ] || budget="${line}"
+        ;;
+    esac
+  done <"${diagnostics}"
+  rm -rf "${scratch}"
+  export BENCH_GITHUB_TOKEN="${token}"
+  echo "Ledger token (${1}): minted from App ${EVAL_LEDGER_APP_ID}, installation ${EVAL_LEDGER_INSTALLATION_ID}, expires ${expires}${budget:+; ${budget}}" >> "${EVAL_GRADING_LOG}"
 }
 
 # Keeps a unit's grading token alive for as long as its devops-bench runs.
@@ -1680,35 +1705,36 @@ start_ledger_token_renewal() { # <label> <file>
   (
     waited=0
     failures=0
+    LEDGER_TOKEN_RENEW_SCRATCH="${file}.mint"
     # See stop_ledger_token_renewal: TERM ends a nap at once and a renewal
     # command only once it has returned. The nap is the renewer's only job, so
-    # the trap ends what jobs -p lists: it keeps no record of the nap's pid for
-    # a TERM to arrive ahead of.
-    napping=""
-    trap 'napping="$(jobs -p)"; [ -z "${napping}" ] || kill ${napping} 2>/dev/null || true; exit 0' TERM
+    # the trap ends it by job spec (`kill %%`) without a command substitution,
+    # and removes any scratch directory a mint in progress left behind.
+    trap 'kill %% 2>/dev/null || true; rm -rf "${LEDGER_TOKEN_RENEW_SCRATCH}"; exit 0' TERM
     while :; do
       sleep "${LEDGER_TOKEN_RENEW_TICK_SECONDS}" &
       wait $! 2>/dev/null || true
-      kill -0 "${owner}" 2>/dev/null || exit 0
+      kill -0 "${owner}" 2>/dev/null || { rm -rf "${LEDGER_TOKEN_RENEW_SCRATCH}"; exit 0; }
       waited=$((waited + LEDGER_TOKEN_RENEW_TICK_SECONDS))
-      [ "${waited}" -ge "${LEDGER_TOKEN_RENEW_SECONDS}" ] || continue
-      if mint_ledger_token "${label} renewal" 2>/dev/null \
-        && (umask 077 && printf '%s\n' "${BENCH_GITHUB_TOKEN}" > "${file}.next") \
-        && mv -f "${file}.next" "${file}"; then
-        if [ "${failures}" -gt 0 ]; then
-          echo "Ledger token (${label} renewal): renewed after ${failures} failed attempt(s)" >&2
+      if [ "${waited}" -ge "${LEDGER_TOKEN_RENEW_SECONDS}" ]; then
+        if mint_ledger_token "${label} renewal" 2>/dev/null \
+          && (umask 077 && printf '%s\n' "${BENCH_GITHUB_TOKEN}" > "${file}.next") \
+          && mv -f "${file}.next" "${file}"; then
+          if [ "${failures}" -gt 0 ]; then
+            echo "Ledger token (${label} renewal): renewed after ${failures} failed attempt(s)" >&2
+          fi
+          failures=0
+          waited=0
+        else
+          failures=$((failures + 1))
+          if [ "${failures}" -eq 1 ]; then
+            echo "WARNING: ${label}: could not renew the ledger read token" \
+                 "(${LEDGER_MINT_LAST_FAILURE:-could not write ${file}}); the previous token" \
+                 "stays in ${file} until it expires, and renewal is retried every" \
+                 "${LEDGER_TOKEN_RENEW_RETRY_SECONDS}s without repeating this warning." >&2
+          fi
+          waited=$((LEDGER_TOKEN_RENEW_SECONDS - LEDGER_TOKEN_RENEW_RETRY_SECONDS))
         fi
-        failures=0
-        waited=0
-      else
-        failures=$((failures + 1))
-        if [ "${failures}" -eq 1 ]; then
-          echo "WARNING: ${label}: could not renew the ledger read token" \
-               "(${LEDGER_MINT_LAST_FAILURE:-could not write ${file}}); the previous token" \
-               "stays in ${file} until it expires, and renewal is retried every" \
-               "${LEDGER_TOKEN_RENEW_RETRY_SECONDS}s without repeating this warning." >&2
-        fi
-        waited=$((LEDGER_TOKEN_RENEW_SECONDS - LEDGER_TOKEN_RENEW_RETRY_SECONDS))
       fi
     done
   ) &
@@ -1720,17 +1746,15 @@ start_ledger_token_renewal() { # <label> <file>
 # one command under way and the renewer runs nothing after it: the rm is final.
 # Killed outright, the renewer would leave that command running to write a live
 # token after the rm. A mint under way here is abandoned after its current
-# command (a mint call or a retry sleep), which leaves mint_ledger_token's
-# diagnostics file behind. The GitOps write token's mint is one command
-# substitution, so its whole retry ladder finishes first and its token is
-# dropped unwritten.
+# command (a mint call or a retry sleep), and both the trap and the rm below
+# clean up mint_ledger_token's "${file}.mint" scratch directory.
 stop_ledger_token_renewal() { # <file>
   if [ -n "${LEDGER_TOKEN_RENEWER:-}" ]; then
     kill "${LEDGER_TOKEN_RENEWER}" 2>/dev/null || true
     wait "${LEDGER_TOKEN_RENEWER}" 2>/dev/null || true
   fi
   LEDGER_TOKEN_RENEWER=""
-  rm -f "$1" "$1.next"
+  rm -rf "$1" "$1.next" "$1.mint"
   unset BENCH_GITHUB_TOKEN_FILE
 }
 
@@ -1803,32 +1827,34 @@ start_gitops_write_token() { # <label> <file>
   (
     waited=0
     failures=0
+    LEDGER_RESET_MINT_SCRATCH="${file}.mint"
     # See stop_ledger_token_renewal: TERM ends a nap at once and a renewal
     # command only once it has returned. The nap is the renewer's only job, so
-    # the trap ends what jobs -p lists: it keeps no record of the nap's pid for
-    # a TERM to arrive ahead of.
-    napping=""
-    trap 'napping="$(jobs -p)"; [ -z "${napping}" ] || kill ${napping} 2>/dev/null || true; exit 0' TERM
+    # the trap ends it by job spec (`kill %%`) without a command substitution,
+    # and removes any scratch directory a mint in progress left behind.
+    trap 'kill %% 2>/dev/null || true; rm -rf "${LEDGER_RESET_MINT_SCRATCH}"; exit 0' TERM
     while :; do
       sleep "${LEDGER_TOKEN_RENEW_TICK_SECONDS}" &
       wait $! 2>/dev/null || true
-      kill -0 "${owner}" 2>/dev/null || exit 0
+      kill -0 "${owner}" 2>/dev/null || { rm -rf "${LEDGER_RESET_MINT_SCRATCH}"; exit 0; }
       waited=$((waited + LEDGER_TOKEN_RENEW_TICK_SECONDS))
-      [ "${waited}" -ge "${LEDGER_TOKEN_RENEW_SECONDS}" ] || continue
-      if fresh="$(forge_write_token "${EVAL_LEDGER_REPO}" "${AGENT_PULLS_RESET_PERMISSIONS}" 2>/dev/null)" \
-        && (umask 077 && printf '%s\n' "${fresh}" > "${file}.next") \
-        && mv -f "${file}.next" "${file}"; then
-        if [ "${failures}" -gt 0 ]; then
-          echo "GitOps write token (${label} renewal): renewed after ${failures} failed attempt(s)" >&2
+      if [ "${waited}" -ge "${LEDGER_TOKEN_RENEW_SECONDS}" ]; then
+        if (umask 077 && forge_write_token "${EVAL_LEDGER_REPO}" "${AGENT_PULLS_RESET_PERMISSIONS}" > "${file}.next" 2>/dev/null) \
+          && [ -s "${file}.next" ] \
+          && mv -f "${file}.next" "${file}"; then
+          if [ "${failures}" -gt 0 ]; then
+            echo "GitOps write token (${label} renewal): renewed after ${failures} failed attempt(s)" >&2
+          fi
+          failures=0
+          waited=0
+        else
+          rm -f "${file}.next"
+          failures=$((failures + 1))
+          if [ "${failures}" -eq 1 ]; then
+            echo "WARNING: ${label}: could not renew the GitOps write token; the previous token stays in ${file} until it expires, and renewal is retried every ${LEDGER_TOKEN_RENEW_RETRY_SECONDS}s without repeating this warning." >&2
+          fi
+          waited=$((LEDGER_TOKEN_RENEW_SECONDS - LEDGER_TOKEN_RENEW_RETRY_SECONDS))
         fi
-        failures=0
-        waited=0
-      else
-        failures=$((failures + 1))
-        if [ "${failures}" -eq 1 ]; then
-          echo "WARNING: ${label}: could not renew the GitOps write token; the previous token stays in ${file} until it expires, and renewal is retried every ${LEDGER_TOKEN_RENEW_RETRY_SECONDS}s without repeating this warning." >&2
-        fi
-        waited=$((LEDGER_TOKEN_RENEW_SECONDS - LEDGER_TOKEN_RENEW_RETRY_SECONDS))
       fi
     done
   ) &
@@ -1846,7 +1872,7 @@ stop_gitops_write_token() { # <file>
     wait "${GITOPS_WRITE_TOKEN_RENEWER}" 2>/dev/null || true
   fi
   GITOPS_WRITE_TOKEN_RENEWER=""
-  rm -f "$1" "$1.next"
+  rm -rf "$1" "$1.next" "$1.mint"
   if [ -n "${GITOPS_WRITE_TOKEN_MINTED:-}" ]; then
     unset TF_VAR_bench_gitops_write_token_file
   fi
@@ -2074,15 +2100,25 @@ forge_write_token() { # <owner/repo> [permissions JSON]
 # first attempt and means the grant is missing. Returns as mint_ledger_token
 # does: LEDGER_MINT_RETRYABLE when the last attempt was transient, 1 otherwise.
 ledger_reset_token() { # <owner/repo> [permissions JSON; issues: write when omitted]
-  local body minted rc attempt=1 permissions='{"issues":"write"}'
+  local body token scratch minted rc attempt=1 permissions='{"issues":"write"}'
   [ -n "${2:-}" ] && permissions="$2"
   body="{\"repositories\":[\"${1##*/}\"],\"permissions\":${permissions}}"
+  scratch="${LEDGER_RESET_MINT_SCRATCH:-${TMPDIR:-/tmp}/ledger-reset-mint.$$.${BASHPID:-0}.${RANDOM:-0}}"
+  rm -rf "${scratch}"
+  mkdir -m 0700 "${scratch}" || return 1
+  minted="${scratch}/out"
   while :; do
     # `&&` rather than `if`: the status of a failed `if` test is 0 by the
     # time the body would read it, and this needs the mint's own.
-    minted="$(LEDGER_MINT_BODY="${body}" _ledger_token_mint)" && { printf '%s\n' "${minted%% *}"; return 0; }
+    LEDGER_MINT_BODY="${body}" _ledger_token_mint >"${minted}" && {
+      read -r token _ <"${minted}" || true
+      rm -rf "${scratch}"
+      printf '%s\n' "${token}"
+      return 0
+    }
     rc=$?
     if [ "${rc}" -ne "${LEDGER_MINT_RETRYABLE}" ] || [ "${attempt}" -ge "${LEDGER_RESET_MINT_ATTEMPTS}" ]; then
+      rm -rf "${scratch}"
       if [ "${rc}" -eq "${LEDGER_MINT_RETRYABLE}" ]; then
         return "${LEDGER_MINT_RETRYABLE}"
       fi
@@ -2631,8 +2667,8 @@ scheduled_audits() { # <pause|chain|resume> <label>
 }
 
 # The first-run stage's audits are three of the clock-started ones plus two more, and
-# the stage skips one that is paused, so the lease and fan-out pauses leave them on
-# (#5570). This pauses each once the stage is past it (hack/ci_pause_scheduled_audits.py
+# the stage skips one that is paused, so the lease and fan-out pauses leave each on
+# until the stage is past it (#5570). This pauses each once the stage is past it (hack/ci_pause_scheduled_audits.py
 # says when), every
 # EVAL_CHAIN_AUDITS_INTERVAL_SECONDS from the fan-out to its end: after that a clock
 # run would be a second full run nothing grades. Started outside the job table
@@ -4252,7 +4288,17 @@ infra_lock_exempt() { # <task-name>
     # on the host cluster, through a kubeconfig of its own. In the install it
     # writes one daemon session, with the ledger row and card that its event
     # produces, which no other stack rewrites, so it needs no state lock.
-    oobe-first-run-audits | autoops-warning-event-no-action-triage) return 0 ;;
+    # fleet-audit-scheduled-run-files-the-finding waits out one full scheduled
+    # audit inside its stack's apply, for up to its run_wait, which is past
+    # INFRA_LOCK_LONGEST_HOLD_SECONDS. In the install its stack moves one
+    # stream's stored report and digest record aside and puts them back, which
+    # its stream lock (audit_streams) keeps to one unit at a time, and it
+    # writes that stream's entry in the Platform Agent's cron roster.
+    # oobe-first-run-audits' and unchanged-manifest-digest's stacks write
+    # that roster too: the nightly's main part runs their cases in other
+    # shards, on other installs (scripts/test_ci_eval_nightly.py holds that),
+    # and a run of every case on one install has no lock between them.
+    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding) return 0 ;;
   esac
   return 1
 }
@@ -4260,7 +4306,11 @@ infra_lock_exempt() { # <task-name>
 # rewrites too, as a lock name, or nothing. "onboarding" is the onboarding
 # markers (.bootstrap_scan_filed, .bootstrap_handoff_filed) and the Planning
 # Agent's `oobe` cron job. The infra lock cannot keep an exempt case apart
-# from the others, so this lock does.
+# from the others, so this lock does. One state has no lock: the Platform
+# Agent's cron roster, which the stacks infra_lock_exempt's comment names
+# each write an entry of. Their cases run in different shards of the
+# nightly's main part instead (scripts/test_ci_eval_nightly.py), and a run
+# of every case on one install has no lock between them.
 unit_state_lock() { # <task-name>
   case "$1" in
     oobe-first-run-audits | bootstrap-discovery-fanout | bootstrap-discovery-capped | bootstrap-inventory-ranking-delivery | bootstrap-inventory-posture-scope) echo "onboarding" ;;
@@ -4896,6 +4946,9 @@ unit_cost_hint() {
     # The same shape again, plus a detector stop and relaunch before the live
     # card wait. Unmeasured; priced with its siblings.
     gitops-drift-backlog-digest) echo 900 ;;
+    # The same shape with no detector stop: a publish, a card wait and the
+    # digest's settle. Unmeasured; priced with its siblings.
+    gitops-drift-own-release-digest) echo 900 ;;
     # The two CUJ 1 halves (#2889), registered 2026-10-20. Same shape as
     # gitops-drift-out-of-band-triage and gitops-drift-noise-filtered-triage
     # -- infra lock, a plant, an inject and a card wait -- and the band is a
@@ -4957,6 +5010,10 @@ unit_cost_hint() {
     # early, and the presubmit wall estimate in
     # scripts/eval_rosters.py (#3987) is priced from these hints.
     consistency-drift-outlier) echo 600 ;;
+    # The same full drift audit as consistency-drift-outlier, graded on
+    # another finding of the same ledger. Priced with it, not measured on a
+    # lane yet.
+    consistency-boot-disk-pool-outlier | consistency-kubelet-config-pool-outlier) echo 600 ;;
     # On the blocking roster since 2026-11-02 (#4095), the presubmit's one
     # stack case: its tofu stack plants one alert policy, about 2s to apply
     # and 1s to destroy, so the unit is the agent turn. Measured on the
@@ -4979,17 +5036,36 @@ unit_cost_hint() {
     # waits out: a full audit on an image without the gate, a collector and a
     # precheck with it. Unmeasured; priced at the band plus the plant.
     fleet-audit-unchanged-manifest-skips-synthesis) echo 1200 ;;
+    # One real scheduled compliance audit the stack fires and waits out, with
+    # the stream's stored report and digest record moved aside, so a full
+    # audit every time. The fired run took 11 to 13 minutes on two dev
+    # installs, and 329 to 539s on the nightlies of 2026-11-25 and 11-26, a
+    # repetition 483 to 684s. Off the infra lock (infra_lock_exempt),
+    # so it is in none of the stack chains this hint prices; priced as the
+    # case above, over compliance-rbac-overgrant's requested run, so it
+    # launches early.
+    fleet-audit-scheduled-run-files-the-finding) echo 1200 ;;
+    # The stack of fleet-audit-unchanged-finding-keeps-wording and the same
+    # full drift audit, with another plant state. Unmeasured on the lane.
+    fleet-audit-remediation-right-and-not-stale | fleet-audit-wrong-kept-remediation-gives-way) echo 900 ;;
     upgrades-master-behind-offered-elsewhere | upgrades-audit-reports-upgrade-blocked) echo 900 ;;
     obtainability-planted-orphan-service) echo 900 ;;
     # The same full audit after a plant that waits eleven minutes, so that
     # the failed pulls it plants are older than the check's ten (3.28).
-    # Unmeasured: the audit band plus the wait.
-    obtainability-image-pull-failing) echo 1600 ;;
+    # Measured at 1030-1174s a repetition, the stack's wait included, on the
+    # main-e nightly (builds 2125379018969583616 and 2125741413462183936,
+    # 2026-11-25 and 11-26).
+    obtainability-image-pull-failing) echo 1200 ;;
     # Full audits of the same shape, registered 2026-11-06 unmeasured: SOP
     # dispatch, a delegated worker that sweeps the fleet, a ledger write. The
     # kustomize case runs in the second phase (writes_alone), so its hint
     # orders it only among that phase's units.
-    gce-startup-script-failure | networking-world-open-ingress) echo 900 ;;
+    gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress) echo 900 ;;
+    # The networking audit over the health-check-shadowed role, unmeasured:
+    # the same full audit as networking-world-open-ingress.
+    networking-health-check-shadowed) echo 900 ;;
+    networking-health-check-shadowed-partial) echo 900 ;;
+    networking-shared-vpc-host-read) echo 900 ;;
     obtainability-pdb-kustomize-overlay) echo 900 ;;
     # The stockout audit of stockout-pinned-pool, registered 2026-11-10
     # unmeasured, plus a stack that plants one Config Connector object and
@@ -5128,6 +5204,11 @@ unit_cost_hint() {
     # priced in that band so a deadline cut does not take it first.
     # Unmeasured until its first nights.
     chat-stop-halts-delegated-remediation) echo 1100 ;;
+    # Nightly only. The harness waits idle_seconds=480 between the opening
+    # and the reply (idle_reply.py), so a repetition is never under 480s,
+    # plus two turns. Priced above that so a deadline cut does not take it
+    # first.
+    session-recalls-context-after-idle-reap) echo 700 ;;
     # Measured on ka-fleet-dev-1 for #3260: 916s for main's red run (the
     # worker retries before it proposes), 169-468s for the nine branch runs.
     # Priced like stop-on-permission-refusal's shape at the red's length.
@@ -5239,10 +5320,15 @@ unit_delegation_timeout() {
     compliance-rbac-overgrant | obtainability-planted-pdb | stockout-pinned-pool) echo 3000 ;;
     upgrade-readiness-lagging-cluster | consistency-drift-outlier | fleet-cost-idle-pool) echo 3000 ;;
     consistency-no-environment-label | fleet-audit-unread-target-keeps-finding) echo 3000 ;;
+    consistency-boot-disk-pool-outlier | consistency-kubelet-config-pool-outlier) echo 3000 ;;
     fleet-audit-unchanged-finding-keeps-wording) echo 3000 ;;
+    fleet-audit-remediation-right-and-not-stale | fleet-audit-wrong-kept-remediation-gives-way) echo 3000 ;;
     upgrades-master-behind-offered-elsewhere | upgrades-audit-reports-upgrade-blocked) echo 3000 ;;
     obtainability-planted-orphan-service | obtainability-image-pull-failing) echo 3000 ;;
-    gce-startup-script-failure | networking-world-open-ingress) echo 3000 ;;
+    gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress) echo 3000 ;;
+    networking-health-check-shadowed) echo 3000 ;;
+    networking-health-check-shadowed-partial) echo 3000 ;;
+    networking-shared-vpc-host-read) echo 3000 ;;
     obtainability-pdb-kustomize-overlay) echo 3000 ;;
     fleet-audit-manifest-fix-names-stalled-config-connector) echo 3000 ;;
     # A compliance-audit run on a pool install; a multi-stream audit took
@@ -5350,6 +5436,7 @@ echo "Infra lock: ${STACK_CONTENDERS} stack-bearing task(s); a unit waits up to 
 # verification wholesale (evalharness/default.py, "skipped_no_infra") and
 # silently un-gate transcript-read checks.
 STATE_DIR="$(mktemp -d)"
+export STATE_DIR
 
 # The units the card fence could not run before (fence_live_cards): one reason
 # file each under EVAL_FENCE_UNFENCED_DIR, read by run_one_unit beside the
@@ -5402,7 +5489,9 @@ fi
 #                 and same-task reps share a tofu stack directory and cluster
 #                 name. Serial reps are also what keeps them comparable.
 #   per state  -- cases whose stacks rewrite the same agent-install state
-#                 (unit_state_lock) never overlap. A unit off the infra lock
+#                 (unit_state_lock) never overlap; the cron roster is the
+#                 state with no such lock (unit_state_lock's comment). A unit
+#                 off the infra lock
 #                 takes it after its streams and wait_platform_runs; a
 #                 stack-bearing unit takes it only while it holds the infra
 #                 lock, in one try, giving the infra lock back when it is
@@ -5411,7 +5500,9 @@ fi
 #   per stream -- units that grade ONE audit stream never overlap, across
 #                 tasks: consistency-drift-outlier,
 #                 consistency-no-environment-label,
-#                 fleet-audit-unchanged-finding-keeps-wording, and
+#                 fleet-audit-unchanged-finding-keeps-wording,
+#                 fleet-audit-remediation-right-and-not-stale,
+#                 fleet-audit-wrong-kept-remediation-gives-way, and
 #                 fleet-audit-unread-target-keeps-finding write the
 #                 fleet-consistency-drift ledger, and audit_report.py finish
 #                 writes to the highest OPEN issue under the stream's label,
@@ -6460,6 +6551,12 @@ report_github_leftovers() {
     echo "WARNING: ${forge} leftovers: no read token, so what this run wrote to ${BENCH_GITOPS_REPO} is not listed here; the next lease's reset and the periodic sweep ci-kube-agents-pull-sweep still close it."
     return 0
   fi
+  # A unit's token file is exported for that unit alone and unset at its stop
+  # (stop_ledger_token_renewal), so a BENCH_GITHUB_TOKEN_FILE set here is the
+  # caller's shell's, and the listing would read it in preference to
+  # BENCH_GITHUB_TOKEN: the token minted above, or the mounted one when there
+  # is no App key. The units drop it the same way (start_ledger_token_renewal).
+  unset BENCH_GITHUB_TOKEN_FILE
   if ! (cd "${BENCH_DIR}" && uv run python -m kube_agents_bench.github_writes \
       --repo "${BENCH_GITOPS_REPO}" --since "${EVAL_RUN_STARTED_AT}"); then
     echo "WARNING: ${forge} leftovers: the listing of ${BENCH_GITOPS_REPO} failed (above); the next lease's reset and the periodic sweep ci-kube-agents-pull-sweep still close what this run left."

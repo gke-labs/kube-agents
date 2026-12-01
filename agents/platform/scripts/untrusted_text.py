@@ -31,6 +31,29 @@ TAG_BLOCK_START = 0xE0000
 # 7-bit ESC sequences and 8-bit CSI sequences.
 ANSI_ESCAPE_RE = re.compile(r"(?:\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])|\x9B[0-?]*[ -/]*[@-~])")
 
+# Shared LLM prompt-boundary delimiter replacements used when framing untrusted
+# external text (memory records, team runbooks, etc.) for model consumption.
+LLM_PROMPT_DELIMITER_TOKENS = (
+    (r"<\|im_start\|>", "[token_start]"),
+    (r"<\|im_end\|>", "[token_end]"),
+    (r"<\|endoftext\|>", "[token_endoftext]"),
+    (r"<\|system\|>", "[token_system]"),
+    (r"<\|user\|>", "[token_user]"),
+    (r"<\|assistant\|>", "[token_assistant]"),
+    (r"<\|start_header_id\|>", "[token_start_header_id]"),
+    (r"<\|end_header_id\|>", "[token_end_header_id]"),
+    (r"<\|eot_id\|>", "[token_eot_id]"),
+    (r"<start_of_turn>", "[token_start_of_turn]"),
+    (r"<end_of_turn>", "[token_end_of_turn]"),
+    (r"<<SYS>>", "[SYS_TEXT]"),
+    (r"<</SYS>>", "[/SYS_TEXT]"),
+    (r"###\s*System:", "[SYSTEM_TEXT]:"),
+    (r"###\s*Instruction:", "[INSTRUCTION_TEXT]:"),
+    (r"\[INST\]", "[INST_TEXT]"),
+    (r"\[/INST\]", "[/INST_TEXT]"),
+    (r"\[SECURITY NOTICE:", "[SECURITY_NOTICE_TEXT:"),
+)
+
 
 def is_safe_char(ch: str) -> bool:
     """True for a character that may reach the model as it is."""

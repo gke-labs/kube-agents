@@ -38,6 +38,8 @@ var (
 	_ Adapter         = (*InjectAdapter)(nil)
 	_ TaskObserver    = (*InjectAdapter)(nil)
 	_ InboundObserver = (*InjectAdapter)(nil)
+	_ CapLineObserver = (*InjectAdapter)(nil)
+	_ CapLineObserver = (*sideDoorAdapter)(nil)
 )
 
 const (
@@ -66,6 +68,10 @@ type injectRig struct {
 	bus     *lib.Client
 	url     string
 	base    string
+	// stop ends the gateway's Run, and ran is closed once it has returned,
+	// for a test that hands the door to a fresh gateway (handOverInject).
+	stop func()
+	ran  chan struct{}
 }
 
 // startInjectRig assembles a gateway on an embedded server with the inject
@@ -79,9 +85,26 @@ func startInjectRig(t *testing.T) *injectRig {
 // New sees it.
 func startInjectRigWith(t *testing.T, tweak func(*Config)) *injectRig {
 	t.Helper()
-	s := startServer(t)
-	url := s.ClientURL()
-	provision(t, url)
+	return startInjectRigSpawning(t, tweak, nil)
+}
+
+// startInjectRigSpawning is startInjectRigWith with session pods armed on
+// spawn when it is not nil, for the door's turns on the session route.
+func startInjectRigSpawning(t *testing.T, tweak func(*Config), spawn *fakeSpawner) *injectRig {
+	t.Helper()
+	return startInjectRigOn(t, "", tweak, spawn)
+}
+
+// startInjectRigOn is startInjectRigSpawning on the server at url, or on a
+// fresh one when url is "": a second gateway on the first one's bus is how a
+// test hands the door over (handOverInject).
+func startInjectRigOn(t *testing.T, url string, tweak func(*Config), spawn *fakeSpawner) *injectRig {
+	t.Helper()
+	if url == "" {
+		s := startServer(t)
+		url = s.ClientURL()
+		provision(t, url)
+	}
 
 	// The door's own map, keys prefixed: the lookup is
 	// injectPrincipalPrefix + author, so an unprefixed entry is unreachable
@@ -95,13 +118,13 @@ func startInjectRigWith(t *testing.T, tweak func(*Config)) *injectRig {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	client, err := lib.Connect(ctx, url, lib.WithName("inject-gateway-test"),
+	client, err := connectClientTest(ctx, url, lib.WithName("inject-gateway-test"),
 		lib.WithAgreementPolicy(SupervisorAgreement(nil)))
 	if err != nil {
 		t.Fatalf("gateway client: %v", err)
 	}
 	t.Cleanup(client.Close)
-	bus, err := lib.Connect(ctx, url, lib.WithName("inject-executor-test"))
+	bus, err := connectClientTest(ctx, url, lib.WithName("inject-executor-test"))
 	if err != nil {
 		t.Fatalf("executor client: %v", err)
 	}
@@ -137,11 +160,19 @@ func startInjectRigWith(t *testing.T, tweak func(*Config)) *injectRig {
 	if cfg.InjectConfirm {
 		adapter.AllowConfirm()
 	}
-	g, err := New(Options{Client: client, Adapter: adapter, Config: cfg, Backend: injectBackend})
+	opts := Options{Client: client, Adapter: adapter, Config: cfg, Backend: injectBackend}
+	if spawn != nil {
+		opts.Spawner = spawn
+	}
+	g, err := New(opts)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	go func() { _ = g.Run(ctx) }()
+	ran := make(chan struct{})
+	go func() {
+		defer close(ran)
+		_ = g.Run(ctx)
+	}()
 
 	rig := &injectRig{
 		g:       g,
@@ -149,6 +180,8 @@ func startInjectRigWith(t *testing.T, tweak func(*Config)) *injectRig {
 		bus:     bus,
 		url:     url,
 		base:    "http://" + ln.Addr().String(),
+		stop:    cancel,
+		ran:     ran,
 	}
 	// The listener is bound already, so the only race is Run installing the
 	// handler; a POST before that is refused with 503 by design.
@@ -658,9 +691,18 @@ func TestInjectEntriesArePollableWithoutGapsOrRepeats(t *testing.T) {
 	if len(seqs) == 0 {
 		t.Fatal("the conversation is empty")
 	}
+	// Dense from the door's serving base, not from 1: a conversation minted
+	// while the door serves starts at its serving start in milliseconds
+	// (InjectEntry.Seq, #7456).
+	r.adapter.mu.Lock()
+	base := r.adapter.seqBase
+	r.adapter.mu.Unlock()
+	if base < 2 {
+		t.Fatalf("the serving door's sequence base is %d, want its serving start in milliseconds", base)
+	}
 	for i, seq := range seqs {
-		if seq != i+1 {
-			t.Fatalf("sequence %d of the poll is %d; the numbering must be dense and start at 1: %v", i, seq, seqs)
+		if seq != base+i {
+			t.Fatalf("sequence %d of the poll is %d; the numbering must be dense from the serving base %d: %v", i, seq, base, seqs)
 		}
 	}
 }
@@ -2208,6 +2250,9 @@ func TestInjectReadRouteCarriesTheTasksUsage(t *testing.T) {
 	if addressees := string(plain["childAddressees"]); addressees != "[]" {
 		t.Fatalf("childAddressees = %s on a turn that delegated nothing; want []", addressees)
 	}
+	if count := string(plain["childCount"]); count != "0" {
+		t.Fatalf("childCount = %s on a turn that delegated nothing; want 0", count)
+	}
 	raw, ok := r.probeRaw(t, reply.Conversation, reply.TaskID, asked)["usage"]
 	if !ok {
 		t.Fatalf("no usage on a read that asked for it")
@@ -2243,6 +2288,41 @@ func TestInjectProbeCarriesTheChildAddressees(t *testing.T) {
 	}
 	if got := string(wire["childAddressees"]); got != `["tse","platform"]` {
 		t.Fatalf("childAddressees on the wire = %s, want [\"tse\",\"platform\"]", got)
+	}
+}
+
+// The read route counts the chain's children as childCount beside the
+// addressees, and sends null, not 0, when the read had no task to count for.
+func TestInjectProbeCarriesTheChildCount(t *testing.T) {
+	door, err := NewInjectAdapter("127.0.0.1:0", injectTestToken, injectTestGrace, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	three := 3
+	for _, tc := range []struct {
+		name  string
+		count *int
+		want  string
+	}{
+		{"counted", &three, "3"},
+		{"unknown", nil, "null"},
+	} {
+		door.SetProbe(func(context.Context, string, string) (ConversationState, error) {
+			return ConversationState{TaskID: "task-1", ChildAddressees: []string{"platform"}, ChildCount: tc.count}, nil
+		})
+		report := door.runProbe(context.Background(), injectKeyPrefix+"delegated", "task-1", false)
+		data, err := json.Marshal(report)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire map[string]json.RawMessage
+		if err := json.Unmarshal(data, &wire); err != nil {
+			t.Fatal(err)
+		}
+		got, ok := wire["childCount"]
+		if !ok || string(got) != tc.want {
+			t.Fatalf("%s: childCount on the wire = %s (present %v), want %s", tc.name, got, ok, tc.want)
+		}
 	}
 }
 
@@ -3521,8 +3601,8 @@ func TestInjectACancelIsHandedOverAfterItsClientLeft(t *testing.T) {
 func TestInjectEvictionDropsEveryAuthorsMappingToTheConversation(t *testing.T) {
 	f := startFakeDoor(t, func(InboundMessage) {})
 	const key = injectKeyPrefix + "two-authors"
-	f.door.noteRequester(key, "author-a")
-	f.door.noteRequester(key, "author-b")
+	f.door.noteRequester(key, "author-a", false)
+	f.door.noteRequester(key, "author-b", false)
 	f.evictEverything(t, "two-authors")
 	f.door.mu.Lock()
 	defer f.door.mu.Unlock()
@@ -3547,7 +3627,7 @@ func TestInjectDirectOfIsCappedAcrossDistinctAuthors(t *testing.T) {
 	const key = injectKeyPrefix + "many-authors"
 	const over = 3
 	for i := range injectMaxDirectAuthors + over {
-		f.door.noteRequester(key, fmt.Sprintf("author-%d", i))
+		f.door.noteRequester(key, fmt.Sprintf("author-%d", i), false)
 	}
 	f.door.mu.Lock()
 	defer f.door.mu.Unlock()
@@ -3576,16 +3656,15 @@ func TestInjectAReMintedConversationContinuesItsSequence(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, last, _ := f.door.snapshot(key, 0, ""); last != 2 {
-		t.Fatalf("lastSeq before the eviction = %d, want 2", last)
-	}
+	_, before, _ := f.door.snapshot(key, 0, "")
 	f.evictEverything(t, "long-runner")
 	if _, err := f.door.Post(key, "the answer"); err != nil {
 		t.Fatal(err)
 	}
-	entries, last, _ := f.door.snapshot(key, 2, "")
-	if len(entries) != 1 || entries[0].Seq != 3 || last != 3 {
-		t.Fatalf("after the eviction a poller at after=2 sees entries=%+v lastSeq=%d; want the one new post at seq 3", entries, last)
+	entries, last, _ := f.door.snapshot(key, before, "")
+	if len(entries) != 1 || entries[0].Seq != before+1 || last != before+1 {
+		t.Fatalf("after the eviction a poller at after=%d sees entries=%+v lastSeq=%d; want the one new post at seq %d",
+			before, entries, last, before+1)
 	}
 }
 
@@ -3889,5 +3968,51 @@ func TestCapActivityEntryKeepsToolAndNestedNames(t *testing.T) {
 	out = capActivityEntry(plain)
 	if len(out) > injectMaxEntryBytes || !strings.Contains(string(out), `"tool":"terminal"`) || !strings.Contains(string(out), `"truncated":true`) || !strings.Contains(string(out), `"bytes":`+strconv.Itoa(len(`{"command":"`+big+`"}`))) {
 		t.Fatalf("plain cap: %d bytes %s", len(out), out[:min(len(out), 200)])
+	}
+}
+
+// The read route says which front door the install runs (route) and which
+// session pod ran the read's task (sessionPod): the pod's name, "" when the
+// task ran on no session pod, and null when the read had no task to look at
+// (#7653). A warm pod carries no session-key annotation, so this is how a
+// caller names the pod that ran a turn.
+func TestInjectProbeCarriesTheRouteAndTheSessionPod(t *testing.T) {
+	door, err := NewInjectAdapter("127.0.0.1:0", injectTestToken, injectTestGrace, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod, none := "chat-heron-1a2b", ""
+	for _, tc := range []struct {
+		name      string
+		route     string
+		pod       *string
+		wantRoute string
+		wantPod   string
+	}{
+		{"a session pod", RouteSession, &pod, `"session"`, `"chat-heron-1a2b"`},
+		{"no session pod", "platform", &none, `"platform"`, `""`},
+		{"no task", RouteSession, nil, `"session"`, "null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			door.SetProbe(func(context.Context, string, string) (ConversationState, error) {
+				return ConversationState{TaskID: "task-1", Route: tc.route, SessionPod: tc.pod}, nil
+			})
+			report := door.runProbe(context.Background(), injectKeyPrefix+"turn", "task-1", false)
+			data, err := json.Marshal(report)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire map[string]json.RawMessage
+			if err := json.Unmarshal(data, &wire); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(wire["route"]); got != tc.wantRoute {
+				t.Errorf("route = %s, want %s", got, tc.wantRoute)
+			}
+			got, ok := wire["sessionPod"]
+			if !ok || string(got) != tc.wantPod {
+				t.Errorf("sessionPod = %s (present %v), want %s", got, ok, tc.wantPod)
+			}
+		})
 	}
 }

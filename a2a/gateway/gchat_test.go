@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1022,6 +1024,15 @@ func startGchatRig(t *testing.T, allowed []string, allowAll bool, opts ...func(*
 // arms sessions, so `/session` is answered rather than refused.
 func startGchatRigWith(t *testing.T, spawn spawner, allowed []string, allowAll bool, opts ...func(*Config)) *rig {
 	t.Helper()
+	fill := func(cfg *Config) { cfg.GchatAllowedUsers, cfg.GchatAllowAllUsers = allowed, allowAll }
+	return startRigOnBackend(t, gchatBackend, spawn, append([]func(*Config){fill}, opts...)...)
+}
+
+// startRigOnBackend is a rig whose gateway runs as backend, its fake adapter
+// standing in for that backend; opts fill the config, the backend's
+// allowlist included.
+func startRigOnBackend(t *testing.T, backend string, spawn spawner, opts ...func(*Config)) *rig {
+	t.Helper()
 	s := startServer(t)
 	url := s.ClientURL()
 	provision(t, url)
@@ -1029,12 +1040,12 @@ func startGchatRigWith(t *testing.T, spawn spawner, allowed []string, allowAll b
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	client, err := lib.Connect(ctx, url, lib.WithName("gateway-test"))
+	client, err := connectClientTest(ctx, url, lib.WithName("gateway-test"))
 	if err != nil {
 		t.Fatalf("gateway client: %v", err)
 	}
 	t.Cleanup(client.Close)
-	bus, err := lib.Connect(ctx, url, lib.WithName("executor-test"))
+	bus, err := connectClientTest(ctx, url, lib.WithName("executor-test"))
 	if err != nil {
 		t.Fatalf("executor client: %v", err)
 	}
@@ -1042,19 +1053,17 @@ func startGchatRigWith(t *testing.T, spawn spawner, allowed []string, allowAll b
 
 	adapter := newFakeAdapter()
 	cfg := &Config{
-		NATSURL:            url,
-		DefaultAddressee:   "platform",
-		IdleTTL:            30 * time.Minute,
-		AttributionSalt:    []byte("test-salt"),
-		GchatAllowedUsers:  allowed,
-		GchatAllowAllUsers: allowAll,
+		NATSURL:          url,
+		DefaultAddressee: "platform",
+		IdleTTL:          30 * time.Minute,
+		AttributionSalt:  []byte("test-salt"),
 	}
 	for _, o := range opts {
 		o(cfg)
 	}
 	logs := &lockedBuffer{}
 	log := slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, logs), nil))
-	g, err := New(Options{Client: client, Adapter: adapter, Config: cfg, Backend: "gchat", Spawner: spawn, Logger: log})
+	g, err := New(Options{Client: client, Adapter: adapter, Config: cfg, Backend: backend, Spawner: spawn, Logger: log})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1084,7 +1093,7 @@ func TestGchatTurnCarriesVerifiedEmailPrincipal(t *testing.T) {
 	if auth.Requester.Principal != want {
 		t.Errorf("principal = %q, want the hashed email %q", auth.Requester.Principal, want)
 	}
-	if auth.Requester.Subject != want {
+	if string(auth.Requester.Subject) != want {
 		t.Errorf("subject = %q, want the same hash — the email is both the backend id and the principal", auth.Requester.Subject)
 	}
 	if auth.Requester.Backend != "gchat" || auth.Requester.VerifiedBy != "chat-event-topic-iam" {
@@ -2186,4 +2195,67 @@ func TestGchatPullCountsResetEachInterval(t *testing.T) {
 	refuse(false)
 	waitSummary(n, "emptyPulls>0 failedPulls=0",
 		func(c gchatSummaryCounts) bool { return c.empty > 0 && c.failed == 0 })
+}
+
+func TestGoogleChatAdapterRelayBypassesHTTPProxy(t *testing.T) {
+	runWithProxyEnv(t, "TestGoogleChatAdapterRelayBypassesHTTPProxy", func(proxyURL string) {
+		const relayBase = "http://platform-agent-credential-proxy.kubeagents-system.svc.cluster.local:8765"
+		assertEnvProxyActive(t, relayBase+gchatRelayAPIPath, proxyURL)
+
+		var relayHits atomic.Int32
+		relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Host != "" {
+				http.Error(w, "unexpected proxy request "+r.URL.String(), http.StatusBadRequest)
+				return
+			}
+			relayHits.Add(1)
+			if r.URL.Path != gchatRelayAPIPath {
+				http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"response":{"name":"spaces/AAA/messages/1"}}`)
+		}))
+		defer relaySrv.Close()
+
+		tokFile := filepath.Join(t.TempDir(), "token")
+		if err := os.WriteFile(tokFile, []byte("test-projected-token"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Use a non-loopback cluster hostname because Go's http.ProxyFromEnvironment
+		// never proxies 127.0.0.1/localhost; DialContext remaps only the target host
+		// to relaySrv so any proxied call still dials the trap proxy.
+		a, err := NewGoogleChatAdapter(relayBase, tokFile, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil {
+			t.Fatalf("NewGoogleChatAdapter: %v", err)
+		}
+		transport, ok := a.client.Transport.(*http.Transport)
+		if !ok {
+			t.Fatalf("client.Transport = %T, want *http.Transport", a.client.Transport)
+		}
+		if transport.Proxy != nil {
+			t.Fatal("client.Transport.Proxy != nil; in-cluster relay client must ignore proxy env vars")
+		}
+		relayAddr := relaySrv.Listener.Addr().String()
+		dialer := &net.Dialer{Timeout: 5 * time.Second}
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr == "platform-agent-credential-proxy.kubeagents-system.svc.cluster.local:8765" {
+				return dialer.DialContext(ctx, network, relayAddr)
+			}
+			return dialer.DialContext(ctx, network, addr)
+		}
+
+		var out struct {
+			Name string `json:"name"`
+		}
+		if err := a.apiCall([]string{"spaces", "messages"}, "create", map[string]any{"parent": "spaces/AAA"}, &out); err != nil {
+			t.Fatalf("apiCall failed under HTTP_PROXY: %v", err)
+		}
+		if out.Name != "spaces/AAA/messages/1" {
+			t.Fatalf("response name = %q, want spaces/AAA/messages/1", out.Name)
+		}
+		if got := relayHits.Load(); got != 1 {
+			t.Fatalf("relay received %d request(s), want 1", got)
+		}
+	})
 }

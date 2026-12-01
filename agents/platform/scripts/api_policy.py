@@ -94,6 +94,14 @@ TRACE_ID = r"[0-9a-f]{32}"
 GKE_LOCATION = r"(?:-|(?:u-)?[a-z]+-[a-z]+[0-9]{1,2}(?:-[a-z])?)"
 GKE_CLUSTER = r"[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?"
 
+# A Cloud Billing Catalog service id (`6F81-5844-456A` for Compute Engine,
+# `CCD8-9BF1-090E` for Kubernetes Engine): upper/lower-case letters, digits
+# and hyphens only, so `services/<id>/skus` admits no child path, custom
+# method or second segment.
+CLOUDBILLING_SERVICE_ID = r"[A-Za-z0-9-]+"
+CLOUDBILLING_SERVICES_LIST_RULE = "gcp.api.cloudbilling.services-list"
+CLOUDBILLING_SKUS_LIST_RULE = "gcp.api.cloudbilling.skus-list"
+
 # What a host may look like, in the table and in a request: a lower-case DNS
 # name with at least one dot. No scheme, no port, no path, no user info, no
 # percent-encoding. Exact-match at lookup. Public because the broker's handler
@@ -229,6 +237,7 @@ def project_gke_cluster_list(body: bytes) -> bytes | None:
 # The cluster read the shim's get-credentials check uses; the broker refuses it
 # for an excluded cluster when the check's header is set
 # (credential_proxy.GET_CREDENTIALS_CHECK_HEADER).
+GKE_CLUSTER_LIST_RULE = "gcp.api.container.clusters-list"
 GKE_CLUSTER_GET_RULE = "gcp.api.container.clusters-get"
 
 API_READ_ROUTES: tuple[ApiRoute, ...] = (
@@ -288,7 +297,7 @@ API_READ_ROUTES: tuple[ApiRoute, ...] = (
         "container.googleapis.com",
         API_READ_METHOD,
         re.compile(rf"^v1/projects/{PROJECT}/locations/{GKE_LOCATION}/clusters$"),
-        "gcp.api.container.clusters-list",
+        GKE_CLUSTER_LIST_RULE,
         project_gke_cluster_list,
     ),
     ApiRoute(
@@ -299,7 +308,7 @@ API_READ_ROUTES: tuple[ApiRoute, ...] = (
         project_gke_cluster,
     ),
     # One project's log entries, for the code-owned `gcloud logging read` callers
-    # (fleet_stockout.py, the readiness report's audit_log.py): the same read
+    # (fleet_stockout.py, compute_fleet_audit.py, the readiness report's audit_log.py): the same read
     # without a `gcloud` start in the broker. The one POST the relay forwards;
     # `entries:write`, `entries:tail`, `entries:copy`, sinks, exclusions and every
     # other Logging path stay refused, and the body check holds the read to one
@@ -310,6 +319,22 @@ API_READ_ROUTES: tuple[ApiRoute, ...] = (
         re.compile(r"^v2/entries:list$"),
         LOGGING_ENTRIES_LIST_RULE,
         body=check_logging_entries_list,
+    ),
+    # Public Cloud Billing Catalog reads (`cloud_billing_pricing.py`, #5735):
+    # the service catalogue and a service's public SKU list prices, for
+    # regional VM family, GKE tier, and Standard vs. Autopilot comparisons.
+    # Billing account, project billingInfo, and every write path stay refused.
+    ApiRoute(
+        "cloudbilling.googleapis.com",
+        API_READ_METHOD,
+        re.compile(r"^v1/services$"),
+        CLOUDBILLING_SERVICES_LIST_RULE,
+    ),
+    ApiRoute(
+        "cloudbilling.googleapis.com",
+        API_READ_METHOD,
+        re.compile(rf"^v1/services/{CLOUDBILLING_SERVICE_ID}/skus$"),
+        CLOUDBILLING_SKUS_LIST_RULE,
     ),
 )
 
@@ -395,8 +420,9 @@ def _logging_resource_name(body: dict) -> str:
 
 # For a route whose path does not name what it reads: where the one resource name
 # is in a body the route's check passed. The broker's log carries it on a line at
-# the check and on the forwarded line. `body_resource` runs the check; a reader
-# here only extracts.
+# the check and on the forwarded line, and the broker's check for a profile
+# caller reads the project from it (credential_proxy.profile_api_relay_project).
+# `body_resource` runs the check; a reader here only extracts.
 _BODY_RESOURCES: dict[str, Callable[[dict], str]] = {LOGGING_ENTRIES_LIST_RULE: _logging_resource_name}
 
 

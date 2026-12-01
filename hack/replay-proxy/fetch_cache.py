@@ -45,15 +45,24 @@ counts) adds 1; one whose newest count is 0 adds nothing. A weights file
 past `--max-bytes` is left out and counted; its key's answers then weigh 1.
 
 What fits under `--max-bytes` is chosen before anything downloads, in this
-order, newest record first within each kind: answers in the older layout;
-alternates; slots whose key has a chosen answer; variants; messages. An object
-is costed as the disk it takes, its size rounded up to whole 4 KiB blocks plus
-one block for its directory entry (and a block for each new variant or
-alternate directory), from the size the record gives. What
-does not fit is left out and counted, never refused: the lane replays less
-rather than nothing. After the download each file is costed again at its real
-size (an object the nightly found already in the bucket can differ from the
-copy it recorded), and one past the bound is removed and counted. A slot whose
+order: answers in the older layout; alternates; room for a weights file for
+each key with two or more chosen alternates; slots whose key has a chosen
+answer; variants; messages; newest record first within each kind but the
+weights files, which go by key. Weights come straight after the answers they
+weigh, so a slot, variant or message never takes their room; the counts come
+from the records, so a file is charged at its size over every chosen
+alternate, which is never less than the file written over the ones that
+arrive. An object is costed as the disk it takes, its size rounded up to
+whole 4 KiB blocks plus one block for its directory entry (and a block for
+each new variant or alternate directory), from the size the record gives.
+What does not fit is left out and counted, never refused: the lane replays
+less rather than nothing. After the download each file is costed again at
+its real size in the same order (an object the nightly found already in the
+bucket can differ from the copy it recorded), and one past the bound is
+removed and counted. The weights files are written once the alternates are
+in, by key, for every key two or more arrived for, whether or not the plan
+found room: one is left out (and counted) only when the arrived answers, and
+the weights files before it, leave no room for it. A slot whose
 key has no answer that arrived (left out, expired, or never written) is
 removed too, so no pointer names a key the pod has no answer for.
 
@@ -70,7 +79,14 @@ Prints one JSON summary line; exits 1 when no answer arrived, a key was
 refused, or the records could not be listed (`error: list_failed_<class>`, the
 class as collect_shadow.error_class names it, never gcloud's own text), so the
 lane stops before it spends a cluster on nothing. A bucket with no records
-lists empty (`records: 0`), not as a failure.
+lists empty (`records: 0`), not as a failure. Beside the counts by kind
+(`fetched`, `left_out`, `removed`), the line gives the disk the written cache
+takes as costed against `--max-bytes` (`disk`) and, per kind, the disk that
+what did not fit would have taken (`left_out_bytes`): the objects the plan
+left out, at the size their record gives (an alternate no in-window record
+sizes is charged as an empty file), and those removed after the download for
+want of room, at their real size. A slot removed for naming no arrived answer
+is not counted there. A limit the cache has outgrown shows as a number.
 
 `--print-commit` downloads nothing but records, and prints the commit the
 newest recording night ran (each record's `job.commit`, publish_cache.py), so
@@ -153,7 +169,8 @@ SECONDS_PER_DAY = 86400
 # an empty bucket, not a failure.
 LS_MATCHED_NOTHING_RE = re.compile(r"matched no objects", re.IGNORECASE)
 LIST_FAILED = "list_failed"
-DEFAULT_MAX_BYTES = 512 * 1024 * 1024
+# The replay lane's limit (REPLAY_LANE_CACHE_MAX_BYTES in hack/ci-env.sh), which it passes.
+DEFAULT_MAX_BYTES = 1024 * 1024 * 1024
 # The cost of an object on the pod's disk: whole blocks, and a block for its
 # directory entry (spool.py counts blocks for the same reason).
 DISK_BLOCK_BYTES = 4096
@@ -162,7 +179,8 @@ GCLOUD_TIMEOUT_SECONDS = 600.0
 TEXT_ENCODING = "utf-8"
 STAGING_PREFIX = "replay-cache-fetch-"
 GCLOUD_ENV = {"CLOUDSDK_CORE_DISABLE_PROMPTS": "1"}
-# The order kinds are chosen in, and the kinds' names in the summary.
+# The order kinds are chosen in, and the kinds' names in the summary; the
+# weights files (WEIGHTS) are charged between alternates and slots.
 PRIORITY = (P.ANSWERS, P.ALTS, P.SLOTS, P.VARIANTS, P.MESSAGES)
 # Kinds stored one directory deeper on disk (object_path), each new directory a block.
 NESTED_KINDS = (P.VARIANTS, P.ALTS)
@@ -177,6 +195,10 @@ ZERO_COUNT = "zero_count"
 UNKNOWN_SIZE = 0
 # The weights files written beside the alternates (replay_cache.WEIGHTS_DIR), by name in the summary.
 WEIGHTS = replay_cache.WEIGHTS_DIR
+# Summary fields: the disk what was written takes, as disk_cost charges it
+# against --max-bytes, and per kind the disk what was left out would have taken.
+SUMMARY_DISK = "disk"
+SUMMARY_LEFT_OUT_BYTES = "left_out_bytes"
 
 Run = Callable[..., Optional[subprocess.CompletedProcess]]
 
@@ -217,6 +239,11 @@ class Fetched:
     bytes: int = 0
     by_kind: Dict[str, int] = field(default_factory=dict)
     left_out: Dict[str, int] = field(default_factory=dict)
+    # Per kind, what did not fit would have taken on disk (disk_cost): left out
+    # by the plan at the record's size, or removed at download at the real size.
+    left_out_bytes: Dict[str, int] = field(default_factory=dict)
+    # What the written objects take on disk (disk_cost), the figure --max-bytes bounds.
+    disk: int = 0
     removed: Dict[str, int] = field(default_factory=dict)
     # Alternates the lane may not load (NOT_PRODUCED, ZERO_COUNT).
     skipped: Dict[str, int] = field(default_factory=dict)
@@ -227,6 +254,11 @@ class Fetched:
 
     def count(self, table: Dict[str, int], kind: str, n: int = 1) -> None:
         table[kind] = table.get(kind, 0) + n
+
+    def leave_out(self, kind: str, cost: int) -> None:
+        """Count one object of `kind` left out, and the disk it would have taken."""
+        self.count(self.left_out, kind)
+        self.count(self.left_out_bytes, kind, cost)
 
 
 def disk_cost(size: int) -> int:
@@ -509,26 +541,36 @@ class Fetcher:
         result.commit = max(answers, key=lambda c: (len(answers[c]), latest[c], c))
         return result
 
-    def _plan(self, confirmed: List[Tuple[str, int, str]], result: Fetched) -> Dict[str, List[Tuple[str, int, str]]]:
-        """What fits under max_bytes, by kind in PRIORITY order; the rest counted as left out."""
+    def _plan(self, confirmed: List[Tuple[str, int, str]], result: Fetched,
+              produced_by: Dict[str, Set[Tuple[str, str]]], counted: Dict[str, Dict[Tuple[str, str], int]],
+              ) -> Dict[str, List[Tuple[str, int, str]]]:
+        """What fits under max_bytes, by kind in PRIORITY order; the rest counted as left out.
+
+        Once the alternates are chosen, the room for each weights file they
+        need (a key with two or more) is charged before slots, at its size
+        over all of them, which is never less than the file written over the
+        ones that arrive. A file that does not fit is not counted here: the
+        download decides it (_write_weights).
+        """
         by_kind: Dict[str, List[Tuple[str, int, str]]] = {kind: [] for kind in PRIORITY}
         for item in confirmed:
             by_kind[item[0].partition("/")[0]].append(item)
         chosen: Dict[str, List[Tuple[str, int, str]]] = {kind: [] for kind in PRIORITY}
         answers: Set[str] = set()
         contexts: Set[str] = set()
+        alternates_of: Dict[str, List[str]] = {}
         used = 0
         for kind in PRIORITY:
             for name, size, target in by_kind[kind]:
                 if kind == P.SLOTS and target not in answers:
-                    result.count(result.left_out, kind)
+                    result.leave_out(kind, disk_cost(size))
                     continue
                 cost = disk_cost(size)
                 context = nested_dir(name)
                 if context and context not in contexts:
                     cost += DISK_BLOCK_BYTES
                 if used + cost > self.max_bytes:
-                    result.count(result.left_out, kind)
+                    result.leave_out(kind, cost)
                     continue
                 used += cost
                 if context:
@@ -536,29 +578,44 @@ class Fetcher:
                 key = P.answered_key(name)
                 if key is not None:
                     answers.add(key)
+                parts = P.alternate_parts(name)
+                if parts is not None:
+                    alternates_of.setdefault(parts[0], []).append(parts[1])
                 chosen[kind].append((name, size, target))
+            if kind != P.ALTS:
+                continue
+            for fingerprint, names in sorted(alternates_of.items()):
+                if len(names) < 2:
+                    continue
+                cost = weights_cost(weights_of(fingerprint, names, produced_by, counted))
+                if used + cost <= self.max_bytes:
+                    used += cost
         return chosen
 
     def _write_weights(self, dest: str, produced_by: Dict[str, Set[Tuple[str, str]]],
                        counted: Dict[str, Dict[Tuple[str, str], int]], answers_of: Dict[str, List[str]],
-                       used: int, result: Fetched) -> None:
+                       used: int, result: Fetched) -> int:
         """A weights file (replay_cache.WEIGHTS_DIR) for every key two or more alternates arrived for, within the bound.
 
-        A key with one answer has nothing to weigh. A file past the bound is
-        left out and counted: its key's answers then each weigh 1.
+        Run once the alternates are in and before any slot, variant or
+        message, by key; `used` is what the arrived objects take at their
+        real size. A key with one answer has nothing to weigh. A file past
+        the bound is left out and counted: its key's answers then each weigh
+        1. Returns the bytes used, these files included.
         """
         cache = replay_cache.AnswerCache(dest)
         for fingerprint, names in sorted(answers_of.items()):
             if len(names) < 2:
                 continue
-            weights = {name: weight((fingerprint, name), produced_by, counted) for name in sorted(names)}
-            cost = disk_cost(len(json.dumps(weights, sort_keys=True)))
+            weights = weights_of(fingerprint, names, produced_by, counted)
+            cost = weights_cost(weights)
             if used + cost > self.max_bytes:
-                result.count(result.left_out, WEIGHTS)
+                result.leave_out(WEIGHTS, cost)
                 continue
             if cache.save_weights(fingerprint, weights):
                 used += cost
                 result.count(result.by_kind, WEIGHTS)
+        return used
 
     def fetch(self, dest: str, runs_out: Optional[str] = None, night_out: Optional[str] = None) -> Fetched:
         result = Fetched()
@@ -655,7 +712,7 @@ class Fetcher:
                 else:
                     confirmed.setdefault(name, (name, UNKNOWN_SIZE, ""))
             result.objects = len(confirmed)
-            chosen = self._plan(list(confirmed.values()), result)
+            chosen = self._plan(list(confirmed.values()), result, produced_by, counted)
             prefix = P.cache_prefix(self.bucket, self.version)
             used = 0
             contexts: Set[str] = set()
@@ -663,6 +720,9 @@ class Fetcher:
             # Each key's alternates that arrived, for its weights file.
             answers_of: Dict[str, List[str]] = {}
             for kind in PRIORITY:
+                if kind == P.SLOTS:
+                    # Right after the alternates, before anything below them can take the room.
+                    used = self._write_weights(dest, produced_by, counted, answers_of, used, result)
                 if not chosen[kind]:
                     continue
                 into = os.path.join(stage, kind)
@@ -681,6 +741,7 @@ class Fetcher:
                         cost += DISK_BLOCK_BYTES
                     if used + cost > self.max_bytes:
                         result.count(result.removed, kind)
+                        result.count(result.left_out_bytes, kind, cost)
                         continue
                     used += cost
                     if context:
@@ -697,7 +758,7 @@ class Fetcher:
                     result.downloaded += 1
                     result.bytes += size
                     result.count(result.by_kind, kind)
-            self._write_weights(dest, produced_by, counted, answers_of, used, result)
+            result.disk = used
         finally:
             shutil.rmtree(stage, ignore_errors=True)
         result.night_builds, result.night_commit_builds, _ = newest_night(started, commits)
@@ -726,6 +787,17 @@ def weight(pair: Tuple[str, str], produced_by: Dict[str, Set[Tuple[str, str]]],
     """
     return sum(counted.get(build, {}).get(pair, 1)
                for build, pairs in sorted(produced_by.items()) if pair in pairs)
+
+
+def weights_of(fingerprint: str, names: Sequence[str], produced_by: Dict[str, Set[Tuple[str, str]]],
+               counted: Dict[str, Dict[Tuple[str, str], int]]) -> Dict[str, int]:
+    """A key's weights file content: each named alternate's weight()."""
+    return {name: weight((fingerprint, name), produced_by, counted) for name in sorted(names)}
+
+
+def weights_cost(weights: Dict[str, int]) -> int:
+    """What a weights file takes on disk, written as replay_cache.AnswerCache.save_weights writes it."""
+    return disk_cost(len(replay_cache.weights_text(weights).encode(TEXT_ENCODING)))
 
 
 def answers_arrived(dest: str) -> bool:
@@ -829,6 +901,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                    objects=result.objects,
                    downloaded=result.downloaded, bytes=result.bytes, fetched=result.by_kind,
                    left_out=result.left_out, removed=result.removed, skipped=result.skipped)
+    summary[SUMMARY_DISK] = result.disk
+    summary[SUMMARY_LEFT_OUT_BYTES] = result.left_out_bytes
     print(json.dumps(summary, sort_keys=True))
     return 0 if answers_arrived(args.dest) else 1
 

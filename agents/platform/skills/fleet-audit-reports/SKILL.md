@@ -13,16 +13,19 @@ owns both ends of that lifecycle.
 ## The store
 
 `/opt/data/fleet-audit/reports/<audit-id>/<owner>/<name>/`, one directory per stream and GitOps
-repository. With `FLEET_AUDIT_REPORT_STORE=broker` (not set on any install yet), the same store is
-read through the credential broker instead, and the local directory holds
-only what was there before the switch; `report_query.py` reads whichever is in use and says which
-on stderr. A run publishes to the `role: gitops` repository, or to the repository a person gave
+repository. The install chooses where the store is kept, and on a current install that's the store
+the credential broker serves: `report_query.py` reads whichever store the install uses and says
+which on stderr, so there's nothing to set. The local directory holds only what was there before
+the switch. A run publishes to the `role: gitops` repository, or to the repository a person gave
 with `--repo`, so a stream can have more than one directory. A run with no repository to publish
 to uses `no_forge/local`:
 
 - `latest.json` — the newest run's envelope.
 - `runs/<YYYYMMDDThhmmss.ffffffZ>.json` — one envelope per run, newest 14 kept. The only
   run-over-run history that exists anywhere: the ledger issue rewrites itself in place.
+- `run-starts/<run id>.json` — one run-start record per run, newest 8 kept by the store's own
+  `received_at`: `start` writes it and `finish` marks it done. It is no report; `unfinished_run`
+  (below) is read from it.
 
 An envelope carries `audit_id`, `repo`, `started_at`, `finished_at`, `status`, `issue_number`, `issue_url`,
 `partial`, `coverage_gaps`, `declared`, `unaccounted`, `unpublished_candidates`,
@@ -77,6 +80,12 @@ this directory. `streams` and `runs` report it as `liveness`: `never` (no run st
 `running`, `died` (started over two hours ago and never finished), or `error`. A stream-level
 problem (a sibling repository's unreadable store, a bad lease note) comes back under `error` with
 exit 2 even when the listing is complete; report it, do not drop it.
+
+`streams` rows, and `show` for the newest run, carry `unfinished_run`: null, or `note` ("the last
+run did not finish"), `run_id`, `started_at` and `scheduled` when the newest run of that stream
+started and never reached `finish` (stopped, out of memory, past its deadline, or its pod lost). The
+report is then the run before it. Say so beside the answer, with its `started_at`; a finished run
+has null, and nothing extra to say.
 
 ## Query it; do not read it
 

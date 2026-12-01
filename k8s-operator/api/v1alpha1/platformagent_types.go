@@ -93,21 +93,37 @@ type PlatformAgentSpec struct {
 	// +optional
 	Tiers *PlatformAgentTiersSpec `json:"tiers,omitempty"`
 
-	// Schedules adjusts the built-in AgentSchedules the operator renders.
+	// Schedules suspends built-in schedules: the built-in AgentSchedules the
+	// operator renders, and the scheduled jobs the agent image ships in the
+	// Platform Agent's cron roster.
 	// +optional
 	Schedules *PlatformAgentSchedulesSpec `json:"schedules,omitempty"`
 }
 
-// PlatformAgentSchedulesSpec adjusts the operator's built-in AgentSchedules.
-// A built-in's spec is the operator's to write, and the admission policy
-// freezes it except spec.suspend, so an override is the one supported way
-// to change a built-in without a release.
+// PlatformAgentSchedulesSpec suspends built-in schedules: the operator's
+// built-in AgentSchedules, and the jobs the agent image ships in the Platform
+// Agent's cron roster. A built-in AgentSchedule's spec is the operator's to
+// write, and the admission policy freezes it except spec.suspend, so this is
+// the one supported way to change a built-in without a release.
 type PlatformAgentSchedulesSpec struct {
+	// SuspendAll suspends every built-in schedule that no entry in
+	// overrides names: the built-in AgentSchedules, and the scheduled jobs
+	// the agent image still ships in the Platform Agent's cron roster, which
+	// take the change when the agent pod restarts. An entry in overrides
+	// wins, so suspend: false there turns one schedule back on. A
+	// run-now-only built-in is not affected.
+	// +optional
+	SuspendAll bool `json:"suspendAll,omitempty"`
+
 	// Overrides sets spec.suspend on built-in schedules, keyed on the
 	// schedule's rendered name: a canary (<name>-canary) and its live row
 	// are separate entries, so a suspend never carries from one phase to the
-	// other. An entry naming no built-in is reported on the PlatformAgent's
-	// BuiltinSchedules condition and otherwise ignored. A run-now-only
+	// other. A scheduled job in the Platform Agent's cron roster takes an
+	// entry under its job id, applied when the agent pod restarts; suspend:
+	// false does not start a job the image ships disabled. An entry naming no
+	// built-in and no such job is ignored, and is reported on the
+	// PlatformAgent's BuiltinSchedules condition, whether or not the
+	// operator runs AgentSchedules. A run-now-only
 	// built-in, such as onboarding, takes only suspend: true, which stops
 	// the operator from starting its run; suspend: false is refused and
 	// reported, since it would put the schedule on its nominal cron.
@@ -118,14 +134,15 @@ type PlatformAgentSchedulesSpec struct {
 	Overrides []AgentScheduleOverride `json:"overrides,omitempty"`
 }
 
-// AgentScheduleOverride sets one built-in schedule's spec.suspend.
+// AgentScheduleOverride suspends, or turns back on, one built-in schedule.
 type AgentScheduleOverride struct {
-	// Name is the built-in schedule's rendered name.
+	// Name is the built-in AgentSchedule's rendered name, or a job id in the
+	// Platform Agent's cron roster.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	Name string `json:"name"`
 	// Suspend is the value the operator writes to the schedule's
-	// spec.suspend.
+	// spec.suspend. For a roster job, true holds the job off.
 	Suspend bool `json:"suspend"`
 }
 
@@ -360,8 +377,14 @@ type ScopeExcludeSpec struct {
 	// Kubernetes API, for every caller, the agents' own commands included: a
 	// kubeconfig, get-credentials, kube-proxy, the watchers' relay and the gke
 	// MCP server's in-cluster tools. Spell entries by project ID: one spelled
-	// by project number refuses its location and name in any project. Reads of the GKE control plane stay allowed (the project's cluster
-	// list, a cluster's describe), and these still cover it through them only:
+	// by project number refuses its location and name in any project. A GCP
+	// metadata read that names it is refused too (a cluster describe, a
+	// node-pool read, the gke MCP server's get_cluster, get_node_pool and
+	// list_node_pools), and a logging read leaves out its entries. A session's
+	// or profile task's gcloud container clusters list and operations list
+	// leave it out as well (by name, so a same-named cluster elsewhere too).
+	// Every other caller's project-wide reads stay allowed (the project's
+	// cluster list, for one), and these still cover it through them only:
 	// the daily upgrade-readiness watch's version table (its in-cluster
 	// readiness rules skip the cluster), the networking audit's subnet usage,
 	// the GCE audit's instance listing, and the gke MCP server's list_clusters.
@@ -429,15 +452,29 @@ type GoogleChatSpec struct {
 	// +optional
 	Enabled *bool `json:"enabled,omitempty"`
 
-	// ProjectID is the target GCP Project ID for Pub/Sub.
+	// ProjectID is the target GCP Project ID for Pub/Sub: plain, domain-scoped
+	// (example.com:my-project) or partitioned.
+	// +kubebuilder:validation:Pattern=`^([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*$`
+	// +kubebuilder:validation:MaxLength=128
 	// +optional
 	ProjectID string `json:"projectId,omitempty"`
 
+	// ServiceAccountEmail is an optional Google Service Account email in ProjectID
+	// that the credential broker impersonates for Google Chat API calls and
+	// Pub/Sub subscription pulls when the Chat project lives in a different GCP
+	// project or organization from the Platform Agent.
+	// +optional
+	ServiceAccountEmail string `json:"serviceAccountEmail,omitempty"`
+
 	// TopicName is the GCP Chat Topic Name.
+	// +kubebuilder:validation:Pattern=`^[A-Za-z][A-Za-z0-9._~%+-]{2,254}$`
+	// +kubebuilder:validation:MaxLength=255
 	// +optional
 	TopicName string `json:"topicName,omitempty"`
 
 	// SubscriptionName is the GCP Chat Subscription Name.
+	// +kubebuilder:validation:Pattern=`^[A-Za-z][A-Za-z0-9._~%+-]{2,254}$`
+	// +kubebuilder:validation:MaxLength=255
 	// +optional
 	SubscriptionName string `json:"subscriptionName,omitempty"`
 
@@ -554,6 +591,28 @@ type TeamsSpec struct {
 	// +optional
 	Enabled *bool `json:"enabled,omitempty"`
 
+	// Backend names what serves Teams: "gateway", the A2A chat gateway's
+	// Teams backend (cards with buttons, the Stop button, answer feedback,
+	// the typing indicator and marks on a person's message), or "hermes",
+	// the Hermes gateway's Teams adapter (text and Adaptive Card replies).
+	// One of the two reads the install's Teams queue. No schema default: the
+	// API server would write one into every stored object it reads, so the
+	// operator reads absent as "gateway", unless it runs with
+	// A2A_TEAMS_BACKEND=false, which keeps every agent that names no backend
+	// on "hermes".
+	// +kubebuilder:validation:Enum=gateway;hermes
+	// +optional
+	Backend string `json:"backend,omitempty"`
+
+	// AnswerFeedback draws thumbs-up and thumbs-down buttons under each
+	// final answer on Teams, when the gateway serves it, and keeps each
+	// rating with its question and answer (a thumbs-down with its note) on
+	// the install for the feedback bucket's max age (30 days as provisioned).
+	// False hides the buttons and keeps nothing.
+	// +kubebuilder:default=true
+	// +optional
+	AnswerFeedback *bool `json:"answerFeedback,omitempty"`
+
 	// AppIdSecretRef securely references a Secret containing the Microsoft App (Client) ID.
 	// +optional
 	AppIdSecretRef *corev1.SecretKeySelector `json:"appIdSecretRef,omitempty"`
@@ -581,8 +640,8 @@ type TeamsSpec struct {
 
 	// HomeChannel is the Teams conversation the agent's proactive posts go
 	// to: on the Hermes path the default conversation for scheduled
-	// messages; with the gateway's Teams backend armed (the operator's
-	// A2A_TEAMS_BACKEND switch), the home its chat.notify route posts alerts
+	// messages; with the gateway serving Teams (backend "gateway"), the
+	// home its chat.notify route posts alerts
 	// and reports into. A conversation id: "19:..." (a channel ends in
 	// @thread.tacv2, a group or meeting chat in @thread.v2) or "a:..." (a
 	// personal chat), never a thread (no ";messageid="); the gateway refuses

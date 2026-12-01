@@ -239,6 +239,64 @@ func TestABuiltinsSpecIsPutBackAndItsSuspendFollowsTheOverride(t *testing.T) {
 	}
 }
 
+// suspendAll suspends every row no override names, a directly unsuspended one included; an
+// override of suspend: false turns one back on; and clearing suspendAll returns a row to its
+// default.
+func TestSuspendAllSuspendsEveryRowButAnOverriddenOne(t *testing.T) {
+	agent := builtinTestAgent(agentv1alpha1.AgentScheduleOverride{Name: "stockout-prevention", Suspend: false})
+	rows := []builtinSchedule{builtinTestRow("compliance-audit", nil), builtinTestRow("stockout-prevention", nil)}
+	g := newBuiltinRig(t, agent, rows)
+	g.pass(t)
+	agent.Spec.Schedules.SuspendAll = true
+	if cond, _ := g.pass(t); cond != nil {
+		t.Fatalf("condition = %+v", cond)
+	}
+	if s, _ := g.get(t, "compliance-audit"); !s.Spec.Suspend {
+		t.Fatal("suspendAll left a row with no override running")
+	}
+	if s, _ := g.get(t, "stockout-prevention"); s.Spec.Suspend {
+		t.Fatal("suspendAll suspended a row whose override says suspend: false")
+	}
+	s, _ := g.get(t, "compliance-audit")
+	s.Spec.Suspend = false
+	if err := g.c.Update(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	g.pass(t)
+	if s, _ = g.get(t, "compliance-audit"); !s.Spec.Suspend {
+		t.Fatal("a suspend set directly on the schedule outranked suspendAll")
+	}
+	agent.Spec.Schedules.SuspendAll = false
+	g.pass(t)
+	if s, _ = g.get(t, "compliance-audit"); s.Spec.Suspend {
+		t.Fatal("clearing suspendAll left the row suspended")
+	}
+}
+
+// suspendAll leaves a run-now-only row to its override: it doesn't stop the run-now.
+func TestSuspendAllDoesNotStopARunNowOnlyRow(t *testing.T) {
+	row := builtinTestRow("onboarding", func(r *builtinSchedule) { r.RunNowOnly = true })
+	agent := builtinTestAgent()
+	agent.Spec.Schedules = &agentv1alpha1.PlatformAgentSchedulesSpec{SuspendAll: true}
+	if builtinRunNowSuspended(agent, row) {
+		t.Fatal("suspendAll stopped a run-now-only row's run-now")
+	}
+}
+
+// An override naming a job in the image's cron roster names something, so it isn't reported;
+// one naming neither a row nor a roster job still is.
+func TestAnOverrideNamingAnImageCronJobIsNotReported(t *testing.T) {
+	agent := builtinTestAgent(
+		agentv1alpha1.AgentScheduleOverride{Name: "stall-watch", Suspend: true},
+		agentv1alpha1.AgentScheduleOverride{Name: "stall-wach", Suspend: true},
+	)
+	g := newBuiltinRig(t, agent, []builtinSchedule{builtinTestRow("compliance-audit", nil)})
+	cond, _ := g.pass(t)
+	if cond == nil || cond.Reason != builtinSchedulesReasonOverrideUnknown || strings.Contains(cond.Message, "stall-watch") || !strings.Contains(cond.Message, "stall-wach") {
+		t.Fatalf("condition = %+v", cond)
+	}
+}
+
 // A run-now-only row renders suspended whatever an override says: suspend:
 // true is taken (and stops the operator setting its run-now), suspend: false
 // is refused and reported, since it would put the row on its nominal cron.
@@ -427,28 +485,151 @@ func TestARefusedSquatterDeleteCreatesNothingAndAConflictRequeues(t *testing.T) 
 // reads and writes nothing.
 func TestAnUnreadableScheduleKindRendersNothing(t *testing.T) {
 	agent := builtinTestAgent()
-	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).
-		WithInterceptorFuncs(interceptor.Funcs{List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-			t.Fatal("the renderer listed schedules it can't read")
-			return nil
-		}}).Build()
-	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), schedulesUnreadable: true,
-		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule {
-			return []builtinSchedule{builtinTestRow("compliance-audit", nil)}
-		}}
+	r := unreadableBuiltinReconciler(t, agent, builtinTestRow("compliance-audit", nil))
 	if cond, requeue, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil || cond != nil || requeue != 0 {
 		t.Fatalf("cond = %+v, requeue = %v, err = %v", cond, requeue, err)
 	}
 }
 
-// With schedules off nothing renders, so an override isn't reported as
-// naming nothing.
-func TestOverridesAreNotReportedWhileSchedulesAreOff(t *testing.T) {
+// An override naming a row of the table is not reported while that row can't be rendered: it
+// applies once the kind is readable. The row's name is no roster job, so only the table can
+// vouch for it; a name in neither is still reported.
+func TestAnOverrideNamingATableRowIsNotReportedWhileSchedulesAreUnreadable(t *testing.T) {
+	agent := builtinTestAgent(
+		agentv1alpha1.AgentScheduleOverride{Name: "fleet-digest", Suspend: true},
+		agentv1alpha1.AgentScheduleOverride{Name: "fleet-digset", Suspend: true},
+	)
+	r := unreadableBuiltinReconciler(t, agent, builtinTestRow("fleet-digest", nil))
+	cond, _, err := r.reconcileBuiltinSchedules(context.Background(), agent)
+	if err != nil || cond == nil || cond.Reason != builtinSchedulesReasonOverrideUnknown {
+		t.Fatalf("cond = %+v, err = %v", cond, err)
+	}
+	if strings.Contains(cond.Message, "fleet-digest") || !strings.Contains(cond.Message, "fleet-digset") {
+		t.Fatalf("message = %q; want only the name in neither the table nor the roster", cond.Message)
+	}
+}
+
+// unreadableBuiltinReconciler is a reconciler that can't read schedules, and
+// fails the test if it lists or writes anything.
+func unreadableBuiltinReconciler(t *testing.T, agent *agentv1alpha1.PlatformAgent, rows ...builtinSchedule) *PlatformAgentReconciler {
+	t.Helper()
+	touched := func(verb string) error {
+		t.Errorf("the renderer %s a schedule it can't read", verb)
+		return nil
+	}
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+				return touched("listed")
+			},
+			Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+				return touched("created")
+			},
+			Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
+				return touched("updated")
+			},
+			Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
+				return touched("deleted")
+			},
+		}).Build()
+	return &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), schedulesUnreadable: true,
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return rows }}
+}
+
+// With schedules off, which is the default, an override naming neither a
+// roster job nor a shipped built-in can never apply, and is reported. One
+// naming a roster job applies in the agent pod, and isn't.
+func TestAnOverrideNamingNothingIsReportedWhileSchedulesAreOff(t *testing.T) {
 	t.Setenv(AgentSchedulesEnvVar, "")
-	agent := builtinTestAgent(agentv1alpha1.AgentScheduleOverride{Name: "onboarding", Suspend: true})
+	agent := builtinTestAgent(
+		agentv1alpha1.AgentScheduleOverride{Name: "compliance-audit", Suspend: true},
+		agentv1alpha1.AgentScheduleOverride{Name: "complaince-audit", Suspend: true},
+	)
+	// The shipped table and the env switch, with no test table in the way.
 	g := newBuiltinRig(t, agent, nil)
-	if cond, _ := g.pass(t); cond != nil {
+	g.r.BuiltinSchedules = nil
+	cond, requeue := g.pass(t)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != builtinSchedulesReasonOverrideUnknown ||
+		!strings.Contains(cond.Message, "complaince-audit") || strings.Contains(cond.Message, "compliance-audit") {
 		t.Fatalf("condition with schedules off = %+v", cond)
+	}
+	if requeue != 0 {
+		t.Fatalf("requeue = %v", requeue)
+	}
+	agent.Spec.Schedules.Overrides = agent.Spec.Schedules.Overrides[:1]
+	if cond, _ := g.pass(t); cond != nil {
+		t.Fatalf("the report outlived the mistyped entry: %+v", cond)
+	}
+}
+
+// With schedules off, an override naming a shipped built-in names something:
+// it applies once schedules are on. It isn't reported as naming nothing, and
+// with nothing rendered a run-now-only row's suspend: false isn't refused.
+func TestAnOverrideNamingAShippedBuiltinIsNotReportedWhileSchedulesAreOff(t *testing.T) {
+	agent := builtinTestAgent(
+		agentv1alpha1.AgentScheduleOverride{Name: "compliance-audit-canary", Suspend: true},
+		agentv1alpha1.AgentScheduleOverride{Name: "onboarding", Suspend: false},
+	)
+	shipped := []string{"compliance-audit-canary", "onboarding"}
+	if cond := builtinSchedulesCondition(agent, nil, nil, nil, shipped); cond != nil {
+		t.Fatalf("condition for shipped names with schedules off = %+v", cond)
+	}
+	agent.Spec.Schedules.Overrides = append(agent.Spec.Schedules.Overrides,
+		agentv1alpha1.AgentScheduleOverride{Name: "onbording", Suspend: true})
+	cond := builtinSchedulesCondition(agent, nil, nil, nil, shipped)
+	if cond == nil || cond.Reason != builtinSchedulesReasonOverrideUnknown ||
+		!strings.Contains(cond.Message, "onbording") || strings.Contains(cond.Message, "onboarding") ||
+		strings.Contains(cond.Message, "compliance-audit-canary") {
+		t.Fatalf("condition = %+v", cond)
+	}
+}
+
+// With the CRD missing or the role unable to read schedules, an override
+// naming nothing is still reported, from the PlatformAgent's spec alone: the
+// renderer reads and writes no schedule. A roster job's entry isn't reported.
+func TestAnOverrideNamingNothingIsReportedWhileSchedulesAreUnreadable(t *testing.T) {
+	for _, env := range []string{"", "true"} {
+		t.Run("A2A_AGENT_SCHEDULES="+env, func(t *testing.T) {
+			t.Setenv(AgentSchedulesEnvVar, env)
+			agent := builtinTestAgent(
+				agentv1alpha1.AgentScheduleOverride{Name: "stall-watch", Suspend: true},
+				agentv1alpha1.AgentScheduleOverride{Name: "stall-wach", Suspend: true},
+			)
+			r := unreadableBuiltinReconciler(t, agent)
+			r.BuiltinSchedules = nil
+			cond, requeue, err := r.reconcileBuiltinSchedules(context.Background(), agent)
+			if err != nil || requeue != 0 {
+				t.Fatalf("requeue = %v, err = %v", requeue, err)
+			}
+			if cond == nil || cond.Reason != builtinSchedulesReasonOverrideUnknown ||
+				!strings.Contains(cond.Message, "stall-wach") || strings.Contains(cond.Message, "stall-watch") {
+				t.Fatalf("condition = %+v", cond)
+			}
+		})
+	}
+}
+
+// The reasons other than OverrideUnknown are as they were: a refused
+// run-now-only override outranks a mistyped name, and both are in the
+// message; a replaced squatter and a refused write outrank both.
+func TestTheOtherReasonsOutrankAnOverrideNamingNothing(t *testing.T) {
+	row := builtinTestRow("onboarding", func(r *builtinSchedule) { r.RunNowOnly = true })
+	agent := builtinTestAgent(
+		agentv1alpha1.AgentScheduleOverride{Name: "onboarding", Suspend: false},
+		agentv1alpha1.AgentScheduleOverride{Name: "onbording", Suspend: true},
+	)
+	rows := []builtinSchedule{row}
+	shipped := builtinScheduleNames(rows)
+	cond := builtinSchedulesCondition(agent, rows, nil, nil, shipped)
+	if cond == nil || cond.Reason != builtinSchedulesReasonOverrideRefused ||
+		!strings.Contains(cond.Message, "run-now-only schedule(s) onboarding") || !strings.Contains(cond.Message, "onbording") {
+		t.Fatalf("condition = %+v", cond)
+	}
+	if cond := builtinSchedulesCondition(agent, rows, []string{"onboarding"}, nil, shipped); cond == nil || cond.Reason != builtinSchedulesReasonReplaced {
+		t.Fatalf("condition with a replaced squatter = %+v", cond)
+	}
+	if cond := builtinSchedulesCondition(agent, rows, []string{"onboarding"}, []string{"create onboarding (refused)"}, shipped); cond == nil || cond.Reason != builtinSchedulesReasonForbidden {
+		t.Fatalf("condition with a refused write = %+v", cond)
 	}
 }
 

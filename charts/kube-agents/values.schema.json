@@ -132,6 +132,18 @@
           "type": "array",
           "items": { "type": "string", "pattern": "^[A-Z0-9]+$" }
         },
+        "delegation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "roundsMax": {
+              "description": "Delegate requests one AgentProfile task may make. Only 1 is supported until a profile task's later rounds ship.",
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1
+            }
+          }
+        },
         "webhooks": {
           "type": "object",
           "additionalProperties": false,
@@ -1210,13 +1222,19 @@
           "additionalProperties": false,
           "properties": {
             "clusterName": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^([a-z0-9][a-z0-9-]*)?$",
+              "maxLength": 63
             },
             "location": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^([a-z0-9][a-z0-9-]*)?$",
+              "maxLength": 63
             },
             "projectId": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^(([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*)?$",
+              "maxLength": 128
             },
             "universeDomain": {
               "type": "string",
@@ -1433,6 +1451,16 @@
                   "minimum": 1,
                   "maximum": 10000
                 },
+                "sessionIdleMinutes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 10080
+                },
+                "dmSessionIdleMinutes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 10080
+                },
                 "sessionResources": {
                   "type": "object",
                   "additionalProperties": false,
@@ -1474,6 +1502,11 @@
                 "defaultRoute": {
                   "type": "string",
                   "enum": ["session", "platform"]
+                },
+                "warmSessions": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 100
                 },
                 "admission": {
                   "type": "object",
@@ -1832,10 +1865,6 @@
                 }
               }
             },
-            "scopedServiceAccounts": {
-              "type": "array",
-              "maxItems": 0
-            },
             "workloadIdentityFederation": {
               "type": "object",
               "additionalProperties": false,
@@ -1941,6 +1970,42 @@
           }
         },
         "networkPolicy": {
+          "type": "object"
+        },
+        "proxy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "httpProxy": {
+              "type": "string"
+            },
+            "httpsProxy": {
+              "type": "string"
+            },
+            "noProxy": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "egress": {
+              "type": "array"
+            },
+            "caBundleRef": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "schedules": {
           "type": "object"
         },
         "integration": {
@@ -2052,11 +2117,23 @@
                 "enabled": {
                   "type": "boolean"
                 },
-                "topicName": {
+                "projectId": {
+                  "type": "string",
+                  "pattern": "^(([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*)?$",
+                  "maxLength": 128
+                },
+                "serviceAccountEmail": {
                   "type": "string"
                 },
+                "topicName": {
+                  "type": "string",
+                  "pattern": "^([A-Za-z][A-Za-z0-9._~%+-]{2,254})?$",
+                  "maxLength": 255
+                },
                 "subscriptionName": {
-                  "type": "string"
+                  "type": "string",
+                  "pattern": "^([A-Za-z][A-Za-z0-9._~%+-]{2,254})?$",
+                  "maxLength": 255
                 },
                 "allowedUsers": {
                   "type": "array",
@@ -2219,6 +2296,13 @@
                   "description": "Ignored. Accepted so existing values files still validate; the PlatformAgent CRD has no serviceUrl field, and the adapter takes the service URL from each inbound activity."
                 },
                 "adaptiveCards": {
+                  "type": "boolean"
+                },
+                "backend": {
+                  "type": "string",
+                  "enum": ["", "gateway", "hermes"]
+                },
+                "answerFeedback": {
                   "type": "boolean"
                 }
               }

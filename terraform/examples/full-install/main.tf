@@ -5,6 +5,21 @@ locals {
   # operator's default, which holds a running bus at its count.
   bus_single_server = var.create_cluster && var.cluster_mode == "standard" && can(regex("^[a-z]+-[a-z]+[0-9]+-[a-z]$", var.location))
 
+  # RuntimeClass for model-executing workloads (<agent>-shell, AgentProfile
+  # workers, and A2A session pods). Defaults to "gvisor" when creating an
+  # Autopilot cluster (which ships the gvisor RuntimeClass natively) and
+  # whenever a Standard gVisor node pool is enabled, aligning bare
+  # `terraform apply` with install.defaults.env and charts/kube-agents/values.yaml.
+  # Standard without a gVisor pool, and adopted clusters (create_cluster = false,
+  # where var.cluster_mode is not authoritative), default to "" unless
+  # agent_runtime_class is set explicitly (install.sh always writes it explicitly).
+  sandbox_runtime_class = (
+    var.agent_runtime_class != null && var.agent_runtime_class != "" ? var.agent_runtime_class :
+    var.enable_gvisor_node_pool ? "gvisor" :
+    var.agent_runtime_class != null ? "" :
+    var.create_cluster && var.cluster_mode == "autopilot" ? "gvisor" : ""
+  )
+
   # iam, monitoring, and logging are here because Terraform must enable every
   # API its own resources call, where gcloud enables them implicitly.
   base_apis = [
@@ -22,19 +37,35 @@ locals {
     # project's RolloutSequences on the GKE Hub role granted below; the API has
     # to be on for the grant to buy anything.
     "gkehub.googleapis.com",
+    # The cost and upgrade-readiness audits corroborate findings with Cloud
+    # Recommender recommendations and GKE DiagnosisInsights on the Recommender
+    # viewer role granted below; the API has to be on for the grant to buy
+    # anything.
+    "recommender.googleapis.com",
     # Unconditional: the cluster is created with the Backup for GKE agent
     # enabled whether or not a BackupPlan follows, and the addon cannot be
     # enabled without the API.
     "gkebackup.googleapis.com",
     "developerknowledge.googleapis.com",
   ]
-  pubsub_apis = (var.enable_google_chat || var.enable_pubsub_platform || var.enable_stockout_investigator || var.enable_drift_pubsub) ? [
+  chat_project               = var.chat_project_id != "" ? var.chat_project_id : var.project_id
+  chat_cross_project         = local.chat_project != var.project_id
+  manage_chat_project        = var.enable_google_chat && var.chat_manage_project
+  chat_service_account_id    = local.chat_cross_project ? var.chat_service_account_id : ""
+  chat_service_account_email = var.enable_google_chat ? module.chat_pubsub[0].chat_service_account_email : ""
+
+  pubsub_apis = ((var.enable_google_chat && !local.chat_cross_project && var.chat_manage_project) || var.enable_pubsub_platform || var.enable_stockout_investigator || var.enable_drift_pubsub) ? [
     "pubsub.googleapis.com",
   ] : []
-  chat_apis = var.enable_google_chat ? [
+  chat_apis = (var.enable_google_chat && !local.chat_cross_project && var.chat_manage_project) ? [
     "chat.googleapis.com",
     "gsuiteaddons.googleapis.com",
   ] : []
+  chat_project_apis = (local.chat_cross_project && local.manage_chat_project) ? toset([
+    "chat.googleapis.com",
+    "gsuiteaddons.googleapis.com",
+    "pubsub.googleapis.com",
+  ]) : toset([])
   # Only when a folder or organisation is declared: the reconcile resolves a
   # container's members with one Cloud Asset Inventory search, and an install
   # that names explicit projects alone never calls the API and must not fail
@@ -142,16 +173,21 @@ locals {
   # The CR's spec.integration, as one local so the tests can read it.
   platform_agent_integration = merge(
     var.enable_google_chat ? {
-      googleChat = merge({
-        enabled          = true
-        topicName        = module.chat_pubsub[0].topic_name
-        subscriptionName = module.chat_pubsub[0].subscription_name
-        allowedUsers     = var.google_chat_allowed_users
-        homeChannel      = var.google_chat_home_channel
-        mode             = var.google_chat_mode
-        }, var.google_chat_home_channel_policy != "" ? {
-        homeChannelPolicy = var.google_chat_home_channel_policy
-      } : {})
+      googleChat = merge(
+        {
+          enabled          = true
+          topicName        = module.chat_pubsub[0].topic_name
+          subscriptionName = module.chat_pubsub[0].subscription_name
+          allowedUsers     = var.google_chat_allowed_users
+          homeChannel      = var.google_chat_home_channel
+          mode             = var.google_chat_mode
+        },
+        local.chat_cross_project ? { projectId = local.chat_project } : {},
+        local.chat_service_account_email != "" ? { serviceAccountEmail = local.chat_service_account_email } : {},
+        var.google_chat_home_channel_policy != "" ? {
+          homeChannelPolicy = var.google_chat_home_channel_policy
+        } : {}
+      )
     } : {},
     var.enable_slack ? {
       slack = merge({
@@ -198,6 +234,7 @@ locals {
     "roles/monitoring.viewer",
     "roles/logging.viewer",
     "roles/gkehub.viewer",
+    "roles/recommender.viewer",
     "roles/cloudtrace.user",
     "roles/iam.serviceAccountUser",
     "roles/iam.securityReviewer",
@@ -540,7 +577,17 @@ module "gke_cluster" {
   # kube-agents-iam and therefore from the cluster -- a cycle. Indexing the
   # single output depends on that output alone, which is why teardown_gate
   # has to name everything the ordering covers.
-  create_after = try(module.drift_pubsub[0].teardown_gate, null)
+  # Include the stockout drain, grant, and topic alongside drift_pubsub's
+  # teardown_gate so Terraform destroys google_logging_project_sink.stockout_alerts
+  # (which reads module.gke_cluster.cluster_name), then the cluster, then the
+  # drain/grant/topic -- stopping cluster autoscaler log emissions before the
+  # topic or publish binding disappears, without referencing the sink (cycle).
+  create_after = [
+    try(module.drift_pubsub[0].teardown_gate, null),
+    try(time_sleep.stockout_sink_drain[0].id, null),
+    try(google_pubsub_topic_iam_member.stockout_sink_writer[0].id, null),
+    try(google_pubsub_topic.stockout_alerts[0].id, null),
+  ]
 
   depends_on = [google_project_service.required]
 }
@@ -679,16 +726,32 @@ resource "google_project_iam_member" "litellm_vertex_user" {
   depends_on = [google_project_service.vertex_ai]
 }
 
+# When chat_project_id differs from project_id, the Google Chat app and its
+# Pub/Sub topic and subscription live in chat_project_id; enable the three APIs
+# there too. chat_manage_project = false leaves the Chat project to its admin.
+resource "google_project_service" "chat_project" {
+  for_each = local.chat_project_apis
+
+  project            = local.chat_project
+  service            = each.value
+  disable_on_destroy = false
+}
+
 module "chat_pubsub" {
   source = "../../modules/chat-pubsub"
   count  = var.enable_google_chat ? 1 : 0
 
-  project_id                  = var.project_id
+  project_id                  = local.chat_project
   agent_service_account_email = module.kube_agents_iam.service_account_email
+  chat_service_account_id     = local.chat_service_account_id
+  manage                      = var.chat_manage_project
   topic_name                  = var.chat_topic_name
   subscription_name           = var.chat_subscription_name
 
-  depends_on = [google_project_service.required]
+  depends_on = [
+    google_project_service.required,
+    google_project_service.chat_project,
+  ]
 }
 
 # The drift detector's audit-log ingress: Log Router sink, drift-audit topic
@@ -825,7 +888,50 @@ module "github_minter" {
 # Stockout Investigator Pub/Sub Infrastructure (Topic, Subscription, Logging Sink, IAM).
 # Declaratively provisioned by the composition when enable_stockout_investigator = true.
 # Matches the resource names and filter configuration created imperatively by
-# agentplugins/gke-stockout-investigator/install.sh.
+# agentplugins/gke-stockout-investigator/install.sh, and orders the sink after
+# its publish grant (and a destroy-time drain wait) so Cloud Logging never
+# exports to an ungranted or deleted topic.
+#
+# Omit depends_on = [google_project_service.required] here deliberately: that
+# for_each changes whenever a toggle or upgrade adds an API, which would defer
+# this read until apply, turn member "(known after apply)" on a ForceNew IAM
+# member, and replace stockout_sink_writer while the sink stays live. Existing
+# GKE projects normally already have Resource Manager active (and install.sh /
+# lifecycle.sh enable cloudresourcemanager.googleapis.com via google_project_service.required);
+# callers on a fresh project without Resource Manager active rely on an ADC quota
+# project or enabling cloudresourcemanager.googleapis.com first.
+data "google_project" "stockout" {
+  count      = var.enable_stockout_investigator ? 1 : 0
+  project_id = var.project_id
+}
+
+locals {
+  # Partitioned projects look like <partition>:<project>; legacy domain-scoped IDs look like example.com:my-project and stay in the standard universe.
+  stockout_service_agent_domain          = length(split(":", var.project_id)) == 2 && !strcontains(split(":", var.project_id)[0], ".") ? "${split(":", var.project_id)[0]}-system.iam.gserviceaccount.com" : "iam.gserviceaccount.com"
+  derived_stockout_sink_writer_identity  = var.enable_stockout_investigator ? "serviceAccount:service-${data.google_project.stockout[0].number}@gcp-sa-logging.${local.stockout_service_agent_domain}" : null
+  expected_stockout_sink_writer_identity = var.enable_stockout_investigator ? coalesce(var.stockout_pubsub_sink_writer_identity_override, local.derived_stockout_sink_writer_identity) : null
+}
+
+resource "google_project_service_identity" "stockout_logging" {
+  count    = var.enable_stockout_investigator ? 1 : 0
+  provider = google-beta
+
+  project = var.project_id
+  service = "logging.googleapis.com"
+
+  depends_on = [google_project_service.required]
+}
+
+resource "time_sleep" "stockout_logging_identity" {
+  count           = var.enable_stockout_investigator ? 1 : 0
+  create_duration = var.stockout_pubsub_logging_identity_propagation_duration
+
+  triggers = {
+    logging_service_identity = google_project_service_identity.stockout_logging[0].id
+    duration                 = var.stockout_pubsub_logging_identity_propagation_duration
+  }
+}
+
 resource "google_pubsub_topic" "stockout_alerts" {
   #checkov:skip=CKV_GCP_83:Stockout alert topic uses default Google-managed encryption keys
   count   = var.enable_stockout_investigator ? 1 : 0
@@ -854,6 +960,25 @@ resource "google_pubsub_subscription" "stockout_alerts" {
   }
 }
 
+# Bind on the topic ID (not name) and derive the Logging agent identity from the
+# project number so the publish grant precedes the sink rather than racing it.
+resource "google_pubsub_topic_iam_member" "stockout_sink_writer" {
+  count   = var.enable_stockout_investigator ? 1 : 0
+  project = var.project_id
+  topic   = google_pubsub_topic.stockout_alerts[0].id
+  role    = "roles/pubsub.publisher"
+  member  = local.expected_stockout_sink_writer_identity
+
+  depends_on = [time_sleep.stockout_logging_identity]
+}
+
+resource "time_sleep" "stockout_sink_drain" {
+  count            = var.enable_stockout_investigator ? 1 : 0
+  destroy_duration = var.stockout_pubsub_sink_drain_duration
+
+  depends_on = [google_pubsub_topic_iam_member.stockout_sink_writer]
+}
+
 resource "google_logging_project_sink" "stockout_alerts" {
   count       = var.enable_stockout_investigator ? 1 : 0
   project     = var.project_id
@@ -862,20 +987,21 @@ resource "google_logging_project_sink" "stockout_alerts" {
   filter      = "(log_id(\"test-stockout\") OR log_id(\"container.googleapis.com/cluster-autoscaler-visibility\")) AND (resource.labels.cluster_name=\"${module.gke_cluster.cluster_name}\" OR jsonPayload.resource.labels.cluster_name=\"${module.gke_cluster.cluster_name}\") AND (jsonPayload.messageId:(\"scale.up.error.out.of.resources\" OR \"scale.up.error.quota.exceeded\" OR \"scale.up.error.ip.space.exhausted\" OR \"scale.up.no.scale.up\") OR jsonPayload.noDecisionStatus.noScaleUp:* OR jsonPayload.resultInfo.results.errorMsg.messageId:(\"scale.up.error.out.of.resources\" OR \"scale.up.error.quota.exceeded\" OR \"scale.up.error.ip.space.exhausted\" OR \"scale.up.no.scale.up\"))"
 
   unique_writer_identity = true
-}
 
-resource "google_pubsub_topic_iam_member" "stockout_sink_writer" {
-  count   = var.enable_stockout_investigator ? 1 : 0
-  project = var.project_id
-  topic   = google_pubsub_topic.stockout_alerts[0].name
-  role    = "roles/pubsub.publisher"
-  member  = google_logging_project_sink.stockout_alerts[0].writer_identity
+  lifecycle {
+    postcondition {
+      condition     = self.writer_identity == local.expected_stockout_sink_writer_identity
+      error_message = "sink ${var.stockout_pubsub_sink} publishes as ${self.writer_identity}, not the ${local.expected_stockout_sink_writer_identity} that roles/pubsub.publisher was granted to, so it cannot write to topic ${var.stockout_pubsub_topic}. The sink already exists and is exporting: this check runs after it is created and does not remove it, so until you resolve this every export fails with topic_permission_denied and Cloud Logging mails an \"[ACTION REQUIRED] sink configuration error\" to every principal holding roles/owner on ${var.project_id}. To stop that now, either delete the sink (gcloud logging sinks delete ${var.stockout_pubsub_sink} --project=${var.project_id}) or grant roles/pubsub.publisher on ${var.stockout_pubsub_topic} to ${self.writer_identity} by hand -- the hand grant stops the mail but will NOT clear this check, which compares identities rather than grants. The fix that clears it is stockout_pubsub_sink_writer_identity_override = \"${self.writer_identity}\", which moves the grant and this check onto the identity Logging reported; through the install.sh / upgrade.sh front doors set it as a passthrough line in install.env, TF_VAR_stockout_pubsub_sink_writer_identity_override=\"${self.writer_identity}\", because those regenerate terraform.tfvars wholesale on every run and a key added there by hand is gone on the next one. A hand-driven apply sets it in terraform.tfvars instead."
+    }
+  }
+
+  depends_on = [time_sleep.stockout_sink_drain]
 }
 
 resource "google_pubsub_subscription_iam_member" "stockout_agent_subscriber" {
   count        = var.enable_stockout_investigator ? 1 : 0
   project      = var.project_id
-  subscription = google_pubsub_subscription.stockout_alerts[0].name
+  subscription = google_pubsub_subscription.stockout_alerts[0].id
   role         = "roles/pubsub.subscriber"
   member       = "serviceAccount:${module.kube_agents_iam.service_account_email}"
 }
@@ -883,7 +1009,7 @@ resource "google_pubsub_subscription_iam_member" "stockout_agent_subscriber" {
 resource "google_pubsub_subscription_iam_member" "stockout_agent_viewer" {
   count        = var.enable_stockout_investigator ? 1 : 0
   project      = var.project_id
-  subscription = google_pubsub_subscription.stockout_alerts[0].name
+  subscription = google_pubsub_subscription.stockout_alerts[0].id
   role         = "roles/pubsub.viewer"
   member       = "serviceAccount:${module.kube_agents_iam.service_account_email}"
 }
@@ -1102,6 +1228,14 @@ locals {
           clusterName = module.gke_cluster.cluster_name
           location    = module.gke_cluster.cluster_location
           projectId   = var.project_id
+          experimental = {
+            shellSandbox = {
+              # Sandboxes the model-executing pods (<agent>-shell, AgentProfile
+              # workers, and A2A session pods) under gVisor by default on
+              # Autopilot and whenever a Standard gVisor pool is enabled.
+              runtimeClassName = local.sandbox_runtime_class
+            }
+          }
           # null leaves a field out of the CR so the CRD default applies — the
           # chart's compactFields drops nulls and empty strings.
           hermes = {
@@ -1146,12 +1280,12 @@ locals {
             tag = var.image_tag
           }
           availability = {
-            # The gVisor pool only exists to run the agent sandboxed, so the
-            # pool and the runtimeClass move together. That derivation covers
-            # Standard only: Autopilot has the gvisor RuntimeClass and no pool,
-            # so enable_gvisor_node_pool is false there by force and
-            # agent_runtime_class is what asks for the sandbox.
-            runtimeClassName = var.agent_runtime_class != "" ? var.agent_runtime_class : (var.enable_gvisor_node_pool ? "gvisor" : "")
+            # The agent gateway pod (<agent>-gateway) does not execute
+            # model-authored shell commands and holds SQLite databases whose
+            # WAL mode gVisor corrupts on the gofer mount; leave its
+            # RuntimeClass empty here so gVisor sandboxes the model-executing
+            # pods via harness.experimental.shellSandbox instead.
+            runtimeClassName = ""
           }
         },
         # Empty leaves the chart/operator default (small) in effect cleanly; the

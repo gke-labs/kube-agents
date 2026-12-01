@@ -268,7 +268,10 @@ readonly CERT_MANAGER_RELEASE_ADDRESS="helm_release.cert_manager[0]"
 # The releases' own `timeout = 600` in main.tf, for the uninstall that runs ahead of terraform destroy.
 readonly HELM_UNINSTALL_TIMEOUT="10m"
 readonly AGENT_GSA_ADDRESS="module.kube_agents_iam.google_service_account.agent"
-readonly CHAT_SUBSCRIPTION_ADDRESS="module.chat_pubsub[0].google_pubsub_subscription.chat_events"
+readonly CHAT_TOPIC_ADDRESS="module.chat_pubsub[0].google_pubsub_topic.chat_events[0]"
+readonly CHAT_TOPIC_LEGACY_ADDRESS="module.chat_pubsub[0].google_pubsub_topic.chat_events"
+readonly CHAT_SUBSCRIPTION_ADDRESS="module.chat_pubsub[0].google_pubsub_subscription.chat_events[0]"
+readonly CHAT_SUBSCRIPTION_LEGACY_ADDRESS="module.chat_pubsub[0].google_pubsub_subscription.chat_events"
 readonly STATE_LOCK_MESSAGE_PATTERN='(Acquiring|Releasing) state lock\.'
 # What `terraform output -raw <name>` prints when the state records other
 # outputs but not that one: the shape of a state from before the output was
@@ -301,6 +304,7 @@ readonly STOCKOUT_SINK_ADDRESS="google_logging_project_sink.stockout_alerts[0]"
 # passthrough instead of naming a key that does not exist.
 readonly GUARDED_SUBSCRIPTIONS=(
   "enable_google_chat|$CHAT_SUBSCRIPTION_ADDRESS|chat_subscription_name|chat_topic_name|unacknowledged Google Chat events|CHAT_SUB_NAME|CHAT_TOPIC_NAME"
+  "enable_google_chat|$CHAT_SUBSCRIPTION_LEGACY_ADDRESS|chat_subscription_name|chat_topic_name|unacknowledged Google Chat events|CHAT_SUB_NAME|CHAT_TOPIC_NAME"
   "enable_drift_pubsub|$DRIFT_SUBSCRIPTION_ADDRESS|drift_pubsub_subscription|drift_pubsub_topic|unacknowledged GKE audit records, the out-of-band changes the drift detector exists to report||"
   "enable_stockout_investigator|$STOCKOUT_SUBSCRIPTION_ADDRESS|stockout_pubsub_subscription|stockout_pubsub_topic|unacknowledged stockout alerts||"
 )
@@ -887,10 +891,13 @@ adopt_kms() {
 # by the in_state check, so a steady-state apply does no gcloud work here.
 adopt_pubsub() {
   [[ "$(tfvar enable_google_chat)" == "true" ]] || return 0
+  [[ "$(tfvar chat_manage_project)" != "false" ]] || return 0
 
-  local project topic sub
+  local project chat_project topic sub
   load_state
   project=$(tfvar project_id)
+  chat_project=$(tfvar chat_project_id)
+  [[ -n "$chat_project" ]] && project="$chat_project"
   topic=$(tfvar chat_topic_name)
   sub=$(tfvar chat_subscription_name)
 
@@ -902,19 +909,20 @@ adopt_pubsub() {
   # whenever the topic is absent from GCP while the subscription is not: a
   # half-finished console setup, or a destroy that stopped partway.
   #
-  # address <TAB> gcloud-kind <TAB> resource id <TAB> requires-in-state
-  local topic_address="module.chat_pubsub[0].google_pubsub_topic.chat_events"
+  # address <TAB> legacy-address <TAB> gcloud-kind <TAB> resource id <TAB> requires-in-state <TAB> requires-legacy-in-state
   local -a targets=(
-    "$topic_address	topics	projects/$project/topics/$topic	"
-    "module.chat_pubsub[0].google_pubsub_subscription.chat_events	subscriptions	projects/$project/subscriptions/$sub	$topic_address"
+    "$CHAT_TOPIC_ADDRESS	$CHAT_TOPIC_LEGACY_ADDRESS	topics	projects/$project/topics/$topic		"
+    "$CHAT_SUBSCRIPTION_ADDRESS	$CHAT_SUBSCRIPTION_LEGACY_ADDRESS	subscriptions	projects/$project/subscriptions/$sub	$CHAT_TOPIC_ADDRESS	$CHAT_TOPIC_LEGACY_ADDRESS"
   )
 
-  local adopted=0 address kind id requires
+  local adopted=0 address legacy_address kind id requires requires_legacy
   for target in "${targets[@]}"; do
-    IFS=$'\t' read -r address kind id requires <<<"$target"
+    IFS=$'\t' read -r address legacy_address kind id requires requires_legacy <<<"$target"
 
-    in_state "$address" && continue
-    if [[ -n "$requires" ]] && ! in_state "$requires"; then
+    if in_state "$address" || { [[ -n "$legacy_address" ]] && in_state "$legacy_address"; }; then
+      continue
+    fi
+    if [[ -n "$requires" ]] && ! in_state "$requires" && { [[ -z "$requires_legacy" ]] || ! in_state "$requires_legacy"; }; then
       log "not adopting $id: its topic is not under management, so importing it would plan a replacement"
       continue
     fi
@@ -1282,6 +1290,32 @@ guard_pubsub_subscription() {
     local enabled
     enabled=$(tfvar "$flag")
     [[ "$enabled" == "true" ]] || continue
+
+    if [[ "$addr" == "$CHAT_SUBSCRIPTION_ADDRESS" || "$addr" == "$CHAT_SUBSCRIPTION_LEGACY_ADDRESS" ]]; then
+      local chat_manage chat_project desired_project recorded_project
+      chat_manage=$(tfvar chat_manage_project)
+      if [[ "$chat_manage" == "false" ]]; then
+        warn "chat_manage_project resolved to 'false', but this state manages the Google Chat Pub/Sub subscription ($addr)."
+        warn "Applying now would plan the topic, subscription, and service account's DESTRUCTION under -auto-approve,"
+        warn "dropping $loses."
+        warn "To keep Terraform managing the Chat project resources, set CHAT_MANAGE_PROJECT=\"true\" in install.env"
+        warn "(or chat_manage_project = true in terraform.tfvars). To hand the existing resources off to a project"
+        warn "administrator without destroying them, remove them from Terraform state first:"
+        warn "  terraform state rm 'module.chat_pubsub[0]' 'google_project_service.chat_project'"
+        exit 1
+      fi
+      desired_project=$(tfvar project_id)
+      chat_project=$(tfvar chat_project_id)
+      [[ -n "$chat_project" ]] && desired_project="$chat_project"
+      recorded_project=$(state_attr "$addr" project)
+      if [[ -n "$recorded_project" && -n "$desired_project" && "$recorded_project" != "$desired_project" ]]; then
+        warn "Google Chat project resolved to '$desired_project', but this state's Pub/Sub subscription lives in project '$recorded_project' ($addr)."
+        warn "Applying now would plan the topic, subscription, and service account's DESTRUCTION in '$recorded_project' and recreation in '$desired_project' under -auto-approve,"
+        warn "dropping $loses."
+        subscription_name_advice "Google Chat project ID" "chat_project_id" "CHAT_PROJECT_ID" "$recorded_project"
+        exit 1
+      fi
+    fi
 
     local recorded_name recorded_topic desired_name desired_topic stripped_topic
     recorded_name=$(state_attr "$addr" name)
@@ -2000,11 +2034,19 @@ forget_kms() {
 #                filter dead, its next write hits a closed pipe and SIGPIPE
 #                kills it mid-operation. So the filter ignores INT and TERM and
 #                ends, as it always does, when terraform closes the pipe.
+#                The ignore is set in the shell that runs this function, before
+#                it starts anything, and awk inherits it: a bash that has
+#                forked a child but not yet reached its wait dies of SIGINT,
+#                so an ignore set only in the child leaves that gap open.
+#                The calling shell stays deaf to INT and TERM afterwards, so
+#                call this only as a pipeline element, which is its own
+#                subshell.
 #   streaming    output goes out line by line, so a long helm wait does not
 #                look hung. fflush() covers gawk and BSD awk; mawk also
 #                buffers its INPUT and needs -W interactive, which no other awk
 #                accepts.
 redact_helm_release_metadata() {
+  trap '' INT TERM
   local awk_cmd=(awk) awk_version
   # A probe, not a step: an awk that rejects -W just is not mawk, so its
   # failure is the answer rather than an error. Captured whole, not piped into
@@ -2014,40 +2056,37 @@ redact_helm_release_metadata() {
   if [[ "$awk_version" == mawk* ]]; then
     awk_cmd=(awk -W interactive)
   fi
-  (
-    trap '' INT TERM
-    exec "${awk_cmd[@]}" '
-      function plain(s) { gsub(/\033\[[0-9;]*m/, "", s); sub(/\r$/, "", s); return s }
-      function indent(s) { match(s, /^ */); return RLENGTH }
-      {
-        p = plain($0)
-        if (skipping) {
-          if (indent(p) == close_col && substr(p, close_col + 1, 1) == closer) {
-            skipping = 0
-          }
-          next
+  "${awk_cmd[@]}" '
+    function plain(s) { gsub(/\033\[[0-9;]*m/, "", s); sub(/\r$/, "", s); return s }
+    function indent(s) { match(s, /^ */); return RLENGTH }
+    {
+      p = plain($0)
+      if (skipping) {
+        if (indent(p) == close_col && substr(p, close_col + 1, 1) == closer) {
+          skipping = 0
         }
-        if (p ~ /(resource|data) "/) {
-          in_helm = (p ~ /resource "helm_release"/)
-        }
-        if (in_helm && p ~ /^ *((-\/\+|\+\/-|[~+-]) +)?metadata += *[{[] *$/) {
-          close_col = index(p, "metadata") - 1
-          closer = (p ~ /\[ *$/) ? "]" : "}"
-          print substr(p, 1, close_col) "metadata = (hidden by lifecycle.sh: it repeats every chart value, credentials included)"
-          fflush()
-          skipping = 1
-          next
-        }
-        print
+        next
+      }
+      if (p ~ /(resource|data) "/) {
+        in_helm = (p ~ /resource "helm_release"/)
+      }
+      if (in_helm && p ~ /^ *((-\/\+|\+\/-|[~+-]) +)?metadata += *[{[] *$/) {
+        close_col = index(p, "metadata") - 1
+        closer = (p ~ /\[ *$/) ? "]" : "}"
+        print substr(p, 1, close_col) "metadata = (hidden by lifecycle.sh: it repeats every chart value, credentials included)"
         fflush()
+        skipping = 1
+        next
       }
-      END {
-        if (skipping) {
-          print "lifecycle.sh: a helm_release metadata block never closed; the rest of this output was hidden with it"
-        }
+      print
+      fflush()
+    }
+    END {
+      if (skipping) {
+        print "lifecycle.sh: a helm_release metadata block never closed; the rest of this output was hidden with it"
       }
-    '
-  )
+    }
+  '
 }
 
 if [[ "${KUBE_AGENTS_SOURCE_ONLY:-false}" == "true" ]]; then

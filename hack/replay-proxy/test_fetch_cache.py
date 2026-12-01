@@ -228,6 +228,120 @@ class FetchTest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.dest, "weights")))
         self.assertEqual(result.by_kind, {"alts": 1})
 
+    def weighed_keys(self, keys, extra=()):
+        """`keys` keys of two counted alternates each, plus `extra` names, in one record; the alternates' and weights' cost."""
+        alts = [f"alts/{fp(k)}-{fp(a)}.json" for k in range(1, keys + 1) for a in (7, 8)]
+        self.objects(VERSION, *alts, *extra)
+        counts = {fp(k): {fp(7): 3, fp(8): 1} for k in range(1, keys + 1)}
+        self.record("101", 1, {VERSION: [*alts, *extra]}, produced={VERSION: {k: sorted(c) for k, c in counts.items()}},
+                    counts={VERSION: counts})
+        alts_cost = sum(FC.disk_cost(self.sizes[a]) for a in alts) + keys * FC.DISK_BLOCK_BYTES
+        return alts_cost, sum(FC.weights_cost(c) for c in counts.values())
+
+    def test_weights_are_charged_before_slots_variants_and_messages(self):
+        slot = f"slots/{fp(20)}.json"
+        self.targets[slot] = fp(1)
+        variant = f"variants/{fp(21)}-{'a' * 16}.json"
+        messages = [f"messages/{n:016x}.json" for n in range(1, 6)]
+        alts_cost, weights_cost = self.weighed_keys(3, (slot, variant, *messages))
+        result = self.fetcher(max_bytes=alts_cost + weights_cost).fetch(self.dest)
+        self.assertEqual(result.by_kind, {"alts": 6, "weights": 3})
+        self.assertEqual(result.left_out, {"slots": 1, "variants": 1, "messages": 5})
+        for key in (1, 2, 3):
+            self.assertEqual(self.weights(fp(key)), {fp(7): 3, fp(8): 1})
+        self.assertEqual(result.disk, alts_cost + weights_cost)
+        self.assertEqual(result.left_out_bytes,
+                         {"slots": FC.disk_cost(self.sizes[slot]),
+                          "variants": FC.disk_cost(self.sizes[variant]) + FC.DISK_BLOCK_BYTES,
+                          "messages": sum(FC.disk_cost(self.sizes[m]) for m in messages)})
+
+    def test_the_summary_gives_the_disk_used_and_the_disk_left_out_by_kind(self):
+        import contextlib
+        import io
+        message = f"messages/{'b' * 16}.json"
+        alts_cost, weights_cost = self.weighed_keys(1, (message,))
+        room = alts_cost + weights_cost - 1
+        original = FC.default_run
+        FC.default_run = self.bucket
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION,
+                                  "--max-bytes", str(room)])
+        finally:
+            FC.default_run = original
+        summary = json.loads(out.getvalue())
+        self.assertEqual(status, 0)
+        self.assertEqual(summary[FC.SUMMARY_DISK], alts_cost)
+        self.assertLessEqual(summary[FC.SUMMARY_DISK], room)
+        self.assertEqual(summary[FC.SUMMARY_LEFT_OUT_BYTES],
+                         {"weights": weights_cost, "messages": FC.disk_cost(self.sizes[message])})
+        self.assertEqual(summary["left_out"], {"weights": 1, "messages": 1})
+
+    def test_weights_are_left_out_only_when_the_alternates_leave_no_room_for_them(self):
+        message = f"messages/{'b' * 16}.json"
+        alts_cost, weights_cost = self.weighed_keys(1, (message,))
+        for room, by_kind, left_out in ((weights_cost, {"alts": 2, "weights": 1}, {"messages": 1}),
+                                        (weights_cost - 1, {"alts": 2}, {"weights": 1, "messages": 1})):
+            with self.subTest(room=room):
+                shutil.rmtree(self.dest, ignore_errors=True)
+                result = self.fetcher(max_bytes=alts_cost + room).fetch(self.dest)
+                self.assertEqual((result.by_kind, result.left_out), (by_kind, left_out))
+
+    def test_weights_are_written_before_lower_kinds_when_an_alternate_costs_more_than_planned(self):
+        # Build 100's record confirming fp(7) aged out, so fp(7) is planned at
+        # no size; its real copy then takes the room the message was planned in.
+        a, b, message = f"alts/{fp(1)}-{fp(7)}.json", f"alts/{fp(1)}-{fp(8)}.json", f"messages/{'b' * 16}.json"
+        self.objects(VERSION, a, content="x" * (2 * FC.DISK_BLOCK_BYTES))
+        self.objects(VERSION, b, message)
+        self.record("100", 1, {VERSION: [a]}, created=NOW - 40 * HOUR, produced={VERSION: {fp(1): [fp(7)]}})
+        self.record("100", 2, {VERSION: []}, created=NOW - 10 * HOUR, counts={VERSION: {fp(1): {fp(7): 4}}})
+        self.record("101", 1, {VERSION: [b, message]}, produced={VERSION: {fp(1): [fp(8)]}})
+        weights = FC.weights_cost({fp(7): 4, fp(8): 1})
+        room = FC.disk_cost(self.sizes[a]) + FC.disk_cost(self.sizes[b]) + FC.DISK_BLOCK_BYTES + weights
+        result = self.fetcher(max_bytes=room).fetch(self.dest)
+        self.assertEqual(result.by_kind, {"alts": 2, "weights": 1})
+        self.assertEqual(result.removed, {"messages": 1})
+        self.assertEqual(self.weights(fp(1)), {fp(7): 4, fp(8): 1})
+        self.assertEqual(result.left_out_bytes, {"messages": FC.disk_cost(self.sizes[message])},
+                         "a file removed at download for want of room counts at its real size")
+
+    def test_a_weights_file_the_real_alternates_leave_no_room_for_is_left_out_at_download(self):
+        # fp(7) is planned at no size (its confirming record aged out); its
+        # real copy leaves one byte less than the weights file the plan charged.
+        a, b = f"alts/{fp(1)}-{fp(7)}.json", f"alts/{fp(1)}-{fp(8)}.json"
+        self.objects(VERSION, a, content="x" * (2 * FC.DISK_BLOCK_BYTES))
+        self.objects(VERSION, b)
+        self.record("100", 1, {VERSION: [a]}, created=NOW - 40 * HOUR, produced={VERSION: {fp(1): [fp(7)]}})
+        self.record("100", 2, {VERSION: []}, created=NOW - 10 * HOUR, counts={VERSION: {fp(1): {fp(7): 4}}})
+        self.record("101", 1, {VERSION: [b]}, produced={VERSION: {fp(1): [fp(8)]}})
+        alts = FC.disk_cost(self.sizes[a]) + FC.disk_cost(self.sizes[b]) + FC.DISK_BLOCK_BYTES
+        max_bytes = alts + FC.weights_cost({fp(7): 4, fp(8): 1}) - 1
+        result = self.fetcher(max_bytes=max_bytes).fetch(self.dest)
+        self.assertEqual((result.by_kind, result.left_out), ({"alts": 2}, {"weights": 1}))
+        self.assertFalse(os.path.exists(os.path.join(self.dest, "weights")))
+        self.assertLessEqual(alts, max_bytes)
+
+    def test_a_weights_file_the_plan_had_no_room_for_is_written_when_the_alternates_arrive_smaller(self):
+        a, b = f"alts/{fp(1)}-{fp(7)}.json", f"alts/{fp(1)}-{fp(8)}.json"
+        self.objects(VERSION, a, b)
+        recorded = 3 * FC.DISK_BLOCK_BYTES
+        self.record("101", 1, {VERSION: [(a, recorded, ""), (b, recorded, "")]},
+                    produced={VERSION: {fp(1): [fp(7), fp(8)]}}, counts={VERSION: {fp(1): {fp(7): 3, fp(8): 1}}})
+        planned = 2 * FC.disk_cost(recorded) + FC.DISK_BLOCK_BYTES
+        result = self.fetcher(max_bytes=planned).fetch(self.dest)
+        self.assertEqual((result.by_kind, result.left_out), ({"alts": 2, "weights": 1}, {}))
+        self.assertEqual(self.weights(fp(1)), {fp(7): 3, fp(8): 1})
+
+    def test_a_key_whose_second_alternate_did_not_arrive_counts_no_weights_left_out(self):
+        a, b = f"alts/{fp(1)}-{fp(7)}.json", f"alts/{fp(1)}-{fp(8)}.json"
+        self.objects(VERSION, a)  # b has expired since its record
+        self.record("101", 1, {VERSION: [(a, self.sizes[a], ""), (b, self.sizes[a], "")]},
+                    produced={VERSION: {fp(1): [fp(7), fp(8)]}})
+        planned = 2 * FC.disk_cost(self.sizes[a]) + FC.DISK_BLOCK_BYTES
+        result = self.fetcher(max_bytes=planned).fetch(self.dest)
+        self.assertEqual((result.by_kind, result.left_out), ({"alts": 1}, {}))
+
     def test_produced_counts_outside_their_shape_refuse_the_whole_download(self):
         message = f"messages/{'b' * 16}.json"
         for counts in ([1], {VERSION: [1]}, {VERSION: {"../x": {fp(7): 1}}}, {VERSION: {fp(1): [fp(7)]}},
@@ -330,9 +444,13 @@ class FetchTest(unittest.TestCase):
         slot = f"slots/{fp(10)}.json"
         self.targets[slot] = fp(1)
         self.objects(VERSION, f"answers/{fp(1)}.json", slot)
-        self.record("101", 1, {VERSION: [(f"answers/{fp(1)}.json", 10 ** 9, ""), slot]})
+        too_big = FC.DEFAULT_MAX_BYTES + 1
+        self.record("101", 1, {VERSION: [(f"answers/{fp(1)}.json", too_big, ""), slot]})
         result = self.fetcher().fetch(self.dest)
         self.assertEqual(result.left_out, {"answers": 1, "slots": 1})
+        self.assertEqual(result.left_out_bytes, {"answers": FC.disk_cost(too_big),
+                                                 "slots": FC.disk_cost(self.sizes[slot])})
+        self.assertEqual(result.disk, 0)
         self.assertFalse(os.path.exists(os.path.join(self.dest, "slots")))
 
     def test_a_slot_whose_answer_did_not_arrive_is_removed(self):

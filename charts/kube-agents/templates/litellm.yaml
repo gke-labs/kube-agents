@@ -210,9 +210,9 @@
 {{- $generateMasterKey := ne ((.Values.litellm.masterKey | default dict).generate) false }}
 {{- /*
   The caller-key map: digests of the caller keys and their classes, never a
-  key. Nothing in the install writes this Secret yet (the operator is to);
-  until something does, the optional volume is empty and the hook knows no
-  caller key, which leaves every caller keyless.
+  key. The operator writes this Secret (its inference_keys.go); until it
+  does, the optional volume is empty and the hook knows no caller key, so it
+  admits a call only as keyless.
   Mounted as a directory, not subPath, so the kubelet's in-place updates
   reach the file and the hook's re-read sees them without a restart. The
   directory and file name are the hook's DEFAULT_CALLER_KEYS_FILE.
@@ -468,6 +468,54 @@ spec:
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
+      {{- if include "kube-agents.outboundCABundle" . }}
+      initContainers:
+        # Writes the image's own CA bundle followed by the proxy's into one
+        # file, on a volume the gateway mounts read-only. Naming the proxy's
+        # bundle alone in SSL_CERT_FILE would replace the public roots, and
+        # the root filesystem is read-only. A missing bundle (the Secret is
+        # optional) leaves the public roots alone in the file and says so in
+        # this container's log; model calls through the proxy then fail on its
+        # certificate.
+        - name: outbound-ca-trust
+          image: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.litellm.image.repository "registry" (include "kube-agents.thirdPartyImageRegistry" .)) }}:{{ .Values.litellm.image.tag }}"
+          imagePullPolicy: {{ .Values.litellm.image.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              cat "$1" > "$3"
+              if [ -s "$2" ]; then
+                echo >> "$3"
+                cat "$2" >> "$3"
+              else
+                echo "outbound-ca-trust: $2 is missing or empty; trusting the public CAs only" >&2
+              fi
+            - outbound-ca-trust
+            - /etc/ssl/certs/ca-certificates.crt
+            - /etc/kube-agents/outbound-ca/ca.crt
+            - /etc/kube-agents/outbound-ca-trust/ca-bundle.pem
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 10m
+              memory: 32Mi
+          volumeMounts:
+            - name: outbound-ca
+              mountPath: /etc/kube-agents/outbound-ca
+              readOnly: true
+            - name: outbound-ca-trust
+              mountPath: /etc/kube-agents/outbound-ca-trust
+      {{- end }}
       containers:
         - name: litellm-container
           image: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.litellm.image.repository "registry" (include "kube-agents.thirdPartyImageRegistry" .)) }}:{{ .Values.litellm.image.tag }}"
@@ -496,6 +544,25 @@ spec:
             # See the pod securityContext above: the only writable directory.
             - name: HOME
               value: /tmp
+            {{- /* The outbound proxy (platformAgent.proxy): the model provider
+                   is reached through it, except an openai_compatible model
+                   server the chart reaches directly. The operator adds the
+                   proxy's egress rules to the litellm-policy it manages. */}}
+            {{- with include "kube-agents.litellmProxyEnv" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- if include "kube-agents.outboundCABundle" . }}
+            # The proxy's CA bundle (platformAgent.proxy.caBundleRef), beside
+            # the public roots: the one file the outbound-ca-trust init
+            # container writes. Both names, measured in this image: httpx,
+            # aiohttp and the completion calls read SSL_CERT_FILE, which the
+            # image itself sets to its own bundle; requests, which google-auth
+            # uses, reads REQUESTS_CA_BUNDLE only.
+            - name: SSL_CERT_FILE
+              value: /etc/kube-agents/outbound-ca-trust/ca-bundle.pem
+            - name: REQUESTS_CA_BUNDLE
+              value: /etc/kube-agents/outbound-ca-trust/ca-bundle.pem
+            {{- end }}
             # The master key general_settings.master_key reads, from the Secret
             # rendered above. Not optional when the chart generates it: the
             # Secret is in the same release, so a pod without it is a broken
@@ -710,6 +777,11 @@ spec:
             {{- end }}
             - name: tmp
               mountPath: /tmp
+            {{- if include "kube-agents.outboundCABundle" . }}
+            - name: outbound-ca-trust
+              mountPath: /etc/kube-agents/outbound-ca-trust
+              readOnly: true
+            {{- end }}
             {{- if $vertexCredentials.name }}
             - name: vertex-sa-vol
               mountPath: {{ $vertexCredentialsDir }}
@@ -740,6 +812,23 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 1Gi
+        {{- with include "kube-agents.outboundCABundle" . }}
+        {{- $outboundCA := fromJson . }}
+        # The proxy's CA bundle: the one named key, as ca.crt. Optional, so a
+        # missing Secret does not keep the gateway from starting.
+        - name: outbound-ca
+          secret:
+            secretName: {{ $outboundCA.name | quote }}
+            optional: true
+            # 0444: a CA bundle is public material, read-only for everyone.
+            defaultMode: 292
+            items:
+              - key: {{ $outboundCA.key | quote }}
+                path: ca.crt
+        - name: outbound-ca-trust
+          emptyDir:
+            sizeLimit: 8Mi
+        {{- end }}
         {{- if $vertexCredentials.name }}
         - name: vertex-sa-vol
           secret:
@@ -792,11 +881,12 @@ spec:
   answers in the same volume (cacheDir). Record's are emptied as the collector
   copies them out, and the proxy counts them against REPLAY_DATA_MAX_BYTES with
   the logs and store, so the budget stays as it is. Replay's are the seeded
-  cache, which the replay lane holds to 512 MiB of disk
-  (hack/replay-proxy/fetch_cache.py) outside the budget, so the logs and store
-  get 1 GiB there and all three stay under the volume. Replay serves answers,
-  so it renders only with allowServe as well; the schema refuses either alone,
-  and this refuses it again.
+  cache, which the replay lane holds to 1 GiB of disk outside the budget
+  (REPLAY_LANE_CACHE_MAX_BYTES in hack/ci-env.sh, fetch_cache.py), so the logs
+  and store get 768 MiB there, far more than the lane writes, and all three
+  stay 256 MiB under the volume. Replay serves answers, so it renders only
+  with allowServe as well; the schema refuses either alone, and this refuses
+  it again.
 */}}
 {{- $replayShadowMode := $replayShadow.mode | default "shadow" }}
 {{- $replayShadowAllowServe := default false $replayShadow.allowServe }}
@@ -804,7 +894,7 @@ spec:
 {{- fail "litellm.replayShadow: mode replay and allowServe true go together; set both or neither" }}
 {{- end }}
 {{- if eq $replayShadowMode "replay" }}
-{{- $replayShadowDataMaxBytes = 1073741824 }}
+{{- $replayShadowDataMaxBytes = 805306368 }}
 {{- end }}
 {{- /*
   The proxy closes a log segment this long after its first line, and a pod

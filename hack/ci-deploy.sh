@@ -6,7 +6,8 @@
 # the PR's images and deploys the kube-agents chart onto that cluster.
 #
 # Setting RC_COMMIT_SHA switches it to the release-candidate path: no build at
-# all, and the chart's published GHCR images at that commit instead. Section 2a
+# all, and the candidate's published images at that commit instead, from the
+# registry get_registry_prefix names (GHCR unless told otherwise). Section 2a
 # is the whole of the difference, and with the variable unset nothing below
 # behaves differently from the day this line was added.
 #
@@ -122,6 +123,18 @@ readonly EVAL_INCIDENT_WORKLOAD_DEDUP_SECONDS="150"
 # Equal to the stack's kcc_namespace; tests/test_ci_deploy_a2a_stack.py holds
 # the two equal.
 readonly EVAL_EVENT_WATCHER_EXCLUDED_NAMESPACE="eval-kcc-stalled"
+
+# A second namespace under the same kind of rule: the seeded fleet's
+# seeded-reservation on seeded-a (bench/tf/fleet/defects-a.tf, role
+# missing-reservation-autoscaled). Its one pod stays Pending on a pool whose
+# every scale-up GKE refuses. FailedScheduling is on the watcher's reason
+# list, so without this rule the pod opens an incident and a triage card on
+# each eval install, which watches the fleet. The cluster stays in scope, and
+# the stockout audit still reads the pool and the pod. The stall watch has its
+# own opt-out, an annotation the stack sets on the namespace. Equal to the
+# role's namespace in bench/tf/fleet/fixtures.json;
+# tests/test_ci_deploy_a2a_stack.py holds the two equal.
+readonly EVAL_EVENT_WATCHER_EXCLUDED_FLEET_NAMESPACE="seeded-reservation"
 
 # The subscription the drift detector pulls from. The pool project's own
 # provisioning owns the resource: scripts/provision_ci_pool_project.sh sets
@@ -296,6 +309,8 @@ readonly EVAL_LITELLM_SESSION_AFFINITY_SLOTS="${EVAL_LITELLM_SESSION_AFFINITY_SL
 readonly EVAL_AGENT_GEMINI_KEY_SECRET="${EVAL_AGENT_GEMINI_KEY_SECRET:-kube-agents-eval-gemini-api-key}"
 # The MODEL_PROVIDER value under which the agent reads that key.
 readonly MODEL_PROVIDER_GEMINI="gemini"
+readonly MODEL_PROVIDER_OPENAI_COMPATIBLE="openai_compatible"
+readonly MAX_TCP_PORT=65535
 # Both reach `helm --set` and the chart's schema, which refuses anything but a
 # boolean and a positive integer only at step 5c, after the image build. This
 # check is stricter than Helm: lowercase true/false, at most three digits.
@@ -823,16 +838,32 @@ readonly BUILD_FAILED_STATUSES="FAILURE INTERNAL_ERROR TIMEOUT CANCELLED EXPIRED
 # What a build id looks like (a UUID), so a submit whose stdout is not one is
 # refused before it is polled.
 readonly BUILD_ID_RE='^[0-9a-fA-F-]+$'
+# A build that ended failed on BuildKit's "flightcontrol: exceeded retry
+# timeout" is a Cloud Build builder flake, not the source: the same commit
+# builds on a second submit (#3911). That fixed string earns one resubmit, as
+# does the registry rate limit below, and nothing else does;
+# .github/scripts/cloud_build_submit.sh does the flightcontrol half for main's
+# publish and says why. Submits allowed in total: the first, plus one retry.
+readonly BUILD_FLIGHTCONTROL_ERROR="flightcontrol: exceeded retry timeout"
+# A base-image pull that mirror.gcr.io answered with "429 Too Many Requests"
+# is a registry rate limit, not the source (#7033): it earns the same one
+# resubmit, after a pause so the second build does not meet the same limit.
+readonly BUILD_RATE_LIMIT_ERROR="429 Too Many Requests"
+readonly BUILD_RATE_LIMIT_BACKOFF_SECONDS="${CI_BUILD_RATE_LIMIT_BACKOFF_SECONDS:-120}"
+readonly BUILD_MAX_ATTEMPTS=2
 
 # ─── 1. Validation & Pre-checks ───────────────────────────────────────────────
-# Required on every provider: the judge reads it (JUDGE_API_KEY in
+# Required on every eval provider: the judge reads it (JUDGE_API_KEY in
 # ci-eval-pr.sh). Under vertex_ai the chart's credentials secret also carries it;
 # under gemini the agent uses the leased project's own key instead
-# (resolve_agent_gemini_api_key below).
-if [ -z "${GEMINI_API_KEY:-}" ]; then
+# (resolve_agent_gemini_api_key below). Exempt under openai_compatible (used by
+# zero-token install smoke, which runs no judge).
+# --- gemini api key required: begin
+if [ "${MODEL_PROVIDER:-}" != "${MODEL_PROVIDER_OPENAI_COMPATIBLE}" ] && [ -z "${GEMINI_API_KEY:-}" ]; then
   echo "ERROR: GEMINI_API_KEY environment variable is required"
   exit 1
 fi
+# --- gemini api key required: end
 
 # Checked here rather than where the key is generated, because the failure it
 # prevents is invisible for fifteen minutes: with no public half in
@@ -983,12 +1014,16 @@ eval_run_tags_helm_args
 # hack/resolve-rc-target.sh produces the value and documents why the caller, not
 # this script, checks the tree out at that commit.
 #
-# The two paths differ in registry AND in image name: Artifact Registry carries
-# `kube-agents-operator`, the published one is `k8s-operator`. That is why the
-# RC path drops the repository overrides rather than rewriting them — the chart
-# already defaults every image to the published GHCR path, so only the tag has
-# to be said. The same drop is what carries the credential-proxy sidecar across:
-# it is not a chart value at all, the operator derives it from the agent image by
+# The two paths differ in registry AND in image name: the leased project's
+# Artifact Registry carries `kube-agents-operator`, the published one is
+# `k8s-operator`. That is why the RC path drops the repository overrides rather
+# than rewriting them — the chart already defaults every image to its published
+# name on GHCR, so only the tag has to be said. When the registry the candidate
+# was published to is not that default (whatever get_registry_prefix returns
+# that is not DEFAULT_REGISTRY_PREFIX), the RC path says the registry once, as global.imageRegistry, which the chart puts in
+# front of every first-party image's published name; the names stay the
+# chart's. The same drop is what carries the credential-proxy sidecar across:
+# it is not a chart value this lane sets, the operator derives it from the agent image by
 # rewriting the trailing path element and keeping the tag
 # (resolveCredentialProxyImage in k8s-operator/internal/controller/
 # platformagent_manifests.go), so it follows whichever repository the agent uses
@@ -1060,6 +1095,12 @@ if [ -n "${RC_COMMIT_SHA:-}" ]; then
     # one, so the tag is the whole of it.
     --set-string "webConsole.image.tag=${TAG}"
   )
+  # Only when the candidate's registry is not the chart's default: the check
+  # above asked RC_REGISTRY_PREFIX, so the install has to pull from it too, or
+  # the run verifies one registry and installs from another.
+  if [ "${RC_REGISTRY_PREFIX}" != "${DEFAULT_REGISTRY_PREFIX}" ]; then
+    IMAGE_ARGS+=(--set-string "global.imageRegistry=${RC_REGISTRY_PREFIX}")
+  fi
   DEPLOY_SOURCE="release candidate ${RC_COMMIT_SHA:0:7} from ${RC_REGISTRY_PREFIX}"
 else
   IMAGE_ARGS=(
@@ -1130,7 +1171,7 @@ export MODEL_PROVIDER="${MODEL_PROVIDER:-vertex_ai}"
 # stored value (a trailing newline, a CRLF's \r) is dropped.
 resolve_agent_gemini_api_key() {
   if [ "${MODEL_PROVIDER}" != "${MODEL_PROVIDER_GEMINI}" ]; then
-    AGENT_GEMINI_API_KEY="${GEMINI_API_KEY}"
+    AGENT_GEMINI_API_KEY="${GEMINI_API_KEY:-}"
     return 0
   fi
   local key=""
@@ -1167,6 +1208,23 @@ case "${EVAL_REASONING_EFFORT}" in
 esac
 echo "Agent model for this install: ${MODEL_PROVIDER}/${MODEL_DEFAULT_NAME}, reasoning effort: ${EVAL_REASONING_EFFORT:-model default}"
 # --- reasoning effort: end
+# --- openai_compatible endpoint: begin
+OPENAI_COMPATIBLE_HELM_ARGS=()
+if [ "${MODEL_PROVIDER}" = "${MODEL_PROVIDER_OPENAI_COMPATIBLE}" ]; then
+  if [ -z "${EVAL_OPENAI_COMPATIBLE_API_BASE:-}" ]; then
+    echo "FATAL: MODEL_PROVIDER=openai_compatible requires EVAL_OPENAI_COMPATIBLE_API_BASE." >&2
+    exit 1
+  fi
+  OPENAI_COMPATIBLE_HELM_ARGS=(--set-string "litellm.openaiCompatible.apiBase=${EVAL_OPENAI_COMPATIBLE_API_BASE}")
+  if [ -n "${EVAL_OPENAI_COMPATIBLE_TARGET_PORT:-}" ]; then
+    if [[ ! "${EVAL_OPENAI_COMPATIBLE_TARGET_PORT}" =~ ^[1-9][0-9]{0,4}$ ]] || [ "${EVAL_OPENAI_COMPATIBLE_TARGET_PORT}" -gt "${MAX_TCP_PORT}" ]; then
+      echo "FATAL: EVAL_OPENAI_COMPATIBLE_TARGET_PORT must be numeric (1-${MAX_TCP_PORT})." >&2
+      exit 1
+    fi
+    OPENAI_COMPATIBLE_HELM_ARGS+=(--set "litellm.openaiCompatible.targetPort=${EVAL_OPENAI_COMPATIBLE_TARGET_PORT}")
+  fi
+fi
+# --- openai_compatible endpoint: end
 # Default to enforcing CMEK database encryption on CI evaluation clusters.
 # Set ALLOW_UNENCRYPTED_SECRETS=true to bypass CMEK checks on unencrypted test clusters.
 export ALLOW_UNENCRYPTED_SECRETS="${ALLOW_UNENCRYPTED_SECRETS:-false}"
@@ -1496,7 +1554,7 @@ if [ "${EVAL_FORGE_SELF_MANAGED}" = "yes" ]; then
   # A CA, not any certificate: the grader verifies strictly, so a leaf or a
   # CA without CA:TRUE fails after the build. hack/ghes-proxy/make-certs.sh sets it.
   if ! grep -q 'CA:TRUE' <<<"$(openssl x509 -noout -text -in "${FORGE_CA_FILE}" 2>/dev/null)"; then
-    echo "ERROR: ${FORGE_CA_FILE} is not a CA certificate (it does not parse, or its basicConstraints lack CA:TRUE); make it with hack/ghes-proxy/make-certs.sh on Linux (kube-agents#3682)." >&2
+    echo "ERROR: ${FORGE_CA_FILE} is not a CA certificate (it does not parse, or its basicConstraints lack CA:TRUE); make it with hack/ghes-proxy/make-certs.sh (kube-agents#3682)." >&2
     exit 1
   fi
 elif [ -s "${FORGE_CA_FILE}" ]; then
@@ -1971,11 +2029,7 @@ echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Deploying ${DEPLOY_SOURCE} to Names
 # ─── 3. Cluster Auth ──────────────────────────────────────────────────────────
 STEP_START=$SECONDS
 echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Authenticating to GKE Cluster ==="
-gke_dns_endpoint_flag "$CLUSTER_NAME" "$REGION" "$PROJECT_ID"
-# Unquoted on purpose: empty must contribute no argument. See gke_dns_endpoint.sh.
-# shellcheck disable=SC2086
-gcloud container clusters get-credentials "$CLUSTER_NAME" --region "$REGION" --project "$PROJECT_ID" --quiet \
-  $GKE_DNS_ENDPOINT_FLAG
+get_cluster_credentials "$CLUSTER_NAME" "$REGION" "$PROJECT_ID"
 echo "✓ Cluster authentication finished in $((SECONDS - STEP_START))s"
 
 # ─── 4. Build Container Images ────────────────────────────────────────────────
@@ -2087,7 +2141,7 @@ if [ -n "${RC_COMMIT_SHA:-}" ]; then
 else
   STEP_START=$SECONDS
   echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Building Container Images (platform, credential-proxy, sandbox, operator) ==="
-  # One submit, not four. The two agent images share the agent-base chain, so
+  # One build, not four. The two agent images share the agent-base chain, so
   # building them as consecutive steps on one worker lets the second reuse the
   # first's layers instead of rebuilding that chain on a cold daemon; the sandbox
   # and operator builds run alongside them. See the header of cloudbuild-ci.yaml,
@@ -2133,72 +2187,109 @@ else
       "$@"
     fi
   }
-  CLOUD_BUILD_ID=""
-  CLOUD_BUILD_LOG_URL=""
-  CLOUD_BUILD_SUBMIT_OUT="$(with_deadline "${BUILD_SUBMIT_TIMEOUT_SECONDS}" gcloud builds submit --async --config="deploy/docker/cloudbuild-ci.yaml" \
-    --substitutions="_PLATFORM_URI=${AR_REPO}/platform-agent:${TAG},_PROXY_URI=${AR_REPO}/credential-proxy:${TAG},_SANDBOX_URI=${AR_REPO}/agent-sandbox:${TAG},_OPERATOR_URI=${AR_REPO}/kube-agents-operator:${TAG},_KUBE_PROXY_URI=${AR_REPO}/kube-proxy:${TAG}${PLUGIN_IMAGE_SUBSTITUTIONS}${WEB_CONSOLE_BUILD_SUBSTITUTIONS},_CACHE_IMAGE=${CACHE_IMAGE},_BUILDCACHE_IMAGE=${BUILDCACHE_IMAGE},_PROXY_BUILDCACHE_IMAGE=${PROXY_BUILDCACHE_IMAGE},_HERMES_AGENT_TAG=${HERMES_AGENT_TAG},_KUBE_AGENTS_VERSION=${TAG},_REQUIRE_CACHE=${REQUIRE_CACHE:-false}${A2A_BUILD_SUBSTITUTIONS}${REPLAY_SHADOW_BUILD_SUBSTITUTIONS}" \
-    --project="${PROJECT_ID}" "${BUILD_WORKER_ARGS[@]}" --quiet --format="value(id,logUrl)" .)" || {
-    echo "ERROR: gcloud builds submit exited $? before returning a build id (deadline ${BUILD_SUBMIT_TIMEOUT_SECONDS}s)" >&2
-    exit 1
-  }
-  IFS=$'\t' read -r CLOUD_BUILD_ID CLOUD_BUILD_LOG_URL <<<"${CLOUD_BUILD_SUBMIT_OUT}"
-  if ! [[ "${CLOUD_BUILD_ID}" =~ ${BUILD_ID_RE} ]]; then
-    echo "ERROR: gcloud builds submit printed no build id: ${CLOUD_BUILD_SUBMIT_OUT}" >&2
-    exit 1
-  fi
-  echo "Cloud Build ${CLOUD_BUILD_ID} submitted: ${CLOUD_BUILD_LOG_URL:-no log URL returned}"
-  echo "Polling its status every ${BUILD_POLL_INTERVAL_SECONDS}s, for at most ${BUILD_WAIT_CAP_SECONDS}s"
-  CLOUD_BUILD_DEADLINE=$((SECONDS + BUILD_WAIT_CAP_SECONDS))
-  CLOUD_BUILD_STATUS=""
-  CLOUD_BUILD_OUTCOME=""
-  CLOUD_BUILD_DESCRIBE_ERR="$(mktemp)"
-  CLOUD_BUILD_DESCRIBE_ERRORS=0
+  # A retry gets its own BUILD_WAIT_CAP_SECONDS: the cap bounds one build
+  # (cloudbuild-ci.yaml's timeout plus queueing), and a shared one could cut off
+  # a healthy resubmit of a build that failed late. The job's own timeout still
+  # bounds the pair.
+  CLOUD_BUILD_ATTEMPT=1
   while :; do
-    if CLOUD_BUILD_STATUS="$(with_deadline "${BUILD_CALL_TIMEOUT_SECONDS}" gcloud builds describe "${CLOUD_BUILD_ID}" \
-      --project="${PROJECT_ID}" ${BUILD_REGION_ARGS[@]+"${BUILD_REGION_ARGS[@]}"} --format="value(status)" 2>"${CLOUD_BUILD_DESCRIBE_ERR}")"; then
-      CLOUD_BUILD_DESCRIBE_ERRORS=0
-    else
-      CLOUD_BUILD_DESCRIBE_RC=$?
-      CLOUD_BUILD_DESCRIBE_ERRORS=$((CLOUD_BUILD_DESCRIBE_ERRORS + 1))
-      echo "WARNING: gcloud builds describe ${CLOUD_BUILD_ID} exited ${CLOUD_BUILD_DESCRIBE_RC} ($(tr '\n' ' ' <"${CLOUD_BUILD_DESCRIBE_ERR}")); polling again (${CLOUD_BUILD_DESCRIBE_ERRORS}/${BUILD_DESCRIBE_MAX_CONSECUTIVE_ERRORS} in a row)"
-      CLOUD_BUILD_STATUS=""
-      if [ "${CLOUD_BUILD_DESCRIBE_ERRORS}" -ge "${BUILD_DESCRIBE_MAX_CONSECUTIVE_ERRORS}" ]; then
-        CLOUD_BUILD_OUTCOME="could not be described ${CLOUD_BUILD_DESCRIBE_ERRORS} times in a row"
+    CLOUD_BUILD_ID=""
+    CLOUD_BUILD_LOG_URL=""
+    CLOUD_BUILD_SUBMIT_OUT="$(with_deadline "${BUILD_SUBMIT_TIMEOUT_SECONDS}" gcloud builds submit --async --config="deploy/docker/cloudbuild-ci.yaml" \
+      --substitutions="_PLATFORM_URI=${AR_REPO}/platform-agent:${TAG},_PROXY_URI=${AR_REPO}/credential-proxy:${TAG},_SANDBOX_URI=${AR_REPO}/agent-sandbox:${TAG},_OPERATOR_URI=${AR_REPO}/kube-agents-operator:${TAG},_KUBE_PROXY_URI=${AR_REPO}/kube-proxy:${TAG}${PLUGIN_IMAGE_SUBSTITUTIONS}${WEB_CONSOLE_BUILD_SUBSTITUTIONS},_CACHE_IMAGE=${CACHE_IMAGE},_BUILDCACHE_IMAGE=${BUILDCACHE_IMAGE},_PROXY_BUILDCACHE_IMAGE=${PROXY_BUILDCACHE_IMAGE},_HERMES_AGENT_TAG=${HERMES_AGENT_TAG},_KUBE_AGENTS_VERSION=${TAG},_REQUIRE_CACHE=${REQUIRE_CACHE:-false}${A2A_BUILD_SUBSTITUTIONS}${REPLAY_SHADOW_BUILD_SUBSTITUTIONS}" \
+      --project="${PROJECT_ID}" "${BUILD_WORKER_ARGS[@]}" --quiet --format="value(id,logUrl)" .)" || {
+      echo "ERROR: gcloud builds submit exited $? before returning a build id (deadline ${BUILD_SUBMIT_TIMEOUT_SECONDS}s)" >&2
+      exit 1
+    }
+    IFS=$'\t' read -r CLOUD_BUILD_ID CLOUD_BUILD_LOG_URL <<<"${CLOUD_BUILD_SUBMIT_OUT}"
+    if ! [[ "${CLOUD_BUILD_ID}" =~ ${BUILD_ID_RE} ]]; then
+      echo "ERROR: gcloud builds submit printed no build id: ${CLOUD_BUILD_SUBMIT_OUT}" >&2
+      exit 1
+    fi
+    echo "Cloud Build ${CLOUD_BUILD_ID} submitted: ${CLOUD_BUILD_LOG_URL:-no log URL returned}"
+    echo "Polling its status every ${BUILD_POLL_INTERVAL_SECONDS}s, for at most ${BUILD_WAIT_CAP_SECONDS}s"
+    CLOUD_BUILD_DEADLINE=$((SECONDS + BUILD_WAIT_CAP_SECONDS))
+    CLOUD_BUILD_STATUS=""
+    CLOUD_BUILD_OUTCOME=""
+    CLOUD_BUILD_DESCRIBE_ERR="$(mktemp)"
+    CLOUD_BUILD_DESCRIBE_ERRORS=0
+    while :; do
+      if CLOUD_BUILD_STATUS="$(with_deadline "${BUILD_CALL_TIMEOUT_SECONDS}" gcloud builds describe "${CLOUD_BUILD_ID}" \
+        --project="${PROJECT_ID}" ${BUILD_REGION_ARGS[@]+"${BUILD_REGION_ARGS[@]}"} --format="value(status)" 2>"${CLOUD_BUILD_DESCRIBE_ERR}")"; then
+        CLOUD_BUILD_DESCRIBE_ERRORS=0
+      else
+        CLOUD_BUILD_DESCRIBE_RC=$?
+        CLOUD_BUILD_DESCRIBE_ERRORS=$((CLOUD_BUILD_DESCRIBE_ERRORS + 1))
+        echo "WARNING: gcloud builds describe ${CLOUD_BUILD_ID} exited ${CLOUD_BUILD_DESCRIBE_RC} ($(tr '\n' ' ' <"${CLOUD_BUILD_DESCRIBE_ERR}")); polling again (${CLOUD_BUILD_DESCRIBE_ERRORS}/${BUILD_DESCRIBE_MAX_CONSECUTIVE_ERRORS} in a row)"
+        CLOUD_BUILD_STATUS=""
+        if [ "${CLOUD_BUILD_DESCRIBE_ERRORS}" -ge "${BUILD_DESCRIBE_MAX_CONSECUTIVE_ERRORS}" ]; then
+          CLOUD_BUILD_OUTCOME="could not be described ${CLOUD_BUILD_DESCRIBE_ERRORS} times in a row"
+          break
+        fi
+      fi
+      if [ "${CLOUD_BUILD_STATUS}" = "${BUILD_SUCCESS_STATUS}" ]; then
+        CLOUD_BUILD_OUTCOME="${BUILD_SUCCESS_STATUS}"
         break
       fi
+      case " ${BUILD_FAILED_STATUSES} " in
+        *" ${CLOUD_BUILD_STATUS} "*)
+          CLOUD_BUILD_OUTCOME="ended ${CLOUD_BUILD_STATUS}"
+          break ;;
+      esac
+      if [ "${SECONDS}" -ge "${CLOUD_BUILD_DEADLINE}" ]; then
+        CLOUD_BUILD_OUTCOME="did not reach a terminal state within the ${BUILD_WAIT_CAP_SECONDS}s cap (last status: ${CLOUD_BUILD_STATUS:-unknown})"
+        break
+      fi
+      sleep "${BUILD_POLL_INTERVAL_SECONDS}"
+    done
+    rm -f "${CLOUD_BUILD_DESCRIBE_ERR}"
+    if [ "${CLOUD_BUILD_OUTCOME}" != "${BUILD_SUCCESS_STATUS}" ]; then
+      echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} ${CLOUD_BUILD_OUTCOME}; its log follows (${CLOUD_BUILD_LOG_URL:-no log URL})" >&2
+      # A build this loop gave up on (the cap, or describe failing) may still be
+      # running; cancel it so it stops pushing into a project this run is about
+      # to hand back. A build that ended on its own needs nothing.
+      case "${CLOUD_BUILD_OUTCOME}" in
+        ended\ *) ;;
+        *) with_deadline "${BUILD_CALL_TIMEOUT_SECONDS}" gcloud builds cancel "${CLOUD_BUILD_ID}" \
+             --project="${PROJECT_ID}" ${BUILD_REGION_ARGS[@]+"${BUILD_REGION_ARGS[@]}"} >/dev/null \
+             || echo "WARNING: gcloud builds cancel ${CLOUD_BUILD_ID} exited $?; it runs until its own timeout" >&2 ;;
+      esac
+      # Kept as well as printed, for the flightcontrol and rate-limit checks below.
+      CLOUD_BUILD_LOG="$(mktemp)"
+      with_deadline "${BUILD_CALL_TIMEOUT_SECONDS}" gcloud builds log "${CLOUD_BUILD_ID}" \
+        --project="${PROJECT_ID}" ${BUILD_REGION_ARGS[@]+"${BUILD_REGION_ARGS[@]}"} | tee "${CLOUD_BUILD_LOG}" \
+        || echo "WARNING: gcloud builds log ${CLOUD_BUILD_ID} exited $?; read it at ${CLOUD_BUILD_LOG_URL:-the Cloud Build console}" >&2
+      # Only a build that ended FAILURE is resubmitted. One the loop gave up on
+      # (the cap, or describe failing) is not a flightcontrol flake or a rate
+      # limit, and one that timed out, was cancelled or expired ended for
+      # another reason even when the line is in its log.
+      case "${CLOUD_BUILD_OUTCOME}" in
+        "ended FAILURE")
+          if [ "${CLOUD_BUILD_ATTEMPT}" -lt "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}', a builder flake (#3911) (attempt ${CLOUD_BUILD_ATTEMPT} of ${BUILD_MAX_ATTEMPTS}); submitting it again" >&2
+            rm -f "${CLOUD_BUILD_LOG}"
+            CLOUD_BUILD_ATTEMPT=$((CLOUD_BUILD_ATTEMPT + 1))
+            continue
+          fi
+          if [ "${CLOUD_BUILD_ATTEMPT}" -lt "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' (#7033) (attempt ${CLOUD_BUILD_ATTEMPT} of ${BUILD_MAX_ATTEMPTS}); submitting it again in ${BUILD_RATE_LIMIT_BACKOFF_SECONDS}s" >&2
+            rm -f "${CLOUD_BUILD_LOG}"
+            sleep "${BUILD_RATE_LIMIT_BACKOFF_SECONDS}"
+            CLOUD_BUILD_ATTEMPT=$((CLOUD_BUILD_ATTEMPT + 1))
+            continue
+          fi
+          if [ "${CLOUD_BUILD_ATTEMPT}" -ge "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}' again, on the one resubmit it gets (#3911)" >&2
+          fi
+          if [ "${CLOUD_BUILD_ATTEMPT}" -ge "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' again, on the one resubmit it gets (#7033)" >&2
+          fi ;;
+      esac
+      rm -f "${CLOUD_BUILD_LOG}"
+      exit 1
     fi
-    if [ "${CLOUD_BUILD_STATUS}" = "${BUILD_SUCCESS_STATUS}" ]; then
-      CLOUD_BUILD_OUTCOME="${BUILD_SUCCESS_STATUS}"
-      break
-    fi
-    case " ${BUILD_FAILED_STATUSES} " in
-      *" ${CLOUD_BUILD_STATUS} "*)
-        CLOUD_BUILD_OUTCOME="ended ${CLOUD_BUILD_STATUS}"
-        break ;;
-    esac
-    if [ "${SECONDS}" -ge "${CLOUD_BUILD_DEADLINE}" ]; then
-      CLOUD_BUILD_OUTCOME="did not reach a terminal state within the ${BUILD_WAIT_CAP_SECONDS}s cap (last status: ${CLOUD_BUILD_STATUS:-unknown})"
-      break
-    fi
-    sleep "${BUILD_POLL_INTERVAL_SECONDS}"
+    break
   done
-  rm -f "${CLOUD_BUILD_DESCRIBE_ERR}"
-  if [ "${CLOUD_BUILD_OUTCOME}" != "${BUILD_SUCCESS_STATUS}" ]; then
-    echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} ${CLOUD_BUILD_OUTCOME}; its log follows (${CLOUD_BUILD_LOG_URL:-no log URL})" >&2
-    # A build this loop gave up on (the cap, or describe failing) may still be
-    # running; cancel it so it stops pushing into a project this run is about
-    # to hand back. A build that ended on its own needs nothing.
-    case "${CLOUD_BUILD_OUTCOME}" in
-      ended\ *) ;;
-      *) with_deadline "${BUILD_CALL_TIMEOUT_SECONDS}" gcloud builds cancel "${CLOUD_BUILD_ID}" \
-           --project="${PROJECT_ID}" ${BUILD_REGION_ARGS[@]+"${BUILD_REGION_ARGS[@]}"} >/dev/null \
-           || echo "WARNING: gcloud builds cancel ${CLOUD_BUILD_ID} exited $?; it runs until its own timeout" >&2 ;;
-    esac
-    with_deadline "${BUILD_CALL_TIMEOUT_SECONDS}" gcloud builds log "${CLOUD_BUILD_ID}" \
-      --project="${PROJECT_ID}" ${BUILD_REGION_ARGS[@]+"${BUILD_REGION_ARGS[@]}"} \
-      || echo "WARNING: gcloud builds log ${CLOUD_BUILD_ID} exited $?; read it at ${CLOUD_BUILD_LOG_URL:-the Cloud Build console}" >&2
-    exit 1
-  fi
   echo "✓ Container image builds finished in $((SECONDS - STEP_START))s"
 fi
 
@@ -2218,17 +2309,12 @@ fi
 # no cert-manager, and admission-webhook coverage belongs to the operator's
 # own test suite rather than this smoke pipeline.
 #
-# runtimeClassName is pinned empty rather than left at the chart's default,
-# which is `gvisor`. Step 7 reaches the agent over `kubectl port-forward`, and
-# that does not work against a sandboxed pod -- the forward is set up in the
-# host-side CNI netns while the listener lives in the sandbox's own network
-# stack, so the connection is refused
-# (docs/site/src/content/docs/operator/platformagent-crd.md is canonical on
-# this; scripts/exec_tunnel.py is the relay that reaches one instead, as
-# tests/e2e does). On a pool cluster with no `gvisor` RuntimeClass the pod
-# would not schedule at all. Either way this job wants the standard runtime;
-# what the sandbox does to the agent is the release pipeline's to exercise,
-# not a smoke test's.
+# harness.experimental.shellSandbox.runtimeClassName is pinned empty rather than
+# left at the chart's default, which is `gvisor`. CI pool clusters may have no
+# `gvisor` RuntimeClass registered, in which case the operator parks the
+# PlatformAgent on Degraded (RuntimeClassNotFound) and reconciles no workloads.
+# What gVisor sandboxing does to the model-executing workloads is the release
+# pipeline's to exercise, not a smoke test's.
 STEP_START=$SECONDS
 echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Deploying the kube-agents chart ==="
 
@@ -2469,12 +2555,13 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set-string "litellm.modelProvider=${MODEL_PROVIDER}" \
     --set-string "litellm.modelDefaultName=${MODEL_DEFAULT_NAME}" \
     --set-string "litellm.reasoningEffort=${EVAL_REASONING_EFFORT:-}" \
+    ${OPENAI_COMPATIBLE_HELM_ARGS[@]+"${OPENAI_COMPATIBLE_HELM_ARGS[@]}"} \
     --set "litellm.fallback.numRetries=${EVAL_LITELLM_NUM_RETRIES}" \
     --set "litellm.fallback.retryAfterSeconds=${EVAL_LITELLM_RETRY_AFTER_SECONDS}" \
     --set-string "litellm.vertex.serviceAccountAnnotations.iam\.gke\.io/gcp-service-account=${LITELLM_GSA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com" \
     --set "litellm.vertex.sessionAffinity.enabled=${EVAL_LITELLM_SESSION_AFFINITY}" \
     --set "litellm.vertex.sessionAffinity.slots=${EVAL_LITELLM_SESSION_AFFINITY_SLOTS}" \
-    --set "platformAgent.deployment.availability.runtimeClassName=" \
+    --set "platformAgent.harness.experimental.shellSandbox.runtimeClassName=" \
     --set "platformAgent.harness.tuning.maxInProgress=${EVAL_KANBAN_MAX_IN_PROGRESS}" \
     ${MAX_SESSIONS_HELM_SETS[@]+"${MAX_SESSIONS_HELM_SETS[@]}"} \
     ${FRONT_DOOR_HELM_SETS[@]+"${FRONT_DOOR_HELM_SETS[@]}"} \
@@ -2496,6 +2583,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set "profiles.cluster.enabled=true" \
     --set "profiles.tse.enabled=true" \
     --set-string "platformAgent.harness.eventWatcher.alertExclude[0].namespace=${EVAL_EVENT_WATCHER_EXCLUDED_NAMESPACE}" \
+    --set-string "platformAgent.harness.eventWatcher.alertExclude[1].namespace=${EVAL_EVENT_WATCHER_EXCLUDED_FLEET_NAMESPACE}" \
     --set "platformAgent.harness.driftDetector.enabled=true" \
     --set-string "platformAgent.harness.driftDetector.subscription=${EVAL_DRIFT_SUBSCRIPTION}" \
     --set "plugins.pubsubPlatform.enabled=true" \

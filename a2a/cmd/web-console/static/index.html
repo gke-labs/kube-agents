@@ -1219,6 +1219,46 @@
         flex-shrink: 0;
         user-select: none;
       }
+      .model-note {
+        margin: 8px 16px 0;
+        padding: 8px 12px;
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+        background: var(--green-bg);
+        color: var(--text-primary);
+        font-size: 12.5px;
+      }
+      .model-note.failed {
+        background: var(--red-bg);
+      }
+      .model-note-head {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .model-note-reason {
+        margin-top: 4px;
+        color: var(--text-secondary);
+        font-size: 11.5px;
+        overflow-wrap: anywhere;
+      }
+      .model-note-lead {
+        margin-top: 8px;
+        font-weight: 600;
+      }
+      .model-note-yaml {
+        margin: 4px 0 6px;
+        padding: 8px;
+        background: var(--bg-surface);
+        border: 1px solid var(--border-color);
+        border-radius: 4px;
+        font-family: var(--font-mono);
+        font-size: 11px;
+        line-height: 1.4;
+        overflow: auto;
+        max-height: 160px;
+      }
       .header-model-select,
       .header-reasoning-select {
         background: transparent;
@@ -2369,6 +2409,27 @@
           </div>
         </header>
 
+        <div class="model-note" id="model-note" role="status" hidden>
+          <div class="model-note-head">
+            <div>
+              <div id="model-note-text"></div>
+              <div
+                class="model-note-reason"
+                id="model-note-reason"
+                hidden
+              ></div>
+            </div>
+            <button type="button" class="btn-msg-act" id="model-note-close">
+              Dismiss
+            </button>
+          </div>
+          <div class="model-note-lead" id="model-note-lead"></div>
+          <pre class="model-note-yaml" id="model-note-yaml"></pre>
+          <button type="button" class="btn-msg-act" id="model-note-copy">
+            Copy Helm values
+          </button>
+        </div>
+
         <section class="insights" aria-label="Agent metrics">
           <div
             class="tile"
@@ -2571,6 +2632,8 @@
             <div class="about" id="side-roster" hidden>
               <h3>Thread Default Agent</h3>
               <div class="roster-list" id="roster-default"></div>
+              <h3>Scoped Projects &amp; Clusters</h3>
+              <div class="roster-list" id="roster-scope"></div>
               <h3>Specialist Agents &amp; Watchers</h3>
               <div class="roster-list" id="roster-specialists"></div>
               <p class="about-caption">
@@ -2749,6 +2812,8 @@
                 <dt>Cluster</dt>
                 <dd id="about-cluster">&hellip;</dd>
               </dl>
+              <h3>Scoped Projects &amp; Clusters</h3>
+              <div class="roster-list" id="about-scope"></div>
               <h3>Install &amp; environment</h3>
               <dl id="about-environment">
                 <dt>Reading…</dt>
@@ -3890,6 +3955,7 @@
       const CHANNELS_POLL_MS = 15000;
       const CHAT_LIST_POLL_MS = 30000;
       const INSIGHTS_POLL_MS = 30000;
+      const SCOPE_POLL_MS = 30000;
       // The server caches the GitHub release read for an hour, but checks
       // cluster patch state live. Polling every 30s keeps the purple PR badge current.
       const RELEASE_POLL_MS = 30000;
@@ -4707,6 +4773,28 @@
         return id;
       }
 
+      // Changes an entry's text in place, so the buttons that already name
+      // its id copy and expand the new text; the dedupe key moves with it.
+      function updateArtifactText(id, rawText) {
+        const artifact = artifactStore[id];
+        if (!artifact) return;
+        const oldKey = JSON.stringify([
+          artifact.title,
+          artifact.rawText,
+          artifact.isCode,
+          artifact.lang,
+        ]);
+        if (artifactIdByKey.get(oldKey) === id) artifactIdByKey.delete(oldKey);
+        artifact.rawText = rawText;
+        const newKey = JSON.stringify([
+          artifact.title,
+          artifact.rawText,
+          artifact.isCode,
+          artifact.lang,
+        ]);
+        if (!artifactIdByKey.has(newKey)) artifactIdByKey.set(newKey, id);
+      }
+
       // Splits on ``` fences first, so code keeps its blank lines and is never
       // run through the inline rules; the info string after the opening fence
       // (```yaml) is used as the code block header label. opts.live renders a
@@ -4916,6 +5004,32 @@
           <div class="message-bubble">${renderAuthorBody(role, text, card, meta)}${renderMessageActivityHtml(msg)}</div>
         </div>`;
         return row;
+      }
+
+      // Replaces a row's text in place: the body is rendered again and the
+      // row's own Copy and Expand act on the new text. Rows appended in the
+      // same minute with the same text share one artifact, so an entry that no
+      // longer holds `from` was already replaced through another row; this row
+      // then takes an entry of its own instead of rewriting that one.
+      function replaceRowText(row, role, from, to) {
+        const bubble = row.querySelector(".message-bubble");
+        if (bubble) bubble.innerHTML = renderAuthorBody(role, to);
+        const copyBtn = row.querySelector(".msg-actions [data-copy-art]");
+        const openBtn = row.querySelector(".msg-actions [data-open-art]");
+        const artifact = copyBtn && artifactStore[copyBtn.dataset.copyArt];
+        if (!artifact || artifact.rawText === to) return;
+        if (artifact.rawText === from) {
+          updateArtifactText(artifact.id, to);
+          return;
+        }
+        const own = registerArtifact(
+          artifact.title,
+          to,
+          artifact.isCode,
+          artifact.lang,
+        );
+        copyBtn.dataset.copyArt = own;
+        if (openBtn) openBtn.dataset.openArt = own;
       }
 
       let centreLastDay = "";
@@ -5340,6 +5454,7 @@
           [...pinnedIds],
           channelErrors[view] || "",
           posts.map((p) => [p.id, p.message_count, p.last_active, p.summary]),
+          posts.length === 0 && view === "alerts" ? lastScope : null,
         ]);
         if (!toBottom && sig === feedSig) return;
         feedSig = sig;
@@ -5347,8 +5462,12 @@
         const top = feed.scrollTop;
         if (posts.length === 0) {
           const error = channelErrors[view];
-          feed.innerHTML = `<div class="empty-state"><div>${escapeHtml(error ? "Could not load posts." : ch.empty)}</div>
+          if (!error && view === "alerts") {
+            feed.innerHTML = renderAlertsEmptyStateHtml(lastScope);
+          } else {
+            feed.innerHTML = `<div class="empty-state"><div>${escapeHtml(error ? "Could not load posts." : ch.empty)}</div>
           ${error ? `<div>${escapeHtml(error)}</div>` : ""}</div>`;
+          }
         } else {
           feed.innerHTML = posts.map((p) => postHtml(p, ch)).join("");
         }
@@ -5801,6 +5920,242 @@
       }
 
       let lastInsights = null;
+      let lastScope = null;
+
+      function scopeOutcomeBadgeHtml(outcome) {
+        const key = String(outcome || "").toLowerCase();
+        const cls =
+          key === "ok"
+            ? "badge-green"
+            : key === "denied" || key === "api-disabled"
+              ? "badge-red"
+              : key === "unreachable" || key === "over-cap"
+                ? "badge-amber"
+                : "badge-grey";
+        const label = key || "unknown";
+        return `<span class="badge ${cls}" style="font-size:10.5px;padding:2px 8px;"><span class="badge-dot"></span>${escapeHtml(label)}</span>`;
+      }
+
+      function renderScopeRosterHtml(scopeData) {
+        if (!scopeData) {
+          return `<div class="roster-card">
+            <div class="roster-card-head">
+              <span class="roster-handle">Fleet scope</span>
+              ${scopeOutcomeBadgeHtml("loading")}
+            </div>
+            <div class="roster-status">Loading fleet scope and cluster connectivity…</div>
+          </div>`;
+        }
+        const projects = Array.isArray(scopeData.projects)
+          ? scopeData.projects
+          : [];
+        const failedContainers = (
+          Array.isArray(scopeData.containers) ? scopeData.containers : []
+        ).filter((c) => c && c.id && String(c.outcome || "").toLowerCase() !== "ok");
+        if (projects.length === 0 && failedContainers.length === 0) {
+          const fallbackCluster =
+            lastInsights && lastInsights.cluster && lastInsights.cluster.name
+              ? lastInsights.cluster
+              : null;
+          if (!fallbackCluster) {
+            return `<div class="roster-card"><div class="roster-status">No fleet scope snapshot reported yet.</div></div>`;
+          }
+          const loc = [fallbackCluster.location, fallbackCluster.project]
+            .filter(Boolean)
+            .join(" · ");
+          const fallbackOutcome =
+            scopeData.event_watcher && scopeData.event_watcher.healthy
+              ? "ok"
+              : "unknown";
+          return `<div class="roster-card">
+            <div class="roster-card-head">
+              <span class="roster-handle">${escapeHtml(fallbackCluster.name)}</span>
+              ${scopeOutcomeBadgeHtml(fallbackOutcome)}
+            </div>
+            <div class="roster-role">${escapeHtml(loc || "Install cluster")}</div>
+            <div class="roster-status">Discovery: install-cluster</div>
+          </div>`;
+        }
+        const projectCardsHtml = projects
+          .map((p) => {
+            const projID = p.id || "unknown";
+            const projVia =
+              (Array.isArray(p.via) ? p.via.join(", ") : p.via) || "scope";
+            const pClusters = Array.isArray(p.cluster_rows)
+              ? p.cluster_rows
+              : [];
+            const discoveredCount =
+              typeof p.clusters === "number" ? p.clusters : 0;
+            const emptyClustersText =
+              discoveredCount > 0
+                ? `${discoveredCount} ${discoveredCount === 1 ? "cluster" : "clusters"} discovered, profiles pending (${p.outcome || "unknown"}).`
+                : `No clusters active in this project (${p.outcome || "unknown"}).`;
+            const clustersHtml = pClusters.length
+              ? pClusters
+                  .map((c) => {
+                    const idLine = [c.project, c.location, c.name]
+                      .filter(Boolean)
+                      .join(" / ");
+                    const profName = c.profile || "none yet";
+                    const watchLabel = c.watching
+                      ? " · Event watcher active"
+                      : "";
+                    const rem =
+                      c.outcome !== "ok" && c.remediation
+                        ? `<div class="roster-status" style="margin-top:4px;color:var(--warn-fg, #b45309);">Onboarding hint: ${escapeHtml(c.remediation)}</div>`
+                        : "";
+                    return `<div style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border-subtle, rgba(128,128,128,0.18));">
+                      <div class="roster-card-head">
+                        <span class="roster-handle" style="font-size:12px;">${escapeHtml(idLine || c.name || c.profile || "cluster")}</span>
+                        ${scopeOutcomeBadgeHtml(c.outcome || p.outcome)}
+                      </div>
+                      <div class="roster-status">Profile: ${escapeHtml(profName)} · via ${escapeHtml(projVia)}${escapeHtml(watchLabel)}</div>
+                      ${rem}
+                    </div>`;
+                  })
+                  .join("")
+              : `<div class="roster-status" style="margin-top:4px;">${escapeHtml(emptyClustersText)}</div>`;
+            const projRem =
+              p.outcome !== "ok" && p.remediation
+                ? `<div class="roster-status" style="margin-top:6px;color:var(--warn-fg, #b45309);">Onboarding hint: ${escapeHtml(p.remediation)}</div>`
+                : "";
+            return `<div class="roster-card">
+              <div class="roster-card-head">
+                <span class="roster-handle">Project: ${escapeHtml(projID)}</span>
+                ${scopeOutcomeBadgeHtml(p.outcome)}
+              </div>
+              <div class="roster-role">Discovery source: ${escapeHtml(projVia || "scope")}</div>
+              ${projRem}
+              ${clustersHtml}
+            </div>`;
+          })
+          .join("");
+        const containerCardsHtml = failedContainers
+          .map((c) => {
+            const memberCount = typeof c.projects === "number" ? c.projects : 0;
+            const rem = c.remediation
+              ? `<div class="roster-status" style="margin-top:6px;color:var(--warn-fg, #b45309);">Onboarding hint: ${escapeHtml(c.remediation)}</div>`
+              : "";
+            return `<div class="roster-card">
+              <div class="roster-card-head">
+                <span class="roster-handle">Container: ${escapeHtml(c.id)}</span>
+                ${scopeOutcomeBadgeHtml(c.outcome)}
+              </div>
+              <div class="roster-role">Scope container · ${memberCount} ${memberCount === 1 ? "project" : "projects"} resolved</div>
+              ${rem}
+            </div>`;
+          })
+          .join("");
+        return projectCardsHtml + containerCardsHtml;
+      }
+
+      function renderScopeSection() {
+        const html = renderScopeRosterHtml(lastScope);
+        const rosterEl = $("roster-scope");
+        if (rosterEl) rosterEl.innerHTML = html;
+        const aboutEl = $("about-scope");
+        if (aboutEl) aboutEl.innerHTML = html;
+      }
+
+      function renderAlertsEmptyStateHtml(scopeData) {
+        const hasWatcher = Boolean(scopeData && scopeData.event_watcher);
+        const ew = (hasWatcher && scopeData.event_watcher) || {};
+        const sch = (scopeData && scopeData.schedule) || {};
+        const isWatching =
+          hasWatcher && ew.status === "watching" && Boolean(ew.healthy);
+        const isStarting =
+          hasWatcher &&
+          !isWatching &&
+          Boolean(ew.enabled) &&
+          ew.status === "starting";
+        const isDegraded =
+          hasWatcher &&
+          !isWatching &&
+          Boolean(ew.enabled) &&
+          ew.status === "degraded";
+        const ewBadgeCls = !hasWatcher
+          ? "badge-grey"
+          : isWatching
+            ? "badge-green"
+            : ew.enabled
+              ? "badge-amber"
+              : "badge-grey";
+        const ewBadgeLabel = !hasWatcher
+          ? "Loading"
+          : isWatching
+            ? "Watching"
+            : ew.enabled
+              ? isStarting
+                ? "Starting"
+                : isDegraded
+                  ? "Degraded"
+                  : "Unreachable"
+              : "Disabled";
+        const ewDetail = !hasWatcher
+          ? "Loading Kubernetes Event Watcher status…"
+          : ew.detail ||
+            "Kubernetes Event Watcher streams Warning events into # alerts as they occur.";
+        const alertsLeadText = !hasWatcher
+          ? "Checking Kubernetes Event Watcher status. Scheduled daily fleet audits run on their UTC schedule below."
+          : isWatching
+            ? "Proactive fleet monitoring is active. New Kubernetes warning incidents appear here automatically, and scheduled daily fleet audits run on their UTC schedule below."
+            : !ew.enabled
+              ? "Kubernetes Event Watcher is disabled for this install, so live warning incidents are not streamed here. Scheduled daily fleet audits still run on their UTC schedule below."
+              : isStarting
+                ? "Kubernetes Event Watcher is starting up and assembling its cluster watch set. Scheduled daily fleet audits still run on their UTC schedule below."
+                : isDegraded
+                  ? "Kubernetes Event Watcher is degraded and watching no clusters right now. Scheduled daily fleet audits still run on their UTC schedule below."
+                  : "Kubernetes Event Watcher is unreachable, so live warning incidents may not appear until it recovers. Scheduled daily fleet audits still run on their UTC schedule below.";
+        const nextName = sch.next_audit_name || "Daily fleet audit";
+        const nextAt = sch.next_audit_at || "";
+        const windowUtc = sch.window_utc || "";
+        let nextTimeText = windowUtc
+          ? `Daily window ${windowUtc}`
+          : "Daily window 06:20–09:20 UTC";
+        if (nextAt) {
+          const dt = new Date(nextAt);
+          if (!isNaN(dt.getTime())) {
+            const diffMin = Math.max(
+              0,
+              Math.round((dt.getTime() - Date.now()) / 60000),
+            );
+            const hrs = Math.floor(diffMin / 60);
+            const mins = diffMin % 60;
+            const rel = hrs > 0 ? `in ${hrs}h ${mins}m` : `in ${mins}m`;
+            nextTimeText = `${nextName} at ${nextAt} (${rel})`;
+          } else {
+            nextTimeText = `${nextName} at ${nextAt}`;
+          }
+        }
+        const promptText =
+          sch.starter_prompt ||
+          "@platform Run an on-demand cluster health and security posture check now";
+        return `<div class="feed-empty" style="max-width:560px;margin:24px auto;text-align:left;padding:18px 20px;border:1px solid var(--border-subtle, rgba(128,128,128,0.22));border-radius:10px;">
+          <div style="font-weight:600;font-size:14px;margin-bottom:6px;">${escapeHtml(CHANNELS.alerts.empty)}</div>
+          <div style="font-size:12.5px;opacity:0.85;margin-bottom:12px;">${escapeHtml(alertsLeadText)}</div>
+          <div style="display:flex;flex-direction:column;gap:8px;font-size:12.5px;margin-bottom:14px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <span><strong>Kubernetes Event Watcher:</strong> ${escapeHtml(ewDetail)}</span>
+              <span class="badge ${ewBadgeCls}" style="font-size:10.5px;padding:2px 8px;"><span class="badge-dot"></span>${escapeHtml(ewBadgeLabel)}</span>
+            </div>
+            <div><strong>Next scheduled daily audit:</strong> ${escapeHtml(nextTimeText)}</div>
+          </div>
+          <button type="button" class="roster-act" data-starter-prompt="${escapeHtml(promptText)}">Run on-demand health check now</button>
+        </div>`;
+      }
+
+      async function fetchScope() {
+        try {
+          const resp = await fetch("/api/scope");
+          if (!resp.ok) return;
+          const data = await resp.json();
+          lastScope = data;
+          renderScopeSection();
+          if (view === "alerts" && channelPosts.alerts.length === 0) {
+            renderFeed(false);
+          }
+        } catch (err) {}
+      }
 
       function openRoster() {
         openSide("roster");
@@ -5956,6 +6311,7 @@
           .filter((a) => !a.defaultAgent)
           .map(cardHtml)
           .join("");
+        renderScopeSection();
       }
 
       function renderAbout() {
@@ -5993,9 +6349,11 @@
           roles.appendChild(chip);
         });
         renderRepos();
+        renderScopeSection();
         renderEnvironment();
         if (!lastEnvironment) fetchEnvironment().then(renderEnvironment);
         if (!lastRelease) fetchRelease().then(renderEnvironment);
+        if (!lastScope) fetchScope();
       }
 
       // ---- Threads in the centre pane ----
@@ -6525,6 +6883,11 @@
           desc: "Answers what the alert path saw and did from the on-pod event ledger.",
         },
         {
+          name: "cron-runs",
+          cat: "fleet",
+          desc: "Answers what a past scheduled job run posted, from the document the scheduler saved.",
+        },
+        {
           name: "chat-delivery",
           cat: "fleet",
           desc: "Answers why alerts or reports do not reach chat while thread replies do, and how the home channel is set.",
@@ -6784,6 +7147,16 @@
       const FEEDBACK_REPO = "gke-labs/kube-agents";
       // Placeholder address for private feedback until a real alias exists.
       const FEEDBACK_EMAIL = "kube-agents-feedback@google.com";
+
+      // "/feedback summary": the word after /feedback, the endpoint that
+      // returns the block chat prints for the same command, the row's tag, the
+      // line shown while it is read, and the line shown when it cannot be.
+      const FEEDBACK_SUMMARY_WORD = "summary";
+      const FEEDBACK_SUMMARY_PATH = "/api/feedback-summary";
+      const FEEDBACK_SUMMARY_TAG = "feedback summary";
+      const FEEDBACK_SUMMARY_PENDING = "Reading the usage summary\u2026";
+      const FEEDBACK_SUMMARY_UNAVAILABLE =
+        "The usage summary is not available right now.";
       // mailto: bodies past this length are copied to the clipboard instead,
       // since mail clients truncate long URLs.
       const FEEDBACK_MAILTO_MAX = 1800;
@@ -8188,6 +8561,39 @@
         return lastEnvironment;
       }
 
+      // The text "/feedback summary" prints: GET /api/feedback-summary returns
+      // {text, available}, where text is the whole block with its own code
+      // fences, or the server's notice when the summary is not available. Both
+      // print as they are; a failed read prints one fixed line.
+      async function fetchFeedbackSummary() {
+        try {
+          const resp = await fetch(FEEDBACK_SUMMARY_PATH);
+          const data = await readBody(resp);
+          const text = resp.ok && data ? data.text : "";
+          if (typeof text === "string" && text.trim()) return text;
+        } catch (e) {}
+        return FEEDBACK_SUMMARY_UNAVAILABLE;
+      }
+
+      // Prints the summary as one row: the row appears at once with a
+      // placeholder and takes the summary's text in place when it arrives.
+      function postFeedbackSummary(where) {
+        const container = where === "side" ? $("side-body") : $("chat-stream");
+        const row = appendTo(
+          container,
+          "agent",
+          FEEDBACK_SUMMARY_PENDING,
+          FEEDBACK_SUMMARY_TAG,
+        );
+        markSideLocalRow(row, where);
+        return fetchFeedbackSummary().then((text) => {
+          if (!row.isConnected) return;
+          const follow = nearBottom(container);
+          replaceRowText(row, "agent", FEEDBACK_SUMMARY_PENDING, text);
+          if (follow) container.scrollTop = container.scrollHeight;
+        });
+      }
+
       // ---- Active LLM Model Selector: GET /api/models & POST /api/models ----
       let lastModels = null;
 
@@ -8215,7 +8621,7 @@
         // Update wrapper tooltip
         const wrap = $("header-model-wrap");
         if (wrap) {
-          wrap.title = `Preferred Model: ${activeModel} (${activeProvider})\nTarget: ${activeTarget}${data.reasoning_level ? "\nReasoning: " + data.reasoning_level : ""}\nClick dropdown to record preferred model on PlatformAgent and generate Helm values.`;
+          wrap.title = `Preferred model: ${activeModel} (${activeProvider})\nModel in use: ${data.model_in_use || "unknown"}\nTarget: ${activeTarget}${data.reasoning_level ? "\nReasoning: " + data.reasoning_level : ""}\nPick a model to test it through the inference gateway and record it as preferred. Only a Helm change switches the model in use.`;
         }
 
         // Group models by provider
@@ -8291,6 +8697,78 @@
               : `Reasoning Level: active model (${activeModel}) does not support reasoning configuration.`;
           }
         }
+        renderPreferredModelNote(data);
+      }
+
+      // The note under the header: what a pick in the model selector did,
+      // and the Helm values that switch the model in use. dismissedModelNote
+      // is the preferred model whose note the user closed; pickedModel is
+      // the model last picked in this page; failedModelNote is true while a
+      // failed pick's note shows, so a re-read of the models leaves it up.
+      let dismissedModelNote = "";
+      let pickedModel = "";
+      let failedModelNote = false;
+
+      function showModelNote(failed, text, reason, lead, yaml) {
+        $("model-note").classList.toggle("failed", failed);
+        $("model-note-text").textContent = text;
+        const reasonEl = $("model-note-reason");
+        reasonEl.textContent = reason || "";
+        reasonEl.hidden = !reason;
+        $("model-note-lead").textContent = lead;
+        $("model-note-yaml").textContent = yaml;
+        $("model-note-copy").textContent = "Copy Helm values";
+        $("model-note").hidden = false;
+      }
+
+      // A preferred model that is not the model in use: show the Helm
+      // values that switch to it, and for a pick made in this page whether
+      // it passed the gateway test.
+      function renderPreferredModelNote(data) {
+        if (failedModelNote) return;
+        const preferred = data.active_model || "";
+        const inUse = data.model_in_use || "";
+        if (
+          !preferred ||
+          !inUse ||
+          preferred === inUse ||
+          !(data.helm_values_yaml || "").includes(
+            `modelDefaultName: ${preferred}\n`,
+          ) ||
+          preferred === dismissedModelNote
+        ) {
+          $("model-note").hidden = true;
+          return;
+        }
+        const opt = (data.models || []).find(
+          (m) => m.id === preferred || m.model_target === data.active_target,
+        );
+        let recorded = `${preferred} is recorded as the preferred model.`;
+        if (preferred === pickedModel) {
+          recorded =
+            opt && opt.verified
+              ? `${preferred} answered a test request through the inference gateway and is recorded as the preferred model.`
+              : `${preferred} is recorded as the preferred model. It was not tested: this console has no inference gateway to ask.`;
+        }
+        showModelNote(
+          false,
+          `${recorded} The agent still runs on ${inUse}.`,
+          "",
+          `To switch the agent to ${preferred}, apply these Helm values:`,
+          data.helm_values_yaml,
+        );
+      }
+
+      // A pick the gateway did not answer for: nothing was recorded.
+      function showModelTestFailedNote(data) {
+        failedModelNote = true;
+        showModelNote(
+          true,
+          `${data.model} did not answer a test request through the inference gateway, so nothing was recorded. Check the model name and that your project can use it.`,
+          `Gateway's answer for ${data.target}: ${data.reason}.`,
+          `After that, switch the agent to ${data.model} with these Helm values:`,
+          data.helm_values_yaml,
+        );
       }
 
       async function switchReasoningLevel(level) {
@@ -8375,9 +8853,20 @@
           if (!resp.ok) {
             const errDetail =
               (data && (data.detail || data.error)) || `HTTP ${resp.status}`;
-            alert(`Failed to switch model: ${errDetail}`);
+            if (
+              data &&
+              data.error === "model_test_failed" &&
+              data.helm_values_yaml
+            ) {
+              showModelTestFailedNote(data);
+            } else {
+              alert(`Failed to switch model: ${errDetail}`);
+            }
             if (lastModels && select) select.value = lastModels.active_model;
           } else if (data) {
+            dismissedModelNote = "";
+            failedModelNote = false;
+            pickedModel = data.active_model || "";
             lastModels = data;
             renderModelDropdown(data);
             fetchInsights();
@@ -9707,7 +10196,7 @@
         },
         {
           token: "/feedback",
-          desc: "Draft a feedback email (bug, feature, usage, question) to paste and send; /feedback form for GitHub",
+          desc: "Draft a feedback email (bug, feature, usage, question) to paste and send; /feedback summary prints the usage summary; /feedback form for GitHub",
           local: "feedback",
         },
         {
@@ -9763,6 +10252,12 @@
           return true;
         }
         if (def.local === "feedback") {
+          // Exactly the word, in any case, as chat's IsFeedbackSummaryCommand
+          // reads it; checked before the kinds, which match by prefix.
+          if (rest.toLowerCase() === FEEDBACK_SUMMARY_WORD) {
+            postFeedbackSummary(where);
+            return true;
+          }
           const words = rest.split(/\s+/).filter(Boolean);
           const first = (words[0] || "").toLowerCase();
           const kindKey = first.startsWith("feat")
@@ -9790,6 +10285,7 @@
               "- `/feedback bug <title>` — a bug report with the environment attached.\n" +
               "- `/feedback feature <title>` — a feature request.\n" +
               "- `/feedback usage` — general use and statistics (tokens, spend, incidents, skills).\n" +
+              "- `/feedback summary` — print the usage summary here: environment, usage, tools and performance, with a feedback template.\n" +
               "- `/feedback question <title>` — a question.\n" +
               "- `/feedback form` — open the form instead (email or GitHub issue); the form has a **Polish** button that asks this install's own model to fix spelling and wording.\n\n" +
               "Reports carry versions, dates and counts only: no cluster, project, namespace, workload or user names.";
@@ -9826,6 +10322,7 @@
             "- `/skills` — Open the Skills pane (used here + catalog); `$skill-name` mentions a skill in a message.\n" +
             "- `/repos` — Show the GitOps repositories the agent can open pull requests on.\n" +
             "- `/feedback bug|feature|usage|question <title>` — Draft a feedback email to copy and paste; `/feedback form` for the form or a GitHub issue.\n" +
+            "- `/feedback summary` — Print the usage summary: environment, usage, tools and performance.\n" +
             "- `/export` — Download the active thread as Markdown.\n" +
             "- `/dense` — Toggle Compact / Comfortable layout.\n" +
             "- `Cmd/Ctrl + K` — Open the Quick Jump & Artifact Command Palette.";
@@ -10439,6 +10936,13 @@
           selectThread(open.dataset.thread);
       });
       $("feed").addEventListener("click", (e) => {
+        const starter = e.target.closest("[data-starter-prompt]");
+        if (starter) {
+          if (view !== "thread" || isThreadBusy(findThread(activeId)))
+            newChat();
+          submitMessage(starter.dataset.starterPrompt);
+          return;
+        }
         const pin = e.target.closest("[data-pin]");
         if (pin) {
           togglePin(pin.dataset.pin);
@@ -10674,6 +11178,22 @@
       $("header-reasoning-select").addEventListener("change", (e) =>
         switchReasoningLevel(e.target.value),
       );
+      $("model-note-close").addEventListener("click", () => {
+        if (failedModelNote) {
+          failedModelNote = false;
+          $("model-note").hidden = true;
+          if (lastModels) renderPreferredModelNote(lastModels);
+          return;
+        }
+        dismissedModelNote = (lastModels && lastModels.active_model) || "";
+        $("model-note").hidden = true;
+      });
+      $("model-note-copy").addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText($("model-note-yaml").textContent);
+          $("model-note-copy").textContent = "Copied";
+        } catch (e) {}
+      });
       const tileModel = $("tile-model");
       if (tileModel) {
         tileModel.addEventListener("click", () =>
@@ -10888,6 +11408,7 @@
       checkStatus();
       pollChannels();
       fetchInsights();
+      fetchScope();
       fetchEnvironment();
       fetchChatList();
       fetchRelease();
@@ -10896,6 +11417,7 @@
       setInterval(pollChannels, CHANNELS_POLL_MS);
       setInterval(fetchChatList, CHAT_LIST_POLL_MS);
       setInterval(fetchInsights, INSIGHTS_POLL_MS);
+      setInterval(fetchScope, SCOPE_POLL_MS);
       setInterval(fetchRelease, RELEASE_POLL_MS);
       setInterval(fetchModels, 60000);
       setInterval(pollAll, MESSAGES_POLL_MS);

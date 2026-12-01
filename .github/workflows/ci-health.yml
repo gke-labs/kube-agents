@@ -19,8 +19,9 @@ name: CI Health (dashboard refresh + presubmit gate adjudicator)
 # bugs -> post -> comment, so the Brief a reader opens from a message
 # already shows the verdict the message names.
 # The weekly health email renders after the bug filer and is
-# published beside data.json; its summary is posted to the same space once a
-# week, Monday from 11 AM Toronto (scripts/eval_dashboard/weekly_chat.py).
+# published beside data.json; its summary is posted once a week, Monday from
+# 11 AM Toronto (scripts/eval_dashboard/weekly_chat.py), to
+# WEEKLY_HEALTH_CHAT_SPACE when set or CI_HEALTH_CHAT_SPACE otherwise.
 #
 # Two identities, each least-privilege for its half, which is why the
 # refresh script is not invoked as one unit here: it couples collect and
@@ -811,7 +812,7 @@ jobs:
         id: issues_token
         if: steps.issues_repo.outputs.valid == 'true'
         continue-on-error: true
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.ISSUES_APP_ID }}
           private-key: ${{ secrets.ISSUES_APP_PRIVATE_KEY }}
@@ -1042,18 +1043,38 @@ jobs:
       # the week the page just published covers; weekly-chat-state.json
       # records the week posted, so later ticks and re-runs stay silent. Only
       # after a render that passed and was uploaded, so the post never links
-      # a stale page. Muted like the post above; best-effort, retried next
-      # tick.
+      # a stale page. Routes to WEEKLY_HEALTH_CHAT_SPACE when set (same Smoke
+      # Health Chat app token; the app must be added to that space), falling
+      # back to CI_HEALTH_CHAT_SPACE. Muted like the post above; best-effort,
+      # retried next tick.
       - name: Post the weekly health summary (Mondays)
         if: steps.weekly_email.outcome == 'success' && env.CI_HEALTH_MUTE != 'true'
         continue-on-error: true
         timeout-minutes: 1
         env:
           CI_HEALTH_CHAT_TOKEN: ${{ steps.chat_token.outputs.token }}
+          WEEKLY_HEALTH_CHAT_SPACE: ${{ vars.WEEKLY_HEALTH_CHAT_SPACE || '' }}
         run: |
           python3 scripts/eval_dashboard/weekly_chat.py \
             --message work/weekly-chat.json \
             --state "$DASHBOARD_BUCKET/weekly-chat-state.json"
+
+      # Weekly presubmit full-run health and red-run report (docs/ci-health.md,
+      # "The weekly presubmit full-run report"), published beside data.json as
+      # weekly-presubmit.json and weekly-presubmit.md. Reads data.json (and the
+      # checkout's hack/eval/blocking-roster.txt) only -- no GitHub API and no
+      # extra credentials. Same gate as the render: a failed collect has nothing
+      # new to publish. Best-effort.
+      - name: Render the weekly presubmit full-run report
+        if: steps.collect.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          python3 scripts/eval_dashboard/weekly_presubmit.py \
+            --data work/data.json \
+            --json-out work/weekly-presubmit.json \
+            --md-out work/weekly-presubmit.md
+          gcloud storage cp --cache-control=no-cache work/weekly-presubmit.json work/weekly-presubmit.md "$DASHBOARD_BUCKET/"
 
       - name: Fail the run if the collect or the post failed
         if: steps.collect.outcome == 'failure' || steps.post.outcome == 'failure'
@@ -1186,7 +1207,7 @@ jobs:
         id: issues_token
         if: steps.issues_repo.outputs.valid == 'true'
         continue-on-error: true
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.ISSUES_APP_ID }}
           private-key: ${{ secrets.ISSUES_APP_PRIVATE_KEY }}

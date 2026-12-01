@@ -64,6 +64,13 @@ must be written **after** the close. An older command in the thread is reported 
 rather than honoured: comments are never edited away, so a March request would otherwise re-open an
 April close every morning forever. Post a fresh one.
 
+The same rule covers a declared `no-pdb` finding whose PodDisruptionBudget `finish` writes itself.
+A merged or closed pull request that carried the budget stops `finish` writing it again, so the
+finding stays `manual`. A `/remediate <finding-id>` naming it, written after that pull request
+merged or closed, sets it aside: `finish` writes the budget again and opens a new pull request. An older request leaves the
+finding `manual`, and is refused as not a `manifest`. `/remediate all` does not name it, so it does
+not set the pull request aside.
+
 `pr-merged-persists` is the state worth reading twice: a fix merged and the deviation is still
 there. Either the remediation was incomplete or something outside this repository reverted it.
 When the collector's manifest shows that Config Connector does not apply the object, `finish` writes
@@ -80,6 +87,12 @@ being rewritten, so the all-clear comment lists the declared postures instead, w
 but declarations opens no ledger and posts nothing, because the ledger tracks findings and a
 standing declaration is the same every morning. From then on the declaration in the repository is
 the record, and `finish` reports the count as `declared`.
+
+When a target carries `notes` (what a check read but could not see, which is not a coverage gap),
+the scope table grows a Notes column with each note clipped, the body carries its own capped
+"Read but not visible" list of the full notes under the table, and the clean comment and the held
+comment list each note in full, under the same cap; a "…and N more" row points at the stored
+report for the rest.
 
 ## Size
 
@@ -105,8 +118,9 @@ must not work around:
 
 Every free-text field is clipped on the way out — title 300 characters, impact and each
 `recommendation` sub-field 1,500, `remediation.note` 2,000, `evidence.command` 2,000,
-`evidence.excerpt` **40 lines and** 2,000 characters, whichever it hits first, and
-`cluster` / `namespace` / `object` 320. That last group is not a style rule. The renderer always
+`evidence.excerpt` **40 lines and** 2,000 characters, whichever it hits first,
+`evidence.corroboration` at most **5 entries** per finding with each text field clipped at 300
+characters, and `cluster` / `namespace` / `object` 320. That last group is not a style rule. The renderer always
 emits the **first** finding whatever it costs, so before those three were clipped one oversized
 identifier on one finding could overflow the whole body and publish nothing at all, every morning,
 until that finding stopped reproducing.
@@ -117,9 +131,11 @@ less anything the last run filed when the report store holds its document, and *
 every finding in the document, rendered or not. A finding cut for space still reproduces and is
 never reported as fixed.
 
-The **Declared intent** table is measured with the fixed sections, before the findings claim what
-is left, so on a body near the limit it is the findings that yield — and it is row-capped, so what
-it can cost is bounded.
+The **Declared intent** table and, when the document carries `uncovered_recommendations`, the
+informational **Open GKE recommendations not covered by this audit** table (capped at 25 rows,
+no finding ids, never eligible for `/remediate`) are measured with the fixed sections, before the
+findings claim what is left, so on a body near the limit it is the findings that yield — and both
+tables are row-capped, so what they can cost is bounded.
 
 The ledger's last section, **How this run checked the fleet**, is a collapsed table of every
 `checks_run` entry — one row per check and command, naming every cluster it ran on, so a shared

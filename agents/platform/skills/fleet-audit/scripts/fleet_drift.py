@@ -5,12 +5,15 @@ Audit (`fleet-consistency-drift`).
 See docs/designs/fleet-audit-collector-manifest.md for the manifest this
 emits and governance/fleet_consistency_drift_sop.md for the checks.
 
-This stream's own collector: every one of its twenty checks -- nineteen
-comparative facets and §4.14's cohort-independent `no-environment-label` --
-reads GKE control-plane and node-pool metadata through `gcloud container`, no
-`kubectl` and no kubeconfig, so the checks need no per-cluster credential fetch —
-`clusters list` alone, once per project, returns every field every facet
-compares, the same shape `clusters describe` would (the SOP's own §1.3
+This stream's own collector: twenty-one comparative facets and §4.14's
+cohort-independent `no-environment-label` read GKE control-plane and node-pool
+metadata through `gcloud container` alone — no `kubectl` and no kubeconfig —
+and §4.17's cohort-independent `kubelet-cpu-cfs-quota` reads the same
+`clusters list` output first, issuing paged `kubectl` reads of `nodes` and
+`pods` only on a Standard cluster that has a Linux pool with
+`config.kubeletConfig.cpuCfsQuota: false`. `clusters list` alone, once per
+project, returns every field every comparative facet compares, the same shape
+`clusters describe` would (the SOP's own §1.3
 frames `describe` as each finding's `evidence.command`; this collector
 issues the cheaper per-project `list` instead and records that as the
 command it actually ran: the manifest publishes what happened, not what
@@ -34,6 +37,7 @@ import argparse
 import functools
 import hashlib
 import json
+import os
 import re
 import shlex
 import subprocess  # noqa: F401 -- the tests patch subprocess.run through this module's name
@@ -210,6 +214,104 @@ GKE_MANAGED_TAINT_KEYS = (
 RELEASE_CHANNEL_SLUG = "release-channel"
 IMAGE_TYPE_RUNTIME_SUFFIX = "_CONTAINERD"
 WINDOWS_IMAGE_PREFIX = "WINDOWS"
+# §4.15 and §4.16: the two facets whose voters are node pools, and the words
+# their excerpts and their candidates use in place of a cluster facet's.
+BOOT_DISK_SLUG = "boot-disk"
+BOOT_DISK_FIELD_PATH = ".nodePools[].config.diskType / .nodePools[].config.diskSizeGb"
+CLUSTER_VOTERS = "clusters"
+POOL_VOTERS = "node pools"
+CLUSTER_OBJECT_KIND = "Cluster"
+POOL_OBJECT_KIND = "NodePool"
+# A pool's token joins its two halves with this, and a pool GKE returned
+# without a name is keyed by this prefix and its index in the listing.
+BOOT_DISK_TOKEN_SEPARATOR = "/"
+UNNAMED_POOL_PREFIX = "#"
+# §4.16: the kubelet settings a pool is compared on, and no others. GKE
+# returns `insecureKubeletReadonlyPortEnabled` and `maxParallelImagePulls` on
+# every pool whether or not anyone set them, and a token that carried every
+# key would move whenever GKE started returning another default.
+KUBELET_CONFIG_SLUG = "kubelet-config"
+KUBELET_CONFIG_FIELD_PATH = ".nodePools[].config.kubeletConfig"
+KUBELET_CONFIG_CFS_QUOTA_KEY = "cpuCfsQuota"
+KUBELET_CONFIG_KEYS = (
+    KUBELET_CONFIG_CFS_QUOTA_KEY,
+    "cpuManagerPolicy",
+    "containerLogMaxSize",
+    "containerLogMaxFiles",
+    "podPidsLimit",
+)
+# One pool's token is its set keys as `key=value`, sorted and joined by the
+# separator; a pool with none of the five set holds the second token and still
+# votes, because "nothing set" is what most pools run and is the baseline an
+# outlier is measured against.
+KUBELET_CONFIG_KEY_VALUE_SEPARATOR = "="
+KUBELET_CONFIG_TOKEN_SEPARATOR = ","
+KUBELET_CONFIG_UNSET_TOKEN = "UNSET"
+# What GKE serializes for a numeric key nobody set, where it serializes the
+# key at all: int64 fields arrive as strings.
+KUBELET_CONFIG_ZERO = "0"
+# What the kubelet runs for a key nobody set, as GKE's node system
+# configuration documents it and as the token prints a value. A pool whose
+# file spells one of these out runs the same kubelet as a pool that leaves the
+# key alone, so the two are one token. `podPidsLimit` has no entry: GKE sets
+# no pod PID limit unless asked.
+KUBELET_CONFIG_DEFAULTS = {
+    KUBELET_CONFIG_CFS_QUOTA_KEY: "true",
+    "cpuManagerPolicy": "none",
+    "containerLogMaxSize": "10Mi",
+    "containerLogMaxFiles": "5",
+}
+# §4.17: cohort-independent check for Standard Linux node pools whose effective
+# `config.kubeletConfig.cpuCfsQuota` is `false` while live pods scheduled on
+# those pools declare `resources.limits.cpu`. Unlike §4.16's comparative
+# `kubelet-config` facet, this fires even when every pool in the cohort carries
+# `cpuCfsQuota=false` or the fleet is below the cohort floor.
+KUBELET_CFS_QUOTA_SLUG = "kubelet-cpu-cfs-quota"
+KUBELET_CFS_QUOTA_SEVERITY = "major"
+CFS_QUOTA_READ_ERROR = "cluster nodes and pods could not be read"
+GKE_NODEPOOL_LABEL = "cloud.google.com/gke-nodepool"
+CFS_QUOTA_KUBECTL_RESOURCES = ("node", "pod")
+CFS_QUOTA_TERMINAL_POD_PHASES = frozenset({"Succeeded", "Failed"})
+CFS_QUOTA_CPU_QUANTITY_RE = re.compile(r"^(?P<num>\d+(?:\.\d+)?)(?P<suffix>[nu m kMGTPE]?i?)$".replace(" ", ""))
+CFS_QUOTA_MAX_NAMED_PODS = 5
+CFS_QUOTA_MAX_NAMED_JVM_CONTAINERS = 5
+CFS_QUOTA_ACTIVE_PROCESSOR_FLAG = "-XX:ActiveProcessorCount"
+CFS_QUOTA_MAX_RAM_PERCENTAGE_FLAG = "-XX:MaxRAMPercentage"
+CFS_QUOTA_JVM_FLAGS = (
+    CFS_QUOTA_ACTIVE_PROCESSOR_FLAG,
+    CFS_QUOTA_MAX_RAM_PERCENTAGE_FLAG,
+)
+JVM_ENV_OPTION_NAMES = frozenset(
+    {"JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "JAVA_OPTS", "_JAVA_OPTIONS", "JVM_OPTS"}
+)
+JVM_IMAGE_RE = re.compile(
+    r"(?:^|[/:._-])(java|openjdk|temurin|corretto|amazoncorretto|zulu|graalvm|"
+    r"liberica|sapmachine|semeru|jre|jdk|tomcat|jetty|wildfly|jboss|kafka|"
+    r"elasticsearch|opensearch|solr|cassandra|spark|flink|trino|presto|"
+    r"keycloak|jenkins|sonarqube|maven|gradle|sbt|spring)(?:[/:._-]|$)",
+    re.IGNORECASE,
+)
+JVM_ENTRYPOINT_BASENAMES = frozenset({"java", "javaw", "jshell"})
+JVM_JAR_FLAG = "-jar"
+JVM_JAR_SUFFIX = ".jar"
+JVM_FLAG_PREFIXES = ("-Xmx", "-Xms", "-XX:")
+CFS_QUOTA_AUTOPILOT_REASON = (
+    "GKE Autopilot: Google manages node kubelet configuration and enforces "
+    "container CPU limits; `config.kubeletConfig.cpuCfsQuota` cannot be disabled per pool."
+)
+CFS_QUOTA_NO_POOLS_REASON = (
+    "This cluster runs no node pools, so Linux CFS quota enforcement "
+    "(`config.kubeletConfig.cpuCfsQuota`) has no pool to evaluate."
+)
+CFS_QUOTA_NO_LINUX_POOL_REASON = (
+    "This cluster runs only Windows node pools, so Linux CFS quota enforcement "
+    "(`config.kubeletConfig.cpuCfsQuota`) does not apply."
+)
+CFS_QUOTA_COMMAND_JOIN = "; "
+CFS_QUOTA_IMAGE_DIGEST_SEP = "@"
+CFS_QUOTA_PATH_SEP = "/"
+CFS_QUOTA_NODE_KIND = "Node"
+CFS_QUOTA_POD_KIND = "Pod"
 
 # The one check here that is not a facet. Every `Facet` is comparative and so
 # runs only inside a cohort that reached `COHORT_FLOOR`; this one asks why a
@@ -240,6 +342,9 @@ Run = collector_run.Run
 TIMEOUT_RC = collector_run.TIMEOUT_RC
 Discovery = collector_run.Discovery
 run_and_gate = collector_run.run_and_gate
+paged_dump = collector_run.paged_dump
+paged_command_text = collector_run.paged_command_text
+KUBECONFIG_VAR = collector_run.KUBECONFIG_VAR
 default_run = functools.partial(collector_run.default_run, timeout=DEFAULT_TIMEOUT_S)
 
 
@@ -512,7 +617,7 @@ def cohort_key(c: dict, strategy: str, env: str, *, standard_only: bool) -> tupl
     """§2.3's key, which is not the same key for every facet.
 
     `standard_only` is the facet class, not a property of the cluster. Mode
-    belongs in the key only for the eleven facets Autopilot leaves nothing to
+    belongs in the key only for the thirteen facets Autopilot leaves nothing to
     compare -- there, an Autopilot cluster and a Standard one genuinely are not
     peers. For the other eight the setting is configurable on both modes, so
     keying on mode buys nothing and costs the comparison: it strands every
@@ -716,6 +821,100 @@ def norm_image_type(c: dict) -> str | None:
     return ",".join(sorted(types)) if types else None
 
 
+def pool_boot_disk(p: dict) -> str | None:
+    """§4.15's token for one pool: `<diskType>/<diskSizeGb>`, or `None` where
+    GKE returned either half empty, which is unreadable and not a zero."""
+    config = p.get("config") or {}
+    disk_type, size_gb = config.get("diskType"), config.get("diskSizeGb")
+    if not disk_type or not size_gb:
+        return None
+    return f"{disk_type}{BOOT_DISK_TOKEN_SEPARATOR}{size_gb}"
+
+
+def _is_autoprovisioned_pool(p: dict) -> bool:
+    """A pool node auto-provisioning created. GKE names it, deletes it and
+    makes another under a new name as load moves, and its disk and kubelet
+    settings come from the cluster's auto-provisioning defaults, so a finding on it changes identity
+    between runs and `node-pools update` on it fixes nothing that lasts."""
+    return bool((p.get("autoscaling") or {}).get("autoprovisioned"))
+
+
+def votable_pools(c: dict) -> list[tuple[str, dict]]:
+    """The pools a pool-voted facet reads on this cluster, each with the name
+    its vote is keyed by. Windows pools are left out, as §4.12 leaves them out
+    of `image-type`: their disk is sized for a different image, and their
+    kubelet takes a different set of options. So are auto-provisioned pools
+    (`_is_autoprovisioned_pool`)."""
+    return [
+        (str(p.get("name") or f"{UNNAMED_POOL_PREFIX}{index}"), p)
+        for index, p in enumerate(c.get("nodePools") or [])
+        if not _is_windows_pool(p) and not _is_autoprovisioned_pool(p)
+    ]
+
+
+def norm_boot_disk(c: dict) -> str | None:
+    """The cluster's distinct pool tokens, for the accounting that asks whether
+    this cluster held a readable value. The vote itself is per pool
+    (`facet_tokens`); `None` is a cluster with no pool that could cast one."""
+    tokens = {token for _, p in votable_pools(c) if (token := pool_boot_disk(p)) is not None}
+    return ",".join(sorted(tokens)) if tokens else None
+
+
+def _kubelet_value(key: str, value: object) -> str | None:
+    """One kubelet key's value as the token prints it, or `None` where the key
+    is unset. Absent, null, empty and a numeric zero are one value (§4.0):
+    proto3 drops them, and a serializer that keeps one must not make a finding.
+    So is a key set to the default the kubelet runs anyway
+    (`KUBELET_CONFIG_DEFAULTS`): the two pools enforce the same limits.
+    `cpuCfsQuota` is the exception to "false is unset": GKE omits it until
+    someone sends it, so a `false` it returns is a quota somebody turned off."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        if key != KUBELET_CONFIG_CFS_QUOTA_KEY and not value:
+            return None
+        text = str(value).lower()
+    else:
+        text = str(value)
+    if text == KUBELET_CONFIG_ZERO or text == KUBELET_CONFIG_DEFAULTS.get(key):
+        return None
+    return text
+
+
+def pool_kubelet_config(p: dict) -> str | None:
+    """§4.16's token for one pool: the `KUBELET_CONFIG_KEYS` it sets, as sorted
+    `key=value` pairs, or `KUBELET_CONFIG_UNSET_TOKEN` where it sets none.
+
+    A pool with no `config`, no `kubeletConfig` or an empty one holds the
+    unset token and votes: GKE omits a block nobody filled, so the absence is
+    the value. `None`, which is unreadable and casts no vote, is kept for a
+    `config` or `kubeletConfig` that is present and is not an object, where
+    nothing can be said about what the kubelet runs."""
+    config = p.get("config")
+    if config is None:
+        return KUBELET_CONFIG_UNSET_TOKEN
+    if not isinstance(config, dict):
+        return None
+    kubelet = config.get("kubeletConfig")
+    if kubelet is None:
+        return KUBELET_CONFIG_UNSET_TOKEN
+    if not isinstance(kubelet, dict):
+        return None
+    pairs = [
+        f"{key}{KUBELET_CONFIG_KEY_VALUE_SEPARATOR}{value}"
+        for key in sorted(KUBELET_CONFIG_KEYS)
+        if (value := _kubelet_value(key, kubelet.get(key))) is not None
+    ]
+    return KUBELET_CONFIG_TOKEN_SEPARATOR.join(pairs) if pairs else KUBELET_CONFIG_UNSET_TOKEN
+
+
+def norm_kubelet_config(c: dict) -> str | None:
+    """As `norm_boot_disk`: the cluster's distinct pool tokens for the
+    accounting, `None` where no pool could cast a vote."""
+    tokens = {token for _, p in votable_pools(c) if (token := pool_kubelet_config(p)) is not None}
+    return KUBELET_CONFIG_TOKEN_SEPARATOR.join(sorted(tokens)) if tokens else None
+
+
 def norm_database_encryption(c: dict) -> str:
     return "ENCRYPTED" if (c.get("databaseEncryption") or {}).get("state") == "ENCRYPTED" else "DECRYPTED"
 
@@ -786,7 +985,7 @@ class Facet(NamedTuple):
     slug: str
     field_path: str
     base_severity: str | Callable[[str], str]
-    # Node-level or Google-fixed on Autopilot: #1226's eleven. Two things
+    # Node-level or Google-fixed on Autopilot: #1226's eleven, §4.15's `boot-disk` and §4.16's `kubelet-config`. Two things
     # follow from the one flag, and they have to travel together. The facet is
     # not computed on an Autopilot cluster and is declared
     # `checks_not_applicable` there instead; and it is the only class of facet
@@ -796,6 +995,13 @@ class Facet(NamedTuple):
     standard_only: bool
     normalize: Callable[[dict], str | None]
     should_flag: Callable[[str, str], bool]
+    # Set on a facet whose voters are node pools rather than clusters: the
+    # token one pool holds. The cohort stays the cluster cohort, every votable
+    # pool of its members casts one vote, and an outlier is filed on the pool.
+    # A cluster-level vote cannot carry a pool setting: one odd pool among a
+    # cluster's five is invisible in a per-cluster token, and a fleet of four
+    # clusters tops out at r = 0.75, which §3.5 walks below `minor`.
+    pool_token: Callable[[dict], str | None] | None = None
 
 
 FACETS: tuple[Facet, ...] = (
@@ -818,6 +1024,8 @@ FACETS: tuple[Facet, ...] = (
     Facet("label-keys", ".resourceLabels", "minor", False, norm_label_keys, _flag_not_superset),
     Facet("image-type", ".nodePools[].config.imageType", "minor", True, norm_image_type, _flag_not_superset),
     Facet("database-encryption", ".databaseEncryption.state", "critical", False, norm_database_encryption, _flag_off_only),
+    Facet(BOOT_DISK_SLUG, BOOT_DISK_FIELD_PATH, "major", True, norm_boot_disk, _flag_ne, pool_boot_disk),
+    Facet(KUBELET_CONFIG_SLUG, KUBELET_CONFIG_FIELD_PATH, "major", True, norm_kubelet_config, _flag_ne, pool_kubelet_config),
 )
 FACETS_BY_SLUG = {f.slug: f for f in FACETS}
 
@@ -886,11 +1094,41 @@ def facet_tokens(facet: Facet, members: list[dict]) -> dict[tuple, str]:
     shows up as a check that is in neither the roster nor the gaps.
     """
     tokens: dict[tuple, str] = {}
+    if facet.pool_token is not None:
+        # One vote per pool, keyed `(ckey, pool name)`.
+        for c in members:
+            for pool_name, p in votable_pools(c):
+                token = facet.pool_token(p)
+                if token is not None:
+                    tokens[(ckey(c), pool_name)] = token
+        return tokens
     for c in members:
         token = facet.normalize(c)
         if token is not None:
             tokens[ckey(c)] = token
     return tokens
+
+
+def pool_baseline_span(tokens: dict[tuple, str]) -> tuple[int, int]:
+    """For a pool vote, `(clusters holding the commonest token, clusters that
+    voted)`. Pools are not spread evenly over clusters, so a count of pools
+    alone lets one cluster with twenty pools agree with itself and outvote two
+    clusters with one pool each."""
+    if not tokens:
+        return 0, 0
+    t_star = Counter(tokens.values()).most_common(1)[0][0]
+    holders = {cluster_key for (cluster_key, _), token in tokens.items() if token == t_star}
+    return len(holders), len({cluster_key for cluster_key, _ in tokens})
+
+
+def pool_baseline_spans_cohort(tokens: dict[tuple, str]) -> bool:
+    """§4.15's second condition on a pool baseline: at least `COHORT_FLOOR`
+    clusters voted, and the pools that hold the baseline sit in at least
+    `BASELINE_MIN_RATIO` of them. The floor is §2.4's, counted where it was
+    meant: `compute_baseline` counts pools, and eleven pools on one cluster
+    whose two peers have no readable pool are not three comparable clusters."""
+    holders, voters = pool_baseline_span(tokens)
+    return voters >= COHORT_FLOOR and holders / voters >= BASELINE_MIN_RATIO
 
 
 def compute_baseline(tokens: dict[str, str]) -> tuple[str, int, int, float] | None:
@@ -925,7 +1163,7 @@ def apply_severity_ladder(base: str, r: float, k: int, inferred: bool) -> tuple[
     return SEVERITY_LEVELS[idx], applied
 
 
-def build_excerpt(field_path: str, t_star: str, m: int, n: int, cohort_label: str, peer_names: list[str], observed: str, sev: str, base_sev: str, downgrades: list[str], r: float, missing: list[str] | None = None, observed_path: str | None = None) -> str:
+def build_excerpt(field_path: str, t_star: str, m: int, n: int, cohort_label: str, peer_names: list[str], observed: str, sev: str, base_sev: str, downgrades: list[str], r: float, missing: list[str] | None = None, observed_path: str | None = None, voters: str = CLUSTER_VOTERS) -> str:
     peers = peer_names[:EXCERPT_PEER_NAMES]
     more = f", +{len(peer_names) - EXCERPT_PEER_NAMES} more" if len(peer_names) > EXCERPT_PEER_NAMES else ""
     downgrade_text = ", ".join(downgrades) if downgrades else "none"
@@ -936,7 +1174,7 @@ def build_excerpt(field_path: str, t_star: str, m: int, n: int, cohort_label: st
     # printing it twice is noise in a clipped excerpt.
     read_from = f"  (read from {observed_path})" if observed_path and observed_path != field_path else ""
     return (
-        f"baseline: {field_path}={t_star} in {m}/{n} clusters of cohort {cohort_label}\n"
+        f"baseline: {field_path}={t_star} in {m}/{n} {voters} of cohort {cohort_label}\n"
         f"peers: {', '.join(peers)}{more}\n"
         f"observed: {observed}{read_from}\n"
         f"{missing_line}"
@@ -970,13 +1208,21 @@ IMPACT = {
     ),
     "image-type": "This cluster's nodes carry a different patch cadence and hardening baseline than its peers.",
     "database-encryption": "Secrets in this cluster's etcd are not wrapped with the customer-managed key every peer uses.",
+    BOOT_DISK_SLUG: "This pool's nodes have different disk space and disk throughput for images, logs and ephemeral storage than its peers' nodes.",
+    KUBELET_CONFIG_SLUG: "This pool's kubelet enforces different CPU, PID or log-rotation limits than its peers' pools.",
+    KUBELET_CFS_QUOTA_SLUG: (
+        "CPU limits declared by pods scheduled on this node pool are not enforced by "
+        "the kubelet because cpuCfsQuota is false, allowing workloads to burst across "
+        "all host CPUs and risk noisy-neighbour starvation or JVM thread-pool OOMKills."
+    ),
     UNCOHORTED_SLUG: "This cluster diverges from its cohort on so many facets that its cohort labelling, not each facet, is likely wrong.",
 }
 
 
-def _emit(slug: str, leaf_name: str, excerpt: str, severity: str) -> dict:
+def _emit(slug: str, leaf_name: str, excerpt: str, severity: str, kind: str = CLUSTER_OBJECT_KIND) -> dict:
     """One candidate. `leaf_name` is the cluster's bare GKE name, not the
-    qualified target.
+    qualified target, or the pool's name on a pool-voted facet, with `kind`
+    saying which.
 
     `derive_finding_id` keys on `(check, cluster, namespace, object)` and the
     entry this candidate hangs under already supplies the qualified cluster, so
@@ -992,7 +1238,7 @@ def _emit(slug: str, leaf_name: str, excerpt: str, severity: str) -> dict:
     return {
         "check": slug,
         "namespace": "",
-        "object": f"Cluster/{leaf_name}",
+        "object": f"{kind}/{leaf_name}",
         "severity": severity,
         "excerpt": excerpt,
         "impact": IMPACT[slug],
@@ -1078,7 +1324,7 @@ def ckey(c: dict) -> tuple[str, str, str]:
 class Layout(NamedTuple):
     """§1's eligibility and §2's cohorting, keyed by `ckey` where per-cluster.
 
-    Two cohortings, not one, because §2.3 keys the eleven node-level facets on
+    Two cohortings, not one, because §2.3 keys the thirteen node-level facets on
     mode and the other eight across it. `cohorts_for` is how a caller picks;
     reaching for the wrong member is the whole failure mode this type exists to
     make visible, so nothing here is called `cohorts`.
@@ -1146,17 +1392,17 @@ def cohort_limitations(clusters: list[dict], *, now: datetime) -> dict[tuple, st
     A cluster whose cohort reached the floor and then lost individual facets
     is `unvoted_facets`' business rather than this one's: the sentence here is
     "nothing compared this cluster", and a cluster compared on fifteen facets
-    out of nineteen needs the four named instead.
+    out of twenty-one needs the four named instead.
 
     §2.3 gives a cluster two cohorts, so there are two sentences. An undersized
     *cluster-level* cohort is the one above: no facet of either class compared
     it. An undersized *node-level* cohort on a cluster whose cluster-level
     cohort is fine is the narrower case #1226 names -- the eight configurable
-    facets ran and the eleven node-level ones did not -- and it is a
+    facets ran and the thirteen node-level ones did not -- and it is a
     `limitations` string rather than a `checks_not_applicable` entry because
-    those eleven could have been compared and were not.
+    those thirteen could have been compared and were not.
 
-    An Autopilot cluster never earns the narrow sentence. Its eleven are
+    An Autopilot cluster never earns the narrow sentence. Its thirteen are
     already declared inapplicable by `autopilot_not_applicable`, so an
     undersized Autopilot node cohort leaves nothing uncompared and saying it
     did would put a gap in the denominator that the mode, not the fleet's
@@ -1223,7 +1469,7 @@ def joinable_environments(
 
     Passed a mode, it reads the node-level cohorts, whose keys are
     `(mode, environment)`, and counts only peers at that mode -- because the
-    eleven facets those cohorts carry are compared within a mode and a label
+    thirteen facets those cohorts carry are compared within a mode and a label
     that reaches the floor across both modes closes nothing for them. The two
     answers differ on any fleet whose unlabelled clusters straddle the split,
     and a cluster can need a value that satisfies both.
@@ -1245,7 +1491,7 @@ def joinable_for_cluster(layout: Layout, c: dict, *, cluster_short: bool, node_s
     short that is an intersection, and the intersection can be empty while
     either axis alone offers a value. Prescribing a label off one axis is a
     remedy that closes half the gap: the eight configurable facets start
-    comparing and the eleven node-level ones still do not, and the operator who
+    comparing and the thirteen node-level ones still do not, and the operator who
     applied it sees the same coverage gap on the next run.
 
     Shared by §4.14's finding and by `_unlabelled_cause`'s remedy clause for the
@@ -1306,7 +1552,7 @@ def _unlabelled_cause(key: tuple, labelled: int, total: int, layout: Layout, c: 
     whose cluster-level cohort floored out has a `(standard, unknown)` cohort
     that floored out underneath it -- the node-level cohort is a subset -- so a
     value read off the cluster-level cohorts alone can be one that starts the
-    eight configurable facets comparing and leaves the eleven node-level ones
+    eight configurable facets comparing and leaves the thirteen node-level ones
     exactly as they were. §4.14's finding already intersects the two through
     `joinable_for_cluster`; this clause calls the same function, so the
     `limitations` sentence cannot name a value the finding beside it withheld.
@@ -1315,7 +1561,7 @@ def _unlabelled_cause(key: tuple, labelled: int, total: int, layout: Layout, c: 
         return ""
     # Reached from the cluster-level loop, so that cohort is short by
     # construction. The node-level one is asked on its own terms: on Autopilot
-    # its eleven facets are inapplicable, so its floor withholds nothing and no
+    # its thirteen facets are inapplicable, so its floor withholds nothing and no
     # label is being asked to close it.
     mode = cluster_mode(c)
     node_short = mode != "autopilot" and len(layout.cohort_of(c, True)) < COHORT_FLOOR
@@ -1335,7 +1581,7 @@ def _unlabelled_cause(key: tuple, labelled: int, total: int, layout: Layout, c: 
         # only "no value reaches the floor" would be read against the cohort the
         # sentence just named and look false, so the clause names the half that
         # works and the half that does not -- an operator who applies it anyway
-        # gets the eight and should know the eleven stay where they are.
+        # gets the eight and should know the thirteen stay where they are.
         named = " or ".join(
             f"`environment={v}`" for v, _ in joinable_environments(layout.cluster_cohorts)
         )
@@ -1367,12 +1613,12 @@ def unlabelled_environment_candidates(clusters: list[dict], *, now: datetime) ->
     Every `Facet` is comparative, so `compute_drift` only evaluates one inside
     a cohort that reached `COHORT_FLOOR`, and under the `environment` strategy
     neither of §2.3's two keys -- `(environment)` for the eight configurable
-    facets, `(mode, environment)` for the eleven node-level ones -- is one an
+    facets, `(mode, environment)` for the thirteen node-level ones -- is one an
     unlabelled cluster can match, because §2.3 keeps `unknown` out of every
     named cohort. The cluster
     with the fleet's one divergent label set is therefore the one cluster
     `label-keys` structurally cannot see, and the same holds for the other
-    eighteen facets. `cohort_limitations` already says so in a sentence, and a
+    twenty facets. `cohort_limitations` already says so in a sentence, and a
     sentence in `limitations` opens no pull request; this publishes the same
     conclusion as a finding with the label to set in it.
 
@@ -1394,9 +1640,9 @@ def unlabelled_environment_candidates(clusters: list[dict], *, now: datetime) ->
       either short. Enough unlabelled clusters pile into `(unknown)` to reach
       three and they compare each other on the eight, which is coverage this
       finding would otherwise be claiming is missing -- but `(mode, unknown)`
-      can still be short underneath it, and the eleven it carries compare
+      can still be short underneath it, and the thirteen it carries compare
       nothing. On an Autopilot cluster the node-level cohort is not asked:
-      those eleven are `checks_not_applicable` there, so its floor withholds
+      those thirteen are `checks_not_applicable` there, so its floor withholds
       nothing.
 
     And it publishes only where `joinable_environments` names a value that
@@ -1441,14 +1687,14 @@ def unlabelled_environment_candidates(clusters: list[dict], *, now: datetime) ->
         # split reaches the floor there and compares the eight configurable
         # facets against a bag of clusters that have nothing in common but the
         # absent label -- while the node-level cohort, keyed `(mode, unknown)`,
-        # is still short and the other eleven compare nothing. Reading only the
+        # is still short and the other thirteen compare nothing. Reading only the
         # cluster-level cohort made the check silent on exactly that fleet,
         # which is the larger half of the gap and the one a label still closes.
         node_short = mode != "autopilot" and len(layout.cohort_of(c, True)) < COHORT_FLOOR
         cluster_short = len(layout.cohort_of(c, False)) < COHORT_FLOOR
         if not (node_short or cluster_short):
             continue
-        # An Autopilot cluster's eleven are `checks_not_applicable`, so its
+        # An Autopilot cluster's thirteen are `checks_not_applicable`, so its
         # node-level cohort being short is not a gap and no label would be
         # closing one; `node_short` is false for it above rather than here, so
         # the value search below never has to satisfy a constraint that does
@@ -1499,7 +1745,7 @@ def unlabelled_environment_candidates(clusters: list[dict], *, now: datetime) ->
         abstaining = sum(1 for f in FACETS if not (f.standard_only and mode == "autopilot"))
         # Which gap this is, in the excerpt's own words. Under §2.3 a cluster
         # short on the node-level cohort alone is still compared on the eight,
-        # so "all nineteen abstain" would be false of it -- and the eight it
+        # so "all twenty-one abstain" would be false of it -- and the eight it
         # does get are drawn from the `unknown` cohort, which is not a peer
         # group so much as the set of clusters that share the same omission.
         # Saying so is what stops the finding from reading as the smaller
@@ -1537,11 +1783,338 @@ def unlabelled_environment_candidates(clusters: list[dict], *, now: datetime) ->
     return checks_run, candidates, not_applicable
 
 
+def _linux_pools(c: dict) -> list[tuple[str, dict]]:
+    """Every non-Windows node pool on `c`, each with its pool name."""
+    return [
+        (str(p.get("name") or f"{UNNAMED_POOL_PREFIX}{index}"), p)
+        for index, p in enumerate(c.get("nodePools") or [])
+        if isinstance(p, dict) and not _is_windows_pool(p)
+    ]
+
+
+def _pool_cfs_quota_disabled(p: dict) -> bool:
+    """Whether `p`'s effective GKE config explicitly sets `cpuCfsQuota: false`.
+
+    GKE omits `cpuCfsQuota` at its default (`true`) and serializes an explicit
+    `false` (wrapped boolean) only when disabled, so strict identity against
+    `False` distinguishes a disabled quota from an unset default.
+    """
+    config = p.get("config")
+    if not isinstance(config, dict):
+        return False
+    kubelet = config.get("kubeletConfig")
+    if not isinstance(kubelet, dict):
+        return False
+    return kubelet.get(KUBELET_CONFIG_CFS_QUOTA_KEY) is False
+
+
+def _container_has_cpu_limit(container: dict) -> bool:
+    """Whether `container` declares a positive `resources.limits.cpu`."""
+    resources = container.get("resources")
+    if not isinstance(resources, dict):
+        return False
+    limits = resources.get("limits")
+    if not isinstance(limits, dict):
+        return False
+    raw = limits.get("cpu")
+    if raw is None:
+        return False
+    text = str(raw).strip()
+    if not text:
+        return False
+    match = CFS_QUOTA_CPU_QUANTITY_RE.match(text)
+    if not match:
+        return False
+    try:
+        return float(match.group("num")) > 0.0
+    except ValueError:
+        return False
+
+
+def _tokenize_command_words(items: list[str]) -> list[str]:
+    """Split direct and shell-wrapped command/args strings into individual tokens."""
+    words: list[str] = []
+    for item in items:
+        stripped = item.strip()
+        if not stripped:
+            continue
+        try:
+            words.extend(shlex.split(stripped))
+        except ValueError:
+            words.extend(stripped.split())
+    return words
+
+
+def _is_jvm_container(container: dict) -> bool:
+    """Heuristic detection of JVM containers by image name or entrypoint/args."""
+    image = str(container.get("image") or "").split(CFS_QUOTA_IMAGE_DIGEST_SEP, 1)[0]
+    if image and JVM_IMAGE_RE.search(image):
+        return True
+    command = [str(token) for token in (container.get("command") or []) if token is not None]
+    args = [str(token) for token in (container.get("args") or []) if token is not None]
+    for token in _tokenize_command_words(command + args):
+        basename = token.rsplit(CFS_QUOTA_PATH_SEP, 1)[-1].lower()
+        if basename in JVM_ENTRYPOINT_BASENAMES:
+            return True
+        if token == JVM_JAR_FLAG or token.lower().endswith(JVM_JAR_SUFFIX):
+            return True
+        if any(token.startswith(prefix) for prefix in JVM_FLAG_PREFIXES):
+            return True
+    return False
+
+
+def _missing_jvm_ergonomic_flags(container: dict) -> list[str]:
+    """Which of `CFS_QUOTA_JVM_FLAGS` (`-XX:ActiveProcessorCount`,
+    `-XX:MaxRAMPercentage`) are absent from `container`'s command, args, and
+    JVM option environment variables."""
+    parts = [
+        str(token)
+        for token in (container.get("command") or []) + (container.get("args") or [])
+        if token is not None
+    ]
+    for env_entry in container.get("env") or []:
+        if not isinstance(env_entry, dict):
+            continue
+        if str(env_entry.get("name") or "") in JVM_ENV_OPTION_NAMES:
+            value = env_entry.get("value")
+            if isinstance(value, str) and value:
+                parts.append(value)
+    joined = " ".join(parts)
+    return [flag for flag in CFS_QUOTA_JVM_FLAGS if flag not in joined]
+
+
+def _read_cluster_nodes_and_pods(
+    cluster: dict, *, run: RunFn
+) -> tuple[list[dict] | None, list[dict] | None, str, str, float, Path | None, str]:
+    """Fetch credentials and page `nodes` and `pods` for one cluster with a
+    `cpuCfsQuota=false` pool. Returns
+    `(nodes, pods, command_text, output_summary, duration_s, kubeconfig, error)`."""
+    project = str(cluster.get("_project") or "")
+    name = str(cluster.get("name") or "")
+    location = str(cluster.get("location") or cluster.get("zone") or "")
+    from collect import fetch_credentials  # noqa: PLC0415 -- shared credential helper
+
+    kubeconfig, fetched = fetch_credentials(project, name, location, run=run)
+    if fetched.rc != 0:
+        return None, None, "", "", fetched.duration_s, None, "cluster credentials could not be fetched"
+
+    parsed, result = paged_dump(
+        CFS_QUOTA_KUBECTL_RESOURCES,
+        run=run,
+        env={**os.environ, KUBECONFIG_VAR: str(kubeconfig)},
+    )
+    if parsed is None:
+        return None, None, "", "", fetched.duration_s + result.duration_s, kubeconfig, CFS_QUOTA_READ_ERROR
+
+    items = parsed.get("items") or []
+    nodes = [item for item in items if isinstance(item, dict) and item.get("kind") == CFS_QUOTA_NODE_KIND]
+    pods = [item for item in items if isinstance(item, dict) and item.get("kind") == CFS_QUOTA_POD_KIND]
+    command_text = paged_command_text(CFS_QUOTA_KUBECTL_RESOURCES, kubeconfig=kubeconfig)
+    return nodes, pods, command_text, result.stdout, fetched.duration_s + result.duration_s, kubeconfig, ""
+
+
+def _cfs_quota_pool_excerpt(
+    pool_name: str,
+    limited_pods: list[str],
+    jvm_notes: list[str],
+) -> str:
+    """Structured evidence excerpt for a §4.17 `kubelet-cpu-cfs-quota` hit."""
+    shown_pods = ", ".join(limited_pods[:CFS_QUOTA_MAX_NAMED_PODS])
+    more_pods = (
+        f", +{len(limited_pods) - CFS_QUOTA_MAX_NAMED_PODS} more"
+        if len(limited_pods) > CFS_QUOTA_MAX_NAMED_PODS
+        else ""
+    )
+    lines = [
+        f"observed: nodePools[name={pool_name}].config.kubeletConfig.{KUBELET_CONFIG_CFS_QUOTA_KEY}=false",
+        (
+            f"pods_with_cpu_limits: {len(limited_pods)} live pod(s) on {POOL_OBJECT_KIND}/{pool_name} "
+            f"declare resources.limits.cpu ({shown_pods}{more_pods})"
+        ),
+    ]
+    if jvm_notes:
+        shown_jvm = ", ".join(jvm_notes[:CFS_QUOTA_MAX_NAMED_JVM_CONTAINERS])
+        more_jvm = (
+            f", +{len(jvm_notes) - CFS_QUOTA_MAX_NAMED_JVM_CONTAINERS} more"
+            if len(jvm_notes) > CFS_QUOTA_MAX_NAMED_JVM_CONTAINERS
+            else ""
+        )
+        lines.append(
+            f"jvm_note: {len(jvm_notes)} JVM container(s) on {POOL_OBJECT_KIND}/{pool_name} omit "
+            f"{CFS_QUOTA_ACTIVE_PROCESSOR_FLAG} or {CFS_QUOTA_MAX_RAM_PERCENTAGE_FLAG} "
+            f"({shown_jvm}{more_jvm}); without CFS quota the JVM reads all host CPUs and risks OOMKill"
+        )
+    return "\n".join(lines)
+
+
+def kubelet_cfs_quota_candidates(
+    clusters: list[dict],
+    *,
+    command_by_project: dict[str, dict],
+    run: RunFn = default_run,
+    max_workers: int | None = None,
+    kubeconfigs: dict[str, Path] | None = None,
+) -> tuple[
+    dict[tuple, list[str]],
+    dict[tuple, list[dict]],
+    dict[tuple, list[dict]],
+    dict[tuple, str],
+    dict[tuple, dict],
+]:
+    """§4.17's cohort-independent `kubelet-cpu-cfs-quota` check.
+
+    Inspects every Standard cluster's Linux pools from `clusters list` first:
+    when no pool sets `config.kubeletConfig.cpuCfsQuota: false`, zero `kubectl`
+    calls are made and the check is recorded against the project's `clusters
+    list` command. When one or more pools report `cpuCfsQuota: false`, reads
+    the affected clusters' nodes and pods concurrently (bounded by
+    `max_workers`) to count live pods scheduled on those pools that declare
+    `resources.limits.cpu`, adding a secondary note for JVM containers without
+    `-XX:ActiveProcessorCount` or `-XX:MaxRAMPercentage`. When `kubeconfigs`
+    is supplied, fetched kubeconfig paths are recorded by cluster target name
+    so `kcc_health.annotate_manifest` reuses them without a second credential
+    fetch.
+    """
+    checks_run: dict[tuple, list[str]] = {}
+    candidates: dict[tuple, list[dict]] = {}
+    not_applicable: dict[tuple, list[dict]] = {}
+    limitations: dict[tuple, str] = {}
+    command_overrides: dict[tuple, dict] = {}
+    to_inspect: list[tuple[dict, list[str]]] = []
+
+    for c in clusters:
+        key = ckey(c)
+        if cluster_mode(c) == "autopilot":
+            not_applicable[key] = [{"check": KUBELET_CFS_QUOTA_SLUG, "reason": CFS_QUOTA_AUTOPILOT_REASON}]
+            continue
+        status = str(c.get("status") or "")
+        if status not in kcc_health.READABLE_STATUSES:
+            continue
+        pools = _linux_pools(c)
+        if not pools:
+            reason = CFS_QUOTA_NO_POOLS_REASON if not (c.get("nodePools") or []) else CFS_QUOTA_NO_LINUX_POOL_REASON
+            not_applicable[key] = [{"check": KUBELET_CFS_QUOTA_SLUG, "reason": reason}]
+            continue
+        disabled_pools = [pool_name for pool_name, p in pools if _pool_cfs_quota_disabled(p)]
+        if not disabled_pools:
+            checks_run[key] = [KUBELET_CFS_QUOTA_SLUG]
+            continue
+        to_inspect.append((c, disabled_pools))
+
+    if not to_inspect:
+        return checks_run, candidates, not_applicable, limitations, command_overrides
+
+    worker_count = max(1, min(max_workers or broker_admission.sweep_width(), len(to_inspect)))
+    read_results: dict[tuple, tuple[list[dict] | None, list[dict] | None, str, str, float, Path | None, str]] = {}
+    if worker_count == 1:
+        for c, _ in to_inspect:
+            read_results[ckey(c)] = _read_cluster_nodes_and_pods(c, run=run)
+    else:
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            futures = {pool.submit(_read_cluster_nodes_and_pods, c, run=run): c for c, _ in to_inspect}
+            for future in as_completed(futures):
+                c = futures[future]
+                try:
+                    read_results[ckey(c)] = future.result()
+                except Exception as exc:  # noqa: BLE001 -- preserve other clusters
+                    log(f"{target_name(c)}: {KUBELET_CFS_QUOTA_SLUG} read raised {type(exc).__name__}: {exc}")
+                    read_results[ckey(c)] = (None, None, "", "", 0.0, None, CFS_QUOTA_READ_ERROR)
+
+    for c, disabled_pools in to_inspect:
+        key = ckey(c)
+        nodes, pods, kubectl_cmd, paged_summary, read_duration_s, kubeconfig, error = read_results[key]
+        if kubeconfigs is not None and kubeconfig is not None and kubeconfig.is_file():
+            kubeconfigs[target_name(c)] = kubeconfig
+        if error or nodes is None or pods is None:
+            limitations[key] = (
+                f"{KUBELET_CFS_QUOTA_SLUG}: node pool(s) {', '.join(disabled_pools)} disable CPU quota "
+                f"enforcement, but {error}, so pod CPU limits on those pools were not checked."
+            )
+            continue
+
+        checks_run[key] = [KUBELET_CFS_QUOTA_SLUG]
+        project_record = command_by_project.get(c.get("_project", ""))
+        combined_cmd = (
+            f"{project_record['command']}{CFS_QUOTA_COMMAND_JOIN}{kubectl_cmd}"
+            if project_record
+            else kubectl_cmd
+        )
+        base_digest = project_record["output_sha256"] if project_record else ""
+        command_overrides[key] = {
+            "command": combined_cmd,
+            "rc": 0,
+            "duration_s": round((project_record["duration_s"] if project_record else 0.0) + read_duration_s, 2),
+            "output_sha256": output_digest(f"{base_digest}\n{paged_summary}"),
+        }
+
+        node_to_pool: dict[str, str] = {}
+        for node in nodes:
+            meta = node.get("metadata") if isinstance(node.get("metadata"), dict) else {}
+            node_name = str(meta.get("name") or "")
+            labels = meta.get("labels") if isinstance(meta.get("labels"), dict) else {}
+            pool_label = str(labels.get(GKE_NODEPOOL_LABEL) or "")
+            if node_name and pool_label:
+                node_to_pool[node_name] = pool_label
+
+        disabled_set = set(disabled_pools)
+        pods_by_pool: dict[str, list[str]] = {p: [] for p in disabled_pools}
+        jvm_by_pool: dict[str, list[str]] = {p: [] for p in disabled_pools}
+        for pod in pods:
+            pod_status = pod.get("status") if isinstance(pod.get("status"), dict) else {}
+            if str(pod_status.get("phase") or "") in CFS_QUOTA_TERMINAL_POD_PHASES:
+                continue
+            pod_spec = pod.get("spec") if isinstance(pod.get("spec"), dict) else {}
+            node_name = str(pod_spec.get("nodeName") or "")
+            pool_name = node_to_pool.get(node_name, "")
+            if pool_name not in disabled_set:
+                continue
+            meta = pod.get("metadata") if isinstance(pod.get("metadata"), dict) else {}
+            pod_ns = str(meta.get("namespace") or "")
+            pod_name = str(meta.get("name") or "")
+            pod_ref = f"{pod_ns}/{pod_name}" if pod_ns else pod_name
+            containers = [
+                ctr
+                for ctr in (pod_spec.get("containers") or []) + (pod_spec.get("initContainers") or [])
+                if isinstance(ctr, dict)
+            ]
+            if any(_container_has_cpu_limit(ctr) for ctr in containers):
+                pods_by_pool[pool_name].append(pod_ref)
+            for ctr in containers:
+                if _container_has_cpu_limit(ctr) and _is_jvm_container(ctr):
+                    missing_flags = _missing_jvm_ergonomic_flags(ctr)
+                    if missing_flags:
+                        ctr_name = str(ctr.get("name") or "?")
+                        jvm_by_pool[pool_name].append(
+                            f"{pod_ref}/{ctr_name} (missing {', '.join(missing_flags)})"
+                        )
+
+        pool_hits: list[dict] = []
+        for pool_name in disabled_pools:
+            limited = sorted(pods_by_pool[pool_name])
+            if not limited:
+                continue
+            jvm_notes = sorted(jvm_by_pool[pool_name])
+            excerpt = _cfs_quota_pool_excerpt(pool_name, limited, jvm_notes)
+            hit = _emit(
+                KUBELET_CFS_QUOTA_SLUG,
+                pool_name,
+                excerpt,
+                KUBELET_CFS_QUOTA_SEVERITY,
+                kind=POOL_OBJECT_KIND,
+            )
+            hit["command"] = combined_cmd
+            pool_hits.append(hit)
+        if pool_hits:
+            candidates[key] = pool_hits
+
+    return checks_run, candidates, not_applicable, limitations, command_overrides
+
+
 def autopilot_not_applicable(clusters: list[dict]) -> dict[tuple, list[dict]]:
     """§6's `checks_not_applicable` for the facets `compute_drift` refuses to
     compute on Autopilot.
 
-    Eleven facets carry `standard_only` — #1226's list — and `compute_drift`
+    Thirteen facets carry `standard_only` — #1226's list, §4.15's `boot-disk` and §4.16's `kubelet-config` — and `compute_drift`
     drops each of them for an Autopilot cohort. Dropping them is right: every
     one reads a field under `.nodePools[]`, or names a node-management or
     dataplane setting Google owns on Autopilot and no operator can diverge on.
@@ -1554,16 +2127,16 @@ def autopilot_not_applicable(clusters: list[dict]) -> dict[tuple, list[dict]]:
     This is also the half of §2.3 that keeps an Autopilot minority from pinning
     the ledger. The eight facets that are configurable on both modes compare
     across them, so a lone Autopilot cluster is never in an undersized cohort
-    for those; the eleven it cannot be compared on are declared here and leave
+    for those; the thirteen it cannot be compared on are declared here and leave
     the denominator. Neither half works without the other: declare fewer than
-    eleven while keying every cohort on mode, and the difference becomes a
+    thirteen while keying every cohort on mode, and the difference becomes a
     `limitations` string that makes every run `partial`.
 
     Keyed off the cluster's own mode rather than its cohort's. The two agree
     wherever `compute_drift` drops them — an Autopilot cohort's members are all Autopilot —
     but the roster arithmetic in §6 is per-cluster, so an Autopilot cluster
-    whose cohort floored out has the same eleven inapplicable checks and should
-    have the same eleven in its `checks_not_applicable`. Its `limitations`
+    whose cohort floored out has the same thirteen inapplicable checks and should
+    have the same thirteen in its `checks_not_applicable`. Its `limitations`
     sentence then accounts for the checks that remain instead of overstating
     the full roster.
     """
@@ -1604,7 +2177,9 @@ def unvoted_facets(
     - **The cohort reached no baseline.** §3.3 wants `COHORT_FLOOR` readable
       values with one token on at least `BASELINE_MIN_RATIO` of them; a cohort
       that splits evenly has no majority to be an outlier from, and the facet
-      is then uncompared for every one of its members.
+      is then uncompared for every one of its members. A pool-voted facet has
+      §4.15's condition on top (`pool_baseline_spans_cohort`), and its entry
+      in the sentence says how the clusters split.
 
     Both are `limitations` rather than `checks_not_applicable`, because §3.1 is
     narrow about which is which: `checks_not_applicable` leaves the coverage
@@ -1622,7 +2197,7 @@ def unvoted_facets(
 
     Clusters `cohort_limitations` already covers -- ineligible ones and those
     whose cohort floored out -- are skipped here: their sentence is that
-    nothing compared them, and naming nineteen facets under it adds nothing.
+    nothing compared them, and naming twenty-one facets under it adds nothing.
     """
     not_applicable: dict[tuple, list[dict]] = {}
     limitations: dict[tuple, str] = {}
@@ -1679,9 +2254,22 @@ def unvoted_facets(
                 for slug in slugs:
                     tokens = facet_tokens(FACETS_BY_SLUG[slug], cohort)
                     top = Counter(tokens.values()).most_common(1)
+                    span = ""
+                    if FACETS_BY_SLUG[slug].pool_token is not None and top and not pool_baseline_spans_cohort(tokens):
+                        # A pool facet can clear §3.3 on its pools and still
+                        # have no baseline, so the sentence names the rule
+                        # that decided: without it "commonest on 20 of 22"
+                        # reads as a majority the collector ignored. Only
+                        # where §4.15's condition is the one that failed: a
+                        # cohort it holds for lost its baseline to §3.3 alone.
+                        holders, voters = pool_baseline_span(tokens)
+                        span = (
+                            f" in {holders} of {voters} voting clusters, where §4.15 needs "
+                            f"{COHORT_FLOOR} voting clusters and the token in {BASELINE_MIN_RATIO:.0%} of them"
+                        )
                     detail.append(
                         f"`{slug}` ({len(tokens)} readable value(s)"
-                        + (f", commonest on {top[0][1]}" if top else "")
+                        + (f", commonest on {top[0][1]}{span}" if top else "")
                         + ")"
                     )
                 parts.append(
@@ -1726,6 +2314,10 @@ def _shape_rules_out(facet: Facet, c: dict) -> str | None:
         why = "the cluster runs no node pools"
     elif all(_is_windows_pool(p) for p in pools):
         why = "every node pool runs Windows, which this facet does not compare"
+    elif facet.pool_token is not None and not votable_pools(c):
+        # A shape, like the two above: the owner chose auto-provisioning for
+        # the cluster, and no pool it makes has an identity to file against.
+        why = "every node pool is auto-provisioned or runs Windows, neither of which this facet compares"
     else:
         return None
     return (
@@ -1760,6 +2352,51 @@ def _shape_mismatch(facet: Facet, cluster: dict, baseline_clusters: list[dict]) 
     if len(_autoscaling_countable_pools(cluster)) != 1:
         return False
     return any(len(_autoscaling_countable_pools(peer)) > 1 for peer in baseline_clusters)
+
+
+def _vote_pools(
+    facet: Facet,
+    members: list[dict],
+    tokens: dict[tuple, str],
+    baseline: tuple[str, int, int, float],
+    cohort_label: str,
+    env_of: dict[tuple, tuple[str, str]] | None,
+    checks_run: dict[tuple, list[str]],
+    candidates: dict[tuple, list[dict]],
+) -> set[tuple]:
+    """The cluster loop's body for a facet whose voters are pools.
+
+    `tokens` is keyed `(ckey, pool name)` and `baseline` is §3's over those
+    votes, so `m`, `n`, `r` and `k` count pools. A cluster ran the check when
+    one of its pools voted. Each outlier pool is one candidate on
+    `NodePool/<pool>` under its cluster. `env_of` is `None` where no cohort key
+    holds an environment, as `env_matters` says in the caller. Returns the
+    clusters that got a candidate, so §3.6 counts the facet once per cluster
+    however many of its pools differ."""
+    t_star, m, n, r = baseline
+    by_key = {ckey(c): c for c in members}
+    for cluster_key in dict.fromkeys(cluster_key for cluster_key, _ in tokens):
+        checks_run[cluster_key].append(facet.slug)
+
+    def inferred_env(cluster_key: tuple) -> bool:
+        return env_of is not None and env_of[cluster_key][1] == "inferred"
+
+    holders = [vote for vote, token in tokens.items() if token == t_star]
+    baseline_inferred = any(inferred_env(cluster_key) for cluster_key, _ in holders)
+    peer_names = sorted(f"{target_name(by_key[cluster_key])}/{pool_name}" for cluster_key, pool_name in holders)
+    k = n - m
+    flagged: set[tuple] = set()
+    for (cluster_key, pool_name), observed in tokens.items():
+        if not facet.should_flag(observed, t_star):
+            continue
+        base_sev = facet.base_severity(observed) if callable(facet.base_severity) else facet.base_severity
+        sev, downgrades = apply_severity_ladder(base_sev, r, k, baseline_inferred or inferred_env(cluster_key))
+        if sev is None:
+            continue
+        excerpt = build_excerpt(facet.field_path, t_star, m, n, cohort_label, peer_names, observed, sev, base_sev, downgrades, r, voters=POOL_VOTERS)
+        candidates[cluster_key].append(_emit(facet.slug, pool_name, excerpt, sev, POOL_OBJECT_KIND))
+        flagged.add(cluster_key)
+    return flagged
 
 
 def compute_drift(clusters: list[dict], *, now: datetime) -> tuple[dict[tuple, list[str]], dict[tuple, list[dict]]]:
@@ -1805,6 +2442,12 @@ def compute_drift(clusters: list[dict], *, now: datetime) -> tuple[dict[tuple, l
                 if baseline is None:
                     continue
                 t_star, m, n, r = baseline
+                if facet.pool_token is not None:
+                    if not pool_baseline_spans_cohort(tokens):
+                        continue
+                    for cluster_key in _vote_pools(facet, members, tokens, baseline, cohort_label, env_of if env_matters else None, checks_run, candidates):
+                        outlier_facet_count[cluster_key] += 1
+                    continue
                 voters = [c for c in members if ckey(c) in tokens]
                 for c in voters:
                     checks_run[ckey(c)].append(facet.slug)
@@ -1869,7 +2512,14 @@ def collect_project(project: str, *, run: RunFn, now: datetime) -> tuple[list[di
     return enumerate_project_clusters(project, run=run)
 
 
-def collect_fleet(project: str | None = None, *, run: RunFn = default_run, max_workers: int | None = None, now: datetime | None = None) -> dict:
+def collect_fleet(
+    project: str | None = None,
+    *,
+    run: RunFn = default_run,
+    max_workers: int | None = None,
+    now: datetime | None = None,
+    kubeconfigs: dict[str, Path] | None = None,
+) -> dict:
     max_workers = max_workers or broker_admission.sweep_width()
     now = now or datetime.now(timezone.utc)
     started_at = time.strftime(TIMESTAMP_FORMAT, time.gmtime())
@@ -1917,17 +2567,33 @@ def collect_fleet(project: str | None = None, *, run: RunFn = default_run, max_w
     # Merged rather than returned by `compute_drift`, because this check is the
     # one that has to run *outside* the cohort loop -- see
     # `unlabelled_environment_candidates`. Extending both dicts is what turns a
-    # cluster no facet reached from "0 of 19 applicable checks ran", which §6
-    # reads as a total coverage gap, into "1 of 20", which is the truth.
+    # cluster no facet reached from "0 of 21 applicable checks ran", which §6
+    # reads as a total coverage gap, into "1 of 22", which is the truth.
     unlabelled_run, unlabelled_candidates, unlabelled_na = unlabelled_environment_candidates(all_clusters, now=now)
     for cluster_key, slugs in unlabelled_run.items():
         checks_run.setdefault(cluster_key, []).extend(slugs)
     for cluster_key, found in unlabelled_candidates.items():
         candidates.setdefault(cluster_key, []).extend(found)
+    cfs_run, cfs_candidates, cfs_na, cfs_limits, cfs_cmd_overrides = kubelet_cfs_quota_candidates(
+        all_clusters,
+        command_by_project=command_by_project,
+        run=run,
+        max_workers=max_workers,
+        kubeconfigs=kubeconfigs,
+    )
+    for cluster_key, slugs in cfs_run.items():
+        checks_run.setdefault(cluster_key, []).extend(slugs)
+    for cluster_key, found in cfs_candidates.items():
+        candidates.setdefault(cluster_key, []).extend(found)
     limitations = cohort_limitations(all_clusters, now=now)
     not_applicable = autopilot_not_applicable(all_clusters)
     for cluster_key, skipped in unlabelled_na.items():
         not_applicable.setdefault(cluster_key, []).extend(skipped)
+    for cluster_key, skipped in cfs_na.items():
+        not_applicable.setdefault(cluster_key, []).extend(skipped)
+    for cluster_key, sentence in cfs_limits.items():
+        existing = limitations.get(cluster_key)
+        limitations[cluster_key] = f"{existing} {sentence}" if existing else sentence
     # Everything a compared cluster did not vote on. `cohort_limitations`
     # speaks for the clusters nothing compared at all, and these two never
     # cover the same cluster, but the join is written to survive one of them
@@ -1945,7 +2611,10 @@ def collect_fleet(project: str | None = None, *, run: RunFn = default_run, max_w
         record = command_by_project.get(project_name)
         cluster_key = ckey(c)
         ran = checks_run.get(cluster_key, [])
-        commands = [{"check": slug, **record} for slug in ran] if record else []
+        commands = [
+            {"check": slug, **(cfs_cmd_overrides[cluster_key] if slug == KUBELET_CFS_QUOTA_SLUG and cluster_key in cfs_cmd_overrides else record)}
+            for slug in ran
+        ] if record else []
         found = candidates.get(cluster_key, [])
         if record:
             for candidate in found:
@@ -2120,7 +2789,8 @@ def main(argv: list[str] | None = None) -> int:
     declared_scope.set(args.scope_projects, args.scope_unread, args.scope_exclude_clusters)
     # The Config Connector reads below end inside a budget measured from here.
     started = time.monotonic()
-    manifest = collect_fleet(args.project)
+    fetched_kubeconfigs: dict[str, Path] = {}
+    manifest = collect_fleet(args.project, kubeconfigs=fetched_kubeconfigs)
     # With `--config-connector` (`kcc_health.FLAG`), which the SOP command
     # passes, or while an audit run of this stream is in flight, so the read
     # does not depend on the model copying the flag; a chat fleet question
@@ -2137,7 +2807,15 @@ def main(argv: list[str] | None = None) -> int:
         # budget (`kcc_health.RUN_DEADLINE_S`), so the manifest always prints.
         with ThreadPoolExecutor(max_workers=broker_admission.sweep_width()) as pool:
             kcc_health.annotate_manifest(
-                manifest, deadline=kcc_health.run_deadline(started), mapper=pool.map, kinds=kcc_health.CONTAINER_KINDS
+                manifest,
+                deadline=kcc_health.run_deadline(started),
+                mapper=pool.map,
+                kubeconfig_for=(
+                    (lambda entry: fetched_kubeconfigs.get(str(entry.get("name") or "")))
+                    if fetched_kubeconfigs
+                    else None
+                ),
+                kinds=kcc_health.CONTAINER_KINDS,
             )
     print(json.dumps(manifest, indent=2))
     if manifest.get("error"):

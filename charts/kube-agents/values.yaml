@@ -205,12 +205,21 @@ operator:
   # Rendered as the operator's A2A_SLACK_TEST_USERS, which it hands the
   # gateway; an A2A_SLACK_TEST_USERS entry in extraEnv wins.
   slackTestUsers: []
-  # The A2A gateway's Microsoft Teams backend is off until the operator runs
-  # with A2A_TEAMS_BACKEND=true (an extraEnv entry; no value key yet): with it,
-  # a PlatformAgent whose integration.teams is enabled has the gateway, not the
-  # Planning Agent's adapter, consume the broker's Teams queue. Without it the
-  # Planning Agent path stays, which is what an upgrade must not move on its
-  # own. docs/chatops/microsoft-teams.md has the details.
+  # How many delegate requests one AgentProfile task may make, each minted or
+  # refused using one up (the A2A gateway's delegation.rounds rule). 1, the
+  # only value supported until a profile task's later rounds ship: the schema
+  # and the render refuse anything else. Rendered onto the gateway as
+  # A2A_DELEGATION_ROUNDS_MAX by the controller manager, which renders 1 for
+  # any other value it carries and says so in its log.
+  delegation:
+    roundsMax: 1
+  # The A2A gateway's Microsoft Teams backend consumes the broker's Teams queue
+  # for a PlatformAgent whose integration.teams is enabled, unless the CR's
+  # spec.integration.teams.backend is hermes. With A2A_TEAMS_BACKEND=false (an
+  # extraEnv entry; no value key) every PlatformAgent that names no backend
+  # stays on the Planning Agent's adapter; the field on the CR wins either way.
+  # platformAgent.integration.teams.backend sets the field.
+  # docs/chatops/microsoft-teams.md has the details.
   # The manager's own metrics listener, port 8080, plain HTTP on the pod
   # network: controller-runtime's series plus the operator's view of every
   # PlatformAgent, status.usage and status.phase as three gauge families
@@ -379,8 +388,10 @@ litellm:
   # AICORE_RESOURCE_GROUP for sap, AZURE_API_KEY and AZURE_API_BASE for azure,
   # and for openai_compatible the OAuth2 client-credentials trio
   # OPENAI_COMPATIBLE_OAUTH_TOKEN_URL / _CLIENT_ID / _CLIENT_SECRET, which turns
-  # on the gateway's token-exchange hook. A key the chart also sets from the
-  # credentials Secret (GEMINI_API_KEY, HOSTED_VLLM_API_KEY, ...) wins over the
+  # on the gateway's token-exchange hook; and for vertex_ai a custom endpoint
+  # host in VERTEXAI_API_BASE (README, "Vertex AI"). A key the chart also sets
+  # (GEMINI_API_KEY, HOSTED_VLLM_API_KEY, ... from the credentials Secret;
+  # VERTEXAI_PROJECT and VERTEXAI_LOCATION from vertex below) wins over the
   # same name here. envFrom does not roll the pods on a Secret change:
   # `kubectl rollout restart deployment/litellm` after rotating it.
   envFromSecret: ""
@@ -1162,7 +1173,8 @@ platformAgent:
   # sidecar's event-metrics port (9095) and, under its own PodMonitoring that
   # selects the leader label, the chat_metrics plugin serves its on the
   # platform-agent container's chat-metrics port (9097), and the credential proxy, where the
-  # broker serves its own on the metrics-only cred-metrics port (8766), and
+  # broker serves its metrics (and under sizingProfile: auto in-cluster, operator
+  # active-standby handoff endpoints; 404 otherwise) on cred-metrics port (8766), and
   # the A2A gateway, which serves its counters on
   # the metrics-only a2a-metrics port (9096). The operator's policies admit the
   # collector's namespace, gke-gmp-system, and the operator's own pods on those
@@ -1358,24 +1370,36 @@ platformAgent:
         # top-level agentSandbox block — so a mirrored install needs the mirror
         # pointed at that block, not at this key.
         image: ""
-        # Runs the sandbox pod under a sandboxed container runtime — `gvisor`
-        # on GKE. Empty leaves the node's default runtime, which is what every
-        # install renders today.
+        # Runs the model-executing pods — the shell sandbox (<agent>-shell),
+        # AgentProfile workers, and A2A session pods — under a sandboxed
+        # container runtime. "gvisor" asks for GKE Sandbox kernel isolation and
+        # is the default so model-authored commands run behind a user-space
+        # kernel rather than directly on the node kernel. Set "" to leave
+        # spec.runtimeClassName unset and run on the node's default runtime.
         #
         # Separate from deployment.availability.runtimeClassName, and
-        # deliberately: the agent pod holds SQLite whose WAL mode gVisor
-        # corrupts (that field pins Hermes' databases to DELETE for the
-        # reason; the CRD reference has the detail), and the sandbox pod
-        # holds none. This is the field that lets an install put a user-space
-        # kernel between the model's code and the node without doing the same
-        # to the agent.
+        # deliberately: the agent gateway pod (<agent>-gateway) no longer runs
+        # model-authored shell commands and holds SQLite databases whose WAL
+        # mode gVisor corrupts (that field pins Hermes' databases to DELETE for
+        # the reason; the CRD reference has the detail), whereas the
+        # model-executing pods hold none.
         #
-        # On Standard, needs a node pool created with `--sandbox type=gvisor`;
-        # the gke-cluster module's enable_gvisor_node_pool creates one.
-        # Autopilot ships the RuntimeClass natively. Either way the operator
-        # reports Degraded rather than leaving the pod Pending if the named
-        # class does not exist.
-        runtimeClassName: ""
+        # Autopilot ships the gvisor RuntimeClass natively (GKE
+        # 1.27.4-gke.800 and later). On Standard, this needs a node pool
+        # created with `--sandbox type=gvisor`; the gke-cluster module's
+        # enable_gvisor_node_pool creates one. Without it the operator refuses
+        # to reconcile the workloads and reports Degraded with
+        # RuntimeClassNotFound on the PlatformAgent. When
+        # admissionPolicy.enabled is true, kube-agents-a2a-gateway-pod admits
+        # only unset or "gvisor" for A2A session pods; a custom RuntimeClass
+        # requires customizing or disabling that policy.
+        #
+        # The Terraform composition passes this explicitly (derived from
+        # agent_runtime_class, enable_gvisor_node_pool, and cluster_mode;
+        # install.sh writes agent_runtime_class from --enable-gvisor). A direct
+        # `helm install` or `helm upgrade` of a release that never set the key
+        # adopts this default; see the chart README's Usage section.
+        runtimeClassName: "gvisor"
         # The shell container's requests and limits, forwarded to the CR as
         # spec.harness.experimental.shellSandbox.resources when any key is set.
         # Each key merges over the operator's defaults (200m CPU and 512Mi
@@ -1417,6 +1441,18 @@ platformAgent:
       # maxSessions caps the A2A session pods the install runs at once; the
       # operator's default applies when it is unset.
       # maxSessions: 10
+      # sessionIdleMinutes is how long a session pod is kept after the last
+      # message in its conversation (default 30); a running task always keeps
+      # it, and the next message after a reap gets a new pod with the
+      # conversation's history. It also bounds how long a Slack thread stays
+      # live without a fresh mention after its last task.
+      # sessionIdleMinutes: 30
+      # dmSessionIdleMinutes replaces it for a DM conversation with one
+      # message so far (default 5), so a one-question DM frees its slot of
+      # maxSessions sooner; a second message puts the conversation back on
+      # sessionIdleMinutes. A value above sessionIdleMinutes has no effect
+      # beyond it.
+      # dmSessionIdleMinutes: 5
       # sessionResources are the session pods' CPU and memory requests and
       # limits; only cpu and memory are read. Each key you set to a positive
       # value replaces its default (requests 150m / 320Mi, limits 2 / 2Gi) and
@@ -1440,6 +1476,14 @@ platformAgent:
       # pod. Against a PlatformAgent CRD that predates the field the chart
       # fails; apply crds/ first (upgrade.sh does).
       # defaultRoute: platform
+      # warmSessions is how many warm session pods the gateway keeps ready on
+      # the session route, so a new conversation's first turn skips scheduling
+      # and the image pull. Unset means 1. Each costs one session pod's requests
+      # (sessionResources) while it waits, billed on Autopilot; 0 turns the pool
+      # off. It never takes the session cap's last slot. Against a PlatformAgent
+      # CRD that predates the field the chart fails; apply crds/ first
+      # (upgrade.sh does).
+      # warmSessions: 0
       # busReplicas is how many NATS servers run the install's bus: 3 runs a
       # cluster with R3 streams that rides out a node drain, 1 a single server
       # that is down for each pod restart. A cluster needs three nodes; set 1 on a
@@ -1469,7 +1513,8 @@ platformAgent:
       # 6 unless set), childReserve the share of it kept for child tasks (default
       # max(1, ceil(ceiling/3)); with the interactive reserve, trimmed to leave a
       # free slot, so ceilings 1, 2 and 4 warn), and warmReplicas the warm workers kept per
-      # interactive (profile, tier) (default 1). The <release namespace>-profiles
+      # interactive (profile, tier) (default 1, or on defaultRoute: session the
+      # profile's concurrency split over its interactive tiers). The <release namespace>-profiles
       # namespace's pod quota is the warm workers, a surge pod per warm pool, and
       # the ceiling. The dispatcher's intervals: leaseSeconds (90), renewSeconds
       # (20), restartGraceSeconds (60) and acceptTimeoutSeconds (10); a lease is
@@ -1507,27 +1552,15 @@ platformAgent:
       # ReadWriteOnce. The chart's quota preflight still multiplies by this
       # value, so above 1 it over-counts the agent pod.
       replicas: null
-      # RuntimeClass for the agent pod. "gvisor" asks for GKE Sandbox kernel
-      # isolation, and is the default because the agent executes model-authored
-      # commands and an unsandboxed pod shares the node kernel with everything
-      # else scheduled there.
-      #
-      # Autopilot ships the RuntimeClass natively (GKE 1.27.4-gke.800 and
-      # later). A Standard cluster needs the sandbox node pool that the
-      # gke-cluster module's enable_gvisor_node_pool creates; without it the
-      # operator refuses to write the agent Deployment and reports
-      # RuntimeClassNotFound on the PlatformAgent. Set "" to omit the field and
-      # run on the standard container runtime.
-      #
-      # The Terraform composition always passes this explicitly (from
-      # agent_runtime_class, which install.sh derives from --enable-gvisor), so this
-      # default is what a direct `helm install` gets -- and what a `helm
-      # upgrade` of a release that never set the key adopts, since Helm merges
-      # the new chart's defaults. That upgrade path fails quietly where the
-      # RuntimeClass is missing: the operator stops before reconciling the
-      # workload, so the previous unsandboxed Deployment keeps running while
-      # .status says Degraded. See the chart README's Usage section.
-      runtimeClassName: "gvisor"
+      # RuntimeClass for the agent gateway pod (<agent>-gateway). Empty by
+      # default: model-authored commands run in the shell sandbox, AgentProfile
+      # workers, and A2A session pods (governed by
+      # harness.experimental.shellSandbox.runtimeClassName, which defaults to
+      # "gvisor"), while the gateway pod holds SQLite databases whose WAL mode
+      # gVisor corrupts on the gofer mount. Set "gvisor" here only if you also
+      # want to isolate the gateway pod itself (which pins Hermes' SQLite
+      # databases to DELETE journal mode; the session KV store stays in WAL).
+      runtimeClassName: ""
     # Extra environment for the agent container, applied after the operator's own
     # values so it overrides them. Telemetry is the case this exists for, though
     # a cluster with no collector no longer needs it: when discovery completes
@@ -1552,11 +1585,13 @@ platformAgent:
     # ledger still opens one. The operator forwards it to the shell sandbox,
     # where the audits run.
     #
-    # KUBEAGENTS_KUBECTL_COST_TIER: the column of the shell's kubectl cost table
-    # (deploy/sandbox/kubectl-costs.json) its admission charges fleet-wide reads
+    # KUBEAGENTS_KUBECTL_COST_TIER: the column of the kubectl cost table
+    # (deploy/sandbox/kubectl-costs.json) that fleet-wide reads are charged
     # from; "fleet" for clusters of tens of thousands of Pods, unset for
-    # "default". Forwarded to the shell sandbox and, under the session
-    # cluster view, to the A2A gateway for the session pods it starts.
+    # "default". Forwarded to the shell sandbox, to the credential broker
+    # (stateful and exec tiers), which charges a brokered cluster-wide kubectl
+    # read from the same column, and, under the session cluster view, to the
+    # A2A gateway for the session pods it starts.
     env: []
     # The daily alert ceilings, one per bucket: critical, warning, info and
     # drift. Each key that you set becomes ALERT_DAILY_LIMIT_<KEY> in
@@ -1720,12 +1755,15 @@ platformAgent:
     # The preset the credential proxy, the agent-api-auth sidecar and the shell
     # container start from, forwarded to the CR as spec.deployment.sizingProfile
     # when set: small (the operator's defaults, and what an unset value means),
-    # medium, fleet, or auto, which steps the tier up as the fleet the operator
-    # counts grows, from the tier the CR's status last recorded (a count that
-    # falls never lowers it), holding a step the namespace's ResourceQuota has
-    # no room for or a LimitRange bound refuses, stepping back one tier when
-    # admission refuses the pod a step recreated, and saying so in the CR's
-    # SizingCappedByQuota condition. The three
+    # medium, fleet, or auto, which sets a cluster-count floor (medium at 10
+    # clusters, fleet at 25) and steps up on sustained utilization (>= 75% for 5m)
+    # or steps down one tier at a time to the floor (<= 55% for 25m after a
+    # 30m cooldown). Only auto enables active-standby RollingUpdate on
+    # credential-proxy (default and fixed profiles keep Recreate). Under auto the
+    # operator checks ResourceQuota (including credential-proxy RollingUpdate surge
+    # headroom) and LimitRange bounds on each transition, rolling back a Pending
+    # surge past 2m (SurgeUnschedulable) or admission quota refusal while keeping
+    # the active broker pod running, reporting it in SizingCappedByQuota. The three
     # resources overrides above and in harness.experimental.shellSandbox are
     # applied per key over the preset, so an explicit key always wins. The
     # quota preflight counts medium and fleet at their rows and auto at the
@@ -1796,10 +1834,8 @@ platformAgent:
     # with CREDENTIAL_PROXY_SCOPED_SA_POOL=0 on its container so the mode an
     # install is in is readable from the Deployment; `enabled: true` renders
     # the mapping into the broker's ConfigMap and sets it to 1. The key this
-    # block replaced, `scopedServiceAccounts`, is still admitted by the schema
-    # as an empty list for one release, because every earlier release record
-    # carries it empty and a retag re-applies the record; a populated one is
-    # refused by name (values.schema.json). Enabled with
+    # block replaced, `scopedServiceAccounts`, is refused by name, empty or
+    # populated (values.schema.json). Enabled with
     # an empty list is refused at `helm install`: the broker refuses to start
     # on an empty pool.
     #
@@ -1980,6 +2016,63 @@ platformAgent:
   #
   # Reference: docs/site/src/content/docs/operator/platformagent-crd.md
   networkPolicy: {}
+  # The outbound HTTP proxy, for an install whose traffic leaves the cluster
+  # through one (PlatformAgent.spec.proxy). The operator sets HTTP_PROXY,
+  # HTTPS_PROXY and NO_PROXY, in both spellings, on the credential broker, the
+  # A2A gateway and the Teams inbound receiver, and this chart sets them on
+  # LiteLLM. The agent container and the GitHub token minter get none.
+  # NO_PROXY always holds localhost, the cluster's .svc and .cluster.local
+  # names, the metadata server and the Kubernetes API address, and on LiteLLM
+  # the host of a litellm.openaiCompatible.apiBase the chart reaches directly
+  # (an in-cluster Service, or egressCIDRs); noProxy adds to that list.
+  # An in-cluster host written in a shorter form (<svc> or <svc>.<ns>) matches
+  # none of those: list it in noProxy. egress says where the proxy listens,
+  # in the form networkPolicy.additionalEgress takes: a NetworkPolicy cannot
+  # name a host, so the egress policies of the A2A gateway, the Teams inbound
+  # receiver and LiteLLM reach a proxy on a private address only through these
+  # rules (the broker's policy limits no egress). A proxy needs the operator
+  # and the PlatformAgent enabled, which manage LiteLLM's policy, unless
+  # litellm.networkPolicy is off. A proxy URL
+  # carries no credentials. Empty, the default, sets nothing; literal proxy
+  # entries in deployment.env then pass as before, and with a proxy set here
+  # none of them reaches the broker or the gateway.
+  #
+  # caBundleRef is for a proxy that re-signs HTTPS with a private CA: it names
+  # a Secret key, in the release namespace, holding that CA's certificates in
+  # PEM (key defaults to ca.crt). The same four pods trust them beside the
+  # public CAs for every request they make out of the cluster, so whoever
+  # holds that CA's private key can read and change those requests. It needs
+  # httpsProxy. A pod reads the bundle when it starts: restart the credential
+  # broker and its exec tier, the A2A gateway, the Teams inbound receiver and
+  # LiteLLM after creating or changing the Secret.
+  #
+  #   proxy:
+  #     httpsProxy: http://proxy.corp.example:3128
+  #     httpProxy: http://proxy.corp.example:3128
+  #     noProxy: [".corp.example"]
+  #     egress:
+  #       - to: [{ cidr: "10.50.0.10/32" }]
+  #         ports: [{ protocol: TCP, port: 3128 }]
+  #     caBundleRef:
+  #       name: corp-proxy-ca
+  proxy: {}
+  # PlatformAgent.spec.schedules, passed through as written: which built-in
+  # scheduled jobs run. Unset, every built-in follows its shipped default.
+  # suspendAll turns every built-in off; an entry in overrides wins over it, so
+  # suspend: false turns one back on, and suspend: true alone turns one off.
+  # A name is a built-in AgentSchedule's, or a job id in the Platform Agent's
+  # cron roster. A roster job takes the change when the agent pod restarts,
+  # which the operator does on a change here.
+  #
+  #   schedules:
+  #     suspendAll: true
+  #     overrides:
+  #       - name: compliance-audit
+  #         suspend: false
+  #
+  # Reference: docs/site/src/content/docs/concepts/autonomous-watchdogs.md,
+  # "Disabling a watchdog"
+  schedules: {}
   integration:
     # The forges the agent talks to, and the repositories on them. Set these
     # or `github` below, not both — `github` is a deprecated alias for one
@@ -2065,9 +2158,13 @@ platformAgent:
       gitRepo: ""
     googleChat:
       # Requires the Chat Pub/Sub backend (terraform/modules/chat-pubsub).
-      # projectId is taken from
-      # platformAgent.harness.projectId.
+      # Empty projectId falls back to platformAgent.harness.projectId.
+      # serviceAccountEmail names a dedicated Chat service account in projectId
+      # that the credential broker impersonates when the Chat project lives in
+      # another GCP project or organization.
       enabled: false
+      projectId: ""
+      serviceAccountEmail: ""
       topicName: platform-agent-chat-events
       subscriptionName: platform-agent-chat-events-sub
       # Empty list = all users allowed.
@@ -2132,6 +2229,14 @@ platformAgent:
       homeChannel: ""
       # Render responses with Microsoft Adaptive Cards v1.5 (markdown fallback if false).
       adaptiveCards: true
+      # Which component serves Teams: "gateway" is the A2A gateway; "hermes"
+      # is the agent's own Teams platform. Empty names no backend: the gateway,
+      # unless the operator runs with A2A_TEAMS_BACKEND=false, which keeps
+      # Teams on the agent's own platform.
+      backend: ""
+      # Set to false to leave the thumbs-up and thumbs-down buttons off the
+      # agent's answers in Teams. Read only when the gateway serves Teams.
+      answerFeedback: true
       # The receiver for the messages Microsoft delivers to the bot. Off, the
       # bot can post to Teams but a message typed in Teams does not reach the
       # agent: Bot Framework delivers by an HTTPS request to the address
@@ -2156,7 +2261,7 @@ plugins:
       tag: "" # defaults to Chart.appVersion
       pullPolicy: IfNotPresent
 
-  # GKE Stockout Investigator AgentPlugin: diagnoses autoscaler scale-up failures and opens GitOps PRs.
+  # GKE Stockout Investigator AgentPlugin: diagnoses autoscaler scale-up failures and opens GitOps PRs (or posts chat-only diagnostic reports without a GitOps repo).
   # Requires plugins.pubsubPlatform.enabled=true for alert ingress.
   stockoutInvestigator:
     enabled: false
@@ -2346,7 +2451,9 @@ profiles:
     lifecycle:
       activeDeadlineSeconds: 1800
       ttlSecondsAfterFinished: 600
-    concurrency: 2
+    # A session hands a question's cluster reads to this profile four or five
+    # at a time; on the session route its warm pool is sized to this (#7014).
+    concurrency: 4
     resources:
       requests:
         cpu: 250m

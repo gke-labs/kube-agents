@@ -179,6 +179,28 @@ func A2ACredentialSecretNames(agentName string) []string {
 	}
 }
 
+// inferenceKeySecretInfix sits between the agent's name and the class in an
+// inference gateway caller-key Secret's name.
+const inferenceKeySecretInfix = "-inference-key-"
+
+// InferenceCallerKeysSecretName is the Secret holding the inference gateway's
+// caller-key map, which the gateway mounts. The operator writes it.
+const InferenceCallerKeysSecretName = "litellm-caller-keys" // #nosec G101 -- Secret name, not a credential
+
+// IsInferenceKeySecretName reports whether name is one of the Secrets the
+// operator writes the inference gateway's caller keys into for a PlatformAgent
+// of that name: <agent>-inference-key-<class>, each class's key (a probe key
+// among them), or the caller-key map. A caller is given its own class's key
+// by the operator's render alone; the webhook refuses a user volume that
+// mounts any of them.
+func IsInferenceKeySecretName(agentName, name string) bool {
+	if name == InferenceCallerKeysSecretName {
+		return true
+	}
+	class, ok := strings.CutPrefix(name, agentName+inferenceKeySecretInfix)
+	return ok && class != ""
+}
+
 // SensitiveEnvVars defines environment variables that are sensitive and cannot be
 // overridden by user Deployment specs or injected into the credential proxy.
 //
@@ -506,10 +528,14 @@ type HermesSpec struct {
 // This extracts environmental context that doesn't belong in infrastructure blocks.
 type HarnessSpec struct {
 	// ClusterName is the logical name of the cluster (either where the agent is running or the target cluster).
+	// +kubebuilder:validation:Pattern=`^[a-z0-9][a-z0-9-]*$`
+	// +kubebuilder:validation:MaxLength=63
 	// +required
 	ClusterName string `json:"clusterName,omitempty"`
 
 	// Location is the geographical location or cloud region.
+	// +kubebuilder:validation:Pattern=`^[a-z0-9][a-z0-9-]*$`
+	// +kubebuilder:validation:MaxLength=63
 	// +required
 	Location string `json:"location,omitempty"`
 
@@ -519,6 +545,9 @@ type HarnessSpec struct {
 	// that gives the agent a usable kubectl context) when all three are set.
 	// Omitting it leaves every kubectl call in the sidecar pointed at
 	// localhost:8080. See buildCredentialProxyEnv.
+	// A plain, domain-scoped (example.com:my-project) or partitioned ID.
+	// +kubebuilder:validation:Pattern=`^([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*$`
+	// +kubebuilder:validation:MaxLength=128
 	// +required
 	ProjectID string `json:"projectId,omitempty"`
 
@@ -536,6 +565,11 @@ type HarnessSpec struct {
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`
 	// +optional
 	UniverseDomain string `json:"universeDomain,omitempty"`
+
+	// SessionWorker configures the session pods the gateway spawns for
+	// conversations.
+	// +optional
+	SessionWorker *SessionWorkerSpec `json:"sessionWorker,omitempty"`
 
 	// Hermes configures the internal event-routing or agent framework.
 	// +optional
@@ -1011,23 +1045,25 @@ type TuningSpec struct {
 	// over the gateway's 1.8 GiB idle set, about 4.4 GiB under its 8Gi memory limit; a
 	// coordinator waiting on its own children gives its slot back but stays resident, so
 	// processes can sit above six. The credential proxy at its default 2Gi memory limit
-	// admits 10 brokered commands at once, held to 8 by its slot cap, which the stall
-	// watch's and cluster-agent reconcile's four-wide listings share. Per-install model
-	// rate limits are not measured: a small quota may see 429s at 6, so lower this if
+	// admits 10 brokered commands at once, held to 8 by its small/default slot cap, which
+	// the stall watch's and cluster-agent reconcile's four-wide listings share. Per-install
+	// model rate limits are not measured: a small quota may see 429s at 6, so lower this if
 	// worker logs show them.
 	//
 	// Set it higher once a deployment has measured its own worker footprint and model
-	// quota. The credential proxy sets the ceiling on brokered commands: its default 2Gi
-	// already admits more than its slot cap of 8, so up to about eight workers' worth of
-	// commands fit at the defaults, fewer while the listings above run. Past that the
-	// slot cap binds, and no CR field moves it, so raising the memory limit in
-	// spec.deployment.credentialProxy.resources does not help: a command beyond eight
-	// waits up to 60 s for a slot and is then refused busy. Keep that limit at 2Gi or
-	// more, since below it the memory budget (176 MiB per command after the 192 MiB
-	// resident reserve) binds first. Set it to 1 to serialise all delegated work. When
-	// quota rather than memory binds, note the related failure mode: workers that exhaust their retry
-	// budget exit without calling a terminal kanban tool, and the dispatcher reports that
-	// as a "protocol violation" rather than as the quota exhaustion it actually is.
+	// quota. The credential proxy sets the ceiling on brokered commands: its small/default
+	// 2Gi already admits more than its slot cap of 8, so up to about eight workers' worth
+	// of commands fit at the defaults, fewer while the listings above run. Past that the
+	// slot cap binds (8 on fixed profiles and default, stepping 8/12/16 across
+	// small/medium/fleet under spec.deployment.sizingProfile: auto); raising only the
+	// proxy memory limit in spec.deployment.credentialProxy.resources without enabling
+	// auto does not raise the slot cap, and a command beyond the cap waits up to 60 s for
+	// a slot and is then refused busy. Keep that limit at 2Gi or more, since below it the memory budget
+	// (176 MiB per command after the 192 MiB resident reserve) binds first. Set it to 1 to
+	// serialise all delegated work. When quota rather than memory binds, note the related
+	// failure mode: workers that exhaust their retry budget exit without calling a terminal
+	// kanban tool, and the dispatcher reports that as a "protocol violation" rather than
+	// as the quota exhaustion it actually is.
 	// +kubebuilder:validation:Minimum=1
 	// +optional
 	MaxInProgress *int `json:"maxInProgress,omitempty"`
@@ -1122,6 +1158,31 @@ type TuningSpec struct {
 	// +optional
 	MaxSessions *int `json:"maxSessions,omitempty"`
 
+	// SessionIdleMinutes is how long a session pod is kept after the last
+	// message in its conversation before the gateway reaps it (A2A_IDLE_TTL).
+	// A running task always keeps its pod, and the next message after a reap
+	// gets a new pod with the conversation's history. Unset, the gateway's
+	// default of 30 applies. It also bounds how long a Slack thread stays live
+	// without a fresh mention after its last task. A session pod also ends at
+	// its 4-hour maximum lifetime, so above 240 the value only lengthens that
+	// Slack thread liveness.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=10080
+	// +optional
+	SessionIdleMinutes *int32 `json:"sessionIdleMinutes,omitempty"`
+
+	// DMSessionIdleMinutes replaces SessionIdleMinutes for a DM conversation
+	// with one message so far (A2A_DM_IDLE_TTL): most DMs are a single
+	// question, and a session pod held for the full idle time after its answer
+	// takes a slot of maxSessions. A delegation the pod makes to answer doesn't
+	// count as a message. A second message puts the conversation back
+	// on SessionIdleMinutes. Unset, the gateway's default of 5 applies. A
+	// value above SessionIdleMinutes has no effect beyond it.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=10080
+	// +optional
+	DMSessionIdleMinutes *int32 `json:"dmSessionIdleMinutes,omitempty"`
+
 	// SessionResources are the A2A session pods' CPU and memory requests and
 	// limits (#2371). Each of requests.cpu, requests.memory, limits.cpu and
 	// limits.memory is this field's if set to a positive quantity, else its
@@ -1163,11 +1224,39 @@ type TuningSpec struct {
 	// and keeps its history, and on any bus a new value on the
 	// kubeagents.x-k8s.io/bus-reshape annotation recreates it at the
 	// rendered width. On an existing install, until the operator has read the bus's
-	// width once, the provision Job waits. On `platform` none of this
-	// applies.
+	// width once, the provision Job waits. On the session route the session
+	// pods also get the read-only cluster view by default; the operator's
+	// A2A_SESSION_CLUSTER_VIEW overrides it ("false" keeps it off). On
+	// `platform` none of this applies.
 	// +kubebuilder:validation:Enum=session;platform
 	// +optional
 	DefaultRoute *string `json:"defaultRoute,omitempty"`
+
+	// WarmSessions is how many warm A2A session pods the gateway keeps ready
+	// on the session route, so a new conversation's first turn is handed a
+	// running pod instead of waiting for one to be scheduled and its image
+	// pulled. Unset means 1. Each warm pod holds one session pod's requests
+	// while it waits (sessionResources: 150m CPU and 320Mi by default, billed
+	// on Autopilot, where without Pod bursting the per-Pod minimum of 250m and
+	// 512Mi applies), so the default costs one session pod's requests per
+	// install; 0 turns the pool off.
+	//
+	// A warm pod becomes the conversation's session pod as it is, with exactly
+	// the identity and reach a freshly started one would have; one unclaimed
+	// for 25 minutes is replaced. The pool never takes the session cap's last
+	// slot: it keeps at most the effective cap less one (none below a cap of
+	// 2), and fewer while live conversations fill the cap. Each warm pod
+	// takes one TASKS consumer and one pod in the session ResourceQuota, and
+	// only consumers the session cap leaves spare: a TASKS stream with none
+	// spare runs without a warm pod (status.effectiveWarmSessions) rather
+	// than losing a session, and a new stream is created with room for
+	// them. On the platform route, which an unset defaultRoute means, no
+	// warm pod runs and nothing is rendered for one. A change rolls the
+	// gateway on the session route.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	WarmSessions *int `json:"warmSessions,omitempty"`
 
 	// BusReplicas is how many NATS servers run the A2A bus,
 	// and so how many copies JetStream keeps of every stream and bucket: 3
@@ -1279,12 +1368,18 @@ type ProfileTuning struct {
 	MaxTaskDeadlineSeconds *int `json:"maxTaskDeadlineSeconds,omitempty"`
 
 	// WarmReplicas is how many warm worker pods each interactive (profile,
-	// tier) keeps running. Absent means DefaultProfileWarmReplicas.
+	// tier) keeps running, on any route. Absent means the profile's
+	// concurrency on the session route (held to the ceiling and to 100),
+	// and DefaultProfileWarmReplicas otherwise.
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=100
 	// +optional
 	WarmReplicas *int `json:"warmReplicas,omitempty"`
 }
+
+// DefaultWarmSessions is spec.harness.tuning.warmSessions when it is absent:
+// one warm session pod.
+const DefaultWarmSessions = 1
 
 // DefaultBusReplicas is the NATS server count of a new bus when
 // spec.harness.tuning.busReplicas is absent: a three-server cluster with R3
@@ -1300,6 +1395,10 @@ const (
 	DefaultRouteSession  = "session"
 	DefaultRoutePlatform = "platform"
 )
+
+// MaxProfileWarmReplicas is ProfileTuning.WarmReplicas' maximum, which the
+// session route's default also holds to.
+const MaxProfileWarmReplicas = 100
 
 // MaxProfileCeiling is ProfileTuning.Ceiling's maximum, which the ceiling
 // also holds to when it defaults to maxInProgress.
@@ -1646,33 +1745,35 @@ type DeploymentSpec struct {
 	// 4Gi. "fleet" raises the broker to 4 CPU and 8Gi requests with 8 CPU and
 	// 8Gi limits and the 8Gi ephemeral-storage limit, the sidecar's memory
 	// limit to 8Gi and the shell's to 4Gi. "auto" promotes the tier from the
-	// cluster count the operator polls into status.usage, the larger of
+	// cluster count the operator polls into status.usage (the larger of
 	// clustersRegistered and clustersMonitored: medium at 10 clusters, fleet
-	// at 25. It continues from the tier status.effectiveSizingTier holds,
-	// which is small on a CR that never named a tier and the explicit tier
-	// on one that did; set small first to restart it from small. A promotion
-	// is upward only, latched in that status field, so a count that falls
-	// never lowers the tier; and before each step up the operator checks
-	// every ResourceQuota in the namespace that counts these pods for the
-	// cpu, memory and ephemeral-storage the step adds, and every LimitRange
-	// max, min and maxLimitRequestRatio in the namespace against the three
-	// containers' figures at the higher row, per container and summed per
-	// pod, takes the highest tier both admit (the running one when they
-	// admit none) and sets the
-	// SizingCappedByQuota condition for the step refused, naming the quota
-	// or the LimitRange, rather than rolling out pods admission would refuse.
-	// A pod the namespace admits between that check and the recreated
-	// broker's admission can take the room the check found; a step whose
-	// pod a quota then refuses is stepped back one tier, the condition
-	// naming the quota and admission's message.
-	// The check reads namespaced admission, not node capacity: on GKE
-	// Standard the medium and fleet rows' broker requests (1 and 4 CPU) have
-	// to fit on one node before the recreated broker can start, so a Standard
-	// pool needs nodes that fit the fleet row's 4 CPU request (e2-standard-8
-	// or larger) before the count reaches 25 under auto. An
-	// explicit tier is applied as written, without either check. The agent
-	// container's own resources are not part of a profile. A change of tier
-	// recreates the proxy pod once and rolls the gateway and the shell pod.
+	// at 25) and proactively from sustained utilization (>= 75% of the current
+	// tier's capacity for 5m across PodMetrics CPU/memory or credential-proxy
+	// slot/budget/cgroup metrics). Under "auto" the tier can also step down one
+	// tier at a time (never below the cluster-count floor) when all scaled
+	// dimensions stay <= 55% of the lower tier's capacity for 25m after a 30m
+	// transition cooldown. It continues from the tier
+	// status.effectiveSizingTier holds, which is small on a CR that never named
+	// a tier and the explicit tier on one that did; set small first to restart
+	// it from small. Before each tier transition the operator checks every ResourceQuota
+	// in the namespace that counts these pods (including surge room for the
+	// credential-proxy RollingUpdate replacement alongside the running pod) and
+	// every LimitRange max, min and maxLimitRequestRatio in the namespace
+	// against the three containers' figures at the candidate row, per container
+	// and summed per pod, takes the highest tier both admit on step-up (or stays
+	// on the running one when they admit none) and sets the SizingCappedByQuota condition for the
+	// step refused, naming the quota, LimitRange, or pending surge capacity. If
+	// a surge pod stays unschedulable past the warm timeout or is refused by
+	// admission, the operator rolls back to the active running tier without
+	// terminating the healthy active broker. An explicit tier ("small", "medium",
+	// "fleet") or unset default renders credential-proxy with Recreate and is
+	// applied as written, without either check. The agent container's own
+	// resources are not part of a profile. Under "auto", a change of tier rolls
+	// credential-proxy in-cluster with active-standby maxSurge 1 / maxUnavailable 0
+	// handoff (after one Recreate hop on upgrade from a pre-standby pod) and
+	// restarts the gateway (every tier change) and the shell pod (on fleet
+	// transitions only), while fixed-2Gi credential-proxy-exec pods keep their
+	// 8-slot cap unchanged.
 	// +kubebuilder:validation:Enum=small;medium;fleet;auto
 	// +optional
 	SizingProfile string `json:"sizingProfile,omitempty"`
@@ -1712,10 +1813,11 @@ type CredentialProxySpec struct {
 	// their number: the broker charges each command about 128Mi, the size of
 	// a listing of a small cluster, and a kubectl listing thousands of objects
 	// holds several hundred Mi on its own, so size the limit to the largest
-	// listing the fleet produces for every command that runs at once (eight
-	// at the slot cap) plus the 192Mi resident reserve for the broker and
-	// Envoy; the broker's child peak and memory high-water series give the
-	// figure.
+	// listing the fleet produces for every command that runs at once (8 on
+	// fixed/default profiles, or 8/12/16 across small/medium/fleet under
+	// sizingProfile: auto) plus the 192Mi resident reserve
+	// for the broker and Envoy; the broker's child peak and memory high-water
+	// series give the figure.
 	// Only cpu, memory and ephemeral-storage
 	// are accepted, the quantities the container declares. The operator
 	// refuses a memory limit below what admits two commands at once, a request
@@ -1724,7 +1826,8 @@ type CredentialProxySpec struct {
 	// one that was valid, renders the proxy Deployment at the sizing
 	// profile's row (the operator's defaults under small), not at the last
 	// accepted override, until it is corrected,
-	// which on the proxy's Recreate Deployment restarts the proxy once; the
+	// which rolls the proxy Deployment once (active-standby RollingUpdate under
+	// sizingProfile: auto in-cluster, or Recreate otherwise); the
 	// operator reports Degraded with reason InvalidCredentialProxyResources
 	// when no higher-ranked Degraded cause is present, the agent staying
 	// Ready, whether or not the validating webhook is enabled. Where the
@@ -2791,6 +2894,93 @@ type AgentSpec struct {
 	// NetworkPolicy configures the operator-generated egress NetworkPolicy.
 	// +optional
 	NetworkPolicy *NetworkPolicySpec `json:"networkPolicy,omitempty"`
+
+	// Proxy is the outbound HTTP proxy for the requests that leave the cluster.
+	// +optional
+	Proxy *ProxySpec `json:"proxy,omitempty"`
+}
+
+// ProxySpec is the install's outbound HTTP proxy. The operator sets the proxy
+// variables (HTTP_PROXY, HTTPS_PROXY, NO_PROXY and their lowercase forms) on
+// the credential broker, the A2A gateway and the Teams inbound receiver, and
+// the chart sets them on LiteLLM. The agent container gets none. Egress is
+// added to the egress policies of the A2A gateway, the Teams inbound receiver
+// and LiteLLM, so a pod that is told to use the proxy can also reach it; the
+// broker's policy limits no egress. With a proxy set here, literal proxy
+// entries in spec.deployment.env reach neither the broker nor the gateway.
+// +kubebuilder:validation:XValidation:rule="has(self.httpProxy) || has(self.httpsProxy)",message="spec.proxy names no proxy: set httpsProxy, httpProxy or both"
+// +kubebuilder:validation:XValidation:rule="!has(self.caBundleRef) || has(self.httpsProxy)",message="spec.proxy.caBundleRef needs spec.proxy.httpsProxy: the bundle is for a proxy that re-signs HTTPS"
+type ProxySpec struct {
+	// HTTPProxy is the proxy for plain HTTP requests, as HTTP_PROXY takes it:
+	// a URL with a host and no path, such as http://proxy.corp.example:3128.
+	// The host is a name, an IPv4 address or a bracketed IPv6 address. It
+	// carries no credentials: the value is written into pod specs, which
+	// are readable far more widely than a Secret.
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern=`^https?://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.?|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?/?$`
+	// +optional
+	HTTPProxy string `json:"httpProxy,omitempty"`
+
+	// HTTPSProxy is the proxy for HTTPS requests, as HTTPS_PROXY takes it, in
+	// the same form as HTTPProxy.
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern=`^https?://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.?|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?/?$`
+	// +optional
+	HTTPSProxy string `json:"httpsProxy,omitempty"`
+
+	// NoProxy lists further hosts that bypass the proxy: a host name, a domain
+	// suffix with a leading dot, an IP address or a CIDR block. The operator
+	// always bypasses localhost, names ending in .svc or .cluster.local, the
+	// metadata server and the Kubernetes API's Service address; this adds to
+	// that list. An in-cluster host written as <svc> or <svc>.<ns> matches
+	// none of those and belongs here.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=253
+	// +kubebuilder:validation:items:Pattern=`^[A-Za-z0-9.*:/_\[\]-]+$`
+	// +optional
+	NoProxy []string `json:"noProxy,omitempty"`
+
+	// Egress says where the proxy listens, as CIDR-and-port rules in the form
+	// spec.networkPolicy.additionalEgress takes and with the same checks. A
+	// NetworkPolicy cannot name a host, so a proxy on a private address is
+	// unreachable from the pods' egress policies until its address is listed
+	// here. A proxy on a public address and port 443 needs none.
+	// +kubebuilder:validation:MaxItems=8
+	// +optional
+	Egress []EgressRule `json:"egress,omitempty"`
+
+	// CABundleRef names the CA certificates of a proxy that re-signs HTTPS.
+	// The credential broker, the A2A gateway and the Teams inbound receiver
+	// trust them beside the public CAs for every request they make out of the
+	// cluster, and the chart does the same for LiteLLM. The agent container
+	// gets nothing. It needs httpsProxy.
+	// +optional
+	CABundleRef *ProxyCABundleRef `json:"caBundleRef,omitempty"`
+}
+
+// ProxyCABundleRef names the Secret key that holds the CA certificates of a
+// proxy that re-signs HTTPS. Whoever holds the private key of a CA in it can
+// answer for any host to the pods that trust it. A CA certificate is public,
+// but it is kept in a Secret for its integrity, as ForgeCABundleRef's is:
+// changing it then needs the same rights as changing the token Secrets.
+//
+// The key rule is ForgeCABundleRef's.
+// +kubebuilder:validation:XValidation:rule="!has(self.key) || !(self.key == '.' || self.key.startsWith('..'))",message="caBundleRef.key may not be . or start with .."
+type ProxyCABundleRef struct {
+	// Name is the Secret's name, in the PlatformAgent's namespace: a
+	// lowercase DNS subdomain.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	Name string `json:"name"`
+
+	// Key is the Secret key that holds the PEM certificates. Defaults to
+	// "ca.crt".
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[-._a-zA-Z0-9]+$`
+	// +kubebuilder:default="ca.crt"
+	// +optional
+	Key string `json:"key,omitempty"`
 }
 
 type DeploymentStatus struct {
@@ -2954,14 +3144,23 @@ type AgentStatus struct {
 	// EffectiveSizingTier is the sizing tier the operator last rendered the
 	// credential proxy, the agent-api-auth sidecar and the shell container at:
 	// "small", "medium" or "fleet". Under spec.deployment.sizingProfile "auto"
-	// it is also the latch: the tier rises from the value here with the
-	// cluster count, is stepped back one tier when admission refuses the pod
-	// a step recreated (the SizingCappedByQuota condition beside it says
-	// which quota), and a recreated CR starts again at small. Under an
-	// explicit profile it repeats that profile. Absent before the first pass
-	// that resolved it.
+	// it holds the current live tier: promoted proactively by sustained
+	// utilization (>= 75% for 5m) or cluster count (10 / 25), stepped down one
+	// tier when all dimensions stay <= 55% of the lower tier for 25m (never
+	// below the cluster-count floor, subject to a 30m cooldown), and rolled
+	// back when admission or node capacity cannot schedule the replacement pod
+	// (the SizingCappedByQuota condition beside it says why). Under an explicit
+	// profile it repeats that profile. Absent before the first pass that
+	// resolved it.
 	// +optional
 	EffectiveSizingTier string `json:"effectiveSizingTier,omitempty"`
+
+	// Sizing reports proactive utilization-driven auto-sizing telemetry,
+	// soak timestamps, and the current trigger beside EffectiveSizingTier.
+	// Absent until the first reconcile under a CRD carrying the field, and
+	// while the served CRD predates it.
+	// +optional
+	Sizing *SizingStatus `json:"sizing,omitempty"`
 
 	// DeploymentStatus tracks the state of the underlying compute.
 	// +optional
@@ -3075,6 +3274,98 @@ type AgentStatus struct {
 	// field means, a value an earlier opt-in left is cleared.
 	// +optional
 	EffectiveSessionCap *int `json:"effectiveSessionCap,omitempty"`
+
+	// EffectiveWarmSessions is how many warm session pods the operator
+	// renders on the session route: spec.harness.tuning.warmSessions,
+	// bounded by the effective session cap less one and by the TASKS
+	// consumers the cap leaves spare. Warm pods use only spare consumers,
+	// so a stream with none spare runs without one rather than losing a
+	// session. Written with effectiveSessionCap, from the same reading.
+	// Under a served CRD that drops this field no warm pod runs until the
+	// CRD is updated.
+	// +optional
+	EffectiveWarmSessions *int `json:"effectiveWarmSessions,omitempty"`
+	// InferenceKeys records the inference gateway key Secrets the operator
+	// created. Absent until it creates one, and while the served CRD predates
+	// the field, in which case the operator creates none.
+	// +optional
+	InferenceKeys *InferenceKeysStatus `json:"inferenceKeys,omitempty"`
+}
+
+// InferenceKeysStatus records the inference gateway caller-key Secrets, the
+// probe key Secret and the litellm-caller-keys map Secret the operator
+// created, by name and UID. Those names are reserved for the operator: it
+// uses a Secret at one of them only when its UID is the one recorded here,
+// and replaces any other Secret it finds there. It holds no key and no
+// digest.
+type InferenceKeysStatus struct {
+	// SecretUIDs maps each such Secret's name to the UID it was created with.
+	// A tier key's Secret is in the profile namespace; every other one is in
+	// the PlatformAgent's namespace.
+	// +optional
+	SecretUIDs map[string]string `json:"secretUIDs,omitempty"`
+	// TierUnboundAt maps a tier whose key Secret is recorded to when the
+	// operator first found no bound profile listing it. While the applied
+	// dispatch config still lists such a tier as live, its key is kept for at
+	// most the drain window from then. An entry goes when a bound profile
+	// lists the tier again, and on the pass after its key is deleted.
+	// +optional
+	TierUnboundAt map[string]metav1.Time `json:"tierUnboundAt,omitempty"`
+}
+
+// SizingStatus reports proactive utilization-driven sizing telemetry and
+// hysteresis soak state alongside status.effectiveSizingTier.
+type SizingStatus struct {
+	// ActiveTier is the tier currently rendered onto the sized workloads
+	// ("small", "medium", or "fleet").
+	// +optional
+	ActiveTier string `json:"activeTier,omitempty"`
+
+	// DesiredTier is the tier currently justified by cluster count and
+	// sustained utilization before any ResourceQuota, LimitRange, or surge
+	// capacity cap.
+	// +optional
+	DesiredTier string `json:"desiredTier,omitempty"`
+
+	// Trigger identifies what drove the current ActiveTier or DesiredTier
+	// decision: "manual", "cluster-count", "utilization", or "both".
+	// +optional
+	Trigger string `json:"trigger,omitempty"`
+
+	// ScaleUpSustainedSince records when a bottleneck dimension first stayed
+	// at or above the step-up utilization threshold (>= 75% of current tier
+	// capacity). Cleared when utilization falls below threshold or after
+	// promotion.
+	// +optional
+	ScaleUpSustainedSince *metav1.Time `json:"scaleUpSustainedSince,omitempty"`
+
+	// ScaleDownSustainedSince records when all dimensions that shrink in the
+	// lower tier first remained at or below the step-down threshold (<= 55%
+	// of the lower tier's capacity). Cleared when utilization rises above the
+	// threshold, at the cluster-count floor, or after demotion.
+	// +optional
+	ScaleDownSustainedSince *metav1.Time `json:"scaleDownSustainedSince,omitempty"`
+
+	// LastTransitionTime records when EffectiveSizingTier last changed, used to
+	// enforce the step-down cooldown window.
+	// +optional
+	LastTransitionTime *metav1.Time `json:"lastTransitionTime,omitempty"`
+
+	// LastObservedPeakPct is the highest utilization percentage (0-100+) seen
+	// across the sized workloads on the latest sample.
+	// +optional
+	LastObservedPeakPct *int32 `json:"lastObservedPeakPct,omitempty"`
+
+	// LastObservedDimension names the bottleneck dimension for
+	// LastObservedPeakPct (for example "memory", "cpu", "slots",
+	// "child_memory", "cgroup_memory", or "watermark").
+	// +optional
+	LastObservedDimension string `json:"lastObservedDimension,omitempty"`
+
+	// LastObservedWorkload names the workload owning LastObservedDimension
+	// (for example "credential-proxy", "agent-api-auth", or "shell").
+	// +optional
+	LastObservedWorkload string `json:"lastObservedWorkload,omitempty"`
 }
 
 // BusMigrationRetry is one retry of a Failed bus migration run: when it was
@@ -3539,7 +3830,8 @@ type AgentUsageStatus struct {
 	// person's last message ages out of the window. A 0 is a reading. Absent
 	// until the first reading, after two polls in a row without one, while a
 	// chat platform the install enables is served through Hermes (Microsoft
-	// Teams, unless the operator arms the gateway's Teams backend), and
+	// Teams on the Hermes path: spec.integration.teams.backend: hermes, or the
+	// operator's A2A_TEAMS_BACKEND=false with no backend named), and
 	// while the served CRD
 	// predates the field. Moves neither LastActiveTime nor
 	// LastHumanActiveTime.
@@ -3938,4 +4230,18 @@ type ManagedRepoEntry struct {
 	// docs/designs/version-control-support.md §6.
 	Type string `json:"type"`
 	URL  string `json:"url"`
+}
+
+// SessionWorkerSpec configures the session pods the A2A gateway spawns.
+type SessionWorkerSpec struct {
+	// Type is the harness the session worker image runs. Absent is
+	// claude-code. The operator passes it to the gateway as
+	// A2A_SESSION_HARNESS, only when it is set, and the gateway passes it
+	// to each session pod as A2A_HARNESS, which the worker adapter's
+	// harness selector reads. It is pod configuration only: no route, bus
+	// subject or permission depends on it. claude-code is the only value
+	// accepted today.
+	// +kubebuilder:validation:Enum=claude-code
+	// +optional
+	Type string `json:"type,omitempty"`
 }

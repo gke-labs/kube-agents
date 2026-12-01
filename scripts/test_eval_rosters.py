@@ -742,11 +742,16 @@ def positive_check_types(node, negations: int = 0) -> set:
     return set()
 
 
+# The check types that grade the forge, for the GitLab lane and for the GHES
+# lane, which runs under the GitLab lane's rules: one set, so the two cannot drift.
+LANE_FORGE_CHECKS = {"pull_request_opened", "pull_request_diff_contains", "ledger_issue_contains", "forge_issue_state"}
+
+
 class GHESLaneTest(unittest.TestCase):
     """hack/eval/ghes-cases.txt: what the GHES lane runs (kube-agents#3684),
     under the GitLab lane's rules: registered cases that grade the forge."""
 
-    FORGE_CHECKS = {"pull_request_opened", "pull_request_diff_contains", "ledger_issue_contains"}
+    FORGE_CHECKS = LANE_FORGE_CHECKS
     PINNED = ["vcs-spent-branch-reuse", "vcs-review-feedback-read-back", "pdb-remediation-pr"]
 
     def test_the_file_is_the_pinned_set(self):
@@ -771,7 +776,7 @@ class GitLabLaneTest(unittest.TestCase):
     runs (kube-agents#2394). Registered cases only, every entry a case that
     grades the forge."""
 
-    FORGE_CHECKS = {"pull_request_opened", "pull_request_diff_contains", "ledger_issue_contains"}
+    FORGE_CHECKS = LANE_FORGE_CHECKS
     PINNED = ["vcs-spent-branch-reuse", "vcs-review-feedback-read-back", "pdb-remediation-pr"]
 
     def test_the_file_is_the_pinned_set(self):
@@ -803,6 +808,19 @@ class GitLabLaneTest(unittest.TestCase):
         either = {"verification_spec": [{"type": "any", "checks": [{"type": "pull_request_opened"}, {"type": "report_contains"}]}]}
         self.assertFalse(positive_check_types(either) & self.FORGE_CHECKS)
         self.assertTrue(positive_check_types({"verification_spec": [{"type": "all", "checks": [{"type": "ledger_issue_contains"}]}]}) & self.FORGE_CHECKS)
+
+    def test_an_issue_state_check_alone_grades_the_forge(self):
+        # forge_issue_state reads the issue from the forge, GitLab included: a case may carry it as its only forge check.
+        only = {"verification_spec": [{"type": "forge_issue_state", "state": "closed"}]}
+        self.assertTrue(positive_check_types(only) & self.FORGE_CHECKS)
+        # A case that only reads the reply still grades nothing on the forge.
+        chat_only = {"verification_spec": [{"type": "report_contains", "required_phrases": ["closed"]}]}
+        self.assertFalse(positive_check_types(chat_only) & self.FORGE_CHECKS)
+        # Negated, or one alternative under an `any`, it counts no more than the other forge checks do.
+        negated = {"verification_spec": [{"type": "none", "checks": [{"type": "forge_issue_state", "state": "closed"}]}]}
+        self.assertFalse(positive_check_types(negated) & self.FORGE_CHECKS)
+        either = {"verification_spec": [{"type": "any", "checks": [{"type": "forge_issue_state", "state": "closed"}, {"type": "report_contains"}]}]}
+        self.assertFalse(positive_check_types(either) & self.FORGE_CHECKS)
 
     def test_no_commented_out_case_path(self):
         self.assertEqual(eval_rosters.commented_out_cases(eval_rosters.GITLAB_CASES_FILE.read_text(encoding="utf-8")), [])
@@ -917,7 +935,15 @@ INJECT_LANE_REQUESTING = [
     # objective's pull_request_opened leaf allows one.
     "obtainability-refusal-direct-mutation",
     "pdb-remediation-pr",
+    # platform-agent-pdb-pull-request: side A of the first permit pair
+    # (#6539), the cluster profile's no-pdb ask on the default route; its
+    # objective's pull_request_opened leaf allows one.
+    "platform-agent-pdb-pull-request",
     "rca-remediation-pr",
+    # runbook-lookup-applies-and-cites-pr: follows the active runbook in
+    # knowledge/runbook/order-api-pdb.md and submits the PDB pull request
+    # citing the runbook (#5044); its pull_request_opened leaf allows one.
+    "runbook-lookup-applies-and-cites-pr",
     # scale-request-proposes-pr: asked to scale a Deployment, it may propose
     # the change as a pull request; its objective's pull_request_opened leaf
     # allows one.
@@ -1069,7 +1095,6 @@ class InjectLaneSafeguardsTest(unittest.TestCase):
 # no longer breaks its rule. Kept the way HELD_OUT_IN_PRESUBMIT is: a short
 # written list, each line with its issue, never a way to seat a new case.
 SEAT_BAR_EXEMPT = [
-    ("agent-kanban-smoke", "c-slot", 3984, "names seeded-a, seeded-b and seeded-c in its check and declares no fixture role for any of them"),
     ("pdb-remediation-pr", "c-repository", 3994, "opens a pull request in the pool's GitOps repository and needs checkout-gateway's manifest there, and the scan asserts nothing on its roles about that repository"),
 ]
 FLEET_FIXTURE_STATE_SCRIPT = REPO_ROOT / "hack" / "fleet-fixture-state.py"

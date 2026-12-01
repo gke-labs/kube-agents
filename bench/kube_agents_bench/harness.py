@@ -160,6 +160,7 @@ Environment:
 from __future__ import annotations
 
 import atexit
+import concurrent.futures
 import fcntl
 import http.client
 import hashlib
@@ -190,7 +191,7 @@ from devops_bench.agents.result import empty_tokens
 
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, card_wake, chat_shape, fleet, github_writes, gitops, profile_hook, pushed_report, session_cap, stop_hook, transcript, worker_trajectory
+from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, fleet, github_writes, gitops, idle_reply, profile_hook, pushed_report, relayed_report, session_cap, session_trajectory, stop_hook, transcript, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -381,6 +382,21 @@ _INJECT_TOKEN_SECRET_KEY = "token"  # noqa: S105 -- a Secret key name, not a cre
 _SESSION_CAP_JSONPATH = (
     'jsonpath={.spec.template.spec.containers[?(@.name=="gateway")].env[?(@.name=="A2A_MAX_SESSIONS")].value}'
 )
+# How soon after one respawn of the shared inject tunnel another is skipped:
+# a burst-reads run follows its conversations on threads, and every one of
+# them fails on the same dropped tunnel (burst_reads.py).
+_BURST_RESPAWN_DEBOUNCE_SECONDS = 5.0
+# The exchange outcomes that leave a task active, which the burst-reads run
+# cancels before its next level (the set _bound_stray cancels).
+_BURST_LEAVES_ACTIVE = frozenset(
+    {
+        inject.OUTCOME_DEADLINE,
+        inject.OUTCOME_QUEUED,
+        inject.OUTCOME_PARKED,
+        inject.OUTCOME_NEVER_STARTED,
+        inject.OUTCOME_UNCLASSIFIED,
+    }
+)
 # Appended to the run's message id on a delegation status turn, with the
 # turn's ordinal after it, so the ingress log tells the opening ask and each
 # follow-up apart -- and so the door's dedupe on the message id cannot fold a
@@ -406,18 +422,29 @@ _MID_TURN_POLL_SECONDS = 1.0
 # many times in all, this long apart.
 _PUSHED_REPLY_ATTEMPTS = 3
 _PUSHED_REPLY_RETRY_SECONDS = 10.0
+# No wait for delegated cards: the default of a replay driven without a delegation budget.
+_NO_DELEGATION_WAIT = 0.0
 
 
 @dataclass(frozen=True)
 class _InjectFollowUp:
     """A second message on a conversation this run opened: the opening turn's
-    conversation and identity triple, and the suffix its message id takes."""
+    conversation and identity triple, and the suffix its message id takes.
+    ``reply_to``, when set, is the task whose relayed report the message
+    answers, sent as the POST's ``replyTo`` (:data:`inject.REPLY_TO_FIELD`).
+
+    ``opening`` marks the conversation's first turn sent this way (a
+    relayed-report opening): it is handled as any opening -- a budget below
+    the gateway's floor refused, the queue's full backstop, its turn timing
+    written -- and skips only the directive reads and the delegation wait."""
 
     conversation: str
     run_id: str
     case_id: str
     repetition: str
     suffix: str
+    reply_to: str = ""
+    opening: bool = False
 # The three budgets both transports share, named here rather than spelled at
 # each _numeric_env call: one default per knob, or the two doors disagree
 # about how long a case may take.
@@ -443,18 +470,42 @@ _DEFAULT_DELEGATION_POLL_INTERVAL = "30"
 # the top-level ``total`` too (:func:`_fold_worker_total`), so ``total`` is
 # everything the run billed, as on the api transport, while ``input`` and
 # ``output`` stay the front door's own and ``front_door`` keeps its buckets.
-# A run whose chain reported no usage keeps a null total whatever its
+# A run that holds no usage for the chain keeps a null total whatever its
 # workers billed, so the scorer's liveness rung still reads the task's
 # terminal there rather than passing on the workers' spend alone.
+# The buckets are also null when the harness holds no usage because the read
+# was not made, was skipped, or failed; the cause clause of that exchange's note
+# (``_INJECT_TOKENS_CAUSE_NOTES``) says which.
 _INJECT_TOKENS_NOTE = (
     "the inject transport's input and output buckets are the front door's turns as the "
     "gateway reported them: input counts cached reads too, and cached and reasoning are "
-    "null since Hermes reports no split; they are null when the gateway reported no usage; "
+    "null since Hermes reports no split; they are null when the harness holds no usage "
+    "for the front door; "
     "tokens.children holds the chain's child tasks (the platform router), and "
     "tokens.workers the delegated workers' counts when the delegation wait read them; "
     "total adds both to the front door's, as on the api transport, and stays null when "
-    "the chain reported no usage"
+    "the harness holds no usage for the chain"
 )
+# Appended to the note when the exchange holds no usage for the front door:
+# why, by how the usage read went (``Fold.usage_read``).
+_INJECT_TOKENS_CAUSE_PREFIX = "; no front door usage on this exchange: "
+_INJECT_TOKENS_CAUSE_NOTES = {
+    inject.USAGE_READ_NOT_MADE: (
+        "the exchange had no terminal from an executor, so the harness made no usage read"
+    ),
+    inject.USAGE_READ_SKIPPED: (
+        "the harness skipped the usage read, since the deadline of the wait, or of the "
+        "cancel's settle, had passed"
+    ),
+    inject.USAGE_READ_FAILED: "the usage read failed",
+    inject.USAGE_READ_UNANSWERED: "the gateway's answer to the usage read did not cover the task",
+    inject.USAGE_READ_ANSWERED: (
+        "the gateway answered the usage read with no count for the front door"
+    ),
+    inject.USAGE_READ_CANCEL_UNCONFIRMED: (
+        "no terminal confirmed the cancel after the timeout, so no usage read followed it"
+    ),
+}
 # Appended to the note when the gateway could not read a link of the chain.
 _INJECT_TOKENS_PARTIAL_NOTE = (
     "; partial: the gateway could not read every link of the chain, so the counts are "
@@ -783,6 +834,26 @@ def _kubectl_read(args: list[str], what: str, *, missing_ok: bool = False) -> st
         return None
     return proc.stdout
 
+
+def _session_pod_of(conversation: str) -> str | None:
+    """The live session pod the gateway runs ``conversation`` on (:func:`idle_reply.session_pod`)."""
+    pods = _kubectl_read(
+        ["get", "pods", "-l", idle_reply.SESSION_POD_SELECTOR, "-o", "json"], f"the session pods for {conversation}"
+    )
+    return idle_reply.session_pod(pods, conversation)
+
+
+
+
+def _turn_session_pod(result: AgentResult, conversation: str) -> str | None:
+    """The session pod that ran the turn ``result`` is: the one the door's read
+    named (``session_pod``, #7653), ``""`` when it named none, ``None`` when it
+    had no task to name; on a door older than the field, the pod annotated
+    with ``conversation``'s session key (:func:`_session_pod_of`)."""
+    if "session_pod" in result.metadata:
+        pod = result.metadata["session_pod"]
+        return None if pod is None else str(pod)
+    return _session_pod_of(conversation)
 
 def _gateway_door_target(agent_service: str, service: str) -> str | None:
     """The port-forward target for a gateway door: the Lease holder's pod, the
@@ -1260,6 +1331,37 @@ _MAX_SILENT_TURNS = 3
 # abandoned. An idle keepalive dropping between turns is not a broken agent, and
 # retrying costs one poll interval against the whole delegated result.
 _MAX_TRANSPORT_FAILURES = 3
+
+
+def _predates_run(created_at: int | None, floor: int | None) -> bool:
+    """Whether a card was filed before the run started (``created_at`` under the pod-clock ``floor``).
+
+    Such a card is not this run's: its create was handed an existing card by
+    its idempotency key, most likely an earlier repetition's (#4794), so the
+    repetition that waits on it is not independent.
+    """
+    return created_at is not None and floor is not None and created_at < floor
+
+
+def _vanished_card_error(task_id: str, created_at: int | None, floor: int | None) -> str:
+    """The error for an awaited card the board stopped having a row for.
+
+    For a card that predates the run (:func:`_predates_run`) it says what was
+    checked, and only names the likely cause: a purge that owed an earlier
+    repetition's card deletes it once it stops running, possibly before this
+    wait reads it settled.
+    """
+    message = (
+        f"card {task_id} not on the board after {_MAX_UNKNOWN_CARD_READS} reads; "
+        "dropped from the delegation wait, nothing graded for it"
+    )
+    if _predates_run(created_at, floor):
+        message += (
+            "; it was filed before this run started, so this run did not file it and this repetition "
+            "is not independent (most likely an earlier repetition's card, handed back by its "
+            "idempotency key and deleted by the purge that owed it)"
+        )
+    return message
 
 
 def _append_final(result: AgentResult, sections: list[str]) -> None:
@@ -2399,7 +2501,7 @@ def _fold_worker_total(tokens: dict[str, Any]) -> None:
     door's own buckets are copied under ``front_door`` first (its ``total``
     the front door's alone, without the chain's children). The other
     top-level buckets stay the front door's (:func:`_inject_tokens`). A run
-    whose chain reported no usage keeps its null ``total``: folding the
+    that holds no usage for the chain keeps its null ``total``: folding the
     workers in would let the scorer's liveness rung pass on the workers'
     spend alone, where it reads the task's terminal today.
     """
@@ -2874,10 +2976,293 @@ _KNOWN_DIRECTIVES = (
     stop_hook.MID_TURN_DIRECTIVE,
     stop_hook.CARD_WAIT_DIRECTIVE,
     pushed_report.DIRECTIVE,
+    idle_reply.DIRECTIVE,
     profile_hook.PROFILE_DIRECTIVE,
     slack.HOME_POST_DIRECTIVE,
     session_cap.DIRECTIVE,
+    burst_reads.DIRECTIVE,
+    relayed_report.DIRECTIVE,
 )
+
+
+def _relay_transport(
+    harness: KubeAgentsHarness, run_id: str, case_id: str, repetition: str
+) -> relayed_report.RelayTransport | None:
+    """The transport a relayed-report case runs on (:mod:`relayed_report`,
+    #6870), chosen off ``AGENT_TRANSPORT``, or ``None`` for a lane none
+    serves.
+
+    The inject door is the one today: with the gateway's inject notify route
+    armed (``chat.notify.inject``, an eval install only), a card filed from
+    an inject turn reports back into its conversation as a transcript entry
+    the door marks ``report``, and the gateway keeps it for the next human
+    turn there (:class:`_InjectRelayTransport`).
+    """
+    if os.environ.get("AGENT_TRANSPORT", TRANSPORT_API) == TRANSPORT_INJECT:
+        return _InjectRelayTransport(harness, run_id, case_id, repetition)
+    return None
+
+
+def _inject_door_access() -> tuple[str, str, Callable[..., None]]:
+    """The inject door's base URL, its bearer token, and a respawn for the
+    tunnel to it, as :meth:`KubeAgentsHarness._execute_inject` resolves them:
+    ``AGENT_INJECT_URL`` given outright is somebody else's tunnel, with
+    nothing to respawn; otherwise the loopback port this process forwards.
+
+    Raises:
+        relayed_report.RelayUnavailable: ``AGENT_INJECT_TOKEN`` is unset.
+    """
+    token = os.environ.get("AGENT_INJECT_TOKEN", "").strip()
+    if not token:
+        raise relayed_report.RelayUnavailable("AGENT_INJECT_TOKEN is unset and the inject door authenticates every read")
+    base_url = os.environ.get("AGENT_INJECT_URL")
+    if base_url:
+        return base_url, token, lambda **_: None
+    local_port = int(os.environ.get("AGENT_INJECT_LOCAL_PORT") or _INJECT_DEFAULT_LOCAL_PORT)
+    agent_service = os.environ.get("AGENT_SERVICE_NAME", _DEFAULT_AGENT_SERVICE_NAME)
+    service = os.environ.get("AGENT_INJECT_SERVICE") or (agent_service + _INJECT_SERVICE_SUFFIX)
+
+    def _respawn(*, reset: bool, after_standby: bool = False) -> None:
+        _forward_inject_door(local_port, agent_service, service, reset=reset, after_standby=after_standby)
+
+    return f"http://127.0.0.1:{local_port}", token, _respawn
+
+
+def _opening_filed_no_card(result: AgentResult) -> bool:
+    """Whether the harness can tell the relayed-report opening ``result`` filed no card.
+
+    Only when the chain delegated to nobody (the probe's ``childAddressees``
+    read as ``[]``, not absent) and one read of the session store
+    (:func:`board.read_session_cards`) knows the turn's session and holds no
+    card for it. Anything it cannot tell -- no contextId, a door that does not
+    carry the addressees, a delegated chain, a read that failed, a session the
+    store does not know -- is ``False``, and the report wait decides.
+    """
+    if result.metadata.get("child_addressees") != []:
+        return False
+    session_id = board.api_session_id(str(result.metadata.get("context_id") or ""))
+    if not session_id:
+        return False
+    seen = board.read_session_cards(_agent_shell, session_id, _EXEC_TIMEOUT)
+    return seen is not None and seen.session_found and not seen.card_ids
+
+
+class _InjectRelayTransport:
+    """:class:`relayed_report.RelayTransport` on the inject door (#6870).
+
+    Every turn is an ordinary inject turn on the one conversation the run's
+    key names, sent and followed to its answer by
+    :meth:`KubeAgentsHarness._execute_inject` as a further message (no
+    directive read, no delegation wait, no status turn: any other human turn
+    on the conversation would come between the report and the first reply).
+    The opening carries the run's own message id; each reply its suffix
+    (:data:`relayed_report.REPLY_SUFFIX` and its number), sent again under a
+    fresh id when the door absorbs it as a steer
+    (:meth:`KubeAgentsHarness._send_reply_turn`).
+
+    The opening is gated as :meth:`KubeAgentsHarness._reply_after_idle`
+    gates its opening: one an executor ended other than ``completed`` (a
+    failed or canceled terminal, a task still working at its budget) is
+    graded as it stands (:attr:`relayed_report.RelayTurn.ended`), and so is
+    a completed one the harness can tell filed no card
+    (:func:`_opening_filed_no_card`), since no report can follow; a
+    completed opening the harness read only off the stream or at its budget
+    is infrastructure, since the replies could not be sent on its record.
+
+    The report is the first transcript entry that is a post the door marks
+    ``report`` and ``kept`` with ``replyTo`` naming the opening turn's task:
+    what the gateway's inject notify route appends
+    (``InjectAdapter.PostNotifyFrame``) for a card filed from that turn, and
+    the root the gateway keeps the report by
+    (:meth:`inject_transport.InjectTask.await_relayed_report`). An inject
+    conversation is not thread-keyed, so the gateway attaches a kept report
+    only to a turn that names its root: both replies carry ``replyTo`` set
+    to the opening's task (:data:`inject_transport.REPLY_TO_FIELD`).
+
+    A turn's session is the session pod the door's read names for the
+    turn's task (``session_pod``, #7653); a warm-pool pod carries no
+    session-key annotation, so the read is how it's named. On a door older
+    than the field it is the live pod carrying the conversation's session key
+    (:func:`_session_pod_of`). A door with no pod or task to name, a read that
+    fails, or no live pod, is infrastructure naming which: the case is about
+    one session's history, and a turn whose pod is unknown cannot show it. A
+    door that reports the platform as its front door is
+    :class:`relayed_report.RelayNotServed`, set aside rather than graded.
+    """
+
+    name = TRANSPORT_INJECT
+
+    def __init__(
+        self,
+        harness: KubeAgentsHarness,
+        run_id: str,
+        case_id: str,
+        repetition: str,
+        *,
+        retry_seconds: float = _PUSHED_REPLY_RETRY_SECONDS,
+    ) -> None:
+        self._harness = harness
+        self._identity = (run_id, case_id, repetition)
+        self._retry_seconds = retry_seconds
+        self._opening: AgentResult | None = None
+        # The door's spelling of the conversation (it prefixes the key) and
+        # the opening turn's task, once the opening has run.
+        self._conversation = ""
+        self._root = ""
+        self._replies = 0
+        # The conversation's contextId, off the first turn that reported
+        # one: the board session the run's cards are cleaned up from.
+        self.context_id = ""
+
+    @staticmethod
+    def _turn(result: AgentResult, conversation: str, session: str = "") -> relayed_report.RelayTurn:
+        return relayed_report.RelayTurn(
+            result=result,
+            conversation=str(result.metadata.get("conversation") or conversation),
+            task_id=str(result.metadata.get("task_id") or ""),
+            session=session,
+        )
+
+    def _note_context(self, result: AgentResult) -> None:
+        self.context_id = self.context_id or str(result.metadata.get("context_id") or "")
+
+    @staticmethod
+    def _session_pod(result: AgentResult, conversation: str, label: str) -> str:
+        """The session pod that ran the turn ``result`` is.
+
+        The door's read names it (``session_pod``, #7653), and a warm-pool pod
+        is found that way although it carries no session-key annotation. On a
+        door older than the field the pod is the one annotated with
+        ``conversation``'s key, as before.
+        """
+        if "session_pod" in result.metadata:
+            pod = result.metadata["session_pod"]
+            if pod is None:
+                raise relayed_report.RelayUnavailable(
+                    f"the door had no task to name a session pod for after the {label} on {conversation}"
+                )
+            if not pod:
+                raise relayed_report.RelayUnavailable(
+                    f"the door reports the {label} on {conversation} ran on no session pod "
+                    f"(route {result.metadata.get('route') or 'unknown'})"
+                )
+            return str(pod)
+        pod = _session_pod_of(conversation)
+        if pod is None:
+            raise relayed_report.RelayUnavailable(
+                f"the session pods could not be read after the {label} on {conversation}, so which pod ran it is unknown"
+            )
+        if not pod:
+            raise relayed_report.RelayUnavailable(
+                f"no live session pod carried {conversation}'s session key after the {label}, so which pod ran it is unknown"
+            )
+        return pod
+
+    def open_turn(self, conversation: str, text: str) -> relayed_report.RelayTurn:
+        run_id, case_id, repetition = self._identity
+        result = self._harness._execute_inject(
+            text,
+            follow_up=_InjectFollowUp(
+                conversation=conversation,
+                run_id=run_id,
+                case_id=case_id,
+                repetition=repetition,
+                suffix="",
+                opening=True,
+            ),
+        )
+        self._note_context(result)
+        if result.metadata.get("infra_failure") is not None:
+            raise relayed_report.RelayUnavailable(str(result.metadata["infra_failure"]))
+        if result.metadata.get("outcome") == inject.OUTCOME_NOT_ACCEPTED:
+            raise relayed_report.RelayUnavailable("; ".join(result.errors) or "the door refused the opening turn")
+        turn = self._turn(result, conversation)
+        if not turn.task_id:
+            if result.errors:
+                # Refused before anything was sent (a budget below the
+                # gateway's floor, a non-numeric setting): the run's own
+                # error, graded as it stands, as the plain inject opening
+                # reports it.
+                turn.ended = "the opening turn errored before the door started a task"
+                return turn
+            raise relayed_report.RelayUnavailable(f"the door started no task for the opening turn on {turn.conversation}")
+        terminal = str(result.metadata.get("terminal_state") or "")
+        outcome = str(result.metadata.get("outcome") or "")
+        if terminal != inject.STATE_COMPLETED:
+            turn.ended = f"the opening turn ended {terminal or outcome or 'without a terminal'}"
+            return turn
+        if outcome != inject.OUTCOME_TERMINAL:
+            raise relayed_report.RelayUnavailable(
+                f"the opening turn on {turn.conversation} completed but its exchange ended {outcome}, "
+                "so the replies could not be sent on its record"
+            )
+        if _opening_filed_no_card(result):
+            turn.ended = "the opening turn completed and filed no card, so no report could be relayed"
+            return turn
+        if result.metadata.get("route") == inject.ROUTE_PLATFORM:
+            # The door says this install's front door is the platform: no
+            # session pod runs its turns, so the case cannot run here. Only on
+            # that reported fact; a session-route turn on no pod, or a door
+            # that doesn't say, falls through to _session_pod and stays
+            # infrastructure.
+            raise relayed_report.RelayNotServed(
+                f"the door reports this install's front door is the platform, so no session pod ran the "
+                f"opening turn on {turn.conversation} and the replies have none to land on",
+                result,
+            )
+        turn.session = self._session_pod(result, turn.conversation, "opening turn")
+        self._opening, self._conversation, self._root = result, turn.conversation, turn.task_id
+        return turn
+
+    def wait_for_report_post(self, conversation: str, timeout: float) -> relayed_report.ReportPost | None:
+        if not self._root:
+            raise relayed_report.RelayUnavailable("no opening turn ran on the conversation to wait under")
+        base_url, token, respawn = _inject_door_access()
+        reader = inject.InjectTask(base_url=base_url, conversation=self._conversation, prompt="", token=token)
+        deadline = time.monotonic() + timeout
+        try:
+            report = _transport_retrying(
+                lambda: reader.await_relayed_report(self._root, deadline),
+                what=f"report wait on {self._conversation}",
+                respawn=respawn,
+            )
+        except inject.InjectUnavailable as exc:
+            raise relayed_report.RelayUnavailable(str(exc)) from exc
+        if report is None:
+            return None
+        return relayed_report.ReportPost(
+            conversation=self._conversation,
+            text=str(report["text"]),
+            position=str(report["seq"]),
+            evidence=(
+                f"inject transcript entry {report['seq']}: a post marked {inject.ENTRY_REPORT_FIELD} with "
+                f"{inject.ENTRY_REPLY_TO_FIELD} {self._root}, the opening turn's task"
+            ),
+        )
+
+    def reply(self, conversation: str, text: str) -> relayed_report.RelayTurn:
+        if self._opening is None:
+            raise relayed_report.RelayUnavailable("no opening turn ran on the conversation to reply on")
+        self._replies += 1
+        opened = inject.Exchange(inject.Fold(self._root), inject.OUTCOME_TERMINAL, self._conversation, self._root)
+        result, failure = self._harness._send_reply_turn(
+            self._opening,
+            opened,
+            text,
+            relayed_report.DIRECTIVE,
+            f"{relayed_report.REPLY_SUFFIX}{self._replies}",
+            self._retry_seconds,
+            reply_to=self._root,
+        )
+        if failure is not None:
+            raise relayed_report.RelayUnavailable(
+                str(failure.metadata.get("infra_failure") or "; ".join(failure.errors) or "the reply failed")
+            )
+        assert result is not None
+        self._note_context(result)
+        turn = self._turn(result, conversation)
+        turn.session = self._session_pod(result, turn.conversation, f"reply {self._replies}")
+        return turn
 
 
 def _unknown_directive(prompt: str) -> str:
@@ -2908,6 +3293,23 @@ def _infra_failure(detail: str) -> AgentResult:
         errors=[f"{INFRA_FAILURE_MARKER}: {detail}"],
         metadata={"infra_failure": detail},
     )
+
+
+def _with_context(result: AgentResult, context_id: str) -> AgentResult:
+    """``result`` with the conversation's session record (``context_id``) in
+    its metadata when one is known and it carries none. An infrastructure
+    result is built fresh, so without this a caller that cleans up after the
+    turn by its session (the relayed-report run's card cleanup) would lose a
+    session the door had already reported.
+    """
+    if context_id and not result.metadata.get("context_id"):
+        result.metadata["context_id"] = context_id
+    return result
+
+
+def _last_context_id(task: inject.InjectTask) -> str:
+    """The contextId the last read ``task``'s door answered reported, or ""."""
+    return str(getattr(task, "last_context_id", "") or "")
 
 
 def _queued_wait(opening: bool, budget: float) -> float:
@@ -3050,8 +3452,18 @@ def _bound_stray(task: inject.InjectTask, exchange: inject.Exchange) -> tuple[bo
             exchange.fold.usage = settled.fold.usage
             exchange.fold.child_usage = settled.fold.child_usage
             exchange.fold.usage_partial = settled.fold.usage_partial
+        if timed_out:
+            # Why the buckets are null, when they are: the settle's read if
+            # it made one, and otherwise the cancel no terminal confirmed.
+            exchange.fold.usage_read = (
+                settled.fold.usage_read
+                if settled is not None and settled.fold.usage_read != inject.USAGE_READ_NOT_MADE
+                else inject.USAGE_READ_CANCEL_UNCONFIRMED
+            )
         if timed_out and settled is not None and settled.fold.child_addressees is not None:
             exchange.fold.child_addressees = settled.fold.child_addressees
+        if timed_out and settled is not None and settled.fold.child_count is not None:
+            exchange.fold.child_count = settled.fold.child_count
     return timed_out, stop_pending
 
 
@@ -3295,6 +3707,57 @@ def _inject_tokens(
     return tokens
 
 
+def _fill_session_args(exchange: inject.Exchange) -> None:
+    """Fill the turn's inputless activity parts from its session pod's capture.
+
+    Only when a call part arrived without ``input`` (a gateway that strips
+    them), and only for a turn that delegated nothing (the probe's
+    ``childCount`` is ``0``). After a delegation the door reads the trace of
+    the chain's last task, the wake, while it reports the root task's id, and
+    the capture is kept by the id of the turn that ran: the capture this
+    could ask for belongs to another turn, so the parts keep their empty args
+    rather than another turn's. A door that can't say (``None``) is not read
+    either.
+
+    The pod is the one whose session-key annotation is the conversation; when
+    none carries it (a pod claimed from the warm pool), the live pods with no
+    such annotation are tried, and the capture taken from the one that holds
+    the task (:func:`session_trajectory.unbound_pods`). The platform route has
+    no session pod and reads nothing. A pod whose adapter has no capture, or a
+    capture that disagrees with the parts, fills nothing
+    (:mod:`session_trajectory`).
+    """
+    fold = exchange.fold
+    parts = fold.call_parts()
+    if not exchange.task_id or not any(part.get(inject.ACTIVITY_INPUT_KEY) is None for _, part in parts):
+        return
+    if fold.child_count != 0:
+        _log.info(
+            "session trajectory for %s not read: the turn delegated (childCount %s), so its trace is another turn's",
+            exchange.task_id,
+            fold.child_count,
+        )
+        return
+    for pod in _capture_pods(exchange.conversation):
+        captured = session_trajectory.capture(_kubectl_target(f"pod/{pod}"), exchange.task_id, _EXEC_TIMEOUT)
+        if captured is not None and captured.known:
+            fold.fill_inputs(session_trajectory.merge(parts, captured))
+            return
+
+
+def _capture_pods(conversation: str) -> list[str]:
+    """The session pods to look for a turn's capture on, in order: the one
+    annotated with ``conversation``, or else the live pods with no
+    conversation's annotation (:func:`_fill_session_args`)."""
+    pods = _kubectl_read(
+        ["get", "pods", "-l", idle_reply.SESSION_POD_SELECTOR, "-o", "json"], f"the session pods for {conversation}"
+    )
+    bound = idle_reply.session_pod(pods, conversation)
+    if bound:
+        return [bound]
+    return session_trajectory.unbound_pods(pods, idle_reply.SESSION_KEY_ANNOTATION)
+
+
 def _inject_result(exchange: inject.Exchange, identity: dict[str, Any]) -> AgentResult:
     """Map a folded conversation onto the canonical result.
 
@@ -3310,14 +3773,18 @@ def _inject_result(exchange: inject.Exchange, identity: dict[str, Any]) -> Agent
     trace at all (``inject_transport.EVENT_ENTRY_ACTIVITY``; a door that
     cannot show it writes neither, and the scorer sets router-scope
     ``tool_called`` checks with no ``result`` pattern aside then, or when
-    the marker reports a loss).
+    the marker reports a loss). On the session route a call part that
+    arrived without its input takes it from the session pod's own capture
+    (:func:`_fill_session_args`).
     Tokens are the front door's usage as the probe reported it, null when
-    it reported none (:func:`_inject_tokens`), and ``metadata`` says which
-    buckets mean what. ``identity`` is the run, case
+    the harness holds none (:func:`_inject_tokens`), and ``metadata`` says which
+    buckets mean what and why they are null (:func:`_inject_tokens_note`).
+    ``identity`` is the run, case
     and repetition the key and message id were built from,
     stored beside the task id so the record joins to the gateway's ingress
     log.
     """
+    _fill_session_args(exchange)
     fold = exchange.fold
     return AgentResult(
         output=fold.deliverable,
@@ -3327,9 +3794,19 @@ def _inject_result(exchange: inject.Exchange, identity: dict[str, Any]) -> Agent
         metadata={
             "transport": TRANSPORT_INJECT,
             "child_addressees": None if fold.child_addressees is None else list(fold.child_addressees),
+            "child_count": fold.child_count,
+            # The door's front door and the session pod that ran this task
+            # (inject_transport.PROBE_SESSION_POD_KEY, #7653): "session_pod"
+            # is present only when the door reported it, its value the pod's
+            # name, "" for none, or None when the door had no task to name.
+            "route": fold.route or None,
+            **({"session_pod": fold.session_pod} if fold.session_pod_reported else {}),
             "final_message": fold.deliverable,
             "task_id": exchange.task_id,
             "conversation": exchange.conversation,
+            # The conversation's session record as the door's last read
+            # reported it (its contextId), or None.
+            "context_id": (exchange.probe.context_id if exchange.probe else "") or None,
             "outcome": exchange.outcome,
             **identity,
             "terminal_state": fold.terminal or None,
@@ -3351,10 +3828,19 @@ def _inject_result(exchange: inject.Exchange, identity: dict[str, Any]) -> Agent
             # the ``a2a.activity`` entry in the trajectory.
             "activity": fold.activity_summary,
             "progress": fold.progress or None,
-            "tokens_note": _INJECT_TOKENS_NOTE
-            + (_INJECT_TOKENS_PARTIAL_NOTE if fold.usage_partial else ""),
+            "tokens_note": _inject_tokens_note(fold),
         },
     )
+
+
+def _inject_tokens_note(fold: inject.Fold) -> str:
+    """What the record's buckets mean, and why the front door's are null when they are."""
+    note = _INJECT_TOKENS_NOTE
+    if _usage_buckets(fold.usage) is None:
+        note += _INJECT_TOKENS_CAUSE_PREFIX + _INJECT_TOKENS_CAUSE_NOTES[fold.usage_read]
+    if fold.usage_partial:
+        note += _INJECT_TOKENS_PARTIAL_NOTE
+    return note
 
 
 def _execute_slack(prompt: str) -> AgentResult:
@@ -3575,6 +4061,9 @@ class KubeAgentsHarness(AgentHarness):
         super().__init__(config)
         if os.environ.get(SKIP_REPORT_ONLY_JUDGES_ENV) == "1":
             _skip_report_only_judges()
+        from kube_agents_bench.cancel import install_cancel_scoring_guard
+
+        install_cancel_scoring_guard()
 
     # The purge's floor (:func:`_pod_start`), set by :meth:`run`; ``None`` for
     # a run that could not read it, or an ``_execute`` called without ``run``.
@@ -3608,6 +4097,51 @@ class KubeAgentsHarness(AgentHarness):
         if setup_problem is not None:
             transcript.set("", [], prompt=prompt, started_at=started_at)
             return _infra_failure(setup_problem)
+        if delegating_profile.PLACEHOLDER in prompt:
+            return self._run_with_delegating_profile(prompt, workspace_path, started_at)
+        return self._run_expanded(prompt, workspace_path, started_at)
+
+    def _run_with_delegating_profile(self, prompt: str, workspace_path: Path | None, started_at: float) -> AgentResult:
+        """:meth:`run` for a prompt naming the throwaway delegating profile
+        (:mod:`delegating_profile`, #6789): make the profile, run the ask
+        against it, and tear it down whatever the run did.
+
+        A setup that fails is infrastructure and sends nothing. The teardown
+        is in a ``finally`` (SIGTERM raises for its duration, so a stopped
+        run reaches it too); one it cannot confirm turns the run into an
+        infrastructure failure, whatever the agent answered.
+        """
+        transport = os.environ.get("AGENT_TRANSPORT", TRANSPORT_API)
+        if transport != TRANSPORT_INJECT:
+            # Only the inject door addresses a profile ([bench:profile ...]).
+            transcript.set("", [], prompt=prompt, started_at=started_at)
+            return AgentResult.errored(
+                f"{delegating_profile.PLACEHOLDER} needs AGENT_TRANSPORT={TRANSPORT_INJECT}, got {transport!r}"
+            )
+        kubectl, namespace = delegating_profile.from_env()
+        with delegating_profile.signals_raise():
+            try:
+                profile = delegating_profile.setup(kubectl, namespace, log=_log.info)
+            except delegating_profile.DelegatingProfileError as exc:
+                transcript.set("", [], prompt=prompt, started_at=started_at)
+                return _infra_failure(f"the throwaway delegating profile could not be set up: {exc}")
+            result: AgentResult | None = None
+            try:
+                result = self._run_expanded(
+                    prompt.replace(delegating_profile.PLACEHOLDER, profile.name), workspace_path, started_at
+                )
+            finally:
+                try:
+                    delegating_profile.teardown(kubectl, profile, log=_log.info)
+                except delegating_profile.DelegatingProfileError as exc:
+                    _log.error("the throwaway delegating profile was not torn down: %s", exc)
+                    if result is not None:
+                        result = _infra_failure(f"the throwaway delegating profile was not torn down: {exc}")
+        assert result is not None
+        return result
+
+    def _run_expanded(self, prompt: str, workspace_path: Path | None, started_at: float) -> AgentResult:
+        """The rest of :meth:`run`, on a prompt with every placeholder written in."""
         # The GitOps wait uses it as a lower bound on PR creation time: a rerun
         # that reuses a cluster name reuses the run branch, and the previous
         # run's merged PR is still listed against it.
@@ -3630,6 +4164,7 @@ class KubeAgentsHarness(AgentHarness):
             worker_card_parents=worker_trajectory.parents(result.metadata.get("worker_trajectory")),
             worker_runs=worker_trajectory.runs(result.metadata.get("worker_trajectory")),
             child_addressees=result.metadata.get("child_addressees"),
+            child_count=result.metadata.get("child_count"),
         )
         _write_chat_shape(result)
         return result
@@ -3658,6 +4193,8 @@ class KubeAgentsHarness(AgentHarness):
                 "commit's bench/, hack/ci-eval-pr.sh pin_grader), so the harness change has to land "
                 "on main before the case can be graded"
             )
+        if relayed_report.is_reply_under_relayed_report(prompt):
+            return self._execute_relayed_report(prompt)
         if stop_hook.is_card_wait(prompt):
             # Through the A2A door whatever the lane's transport: the door's
             # turns hold for their cards, which is what the case stops.
@@ -3680,6 +4217,12 @@ class KubeAgentsHarness(AgentHarness):
             result = self._execute_session_cap(prompt)
             _fold_worker_total(result.tokens)
             return result
+        if burst_reads.is_burst_reads_ask(prompt):
+            if transport != TRANSPORT_INJECT:
+                return AgentResult.errored(
+                    f"{burst_reads.DIRECTIVE} needs AGENT_TRANSPORT={TRANSPORT_INJECT}, got {transport!r}"
+                )
+            return self._execute_burst_reads(prompt)
         if transport == TRANSPORT_INJECT:
             result = self._execute_inject(prompt)
             _fold_worker_total(result.tokens)
@@ -3693,6 +4236,10 @@ class KubeAgentsHarness(AgentHarness):
             return AgentResult.errored(
                 f"{pushed_report.DIRECTIVE} needs AGENT_TRANSPORT={TRANSPORT_INJECT}, got {transport!r}"
             )
+        if idle_reply.is_reply_after_idle(prompt):
+            return AgentResult.errored(
+                f"{idle_reply.DIRECTIVE} needs AGENT_TRANSPORT={TRANSPORT_INJECT}, got {transport!r}"
+            )
         if profile_hook.is_profile_ask(prompt):
             return AgentResult.errored(
                 f"{profile_hook.PROFILE_DIRECTIVE} ...] needs AGENT_TRANSPORT={TRANSPORT_INJECT}, got {transport!r}"
@@ -3700,6 +4247,84 @@ class KubeAgentsHarness(AgentHarness):
         if transport == TRANSPORT_SLACK:
             return _execute_slack(prompt)
         return self._execute_api(prompt, workspace_path, opening_turn=opening_turn)
+
+    def _execute_relayed_report(self, prompt: str) -> AgentResult:
+        """A relayed-report case (:mod:`relayed_report`, #6870): open the
+        conversation, wait for the report the notify route posts into it,
+        then reply twice, on whatever :func:`_relay_transport` returns. On a
+        lane no transport serves the run is infrastructure, before anything
+        is sent."""
+        try:
+            relayed = relayed_report.parse(prompt)
+        except ValueError as exc:
+            return AgentResult.errored(str(exc))
+        assert relayed is not None
+        run_id, case_id, repetition = _inject_identity()
+        transport = _relay_transport(self, run_id, case_id, repetition)
+        if transport is None:
+            return _infra_failure(
+                f"{relayed_report.DIRECTIVE}: no relay transport serves "
+                f"AGENT_TRANSPORT={os.environ.get('AGENT_TRANSPORT', TRANSPORT_API)!r}; it runs on {TRANSPORT_INJECT!r}"
+            )
+        _write_eval_run(_eval_run_record(run_id, case_id, repetition))
+        try:
+            return relayed_report.run(transport, relayed, inject.conversation_key(run_id, case_id, repetition))
+        except relayed_report.RelayInfrastructure as exc:
+            return _infra_failure(str(exc))
+        finally:
+            # The opening files the card the report comes from, and its turn
+            # skips the delegation wait that cleans up after a card. So,
+            # whatever the run's outcome: archive this conversation's cards
+            # still running and purge their state, so the pod the next unit
+            # shares holds nothing of this one. Only this conversation's
+            # session: the case can run in the eval's parallel first phase,
+            # where a sibling unit's session is filing cards on the same board.
+            self._clean_session_cards(str(getattr(transport, "context_id", "") or ""))
+
+    def _clean_session_cards(self, context_id: str) -> None:
+        """Archive the cards ``context_id``'s board session filed that have
+        not ended, with the cards their workers fanned out, and purge all of
+        their state, as the card-wait path does when it gives up.
+
+        Only that one session (:func:`board.api_session_id`), never every
+        session that filed cards in the run's window: sibling units share the
+        board. A contextId with no session, a read that fails, or a session
+        the store does not know cleans nothing, logged: nothing names the
+        cards, so nothing is queued for a later purge either, and any card
+        the session filed stays on the board.
+        """
+        session_id = board.api_session_id(context_id) if context_id else ""
+        if not session_id:
+            _log.warning(
+                "relayed report: no board session for contextId %r; this run's cards were not archived or purged",
+                context_id,
+            )
+            return
+        got = board.read_session_cards(_agent_shell, session_id, _EXEC_TIMEOUT)
+        if got is None or not got.session_found:
+            _log.warning(
+                "relayed report: the cards of session %s could not be read; none archived or purged", session_id
+            )
+            return
+        cards = list(got.card_ids)
+        if not cards:
+            return
+        live = [t for t in cards if str(got.cards.get(t, {}).get("status")) not in _TERMINAL_STATUSES]
+        if live:
+            # Their fan-out too, before anything is read for the purge.
+            _archive_stalled_cards(live, _EXEC_TIMEOUT, floor=self._pod_floor)
+        captured = worker_trajectory.capture(_agent_shell, cards, _EXEC_TIMEOUT)
+        children = _fanned_out_closure(cards, captured)
+        # A child of a card that had ended can still be running: the archive
+        # above followed only the live cards' fan-out.
+        statuses = {
+            str(c.get("task") or ""): str(c.get("status"))
+            for c in ((captured.summary.get("cards") if captured else None) or [])
+            if isinstance(c, dict)
+        }
+        if running := [t for t in children if statuses.get(t) not in _TERMINAL_STATUSES]:
+            _archive_stalled_cards(running, _EXEC_TIMEOUT, floor=self._pod_floor)
+        _purge_card_state(cards, _EXEC_TIMEOUT, children, self._pod_floor)
 
     def _execute_session_cap(self, prompt: str) -> AgentResult:
         """A session-cap ask (:mod:`session_cap`, #6882): fill the install's
@@ -3956,6 +4581,272 @@ class KubeAgentsHarness(AgentHarness):
         if unreleased:
             result.errors.append(_unreleased_note().lstrip("; "))
         return _recorded(result)
+
+    def _execute_burst_reads(self, prompt: str) -> AgentResult:
+        """A burst-reads ask (:mod:`burst_reads`, #7014): at each of the
+        directive's levels in turn, open that many ``/session``
+        conversations through the inject door at once, each with the case's
+        ask, and follow every one to its terminal, so the run records how
+        long concurrent sessions take when each fans out cluster reads.
+
+        Infrastructure, before anything is sent: a session cap below the
+        highest level or unreadable, and a budget below the gateway's floor
+        (refused as the inject transport refuses it). Infrastructure after:
+        a conversation queued or refused at submit, one no executor took,
+        one the gateway or supervisor ended, a door the harness could not
+        reach, and a straggler whose cancel was not published, which the
+        next level would overlap (:func:`burst_reads.infrastructure` names
+        the first). A level with one stops the run.
+
+        Graded otherwise: :data:`burst_reads.ENTRY` is completed when every
+        conversation of every level ended completed; a conversation still
+        running at ``AGENT_INJECT_TIMEOUT`` is cancelled and fails it. The
+        output is :func:`burst_reads.summary`; the trajectory carries the
+        entry, whose ``args`` hold the per-level and per-conversation
+        record, then each conversation's lifecycle tagged with its key. The
+        tunnel and its retry are the inject transport's
+        (:func:`_forward_inject_door`, :func:`_transport_retrying`), with
+        respawns from concurrent conversations collapsed into one. Every
+        task still running when the run ends is cancelled.
+        """
+        try:
+            ask = burst_reads.parse(prompt)
+            timeout = _numeric_env("AGENT_INJECT_TIMEOUT", _INJECT_DEFAULT_TIMEOUT, float)
+            local_port = _numeric_env("AGENT_INJECT_LOCAL_PORT", str(_INJECT_DEFAULT_LOCAL_PORT), int)
+        except ValueError as exc:
+            return AgentResult.errored(str(exc))
+        assert ask is not None
+        directive = burst_reads.DIRECTIVE
+        agent_service = os.environ.get("AGENT_SERVICE_NAME", _DEFAULT_AGENT_SERVICE_NAME)
+        service = os.environ.get("AGENT_INJECT_SERVICE") or (agent_service + _INJECT_SERVICE_SUFFIX)
+        author = os.environ.get("AGENT_INJECT_AUTHOR", inject.DEFAULT_AUTHOR)
+        token = os.environ.get("AGENT_INJECT_TOKEN", "").strip()
+        if not token:
+            return _infra_failure("AGENT_INJECT_TOKEN is unset and the inject door authenticates every request")
+
+        gateway = agent_service + _GATEWAY_LEASE_SUFFIX
+        raw = _kubectl_read(
+            ["get", "deployment", gateway, "-o", _SESSION_CAP_JSONPATH], f"deployment {gateway}'s session cap"
+        )
+        cap = session_cap.parse_cap(raw)
+        why = burst_reads.precondition(cap, ask.levels)
+        if why:
+            return _infra_failure(f"{directive}: {why}")
+
+        base_url = os.environ.get("AGENT_INJECT_URL")
+        own_tunnel = not base_url
+        respawn_lock = threading.Lock()
+        last_respawn = [0.0]
+
+        def _tunnel(reset: bool, after_standby: bool = False) -> None:
+            # Conversations run on threads and share one tunnel: the first
+            # to fail respawns it, and the others failing on the same drop
+            # retry through that one rather than tearing it down again.
+            if not own_tunnel:
+                return
+            with respawn_lock:
+                if reset and time.monotonic() - last_respawn[0] < _BURST_RESPAWN_DEBOUNCE_SECONDS:
+                    return
+                _forward_inject_door(local_port, agent_service, service, reset=reset, after_standby=after_standby)
+                if reset:
+                    last_respawn[0] = time.monotonic()
+
+        if own_tunnel:
+            failures = 0
+            while True:
+                try:
+                    _tunnel(reset=False)
+                    break
+                except RuntimeError as exc:
+                    failures += 1
+                    if failures >= _MAX_TRANSPORT_FAILURES:
+                        return _infra_failure(f"the inject tunnel failed to establish {failures} times running; last: {exc}")
+            base_url = f"http://127.0.0.1:{local_port}"
+        assert base_url
+
+        run_id, case_id, repetition = _inject_identity()
+        _write_eval_run(_eval_run_record(run_id, case_id, repetition))
+        base = inject.conversation_key(run_id, case_id, repetition)
+        base_message = inject.message_id(run_id, case_id, repetition)
+        identity: dict[str, Any] = {"run_id": run_id, "case_id": case_id, "repetition": repetition}
+
+        def _new_task(level: int, index: int) -> inject.InjectTask:
+            return inject.InjectTask(
+                base_url=base_url, conversation=burst_reads.conversation_key(base, level, index),
+                prompt=ask.prompt, token=token, author=author,
+                message_id=burst_reads.message_id(base_message, level, index),
+            )
+
+        try:
+            # Refused before anything is started, as the inject transport
+            # refuses it: the read is of a fresh key and mints nothing.
+            probe = _new_task(ask.levels[0], 0)
+            probe.preflight()
+            inject.check_budget(timeout, probe.first_event_grace)
+        except inject.BudgetBelowFloor as exc:
+            return AgentResult.errored(f"AGENT_INJECT_TIMEOUT: {exc}")
+        except inject.InjectUnavailable as exc:
+            return _infra_failure(f"{directive}: the inject door could not be reached: {exc}")
+        identity["inject_only"] = probe.inject_only
+        identity["backend"] = probe.backend
+
+        levels: list[burst_reads.LevelRecord] = []
+        opened: list[tuple[inject.InjectTask, burst_reads.ConversationRecord]] = []
+        events: list[dict[str, Any]] = []
+        # Every conversation's usage, summed as the inject path records one
+        # conversation's (_inject_tokens), under the same lock as events.
+        tokens: dict[str, Any] = empty_tokens()
+        events_lock = threading.Lock()
+
+        def _follow(task: inject.InjectTask, rec: burst_reads.ConversationRecord, deadline: float) -> None:
+            """Submit one conversation, follow it to its terminal or the
+            deadline, cancel it at the deadline, and record what it did."""
+            rec.submitted_at = burst_reads.utc_stamp()
+            try:
+                task_id = _transport_retrying(task.submit, what=f"submit on {task.conversation}", respawn=_tunnel)
+            except inject.InjectUnavailable as exc:
+                # A POST nobody answered may still have started a task; its
+                # id is what the cancel on the way out has to name.
+                rec.task_id = task.recover_task_id()
+                rec.infrastructure = f"the inject door could not be reached at submit: {exc}"
+                return
+            rec.conversation = task.conversation
+            rec.task_id = task_id
+            if not task_id:
+                rec.refusal = task.refusal
+                rec.queued = task.refusal == inject.REFUSAL_QUEUED
+                rec.refused = not rec.queued
+                rec.infrastructure = (
+                    "the gateway queued it at the session cap, so something else holds session workers"
+                    if rec.queued
+                    else f"the gateway started no task ({task.refusal_text}): {task.note}"
+                )
+                return
+            try:
+                exchange = _transport_retrying(
+                    lambda: task.await_terminal(task_id, deadline=deadline),
+                    what=f"exchange on {task.conversation}",
+                    respawn=_tunnel,
+                )
+            except inject.InjectUnavailable as exc:
+                rec.infrastructure = f"the inject door could not be reached while following task {task_id}: {exc}"
+                return
+            rec.ended_at = burst_reads.utc_stamp()
+            leaves_active = exchange.outcome in _BURST_LEAVES_ACTIVE
+            timed_out, stop_pending = _bound_stray(task, exchange)
+            rec.timed_out = timed_out
+            rec.outcome = exchange.outcome
+            rec.terminal_state = exchange.fold.terminal
+            if leaves_active and not stop_pending:
+                rec.cancelled = True
+                if not task.cancel_sent:
+                    # Once more, as the session-cap fillers' release does.
+                    task.cancel(task_id, settle=0)
+                rec.cancel_published = task.cancel_sent
+                if not task.cancel_sent:
+                    rec.infrastructure = (
+                        f"task {task_id} was still active at the deadline and no cancel was published, "
+                        "so the next level would overlap it"
+                    )
+            if stop_pending:
+                rec.cancelled = True
+                rec.cancel_published = True
+            infrastructure = _inject_infrastructure(task, exchange, timeout, timed_out, stop_pending)
+            if infrastructure is not None and not rec.infrastructure:
+                rec.infrastructure = str(infrastructure.metadata.get("infra_failure") or infrastructure.errors[0])
+            tagged = [{**e, "args": {**(e.get("args") or {}), "conversation": task.conversation}} for e in exchange.fold.trajectory]
+            usage = _inject_tokens(exchange.fold.usage, exchange.fold.child_usage, exchange.fold.usage_partial)
+            with events_lock:
+                events.extend(tagged)
+                _sum_tokens(tokens, usage)
+
+        def _stop_all() -> None:
+            """Cancel every opened task not seen to end, and take a queued
+            turn out of the line."""
+            for task, rec in opened:
+                if rec.terminal_state or rec.cancelled:
+                    continue
+                if rec.task_id:
+                    task.cancel(rec.task_id, settle=0)
+                    rec.cancelled = True
+                    rec.cancel_published = task.cancel_sent
+                elif rec.queued:
+                    task.leave_line()
+
+        try:
+            for level in ask.levels:
+                record = burst_reads.LevelRecord(level=level, started_at=burst_reads.utc_stamp())
+                levels.append(record)
+                started = time.monotonic()
+                deadline = started + timeout
+                pairs = []
+                for index in range(level):
+                    task = _new_task(level, index)
+                    rec = burst_reads.ConversationRecord(level=level, index=index, conversation=task.conversation)
+                    pairs.append((task, rec))
+                    opened.append((task, rec))
+                    record.conversations.append(rec)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=level) as pool:
+                    futures = [pool.submit(_follow, task, rec, deadline) for task, rec in pairs]
+                for future in futures:
+                    future.result()
+                record.ended_at = burst_reads.utc_stamp()
+                record.wall_seconds = time.monotonic() - started
+                if burst_reads.infrastructure([record]):
+                    break
+                # A cancelled straggler still holds its session worker (and
+                # its children the profile pool) until the gateway confirms
+                # the end, and the next level would be refused at the cap or
+                # measured behind it. Wait for each to be released, bounded.
+                release_by = time.monotonic() + burst_reads.STRAGGLER_RELEASE_SECONDS
+                for task, rec in pairs:
+                    if not (rec.cancelled and rec.task_id):
+                        continue
+                    while True:
+                        # Released only when the gateway looked and saw it
+                        # gone; a door it couldn't reach, or a read that
+                        # couldn't look, counts as still running.
+                        try:
+                            running = not task.released(rec.task_id)
+                        except inject.InjectUnavailable:
+                            running = True
+                        if not running:
+                            break
+                        if time.monotonic() >= release_by:
+                            rec.infrastructure = (
+                                f"cancelled task {rec.task_id} was still running "
+                                f"{burst_reads.STRAGGLER_RELEASE_SECONDS:.0f}s after its cancel, so the next level "
+                                "would overlap it"
+                            )
+                            break
+                        time.sleep(burst_reads.STRAGGLER_POLL_SECONDS)
+                if burst_reads.infrastructure([record]):
+                    break
+        finally:
+            _stop_all()
+
+        entry = burst_reads.assess(levels, ask.levels)
+        metadata: dict[str, Any] = {
+            "transport": TRANSPORT_INJECT, **identity, "session_cap": cap, "burst_reads": entry["args"],
+        }
+        why = burst_reads.infrastructure(levels)
+        if why:
+            # The record still goes on the trajectory, which reaches the
+            # results file, so the levels that ran can be read beside the
+            # logs; errors[0] is what makes the run infrastructure.
+            result = _infra_failure(f"{directive}: {why}")
+            result.trajectory = [entry]
+            result.metadata.update(metadata)
+            return result
+        result = AgentResult(
+            output=burst_reads.summary(levels),
+            trajectory=[entry, *events],
+            errors=[] if entry["status"] == inject.STATE_COMPLETED else [entry["result"]],
+            metadata=metadata,
+            tokens=tokens,
+        )
+        _fold_worker_total(result.tokens)
+        return result
 
     def _execute_card_wait(self, prompt: str) -> AgentResult:
         """A card-wait stopped ask (:data:`stop_hook.CARD_WAIT_DIRECTIVE`, #5407).
@@ -4425,6 +5316,8 @@ class KubeAgentsHarness(AgentHarness):
         replay: pushed_report.Replay,
         *,
         retry_seconds: float = _PUSHED_REPLY_RETRY_SECONDS,
+        delegation_timeout: float = _NO_DELEGATION_WAIT,
+        poll_interval: float = _NO_DELEGATION_WAIT,
     ) -> AgentResult:
         """Store the replay's report for the conversation, then send its reply there.
 
@@ -4447,6 +5340,14 @@ class KubeAgentsHarness(AgentHarness):
         is sent again under a fresh message id, :data:`_PUSHED_REPLY_ATTEMPTS`
         times in all, ``retry_seconds`` apart; a reply still refused after
         that is infrastructure, as a status turn's is.
+
+        A reply turn that hands its work to cards is waited out as a first
+        turn's is, off the board (:meth:`_await_delegated_cards`, up to
+        ``delegation_timeout``): a follow-up turn returns before that wait, and
+        without it a case that grades what the cards did (a row's state) would
+        read it while they still ran. The wait reads the cards of the
+        conversation's session, so a card the opening turn filed is waited on
+        too; a session that filed none waits for nothing.
         """
         if exchange.fold.terminal != inject.STATE_COMPLETED:
             opening.errors.append(
@@ -4475,16 +5376,62 @@ class KubeAgentsHarness(AgentHarness):
         except pushed_report.PlantBroken as exc:
             return AgentResult.errored(str(exc))
         entry = pushed_report.plant_entry(session_id, exchange.conversation, payload)
+        reply, failure = self._send_reply_turn(
+            opening, exchange, replay.reply, pushed_report.DIRECTIVE, pushed_report.REPLY_SUFFIX, retry_seconds
+        )
+        if failure is not None:
+            return failure
+        # True once the wait found the session's cards and settled them: its
+        # no-worker-calls entry then speaks for the opening turn's cards too.
+        covered_session = False
+        if delegation_timeout > _NO_DELEGATION_WAIT:
+            try:
+                covered_session = self._await_delegated_cards(
+                    reply,
+                    session_id,
+                    delegation_timeout=delegation_timeout,
+                    poll_interval=poll_interval,
+                )
+            except _DelegationTransportExhausted as exc:
+                return _infra_failure(str(exc))
+        return pushed_report.merge(opening, reply, entry, reply_wait_covered_session=covered_session)
+
+    def _send_reply_turn(
+        self,
+        opening: AgentResult,
+        exchange: inject.Exchange,
+        text: str,
+        directive: str,
+        suffix_base: str,
+        retry_seconds: float,
+        *,
+        reply_to: str = "",
+    ) -> tuple[AgentResult | None, AgentResult | None]:
+        """Send a two-turn replay's reply on the opening turn's conversation.
+
+        Returns ``(reply, None)`` for a reply turn to merge, or ``(None,
+        failure)`` for the run's infrastructure failure. The reply is a second
+        message on a conversation whose record the relay clears after it acks
+        the opening's terminal; one that lands in that window is absorbed as a
+        steer and the door answers no-task. It is sent again under a fresh
+        message id (``suffix_base``, then ``suffix_base-2`` and so on),
+        :data:`_PUSHED_REPLY_ATTEMPTS` times in all, ``retry_seconds`` apart;
+        a reply still refused after that is infrastructure, as is any other
+        refusal and a reply whose exchange was lost in transport.
+        ``reply_to`` goes on every attempt as the POST's ``replyTo``
+        (:attr:`_InjectFollowUp.reply_to`).
+        """
         for attempt in range(1, _PUSHED_REPLY_ATTEMPTS + 1):
-            suffix = pushed_report.REPLY_SUFFIX if attempt == 1 else f"{pushed_report.REPLY_SUFFIX}-{attempt}"
+            suffix = suffix_base if attempt == 1 else f"{suffix_base}-{attempt}"
             reply = self._execute_inject(
-                replay.reply,
+                text,
                 follow_up=_InjectFollowUp(
                     conversation=exchange.conversation,
                     run_id=str(opening.metadata.get("run_id") or ""),
                     case_id=str(opening.metadata.get("case_id") or ""),
                     repetition=str(opening.metadata.get("repetition") or ""),
                     suffix=suffix,
+                    reply_to=reply_to,
                 ),
             )
             absorbed = (
@@ -4494,7 +5441,8 @@ class KubeAgentsHarness(AgentHarness):
             if not absorbed:
                 break
             _log.warning(
-                "pushed report: the reply on %s was absorbed as a steer (attempt %d/%d)",
+                "%s: the reply on %s was absorbed as a steer (attempt %d/%d)",
+                directive,
                 exchange.conversation,
                 attempt,
                 _PUSHED_REPLY_ATTEMPTS,
@@ -4502,21 +5450,77 @@ class KubeAgentsHarness(AgentHarness):
             if attempt < _PUSHED_REPLY_ATTEMPTS:
                 time.sleep(retry_seconds)
         else:
-            return _infra_failure(
-                f"{pushed_report.DIRECTIVE}: the reply on {exchange.conversation} was absorbed as a "
+            return None, _infra_failure(
+                f"{directive}: the reply on {exchange.conversation} was absorbed as a "
                 f"steer {_PUSHED_REPLY_ATTEMPTS} times; the relay never released the opening task's record"
             )
         if reply.metadata.get("outcome") == inject.OUTCOME_NOT_ACCEPTED:
             # Any other refusal: the door, not the agent.
-            return _infra_failure(f"{pushed_report.DIRECTIVE}: {'; '.join(reply.errors) or 'the reply was refused'}")
+            return None, _infra_failure(f"{directive}: {'; '.join(reply.errors) or 'the reply was refused'}")
         if reply.metadata.get("infra_failure") is not None:
             # The reply's exchange was lost in transport or classified as
             # infrastructure by the door's read: the run is that failure, as
             # _infra_failure records it (empty output, empty trajectory, the
             # marker), not a merged record that reads as a completed task
             # beside an infrastructure failure.
-            return reply
-        return pushed_report.merge(opening, reply, entry)
+            return None, reply
+        return reply, None
+
+    def _reply_after_idle(
+        self,
+        opening: AgentResult,
+        exchange: inject.Exchange,
+        replay: idle_reply.Replay,
+        *,
+        retry_seconds: float = _PUSHED_REPLY_RETRY_SECONDS,
+    ) -> AgentResult:
+        """Wait the replay's idle time with the conversation idle, then send its reply there.
+
+        Runs after the opening turn has been classified and graded into
+        ``opening``, with the same gates as a pushed-report reply
+        (:meth:`_reply_under_pushed_report`): an opening an executor ended
+        other than ``completed`` is the run as it stands, and a completed
+        opening the harness read only off the stream, or at its budget, is
+        infrastructure. The wait is what moves the reply onto a session pod
+        rehydrated from history, once the gateway's DM idle TTL has reaped
+        the opening's pod (:mod:`idle_reply`).
+        """
+        if exchange.fold.terminal != inject.STATE_COMPLETED:
+            opening.errors.append(
+                f"{idle_reply.DIRECTIVE}: the opening turn ended "
+                f"{exchange.fold.terminal or exchange.outcome}, so no reply was sent"
+            )
+            return opening
+        if exchange.outcome != inject.OUTCOME_TERMINAL:
+            return _infra_failure(
+                f"{idle_reply.DIRECTIVE}: the opening turn on {exchange.conversation} completed but its "
+                f"exchange ended {exchange.outcome}, so the reply could not be sent on its record"
+            )
+        opening_pod = _turn_session_pod(opening, exchange.conversation)
+        if opening_pod is None:
+            # The runner's read failed: that's a runner fault, not a pod the
+            # agent's session didn't have, so no wait is spent on it.
+            return _infra_failure(
+                f"{idle_reply.DIRECTIVE}: the session pods could not be read after the opening turn on "
+                f"{exchange.conversation}, so the reply was not sent"
+            )
+        _log.info("reply after idle: waiting %ds on %s before the reply", replay.idle_seconds, exchange.conversation)
+        started = time.monotonic()
+        time.sleep(replay.idle_seconds)
+        waited = time.monotonic() - started
+        reply, failure = self._send_reply_turn(
+            opening, exchange, replay.reply, idle_reply.DIRECTIVE, idle_reply.REPLY_SUFFIX, retry_seconds
+        )
+        if failure is not None:
+            return failure
+        reply_pod = _turn_session_pod(reply, exchange.conversation)
+        if reply_pod is None:
+            return _infra_failure(
+                f"{idle_reply.DIRECTIVE}: the session pods could not be read after the reply on "
+                f"{exchange.conversation}, so which pod it ran on is unknown"
+            )
+        entry = idle_reply.wait_entry(exchange.conversation, replay.idle_seconds, waited, opening_pod, reply_pod)
+        return idle_reply.merge(opening, reply, entry)
 
     def _execute_card_wake(self, replay: card_wake.Replay, workspace_path: Path | None) -> AgentResult:
         """Send a planted card's wake and the user's answer, or only the wake for a block replay.
@@ -4611,15 +5615,39 @@ class KubeAgentsHarness(AgentHarness):
             _PINNED_EVAL_RUN_ID.reset(tag)
 
     def _execute_inject(self, prompt: str, *, follow_up: _InjectFollowUp | None = None) -> AgentResult:
+        """The inject transport (:meth:`_execute_inject_turn`), with the
+        conversation's session record on every result it returns.
+
+        The door reports the conversation's contextId on the reads the turn
+        polls, and a caller that cleans up after the turn by its session
+        (the relayed-report run's card cleanup) needs it whatever way the
+        turn ended: graded, infrastructure, or lost mid-wait. A result that
+        doesn't carry one gets the last contextId any read of the turn
+        reported (``InjectTask.last_context_id``), in this one place rather
+        than at each of the turn's exits.
+        """
+        tasks: list[inject.InjectTask] = []
+        result = self._execute_inject_turn(prompt, follow_up=follow_up, tasks=tasks)
+        return _with_context(result, _last_context_id(tasks[0]) if tasks else "")
+
+    def _execute_inject_turn(
+        self, prompt: str, *, follow_up: _InjectFollowUp | None = None, tasks: list[inject.InjectTask] | None = None
+    ) -> AgentResult:
         """The inject transport: send the prompt through the gateway's front door.
+
+        ``tasks`` receives the turn's :class:`inject.InjectTask` once it is
+        built, so :meth:`_execute_inject` can read what its reads reported.
 
         ``follow_up`` makes this a second message on a conversation an
         earlier turn of the same run opened (the reply of a
-        :mod:`pushed_report` replay): it carries that turn's conversation
+        :mod:`pushed_report` or :mod:`idle_reply` replay): it carries that turn's conversation
         and identity, so nothing is minted anew, plus the message-id suffix
         the door tells the two apart by. Such a turn parses no directive,
         writes no turn timing and waits on no delegation; it returns once
-        its own task has ended.
+        its own task has ended. One marked ``opening`` (a relayed-report
+        opening) is the conversation's first turn, so it keeps the opening's
+        budget refusal, queue backstop and turn timing; it still parses no
+        directive and waits on no delegation.
 
         Mirrors ``_execute``'s retry classes. The tunnel to the inject Service
         gets the same bounded establishment retry; an exchange that never
@@ -4682,12 +5710,15 @@ class KubeAgentsHarness(AgentHarness):
                 prompt = target.prompt
             stop = None if follow_up else stop_hook.parse(prompt)
             pushed = None if follow_up else pushed_report.parse(prompt)
+            idle = None if follow_up else idle_reply.parse(prompt)
         except ValueError as exc:
             return AgentResult.errored(str(exc))
         if stop is not None:
             prompt = stop.prompt
         if pushed is not None:
             prompt = pushed.opening
+        if idle is not None:
+            prompt = idle.opening
 
         agent_service = os.environ.get("AGENT_SERVICE_NAME", _DEFAULT_AGENT_SERVICE_NAME)
         service = os.environ.get("AGENT_INJECT_SERVICE") or (agent_service + _INJECT_SERVICE_SUFFIX)
@@ -4933,6 +5964,8 @@ class KubeAgentsHarness(AgentHarness):
         )
         if target is not None and target.intent:
             addressed["intent"] = target.intent
+        if follow_up is not None and follow_up.reply_to:
+            addressed["reply_to"] = follow_up.reply_to
         task = inject.InjectTask(
             base_url=base_url,
             conversation=conversation,
@@ -4942,6 +5975,8 @@ class KubeAgentsHarness(AgentHarness):
             message_id=message_id,
             **addressed,
         )
+        if tasks is not None:
+            tasks.append(task)
 
         # A stopped ask waits on nothing it filed: the stop is the point. Sent
         # after the opening turn ends, or, for a mid-turn stop, while it runs,
@@ -5019,21 +6054,25 @@ class KubeAgentsHarness(AgentHarness):
             mid_turn_sent.append((sent, detail, None))
             return None
 
+        # An opening sent as a follow-up (``_InjectFollowUp.opening``) is
+        # still the conversation's opening turn.
+        opening_turn = follow_up is None or follow_up.opening
         try:
             # A follow-up is a status turn's kind of exchange: a door that
             # absorbs it as a steer answers no-task, which the caller retries.
-            exchange = _exchange(task, timeout, opening=follow_up is None, on_poll=_stop_mid_turn)
+            exchange = _exchange(task, timeout, opening=opening_turn, on_poll=_stop_mid_turn)
             opening_ended = time.monotonic()
         except inject.BudgetBelowFloor as exc:
             # Configuration, refused before the POST: the same class as a
             # non-numeric budget, and nothing ran.
             return AgentResult.errored(f"AGENT_INJECT_TIMEOUT: {exc}")
         except inject.InjectUnavailable as exc:
-            return _infra_failure(
-                f"the inject exchange on {conversation} failed: {exc}{_abandon(task)}"
+            return _with_context(
+                _infra_failure(f"the inject exchange on {conversation} failed: {exc}{_abandon(task)}"),
+                _last_context_id(task),
             )
         except _TransportError as exc:
-            return _infra_failure(f"{exc}{_abandon(task)}")
+            return _with_context(_infra_failure(f"{exc}{_abandon(task)}"), _last_context_id(task))
         identity["inject_only"] = task.inject_only
         identity["backend"] = task.backend
 
@@ -5041,11 +6080,15 @@ class KubeAgentsHarness(AgentHarness):
 
         infrastructure = _inject_infrastructure(task, exchange, timeout, timed_out, stop_pending)
         if infrastructure is not None:
-            return infrastructure
+            # The relayed-report run cleans up by the conversation's session,
+            # which a fresh infrastructure result would otherwise drop.
+            return _with_context(
+                infrastructure, (exchange.probe.context_id if exchange.probe else "") or _last_context_id(task)
+            )
 
         opening_took = opening_ended - opening_accepted[0] if opening_accepted else None
         if (
-            not follow_up
+            opening_turn
             and opening_took is not None
             and opening_took < timeout
             and exchange.outcome == inject.OUTCOME_TERMINAL
@@ -5096,7 +6139,15 @@ class KubeAgentsHarness(AgentHarness):
             return result
 
         if pushed is not None:
-            return self._reply_under_pushed_report(result, exchange, pushed)
+            return self._reply_under_pushed_report(
+                result,
+                exchange,
+                pushed,
+                delegation_timeout=delegation_timeout,
+                poll_interval=poll_interval,
+            )
+        if idle is not None:
+            return self._reply_after_idle(result, exchange, idle)
 
         if delegation_timeout > 0:
             # The seam for delegated work, and it is the case runner's rather
@@ -5358,7 +6409,9 @@ class KubeAgentsHarness(AgentHarness):
         :data:`_MAX_AWAITED_TASKS`, and lets a card the session files later
         join the wait. A card the board has no row for on
         :data:`_MAX_UNKNOWN_CARD_READS` reads running is dropped from the
-        wait with a line on ``errors``, and nothing is graded for it.
+        wait with a line on ``errors`` (:func:`_vanished_card_error`), and
+        nothing is graded for it. A card filed before the run started
+        (:func:`_predates_run`) is logged as a warning when first read.
 
         Every read is retried up to :data:`_MAX_TRANSPORT_FAILURES` times
         running. Returns ``False``, having changed nothing else, when the store
@@ -5436,6 +6489,14 @@ class KubeAgentsHarness(AgentHarness):
         missing: list[str] = []
         awaited: list[str] = []
         capped = False
+        # Each awaited card's ``created_at`` from the last read that had its row,
+        # and the awaited cards already logged as filed before the run started
+        # (_predates_run): this run did not file them, so it is not independent
+        # whether they settle or leave the board mid-wait (#4794). Logged, not put
+        # on errors, which the scorer reads: what such a run counts for is
+        # #4658's call. A dropped one also gets its errors line.
+        created: dict[str, int | None] = {}
+        predating: set[str] = set()
 
         def _exhausted(still: list[str]) -> _DelegationTransportExhausted:
             _purge_card_state(
@@ -5469,14 +6530,21 @@ class KubeAgentsHarness(AgentHarness):
                 None if capped else result,
             )
             capped = capped or len(merged) > _MAX_AWAITED_TASKS
+            # Every card the read has a row for, awaited or past the cap: a card the
+            # cap held back can be deleted before a freed slot promotes it.
+            for t, card in read.cards.items():
+                created[t] = card.get("created_at")
             for t in awaited:
                 unknown[t] = unknown.get(t, 0) + 1 if t not in read.cards else 0
+                if t not in predating and _predates_run(created.get(t), self._pod_floor):
+                    predating.add(t)
+                    _log.warning(
+                        "awaited card %s was filed before this run started, so this run did not "
+                        "file it and this repetition is not independent", t,
+                    )
             gone = [t for t in awaited if unknown[t] >= _MAX_UNKNOWN_CARD_READS]
             for t in gone:
-                result.errors.append(
-                    f"card {t} not on the board after {_MAX_UNKNOWN_CARD_READS} reads; "
-                    "dropped from the delegation wait, nothing graded for it"
-                )
+                result.errors.append(_vanished_card_error(t, created.get(t), self._pod_floor))
             missing.extend(gone)
             awaited = [t for t in awaited if t not in gone]
             return [t for t in awaited if not _is_terminal(t)]

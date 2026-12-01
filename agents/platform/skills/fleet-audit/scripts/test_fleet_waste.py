@@ -367,6 +367,39 @@ class FetchUsagePeaksTest(unittest.TestCase):
         self.assertEqual(aligners[fw.CPU_METRIC], "ALIGN_RATE")
         self.assertEqual(aligners[fw.MEM_METRIC], "ALIGN_MAX")
 
+    def test_cpu_is_bucketed_by_the_minute_and_memory_by_five(self):
+        # `ALIGN_RATE` averages over its bucket: at 300 seconds a 45-second
+        # burst at a 200m limit reads as 30m, 15% of the request and under
+        # check 3.1's 20% bar; at 60 seconds it reads as 75m or more.
+        # `test_the_burst_profile_gets_no_cut` holds what the check does with
+        # a peak that the burst reaches.
+        session = FakeSession(cpu=[series_of("d", "p", 1.0)], mem=[series_of("d", "p", MIB)])
+        _, _, result = self.fetch(session)
+        periods = {c["filter"].split('"')[1]: c["aggregation.alignmentPeriod"] for c in session.calls}
+        self.assertEqual(periods, {fw.CPU_METRIC: "60s", fw.MEM_METRIC: "300s"})
+        for request in requests_in_label(result.argv[0]):
+            self.assertEqual(request["aggregation.alignmentPeriod"], periods[request["filter"].split('"')[1]])
+
+    def test_each_peak_is_the_answer_to_its_own_period(self):
+        class ByPeriod(FakeSession):
+            """One series for each metric and period; the value names the pair."""
+
+            answers = {
+                (fw.CPU_METRIC, "60s"): 0.15,
+                (fw.CPU_METRIC, "300s"): 0.03,
+                (fw.MEM_METRIC, "60s"): 96 * MIB,
+                (fw.MEM_METRIC, "300s"): 64 * MIB,
+            }
+
+            def get(self, url, params=None, timeout=None):
+                self.calls.append(dict(params or {}))
+                value = self.answers[(params["filter"].split('"')[1], params["aggregation.alignmentPeriod"])]
+                return FakeResponse(200, {"timeSeries": [series_of("default", "cpu-burst-1", value)]})
+
+        peaks, ok, _ = self.fetch(ByPeriod())
+        self.assertTrue(ok)
+        self.assertEqual(peaks[("default", "cpu-burst-1")], (0.15, 64.0))
+
     def test_both_reads_are_filtered_to_the_clusters_location(self):
         # Two clusters named `prod-usc1` in one project, at different
         # locations, would otherwise have their pods' series summed together.
@@ -404,6 +437,12 @@ class FetchMemoryMeansTest(unittest.TestCase):
         self.assertEqual(params["aggregation.perSeriesAligner"], "ALIGN_MAX")
         self.assertEqual(params["secondaryAggregation.perSeriesAligner"], "ALIGN_MEAN")
         self.assertEqual(params["filter"].split('"')[1], fw.MEM_METRIC)
+
+    def test_the_mean_keeps_the_five_minute_bucket(self):
+        # The one-minute bucket is the CPU peak's alone.
+        session = FakeSession(mem=[series_of("default", "api-1", 512 * MIB)])
+        self.fetch(session)
+        self.assertEqual(session.calls[0]["aggregation.alignmentPeriod"], "300s")
 
     def test_cpu_is_never_queried(self):
         # Memory only, by design: one extra round trip per cluster, not two.
@@ -4007,6 +4046,342 @@ class ReplacedPodPeaksTest(unittest.TestCase):
         self.assertIn("100m / 400Mi per replica", hits[0]["excerpt"])
 
 
+class CutPodNameTest(unittest.TestCase):
+    """A replaced pod whose name Kubernetes cut at 63 characters.
+
+    The name generator keeps at most 58 characters of `<replicaset>-` and adds
+    five of its own. So the pod of a long-named controller carries part of the
+    hash, or none of it; the two-segment pattern never matched it, and such a
+    controller was sized on its live pods alone. Every name here is built by
+    that rule (`pod_name`), not typed.
+    """
+
+    NS = "shop"
+    HASH = "4b5c6d7f89"  # each character a hash can hold, once
+    LIVE, GONE = "2456x", "7z8w9"
+    # Deployment name lengths, by where the cut lands with a ten-character
+    # hash: 38 is not cut; at 47 only the hyphen before the suffix goes; at 53
+    # four characters of the hash stay, at 54 three, which is too few to tell a
+    # sibling by; at 57 none; at 58 the name's own hyphen goes too; at 70 part
+    # of the name.
+    NOT_CUT, HYPHEN_CUT, HASH_CUT, HASH_SHORT, HASH_GONE, NAME_HYPHEN_CUT, NAME_CUT = 38, 47, 53, 54, 57, 58, 70
+    OWN_ALONE = (HYPHEN_CUT, 50, HASH_CUT)
+    SHARED = (HASH_SHORT, HASH_GONE - 1, HASH_GONE, NAME_HYPHEN_CUT, NAME_CUT)
+    IDLE_PEAK, BUSY_PEAK = (0.9, 3072.0), (11.0, 40000.0)
+    MEMORY = {"requests": {"cpu": "100m", "memory": "512Mi"}, "limits": {"cpu": "500m", "memory": "2Gi"}}
+    # What a sibling is called after this controller's name and a hyphen.
+    TAILS = (
+        "db", "worker", "canary", "proxy", "web", "backend", "frontend", "cron", "job", "sync", "migrate",
+        "staging", "preview", "grpc", "v2", "blue", "green", "redis", "cache", "stable", "scheduler", "bff", "c5", "b",
+    )
+
+    def name(self, length, tail=""):
+        return ("checkout-" + "a" * 80)[: length - len(tail)] + tail
+
+    def pod_name(self, base, suffix):
+        """`names.SimpleNameGenerator`: 58 characters of the base, then five."""
+        return base[:58] + suffix
+
+    def deployment_pod_name(self, deployment, suffix, hash_=HASH):
+        return self.pod_name(f"{deployment}-{hash_}-", suffix)
+
+    def pod(self, name, owner, *, hash_=HASH, resources=None):
+        resources = {"requests": {"cpu": "12", "memory": "48Gi"}} if resources is None else resources
+        return obj(
+            "Pod", name, ns=self.NS,
+            **{
+                "spec.containers": [{"name": "main", "resources": resources}],
+                "status.startTime": "2026-07-31T15:00:00Z",
+                "status.phase": "Running",
+                "metadata.labels": {"pod-template-hash": hash_} if hash_ else {},
+                "metadata.ownerReferences": [{"kind": "ReplicaSet", "name": owner}],
+            },
+        )
+
+    def deployment(self, name, *, hash_=HASH, resources=None):
+        """`(context, live pod's key, replaced pod's key)` for one Deployment."""
+        live, gone = (self.deployment_pod_name(name, suffix, hash_) for suffix in (self.LIVE, self.GONE))
+        ctx = {
+            "pods": [self.pod(live, f"{name}-{hash_}", hash_=hash_, resources=resources)],
+            "deployments": [obj("Deployment", name, ns=self.NS, **{"metadata.creationTimestamp": "2026-07-01T00:00:00Z"})],
+            "services": [],
+        }
+        return ctx, (self.NS, live), (self.NS, gone)
+
+    def over(self, ctx, peaks):
+        return fw.check_overrequest(ctx, peaks, now=NOW, autopilot=False)
+
+    def under(self, ctx, means):
+        return fw.check_underrequest(ctx, {key: (0.05, mean) for key, mean in means.items()}, means, now=NOW)
+
+    def assert_sized_on_the_live_pod(self, hits):
+        self.assertEqual(len(hits), 1)
+        self.assertIn("0.90 vCPU", hits[0]["excerpt"])
+        self.assertNotIn("replaced", hits[0]["excerpt"])
+
+    def uncut_pattern_claims(self, name, pod):
+        """The hole the uncut pattern has on any name length: a pod of a sibling
+        whose tail has no vowel, such as `<name>-db-<five>`. Not a cut name."""
+        chars = fw.K8S_GENERATED_CHARS
+        return bool(fw.re.fullmatch(rf"{fw.re.escape(name)}-{chars}+-{chars}{{5}}", pod))
+
+    def siblings_gone_pods(self, name):
+        """Each sibling's gone pod, as a Deployment's and as a hook Job's, that
+        only a cut form of `name` could claim."""
+        for tail in self.TAILS:
+            for pod in (self.deployment_pod_name(f"{name}-{tail}", self.GONE), self.pod_name(f"{name}-{tail}-", self.GONE)):
+                if not self.uncut_pattern_claims(name, pod):
+                    yield tail, pod
+
+    # -- the forms of a Deployment's pod name ------------------------------- #
+
+    def test_a_deployments_replaced_pod_is_read_wherever_the_cut_lands(self):
+        lengths = (self.NOT_CUT, *self.OWN_ALONE, *self.SHARED)
+        for length in lengths:
+            with self.subTest(deployment_name_length=length):
+                ctx, live, gone = self.deployment(self.name(length))
+                self.assertEqual(len(gone[1]), 55 if length == self.NOT_CUT else 63)
+                self.assertEqual(gone[1].count("-", length), 2 if length == self.NOT_CUT else int(length < self.NAME_HYPHEN_CUT))
+                self.assert_sized_on_the_live_pod(self.over(ctx, {live: self.IDLE_PEAK}))
+                self.assertEqual(self.over(ctx, {live: self.IDLE_PEAK, gone: self.BUSY_PEAK}), [])
+
+    def test_every_name_length_and_every_hash_length_is_read(self):
+        """A pod-template-hash is the decimal form of a 32-bit number, re-encoded
+        one character for one: ten characters at most, nearly always eight to ten."""
+        for length in range(1, 81):
+            for hash_length in range(1, 11):
+                with self.subTest(deployment_name_length=length, hash_length=hash_length):
+                    ctx, live, gone = self.deployment(self.name(length), hash_=self.HASH[:hash_length])
+                    self.assertEqual(self.over(ctx, {live: self.IDLE_PEAK, gone: self.BUSY_PEAK}), [])
+
+    def test_the_excerpt_counts_the_cut_named_pod_as_replaced(self):
+        ctx, live, gone = self.deployment(self.name(self.HASH_CUT))
+        [hit] = self.over(ctx, {live: self.IDLE_PEAK, gone: (1.1, 4000.0)})
+        self.assertIn("1 pod it has replaced since", hit["excerpt"])
+        self.assertIn("1.10 vCPU", hit["excerpt"])
+
+    def test_the_hash_left_in_a_cut_name_is_made_of_hash_characters(self):
+        """`g` to `z` and `2` are in the generator's alphabet, and no hash holds
+        them: the ten digits map to `4` to `9` and `b`, `c`, `d`, `f`."""
+        ctx, live, gone = self.deployment(self.name(self.HASH_CUT))
+        stranger = (self.NS, gone[1][:-6] + "g" + self.GONE)
+        self.assertEqual(len(stranger[1]), 63)
+        self.assert_sized_on_the_live_pod(self.over(ctx, {live: self.IDLE_PEAK, stranger: self.BUSY_PEAK}))
+
+    # -- a bare ReplicaSet -------------------------------------------------- #
+
+    def replicaset(self, name):
+        live, gone = ((self.NS, self.pod_name(f"{name}-", suffix)) for suffix in (self.LIVE, self.GONE))
+        return {"pods": [self.pod(live[1], name, hash_="")]}, live, gone
+
+    def test_a_bare_replicasets_replaced_pod_is_read_wherever_the_cut_lands(self):
+        """`<name>-` is the whole base, so the cut starts at 58 characters of name."""
+        for length in (self.HASH_GONE, self.NAME_HYPHEN_CUT, self.NAME_CUT):
+            with self.subTest(replicaset_name_length=length):
+                ctx, live, gone = self.replicaset(self.name(length))
+                self.assertEqual(len(gone[1]), 63)
+                self.assertEqual(len(self.over(ctx, {live: self.IDLE_PEAK})), 1)
+                self.assertEqual(self.over(ctx, {live: self.IDLE_PEAK, gone: self.BUSY_PEAK}), [])
+
+    def test_a_bare_replicaset_has_no_form_with_a_hash_in_it(self):
+        """Its pods are `<name>-<five>`; `<name>-<part of a hash><five>` is the
+        pod of a Deployment's ReplicaSet with a longer name."""
+        name = self.name(self.HASH_CUT)
+        ctx, live, _ = self.replicaset(name)
+        stranger = (self.NS, self.deployment_pod_name(name, self.GONE))
+        hits = self.over(ctx, {live: self.IDLE_PEAK, stranger: self.BUSY_PEAK})
+        self.assertEqual([hit["object"] for hit in hits], [f"ReplicaSet/{name}"])
+        self.assert_sized_on_the_live_pod(hits)
+
+    # -- the other checks that size on the join ----------------------------- #
+
+    def unsized(self, length, gone_peak=(0.050, 200.0)):
+        ctx, live, gone = self.deployment(self.name(length), resources={})
+        [hit] = fw.check_unsized(ctx, {live: (0.010, 40.0), gone: gone_peak}, now=NOW, autopilot=False)
+        return hit["excerpt"]
+
+    def test_unsized_sizes_off_a_cut_name_that_is_the_controllers_own_alone(self):
+        for length in self.OWN_ALONE:
+            with self.subTest(deployment_name_length=length):
+                self.assertIn("100m / 400Mi per replica", self.unsized(length))
+
+    def test_unsized_does_not_size_off_a_cut_name_another_controller_can_carry(self):
+        """This check writes the figure into a manifest, and a Job's peak read as
+        this Deployment's would write a request no node can hold."""
+        for length in self.SHARED:
+            with self.subTest(deployment_name_length=length):
+                excerpt = self.unsized(length, gone_peak=self.BUSY_PEAK)
+                self.assertIn("20m / 80Mi per replica", excerpt)
+                self.assertNotIn("replaced", excerpt)
+
+    FLOOR = {"requests": {"cpu": "50m", "memory": "64Mi"}}
+    UNUSED_PEAK = (0.0021, 6.0)
+
+    def idle(self, length):
+        ctx, live, gone = self.deployment(self.name(length), resources=self.FLOOR)
+        ctx["pods"][0]["status"]["startTime"] = "2026-07-25T00:00:00Z"
+        return ctx, live, gone
+
+    def test_idle_reads_a_cut_named_replaced_pod(self):
+        for length in (self.HASH_CUT, self.NAME_HYPHEN_CUT):
+            with self.subTest(deployment_name_length=length):
+                ctx, live, gone = self.idle(length)
+                self.assertEqual(len(fw.check_idle_workload(ctx, {live: self.UNUSED_PEAK}, now=NOW)), 1)
+                self.assertEqual(fw.check_idle_workload(ctx, {live: self.UNUSED_PEAK, gone: (0.045, 60.0)}, now=NOW), [])
+
+    def test_underrequest_reads_a_cut_name_that_is_the_controllers_own_alone(self):
+        for length in self.OWN_ALONE:
+            with self.subTest(deployment_name_length=length):
+                ctx, live, gone = self.deployment(self.name(length), resources=self.MEMORY)
+                self.assertEqual(self.under(ctx, {live: 300.0}), [])
+                [hit] = self.under(ctx, {live: 300.0, gone: 973.0})
+                self.assertIn("190% of request", hit["excerpt"])
+
+    def test_underrequest_does_not_read_a_cut_name_a_sibling_can_carry(self):
+        """The other checks read such a pod for both, where a higher peak
+        withholds a shrink or enlarges a figure a person applies. Here a
+        sibling's mean would make the finding, and a `critical` one is promoted
+        with no person in the loop."""
+        for length in self.SHARED:
+            with self.subTest(deployment_name_length=length):
+                ctx, live, gone = self.deployment(self.name(length), resources=self.MEMORY)
+                self.assertEqual(self.under(ctx, {live: 300.0, gone: 973.0}), [])
+        ctx, live, gone = self.replicaset(self.name(self.NAME_HYPHEN_CUT))
+        ctx["pods"][0]["spec"]["containers"][0]["resources"] = self.MEMORY
+        self.assertEqual(self.under(ctx, {live: 300.0, gone: 973.0}), [])
+
+    # -- what the cut form must not claim ----------------------------------- #
+
+    def test_underrequest_makes_no_finding_from_the_pod_of_a_sibling_with_a_common_tail(self):
+        """`<name>-worker` and hook Job `<name>-migrate`, at every length a cut
+        form exists for. Where four characters of hash are left, none of these
+        tails passes for them; where fewer are, this check does not read. A
+        tail that starts with four hash characters (`c5d9`) is the hole left."""
+        for length in range(self.HYPHEN_CUT, self.NAME_CUT + 1):
+            name = self.name(length)
+            ctx, live, _ = self.deployment(name, resources=self.MEMORY)
+            for tail, pod in self.siblings_gone_pods(name):
+                with self.subTest(deployment_name_length=length, sibling=tail, pod=pod):
+                    self.assertEqual(self.under(ctx, {live: 300.0, (self.NS, pod): 973.0}), [])
+
+    def test_a_siblings_pod_is_not_claimed_where_the_cut_name_is_the_controllers_own(self):
+        for length in range(self.HYPHEN_CUT, self.HASH_SHORT):
+            name = self.name(length)
+            ctx, live, _ = self.deployment(name)
+            for tail, pod in self.siblings_gone_pods(name):
+                with self.subTest(deployment_name_length=length, sibling=tail, pod=pod):
+                    self.assert_sized_on_the_live_pod(self.over(ctx, {live: self.IDLE_PEAK, (self.NS, pod): self.BUSY_PEAK}))
+
+    def test_a_short_name_has_no_cut_form(self):
+        """A hash is ten characters at most, so `web-<59 characters>` is no pod of `web`."""
+        ctx, live, _ = self.deployment("web")
+        stranger = (self.NS, "web-" + self.HASH * 5 + self.HASH[:4] + self.GONE)
+        self.assertEqual(len(stranger[1]), 63)
+        self.assert_sized_on_the_live_pod(self.over(ctx, {live: self.IDLE_PEAK, stranger: self.BUSY_PEAK}))
+
+    def test_room_for_more_than_a_whole_hash_gives_no_cut_form(self):
+        """One character short of the first cut, the base `<name>-<hash>-` is 58
+        characters with a ten-character hash, so no pod name of the Deployment
+        is cut. A 63-character name with eleven hash characters behind
+        `<name>-` is no pod of it; one character more in the name, and the
+        ten-character form is its own."""
+        name = self.name(self.HYPHEN_CUT - 1)
+        ctx, live, gone = self.deployment(name)
+        self.assertEqual((len(gone[1]), gone[1].count("-", len(name))), (63, 2))
+        self.assertIsNone(fw._cut_pod_pattern("Deployment", name))
+        self.assertIsNotNone(fw._cut_pod_pattern("Deployment", self.name(self.HYPHEN_CUT)))
+        stranger = (self.NS, f"{name}-{self.HASH}{self.HASH[:1]}{self.GONE}")
+        self.assertEqual(len(stranger[1]), 63)
+        self.assert_sized_on_the_live_pod(self.over(ctx, {live: self.IDLE_PEAK, stranger: self.BUSY_PEAK}))
+        # Control: its own replaced pod, which has the ordinary name, is read.
+        self.assertEqual(self.over(ctx, {live: self.IDLE_PEAK, gone: self.BUSY_PEAK}), [])
+
+    def test_the_last_five_of_a_cut_name_are_generated_characters(self):
+        """`a` is no character the name generator draws."""
+        for length in (self.HASH_CUT, self.NAME_CUT):
+            with self.subTest(deployment_name_length=length):
+                ctx, live, gone = self.deployment(self.name(length))
+                stranger = (self.NS, gone[1][:-1] + "a")
+                self.assert_sized_on_the_live_pod(self.over(ctx, {live: self.IDLE_PEAK, stranger: self.BUSY_PEAK}))
+
+    def test_a_cut_form_is_63_characters_and_no_other_length(self):
+        for length in (self.HASH_CUT, self.NAME_CUT):
+            ctx, live, gone = self.deployment(self.name(length))
+            for stranger in (gone[1][:-1], gone[1] + "b"):
+                with self.subTest(deployment_name_length=length, pod_name_length=len(stranger)):
+                    peaks = {live: self.IDLE_PEAK, (self.NS, stranger): self.BUSY_PEAK}
+                    self.assert_sized_on_the_live_pod(self.over(ctx, peaks))
+
+    # -- a name that a sibling's pod can carry too -------------------------- #
+
+    def shared(self, *, resources=None):
+        """A Deployment, and the gone pod of another whose name shares 58 characters."""
+        ours, theirs = self.name(self.NAME_CUT, "-api"), self.name(self.NAME_CUT, "-job")
+        ctx, live, _ = self.deployment(ours, resources=resources)
+        return ours, theirs, ctx, live, (self.NS, self.deployment_pod_name(theirs, self.GONE))
+
+    def test_a_live_pod_with_a_matching_cut_name_is_not_claimed(self):
+        """The sibling's pod is in the dump, so the cluster says whose it is and
+        the name does not."""
+        ours, theirs, ctx, live, theirs_pod = self.shared()
+        ctx["pods"].append(self.pod(theirs_pod[1], f"{theirs}-{self.HASH}"))
+        ctx["deployments"].append(obj("Deployment", theirs, ns=self.NS))
+        hits = self.over(ctx, {live: self.IDLE_PEAK, theirs_pod: self.BUSY_PEAK})
+        self.assertEqual([hit["object"] for hit in hits], [f"Deployment/{ours}"])
+        self.assert_sized_on_the_live_pod(hits)
+
+    def test_a_gone_pod_with_a_shared_name_is_read_for_each_controller_it_fits(self):
+        """Nothing in the name tells the two apart once the pod is gone. Beside
+        a controller's own series the borrowed peak can only be the higher one,
+        so a shrink is withheld or made smaller, for the pod's owner and for
+        the other one alike."""
+        ours, theirs, ctx, live, theirs_gone = self.shared()
+        theirs_live = (self.NS, self.deployment_pod_name(theirs, "b4c5d"))
+        self.assertEqual(len({live, theirs_live, theirs_gone}), 3)
+        ctx["pods"].append(self.pod(theirs_live[1], f"{theirs}-{self.HASH}"))
+        ctx["deployments"].append(obj("Deployment", theirs, ns=self.NS, **{"metadata.creationTimestamp": "2026-07-01T00:00:00Z"}))
+        idle = {live: self.IDLE_PEAK, theirs_live: self.IDLE_PEAK}
+        self.assertEqual(sorted(hit["object"] for hit in self.over(ctx, idle)), [f"Deployment/{ours}", f"Deployment/{theirs}"])
+        self.assertEqual(self.over(ctx, {**idle, theirs_gone: self.BUSY_PEAK}), [])
+        hits = self.over(ctx, {**idle, theirs_gone: (1.1, 4000.0)})
+        self.assertEqual([("1.10 vCPU" in hit["excerpt"]) for hit in hits], [True, True])
+
+    def test_a_shared_name_does_not_widen_the_window_the_excerpt_claims(self):
+        """Whose pod it was is not known. A Deployment that never rolled, beside
+        a Job whose pods share its 58 characters, was watched for the nine hours
+        its pod has lived, and the excerpt keeps saying so."""
+        _, _, ctx, live, theirs_gone = self.shared()
+        [hit] = self.over(ctx, {live: self.IDLE_PEAK, theirs_gone: (0.1, 100.0)})
+        self.assertIn("0.90 vCPU", hit["excerpt"])
+        self.assertIn("oldest pod started 9h ago", hit["excerpt"])
+        self.assertNotIn("replaced", hit["excerpt"])
+
+    def test_a_shared_name_is_never_the_only_measurement(self):
+        """The controller's own pod has no series, or half of one. The sibling's
+        idle pod would then supply the figure, and a controller that was skipped
+        as unmeasured would be told to shrink, or to stand down."""
+        _, _, ctx, live, theirs_gone = self.shared()
+        for own in ({}, {live: (0.9, None)}, {live: (None, 3072.0)}):
+            with self.subTest(own_series=own):
+                self.assertEqual(self.over(ctx, own), [])
+                self.assertEqual(self.over(ctx, {**own, theirs_gone: self.IDLE_PEAK}), [])
+        _, _, ctx, live, theirs_gone = self.shared(resources=self.FLOOR)
+        ctx["pods"][0]["status"]["startTime"] = "2026-07-25T00:00:00Z"
+        self.assertEqual(fw.check_idle_workload(ctx, {theirs_gone: self.UNUSED_PEAK}, now=NOW), [])
+
+    def test_live_pods_that_are_measured_between_them_let_a_shared_name_count(self):
+        """Two replicas, one with a CPU series and one with a memory series: the
+        controller is measured on both dimensions, so its replaced pod's peak
+        is read beside them."""
+        ours, _, ctx, live, _ = self.shared()
+        second = (self.NS, self.deployment_pod_name(ours, "b4c5d"))
+        ctx["pods"].append(self.pod(second[1], f"{ours}-{self.HASH}"))
+        own = {live: (0.9, None), second: (None, 3072.0)}
+        self.assertEqual(len(self.over(ctx, own)), 1)
+        ours_gone = (self.NS, self.deployment_pod_name(ours, self.GONE))
+        self.assertEqual(self.over(ctx, {**own, ours_gone: (22.0, 80000.0)}), [])
+
+
 class GeneratedNameFamilyTest(unittest.TestCase):
     """Deployments a spawner names `<stem>-<uuid>` are one controller to the sizing checks.
 
@@ -4080,6 +4455,20 @@ class GeneratedNameFamilyTest(unittest.TestCase):
         [hit] = self.over([self.pod(self.member(self.U1))])
         self.assertEqual(hit["object"], "Deployment/calibration")
         self.assertIn("stands for 1 generated-name Deployment `calibration-<uuid>`", hit["excerpt"])
+
+    def test_a_family_takes_no_cut_form_by_its_stem(self):
+        """A single Deployment with a long name reads its pods' cut names. A
+        family's `object` is its stem, and the cut form by that name is the
+        pod of a Deployment named as the stem, here one that is gone. The
+        family does not read it."""
+        stem = "notebook-" + "a" * 38
+        self.assertEqual(len(stem), 47)
+        live = self.pod(self.member(self.U1, stem))
+        stranger = (self.NS, f"{stem}-4b5c6d7f89-"[:58] + "7z8w9")
+        [hit] = self.over([live], self.idle([live], {stranger: (0.9, 400.0)}))
+        self.assertEqual(hit["object"], f"Deployment/{stem}")
+        self.assertIn("Resize to memory 64Mi", hit["excerpt"])
+        self.assertNotIn("replaced", hit["excerpt"])
 
     def test_a_name_that_is_not_a_uuid_stays_as_it_is(self):
         names = [
@@ -4590,7 +4979,7 @@ class GeneratedNameFamilyTest(unittest.TestCase):
 
         [hit] = self.over(pods, deployments=[deployment(name) for name in members])
         self.assertEqual(hit["object"], "Deployment/calibration")
-        self.assertIn("owned by `CalibrationPool/lab-pool`", hit["excerpt"])
+        self.assertIn("Each member is owned by `CalibrationPool/lab-pool`", hit["excerpt"])
         self.assertIn("`app.kubernetes.io/managed-by: spawner`", hit["excerpt"])
         self.assertIn("`app.kubernetes.io/part-of: calibration`", hit["excerpt"])
         # A value that one member does not carry is not named, and neither is
@@ -4604,6 +4993,14 @@ class GeneratedNameFamilyTest(unittest.TestCase):
         for owners in ((f"run-{self.U3}", f"run-{self.U3}"), ("pool-a", "pool-b")):
             [hit] = self.over(pods, deployments=[deployment(name, owner=owner) for name, owner in zip(members, owners)])
             self.assertNotIn("owned by", hit["excerpt"])
+        # A member that the dump names only through its pod (its Deployment was
+        # gone when the audit read the Deployments, after the pod read) says
+        # nothing on what it carries. What the listed members share is still
+        # named, and the sentence says that it speaks for those.
+        [hit] = self.over(pods + [self.pod(self.member(self.U3))], deployments=[deployment(name) for name in members])
+        self.assertIn("stands for 3 generated-name Deployments", hit["excerpt"])
+        self.assertIn("Each member whose Deployment this audit read is owned by `CalibrationPool/lab-pool`", hit["excerpt"])
+        self.assertIn("`app.kubernetes.io/part-of: calibration`", hit["excerpt"])
 
     def test_a_family_finding_takes_no_declaration_by_its_name(self):
         """A file that declares `Deployment/calibration` declares another
@@ -6867,7 +7264,7 @@ class CrashIsolationTest(unittest.TestCase):
                 return run_of(0, "[]")
             if argv[:3] == ["gcloud", "compute", "disks"] and argv[argv.index("--project") + 1] == "beta":
                 raise ValueError("could not convert string to float: 'ten'")
-            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"]):
+            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"], ["gcloud", "recommender"]):
                 return run_of(0, "[]")
             raise AssertionError(argv)
 
@@ -6886,7 +7283,7 @@ class CrashIsolationTest(unittest.TestCase):
             if argv[:3] == ["gcloud", "container", "clusters"]:
                 # A cluster with no name: `enumerate_clusters` indexes it.
                 return run_of(0, "[]" if argv[argv.index("--project") + 1] == "acme" else '[{"status": "RUNNING"}]')
-            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"]):
+            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"], ["gcloud", "recommender"]):
                 return run_of(0, "[]")
             raise AssertionError(argv)
 
@@ -7021,7 +7418,7 @@ class GetTargetProjectsTest(unittest.TestCase):
                 return run_of(0, "proj-a\nproj-b\n")
             if argv[:3] == ["gcloud", "container", "clusters"]:
                 return run_of(0, "[]")
-            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"]):
+            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"], ["gcloud", "recommender"]):
                 return run_of(0, "[]")
             raise AssertionError(argv)
 
@@ -7050,7 +7447,7 @@ class GetTargetProjectsTest(unittest.TestCase):
                 return run_of(0, json.dumps([{"name": "lane-b", "location": "us-central1", "status": "RUNNING"}]))
             if argv[:3] == ["gcloud", "compute", "disks"]:
                 return run_of(0, json.dumps([disk]))
-            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"]):
+            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"], ["gcloud", "recommender"]):
                 return run_of(0, "[]")
             raise AssertionError(argv)
 
@@ -7149,7 +7546,7 @@ class GetTargetProjectsTest(unittest.TestCase):
             if argv[:3] == ["gcloud", "compute", "disks"] and argv[argv.index("--project") + 1] == "beta":
                 disk = {"name": "left-behind", "creationTimestamp": "2020-01-01T00:00:00Z", "sizeGb": "10", "type": "pd-standard", "zone": "z"}
                 return run_of(0, json.dumps([disk]))
-            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"]):
+            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"], ["gcloud", "recommender"]):
                 return run_of(0, "[]")
             raise AssertionError(argv)
 
@@ -7235,6 +7632,8 @@ def cluster_free_run(compute=None, registry=None, projects="acme\n"):
             return run_of(0, projects)
         project = argv[argv.index("--project") + 1]
         if argv[:3] == ["gcloud", "container", "clusters"]:
+            return run_of(0, "[]")
+        if argv[:2] == ["gcloud", "recommender"]:
             return run_of(0, "[]")
         answer = (compute if argv[1] == "compute" else registry if argv[1] == "artifacts" else None)
         if answer is None:
@@ -9128,6 +9527,883 @@ class ConfigSyncSystemNamespacesTest(unittest.TestCase):
         for ns in ("resource-group-system", "config-management-system", "config-management-monitoring"):
             self.assertTrue(fw._is_system_namespace(ns), ns)
         self.assertFalse(fw._is_system_namespace("resource-group"))
+
+
+class RecommenderCorroborationTest(unittest.TestCase):
+    PROJECT = "acme"
+    LOCATION = "us-central1-a"
+    CLUSTER = "prod-a"
+    WORKLOAD_REC_NAME = "projects/123/locations/us-central1-a/recommenders/google.container.DiagnosisRecommender/recommendations/rec-wl"
+    UNCOVERED_REC_NAME = "projects/123/locations/us-central1-a/recommenders/google.container.DiagnosisRecommender/recommendations/rec-other"
+    DISK_REC_NAME = "projects/123/locations/us-central1-a/recommenders/google.compute.disk.IdleResourceRecommender/recommendations/rec-disk"
+    ADDR_REC_NAME = "projects/123/locations/us-central1/recommenders/google.compute.address.IdleResourceRecommender/recommendations/rec-addr"
+    DISMISSED_REC_NAME = "projects/123/locations/us-central1-a/recommenders/google.container.DiagnosisRecommender/recommendations/rec-dismissed"
+    SECURITY_REC_NAME = "projects/123/locations/us-central1-a/recommenders/google.container.DiagnosisRecommender/recommendations/rec-sec"
+
+    def _cost_projection(self, units, nanos=0, currency="USD", duration="2592000s"):
+        return {
+            "category": "COST",
+            "costProjection": {
+                "cost": {"currencyCode": currency, "units": str(units), "nanos": nanos},
+                "duration": duration,
+            },
+        }
+
+    def test_formats_monthly_saving_from_negative_cost_projection(self):
+        rec_usd = {"primaryImpact": self._cost_projection(-59, -429803650)}
+        self.assertEqual(fw._format_recommender_monthly_saving(rec_usd), "59.43 USD/month")
+        rec_daily = {"primaryImpact": self._cost_projection(-2, 0, duration="86400s")}
+        self.assertEqual(fw._format_recommender_monthly_saving(rec_daily), "60.00 USD/month")
+        rec_eur = {"primaryImpact": self._cost_projection(-12, -500000000, currency="EUR")}
+        self.assertEqual(fw._format_recommender_monthly_saving(rec_eur), "12.50 EUR/month")
+        rec_positive_cost = {"primaryImpact": self._cost_projection(15, 0)}
+        self.assertEqual(fw._format_recommender_monthly_saving(rec_positive_cost), "")
+        self.assertEqual(fw._format_recommender_monthly_saving({}), "")
+
+    def test_attaches_corroboration_collects_uncovered_and_caches_per_location(self):
+        cluster_entry_1 = {
+            "name": f"{self.PROJECT}/{self.LOCATION}/{self.CLUSTER}",
+            "project": self.PROJECT,
+            "location": self.LOCATION,
+            "outcome": "collected",
+            "candidates": [
+                {
+                    "check": "overrequest",
+                    "namespace": "payments",
+                    "object": "Deployment/checkout",
+                    "excerpt": "cpu overrequested",
+                }
+            ],
+        }
+        cluster_entry_2 = {
+            "name": f"{self.PROJECT}/{self.LOCATION}/other-c",
+            "project": self.PROJECT,
+            "location": self.LOCATION,
+            "outcome": "collected",
+            "candidates": [],
+        }
+        project_entry = {
+            "name": f"{fw.PROJECT_TARGET_PREFIX}{self.PROJECT}",
+            "project": self.PROJECT,
+            "location": fw.RECOMMENDER_GLOBAL_LOCATION,
+            "outcome": "collected",
+            "candidates": [
+                {
+                    "check": "unattached-disk",
+                    "namespace": "",
+                    "object": "Disk/us-central1-a:orphan-disk",
+                    "excerpt": "disk unattached",
+                },
+                {
+                    "check": "idle-address",
+                    "namespace": "",
+                    "object": "Address/us-central1:orphan-ip",
+                    "excerpt": "ip reserved",
+                },
+            ],
+        }
+        gke_recs = [
+            {
+                "name": self.WORKLOAD_REC_NAME,
+                "recommenderSubtype": "WORKLOAD_OVERPROVISIONED",
+                "description": "Reduce CPU requests on payments/checkout",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-59, -429803650),
+                "content": {
+                    "overview": {
+                        "targetClusters": [{"clusterUri": f"//container.googleapis.com/projects/123/locations/{self.LOCATION}/clusters/{self.CLUSTER}"}],
+                        "targetWorkloads": [{"kubernetesNamespace": "payments", "workloadName": "checkout", "workloadType": "Deployment"}],
+                    }
+                },
+            },
+            {
+                "name": self.UNCOVERED_REC_NAME,
+                "recommenderSubtype": "CLUSTER_IDLE_NO_RUNNING_PODS",
+                "description": "Cluster has no running pods",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-73, 0),
+                "content": {
+                    "overview": {
+                        "targetClusters": [{"clusterUri": f"//container.googleapis.com/projects/123/locations/{self.LOCATION}/clusters/other-c"}],
+                    }
+                },
+            },
+            {
+                "name": self.DISMISSED_REC_NAME,
+                "recommenderSubtype": "WORKLOAD_OVERPROVISIONED",
+                "stateInfo": {"state": "DISMISSED"},
+                "primaryImpact": self._cost_projection(-10, 0),
+            },
+            {
+                "name": self.SECURITY_REC_NAME,
+                "recommenderSubtype": "SECURITY_FINDING",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": {"category": "SECURITY"},
+            },
+        ]
+        disk_recs = [
+            {
+                "name": self.DISK_REC_NAME,
+                "recommenderSubtype": "SNAPSHOT_AND_DELETE_DISK",
+                "description": "Idle persistent disk",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-8, -500000000),
+                "content": {
+                    "overview": {
+                        "location": self.LOCATION,
+                        "resourceName": "orphan-disk",
+                        "resource": f"//compute.googleapis.com/projects/{self.PROJECT}/zones/{self.LOCATION}/disks/orphan-disk",
+                    }
+                },
+            }
+        ]
+        addr_recs = [
+            {
+                "name": self.ADDR_REC_NAME,
+                "recommenderSubtype": "DELETE_ADDRESS",
+                "description": "Idle static IP",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-7, -200000000),
+                "content": {
+                    "overview": {
+                        "location": "us-central1",
+                        "resourceName": "orphan-ip",
+                        "resource": f"//compute.googleapis.com/projects/{self.PROJECT}/regions/us-central1/addresses/orphan-ip",
+                    }
+                },
+            }
+        ]
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            rec_id = argv[argv.index("--recommender") + 1]
+            if rec_id == fw.RECOMMENDER_GKE_DIAGNOSIS:
+                return run_of(0, json.dumps(gke_recs))
+            if rec_id == fw.RECOMMENDER_COMPUTE_DISK_IDLE:
+                return run_of(0, json.dumps(disk_recs))
+            if rec_id == fw.RECOMMENDER_COMPUTE_ADDRESS_IDLE:
+                return run_of(0, json.dumps(addr_recs))
+            return run_of(0, "[]")
+
+        uncovered = fw.enrich_manifest_with_recommender(
+            [cluster_entry_1, cluster_entry_2], [project_entry], run=fake_run
+        )
+        gke_calls = [c for c in calls if fw.RECOMMENDER_GKE_DIAGNOSIS in c]
+        self.assertEqual(len(gke_calls), 1, "two clusters in one (project, location) must issue one cached Recommender call")
+        wl_corr = cluster_entry_1["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]
+        self.assertEqual(wl_corr["recommendation"], self.WORKLOAD_REC_NAME)
+        self.assertEqual(wl_corr["monthly_saving"], "59.43 USD/month")
+        disk_corr = project_entry["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]
+        self.assertEqual(disk_corr["recommendation"], self.DISK_REC_NAME)
+        self.assertEqual(disk_corr["monthly_saving"], "8.50 USD/month")
+        addr_corr = project_entry["candidates"][1][fw.RECOMMENDER_CORROBORATION_KEY]
+        self.assertEqual(addr_corr["recommendation"], self.ADDR_REC_NAME)
+        self.assertEqual(addr_corr["monthly_saving"], "7.20 USD/month")
+        self.assertEqual([u["name"] for u in uncovered], [self.UNCOVERED_REC_NAME])
+        self.assertEqual(uncovered[0]["monthly_saving"], "73.00 USD/month")
+        self.assertEqual(cluster_entry_2["candidates"], [], "uncovered recommendations must not become candidates")
+
+    def test_permission_denied_records_note_not_limitation_and_short_circuits(self):
+        cluster_entry = {
+            "name": f"{self.PROJECT}/{self.LOCATION}/{self.CLUSTER}",
+            "project": self.PROJECT,
+            "location": self.LOCATION,
+            "outcome": "collected",
+            "candidates": [],
+        }
+        project_entry = {
+            "name": f"{fw.PROJECT_TARGET_PREFIX}{self.PROJECT}",
+            "project": self.PROJECT,
+            "location": fw.RECOMMENDER_GLOBAL_LOCATION,
+            "outcome": "collected",
+            "candidates": [{"check": "unattached-disk", "namespace": "", "object": "Disk/us-central1-a:d1", "excerpt": "idle"}],
+        }
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            return run_of(1, "", "Error 403: Permission denied on recommender.containerDiagnosisRecommendations.list")
+
+        uncovered = fw.enrich_manifest_with_recommender([cluster_entry], [project_entry], run=fake_run)
+        self.assertEqual(uncovered, [])
+        self.assertEqual(len(calls), 1, "project-level 403 must short-circuit remaining recommenders")
+        self.assertEqual(project_entry["outcome"], "collected")
+        self.assertNotIn("limitations", project_entry)
+        self.assertIn("roles/recommender.viewer", project_entry[fw.RECOMMENDER_NOTES_KEY])
+
+    def test_disabled_api_records_note_not_limitation(self):
+        cluster_entry = {
+            "name": f"{self.PROJECT}/{self.LOCATION}/{self.CLUSTER}",
+            "project": self.PROJECT,
+            "location": self.LOCATION,
+            "outcome": "collected",
+            "candidates": [],
+        }
+        uncovered = fw.enrich_manifest_with_recommender(
+            [cluster_entry],
+            [],
+            run=lambda argv, **kwargs: run_of(1, "", "ERROR: SERVICE_DISABLED: Recommender API has not been used in project 123"),
+        )
+        self.assertEqual(uncovered, [])
+        self.assertNotIn("limitations", cluster_entry)
+        self.assertIn("Cloud Recommender API (recommender.googleapis.com) is not enabled", cluster_entry[fw.RECOMMENDER_NOTES_KEY])
+
+    def test_missing_state_fails_closed_and_partial_query_failure_keeps_successful_recommendations(self):
+        self.assertFalse(
+            fw._is_active_cost_recommendation(
+                {"name": self.WORKLOAD_REC_NAME, "primaryImpact": self._cost_projection(-10, 0)},
+                fw.RECOMMENDER_GKE_DIAGNOSIS,
+            )
+        )
+        cluster_entry = {
+            "name": f"{self.PROJECT}/{self.LOCATION}/{self.CLUSTER}",
+            "project": self.PROJECT,
+            "location": self.LOCATION,
+            "outcome": "collected",
+            "candidates": [
+                {"check": "overrequest", "namespace": "payments", "object": "Deployment/checkout", "excerpt": "cpu overrequested"},
+            ],
+        }
+        project_entry = {
+            "name": f"{fw.PROJECT_TARGET_PREFIX}{self.PROJECT}",
+            "project": self.PROJECT,
+            "location": fw.RECOMMENDER_GLOBAL_LOCATION,
+            "outcome": "collected",
+            "candidates": [
+                {"check": "unattached-disk", "namespace": "", "object": "Disk/us-central1-a:orphan-disk", "excerpt": "idle"},
+            ],
+        }
+        gke_recs = [
+            {
+                "name": self.WORKLOAD_REC_NAME,
+                "recommenderSubtype": "WORKLOAD_OVERPROVISIONED",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-10, 0),
+                "content": {
+                    "overview": {
+                        "targetClusters": [{"clusterUri": f"//container.googleapis.com/projects/123/locations/{self.LOCATION}/clusters/{self.CLUSTER}"}],
+                        "targetWorkloads": [{"kubernetesNamespace": "payments", "workloadName": "checkout", "workloadType": "Deployment"}],
+                    }
+                },
+            }
+        ]
+
+        def fake_run(argv, **kwargs):
+            rec_id = argv[argv.index("--recommender") + 1]
+            if rec_id == fw.RECOMMENDER_GKE_DIAGNOSIS:
+                return run_of(0, json.dumps(gke_recs))
+            return run_of(1, "", "ERROR: INTERNAL: transient 500 on projects/my-proj-403/zones/us-central1-a")
+
+        fw.enrich_manifest_with_recommender([cluster_entry], [project_entry], run=fake_run)
+        self.assertEqual(
+            cluster_entry["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]["recommendation"],
+            self.WORKLOAD_REC_NAME,
+        )
+        self.assertIn("transient 500", project_entry[fw.RECOMMENDER_NOTES_KEY])
+        self.assertNotIn("roles/recommender.viewer", project_entry[fw.RECOMMENDER_NOTES_KEY])
+        self.assertNotIn("limitations", project_entry)
+
+    def test_spent_deadline_skips_recommender_calls_with_budget_note(self):
+        cluster_entry = {
+            "name": f"{self.PROJECT}/{self.LOCATION}/{self.CLUSTER}",
+            "project": self.PROJECT,
+            "location": self.LOCATION,
+            "outcome": "collected",
+            "candidates": [],
+        }
+        calls = []
+        uncovered = fw.enrich_manifest_with_recommender(
+            [cluster_entry],
+            [],
+            run=lambda argv, **kwargs: (calls.append(argv), run_of(0, "[]"))[1],
+            deadline=0.0,
+        )
+        self.assertEqual(uncovered, [])
+        self.assertEqual(calls, [])
+        self.assertIn("budget spent", cluster_entry[fw.RECOMMENDER_NOTES_KEY])
+
+    def test_idle_nodepool_matching_enforces_cluster_location_and_zone(self):
+        entry_central = {
+            "name": f"{self.PROJECT}/us-central1-a/app",
+            "project": self.PROJECT,
+            "location": "us-central1-a",
+            "outcome": "collected",
+            "candidates": [{"check": "idle-nodepool", "namespace": "", "object": "NodePool/batch", "excerpt": "idle"}],
+        }
+        entry_east = {
+            "name": f"{self.PROJECT}/us-east1-b/app",
+            "project": self.PROJECT,
+            "location": "us-east1-b",
+            "outcome": "collected",
+            "candidates": [{"check": "idle-nodepool", "namespace": "", "object": "NodePool/batch", "excerpt": "idle"}],
+        }
+        inst_rec_name = "projects/123/locations/us-central1-a/recommenders/google.compute.instance.IdleResourceRecommender/recommendations/inst-1"
+        inst_recs = [
+            {
+                "name": inst_rec_name,
+                "recommenderSubtype": "IDLE_RESOURCE",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-40, 0),
+                "content": {
+                    "overview": {
+                        "resource": "//compute.googleapis.com/projects/acme/zones/us-central1-a/instances/gke-app-batch-1234abcd-ab12",
+                    }
+                },
+            }
+        ]
+
+        def fake_run(argv, **kwargs):
+            rec_id = argv[argv.index("--recommender") + 1]
+            loc = argv[argv.index("--location") + 1]
+            if rec_id == fw.RECOMMENDER_COMPUTE_INSTANCE_IDLE and loc == "us-central1-a":
+                return run_of(0, json.dumps(inst_recs))
+            return run_of(0, "[]")
+
+        fw.enrich_manifest_with_recommender([entry_central, entry_east], [], run=fake_run)
+        self.assertEqual(
+            entry_central["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]["recommendation"],
+            inst_rec_name,
+        )
+        self.assertNotIn(fw.RECOMMENDER_CORROBORATION_KEY, entry_east["candidates"][0])
+
+    def test_performance_upsize_recommendations_are_excluded(self):
+        upsize_machine = {
+            "name": "projects/123/locations/us-central1-a/recommenders/google.compute.instance.MachineTypeRecommender/recommendations/up-1",
+            "recommenderSubtype": "CHANGE_MACHINE_TYPE",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": {
+                "category": "PERFORMANCE",
+                "costProjection": {"cost": {"currencyCode": "USD", "units": "25", "nanos": 0}, "duration": "2592000s"},
+            },
+        }
+        upsize_workload = {
+            "name": "projects/123/locations/us-central1/recommenders/google.container.DiagnosisRecommender/recommendations/up-2",
+            "recommenderSubtype": "WORKLOAD_RIGHTSIZING",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": {"category": "PERFORMANCE"},
+        }
+        positive_cost_only = {
+            "name": "projects/123/locations/us-central1/recommenders/google.container.DiagnosisRecommender/recommendations/up-3",
+            "recommenderSubtype": "WORKLOAD_RIGHTSIZING",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": {
+                "category": "COST",
+                "costProjection": {"cost": {"currencyCode": "USD", "units": "10", "nanos": 0}, "duration": "2592000s"},
+            },
+        }
+        self.assertFalse(fw._is_active_cost_recommendation(upsize_machine, fw.RECOMMENDER_COMPUTE_MACHINE_TYPE))
+        self.assertFalse(fw._is_active_cost_recommendation(upsize_workload, fw.RECOMMENDER_GKE_DIAGNOSIS))
+        self.assertFalse(fw._is_active_cost_recommendation(positive_cost_only, fw.RECOMMENDER_GKE_DIAGNOSIS))
+
+    def test_malformed_payload_and_project_exception_are_isolated(self):
+        good_entry = {
+            "name": "good/us-central1/c1",
+            "project": "good",
+            "location": "us-central1",
+            "outcome": "collected",
+            "candidates": [],
+        }
+        bad_entry = {
+            "name": "bad/us-central1/c2",
+            "project": "bad",
+            "location": "us-central1",
+            "outcome": "collected",
+            "candidates": [],
+        }
+        malformed_and_valid = [
+            {"name": "projects/good/locations/us-central1/recommenders/google.container.DiagnosisRecommender/recommendations/bad-shape", "stateInfo": "ACTIVE", "primaryImpact": [], "content": []},
+            {
+                "name": "projects/good/locations/us-central1/recommenders/google.container.DiagnosisRecommender/recommendations/valid-sts",
+                "recommenderSubtype": "WORKLOAD_OVERPROVISIONED",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-15, 0),
+                "content": {
+                    "overview": {
+                        "targetWorkloads": [{"kubernetesNamespace": "db", "workloadType": "statefulset", "workloadName": "pg"}]
+                    }
+                },
+            },
+        ]
+
+        def fake_run(argv, **kwargs):
+            proj = argv[argv.index("--project") + 1]
+            if proj == "bad":
+                raise RuntimeError("boom in bad project")
+            return run_of(0, json.dumps(malformed_and_valid))
+
+        uncovered = fw.enrich_manifest_with_recommender([good_entry, bad_entry], [], run=fake_run, max_workers=2)
+        self.assertEqual(len(uncovered), 1)
+        self.assertEqual(uncovered[0]["target"], "StatefulSet/db/pg")
+        self.assertIn("RuntimeError: boom in bad project", bad_entry[fw.RECOMMENDER_NOTES_KEY])
+        self.assertNotIn("limitations", bad_entry)
+
+    def test_partial_permission_denied_preserves_earlier_recommender_results(self):
+        cluster_entry = {
+            "name": f"{self.PROJECT}/{self.LOCATION}/{self.CLUSTER}",
+            "project": self.PROJECT,
+            "location": self.LOCATION,
+            "outcome": "collected",
+            "candidates": [{"check": "overrequest", "namespace": "prod", "object": "Deployment/web", "excerpt": "2x"}],
+        }
+        project_entry = {
+            "name": f"project/{self.PROJECT}",
+            "project": self.PROJECT,
+            "location": "global",
+            "outcome": "collected",
+            "candidates": [{"check": "unattached-disk", "namespace": "", "object": "Disk/us-central1-a:orphan-1", "excerpt": "idle"}],
+        }
+        gke_recs = [
+            {
+                "name": self.WORKLOAD_REC_NAME,
+                "recommenderSubtype": "WORKLOAD_OVERPROVISIONED",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-20, 0),
+                "content": {
+                    "overview": {
+                        "targetClusters": [{"clusterUri": f"//container.googleapis.com/projects/123/locations/{self.LOCATION}/clusters/{self.CLUSTER}"}],
+                        "targetWorkloads": [{"kubernetesNamespace": "prod", "workloadType": "Deployment", "workloadName": "web"}],
+                    }
+                },
+            }
+        ]
+
+        def fake_run(argv, **kwargs):
+            rec_id = argv[argv.index("--recommender") + 1]
+            if rec_id == fw.RECOMMENDER_GKE_DIAGNOSIS:
+                return run_of(0, json.dumps(gke_recs))
+            return run_of(1, "", "ERROR: PERMISSION_DENIED: recommender.computeDiskIdleResourceRecommendations.list")
+
+        fw.enrich_manifest_with_recommender([cluster_entry], [project_entry], run=fake_run)
+        self.assertEqual(
+            cluster_entry["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]["recommendation"],
+            self.WORKLOAD_REC_NAME,
+        )
+        self.assertIn("permission denied", project_entry[fw.RECOMMENDER_NOTES_KEY])
+
+    def test_regional_cluster_idle_nodepool_queries_node_zones(self):
+        reg_entry = {
+            "name": f"{self.PROJECT}/us-central1/reg-app",
+            "project": self.PROJECT,
+            "location": "us-central1",
+            "outcome": "collected",
+            "candidates": [{"check": "idle-nodepool", "namespace": "", "object": "NodePool/batch", "excerpt": "idle"}],
+        }
+        inst_rec_name = "projects/123/locations/us-central1-b/recommenders/google.compute.instance.IdleResourceRecommender/recommendations/inst-reg"
+        inst_recs = [
+            {
+                "name": inst_rec_name,
+                "recommenderSubtype": "IDLE_RESOURCE",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-55, 0),
+                "content": {
+                    "overview": {
+                        "resource": "//compute.googleapis.com/projects/acme/zones/us-central1-b/instances/gke-reg-app-batch-1234abcd-ab12",
+                    }
+                },
+            }
+        ]
+        seen_timeouts = []
+
+        def fake_run(argv, **kwargs):
+            if "timeout" in kwargs:
+                seen_timeouts.append(kwargs["timeout"])
+            rec_id = argv[argv.index("--recommender") + 1]
+            loc = argv[argv.index("--location") + 1]
+            if rec_id == fw.RECOMMENDER_COMPUTE_INSTANCE_IDLE and loc == "us-central1-b":
+                return run_of(0, json.dumps(inst_recs))
+            return run_of(0, "[]")
+
+        fw.enrich_manifest_with_recommender(
+            [reg_entry],
+            [],
+            run=fake_run,
+            deadline=fw.time.monotonic() + 25,
+            cluster_zones={reg_entry["name"]: ["us-central1-b"]},
+        )
+        self.assertEqual(
+            reg_entry["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]["recommendation"],
+            inst_rec_name,
+        )
+        self.assertTrue(seen_timeouts)
+        self.assertTrue(all(1 <= t <= 25 for t in seen_timeouts))
+
+    def test_nodepool_instance_match_rejects_sibling_pool_prefix_collision(self):
+        entry = {
+            "name": f"{self.PROJECT}/us-central1-a/app",
+            "project": self.PROJECT,
+            "location": "us-central1-a",
+            "outcome": "collected",
+            "candidates": [{"check": "idle-nodepool", "namespace": "", "object": "NodePool/batch", "excerpt": "idle"}],
+        }
+        sibling_rec_name = "projects/123/locations/us-central1-a/recommenders/google.compute.instance.IdleResourceRecommender/recommendations/inst-sibling"
+        sibling_rec = {
+            "name": sibling_rec_name,
+            "recommenderSubtype": "IDLE_RESOURCE",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-90, 0),
+            "content": {
+                "overview": {
+                    "resource": "//compute.googleapis.com/projects/acme/zones/us-central1-a/instances/gke-app-batch-gpu-1234abcd-ab12",
+                }
+            },
+        }
+
+        def fake_run(argv, **kwargs):
+            rec_id = argv[argv.index("--recommender") + 1]
+            loc = argv[argv.index("--location") + 1]
+            if rec_id == fw.RECOMMENDER_COMPUTE_INSTANCE_IDLE and loc == "us-central1-a":
+                return run_of(0, json.dumps([sibling_rec]))
+            return run_of(0, "[]")
+
+        uncovered = fw.enrich_manifest_with_recommender([entry], [], run=fake_run)
+        self.assertNotIn(fw.RECOMMENDER_CORROBORATION_KEY, entry["candidates"][0])
+        self.assertEqual([u["name"] for u in uncovered], [sibling_rec_name])
+
+    def test_collect_fleet_populates_cluster_zones_from_listed_node_pools(self):
+        inst_rec_name = "projects/123/locations/us-central1-b/recommenders/google.compute.instance.IdleResourceRecommender/recommendations/inst-reg-cf"
+        inst_rec = {
+            "name": inst_rec_name,
+            "recommenderSubtype": "IDLE_RESOURCE",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-65, 0),
+            "content": {
+                "overview": {
+                    "resource": "//compute.googleapis.com/projects/acme/zones/us-central1-b/instances/gke-reg-app-batch-1234abcd-ab12",
+                }
+            },
+        }
+        clusters_payload = [
+            {
+                "name": "reg-app",
+                "location": "us-central1",
+                "status": "RUNNING",
+                "autopilot": {"enabled": False},
+                "createTime": "2026-01-01T00:00:00Z",
+                "nodePools": [
+                    {
+                        "name": "batch",
+                        "locations": ["us-central1-a", "us-central1-b"],
+                        "initialNodeCount": 1,
+                        "status": "RUNNING",
+                    }
+                ],
+            }
+        ]
+        seen_instance_zones = []
+
+        def fake_run(argv, **kwargs):
+            if argv[:4] == ["gcloud", "container", "clusters", "list"]:
+                return run_of(0, json.dumps(clusters_payload))
+            if argv[:3] == ["gcloud", "recommender", "recommendations"]:
+                rec_id = argv[argv.index("--recommender") + 1]
+                loc = argv[argv.index("--location") + 1]
+                if rec_id == fw.RECOMMENDER_COMPUTE_INSTANCE_IDLE:
+                    seen_instance_zones.append(loc)
+                    if loc == "us-central1-b":
+                        return run_of(0, json.dumps([inst_rec]))
+                return run_of(0, "[]")
+            return run_of(0, "[]")
+
+        reg_entry = {
+            "name": "acme/us-central1/reg-app",
+            "project": "acme",
+            "location": "us-central1",
+            "outcome": "collected",
+            "commands": [],
+            "candidates": [{"check": "idle-nodepool", "namespace": "", "object": "NodePool/batch", "excerpt": "idle"}],
+        }
+        proj_entry = {
+            "name": "project/acme",
+            "project": "acme",
+            "location": "project",
+            "outcome": "collected",
+            "commands": [],
+            "candidates": [],
+        }
+
+        with (
+            patch.object(fw, "collect_cluster", return_value=(reg_entry, fw.empty_fleet_facts())),
+            patch.object(fw, "collect_project_compute", return_value=proj_entry),
+        ):
+            manifest = fw.collect_fleet("acme", run=fake_run, session=FakeSession(**NO_USAGE), now=NOW)
+
+        self.assertEqual(sorted(seen_instance_zones), ["us-central1-a", "us-central1-b"])
+        cluster_out = next(c for c in manifest["clusters"] if c["name"] == "acme/us-central1/reg-app")
+        self.assertEqual(
+            cluster_out["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]["recommendation"],
+            inst_rec_name,
+        )
+
+    def test_rolled_up_idle_address_queries_member_locations_and_attaches_corroboration(self):
+        addresses = [
+            {
+                "name": f"idle-us-{i}",
+                "address": f"34.1.0.{i + 1}",
+                "addressType": "EXTERNAL",
+                "status": "RESERVED",
+                "creationTimestamp": "2026-01-01T00:00:00Z",
+                "region": "https://www.googleapis.com/compute/v1/projects/acme/regions/us-central1",
+            }
+            for i in range(6)
+        ] + [
+            {
+                "name": f"idle-eu-{i}",
+                "address": f"35.2.0.{i + 1}",
+                "addressType": "EXTERNAL",
+                "status": "RESERVED",
+                "creationTimestamp": "2026-01-01T00:00:00Z",
+                "region": "https://www.googleapis.com/compute/v1/projects/acme/regions/europe-west1",
+            }
+            for i in range(4)
+        ]
+        hits = fw.check_idle_address(addresses, set(), project=self.PROJECT, now=NOW)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["object"], f"Project/{self.PROJECT}")
+        cand = fw._emit("idle-address", hits[0])
+        proj_entry = {
+            "name": f"project/{self.PROJECT}",
+            "project": self.PROJECT,
+            "location": "global",
+            "outcome": "collected",
+            "candidates": [cand],
+        }
+        us_rec = {
+            "name": "projects/123/locations/us-central1/recommenders/google.compute.address.IdleResourceRecommender/recommendations/addr-us-0",
+            "recommenderSubtype": "IDLE_RESOURCE",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-7, 300_000_000),
+            "content": {
+                "overview": {
+                    "resource": "//compute.googleapis.com/projects/acme/regions/us-central1/addresses/idle-us-0",
+                }
+            },
+        }
+        eu_rec = {
+            "name": "projects/123/locations/europe-west1/recommenders/google.compute.address.IdleResourceRecommender/recommendations/addr-eu-1",
+            "recommenderSubtype": "IDLE_RESOURCE",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-7, 300_000_000),
+            "content": {
+                "overview": {
+                    "resource": "//compute.googleapis.com/projects/acme/regions/europe-west1/addresses/idle-eu-1",
+                }
+            },
+        }
+        other_rec = {
+            "name": "projects/123/locations/us-central1/recommenders/google.compute.address.IdleResourceRecommender/recommendations/addr-other",
+            "recommenderSubtype": "IDLE_RESOURCE",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-7, 300_000_000),
+            "content": {
+                "overview": {
+                    "resource": "//compute.googleapis.com/projects/acme/regions/us-central1/addresses/not-in-rollup",
+                }
+            },
+        }
+        queried_locations = []
+
+        def fake_run(argv, **kwargs):
+            rec_id = argv[argv.index("--recommender") + 1]
+            loc = argv[argv.index("--location") + 1]
+            self.assertEqual(rec_id, fw.RECOMMENDER_COMPUTE_ADDRESS_IDLE)
+            queried_locations.append(loc)
+            if loc == "us-central1":
+                return run_of(0, json.dumps([us_rec, other_rec]))
+            if loc == "europe-west1":
+                return run_of(0, json.dumps([eu_rec]))
+            return run_of(0, "[]")
+
+        uncovered = fw.enrich_manifest_with_recommender([], [proj_entry], run=fake_run)
+        self.assertEqual(sorted(queried_locations), ["europe-west1", "us-central1"])
+        corr = proj_entry["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]
+        self.assertIsInstance(corr, list)
+        self.assertEqual(sorted(c["recommendation"] for c in corr), [eu_rec["name"], us_rec["name"]])
+        self.assertEqual([u["name"] for u in uncovered], [other_rec["name"]])
+        self.assertNotIn(fw.ROLLUP_ADDRESS_MEMBERS_KEY, proj_entry["candidates"][0])
+
+    def test_generated_family_overrequest_attaches_corroboration_and_omits_from_uncovered(self):
+        """Generated-name Deployment families match GKE Recommender targets on concrete member names."""
+        member_a = "calibration-12345678-1234-1234-1234-123456789abc"
+        member_b = "calibration-abcdef01-2345-6789-abcd-ef0123456789"
+        old = "2026-01-01T00:00:00Z"
+        deployments = [
+            {"metadata": {"namespace": "ml", "name": member, "creationTimestamp": old}}
+            for member in (member_a, member_b)
+        ]
+        pods = [
+            {
+                "metadata": {
+                    "namespace": "ml",
+                    "name": f"{member}-5b9d8c7f6-abcde",
+                    "labels": {"pod-template-hash": "5b9d8c7f6"},
+                    "ownerReferences": [{"kind": "ReplicaSet", "name": f"{member}-5b9d8c7f6"}],
+                },
+                "spec": {
+                    "containers": [
+                        {
+                            "name": "app",
+                            "resources": {
+                                "requests": {"cpu": "1000m", "memory": "1Gi"},
+                                "limits": {"cpu": "2000m", "memory": "2Gi"},
+                            },
+                        }
+                    ]
+                },
+                "status": {"phase": "Running", "startTime": old},
+            }
+            for member in (member_a, member_b)
+        ]
+        context = {
+            "pods": pods,
+            "deployments": deployments,
+            "statefulsets": [],
+            "replicasets": [],
+            "hpas": [],
+            "limitranges": [],
+        }
+        usage_peaks = {("ml", p["metadata"]["name"]): (0.05, 64.0) for p in pods}
+        hits = fw.check_overrequest(context, usage_peaks, now=NOW, autopilot=False)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["object"], "Deployment/calibration")
+        self.assertEqual(hits[0][fw.ROLLUP_FAMILY_MEMBERS_KEY], [member_a, member_b])
+
+        cand = fw._emit("overrequest", hits[0])
+        self.assertEqual(cand[fw.ROLLUP_FAMILY_MEMBERS_KEY], [member_a, member_b])
+        cluster_entry = {
+            "name": "acme/c1",
+            "project": "acme",
+            "location": "us-central1",
+            "outcome": "collected",
+            "candidates": [cand],
+        }
+        member_rec = {
+            "name": "projects/123/locations/us-central1/recommenders/google.container.DiagnosisRecommender/recommendations/fam-a",
+            "recommenderSubtype": "RIGHTSIZE_WORKLOAD",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-18, 500_000_000),
+            "content": {
+                "overview": {
+                    "targetClusters": [
+                        {"clusterUri": "//container.googleapis.com/projects/123/locations/us-central1/clusters/c1"}
+                    ],
+                    "targetWorkloads": [
+                        {
+                            "kubernetesNamespace": "ml",
+                            "workloadType": "Deployment",
+                            "workloadName": member_a,
+                        }
+                    ],
+                }
+            },
+        }
+        other_rec = {
+            "name": "projects/123/locations/us-central1/recommenders/google.container.DiagnosisRecommender/recommendations/other-dep",
+            "recommenderSubtype": "RIGHTSIZE_WORKLOAD",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-9, 0),
+            "content": {
+                "overview": {
+                    "targetClusters": [
+                        {"clusterUri": "//container.googleapis.com/projects/123/locations/us-central1/clusters/c1"}
+                    ],
+                    "targetWorkloads": [
+                        {
+                            "kubernetesNamespace": "ml",
+                            "workloadType": "Deployment",
+                            "workloadName": "unrelated-app",
+                        }
+                    ],
+                }
+            },
+        }
+
+        def fake_run(argv, **kwargs):
+            return run_of(0, json.dumps([member_rec, other_rec]))
+
+        uncovered = fw.enrich_manifest_with_recommender([cluster_entry], [], run=fake_run)
+        corr = cluster_entry["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]
+        self.assertEqual(corr["recommendation"], member_rec["name"])
+        self.assertEqual([u["name"] for u in uncovered], [other_rec["name"]])
+        self.assertNotIn(fw.ROLLUP_FAMILY_MEMBERS_KEY, cluster_entry["candidates"][0])
+
+    def test_k8s_plural_uris_for_jobs_cronjobs_and_pods_corroborate_label_and_deduplicate(self):
+        """`jobs`, `cronjobs`, and `pods` targetResources URIs normalize to singular kinds."""
+        base_cluster = "//container.googleapis.com/projects/123/locations/us-central1/clusters/c1"
+        cases = [
+            ("batch", "jobs", "Job", "nightly-etl"),
+            ("batch", "cronjobs", "CronJob", "hourly-sync"),
+            ("core", "pods", "Pod", "standalone-worker"),
+        ]
+        # 1. Corroboration matching via targetResources URI (without targetWorkloads).
+        for group, plural, kind, name in cases:
+            uri = f"{base_cluster}/k8s/namespaces/prod/{group}/{plural}/{name}"
+            rec = {
+                "name": f"projects/123/locations/us-central1/recommenders/google.container.DiagnosisRecommender/recommendations/rec-{plural}",
+                "recommenderSubtype": "WORKLOAD_RIGHTSIZING",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-11, 0),
+                "targetResources": [uri],
+                "content": {
+                    "overview": {
+                        "targetClusters": [{"clusterUri": base_cluster}],
+                    },
+                },
+            }
+            cluster_entry = {
+                "name": "acme/c1",
+                "project": "acme",
+                "location": "us-central1",
+                "outcome": "collected",
+                "candidates": [
+                    {
+                        "check": "overrequest",
+                        "namespace": "prod",
+                        "object": f"{kind}/{name}",
+                        "summary": f"{kind}/{name} over-requested",
+                    }
+                ],
+            }
+            uncovered = fw.enrich_manifest_with_recommender(
+                [cluster_entry], [], run=lambda argv, r=rec, **kw: run_of(0, json.dumps([r]))
+            )
+            corr = cluster_entry["candidates"][0].get(fw.RECOMMENDER_CORROBORATION_KEY)
+            self.assertIsNotNone(corr, f"{plural} URI failed to corroborate {kind}/{name}")
+            self.assertEqual(corr["recommendation"], rec["name"])
+            self.assertEqual(uncovered, [])
+
+            # 2. Uncovered target labels use singular CamelCase kinds.
+            empty_cluster = {
+                "name": "acme/c1",
+                "project": "acme",
+                "location": "us-central1",
+                "outcome": "collected",
+                "candidates": [],
+            }
+            uncovered_only = fw.enrich_manifest_with_recommender(
+                [empty_cluster], [], run=lambda argv, r=rec, **kw: run_of(0, json.dumps([r]))
+            )
+            self.assertEqual(len(uncovered_only), 1)
+            self.assertEqual(uncovered_only[0]["target"], f"{kind}/prod/{name}")
+
+        # 3. Recommendation with both targetWorkloads and plural URI deduplicates to one tuple.
+        for group, plural, kind, name in cases:
+            uri = f"{base_cluster}/k8s/namespaces/prod/{group}/{plural}/{name}"
+            both_rec = {
+                "targetResources": [uri],
+                "content": {
+                    "overview": {
+                        "targetWorkloads": [
+                            {
+                                "kubernetesNamespace": "prod",
+                                "workloadType": kind,
+                                "workloadName": name,
+                            }
+                        ]
+                    },
+                },
+            }
+            self.assertEqual(fw._rec_workloads(both_rec), {("prod", kind.lower(), name)})
 
 
 if __name__ == "__main__":

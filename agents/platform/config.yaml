@@ -83,8 +83,8 @@ mcp_servers:
       SLACK_HOME_CHANNEL: "${SLACK_HOME_CHANNEL}"
       # The Teams half, declared for the same contract: send_notification
       # derives TEAMS_HOME_CHANNEL from the platform table. On the Planning
-      # Agent path the operator puts the value on the container; with the A2A
-      # gateway's Teams backend armed it does not, send_notification reads
+      # Agent path the operator puts the value on the container; where the A2A
+      # gateway serves Teams it does not, send_notification reads
       # empty, and the bare `teams` target rides the gateway's own home
       # through `a2a notify`, which is the intended route there.
       TEAMS_HOME_CHANNEL: "${TEAMS_HOME_CHANNEL}"
@@ -432,3 +432,4 @@ plugins:
     # the eval run, case and repetition to each model request's headers for the
     # replay proxy's log (plugins/eval_run_tag/__init__.py). Off, it registers nothing.
     - eval_run_tag
+    - model_identity

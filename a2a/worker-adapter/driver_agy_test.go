@@ -475,3 +475,46 @@ func TestAnAgyDeniedActionWithNoNameIsStillCounted(t *testing.T) {
 		t.Errorf("deniedDetail = %q", got)
 	}
 }
+
+// A tool step's terminal state hands its output to the adapter, once, as an
+// EventToolResult: the whole output, and what the command printed on its own
+// so a Secret it printed reads as a whole text. The step's start carries none.
+func TestAnAgyToolStepsOutputIsOneToolResult(t *testing.T) {
+	results := eventsOf(decodeAll(t, "tool"), EventToolResult)
+	if len(results) != 1 {
+		t.Fatalf("%d tool results, want 1", len(results))
+	}
+	var texts []string
+	if err := json.Unmarshal(results[0].ToolResult, &texts); err != nil || len(texts) != 2 || texts[1] != "slept" {
+		t.Errorf("tool result %s (%v), want the whole output and what the command printed", results[0].ToolResult, err)
+	}
+}
+
+// TestAnAgyToolStepsResultIsReportedOnce: a tool step's terminal state is
+// one EventToolResult however often agy repeats it, and each step index gets
+// its own.
+func TestAnAgyToolStepsResultIsReportedOnce(t *testing.T) {
+	d := agyDriver{}.NewDecoder()
+	got := 0
+	for _, l := range []string{
+		`{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command"}}`,
+		`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command"}}`,
+		`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command"}}`,
+		`{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"view_file"}}`,
+		`{"event":"step_update","step_update":{"step_index":3,"state":"ERROR","step_type":"tool","tool_name":"view_file"}}`,
+		`{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"agent_response"}}`,
+	} {
+		evs, err := d.Decode([]byte(l))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range evs {
+			if ev.Kind == EventToolResult {
+				got++
+			}
+		}
+	}
+	if got != 2 {
+		t.Errorf("%d EventToolResult, want 2 (steps 2 and 3, once each)", got)
+	}
+}

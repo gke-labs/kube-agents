@@ -80,10 +80,10 @@ _ALLOWED = Decision(allowed=True, rule_id="", message="")
 # sanctioned route often exists but differs per flag: `get-credentials` then
 # `--context` is the answer to a refused `--server`, and no fixed sentence
 # could name every such route.
-# The generic unreadable-command refusal and the asset-search type refusal
-# carry neither notice, on purpose: re-running with a spelling this module
-# accepts is the legitimate outcome there, and calling that a boundary would
-# stop retries the policy permits. The unreadable refusal's refused-retry
+# The generic unreadable-command refusal, the asset-search type refusal, and
+# the recommender/insight type refusals carry neither notice, on purpose:
+# re-running with a spelling this module accepts is the legitimate outcome
+# there, and calling that a boundary would stop retries the policy permits. The unreadable refusal's refused-retry
 # variant (#2979) carries the action notice, through the read-only refusal it
 # quotes, because there no spelling would be allowed.
 _ACTION_BOUNDARY_NOTICE = (
@@ -549,7 +549,7 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         # else can stand in for them: reservations list is the committed
         # capacity, regions describe is the quota headroom, machine-types
         # list is what the region can actually place. Missing, the job runs,
-        # reports, and silently skips most of its thirteen checks -- a clean
+        # reports, and silently skips most of its fifteen checks -- a clean
         # capacity report the agent never gathered is worse than a failed one.
         ("compute", "machine-types", "list"),
         ("compute", "regions", "describe"),
@@ -604,6 +604,15 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         ("projects", "describe"),
         ("projects", "get-iam-policy"),
         ("projects", "list"),
+        # Cloud Recommender reads: cost audit corroboration (`recommendations list`)
+        # and GKE upgrade-readiness DiagnosisInsight evidence (`insights list`).
+        # Both are pure reads held to `RECOMMENDER_ALLOWED_RECOMMENDERS` and
+        # `RECOMMENDER_ALLOWED_INSIGHT_TYPES` below; mutations (`mark-claimed`,
+        # `mark-succeeded`, `mark-failed`, `mark-dismissed`, `mark-accepted`,
+        # config updates) and all other recommender/insight types stay refused,
+        # and the tests hold that door.
+        ("recommender", "insights", "list"),
+        ("recommender", "recommendations", "list"),
         ("version",),
     }
 )
@@ -681,6 +690,8 @@ _GCLOUD_FLAGS_WITH_VALUE = frozenset(
         "--accelerator-type", "--serving-stack", "--serving-stack-version",
         "--target-itl-milliseconds", "--target-ntpot-milliseconds",
         "--target-ttft-milliseconds", "--use-case", "--namespace", "--output",
+        # `recommender recommendations list` and `recommender insights list` selectors.
+        "--recommender", "--insight-type",
     }
 )
 
@@ -701,6 +712,32 @@ _GCLOUD_FILE_WRITE_FLAGS = frozenset({"--output-path", "--log-http-log-file"})
 _ASSET_SEARCH_VERB = ("asset", "search-all-resources")
 _ASSET_SEARCH_TYPE_FLAG = "--asset-types"
 _ASSET_SEARCH_REQUIRED_TYPE = "container.googleapis.com/Cluster"
+
+# `recommender recommendations list` and `recommender insights list` are held to the exact
+# recommender and insight-type IDs the cost and upgrade-readiness audits read. `roles/recommender.viewer`
+# covers every recommender and insight type in a scoped project (including IAM, firewall, and
+# service-account recommenders), so this allowlist is what keeps unrelated recommender surfaces
+# closed to the sandbox.
+_RECOMMENDER_RECOMMENDATIONS_LIST_VERB = ("recommender", "recommendations", "list")
+_RECOMMENDER_INSIGHTS_LIST_VERB = ("recommender", "insights", "list")
+_RECOMMENDER_FLAG = "--recommender"
+_INSIGHT_TYPE_FLAG = "--insight-type"
+_RECOMMENDER_TYPE_REQUIRED_RULE = "gcp.recommender-type-required"
+_INSIGHT_TYPE_REQUIRED_RULE = "gcp.insight-type-required"
+RECOMMENDER_ALLOWED_RECOMMENDERS: frozenset[str] = frozenset(
+    {
+        "google.compute.instance.MachineTypeRecommender",
+        "google.compute.instance.IdleResourceRecommender",
+        "google.compute.disk.IdleResourceRecommender",
+        "google.compute.address.IdleResourceRecommender",
+        "google.container.DiagnosisRecommender",
+    }
+)
+RECOMMENDER_ALLOWED_INSIGHT_TYPES: frozenset[str] = frozenset(
+    {
+        "google.container.DiagnosisInsight",
+    }
+)
 
 # `--billing-account` names a scope above a project. _GCLOUD_FLAGS_WITH_VALUE is one list for every
 # command, so the flag `billing budgets list` requires was also read on every other allowlisted
@@ -1017,6 +1054,44 @@ def _asset_search_type(argv: list[str]) -> str | None:
         elif token == _ASSET_SEARCH_TYPE_FLAG and i + 1 < len(argv):
             values.append(argv[i + 1])
     return values[0] if len(values) == 1 else None
+
+
+def _gcloud_single_flag_value(argv: list[str], flag: str) -> str | None:
+    """The single value supplied for `flag` in either spelling, or None when absent, empty, or repeated.
+
+    Walks argv with the same arity rules as `_gcloud_words_and_flag` so a value
+    belonging to another flag is not mistaken for `flag`, and also counts raw
+    token names across `argv[1:]` so a second occurrence hidden behind another
+    value-taking flag cannot smuggle a disallowed value past the check.
+    """
+    if sum(1 for token in argv[1:] if token.partition("=")[0] == flag) != 1:
+        return None
+    values: list[str | None] = []
+    index = 1
+    while index < len(argv):
+        token = argv[index]
+        if token.startswith("-"):
+            name, separator, value = token.partition("=")
+            if name in _GCLOUD_BOOLEAN_FLAGS:
+                index += 1
+                continue
+            if name in _GCLOUD_FLAGS_WITH_VALUE:
+                if name == flag:
+                    if separator:
+                        values.append(value)
+                    elif index + 1 < len(argv):
+                        values.append(argv[index + 1])
+                    else:
+                        values.append(None)
+                if not separator:
+                    index += 1
+                index += 1
+                continue
+            return None
+        index += 1
+    if len(values) != 1 or not values[0]:
+        return None
+    return values[0]
 
 
 def _gcloud_verb_tuple(words: list[str]) -> tuple[str, ...]:
@@ -1636,6 +1711,117 @@ def local_render(argv: list[str]) -> bool:
     return verb is not None and verb[:2] == ("apply", _LOCAL_RENDER_SUBCOMMAND)
 
 
+# The kubectl verbs that change state (``debug`` starts a pod or container), and
+# the verbs whose second word decides. A ``kubernetes.read-only`` refusal of one
+# of these, not a local render, is a definitive write refusal: the broker marks
+# its refusal body so (credential_proxy.read_only_refusal, ``write_refusal``),
+# and a profile worker stops its task on the in-pod client's record of it. The
+# Hermes runtime's text stop holds the same two tables
+# (deploy/docker/patches/permission_refusal_stop.py MUTATING_VERBS and
+# MUTATING_SUBVERBS); test_permission_refusal_stop holds them equal.
+KUBECTL_MUTATING_VERBS = frozenset({
+    "scale", "patch", "edit", "apply", "replace", "autoscale", "annotate", "label", "create",
+    "delete", "set", "run", "expose", "cordon", "uncordon", "drain", "taint", "debug",
+})
+KUBECTL_MUTATING_SUBVERBS: dict[str, frozenset[str]] = {
+    "rollout": frozenset({"restart", "undo", "pause", "resume"}),
+    "auth": frozenset({"reconcile"}),
+    "certificate": frozenset({"approve", "deny"}),
+}
+
+
+def _short_help_cluster(token: str) -> bool:
+    """Whether ``token`` is a short-flag cluster carrying the help letter (`-hv=9`).
+
+    Plain string parsing: one dash, then ASCII letters up to an optional `=`.
+    """
+    if not token.startswith("-") or token.startswith("--"):
+        return False
+    letters = token[1:].split("=", 1)[0]
+    return letters.isascii() and letters.isalpha() and "h" in letters
+
+
+def kubectl_definitive_write(argv: list[str]) -> tuple[str, ...] | None:
+    """The verb words of a kubectl ``argv`` that tries a change, or None.
+
+    A mutating verb as the policy resolves it, that is not a local render.
+    The verb words alone (one, or two for a verb whose second word decides),
+    never the object they name. A policy rule that refuses such an argv has
+    refused a write outright, whichever rule it is.
+    """
+    if not argv or argv[0] != "kubectl" or local_render(argv):
+        return None
+    own = argv[: argv.index("--")] if "--" in argv else argv
+    # The verb parser stops at the first flag it can't size, so `apply -f m.yaml
+    # view-last-applied` reads as `apply`, though kubectl skips the flag and
+    # runs the read. A help flag inside a short cluster (`-hv=9`) also only
+    # prints help. Neither is marked: a missed mark only lets the task run on.
+    if _LOCAL_RENDER_SUBCOMMAND in own[1:] or any(_short_help_cluster(t) for t in own[1:]):
+        return None
+    verb, _ = _kubectl_verb_and_flag(argv)
+    if not kubectl_verb_is_mutating(verb):
+        return None
+    return verb[:2] if verb[0] in KUBECTL_MUTATING_SUBVERBS else verb[:1]
+
+
+def kubectl_verb_is_mutating(verb_words) -> bool:
+    """Whether the kubectl verb the policy resolved (``Decision.verb_tuple``) changes state."""
+    if not verb_words:
+        return False
+    head = verb_words[0]
+    if head in KUBECTL_MUTATING_SUBVERBS:
+        return len(verb_words) > 1 and verb_words[1] in KUBECTL_MUTATING_SUBVERBS[head]
+    return head in KUBECTL_MUTATING_VERBS
+
+
+# The kube-proxy modes under which a session pod's mutating kubectl call can
+# only fail (k8s-api-proxy/pkg/k8sapiproxy/policy.go). Under read-only-dry-run
+# kube-proxy lets a server-side dry run through only for create, update and
+# patch (`dryRunVerbs`), and on the status and scale subresources, so only a
+# kubectl verb that sends one of those is not an attempted change when it dry
+# runs on the server.
+KUBE_PROXY_MODE_READ_ONLY = "read-only"
+KUBE_PROXY_MODE_READ_ONLY_DRY_RUN = "read-only-dry-run"
+_SERVER_DRY_RUN = "server"
+# The kubectl verbs whose server-side dry run kube-proxy lets through under
+# read-only-dry-run: each sends a create, an update or a patch, or writes the
+# scale subresource. Not here, so still an attempted change when it dry runs:
+# `delete` (a DELETE), `drain` (a create on pods/eviction), `debug` (the
+# ephemeralcontainers subresource) and `certificate approve|deny` (the approval
+# subresource), which kube-proxy refuses in that mode as in read-only.
+_KUBECTL_SERVER_DRY_RUN_PASSES = frozenset({
+    "scale", "patch", "edit", "apply", "replace", "autoscale", "annotate", "label", "create",
+    "set", "run", "expose", "cordon", "uncordon", "taint", "rollout", "auth",
+})
+
+
+def kubectl_write_attempt(argv: list[str], proxy_mode: str) -> tuple[str, ...] | None:
+    """The verb of a kubectl ``argv`` that tries a change ``proxy_mode`` refuses, or None.
+
+    Reads the argv alone, never what the command printed. A definitive write
+    as ``kubectl_definitive_write`` has it (a mutating verb, not a local
+    render or a misread read); under ``read-only-dry-run`` a server-side dry
+    run of a verb kube-proxy lets through in that mode (create, update, patch,
+    or the scale subresource) is not one, and any other verb's still is. Any mode but the two read-only
+    ones answers None, so a proxy that allows writes never makes a failed
+    write look refused.
+    """
+    if proxy_mode not in (KUBE_PROXY_MODE_READ_ONLY, KUBE_PROXY_MODE_READ_ONLY_DRY_RUN):
+        return None
+    verb = kubectl_definitive_write(argv)
+    if verb is None:
+        return None
+    if proxy_mode == KUBE_PROXY_MODE_READ_ONLY_DRY_RUN:
+        own = argv[: argv.index("--")] if "--" in argv else argv
+        dry_runs = [t for t in own if t == "--dry-run" or t.startswith("--dry-run=")]
+        if (
+            dry_runs
+            and dry_runs[-1].partition("=")[2].lower() == _SERVER_DRY_RUN
+            and verb[0] in _KUBECTL_SERVER_DRY_RUN_PASSES
+        ):
+            return None
+    return verb
+
 def _refused_flags(tool: str) -> frozenset[str]:
     """Every flag the policy refuses by name for `tool`, whatever the command."""
     if tool == "kubectl":
@@ -2033,6 +2219,38 @@ def _evaluate(argv: list[str], readings: bool = True) -> Decision:
                     "index stays closed to the sandbox."
                 ),
                 offending_flag=_ASSET_SEARCH_TYPE_FLAG,
+            )
+
+        if (
+            tuple(words[: len(_RECOMMENDER_RECOMMENDATIONS_LIST_VERB)]) == _RECOMMENDER_RECOMMENDATIONS_LIST_VERB
+            and _gcloud_single_flag_value(argv, _RECOMMENDER_FLAG) not in RECOMMENDER_ALLOWED_RECOMMENDERS
+        ):
+            allowed = ", ".join(sorted(RECOMMENDER_ALLOWED_RECOMMENDERS))
+            return Decision(
+                allowed=False,
+                rule_id=_RECOMMENDER_TYPE_REQUIRED_RULE,
+                message=(
+                    "recommender recommendations list is restricted to the audit recommenders: pass "
+                    f"one {_RECOMMENDER_FLAG} value from {{{allowed}}}. Every other recommender stays "
+                    "closed to the sandbox."
+                ),
+                offending_flag=_RECOMMENDER_FLAG,
+            )
+
+        if (
+            tuple(words[: len(_RECOMMENDER_INSIGHTS_LIST_VERB)]) == _RECOMMENDER_INSIGHTS_LIST_VERB
+            and _gcloud_single_flag_value(argv, _INSIGHT_TYPE_FLAG) not in RECOMMENDER_ALLOWED_INSIGHT_TYPES
+        ):
+            allowed = ", ".join(sorted(RECOMMENDER_ALLOWED_INSIGHT_TYPES))
+            return Decision(
+                allowed=False,
+                rule_id=_INSIGHT_TYPE_REQUIRED_RULE,
+                message=(
+                    "recommender insights list is restricted to the upgrade-readiness insight type: pass "
+                    f"one {_INSIGHT_TYPE_FLAG} value from {{{allowed}}}. Every other insight type stays "
+                    "closed to the sandbox."
+                ),
+                offending_flag=_INSIGHT_TYPE_FLAG,
             )
 
         if not _gcloud_is_read_only(words):
