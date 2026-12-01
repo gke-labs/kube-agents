@@ -108,6 +108,13 @@ type teamsUX struct {
 	// cards is what each laid-out message shows now.
 	cards      map[string]teamsChatCard
 	cardsOrder []string
+	// shortcuts is the message-action asks awaiting a verdict, by the
+	// picked message's id, emptied by the verdict; credits the line naming
+	// who asked, by conversation, held from the verdict until the task
+	// starts (teams_shortcut.go).
+	shortcuts    map[string]teamsPendingShortcut
+	credits      map[string]string
+	creditsOrder []string
 }
 
 func (a *TeamsAdapter) uxLocked() *teamsUX {
@@ -116,7 +123,8 @@ func (a *TeamsAdapter) uxLocked() *teamsUX {
 			questions: map[string]teamsQuestion{}, open: map[string]string{},
 			pending: map[string]teamsPendingAnswer{}, waiting: map[string]bool{},
 			answered: map[string]bool{}, lines: map[string]string{},
-			cards: map[string]teamsChatCard{},
+			cards:     map[string]teamsChatCard{},
+			shortcuts: map[string]teamsPendingShortcut{}, credits: map[string]string{},
 		}
 	}
 	return a.ux
@@ -356,6 +364,10 @@ func teamsLineWords(words string) string {
 // choices and with the answered line, off the pull loop.
 func (a *TeamsAdapter) InboundVerified(conversation, messageID string, verified bool) {
 	a.mu.Lock()
+	if a.shortcutVerifiedLocked(conversation, messageID, verified) {
+		a.mu.Unlock()
+		return
+	}
 	ux := a.uxLocked()
 	p, ok := ux.pending[messageID]
 	delete(ux.pending, messageID)

@@ -88,7 +88,9 @@ var (
 // card work until the bound.
 func (a *TeamsAdapter) TaskStarted(conversation, taskID string) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	// A message action's ask names who asked as its task starts, before
+	// anything of the task's posts (teams_shortcut.go).
+	credit := a.takeCreditLocked(conversation)
 	now := time.Now()
 	for c, t := range a.typing {
 		a.forgetTypingLocked(c, t, now)
@@ -97,6 +99,14 @@ func (a *TeamsAdapter) TaskStarted(conversation, taskID string) {
 	t.tasks = map[string]time.Time{taskID: now}
 	t.deadline = now.Add(a.typingMax)
 	a.startTypingLocked(conversation, t)
+	a.mu.Unlock()
+	if credit != "" {
+		a.rewrites.Add(1)
+		go func() {
+			defer a.rewrites.Done()
+			a.creditShortcut(conversation, credit)
+		}()
+	}
 }
 
 // TaskTerminal records the task's end; the indicator may go on one
