@@ -4822,6 +4822,8 @@ class VcsBroker:
             )
             dm_out = git_ctx.get("decision_memory")
             dm_err = str(git_ctx.get("decision_memory_error") or "")
+            if git_ctx.get("base") != base or (dm_out is None and not dm_err):
+                dm_err = DECISION_MEMORY_HOLDBACK_ERROR_REASON
             want, reason = self._evaluate_risk_automerge(
                 payload,
                 base,

@@ -362,14 +362,21 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
             return 0, json.dumps(matches), ""
         return 1, "", "unsupported"
 
-    def _make_broker(self, *, switch: str = "on", auto_label_risk: bool = False) -> vcs_broker.VcsBroker:
+    def _make_broker(
+        self,
+        *,
+        switch: str = "on",
+        auto_label_risk: bool = False,
+        base_branch: str | None = "main",
+        git_runner: Any = None,
+    ) -> vcs_broker.VcsBroker:
         broker = vcs_broker.VcsBroker(
             self.scratch,
-            git_runner=_local_git_runner,
+            git_runner=git_runner or _local_git_runner,
             cluster_read=self._cluster_read,
             automerge_switch=lambda: switch,
             auto_label_risk=auto_label_risk,
-            base_branch="main",
+            base_branch=base_branch,
         )
         class _StubTransport:
             def ensure(self) -> None:
@@ -1880,6 +1887,189 @@ automerge:
             self.assertFalse(lbl_no_rules["labelled"])
             self.assertIn("no max_risk allow rules", lbl_no_rules["reason"])
             self.assertFalse(cls_no_rules["automerge"]["eligible_for_automerge"])
+
+    def test_okf_practice_risk_fails_closed_when_second_base_lookup_fails(self) -> None:
+        """`_practice_risk_qualifies` fails closed if the classifier's `ls-remote` fails and skips OKF."""
+        self._seed_okf_on_main(
+            "knowledge/decisions/DEC-2026-095-ls-remote.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-095\n"
+            "title: Warn when web replicas is below 5\n"
+            "status: active\n"
+            "date: 2026-11-20\n"
+            "scope:\n"
+            "  paths:\n"
+            "    - clusters/test-c1/web.yaml\n"
+            "guard:\n"
+            "  rule: Keep web replicas >= 5.\n"
+            "  severity: warn\n"
+            "  expect:\n"
+            "    file: clusters/test-c1/web.yaml\n"
+            "    path: spec.replicas\n"
+            "    op: \">=\"\n"
+            "    value: 5\n"
+            "---\n\nHold auto-merge below 5 replicas.\n",
+            "add warn okf decision for second ls-remote failure test",
+        )
+        sha = self._push_branch(
+            "platform-agent/okf-ls-remote-fail",
+            {"clusters/test-c1/web.yaml": DEPLOY_V1.replace("replicas: 3", "replicas: 4")},
+        )
+        self.forge.proposals[165] = {
+            "number": 165, "state": "open", "author": "kube-agents-bot",
+            "source": "platform-agent/okf-ls-remote-fail", "sourceRepo": "acme/infra",
+            "sourceRevision": sha, "target": "main", "labels": [],
+        }
+        ls_remote_calls = 0
+
+        def flaky_ls_remote_git(argv, cwd, check=True, config=(), **_kw):
+            nonlocal ls_remote_calls
+            if "ls-remote" in argv:
+                ls_remote_calls += 1
+                if ls_remote_calls >= 2:
+                    return subprocess.CompletedProcess(argv, 128, "", "fatal: transient ls-remote error")
+            return _local_git_runner(argv, cwd, check=check, config=config)
+
+        broker = self._make_broker(switch="on", base_branch=None, git_runner=flaky_ls_remote_git)
+        with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+            prac_res = broker.proposal_practice_label({"repository": "acme/infra", "number": 165})
+            self.assertGreaterEqual(ls_remote_calls, 2)
+            self.assertFalse(prac_res["labelled"])
+            self.assertIsNone(prac_res["label"])
+            self.assertEqual(prac_res["reason"], vcs_broker.DECISION_MEMORY_HOLDBACK_ERROR_REASON)
+            self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[165]["labels"])
+            am_state, am_desc = self.forge.statuses[(sha, vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT)]
+            self.assertEqual(am_state, "pending")
+            self.assertIn("held:", am_desc)
+
+    def test_okf_block_verdict_holds_back_risk_automerge_label_and_status(self) -> None:
+        """An active OKF `severity: block` finding on main holds back auto-merge on both label paths."""
+        self._seed_okf_on_main(
+            "knowledge/decisions/DEC-2026-096-replicas-block.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-096\n"
+            "title: Block web replicas below 5\n"
+            "status: active\n"
+            "date: 2026-11-20\n"
+            "scope:\n"
+            "  paths:\n"
+            "    - clusters/test-c1/web.yaml\n"
+            "guard:\n"
+            "  rule: Keep web replicas >= 5.\n"
+            "  severity: block\n"
+            "  expect:\n"
+            "    file: clusters/test-c1/web.yaml\n"
+            "    path: spec.replicas\n"
+            "    op: \">=\"\n"
+            "    value: 5\n"
+            "---\n\nBlock below 5 replicas.\n",
+            "add block okf decision on test-c1 web",
+        )
+        sha = self._push_branch(
+            "platform-agent/okf-block-replicas",
+            {"clusters/test-c1/web.yaml": DEPLOY_V1.replace("replicas: 3", "replicas: 4")},
+        )
+        self.forge.proposals[166] = {
+            "number": 166, "state": "open", "author": "kube-agents-bot",
+            "source": "platform-agent/okf-block-replicas", "sourceRepo": "acme/infra",
+            "sourceRevision": sha, "target": "main", "labels": [],
+        }
+        broker = self._make_broker(switch="on")
+        with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+            lbl_res = self._risk_label(broker, 166)
+            self.assertFalse(lbl_res["labelled"])
+            self.assertIsNone(lbl_res["label"])
+            self.assertIn("Decision Memory block finding", lbl_res["reason"])
+            self.assertIn("DEC-2026-096", lbl_res["reason"])
+            self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[166]["labels"])
+            am_state, am_desc = self.forge.statuses[(sha, vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT)]
+            self.assertEqual(am_state, "pending")
+            self.assertIn("held:", am_desc)
+            self.assertIn("DEC-2026-096", am_desc)
+
+            prac_res = broker.proposal_practice_label({"repository": "acme/infra", "number": 166})
+            self.assertFalse(prac_res["labelled"])
+            self.assertIsNone(prac_res["label"])
+            self.assertIn("Decision Memory block finding", prac_res["reason"])
+            self.assertIn("DEC-2026-096", prac_res["reason"])
+
+    def test_okf_fail_closed_on_base_archive_and_ls_tree_errors(self) -> None:
+        """Non-zero base `ls-tree`, extra-path `ls-tree`, and base `git archive` exits fail closed."""
+        self._seed_okf_on_main(
+            ".kube-agents/intent.yaml",
+            "paths:\n  - docs/decisions\n",
+            "add intent.yaml extra knowledge path",
+        )
+        self._seed_okf_on_main(
+            "knowledge/decisions/DEC-2026-097-ok.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-097\n"
+            "title: Keep web replicas >= 4\n"
+            "status: active\n"
+            "date: 2026-11-20\n"
+            "scope:\n"
+            "  paths:\n"
+            "    - clusters/test-c1/web.yaml\n"
+            "guard:\n"
+            "  rule: Keep web replicas >= 4.\n"
+            "  severity: warn\n"
+            "  expect:\n"
+            "    file: clusters/test-c1/web.yaml\n"
+            "    path: spec.replicas\n"
+            "    op: \">=\"\n"
+            "    value: 4\n"
+            "---\n\nCompliant at 5 replicas.\n",
+            "add compliant okf decision for git failure tests",
+        )
+        sha = self._push_branch(
+            "platform-agent/okf-git-err",
+            {"clusters/test-c1/web.yaml": DEPLOY_V1.replace("replicas: 3", "replicas: 5")},
+        )
+        cases = (
+            (
+                "base_ls_tree",
+                lambda argv: "ls-tree" in argv and vcs_broker.DM_KNOWLEDGE_DIR in argv,
+            ),
+            (
+                "extra_ls_tree",
+                lambda argv: "ls-tree" in argv and "docs/decisions" in argv,
+            ),
+            (
+                "base_archive",
+                lambda argv: "archive" in argv and "knowledge/decisions/DEC-2026-097-ok.md" in argv,
+            ),
+        )
+        for idx, (label, should_fail) in enumerate(cases, start=167):
+            with self.subTest(case=label):
+                self.forge.proposals[idx] = {
+                    "number": idx, "state": "open", "author": "kube-agents-bot",
+                    "source": "platform-agent/okf-git-err", "sourceRepo": "acme/infra",
+                    "sourceRevision": sha, "target": "main", "labels": [],
+                }
+                self.forge.statuses.pop((sha, vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT), None)
+                hit = False
+
+                def failing_git(argv, cwd, check=True, config=(), _should_fail=should_fail, **_kw):
+                    nonlocal hit
+                    if _should_fail(argv):
+                        hit = True
+                        return subprocess.CompletedProcess(argv, 128, "", "fatal: injected git failure")
+                    return _local_git_runner(argv, cwd, check=check, config=config)
+
+                broker = self._make_broker(switch="on", git_runner=failing_git)
+                with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+                    lbl_res = self._risk_label(broker, idx)
+                self.assertTrue(hit, f"expected injected failure for {label}")
+                self.assertFalse(lbl_res["labelled"])
+                self.assertIsNone(lbl_res["label"])
+                self.assertEqual(lbl_res["reason"], vcs_broker.DECISION_MEMORY_HOLDBACK_ERROR_REASON)
+                self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[idx]["labels"])
+                am_state, am_desc = self.forge.statuses[(sha, vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT)]
+                self.assertEqual(am_state, "pending")
+                self.assertIn("held:", am_desc)
 
 
 class CommitStatusForgeTests(unittest.TestCase):

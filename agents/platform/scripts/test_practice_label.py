@@ -607,7 +607,13 @@ class PracticeDecisionMemoryHoldbackTest(unittest.TestCase):
         subprocess.run(["git", "commit", "-q", "-m", msg], cwd=self.work, env=self._git_env, check=True)
         subprocess.run(["git", "push", "-q", "-u", "origin", "main"], cwd=self.work, env=self._git_env, check=True)
 
-    def _run_real_git_practice(self, *, switch: str = "on", carried_labels: tuple[str, ...] = ()) -> tuple[dict, list]:
+    def _run_real_git_practice(
+        self,
+        *,
+        switch: str = "on",
+        carried_labels: tuple[str, ...] = (),
+        git_override=None,
+    ) -> tuple[dict, list]:
         view = {
             "proposal": {
                 "state": "open",
@@ -628,6 +634,10 @@ class PracticeDecisionMemoryHoldbackTest(unittest.TestCase):
             return 0, json.dumps({"items": [deployment()]}), ""
 
         def local_git(argv, cwd, check=True, config=(), **_kw):
+            if git_override is not None:
+                override = git_override(argv, cwd)
+                if override is not None:
+                    return override
             flags = [flag for k, v in config for flag in ("-c", f"{k}={v}")]
             cmd = [argv[0], *flags, *argv[1:]] if flags else argv
             return subprocess.run(cmd, cwd=str(cwd), env=self._git_env, capture_output=True, text=True, check=check)
@@ -745,6 +755,66 @@ class PracticeDecisionMemoryHoldbackTest(unittest.TestCase):
         self.assertFalse(answer["labelled"])
         self.assertIsNone(answer["label"])
         self.assertEqual(answer["reason"], vcs_broker.DECISION_MEMORY_HOLDBACK_ERROR_REASON)
+
+    def test_block_finding_holds_back_recipe_automerge(self) -> None:
+        self._push_main(
+            {
+                "knowledge/decisions/DEC-2026-044-pdb-block.md": (
+                    "---\n"
+                    "type: decision\n"
+                    "id: DEC-2026-044\n"
+                    "title: Block maxUnavailable != 0 on shop PDBs\n"
+                    "status: active\n"
+                    "date: 2026-11-15\n"
+                    "scope:\n"
+                    "  paths:\n"
+                    "    - clusters/fleet-1/shop/*-pdb.yaml\n"
+                    "guard:\n"
+                    "  rule: Require maxUnavailable == 0 on checkout PDBs.\n"
+                    "  severity: block\n"
+                    "  expect:\n"
+                    "    file: \"clusters/fleet-1/shop/*-pdb.yaml\"\n"
+                    "    path: spec.maxUnavailable\n"
+                    "    op: \"==\"\n"
+                    "    value: 0\n"
+                    "---\n\nBlock non-zero maxUnavailable.\n"
+                ),
+            },
+            "add block okf guard for shop pdbs",
+        )
+        answer, calls = self._run_real_git_practice(switch="on")
+        self.assertFalse(answer["labelled"])
+        self.assertIsNone(answer["label"])
+        self.assertIn("Decision Memory block finding", answer["reason"])
+        self.assertIn("DEC-2026-044", answer["reason"])
+        self.assertFalse(any(c[0] == "label-ensure" for c in calls))
+
+    def test_clone_failure_and_empty_head_fail_closed_for_recipe_automerge(self) -> None:
+        cases = (
+            (
+                "clone_failed",
+                lambda argv, _cwd: (
+                    subprocess.CompletedProcess(argv, 128, "", "fatal: clone failed")
+                    if "clone" in argv
+                    else None
+                ),
+            ),
+            (
+                "empty_head",
+                lambda argv, _cwd: (
+                    subprocess.CompletedProcess(argv, 0, "", "")
+                    if "rev-parse" in argv and "HEAD" in argv
+                    else None
+                ),
+            ),
+        )
+        for label, override in cases:
+            with self.subTest(case=label):
+                answer, calls = self._run_real_git_practice(switch="on", git_override=override)
+                self.assertFalse(answer["labelled"])
+                self.assertIsNone(answer["label"])
+                self.assertEqual(answer["reason"], vcs_broker.DECISION_MEMORY_HOLDBACK_ERROR_REASON)
+                self.assertFalse(any(c[0] == "label-ensure" for c in calls))
 
 if __name__ == "__main__":
     unittest.main()

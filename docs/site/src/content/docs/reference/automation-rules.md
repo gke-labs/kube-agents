@@ -151,8 +151,8 @@ With the switch `practice` or `on`, each time the fleet audit opens or refreshes
    replicas and all of them are Ready. No other PodDisruptionBudget selects its pods or has the new
    one's name. The new budget's selector is the workload's live selector and selects no other
    workload's pods.
-5. No active Decision Memory guard on the base branch reports a `warn` or `block` finding on the
-   changed files, and the Decision Memory guard check itself succeeds.
+5. No `active` or `proposed` Decision Memory guard on the base branch reports a `warn` or `block`
+   finding on the changed files, and the Decision Memory guard check itself succeeds.
 
 For general GitOps pull requests opened by kube-agents (`proposal-create`) or updated via `publish`,
 the broker also runs deterministic git risk classification (`proposal-risk-label`):
@@ -165,13 +165,16 @@ the broker also runs deterministic git risk classification (`proposal-risk-label
 3. The broker checks `KUBEAGENTS_AUTOMERGE_MAX_RISK` (`low` or `medium`) and `.kube-agents/automation.yaml`
    on the base branch for a matching `max_risk` rule in the verified cluster environment. It also requires
    `disruptiveness: non_disruptive`, `revertability: easy`, `supported: true`, `effective_changes: true`,
-   `stale_base: false`, and no active Decision Memory `warn`/`block` finding (or guard-check error) on the
-   changed files. When all hold, it records a green `kube-agents/auto-merge` commit status on
-   the head SHA (`on`) and applies `kube-agents:would-auto-merge` (`practice`) or
-   `kube-agents:auto-merge` (`on`, when the autonomy dial allows auto-merge). If a Decision Memory
-   `warn` finding or guard-check error holds back an eligible pull request under `on`, the pull
-   request still opens without an auto-merge label. It receives a `pending` `kube-agents/auto-merge`
-   commit status naming the finding ID so a human verifies the warning before merge.
+   `stale_base: false`, and no `active` or `proposed` Decision Memory `warn`/`block` finding (or
+   guard-check error) on the changed files. When all hold, it records a green
+   `kube-agents/auto-merge` commit status on the head SHA (`on`) and applies
+   `kube-agents:would-auto-merge` (`practice`) or `kube-agents:auto-merge` (`on`, when the autonomy
+   dial allows auto-merge).
+
+   If a Decision Memory finding or guard-check error holds back an eligible pull request under `on`,
+   the pull request still opens without an auto-merge label. A finding posts a `pending`
+   `kube-agents/auto-merge` commit status naming the finding ID so a human verifies it before merge.
+   A guard-check error posts the fixed hold text (`Decision Memory guard check failed; auto-merge held for human review`) without a finding ID.
 
 A pull request that carries a label and no longer qualifies loses it when re-evaluated, which
 includes after the switch is turned back to `off` or if a pull request is retargeted. A change of
