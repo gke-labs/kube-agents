@@ -336,6 +336,22 @@ class ScaledToZero(unittest.TestCase):
         listings = {**gateway_class("eg", ENVOY), **envoy_proxy(0)}
         self.assertEqual(analyze([off_gateway()], listings=listings), [])
 
+    def test_a_class_name_that_is_not_an_object_name_is_never_read(self):
+        for class_name in ("-o=json", "--kubeconfig=/x", "Eg", "e g", "eg.", 7):
+            with self.subTest(class_name=class_name):
+                reader = FakeReader({**gateway_class("eg", ENVOY), **envoy_proxy(0)})
+                scale = stall_report.ScaleResolver(reader=reader)
+                rows = stall_report.analyze([off_gateway(class_name=class_name)], [], FakeResolver({}), NOW, None, scale)
+                self.assertEqual(reader.calls, [])
+                # Read as a Gateway whose class couldn't be found: its row stays.
+                self.assertEqual([r["detail"] for r in rows], ["Programmed=False NoResources"])
+
+    def test_gateway_class_names(self):
+        for value in ("eg", "istio", "gke-l7-global-external-managed", "a.b-c.d"):
+            self.assertTrue(stall_report.GATEWAY_CLASS_NAME_RE.fullmatch(value), value)
+        for value in ("", "-eg", "eg-", "Eg", "a..b", "a" * 254):
+            self.assertFalse(stall_report.GATEWAY_CLASS_NAME_RE.fullmatch(value), value)
+
     def test_the_programmed_row_stays_when_the_envoy_proxy_runs(self):
         listings = {**gateway_class("eg", ENVOY), **envoy_proxy(1)}
         rows = analyze([off_gateway()], listings=listings)
