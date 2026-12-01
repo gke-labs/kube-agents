@@ -44,6 +44,11 @@
 # again. Someone who can edit this policy in place, keeping its uid, could still stamp one while it
 # was loosened; that takes admin over admission policies and is accepted.
 #
+# FOR MAINTAINERS: the provenance key has been protected since this policy's first release, so no
+# released uid ever existed without it. Keep it that way. A change that would stop protecting the
+# creator or provenance keys, even briefly, must ship as a new policy object (a new name), so its uid
+# changes and every earlier stamp needs re-adoption. Never loosen this one in place.
+#
 # The operator's identity is listed below: the kustomize path's here, and the release's in the
 # chart's copy (hack/sync-chart-manifests.sh). DELETE is not matched: deleting a schedule names
 # no creator.
