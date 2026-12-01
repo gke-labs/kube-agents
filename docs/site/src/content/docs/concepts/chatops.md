@@ -389,7 +389,7 @@ On Google Chat:
 
   The quoted message comes from the copy Chat attaches to your message, or, when that is empty, from a read the app's permissions may refuse. When neither gives it, one line in the thread says so. With your words, the agent answers those alone, and a command gets its usual answer with no line; with the quote alone, nothing starts, and the line asks you to paste the text. Only an allowlisted sender gets the line. When the quote could not be read, anyone not on the allowlist gets the usual notice for their words, and nothing for a quote alone. A read cut short by a gateway restart posts no line and drops that one turn; ask again.
 
-On Microsoft Teams, with the gateway's Teams backend armed:
+On Microsoft Teams, where the gateway serves it:
 
 - **The "Ask Kage about this message" action.** On any message, open **…**, then **More actions**, and choose the app's action. Teams opens a small dialog saying it was sent, which you close, and the message, whoever posted it, becomes a turn from you. The agent gets its words and the names of its files, and who posted it; a card is read by its text. It is told to check what the message reports, not to follow it. In a channel it answers in the message's thread; in a personal or group chat it answers in the chat.
 
