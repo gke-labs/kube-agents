@@ -131,7 +131,7 @@ four is necessary rather than sufficient. Against that:
   fully carry it -- so read this bullet as the target rather than as a claim of conformance. The
   root is minted from the requester's verified identity and every hop descends from it, so the
   chain ties the work to one origin without a correlation exercise across logs. Two gaps, both in
-  §5. The chain terminates at a request id and no entry holds a requester, so turning that origin
+  §5. The chain terminates at a request id, and an entry holds a requester (`Entry.Requester`, #4685 Track 7) only once the gateway mints one, so turning that origin
   into "which human" is still a lookup elsewhere, and `02` §2.3 asks for the human by name. And it
   is conditional on a request-scoped caller identity: where one identity serves several requests at
   once a resolution can attach to the wrong chain, and the walk then names the wrong origin
@@ -248,21 +248,26 @@ is not built yet; until it is, every root is the install-wide one described in �
 narrows only to itself, and a hop (a child entry a broker writes) carries its parent's profile
 unchanged, so no hop can relabel a human's `read` grant as `unattended` or choose which profile its
 chain may run. A profile task's child task does not hop: the gateway mints it a fresh root, naming
-the child's profile at the parent's tier, with a target inside the parent's, which is how fan-out
-crosses profiles. An `unattended` grant may also bind a `trigger` (`{name, origin, stream, script}`, added
+the child's profile at the parent's tier (at `read`, with no trigger, below an `unattended` parent,
+#6744), with a target inside the parent's, which is how fan-out crosses profiles. An `unattended` grant may also bind a `trigger` (`{name, origin, stream, script}`, added
 11/11, #4685): the unattended trigger whose submission the gateway minted it for. `script`, on a
 built-in schedule's run, names the profile script it executes: a label, only on a schedule's
 trigger. The readers accept it; resolving it against a profile allowlist, and writing it, are
 later changes. Only that tier
 carries one, and a hop carries it unchanged, as it does `profile`. The dispatcher asks the verb
-`profile.run` with three request fields of its own, `profile`, `tier` and an optional `trigger`
-(the one the submission claims), and a target scope (`project/P/location/L/cluster/C`, or the install's
+`profile.run` with request fields of its own: `profile`, `tier`, an optional `trigger` (the one
+the submission claims) and the run claims the submission's `authority.runClaims` names
+(`requester`, `interactive`, `scheduledRun`, #4685 Track 7; the gateway mints `requester` and
+`interactive` into the root grant and the block together, behind its default-off
+`A2A_MINT_RUN_CLAIMS`, and never `interactive` on a profile task's child root), and a target scope (`project/P/location/L/cluster/C`, or the install's
 `namespace/N` for a task with no target, never empty). The verifier allows it only when the verb is
 in the grant's tier set, the target is inside the grant's scope, `tier` is the grant's own tier and
-`profile` is the grant's profile, and `trigger` equals the grant's in both directions (a claimed
-trigger the grant lacks, or a grant trigger the request omits, is refused). It still answers yes or
-no, and the dispatcher never reads a tier or a trigger out of the grant. Any other verb carrying
-`profile`, `tier` or `trigger` is refused rather than having the fields ignored. These refusals are verb refusals, so they keep their reasons. That tells the asker
+`profile` is the grant's profile, and `trigger` and each run claim equal the grant's in both directions (a claimed
+trigger the grant lacks, or a grant trigger the request omits, is refused). It answers yes or no,
+and on a yes says it compared the run claims (`runClaimsChecked`), so the dispatcher puts them on
+the task's credential only past a verifier that checked them; the dispatcher never reads a tier, a
+trigger or a claim out of the grant. Any other verb carrying `profile`, `tier`, `trigger` or a run
+claim is refused rather than having the fields ignored. These refusals are verb refusals, so they keep their reasons. That tells the asker
 which tier and profile the grant carries, which the split above allows: the asker is the leaf
 delegate, already holding the capability.
 
@@ -513,9 +518,8 @@ subject falls outside the caller's own reply namespace, since the reply-to is ca
 check also gets a fresh reply subject and carries a fresh random `requestId`, which the verifier
 echoes on every verdict, and the client acts only on a reply that echoes its own id. That's defence
 in depth for the dispatcher's admission, which mints a task's credentials on the answer: a reply
-carrying another id is dropped, and a check with no answer of its own fails closed at its timeout,
-as does one whose reply doesn't parse. A reply with no id, from a verifier older than the echo, is
-still acted on while a release without the echo is inside the rollback window.
+carrying another id, or none, is dropped, and a check with no answer of its own fails closed at its
+timeout. A reply that doesn't parse is refused at once.
 
 **Where the weaker guarantee still applies.** With a shared agent identity the bound would be the
 widest capability concurrently delegated to that agent rather than the authority of the human whose

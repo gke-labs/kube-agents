@@ -7,16 +7,18 @@ which `audit_report.py finish --manifest-file` cross-checks the published
 document against; the checks it runs are defined in
 governance/stockout_prevention_sop.md.
 
-**All twelve checks are converted.** Ten read structures this repository's
+**All fifteen checks are converted.** Thirteen read structures this repository's
 other collectors already read with confidence — a `ComputeClass`/`Deployment`/
-`StatefulSet`/`StorageClass`/`Node` dump, the node pools (the discovery
+`StatefulSet`/`StorageClass`/`Node` dump, a separate chunked `CapacityBuffer`
+read (`capacitybuffers.autoscaling.x-k8s.io`), the node pools (the discovery
 `clusters list` item's `nodePools`, else `gcloud container node-pools list`),
 `gcloud compute reservations list`, `gcloud compute regions describe
 --format=json(quotas)`: `ccc-missing-fallbacks`, `ccc-no-ondemand-floor`,
 `ccc-large-vm-scarcity`, `ccc-priority-starvation`,
 `ccc-mixed-disk-generations`, `ccc-hyperdisk-incompatible`,
+`ccc-unbacked-manual-fallback`, `capacity-buffer-not-ready`,
 `quota-exhaustion-risk`, `single-zone-nodepool`, `reservation-mismatch-risk`,
-`dangling-compute-class`.
+`dangling-compute-class`, `gpu-pool-missing-taint`.
 
 The other two — `spot-scarcity-risk`, off the beta Spot capacity-advice API
 (`gcloud beta compute advice capacity-history`), and
@@ -59,8 +61,9 @@ the shape anywhere, and a guess encoded as tested code looks like a fact:
 
 The rest need a read this collector does not make: namespaces for 3.12(a)'s
 namespace default, `advice capacity` for 3.8's obtainability arm, node pool
-and workload shapes for 3.3, and the region's unreserved production workloads
-for 3.10(c)'s qualifier.
+and workload shapes for 3.3, the region's unreserved production workloads
+for 3.10(c)'s qualifier, and the cluster's default-class setting for 3.13's
+`default` class.
 
 The ComputeClass field names and family-generation lists below (Gen 2 vs
 Gen 4/Hyperdisk-compatible in `ccc-mixed-disk-generations`, the
@@ -86,7 +89,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -108,7 +111,6 @@ CHECKS_REVISION = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[
     :REVISION_DIGEST_CHARS
 ]
 
-KUBECONFIG_DIR = Path(os.environ.get("HERMES_HOME") or "/opt/data") / ".kubeconfigs"
 # The rc a refused kubeconfig directory stands for in the credentials
 # result: gcloud was not run through it, and the note is the error.
 KUBECONFIG_REFUSED_RC = 1
@@ -177,8 +179,6 @@ CCC_DIMENSIONS_NEEDED = 2
 # The reservation affinity that carries its own zones, which a class-level
 # `priorityDefaults.location` cannot combine with.
 SPECIFIC_RESERVATION_AFFINITY = "Specific"
-# The field `gcloud compute regions describe --format json(quotas)` answers with.
-QUOTAS_FIELD = "quotas"
 
 # §3.8's ">20%", as a fraction, against the mean of the daily preemption
 # rates the API returns.
@@ -240,6 +240,157 @@ RESERVATION_IDLE_RATIO = 0.5
 RESERVATION_IDLE_MIN_INSTANCES = 4
 # "Alternative family fallbacks" (§3.3, §3.8) means at least a second family.
 MIN_FALLBACK_FAMILIES = 2
+# §3.13: with fewer rules than this a class has no later rule to fall back to.
+MIN_RULES_WITH_A_FALLBACK = 2
+UNBACKED_MANUAL_FALLBACK = "ccc-unbacked-manual-fallback"
+# The `needs_triage` marker on a §3.13 finding. Its fix adds node pools or
+# turns node pool auto-creation on, and which of the two is the owners' call,
+# so the automatic sweep leaves it to `/remediate`. The string matches
+# `TRIAGE_REASONS` in audit_report.py.
+MANUAL_POOL_TRIAGE = "manual-pool-fallback"
+# The fields of a priority rule that §3.13 judges, in the order its excerpt
+# names an option by.
+RULE_LABEL_FIELDS = ("nodepools", "machineType", "machineFamily")
+# The sentences of a §3.13 finding's detail. Each pair is (one, several).
+OPTION_NOUN = ("option", "options")
+HAVE = ("has", "have")
+THEM = ("it", "them")
+IT_NAMES = ("it names", "they name")
+LEAVE_AND_LIST = ("leaves automatic node pool creation off and lists", "leave automatic node pool creation off and list")
+OPTION_LIST_SEPARATOR = ", "
+OPTION_LIST_LAST = " and "
+SENTENCE_SEPARATOR = " "
+OPTIONS_LISTED = "This class lists {count} machine options in order."
+ONLY_OPTIONS_BACKED = "Only {options} {have} a node pool."
+OPTIONS_BACKED = "{options} {have} a node pool."
+OPTIONS_UNBACKED = "{options} {have} none, and automatic node pool creation is off, so GKE cannot create {them}."
+POOLS_CANNOT_GROW = "If {pools} cannot grow, pods that use this class wait."
+NO_OPTION_BACKED = "{options} {have} no node pool, and automatic node pool creation is off, so GKE cannot create {them}."
+NAMED_POOLS_MISSING = ("{options} names no node pool that exists.", "{options} name no node pool that exists.")
+SPARE_POOLS = (
+    "Node pool {pools} has this class's label and matches {options}.",
+    "Node pools {pools} have this class's label and match {options}.",
+)
+NO_OPTION = "no option"
+NO_CHECKED_OPTION = "no option that was checked"
+PODS_WAIT = "Pods that use this class wait."
+NO_NODE_ADDED = "GKE adds no node for {options}."
+OPTIONS_UNCHECKED = "{options} could not be checked: {names} no node pool and no machine type."
+# §3.15: a node pool with accelerators that no taint keeps other pods off, in
+# a cluster that also has an untainted node pool without accelerators.
+GPU_POOL_MISSING_TAINT = "gpu-pool-missing-taint"
+# §3.15 reads the pods on at most this many nodes of an unprotected pool, one
+# server-filtered read each, and names at most this many workloads and this
+# many of the cluster's other pools.
+GPU_POOL_NODES_READ_MAX = 5
+GPU_POOL_WORKLOADS_NAMED_MAX = 5
+GPU_POOL_PLAIN_POOLS_NAMED_MAX = 3
+FIELD_SELECTOR_KEY = "fieldSelector"
+PODS_ON_NODE_SELECTOR = "spec.nodeName={node}"
+# What stands for a node's name in a §3.15 finding's command: the read is one
+# for each node, and a command that named the nodes would change with every
+# replaced node, and the run's digest with it. The query is built with a
+# plain token, which the URL encoding leaves as it is; the command that is
+# published shows the slot as the procedure writes it.
+NODE_NAME_PLACEHOLDER = "NODE_NAME"
+NODE_NAME_SHOWN = "<node>"
+DAEMONSET_KIND = "DaemonSet"
+POD_FINISHED_PHASES = frozenset({"Succeeded", "Failed"})
+# A container's resource fields, and the domain of NVIDIA's device resources:
+# `nvidia.com/gpu`, and the other names that NVIDIA's device plugin can
+# advertise: `nvidia.com/mig-…` for a MIG slice under its `mixed` MIG
+# strategy, `nvidia.com/gpu.shared` for a shared GPU with
+# `renameByDefault=true`.
+CONTAINER_RESOURCE_FIELDS = ("requests", "limits")
+GPU_RESOURCE_DOMAIN = "nvidia.com/"
+# A quantity that declares none of a resource: `0`, `"0"`, `"0.0"`, or a zero
+# with a suffix (`0m`). Chart templates write it for an optional resource.
+ZERO_QUANTITY_RE = re.compile(r"^\s*[+-]?(?:0+(?:\.0*)?|\.0+)(?:[eE][+-]?\d+)?[A-Za-z]{0,2}\s*$")
+NODE_POOL_OBJECT = "NodePool/{name}"
+EXCERPT_SEPARATOR = "; "
+# How a failed read is written to the log.
+READ_FAILURE = "rc={rc}: {stderr}"
+NO_STDERR = "no stderr"
+# §3.15's grade when pods that request no GPU run on the pool now; without
+# one it is the configuration alone, `SEVERITY`'s entry.
+GPU_POOL_IN_USE_SEVERITY = "major"
+# The sentences of a §3.15 finding's excerpt. The pods sentence comes before
+# the list of other pools, so a long list is what a cut excerpt loses.
+GPU_POOL_ACCELERATOR = "{count} x {kind}"
+GPU_POOL_ACCELERATOR_COUNT_UNKNOWN = "?"
+GPU_POOL_ACCELERATOR_KIND_UNKNOWN = "accelerator"
+GPU_POOL_ACCELERATORS = "{accelerators} on {machine_type}"
+GPU_POOL_NO_TAINT = "no NoSchedule or NoExecute taint in the pool's settings"
+# Each pair is (one, several).
+GPU_POOL_PLAIN_POOLS = (
+    "the cluster also has an untainted node pool without accelerators ({pools})",
+    "the cluster also has untainted node pools without accelerators ({pools})",
+)
+GPU_POOL_NO_NODE = "the pool has no node now, so no pod runs on it"
+GPU_POOL_PODS_UNREAD = "the pods on its nodes were not read"
+GPU_POOL_NODES_READ = "nodes read: {read} of {live}"
+GPU_POOL_NO_STRAY_POD = (
+    "no pod that requests no GPU runs on its nodes now ({nodes}; DaemonSet pods, system pods, finished pods and pods with a resource claim are not counted)"
+)
+GPU_POOL_STRAY_PODS = (
+    "{count} pod that requests no GPU runs on its nodes now ({nodes}): {workloads}",
+    "{count} pods that request no GPU run on its nodes now ({nodes}): {workloads}",
+)
+GPU_POOL_AND_MORE = " and {count} more"
+UNKNOWN_MACHINE_TYPE = "an unknown machine type"
+# Why §3.15 does not apply on Autopilot, and the one `limitations` sentence
+# for a cluster whose pods read failed. The sentence carries no exit code, no
+# tool output and no list of pools: it is read in chat, on a line the chat
+# card caps, and in a cell of the ledger, which is the shorter of the two,
+# and each finding's excerpt already says its pods were not read. It holds
+# no semicolon, because a cluster's gaps are joined with one. The failure's
+# detail goes to the log.
+GPU_POOL_AUTOPILOT_REASON = "GKE Autopilot: GKE creates and manages the nodes, and exposes no user node pool whose taints could be missing."
+GPU_POOL_PODS_UNREAD_LIMITATION = "pods on a GPU node pool with no taint could not be read, so such a pool's finding is graded on its settings alone"
+# What a failed node pools read adds for §3.15 to that read's `limitations` sentence.
+GPU_POOL_POOLS_UNREAD_CLAUSE = f"and {GPU_POOL_MISSING_TAINT} read no node pool's taints"
+# The name GKE gives the cluster-level default ComputeClass.
+CLUSTER_DEFAULT_CLASS = "default"
+# §3.14: CapacityBuffer readiness check (autoscaling.x-k8s.io/v1beta1, GKE 1.35.2+).
+# Queried outside the main dump gate so clusters earlier than 1.35.2 without the CRD
+# map cleanly to `checks_not_applicable` instead of failing the dump gate.
+CAPACITY_BUFFER_CHECK = "capacity-buffer-not-ready"
+CAPACITY_BUFFER_RESOURCE = "capacitybuffers.autoscaling.x-k8s.io"
+CAPACITY_BUFFER_KIND = "CapacityBuffer"
+KUBECTL_CHUNK_SIZE_ARG = "--chunk-size=500"
+RESOURCE_TYPE_ABSENT_MARKERS = ("doesn't have a resource type", "no matches for kind")
+CAPACITY_BUFFER_READY_FOR_PROVISIONING = "ReadyForProvisioning"
+CAPACITY_BUFFER_LIMITED_BY_QUOTAS = "LimitedByQuotas"
+CAPACITY_BUFFER_READY = "Ready"
+CAPACITY_BUFFER_PROVISIONING = "Provisioning"
+# Upstream kubernetes/autoscaler v1beta1 sets Provisioning=False (BufferIsEmpty)
+# when desired replicas resolve to 0 (spec.replicas == 0, or a dynamic
+# scalableRef buffer whose target is scaled to 0 with LimitedByQuotas != True).
+CAPACITY_BUFFER_EMPTY_REASON = "BufferIsEmpty"
+# Upstream v1beta1 emits ReadyForProvisioning, LimitedByQuotas, and Provisioning
+# with no Ready condition in steady state (healthy buffers remain
+# Provisioning=True / FakePodsInjected). When a controller also reports an
+# integer status.readyReplicas below status.replicas (>0), wait 15 minutes from
+# Provisioning's lastTransitionTime before flagging sustained shortfall.
+CAPACITY_BUFFER_PROVISIONING_GRACE_S = 900
+SECONDS_PER_MINUTE = 60
+CAPACITY_BUFFER_MESSAGE_MAX_CHARS = 500
+CAPACITY_BUFFER_SEVERITY_MAJOR = "major"
+CAPACITY_BUFFER_SEVERITY_CRITICAL = "critical"
+CAPACITY_BUFFER_NOT_APPLICABLE_REASON = (
+    "Cluster API server does not serve capacitybuffers.autoscaling.x-k8s.io (requires GKE 1.35.2+)."
+)
+CAPACITY_BUFFER_IMPACT = (
+    "CapacityBuffer cannot hold pre-warmed node headroom, so incoming workloads "
+    "face cold scale-up delays or capacity exhaustion when traffic spikes."
+)
+RFC3339_UTC_SUFFIX = "Z"
+RFC3339_UTC_OFFSET = "+00:00"
+RFC3339_FRACTIONAL_RE = re.compile(r"(\.\d{6})\d+")
+# What `_priority_family` returns for the N1 machine types whose names do not
+# lead with the family (`custom-4-8192`, `f1-micro`, `g1-small`), and the family they are.
+N1_TYPE_PREFIXES = frozenset({"custom", "f1", "g1"})
+N1_FAMILY = "n1"
 ERROR_EXCERPT_CHARS = 300
 STDERR_EXCERPT_CHARS = 200
 # `2026-09-30T14:43:39`: an RFC 3339 log timestamp cut to whole seconds.
@@ -302,6 +453,11 @@ for _shared_dir in SHARED_SCRIPT_DIRS:
 import fleet_scope_args  # noqa: E402
 import collector_run  # noqa: E402
 import broker_admission  # noqa: E402
+import credential_proxy_client  # noqa: E402
+# The per-cluster kubeconfig directory: `credential_proxy_client.kubeconfig_dir`,
+# the one resolver ($KUBE_AGENTS_KUBECONFIG_DIR when set, else
+# `$HERMES_HOME/.kubeconfigs`), read once at import.
+KUBECONFIG_DIR = credential_proxy_client.kubeconfig_dir()
 import logging_reads  # noqa: E402
 # The Config Connector read that `main` adds to the manifest: this stream's
 # `manifest` fixes can edit Config Connector declarations, and `finish` says so
@@ -515,6 +671,8 @@ IMPACT = {
     "ccc-priority-starvation": "Excessive priority rules (>10) exceed the autoscaler solver cache limit, triggering backoff loops that starve lower priorities.",
     "ccc-mixed-disk-generations": "Stateful PV workload mixes Gen 2 and Gen 4 machine families, causing volume attachment failures and deadlocks when scaling across nodes.",
     "ccc-hyperdisk-incompatible": "Autoscaler fallback lands on an older machine family that does not support Hyperdisk, causing node provisioning or pod volume attachment to fail.",
+    UNBACKED_MANUAL_FALLBACK: "Automatic node pool creation is off for this class, so GKE uses only the node pools that exist. A machine option with no node pool is one that GKE cannot use, and pods that use this class wait when its node pools cannot take them.",
+    GPU_POOL_MISSING_TAINT: "Nothing in this node pool's settings keeps pods that request no GPU off its GPU machines, and the cluster has other node pools for them. Such pods can fill the GPU machines, so GPU capacity is paid for work that does not use it and GPU pods can be left waiting.",
     "quota-exhaustion-risk": f"A regional GCP capacity quota is at {QUOTA_EXHAUSTION_RATIO:.0%} or more of its limit; once it is reached, Cluster Autoscaler cannot provision additional nodes in that region even if physical capacity exists.",
     # Both arms of §3.9 set their own `impact` on the hit -- and a pool
     # matching both gets both sentences -- so this entry is the fallback
@@ -527,6 +685,7 @@ IMPACT = {
     "dangling-compute-class": "Workload cannot be scheduled due to dangling class references, invalid CRD configuration, or missing node tolerations, causing permanent Pending state.",
     "spot-scarcity-risk": "Spot machine shapes have high historical preemption rates and severe obtainability constraints, putting workload uptime at extreme risk.",
     "autoscaler-out-of-resources": "Autoscaler has actively failed scale-up attempts due to physical cloud stockouts, quota exhaustion, or pod subnet IP exhaustion.",
+    CAPACITY_BUFFER_CHECK: CAPACITY_BUFFER_IMPACT,
 }
 SEVERITY = {
     "ccc-missing-fallbacks": "critical",
@@ -535,12 +694,15 @@ SEVERITY = {
     "ccc-priority-starvation": "critical",
     "ccc-mixed-disk-generations": "critical",
     "ccc-hyperdisk-incompatible": "critical",
+    UNBACKED_MANUAL_FALLBACK: "major",
+    GPU_POOL_MISSING_TAINT: "minor",  # overridden to major when pods that request no GPU run on the pool
     "quota-exhaustion-risk": "critical",
     "single-zone-nodepool": "major",
     "reservation-mismatch-risk": "major",  # overridden to critical for a broken/bypassed binding
     "dangling-compute-class": "critical",
     "spot-scarcity-risk": "major",
     "autoscaler-out-of-resources": "critical",
+    CAPACITY_BUFFER_CHECK: CAPACITY_BUFFER_SEVERITY_CRITICAL,  # overridden to major for ReadyForProvisioning=False, partial LimitedByQuotas=True, and Provisioning=False
 }
 
 
@@ -599,9 +761,13 @@ Run = collector_run.Run
 listing_fields = collector_run.listing_fields
 listed_node_pools = collector_run.listed_node_pools
 run_and_gate = collector_run.run_and_gate
+region_of = collector_run.region_of
+region_quotas_argv = collector_run.region_quotas_argv
+fetch_region_quotas = collector_run.fetch_region_quotas
 TIMEOUT_RC = collector_run.TIMEOUT_RC
 paged_dump = collector_run.paged_dump
 paged_command_text = collector_run.paged_command_text
+CHAIN_SEPARATOR = collector_run.CHAIN_SEPARATOR
 default_run = functools.partial(collector_run.default_run, timeout=DEFAULT_TIMEOUT_S)
 
 # The per-cluster reads. ComputeClass is a CRD (`cloud.google.com`) outside the
@@ -941,13 +1107,6 @@ def enumerate_clusters(project: str, *, run: RunFn) -> tuple[list[dict], list[di
     return running, not_running
 
 
-def region_of(location: str) -> str:
-    """A zonal location (`us-central1-a`) truncated to its region
-    (`us-central1`); a regional location is returned unchanged."""
-    parts = (location or "").rsplit("-", 1)
-    return parts[0] if len(parts) == 2 and len(parts[1]) == 1 else location
-
-
 # --------------------------------------------------------------------------- #
 # ComputeClass structural analysis (3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.12)
 # --------------------------------------------------------------------------- #
@@ -1272,6 +1431,158 @@ def check_ccc_hyperdisk_incompatible(cc: dict, uses_hyperdisk: bool) -> dict | N
     if incompatible:
         return {"object": f"ComputeClass/{cc['metadata']['name']}", "excerpt": f"fallback includes Hyperdisk-incompatible families {sorted(incompatible)}"}
     return None
+
+
+def _manual_fallback_class(cc: dict) -> bool:
+    """§3.13's scope: node pool auto-creation is not on and the class lists a
+    rule to fall back to.
+
+    `is not True`, as `check_dangling_compute_class` reads the field: the CRD
+    defaults it to off. A class in Autopilot mode (`spec.autopilot.enabled`)
+    is out of scope: GKE creates its nodes, so it has no manual pool to lack.
+    """
+    spec = cc.get("spec") or {}
+    if (spec.get("nodePoolAutoCreation") or {}).get("enabled") is True or (spec.get("autopilot") or {}).get("enabled") is True:
+        return False
+    return len(spec.get("priorities") or []) >= MIN_RULES_WITH_A_FALLBACK
+
+
+def _class_pools(class_name: str, node_pools: list[dict]) -> list[dict]:
+    """The node pools that carry the class label."""
+    return [pool for pool in node_pools if ((pool.get("config") or {}).get("labels") or {}).get(COMPUTE_CLASS_LABEL) == class_name]
+
+
+def _cluster_default_class(cc: dict) -> bool:
+    """The class §3.13 leaves to the SOP's by-hand list. Where a cluster's
+    default-class setting is on, node pools serve the class named `default`
+    without the class label, and this collector does not read that setting."""
+    return (cc.get("metadata") or {}).get("name") == CLUSTER_DEFAULT_CLASS
+
+
+def _pool_family(machine_type: str) -> str:
+    """A pool's machine family. Compute Engine names an N1 custom type with no
+    family prefix (`custom-4-8192`) and the N1 shared-core types `f1-micro`
+    and `g1-small`; every other family leads its types (`n2-custom-4-8192`)."""
+    family = _priority_family({"machineType": machine_type})
+    return N1_FAMILY if family in N1_TYPE_PREFIXES else family
+
+
+def _rule_pools(rule: dict, class_name: str, node_pools: list[dict]) -> list[str] | None:
+    """The names of the node pools that back one priority rule, or None when
+    the rule names neither pools nor a machine, so the pool list cannot answer.
+
+    A `nodepools` rule is backed by a pool it names; one existing name is
+    enough. A `machineType` or `machineFamily` rule is backed by a pool that
+    carries the class label and has that type or family; a pool without the
+    label is not the class's.
+    """
+    named = rule.get("nodepools") or []
+    if named:
+        existing = {pool.get("name") for pool in node_pools}
+        return [pool_name for pool_name in named if pool_name in existing]
+    if _priority_names_no_machine(rule):
+        return None
+    own = [(pool.get("name") or "", (pool.get("config") or {}).get("machineType") or "") for pool in _class_pools(class_name, node_pools)]
+    if rule.get("machineType"):
+        return [pool_name for pool_name, machine_type in own if machine_type == rule["machineType"]]
+    return [pool_name for pool_name, machine_type in own if _pool_family(machine_type) == rule["machineFamily"]]
+
+
+def _and_list(parts: list[str]) -> str:
+    """`a`, `a and b`, `a, b and c`."""
+    if len(parts) <= 1:
+        return "".join(parts)
+    return f"{OPTION_LIST_SEPARATOR.join(parts[:-1])}{OPTION_LIST_LAST}{parts[-1]}"
+
+
+def _option_what(rule: dict) -> str:
+    """What one option asks for, as the finding names it: its node pools, its
+    machine type or its machine family; empty for a rule that names none."""
+    for field in RULE_LABEL_FIELDS:
+        if rule.get(field):
+            value = rule[field]
+            return OPTION_LIST_SEPARATOR.join(value) if isinstance(value, list) else str(value)
+    return ""
+
+
+def _options(positions: list[int], priorities: list[dict], pools_of: list[list[str] | None] | None = None) -> str:
+    """`option 1 (default-pool)`, `options 2 (n4) and 3 (c3)`: the options at
+    these 1-based places, each with what it asks for when it names something.
+    With `pools_of`, an option that names node pools shows the ones that
+    exist, not the names it lists."""
+    named = []
+    for position in positions:
+        rule = priorities[position - 1]
+        what = OPTION_LIST_SEPARATOR.join(pools_of[position - 1] or []) if pools_of and rule.get("nodepools") else _option_what(rule)
+        named.append(f"{position} ({what})" if what else str(position))
+    return f"{OPTION_NOUN[len(positions) > 1]} {_and_list(named)}"
+
+
+def _sentence_start(text: str) -> str:
+    """The text with its first letter in upper case and the rest as it is."""
+    return text[:1].upper() + text[1:]
+
+
+def check_ccc_unbacked_manual_fallback(cc: dict, node_pools: list[dict]) -> dict | None:
+    """§3.13: a class in `_manual_fallback_class`'s scope with a priority rule
+    no node pool backs. GKE creates no pool for that rule, so the fallback the
+    class lists does not exist.
+
+    A rule `_rule_pools` cannot judge is neither counted as backed nor
+    flagged; the excerpt names it. The cluster default class is not judged
+    here (`_cluster_default_class`).
+
+    The excerpt is the finding's detail on the ledger, written for a reader
+    who does not know ComputeClasses: a priority rule is an "option".
+    """
+    if not _manual_fallback_class(cc) or _cluster_default_class(cc):
+        return None
+    name = cc["metadata"]["name"]
+    priorities = cc["spec"]["priorities"]
+    pools_of = [_rule_pools(rule, name, node_pools) for rule in priorities]
+    unbacked = [position for position, pools in enumerate(pools_of, 1) if pools == []]
+    backed = [position for position, pools in enumerate(pools_of, 1) if pools]
+    unjudged = [position for position, pools in enumerate(pools_of, 1) if pools is None]
+    if not unbacked:
+        return None
+    # An option that names node pools is not one GKE would create a pool for,
+    # so a missing named pool gets its own sentence.
+    named_missing = [position for position in unbacked if priorities[position - 1].get("nodepools")]
+    no_pool = [position for position in unbacked if position not in named_missing]
+    many = len(no_pool) > 1
+    all_checked = not unjudged
+    backing = list(dict.fromkeys(pool_name for position in backed for pool_name in pools_of[position - 1]))
+    # A node pool with the class's label that is behind no option. Pods may
+    # still run on it, so with one the detail says only what GKE does not do.
+    spare = [
+        (pool.get("name") or "", (pool.get("config") or {}).get("machineType") or "")
+        for pool in _class_pools(name, node_pools)
+        if pool.get("name") not in backing
+    ]
+    sentences = [OPTIONS_LISTED.format(count=len(priorities))]
+    if backed:
+        # "Only" speaks for every option, so it needs every option checked.
+        options_backed = _options(backed, priorities, pools_of)
+        template = ONLY_OPTIONS_BACKED if all_checked else OPTIONS_BACKED
+        sentences.append(template.format(options=options_backed if all_checked else _sentence_start(options_backed), have=HAVE[len(backed) > 1]))
+        if no_pool:
+            sentences.append(OPTIONS_UNBACKED.format(options=_sentence_start(_options(no_pool, priorities)), have=HAVE[many], them=THEM[many]))
+    elif no_pool:
+        sentences.append(NO_OPTION_BACKED.format(options=_sentence_start(_options(no_pool, priorities)), have=HAVE[many], them=THEM[many]))
+    if named_missing:
+        sentences.append(NAMED_POOLS_MISSING[len(named_missing) > 1].format(options=_sentence_start(_options(named_missing, priorities))))
+    if unjudged:
+        several = len(unjudged) > 1
+        sentences.append(OPTIONS_UNCHECKED.format(options=_sentence_start(_options(unjudged, priorities)), names=IT_NAMES[several]))
+    if spare:
+        pools = _and_list([f"{pool_name} ({machine_type})" if machine_type else pool_name for pool_name, machine_type in spare])
+        sentences.append(SPARE_POOLS[len(spare) > 1].format(pools=pools, options=NO_OPTION if all_checked else NO_CHECKED_OPTION))
+        sentences.append(NO_NODE_ADDED.format(options=_options(unbacked, priorities)))
+    elif all_checked:
+        # What follows for pods is said only where every option was checked:
+        # an option the pool list cannot answer may still place them.
+        sentences.append(POOLS_CANNOT_GROW.format(pools=_and_list(backing)) if backed else PODS_WAIT)
+    return {"object": f"ComputeClass/{name}", "excerpt": SENTENCE_SEPARATOR.join(sentences), "needs_triage": MANUAL_POOL_TRIAGE}
 
 
 def _reads_pool_labels(workload: dict, compute_classes_by_name: dict[str, dict]) -> bool:
@@ -1632,6 +1943,180 @@ def check_single_zone_nodepool(pool: dict, has_nap: bool, current_node_count: in
 
 
 # --------------------------------------------------------------------------- #
+# 3.15 gpu-pool-missing-taint
+# --------------------------------------------------------------------------- #
+
+
+def has_accelerators(pool: dict) -> bool:
+    """Whether the node pool's settings list GPUs: `config.accelerators` is
+    GKE's list of them. A pool without that list is not this check's subject."""
+    return bool((pool.get("config") or {}).get("accelerators"))
+
+
+def blocks_untolerating_pods(taints: Sequence[dict]) -> bool:
+    """Whether one of a pool's taints, in the scheduler's shape
+    (`pool_taint_records`), keeps a pod with no toleration off its nodes: any
+    key, a blocking effect. GKE's own `nvidia.com/gpu=present:NoSchedule`, a
+    ComputeClass taint and an owner's own dedicated taint all do; a
+    `PreferNoSchedule` taint does not."""
+    from upgrade_retrospective import BLOCKING_TAINT_EFFECTS
+
+    return any((taint.get("effect") or "") in BLOCKING_TAINT_EFFECTS for taint in taints)
+
+
+def pool_opted_out(pool: dict) -> bool:
+    """The standard exclusion S4 for a node pool: the opt-out label among the node labels in the
+    pool's settings (`config.labels`). It is read from the settings, so it is
+    read the same for a pool with no node; a label put on a live node by hand
+    is not read."""
+    return ((pool.get("config") or {}).get("labels") or {}).get(OPT_OUT_LABEL) == OPT_OUT_VALUE
+
+
+def declares_none(quantity: object) -> bool:
+    """Whether a resource quantity is a declared zero: the key is there and
+    asks for nothing."""
+    return bool(ZERO_QUANTITY_RE.match(str(quantity)))
+
+
+def pod_requests_gpu(pod: dict) -> bool:
+    """Whether any container of the pod asks for an NVIDIA device resource,
+    under `requests` or `limits` (Kubernetes defaults a missing request to
+    the limit): `nvidia.com/gpu`, or another name in that domain, which
+    NVIDIA's device plugin can be set to advertise a MIG slice or a shared
+    GPU by. A declared zero asks for none, so it is no request; a quantity
+    that does not read as zero counts as one."""
+    spec = pod.get("spec") or {}
+    containers = [*(spec.get("containers") or []), *(spec.get("initContainers") or [])]
+    return any(
+        str(resource).startswith(GPU_RESOURCE_DOMAIN) and not declares_none(quantity)
+        for container in containers
+        if isinstance(container, dict)
+        for field in CONTAINER_RESOURCE_FIELDS
+        for resource, quantity in ((container.get("resources") or {}).get(field) or {}).items()
+    )
+
+
+def pods_without_gpu(pods: Sequence[dict], node_names: Sequence[str]) -> list[dict]:
+    """The pods on these nodes that §3.15 counts: on one of the nodes, not
+    finished, not a DaemonSet's (every node runs those), not in a system
+    namespace, requesting no GPU, and holding no resource claim. A pod with a
+    resource claim may take its GPU through the claim, which this read cannot
+    resolve, so it is left out rather than named as work that needs no GPU."""
+    on_nodes = set(node_names)
+    counted = []
+    for pod in pods:
+        if not isinstance(pod, dict):
+            continue
+        meta = pod.get("metadata") or {}
+        spec = pod.get("spec") or {}
+        if spec.get("nodeName") not in on_nodes:
+            continue
+        if (pod.get("status") or {}).get("phase") in POD_FINISHED_PHASES:
+            continue
+        if any(isinstance(o, dict) and o.get("kind") == DAEMONSET_KIND for o in meta.get("ownerReferences") or []):
+            continue
+        if _is_system_namespace(str(meta.get("namespace") or "")):
+            continue
+        if pod_requests_gpu(pod) or spec.get("resourceClaims"):
+            continue
+        counted.append(pod)
+    return counted
+
+
+def pods_on_node_query(node_name: str) -> dict[str, str]:
+    """The server-side filter of one node's pods."""
+    return {FIELD_SELECTOR_KEY: PODS_ON_NODE_SELECTOR.format(node=node_name)}
+
+
+def read_pods_on_nodes(node_names: Sequence[str], *, run: RunFn, env: dict) -> tuple[list[dict] | None, str]:
+    """The pods on each of these nodes, one server-filtered paged read a
+    node. `(pods, "")` on success; `(None, why)` when a read failed: the
+    finding then files on the pool's settings alone, and `why` is for the log."""
+    pods: list[dict] = []
+    for name in node_names:
+        parsed, result = paged_dump((PODS_KIND,), run=run, env=env, query=pods_on_node_query(name))
+        if parsed is None:
+            return None, READ_FAILURE.format(rc=result.rc, stderr=result.stderr.strip()[:STDERR_EXCERPT_CHARS] or NO_STDERR)
+        pods.extend(p for p in parsed.get("items") or [] if isinstance(p, dict))
+    return pods, ""
+
+
+def _named_with_rest(names: Sequence[str], limit: int) -> str:
+    """`names` joined, the first `limit` of them, with the rest counted."""
+    shown = OPTION_LIST_SEPARATOR.join(names[:limit])
+    return shown + GPU_POOL_AND_MORE.format(count=len(names) - limit) if len(names) > limit else shown
+
+
+def gpu_pool_unprotected(pool: dict, taints: Sequence[dict], plain_pools: Sequence[str]) -> bool:
+    """What the pool's settings alone decide: it has accelerators, no blocking
+    taint and no opt-out label, and the cluster has another pool
+    (`plain_pools`) for a pod with no toleration. No pod is read for a pool
+    this clears."""
+    return has_accelerators(pool) and bool(plain_pools) and not blocks_untolerating_pods(taints) and not pool_opted_out(pool)
+
+
+def check_gpu_pool_missing_taint(
+    pool: dict, taints: Sequence[dict], plain_pools: Sequence[str], live_node_count: int, stray_pods: Sequence[dict] | None, nodes_read: int
+) -> dict | None:
+    """A node pool with accelerators that no blocking taint protects, on a
+    cluster that also has a node pool a pod with no toleration can run on
+    instead: one without accelerators and without a blocking taint of its
+    own (`plain_pools`, their names). `taints` are the pool's own, in the
+    scheduler's shape.
+
+    GKE taints a GPU pool itself only when the cluster already has a pool
+    without GPUs, and its page says it does not apply the taint to existing
+    GPU nodes when such a pool comes later, so a pool can stay without one.
+    On a cluster with GPU pools only there is nowhere else for a pod to go
+    and no taint is GKE's own state: not a finding. Nor is it one where every
+    other pool is tainted, because the GPU pool is then the cluster's only
+    pool for ordinary pods; nor where the owners set the standard opt-out
+    label on the pool (`pool_opted_out`).
+
+    The pool's settings decide the finding. The pods decide its grade:
+    `stray_pods` are the pods `pods_without_gpu` kept from the read of
+    `nodes_read` of the pool's `live_node_count` nodes, or `None` when that
+    read failed. With one or more the pool is being used by work that needs
+    no GPU and the finding is `GPU_POOL_IN_USE_SEVERITY`; with none, with no
+    node, or with the pods unread, it is the configuration alone."""
+    if not gpu_pool_unprotected(pool, taints, plain_pools):
+        return None
+    config = pool.get("config") or {}
+    accelerators = OPTION_LIST_SEPARATOR.join(
+        GPU_POOL_ACCELERATOR.format(
+            count=a.get("acceleratorCount", GPU_POOL_ACCELERATOR_COUNT_UNKNOWN), kind=a.get("acceleratorType", GPU_POOL_ACCELERATOR_KIND_UNKNOWN)
+        )
+        for a in config.get("accelerators") or []
+        if isinstance(a, dict)
+    )
+    excerpts = [
+        GPU_POOL_ACCELERATORS.format(accelerators=accelerators, machine_type=config.get("machineType") or UNKNOWN_MACHINE_TYPE),
+        GPU_POOL_NO_TAINT,
+    ]
+    hit: dict = {"object": NODE_POOL_OBJECT.format(name=pool.get("name", ""))}
+    nodes = GPU_POOL_NODES_READ.format(read=nodes_read, live=live_node_count)
+    if not live_node_count:
+        excerpts.append(GPU_POOL_NO_NODE)
+    elif stray_pods is None:
+        excerpts.append(GPU_POOL_PODS_UNREAD)
+    elif not stray_pods:
+        excerpts.append(GPU_POOL_NO_STRAY_POD.format(nodes=nodes))
+    else:
+        counts: dict[str, int] = {}
+        for pod in stray_pods:
+            workload = f"{(pod.get('metadata') or {}).get('namespace', '')}/{workload_of(pod)}"
+            counts[workload] = counts.get(workload, 0) + 1
+        ranked = [f"{w} ({n})" for w, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+        excerpts.append(
+            GPU_POOL_STRAY_PODS[len(stray_pods) > 1].format(count=len(stray_pods), nodes=nodes, workloads=_named_with_rest(ranked, GPU_POOL_WORKLOADS_NAMED_MAX))
+        )
+        hit["severity"] = GPU_POOL_IN_USE_SEVERITY
+    excerpts.append(GPU_POOL_PLAIN_POOLS[len(plain_pools) > 1].format(pools=_named_with_rest(list(plain_pools), GPU_POOL_PLAIN_POOLS_NAMED_MAX)))
+    hit["excerpt"] = EXCERPT_SEPARATOR.join(excerpts)
+    return hit
+
+
+# --------------------------------------------------------------------------- #
 # 3.10 reservation-mismatch-risk
 # --------------------------------------------------------------------------- #
 
@@ -1914,6 +2399,11 @@ def check_autoscaler_out_of_resources(
     return hits
 
 
+# A Compute Engine machine type name (e2-standard-4, n2-custom-4-8192,
+# a3-highgpu-8g): lowercase letters, digits and hyphens, a letter first.
+MACHINE_TYPE_RE = re.compile(r"[a-z][a-z0-9-]{0,62}")
+
+
 def spot_shapes(compute_classes: list[dict], node_pools: list[dict]) -> dict[str, dict]:
     """The concrete Spot machine types this cluster asks for, and who asks.
 
@@ -2098,6 +2588,192 @@ def check_spot_scarcity(
     }, None
 
 
+def _is_resource_type_absent(stderr: str) -> bool:
+    """Whether kubectl stderr reports an unserved CRD rather than a read error."""
+    lower = (stderr or "").lower()
+    return any(marker in lower for marker in RESOURCE_TYPE_ABSENT_MARKERS)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _parse_rfc3339(value: object) -> datetime | None:
+    """Parse an RFC 3339 Kubernetes timestamp to UTC, tolerating nanosecond precision."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith(RFC3339_UTC_SUFFIX):
+        raw = raw[: -len(RFC3339_UTC_SUFFIX)] + RFC3339_UTC_OFFSET
+    raw = RFC3339_FRACTIONAL_RE.sub(r"\1", raw)
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+
+
+def _format_capacity_buffer_condition(condition: dict) -> str:
+    """Format one CapacityBuffer status condition with its message preserved verbatim."""
+    cond_type = str(condition.get("type") or "")
+    status = str(condition.get("status") or "")
+    reason = str(condition.get("reason") or "").strip()
+    message = " ".join(str(condition.get("message") or "").split())[:CAPACITY_BUFFER_MESSAGE_MAX_CHARS]
+    head = f"{cond_type}={status}" + (f" ({reason})" if reason else "")
+    return f"{head}: {message}" if message else head
+
+
+def _capacity_buffer_context(cb: dict) -> str:
+    """Optional strategy and template context from a CapacityBuffer for remediation routing."""
+    spec = cb.get("spec") or {}
+    status = cb.get("status") or {}
+    parts: list[str] = []
+    strategy = status.get("provisioningStrategy") or spec.get("provisioningStrategy")
+    if strategy:
+        parts.append(f"provisioningStrategy={strategy}")
+    pod_template_name = (spec.get("podTemplateRef") or {}).get("name")
+    if pod_template_name:
+        parts.append(f"podTemplateRef={pod_template_name}")
+    scalable_ref = spec.get("scalableRef") or {}
+    if scalable_ref.get("name"):
+        ref_kind = scalable_ref.get("kind") or ""
+        parts.append(f"scalableRef={f'{ref_kind}/' if ref_kind else ''}{scalable_ref['name']}")
+    return f" [{', '.join(parts)}]" if parts else ""
+
+
+def _int_field(mapping: dict, key: str) -> int | None:
+    """Return an integer field value, rejecting booleans and non-integers."""
+    value = mapping.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def check_capacity_buffer_not_ready(cb: dict, *, now: datetime | None = None) -> dict | None:
+    """§3.14: flag a CapacityBuffer that failed provisioning or is quota-limited.
+
+    Upstream `autoscaling.x-k8s.io/v1beta1` emits `ReadyForProvisioning`,
+    `LimitedByQuotas`, and `Provisioning`; healthy steady-state buffers remain
+    `Provisioning=True` (`reason: FakePodsInjected`) with no `Ready` condition,
+    so `Provisioning=True` alone is not a failure. Precedence:
+    1. `Ready=False` (defensive fallback) -> `critical`, quoting `condition.message`.
+    2. `ReadyForProvisioning=False` -> `major`, quoting `condition.message`.
+    3. `LimitedByQuotas=True` -> `critical` when `status.replicas == 0`, else
+       `major`, quoting `condition.message`.
+    4. `Provisioning=False` -> `major`, quoting `condition.message`, excluding
+       benign `reason == "BufferIsEmpty"` when `spec.replicas == 0` or a dynamic
+       `scalableRef` buffer with `LimitedByQuotas != True` and `status.replicas == 0`.
+    5. Optional `status.readyReplicas` shortfall (integer `readyReplicas < status.replicas`
+       with `status.replicas > 0`) while `Provisioning=True` persists strictly past
+       `CAPACITY_BUFFER_PROVISIONING_GRACE_S` (900s) -> `critical` with a stable
+       `since {ts} (past 15m grace)` excerpt.
+    """
+    meta = cb.get("metadata") or {}
+    namespace = meta.get("namespace") or ""
+    name = meta.get("name") or ""
+    if not name:
+        return None
+    spec = cb.get("spec") or {}
+    status = cb.get("status") or {}
+    conditions = [c for c in (status.get("conditions") or []) if isinstance(c, dict)]
+    if not conditions:
+        return None
+    by_type = {str(c.get("type")): c for c in conditions if c.get("type")}
+    ready = by_type.get(CAPACITY_BUFFER_READY)
+    ready_for_prov = by_type.get(CAPACITY_BUFFER_READY_FOR_PROVISIONING)
+    limited_by_quotas = by_type.get(CAPACITY_BUFFER_LIMITED_BY_QUOTAS)
+    provisioning = by_type.get(CAPACITY_BUFFER_PROVISIONING)
+    status_replicas = _int_field(status, "replicas")
+    ready_replicas = _int_field(status, "readyReplicas")
+    spec_replicas = _int_field(spec, "replicas")
+    context = _capacity_buffer_context(cb)
+
+    if ready is not None and ready.get("status") == CONDITION_FALSE:
+        parts = [_format_capacity_buffer_condition(ready)]
+        if ready_for_prov is not None and ready_for_prov.get("status") == CONDITION_FALSE:
+            parts.append(_format_capacity_buffer_condition(ready_for_prov))
+        if limited_by_quotas is not None and limited_by_quotas.get("status") == CONDITION_TRUE:
+            parts.append(_format_capacity_buffer_condition(limited_by_quotas))
+        return {
+            "namespace": namespace,
+            "object": f"{CAPACITY_BUFFER_KIND}/{name}",
+            "severity": CAPACITY_BUFFER_SEVERITY_CRITICAL,
+            "excerpt": f"{CCC_CONDITION_JOINER.join(parts)}{context}",
+        }
+
+    if ready_for_prov is not None and ready_for_prov.get("status") == CONDITION_FALSE:
+        return {
+            "namespace": namespace,
+            "object": f"{CAPACITY_BUFFER_KIND}/{name}",
+            "severity": CAPACITY_BUFFER_SEVERITY_MAJOR,
+            "excerpt": f"{_format_capacity_buffer_condition(ready_for_prov)}{context}",
+        }
+
+    if limited_by_quotas is not None and limited_by_quotas.get("status") == CONDITION_TRUE:
+        severity = (
+            CAPACITY_BUFFER_SEVERITY_CRITICAL
+            if status_replicas == 0
+            else CAPACITY_BUFFER_SEVERITY_MAJOR
+        )
+        replicas_note = f" (status.replicas={status_replicas})" if status_replicas is not None else ""
+        return {
+            "namespace": namespace,
+            "object": f"{CAPACITY_BUFFER_KIND}/{name}",
+            "severity": severity,
+            "excerpt": f"{_format_capacity_buffer_condition(limited_by_quotas)}{replicas_note}{context}",
+        }
+
+    if provisioning is not None and provisioning.get("status") == CONDITION_FALSE:
+        reason = str(provisioning.get("reason") or "").strip()
+        has_scalable_ref = bool((spec.get("scalableRef") or {}).get("name"))
+        quota_limited = (
+            limited_by_quotas is not None and limited_by_quotas.get("status") == CONDITION_TRUE
+        )
+        benign_empty = reason == CAPACITY_BUFFER_EMPTY_REASON and (
+            spec_replicas == 0
+            or (has_scalable_ref and not quota_limited and status_replicas == 0)
+        )
+        if not benign_empty:
+            return {
+                "namespace": namespace,
+                "object": f"{CAPACITY_BUFFER_KIND}/{name}",
+                "severity": CAPACITY_BUFFER_SEVERITY_MAJOR,
+                "excerpt": f"{_format_capacity_buffer_condition(provisioning)}{context}",
+            }
+
+    if (
+        (ready is None or ready.get("status") != CONDITION_TRUE)
+        and ready_replicas is not None
+        and status_replicas is not None
+        and status_replicas > 0
+        and ready_replicas < status_replicas
+        and provisioning is not None
+        and provisioning.get("status") == CONDITION_TRUE
+    ):
+        transition = _parse_rfc3339(provisioning.get("lastTransitionTime"))
+        if transition is None:
+            return None
+        current = now if now is not None else _utcnow()
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        else:
+            current = current.astimezone(timezone.utc)
+        elapsed_s = (current - transition).total_seconds()
+        if elapsed_s > CAPACITY_BUFFER_PROVISIONING_GRACE_S:
+            ts = str(provisioning.get("lastTransitionTime") or "").strip()
+            detail = _format_capacity_buffer_condition(provisioning)
+            grace_m = CAPACITY_BUFFER_PROVISIONING_GRACE_S // SECONDS_PER_MINUTE
+            return {
+                "namespace": namespace,
+                "object": f"{CAPACITY_BUFFER_KIND}/{name}",
+                "severity": CAPACITY_BUFFER_SEVERITY_CRITICAL,
+                "excerpt": (
+                    f"{detail} since {ts} (past {grace_m}m grace)"
+                    f" with readyReplicas={ready_replicas}/{status_replicas}{context}"
+                ),
+            }
+
+    return None
+
+
 # --------------------------------------------------------------------------- #
 # Assembly
 # --------------------------------------------------------------------------- #
@@ -2193,8 +2869,9 @@ def collect_cluster(cluster: dict, *, run: RunFn) -> dict:
         return {"name": target, "project": project, "location": location, **mode, "outcome": GATE_FAILED_OUTCOME, "error": f"object dump gate failed (rc={result.rc}): {result.stderr.strip()[:ERROR_EXCERPT_CHARS]}"}
     # One record for the five kinds, as the one dump was: the two reads' command
     # lines, and a digest over both outputs.
+    class_read_command = f"KUBECONFIG={kubeconfig} {shlex.join(cc_argv)}"
     dump_record = _record(
-        f"KUBECONFIG={kubeconfig} {shlex.join(cc_argv)}; {paged_command_text(PAGED_DUMP_KINDS, kubeconfig=kubeconfig)}",
+        f"{class_read_command}; {paged_command_text(PAGED_DUMP_KINDS, kubeconfig=kubeconfig)}",
         Run(result.argv, 0, cc_result.stdout + "\n" + result.stdout, "", cc_result.duration_s + result.duration_s),
     )
 
@@ -2224,9 +2901,10 @@ def collect_cluster(cluster: dict, *, run: RunFn) -> dict:
     autopilot = bool(cluster.get("autopilot"))
     # Not attempted on Autopilot: `node-pools list` answers HTTP 400 there
     # ("Autopilot node pools cannot be accessed or modified"), so the record
-    # would be a guaranteed failure for a read whose only consumers -- §3.9's
-    # single-zone-nodepool and the node pool labels below -- cannot apply to a
-    # cluster with no user node pools anyway.
+    # would be a guaranteed failure for a read that has nothing to say there:
+    # §3.9's single-zone-nodepool and the node pool labels below need a user
+    # node pool, and §3.13 does not apply because GKE creates the nodes for
+    # every class.
     #
     # `pools_readable` rather than testing `node_pools` for emptiness. A read
     # that failed and a Standard cluster that genuinely holds no pools both
@@ -2355,6 +3033,7 @@ def collect_cluster(cluster: dict, *, run: RunFn) -> dict:
     span_decides: list[str] = []
     machine_unnamed: list[str] = []
     size_unknown: list[str] = []
+    manual_fallback_unread: list[str] = []
     for cc in compute_classes:
         cc_meta = cc.get("metadata") or {}
         # §3.2 and §3.10 do not flag non-production.
@@ -2387,6 +3066,13 @@ def collect_cluster(cluster: dict, *, run: RunFn) -> dict:
         for hit in [check_ccc_hyperdisk_incompatible(cc, cc_meta["name"] in cc_referenced_by_hyperdisk)]:
             if hit:
                 candidates.append(_emit("ccc-hyperdisk-incompatible", hit))
+        if pools_readable:
+            for hit in [check_ccc_unbacked_manual_fallback(cc, node_pools)]:
+                if hit:
+                    # The two reads the verdict rests on: the classes and the pool list.
+                    candidates.append(_emit(UNBACKED_MANUAL_FALLBACK, {**hit, "command": f"{class_read_command}; {pools_record['command']}"}))
+        elif not autopilot and _manual_fallback_class(cc) and not _cluster_default_class(cc):
+            manual_fallback_unread.append(f"ComputeClass/{cc_meta['name']}")
         if not non_production:
             for hit in [check_reservation_affinity(cc)]:
                 if hit:
@@ -2429,12 +3115,28 @@ def collect_cluster(cluster: dict, *, run: RunFn) -> dict:
                 ),
             }
         )
+        not_applicable.append(
+            {
+                "check": UNBACKED_MANUAL_FALLBACK,
+                "reason": (
+                    "GKE Autopilot: GKE creates the nodes for every ComputeClass, "
+                    "so no machine option waits on a node pool."
+                ),
+            }
+        )
+        not_applicable.append(
+            {
+                "check": GPU_POOL_MISSING_TAINT,
+                "reason": GPU_POOL_AUTOPILOT_REASON,
+            }
+        )
     elif pools_readable:
         # Recorded even when the cluster holds no pools. Zero pools is a real
         # answer to "is any pool single-zone" -- no -- and dropping the check
         # for it makes an empty Standard cluster indistinguishable from one
         # whose pools nobody looked at.
         commands["single-zone-nodepool"] = pools_record
+        commands[UNBACKED_MANUAL_FALLBACK] = dump_record
         # The live backlog, read only where the check runs: one more
         # server-filtered read per cluster, Pending pods only.
         unschedulable_pods, backlog_failure = read_unschedulable_pods(run=run, env=env)
@@ -2472,8 +3174,62 @@ def collect_cluster(cluster: dict, *, run: RunFn) -> dict:
                         # reads.
                         hit["command"] = f"{pools_record['command']}; {pods_command_text}"
                     candidates.append(_emit("single-zone-nodepool", hit))
+        # §3.15. Zero pools is an answer here too. The pod read is issued only
+        # for a pool the settings already name, and only for nodes it has.
+        commands[GPU_POOL_MISSING_TAINT] = pools_record
+        taints_of = {name: record.get("taints", []) for name, record in taint_records.items()}
+        # The pools a pod with no toleration and no GPU request can run on
+        # instead: no accelerators and no blocking taint of their own.
+        plain_pools = sorted(
+            str(pool.get("name", ""))
+            for pool in node_pools
+            if not has_accelerators(pool) and not blocks_untolerating_pods(taints_of.get(str(pool.get("name", "")), []))
+        )
+        # A set: a node is one node however many times a dump lists it.
+        node_names_by_pool: dict[str, set[str]] = {}
+        for item in items:
+            if item.get("kind") == "Node":
+                meta = item.get("metadata") or {}
+                node_names_by_pool.setdefault((meta.get("labels") or {}).get(NODEPOOL_LABEL, ""), set()).add(str(meta.get("name", "")))
+        pods_unread = False
+        for pool in node_pools:
+            pool_name = str(pool.get("name", ""))
+            pool_taints = taints_of.get(pool_name, [])
+            # The settings decide first: no pod is read for a pool they clear.
+            if not gpu_pool_unprotected(pool, pool_taints, plain_pools):
+                continue
+            pool_nodes = sorted(node_names_by_pool.get(pool_name, set()))
+            nodes_to_read = pool_nodes[:GPU_POOL_NODES_READ_MAX]
+            stray_pods: list[dict] | None = []
+            if nodes_to_read:
+                pods_on_nodes, pods_failure = read_pods_on_nodes(nodes_to_read, run=run, env=env)
+                if pods_on_nodes is None:
+                    stray_pods = None
+                    pods_unread = True
+                    log(f"{project}/{location}/{name}: {GPU_POOL_MISSING_TAINT}: the pods read for node pool {pool_name} failed ({pods_failure})")
+                else:
+                    stray_pods = pods_without_gpu(pods_on_nodes, nodes_to_read)
+            hit = check_gpu_pool_missing_taint(pool, pool_taints, plain_pools, len(pool_nodes), stray_pods, len(nodes_to_read))
+            if hit:
+                if stray_pods:
+                    # The excerpt counts pods that the pools list cannot
+                    # reproduce, so the command names the pods read too, once,
+                    # with a stand-in for the node's name. Only then, which is
+                    # §3.9's condition for its backlog count. Here the count
+                    # also sets the grade, so the command changes together
+                    # with the grade, and not each time the pool gains or
+                    # loses its last node, which alone would move the run's
+                    # digest.
+                    pods_read = paged_command_text((PODS_KIND,), query=pods_on_node_query(NODE_NAME_PLACEHOLDER), kubeconfig=kubeconfig)
+                    hit["command"] = f"{pools_record['command']}{CHAIN_SEPARATOR}{pods_read.replace(NODE_NAME_PLACEHOLDER, NODE_NAME_SHOWN)}"
+                candidates.append(_emit(GPU_POOL_MISSING_TAINT, hit))
+        if pods_unread:
+            # One sentence for the cluster, whatever the number of pools.
+            limitations.append(GPU_POOL_PODS_UNREAD_LIMITATION)
     else:
         unevaluated["single-zone-nodepool"] = pools_failure
+        # §3.15 starts from the node pools, so it did not run either.
+        unevaluated[GPU_POOL_MISSING_TAINT] = pools_failure
         if any(_reads_pool_labels(w, compute_classes_by_name) for w in workloads):
             # The nodePoolAutoCreation arm needs the pool labels this read
             # would have given, and a workload here selects a class it applies
@@ -2496,9 +3252,23 @@ def collect_cluster(cluster: dict, *, run: RunFn) -> dict:
             f"single-zone-nodepool could not be measured on this cluster: "
             f"{pools_failure}. The same failure left dangling-compute-class "
             f"without node pool labels, so its nodePoolAutoCreation arm did not "
-            f"run either, spot-scarcity-risk read no Spot node pool, and "
-            f"reservation-mismatch-risk compared no node pool with the reservation it names"
+            f"run either, spot-scarcity-risk read no Spot node pool, "
+            f"reservation-mismatch-risk compared no node pool with the reservation it names, "
+            f"{GPU_POOL_POOLS_UNREAD_CLAUSE}"
         )
+        if manual_fallback_unread:
+            # No class in scope is an answer the dump alone gives; a class in
+            # scope needs the pools this read would have listed.
+            unevaluated[UNBACKED_MANUAL_FALLBACK] = (
+                f"{_and_list(manual_fallback_unread)} {LEAVE_AND_LIST[len(manual_fallback_unread) > 1]} machine options, "
+                f"and the node pools those options need were not read: {pools_failure}"
+            )
+            limitations.append(
+                f"{UNBACKED_MANUAL_FALLBACK} could not be judged for {OPTION_LIST_SEPARATOR.join(manual_fallback_unread)}: "
+                f"the node pools were not read"
+            )
+        else:
+            commands[UNBACKED_MANUAL_FALLBACK] = dump_record
 
     if span_decides:
         # §3.1 with the zone span unread: these classes vary too few
@@ -2630,7 +3400,16 @@ def collect_cluster(cluster: dict, *, run: RunFn) -> dict:
     failed_shapes: list[str] = []
     unmeasured_shapes: list[str] = []
     answered_shapes: list[str] = []
-    for machine_type in sorted(shapes)[:SPOT_MAX_SHAPES]:
+    # The machine type comes from a ComputeClass or a node pool and goes to
+    # gcloud as an argument: one that isn't a machine type name is not asked
+    # about, takes no slot under the ceiling, and is reported by its owners,
+    # never by its value.
+    valid_shapes = sorted(mt for mt in shapes if MACHINE_TYPE_RE.fullmatch(mt))
+    invalid_shape_owners: list[str] = []
+    for machine_type in sorted(shapes):
+        if machine_type not in valid_shapes:
+            invalid_shape_owners += [o for o in shapes[machine_type]["owners"] if o not in invalid_shape_owners]
+    for machine_type in valid_shapes[:SPOT_MAX_SHAPES]:
         advice_argv = [
             *CAPACITY_HISTORY_ARGV,
             "--region", region, "--machine-type", machine_type,
@@ -2680,7 +3459,7 @@ def collect_cluster(cluster: dict, *, run: RunFn) -> dict:
         if limitation:
             limitations.append(limitation)
     candidates += [_emit("spot-scarcity-risk", hit) for hit in spot_hits.values()]
-    unread_shapes = sorted(shapes)[SPOT_MAX_SHAPES:]
+    unread_shapes = valid_shapes[SPOT_MAX_SHAPES:]
     unqueryable, unpinned, inert = spot_without_a_shape(
         compute_classes,
         node_pools if pools_readable else [],
@@ -2709,14 +3488,21 @@ def collect_cluster(cluster: dict, *, run: RunFn) -> dict:
             gaps.append(f"not read past the {SPOT_MAX_SHAPES}-shape ceiling: {', '.join(unread_shapes)}")
         if unqueryable:
             gaps.append(f"Spot requests naming no machine type, which capacity-history cannot query: {', '.join(unqueryable)}")
+        if invalid_shape_owners:
+            gaps.append(f"Spot requests whose machine type is not a valid machine type name, not asked about: {', '.join(invalid_shape_owners)}")
     if gaps:
         unevaluated["spot-scarcity-risk"] = f"{'; '.join(gaps)}; answered: {', '.join(answered_shapes) or 'none'}"
         commands.pop("spot-scarcity-risk", None)
     if unread_shapes:
         limitations.append(
             f"spot-scarcity-risk read {SPOT_MAX_SHAPES} of this cluster's "
-            f"{len(shapes)} distinct Spot machine shapes; the rest were not "
+            f"{len(valid_shapes)} distinct Spot machine shapes; the rest were not "
             f"measured: {', '.join(unread_shapes)}"
+        )
+    if invalid_shape_owners:
+        limitations.append(
+            f"spot-scarcity-risk was not measured for Spot requests whose "
+            f"machine type is not a valid machine type name: {', '.join(invalid_shape_owners)}"
         )
     if unqueryable:
         limitations.append(
@@ -2781,6 +3567,40 @@ def collect_cluster(cluster: dict, *, run: RunFn) -> dict:
             )
         not_applicable.append({"check": "spot-scarcity-risk", "reason": reason})
 
+    # §3.14: separate chunked CapacityBuffer read outside the main dump gate so
+    # clusters earlier than GKE 1.35.2 without the CRD map cleanly to
+    # `checks_not_applicable` instead of failing the cluster dump gate.
+    cb_argv = ["kubectl", "get", CAPACITY_BUFFER_RESOURCE, "-A", KUBECTL_CHUNK_SIZE_ARG, "-o", "json"]
+    cb_parsed, cb_result = run_and_gate(cb_argv, run=run, env=env)
+    cb_command = f"KUBECONFIG={kubeconfig} {shlex.join(cb_argv)}"
+    if isinstance(cb_parsed, dict) and isinstance(cb_parsed.get("items"), list):
+        commands[CAPACITY_BUFFER_CHECK] = _record(cb_command, cb_result)
+        now_utc = _utcnow()
+        for item in cb_parsed["items"]:
+            if not isinstance(item, dict) or item.get("kind") not in (None, CAPACITY_BUFFER_KIND):
+                continue
+            if standard_excluded(item):
+                continue
+            hit = check_capacity_buffer_not_ready(item, now=now_utc)
+            if hit:
+                candidates.append(_emit(CAPACITY_BUFFER_CHECK, {**hit, "command": cb_command}))
+    elif cb_result.rc != TIMEOUT_RC and cb_result.rc != 0 and _is_resource_type_absent(cb_result.stderr):
+        not_applicable.append(
+            {
+                "check": CAPACITY_BUFFER_CHECK,
+                "reason": CAPACITY_BUFFER_NOT_APPLICABLE_REASON,
+            }
+        )
+    else:
+        cb_stderr = cb_result.stderr.strip()[:STDERR_EXCERPT_CHARS] or "no stderr"
+        cb_failure = (
+            f"`kubectl get {CAPACITY_BUFFER_RESOURCE} -A` returned output that is not a JSON list of {CAPACITY_BUFFER_KIND} objects (rc=0) — {cb_stderr}"
+            if cb_result.rc == 0
+            else f"`kubectl get {CAPACITY_BUFFER_RESOURCE} -A` failed (rc={cb_result.rc}) — {cb_stderr}"
+        )
+        unevaluated[CAPACITY_BUFFER_CHECK] = cb_failure
+        limitations.append(f"{CAPACITY_BUFFER_CHECK} could not be measured on this cluster: {cb_failure}")
+
     entry = {
         "name": target, "project": project, "location": location, **mode,
         "outcome": COLLECTED_OUTCOME,
@@ -2820,21 +3640,13 @@ def collect_project(project: str, cluster_regions: set[str], *, run: RunFn) -> d
     # Sorted so the recorded command, and the order of any limitation, is the
     # same on every run.
     for region in sorted(cluster_regions):
-        q_argv = ["gcloud", "compute", "regions", "describe", region, "--project", project, "--format", "json(quotas)"]
-        parsed, result = run_and_gate(q_argv, run=run)
-        # A real region always answers with its `quotas` list, so an object
-        # without one (`{}`, a relay's `{"error": ...}`) did not answer, and
-        # recording it would publish the region's quotas as clean.
-        if not isinstance(parsed, dict) or not isinstance(parsed.get(QUOTAS_FIELD), list):
-            detail = (
-                "no parseable output" if not isinstance(parsed, dict) else f"returned no {QUOTAS_FIELD} list"
-            )
-            failed_regions.append(
-                f"{region} (rc={result.rc}: {result.stderr.strip()[:STDERR_EXCERPT_CHARS] or detail})"
-            )
+        q_argv = region_quotas_argv(project, region)
+        quotas, result, failure_detail = fetch_region_quotas(project, region, run=run)
+        if quotas is None:
+            failed_regions.append(f"{region} (rc={result.rc}: {failure_detail})")
             continue
         quota_records[region] = _record(shlex.join(q_argv), result)
-        for quota in parsed[QUOTAS_FIELD]:
+        for quota in quotas:
             for hit in [check_quota(quota, region)]:
                 if hit:
                     hit["command"] = shlex.join(q_argv)

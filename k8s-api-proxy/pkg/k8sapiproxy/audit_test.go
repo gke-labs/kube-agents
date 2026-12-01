@@ -6,12 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -271,7 +273,17 @@ func TestSlogAuditSink(t *testing.T) {
 				auditKeyUsername: "system:serviceaccount:agents:shell", auditKeyUID: "u1",
 				auditKeyGroups: []any{"system:serviceaccounts"}, auditKeyCache: "hit",
 			},
-			absent: []string{auditKeyAPIGroup, auditKeyNamespace, auditKeyName, auditKeyReason, auditKeyDryRun, auditKeyError},
+			absent: []string{auditKeyAPIGroup, auditKeyNamespace, auditKeyName, auditKeyReason, auditKeyDryRun, auditKeyError, auditKeyPartition, auditKeyAuthenticator},
+		},
+		{
+			name: "caller with a partition and its authenticator",
+			event: AuditEvent{
+				Caller:  &CallerIdentity{Username: "agent-1", Partition: "team-a", Authenticator: "jwt"},
+				Outcome: OutcomeForwarded, StatusCode: http.StatusOK,
+			},
+			wantLevel: "INFO",
+			want:      map[string]any{auditKeyUsername: "agent-1", auditKeyPartition: "team-a", auditKeyAuthenticator: "jwt"},
+			absent:    []string{auditKeyUID, auditKeyGroups},
 		},
 		{
 			name:      "refused",
@@ -285,6 +297,12 @@ func TestSlogAuditSink(t *testing.T) {
 			event:     AuditEvent{Outcome: OutcomeThrottled, StatusCode: http.StatusTooManyRequests},
 			wantLevel: "WARN",
 			want:      map[string]any{auditKeyOutcome: "throttled", auditKeyStatus: 429.0},
+		},
+		{
+			name:      "throttled by a caller's limit",
+			event:     AuditEvent{Outcome: OutcomeThrottled, Reason: ReasonCallerLongRunningLimit, StatusCode: http.StatusTooManyRequests},
+			wantLevel: "WARN",
+			want:      map[string]any{auditKeyOutcome: "throttled", auditKeyReason: "caller_long_running_limit", auditKeyStatus: 429.0},
 		},
 		{
 			name:      "unauthenticated",
@@ -330,6 +348,71 @@ func TestSlogAuditSink(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// auditGoldenFile holds one record per auditGoldenEvents entry, as the JSON handler the
+// binaries log through writes it. bench/kube_agents_bench/kube_proxy_audit.py parses these
+// records out of kube-proxy's log, and its tests read this file, so a change to a key, the
+// message or the time's form shows up there. Rewrite it with -update-audit-golden.
+const auditGoldenFile = "testdata/audit_records.jsonl"
+
+var updateAuditGolden = flag.Bool("update-audit-golden", false, "rewrite "+auditGoldenFile+" from the sink's output")
+
+// auditGoldenTime stands in for the record's time, which is the only part of a record that
+// differs between two runs.
+var auditGoldenTime = time.Date(2026, time.January, 2, 3, 4, 5, 123456789, time.UTC)
+
+func auditGoldenEvents() []AuditEvent {
+	worker := &CallerIdentity{
+		Username:      "system:serviceaccount:example-profiles:example-worker",
+		UID:           "example-uid",
+		Groups:        []string{"system:serviceaccounts", "system:serviceaccounts:example-profiles"},
+		Authenticator: "tokenreview",
+	}
+	const cluster = "gke_example-project_us-central1-a_example-cluster"
+	return []AuditEvent{
+		{
+			Caller: worker, ClusterID: cluster, HTTPMethod: http.MethodGet, Path: "/api/v1/namespaces/example/pods",
+			UserAgent: "kubectl/v1.33.0", Verb: "list", APIVersion: "v1", Resource: "pods", Namespace: "example",
+			Outcome: OutcomeForwarded, StatusCode: http.StatusOK, Cache: CacheResultMiss, Duration: 1500 * time.Microsecond,
+		},
+		{
+			Caller: worker, ClusterID: cluster, HTTPMethod: http.MethodPatch, Path: "/apis/apps/v1/namespaces/example/deployments/example",
+			UserAgent: "kubectl/v1.33.0", Verb: "patch", APIGroup: "apps", APIVersion: "v1", Resource: "deployments", Namespace: "example",
+			Name: "example", Outcome: OutcomeRefused, Reason: ReasonDryRunRequired, StatusCode: http.StatusForbidden,
+			Duration: 250 * time.Microsecond,
+		},
+		{
+			HTTPMethod: http.MethodGet, Path: "/api/v1/pods", Outcome: OutcomeUnauthenticated,
+			StatusCode: http.StatusUnauthorized, Err: errors.New("token expired"),
+		},
+	}
+}
+
+func TestSlogAuditSinkGolden(t *testing.T) {
+	var buf bytes.Buffer
+	pinned := &slog.HandlerOptions{ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+		if len(groups) == 0 && a.Key == slog.TimeKey {
+			return slog.Time(slog.TimeKey, auditGoldenTime)
+		}
+		return a
+	}}
+	sink := NewSlogAuditSink(slog.New(slog.NewJSONHandler(&buf, pinned)))
+	for _, event := range auditGoldenEvents() {
+		sink.Record(context.Background(), event)
+	}
+	if *updateAuditGolden {
+		if err := os.WriteFile(auditGoldenFile, buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(auditGoldenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf.Bytes(), want) {
+		t.Errorf("the sink's records differ from %s (rewrite it with -update-audit-golden, and update the bench reader named above):\ngot:\n%s\nwant:\n%s", auditGoldenFile, buf.Bytes(), want)
 	}
 }
 

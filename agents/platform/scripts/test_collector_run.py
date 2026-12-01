@@ -332,6 +332,28 @@ class PagedReadTest(unittest.TestCase):
         self.assertEqual(cr.PAGE_CEILING_TEXT, result.stderr)
         self.assertEqual(5, counter["n"])
 
+    def test_a_callers_lower_ceiling_ends_the_read_closed_and_names_itself(self):
+        """A caller that would rather not evaluate than read that much passes its own ceiling:
+        the read stops there and its error names the caller's number, and a read that fits
+        under the ceiling is returned whole."""
+        ceiling = 2
+        counter = {"n": 0}
+
+        def endless(argv, **kwargs):
+            counter["n"] += 1
+            return cr.Run(argv, 0, page(["x"], continue_token=f"t{counter['n']}"), "", 0.0)
+
+        parsed, result = cr.paged_dump(["pods"], run=endless, max_pages=ceiling)
+        self.assertIsNone(parsed)
+        self.assertEqual(cr.PAGE_CEILING_FORMAT.format(pages=ceiling), result.stderr)
+        self.assertEqual(ceiling, counter["n"])
+        run, _ = self.scripted({
+            ("/api/v1/pods", ""): page(["a"], continue_token="t1"),
+            ("/api/v1/pods", "t1"): page(["b"]),
+        })
+        parsed, _ = cr.paged_dump(["pods"], run=run, max_pages=ceiling)
+        self.assertEqual(2, len(parsed["items"]))
+
     def test_the_summary_digest_follows_the_content(self):
         one, _ = self.scripted({("/api/v1/pods", ""): page(["a"])})
         same, _ = self.scripted({("/api/v1/pods", ""): page(["a"])})
@@ -366,7 +388,7 @@ class PagedReadTest(unittest.TestCase):
         """The collectors' kind lists are constants; a misspelt one fails here,
         not inside a sweep."""
         lists = []
-        for name in ("collect", "fleet_waste", "fleet_stockout", "upgrade_retrospective"):
+        for name in ("collect", "fleet_waste", "fleet_stockout", "upgrade_retrospective", "patch_readiness"):
             mod = load_collector(name)
             if name == "collect":
                 lists += [mod.DUMP_COMMAND_KINDS, mod.COMPLIANCE_DUMP_KINDS, mod.RBAC_DUMP_KINDS,
@@ -375,6 +397,8 @@ class PagedReadTest(unittest.TestCase):
                 lists.append(mod.CLUSTER_DUMP_KINDS)
             elif name == "fleet_stockout":
                 lists.append(",".join(mod.PAGED_DUMP_KINDS))
+            elif name == "patch_readiness":
+                lists.append(",".join(mod.SYSTEM_CRD_WEBHOOK_KINDS))
             else:
                 lists += [kinds for _, kinds, _ in mod.KUBECTL_READS]
         report = load_collector("fleet_upgrade_report")
@@ -689,6 +713,317 @@ class CollectorsBindTheSharedNamesTest(unittest.TestCase):
                 {"skill/scripts/alias.py": ["1:import collector_run outside the module-level plain import"],
                  "skill/scripts/fromimp.py": ["2:from collector_run import ..."]},
                 strays_in(paths, root=root))
+
+
+class SurgeQuotaHelperTest(unittest.TestCase):
+    """Shared regional GCE quota fetcher and node-pool surge/blue-green headroom evaluator."""
+
+    def _run_of(self, rc, stdout="", stderr=""):
+        return cr.Run(["gcloud"], rc, stdout, stderr, 0.0)
+
+    def test_region_of_strips_zone_suffix_and_preserves_region(self):
+        self.assertEqual(cr.region_of("us-central1-a"), "us-central1")
+        self.assertEqual(cr.region_of("us-central1"), "us-central1")
+        self.assertEqual(cr.region_of("europe-west4-c"), "europe-west4")
+        self.assertEqual(cr.region_of("northamerica-northeast1-b"), "northamerica-northeast1")
+        self.assertEqual(cr.region_of(""), "")
+
+    def test_fetch_region_quotas_handles_ok_and_failure_paths(self):
+        quotas = [{"metric": "CPUS", "limit": 24.0, "usage": 10.0}]
+        parsed, res, detail = cr.fetch_region_quotas(
+            "acme", "us-central1",
+            run=lambda argv, **_: self._run_of(0, json.dumps({"quotas": quotas})),
+        )
+        self.assertEqual((parsed, res.rc, detail), (quotas, 0, None))
+
+        for case, result, expected in (
+            ("rc-fail", self._run_of(1, "", "PERMISSION_DENIED: compute.regions.get"), "PERMISSION_DENIED"),
+            ("bad-json", self._run_of(0, "not-json"), "no parseable output"),
+            ("no-quotas-list", self._run_of(0, json.dumps({"name": "us-central1"})), "no quotas list"),
+        ):
+            with self.subTest(case=case):
+                parsed, _, detail = cr.fetch_region_quotas("acme", "us-central1", run=lambda argv, **_: result)
+                self.assertIsNone(parsed)
+                self.assertIn(expected, detail)
+
+    def test_machine_type_vcpus_and_family(self):
+        for mt, expected_vcpus, expected_family in (
+            ("c3-standard-176", 176, "c3"),
+            ("c3-standard-176-lssd", 176, "c3"),
+            ("n2-highmem-16", 16, "n2"),
+            ("e2-custom-6-16384", 6, "e2"),
+            ("n2d-custom-8-32768-ext", 8, "n2d"),
+            ("custom-4-16384", 4, "n1"),
+            ("a2-highgpu-4g", 48, "a2"),
+            ("a3-highgpu-1g", 26, "a3"),
+            ("a3-highgpu-2g", 52, "a3"),
+            ("a3-highgpu-4g", 104, "a3"),
+            ("a3-highgpu-8g", 208, "a3"),
+            ("a4-highgpu-8g", 224, "a4"),
+            ("c4d-standard-16", 16, "c4d"),
+            ("n4d-highmem-32", 32, "n4d"),
+            ("x4-megamem-960-metal", 960, "x4"),
+            ("h4d-highmem-192", 192, "h4d"),
+            ("g2-standard-24", 24, "g2"),
+            ("e2-micro", None, "e2"),
+            ("f1-micro", None, "n1"),
+            ("", None, ""),
+        ):
+            with self.subTest(machine_type=mt):
+                self.assertEqual(cr.machine_type_vcpus(mt), expected_vcpus)
+                self.assertEqual(cr.machine_family(mt), expected_family)
+
+    def test_pool_upgrade_settings_defaults_and_variants(self):
+        self.assertEqual(cr.pool_upgrade_settings({}), {"strategy": "SURGE", "max_surge": 1, "max_unavailable": 0, "autoscaled_blue_green": False})
+        self.assertEqual(cr.pool_upgrade_settings({"upgradeSettings": {}}), {"strategy": "SURGE", "max_surge": 1, "max_unavailable": 0, "autoscaled_blue_green": False})
+        self.assertEqual(cr.pool_upgrade_settings({"upgradeSettings": {"maxSurge": 0, "maxUnavailable": 1}}), {"strategy": "SURGE", "max_surge": 0, "max_unavailable": 1, "autoscaled_blue_green": False})
+        self.assertEqual(cr.pool_upgrade_settings({"upgradeSettings": {"maxSurge": 2, "maxUnavailable": 0}}), {"strategy": "SURGE", "max_surge": 2, "max_unavailable": 0, "autoscaled_blue_green": False})
+        self.assertEqual(cr.pool_upgrade_settings({"upgradeSettings": {"strategy": "BLUE_GREEN"}}), {"strategy": "BLUE_GREEN", "max_surge": 1, "max_unavailable": 0, "autoscaled_blue_green": False})
+        self.assertEqual(
+            cr.pool_upgrade_settings({"upgradeSettings": {"strategy": "BLUE_GREEN", "blueGreenSettings": {"autoscaledRolloutPolicy": {}}}}),
+            {"strategy": "BLUE_GREEN", "max_surge": 1, "max_unavailable": 0, "autoscaled_blue_green": True},
+        )
+
+    def test_pool_surge_nodes_needed_bounds_by_live_nodes_per_zone(self):
+        cluster_zonal = {"location": "us-central1-a"}
+        cluster_regional = {"location": "us-central1"}
+        # Scale-to-zero pool with maxSurge=1 needs 0 surge nodes when MIG size is 0.
+        url_a = "https://www.googleapis.com/compute/v1/projects/p/zones/us-central1-a/instanceGroupManagers/gke-c-p1-grp"
+        url_b = "https://www.googleapis.com/compute/v1/projects/p/zones/us-central1-b/instanceGroupManagers/gke-c-p1-grp"
+        zero_pool = {"name": "scale-zero", "initialNodeCount": 3, "instanceGroupUrls": [url_a], "upgradeSettings": {"maxSurge": 1}}
+        mig_zero = cr.parse_mig_sizes([{"selfLink": url_a, "targetSize": 0}])
+        surge, live, settings = cr.pool_surge_nodes_needed(zero_pool, cluster_zonal, mig_sizes=mig_zero)
+        self.assertEqual((surge, live, settings["strategy"]), (0, 0, "SURGE"))
+        # Regional 2-zone pool with maxSurge=3 but only 2 live nodes per zone needs min(3, 2) * 2 = 4 surge nodes.
+        reg_pool = {"name": "app", "locations": ["us-central1-a", "us-central1-b"], "instanceGroupUrls": [url_a, url_b], "upgradeSettings": {"maxSurge": 3}}
+        mig_two = cr.parse_mig_sizes([{"selfLink": url_a, "targetSize": 2}, {"selfLink": url_b, "targetSize": 2}])
+        surge, live, settings = cr.pool_surge_nodes_needed(reg_pool, cluster_regional, mig_sizes=mig_two)
+        self.assertEqual((surge, live, settings["strategy"]), (4, 4, "SURGE"))
+        # Standard blue-green duplicates the entire live pool across all zones.
+        bg_pool = {"name": "bg", "instanceGroupUrls": [url_a, url_b], "upgradeSettings": {"strategy": "BLUE_GREEN"}}
+        mig_bg = cr.parse_mig_sizes([{"selfLink": url_a, "targetSize": 3}, {"selfLink": url_b, "targetSize": 2}])
+        surge, live, settings = cr.pool_surge_nodes_needed(bg_pool, cluster_regional, mig_sizes=mig_bg)
+        self.assertEqual((surge, live, settings["strategy"]), (5, 5, "BLUE_GREEN"))
+        # Autoscaled blue-green policy does not duplicate up front.
+        bg_auto = {"name": "bg-auto", "instanceGroupUrls": [url_a], "upgradeSettings": {"strategy": "BLUE_GREEN", "blueGreenSettings": {"autoscaledRolloutPolicy": {}}}}
+        mig_four = cr.parse_mig_sizes([{"selfLink": url_a, "targetSize": 4}])
+        surge, live, settings = cr.pool_surge_nodes_needed(bg_auto, cluster_zonal, mig_sizes=mig_four)
+        self.assertEqual((surge, live, settings["strategy"]), (0, 4, "BLUE_GREEN"))
+        # Live nodes fallback when MIG sizes are absent.
+        nodes = [
+            {"metadata": {"labels": {"cloud.google.com/gke-nodepool": "app", "topology.kubernetes.io/zone": "us-central1-a"}}},
+            {"metadata": {"labels": {"cloud.google.com/gke-nodepool": "app", "topology.kubernetes.io/zone": "us-central1-b"}}},
+        ]
+        surge, live, settings = cr.pool_surge_nodes_needed(reg_pool, cluster_regional, nodes=nodes)
+        self.assertEqual((surge, live, settings["strategy"]), (2, 2, "SURGE"))
+
+    def test_evaluate_pool_surge_quota_cpu_family_spot_gpu_disk_and_ip(self):
+        cluster_pub = {"name": "c1", "location": "us-central1-a", "privateClusterConfig": {"enablePrivateNodes": False}}
+        cluster_priv = {"name": "c2", "location": "us-central1-a", "privateClusterConfig": {"enablePrivateNodes": True}}
+        # C3 surge shortfall: 1x c3-standard-176 needs 176 C3_CPUS, only 124 left (176/300 used).
+        c3_pool = {
+            "name": "surge-quota-pool",
+            "initialNodeCount": 1,
+            "config": {"machineType": "c3-standard-176", "diskType": "pd-balanced", "diskSizeGb": 100},
+            "upgradeSettings": {"strategy": "SURGE", "maxSurge": 1, "maxUnavailable": 0},
+        }
+        quotas = cr.index_region_quotas([
+            {"metric": "CPUS", "limit": 1000.0, "usage": 176.0},
+            {"metric": "C3_CPUS", "limit": 300.0, "usage": 176.0},
+            {"metric": "DISKS_TOTAL_GB", "limit": 10000.0, "usage": 100.0},
+            {"metric": "IN_USE_ADDRESSES", "limit": 50.0, "usage": 1.0},
+        ])
+        res = cr.evaluate_pool_surge_quota(c3_pool, cluster_pub, quotas)
+        self.assertIsNotNone(res)
+        self.assertEqual([s["metric"] for s in res["shortfalls"]], ["C3_CPUS"])
+        self.assertEqual((res["shortfalls"][0]["needed"], res["shortfalls"][0]["headroom"]), (176.0, 124.0))
+        self.assertIn("surge-quota-pool", cr.format_surge_quota_shortfall(res))
+        self.assertIn("C3_CPUS", cr.format_surge_quota_shortfall(res))
+
+        # Spot pool uses PREEMPTIBLE_CPUS when limit > 0, and falls back to CPUS when PREEMPTIBLE_CPUS limit is 0.
+        spot_pool = {
+            "name": "spot-pool",
+            "initialNodeCount": 2,
+            "config": {"machineType": "n2-standard-8", "spot": True, "diskType": "pd-ssd", "diskSizeGb": 200},
+            "upgradeSettings": {"maxSurge": 2},
+        }
+        spot_quotas = cr.index_region_quotas([
+            {"metric": "PREEMPTIBLE_CPUS", "limit": 24.0, "usage": 16.0},
+            {"metric": "N2_CPUS", "limit": 200.0, "usage": 16.0},
+            {"metric": "SSD_TOTAL_GB", "limit": 500.0, "usage": 400.0},
+            {"metric": "IN_USE_ADDRESSES", "limit": 4.0, "usage": 3.0},
+        ])
+        spot_res = cr.evaluate_pool_surge_quota(spot_pool, cluster_pub, spot_quotas)
+        self.assertEqual([s["metric"] for s in spot_res["shortfalls"]], ["PREEMPTIBLE_CPUS", "SSD_TOTAL_GB", "IN_USE_ADDRESSES"])
+        # Private nodes skip IN_USE_ADDRESSES.
+        priv_res = cr.evaluate_pool_surge_quota(spot_pool, cluster_priv, spot_quotas)
+        self.assertEqual([s["metric"] for s in priv_res["shortfalls"]], ["PREEMPTIBLE_CPUS", "SSD_TOTAL_GB"])
+
+        # GPU shortfall on NVIDIA_L4_GPUS.
+        gpu_pool = {
+            "name": "gpu-pool",
+            "initialNodeCount": 2,
+            "config": {
+                "machineType": "g2-standard-8",
+                "accelerators": [{"acceleratorType": "nvidia-l4", "acceleratorCount": "2"}],
+            },
+            "upgradeSettings": {"strategy": "BLUE_GREEN"},
+        }
+        gpu_quotas = cr.index_region_quotas([
+            {"metric": "CPUS", "limit": 200.0, "usage": 16.0},
+            {"metric": "NVIDIA_L4_GPUS", "limit": 6.0, "usage": 4.0},
+        ])
+        gpu_res = cr.evaluate_pool_surge_quota(gpu_pool, cluster_priv, gpu_quotas)
+        self.assertEqual([s["metric"] for s in gpu_res["shortfalls"]], ["NVIDIA_L4_GPUS"])
+        self.assertEqual((gpu_res["surge_nodes"], gpu_res["shortfalls"][0]["needed"]), (2, 4.0))
+
+        # Autopilot cluster is always None.
+        self.assertIsNone(cr.evaluate_pool_surge_quota(c3_pool, {**cluster_pub, "autopilot": {"enabled": True}}, quotas))
+
+    def test_dedicated_family_does_not_draw_from_n1_e2_cpus_quota_and_respects_default_enable_private_nodes(self):
+        # Dedicated family (c3-standard-176) with ample C3_CPUS headroom must NOT
+        # fail against a small default N1/E2 CPUS quota (limit=24, usage=0).
+        c3_pool = {
+            "name": "c3-pool",
+            "initialNodeCount": 1,
+            "config": {"machineType": "c3-standard-176", "diskType": "pd-balanced", "diskSizeGb": 100},
+            "upgradeSettings": {"strategy": "SURGE", "maxSurge": 1, "maxUnavailable": 0},
+        }
+        default_net_private = {"name": "c-priv", "location": "us-central1-a", "networkConfig": {"defaultEnablePrivateNodes": True}}
+        quotas = cr.index_region_quotas([
+            {"metric": "CPUS", "limit": 24.0, "usage": 0.0},
+            {"metric": "C3_CPUS", "limit": 500.0, "usage": 176.0},
+            {"metric": "SSD_TOTAL_GB", "limit": 4096.0, "usage": 100.0},
+            {"metric": "IN_USE_ADDRESSES", "limit": 1.0, "usage": 1.0},
+        ])
+        self.assertIsNone(cr.evaluate_pool_surge_quota(c3_pool, default_net_private, quotas))
+
+        # Spot pool on a dedicated family (n2-standard-8) with PREEMPTIBLE_CPUS
+        # limit=0 falls back to N2_CPUS, never N1/E2 CPUS.
+        spot_n2 = {
+            "name": "spot-n2",
+            "initialNodeCount": 4,
+            "config": {"machineType": "n2-standard-8", "spot": True, "diskType": "pd-balanced", "diskSizeGb": 100},
+            "upgradeSettings": {"strategy": "BLUE_GREEN"},
+        }
+        spot_quotas = cr.index_region_quotas([
+            {"metric": "CPUS", "limit": 8.0, "usage": 0.0},
+            {"metric": "PREEMPTIBLE_CPUS", "limit": 0.0, "usage": 0.0},
+            {"metric": "N2_CPUS", "limit": 200.0, "usage": 32.0},
+            {"metric": "SSD_TOTAL_GB", "limit": 4096.0, "usage": 400.0},
+        ])
+        self.assertIsNone(cr.evaluate_pool_surge_quota(spot_n2, default_net_private, spot_quotas))
+
+    def test_newer_dedicated_families_use_family_cpus_never_general_cpus(self):
+        cluster_priv = {"name": "c-priv", "location": "us-central1-a", "privateClusterConfig": {"enablePrivateNodes": True}}
+        for machine_type, expected_metric, vcpus in (
+            ("c4d-standard-16", "C4D_CPUS", 16.0),
+            ("n4d-highmem-32", "N4D_CPUS", 32.0),
+            ("x4-megamem-960-metal", "X4_CPUS", 960.0),
+            ("h4d-highmem-192", "H4D_CPUS", 192.0),
+        ):
+            pool = {
+                "name": f"pool-{expected_metric.lower()}",
+                "initialNodeCount": 1,
+                "config": {"machineType": machine_type, "diskType": "pd-balanced", "diskSizeGb": 100},
+                "upgradeSettings": {"strategy": "SURGE", "maxSurge": 1, "maxUnavailable": 0},
+            }
+            with self.subTest(case="shortfall-on-family-metric", machine_type=machine_type):
+                quotas = cr.index_region_quotas([
+                    {"metric": "CPUS", "limit": 10000.0, "usage": 0.0},
+                    {"metric": expected_metric, "limit": vcpus, "usage": vcpus},
+                    {"metric": "SSD_TOTAL_GB", "limit": 10000.0, "usage": 100.0},
+                ])
+                res = cr.evaluate_pool_surge_quota(pool, cluster_priv, quotas)
+                self.assertIsNotNone(res)
+                self.assertEqual([s["metric"] for s in res["shortfalls"]], [expected_metric])
+                self.assertEqual((res["shortfalls"][0]["needed"], res["shortfalls"][0]["headroom"]), (vcpus, 0.0))
+
+            with self.subTest(case="no-fallback-to-general-cpus", machine_type=machine_type):
+                # Even when regional CPUS is exhausted (24/24) and <FAMILY>_CPUS
+                # is absent from the quota table, dedicated families must not
+                # produce a false CPUS shortfall.
+                quotas_without_family = cr.index_region_quotas([
+                    {"metric": "CPUS", "limit": 24.0, "usage": 24.0},
+                    {"metric": "SSD_TOTAL_GB", "limit": 10000.0, "usage": 100.0},
+                ])
+                self.assertIsNone(cr.evaluate_pool_surge_quota(pool, cluster_priv, quotas_without_family))
+
+        # N1 (including custom-*) and E2 still charge regional CPUS.
+        for machine_type, expected_needed in (
+            ("e2-standard-8", 8.0),
+            ("e2-custom-4-8192", 4.0),
+            ("n1-standard-8", 8.0),
+            ("custom-4-8192", 4.0),
+        ):
+            pool = {
+                "name": "gen-pool",
+                "initialNodeCount": 1,
+                "config": {"machineType": machine_type, "diskType": "pd-balanced", "diskSizeGb": 100},
+                "upgradeSettings": {"strategy": "SURGE", "maxSurge": 1, "maxUnavailable": 0},
+            }
+            quotas = cr.index_region_quotas([
+                {"metric": "CPUS", "limit": 24.0, "usage": 22.0},
+                {"metric": "SSD_TOTAL_GB", "limit": 10000.0, "usage": 100.0},
+            ])
+            with self.subTest(case="general-cpus-family", machine_type=machine_type):
+                res = cr.evaluate_pool_surge_quota(pool, cluster_priv, quotas)
+                self.assertIsNotNone(res)
+                self.assertEqual([s["metric"] for s in res["shortfalls"]], ["CPUS"])
+                self.assertEqual(res["shortfalls"][0]["needed"], expected_needed)
+
+    def test_sub_8_gpu_a3_highgpu_shapes_check_a3_cpus_quota(self):
+        cluster_priv = {"name": "c-gpu", "location": "us-central1-a", "privateClusterConfig": {"enablePrivateNodes": True}}
+        for machine_type, expected_vcpus, gpus in (
+            ("a3-highgpu-1g", 26.0, 1),
+            ("a3-highgpu-2g", 52.0, 2),
+            ("a3-highgpu-4g", 104.0, 4),
+        ):
+            pool = {
+                "name": f"pool-{machine_type}",
+                "initialNodeCount": 1,
+                "config": {
+                    "machineType": machine_type,
+                    "accelerators": [{"acceleratorType": "nvidia-h100-80gb", "acceleratorCount": str(gpus)}],
+                    "diskType": "pd-balanced",
+                    "diskSizeGb": 100,
+                },
+                "upgradeSettings": {"strategy": "SURGE", "maxSurge": 1, "maxUnavailable": 0},
+            }
+            quotas = cr.index_region_quotas([
+                {"metric": "A3_CPUS", "limit": expected_vcpus, "usage": expected_vcpus},
+                {"metric": "NVIDIA_H100_GPUS", "limit": 32.0, "usage": float(gpus)},
+                {"metric": "SSD_TOTAL_GB", "limit": 10000.0, "usage": 100.0},
+            ])
+            with self.subTest(machine_type=machine_type):
+                res = cr.evaluate_pool_surge_quota(pool, cluster_priv, quotas)
+                self.assertIsNotNone(res)
+                self.assertEqual([s["metric"] for s in res["shortfalls"]], ["A3_CPUS"])
+                self.assertEqual((res["shortfalls"][0]["needed"], res["shortfalls"][0]["headroom"]), (expected_vcpus, 0.0))
+
+        # Spot a3-highgpu-2g pool checks PREEMPTIBLE_A3_CPUS when limit > 0.
+        spot_a3 = {
+            "name": "spot-a3-2g",
+            "initialNodeCount": 1,
+            "config": {
+                "machineType": "a3-highgpu-2g",
+                "spot": True,
+                "accelerators": [{"acceleratorType": "nvidia-h100-80gb", "acceleratorCount": "2"}],
+                "diskType": "pd-balanced",
+                "diskSizeGb": 100,
+            },
+            "upgradeSettings": {"strategy": "SURGE", "maxSurge": 1, "maxUnavailable": 0},
+        }
+        spot_quotas = cr.index_region_quotas([
+            {"metric": "PREEMPTIBLE_A3_CPUS", "limit": 52.0, "usage": 52.0},
+            {"metric": "A3_CPUS", "limit": 416.0, "usage": 0.0},
+            {"metric": "PREEMPTIBLE_NVIDIA_H100_GPUS", "limit": 16.0, "usage": 2.0},
+            {"metric": "SSD_TOTAL_GB", "limit": 10000.0, "usage": 100.0},
+        ])
+        spot_res = cr.evaluate_pool_surge_quota(spot_a3, cluster_priv, spot_quotas)
+        self.assertIsNotNone(spot_res)
+        self.assertEqual([s["metric"] for s in spot_res["shortfalls"]], ["PREEMPTIBLE_A3_CPUS"])
+        self.assertEqual(spot_res["shortfalls"][0]["needed"], 52.0)
 
 
 if __name__ == "__main__":

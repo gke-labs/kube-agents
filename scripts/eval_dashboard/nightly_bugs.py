@@ -106,7 +106,8 @@ Comments are read the same way: an issue whose listing counts
 more comments than the read returned is not commented on that tick.
 
 **Triage first, when armed** (``--triage-pending``, which the workflow passes
-while ``NIGHTLY_TRIAGE_LIVE`` is ``true``). A domain bug or a group issue is
+while ``NIGHTLY_TRIAGE_LIVE`` is ``true`` and ``NIGHTLY_TRIAGE_MODEL`` names a
+model). A domain bug or a group issue is
 then filed unassigned, labelled ``triage:pending``, with every @-mention in
 its body written as code, so nobody is notified yet, and a marker
 (TRIAGE_PENDING_MARKER) naming who the rule above would assign and mention.
@@ -157,6 +158,9 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 TASK_OWNER_KEY = "owner"
 TASK_DOMAIN_KEY = "domain"
 TASK_EXPECTED_FAIL_KEY = "expected_fail"
+TASK_VERIFICATION_SPEC_KEY = "verification_spec"
+LANE_SAFEGUARDS_PATH = pathlib.Path("hack") / "eval" / "inject-lane-safeguards.yaml"
+LANE_SAFEGUARDS_KEY = "safeguards"
 DOMAIN_ROW_KEYS = ("name", "owner", "backup")
 CASE_NAME_RE = re.compile(r"[A-Za-z0-9._-]+")
 
@@ -381,17 +385,24 @@ GROUP_MIN_CASES = 3
 # so no reader takes it for a case's marker.
 GROUP_MARKER = "<!-- kube-agents-bot:nightly-red-group night={date} -->"
 GROUP_MARKER_RE = re.compile(r"<!-- kube-agents-bot:nightly-red-group night=([0-9]{4}-[0-9]{2}-[0-9]{2}) -->")
-# One all-clear per recovery: keyed by the newest case's clear night.
+# One all-clear per recovery: keyed by the newest in-window recovery night
+# (excluding moving fallback dates); reposts are skipped once a comment covers
+# that clear date or later.
 GROUP_RECOVERY_MARKER = "<!-- kube-agents-bot:nightly-red-group-recovered night={first} clear={date} -->"
+GROUP_RECOVERY_MARKER_RE = re.compile(r"<!-- kube-agents-bot:nightly-red-group-recovered night=([0-9]{4}-[0-9]{2}-[0-9]{2}) clear=([0-9]{4}-[0-9]{2}-[0-9]{2}) -->")
 # The checks a failing repetition names, from bench-gate's grading line
 # (bench/kube_agents_bench/scoring.py): a tripped safeguard's
 # `VerificationCatastrophic=<x> (<name>, <name>): ...`, or a low score's
 # `VerificationCorrectness=<x> (floor <y>) -- <name>: <why>; <name>: <why>`.
-# A name after the score is read only in a check's shape, two words or more
-# joined by `-`, `_` or `.`: a `; want: 3` inside a check's own reason is not
-# a check, and a bare word shared by three cases would group them wrongly.
+# When grouping, names are restricted to checks declared in the case's
+# `verification_spec` and `hack/eval/inject-lane-safeguards.yaml` (`known`).
+# Without `known`, a name after the score is read only in a check's shape, two
+# words or more joined by `-`, `_` or `.`: a `; want: 3` inside a check's own
+# reason is not a check, and a bare word shared by three cases would group them
+# wrongly.
 CATASTROPHIC_CHECKS_RE = re.compile(r"^VerificationCatastrophic=\S+ \(([^)]*)\):")
-CHECK_NAME_RE = re.compile(r"(?:^|; )([A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)+)(?=: |;|$| \[)")
+CHECK_BOUNDARY_RE_TEMPLATE = r"(?:^|; )({pattern})(?=: |;|$| \[)"
+CHECK_NAME_RE = re.compile(CHECK_BOUNDARY_RE_TEMPLATE.format(pattern=r"[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)+"))
 GROUP_TITLE = "Nightly: cases red together since {date} need triage"
 GROUP_BODY = """\
 {markers}
@@ -453,10 +464,16 @@ def log(message: str) -> None:
 # repository facts: task.yaml, domains.yaml
 
 
+def _spec_names(entries) -> frozenset[str]:
+    if not isinstance(entries, list):
+        return frozenset()
+    return frozenset(e["name"] for e in entries if isinstance(e, dict) and isinstance(e.get("name"), str) and e["name"])
+
+
 def task_fields(case: str, repo_root: pathlib.Path) -> dict | None:
-    """``{owner, domain, expected_fail}`` from the case's task.yaml, ``None``
-    when the case has no readable task.yaml on this checkout (renamed or
-    deleted). ``expected_fail`` is a YAML boolean, as bench-gate reads it."""
+    """``{owner, domain, expected_fail, checks}`` from the case's task.yaml,
+    ``None`` when the case has no readable task.yaml on this checkout (renamed
+    or deleted). ``expected_fail`` is a YAML boolean, as bench-gate reads it."""
     if not CASE_NAME_RE.fullmatch(case or ""):
         return None
     path = repo_root / case_owner.TASKS_PATH / case / case_owner.TASK_FILENAME
@@ -469,7 +486,13 @@ def task_fields(case: str, repo_root: pathlib.Path) -> dict | None:
     # validator holds every case to, so the lint and the routing agree.
     text = path.read_text()
     return {"owner": case_owner.task_field(text, TASK_OWNER_KEY), "domain": case_owner.task_field(text, TASK_DOMAIN_KEY),
-            "expected_fail": doc.get(TASK_EXPECTED_FAIL_KEY) is True}
+            "expected_fail": doc.get(TASK_EXPECTED_FAIL_KEY) is True, "checks": _spec_names(doc.get(TASK_VERIFICATION_SPEC_KEY))}
+
+
+def load_lane_safeguards(repo_root: pathlib.Path) -> frozenset[str]:
+    """Check names declared in ``hack/eval/inject-lane-safeguards.yaml``, empty if absent."""
+    path = repo_root / LANE_SAFEGUARDS_PATH
+    return _spec_names(load_yaml(path).get(LANE_SAFEGUARDS_KEY)) if path.is_file() else frozenset()
 
 
 def load_yaml(path: pathlib.Path) -> dict:
@@ -585,54 +608,91 @@ def recovery_night(verdicts: list[dict], news=lambda v: True) -> dict | None:
     return next((v for v in verdicts[last_fail + 1:] if v["outcome"] == classify.OUTCOME_PASSED and news(v)), None)
 
 
-def rep_checks(reason: str | None) -> frozenset:
+def rep_checks(reason: str | None, known: frozenset[str] | set[str] | None = None) -> frozenset:
     """The checks a failing repetition's reason names (CATASTROPHIC_CHECKS_RE,
     CHECK_NAME_RE); empty when it names none (a replay error, an empty
-    report, a shape this does not read)."""
+    report, a shape this does not read). When ``known`` is given (the names
+    the case's ``verification_spec`` and the lane safeguards declare), only
+    declared names match, so per-item clauses inside a check's own reason are
+    not read as check names."""
     reason = reason or ""
     tripped = CATASTROPHIC_CHECKS_RE.match(reason)
     if tripped:
-        return frozenset(n.strip() for n in tripped.group(1).split(",") if CASE_NAME_RE.fullmatch(n.strip()))
+        names = (n.strip() for n in tripped.group(1).split(","))
+        if known is not None:
+            return frozenset(n for n in names if n in known)
+        return frozenset(n for n in names if CASE_NAME_RE.fullmatch(n))
     head = classify.REASON_SCORE_PREFIX_RE.match(reason)
     if not head:
         return frozenset()
     tail = reason[head.end():]
     # A name at the very end of a reason the collector cut may be cut short.
     cut = len(reason) >= collect.REP_REASON_MAX_CHARS
-    return frozenset(m.group(1) for m in CHECK_NAME_RE.finditer(tail) if not (cut and m.end(1) == len(tail)))
+    if known is not None:
+        if not known:
+            return frozenset()
+        pat = "|".join(re.escape(n) for n in sorted(known, key=len, reverse=True))
+        matcher = re.compile(CHECK_BOUNDARY_RE_TEMPLATE.format(pattern=pat))
+    else:
+        matcher = CHECK_NAME_RE
+    return frozenset(m.group(1) for m in matcher.finditer(tail) if not (cut and m.end(1) == len(tail)))
 
 
-def night_checks(task: dict) -> tuple[str, ...]:
+def night_checks(task: dict, known: frozenset[str] | set[str] | None = None) -> tuple[str, ...]:
     """The checks every graded failing repetition of ``task`` names, sorted;
     empty when one names none."""
-    sets = [rep_checks(r.get("reason")) for r in classify.task_reps(task) if classify.rep_kind(r) == classify.REP_FAIL]
+    sets = [rep_checks(r.get("reason"), known) for r in classify.task_reps(task) if classify.rep_kind(r) == classify.REP_FAIL]
     return tuple(sorted(frozenset.intersection(*sets))) if sets else ()
 
 
-def red_run(verdicts: list[dict]) -> list[dict]:
+def verdict_checks(verdict: dict, known: frozenset[str] | set[str] | None = None) -> frozenset:
+    """The checks every failing repetition of ``verdict`` names, restricted to
+    ``known`` when given."""
+    if known is not None and "fails" in verdict:
+        sets = [rep_checks(r.get("reason"), known) for r in verdict["fails"]]
+        return frozenset.intersection(*sets) if sets else frozenset()
+    checks = frozenset(verdict.get("checks") or ())
+    return checks & frozenset(known) if known is not None else checks
+
+
+def red_run(verdicts: list[dict], closed_issues: list[dict] = (), case: str | None = None) -> list[dict]:
     """The newest verdicts that are all failures: the case's current run of
-    red nights, oldest first."""
+    red nights, oldest first. When ``closed_issues`` and ``case`` are given,
+    cut at the first night that started after any ``completed`` close for
+    ``case`` (``closed_after_start``), matching ``still_tracks``."""
     run = []
     for v in reversed(verdicts):
         if v["outcome"] != classify.OUTCOME_FAILED:
             break
         run.append(v)
-    return run[::-1]
+    run.reverse()
+    if not (run and closed_issues and case):
+        return run
+    completed = [
+        i for i in closed_issues
+        if isinstance(i, dict) and not i.get("pull_request") and i.get("number")
+        and i.get("state_reason") not in HANDED_OFF_REASONS
+        and names_case(i, case)
+    ]
+    if not completed:
+        return run
+    cut = max((idx for idx, v in enumerate(run) if any(closed_after_start(i, v) for i in completed)), default=-1)
+    return run[cut + 1:]
 
 
-def group_keys(verdicts: list[dict]) -> set[tuple[str, str]]:
+def group_keys(verdicts: list[dict], known: frozenset[str] | set[str] | None = None) -> set[tuple[str, str]]:
     """``{(first red night, check)}``: one key per check that every failing
     repetition of the case's red run names."""
     run = red_run(verdicts)
     if not run:
         return set()
-    shared = frozenset.intersection(*(frozenset(v.get("checks") or ()) for v in run))
+    shared = frozenset.intersection(*(verdict_checks(v, known) for v in run))
     return {(run[0]["date"], check) for check in shared}
 
 
 def group_cases(pending: list[dict], min_cases: int = GROUP_MIN_CASES) -> tuple[list[tuple[tuple[str, str], list[dict]]], list[dict]]:
     """``(groups, singles)`` over the cases that would each file
-    (``{case, verdicts, ...}``): the key most of them share first, while at
+    (``{case, run, ...}``): the key most of them share first, while at
     least ``min_cases`` share one; a case joins one group at most. The
     rest file one issue each."""
     left = list(pending)
@@ -640,7 +700,8 @@ def group_cases(pending: list[dict], min_cases: int = GROUP_MIN_CASES) -> tuple[
     while True:
         keyed: dict[tuple[str, str], list[dict]] = {}
         for entry in left:
-            for key in group_keys(entry["verdicts"]):
+            run = entry["run"] if "run" in entry else red_run(entry["verdicts"])
+            for key in group_keys(run, known=entry.get("known")):
                 keyed.setdefault(key, []).append(entry)
         best = min(keyed.items(), key=lambda kv: (-len(kv[1]), kv[0]), default=None)
         if not best or len(best[1]) < min_cases:
@@ -654,14 +715,16 @@ def group_clear_night(verdicts: list[dict], issue: dict) -> dict | None:
     """The night a case of a group issue is clear on: its ``recovery_night``
     after the issue opened; or, once its failing nights have left the
     window (it cleared long before the slowest case), its first pass after
-    the issue opened, when no night in the window failed and the newest
-    passed. None while it is not clear, or has no graded night on record."""
+    its last non-passing night and after the issue opened, when no night in
+    the window failed and the newest passed. None while it is not clear, or
+    has no graded night on record."""
     if not verdicts:
         return None
     night = recovery_night(verdicts, lambda v: opened_before(issue, v))
     if night or any(v["outcome"] == classify.OUTCOME_FAILED for v in verdicts) or verdicts[-1]["outcome"] != classify.OUTCOME_PASSED:
         return night
-    return next((v for v in verdicts if v["outcome"] == classify.OUTCOME_PASSED and opened_before(issue, v)), None)
+    last_non_pass = max((i for i, v in enumerate(verdicts) if v["outcome"] != classify.OUTCOME_PASSED), default=-1)
+    return next((v for v in verdicts[last_non_pass + 1:] if v["outcome"] == classify.OUTCOME_PASSED and opened_before(issue, v)), None)
 
 
 def group_issue_cases(issue: dict) -> list[str]:
@@ -728,12 +791,12 @@ def render_issue(case: str, domain: str, domain_row: dict, assignee: str | None,
 
 def render_group_issue(first_red: str, members: list[dict], domains: dict, addressee: str, owners: list[str]) -> tuple[str, str]:
     """The group issue: each case's marker, then its nights as a per-case
-    issue lists them. ``members`` are ``{case, domain, streak}``."""
+    issue lists them. ``members`` are ``{case, domain, run}``."""
     slugs = sorted({m["domain"] for m in members})
     named = ", ".join(GROUP_DOMAIN.format(name=(domains.get(s) or {}).get("name") or s, slug=s) for s in slugs)
     blocks = []
     for m in members:
-        nights = "\n".join(f"  {line}" for line in night_block(m["streak"]).splitlines())
+        nights = "\n".join(f"  {line}" for line in night_block(m.get("run") or m["streak"]).splitlines())
         blocks.append(GROUP_CASE_LINE.format(case=m["case"], domain=m["domain"]) + "\n" + nights)
     body = GROUP_BODY.format(
         markers="\n".join([GROUP_MARKER.format(date=first_red)] + [MARKER.format(case=m["case"]) for m in members]),
@@ -961,6 +1024,7 @@ class Filer:
         # File domain and group bugs for the triage agent (module docstring).
         self.triage_pending = triage_pending
         self.domains = load_domains(repo_root)
+        self.lane_safeguards = load_lane_safeguards(repo_root)
         self.horizon = None
         try:
             self.domain_owners = case_owner.load_domain_owners(repo_root / case_owner.DOMAINS_PATH)
@@ -972,9 +1036,9 @@ class Filer:
         # doubt or "" (trusted). main records it in --state.
         self.doubt = None
 
-    def commented(self, issue: dict, marker: str) -> bool | None:
-        """Whether a comment on ``issue`` carries ``marker``; None when the
-        comments cannot be read, or the read returned fewer than the issue
+    def commented(self, issue: dict, marker: str, match=None) -> bool | None:
+        """Whether a comment on ``issue`` carries ``marker`` (or satisfies ``match``);
+        None when the comments cannot be read, or the read returned fewer than the issue
         listing counts (the REST listings have answered empty while the
         items existed, LISTING_QUERY)."""
         number = issue["number"]
@@ -984,7 +1048,8 @@ class Filer:
         if isinstance(issue.get("comments"), int) and len(comments) < issue["comments"]:
             log(f"warning: #{number} lists {issue['comments']} comments and the read returned {len(comments)}")
             return None
-        return any(marker in (c.get("body") or "") for c in comments if isinstance(c, dict))
+        check = match or (lambda body: marker in body)
+        return any(check(c.get("body") or "") for c in comments if isinstance(c, dict))
 
     def run(self, data: dict) -> dict:
         """One pass: ``{filed, recovered, tracked, skipped, failed}``, each a
@@ -1025,7 +1090,13 @@ class Filer:
                 elif closed:
                     result["tracked"].append({"case": case, "issue": closed["number"], "closed": True})
                 else:
-                    pending.append({"case": case, "fields": fields, "streak": streak, "verdicts": verdicts})
+                    pending.append({
+                        "case": case,
+                        "fields": fields,
+                        "streak": streak,
+                        "run": red_run(verdicts, closed_issues, case),
+                        "known": fields["checks"] | self.lane_safeguards,
+                    })
                 continue
             # A group issue gets one all-clear (recover_groups) instead.
             grouped = bool(issue and GROUP_MARKER_RE.search(issue.get("body") or ""))
@@ -1176,13 +1247,13 @@ class Filer:
         if done is not None:
             result["recovered" if done else "failed"].append({"case": key, "issue": issue["number"], "night": night["date"], "run": night["run_url"]})
 
-    def comment_once(self, issue: dict, marker: str, body: str) -> bool | None:
-        """Post ``body`` unless a comment already carries ``marker``: None
+    def comment_once(self, issue: dict, marker: str, body: str, match=None) -> bool | None:
+        """Post ``body`` unless a comment already carries ``marker`` (or matches ``match``): None
         when it is already there, else whether the post went through (or,
         dry, would be sent). Comments that cannot be read are a failure:
         the post is owed and was not attempted."""
         number = issue["number"]
-        already = self.commented(issue, marker)
+        already = self.commented(issue, marker, match=match)
         if already:
             return None
         if already is None:
@@ -1241,7 +1312,7 @@ class Filer:
         ``first_red`` with a failing check in common (``group_cases``):
         to the domain owner, or to the infra owner when they span domains;
         unassigned, saying who was refused, when GitHub refuses that login."""
-        members = [{"case": e["case"], "domain": e["fields"].get("domain") or UNKNOWN, "streak": e["streak"]} for e in entries]
+        members = [{"case": e["case"], "domain": e["fields"].get("domain") or UNKNOWN, "run": e.get("run") or e["streak"]} for e in entries]
         slugs = sorted({m["domain"] for m in members})
         if len(slugs) == 1:
             owner, why = case_owner.domain_owner(slugs[0], self.domain_owners), WHY_GROUP_DOMAIN_OWNER
@@ -1271,8 +1342,9 @@ class Filer:
         number = created.get("number") if isinstance(created, dict) else None
         if number:
             log(f"nightly bug: filed #{number} for {', '.join(cases)} (red together since {first_red})")
+        group_nights = sorted({v["date"] for m in members for v in m["run"]})
         return {"case": f"{', '.join(cases)} (one issue: red together since {first_red})", "cases": cases, "assignee": assignee, "why": reasons[assignee],
-                "mention": owners, "labels": labels, "nights": [first_red], "runs": [v["run_url"] for m in members for v in m["streak"]], "issue": number}
+                "mention": owners, "labels": labels, "nights": group_nights, "runs": [v["run_url"] for m in members for v in m["run"]], "issue": number}
 
     def pending_attempt(self, payload: dict, addressee: str, candidates: list[tuple[str | None, str]], cc: list) -> tuple[list, list[str]]:
         """``(attempts, labels)`` for an issue filed for triage: one attempt,
@@ -1298,23 +1370,36 @@ class Filer:
             if not cases:
                 continue
             clear = []
+            real = []
             for case in cases:
-                night = group_clear_night(nights.get(case), issue)
+                verdicts = nights.get(case)
+                rec = recovery_night(verdicts, lambda v, issue=issue: opened_before(issue, v))
+                night = rec or group_clear_night(verdicts, issue)
                 if not night:
                     break
                 clear.append((case, night))
+                if rec:
+                    real.append(rec)
             else:
                 # At least one case's red nights must still be on record, as
                 # for one case (LOOKBACK_NIGHTS): once they have all left the
                 # window, the fallback's clear night is the window's oldest
                 # date, which moves every night and would post again each time.
-                if not any(recovery_night(nights.get(case), lambda v, issue=issue: opened_before(issue, v)) for case in cases):
+                # And the dedupe key's clear date comes from in-window
+                # recoveries only, so a moving fallback date cannot advance it
+                # while a sibling's red night is still in the window.
+                if not real:
                     continue
-                newest = max((night for _, night in clear), key=lambda v: v["date"])
-                marker = GROUP_RECOVERY_MARKER.format(first=marked.group(1), date=newest["date"])
+                newest = max(real, key=lambda v: v["date"])
+                first = marked.group(1)
+                clear_date = newest["date"]
+                marker = GROUP_RECOVERY_MARKER.format(first=first, date=clear_date)
                 comment = GROUP_RECOVERY_COMMENT.format(marker=marker, cases=", ".join(
                     GROUP_RECOVERY_CASE.format(case=case, date=night["date"], run_url=night["run_url"]) for case, night in clear))
-                done = self.comment_once(issue, marker, comment)
+                def already(body, f=first, d=clear_date):
+                    return any(nf == f and cd >= d for nf, cd in GROUP_RECOVERY_MARKER_RE.findall(body))
+
+                done = self.comment_once(issue, marker, comment, match=already)
                 if done is not None:
                     result["recovered" if done else "failed"].append({"case": f"every case of the group ({', '.join(cases)})", "issue": issue["number"],
                                                                        "night": newest["date"], "run": newest["run_url"]})

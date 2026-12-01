@@ -56,9 +56,11 @@ if str(_SCRIPTS_DIR) not in sys.path:
 # harness. Importing `command_policy` directly works only if the sys.path entry
 # above has already run, and import order inside a module is exactly the kind of
 # invisible precondition that turns into a skipped test later.
+import cluster_metadata_scope  # noqa: E402
 import command_policy  # noqa: E402
 import credential_proxy  # noqa: E402
 import mcp_policy  # noqa: E402
+import scope_exclude  # noqa: E402
 import task_confinement  # noqa: E402
 import watcher_policy  # noqa: E402
 
@@ -132,7 +134,20 @@ SOURCES: dict[str, Source] = {
             "DESTRUCTIVE_SLACK_VERBS",
             "SLACK_REMOVE_ALLOWLIST",
             "SLACK_METHOD_SHAPE",
+            "REDACTED_OUTPUT_ROLES",
+            "def exec_response(",
+            "def redact_reply_body(",
         ),
+    ),
+    # C1 runs every tool-output case of this file through the broker's exec
+    # and MCP relay replies. The gateway hook's test
+    # (tests/test_litellm_redaction_shapes.py) reads the same file, so a case
+    # is added here once for both; a tool-output keep case the gateway masks on
+    # purpose goes on that test's DELIBERATELY_WIDER list. No test reads the
+    # answer cases yet (#7610).
+    "credential_shapes_fixture": Source(
+        "tests/conformance/fixtures/credential-shapes.json",
+        ('"version": 1', '"cases"', '"tool-output"'),
     ),
     # B1 imports this module: the per-tool allowlist the broker applies to
     # every remote MCP call.
@@ -197,8 +212,8 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/controller/kube_proxy_manifests.go",
         ("func buildKubeProxyDeployment(", "CREDENTIAL_PROXY_SESSION_AUDIENCE", "CREDENTIAL_PROXY_SESSION_CALLERS"),
     ),
-    "k8s_api_proxy_main_go": Source(
-        "k8s-api-proxy/cmd/k8s-api-proxy/main.go",
+    "k8s_api_proxy_server_go": Source(
+        "k8s-api-proxy/pkg/proxyserver/server.go",
         ("sessionAudienceEnv", "sessionCallersEnv", "func parseSessionAudienceCallers("),
     ),
     "manifest_helpers_go": Source(
@@ -278,6 +293,20 @@ SOURCES: dict[str, Source] = {
             "func buildShellSandboxServiceAccount",
             "shellSandboxServiceAccountName",
             "iam.gke.io/gcp-service-account",
+            "func shellSandboxRuntimeClassName(",
+        ),
+    ),
+    "agentprofile_pool_go": Source(
+        "k8s-operator/internal/controller/agentprofile_pool.go",
+        (
+            "RuntimeClassName: shellSandboxRuntimeClassName(agent)",
+        ),
+    ),
+    "a2a_session_runtime_operator": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        (
+            "a2aSessionRuntimeClassEnvVar",
+            "shellSandboxRuntimeClassName(agent)",
         ),
     ),
     "golden_default": Source(
@@ -466,13 +495,20 @@ SOURCES: dict[str, Source] = {
         "agents/platform/scripts/audit_report_store.py",
         ("ALLOWED_SUBJECT_ENV", "DEFAULT_API_SERVER", "DEFAULT_REPORTS_DIR"),
     ),
+    # The task-credential verifier, read as text for the same reason
+    # (cryptography). The A3 permit row spells this permit as a literal; a
+    # rename in the verifier turns the anchor check red.
+    "task_credential_verifier": Source(
+        "agents/platform/scripts/task_credential.py",
+        ('PERMIT_VCS_UNATTENDED_WRITE = "vcs:unattended-write"',),
+    ),
     "operator_metrics_peer": Source(
         "k8s-operator/internal/controller/platformagent_manifests.go",
         ("operatorPodNameLabel", "operatorPodNameValue"),
     ),
     "a2a_spawner": Source(
         "a2a/gateway/spawn.go",
-        ("partOfValue", "sessionRole", "AutomountServiceAccountToken", "credentialProxySessionAudience"),
+        ("partOfValue", "sessionRole", "AutomountServiceAccountToken", "credentialProxySessionAudience", "SessionRuntimeClass"),
     ),
     # The broker's shim, which the worker image carries as gcloud (alongside
     # stock kubectl wired to kube-proxy) and the spawner configures through env
@@ -493,6 +529,8 @@ SOURCES: dict[str, Source] = {
             "A2A_KUBE_PROXY_URL",
             "A2A_KUBE_PROXY_CA_CONFIGMAP",
             "A2A_KUBE_PROXY_HOST_CONTEXT",
+            "A2A_KUBE_PROXY_MODE",
+            "envSessionRuntimeClass",
         ),
     ),
     # The platform agent's allowlists as the gateway reads them: the per-target
@@ -829,6 +867,14 @@ SOURCES: dict[str, Source] = {
     "chart_values": Source(
         "charts/kube-agents/values.yaml",
         ("repository:", "\nplatformAgent:\n"),
+    ),
+    "full_install_main_tf": Source(
+        "terraform/examples/full-install/main.tf",
+        ("sandbox_runtime_class", "shellSandbox", "availability"),
+    ),
+    "full_install_variables_tf": Source(
+        "terraform/examples/full-install/variables.tf",
+        ('variable "agent_runtime_class"', 'variable "cluster_mode"', 'variable "enable_gvisor_node_pool"'),
     ),
     # --- the write plane --------------------------------------------------
     "codeowners_example": Source(

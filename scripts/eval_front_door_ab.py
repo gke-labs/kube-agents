@@ -30,12 +30,6 @@ This reads both and puts every case in one class:
 - ``unscored``: a side has no scored repetition (infrastructure, or the inject
   lane set every repetition aside), so the case can't be compared.
 - ``a-only`` / ``b-only``: the case ran on one side.
-- ``platform-route``: the case ran on both sides and is listed in
-  ``PLATFORM_ROUTE_ONLY``: it grades a path only the platform front door has,
-  so B failing it is not a session regression. Its row still shows both
-  sides, and the reason is printed under the table. It never counts toward
-  the regression exit, nor as the case graded on both runs that makes the
-  two comparable.
 
 It prints a Markdown table and exits 1 when any case regressed, 0 otherwise.
 When both runs carry their grading log (``eval-grading.log``), it also compares
@@ -47,11 +41,25 @@ It exits 2 when the two runs can't be compared: a directory it can't read, a
 run with no case hand-offs (often a path one level too high), every case of B
 unscored or missing (the session route broke before any case could be graded,
 which the harness classes as infrastructure), no case graded on both runs (run
-A graded nothing, or the two graded different cases), or the runs' ``front-door.txt``
-(written by the deploy) naming the doors the other way round. It reads only;
+A graded nothing, or the two graded different cases), the runs' ``front-door.txt``
+(written by the deploy) naming the doors the other way round, or a run whose
+resolved route differs from the one it asked for, or wasn't recorded (#6942). It reads only;
 nothing is written.
 
+With ``--pairs`` it compares the two cases of each permit pair instead, #6539's
+other comparison (docs/designs/permit-pairs.md): side A is a case on the
+default route, which the platform agent does, and side B the same ask
+addressed to a profile. Each line of the pairs file that has a hand-off is
+then a row, with side A in the A column and side B in the B column, in the
+classes and with the exit codes above; a pair that ran nowhere is a note. The
+two sides can be in one run or in several, so it takes one or more artifact
+directories, and prints each one's front door (``front_door``, with its
+refusals) and commit. A side A must come from a run on the platform front
+door; a pair's case with a hand-off in two directories, and no pair graded on
+both sides, are refused too (exit 2). Answer length is not compared.
+
 Usage: scripts/eval_front_door_ab.py <run A artifacts> <run B artifacts>
+       scripts/eval_front_door_ab.py --pairs hack/eval/permit-pairs.txt <artifacts> [<artifacts> ...]
 """
 
 from __future__ import annotations
@@ -82,25 +90,27 @@ INFRA_OUTCOME = "infra"
 # flagged, nor a difference under MIN_EXTRA_WORDS.
 LENGTH_MARGIN = 0.25
 MIN_EXTRA_WORDS = 10
+FRONT_DOOR_TITLE = "Front-door A/B: platform (A) vs the default session (B)"
+# The pair mode (--pairs). The front door a side A must have run on, where the
+# default route reaches the platform agent; the mark of a comment in the pairs
+# file; and where a run's commit is: Prow's record beside the artifact
+# directory, else the first line of the baseline record the run appended. A
+# commit is printed at COMMIT_CHARS.
+PAIRS_TITLE = "Permit pairs: the platform agent (A) vs the profile (B)"
+PLATFORM_DOOR = "platform"
+PAIRS_COMMENT = "#"
+PAIR_SIDES = 2
+STARTED_FILE = "started.json"
+STARTED_COMMIT_KEY = "repo-commit"
+BASELINE_FILE = "baseline-append.jsonl"
+BASELINE_COMMIT_KEY = "commit"
+NOT_RECORDED = "not recorded"
+COMMIT_CHARS = 9
 
 
 class UnreadableRun(Exception):
     """A run directory, or a hand-off in it, that can't be compared."""
 
-
-# Cases that grade a path only the platform front door has, by case id, with
-# the reason printed under the table. Listed here, not in the task file: the
-# A/B reads only the runs' hand-offs, and a new task.yaml key is a grader
-# change that has to land before any case uses it (kube_agents_bench.cases
-# CASE_KEYS). A case here must name the case that covers the session side
-# of its journey, when one does, so the list does not hide a gap.
-PLATFORM_ROUTE_ONLY: dict[str, str] = {
-    "chat-reply-under-pushed-report": (
-        "grades the hermes-bridge's fallback lookup of a stored incident row, "
-        "which session pods have no access to; the gateway's relay of a pushed "
-        "report is the path a session turn reads"
-    ),
-}
 
 REGRESSION = "regression"
 WORSE = "worse"
@@ -109,10 +119,9 @@ SAME = "same"
 UNSCORED = "unscored"
 A_ONLY = "a-only"
 B_ONLY = "b-only"
-PLATFORM_ROUTE = "platform-route"
 
 # Most consequential first: the order of the table and the summary.
-ORDER = (REGRESSION, WORSE, UNSCORED, A_ONLY, B_ONLY, PLATFORM_ROUTE, BETTER, SAME)
+ORDER = (REGRESSION, WORSE, UNSCORED, A_ONLY, B_ONLY, BETTER, SAME)
 
 
 @dataclass(frozen=True)
@@ -159,14 +168,31 @@ def read_run(directory: Path) -> dict[str, Side]:
 
 
 def front_door(directory: Path) -> str:
-    """The front door a run's deploy recorded, platform when it recorded none."""
+    """The front door a run's install resolved, platform when it recorded none.
+
+    A deploy since #6942 records ``requested=<route>`` and ``resolved=<route>``
+    (hack/ci-deploy.sh, verify_front_door), and the resolved route is the one
+    the run graded. A run whose resolved route is unknown or differs from the
+    requested one is refused: its deploy should have failed, and its record
+    can't say which front door it graded. A record from before #6942 holds the
+    requested route alone, which is all such a run can say.
+    """
     path = directory / FRONT_DOOR_FILE
     try:
-        return path.read_text(encoding="utf-8").strip() or "platform"
+        text = path.read_text(encoding="utf-8").strip()
     except FileNotFoundError:
         return "platform"
     except OSError as err:
         raise UnreadableRun(f"{path}: {err}") from err
+    fields = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    if not fields:
+        return text or "platform"
+    requested, resolved = fields.get("requested", "").strip(), fields.get("resolved", "").strip()
+    if not resolved or resolved == "unknown":
+        raise UnreadableRun(f"{path}: the route the install resolved was not recorded (requested {requested or 'nothing'})")
+    if requested and requested != resolved:
+        raise UnreadableRun(f"{path}: requested {requested} but the install resolved {resolved}, so the run graded {resolved}")
+    return resolved
 
 
 def check_comparable(
@@ -183,9 +209,6 @@ def check_comparable(
         raise UnreadableRun(
             f"run A deployed {doors[0]} and run B {doors[1]} ({FRONT_DOOR_FILE}); A is the platform run and B the session run"
         )
-    # A platform-route case says nothing about the session route, so it
-    # cannot be the one case that shows the session route ran.
-    a_run = {c: s for c, s in a_run.items() if c not in PLATFORM_ROUTE_ONLY}
     if all(b_run.get(case) is None or b_run[case].rate is None for case in a_run):
         raise UnreadableRun(
             "no case of run A was graded on run B: every one is unscored or missing, so the session route never ran a case"
@@ -199,6 +222,83 @@ def check_comparable(
         raise UnreadableRun(
             "no case was graded on both runs: run A graded nothing, or the two runs graded different cases"
         )
+
+
+def read_pairs(path: Path) -> list[tuple[str, str]]:
+    """The pairs file's lines: a side A case id, then its side B case id."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError) as err:
+        raise UnreadableRun(f"{path}: {err}") from err
+    pairs = [words for line in lines if (words := line.split(PAIRS_COMMENT, 1)[0].split())]
+    if not pairs or any(len(words) != PAIR_SIDES for words in pairs):
+        raise UnreadableRun(f"{path}: each line is two case ids, side A then side B, and the file has one line or more")
+    return [(side_a, side_b) for side_a, side_b in pairs]
+
+
+def run_commit(directory: Path) -> str:
+    """The commit a run graded, or NOT_RECORDED."""
+    for path, key, first_line in (
+        (directory.resolve().parent / STARTED_FILE, STARTED_COMMIT_KEY, False),
+        (directory / BASELINE_FILE, BASELINE_COMMIT_KEY, True),
+    ):
+        try:
+            text = path.read_text(encoding="utf-8")
+            record: Any = json.loads(text.splitlines()[0] if first_line else text)
+        except (OSError, ValueError, IndexError):
+            continue
+        if isinstance(record, dict) and isinstance(record.get(key), str) and record[key]:
+            return record[key]
+    return NOT_RECORDED
+
+
+def short_commit(commit: str) -> str:
+    return commit if commit == NOT_RECORDED else commit[:COMMIT_CHARS]
+
+
+def read_pair_runs(
+    pairs: list[tuple[str, str]], directories: Sequence[Path]
+) -> tuple[dict[str, Side], dict[str, Side], list[str]]:
+    """Each pair's side A and side B as run A and run B of ``compare``, by the
+    label ``<side A> / <side B>``, and the lines that say where they ran."""
+    where: dict[str, tuple[Path, Side]] = {}
+    wanted = {case for pair in pairs for case in pair}
+    lines: list[str] = []
+    for directory in directories:
+        cases = read_run(directory)
+        if not cases:
+            raise UnreadableRun(f"{directory} has no {CASE_GLOB}; is it the artifact directory itself?")
+        lines.append(f"- `{directory}`: front door {front_door(directory)}, commit {short_commit(run_commit(directory))}")
+        for case in sorted(wanted & cases.keys()):
+            if case in where:
+                raise UnreadableRun(f"{case} has a hand-off in {where[case][0]} and in {directory}; give one run of each case")
+            where[case] = (directory, cases[case])
+    a_run: dict[str, Side] = {}
+    b_run: dict[str, Side] = {}
+    for side_a, side_b in pairs:
+        label = f"{side_a} / {side_b}"
+        a, b = where.get(side_a), where.get(side_b)
+        if a is None and b is None:
+            lines.append(f"- Note: `{label}` ran in none of these directories.")
+            continue
+        if a is not None:
+            if (door := front_door(a[0])) != PLATFORM_DOOR:
+                raise UnreadableRun(
+                    f"side A {side_a} ran in {a[0]}, which deployed {door} ({FRONT_DOOR_FILE}); "
+                    f"only the {PLATFORM_DOOR} front door sends a default-route case to the platform agent"
+                )
+            a_run[label] = a[1]
+            if a[1].scored and not a[1].passes:
+                lines.append(f"- Note: side A of `{label}` never passed, so the pair shows nothing about the capability.")
+        if b is not None:
+            b_run[label] = b[1]
+        if a is not None and b is not None:
+            commits = (run_commit(a[0]), run_commit(b[0]))
+            if NOT_RECORDED not in commits and commits[0] != commits[1]:
+                lines.append(f"- Note: the sides of `{label}` ran at different commits ({short_commit(commits[0])}, {short_commit(commits[1])}).")
+    if not any(a.rate is not None and label in b_run and b_run[label].rate is not None for label, a in a_run.items()):
+        raise UnreadableRun("no pair was graded on both sides in these directories")
+    return a_run, b_run, lines
 
 
 def read_answer_words(directory: Path) -> dict[str, float]:
@@ -237,9 +337,7 @@ def wordier(a_words: float | None, b_words: float | None) -> bool:
     )
 
 
-def classify(a: Side | None, b: Side | None, case: str = "") -> str:
-    if case in PLATFORM_ROUTE_ONLY and a is not None and b is not None:
-        return PLATFORM_ROUTE
+def classify(a: Side | None, b: Side | None) -> str:
     if a is None:
         return B_ONLY
     if b is None:
@@ -261,7 +359,7 @@ def compare(
     rows = [
         (
             case,
-            classify(a_run.get(case), b_run.get(case), case),
+            classify(a_run.get(case), b_run.get(case)),
             a_run.get(case),
             b_run.get(case),
         )
@@ -274,12 +372,13 @@ def markdown(
     rows: list[tuple[str, str, Side | None, Side | None]],
     a_words: dict[str, float] | None = None,
     b_words: dict[str, float] | None = None,
+    title: str = FRONT_DOOR_TITLE,
 ) -> str:
     counts = {kind: sum(1 for row in rows if row[1] == kind) for kind in ORDER}
     summary = ", ".join(f"{counts[kind]} {kind}" for kind in ORDER if counts[kind])
     lengths = bool(a_words) and bool(b_words)
     lines = [
-        "Front-door A/B: platform (A) vs the default session (B)",
+        title,
         "",
         f"{len(rows)} cases: {summary or 'none'}",
     ]
@@ -306,27 +405,45 @@ def markdown(
                 f" {cell(aw)} | {cell(bw)} | {'wordier' if wordier(aw, bw) else ''} |"
             )
         lines.append(row)
-    routed = [case for case, kind, _, _ in rows if kind == PLATFORM_ROUTE]
-    if routed:
-        lines += ["", "Platform-route-only cases (not compared as session regressions):"]
-        lines += [f"- `{case}`: {PLATFORM_ROUTE_ONLY[case]}" for case in routed]
     return "\n".join(lines) + "\n"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "run_a", type=Path, help="run A's artifact directory (EVAL_FRONT_DOOR=platform)"
+        "runs",
+        type=Path,
+        nargs="+",
+        metavar="run",
+        help="run A's artifact directory (EVAL_FRONT_DOOR=platform), then run B's (EVAL_FRONT_DOOR=session); "
+        "with --pairs, one or more artifact directories",
     )
     parser.add_argument(
-        "run_b", type=Path, help="run B's artifact directory (EVAL_FRONT_DOOR=session)"
+        "--pairs",
+        type=Path,
+        help="compare the two cases of each line of this pairs file (hack/eval/permit-pairs.txt) instead of one case on two front doors",
     )
     parser.add_argument(
         "--length-gate",
         action="store_true",
         help="also exit 1 when a case is wordier on B (answer length is part of front-door parity)",
     )
-    args = parser.parse_args(argv)
+    args = parser.parse_intermixed_args(argv)
+    if args.pairs is not None:
+        if args.length_gate:
+            parser.error("--length-gate compares one case on two front doors; it has no meaning with --pairs")
+        try:
+            pair_a, pair_b, where = read_pair_runs(read_pairs(args.pairs), args.runs)
+        except UnreadableRun as err:
+            print(f"ERROR: {err}", file=sys.stderr)
+            return 2
+        pair_rows = compare(pair_a, pair_b)
+        sys.stdout.write(markdown(pair_rows, title=PAIRS_TITLE) + "\n" + "\n".join(where) + "\n")
+        return 1 if any(kind == REGRESSION for _, kind, _, _ in pair_rows) else 0
+    try:
+        args.run_a, args.run_b = args.runs
+    except ValueError:
+        parser.error("give run A's artifact directory, then run B's")
     try:
         a_run, b_run = read_run(args.run_a), read_run(args.run_b)
         check_comparable(args.run_a, args.run_b, a_run, b_run)

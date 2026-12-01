@@ -232,7 +232,7 @@ func (s *stubUsageSource) Scrape(ctx context.Context, addr, path string, counter
 		return usageReading{}, &usageScrapeError{Kind: usageScrapeKindConnect}
 	}
 	// set's sample is the pod group's first counter; setSample names the rest.
-	out := usageReading{Samples: map[string]int64{}, StartTime: reading.StartTime, Clusters: reading.Clusters, DataVolume: reading.DataVolume, Dispatcher: reading.Dispatcher}
+	out := usageReading{Samples: map[string]int64{}, StartTime: reading.StartTime, Clusters: reading.Clusters, DataVolume: reading.DataVolume, Dispatcher: reading.Dispatcher, SlackConnected: reading.SlackConnected, Forges: reading.Forges}
 	out.Readings, out.ReadingsPresent = stubReadingsOf(reading, kinds)
 	if slices.Contains(kinds, usageReadingTopTools) {
 		out.ToolPairs = reading.ToolPairs
@@ -295,6 +295,18 @@ func (s *stubUsageSource) setSample(addr, counter string, sample int64) {
 		reading.Samples = map[string]int64{}
 	}
 	reading.Samples[counter] = sample
+	s.readings[addr] = reading
+}
+
+func (s *stubUsageSource) setSlackConnected(addr string, connected *bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.errs, addr)
+	reading := s.readings[addr]
+	if reading.Samples == nil {
+		reading.Samples = map[string]int64{}
+	}
+	reading.SlackConnected = connected
 	s.readings[addr] = reading
 }
 
@@ -375,6 +387,16 @@ func (s *stubUsageSource) setDispatcher(addr string, failing ...usageDispatcherF
 	s.readings[addr] = reading
 }
 
+// setForges gives addr's reading the broker's forge connection report (none
+// for a broker that names no provider), which set leaves in place.
+func (s *stubUsageSource) setForges(addr string, forges ...usageForge) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reading := s.readings[addr]
+	reading.Forges = &usageForgeReading{Forges: forges}
+	s.readings[addr] = reading
+}
+
 // setDispatcherStuck gives addr's reading the plugin's stuck boards beside the
 // failing ones.
 func (s *stubUsageSource) setDispatcherStuck(addr string, stuck []usageDispatcherStuck, failing ...usageDispatcherFailure) {
@@ -392,6 +414,18 @@ func (s *stubUsageSource) setDataVolume(addr string, total, free int64) {
 	defer s.mu.Unlock()
 	reading := s.readings[addr]
 	reading.DataVolume = &usageDataVolume{Total: total, Free: free}
+	s.readings[addr] = reading
+}
+
+// clearWatcherFleet drops addr's cluster and data-volume readings while leaving
+// its counter sample intact, matching a watcher scraped during startup with
+// watch_set_ready=0.
+func (s *stubUsageSource) clearWatcherFleet(addr string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reading := s.readings[addr]
+	reading.Clusters = nil
+	reading.DataVolume = nil
 	s.readings[addr] = reading
 }
 
@@ -5152,5 +5186,207 @@ func TestUsagePoller_AFailingLiteLLMListenerNamesItsThreeFields(t *testing.T) {
 		}
 	default:
 		t.Fatal("no Warning after two failed polls of the LiteLLM listener")
+	}
+}
+
+// When a single-replica watcher restarts and answers /metrics before
+// buildWatchSet finishes (watch_set_ready=0 -> Clusters=nil), Poll 1 holds the
+// cluster gauges, ScopeUndeclared, and StorageStatus/DataVolumeNearlyFull without
+// patching; recovering once ready keeps them unbroken, while two consecutive
+// unready polls reach usageScrapeFailureEventStreak and clear all three.
+func TestUsagePoller_WatcherRestartDuringStartupHoldsThenRecoversOrClearsAtStreak(t *testing.T) {
+	created := usageClock(0).Add(-time.Hour)
+	agent := scopeUndeclaredTestAgent(created)
+	h := dataVolumeHarness(t, agent)
+	const totalBytes, freeBytes int64 = 1000, 50
+
+	// Poll 1: healthy fleet + adopted neighbour + low free volume.
+	h.stub.set(gatewayAddr(), 0, ptr.To(100.0))
+	h.stub.setClusterRefs(gatewayAddr(), scopeTestHost, scopeTestNeighbourA)
+	h.stub.setDataVolume(gatewayAddr(), totalBytes, freeBytes)
+	h.poll(5)
+	if status := h.status(); gaugeValue(status.ClustersRegistered) != 2 || gaugeValue(status.ClustersMonitored) != 2 {
+		t.Fatalf("after poll 1 gauges = %d/%d, want 2/2", gaugeValue(status.ClustersRegistered), gaugeValue(status.ClustersMonitored))
+	}
+	if scopeCond := scopeCondition(t, h); scopeCond == nil || scopeCond.Status != metav1.ConditionTrue {
+		t.Fatalf("after poll 1 ScopeUndeclared = %+v, want True", scopeCond)
+	}
+	if st := h.agent().Status.StorageStatus; st.FreeBytes == nil || *st.FreeBytes != freeBytes {
+		t.Fatalf("after poll 1 StorageStatus = %+v, want free=%d", st, freeBytes)
+	}
+	if volCond := meta.FindStatusCondition(h.agent().Status.Conditions, dataVolumeNearlyFullCondition); volCond == nil || volCond.Status != metav1.ConditionTrue {
+		t.Fatalf("after poll 1 DataVolumeNearlyFull = %+v, want True", volCond)
+	}
+
+	// Poll 2: restarted watcher serves /metrics with watch_set_ready=0 before
+	// buildWatchSet finishes -> Clusters=nil and DataVolume=nil -> held with zero patches.
+	patchesBeforeRestart := h.patches
+	h.stub.set(gatewayAddr(), 0, ptr.To(200.0))
+	h.stub.clearWatcherFleet(gatewayAddr())
+	h.poll(10)
+	if h.patches != patchesBeforeRestart {
+		t.Fatalf("startup poll wrote %d unexpected status patch(es)", h.patches-patchesBeforeRestart)
+	}
+	if status := h.status(); gaugeValue(status.ClustersRegistered) != 2 || gaugeValue(status.ClustersMonitored) != 2 {
+		t.Fatalf("after 1st startup poll gauges = %d/%d, want held at 2/2", gaugeValue(status.ClustersRegistered), gaugeValue(status.ClustersMonitored))
+	}
+	if scopeCond := scopeCondition(t, h); scopeCond == nil || scopeCond.Status != metav1.ConditionTrue {
+		t.Fatalf("after 1st startup poll ScopeUndeclared = %+v, want held True", scopeCond)
+	}
+	if st := h.agent().Status.StorageStatus; st.FreeBytes == nil || *st.FreeBytes != freeBytes {
+		t.Fatalf("after 1st startup poll StorageStatus = %+v, want held", st)
+	}
+	if volCond := meta.FindStatusCondition(h.agent().Status.Conditions, dataVolumeNearlyFullCondition); volCond == nil || volCond.Status != metav1.ConditionTrue {
+		t.Fatalf("after 1st startup poll DataVolumeNearlyFull = %+v, want held True", volCond)
+	}
+
+	// Poll 3: watcher finishes buildWatchSet and reports clusters again; no dip occurred.
+	h.stub.setClusterRefs(gatewayAddr(), scopeTestHost, scopeTestNeighbourA)
+	h.stub.setDataVolume(gatewayAddr(), totalBytes, freeBytes)
+	h.poll(15)
+	if h.patches != patchesBeforeRestart {
+		t.Fatalf("recovery poll wrote %d unexpected status patch(es)", h.patches-patchesBeforeRestart)
+	}
+
+	// Polls 4 & 5: watcher stuck before buildWatchSet across 2 consecutive polls
+	// reaches usageScrapeFailureEventStreak and clears gauges, ScopeUndeclared, and DataVolume.
+	h.stub.set(gatewayAddr(), 0, ptr.To(300.0))
+	h.stub.clearWatcherFleet(gatewayAddr())
+	h.poll(20)
+	if status := h.status(); gaugeValue(status.ClustersRegistered) != 2 || scopeCondition(t, h) == nil || h.agent().Status.StorageStatus.FreeBytes == nil {
+		t.Fatalf("after 1st miss of second streak readings were cleared early: status=%+v cond=%+v", status, scopeCondition(t, h))
+	}
+	h.poll(25)
+	if status := h.status(); status.ClustersRegistered != nil || status.ClustersMonitored != nil {
+		t.Fatalf("after streak=%d gauges = %+v, want cleared to nil", usageScrapeFailureEventStreak, status)
+	}
+	if scopeCond := scopeCondition(t, h); scopeCond != nil {
+		t.Fatalf("after streak=%d ScopeUndeclared = %+v, want removed", usageScrapeFailureEventStreak, scopeCond)
+	}
+	if st := h.agent().Status.StorageStatus; st.FreeBytes != nil || st.CapacityBytes != nil {
+		t.Fatalf("after streak=%d StorageStatus = %+v, want cleared", usageScrapeFailureEventStreak, st)
+	}
+	if volCond := meta.FindStatusCondition(h.agent().Status.Conditions, dataVolumeNearlyFullCondition); volCond != nil {
+		t.Fatalf("after streak=%d DataVolumeNearlyFull = %+v, want removed", usageScrapeFailureEventStreak, volCond)
+	}
+}
+
+func TestUsagePoller_SlackConnectedTransitionsAndClearing(t *testing.T) {
+	created := usageClock(0).Add(-time.Hour)
+	agent := usageTestAgent(created)
+	agent.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{
+		Slack: &agentv1alpha1.SlackSpec{Enabled: ptr.To(true)},
+	}
+	a2aLeader := usageA2AGatewayPod("agent-a2a-gateway-0", "a2a-0", usageTestA2AIP, created)
+	standbyIP := "10.0.0.41"
+	a2aStandby := usageA2AGatewayPod("agent-a2a-gateway-1", "a2a-1", standbyIP, created)
+	standbyAddr := standbyIP + ":9096"
+
+	h := newUsageHarness(t, agent, append(usageDefaultObjects(created), a2aLeader, a2aStandby)...)
+	h.stub.set(gatewayAddr(), 0, ptr.To(1.0))
+	h.stub.set(chatAddr(), 0, ptr.To(1.0))
+	h.stub.set(brokerAddr(), 0, ptr.To(1.0))
+	h.stub.set(a2aAddr(), 0, ptr.To(1.0))
+	h.stub.set(standbyAddr, 0, ptr.To(1.0))
+
+	// Poll 1: single 0 reading does not immediately set False (debounces startup
+	// handshake and routine Socket Mode reconnects).
+	h.stub.setSlackConnected(a2aAddr(), ptr.To(false))
+	h.stub.setSlackConnected(standbyAddr, nil)
+	h.poll(5)
+	if cond := meta.FindStatusCondition(h.agent().Status.Conditions, slackConnectedConditionType); cond != nil {
+		t.Fatalf("after 1st gauge=0 SlackConnected = %+v, want held absent until confirmed", cond)
+	}
+
+	// Poll 2: 2nd consecutive 0 reading confirms failure -> SlackConnected=False.
+	h.poll(10)
+	cond := meta.FindStatusCondition(h.agent().Status.Conditions, slackConnectedConditionType)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != slackConnectedReasonFailed {
+		t.Fatalf("after 2nd gauge=0 SlackConnected = %+v, want False/%s", cond, slackConnectedReasonFailed)
+	}
+	// Steady-state repeat 0 poll must not issue another status patch.
+	patchesAtFalse := h.patches
+	h.poll(12)
+	if h.patches != patchesAtFalse {
+		t.Fatalf("steady repeat gauge=0 issued %d status patch(es), want 0", h.patches-patchesAtFalse)
+	}
+
+	// Poll 3: another replica reports 1 alongside 0 -> max aggregation yields True immediately.
+	h.stub.setSlackConnected(standbyAddr, ptr.To(true))
+	h.poll(15)
+	cond = meta.FindStatusCondition(h.agent().Status.Conditions, slackConnectedConditionType)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != slackConnectedReasonConnected {
+		t.Fatalf("after max gauge=1 SlackConnected = %+v, want True/%s", cond, slackConnectedReasonConnected)
+	}
+	// Steady-state repeat 1 poll must not issue another status patch.
+	patchesAtTrue := h.patches
+	h.poll(17)
+	if h.patches != patchesAtTrue {
+		t.Fatalf("steady repeat gauge=1 issued %d status patch(es), want 0", h.patches-patchesAtTrue)
+	}
+
+	// Poll 4: single transient 0 reading after True holds True (no Degraded flap).
+	h.stub.setSlackConnected(standbyAddr, nil)
+	h.poll(20)
+	cond = meta.FindStatusCondition(h.agent().Status.Conditions, slackConnectedConditionType)
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("after single transient 0 SlackConnected = %+v, want held True", cond)
+	}
+
+	// Poll 5: single missed scrape (both pods omit gauge / fail) holds True and resets down streak.
+	h.stub.fail(a2aAddr(), usageScrapeKindRefused)
+	h.poll(25)
+	cond = meta.FindStatusCondition(h.agent().Status.Conditions, slackConnectedConditionType)
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("after 1st miss SlackConnected = %+v, want held True", cond)
+	}
+
+	// Poll 6: 2nd consecutive miss removes SlackConnected.
+	h.poll(30)
+	if cond = meta.FindStatusCondition(h.agent().Status.Conditions, slackConnectedConditionType); cond != nil {
+		t.Fatalf("after 2nd miss SlackConnected = %+v, want removed", cond)
+	}
+
+	// Polls 7-8: two consecutive 0 readings set False again.
+	h.stub.set(a2aAddr(), 0, ptr.To(1.0))
+	h.stub.setSlackConnected(a2aAddr(), ptr.To(false))
+	h.poll(35)
+	if cond = meta.FindStatusCondition(h.agent().Status.Conditions, slackConnectedConditionType); cond != nil {
+		t.Fatalf("after 1st gauge=0 post-clear SlackConnected = %+v, want held absent", cond)
+	}
+	h.poll(40)
+	if cond = meta.FindStatusCondition(h.agent().Status.Conditions, slackConnectedConditionType); cond == nil || cond.Status != metav1.ConditionFalse {
+		t.Fatalf("after 2nd gauge=0 again SlackConnected = %+v, want False", cond)
+	}
+
+	// Poll 9: disabling Slack removes SlackConnected immediately on the next poll.
+	cur := h.agent()
+	cur.Spec.Integration.Slack.Enabled = ptr.To(false)
+	if err := h.r.Update(context.Background(), cur); err != nil {
+		t.Fatal(err)
+	}
+	h.poll(45)
+	if cond = meta.FindStatusCondition(h.agent().Status.Conditions, slackConnectedConditionType); cond != nil {
+		t.Fatalf("with Slack disabled SlackConnected = %+v, want removed", cond)
+	}
+
+	// Optimistic-lock 409 Conflict on status patch is suppressed cleanly for retry next poll.
+	conflictAgent := usageTestAgent(created)
+	conflictAgent.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{
+		Slack: &agentv1alpha1.SlackSpec{Enabled: ptr.To(true)},
+	}
+	conflictClient := fake.NewClientBuilder().
+		WithScheme(h.r.Scheme).
+		WithObjects(conflictAgent).
+		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+				return apierrors.NewConflict(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "platformagents"}, conflictAgent.Name, errors.New("stale resourceVersion"))
+			},
+		}).
+		Build()
+	conflictPoller := &UsageCounterPoller{r: &PlatformAgentReconciler{Client: conflictClient}}
+	if err := conflictPoller.projectSlackConnected(context.Background(), conflictAgent, ptr.To(false), true); err != nil {
+		t.Fatalf("projectSlackConnected returned error on 409 Conflict: %v, want nil", err)
 	}
 }

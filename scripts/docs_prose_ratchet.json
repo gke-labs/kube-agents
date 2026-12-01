@@ -7,7 +7,7 @@
     "long-sentence": 10
   },
   "concepts/governance-sops.md": {
-    "long-sentence": 16
+    "long-sentence": 15
   },
   "concepts/observability.md": {
     "long-sentence": 23
@@ -66,7 +66,7 @@
     "long-sentence": 9
   },
   "operator/platformagent-crd.md": {
-    "long-sentence": 114
+    "long-sentence": 112
   },
   "overview/architecture.mdx": {
     "long-paragraph": 2,

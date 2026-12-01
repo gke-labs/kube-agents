@@ -78,7 +78,7 @@ artifact; **it integrates with the customer's existing CI/CD and IaC rather than
 | Provisioning artifact          | **KCC YAML or Terraform HCL** (per customer requirements)                                       | the agent generates whichever format the customer standardizes on                                                                          |
 | Actuation (deploy + reconcile) | **the customer's CI/CD pipeline** (GitHub Actions / CircleCI / Jenkins / …)                     | applies the merged artifact (`kubectl apply`, `terraform apply`, …); kube-agents does not bundle a GitOps engine                           |
 | Agent lifecycle                | **kube-agents controller** (`k8s-operator/`, extended)                                          | reconciles each `Agent` CR (Hermes harness) into an isolated pod; sets per-pod SA / namespace / runtimeClass on **Scion**'s verified model |
-| Curated shared knowledge       | **OKF** (markdown+frontmatter in git)                                                           | ad-hoc wikis / tribal knowledge (proposed `kube-agents-decisions` index; [memory.md](../designs/memory.md))                                |
+| Curated shared knowledge       | **OKF** (markdown+frontmatter in git)                                                           | ad-hoc wikis / tribal knowledge (optional `kube-agents-decisions` index; [memory.md](../designs/memory.md))                                |
 | Cross-tier semantic recall     | **mem0** (Qdrant) — _deferred post-v1_                                                          | —                                                                                                                                          |
 | Session / runtime state        | **`session_db.sqlite` + `kube_agents_memory`**                                                  | —                                                                                                                                          |
 | Cross-agent coordination       | **durable state** (GitOps repo + OKF), reacted to via **event triggers**, heartbeat as backstop | **No synchronous agent-to-agent calls** — agents stay decoupled by design ([02](02-agent-personas.md) §2.3)                                |
@@ -205,8 +205,9 @@ runtime admission backstop, so it must live in a trust domain the agent cannot r
 polling to notice things. Proactivity is driven, in order of preference:
 
 1. **Event triggers (push, reactive)** — react the moment a signal arrives: **Kubernetes
-   watches/informers**, **alerts** (Cloud Monitoring / Alertmanager → **Pub/Sub** or HTTP webhook), and
-   **GitHub webhooks**. This is the default for anything a signal can represent.
+   watches/informers**, **alerts** (Cloud Monitoring / Alertmanager → **Pub/Sub** or HTTP webhook;
+   [design](../designs/inbound-alert-webhook.md)), and **GitHub webhooks**. This is the default for
+   anything a signal can represent.
 2. **Cron (push, scheduled)** — for genuinely periodic work that no event represents (e.g. a weekly
    compliance audit). A scheduled fire is still a push, not a poll of "did anything change yet?".
 3. **Heartbeat (poll, backstop only)** — a periodic sweep that catches drift **no trigger covered** and

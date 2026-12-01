@@ -47,6 +47,17 @@ const (
 	// /healthz, pod-local.
 	profileWorkerStatusPort = 8080
 
+	// fleetAuditScratchDirEnv is the fleet-audit scripts' working directory
+	// (agents/platform/skills/fleet-audit/scripts/audit_report.py).
+	fleetAuditScratchDirEnv = "FLEET_AUDIT_SCRATCH_DIR"
+	// kubeconfigDirEnv is the directory the fleet-audit collectors and the
+	// credential-proxy shim keep per-cluster kubeconfigs in
+	// (credential_proxy_client.kubeconfig_dir), in place of
+	// $HERMES_HOME/.kubeconfigs, which a profile worker can't create.
+	kubeconfigDirEnv = "KUBE_AGENTS_KUBECONFIG_DIR"
+	// profileWorkerKubeconfigDir is on the scratch mount; see its env entry.
+	profileWorkerKubeconfigDir = profileWorkerScratchPath + "/.kubeconfigs"
+
 	profileWorkerScratchVolume = "scratch"
 	profileWorkerScratchPath   = "/scratch"
 	// 2Gi: the session worker, the same image and harness, left its 1Gi
@@ -129,20 +140,42 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 		{Name: "A2A_WORKDIR", Value: profileWorkerScratchPath},
 		{Name: "HOME", Value: profileWorkerHomePath},
 		{Name: "A2A_PROFILE_CONFIG_ROOT", Value: profileWorkerConfigPath},
+		// The fleet-audit scripts keep a run's working files (findings,
+		// manifest, the run record) under FLEET_AUDIT_SCRATCH_DIR, whose
+		// default /opt/data/scratch is on the read-only root here. The scratch
+		// mount itself, not a directory under it: the worker empties the mount
+		// after every task, which would remove a subdirectory too, and not
+		// every script path creates the directory before using it.
+		{Name: fleetAuditScratchDirEnv, Value: profileWorkerScratchPath},
+		// The per-cluster kubeconfigs the fleet-audit collectors fetch, whose
+		// default $HERMES_HOME/.kubeconfigs (/opt/data with HERMES_HOME
+		// unset) is on the read-only root here. A directory on the scratch
+		// mount, the one writable mount the worker empties after every task
+		// (resetWorkspace in a2a/worker-adapter/profile.go removes the
+		// mount's entries): the scripts recreate it, 0700, at each task, and
+		// no kubeconfig outlives the task that fetched it.
+		{Name: kubeconfigDirEnv, Value: profileWorkerKubeconfigDir},
 		// Children of a profile task go through the gateway, which a later
 		// change wires; until then the worker has no delegate tool.
 		{Name: "A2A_DELEGATE_TOOL", Value: "off"},
 		// The install's inference gateway, by its full name: the worker runs
 		// in the profile namespace, where the session worker's short default
-		// doesn't resolve. The gateway runs keyless. Do not set
+		// doesn't resolve. Set whether or not the worker sends its tier's
+		// key: worker-adapter's default base URL applies only while
+		// ANTHROPIC_API_KEY is unset too (harnessEnv), and the key is added
+		// by the reconcile step, once the gateway serves it
+		// (withInferenceKeyEnv), as a Secret reference. Never set a literal
 		// ANTHROPIC_API_KEY here: the AI workload audit flags a literal model
 		// key in a pod spec (check 3.5, model-credential-plaintext-env), also
 		// a placeholder. worker-adapter adds the placeholder to the harness
-		// env (harnessEnv).
+		// env while the pod sets none.
 		{Name: "ANTHROPIC_BASE_URL", Value: fmt.Sprintf("http://%s.%s.svc.cluster.local", inferenceGatewayServiceName, agent.Namespace)},
 		{Name: "CREDENTIAL_PROXY_URL", Value: credentialProxyURL(agent)},
 		{Name: "CREDENTIAL_PROXY_TOKEN_FILE", Value: profileWorkerBrokerTokenPath + "/" + profileWorkerBrokerTokenFile},
 		{Name: "CREDENTIAL_PROXY_TASK_TOKEN_FILE", Value: profileWorkerTaskTokenPath + "/token"},
+		// The fleet-audit scripts keep their reports in the broker store: the
+		// pod has no volume of its own to keep them on.
+		{Name: fleetAuditReportStoreEnv, Value: fleetAuditReportStoreBroker},
 	}
 	// The exec tier, while it renders, as for the sandbox: read at start, so a
 	// change between 0 and a positive count rolls the warm pools.
@@ -157,6 +190,19 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 	}
 	if n := profile.Spec.Harness.MaxTurns; n > 0 {
 		env = append(env, corev1.EnvVar{Name: "A2A_MAX_TURNS", Value: strconv.Itoa(int(n))})
+	}
+	// Only when set: a profile without a type renders as before the field
+	// existed, so an operator upgrade rolls no warm pool. The worker reads
+	// unset as Claude Code. Beside it, A2A_HARNESS_UNISOLATED rendered empty:
+	// it is the worker adapter's waiver for running a harness without its
+	// isolation, and pod env overrides the image's ENV, so a worker image
+	// can't set it for a type the profile names. It goes when that isolation
+	// lands (#6710).
+	if h := profile.Spec.Harness.Type; h != "" {
+		env = append(env,
+			corev1.EnvVar{Name: "A2A_HARNESS", Value: h},
+			corev1.EnvVar{Name: "A2A_HARNESS_UNISOLATED", Value: ""},
+		)
 	}
 	if rendered.PathPrefix != "" {
 		env = append(env, corev1.EnvVar{Name: "PATH", Value: rendered.PathPrefix + ":" + profileWorkerImagePath})
@@ -205,6 +251,21 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 		a2aNATSCABundleVolume(agent),
 	}
 	volumes = append(volumes, rendered.Volumes...)
+	initContainers := rendered.InitContainers
+	if profile.Spec.Harness.Type == coreAgentHarnessType {
+		// The persona is rendered and sealed before the worker starts, by a
+		// user the harness doesn't run as, and the worker reads it through a
+		// read-only mount, which is what keeps the harness from changing it.
+		// A read-only mount is also outside the per-task reset below.
+		volumes = append(volumes, corev1.Volume{Name: profileWorkerAgentPersonaVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
+			SizeLimit: ptr.To(resource.MustParse(profileWorkerAgentPersonaSizeLimit)),
+		}}})
+		mounts = append(mounts, corev1.VolumeMount{
+			Name: profileWorkerAgentPersonaVolume, MountPath: coreAgentPersonaPath, SubPath: coreAgentPersonaSubPath, ReadOnly: true,
+		})
+		env = append(env, corev1.EnvVar{Name: coreAgentPersonaRequiredEnv, Value: "true"})
+		initContainers = append(append([]corev1.Container(nil), initContainers...), coreAgentPersonaRenderContainer(agent, profile, rendered))
+	}
 	// Every writable mount is emptied by the worker after each task, so one
 	// task's files never reach the next on a warm pod. The list is derived
 	// from the mounts, so a writable mount added later is on it too.
@@ -227,11 +288,11 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 			SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 		},
 		Volumes:        volumes,
-		InitContainers: rendered.InitContainers,
+		InitContainers: initContainers,
 		Containers: []corev1.Container{{
 			Name:         profileWorkerContainer,
 			Image:        profile.Spec.Harness.Image,
-			Env:          env,
+			Env:          withToolWithheldList(env),
 			VolumeMounts: mounts,
 			Ports:        []corev1.ContainerPort{{Name: "status", ContainerPort: profileWorkerStatusPort}},
 			// Ready only once the worker is listening on its dispatch
@@ -311,8 +372,8 @@ func profilePoolName(profile, tier string) string {
 	return "agentprofile-" + profile + "-" + tier
 }
 
-// buildProfilePool is one (profile, interactive tier)'s warm pool: warmReplicas
-// pods of the worker, in the profile namespace. It has no owner reference,
+// buildProfilePool is one (profile, interactive tier)'s warm pool:
+// resolveProfileWarmReplicas pods of the worker, in the profile namespace. It has no owner reference,
 // since an owner can't be in another namespace, so the operator removes it by
 // its labels (deleteProfilePools).
 func buildProfilePool(agent *agentv1alpha1.PlatformAgent, profile *agentv1alpha1.AgentProfile, tier, serviceAccount string, imageVolumes bool) *appsv1.Deployment {
@@ -325,7 +386,7 @@ func buildProfilePool(agent *agentv1alpha1.PlatformAgent, profile *agentv1alpha1
 			Labels:    labels,
 		},
 		Spec: appsv1.DeploymentSpec{
-			Replicas: ptr.To(int32(resolveProfileWarmReplicas(agent))), // #nosec G115 -- the CRD bounds warmReplicas to 0-100
+			Replicas: ptr.To(int32(resolveProfileWarmReplicas(agent, profile))), // #nosec G115 -- held to 0-100 (the CRD bounds warmReplicas; the default is held to MaxProfileWarmReplicas)
 			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{
 				a2aComponentLabel:     agentProfileWorkerComponent,
 				agentProfileNameLabel: profile.Name,
@@ -385,6 +446,7 @@ func buildProfileCABundle(agent *agentv1alpha1.PlatformAgent, data map[string]st
 // pass (before publishing Job templates), so it isn't copied again.
 func (r *PlatformAgentReconciler) reconcileProfilePools(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, resolved map[string]agentProfileResolution, bundleCopied, keepBundle bool) error {
 	imageVolumes := r.imageVolumeSupported(agent)
+	callers := inferenceKeyCallersFrom(ctx)
 	var pools []*appsv1.Deployment
 	var errs []error
 	want := map[string]bool{}
@@ -398,6 +460,10 @@ func (r *PlatformAgentReconciler) reconcileProfilePools(ctx context.Context, age
 				continue
 			}
 			pool := buildProfilePool(agent, &profiles[i], id.tier, id.serviceAccount, imageVolumes)
+			// The tier's inference gateway key, once the gateway serves it
+			// (inference_key_callers.go), from its Secret in the profile
+			// namespace, where the pool runs.
+			withInferenceKeyEnv(&pool.Spec.Template.Spec, profileWorkerContainer, callers, tierInferenceKeyClassName(id.tier), workerInferenceKeyEnv)
 			want[pool.Name] = true
 			// Past the tool limit with image volumes off, the worker's
 			// ephemeral request passes Autopilot's 10Gi and its pods would
@@ -498,4 +564,80 @@ func (r *PlatformAgentReconciler) deleteProfileCABundle(ctx context.Context, age
 		return nil
 	}
 	return client.IgnoreNotFound(r.Delete(ctx, bundle))
+}
+
+// The core-agent persona render (#6713): an init container renders the
+// profile's persona with the worker image's own `worker-adapter
+// render-persona`, as coreAgentPersonaRenderUID, into the subdirectory of an
+// emptyDir that the worker mounts read-only at coreAgentPersonaPath, where
+// the harness reads it (its --persona-dir), and the worker is told the
+// persona is required, so a pod whose render didn't land runs no turn.
+const (
+	coreAgentHarnessType               = "core-agent"
+	profileWorkerAgentPersonaVolume    = "agent-persona"
+	profileWorkerAgentPersonaSizeLimit = "64Mi"
+	coreAgentPersonaPath               = "/var/lib/agent-persona"
+	coreAgentPersonaSubPath            = "persona"
+	coreAgentPersonaRenderPath         = "/var/lib/agent-persona-render"
+	coreAgentPersonaRequiredEnv        = "A2A_CORE_AGENT_PERSONA_REQUIRED"
+	coreAgentPersonaRenderName         = "persona-render"
+	// coreAgentPersonaRenderUID is not profileWorkerUID: the files it writes
+	// aren't the worker's.
+	coreAgentPersonaRenderUID = 1001
+)
+
+// coreAgentPersonaRenderContainer renders and seals the persona. It gets only
+// the broker's address, so the render accepts the MCP servers the persona
+// grants (it refuses one with no relay); the files it writes carry no MCP
+// configuration, and no credential, token or bus configuration reaches it.
+func coreAgentPersonaRenderContainer(agent *agentv1alpha1.PlatformAgent, profile *agentv1alpha1.AgentProfile, rendered profilepod.Rendered) corev1.Container {
+	// The worker's own persona mount, so the render reads the persona the
+	// way the worker does (with the payload subPath under image volumes).
+	persona, ok := rendered.PersonaMount()
+	if !ok {
+		// Every profile has a persona image; this is the same mount anyway.
+		persona = corev1.VolumeMount{Name: "persona", MountPath: profilepod.PersonaMountPath}
+	}
+	persona.ReadOnly = true
+	return corev1.Container{
+		Name:  coreAgentPersonaRenderName,
+		Image: profile.Spec.Harness.Image,
+		Command: []string{
+			"/usr/local/bin/worker-adapter", "render-persona", "--harness", coreAgentHarnessType,
+			"--in", profilepod.PersonaMountPath, "--out", coreAgentPersonaRenderPath + "/" + coreAgentPersonaSubPath,
+		},
+		Env: []corev1.EnvVar{{Name: "CREDENTIAL_PROXY_URL", Value: credentialProxyURL(agent)}},
+		VolumeMounts: []corev1.VolumeMount{
+			persona,
+			{Name: profileWorkerAgentPersonaVolume, MountPath: coreAgentPersonaRenderPath},
+		},
+		Resources: profilepod.HelperResources(),
+		SecurityContext: &corev1.SecurityContext{
+			RunAsUser:                ptr.To(int64(coreAgentPersonaRenderUID)),
+			RunAsNonRoot:             ptr.To(true),
+			AllowPrivilegeEscalation: ptr.To(false),
+			ReadOnlyRootFilesystem:   ptr.To(true),
+			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+		},
+	}
+}
+
+// envToolWithheld is the worker adapter's lib.EnvToolWithheld: the worker
+// withholds each variable it names from the processes a turn's tools start.
+const envToolWithheld = "A2A_TOOL_WITHHELD_ENV"
+
+// withToolWithheldList is env with envToolWithheld naming every entry sourced
+// from a Secret (secretKeyRef); env as it was when there is none. A worker
+// container takes no envFrom Secret: its keys aren't known here.
+func withToolWithheldList(env []corev1.EnvVar) []corev1.EnvVar {
+	var names []string
+	for _, e := range env {
+		if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil {
+			names = append(names, e.Name)
+		}
+	}
+	if len(names) == 0 {
+		return env
+	}
+	return append(env, corev1.EnvVar{Name: envToolWithheld, Value: strings.Join(names, ",")})
 }

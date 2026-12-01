@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
 	"slices"
 	"time"
 
@@ -40,6 +42,9 @@ const (
 	// a wake's follow-ups do stacks this many behind a submission in the
 	// seconds the watcher may lag.
 	maxPendingBehindSubmission = 32
+	// warmStatusReadHeaderTimeout bounds a request's headers on the warm
+	// status endpoint.
+	warmStatusReadHeaderTimeout = 5 * time.Second
 )
 
 // runSessionLoop is a reused session pod's life after its first task: wait for
@@ -70,15 +75,105 @@ const (
 //     state (turnOutcome.podBroken): every later turn here would be refused
 //     the same way, and a cold start has a clean pod.
 func runSessionLoop(ctx context.Context, cfg Config, b *busConns, firstTask string, firstSeq uint64, first turnOutcome) (Result, error) {
+	w := &taskWatcher{
+		js:      b.js,
+		log:     cfg.Logger,
+		stem:    cfg.consumerStem(),
+		addr:    cfg.Addressee(),
+		next:    firstSeq + 1,
+		handled: map[string]bool{firstTask: true},
+	}
+	return sessionLoop(ctx, cfg, b, w, first)
+}
+
+// runWarm is a warm pod's life (Config.Warm): no task named at start, so it
+// opens the task watcher on its own `…in` subjects reading only what is
+// published from then on (DeliverNewPolicy), reports itself ready once the
+// watcher's consumer exists (WarmStatusAddr, read by the pod's readiness
+// probe), and runs the first task that arrives exactly as a reused pod runs
+// its next turn: the same execute, so the same capability check before any
+// harness starts. From there it is a reused session pod (sessionLoop).
+//
+// Reading only new messages misses nothing it is owed: the gateway claims
+// only a Ready pod, and the pod is Ready only once the consumer exists, so a
+// claimed conversation's first task is published after the consumer's start.
+// What it keeps out is whatever TASKS still holds under the same name: a
+// minted name can repeat one an earlier pod had within the stream's
+// retention, and that pod's unfinished task must never run here. (The
+// gateway's pool also never mints a name TASKS holds; this is the pod's own
+// half.) The consumer is the one the callout grants every session pod
+// (`<pod>-origin`, filtered `a2a.tasks.<pod>.*.in`).
+//
+// The wait is bounded by WarmIdle. A pod nobody claimed in that time exits
+// with nothing to publish (exit 0): the gateway's pool has replaced it
+// already, and under a gateway that predates warm pods (a rollback) it is
+// what frees the slot, since that gateway's sweep deletes a terminal pod
+// with no task annotations.
+func runWarm(ctx context.Context, cfg Config, b *busConns) (Result, error) {
 	log := cfg.Logger
 	w := &taskWatcher{
 		js:      b.js,
 		log:     log,
 		stem:    cfg.consumerStem(),
 		addr:    cfg.Addressee(),
-		next:    firstSeq + 1,
-		handled: map[string]bool{firstTask: true},
+		fromNew: true,
+		handled: map[string]bool{},
+		onLive:  func() { serveWarmStatus(ctx, cfg) },
 	}
+	waitCtx, cancelWait := ctx, context.CancelFunc(func() {})
+	if cfg.WarmIdle > 0 {
+		waitCtx, cancelWait = context.WithTimeout(ctx, cfg.WarmIdle)
+	}
+	origin, seq, err := w.nextTask(waitCtx)
+	cancelWait()
+	if err != nil {
+		if ctx.Err() != nil {
+			log.Info("SIGTERM while warm and unclaimed; exiting with nothing to publish")
+			return Result{}, nil
+		}
+		if waitCtx.Err() != nil {
+			log.Info("no conversation claimed this warm pod in time; exiting with nothing to publish", "waited", cfg.WarmIdle)
+			return Result{}, nil
+		}
+		return Result{}, fmt.Errorf("waiting for the first task: %w", err)
+	}
+	log.Info("first task taken by a warm pod", "task", origin.TaskID, "seq", seq)
+	turn := cfg
+	turn.TaskID = origin.TaskID
+	out := newTaskAdapter(turn, b).execute(ctx, origin, seq, turnPlan{primer: cfg.Primer})
+	out.task = origin.TaskID
+	return sessionLoop(ctx, cfg, b, w, out)
+}
+
+// serveWarmStatus starts the warm pod's status endpoint: 200 on
+// lib.SessionWarmReadyPath, from now until ctx ends, whatever the pod does
+// after its claim. A listen failure is logged and leaves the pod unready, so
+// the gateway never claims it and its pool replaces it: a pod that is never
+// handed a task is the safe failure.
+func serveWarmStatus(ctx context.Context, cfg Config) {
+	if cfg.WarmStatusAddr == "" {
+		return
+	}
+	ln, err := net.Listen("tcp", cfg.WarmStatusAddr)
+	if err != nil {
+		cfg.Logger.Error("could not serve this warm pod's status; it will not be claimed", "addr", cfg.WarmStatusAddr, "err", err)
+		return
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc(lib.SessionWarmReadyPath, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: warmStatusReadHeaderTimeout}
+	go func() { _ = srv.Serve(ln) }()
+	go func() {
+		<-ctx.Done()
+		_ = srv.Close()
+	}()
+	cfg.Logger.Info("warm pod ready: its task watcher is live", "addr", cfg.WarmStatusAddr)
+}
+
+// sessionLoop is runSessionLoop's body over a watcher already positioned,
+// from the outcome of the task the pod has just run.
+func sessionLoop(ctx context.Context, cfg Config, b *busConns, w *taskWatcher, first turnOutcome) (Result, error) {
+	log := cfg.Logger
 	primer, resume := cfg.Primer, ""
 	// framed is the pushed reports framed into the harness session the
 	// next run resumes. It lives as long as that session does: the loop
@@ -88,6 +183,16 @@ func runSessionLoop(ctx context.Context, cfg Config, b *busConns, firstTask stri
 	for {
 		if out.launched {
 			switch {
+			case out.harnessSession != "" && keepsOnlyCompletedTurns(cfg.driver()) && out.res.State != lib.StateCompleted && !out.turnCommitted:
+				// This driver's conversation keeps a turn only when it
+				// completes, so a task none of whose turns completed added
+				// nothing: the loop stays where it was. Before any turn has
+				// completed that means the next run starts fresh with the
+				// primer; after one, it resumes the same conversation. A
+				// task whose earlier turn completed on a process a later one
+				// replaced (turnCommitted) added that turn, and resumes below.
+				log.Warn("the turn did not complete, and this harness keeps only completed turns; the next run starts from the conversation as it was",
+					"task", out.lastTask(cfg), "resume", resume != "")
 			case out.harnessSession != "":
 				// The primer went into a harness session that said it
 				// exists, so every later run resumes it instead. So did
@@ -156,8 +261,15 @@ type taskWatcher struct {
 	// next is the stream sequence the next read starts at: one past the
 	// last message looked at, so a recreated consumer neither repeats nor
 	// skips anything.
-	next    uint64
+	next uint64
+	// fromNew makes the first consumer read only messages published after
+	// it exists (a warm pod, runWarm); its start is then taken as next, so a
+	// recreated consumer resumes there rather than skipping what came since.
+	fromNew bool
 	handled map[string]bool
+	// onLive, when set, runs once, the first time the watcher's consumer
+	// exists (a warm pod's readiness).
+	onLive func()
 }
 
 // nextTask blocks until a new task's submission arrives, or ctx ends.
@@ -167,6 +279,10 @@ func (w *taskWatcher) nextTask(ctx context.Context) (*lib.Envelope, uint64, erro
 	for {
 		cons, err := w.consumer(ctx, filter)
 		if err == nil {
+			if w.onLive != nil {
+				w.onLive()
+				w.onLive = nil
+			}
 			if failures > 0 {
 				// The pair to the Warn below, so a live run shows the
 				// recovery and not only the loss.
@@ -211,6 +327,19 @@ func (w *taskWatcher) nextTask(ctx context.Context) (*lib.Envelope, uint64, erro
 func (w *taskWatcher) consumer(ctx context.Context, filter string) (jetstream.Consumer, error) {
 	name := lib.SessionConsumerName(w.stem, lib.SessionConsumerOrigin)
 	_ = w.js.DeleteConsumer(ctx, lib.TasksStream, name)
+	if w.fromNew {
+		cons, err := w.js.CreateOrUpdateConsumer(ctx, lib.TasksStream, sessionConsumerConfig(name, filter, jetstream.ConsumerConfig{
+			DeliverPolicy: jetstream.DeliverNewPolicy,
+		}))
+		if err != nil {
+			return nil, err
+		}
+		// A new-only consumer starts one past the stream's last sequence
+		// and reports that as delivered, so the next read is from there.
+		w.next = cons.CachedInfo().Delivered.Stream + 1
+		w.fromNew = false
+		return cons, nil
+	}
 	return w.js.CreateOrUpdateConsumer(ctx, lib.TasksStream, sessionConsumerConfig(name, filter, jetstream.ConsumerConfig{
 		DeliverPolicy: jetstream.DeliverByStartSequencePolicy,
 		OptStartSeq:   w.next,
@@ -340,16 +469,19 @@ func (w *taskWatcher) unreadable(subject, what string, cause error) error {
 // The gateway sets `via` on the two tasks it mints for a delegation
 // (gateway/delegation.go): the delegated child, which runs on its own
 // `delegate:` pod, and the wake, which reports back to the session that
-// delegated. In a reused session pod the one that arrives is the wake. It
-// exists to report what a delegation came back with; given the tool it can
-// read an interim answer as a reason to ask again, and the chain loops to the
-// depth bound with nothing answered (#2819). The child runs without the tool
-// by the same rule. Only the gateway can publish a submission, so the signal
-// is the gateway's.
+// delegated. In a reused session pod the one that arrives is the wake. A
+// via means no tool unless it also carries `delegate: true`, which the
+// gateway sets only on a wake it let delegate again (gateway wakeMayDelegate,
+// #6861): a session wake under the depth bound with no card report still to
+// come. Without that, a wake that reads an interim answer as a reason to ask
+// again loops to the depth bound with nothing answered (#2819). The child,
+// and an older gateway's wake, carry no `delegate` and run without the tool.
+// Only the gateway can publish a submission, so the signal is the gateway's.
 //
 // No authority block at all is an older gateway's or a hand-run task's, and
-// is no wake. One that does not parse is treated as a wake: the tool is the
-// thing to withhold when the submission cannot be read.
+// is no wake. One that does not parse, or a via that isn't an object, is
+// treated as a wake without the grant: the tool is the thing to withhold
+// when the submission cannot be read.
 func delegateOffForTask(origin *lib.Envelope) bool {
 	if len(origin.Authority) == 0 {
 		return false
@@ -360,7 +492,30 @@ func delegateOffForTask(origin *lib.Envelope) bool {
 	if err := json.Unmarshal(origin.Authority, &block); err != nil {
 		return true
 	}
-	return len(block.Via) > 0 && string(block.Via) != "null"
+	if len(block.Via) == 0 || string(block.Via) == "null" {
+		return false
+	}
+	var via struct {
+		Delegate bool `json:"delegate"`
+	}
+	if err := json.Unmarshal(block.Via, &via); err != nil {
+		return true
+	}
+	return !via.Delegate
+}
+
+// completedTurnsOnly is implemented by a driver whose conversation keeps a
+// turn only when the turn completes (core-agent: the adapter holds its
+// history and commits a turn's events at its result). For such a driver a
+// harness session id says nothing was kept until a turn completes, so the
+// session loop doesn't drop the primer or switch to resuming before then.
+type completedTurnsOnly interface {
+	KeepsOnlyCompletedTurns()
+}
+
+func keepsOnlyCompletedTurns(d Driver) bool {
+	_, ok := d.(completedTurnsOnly)
+	return ok
 }
 
 // framedReportsMax bounds the pushed reports a session pod remembers having

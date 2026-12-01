@@ -107,7 +107,7 @@ func startProfileRig(t *testing.T) *rig {
 	}
 	r := startRigWith(t, func(c *Config) { c.ScopeFile = scope; c.Namespace = "kubeagents-system" })
 	r.g.profiles.put("cluster", &lib.AgentCard{Name: "cluster", Parameters: clusterParams, YieldToPinned: true})
-	r.g.profiles.put("prod-east", &lib.AgentCard{Name: "prod-east", Parameters: clusterParams,
+	r.g.profiles.put("prod-east", &lib.AgentCard{Name: "prod-east", Parameters: clusterParams, Delegates: true,
 		ClusterRef: &lib.ClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}})
 	return r
 }
@@ -153,13 +153,13 @@ func TestProfileTurn_IsMintedForTheResolvedProfileAndSubmittedOnSubmit(t *testin
 		t.Fatalf("grant = %+v, want read for prod-east at its cluster, delegated to the dispatcher", entry)
 	}
 	// The grant answers the dispatcher's question for this task and no other.
-	if err := capability.PermitsProfile(entry, "prod-east", capability.TierRead, "project/p1/location/us-east1/cluster/prod", nil); err != nil {
+	if err := capability.PermitsProfile(entry, "prod-east", capability.TierRead, "project/p1/location/us-east1/cluster/prod", nil, capability.RunClaims{}); err != nil {
 		t.Fatalf("PermitsProfile for the minted target: %v", err)
 	}
-	if err := capability.PermitsProfile(entry, "prod-east", capability.TierRead, "project/p1/location/us-east1/cluster/dev", nil); err == nil {
+	if err := capability.PermitsProfile(entry, "prod-east", capability.TierRead, "project/p1/location/us-east1/cluster/dev", nil, capability.RunClaims{}); err == nil {
 		t.Fatal("the grant permits a cluster it wasn't minted for")
 	}
-	if err := capability.PermitsProfile(entry, "cluster", capability.TierRead, "project/p1/location/us-east1/cluster/prod", nil); err == nil {
+	if err := capability.PermitsProfile(entry, "cluster", capability.TierRead, "project/p1/location/us-east1/cluster/prod", nil, capability.RunClaims{}); err == nil {
 		t.Fatal("the grant permits a profile it wasn't minted for")
 	}
 }
@@ -283,7 +283,7 @@ func submissionOn(t *testing.T, r *rig, profile string) *lib.Envelope {
 func TestAProfileParentDelegatesWaitsAndEndsItsChain(t *testing.T) {
 	t.Parallel()
 	r := startProfileRig(t)
-	r.g.profiles.put("chat", &lib.AgentCard{Name: "chat"})
+	r.g.profiles.put("chat", &lib.AgentCard{Name: "chat", Delegates: true})
 	ctx := context.Background()
 	// A console conversation: the one door whose observer is told each
 	// chain's end as a terminal frame.
@@ -395,7 +395,7 @@ func TestAProfileParentDelegatesWaitsAndEndsItsChain(t *testing.T) {
 func TestAStopWhileAProfileChildRunsCancelsTheWaitingParent(t *testing.T) {
 	t.Parallel()
 	r := startProfileRig(t)
-	r.g.profiles.put("chat", &lib.AgentCard{Name: "chat"})
+	r.g.profiles.put("chat", &lib.AgentCard{Name: "chat", Delegates: true})
 	ctx := context.Background()
 	conv := "discord:6/6"
 	r.adapter.inbox <- profileTurn(conv, "chat", nil)
@@ -585,12 +585,17 @@ func TestACancelByIDOfAReleasedProfileTaskWritesItsStopRecord(t *testing.T) {
 
 // TestARefusedDelegationLeavesAProfileTasksResultAlone: a session turn's
 // completed after a refused delegation is only its hand-off line; a profile
-// task keeps running after a refusal, and its completed is its own result.
+// task keeps running after a refusal, and its completed is its own result;
+// and a wake's completed is the person's answer (#6861), so it stands too.
 func TestARefusedDelegationLeavesAProfileTasksResultAlone(t *testing.T) {
 	rec := &SessionRecord{Tasks: []TaskRef{
 		{ID: "task-session", DelegationEnd: "delegation-refused"},
 		{ID: "task-profile", Tier: "read", DelegationEnd: "delegation-refused"},
+		{ID: "task-wake", Role: taskRoleWake, WakeDelegate: true, DelegationEnd: "delegation-refused"},
 	}}
+	if state, _, handOff := rec.handOffEnd("task-wake", lib.StateCompleted); handOff || state != lib.StateCompleted {
+		t.Fatalf("wake: %s, %v; want its answer to stand", state, handOff)
+	}
 	if state, _, handOff := rec.handOffEnd("task-session", lib.StateCompleted); !handOff || state != lib.StateFailed {
 		t.Fatalf("session turn: %s, %v; want the hand-off rewritten to failed", state, handOff)
 	}
@@ -629,7 +634,7 @@ func TestAChildResultIsNotDeliveredToACancelledOrEndedParent(t *testing.T) {
 func TestAProfileThatDoesntRunAtTheTierIsRefusedUpFront(t *testing.T) {
 	t.Parallel()
 	r := startProfileRig(t)
-	r.g.profiles.put("chat", &lib.AgentCard{Name: "chat", Tiers: []string{"unattended"}})
+	r.g.profiles.put("chat", &lib.AgentCard{Name: "chat", Delegates: true, Tiers: []string{"unattended"}})
 	conv := "discord:12/12"
 	r.adapter.inbox <- profileTurn(conv, "chat", nil)
 	waitFor(t, "the refusal", postedContaining(r, "chat doesn't run at tier read"))
@@ -769,7 +774,7 @@ func TestAProfileParentDelegatesWithTheTargetsParameters(t *testing.T) {
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := startProfileRig(t)
-			r.g.profiles.put("chat", &lib.AgentCard{Name: "chat"})
+			r.g.profiles.put("chat", &lib.AgentCard{Name: "chat", Delegates: true})
 			ctx := context.Background()
 			conv := "console:tab-params-" + string(rune('a'+i))
 			turn := profileTurn(conv, "chat", nil)
@@ -814,7 +819,7 @@ func TestAProfileParentDelegatesWithTheTargetsParameters(t *testing.T) {
 func TestADelegationToANoTargetProfileIsHeldToItsCard(t *testing.T) {
 	t.Parallel()
 	r := startProfileRig(t)
-	r.g.profiles.put("chat", &lib.AgentCard{Name: "chat"})
+	r.g.profiles.put("chat", &lib.AgentCard{Name: "chat", Delegates: true})
 	r.g.profiles.put("triage", &lib.AgentCard{Name: "triage"})
 	ctx := context.Background()
 	const conv = "console:tab-notarget-params"

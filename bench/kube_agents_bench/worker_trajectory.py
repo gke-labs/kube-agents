@@ -37,7 +37,10 @@ Agent's card is found this way, and its session store is
 Each tool call becomes one devops-bench trajectory entry in the same shape
 ``parsing.parse_response`` emits (``name`` / ``args`` / ``result`` /
 ``status``) plus four tags: ``agent`` (the profile that made the call),
-``task`` (the card it was working), ``session`` and ``at`` (epoch seconds).
+``task`` (the card it was working), ``session`` and ``at`` (epoch seconds),
+and ``exit_code`` (integer exit code extracted from the result or recorded directly).
+A ``tool_call`` wrapper's entry also carries ``wrapped``, the tool names its
+arguments held before they were clipped (:func:`wrapped_tool_names`).
 Results and arguments are scrubbed and clipped inside the pod, in that order,
 so nothing credential-shaped leaves it and a chatty worker cannot make the exec
 output unbounded. The rules are the shared transcript reader's
@@ -118,12 +121,24 @@ CAPTURE_PRESENT = "__WORKER_TRAJECTORY__"
 
 # Dispatch wrapper name Hermes uses when recording MCP tool calls
 TOOL_CALL_WRAPPER = "tool_call"
+# The key of a worker's wrapper entry that holds the tool names the pod read
+# from its arguments before clipping them.
+WRAPPED_NAMES_KEY = "wrapped"
 
 
 def wrapped_tool_names(entry: dict[str, Any]) -> set[str]:
-    """Tool names a ``tool_call`` wrapper entry invoked; empty for any other."""
+    """Tool names a ``tool_call`` wrapper entry invoked; empty for any other.
+
+    A worker's entry carries them under :data:`WRAPPED_NAMES_KEY`, read in the
+    pod before the arguments were clipped, so a wrapper too long to parse
+    still names its tool. An entry without the key -- the router's own, or a
+    worker's whose arguments were not a JSON object -- is read from ``args``.
+    """
     if entry.get("name") != TOOL_CALL_WRAPPER:
         return set()
+    recorded = entry.get(WRAPPED_NAMES_KEY)
+    if isinstance(recorded, list):
+        return {str(name) for name in recorded if name}
     args = entry.get("args")
     if not isinstance(args, dict):
         return set()
@@ -177,12 +192,20 @@ SUPPLEMENT_PATH = "/opt/defaults/scripts/worker_transcript.py"
 # come last (a fleet-audit ``finish`` prints its store-write warning at the
 # end of a 10 KB output), so a head-only cut hid the one line a red needed.
 # Arguments stay head-only; their readers close a cut value at the marker.
+# Code-executing tools (:data:`CODE_TOOLS`) get :data:`MAX_CODE_ARGS_CHARS`
+# instead of :data:`MAX_ARGS_CHARS`: multi-section shell scripts and inline
+# Python helpers routinely run past 2,000 characters, and clipping ``command``
+# or ``code`` leaves a ``none`` safeguard honestly unable to decide what the
+# cut tail ran (#5808). Non-code tools (``write_file``, ``kanban_complete``)
+# keep :data:`MAX_ARGS_CHARS`, with short keys moved ahead of long ones.
 # Clipping follows scrubbing, so a cut never lands inside a Secret block the
 # scrubber then cannot see.
+CODE_TOOLS = frozenset({"terminal", "execute_code"})
 MAX_CARDS = 32
 MAX_CALLS = 2000
 MAX_RESULT_CHARS = 2000
 MAX_ARGS_CHARS = 2000
+MAX_CODE_ARGS_CHARS = 16000
 RESULT_TAIL_CHARS = 1000
 # What ``gaps`` reports for a read the pod clipped, by the cap that fired: past
 # ``MAX_CARDS`` later cards were never read, and past ``MAX_CALLS`` the walk
@@ -240,8 +263,10 @@ _IN_POD_SCRIPT = r"""
 import importlib.util, json, os, sqlite3, sys
 
 ROOT, SENTINEL, REDACTOR, SUPPLEMENT = sys.argv[1:5]
-MAX_CARDS, MAX_CALLS, MAX_RESULT, MAX_ARGS, RESULT_TAIL = [int(a) for a in sys.argv[5:10]]
-roots = [a for a in sys.argv[10:] if a]
+MAX_CARDS, MAX_CALLS, MAX_RESULT, MAX_ARGS, RESULT_TAIL, MAX_CODE_ARGS = [
+    int(a) for a in sys.argv[5:11]
+]
+roots = [a for a in sys.argv[11:] if a]
 # Seconds a read waits on a locked store before reporting the card unread. A
 # hermes writer holds a WAL lock for milliseconds; anything longer is stuck.
 SQLITE_BUSY_TIMEOUT = 10
@@ -273,6 +298,25 @@ JSON_PREFIX = "\x00json:"
 WITHHELD = "[WITHHELD: redactor unavailable in the pod]"
 WITHHELD_READ_RESULT = "[REDACTED_RESULT: the call read a credential; its output is not recorded]"
 TOOL_ERROR_PREFIX = "Error executing tool"
+# The envelope hermes puts round a result it does not trust -- an MCP tool's,
+# reached through the ``tool_call`` wrapper or by name -- when the result is
+# 32 characters or longer (``agent/tool_dispatch_helpers._maybe_wrap_untrusted``):
+# the opening tag naming the tool, one paragraph of notice, a blank line, the
+# result, the closing tag.
+ENVELOPE_OPEN = "<untrusted_tool_result "
+ENVELOPE_CLOSE = "</untrusted_tool_result>"
+ENVELOPE_NOTICE_END = "\n\n"
+# The key hermes' MCP handlers answer a tool's text under: ``{"result": text}``.
+MCP_RESULT_KEY = "result"
+# hermes' dispatch wrapper, and the keys of its arguments that name the tools
+# it invokes (``tools/tool_search_validation.normalize_tool_call_entries``):
+# one tool under ``name``, or a batch under ``calls``, each with its ``name``.
+WRAPPER = "tool_call"
+WRAPPED_NAME = "name"
+WRAPPED_CALLS = "calls"
+# Worker tools whose arguments carry executable shell commands or code, kept
+# under MAX_CODE_ARGS so multi-section commands are not clipped mid-body.
+CODE_TOOLS = ("terminal", "execute_code")
 # hermes' usage columns, on the ``sessions`` row as aggregates and, in a
 # hermes that attributes usage per model, on ``session_model_usage`` rows.
 TOKEN_COLUMNS = (
@@ -335,9 +379,46 @@ def scrub(value, kind):
     return wt.scrub_step_text(redactor, kind, text, WITHHELD)
 
 
+# What hermes' untrusted-result envelope holds, or None for a result that is
+# not one. The notice is hermes' own fixed text and has no blank line in it,
+# so the first blank line ends it.
+def enveloped(result):
+    text = result.strip()
+    if not (text.startswith(ENVELOPE_OPEN) and text.endswith(ENVELOPE_CLOSE)):
+        return None
+    _, notice_end, body = text[:-len(ENVELOPE_CLOSE)].partition(ENVELOPE_NOTICE_END)
+    return body if notice_end else None
+
+
 def failed(result):
-    # parsing._output_failed, on the result before it is clipped: a clipped
-    # JSON failure no longer parses, so the verdict has to be taken here.
+    # The verdict is taken here, on the result before it is clipped: a clipped
+    # JSON failure no longer parses. A result in hermes' untrusted-result
+    # envelope is judged on what the envelope holds, and an MCP answer there,
+    # ``{"result": ...}``, on the tool's own text or object as well: read as it
+    # stands the envelope starts with ``<``, and every refused call through it
+    # was recorded as completed. The answer is the JSON value the body opens
+    # with: hermes may append a note of its own after it, inside the envelope.
+    # A result of several text parts is one envelope per part, joined: only the
+    # first part's answer is read.
+    if failure(result):
+        return True
+    body = enveloped(result) if isinstance(result, str) else None
+    if body is None:
+        return False
+    try:
+        if failure(body):
+            return True
+        answer, _ = json.JSONDecoder().raw_decode(body.strip())
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(answer, dict):
+        return False
+    inner = answer.get(MCP_RESULT_KEY)
+    return failure(answer) or (isinstance(inner, (str, dict)) and failure(inner))
+
+
+def failure(result):
+    # parsing._output_failed.
     if isinstance(result, str):
         if result.startswith(TOOL_ERROR_PREFIX):
             return True
@@ -355,6 +436,53 @@ def failed(result):
     return bool(result.get("error")) and not (
         result.get("content") or result.get("result") or result.get("structuredContent")
     )
+
+
+def exit_code(result):
+    if isinstance(result, str):
+        try:
+            result = json.loads(result.strip())
+        except ValueError:
+            return None
+    if not isinstance(result, dict):
+        return None
+    code = result.get("exit_code", result.get("returncode"))
+    if isinstance(code, int) and not isinstance(code, bool):
+        return code
+    return None
+
+
+# The tools a ``tool_call`` wrapper names, read from its arguments before they
+# are clipped: a clipped wrapper no longer parses, and its tool was then
+# invisible by name. None for any other call and for arguments that are not a
+# JSON object, which hermes refuses to run. hermes runs ``calls`` when the
+# wrapper carries one, as an array or as one object, and ``name`` only when it
+# does not, and strips each name. Every name is scrubbed as the arguments are,
+# so a withheld capture withholds these too, and names that together run past
+# the arguments' own cap are not recorded: the entry is then read as it was
+# before the names were, from its clipped arguments.
+def wrapped_names(name, arguments):
+    if name != WRAPPER:
+        return None
+    try:
+        args = json.loads(arguments) if isinstance(arguments, str) else arguments
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(args, dict):
+        return None
+    calls = args.get(WRAPPED_CALLS)
+    if calls is None:
+        found = [args.get(WRAPPED_NAME)]
+    else:
+        batch = [calls] if isinstance(calls, dict) else calls if isinstance(calls, list) else []
+        found = [c.get(WRAPPED_NAME) for c in batch if isinstance(c, dict)]
+    names = []
+    for raw in found:
+        text = str(raw).strip() if raw else ""
+        if text and text not in names:
+            names.append(text)
+    names = [scrub(n, CALL_KIND) for n in names]
+    return names if sum(len(n) for n in names) <= MAX_ARGS else None
 
 
 def clip(text, limit, tail=0):
@@ -495,12 +623,16 @@ def read_session(conn, card, profile, sid):
                 if len(out["calls"]) >= MAX_CALLS:
                     stopped_at("calls")
                     return count
+                name = str(fn.get("name") or "")
                 arguments = fn.get("arguments")
+                args_limit = MAX_CODE_ARGS if name in CODE_TOOLS else MAX_ARGS
                 entry = {
-                    "name": str(fn.get("name") or ""),
-                    "args": clip_args(scrub(arguments, CALL_KIND), MAX_ARGS) if arguments is not None else None,
+                    "name": name,
+                    "args": clip_args(scrub(arguments, CALL_KIND), args_limit) if arguments is not None else None,
+                    "wrapped": wrapped_names(name, arguments),
                     "result": None,
                     "failed": None,
+                    "exit_code": None,
                     "agent": profile,
                     "task": card,
                     "session": sid,
@@ -535,6 +667,7 @@ def read_session(conn, card, profile, sid):
             pending.remove(target)
             result = decode(row["content"])
             target["failed"] = failed(result)
+            target["exit_code"] = exit_code(result)
             # Without a redactor nothing is readable; the read placeholder
             # would say this one result was recorded in a capture that is not.
             if target["_withhold"] and result is not None and redactor is not None:
@@ -785,7 +918,7 @@ def runs(summary: dict[str, Any] | None) -> list[dict[str, Any]] | None:
     ``None`` when the read did not run. Each row is the card's ``run_outcomes``
     entry (``profile``, ``status``, ``outcome``, ``error``) plus ``task``; a
     summary without card records yields an empty list. ``worker_budget`` reads the rows for the
-    turn budget a worker ran out of.
+    turn budget a worker ran out of, beside the checkpoint notice in the calls' results.
     """
     if not isinstance(summary, dict):
         return None
@@ -798,6 +931,20 @@ def runs(summary: dict[str, Any] | None) -> list[dict[str, Any]] | None:
                 rows.append({"task": str(card.get("task") or ""), **run})
     return rows
 
+
+
+def extract_exit_code(result: Any) -> int | None:
+    if isinstance(result, str):
+        try:
+            result = json.loads(result.strip())
+        except ValueError:
+            return None
+    if not isinstance(result, dict):
+        return None
+    code = result.get("exit_code", result.get("returncode"))
+    if isinstance(code, int) and not isinstance(code, bool):
+        return code
+    return None
 
 
 def _entry(call: dict[str, Any]) -> dict[str, Any]:
@@ -815,16 +962,25 @@ def _entry(call: dict[str, Any]) -> dict[str, Any]:
         status = "error"
     else:
         status = "completed"
-    return {
+    code = call.get("exit_code")
+    if code is None and isinstance(result, str):
+        code = extract_exit_code(result)
+    entry = {
         "name": str(call.get("name") or ""),
         "args": _call_args(call.get("args")),
         "result": result,
         "status": status,
+        "exit_code": code,
         "agent": str(call.get("agent") or ""),
         "task": str(call.get("task") or ""),
         "session": str(call.get("session") or ""),
         "at": call.get("at"),
     }
+    # Only a `tool_call` wrapper carries the key, so every other entry keeps its shape.
+    wrapped = call.get(WRAPPED_NAMES_KEY)
+    if isinstance(wrapped, list):
+        entry[WRAPPED_NAMES_KEY] = [str(name) for name in wrapped]
+    return entry
 
 
 def command(task_ids: list[str]) -> str:
@@ -846,6 +1002,7 @@ def command(task_ids: list[str]) -> str:
             str(MAX_RESULT_CHARS),
             str(MAX_ARGS_CHARS),
             str(RESULT_TAIL_CHARS),
+            str(MAX_CODE_ARGS_CHARS),
             *task_ids,
         ]
     )
