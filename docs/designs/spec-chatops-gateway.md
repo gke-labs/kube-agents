@@ -322,7 +322,10 @@ target is not reachable from here. A steer into a running task that holds `Chang
 structured confirm started, or its child or wake) is refused from every door (rule
 `steer-change-requested`): it is not published, its author is not recorded, and the room is
 told to stop the task and confirm again. That covers an `input-required` answer and a choice
-click too, since both arrive as steers.
+click too, since both arrive as steers. A steer into a running task whose grant carries the
+`interactive` run claim (a person's own profile turn, #5624) from anyone but that task's
+requester is refused too (rule `steer-not-requester`), whatever their tier: it is not published,
+its author is not recorded, and the room is told only the requester can add to it.
 
 **The busy notice.** The gateway tells a person when their turn is going to wait, on the
 turn's own status line. Once a fixed-route turn's task is on the bus, the gateway counts the
