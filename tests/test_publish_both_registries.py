@@ -14,7 +14,7 @@ import unittest
 
 import yaml
 
-from tests.testing.release import parse_required_release_images
+from tests.testing.release import PUBLISHED_NOT_REQUIRED_IMAGES, parse_required_release_images
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "docker-publish-ghcr.yml"
@@ -28,6 +28,20 @@ _DOCKERIGNORE = _REPO_ROOT / ".dockerignore"
 # What google-github-actions/auth names the credentials file it writes into the workspace.
 _AUTH_CREDENTIALS_FILE_PATTERN = "gha-creds-*.json"
 _ARTIFACT_REGISTRY_PREFIX = re.compile(r"^([a-z0-9-]+-docker\.pkg\.dev)/[a-z0-9-]+/[a-z0-9-]+$")
+
+
+def _published_images():
+    """Every image the workflow publishes: the release list plus the declared extras."""
+    return sorted(parse_required_release_images(_COMMON_SH.read_text()) + PUBLISHED_NOT_REQUIRED_IMAGES)
+
+
+# The build step ids of PUBLISHED_NOT_REQUIRED_IMAGES: `build-<image>`.
+_NOT_REQUIRED_BUILD_IDS = frozenset(f"build-{image}" for image in PUBLISHED_NOT_REQUIRED_IMAGES)
+# The one member the escape hatch has. An addition needs the reasoning this
+# one had: an image no install pulls and no release promotes, whose GHCR
+# package cannot be public before its first push.
+_EXPECTED_NOT_REQUIRED_IMAGES = ["k8s-api-proxy"]
+_COSIGN_SIGN = "cosign sign"
 
 
 def _uses(step):
@@ -69,7 +83,7 @@ class PublishToBothRegistriesTest(unittest.TestCase):
                     f"${{{{ {_MAIN_ONLY} && format('ghcr.io/{{0}}/{image}:latest', env.IMAGE_REPOSITORY) || '' }}}}",
                 )
         self.assertEqual(len(names), len(set(names)), "an image is built twice")
-        self.assertEqual(sorted(names), sorted(parse_required_release_images(_COMMON_SH.read_text())))
+        self.assertEqual(sorted(names), _published_images())
 
     def test_only_a_push_starts_it_and_the_workflow_itself_holds_no_credential(self):
         """Its jobs mint a Google credential that writes the candidate
@@ -97,6 +111,8 @@ class PublishToBothRegistriesTest(unittest.TestCase):
                 self.assertEqual(job["permissions"]["id-token"], "write")
                 self.assertIn("github.repository == 'gke-labs/kube-agents'", job["if"])
                 for step in steps:
+                    if step.get("id") in _NOT_REQUIRED_BUILD_IDS:
+                        continue
                     self.assertIsNone(step.get("continue-on-error"), step.get("name"))
 
     def test_the_google_credentials_file_stays_out_of_every_build_context(self):
@@ -111,6 +127,34 @@ class PublishToBothRegistriesTest(unittest.TestCase):
                 dockerfile = _REPO_ROOT / step["with"]["file"]
                 self.assertFalse(dockerfile.with_name(dockerfile.name + ".dockerignore").exists())
 
+    def test_the_images_published_but_not_required_are_exactly_the_ones_named_here(self):
+        """PUBLISHED_NOT_REQUIRED_IMAGES exempts an image from the release list
+        the workflow is otherwise held to, so the list itself is held here."""
+        self.assertEqual(PUBLISHED_NOT_REQUIRED_IMAGES, _EXPECTED_NOT_REQUIRED_IMAGES)
+
+    def test_an_image_that_is_not_required_cannot_stop_the_ones_that_are(self):
+        """Its build comes after every required image is built and signed, has
+        a time limit and does not fail the job, and it is signed in a step of
+        its own, so a failure or a hang of either leaves every required image
+        pushed and signed."""
+        for image in PUBLISHED_NOT_REQUIRED_IMAGES:
+            with self.subTest(image=image):
+                build_id = f"build-{image}"
+                steps = next(job["steps"] for job in self.jobs.values() if any(step.get("id") == build_id for step in job["steps"]))
+                builds = [step for step in steps if _uses(step) == _BUILD_ACTION]
+                self.assertEqual(builds[-1].get("id"), build_id, "a required image is built after it")
+                self.assertIs(builds[-1].get("continue-on-error"), True)
+                self.assertIsInstance(builds[-1].get("timeout-minutes"), int, "a hung build would hold the job")
+                signing = [step for step in steps if _COSIGN_SIGN in str(step.get("run", ""))]
+                self.assertGreater(len(signing), 1)
+                self.assertGreater(steps.index(builds[-1]), steps.index(signing[-2]), "it is built before the required images are signed")
+                own = [step for step in signing if f"/{image}@$" in step["run"]]
+                self.assertEqual(len(own), 1)
+                self.assertIs(own[0], signing[-1], "it is signed before a required image")
+                self.assertEqual(own[0]["run"].count(_COSIGN_SIGN), 1, "its signing step signs something else too")
+                self.assertIn(f"steps.{build_id}.outputs.digest", str(own[0]["env"]))
+                self.assertIn("::warning::", own[0]["run"])
+
     def test_each_image_is_signed_once_on_its_ghcr_reference(self):
         """Signing the candidate copies is not part of the publish: a failure
         there would fail a run whose images are already pushed."""
@@ -121,7 +165,7 @@ class PublishToBothRegistriesTest(unittest.TestCase):
                     match = re.fullmatch(r'cosign sign --yes "(.+)/([a-z0-9-]+)@\$([A-Z0-9_]+)"', line.strip())
                     if match:
                         signed.setdefault(match.group(2), []).append(match.group(1))
-        self.assertEqual(sorted(signed), sorted(parse_required_release_images(_COMMON_SH.read_text())))
+        self.assertEqual(sorted(signed), _published_images())
         for image, registries in signed.items():
             with self.subTest(image=image):
                 self.assertEqual(registries, ["ghcr.io/$IMAGE_REPOSITORY"])

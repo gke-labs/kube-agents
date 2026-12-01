@@ -439,6 +439,12 @@ FIXTURE_NOT_READY = {
         "#2587: needs health-check-shadowed-partial (firewall/hc-narrow-*, firewall/hc-partial-*, "
         "the world-open VM's hc-narrow tag) applied to every pool project by the postsubmit fleet reconcile"
     ),
+    # Needs a Shared VPC host project beside a pool project, with the
+    # shared-vpc-host-firewall rules planted in it (#1865, #2587).
+    "networking-shared-vpc-host-read": (
+        "#1865: needs a Shared VPC host project in the pool, declared in spec.scope.sharedVpcHosts, "
+        "holding the shared-vpc-host-firewall role (svpc-host-allow-*, svpc-host-deny-*, a live tagged VM)"
+    ),
     # Needs a Standard Linux node pool created with kubeletConfig.cpuCfsQuota=false
     # hosting pods with resources.limits.cpu (#2799); drift-pool-outlier in
     # bench/tf/fleet/fixtures.json had to switch from cpuCfsQuota=false to
@@ -455,6 +461,20 @@ FIXTURE_NOT_READY = {
         "#2799: needs kcc-cfs-quota-drift-pool (Config Connector ContainerNodePool "
         "omitting cpuCfsQuota against a live cpuCfsQuota=false GKE pool) planted "
         "on the seeded fleet"
+    ),
+    # #5190: Cloud Recommender requires 8+ days of history to emit active cost
+    # recommendations, and CI pool projects do not yet have
+    # recommender.googleapis.com enabled or roles/recommender.viewer bound.
+    "audit-recommender-corroboration": (
+        "#5190: needs recommender.googleapis.com enabled and roles/recommender.viewer bound "
+        "on every pool project plus 8+ days of Recommender history on the seeded fleet"
+    ),
+    # #5190: upgrade-readiness DiagnosisInsight corroboration needs
+    # recommender.googleapis.com enabled, roles/recommender.viewer bound, and an
+    # active google.container.DiagnosisInsight on the seeded fleet.
+    "audit-upgrade-recommender-corroboration": (
+        "#5190: needs recommender.googleapis.com enabled, roles/recommender.viewer bound on "
+        "every pool project, and an active google.container.DiagnosisInsight on the seeded fleet"
     ),
     # Fixture planted in bench/tf/fleet/defects-a.tf (#7097, #1982); parked
     # until the postsubmit fleet reconcile applies unaccepted-gateway-class

@@ -239,7 +239,14 @@ JSON_SECRET_BLOCK_RE = re.compile(r'("(?:data|stringData)"\s*:\s*\{)([^{}]*)(\}|
 # match with no group 1 is left as it is, and the next read starts at the
 # closing quote, as before.
 JSON_PAIR_RE = re.compile(r'("(?:[^"\\]|\\.)*"\s*:\s*")((?:[^"\\]|\\.)*)("|\Z)|"(?:[^"\\]|\\.)*')
-URL_USERINFO_RE = re.compile(r"(://[^\s:/?#@\[\]\"'<>{}\\|^`,;]*:)[^\s/?#\[\]\"'<>{}\\|^`,;]+(?=@)")
+# URL userinfo: the user and the password in `credential_shapes`' grammar
+# (`URL_USER_GRAMMAR`, `URL_PASSWORD_GRAMMAR`; a test pins the copies equal),
+# so a password holding a JSON escape (`\u0026`, `\\`, `\"`) is masked whole.
+# This file ships alone in the replay proxy's image, so it can't import them.
+URL_USERINFO_RE = re.compile(
+    r"(://(?:[^\s:/?#@\[\]\"'<>{}\\|^`,;]|\\(?:u[0-9a-fA-F]{4}|[\\/]))*:)"
+    r"(?:[^\s/?#\[\]\"'<>{}\\|^`,;]|\\(?:u[0-9a-fA-F]{4}|[\"\\/]))+(?=@)"
+)
 UNTERMINATED_PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+|PGP\s+)?PRIVATE\s+KEY(?:\s+BLOCK)?-----[ \t]*\r?\n[A-Za-z0-9+/=\s]*\Z",
     re.IGNORECASE,

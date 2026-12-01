@@ -2787,8 +2787,8 @@ CALLER_ROLE_SHELL = "shell"
 CALLER_ROLE_CHAT = "chat"
 CALLER_ROLE_A2A_CHAT = "a2a-chat"
 # The operator sets this to "true" on the broker when the A2A gateway's teams
-# backend is the Teams queue's consumer (A2A_TEAMS_BACKEND); only then does the
-# a2a-chat role reach the Teams routes (see _teams_route_roles).
+# backend is the Teams queue's consumer (spec.integration.teams.backend); only
+# then does the a2a-chat role reach the Teams routes (see _teams_route_roles).
 TEAMS_A2A_CALLER_ENV = "CREDENTIAL_PROXY_TEAMS_A2A_CALLER"
 # The session pod the A2A gateway spawns, under the session pods' cluster
 # view (the session route's default, or the operator's A2A_SESSION_CLUSTER_VIEW). Exec route only, and within it gcloud only
@@ -3594,9 +3594,9 @@ def _teams_route_roles(a2a_caller: bool) -> tuple[str, ...]:
     """The roles the Teams relay routes admit.
 
     The Hermes consumer's chat role always; the A2A gateway's a2a-chat role
-    only when the operator renders ``TEAMS_A2A_CALLER_ENV`` beside the switch
-    that makes the gateway the consumer. The broker has no other view of that
-    switch, and without the gate a Chat-armed gateway's token could drain or
+    only when the operator renders ``TEAMS_A2A_CALLER_ENV``, which it does
+    while the gateway serves Teams. The broker has no other view of which
+    consumer the install has, and without the gate a Chat-armed gateway's token could drain or
     feed the Hermes consumer's queue and post as the Teams bot on an install
     whose Teams stays on Hermes.
     """
@@ -3618,15 +3618,18 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # The Teams queue intake is the one route the inbound receiver reaches,
     # and by POST alone. It sits before the Teams prefix below so the exact
     # path wins: the install's Teams consumer (TEAMS_ROUTE_ROLES: the chat
-    # role, or the a2a-chat role under A2A_TEAMS_BACKEND) plus the receiver.
+    # role, or the a2a-chat role where the A2A gateway serves Teams) plus the
+    # receiver.
     # As a prefix the entry below also covers the pull (GET on the same path)
     # and the receipts under it, so _role_permits holds the teams-inbound
     # role to the exact path and method on top of this table.
     (TEAMS_INBOUND_ROUTE, TEAMS_ROUTE_ROLES + (CALLER_ROLE_TEAMS_INBOUND,)),
     # The Teams relay serves whichever gateway the install arms on it: the
     # Hermes consumer (chat role), or the A2A gateway's teams backend
-    # (a2a-chat role) when the operator runs with A2A_TEAMS_BACKEND=true and
-    # says so to the broker (TEAMS_A2A_CALLER_ENV, _teams_route_roles). One
+    # (a2a-chat role) when the operator makes it the consumer
+    # (spec.integration.teams.backend, or none named and no
+    # A2A_TEAMS_BACKEND=false on the operator)
+    # and says so to the broker (TEAMS_A2A_CALLER_ENV, _teams_route_roles). One
     # queue, one consumer per install; the prefix sits before the bare chat
     # prefix so it is reachable.
     ("/v1/chat/teams/", TEAMS_ROUTE_ROLES),
@@ -11099,8 +11102,9 @@ def forge_ca_git_config(entries) -> tuple[tuple[str, str], ...]:
     and `followRedirects=false` for the same host, so a redirect cannot carry
     the CA to another host. git matches the key's URL against the remote's, so the
     file is the CA bundle for that host and nothing else: github.com and
-    gitlab.com go on using the system bundle. This works with git built on
-    either OpenSSL or GnuTLS, which `SSL_CERT_FILE` does not.
+    gitlab.com go on using the system bundle, or the outbound proxy's combined
+    file when one is set (`outbound_ca_git_config`). This works with git built
+    on either OpenSSL or GnuTLS, which `SSL_CERT_FILE` does not.
     """
     pairs: list[tuple[str, str]] = []
     for entry in entries or ():
@@ -11118,6 +11122,28 @@ def forge_ca_git_config(entries) -> tuple[tuple[str, str], ...]:
         # end in .git, so none of its git traffic needs a redirect.
         pairs.append((f"http.https://{host}/.followRedirects", "false"))
     return tuple(pairs)
+
+
+# The file that holds the public roots and the CA bundle of a proxy that
+# re-signs HTTPS (spec.proxy.caBundleRef), as the operator names it. Read from
+# the broker's own environment, which spec.deployment.env cannot set once the
+# operator does.
+OUTBOUND_CA_BUNDLE_ENV = "CREDENTIAL_PROXY_OUTBOUND_CA_BUNDLE"
+
+
+def outbound_ca_git_config(environ=None) -> tuple[tuple[str, str], ...]:
+    """git config that trusts the outbound proxy's CA bundle on every host.
+
+    The host-less `http.sslCAInfo`: git in the broker image is built on GnuTLS
+    and reads neither `SSL_CERT_FILE` nor `REQUESTS_CA_BUNDLE`, which carry
+    the same file to the broker's other clients. A forge's own
+    `http.https://<host>/.sslCAInfo` (`forge_ca_git_config`) is the more
+    specific key and wins for that host.
+    """
+    ca_file = str((os.environ if environ is None else environ).get(OUTBOUND_CA_BUNDLE_ENV) or "").strip()
+    if not ca_file:
+        return ()
+    return (("http.sslCAInfo", ca_file),)
 
 
 def forge_ca_sources(entries) -> dict[str, str]:
@@ -12914,6 +12940,8 @@ class CommandExecutor:
         # disagree about a host's certificate.
         entries = _ca_reading_entries(_configured_forge_entries())
         self.forge_ca_config = forge_ca_git_config(entries)
+        # The outbound proxy's CA bundle, for every host, in the same layer.
+        self.outbound_ca_config = outbound_ca_git_config()
         self.forge_ca_sources = forge_ca_sources(entries)
         self.forge_ca_files = {entry["host"]: entry["ca_file"] for entry in entries}
         self.environment = {
@@ -12985,6 +13013,7 @@ class CommandExecutor:
             "GIT_SEQUENCE_EDITOR": "false",
             **_git_forced_config_environment(
                 (
+                    *self.outbound_ca_config,
                     *self.forge_ca_config,
                     ("core.hooksPath", str(self.git_hooks_dir)),
                     *GIT_FORCED_CONFIG,
@@ -13003,6 +13032,8 @@ class CommandExecutor:
             "SSL_CERT_FILE",
             "SSL_CERT_DIR",
             "REQUESTS_CA_BUNDLE",
+            "HTTPLIB2_CA_CERTS",
+            "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
             "LANG",
             "LC_ALL",
             "TOKEN_BROKER_URL",
@@ -15597,6 +15628,7 @@ class CommandExecutor:
                 _git_forced_config_environment(
                     (
                         *extra_config,
+                        *self.outbound_ca_config,
                         *self.forge_ca_config,
                         ("core.hooksPath", str(self.git_hooks_dir)),
                         *GIT_FORCED_CONFIG,

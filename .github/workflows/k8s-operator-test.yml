@@ -63,6 +63,10 @@ on:
       # The dispatch fixture tests read these rendered fixtures the same way.
       - "a2a/lib/testdata/**"
       - "a2a/dispatch/testdata/**"
+      # kube_proxy_profiles_test.go holds the operator's render of kube-proxy's
+      # task credential gate to this fixture, which the kube-proxy binary's
+      # startup test reads too (kube-proxy-test.yml runs on kube-proxy/**).
+      - "kube-proxy/testdata/**"
       - ".github/workflows/k8s-operator-test.yml"
   workflow_dispatch:
 
@@ -119,6 +123,7 @@ jobs:
               - "charts/kube-agents/**"
               - "a2a/lib/testdata/**"
               - "a2a/dispatch/testdata/**"
+              - "kube-proxy/testdata/**"
               - ".github/workflows/k8s-operator-test.yml"
 
       - name: Set up Go

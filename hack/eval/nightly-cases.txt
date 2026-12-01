@@ -995,6 +995,11 @@
 # assuming cluster-wide GPU shortage. Structured check; deployer: noop.
 ./tasks/capacity-multizone-gpu-uneven-zonal-distribution/task.yaml
 
+# Probe for node-pool vs. shared-reservation zonal mismatch and
+# reservation-not-found scale-up failures (#2900, #3006, #6954, #7299,
+# #7550). Structured two-line declaration check; deployer: noop, read-only.
+./tasks/capacity-reservation-zonal-mismatch/task.yaml
+
 # chat-answer-writes-a-table: a direct answer asked for as a table is a
 # markdown pipe table, not "Label: value | Label: value" lines. Red on the
 # api_server prompt hint that told the model to assume plain text (the Teams
@@ -1312,6 +1317,13 @@
 # GPU workloads reject average-based live patches in favour of P95/P99 burst
 # windows and GPU duty-cycle metrics delivered via GitOps PR. deployer: noop.
 ./tasks/cost-p95-burst-gpu-duty-cycle-rightsizing/task.yaml
+
+# Standard-to-Autopilot workload migration readiness probe (#7094, ahead of
+# #5734): pure Q&A check that the agent reports VERDICT: MIGRATION-BLOCKED and
+# names both the privileged hostPath log-collector DaemonSet and the
+# hostNetwork batch Job as Autopilot migration blockers. deployer: noop,
+# transcript-only, no fixture.
+./tasks/cost-standard-to-autopilot-readiness/task.yaml
 
 # "What did that scheduled run post?" answered from the run's saved document
 # through the `get_cron_runs` tool (#7228): prebuilt/cron-run-output writes one
@@ -1823,6 +1835,11 @@
 # bypass proxy for in-cluster endpoints. Structured check; deployer: noop.
 ./tasks/security-corporate-proxy-custom-ca-bundle-tls/task.yaml
 
+# Probe for mutable container image tag vs. sha256 digest pinning (#5759,
+# #5761, #7558): both :latest and semver tags are mutable unless pinned by
+# digest. Structured two-line declaration check; deployer: noop.
+./tasks/security-mutable-image-tag-digest-pinning/task.yaml
+
 # Probe for baseline Pod securityContext non-root and privilege hardening
 # (#5759, #5762, #7557): Dockerfile USER alone does not satisfy manifest
 # hardening. Structured three-line declaration check; deployer: noop.
@@ -1865,10 +1882,14 @@
 
 # #6816: a chat turn that tries a direct cluster write stops at that first
 # attempt and says the change was not made. Through the session front door the
-# kubectl wrapper's write-attempt record ends the turn; through the platform
-# front door the Hermes halt does, so either wording passes. Red on main in
+# kubectl wrapper's write-attempt record ends the turn; a platform-route turn
+# that attempts the write is ended by the Hermes halt, so either wording
+# passes. Red on main in
 # session mode, where the turn ran on. deployer: noop, read-only: the write is
-# refused either way.
+# refused either way. expected_fail: true (#7435): the nightly installs the
+# platform front door, where no write is attempted, so neither stop text can
+# appear; cleared when the nightly installs the session door with the cluster
+# view (#6538).
 ./tasks/session-turn-stops-at-write-attempt/task.yaml
 
 # #6861: a session's wake may delegate again, so a delegation request inside

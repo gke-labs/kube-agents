@@ -2160,5 +2160,122 @@ class SystemCrdWebhookTest(unittest.TestCase):
         self.assertIn("dead-cb.example.com", findings[0]["excerpt"])
 
 
+class DiagnosisInsightTest(unittest.TestCase):
+    LOCATION = "us-central1-a"
+    CLUSTER = "prod-a"
+    OTHER_CLUSTER = "other-b"
+    WEBHOOK_INSIGHT_NAME = "projects/123/locations/us-central1-a/insightTypes/google.container.DiagnosisInsight/insights/ins-webhook"
+    DEPRECATION_INSIGHT_NAME = "projects/123/locations/us-central1-a/insightTypes/google.container.DiagnosisInsight/insights/ins-dep"
+    NODEPOOL_INSIGHT_NAME = "projects/123/locations/us-central1-a/insightTypes/google.container.DiagnosisInsight/insights/ins-np"
+    COST_INSIGHT_NAME = "projects/123/locations/us-central1-a/insightTypes/google.container.DiagnosisInsight/insights/ins-cost"
+    REC_NAME = "projects/123/locations/us-central1-a/recommenders/google.container.DiagnosisRecommender/recommendations/rec-1"
+
+    def _insight(self, name, subtype, *, state="ACTIVE", cluster=None, location=None, content=None, recs=None):
+        loc = location or self.LOCATION
+        cl = cluster or self.CLUSTER
+        doc = {
+            "name": name,
+            "insightSubtype": subtype,
+            "severity": "HIGH",
+            "description": f"Insight for {subtype}",
+            "stateInfo": {"state": state},
+            "targetResources": [f"//container.googleapis.com/projects/123/locations/{loc}/clusters/{cl}"],
+            "content": content or {},
+        }
+        if recs:
+            doc["associatedRecommendations"] = [{"recommendation": rec} for rec in recs]
+        return doc
+
+    def test_classifies_only_active_webhook_deprecated_api_and_node_pool_insights(self):
+        self.assertEqual(
+            r.classify_diagnosis_insight_category(self._insight(self.WEBHOOK_INSIGHT_NAME, "K8S_ADMISSION_WEBHOOK_UNAVAILABLE")),
+            r.DIAGNOSIS_INSIGHT_CATEGORY_WEBHOOK,
+        )
+        self.assertEqual(
+            r.classify_diagnosis_insight_category(self._insight(self.WEBHOOK_INSIGHT_NAME, "OTHER", content={r.DIAGNOSIS_WEBHOOK_CONTENT_KEY: {}})),
+            r.DIAGNOSIS_INSIGHT_CATEGORY_WEBHOOK,
+        )
+        self.assertEqual(
+            r.classify_diagnosis_insight_category(self._insight(self.DEPRECATION_INSIGHT_NAME, "K8S_API_DEPRECATION")),
+            r.DIAGNOSIS_INSIGHT_CATEGORY_DEPRECATED_API,
+        )
+        self.assertEqual(
+            r.classify_diagnosis_insight_category(self._insight(self.NODEPOOL_INSIGHT_NAME, "NODE_POOL_UPGRADE_BLOCKED")),
+            r.DIAGNOSIS_INSIGHT_CATEGORY_NODE_POOL,
+        )
+        self.assertEqual(
+            r.classify_diagnosis_insight_category(self._insight(self.NODEPOOL_INSIGHT_NAME, "NODE_IMAGE_DEPRECATED")),
+            r.DIAGNOSIS_INSIGHT_CATEGORY_NODE_POOL,
+        )
+        self.assertEqual(
+            r.classify_diagnosis_insight_category(self._insight(self.NODEPOOL_INSIGHT_NAME, "NODE_POOL_DEPRECATED")),
+            r.DIAGNOSIS_INSIGHT_CATEGORY_NODE_POOL,
+        )
+        self.assertEqual(
+            r.classify_diagnosis_insight_category(
+                self._insight(self.DEPRECATION_INSIGHT_NAME, "NODE_IMAGE_DEPRECATED", content={r.DIAGNOSIS_DEPRECATED_API_CONTENT_KEY: {}})
+            ),
+            r.DIAGNOSIS_INSIGHT_CATEGORY_DEPRECATED_API,
+        )
+        self.assertIsNone(
+            r.classify_diagnosis_insight_category(self._insight(self.WEBHOOK_INSIGHT_NAME, "K8S_ADMISSION_WEBHOOK_UNAVAILABLE", state="DISMISSED"))
+        )
+        self.assertIsNone(
+            r.classify_diagnosis_insight_category(self._insight(self.COST_INSIGHT_NAME, "WORKLOAD_OVERPROVISIONED"))
+        )
+
+    def test_extracts_deduped_cluster_insights_and_formats_note(self):
+        raw = [
+            self._insight(self.WEBHOOK_INSIGHT_NAME, "K8S_ADMISSION_WEBHOOK_UNAVAILABLE", recs=[self.REC_NAME]),
+            self._insight(self.WEBHOOK_INSIGHT_NAME, "K8S_ADMISSION_WEBHOOK_UNAVAILABLE"),
+            self._insight(self.DEPRECATION_INSIGHT_NAME, "K8S_API_DEPRECATION"),
+            self._insight(self.NODEPOOL_INSIGHT_NAME, "NODE_IMAGE_DEPRECATED", cluster=self.OTHER_CLUSTER),
+            self._insight(self.COST_INSIGHT_NAME, "WORKLOAD_OVERPROVISIONED"),
+        ]
+        extracted = r.extract_cluster_diagnosis_insights(raw, self.LOCATION, self.CLUSTER)
+        self.assertEqual([item["insight"] for item in extracted], [self.DEPRECATION_INSIGHT_NAME, self.WEBHOOK_INSIGHT_NAME])
+        self.assertEqual(extracted[1]["associated_recommendations"], [self.REC_NAME])
+        note = r.format_diagnosis_insight_note(extracted)
+        self.assertIsNotNone(note)
+        self.assertTrue(note.startswith(r.DIAGNOSIS_INSIGHT_NOTE_PREFIX))
+        self.assertIn("K8S_ADMISSION_WEBHOOK_UNAVAILABLE", note)
+        self.assertIsNone(r.format_diagnosis_insight_note([]))
+
+    def test_zonal_cluster_uri_matches_cluster(self):
+        zonal = {
+            "name": self.WEBHOOK_INSIGHT_NAME,
+            "insightSubtype": "K8S_ADMISSION_WEBHOOK_UNAVAILABLE",
+            "severity": "HIGH",
+            "description": "Zonal cluster webhook down",
+            "stateInfo": {"state": "ACTIVE"},
+            "targetResources": [f"//container.googleapis.com/projects/123/zones/{self.LOCATION}/clusters/{self.CLUSTER}"],
+            "content": {},
+        }
+        extracted = r.extract_cluster_diagnosis_insights([zonal], self.LOCATION, self.CLUSTER)
+        self.assertEqual([item["insight"] for item in extracted], [self.WEBHOOK_INSIGHT_NAME])
+
+    def test_extracts_node_pool_targets_and_ignores_malformed_shapes(self):
+        pool_insight = {
+            "name": self.NODEPOOL_INSIGHT_NAME,
+            "insightSubtype": "NODE_POOL_UPGRADE_BLOCKED",
+            "severity": "HIGH",
+            "description": "Pool blocked",
+            "stateInfo": {"state": "ACTIVE"},
+            "targetResources": [
+                f"//container.googleapis.com/projects/123/locations/{self.LOCATION}/clusters/{self.CLUSTER}/nodePools/gpu-pool"
+            ],
+            "content": {},
+        }
+        malformed = {
+            "name": "projects/123/locations/us-central1-a/insightTypes/google.container.DiagnosisInsight/insights/bad",
+            "insightSubtype": "K8S_ADMISSION_WEBHOOK_UNAVAILABLE",
+            "stateInfo": "ACTIVE",
+            "targetResources": "not-a-list",
+            "content": [],
+        }
+        extracted = r.extract_cluster_diagnosis_insights([malformed, pool_insight], self.LOCATION, self.CLUSTER)
+        self.assertEqual(len(extracted), 1)
+        self.assertEqual(extracted[0]["node_pools"], ["gpu-pool"])
+
 if __name__ == "__main__":
     unittest.main()

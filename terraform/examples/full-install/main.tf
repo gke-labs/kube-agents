@@ -37,6 +37,11 @@ locals {
     # project's RolloutSequences on the GKE Hub role granted below; the API has
     # to be on for the grant to buy anything.
     "gkehub.googleapis.com",
+    # The cost and upgrade-readiness audits corroborate findings with Cloud
+    # Recommender recommendations and GKE DiagnosisInsights on the Recommender
+    # viewer role granted below; the API has to be on for the grant to buy
+    # anything.
+    "recommender.googleapis.com",
     # Unconditional: the cluster is created with the Backup for GKE agent
     # enabled whether or not a BackupPlan follows, and the addon cannot be
     # enabled without the API.
@@ -229,6 +234,7 @@ locals {
     "roles/monitoring.viewer",
     "roles/logging.viewer",
     "roles/gkehub.viewer",
+    "roles/recommender.viewer",
     "roles/cloudtrace.user",
     "roles/iam.serviceAccountUser",
     "roles/iam.securityReviewer",
