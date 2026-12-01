@@ -228,8 +228,8 @@ func TestChatAndTeamsShareOneRelayToken(t *testing.T) {
 	}
 }
 
-// TestAnUnarmedGatewayCarriesNoTeamsEnv: with the switch unset, or Teams
-// disabled, the gateway carries no Teams env and keeps the Discord reference.
+// TestAnUnarmedGatewayCarriesNoTeamsEnv: with the operator's switch off, or
+// Teams disabled, the gateway carries no Teams env and keeps the Discord reference.
 func TestAnUnarmedGatewayCarriesNoTeamsEnv(t *testing.T) {
 	t.Setenv(a2aInjectBackendEnvVar, "")
 	for name, tc := range map[string]struct {
