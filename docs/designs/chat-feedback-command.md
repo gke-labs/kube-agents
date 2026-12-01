@@ -4,8 +4,9 @@
 > The behaviour it designs works where a chat message reaches the
 > A2A gateway and the bridge runs it as a Planning Agent turn
 > ([`spec-chatops-gateway.md`](spec-chatops-gateway.md)), and for a message
-> that reaches the Planning Agent as text through a Hermes chat platform (Teams, the one
-> platform Hermes still serves). The form it files to is
+> that reaches the Planning Agent as text through a Hermes chat platform (Teams on the Hermes
+> path, the one platform Hermes still serves: `spec.integration.teams.backend: hermes`, or the
+> operator's `A2A_TEAMS_BACKEND=false` with no backend named). The form it files to is
 > [`scripts/feedback_form/README.md`](../../scripts/feedback_form/README.md). An earlier
 > attempt at the agent half, gke-labs/kube-agents#1415, was closed unmerged; its persona text,
 > filing script and tests are reused here.
