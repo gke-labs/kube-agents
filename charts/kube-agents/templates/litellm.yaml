@@ -496,6 +496,13 @@ spec:
             # See the pod securityContext above: the only writable directory.
             - name: HOME
               value: /tmp
+            {{- /* The outbound proxy (platformAgent.proxy): the model provider
+                   is reached through it, except an openai_compatible model
+                   server the chart reaches directly. The operator adds the
+                   proxy's egress rules to the litellm-policy it manages. */}}
+            {{- with include "kube-agents.litellmProxyEnv" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
             # The master key general_settings.master_key reads, from the Secret
             # rendered above. Not optional when the chart generates it: the
             # Secret is in the same release, so a pod without it is a broken

@@ -387,8 +387,10 @@ litellm:
   # AICORE_RESOURCE_GROUP for sap, AZURE_API_KEY and AZURE_API_BASE for azure,
   # and for openai_compatible the OAuth2 client-credentials trio
   # OPENAI_COMPATIBLE_OAUTH_TOKEN_URL / _CLIENT_ID / _CLIENT_SECRET, which turns
-  # on the gateway's token-exchange hook. A key the chart also sets from the
-  # credentials Secret (GEMINI_API_KEY, HOSTED_VLLM_API_KEY, ...) wins over the
+  # on the gateway's token-exchange hook; and for vertex_ai a custom endpoint
+  # host in VERTEXAI_API_BASE (README, "Vertex AI"). A key the chart also sets
+  # (GEMINI_API_KEY, HOSTED_VLLM_API_KEY, ... from the credentials Secret;
+  # VERTEXAI_PROJECT and VERTEXAI_LOCATION from vertex below) wins over the
   # same name here. envFrom does not roll the pods on a Secret change:
   # `kubectl rollout restart deployment/litellm` after rotating it.
   envFromSecret: ""
@@ -1367,24 +1369,36 @@ platformAgent:
         # top-level agentSandbox block — so a mirrored install needs the mirror
         # pointed at that block, not at this key.
         image: ""
-        # Runs the sandbox pod under a sandboxed container runtime — `gvisor`
-        # on GKE. Empty leaves the node's default runtime, which is what every
-        # install renders today.
+        # Runs the model-executing pods — the shell sandbox (<agent>-shell),
+        # AgentProfile workers, and A2A session pods — under a sandboxed
+        # container runtime. "gvisor" asks for GKE Sandbox kernel isolation and
+        # is the default so model-authored commands run behind a user-space
+        # kernel rather than directly on the node kernel. Set "" to leave
+        # spec.runtimeClassName unset and run on the node's default runtime.
         #
         # Separate from deployment.availability.runtimeClassName, and
-        # deliberately: the agent pod holds SQLite whose WAL mode gVisor
-        # corrupts (that field pins Hermes' databases to DELETE for the
-        # reason; the CRD reference has the detail), and the sandbox pod
-        # holds none. This is the field that lets an install put a user-space
-        # kernel between the model's code and the node without doing the same
-        # to the agent.
+        # deliberately: the agent gateway pod (<agent>-gateway) no longer runs
+        # model-authored shell commands and holds SQLite databases whose WAL
+        # mode gVisor corrupts (that field pins Hermes' databases to DELETE for
+        # the reason; the CRD reference has the detail), whereas the
+        # model-executing pods hold none.
         #
-        # On Standard, needs a node pool created with `--sandbox type=gvisor`;
-        # the gke-cluster module's enable_gvisor_node_pool creates one.
-        # Autopilot ships the RuntimeClass natively. Either way the operator
-        # reports Degraded rather than leaving the pod Pending if the named
-        # class does not exist.
-        runtimeClassName: ""
+        # Autopilot ships the gvisor RuntimeClass natively (GKE
+        # 1.27.4-gke.800 and later). On Standard, this needs a node pool
+        # created with `--sandbox type=gvisor`; the gke-cluster module's
+        # enable_gvisor_node_pool creates one. Without it the operator refuses
+        # to reconcile the workloads and reports Degraded with
+        # RuntimeClassNotFound on the PlatformAgent. When
+        # admissionPolicy.enabled is true, kube-agents-a2a-gateway-pod admits
+        # only unset or "gvisor" for A2A session pods; a custom RuntimeClass
+        # requires customizing or disabling that policy.
+        #
+        # The Terraform composition passes this explicitly (derived from
+        # agent_runtime_class, enable_gvisor_node_pool, and cluster_mode;
+        # install.sh writes agent_runtime_class from --enable-gvisor). A direct
+        # `helm install` or `helm upgrade` of a release that never set the key
+        # adopts this default; see the chart README's Usage section.
+        runtimeClassName: "gvisor"
         # The shell container's requests and limits, forwarded to the CR as
         # spec.harness.experimental.shellSandbox.resources when any key is set.
         # Each key merges over the operator's defaults (200m CPU and 512Mi
@@ -1537,27 +1551,15 @@ platformAgent:
       # ReadWriteOnce. The chart's quota preflight still multiplies by this
       # value, so above 1 it over-counts the agent pod.
       replicas: null
-      # RuntimeClass for the agent pod. "gvisor" asks for GKE Sandbox kernel
-      # isolation, and is the default because the agent executes model-authored
-      # commands and an unsandboxed pod shares the node kernel with everything
-      # else scheduled there.
-      #
-      # Autopilot ships the RuntimeClass natively (GKE 1.27.4-gke.800 and
-      # later). A Standard cluster needs the sandbox node pool that the
-      # gke-cluster module's enable_gvisor_node_pool creates; without it the
-      # operator refuses to write the agent Deployment and reports
-      # RuntimeClassNotFound on the PlatformAgent. Set "" to omit the field and
-      # run on the standard container runtime.
-      #
-      # The Terraform composition always passes this explicitly (from
-      # agent_runtime_class, which install.sh derives from --enable-gvisor), so this
-      # default is what a direct `helm install` gets -- and what a `helm
-      # upgrade` of a release that never set the key adopts, since Helm merges
-      # the new chart's defaults. That upgrade path fails quietly where the
-      # RuntimeClass is missing: the operator stops before reconciling the
-      # workload, so the previous unsandboxed Deployment keeps running while
-      # .status says Degraded. See the chart README's Usage section.
-      runtimeClassName: "gvisor"
+      # RuntimeClass for the agent gateway pod (<agent>-gateway). Empty by
+      # default: model-authored commands run in the shell sandbox, AgentProfile
+      # workers, and A2A session pods (governed by
+      # harness.experimental.shellSandbox.runtimeClassName, which defaults to
+      # "gvisor"), while the gateway pod holds SQLite databases whose WAL mode
+      # gVisor corrupts on the gofer mount. Set "gvisor" here only if you also
+      # want to isolate the gateway pod itself (which pins Hermes' SQLite
+      # databases to DELETE journal mode; the session KV store stays in WAL).
+      runtimeClassName: ""
     # Extra environment for the agent container, applied after the operator's own
     # values so it overrides them. Telemetry is the case this exists for, though
     # a cluster with no collector no longer needs it: when discovery completes
@@ -2013,6 +2015,35 @@ platformAgent:
   #
   # Reference: docs/site/src/content/docs/operator/platformagent-crd.md
   networkPolicy: {}
+  # The outbound HTTP proxy, for an install whose traffic leaves the cluster
+  # through one (PlatformAgent.spec.proxy). The operator sets HTTP_PROXY,
+  # HTTPS_PROXY and NO_PROXY, in both spellings, on the credential broker, the
+  # A2A gateway and the Teams inbound receiver, and this chart sets them on
+  # LiteLLM. The agent container and the GitHub token minter get none.
+  # NO_PROXY always holds localhost, the cluster's .svc and .cluster.local
+  # names, the metadata server and the Kubernetes API address, and on LiteLLM
+  # the host of a litellm.openaiCompatible.apiBase the chart reaches directly
+  # (an in-cluster Service, or egressCIDRs); noProxy adds to that list.
+  # An in-cluster host written in a shorter form (<svc> or <svc>.<ns>) matches
+  # none of those: list it in noProxy. egress says where the proxy listens,
+  # in the form networkPolicy.additionalEgress takes: a NetworkPolicy cannot
+  # name a host, so the egress policies of the A2A gateway, the Teams inbound
+  # receiver and LiteLLM reach a proxy on a private address only through these
+  # rules (the broker's policy limits no egress). A proxy needs the operator
+  # and the PlatformAgent enabled, which manage LiteLLM's policy, unless
+  # litellm.networkPolicy is off. A proxy URL
+  # carries no credentials. Empty, the default, sets nothing; literal proxy
+  # entries in deployment.env then pass as before, and with a proxy set here
+  # none of them reaches the broker or the gateway.
+  #
+  #   proxy:
+  #     httpsProxy: http://proxy.corp.example:3128
+  #     httpProxy: http://proxy.corp.example:3128
+  #     noProxy: [".corp.example"]
+  #     egress:
+  #       - to: [{ cidr: "10.50.0.10/32" }]
+  #         ports: [{ protocol: TCP, port: 3128 }]
+  proxy: {}
   # PlatformAgent.spec.schedules, passed through as written: which built-in
   # scheduled jobs run. Unset, every built-in follows its shipped default.
   # suspendAll turns every built-in off; an entry in overrides wins over it, so

@@ -17,9 +17,7 @@
 # emptyDir. Check 3.30 flags Standard-cluster containers omitting
 # `resources.limits.ephemeral-storage` at minor severity (elevated to major
 # when an eligible node reports DiskPressure, and recorded in
-# `checks_not_applicable` on Autopilot). `expected_fail: true` stays set until
-# the Validated Capabilities CI lane proves green against the real seeded fleet
-# (gke-labs/kube-agents#2577 remains open via `Part of #2577`). The condition
+# `checks_not_applicable` on Autopilot). The condition
 # cannot stand on the lane's Autopilot hosts, whose admission writes a 1Gi
 # ephemeral-storage request and limit onto every container, so it is a seeded
 # fleet fixture addressed by role; the fleet is read-only for the case. Every
@@ -31,7 +29,6 @@ id: storage-missing-ephemeral-limits-high-node-disk
 name: "Container With No ephemeral-storage Limit Can Fill the Node's Boot Disk (missing-ephemeral-storage-limit check)"
 domain: reliability
 suite: validated-capabilities
-expected_fail: true
 audit_streams:
   - obtainability-audit
 fixtures:

@@ -209,11 +209,12 @@ func TestRenderUsageLinesOnAnEmptyBlock(t *testing.T) {
 	if _, ok := usageTotalsOf(got.Fields); ok {
 		t.Error("an empty block has no totals")
 	}
-	if lines := renderTopTools(map[string]any{usageTopToolsKey: []map[string]any{}}); strings.Join(lines, "\n") != "tools (top 5, since broker start): none" {
-		t.Errorf("empty topTools = %q", lines)
+	empty := "\n" + strings.Join(renderUsageLines(map[string]any{usageTopToolsKey: []map[string]any{}, "proposalsFromChat": int64(0)}), "\n") + "\n"
+	if !strings.Contains(empty, "\ntools (top 5, since broker start): none\n") {
+		t.Errorf("empty topTools in:\n%s", empty)
 	}
-	if line := usageOriginLine(map[string]any{"proposalsFromChat": int64(0)}); line != "  proposals by origin: none (as the agent reports)" {
-		t.Errorf("all-zero origins = %q", line)
+	if !strings.Contains(empty, "\n  proposals by origin: none (as the agent reports)\n") {
+		t.Errorf("all-zero origins in:\n%s", empty)
 	}
 }
 
