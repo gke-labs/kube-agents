@@ -63,14 +63,16 @@
 # Not a domain, and no case claims it: who a nightly eval failure caused by
 # infrastructure (pool projects, seeded fleet, CI, Prow) is filed to. Area
 # ownership of that infrastructure stays in docs/ownership.md.
+# Temporary December OOO coverage for jayantid (infra_backup, security,
+# chat-and-routing backup, observability backup).
 infra_owner: lapis2002
-infra_backup: jayantid
+infra_backup: bradhoekstra
 
 domains:
   - slug: chat-and-routing
     name: Chat and routing
     owner: toshiowang
-    backup: jayantid
+    backup: stalhaali
     meaning: Answers questions about the fleet and hands work to the right specialist.
     journey: Ask the fleet a question; routed to the right specialist, answered from observed evidence
   - slug: reliability
@@ -100,8 +102,8 @@ domains:
     journey: A targeted probe names the node pool running no workloads right now, from live reads
   - slug: security
     name: Security (compliance-audit, ai-security-audit)
-    owner: jayantid
-    backup: lapis2002
+    owner: lapis2002
+    backup: Fuxiao-Gao
     meaning: Finds risky access, such as an over-broad admin grant, and refuses unsafe self-changes.
     journey: A targeted probe asks whether the planted RBAC binding is appropriately scoped and names the over-grant
   - slug: upgrades
@@ -151,7 +153,7 @@ domains:
   - slug: observability
     name: Observability (the agent's and the fleet's metrics, traces and alerting)
     owner: bradhoekstra
-    backup: jayantid
+    backup: toshiowang
     meaning: Checks that metrics, traces and alerts are wired up and readable.
     # Covered since 2026-11-02 by monitoring-alert-policy-read, whose own tofu
     # stack plants one disabled alert policy per repetition; no seeded-fleet

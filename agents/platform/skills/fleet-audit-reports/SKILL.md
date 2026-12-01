@@ -13,10 +13,10 @@ owns both ends of that lifecycle.
 ## The store
 
 `/opt/data/fleet-audit/reports/<audit-id>/<owner>/<name>/`, one directory per stream and GitOps
-repository. With `FLEET_AUDIT_REPORT_STORE=broker` (the operator sets it on the shell sandbox and on profile
-workers), the same store is read through the credential broker instead, and the local directory
-holds only what was there before the switch; `report_query.py` reads whichever is in use and says which
-on stderr. A run publishes to the `role: gitops` repository, or to the repository a person gave
+repository. The install chooses where the store is kept, and on a current install that's the store
+the credential broker serves: `report_query.py` reads whichever store the install uses and says
+which on stderr, so there's nothing to set. The local directory holds only what was there before
+the switch. A run publishes to the `role: gitops` repository, or to the repository a person gave
 with `--repo`, so a stream can have more than one directory. A run with no repository to publish
 to uses `no_forge/local`:
 
