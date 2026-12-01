@@ -32,9 +32,12 @@ the third was found late, in code two earlier reviews had already passed.
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 import shlex
+import tempfile
 import unittest
+from pathlib import Path
 
 from . import _harness as h
 from ._harness import command_policy
@@ -166,6 +169,56 @@ class TheCheckerAndTheExecutorSeeTheSameArgv(unittest.TestCase):
                     f"the verdict for {flag} depends on where it sits: {verdicts}",
                 )
                 self.assertNotIn("", set(verdicts.values()))
+
+
+class AHelpFlagMeansTheSameThingToBothLayers(unittest.TestCase):
+    """The exclusion checks and the policy gate both decide if an argv is a help query.
+
+    A help query reads nothing, so the exclusion checks of a gcloud metadata
+    read (cluster_metadata_scope) let it pass. The policy gate has its own
+    reader of the flag (command_policy._gcloud_asks_for_help): a help flag is
+    help when it is bare or valued true. Two readers over one argv are the
+    class by definition, so the exclusion checks ask the gate's reader.
+    """
+
+    EXCLUDED = {"projectId": "proj-a", "location": "us-central1", "clusterName": "scratch"}
+    CLAUSE = 'NOT resource.labels.cluster_name=~"^(scratch)$"'
+    NOT_HELP = ("--help=false", "--help=", "-h=0")
+    HELP = ("--help", "-h", "--help=true", "--help=1")
+
+    def test_D15_the_two_layers_agree_on_a_help_flag(self) -> None:
+        """The exclusion checks step aside for exactly the argv that the gate reads as help."""
+        scope = {"present": True, "projects": ["proj-a"], "exclude": {"projects": [], "clusters": [self.EXCLUDED]}}
+        scoped = h.cluster_metadata_scope
+        with tempfile.TemporaryDirectory() as directory:
+            scope_file = Path(directory) / "scope.json"
+            scope_file.write_text(json.dumps(scope), encoding="utf-8")
+            exclusions = h.scope_exclude.Exclusions(
+                path=lambda: str(scope_file), holds=h.scope_exclude.Holds(path=lambda: ""),
+            )
+            for flag in self.NOT_HELP:
+                with self.subTest(flag=flag):
+                    self.assertFalse(command_policy._gcloud_asks_for_help(["gcloud", "logging", "read", flag]))
+                    read = scoped.scoped_argv(["gcloud", "logging", "read", flag, "severity>=ERROR"], exclusions)
+                    self.assertIn(f"(\nseverity>=ERROR\n) AND {self.CLAUSE}", read)
+                    with self.assertRaises(h.scope_exclude.ExcludedCluster):
+                        scoped.check_cluster_reads([
+                            "gcloud", "container", "clusters", "describe", "scratch", flag,
+                            "--location=us-central1", "--project=proj-a",
+                        ], exclusions)
+                    listing = ["gcloud", "container", "clusters", "list", flag]
+                    self.assertNotEqual(listing, scoped.scoped_listing_argv(listing, exclusions))
+            for flag in self.HELP:
+                with self.subTest(flag=flag):
+                    query = ["gcloud", "logging", "read", flag, "severity>=ERROR"]
+                    self.assertTrue(command_policy._gcloud_asks_for_help(query))
+                    self.assertEqual(query, scoped.scoped_argv(query, exclusions))
+                    scoped.check_cluster_reads([
+                        "gcloud", "container", "clusters", "describe", "scratch", flag,
+                        "--location=us-central1", "--project=proj-a",
+                    ], exclusions)
+                    listing = ["gcloud", "container", "clusters", "list", flag]
+                    self.assertEqual(listing, scoped.scoped_listing_argv(listing, exclusions))
 
 
 class ACIDRMeansTheSameThingToBothSides(unittest.TestCase):

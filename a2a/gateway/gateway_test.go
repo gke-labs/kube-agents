@@ -1168,6 +1168,7 @@ func TestStaleActiveTaskHealsInsteadOfSteering(t *testing.T) {
 		}
 		return false
 	})
+	waitIdle(t, r, conv)
 
 	// Fake the relay having missed the terminal: restore ActiveTask in KV,
 	// the exact state a transient KV failure on the final event leaves.
@@ -3945,5 +3946,27 @@ func TestPollUntilTimeoutForReadsEnvOverride(t *testing.T) {
 		if got := pollUntilTimeoutFor(); got != pollUntilTimeout {
 			t.Fatalf("pollUntilTimeoutFor() with %q = %v, want default %v", bad, got, pollUntilTimeout)
 		}
+	}
+}
+
+// The authority block the gateway writes today carries its own top-level
+// requester (AuthorityRequester), another shape from the run claims, which
+// live under runClaims (#5624, Track 7 piece 2a). The dispatcher's reader
+// must read today's blocks as carrying no run claims, not refuse them.
+func TestTodaysAuthorityBlockReadsAsNoRunClaims(t *testing.T) {
+	ps := NewPseudonymizer([]byte("salt"))
+	pm := &PrincipalMap{m: map[string]string{"1001": "test:bnaylor"}}
+	auth := BuildAuthority(ps, pm.Resolve, "test:bnaylor", "discord", "1001", "principal-map",
+		"discord:g/x", "group", []string{"1001"}, true)
+	raw := auth.Render(&capability.Ref{Key: "root.t", Revision: 1})
+	if !strings.Contains(string(raw), `"requester"`) {
+		t.Fatalf("the block carries no top-level requester, so this test no longer pins the clash: %s", raw)
+	}
+	claims, err := capability.RunClaimsFromAuthority(raw)
+	if err != nil {
+		t.Fatalf("today's authority block was refused as run claims: %v", err)
+	}
+	if claims.Requester != nil || claims.Interactive || claims.ScheduledRun != nil {
+		t.Fatalf("today's authority block read as run claims %+v, want none", claims)
 	}
 }

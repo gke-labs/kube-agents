@@ -432,6 +432,13 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
+    # Fixture planted in bench/tf/fleet/main.tf (#2587); parked until the
+    # postsubmit fleet reconcile applies health-check-shadowed-partial across
+    # the pool projects, after which a follow-up moves it to nightly-cases.txt.
+    "networking-health-check-shadowed-partial": (
+        "#2587: needs health-check-shadowed-partial (firewall/hc-narrow-*, firewall/hc-partial-*, "
+        "the world-open VM's hc-narrow tag) applied to every pool project by the postsubmit fleet reconcile"
+    ),
     # Needs a Standard Linux node pool created with kubeletConfig.cpuCfsQuota=false
     # hosting pods with resources.limits.cpu (#2799); drift-pool-outlier in
     # bench/tf/fleet/fixtures.json had to switch from cpuCfsQuota=false to
@@ -902,6 +909,10 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # This repository, agent-pod- and cluster-reading: the namespace names the
     # burst whose admitted alerts must each have started a triage turn.
     "triage_starts": ("namespace",),
+    # This repository, reading kube-proxy's audit records on the agent's own
+    # install: `expect` says whether a matching record must be there or must
+    # not. The verifier's model requires it, and a field of the record beside it.
+    "kube_proxy_audit": ("expect",),
 }
 
 # Check types that read live cluster state. A case using one is asserting on

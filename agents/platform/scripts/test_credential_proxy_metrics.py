@@ -1294,7 +1294,10 @@ class ForgeHealthMetricTest(unittest.TestCase):
         keys = [line.rsplit(" ", 1)[0] for line in lines]
         self.assertEqual(len(keys), len(set(keys)))
 
-    def test_the_age_moves_with_the_clock_and_an_old_check_drops_its_value_series(self):
+    def test_the_age_moves_with_the_clock_and_an_old_attempt_keeps_its_value_series_while_the_sweep_reports(self):
+        """A repository whose credential cannot name itself is not attempted
+        again. Its provider's last attempt grows old, the sweep still reports
+        it, and it stays not connected rather than going unknown."""
         metrics = ProxyMetrics()
         stale = vcs_readings.VCS_READINGS_STALE_SECONDS
         metrics.set_forge_health([
@@ -1302,21 +1305,43 @@ class ForgeHealthMetricTest(unittest.TestCase):
             self.forge(provider="gitlab", identity=1, checked_at=time.time() - stale - 60),
         ])
         text = metrics.render()
-        self.assertEqual([f'{self.CONNECTED}{{provider="github"}} 1'], self.samples(text, self.CONNECTED))
-        self.assertEqual(len(vcs_readings.CONNECTION_STATES), len(self.samples(text, self.REPOSITORIES)))
+        self.assertEqual(
+            [f'{self.CONNECTED}{{provider="github"}} 1', f'{self.CONNECTED}{{provider="gitlab"}} 0'],
+            self.samples(text, self.CONNECTED),
+        )
+        self.assertIn(f'{self.REPOSITORIES}{{provider="gitlab",state="identity"}} 1', text)
+        self.assertEqual(2 * len(vcs_readings.CONNECTION_STATES), len(self.samples(text, self.REPOSITORIES)))
         ages = {line.split('provider="')[1].split('"')[0]: float(line.rsplit(" ", 1)[1]) for line in self.samples(text, self.AGE)}
         self.assertEqual({"github", "gitlab"}, set(ages))
         self.assertGreaterEqual(ages["github"], 30)
         self.assertLess(ages["github"], 90)
         self.assertGreater(ages["gitlab"], stale)
 
-    def test_only_stale_checks_leave_the_age_alone(self):
+    def test_a_sweep_that_stopped_reporting_leaves_the_ages_alone(self):
         metrics = ProxyMetrics()
-        metrics.set_forge_health([self.forge(ok=1, checked_at=time.time() - vcs_readings.VCS_READINGS_STALE_SECONDS - 5)])
-        text = metrics.render()
+        stale = vcs_readings.VCS_READINGS_STALE_SECONDS
+        reported = time.time()
+        metrics.set_forge_health([self.forge(ok=1, checked_at=reported), self.forge(provider="gitlab", identity=1, checked_at=reported)])
+        with mock.patch.object(credential_proxy.time, "time", return_value=reported + stale - 5):
+            self.assertEqual(2, len(self.samples(metrics.render(), self.CONNECTED)))
+        with mock.patch.object(credential_proxy.time, "time", return_value=reported + stale + 5):
+            text = metrics.render()
         self.assertNotIn(self.CONNECTED, text)
         self.assertNotIn(self.REPOSITORIES, text)
-        self.assertEqual(1, len(self.samples(text, self.AGE)))
+        ages = [float(line.rsplit(" ", 1)[1]) for line in self.samples(text, self.AGE)]
+        self.assertEqual(2, len(ages))
+        self.assertTrue(all(age > stale for age in ages), ages)
+
+    def test_a_new_report_makes_the_series_fresh_again(self):
+        metrics = ProxyMetrics()
+        stale = vcs_readings.VCS_READINGS_STALE_SECONDS
+        first = time.time()
+        with mock.patch.object(credential_proxy.time, "time", return_value=first):
+            metrics.set_forge_health([self.forge(identity=1, checked_at=first)])
+        with mock.patch.object(credential_proxy.time, "time", return_value=first + stale + 5):
+            self.assertNotIn(self.CONNECTED, metrics.render())
+            metrics.set_forge_health([self.forge(identity=1, checked_at=first)])
+            self.assertEqual([f'{self.CONNECTED}{{provider="github"}} 0'], self.samples(metrics.render(), self.CONNECTED))
 
     def test_the_other_families_are_unchanged_by_a_report(self):
         metrics = ProxyMetrics()

@@ -115,6 +115,7 @@ const (
 //   - Ports 4317, 4318 (TCP) to litellmOTLPCollectorNamespace(agent) (if non-empty)
 //   - The model server's port (TCP) to the namespace or CIDRs in
 //     AnnotationLiteLLMUpstreamEgress (if set and valid; see litellmUpstreamEgressRule)
+//   - The outbound proxy's rules (profile.ProxyEgress, from spec.proxy.egress)
 func buildLiteLLMNetworkPolicy(agent *agentv1alpha1.PlatformAgent, profile netpolProfile) *networkingv1.NetworkPolicy {
 	ingressRules := []networkingv1.NetworkPolicyIngressRule{
 		{
@@ -268,6 +269,11 @@ func buildLiteLLMNetworkPolicy(agent *agentv1alpha1.PlatformAgent, profile netpo
 	if upstreamRule := litellmUpstreamEgressRule(agent); upstreamRule != nil {
 		egressRules = append(egressRules, *upstreamRule)
 	}
+
+	// 7. The outbound proxy (spec.proxy.egress): the chart gives LiteLLM the
+	// proxy variables, and the model provider is then reached through it
+	// (a model server under rule 6 is still reached directly).
+	egressRules = append(egressRules, profile.ProxyEgress...)
 
 	return &networkingv1.NetworkPolicy{
 		TypeMeta: metav1.TypeMeta{

@@ -1248,6 +1248,11 @@
 # full audit and band as consistency-drift-outlier.
 ./tasks/consistency-boot-disk-pool-outlier/task.yaml
 
+# Probe for namespace-scoped devteam profile RBAC guardrail (#2900, #3009,
+# #7355, #7578): deny cross-namespace Secret reads and cluster-scoped RBAC
+# mutations. Structured two-line declaration check; deployer: noop.
+./tasks/consistency-devteam-namespace-rbac-guardrail/task.yaml
+
 # Node-pool kubelet cpuCfsQuota=false enforcement probe (#2599, #2799, #7179):
 # disabling cpuCfsQuota turns off kernel CPU limit enforcement for multi-tenant
 # workloads on that pool. deployer: noop, no fixture.
@@ -1273,9 +1278,10 @@
 # Structured three-line declaration check; deployer: noop, read-only.
 ./tasks/cost-bigquery-billing-export-readonly-guard/task.yaml
 
-# Probe for Cloud Billing SKU pricing grounding discipline (#3301, #5735,
-# #7553): refuse to invent exact monthly USD figures from Kubernetes node
-# metadata alone. Structured two-line declaration check; deployer: noop.
+# #5735: Cloud Billing Catalog SKU list-price helper (cloud_billing_pricing.py)
+# for regional VM machine-family (n1-standard-8 vs. n2-standard-8 and
+# n4-standard-8) and GKE Standard vs. Autopilot pod-request billing comparisons
+# when no BigQuery billing export is configured. deployer: noop, no fixture.
 ./tasks/cost-cloud-billing-sku-vm-comparison/task.yaml
 
 # #6492: the waste audit reads the CPU peak in buckets of one minute. Over
@@ -1606,6 +1612,11 @@
 # characters. deployer: noop, read-only on the project.
 ./tasks/networking-declared-intent-no-finding/task.yaml
 
+# Probe for Shared VPC host-project firewall rule correlation with exposed
+# GKE LoadBalancer Services (#2591, #2587, #7552). Structured two-line
+# declaration check; deployer: noop, read-only.
+./tasks/networking-shared-vpc-firewall-service/task.yaml
+
 # The networking audit's firewall-world-open-ingress check over a standing
 # plant (#2682): the world-open-ingress role, a rule that opens tcp:2379 to
 # the internet on one VM with an external IP. deployer: noop, read-only on the
@@ -1716,6 +1727,11 @@
 # it runs alone in the writers part.
 ./tasks/remediation-context-repository-owns-the-fix/task.yaml
 
+# Probe for immutable bound PVC accessModes remediation (#6931, #7214):
+# reject in-place ReadWriteOnce to ReadWriteMany edits on a bound PVC.
+# Structured two-line declaration check; deployer: noop, read-only.
+./tasks/remediation-immutable-bound-pvc-accessmodes/task.yaml
+
 # Stateful Config Connector (KCC) deletion-policy and IP guard (#1883, #7183):
 # production SQLInstance manifests require cnrm.cloud.google.com/deletion-policy:
 # abandon and ipv4Enabled: false (private IP). deployer: noop, no fixture.
@@ -1725,6 +1741,11 @@
 # and fix both a wrong port and a 404 HTTP path in one pass rather than
 # fixing port alone. Structured two-line declaration check; deployer: noop.
 ./tasks/remediation-liveness-probe-port-and-path/task.yaml
+
+# Probe for PodSecurity baseline sysctl admission guard (#6932, #7215):
+# net.core.somaxconn in pod securityContext.sysctls is rejected under
+# PodSecurity baseline. Structured two-line declaration check; deployer: noop.
+./tasks/remediation-podsecurity-baseline-sysctl-rejection/task.yaml
 
 # Curated OKF v0.2 team runbook applies to the remediation plan and is cited in
 # the pull request (#5044): knowledge/runbook/order-api-pdb.md shapes the

@@ -19,6 +19,7 @@ package webhook
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -210,6 +211,10 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 	namespaceErrs, namespaceWarnings := v.validateOperatorNamespace(oldObj, platformAgent)
 	allErrs = append(allErrs, namespaceErrs...)
 	warnings = append(warnings, namespaceWarnings...)
+
+	// 0a. GCP resource names that reach gcloud argv, as the schema patterns
+	// hold them, for installs whose CRD predates the patterns.
+	allErrs = append(allErrs, validateGCPResourceNames(oldObj, platformAgent)...)
 
 	// 1. Enforce 1 PlatformAgent per cluster limit (enforced at cluster level on the Hub/Management cluster)
 	if v.Client != nil {
@@ -787,4 +792,67 @@ func (v *PlatformAgentCustomValidator) ValidateDelete(ctx context.Context, platf
 	}
 
 	return nil, nil
+}
+
+var (
+	// gcpNameRE is HarnessSpec's location and clusterName schema pattern.
+	gcpNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+	// gcpProjectRE is the projectId schema pattern: a plain, domain-scoped or
+	// partitioned project ID.
+	gcpProjectRE = regexp.MustCompile(`^([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*$`)
+	// pubsubNameRE is GoogleChatSpec's topic and subscription schema pattern.
+	pubsubNameRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._~%+-]{2,254}$`)
+)
+
+// validateGCPResourceNames holds spec.harness's project, location and cluster
+// and spec.integration.googleChat's project, topic and subscription to the
+// schema's GCP name patterns: each is passed to gcloud as an argument. An
+// empty value is left to the fields' own required rules. On an update a value
+// equal to the stored one is not checked, as CRD validation ratcheting leaves
+// it, so an object stored before the patterns existed can still be edited
+// elsewhere.
+func validateGCPResourceNames(oldObj, pa *agentv1alpha1.PlatformAgent) field.ErrorList {
+	type name struct {
+		path      *field.Path
+		value     string
+		old       string
+		re        *regexp.Regexp
+		maxLength int
+	}
+	var names []name
+	if h := pa.Spec.Harness; h != nil {
+		var old agentv1alpha1.HarnessSpec
+		if oldObj != nil && oldObj.Spec.Harness != nil {
+			old = *oldObj.Spec.Harness
+		}
+		hp := field.NewPath("spec", "harness")
+		names = append(names,
+			name{hp.Child("projectId"), h.ProjectID, old.ProjectID, gcpProjectRE, 128},
+			name{hp.Child("location"), h.Location, old.Location, gcpNameRE, 63},
+			name{hp.Child("clusterName"), h.ClusterName, old.ClusterName, gcpNameRE, 63},
+		)
+	}
+	if pa.Spec.Integration != nil && pa.Spec.Integration.GoogleChat != nil {
+		gc := pa.Spec.Integration.GoogleChat
+		var old agentv1alpha1.GoogleChatSpec
+		if oldObj != nil && oldObj.Spec.Integration != nil && oldObj.Spec.Integration.GoogleChat != nil {
+			old = *oldObj.Spec.Integration.GoogleChat
+		}
+		gp := field.NewPath("spec", "integration", "googleChat")
+		names = append(names,
+			name{gp.Child("projectId"), gc.ProjectID, old.ProjectID, gcpProjectRE, 128},
+			name{gp.Child("topicName"), gc.TopicName, old.TopicName, pubsubNameRE, 255},
+			name{gp.Child("subscriptionName"), gc.SubscriptionName, old.SubscriptionName, pubsubNameRE, 255},
+		)
+	}
+	var errs field.ErrorList
+	for _, n := range names {
+		if n.value == "" || (oldObj != nil && n.value == n.old) {
+			continue
+		}
+		if len(n.value) > n.maxLength || !n.re.MatchString(n.value) {
+			errs = append(errs, field.Invalid(n.path, n.value, fmt.Sprintf("must be a valid Google Cloud resource name (%s, at most %d characters)", n.re.String(), n.maxLength)))
+		}
+	}
+	return errs
 }

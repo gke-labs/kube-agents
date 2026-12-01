@@ -477,7 +477,7 @@ each.
 
 **Feedback summary.** The field list lives in two mirrored copies, `USAGE_COUNTERS` in
 `agents/platform/scripts/feedback_summary.py` behind `scripts/feedback-summary.sh`, and
-`usageSummaryCounters` in `a2a/gateway/feedback_summary.go` behind the gateway's `/feedback
+`usageSummaryCounters` in `a2a/lib/feedbacksummary/summary.go` behind the gateway's `/feedback
 summary`. Both print `remediationsMergedTotal` and keep doing so; both add `proposalsAuthored`,
 `remediationsOpen`, `remediationsClosedUnmergedTotal`, `proposalHumanTouches` and `proposalsMergedUntouched` so the one block
 answers the three questions. The wording in the block says "as the forge reports" for those lines, and a field with
