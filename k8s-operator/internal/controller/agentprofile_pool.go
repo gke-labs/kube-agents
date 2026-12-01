@@ -192,7 +192,9 @@ func profileWorkerGitopsStateData(src map[string]string) map[string]string {
 				out[key] = clean
 			}
 		case gitopsStateGitHubHostKey:
-			if h := strings.TrimSpace(v); h == "" || profileWorkerGitHubHostRE.MatchString(h) {
+			// Tested as the reader tests it, lowercased; copied as written,
+			// since the reader lowercases it itself.
+			if h := strings.ToLower(strings.TrimSpace(v)); h == "" || profileWorkerGitHubHostRE.MatchString(h) {
 				out[key] = v
 			}
 		}
@@ -297,6 +299,15 @@ func profileWorkerRepoEntry(raw json.RawMessage) (map[string]string, bool) {
 		var v string
 		if r, ok := obj[k]; ok && json.Unmarshal(r, &v) == nil {
 			e[k] = v
+		}
+	}
+	if _, ok := obj["ref"]; ok {
+		if _, isString := e["ref"]; !isString {
+			// A ref that isn't a string (123, false, {}) is one the reader
+			// refuses, and the declared-intent search then skips the
+			// repository. Left out, it would read as no pin and the worker
+			// would search the default branch; "" is refused the same way.
+			e["ref"] = ""
 		}
 	}
 	if u, ok := e["url"]; ok {

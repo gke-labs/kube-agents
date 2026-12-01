@@ -236,6 +236,8 @@ func TestProfileWorkerRepoListCutsOnlyTheUserinfo(t *testing.T) {
 		"non-object entry left out":          {`[1,"https://tok@github.com/x/y",{"type":"github","url":"github.com/acme/apps"}]`, `[{"type":"github","url":"github.com/acme/apps"}]`},
 		"unusable entry kept for the reader": {`[{"type":"github"},{"type":"github","url":123}]`, `[{"type":"github"},{"type":"github"}]`},
 		"trimmed, then userinfo cut":         {`[{"type":"github","url":" https://tok@github.com/acme/infra"}]`, `[{"type":"github","url":"https://github.com/acme/infra"}]`},
+		"non-string ref kept, refused":       {`[{"type":"github","url":"github.com/acme/docs","ref":123},{"type":"github","url":"github.com/acme/wiki","ref":{}}]`, `[{"ref":"","type":"github","url":"github.com/acme/docs"},{"ref":"","type":"github","url":"github.com/acme/wiki"}]`},
+		"null ref":                           {`[{"type":"github","url":"github.com/acme/docs","ref":null}]`, `[{"ref":"","type":"github","url":"github.com/acme/docs"}]`},
 		"empty list":                         {`[]`, `[]`},
 		"empty value":                        {``, ``},
 	} {
@@ -282,6 +284,9 @@ func TestProfileWorkerRepoListCutsOnlyTheUserinfo(t *testing.T) {
 	}
 	if got, ok := profileWorkerGitOpsRepo("acme/infra"); !ok || got != "acme/infra" {
 		t.Errorf("a bare gitops_repo = %q, %v", got, ok)
+	}
+	if got := profileWorkerGitopsStateData(map[string]string{gitopsStateGitHubHostKey: "GHE.Example.com"}); got[gitopsStateGitHubHostKey] != "GHE.Example.com" {
+		t.Errorf("a mixed-case github_host, which the reader lowercases and takes, copies %v", got)
 	}
 	if got := profileWorkerGitopsStateData(map[string]string{gitopsStateGitHubHostKey: "--flags-file=/x"}); len(got) != 0 {
 		t.Errorf("a github_host that isn't a hostname copies %v", got)
