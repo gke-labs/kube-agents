@@ -126,6 +126,7 @@ SOURCES: dict[str, Source] = {
         "agents/platform/scripts/credential_proxy.py",
         (
             "ALLOWED_EXECUTABLES",
+            "def withhold_own_logs(",
             "GIT_MUTATING_SUBCOMMANDS",
             "def read_only_enforced(",
             "def _sanitize_for_logging(",

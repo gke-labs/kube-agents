@@ -10106,6 +10106,8 @@ FIRST_RUN_AUDIT_CHECKS: dict[str, tuple[str, ...]] = {
         "ingress-gateway-healthcheck-mismatch", "network-daemonset-missing-ccc-toleration",
         "image-pull-failing", "apiserver-configmap-lease-write-storm",
         "missing-ephemeral-storage-limit", "boot-disk-log-throughput",
+        "observability-agent-oom-or-crashloop",
+        "fluentbit-cpu-throttling-backpressure",
     ),
     "stockout-prevention": (
         "ccc-missing-fallbacks", "ccc-no-ondemand-floor", "ccc-large-vm-scarcity", "ccc-priority-starvation",

@@ -145,6 +145,8 @@ Once both hold, the Kubernetes API proxy (`kube-proxy`) admits the namespace on 
 
 The profile's ServiceAccounts live there too. While the namespace is missing, or doesn't carry the chart's markers, a profile renders no identity and withdraws its card, and `IdentityReady` says `ProfileNamespaceAbsent`.
 
+A profile task's log read leaves out the container logs of the profile namespace and of the agent's namespace. The broker adds a clause that drops them to the filter of a task's `gcloud logging read`, and refuses a read whose filter cannot take the clause. It refuses a task's `kubectl logs` in either namespace, and with `--all-namespaces`. Each refusal carries the rule `caller.profile-log-read`. The rule goes by the namespace's name, so a namespace with either name on another cluster that a task reads is left out too.
+
 The dispatcher, `<agent>-a2a-dispatcher`, reads the profiles' submissions and hands each to a ready worker. It is the only component that publishes directly to a profile task's supervisor subject, because the bus's config denies the A2A gateway each profile's by name. An install runs it by default; the chart's `operator.profileDispatcher.enabled: false` switches it off.
 
 Binding or removing a profile, or one finishing its drain, changes the bus's config, whether or not the dispatcher runs. Every bus server reloads it in place, on one server or three, without a restart or a roll, usually within a minute. The operator confirms the reload on each server separately. Session pods' bus connections drop and reconnect at the reload, within a second, and their tasks carry on.

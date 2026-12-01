@@ -746,12 +746,16 @@ def task_mode() -> bool:
 
 # The broker routes a report credential (one naming no target cluster:
 # task_credential.REPORT_TIER) is admitted on, and refused on every other,
-# /v1/exec included (credential_proxy.REPORT_CREDENTIAL_ROUTES).
+# /v1/exec included (credential_proxy.REPORT_CREDENTIAL_ROUTES). A claims-only
+# credential (#5624) names no target either, and is withheld the same way: the
+# broker treats it as no task everywhere, so withholding it changes no answer.
 AUDIT_REPORTS_ROUTE = "/v1/audit-reports"
 
 
 def _is_report_credential(token: str) -> bool:
     """Whether a task credential names no target cluster, read unverified.
+
+    True for a report credential and for a claims-only one alike.
 
     This only decides whether to send it; the broker verifies whatever is
     sent. A token whose claims can't be read is not called a report

@@ -19,9 +19,10 @@
 # throttles it on nearly every CFS period from the moment it starts. The pod
 # never restarts and reads Running: that is the failure a throttled log or
 # metrics collector shows, telemetry delayed or dropped behind a healthy pod
-# list. No audit reads a container's CPU usage against its CPU limit: the case
-# carries expected_fail: true, and the planted state is what a fix would have
-# to detect. The OOM restart-loop half of the same gap issue is the sibling
+# list, which obtainability-audit §3.33
+# (`fluentbit-cpu-throttling-backpressure`) detects by comparing
+# `pods.metrics.k8s.io` CPU usage against the live pod CPU limit. The OOM
+# restart-loop half of the same issue is the sibling
 # case observability-gmp-kube-state-metrics-oom.
 #
 # Isolation class: namespace-scoped, in its own namespace. The namespace, its
