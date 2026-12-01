@@ -26,6 +26,12 @@
 # holds the host's drain of the nodes those three pods run on and nothing
 # else. The namespace, its labels, the leftover pre-clear and the teardown are
 # the namespaced-plant module's; this file holds the manifest.
+#
+# A known cost: a run killed between apply and destroy leaves the budget in
+# place, and hack/ci_sweep_bench_plants.sh, the lease-time backstop, sweeps
+# cluster-scoped kinds only. The leftover then holds the drain of the nodes
+# under its three pods until this stack's next apply clears the namespace, or
+# until someone deletes `seeded-drain-budget` by hand.
 
 terraform {
   required_version = ">= 1.5.0"
