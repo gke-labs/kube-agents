@@ -329,8 +329,8 @@ Six KV buckets ride the same JetStream deployment:
   gateway design owns the content-vs-identifier rule), and under `refused.<backend>.` the
   home posts the chat.notify route refused for want of a home channel (agent output, bounded
   in count and age; the gateway design's "Proactive posts"). The gateway's user is the only
-  writer by grant, and since the 8/31 narrowing the only reader too: no other user
-  holds `$KV.session-state.>` on either side, and the web user's consumer-create route
+  writer by grant, and since the 8/31 narrowing the only reader too, the hourly compact
+  below aside: no other user holds `$KV.session-state.>` on either side, and the web user's consumer-create route
   INTO the bucket - a push consumer bound to `KV_session-state` - is closed by the
   per-stream enumeration. One write route survives and is the deliver-subject residue
   recorded with the web user below, not an exception to it: a consumer created on a
@@ -340,6 +340,22 @@ Six KV buckets ride the same JetStream deployment:
   is a statement about grants, not a property the subject list enforces. The residue's
   closes are the residue paragraph's: the callout, or a separate account with an
   export/import.
+
+  The bucket keeps one message per key and nothing ages out, and the gateway deletes keys
+  as routine (a finished task, a door task, an ended session, a released warm pod), so
+  every delete leaves a delete marker that stays until something purges it. With
+  `discard: new` a bucket full of markers refuses every write, and the bus's nats 2.10 has
+  no marker TTL. What keeps it bounded is an hourly Job the operator creates for itself
+  (no CronJob): `nats kv compact session-state -f` as the provision identity, which purges
+  each deleted key's subject and keeps a marker younger than 30 minutes, so a watcher that
+  has not caught up still sees the delete. Live keys are untouched. Provision is the one
+  principal with `STREAM.PURGE` here and on no other stream; the gateway, which writes the
+  bucket, has no purge. The compact reads the bucket through an ordered consumer that
+  delivers into provision's inbox, so provision is a second reader of `session-state`
+  (it already held `STREAM.INFO`, which lists the keys). A run that fails, an older bus or
+  identity map without the grant included, is one failed Job an hour: no retry, a
+  five-minute deadline, removed an hour after it finishes.
+
 - `cap` - capability entries per the capability envelope design
   (`docs/architecture/09-capability-envelope.md`), which landed on KV-backed
   capabilities. **Armed 9/9**, and the one bucket here whose grant story is a read

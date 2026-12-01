@@ -298,10 +298,20 @@ _CRED_PROXY_WORKLOAD_KEY = _workload_key(_KIND_DEPLOYMENT, _CRED_PROXY_WORKLOAD)
 _KUBE_PROXY_WORKLOAD_KEY = _workload_key(_KIND_DEPLOYMENT, _KUBE_PROXY_WORKLOAD)
 _GATEWAY_WORKLOAD_KEY = _workload_key(_KIND_DEPLOYMENT, _GATEWAY_WORKLOAD)
 
-# Pod-bearing workloads the footprint deliberately leaves out, and why. Empty: every
-# pod-bearing workload the golden renders is summed. An entry here excludes the workload
-# and everything in it, so it needs a reason the release does not pay for those pods.
-_IGNORED_WORKLOADS: dict[str, str] = {}
+# The hourly session-state compact Job, as the operator goldens name it (the hour its name
+# ends in is redacted there).
+_A2A_KV_COMPACT_WORKLOAD_KEY = _workload_key(_KIND_JOB, "platformagent-a2a-kv-compact-<UTC_HOUR>")
+
+# Pod-bearing workloads the footprint deliberately leaves out, and why. An entry here
+# excludes the workload and everything in it, so it needs a reason the release does not
+# pay for those pods.
+_IGNORED_WORKLOADS: dict[str, str] = {
+    _A2A_KV_COMPACT_WORKLOAD_KEY: (
+        "the provisioning Job's pod, run only once the current provisioning Job has"
+        " completed, so it takes the slot and requests that Job's finished pod no longer"
+        " holds; a quota refusal fails one hour's run and nothing else"
+    ),
+}
 
 # Containers inside the summed workloads that deliberately do not change the totals, and
 # why. A pod's effective request is max(largest init container, sum of the regular and

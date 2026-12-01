@@ -3194,7 +3194,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "c825e0fa8fe7db93",
+      "version": "a721a484d82f7b83",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3241,6 +3241,10 @@ data:
               "$JS.API.CONSUMER.INFO.TASKS.bridge-platform",
               "$JS.API.CONSUMER.CREATE.TASKS.bridge-platform",
               "$JS.API.CONSUMER.CREATE.TASKS.bridge-platform.>",
+              "$JS.API.CONSUMER.CREATE.KV_session-state.*.$KV.session-state.>",
+              "$JS.API.CONSUMER.DELETE.KV_session-state.*",
+              "$JS.FC.KV_session-state.>",
+              "$JS.API.STREAM.PURGE.KV_session-state",
               "_INBOX.provision.>"
             ],
             "subscribe": [
@@ -3417,7 +3421,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: c825e0fa8fe7db93
+    kubeagents.x-k8s.io/a2a-authmap-version: a721a484d82f7b83
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -5097,6 +5101,10 @@ spec:
             matchLabels:
               app.kubernetes.io/part-of: a2a-next
               kubeagents.x-k8s.io/a2a-component: provision
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: a2a-next
+              kubeagents.x-k8s.io/a2a-component: kv-compact
         - podSelector:
             matchLabels:
               app.kubernetes.io/part-of: a2a-next

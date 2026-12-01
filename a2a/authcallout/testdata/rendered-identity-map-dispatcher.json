@@ -1,5 +1,5 @@
 {
-  "version": "a5da0a0a7c01cca3",
+  "version": "f64ef77c00e68440",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -46,6 +46,10 @@
           "$JS.API.CONSUMER.INFO.TASKS.bridge-platform",
           "$JS.API.CONSUMER.CREATE.TASKS.bridge-platform",
           "$JS.API.CONSUMER.CREATE.TASKS.bridge-platform.>",
+          "$JS.API.CONSUMER.CREATE.KV_session-state.*.$KV.session-state.>",
+          "$JS.API.CONSUMER.DELETE.KV_session-state.*",
+          "$JS.FC.KV_session-state.>",
+          "$JS.API.STREAM.PURGE.KV_session-state",
           "_INBOX.provision.>"
         ],
         "subscribe": [
