@@ -68,7 +68,7 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Any
 
-from kube_agents_bench import chat_shape
+from kube_agents_bench import chat_shape, session_tools
 from kube_agents_bench.cases import ARGUMENTS_MIXED, ARGUMENTS_NEGATED, HARNESS_WRITTEN_ENTRIES, NOOP_DEPLOYER, CaseSpec
 from kube_agents_bench.fixture_drift import FIXTURE_DRIFT_LABEL
 from kube_agents_bench.forges import FORGE_SAFEGUARD_MARKER, FORGE_UNAVAILABLE_MARKER
@@ -297,6 +297,9 @@ INJECT_POST_EVENT = "inject.post"
 INJECT_EDIT_EVENT = "inject.edit"
 INJECT_ACTIVITY_EVENT = "a2a.activity"
 INJECT_ACTIVITY_LOSS_ARGS = ("dropped", "malformed", "input_truncated", "stale")
+#: The marker's count of the call entries written right after it
+#: (``inject_transport.ACTIVITY_CALLS_ARG``), duplicated like the rest.
+INJECT_ACTIVITY_CALLS_ARG = "calls"
 #: The transport's mark on a call entry whose executor sent no input
 #: (``inject_transport.ENTRY_INPUT_ABSENT_FIELD``, duplicated like the names
 #: above): its empty ``args`` say nothing about the arguments it was called
@@ -1107,12 +1110,21 @@ def _inject_trace_shown(trajectory: list[Any]) -> bool:
 def _inject_inputless_tools(trajectory: list[Any]) -> set[str]:
     """The tool names of the router's call entries the transport marked as
     sent with no input (:data:`INJECT_INPUT_ABSENT_FIELD`). A worker's
-    tagged entry (``agent`` set) is not the router's and is left out."""
-    return {
-        str(entry.get("name"))
-        for entry in trajectory
-        if isinstance(entry, dict) and entry.get(INJECT_INPUT_ABSENT_FIELD) is True and not entry.get("agent")
-    }
+    tagged entry (``agent`` set) is not the router's and is left out. A
+    session or profile pod's call adds its tool's name under the other
+    harness too, since the verifier reads it under either
+    (:mod:`kube_agents_bench.session_tools`)."""
+    inject = session_tools.is_inject_trajectory(trajectory)
+    names: set[str] = set()
+    for entry in trajectory:
+        if not (isinstance(entry, dict) and entry.get(INJECT_INPUT_ABSENT_FIELD) is True and not entry.get("agent")):
+            continue
+        name = str(entry.get("name"))
+        names.add(name)
+        other = session_tools.counterpart(name)
+        if other is not None and session_tools.is_worker_adapter_call(entry, inject):
+            names.add(other)
+    return names
 
 
 def _reads_inputless_call(tools: frozenset[str], inputless: set[str]) -> bool:
@@ -1163,6 +1175,24 @@ def _inputless_argument_checks(spec: CaseSpec, record: RunRecord) -> set[str]:
         elif _entry_failed(entry):
             out.add(name)
     return out
+
+
+def _inject_session_calls_present(trajectory: list[Any]) -> bool:
+    """Whether the trace holds a call the worker adapter published, a
+    session or profile pod's: one of the call entries the transport writes
+    right after each activity marker (as many as its ``calls``) that carries
+    no hermes-bridge origin (:mod:`kube_agents_bench.session_tools`)."""
+    for index, entry in enumerate(trajectory):
+        if not (isinstance(entry, dict) and entry.get("name") == INJECT_ACTIVITY_EVENT):
+            continue
+        args = entry.get("args")
+        count = args.get(INJECT_ACTIVITY_CALLS_ARG) if isinstance(args, dict) else None
+        if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
+            continue
+        block = trajectory[index + 1 : index + 1 + count]
+        if any(isinstance(call, dict) and session_tools.is_worker_adapter_call(call, True) for call in block):
+            return True
+    return False
 
 
 def _inject_trace_vouched(trajectory: list[Any]) -> bool:
@@ -1410,6 +1440,12 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     errored outside that set stays graded (the empty args can't have
     flipped it), and with nothing left the repetition reports not graded.
     Safeguards the empty args can't flip still grade.
+    On a record whose trace the door vouched for and that holds no session
+    or profile pod's call (:func:`_inject_session_calls_present`), an entry
+    in :attr:`CaseSpec.session_only_checks` is set aside when it passed, or
+    when it failed and is not ``none``-wrapped: it names only tools no
+    Hermes turn has, so it could not have fired. A ``none`` that failed saw
+    the call and stays graded.
 
     None on the api transport, on a record with no blind entry in its report
     (the set is matched by name, so a task with no such check or a report
@@ -1445,6 +1481,22 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
                 for e in record.verification_report
                 if str(e.get("name")) in spec.negated_trace_blind_checks and _entry_failed(e)
             }
+    if spec.session_only_checks and not trace_blind and not _inject_session_calls_present(record.trajectory):
+        # The trace the door vouched for holds no session or profile pod's
+        # call, so a check over tools only such a pod has could not fire:
+        # a positive one's fail says nothing and a ``none``'s pass tested
+        # nothing. Set aside rather than graded. A ``none`` that failed saw
+        # the call whatever this test says, and stays for rung 1; an error
+        # stays for rung 2.
+        set_aside |= {
+            str(e.get("name"))
+            for e in record.verification_report
+            if str(e.get("name")) in spec.session_only_checks
+            and (
+                _entry_passed(e)
+                or (_entry_failed(e) and str(e.get("name")) not in spec.negated_trace_blind_checks)
+            )
+        }
     # Entries another rule already set aside were never graded on this
     # record, so they make nothing uncertain.
     uncertain = _inputless_argument_checks(spec, record) - set_aside
