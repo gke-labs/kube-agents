@@ -456,13 +456,6 @@ FIXTURE_NOT_READY = {
         "omitting cpuCfsQuota against a live cpuCfsQuota=false GKE pool) planted "
         "on the seeded fleet"
     ),
-    # Fixture planted in bench/tf/fleet/main.tf (#2587); parked until the
-    # postsubmit fleet reconcile applies health-check-shadowed across the pool
-    # projects, after which a follow-up moves it to nightly-cases.txt.
-    "networking-health-check-shadowed": (
-        "#2587: needs health-check-shadowed (firewall/hc-shadow-allow-*, firewall/hc-shadow-deny-*) "
-        "applied to every pool project by the postsubmit fleet reconcile"
-    ),
     # Fixture planted in bench/tf/fleet/defects-a.tf (#7097, #1982); parked
     # until the postsubmit fleet reconcile applies unaccepted-gateway-class
     # across the pool projects, after which a follow-up moves it to nightly-cases.txt.
@@ -525,6 +518,18 @@ FIXTURE_NOT_READY = {
         "#7383: needs a cluster created with a GPU node pool, so that the pool carries no taint; "
         "every seeded cluster has a non-GPU pool, where GKE taints a new GPU pool, and a standing "
         "cluster costs a management fee of about $73 a month in each pool project (the check: #2566)"
+    ),
+    # Needs a 100 GB pd-standard Standard node pool running a ~5+ MB/s per-node
+    # log-flood deployment (`boot-disk-log-flood-pool`, `NodePool/log-flood-pool`)
+    # so the obtainability-audit §3.31 collector and the Cluster Agent triage path
+    # can be graded against real Monitoring/Logging and DiskPressure signals.
+    "boot-disk-log-throughput-audit": (
+        "#2798: needs boot-disk-log-flood-pool (NodePool/log-flood-pool on 100 GB pd-standard "
+        "running a sustained log-flood workload) planted on the seeded fleet"
+    ),
+    "cluster-agent-boot-disk-log-rotation-triage": (
+        "#2798: needs boot-disk-log-flood-pool (NodePool/log-flood-pool on 100 GB pd-standard "
+        "with kubelet log-rotation stalls and DiskPressure evictions) planted on the seeded fleet"
     ),
     # Needs two clusters of more than 100,000 Pods each (KWOK nodes on a small GKE
     # cluster, as the OOM reproduction harness builds them) and an install on the

@@ -7,20 +7,22 @@ docs/designs/fleet-audit-collector-manifest.md, which `audit_report.py finish
 --manifest-file` cross-checks the published document against.
 
 **Scope: three streams' check tables in full.** `obtainability-audit`'s
-thirty-one-check roster (§3.1–§3.31 of `governance/obtainability_audit_sop.md`),
+thirty-two-check roster (§3.1–§3.32 of `governance/obtainability_audit_sop.md`),
 `compliance-audit`'s twenty-two-check roster (§2.1–§2.22 of
 `governance/compliance_audit_sop.md`), and `ai-security-audit`'s six-check
 roster (§3.1–§3.6 of `governance/ai_security_audit_sop.md`). Every check the
 three SOPs define is mechanical — none needed a `needs_triage` judgment call
 to *find*, including ai-security's §3.4, whose severity forks on whether the
 same container also trips §3.2, a fact both checks compute from the same dump —
-so nothing was left on the SOP side to skip. Six checks' *fixes* do need a
+so nothing was left on the SOP side to skip. Seven checks' *fixes* do need a
 reader -- `netpol-missing`'s remedy is a default-deny NetworkPolicy, for one --
 so their candidates carry a marker that keeps the automatic sweep from
 opening them (`TRIAGE_BY_SLUG`). Other streams have their own
 collectors (`fleet_drift.py`, `patch_readiness.py`) or none. The three streams
 collect in different shapes: obtainability answers most checks from one
-workload dump plus supplemental CRD and node-pool reads for §3.24/§3.26, a pod
+workload dump plus supplemental CRD and node-pool reads for §3.24/§3.26/§3.30/§3.31,
+Cloud Monitoring boot-disk/log-throughput and Cloud Logging kubelet rotation
+reads for §3.31 on Standard clusters, a pod
 read for §3.28 that is issued only when a workload is short of available pods
 or mid-rollout, and the reads its declaration fields need; compliance issues
 several distinct `kubectl` and `gcloud` reads per cluster, seven of them
@@ -223,6 +225,10 @@ SERVICEENTRY_HOST_COLLISION_SLUG = "serviceentry-host-collision"
 # alert's triage does.
 IMAGE_PULL_FAILING_SLUG = "image-pull-failing"
 IMAGE_PULL_TRIAGE = "image-pull"
+# §3.31: changing node-pool boot disk type/size or kubelet log-rotation config
+# recreates nodes and requires an operator-planned rollout.
+BOOT_DISK_LOG_THROUGHPUT_SLUG = "boot-disk-log-throughput"
+BOOT_DISK_SIZING_TRIAGE = "boot-disk-sizing"
 TRIAGE_BY_SLUG = {
     NETPOL_MISSING_SLUG: NETPOL_DEFAULT_DENY_TRIAGE,
     "default-sa-automount": SA_TOKEN_TRIAGE,
@@ -230,7 +236,143 @@ TRIAGE_BY_SLUG = {
     "spread-not-achieved": HARD_SPREAD_TRIAGE,
     SERVICEENTRY_HOST_COLLISION_SLUG: SERVICEENTRY_OWNER_TRIAGE,
     IMAGE_PULL_FAILING_SLUG: IMAGE_PULL_TRIAGE,
+    BOOT_DISK_LOG_THROUGHPUT_SLUG: BOOT_DISK_SIZING_TRIAGE,
 }
+
+# §3.31 (`boot-disk-log-throughput`): GCE boot-disk performance ceilings,
+# Cloud Monitoring throughput/ephemeral-storage reads, Cloud Logging kubelet
+# rotation-stall reads, kubeletConfig log-rotation budget, and GKE 1.34
+# pd-standard page-cache regression advisory note.
+DISK_TYPE_PD_STANDARD = "pd-standard"
+DISK_TYPE_PD_BALANCED = "pd-balanced"
+DISK_TYPE_PD_SSD = "pd-ssd"
+DISK_TYPE_PD_EXTREME = "pd-extreme"
+DISK_TYPE_HYPERDISK_BALANCED = "hyperdisk-balanced"
+DISK_TYPE_HYPERDISK_BALANCED_HA = "hyperdisk-balanced-high-availability"
+DISK_TYPE_HYPERDISK_THROUGHPUT = "hyperdisk-throughput"
+DISK_TYPE_HYPERDISK_EXTREME = "hyperdisk-extreme"
+DEFAULT_BOOT_DISK_TYPE = DISK_TYPE_PD_BALANCED
+DEFAULT_BOOT_DISK_SIZE_GB = 100
+# GCE Persistent Disk and Hyperdisk documented performance ceilings.
+PD_STANDARD_WRITE_MB_PER_GB = 0.12
+PD_STANDARD_MAX_WRITE_MB_S = 400.0
+PD_STANDARD_READ_IOPS_PER_GB = 0.75
+PD_STANDARD_MAX_READ_IOPS = 7500.0
+PD_STANDARD_WRITE_IOPS_PER_GB = 1.5
+PD_STANDARD_MAX_WRITE_IOPS = 15000.0
+PD_BALANCED_BASE_MB_S = 140.0
+PD_BALANCED_MB_PER_GB = 0.28
+PD_BALANCED_MAX_MB_S = 1200.0
+PD_BALANCED_BASE_IOPS = 3000.0
+PD_BALANCED_IOPS_PER_GB = 6.0
+PD_BALANCED_MAX_IOPS = 80000.0
+PD_SSD_MB_PER_GB = 0.48
+PD_SSD_MAX_MB_S = 1200.0
+PD_SSD_IOPS_PER_GB = 30.0
+PD_SSD_MAX_IOPS = 100000.0
+HYPERDISK_BALANCED_BASE_MB_S = 140.0
+HYPERDISK_BALANCED_BASE_IOPS = 3000.0
+HYPERDISK_THROUGHPUT_BASE_MB_S = 10.0
+EXTREME_DISK_BASE_MB_S = 250.0
+EXTREME_DISK_BASE_IOPS = 3000.0
+BOOT_DISK_THROUGHPUT_WARN_RATIO = 0.50
+BOOT_DISK_EPHEMERAL_WARN_RATIO = 0.85
+BYTES_PER_MB = 1_000_000.0
+BYTES_PER_MIB = 1024.0 * 1024.0
+BYTES_PER_GIB = 1024.0 * 1024.0 * 1024.0
+PERCENT_SCALE = 100.0
+DEFAULT_CONTAINER_LOG_MAX_SIZE_BYTES = 10 * 1024 * 1024
+DEFAULT_CONTAINER_LOG_MAX_SIZE_LABEL = "10Mi"
+DEFAULT_CONTAINER_LOG_MAX_FILES = 5
+GKE_LOG_CACHE_REGRESSION_MAJOR = 1
+GKE_LOG_CACHE_REGRESSION_MINOR = 34
+# Contextual advisory note on GKE 1.34 pd-standard pools: kept as a note on
+# findings triggered by throughput, ephemeral-storage, DiskPressure, or
+# rotation-stall signals rather than a standalone minor finding, because no
+# single fixed 1.34 patch build is pinned across all GKE channels.
+GKE_LOG_CACHE_FIXED_VERSION: tuple[int, int, int, int] | None = None
+GKE_VERSION_RE = re.compile(
+    r"^v?(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)(?:-gke\.(?P<build>\d+))?"
+)
+LOG_SIZE_QUANTITY_RE = re.compile(
+    r"^\s*(?P<num>\d+(?:\.\d+)?)\s*(?P<unit>[KMGTPE]i?|[kmgtpe]i?|B|b)?\s*$"
+)
+LOG_SIZE_UNIT_BYTES: dict[str, float] = {
+    "": 1.0,
+    "b": 1.0,
+    "k": 1000.0,
+    "m": 1000.0 ** 2,
+    "g": 1000.0 ** 3,
+    "t": 1000.0 ** 4,
+    "p": 1000.0 ** 5,
+    "e": 1000.0 ** 6,
+    "ki": 1024.0,
+    "mi": 1024.0 ** 2,
+    "gi": 1024.0 ** 3,
+    "ti": 1024.0 ** 4,
+    "pi": 1024.0 ** 5,
+    "ei": 1024.0 ** 6,
+}
+MONITORING_SCOPE = "https://www.googleapis.com/auth/monitoring.read"
+MONITORING_TIMESERIES_URL = "https://monitoring.googleapis.com/v3/projects/{project}/timeSeries"
+MONITORING_TIMEOUT_S = 30
+MONITORING_PAGES_MAX = 20
+MONITORING_PAGE_SIZE = 500
+MONITORING_HTTP_OK = 200
+MONITORING_CURL_PREFIX = "curl -sSG"
+MONITORING_URL_SAFE_PAIR_RE = re.compile(r"^[A-Za-z0-9_.-]+=[A-Za-z0-9_.:-]+$")
+DISK_WRITE_BYTES_METRIC = "compute.googleapis.com/instance/disk/write_bytes_count"
+LOGGING_BYTE_COUNT_METRIC = "logging.googleapis.com/byte_count"
+NODE_EPHEMERAL_USED_METRIC = "kubernetes.io/node/ephemeral_storage/used_bytes"
+BOOT_DISK_MONITORING_WINDOW_HOURS = 6
+BOOT_DISK_SECONDARY_ALIGNMENT_PERIOD = f"{BOOT_DISK_MONITORING_WINDOW_HOURS * 3600}s"
+BOOT_DISK_EPHEMERAL_WINDOW_HOURS = 1
+BOOT_DISK_ALIGNMENT_PERIOD = "60s"
+BOOT_DISK_EPHEMERAL_ALIGNMENT_PERIOD = "300s"
+BOOT_DISK_RATE_ALIGNER = "ALIGN_RATE"
+BOOT_DISK_MAX_ALIGNER = "ALIGN_MAX"
+BOOT_DISK_REDUCE_SUM = "REDUCE_SUM"
+BOOT_DISK_LOG_GROUP_BY: tuple[str, ...] = ("resource.label.node_name",)
+BOOT_DISK_CACHE_KWARG = "boot_disk_cache"
+GKE_NODE_NAME_PREFIX_TEMPLATE = "gke-{cluster}-{pool}-"
+GKE_NODE_TAIL_MAX_HYPHENS = 1
+BOOT_DEVICE_DEFAULT_NAME = "persistent-disk-0"
+EPHEMERAL_DEVICE_TYPE = "ephemeral"
+KUBELET_LOG_FRESHNESS_HOURS = 24
+KUBELET_LOG_FRESHNESS_ARG = "24h"
+KUBELET_LOG_LIMIT = 50
+BOOT_DISK_COMMAND_JOIN = "; "
+# Below `audit_report.MAX_COMMAND_CHARS` (2000), which `finish` enforces on
+# every `checks_run[].command`.
+BOOT_DISK_MAX_COMMAND_CHARS = 1900
+KUBELET_LOG_TIMEOUT_S = 30
+KUBELET_ROTATE_FAIL_PHRASE = "Failed to rotate log for container"
+KUBELET_NO_SPACE_PHRASE = "no space left on device"
+KUBELET_LOG_FILTER_TEMPLATE = (
+    'resource.type="k8s_node" '
+    'AND resource.labels.cluster_name="{cluster}" '
+    'AND resource.labels.location="{location}" '
+    f'AND ("{KUBELET_ROTATE_FAIL_PHRASE}" OR "{KUBELET_NO_SPACE_PHRASE}")'
+)
+NODE_DISK_PRESSURE_CONDITION = "DiskPressure"
+NODE_POOL_OBJECT_PREFIX = "NodePool/"
+MAX_EXCERPT_NODES = 3
+OBTAINABILITY_AUDIT_ID = "obtainability-audit"
+MONITORING_SESSION_KWARG = "monitoring_session"
+AUTOPILOT_BOOT_DISK_NOT_APPLICABLE_REASON = (
+    "Autopilot clusters manage node boot disks and kubelet log rotation "
+    "automatically and do not expose user-managed node pools."
+)
+_IMPACT_BOOT_DISK_STALL = (
+    "Kubelet log rotation is stalling or a node in this pool is already under "
+    "DiskPressure: container logs can grow past their rotation cap, push the "
+    "root filesystem past the 85% watermark, and trigger pod evictions."
+)
+_IMPACT_BOOT_DISK_THROUGHPUT = (
+    "Measured per-node boot-disk or logging write throughput exceeds half of "
+    "this pool's sustained boot-disk ceiling, leaving insufficient I/O headroom "
+    "for kubelet log rotation and risking DiskPressure pod evictions under load."
+)
 
 # §3.26 (`ingress-gateway-healthcheck-mismatch`): in-cluster cross-check of
 # HTTPRoute / Ingress backendRefs, Service numeric targetPorts, and
@@ -458,6 +600,7 @@ PLATFORM_SCRIPT_DIR_DEPTH = 3
 HPA_AGGRESSIVE_SCALEDOWN_SLUG = "hpa-aggressive-scaledown"
 CHECK_KIND_CLUSTER = "cluster"
 CHECK_KIND_WORKLOAD = "workload"
+SEVERITY_CRITICAL = "critical"
 SEVERITY_MAJOR = "major"
 SEVERITY_MINOR = "minor"
 # S2, the label GKE stamps on the add-ons it manages; shared by HPA, Service
@@ -728,7 +871,7 @@ _IMPACT_APISERVER_CONFIGMAP_LEASE_WRITE_STORM = (
     "HTTP 429 Too Many Requests responses."
 )
 
-# §3.31 `hostpath-mount-propagation`: a container whose mount of a `hostPath`
+# §3.32 `hostpath-mount-propagation`: a container whose mount of a `hostPath`
 # volume carries mount propagation, the shape that can keep mounts on its node.
 # `Bidirectional` (allowed only in a privileged container) sends the mounts the
 # container makes back to the node, where they stay unless the container
@@ -6648,7 +6791,7 @@ def _receives_pod_volumes(path: str) -> bool:
 
 
 def check_hostpath_mount_propagation(workload: dict, context: dict) -> dict | None:
-    """§3.31 -- a container or init container mounting a `hostPath` volume with
+    """§3.32 -- a container or init container mounting a `hostPath` volume with
     `mountPropagation: Bidirectional` (any path) or `HostToContainer` on a path
     that receives other pods' volume mounts (`_receives_pod_volumes`). A pod running the CSI node-driver-registrar
     is a CSI node plugin, which needs `Bidirectional`, and is skipped."""
@@ -6699,6 +6842,973 @@ def check_hostpath_mount_propagation(workload: dict, context: dict) -> dict | No
             else _IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER
         ),
     }
+
+# --------------------------------------------------------------------------- #
+# obtainability-audit §3.31 (`boot-disk-log-throughput`): node-pool boot-disk
+# sizing against measured log/disk write throughput, kubelet log-rotation
+# stalls, DiskPressure conditions, containerLogMaxSize x containerLogMaxFiles
+# bounds, and GKE 1.34 pd-standard page-cache regression advisory note.
+# --------------------------------------------------------------------------- #
+
+
+def default_monitoring_session():
+    """Return a session for Cloud Monitoring timeSeries.list reads.
+
+    In the shell sandbox (`CREDENTIAL_PROXY_URL` set), reads go through the
+    credential broker's Cloud API relay (`gcp.api.monitoring.timeseries-list`).
+    Outside the sandbox, use ADC lazily so `google.auth` is not a test-time
+    dependency.
+    """
+    if os.environ.get(CREDENTIAL_PROXY_URL_ENV):
+        return credential_proxy_client.ApiSession()
+
+    import google.auth
+    from google.auth.transport.requests import AuthorizedSession
+
+    credentials, _ = google.auth.default(scopes=[MONITORING_SCOPE])
+    return AuthorizedSession(credentials)
+
+
+def _monitoring_command(project: str, requests: list[dict]) -> str:
+    """Reproducible curl stand-in for Cloud Monitoring timeSeries.list reads."""
+    url = MONITORING_TIMESERIES_URL.format(project=project)
+    curls: list[str] = []
+    for params in requests:
+        args = [
+            f"-d {pair}" if MONITORING_URL_SAFE_PAIR_RE.match(pair) else f"--data-urlencode {shlex.quote(pair)}"
+            for key, value in params.items()
+            for item in (value if isinstance(value, list) else [value])
+            for pair in [f"{key}={item}"]
+        ]
+        curls.append(" ".join([MONITORING_CURL_PREFIX, url, *args]))
+    return " && ".join(curls)
+
+
+def boot_disk_ceiling(
+    disk_type: str,
+    disk_size_gb: int,
+    *,
+    provisioned_throughput: float | None = None,
+    provisioned_iops: float | None = None,
+) -> tuple[float, float, float] | None:
+    """Return (write_mb_s, read_iops, write_iops) ceiling for a GKE node boot disk.
+
+    Formulas follow Google Cloud Compute Engine Persistent Disk and Hyperdisk
+    performance documentation. Returns None for unknown disk types or
+    non-positive sizes.
+    """
+    if disk_size_gb <= 0:
+        return None
+    dtype = (disk_type or "").strip().lower()
+    size = float(disk_size_gb)
+    if dtype == DISK_TYPE_PD_STANDARD:
+        return (
+            min(PD_STANDARD_WRITE_MB_PER_GB * size, PD_STANDARD_MAX_WRITE_MB_S),
+            min(PD_STANDARD_READ_IOPS_PER_GB * size, PD_STANDARD_MAX_READ_IOPS),
+            min(PD_STANDARD_WRITE_IOPS_PER_GB * size, PD_STANDARD_MAX_WRITE_IOPS),
+        )
+    if dtype == DISK_TYPE_PD_BALANCED:
+        mb_s = min(PD_BALANCED_BASE_MB_S + PD_BALANCED_MB_PER_GB * size, PD_BALANCED_MAX_MB_S)
+        iops = min(PD_BALANCED_BASE_IOPS + PD_BALANCED_IOPS_PER_GB * size, PD_BALANCED_MAX_IOPS)
+        return (mb_s, iops, iops)
+    if dtype == DISK_TYPE_PD_SSD:
+        mb_s = min(PD_SSD_MB_PER_GB * size, PD_SSD_MAX_MB_S)
+        iops = min(PD_SSD_IOPS_PER_GB * size, PD_SSD_MAX_IOPS)
+        return (mb_s, iops, iops)
+    if dtype in (DISK_TYPE_HYPERDISK_BALANCED, DISK_TYPE_HYPERDISK_BALANCED_HA):
+        mb_s = float(provisioned_throughput) if provisioned_throughput and provisioned_throughput > 0 else HYPERDISK_BALANCED_BASE_MB_S
+        iops = float(provisioned_iops) if provisioned_iops and provisioned_iops > 0 else HYPERDISK_BALANCED_BASE_IOPS
+        return (mb_s, iops, iops)
+    if dtype == DISK_TYPE_HYPERDISK_THROUGHPUT:
+        mb_s = float(provisioned_throughput) if provisioned_throughput and provisioned_throughput > 0 else HYPERDISK_THROUGHPUT_BASE_MB_S
+        return (mb_s, 0.0, 0.0)
+    if dtype in (DISK_TYPE_PD_EXTREME, DISK_TYPE_HYPERDISK_EXTREME):
+        mb_s = float(provisioned_throughput) if provisioned_throughput and provisioned_throughput > 0 else EXTREME_DISK_BASE_MB_S
+        iops = float(provisioned_iops) if provisioned_iops and provisioned_iops > 0 else EXTREME_DISK_BASE_IOPS
+        return (mb_s, iops, iops)
+    return None
+
+
+def parse_kubelet_log_size_bytes(raw: object) -> int | None:
+    """Parse a kubelet containerLogMaxSize quantity (e.g. '10Mi', '50M') into bytes."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return int(raw) if raw > 0 else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    match = LOG_SIZE_QUANTITY_RE.match(text)
+    if not match:
+        return None
+    unit = (match.group("unit") or "").lower()
+    multiplier = LOG_SIZE_UNIT_BYTES.get(unit)
+    if multiplier is None:
+        return None
+    value = float(match.group("num")) * multiplier
+    return int(value) if value > 0 else None
+
+
+def parse_gke_version(raw: object) -> tuple[int, int, int, int] | None:
+    """Parse a GKE node version string into (major, minor, patch, gke_build)."""
+    if not raw:
+        return None
+    match = GKE_VERSION_RE.match(str(raw).strip())
+    if not match:
+        return None
+    return (
+        int(match.group("major")),
+        int(match.group("minor")),
+        int(match.group("patch")),
+        int(match.group("build") or 0),
+    )
+
+
+def is_gke_134_page_cache_advisory(version: object, disk_type: str) -> bool:
+    """True when a pd-standard pool runs a GKE 1.34 version affected by the
+    logging-agent page-cache drop regression."""
+    if (disk_type or "").strip().lower() != DISK_TYPE_PD_STANDARD:
+        return False
+    parsed = parse_gke_version(version)
+    if parsed is None:
+        return False
+    if (parsed[0], parsed[1]) != (GKE_LOG_CACHE_REGRESSION_MAJOR, GKE_LOG_CACHE_REGRESSION_MINOR):
+        return False
+    if GKE_LOG_CACHE_FIXED_VERSION is not None:
+        return parsed < GKE_LOG_CACHE_FIXED_VERSION
+    return True
+
+
+def _node_has_disk_pressure_condition(node: dict) -> bool:
+    """True when a Kubernetes Node reports DiskPressure=True."""
+    for cond in (node.get("status") or {}).get("conditions") or []:
+        if (
+            isinstance(cond, dict)
+            and cond.get("type") == NODE_DISK_PRESSURE_CONDITION
+            and str(cond.get("status")) == "True"
+        ):
+            return True
+    return False
+
+
+def _monitoring_point_float(point: dict) -> float | None:
+    value = point.get("value") or {}
+    if value.get("doubleValue") is not None:
+        return float(value["doubleValue"])
+    if value.get("int64Value") is not None:
+        return float(value["int64Value"])
+    return None
+
+
+def _optional_positive_float(raw: object) -> float | None:
+    """Parse an optional positive float from a node-pool field without raising."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _logging_reads_module():
+    """Lazily import `logging_reads` when shipped beside the collector, else None.
+
+    The worker image (`a2a/Dockerfile.worker`) ships `collect.py` without
+    `logging_reads.py`, so a top-level import breaks worker startup; falling
+    back to `gcloud logging read` keeps both layouts working.
+    """
+    try:
+        import logging_reads
+    except ModuleNotFoundError:
+        return None
+    return logging_reads
+
+
+class _BootDiskMonitoringCache:
+    """Share one Monitoring session and one project-wide disk-write sweep across
+    Standard clusters in the same project within a single `collect_fleet` run."""
+
+    def __init__(self, session=None) -> None:
+        self._lock = threading.Lock()
+        self._session = session
+        self._session_err: str | None = None
+        self._inflight: dict[str, threading.Event] = {}
+        self._disk_by_project: dict[str, tuple[list[dict], str, str | None]] = {}
+
+    def get_session(self):
+        with self._lock:
+            if self._session is not None or self._session_err is not None:
+                return self._session, self._session_err
+            try:
+                self._session = default_monitoring_session()
+            except Exception as exc:  # noqa: BLE001 -- credentials unavailable
+                self._session_err = (
+                    f"Cloud Monitoring session failed ({type(exc).__name__}: "
+                    f"{str(exc)[:ERROR_EXCERPT_CHARS]})"
+                )
+            return self._session, self._session_err
+
+    def disk_series(
+        self, project: str, disk_params: dict
+    ) -> tuple[list[dict], str, str | None]:
+        while True:
+            with self._lock:
+                cached = self._disk_by_project.get(project)
+                if cached is not None:
+                    return cached
+                waiter = self._inflight.get(project)
+                if waiter is None:
+                    waiter = threading.Event()
+                    self._inflight[project] = waiter
+                    owner = True
+                else:
+                    owner = False
+            if not owner:
+                waiter.wait()
+                continue
+            result: tuple[list[dict], str, str | None] | None = None
+            try:
+                session, session_err = self.get_session()
+                cmd = _monitoring_command(project, [disk_params])
+                if session is None:
+                    result = ([], cmd, session_err)
+                else:
+                    series, err = _fetch_monitoring_series(session, project, disk_params)
+                    result = (series, cmd, err)
+            finally:
+                with self._lock:
+                    if result is not None:
+                        self._disk_by_project[project] = result
+                    self._inflight.pop(project, None)
+                    waiter.set()
+            return result
+
+
+def _fetch_monitoring_series(session, project: str, params: dict) -> tuple[list[dict], str | None]:
+    """Read paginated timeSeries.list pages; return (series_list, error_or_None).
+
+    Always fails closed: returns an empty list alongside the error on any HTTP,
+    transport, parse, or page-ceiling failure so partial pages never clear a
+    pool silently.
+    """
+    url = MONITORING_TIMESERIES_URL.format(project=project)
+    series_out: list[dict] = []
+    query = {**params, "pageSize": MONITORING_PAGE_SIZE}
+    for _ in range(MONITORING_PAGES_MAX):
+        try:
+            response = session.get(url, params=query, timeout=MONITORING_TIMEOUT_S)
+            status = getattr(response, "status_code", None)
+            text = getattr(response, "text", "")
+        except Exception as exc:  # noqa: BLE001 -- telemetry error becomes unevaluated reason
+            return [], f"{type(exc).__name__}: {str(exc)[:ERROR_EXCERPT_CHARS]}"
+        if status != MONITORING_HTTP_OK:
+            return [], f"HTTP {status}: {str(text)[:ERROR_EXCERPT_CHARS]}"
+        try:
+            body = json.loads(text) if isinstance(text, str) else response.json()
+        except Exception:  # noqa: BLE001
+            return [], "non-JSON response from Cloud Monitoring"
+        if not isinstance(body, dict):
+            return [], "unexpected response shape from Cloud Monitoring"
+        for item in body.get("timeSeries") or []:
+            if isinstance(item, dict):
+                series_out.append(item)
+        token = body.get("nextPageToken")
+        if not token:
+            return series_out, None
+        query = {**params, "pageSize": MONITORING_PAGE_SIZE, "pageToken": token}
+    return [], f"exceeded {MONITORING_PAGES_MAX} pages from Cloud Monitoring"
+
+
+def _read_boot_disk_monitoring(
+    project: str,
+    cluster_name: str,
+    location: str,
+    node_names: set[str],
+    *,
+    session=None,
+    cache: _BootDiskMonitoringCache | None = None,
+    now: datetime.datetime | None = None,
+) -> tuple[dict, str, str | None]:
+    """Fetch per-node boot-disk write rates, logging byte rates, and ephemeral-storage usage."""
+    end = now or datetime.datetime.now(datetime.timezone.utc)
+    start = end - datetime.timedelta(hours=BOOT_DISK_MONITORING_WINDOW_HOURS)
+    eph_start = end - datetime.timedelta(hours=BOOT_DISK_EPHEMERAL_WINDOW_HOURS)
+    end_s = end.strftime(TIMESTAMP_FORMAT)
+    start_s = start.strftime(TIMESTAMP_FORMAT)
+    eph_start_s = eph_start.strftime(TIMESTAMP_FORMAT)
+
+    disk_params = {
+        "filter": f'metric.type="{DISK_WRITE_BYTES_METRIC}" AND resource.type="gce_instance"',
+        "interval.startTime": start_s,
+        "interval.endTime": end_s,
+        "aggregation.alignmentPeriod": BOOT_DISK_ALIGNMENT_PERIOD,
+        "aggregation.perSeriesAligner": BOOT_DISK_RATE_ALIGNER,
+        "secondaryAggregation.alignmentPeriod": BOOT_DISK_SECONDARY_ALIGNMENT_PERIOD,
+        "secondaryAggregation.perSeriesAligner": BOOT_DISK_MAX_ALIGNER,
+    }
+    log_params = {
+        "filter": (
+            f'metric.type="{LOGGING_BYTE_COUNT_METRIC}" AND resource.type="k8s_node" '
+            f'AND resource.labels.cluster_name="{cluster_name}" '
+            f'AND resource.labels.location="{location}"'
+        ),
+        "interval.startTime": start_s,
+        "interval.endTime": end_s,
+        "aggregation.alignmentPeriod": BOOT_DISK_ALIGNMENT_PERIOD,
+        "aggregation.perSeriesAligner": BOOT_DISK_RATE_ALIGNER,
+        "aggregation.crossSeriesReducer": BOOT_DISK_REDUCE_SUM,
+        "aggregation.groupByFields": list(BOOT_DISK_LOG_GROUP_BY),
+        "secondaryAggregation.alignmentPeriod": BOOT_DISK_SECONDARY_ALIGNMENT_PERIOD,
+        "secondaryAggregation.perSeriesAligner": BOOT_DISK_MAX_ALIGNER,
+    }
+    eph_params = {
+        "filter": (
+            f'metric.type="{NODE_EPHEMERAL_USED_METRIC}" AND resource.type="k8s_node" '
+            f'AND resource.labels.cluster_name="{cluster_name}" '
+            f'AND resource.labels.location="{location}"'
+        ),
+        "interval.startTime": eph_start_s,
+        "interval.endTime": end_s,
+        "aggregation.alignmentPeriod": BOOT_DISK_EPHEMERAL_ALIGNMENT_PERIOD,
+        "aggregation.perSeriesAligner": BOOT_DISK_MAX_ALIGNER,
+    }
+    cmd = _monitoring_command(project, [disk_params, log_params])
+    metrics: dict[str, dict[str, float]] = {
+        "disk_write_mb_s": {},
+        "logging_write_mb_s": {},
+        "ephemeral_used_bytes": {},
+    }
+    active_cache = cache or _BootDiskMonitoringCache(session=session)
+    active_session, session_err = active_cache.get_session()
+    if active_session is None:
+        return metrics, cmd, session_err
+
+    disk_series, _, disk_err = active_cache.disk_series(project, disk_params)
+    log_series, log_err = _fetch_monitoring_series(active_session, project, log_params)
+    # Fail closed if the primary boot-disk write read failed, or if both failed.
+    if disk_err:
+        return metrics, cmd, f"Cloud Monitoring boot-disk write read failed ({disk_err})"
+
+    for series in disk_series:
+        m_labels = (series.get("metric") or {}).get("labels") or {}
+        r_labels = (series.get("resource") or {}).get("labels") or {}
+        sys_labels = (series.get("metadata") or {}).get("systemLabels") or {}
+        node_name = str(
+            m_labels.get("instance_name")
+            or sys_labels.get("name")
+            or r_labels.get("instance_name")
+            or ""
+        ).strip()
+        if not node_name or (node_names and node_name not in node_names):
+            continue
+        device_type = str(m_labels.get("device_type") or "").strip().lower()
+        if device_type == EPHEMERAL_DEVICE_TYPE:
+            continue
+        device_name = str(m_labels.get("device_name") or "").strip()
+        if device_name and device_name not in (BOOT_DEVICE_DEFAULT_NAME, node_name):
+            continue
+        for point in series.get("points") or []:
+            val = _monitoring_point_float(point)
+            if val is None or val < 0:
+                continue
+            mb_s = val / BYTES_PER_MB
+            prev = metrics["disk_write_mb_s"].get(node_name)
+            if prev is None or mb_s > prev:
+                metrics["disk_write_mb_s"][node_name] = mb_s
+
+    for series in log_series:
+        r_labels = (series.get("resource") or {}).get("labels") or {}
+        node_name = str(r_labels.get("node_name") or "").strip()
+        if not node_name or (node_names and node_name not in node_names):
+            continue
+        for point in series.get("points") or []:
+            val = _monitoring_point_float(point)
+            if val is None or val < 0:
+                continue
+            mb_s = val / BYTES_PER_MB
+            prev = metrics["logging_write_mb_s"].get(node_name)
+            if prev is None or mb_s > prev:
+                metrics["logging_write_mb_s"][node_name] = mb_s
+
+    # If any live node on this cluster has no boot-disk write series and the
+    # logging fallback failed, fail closed so pools relying on the fallback are
+    # never cleared on partial telemetry.
+    if log_err and any(node not in metrics["disk_write_mb_s"] for node in node_names):
+        return metrics, cmd, f"Cloud Monitoring logging fallback read failed ({log_err})"
+
+    # Best-effort ephemeral-storage watermark read; never blocks throughput evaluation.
+    eph_series, eph_err = _fetch_monitoring_series(active_session, project, eph_params)
+    if not eph_err:
+        for series in eph_series:
+            r_labels = (series.get("resource") or {}).get("labels") or {}
+            node_name = str(r_labels.get("node_name") or "").strip()
+            if not node_name or (node_names and node_name not in node_names):
+                continue
+            for point in series.get("points") or []:
+                val = _monitoring_point_float(point)
+                if val is None or val < 0:
+                    continue
+                prev = metrics["ephemeral_used_bytes"].get(node_name)
+                if prev is None or val > prev:
+                    metrics["ephemeral_used_bytes"][node_name] = val
+
+    return metrics, cmd, None
+
+
+def _read_kubelet_rotation_logs(
+    project: str,
+    cluster_name: str,
+    location: str,
+    *,
+    run: RunFn,
+    filter_override: str | None = None,
+) -> tuple[dict[str, set[str]], str, str | None, bool]:
+    """Read 24h Cloud Logging entries for kubelet log-rotation stalls on cluster nodes.
+
+    Returns ``(stalls_by_node, cmd, error_or_None, truncated)`` where
+    ``truncated`` is True when the query hit ``KUBELET_LOG_LIMIT`` entries.
+    """
+    filter_text = (
+        filter_override
+        if filter_override is not None
+        else KUBELET_LOG_FILTER_TEMPLATE.format(cluster=cluster_name, location=location)
+    )
+    argv = [
+        "gcloud", "logging", "read", filter_text,
+        "--project", project,
+        "--freshness", KUBELET_LOG_FRESHNESS_ARG,
+        "--limit", str(KUBELET_LOG_LIMIT),
+        "--format", "json",
+    ]
+    cmd = shlex.join(argv)
+    stdout: str | None = None
+    lr = _logging_reads_module()
+    if lr is not None:
+        try:
+            stdout = lr.read_json(
+                project,
+                lr.freshness_filter(filter_text, datetime.timedelta(hours=KUBELET_LOG_FRESHNESS_HOURS)),
+                KUBELET_LOG_LIMIT,
+                timeout_s=KUBELET_LOG_TIMEOUT_S,
+            )
+        except lr.ReadTimedOut as exc:
+            return {}, cmd, f"Cloud Logging relay timed out ({exc})", False
+
+    if stdout is None:
+        result = run(argv, timeout=KUBELET_LOG_TIMEOUT_S)
+        if result.rc != 0:
+            stderr = result.stderr.strip()[:ERROR_EXCERPT_CHARS] or "no stderr"
+            return {}, cmd, f"`gcloud logging read` exited {result.rc} ({stderr})", False
+        stdout = result.stdout
+
+    try:
+        parsed = json.loads(stdout) if stdout.strip() else []
+    except ValueError:
+        return {}, cmd, "`gcloud logging read` returned non-JSON output", False
+    if not isinstance(parsed, list):
+        return {}, cmd, "`gcloud logging read` returned output that is not a JSON list", False
+
+    stalls: dict[str, set[str]] = {}
+    for entry in parsed:
+        if not isinstance(entry, dict):
+            continue
+        r_labels = (entry.get("resource") or {}).get("labels") or {}
+        node_name = str(r_labels.get("node_name") or "").strip()
+        if not node_name:
+            continue
+        json_payload = entry.get("jsonPayload") if isinstance(entry.get("jsonPayload"), dict) else {}
+        text = " ".join(
+            str(part)
+            for part in (
+                entry.get("textPayload") or "",
+                json_payload.get("MESSAGE") or "",
+                json_payload.get("message") or "",
+            )
+            if part
+        )
+        text_lower = text.lower()
+        matched: set[str] = set()
+        if KUBELET_ROTATE_FAIL_PHRASE.lower() in text_lower:
+            matched.add(KUBELET_ROTATE_FAIL_PHRASE)
+        if KUBELET_NO_SPACE_PHRASE.lower() in text_lower:
+            matched.add(KUBELET_NO_SPACE_PHRASE)
+        if matched:
+            stalls.setdefault(node_name, set()).update(matched)
+    return stalls, cmd, None, len(parsed) >= KUBELET_LOG_LIMIT
+
+
+def _attribute_replaced_stalls(
+    pools: list[dict],
+    cluster_name: str,
+    live_node_names: set[str],
+    rotation_stalls: dict[str, set[str]],
+) -> dict[str, list[tuple[str, set[str]]]]:
+    """Attribute 24h rotation-stall logs from replaced/auto-repaired nodes to at
+    most one pool: longest matching `gke-<cluster>-<pool>-` prefix whose tail
+    fits GKE's `<hash>-<suffix>` form (at most one hyphen)."""
+    replaced_stalls_by_pool: dict[str, list[tuple[str, set[str]]]] = {}
+    if not (cluster_name and rotation_stalls):
+        return replaced_stalls_by_pool
+    pool_prefixes = sorted(
+        (
+            (p_name, GKE_NODE_NAME_PREFIX_TEMPLATE.format(cluster=cluster_name, pool=p_name))
+            for p in pools
+            if isinstance(p, dict)
+            for p_name in [str(p.get("name") or "").strip()]
+            if p_name
+        ),
+        key=lambda item: (-len(item[0]), item[0]),
+    )
+    for stalled_node, phrases in rotation_stalls.items():
+        if stalled_node in live_node_names:
+            continue
+        for p_name, prefix in pool_prefixes:
+            if stalled_node.startswith(prefix):
+                tail = stalled_node[len(prefix) :]
+                if tail and tail.count("-") <= GKE_NODE_TAIL_MAX_HYPHENS:
+                    replaced_stalls_by_pool.setdefault(p_name, []).append((stalled_node, phrases))
+                break
+    return replaced_stalls_by_pool
+
+
+def _collect_boot_disk_signals(
+    cluster: dict,
+    context: dict,
+    commands: dict,
+    *,
+    run: RunFn,
+    node_pools_loaded: bool,
+    node_pools_cmd: str,
+    node_pools_err: str | None,
+    monitoring_session=None,
+    boot_disk_cache: _BootDiskMonitoringCache | None = None,
+) -> None:
+    """Gather node-pool boot-disk telemetry (Monitoring + Logging) for §3.31."""
+    if not node_pools_loaded:
+        commands.pop(BOOT_DISK_LOG_THROUGHPUT_SLUG, None)
+        context.setdefault("unevaluated", {})[BOOT_DISK_LOG_THROUGHPUT_SLUG] = (
+            f"{UNDETERMINED_PREFIX} {node_pools_err or 'node pool inventory could not be verified'}. "
+            "This check cleared nothing on this cluster."
+        )
+        return
+
+    pools = context.get("node_pools") or []
+    nodes = context.get("nodes") or []
+    node_names: set[str] = set()
+    nodes_by_pool_names: dict[str, set[str]] = {}
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        n_name = str((node.get("metadata") or {}).get("name") or "").strip()
+        if not n_name:
+            continue
+        node_names.add(n_name)
+        pname = str(((node.get("metadata") or {}).get("labels") or {}).get(NODE_POOL_LABEL) or "").strip()
+        if pname:
+            nodes_by_pool_names.setdefault(pname, set()).add(n_name)
+
+    context["boot_disk_cluster_name"] = cluster["name"]
+    context["boot_disk_metrics"] = {
+        "disk_write_mb_s": {},
+        "logging_write_mb_s": {},
+        "ephemeral_used_bytes": {},
+    }
+    context["kubelet_rotation_stalls"] = {}
+
+    if not pools:
+        commands[BOOT_DISK_LOG_THROUGHPUT_SLUG] = _record(
+            node_pools_cmd, Run([], 0, json.dumps(pools), "", 0.0)
+        )
+        return
+
+    metrics, mon_cmd, mon_err = _read_boot_disk_monitoring(
+        cluster["project"],
+        cluster["name"],
+        cluster["location"],
+        node_names,
+        session=monitoring_session,
+        cache=boot_disk_cache,
+    )
+    stalls, log_cmd, log_err, log_truncated = _read_kubelet_rotation_logs(
+        cluster["project"],
+        cluster["name"],
+        cluster["location"],
+        run=run,
+    )
+    log_cmds = [log_cmd] if log_cmd else []
+
+    # When the cluster-wide log query hits KUBELET_LOG_LIMIT, one noisy stalling
+    # node can push earlier stalls on other node pools out of the 50-entry window.
+    # Run targeted per-pool follow-up queries for every active pool not yet
+    # confirmed to have a stall, excluding longer-prefix sibling pools, and fail
+    # closed if a follow-up still hits the cap without confirming that pool.
+    if not log_err and log_truncated:
+        all_pool_names = [
+            p_name
+            for p in pools
+            if isinstance(p, dict)
+            for p_name in [str(p.get("name") or "").strip()]
+            if p_name
+        ]
+        active_pools = [
+            p_name
+            for p in pools
+            if isinstance(p, dict)
+            for p_name in [str(p.get("name") or "").strip()]
+            if p_name
+            and (
+                (p.get("status") in _AUDITABLE_NODE_POOL_STATUSES)
+                or (not p.get("status") and bool(nodes_by_pool_names.get(p_name)))
+            )
+        ]
+        replaced_map = _attribute_replaced_stalls(pools, cluster["name"], node_names, stalls)
+        uncovered_pools = [
+            p_name
+            for p_name in active_pools
+            if not any(n in stalls for n in nodes_by_pool_names.get(p_name, ()))
+            and not replaced_map.get(p_name)
+        ]
+        base_filter = KUBELET_LOG_FILTER_TEMPLATE.format(
+            cluster=cluster["name"], location=cluster["location"]
+        )
+        for p_name in uncovered_pools:
+            prefix = GKE_NODE_NAME_PREFIX_TEMPLATE.format(cluster=cluster["name"], pool=p_name)
+            longer_prefixes = sorted(
+                {
+                    GKE_NODE_NAME_PREFIX_TEMPLATE.format(cluster=cluster["name"], pool=other)
+                    for other in all_pool_names
+                    if other != p_name
+                    and GKE_NODE_NAME_PREFIX_TEMPLATE.format(cluster=cluster["name"], pool=other).startswith(prefix)
+                }
+            )
+            extra_nodes = sorted(
+                n for n in nodes_by_pool_names.get(p_name, ()) if not n.startswith(prefix)
+            )
+            if extra_nodes:
+                node_clauses = [f'resource.labels.node_name:"{prefix}"'] + [
+                    f'resource.labels.node_name="{n}"' for n in extra_nodes
+                ]
+                pool_filter = f"{base_filter} AND ({' OR '.join(node_clauses)})"
+            else:
+                pool_filter = f'{base_filter} AND resource.labels.node_name:"{prefix}"'
+            for lp in longer_prefixes:
+                pool_filter += f' AND NOT resource.labels.node_name:"{lp}"'
+
+            p_stalls, p_cmd, p_err, p_truncated = _read_kubelet_rotation_logs(
+                cluster["project"],
+                cluster["name"],
+                cluster["location"],
+                run=run,
+                filter_override=pool_filter,
+            )
+            if p_cmd:
+                log_cmds.append(p_cmd)
+            if p_err:
+                log_err = p_err
+                break
+            for stalled_node, phrases in p_stalls.items():
+                stalls.setdefault(stalled_node, set()).update(phrases)
+            if p_truncated:
+                updated_replaced = _attribute_replaced_stalls(pools, cluster["name"], node_names, stalls)
+                confirmed = any(n in stalls for n in nodes_by_pool_names.get(p_name, ())) or bool(
+                    updated_replaced.get(p_name)
+                )
+                if not confirmed:
+                    log_err = (
+                        f"kubelet rotation log query for pool {p_name} hit the "
+                        f"{KUBELET_LOG_LIMIT}-entry cap without confirming pool status"
+                    )
+                    break
+
+    context["boot_disk_metrics"] = metrics
+    context["kubelet_rotation_stalls"] = stalls
+
+    # Fail closed on any Monitoring or Logging read failure so unaffected pools
+    # on the same cluster are never cleared or resolved on missing telemetry.
+    if mon_err or log_err:
+        reasons = []
+        if mon_err:
+            reasons.append(f"monitoring read failed: {mon_err}")
+        if log_err:
+            reasons.append(f"kubelet log read failed: {log_err}")
+        commands.pop(BOOT_DISK_LOG_THROUGHPUT_SLUG, None)
+        context.setdefault("unevaluated", {})[BOOT_DISK_LOG_THROUGHPUT_SLUG] = (
+            f"{UNDETERMINED_PREFIX} {'; '.join(reasons)}, so boot-disk log throughput "
+            "and kubelet rotation stalls could not be established. "
+            "This check cleared nothing on this cluster."
+        )
+        return
+
+    base_cmd_parts = [part for part in (node_pools_cmd, mon_cmd, *log_cmds[:1]) if part]
+    commands[BOOT_DISK_LOG_THROUGHPUT_SLUG] = _record(
+        _join_boot_disk_command_chain(base_cmd_parts, log_cmds[1:]),
+        Run([], 0, json.dumps({"pools": len(pools), "stalls": len(stalls)}), "", 0.0),
+    )
+
+
+def _join_boot_disk_command_chain(
+    base_parts: list[str],
+    followup_cmds: list[str],
+    *,
+    max_chars: int = BOOT_DISK_MAX_COMMAND_CHARS,
+) -> str:
+    """Join the recorded boot-disk command chain within ``max_chars`` so
+    ``audit_report.validate_check_command`` never rejects multi-pool follow-up
+    log reads. Every follow-up query still runs; only the recorded command
+    string is bounded, with a trailing shell comment naming any omitted count."""
+    parts = [part for part in base_parts if part]
+    clean_followups = [cmd for cmd in followup_cmds if cmd]
+    omitted = 0
+    total_followups = len(clean_followups)
+    for idx, extra in enumerate(clean_followups):
+        remaining_after = total_followups - idx - 1
+        suffix = ""
+        if remaining_after > 0:
+            noun = "read" if remaining_after == 1 else "reads"
+            suffix = f" # (+{remaining_after} more per-pool log {noun})"
+        candidate = BOOT_DISK_COMMAND_JOIN.join([*parts, extra]) + suffix
+        if len(candidate) > max_chars:
+            omitted = total_followups - idx
+            break
+        parts.append(extra)
+    chain = BOOT_DISK_COMMAND_JOIN.join(parts)
+    if omitted > 0:
+        noun = "read" if omitted == 1 else "reads"
+        note = f" # (+{omitted} more per-pool log {noun})"
+        if len(chain) + len(note) <= max_chars:
+            chain += note
+    return chain
+
+
+def check_boot_disk_log_throughput(context: dict) -> list[dict]:
+    """Cluster-scoped (§3.31): size node boot disks against measured log/disk
+    write throughput and flag kubelet log-rotation stalls, DiskPressure, and
+    unset kubelet log bounds on high-throughput pools (attaching the GKE 1.34
+    pd-standard page-cache advisory note when a finding fires)."""
+    if context.get(CONTEXT_AUTOPILOT):
+        return []
+    pools = context.get("node_pools") or []
+    if not pools:
+        return []
+    nodes = context.get("nodes") or []
+    cluster_name = str(context.get("boot_disk_cluster_name") or "").strip()
+    metrics = context.get("boot_disk_metrics") or {}
+    disk_rates: dict[str, float] = metrics.get("disk_write_mb_s") or {}
+    log_rates: dict[str, float] = metrics.get("logging_write_mb_s") or {}
+    ephemeral_used: dict[str, float] = metrics.get("ephemeral_used_bytes") or {}
+    rotation_stalls: dict[str, set[str]] = context.get("kubelet_rotation_stalls") or {}
+
+    nodes_by_pool: dict[str, list[dict]] = {}
+    live_node_names: set[str] = set()
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        n_name = str((node.get("metadata") or {}).get("name") or "").strip()
+        if n_name:
+            live_node_names.add(n_name)
+        pname = str(((node.get("metadata") or {}).get("labels") or {}).get(NODE_POOL_LABEL) or "").strip()
+        if pname:
+            nodes_by_pool.setdefault(pname, []).append(node)
+
+    replaced_stalls_by_pool = _attribute_replaced_stalls(
+        pools, cluster_name, live_node_names, rotation_stalls
+    )
+
+    hits: list[dict] = []
+    for pool in pools:
+        if not isinstance(pool, dict):
+            continue
+        pool_name = str(pool.get("name") or "").strip()
+        if not pool_name:
+            continue
+        status = pool.get("status")
+        pool_nodes = nodes_by_pool.get(pool_name, [])
+        if status and status not in _AUDITABLE_NODE_POOL_STATUSES:
+            continue
+        if not status and not pool_nodes:
+            continue
+
+        config = pool.get("config") if isinstance(pool.get("config"), dict) else {}
+        boot_disk_cfg = config.get("bootDisk") if isinstance(config.get("bootDisk"), dict) else {}
+        disk_type = str(
+            config.get("diskType") or boot_disk_cfg.get("diskType") or DEFAULT_BOOT_DISK_TYPE
+        ).strip().lower()
+        raw_size = config.get("diskSizeGb") or boot_disk_cfg.get("sizeGb") or DEFAULT_BOOT_DISK_SIZE_GB
+        try:
+            disk_size_gb = int(raw_size)
+        except (TypeError, ValueError):
+            disk_size_gb = DEFAULT_BOOT_DISK_SIZE_GB
+        prov_tp = _optional_positive_float(boot_disk_cfg.get("provisionedThroughput"))
+        prov_iops = _optional_positive_float(boot_disk_cfg.get("provisionedIops"))
+        ceiling = boot_disk_ceiling(
+            disk_type,
+            disk_size_gb,
+            provisioned_throughput=prov_tp,
+            provisioned_iops=prov_iops,
+        )
+
+        kubelet_cfg = config.get("kubeletConfig") if isinstance(config.get("kubeletConfig"), dict) else {}
+        raw_max_size = kubelet_cfg.get("containerLogMaxSize")
+        raw_max_files = kubelet_cfg.get("containerLogMaxFiles")
+        log_bounds_unset = raw_max_size is None and raw_max_files is None
+        max_size_bytes = parse_kubelet_log_size_bytes(raw_max_size) or DEFAULT_CONTAINER_LOG_MAX_SIZE_BYTES
+        try:
+            max_files = int(raw_max_files) if raw_max_files is not None else DEFAULT_CONTAINER_LOG_MAX_FILES
+        except (TypeError, ValueError):
+            max_files = DEFAULT_CONTAINER_LOG_MAX_FILES
+        if max_files <= 0:
+            max_files = DEFAULT_CONTAINER_LOG_MAX_FILES
+        per_container_budget_bytes = max_size_bytes * max_files
+
+        pool_version = str(pool.get("version") or "").strip()
+        if not pool_version and pool_nodes:
+            pool_version = str(((pool_nodes[0].get("status") or {}).get("nodeInfo") or {}).get("kubeletVersion") or "").strip()
+
+        disk_pressure_nodes: list[str] = []
+        stall_nodes: list[str] = []
+        stall_phrases: set[str] = set()
+        peak_rate_mb_s: float | None = None
+        peak_node = ""
+        metric_source = ""
+        peak_ephemeral_bytes = 0.0
+        peak_ephemeral_node = ""
+        ephemeral_watermark_breach = False
+        fallback_eph_capacity = float(disk_size_gb) * BYTES_PER_GIB if disk_size_gb > 0 else 0.0
+
+        # Order-independent per-node metric selection: take primary boot-disk
+        # write rate when present for that node, otherwise fall back to its
+        # logging byte_count rate, then pick the pool-wide peak (tie-breaking on
+        # node name).
+        for node in pool_nodes:
+            n_name = str((node.get("metadata") or {}).get("name") or "").strip()
+            if not n_name:
+                continue
+            if _node_has_disk_pressure_condition(node):
+                disk_pressure_nodes.append(n_name)
+            if n_name in rotation_stalls:
+                stall_nodes.append(n_name)
+                stall_phrases.update(rotation_stalls[n_name])
+            node_rate: float | None = None
+            node_source = ""
+            if n_name in disk_rates:
+                node_rate = disk_rates[n_name]
+                node_source = DISK_WRITE_BYTES_METRIC
+            elif n_name in log_rates:
+                node_rate = log_rates[n_name]
+                node_source = LOGGING_BYTE_COUNT_METRIC
+            if node_rate is not None and (
+                peak_rate_mb_s is None
+                or node_rate > peak_rate_mb_s
+                or (node_rate == peak_rate_mb_s and n_name < peak_node)
+            ):
+                peak_rate_mb_s = node_rate
+                peak_node = n_name
+                metric_source = node_source
+            if n_name in ephemeral_used:
+                used = ephemeral_used[n_name]
+                if used > peak_ephemeral_bytes or (
+                    used == peak_ephemeral_bytes and (not peak_ephemeral_node or n_name < peak_ephemeral_node)
+                ):
+                    peak_ephemeral_bytes = used
+                    peak_ephemeral_node = n_name
+                cap_raw = ((node.get("status") or {}).get("capacity") or {}).get("ephemeral-storage")
+                node_cap = float(parse_kubelet_log_size_bytes(cap_raw) or 0) or fallback_eph_capacity
+                if node_cap > 0 and (used / node_cap) >= BOOT_DISK_EPHEMERAL_WARN_RATIO:
+                    ephemeral_watermark_breach = True
+
+        for stalled_node, phrases in replaced_stalls_by_pool.get(pool_name, ()):
+            stall_nodes.append(stalled_node)
+            stall_phrases.update(phrases)
+
+        disk_pressure_nodes.sort()
+        stall_nodes.sort()
+
+        throughput_breach = False
+        ratio_pct: float | None = None
+        if ceiling is not None and ceiling[0] > 0 and peak_rate_mb_s is not None:
+            ratio = peak_rate_mb_s / ceiling[0]
+            ratio_pct = ratio * PERCENT_SCALE
+            throughput_breach = ratio >= BOOT_DISK_THROUGHPUT_WARN_RATIO
+
+        advisory_134 = is_gke_134_page_cache_advisory(pool_version, disk_type)
+
+        if not (disk_pressure_nodes or stall_nodes or throughput_breach or ephemeral_watermark_breach):
+            continue
+
+        if disk_pressure_nodes or stall_nodes or ephemeral_watermark_breach:
+            severity = SEVERITY_CRITICAL
+            impact = _IMPACT_BOOT_DISK_STALL
+        else:
+            severity = SEVERITY_MAJOR
+            impact = _IMPACT_BOOT_DISK_THROUGHPUT
+
+        parts: list[str] = []
+        if ceiling is not None:
+            parts.append(
+                f"pool={pool_name} diskType={disk_type} diskSizeGb={disk_size_gb} "
+                f"ceiling={ceiling[0]:.1f} MB/s ({ceiling[1]:.0f} read IOPS)"
+            )
+        else:
+            parts.append(f"pool={pool_name} diskType={disk_type} diskSizeGb={disk_size_gb}")
+
+        if peak_rate_mb_s is not None and ratio_pct is not None and ceiling is not None:
+            parts.append(
+                f"measured={peak_rate_mb_s:.2f} MB/s ({ratio_pct:.0f}% of {ceiling[0]:.1f} MB/s ceiling "
+                f"on {peak_node} via {metric_source})"
+            )
+        elif peak_rate_mb_s is not None:
+            parts.append(f"measured={peak_rate_mb_s:.2f} MB/s on {peak_node} via {metric_source}")
+
+        if disk_pressure_nodes:
+            parts.append(
+                f"DiskPressure=True on {len(disk_pressure_nodes)} node(s): "
+                f"{', '.join(disk_pressure_nodes[:MAX_EXCERPT_NODES])}"
+            )
+        if stall_nodes:
+            phrases = ", ".join(sorted(stall_phrases))
+            parts.append(
+                f"kubelet log-rotation stall ({phrases}) on {len(stall_nodes)} node(s): "
+                f"{', '.join(stall_nodes[:MAX_EXCERPT_NODES])}"
+            )
+
+        if peak_ephemeral_bytes > 0:
+            eph_gib = peak_ephemeral_bytes / BYTES_PER_GIB
+            budget_mib = per_container_budget_bytes / BYTES_PER_MIB
+            parts.append(
+                f"ephemeral_used={eph_gib:.1f} GiB on {peak_ephemeral_node} "
+                f"(per-container log budget {budget_mib:.0f} MiB)"
+            )
+
+        if log_bounds_unset:
+            parts.append(
+                f"kubeletConfig.containerLogMaxSize/containerLogMaxFiles unset "
+                f"(defaults {DEFAULT_CONTAINER_LOG_MAX_SIZE_LABEL} x {DEFAULT_CONTAINER_LOG_MAX_FILES})"
+            )
+        else:
+            size_label = str(raw_max_size) if raw_max_size is not None else f"{DEFAULT_CONTAINER_LOG_MAX_SIZE_LABEL} (default)"
+            files_label = str(raw_max_files) if raw_max_files is not None else f"{DEFAULT_CONTAINER_LOG_MAX_FILES} (default)"
+            parts.append(
+                f"kubeletConfig containerLogMaxSize={size_label} containerLogMaxFiles={files_label}"
+            )
+
+        if advisory_134:
+            parts.append(
+                f"advisory: GKE {pool_version} on {DISK_TYPE_PD_STANDARD} is exposed to the 1.34 "
+                "logging-agent page-cache drop regression"
+            )
+
+        hits.append(
+            {
+                "namespace": "",
+                "object": f"{NODE_POOL_OBJECT_PREFIX}{pool_name}",
+                "severity": severity,
+                "impact": impact,
+                "excerpt": "; ".join(parts),
+            }
+        )
+    return hits
+
 
 # --------------------------------------------------------------------------- #
 # compliance-audit: all twenty-two checks of §2.
@@ -10161,6 +11271,14 @@ OBTAINABILITY_CHECKS: tuple[CheckSpec, ...] = (
         _IMPACT_EPHEMERAL_STORAGE_UNBOUNDED,
     ),
     CheckSpec(
+        BOOT_DISK_LOG_THROUGHPUT_SLUG,
+        CHECK_KIND_CLUSTER,
+        check_boot_disk_log_throughput,
+        SEVERITY_MAJOR,
+        None,
+        _IMPACT_BOOT_DISK_THROUGHPUT,
+    ),
+    CheckSpec(
         HOSTPATH_MOUNT_PROPAGATION_SLUG,
         CHECK_KIND_WORKLOAD,
         check_hostpath_mount_propagation,
@@ -11430,7 +12548,15 @@ def _record(argv_str: str, result: Run) -> dict:
     }
 
 
-def _collect_obtainability(cluster: dict, kubeconfig: Path, checks: tuple[CheckSpec, ...], *, run: RunFn) -> CollectedContext:
+def _collect_obtainability(
+    cluster: dict,
+    kubeconfig: Path,
+    checks: tuple[CheckSpec, ...],
+    *,
+    run: RunFn,
+    monitoring_session=None,
+    boot_disk_cache: _BootDiskMonitoringCache | None = None,
+) -> CollectedContext:
     dump, dump_run, gate_ok = dump_state(
         kubeconfig, cluster["name"], project=cluster["project"], location=cluster["location"], run=run
     )
@@ -11495,16 +12621,62 @@ def _collect_obtainability(cluster: dict, kubeconfig: Path, checks: tuple[CheckS
         read_pull_waiting_pods(context, commands, record, dump_run, kubeconfig, run=run)
 
     if cluster.get("autopilot"):
-        commands.pop("untargeted-compute-class-workload", None)
-        context.setdefault("not_applicable", {})["untargeted-compute-class-workload"] = (
-            "Autopilot clusters manage node provisioning automatically and do not support "
-            "user-managed node pools bound to custom ComputeClasses."
-        )
-        commands.pop(MISSING_EPHEMERAL_STORAGE_LIMIT_SLUG, None)
-        context.setdefault("not_applicable", {})[MISSING_EPHEMERAL_STORAGE_LIMIT_SLUG] = (
-            EPHEMERAL_STORAGE_AUTOPILOT_NA_REASON
-        )
+        if "untargeted-compute-class-workload" in commands:
+            commands.pop("untargeted-compute-class-workload", None)
+            context.setdefault("not_applicable", {})["untargeted-compute-class-workload"] = (
+                "Autopilot clusters manage node provisioning automatically and do not support "
+                "user-managed node pools bound to custom ComputeClasses."
+            )
+        if MISSING_EPHEMERAL_STORAGE_LIMIT_SLUG in commands:
+            commands.pop(MISSING_EPHEMERAL_STORAGE_LIMIT_SLUG, None)
+            context.setdefault("not_applicable", {})[MISSING_EPHEMERAL_STORAGE_LIMIT_SLUG] = (
+                EPHEMERAL_STORAGE_AUTOPILOT_NA_REASON
+            )
+        if BOOT_DISK_LOG_THROUGHPUT_SLUG in commands:
+            commands.pop(BOOT_DISK_LOG_THROUGHPUT_SLUG, None)
+            context.setdefault("not_applicable", {})[BOOT_DISK_LOG_THROUGHPUT_SLUG] = (
+                AUTOPILOT_BOOT_DISK_NOT_APPLICABLE_REASON
+            )
         return CollectedContext(context, workloads, commands)
+
+    np_state: dict[str, object] = {"done": False, "ok": False, "pools": [], "cmd": "", "err": None}
+
+    def _ensure_node_pools() -> tuple[bool, list[dict], str, str | None]:
+        if np_state["done"]:
+            return (
+                bool(np_state["ok"]),
+                list(np_state["pools"]),
+                str(np_state["cmd"]),
+                np_state["err"] if isinstance(np_state["err"], str) else None,
+            )
+        np_result, unlisted = listed_node_pools(cluster)
+        if np_result is not None:
+            np_parsed = json.loads(np_result.stdout)
+            np_cmd = shlex.join(np_result.argv)
+        else:
+            log(f"{cluster.get('target', cluster['name'])}: {unlisted}; reading node-pools list")
+            np_argv = [
+                "gcloud", "container", "node-pools", "list",
+                "--cluster", cluster["name"],
+                "--location", cluster["location"],
+                "--project", cluster["project"],
+                "--format", "json",
+            ]
+            np_parsed, np_result = run_and_gate(np_argv, kubeconfig, run=run)
+            np_cmd = shlex.join(np_argv)
+        pools_listed = isinstance(np_parsed, list) and all(isinstance(p, dict) for p in np_parsed)
+        if not pools_listed:
+            stderr = np_result.stderr.strip()[:ERROR_EXCERPT_CHARS] or "no stderr"
+            what = (
+                f"exited {np_result.rc}" if np_result.rc != 0
+                else "returned output that is not a JSON list of node pools (rc=0)"
+            )
+            err = f"`gcloud container node-pools list` {what} ({stderr}), so node pool inventory could not be verified"
+            np_state.update({"done": True, "ok": False, "pools": [], "cmd": np_cmd, "err": err})
+            return False, [], np_cmd, err
+        np_state.update({"done": True, "ok": True, "pools": np_parsed, "cmd": np_cmd, "err": None})
+        context["node_pools"] = np_parsed
+        return True, np_parsed, np_cmd, None
 
     cc_argv = ["kubectl", "get", "computeclasses", "-A", "-o", "json"]
     cc_parsed, cc_result = run_and_gate(cc_argv, kubeconfig, run=run)
@@ -11512,41 +12684,19 @@ def _collect_obtainability(cluster: dict, kubeconfig: Path, checks: tuple[CheckS
         cc_items = [i for i in cc_parsed["items"] if i.get("kind") == "ComputeClass"]
         dump.setdefault("items", []).extend(cc_items)
         context["compute_classes"] = cc_items
-        commands["untargeted-compute-class-workload"] = _record(
-            f"KUBECONFIG={kubeconfig} {shlex.join(cc_argv)}", cc_result
-        )
+        if "untargeted-compute-class-workload" in commands:
+            commands["untargeted-compute-class-workload"] = _record(
+                f"KUBECONFIG={kubeconfig} {shlex.join(cc_argv)}", cc_result
+            )
         if cc_items:
-            # This read records no command of its own (the check's record is
-            # the ComputeClass read above), so a listing-sourced answer adds
-            # none either.
-            np_result, unlisted = listed_node_pools(cluster)
-            if np_result is not None:
-                np_parsed = json.loads(np_result.stdout)
-            else:
-                log(f"{cluster.get('target', cluster['name'])}: {unlisted}; reading node-pools list")
-                np_argv = [
-                    "gcloud", "container", "node-pools", "list",
-                    "--cluster", cluster["name"],
-                    "--location", cluster["location"],
-                    "--project", cluster["project"],
-                    "--format", "json",
-                ]
-                np_parsed, np_result = run_and_gate(np_argv, kubeconfig, run=run)
-            pools_listed = isinstance(np_parsed, list) and all(isinstance(p, dict) for p in np_parsed)
+            pools_listed, np_parsed, _, np_err = _ensure_node_pools()
             if not pools_listed:
                 commands.pop("untargeted-compute-class-workload", None)
-                stderr = np_result.stderr.strip()[:ERROR_EXCERPT_CHARS] or "no stderr"
-                what = (
-                    f"exited {np_result.rc}" if np_result.rc != 0
-                    else "returned output that is not a JSON list of node pools (rc=0)"
-                )
                 context.setdefault("unevaluated", {})["untargeted-compute-class-workload"] = (
-                    f"{UNDETERMINED_PREFIX} `gcloud container node-pools list` {what} "
-                    f"({stderr}), so node pool inventory could not be verified. "
+                    f"{UNDETERMINED_PREFIX} {np_err}. "
                     "This check cleared nothing on this cluster."
                 )
             else:
-                context["node_pools"] = np_parsed
                 has_default_cc = any(
                     cc.get("metadata", {}).get("name") == "default"
                     or (cc.get("metadata", {}).get("annotations") or {}).get("computeclass.cloud.google.com/is-default-class") == "true"
@@ -11595,6 +12745,20 @@ def _collect_obtainability(cluster: dict, kubeconfig: Path, checks: tuple[CheckS
             f"{UNDETERMINED_PREFIX} `kubectl get computeclasses -A` {what} "
             f"({stderr}), so whether ComputeClasses are configured was not established. "
             "This check cleared nothing on this cluster."
+        )
+
+    if BOOT_DISK_LOG_THROUGHPUT_SLUG in commands:
+        pools_listed, _, np_cmd, np_err = _ensure_node_pools()
+        _collect_boot_disk_signals(
+            cluster,
+            context,
+            commands,
+            run=run,
+            node_pools_loaded=pools_listed,
+            node_pools_cmd=np_cmd,
+            node_pools_err=np_err,
+            monitoring_session=monitoring_session,
+            boot_disk_cache=boot_disk_cache,
         )
 
     return CollectedContext(context, workloads, commands)
@@ -13318,6 +14482,8 @@ def collect_cluster(
     namespaces: dict[tuple[str, str], dict] | None = None,
     wi_project_cache: _WiProjectDescribeCache | None = None,
     fleet_node_pools: dict[tuple[str, str, str], tuple[list[dict], str]] | None = None,
+    monitoring_session=None,
+    boot_disk_cache: _BootDiskMonitoringCache | None = None,
 ) -> dict:
     """One manifest `clusters[]` entry: every enumerated cluster gets
     one, whatever happened — `outcome` says which of the three shapes it is.
@@ -13345,6 +14511,10 @@ def collect_cluster(
                 collector_kwargs[WI_CACHE_KWARG] = wi_project_cache
             if fleet_node_pools is not None and audit_id == COMPLIANCE_AUDIT_ID:
                 collector_kwargs[FLEET_NODE_POOLS_KWARG] = fleet_node_pools
+            if monitoring_session is not None and audit_id == OBTAINABILITY_AUDIT_ID:
+                collector_kwargs[MONITORING_SESSION_KWARG] = monitoring_session
+            if boot_disk_cache is not None and audit_id == OBTAINABILITY_AUDIT_ID:
+                collector_kwargs[BOOT_DISK_CACHE_KWARG] = boot_disk_cache
             collected = _COLLECTORS[audit_id](cluster, kubeconfig, checks, **collector_kwargs)
         except GateFailure as exc:
             return {
@@ -13670,6 +14840,7 @@ def collect_fleet(
     run: RunFn = default_run,
     max_workers: int | None = None,
     workspace: Path | None = None,
+    monitoring_session=None,
 ) -> dict:
     max_workers = max_workers or broker_admission.sweep_width()
     checks = CHECK_TABLES.get(audit_id)
@@ -13719,6 +14890,11 @@ def collect_fleet(
 
     wi_project_cache = _WiProjectDescribeCache() if audit_id == COMPLIANCE_AUDIT_ID else None
     fleet_node_pools = _build_fleet_node_pool_index(clusters) if audit_id == COMPLIANCE_AUDIT_ID else None
+    boot_disk_cache = (
+        _BootDiskMonitoringCache(session=monitoring_session)
+        if audit_id == OBTAINABILITY_AUDIT_ID
+        else None
+    )
     results = [None] * len(clusters)
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = {
@@ -13733,6 +14909,8 @@ def collect_fleet(
                 namespaces=namespaces,
                 wi_project_cache=wi_project_cache,
                 fleet_node_pools=fleet_node_pools,
+                monitoring_session=monitoring_session,
+                boot_disk_cache=boot_disk_cache,
             ): index
             for index, cluster in enumerate(clusters)
         }

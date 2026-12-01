@@ -1,6 +1,6 @@
 # Node OS, kubelet and auto-repair (obtainability-audit): a node agent with
 # host mount propagation can keep mounts on its node. Detected in cluster by
-# obtainability 3.31 (`hostpath-mount-propagation`,
+# obtainability 3.32 (`hostpath-mount-propagation`,
 # gke-labs/kube-agents#5408): a hostPath mount with `Bidirectional`
 # propagation on any path, or with `HostToContainer` on a path that receives
 # other pods' volume mounts (`/var/lib/kubelet/pods`, under it, or a parent of

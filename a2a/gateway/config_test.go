@@ -75,6 +75,7 @@ func setBaseEnv(t *testing.T) {
 	t.Setenv("A2A_DOOR_PRINCIPAL_MAP", "")
 	t.Setenv("A2A_DOOR_PUBLIC_URL", "")
 	t.Setenv("A2A_CONSOLE_DOOR", "")
+	t.Setenv(EnvMintRunClaims, "")
 	t.Setenv(envSessionRuntimeClass, "")
 }
 
