@@ -775,6 +775,45 @@ class WatchHealthTest(unittest.TestCase):
         self.tick(1)
         self.assertEqual(self.cluster.calls, [])
 
+    def test_watch_health_handles_applicationset_multisource_app(self):
+        other_sha = "d" * 40
+        app = {
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "Application",
+            "metadata": {
+                "name": "shop-prod",
+                "namespace": "argocd",
+                "ownerReferences": [
+                    {"apiVersion": "argoproj.io/v1alpha1", "kind": "ApplicationSet", "name": "shop-appset", "controller": True}
+                ],
+            },
+            "spec": {
+                "destination": {"server": "https://kubernetes.default.svc", "namespace": "shop"},
+                "sources": [
+                    {"repoURL": "https://github.com/acme/charts", "path": "charts/shop"},
+                    {"repoURL": REPO + ".git", "targetRevision": "main", "ref": "values"},
+                ],
+            },
+            "status": {"sync": {"status": "Synced", "revisions": [other_sha, OLDER]}},
+        }
+        self.cluster.apps = [app]
+        asked = []
+
+        def contains(repo, ancestor, revision):
+            asked.append((repo, ancestor, revision))
+            return False
+
+        seen = post_merge_check.watch_health(self.conn, self.cluster, NOW + timedelta(minutes=1), contains=contains)
+        self.assertEqual(seen["waiting"], [f"{REPO}/pull/1"])
+        self.assertEqual(asked, [(REPO, MERGE, OLDER)], "only the fix repo's source revision is checked")
+        self.assertTrue(self.row()["sync_state"].startswith("pending"), self.row()["sync_state"])
+
+        app["status"]["sync"]["revisions"] = [other_sha, MERGE]
+        seen = post_merge_check.watch_health(self.conn, self.cluster, NOW + timedelta(minutes=2), contains=contains)
+        self.assertEqual(seen["applied"], [f"{REPO}/pull/1"])
+        self.assertEqual(self.tick(5)["waiting"], [f"{REPO}/pull/1"])
+        self.assertEqual(self.tick(8)["passed"], [f"{REPO}/pull/1"])
+
 
 class SelectorAndRolloutTest(unittest.TestCase):
     def test_a_pod_belongs_to_the_deployment_only_through_its_own_replica_set(self):
@@ -1074,6 +1113,92 @@ class ReconcilersForTest(unittest.TestCase):
         self.assertNotEqual(state, "applied")
         self.assertEqual(post_merge_check.combined_sync([argo_app()], MERGE)[0], "applied")
         self.assertEqual(post_merge_check.combined_sync([], MERGE)[0], "unknown")
+
+    def test_matches_applicationset_owned_and_multisource_helm_values_apps(self):
+        api_app = {
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "Application",
+            "metadata": {
+                "name": "shop-api",
+                "namespace": "argocd",
+                "ownerReferences": [
+                    {"apiVersion": "argoproj.io/v1alpha1", "kind": "ApplicationSet", "name": "shop-appset", "controller": True}
+                ],
+            },
+            "spec": {
+                "destination": {"server": "https://kubernetes.default.svc/", "namespace": "shop"},
+                "sources": [
+                    {
+                        "repoURL": "https://charts.example.com/helm",
+                        "chart": "shop-api",
+                        "targetRevision": "1.4.2",
+                        "helm": {"valueFiles": ["$values/apps/api/values.yaml"]},
+                    },
+                    {"repoURL": REPO + ".git", "targetRevision": "main", "ref": "values"},
+                ],
+            },
+        }
+        worker_app = {
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "Application",
+            "metadata": {"name": "shop-worker", "namespace": "argocd"},
+            "spec": {
+                "destination": {"name": "in-cluster", "namespace": "shop"},
+                "sources": [
+                    {
+                        "repoURL": "https://charts.example.com/helm",
+                        "chart": "shop-worker",
+                        "targetRevision": "1.4.2",
+                        "helm": {"fileParameters": [{"name": "cfg", "path": "$values/apps/worker/config.yaml"}]},
+                    },
+                    {"repoURL": REPO + ".git", "targetRevision": "main", "ref": "values"},
+                ],
+            },
+        }
+        lists = {post_merge_check.ARGO_APPLICATIONS: {"items": [api_app, worker_app]}}
+        self.assertEqual(post_merge_check.reconcilers_for(REPO, "shop", lists, ["apps/api/values.yaml"]), [api_app])
+        self.assertEqual(post_merge_check.reconcilers_for(REPO, "shop", lists, ["apps/worker/config.yaml"]), [worker_app])
+        # A file outside both $values paths keeps both (never empties the match).
+        self.assertEqual(post_merge_check.reconcilers_for(REPO, "shop", lists, ["shared/common.yaml"]), [api_app, worker_app])
+
+        # spec.sources takes precedence over a stale spec.source; whitespace path does not shadow $values.
+        api_app["spec"]["source"] = {"repoURL": "https://github.com/acme/other", "path": "ignored"}
+        api_app["spec"]["sources"][1]["path"] = "   "
+        self.assertEqual(post_merge_check.reconcilers_for(REPO, "shop", lists, ["apps/api/values.yaml"]), [api_app])
+
+    def test_excludes_non_git_helm_chart_and_oci_argo_sources(self):
+        helm_chart_app = argo_app()
+        helm_chart_app["spec"]["source"]["chart"] = "shop-chart"
+        oci_app = argo_app(repo="oci://github.com/acme/fleet")
+        git_helm_app = argo_app()
+        git_helm_app["spec"]["source"]["helm"] = {"valueFiles": ["values-prod.yaml"]}
+        lists = {post_merge_check.ARGO_APPLICATIONS: {"items": [helm_chart_app, oci_app, git_helm_app]}}
+        self.assertEqual(post_merge_check.reconcilers_for(REPO, "shop", lists), [git_helm_app])
+
+    def test_combined_sync_passes_repo_for_multi_source_argo(self):
+        other_sha = "c" * 40
+        app = {
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "Application",
+            "metadata": {"name": "shop", "namespace": "argocd"},
+            "spec": {
+                "destination": {"namespace": "shop"},
+                "sources": [
+                    {"repoURL": "https://github.com/acme/charts", "path": "charts/shop"},
+                    {"repoURL": REPO + ".git", "ref": "values"},
+                ],
+            },
+            "status": {"sync": {"status": "Synced", "revisions": [other_sha, OLDER]}},
+        }
+        asked = []
+
+        def contains(ancestor, revision):
+            asked.append((ancestor, revision))
+            return False
+
+        state, _ = post_merge_check.combined_sync([app], MERGE, contains, repo=REPO)
+        self.assertEqual(state, "pending")
+        self.assertEqual(asked, [(MERGE, OLDER)])
 
 
 class MainTest(unittest.TestCase):

@@ -406,19 +406,61 @@ def _holds(directory: object, paths: list[str]) -> bool:
     return not prefix or any(path == prefix or path.startswith(prefix + "/") for path in paths)
 
 
+def _argo_is_git_source(source: dict) -> bool:
+    """Whether an Argo CD ApplicationSource is a Git repository (not a Helm chart or OCI source)."""
+    if str(source.get("chart") or "").strip():
+        return False
+    return not str(source.get("repoURL") or "").strip().lower().startswith("oci://")
+
+
+def _argo_source_paths(source: dict, all_sources: list[dict]) -> list[object]:
+    """Paths in ``source``'s repository that this Argo CD Application consumes.
+
+    Covers ``source.path`` and, for a multi-source ``ref`` source (such as a Git
+    values repository referenced via ``$values/clusters/prod/values.yaml``), any
+    ``$<ref>/...`` entries in sibling sources' ``helm.valueFiles`` or
+    ``helm.fileParameters``. Falls back to ``[""]`` (repository root) when
+    neither names a path.
+    """
+    found: list[object] = []
+    if str(source.get("path") or "").strip():
+        found.append(source["path"])
+    ref = str(source.get("ref") or "").strip()
+    if ref:
+        prefix = f"${ref}/"
+        for other in all_sources:
+            helm = other.get("helm") if isinstance(other, dict) else None
+            if not isinstance(helm, dict):
+                continue
+            value_files = helm.get("valueFiles")
+            if isinstance(value_files, list):
+                for value_file in value_files:
+                    if isinstance(value_file, str) and value_file.startswith(prefix):
+                        found.append(value_file[len(prefix):])
+            file_params = helm.get("fileParameters")
+            if isinstance(file_params, list):
+                for param in file_params:
+                    path = param.get("path") if isinstance(param, dict) else None
+                    if isinstance(path, str) and path.startswith(prefix):
+                        found.append(path[len(prefix):])
+    return found or [""]
+
+
 def reconcilers_for(repo: str, namespace: str, lists: dict[str, dict],
                     paths: list[str] | Callable[[], list[str] | None] | None = None) -> list[dict]:
     """The reconciler objects on this cluster that deliver the fix in ``repo`` to ``namespace``.
 
-    An Argo CD Application counts when one of its Git sources is ``repo``, it
-    deploys to this cluster and its destination namespace is ``namespace``; a
-    Flux Kustomization when its GitRepository is ``repo`` and its
-    ``targetNamespace`` is ``namespace``; a Config Sync RepoSync in ``namespace``
-    with ``repo`` as its source. With ``paths`` (the files the fix changed),
-    those whose path (the Argo source's ``path``, the Kustomization's
-    ``path``, the RepoSync's ``dir``) holds one of them are preferred; when
-    none does, all of them still count, since a kustomization can reach files
-    outside its own directory. So a path narrows the match and never empties it.
+    An Argo CD Application (standalone or ``ApplicationSet``-generated) counts
+    when one of its Git sources is ``repo`` (excluding non-Git Helm chart and
+    OCI sources), it deploys to this cluster and its destination namespace is
+    ``namespace``; a Flux Kustomization when its GitRepository is ``repo`` and
+    its ``targetNamespace`` is ``namespace``; a Config Sync RepoSync in
+    ``namespace`` with ``repo`` as its source. With ``paths`` (the files the fix
+    changed), those whose path (the Argo source's ``path`` or ``$<ref>/...``
+    Helm ``valueFiles`` / ``fileParameters``, the Kustomization's ``path``, the
+    RepoSync's ``dir``) holds one of them are preferred; when none does, all of
+    them still count, since a kustomization can reach files outside its own
+    directory. So a path narrows the match and never empties it.
     The cost: a match that reaches a changed file only through a ``../base``
     is dropped when another match holds it directly, so the record can read
     applied once that one has synced.
@@ -443,12 +485,17 @@ def reconcilers_for(repo: str, namespace: str, lists: dict[str, dict],
     for app in lists.get(ARGO_APPLICATIONS, {}).get("items", []):
         spec = app.get("spec") or {}
         destination = spec.get("destination") or {}
-        if str(destination.get("server") or "") not in ARGO_IN_CLUSTER[0] or str(destination.get("name") or "") not in ARGO_IN_CLUSTER[1]:
+        if (str(destination.get("server") or "").rstrip("/") not in ARGO_IN_CLUSTER[0]
+                or str(destination.get("name") or "") not in ARGO_IN_CLUSTER[1]):
             continue
-        sources = ([spec["source"]] if isinstance(spec.get("source"), dict) else []) + list(spec.get("sources") or [])
-        matching = [source for source in sources if isinstance(source, dict) and repo_key(source.get("repoURL")) == key]
+        raw_sources = spec.get("sources") if isinstance(spec.get("sources"), list) and spec.get("sources") else (
+            [spec["source"]] if isinstance(spec.get("source"), dict) else []
+        )
+        sources = [source for source in raw_sources if isinstance(source, dict)]
+        matching = [source for source in sources if _argo_is_git_source(source) and repo_key(source.get("repoURL")) == key]
         if destination.get("namespace") == namespace and matching:
-            scoped.append((app, [source.get("path") for source in matching]))
+            dirs = [path for source in matching for path in _argo_source_paths(source, sources)]
+            scoped.append((app, dirs))
     repositories = {
         ((r.get("metadata") or {}).get("namespace"), (r.get("metadata") or {}).get("name")): r
         for r in lists.get(FLUX_GIT_REPOSITORIES, {}).get("items", [])
@@ -480,7 +527,12 @@ def reconcilers_for(repo: str, namespace: str, lists: dict[str, dict],
     return found
 
 
-def combined_sync(objects: list[dict], merge_commit: str, contains: Callable[[str, str], bool | None] | None = None) -> tuple[str, str]:
+def combined_sync(
+    objects: list[dict],
+    merge_commit: str,
+    contains: Callable[[str, str], bool | None] | None = None,
+    repo: str | None = None,
+) -> tuple[str, str]:
     """``(state, detail)`` over the reconcilers that deliver the fix: applied only when every one is."""
     import reconciler_sync
 
@@ -489,7 +541,7 @@ def combined_sync(objects: list[dict], merge_commit: str, contains: Callable[[st
     readings = []
     for obj in objects:
         try:
-            readings.append(reconciler_sync.read_sync(obj, merge_commit, contains))
+            readings.append(reconciler_sync.read_sync(obj, merge_commit, contains, repo=repo))
         except (TypeError, ValueError) as exc:
             readings.append(reconciler_sync.SyncReading(reconciler_sync.UNKNOWN, "", "", str(exc)))
     for state in (reconciler_sync.ERROR, reconciler_sync.UNKNOWN, reconciler_sync.UNCONFIRMED, reconciler_sync.PENDING):
@@ -878,7 +930,7 @@ def watch_health(
                 else:
                     workload, pods = None, {"items": []}
                 if objects:
-                    state, detail = combined_sync(objects, record["merge_commit"], asked)
+                    state, detail = combined_sync(objects, record["merge_commit"], asked, repo=record["repo"])
                     applied = state == reconciler_sync.APPLIED
                     if state == reconciler_sync.UNCONFIRMED:
                         # The broker could not say whether the applied commit contains the merge (an
