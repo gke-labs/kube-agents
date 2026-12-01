@@ -422,7 +422,7 @@ SOURCES: dict[str, Source] = {
     # submission: the backstop to isTurnRoot.
     "a2a_dispatch_admission": Source(
         "a2a/dispatch/admission.go",
-        ("func (d *Dispatcher) admit", "a child task never carries the interactive claim"),
+        ("func (d *Dispatcher) admit", "case claims.Interactive && hk.kind == lib.SubmitKindChild"),
     ),
     # The operator-rendered Hermes bridge: built from the agent container, so
     # what it drops from that copy is the whole of what keeps it a separate

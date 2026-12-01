@@ -18,9 +18,9 @@ import (
 //     person holds (capability.IsInteractiveProfileTier), never unattended,
 //     and nothing marks it below a scheduled run;
 //   - its requester came in through a door a person speaks through
-//     (mintsRunClaims): never the A2A doors, whose callers no platform
-//     verifies as people the way a chat backend does, or the console, whose
-//     users share one identity;
+//     (mintsRunClaims): never the A2A doors, whose callers reach the door
+//     through a program and are admitted under a rule of their own, or the
+//     console, whose users share one identity;
 //   - its requester is a verified human's: a backend token and the
 //     install's pseudonym ("hmac:" plus 32 hex, lib.ValidateRequester). A
 //     trigger's requester (its schedule's name) never has that shape, and a
@@ -71,12 +71,12 @@ func authorityRunClaims(c capability.RunClaims) *AuthorityRunClaims {
 // which is armed only on an eval install (A2A_INJECT_BACKEND on the operator,
 // off unless set) and drops any author its own map doesn't resolve to an
 // eval principal (resolveInjectPrincipal). The A2A doors (a2a, a2a-google,
-// a2a-entra) are left out: a2a-google and a2a-entra can serve a signed-in
-// person, but no platform verifies their callers as people the way a chat
-// backend does, so they mint nothing until a decision admits them. The
-// console is left out because every console user is one author
-// (consoleAuthor), so its requester names no one. An allow list, so a backend added later mints
-// nothing until it is listed here.
+// a2a-entra) are left out: the Google and Entra classes verify a person, but
+// the person reaches the door through a program, and a door caller is held to
+// a rule of its own (doorUnlisted, delegation.go), so they mint nothing until
+// a decision admits them. The console is left out because every console user
+// is one author (consoleAuthor), so its requester names no one. An allow
+// list, so a backend added later mints nothing until it is listed here.
 func mintsRunClaims(backend string) bool {
 	switch backend {
 	case discordBackend, slackBackend, gchatBackend, teamsBackend, injectBackend:

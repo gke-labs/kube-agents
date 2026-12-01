@@ -3019,10 +3019,62 @@ Mutation(
         "its parent's, would carry it and could write a schedule",
     ),
     Mutation(
+        "A3-interactive-any-mark-suffices",
+        "a2a/gateway/run_claims.go",
+        ('ts.Role == "" && ts.Authority.Via', 'ts.Role == "" || ts.Authority.Via'),
+        "test_A3_only_a_turn_root_carries_the_interactive_claim",
+        "turn isTurnRoot's conjunction into a disjunction. Every mark still "
+        "appears, so a check that only looks for them passes, and a task with "
+        "a role or a via is treated as the turn's root",
+    ),
+    Mutation(
+        "A3-interactive-widened-beside-turn-root",
+        "a2a/gateway/run_claims.go",
+        ("Interactive: isTurnRoot(ts),", "Interactive: isTurnRoot(ts) || ts.Route != nil,"),
+        "test_A3_only_a_turn_root_carries_the_interactive_claim",
+        "keep isTurnRoot in the assignment but widen it, so every profile task "
+        "of a person's chain carries the interactive claim",
+    ),
+    Mutation(
+        "A3-interactive-set-after-the-literal",
+        "a2a/gateway/run_claims.go",
+        ("""\treturn capability.RunClaims{
+\t\tRequester:   &capability.Requester{Backend: ts.Requester.Backend, Subject: ts.Requester.Subject},
+\t\tInteractive: isTurnRoot(ts),
+\t}
+}""", """\trc := capability.RunClaims{
+\t\tRequester:   &capability.Requester{Backend: ts.Requester.Backend, Subject: ts.Requester.Subject},
+\t\tInteractive: isTurnRoot(ts),
+\t}
+\trc.Interactive = true
+\treturn rc
+}"""),
+        "test_A3_only_a_turn_root_carries_the_interactive_claim",
+        "leave the literal reading isTurnRoot and set the claim afterwards, so "
+        "a scan for the literal still finds it while every task carries the claim",
+    ),
+    Mutation(
+        "A3-run-claims-door-or-requester",
+        "a2a/gateway/run_claims.go",
+        ("if !mintsRunClaims(ts.Requester.Backend) || lib", "if !mintsRunClaims(ts.Requester.Backend) && lib"),
+        "test_A3_only_the_listed_doors_mint_run_claims",
+        "make the door check and the requester check jointly required to "
+        "refuse, so an A2A door with a well-formed pseudonym mints claims",
+    ),
+    Mutation(
+        "A3-run-claims-door-admitted-ahead-of-the-list",
+        "a2a/gateway/run_claims.go",
+        ("\tswitch backend {", "\tif backend == a2aGoogleBackend {\n\t\treturn true\n\t}\n\tswitch backend {"),
+        "test_A3_only_the_listed_doors_mint_run_claims",
+        "admit the Google A2A door with an early return ahead of the switch. "
+        "The case list, its single case and the trailing false all still read "
+        "right, and the door mints claims",
+    ),
+    Mutation(
         "A3-dispatch-admits-interactive-child",
         "a2a/dispatch/admission.go",
-        ("\tcase claims.Interactive && hk.kind == lib.SubmitKindChild:",
-         "\tcase false && claims.Interactive && hk.kind == lib.SubmitKindChild:"),
+        ('\t\treturn admitted{}, &refusal{ReasonVerifierRefused, "a child task never carries the interactive claim"}, nil',
+         "\t\t// admitted while the gateway's isTurnRoot is the guard"),
         "test_A3_only_a_turn_root_carries_the_interactive_claim",
         "switch off the dispatcher's refusal of an interactive child "
         "submission. The gateway's check would then be the only thing keeping "

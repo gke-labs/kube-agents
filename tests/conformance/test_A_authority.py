@@ -475,53 +475,76 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
     #: The doors that may mint run claims, by their backend constant.
     _MINTING_DOORS = {"discordBackend", "slackBackend", "gchatBackend", "teamsBackend", "injectBackend"}
 
+    @staticmethod
+    def _code(source: str, name: str) -> str:
+        """A Go function's code, to its own closing brace (not the next
+        function's doc comment), with whitespace collapsed so gofmt's layout
+        doesn't matter and only the tokens do."""
+        body = h.go_function_body(source, name)
+        end = body.find("\n}\n")
+        body = body if end == -1 else body[: end + 2]
+        return " ".join(body.split())
+
+    @staticmethod
+    def _without_comments(source: str) -> str:
+        return re.sub(r"//[^\n]*", "", source)
+
     def test_A3_only_the_listed_doors_mint_run_claims(self) -> None:
         source = h.text("a2a_run_claims")
-        body = h.go_function_body(source, "mintsRunClaims")
-        cases = re.findall(r"case ([^:]+):", body)
-        self.assertEqual(
-            len(cases), 1,
-            "mintsRunClaims is no longer one allow-list case; a second case or a default "
-            "that returns true can admit a door the list doesn't name",
+        allow = self._code(source, "mintsRunClaims")
+        shape = re.fullmatch(
+            r"func mintsRunClaims\(backend string\) bool \{ switch backend \{ case ([^:]+): "
+            r"return true \} return false \}",
+            allow,
         )
-        listed = {name.strip() for name in cases[0].split(",")}
+        self.assertIsNotNone(
+            shape,
+            "mintsRunClaims is no longer exactly one allow-list case falling through to false; "
+            "a second case, an early return or a default can admit a door the list doesn't name",
+        )
+        listed = {name.strip() for name in shape.group(1).split(",")}
         self.assertEqual(
             listed, self._MINTING_DOORS,
             "the doors that may mint run claims changed; an A2A door, the console or an "
-            "unlisted backend minting them would name a person no platform verified",
+            "unlisted backend minting them would name a person no platform verified for us",
         )
-        self.assertRegex(
-            body, r"\}\s*return false\s*\}\s*$",
-            "mintsRunClaims no longer falls through to false, so a backend added later mints "
-            "run claims without being listed",
+        mint = self._code(source, "runClaimsFor")
+        guard = (
+            "if !mintsRunClaims(ts.Requester.Backend) || "
+            "lib.ValidateRequester(ts.Requester.Backend, ts.Requester.Subject) != nil "
+            "{ return capability.RunClaims{} }"
         )
-        mint = h.go_function_body(source, "runClaimsFor")
-        self.assertRegex(
-            mint, r"if !mintsRunClaims\(ts\.Requester\.Backend\)[^{]*\{\s*return capability\.RunClaims\{\}",
-            "runClaimsFor no longer returns no claims for a door off the allow list",
+        self.assertIn(
+            guard, mint,
+            "runClaimsFor no longer returns no claims for a door off the allow list, or for a "
+            "requester that isn't a verified person's, each on its own",
+        )
+        self.assertLess(
+            mint.index(guard), mint.index("Requester: &capability.Requester"),
+            "runClaimsFor builds a requester claim before it checks the door",
         )
 
     def test_A3_only_a_turn_root_carries_the_interactive_claim(self) -> None:
         source = h.text("a2a_run_claims")
-        root = h.go_function_body(source, "isTurnRoot")
-        for mark, what in (
-            ('ts.Role == ""', "a child's or a wake's role"),
-            ("ts.Authority.Via == nil", "a via"),
-            ("ts.Route.Kind == lib.SubmitKindTop", "a child submission"),
-        ):
-            self.assertIn(
-                mark, root,
-                f"isTurnRoot no longer checks {what}, so a task minted below the turn can "
-                "carry the interactive claim",
-            )
-        mint = h.go_function_body(source, "runClaimsFor")
-        self.assertIn(
-            "Interactive: isTurnRoot(ts)", mint,
-            "runClaimsFor no longer takes the interactive claim from isTurnRoot",
-        )
         self.assertEqual(
-            len(re.findall(r"Interactive:", mint)), 1,
-            "runClaimsFor sets the interactive claim somewhere other than from isTurnRoot",
+            self._code(source, "isTurnRoot"),
+            'func isTurnRoot(ts taskStart) bool { return ts.Role == "" && ts.Authority.Via == nil '
+            "&& ts.Route != nil && ts.Route.Kind == lib.SubmitKindTop }",
+            "isTurnRoot no longer requires all of no role (a child's or a wake's), no via and a "
+            "top-level submission, so a task minted below the turn can carry the interactive claim",
+        )
+        mint = self._code(source, "runClaimsFor")
+        self.assertTrue(
+            mint.endswith(
+                "return capability.RunClaims{ Requester: &capability.Requester{Backend: "
+                "ts.Requester.Backend, Subject: ts.Requester.Subject}, Interactive: isTurnRoot(ts), } }"
+            ),
+            "runClaimsFor no longer ends by taking the interactive claim from isTurnRoot alone",
+        )
+        code = self._without_comments(source)
+        self.assertNotRegex(
+            code, r"\.Interactive\s*=[^=]|Interactive:\s*true",
+            "run_claims.go sets the interactive claim somewhere other than from isTurnRoot",
         )
         admit = h.go_function_body(h.text("a2a_dispatch_admission"), "admit")
         self.assertRegex(
