@@ -240,9 +240,10 @@ func (r *PlatformAgentReconciler) deleteProfileGitopsState(ctx context.Context, 
 // as the copy holds it: each object entry keeps its type, url and ref, the
 // fields the scripts' reader takes from an entry, with any userinfo cut out
 // of the url and the rest of it kept as written, so the reader on a worker
-// names and skips exactly the entries it does on a platform pod. An entry
-// that isn't an object, or whose url doesn't parse as a URL, is left out;
-// the reader skips both on the source too. An
+// names and skips the entries it does on a platform pod. An entry that isn't
+// an object is left out, as the reader skips it on the source too. One whose
+// url can't be cleaned with certainty (profileWorkerStripUserinfo) makes the
+// list unusable. An
 // entry the reader can't use (no type, a url it doesn't parse) is kept, so
 // the reader refuses or skips it as it does on the source. false when the
 // value doesn't parse as a list, or when it has entries and none survives:
@@ -260,9 +261,16 @@ func profileWorkerRepoList(raw string) (string, bool) {
 	}
 	out := make([]map[string]string, 0, len(items))
 	for _, item := range items {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(item, &obj); err != nil || obj == nil {
+			// Not an object: the reader skips it on the source too.
+			continue
+		}
 		e, ok := profileWorkerRepoEntry(item)
 		if !ok {
-			continue
+			// A url that can't be cleaned with certainty: the list is
+			// unusable rather than copied with it, or shorter.
+			return "", false
 		}
 		out = append(out, e)
 	}
@@ -331,16 +339,25 @@ const profileWorkerUnusableRepos = "unusable: the operator could not copy this l
 // copied verbatim.
 var profileWorkerGitHubHostRE = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$`)
 
-// profileWorkerStripUserinfo is a repository value with any userinfo cut out
-// and the rest kept as written (scheme, host, port, path, query): a URL's
-// user and password, and an scp remote's password. An scp remote's user
-// alone (git@host:path) is a login name, not a credential, and stays, as the
-// readers parse it. false when the value can't be cleaned: a URL that
-// doesn't parse.
+// profileWorkerSchemeRE is a URL's scheme prefix: a value is read as a URL
+// only when it starts with one, never because "://" appears somewhere in it.
+var profileWorkerSchemeRE = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*://`)
+
+// profileWorkerStripUserinfo is a repository value with its userinfo cut out
+// and the rest kept as written (scheme, host, port, path), so the readers
+// name it as they name the source's. false, which makes the whole list
+// unusable, when the value can't be cleaned with certainty: a URL that
+// doesn't parse or is opaque, any query or fragment (either can carry a
+// token), or an scp remote whose login isn't "git" (a token passed as the
+// login is not told apart from a name). A URL's user and password both go;
+// an scp remote keeps a "git" login, as the readers parse it.
 func profileWorkerStripUserinfo(v string) (string, bool) {
-	if strings.Contains(v, "://") {
+	if strings.ContainsAny(v, "?#") {
+		return "", false
+	}
+	if profileWorkerSchemeRE.MatchString(v) {
 		u, err := url.Parse(v)
-		if err != nil {
+		if err != nil || u.Opaque != "" {
 			return "", false
 		}
 		if u.User == nil {
@@ -350,14 +367,14 @@ func profileWorkerStripUserinfo(v string) (string, bool) {
 		return u.String(), true
 	}
 	at := strings.Index(v, "@")
-	if at < 0 || strings.ContainsAny(v[:at], "/") {
+	if at < 0 {
 		return v, true
 	}
-	if user, _, hasPassword := strings.Cut(v[:at], ":"); hasPassword {
-		// user:password@host:path: the password goes, the login stays.
-		return user + v[at:], true
+	if strings.ContainsAny(v[:at], "/") || v[:at] == "git" {
+		// An "@" past the first "/" is in the path, not a login.
+		return v, true
 	}
-	return v, true
+	return "", false
 }
 
 // buildProfileWorkerPodSpec is the worker pod for one (profile, tier), as a

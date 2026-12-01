@@ -231,11 +231,9 @@ func TestProfileWorkerRepoListCutsOnlyTheUserinfo(t *testing.T) {
 		"port kept":                          {`[{"type":"gitlab","url":"https://gitlab.corp:8443/g/p"}]`, `[{"type":"gitlab","url":"https://gitlab.corp:8443/g/p"}]`},
 		"port and userinfo":                  {`[{"type":"gitea","url":"http://u:p@gitea.corp:3000/o/r"}]`, `[{"type":"gitea","url":"http://gitea.corp:3000/o/r"}]`},
 		"schemeless port kept":               {`[{"type":"gitlab","url":"gitlab.corp:8443/g/p"}]`, `[{"type":"gitlab","url":"gitlab.corp:8443/g/p"}]`},
-		"fragment kept":                      {`[{"type":"github","url":"github.com/acme/fleet#x"},{"type":"github","url":"github.com/acme/apps"}]`, `[{"type":"github","url":"github.com/acme/fleet#x"},{"type":"github","url":"github.com/acme/apps"}]`},
-		"scp login kept":                     {`[{"type":"gitlab","url":"git@gitlab.example.com:team/app.git"}]`, `[{"type":"gitlab","url":"git@gitlab.example.com:team/app.git"}]`},
-		"scp password cut":                   {`[{"type":"github","url":"user:tok@github.com:o/r"},{"type":"github","url":"github.com/acme/apps"}]`, `[{"type":"github","url":"user@github.com:o/r"},{"type":"github","url":"github.com/acme/apps"}]`},
+		"scp git login kept":                 {`[{"type":"gitlab","url":"git@gitlab.example.com:team/app.git"}]`, `[{"type":"gitlab","url":"git@gitlab.example.com:team/app.git"}]`},
 		"ref kept, others dropped":           {`[{"type":"github","url":"github.com/acme/docs","ref":"main","note":"x"}]`, `[{"ref":"main","type":"github","url":"github.com/acme/docs"}]`},
-		"non-object entry left out":          {`[1,{"type":"github","url":"github.com/acme/apps"}]`, `[{"type":"github","url":"github.com/acme/apps"}]`},
+		"non-object entry left out":          {`[1,"https://tok@github.com/x/y",{"type":"github","url":"github.com/acme/apps"}]`, `[{"type":"github","url":"github.com/acme/apps"}]`},
 		"unusable entry kept for the reader": {`[{"type":"github"},{"type":"github","url":123}]`, `[{"type":"github"},{"type":"github"}]`},
 		"empty list":                         {`[]`, `[]`},
 		"empty value":                        {``, ``},
@@ -244,13 +242,33 @@ func TestProfileWorkerRepoListCutsOnlyTheUserinfo(t *testing.T) {
 		if !ok || got != tc.want {
 			t.Errorf("%s: %s copies %q, %v; want %q", name, tc.in, got, ok, tc.want)
 		}
-		if strings.Contains(got, "ghp_secret") || strings.Contains(got, "tok@") || strings.Contains(got, "u:p@") {
-			t.Errorf("%s: the copy keeps userinfo: %s", name, got)
+	}
+	// A value that can't be cleaned with certainty makes the whole list
+	// unusable (the copy then holds the marker), never a copy that keeps it.
+	for name, bad := range map[string]string{
+		"not json":             `not json`,
+		"not a list":           `{"type":"github"}`,
+		"only nulls":           `[null]`,
+		"only non-objects":     `["https://tok@github.com/acme/infra"]`,
+		"scp password":         `[{"type":"github","url":"user:tok@github.com:o/r"},{"type":"github","url":"github.com/acme/apps"}]`,
+		"scp token as login":   `[{"type":"github","url":"ghp_secret@github.com:o/r"}]`,
+		"token in a query":     `[{"type":"gitlab","url":"https://gitlab.corp/g/p.git?private_token=glpat-secret"}]`,
+		"fragment":             `[{"type":"github","url":"github.com/acme/fleet#x"},{"type":"github","url":"github.com/acme/apps"}]`,
+		"\"://\" not a scheme": `[{"type":"github","url":"user:tok@github.com:o/r#://"}]`,
+		"opaque scheme":        `[{"type":"github","url":"user:tok@github.com:o/r"}]`,
+	} {
+		if got, ok := profileWorkerRepoList(bad); ok {
+			t.Errorf("%s: %s copies %q; want refused, so the copy holds the marker", name, bad, got)
 		}
 	}
-	for _, bad := range []string{`not json`, `{"type":"github"}`, `[null]`, `["https://tok@github.com/acme/infra"]`} {
-		if got, ok := profileWorkerRepoList(bad); ok {
-			t.Errorf("%s copies %q; want refused, so the copy holds the marker", bad, got)
+	for _, src := range []string{
+		`[{"type":"github","url":"https://x:ghp_secret@github.com/acme/infra"}]`,
+		`[{"type":"github","url":"ghp_secret@github.com:o/r"}]`,
+		`[{"type":"gitlab","url":"https://gitlab.corp/g/p.git?private_token=ghp_secret"}]`,
+		`[{"type":"github","url":"user:ghp_secret@github.com:o/r#://"}]`,
+	} {
+		if got := profileWorkerGitopsStateData(map[string]string{gitopsStateManagedReposKey: src})[gitopsStateManagedReposKey]; strings.Contains(got, "ghp_secret") {
+			t.Errorf("%s: the copy carries the secret: %q", src, got)
 		}
 	}
 	if got, ok := profileWorkerGitOpsRepo(`{"type":"github","url":"https://tok@github.com:8443/acme/infra"}`); !ok || got != `{"type":"github","url":"https://github.com:8443/acme/infra"}` {
