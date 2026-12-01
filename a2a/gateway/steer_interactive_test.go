@@ -147,3 +147,35 @@ func TestAChildOfAnInteractiveTurnCarriesItsOwner(t *testing.T) {
 		t.Fatalf("with the root trimmed: owner %+v owned %v, want the turn's requester", owner, owned)
 	}
 }
+
+// With the mint off, nothing carries the claim or an owner, and another
+// person's steer at the same tier goes through as before.
+func TestWithTheMintOffAnotherPersonsSteerGoesAsBefore(t *testing.T) {
+	scope := filepath.Join(t.TempDir(), "scope.json")
+	if err := os.WriteFile(scope, []byte(`{"present":true,"projects":["p1"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logs := &lockedBuffer{}
+	r := startRigWithLogger(t, func(c *Config) { c.ScopeFile, c.Namespace = scope, "kubeagents-system" },
+		slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, logs), nil)))
+	r.logs = logs
+	r.g.profiles.put("cluster", &lib.AgentCard{Name: "cluster", Parameters: clusterParams})
+	conv := "discord:steer-int/off"
+	turn := profileTurn(conv, "cluster", targetParams("p1", "us-east1", "prod"))
+	turn.Kind = "group"
+	r.adapter.inbox <- turn
+	var taskID string
+	waitForRecord(t, r, conv, "the active entry", func(rec *SessionRecord) bool {
+		if rec.ActiveTask == nil {
+			return false
+		}
+		taskID = rec.ActiveTask.TaskID
+		ref, ok := rec.TaskRefFor(taskID)
+		return ok && !ref.Interactive && ref.InteractiveOwner == nil
+	})
+	steerAs(r, conv, "st-1", "1002", "include costs")
+	waitFor(t, "the steer recorded", func() bool { return len(steerAuthors(t, r, conv, taskID)) == 1 })
+	if loggedContaining(r, "steer refused")() {
+		t.Fatal("a steer was refused with the mint off")
+	}
+}
