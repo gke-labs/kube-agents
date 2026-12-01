@@ -585,9 +585,13 @@ func TestATeamsCardFactWithOneSideIsQuotedByThatSide(t *testing.T) {
 		map[string]any{"title": "only a title", "value": ""},
 		map[string]any{"title": "", "value": "only a value"},
 		map[string]any{"title": "", "value": ""},
+		map[string]any{"title": " ", "value": " spaced value "},
+		map[string]any{"title": " spaced title ", "value": "\t"},
+		map[string]any{"title": " both ", "value": " sides "},
+		map[string]any{"title": "  ", "value": " "},
 	}}}})
 	got := strings.Join(teamsCardWords(card), "|")
-	if want := "cluster: prod-east|only a title|only a value"; got != want {
+	if want := "cluster: prod-east|only a title|only a value|spaced value|spaced title|both: sides"; got != want {
 		t.Fatalf("words = %q, want %q", got, want)
 	}
 }

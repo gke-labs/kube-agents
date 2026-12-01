@@ -318,6 +318,9 @@ func teamsCardWords(raw json.RawMessage) []string {
 					fact, _ := f.(map[string]any)
 					title, _ := fact[teamsCardTitleKey].(string)
 					value, _ := fact[teamsCardValueKey].(string)
+					// Each side trimmed, as a TextBlock's text is: a side
+					// of spaces alone is an empty side.
+					title, value = strings.TrimSpace(title), strings.TrimSpace(value)
 					switch {
 					case title != "" && value != "":
 						words = append(words, fmt.Sprintf(slackShortcutField, title, value))
