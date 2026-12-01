@@ -230,7 +230,7 @@ Both summary copies print one line after the readings, before `lastActive`:
 whose reading is above zero in the table's order, `none` when every reading is zero, and
 `no reading` when none is present. One line rather than nine reads as the answer to one
 question. Each copy's line cap rises by one: the script's `SUMMARY_MAX_LINES` from 43 to 44, the
-gateway's `usageSummaryMaxLines` from 41 to 42. The nine field names are a list pinned between the
+summary block's `usageSummaryMaxLines` from 41 to 42. The nine field names are a list pinned between the
 copies by the existing copy test, beside the counters and the readings. The privacy audit removes
 this line before it checks the block, the removal
 [`install-model-reading.md`](install-model-reading.md) §2.2 adds for the model line and this
@@ -286,7 +286,7 @@ holds as it stands.
   `common_types.go`, the CRD copies): the `origins` reading kind on the chat target, nine
   specs, nine pointer fields, one pruning record, nine gauge rows, and the presence rule's
   fresh-age requirement on `kubeagents_proposals_opened_read_age_seconds`.
-- **Summary** (`feedback_summary.py`, `a2a/gateway/feedback_summary.go`): the one line, the
+- **Summary** (`feedback_summary.py`, `a2a/lib/feedbacksummary/summary.go`): the one line, the
   pinned field list, the audit's removal of the line, the caps.
 - **Docs**: the observability page (nine rows, the gauge, the one-line answer to "who started
   the PR" in the list of answers), the CRD page, `usage-counters-producer.md`,

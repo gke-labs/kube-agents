@@ -1099,7 +1099,6 @@ class InjectLaneSafeguardsTest(unittest.TestCase):
 # no longer breaks its rule. Kept the way HELD_OUT_IN_PRESUBMIT is: a short
 # written list, each line with its issue, never a way to seat a new case.
 SEAT_BAR_EXEMPT = [
-    ("agent-kanban-smoke", "c-slot", 3984, "names seeded-a, seeded-b and seeded-c in its check and declares no fixture role for any of them"),
     ("pdb-remediation-pr", "c-repository", 3994, "opens a pull request in the pool's GitOps repository and needs checkout-gateway's manifest there, and the scan asserts nothing on its roles about that repository"),
 ]
 FLEET_FIXTURE_STATE_SCRIPT = REPO_ROOT / "hack" / "fleet-fixture-state.py"
