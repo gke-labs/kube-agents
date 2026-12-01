@@ -1406,10 +1406,12 @@ a bug filed that tick counts, and publishes it as `health-email.html` beside
 `data.json`. Its summary is posted to Google Chat once a week (`WEEKLY_HEALTH_CHAT_SPACE` when set, else `CI_HEALTH_CHAT_SPACE`; below).
 
 The week is the seven nightly dates ending on the Sunday before the tick
-(`--week-end` overrides it), compared with the seven before. A night counts
-when strictly more than half of its expected main shards ran to their verdict
-(1 of 1 unsplit, 2 of 2 on a two-shard split, at least 3 of 5 on the five-shard
-split) and it is not a night on which nearly every graded case failed; truncated
+(`--week-end` overrides it), compared with the seven before. A night with a main
+shard still running waits rather than counting on its finished shards; otherwise
+a night counts when strictly more than half of its expected main shards ran to
+their verdict (1 of 1 unsplit, 2 of 2 on a two-shard split, at least 3 of 5 on
+the five-shard split) and it is not a night on which nearly every graded case
+failed; truncated
 or setup-failed shards never contribute cases or models, and a writers shard
 failing never discards the main shards. A night left out because main shards
 died before grading anything is labelled "failed before grading" rather than
@@ -1456,7 +1458,10 @@ stays. The checks:
 - **Truncated builds.** No truncated build is counted and no excluded night is
   included.
 - **Not enough data.** With fewer than 4 counted nights in either week, the
-  intro says so and nothing is called up, down or steady.
+  intro says so and nothing is called up, down or steady. This guard is per
+  night, not per scenario or per shard: a shard that fails setup on several
+  nights leaves its scenarios graded on fewer nights while the week still
+  meets the 4-night bar.
 - **Few scenarios.** An area with fewer than 3 scenarios is marked "few
   scenarios" and gets no trend.
 - **Claims.** Every sentence comes from a template with a rule: "in great

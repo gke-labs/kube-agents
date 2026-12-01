@@ -402,6 +402,20 @@ class SplitNights(Base):
         self.assertNotIn("2026-10-13", week_cut["counted"])
         self.assertEqual(week_cut["left_out"]["2026-10-13"], we.WHY_CUT)
 
+        # A night with 4 finished main shards and main-e still in flight waits
+        # rather than counting on the 4 finished shards.
+        in_flight_runs = [r for r in five_runs() if not (r["job"] == MAIN_E_JOB and r["started"].startswith("2026-10-18"))]
+        in_flight_data = data_of(in_flight_runs)
+        in_flight_data["generated_at"] = "2026-10-18T02:00:00+00:00"
+        in_flight_data["pending_builds"] = [{
+            "build_id": "3000000000000018005", "first_seen": "2026-10-18T00:05:00+00:00",
+            "tier": "nightly",
+            "log_url": f"https://oss.gprow.dev/view/gs/kube-agents-prow/logs/{MAIN_E_JOB}/3000000000000018005",
+        }]
+        week_running = self.week(in_flight_data, store_of(in_flight_runs))
+        self.assertNotIn("2026-10-18", week_running["counted"])
+        self.assertEqual(week_running["left_out"]["2026-10-18"], we.WHY_NO_MAIN_E)
+
     def test_a_main_rerun_keeps_the_other_parts_of_the_cron_night(self):
         runs = split_runs()
         rerun = run(18, [task("chat-1", 0), task("chat-2", 3), task("chat-3", 3)])

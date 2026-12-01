@@ -40,7 +40,8 @@ reason:
 2. truncated builds excluded: no truncated build is counted and no excluded
    night is included;
 3. not enough data: with fewer than MIN_COUNTED_NIGHTS counted nights in
-   either week, nothing is called up, down or steady;
+   either week, nothing is called up, down or steady (this guard is per night,
+   not per scenario or per shard);
 4. few scenarios: an area with fewer than MIN_TREND_SCENARIOS scenarios
    gets no trend call;
 5. claims follow rules: every sentence comes from CLAIM_TEMPLATES and
@@ -739,11 +740,16 @@ def night_status(night: dict[str, dict], data: dict) -> str | None:
     """None for a counted night, else why it is left out.
 
     Each shard is independent: truncated shards are stripped (``clean_night``)
-    and a writers shard failing never discards the main shards. A night counts
+    and a writers shard failing never discards the main shards. A night with a
+    main shard still running waits (``running_parts``); otherwise it counts
     when strictly more than half of its expected main shards ran to a verdict
     and its clean parts did not fail run-wide."""
-    doc = nightly.joined_night_document(night, data, None)
-    absent = set(doc["missing_parts"]) | set(doc["running_parts"])
+    running = nightly.running_nights(data, nightly.parse_iso(data.get("generated_at")))
+    doc = nightly.joined_night_document(night, data, None, running=running)
+    running_main = [p for p in nightly.MAIN_PARTS if p in doc["running_parts"]]
+    if running_main:
+        return WHY_NO_PART[running_main[0]]
+    absent = set(doc["missing_parts"])
     expected_main = [p for p in nightly.MAIN_PARTS if p in night or p in absent or p == nightly.PART_MAIN]
     clean = clean_night(night)
     clean_main = [p for p in expected_main if p in clean]
