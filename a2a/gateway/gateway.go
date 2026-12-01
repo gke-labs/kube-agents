@@ -4090,7 +4090,7 @@ func interactiveOwner(rec *SessionRecord, taskID string) (*TaskRequester, bool) 
 	if ref.Interactive {
 		return ref.Requester, true
 	}
-	if ref.InteractiveBelow {
+	if ref.InteractiveBelow || ref.InteractiveOwner != nil {
 		return ref.InteractiveOwner, true
 	}
 	if ref.RootTaskID != "" && ref.RootTaskID != ref.ID {
