@@ -432,6 +432,13 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
+    # Fixture planted in bench/tf/fleet/main.tf (#2587); parked until the
+    # postsubmit fleet reconcile applies health-check-shadowed-partial across
+    # the pool projects, after which a follow-up moves it to nightly-cases.txt.
+    "networking-health-check-shadowed-partial": (
+        "#2587: needs health-check-shadowed-partial (firewall/hc-narrow-*, firewall/hc-partial-*, "
+        "the world-open VM's hc-narrow tag) applied to every pool project by the postsubmit fleet reconcile"
+    ),
     # Needs a Standard Linux node pool created with kubeletConfig.cpuCfsQuota=false
     # hosting pods with resources.limits.cpu (#2799); drift-pool-outlier in
     # bench/tf/fleet/fixtures.json had to switch from cpuCfsQuota=false to
@@ -448,13 +455,6 @@ FIXTURE_NOT_READY = {
         "#2799: needs kcc-cfs-quota-drift-pool (Config Connector ContainerNodePool "
         "omitting cpuCfsQuota against a live cpuCfsQuota=false GKE pool) planted "
         "on the seeded fleet"
-    ),
-    # Fixture planted in bench/tf/fleet/main.tf (#2587); parked until the
-    # postsubmit fleet reconcile applies health-check-shadowed across the pool
-    # projects, after which a follow-up moves it to nightly-cases.txt.
-    "networking-health-check-shadowed": (
-        "#2587: needs health-check-shadowed (firewall/hc-shadow-allow-*, firewall/hc-shadow-deny-*) "
-        "applied to every pool project by the postsubmit fleet reconcile"
     ),
     # Fixture planted in bench/tf/fleet/defects-a.tf (#7097, #1982); parked
     # until the postsubmit fleet reconcile applies unaccepted-gateway-class

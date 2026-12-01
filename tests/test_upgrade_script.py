@@ -1544,6 +1544,99 @@ class RetagValuesTest(_StubHelm, unittest.TestCase):
         self.assertIn("Could not filter the values of Helm release", proc.stdout)
         self.assertEqual(proc.stderr.count("ABORT BANNER"), 1, proc.stderr)
 
+    def _runtime_class_schema(self, *, declare_shell_sandbox=True):
+        harness_props = {}
+        if declare_shell_sandbox:
+            harness_props["experimental"] = {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "shellSandbox": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {"runtimeClassName": {"type": "string"}},
+                    }
+                },
+            }
+        return json.dumps(
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "platformAgent": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "deployment": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "properties": {
+                                    "availability": {
+                                        "type": "object",
+                                        "additionalProperties": False,
+                                        "properties": {"runtimeClassName": {"type": "string"}},
+                                    }
+                                },
+                            },
+                            "harness": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "properties": harness_props,
+                            },
+                        },
+                    }
+                },
+            }
+        )
+
+    def test_legacy_disabled_gvisor_runtime_class_migrates_to_empty_shell_sandbox(self):
+        """Staged upgrades of pre-PR --enable-gvisor=false installs must not inherit the new gvisor default."""
+        recorded = {"platformAgent": {"deployment": {"availability": {"runtimeClassName": ""}}}}
+        proc = self._run(json.dumps(recorded), schema_text=self._runtime_class_schema())
+        self.assertEqual(
+            self._values(proc),
+            {
+                "platformAgent": {
+                    "deployment": {"availability": {"runtimeClassName": ""}},
+                    "harness": {"experimental": {"shellSandbox": {"runtimeClassName": ""}}},
+                }
+            },
+        )
+
+    def test_legacy_enabled_gvisor_runtime_class_migrates_off_gateway_onto_shell_sandbox(self):
+        """Staged upgrades of pre-PR --enable-gvisor=true installs move gvisor from availability to shellSandbox."""
+        recorded = {"platformAgent": {"deployment": {"availability": {"runtimeClassName": "gvisor"}}}}
+        proc = self._run(json.dumps(recorded), schema_text=self._runtime_class_schema())
+        self.assertEqual(
+            self._values(proc),
+            {
+                "platformAgent": {
+                    "deployment": {"availability": {"runtimeClassName": ""}},
+                    "harness": {"experimental": {"shellSandbox": {"runtimeClassName": "gvisor"}}},
+                }
+            },
+        )
+
+    def test_explicit_shell_sandbox_runtime_class_preserves_gateway_opt_in(self):
+        """Once shellSandbox.runtimeClassName is recorded, an explicit availability.runtimeClassName stays untouched."""
+        recorded = {
+            "platformAgent": {
+                "deployment": {"availability": {"runtimeClassName": "gvisor"}},
+                "harness": {"experimental": {"shellSandbox": {"runtimeClassName": "gvisor"}}},
+            }
+        }
+        proc = self._run(json.dumps(recorded), schema_text=self._runtime_class_schema())
+        self.assertEqual(self._values(proc), recorded)
+
+    def test_rollback_schema_without_shell_sandbox_does_not_synthesize_key(self):
+        """Rolling back to a chart schema without shellSandbox.runtimeClassName leaves legacy availability untouched."""
+        recorded = {"platformAgent": {"deployment": {"availability": {"runtimeClassName": "gvisor"}}}}
+        proc = self._run(
+            json.dumps(recorded),
+            schema_text=self._runtime_class_schema(declare_shell_sandbox=False),
+        )
+        self.assertEqual(self._values(proc), recorded)
+
 
 @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
 class RetagValuesAgainstHelmTest(unittest.TestCase):

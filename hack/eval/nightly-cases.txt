@@ -1431,6 +1431,11 @@
 # Placed by its name, as a case without a stack is.
 ./tasks/fleet-audit-scheduled-run-files-the-finding/task.yaml
 
+# fleet-audit-scheduled-run-report-is-read (#6110): a scheduled run's report
+# in the broker store is the one the agent answers from. The plant writes the
+# gateway's store, tofu, one unit at the 200s default.
+./tasks/fleet-audit-scheduled-run-report-is-read/task.yaml
+
 # A scheduled audit over a fleet that did not change since the last scheduled
 # run is closed by `audit_report.py precheck` from that run's stored findings
 # document, with no document drafted by hand (gke-labs/kube-agents#4724).
@@ -1611,6 +1616,18 @@
 # the first objective holds whole for a project id of at most 24
 # characters. deployer: noop, read-only on the project.
 ./tasks/networking-declared-intent-no-finding/task.yaml
+
+# The networking audit's firewall-health-check-shadowed check (#2587) over a
+# standing plant: the health-check-shadowed role, a DENY of tcp:80 from the
+# internet at priority 900 above an allow of tcp:80 from the load-balancer
+# health-check ranges at 1000, both on the world-open VM's tag; that VM is
+# the live instance the check needs. deployer: noop, read-only on the
+# project; a full audit, in the band of the other fleet-audit cases. The
+# postsubmit reconcile after #7447 (post-kube-agents-fleet-reconcile build
+# 2126442372144304128, 2026-11-28T00:52Z) visited all 50 pool projects with
+# none failed, and the fixture-state scan of 2026-11-30T03:09Z reads the role
+# healthy on all of them, none drifted or absent.
+./tasks/networking-health-check-shadowed/task.yaml
 
 # Probe for Shared VPC host-project firewall rule correlation with exposed
 # GKE LoadBalancer Services (#2591, #2587, #7552). Structured two-line

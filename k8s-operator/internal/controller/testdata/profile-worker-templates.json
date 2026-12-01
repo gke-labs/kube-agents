@@ -268,6 +268,10 @@
                     "value": "/var/run/kube-agents/task-token/token"
                   },
                   {
+                    "name": "FLEET_AUDIT_REPORT_STORE",
+                    "value": "broker"
+                  },
+                  {
                     "name": "A2A_MODEL",
                     "value": "model-default"
                   },
@@ -641,6 +645,10 @@
               {
                 "name": "CREDENTIAL_PROXY_TASK_TOKEN_FILE",
                 "value": "/var/run/kube-agents/task-token/token"
+              },
+              {
+                "name": "FLEET_AUDIT_REPORT_STORE",
+                "value": "broker"
               },
               {
                 "name": "A2A_MODEL",
@@ -1052,6 +1060,10 @@
                     "value": "/var/run/kube-agents/task-token/token"
                   },
                   {
+                    "name": "FLEET_AUDIT_REPORT_STORE",
+                    "value": "broker"
+                  },
+                  {
                     "name": "A2A_CORE_AGENT_PERSONA_REQUIRED",
                     "value": "true"
                   },
@@ -1417,6 +1429,10 @@
               {
                 "name": "CREDENTIAL_PROXY_TASK_TOKEN_FILE",
                 "value": "/var/run/kube-agents/task-token/token"
+              },
+              {
+                "name": "FLEET_AUDIT_REPORT_STORE",
+                "value": "broker"
               },
               {
                 "name": "PROFILE_WORKER_ONE_SHOT",
@@ -1827,6 +1843,10 @@
                     "value": "/var/run/kube-agents/task-token/token"
                   },
                   {
+                    "name": "FLEET_AUDIT_REPORT_STORE",
+                    "value": "broker"
+                  },
+                  {
                     "name": "A2A_MODEL",
                     "value": "model-default"
                   },
@@ -2217,6 +2237,10 @@
               {
                 "name": "CREDENTIAL_PROXY_TASK_TOKEN_FILE",
                 "value": "/var/run/kube-agents/task-token/token"
+              },
+              {
+                "name": "FLEET_AUDIT_REPORT_STORE",
+                "value": "broker"
               },
               {
                 "name": "A2A_MODEL",

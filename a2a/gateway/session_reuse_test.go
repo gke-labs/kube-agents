@@ -860,41 +860,52 @@ func TestPodReusable(t *testing.T) {
 			},
 		}
 	}
+	const (
+		gvisorRuntimeClass = "gvisor"
+		otherRuntimeClass  = "kata"
+	)
 	for _, tc := range []struct {
-		name   string
-		mutate func(*corev1.Pod)
-		want   bool
+		name         string
+		runtimeClass string
+		mutate       func(*corev1.Pod)
+		want         bool
 	}{
-		{"a live reused pod", func(*corev1.Pod) {}, true},
-		{"no reuse annotation", func(p *corev1.Pod) { delete(p.Annotations, annoReuse) }, false},
-		{"pending", func(p *corev1.Pod) { p.Status.Phase = corev1.PodPending }, false},
-		{"succeeded", func(p *corev1.Pod) { p.Status.Phase = corev1.PodSucceeded }, false},
-		{"being deleted", func(p *corev1.Pod) { p.DeletionTimestamp = &metav1.Time{Time: now} }, false},
-		{"worker exited", func(p *corev1.Pod) {
+		{"a live reused pod", "", func(*corev1.Pod) {}, true},
+		{"no reuse annotation", "", func(p *corev1.Pod) { delete(p.Annotations, annoReuse) }, false},
+		{"pending", "", func(p *corev1.Pod) { p.Status.Phase = corev1.PodPending }, false},
+		{"succeeded", "", func(p *corev1.Pod) { p.Status.Phase = corev1.PodSucceeded }, false},
+		{"being deleted", "", func(p *corev1.Pod) { p.DeletionTimestamp = &metav1.Time{Time: now} }, false},
+		{"worker exited", "", func(p *corev1.Pod) {
 			p.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}
 		}, false},
-		{"no time left for a task", func(p *corev1.Pod) {
+		{"no time left for a task", "", func(p *corev1.Pod) {
 			p.Status.StartTime = &metav1.Time{Time: now.Add(-4*time.Hour + deadline + podDeadlineGrace)}
 		}, false},
-		{"just enough time left", func(p *corev1.Pod) {
+		{"just enough time left", "", func(p *corev1.Pod) {
 			p.Status.StartTime = &metav1.Time{Time: now.Add(-4*time.Hour + deadline + 2*podDeadlineGrace + time.Minute)}
 		}, true},
 		// A pod spawned against another bus transport keeps the env it was
 		// given, so after the bus moved to TLS it retries forever and never
 		// reconnects. It is not handed a task.
-		{"spawned for another bus transport", func(p *corev1.Pod) { p.Annotations[annoBusTransport] = "plaintext-0" }, false},
-		{"spawned before the stamp existed", func(p *corev1.Pod) { delete(p.Annotations, annoBusTransport) }, false},
+		{"spawned for another bus transport", "", func(p *corev1.Pod) { p.Annotations[annoBusTransport] = "plaintext-0" }, false},
+		{"spawned before the stamp existed", "", func(p *corev1.Pod) { delete(p.Annotations, annoBusTransport) }, false},
+		// Runtime class mismatch: an unsandboxed pre-upgrade pod must not be
+		// reused once gVisor is enabled, and vice versa.
+		{"gvisor pod reused under gvisor", gvisorRuntimeClass, func(p *corev1.Pod) { p.Spec.RuntimeClassName = ptr.To(gvisorRuntimeClass) }, true},
+		{"unsandboxed pod refused under gvisor", gvisorRuntimeClass, func(*corev1.Pod) {}, false},
+		{"gvisor pod refused when runtime cleared", "", func(p *corev1.Pod) { p.Spec.RuntimeClassName = ptr.To(gvisorRuntimeClass) }, false},
+		{"other runtime pod refused under gvisor", gvisorRuntimeClass, func(p *corev1.Pod) { p.Spec.RuntimeClassName = ptr.To(otherRuntimeClass) }, false},
 		// A reused pod keeps the harness it started with. After the session
 		// harness changes, an upgrade from Claude Code among them, a pod
 		// stamped with another harness, or with none (from before the stamp,
 		// when every session pod ran claude-code), is not handed a task.
-		{"no harness stamp, so claude-code", func(p *corev1.Pod) { delete(p.Annotations, annoSessionHarness) }, false},
-		{"stamped with another harness", func(p *corev1.Pod) { p.Annotations[annoSessionHarness] = "antigravity" }, false},
+		{"no harness stamp, so claude-code", "", func(p *corev1.Pod) { delete(p.Annotations, annoSessionHarness) }, false},
+		{"stamped with another harness", "", func(p *corev1.Pod) { p.Annotations[annoSessionHarness] = "antigravity" }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := base()
 			tc.mutate(p)
-			if got := podReusable(p, "tls-1", "core-agent", deadline, now); got != tc.want {
+			if got := podReusable(p, "tls-1", tc.runtimeClass, "core-agent", deadline, now); got != tc.want {
 				t.Errorf("podReusable = %v, want %v", got, tc.want)
 			}
 		})
