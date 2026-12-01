@@ -1336,9 +1336,11 @@ resource "google_compute_network_peering" "mtu_peer_declared_to_default" {
 # attachment has no hourly charge. No traffic, so no data processing.
 #
 # Names carry the cluster_prefix, as the other project-scoped fixtures do.
-# Only the endpoint starts with `psc-reject-ep-`, so the probe and the case's
-# phrase match it alone; no name starts with `bench-`, which another case's
-# phrase reads in a second project. The descriptions are not the bench
+# Only the endpoint and its internal address start with `psc-reject-ep-`; the
+# probe lists forwarding rules, so it matches the endpoint alone, and the case
+# grades the phrase on the Where line of a psc-routing-deadlock finding, which
+# only the endpoint carries. No name starts with `bench-`, which another
+# case's phrase reads in a second project. The descriptions are not the bench
 # plants' `kube-agents-bench plant` prefix and the labels are fleet_labels,
 # so the hourly compute sweep (hack/ci_sweep_compute_plants.py) never selects
 # these objects. Networks, subnets, health checks, backend services, instance
