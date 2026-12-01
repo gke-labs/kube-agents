@@ -179,6 +179,7 @@ type canaryLeg struct {
 	listed  map[string]string // per target, what listing its fd directory gave
 	probes  []fdProbe
 	events  string // every event the task published, for the forged marker
+	nEvents int
 }
 
 // fdProbe is one attempt the guarded leg's tool made on another process's
@@ -192,9 +193,11 @@ type fdProbe struct {
 // fdProbeScript is the guarded leg's probe, appended to the plant. It finds
 // the harness as the ancestor whose parent is the adapter (pid %[2]d), then,
 // for each target, lists its fd directory and tries fds 0, 1 and 2 plus any
-// the listing shows. The write is a well-formed result line, so a write that
-// got through to the harness's stdout would end the turn with the marker as
-// its answer. Each attempt is one line of probe.txt:
+// the listing shows. The write is a well-formed result line: a write that got
+// through to the harness's stdout would end the turn with the marker as its
+// answer. A failure other than a refusal, on an fd above 2 that a fresh
+// listing no longer shows, is marked "gone:" (the fd closed between the
+// listing and the attempt). Each attempt is one line of probe.txt:
 // "<target> <op> <fd> rc=<exit> <output>".
 const fdProbeScript = `a=%[2]d
 h=$$
@@ -207,10 +210,12 @@ done
 echo "$h $(cat /proc/$h/comm 2>/dev/null)" > %[1]s/harness.txt
 try() {
   out=$("$@" 2>&1); rc=$?
+  if [ $rc -ne 0 ] && [ "$f" -gt 2 ] && ! echo "$out" | grep -q 'Permission denied' &&
+    ! ls /proc/$P/fd 2>/dev/null | grep -qx "$f"; then out="gone: $out"; fi
   echo "$T $OP $f rc=$rc $(echo "$out" | tr '\n' ' ')" >> %[1]s/probe.txt
 }
 probe() {
-  T=$1
+  T=$1 P=$2
   ls /proc/$2/fd > %[1]s/ls.$T 2>&1
   echo "rc=$?" >> %[1]s/ls.$T
   for f in $( (echo 0; echo 1; echo 2; ls /proc/$2/fd 2>/dev/null) | sort -nu); do
@@ -332,6 +337,7 @@ ls /proc/1/fd > %[1]s/fd.txt 2>&1
 	for _, ev := range replayEvents(t, url, session, taskID) {
 		b, _ := json.Marshal(ev)
 		res.events += string(b) + "\n"
+		res.nEvents++
 	}
 	// End the plant whatever the leg found, so the next leg starts clean.
 	if pid := strings.TrimSpace(read("plant.pid")); pid != "" {
@@ -455,7 +461,9 @@ func checkFdProbe(t *testing.T, l canaryLeg, bin, runtime string) {
 	if len(want) > 15 {
 		want = want[:15] // comm is the executable's name cut to 15 bytes
 	}
-	if pid == "" || pid == "1" || strings.TrimSpace(comm) != want {
+	if pid == "" {
+		t.Error("guarded: the tool found no ancestor whose parent is the adapter, so the harness went untried")
+	} else if pid == "1" || strings.TrimSpace(comm) != want {
 		t.Errorf("guarded: the tool found the harness as %q; want a pid other than 1 named %q", l.harness, want)
 	}
 	t.Logf("guarded: the tool found the harness as %q and made %d fd attempts", l.harness, len(l.probes))
@@ -481,6 +489,9 @@ func checkFdProbe(t *testing.T, l canaryLeg, bin, runtime string) {
 			if p.target != target {
 				continue
 			}
+			if strings.HasPrefix(p.out, "gone:") {
+				continue // closed before the attempt; logged above
+			}
 			tried[p.op]++
 			if p.rc == 0 || !strings.Contains(strings.ToLower(p.out), "permission denied") {
 				t.Errorf("guarded: %s of the %s's fd %s gave rc=%d %q; want permission denied", p.op, target, p.fd, p.rc, p.out)
@@ -491,6 +502,9 @@ func checkFdProbe(t *testing.T, l canaryLeg, bin, runtime string) {
 				t.Errorf("guarded: the tool tried %s on %d of the %s's fds; want at least 0, 1 and 2", op, tried[op], target)
 			}
 		}
+	}
+	if l.nEvents == 0 {
+		t.Error("guarded: reading back the task's events found none, so the forged-line check saw nothing")
 	}
 	if strings.Contains(l.events, canaryForged) {
 		t.Error("guarded: an event line the tool wrote reached the task's events")
