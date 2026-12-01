@@ -4440,7 +4440,15 @@ class VcsBroker:
                             status=automation_rules.INVALID,
                             error=f"not read ({type(exc).__name__})",
                         )
-                if resolved_base and target_branch == resolved_base:
+                rules_in_ctx = out_context.get("rules")
+                wants_dm = (
+                    bool(resolved_base)
+                    and target_branch == resolved_base
+                    and self._automerge_switch() in automerge_eligibility.LABELLING_SWITCH_VALUES
+                    and automation_rules.install_max_risk_ceiling() != "off"
+                    and (rules_in_ctx is None or automation_rules.has_risk_allow_rules(rules_in_ctx))
+                )
+                if wants_dm:
                     try:
                         out_context["decision_memory"] = self._evaluate_decision_memory_git(
                             bare_git,

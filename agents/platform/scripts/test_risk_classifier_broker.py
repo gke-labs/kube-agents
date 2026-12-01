@@ -1793,6 +1793,94 @@ automerge:
             self.assertEqual(am_state, "pending")
             self.assertIn("held:", am_desc)
 
+    def test_decision_memory_skipped_when_automerge_off_or_no_max_risk_rules(self) -> None:
+        """Decision Memory evaluation is skipped when auto-merge is off, ceiling is off, or no max_risk rules exist."""
+        self._seed_okf_on_main(
+            "knowledge/decisions/DEC-2026-094-skip.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-094\n"
+            "title: Warn when web replicas is below 5\n"
+            "status: active\n"
+            "date: 2026-11-20\n"
+            "scope:\n"
+            "  paths:\n"
+            "    - clusters/test-c1/web.yaml\n"
+            "guard:\n"
+            "  rule: Keep web replicas >= 5.\n"
+            "  severity: warn\n"
+            "  expect:\n"
+            "    file: clusters/test-c1/web.yaml\n"
+            "    path: spec.replicas\n"
+            "    op: \">=\"\n"
+            "    value: 5\n"
+            "---\n\nWarn below 5.\n",
+            "add okf decision to verify skip gating",
+        )
+        sha = self._push_branch(
+            "platform-agent/okf-skip-off",
+            {"clusters/test-c1/web.yaml": DEPLOY_V1.replace("replicas: 3", "replicas: 4")},
+        )
+        self.forge.proposals[163] = {
+            "number": 163, "state": "open", "author": "kube-agents-bot",
+            "source": "platform-agent/okf-skip-off", "sourceRepo": "acme/infra",
+            "sourceRevision": sha, "target": "main", "labels": [],
+        }
+
+        # 1. KUBEAGENTS_AUTOMERGE=off skips Decision Memory on both risk_label and classify_risk.
+        broker_off = self._make_broker(switch="off")
+        with mock.patch.object(
+            broker_off, "_evaluate_decision_memory_git", wraps=broker_off._evaluate_decision_memory_git
+        ) as dm_spy:
+            lbl_off = self._risk_label(broker_off, 163)
+            cls_off = broker_off.proposal_classify_risk({"repository": "acme/infra", "number": 163})
+            dm_spy.assert_not_called()
+            self.assertFalse(lbl_off["labelled"])
+            self.assertIn("risk:low", self.forge.proposals[163]["labels"])
+            self.assertFalse(cls_off["automerge"]["eligible_for_automerge"])
+
+        # 2. KUBEAGENTS_AUTOMERGE=on with KUBEAGENTS_AUTOMERGE_MAX_RISK unset (off) skips Decision Memory.
+        broker_on = self._make_broker(switch="on")
+        env_no_ceiling = {k: v for k, v in os.environ.items() if k != "KUBEAGENTS_AUTOMERGE_MAX_RISK"}
+        with (
+            mock.patch.dict(os.environ, env_no_ceiling, clear=True),
+            mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True),
+            mock.patch.object(
+                broker_on, "_evaluate_decision_memory_git", wraps=broker_on._evaluate_decision_memory_git
+            ) as dm_spy,
+        ):
+            lbl_no_ceil = self._risk_label(broker_on, 163)
+            dm_spy.assert_not_called()
+            self.assertFalse(lbl_no_ceil["labelled"])
+
+        # 3. KUBEAGENTS_AUTOMERGE=on with automation.yaml containing no max_risk rules skips Decision Memory.
+        self._seed_okf_on_main(
+            ".kube-agents/automation.yaml",
+            "version: 1\nautomerge:\n  allow:\n    - fix: no-pdb\n      environments: [dev]\n",
+            "replace automation.yaml with no-pdb-only rule",
+        )
+        sha_no_rules = self._push_branch(
+            "platform-agent/okf-skip-no-max-risk",
+            {"clusters/test-c1/web.yaml": DEPLOY_V1.replace("replicas: 3", "replicas: 4")},
+        )
+        self.forge.proposals[164] = {
+            "number": 164, "state": "open", "author": "kube-agents-bot",
+            "source": "platform-agent/okf-skip-no-max-risk", "sourceRepo": "acme/infra",
+            "sourceRevision": sha_no_rules, "target": "main", "labels": [],
+        }
+        with (
+            mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True),
+            mock.patch.object(
+                broker_on, "_evaluate_decision_memory_git", wraps=broker_on._evaluate_decision_memory_git
+            ) as dm_spy,
+        ):
+            lbl_no_rules = self._risk_label(broker_on, 164)
+            cls_no_rules = broker_on.proposal_classify_risk({"repository": "acme/infra", "number": 164})
+            dm_spy.assert_not_called()
+            self.assertFalse(lbl_no_rules["labelled"])
+            self.assertIn("no max_risk allow rules", lbl_no_rules["reason"])
+            self.assertFalse(cls_no_rules["automerge"]["eligible_for_automerge"])
+
 
 class CommitStatusForgeTests(unittest.TestCase):
     """Verify broker-internal `commit_status_set` across forge providers via the public `providers` surface."""
