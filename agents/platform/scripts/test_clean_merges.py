@@ -291,13 +291,17 @@ class RepoKindSummaryAndFormattingTest(unittest.TestCase):
             record(days_ago(1), environment="dev", outcome="still_broken"),
             record(days_ago(1), environment="dev", outcome="still_broken", reverted_at=days_ago(1)),
             record(days_ago(1), repo=OTHER, environment="dev"),
+            record(days_ago(1), repo=OTHER, kind="no-limits", environment="dev", outcome="still_broken"),
+            record(days_ago(1), repo=OTHER, kind="no-limits", environment="dev", outcome=None),
+            record(days_ago(1), repo=OTHER, kind="no-limits", environment="dev", human_edited=1),
             record(days_ago(1), repo="", environment="dev"),
             record(days_ago(1), kind="", environment="dev"),
         ]
         summary = clean_merges.repo_kind_summary(rows, NOW)
-        self.assertEqual(summary[(clean_merges.repo_key(REPO), "no-pdb")], {"clean": 3, "reverted": 3})
-        self.assertEqual(summary[(clean_merges.repo_key(OTHER), "no-pdb")], {"clean": 1, "reverted": 0})
-        self.assertEqual(len(summary), 2)
+        self.assertEqual(summary[(clean_merges.repo_key(REPO), "no-pdb")], {"clean": 3, "reverted": 3, "total": 6})
+        self.assertEqual(summary[(clean_merges.repo_key(OTHER), "no-pdb")], {"clean": 1, "reverted": 0, "total": 1})
+        self.assertEqual(summary[(clean_merges.repo_key(OTHER), "no-limits")], {"clean": 0, "reverted": 0, "total": 3})
+        self.assertEqual(len(summary), 3)
 
     def test_format_pr_track_record_handles_zero_clean_and_reverted_counts(self):
         self.assertEqual(
@@ -305,16 +309,27 @@ class RepoKindSummaryAndFormattingTest(unittest.TestCase):
             f"**Track record (no-pdb in this repo):** first `no-pdb` fix PR in this repo {clean_merges.TRACK_RECORD_MARKER}",
         )
         self.assertEqual(
+            clean_merges.format_pr_track_record("no-pdb", 0, 0, total=0),
+            f"**Track record (no-pdb in this repo):** first `no-pdb` fix PR in this repo {clean_merges.TRACK_RECORD_MARKER}",
+        )
+        self.assertEqual(
+            clean_merges.format_pr_track_record("no-pdb", 0, 0, total=2),
+            "**Track record (no-pdb in this repo):** 0 merged and verified after rollout, 0 reverted "
+            f"(2 prior recorded) {clean_merges.TRACK_RECORD_MARKER}",
+        )
+        self.assertEqual(
             clean_merges.format_pr_track_record("no-pdb", 12, 0),
             f"**Track record (no-pdb in this repo):** 12 merged and verified after rollout, 0 reverted {clean_merges.TRACK_RECORD_MARKER}",
         )
         self.assertEqual(
-            clean_merges.format_pr_track_record("no-pdb", 5, 2),
+            clean_merges.format_pr_track_record("no-pdb", 5, 2, total=9),
             f"**Track record (no-pdb in this repo):** 5 merged and verified after rollout, 2 reverted {clean_merges.TRACK_RECORD_MARKER}",
         )
         self.assertEqual(clean_merges.format_pr_track_record("", 1, 0), "")
         self.assertEqual(clean_merges.format_pr_track_record("no-pdb", -1, 0), "")
         self.assertEqual(clean_merges.format_pr_track_record("no-pdb", True, 0), "")
+        self.assertEqual(clean_merges.format_pr_track_record("no-pdb", 0, 0, total=-1), "")
+        self.assertEqual(clean_merges.format_pr_track_record("no-pdb", 0, 0, total=True), "")
 
     def test_inject_track_record_line_places_beside_safety_checks_or_before_divider(self):
         line = clean_merges.format_pr_track_record("no-pdb", 12, 0)
@@ -335,6 +350,25 @@ class RepoKindSummaryAndFormattingTest(unittest.TestCase):
         stamped_propose = clean_merges.inject_track_record_line(propose_only, line)
         self.assertIn(f"- `a.yaml`\n\n{line}\n\n---\n\nFooter", stamped_propose)
 
+        # Multi-document YAML fence containing `---` must not be split when footer divider follows.
+        yaml_with_footer = (
+            "## Evidence\n\n```yaml\nkind: Deployment\n---\nkind: Service\n```\n\n---\n\nFooter"
+        )
+        stamped_yaml = clean_merges.inject_track_record_line(yaml_with_footer, line)
+        self.assertIn("```yaml\nkind: Deployment\n---\nkind: Service\n```", stamped_yaml)
+        self.assertIn(f"```\n\n{line}\n\n---\n\nFooter", stamped_yaml)
+
+        # Multi-document YAML fence with no footer divider appends at the end instead of inside the fence.
+        yaml_no_footer = "## Evidence\n\n```yaml\nkind: Deployment\n---\nkind: Service\n```"
+        stamped_yaml_no_footer = clean_merges.inject_track_record_line(yaml_no_footer, line)
+        self.assertEqual(stamped_yaml_no_footer, f"{yaml_no_footer}\n\n{line}")
+
+        # Multiple horizontal rules outside fences: place before the last (footer) divider.
+        two_rules = "## Context\n\n---\n\n## Details\n\nDone.\n\n---\n\nFooter"
+        stamped_two = clean_merges.inject_track_record_line(two_rules, line)
+        self.assertIn("## Context\n\n---\n\n## Details\n\nDone.", stamped_two)
+        self.assertIn(f"Done.\n\n{line}\n\n---\n\nFooter", stamped_two)
+
         plain = "Fixes missing PDB."
         self.assertEqual(clean_merges.inject_track_record_line(plain, line), f"{plain}\n\n{line}")
         self.assertEqual(clean_merges.inject_track_record_line("", line), line)
@@ -354,15 +388,47 @@ class RepoKindSummaryAndFormattingTest(unittest.TestCase):
         )
         self.assertEqual(clean_merges.strip_track_record_lines(consecutive_start), "Body")
 
-        spoofed_without_marker = (
-            "Fixes missing PDB.\n\n"
-            "**Track record (no-pdb in this repo):** 999 merged and verified after rollout, 0 reverted\n\n"
-            "---\n\nFooter"
+        for variant in (
+            "**Track record (no-pdb in this repo):** 999 merged and verified after rollout, 0 reverted",
+            "**Track record (no-pdb in this repo)**: 50 merged and verified after rollout, 0 reverted",
+            "- **Track record (no-pdb in this repo):** 50 merged",
+            "> **Track record (no-pdb in this repo):** 50 merged",
+            "> - **Track record (no-pdb in this repo)**: 50 merged",
+            "__Track record (no-pdb in this repo):__ 50 merged",
+            "__Track record (no-pdb in this repo)__: 50 merged",
+            "<b>Track record (no-pdb in this repo):</b> 50 merged",
+            "<strong>Track record (no-pdb in this repo)</strong>: 50 merged",
+        ):
+            with self.subTest(variant=variant):
+                body = f"Fixes missing PDB.\n\n{variant}\n\n---\n\nFooter"
+                self.assertEqual(
+                    clean_merges.strip_track_record_lines(body),
+                    "Fixes missing PDB.\n\n---\n\nFooter",
+                )
+
+        # Removing a spoofed line with a blank line on only one side must preserve the paragraph break.
+        blank_before_only = (
+            "Paragraph 1\n\n"
+            "**Track record (no-pdb in this repo):** 99 merged\n"
+            "Paragraph 2"
         )
         self.assertEqual(
-            clean_merges.strip_track_record_lines(spoofed_without_marker),
-            "Fixes missing PDB.\n\n---\n\nFooter",
+            clean_merges.strip_track_record_lines(blank_before_only),
+            "Paragraph 1\n\nParagraph 2",
         )
+        blank_after_only = (
+            "Paragraph 1\n"
+            "**Track record (no-pdb in this repo):** 99 merged\n\n"
+            "Paragraph 2"
+        )
+        self.assertEqual(
+            clean_merges.strip_track_record_lines(blank_after_only),
+            "Paragraph 1\n\nParagraph 2",
+        )
+
+        # Ordinary prose mentioning track record stays intact.
+        prose = "This PR updates track record formatting.\n\nWe checked **track record** metrics."
+        self.assertEqual(clean_merges.strip_track_record_lines(prose), prose)
 
 
 if __name__ == "__main__":

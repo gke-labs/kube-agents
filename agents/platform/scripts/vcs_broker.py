@@ -1013,7 +1013,7 @@ class VcsBroker:
         auto_label_risk: bool = False,
         on_decision_memory_check: Callable[[str], None] | None = None,
         allowed_commit_emails: Callable[[str, str], frozenset[str]] | None = None,
-        track_record_reader: Callable[[str, str], tuple[int, int] | None] | None = None,
+        track_record_reader: Callable[[str, str], tuple[int, int] | tuple[int, int, int] | None] | None = None,
     ) -> None:
         self.scratch_root = Path(scratch_root)
         self.on_decision_memory_check = on_decision_memory_check
@@ -2072,12 +2072,15 @@ class VcsBroker:
                 policy_base_rev,
                 tip,
             )
-            # Strip carried risk:* and auto-merge labels BEFORE pushing so a
-            # synchronize pipeline triggered by the push never sees stale labels
-            # on the new, unjudged head commit.
+            # Strip carried risk:* and auto-merge labels (and any stale
+            # track-record banner) BEFORE pushing so a synchronize pipeline or
+            # reviewer never sees judgements from the previous diff on the new
+            # head commit.
             open_numbers = (
                 self._drop_practice_label(bound, branch) if (existing_head or advance) else []
             )
+            if self._track_record_reader is not None and open_numbers:
+                self._drop_track_record_banner(bound, open_numbers)
             git(root, "push", "origin", f"{_INCOMING}:refs/heads/{branch}")
         finally:
             bundle.unlink(missing_ok=True)
@@ -2090,6 +2093,11 @@ class VcsBroker:
                 )
                 if isinstance(r_res, dict):
                     risk_summaries.append(_risk_summary_payload(r_res))
+        if self._track_record_reader is not None and open_numbers:
+            for num in open_numbers[:_MAX_PUBLISH_RISK_PROPOSALS]:
+                self._best_effort_track_record(
+                    bound, payload, {"number": num}, expected_head_sha=tip
+                )
         result: dict[str, Any] = {"branch": branch, "revision": tip}
         if dm_markdown:
             result["decisionMemoryMarkdown"] = dm_markdown
@@ -3342,7 +3350,7 @@ class VcsBroker:
                             LOGGER.warning("proposal_update label strip failed repo=%s number=%s: %s", bound.repo, num, exc)
         if (
             self._track_record_reader is not None
-            and isinstance(send_payload.get("body"), str)
+            and (isinstance(send_payload.get("body"), str) or send_payload.get("target") is not None)
             and isinstance(updated, dict)
         ):
             prop = updated.get("proposal")
@@ -3713,8 +3721,37 @@ class VcsBroker:
             return payload
         return {**payload, "body": cleaned}
 
+    def _drop_track_record_banner(self, bound: Binding, open_numbers: list[int]) -> None:
+        """Strip any broker-stamped track-record line from open proposals before pushing new commits."""
+        if not open_numbers or "proposal-update" not in getattr(bound.forge, "verbs", ()):
+            return
+        for num in open_numbers[:_MAX_PUBLISH_RISK_PROPOSALS]:
+            try:
+                view = bound.forge.proposal_view(bound.api, bound.repo, {"number": num}) or {}
+                proposal = view.get("proposal") or {}
+                if proposal.get("state") != OPEN_PROPOSAL_STATE:
+                    continue
+                body = proposal.get("body")
+                if not isinstance(body, str) or not body:
+                    continue
+                stripped = clean_merges.strip_track_record_lines(body)
+                if stripped != body:
+                    bound.forge.proposal_update(bound.api, bound.repo, {"number": num, "body": stripped})
+            except Exception as exc:  # noqa: BLE001 -- the push stands either way
+                LOGGER.warning(
+                    "track record strip before push skipped repo=%s number=%s: %s",
+                    bound.repo,
+                    num,
+                    str(exc)[:TRACK_RECORD_ERROR_MAX_CHARS],
+                )
+
     def _best_effort_track_record(
-        self, bound: Binding, payload: dict[str, Any], prop: dict[str, Any]
+        self,
+        bound: Binding,
+        payload: dict[str, Any],
+        prop: dict[str, Any],
+        *,
+        expected_head_sha: str = "",
     ) -> None:
         """Stamp the deterministic per-kind, per-repo track record on a recognized fix PR. Never raises."""
         num = prop.get("number")
@@ -3725,8 +3762,17 @@ class VcsBroker:
             proposal = view.get("proposal") or prop
             if proposal.get("state") != OPEN_PROPOSAL_STATE:
                 return
+            if expected_head_sha and str(proposal.get("sourceRevision") or "") != expected_head_sha:
+                return
+            current_body = str(
+                proposal.get("body") if proposal.get("body") is not None else (payload.get("body") or "")
+            )
             kind = self._recognized_recipe_kind(bound, payload, proposal, view.get("diff"))
             if kind is None:
+                stripped = clean_merges.strip_track_record_lines(current_body)
+                if stripped != current_body:
+                    bound.forge.proposal_update(bound.api, bound.repo, {"number": num, "body": stripped})
+                    prop["body"] = stripped
                 return
             clone_url_fn = getattr(bound.forge, "clone_url", None)
             repo_url = str(clone_url_fn(bound.repo) or "") if callable(clone_url_fn) else ""
@@ -3734,14 +3780,19 @@ class VcsBroker:
                 repo_url = str(payload.get("repository") or "")
             counts = self._track_record_reader(repo_url, kind)
             if counts is None:
+                stripped = clean_merges.strip_track_record_lines(current_body)
+                if stripped != current_body:
+                    bound.forge.proposal_update(bound.api, bound.repo, {"number": num, "body": stripped})
+                    prop["body"] = stripped
                 return
-            clean, reverted = counts
-            line = clean_merges.format_pr_track_record(kind, clean, reverted)
+            if len(counts) == 2:
+                clean, reverted = counts
+                total = None
+            else:
+                clean, reverted, total = counts
+            line = clean_merges.format_pr_track_record(kind, clean, reverted, total=total)
             if not line:
                 return
-            current_body = str(
-                proposal.get("body") if proposal.get("body") is not None else (payload.get("body") or "")
-            )
             updated_body = clean_merges.inject_track_record_line(current_body, line)
             if updated_body != current_body:
                 bound.forge.proposal_update(bound.api, bound.repo, {"number": num, "body": updated_body})
@@ -3855,7 +3906,12 @@ class VcsBroker:
             and bool(getattr(bound.forge, "commit_statuses", False))
             and "proposal-list" in getattr(bound.forge, "verbs", ())
         )
-        if not has_labels and not wants_open_for_status:
+        wants_open_for_track_record = (
+            self._track_record_reader is not None
+            and "proposal-list" in getattr(bound.forge, "verbs", ())
+            and "proposal-update" in getattr(bound.forge, "verbs", ())
+        )
+        if not has_labels and not wants_open_for_status and not wants_open_for_track_record:
             return []
         open_numbers: list[int] = []
         try:
@@ -5359,17 +5415,17 @@ def dial_reported() -> bool:
 TRACK_RECORD_STATE_FILE = "/var/lib/credential-proxy/track-record.json"
 TRACK_RECORD_MAX_ENTRIES = 10000
 _track_record_lock = threading.Lock()
-_track_record: dict[tuple[str, str], tuple[int, int]] | None = None
+_track_record: dict[tuple[str, str], tuple[int, int, int]] | None = None
 
 
 def _track_record_state_path() -> Path:
     return Path(TRACK_RECORD_STATE_FILE)
 
 
-def _parse_track_record_entries(counts: Any) -> dict[tuple[str, str], tuple[int, int]]:
+def _parse_track_record_entries(counts: Any) -> dict[tuple[str, str], tuple[int, int, int]]:
     if not isinstance(counts, list) or len(counts) > TRACK_RECORD_MAX_ENTRIES:
         raise ValueError(f"counts must be a list of at most {TRACK_RECORD_MAX_ENTRIES} entries")
-    parsed: dict[tuple[str, str], tuple[int, int]] = {}
+    parsed: dict[tuple[str, str], tuple[int, int, int]] = {}
     for item in counts:
         if not isinstance(item, dict):
             raise ValueError("each count entry must be an object")
@@ -5377,6 +5433,7 @@ def _parse_track_record_entries(counts: Any) -> dict[tuple[str, str], tuple[int,
         kind = item.get("kind")
         clean = item.get("clean")
         reverted = item.get("reverted")
+        total = item.get("total")
         if (
             not isinstance(repo_key, str)
             or not repo_key.strip()
@@ -5386,19 +5443,21 @@ def _parse_track_record_entries(counts: Any) -> dict[tuple[str, str], tuple[int,
             or clean < 0
             or type(reverted) is not int
             or reverted < 0
+            or (total is not None and (type(total) is not int or total < 0))
         ):
             raise ValueError("each count entry requires non-empty repo_key, kind and non-negative int clean, reverted")
-        parsed[(repo_key.strip().lower(), kind.strip())] = (clean, reverted)
+        resolved_total = total if total is not None else max(clean, reverted)
+        parsed[(repo_key.strip().lower(), kind.strip())] = (clean, reverted, resolved_total)
     return parsed
 
 
-def set_track_record(counts: list[dict[str, Any]]) -> dict[tuple[str, str], tuple[int, int]]:
+def set_track_record(counts: list[dict[str, Any]]) -> dict[tuple[str, str], tuple[int, int, int]]:
     """Record the per-(repo_key, kind) track record reported by the agent pod; ValueError on bad input."""
     global _track_record
     parsed = _parse_track_record_entries(counts)
     serialized = [
-        {"repo_key": key, "kind": kind, "clean": clean, "reverted": reverted}
-        for (key, kind), (clean, reverted) in sorted(parsed.items())
+        {"repo_key": key, "kind": kind, "clean": clean, "reverted": reverted, "total": total}
+        for (key, kind), (clean, reverted, total) in sorted(parsed.items())
     ]
     path = _track_record_state_path()
     with _track_record_lock:
@@ -5413,8 +5472,8 @@ def set_track_record(counts: list[dict[str, Any]]) -> dict[tuple[str, str], tupl
     return parsed
 
 
-def read_track_record(repo: str, kind: str) -> tuple[int, int] | None:
-    """``(clean, reverted)`` for ``kind`` in ``repo``, or None when no valid snapshot is stored."""
+def read_track_record(repo: str, kind: str) -> tuple[int, int, int] | None:
+    """``(clean, reverted, total)`` for ``kind`` in ``repo``, or None when no valid snapshot is stored."""
     key = clean_merges.repo_key(repo)
     if not key or not isinstance(kind, str) or not kind.strip():
         return None
@@ -5428,7 +5487,7 @@ def read_track_record(repo: str, kind: str) -> tuple[int, int] | None:
             snapshot = _parse_track_record_entries(raw.get("counts"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
             return None
-    return snapshot.get((key, kind.strip()), (0, 0))
+    return snapshot.get((key, kind.strip()), (0, 0, 0))
 
 
 def dial_allows_automerge(environ: Mapping[str, str] | None = None) -> bool:

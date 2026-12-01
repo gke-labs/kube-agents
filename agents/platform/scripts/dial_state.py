@@ -525,7 +525,13 @@ def report_track_record(db_path: str | None = None, now: datetime | None = None)
         logger.warning("dial: could not read post-merge track record from %s: %s", path, exc)
         return False
     counts = [
-        {"repo_key": key, "kind": kind, "clean": vals["clean"], "reverted": vals["reverted"]}
+        {
+            "repo_key": key,
+            "kind": kind,
+            "clean": vals["clean"],
+            "reverted": vals["reverted"],
+            "total": vals["total"],
+        }
         for (key, kind), vals in sorted(summary.items())
     ]
     try:

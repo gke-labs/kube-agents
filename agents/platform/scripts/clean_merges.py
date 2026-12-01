@@ -58,17 +58,24 @@ REQUIRED_COLUMNS = ("repo", "kind", "environment", "outcome", "merged_at", "huma
 #: Hidden marker on the broker-stamped track-record line in a fix pull request body.
 TRACK_RECORD_MARKER = "<!-- kube-agents-track-record -->"
 _AUTOMERGE_SAFETY_MARKER_RE = re.compile(r"<!-- automerge-safety: (?:eligible|ineligible) -->")
-_BODY_FOOTER_DIVIDER_RE = re.compile(r"\r?\n---\r?\n")
-_TRACK_RECORD_LINE_BODY = (
-    r"(?:[^\r\n]*" + re.escape(TRACK_RECORD_MARKER) + r"[^\r\n]*"
-    r"|[ \t]*\*\*Track record\b[^\r\n]*:\*\*[^\r\n]*)"
-)
-_TRACK_RECORD_BLOCK_RE = re.compile(
-    r"(?:\r?\n\r?\n|\r?\n)" + _TRACK_RECORD_LINE_BODY
-    + r"|^" + _TRACK_RECORD_LINE_BODY + r"(?:\r?\n\r?\n|\r?\n)?",
+_FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+_TRACK_RECORD_LINE_RE = re.compile(
+    r"^(?:"
+    r"[^\r\n]*" + re.escape(TRACK_RECORD_MARKER) + r"[^\r\n]*"
+    r"|[ \t]*(?:(?:>|[-\*\+]|\d+[.)])[ \t]+)*"
+    r"(?:"
+    r"\*\*Track record\b[^\r\n]*(?::\*\*|\*\*[ \t]*:)"
+    r"|__Track record\b[^\r\n]*(?::__|__[ \t]*:)"
+    r"|<(?:b|strong)\b[^>]*>[ \t]*Track record\b[^\r\n]*</(?:b|strong)>"
+    r")[^\r\n]*"
+    r")$",
     re.IGNORECASE,
 )
 TRACK_RECORD_FIRST_TEMPLATE = "**Track record ({kind} in this repo):** first `{kind}` fix PR in this repo {marker}"
+TRACK_RECORD_PRIOR_ZERO_TEMPLATE = (
+    "**Track record ({kind} in this repo):** 0 merged and verified after rollout, 0 reverted "
+    "({total} prior recorded) {marker}"
+)
 TRACK_RECORD_COUNTS_TEMPLATE = (
     "**Track record ({kind} in this repo):** {clean} merged and verified after rollout, {reverted} reverted {marker}"
 )
@@ -219,13 +226,14 @@ def is_reverted(row: dict[str, Any]) -> bool:
 
 
 def repo_kind_summary(rows: list[dict[str, Any]], now: datetime) -> dict[tuple[str, str], dict[str, int]]:
-    """``{(repo_key, kind): {clean, reverted}}`` aggregated across environments for each fix kind in a repo."""
+    """``{(repo_key, kind): {clean, reverted, total}}`` aggregated across environments for each fix kind in a repo."""
     groups: dict[tuple[str, str], dict[str, int]] = {}
     for row in rows:
         kind, key = row.get("kind"), repo_key(row.get("repo"))
         if not isinstance(kind, str) or not kind or not key:
             continue
-        entry = groups.setdefault((key, kind), {"clean": 0, "reverted": 0})
+        entry = groups.setdefault((key, kind), {"clean": 0, "reverted": 0, "total": 0})
+        entry["total"] += 1
         if is_clean(row, now):
             entry["clean"] += 1
         if is_reverted(row):
@@ -233,14 +241,21 @@ def repo_kind_summary(rows: list[dict[str, Any]], now: datetime) -> dict[tuple[s
     return groups
 
 
-def format_pr_track_record(kind: str, clean: int, reverted: int) -> str:
+def format_pr_track_record(kind: str, clean: int, reverted: int, total: int | None = None) -> str:
     """One-line pull-request track record for ``kind`` in a repository, carrying :data:`TRACK_RECORD_MARKER`."""
     if not isinstance(kind, str) or not kind or type(clean) is not int or type(reverted) is not int:
         return ""
     if clean < 0 or reverted < 0:
         return ""
+    if total is not None and (type(total) is not int or total < 0):
+        return ""
+    prior = total if total is not None else max(clean, reverted)
     if clean == 0 and reverted == 0:
-        return TRACK_RECORD_FIRST_TEMPLATE.format(kind=kind, marker=TRACK_RECORD_MARKER)
+        if prior == 0:
+            return TRACK_RECORD_FIRST_TEMPLATE.format(kind=kind, marker=TRACK_RECORD_MARKER)
+        return TRACK_RECORD_PRIOR_ZERO_TEMPLATE.format(
+            kind=kind, total=prior, marker=TRACK_RECORD_MARKER
+        )
     return TRACK_RECORD_COUNTS_TEMPLATE.format(
         kind=kind, clean=clean, reverted=reverted, marker=TRACK_RECORD_MARKER
     )
@@ -250,12 +265,62 @@ def strip_track_record_lines(body: str) -> str:
     """Remove any line carrying :data:`TRACK_RECORD_MARKER` or a spoofed track-record prefix."""
     if not isinstance(body, str) or not body:
         return body if isinstance(body, str) else ""
-    out = body
-    while True:
-        nxt = _TRACK_RECORD_BLOCK_RE.sub("", out)
-        if nxt == out:
-            return out
-        out = nxt
+    lines = body.splitlines(keepends=True)
+    is_tr = [bool(_TRACK_RECORD_LINE_RE.match(line.rstrip("\r\n"))) for line in lines]
+    if not any(is_tr):
+        return body
+    kept: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        if not is_tr[i]:
+            kept.append(lines[i])
+            i += 1
+            continue
+        j = i + 1
+        while j < n and is_tr[j]:
+            j += 1
+        if not kept:
+            if j < n and lines[j].strip() == "":
+                j += 1
+        elif j == n:
+            if kept and kept[-1].strip() == "":
+                kept.pop()
+            if kept and not lines[-1].endswith(("\n", "\r")):
+                kept[-1] = kept[-1].rstrip("\r\n")
+        elif kept[-1].strip() == "" and lines[j].strip() == "":
+            j += 1
+        i = j
+    return "".join(kept)
+
+
+def _last_footer_divider_offset(text: str) -> int | None:
+    """Return the character offset of the newline preceding the last ``---`` line outside fenced code blocks."""
+    offset = 0
+    in_fence_char = ""
+    in_fence_len = 0
+    last_divider: int | None = None
+    lines = text.splitlines(keepends=True)
+    for idx, raw in enumerate(lines):
+        stripped = raw.rstrip("\r\n")
+        fence = _FENCE_RE.match(stripped)
+        if fence:
+            marker = fence.group(1)
+            if not in_fence_char:
+                in_fence_char, in_fence_len = marker[0], len(marker)
+            elif (
+                marker[0] == in_fence_char
+                and len(marker) >= in_fence_len
+                and stripped[fence.end():].strip() == ""
+            ):
+                in_fence_char, in_fence_len = "", 0
+        elif not in_fence_char and stripped == "---" and 0 < idx < len(lines) - 1:
+            prev = lines[idx - 1]
+            nl_len = 2 if prev.endswith("\r\n") else (1 if prev.endswith("\n") else 0)
+            if nl_len:
+                last_divider = offset - nl_len
+        offset += len(raw)
+    return last_divider
 
 
 def inject_track_record_line(body: str, line: str) -> str:
@@ -266,9 +331,9 @@ def inject_track_record_line(body: str, line: str) -> str:
     safety = _AUTOMERGE_SAFETY_MARKER_RE.search(cleaned)
     if safety is not None:
         return f"{cleaned[:safety.end()]}\n\n{line}{cleaned[safety.end():]}"
-    divider = _BODY_FOOTER_DIVIDER_RE.search(cleaned)
-    if divider is not None:
-        return f"{cleaned[:divider.start()].rstrip()}\n\n{line}\n{cleaned[divider.start():]}"
+    divider_offset = _last_footer_divider_offset(cleaned)
+    if divider_offset is not None:
+        return f"{cleaned[:divider_offset].rstrip()}\n\n{line}\n{cleaned[divider_offset:]}"
     if not cleaned.strip():
         return line
     return f"{cleaned.rstrip()}\n\n{line}"
