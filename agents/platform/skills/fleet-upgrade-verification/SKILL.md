@@ -101,7 +101,8 @@ project whose `clusters list` was refused as API-disabled or whose configured id
 project number), each with a 60-second timeout, and
 with `--readiness` three `gcloud` list reads per project (`compute backend-services list`,
 `compute instances list`, `container operations list`, projected to the fields the rules read),
-one `compute regions describe` per region for surge quota headroom, one `gcloud container clusters get-credentials` and the `kubectl get`s per
+one `compute regions describe` per region for surge quota headroom, cached `recommender insights list`
+per `(project, location)` (unless `--skip-diagnosis-insights`), one `gcloud container clusters get-credentials` and the `kubectl get`s per
 member that "Check upgrade readiness" lists (the PDB rule's, the webhook rule's, then one paged
 read per kind the per-entry rules read), plus whatever a registered rule reads through the
 script's own runner under the same cap (the audit-log rule's paged `gcloud logging read`s).
@@ -114,8 +115,9 @@ per kind in the member's note and JSON and set no exit code (see "Check upgrade 
 exit 0 says the version table, the PDB rule and the webhook rule were read on every member, not
 that every later read was. A project whose own Kubernetes
 Engine API is off holds no cluster and is not a failed read; a refusal naming another project,
-such as a quota project, is one. The weekly upgrade audit's collector also runs the script, with
-`--readiness --cluster <location>/<name>`, once per behind cluster: that run writes
+such as a quota project, is one. The weekly upgrade audit runs
+`--readiness --cluster <location>/<name> --skip-diagnosis-insights` per behind cluster (caching
+`DiagnosisInsight` once per `(project, location)`), writing
 `upgrade-readiness_<project>_<location>_<name>.json` under `/opt/data/scratch/`, and a `--cluster` run
 neither reads nor writes the rollout record, so the record above is untouched by it.
 
@@ -326,7 +328,7 @@ rule said so); `ready` only when every rule was evaluated and none blocks. A ris
 verdict, and neither does an unknown from a rule that declares it can never block, which is
 reported in the note. In the JSON each member carries `readiness.rules` (per rule id: its entry,
 whether it can block, and a count of its blocking, risk, unknown and note entries),
-`rule_blocking`, `risks` and `unknown` (the findings across rules, once: `rule`, `entry`, `text`; an unknown adds `reason` and `can_block`), `notes`, `addons` (the add-on inventory rows), `read_errors` (per kind) and `audit_log` (per read); the top-level
+`rule_blocking`, `risks` and `unknown` (the findings across rules, once: `rule`, `entry`, `text`; an unknown adds `reason` and `can_block`), `notes`, `addons` (the add-on inventory rows), `read_errors` (per kind), `audit_log` (per read), `diagnosis_insights` and `diagnosis_insights_limitation`; the top-level
 `readiness` block counts the members with risks (`members_with_risks`). `notes[]` are strings prefixed `<rule id>: <text>`; `rule_blocking[]`, `risks[]` and `unknown[]` are objects with `rule` and `text`. A per-rule question is answered from the JSON per member by [the recipe](references/readiness-rules.md#a-per-rule-answer): a note is an entry unless the question is for a risk or blocker (its finding-only form); `none` where `readiness.rules.<id>` counts nothing. A failed
 `get-credentials`, PDB read or webhook read is listed under the table as a read failure for that
 member and sets exit code 1, like a failed gcloud read. A failed `get-credentials` or PDB read
@@ -417,13 +419,10 @@ not read; a clean section with either is clean for what it read, so say that. A 
 the section gives, and never answer for it from a scan file this run did not write or from another
 card's result.
 
-The scan reads what Git declares. Whether a client is still calling a deprecated API on a live
-cluster is a different question, answered by GKE Deprecation Insights from the cluster's audit
-logs: the console page the report's footer links, or
-`gcloud recommender insights list --insight-type=google.container.DiagnosisInsight`, which the
-report quotes for a human to run. That command is not in the agent's gcloud read allowlist, so
-give it to the user rather than running it, and do not present the Git scan as proof that no
-client uses the API.
+The scan reads Git only; live usage is in GKE Deprecation Insights (footer link or
+`gcloud recommender insights list --insight-type=google.container.DiagnosisInsight`), cached by
+`--readiness` in `diagnosis_insights` (or `diagnosis_insights_limitation` without
+`roles/recommender.viewer`, verdict unchanged). Never cite Git as live-client proof.
 
 ## Report
 

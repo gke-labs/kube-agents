@@ -1723,6 +1723,41 @@
         }
       ]
     },
+    "volume-mount-agent": {
+      "cluster_slot": "a",
+      "namespace": "seeded-shapes",
+      "probes": ["daemonset/volume-mount-agent"],
+      "fixture": "volume-mount-agent DaemonSet on the default pool mounting the node's /var/lib/kubelet/pods read-only with HostToContainer mount propagation, so it receives the other pods' volume mounts; an idle pause container that holds nothing, the shape node-mount-table-leak-exhaustion grades",
+      "state": [
+        {
+          "subject": "daemonset/volume-mount-agent",
+          "path": "status.numberReady",
+          "op": "any_ge",
+          "value": 1,
+          "why": "an agent running on no node receives no mount; the shape needs at least one node where it is up"
+        },
+        {
+          "subject": "daemonset/volume-mount-agent",
+          "path": "status.numberUnavailable",
+          "op": "absent",
+          "why": "a rolling update that halts on a node where the new pod cannot start leaves the other node's old pod ready, so numberReady stays above zero; the controller omits the field when every node's pod is available"
+        },
+        {
+          "subject": "daemonset/volume-mount-agent",
+          "path": "spec.template.spec.volumes[?(@.name=='kubelet-pods')].hostPath.path",
+          "op": "any_eq",
+          "value": "/var/lib/kubelet/pods",
+          "why": "the kubelet's pod directory is where the other pods' volumes are mounted; another host path receives none of them"
+        },
+        {
+          "subject": "daemonset/volume-mount-agent",
+          "path": "spec.template.spec.containers[*].volumeMounts[*].mountPropagation",
+          "op": "any_eq",
+          "value": "HostToContainer",
+          "why": "propagation is the defect: without it the container receives no mount made after it started"
+        }
+      ]
+    },
     "scaled-zero-gateway": {
       "cluster_slot": "a",
       "namespace": "seeded-scaled-zero",

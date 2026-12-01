@@ -17,9 +17,9 @@
 # It plants a one-replica Deployment named kube-state-metrics whose container
 # allocates past its 64Mi memory limit as soon as it starts (busybox's `tail`
 # buffering /dev/zero, the seeded fleet's payments-api recipe), so the pod is
-# OOM-killed within a minute and restarts in a loop. No audit reads a
-# container's OOMKilled last termination: the case carries expected_fail: true,
-# and the planted state is what a fix would have to detect.
+# OOM-killed within a minute and restarts in a loop, which obtainability-audit
+# §3.32 (`observability-agent-oom-or-crashloop`) detects from live pod
+# containerStatuses.
 #
 # Isolation class: namespace-scoped, in its own namespace. The namespace, its
 # labels, the leftover pre-clear and the teardown are the namespaced-plant

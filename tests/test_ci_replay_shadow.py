@@ -995,7 +995,7 @@ class PrepareLaneCacheTest(_LifecycleBase):
         self.assertEqual([c.split()[0] for c in calls], ["fetch", "seed"])
         self.assertIn("--bucket kube-agents-replay-cache", calls[0])
         self.assertIn("--max-age-hours 30", calls[0])
-        self.assertIn(f"--max-bytes {512 * 1024 * 1024}", calls[0])
+        self.assertIn(f"--max-bytes {1024 * 1024 * 1024}", calls[0])
         self.assertIn("--forge gitlab", calls[0], "the lane's own forge picks the records")
         self.assertNotIn("--eval-mode-next", calls[0])
         # The newest night's builds go where the collector's report reads them (--newest-night).

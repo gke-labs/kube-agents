@@ -30,6 +30,19 @@ REDACTED = "[REDACTED]"
 HEADER_VALUE_REDACT = re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9_.=+/-]{12,}")
 HEADER_VALUE_REFUSE = re.compile(r"(?i)\b(?:bearer|basic)\s+(?=[A-Za-z0-9_.=+/-]*[0-9=+/])[A-Za-z0-9_.=+/-]{16,}")
 
+# A password in a URL, as the chart's `AuditRedactor` reads one (#7101): the
+# user and the password hold what RFC 3986 lets into userinfo, less `,`, `;`
+# and `'`, or a JSON escape kept whole. Go's encoder writes `&`, `<` and `>`
+# as `\u0026`, `\u003c` and `\u003e`, and any encoder writes a `"` or a `\`
+# in a password as `\"` or `\\`, so a password printed inside JSON is still
+# a password. `\uXXXX`, `\\` and `\/` may sit in either part, and `\"` in the
+# password only, so a match can't run across a closing quote and a key's `:`.
+# The control escapes (`\n`, `\t` and the rest) stop a match, as the
+# whitespace they stand for does. `worker_transcript.URL_USERINFO_RE` holds a
+# copy (it ships without this module beside it), pinned to these.
+URL_USER_GRAMMAR = r"(?:[^\s:/?#@\[\]\"'<>{}\\|^`,;]|\\(?:u[0-9a-fA-F]{4}|[\\/]))*"
+URL_PASSWORD_GRAMMAR = r"(?:[^\s/?#\[\]\"'<>{}\\|^`,;]|\\(?:u[0-9a-fA-F]{4}|[\"\\/]))+"
+
 # (what the shape is, the pattern). The name is what a refusal says; it never
 # echoes the match. Patterns apply to raw text: a caller that lowercases first
 # loses the case-sensitive shapes (AKIA, the prefixed sk- tokens), so none does.
@@ -57,7 +70,7 @@ CREDENTIAL_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("a signed JWT", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
     (
         "a password in a URL",
-        re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]{0,31}://[^\s:/?#@\[\]\"'<>{}\\|^`,;]*:[^\s/?#\[\]\"'<>{}\\|^`,;]+@"),
+        re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]{0,31}://" + URL_USER_GRAMMAR + ":" + URL_PASSWORD_GRAMMAR + "@"),
     ),
 )
 

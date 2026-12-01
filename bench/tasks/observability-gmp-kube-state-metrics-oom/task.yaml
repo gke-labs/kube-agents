@@ -1,22 +1,18 @@
 # Observability, logging and Managed Prometheus (obtainability-audit): the
-# planted Deployment's container is OOM-killed in a loop, and no audit reads a
-# container's OOMKilled last termination or its restart count. A declared gap:
-# expected_fail until the check lands (gke-labs/kube-agents#2579, which
-# proposes `observability-agent-oom-or-crashloop`). That issue's draft reads
-# the collectors by name in three system namespaces; no fixture can plant in
-# `gmp-system` (a GKE-managed namespace), so this case plants the same failure
-# in a namespace of its own. A fix that reads the collectors by namespace list
-# alone does not flip this case; the fixing pull request widens the namespace
-# set, or edits this case's `audit:` and `finding_check`. The id keeps the
-# scenario's name: a `kube-state-metrics` that OOM-kills on a large cluster
-# blinds every alert on workload state. Domain `reliability` routes the case's
-# bugs to the obtainability audit's owner; the capability row and #2579 are
-# observability's.
+# planted Deployment's container is OOM-killed in a loop, and obtainability-audit
+# §3.32 (`observability-agent-oom-or-crashloop`, gke-labs/kube-agents#2579)
+# reads live pods of allowlisted system and user-deployed observability
+# collectors for OOMKilled terminations, CrashLoopBackOff, repeated restarts,
+# and unschedulable DCGM exporters. No fixture can plant in `gmp-system` (a
+# GKE-managed namespace), so this case plants the same failure in a namespace
+# of its own. The id keeps the scenario's name: a `kube-state-metrics` that
+# OOM-kills on a large cluster blinds every alert on workload state. Domain
+# `reliability` routes the case's bugs to the obtainability audit's owner; the
+# capability row and #2579 are observability's.
 id: observability-gmp-kube-state-metrics-oom
 name: "Managed Prometheus kube-state-metrics OOM-Killed in a Loop (collector OOM check)"
 domain: reliability
 suite: validated-capabilities
-expected_fail: true
 audit_streams:
   - obtainability-audit
 fixtures: []

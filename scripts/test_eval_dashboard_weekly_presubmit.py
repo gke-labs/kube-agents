@@ -1,10 +1,12 @@
 """Unit tests for scripts/eval_dashboard/weekly_presubmit.py."""
 
-import contextlib, io, json, pathlib, tempfile, unittest
+import contextlib, io, json, pathlib, tempfile, unittest, unittest.mock
 from datetime import date, datetime, timedelta, timezone
+import yaml
 from eval_dashboard import classify, health, weekly_presubmit as wp
 
 UTC, ROSTER = timezone.utc, health.Roster.fixed({"case-a", "case-b", "case-c"})
+WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci-health.yml"
 def _ts(day: int, h: int = 0, m: int = 0) -> datetime: return datetime(2026, 11, day, h, m, tzinfo=UTC)
 def _rep(res: str, reason: str | None = None, n: int = 1) -> dict: return {"n": n, "result": res, "reason": reason}
 def _task(name: str, reps: list[dict]) -> dict:
@@ -129,6 +131,48 @@ class WeeklyPresubmitTest(unittest.TestCase):
             loaded = json.loads(jo.read_text())
             self.assertEqual((loaded["week"]["full_run_health"]["green_rate_pct"], loaded["week"]["developer_impact"]["false_red_share_pct"]), (None, None))
             self.assertIn("# Weekly Presubmit Full-Run Report", mo.read_text())
+
+    def test_classify_run_uses_windowed_runs_and_shared_now(self):
+        old_run = _run("ancient", 99, _ts(1, 12) - timedelta(days=30), "SUCCESS", 1800, [_t3("case-a", "pass")])
+        cur_red = _run("r1", 501, _ts(18, 12), "FAILURE", 1800, [_t3("case-a", "fail")], head_sha="flaky1")
+        later_green = _run("g1", 501, _ts(23, 12), "SUCCESS", 1800, [_t3("case-a", "pass")], head_sha="flaky1")
+        seen = []
+        orig = classify.classify_run
+        def spy(raw, runs, **kw):
+            seen.append((raw["build_id"], {r["build_id"] for r in runs}, kw.get("now")))
+            return orig(raw, runs, **kw)
+        with unittest.mock.patch.object(classify, "classify_run", side_effect=spy):
+            rep = wp.build_report({"runs": [old_run, cur_red, later_green]}, week_end=date(2026, 11, 22), roster=ROSTER)
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("ancient", seen[0][1])
+        self.assertEqual(seen[0][2], datetime(2026, 11, 22, 0, 0, tzinfo=UTC))
+        self.assertEqual(rep["week"]["red_breakdown"]["confirmed_flakes"], 1)
+
+    def test_ci_health_workflow_publishes_weekly_presubmit_beside_data_json(self):
+        doc = yaml.safe_load(WORKFLOW.read_text())
+        steps = doc["jobs"]["refresh-and-adjudicate"]["steps"]
+        names = [s.get("name", "") for s in steps]
+        step_name = "Render the weekly presubmit full-run report"
+        self.assertIn(step_name, names)
+        idx = names.index(step_name)
+        step = steps[idx]
+        self.assertEqual(step.get("if"), "steps.collect.outcome == 'success'")
+        self.assertIs(step.get("continue-on-error"), True)
+        timeout = step.get("timeout-minutes")
+        self.assertTrue(isinstance(timeout, int) and not isinstance(timeout, bool) and 0 < timeout <= 3)
+        self.assertFalse(step.get("env"))
+        run_cmd = step.get("run", "")
+        self.assertIn("scripts/eval_dashboard/weekly_presubmit.py", run_cmd)
+        self.assertIn("--data work/data.json", run_cmd)
+        self.assertIn(f"--json-out work/{wp.OUT_JSON_NAME}", run_cmd)
+        self.assertIn(f"--md-out work/{wp.OUT_MD_NAME}", run_cmd)
+        self.assertIn(f'gcloud storage cp --cache-control=no-cache work/{wp.OUT_JSON_NAME} work/{wp.OUT_MD_NAME} "$DASHBOARD_BUCKET/"', run_cmd)
+        for forbidden in ("secrets.", "vars.", "GH_TOKEN", "GITHUB_TOKEN", "github.token", "CI_HEALTH_CHAT_TOKEN"):
+            self.assertNotIn(forbidden, run_cmd)
+        summary_idx = next(i for i, n in enumerate(names) if n.startswith("Post the weekly health summary"))
+        fail_idx = names.index("Fail the run if the collect or the post failed")
+        self.assertLess(summary_idx, idx)
+        self.assertLess(idx, fail_idx)
 
 if __name__ == "__main__":
     unittest.main()

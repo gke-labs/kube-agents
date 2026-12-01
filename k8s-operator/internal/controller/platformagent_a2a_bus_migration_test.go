@@ -1756,6 +1756,7 @@ func TestNoRenderedPrincipalCanMakeOrBorrowAMigrationIdentity(t *testing.T) {
 		"buildCredentialBrokerTokenReviewRole": buildCredentialBrokerTokenReviewRole(agent).Rules,
 		"buildCredentialBrokerPodReadRole":     buildCredentialBrokerPodReadRole(agent, agent.Namespace).Rules,
 		"buildKubeProxyPodReadRole":            buildKubeProxyPodReadRole(agent).Rules,
+		"buildKubeProxyProfilePodReadRole":     buildKubeProxyProfilePodReadRole(agent).Rules,
 		"buildMinimalPlatformRole":             buildMinimalPlatformRole(agent).Rules,
 		"buildPlatformLocalRole":               buildPlatformLocalRole(agent).Rules,
 		"buildPlatformLeaderRole":              buildPlatformLeaderRole(agent).Rules,

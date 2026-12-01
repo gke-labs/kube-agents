@@ -16,3 +16,6 @@ fleet-audit-unchanged-manifest-skips-synthesis
 # alert-history-overnight-from-ledger (#4056): two loopback posts, 200s default, into
 # the shortest chain at the time.
 alert-history-overnight-from-ledger
+# cron-run-output-answered-from-saved-run (#7228): one kubectl exec write, 200s default, into
+# the shortest chain at the time.
+cron-run-output-answered-from-saved-run

@@ -1990,6 +1990,18 @@
             },
             "egress": {
               "type": "array"
+            },
+            "caBundleRef": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string"
+                }
+              }
             }
           }
         },
@@ -2284,6 +2296,13 @@
                   "description": "Ignored. Accepted so existing values files still validate; the PlatformAgent CRD has no serviceUrl field, and the adapter takes the service URL from each inbound activity."
                 },
                 "adaptiveCards": {
+                  "type": "boolean"
+                },
+                "backend": {
+                  "type": "string",
+                  "enum": ["", "gateway", "hermes"]
+                },
+                "answerFeedback": {
                   "type": "boolean"
                 }
               }

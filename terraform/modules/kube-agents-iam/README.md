@@ -62,7 +62,7 @@ default, which the whole-set precondition in `main.tf` tests the counted set aga
 `exclude.clusters`, with the same caps and patterns the CRD enforces, checked at plan time. Each
 project in `projects` other than `project_id` gets the read allowlist in `scope.tf`
 (`roles/container.clusterViewer`, `roles/container.viewer`, `roles/compute.viewer`,
-`roles/monitoring.viewer`, `roles/logging.viewer`, `roles/gkehub.viewer`, `roles/iam.securityReviewer`)
+`roles/monitoring.viewer`, `roles/logging.viewer`, `roles/gkehub.viewer`, `roles/recommender.viewer`, `roles/iam.securityReviewer`)
 intersected with
 `project_roles`, never `project_roles` itself, so a `custom` list that carries an admin role at
 home carries none of it elsewhere, and `roles/cloudtrace.user` stays at home with the other
@@ -89,7 +89,7 @@ selector has no entry there, so a caller that skips the resolver is told so rath
 the host bound and its members not. Not resolved here because the composition calls this module
 with a module-level `depends_on`, which would defer a data source inside it to apply time and fail
 the bindings' `for_each` as unknown on a first install. Each scoping project is bound too, and a host
-not otherwise in scope gets `roles/compute.viewer` alone, because the reconcile's lookups read them
+not otherwise in scope gets `roles/compute.viewer` alone, because the reconcile's lookups read them (the networking audit also reads, with it, each such host the scope does not exclude)
 (`compute.projects.get` in the host; the two Resource Manager reads in the scoping project, which
 both managing roles carry), even when an exclude entry names them, and the plan is refused when
 `project_roles` carries no `roles/compute.viewer` beside a host. Binding a resolved project needs
