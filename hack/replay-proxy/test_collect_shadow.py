@@ -831,6 +831,51 @@ class ReplayModeTest(CollectorTestCase):
         with tarfile.open(self.collector._seed_tar()) as tar:
             self.assertEqual(sorted(tar.getnames()), [f"answers/{fp(1)}.json", f"variants/{fp(2)}/{'b' * 16}.json"])
 
+    def test_the_seed_timeout_grows_with_the_tar_within_the_floor_and_the_cap(self):
+        floor = C.SEED_FLOOR_BYTES_PER_SECOND
+        self.assertEqual(C.seed_timeout(0), C.KUBECTL_TIMEOUT_SECONDS)
+        self.assertEqual(C.seed_timeout(10 * 1024 * 1024), C.KUBECTL_TIMEOUT_SECONDS, "never below the generic timeout")
+        self.assertEqual(C.seed_timeout(300 * floor), 300.0)
+        self.assertLess(C.seed_timeout(300 * floor), C.seed_timeout(400 * floor))
+        self.assertEqual(C.seed_timeout(1024 * 1024 * 1024), 512.0, "a 1 GiB cache gets its time at the floor")
+        self.assertEqual(C.seed_timeout(10 * 1024 ** 3), C.SEED_MAX_TIMEOUT_SECONDS)
+
+    def test_the_seed_exec_runs_under_the_tars_timeout(self):
+        timeouts = []
+        cluster = self.cluster
+
+        def runner(cmd, input=None, remaining=None, env=None, stdin_path=None):
+            if C.SEED_SCRIPT in cmd:
+                timeouts.append(remaining())
+            return cluster(cmd, input=input, remaining=remaining, env=env, stdin_path=stdin_path)
+
+        self.collector.runner = runner
+        original = C.seed_timeout
+        C.seed_timeout = lambda size: 345.0
+        self.addCleanup(setattr, C, "seed_timeout", original)
+        self.collector.seed_all()
+        self.assertEqual(timeouts, [345.0])
+
+    def test_each_seeds_wall_clock_is_logged(self):
+        self.cluster.add_pod("proxy-b")
+        cluster = self.cluster
+
+        def slow(cmd, input=None, remaining=None, env=None, stdin_path=None):
+            if C.SEED_SCRIPT in cmd:
+                self.now += 12.5
+            return cluster(cmd, input=input, remaining=remaining, env=env, stdin_path=stdin_path)
+
+        self.collector.runner = slow
+        self.assertEqual(self.collector.seed_all(), (2, 2))
+        self.assertEqual(self.collector.totals.seed_seconds, [12.5, 12.5])
+        self.assertIn('"seed_ready"', self.out.getvalue())
+        ready = next(json.loads(line) for line in self.out.getvalue().splitlines() if '"seed_ready"' in line)
+        self.assertEqual(ready["timeout_seconds"], C.KUBECTL_TIMEOUT_SECONDS)
+        self.assertGreater(ready["bytes"], 0)
+        self.collector.report({}, final=False)
+        last = json.loads(self.out.getvalue().splitlines()[-1])
+        self.assertEqual(last["seed_seconds"], [12.5, 12.5])
+
     def test_seed_all_reports_how_many_pods_took_it(self):
         self.cluster.add_pod("proxy-b")
         self.assertEqual(self.collector.seed_all(), (2, 2))
@@ -1050,6 +1095,8 @@ class ProcessTest(unittest.TestCase):
                                "--seed-dir", seed, "--seed-once"],
                               env=dict(self.env, FAKE_NO_PODS="1"), capture_output=True, timeout=PROCESS_WAIT_SECONDS)
         self.assertEqual(none.returncode, 1, none.stdout)
+        event = next(json.loads(line) for line in none.stdout.decode().splitlines() if '"seed_once"' in line)
+        self.assertEqual(event["seed_seconds"], [], "the event names each seed's wall clock, none here")
 
     def test_a_build_or_bucket_that_could_make_a_dot_segment_is_refused(self):
         base = ["--namespace", NAMESPACE, "--selector", SELECTOR, "--container", CONTAINER, "--kind", "presubmit"]

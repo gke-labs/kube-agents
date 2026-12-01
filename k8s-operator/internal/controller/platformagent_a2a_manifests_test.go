@@ -7111,6 +7111,8 @@ func TestProvisionedJetStreamCapsFitTheStore(t *testing.T) {
 // only Hermes serves. The Slack and Teams rows test the Hermes reason by
 // itself; spec.mode no longer gates it.
 func TestPeopleReadingEnabled_TruthTable(t *testing.T) {
+	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	on := ptr.To(true)
 	agent := func(chat, slack, teams bool) *agentv1alpha1.PlatformAgent {
 		a := a2aTestAgent()
