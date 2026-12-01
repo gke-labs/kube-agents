@@ -1840,3 +1840,35 @@ func TestAChangedScheduleRequeuesTheUserSchedulesBesideIt(t *testing.T) {
 		t.Fatalf("re-queued %v, want %v (not itself, not the built-in b00, not another namespace)", got, want)
 	}
 }
+
+// Creating or deleting a profile can move a user schedule on another profile
+// across the cap, since only a schedule whose profile exists takes a place: a
+// profile event re-queues every user schedule beside it, as well as any
+// schedule naming it, but not a built-in on another profile or a schedule in
+// another namespace.
+func TestAProfileChangeRequeuesTheUserSchedulesBesideIt(t *testing.T) {
+	f, mk := capFixture(t)
+	mk("u-other", "kubeagents-system", scheduleCreated, func(s *agentv1alpha1.AgentSchedule) { s.Spec.ProfileRef.Name = "another" })
+	mk("o00", "elsewhere", scheduleCreated, nil)
+	mk("b-other", "kubeagents-system", scheduleCreated, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.ProfileRef.Name = "another"
+		s.Labels[agentv1alpha1.AgentScheduleOriginLabel] = agentv1alpha1.AgentScheduleOriginBuiltin
+		s.OwnerReferences = []metav1.OwnerReference{{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "PlatformAgent",
+			Name: "platform-agent", UID: "agent-uid", Controller: ptr.To(true)}}
+	})
+	mk("b-named", "kubeagents-system", scheduleCreated, func(s *agentv1alpha1.AgentSchedule) {
+		s.Labels[agentv1alpha1.AgentScheduleOriginLabel] = agentv1alpha1.AgentScheduleOriginBuiltin
+		s.OwnerReferences = []metav1.OwnerReference{{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "PlatformAgent",
+			Name: "platform-agent", UID: "agent-uid", Controller: ptr.To(true)}}
+	})
+	changed := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "fleet-audit", Namespace: "kubeagents-system"}}
+	reqs := f.r.schedulesForProfile(context.Background(), changed)
+	var got []string
+	for _, r := range reqs {
+		got = append(got, r.Name)
+	}
+	slices.Sort(got)
+	if want := []string{"b-named", "u-other", "z-newest"}; !slices.Equal(got, want) {
+		t.Fatalf("re-queued %v, want %v (every user schedule and any schedule naming the profile; not b-other, not another namespace)", got, want)
+	}
+}

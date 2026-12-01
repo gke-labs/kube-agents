@@ -1001,15 +1001,22 @@ func ptrTime(t time.Time) *metav1.Time {
 }
 
 // schedulesForProfile maps an AgentProfile event to the schedules that name
-// it, so a tier change re-runs their Accepted check.
+// it, so a tier change re-runs their Accepted check, and to every user
+// schedule beside it, whose place under the cap depends on which profiles
+// exist.
 func (r *AgentScheduleReconciler) schedulesForProfile(ctx context.Context, obj client.Object) []reconcile.Request {
 	var list agentv1alpha1.AgentScheduleList
 	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
 		return nil
 	}
 	var reqs []reconcile.Request
-	for _, s := range list.Items {
-		if s.Spec.ProfileRef.Name == obj.GetName() {
+	for i := range list.Items {
+		s := &list.Items[i]
+		// A user schedule on any profile, too: only one whose profile exists
+		// counts toward the cap, so creating or deleting a profile can move
+		// another profile's schedule across it.
+		if s.Spec.ProfileRef.Name == obj.GetName() ||
+			(s.Labels[agentv1alpha1.AgentScheduleOriginLabel] != agentv1alpha1.AgentScheduleOriginBuiltin && metav1.GetControllerOf(s) == nil) {
 			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: s.Namespace, Name: s.Name}})
 		}
 	}

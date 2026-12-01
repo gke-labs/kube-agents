@@ -145,8 +145,9 @@ type AgentScheduleSpec struct {
 	// +optional
 	Suspend bool `json:"suspend,omitempty"`
 
-	// ProfileRef is the AgentProfile the runs go to. It must allow the
-	// unattended tier.
+	// ProfileRef is the AgentProfile the runs go to. A built-in schedule's
+	// must allow the unattended tier; a user schedule's need only exist,
+	// since its runs go at its creator's tier.
 	// +required
 	ProfileRef AgentScheduleProfileRef `json:"profileRef"`
 
