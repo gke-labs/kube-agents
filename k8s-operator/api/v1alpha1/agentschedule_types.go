@@ -51,8 +51,10 @@ const (
 	// nothing else happens.
 	AgentScheduleStopAnnotation = "kubeagents.x-k8s.io/stop"
 
-	// AgentScheduleConditionAccepted reports whether the schedule parses and
-	// its profile allows the unattended tier.
+	// AgentScheduleConditionAccepted reports whether the schedule may fire: it
+	// parses, and it passes the built-in checks (its profile allows the
+	// unattended tier) or the user checks (a creator, within the limits, its
+	// profile exists).
 	AgentScheduleConditionAccepted = "Accepted"
 	// AgentScheduleConditionSubmitted reports how the gateway answered the
 	// schedule's last submission: True once it took a run, False when it
