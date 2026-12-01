@@ -123,12 +123,15 @@ func (m *Minter) Write(ctx context.Context, key string, e Entry) (Ref, error) {
 // comment said it was ("from the requester's own authority"), and that sentence
 // described a product this one is not: mintCapability (a2a/gateway/authority.go)
 // fills Tier and Scope from g.cfg, which is install-wide configuration, and
-// varies only Delegate — by route, not by who asked. The requester appears in
-// the envelope's `authority` block, which is attribution and is advisory; it
-// reaches no check. Nothing in this tree intersects a capability with a
+// varies only Delegate — by route, not by who asked. A profile task's root
+// (mintTaskCapability, a2a/gateway/profiles.go) takes its route's tier and
+// profile instead, and, with the gateway's default-off A2A_MINT_RUN_CLAIMS
+// set, binds run claims naming the verified person who started the chain
+// (runClaimsFor), which the verifier holds equal to the submission's and
+// profile.run's checks compare. Nothing intersects a capability with a
 // per-requester ceiling, because no per-requester ceiling exists to intersect
-// with, and a reader who takes this comment at its word will believe the
-// opposite. The bound an executor is held to is its install's shared one.
+// with: the bound on scope an executor is held to is its install's shared
+// one.
 func (m *Minter) Mint(ctx context.Context, requestID string, e Entry) (Ref, error) {
 	key, err := RootKey(requestID)
 	if err != nil {

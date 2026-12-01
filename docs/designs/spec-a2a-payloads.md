@@ -267,7 +267,8 @@ per backend, lowercased on Google Chat and Teams, then install-salted, the key t
 the allow lists use. It is not the block's own `requester.subject`, the audit pseudonym of the raw
 id that the audit join keys on, and nothing compares the two), and `interactive: true` on that turn's own root task alone, never
 on a child (a delegation from a session, a wake or a profile task). A trigger's run, and every task
-below one, carries none, and so does a turn through the A2A doors (their callers are agents) or
+below one, carries none, and so does a turn through the A2A doors (no platform verifies their
+callers as people the way a chat backend does, so they mint nothing until a decision admits them) or
 the console (its users share one author). The task's grant binds the same values, from the one place the gateway works
 them out, so the verifier's comparison holds. Unarmed, the block has no `runClaims` key.
 

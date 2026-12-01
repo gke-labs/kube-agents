@@ -243,8 +243,9 @@ caller's business, and what a capability permits is.
 a child's set is inside its parent's. Two tiers exist for profile tasks: `read` (`task.execute` and
 `profile.run`) and `unattended` (`profile.run` only). Neither nests with `platform` ⊃
 `cluster-admin` ⊃ `developer-team`. A profile task's root carries one more field, `profile`, the
-AgentProfile it is minted for, and only a profile tier carries one. The gateway's per-profile mint
-is not built yet; until it is, every root is the install-wide one described in §5. A profile tier
+AgentProfile it is minted for, and only a profile tier carries one. The gateway mints a profile
+task's root from its route (its tier and profile) rather than the install-wide grant described in
+§5. A profile tier
 narrows only to itself, and a hop (a child entry a broker writes) carries its parent's profile
 unchanged, so no hop can relabel a human's `read` grant as `unattended` or choose which profile its
 chain may run. A profile task's child task does not hop: the gateway mints it a fresh root, naming
