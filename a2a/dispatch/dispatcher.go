@@ -1382,6 +1382,11 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		// itself. The broker grants it nothing: it admits the holder as a pod
 		// with no task. Only those two claims go on it, never a scheduled run.
 		rc := runClaims{requester: h.claims.requester, interactive: true}
+		if h.claims.scheduledRun != nil {
+			// Can't happen today (interactive with a scheduled run fails
+			// the grant's own validation), but say so if it ever does.
+			log.Warn("run claims dropped from a claims-only credential", "claims", "scheduledRun")
+		}
 		proxyToken, err = d.mintOne(log, base, taskcred.AudienceCredentialProxy, nil, nil, rc, now)
 		if err != nil {
 			return "", "", err
