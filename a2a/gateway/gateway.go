@@ -4104,7 +4104,8 @@ var steerRefusalWhy = map[string]string{
 // its conversation is told. ruleSteerNotRequester and noticeSteerNotRequester
 // are the same for a steer into a task whose grant carries the interactive
 // claim, or any task below such a turn, from someone other than that turn's
-// requester.
+// requester. noticeSteerOwnerCleared replaces the latter once the ask bound has
+// cleared who the requester was, when every steer is refused.
 const (
 	ruleSteerNotRequester      = "steer-not-requester"
 	noticeSteerNotRequester    = "⚠️ not sent: the running task was asked for by someone else, and only they can add to it while it runs. Ask for what you need in a new message once it's done."
