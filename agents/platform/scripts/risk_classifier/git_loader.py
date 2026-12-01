@@ -658,6 +658,8 @@ def classify_git_range(
     disable_gitattributes: bool = False,
 ) -> tuple[ClassificationResult, list[str]]:
     """Classify all changes between `base_rev` and `head_rev` in a local/bare git repo."""
+    from .kustomize import resolve_kustomize_changes
+
     changes, paths = load_git_changes(
         repo_dir,
         base_rev,
@@ -666,6 +668,27 @@ def classify_git_range(
         scratch_dir=scratch_dir,
         disable_gitattributes=disable_gitattributes,
     )
+    if changes:
+        runner = git or _default_git_runner
+        tmp_ctx = None
+        work_scratch = scratch_dir
+        if work_scratch is None:
+            tmp_ctx = tempfile.TemporaryDirectory(prefix="risk-classifier-kust-")
+            work_scratch = Path(tmp_ctx.name)
+        try:
+            with _temporary_disable_gitattributes(repo_dir, enabled=disable_gitattributes):
+                changes = resolve_kustomize_changes(
+                    repo_dir,
+                    base_rev,
+                    head_rev,
+                    changes,
+                    runner=runner,
+                    scratch_dir=work_scratch,
+                    remaining_budget=[MAX_TOTAL_BYTES],
+                )
+        finally:
+            if tmp_ctx is not None:
+                tmp_ctx.cleanup()
     return classify_changes(changes), paths
 
 

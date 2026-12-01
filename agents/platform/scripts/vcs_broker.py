@@ -542,6 +542,7 @@ _GKE_PROJECT_ID_RE = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
 _PACKAGING_UNSUPPORTED_CODES: frozenset[str] = frozenset(
     {
         "UNRENDERED_PACKAGE_OR_OVERLAY",
+        "UNRENDERED_KUSTOMIZE",
         "UNRENDERED_TEMPLATE",
         "KUSTOMIZE_OVERLAY",
         "TERRAFORM_OR_HCL_CHANGE",
