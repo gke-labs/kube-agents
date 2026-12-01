@@ -489,6 +489,9 @@ What the operator renders per profile, as built (amended 10/6):
     And the injection is unconditional: every credentialed `kubectl` call carries `--context`
     for the target, and every `gcloud` call `--project` (a GKE call `--location`, a node-pool
     call `--cluster`), so a stored default changed some other way still can't move a call.
+  - A log read leaves out the container logs of the profile namespace and of the platform
+    namespace: a `gcloud logging read` gets a filter clause, and a `kubectl logs` there, or with
+    `--all-namespaces`, is refused (`caller.profile-log-read`).
   - Known limits. It is a confinement layer over the broker's IAM, not a sandbox. A project
     named by number is refused; one inside a `--filter` or `--format` expression, or in a form
     the allowlist doesn't parse for a command it admits as flag-named, is bounded by IAM

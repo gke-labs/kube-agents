@@ -278,6 +278,8 @@ AUDITS: dict[str, AuditSpec] = {
             "apiserver-configmap-lease-write-storm",
             "missing-ephemeral-storage-limit",
             "boot-disk-log-throughput",
+            "observability-agent-oom-or-crashloop",
+            "fluentbit-cpu-throttling-backpressure",
             "hostpath-mount-propagation",
         ),
         # §4a of the SOP: the four checks that judge a posture rather than a
@@ -1348,6 +1350,8 @@ CHECK_PHRASES = {
     "apiserver-configmap-lease-write-storm": "{object} disables client-side Kubernetes API rate limiting",
     "missing-ephemeral-storage-limit": "{object} has no ephemeral-storage limit",
     "boot-disk-log-throughput": "{object} boot disk throughput or kubelet log rotation at risk",
+    "observability-agent-oom-or-crashloop": "{object} is OOM-killed, crash-looping, or unschedulable",
+    "fluentbit-cpu-throttling-backpressure": "{object} is throttled at its CPU limit",
     "hostpath-mount-propagation": "{object} mounts a host path with mount propagation",
     # Fleet Waste Audit
     "overrequest": "{object} requests far more than it uses",

@@ -145,6 +145,8 @@ Once both hold, the Kubernetes API proxy (`kube-proxy`) admits the namespace on 
 
 The profile's ServiceAccounts live there too. While the namespace is missing, or doesn't carry the chart's markers, a profile renders no identity and withdraws its card, and `IdentityReady` says `ProfileNamespaceAbsent`.
 
+A profile task's log read leaves out the container logs of the profile namespace and of the agent's namespace. The broker adds a clause that drops them to the filter of a task's `gcloud logging read`, and refuses a read whose filter cannot take the clause. It refuses a task's `kubectl logs` in either namespace, and with `--all-namespaces`. Each refusal carries the rule `caller.profile-log-read`. The rule goes by the namespace's name, so a namespace with either name on another cluster that a task reads is left out too.
+
 The dispatcher, `<agent>-a2a-dispatcher`, reads the profiles' submissions and hands each to a ready worker. It is the only component that publishes directly to a profile task's supervisor subject, because the bus's config denies the A2A gateway each profile's by name. An install runs it by default; the chart's `operator.profileDispatcher.enabled: false` switches it off.
 
 Binding or removing a profile, or one finishing its drain, changes the bus's config, whether or not the dispatcher runs. Every bus server reloads it in place, on one server or three, without a restart or a roll, usually within a minute. The operator confirms the reload on each server separately. Session pods' bus connections drop and reconnect at the reload, within a second, and their tasks carry on.
@@ -158,6 +160,8 @@ The operator binds profiles oldest first, by creation time with name breaking ti
 Near the ceiling, a profile's share can move it. Adding a tier to an older profile grows that profile's share, which can leave the newest bound profile out. Deleting a profile only ever brings refused ones back, oldest first.
 
 With the dispatcher on, each admitted profile also gets a warm pool for each of its interactive tiers: a Deployment `agentprofile-<profile>-<tier>` in the profile namespace, running its warm worker pods plus one surge pod during a rollout. The profile quota budgets those pods. The pods hold the profile's bus and broker tokens, and the operator copies the bus CA bundle beside them. A worker empties its writable directories after every task, so nothing one task leaves reaches the next. Turning the dispatcher off, or removing or refusing the profile, removes its pools.
+
+The operator also copies the agent's gitops state into the profile namespace, and each worker, pooled or in a Job, mounts it read-only at `/etc/gitops`. The copy holds only `managed_repos`, `context_repos`, `gitops_repo` and `github_host`, with any userinfo cut out of the repository URLs, and follows the source without restarting a pod. It and the CA bundle's copy go when the last pool and Job template do.
 
 How many warm pods a pool runs follows the route the operator resolved (`spec.harness.tuning.defaultRoute`). On `session`, every session pod hands its cluster reads to a profile as children, which run only on that pool. So there the profile's pools run its `concurrency` pods, split over its interactive tiers (rounding up, at least one each) and held to the profile ceiling. The bound is per profile, so several profiles' idle pools may together exceed the ceiling. Otherwise it runs `1`. Setting `spec.harness.tuning.profiles.warmReplicas` sets every pool's count on either route.
 
