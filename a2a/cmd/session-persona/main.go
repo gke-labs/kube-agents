@@ -27,6 +27,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	personafmt "github.com/gke-labs/kube-agents/a2a/lib/persona"
@@ -96,6 +97,17 @@ func main() {
 // tree's root.
 type layout struct {
 	personaFile, skillsDir string
+	// toolNames rewrites the source's tool references (written for Claude
+	// Code) to this harness's names, in the persona and every skill. Empty
+	// for Claude Code, whose tree is the source as it is.
+	toolNames []toolRename
+}
+
+// toolRename is one tool reference and this harness's name for it. The
+// pattern matches across the source's hard line wraps.
+type toolRename struct {
+	from *regexp.Regexp
+	to   string
 }
 
 var (
@@ -103,8 +115,22 @@ var (
 	claudeLayout = layout{personaFile: personaFile, skillsDir: skillsDir}
 	// coreAgentLayout is a core-agent rendering: instructions.md and skills/,
 	// the names coreagent.Snapshot and coreagent.VerifyRendering accept.
-	coreAgentLayout = layout{personaFile: coreagent.InstructionsFile, skillsDir: coreagent.SkillsDir}
+	coreAgentLayout = layout{
+		personaFile: coreagent.InstructionsFile,
+		skillsDir:   coreagent.SkillsDir,
+		// core-agent surfaces skills through list_skills, load_skill and
+		// load_skill_resource (toolgrant.CoreAgentSkillTools).
+		toolNames: []toolRename{{regexp.MustCompile(`with\s+the\s+Skill\s+tool`), "with `load_skill`"}},
+	}
 )
+
+// rename applies the layout's tool-name rewrites to text.
+func (l layout) rename(text []byte) []byte {
+	for _, r := range l.toolNames {
+		text = r.from.ReplaceAll(text, []byte(r.to))
+	}
+	return text
+}
 
 // build writes the persona and every session skill under out, then the
 // tree's content manifest (personafmt.IntegrityManifestFile), which the worker
@@ -123,6 +149,7 @@ func buildLayout(skillsSrc, personaSrc, out string, l layout) error {
 	if err := mkdirOut(out); err != nil {
 		return err
 	}
+	persona = l.rename(persona)
 	if err := writeFile(filepath.Join(out, l.personaFile), persona); err != nil {
 		return err
 	}
@@ -136,6 +163,7 @@ func buildLayout(skillsSrc, personaSrc, out string, l layout) error {
 		if err != nil {
 			return err
 		}
+		adapted = l.rename(adapted)
 		dir := filepath.Join(out, l.skillsDir, name)
 		if err := mkdir(filepath.Join(out, l.skillsDir)); err != nil {
 			return err

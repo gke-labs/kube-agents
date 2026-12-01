@@ -232,7 +232,7 @@ func (g *Gateway) boundAskCopyAt(ctx context.Context, rec *SessionRecord, now ti
 		if ref.StartedAt.IsZero() || now.Sub(ref.StartedAt) < g.cfg.AskTTL {
 			continue
 		}
-		ref.Requester, ref.Attribution = nil, nil
+		ref.Requester, ref.Attribution, ref.InteractiveOwner = nil, nil, nil
 		ref.SteerAuthors, ref.SteerAuthorsOverflow = nil, false
 		ref.Request = "" // user content, the ActiveTask.Ask posture
 		requesterIDs = append(requesterIDs, ref.ID)
@@ -309,10 +309,10 @@ func (g *Gateway) sessionAuthorsExpired(rec *SessionRecord, now time.Time) bool 
 
 // holdsRequesterCopy reports whether the entry holds any of the copies the
 // ask bound ages out: the requester, its attribution, the steer authors,
-// and the request text.
+// the request text, and the interactive owner copied below a turn.
 func (ref TaskRef) holdsRequesterCopy() bool {
 	return ref.Requester != nil || ref.Attribution != nil || len(ref.SteerAuthors) > 0 || ref.SteerAuthorsOverflow ||
-		ref.Request != ""
+		ref.Request != "" || ref.InteractiveOwner != nil
 }
 
 // requesterExpired reports whether any history entry's requester copy is

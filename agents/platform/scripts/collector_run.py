@@ -589,11 +589,41 @@ def paged_dump(
     )
 
 
-def run_and_gate(argv: list[str], *, run: RunFn, env: dict | None = None) -> tuple[object | None, Run]:
+PERMISSION_DENIED_RE = re.compile(
+    r"permission[ _]denied|iam_permission_denied|does not have permission|denied on resource"
+    r"|403 forbidden|(?:httperror|http error|http|code|status|error)(?:['\"]?\s*[=:]\s*['\"]?|\s+\(?|\s*\()403\b",
+    re.IGNORECASE,
+)
+
+
+def append_entry_text(entry: dict, field: str, text: str) -> None:
+    """Append `text` once to a semicolon-separated string field on a manifest entry."""
+    clean = str(text or "").strip()
+    if not clean:
+        return
+    existing = str(entry.get(field) or "").strip()
+    if not existing:
+        entry[field] = clean
+    elif clean not in existing:
+        entry[field] = f"{existing}; {clean}"
+
+
+def run_and_gate(
+    argv: list[str],
+    *,
+    run: RunFn,
+    env: dict | None = None,
+    timeout: int | None = None,
+) -> tuple[object | None, Run]:
     """One JSON-producing command behind a fail-closed gate: `(None, run)` when
     the command failed, printed nothing, or printed something that is not JSON,
     so a caller never reads a truncated or empty answer as "nothing here"."""
-    result = run(argv) if env is None else run(argv, env=env)
+    kwargs: dict[str, object] = {}
+    if env is not None:
+        kwargs["env"] = env
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    result = run(argv, **kwargs) if kwargs else run(argv)
     if result.rc != 0 or not result.stdout.strip():
         return None, result
     try:

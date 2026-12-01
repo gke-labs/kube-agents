@@ -363,8 +363,9 @@ type Claims struct {
 	// independent; Interactive needs a Requester, and neither Interactive
 	// nor ScheduledRun appears beside a Trigger or with each other. Mint
 	// omits Interactive when false, so a credential has one spelling and
-	// Verify refuses the claim present and anything but true. Nothing mints
-	// them yet.
+	// Verify refuses the claim present and anything but true. The
+	// dispatcher mints them only as the verifier checked them, from what the
+	// gateway claims behind its default-off A2A_MINT_RUN_CLAIMS.
 	Requester    *Requester
 	Interactive  bool
 	ScheduledRun *ScheduledRun

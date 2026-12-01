@@ -137,3 +137,32 @@ func TestProxyNeedsAProxyURL(t *testing.T) {
 	}
 	t.Errorf("spec.proxy has no rule requiring httpProxy or httpsProxy: %v", rules)
 }
+
+// TestProxyCABundleNeedsAnHTTPSProxy holds the rule that refuses a CA bundle
+// on a spec.proxy with no httpsProxy: a proxy for plain HTTP re-signs nothing,
+// and the bundle would still be trusted for every HTTPS request.
+func TestProxyCABundleNeedsAnHTTPSProxy(t *testing.T) {
+	schema := proxySchema(t)
+	rules, _ := schema["x-kubernetes-validations"].([]any)
+	found := false
+	for _, r := range rules {
+		rule, _ := r.(map[string]any)["rule"].(string)
+		if strings.Contains(rule, "!has(self.caBundleRef)") && strings.Contains(rule, "has(self.httpsProxy)") && !strings.Contains(rule, "httpProxy") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("spec.proxy has no rule requiring httpsProxy for caBundleRef: %v", rules)
+	}
+	props, _ := schema["properties"].(map[string]any)
+	ref, _ := props["caBundleRef"].(map[string]any)
+	required, _ := ref["required"].([]any)
+	if len(required) != 1 || required[0] != "name" {
+		t.Errorf("caBundleRef requires %v, want name", required)
+	}
+	refProps, _ := ref["properties"].(map[string]any)
+	key, _ := refProps["key"].(map[string]any)
+	if key["default"] != "ca.crt" {
+		t.Errorf("caBundleRef.key defaults to %v, want ca.crt", key["default"])
+	}
+}
