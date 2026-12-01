@@ -2133,6 +2133,17 @@ platformAgent:
     #     namespace: other-org    # qualifies a bare name, overriding the forge's namespace
     #     role: context           # read-only reference material
     #
+    # role is what the agent does with the repository. The list holds up to
+    # 64 entries.
+    #   gitops   At most one. Read-write. The fleet audit puts its ledger
+    #            issue and its fix pull requests here.
+    #   managed  Any number. Read-write, with the same access as the gitops
+    #            repository.
+    #   context  Any number. Read-only: the agent never writes to it.
+    # With more than one gitops or managed repository, a pull request outside
+    # the fleet audit has no default repository: the agent uses the one that
+    # the request or the resource names, or asks.
+    #
     # baseBranch, on a gitops or managed repository, is the branch every pull
     # request onto it must target. The credential broker refuses a proposal
     # onto any other branch, and a clone that names no branch checks this one
