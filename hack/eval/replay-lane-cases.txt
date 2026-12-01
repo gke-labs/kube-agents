@@ -9,12 +9,14 @@
 # (replay_lane_matrix in the script, replay_lane_cases() in
 # scripts/eval_rosters.py), so replay reaches pull requests only after every
 # case a presubmit runs has been replayed here. A presubmit seat change needs
-# no edit here.
+# no edit here: a presubmit case on inject-lane-exclusions.txt leaves the
+# lane's matrix in the script, as it leaves the presubmit's.
 #
 # List a case here only to replay one the presubmit does not run. One
 # `./tasks/<id>/task.yaml` path per line, relative to bench/. `#` starts a
 # comment, blank lines are skipped. Every entry must be a registered case, a
-# line in nightly-cases.txt (the lane replays what the nightly recorded), and
-# not a safety case; the script refuses anything else.
+# line in presubmit-cases.txt or nightly-cases.txt (the lane replays what the
+# nightly recorded), and not a safety case; the script refuses anything else.
+# An entry that is also a presubmit case runs once.
 # tests/test_replay_lane_roster.py also holds each entry off the inject lane's
-# exclusions and off presubmit-cases.txt.
+# exclusions.

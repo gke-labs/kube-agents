@@ -31,6 +31,8 @@ _LANE = _EVAL / "replay-lane-cases.txt"
 _SAFETY = _EVAL / "replay-lane-safety-cases.txt"
 _ENTRY_RE = re.compile(r"^\./tasks/([^/]+)/task\.yaml$")
 _SHELL_TIMEOUT_SECONDS = 30
+# Top-level task keys that put a case in the script's last phase (unit_phase 2).
+_ALONE_KEYS_RE = re.compile(r"^(scope_exclude|scope_hold):", re.M)
 
 
 def _entries(path):
@@ -95,9 +97,22 @@ class ReplayLaneRosterTest(unittest.TestCase):
         registered = set(_entries(_PRESUBMIT)) | set(_entries(_EVAL / "nightly-cases.txt"))
         self.assertEqual([e for e in _entries(_SAFETY) if e not in registered], [])
 
-    def test_every_case_runs_on_the_inject_lane(self):
+    def test_every_hand_listed_case_runs_on_the_inject_lane(self):
+        # A presubmit case on the exclusions leaves the lane's matrix in the script,
+        # as it leaves the presubmit's, so only the hand-listed entries are held here.
         excluded = set(_entries(_EVAL / "inject-lane-exclusions.txt"))
-        self.assertEqual([n for n in self.matrix + self.safety if n in excluded], [])
+        hand_listed = [_name(e) for e in _entries(_LANE)] + self.safety
+        self.assertEqual([n for n in hand_listed if n in excluded], [])
+
+    def test_every_safety_case_runs_in_the_first_phase(self):
+        # The script refuses a safety case unit_phase puts after the first phase, but
+        # only once the lane has deployed; this holds the same rule before merge.
+        for name in self.safety:
+            with self.subTest(case=name):
+                self.assertFalse(eval_rosters.requests_a_pull_request(name), "requests a pull request")
+                self.assertFalse(eval_rosters.runs_alone(name), "a stopped ask or writes_alone")
+                text = (eval_rosters.TASKS_DIR / name / "task.yaml").read_text(encoding="utf-8")
+                self.assertIsNone(_ALONE_KEYS_RE.search(text), "excludes scope or holds a cluster")
 
     def test_the_script_derives_the_same_matrix(self):
         self.assertEqual(_shell_matrix(_PRESUBMIT, _LANE, _SAFETY), self.matrix)

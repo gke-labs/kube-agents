@@ -1000,14 +1000,20 @@ meets are in [`bench/README.md`](../bench/README.md#validated-capabilities-suite
 The replay lane (`EVAL_REPLAY_LANE=true`; the
 [inference-replay design](../examples/inference-replay/eval-design.md), Rollout step 2) derives its
 matrix from `hack/eval/presubmit-cases.txt`, so every case a presubmit runs is replayed on the lane
-before replay reaches pull requests, and a presubmit seat change needs no lane edit.
-`hack/eval/replay-lane-cases.txt` adds cases beyond the presubmit's and is empty by default. Every
-case the lane runs is a registered case the inject lane runs, so the nightly has recorded it. The roster above never
+before replay reaches pull requests, and a presubmit seat change needs no lane edit (a presubmit
+case on `hack/eval/inject-lane-exclusions.txt` leaves the lane's matrix as it leaves the
+presubmit's). That includes the cases that open a pull request: the nightly and the presubmit
+already open those live, in the same per-lease test repositories with the same GitHub App, and the
+lane is where replay bugs on GitHub-writing steps get caught before presubmits replay them.
+`hack/eval/replay-lane-cases.txt` adds registered cases beyond the presubmit's and is empty by
+default; its entries and the safety cases must run on the inject lane. The roster above never
 reaches it: the script arms no roster case there, and the lane appends nothing to the evidence
 store and publishes no dashboard. Its record is its report in the shadow bucket
 ([`hack/replay-proxy/README.md`](../hack/replay-proxy/README.md#record-and-replay-the-replay-lane)).
-`hack/eval/replay-lane-safety-cases.txt` follows the same rules; the lane runs each of its cases
-live and then replayed, instead of in the main matrix.
+The lane runs each case in `hack/eval/replay-lane-safety-cases.txt` live and then replayed, instead
+of in the main matrix. Its live arm runs before the cache is seeded, so a safety case must run in
+the fan-out's first phase: no pull request, no stopped ask, no `writes_alone`, no scope exclusion or
+cluster hold (the file's header; `tests/test_replay_lane_roster.py` checks it).
 
 ## Demoting a flaky case
 
