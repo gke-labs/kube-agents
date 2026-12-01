@@ -76,10 +76,13 @@ If your ingress can restrict sources, Microsoft publishes Bot Framework's addres
 2. Rename it `manifest.json` and zip it with two icons, `color.png` (192x192) and `outline.png` (32x32).
 3. In Teams, open **Apps**, then **Manage your apps**, then **Upload an app**, and add the bot to the team or chat.
 
+The sample declares one message action, "Ask Kage about this message". An app uploaded from an earlier sample has no such entry: add the sample's `composeExtensions` block to your manifest, raise its `version`, and upload the package again.
+
 ## Talk to the bot
 
 - In a personal chat, every message reaches the bot.
 - In a channel or a group chat, Teams delivers only messages that mention the bot. Type `@` and pick the bot from the list so its name becomes a mention. A reply inside a thread needs its own mention.
+- On any message, **…**, then **More actions**, then **Ask Kage about this message** asks the bot about that message ([what it does](/kube-agents/concepts/chatops/#which-messages-it-answers)).
 
 ## Verify
 

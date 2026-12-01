@@ -3,6 +3,8 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -418,5 +420,43 @@ func TestATeamsClickerWithNoNameIsSomeone(t *testing.T) {
 	raw, _ := json.Marshal(relay.apiCall)
 	if !strings.Contains(string(raw), "Someone asked me to look at this") {
 		t.Fatalf("credit line: %s", raw)
+	}
+}
+
+// The sample manifest an admin uploads declares the action under the id
+// the adapter serves; a rename on one side alone leaves the entry in Teams
+// answering "unknown message action".
+func TestTheSampleTeamsManifestDeclaresTheMessageActionTheAdapterServes(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "samples", "teams-manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		Bots []struct {
+			BotID string `json:"botId"`
+		} `json:"bots"`
+		ComposeExtensions []struct {
+			BotID    string `json:"botId"`
+			Commands []struct {
+				ID        string   `json:"id"`
+				Type      string   `json:"type"`
+				Context   []string `json:"context"`
+				FetchTask bool     `json:"fetchTask"`
+			} `json:"commands"`
+		} `json:"composeExtensions"`
+	}
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.Bots) != 1 || len(manifest.ComposeExtensions) != 1 || len(manifest.ComposeExtensions[0].Commands) != 1 {
+		t.Fatalf("manifest = %+v", manifest)
+	}
+	if manifest.ComposeExtensions[0].BotID != manifest.Bots[0].BotID {
+		t.Fatalf("the action's bot %q is not the app's bot %q", manifest.ComposeExtensions[0].BotID, manifest.Bots[0].BotID)
+	}
+	c := manifest.ComposeExtensions[0].Commands[0]
+	if c.ID != teamsShortcutCommandID || c.Type != "action" || !c.FetchTask ||
+		len(c.Context) != 1 || c.Context[0] != teamsShortcutContext {
+		t.Fatalf("command = %+v", c)
 	}
 }

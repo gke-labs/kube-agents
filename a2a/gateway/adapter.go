@@ -131,8 +131,9 @@ type InboundMessage struct {
 	// message shortcut on someone's message: the conversation is the thread
 	// under that message, MessageID names it, and Text quotes it. A sender
 	// the gateway cannot verify gets no refusal in that thread, which the
-	// channel reads; the adapter tells them privately. False on every other
-	// path, and on every backend but Slack.
+	// channel reads; the Slack adapter tells them privately. False on every
+	// other path, and on every backend but Slack and Microsoft Teams
+	// (teams_shortcut.go), whose message action it marks the same way.
 	Shortcut bool
 	// Viewer is the sender as the backend addresses a message to one reader
 	// alone: Google Chat's `users/<id>` resource name, which a click's event
