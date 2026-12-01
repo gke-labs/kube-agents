@@ -660,6 +660,9 @@ class SandboxEntrypointForwardedEnvTest(unittest.TestCase):
             "KUBEAGENTS_POST_MERGE_CHECK",
             "KUBEAGENTS_AUTOMERGE",
             "KUBEAGENTS_DIAL",
+            # The fleet-audit scripts' report store switch (#6110), read in the
+            # session; set on the container alone the scripts keep the local store.
+            "FLEET_AUDIT_REPORT_STORE",
         }
         self.assertTrue(
             required.issubset(names),
