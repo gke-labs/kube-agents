@@ -19,5 +19,6 @@ Pages in this section:
 - [**Multiple GCP projects**](/kube-agents/deploy/multi-project/) — granting one install access to clusters in other projects, and removing it.
 - [**Web console**](/kube-agents/deploy/web-console/) — a browser page for the agent on installs with no chat platform, reached through `kubectl port-forward`. It shows event triage and scheduled checks as channels you can reply in, holds your own chat threads, and shows the model and LiteLLM usage. [User interfaces](/kube-agents/reference/user-interfaces/) compares it with the A2A console and the other browser pages.
 - [**Fleet and host-cluster sizing**](/kube-agents/deploy/fleet-sizing/) — when the default pod sizes are outgrown, what a fleet-scale install asks of the host GKE cluster on Autopilot and on Standard, and the example values file for the largest tier.
+- [**Autonomy pilot runbook**](/kube-agents/deploy/autonomy-pilot/) — enabling Earned Autonomy and the Autonomy dial for a phased pilot, from `practice` mode to unattended merges in non-production environments.
 
 The forward move lives with the installer: [Upgrading an install](/kube-agents/install/upgrade/) takes an install to a newer release, and the pages here cover what surrounds it.
