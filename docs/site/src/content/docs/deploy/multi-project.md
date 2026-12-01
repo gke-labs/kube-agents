@@ -137,7 +137,8 @@ which is the canonical list. Set them once:
 ```bash
 AGENT_SA="kubeagents-platform-gsa@<INSTALL_PROJECT_ID>.iam.gserviceaccount.com"
 ROLES="roles/container.clusterViewer roles/container.viewer roles/compute.viewer
-  roles/monitoring.viewer roles/logging.viewer roles/iam.securityReviewer roles/gkehub.viewer"
+  roles/monitoring.viewer roles/logging.viewer roles/iam.securityReviewer
+  roles/gkehub.viewer roles/recommender.viewer"
 ```
 
 Then bind them with **either** per-project bindings or a single folder-level
@@ -183,6 +184,8 @@ gcloud services enable \
   logging.googleapis.com \
   --project="<OTHER_PROJECT_ID>"
 ```
+
+Enable `recommender.googleapis.com` as well if you want the cost and upgrade-readiness audits to attach Cloud Recommender corroboration for that project; otherwise the audits note the disabled API and continue.
 
 ### 4. Onboard clusters for Cluster Agent profiles and event watching (choose one approach)
 

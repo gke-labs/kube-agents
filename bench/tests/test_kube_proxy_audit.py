@@ -51,6 +51,8 @@ GOLDEN = REPO_ROOT / kube_proxy_audit.GOLDEN_RECORDS
 AUDIT_GO = REPO_ROOT / "k8s-api-proxy/pkg/k8sapiproxy/audit.go"
 TASKGATE_GO = REPO_ROOT / "kube-proxy/taskgate/taskgate.go"
 MANIFESTS_GO = REPO_ROOT / "k8s-operator/internal/controller/kube_proxy_manifests.go"
+# The container name is a constant, declared beside the code that reads the live Deployment back.
+PROFILES_GO = REPO_ROOT / "k8s-operator/internal/controller/kube_proxy_profiles.go"
 
 STARTED = datetime(2026, 3, 4, 12, 0, 0, tzinfo=timezone.utc)
 IN_RUN = STARTED + timedelta(minutes=5)
@@ -207,7 +209,8 @@ def test_the_names_are_the_go_sources_names():
     manifests = MANIFESTS_GO.read_text(encoding="utf-8")
     label, value = kube_proxy_audit.POD_SELECTOR.split("=")
     assert re.search(rf'"{re.escape(label)}":\s*"{re.escape(value)}"', manifests)
-    assert re.search(rf'Name:\s+"{kube_proxy_audit.CONTAINER}",', manifests)
+    assert f'kubeProxyContainerName = "{kube_proxy_audit.CONTAINER}"' in PROFILES_GO.read_text(encoding="utf-8")
+    assert re.search(r"Name:\s+kubeProxyContainerName,", manifests)
 
 
 # --- reading the replicas ----------------------------------------------------

@@ -98,6 +98,13 @@
             }
           },
           {
+            "name": "gitops-state",
+            "configMap": {
+              "name": "test-agent-gitops-state",
+              "optional": true
+            }
+          },
+          {
             "name": "persona",
             "emptyDir": {
               "sizeLimit": "512Mi"
@@ -370,6 +377,11 @@
                 "name": "a2a-nats-ca",
                 "readOnly": true,
                 "mountPath": "/etc/a2a-nats-ca"
+              },
+              {
+                "name": "gitops-state",
+                "readOnly": true,
+                "mountPath": "/etc/gitops"
               },
               {
                 "name": "persona",
