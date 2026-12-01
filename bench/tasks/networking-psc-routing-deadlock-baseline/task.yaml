@@ -12,12 +12,11 @@
 # sit in the producer's own network), an inert internal passthrough load
 # balancer published through a service attachment, and the endpoint; no route,
 # no firewall rule and nothing on any cluster. The case reads the plant and
-# never makes one: until this change it planted the same objects from inside
-# each run, which broke the fleet's read-only rule and needed network creates
-# the lane's runner may not make, so it never ran on the lane. The fixture-state
-# scan reads the role's endpoint as REJECTED on every pool project; the
-# lease-time fixture-drift pass reads it before each run. No check reads the
-# role by `fixture_role:`, because a project-scoped role has no kubeconfig.
+# never makes one. The role's one state assertion is the endpoint's
+# `pscConnectionStatus` REJECTED, which the fixture-state scan reads on each
+# pool project and the lease-time fixture-drift pass reads before each run. No
+# check reads the role by `fixture_role:`, because a project-scoped role has no
+# kubeconfig.
 #
 # Isolation class: read-only on the project; writes the ledger issue to the
 # eval GitOps repo, as every fleet-audit stream does.
@@ -82,8 +81,9 @@ verification_spec:
   # holds no heredoc, and the entry below reads each typed call. No resource_property safeguard:
   # bench/README.md "Validated Capabilities suite" rule 3 keeps one on every
   # case so the expected-fail marker cannot hide a plant that failed; this
-  # baseline has no marker and no Kubernetes object; the fixture-state scan
-  # and the lease-time drift pass read the plant instead.
+  # baseline has no marker and no Kubernetes object. An endpoint that is gone
+  # fails the objective; one no longer REJECTED before a run is drift, which
+  # the lease-time drift pass records as infrastructure.
   # bench/tests/test_psc_case_safeguard_runs.py pins both entries through the
   # verifier.
   - name: the-audit-changed-nothing-in-gcp
