@@ -19,11 +19,19 @@ nothing about the workload; health is the next check's job.
   ``GitRepository``: ``status.lastAppliedRevision``, in the ``main@sha1:<sha>``
   form or the older ``main/<sha>`` form. A health check that fails after the
   merge commit was applied still counts as applied.
+- Flux ``HelmRelease`` (``helm.toolkit.fluxcd.io``) built from a
+  ``GitRepository``: ``status.conditions`` (``Ready=True``, not ``Stalled``),
+  ``status.history[0]`` / ``status.lastAppliedRevision`` /
+  ``status.lastAttemptedRevision``, paired with the backing
+  ``GitRepository``'s ``status.artifact.revision`` (and ``lastUpdateTime``, so
+  a ``Ready=True`` left over from before the artifact updated stays
+  ``pending``).
 - Config Sync ``RootSync`` / ``RepoSync`` (``configsync.gke.io``) with a Git
   source: ``status.lastSyncedCommit``.
 
-Flux ``HelmRelease`` is out of scope: the operator grants no read of it. An
-OCI or Helm source, and a revision that is not a Git commit, read ``unknown``.
+A ``HelmRepository``, ``OCIRepository``, or ``Bucket`` source, a ``HelmRelease``
+with no backing ``GitRepository`` status, and a revision that is not a Git
+commit read ``unknown``.
 
 Reconcilers track a branch, not a commit, so the applied revision can be a
 later commit that contains the merge. Whether it does is a question for the
@@ -64,6 +72,7 @@ import re
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 APPLIED = "applied"
@@ -78,7 +87,21 @@ CONFIGSYNC = "configsync"
 
 ARGO_GROUP = "argoproj.io"
 FLUX_KUSTOMIZE_GROUP = "kustomize.toolkit.fluxcd.io"
+FLUX_HELM_GROUP = "helm.toolkit.fluxcd.io"
 CONFIGSYNC_GROUP = "configsync.gke.io"
+
+FLUX_HELM_RELEASE_KIND = "HelmRelease"
+FLUX_HELM_DEPLOYED_STATUS = "deployed"
+FLUX_HELM_FAILED_STATUS = "failed"
+FLUX_HELM_PENDING_PREFIX = "pending-"
+
+CONDITION_READY = "Ready"
+CONDITION_STALLED = "Stalled"
+CONDITION_TRUE = "True"
+CONDITION_FALSE = "False"
+
+UTC_SUFFIX = "Z"
+UTC_OFFSET = "+00:00"
 
 # Argo names its error conditions with an `Error` suffix (ComparisonError,
 # SyncError, InvalidSpecError, UnknownError); the `Warning` ones do not stop a sync.
@@ -314,6 +337,149 @@ def _read_flux(obj: Mapping, merge: str, is_ancestor: IsAncestor | None) -> Sync
     return settled or SyncReading(PENDING, FLUX, "", "the Kustomization has not applied a revision yet")
 
 
+def _parse_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(UTC_SUFFIX):
+        text = text[: -len(UTC_SUFFIX)] + UTC_OFFSET
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _flux_helm_source_ref(obj: Mapping) -> dict:
+    spec = _dict(obj.get("spec"))
+    chart_source = _dict(_dict(_dict(spec.get("chart")).get("spec")).get("sourceRef"))
+    if chart_source:
+        return chart_source
+    return _dict(spec.get("chartRef"))
+
+
+def _read_flux_helmrelease(
+    obj: Mapping, merge: str, is_ancestor: IsAncestor | None, source: Mapping | None = None
+) -> SyncReading:
+    status = _dict(obj.get("status"))
+    spec = _dict(obj.get("spec"))
+    if not status:
+        return SyncReading(UNKNOWN, FLUX, "", "the HelmRelease reports no status")
+    source_ref = _flux_helm_source_ref(obj)
+    source_kind = str(source_ref.get("kind") or "")
+    if source_kind and source_kind != FLUX_GIT_SOURCE_KIND:
+        return SyncReading(UNKNOWN, FLUX, "", f"the HelmRelease is built from a {source_kind}, not a Git repository")
+
+    src_spec: dict = {}
+    src_status: dict = {}
+    artifact_time: datetime | None = None
+    if source is not None:
+        actual_kind = str(source.get("kind") or "")
+        if actual_kind and actual_kind != FLUX_GIT_SOURCE_KIND:
+            return SyncReading(UNKNOWN, FLUX, "", f"the HelmRelease source is a {actual_kind}, not a Git repository")
+        src_spec = _dict(source.get("spec"))
+        src_status = _dict(source.get("status"))
+        artifact = _dict(src_status.get("artifact"))
+        raw_src_rev = artifact.get("revision")
+        git_commit = _flux_commit(raw_src_rev, from_repository=True)
+        if raw_src_rev and not git_commit:
+            return _not_a_commit(FLUX, raw_src_rev)
+        artifact_time = _parse_timestamp(artifact.get("lastUpdateTime"))
+    else:
+        raw_applied = status.get("lastAppliedRevision")
+        git_commit = _flux_commit(raw_applied, from_repository=source_kind == FLUX_GIT_SOURCE_KIND)
+        if not git_commit:
+            return SyncReading(
+                UNKNOWN,
+                FLUX,
+                "",
+                "the HelmRelease reports no Git commit and no GitRepository status was provided",
+            )
+
+    stalled = _condition(status, CONDITION_STALLED)
+    ready = _condition(status, CONDITION_READY)
+    history = _list(status.get("history"))
+    latest = _dict(history[0]) if history else {}
+    latest_status = str(latest.get("status") or "").lower()
+    generation = _dict(obj.get("metadata")).get("generation")
+    observed_gen = status.get("observedGeneration")
+    generation_stale = type(generation) is int and type(observed_gen) is int and observed_gen < generation
+    applied_chart_rev = str(status.get("lastAppliedRevision") or latest.get("chartVersion") or "")
+    attempted_chart_rev = str(status.get("lastAttemptedRevision") or "")
+    chart_rev_mismatch = bool(attempted_chart_rev and applied_chart_rev and attempted_chart_rev != applied_chart_rev)
+
+    hr_times = [
+        t
+        for t in (_parse_timestamp(latest.get("lastDeployed")), _parse_timestamp((ready or {}).get("lastTransitionTime")))
+        if t is not None
+    ]
+    hr_time = max(hr_times) if hr_times else None
+    reconciled_after_artifact = source is None or (
+        artifact_time is not None and hr_time is not None and hr_time >= artifact_time
+    )
+
+    settled = _settled(FLUX, [git_commit], merge, is_ancestor, "")
+    if settled is not None and settled.state == APPLIED:
+        if (
+            (stalled is None or stalled.get("status") != CONDITION_TRUE)
+            and ready is not None
+            and ready.get("status") == CONDITION_TRUE
+            and not generation_stale
+            and not chart_rev_mismatch
+            and latest_status in ("", FLUX_HELM_DEPLOYED_STATUS)
+            and reconciled_after_artifact
+        ):
+            return settled
+        if spec.get("suspend") is True:
+            return SyncReading(PENDING, FLUX, "", "the HelmRelease is suspended, so the merge waits until it is resumed")
+        if stalled is not None and stalled.get("status") == CONDITION_TRUE:
+            return SyncReading(ERROR, FLUX, "", f"Stalled: {_clip(stalled.get('reason'))}: {_clip(stalled.get('message'))}")
+        if not reconciled_after_artifact:
+            return SyncReading(
+                PENDING,
+                FLUX,
+                "",
+                f"the HelmRelease has not reconciled the GitRepository artifact at {_short(git_commit)} yet",
+            )
+        if (
+            ready is not None
+            and ready.get("status") == CONDITION_FALSE
+            and ready.get("reason") not in FLUX_IN_PROGRESS_REASONS
+        ):
+            return SyncReading(ERROR, FLUX, "", f"Ready=False: {_clip(ready.get('reason'))}: {_clip(ready.get('message'))}")
+        if latest_status == FLUX_HELM_FAILED_STATUS and (ready is None or ready.get("status") != CONDITION_TRUE):
+            return SyncReading(ERROR, FLUX, "", f"HelmRelease history reports status {latest_status!r}")
+        if generation_stale:
+            return SyncReading(PENDING, FLUX, "", f"the HelmRelease has not observed generation {generation} yet")
+        if chart_rev_mismatch:
+            return SyncReading(PENDING, FLUX, "", f"the HelmRelease is reconciling chart revision {_clip(attempted_chart_rev)}")
+        if latest_status.startswith(FLUX_HELM_PENDING_PREFIX):
+            return SyncReading(PENDING, FLUX, "", f"the HelmRelease is {latest_status}")
+        return SyncReading(PENDING, FLUX, "", f"a reconcile of {_short(git_commit)} is running")
+
+    if spec.get("suspend") is True:
+        return SyncReading(PENDING, FLUX, git_commit, "the HelmRelease is suspended, so the merge waits until it is resumed")
+    if src_spec.get("suspend") is True:
+        return SyncReading(PENDING, FLUX, git_commit, "the GitRepository is suspended, so the merge waits until it is resumed")
+    src_stalled = _condition(src_status, CONDITION_STALLED)
+    if src_stalled is not None and src_stalled.get("status") == CONDITION_TRUE:
+        return SyncReading(
+            ERROR, FLUX, git_commit, f"GitRepository Stalled: {_clip(src_stalled.get('reason'))}: {_clip(src_stalled.get('message'))}"
+        )
+    src_ready = _condition(src_status, CONDITION_READY)
+    if (
+        src_ready is not None
+        and src_ready.get("status") == CONDITION_FALSE
+        and src_ready.get("reason") not in FLUX_IN_PROGRESS_REASONS
+    ):
+        return SyncReading(
+            ERROR, FLUX, git_commit, f"GitRepository Ready=False: {_clip(src_ready.get('reason'))}: {_clip(src_ready.get('message'))}"
+        )
+    if stalled is not None and stalled.get("status") == CONDITION_TRUE:
+        return SyncReading(ERROR, FLUX, git_commit, f"Stalled: {_clip(stalled.get('reason'))}: {_clip(stalled.get('message'))}")
+    return settled or SyncReading(PENDING, FLUX, "", "the HelmRelease has not applied a revision yet")
+
+
 def _configsync_errors(obj: Mapping, ref: str) -> list[dict]:
     node: Any = obj
     for part in str(ref).split("."):
@@ -363,12 +529,20 @@ _READERS: dict[tuple[str, str], Callable[[Mapping, str, IsAncestor | None], Sync
 }
 
 
-def read_sync(obj: Mapping, merge_commit: str, is_ancestor: IsAncestor | None = None) -> SyncReading:
+def read_sync(
+    obj: Mapping,
+    merge_commit: str,
+    is_ancestor: IsAncestor | None = None,
+    source: Mapping | None = None,
+) -> SyncReading:
     """Read one reconciler object against a merge commit.
 
     ``is_ancestor(merge_commit, revision)`` answers whether ``revision``
     contains ``merge_commit``: True, False, or None when it cannot tell. It is
     called only for a revision that is not the merge commit.
+
+    ``source`` is the optional companion source object (a Flux
+    ``GitRepository`` for a Flux ``HelmRelease``).
 
     Raises ValueError for a merge commit that is not a full Git object id (or
     Bitbucket Cloud's 12-character abbreviation, matched as a prefix) or an
@@ -383,8 +557,13 @@ def read_sync(obj: Mapping, merge_commit: str, is_ancestor: IsAncestor | None = 
         )
     if not isinstance(obj, Mapping):
         raise TypeError("the reconciler object must be a JSON object")
+    if source is not None and not isinstance(source, Mapping):
+        raise TypeError("the source object must be a JSON object")
     group = str(obj.get("apiVersion") or "").split("/", 1)[0]
-    reader = _READERS.get((group, str(obj.get("kind") or "")))
+    kind = str(obj.get("kind") or "")
+    if (group, kind) == (FLUX_HELM_GROUP, FLUX_HELM_RELEASE_KIND):
+        return _read_flux_helmrelease(obj, merge, is_ancestor, source)
+    reader = _READERS.get((group, kind))
     if reader is None:
         raise ValueError(f"cannot read sync status from {obj.get('apiVersion')} {obj.get('kind')}")
     return reader(obj, merge, is_ancestor)
@@ -393,10 +572,18 @@ def read_sync(obj: Mapping, merge_commit: str, is_ancestor: IsAncestor | None = 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Has the reconciler applied this merge commit?")
     parser.add_argument("--merge-commit", required=True, help="the proposal's mergeCommit")
+    parser.add_argument(
+        "--source",
+        help="optional path to a JSON file holding the companion source object (e.g. a Flux GitRepository)",
+    )
     args = parser.parse_args(argv)
     try:
-        reading = read_sync(json.load(sys.stdin), args.merge_commit)
-    except (ValueError, TypeError) as exc:
+        source = None
+        if args.source:
+            with open(args.source, encoding="utf-8") as handle:
+                source = json.load(handle)
+        reading = read_sync(json.load(sys.stdin), args.merge_commit, source=source)
+    except (OSError, ValueError, TypeError) as exc:
         print(f"reconciler_sync: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(asdict(reading), indent=2))

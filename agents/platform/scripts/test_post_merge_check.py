@@ -776,6 +776,35 @@ class WatchHealthTest(unittest.TestCase):
         self.assertEqual(self.cluster.calls, [])
 
 
+    def test_flux_helmrelease_applies_via_git_repository_in_watch_health(self):
+        self.cluster.apps = []
+        self.cluster.lists = {
+            post_merge_check.FLUX_GIT_REPOSITORIES: {"items": [{
+                "apiVersion": "source.toolkit.fluxcd.io/v1",
+                "kind": "GitRepository",
+                "metadata": {"name": "fleet", "namespace": "flux-system"},
+                "spec": {"url": REPO},
+                "status": {"artifact": {"revision": f"main@sha1:{MERGE}", "lastUpdateTime": "2026-12-01T10:00:00Z"}},
+            }]},
+            post_merge_check.FLUX_HELM_RELEASES: {"items": [{
+                "apiVersion": "helm.toolkit.fluxcd.io/v2",
+                "kind": "HelmRelease",
+                "metadata": {"name": "shop", "namespace": "flux-system"},
+                "spec": {
+                    "targetNamespace": "shop",
+                    "chart": {"spec": {"chart": "./charts/shop", "sourceRef": {"kind": "GitRepository", "name": "fleet"}}},
+                },
+                "status": {
+                    "conditions": [{"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-01T10:00:10Z"}],
+                    "history": [{"status": "deployed", "chartVersion": "1.0.0", "lastDeployed": "2026-12-01T10:00:10Z"}],
+                },
+            }]},
+        }
+        seen = post_merge_check.watch_health(self.conn, self.cluster, now=NOW)
+        self.assertEqual(seen["applied"], [f"{REPO}/pull/1"])
+        self.assertIsNotNone(self.row()["applied_at"])
+
+
 class SelectorAndRolloutTest(unittest.TestCase):
     def test_a_pod_belongs_to_the_deployment_only_through_its_own_replica_set(self):
         def pod(rs, template_hash):
@@ -1074,6 +1103,82 @@ class ReconcilersForTest(unittest.TestCase):
         self.assertNotEqual(state, "applied")
         self.assertEqual(post_merge_check.combined_sync([argo_app()], MERGE)[0], "applied")
         self.assertEqual(post_merge_check.combined_sync([], MERGE)[0], "unknown")
+
+    def test_matches_flux_helmrelease_backed_by_git_repository_and_narrows_by_chart_path(self):
+        git_repo = {
+            "apiVersion": "source.toolkit.fluxcd.io/v1",
+            "kind": "GitRepository",
+            "metadata": {"name": "fleet", "namespace": "flux-system"},
+            "spec": {"url": REPO},
+            "status": {"artifact": {"revision": f"main@sha1:{MERGE}", "lastUpdateTime": "2026-12-01T10:00:00Z"}},
+        }
+        hr_shop = {
+            "apiVersion": "helm.toolkit.fluxcd.io/v2",
+            "kind": "HelmRelease",
+            "metadata": {"name": "shop", "namespace": "flux-system"},
+            "spec": {
+                "targetNamespace": "shop",
+                "chart": {"spec": {"chart": "./charts/shop", "sourceRef": {"kind": "GitRepository", "name": "fleet"}}},
+            },
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-01T10:00:10Z"}],
+                "history": [{"status": "deployed", "chartVersion": "1.0.0", "lastDeployed": "2026-12-01T10:00:10Z"}],
+            },
+        }
+        hr_same_ns = {
+            "apiVersion": "helm.toolkit.fluxcd.io/v2",
+            "kind": "HelmRelease",
+            "metadata": {"name": "shop-alt", "namespace": "shop"},
+            "spec": {
+                "chart": {
+                    "spec": {
+                        "chart": "./charts/alt",
+                        "sourceRef": {"kind": "GitRepository", "name": "fleet", "namespace": "flux-system"},
+                    }
+                }
+            },
+        }
+        hr_helm_repo = {
+            "apiVersion": "helm.toolkit.fluxcd.io/v2",
+            "kind": "HelmRelease",
+            "metadata": {"name": "third-party", "namespace": "shop"},
+            "spec": {"chart": {"spec": {"chart": "nginx", "sourceRef": {"kind": "HelmRepository", "name": "bitnami"}}}},
+        }
+        hr_remote = {
+            "apiVersion": "helm.toolkit.fluxcd.io/v2",
+            "kind": "HelmRelease",
+            "metadata": {"name": "remote-shop", "namespace": "flux-system"},
+            "spec": {
+                "targetNamespace": "shop",
+                "kubeConfig": {"secretRef": {"name": "spoke-kubeconfig"}},
+                "chart": {"spec": {"chart": "./charts/shop", "sourceRef": {"kind": "GitRepository", "name": "fleet"}}},
+            },
+        }
+        lists = {
+            post_merge_check.FLUX_GIT_REPOSITORIES: {"items": [git_repo]},
+            post_merge_check.FLUX_HELM_RELEASES: {"items": [hr_shop, hr_same_ns, hr_helm_repo, hr_remote]},
+        }
+        self.assertEqual(post_merge_check.reconcilers_for(REPO, "shop", lists), [hr_shop, hr_same_ns])
+        found = post_merge_check.reconcilers_for(REPO, "shop", lists, ["charts/shop/templates/pdb.yaml"])
+        self.assertEqual(found, [hr_shop])
+        sources = post_merge_check._git_repositories(lists)
+        self.assertEqual(post_merge_check.combined_sync([hr_shop], MERGE, sources=sources)[0], "applied")
+        self.assertEqual(post_merge_check.combined_sync([hr_shop], MERGE)[0], "unknown")
+        self.assertEqual(post_merge_check.combined_sync(["not-a-dict"], MERGE, sources=sources)[0], "unknown")
+
+    def test_list_reconciler_skips_helmreleases_when_rbac_is_forbidden(self):
+        def denied(record, argv):
+            raise post_merge_check.ClusterReadError(
+                'Error from server (Forbidden): helmreleases.helm.toolkit.fluxcd.io is forbidden'
+            )
+
+        with self.assertLogs("post_merge_check", level="INFO"):
+            self.assertEqual(
+                post_merge_check._list_reconciler(denied, {}, post_merge_check.FLUX_HELM_RELEASES),
+                {"items": []},
+            )
+        with self.assertRaises(post_merge_check.ClusterReadError):
+            post_merge_check._list_reconciler(denied, {}, post_merge_check.ARGO_APPLICATIONS)
 
 
 class MainTest(unittest.TestCase):
