@@ -188,7 +188,7 @@ SCALE = {
 
 
 #: status.usage.topTools as the operator writes it and the lines both renderers
-#: print for it; the gateway's feedback_summary_test.go renders the same file.
+#: print for it; a2a/lib/feedbacksummary's summary_test.go renders the same file.
 TOP_TOOLS_FIXTURE = Path(__file__).resolve().parent / "testdata" / "feedback_summary_top_tools.json"
 
 
@@ -1049,9 +1049,9 @@ class MainTest(unittest.TestCase):
 
 
 class GatewayCopyTest(unittest.TestCase):
-    """The gateway's Go copy of the field lists is this script's, verbatim."""
+    """The Go copy of the field lists the gateway and the web console render from is this script's, verbatim."""
 
-    GO_FILE = Path(__file__).resolve().parents[3] / "a2a" / "gateway" / "feedback_summary.go"
+    GO_FILE = Path(__file__).resolve().parents[3] / "a2a" / "lib" / "feedbacksummary" / "summary.go"
 
     def _go_strings(self, var: str) -> list[str]:
         source = self.GO_FILE.read_text()
@@ -1073,7 +1073,7 @@ class GatewayCopyTest(unittest.TestCase):
         """The fields the gateway's render reads, in the order it reads them, through the
         constants it names; the test reads the render itself, not a list beside it."""
         source = self.GO_FILE.read_text()
-        start = source.index("func renderUsageSummary(")
+        start = source.index("func UsageLines(")
         body = source[start : source.index("\nfunc ", start + 1)]
         names = re.findall(r"usage\[(usageSummary\w+Field)\]", body)
         values = [re.search(rf'{name}\s*=\s*"([A-Za-z0-9]+)"', source).group(1) for name in names]
