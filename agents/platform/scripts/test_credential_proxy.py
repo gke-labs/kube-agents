@@ -23958,6 +23958,14 @@ class TeamsRelayTest(unittest.TestCase):
             (paged + "?continuationToken=x", "GET", None),
             (paged + "#x", "GET", None),
             (paged + "\n", "GET", None),
+            ("v3/conversations/19:a\nbc/pagedmembers", "GET", None),
+            ("v3/conversations/19:a\rbc/pagedmembers", "GET", None),
+            ("v3/conversations/19:a\tbc/pagedmembers", "GET", None),
+            ("v3/conversations/19:a bc/pagedmembers", "GET", None),
+            ("v3/conversations/19:a\x00bc/pagedmembers", "GET", None),
+            ("v3/conversations/19:a\x1fbc/pagedmembers", "GET", None),
+            ("v3/conversations/19:a\x7fbc/pagedmembers", "GET", None),
+            ("v3/conversations/./pagedmembers", "GET", None),
             ("v3/conversations/../pagedmembers", "GET", None),
             ("v3/conversations/19:abc/../19:other/pagedmembers", "GET", None),
             ("v3/conversations/19%3Aabc/pagedmembers", "GET", None),
@@ -23977,11 +23985,15 @@ class TeamsRelayTest(unittest.TestCase):
             ("v3/conversations", "GET", None),
             ("v3/conversations", "GET", {"members": [{"id": "0f8fad5b-d9cb-469f-a165-70867728950e"}]}),
         ]
-        with mock.patch.object(credential_proxy._TEAMS_OPENER, "open") as mock_open:
+        with (
+            mock.patch.object(credential_proxy._TEAMS_OPENER, "open") as mock_open,
+            mock.patch.object(relay, "_get_access_token") as mock_token,
+        ):
             for path, method, payload in refused:
                 with self.subTest(path=path, method=method, payload=payload), self.assertRaises(ValueError):
                     relay.api_call(service_url=url, path=path, method=method, payload=payload)
             mock_open.assert_not_called()
+            mock_token.assert_not_called()
 
     def test_teams_relay_malformed_members_answer_is_an_upstream_error(self):
         """An answer with no member list is Microsoft's fault to report (a

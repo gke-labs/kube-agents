@@ -107,6 +107,10 @@ const (
 	teamsPullRetryDelay     = 2 * time.Second
 	teamsPullIdleDelay      = 200 * time.Millisecond
 	teamsEventCountInterval = 5 * time.Minute
+	// teamsRosterTimeout bounds the members read (Roster), which runs before
+	// each turn under the turn's own budget; past it the turn goes on with
+	// the requester alone.
+	teamsRosterTimeout = 5 * time.Second
 	// teamsRelayErrorBodyMaxBytes bounds a refused call's body read.
 	teamsRelayErrorBodyMaxBytes = 4096
 
@@ -250,6 +254,9 @@ type TeamsAdapter struct {
 	allowAll bool
 	client   *http.Client
 	log      *slog.Logger
+	// rosterTimeout bounds one members read (teamsRosterTimeout; a test
+	// shortens it).
+	rosterTimeout time.Duration
 	// metrics counts each pull by outcome, times each passthrough call and
 	// observes each turn's ingress lag (SetMetrics; nil counts nothing).
 	metrics *Metrics
@@ -329,6 +336,7 @@ func NewTeamsAdapter(relayURL, tokenPath, tenantID string, adaptiveCards bool, l
 		adaptiveCards:  adaptiveCards,
 		messageMarks:   true,
 		client:         newRelayHTTPClient(teamsRelayTimeout),
+		rosterTimeout:  teamsRosterTimeout,
 		log:            log,
 		seen:           map[string]bool{},
 		serviceURLs:    map[string]string{},
@@ -1009,7 +1017,8 @@ func (a *TeamsAdapter) EditNotifyMessage(home, thread, messageID string, m OutMe
 // exists. A channel thread has no membership of its own, so the thread
 // token is dropped and the channel is read. Each member is named as an
 // inbound message names its author (authorForLocked), never a bot.
-// Complete only when the broker reports no further page; one page, no cache.
+// Complete only when the broker reports no further page; one page, no cache,
+// and an error once the read has taken teamsRosterTimeout.
 func (a *TeamsAdapter) Roster(conversation string) ([]string, bool, error) {
 	keyed := teamsConversationFromID(conversation)
 	convID, _, _ := strings.Cut(keyed, teamsThreadToken)
@@ -1025,7 +1034,9 @@ func (a *TeamsAdapter) Roster(conversation string) ([]string, bool, error) {
 	if err != nil {
 		return nil, false, fmt.Errorf("teams: encoding the members read: %w", err)
 	}
-	raw, err := a.apiPost(context.Background(), http.MethodGet, endpoint, payload)
+	ctx, cancel := context.WithTimeout(context.Background(), a.rosterTimeout)
+	defer cancel()
+	raw, err := a.apiPost(ctx, http.MethodGet, endpoint, payload)
 	if err != nil {
 		return nil, false, err
 	}

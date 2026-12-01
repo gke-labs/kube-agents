@@ -399,6 +399,8 @@ type fakeTeamsRelay struct {
 	opened string
 	// members, when set, is the relay's answer to a members read.
 	members map[string]any
+	// membersStall, when set, holds every members read until it is closed.
+	membersStall chan struct{}
 }
 
 func newFakeTeamsRelay(t *testing.T, event map[string]any) *fakeTeamsRelay {
@@ -447,6 +449,12 @@ func newFakeTeamsRelay(t *testing.T, event map[string]any) *fakeTeamsRelay {
 			if body["endpoint"] == teamsCreateConversationPath {
 				_ = json.NewEncoder(w).Encode(map[string]any{"response": map[string]any{"id": f.opened}})
 				return
+			}
+			if endpoint, _ := body["endpoint"].(string); f.membersStall != nil && strings.HasSuffix(endpoint, teamsMembersSuffix) {
+				stall := f.membersStall
+				f.mu.Unlock()
+				<-stall
+				f.mu.Lock()
 			}
 			if endpoint, _ := body["endpoint"].(string); f.members != nil && strings.HasSuffix(endpoint, teamsMembersSuffix) {
 				_ = json.NewEncoder(w).Encode(map[string]any{"response": f.members})
@@ -833,6 +841,26 @@ func TestTeamsRosterReturnsTheRelaysError(t *testing.T) {
 	relay.mu.Unlock()
 	if ids, complete, err := a.Roster(teamsConversationID(testTeamsDM)); err == nil || complete || ids != nil {
 		t.Fatalf("a relay that refuses the read answered %v complete=%v err=%v", ids, complete, err)
+	}
+}
+
+// A members read the relay never answers is given up at the adapter's own
+// limit, long before the relay client's, so the turn it precedes goes on.
+func TestTeamsRosterGivesUpOnAStalledMembersRead(t *testing.T) {
+	relay := newFakeTeamsRelay(t, nil)
+	relay.membersStall = make(chan struct{})
+	// Registered after the server's Close, so it runs first and frees the
+	// stalled handler Close would otherwise wait on.
+	t.Cleanup(func() { close(relay.membersStall) })
+	a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
+	a.rosterTimeout = 50 * time.Millisecond
+	start := time.Now()
+	ids, complete, err := a.Roster(teamsConversationID(testTeamsDM))
+	if !errors.Is(err, context.DeadlineExceeded) || complete || ids != nil {
+		t.Fatalf("a stalled read answered %v complete=%v err=%v", ids, complete, err)
+	}
+	if took := time.Since(start); took >= teamsRosterTimeout {
+		t.Fatalf("a stalled read took %v, the adapter's limit was %v", took, a.rosterTimeout)
 	}
 }
 

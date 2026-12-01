@@ -9635,9 +9635,10 @@ TEAMS_REACTION_METHODS = frozenset({"PUT", "DELETE"})
 # GET is admitted on no other path. The relay writes the query itself (one
 # page, never a continuation token) and does not pass Microsoft's answer on:
 # it returns each member's two ids and whether a further page exists, so no
-# name, email, UPN, role or tenant leaves the broker.
+# name, email, UPN, role or tenant leaves the broker. The conversation
+# segment admits no whitespace or control character and is never a lone `.`.
 TEAMS_MEMBERS_METHOD = "GET"
-TEAMS_MEMBERS_PATH_RE = re.compile(r"v3/conversations/([^/?#%\\]+)/pagedmembers", re.IGNORECASE)
+TEAMS_MEMBERS_PATH_RE = re.compile(r"v3/conversations/(?!\./)([^/?#%\\\s\x00-\x1f\x7f]+)/pagedmembers", re.IGNORECASE)
 # The gateway keeps at most 32 members of a conversation and one page is all
 # it reads, so a page this size is more than it uses.
 TEAMS_MEMBERS_PAGE_SIZE = 100
