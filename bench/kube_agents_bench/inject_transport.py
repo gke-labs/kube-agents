@@ -1027,9 +1027,10 @@ class Fold:
         "status": ...}``, the api transport's ``ToolCall.to_dict`` shape,
         with the part's own status word (``completed``, ``error``,
         ``interrupted``) or the api shape's ``called`` when the part has
-        none. A part with no ``input`` takes the one the session pod's
-        capture holds for it (:meth:`fill_inputs`), or maps to empty args
-        and carries :data:`ENTRY_INPUT_ABSENT_FIELD`;
+        none, plus ``call_id`` (:data:`ENTRY_CALL_ID_FIELD`) when the part
+        carries a non-empty ``callId``. A part with no ``input`` takes the
+        one the session pod's capture holds for it (:meth:`fill_inputs`),
+        or maps to empty args and carries :data:`ENTRY_INPUT_ABSENT_FIELD`;
         an input that is not an object is kept under the key it arrived by. The bridge's
         ``truncated`` stand-in for calls past its budget is a count and not
         a call: its ``dropped`` joins the door's ``activityDropped`` in the
