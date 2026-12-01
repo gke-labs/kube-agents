@@ -133,9 +133,10 @@ class PublishToBothRegistriesTest(unittest.TestCase):
         self.assertEqual(PUBLISHED_NOT_REQUIRED_IMAGES, _EXPECTED_NOT_REQUIRED_IMAGES)
 
     def test_an_image_that_is_not_required_cannot_stop_the_ones_that_are(self):
-        """Its build is the last one in its job and does not fail the job, and
-        it is signed in a step of its own after the required images' step, so
-        a failure of either leaves every required image pushed and signed."""
+        """Its build comes after every required image is built and signed, has
+        a time limit and does not fail the job, and it is signed in a step of
+        its own, so a failure or a hang of either leaves every required image
+        pushed and signed."""
         for image in PUBLISHED_NOT_REQUIRED_IMAGES:
             with self.subTest(image=image):
                 build_id = f"build-{image}"
@@ -143,7 +144,10 @@ class PublishToBothRegistriesTest(unittest.TestCase):
                 builds = [step for step in steps if _uses(step) == _BUILD_ACTION]
                 self.assertEqual(builds[-1].get("id"), build_id, "a required image is built after it")
                 self.assertIs(builds[-1].get("continue-on-error"), True)
+                self.assertIsInstance(builds[-1].get("timeout-minutes"), int, "a hung build would hold the job")
                 signing = [step for step in steps if _COSIGN_SIGN in str(step.get("run", ""))]
+                self.assertGreater(len(signing), 1)
+                self.assertGreater(steps.index(builds[-1]), steps.index(signing[-2]), "it is built before the required images are signed")
                 own = [step for step in signing if f"/{image}@$" in step["run"]]
                 self.assertEqual(len(own), 1)
                 self.assertIs(own[0], signing[-1], "it is signed before a required image")
