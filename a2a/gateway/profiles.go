@@ -151,16 +151,20 @@ const childResultCutNote = " … (cut; the child's full result is on its own tas
 const profileGrantDelegate = "dispatcher"
 
 // mintTaskCapability mints a task's root grant: against the resolved profile
-// for a profile route, and as mintCapability does for everything else.
-func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee string, route *profileRoute) (*capability.Ref, error) {
+// for a profile route, binding claims (runClaimsFor, the same value the
+// submission's authority block claims), and as mintCapability does for
+// everything else.
+func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee string, route *profileRoute, claims capability.RunClaims) (*capability.Ref, error) {
 	if route == nil {
 		return g.mintCapability(ctx, taskID, addressee)
 	}
 	ref, err := capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, capability.Entry{
-		Tier:     route.Tier,
-		Scope:    route.Scope,
-		Profile:  route.Profile,
-		Delegate: profileGrantDelegate,
+		Tier:        route.Tier,
+		Scope:       route.Scope,
+		Profile:     route.Profile,
+		Delegate:    profileGrantDelegate,
+		Requester:   claims.Requester,
+		Interactive: claims.Interactive,
 	})
 	if err != nil {
 		return nil, err
