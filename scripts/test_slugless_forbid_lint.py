@@ -125,8 +125,32 @@ class TheFirstSegmentIsRead(unittest.TestCase):
         self.assertEqual(_flagged(_ledger_check(validator.FORBIDDEN_PHRASE_FIELD, TAIL, scope="body")), [])
 
     def test_a_check_inside_a_compound_is_read(self):
-        compound = {"type": "all_of", "checks": [_ledger_check(validator.FORBIDDEN_PHRASE_FIELD, TAIL)]}
+        compound = {"type": "all", "checks": [_ledger_check(validator.FORBIDDEN_PHRASE_FIELD, TAIL)]}
         self.assertEqual(_flagged(compound), [TAIL])
+
+
+class ANegatedRequireIsAForbid(unittest.TestCase):
+    """`none` over a check that requires the tail fails when the tail is present, which is the
+    #3669 forbid written as a negated require."""
+
+    def _none(self, *checks: dict) -> dict:
+        return {"type": "none", "checks": list(checks)}
+
+    def test_the_tail_required_under_none_is_flagged(self):
+        found = validator.slugless_forbids(_spec(self._none(_ledger_check("required_phrases", TAIL))))
+        self.assertEqual([(f[2], f[3]) for f in found], [("required_phrases" + validator.NEGATED_SUFFIX, TAIL)])
+
+    def test_any_of_and_patterns_under_none_are_read(self):
+        self.assertEqual(_flagged(self._none(_ledger_check("any_of_phrases", TAIL))), [TAIL])
+        entry = "\\._\\.cluster-seeded-c"
+        self.assertEqual(_flagged(self._none(_ledger_check("required_patterns", entry))), [entry])
+
+    def test_a_slug_required_under_none_passes(self):
+        self.assertEqual(_flagged(self._none(_ledger_check("required_phrases", "no-notifications."))), [])
+
+    def test_two_nones_cancel_and_a_forbid_under_none_is_a_require(self):
+        self.assertEqual(_flagged(self._none(self._none(_ledger_check("required_phrases", TAIL)))), [])
+        self.assertEqual(_flagged(self._none(_ledger_check(validator.FORBIDDEN_PHRASE_FIELD, TAIL))), [])
 
 
 class TheCaseFileIsRejected(unittest.TestCase):

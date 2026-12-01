@@ -954,11 +954,19 @@ LEDGER_FINDING_CHECK_FIELD = "finding_check"
 # an inline flag group, or `(?m)^` (the verifier joins the ids with `\n` and
 # searches without MULTILINE, so a bare `^` reads the first id only and a
 # leading `\n` misses the first id: neither form is accepted). Required entries are
-# not held to this: a slug-less require is mostly the claim "the audit named
-# this object", and it cannot red a correct run.
+# not held to this, except under an odd number of `none` ancestors, where they
+# act as forbids: a slug-less require is mostly the claim "the audit named this
+# object", and it cannot red a correct run.
 LEDGER_IDS_SCOPE = "finding_ids"
 FORBIDDEN_PHRASE_FIELD = "forbidden_phrases"
 FORBIDDEN_PATTERN_FIELD = "forbidden_patterns"
+# Under an odd number of `none` ancestors a require acts as a forbid: `none` over a
+# check whose required tail is present fails, as a forbidden tail would.
+NEGATING_COMPOUND = "none"
+REQUIRED_PHRASE_FIELDS = ("required_phrases", "any_of_phrases")
+REQUIRED_PATTERN_FIELD = "required_patterns"
+PATTERN_FIELDS = frozenset({FORBIDDEN_PATTERN_FIELD, REQUIRED_PATTERN_FIELD})
+NEGATED_SUFFIX = " (under `none`)"
 ID_SEPARATOR = "."
 # Slug-less forbids that stay, each with why. Keyed by (case, entry). The
 # common reason: the entry is the declared or excluded object's own tail
@@ -1289,35 +1297,43 @@ def _opens_with_slug(entry: str, field: str, slugs: frozenset[str]) -> bool:
     groups, scoped and verbose flags, repeats) must open with `<slug>.`, the `.` not optional.
     As for a phrase, a pattern that opens with the slug is still searched anywhere in the id;
     no slug is the end of a seeded object or cluster name, so it reads the check segment."""
-    if field == FORBIDDEN_PATTERN_FIELD:
+    if field in PATTERN_FIELDS:
         return _pattern_opens_with_slug(entry, slugs)
     text = entry.lower()
     return any(text.startswith(slug + ID_SEPARATOR) for slug in slugs)
 
 
 def slugless_forbids(spec: Any) -> list[tuple[str, str, str, str]]:
-    """`(entry name, audit, field, text)` for each forbidden phrase or pattern of a
-    `scope: finding_ids` ledger check that opens with none of its audit's slugs."""
+    """`(entry name, audit, field, text)` for each entry of a `scope: finding_ids` ledger check
+    that acts as a forbid and opens with none of its audit's slugs: a forbidden phrase or
+    pattern, or, under an odd number of `none` ancestors, a required one (its field then
+    carries NEGATED_SUFFIX)."""
     found: list[tuple[str, str, str, str]] = []
     entries = spec.get("verification_spec") if isinstance(spec, dict) else None
 
-    def walk(node: Any, entry_name: str) -> None:
+    def walk(node: Any, entry_name: str, negated: bool) -> None:
         if not isinstance(node, dict):
             return
+        below = negated != (node.get("type") == NEGATING_COMPOUND)
         for child in node.get("checks") or []:
-            walk(child, entry_name)
+            walk(child, entry_name, below)
         if node.get("type") != LEDGER_CHECK_TYPE or node.get("scope") != LEDGER_IDS_SCOPE:
             return
         audit = str(node.get("audit", ""))
         slugs = audit_report_reader().audit_finding_checks(audit)
-        for field in (FORBIDDEN_PHRASE_FIELD, FORBIDDEN_PATTERN_FIELD):
+        fields = (
+            [(f, f) for f in (FORBIDDEN_PHRASE_FIELD, FORBIDDEN_PATTERN_FIELD)]
+            if not negated
+            else [(f, f + NEGATED_SUFFIX) for f in (*REQUIRED_PHRASE_FIELDS, REQUIRED_PATTERN_FIELD)]
+        )
+        for field, label in fields:
             for text in node.get(field) or []:
                 if isinstance(text, str) and not _opens_with_slug(text, field, slugs):
-                    found.append((entry_name, audit, field, text))
+                    found.append((entry_name, audit, label, text))
 
     for entry in entries if isinstance(entries, list) else []:
         if isinstance(entry, dict):
-            walk(entry.get("check"), str(entry.get("name", "")))
+            walk(entry.get("check"), str(entry.get("name", "")), False)
     return found
 
 
