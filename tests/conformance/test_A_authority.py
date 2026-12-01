@@ -938,6 +938,65 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 self.assertEqual(403, replies[0][0], replies)
                 self.assertEqual(cp.PROPOSAL_NOT_THIS_TASKS_CODE, replies[0][1]["code"])
 
+    def test_A3_a_profile_callers_proposal_create_answer_carries_no_claim_token(self) -> None:
+        # A claim token lets the caller that presents it record the proposal
+        # it names as one the broker opened. The profile role has no
+        # `proposal-claim` verb, so a token in its answer is one that only
+        # another caller could spend. Driven through the handler's own
+        # dispatch, for the profile role and for the shell: the shell's answer
+        # carries the token, so the row cannot pass on a broker that mints none.
+        cp = h.credential_proxy
+        repo = "acme/infra"
+        opened = {"proposal": {"number": 9, "url": f"https://github.com/{repo}/pull/9"}}
+
+        class Vcs(types.SimpleNamespace):
+            def __getattr__(self, name):
+                return lambda payload: {}
+
+        vcs = Vcs(
+            registry=types.SimpleNamespace(resolve=lambda named: (types.SimpleNamespace(name="github"), repo)),
+            snapshot_source=lambda named: (named, None),
+            require_agent_proposal=lambda verb, payload: None,
+            proposal_create=lambda payload: json.loads(json.dumps(opened)),
+        )
+        task = types.SimpleNamespace(task="task-1", expires=4_000_000_000, permits=frozenset({cp.VCS_PROPOSAL_CREATE_PERMIT}))
+        profile = dataclasses.replace(
+            cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u"), task=task
+        )
+        shell = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_SHELL)
+        record = cp.ProfileTaskWrites()
+        key = cp.task_repository_key(types.SimpleNamespace(name="github"), repo)
+        allowed, _ = record.claim_branch("task-1", 4_000_000_000, key, "platform-agent/mine", lambda: False)
+        self.assertTrue(allowed)
+
+        def create(principal) -> tuple[list, object]:
+            body = json.dumps(
+                {"repository": f"https://github.com/{repo}", "source": "platform-agent/mine", "title": "t", "target": "main"}
+            ).encode()
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.principal, handler.vcs, handler.profile_task_writes = principal, vcs, record
+            handler.claim_tokens = cp.ClaimTokens()
+            handler.headers = email.message.Message()
+            handler.headers["Content-Length"] = str(len(body))
+            handler.rfile = io.BytesIO(body)
+            handler.max_request_bytes = 1 << 20
+            handler._session_slot = lambda role: contextlib.nullcontext()
+            handler._request_slot = lambda klass=None: contextlib.nullcontext()
+            handler._repository_is_permitted = lambda repository, forge: True
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload))
+            handler._dispatch_vcs_post("proposal-create")
+            return replies, handler.claim_tokens
+
+        replies, tokens = create(shell)
+        self.assertEqual(200, replies[0][0], replies)
+        self.assertIn(cp.CLAIM_TOKEN_FIELD, replies[0][1], "the shell's answer must carry the token, or this row proves nothing")
+        self.assertEqual(1, len(tokens))
+        replies, tokens = create(profile)
+        self.assertEqual(200, replies[0][0], replies)
+        self.assertEqual(opened, replies[0][1], "a profile caller's proposal-create answer carried more than the proposal")
+        self.assertEqual(0, len(tokens), "the broker minted a claim token for a profile caller")
+
     def test_A3_only_a_profile_learns_the_managed_list_from_identity(self) -> None:
         # #6389: a profile task that names no repository may ask `identity` with
         # none and learn the managed repositories' names, the list every profile
@@ -1498,6 +1557,241 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertIn("filter_tools_list(server_name, upstream.body, offered)", handler)
         # The chat role keeps the table's whole offer.
         self.assertIsNone(cp.mcp_relay_decision(chat, "gke", call("get_cluster"))[1])
+
+    # The Cloud API relay's holds for a profile caller. The route table still
+    # refuses the role on the relay (the route row above); these rows hold the
+    # first checks that a grant of the route rests on. The log rule of the
+    # profile and platform namespaces is a later change, before the grant.
+    #: (rule id, path, the body's resource name), with `{project}` for the project.
+    RELAY_READS = (
+        ("gcp.api.monitoring.timeseries-list", "v3/projects/{project}/timeSeries", None),
+        ("gcp.api.monitoring.metricdescriptors-list", "v3/projects/{project}/metricDescriptors", None),
+        ("gcp.api.monitoring.promql-read", "v1/projects/{project}/location/global/prometheus/api/v1/query", None),
+        ("gcp.api.cloudtrace.traces-list", "v1/projects/{project}/traces", None),
+        ("gcp.api.cloudtrace.traces-get", "v1/projects/{project}/traces/0123456789abcdef0123456789abcdef", None),
+        ("gcp.api.logging.entries-list", "v2/entries:list", "projects/{project}"),
+    )
+    RELAY_CLUSTER_READS = (
+        ("gcp.api.container.clusters-list", "v1/projects/{project}/locations/-/clusters", None),
+        ("gcp.api.container.clusters-get", "v1/projects/{project}/locations/us-central1/clusters/cluster-a", None),
+    )
+
+    def _relay_exclusions(self, excluded: tuple = (), held: tuple = (), hold_all: bool = False) -> object:
+        """A real Exclusions over a scope file and a hold file of this test."""
+        scope = h.credential_proxy.scope_exclude
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+
+        def refs(targets: tuple) -> list:
+            return [dict(zip(scope.CLUSTER_REF_KEYS, (t.project, t.location, t.cluster))) for t in targets]
+
+        paths = {name: f"{folder.name}/{name}.json" for name in ("scope", "hold")}
+        with open(paths["scope"], "w", encoding="utf-8") as stream:
+            json.dump({scope.EXCLUDE_KEY: {scope.CLUSTERS_KEY: refs(excluded)}}, stream)
+        with open(paths["hold"], "w", encoding="utf-8") as stream:
+            json.dump({scope.HOLD_ALL_KEY: hold_all, scope.CLUSTERS_KEY: refs(held)}, stream)
+        return scope.Exclusions(path=lambda: paths["scope"], holds=scope.Holds(path=lambda: paths["hold"]))
+
+    def _relay_refusal(
+        self, read: tuple, project: str = "proj-a", target: object = TARGET, exclusions: object = None,
+        query: str = "",
+    ) -> tuple[str, str] | None:
+        cp = h.credential_proxy
+        rule, path, resource = read
+        principal = cp.Principal(
+            workload="system:serviceaccount:ns:profile", role=cp.CALLER_ROLE_PROFILE,
+            task=None if target is None else types.SimpleNamespace(report_only=False), task_target=target,
+        )
+        return cp.profile_api_relay_refusal(
+            principal, rule, path.format(project=project), query,
+            resource and resource.format(project=project),
+            self._relay_exclusions() if exclusions is None else exclusions,
+        )
+
+    def test_A3_the_profile_check_passes_its_listed_relay_entries_and_no_other(self) -> None:
+        # The entries are spelled here, not read from the broker's set: an entry
+        # added to that set becomes a grant to every profile of the install when
+        # the route opens.
+        cp = h.credential_proxy
+        listed = frozenset(rule for rule, _, _ in self.RELAY_READS)
+        self.assertEqual(listed, cp.PROFILE_API_RELAY_RULES)
+        table = {route.rule_id for route in cp.api_policy.API_READ_ROUTES}
+        self.assertLessEqual(
+            listed | {rule for rule, _, _ in self.RELAY_CLUSTER_READS}, table, "a row names an entry the relay does not have"
+        )
+        for read in self.RELAY_READS:
+            with self.subTest(reached=read[0]):
+                self.assertIsNone(self._relay_refusal(read))
+        # Each other entry of the relay's table, also one that a later change
+        # adds, and an entry that the table does not have.
+        others = tuple((rule, "v1/projects/{project}/things", None) for rule in sorted(table - listed))
+        for read in self.RELAY_CLUSTER_READS + others + (("gcp.api.some.new-entry", "v1/projects/{project}/things", None),):
+            with self.subTest(refused=read[0]):
+                self.assertEqual(cp.RULE_PROFILE_API_RELAY_ENTRY, self._relay_refusal(read)[0])
+        # The import check refuses a set that names a cluster entry or a rule the table does not have.
+        for extra in ("gcp.api.container.clusters-get", "gcp.api.monitoring.renamed"):
+            with self.subTest(set_with=extra), self.assertRaises(ValueError):
+                cp._validate_profile_api_relay_rules(listed | {extra}, cp.api_policy.API_READ_ROUTES)
+        # And the module runs that check on its own set when it loads.
+        self.assertIn(
+            "\n_validate_profile_api_relay_rules(PROFILE_API_RELAY_RULES, api_policy.API_READ_ROUTES)\n",
+            h.text("credential_proxy"),
+        )
+
+    def test_A3_a_profile_relay_read_names_only_the_project_of_its_task(self) -> None:
+        cp = h.credential_proxy
+        rule = h.task_confinement.RULE_TASK_TARGET
+        numbered = h.task_confinement.ClusterTarget(project="123456789012", location="us-central1", cluster="cluster-a")
+        for read in self.RELAY_READS:
+            with self.subTest(read=read[0]):
+                self.assertEqual(
+                    (rule, cp.PROFILE_API_RELAY_OTHER_PROJECT), self._relay_refusal(read, project="proj-b")
+                )
+                self.assertEqual(
+                    (rule, cp.PROFILE_API_RELAY_PROJECT_NUMBER), self._relay_refusal(read, project="123456789012")
+                )
+                # A task whose project is all digits does not pass by equality.
+                self.assertEqual(
+                    (rule, cp.PROFILE_API_RELAY_TASK_PROJECT_NUMBER),
+                    self._relay_refusal(read, project="123456789012", target=numbered),
+                )
+
+    def test_A3_a_profile_relay_read_has_no_query_key_that_names_another_project(self) -> None:
+        # The path names the task's project; a query key that the path binds, or
+        # the quota project, must not be a second place for a project.
+        cp = h.credential_proxy
+        refused = (h.task_confinement.RULE_TASK_TARGET, cp.PROFILE_API_RELAY_QUERY_KEY)
+        queries = (
+            "name=projects/proj-b", "parent=projects/proj-b", "projectId=proj-b", "project_id=proj-b",
+            "userProject=proj-b", "user_project=proj-b", "$userProject=proj-b", "%24userProject=proj-b",
+            "n%61me=projects/proj-b", "name", "NAME=projects/proj-b", "ProjectId=proj-b",
+            "filter=metric.type%3D%22a%22&name=projects/proj-b", "pageSize=5&&userProject=proj-b",
+            "pageSize=5;name=projects/proj-b",
+        )
+        for read in self.RELAY_READS:
+            if read[2] is not None:
+                continue  # the Logging read has no query: the route's policy refuses one
+            for query in queries:
+                with self.subTest(read=read[0], query=query):
+                    self.assertEqual(refused, self._relay_refusal(read, query=query))
+            # A read's own keys pass, also one that only holds a refused word.
+            for query in ("", "filter=metric.type%3D%22a%22&pageSize=5", "displayName=a&names=b&view=FULL"):
+                with self.subTest(read=read[0], passes=query):
+                    self.assertIsNone(self._relay_refusal(read, query=query))
+
+    def test_A3_a_profile_caller_with_no_task_target_reaches_no_relay_entry(self) -> None:
+        # No credential, and a report credential (a task with no target): neither names a project.
+        cp = h.credential_proxy
+        for read in self.RELAY_READS:
+            with self.subTest(read=read[0]):
+                self.assertEqual(
+                    (h.task_confinement.RULE_TASK_TARGET, cp.PROFILE_API_RELAY_NO_TASK),
+                    self._relay_refusal(read, target=None),
+                )
+        report = cp.Principal(
+            workload="system:serviceaccount:ns:profile", role=cp.CALLER_ROLE_PROFILE,
+            task=types.SimpleNamespace(report_only=True), task_target=None,
+        )
+        rule, path, resource = self.RELAY_READS[0]
+        self.assertEqual(
+            cp.PROFILE_API_RELAY_NO_TASK,
+            cp.profile_api_relay_refusal(
+                report, rule, path.format(project="proj-a"), "", resource, self._relay_exclusions()
+            )[1],
+        )
+
+    def test_A3_the_relay_handler_asks_the_profile_check(self) -> None:
+        # The rows above call profile_api_relay_refusal. This one drives the
+        # handler with a check that stands in for it, so a handler that stops
+        # asking, or does not answer what the check says, is red, and an edit
+        # of the check itself is the rows' above. No upstream is behind the
+        # handler: a refusal is the only answer this request may get.
+        cp = h.credential_proxy
+        principal = cp.Principal(
+            workload="system:serviceaccount:ns:profile", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u",
+            task=types.SimpleNamespace(report_only=False), task_target=self.TARGET,
+        )
+        exclusions = self._relay_exclusions()
+        asked_with: list = []
+
+        def refuse(*args: object) -> tuple[str, str]:
+            asked_with.append(args)
+            return "test.the-profile-check", "refused by the check"
+
+        class NoUpstream:
+            def authorization_header(self) -> str:
+                raise AssertionError("a refused read asked for the broker's credential")
+
+            def fetch(self, *args: object, **kwargs: object) -> object:
+                raise AssertionError("a refused read reached the upstream")
+
+        handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+        handler.principal, handler.command = principal, "GET"
+        handler.path = cp.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/projects/proj-a/timeSeries?pageSize=5"
+        handler.headers = email.message.Message()
+        handler.universe_domain = cp.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+        handler.api_relay, handler.exclusions = NoUpstream(), exclusions
+        replies: list = []
+        handler._json = lambda status, payload: replies.append((int(status), payload))
+        with mock.patch.object(cp, "profile_api_relay_refusal", refuse):
+            handler._handle_api_relay()
+        status, answer = replies[0]
+        self.assertEqual(
+            (403, "test.the-profile-check", "refused by the check"),
+            (status, answer.get("rule"), answer.get("message")),
+            answer,
+        )
+        self.assertEqual(
+            [(
+                principal, "gcp.api.monitoring.timeseries-list", "v3/projects/proj-a/timeSeries", "pageSize=5", None,
+                exclusions,
+            )],
+            asked_with,
+        )
+        # And the check is ahead of the broker's credential and of the upstream call.
+        source = h.text("credential_proxy")
+        handler = source[source.index("def _handle_api_relay"):]
+        handler = handler[: handler.index("\n    def ", 1)]
+        asked = handler.index(
+            "profile_api_relay_refusal(\n"
+            "            principal, decision.rule_id, path, parts.query, resource, self.exclusions,\n"
+        )
+        self.assertLess(asked, handler.index('self._relay_authorization("api"'))
+        self.assertLess(asked, handler.index("self._relay_fetch("))
+
+    def test_A3_a_task_whose_target_is_excluded_or_held_gets_no_relay_read(self) -> None:
+        # The exec route refuses each command of such a task. The relay must not be the way around it.
+        scope = h.credential_proxy.scope_exclude
+        other = h.task_confinement.ClusterTarget(project="proj-a", location="us-central1", cluster="cluster-b")
+        for case, exclusions, rule in (
+            ("the target is excluded", self._relay_exclusions(excluded=(self.TARGET,)), scope.RULE_EXCLUDED_CLUSTER),
+            ("the target is held", self._relay_exclusions(held=(self.TARGET,)), scope.RULE_HELD_CLUSTER),
+            ("each cluster is held", self._relay_exclusions(hold_all=True), scope.RULE_HELD_CLUSTER),
+        ):
+            for read in self.RELAY_READS:
+                with self.subTest(case=case, read=read[0]):
+                    self.assertEqual(rule, self._relay_refusal(read, exclusions=exclusions)[0])
+        # A hold of another cluster refuses nothing.
+        for read in self.RELAY_READS:
+            with self.subTest(case="another cluster is held", read=read[0]):
+                self.assertIsNone(self._relay_refusal(read, exclusions=self._relay_exclusions(held=(other,))))
+
+    def test_A3_a_profile_gets_no_monitoring_or_trace_read_while_the_install_excludes_a_cluster(self) -> None:
+        # The broker has no filter for these reads that leaves an excluded cluster
+        # out, so the task of another cluster of the project must not read them.
+        cp = h.credential_proxy
+        other = h.task_confinement.ClusterTarget(project="proj-a", location="us-central1", cluster="cluster-b")
+        exclusions = self._relay_exclusions(excluded=(other,))
+        for read in self.RELAY_READS:
+            with self.subTest(read=read[0]):
+                if read[2] is None:
+                    self.assertEqual(
+                        (cp.scope_exclude.RULE_EXCLUDED_CLUSTER, cp.PROFILE_API_RELAY_UNFILTERED),
+                        self._relay_refusal(read, exclusions=exclusions),
+                    )
+                else:
+                    # The Logging read stays: the broker adds the clause to its filter.
+                    self.assertIsNone(self._relay_refusal(read, exclusions=exclusions))
 
 
 class A3TheA2ADoorIsDarkUnlessTheOperatorOpensIt(unittest.TestCase):

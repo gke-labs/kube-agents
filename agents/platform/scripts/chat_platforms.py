@@ -52,8 +52,9 @@ CHAT_PLATFORMS = ("google_chat", "slack", "teams")
 # (`chat_notify.routes`): no config file or environment signal enables them
 # here. Teams on the Hermes path has its own cron delivery (`deliver: teams`)
 # and was never a destination of these callers; the gateway's Teams backend
-# (the operator's A2A_TEAMS_BACKEND switch) is, through its chat.notify route,
-# so an install moves to it only with that switch, never on an upgrade.
+# is, through its chat.notify route. The gateway serves Teams unless
+# spec.integration.teams.backend is "hermes", or the CR names no backend and
+# the operator runs with A2A_TEAMS_BACKEND=false.
 ROUTE_ONLY_PLATFORMS = ("teams",)
 
 # The managed scope, mounted read-only by the operator and machine-global — one

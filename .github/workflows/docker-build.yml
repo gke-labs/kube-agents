@@ -320,6 +320,30 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with: *build-kube-proxy-with
 
+      # The stock proxy image published for use outside an install, built here so
+      # a broken Dockerfile fails the pull request, not the publish.
+      - name: Build K8s API Proxy
+        id: build-k8s-api-proxy
+        continue-on-error: true
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with: &build-k8s-api-proxy-with
+          context: .
+          file: deploy/k8s-api-proxy/Dockerfile
+          platforms: linux/amd64
+          push: false
+          tags: k8s-api-proxy:latest
+
+      - name: Wait before retrying Build K8s API Proxy
+        if: steps.build-k8s-api-proxy.outcome == 'failure'
+        env:
+          FAILED_STEP: Build K8s API Proxy
+        run: *retry-pause
+
+      - name: Build K8s API Proxy (retry)
+        if: steps.build-k8s-api-proxy.outcome == 'failure'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with: *build-k8s-api-proxy-with
+
       - name: Build Replay Proxy
         id: build-replay-proxy
         continue-on-error: true

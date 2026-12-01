@@ -14,7 +14,7 @@
     },
     "annotations": {
       "kubeagents.x-k8s.io/dispatch-profile": "tse",
-      "kubeagents.x-k8s.io/dispatch-template-hash": "191efd0db440bbdc",
+      "kubeagents.x-k8s.io/dispatch-template-hash": "9f5060e4b08ce0cf",
       "kubeagents.x-k8s.io/dispatch-tier": "read"
     }
   },
@@ -92,6 +92,13 @@
             "name": "a2a-nats-ca",
             "configMap": {
               "name": "test-agent-a2a-nats-ca-bundle"
+            }
+          },
+          {
+            "name": "gitops-state",
+            "configMap": {
+              "name": "test-agent-gitops-state",
+              "optional": true
             }
           },
           {
@@ -204,6 +211,14 @@
                 "value": "/var/run/kube-agents/harness-config"
               },
               {
+                "name": "FLEET_AUDIT_SCRATCH_DIR",
+                "value": "/scratch"
+              },
+              {
+                "name": "KUBE_AGENTS_KUBECONFIG_DIR",
+                "value": "/scratch/.kubeconfigs"
+              },
+              {
                 "name": "A2A_DELEGATE_TOOL",
                 "value": "off"
               },
@@ -222,6 +237,10 @@
               {
                 "name": "CREDENTIAL_PROXY_TASK_TOKEN_FILE",
                 "value": "/var/run/kube-agents/task-token/token"
+              },
+              {
+                "name": "FLEET_AUDIT_REPORT_STORE",
+                "value": "broker"
               },
               {
                 "name": "A2A_MODEL",
@@ -291,6 +310,11 @@
                 "name": "a2a-nats-ca",
                 "readOnly": true,
                 "mountPath": "/etc/a2a-nats-ca"
+              },
+              {
+                "name": "gitops-state",
+                "readOnly": true,
+                "mountPath": "/etc/gitops"
               },
               {
                 "name": "persona",

@@ -141,7 +141,9 @@ there, so `spec.deployment.env` cannot pass a raw value through. Literal `HTTP_P
 `spec.deployment.env` (`a2aGatewayProxyEnvNames` in
 `k8s-operator/internal/controller/platformagent_a2a_manifests.go`, ignoring `valueFrom`) also
 forward to `<name>-a2a-gateway`; its in-cluster Kubernetes API and Google Chat/Teams relay clients
-bypass proxy resolution. The three
+bypass proxy resolution. With `spec.proxy` set, the operator sets the proxy variables itself
+(`proxyEnv` in `k8s-operator/internal/controller/platformagent_proxy.go`) and none of those literal
+entries reaches the gateway or the broker. The three
 earned-autonomy switches (`KUBEAGENTS_POST_MERGE_CHECK`, `KUBEAGENTS_AUTOMERGE`,
 `KUBEAGENTS_DIAL`) reach both: the shell Pod as variables normalised to a value
 the switch knows or `off`, and the agent pinned in its managed `.env` rather than
@@ -268,7 +270,7 @@ caller, `kubeagents-credential-proxy` for the sandbox, `kubeagents-credential-pr
 the gateway, `kubeagents-credential-proxy-watcher` for the gateway's `agent-api-auth` container
 alone (the event watcher and drift detector, whose fleet and Pub/Sub calls go through the
 broker's watcher routes), `kubeagents-credential-proxy-a2a-reports` for the A2A gateway's
-audit-report reader on every install, when Google Chat is enabled, `kubeagents-credential-proxy-a2a-chat`
+audit-report reader on every install, when the A2A gateway serves Google Chat or Microsoft Teams, `kubeagents-credential-proxy-a2a-chat`
 for the A2A gateway, and, when the Teams inbound receiver is enabled, `kubeagents-credential-proxy-teams-inbound`
 for that receiver, which reaches one route by one method) as a bearer header, and the
 runtime verifies it with a `TokenReview` against `CREDENTIAL_PROXY_ALLOWED_CALLERS`.
@@ -944,7 +946,9 @@ Consequences:
   not arise there. A
   `get-credentials` given no `KUBECONFIG` destination also asks for its file
   back and lands it at
-  `${HERMES_HOME:-/opt/data}/.kubeconfigs/kubeconfig_<project>_<cluster>_<location>.yaml`,
+  `${HERMES_HOME:-/opt/data}/.kubeconfigs/kubeconfig_<project>_<cluster>_<location>.yaml`
+  (in `$KUBE_AGENTS_KUBECONFIG_DIR` instead when that is set, as on a profile
+  worker, #7462),
   and prints the `export KUBECONFIG=` and `--context` lines that reach that
   cluster from later commands. It writes the file and the pin only when its
   caller owns `.kubeconfigs`; another caller gets neither, and is told to name
@@ -980,7 +984,72 @@ Consequences:
   marker, so a cut `-o json` dump reads as a failure to the model's own
   `kubectl` and to a script alike, never as an exit 0 with a partial payload; a
   cut on stderr alone keeps the command's exit code, and the marker says stdout
-  is complete. At most
+  is complete.
+- For a profile worker or a session pod (`REDACTED_OUTPUT_ROLES`), the broker
+  replaces every credential shape in stdout and stderr with `[REDACTED]`
+  before it answers (`exec_response`). The shapes are `credential_shapes.py`'s,
+  the list `redact_credentials` applies to the broker's own log lines, in a
+  tool-output form (`TOOL_OUTPUT_SHAPES`): a token right after a JSON escape
+  (`\n`, `\"`, `\u0041`) in `-o json` output is matched, and no match opens
+  on an escape's letter, so the escape stays whole and the JSON still parses;
+  a password in a URL may hold JSON escapes (Go's encoder writes `&` as
+  `\u0026`); an authorization header value needs a header's context
+  (`Authorization:`, `authorization=`, with the `[`, `map[` or quote a
+  printed header map puts after it, or a curl `-H`) or a `bearer` or `basic`
+  in any case whose value holds a digit, one of `+/=_-` or an inner `.`, so
+  prose about basic or bearer auth reaches the model as written; and a
+  private key is its PEM block, failing closed: through its END line when one
+  starts within 16 KiB of the BEGIN line, else to the first unescaped `"`,
+  16 KiB, or the end of the text, with nothing between checked against a
+  key's grammar, so up to 16 KiB of other text after a key header may go with
+  it, and a BEGIN line inside such a block extends it by its own block
+  (`_PrivateKeyBlocks`); a key the cap cut goes from its BEGIN line to the
+  cut (`redact_cut_private_key`). The output cap is applied while the command runs,
+  so the bytes past a cut are never held; the redaction is carried across the
+  cut instead: the characters just before it also get the shapes' leading
+  literals matched, with their leading boundary and at least four characters
+  of a body (`redact_cut_tail`), so a token the cap left shorter than its
+  shape's minimum length is replaced too, and a word ending in `ghs_` or
+  `ASIA` is not. A command killed mid-write, for a timeout or a stop (the
+  drain, a caller's ceiling), is cut the same way, on both streams. On stderr
+  the cut is where the output ended, before any `[credential-proxy]` line the
+  broker appends. The exit code,
+  the flags and `bytesWritten` (the command's own stdout bytes the cap kept)
+  are the same as for any caller; the log records how many shapes were
+  replaced and nothing of what they were. The shell's output is returned as
+  captured: the Hermes runtime behind it redacts tool results on its side.
+  The same redaction, on every string value and object key of the JSON
+  answer, applies to these roles' MCP relay replies, their audit-report reads
+  and the `a2a-reports` role's (the A2A gateway's relay, which posts a report
+  to chat; `REDACTED_REPORT_READ_ROLES`), and the version-control reads whose answer is a forge's text
+  (`REDACTED_VCS_READ_VERBS`: proposal and issue views and lists, proposal
+  commits, branch view), and to the A2A MCP server's one verb,
+  `proposal-view`, which it answers to MCP clients outside the cluster
+  (`REDACTED_VCS_READ_ROLES`). A JSON answer is redacted on its parsed
+  strings; when that replaces nothing, its bytes are redacted as text too,
+  since a parser keeps only the last of two equal keys and the first one's
+  value would otherwise pass. A redacted object key that comes out equal to
+  another key of the object takes an ordinal (`#2`, `#3`), so no value is
+  dropped. A `clone` answer is not redacted: it is a git bundle in base64,
+  which redaction would corrupt, and the files it carries reach the model
+  through the worker's own file tools, which the broker does not see.
+  Not redacted either: the `kubeconfig` field of a `get-credentials` answer,
+  which is the file gcloud wrote (the cluster's endpoint, its public CA
+  certificate and a `gke-gcloud-auth-plugin` exec stanza, with no token or
+  client key). `audit_report.py finish` redacts a report's strings on the way
+  into the store, but a profile worker's raw store `PUT` does not go through
+  `finish`, so the read is redacted as well
+  ([`fleet-audit-report-store.md`](designs/fleet-audit-report-store.md)). The
+  listener checks the writer stamp's sha256 against the stored bytes before
+  it answers; the broker redacts after that, passes `X-Report-Writer` on
+  unchanged, and passes a report with nothing to replace byte for byte.
+  What the redaction is: a guard against a credential the model reads by
+  accident in output. It is not an exfiltration control against a model that
+  reshapes output on purpose; the broker's read-only gates and the
+  absence of secret reads are the controls there. As in the log form, it
+  does not match a token glued to a word character before it
+  (`AWS_AKIA...`), PGP armour, or a value wrapped in base64.
+- At most
   `CREDENTIAL_PROXY_MAX_CONCURRENT_COMMANDS` requests that run commands are in
   flight at once (`8` on fixed/default profiles, stepping `8` small, `12` `medium`, and `16` `fleet` under `spec.deployment.sizingProfile: auto`; the operator sets it, as it sets the output cap, and
   reserves the name; the fixed-`2Gi` exec tier stays at 8). A slot is held from admission until the response is on
@@ -1095,7 +1164,8 @@ Consequences:
 `GET /v1/gcp/<host>/<path>?<query>` relays one Google REST read the sandbox cannot
 make itself. The credential runtime holds the request to normal form, checks the
 host, method and path against the code allowlist in
-`agents/platform/scripts/api_policy.py`, forwards it on its own identity with
+`agents/platform/scripts/api_policy.py` (Cloud Monitoring, Managed Prometheus,
+Cloud Trace, Cloud Billing Catalog public `services` and `skus` lists, and GKE cluster reads), forwards it on its own identity with
 only its own `Authorization` and `Accept` headers and the credential-substituting
 query keys removed, and returns the upstream status, `Content-Type` and body
 unchanged under a response cap and a deadline (a route with a projection, the GKE
@@ -1287,7 +1357,10 @@ route, the `tool_execution_audit` fields the site's
 as an `audit` mapping in `extra` and merged in at the top level. A new audit site passes the same
 mapping; it never adds argv, a path, stdin or output to it, which is what keeps a `--token` on the
 command line out of the record by construction rather than by scrubbing. The `message` beside the
-mapping is the ordinary log text, and keeps to the identifier-over-value rule above.
+mapping is the ordinary log text, and keeps to the identifier-over-value rule above. The
+version-control route has one record with a mapping of its own, the `profile_vcs_write` line for a
+profile task's write that succeeds (`profile_write_record`): the verb, the task, the credential's
+id, the repository, and the branch or the proposal's number and url, each cleaned for a log line.
 
 The exposure to watch when changing this code is **wrapped errors**, not deliberate logging. A
 failure from parsing a profile's `kubeconfig.yaml`, minting a token, or an API server rejecting a

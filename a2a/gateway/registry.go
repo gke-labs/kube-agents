@@ -365,6 +365,12 @@ type TaskRequester struct {
 type TaskRef struct {
 	ID        string `json:"id"`
 	Addressee string `json:"addressee"`
+	// SubmissionKey is the door's hash of the caller, the messageId and the
+	// text of the turn that started this task (InboundMessage.SubmissionKey),
+	// on a chain's root only. A repeat of it on the conversation is answered with
+	// this task (matchSubmission). An older gateway drops it when it
+	// rewrites the record, and a repeat then starts the task again.
+	SubmissionKey string `json:"submissionKey,omitempty"`
 	// RelayedSeqs are the stream sequences of this task's most recent
 	// events the relay rendered (at most relayedSeqCap), written with the
 	// render. A redelivered event found here was rendered by a gateway that
@@ -409,6 +415,23 @@ type TaskRef struct {
 	// which copy it from here rather than from anything the session wrote.
 	// False on entries written before it existed.
 	ChangeRequested bool `json:"changeRequested,omitempty"`
+	// Interactive records that the task's grant carries the interactive run
+	// claim (runClaimsFor): it is a person's own turn, which may do what only
+	// that person's turn may (#6791's schedule writes). A steer from anyone
+	// but its requester is refused (steerTask), so no one else's text rides
+	// that grant. Never copied to a child or a wake. False on entries written
+	// before it existed, and on every task while the mint is off.
+	Interactive bool `json:"interactive,omitempty"`
+	// InteractiveBelow marks a task minted below a turn whose grant carries
+	// the interactive claim, and InteractiveOwner is that turn's requester:
+	// the one person who may steer it (steerTask). Both are copied down the
+	// chain when each task is minted, so the rule holds even once the turn's
+	// own entry has left the history. The owner is a requester copy, so the
+	// ask bound clears it past AskTTL like the others; the mark stays, so
+	// the task then refuses every steer, as its turn's entry does once its
+	// Requester is cleared. Neither marks anything on the task's grant.
+	InteractiveBelow bool           `json:"interactiveBelow,omitempty"`
+	InteractiveOwner *TaskRequester `json:"interactiveOwner,omitempty"`
 	// WakeDelegate marks a wake the gateway let delegate again
 	// (wakeMayDelegate): its pod is started with the delegate tool on
 	// (delegateToolFor), and its submission's via says so to a reused pod's
@@ -835,11 +858,12 @@ func (rec *SessionRecord) takeCardsPending(rootID string) bool {
 // entry, nor a stopped task not yet seen to end (CancelUnsent, or Canceled
 // with StopPending), which may still run. A history whose live nodes alone
 // pass the cap keeps them all; a batch holds at most lib.DelegateBatchMax
-// children, so that is bounded.
-func (rec *SessionRecord) trimHistory() {
+// children, so that is bounded. It returns the ids it dropped, whose door
+// task entries go with them (doorTaskPrefix).
+func (rec *SessionRecord) trimHistory() []string {
 	over := len(rec.Tasks) - taskHistoryCap
 	if over <= 0 {
-		return
+		return nil
 	}
 	live := map[string]bool{}
 	if rec.ActiveTask != nil {
@@ -863,14 +887,17 @@ func (rec *SessionRecord) trimHistory() {
 		}
 	}
 	kept := make([]TaskRef, 0, len(rec.Tasks)-over)
+	var dropped []string
 	for _, ref := range rec.Tasks {
 		if over > 0 && !live[ref.ID] {
 			over--
+			dropped = append(dropped, ref.ID)
 			continue
 		}
 		kept = append(kept, ref)
 	}
 	rec.Tasks = kept
+	return dropped
 }
 
 // handOffEnd is the one rule for a session turn's own end when it asked to
@@ -1560,7 +1587,9 @@ func (r *Registry) IndexTask(ctx context.Context, taskID, sessionKey string) err
 
 // DropTask retires a task's index entry once its terminal event has been
 // rendered — the stream is the durable record; the index only routes live
-// events, and one key per task forever is unbounded growth.
+// events, and one key per task forever is unbounded growth. A door task
+// keeps a separate entry the relay never reads (IndexDoorTask), so the door
+// can still find a finished task's record after a handover.
 //
 // Fenced by the indexed session's record, as IndexTask is, and conditional
 // on the index entry's revision, not the record's. At term 0 it's the plain

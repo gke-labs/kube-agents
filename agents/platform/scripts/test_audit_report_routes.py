@@ -354,6 +354,68 @@ class PermittedTest(RoutesTestCase):
         self.assertTrue(self.store.seen[1]["authorization"] == "Bearer a-rotated-store-token")
 
 
+# A synthetic token of a shape credential_shapes redacts.
+_REPORT_TOKEN_SHAPE = "ghp_SyntheticReportReadToken0123456789ab"
+
+
+class ReadRedactionTest(RoutesTestCase):
+    """A report read is redacted for a profile caller and relayed as stored for the shell."""
+
+    def test_a_profile_callers_report_read_is_redacted(self):
+        self.store.answer = (200, json.dumps({"summary": f"found {_REPORT_TOKEN_SHAPE} in a ConfigMap"}).encode())
+        status, answer = self.request("GET", f"{STREAM}/latest", token=REPORT["token"])
+        self.assertEqual(200, status, answer)
+        self.assertEqual({"summary": "found [REDACTED] in a ConfigMap"}, answer)
+        self.assertTrue(any("audit-report read redacted shapes=1" in record for record in self.records), self.records)
+        self.assertFalse(any(_REPORT_TOKEN_SHAPE in record for record in self.records))
+
+    def test_the_shells_report_read_is_relayed_as_stored(self):
+        self.authenticator.principal = self.shell
+        stored = json.dumps({"summary": f"found {_REPORT_TOKEN_SHAPE}"}).encode()
+        self.store.answer = (200, stored)
+        status, answer = self.request("GET", f"{STREAM}/latest")
+        self.assertEqual(200, status, answer)
+        self.assertEqual(json.loads(stored), answer)
+
+    def _a2a_reports_read(self, stored, writer):
+        # The A2A gateway's relay posts the report to chat. A profile worker's
+        # raw store PUT skips `finish`'s redaction, so the read is redacted here.
+        self.authenticator.principal = credential_proxy.Principal(
+            workload="system:serviceaccount:kubeagents-system:platformagent-gateway", uid="gw-uid",
+            role=credential_proxy.CALLER_ROLE_A2A_REPORTS,
+        )
+        self.store.answer = (200, stored)
+        self.store.answer_writer = writer
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+        self.addCleanup(connection.close)
+        connection.request("GET", f"/v1/audit-reports/{AUDIT}/publish/runs/{RUN}")
+        response = connection.getresponse()
+        raw = response.read()
+        self.assertEqual(200, response.status, raw)
+        # The publish word still resolves to the install's key upstream.
+        self.assertEqual(f"{STREAM}/runs/{RUN}", self.store.seen[-1]["path"])
+        return response.getheader(credential_proxy.REPORT_WRITER_HEADER), raw
+
+    def test_an_a2a_reports_read_is_redacted_and_keeps_the_writer(self):
+        stored = json.dumps({"summary": f"found {_REPORT_TOKEN_SHAPE} in a ConfigMap"}).encode()
+        writer, raw = self._a2a_reports_read(stored, "builtin-schedule:compliance-audit:task-1")
+        self.assertEqual({"summary": "found [REDACTED] in a ConfigMap"}, json.loads(raw))
+        self.assertEqual("builtin-schedule:compliance-audit:task-1", writer)
+        self.assertTrue(any("audit-report read redacted shapes=1" in record for record in self.records), self.records)
+
+    def test_an_a2a_reports_read_with_nothing_to_redact_passes_byte_for_byte(self):
+        # Unusual spacing and key order, which a re-serialisation would change.
+        stored = b'{ "summary" : "all clear",\n  "b": 1, "a": [1,  2] }'
+        writer, raw = self._a2a_reports_read(stored, "builtin-schedule:compliance-audit:task-1")
+        self.assertEqual(stored, raw)
+        self.assertEqual("builtin-schedule:compliance-audit:task-1", writer)
+
+    def test_a_profile_write_is_relayed_as_sent(self):
+        # Only reads are redacted: what a profile writes is stored as it sent it.
+        path = f"{STREAM}/runs/{RUN}"
+        self.assert_relayed("PUT", path, self.request("PUT", path, token=REPORT["token"]), BODY)
+
+
 class RefusalTest(RoutesTestCase):
     def test_a_wrong_stream(self):
         path = f"/v1/audit-reports/{OTHER_AUDIT}/{GITOPS_KEY}/latest"
@@ -487,12 +549,22 @@ class RefusalTest(RoutesTestCase):
         self.assertEqual(len(body), len(self.store.seen[0]["body"]))
 
     def test_a_chunked_or_unframed_body(self):
-        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
-        self.addCleanup(connection.close)
-        connection.request("PUT", f"{STREAM}/latest", body=iter([BODY]), encode_chunked=True,
-                           headers={credential_proxy.TASK_CREDENTIAL_HEADER: REPORT["token"]})
-        response = connection.getresponse()
-        self.assertEqual(411, response.status)
+        # Announced and not sent: the broker answers before reading a byte.
+        for case, extra_header, want_close in (
+            ("chunked", "Transfer-Encoding: chunked\r\n", True),
+            ("unframed", "", False),
+        ):
+            with self.subTest(case=case), socket.create_connection(("127.0.0.1", self.server.server_port), timeout=10) as conn:
+                conn.sendall(
+                    f"PUT {STREAM}/latest HTTP/1.1\r\nHost: x\r\n"
+                    f"{credential_proxy.TASK_CREDENTIAL_HEADER}: {REPORT['token']}\r\n"
+                    f"{extra_header}\r\n".encode()
+                )
+                response = http.client.HTTPResponse(conn)
+                response.begin()
+                self.assertEqual(411, response.status)
+                if want_close:
+                    self.assertEqual("close", response.getheader("Connection"))
         self.assertEqual([], self.store.seen)
 
     def test_the_store_not_configured(self):

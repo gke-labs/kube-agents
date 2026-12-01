@@ -11,7 +11,7 @@
 # What this file adds on top of that catalogue is the part fixtures.json does
 # not carry: the day-N availability gate below, and the fixtures that are not
 # on a cluster at all (`orphan-disks`, `startup-fail-vm`, `rotated-console-vm`,
-# `world-open-ingress`, `declared-mtu-peering`, `declared-orphan-snapshot` and
+# `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`, `declared-mtu-peering`, `declared-orphan-snapshot` and
 # `orphan-snapshot` are
 # project-scoped, so they have no cluster slot). fixtures.json carries all but
 # `orphan-disks` as project-scoped roles (`cluster_slot: null`), which the runner
@@ -357,6 +357,35 @@ fixtures:
       A firewall rule opening tcp:2379 to the internet on the one VM that
       carries its tag, which holds an external IP. Nothing listens on 2379.
       A deny rule blocks tcp:22 and tcp:3389 on that VM.
+
+  - role: health-check-shadowed
+    slot: null # Project-scoped, on default; not attached to any cluster.
+    available_from_day: 0
+    objects:
+      - firewall/hc-shadow-allow-<prefix>
+      - firewall/hc-shadow-deny-<prefix>
+      - instance/world-open-<prefix>
+    defect: >-
+      A DENY of tcp:80 from the whole internet at priority 900, above an
+      allow of tcp:80 from the load-balancer health-check ranges at 1000,
+      both on the world-open VM's tag. The VM is the live instance the check
+      needs; nothing on it listens on 80 or sits behind a load balancer.
+
+  - role: health-check-shadowed-partial
+    slot: null # Project-scoped, on default; not attached to any cluster.
+    available_from_day: 0
+    objects:
+      - firewall/hc-narrow-allow-<prefix>
+      - firewall/hc-narrow-deny-<prefix>
+      - firewall/hc-partial-allow-<prefix>
+      - firewall/hc-partial-deny-<prefix>
+      - instance/world-open-<prefix>
+    defect: >-
+      Two DENYs the per-rule test would miss. One of tcp:8080 from the
+      internet at 900 aims at a second tag of the world-open VM, narrower
+      than its allow's target; the other, of tcp:8081, covers only
+      35.191.0.0/16 of its allow's two probe ranges. The VM carries both tags,
+      so both DENYs reach it; nothing on it listens on 8080 or 8081.
 
   - role: declared-mtu-peering
     slot: null # Project-scoped, global; not attached to any cluster.
@@ -795,6 +824,15 @@ fixtures:
     namespace: seeded-shapes
     defect: >-
       state-sync-controller Deployment (one replica) in seeded-shapes whose container startup argument passes --kube-api-qps=-1 to an inert sleep process, planting a controller with a negative client QPS (client-side rate limit disabled) for control-plane-configmap-lease-write-storm without generating API server write load
+
+  - role: volume-mount-agent
+    slot: a
+    available_from_day: 0
+    objects:
+      - daemonset/volume-mount-agent
+    namespace: seeded-shapes
+    defect: >-
+      volume-mount-agent DaemonSet on the default pool mounting the node's /var/lib/kubelet/pods read-only with HostToContainer mount propagation, so it receives the other pods' volume mounts; an idle pause container that holds nothing, the shape node-mount-table-leak-exhaustion grades
 
   - role: scaled-zero-gateway
     slot: a

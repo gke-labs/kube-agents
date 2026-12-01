@@ -3,7 +3,7 @@
 Keeps `MEMORY.md` global and gives every user their own `USER.md`, keyed by the user
 identity (`conversation_route.user_id` in `session_kv.db` for the `a2a-*` sessions the gateway
 relays, or `agent._user_id` for a session a Hermes chat platform the operator still renders
-opened, such as Teams; Google Chat and Slack are the gateway's). Entries are `§`-delimited and written with an atomic replace,
+opened, which is Teams on the Hermes path; Google Chat, Slack and, by default, Teams are the gateway's). Entries are `§`-delimited and written with an atomic replace,
 so a `SIGKILL` mid-write cannot leave a half-file behind.
 
 It needs nothing outside the pod: no API server, no database, no embedding model, no LLM
@@ -53,7 +53,7 @@ Memory entries undergo best-effort sanitization before being rendered into promp
 - Neutralizes storage delimiter smuggling (`\n§\n` sequences).
 - Defuses common tag-based delimiter framing (`<system>`, `<prompt>`, `<admin>`, etc.), markdown heading injections, and LLM special tokens (`sanitize_for_prompt`).
 
-This sanitization is defense-in-depth against accidental or naive prompt framing; it is not an impermeable security boundary. Natural language instructions and multiline markup (such as newlines within brackets) intentionally pass through to prevent corrupting legitimate operational runbooks and inequality syntax (`CPU < system limit`). Downstream prompt consumers should continue to treat memory entries as untrusted input.
+This sanitization is defense-in-depth against accidental or naive prompt framing; it is not an impermeable security boundary. Natural language instructions and multiline markup (such as newlines within brackets) intentionally pass through to prevent corrupting legacy multiline entries and inequality syntax (`CPU < system limit`); new volunteered operational runbooks and SOPs route to `platform` via `kanban_create` rather than conversational memory (`agents/chat/SOUL.md` §1.6, §3). Downstream prompt consumers should continue to treat memory entries as untrusted input.
 
 ## Tests
 

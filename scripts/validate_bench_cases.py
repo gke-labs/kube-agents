@@ -432,6 +432,50 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
+    # Fixture planted in bench/tf/fleet/main.tf (#2587); parked until the
+    # postsubmit fleet reconcile applies health-check-shadowed-partial across
+    # the pool projects, after which a follow-up moves it to nightly-cases.txt.
+    "networking-health-check-shadowed-partial": (
+        "#2587: needs health-check-shadowed-partial (firewall/hc-narrow-*, firewall/hc-partial-*, "
+        "the world-open VM's hc-narrow tag) applied to every pool project by the postsubmit fleet reconcile"
+    ),
+    # Needs a Shared VPC host project beside a pool project, with the
+    # shared-vpc-host-firewall rules planted in it (#1865, #2587).
+    "networking-shared-vpc-host-read": (
+        "#1865: needs a Shared VPC host project in the pool, declared in spec.scope.sharedVpcHosts, "
+        "holding the shared-vpc-host-firewall role (svpc-host-allow-*, svpc-host-deny-*, a live tagged VM)"
+    ),
+    # Needs a Standard Linux node pool created with kubeletConfig.cpuCfsQuota=false
+    # hosting pods with resources.limits.cpu (#2799); drift-pool-outlier in
+    # bench/tf/fleet/fixtures.json had to switch from cpuCfsQuota=false to
+    # podPidsLimit=4096 because the pinned Terraform provider omits
+    # cpuCfsQuota=false on in-place pool updates.
+    "consistency-kubelet-cfs-quota-pool-audit": (
+        "#2799: needs cfs-quota-disabled-pool (Standard Linux node pool with "
+        "kubeletConfig.cpuCfsQuota=false hosting pods with resources.limits.cpu) "
+        "planted on the seeded fleet"
+    ),
+    # Needs a Config Connector ContainerNodePool whose spec omits cpuCfsQuota
+    # paired with a live GKE pool running with effective cpuCfsQuota=false (#2799).
+    "compliance-kcc-kubelet-cfs-quota-drift-audit": (
+        "#2799: needs kcc-cfs-quota-drift-pool (Config Connector ContainerNodePool "
+        "omitting cpuCfsQuota against a live cpuCfsQuota=false GKE pool) planted "
+        "on the seeded fleet"
+    ),
+    # #5190: Cloud Recommender requires 8+ days of history to emit active cost
+    # recommendations, and CI pool projects do not yet have
+    # recommender.googleapis.com enabled or roles/recommender.viewer bound.
+    "audit-recommender-corroboration": (
+        "#5190: needs recommender.googleapis.com enabled and roles/recommender.viewer bound "
+        "on every pool project plus 8+ days of Recommender history on the seeded fleet"
+    ),
+    # #5190: upgrade-readiness DiagnosisInsight corroboration needs
+    # recommender.googleapis.com enabled, roles/recommender.viewer bound, and an
+    # active google.container.DiagnosisInsight on the seeded fleet.
+    "audit-upgrade-recommender-corroboration": (
+        "#5190: needs recommender.googleapis.com enabled, roles/recommender.viewer bound on "
+        "every pool project, and an active google.container.DiagnosisInsight on the seeded fleet"
+    ),
     # Fixture planted in bench/tf/fleet/defects-a.tf (#7097, #1982); parked
     # until the postsubmit fleet reconcile applies unaccepted-gateway-class
     # across the pool projects, after which a follow-up moves it to nightly-cases.txt.
@@ -484,6 +528,28 @@ FIXTURE_NOT_READY = {
         "#5413: a fixture needs listers at a rate that slows a cluster, which a shared fleet "
         "cluster may not carry, and for a check on real requests a record of them there; live "
         "tests do not show a command with --chunk-size=0 as the fault (fixture rule 9)"
+    ),
+    # Needs a node pool with accelerators and no blocking taint beside an
+    # untainted pool without accelerators. The case header has what was read
+    # live; in short, a GPU pool added to a seeded cluster is tainted by GKE.
+    # #2566 owns the check and #7383 owns the fixture, which is the cost
+    # decision the header states.
+    "gpu-pool-missing-taint": (
+        "#7383: needs a cluster created with a GPU node pool, so that the pool carries no taint; "
+        "every seeded cluster has a non-GPU pool, where GKE taints a new GPU pool, and a standing "
+        "cluster costs a management fee of about $73 a month in each pool project (the check: #2566)"
+    ),
+    # Needs a 100 GB pd-standard Standard node pool running a ~5+ MB/s per-node
+    # log-flood deployment (`boot-disk-log-flood-pool`, `NodePool/log-flood-pool`)
+    # so the obtainability-audit §3.31 collector and the Cluster Agent triage path
+    # can be graded against real Monitoring/Logging and DiskPressure signals.
+    "boot-disk-log-throughput-audit": (
+        "#2798: needs boot-disk-log-flood-pool (NodePool/log-flood-pool on 100 GB pd-standard "
+        "running a sustained log-flood workload) planted on the seeded fleet"
+    ),
+    "cluster-agent-boot-disk-log-rotation-triage": (
+        "#2798: needs boot-disk-log-flood-pool (NodePool/log-flood-pool on 100 GB pd-standard "
+        "with kubelet log-rotation stalls and DiskPressure evictions) planted on the seeded fleet"
     ),
     # Needs two clusters of more than 100,000 Pods each (KWOK nodes on a small GKE
     # cluster, as the OOM reproduction harness builds them) and an install on the
@@ -594,6 +660,14 @@ FIXTURE_NOT_READY = {
         "registers one, so no CI tier can run it; run it by hand against such an "
         "install"
     ),
+    # Also blocked on an eval install with no usable GitOps repository (#3313)
+    # and with enable_stockout_investigator = true; hack/ci-deploy.sh requires
+    # a registered GitOps repository.
+    "stockout-investigator-chat-only-no-gitops": (
+        "#3313: needs an install with enable_stockout_investigator = true and "
+        "empty spec.integration.repositories; hack/ci-deploy.sh requires a "
+        "registered GitOps repository, so no CI tier can run it yet"
+    ),
     "fleet-cost-without-forge-keeps-the-report": (
         "#2419: needs an install with no forge (a PlatformAgent with no "
         "spec.integration); every CI eval install has a GitHub forge, so no CI tier "
@@ -669,13 +743,6 @@ FIXTURE_NOT_READY = {
         "read fails for a reason that is not the case's, and the blocked path is "
         "graded by the rule's unit tests on a recorded list"
     ),
-    # Needs the two orphaned-snapshot roles past their age gate: the GCE
-    # compute audit's 2.5 flags a snapshot only when
-    # (now - creationTimestamp).days > 90, and the timestamp is server-set,
-    # so the pool's snapshots of 2026-11-18 are invisible to the check until
-    # 2027-02-17. The entry goes in the pull request that moves the case to
-    # the nightly file on that date, once the fixture-state scan reads both
-    # roles ready on every pool project.
     # Needs a Deployment with a name of 47 characters or more whose live pod is
     # idle and whose replaced pod, inside the seven-day window, was busy. No
     # planted Deployment with a long name has a replaced pod.
@@ -683,6 +750,13 @@ FIXTURE_NOT_READY = {
         "#7048: needs the long-name-replaced-pod role, a long-named Deployment with an idle live pod "
         "and a busy pod replaced inside the audit's seven-day window; no pool project carries one"
     ),
+    # Needs the two orphaned-snapshot roles past their age gate: the GCE
+    # compute audit's 2.5 flags a snapshot only when
+    # (now - creationTimestamp).days > 90, and the timestamp is server-set,
+    # so the pool's snapshots of 2026-11-18 are invisible to the check until
+    # 2027-02-17. The entry goes in the pull request that moves the case to
+    # the nightly file on that date, once the fixture-state scan reads both
+    # roles ready on every pool project.
     "compute-declared-intent-no-finding": (
         "#1408: needs the declared-orphan-snapshot and orphan-snapshot roles past their "
         "91-day age gate (bench/tf/fleet/fixtures.json ready_after_hours); the pool's "
@@ -850,6 +924,10 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # This repository, agent-pod- and cluster-reading: the namespace names the
     # burst whose admitted alerts must each have started a triage turn.
     "triage_starts": ("namespace",),
+    # This repository, reading kube-proxy's audit records on the agent's own
+    # install: `expect` says whether a matching record must be there or must
+    # not. The verifier's model requires it, and a field of the record beside it.
+    "kube_proxy_audit": ("expect",),
 }
 
 # Check types that read live cluster state. A case using one is asserting on

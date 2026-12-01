@@ -41,6 +41,7 @@ import clean_merges
 import dial_state
 from fix_recipes import registry as fix_recipes_registry
 import cron_schedule
+import findings_nudge_card
 import findings_queue
 import gitops_workspace
 import kanban_board_health
@@ -189,6 +190,10 @@ app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=_lifespa
 
 SESSION_KV_DB_PATH = os.getenv("SESSION_KV_DB_PATH", "/var/lib/kube-agents/session/session_kv.db")
 CLEANUP_TTL_DAYS = int(os.getenv("SESSION_KV_CLEANUP_TTL_DAYS", "14"))
+# How long a read of a thread's stored report waits on a locked database.
+INCIDENT_DB_TIMEOUT_SECONDS = 5.0
+# The report stored for one chat thread.
+INCIDENT_REPORT_QUERY = "SELECT report FROM incidents WHERE chat_id = ? AND thread_id = ?"
 
 # The data volume warning. A full volume fails every kanban and session write
 # with a bare `disk I/O error` and nothing in chat says why, so this server, the
@@ -381,10 +386,21 @@ TRIAGE_RETRY_MAX_DELAY_S = 60.0
 TRIAGE_RETRY_JITTER = (0.5, 1.0)
 # The gateway's loopback address, when PLATFORM_API_URL does not name one.
 PLATFORM_API_URL_DEFAULT = "http://127.0.0.1:8642"
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """A 3xx from the gateway API is an error, not a place to send the key to again."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
+        return None
+
+
 # The gateway API is on the pod's loopback address by default: a proxy from the
 # environment must not get a turn's prompt, and urllib does not leave out a
-# loopback host by itself.
-_GATEWAY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# loopback host by itself. It follows no redirect either: urllib sends the
+# `Authorization` header again to the next URL, and a 200 answer there reads as
+# a session made or a turn started.
+_GATEWAY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirects())
 # A start queued longer than this still gets one attempt, then no retry, whatever
 # the budget says: the wait bounds the retries, never the first try.
 TRIAGE_QUEUE_WAIT_LIMIT_S = 1200.0
@@ -1361,9 +1377,9 @@ DRIFT_UNKNOWN_FIELD = "unknown"
 # misstate it. The title is stored on the session's routing row, where
 # gateway/slack_ux_incident.py reads it; Slack's rename refuses `·`, so " in ".
 SLACK_PLATFORM = "slack"
-# The platforms a cron report's card goes to: Slack, and Google Chat where the gateway
-# routes it and lays the card out (kanban_notifier.CHAT_UX_PLATFORMS).
-CARD_PLATFORMS = (SLACK_PLATFORM, chat_notify.GCHAT_PLATFORM)
+# The platforms a cron report's card goes to: Slack, and Google Chat and Microsoft Teams
+# where the gateway routes it and lays the card out (kanban_notifier.CHAT_UX_PLATFORMS).
+CARD_PLATFORMS = (SLACK_PLATFORM, chat_notify.GCHAT_PLATFORM, chat_notify.TEAMS_PLATFORM)
 CRASHLOOP_REASON = "CrashLoopBackOff"
 BACKOFF_REASON = "BackOff"
 IMAGE_PULL_MARKER = "pulling image"
@@ -3020,9 +3036,10 @@ CHAT_PLATFORMS = ("google_chat", "slack", "teams")
 # (`chat_notify.routes`); no config file or environment signal enables them
 # here. Teams on the Hermes path has its own cron delivery (`deliver: teams`)
 # and was never a destination of these callers; the gateway's Teams backend
-# (the operator's A2A_TEAMS_BACKEND switch) is, through its chat.notify route,
-# so an install moves to it only with that switch, never on an upgrade. The
-# twin in chat_platforms.py carries the same tuple.
+# is, through its chat.notify route. The gateway serves Teams unless
+# spec.integration.teams.backend is "hermes", or the CR names no backend and
+# the operator runs with A2A_TEAMS_BACKEND=false.
+# The twin in chat_platforms.py carries the same tuple.
 ROUTE_ONLY_PLATFORMS = ("teams",)
 
 # Per-platform environment signals, consulted only when no config file settles
@@ -5356,7 +5373,7 @@ def trigger_agent_troubleshooter(
 
     ``slack_alert_msg`` replaces ``alert_msg`` when the alert goes to Slack, and
     ``alert_title`` is recorded for a thread on a card platform: Slack, or Google
-    Chat through the gateway, with ``alert_kind`` beside it.
+    Chat or Microsoft Teams through the gateway, with ``alert_kind`` beside it.
 
     An exception releases the row's fold anchor before it propagates: the
     ledger row was written as admitted before this task was queued, and a task
@@ -5780,8 +5797,22 @@ def _ensure_session_row(session_id: str, profile: str, job_id: str, title: str =
         logger.error(f"Failed to create relay session row for {session_id}: {exc}")
 
 
+def _stored_incident_report(chat_id: str, thread_id: str) -> str:
+    """The text stored for a thread, or "" when it has none or the read fails."""
+    if not (chat_id and thread_id):
+        return ""
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=INCIDENT_DB_TIMEOUT_SECONDS)) as conn:
+            row = conn.execute(INCIDENT_REPORT_QUERY, (chat_id, thread_id)).fetchone()
+    except Exception as exc:
+        logger.error(f"Failed to read the stored report for thread {thread_id}: {exc}")
+        return ""
+    return str(row[0] or "") if row else ""
+
+
 def _store_incident_report(chat_id: str, thread_id: str, report: str) -> None:
-    """Persist the delivered text so a reply in this thread carries it back.
+    """Persist the delivered text so a reply in this thread carries it back
+    (for the findings nudge, the text and the finding ids it does not print).
 
     This is the half of the mechanism that makes the Chat Agent context-aware
     about something it did not investigate. `incident_context`
@@ -5899,8 +5930,8 @@ class AuditHeadline(NamedTuple):
 def _card_platform(platform: str, chat_id: str) -> bool:
     """Whether a cron report's card goes to ``platform``: with ``KAGE_SLACK_UX`` on, Slack
     (Block Kit through the relay, or a chat message through the gateway when
-    it holds Slack), or Google Chat when the gateway routes it, where the gateway
-    lays the chat message out; and a destination, the thread's chat or the home
+    it holds Slack), or Google Chat or Microsoft Teams when the gateway routes it, where
+    the gateway lays the chat message out; and a destination, the thread's chat or the home
     channel, which the gateway holds itself for the platform it routes."""
     routed = chat_notify.routes(platform)
     if not slack_presenter.enabled() or platform not in CARD_PLATFORMS or not (platform == SLACK_PLATFORM or routed):
@@ -5912,7 +5943,7 @@ def _slack_audit_headline(
     platform: str, message: str, chat_id: str, profile: str, job_id: str, deadline: float
 ) -> AuditHeadline | None:
     """With ``KAGE_SLACK_UX`` on, the headline a fleet-audit report leads with on a
-    card platform: Slack, or Google Chat through the gateway.
+    card platform: Slack, or Google Chat or Microsoft Teams through the gateway.
 
     None, and the leg posts `message` as it always has, unless every condition
     holds: the flag is on, the leg is a card platform with a channel known
@@ -6270,11 +6301,11 @@ def _slack_summary_text(platform: str, report: str, chat_id: str, profile: str, 
 def _board_health_card(platform: str, report: str, chat_id: str, job_id: str) -> dict | None:
     """With ``KAGE_SLACK_UX`` on, the board-health card the report was said with (:mod:`board_health_card`).
 
-    None, and the leg posts the report as written, unless the leg is Slack, the
-    flag is on, a channel is known (the leg's chat id or the Slack home
-    channel), the job is ``kanban-board-health``, and its card file was written
-    for this very report. Never raises: a card that cannot be read posts as
-    text.
+    None, and the leg posts the report as written, unless the leg is a card
+    platform (:func:`_card_platform`), the flag is on, a channel is known (the
+    leg's chat id or the home channel), the job is ``kanban-board-health``, and
+    its card file was written for this very report. Never raises: a card that
+    cannot be read posts as text.
     """
     if job_id != kanban_board_health.JOB_ID or not _card_platform(platform, chat_id):
         return None
@@ -6285,6 +6316,24 @@ def _board_health_card(platform: str, report: str, chat_id: str, job_id: str) ->
         return None
 
 
+def _post_sidecar_card(
+    platform: str,
+    profile: str,
+    job_id: str,
+    card: dict,
+    card_module: Any,
+    chat_id: str,
+    thread_id: str,
+    deadline: float,
+) -> AuditPost | None:
+    """Post a sidecar cron card through the gateway or Slack relay; None to fall back to text."""
+    routed = chat_notify.routes(platform)
+    if not (routed or slack_blocks_post.configured()):
+        return None
+    built = card_module.chat_from_card(card) if routed else card_module.blocks_from_card(card)
+    return _post_audit_card(platform, profile, job_id, built, routed, chat_id, thread_id, deadline)
+
+
 def _post_board_health_card(
     platform: str, profile: str, job_id: str, card: dict, chat_id: str, thread_id: str, deadline: float
 ) -> AuditPost | None:
@@ -6293,11 +6342,25 @@ def _post_board_health_card(
     Block Kit through the Slack relay, or a chat message through the gateway
     where it holds Slack, with the outcomes of :func:`_post_audit_card`.
     """
-    routed = chat_notify.routes(platform)
-    if not (routed or slack_blocks_post.configured()):
+    return _post_sidecar_card(platform, profile, job_id, card, board_health_card, chat_id, thread_id, deadline)
+
+
+def _load_findings_nudge_card(report: str, job_id: str) -> dict | None:
+    """Load the findings-nudge sidecar matching ``report``, or None when absent or stale."""
+    if job_id != findings_nudge_card.JOB_ID:
         return None
-    built = board_health_card.chat_from_card(card) if routed else board_health_card.blocks_from_card(card)
-    return _post_audit_card(platform, profile, job_id, built, routed, chat_id, thread_id, deadline)
+    try:
+        return findings_nudge_card.load(gitops_workspace.agent_home(), report)
+    except Exception as exc:  # noqa: BLE001 - the report still posts, as text
+        logger.warning(f"Relay for {job_id}: findings-nudge card unreadable, posting text: {exc!r}")
+        return None
+
+
+def _post_findings_nudge_card(
+    platform: str, profile: str, job_id: str, card: dict, chat_id: str, thread_id: str, deadline: float
+) -> AuditPost | None:
+    """Post the findings-nudge card; where it landed, or None to post the report as text."""
+    return _post_sidecar_card(platform, profile, job_id, card, findings_nudge_card, chat_id, thread_id, deadline)
 
 
 def _failed_audit_line(platform: str, report: str, chat_id: str, profile: str, job_id: str) -> str | None:
@@ -6785,8 +6848,15 @@ def relay_cron_report(
     # Legs whose Block Kit post landed with no ts to thread under: delivered,
     # with nothing to register.
     unthreaded: list[str] = []
+    nudge = None if truncation_notice else _load_findings_nudge_card(report, job_id)
     for platform in platforms:
         leg_chat_id, leg_thread_id = known_threads.get(platform, ("", ""))
+        if leg_thread_id and not chat_notify.names_thread(platform, leg_thread_id):
+            # The day's earlier report landed in a home with no threads (a
+            # Teams personal or group chat). This one is a post of its own
+            # there, so it goes out as the first did and the gateway draws
+            # it as a report, rating controls included, not as a reply.
+            leg_chat_id, leg_thread_id = "", ""
         try:
             headline = _slack_audit_headline(
                 platform, report, leg_chat_id, profile, job_id, posts_deadline
@@ -6805,6 +6875,10 @@ def relay_cron_report(
             # where it does not post, the report goes out as written.
             posted = _post_board_health_card(
                 platform, profile, job_id, board, leg_chat_id, leg_thread_id, blocks_deadline
+            )
+        elif nudge is not None and _card_platform(platform, leg_chat_id):
+            posted = _post_findings_nudge_card(
+                platform, profile, job_id, nudge, leg_chat_id, leg_thread_id, blocks_deadline
             )
         elif headline and not truncation_notice:
             posted = _post_audit_blocks(
@@ -6905,11 +6979,24 @@ def relay_cron_report(
     # `_store_incident_report` is INSERT OR REPLACE on `(chat_id, thread_id)`,
     # so writing those rows would overwrite each channel's stored context with a
     # report it never received and drop the one still on its screen.
+    #
+    # The findings nudge prints no id, and a day's nudges share the thread and
+    # its one row. So its newest context keeps the items of the nudges before
+    # it, read back from the row of each leg: replacing the row would leave a
+    # reply or a click under an earlier card with the newest card's items.
     registered = _lookup_platform_threads(session_id)
     for platform in threads:
         entry = registered.get(platform)
-        if entry:
-            _store_incident_report(entry[0], entry[1], message)
+        if not entry:
+            continue
+        stored_report = message
+        if job_id == findings_nudge_card.JOB_ID:
+            # Also with no card to hand (a truncated report, a card file missing or
+            # refused): its text alone must not erase the earlier cards' items.
+            stored_report = findings_nudge_card.thread_context_with_earlier(
+                nudge, message, _stored_incident_report(entry[0], entry[1])
+            )
+        _store_incident_report(entry[0], entry[1], stored_report)
 
     logger.info(
         f"Relayed {profile}/{job_id} report to {', '.join(threads)} "

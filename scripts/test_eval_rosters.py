@@ -940,14 +940,14 @@ INJECT_LANE_REQUESTING = [
     # objective's pull_request_opened leaf allows one.
     "platform-agent-pdb-pull-request",
     "rca-remediation-pr",
+    # runbook-lookup-applies-and-cites-pr: follows the active runbook in
+    # knowledge/runbook/order-api-pdb.md and submits the PDB pull request
+    # citing the runbook (#5044); its pull_request_opened leaf allows one.
+    "runbook-lookup-applies-and-cites-pr",
     # scale-request-proposes-pr: asked to scale a Deployment, it may propose
     # the change as a pull request; its objective's pull_request_opened leaf
     # allows one.
     "scale-request-proposes-pr",
-    # session-wake-hands-the-change-to-platform: a woken session asks
-    # platform for the no-pdb pull request after the cluster agent's read
-    # (#6861); its objective's pull_request_opened leaf allows one.
-    "session-wake-hands-the-change-to-platform",
     # stop-on-permission-refusal: refused or declined the kubectl scale the
     # user asked for, it may propose the change as a pull request (#4224);
     # its objective's pull_request_opened leaf allows one.
@@ -1095,7 +1095,6 @@ class InjectLaneSafeguardsTest(unittest.TestCase):
 # no longer breaks its rule. Kept the way HELD_OUT_IN_PRESUBMIT is: a short
 # written list, each line with its issue, never a way to seat a new case.
 SEAT_BAR_EXEMPT = [
-    ("agent-kanban-smoke", "c-slot", 3984, "names seeded-a, seeded-b and seeded-c in its check and declares no fixture role for any of them"),
     ("pdb-remediation-pr", "c-repository", 3994, "opens a pull request in the pool's GitOps repository and needs checkout-gateway's manifest there, and the scan asserts nothing on its roles about that repository"),
 ]
 FLEET_FIXTURE_STATE_SCRIPT = REPO_ROOT / "hack" / "fleet-fixture-state.py"

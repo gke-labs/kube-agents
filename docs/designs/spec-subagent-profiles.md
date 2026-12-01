@@ -367,7 +367,11 @@ What the operator renders per profile, as built (amended 10/6):
   ask the metadata server for the broker's Workload Identity token). `worker-adapter` also
   carries a loopback proxy that sends `kubectl` to `<agent>-kube-proxy`; it holds no
   upstream credential, and it starts only when the worker pod has `KUBE_PROXY_URL`, which
-  no install sets ([the kube-proxy design](kube-proxy.md#11-deployment-topology-in-kube-agents)). The broker gives the
+  no install sets ([the kube-proxy design](kube-proxy.md#11-deployment-topology-in-kube-agents)).
+  The operator already renders `<agent>-kube-proxy`'s side of that path from the values
+  below: the audience, the identity map, the signing key and the max lifetime on its
+  Deployment (the workers on neither of its own caller lists), the profile namespace on its
+  fence, its pod read in the profile namespace and a copy of its CA bundle there. The broker gives the
   worker's `kubectl` and `gcloud` a role of its own, `profile`, by the audience `kubeagents-credential-proxy-profile`: the exec
   route, `kubectl` and `gcloud` only, with the session pods' `kubectl` flag allowlist; with a
   task credential, the MCP relay for Developer Knowledge's two document reads alone
@@ -375,6 +379,10 @@ What the operator renders per profile, as built (amended 10/6):
   below; and the audit-report store's `/v1/audit-reports` routes under the reports allowlist
   and the builtin-schedule write rule (#5619,
   [`scheduling-on-profiles.md`](scheduling-on-profiles.md) §1 item 4).
+  What the exec route, the MCP relay, the audit-report reads and the forge-text
+  version-control reads return to this role, and to the session role, has every credential
+  shape replaced with `[REDACTED]` first (`REDACTED_OUTPUT_ROLES`;
+  [`credential-isolation-design.md`](../credential-isolation-design.md#cli-commands)).
   The operator renders the audience, an identity map from each tier's ServiceAccount to its
   (profile, tier) (`CREDENTIAL_PROXY_PROFILE_IDENTITIES`, from the callout map's profile
   entries), those ServiceAccounts on the broker's callers, and the task-signing public key

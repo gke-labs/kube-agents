@@ -102,12 +102,13 @@ is `started_at`: `finish` reads it only to give the `collect_s` timer, and no de
 | `clusters[].commands[]`                    | **read**         | One record per check per target: the check slug, the literal command, its exit code. `rc == 0` is what makes a check "run" for the rules below. `duration_s` and `output_sha256` are carried, not read.                                                                                                                                                                                                                                                                                                                                           |
 | `clusters[].checks_not_applicable[]`       | **read**         | Checks the collector itself dispositioned as having nothing to run against on this target. The collector is the authority on applicability; §3.1 holds the document to it in both directions.                                                                                                                                                                                                                                                                                                                                                     |
 | `clusters[].checks_unevaluated[]`          | **read**         | `{check, reason}` for a check whose own read failed or whose inputs could not decide it on this target, so it neither ran nor was found inapplicable. The document may list it in neither `checks_run` nor `checks_not_applicable`, and must carry `limitations` on that target, which makes the run partial.                                                                                                                                                                                                                                     |
-| `clusters[].notes`                         | **read**         | A sentence for the reader about what a check read on this target but could not see, which is not a coverage gap: the GCE collector's rotated serial consoles, the state a VM that logs often reaches within weeks. `finish` copies it onto the document's target of the same name, puts it under `notes` (and as a ready-made report line under `report_notes`) on its JSON line on every status, and shows it in the ledger's scope table, in the body's own full-notes list and in the clean and held comments; `coverage_gaps` never reads it. |
-| `clusters[].noted_objects[]`               | **read**         | `{check, object}` (and `namespace` where the check has one, and optionally `command`, the object's own read, which a held row shows) for each object that the target's `notes` names, with no limit on the count. `finish` refuses a `resolved_because` entry for one of them, because the run did not see that finding go away; the worker carries the finding forward instead.                                                                                                                                                                  |
+| `clusters[].notes`                         | **read**         | A sentence for the reader about what a check read on this target but could not see, which is not a coverage gap: the GCE collector's rotated serial consoles, and a node pool whose console log it could not read. `finish` copies it onto the document's target of the same name, puts it under `notes` (and as a ready-made report line under `report_notes`) on its JSON line on every status, and shows it in the ledger's scope table, in the body's own full-notes list and in the clean and held comments; `coverage_gaps` never reads it. |
+| `clusters[].noted_objects[]`               | **read**         | `{check, object}` (and `namespace` where the check has one, and optionally `command`, the read that says so, which a held row shows) for each object whose result the collector could not see: a noted instance, or a node pool that the conntrack check could not see or reach, with no limit on the count. `finish` refuses a `resolved_because` entry for one of them, because the run did not see that finding go away; the worker carries the finding forward instead.                                                                       |
 | `clusters[].clusters_listed`               | **read**         | `0` on a `project/<id>` entry whose `clusters list` completed and came back empty, or was refused by that project's own disabled Kubernetes Engine API. Copied verbatim onto that `scope.clusters` entry, it lifts the gap for enumerating no cluster (§5); absent on a failed, zone-incomplete or unreached list.                                                                                                                                                                                                                                |
 | `clusters[].candidates[]`                  | **read**         | What the collector would flag: `(check, namespace, object)` plus `excerpt` and `impact`. `cluster` is optional and defaults to the enclosing entry's `name`. `command`, `impact_authoritative` and `needs_triage` are optional and read in §3. `severity` is read only by the `major` sweep (§3.4); the stream's SOP says if the model copies it or re-judges it from fleet context.                                                                                                                                                              |
 | `clusters[].kcc_unready`, `.kcc_unread`    | **read**         | Config Connector on that cluster: `kcc_unready` lists the objects it does not apply, `kcc_unread` says why the read gave no answer (unknown, never healthy), and `kcc_kinds_read` names the kinds a partial read listed. `cluster_status` (read) skips a cluster that is not running; `config_connector_addon` (carried) orders the reads. The paragraph below the table has the rules.                                                                                                                                                           |
-| `clusters[].candidates[]` route fields     | **read**         | `declaration`, `release_declaration`, `namespace_directory` and `reconciler`, each optional. `finish` reads them for the route notes on a `manual` remediation (the issue-ledger design, §6). An absent field is no claim.                                                                                                                                                                                                                                                                                                                        |
+| `clusters[].candidates[]` route fields     | **read**         | `declaration`, `release_declaration`, `namespace_directory` and `reconciler`, each optional. `finish` reads them for the route notes on a `manual` remediation (the issue-ledger design, §6). An absent field is no claim. `corroboration` (optional) carries matching Cloud Recommender recommendations (`fleet_waste.py`) or `DiagnosisInsight` entries (`patch_readiness.py`); `finish` adopts it onto `finding.evidence.corroboration`.                                                                                                       |
+| `uncovered_recommendations` (top level)    | **read**         | Optional list of active Cloud Recommender cost recommendations (`fleet_waste.py`) that matched no audit candidate. `finish` copies it onto the findings document and renders it once under `## Open GKE recommendations not covered by this audit`; never promoted to findings or `/remediate`.                                                                                                                                                                                                                                                   |
 | `audit`                                    | **read**         | The stream the manifest was written for. When present it must equal `--audit`, the way `load_findings` holds the document to it; a mismatch is a validation error naming both. Absent, the manifest is accepted.                                                                                                                                                                                                                                                                                                                                  |
 | `finished_at`                              | **read**         | When the collector stopped. Compared against the run's `started_at`, which the harness records at `start`: a manifest that finished before this run opened is a previous run's collection, and is refused rather than cross-checked, because the fixed path the SOPs name is not scrubbed between runs. Absent or unparseable on either side is "cannot tell" and the manifest is accepted.                                                                                                                                                       |
 | `version`, `checks_revision`, `started_at` | carried          | Shape version, digest of the check logic, and the collector's own start. `finish` subtracts `started_at` from `finished_at` to give `collect_s`, a report timer that no decision uses. `version` is reserved; `checks_revision` is in the precheck's digest (§3.7), so a new collector build is a changed fleet, and `finish` itself does not read either.                                                                                                                                                                                        |
@@ -152,11 +153,13 @@ unless the kind's CustomResourceDefinition went away after the discovery.
 
 The compliance collector writes `kcc_unready` on each cluster it reads that serves a Config
 Connector kind, and `kcc_unread` on each cluster whose read fails, also when the discovery fails,
-from the read its own `kcc-object-wedged` check makes
-([`compliance_audit_sop.md`](../../agents/platform/governance/compliance_audit_sop.md) §2.12), and
+from the read its `kcc-object-wedged` (§2.12) and `kcc-kubelet-cfs-quota-drift` (§2.22) checks share
+([`compliance_audit_sop.md`](../../agents/platform/governance/compliance_audit_sop.md)), and
 takes the namespace annotations from its NetworkPolicy read. Its `kcc-object-wedged` record names
 `kubectl get gcp -A -o json`, a command a reader can run that returns the same objects, and carries
-no `output_sha256`, because no single command produced the parallel read's output. The drift, patch
+no `output_sha256`, because no single command produced the parallel read's output; its
+`kcc-kubelet-cfs-quota-drift` record names the paged `kubectl get --raw` path for
+`ContainerNodePool` joined with the GKE node-pool read. The drift, patch
 readiness and stockout collectors, whose fixes can edit a `ContainerCluster` or `ContainerNodePool`
 declaration, read each collected cluster once after their sweep, in a new worker pool of the sweep's
 size, but only with `--config-connector` or while an audit run of their stream is in flight (the
@@ -165,8 +168,9 @@ in-flight note that `audit_report.py start` writes exists and is inside its TTL;
 note makes the read independent of the model copying the flag. A chat fleet question with no run in
 flight does not read. The top-level `config_connector_read` field records why the read ran: `flag`,
 `in-flight`, or `false`. All three mark a cluster whose `clusters list` record shows the Config Connector
-add-on enabled with `config_connector_addon`, and those clusters are read first. Drift and patch
-readiness fetch credentials for the read; stockout uses the kubeconfig its sweep fetched. When an
+add-on enabled with `config_connector_addon`, and those clusters are read first. Drift reuses any
+kubeconfig §4.17 fetched and fetches credentials for the remaining clusters; patch
+readiness fetches credentials for the read; stockout uses the kubeconfig its sweep fetched. When an
 unready object has no project annotation, one `kubectl get namespaces` on that cluster gives the
 namespace annotations; when it fails, the project stays unknown. These reads end
 `kcc_health.RUN_DEADLINE_S` (540 s) after the collector starts, so the manifest prints inside the
@@ -253,13 +257,21 @@ before any `gh` call:
   in `limitations` makes the run partial and keeps what it filed open, where either list would let a
   clean document resolve findings over a read that never happened.
 
-### 3.2 Evidence — `adopt_collector_evidence`, `adopt_arm_impact`
+### 3.2 Evidence — `adopt_collector_evidence`, `adopt_uncovered_recommendations`, `adopt_arm_impact`
 
 For each finding whose derived id matches a candidate, the candidate's `excerpt` and command replace
 the model's `evidence`, both fields together or neither (a candidate with an empty excerpt, or no
 successful command behind it, changes nothing). The command is the candidate's own `command` when
-it carries one, otherwise the `commands[]` record for that check. A finding with no matching
+it carries one, otherwise the `commands[]` record for that check. When the matching candidate carries
+`corroboration`, `adopt_collector_evidence` copies it onto `evidence.corroboration`; when the
+matching candidate omits it, `adopt_collector_evidence` clears any stale `evidence.corroboration`
+from the finding so corroborated entries stay tied to the fresh manifest. A finding with no matching
 candidate keeps the model's evidence: that is the manual fallback, and it stays legal.
+
+Beside per-finding evidence, `adopt_uncovered_recommendations` adopts top-level
+`uncovered_recommendations` from the fresh manifest onto the document (and clears any stale list
+when the manifest carries none), so both `draft` and `finish` (including precheck closes) publish
+only the active uncovered Cloud Recommender cost recommendations seen in that run.
 
 `remediate` renders the document as filed. It accepts `--manifest-file` to refuse a held id as held
 rather than as unknown (§3.3), and to write the budget of a declared `no-pdb` finding left `manual`
@@ -276,8 +288,9 @@ whose rewrite is usually the better sentence.
 Between the two adoptions, `carry_unchanged_findings` compares each finding with the same id in the
 previous run's stored report (`ledger_document` when the previous run held the open ledger, or
 `document` otherwise; [`fleet-audit-report-store.md`](fleet-audit-report-store.md) §4). When the
-`evidence` object and the `severity` are the same, the finding keeps the previous run's `title` and
-`impact`. It also keeps the previous `recommendation` and `remediation` together, but not when
+`evidence` object (ignoring volatile `corroboration.monthly_saving` drift, while keeping stable
+corroboration identity fields) and the `severity` are the same, the finding keeps the previous
+run's `title` and `impact`. It also keeps the previous `recommendation` and `remediation` together, but not when
 either side is `manifest` or names a path, not when the previous one is `manual` and this run's is
 not, and not when `finish` wrote part of either note, other than the route notes, which are stripped
 and written again. The previous pair is also not kept when it would not pass validation (an unknown
@@ -350,7 +363,7 @@ the held set for a run is defined on the marker: the previous body's marker ids 
 less the ids the document carries. The identity of each held entry — check, cluster, namespace,
 object, and the command that produced it — comes from the manifest candidate that still emits it,
 which is what the collector vouches for, or for a noted object from its `noted_objects` entry, with
-the object's own read as the command; the title is the previous body's where its heading
+the entry's `command` as the command, or the check's joined record where the entry has none; the title is the previous body's where its heading
 survived and is otherwise built from the check and the object. That set drives the `HELD` merge on
 a clean run, the exclusion from `resolved`, and the carried rows on a findings run.
 
@@ -514,7 +527,7 @@ Sets that withhold auto-promotion and nothing else. An explicit `/remediate <id>
 - **Needs triage:** a finding whose candidate carries a `needs_triage` value in `NO_SWEEP_TRIAGE`
   (`service-fronted`, `new-computeclass`, `class-status`, `reserved-pool`, `autopilot-bumped`, `scale-to-zero`, `guaranteed-qos`,
   `default-deny`, `namespace-token`, `service-selector`, `hard-spread`, `serviceentry-owner`, `manual-pool-fallback`,
-  `image-pull`). The collector stands behind the finding; the _fix_ has a consequence
+  `image-pull`, `boot-disk-sizing`). The collector stands behind the finding; the _fix_ has a consequence
   it could not measure. Named in its own paragraph, worded differently from the one above because
   the two say opposite things about the collector, each row followed by the marker and the
   consequence it stands for (`TRIAGE_REASONS`).
@@ -577,13 +590,14 @@ drafting by hand: every collector stream but `upgrade-retrospective`, whose reco
 every run (`PRECHECK_STREAMS` in the fleet-audit test suite pins the set).
 
 `manifest_delta.manifest_digest` is a SHA-256 over the manifest with its volatile keys removed:
-`started_at` and `finished_at` at the top, each command's `command`, `duration_s` and
+`started_at`, `finished_at` and `uncovered_recommendations` at the top, each command's `command`, `duration_s` and
 `output_sha256` (the `check` and `rc` pairs stay, because §3.1 reads them), and each candidate's
-`excerpt` and `impact`, which the collectors fill with ages (`AGE=12d`), log-window stamps and
-counts that move on a static fleet, and which §3.2 takes from the fresh manifest on a close. An
+`excerpt`, `impact` and `corroboration`, which the collectors fill with ages (`AGE=12d`), log-window stamps,
+daily-recomputed Cloud Recommender savings and counts that move on a static fleet, and which §3.2
+takes (or clears when absent) from the fresh manifest on a close. An
 `impact` the candidate marks `impact_authoritative` stays: on a check with more than one arm it
-says which arm fired (§3.2), and on `single-zone-nodepool`, `public-control-plane` and
-`upgrade-blocked` nothing else in the candidate does, so an object that moved arm would otherwise
+says which arm fired (§3.2), and on `single-zone-nodepool`, `public-control-plane`,
+`upgrade-blocked` and `upgrade-system-crd-webhook-block` nothing else in the candidate does, so an object that moved arm would otherwise
 be closed with the previous arm's title and remediation under this arm's sentence.
 Everything else is in it — every cluster's `outcome`, candidates by identity, severity and their
 route and triage fields,
@@ -709,7 +723,7 @@ roster subset a `scope.clusters` entry owes, chosen by the kind its name encodes
 the run enumerated none of is reported as a stream-wide gap naming the checks it stranded. The cost
 and stockout streams declare a `cluster` and a `project` kind; the GCE compute stream, whose targets
 are all projects, declares `project` alone; the networking stream declares a `subnet` kind for
-`subnet-ip-exhaustion` and a `project` kind for its other six checks. A fleet that holds no cluster is not
+`subnet-ip-exhaustion` and a `project` kind for its other seven checks. A fleet that holds no cluster is not
 a run that lost them, so their collectors write `clusters_listed: 0` on a `project/<id>` entry whose
 `clusters list` completed empty or was refused by that project's own disabled Kubernetes Engine
 API, never on a failed, zone-incomplete or unreached one, nor one another project's API refused, and the SOPs
