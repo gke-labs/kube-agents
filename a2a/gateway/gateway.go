@@ -3856,9 +3856,12 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		ref.RootTaskID = taskID
 	}
 	if ts.ParentTaskID != "" {
-		if owner, ok := interactiveOwner(rec, ts.ParentTaskID); ok && owner != nil {
-			o := *owner
-			ref.InteractiveOwner = &o
+		if owner, ok := interactiveOwner(rec, ts.ParentTaskID); ok {
+			ref.InteractiveBelow = true
+			if owner != nil {
+				o := *owner
+				ref.InteractiveOwner = &o
+			}
 		}
 	}
 	if ts.KeepActive {
@@ -4087,7 +4090,7 @@ func interactiveOwner(rec *SessionRecord, taskID string) (*TaskRequester, bool) 
 	if ref.Interactive {
 		return ref.Requester, true
 	}
-	if ref.InteractiveOwner != nil {
+	if ref.InteractiveBelow {
 		return ref.InteractiveOwner, true
 	}
 	if ref.RootTaskID != "" && ref.RootTaskID != ref.ID {

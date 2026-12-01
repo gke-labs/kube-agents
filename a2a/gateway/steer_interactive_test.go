@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
@@ -177,5 +178,38 @@ func TestWithTheMintOffAnotherPersonsSteerGoesAsBefore(t *testing.T) {
 	waitFor(t, "the steer recorded", func() bool { return len(steerAuthors(t, r, conv, taskID)) == 1 })
 	if loggedContaining(r, "steer refused")() {
 		t.Fatal("a steer was refused with the mint off")
+	}
+}
+
+// Past AskTTL the ask bound clears the owner copied below an interactive
+// turn, as it clears the turn's own requester, and the mark stays: the child
+// then refuses every steer, as its turn's entry does, even with that entry
+// gone from the history.
+func TestTheAskBoundClearsTheInteractiveOwnerAndKeepsTheMark(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	r.g.cfg.AskTTL = time.Hour
+	start := time.Now().UTC().Truncate(time.Second)
+	alice := TaskRequester{Backend: discordBackend, Subject: "hmac:aa"}
+	conv := "discord:steer-int/bound"
+	rec := &SessionRecord{
+		Key: conv, ContextID: "ctx-int-bound", Kind: "group", LastActivity: start,
+		Tasks: []TaskRef{
+			{ID: "child", RootTaskID: "root", Role: taskRoleChild, Requester: &alice, StartedAt: start,
+				InteractiveBelow: true, InteractiveOwner: &alice},
+		},
+	}
+	if err := r.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	r.g.boundAskCopyAt(ctx, rec, start.Add(time.Hour))
+	got, _ := r.g.reg.Get(ctx, conv)
+	child, _ := got.TaskRefFor("child")
+	if child.InteractiveOwner != nil || !child.InteractiveBelow {
+		t.Fatalf("after the bound: owner %+v below %v, want the owner cleared and the mark kept", child.InteractiveOwner, child.InteractiveBelow)
+	}
+	if owner, owned := interactiveOwner(got, "child"); !owned || owner != nil {
+		t.Fatalf("after the bound: owner %+v owned %v, want owned with no owner (every steer refused)", owner, owned)
 	}
 }
