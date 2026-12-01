@@ -980,6 +980,7 @@ def resolve_kustomize_changes(
     runner: Any,
     scratch_dir: Path,
     remaining_budget: list[int],
+    out_referenced_paths: set[str] | None = None,
 ) -> list[FileChange]:
     """Replace safely rendered Kustomize overlay file changes with canonical rendered diffs.
 
@@ -1096,6 +1097,8 @@ def resolve_kustomize_changes(
             continue
 
         consumed_indices.update(matched_indices)
+        if out_referenced_paths is not None:
+            out_referenced_paths.update(referenced)
         if base_res is None:
             ctype = CHANGE_ADDED
         elif head_res is None:

@@ -1017,6 +1017,79 @@ class KustomizeAdversarialAndFailClosedTests(unittest.TestCase):
             self.assertEqual(res.risk_level, RISK_LOW)
             self.assertEqual([fv.path for fv in res.files], ["clusters/dev/app/kustomization.yaml"])
 
+    def test_rendered_overlay_stale_base_tracks_referenced_base_files(self) -> None:
+        import vcs_broker
+
+        base_files = {
+            "base/kustomization.yaml": (
+                "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                "kind: Kustomization\n"
+                "resources:\n  - deployment.yaml\n"
+            ),
+            "base/deployment.yaml": BASE_DEPLOYMENT,
+            "overlays/dev/kustomization.yaml": (
+                "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                "kind: Kustomization\n"
+                "namespace: dev\n"
+                "resources:\n  - ../../base\n"
+                "replicas:\n  - name: web\n    count: 2\n"
+            ),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, base_sha = _init_repo(root, base_files)
+            pr_sha = _commit_changes(
+                repo,
+                {
+                    "overlays/dev/kustomization.yaml": base_files["overlays/dev/kustomization.yaml"].replace(
+                        "count: 2", "count: 3"
+                    )
+                },
+            )
+            ref_paths: set[str] = set()
+            res, changed_paths = classify_git_range(
+                repo, base_sha, pr_sha, disable_gitattributes=True, out_referenced_paths=ref_paths
+            )
+            self.assertTrue(res.supported, res.reasons)
+            self.assertEqual(changed_paths, ["overlays/dev/kustomization.yaml"])
+            self.assertTrue({"base/deployment.yaml", "base/kustomization.yaml", "overlays/dev/kustomization.yaml"} <= ref_paths)
+
+            # Advance target branch (`main`) on the referenced base file while PR only touched the overlay.
+            remote = root / "remote.git"
+            _git(root, "init", "--bare", "-q", str(remote))
+            _git(repo, "branch", "-f", "pr-branch", pr_sha)
+            _git(repo, "checkout", "-q", base_sha)
+            _git(repo, "checkout", "-q", "-B", "main")
+            _commit_changes(repo, {"base/deployment.yaml": BASE_DEPLOYMENT.replace("1.0.0", "1.0.1")})
+            _git(repo, "remote", "add", "origin", str(remote))
+            _git(repo, "push", "-q", "origin", "main", "pr-branch")
+
+            class _Forge:
+                name = "github"
+                class credential:
+                    @staticmethod
+                    def ensure(r: str) -> None:
+                        return None
+                def clone_url(self, r: str) -> str:
+                    return str(remote)
+
+            def _runner(argv: list[str], cwd: Path, check: bool = True, config: tuple = (), **kw: object) -> subprocess.CompletedProcess:
+                flags = [f for k, v in config for f in ("-c", f"{k}={v}")]
+                cmd = [argv[0], *flags, *argv[1:]] if flags else argv
+                return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, check=check)
+
+            broker = vcs_broker.VcsBroker(root / "scratch", git_runner=_runner, base_branch="main")
+            bound = vcs_broker.Binding(_Forge(), "acme/infra", lambda: None, broker._git_with(lambda: (), False))  # type: ignore[arg-type]
+            proposal = {
+                "number": 1, "state": "open", "author": "kube-agents-bot",
+                "source": "pr-branch", "sourceRepo": "acme/infra",
+                "sourceRevision": pr_sha, "target": "main", "labels": [],
+            }
+            _, verdict, paths, stale_base = broker._classify_proposal_from_git(bound, 1, proposal_override=proposal)
+            self.assertEqual(verdict.risk_level, RISK_LOW)
+            self.assertEqual(paths, ["overlays/dev/kustomization.yaml"])
+            self.assertTrue(stale_base)
+
 
 if __name__ == "__main__":
     unittest.main()

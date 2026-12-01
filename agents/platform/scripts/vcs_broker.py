@@ -4165,6 +4165,7 @@ class VcsBroker:
                 diff_base = mb.stdout.strip()
                 diff_head = head_sha
 
+            referenced_paths: set[str] = set()
             verdict, changed_paths = risk_classifier.classify_git_range(
                 bare,
                 diff_base,
@@ -4172,13 +4173,16 @@ class VcsBroker:
                 git=bare_git,
                 scratch_dir=root,
                 disable_gitattributes=True,
+                out_referenced_paths=referenced_paths,
             )
 
-            # For open PRs, check if target branch advanced on any of the same paths.
-            # Scope diff-tree to changed_paths in chunks and fail closed on error/truncation.
-            if state == OPEN_PROPOSAL_STATE and target_tip and target_tip != diff_base and changed_paths:
-                for start in range(0, len(changed_paths), 200):
-                    chunk = changed_paths[start : start + 200]
+            # For open PRs, check if target branch advanced on any of the same paths
+            # (including base/patch files referenced by rendered Kustomize overlays).
+            # Scope diff-tree to staleness_paths in chunks and fail closed on error/truncation.
+            staleness_paths = sorted(set(changed_paths) | referenced_paths)
+            if state == OPEN_PROPOSAL_STATE and target_tip and target_tip != diff_base and staleness_paths:
+                for start in range(0, len(staleness_paths), 200):
+                    chunk = staleness_paths[start : start + 200]
                     adv = bare_git(
                         bare,
                         "--literal-pathspecs",

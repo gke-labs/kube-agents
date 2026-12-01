@@ -656,6 +656,7 @@ def classify_git_range(
     git: GitRunner | None = None,
     scratch_dir: Path | None = None,
     disable_gitattributes: bool = False,
+    out_referenced_paths: set[str] | None = None,
 ) -> tuple[ClassificationResult, list[str]]:
     """Classify all changes between `base_rev` and `head_rev` in a local/bare git repo."""
     from .kustomize import resolve_kustomize_changes
@@ -685,6 +686,7 @@ def classify_git_range(
                     runner=runner,
                     scratch_dir=work_scratch,
                     remaining_budget=[MAX_TOTAL_BYTES],
+                    out_referenced_paths=out_referenced_paths,
                 )
         finally:
             if tmp_ctx is not None:
