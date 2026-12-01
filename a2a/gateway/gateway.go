@@ -4067,6 +4067,26 @@ const (
 	noticeSteerChangeRequested = "⚠️ not sent: the running task is making a confirmed change, and what it's asked to do can't change while it runs. Stop it, then send what you want as a new confirm."
 )
 
+// interactiveOwner reports whether taskID, or the root of its chain,
+// carries the interactive run claim, and if so whose turn it is: that
+// task's requester (nil when the entry records none, which refuses every
+// steer).
+func interactiveOwner(rec *SessionRecord, taskID string) (*TaskRequester, bool) {
+	ref, ok := rec.TaskRefFor(taskID)
+	if !ok {
+		return nil, false
+	}
+	if ref.Interactive {
+		return ref.Requester, true
+	}
+	if ref.RootTaskID != "" && ref.RootTaskID != ref.ID {
+		if root, ok := rec.TaskRefFor(ref.RootTaskID); ok && root.Interactive {
+			return root.Requester, true
+		}
+	}
+	return nil, false
+}
+
 // steerTask forwards a message that arrived while the task runs as a
 // follow-up on the same taskId — injected, absorbed at the executor's next
 // turn boundary (decided 8/24). It reuses the task's correlationId; the
@@ -4112,8 +4132,10 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 	// A task whose grant carries the interactive claim is its requester's
 	// own turn, and may do what only that person's turn may. A steer from
 	// anyone else would put their text under that grant, so it is refused,
-	// before the author is recorded, whatever their tier.
-	if ref, ok := rec.TaskRefFor(active.TaskID); ok && ref.Interactive && (ref.Requester == nil || *ref.Requester != author) {
+	// before the author is recorded, whatever their tier. The same holds for
+	// a task below such a turn: its grant lacks the claim, but what it
+	// reports goes back to the turn that holds it.
+	if owner, ok := interactiveOwner(rec, active.TaskID); ok && (owner == nil || *owner != author) {
 		g.log.Warn("steer refused", "rule", ruleSteerNotRequester, "taskId", active.TaskID, "conversation", rec.Key,
 			"steerBackend", author.Backend, "steerAuthor", author.Subject)
 		g.post(rec.Key, noticeSteerNotRequester)

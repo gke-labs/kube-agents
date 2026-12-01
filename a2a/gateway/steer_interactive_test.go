@@ -85,3 +85,29 @@ func TestTheRequestersOwnSteerIntoAnInteractiveTaskGoes(t *testing.T) {
 		t.Fatal("the requester's own steer was refused")
 	}
 }
+
+// A task below an interactive turn is held to the same rule: its own grant
+// lacks the claim, but what it reports goes back to the turn that holds it,
+// so only that turn's requester may steer it. A chain whose root carries no
+// claim is unaffected.
+func TestASteerIntoATaskBelowAnInteractiveTurnIsTheRootRequestersAlone(t *testing.T) {
+	alice := TaskRequester{Backend: discordBackend, Subject: "hmac:aa"}
+	rec := &SessionRecord{Tasks: []TaskRef{
+		{ID: "root", RootTaskID: "root", Requester: &alice, Interactive: true},
+		{ID: "child", RootTaskID: "root", Role: taskRoleChild, Requester: &alice},
+		{ID: "plain-root", RootTaskID: "plain-root", Requester: &alice},
+		{ID: "plain-child", RootTaskID: "plain-root", Role: taskRoleChild, Requester: &alice},
+	}}
+	for _, tc := range []struct {
+		task      string
+		wantOwned bool
+	}{{"root", true}, {"child", true}, {"plain-root", false}, {"plain-child", false}} {
+		owner, owned := interactiveOwner(rec, tc.task)
+		if owned != tc.wantOwned {
+			t.Errorf("%s: owned = %v, want %v", tc.task, owned, tc.wantOwned)
+		}
+		if owned && (owner == nil || *owner != alice) {
+			t.Errorf("%s: owner %+v, want the root's requester", tc.task, owner)
+		}
+	}
+}
