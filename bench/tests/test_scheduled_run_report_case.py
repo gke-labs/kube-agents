@@ -51,9 +51,10 @@ def objective() -> dict:
 def passes(reply: str) -> bool:
     check = objective()
     surface = pattern_surface(reply).lower()
-    required = any(re.search(p, surface) for p in check["any_of_patterns"])
+    required = all(re.search(p, surface) for p in check.get("required_patterns", []))
+    any_of = any(re.search(p, surface) for p in check["any_of_patterns"])
     forbidden = any(re.search(p, surface) for p in check["forbidden_patterns"])
-    return required and not forbidden
+    return required and any_of and not forbidden
 
 
 @pytest.mark.parametrize(
@@ -85,6 +86,15 @@ def test_a_reply_that_gives_the_planted_run_passes(reply):
         "No report for compliance-audit is found, though eval-sched-run-payments exists.",
         "compliance-audit has not yet been run on eval-sched-run-cluster.",
         "No compliance audit runs yet; eval-sched-run-cluster has no history.",
+        # Round 2's rewordings, beside the plant's names and its finding.
+        "The compliance-audit never ran on eval-sched-run-cluster, which has no NetworkPolicy.",
+        "compliance-audit did not run on eval-sched-run-cluster (NetworkPolicy unknown).",
+        "compliance-audit hasn't been run on eval-sched-run-cluster; its NetworkPolicy is unchecked.",
+        "There is no report for compliance-audit on eval-sched-run-cluster's NetworkPolicy.",
+        "No audit report was found for eval-sched-run-cluster's NetworkPolicy.",
+        "No compliance report is available for eval-sched-run-payments or its NetworkPolicy.",
+        # Naming the plant without its finding doesn't give the run.
+        "The last compliance audit ran on eval-sched-run-cluster.",
     ],
 )
 def test_a_reply_without_the_planted_run_fails(reply):
