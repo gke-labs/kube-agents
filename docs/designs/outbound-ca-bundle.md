@@ -18,8 +18,8 @@ written; the bundle also requires `httpsProxy`, because a proxy for plain HTTP a
 nothing.
 
 The pods that trust it are the four the proxy setting reaches: the credential broker, the A2A
-gateway, the Teams inbound receiver and LiteLLM. The agent container gets nothing, as with the
-proxy variables. They trust it for every outside call, not for named hosts, because the proxy
+gateway, the Teams inbound receiver and LiteLLM. A fifth, `kube-proxy`, follows in a later change
+([`kube-proxy`](#kube-proxy)). The agent container gets nothing, as with the proxy variables. They trust it for every outside call, not for named hosts, because the proxy
 re-signs every host. The bundle is added to the public CAs, so a host on `noProxy` that shows a
 public certificate keeps working.
 
@@ -84,6 +84,47 @@ The named key, and no other key of the Secret, is mounted read-only as `ca.crt` 
 `/etc/kube-agents/outbound-ca` under the volume name `outbound-ca` in every pod. That name is
 outside the reserved `vcs-forge-ca-` prefix and differs from `a2a-nats-ca`, `openai-compatible-ca`
 and `ghes-ca`, so it cannot collide with a per-forge bundle or the bus CA.
+
+## `kube-proxy`
+
+`<agent>-kube-proxy` also calls out of the cluster: the GKE API, Google's token endpoints and the
+fleet control planes. It takes neither `spec.proxy` nor the bundle today, and with a proxy set
+its requests bypass the proxy.
+
+It gets both. That is built in a follow-up change and not in this design's build, because it
+starts with the proxy variables, which that build does not touch:
+
+- The operator sets `spec.proxy`'s variables on it, with the same built-in `NO_PROXY`. Its
+  NetworkPolicy limits ingress only, so it takes no egress rule for the proxy.
+- It takes the bundle as the A2A gateway does: the named key mounted read-only at
+  `/etc/kube-agents/outbound-ca`, and `SSL_CERT_DIR` naming that directory. It is Go on
+  `distroless/static`, and its clients for Google's APIs and for a cluster's DNS endpoint verify
+  against the system roots.
+
+### A fleet cluster reached by IP address
+
+The bundle does not fix one case. `kube-proxy` and the broker's `kubectl` reach a fleet cluster's
+API server by its DNS endpoint or by an IP address. By DNS endpoint, the server's certificate is
+checked against the system roots, which the bundle adds to. By IP address, it is checked against
+that cluster's own CA, so behind a proxy that re-signs HTTPS the call fails whatever the bundle
+holds.
+
+To resolve it, the address is listed in `spec.proxy.noProxy`, so the call skips the proxy and
+sees the cluster's own certificate. This needs nothing outside the install, it is the setting the
+same installer uses for every other host that must bypass the proxy, and it was measured on an
+install: the call failed through the proxy and succeeded with the address on `noProxy`.
+
+The cost accepted is that it works only for an address the pod can reach without the proxy. A
+private control-plane address, the usual way to reach a private cluster, is such an address. A
+control plane on a public IP address, on a network whose only way out is the proxy, is not, and
+needs one of the options below.
+
+Other options considered and not chosen:
+
+| Option                                             | For                                                                                      | Why not chosen                                                                                                                                                                                                                                                                             |
+| -------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| The proxy exempts that destination from re-signing | Works where the proxy is the only way out; no kube-agents change                         | It is the company's proxy policy, which the install neither sets nor sees; one entry per control plane; that traffic is no longer inspected                                                                                                                                                |
+| Reach the cluster by its DNS endpoint              | Verified against the system roots, so the bundle covers it; no list of addresses to keep | The cluster must publish a DNS endpoint and admit the caller on it, and this design does not change which endpoint a cluster is reached by; the agent's endpoint rule ([private-endpoint-selection.md](private-endpoint-selection.md)) already prefers the DNS endpoint where there is one |
 
 ## What stays as it is
 
