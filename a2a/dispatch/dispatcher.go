@@ -1374,7 +1374,19 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 	if err != nil {
 		return "", "", err
 	}
-	if h.cluster != nil {
+	if claimsOnlyTurn(h) {
+		// A claims-only credential (#5624, Track 7): a person's own top-level
+		// turn naming no cluster, whose checked claims say it is interactive.
+		// It carries the requester and interactive and nothing else, so a
+		// later step (a schedule tool) can read interactive from the turn
+		// itself. The broker grants it nothing: it admits the holder as a pod
+		// with no task. Only those two claims go on it, never a scheduled run.
+		rc := runClaims{requester: h.claims.requester, interactive: true}
+		proxyToken, err = d.mintOne(log, base, taskcred.AudienceCredentialProxy, nil, nil, rc, now)
+		if err != nil {
+			return "", "", err
+		}
+	} else if h.cluster != nil {
 		proxy := base
 		// The permit goes only on a Job's pod, the task's alone. A pool
 		// pod runs the next task too, so a permit task that reached one
@@ -1406,18 +1418,6 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		// unattended tier, so this shouldn't happen. Said, not silent, and
 		// nothing is minted: a credential with no target confines nothing.
 		log.Warn("trigger dropped: the task names no cluster and is not at the unattended tier, so no credential-proxy token carries it", "trigger", h.trigger.Name, "tier", h.tier, "pod", pod)
-	} else if claimsOnlyTurn(h) {
-		// A claims-only credential (#5624, Track 7): a person's own top-level
-		// turn naming no cluster, whose checked claims say it is interactive.
-		// It carries the requester and interactive and nothing else, so a
-		// later step (a schedule tool) can read interactive from the turn
-		// itself. The broker grants it nothing: it admits the holder as a pod
-		// with no task. Only those two claims go on it, never a scheduled run.
-		rc := runClaims{requester: h.claims.requester, interactive: true}
-		proxyToken, err = d.mintOne(log, base, taskcred.AudienceCredentialProxy, nil, nil, rc, now)
-		if err != nil {
-			return "", "", err
-		}
 	}
 	if proxyToken == "" && h.claims.any() {
 		// Only the credential-proxy token carries the run claims, and this

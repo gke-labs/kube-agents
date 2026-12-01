@@ -94,25 +94,31 @@ func TestAChildNeverGetsAClaimsOnlyCredential(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		h    func() *holding
-		mint bool
+		// mint is the token wanted: "" none, "claims-only", or "target"
+		// (a cluster task's own, never a claims-only one).
+		mint string
 	}{
-		{"a top-level interactive turn", func() *holding { return &holding{kind: lib.SubmitKindTop, tier: "read", claims: interactive} }, true},
-		{"a child", func() *holding { return &holding{kind: lib.SubmitKindChild, tier: "read", claims: interactive} }, false},
-		{"a task of no known kind", func() *holding { return &holding{tier: "read", claims: interactive} }, false},
+		{"a top-level interactive turn", func() *holding { return &holding{kind: lib.SubmitKindTop, tier: "read", claims: interactive} }, "claims-only"},
+		{"a child", func() *holding { return &holding{kind: lib.SubmitKindChild, tier: "read", claims: interactive} }, ""},
+		{"a task of no known kind", func() *holding { return &holding{tier: "read", claims: interactive} }, ""},
 		{"a requester alone", func() *holding {
 			return &holding{kind: lib.SubmitKindTop, tier: "read", claims: runClaims{requester: req}}
-		}, false},
+		}, ""},
 		{"interactive with no requester", func() *holding {
 			return &holding{kind: lib.SubmitKindTop, tier: "read", claims: runClaims{interactive: true}}
-		}, false},
-		{"no claims", func() *holding { return &holding{kind: lib.SubmitKindTop, tier: "read"} }, false},
+		}, ""},
+		{"no claims", func() *holding { return &holding{kind: lib.SubmitKindTop, tier: "read"} }, ""},
 		{"the report tier", func() *holding {
 			return &holding{kind: lib.SubmitKindTop, tier: taskcred.ReportTier, claims: interactive}
-		}, false},
+		}, ""},
+		{"a cluster task", func() *holding {
+			return &holding{kind: lib.SubmitKindTop, tier: "read", claims: interactive,
+				cluster: &taskcred.Target{Project: "proj-1", Location: "us-central1", Cluster: "prod-1"}}
+		}, "target"},
 		{"a trigger off the report tier", func() *holding {
 			return &holding{kind: lib.SubmitKindTop, tier: "read", claims: interactive,
 				trigger: &taskcred.Trigger{Name: "nightly", Origin: "builtin"}}
-		}, false},
+		}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := tc.h()
@@ -121,7 +127,7 @@ func TestAChildNeverGetsAClaimsOnlyCredential(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !tc.mint {
+			if tc.mint == "" {
 				if proxy != "" {
 					t.Fatalf("minted a proxy token: %+v", verifyAs(t, proxy, pub, taskcred.AudienceCredentialProxy))
 				}
@@ -130,8 +136,9 @@ func TestAChildNeverGetsAClaimsOnlyCredential(t *testing.T) {
 			if proxy == "" {
 				t.Fatal("no proxy token minted")
 			}
-			if c := verifyAs(t, proxy, pub, taskcred.AudienceCredentialProxy); !c.ClaimsOnly() {
-				t.Fatalf("proxy token %+v is not claims-only", c)
+			c := verifyAs(t, proxy, pub, taskcred.AudienceCredentialProxy)
+			if (tc.mint == "claims-only") != c.ClaimsOnly() || (tc.mint == "target") != (c.Target != nil) {
+				t.Fatalf("proxy token %+v (ClaimsOnly %v); want %s", c, c.ClaimsOnly(), tc.mint)
 			}
 		})
 	}
