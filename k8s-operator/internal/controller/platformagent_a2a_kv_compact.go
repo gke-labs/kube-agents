@@ -107,6 +107,13 @@ func buildA2AKVCompactServiceAccount(agent *agentv1alpha1.PlatformAgent) *corev1
 	}
 }
 
+// a2aKVCompactGoMemLimit is the compact container's GOMEMLIMIT. natscli is a
+// Go binary and the compact holds every marker in memory before its first
+// purge, so with the default GOGC the heap would grow to about twice the live
+// set before a collection and be killed under the limit well short of a full
+// bucket; a soft limit below the container's makes the runtime collect first.
+const a2aKVCompactGoMemLimit = "640MiB"
+
 // a2aKVCompactResources is the provision Job's resources with the compact's
 // own memory.
 func a2aKVCompactResources() corev1.ResourceRequirements {
@@ -162,7 +169,8 @@ func buildA2ASessionStateCompactJob(agent *agentv1alpha1.PlatformAgent, now time
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: a2aLabels(agent, a2aKVCompactComponent)},
 				Spec: a2aBusJobPodSpec(agent, a2aKVCompactContainerName, a2aKVCompactServiceAccountName(agent),
-					a2aKVCompactResources(), a2aKVCompactScript(agent)),
+					a2aKVCompactResources(), a2aKVCompactScript(agent),
+					corev1.EnvVar{Name: "GOMEMLIMIT", Value: a2aKVCompactGoMemLimit}),
 			},
 		},
 	}
@@ -270,9 +278,12 @@ func (r *PlatformAgentReconciler) reconcileA2ASessionStateCompact(ctx context.Co
 		// Not in the list above, so not this agent's: a Job under this
 		// hour's name that something else made, or this agent's own that a
 		// stale list missed. Either way nothing is created; a foreign one is
-		// said once a pass and the next hour's name is tried at the hour.
+		// said once (per Job) and the next hour's name is tried at the hour.
 		existing := &batchv1.Job{}
 		if gerr := r.a2aReader().Get(ctx, client.ObjectKeyFromObject(want), existing); gerr == nil && !metav1.IsControlledBy(existing, agent) {
+			if _, seen := r.a2aKVCompactForeignLogged.LoadOrStore(existing.UID, agentKey); seen {
+				return nextHour
+			}
 			log.Info("a Job under this hour's session-state compact name exists and this agent does not control it; skipping this hour's run", "job", want.Name)
 		}
 	default:

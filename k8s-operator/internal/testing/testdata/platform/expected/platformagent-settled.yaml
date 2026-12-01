@@ -7252,6 +7252,8 @@ spec:
               value: /tmp
             - name: BUS_USER
               value: system:serviceaccount:kubeagents-system:platformagent-a2a-kv-compact
+            - name: GOMEMLIMIT
+              value: 640MiB
           image: natsio/nats-box:0.14.5
           name: kv-compact
           resources:

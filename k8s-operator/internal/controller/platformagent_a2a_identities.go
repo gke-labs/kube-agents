@@ -921,8 +921,12 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 // from destroying what it made, and the gateway writes the bucket and holds no
 // purge either. What this principal can reach is exactly the compact.
 //
-// The grants are what `nats kv compact session-state -f` was measured to ask
-// (TestKVCompactCompactsSessionStateOnARealServer): natscli v0.1.5's compact is
+// The grants are what `nats kv compact session-state -f` asks: measured with
+// the library it wraps against the rendered config
+// (TestKVCompactCompactsSessionStateOnARealServer, an embedded server), and
+// confirmed with natscli v0.1.5 itself against a nats 2.10.29 server holding
+// exactly this list (no permission violations; a control without the purge
+// grant is refused). natscli v0.1.5's compact is
 // the legacy nats.go KeyValue.PurgeDeletes. It binds the bucket (STREAM.INFO),
 // watches the whole bucket through an ordered push consumer (CONSUMER.CREATE
 // with the bucket as the filter; the consumer's name is random, hence the

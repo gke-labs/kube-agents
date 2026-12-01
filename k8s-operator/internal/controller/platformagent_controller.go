@@ -567,6 +567,9 @@ type PlatformAgentReconciler struct {
 	// run is logged once rather than on every pass until its TTL
 	// (reconcileA2ASessionStateCompact).
 	a2aKVCompactFailureLogged sync.Map
+	// a2aKVCompactForeignLogged holds the UIDs of Jobs under a compact name
+	// this agent does not control, said once each rather than every pass.
+	a2aKVCompactForeignLogged sync.Map
 	// busReshapeRefused records, per CR, the bus-reshape request and the
 	// reason this process last reported for not starting it, so the Event
 	// goes once per request and kind of reason, not once per pass. Keyed by

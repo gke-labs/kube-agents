@@ -355,14 +355,18 @@ Six KV buckets ride the same JetStream deployment:
   anywhere. What its grants can't take away: it reads every value in the bucket, the
   bounded copy of a task's ask included, because the compact's watch delivers values as
   well as markers into its inbox; the purge's subject filter and keep count are body
-  fields, so it could purge the whole bucket, live keys included, not just markers; and
-  its consumer create carries the deliver-subject residue below. A run that fails is one
+  fields, so it could purge the whole bucket, live keys included, not just markers; its
+  consumer delete takes any consumer name on `KV_session-state`, the gateway's own watchers
+  there included (they end, and the gateway makes them again); and its consumer create
+  carries the deliver-subject residue below. A run that fails is one
   failed Job an hour: no retry, a five-minute deadline, removed an hour after it finishes.
   The first run after an upgrade can be one: a completed provision Job doesn't show the
   callouts serve a map with `kv-compact` in it yet. The compact holds every marker in
-  memory before it purges, about 233 bytes each, so its pod has its own 768Mi memory limit,
-  room for a full 256 MiB bucket; in a bucket that full, a run purges until its deadline
-  and the next hour's carries on.
+  memory before it purges, about 233 bytes each, so its pod has its own 768Mi memory limit
+  and a `GOMEMLIMIT` of 640MiB, so the Go runtime collects before the limit rather than
+  letting its heap reach twice the live set; in a bucket near full, a run purges until its
+  deadline and the next hour's carries on. No compact starts while a bus migration holds
+  provisioning; one already running then finishes or fails inside its five-minute deadline.
 
 - `cap` - capability entries per the capability envelope design
   (`docs/architecture/09-capability-envelope.md`), which landed on KV-backed

@@ -3884,8 +3884,8 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 						labelPartOf:       a2aPartOf,
 						a2aComponentLabel: "provision",
 					}}},
-					// The session-state compact Job's pods, the same
-					// provision principal on an hourly schedule
+					// The session-state compact Job's pods, the
+					// kv-compact principal on an hourly schedule
 					// (platformagent_a2a_kv_compact.go).
 					{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{
 						labelPartOf:       a2aPartOf,

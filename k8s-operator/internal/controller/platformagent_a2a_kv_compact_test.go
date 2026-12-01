@@ -91,6 +91,19 @@ func TestBuildA2ASessionStateCompactJob(t *testing.T) {
 			t.Errorf("command lacks %q:\n%s", want, script)
 		}
 	}
+	// A soft heap limit under the container's, so the runtime collects before
+	// the compact's marker set, held whole until the first purge, gets killed.
+	var goMem string
+	for _, e := range c.Env {
+		if e.Name == "GOMEMLIMIT" {
+			goMem = e.Value
+		}
+	}
+	if goMem == "" {
+		t.Error("no GOMEMLIMIT: the Go heap can reach twice the live set before a collection and be killed under the limit")
+	} else if soft, hard := resource.MustParse(strings.TrimSuffix(goMem, "B")), c.Resources.Limits[corev1.ResourceMemory]; soft.Cmp(hard) >= 0 {
+		t.Errorf("GOMEMLIMIT %s is not below the memory limit %s", goMem, hard.String())
+	}
 	// The provision Job's pod in everything but the identity, the command,
 	// the replica count the script reads, and memory.
 	pc := provision.Containers[0]
@@ -370,7 +383,7 @@ func TestABusMigrationHoldSuppressesTheCompact(t *testing.T) {
 	}
 	agent.Status.BusMigration.Phase = string(busMigrationDone)
 	if busMigrationHoldsProvision(agent) {
-		t.Skip("a Done run still holds provisioning here; the during-case above is the assertion")
+		t.Fatal("a Done migration still holds provisioning, so this test's after-case no longer tests the release; pick the phase that does")
 	}
 	if !a2aKVCompactWanted(agent, true) {
 		t.Error("the compact stays held after the migration finished")
