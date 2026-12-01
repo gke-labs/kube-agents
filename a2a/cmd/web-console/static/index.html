@@ -4773,6 +4773,28 @@
         return id;
       }
 
+      // Changes an entry's text in place, so the buttons that already name
+      // its id copy and expand the new text; the dedupe key moves with it.
+      function updateArtifactText(id, rawText) {
+        const artifact = artifactStore[id];
+        if (!artifact) return;
+        const oldKey = JSON.stringify([
+          artifact.title,
+          artifact.rawText,
+          artifact.isCode,
+          artifact.lang,
+        ]);
+        if (artifactIdByKey.get(oldKey) === id) artifactIdByKey.delete(oldKey);
+        artifact.rawText = rawText;
+        const newKey = JSON.stringify([
+          artifact.title,
+          artifact.rawText,
+          artifact.isCode,
+          artifact.lang,
+        ]);
+        if (!artifactIdByKey.has(newKey)) artifactIdByKey.set(newKey, id);
+      }
+
       // Splits on ``` fences first, so code keeps its blank lines and is never
       // run through the inline rules; the info string after the opening fence
       // (```yaml) is used as the code block header label. opts.live renders a
@@ -4982,6 +5004,32 @@
           <div class="message-bubble">${renderAuthorBody(role, text, card, meta)}${renderMessageActivityHtml(msg)}</div>
         </div>`;
         return row;
+      }
+
+      // Replaces a row's text in place: the body is rendered again and the
+      // row's own Copy and Expand act on the new text. Rows appended in the
+      // same minute with the same text share one artifact, so an entry that no
+      // longer holds `from` was already replaced through another row; this row
+      // then takes an entry of its own instead of rewriting that one.
+      function replaceRowText(row, role, from, to) {
+        const bubble = row.querySelector(".message-bubble");
+        if (bubble) bubble.innerHTML = renderAuthorBody(role, to);
+        const copyBtn = row.querySelector(".msg-actions [data-copy-art]");
+        const openBtn = row.querySelector(".msg-actions [data-open-art]");
+        const artifact = copyBtn && artifactStore[copyBtn.dataset.copyArt];
+        if (!artifact || artifact.rawText === to) return;
+        if (artifact.rawText === from) {
+          updateArtifactText(artifact.id, to);
+          return;
+        }
+        const own = registerArtifact(
+          artifact.title,
+          to,
+          artifact.isCode,
+          artifact.lang,
+        );
+        copyBtn.dataset.copyArt = own;
+        if (openBtn) openBtn.dataset.openArt = own;
       }
 
       let centreLastDay = "";
@@ -7094,6 +7142,16 @@
       const FEEDBACK_REPO = "gke-labs/kube-agents";
       // Placeholder address for private feedback until a real alias exists.
       const FEEDBACK_EMAIL = "kube-agents-feedback@google.com";
+
+      // "/feedback summary": the word after /feedback, the endpoint that
+      // returns the block chat prints for the same command, the row's tag, the
+      // line shown while it is read, and the line shown when it cannot be.
+      const FEEDBACK_SUMMARY_WORD = "summary";
+      const FEEDBACK_SUMMARY_PATH = "/api/feedback-summary";
+      const FEEDBACK_SUMMARY_TAG = "feedback summary";
+      const FEEDBACK_SUMMARY_PENDING = "Reading the usage summary\u2026";
+      const FEEDBACK_SUMMARY_UNAVAILABLE =
+        "The usage summary is not available right now.";
       // mailto: bodies past this length are copied to the clipboard instead,
       // since mail clients truncate long URLs.
       const FEEDBACK_MAILTO_MAX = 1800;
@@ -8496,6 +8554,39 @@
           if (resp.ok) lastEnvironment = data;
         } catch (e) {}
         return lastEnvironment;
+      }
+
+      // The text "/feedback summary" prints: GET /api/feedback-summary returns
+      // {text, available}, where text is the whole block with its own code
+      // fences, or the server's notice when the summary is not available. Both
+      // print as they are; a failed read prints one fixed line.
+      async function fetchFeedbackSummary() {
+        try {
+          const resp = await fetch(FEEDBACK_SUMMARY_PATH);
+          const data = await readBody(resp);
+          const text = resp.ok && data ? data.text : "";
+          if (typeof text === "string" && text.trim()) return text;
+        } catch (e) {}
+        return FEEDBACK_SUMMARY_UNAVAILABLE;
+      }
+
+      // Prints the summary as one row: the row appears at once with a
+      // placeholder and takes the summary's text in place when it arrives.
+      function postFeedbackSummary(where) {
+        const container = where === "side" ? $("side-body") : $("chat-stream");
+        const row = appendTo(
+          container,
+          "agent",
+          FEEDBACK_SUMMARY_PENDING,
+          FEEDBACK_SUMMARY_TAG,
+        );
+        markSideLocalRow(row, where);
+        return fetchFeedbackSummary().then((text) => {
+          if (!row.isConnected) return;
+          const follow = nearBottom(container);
+          replaceRowText(row, "agent", FEEDBACK_SUMMARY_PENDING, text);
+          if (follow) container.scrollTop = container.scrollHeight;
+        });
       }
 
       // ---- Active LLM Model Selector: GET /api/models & POST /api/models ----
@@ -10100,7 +10191,7 @@
         },
         {
           token: "/feedback",
-          desc: "Draft a feedback email (bug, feature, usage, question) to paste and send; /feedback form for GitHub",
+          desc: "Draft a feedback email (bug, feature, usage, question) to paste and send; /feedback summary prints the usage summary; /feedback form for GitHub",
           local: "feedback",
         },
         {
@@ -10156,6 +10247,12 @@
           return true;
         }
         if (def.local === "feedback") {
+          // Exactly the word, in any case, as chat's IsFeedbackSummaryCommand
+          // reads it; checked before the kinds, which match by prefix.
+          if (rest.toLowerCase() === FEEDBACK_SUMMARY_WORD) {
+            postFeedbackSummary(where);
+            return true;
+          }
           const words = rest.split(/\s+/).filter(Boolean);
           const first = (words[0] || "").toLowerCase();
           const kindKey = first.startsWith("feat")
@@ -10183,6 +10280,7 @@
               "- `/feedback bug <title>` — a bug report with the environment attached.\n" +
               "- `/feedback feature <title>` — a feature request.\n" +
               "- `/feedback usage` — general use and statistics (tokens, spend, incidents, skills).\n" +
+              "- `/feedback summary` — print the usage summary here: environment, usage, tools and performance, with a feedback template.\n" +
               "- `/feedback question <title>` — a question.\n" +
               "- `/feedback form` — open the form instead (email or GitHub issue); the form has a **Polish** button that asks this install's own model to fix spelling and wording.\n\n" +
               "Reports carry versions, dates and counts only: no cluster, project, namespace, workload or user names.";
@@ -10219,6 +10317,7 @@
             "- `/skills` — Open the Skills pane (used here + catalog); `$skill-name` mentions a skill in a message.\n" +
             "- `/repos` — Show the GitOps repositories the agent can open pull requests on.\n" +
             "- `/feedback bug|feature|usage|question <title>` — Draft a feedback email to copy and paste; `/feedback form` for the form or a GitHub issue.\n" +
+            "- `/feedback summary` — Print the usage summary: environment, usage, tools and performance.\n" +
             "- `/export` — Download the active thread as Markdown.\n" +
             "- `/dense` — Toggle Compact / Comfortable layout.\n" +
             "- `Cmd/Ctrl + K` — Open the Quick Jump & Artifact Command Palette.";

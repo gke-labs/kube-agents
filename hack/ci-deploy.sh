@@ -2293,17 +2293,12 @@ fi
 # no cert-manager, and admission-webhook coverage belongs to the operator's
 # own test suite rather than this smoke pipeline.
 #
-# runtimeClassName is pinned empty rather than left at the chart's default,
-# which is `gvisor`. Step 7 reaches the agent over `kubectl port-forward`, and
-# that does not work against a sandboxed pod -- the forward is set up in the
-# host-side CNI netns while the listener lives in the sandbox's own network
-# stack, so the connection is refused
-# (docs/site/src/content/docs/operator/platformagent-crd.md is canonical on
-# this; scripts/exec_tunnel.py is the relay that reaches one instead, as
-# tests/e2e does). On a pool cluster with no `gvisor` RuntimeClass the pod
-# would not schedule at all. Either way this job wants the standard runtime;
-# what the sandbox does to the agent is the release pipeline's to exercise,
-# not a smoke test's.
+# harness.experimental.shellSandbox.runtimeClassName is pinned empty rather than
+# left at the chart's default, which is `gvisor`. CI pool clusters may have no
+# `gvisor` RuntimeClass registered, in which case the operator parks the
+# PlatformAgent on Degraded (RuntimeClassNotFound) and reconciles no workloads.
+# What gVisor sandboxing does to the model-executing workloads is the release
+# pipeline's to exercise, not a smoke test's.
 STEP_START=$SECONDS
 echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Deploying the kube-agents chart ==="
 
@@ -2550,7 +2545,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set-string "litellm.vertex.serviceAccountAnnotations.iam\.gke\.io/gcp-service-account=${LITELLM_GSA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com" \
     --set "litellm.vertex.sessionAffinity.enabled=${EVAL_LITELLM_SESSION_AFFINITY}" \
     --set "litellm.vertex.sessionAffinity.slots=${EVAL_LITELLM_SESSION_AFFINITY_SLOTS}" \
-    --set "platformAgent.deployment.availability.runtimeClassName=" \
+    --set "platformAgent.harness.experimental.shellSandbox.runtimeClassName=" \
     --set "platformAgent.harness.tuning.maxInProgress=${EVAL_KANBAN_MAX_IN_PROGRESS}" \
     ${MAX_SESSIONS_HELM_SETS[@]+"${MAX_SESSIONS_HELM_SETS[@]}"} \
     ${FRONT_DOOR_HELM_SETS[@]+"${FRONT_DOOR_HELM_SETS[@]}"} \

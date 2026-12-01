@@ -3108,10 +3108,12 @@ class WorkerRun(BaseModel):
     the worker trajectory's terminal call exit status; a non-zero or unrecorded exit does not count;
     to ensure the call's exit status faithfully reflects the command, the command segment must run
     alone on its line; connectives at depth 0 such as preceding or following ``&&``, ``||``, ``|``,
-    ``;``, ``&``, or newlines, leading negation (``!``), or detaching, loop, or non-propagating
-    wrappers such as ``setsid`` without ``-w``, ``sudo -b``, ``watch``, ``xargs``, ``flock``, or ``time``,
-    do not credit exit; lone assignment command substitutions propagate exit status when the inner
-    command runs alone; a required run with ``succeeded: true`` and no worker trajectory to read is
+    ``;``, ``&``, or newlines, and leading negation (``!``) or ``time``, do not credit exit; only the
+    exec wrappers on ``_CREDIT_WRAPPERS`` (``sudo``, ``env``, ``timeout``, ``nohup``, ``exec``), plus
+    ``bash -c 'C'`` and ``(C)``, may keep credit, and ``sudo -b`` or a wrapper's ``--help`` or ``--version``
+    (spelled out) does not;
+    every other wrapper (``watch``, ``nice``, ``setsid``, ``command``, ``chroot`` ...) gives none;
+    lone assignment command substitutions propagate exit status when the inner command runs alone; a required run with ``succeeded: true`` and no worker trajectory to read is
     not credited)."""
 
     model_config = ConfigDict(extra="forbid")
@@ -3248,11 +3250,22 @@ def _has_leading_negation(seg: list[str]) -> bool:
     return False
 
 
+#: The exec wrappers that may keep a ``succeeded: true`` run's credit, decided on #3348
+#: (issuecomment-6445149937) and closed in #4184: the collector's exit status comes back through
+#: them. ``bash -c 'C'`` and ``(C)``, the other two decided wrappers, are read where the shell
+#: string and the parentheses are. Any other wrapper (``watch``, ``nice``, ``setsid``,
+#: ``command``, ``chroot`` ...) gives no credit, though detection still reads through it
+#: (``_SHELL_EXEC_WRAPPERS`` in shell_words.py).
+_CREDIT_WRAPPERS = frozenset(("sudo", "env", "timeout", "nohup", "exec"))
+
+
 def _has_detaching_wrapper(seg: list[str]) -> bool:
-    """True if seg invokes an exec wrapper with options that detach the process
-    or do not guarantee exit propagation (see :class:`WorkerRun` for wrapper and operator rules)."""
+    """True if seg runs its command behind an exec wrapper that gives no credit: one off
+    ``_CREDIT_WRAPPERS``, or one on it whose options detach the command or print instead of
+    running it (``sudo -b``, ``--help`` or ``--version`` spelled out). See :class:`WorkerRun` for the
+    operator rules."""
     wrappers, _ = _scan_command_prefix(seg)
-    return any(detaches for _, _, detaches in wrappers)
+    return any(detaches or os.path.basename(name) not in _CREDIT_WRAPPERS for name, _, detaches in wrappers)
 
 
 def _shell_argvs_with_exit_propagation(
@@ -3264,8 +3277,8 @@ def _shell_argvs_with_exit_propagation(
     """Like :func:`_shell_argvs`, but pairs each argv with a boolean indicating whether the
     shell line's final exit code faithfully reflects this segment's success or failure.
     See :class:`WorkerRun` (``succeeded``) for the exit propagation and operator rules.
-    Redirects (``>``, ``2>&1``), environment assignments (``NAME=val``), non-detaching wrappers,
-    transparent subshell parens ``(cmd)``, and lone command substitutions ``VAR=$(cmd)`` where the
+    Redirects (``>``, ``2>&1``), environment assignments (``NAME=val``), a wrapper on
+    ``_CREDIT_WRAPPERS`` without a detaching option, ``bash -c 'C'``, transparent subshell parens ``(cmd)``, and lone command substitutions ``VAR=$(cmd)`` where the
     inner command runs alone propagate exit status. A line whose command lines nest deeper than
     ``_MAX_COMMAND_LINE_NESTING`` levels, or need more reading than the line's budget, raises
     :class:`ShellReadLimitError`; ``_nesting`` and ``_budget`` are the reader's own."""

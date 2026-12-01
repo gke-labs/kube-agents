@@ -9101,6 +9101,27 @@ class CommandExecutorTest(unittest.TestCase):
         )
         self.assertNotIn("GKE_PROJECT_ID", executor.environment)
 
+    def test_bootstrap_refuses_a_harness_value_that_is_not_a_gcp_name(self):
+        from unittest import mock
+
+        for name, too_long in (("GKE_PROJECT_ID", "a" * 129), ("GKE_CLUSTER_NAME", "a" * 64), ("GKE_LOCATION", "a" * 64)):
+            for value in ("--flags-file=/x", "-x", "Upper", "a b", "-x:proj", too_long):
+                with self.subTest(name=name, value=value), mock.patch.dict("os.environ", {name: value}):
+                    marker = Path(self.temp_dir.name) / "home" / "ran"
+                    with self.assertRaisesRegex(RuntimeError, f"{name} is not a valid GCP resource name") as raised:
+                        self.executor().bootstrap('touch "$HOME/ran"')
+                    self.assertNotIn(value, str(raised.exception))
+                    self.assertFalse(marker.exists(), "the bootstrap ran past a refused value")
+        with mock.patch.dict(
+            "os.environ",
+            {"GKE_PROJECT_ID": "my-project-1", "GKE_CLUSTER_NAME": "c1", "GKE_LOCATION": "us-central1-a"},
+        ):
+            self.executor().bootstrap('touch "$HOME/ran"')
+        self.assertTrue((Path(self.temp_dir.name) / "home" / "ran").exists())
+        # A domain-scoped project ID is a project ID.
+        with mock.patch.dict("os.environ", {"GKE_PROJECT_ID": "example.com:my-project"}):
+            self.executor().bootstrap("true")
+
     def test_bootstrap_failure_does_not_return_command_output(self):
         with self.assertRaisesRegex(RuntimeError, "exit code 9") as raised:
             self.executor().bootstrap("printf secret >&2; exit 9")
