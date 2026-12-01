@@ -728,21 +728,6 @@ DR_QUOTA_STAGING_ADVICE = (
     "region before changing any production node pool or ComputeClass."
 )
 DR_QUOTA_CAPACITY_SEPARATION_NOTE = "Quota is separate from live capacity."
-# Regional GPU quota metrics reported by `gcloud compute regions describe`.
-DR_ACCELERATOR_QUOTA_METRICS = {
-    "nvidia-l4": "NVIDIA_L4_GPUS",
-    "nvidia-tesla-t4": "NVIDIA_T4_GPUS",
-    "nvidia-tesla-a100": "NVIDIA_A100_GPUS",
-    "nvidia-a100-80gb": "NVIDIA_A100_80GB_GPUS",
-    "nvidia-h100-80gb": "NVIDIA_H100_GPUS",
-    "nvidia-h100-mega-80gb": "NVIDIA_H100_MEGA_GPUS",
-    "nvidia-h200-141gb": "NVIDIA_H200_GPUS",
-    "nvidia-b200": "NVIDIA_B200_GPUS",
-    "nvidia-rtx-pro-6000": "NVIDIA_RTX_PRO_6000_GPUS",
-    "nvidia-tesla-v100": "NVIDIA_V100_GPUS",
-    "nvidia-tesla-p100": "NVIDIA_P100_GPUS",
-    "nvidia-tesla-p4": "NVIDIA_P4_GPUS",
-}
 # Ordered candidate replacement families when a primary family is absent or
 # quota-blocked in a DR region (filtered to families offered in the DR region
 # when machine-type listings are available).
@@ -761,24 +746,6 @@ DR_MACHINE_FAMILY_ALTERNATIVES = {
     "g2": ("a2", "a3"),
     "a2": ("g2", "a3"),
     "a3": ("a2", "g2"),
-}
-# Predefined vCPU counts for accelerator shapes whose names omit the core count.
-DR_PREDEFINED_VCPUS = {
-    "a2-highgpu-1g": 12,
-    "a2-highgpu-2g": 24,
-    "a2-highgpu-4g": 48,
-    "a2-highgpu-8g": 96,
-    "a2-megagpu-16g": 96,
-    "a2-ultragpu-1g": 12,
-    "a2-ultragpu-2g": 24,
-    "a2-ultragpu-4g": 48,
-    "a2-ultragpu-8g": 96,
-    "a3-highgpu-1g": 26,
-    "a3-highgpu-2g": 52,
-    "a3-highgpu-4g": 104,
-    "a3-highgpu-8g": 208,
-    "a3-megagpu-8g": 208,
-    "a3-ultragpu-8g": 224,
 }
 # Implied attached accelerators for fixed-GPU GCE machine families when a node
 # pool listing omits `config.accelerators`.
@@ -918,8 +885,18 @@ region_of = collector_run.region_of
 region_quotas_argv = collector_run.region_quotas_argv
 fetch_region_quotas = collector_run.fetch_region_quotas
 QUOTAS_FIELD = collector_run.REGION_QUOTAS_FIELD
+GPU_QUOTA_METRICS = collector_run.GPU_QUOTA_METRICS
+index_region_quotas = collector_run.index_region_quotas
+machine_type_vcpus = collector_run.machine_type_vcpus
+format_quota_number = collector_run._format_quota_number
 select_cpu_quota_metric = collector_run._select_cpu_quota_metric
 select_quota_metric = collector_run._select_quota_metric
+# Regional GPU quota metrics reported by `gcloud compute regions describe`
+# (extends the shared table in `collector_run.GPU_QUOTA_METRICS`).
+DR_ACCELERATOR_QUOTA_METRICS = {
+    **GPU_QUOTA_METRICS,
+    "nvidia-rtx-pro-6000": "NVIDIA_RTX_PRO_6000_GPUS",
+}
 TIMEOUT_RC = collector_run.TIMEOUT_RC
 paged_dump = collector_run.paged_dump
 paged_command_text = collector_run.paged_command_text
@@ -2529,15 +2506,7 @@ def _dr_meta_value(metadata_map: dict[str, str], keys: Sequence[str]) -> str:
 
 def _dr_machine_type_vcpus(machine_type: str) -> int | None:
     """vCPU count for a GCE machine type, covering standard, custom, and GPU shapes."""
-    from fleet_waste import _machine_type_vcpus as shared_vcpus  # noqa: PLC0415
-
-    normalized = (machine_type or "").strip().lower()
-    if not normalized:
-        return None
-    parsed = shared_vcpus(normalized)
-    if parsed is not None:
-        return parsed
-    return DR_PREDEFINED_VCPUS.get(normalized)
+    return machine_type_vcpus(machine_type)
 
 
 def _dr_is_custom_machine_type(machine_type: str) -> bool:
@@ -2612,19 +2581,12 @@ def _dr_offered_shapes(
 
 
 def _dr_quota_index(dr_quotas: Sequence[dict]) -> dict[str, tuple[float, float, float]]:
-    """`{metric: (limit, usage, headroom)}` for numeric quotas in a region describe."""
-    index: dict[str, tuple[float, float, float]] = {}
-    for entry in dr_quotas:
-        if not isinstance(entry, dict):
-            continue
-        metric = str(entry.get("metric") or "").strip().upper()
-        limit = entry.get("limit")
-        usage = entry.get("usage", 0)
-        if not metric or not isinstance(limit, (int, float)) or not isinstance(usage, (int, float)):
-            continue
-        headroom = max(0.0, float(limit) - float(usage))
-        index[metric] = (float(limit), float(usage), headroom)
-    return index
+    """`{metric: (limit, usage, headroom)}` for finite numeric quotas in a region describe."""
+    indexed = index_region_quotas(list(dr_quotas))
+    return {
+        metric.upper(): (limit, usage, max(0.0, limit - usage))
+        for metric, (limit, usage) in indexed.items()
+    }
 
 
 def _dr_select_alternatives(
@@ -2707,6 +2669,11 @@ def parse_knowledge_dr_pairs(knowledge_dir: Path | str | None) -> list[dict]:
 
 def _dr_cluster_region(cluster: dict) -> str:
     return region_of(str(cluster.get("region") or cluster.get("location") or "")).strip()
+
+
+def _dr_cluster_is_secondary(cluster: dict) -> bool:
+    """Whether a cluster's DR role label marks it as a standby/DR target rather than a primary."""
+    return _dr_meta_value(_dr_cluster_metadata(cluster), DR_ROLE_LABEL_KEYS).lower() in DR_SECONDARY_ROLE_VALUES
 
 
 def _dr_cluster_match(cluster: dict, name: str, project: str = "") -> bool:
@@ -2844,6 +2811,7 @@ def resolve_dr_pairs(
                 if decl.get("primary_cluster")
                 else (
                     _dr_cluster_region(c) == region_of(decl.get("primary_region", "")).strip()
+                    and not _dr_cluster_is_secondary(c)
                     and (not decl.get("project") or str(c.get("project") or "") == decl.get("project"))
                 )
             )
@@ -2885,7 +2853,7 @@ def resolve_dr_pairs(
     if dr_region:
         target_dr = region_of(dr_region).strip()
         for cluster in cluster_list:
-            if _dr_cluster_region(cluster) == target_dr:
+            if _dr_cluster_region(cluster) == target_dr or _dr_cluster_is_secondary(cluster):
                 continue
             add_pair(
                 cluster,
@@ -2905,19 +2873,22 @@ def _dr_pool_excluded(pool: dict) -> bool:
     return pool_labels.get(OPT_OUT_LABEL) == OPT_OUT_VALUE or is_non_production(pool_name, pool_labels)
 
 
-def _dr_pool_shape_key(pool: dict) -> tuple[str, tuple[tuple[str, int], ...]]:
-    """Key a node pool by `(machine_type, sorted_accelerators)` so CPU-only
-    standby nodes cannot cancel out attached-GPU failover demand."""
-    machine_type = str((pool.get("config") or {}).get("machineType") or "").strip().lower()
-    return machine_type, tuple(sorted(_dr_pool_accelerators(pool)))
+def _dr_pool_shape_key(pool: dict) -> tuple[str, tuple[tuple[str, int], ...], bool]:
+    """Key a node pool by `(machine_type, sorted_accelerators, preemptible)` so
+    CPU-only or Spot/preemptible standby nodes cannot cancel out attached-GPU
+    or on-demand failover demand."""
+    config = pool.get("config") or {}
+    machine_type = str(config.get("machineType") or "").strip().lower()
+    preemptible = bool(config.get("spot")) or bool(config.get("preemptible"))
+    return machine_type, tuple(sorted(_dr_pool_accelerators(pool))), preemptible
 
 
 def _dr_existing_shape_nodes(
     dr_cluster: dict | None,
     dr_live_node_counts: dict[str, int] | None = None,
-) -> dict[tuple[str, tuple[tuple[str, int], ...]], int]:
-    """Existing production DR node counts keyed by `(machine_type, sorted_accelerators)`."""
-    counts: dict[tuple[str, tuple[tuple[str, int], ...]], int] = {}
+) -> dict[tuple[str, tuple[tuple[str, int], ...], bool], int]:
+    """Existing production DR node counts keyed by `(machine_type, sorted_accelerators, preemptible)`."""
+    counts: dict[tuple[str, tuple[tuple[str, int], ...], bool], int] = {}
     if not isinstance(dr_cluster, dict):
         return counts
     for pool in dr_cluster.get("node_pools") or dr_cluster.get("nodePools") or []:
@@ -2931,7 +2902,7 @@ def _dr_existing_shape_nodes(
 
 
 def _dr_format_number(value: float) -> str:
-    return str(int(value)) if float(value).is_integer() else f"{value:.1f}"
+    return format_quota_number(value)
 
 
 def check_dr_region_capacity_gap(
@@ -3257,14 +3228,7 @@ def _dr_machine_types_argv(project: str, dr_region: str) -> list[str]:
 
 
 def _dr_regions_describe_argv(project: str, dr_region: str) -> list[str]:
-    return [
-        *DR_REGIONS_DESCRIBE_ARGV,
-        dr_region,
-        "--project",
-        project,
-        "--format",
-        f"json({QUOTAS_FIELD})",
-    ]
+    return region_quotas_argv(project, dr_region)
 
 
 def collect_dr_region_parity(
@@ -5101,9 +5065,14 @@ def collect_fleet(
         if shared_note:
             log(f"{KUBECONFIG_DIR}: {shared_note}")
 
-    knowledge_pairs = parse_knowledge_dr_pairs(knowledge_dir)
+    dr_parity_requested = bool(
+        (dr_region and dr_region.strip())
+        or (knowledge_dir is not None and str(knowledge_dir).strip())
+    )
+    knowledge_pairs = parse_knowledge_dr_pairs(knowledge_dir) if dr_parity_requested else []
     dr_parity_active = bool(
-        resolve_dr_pairs(
+        dr_parity_requested
+        and resolve_dr_pairs(
             [*clusters, *not_running_dr_clusters],
             dr_region=dr_region,
             primary_region=primary_region,

@@ -808,6 +808,7 @@ class DrRegionMachineFamilyCapacitySkillTest(unittest.TestCase):
             "--primary-region",
             "--knowledge-dir",
             "--fixture-file",
+            "Unattended daily stockout-prevention sweeps pass neither flag",
             "dr_pairs",
             "gcloud compute machine-types list",
             "zone ~ ^<dr-region>- AND deprecated.state!=OBSOLETE",
@@ -834,8 +835,10 @@ class DrRegionMachineFamilyCapacitySkillTest(unittest.TestCase):
         section = sop.split("#### 3.7 ")[1].split("#### 3.8 ")[0]
         for expected in (
             "DR regional parity pre-check",
+            "activates in `fleet_stockout.py` only when an operator explicitly passes",
             "--dr-region",
             "--knowledge-dir",
+            "unattended daily sweeps pass none of these flags",
             "dr_pairs",
             "gcloud compute machine-types list",
             "deprecated.state!=OBSOLETE",

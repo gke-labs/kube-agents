@@ -6227,7 +6227,9 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("error", json.loads(buf.getvalue()))
 
-    def test_collect_fleet_attaches_dr_parity_when_paired_and_omits_when_unpaired(self):
+    def test_collect_fleet_attaches_dr_parity_only_when_explicitly_enabled(self):
+        dr_gcloud_calls: list[list[str]] = []
+
         def make_run(cluster_labels: dict):
             cluster_item = {
                 "name": "prod-primary",
@@ -6272,8 +6274,11 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
                 if argv[:4] == ["gcloud", "compute", "reservations", "list"]:
                     return run_of(0, "[]")
                 if argv[:4] == list(fs.DR_MACHINE_TYPES_ARGV):
+                    dr_gcloud_calls.append(list(argv))
                     return run_of(0, json.dumps([{"name": "n4-standard-8", "zone": "europe-west9-a"}]))
                 if argv[:4] == list(fs.DR_REGIONS_DESCRIBE_ARGV):
+                    if "europe-west9" in argv:
+                        dr_gcloud_calls.append(list(argv))
                     return run_of(0, json.dumps({"quotas": [{"metric": "CPUS", "limit": 200.0, "usage": 10.0}]}))
                 return run_of(1, "", f"unexpected: {cmd}")
 
@@ -6284,7 +6289,24 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
             self.assertNotIn(fs.DR_PARITY_REPORT_KEY, unpaired)
             self.assertNotIn(fs.DR_CLUSTER_SNAPSHOT_KEY, json.dumps(unpaired))
 
-            paired = fs.collect_fleet("acme", run=make_run({"dr-region": "europe-west9"}))
+            # Unattended daily audit path: cluster dr-* labels alone must NOT activate
+            # DR parity when neither --dr-region nor --knowledge-dir is passed.
+            dr_gcloud_calls.clear()
+            labelled_without_flag = fs.collect_fleet(
+                "acme",
+                run=make_run({"dr-region": "europe-west9", "dr-role": "primary", "dr-pair": "payments"}),
+            )
+            self.assertNotIn(fs.DR_PARITY_REPORT_KEY, labelled_without_flag)
+            self.assertNotIn(fs.DR_CLUSTER_SNAPSHOT_KEY, json.dumps(labelled_without_flag))
+            self.assertEqual(dr_gcloud_calls, [])
+
+            # Explicit --dr-region activates DR parity cleanly.
+            dr_gcloud_calls.clear()
+            paired = fs.collect_fleet(
+                "acme",
+                run=make_run({"dr-region": "europe-west9"}),
+                dr_region="europe-west9",
+            )
             self.assertIn(fs.DR_PARITY_REPORT_KEY, paired)
             self.assertNotIn(fs.DR_CLUSTER_SNAPSHOT_KEY, json.dumps(paired))
             parity = paired[fs.DR_PARITY_REPORT_KEY]
@@ -6293,6 +6315,24 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
             self.assertEqual(parity["findings"][0]["primary_node_count"], 6)
             self.assertEqual(parity["findings"][0]["cause"], fs.DR_CAUSE_CAPACITY)
             self.assertEqual(parity["findings"][0]["recommended_alternatives"], ["n4"])
+            self.assertTrue(dr_gcloud_calls)
+
+            # Explicit --knowledge-dir also activates DR parity cleanly.
+            knowledge_dir = Path(tmp) / "knowledge"
+            knowledge_dir.mkdir()
+            (knowledge_dir / "dr.md").write_text(
+                "---\ndr_pairs:\n  - primary_cluster: prod-primary\n    dr_region: europe-west9\n---\n",
+                encoding="utf-8",
+            )
+            dr_gcloud_calls.clear()
+            paired_knowledge = fs.collect_fleet(
+                "acme",
+                run=make_run({}),
+                knowledge_dir=knowledge_dir,
+            )
+            self.assertIn(fs.DR_PARITY_REPORT_KEY, paired_knowledge)
+            self.assertEqual(len(paired_knowledge[fs.DR_PARITY_REPORT_KEY]["findings"]), 1)
+            self.assertTrue(dr_gcloud_calls)
 
     def test_authoritative_live_node_counts_treat_absent_pool_as_zero(self):
         pool = {"name": "scaled-to-zero", "initialNodeCount": 5, "config": {"machineType": "n2d-standard-8"}}
@@ -6731,7 +6771,7 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
                 {"name": "prod-standby-n4", "currentNodeCount": 1, "config": {"machineType": "n4-standard-8"}},
             ],
         )
-        self.assertEqual(fs._dr_existing_shape_nodes(dr_mixed), {("n4-standard-8", ()): 1})
+        self.assertEqual(fs._dr_existing_shape_nodes(dr_mixed), {("n4-standard-8", (), False): 1})
 
         dr_types = [{"name": "n4-standard-8", "zone": "us-east4-a", "guestCpus": 8}]
         dr_quotas = [{"metric": "N4_CPUS", "limit": 16.0, "usage": 0.0}]
@@ -6982,7 +7022,17 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
         }
 
         with TemporaryDirectory() as tmp, patch.object(fs, "KUBECONFIG_DIR", Path(tmp)), patch.object(fs, "paged_dump", _shared_run_tests.cr.paged_dump):
-            manifest = fs.collect_fleet("acme", run=make_run([running_primary, degraded_standby]))
+            # Without explicit --dr-region or --knowledge-dir, non-running metadata is still
+            # stripped cleanly and dr_region_parity stays inactive.
+            unrequested = fs.collect_fleet("acme", run=make_run([running_primary, degraded_standby]))
+            self.assertNotIn(fs.DR_PARITY_REPORT_KEY, unrequested)
+            self.assertNotIn(fs.DR_NOT_RUNNING_CLUSTER_KEY, json.dumps(unrequested))
+
+            manifest = fs.collect_fleet(
+                "acme",
+                run=make_run([running_primary, degraded_standby]),
+                dr_region="europe-west9",
+            )
             self.assertIn(fs.DR_PARITY_REPORT_KEY, manifest)
             self.assertNotIn(fs.DR_NOT_RUNNING_CLUSTER_KEY, json.dumps(manifest))
             parity = manifest[fs.DR_PARITY_REPORT_KEY]
@@ -6993,7 +7043,11 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
                 parity["limitations"],
             )
 
-            manifest_standby_label = fs.collect_fleet("acme", run=make_run([unlabelled_primary, provisioning_standby]))
+            manifest_standby_label = fs.collect_fleet(
+                "acme",
+                run=make_run([unlabelled_primary, provisioning_standby]),
+                dr_region="europe-west9",
+            )
             self.assertIn(fs.DR_PARITY_REPORT_KEY, manifest_standby_label)
             self.assertNotIn(fs.DR_NOT_RUNNING_CLUSTER_KEY, json.dumps(manifest_standby_label))
             parity_standby = manifest_standby_label[fs.DR_PARITY_REPORT_KEY]
@@ -7002,7 +7056,11 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
                 parity_standby["limitations"],
             )
 
-            manifest_sick_primary = fs.collect_fleet("acme", run=make_run([unlabelled_primary, degraded_primary]))
+            manifest_sick_primary = fs.collect_fleet(
+                "acme",
+                run=make_run([unlabelled_primary, degraded_primary]),
+                dr_region="europe-west9",
+            )
             self.assertIn(fs.DR_PARITY_REPORT_KEY, manifest_sick_primary)
             parity_sick = manifest_sick_primary[fs.DR_PARITY_REPORT_KEY]
             self.assertEqual(len(parity_sick["unevaluated"]), 1)
@@ -7026,6 +7084,74 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
         self.assertEqual(len(pairs), 1)
         self.assertEqual(pairs[0]["primary_cluster"], "prod-a")
         self.assertEqual(pairs[0]["dr_region"], "europe-west9")
+
+    def test_spot_standby_nodes_do_not_offset_ondemand_primary_demand(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [{"name": "ondemand-n4", "currentNodeCount": 10, "config": {"machineType": "n4-standard-8"}}],
+        )
+        dr_cluster = self._cluster(
+            "prod-dr",
+            "europe-west9",
+            [{"name": "spot-standby-n4", "currentNodeCount": 10, "config": {"machineType": "n4-standard-8", "spot": True}}],
+        )
+        dr_mt = [{"name": "n4-standard-8", "zone": "europe-west9-a", "guestCpus": 8}]
+        dr_quotas = [{"metric": "N4_CPUS", "limit": 16.0, "usage": 0.0}]
+        findings = fs.check_dr_region_capacity_gap(primary, "europe-west9", dr_mt, dr_quotas, dr_cluster=dr_cluster)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["cause"], fs.DR_CAUSE_QUOTA)
+        self.assertEqual(findings[0]["dr_existing_node_count"], 0)
+        self.assertEqual(findings[0]["additional_nodes_needed"], 10)
+
+    def test_resolve_dr_pairs_skips_secondary_clusters_for_cli_and_region_knowledge_rules(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [],
+            labels={"dr-role": "primary", "dr-pair": "payments"},
+        )
+        standby = self._cluster(
+            "prod-dr",
+            "us-east4",
+            [],
+            labels={"dr-role": "dr", "dr-pair": "payments"},
+        )
+        pairs = fs.resolve_dr_pairs([primary, standby], dr_region="europe-west9")
+        primary_names = [p["primary_cluster"]["name"] for p in pairs]
+        self.assertNotIn("prod-dr", primary_names)
+        self.assertIn("prod-primary", primary_names)
+
+        region_pairs = fs.resolve_dr_pairs(
+            [primary, standby],
+            knowledge_pairs=[{"primary_region": "us-east4", "dr_region": "europe-west9", "source": "dr.md"}],
+        )
+        self.assertNotIn("prod-dr", [p["primary_cluster"]["name"] for p in region_pairs])
+        self.assertNotIn("europe-west9", [p["dr_region"] for p in region_pairs])
+
+    def test_dr_quota_index_handles_null_usage_and_rejects_bool_and_non_finite(self):
+        idx = fs._dr_quota_index(
+            [
+                {"metric": "N4_CPUS", "limit": 16.0, "usage": None},
+                {"metric": "BAD_BOOL", "limit": True, "usage": 0},
+                {"metric": "BAD_INF", "limit": float("inf"), "usage": 0.0},
+            ]
+        )
+        self.assertEqual(idx, {"N4_CPUS": (16.0, 0.0, 16.0)})
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [{"name": "n4-pool", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}}],
+        )
+        dr_mt = [{"name": "n4-standard-8", "zone": "europe-west9-a", "guestCpus": 8}]
+        findings = fs.check_dr_region_capacity_gap(
+            primary,
+            "europe-west9",
+            dr_mt,
+            [{"metric": "N4_CPUS", "limit": 16.0, "usage": None}],
+        )
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["cause"], fs.DR_CAUSE_QUOTA)
 
 
 if __name__ == "__main__":

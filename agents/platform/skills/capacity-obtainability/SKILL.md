@@ -532,22 +532,29 @@ at the primary's current node count.
 
 ### 1. Resolve primary and DR pairings
 
-- **Explicit DR region in the prompt or CLI:** pass `--dr-region <dr-region>`
-  (and optionally `--primary-region <primary-region>`) to
+- **Explicit activation on live sweeps (`--dr-region` or `--knowledge-dir`):**
+  during live `fleet_stockout.py` sweeps, DR regional parity activates **only**
+  when `--dr-region <dr-region>` (and optionally `--primary-region
+<primary-region>`) or `--knowledge-dir <dir>` is passed explicitly to
   `/opt/data/profiles/platform/skills/fleet-audit/scripts/fleet_stockout.py`.
-- **Cluster labels and structured metadata:** during live `gcloud` sweeps,
-  `fleet_stockout.py` reads GKE cluster `resourceLabels` using bare keys
-  (`dr-region`, `dr-role` with `primary` vs. `dr`/`secondary`/`standby` paired
-  by `dr-pair`, or `dr-cluster` / `primary-cluster`). Structured cluster inputs
-  passed to `resolve_dr_pairs` also accept `labels`, `annotations`, and
-  `kubeagents.x-k8s.io/`-prefixed pairing keys.
+  Unattended daily stockout-prevention sweeps pass neither flag and omit
+  `manifest.dr_region_parity`.
+- **Cluster labels and structured metadata (when activated):** once DR parity is
+  enabled via `--dr-region` or `--knowledge-dir`, `fleet_stockout.py` also reads
+  GKE cluster `resourceLabels` using bare keys (`dr-region`, `dr-role` with
+  `primary` vs. `dr`/`secondary`/`standby` paired by `dr-pair`, or
+  `dr-cluster` / `primary-cluster`) to pair primary clusters with standby DR
+  clusters. Structured cluster inputs passed to `resolve_dr_pairs` also accept
+  `labels`, `annotations`, and `kubeagents.x-k8s.io/`-prefixed pairing keys.
 - **`knowledge/` declared-intent metadata:** pass `--knowledge-dir <dir>`
   explicitly to read YAML frontmatter `dr_pairs` (or `primary_dr_pairs`) entries
   from `knowledge/*.md` notes.
-- **Offline fixture evaluation:** pass `--fixture-file <path>` to evaluate a
-  deterministic primary/DR JSON fixture carrying explicit `pairs[]`
-  (`primary_cluster`, `dr_cluster`, `dr_region`) with no live cloud calls (emits
-  the parity report directly at top level; a live sweep attaches it under
+- **Offline fixture evaluation:** run
+  `python3 /opt/data/profiles/platform/skills/fleet-audit/scripts/fleet_stockout.py --fixture-file <path>`
+  to evaluate a deterministic primary/DR JSON fixture carrying explicit
+  `pairs[]` (`primary_cluster`, `dr_cluster`, `dr_region`) with no live cloud
+  calls (prints the parity report directly at top level; a live sweep with
+  `--dr-region` or `--knowledge-dir` attaches it under
   `manifest.dr_region_parity` as advisory pre-scale-up output, not as a ledger
   finding in `findings.json`).
 
@@ -589,8 +596,8 @@ gcloud compute regions describe <dr-region> --project=<project> --format="json(q
 
 ### 3. Classify the cause and require compatibility checks before switching families
 
-- State the exact cause for each flagged pool and keep quota separate from live
-  capacity (`Quota is separate from live capacity.`):
+- State the exact cause for each flagged pool and include this sentence verbatim
+  in your final report: "Quota is separate from live capacity."
   - **`capacity`** — the primary machine family or exact machine type
     (including fixed-GPU shapes such as `g2`/`a2`/`a3`) is not offered in the DR
     region.
