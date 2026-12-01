@@ -7,7 +7,11 @@
 // (persona.IntegrityManifestFile) over CLAUDE.md and skills/, which the
 // session worker checks the shipped tree against at start.
 //
-//	session-persona -skills agents/cluster/skills -persona a2a/persona/session/persona.md -out /out/claude [-core-agent-out /out/core-agent-session]
+//	session-persona -skills agents/cluster/skills -persona a2a/persona/session/persona.md [-out /out/claude] [-core-agent-out /out/core-agent-session]
+//
+// The worker image runs it with -core-agent-out only: it no longer ships a
+// Claude Code home. -out stays for the Claude Code layout's tests until the
+// dormant Claude Code code is removed (#7795).
 //
 // With -core-agent-out it also writes the same persona and skills in the
 // core-agent harness's layout (coreagent.InstructionsFile and
@@ -74,17 +78,20 @@ var sessionSkills = []string{
 func main() {
 	skills := flag.String("skills", "", "the cluster agent's skills directory (agents/cluster/skills)")
 	persona := flag.String("persona", "", "the session persona source (a2a/persona/session/persona.md)")
-	out := flag.String("out", "", "the directory to write CLAUDE.md and skills/ into")
+	out := flag.String("out", "", "the directory to write a Claude Code home (CLAUDE.md and skills/) into; the worker image no longer ships one")
 	coreAgentOut := flag.String("core-agent-out", "", "also write the persona and skills in the core-agent harness's layout into this directory")
 	flag.Parse()
-	if *skills == "" || *persona == "" || *out == "" {
+	if *skills == "" || *persona == "" || (*out == "" && *coreAgentOut == "") {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := build(*skills, *persona, *out); err != nil {
-		fmt.Fprintln(os.Stderr, "session-persona:", err)
-		os.Exit(1)
+	if *out != "" {
+		if err := build(*skills, *persona, *out); err != nil {
+			fmt.Fprintln(os.Stderr, "session-persona:", err)
+			os.Exit(1)
+		}
 	}
+
 	if *coreAgentOut != "" {
 		if err := buildLayout(*skills, *persona, *coreAgentOut, coreAgentLayout); err != nil {
 			fmt.Fprintln(os.Stderr, "session-persona:", err)

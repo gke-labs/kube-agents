@@ -10,7 +10,6 @@ import (
 
 	"sigs.k8s.io/yaml"
 
-	personafmt "github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
 
 // The real sources, relative to this package: the tests build the shipped
@@ -26,6 +25,8 @@ const (
 	repoDockerfile        = "../../Dockerfile.worker"
 	harnessHomeEnv        = "CLAUDE_CONFIG_DIR"
 	buildOutFlag          = "-out"
+	coreAgentOutFlag      = "-core-agent-out"
+	coreAgentSessionDir   = "/usr/share/kube-agents/persona/session"
 	sessionToolPath       = "./cmd/session-persona"
 )
 
@@ -371,49 +372,40 @@ func TestPersonaNamesTheShippedSkillsAndNoFiles(t *testing.T) {
 	})
 }
 
-// The image builds the tree with this tool and copies it to the directory
-// Claude Code reads, which the Dockerfile names as CLAUDE_CONFIG_DIR. Read
-// from the Dockerfile itself; every extraction must find something.
-func TestWorkerImageShipsTheTreeWhereTheHarnessReadsIt(t *testing.T) {
+// The image builds core-agent's session tree with this tool and ships it
+// read-only where the worker passes --persona-dir on a session pod. It no
+// longer builds or ships a Claude Code home. Read from the Dockerfile
+// itself; every extraction must find something.
+func TestWorkerImageShipsTheCoreAgentTreeAndNoClaudeHome(t *testing.T) {
 	raw, err := os.ReadFile(repoDockerfile)
 	if err != nil {
 		t.Fatal(err)
 	}
 	df := string(raw)
 
-	home := regexp.MustCompile(harnessHomeEnv + `=(\S+)`).FindStringSubmatch(df)
-	if home == nil {
-		t.Fatalf("Dockerfile sets no %s", harnessHomeEnv)
-	}
-	run := regexp.MustCompile(`RUN go run ` + regexp.QuoteMeta(sessionToolPath) + `\s.*` + buildOutFlag + `\s+(\S+)`).FindStringSubmatch(df)
+	// The RUN line may continue onto the next with a trailing backslash.
+	run := regexp.MustCompile(`RUN go run ` + regexp.QuoteMeta(sessionToolPath) + `\s(?:[^\n]|\\\n)*?` + coreAgentOutFlag + `\s+(\S+)`).FindStringSubmatch(df)
 	if run == nil {
-		t.Fatalf("Dockerfile does not run %s with %s", sessionToolPath, buildOutFlag)
+		t.Fatalf("Dockerfile does not run %s with %s", sessionToolPath, coreAgentOutFlag)
 	}
 	if !strings.Contains(df, "COPY agents/cluster/skills/ ") {
 		t.Error("Dockerfile does not copy agents/cluster/skills into the build stage")
 	}
-	for _, want := range []string{
-		"COPY --from=build " + run[1] + "/" + personaFile + " " + home[1] + "/" + personaFile,
-		"COPY --from=build " + run[1] + "/" + skillsDir + "/ " + home[1] + "/" + skillsDir + "/",
-		"COPY --from=build " + run[1] + "/" + personafmt.IntegrityManifestFile + " " + home[1] + "/" + personafmt.IntegrityManifestFile,
-	} {
-		if !strings.Contains(df, want) {
-			t.Errorf("Dockerfile lacks %q", want)
-		}
+	copyLine := "COPY --from=build " + run[1] + "/ " + coreAgentSessionDir + "/"
+	if !strings.Contains(df, copyLine) {
+		t.Errorf("Dockerfile lacks %q", copyLine)
 	}
-	// After the chown, so the copies stay root-owned, and nothing after
-	// them hands the tree back to the harness's user.
-	chown := strings.Index(df, "chown -R node:node /home/node")
-	copied := strings.Index(df, "COPY --from=build "+run[1])
-	if chown < 0 || copied < 0 {
-		t.Fatalf("chown at %d, persona COPY at %d; both must exist", chown, copied)
+	if !strings.Contains(df, "RUN chmod -R a-w "+coreAgentSessionDir) {
+		t.Errorf("Dockerfile does not clear the write bits on %s", coreAgentSessionDir)
 	}
-	if chown > copied {
-		t.Error("the persona is copied before the chown, so the harness would own it")
-	}
-	for _, l := range strings.Split(df[copied:], "\n") {
-		if regexp.MustCompile(`chown|chmod`).MatchString(l) && regexp.MustCompile(`/home/node|\.claude|--chown`).MatchString(l) {
-			t.Errorf("after the persona COPY, %q changes who can write the harness home", strings.TrimSpace(l))
+	for _, gone := range []string{harnessHomeEnv, ".claude", " " + buildOutFlag + " "} {
+		for _, l := range strings.Split(df, "\n") {
+			if strings.HasPrefix(strings.TrimSpace(l), "#") {
+				continue
+			}
+			if strings.Contains(l, gone) {
+				t.Errorf("Dockerfile still builds or ships the Claude Code home (%q): %q", gone, strings.TrimSpace(l))
+			}
 		}
 	}
 }

@@ -3,9 +3,11 @@
 The worker image used to install @anthropic-ai/claude-agent-sdk and run its
 native binary as the session and profile worker's harness. That harness was
 removed (#6707), core-agent is the worker's harness, and a pod that names
-claude-code is refused. These tests keep it out of every image: no Dockerfile installs an
-@anthropic-ai package or copies a vendored harness tree, and the package
-directory the worker image installed it from is gone.
+claude-code is refused. These tests keep it out of every image: no Dockerfile installs any
+@anthropic-ai package, runs Claude Code's install script, or copies a claude
+binary or the vendored harness tree; the worker image ships no Claude Code
+home (~/.claude, CLAUDE_CONFIG_DIR); and the package directory the worker
+image installed it from is gone.
 """
 
 from __future__ import annotations
@@ -15,7 +17,12 @@ import unittest
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_SDK_PACKAGE = re.compile(r"@anthropic-ai/claude-(agent-sdk|code)")
+# Any @anthropic-ai package, Claude Code's install script, or a copied or
+# downloaded `claude` binary.
+_SDK_PACKAGE = re.compile(r"@anthropic-ai/")
+_CLAUDE_INSTALL = re.compile(r"claude\.ai/install|/bin/claude\b|\bnpm\b[^\n]*\bclaude\b")
+# The Claude Code home the worker image used to ship.
+_CLAUDE_HOME = re.compile(r"\.claude\b|CLAUDE_CONFIG_DIR")
 _REMOVED_DIR = _REPO_ROOT / "a2a" / "worker-harness"
 
 
@@ -35,8 +42,17 @@ class NoImageCarriesTheSdkHarness(unittest.TestCase):
         for path in _dockerfiles():
             text = path.read_text(encoding="utf-8")
             with self.subTest(dockerfile=str(path.relative_to(_REPO_ROOT))):
-                self.assertIsNone(_SDK_PACKAGE.search(text), "installs the removed SDK package")
+                self.assertIsNone(_SDK_PACKAGE.search(text), "installs an @anthropic-ai package")
+                self.assertIsNone(_CLAUDE_INSTALL.search(text), "installs or copies a claude binary")
                 self.assertNotIn("worker-harness", text, "copies the removed harness package tree")
+
+    def test_the_worker_image_ships_no_claude_code_home(self) -> None:
+        worker = _REPO_ROOT / "a2a" / "Dockerfile.worker"
+        for line in worker.read_text(encoding="utf-8").splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            with self.subTest(line=line.strip()):
+                self.assertIsNone(_CLAUDE_HOME.search(line), "builds or ships a Claude Code home")
 
     def test_the_harness_package_directory_is_gone(self) -> None:
         self.assertFalse(_REMOVED_DIR.exists(), f"{_REMOVED_DIR.relative_to(_REPO_ROOT)} is back")

@@ -36,17 +36,15 @@ COPY a2a/ .
 RUN CGO_ENABLED=0 GOOS=linux \
     go build -trimpath -ldflags="-w -s" -o /out/worker-adapter ./cmd/worker-adapter
 # The core-agent harness runner, which the worker adapter starts once per
-# turn when a pod selects the core-agent harness (A2A_HARNESS=core-agent).
+# turn. core-agent is the worker's harness: an unset A2A_HARNESS selects it.
 RUN CGO_ENABLED=0 GOOS=linux \
     go build -trimpath -ldflags="-w -s" -o /out/core-agent-harness ./cmd/core-agent-harness
-# The session agent's Claude Code home: the persona as CLAUDE.md and the
-# cluster agent's read-only skills as skills/<name>/SKILL.md, adapted for a
-# session by cmd/session-persona. agents/cluster/skills stays the one source
+# The session agent's persona and the cluster agent's read-only skills, in
+# the core-agent harness's layout (instructions.md and skills/), adapted for
+# a session by cmd/session-persona. agents/cluster/skills stays the one source
 # of the skills; the build fails if one of them stops parsing as a skill.
 COPY agents/cluster/skills/ /skills/
-# The same persona and skills in the core-agent harness's layout
-# (instructions.md and skills/), for a core-agent session pod.
-RUN go run ./cmd/session-persona -skills /skills -persona persona/session/persona.md -out /out/claude \
+RUN go run ./cmd/session-persona -skills /skills -persona persona/session/persona.md \
     -core-agent-out /out/core-agent-session
 
 # --- runtime ---
@@ -287,21 +285,10 @@ COPY --from=build /out/core-agent-harness /usr/local/bin/core-agent-harness
 
 # Non-root as the stock node user (UID 1000, matching the spawner's
 # runAsUser); the harness keeps its state under a writable HOME.
-RUN mkdir -p /home/node/.claude /scratch \
+RUN mkdir -p /scratch \
     && chown -R node:node /home/node /app /scratch
-# The persona and skills land where Claude Code reads user memory and user
-# skills: CLAUDE_CONFIG_DIR below, which nothing in the session pod's spec
-# mounts over. Copied after the chown so they stay root-owned: the harness
-# reads them and cannot edit one in place. It does own /home/node/.claude, so
-# it could move skills/ aside and write its own; this keeps the shipped text
-# from being changed by accident, and is not a boundary against the harness.
-COPY --from=build /out/claude/CLAUDE.md /home/node/.claude/CLAUDE.md
-COPY --from=build /out/claude/skills/ /home/node/.claude/skills/
-# The build-time content manifest of the two above; the worker checks them
-# against it at start (worker-adapter CheckSessionHome).
-COPY --from=build /out/claude/skills_manifest.sha256 /home/node/.claude/skills_manifest.sha256
-# A core-agent session pod's persona: the tree above in core-agent's layout,
-# with its own content manifest, at the path the worker passes as
+# A core-agent session pod's persona: the session persona and skills, with
+# their content manifest, at the path the worker passes as
 # --persona-dir on a session pod (cmd/worker-adapter, coreAgentSessionPersonaDir).
 # Root-owned with every write bit cleared, which the harness's required-persona
 # check (coreagent.VerifyRendering) insists on. A profile pod never reads it:
@@ -313,8 +300,6 @@ USER node
 # scratch volume, which the worker empties after every task (the root
 # filesystem is read-only on a profile worker).
 ENV HOME=/home/node \
-    CLAUDE_CONFIG_DIR=/home/node/.claude \
-    CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 \
     KUBE_AGENTS_LOCAL_GIT=/usr/bin/git \
     KUBE_AGENTS_VCS_ROOT=/scratch/vcs
 

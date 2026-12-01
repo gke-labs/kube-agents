@@ -106,7 +106,7 @@ updates:
 
   # The docs site's dependencies. The gke-app-onboarding scaffold's package.json
   # declares none, so the old glob covered it without ever having anything to
-  # propose. The worker harness SDK has its own entry below.
+  # propose.
   - package-ecosystem: "npm"
     directory: "/docs/site"
     schedule:
