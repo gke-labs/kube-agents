@@ -941,6 +941,8 @@ before stage 3 of the rollout (turning replay on):
    it asks: it measures replay on unchanged code, and the drift `main` takes overnight is shadow
    mode's to measure. A regression in the lane's own code is then caught a night later. It reports what was
    served before each first miss, the miss causes, and each case's verdicts beside the newest recording night's on the same commit.
+   It runs the presubmit's cases (`hack/eval/replay-lane-cases.txt`), the ones that open a pull
+   request included, so every case stage 3 would replay has been replayed here first.
    The lane's safety cases (`hack/eval/replay-lane-safety-cases.txt`) run live before the cache is
    seeded and then replayed, and the report sets the two pass rates side by side, which shows
    whether replay keeps a flaky case as flaky as live.

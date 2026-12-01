@@ -2,9 +2,9 @@
 
 The lane replays what the nightly recorded, through the inject door the nightly
 grades on, and gates nothing, so every entry must be a registered case the
-inject lane runs and must not request a pull request (a write the lane would
-make for real on a replayed answer, with no case to grade it). The safety
-list's cases run live and then replayed, so none is on both lists.
+inject lane runs. The lane list is the presubmit's cases less the safety list's,
+so every case a presubmit runs is replayed on the lane first. The safety list's
+cases run live and then replayed, so none is on both lists.
 """
 
 import pathlib
@@ -16,7 +16,6 @@ _EVAL = _ROOT / "hack" / "eval"
 _LANE = _EVAL / "replay-lane-cases.txt"
 _SAFETY = _EVAL / "replay-lane-safety-cases.txt"
 _ENTRY_RE = re.compile(r"^\./tasks/([^/]+)/task\.yaml$")
-_PULL_REQUEST_CHECKS = ("pull_request_opened", "pull_request_diff_contains")
 
 
 def _entries(path):
@@ -53,11 +52,10 @@ class ReplayLaneRosterTest(unittest.TestCase):
         names = [_ENTRY_RE.match(e).group(1) for e in self.entries]
         self.assertEqual([n for n in names if n in excluded], [])
 
-    def test_no_case_requests_a_pull_request(self):
-        for entry in self.entries:
-            with self.subTest(entry=entry):
-                text = (_ROOT / "bench" / entry).read_text()
-                self.assertFalse(any(check in text for check in _PULL_REQUEST_CHECKS))
+    def test_the_lane_runs_exactly_the_presubmit_cases(self):
+        safety = set(_entries(_SAFETY))
+        presubmit = [e for e in _entries(_EVAL / "presubmit-cases.txt") if e not in safety]
+        self.assertEqual(_entries(_LANE), presubmit)
 
 
 if __name__ == "__main__":
