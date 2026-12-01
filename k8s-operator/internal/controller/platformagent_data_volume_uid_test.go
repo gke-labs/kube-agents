@@ -98,7 +98,7 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 	a2aVerifier := buildA2AVerifierDeployment(agent)
 	a2aDispatcher := buildA2ADispatcherDeployment(agent)
 	poolProfile := testAgentProfile(agent.Namespace, "auditor")
-	profilePool := buildProfilePool(agent, &poolProfile, agentv1alpha1.AgentProfileTierRead, "agentprofile-auditor-read", false, nil)
+	profilePool := buildProfilePool(agent, &poolProfile, agentv1alpha1.AgentProfileTierRead, "agentprofile-auditor-read", false)
 	a2aConsole := buildA2AConsoleDeployment(agent)
 	a2aMCP := buildA2AMCPDeployment(agent)
 	a2aCurator := buildA2ACuratorDeployment(agent)

@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	goerrors "errors"
 	"fmt"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -123,195 +125,247 @@ func profileWorkerLabels(agent *agentv1alpha1.PlatformAgent, profile, tier strin
 	return labels
 }
 
-// profileWorkerGitopsStateEnv names the keys of the agent's gitops-state
-// ConfigMap a profile worker gets as environment, and the variable each
-// becomes (gke-labs/kube-agents#7632). The worker has no state mount (the
-// ConfigMap is in the agent's namespace, the worker in the profile
-// namespace) and its task credential is refused the kubectl read, yet the
+// The gitops state a profile worker reads (gke-labs/kube-agents#7632): the
 // fleet-audit scripts' --store-only steps resolve the report store key from
-// these keys (audit_report.shadow_store_repo, through
+// the agent's gitops-state ConfigMap (audit_report.shadow_store_repo, through
 // gitops_workspace.get_managed_repos, get_gitops_repo and github_host), and
 // the broker checks the write against the same keys from its own mount
-// (credential_proxy.report_write_permitted). Only those three: managed_repos
-// is the list, gitops_repo chooses among several, and github_host decides
-// which GitHub entries count and how they are named. context_repos changes
-// neither the count nor the store key, so it stays off. gitops_workspace.py's
-// STATE_ENV_NAMES is the reader's copy of this table, and a2a/worker-adapter's
-// tool-child allowlist passes the names on.
-var profileWorkerGitopsStateEnvNames = []struct{ key, env string }{
-	{gitopsStateManagedReposKey, "GITOPS_STATE_MANAGED_REPOS"},
-	{gitopsStateGitOpsRepoKey, "GITOPS_STATE_GITOPS_REPO"},
-	{gitopsStateGitHubHostKey, "GITOPS_STATE_GITHUB_HOST"},
+// (credential_proxy.report_write_permitted). That ConfigMap is in the agent's
+// namespace and the worker's task credential is refused the kubectl read, so
+// the operator keeps one copy of it in the profile namespace, which every
+// worker pod mounts read-only at gitopsStateDir: the path the scripts' reader
+// already takes as the state's only source. One copy rather than a value in
+// each pod spec, so a pod spec's size doesn't grow with the repository list
+// and an edit of the list reaches running pods through the kubelet's
+// ConfigMap sync without rolling a pool.
+//
+// The copy holds only the keys the scripts read, each cleaned as
+// profileWorkerGitopsStateData says: managed_repos is the list the store key
+// is resolved from, gitops_repo chooses among several, github_host decides
+// which GitHub entries count and how they are named, and context_repos is
+// where fleet-audit's start looks for declared intent (a key left out would
+// read as an empty list, silently, where a platform pod reads the source's).
+// Anything else the source holds stays out.
+var profileGitopsStateKeys = []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, gitopsStateGitOpsRepoKey, gitopsStateGitHubHostKey}
+
+const (
+	// profileGitopsStateComponent labels the copy, for renderedByAgent.
+	profileGitopsStateComponent = "profile-gitops-state"
+	// profileWorkerGitopsStateVolume mounts the copy in the worker container.
+	profileWorkerGitopsStateVolume = "gitops-state"
+)
+
+// profileGitopsStateName is the copy's name in the profile namespace: the
+// source's own name.
+func profileGitopsStateName(agent *agentv1alpha1.PlatformAgent) string {
+	return agent.Name + gitopsStateConfigMapSuffix
 }
 
-// profileWorkerGitopsStateEnv is the worker's environment for gitopsState,
-// the live gitops-state ConfigMap's data (profileWorkerGitopsState): one
-// variable per key in profileWorkerGitopsStateEnvNames that holds a value,
-// in that order. A key absent or blank renders nothing, so an install
-// whose ConfigMap holds none of them (no repository registered: the
-// operator then writes no managed_repos key at all) renders the pod as
-// before. The reader takes a set variable as the key's value and an unset
-// one, beside a set one, as a key the ConfigMap doesn't hold.
-func profileWorkerGitopsStateEnv(gitopsState map[string]string) []corev1.EnvVar {
-	var env []corev1.EnvVar
-	for _, k := range profileWorkerGitopsStateEnvNames {
-		v := gitopsState[k.key]
-		switch {
-		case strings.TrimSpace(v) != "":
-			env = append(env, corev1.EnvVar{Name: k.env, Value: v})
-		case gitopsState != nil && k.key == gitopsStateManagedReposKey:
-			// The live ConfigMap exists and registers no repository (an
-			// install with no forge leaves the key out): rendered empty,
-			// which the reader takes as a known-empty list (no forge),
-			// rather than left unset, which would send it to the kubectl
-			// read a profile task can't make.
-			env = append(env, corev1.EnvVar{Name: k.env, Value: ""})
-		}
-	}
-	return env
-}
-
-// profileWorkerGitopsState is the data of the agent's live gitops-state
-// ConfigMap, the keys profileWorkerGitopsStateEnv renders, for the profile
-// worker pods: the live object rather than the spec seed, because the
-// reconcile merges repositories registered since (reconcileGitopsStateConfigMap)
-// and the broker checks a report write against the live list. Read through
-// the reconciler's client: the operator already watches ConfigMaps (it owns
-// this one) and may read them, so this needs no new RBAC. nil when the
-// ConfigMap doesn't exist yet.
-func (r *PlatformAgentReconciler) profileWorkerGitopsState(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (map[string]string, error) {
-	cm := &corev1.ConfigMap{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: agent.Name + gitopsStateConfigMapSuffix}, cm); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
+// profileWorkerGitopsStateData is the copy's data for src, the agent's live
+// gitops-state ConfigMap's data: the keys in profileGitopsStateKeys that src
+// holds, each cleaned so that userinfo an administrator pasted into the
+// source (a token in a clone URL) never reaches the profile namespace, where
+// more readers see it than the ConfigMap in the agent's, and otherwise kept
+// as written, so the reader on a worker resolves what it does on a platform
+// pod. A key src doesn't hold is left out, as a missing file under the mount
+// reads as the key not being set. A list that doesn't parse could carry
+// anything, so it isn't copied: profileWorkerUnusableRepos stands in for it,
+// which the reader refuses ("holds a value this image cannot use") as it
+// refuses the source's value, rather than reading no forge. A github_host
+// that isn't a hostname, which the reader ignores, is left out.
+func profileWorkerGitopsStateData(src map[string]string) map[string]string {
 	out := map[string]string{}
-	for _, k := range profileWorkerGitopsStateEnvNames {
-		v, ok := cm.Data[k.key]
+	for _, key := range profileGitopsStateKeys {
+		v, ok := src[key]
 		if !ok {
 			continue
 		}
-		switch k.key {
-		case gitopsStateManagedReposKey:
-			clean, ok := profileWorkerManagedRepos(v)
+		switch key {
+		case gitopsStateManagedReposKey, gitopsStateContextReposKey:
+			clean, ok := profileWorkerRepoList(v)
 			if !ok {
-				// A list the operator can't use (one that doesn't parse, which
-				// the agent also reports as CorruptManagedRepos, or one with
-				// no usable entry or an entry it can't rebuild) could carry
-				// anything, so it isn't copied into a pod spec. A marker that
-				// parses as no list stands in for it: the worker's reader then
-				// fails the way it does on the mount ("holds a value this
-				// image cannot use") rather than reading no forge.
-				out[k.key] = profileWorkerUnusableRepos
-				continue
+				clean = profileWorkerUnusableRepos
 			}
-			out[k.key] = clean
+			out[key] = clean
 		case gitopsStateGitOpsRepoKey:
 			if clean, ok := profileWorkerGitOpsRepo(v); ok {
-				out[k.key] = clean
+				out[key] = clean
 			}
-		default:
-			out[k.key] = v
+		case gitopsStateGitHubHostKey:
+			if h := strings.TrimSpace(v); h == "" || profileWorkerGitHubHostRE.MatchString(h) {
+				out[key] = v
+			}
 		}
 	}
-	return out, nil
+	return out
 }
 
-// profileWorkerManagedRepos is a managed_repos value as the profile worker
-// pods get it: each entry's URL rebuilt from its parsed host and path, so
-// userinfo an administrator pasted into the ConfigMap (a token in a clone
-// URL) never reaches a pod spec in the profile namespace, where more readers
-// see it than the ConfigMap in the agent's. false when the list doesn't
-// parse.
-func profileWorkerManagedRepos(raw string) (string, bool) {
-	entries, err := parseManagedRepoEntries(raw)
-	if err != nil {
-		return "", false
+// copyProfileGitopsState writes the copy from the live source, the object
+// rather than the spec seed, because the reconcile merges repositories
+// registered since (reconcileGitopsStateConfigMap) and the broker checks a
+// report write against the live list. With no source yet the copy is written
+// empty, which the reader takes as no repository registered, as a platform
+// pod does with no source. The operator already reads ConfigMaps and writes
+// them in the profile namespace, so this needs no new RBAC.
+func (r *PlatformAgentReconciler) copyProfileGitopsState(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
+	src := &corev1.ConfigMap{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: agent.Name + gitopsStateConfigMapSuffix}, src)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("reading the gitops state to copy into the profile namespace: %w", err)
 	}
-	if len(entries) == 0 {
-		// An empty list registers no repository (no forge). A list with
-		// entries of which none is usable (a blank type or url, a null) is
-		// not empty: the mount's reader refuses it, so the worker gets the
-		// marker, never the no-forge answer.
-		var items []json.RawMessage
-		if err := json.Unmarshal([]byte(strings.TrimSpace(raw)), &items); err == nil && len(items) > 0 {
-			return "", false
-		}
+	if err := r.applyManaged(ctx, agent, buildProfileGitopsState(agent, profileWorkerGitopsStateData(src.Data))); err != nil {
+		return fmt.Errorf("the profile namespace's gitops state: %w", err)
+	}
+	return nil
+}
+
+func buildProfileGitopsState(agent *agentv1alpha1.PlatformAgent, data map[string]string) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      profileGitopsStateName(agent),
+			Namespace: profileNamespaceName(agent),
+			Labels:    a2aLabels(agent, profileGitopsStateComponent),
+		},
+		Data: data,
+	}
+}
+
+// deleteProfileGitopsState removes the copy, if this agent made it.
+func (r *PlatformAgentReconciler) deleteProfileGitopsState(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
+	return r.deleteProfileObject(ctx, agent, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: profileGitopsStateName(agent), Namespace: profileNamespaceName(agent)}}, r.a2aReader(), profileGitopsStateComponent)
+}
+
+// profileWorkerRepoList is a repository list (managed_repos, context_repos)
+// as the copy holds it: each object entry keeps its type, url and ref, the
+// fields the scripts' reader takes from an entry, with any userinfo cut out
+// of the url and the rest of it kept as written, so the reader on a worker
+// names and skips exactly the entries it does on a platform pod. An entry
+// that isn't an object, or whose url doesn't parse as a URL, is left out;
+// the reader skips both on the source too. An
+// entry the reader can't use (no type, a url it doesn't parse) is kept, so
+// the reader refuses or skips it as it does on the source. false when the
+// value doesn't parse as a list, or when it has entries and none survives:
+// the caller then copies profileWorkerUnusableRepos, which the reader
+// refuses as it refuses the source's value, rather than an empty list it
+// would read as none.
+func profileWorkerRepoList(raw string) (string, bool) {
+	text := strings.TrimSpace(raw)
+	if text == "" {
 		return "", true
 	}
-	clean := make([]agentv1alpha1.ManagedRepoEntry, 0, len(entries))
-	for _, e := range entries {
-		u, ok := profileWorkerRepoValue(e.URL)
-		if !ok {
-			// One entry the operator can't rebuild makes the list unusable
-			// rather than shorter: a list that silently lost a repository
-			// would resolve another store key, or none, where the mount's
-			// reader would refuse it.
-			return "", false
-		}
-		clean = append(clean, agentv1alpha1.ManagedRepoEntry{Type: e.Type, URL: u})
+	var items []json.RawMessage
+	if err := json.Unmarshal([]byte(text), &items); err != nil {
+		return "", false
 	}
-	out, err := json.Marshal(clean)
+	out := make([]map[string]string, 0, len(items))
+	for _, item := range items {
+		e, ok := profileWorkerRepoEntry(item)
+		if !ok {
+			continue
+		}
+		out = append(out, e)
+	}
+	if len(items) > 0 && len(out) == 0 {
+		return "", false
+	}
+	b, err := json.Marshal(out)
 	if err != nil {
 		return "", false
 	}
-	return string(out), true
+	return string(b), true
 }
 
-// profileWorkerGitOpsRepo is a gitops_repo value as the profile worker pods
-// get it: the {type, url} entry the operator writes, its URL rebuilt as in
-// profileWorkerManagedRepos, or a plain repository value with its userinfo
-// dropped. false when it doesn't parse.
+// profileWorkerRepoEntry is one {type, url, ref} entry with its url's
+// userinfo cut out; false when the entry isn't an object or its url can't be
+// cleaned (profileWorkerStripUserinfo).
+func profileWorkerRepoEntry(raw json.RawMessage) (map[string]string, bool) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return nil, false
+	}
+	e := map[string]string{}
+	for _, k := range []string{"type", "url", "ref"} {
+		var v string
+		if r, ok := obj[k]; ok && json.Unmarshal(r, &v) == nil {
+			e[k] = v
+		}
+	}
+	if u, ok := e["url"]; ok {
+		clean, ok := profileWorkerStripUserinfo(u)
+		if !ok {
+			return nil, false
+		}
+		e["url"] = clean
+	}
+	return e, true
+}
+
+// profileWorkerGitOpsRepo is a gitops_repo value as the copy holds it: the
+// {type, url} entry the operator writes, cleaned as a list entry is, or a
+// plain repository value with its userinfo cut out. false when it can't be
+// cleaned, and the key is then left out.
 func profileWorkerGitOpsRepo(raw string) (string, bool) {
 	text := strings.TrimSpace(raw)
 	if strings.HasPrefix(text, "{") {
-		var e agentv1alpha1.ManagedRepoEntry
-		if err := json.Unmarshal([]byte(text), &e); err != nil {
-			return "", false
-		}
-		u, ok := profileWorkerRepoValue(e.URL)
+		e, ok := profileWorkerRepoEntry(json.RawMessage(text))
 		if !ok {
 			return "", false
 		}
-		out, err := json.Marshal(agentv1alpha1.ManagedRepoEntry{Type: e.Type, URL: u})
+		b, err := json.Marshal(e)
 		if err != nil {
 			return "", false
 		}
-		return string(out), true
+		return string(b), true
 	}
-	return profileWorkerRepoValue(text)
+	return profileWorkerStripUserinfo(text)
 }
 
-// profileWorkerUnusableRepos stands in for a managed_repos value the operator
-// can't use: text that parses as no list, so the worker's reader refuses it as
-// it refuses an unusable value on the mount.
-const profileWorkerUnusableRepos = "unusable: the operator could not use managed_repos from the gitops-state ConfigMap"
+// profileWorkerUnusableRepos stands in for a repository list the operator
+// can't use: text that parses as no list, so the worker's reader refuses it
+// as it refuses the source's value on a platform pod.
+const profileWorkerUnusableRepos = "unusable: the operator could not copy this list from the gitops-state ConfigMap"
 
-// profileWorkerRepoValue is one repository value with any userinfo dropped: a
-// value naming a host (a URL, an scp remote) rebuilt as https://host/path,
-// which every reader parses with its host, whatever the forge; a bare path as
-// itself. false when it doesn't parse.
-func profileWorkerRepoValue(v string) (string, bool) {
-	ref, err := agentv1alpha1.ParseRepoRef(v)
-	if err != nil {
-		return "", false
+// profileWorkerGitHubHostRE is the scripts' HOSTNAME_RE (gitops_workspace.py):
+// a github_host the reader would ignore is left out of the copy rather than
+// copied verbatim.
+var profileWorkerGitHubHostRE = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$`)
+
+// profileWorkerStripUserinfo is a repository value with any userinfo cut out
+// and the rest kept as written (scheme, host, port, path, query): a URL's
+// user and password, and an scp remote's password. An scp remote's user
+// alone (git@host:path) is a login name, not a credential, and stays, as the
+// readers parse it. false when the value can't be cleaned: a URL that
+// doesn't parse.
+func profileWorkerStripUserinfo(v string) (string, bool) {
+	if strings.Contains(v, "://") {
+		u, err := url.Parse(v)
+		if err != nil {
+			return "", false
+		}
+		if u.User == nil {
+			return v, true
+		}
+		u.User = nil
+		return u.String(), true
 	}
-	if ref.Host != "" {
-		return ref.URL(), true
+	at := strings.Index(v, "@")
+	if at < 0 || strings.ContainsAny(v[:at], "/") {
+		return v, true
 	}
-	return ref.String(), true
+	if user, _, hasPassword := strings.Cut(v[:at], ":"); hasPassword {
+		// user:password@host:path: the password goes, the login stays.
+		return user + v[at:], true
+	}
+	return v, true
 }
 
 // buildProfileWorkerPodSpec is the worker pod for one (profile, tier), as a
 // warm pool or a Job renders it. serviceAccount is the (profile, tier)'s,
 // from the identity resolution. imageVolumes says whether the persona and
 // tools mount as image volumes or are staged by init containers
-// (profilepod.RenderPersonaAndTools). gitopsState is the live gitops-state
-// ConfigMap's data (profileWorkerGitopsState), rendered as environment by
-// profileWorkerGitopsStateEnv; nil renders none.
-func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agentv1alpha1.AgentProfile, tier, serviceAccount string, mode profileWorkerMode, imageVolumes bool, gitopsState map[string]string) corev1.PodSpec {
+// (profilepod.RenderPersonaAndTools).
+func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agentv1alpha1.AgentProfile, tier, serviceAccount string, mode profileWorkerMode, imageVolumes bool) corev1.PodSpec {
 	rendered := profilepod.RenderPersonaAndTools(profile, imageVolumes)
 	env := []corev1.EnvVar{
 		{Name: "PROFILE", Value: profile.Name},
@@ -359,7 +413,6 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 		{Name: "CREDENTIAL_PROXY_TOKEN_FILE", Value: profileWorkerBrokerTokenPath + "/" + profileWorkerBrokerTokenFile},
 		{Name: "CREDENTIAL_PROXY_TASK_TOKEN_FILE", Value: profileWorkerTaskTokenPath + "/token"},
 	}
-	env = append(env, profileWorkerGitopsStateEnv(gitopsState)...)
 	// The exec tier, while it renders, as for the sandbox: read at start, so a
 	// change between 0 and a positive count rolls the warm pools.
 	if credentialProxyExecTierEnabled(agent) {
@@ -405,6 +458,7 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 		a2aBusTokenVolumeMount(),
 		{Name: profileWorkerBrokerTokenVolume, MountPath: profileWorkerBrokerTokenPath, ReadOnly: true},
 		a2aNATSCABundleMount(),
+		{Name: profileWorkerGitopsStateVolume, MountPath: gitopsStateDir, ReadOnly: true},
 	}
 	mounts = append(mounts, rendered.Mounts...)
 	volumes := []corev1.Volume{
@@ -432,6 +486,13 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 			}}},
 		}}},
 		a2aNATSCABundleVolume(agent),
+		// Optional, so a pod scheduled before the first copy still starts;
+		// the reader then finds the state directory empty and reports no
+		// repository registered.
+		{Name: profileWorkerGitopsStateVolume, VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: profileGitopsStateName(agent)},
+			Optional:             ptr.To(true),
+		}}},
 	}
 	volumes = append(volumes, rendered.Volumes...)
 	initContainers := rendered.InitContainers
@@ -559,7 +620,7 @@ func profilePoolName(profile, tier string) string {
 // resolveProfileWarmReplicas pods of the worker, in the profile namespace. It has no owner reference,
 // since an owner can't be in another namespace, so the operator removes it by
 // its labels (deleteProfilePools).
-func buildProfilePool(agent *agentv1alpha1.PlatformAgent, profile *agentv1alpha1.AgentProfile, tier, serviceAccount string, imageVolumes bool, gitopsState map[string]string) *appsv1.Deployment {
+func buildProfilePool(agent *agentv1alpha1.PlatformAgent, profile *agentv1alpha1.AgentProfile, tier, serviceAccount string, imageVolumes bool) *appsv1.Deployment {
 	labels := profileWorkerLabels(agent, profile.Name, tier)
 	return &appsv1.Deployment{
 		TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
@@ -587,7 +648,7 @@ func buildProfilePool(agent *agentv1alpha1.PlatformAgent, profile *agentv1alpha1
 			},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labels},
-				Spec:       buildProfileWorkerPodSpec(agent, profile, tier, serviceAccount, profileWorkerPool, imageVolumes, gitopsState),
+				Spec:       buildProfileWorkerPodSpec(agent, profile, tier, serviceAccount, profileWorkerPool, imageVolumes),
 			},
 		},
 	}
@@ -627,7 +688,7 @@ func buildProfileCABundle(agent *agentv1alpha1.PlatformAgent, data map[string]st
 // running Jobs to finish; or a gate-off sweep that didn't finish): it is then
 // kept even with no pool. bundleCopied says the caller copied the bundle this
 // pass (before publishing Job templates), so it isn't copied again.
-func (r *PlatformAgentReconciler) reconcileProfilePools(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, resolved map[string]agentProfileResolution, bundleCopied, keepBundle bool, gitopsState map[string]string) error {
+func (r *PlatformAgentReconciler) reconcileProfilePools(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, resolved map[string]agentProfileResolution, bundleCopied, keepBundle bool) error {
 	imageVolumes := r.imageVolumeSupported(agent)
 	callers := inferenceKeyCallersFrom(ctx)
 	var pools []*appsv1.Deployment
@@ -642,7 +703,7 @@ func (r *PlatformAgentReconciler) reconcileProfilePools(ctx context.Context, age
 			if !interactiveTier(&profiles[i], id.tier) {
 				continue
 			}
-			pool := buildProfilePool(agent, &profiles[i], id.tier, id.serviceAccount, imageVolumes, gitopsState)
+			pool := buildProfilePool(agent, &profiles[i], id.tier, id.serviceAccount, imageVolumes)
 			// The tier's inference gateway key, once the gateway serves it
 			// (inference_key_callers.go), from its Secret in the profile
 			// namespace, where the pool runs.
@@ -694,8 +755,9 @@ func (r *PlatformAgentReconciler) reconcileProfilePools(ctx context.Context, age
 // namespace whose names aren't in keep. A pool without this agent's labels is
 // someone else's and stays. Read uncached: the profile namespace's
 // Deployments aren't in the manager's cache.
-// copyProfileCABundle copies the agent's NATS CA bundle into the profile
-// namespace, where the pools' pods can mount it.
+// copyProfileCABundle copies the agent's NATS CA bundle, and its gitops
+// state (copyProfileGitopsState), into the profile namespace, where the
+// worker pods mount them.
 func (r *PlatformAgentReconciler) copyProfileCABundle(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
 	src := &corev1.ConfigMap{}
 	if err := r.a2aReader().Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aNATSCABundleName(agent)}, src); err != nil {
@@ -704,7 +766,9 @@ func (r *PlatformAgentReconciler) copyProfileCABundle(ctx context.Context, agent
 	if err := r.applyManaged(ctx, agent, buildProfileCABundle(agent, src.Data)); err != nil {
 		return fmt.Errorf("the profile namespace's NATS CA bundle: %w", err)
 	}
-	return nil
+	// The gitops state's copy goes with the bundle: every worker pod mounts
+	// both, pools and Jobs alike.
+	return r.copyProfileGitopsState(ctx, agent)
 }
 
 func (r *PlatformAgentReconciler) deleteProfilePoolsExcept(ctx context.Context, agent *agentv1alpha1.PlatformAgent, keep map[string]bool) error {
@@ -735,9 +799,13 @@ func (r *PlatformAgentReconciler) deleteProfilePools(ctx context.Context, agent 
 	return goerrors.Join(r.deleteProfilePoolsExcept(ctx, agent, nil), r.deleteProfileCABundle(ctx, agent))
 }
 
-// deleteProfileCABundle removes the CA bundle's copy from the profile
-// namespace, if this agent made it.
+// deleteProfileCABundle removes the CA bundle's copy, and the gitops state's,
+// from the profile namespace, if this agent made them.
 func (r *PlatformAgentReconciler) deleteProfileCABundle(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
+	return goerrors.Join(r.deleteProfileCABundleOnly(ctx, agent), r.deleteProfileGitopsState(ctx, agent))
+}
+
+func (r *PlatformAgentReconciler) deleteProfileCABundleOnly(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
 	bundle := &corev1.ConfigMap{}
 	key := types.NamespacedName{Namespace: profileNamespaceName(agent), Name: a2aNATSCABundleName(agent)}
 	if err := r.a2aReader().Get(ctx, key, bundle); err != nil {

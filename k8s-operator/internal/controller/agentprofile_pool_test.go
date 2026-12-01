@@ -40,7 +40,7 @@ func TestTheWorkerPodIsTheContractsShape(t *testing.T) {
 	profile := testAgentProfile(agent.Namespace, "auditor")
 	profile.Spec.Harness.Model = "model-x"
 	profile.Spec.Harness.MaxTurns = 7
-	spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false, nil)
+	spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false)
 
 	if spec.ServiceAccountName != "agentprofile-auditor-read" || spec.AutomountServiceAccountToken == nil || *spec.AutomountServiceAccountToken {
 		t.Errorf("serviceAccount %q automount %v", spec.ServiceAccountName, spec.AutomountServiceAccountToken)
@@ -161,7 +161,7 @@ func TestTheWorkerPodIsTheContractsShape(t *testing.T) {
 		t.Errorf("pod security context %+v", spec.SecurityContext)
 	}
 
-	oneShot := buildProfileWorkerPodSpec(agent, &profile, "unattended", "agentprofile-auditor-unattended", profileWorkerOneShot, false, nil)
+	oneShot := buildProfileWorkerPodSpec(agent, &profile, "unattended", "agentprofile-auditor-unattended", profileWorkerOneShot, false)
 	if oneShot.RestartPolicy != corev1.RestartPolicyNever || envOf(oneShot.Containers[0])["PROFILE_WORKER_ONE_SHOT"] != "1" {
 		t.Errorf("a one-shot pod: restartPolicy %s, env %v", oneShot.RestartPolicy, envOf(oneShot.Containers[0]))
 	}
@@ -322,7 +322,7 @@ func TestAToolEquippedWorkerKeepsTheBrokerShimsOnPath(t *testing.T) {
 	profile := testAgentProfile(agent.Namespace, "auditor", func(p *agentv1alpha1.AgentProfile) {
 		p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "jq", Image: "registry.example/jq:1"}}
 	})
-	spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false, nil)
+	spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false)
 	path := envOf(spec.Containers[0])["PATH"]
 	dirs := strings.Split(path, ":")
 	shims, system := -1, -1
@@ -423,7 +423,7 @@ func TestEveryWritableWorkerMountIsResetBetweenTasks(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			profile := testAgentProfile(agent.Namespace, "auditor", mutate)
-			spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false, nil)
+			spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false)
 			c := spec.Containers[0]
 			reset := map[string]bool{}
 			for _, p := range strings.Split(envOf(c)[profileWorkerResetPathsEnv], ":") {
@@ -473,7 +473,7 @@ func TestTheWorkerRequestsTheEphemeralStorageItsVolumesHold(t *testing.T) {
 		p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "jq", Image: "registry.example/jq:1"}}
 	})
 	for _, imageVolumes := range []bool{true, false} {
-		spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, imageVolumes, nil)
+		spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, imageVolumes)
 		want := resource.MustParse(emptyDirLogsAllowance)
 		for _, v := range spec.Volumes {
 			if v.EmptyDir != nil && v.EmptyDir.Medium != corev1.StorageMediumMemory && v.EmptyDir.SizeLimit != nil {
@@ -548,7 +548,7 @@ func TestTheWorkerFitsAutopilotUpToTheToolLimit(t *testing.T) {
 			}
 			p.Spec.Harness.Type = harness
 		})
-		spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false, nil)
+		spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false)
 		req := spec.Containers[0].Resources.Requests[corev1.ResourceEphemeralStorage]
 		if ceiling := resource.MustParse("10Gi"); req.Cmp(ceiling) > 0 {
 			t.Errorf("harness %q: with %d tools the worker requests %s of ephemeral storage, past Autopilot's 10Gi per pod", harness, profileWorkerAutopilotToolLimit, req.String())
@@ -609,7 +609,7 @@ func TestEverySecretSourcedWorkerVariableIsNamedForTheWorker(t *testing.T) {
 	agent := a2aTestAgent()
 	profile := testAgentProfile(agent.Namespace, "auditor")
 	for _, mode := range []profileWorkerMode{profileWorkerPool, profileWorkerOneShot} {
-		spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", mode, false, nil)
+		spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", mode, false)
 		for _, c := range append(slices.Clone(spec.InitContainers), spec.Containers...) {
 			for _, from := range c.EnvFrom {
 				if from.SecretRef != nil {

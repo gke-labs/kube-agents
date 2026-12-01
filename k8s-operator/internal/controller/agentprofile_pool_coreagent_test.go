@@ -26,7 +26,7 @@ func checkCoreAgentPersonaRender(t *testing.T, imageVolumes bool) {
 	agent := a2aTestAgent()
 	profile := testAgentProfile(agent.Namespace, "auditor")
 	profile.Spec.Harness.Type = coreAgentHarnessType
-	spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, imageVolumes, nil)
+	spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, imageVolumes)
 
 	var render *corev1.Container
 	for i := range spec.InitContainers {
@@ -125,7 +125,7 @@ func TestOtherProfilePodsGetNoPersonaRender(t *testing.T) {
 	for _, h := range []string{"", "claude-code"} {
 		profile := testAgentProfile(agent.Namespace, "auditor")
 		profile.Spec.Harness.Type = h
-		spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, true, nil)
+		spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, true)
 		for _, c := range spec.InitContainers {
 			if c.Name == coreAgentPersonaRenderName {
 				t.Errorf("type %q: a persona render", h)

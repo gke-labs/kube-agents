@@ -235,10 +235,6 @@
                 "value": "/var/run/kube-agents/task-token/token"
               },
               {
-                "name": "GITOPS_STATE_MANAGED_REPOS",
-                "value": "[{\"type\":\"github\",\"url\":\"https://github.com/acme/gitops\"}]"
-              },
-              {
                 "name": "A2A_MODEL",
                 "value": "model-default"
               },

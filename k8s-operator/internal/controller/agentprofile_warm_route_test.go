@@ -63,7 +63,7 @@ func TestTheWarmPoolSizeFollowsTheRouteAndAnExplicitCountWins(t *testing.T) {
 			if got := resolveProfileWarmReplicas(agent, p); got != tc.want {
 				t.Errorf("warm replicas = %d, want %d", got, tc.want)
 			}
-			pool := buildProfilePool(agent, p, agentv1alpha1.AgentProfileTierRead, "agentprofile-cluster-read", false, nil)
+			pool := buildProfilePool(agent, p, agentv1alpha1.AgentProfileTierRead, "agentprofile-cluster-read", false)
 			if got := int(*pool.Spec.Replicas); got != tc.want {
 				t.Errorf("the pool renders %d replicas, want %d", got, tc.want)
 			}
@@ -77,8 +77,8 @@ func TestTheWarmPoolSizeFollowsTheRouteAndAnExplicitCountWins(t *testing.T) {
 // The previous release's rendering is the same agent with warmReplicas 1.
 func TestTheSessionRoutesLargerPoolKeepsThePodTemplate(t *testing.T) {
 	p := testAgentProfile("test-ns", "cluster")
-	before := buildProfilePool(sessionRouteProfileAgent(nil, ptr.To(agentv1alpha1.DefaultProfileWarmReplicas)), &p, agentv1alpha1.AgentProfileTierRead, "agentprofile-cluster-read", false, nil)
-	after := buildProfilePool(sessionRouteProfileAgent(nil, nil), &p, agentv1alpha1.AgentProfileTierRead, "agentprofile-cluster-read", false, nil)
+	before := buildProfilePool(sessionRouteProfileAgent(nil, ptr.To(agentv1alpha1.DefaultProfileWarmReplicas)), &p, agentv1alpha1.AgentProfileTierRead, "agentprofile-cluster-read", false)
+	after := buildProfilePool(sessionRouteProfileAgent(nil, nil), &p, agentv1alpha1.AgentProfileTierRead, "agentprofile-cluster-read", false)
 	if *before.Spec.Replicas != 1 || *after.Spec.Replicas != 2 {
 		t.Fatalf("replicas %d then %d, want 1 then 2", *before.Spec.Replicas, *after.Spec.Replicas)
 	}
@@ -90,7 +90,7 @@ func TestTheSessionRoutesLargerPoolKeepsThePodTemplate(t *testing.T) {
 		t.Error("the pool differs in more than its replicas")
 	}
 	// The platform route renders the pool exactly as before.
-	plat := buildProfilePool(a2aTestAgent(), &p, agentv1alpha1.AgentProfileTierRead, "agentprofile-cluster-read", false, nil)
+	plat := buildProfilePool(a2aTestAgent(), &p, agentv1alpha1.AgentProfileTierRead, "agentprofile-cluster-read", false)
 	if *plat.Spec.Replicas != int32(agentv1alpha1.DefaultProfileWarmReplicas) {
 		t.Errorf("the platform route renders %d replicas, want %d", *plat.Spec.Replicas, agentv1alpha1.DefaultProfileWarmReplicas)
 	}
@@ -142,7 +142,7 @@ func TestTheProfileQuotaCoversTheSessionRoutesPools(t *testing.T) {
 	}
 	need := int64(0)
 	for i := range profiles {
-		pool := buildProfilePool(agent, &profiles[i], agentv1alpha1.AgentProfileTierRead, "sa", false, nil)
+		pool := buildProfilePool(agent, &profiles[i], agentv1alpha1.AgentProfileTierRead, "sa", false)
 		need += int64(*pool.Spec.Replicas) + 1
 	}
 	pods := buildProfileQuota(agent, profiles).Spec.Hard[corev1.ResourcePods]
@@ -155,8 +155,8 @@ func TestTheProfileQuotaCoversTheSessionRoutesPools(t *testing.T) {
 // 1, which is what every release before this one rendered.
 func TestThePlatformRoutesPoolIsUnchanged(t *testing.T) {
 	p := testAgentProfile("test-ns", "cluster", func(p *agentv1alpha1.AgentProfile) { p.Spec.Concurrency = 7 })
-	got := buildProfilePool(a2aTestAgent(), &p, agentv1alpha1.AgentProfileTierRead, "sa", false, nil)
-	want := buildProfilePool(profileTunedAgent(nil, ptr.To(1)), &p, agentv1alpha1.AgentProfileTierRead, "sa", false, nil)
+	got := buildProfilePool(a2aTestAgent(), &p, agentv1alpha1.AgentProfileTierRead, "sa", false)
+	want := buildProfilePool(profileTunedAgent(nil, ptr.To(1)), &p, agentv1alpha1.AgentProfileTierRead, "sa", false)
 	if !equality.Semantic.DeepEqual(got, want) {
 		t.Error("the platform route's pool differs from the previous release's rendering")
 	}

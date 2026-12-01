@@ -77,8 +77,8 @@ func TestNoProfileWorkerContainerSetsALiteralModelCredential(t *testing.T) {
 	agent := a2aTestAgent()
 	profile := unattendedProfile(agent, "tse")
 	for _, imageVolumes := range []bool{false, true} {
-		check(t, "warm pool", buildProfilePool(agent, &profile, agentv1alpha1.AgentProfileTierRead, agentProfileServiceAccountName(&profile, agentv1alpha1.AgentProfileTierRead), imageVolumes, nil).Spec.Template.Spec)
-		set := dispatchJobTemplates(agent, []agentv1alpha1.AgentProfile{profile}, imageVolumes, a2aTaskSigningKeyPlaceholder, nil)[profile.Name]
+		check(t, "warm pool", buildProfilePool(agent, &profile, agentv1alpha1.AgentProfileTierRead, agentProfileServiceAccountName(&profile, agentv1alpha1.AgentProfileTierRead), imageVolumes).Spec.Template.Spec)
+		set := dispatchJobTemplates(agent, []agentv1alpha1.AgentProfile{profile}, imageVolumes, a2aTaskSigningKeyPlaceholder)[profile.Name]
 		if len(set) == 0 {
 			t.Fatalf("precondition: no Job templates for %s (imageVolumes %v)", profile.Name, imageVolumes)
 		}

@@ -178,7 +178,7 @@ func TestTheJobTemplateInTheConfigIsThePolicysParam(t *testing.T) {
 	if !ok {
 		t.Fatal("the task-signing Secret doesn't read back")
 	}
-	rendered := dispatchJobTemplates(agent, profiles, false, key.Public, nil)
+	rendered := dispatchJobTemplates(agent, profiles, false, key.Public)
 	params := map[string]struct{ profile, tier string }{
 		dispatchJobTemplatePrefix + "tse":                  {"tse", agentv1alpha1.AgentProfileTierUnattended},
 		dispatchJobTierTemplatePrefix + "tse.read":         {"tse", agentv1alpha1.AgentProfileTierRead},
@@ -364,7 +364,7 @@ func TestNoJobModeWithoutTheAdmissionPolicy(t *testing.T) {
 			t.Errorf("%T %s survived the signal going away: %v", o.obj, o.name, err)
 		}
 	}
-	cfg, err := desiredDispatchConfigWith(agent, profiles, dispatchJobTemplates(agent, profiles, false, "", nil), nil)
+	cfg, err := desiredDispatchConfigWith(agent, profiles, dispatchJobTemplates(agent, profiles, false, ""), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,23 +389,13 @@ const (
 	dispatchJobReadParamFixturePath = "../../../a2a/dispatch/testdata/rendered-dispatch-job-template-read.json"
 )
 
-// renderedFixtureGitopsState is the gitops state the cross-module fixtures
-// render with: an install that registers one repository. The admission
-// envtest renders the template it holds the fixture's Job to with the same.
-var renderedFixtureGitopsState = map[string]string{
-	gitopsStateManagedReposKey: `[{"type":"github","url":"https://github.com/acme/gitops"}]`,
-}
-
 func TestRenderedDispatchJobFixture(t *testing.T) {
 	withDispatcher(t)
 	t.Setenv(a2aDispatcherJobPolicyEnvVar, "true")
 	agent := a2aTestAgent()
 	profiles := []agentv1alpha1.AgentProfile{unattendedProfile(agent, "tse")}
-	// With a key, as production renders one: the worker reads it. And with
-	// the gitops state of an install that registers a repository, which the
-	// worker resolves its report store key from (#7632), so the Job the
-	// dispatcher builds and the policy admits carries it.
-	templates := dispatchJobTemplates(agent, profiles, false, a2aTaskSigningKeyPlaceholder, renderedFixtureGitopsState)
+	// With a key, as production renders one: the worker reads it.
+	templates := dispatchJobTemplates(agent, profiles, false, a2aTaskSigningKeyPlaceholder)
 	cm, err := buildA2ADispatchConfigMapWith(agent, profiles, templates, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -439,7 +429,7 @@ func TestADrainingProfileHasNoJobTemplate(t *testing.T) {
 	t.Setenv(a2aDispatcherJobPolicyEnvVar, "true")
 	agent := a2aTestAgent()
 	profiles := []agentv1alpha1.AgentProfile{unattendedProfile(agent, "tse")}
-	templates := dispatchJobTemplates(agent, profiles, false, "", nil)
+	templates := dispatchJobTemplates(agent, profiles, false, "")
 	applied, err := desiredDispatchConfigWith(agent, profiles, templates, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -553,7 +543,7 @@ func TestTheJobPolicyHoldsAfterEveryOperatorWrite(t *testing.T) {
 		// Settled, the index lists exactly the accounts the templates run
 		// as, so every unattended profile's Jobs are admitted.
 		var want []string
-		for _, set := range dispatchJobTemplates(agent, profiles, false, "", nil) {
+		for _, set := range dispatchJobTemplates(agent, profiles, false, "") {
 			for _, tmpl := range set {
 				want = append(want, tmpl.Spec.ServiceAccountName)
 			}
@@ -799,7 +789,7 @@ func TestTheJobTeardownToleratesAnUnservedTemplateKind(t *testing.T) {
 func TestTheJobTemplateSettlesWhatAutopilotFillsIn(t *testing.T) {
 	agent := a2aTestAgent()
 	p := unattendedProfile(agent, "tse")
-	tmpl := buildProfileJobTemplate(agent, &p, false, "", nil)
+	tmpl := buildProfileJobTemplate(agent, &p, false, "")
 	all := append(append([]corev1.Container{}, tmpl.Spec.Containers...), tmpl.Spec.InitContainers...)
 	if len(tmpl.Spec.InitContainers) == 0 {
 		t.Fatal("the template has no init container, so this checks only the worker")

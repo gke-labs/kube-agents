@@ -24,7 +24,7 @@ import (
 // the API server, under its profile's one hash, then the index.
 func envtestTierParams(ctx context.Context, t *testing.T, admin client.Client, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile) map[string]profileJobTemplates {
 	t.Helper()
-	templates := dispatchJobTemplates(agent, profiles, false, "", nil)
+	templates := dispatchJobTemplates(agent, profiles, false, "")
 	r := &PlatformAgentReconciler{Client: admin}
 	for _, set := range templates {
 		hash := dispatchJobTemplatesHash(set)
@@ -143,7 +143,7 @@ func TestTheJobPolicyAdmitsATemplateCarryingItsTiersKey(t *testing.T) {
 	t.Setenv(a2aDispatcherJobPolicyEnvVar, "true")
 	ctx, admin, dispatcher, agent := envtestJobPolicySetup(t)
 	profiles := []agentv1alpha1.AgentProfile{unattendedProfile(agent, "tse")}
-	templates := dispatchJobTemplates(agent, profiles, false, "", nil)
+	templates := dispatchJobTemplates(agent, profiles, false, "")
 	callers := inferenceKeyCallers{secrets: map[string]types.NamespacedName{}}
 	for _, tier := range []string{agentv1alpha1.AgentProfileTierRead, agentv1alpha1.AgentProfileTierUnattended} {
 		c := tierInferenceKeyClass(agent, tier)

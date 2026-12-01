@@ -102,8 +102,8 @@ const (
 // pool's pod (buildProfileWorkerPodSpec) in one-shot mode, which serves one
 // task and exits (PROFILE_WORKER_ONE_SHOT, restartPolicy Never), under the
 // (profile, tier)'s ServiceAccount.
-func profileWorkerPodSpecForJob(agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.AgentProfile, tier string, imageVolumes bool, gitopsState map[string]string) corev1.PodSpec {
-	return buildProfileWorkerPodSpec(agent, p, tier, agentProfileServiceAccountName(p, tier), profileWorkerOneShot, imageVolumes, gitopsState)
+func profileWorkerPodSpecForJob(agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.AgentProfile, tier string, imageVolumes bool) corev1.PodSpec {
+	return buildProfileWorkerPodSpec(agent, p, tier, agentProfileServiceAccountName(p, tier), profileWorkerOneShot, imageVolumes)
 }
 
 // buildProfileJobTemplate is the pod template a profile's unattended Jobs
@@ -116,12 +116,12 @@ func profileWorkerPodSpecForJob(agent *agentv1alpha1.PlatformAgent, p *agentv1al
 // verifies its task credential against it before it runs a script (#5622),
 // and refuses without it. Public, so a plain value, and a rotated key
 // changes the template, as it rolls the proxy.
-func buildProfileJobTemplate(agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.AgentProfile, imageVolumes bool, taskSigningPublic string, gitopsState map[string]string) *corev1.PodTemplateSpec {
+func buildProfileJobTemplate(agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.AgentProfile, imageVolumes bool, taskSigningPublic string) *corev1.PodTemplateSpec {
 	tier := unattendedTierOf(p)
 	if tier == "" {
 		tier = agentv1alpha1.AgentProfileTierUnattended
 	}
-	return buildProfileJobTemplateAt(agent, p, tier, imageVolumes, taskSigningPublic, gitopsState)
+	return buildProfileJobTemplateAt(agent, p, tier, imageVolumes, taskSigningPublic)
 }
 
 // buildProfileJobTemplateAt is the pod template a profile's Jobs at tier
@@ -131,8 +131,8 @@ func buildProfileJobTemplate(agent *agentv1alpha1.PlatformAgent, p *agentv1alpha
 // comparison), with the worker labels for that tier. At a tier that isn't
 // unattended only permit-carrying tasks run on it (#5646). Every tier's
 // carries the task-signing key, as a script-run task may run at any of them.
-func buildProfileJobTemplateAt(agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.AgentProfile, tier string, imageVolumes bool, taskSigningPublic string, gitopsState map[string]string) *corev1.PodTemplateSpec {
-	spec := profileWorkerPodSpecForJob(agent, p, tier, imageVolumes, gitopsState)
+func buildProfileJobTemplateAt(agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.AgentProfile, tier string, imageVolumes bool, taskSigningPublic string) *corev1.PodTemplateSpec {
+	spec := profileWorkerPodSpecForJob(agent, p, tier, imageVolumes)
 	if taskSigningPublic != "" {
 		spec.Containers[0].Env = append(spec.Containers[0].Env, corev1.EnvVar{Name: profileWorkerTaskSigningKeysEnvVar, Value: taskSigningPublic})
 	}
@@ -298,7 +298,7 @@ func dispatchJobParamName(p *agentv1alpha1.AgentProfile, tier string) string {
 // none, so no new Job starts there (#5638). A profile whose worker would
 // never schedule (profileWorkerToolsProblem) gets none, as it gets no pool;
 // dispatchJobToolsProblems says why.
-func dispatchJobTemplates(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, imageVolumes bool, taskSigningPublic string, gitopsState map[string]string) map[string]profileJobTemplates {
+func dispatchJobTemplates(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, imageVolumes bool, taskSigningPublic string) map[string]profileJobTemplates {
 	if !dispatcherJobPolicyRendered() {
 		return nil
 	}
@@ -312,7 +312,7 @@ func dispatchJobTemplates(agent *agentv1alpha1.PlatformAgent, profiles []agentv1
 		}
 		set := profileJobTemplates{}
 		for _, tier := range dispatchJobTiersOf(p, res) {
-			set[dispatchJobParamName(p, tier)] = buildProfileJobTemplateAt(agent, p, tier, imageVolumes, taskSigningPublic, gitopsState)
+			set[dispatchJobParamName(p, tier)] = buildProfileJobTemplateAt(agent, p, tier, imageVolumes, taskSigningPublic)
 		}
 		if len(set) > 0 {
 			out[p.Name] = set

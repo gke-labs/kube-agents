@@ -2,11 +2,14 @@ package controller
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -18,155 +21,175 @@ const (
 	gitopsStateTestGitOps  = `{"type":"github","url":"https://github.com/acme/gitops"}`
 )
 
-// gitopsStateEnvOf is the worker container's gitops-state variables, by name.
-func gitopsStateEnvOf(t *testing.T, spec corev1.PodSpec) map[string]string {
-	t.Helper()
-	out := map[string]string{}
-	for _, e := range spec.Containers[0].Env {
-		for _, k := range profileWorkerGitopsStateEnvNames {
-			if e.Name == k.env {
-				out[e.Name] = e.Value
+// gitopsStateMountOf is the worker container's mount of the gitops state's
+// copy, and the volume behind it, or false when the pod has none.
+func gitopsStateMountOf(spec corev1.PodSpec) (corev1.VolumeMount, corev1.Volume, bool) {
+	for _, m := range spec.Containers[0].VolumeMounts {
+		if m.MountPath != gitopsStateDir {
+			continue
+		}
+		for _, v := range spec.Volumes {
+			if v.Name == m.Name {
+				return m, v, true
 			}
 		}
+	}
+	return corev1.VolumeMount{}, corev1.Volume{}, false
+}
+
+// Every profile worker pod, the warm pool's and the Job's, mounts the gitops
+// state's copy read-only at the path the scripts' reader takes as the
+// state's only source (gke-labs/kube-agents#7632). The pod spec names the
+// copy and holds none of its data, so its size doesn't follow the
+// repository list.
+func TestEveryWorkerPodMountsTheGitopsStateCopyReadOnly(t *testing.T) {
+	agent := a2aTestAgent()
+	profile := testAgentProfile(agent.Namespace, "auditor")
+	pool := buildProfilePool(agent, &profile, "read", "agentprofile-auditor-read", false)
+	job := buildProfileJobTemplateAt(agent, &profile, "read", false, "")
+	for name, spec := range map[string]corev1.PodSpec{"pool": pool.Spec.Template.Spec, "Job template": job.Spec} {
+		m, v, ok := gitopsStateMountOf(spec)
+		if !ok {
+			t.Errorf("the %s mounts nothing at %s", name, gitopsStateDir)
+			continue
+		}
+		if !m.ReadOnly || m.SubPath != "" {
+			t.Errorf("the %s: mount %+v, want read-only and whole (a subPath gets no updates)", name, m)
+		}
+		if v.ConfigMap == nil || v.ConfigMap.Name != profileGitopsStateName(agent) || v.ConfigMap.Optional == nil || !*v.ConfigMap.Optional {
+			t.Errorf("the %s: volume %+v, want the copy %s, optional", name, v.VolumeSource, profileGitopsStateName(agent))
+		}
+		for _, e := range spec.Containers[0].Env {
+			if strings.HasPrefix(e.Name, "GITOPS_STATE_") {
+				t.Errorf("the %s carries %s; the state comes from the mount alone", name, e.Name)
+			}
+		}
+	}
+}
+
+// The copy holds only the keys the report store key is resolved from, each
+// rebuilt from the source; nothing else the source holds reaches the profile
+// namespace. A key the source doesn't hold is left out.
+func TestTheGitopsStateCopyHoldsOnlyTheStoreKeyFields(t *testing.T) {
+	src := map[string]string{
+		gitopsStateManagedReposKey: `[{"type":"github","url":"https://x:ghp_secret@github.com/acme/gitops"}]`,
+		gitopsStateGitOpsRepoKey:   `{"type":"github","url":"https://tok@github.com/acme/gitops"}`,
+		gitopsStateGitHubHostKey:   "ghe.example.com",
+		gitopsStateContextReposKey: `[{"type":"github","url":"https://github.com/acme/docs"}]`,
+		"inference_api_key":        "sk-not-for-the-copy",
+		"anything_else":            "x",
+	}
+	got := profileWorkerGitopsStateData(src)
+	want := map[string]string{
+		gitopsStateManagedReposKey: `[{"type":"github","url":"https://github.com/acme/gitops"}]`,
+		gitopsStateContextReposKey: `[{"type":"github","url":"https://github.com/acme/docs"}]`,
+		gitopsStateGitOpsRepoKey:   `{"type":"github","url":"https://github.com/acme/gitops"}`,
+		gitopsStateGitHubHostKey:   "ghe.example.com",
+	}
+	if len(got) != len(want) {
+		t.Errorf("copy holds keys %v, want exactly %v", keysOf(got), keysOf(want))
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+	for _, v := range got {
+		for _, leak := range []string{"ghp_secret", "tok@", "sk-not-for-the-copy"} {
+			if strings.Contains(v, leak) {
+				t.Errorf("the copy carries %q: %q", leak, v)
+			}
+		}
+	}
+	if got := profileWorkerGitopsStateData(map[string]string{gitopsStateGitHubHostKey: "ghe.example.com"}); len(got) != 1 {
+		t.Errorf("a source holding only github_host copies %v", got)
+	}
+	if got := profileWorkerGitopsStateData(nil); len(got) != 0 {
+		t.Errorf("no source copies %v", got)
+	}
+	for _, bad := range []string{`not json`, `[null]`} {
+		if got := profileWorkerGitopsStateData(map[string]string{gitopsStateManagedReposKey: bad}); got[gitopsStateManagedReposKey] != profileWorkerUnusableRepos {
+			t.Errorf("managed_repos %s copies %q, want the marker", bad, got[gitopsStateManagedReposKey])
+		}
+	}
+}
+
+// The scripts' test that the reader refuses the marker uses this exact text,
+// so a change to one side fails here rather than going unnoticed.
+func TestTheUnusableMarkerIsTheTextTheReaderTestRefuses(t *testing.T) {
+	raw, err := os.ReadFile("../../../agents/platform/scripts/test_gitops_workspace.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"`+profileWorkerUnusableRepos+`"`) {
+		t.Errorf("test_gitops_workspace.py no longer refuses %q; keep the two in step", profileWorkerUnusableRepos)
+	}
+}
+
+func keysOf(m map[string]string) []string {
+	var out []string
+	for k := range m {
+		out = append(out, k)
 	}
 	return out
 }
 
-// A profile worker has no state mount and no kubectl read, so it gets the
-// gitops-state keys its report store key is resolved from as environment
-// (gke-labs/kube-agents#7632): the three keys, verbatim, in both the pool's
-// pod and the Job's; context_repos and any other key stay off. With no
-// ConfigMap nothing renders; a live ConfigMap that registers no repository
-// renders managed_repos empty (no forge) and nothing else.
-func TestTheWorkerPodCarriesTheGitopsStateItsStoreKeyNeeds(t *testing.T) {
-	agent := a2aTestAgent()
-	profile := testAgentProfile(agent.Namespace, "auditor")
-	full := map[string]string{
-		gitopsStateManagedReposKey: gitopsStateTestManaged,
-		gitopsStateGitOpsRepoKey:   gitopsStateTestGitOps,
-		gitopsStateGitHubHostKey:   "ghe.example.com",
-		gitopsStateContextReposKey: `[{"type":"github","url":"https://github.com/acme/docs"}]`,
-		"something_else":           "x",
-	}
-	want := map[string]string{
-		"GITOPS_STATE_MANAGED_REPOS": gitopsStateTestManaged,
-		"GITOPS_STATE_GITOPS_REPO":   gitopsStateTestGitOps,
-		"GITOPS_STATE_GITHUB_HOST":   "ghe.example.com",
-	}
-	for _, mode := range []profileWorkerMode{profileWorkerPool, profileWorkerOneShot} {
-		spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", mode, false, full)
-		got := gitopsStateEnvOf(t, spec)
-		if len(got) != len(want) {
-			t.Errorf("mode %v: gitops-state env %v, want %v", mode, got, want)
-		}
-		for k, v := range want {
-			if got[k] != v {
-				t.Errorf("mode %v: %s=%q, want %q", mode, k, got[k], v)
-			}
-		}
-		for _, e := range spec.Containers[0].Env {
-			if e.Value == full[gitopsStateContextReposKey] || e.Value == "x" {
-				t.Errorf("mode %v: %s carries a key the store key doesn't read", mode, e.Name)
-			}
-		}
-	}
-	pool := buildProfilePool(agent, &profile, "read", "agentprofile-auditor-read", false, full)
-	job := buildProfileJobTemplateAt(agent, &profile, "read", false, "", full)
-	for name, spec := range map[string]corev1.PodSpec{"pool": pool.Spec.Template.Spec, "Job template": job.Spec} {
-		if got := gitopsStateEnvOf(t, spec)["GITOPS_STATE_MANAGED_REPOS"]; got != gitopsStateTestManaged {
-			t.Errorf("the %s: GITOPS_STATE_MANAGED_REPOS=%q, want the ConfigMap's list", name, got)
-		}
-	}
-
-	// No ConfigMap yet: nothing rendered, the pod as before.
-	bare := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false, nil)
-	if got := gitopsStateEnvOf(t, bare); len(got) != 0 {
-		t.Errorf("no ConfigMap: gitops-state env %v, want none", got)
-	}
-	// A live ConfigMap that registers no repository (an install with no
-	// forge leaves the key out): managed_repos rendered empty, which the
-	// reader takes as no forge, and nothing else.
-	for name, state := range map[string]map[string]string{
-		"no keys":            {},
-		"blank keys":         {gitopsStateManagedReposKey: "", gitopsStateGitOpsRepoKey: "  ", gitopsStateGitHubHostKey: ""},
-		"context_repos only": {gitopsStateContextReposKey: `[{"type":"github","url":"https://github.com/acme/docs"}]`},
-	} {
-		spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false, state)
-		got := gitopsStateEnvOf(t, spec)
-		if v, ok := got["GITOPS_STATE_MANAGED_REPOS"]; len(got) != 1 || !ok || v != "" {
-			t.Errorf("%s: gitops-state env %v, want GITOPS_STATE_MANAGED_REPOS empty and nothing else", name, got)
-		}
-	}
-	only := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false,
-		map[string]string{gitopsStateManagedReposKey: gitopsStateTestManaged})
-	if got := gitopsStateEnvOf(t, only); len(got) != 1 || got["GITOPS_STATE_MANAGED_REPOS"] != gitopsStateTestManaged {
-		t.Errorf("managed_repos alone renders %v, want that one variable", got)
-	}
-}
-
-// Both renderings of a profile worker, the warm pool and the Job template,
-// take the gitops state from the live ConfigMap, repositories the reconcile
-// merged in since the seed included, and the next pass after the ConfigMap
-// changes renders the change into both. With no ConfigMap neither carries
-// any.
-func TestBothWorkerRendersTakeTheLiveGitopsState(t *testing.T) {
+// The reconcile keeps the copy in step with the live source, repositories
+// merged in since the seed included, without changing a pod spec: a change
+// of the list reaches running pods through the mount and rolls no pool.
+// With no source the copy is empty; deleting the pools removes the copy.
+func TestTheGitopsStateCopyFollowsTheLiveSource(t *testing.T) {
 	agent := a2aTestAgent()
 	live := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: agent.Name + gitopsStateConfigMapSuffix, Namespace: agent.Namespace},
 		Data: map[string]string{
 			gitopsStateManagedReposKey: gitopsStateTestManaged,
 			gitopsStateGitOpsRepoKey:   gitopsStateTestGitOps,
+			gitopsStateContextReposKey: `[{"type":"github","url":"https://github.com/acme/docs"}]`,
 		},
 	}
 	r, c := jobTemplateTestReconciler(t, agent, live)
 	ctx := context.Background()
 	profiles := []agentv1alpha1.AgentProfile{unattendedProfile(agent, "tse")}
 	pns := profileNamespaceName(agent)
-	renders := func() map[string]corev1.PodSpec {
+	pass := func() (map[string]string, corev1.PodTemplateSpec) {
 		t.Helper()
 		if profileErr, err := r.reconcileA2ADispatcher(ctx, agent, profiles, true); err != nil || profileErr != nil {
 			t.Fatalf("reconcile: %v / %v", err, profileErr)
+		}
+		var cp corev1.ConfigMap
+		if err := c.Get(ctx, types.NamespacedName{Namespace: pns, Name: profileGitopsStateName(agent)}, &cp); err != nil {
+			t.Fatalf("the copy: %v", err)
+		}
+		if !renderedByAgent(&cp, agent, profileGitopsStateComponent) {
+			t.Errorf("the copy's labels %v don't mark it this agent's", cp.Labels)
 		}
 		var pool appsv1.Deployment
 		if err := c.Get(ctx, types.NamespacedName{Namespace: pns, Name: profilePoolName("tse", agentv1alpha1.AgentProfileTierRead)}, &pool); err != nil {
 			t.Fatalf("the read tier's warm pool: %v", err)
 		}
-		out := map[string]corev1.PodSpec{"pool": pool.Spec.Template.Spec}
-		for _, name := range []string{dispatchJobTemplatePrefix + "tse", dispatchJobTierTemplatePrefix + "tse.read"} {
-			var param agentv1alpha1.DispatchJobTemplate
-			if err := c.Get(ctx, types.NamespacedName{Namespace: pns, Name: name}, &param); err != nil {
-				t.Fatalf("the param %s: %v", name, err)
-			}
-			held, ok := dispatchJobParamTemplate(&param)
-			if !ok {
-				t.Fatalf("%s holds no template", name)
-			}
-			out[name] = held.Spec
-		}
-		return out
+		return cp.Data, pool.Spec.Template
 	}
-	check := func(stage string, want map[string]string) {
+	check := func(stage string, got, want map[string]string) {
 		t.Helper()
-		for name, spec := range renders() {
-			got := gitopsStateEnvOf(t, spec)
-			if len(got) != len(want) {
-				t.Errorf("%s: the %s carries %v, want %v", stage, name, got, want)
-				continue
-			}
-			for k, v := range want {
-				if got[k] != v {
-					t.Errorf("%s: the %s has %s=%q, want %q", stage, name, k, got[k], v)
-				}
+		if len(got) != len(want) {
+			t.Errorf("%s: the copy holds %v, want %v", stage, got, want)
+			return
+		}
+		for k, v := range want {
+			if got[k] != v {
+				t.Errorf("%s: the copy's %s = %q, want %q", stage, k, got[k], v)
 			}
 		}
 	}
 
-	check("first pass", map[string]string{
-		"GITOPS_STATE_MANAGED_REPOS": gitopsStateTestManaged,
-		"GITOPS_STATE_GITOPS_REPO":   gitopsStateTestGitOps,
+	data, first := pass()
+	check("first pass", data, map[string]string{
+		gitopsStateManagedReposKey: gitopsStateTestManaged,
+		gitopsStateGitOpsRepoKey:   gitopsStateTestGitOps,
+		gitopsStateContextReposKey: `[{"type":"github","url":"https://github.com/acme/docs"}]`,
 	})
 
-	// A repository registered since, and the gitops role gone.
 	added := `[{"type":"github","url":"https://github.com/acme/gitops"},{"type":"github","url":"https://github.com/acme/apps"},{"type":"github","url":"https://github.com/acme/infra"}]`
 	if err := c.Get(ctx, types.NamespacedName{Namespace: live.Namespace, Name: live.Name}, live); err != nil {
 		t.Fatal(err)
@@ -175,77 +198,68 @@ func TestBothWorkerRendersTakeTheLiveGitopsState(t *testing.T) {
 	if err := c.Update(ctx, live); err != nil {
 		t.Fatal(err)
 	}
-	check("after the ConfigMap changed", map[string]string{"GITOPS_STATE_MANAGED_REPOS": added})
-
-	// A list the operator can't use reaches the worker as the marker, which
-	// its reader refuses, never as an empty list (no forge).
-	for stage, bad := range map[string]string{
-		"an unparseable list":      `not json`,
-		"one entry not a repo URL": `[{"type":"github","url":"https://github.com/acme/infra"},{"type":"github","url":"::"}]`,
-	} {
-		if err := c.Get(ctx, types.NamespacedName{Namespace: live.Namespace, Name: live.Name}, live); err != nil {
-			t.Fatal(err)
-		}
-		live.Data = map[string]string{gitopsStateManagedReposKey: bad}
-		if err := c.Update(ctx, live); err != nil {
-			t.Fatal(err)
-		}
-		check(stage, map[string]string{"GITOPS_STATE_MANAGED_REPOS": profileWorkerUnusableRepos})
+	data, second := pass()
+	check("after the source changed", data, map[string]string{gitopsStateManagedReposKey: added})
+	if !equality.Semantic.DeepEqual(first, second) {
+		t.Error("a change of the repository list changed the pool's pod template, which rolls the pool")
 	}
 
 	if err := c.Delete(ctx, live); err != nil {
 		t.Fatal(err)
 	}
-	check("with no ConfigMap", map[string]string{})
+	data, _ = pass()
+	check("with no source", data, map[string]string{})
+
+	if err := r.deleteProfilePools(ctx, agent); err != nil {
+		t.Fatal(err)
+	}
+	var gone corev1.ConfigMap
+	if err := c.Get(ctx, types.NamespacedName{Namespace: pns, Name: profileGitopsStateName(agent)}, &gone); !apierrors.IsNotFound(err) {
+		t.Errorf("after the pools are deleted the copy reads %v, want gone", err)
+	}
 }
 
-// A credential an administrator pasted into the live ConfigMap (userinfo in a
-// clone URL) never reaches a profile worker's pod spec: each entry is rebuilt
-// from its host and path. A list that doesn't parse, or holds an entry that
-// doesn't, renders nothing.
-func TestProfileWorkerGitopsStateDropsUserinfo(t *testing.T) {
-	got, ok := profileWorkerManagedRepos(`[{"type":"github","url":"https://x:ghp_secret@github.com/acme/infra"},{"type":"gitlab","url":"git@gitlab.example.com:team/app.git"}]`)
-	if !ok {
-		t.Fatal("a parseable list was refused")
-	}
-	if strings.Contains(got, "ghp_secret") || strings.Contains(got, "x:") || strings.Contains(got, "git@") {
-		t.Errorf("rendered list keeps userinfo: %s", got)
-	}
-	if want := `[{"type":"github","url":"https://github.com/acme/infra"},{"type":"gitlab","url":"https://gitlab.example.com/team/app"}]`; got != want {
-		t.Errorf("rendered list = %s, want %s", got, want)
-	}
-	if _, ok := profileWorkerManagedRepos(`not json`); ok {
-		t.Error("an unparseable list rendered")
-	}
-	if got, ok := profileWorkerManagedRepos(`[{"type":"github","url":"https://github.com/acme/infra"},{"type":"github","url":"::"}]`); ok {
-		t.Errorf("a list with an entry that doesn't parse rendered shorter: %s", got)
-	}
-	if got, ok := profileWorkerRepoValue("git@gitlab.example.com:team/app.git"); !ok || got != "https://gitlab.example.com/team/app" {
-		t.Errorf("an scp remote = %q, %v; want it rebuilt with its host", got, ok)
-	}
-	for _, unusable := range []string{`[{"url":"https://github.com/acme/fleet"}]`, `[{"type":"github"}]`, `[null]`, `[{"type":" ","url":" "}]`} {
-		if got, ok := profileWorkerManagedRepos(unusable); ok {
-			t.Errorf("%s, whose entries are all unusable, rendered %q; want refused, so the worker gets the marker", unusable, got)
+// A credential an administrator pasted into the source (userinfo in a clone
+// URL) never reaches the profile namespace, and everything else about an
+// entry is kept as written, so the reader on a worker names and skips the
+// same entries it does on a platform pod: ports, queries, fragments and scp
+// remotes included.
+func TestProfileWorkerRepoListCutsOnlyTheUserinfo(t *testing.T) {
+	for name, tc := range map[string]struct{ in, want string }{
+		"URL userinfo cut":                   {`[{"type":"github","url":"https://x:ghp_secret@github.com/acme/infra"}]`, `[{"type":"github","url":"https://github.com/acme/infra"}]`},
+		"user only cut":                      {`[{"type":"github","url":"https://tok@github.com/acme/infra"}]`, `[{"type":"github","url":"https://github.com/acme/infra"}]`},
+		"port kept":                          {`[{"type":"gitlab","url":"https://gitlab.corp:8443/g/p"}]`, `[{"type":"gitlab","url":"https://gitlab.corp:8443/g/p"}]`},
+		"port and userinfo":                  {`[{"type":"gitea","url":"http://u:p@gitea.corp:3000/o/r"}]`, `[{"type":"gitea","url":"http://gitea.corp:3000/o/r"}]`},
+		"schemeless port kept":               {`[{"type":"gitlab","url":"gitlab.corp:8443/g/p"}]`, `[{"type":"gitlab","url":"gitlab.corp:8443/g/p"}]`},
+		"fragment kept":                      {`[{"type":"github","url":"github.com/acme/fleet#x"},{"type":"github","url":"github.com/acme/apps"}]`, `[{"type":"github","url":"github.com/acme/fleet#x"},{"type":"github","url":"github.com/acme/apps"}]`},
+		"scp login kept":                     {`[{"type":"gitlab","url":"git@gitlab.example.com:team/app.git"}]`, `[{"type":"gitlab","url":"git@gitlab.example.com:team/app.git"}]`},
+		"scp password cut":                   {`[{"type":"github","url":"user:tok@github.com:o/r"},{"type":"github","url":"github.com/acme/apps"}]`, `[{"type":"github","url":"user@github.com:o/r"},{"type":"github","url":"github.com/acme/apps"}]`},
+		"ref kept, others dropped":           {`[{"type":"github","url":"github.com/acme/docs","ref":"main","note":"x"}]`, `[{"ref":"main","type":"github","url":"github.com/acme/docs"}]`},
+		"non-object entry left out":          {`[1,{"type":"github","url":"github.com/acme/apps"}]`, `[{"type":"github","url":"github.com/acme/apps"}]`},
+		"unusable entry kept for the reader": {`[{"type":"github"},{"type":"github","url":123}]`, `[{"type":"github"},{"type":"github"}]`},
+		"empty list":                         {`[]`, `[]`},
+		"empty value":                        {``, ``},
+	} {
+		got, ok := profileWorkerRepoList(tc.in)
+		if !ok || got != tc.want {
+			t.Errorf("%s: %s copies %q, %v; want %q", name, tc.in, got, ok, tc.want)
+		}
+		if strings.Contains(got, "ghp_secret") || strings.Contains(got, "tok@") || strings.Contains(got, "u:p@") {
+			t.Errorf("%s: the copy keeps userinfo: %s", name, got)
 		}
 	}
-	if got, ok := profileWorkerManagedRepos(`[{"type":"github"},{"type":"github","url":"https://github.com/acme/fleet"}]`); !ok || got != `[{"type":"github","url":"https://github.com/acme/fleet"}]` {
-		t.Errorf("a blank entry beside a usable one = %q, %v; want the usable one, as the mount's reader reads it", got, ok)
-	}
-	for _, empty := range []string{"", "[]", " [] "} {
-		if got, ok := profileWorkerManagedRepos(empty); !ok || got != "" {
-			t.Errorf("%q = %q, %v; want empty and accepted (no forge)", empty, got, ok)
+	for _, bad := range []string{`not json`, `{"type":"github"}`, `[null]`, `["https://tok@github.com/acme/infra"]`} {
+		if got, ok := profileWorkerRepoList(bad); ok {
+			t.Errorf("%s copies %q; want refused, so the copy holds the marker", bad, got)
 		}
 	}
-	if got, ok := profileWorkerManagedRepos(""); !ok || got != "" {
-		t.Errorf("an empty list = %q, %v; want empty and accepted", got, ok)
-	}
-	if got, ok := profileWorkerGitOpsRepo(`{"type":"github","url":"https://tok@github.com/acme/infra"}`); !ok || got != `{"type":"github","url":"https://github.com/acme/infra"}` {
+	if got, ok := profileWorkerGitOpsRepo(`{"type":"github","url":"https://tok@github.com:8443/acme/infra"}`); !ok || got != `{"type":"github","url":"https://github.com:8443/acme/infra"}` {
 		t.Errorf("gitops_repo entry with userinfo = %q, %v", got, ok)
 	}
-	if got, ok := profileWorkerRepoValue("https://tok@github.com/acme/infra"); !ok || got != "https://github.com/acme/infra" {
-		t.Errorf("a URL with userinfo = %q, %v", got, ok)
-	}
-	if got, ok := profileWorkerRepoValue("acme/infra"); !ok || got != "acme/infra" {
+	if got, ok := profileWorkerGitOpsRepo("acme/infra"); !ok || got != "acme/infra" {
 		t.Errorf("a bare gitops_repo = %q, %v", got, ok)
+	}
+	if got := profileWorkerGitopsStateData(map[string]string{gitopsStateGitHubHostKey: "--flags-file=/x"}); len(got) != 0 {
+		t.Errorf("a github_host that isn't a hostname copies %v", got)
 	}
 }
