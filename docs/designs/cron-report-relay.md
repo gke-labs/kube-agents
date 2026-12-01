@@ -117,13 +117,22 @@ reach seeded-c, so this run didn't check it." when every reason says the cluster
 was unreachable, "Didn't check seeded-c this run." otherwise, or a count past
 three names), or, when the body has no such table, gives the relayed line's own
 words for what was not scanned, since a silent gap reads as clean; then the
-ledger link. The relayed line itself, which carries the resolved count and any
-remediation pull requests, is left off the headline and is not posted under it either: every headline links the ledger issue, whose delta comment lists the resolved findings and which the remediation pull requests link back to. The relayed line is the report's last line; when that line is only the ledger link,
+ledger link. When the relayed report lists fix pull requests this run opened in
+the ledger's repository (`- Pull requests opened: <url>, ...`), the card leads
+with them directly under the headline and above the findings (`Opened 4 fix pull
+requests: #101, #102, #103, #104`, capped at five with an `and N more` tail),
+with a `Fix PR #N ↗` link button for each ahead of the ledger button (and inline
+`[PR #N](url)` links in the markdown text and fallback). When a run opened no
+fix pull requests, the card stays unchanged. The relayed line itself, which
+carries the resolved count, is left off the headline and is not posted under it
+either: every headline links the ledger issue, whose delta comment lists the
+resolved findings. The relayed line is the report's last line; when that line is only the ledger link,
 the last unindented, non-list line above it that reads as the audit line (its coverage, a
 findings total or a change count) stands in for it, else the last such line with any count. A closed issue is a clean run, which closes the ledger and then retitles it to
 0 findings above its old body, so the headline is "<Name>: clean. Ledger closed."
 and the link, unless the relayed line counts a finding. When the issue cannot be read or does not parse,
-the leg posts the relayed line in bold with the link. Not parsing includes a title
+the leg posts the relayed line in bold (with the opened fix PRs line beneath it
+when any were opened) and the ledger link. Not parsing includes a title
 of 0 findings, a body listing no finding, a "<n> new" above the
 title's count, a title whose count disagrees with the finding total the relayed
 line states, an issue that disagrees with the count the line leads with (fleet-audit's own
@@ -161,9 +170,10 @@ headline beside the scheduler's raw copy.
 
 When the credential proxy's Slack relay is also in the environment and the issue
 parses, the headline goes out as Block Kit instead of text. `_post_audit_blocks`
-builds it with `slack_audit_report.blocks_from_issue` (the same headline, rows and
-lines, a "Look at the first one" button when a finding is listed, and a link button
-to the ledger; nothing folds) and posts it once through `slack_blocks_post`
+builds it with `slack_audit_report.blocks_from_issue` (the same headline, opened
+fix PRs line when any, rows and lines, a "Look at the first one" button when a
+finding is listed, and link buttons for up to five opened fix PRs ahead of the
+ledger link button; nothing folds) and posts it once through `slack_blocks_post`
 to the relay's `chat.postMessage`, because `hermes send` takes text only. A click on
 a choice button runs as the clicker's turn in the thread, carrying the button's
 label, which is also its value. The leg posts the text headline

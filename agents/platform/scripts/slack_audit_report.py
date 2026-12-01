@@ -36,11 +36,19 @@ optional ``<!-- finding-new -->`` line beneath it) and are read after the full
 sections; the collector's held rows under ``## Held by the collector`` are not
 this run's findings, and a ``#`` line inside a finding's fenced evidence ends
 no section.
-Nothing in the report's own text can set the counts or pick the link, beyond
-its last URL; its line can only withhold them.
+Nothing in the report's own text can set the finding counts or pick the ledger
+link, beyond its last URL; its line can only withhold them. Only fix pull
+request URLs in the ledger's own repository on a ``- Pull requests opened:``
+line are read from the report.
 
 The headline carries one number, the count of the most severe findings
 present: "<Name>: 2 critical findings", the name as the title writes it.
+When the relayed report lists fix pull requests this run opened in the ledger's
+repository (``- Pull requests opened: <url>, ...``), a line under the headline
+and above the findings leads with them ("Opened 2 fix pull requests: #101, #102",
+capped at ``OPENED_PRS_MAX`` with a "and N more" tail, and linked inline in
+markdown or as "Fix PR #N ↗" link buttons ahead of the ledger button on cards).
+When a run opened none, the card stays unchanged.
 Up to ``CRITICAL_ROWS_MAX`` critical findings are listed under it, or the top two of a lower
 severity when there is none, a new one tagged "· _new_"; the body's summary
 line ("7 findings: 2 critical, 1 major, 4 minor.") counts the rest by severity
@@ -327,6 +335,30 @@ ACTION_ID_PREFIX = "kage_audit"
 LOOK_FIRST = "Look at the first one"
 LEDGER_BUTTON = "Ledger issue #{number} ↗"
 
+#: A line in fleet-audit's chat report naming pull requests this run opened
+#: (``audit_report.render_chat_report`` writes ``- Pull requests opened: <url>, ...``).
+OPENED_PRS_LINE = re.compile(
+    r"^[ \t]*(?:[-*+][ \t]+)?(?:fix[ \t]+)?pull[ \t]+requests?[ \t]+opened[ \t]*:(?P<rest>[^\r\n]{0,4000})",
+    re.IGNORECASE | re.MULTILINE,
+)
+#: Path segments separating a repository URL from its issue or pull request number.
+ISSUE_PATH_PART = "/issues/"
+PR_PATH_PART = "/pull/"
+#: Lookbehind and number pattern bounding an opened PR URL in the ledger's repository.
+PR_URL_LOOKBEHIND = r"(?<![^\s,;(<\[])"
+PR_NUMBER_SUFFIX = r"(?P<number>[1-9]\d{0,8})(?![0-9A-Za-z_-])"
+#: The most opened fix pull requests named individually on a card (and given
+#: their own link buttons); matches fleet-audit's per-run sweep cap of 5 and
+#: stays under ``chat_message.LINKS_MAX`` with the ledger button beside them.
+OPENED_PRS_MAX = 5
+OPENED_PR_LINE = "Opened {count} fix {noun}: {refs}"
+OPENED_PR_LINE_MORE = "Opened {count} fix {noun}: {refs}, and {more} more"
+OPENED_PR_NOUN = ("pull request", "pull requests")
+OPENED_PR_REF = "#{number}"
+OPENED_PR_MD_LINK = "[PR #{number}]({url})"
+OPENED_PR_BUTTON = "Fix PR #{number} ↗"
+OPENED_PR_SEPARATOR = ", "
+
 #: fleet-audit's summary of a run with no ledger issue
 #: (``audit_report.render_no_forge_summary``): its first line is the headline,
 #: "<Name>: <n> <severity> finding(s)" or "<Name>: no findings" and what
@@ -374,6 +406,11 @@ WRONG_READ_MAX = 4000
 class LedgerRef(NamedTuple):
     url: str
     repo: str
+    number: int
+
+
+class PullRequestRef(NamedTuple):
+    url: str
     number: int
 
 
@@ -809,6 +846,57 @@ def _card(parsed: AuditReport) -> Card:
     return Card(headline, [_row(finding) for finding in shown], more, _unreached(parsed))
 
 
+def _opened_prs(report: str, ref: LedgerRef) -> list[PullRequestRef]:
+    """Fix pull requests named on ``report``'s opened-PR line in ``ref``'s repository, in order.
+
+    Only URLs on the exact host and ``owner/repo`` of the verified ledger ``ref``
+    are accepted, deduplicated by PR number while preserving order. Lines for
+    already-open ("waiting for review") or closed pull requests are ignored.
+    """
+    if not report or ISSUE_PATH_PART not in ref.url:
+        return []
+    pr_base = ref.url.rsplit(ISSUE_PATH_PART, 1)[0] + PR_PATH_PART
+    pattern = re.compile(PR_URL_LOOKBEHIND + re.escape(pr_base) + PR_NUMBER_SUFFIX, re.IGNORECASE)
+    found: list[PullRequestRef] = []
+    seen: set[int] = set()
+    for line_match in OPENED_PRS_LINE.finditer(report):
+        for pr_match in pattern.finditer(line_match.group("rest")):
+            number = int(pr_match.group("number"))
+            if number not in seen:
+                seen.add(number)
+                found.append(PullRequestRef(f"{pr_base}{number}", number))
+    return found
+
+
+def _opened_prs_line(prs: list[PullRequestRef], ref_template: str) -> str:
+    """Format opened fix PRs as one summary line, capped at :data:`OPENED_PRS_MAX`."""
+    if not prs:
+        return ""
+    shown = prs[:OPENED_PRS_MAX]
+    more = len(prs) - len(shown)
+    refs = OPENED_PR_SEPARATOR.join(ref_template.format(number=pr.number, url=pr.url) for pr in shown)
+    noun = OPENED_PR_NOUN[len(prs) != 1]
+    if more:
+        return OPENED_PR_LINE_MORE.format(count=len(prs), noun=noun, refs=refs, more=more)
+    return OPENED_PR_LINE.format(count=len(prs), noun=noun, refs=refs)
+
+
+def _opened_prs_detail(prs: list[PullRequestRef]) -> str:
+    """Plain one-line summary of opened fix PRs for card ``detail``."""
+    return _opened_prs_line(prs, OPENED_PR_REF)
+
+
+def _opened_prs_markdown(prs: list[PullRequestRef]) -> str:
+    """Markdown one-line summary of opened fix PRs with inline links."""
+    return _opened_prs_line(prs, OPENED_PR_MD_LINK)
+
+
+def _card_links(ref: LedgerRef, prs: list[PullRequestRef]) -> list[tuple[str, str]]:
+    """Link buttons for the card: up to :data:`OPENED_PRS_MAX` fix PRs ahead of the ledger link."""
+    pr_links = [(OPENED_PR_BUTTON.format(number=pr.number), pr.url) for pr in prs[:OPENED_PRS_MAX]]
+    return [*pr_links, (LEDGER_BUTTON.format(number=ref.number), ref.url)]
+
+
 def _after_rows(card: Card) -> list[str]:
     return [line for line in (card.more, card.gap) if line]
 
@@ -824,16 +912,19 @@ def headline_from_issue(issue: dict, ref: LedgerRef, report: str = "") -> str | 
     if parsed is None:
         return None
     card = _card(parsed)
+    prs = _opened_prs(report, ref)
     rows = [severity_row(row["severity"], row["text"]) for row in card.rows]
-    return "\n".join([f"**{card.headline}**", *rows, *_after_rows(card), link])
+    head = [f"**{card.headline}**", *([_opened_prs_markdown(prs)] if prs else [])]
+    return "\n".join([*head, *rows, *_after_rows(card), link])
 
 
 def blocks_from_issue(issue: dict, ref: LedgerRef, report: str = "") -> tuple[list[dict], str] | None:
     """The Block Kit report's ``(blocks, text)`` built from the fetched ledger issue, or None.
 
     None whenever :func:`headline_from_issue` is. ``text`` is the message's
-    mrkdwn ``text`` field: the same lines, the buttons left out and the ledger
-    link inline.
+    mrkdwn ``text`` field: the same lines (including the opened fix PRs line
+    when any were opened), the buttons left out and the fix PR and ledger links
+    inline.
     """
     links = [(LEDGER_BUTTON.format(number=ref.number), ref.url)]
     clean = _clean_name(issue, report)
@@ -845,24 +936,29 @@ def blocks_from_issue(issue: dict, ref: LedgerRef, report: str = "") -> tuple[li
     if parsed is None:
         return None
     card = _card(parsed)
+    prs = _opened_prs(report, ref)
+    detail = _opened_prs_detail(prs)
+    card_links = _card_links(ref, prs)
     after = "\n".join(_after_rows(card))
     blocks = blocks_report(
         card.headline,
+        detail=detail,
         rows=card.rows,
         after_rows=after,
         choices=[LOOK_FIRST] if card.rows else [],
-        links=links,
+        links=card_links,
         action_id_prefix=ACTION_ID_PREFIX,
     )
-    return blocks, fallback_text(card.headline, rows=card.rows, links=links, after_rows=after)
+    return blocks, fallback_text(card.headline, detail=detail, rows=card.rows, links=card_links, after_rows=after)
 
 
 def chat_from_issue(issue: dict, ref: LedgerRef, report: str = "") -> tuple[dict, str] | None:
     """:func:`blocks_from_issue`'s card as a ``kube-agents.chat/v1`` message, for the gateway.
 
     ``(chat, text)``, or None whenever :func:`blocks_from_issue` is. The same
-    headline, rows, lines under them, "Look at the first one" and ledger link,
-    composed by :func:`chat_message.report_message`. ``text`` is
+    headline, opened fix PRs line (when any), rows, lines under them,
+    "Look at the first one" and link buttons, composed by
+    :func:`chat_message.report_message`. ``text`` is
     :func:`headline_from_issue`'s markdown, the fallback the gateway posts when
     it does not lay the message out.
     """
@@ -874,12 +970,14 @@ def chat_from_issue(issue: dict, ref: LedgerRef, report: str = "") -> tuple[dict
     if clean:
         return _chat.report_message(CLEAN_CARD.format(name=clean), links=links), text
     card = _card(_parse_issue(issue, report))
+    prs = _opened_prs(report, ref)
     chat = _chat.report_message(
         card.headline,
+        detail=_opened_prs_detail(prs),
         rows=card.rows,
         after_rows="\n".join(_after_rows(card)),
         choices=[LOOK_FIRST] if card.rows else [],
-        links=links,
+        links=_card_links(ref, prs),
     )
     return chat, text
 
@@ -1058,8 +1156,12 @@ def headline_fallback(report: str, ref: LedgerRef) -> str | None:
     it is not the headline. A last line that is only the
     link falls back to the audit line above it (:func:`_ledger_line` says
     which); with none, there is no headline and the report goes out unchanged.
+    When the report lists fix pull requests opened this run in ``ref``'s
+    repository, that summary line follows the bold headline.
     """
     head = _clip(_ledger_line(report), REPORT_LINE_MAX)
     if not head:
         return None
-    return f"**{head}**\n{LEDGER_LINK.format(number=ref.number, url=ref.url)}"
+    prs = _opened_prs(report, ref)
+    lines = [f"**{head}**", *([_opened_prs_markdown(prs)] if prs else []), LEDGER_LINK.format(number=ref.number, url=ref.url)]
+    return "\n".join(lines)

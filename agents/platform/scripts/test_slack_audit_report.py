@@ -8,6 +8,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 # fleet-audit's harness, which writes the reports this module reads; appended, so
@@ -1600,6 +1601,161 @@ class SummaryCardTest(unittest.TestCase):
         start = time.monotonic()
         sar.summary_card("Audit: 1 critical finding" + "x" * LONG_INPUT + "\n" + "`critical` y" * LONG_INPUT + "\n" + sar.NO_LEDGER_NOTES[0])
         self.assertLess(time.monotonic() - start, FAST_SECONDS)
+
+
+class OpenedFixPullRequestsTest(unittest.TestCase):
+    """Scheduled audit cards lead with fix pull requests opened in the run, and stay unchanged with none."""
+
+    PR_BASE = "https://github.com/acme/fleet-config/pull/"
+
+    def _report_with_prs(self, *numbers: int, extra_lines: tuple[str, ...] = ()) -> str:
+        lines = ["Security & RBAC Posture Audit: 2 critical findings, 1 new."]
+        if numbers:
+            urls = ", ".join(f"{self.PR_BASE}{n}" for n in numbers)
+            lines.append(f"- Pull requests opened: {urls}")
+        lines.extend(extra_lines)
+        lines.append(f"Ledger: {LEDGER}")
+        return "\n".join(lines)
+
+    def test_zero_opened_prs_leaves_card_unchanged(self):
+        report_no_prs = self._report_with_prs()
+        report_other_prs = self._report_with_prs(
+            extra_lines=(
+                f"- Pull requests waiting for review: {self.PR_BASE}88",
+                f"- Pull requests closed: {self.PR_BASE}77",
+            )
+        )
+        self.assertEqual(
+            sar.headline_from_issue(ISSUE, REF, report_other_prs),
+            sar.headline_from_issue(ISSUE, REF, report_no_prs),
+        )
+        self.assertEqual(
+            sar.blocks_from_issue(ISSUE, REF, report_other_prs),
+            sar.blocks_from_issue(ISSUE, REF, report_no_prs),
+        )
+        chat, text = sar.chat_from_issue(ISSUE, REF, report_other_prs)
+        self.assertNotIn("detail", chat)
+        self.assertEqual(chat["links"], [{"text": "Ledger issue #231 ↗", "url": LEDGER}])
+        self.assertNotIn("fix pull request", text.lower())
+
+    def test_one_opened_pr_leads_above_findings_on_all_card_formats(self):
+        report = self._report_with_prs(101)
+        pr_url = f"{self.PR_BASE}101"
+
+        # Markdown headline
+        md_lines = sar.headline_from_issue(ISSUE, REF, report).splitlines()
+        self.assertEqual(md_lines[0], HEADLINE)
+        self.assertEqual(md_lines[1], f"Opened 1 fix pull request: [PR #101]({pr_url})")
+        self.assertTrue(md_lines[2].startswith("`critical` "))
+
+        # Block Kit + mrkdwn fallback
+        blocks, fallback = sar.blocks_from_issue(ISSUE, REF, report)
+        head_sections = blocks[0]["elements"]
+        self.assertEqual(len(head_sections), 2)
+        self.assertEqual(head_sections[1]["elements"], [{"type": "text", "text": "Opened 1 fix pull request: #101"}])
+        actions = [b for b in blocks if b["type"] == "actions"][0]["elements"]
+        link_buttons = [(e["text"]["text"], e["url"]) for e in actions if "url" in e]
+        self.assertEqual(link_buttons, [("Fix PR #101 ↗", pr_url), ("Ledger issue #231 ↗", LEDGER)])
+        fb_lines = fallback.splitlines()
+        self.assertEqual(fb_lines[1], "Opened 1 fix pull request: #101")
+        self.assertIn(f"<{pr_url}|Fix PR #101 ↗>", fb_lines[-1])
+
+        # kube-agents.chat/v1 message
+        chat, chat_text = sar.chat_from_issue(ISSUE, REF, report)
+        self.assertEqual(chat["detail"], "Opened 1 fix pull request: #101")
+        self.assertEqual(
+            chat["links"],
+            [{"text": "Fix PR #101 ↗", "url": pr_url}, {"text": "Ledger issue #231 ↗", "url": LEDGER}],
+        )
+        self.assertEqual(chat_text, sar.headline_from_issue(ISSUE, REF, report))
+
+        # Fallback headline when issue could not be read
+        fb_head = sar.headline_fallback(report, REF).splitlines()
+        self.assertEqual(fb_head[1], f"Opened 1 fix pull request: [PR #101]({pr_url})")
+
+    def test_multiple_opened_prs_are_listed_and_linked_in_order(self):
+        report = self._report_with_prs(101, 102, 103, 104)
+        chat, text = sar.chat_from_issue(ISSUE, REF, report)
+        self.assertEqual(chat["detail"], "Opened 4 fix pull requests: #101, #102, #103, #104")
+        self.assertEqual(
+            [link["text"] for link in chat["links"]],
+            ["Fix PR #101 ↗", "Fix PR #102 ↗", "Fix PR #103 ↗", "Fix PR #104 ↗", "Ledger issue #231 ↗"],
+        )
+        self.assertEqual(
+            text.splitlines()[1],
+            "Opened 4 fix pull requests: "
+            + ", ".join(f"[PR #{n}]({self.PR_BASE}{n})" for n in (101, 102, 103, 104)),
+        )
+
+    def test_more_than_cap_opened_prs_truncates_cleanly_within_link_budget(self):
+        report = self._report_with_prs(101, 102, 103, 104, 105, 106, 107)
+        chat, text = sar.chat_from_issue(ISSUE, REF, report)
+        self.assertEqual(chat["detail"], "Opened 7 fix pull requests: #101, #102, #103, #104, #105, and 2 more")
+        self.assertEqual(len(chat["links"]), sar.OPENED_PRS_MAX + 1)
+        self.assertLessEqual(len(chat["links"]), sar._chat.LINKS_MAX)
+        self.assertEqual(chat["links"][-1], {"text": "Ledger issue #231 ↗", "url": LEDGER})
+        self.assertLessEqual(len(chat["detail"]), sar.ROW_TEXT_MAX)
+        self.assertTrue(text.splitlines()[1].endswith(", and 2 more"))
+        # Block Kit splits 7 buttons (1 choice + 5 PR links + 1 ledger link) into rows of at most 5.
+        blocks, _ = sar.blocks_from_issue(ISSUE, REF, report)
+        action_rows = [len(b["elements"]) for b in blocks if b["type"] == "actions"]
+        self.assertEqual(action_rows, [5, 2])
+
+    def test_duplicate_pr_urls_are_deduplicated_in_order(self):
+        report = self._report_with_prs(101, 102, 101)
+        chat, _ = sar.chat_from_issue(ISSUE, REF, report)
+        self.assertEqual(chat["detail"], "Opened 2 fix pull requests: #101, #102")
+        self.assertEqual(len(chat["links"]), 3)
+
+    def test_unmanaged_repo_or_other_host_pr_urls_are_ignored(self):
+        report = (
+            "Security & RBAC Posture Audit: 2 critical findings, 1 new.\n"
+            "- Pull requests opened: https://github.com/other/repo/pull/99, "
+            "https://evil.example/acme/fleet-config/pull/98, "
+            f"https://evil.example/{self.PR_BASE}97, "
+            f"https://evil.example/?u={self.PR_BASE}96, "
+            f"https://evil.example/#{self.PR_BASE}95, "
+            f"https://evil.example/@{self.PR_BASE}94, "
+            f"{self.PR_BASE}0, "
+            f"{self.PR_BASE}102foo, "
+            f"{self.PR_BASE}101\n"
+            f"Ledger: {LEDGER}"
+        )
+        chat, text = sar.chat_from_issue(ISSUE, REF, report)
+        self.assertEqual(chat["detail"], "Opened 1 fix pull request: #101")
+        self.assertEqual(
+            chat["links"],
+            [{"text": "Fix PR #101 ↗", "url": f"{self.PR_BASE}101"}, {"text": "Ledger issue #231 ↗", "url": LEDGER}],
+        )
+        self.assertNotIn("evil.example", text)
+        self.assertNotIn("other/repo", text)
+
+    def test_ghes_host_matching_ledger_ref_is_accepted(self):
+        ghes_ledger = "https://ghe.example.com/acme/fleet-config/issues/231"
+        ghes_pr = "https://ghe.example.com/acme/fleet-config/pull/42"
+        ghes_ref = sar.LedgerRef(ghes_ledger, "ghe.example.com/acme/fleet-config", 231)
+        report = (
+            "Security & RBAC Posture Audit: 2 critical findings, 1 new.\n"
+            f"- Pull requests opened: {ghes_pr}\n"
+            f"Ledger: {ghes_ledger}"
+        )
+        with mock.patch.object(sar, "_github_host", return_value="ghe.example.com"):
+            chat, _ = sar.chat_from_issue(ISSUE, ghes_ref, report)
+        self.assertEqual(chat["detail"], "Opened 1 fix pull request: #42")
+        self.assertEqual(
+            chat["links"],
+            [{"text": "Fix PR #42 ↗", "url": ghes_pr}, {"text": "Ledger issue #231 ↗", "url": ghes_ledger}],
+        )
+
+    def test_closed_clean_ledger_ignores_opened_prs(self):
+        report = (
+            "Security & RBAC Posture Audit: clean, 2 resolved across 3 clusters.\n"
+            f"- Pull requests opened: {self.PR_BASE}101\n"
+            f"Ledger: {LEDGER}"
+        )
+        chat, _ = sar.chat_from_issue(dict(ISSUE, state="closed"), REF, report)
+        self.assertNotIn("detail", chat)
+        self.assertEqual(chat["links"], [{"text": "Ledger issue #231 ↗", "url": LEDGER}])
 
 
 if __name__ == "__main__":
