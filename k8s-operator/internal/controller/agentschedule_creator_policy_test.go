@@ -107,6 +107,25 @@ func TestTheShippedCreatorPolicyIsInPlace(t *testing.T) {
 	}
 }
 
+// GKE Autopilot writes a namespace selector onto every admission policy it
+// admits, leaving out kube-system and its gke- namespaces (seen on a dev
+// install, 2026-12-01). That policy still holds every namespace an install's
+// schedules live in, so it reads as in place, on the policy and on a binding.
+func TestTheCreatorPolicyAsAutopilotStoresItIsInPlace(t *testing.T) {
+	autopilot := &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+		Key: "kubernetes.io/metadata.name", Operator: metav1.LabelSelectorOpNotIn,
+		Values: []string{"kube-system", "gke-gmp-system", "gke-managed-cim", "gke-managed-volumepopulator", "gke-managed-checkpointing",
+			"gke-managed-parallelstorecsi", "gke-managed-lustrecsi", "gke-managed-otel", "gke-managed-mldiagnostics",
+			"gke-managed-networking-dra-driver", "gke-managed-pod-snapshots"},
+	}}}
+	policy, binding := shippedCreatorPolicy(t)
+	policy.Spec.MatchConstraints.NamespaceSelector = autopilot
+	binding.Spec.MatchResources = &admissionregistrationv1.MatchResources{NamespaceSelector: autopilot.DeepCopy()}
+	if why := creatorPolicyLoosened(policy, binding, testOperatorUsername); why != "" {
+		t.Fatalf("the policy as Autopilot stores it reads as loosened: %s", why)
+	}
+}
+
 // Each way of loosening the policy or its binding that would let anyone but
 // the operator name a creator is not in place.
 func TestALoosenedCreatorPolicyIsNotInPlace(t *testing.T) {
@@ -134,6 +153,26 @@ func TestALoosenedCreatorPolicyIsNotInPlace(t *testing.T) {
 		}},
 		{"a namespace selector", func(x pb) {
 			x.p.Spec.MatchConstraints.NamespaceSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"policed": "true"}}
+		}},
+		{"a namespace left out by name", func(x pb) {
+			x.p.Spec.MatchConstraints.NamespaceSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+				Key: "kubernetes.io/metadata.name", Operator: metav1.LabelSelectorOpNotIn, Values: []string{"kube-system", "kubeagents-system"},
+			}}}
+		}},
+		{"namespaces chosen by name", func(x pb) {
+			x.p.Spec.MatchConstraints.NamespaceSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+				Key: "kubernetes.io/metadata.name", Operator: metav1.LabelSelectorOpIn, Values: []string{"gke-nothing"},
+			}}}
+		}},
+		{"namespaces left out by another label", func(x pb) {
+			x.p.Spec.MatchConstraints.NamespaceSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+				Key: "team", Operator: metav1.LabelSelectorOpNotIn, Values: []string{"gke-x"},
+			}}}
+		}},
+		{"binding leaves out a namespace by name", func(x pb) {
+			x.b.Spec.MatchResources = &admissionregistrationv1.MatchResources{NamespaceSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+				Key: "kubernetes.io/metadata.name", Operator: metav1.LabelSelectorOpNotIn, Values: []string{"kubeagents-system"},
+			}}}}
 		}},
 		{"an object selector", func(x pb) {
 			x.p.Spec.MatchConstraints.ObjectSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"policed": "true"}}

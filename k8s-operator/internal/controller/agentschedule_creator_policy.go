@@ -26,6 +26,7 @@ import (
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -160,7 +161,7 @@ func creatorPolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissionPo
 // UPDATE of agentschedules in the operator's group, at every version and by
 // any name, and excludes none.
 func creatorPolicyMatchesEverySchedule(mc *admissionregistrationv1.MatchResources) bool {
-	if mc == nil || len(mc.ExcludeResourceRules) != 0 || !selectsEverything(mc.NamespaceSelector) || !selectsEverything(mc.ObjectSelector) {
+	if mc == nil || len(mc.ExcludeResourceRules) != 0 || !selectsEveryUserNamespace(mc.NamespaceSelector) || !selectsEverything(mc.ObjectSelector) {
 		return false
 	}
 	for _, r := range mc.ResourceRules {
@@ -193,6 +194,34 @@ func selectsEverything(s *metav1.LabelSelector) bool {
 	return s == nil || (len(s.MatchLabels) == 0 && len(s.MatchExpressions) == 0)
 }
 
+// selectsEveryUserNamespace is whether s selects every namespace but the
+// platform's own: everything (selectsEverything), or only expressions that
+// leave out namespaces by name (kubernetes.io/metadata.name NotIn) where
+// every name left out is kube-system or a gke- namespace. GKE Autopilot
+// writes that expression onto every admission policy it admits (its
+// AdmissionWebhookController), and a policy that skips the platform's own
+// namespaces still holds every namespace an install's schedules live in.
+// Leaving out any other namespace, or selecting by label, narrows it.
+func selectsEveryUserNamespace(s *metav1.LabelSelector) bool {
+	if selectsEverything(s) {
+		return true
+	}
+	if len(s.MatchLabels) != 0 {
+		return false
+	}
+	for _, e := range s.MatchExpressions {
+		if e.Key != corev1.LabelMetadataName || e.Operator != metav1.LabelSelectorOpNotIn {
+			return false
+		}
+		for _, ns := range e.Values {
+			if ns != metav1.NamespaceSystem && !strings.HasPrefix(ns, "gke-") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // matchResourcesSelectsEverything is whether a binding's matchResources
 // narrows nothing: absent, or with no resource rules, no exclusions and
 // selectors that select every object.
@@ -201,7 +230,7 @@ func matchResourcesSelectsEverything(mr *admissionregistrationv1.MatchResources)
 		return true
 	}
 	return len(mr.ResourceRules) == 0 && len(mr.ExcludeResourceRules) == 0 &&
-		selectsEverything(mr.NamespaceSelector) && selectsEverything(mr.ObjectSelector)
+		selectsEveryUserNamespace(mr.NamespaceSelector) && selectsEverything(mr.ObjectSelector)
 }
 
 // normalizeCEL is expr with its whitespace runs folded to one space, so a
