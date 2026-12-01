@@ -3774,8 +3774,10 @@ class VcsBroker:
                     bound.forge.proposal_update(bound.api, bound.repo, {"number": num, "body": stripped})
                     prop["body"] = stripped
                 return
-            clone_url_fn = getattr(bound.forge, "clone_url", None)
-            repo_url = str(clone_url_fn(bound.repo) or "") if callable(clone_url_fn) else ""
+            repo_url = _proposal_repo_url(proposal.get("url")) or _proposal_repo_url(prop.get("url"))
+            if not repo_url:
+                clone_url_fn = getattr(bound.forge, "clone_url", None)
+                repo_url = str(clone_url_fn(bound.repo) or "") if callable(clone_url_fn) else ""
             if not repo_url:
                 repo_url = str(payload.get("repository") or "")
             counts = self._track_record_reader(repo_url, kind)
@@ -5470,6 +5472,33 @@ def set_track_record(counts: list[dict[str, Any]]) -> dict[tuple[str, str], tupl
         except OSError as exc:
             LOGGER.warning("could not store the track record at %s: %s", path, exc)
     return parsed
+
+
+_PROPOSAL_URL_MARKERS = ("/pull/", "/-/merge_requests/", "/pulls/", "/pull-requests/")
+
+
+def _proposal_repo_url(url: Any) -> str:
+    """Return the repository URL prefix before the proposal marker, matching ``session_kv_server.proposal_url_parts``."""
+    if not isinstance(url, str):
+        return ""
+    stripped = url.strip()
+    if not stripped or any(ch.isspace() for ch in stripped):
+        return ""
+    best = -1
+    for marker in _PROPOSAL_URL_MARKERS:
+        at = stripped.rfind(marker)
+        while at > 0:
+            rest = stripped[at + len(marker):]
+            end = 0
+            while end < len(rest) and rest[end].isdecimal():
+                end += 1
+            tail = rest[end:]
+            if end > 0 and (not tail or tail[0] in "/?#"):
+                if at > best:
+                    best = at
+                break
+            at = stripped.rfind(marker, 0, at)
+    return stripped[:best] if best > 0 else ""
 
 
 def read_track_record(repo: str, kind: str) -> tuple[int, int, int] | None:

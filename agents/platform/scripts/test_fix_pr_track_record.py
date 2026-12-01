@@ -275,6 +275,48 @@ class BrokerTrackRecordStampingTest(unittest.TestCase):
         res = broker.proposal_update({"repository": REPO_URL, "number": 42, "body": "Refreshed body."})
         self.assertIn("4 merged and verified after rollout, 0 reverted", res["proposal"]["body"])
 
+    def test_bitbucket_datacenter_looks_up_proposal_web_url(self):
+        bb_clone = "https://bb.example.com/scm/KEY/slug.git"
+        bb_pr = "https://bb.example.com/projects/KEY/repos/slug/pull-requests/5"
+        bb_web = "https://bb.example.com/projects/KEY/repos/slug"
+        forge = _FakeForge(NO_PDB_DIFF, clone_url_override=bb_clone)
+        orig_create = forge.proposal_create
+        orig_view = forge.proposal_view
+
+        def bb_create(api, repo, payload):
+            out = orig_create(api, repo, payload)
+            out["proposal"]["url"] = bb_pr
+            return out
+
+        def bb_view(api, repo, payload):
+            out = orig_view(api, repo, payload)
+            out["proposal"]["url"] = bb_pr
+            return out
+
+        forge.proposal_create = bb_create
+        forge.proposal_view = bb_view
+        seen: list[tuple[str, str]] = []
+
+        def reader(repo_url: str, kind: str):
+            seen.append((repo_url, kind))
+            if clean_merges.repo_key(repo_url) == clean_merges.repo_key(bb_web):
+                return (6, 1, 7)
+            return (0, 0, 0)
+
+        broker = vcs_broker.VcsBroker(
+            Path(self._tmp.name) / "scratch",
+            git_runner=mock.Mock(),
+            track_record_reader=reader,
+        )
+        bound = vcs_broker.Binding(forge, "KEY/slug", lambda: mock.Mock(), mock.Mock())
+        broker._bind = lambda payload: bound
+
+        res = broker.proposal_create(
+            {"repository": bb_clone, "title": "fix", "body": "Adds PDB.", "source": "platform-agent/fix", "target": "main"}
+        )
+        self.assertEqual(seen, [(bb_web, "no-pdb")])
+        self.assertIn("6 merged and verified after rollout, 1 reverted", res["proposal"]["body"])
+
     def _run_git(self, cwd: Path, *args: str) -> str:
         res = subprocess.run(
             ["git", "-c", "commit.gpgsign=false", "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],

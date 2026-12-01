@@ -294,6 +294,10 @@ class RepoKindSummaryAndFormattingTest(unittest.TestCase):
             record(days_ago(1), repo=OTHER, kind="no-limits", environment="dev", outcome="still_broken"),
             record(days_ago(1), repo=OTHER, kind="no-limits", environment="dev", outcome=None),
             record(days_ago(1), repo=OTHER, kind="no-limits", environment="dev", human_edited=1),
+            # Open or declined PRs (merged_at unset) must not increment total or create entries.
+            record(None, repo=REPO, kind="no-pdb", environment="dev", outcome=None),
+            record(None, repo=OTHER, kind="no-limits", environment="dev", outcome=None),
+            record(None, repo=OTHER, kind="unmerged-only", environment="dev", outcome=None),
             record(days_ago(1), repo="", environment="dev"),
             record(days_ago(1), kind="", environment="dev"),
         ]
@@ -301,6 +305,7 @@ class RepoKindSummaryAndFormattingTest(unittest.TestCase):
         self.assertEqual(summary[(clean_merges.repo_key(REPO), "no-pdb")], {"clean": 3, "reverted": 3, "total": 6})
         self.assertEqual(summary[(clean_merges.repo_key(OTHER), "no-pdb")], {"clean": 1, "reverted": 0, "total": 1})
         self.assertEqual(summary[(clean_merges.repo_key(OTHER), "no-limits")], {"clean": 0, "reverted": 0, "total": 3})
+        self.assertNotIn((clean_merges.repo_key(OTHER), "unmerged-only"), summary)
         self.assertEqual(len(summary), 3)
 
     def test_format_pr_track_record_handles_zero_clean_and_reverted_counts(self):
@@ -398,6 +403,13 @@ class RepoKindSummaryAndFormattingTest(unittest.TestCase):
             "__Track record (no-pdb in this repo)__: 50 merged",
             "<b>Track record (no-pdb in this repo):</b> 50 merged",
             "<strong>Track record (no-pdb in this repo)</strong>: 50 merged",
+            "**Track record** (no-pdb in this repo): 50 merged and verified after rollout, 0 reverted",
+            ">**Track record (no-pdb in this repo):** 50 merged",
+            "### **Track record (no-pdb in this repo):** 50 merged",
+            "***Track record (no-pdb in this repo):*** 50 merged",
+            "**Track record\u2028 (no-pdb in this repo):** 50 merged",
+            "**Track record\x0b (no-pdb in this repo):** 50 merged",
+            "**Track record\u2029 (no-pdb in this repo):** 50 merged",
         ):
             with self.subTest(variant=variant):
                 body = f"Fixes missing PDB.\n\n{variant}\n\n---\n\nFooter"

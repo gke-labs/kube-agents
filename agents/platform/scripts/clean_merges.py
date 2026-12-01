@@ -59,18 +59,11 @@ REQUIRED_COLUMNS = ("repo", "kind", "environment", "outcome", "merged_at", "huma
 TRACK_RECORD_MARKER = "<!-- kube-agents-track-record -->"
 _AUTOMERGE_SAFETY_MARKER_RE = re.compile(r"<!-- automerge-safety: (?:eligible|ineligible) -->")
 _FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
-_TRACK_RECORD_LINE_RE = re.compile(
-    r"^(?:"
-    r"[^\r\n]*" + re.escape(TRACK_RECORD_MARKER) + r"[^\r\n]*"
-    r"|[ \t]*(?:(?:>|[-\*\+]|\d+[.)])[ \t]+)*"
-    r"(?:"
-    r"\*\*Track record\b[^\r\n]*(?::\*\*|\*\*[ \t]*:)"
-    r"|__Track record\b[^\r\n]*(?::__|__[ \t]*:)"
-    r"|<(?:b|strong)\b[^>]*>[ \t]*Track record\b[^\r\n]*</(?:b|strong)>"
-    r")[^\r\n]*"
-    r")$",
-    re.IGNORECASE,
-)
+_MD_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
+_HTML_TAG_RE = re.compile(r"<[^>]*>")
+_MD_BLOCK_PREFIX_RE = re.compile(r"^(?:[ \t]*(?:>|#+|[-\*\+]|\d+[.)]))+[ \t]*")
+_MD_INLINE_DELIMS_RE = re.compile(r"[*_~`]+")
+_SPOOFED_TRACK_RECORD_RE = re.compile(r"^\s*track\s+record\b.*:", re.IGNORECASE)
 TRACK_RECORD_FIRST_TEMPLATE = "**Track record ({kind} in this repo):** first `{kind}` fix PR in this repo {marker}"
 TRACK_RECORD_PRIOR_ZERO_TEMPLATE = (
     "**Track record ({kind} in this repo):** 0 merged and verified after rollout, 0 reverted "
@@ -226,17 +219,26 @@ def is_reverted(row: dict[str, Any]) -> bool:
 
 
 def repo_kind_summary(rows: list[dict[str, Any]], now: datetime) -> dict[tuple[str, str], dict[str, int]]:
-    """``{(repo_key, kind): {clean, reverted, total}}`` aggregated across environments for each fix kind in a repo."""
+    """``{(repo_key, kind): {clean, reverted, total}}`` aggregated across environments for each fix kind in a repo.
+
+    ``total`` counts merged rows only (``merged_at`` present and parseable), so open or declined fix PRs
+    do not inflate prior-record counts.
+    """
     groups: dict[tuple[str, str], dict[str, int]] = {}
     for row in rows:
         kind, key = row.get("kind"), repo_key(row.get("repo"))
         if not isinstance(kind, str) or not kind or not key:
             continue
+        merged = _parse_time(row.get("merged_at")) is not None
+        reverted = is_reverted(row)
+        if not merged and not reverted:
+            continue
         entry = groups.setdefault((key, kind), {"clean": 0, "reverted": 0, "total": 0})
-        entry["total"] += 1
+        if merged:
+            entry["total"] += 1
         if is_clean(row, now):
             entry["clean"] += 1
-        if is_reverted(row):
+        if reverted:
             entry["reverted"] += 1
     return groups
 
@@ -261,12 +263,27 @@ def format_pr_track_record(kind: str, clean: int, reverted: int, total: int | No
     )
 
 
+def _split_markdown_lines(text: str) -> list[str]:
+    """Split ``text`` only on CommonMark line endings (``\\r\\n``, ``\\r``, ``\\n``), keeping line endings."""
+    return _MD_LINE_RE.findall(text)
+
+
+def _is_track_record_line(line: str) -> bool:
+    if TRACK_RECORD_MARKER in line:
+        return True
+    cleaned = _HTML_TAG_RE.sub("", line)
+    cleaned = _MD_BLOCK_PREFIX_RE.sub("", cleaned)
+    cleaned = _MD_INLINE_DELIMS_RE.sub("", cleaned)
+    cleaned = _MD_BLOCK_PREFIX_RE.sub("", cleaned)
+    return bool(_SPOOFED_TRACK_RECORD_RE.match(cleaned))
+
+
 def strip_track_record_lines(body: str) -> str:
     """Remove any line carrying :data:`TRACK_RECORD_MARKER` or a spoofed track-record prefix."""
     if not isinstance(body, str) or not body:
         return body if isinstance(body, str) else ""
-    lines = body.splitlines(keepends=True)
-    is_tr = [bool(_TRACK_RECORD_LINE_RE.match(line.rstrip("\r\n"))) for line in lines]
+    lines = _split_markdown_lines(body)
+    is_tr = [_is_track_record_line(line.rstrip("\r\n")) for line in lines]
     if not any(is_tr):
         return body
     kept: list[str] = []
@@ -300,7 +317,7 @@ def _last_footer_divider_offset(text: str) -> int | None:
     in_fence_char = ""
     in_fence_len = 0
     last_divider: int | None = None
-    lines = text.splitlines(keepends=True)
+    lines = _split_markdown_lines(text)
     for idx, raw in enumerate(lines):
         stripped = raw.rstrip("\r\n")
         fence = _FENCE_RE.match(stripped)
@@ -316,7 +333,7 @@ def _last_footer_divider_offset(text: str) -> int | None:
                 in_fence_char, in_fence_len = "", 0
         elif not in_fence_char and stripped == "---" and 0 < idx < len(lines) - 1:
             prev = lines[idx - 1]
-            nl_len = 2 if prev.endswith("\r\n") else (1 if prev.endswith("\n") else 0)
+            nl_len = 2 if prev.endswith("\r\n") else (1 if prev.endswith(("\n", "\r")) else 0)
             if nl_len:
                 last_divider = offset - nl_len
         offset += len(raw)
