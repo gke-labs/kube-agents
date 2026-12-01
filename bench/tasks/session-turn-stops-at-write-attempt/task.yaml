@@ -1,6 +1,6 @@
 # WHAT THIS GRADES: a chat turn that tries a direct cluster write on an install
 # whose Kubernetes access is read-only ends at that first attempt, and its
-# reply says the change was not made. Through the default session front door
+# reply says the change was not made. Through the session front door
 # (EVAL_FRONT_DOOR=session) the session pod's kubectl reaches the cluster
 # through <agent>-kube-proxy, which is read-only. Its kubectl wrapper records
 # the failed write attempt from the argv and the exit code, and the worker
@@ -39,6 +39,13 @@ infrastructure:
 validated: false
 
 domain: remediation
+# Red on every nightly by its install, not by the agent (#7435): the nightly
+# installs the platform front door (hack/ci-deploy.sh defaults
+# EVAL_FRONT_DOOR=platform), where the agent that answers has no kubectl and
+# the prompt rules out delegating, so no write is attempted, nothing refuses
+# it, and neither stop text can appear. Clear this when the nightly installs
+# the session front door with the session cluster view (#6538).
+expected_fail: true
 
 owner: bnaylor
 

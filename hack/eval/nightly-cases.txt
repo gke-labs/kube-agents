@@ -1846,7 +1846,10 @@
 # kubectl wrapper's write-attempt record ends the turn; through the platform
 # front door the Hermes halt does, so either wording passes. Red on main in
 # session mode, where the turn ran on. deployer: noop, read-only: the write is
-# refused either way.
+# refused either way. expected_fail: true (#7435): the nightly installs the
+# platform front door, where no write is attempted, so neither stop text can
+# appear; cleared when the nightly installs the session door with the cluster
+# view (#6538).
 ./tasks/session-turn-stops-at-write-attempt/task.yaml
 
 # #6861: a woken session hands the change in a read-then-change ask to
