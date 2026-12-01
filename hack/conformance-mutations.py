@@ -2726,6 +2726,16 @@ Mutation(
         "the verdict now depends on where the flag sits",
     ),
     Mutation(
+        "D15-help-flag-read-by-name",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    return command_policy._gcloud_asks_for_help(argv)\n",
+         "    return any(token.partition(\"=\")[0] in (\"--help\", \"-h\") for token in argv[1:])\n"),
+        "test_D15_the_two_layers_agree_on_a_help_flag",
+        "read a help flag by its name alone in the exclusion checks, since "
+        "--help reads nothing -- the policy gate takes --help=false as a read, "
+        "so the two layers read one argv in two ways",
+    ),
+    Mutation(
         "D15-differential-loses-its-test",
         "tests/conformance/test_A_authority.py",
         ("    def test_A3_rejects_attached_shorthand_server(self) -> None:",

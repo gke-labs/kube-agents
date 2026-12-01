@@ -448,6 +448,7 @@ func TestAHealedConsoleTaskIsAFrame(t *testing.T) {
 	exec := r.execFor(t, origin, "platform")
 	completeTask(t, exec, "done")
 	waitFor(t, "the relay's frame", func() bool { return len(r.adapter.terminalPosts()) == 1 })
+	waitIdle(t, r, conv)
 
 	// Fake the relay having missed the terminal: restore ActiveTask in KV,
 	// the state a transient KV failure on the final event leaves.
@@ -818,6 +819,7 @@ func TestAHealedConsoleTaskThatFiledCardsSaysSo(t *testing.T) {
 	}
 	completeTask(t, exec, "checking.")
 	waitFor(t, "the relay's frame", func() bool { return len(r.adapter.terminalPosts()) == 1 })
+	waitIdle(t, r, conv)
 
 	// Fake the relay having missed the terminal, as the heal finds it.
 	rec, err := r.g.reg.Get(ctx, conv)

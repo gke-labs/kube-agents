@@ -11704,6 +11704,146 @@ spec:
                         - endpoint
                       type: object
                   type: object
+                proxy:
+                  description:
+                    Proxy is the outbound HTTP proxy for the requests that
+                    leave the cluster.
+                  properties:
+                    egress:
+                      description: |-
+                        Egress says where the proxy listens, as CIDR-and-port rules in the form
+                        spec.networkPolicy.additionalEgress takes and with the same checks. A
+                        NetworkPolicy cannot name a host, so a proxy on a private address is
+                        unreachable from the pods' egress policies until its address is listed
+                        here. A proxy on a public address and port 443 needs none.
+                      items:
+                        description: |-
+                          EgressRule is a deliberately narrow projection of networkingv1.NetworkPolicyEgressRule:
+                          CIDR + port list only. It keeps the CRD OpenAPI small and forbids the selector-based
+                          peers that would let a CR reference pods/namespaces the operator does not vet.
+                        properties:
+                          ports:
+                            description: |-
+                              Ports restricts the rule to these destination ports. Omitting it emits a rule
+                              with peers and no ports, which in NetworkPolicy semantics permits EVERY port
+                              to those peers -- the mirror of the case the operator refuses to emit, a rule
+                              with ports and no surviving peer. That is standard NetworkPolicy behaviour and
+                              a legitimate thing to ask for, so it is admitted rather than blocked and
+                              nothing is logged; list the ports if you did not mean it.
+                            items:
+                              description: EgressPort defines a port and transport protocol.
+                              properties:
+                                port:
+                                  format: int32
+                                  maximum: 65535
+                                  minimum: 1
+                                  type: integer
+                                protocol:
+                                  enum:
+                                    - TCP
+                                    - UDP
+                                    - SCTP
+                                  type: string
+                              required:
+                                - port
+                                - protocol
+                              type: object
+                            maxItems: 16
+                            type: array
+                          to:
+                            items:
+                              description:
+                                EgressPeer defines a CIDR block and optional
+                                exclusions.
+                              properties:
+                                cidr:
+                                  description: |-
+                                    CIDR is an IPv4/IPv6 block or host IP, e.g. 10.0.0.0/24 or 10.0.0.1.
+
+                                    The prefix length is bounded by the pattern rather than left to the resolver:
+                                    12-32 for IPv4 and 48-128 for IPv6, the same floors toEgressRules enforces.
+                                    Stating them at admission turns "the rule silently never took effect" into an
+                                    apply-time error.
+
+                                    One case the pattern cannot express and the resolver handles instead: an
+                                    IPv4-mapped IPv6 block such as ::ffff:0:0/96 is a 128-bit prefix by every
+                                    textual measure, so it clears the IPv6 floor here, and is then collapsed to its
+                                    IPv4 equivalent and re-measured against the IPv4 floor by normalizeCIDRTarget --
+                                    which is what stops it emitting as 0.0.0.0/0. Excluding the mapped form by
+                                    regex would mean enumerating every zero-compression spelling of the first five
+                                    hextets; the resolver decides it in one comparison.
+                                  maxLength: 49
+                                  minLength: 1
+                                  pattern: ^((((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(/(1[2-9]|2[0-9]|3[0-2]))?)|(([0-9a-fA-F]{0,4}:){1,7}[0-9a-fA-F]{0,4}(/(4[89]|[5-9][0-9]|1[01][0-9]|12[0-8]))?))$
+                                  type: string
+                                except:
+                                  description: |-
+                                    Except carves ranges out of CIDR. Each entry must be a strict subset of CIDR --
+                                    contained by it and narrower than it -- because ValidateIPBlock rejects the
+                                    whole NetworkPolicy otherwise, which would freeze every other egress rule at
+                                    its previous revision. The resolver applies the same test and drops an except
+                                    that fails it rather than forwarding it.
+
+                                    An entry may be a bare host address as well as a block, the same as CIDR above
+                                    -- a bare address means a /32 or /128. The prefix is optional here for that
+                                    symmetry alone: writing 10.0.1.5 next to a cidr that accepts 10.0.1.5 should
+                                    not be an apply-time rejection quoting a 200-character regex. Unlike CIDR
+                                    there is no prefix floor, because an except is bounded by having to be a
+                                    strict subset of its peer.
+                                  items:
+                                    maxLength: 49
+                                    pattern: ^((((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(/([0-9]|[12][0-9]|3[0-2]))?)|(([0-9a-fA-F]{0,4}:){1,7}[0-9a-fA-F]{0,4}(/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?))$
+                                    type: string
+                                  maxItems: 16
+                                  type: array
+                              required:
+                                - cidr
+                              type: object
+                            maxItems: 16
+                            minItems: 1
+                            type: array
+                        required:
+                          - to
+                        type: object
+                      maxItems: 8
+                      type: array
+                    httpProxy:
+                      description: |-
+                        HTTPProxy is the proxy for plain HTTP requests, as HTTP_PROXY takes it:
+                        a URL with a host and no path, such as http://proxy.corp.example:3128.
+                        The host is a name, an IPv4 address or a bracketed IPv6 address. It
+                        carries no credentials: the value is written into pod specs, which
+                        are readable far more widely than a Secret.
+                      maxLength: 255
+                      pattern: ^https?://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.?|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?/?$
+                      type: string
+                    httpsProxy:
+                      description: |-
+                        HTTPSProxy is the proxy for HTTPS requests, as HTTPS_PROXY takes it, in
+                        the same form as HTTPProxy.
+                      maxLength: 255
+                      pattern: ^https?://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.?|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?/?$
+                      type: string
+                    noProxy:
+                      description: |-
+                        NoProxy lists further hosts that bypass the proxy: a host name, a domain
+                        suffix with a leading dot, an IP address or a CIDR block. The operator
+                        always bypasses localhost, names ending in .svc or .cluster.local, the
+                        metadata server and the Kubernetes API's Service address; this adds to
+                        that list. An in-cluster host written as <svc> or <svc>.<ns> matches
+                        none of those and belongs here.
+                      items:
+                        maxLength: 253
+                        pattern: ^[A-Za-z0-9.*:/_\[\]-]+$
+                        type: string
+                      maxItems: 64
+                      type: array
+                  type: object
+                  x-kubernetes-validations:
+                    - message:
+                        "spec.proxy names no proxy: set httpsProxy, httpProxy or
+                        both"
+                      rule: has(self.httpProxy) || has(self.httpsProxy)
                 schedules:
                   description: |-
                     Schedules suspends built-in schedules: the built-in AgentSchedules the

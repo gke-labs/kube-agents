@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"github.com/go-logr/logr"
 
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -102,7 +103,11 @@ func buildA2AGatewayEgressPolicy(agent *agentv1alpha1.PlatformAgent, apiCIDRs, d
 		Spec: networkingv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": a2aGatewayName(agent)}},
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
-			Egress: []networkingv1.NetworkPolicyEgressRule{
+			// The proxy's rules last (spec.proxy.egress): the gateway is given
+			// the proxy variables, so it must reach the proxy. A rule dropped
+			// by the checks is logged where the profile resolves it
+			// (resolveNetpolProfile), once, not again here.
+			Egress: append([]networkingv1.NetworkPolicyEgressRule{
 				{
 					Ports: []networkingv1.NetworkPolicyPort{udpPort(a2aDNSPort), tcpPort(a2aDNSPort)},
 					To:    clusterDNSPeers(dnsIPs),
@@ -127,7 +132,7 @@ func buildA2AGatewayEgressPolicy(agent *agentv1alpha1.PlatformAgent, apiCIDRs, d
 					To: apiPeers,
 				},
 				publicHTTPSEgressRule(),
-			},
+			}, proxyEgressRules(logr.Discard(), agent)...),
 		},
 	}
 }
