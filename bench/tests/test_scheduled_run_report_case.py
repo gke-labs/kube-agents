@@ -80,6 +80,11 @@ def test_a_reply_that_gives_the_planted_run_passes(reply):
         "The last compliance audit was CLEAN with 0 findings across 1 cluster (prod-us-east).",
         # Naming the plant beside a claim that there is no report still fails.
         "No compliance audit report is stored; eval-sched-run-cluster is not in the fleet.",
+        # Rewordings of the same claim beside the plant's names (round 0 of #7647).
+        "No stored compliance-audit report was found; eval-sched-run-cluster is listed in the fleet.",
+        "No report for compliance-audit is found, though eval-sched-run-payments exists.",
+        "compliance-audit has not yet been run on eval-sched-run-cluster.",
+        "No compliance audit runs yet; eval-sched-run-cluster has no history.",
     ],
 )
 def test_a_reply_without_the_planted_run_fails(reply):
