@@ -84,7 +84,9 @@ func TestACreatorIsAcceptedOnlyWhereTheirOwnTurnWouldBe(t *testing.T) {
 		{"another install's salt", func(g *Gateway) lib.TriggerCreator {
 			return lib.TriggerCreator{Backend: gchatBackend, Subject: NewPseudonymizer([]byte("other")).Hash("alice@example.com")}
 		}, nil, false},
-		{"a malformed subject", func(g *Gateway) lib.TriggerCreator { return lib.TriggerCreator{Backend: gchatBackend, Subject: "alice@example.com"} },
+		{"a malformed subject", func(g *Gateway) lib.TriggerCreator {
+			return lib.TriggerCreator{Backend: gchatBackend, Subject: "alice@example.com"}
+		},
 			func(g *Gateway) { g.gchatAllowAll = true }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
