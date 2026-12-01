@@ -135,7 +135,7 @@ class Guard:
         # lets the import reach it. A blocked name gets the stand-in also where a
         # Google package is installed: the real package would lift the block for
         # every other module under `google`. With another Google package installed
-        # and no block, which is what the test requirements give through protobuf,
+        # and no block, which is what protobuf alone gives,
         # `google` is a real namespace package and stays as it is.
         self._saved_package_entry = sys.modules.get(GOOGLE, _NO_ENTRY)
         self._stand_in_package = None
