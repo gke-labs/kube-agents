@@ -143,6 +143,17 @@ GOOGLE_CHAT_SERVICE_ACCOUNT_ENV = "GOOGLE_CHAT_SERVICE_ACCOUNT"
 GOOGLE_CHAT_SUBSCRIPTION_PREFIX = "projects/"
 GOOGLE_CHAT_DISCOVERY_SERVICE = "chat"
 GOOGLE_CHAT_DISCOVERY_VERSION = "v1"
+# The platform namespace, as the operator names it in the pod spec. With the
+# namespace of a profile caller's own ServiceAccount (the profile namespace) it
+# is what a profile task's log read leaves out (withheld_log_namespaces).
+PLATFORM_NAMESPACE_ENV = "KUBE_DEFAULT_NAMESPACE"
+# A ServiceAccount's user name is `system:serviceaccount:<namespace>:<name>`.
+SERVICE_ACCOUNT_USER_PREFIX = "system:serviceaccount:"
+SERVICE_ACCOUNT_USER_SEPARATOR = ":"
+SERVICE_ACCOUNT_USER_PARTS = 2
+# A namespace's name is a DNS label; held to it here, so the names need no
+# escaping in the Logging clause that carries them.
+NAMESPACE_NAME_RE = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 
 # A kubectl read that names no cluster -- no `--context`, no `--kubeconfig`, no
 # KUBECONFIG forwarded by the shim -- runs on the host cluster through the
@@ -3221,6 +3232,46 @@ def profile_api_relay_refusal(
     except scope_exclude.ExcludedCluster as exc:
         return exc.rule, str(exc)
     return None
+
+
+def withheld_log_namespaces(workload: str, environ: Mapping[str, str]) -> frozenset[str] | None:
+    """The namespaces whose container logs a profile task's log read leaves out:
+    the profile namespace and the platform namespace. None when the broker can't
+    name both, and then the read is refused.
+
+    The profile namespace is the namespace of the caller's attested
+    ServiceAccount (``workload``); the platform namespace is the one the
+    operator renders as PLATFORM_NAMESPACE_ENV.
+    """
+    if not workload.startswith(SERVICE_ACCOUNT_USER_PREFIX):
+        return None
+    parts = workload[len(SERVICE_ACCOUNT_USER_PREFIX):].split(SERVICE_ACCOUNT_USER_SEPARATOR)
+    if len(parts) != SERVICE_ACCOUNT_USER_PARTS:
+        return None
+    names = (parts[0], environ.get(PLATFORM_NAMESPACE_ENV, "").strip())
+    if not all(NAMESPACE_NAME_RE.fullmatch(name) for name in names):
+        return None
+    return frozenset(names)
+
+
+def withhold_own_logs(argv: list[str], workload: str, environ: Mapping[str, str]) -> list[str]:
+    """A profile caller's argv held to the log read rule, or ConfinementRefusal.
+
+    A log read by the profile role does not return the container logs of the
+    profile namespace or of the platform namespace, on each route that gives
+    the role one: a ``logging read`` gets the clause that leaves them out
+    (cluster_metadata_scope.without_namespace_logs), and a ``kubectl logs``
+    there is refused (task_confinement.check_log_namespaces). Each other
+    command comes back as it was.
+    """
+    namespaces = withheld_log_namespaces(workload, environ)
+    task_confinement.check_log_namespaces(argv, namespaces)
+    try:
+        return cluster_metadata_scope.without_namespace_logs(argv, namespaces)
+    except cluster_metadata_scope.WithheldLogs as exc:
+        raise task_confinement.ConfinementRefusal(
+            str(exc), rule=task_confinement.RULE_PROFILE_LOG_READ,
+        ) from exc
 
 
 def profile_vcs_refusal(principal: Any, verb: str) -> str | None:
@@ -7283,7 +7334,8 @@ PROFILE_IDENTITIES_ENV = "CREDENTIAL_PROXY_PROFILE_IDENTITIES"
 TASK_SIGNING_KEYS_ENV = "A2A_TASK_SIGNING_PUBLIC_KEYS"
 TASK_CREDENTIAL_MAX_LIFETIME_ENV = "A2A_TASK_CREDENTIAL_MAX_LIFETIME"
 # The audit rule a refused task credential is recorded under. Confinement
-# refusals are task_confinement.RULE_TASK_TARGET, except a local-only-shaped
+# refusals are task_confinement.RULE_TASK_TARGET, or RULE_PROFILE_LOG_READ for
+# the log read rule (withhold_own_logs), except a local-only-shaped
 # command the read-only policy refuses, which carries a denylist or policy rule.
 RULE_TASK_CREDENTIAL = "caller.task-credential"
 # A report credential on a route outside REPORT_CREDENTIAL_ROUTES.
@@ -18934,6 +18986,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         confined: task_confinement.Confined | None = None
         if principal.role == CALLER_ROLE_PROFILE:
             try:
+                # A profile task's log read leaves out the container logs of
+                # the profile namespace and of the platform namespace
+                # (withhold_own_logs), whether or not the install excludes
+                # a cluster.
+                argv = withhold_own_logs(argv, principal.workload, os.environ)
                 confined = task_confinement.confine(argv, kubeconfig_context, principal.task_target)
             except task_confinement.ConfinementRefusal as exc:
                 # A local-only-shaped command the read-only policy refused is
