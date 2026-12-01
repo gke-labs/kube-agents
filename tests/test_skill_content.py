@@ -703,5 +703,96 @@ class PlatformPluginSkillRoutingTest(unittest.TestCase):
         self.assertIn("Cluster Agents do not have platform-scoped plugins", chat_routing)
 
 
+class PlatformWorkloadTroubleshootingBatchingTest(unittest.TestCase):
+    """Pins #3226 batched kubectl + jq/custom-columns reads via kube-proxy --context."""
+
+    def test_platform_gke_workload_troubleshooting_batches_kubectl_without_gke_mcp(self):
+        skill = (
+            REPO_ROOT / "agents/platform/skills/gke-workload-troubleshooting/SKILL.md"
+        ).read_text(encoding="utf-8")
+        flat = " ".join(skill.split())
+
+        # Must not prefer or name in-cluster gke MCP tools (blocked on AgentProfile
+        # workers and unredacted for Secrets; stock kubectl through kube-proxy is primary).
+        for forbidden in (
+            "> **MCP Tools:**",
+            "get_k8s_resource",
+            "describe_k8s_resource",
+            "get_k8s_logs",
+            "list_k8s_events",
+        ):
+            self.assertNotIn(forbidden, skill, f"unexpected gke MCP reference: {forbidden!r}")
+
+        context_flag = "--context=gke_{project_id}_{cluster_location}_{cluster_name}"
+        kubeconfig_export = (
+            'export KUBECONFIG="$HERMES_HOME/.kubeconfigs/'
+            'kubeconfig_{project_id}_{cluster_name}_{cluster_location}.yaml"'
+        )
+        for expected in (
+            context_flag,
+            "kube-proxy",
+            "L7 `Secret` redaction",
+            "without calling `gcloud container clusters get-credentials`",
+            "one compound `terminal` call",
+            "per-target `KUBECONFIG` under `$HERMES_HOME/.kubeconfigs/`",
+            kubeconfig_export,
+            f"kubectl {context_flag} logs {{pod_name}} -n {{workload_namespace}} --all-containers --tail=100 || true",
+            f"kubectl {context_flag} logs {{pod_name}} -n {{workload_namespace}} --all-containers -p --tail=100 || true",
+        ):
+            self.assertIn(expected, flat)
+
+        step0 = skill[skill.index("### Step 0:") : skill.index("### Step 1:")]
+        step1 = skill[skill.index("### Step 1:") : skill.index("### Step 2:")]
+        step2 = skill[skill.index("### Step 2:") : skill.index("### Step 3:")]
+        step3 = skill[skill.index("### Step 3:") : skill.index("### Step 4:")]
+        step4 = skill[skill.index("### Step 4:") : skill.index("### Step 5:")]
+
+        for name, section in (
+            ("Step 0", step0),
+            ("Step 1", step1),
+            ("Step 2", step2),
+            ("Step 3", step3),
+            ("Step 4", step4),
+        ):
+            self.assertIn(context_flag, section, f"{name} missing --context=gke_... flag")
+
+        self.assertIn(kubeconfig_export, step0)
+        self.assertIn(f"DEPLOY_JSON=$(kubectl {context_flag} get deploy/{{workload_name}}", step1)
+        self.assertEqual(step1.count("get deploy"), 1)
+        self.assertIn("| jq ", step1)
+        for field in (
+            "volumeMounts",
+            "securityContext",
+            "initContainers",
+            "volumes",
+            "tolerations",
+            "nodeSelector",
+            "affinity",
+            "imagePullSecrets",
+        ):
+            self.assertIn(field, step1, f"Step 1 jq projection missing {field!r}")
+        self.assertIn(f"kubectl {context_flag} get events -n {{workload_namespace}}", step1)
+        for col in (
+            "READY:.status.containerStatuses[*].ready",
+            "WAITING:.status.containerStatuses[*].state.waiting.reason",
+            "TERM:.status.containerStatuses[*].state.terminated.reason",
+            "LAST_TERM:.status.containerStatuses[*].lastState.terminated.reason",
+            "EXIT:.status.containerStatuses[*].lastState.terminated.exitCode",
+            "INIT:.status.initContainerStatuses[*].state.waiting.reason",
+        ):
+            self.assertIn(col, step1)
+
+        self.assertIn(f"kubectl {context_flag} get events -n {{workload_namespace}}", step2)
+        self.assertIn(f"kubectl {context_flag} logs {{pod_name}}", step3)
+        self.assertIn(
+            f"kubectl {context_flag} get endpoints {{target_service_name}} -n {{target_namespace}}",
+            step4,
+        )
+        self.assertIn(
+            f"kubectl {context_flag} get networkpolicies -n {{workload_namespace}} -o yaml",
+            step4,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
