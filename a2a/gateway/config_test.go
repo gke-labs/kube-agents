@@ -76,6 +76,7 @@ func setBaseEnv(t *testing.T) {
 	t.Setenv("A2A_DOOR_PUBLIC_URL", "")
 	t.Setenv("A2A_CONSOLE_DOOR", "")
 	t.Setenv(EnvMintRunClaims, "")
+	t.Setenv(envSessionRuntimeClass, "")
 }
 
 // TestFromEnvSaltPrecedence: the salt is SESSION_KV_SALT, the one the
@@ -1485,5 +1486,33 @@ func TestFromEnvTriggerEventKinds(t *testing.T) {
 		if _, err := FromEnv(); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
+	}
+}
+
+func TestFromEnvReadsSessionRuntimeClass(t *testing.T) {
+	const gvisorRuntimeClass = "gvisor"
+	setBaseEnv(t)
+	cfg, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SessionRuntimeClass != "" {
+		t.Fatalf("unset %s gave %q, want empty", envSessionRuntimeClass, cfg.SessionRuntimeClass)
+	}
+	t.Setenv(envSessionRuntimeClass, "  \t\n ")
+	cfg, err = FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SessionRuntimeClass != "" {
+		t.Fatalf("whitespace %s gave %q, want empty", envSessionRuntimeClass, cfg.SessionRuntimeClass)
+	}
+	t.Setenv(envSessionRuntimeClass, " "+gvisorRuntimeClass+"\n")
+	cfg, err = FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SessionRuntimeClass != gvisorRuntimeClass {
+		t.Fatalf("trimmed %s gave %q, want %q", envSessionRuntimeClass, cfg.SessionRuntimeClass, gvisorRuntimeClass)
 	}
 }

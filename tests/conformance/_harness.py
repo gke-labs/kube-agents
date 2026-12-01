@@ -293,6 +293,20 @@ SOURCES: dict[str, Source] = {
             "func buildShellSandboxServiceAccount",
             "shellSandboxServiceAccountName",
             "iam.gke.io/gcp-service-account",
+            "func shellSandboxRuntimeClassName(",
+        ),
+    ),
+    "agentprofile_pool_go": Source(
+        "k8s-operator/internal/controller/agentprofile_pool.go",
+        (
+            "RuntimeClassName: shellSandboxRuntimeClassName(agent)",
+        ),
+    ),
+    "a2a_session_runtime_operator": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        (
+            "a2aSessionRuntimeClassEnvVar",
+            "shellSandboxRuntimeClassName(agent)",
         ),
     ),
     "golden_default": Source(
@@ -494,7 +508,7 @@ SOURCES: dict[str, Source] = {
     ),
     "a2a_spawner": Source(
         "a2a/gateway/spawn.go",
-        ("partOfValue", "sessionRole", "AutomountServiceAccountToken", "credentialProxySessionAudience"),
+        ("partOfValue", "sessionRole", "AutomountServiceAccountToken", "credentialProxySessionAudience", "SessionRuntimeClass"),
     ),
     # The broker's shim, which the worker image carries as gcloud (alongside
     # stock kubectl wired to kube-proxy) and the spawner configures through env
@@ -516,6 +530,7 @@ SOURCES: dict[str, Source] = {
             "A2A_KUBE_PROXY_CA_CONFIGMAP",
             "A2A_KUBE_PROXY_HOST_CONTEXT",
             "A2A_KUBE_PROXY_MODE",
+            "envSessionRuntimeClass",
         ),
     ),
     # The platform agent's allowlists as the gateway reads them: the per-target
@@ -852,6 +867,14 @@ SOURCES: dict[str, Source] = {
     "chart_values": Source(
         "charts/kube-agents/values.yaml",
         ("repository:", "\nplatformAgent:\n"),
+    ),
+    "full_install_main_tf": Source(
+        "terraform/examples/full-install/main.tf",
+        ("sandbox_runtime_class", "shellSandbox", "availability"),
+    ),
+    "full_install_variables_tf": Source(
+        "terraform/examples/full-install/variables.tf",
+        ('variable "agent_runtime_class"', 'variable "cluster_mode"', 'variable "enable_gvisor_node_pool"'),
     ),
     # --- the write plane --------------------------------------------------
     "codeowners_example": Source(
