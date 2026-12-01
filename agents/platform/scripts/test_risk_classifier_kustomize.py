@@ -23,6 +23,7 @@ from risk_classifier import (
     RISK_UNKNOWN,
     classify_git_range,
 )
+from risk_classifier.parser import _redact_secret_value
 import vcs_broker
 
 BASE_DEPLOYMENT = """\
@@ -815,6 +816,206 @@ class KustomizeAdversarialAndFailClosedTests(unittest.TestCase):
             res_img, _ = classify_git_range(repo, base_sha, chained_sha, disable_gitattributes=True)
             self.assertTrue(res_img.supported)
             self.assertIn(res_img.risk_level, (RISK_HIGH, RISK_CRITICAL))
+
+    def test_secret_single_redaction_for_base_and_patched_values(self) -> None:
+        base_secret = (
+            "apiVersion: v1\n"
+            "kind: Secret\n"
+            "metadata:\n"
+            "  name: app-creds\n"
+            "type: Opaque\n"
+            "data:\n"
+            "  token: c2VjcmV0\n"
+            "  other: b3RoZXI=\n"
+        )
+        base_kust = (
+            "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+            "kind: Kustomization\n"
+            "namespace: dev\n"
+            "resources:\n"
+            "  - secret.yaml\n"
+        )
+        # 1. Moving an unchanged Secret key from base resource to an overlay patch
+        #    must produce zero effective diff (no double-redaction mismatch).
+        with tempfile.TemporaryDirectory() as td:
+            repo, base_sha = _init_repo(
+                Path(td),
+                {
+                    "overlays/dev/secret.yaml": base_secret,
+                    "overlays/dev/kustomization.yaml": base_kust,
+                },
+            )
+            moved_secret = base_secret.replace("  token: c2VjcmV0\n", "")
+            secret_patch = (
+                "apiVersion: v1\n"
+                "kind: Secret\n"
+                "metadata:\n"
+                "  name: app-creds\n"
+                "data:\n"
+                "  token: c2VjcmV0\n"
+            )
+            head_sha = _commit_changes(
+                repo,
+                {
+                    "overlays/dev/secret.yaml": moved_secret,
+                    "overlays/dev/patches/secret.yaml": secret_patch,
+                    "overlays/dev/kustomization.yaml": base_kust + "patches:\n  - path: patches/secret.yaml\n",
+                },
+            )
+            res, _ = classify_git_range(repo, base_sha, head_sha, disable_gitattributes=True)
+            self.assertTrue(res.supported)
+            self.assertFalse(res.effective_changes, res.reasons)
+            self.assertEqual(res.risk_level, RISK_LOW)
+
+        # 2. Patching a Secret key to the literal redaction token `<redacted-secret:H(v)>`
+        #    must NOT hide the value change against base value `v`.
+        with tempfile.TemporaryDirectory() as td:
+            repo, base_sha = _init_repo(
+                Path(td),
+                {
+                    "base/secret.yaml": base_secret,
+                    "overlays/dev/kustomization.yaml": (
+                        "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                        "kind: Kustomization\n"
+                        "namespace: dev\n"
+                        "resources:\n"
+                        "  - ../../base/secret.yaml\n"
+                    ),
+                },
+            )
+            forged_token = _redact_secret_value("c2VjcmV0")
+            forge_patch = (
+                "apiVersion: v1\n"
+                "kind: Secret\n"
+                "metadata:\n"
+                "  name: app-creds\n"
+                "data:\n"
+                f"  token: '{forged_token}'\n"
+            )
+            head_sha = _commit_changes(
+                repo,
+                {
+                    "overlays/dev/patches/forge.yaml": forge_patch,
+                    "overlays/dev/kustomization.yaml": (
+                        "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                        "kind: Kustomization\n"
+                        "namespace: dev\n"
+                        "resources:\n"
+                        "  - ../../base/secret.yaml\n"
+                        "patches:\n"
+                        "  - path: patches/forge.yaml\n"
+                    ),
+                },
+            )
+            res, _ = classify_git_range(repo, base_sha, head_sha, disable_gitattributes=True)
+            self.assertTrue(res.supported)
+            self.assertTrue(res.effective_changes)
+            self.assertEqual(res.risk_level, RISK_HIGH)
+
+    def test_rendered_overlays_under_sync_roots_do_not_false_collide(self) -> None:
+        namespaced_deploy = BASE_DEPLOYMENT.replace("  name: web\n", "  name: web\n  namespace: dev\n")
+        # 1. Base manifest + overlay edited together under apps/<app>/ sync root
+        with tempfile.TemporaryDirectory() as td:
+            base_files = {
+                "apps/web/base/kustomization.yaml": (
+                    "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                    "kind: Kustomization\n"
+                    "resources:\n  - deployment.yaml\n"
+                ),
+                "apps/web/base/deployment.yaml": namespaced_deploy,
+                "apps/web/overlays/dev/kustomization.yaml": (
+                    "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                    "kind: Kustomization\n"
+                    "resources:\n  - ../../base\n"
+                    "images:\n  - name: gcr.io/example/web\n    newTag: '1.0.1'\n"
+                ),
+            }
+            repo, base_sha = _init_repo(Path(td), base_files)
+            head_sha = _commit_changes(
+                repo,
+                {
+                    "apps/web/base/deployment.yaml": namespaced_deploy.replace("replicas: 2", "replicas: 3"),
+                    "apps/web/overlays/dev/kustomization.yaml": base_files[
+                        "apps/web/overlays/dev/kustomization.yaml"
+                    ].replace("newTag: '1.0.1'", "newTag: '1.0.2'"),
+                },
+            )
+            res, _ = classify_git_range(repo, base_sha, head_sha, disable_gitattributes=True)
+            codes = {r.code for r in res.reasons}
+            self.assertNotIn("DUPLICATE_RESOURCE_IDENTITY", codes)
+            self.assertTrue(res.supported, res.reasons)
+            self.assertEqual(res.risk_level, RISK_LOW)
+
+        # 2. Two sibling overlays edited together under k8s/overlays/ sync root
+        with tempfile.TemporaryDirectory() as td:
+            base_files = {
+                "k8s/base/deployment.yaml": namespaced_deploy,
+                "k8s/overlays/dev/kustomization.yaml": (
+                    "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                    "kind: Kustomization\n"
+                    "resources:\n  - ../../base/deployment.yaml\n"
+                    "replicas:\n  - name: web\n    count: 2\n"
+                ),
+                "k8s/overlays/staging/kustomization.yaml": (
+                    "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                    "kind: Kustomization\n"
+                    "resources:\n  - ../../base/deployment.yaml\n"
+                    "replicas:\n  - name: web\n    count: 2\n"
+                ),
+            }
+            repo, base_sha = _init_repo(Path(td), base_files)
+            head_sha = _commit_changes(
+                repo,
+                {
+                    "k8s/overlays/dev/kustomization.yaml": base_files["k8s/overlays/dev/kustomization.yaml"].replace(
+                        "count: 2", "count: 3"
+                    ),
+                    "k8s/overlays/staging/kustomization.yaml": base_files[
+                        "k8s/overlays/staging/kustomization.yaml"
+                    ].replace("count: 2", "count: 3"),
+                },
+            )
+            res, _ = classify_git_range(repo, base_sha, head_sha, disable_gitattributes=True)
+            codes = {r.code for r in res.reasons}
+            self.assertNotIn("DUPLICATE_RESOURCE_IDENTITY", codes)
+            self.assertTrue(res.supported, res.reasons)
+            self.assertEqual(res.risk_level, RISK_LOW)
+
+    def test_untouched_parent_overlay_does_not_steal_child_kustomization(self) -> None:
+        base_files = {
+            "clusters/dev/kustomization.yaml": (
+                "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                "kind: Kustomization\n"
+                "resources:\n  - app\n"
+            ),
+            "clusters/dev/app/kustomization.yaml": (
+                "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                "kind: Kustomization\n"
+                "namespace: app\n"
+                "resources:\n  - deployment.yaml\n"
+                "images:\n  - name: gcr.io/example/web\n    newTag: '1.0.1'\n"
+            ),
+            "clusters/dev/app/deployment.yaml": BASE_DEPLOYMENT,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            repo, base_sha = _init_repo(Path(td), base_files)
+            head_sha = _commit_changes(
+                repo,
+                {
+                    "clusters/dev/app/kustomization.yaml": base_files[
+                        "clusters/dev/app/kustomization.yaml"
+                    ].replace("newTag: '1.0.1'", "newTag: '1.0.2'"),
+                    "clusters/dev/app/deployment.yaml": BASE_DEPLOYMENT.replace("replicas: 2", "replicas: 3"),
+                },
+            )
+            res, paths = classify_git_range(repo, base_sha, head_sha, disable_gitattributes=True)
+            codes = {r.code for r in res.reasons}
+            self.assertEqual(paths, ["clusters/dev/app/deployment.yaml", "clusters/dev/app/kustomization.yaml"])
+            self.assertNotIn("MISSING_NAMESPACE", codes)
+            self.assertNotIn("DUPLICATE_RESOURCE_IDENTITY", codes)
+            self.assertTrue(res.supported, res.reasons)
+            self.assertEqual(res.risk_level, RISK_LOW)
+            self.assertEqual([fv.path for fv in res.files], ["clusters/dev/app/kustomization.yaml"])
 
 
 if __name__ == "__main__":

@@ -856,7 +856,11 @@ def classify_changes(changes: list[FileChange]) -> ClassificationResult:
 
         fc_cached = norm_entries[idx][0]
         if fc_cached.rendered or not _is_unrendered_package_path(norm_path):
-            scope = _sync_scope_key(norm_path)
+            scope = (
+                f"rendered:{posixpath.dirname(norm_path.lower())}"
+                if fc_cached.rendered
+                else _sync_scope_key(norm_path)
+            )
             seen_b_in_file: set[tuple[str, str, str, str]] = set()
             for res in b_out.resources:
                 rk = _canonical_identity_key(res)

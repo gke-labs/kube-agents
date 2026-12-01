@@ -752,7 +752,11 @@ def _render_dir(
                     if not target.lower().endswith(_MANIFEST_SUFFIXES):
                         raise _KustomizeUnsupported(f"non-manifest resource file {target!r}")
                     raw_res = reader.read_regular_file(target, referenced_out)
-                    parsed = parse_manifest_bytes(raw_res, is_json=target.lower().endswith(".json"))
+                    parsed = parse_manifest_bytes(
+                        raw_res,
+                        is_json=target.lower().endswith(".json"),
+                        redact_secrets=False,
+                    )
                     if parsed.error or parsed.is_template or parsed.is_kustomize or not parsed.is_k8s_manifest:
                         raise _KustomizeUnsupported(f"unrenderable resource file {target!r}")
                     for pr in parsed.resources:
@@ -886,6 +890,13 @@ def _is_under_dir(path: str, directory: str) -> bool:
     if not directory:
         return True
     return path == directory or path.startswith(directory + "/")
+
+
+def _has_closer_candidate_dir(path: str, overlay_dir: str, candidate_dirs: list[str]) -> bool:
+    return any(
+        other != overlay_dir and _is_under_dir(other, overlay_dir) and _is_under_dir(path, other)
+        for other in candidate_dirs
+    )
 
 
 def _path_boundary_sig(path: str) -> tuple[bool, str, str]:
@@ -1059,9 +1070,23 @@ def resolve_kustomize_changes(
                 continue
             if not _is_clean_consumable_change(fc):
                 continue
-            # Do not let an untouched kustomization.yaml swallow edits to a plain manifest outside overlays/patches
-            if not kust_touched and not _is_unrendered_package_path(fc.path):
-                continue
+            # Do not let an untouched kustomization.yaml swallow edits to a plain manifest outside overlays/patches,
+            # nor steal a child overlay's kustomization/files from its own closer kustomization directory.
+            if not kust_touched:
+                if not _is_unrendered_package_path(fc.path):
+                    continue
+                if (
+                    _has_closer_candidate_dir(fc.path, overlay_dir, candidate_dirs)
+                    or (_is_kustomization_basename(fc.path) and posixpath.dirname(fc.path) != overlay_dir)
+                    or (
+                        bool(fc.old_path)
+                        and (
+                            _has_closer_candidate_dir(fc.old_path, overlay_dir, candidate_dirs)
+                            or (_is_kustomization_basename(fc.old_path) and posixpath.dirname(fc.old_path) != overlay_dir)
+                        )
+                    )
+                ):
+                    continue
             p_in = _is_under_dir(fc.path, overlay_dir) and fc.path in referenced
             old_ok = (not fc.old_path) or (_is_under_dir(fc.old_path, overlay_dir) and fc.old_path in referenced)
             if p_in and old_ok:
