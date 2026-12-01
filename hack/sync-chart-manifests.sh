@@ -223,8 +223,8 @@ else
 fi
 
 # The AgentSchedule creator policy: under its helper, because the operator Deployment's
-# A2A_AGENTSCHEDULE_CREATOR_POLICY is rendered from that helper too, and with the builtin
-# policy's one substitution, since it exempts the operator by name.
+# A2A_AGENTSCHEDULE_CREATOR_POLICY is rendered from that helper too, and with one substitution:
+# the release's operator in place of the kustomize path's, the one identity it exempts.
 [[ -f "$SCHEDULE_CREATOR_VAP_SRC" ]] || fail "admission policy source missing: $SCHEDULE_CREATOR_VAP_SRC"
 tmp=$(mktemp)
 {
@@ -233,7 +233,7 @@ tmp=$(mktemp)
   echo '# Rendered where kube-agents.agentScheduleCreatorPolicyEnabled (_helpers.tpl) holds: the'
   echo '# admissionPolicy values gate, on Kubernetes >= 1.30. The operator'"'"'s A2A_AGENTSCHEDULE_CREATOR_POLICY'
   echo '# is set from the same helper.'
-  sed "s|'system:serviceaccount:kubeagents-system:kube-agents-operator-sa'|'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'|" "$SCHEDULE_CREATOR_VAP_SRC"
+  sed "s|'system:serviceaccount:kubeagents-system:kubeagents-controller'|'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'|" "$SCHEDULE_CREATOR_VAP_SRC"
   echo '{{- end }}'
 } >"$tmp"
 

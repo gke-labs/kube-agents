@@ -36,7 +36,8 @@ import (
 // a write would set or change either creator annotation, or would change a
 // schedule's spec (spec.suspend aside) while keeping a creator. Removing the
 // creator, pausing, annotating run-now and writing a schedule with no creator
-// all pass, and the operator, by either of its usernames, may do anything.
+// all pass, and the operator may do anything; the other install path's
+// operator name is not exempt.
 func TestTheCreatorPolicyLeavesTheCreatorToTheOperator(t *testing.T) {
 	cfg, scheme := startEnvtestConfig(t)
 	admin, err := client.New(cfg, client.Options{Scheme: scheme})
@@ -47,6 +48,8 @@ func TestTheCreatorPolicyLeavesTheCreatorToTheOperator(t *testing.T) {
 	ns := agentScheduleBuiltinPolicyNamespace
 	mustCreate(ctx, t, admin, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})
 	for _, sa := range []string{agentScheduleBuiltinPolicyOperator, "kubeagents-controller", "schedule-writer"} {
+		// kube-agents-operator-sa is the chart's operator name, which this
+		// file (the kustomize path's) doesn't exempt.
 		mustCreate(ctx, t, admin, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: sa, Namespace: ns}})
 	}
 	// Every identity may write schedules, so only the policy tells them apart.
@@ -69,11 +72,25 @@ func TestTheCreatorPolicyLeavesTheCreatorToTheOperator(t *testing.T) {
 	applyAdmissionPolicyFile(ctx, t, admin, agentScheduleCreatorPolicyFile)
 	// As the API server stores them, defaults and all, the operator reads the
 	// policy and binding as in place: creatorPolicyInPlace on the real objects.
-	if inPlace, why, err := creatorPolicyInPlace(ctx, true, admin); err != nil || !inPlace {
+	self := func(context.Context) (string, error) { return testOperatorUsername, nil }
+	if inPlace, why, err := creatorPolicyInPlace(ctx, true, admin, self); err != nil || !inPlace {
 		t.Fatalf("the stored creator policy reads as not in place: %s %v", why, err)
 	}
-	operator := impersonatedClientWith(t, cfg, scheme, ns, agentScheduleBuiltinPolicyOperator)
-	kustomizeOperator := impersonatedClientWith(t, cfg, scheme, ns, "kubeagents-controller")
+	operator := impersonatedClientWith(t, cfg, scheme, ns, "kubeagents-controller")
+	otherOperator := impersonatedClientWith(t, cfg, scheme, ns, agentScheduleBuiltinPolicyOperator)
+	// The operator learns its own username from the API server, and that is
+	// the identity the stored policy must exempt.
+	asOperator := &AgentScheduleReconciler{Client: operator}
+	if name, err := asOperator.operatorUsername(ctx); err != nil || name != testOperatorUsername {
+		t.Fatalf("operatorUsername = %q, %v; want %q", name, err, testOperatorUsername)
+	}
+	if inPlace, why, err := creatorPolicyInPlace(ctx, true, admin, asOperator.operatorUsername); err != nil || !inPlace {
+		t.Fatalf("run as the operator, the stored creator policy reads as not in place: %s %v", why, err)
+	}
+	asOther := &AgentScheduleReconciler{Client: otherOperator}
+	if inPlace, _, err := creatorPolicyInPlace(ctx, true, admin, asOther.operatorUsername); err != nil || inPlace {
+		t.Fatalf("run as an operator the policy doesn't exempt, it reads as in place (%v)", err)
+	}
 	writer := impersonatedClientWith(t, cfg, scheme, ns, "schedule-writer")
 
 	schedule := func(name string, ann map[string]string) *agentv1alpha1.AgentSchedule {
@@ -124,7 +141,8 @@ func TestTheCreatorPolicyLeavesTheCreatorToTheOperator(t *testing.T) {
 		"a writer's create with a blank creator subject")
 	allowed(writer.Create(ctx, schedule("w-none", nil)), "a writer's schedule with no creator")
 	allowed(operator.Create(ctx, schedule("stamped", stamped())), "the operator's schedule with a creator")
-	allowed(kustomizeOperator.Create(ctx, schedule("stamped-k", stamped())), "the kustomize operator's schedule with a creator")
+	allowed(operator.Create(ctx, schedule("stamped-k", stamped())), "the operator's second schedule with a creator")
+	refusedWith(otherOperator.Create(ctx, schedule("other-op", stamped())), setRefusal, "another install path's operator naming a creator")
 	withDeadline := schedule("stamped-d", stamped())
 	withDeadline.Spec.ActiveDeadlineSeconds = ptr.To[int64](900)
 	allowed(operator.Create(ctx, withDeadline), "the operator's schedule with a creator and a deadline")

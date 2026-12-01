@@ -3,13 +3,14 @@
 k8s-operator/config/admission/agentschedule-creator-policy.yaml refuses anyone
 but the operator who sets or changes a user AgentSchedule's creator
 annotations. The envtest runs the source file, whose operator identities are the
-kustomize path's; the chart's copy has hack/sync-chart-manifests.sh substitute
-the release's. This renders the chart and holds three things:
+kustomize path's; the chart's copy has hack/sync-chart-manifests.sh put the
+release's in its place. This renders the chart and holds three things:
 
 - the exempt chart username is the operator Deployment's own ServiceAccount, so
   a renamed ServiceAccount can't leave the policy exempting some other name;
-- the policy exempts exactly two usernames, the kustomize path's operator and
-  that one, and so no other identity (the broker's included) can name a creator;
+- the policy exempts that one username and no other, not the kustomize path's
+  operator nor the broker's, so no other identity can name a creator (the
+  operator also refuses to trust a policy exempting anyone but itself);
 - the operator Deployment carries A2A_AGENTSCHEDULE_CREATOR_POLICY=true exactly
   when the chart renders the policy, since the operator admits no user schedule
   without it.
@@ -35,7 +36,6 @@ CI_ENV = "CI"
 NO_HELM_ON_CI = "helm is not on PATH but CI is set: the policy would pass unread on a runner. Install helm rather than skipping."
 POLICY = "kube-agents-agentschedule-creator"
 SIGNAL = "A2A_AGENTSCHEDULE_CREATOR_POLICY"
-KUSTOMIZE_OPERATOR = "system:serviceaccount:kubeagents-system:kubeagents-controller"
 
 
 class TheCreatorPolicyExemptsOnlyTheChartsOperator(unittest.TestCase):
@@ -64,7 +64,7 @@ class TheCreatorPolicyExemptsOnlyTheChartsOperator(unittest.TestCase):
         conditions = self.policy["spec"]["matchConditions"]
         self.assertEqual(len(conditions), 1, "the policy should have one match condition, the operator's exemption")
         exempt = re.findall(r"'([^']*)'", conditions[0]["expression"])
-        self.assertEqual(sorted(exempt), sorted([KUSTOMIZE_OPERATOR, username]))
+        self.assertEqual(exempt, [username])
 
     def test_the_operator_is_told_the_policy_was_rendered(self) -> None:
         self.assertIsNotNone(self.policy, f"the chart renders no {POLICY} policy")

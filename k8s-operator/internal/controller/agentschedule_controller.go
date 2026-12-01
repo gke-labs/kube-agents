@@ -250,6 +250,13 @@ type AgentScheduleReconciler struct {
 	// rendered the creator admission policy (A2A_AGENTSCHEDULE_CREATOR_POLICY).
 	// Tests set it.
 	CreatorPolicySignalled func() bool
+	// OperatorUsername, when set, replaces the operator's own username as
+	// the API server reports it (operatorUsername), the one identity the
+	// creator policy may exempt. Tests set it.
+	OperatorUsername func(context.Context) (string, error)
+
+	selfMu   sync.Mutex
+	selfName string
 }
 
 func (r *AgentScheduleReconciler) now() time.Time {
@@ -383,7 +390,13 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 	if !accepted {
-		// Nothing fires; a profile or spec change requeues it.
+		// Nothing fires; a profile or spec change requeues it. Nothing
+		// watches the creator admission policy, which Helm may apply after
+		// the operator rolls, so a schedule waiting on it is retried.
+		if c := meta.FindStatusCondition(sched.Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted); c != nil &&
+			c.Reason == agentScheduleReasonCreatorPolicyMissing {
+			return ctrl.Result{RequeueAfter: creatorPolicyRetry}, r.writeStatus(ctx, &sched, pass)
+		}
 		return ctrl.Result{}, r.writeStatus(ctx, &sched, pass)
 	}
 	if sched.Status.NextScheduleTime != nil && sched.Status.Schedule != sched.Spec.Schedule {
@@ -1113,7 +1126,11 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 	if r.CreatorPolicySignalled != nil {
 		signalled = r.CreatorPolicySignalled
 	}
-	inPlace, why, err := creatorPolicyInPlace(ctx, signalled(), r.APIReader)
+	self := r.operatorUsername
+	if r.OperatorUsername != nil {
+		self = r.OperatorUsername
+	}
+	inPlace, why, err := creatorPolicyInPlace(ctx, signalled(), r.APIReader, self)
 	if err != nil {
 		return "", "", err
 	}

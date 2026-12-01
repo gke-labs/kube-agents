@@ -32,13 +32,19 @@
 # one, so no user schedule can run at anyone's tier.
 #
 # The operator reads this policy and its binding before it admits a user schedule
-# (agentschedule_creator_policy.go), and treats every user schedule as deferred while either is
-# missing or loosened, as on a Kubernetes 1.29 cluster, where the chart doesn't render it.
+# (agentschedule_creator_policy.go), on each reconcile, and treats every user schedule as deferred
+# while either is missing or loosened, as on a Kubernetes 1.29 cluster, where the chart doesn't
+# render it.
 #
-# The operator's identities are listed below (both install paths; the chart's copy names
-# `<release>-operator-sa` in the release namespace, hack/sync-chart-manifests.sh, the same
-# substitution agentschedule-builtin-policy.yaml takes). DELETE is not matched: deleting a
-# schedule names no creator.
+# KNOWN GAP, gated on the schedule tool (#5624): the annotations don't say when they were written,
+# so a creator stamped before this policy was in place (before an upgrade to it, or while it was
+# deleted or loosened) is still read once it is. Today no writer is exempt and nothing fires, so
+# every creator is written around the tool; how to tell a creator written under the policy is open
+# with the maintainers, and must be settled before the tool's writer exists.
+#
+# The operator's identity is listed below: the kustomize path's here, and the release's in the
+# chart's copy (hack/sync-chart-manifests.sh). DELETE is not matched: deleting a schedule names
+# no creator.
 #
 # agentschedule_creator_policy_envtest_test.go runs this file in a real API server.
 #
@@ -59,14 +65,15 @@ spec:
         operations: ["CREATE", "UPDATE"]
         resources: ["agentschedules"]
   matchConditions:
-    # Two operator usernames, as agentschedule-builtin-policy.yaml lists: the kustomize path runs
-    # it as `kubeagents-controller`; the chart runs it as `<release>-operator-sa` in the release
-    # namespace, and hack/sync-chart-manifests.sh rewrites the second entry to that.
+    # One operator username, the install's own. This file names the kustomize path's
+    # (`kubeagents-controller` in kubeagents-system); the chart's copy names `<release>-operator-sa`
+    # in the release namespace instead, which hack/sync-chart-manifests.sh writes in its place.
+    # Unlike agentschedule-builtin-policy.yaml, the other path's name isn't exempt too: the
+    # operator checks the policy exempts exactly its own username before it trusts it.
     - name: is-not-the-operator
       expression: >-
         !(request.userInfo.username in [
-          'system:serviceaccount:kubeagents-system:kubeagents-controller',
-          'system:serviceaccount:kubeagents-system:kube-agents-operator-sa'])
+          'system:serviceaccount:kubeagents-system:kubeagents-controller'])
   variables:
     - name: creatorKeys
       expression: "['kubeagents.x-k8s.io/created-by-backend', 'kubeagents.x-k8s.io/created-by-subject']"

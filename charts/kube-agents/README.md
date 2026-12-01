@@ -1466,8 +1466,8 @@ so the policy keeps everyone but the operator's ServiceAccount from setting or
 changing them. Anyone else's change to a schedule's spec (except `spec.suspend`)
 must remove them. Where it is rendered, the chart also sets
 `A2A_AGENTSCHEDULE_CREATOR_POLICY=true` on the operator. The operator reads the
-policy and its binding before it admits a user schedule, and admits none while
-either is missing or loosened, so with `admissionPolicy.enabled=false` or on
+policy and its binding each time it reconciles a user schedule, and admits none
+while either is missing, loosened or exempts anyone but the operator itself, so with `admissionPolicy.enabled=false` or on
 Kubernetes 1.29 every user schedule reads `Accepted=False`
 (`CreatorPolicyMissing`).
 

@@ -22,8 +22,10 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	authenticationv1 "k8s.io/api/authentication/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -31,6 +33,11 @@ import (
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
+
+// creatorPolicyRetry is how soon a user schedule waiting on the creator
+// policy is reconciled again: nothing watches the policy, and Helm may apply
+// it after the operator rolls.
+const creatorPolicyRetry = 2 * time.Minute
 
 // agentScheduleCreatorPolicyName names the creator admission policy and its
 // binding (config/admission/agentschedule-creator-policy.yaml).
@@ -73,13 +80,14 @@ func agentScheduleCreatorPolicySignalled() bool {
 // schedule is admitted, every reconcile reads both (uncached, by name: the
 // operator holds get on these two names alone) and checks what the policy's
 // guarantee rests on: it fails closed, matches every create and update of an
-// AgentSchedule, exempts one identity at most (the operator's, by the one
-// match condition), and carries exactly the shipped variables and rules; and
+// AgentSchedule, exempts exactly one identity, the operator's own username as
+// the API server reports it (self), and carries exactly the shipped
+// variables and rules; and
 // its binding names it, denies, and narrows it to no subset of schedules.
 // Gone (NotFound), unreadable for want of the grant (Forbidden), or loosened
 // is not in place. Any other read error says nothing either way and comes back
 // as err, for a requeue.
-func creatorPolicyInPlace(ctx context.Context, signalled bool, reader client.Reader) (bool, string, error) {
+func creatorPolicyInPlace(ctx context.Context, signalled bool, reader client.Reader, self func(context.Context) (string, error)) (bool, string, error) {
 	if !signalled {
 		return false, fmt.Sprintf("the install didn't render the AgentSchedule creator admission policy (%s is unset; it needs Kubernetes 1.30 or later and admissionPolicy.enabled)", AgentScheduleCreatorPolicyEnvVar), nil
 	}
@@ -94,7 +102,11 @@ func creatorPolicyInPlace(ctx context.Context, signalled bool, reader client.Rea
 	if err := reader.Get(ctx, types.NamespacedName{Name: agentScheduleCreatorPolicyName}, &binding); err != nil {
 		return creatorPolicyReadFailure("ValidatingAdmissionPolicyBinding", err)
 	}
-	if why := creatorPolicyLoosened(&policy, &binding); why != "" {
+	operator, err := self(ctx)
+	if err != nil {
+		return false, "", fmt.Errorf("ask the API server who the operator is: %w", err)
+	}
+	if why := creatorPolicyLoosened(&policy, &binding, operator); why != "" {
 		return false, "the AgentSchedule creator admission policy is not as shipped: " + why, nil
 	}
 	return true, "", nil
@@ -102,7 +114,7 @@ func creatorPolicyInPlace(ctx context.Context, signalled bool, reader client.Rea
 
 // creatorPolicyLoosened is why policy and binding don't hold the creator
 // annotations as shipped, or "".
-func creatorPolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissionPolicy, binding *admissionregistrationv1.ValidatingAdmissionPolicyBinding) string {
+func creatorPolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissionPolicy, binding *admissionregistrationv1.ValidatingAdmissionPolicyBinding, operator string) string {
 	ps := policy.Spec
 	switch {
 	case ps.FailurePolicy == nil || *ps.FailurePolicy != admissionregistrationv1.Fail:
@@ -111,8 +123,8 @@ func creatorPolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissionPo
 		return "it doesn't match every create and update of an AgentSchedule"
 	case len(ps.MatchConditions) != 1:
 		return fmt.Sprintf("it has %d match conditions, not the one that exempts the operator", len(ps.MatchConditions))
-	case !creatorPolicyExemptsOnlyTheOperator(ps.MatchConditions[0].Expression):
-		return "its match condition exempts more than the operator"
+	case stripSpace(ps.MatchConditions[0].Expression) != creatorPolicyMatchCondition(operator):
+		return "its match condition exempts someone other than this operator (" + operator + ")"
 	case len(ps.Variables) != len(agentScheduleCreatorPolicyVariables):
 		return "its variables differ"
 	case len(ps.Validations) != len(agentScheduleCreatorPolicyValidations):
@@ -145,15 +157,15 @@ func creatorPolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissionPo
 }
 
 // creatorPolicyMatchesEverySchedule is whether mc matches every CREATE and
-// UPDATE of agentschedules in the operator's group, at every version, and
-// excludes none.
+// UPDATE of agentschedules in the operator's group, at every version and by
+// any name, and excludes none.
 func creatorPolicyMatchesEverySchedule(mc *admissionregistrationv1.MatchResources) bool {
 	if mc == nil || len(mc.ExcludeResourceRules) != 0 || !selectsEverything(mc.NamespaceSelector) || !selectsEverything(mc.ObjectSelector) {
 		return false
 	}
 	for _, r := range mc.ResourceRules {
 		if slices.Contains(r.APIGroups, agentv1alpha1.GroupVersion.Group) && slices.Contains(r.APIVersions, "*") &&
-			slices.Contains(r.Resources, "agentschedules") &&
+			slices.Contains(r.Resources, "agentschedules") && len(r.ResourceNames) == 0 &&
 			slices.Contains(r.Operations, admissionregistrationv1.Create) && slices.Contains(r.Operations, admissionregistrationv1.Update) &&
 			(r.Scope == nil || *r.Scope == admissionregistrationv1.AllScopes || *r.Scope == admissionregistrationv1.NamespacedScope) {
 			return true
@@ -162,31 +174,16 @@ func creatorPolicyMatchesEverySchedule(mc *admissionregistrationv1.MatchResource
 	return false
 }
 
-// creatorPolicyExemptsOnlyTheOperator is whether expr is the shipped match
-// condition: a negated list of the operator's two usernames, the kustomize
-// path's and one chart release's, and nothing else.
-func creatorPolicyExemptsOnlyTheOperator(expr string) bool {
-	e := normalizeCEL(expr)
-	body, ok := strings.CutPrefix(e, "!(request.userInfo.username in [")
-	if !ok {
-		return false
-	}
-	body, ok = strings.CutSuffix(body, "])")
-	if !ok {
-		return false
-	}
-	names := strings.Split(body, ",")
-	if len(names) != 2 || strings.TrimSpace(names[0]) != "'system:serviceaccount:kubeagents-system:kubeagents-controller'" {
-		return false
-	}
-	chart := strings.TrimSpace(names[1])
-	rest, ok := strings.CutPrefix(chart, "'system:serviceaccount:")
-	if !ok {
-		return false
-	}
-	rest, ok = strings.CutSuffix(rest, "-operator-sa'")
-	ns, release, found := strings.Cut(rest, ":")
-	return ok && found && ns != "" && release != "" && !strings.ContainsAny(ns+release, "':,[]() ")
+// creatorPolicyMatchCondition is the shipped match condition for an operator
+// running as username, with no whitespace: it exempts that one username.
+// Whitespace is dropped on both sides, since a username holds none.
+func creatorPolicyMatchCondition(username string) string {
+	return stripSpace("!(request.userInfo.username in ['" + username + "'])")
+}
+
+// stripSpace is s with every whitespace character removed.
+func stripSpace(s string) string {
+	return strings.Join(strings.Fields(s), "")
 }
 
 // selectsEverything is whether s selects every object: absent, or with no
@@ -221,4 +218,26 @@ func creatorPolicyReadFailure(kind string, err error) (bool, string, error) {
 		return false, fmt.Sprintf("the operator can't read the %s %s (its role lacks the get grant)", kind, agentScheduleCreatorPolicyName), nil
 	}
 	return false, "", fmt.Errorf("read the %s %s: %w", kind, agentScheduleCreatorPolicyName, err)
+}
+
+// operatorUsername is the operator's own username as the API server reports
+// it (a SelfSubjectReview, which every authenticated identity may create),
+// asked once and kept. The creator policy may exempt this identity and no
+// other, so a policy rewritten to exempt another ServiceAccount reads as
+// loosened.
+func (r *AgentScheduleReconciler) operatorUsername(ctx context.Context) (string, error) {
+	r.selfMu.Lock()
+	defer r.selfMu.Unlock()
+	if r.selfName != "" {
+		return r.selfName, nil
+	}
+	review := &authenticationv1.SelfSubjectReview{}
+	if err := r.Create(ctx, review); err != nil {
+		return "", err
+	}
+	if review.Status.UserInfo.Username == "" {
+		return "", fmt.Errorf("the API server reported no username")
+	}
+	r.selfName = review.Status.UserInfo.Username
+	return r.selfName, nil
 }
