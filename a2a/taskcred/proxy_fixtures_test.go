@@ -30,9 +30,10 @@ import (
 // encodings the Python verifier refuses (non-canonical base64url, a JSON
 // null, header keys beyond typ and alg). A credential with no target is
 // refused by both unless it is a report credential (tier unattended and a
-// trigger, #5619): a proxy credential with no target confines nothing, and
-// Verify holds the same rule so the dispatcher never mints a shape the proxy
-// refuses.
+// trigger, #5619) or a claims-only one (a requester and interactive, no
+// permit, trigger or scheduled run, any other tier, #5624): a proxy
+// credential with no target confines nothing, and Verify holds the same rule
+// so the dispatcher never mints a shape the proxy refuses.
 //
 // To regenerate after changing a case or the format:
 //
@@ -100,6 +101,10 @@ type proxyFixtureClaims struct {
 	Requester    *Requester    `json:"requester,omitempty"`
 	Interactive  bool          `json:"interactive,omitempty"`
 	ScheduledRun *ScheduledRun `json:"scheduled_run,omitempty"`
+	// ReportOnly and ClaimsOnly are Claims.ReportOnly and Claims.ClaimsOnly
+	// (#5624), which the proxy's report_only and claims_only must match.
+	ReportOnly bool `json:"report_only,omitempty"`
+	ClaimsOnly bool `json:"claims_only,omitempty"`
 }
 
 // fixtureKey is a task-signing key from a fixed 32-byte seed.
@@ -240,7 +245,7 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	}
 	reportClaims := func(trigger Trigger) *proxyFixtureClaims {
 		c := *wantClaims
-		c.Tier, c.Target, c.Trigger = "unattended", nil, &trigger
+		c.Tier, c.Target, c.Trigger, c.ReportOnly = "unattended", nil, &trigger, true
 		return &c
 	}
 	add(proxyFixture{Name: "a report credential: unattended, a builtin schedule trigger, no target",
@@ -531,6 +536,49 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	add(refused("a requester on the nats audience", edited(`"aud":"credential-proxy"`, `"aud":"nats"`, trig, trig+`,`+requesterJSON)))
 	add(refused("a scheduled run on the nats audience", edited(`"aud":"credential-proxy"`, `"aud":"nats"`, trig, trig+`,`+scheduledJSON)))
 
+	// A claims-only credential (#5624): no target, a requester and
+	// interactive, nothing else, at any tier but the report tier. Both
+	// verifiers take it, neither reads it as a report credential, and
+	// kube-proxy/taskgate refuses it for naming no cluster.
+	claimsOnly := func(tier, claims string) string {
+		edits := []string{trig, `,` + requesterJSON + `,"interactive":true` + claims}
+		if tier != "read" {
+			edits = append(edits, `"tier":"read"`, `"tier":"`+tier+`"`)
+		}
+		return edited(edits...)
+	}
+	claimsOnlyClaims := func(tier string) *proxyFixtureClaims {
+		c := *wantClaims
+		c.Tier, c.Target, c.Requester, c.Interactive, c.ClaimsOnly = tier, nil, &requester, true, true
+		return &c
+	}
+	add(proxyFixture{Name: "a claims-only credential: a requester, interactive, no target", Token: claimsOnly("read", ""),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: claimsOnlyClaims("read")})
+	add(proxyFixture{Name: "a claims-only credential at a custom tier", Token: claimsOnly("nightly", ""),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: claimsOnlyClaims("nightly")})
+	mintedClaimsOnly, err := Mint(kp, Claims{
+		Task: "task-1", Profile: "auditor", Tier: "read", Pod: "auditor-read-x7k2p",
+		PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: AudienceCredentialProxy,
+		Expires: mintNow.Add(10 * time.Minute), Requester: &requester, Interactive: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mintedClaimsOnlyClaims := *claimsOnlyClaims("read")
+	mintedClaimsOnlyClaims.Expires = mintNow.Add(10 * time.Minute).Unix()
+	add(proxyFixture{Name: "a claims-only credential minted by taskcred.Mint", Token: mintedClaimsOnly, Now: mintNow.Unix(), GoOK: true, ProxyOK: true,
+		Claims: &mintedClaimsOnlyClaims})
+	add(refused("no target, a requester and no interactive", edited(trig, `,`+requesterJSON)))
+	add(refused("no target, interactive and no requester", edited(trig, `,"interactive":true`)))
+	add(refused("no target, a scheduled run and its requester", edited(trig, `,`+requesterJSON+`,`+scheduledJSON)))
+	add(refused("a claims-only credential with a permit", claimsOnly("read", `,"permits":["vcs:proposal-create"]`)))
+	add(refused("a claims-only credential with a trigger", claimsOnly("read", `,`+scheduleTriggerJSON)))
+	add(refused("a claims-only credential with a scheduled run", claimsOnly("read", `,`+scheduledJSON)))
+	add(refused("a claims-only credential at the report tier", claimsOnly(ReportTier, "")))
+	add(refused("a claims-only credential at the report tier with a trigger", claimsOnly(ReportTier, `,`+scheduleTriggerJSON)))
+	add(refused("a claims-only credential on the nats audience",
+		edited(`"aud":"credential-proxy"`, `"aud":"nats"`, trig, `,`+requesterJSON+`,"interactive":true`)))
+
 	return proxyFixtureFile{
 		Comment: "Task credentials for the credential-proxy audience, with the verdict taskcred.Verify gives each (go_ok) " +
 			"and the one agents/platform/scripts/task_credential.py must give (proxy_ok). Generated by proxy_fixtures_test.go; " +
@@ -610,7 +658,8 @@ func TestCredentialProxyFixtures(t *testing.T) {
 				(got.Requester == nil) != (w.Requester == nil) || (got.Requester != nil && *got.Requester != *w.Requester) ||
 				got.Interactive != w.Interactive ||
 				(got.ScheduledRun == nil) != (w.ScheduledRun == nil) || (got.ScheduledRun != nil && *got.ScheduledRun != *w.ScheduledRun) ||
-				!slices.Equal(got.Permits, w.Permits) {
+				!slices.Equal(got.Permits, w.Permits) ||
+				got.ReportOnly() != w.ReportOnly || got.ClaimsOnly() != w.ClaimsOnly {
 				t.Errorf("%s: claims = %+v (target %+v), fixture says %+v", c.Name, got, got.Target, w)
 			}
 		}

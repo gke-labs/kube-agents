@@ -1074,7 +1074,8 @@ def task_credential_headers(path: str) -> dict[str, str]:
     """credential_proxy_client.task_credential_headers, restated stdlib-only.
 
     The task credential is sent only when the file holds one, and a report
-    credential (one that names no target) only on the audit-report routes.
+    credential (one that names no target, as a claims-only one also does) only
+    on the audit-report routes.
     Every request this client makes is on those routes, so in practice: sent
     when present. A missing file is no task. A file that cannot be read, or
     whose value is not one compact JWT, raises ReportStoreUnavailable rather
