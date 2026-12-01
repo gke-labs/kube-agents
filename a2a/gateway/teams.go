@@ -124,6 +124,13 @@ const (
 	teamsCreateConversationPath = "v3/conversations"
 	teamsCreateMembersKey       = "members"
 	teamsCreateMemberIDKey      = "id"
+	// teamsMembersSuffix ends Bot Framework's Get Conversation Paged
+	// Members, v3/conversations/<id>/pagedmembers: the one GET the
+	// passthrough relays. The broker writes the query and answers member
+	// ids only.
+	teamsMembersSuffix = "/pagedmembers"
+	// teamsBotIDPrefix starts a bot's Bot Framework id; a person's is "29:…".
+	teamsBotIDPrefix = "28:"
 	// teamsCardContentType is an Adaptive Card attachment's content type.
 	teamsCardContentType = "application/vnd.microsoft.card.adaptive"
 	// teamsCardVersion and teamsCardSchema are the Adaptive Card version
@@ -158,6 +165,10 @@ var (
 	errTeamsOpenDirectNoUser = errors.New("teams: opening a direct conversation needs a user id")
 	errTeamsOpenDirectNoChat = errors.New("teams: the relay opened no personal conversation")
 )
+
+// errTeamsRosterNoMembers is Roster's answer to a relay response that
+// carries no member list: an error, never an empty complete membership.
+var errTeamsRosterNoMembers = errors.New("teams: the relay answered no member list")
 
 // teamsActivity is the part of a Bot Framework activity the adapter reads.
 type teamsActivity struct {
@@ -992,9 +1003,60 @@ func (a *TeamsAdapter) EditNotifyMessage(home, thread, messageID string, m OutMe
 	return a.EditMessage(teamsConversationID(conversation), messageID, m)
 }
 
-// Roster reports an incomplete, empty membership: the passthrough serves no
-// conversation member read, and guessing would be worse than saying so.
-func (a *TeamsAdapter) Roster(string) ([]string, bool, error) { return nil, false, nil }
+// Roster returns one page of the conversation's membership (Adapter.Roster),
+// read through the broker's passthrough, which relays Bot Framework's paged
+// members read and answers each member's two ids and whether a further page
+// exists. A channel thread has no membership of its own, so the thread
+// token is dropped and the channel is read. Each member is named as an
+// inbound message names its author (authorForLocked), never a bot.
+// Complete only when the broker reports no further page; one page, no cache.
+func (a *TeamsAdapter) Roster(conversation string) ([]string, bool, error) {
+	keyed := teamsConversationFromID(conversation)
+	convID, _, _ := strings.Cut(keyed, teamsThreadToken)
+	if !teamsIsConversationID(convID) {
+		return nil, false, fmt.Errorf("teams: not a teams conversation: %q", conversation)
+	}
+	endpoint := teamsConversationsPath + convID + teamsMembersSuffix
+	payload, err := json.Marshal(map[string]any{
+		"serviceUrl": a.serviceURLFor(keyed),
+		"endpoint":   endpoint,
+		"method":     http.MethodGet,
+	})
+	if err != nil {
+		return nil, false, fmt.Errorf("teams: encoding the members read: %w", err)
+	}
+	raw, err := a.apiPost(context.Background(), http.MethodGet, endpoint, payload)
+	if err != nil {
+		return nil, false, err
+	}
+	var body struct {
+		Response struct {
+			Members []struct {
+				ID          string `json:"id"`
+				AadObjectID string `json:"aadObjectId"`
+			} `json:"members"`
+			More bool `json:"more"`
+		} `json:"response"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, false, fmt.Errorf("teams: decoding the members read: %w", err)
+	}
+	if body.Response.Members == nil {
+		return nil, false, errTeamsRosterNoMembers
+	}
+	var ids []string
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, m := range body.Response.Members {
+		if strings.HasPrefix(strings.TrimSpace(m.ID), teamsBotIDPrefix) {
+			continue
+		}
+		if id := a.authorForLocked(m.AadObjectID, m.ID); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids, !body.Response.More, nil
+}
 
 // OpenDirect opens the personal chat between the bot and one person and
 // returns its conversation key (Adapter.OpenDirect). userID is the id an
