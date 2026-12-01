@@ -618,26 +618,6 @@ def verify(
     requester, interactive, scheduled_run = _run_claims(nats, trigger)
     if type(audience) is not str or audience != AUDIENCE:
         raise TaskCredentialError(f"task credential is not for {AUDIENCE!r}")
-    # Only two shapes omit the target, taskcred's ReportOnly and ClaimsOnly: a
-    # report credential (an unattended task that a trigger started) and a
-    # claims-only one (a requester, interactive, and nothing else, at any tier
-    # but REPORT_TIER). Anything else with no target is refused as before.
-    if target_claim is None:
-        tier = _string(nats, "tier", "nats")
-        report = tier == REPORT_TIER and trigger is not None
-        claims_only = (
-            requester is not None
-            and interactive
-            and not permits
-            and trigger is None
-            and scheduled_run is None
-            and tier != REPORT_TIER
-        )
-        if not report and not claims_only:
-            raise TaskCredentialError(
-                "task credential names no target; only an unattended task started by a trigger, "
-                "or an interactive one naming its requester and nothing else, may omit it"
-            )
 
     if "name" in claims:
         _string(claims, "name", "payload")
@@ -668,7 +648,7 @@ def verify(
     pod_uid = _string(nats, "pod_uid", "nats")
     if len(pod_uid) > MAX_POD_UID or not _POD_UID.match(pod_uid):
         raise TaskCredentialError("task credential pod_uid is not a UID")
-    return TaskClaims(
+    claims = TaskClaims(
         task=_label(_string(nats, "task", "nats"), "task"),
         profile=_label(_string(nats, "profile", "nats"), "profile"),
         tier=_label(_string(nats, "tier", "nats"), "tier"),
@@ -689,6 +669,18 @@ def verify(
         interactive=interactive,
         scheduled_run=scheduled_run,
     )
+    # Only two shapes omit the target, taskcred's ReportOnly and ClaimsOnly: a
+    # report credential (an unattended task that a trigger started) and a
+    # claims-only one (a requester, interactive, and nothing else, at any tier
+    # but REPORT_TIER). The properties state each shape whole, so this check
+    # stands without _run_claims refusing first. Anything else with no target
+    # is refused as before.
+    if claims.target is None and not claims.report_only and not claims.claims_only:
+        raise TaskCredentialError(
+            "task credential names no target; only an unattended task started by a trigger, "
+            "or an interactive one naming its requester and nothing else, may omit it"
+        )
+    return claims
 
 
 def _run_claims(
