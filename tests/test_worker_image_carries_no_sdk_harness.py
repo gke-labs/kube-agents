@@ -2,8 +2,8 @@
 
 The worker image used to install @anthropic-ai/claude-agent-sdk and run its
 native binary as the session and profile worker's harness. That harness was
-removed (#6707): the worker refuses to start until another harness is
-available. These tests keep it out of every image: no Dockerfile installs an
+removed (#6707), core-agent is the worker's harness, and a pod that names
+claude-code is refused. These tests keep it out of every image: no Dockerfile installs an
 @anthropic-ai package or copies a vendored harness tree, and the package
 directory the worker image installed it from is gone.
 """

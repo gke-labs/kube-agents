@@ -14,10 +14,11 @@ import (
 // a file.
 type coreAgentBuilder struct{}
 
-// coreAgentPersonaRequiredEnv, "true" on a core-agent profile pod (set by
-// the operator with its persona-render init container), makes the harness
-// refuse a missing, writable or unmanifested persona rather than run without
-// it. A session pod's persona is always required.
+// coreAgentPersonaRequiredEnv is "true" on a core-agent profile pod (set by
+// the operator with its persona-render init container). The harness refuses
+// a missing, writable or unmanifested persona on every pod whatever it says
+// (coreAgentPersonaRequired); the operator still sets it, for an older worker
+// image that reads it.
 const coreAgentPersonaRequiredEnv = "A2A_CORE_AGENT_PERSONA_REQUIRED"
 
 // The two places a core-agent worker's persona can be, one per role, so a

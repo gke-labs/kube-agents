@@ -916,6 +916,16 @@ func (s *podSpawner) sessionHarness() string {
 	return string(persona.CoreAgent)
 }
 
+// podHarness is the harness a session pod's stamp names (annoSessionHarness).
+// A pod with no stamp is from before there was one, when every session pod
+// ran claude-code.
+func podHarness(p *corev1.Pod) string {
+	if h := p.Annotations[annoSessionHarness]; h != "" {
+		return h
+	}
+	return string(persona.ClaudeCode)
+}
+
 // busTransport is the stamp annoBusTransport carries: a digest of the NATS
 // URL and the CA file path the spawner hands a pod, which is what changes when
 // the bus moves to TLS. The exec tier's address joins it when the spawner
@@ -947,11 +957,7 @@ func podReusable(p *corev1.Pod, transport, runtimeClass, harness string, taskDea
 	if ptr.Deref(p.Spec.RuntimeClassName, "") != runtimeClass {
 		return false
 	}
-	stamp := p.Annotations[annoSessionHarness]
-	if stamp == "" {
-		stamp = string(persona.ClaudeCode)
-	}
-	if stamp != harness {
+	if podHarness(p) != harness {
 		return false
 	}
 	running := false
@@ -1046,7 +1052,10 @@ func (s *podSpawner) WarmPods(ctx context.Context) ([]warmPod, error) {
 			Created: p.CreationTimestamp.Time,
 			Ready:   podReusable(p, s.busTransport(), s.cfg.SessionRuntimeClass, s.sessionHarness(), s.cfg.TaskDeadline, now) && podReady(p),
 			Gone:    p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || p.DeletionTimestamp != nil,
-			Current: shape != "" && p.Annotations[annoWarmShape] == shape,
+			// The harness stamp is metadata, not spec, so warmShape doesn't
+			// see it: a warm pod running another harness is not current, and
+			// the pool replaces it rather than holding a slot it can't use.
+			Current: shape != "" && p.Annotations[annoWarmShape] == shape && podHarness(p) == s.sessionHarness(),
 		})
 	}
 	return out, nil

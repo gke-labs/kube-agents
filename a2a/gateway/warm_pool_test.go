@@ -490,6 +490,41 @@ func TestAWarmPodIsASessionPodWithNoTaskOrConversation(t *testing.T) {
 	if _, err := cs.CoreV1().Pods("ns").UpdateStatus(context.Background(), pod, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
+
+	// A warm pod whose harness stamp isn't the gateway's (a pod from before
+	// the stamp counts as claude-code) is neither ready nor current, so the
+	// pool replaces it at once instead of letting it hold a slot. The spec,
+	// and so its warm shape, is the same either way.
+	for _, tc := range []struct {
+		name    string
+		stamp   string
+		current bool
+	}{
+		{"stamped with the gateway's harness", "core-agent", true},
+		{"no stamp, from before the stamp", "", false},
+		{"stamped with another harness", "antigravity", false},
+	} {
+		got, err := cs.CoreV1().Pods("ns").Get(context.Background(), name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.stamp == "" {
+			delete(got.Annotations, annoSessionHarness)
+		} else {
+			got.Annotations[annoSessionHarness] = tc.stamp
+		}
+		if _, err := cs.CoreV1().Pods("ns").Update(context.Background(), got, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		pods, err := s.WarmPods(context.Background())
+		if err != nil || len(pods) != 1 {
+			t.Fatalf("%s: WarmPods = %v, %v", tc.name, pods, err)
+		}
+		if pods[0].Current != tc.current || pods[0].Ready != tc.current {
+			t.Errorf("%s: Current %v Ready %v, want both %v", tc.name, pods[0].Current, pods[0].Ready, tc.current)
+		}
+	}
+
 	live, err := s.SessionPods(context.Background())
 	if err != nil || len(live) != 1 || live[0].SessionKey != "" || !live[0].Warm {
 		t.Errorf("SessionPods = %+v, %v; want the warm pod, marked, with no session key", live, err)

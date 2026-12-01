@@ -44,8 +44,9 @@ writes each task's `settings.json` itself, as an empty object. The reason is
 the rule of this format: a persona is written once for every harness, so
 nothing in it can depend on a feature of one harness. A hook is a feature of
 Claude Code. This package renders a persona for `claude-code` and for
-`core-agent`, and an AgentProfile's `spec.harness.type` accepts `claude-code`
-only, so a hook could be rendered for one harness only today. Rows 1 and 15
+`core-agent`. An AgentProfile's `spec.harness.type` defaults to `core-agent`,
+and workers refuse `claude-code`, which the worker image no longer carries, so
+a hook would serve no harness the image runs. Rows 1 and 15
 of [the hooks design](../../../docs/designs/profile-worker-hooks.md) record
 the decision: no hook mechanism is built now, and a later design can open
 one.

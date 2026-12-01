@@ -454,14 +454,10 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 	// environment or memory, open its /proc fds (the harness's pipes, where a
 	// forged event line could be written), or attach to it. A harness
 	// process is unaffected: exec makes it dumpable again. Where it fails,
-	// a harness that depends on isolation (core-agent, Antigravity) is
-	// refused; Claude Code runs as it did before, with a warning.
+	// the harness is refused: every harness the worker runs depends on it.
 	if err := protectAdapter(); err != nil {
-		if harness == persona.CoreAgent || harness == persona.Antigravity {
-			log.Error("the adapter could not be made non-dumpable; refusing the harness", "harness", string(harness), "err", err)
-			return workeradapter.Config{}, false
-		}
-		log.Warn("the adapter could not be made non-dumpable", "harness", string(harness), "err", err)
+		log.Error("the adapter could not be made non-dumpable; refusing the harness", "harness", string(harness), "err", err)
+		return workeradapter.Config{}, false
 	}
 
 	originSeq, originSeqStated := originSeq(log)
