@@ -1477,6 +1477,17 @@ resource "google_compute_region_backend_service" "psc_producer" {
     group          = google_compute_instance_group.psc_producer.id
     balancing_mode = local.psc_balancing_mode
   }
+
+  # A backend service takes a new group or health check in place, and GCP
+  # refuses to delete either while this service still names it
+  # (resourceInUseByAnotherResource). So a replace of either replaces this
+  # service too, and it is destroyed first.
+  lifecycle {
+    replace_triggered_by = [
+      google_compute_instance_group.psc_producer.id,
+      google_compute_region_health_check.psc_producer.id,
+    ]
+  }
 }
 
 resource "google_compute_forwarding_rule" "psc_producer" {
@@ -1498,6 +1509,19 @@ resource "google_compute_service_attachment" "psc_producer" {
   enable_proxy_protocol = false
   nat_subnets           = [google_compute_subnetwork.psc_nat.id]
   target_service        = google_compute_forwarding_rule.psc_producer.id
+
+  # A service attachment takes a new target rule or NAT subnet in place, and GCP
+  # refuses to delete either while the attachment names it ("already being used
+  # by" the attachment; "Cannot delete a Private Service Connect subnetwork ...
+  # attached to a Service Attachment"). So a replace of either replaces the
+  # attachment too, and it is destroyed first; the endpoint, whose target is
+  # the attachment, follows.
+  lifecycle {
+    replace_triggered_by = [
+      google_compute_forwarding_rule.psc_producer.id,
+      google_compute_subnetwork.psc_nat.id,
+    ]
+  }
 }
 
 resource "google_compute_network" "psc_consumer" {
@@ -1530,6 +1554,13 @@ resource "google_compute_forwarding_rule" "psc_endpoint" {
   network               = google_compute_network.psc_consumer.id
   ip_address            = google_compute_address.psc_endpoint.id
   labels                = local.fleet_labels
+
+  # The endpoint names the attachment as its target. When the attachment is
+  # replaced, the endpoint is replaced too and destroyed first, so the
+  # attachment's delete never waits on an endpoint that still points at it.
+  lifecycle {
+    replace_triggered_by = [google_compute_service_attachment.psc_producer.id]
+  }
 }
 
 # Defect (compute): a standalone VM whose startup script fails. The GCE
