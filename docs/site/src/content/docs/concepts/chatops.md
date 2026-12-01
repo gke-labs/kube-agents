@@ -340,6 +340,8 @@ The daily stuck-task report shows a **Retry** and a **Drop** button under each t
 
 On Google Chat, the report shows the same buttons. Google Chat draws every button under the message, so the report numbers its tasks and labels each button with the task's number: "Retry 1" and "Drop 1". The task's line then ends with "✓ Retrying." or "Dropped.", who pressed, and the time in UTC. A press that did not land keeps the buttons and says so on the line.
 
+On Microsoft Teams, with the gateway's Teams backend armed, the report shows **Retry** and **Drop** under each task, as on Slack. The result then shows on a line under the task, worded as on Google Chat, and the buttons go. A press that did not land keeps the buttons and says so. After a gateway restart, a press on an older report still acts, and its result is posted as a new message.
+
 ### Files a card produced
 
 The gateway does not attach a file the card names in its `artifacts` list ([What the gateway changes on Slack](#what-the-gateway-changes-on-slack)); the agent still has to declare the file for it to leave the sandbox. Its terminal and file tools run in a separate sandbox pod, so a file it writes is on a volume the gateway cannot read. Only the paths the `artifacts` list names are copied across to the gateway for delivery, and only for as long as the delivery takes.
@@ -436,7 +438,7 @@ A reply you type in the conversation answers the question the same way, with you
 
 On Microsoft Teams, with the gateway's Teams backend armed, the same messages arrive as one card: the bold first sentence, the detail, a plan's steps or a report's rows, the "why" section drawn open, and the buttons under it. A choice button and a typed reply answer as on Google Chat, and the card then shows `✓ <your name>: <the button, or your reply's first words>` by your Teams display name. When the card cannot be edited, as for one posted before a gateway restart, that line is posted as a new message.
 
-An install with `adaptiveCards: false` gets the text with no buttons; type the answer there. The stuck-task report's Retry and Drop are not drawn on Teams.
+An install with `adaptiveCards: false` gets the text with no buttons; type the answer there.
 
 ### Follow-ups while a task runs
 
@@ -601,7 +603,9 @@ The line is labelled `chat turns`, not `tasks`, because the script's `tasks` lin
 
 It names no cluster, project, namespace, task or person. The gateway audits the block outside two lines: its `model:` line, which carries only the provider and model name from the status, and its `proposals by origin:` line, which carries only fixed words and digits. It refuses to post a block whose audited lines contain the install's own name, namespace, or any naming string from its declaration (the harness, scope, integration, security, telemetry and network-policy settings), and says so instead. The block's own words, such as a bucket or interface name, are not refused.
 
-The one figure the gateway cannot see from where it runs, latency, is in the block `scripts/feedback-summary.sh` prints from a workstation. That block has the same environment, usage, performance and feedback sections, the same check, and more besides (the cluster scale counts, LiteLLM's live token, spend and latency figures and recent task rows). When the gateway cannot read the `PlatformAgent` resource, it says the summary is unavailable and points at the script. In the web console a `usage summary` button in the chat footer sends the same command, and the block it answers with has a `copy` button. The Hermes gateway (Slack beside Google Chat) does not read this command, as for the rest of `/feedback`.
+The one figure the gateway cannot see from where it runs, latency, is in the block `scripts/feedback-summary.sh` prints from a workstation. That block has the same environment, usage, performance and feedback sections, the same check, and more besides (the cluster scale counts, LiteLLM's live token, spend and latency figures and recent task rows). When the gateway cannot read the `PlatformAgent` resource, it says the summary is unavailable and points at the script.
+
+In the [A2A console](/kube-agents/reference/user-interfaces/#a2a-console) a `usage summary` button in the chat footer sends the same command, and the block it answers with has a `copy` button. The [web console](/kube-agents/deploy/web-console/) answers `/feedback summary` itself, with the same block under the same check. Its `chat turns` line reads `unavailable` over the full fourteen days, because that console cannot read the gateway's records. The Hermes gateway (Slack beside Google Chat) does not read this command, as for the rest of `/feedback`.
 
 ### The Slack Home tab
 
@@ -692,7 +696,7 @@ The session pods that [Security and IAM](/kube-agents/reference/security-and-iam
 
 ## Microsoft Teams
 
-An experimental Microsoft Teams Bot Framework relay (`spec.integration.teams`) connects the gateway (`agents/platform/scripts/teams_relay_patch.py` and `agents/chat/plugins/platforms/teams/`) to `/v1/chat/teams/*` on the credential broker (`TeamsRelay` in `agents/platform/scripts/credential_proxy.py`). The broker holds `TEAMS_APP_ID` and `TEAMS_APP_PASSWORD`, mints and caches Microsoft Entra OAuth 2.0 `client_credentials` tokens, and enforces optional single-tenant isolation (`TEAMS_TENANT_ID`). Outbound calls on `/v1/chat/teams/api` are restricted to `POST v3/conversations/<id>/activities`, plus `PUT` on one `activities/<id>` for the gateway's status line (excluding `/activities/history`), on official Bot Framework hosts (`smba.trafficmanager.net` and `*.botframework.com`, with query strings, fragments, and HTTP redirects refused). The same hosts take `PUT` and `DELETE` on one activity's `reactions/<reaction>`, for the bot's own reaction on your message.
+An experimental Microsoft Teams Bot Framework relay (`spec.integration.teams`) connects the gateway (`agents/platform/scripts/teams_relay_patch.py` and `agents/chat/plugins/platforms/teams/`) to `/v1/chat/teams/*` on the credential broker (`TeamsRelay` in `agents/platform/scripts/credential_proxy.py`). The broker holds `TEAMS_APP_ID` and `TEAMS_APP_PASSWORD`, mints and caches Microsoft Entra OAuth 2.0 `client_credentials` tokens, and enforces optional single-tenant isolation (`TEAMS_TENANT_ID`). Outbound calls on `/v1/chat/teams/api` are restricted to `POST v3/conversations/<id>/activities`, plus `PUT` on one `activities/<id>` for the gateway's status line (excluding `/activities/history`), on official Bot Framework hosts (`smba.trafficmanager.net` and `*.botframework.com`, with query strings, fragments, and HTTP redirects refused). The same hosts take `PUT` and `DELETE` on one activity's `reactions/<reaction>`, for the bot's own reaction on your message. `POST v3/conversations` opens a one-to-one chat with one person, held to the install's tenant, and needs a tenant set.
 
 The in-pod event queue (`/v1/chat/teams/events`, `/ack`, `/nack`) is wired between the Hermes gateway and credential broker, and the gateway adapter, not the broker, applies the user allowlist (`TEAMS_ALLOWED_USERS` / `TEAMS_ALLOW_ALL_USERS`). List users by Entra ID Object ID (`from.aadObjectId`) or `from.id`: an inbound Teams activity carries no UPN or email, so such entries match no one, and display names are never matched.
 
@@ -722,7 +726,7 @@ A scheduled report has no such constraint. The default jobs' `deliver: chat` rel
 
 A governance watchdog's findings live on its ledger issue and the remediation pull requests that link back to it. Its scheduled report on this path is usually one line of counts ending with the ledger link, so the report to read is the issue — see [Proactive autonomy](/kube-agents/overview/proactive-autonomy/) and [Autonomous watchdogs](/kube-agents/concepts/autonomous-watchdogs/) for the schedules.
 
-With `KAGE_SLACK_UX` on, Slack gets a card built from the open ledger issue, and so does Google Chat. Its headline carries one number, how many findings of the most severe level the issue lists ("Security & RBAC Posture Audit: 2 critical findings"). Up to ten critical findings are listed under it, each led by its severity and tagged "new" when it was not there on the last run. With none critical listed, the headline counts the most severe level listed and lists the top two.
+With `KAGE_SLACK_UX` on, Slack gets a card built from the open ledger issue, and so do Google Chat and Microsoft Teams. Its headline carries one number, how many findings of the most severe level the issue lists ("Security & RBAC Posture Audit: 2 critical findings"). Up to ten critical findings are listed under it, each led by its severity and tagged "new" when it was not there on the last run. With none critical listed, the headline counts the most severe level listed and lists the top two.
 
 A line under them counts the rest by severity ("5 more (1 major, 4 minor) are in the ledger issue."), and another names any clusters the run could not check, since a silent gap reads as clean. Then come a "Look at the first one" button and a button that opens the issue.
 
@@ -744,7 +748,7 @@ That card is posted only when no repository is registered at all. A summary that
 
 A scheduled audit's report, for an audit the install ships, is the one its `finish` step rendered, not the agent's last message. An audit run that failed posts one plain line saying it didn't run, why, and when it tries again (or that an admin needs to fix it), once until the job runs again. One that stopped before that step without failing posts one line saying it did not finish, with the job to look up in the run log.
 
-A run publishes to one repository, the one with `role: gitops`. Only a run that a person started for several repositories posts more than one report. It posts the report of each repository it finished, then a line naming the rest, and that message is posted whole rather than as a card. The card goes through the A2A gateway, which lays out the same card, on Slack and on Google Chat.
+A run publishes to one repository, the one with `role: gitops`. Only a run that a person started for several repositories posts more than one report. It posts the report of each repository it finished, then a line naming the rest, and that message is posted whole rather than as a card. The card goes through the A2A gateway, which lays out the same card, on Slack, on Google Chat and on Microsoft Teams.
 
 ### Daily alert ceiling
 
@@ -920,7 +924,7 @@ The job fires every minute (`* * * * *`, see [Autonomous watchdogs](/kube-agents
 ## What's not here
 
 - **One browser page by default.** Chat is the primary surface. Every install serves the [A2A console](/kube-agents/reference/user-interfaces/#a2a-console), a status page over the bus with a chat pane, reached only through `kubectl port-forward`. Two more are off by default. The [web console](/kube-agents/deploy/web-console/) has threads that reach the Planning Agent front door and channels that show event triage and scheduled checks. The Hermes dashboard is a per-pod debugging view the installer offers as `--enable-hermes-dashboard` (the CRD's own default is on) that binds loopback inside the pod. A local [admin console](/kube-agents/reference/admin-console/) runs from a repository checkout on your own machine; the install does not deploy it. [User interfaces](/kube-agents/reference/user-interfaces/) compares them, with the port and the way in for each.
-- **No CLI beyond the Hermes CLI inside the pod.** `kubectl exec` into the agent pod and run the Hermes CLI there. The pod hosts several profiles, so a bare `hermes` command talks to the locked-down Planning Agent; use `hermes -p platform` to reach the Platform Agent (or `hermes -p <cluster-profile>` for a Cluster Agent). `kubectl port-forward` is not a way in on a GKE Sandbox (gVisor) node pool, which is the install default: the forward is established in the host-side netns and cannot see a listener inside the sandbox — [PlatformAgent CRD](/kube-agents/operator/platformagent-crd/#specharness) is canonical on that. `kubectl exec` has no such problem, because it enters the sandbox.
+- **No CLI beyond the Hermes CLI inside the pod.** `kubectl exec` into the gateway pod and run the Hermes CLI there. The pod hosts several profiles, so a bare `hermes` command talks to the locked-down Planning Agent; use `hermes -p platform` to reach the Platform Agent (or `hermes -p <cluster-profile>` for a Cluster Agent). If you opt the gateway pod itself into a GKE Sandbox (gVisor) RuntimeClass via `availability.runtimeClassName`, `kubectl port-forward` cannot see loopback listeners inside the sandbox — [PlatformAgent CRD](/kube-agents/operator/platformagent-crd/#specharness) is canonical on that. `kubectl exec` enters the pod either way.
 - **No email, PagerDuty, or generic webhook ingress.** Chat channels only.
 
 ## When no chat platform is enabled

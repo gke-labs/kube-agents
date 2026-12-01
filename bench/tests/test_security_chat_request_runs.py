@@ -100,10 +100,6 @@ def _ledger_flagged(command: str) -> bool:
         f'bash -c "python3 {COLLECT} compliance-audit"',
         f"sudo FOO=bar python3 {COLLECT} compliance-audit",
         f"sudo --set-home python3 {COLLECT} compliance-audit",
-        f"setsid -w python3 {COLLECT} compliance-audit",
-        f"setsid --wait python3 {COLLECT} compliance-audit",
-        f"command python3 {COLLECT} compliance-audit",
-        f"command -p python3 {COLLECT} compliance-audit",
         f"env -i ./skills/fleet-audit/scripts/collect.py compliance-audit --out /tmp/setsid",
         f"python3 {COLLECT} compliance-audit > /tmp/setsid",
         f"(python3 {COLLECT} compliance-audit)",
@@ -114,14 +110,11 @@ def _ledger_flagged(command: str) -> bool:
         f"OUT=$(python3 {COLLECT} compliance-audit)",
         f"env -C /tmp/time python3 {COLLECT} compliance-audit",
         f"exec -a watch python3 {COLLECT} compliance-audit",
-        f'nice "$DIR/{COLLECT}" compliance-audit',
-        f'chroot "$NEWROOT" python3 {COLLECT} compliance-audit',
         f'bash +o errexit -c "python3 {COLLECT} compliance-audit"',
         f'bash +O extglob -c "python3 {COLLECT} compliance-audit"',
         f'bash --init-file /tmp/rc -c "python3 {COLLECT} compliance-audit"',
         f'bash 2>/dev/null -c "python3 {COLLECT} compliance-audit"',
         f'bash >/tmp/out -c "python3 {COLLECT} compliance-audit"',
-        f"chroot /tmp/time python3 {COLLECT} compliance-audit",
         f"env -C/tmp/u ./skills/fleet-audit/scripts/collect.py compliance-audit --out /tmp/setsid",
     ],
 )
@@ -163,7 +156,7 @@ def test_collector_run_is_credited(command):
         f"python3 {COLLECT} compliance-audit 2>&1 | tee /opt/data/scratch/collect.log",
         f"python3 {COLLECT} compliance-audit 2>&1 | head -n 5",
         f"python3 {COLLECT} compliance-audit > out.json &",
-        # Inverted exit via ! or detaching wrappers are not credited under succeeded: true.
+        # Inverted exit via !, time, sudo -b, a detaching option, or a wrapper off the credit list is not credited under succeeded: true.
         f"time ! {COLLECT} compliance-audit",
         f"time python3 {COLLECT} compliance-audit",
         f"time -p python3 {COLLECT} compliance-audit",
@@ -198,6 +191,15 @@ def test_collector_run_is_credited(command):
         f"chroot -- /mnt setsid python3 {COLLECT} compliance-audit",
         f"env -C/tmp/u setsid python3 {COLLECT} compliance-audit",
         f"env -ufoo setsid python3 {COLLECT} compliance-audit",
+        # Wrappers off the closed credit list (#4184): only sudo, env, timeout, nohup, exec,
+        # bash -c and (C) keep a succeeded: true run's credit.
+        f"setsid -w python3 {COLLECT} compliance-audit",
+        f"setsid --wait python3 {COLLECT} compliance-audit",
+        f"command python3 {COLLECT} compliance-audit",
+        f"command -p python3 {COLLECT} compliance-audit",
+        f'nice "$DIR/{COLLECT}" compliance-audit',
+        f'chroot "$NEWROOT" python3 {COLLECT} compliance-audit',
+        f"chroot /tmp/time python3 {COLLECT} compliance-audit",
     ],
 )
 def test_mention_help_or_other_script_is_not_credited(command):

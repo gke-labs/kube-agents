@@ -18,7 +18,7 @@ There are 31 entries on `main`: 5 on the chat roster and 26 on the platform rost
 - **Destination:** `AgentSchedule` (an operator-reconciled schedule that submits an `Unattended` task), `CronJob` (an operator-rendered Kubernetes CronJob with a narrow identity), `controller`, or `retire`.
 - **Profile:** the `AgentProfile` an `Unattended` task runs on. For a `CronJob` it's the identity the job runs as, plus the profile it submits to when it wakes a model.
 - **Trigger:** the `a2a.trigger.<source>.submit` source that submits the task (section 3 of the design). `-` means the job never submits a task.
-- **Report sink:** where the output lands. "Home channel" means `chat.notify` to the home channel, grouped one thread per job per UTC day through `SCHEDULE_THREADS`, with a copy in `SCHEDULED_REPORTS` (section 4 of the design).
+- **Report sink:** where the output lands. "Home channel" means `chat.notify` to the home channel, grouped one thread per job per UTC day through `SCHEDULE_THREADS`, with a copy in `SCHEDULED_REPORTS` (section 4 of the design). A built-in `AgentSchedule` with an entry in `spec.schedules.destinations` reports to the chat channel that entry names, not to the home channel; a job still on a roster takes no entry. That list is unrelated to this table's Destination column.
 - Every `deliver: chat` job today posts through the cron relay (`/v1/cron-reports`, [`cron-report-relay.md`](cron-report-relay.md)). That is the "chat relay" in the Today column.
 
 ## Chat Roster (`agents/chat/defaults/cron/jobs.json`)

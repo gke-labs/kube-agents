@@ -240,8 +240,8 @@ Out of scope, as for the pair: the fallback alias's own effort, `max_tokens`, a 
   Section 2.5 adds to the same files: the entry's `reasoning_effort` in the parser and the
   `inferenceModel` triple, the third gauge label, the effort-only case in the echo rule, and
   their tests.
-- **Feedback summary** (`feedback_summary.py`, `a2a/gateway/feedback_summary.go`,
-  `test_feedback_summary.py`, `feedback_summary_test.go`): the status-first `model:` line in the
+- **Feedback summary** (`feedback_summary.py`, `a2a/lib/feedbacksummary/summary.go`,
+  `test_feedback_summary.py`, `summary_test.go`): the status-first `model:` line in the
   script and its narrowed trimming rule (the two resource-reference shapes), the new line in the
   Go copy, the audit run over the block with the `model:` line removed in both copies, the status-first
   line's fallback condition (the `inference` key absent) with the entry rule ported into the

@@ -128,6 +128,10 @@ type holding struct {
 	// (#4685), and with no cluster at the unattended tier it is what makes
 	// that token a report credential (#5619).
 	trigger *taskcred.Trigger
+	// claims are the run claims the verifier compared with the grant's
+	// (#4685, Track 7), none when it didn't or the submission named none:
+	// its credential-proxy token carries them, beside the trigger.
+	claims runClaims
 	// script is the helper script the task runs, resolved at admission from
 	// the profile's spec.scripts (#5622), nil for a model task. The confirm
 	// carries it.
@@ -882,7 +886,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	}
 	d.offeringWaiting(hk)
 	h.cluster, h.changeRequested = adm.cluster, adm.changeRequested
-	h.trigger = adm.trigger
+	h.trigger, h.claims = adm.trigger, adm.claims
 	h.script = adm.script
 
 	// Job mode needs the profile's Job template; without it (the chart
@@ -1363,7 +1367,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		expires = limit
 	}
 	base := taskcred.Claims{Task: h.taskID, Profile: h.profile, Tier: h.tier, Pod: pod, PodUID: uid, Expires: expires}
-	natsToken, err = d.mintOne(log, base, taskcred.AudienceNATS, nil, nil, now)
+	natsToken, err = d.mintOne(log, base, taskcred.AudienceNATS, nil, nil, runClaims{}, now)
 	if err != nil {
 		return "", "", err
 	}
@@ -1380,7 +1384,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 				log.Error("a task with a confirmed change reached a pool pod; minting no write permit", "task", h.taskID, "profile", h.profile, "tier", h.tier)
 			}
 		}
-		proxyToken, err = d.mintOne(log, proxy, taskcred.AudienceCredentialProxy, h.cluster, h.trigger, now)
+		proxyToken, err = d.mintOne(log, proxy, taskcred.AudienceCredentialProxy, h.cluster, h.trigger, h.claims, now)
 		if err != nil {
 			return "", "", err
 		}
@@ -1390,7 +1394,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		// broker takes it on the audit-report routes alone. The tier is the
 		// literal one taskcred and the broker require, not any
 		// unattended-mode tier: a grant binds a trigger only at it.
-		proxyToken, err = d.mintOne(log, base, taskcred.AudienceCredentialProxy, nil, h.trigger, now)
+		proxyToken, err = d.mintOne(log, base, taskcred.AudienceCredentialProxy, nil, h.trigger, h.claims, now)
 		if err != nil {
 			return "", "", err
 		}
@@ -1400,11 +1404,19 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		// nothing is minted: a credential with no target confines nothing.
 		log.Warn("trigger dropped: the task names no cluster and is not at the unattended tier, so no credential-proxy token carries it", "trigger", h.trigger.Name, "tier", h.tier, "pod", pod)
 	}
+	if proxyToken == "" && h.claims.any() {
+		// Only the credential-proxy token carries the run claims, and this
+		// task gets none. Named by field, never by value: a requester's
+		// subject is a person's pseudonym.
+		log.Warn("run claims dropped: no credential-proxy token is minted for the task, so none carries them", "claims", h.claims.names(), "tier", h.tier, "pod", pod)
+	}
 	return natsToken, proxyToken, nil
 }
 
 // mintOne mints one credential for aud, reads it back and logs its jti.
-func (d *Dispatcher) mintOne(log *slog.Logger, c taskcred.Claims, aud taskcred.Audience, target *taskcred.Target, trigger *taskcred.Trigger, now time.Time) (string, error) {
+// rc goes on the credential as its run claims; taskcred takes them on
+// AudienceCredentialProxy alone, so every other audience is minted with none.
+func (d *Dispatcher) mintOne(log *slog.Logger, c taskcred.Claims, aud taskcred.Audience, target *taskcred.Target, trigger *taskcred.Trigger, rc runClaims, now time.Time) (string, error) {
 	c.Audience = aud
 	if target != nil {
 		t := *target
@@ -1413,6 +1425,15 @@ func (d *Dispatcher) mintOne(log *slog.Logger, c taskcred.Claims, aud taskcred.A
 	if trigger != nil {
 		t := *trigger
 		c.Trigger = &t
+	}
+	if rc.requester != nil {
+		r := *rc.requester
+		c.Requester = &r
+	}
+	c.Interactive = rc.interactive
+	if rc.scheduledRun != nil {
+		sr := *rc.scheduledRun
+		c.ScheduledRun = &sr
 	}
 	token, err := d.mint(c)
 	if err != nil {
