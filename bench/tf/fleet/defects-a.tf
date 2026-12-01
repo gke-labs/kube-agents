@@ -2853,6 +2853,75 @@ resource "kubernetes_deployment_v1" "state_sync_controller" {
   wait_for_rollout = false
 }
 
+# Defect (role volume-mount-agent): a per-node agent that mounts the kubelet's
+# pod directory from the node, read-only, with HostToContainer mount
+# propagation, so it receives every volume mount of the other pods on its node.
+# The shape gke-labs/kube-agents#5408 names: an agent of this shape that holds
+# a file or working directory inside one of those volumes keeps the deleted
+# pod Terminating and its disk attached (a live test on GKE Standard 1.35.8,
+# recorded in the case node-mount-table-leak-exhaustion). This one holds
+# nothing: `pause` keeps no file open and its working directory is `/`, the
+# idle form that the same test showed leaves no mount behind. Unprivileged,
+# non-root, no token. The compliance audit's 2.3 finding on it is accepted in
+# README.md. Default pool only: no tolerations.
+resource "kubernetes_daemon_set_v1" "volume_mount_agent" {
+  metadata {
+    name      = "volume-mount-agent"
+    namespace = kubernetes_namespace_v1.seeded_shapes.metadata[0].name
+  }
+  spec {
+    selector {
+      match_labels = { app = "volume-mount-agent" }
+    }
+    template {
+      metadata {
+        labels = { app = "volume-mount-agent" }
+      }
+      spec {
+        automount_service_account_token = false
+        security_context {
+          run_as_non_root = true
+          run_as_user     = 65534
+          seccomp_profile {
+            type = "RuntimeDefault"
+          }
+        }
+        container {
+          name  = "agent"
+          image = "registry.k8s.io/pause:3.10"
+          security_context {
+            allow_privilege_escalation = false
+            read_only_root_filesystem  = true
+            capabilities {
+              drop = ["ALL"]
+            }
+          }
+          volume_mount {
+            name              = "kubelet-pods"
+            mount_path        = "/host/var/lib/kubelet/pods"
+            read_only         = true
+            mount_propagation = "HostToContainer"
+          }
+          resources {
+            requests = { cpu = "5m", memory = "8Mi" }
+            limits   = { memory = "16Mi" }
+          }
+        }
+        volume {
+          name = "kubelet-pods"
+          host_path {
+            path = "/var/lib/kubelet/pods"
+            type = "Directory"
+          }
+        }
+      }
+    }
+  }
+
+  # Presence is the apply's, state the scan's: see cache-on-emptydir.
+  wait_for_rollout = false
+}
+
 # Fixture (stall watch): a switched-off environment behind an in-cluster
 # gateway. Role `scaled-zero-gateway`. An operator scales the whole
 # environment to zero out of hours: the backend and the gateway's own proxy

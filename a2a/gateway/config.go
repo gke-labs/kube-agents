@@ -113,7 +113,8 @@ const envGchatHomeChannel = "A2A_GCHAT_HOME_CHANNEL"
 // backend's token by default), the allowlist and allow-all gates, the home
 // channel the chat.notify route posts to, the tenant it serves, and whether
 // replies render as Adaptive Cards. The operator renders them from
-// spec.integration.teams when it runs with A2A_TEAMS_BACKEND=true.
+// spec.integration.teams when the gateway serves Teams
+// (spec.integration.teams.backend).
 const (
 	envTeamsRelayURL      = "A2A_TEAMS_RELAY_URL"
 	envTeamsTokenPath     = "A2A_TEAMS_TOKEN_PATH" // #nosec G101 -- an environment variable name, not a credential
@@ -175,10 +176,11 @@ const (
 // off when "false" (feedback.go); the operator renders each only from its
 // backend's answerFeedback=false. The gateway keeps one switch for every
 // backend it holds, so either name turns feedback off on Chat and Slack
-// alike. envTeamsAnswerFeedback is the same switch under Teams's name; no
-// CRD field renders it yet, so the operator carries it from its own
-// environment (A2A_TEAMS_ANSWER_FEEDBACK=false on the controller-manager,
-// the chart's operator.extraEnv) onto a gateway that holds Teams.
+// alike. envTeamsAnswerFeedback is the same switch under Teams's name: the
+// operator renders it from teams.answerFeedback=false, and also carries it
+// from its own environment (A2A_TEAMS_ANSWER_FEEDBACK=false on the
+// controller-manager, the chart's operator.extraEnv), onto a gateway that
+// holds Teams.
 const (
 	envSlackAnswerFeedback = "A2A_SLACK_ANSWER_FEEDBACK"
 	envGchatAnswerFeedback = "A2A_GOOGLE_CHAT_ANSWER_FEEDBACK"
@@ -402,8 +404,9 @@ type Config struct {
 	// PodName is its identity there. Empty runs the gateway unelected.
 	GatewayLease string
 	PodName      string
-	// AnswerFeedbackOff is the install's slack.answerFeedback=false or
-	// googleChat.answerFeedback=false, or A2A_TEAMS_ANSWER_FEEDBACK=false:
+	// AnswerFeedbackOff is the install's slack.answerFeedback=false,
+	// googleChat.answerFeedback=false or teams.answerFeedback=false, or the
+	// operator's A2A_TEAMS_ANSWER_FEEDBACK=false:
 	// no rating controls are drawn on any backend and nothing is kept,
 	// whatever the feedback bucket holds.
 	AnswerFeedbackOff bool
@@ -860,6 +863,16 @@ type Config struct {
 	// checked, and no configuration makes a refused verb run.
 	CapabilityOptional bool
 
+	// MintRunClaims (A2A_MINT_RUN_CLAIMS, "true" and nothing else) has the
+	// gateway mint the run claims (#4685, Track 7) on the profile tasks a
+	// verified human's turn starts (runClaimsFor): the requester on every one
+	// of them, and interactive on the turn's own root alone, the same values
+	// on the grant and on the submission's authority block. Off, the
+	// default, neither carries any, as before the claims. Nothing renders it
+	// yet: it is flipped only once every dispatcher and verifier an install
+	// can roll back to reads the claims, so an older reader never meets them.
+	MintRunClaims bool
+
 	// MaxSessions caps how many session pods run concurrently, gateway-wide
 	// (A2A_MAX_SESSIONS). "Delegate:" makes pod creation user-triggerable and
 	// threads are free, so the principal map bounds WHO can spawn and this
@@ -1069,6 +1082,9 @@ func (c *Config) Elected() bool { return c.GatewayLease != "" }
 // A2ADoorArmed reports whether the A2A door is open.
 func (c *Config) A2ADoorArmed() bool { return c.A2ADoorListen != "" }
 
+// EnvMintRunClaims arms the run claims' mint (Config.MintRunClaims).
+const EnvMintRunClaims = "A2A_MINT_RUN_CLAIMS"
+
 // The values A2A_GATEWAY_BUS_AUTH takes.
 const (
 	BusAuthPassword = "password"
@@ -1202,6 +1218,7 @@ func FromEnv() (*Config, error) {
 	cfg.InjectToken = strings.TrimSpace(os.Getenv("A2A_INJECT_TOKEN"))
 	cfg.InjectPrincipalMapPath = envOr("A2A_INJECT_PRINCIPAL_MAP", defaultInjectPrincipalMapPath)
 	cfg.InjectConfirm = os.Getenv("A2A_INJECT_CONFIRM") == "true"
+	cfg.MintRunClaims = os.Getenv(EnvMintRunClaims) == envTrue
 	if cfg.InjectConfirm && cfg.InjectListen == "" {
 		return nil, fmt.Errorf("A2A_INJECT_CONFIRM is set but the inject door is not armed (A2A_INJECT_LISTEN)")
 	}

@@ -257,7 +257,9 @@ later changes. Only that tier
 carries one, and a hop carries it unchanged, as it does `profile`. The dispatcher asks the verb
 `profile.run` with request fields of its own: `profile`, `tier`, an optional `trigger` (the one
 the submission claims) and the run claims the submission's `authority.runClaims` names
-(`requester`, `interactive`, `scheduledRun`, #4685 Track 7), and a target scope (`project/P/location/L/cluster/C`, or the install's
+(`requester`, `interactive`, `scheduledRun`, #4685 Track 7; the gateway mints `requester` and
+`interactive` into the root grant and the block together, behind its default-off
+`A2A_MINT_RUN_CLAIMS`, and never `interactive` on a profile task's child root), and a target scope (`project/P/location/L/cluster/C`, or the install's
 `namespace/N` for a task with no target, never empty). The verifier allows it only when the verb is
 in the grant's tier set, the target is inside the grant's scope, `tier` is the grant's own tier and
 `profile` is the grant's profile, and `trigger` and each run claim equal the grant's in both directions (a claimed

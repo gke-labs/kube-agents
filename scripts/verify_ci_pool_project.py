@@ -426,6 +426,10 @@ REQUIRED_APIS = {
     # project's RolloutSequences through the GKE Hub API; the composition
     # enables it for the same reason.
     "gkehub.googleapis.com",
+    # The cost and upgrade-readiness audits corroborate findings with Cloud
+    # Recommender recommendations and GKE DiagnosisInsights; the composition
+    # enables it for the same reason.
+    "recommender.googleapis.com",
     # The seeded fleet's Config Sync on seeded-a (bench/tf/fleet/config-sync.tf),
     # a fleet feature that needs the Config Management API.
     "anthosconfigmanagement.googleapis.com",
@@ -1201,6 +1205,7 @@ PLATFORM_GSA_ROLES = {
     "roles/monitoring.viewer",
     "roles/logging.viewer",
     "roles/gkehub.viewer",
+    "roles/recommender.viewer",
     "roles/cloudtrace.user",
     "roles/iam.serviceAccountUser",
     "roles/iam.securityReviewer",
