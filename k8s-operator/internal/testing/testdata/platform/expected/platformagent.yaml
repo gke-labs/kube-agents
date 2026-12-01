@@ -2486,6 +2486,9 @@ spec:
             - mountPath: /etc/a2a-nats-ca
               name: a2a-nats-ca
               readOnly: true
+            - mountPath: /etc/kube-agents/schedule-destinations
+              name: schedule-destinations
+              readOnly: true
       dnsConfig:
         options:
           - name: ndots
@@ -2783,6 +2786,11 @@ spec:
             name: platformagent-chat-home
             optional: true
           name: chat-home
+        - configMap:
+            defaultMode: 292
+            name: platformagent-schedule-destinations
+            optional: true
+          name: schedule-destinations
         - name: a2a-bus-token
           projected:
             sources:
@@ -6151,6 +6159,27 @@ metadata:
     app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: gateway
   name: platformagent-chat-home
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+---
+apiVersion: v1
+data:
+  destinations.json: "{}"
+kind: ConfigMap
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: a2a-next
+    kubeagents.x-k8s.io/a2a-component: gateway
+  name: platformagent-schedule-destinations
   namespace: kubeagents-system
   ownerReferences:
     - apiVersion: kubeagents.x-k8s.io/v1alpha1
