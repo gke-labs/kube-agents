@@ -113,10 +113,11 @@ const (
 	// waits on under its own budget when the conversation has no fresh
 	// answer kept; past it the turn goes on with the requester alone.
 	teamsRosterTimeout = 5 * time.Second
-	// teamsRosterCacheTTL is how long a conversation's members read is
-	// served again without a call: the read takes over a second at
-	// Microsoft, so a turn waits on it at most once in this time, and the
-	// membership a turn records may be this old.
+	// teamsRosterCacheTTL is how long a conversation's successful members
+	// read is served again without a call, counted from when the read was
+	// sent: the read takes over a second at Microsoft, so a turn answered
+	// from a kept read does not wait on it, and the membership a turn
+	// records may be this old.
 	teamsRosterCacheTTL = 5 * time.Minute
 	// teamsRelayErrorBodyMaxBytes bounds a refused call's body read.
 	teamsRelayErrorBodyMaxBytes = 4096
@@ -186,7 +187,7 @@ var (
 var errTeamsRosterNoMembers = errors.New("teams: the relay answered no member list")
 
 // teamsRosterEntry is one conversation's last successful members read: the
-// ids and the complete flag Roster answered, and when it was read.
+// ids and the complete flag Roster answered, and when the read was sent.
 type teamsRosterEntry struct {
 	ids      []string
 	complete bool
@@ -555,7 +556,7 @@ func (a *TeamsAdapter) rememberServiceURLLocked(conversation, serviceURL string)
 }
 
 // cachedRoster is the members read kept for convID, as a copy the caller may
-// append to, when it is younger than teamsRosterCacheTTL.
+// append to, when its read was sent less than teamsRosterCacheTTL ago.
 func (a *TeamsAdapter) cachedRoster(convID string) (ids []string, complete, ok bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -568,8 +569,9 @@ func (a *TeamsAdapter) cachedRoster(convID string) (ids []string, complete, ok b
 
 // rememberRosterLocked keeps a successful members read for convID, its own
 // copy of ids, in place of any earlier one, bounded at teamsRosterCacheCap.
-// Caller holds a.mu.
-func (a *TeamsAdapter) rememberRosterLocked(convID string, ids []string, complete bool) {
+// sent is when the read was sent, which the entry's age is counted from, so
+// the time the answer took is part of it. Caller holds a.mu.
+func (a *TeamsAdapter) rememberRosterLocked(convID string, ids []string, complete bool, sent time.Time) {
 	if _, known := a.rosters[convID]; !known {
 		a.rosterOrder = append(a.rosterOrder, convID)
 		if len(a.rosterOrder) > teamsRosterCacheCap {
@@ -577,7 +579,7 @@ func (a *TeamsAdapter) rememberRosterLocked(convID string, ids []string, complet
 			a.rosterOrder = a.rosterOrder[1:]
 		}
 	}
-	a.rosters[convID] = teamsRosterEntry{ids: append(ids[:0:0], ids...), complete: complete, read: a.now()}
+	a.rosters[convID] = teamsRosterEntry{ids: append(ids[:0:0], ids...), complete: complete, read: sent}
 }
 
 // serviceURLFor is the serviceUrl a reply to conversation goes to: the one
@@ -1074,9 +1076,9 @@ func (a *TeamsAdapter) EditNotifyMessage(home, thread, messageID string, m OutMe
 // inbound message names its author (authorForLocked), never a bot.
 // Complete only when the broker reports no further page; one page, and an
 // error once the read has taken teamsRosterTimeout. A successful read is
-// kept per conversation for teamsRosterCacheTTL and answered from there, as
-// a copy, without a call; an error is returned and never kept, and no kept
-// answer is served past its time.
+// kept per conversation for teamsRosterCacheTTL from when it was sent and
+// answered from there, as a copy, without a call; an error is returned and
+// never kept, and no kept answer is served past its time.
 func (a *TeamsAdapter) Roster(conversation string) ([]string, bool, error) {
 	keyed := teamsConversationFromID(conversation)
 	convID, _, _ := strings.Cut(keyed, teamsThreadToken)
@@ -1098,6 +1100,7 @@ func (a *TeamsAdapter) Roster(conversation string) ([]string, bool, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), a.rosterTimeout)
 	defer cancel()
+	sent := a.now()
 	raw, err := a.apiPost(ctx, http.MethodGet, endpoint, payload)
 	if err != nil {
 		return nil, false, err
@@ -1130,7 +1133,7 @@ func (a *TeamsAdapter) Roster(conversation string) ([]string, bool, error) {
 		}
 	}
 	complete := body.Response.More != nil && !*body.Response.More
-	a.rememberRosterLocked(convID, ids, complete)
+	a.rememberRosterLocked(convID, ids, complete, sent)
 	return ids, complete, nil
 }
 

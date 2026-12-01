@@ -3274,9 +3274,10 @@ when the broker reports no further page: past a page the roster reports incomple
 paging, as on Slack and Google Chat, and an answer without the more flag is recorded as incomplete.
 A read the broker refuses or Microsoft fails is an error, and so is a relay answer with no member
 list. The read has its own 5-second limit; past it, as on any error, the gateway snapshots the
-requester alone and the turn goes on. The adapter keeps each conversation's read for five minutes,
-a channel's threads sharing the channel's, so a turn waits on Microsoft at most once in that time.
-Only a successful read is kept. The recorded membership can therefore be up to five minutes old.
+requester alone and the turn goes on. The adapter keeps each conversation's successful read for
+five minutes from when it was sent, a channel's threads sharing the channel's, and answers a turn
+from it without a call. Only a successful read is kept. The recorded membership can therefore be
+up to five minutes old.
 
 `OpenDirect` opens the personal chat between the bot and
 one person through Bot Framework's Create Conversation, which the passthrough admits in one

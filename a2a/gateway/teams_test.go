@@ -402,6 +402,9 @@ type fakeTeamsRelay struct {
 	members map[string]any
 	// membersStall, when set, holds every members read until it is closed.
 	membersStall chan struct{}
+	// membersHook, when set, is called with the endpoint of each members
+	// read before it is answered, with mu held: it may set members.
+	membersHook func(endpoint string)
 }
 
 func newFakeTeamsRelay(t *testing.T, event map[string]any) *fakeTeamsRelay {
@@ -456,6 +459,9 @@ func newFakeTeamsRelay(t *testing.T, event map[string]any) *fakeTeamsRelay {
 				f.mu.Unlock()
 				<-stall
 				f.mu.Lock()
+			}
+			if endpoint, _ := body["endpoint"].(string); f.membersHook != nil && strings.HasSuffix(endpoint, teamsMembersSuffix) {
+				f.membersHook(endpoint)
 			}
 			if endpoint, _ := body["endpoint"].(string); f.members != nil && strings.HasSuffix(endpoint, teamsMembersSuffix) {
 				_ = json.NewEncoder(w).Encode(map[string]any{"response": f.members})
@@ -1073,6 +1079,95 @@ func TestTeamsRosterCacheEvictsTheOldestConversation(t *testing.T) {
 	if _, _, err := a.Roster(key(0)); err != nil || teamsRosterCalls(relay) != teamsRosterCacheCap+2 {
 		t.Fatalf("the oldest was not evicted: err=%v calls=%d", err, teamsRosterCalls(relay))
 	}
+}
+
+// An entry's five minutes are counted from when its read was sent, not from
+// when the answer was stored: the time Microsoft took is part of its age.
+func TestTeamsRosterEntryIsTimedFromWhenTheReadWasSent(t *testing.T) {
+	relay := newFakeTeamsRelay(t, nil)
+	setTeamsRosterMembers(relay, testTeamsUser, false)
+	a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
+	var clock sync.Mutex
+	now := time.Now()
+	advance := func(d time.Duration) {
+		clock.Lock()
+		defer clock.Unlock()
+		now = now.Add(d)
+	}
+	a.now = func() time.Time {
+		clock.Lock()
+		defer clock.Unlock()
+		return now
+	}
+	// The first read takes four seconds to answer; later ones answer at once.
+	const answerTook = 4 * time.Second
+	relay.mu.Lock()
+	relay.membersHook = func(string) {
+		relay.membersHook = nil
+		advance(answerTook)
+	}
+	relay.mu.Unlock()
+	key := teamsConversationID(testTeamsDM)
+	if ids, complete, err := a.Roster(key); err != nil || !complete || !slices.Equal(ids, []string{testTeamsUser}) {
+		t.Fatalf("first read: %v complete=%v err=%v", ids, complete, err)
+	}
+	// One second short of five minutes after the send: still kept.
+	advance(teamsRosterCacheTTL - answerTook - time.Second)
+	if _, _, err := a.Roster(key); err != nil || teamsRosterCalls(relay) != 1 {
+		t.Fatalf("read before five minutes from the send: err=%v calls=%d, want 1", err, teamsRosterCalls(relay))
+	}
+	// Five minutes after the send, four seconds short of it after the store.
+	advance(time.Second)
+	if _, _, err := a.Roster(key); err != nil || teamsRosterCalls(relay) != 2 {
+		t.Fatalf("read five minutes after the send: err=%v calls=%d, want 2: the entry was timed from its store", err, teamsRosterCalls(relay))
+	}
+}
+
+// A read that names no usable member (a bot, a member with no id) is a
+// successful read of nobody: it is kept, and answered again without a call.
+func TestTeamsRosterKeepsAReadWithNoUsableMember(t *testing.T) {
+	relay := newFakeTeamsRelay(t, nil)
+	relay.members = map[string]any{"members": []map[string]any{{"id": testTeamsBot}, {"id": ""}, {}}, "more": false}
+	a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
+	now := time.Now()
+	a.now = func() time.Time { return now }
+	key := teamsConversationID(testTeamsDM)
+	for read := range 2 {
+		if ids, complete, err := a.Roster(key); err != nil || !complete || len(ids) != 0 {
+			t.Fatalf("read %d: %v complete=%v err=%v", read, ids, complete, err)
+		}
+		if n := teamsRosterCalls(relay); n != 1 {
+			t.Fatalf("api calls %d after read %d, want 1", n, read)
+		}
+		now = now.Add(teamsRosterCacheTTL - time.Second)
+	}
+}
+
+// Many goroutines read several conversations on one adapter at once: each
+// is answered its own conversation's members (run under -race, this covers
+// the entry map and its eviction queue).
+func TestTeamsRosterIsSafeFromManyGoroutines(t *testing.T) {
+	relay := newFakeTeamsRelay(t, nil)
+	relay.membersHook = func(endpoint string) {
+		relay.members = map[string]any{"members": []map[string]any{{"id": "29:x", "aadObjectId": "member-of-" + endpoint}}, "more": false}
+	}
+	a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
+	const goroutines, conversations, rounds = 16, 4, 3
+	var wg sync.WaitGroup
+	for g := range goroutines {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range rounds * conversations {
+				conv := fmt.Sprintf("19:meeting_%d@thread.v2", (g+i)%conversations)
+				want := []string{"member-of-" + teamsConversationsPath + conv + teamsMembersSuffix}
+				if ids, complete, err := a.Roster(teamsConversationID(conv)); err != nil || !complete || !slices.Equal(ids, want) {
+					t.Errorf("goroutine %d, %s: %v complete=%v err=%v, want %v", g, conv, ids, complete, err, want)
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // A key that names no Teams conversation is refused before any call.
