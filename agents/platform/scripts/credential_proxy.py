@@ -11099,8 +11099,9 @@ def forge_ca_git_config(entries) -> tuple[tuple[str, str], ...]:
     and `followRedirects=false` for the same host, so a redirect cannot carry
     the CA to another host. git matches the key's URL against the remote's, so the
     file is the CA bundle for that host and nothing else: github.com and
-    gitlab.com go on using the system bundle. This works with git built on
-    either OpenSSL or GnuTLS, which `SSL_CERT_FILE` does not.
+    gitlab.com go on using the system bundle, or the outbound proxy's combined
+    file when one is set (`outbound_ca_git_config`). This works with git built
+    on either OpenSSL or GnuTLS, which `SSL_CERT_FILE` does not.
     """
     pairs: list[tuple[str, str]] = []
     for entry in entries or ():
@@ -11118,6 +11119,28 @@ def forge_ca_git_config(entries) -> tuple[tuple[str, str], ...]:
         # end in .git, so none of its git traffic needs a redirect.
         pairs.append((f"http.https://{host}/.followRedirects", "false"))
     return tuple(pairs)
+
+
+# The file that holds the public roots and the CA bundle of a proxy that
+# re-signs HTTPS (spec.proxy.caBundleRef), as the operator names it. Read from
+# the broker's own environment, which spec.deployment.env cannot set once the
+# operator does.
+OUTBOUND_CA_BUNDLE_ENV = "CREDENTIAL_PROXY_OUTBOUND_CA_BUNDLE"
+
+
+def outbound_ca_git_config(environ=None) -> tuple[tuple[str, str], ...]:
+    """git config that trusts the outbound proxy's CA bundle on every host.
+
+    The host-less `http.sslCAInfo`: git in the broker image is built on GnuTLS
+    and reads neither `SSL_CERT_FILE` nor `REQUESTS_CA_BUNDLE`, which carry
+    the same file to the broker's other clients. A forge's own
+    `http.https://<host>/.sslCAInfo` (`forge_ca_git_config`) is the more
+    specific key and wins for that host.
+    """
+    ca_file = str((os.environ if environ is None else environ).get(OUTBOUND_CA_BUNDLE_ENV) or "").strip()
+    if not ca_file:
+        return ()
+    return (("http.sslCAInfo", ca_file),)
 
 
 def forge_ca_sources(entries) -> dict[str, str]:
@@ -12914,6 +12937,8 @@ class CommandExecutor:
         # disagree about a host's certificate.
         entries = _ca_reading_entries(_configured_forge_entries())
         self.forge_ca_config = forge_ca_git_config(entries)
+        # The outbound proxy's CA bundle, for every host, in the same layer.
+        self.outbound_ca_config = outbound_ca_git_config()
         self.forge_ca_sources = forge_ca_sources(entries)
         self.forge_ca_files = {entry["host"]: entry["ca_file"] for entry in entries}
         self.environment = {
@@ -12985,6 +13010,7 @@ class CommandExecutor:
             "GIT_SEQUENCE_EDITOR": "false",
             **_git_forced_config_environment(
                 (
+                    *self.outbound_ca_config,
                     *self.forge_ca_config,
                     ("core.hooksPath", str(self.git_hooks_dir)),
                     *GIT_FORCED_CONFIG,
@@ -13003,6 +13029,8 @@ class CommandExecutor:
             "SSL_CERT_FILE",
             "SSL_CERT_DIR",
             "REQUESTS_CA_BUNDLE",
+            "HTTPLIB2_CA_CERTS",
+            "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
             "LANG",
             "LC_ALL",
             "TOKEN_BROKER_URL",
@@ -15597,6 +15625,7 @@ class CommandExecutor:
                 _git_forced_config_environment(
                     (
                         *extra_config,
+                        *self.outbound_ca_config,
                         *self.forge_ca_config,
                         ("core.hooksPath", str(self.git_hooks_dir)),
                         *GIT_FORCED_CONFIG,
