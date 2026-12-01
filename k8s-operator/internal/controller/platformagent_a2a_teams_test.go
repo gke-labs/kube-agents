@@ -347,7 +347,7 @@ func TestTheHermesTeamsPlatformFollowsTheSwitch(t *testing.T) {
 }
 
 // TestAnArmedTeamsBackendIsAChatPlatform: NoChatPlatform says nothing the
-// agent raises unprompted reaches chat; with the gateway's Teams backend armed
+// agent raises unprompted reaches chat; where the gateway serves Teams
 // the delivery resolver names Teams, so the condition is absent. On the
 // Hermes path it stands as before.
 func TestAnArmedTeamsBackendIsAChatPlatform(t *testing.T) {
@@ -386,7 +386,8 @@ func TestTheBrokerLearnsTheTeamsConsumerFromTheOperator(t *testing.T) {
 
 // TestTheExecTierDropsTheTeamsCallerWord: the exec tier runs no relay and
 // refuses the Teams routes, so the word that opens them to the gateway is not
-// copied onto its pods, and flipping the Teams switch rolls no exec replica.
+// copied onto its pods, and moving Teams between the gateway and Hermes rolls
+// no exec replica.
 func TestTheExecTierDropsTheTeamsCallerWord(t *testing.T) {
 	if !credentialProxyExecTierEnvDropped[credentialProxyTeamsA2ACallerEnvVar] {
 		t.Fatalf("%s is copied onto exec-tier pods", credentialProxyTeamsA2ACallerEnvVar)

@@ -2218,8 +2218,10 @@ platformAgent:
       homeChannel: ""
       # Render responses with Microsoft Adaptive Cards v1.5 (markdown fallback if false).
       adaptiveCards: true
-      # Which component serves Teams: "gateway" (also empty) is the A2A
-      # gateway; "hermes" is the agent's own Teams platform.
+      # Which component serves Teams: "gateway" is the A2A gateway; "hermes"
+      # is the agent's own Teams platform. Empty names no backend: the gateway,
+      # unless the operator runs with A2A_TEAMS_BACKEND=false, which keeps
+      # Teams on the agent's own platform.
       backend: ""
       # Set to false to leave the thumbs-up and thumbs-down buttons off the
       # agent's answers in Teams. Read only when the gateway serves Teams.

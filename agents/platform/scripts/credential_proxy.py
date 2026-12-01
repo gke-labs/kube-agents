@@ -3594,9 +3594,9 @@ def _teams_route_roles(a2a_caller: bool) -> tuple[str, ...]:
     """The roles the Teams relay routes admit.
 
     The Hermes consumer's chat role always; the A2A gateway's a2a-chat role
-    only when the operator renders ``TEAMS_A2A_CALLER_ENV`` beside the switch
-    that makes the gateway the consumer. The broker has no other view of that
-    switch, and without the gate a Chat-armed gateway's token could drain or
+    only when the operator renders ``TEAMS_A2A_CALLER_ENV``, which it does
+    while the gateway serves Teams. The broker has no other view of which
+    consumer the install has, and without the gate a Chat-armed gateway's token could drain or
     feed the Hermes consumer's queue and post as the Teams bot on an install
     whose Teams stays on Hermes.
     """
@@ -3626,7 +3626,9 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (TEAMS_INBOUND_ROUTE, TEAMS_ROUTE_ROLES + (CALLER_ROLE_TEAMS_INBOUND,)),
     # The Teams relay serves whichever gateway the install arms on it: the
     # Hermes consumer (chat role), or the A2A gateway's teams backend
-    # (a2a-chat role) when the operator arms it (spec.integration.teams.backend)
+    # (a2a-chat role) when the operator makes it the consumer
+    # (spec.integration.teams.backend, or none named and no
+    # A2A_TEAMS_BACKEND=false on the operator)
     # and says so to the broker (TEAMS_A2A_CALLER_ENV, _teams_route_roles). One
     # queue, one consumer per install; the prefix sits before the bare chat
     # prefix so it is reachable.

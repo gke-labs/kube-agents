@@ -726,7 +726,8 @@ const (
 	a2aGchatAllowedUsersEnvVar  = "A2A_GCHAT_ALLOWED_USERS"
 	a2aGchatAllowAllUsersEnvVar = "A2A_GCHAT_ALLOW_ALL_USERS"
 	// The Microsoft Teams backend the operator renders under mode: next when
-	// spec.integration.teams is enabled (a2aTeamsArmed). Names are the
+	// spec.integration.teams is enabled and the gateway is its backend
+	// (a2aTeamsArmed). Names are the
 	// gateway's (a2a/gateway/config.go, FromEnv); the relay is the broker's
 	// Teams queue and passthrough (credential_proxy.py, TeamsRelay), which
 	// the Hermes consumer reads as TEAMS_RELAY_URL when Teams stays on Hermes.
@@ -1696,8 +1697,8 @@ func a2aInjectBackendEnabled() bool {
 	return os.Getenv(a2aInjectBackendEnvVar) == "true"
 }
 
-// a2aTargetAllowlistEnv renders the CR's Chat, Slack and, with the gateway's
-// Teams backend armed, Teams allowlists for the gateway. An absent list, or
+// a2aTargetAllowlistEnv renders the CR's Chat, Slack and, where the gateway
+// serves Teams, Teams allowlists for the gateway. An absent list, or
 // the allow-all spelling allowAllUsers accepts (for Teams, the CRD's explicit
 // allowAllUsers switch), renders nothing: the gateway reads no var as "all authenticated users",
 // which is what the CR field promises. Any other list renders, even one that

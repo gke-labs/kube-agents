@@ -1032,7 +1032,7 @@ refuse any other. The controller manager renders `A2A_DELEGATION_ROUNDS_MAX=1` o
 and an `A2A_DELEGATION_ROUNDS_MAX` it carries from `operator.extraEnv` other than `1` is refused
 in its startup log and rendered as `1`.
 
-### Microsoft Teams on the A2A gateway (`A2A_TEAMS_BACKEND`)
+### Microsoft Teams on the A2A gateway
 
 The A2A gateway's `teams` backend consumes the credential broker's Teams queue for every
 `PlatformAgent` whose `integration.teams` is enabled, in place of the Planning Agent's Teams
