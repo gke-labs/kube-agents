@@ -1521,7 +1521,8 @@ func (g *Gateway) verifySender(msg InboundMessage) (backend, principal string, o
 		// counted as notified, so their first real ask still gets the notice.
 		//
 		// Nor for a shortcut: the conversation is a thread under someone
-		// else's message, and the adapter tells the clicker privately
+		// else's message. The Slack adapter tells the clicker privately;
+		// a Teams clicker has the receiver's confirmation and no more
 		// (InboundMessage.Shortcut).
 		//
 		// Nor for a press of a Stop button, Slack's, Google Chat's or

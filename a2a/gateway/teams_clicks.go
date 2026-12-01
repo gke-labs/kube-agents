@@ -109,11 +109,11 @@ type teamsUX struct {
 	cards      map[string]teamsChatCard
 	cardsOrder []string
 	// shortcuts is the message-action asks awaiting a verdict, by the
-	// picked message's id, emptied by the verdict; credits the line naming
+	// conversation and the picked message, emptied by the verdict; credits the line naming
 	// who asked, by conversation, held from the verdict until the task
 	// starts (teams_shortcut.go).
 	shortcuts    map[string]teamsPendingShortcut
-	credits      map[string]string
+	credits      map[string]teamsCredit
 	creditsOrder []string
 }
 
@@ -124,7 +124,7 @@ func (a *TeamsAdapter) uxLocked() *teamsUX {
 			pending: map[string]teamsPendingAnswer{}, waiting: map[string]bool{},
 			answered: map[string]bool{}, lines: map[string]string{},
 			cards:     map[string]teamsChatCard{},
-			shortcuts: map[string]teamsPendingShortcut{}, credits: map[string]string{},
+			shortcuts: map[string]teamsPendingShortcut{}, credits: map[string]teamsCredit{},
 		}
 	}
 	return a.ux

@@ -88,8 +88,9 @@ var (
 // card work until the bound.
 func (a *TeamsAdapter) TaskStarted(conversation, taskID string) {
 	a.mu.Lock()
-	// A message action's ask names who asked as its task starts, before
-	// anything of the task's posts (teams_shortcut.go).
+	// A message action's ask names who asked as its task starts
+	// (teams_shortcut.go). The line is posted below, before this returns,
+	// so it lands ahead of the task's first post, as Slack's does.
 	credit := a.takeCreditLocked(conversation)
 	now := time.Now()
 	for c, t := range a.typing {
@@ -101,11 +102,7 @@ func (a *TeamsAdapter) TaskStarted(conversation, taskID string) {
 	a.startTypingLocked(conversation, t)
 	a.mu.Unlock()
 	if credit != "" {
-		a.rewrites.Add(1)
-		go func() {
-			defer a.rewrites.Done()
-			a.creditShortcut(conversation, credit)
-		}()
+		a.creditShortcut(conversation, credit)
 	}
 }
 
