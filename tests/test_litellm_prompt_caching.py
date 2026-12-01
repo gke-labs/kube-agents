@@ -32,6 +32,8 @@ _BREAKPOINTS = [
 ]
 # OpenRouter's name for a Claude model: <vendor>/<model>.
 _OPENROUTER_CLAUDE = "anthropic/claude-opus-5"
+# Its alias for the newest model of a family: the same name behind a "~".
+_OPENROUTER_CLAUDE_LATEST = "~anthropic/claude-opus-latest"
 _HELM_BASE_ARGS = [
     "helm",
     "template",
@@ -69,6 +71,7 @@ class TestChartRender(unittest.TestCase):
             _model_args("anthropic"),
             _model_args("vertex_ai", "claude-opus-5"),
             _model_args("openrouter", _OPENROUTER_CLAUDE),
+            _model_args("openrouter", _OPENROUTER_CLAUDE_LATEST),
         ):
             with self.subTest(args=args):
                 points = self._config(args)["router_settings"]["default_litellm_params"]["cache_control_injection_points"]
@@ -87,6 +90,9 @@ class TestChartRender(unittest.TestCase):
             # the model family both, at the start.
             _model_args("openrouter", "example/anthropic/claude-opus-5"),
             _model_args("openrouter", "anthropic/not-claude"),
+            # A latest alias of another vendor, and a "~" anywhere but the start.
+            _model_args("openrouter", "~google/gemini-flash-latest"),
+            _model_args("openrouter", "anthropic/~claude-opus-latest"),
             # Another router's Claude names are not OpenRouter's.
             _model_args("azure", _OPENROUTER_CLAUDE),
         ):
@@ -94,9 +100,11 @@ class TestChartRender(unittest.TestCase):
                 self.assertNotIn("router_settings", self._config(args))
 
     def test_claude_behind_openrouter_is_cached_and_keeps_its_sampling_keys(self) -> None:
-        # The caching gate is wider than the drop's: OpenRouter answers
-        # temperature, top_p and top_k for a Claude model, so this render gets
-        # the breakpoints without additional_drop_params.
+        # The caching gate and the drop's each hold a route the other lacks:
+        # sap is dropped and not cached, and openrouter is cached and not
+        # dropped, because OpenRouter answers temperature, top_p and top_k for
+        # a Claude model. So this render gets the breakpoints without
+        # additional_drop_params.
         config = self._config(_model_args("openrouter", _OPENROUTER_CLAUDE))
         points = config["router_settings"]["default_litellm_params"]["cache_control_injection_points"]
         self.assertEqual(points, _BREAKPOINTS)
@@ -106,15 +114,24 @@ class TestChartRender(unittest.TestCase):
             self.assertNotIn("additional_drop_params", entry["litellm_params"], entry["model_name"])
 
     def test_the_breakpoints_sit_beside_a_fallback_and_a_budget(self) -> None:
-        # router_settings is one block with four other tenants; the caching
+        # router_settings is one block with five other tenants; the caching
         # gate must add to it, not replace it, on the openrouter route too.
-        router = self._config(
+        config = self._config(
             _model_args("openrouter", _OPENROUTER_CLAUDE)
             + ["--set-string", "litellm.fallback.reasoningEffort=low", "--set", "litellm.budget.usd=5"]
-        )["router_settings"]
+        )
+        router = config["router_settings"]
         self.assertEqual(router["default_litellm_params"]["cache_control_injection_points"], _BREAKPOINTS)
         self.assertIn("fallbacks", router)
         self.assertIn("openrouter", router["provider_budget_config"])
+        # The fallback alias is a fourth model_list entry with its own
+        # litellm_params, and it keeps the sampling keys like the other three.
+        fallback = f"{_OPENROUTER_CLAUDE}-low"
+        self.assertIn({"model-default": [fallback]}, router["fallbacks"])
+        params = {entry["model_name"]: entry["litellm_params"] for entry in config["model_list"]}
+        self.assertEqual(len(params), 4)
+        self.assertEqual(params[fallback]["model"], f"openrouter/{_OPENROUTER_CLAUDE}")
+        self.assertNotIn("additional_drop_params", params[fallback])
 
 
 class TestKustomize(unittest.TestCase):

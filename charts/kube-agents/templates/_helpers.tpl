@@ -1125,7 +1125,8 @@ callbacks is the formatted list of LiteLLM callbacks, built by the caller.
 
   $claudeCache, which gates prompt caching below, is $claude plus a Claude
   model behind openrouter, named anthropic/claude-* there (a literal,
-  case-sensitive prefix). It leaves sap out, because the cache_control markers
+  case-sensitive prefix), or ~anthropic/claude-* for one of OpenRouter's
+  latest aliases such as ~anthropic/claude-opus-latest. It leaves sap out, because the cache_control markers
   have not been shown to pass SAP's orchestration API. Through OpenRouter a
   marked prefix is billed as a cache write and then as cache reads, and an
   unmarked one in full on every call. The openrouter model is not in
@@ -1134,7 +1135,7 @@ callbacks is the formatted list of LiteLLM callbacks, built by the caller.
 */}}
 {{- $claude := or (eq .provider "anthropic") (and (eq .provider "vertex_ai") (hasPrefix "claude-" .model)) -}}
 {{- $claudeDrop := or $claude (and (eq .provider "sap") (hasPrefix "anthropic--" .model)) -}}
-{{- $claudeCache := or $claude (and (eq .provider "openrouter") (hasPrefix "anthropic/claude-" .model)) -}}
+{{- $claudeCache := or $claude (and (eq .provider "openrouter") (hasPrefix "anthropic/claude-" (trimPrefix "~" .model))) -}}
 {{- /*
   openai_compatible goes through LiteLLM's hosted_vllm handler, which speaks the
   same OpenAI chat-completions API, rather than through openai/. Read from
