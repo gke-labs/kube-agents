@@ -212,6 +212,12 @@ that kind there, or is laid out in a way kube-agents cannot add a rule to. A fai
 is tried again on later runs, five attempts in all; then kube-agents comments once on the fix with what did and did not
 open, and stops.
 
+## GitLab CI auto-merge example
+
+On GitLab, kube-agents posts `kube-agents/risk` and `kube-agents/auto-merge` commit statuses for qualifying `max_risk` merge requests, and never applies `kube-agents:auto-merge` labels (because `/label` quick actions are not broker-exclusive). Earned fix recipes such as `no-pdb` rely on the `kube-agents:auto-merge` label and remain human-reviewed on GitLab.
+
+Use [`docs/samples/gitlab-ci-automerge.yml`](https://github.com/gke-labs/kube-agents/blob/main/docs/samples/gitlab-ci-automerge.yml) via an external protected CI configuration (or Pipeline Execution Policy) on a dedicated zero-approval `dev` or `test` GitLab project. The sample verifies the live merge request head SHA and confirms the latest `kube-agents/auto-merge` commit status by kube-agents' token user is `success`. It also checks commit authorship, refuses `.kube-agents/` and GitLab CI file changes, and calls the GitLab merge API pinned to that SHA with a separate scoped Project Access Token. See [Auto-merge pipeline](/kube-agents/install/gitlab/#auto-merge-pipeline) for the required GitLab CI/CD variables and version notes.
+
 ## Check a file or classify a pull request
 
 In the install's shell sandbox (the `<name>-shell` Pod), where the agent's checkouts live:
