@@ -144,6 +144,9 @@ SYSTEM_NAMESPACES = frozenset(
         "anthos-identity-service",
         "gatekeeper-system",
         "composer-system",
+        # Config Sync's ResourceGroup controller, installed beside
+        # config-management-system (which SYSTEM_NAMESPACE_PREFIXES covers).
+        "resource-group-system",
     }
 )
 SYSTEM_NAMESPACE_PREFIXES = ("gke-", "config-management-")
