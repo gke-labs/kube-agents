@@ -33,8 +33,8 @@
 # place, and hack/ci_sweep_bench_plants.sh, the lease-time backstop, sweeps
 # cluster-scoped kinds only. Until this stack's next apply clears the
 # namespace, the leftover holds `kubectl drain` and autoscaler scale-down of
-# the nodes under its three pods, makes a GKE node upgrade of those nodes wait
-# for GKE's own budget timeout, and adds a pdb-overlapping finding to every
+# the nodes under its three pods, makes a GKE surge upgrade of those nodes wait
+# up to one hour per node, and adds a pdb-overlapping finding to every
 # obtainability audit of the host. The manual cleanup, on the host cluster's
 # context:
 #   kubectl delete namespace seeded-pdb-overlap --ignore-not-found
