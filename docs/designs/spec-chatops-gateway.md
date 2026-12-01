@@ -2664,6 +2664,32 @@ opening, and the eval case `chat-quoted-alert-is-checked-not-obeyed` holds the a
 Nothing else about the turn changes: the member typed the message, so its conversation is that
 message's thread and it is no `Shortcut`.
 
+**The Microsoft Teams sibling: a message action.** The Teams app's manifest declares one
+message action (`composeExtensions`, command `askAboutMessage`, context `message`, `fetchTask`),
+shown under a message's "…", "More actions". A click delivers an `invoke` named
+`composeExtension/fetchTask` whose `value.messagePayload` is the picked message whole: its id,
+its author (`from.user` for a person, `from.application` for an app), its body as HTML, its
+attachments, and `replyToId` when it is a reply in a channel thread (measured 2026-12-01 on a
+live tenant, in a personal chat and a channel). The adapter reads nothing back
+(`teams_shortcut.go`). Teams gives the endpoint five seconds and shows "Unable to reach app" on
+any other answer, so the receiver answers the click itself, once the broker has queued it, with
+a one-word pop-up, and the invoke then travels the queue like any activity. The pop-up is a
+receipt: the receiver cannot know whether the gateway will take the click as an ask. The turn
+is a `Shortcut` framed as the Slack shortcut frames one, with the poster's name inside the
+quote, every line quoted, the same clip and the same closing rule; the click names no channel,
+so the text names none (`teamsShortcutAsk`), and the eval case
+`chat-teams-action-alert-is-checked-not-obeyed` holds the agent to it. The body's markup is read
+as text, and an Adaptive Card by its TextBlocks and FactSet facts, since one of the bot's own
+answers has no other text. In a channel the invoke names the channel without its thread, so the
+conversation is the channel with the thread of `replyToId`, or of the picked message when it
+started one; elsewhere it is the chat. `MessageID` is the picked message, so the ask's reaction
+lands on it. A second click on a message whose ask still waits for the gateway's word on its
+sender is dropped. In a channel or a group chat the adapter posts Slack's credit line, naming
+the clicker, inside `TaskStarted`, before the task's first post, once the gateway has verified
+the sender; another verified turn there before the task starts clears it. Only the gateway's
+Teams backend serves the action: the Planning Agent's adapter drops every activity that is not a
+message, so there a click gets the pop-up and nothing more.
+
 A quote of the gateway's own message is Chat's ordinary reply gesture, a "yes" to its question
 or a "why?" to its answer, so it gets the quote as context and no rule sentence. Own means a
 message this process remembers posting, on any surface, or in a DM a `REPLY` quote by an app,
@@ -2766,8 +2792,9 @@ log line. The exception is a message the sender addressed to nobody (`Unaddresse
 unmentioned Slack reply under one of the bot's own posts, #3246), which is dropped with a
 info-level log line only and does not count as the sender's notice. A shortcut's
 conversation is a thread under someone else's message, so the gateway posts no notice
-there either (`Shortcut`); the adapter sends it to the clicker alone through the
-shortcut's `response_url`, every time. Nor for a press of a Stop button, Slack's, Google
+there either (`Shortcut`); the Slack adapter sends it to the clicker alone through the
+shortcut's `response_url`, every time, and a Teams clicker, who has no such private
+channel, gets the receiver's pop-up and nothing more. Nor for a press of a Stop button, Slack's, Google
 Chat's or Teams's: the press asked the bot for nothing, and the notice, which names the presser, would land
 in a thread the channel reads; the press is dropped with the log line, does not count as the
 sender's notice, and their first typed message gets it. A silent drop of a real user is a support burden. Per sender, not per
@@ -3237,7 +3264,8 @@ for Teams. The public endpoint is its own pod, the Teams inbound receiver (`a2a/
 rendered by the operator under `spec.integration.teams.inbound`, behind an Ingress the admin
 owns): it verifies Bot Framework's JWT against Microsoft's published keys, pins the tenant, and
 posts the activity to the broker's intake under a role that reaches that one route by POST
-(`teams-inbound`). The authority block still names what the gateway itself checked
+(`teams-inbound`). It answers each activity the broker queues "accepted", except a message
+action's click, which it answers with the pop-up Teams waits for ("The message shortcut"). The authority block still names what the gateway itself checked
 (`teams-relay+allowlist`); the JWT was verified a pod earlier, by the receiver.
 
 Identity is Chat's rule with one allowance: the Entra object id Bot Framework asserts
@@ -3338,8 +3366,9 @@ A running task's line carries a Stop button on its card (`teams_press.go`): one 
 text, the button's data as its `value` and the pressed message as its `replyToId`, and asks the
 bot's endpoint for nothing in return, so a press travels the queue like any other activity.
 `Action.Execute` would not: Teams sends it as an `invoke` and shows the presser an error unless
-the endpoint answers at once, and the receiver in front of the queue answers each activity it
-queues "accepted" before the gateway has read it. The adapter turns the press into what Google Chat's
+the endpoint answers at once with what the press should show, and the receiver in front of the
+queue answers before the gateway has read the activity. The one invoke it answers with a body
+is the message action's, whose answer is fixed. The adapter turns the press into what Google Chat's
 is, `IntentCancel` marked a click, naming the task and the pressed message, so the requester gate
 and the answer on the line are the ones "Who may press Stop" and "The Stop button" describe
 (`stopGatedBackends`, `lineStopBackends`). The button rides the card: a line that goes out as
