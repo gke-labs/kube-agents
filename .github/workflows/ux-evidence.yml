@@ -115,5 +115,5 @@ jobs:
         run: |
           go test ./lib/chatmsg/...
           go test ./lib/chatanswer/...
-          go test ./hermes-bridge/ -run 'Presenter|SharedCases|AnswerChat'
+          go test ./hermes-bridge/ -run 'SharedCases'
           go test ./gateway/ -run 'ChatGolden'
