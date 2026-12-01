@@ -759,8 +759,8 @@ func TestAgentScheduleWithNoPlatformAgentFiresNothing(t *testing.T) {
 // and its origin label reads builtin: a broker kept to origin: user by the
 // admission policy can add the controller reference but not the label, and a
 // hand-written schedule can set the label but has no controller reference.
-// Anything else is a user schedule, and user schedules are deferred to Track 7
-// (#5624, decided B on #5635): it reads Accepted=False and never submits.
+// Anything else is a user schedule, which with no creator stamped on it reads
+// NeedsAdoption and never submits (#5624).
 func TestAgentScheduleOriginNeedsTheControllerAndTheLabel(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -771,8 +771,8 @@ func TestAgentScheduleOriginNeedsTheControllerAndTheLabel(t *testing.T) {
 		reason     string
 	}{
 		{"labelled builtin, not controlled", false, agentv1alpha1.AgentScheduleOriginBuiltin, true, false, agentScheduleReasonBuiltinNotFromOperator},
-		{"controlled, labelled user", true, agentv1alpha1.AgentScheduleOriginUser, true, false, agentScheduleReasonUserDeferred},
-		{"controlled, unlabelled", true, "", true, false, agentScheduleReasonUserDeferred},
+		{"controlled, labelled user", true, agentv1alpha1.AgentScheduleOriginUser, true, false, agentScheduleReasonNeedsAdoption},
+		{"controlled, unlabelled", true, "", true, false, agentScheduleReasonNeedsAdoption},
 		{"controlled and labelled builtin, not a schedule the install renders", true, agentv1alpha1.AgentScheduleOriginBuiltin, false, false, agentScheduleReasonBuiltinNotFromOperator},
 		{"controlled by the install, labelled builtin, rendered", true, agentv1alpha1.AgentScheduleOriginBuiltin, true, true, ""},
 	} {
@@ -1486,5 +1486,157 @@ func TestARunNowRunsASuspendedSchedule(t *testing.T) {
 	f.at(t, hourAt(2, 0))
 	if s = f.get(t); s.Status.SkipCounts.Suspended == 0 {
 		t.Fatalf("a suspended schedule's slot wasn't skipped: %+v", s.Status)
+	}
+}
+
+// userScheduleMut turns the fixture's schedule into a user one: labelled user,
+// controlled by nothing, stamped with a creator unless stamped is false.
+func userScheduleMut(stamped bool) func(*agentv1alpha1.AgentSchedule) {
+	return func(s *agentv1alpha1.AgentSchedule) {
+		s.Labels[agentv1alpha1.AgentScheduleOriginLabel] = agentv1alpha1.AgentScheduleOriginUser
+		s.OwnerReferences = nil
+		if stamped {
+			s.Annotations = map[string]string{
+				agentv1alpha1.AgentScheduleCreatedByPrincipalAnnotation: "slack",
+				agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation:   "hmac:3f1c",
+			}
+		}
+	}
+}
+
+func acceptedOf(t *testing.T, f *scheduleFixture) *metav1.Condition {
+	t.Helper()
+	return meta.FindStatusCondition(f.get(t).Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted)
+}
+
+// A user schedule with no creator stamped on it (a migrated job, or one
+// written around the broker) has no one whose tier it could run at: it reads
+// NeedsAdoption and fires nothing.
+func TestAUserScheduleWithNoCreatorNeedsAdoption(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ann  map[string]string
+	}{
+		{"neither", nil},
+		{"principal only", map[string]string{agentv1alpha1.AgentScheduleCreatedByPrincipalAnnotation: "slack"}},
+		{"subject only", map[string]string{agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation: "hmac:3f1c"}},
+		{"blank", map[string]string{agentv1alpha1.AgentScheduleCreatedByPrincipalAnnotation: " ", agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation: "hmac:3f1c"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+				userScheduleMut(false)(s)
+				s.Annotations = tc.ann
+			})
+			f.at(t, hourAt(0, 45))
+			f.at(t, hourAt(1, 0))
+			if cond := acceptedOf(t, f); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != agentScheduleReasonNeedsAdoption {
+				t.Fatalf("Accepted = %+v, want False/%s", cond, agentScheduleReasonNeedsAdoption)
+			}
+			if len(f.gw.sends) != 0 {
+				t.Fatalf("sends = %v, want none", f.gw.sends)
+			}
+		})
+	}
+}
+
+// A stamped user schedule within the limits whose profile exists is admitted,
+// whatever tiers the profile allows (the run's tier is its creator's, which
+// only the gateway can resolve). It still fires nothing until the gateway
+// takes user submissions: it reads UserSchedulesDeferred, saying it was
+// admitted.
+func TestAnAdmittedUserScheduleIsNotTierCheckedAndStillFiresNothing(t *testing.T) {
+	f := newScheduleFixture(t, userScheduleMut(true), agentv1alpha1.AgentProfileTierRead)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(1, 0))
+	cond := acceptedOf(t, f)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != agentScheduleReasonUserDeferred || !strings.Contains(cond.Message, "admitted") {
+		t.Fatalf("Accepted = %+v, want False/%s saying it was admitted", cond, agentScheduleReasonUserDeferred)
+	}
+	if len(f.gw.sends) != 0 {
+		t.Fatalf("sends = %v, want none", f.gw.sends)
+	}
+}
+
+// A stamped user schedule whose profile doesn't exist reads ProfileNotFound.
+func TestAUserScheduleNamingNoProfileIsNotAdmitted(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		userScheduleMut(true)(s)
+		s.Spec.ProfileRef.Name = "missing"
+	})
+	f.at(t, hourAt(0, 45))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonProfileNotFound {
+		t.Fatalf("Accepted = %+v, want %s", cond, agentScheduleReasonProfileNotFound)
+	}
+}
+
+// A user schedule may fire at most every 5 minutes (design §6): one that
+// fires more often reads UserLimitExceeded, measured from its fire times, so
+// an uneven expression is caught by its shortest gap.
+func TestAUserScheduleFiringMoreOftenThanEveryFiveMinutesIsOverTheLimit(t *testing.T) {
+	for _, tc := range []struct {
+		expr string
+		over bool
+	}{
+		{"*/5 * * * *", false},
+		{"0 * * * *", false},
+		{"*/4 * * * *", true},
+		{"* * * * *", true},
+		{"0,3 * * * *", true},
+		{"0,55 * * * *", false},
+		{"0 9 * * 1-5", false},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+				userScheduleMut(true)(s)
+				s.Spec.Schedule = tc.expr
+			})
+			f.at(t, hourAt(0, 45))
+			cond := acceptedOf(t, f)
+			if tc.over {
+				if cond == nil || cond.Reason != agentScheduleReasonUserLimitExceeded || !strings.Contains(cond.Message, "5 minutes") {
+					t.Fatalf("Accepted = %+v, want %s naming the floor", cond, agentScheduleReasonUserLimitExceeded)
+				}
+				return
+			}
+			if cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
+				t.Fatalf("Accepted = %+v, want admitted (%s)", cond, agentScheduleReasonUserDeferred)
+			}
+		})
+	}
+}
+
+// An install admits its 32 oldest user schedules (design §6): the 33rd by
+// creation time reads UserLimitExceeded. Only otherwise-admissible ones
+// count, so a migrated job nobody adopted doesn't take a place.
+func TestTheThirtyThirdUserScheduleIsOverTheLimit(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		userScheduleMut(true)(s)
+		s.Name = "z-newest"
+		s.CreationTimestamp = metav1.NewTime(scheduleCreated.Add(time.Hour))
+	})
+	f.key.Name = "z-newest"
+	mk := func(name string, at time.Time, stamped bool) {
+		s := &agentv1alpha1.AgentSchedule{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "kubeagents-system", Labels: map[string]string{}, CreationTimestamp: metav1.NewTime(at)},
+			Spec:       agentv1alpha1.AgentScheduleSpec{Schedule: "0 * * * *", ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: "fleet-audit"}, Prompt: "p"},
+		}
+		userScheduleMut(stamped)(s)
+		if err := f.c.Create(context.Background(), s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// An older, unadopted one takes no place.
+	mk("unadopted", scheduleCreated.Add(-time.Hour), false)
+	for i := range 31 {
+		mk(fmt.Sprintf("u%02d", i), scheduleCreated.Add(time.Duration(i)*time.Minute), true)
+	}
+	f.at(t, hourAt(1, 45))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
+		t.Fatalf("the 32nd: Accepted = %+v, want admitted", cond)
+	}
+	mk("u31", scheduleCreated.Add(31*time.Minute), true)
+	f.at(t, hourAt(1, 50))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserLimitExceeded || !strings.Contains(cond.Message, "32") {
+		t.Fatalf("the 33rd: Accepted = %+v, want %s naming the cap", cond, agentScheduleReasonUserLimitExceeded)
 	}
 }

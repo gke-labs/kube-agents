@@ -65,11 +65,20 @@ const (
 	agentScheduleReasonProfileNotFound   = "ProfileNotFound"
 	agentScheduleReasonProfileDisallowed = "ProfileTierDisallowed"
 	agentScheduleReasonNoPlatformAgent   = "NoPlatformAgent"
-	// agentScheduleReasonUserDeferred: a schedule the PlatformAgent didn't
-	// render. User schedules are deferred to Track 7 (#5624; decided B on
-	// #5635): which identity the gateway resolves a creator's tier from is
-	// open, so none fires, and the gateway refuses origin user anyway.
+	// agentScheduleReasonUserDeferred: a user schedule that is admitted (a
+	// creator, within the limits, its profile exists) but doesn't fire yet:
+	// the gateway takes user submissions from Track 7's fire path (#5624),
+	// which this operator doesn't send yet.
 	agentScheduleReasonUserDeferred = "UserSchedulesDeferred"
+	// agentScheduleReasonNeedsAdoption: a user schedule with no creator
+	// stamped on it (a migrated job, or one written around the broker), so
+	// no one's tier to run at. The schedule tool's update adopts it.
+	agentScheduleReasonNeedsAdoption = "NeedsAdoption"
+	// agentScheduleReasonUserLimitExceeded: a user schedule beyond the
+	// install's maxUserSchedules oldest, or firing more often than every
+	// userScheduleMinInterval (design section 6; the reconciler is the
+	// backstop for anything written around the broker).
+	agentScheduleReasonUserLimitExceeded = "UserLimitExceeded"
 	// agentScheduleReasonBuiltinNotFromOperator: labelled builtin, but not
 	// one of the built-in schedules the install's PlatformAgent renders (a
 	// schedule someone else labelled, say, before the admission policy
@@ -445,11 +454,17 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 		return nil, nil, false, nil
 	}
 	if origin != agentv1alpha1.AgentScheduleOriginBuiltin {
-		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonUserDeferred
-		cond.Message = "only schedules the PlatformAgent renders run for now; user schedules wait on Track 7 (#5624)"
-		if sched.Labels[agentv1alpha1.AgentScheduleOriginLabel] == agentv1alpha1.AgentScheduleOriginBuiltin {
+		cond.Status = metav1.ConditionFalse
+		switch {
+		case sched.Labels[agentv1alpha1.AgentScheduleOriginLabel] == agentv1alpha1.AgentScheduleOriginBuiltin:
 			cond.Reason = agentScheduleReasonBuiltinNotFromOperator
 			cond.Message = "labelled builtin, but not a built-in schedule this install's PlatformAgent renders, so it runs as nothing"
+		default:
+			reason, msg, err := r.userScheduleProblem(ctx, sched, agent, cronSched)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			cond.Reason, cond.Message = reason, msg
 		}
 		meta.SetStatusCondition(&sched.Status.Conditions, cond)
 		return nil, nil, false, nil
@@ -1013,4 +1028,116 @@ func (r *AgentScheduleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Named("agentschedule").
 		Complete(r)
+}
+
+// maxUserSchedules and userScheduleMinInterval are design section 6's limits
+// on user schedules: an install admits its 32 oldest, and none may fire more
+// often than every 5 minutes.
+const (
+	maxUserSchedules        = 32
+	userScheduleMinInterval = 5 * time.Minute
+	// userScheduleIntervalHorizon bounds how far ahead the fire times are
+	// walked to find a schedule's shortest gap: past a cron expression's
+	// longest cycle (a year), so an uneven expression shows its shortest gap.
+	userScheduleIntervalHorizon = 366 * 24 * time.Hour
+	userScheduleIntervalSteps   = 4096
+)
+
+// userScheduleProblem is a user schedule's Accepted reason and message:
+// NeedsAdoption with no creator, UserLimitExceeded past the floor or the
+// cap, ProfileNotFound with no profile, and otherwise admitted, which still
+// reads UserSchedulesDeferred: the run's tier is its creator's, resolved by
+// the gateway when it fires, so no tier is checked here, and the gateway
+// takes user submissions only from Track 7's fire path (#5624).
+func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched *agentv1alpha1.AgentSchedule,
+	agent *agentv1alpha1.PlatformAgent, cronSched cron.Schedule) (string, string, error) {
+	if !hasUserScheduleCreator(sched) {
+		return agentScheduleReasonNeedsAdoption, fmt.Sprintf("no creator: %s and %s are unset, so there is no one whose tier it could run at; adopt it with the schedule tool's update",
+			agentv1alpha1.AgentScheduleCreatedByPrincipalAnnotation, agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation), nil
+	}
+	if gap := shortestFireInterval(cronSched, r.now()); gap < userScheduleMinInterval {
+		return agentScheduleReasonUserLimitExceeded, fmt.Sprintf("it fires as often as every %s; a user schedule may fire at most every 5 minutes", gap), nil
+	}
+	over, err := r.beyondUserScheduleCap(ctx, sched, agent)
+	if err != nil {
+		return "", "", err
+	}
+	if over {
+		return agentScheduleReasonUserLimitExceeded, fmt.Sprintf("beyond the install's %d oldest user schedules", maxUserSchedules), nil
+	}
+	var profile agentv1alpha1.AgentProfile
+	err = r.Get(ctx, types.NamespacedName{Namespace: sched.Namespace, Name: sched.Spec.ProfileRef.Name}, &profile)
+	switch {
+	case apierrors.IsNotFound(err):
+		return agentScheduleReasonProfileNotFound, fmt.Sprintf("AgentProfile %q does not exist in this namespace", sched.Spec.ProfileRef.Name), nil
+	case err != nil:
+		return "", "", err
+	}
+	return agentScheduleReasonUserDeferred, "admitted: it has a creator, is within the limits, and its profile exists; user schedules fire once the gateway takes them (Track 7, #5624)", nil
+}
+
+// hasUserScheduleCreator is whether both creator annotations are set.
+func hasUserScheduleCreator(sched *agentv1alpha1.AgentSchedule) bool {
+	return strings.TrimSpace(sched.Annotations[agentv1alpha1.AgentScheduleCreatedByPrincipalAnnotation]) != "" &&
+		strings.TrimSpace(sched.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation]) != ""
+}
+
+// shortestFireInterval is the shortest gap between consecutive fire times
+// from 'from', walked up to userScheduleIntervalSteps times or the horizon.
+// A schedule that fires once or never in that span has no gap to measure and
+// reads as the horizon.
+func shortestFireInterval(s cron.Schedule, from time.Time) time.Duration {
+	shortest := userScheduleIntervalHorizon
+	end := from.Add(userScheduleIntervalHorizon)
+	prev := s.Next(from)
+	for range userScheduleIntervalSteps {
+		if prev.IsZero() || prev.After(end) {
+			break
+		}
+		next := s.Next(prev)
+		if next.IsZero() {
+			break
+		}
+		if gap := next.Sub(prev); gap < shortest {
+			shortest = gap
+		}
+		if shortest < userScheduleMinInterval {
+			break
+		}
+		prev = next
+	}
+	return shortest
+}
+
+// beyondUserScheduleCap is whether sched is past the install's
+// maxUserSchedules oldest admissible user schedules, by creation time (name
+// breaks a tie). Only one that would otherwise be admitted counts (a
+// creator, within the floor), so an unadopted migrated job takes no place.
+func (r *AgentScheduleReconciler) beyondUserScheduleCap(ctx context.Context, sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent) (bool, error) {
+	var all agentv1alpha1.AgentScheduleList
+	if err := r.List(ctx, &all, client.InNamespace(sched.Namespace)); err != nil {
+		return false, err
+	}
+	builtins := r.builtinNames(agent)
+	now := r.now()
+	ahead := 0
+	for i := range all.Items {
+		o := &all.Items[i]
+		if o.UID == sched.UID && o.Name == sched.Name {
+			continue
+		}
+		if agentScheduleOrigin(o, agent, builtins) != agentv1alpha1.AgentScheduleOriginUser ||
+			o.Labels[agentv1alpha1.AgentScheduleOriginLabel] == agentv1alpha1.AgentScheduleOriginBuiltin || !hasUserScheduleCreator(o) {
+			continue
+		}
+		if cs, err := parseAgentSchedule(o.Spec.Schedule); err != nil || shortestFireInterval(cs, now) < userScheduleMinInterval {
+			continue
+		}
+		older := o.CreationTimestamp.Before(&sched.CreationTimestamp) ||
+			(o.CreationTimestamp.Equal(&sched.CreationTimestamp) && o.Name < sched.Name)
+		if older {
+			ahead++
+		}
+	}
+	return ahead >= maxUserSchedules, nil
 }

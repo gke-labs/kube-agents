@@ -29,6 +29,16 @@ const (
 	// AgentScheduleOriginUser is a schedule a person created.
 	AgentScheduleOriginUser = "user"
 
+	// AgentScheduleCreatedByPrincipalAnnotation and
+	// AgentScheduleCreatedBySubjectAnnotation name a user schedule's creator:
+	// the verified backend and pseudonymous subject of the person who last
+	// defined what its runs do, stamped by the broker's schedule tool from
+	// that person's credential (docs/designs/scheduling-on-profiles.md,
+	// section 6). A user schedule runs at that person's tier, resolved when
+	// it fires, and one with no creator reads NeedsAdoption.
+	AgentScheduleCreatedByPrincipalAnnotation = "kubeagents.x-k8s.io/created-by-principal"
+	AgentScheduleCreatedBySubjectAnnotation   = "kubeagents.x-k8s.io/created-by-subject"
+
 	// AgentScheduleRunNowAnnotation asks for one run now: setting it to a
 	// token the status has not handled yet starts a run, or adopts the one
 	// in flight (docs/designs/scheduling-on-profiles.md, section 7).
