@@ -128,6 +128,12 @@ _log = logging.getLogger("kube_agents_bench.inject_transport")
 INJECT_PATH = "/inject"
 CONVERSATIONS_PATH = "/conversations/"
 CANCEL_SUFFIX = "/cancel"
+# The eval-only route's plant: POST ``CONVERSATIONS_PATH + <key> + PLANT_REPORT_SUFFIX``
+# with ``{"text": ...}`` posts a report into the conversation the way the notify
+# route posts a scheduled report, keeps it under a root task id the gateway
+# mints, and answers with that ``root`` (:mod:`planted_report`). A door without
+# the eval route answers the path as unknown.
+PLANT_REPORT_SUFFIX = "/plant-report"
 
 # The bearer credential the door requires on every request. There is no
 # unauthenticated mode: the gateway refuses to arm the door without a token,
