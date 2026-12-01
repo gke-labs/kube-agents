@@ -5231,6 +5231,9 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 	// literal HTTP_PROXY beside spec.proxy's HTTPS pair would be a second
 	// proxy, with spec.proxy's NO_PROXY applied to it.
 	envVars = append(envVars, proxyEnv(agent)...)
+	// The proxy's CA bundle (spec.proxy.caBundleRef): the one file that holds
+	// the public roots and the bundle, which an init container writes.
+	envVars = append(envVars, outboundCABrokerEnv(agent)...)
 	if agent.Spec.Deployment != nil {
 		custom := agent.Spec.Deployment.Env
 		if proxyConfigured(agent) {

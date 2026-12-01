@@ -917,6 +917,16 @@ class SharedVpcTest(unittest.TestCase):
         self.assertEqual(by_name["svc/UNREAD_SUBNET_USAGE"]["outcome"], "gate-failed")
         self.assertIn("PERMISSION_DENIED", by_name["svc/UNREAD_SUBNET_USAGE"]["error"])
 
+    def test_a_declared_host_subnet_says_it_is_not_swept(self):
+        """A declared Shared VPC host is read for its firewall rules, so its
+        unswept subnet must not read as outside the run's scope."""
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set("svc", None, None, "host")
+        self.addCleanup(networking_audit.declared_scope.set, None, None)
+        _, _, active, _ = subnet_sweep(["svc"], fleet_reads({"svc": self.service_reads()}))
+        self.assertIn(networking_audit.NETWORK_HOST_SUBNETS_UNSWEPT.format(owner="host"), active[0]["limitations"])
+        self.assertNotIn("outside this run's scope", active[0]["limitations"])
+
     def test_pod_range_on_out_of_scope_host_subnet_keeps_its_finding(self):
         findings, skipped, active, _ = subnet_sweep(["svc"], fleet_reads({"svc": self.service_reads()}))
         self.assertEqual(skipped, [])
@@ -2753,11 +2763,11 @@ class DeclaredScopeFromTheToolTest(unittest.TestCase):
         self.assertFalse(any("could not resolve" in n for n in notes), notes)
 
     def test_main_hands_the_flags_to_the_resolver(self):
-        # The wiring the SOP relies on: the three flags main parses reach the
+        # The wiring the SOP relies on: the four flags main parses reach the
         # holder the resolver reads, before anything else runs.
         with mock.patch.object(networking_audit.declared_scope, "set", side_effect=SystemExit(0)) as handed, self.assertRaises(SystemExit):
-            networking_audit.main(["--scope-projects", "ops-mgmt,payments-prod", "--scope-unread", "payments-staging=denied", "--scope-exclude-clusters", "ops-mgmt/us-central1/lane-b"])
-        handed.assert_called_once_with("ops-mgmt,payments-prod", "payments-staging=denied", "ops-mgmt/us-central1/lane-b")
+            networking_audit.main(["--scope-projects", "ops-mgmt,payments-prod", "--scope-unread", "payments-staging=denied", "--scope-exclude-clusters", "ops-mgmt/us-central1/lane-b", "--scope-network-hosts", "net-host"])
+        handed.assert_called_once_with("ops-mgmt,payments-prod", "payments-staging=denied", "ops-mgmt/us-central1/lane-b", "net-host")
 
     def test_a_declared_scope_with_nothing_readable_sweeps_nothing_and_lists_nothing(self):
         # `--scope-unread` alone (what collector_args carries when no declared
@@ -2889,13 +2899,49 @@ class HealthCheckShadowedTest(unittest.TestCase):
         deny_udp = blanket_deny(denied=[{"IPProtocol": "udp", "ports": ["80"]}])
         self.assertEqual(shadowed([hc_allow(), deny_udp])[0], [])
 
-    def test_the_deny_must_cover_every_probe_range_the_allow_names(self):
+    def test_the_deny_blocks_the_probe_ranges_it_covers(self):
+        """A DENY over some of the allow's probe ranges blocks those probes, and
+        the excerpt names them and no others."""
         narrow = blanket_deny(sourceRanges=["35.191.0.0/16"])
-        self.assertEqual(shadowed([hc_allow(), narrow])[0], [])
+        hits, _ = shadowed([hc_allow(), narrow])
+        self.assertEqual(len(hits), 1)
+        self.assertIn("blocks the health-check probes from 35.191.0.0/16 that allow rule(s) allow-hc", hits[0]["excerpt"])
+        # 130.211.0.0/22 is a probe range like the others.
+        legacy_only = blanket_deny(sourceRanges=["130.211.0.0/22"])
+        hits, _ = shadowed([hc_allow(), legacy_only])
+        self.assertIn("probes from 130.211.0.0/22 that", hits[0]["excerpt"])
+        # Ranges the DENY leaves alone are not named.
+        nlb = dict(hc_allow(), sourceRanges=["35.191.0.0/16", "209.85.152.0/22"])
+        hits, _ = shadowed([nlb, narrow])
+        self.assertIn("probes from 35.191.0.0/16 that", hits[0]["excerpt"])
+        self.assertNotIn("209.85.152.0/22", hits[0]["excerpt"])
+        # A fix must admit every range the DENY blocks: 35.191.0.0/16 alone
+        # leaves 130.211.0.0/22 blocked under a blanket DENY.
+        only_main = dict(hc_allow(name="fix", priority=800), sourceRanges=["35.191.0.0/16"])
+        hits, _ = shadowed([hc_allow(), blanket_deny(), only_main])
+        self.assertEqual(len(hits), 1)
+        # ...and the excerpt names only the range still blocked, not the one the fix admits.
+        self.assertIn("probes from 130.211.0.0/22 that", hits[0]["excerpt"])
+        self.assertNotIn("35.191.0.0/16 that", hits[0]["excerpt"])
+        # The same where the fix admits per instance, on another tag.
+        tag_main = dict(hc_allow(name="fix", priority=800, targetTags=["web"]), sourceRanges=["35.191.0.0/16"])
+        hits, _ = shadowed([hc_allow(), blanket_deny(), tag_main], [backend(tags={"items": ["web"]})])
+        self.assertIn("probes from 130.211.0.0/22 that", hits[0]["excerpt"])
+        self.assertNotIn("35.191.0.0/16 that", hits[0]["excerpt"])
         both = blanket_deny(sourceRanges=["35.191.0.0/16", "130.211.0.0/22"])
         self.assertEqual(len(shadowed([hc_allow(), both])[0]), 1)
         supernet = blanket_deny(sourceRanges=["35.0.0.0/8", "130.0.0.0/8"])
         self.assertEqual(len(shadowed([hc_allow(), supernet])[0]), 1)
+        # Only the blocked ranges need admitting first: a fix for 35.191.0.0/16 alone clears it.
+        fix = dict(hc_allow(name="fix", priority=800), sourceRanges=["35.191.0.0/16"])
+        self.assertEqual(shadowed([hc_allow(), narrow, fix]), ([], []))
+        # The same for a fix on another tag, decided per instance.
+        tagged = backend(tags={"items": ["web"]})
+        tag_fix = dict(hc_allow(name="fix", priority=800, targetTags=["web"]), sourceRanges=["35.191.0.0/16"])
+        self.assertEqual(shadowed([hc_allow(), narrow, tag_fix], [tagged]), ([], []))
+        # And where no instance is seen: the fix settles what would be undecided.
+        network = na._network_key(NETWORK, "p1")
+        self.assertEqual(shadowed([hc_allow(), narrow, fix], [], autopilot_networks={network: {"ap-1"}}), ([], []))
 
     def test_an_ipv4_deny_does_not_cover_an_ipv6_probe_allow(self):
         v6_allow = hc_allow(sourceRanges=["2600:2d00:1:b029::/64"])
@@ -2916,19 +2962,41 @@ class HealthCheckShadowedTest(unittest.TestCase):
         no_source.pop("sourceRanges")
         self.assertEqual(len(shadowed([hc_allow(), no_source])[0]), 1)
 
-    def test_the_deny_target_must_include_every_allow_target(self):
-        tagged = backend(tags={"items": ["web"]})
+    def test_the_deny_reaches_the_instances_in_both_targets(self):
+        """GCP applies a rule to each instance its target holds, so a DENY with a
+        narrower target still blocks the instances that carry both targets."""
+        web = backend(tags={"items": ["web"]})
+        web_api = backend(name="backend-2", tags={"items": ["web", "api"]})
         allow = hc_allow(targetTags=["web"])
-        self.assertEqual(len(shadowed([allow, blanket_deny(targetTags=["web", "api"])], [tagged])[0]), 1)
-        self.assertEqual(shadowed([allow, blanket_deny(targetTags=["api"])], [tagged])[0], [])
-        # Sharing some tags is not covering them: the DENY misses `api` instances.
-        both = hc_allow(targetTags=["web", "api"])
-        self.assertEqual(shadowed([both, blanket_deny(targetTags=["web"])], [tagged])[0], [])
-        # A narrower deny does not cover an allow with no target.
-        self.assertEqual(shadowed([hc_allow(), blanket_deny(targetTags=["web"])], [tagged])[0], [])
-        # Tags against service accounts cannot be compared without instances.
-        by_account = blanket_deny(targetServiceAccounts=["web@p1.iam.gserviceaccount.com"])
-        self.assertEqual(shadowed([allow, by_account], [tagged])[0], [])
+        self.assertEqual(len(shadowed([allow, blanket_deny(targetTags=["web", "api"])], [web])[0]), 1)
+        # A DENY on another tag reaches only the instances that also carry it.
+        self.assertEqual(shadowed([allow, blanket_deny(targetTags=["api"])], [web])[0], [])
+        hits, _ = shadowed([allow, blanket_deny(targetTags=["api"])], [web, web_api])
+        self.assertIn("1 instance(s)", hits[0]["excerpt"])
+        self.assertIn("backend-2", hits[0]["excerpt"])
+        self.assertNotIn("backend-1", hits[0]["excerpt"])
+        # An allow with no target, or with more tags than the DENY, is still blocked where both apply.
+        self.assertEqual(len(shadowed([hc_allow(), blanket_deny(targetTags=["web"])], [web])[0]), 1)
+        self.assertEqual(len(shadowed([hc_allow(targetTags=["web", "api"]), blanket_deny(targetTags=["web"])], [web])[0]), 1)
+        # Tags against service accounts are decided on the instance.
+        account = "web@p1.iam.gserviceaccount.com"
+        by_account = blanket_deny(targetServiceAccounts=[account])
+        self.assertEqual(shadowed([allow, by_account], [web])[0], [])
+        with_account = dict(web, serviceAccounts=[{"email": account}])
+        self.assertEqual(len(shadowed([allow, by_account], [with_account])[0]), 1)
+        # A narrower DENY reaching no visible instance is undecided, as any DENY
+        # is, when an unseen instance can carry the allow's target.
+        hidden = hc_allow(targetTags=["gk3-pool"])
+        self.assertEqual(shadowed([hidden, blanket_deny(targetTags=["other"])], [web]), ([], ["deny-web (shadowing allow-hc)"]))
+        # A fix allow on the DENY's own target admits first wherever the DENY applies.
+        own_fix = hc_allow(name="fix", priority=800, targetTags=["other"])
+        self.assertEqual(shadowed([hidden, blanket_deny(targetTags=["other"]), own_fix], [web]), ([], []))
+        # The same undecided rule for an allow with no target on an Autopilot network.
+        network = na._network_key(NETWORK, "p1")
+        self.assertEqual(
+            shadowed([hc_allow(), blanket_deny(targetTags=["other"])], [], autopilot_networks={network: {"ap-1"}}),
+            ([], ["deny-web (shadowing allow-hc)"]),
+        )
 
     def test_disabled_egress_or_other_network_rules_are_never_flagged(self):
         for label, deny in (
@@ -3166,6 +3234,131 @@ class HealthCheckShadowedCollectTest(unittest.TestCase):
             networking_audit.hc_shadow_limitation(["deny-web (shadowing allow-hc)"]),
             self.fleet_target().get("limitations", []),
         )
+
+
+
+class SharedVpcNetworkHostTest(unittest.TestCase):
+    """A declared Shared VPC host outside the sweep (--scope-network-hosts) is
+    read for its Compute objects; an undeclared one is named, not read."""
+
+    def setUp(self):
+        networking_audit.PROJECT_NUMBERS.clear()
+        self.addCleanup(networking_audit.PROJECT_NUMBERS.clear)
+        self.addCleanup(networking_audit.FIREWALL_READS.clear)
+        self.addCleanup(networking_audit.declared_scope.set, None, None)
+
+    def run_fleet(self, network_hosts, per_project, calls=None):
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set("svc", None, None, network_hosts)
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project, calls)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet()
+        return {e["name"]: e for e in manifest["clusters"]}
+
+    def host_fleet(self):
+        allow = dict(hc_allow(name="host-allow-hc"), network=HOST_NETWORK)
+        deny = dict(blanket_deny(name="host-deny-web"), network=HOST_NETWORK)
+        vm = {"name": "svc-backend", "status": "RUNNING", "networkInterfaces": [{"network": HOST_NETWORK}]}
+        return {
+            "host": project_answers(**{"firewall-rules list": [allow, deny]}),
+            "svc": project_answers(**{"instances list": [vm]}),
+        }
+
+    def test_a_declared_host_is_read_and_its_rules_meet_the_service_projects_instances(self):
+        calls = []
+        by_name = self.run_fleet("host", self.host_fleet(), calls)
+        host = by_name["project/host"]
+        found = [c for c in host["candidates"] if c["check"] == "firewall-health-check-shadowed"]
+        self.assertEqual([c["object"] for c in found], ["FirewallRule/host-deny-web"])
+        self.assertIn("svc-backend", found[0]["excerpt"])
+        # The cluster check does not apply, and no cluster read is made there.
+        self.assertIn(
+            {"check": "missing-nodelocal-dnscache", "reason": networking_audit.DNS_CACHE_NETWORK_HOST_REASON},
+            host["checks_not_applicable"],
+        )
+        host_reads = [" ".join(c) for c in calls if networking_audit.project_flag_value(c) == "host"]
+        self.assertFalse([r for r in host_reads if "clusters list" in r], host_reads)
+        self.assertTrue([r for r in host_reads if "firewall-rules list" in r], host_reads)
+
+    def test_a_host_whose_reads_failed_is_named_as_a_gap_on_the_other_targets(self):
+        per_project = self.host_fleet()
+        per_project["host"]["firewall-rules list"] = (1, "ERROR: PERMISSION_DENIED")
+        per_project["host"]["instances list"] = (1, "ERROR: PERMISSION_DENIED")
+        svc = self.run_fleet("host", per_project)["project/svc"]
+        self.assertIn(networking_audit.FLEET_INSTANCES_UNREAD_LIMITATION.format(count=1, names="host"), svc["limitations"])
+
+    def test_nothing_readable_reads_no_host_and_publishes_nothing(self):
+        calls = []
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set(None, "svc=denied", None, "host")
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(self.host_fleet(), calls)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet()
+        self.assertTrue(manifest.get("error"))
+        self.assertNotIn("project/host", {e["name"] for e in manifest["clusters"]})
+        self.assertFalse([c for c in calls if networking_audit.project_flag_value(c) == "host"])
+
+    def test_a_run_scoped_to_one_project_reads_no_host_and_names_none(self):
+        calls = []
+        cluster = {"name": "pay-1", "location": "us-central1", "networkConfig": {"network": "projects/host/global/networks/shared"}}
+        per_project = self.host_fleet()
+        per_project["svc"]["clusters list"] = [cluster]
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set("svc", None, None, "host")
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project, calls)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet("svc")
+        by_name = {e["name"]: e for e in manifest["clusters"]}
+        self.assertNotIn("project/host", by_name)
+        self.assertNotIn("did not read", by_name["project/svc"].get("limitations", ""))
+
+    def test_an_excluded_cluster_is_not_named_in_the_limitation(self):
+        clusters = [
+            {"name": name, "location": "us-central1", "networkConfig": {"network": "projects/other-host/global/networks/shared"}}
+            for name in ("pay-1", "secret-excl")
+        ]
+        per_project = {"svc": project_answers(**{"clusters list": clusters})}
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set("svc", None, "svc/us-central1/secret-excl", None)
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            target = {e["name"]: e for e in networking_audit.collect_fleet()["clusters"]}["project/svc"]
+        self.assertIn("pay-1", target["limitations"])
+        self.assertNotIn("secret-excl", target["limitations"])
+
+    def test_an_install_with_no_declared_scope_gets_no_undeclared_host_line(self):
+        cluster = {"name": "pay-1", "location": "us-central1", "networkConfig": {"network": "projects/other-host/global/networks/shared"}}
+        per_project = {"svc": project_answers(**{"clusters list": [cluster]})}
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set(None, None)
+        with patch.object(networking_audit, "get_target_projects", return_value=["svc"]), \
+                patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            target = {e["name"]: e for e in networking_audit.collect_fleet()["clusters"]}["project/svc"]
+        self.assertNotIn("did not read", target.get("limitations", ""))
+
+    def test_without_the_flag_the_host_is_not_read(self):
+        calls = []
+        by_name = self.run_fleet(None, self.host_fleet(), calls)
+        self.assertNotIn("project/host", by_name)
+        self.assertFalse([c for c in calls if networking_audit.project_flag_value(c) == "host"])
+
+    def test_a_cluster_on_an_undeclared_host_is_named_in_a_limitation(self):
+        cluster = {
+            "name": "pay-1",
+            "location": "us-central1",
+            "networkConfig": {"network": "projects/other-host/global/networks/shared", "subnetwork": "projects/other-host/regions/us-central1/subnetworks/s"},
+        }
+        per_project = {"svc": project_answers(**{"clusters list": [cluster]})}
+        target = self.run_fleet(None, per_project)["project/svc"]
+        self.assertIn(
+            networking_audit.UNDECLARED_NETWORK_HOST_LIMITATION.format(count=1, host="other-host", clusters="pay-1"),
+            target["limitations"],
+        )
+        # Declared, the host is read rather than named.
+        per_project["other-host"] = project_answers()
+        target = self.run_fleet("other-host", per_project)["project/svc"]
+        self.assertNotIn("did not read", target.get("limitations", ""))
 
 
 if __name__ == "__main__":

@@ -1007,6 +1007,11 @@ API_RELAY_RESOURCE_LOG_SUFFIX = " resource={}"
 # names the same resource, which the check held to the route's grammar, and it
 # carries no audit mapping: the audit fields stay identifiers and outcomes.
 API_RELAY_BODY_CHECKED_LOG = "api body checked request_id=%s rule=%s resource=%s"
+# The line of a read that the profile check refused (profile_api_relay_refusal),
+# and the status word of its answer. The audit mapping carries `blocked` and
+# the rule, as on the policy's own refusal.
+API_RELAY_PROFILE_REFUSED_LOG = "api refused for a profile caller request_id=%s rule=%s"
+API_RELAY_REFUSED_STATUS = "blocked"
 # The width a principal is logged at, on the exec route's audit records and
 # the relay's lines alike. The value comes from the TokenReview, not from the
 # request, and a ServiceAccount username truncated at the default 64 loses
@@ -2835,7 +2840,8 @@ CALLER_ROLE_CURATOR = "curator"
 # token for token (scope_policy.SHAPES), and the reconcile leaves excluded
 # clusters out by itself.
 LISTING_FILTERED_ROLES = frozenset({CALLER_ROLE_SESSION, CALLER_ROLE_PROFILE})
-# The project segment of a relayed GKE path (v1/projects/<project>/...).
+# The project segment of a relayed path that names its project
+# (v1/projects/<project>/..., v3/projects/<project>/...).
 API_RELAY_PROJECT_SEGMENT = 2
 CALLER_ROLE_TEAMS_INBOUND = "teams-inbound"
 
@@ -3067,6 +3073,154 @@ def vcs_verb_permitted(role: str, verb: str) -> bool:
     """
     narrowed = ROLE_VCS_VERBS.get(role)
     return narrowed is None or verb in narrowed
+
+
+# The entries of the Cloud API relay that the profile check passes
+# (docs/designs/profile-broker-surface.md): the Monitoring reads, the Logging
+# read and the Trace reads. The route table does not admit the role on the
+# relay yet (ROUTE_ROLES). The two GKE cluster entries stay the shell's.
+PROFILE_API_RELAY_RULES = frozenset({
+    "gcp.api.monitoring.timeseries-list",
+    "gcp.api.monitoring.metricdescriptors-list",
+    "gcp.api.monitoring.promql-read",
+    api_policy.LOGGING_ENTRIES_LIST_RULE,
+    # The two Trace reads, on a line of their own: one line takes them out.
+    "gcp.api.cloudtrace.traces-list", "gcp.api.cloudtrace.traces-get",
+})
+# A relay entry outside PROFILE_API_RELAY_RULES, asked by a profile caller.
+RULE_PROFILE_API_RELAY_ENTRY = "caller.profile-api-entry"
+PROFILE_API_RELAY_ENTRY_REFUSED = (
+    "the profile role reaches the Monitoring, Trace and Logging reads of the Cloud API relay"
+    " and no other entry"
+)
+PROFILE_API_RELAY_NO_TASK = "a profile caller needs a task credential that names a cluster for a Cloud API read"
+PROFILE_API_RELAY_NO_PROJECT = (
+    "the broker can't read the project of this Cloud API read, so a profile caller doesn't get it"
+)
+PROFILE_API_RELAY_PROJECT_NUMBER = (
+    "a profile caller names the project of a Cloud API read by its ID, not by its number"
+)
+PROFILE_API_RELAY_OTHER_PROJECT = (
+    "this Cloud API read names a project other than the project of the caller's task"
+)
+PROFILE_API_RELAY_TASK_PROJECT_NUMBER = (
+    "this task names its project by number, and a Cloud API read needs a task that names the"
+    " project by its ID, so a profile caller on this task gets no such read"
+)
+PROFILE_API_RELAY_UNFILTERED = (
+    "this install excludes clusters, and the broker has no filter for a Monitoring or Trace read"
+    " that leaves an excluded cluster out, so a profile caller gets no such read"
+)
+# Query keys that can name a project other than the one in the path, or charge
+# another project: the fields that the path binds (`name`, `parent`, and the
+# project field in its two spellings) and the quota project. They are held
+# in lower case, and a key is compared in lower case: no read of
+# PROFILE_API_RELAY_RULES needs one of them in its query in any letter case.
+PROFILE_API_RELAY_REFUSED_QUERY_KEYS = frozenset({
+    "name", "parent", "projectid", "project_id", "userproject", "user_project", "$userproject",
+})
+PROFILE_API_RELAY_QUERY_KEY = (
+    "this Cloud API read has a query key that can name another project (one of "
+    + ", ".join(sorted(PROFILE_API_RELAY_REFUSED_QUERY_KEYS))
+    + ", in any letter case), so a profile caller doesn't get it"
+)
+# A query is split at `&` and at `;` for this check: a front end that takes
+# `;` as a separator must not see a key that the check did not see.
+PROFILE_API_RELAY_QUERY_SEPARATORS = re.compile("[&;]")
+# The collection word before a project, and where the project is in the one
+# resource name of a Logging body (`projects/<project>`).
+API_RELAY_PROJECTS_COLLECTION = "projects"
+API_RELAY_RESOURCE_PROJECT_SEGMENT = 1
+
+
+def _validate_profile_api_relay_rules(rules: frozenset[str], routes: tuple[Any, ...]) -> None:
+    """Refuse at import a profile set that names a rule the relay's table does
+    not have, or a GKE cluster rule: a renamed rule id must not drop an entry
+    in silence, and the cluster entries are not the profile role's."""
+    unknown = rules - {route.rule_id for route in routes}
+    if unknown:
+        raise ValueError(f"PROFILE_API_RELAY_RULES names rules the relay does not have: {sorted(unknown)}")
+    cluster_rules = rules & {api_policy.GKE_CLUSTER_LIST_RULE, api_policy.GKE_CLUSTER_GET_RULE}
+    if cluster_rules:
+        raise ValueError(f"PROFILE_API_RELAY_RULES holds a GKE cluster rule: {sorted(cluster_rules)}")
+
+
+_validate_profile_api_relay_rules(PROFILE_API_RELAY_RULES, api_policy.API_READ_ROUTES)
+
+
+def profile_api_relay_project(rule_id: str, path: str, resource: str | None) -> str | None:
+    """The project that the relay read ``rule_id`` names, or None.
+
+    The Logging read names it in its body's one resource name (``resource``,
+    which the route's body check passed); each other entry names it in its
+    path, whose shape the route's pattern fixed.
+    """
+    if rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE:
+        named, index = resource or "", API_RELAY_RESOURCE_PROJECT_SEGMENT
+    else:
+        named, index = path, API_RELAY_PROJECT_SEGMENT
+    segments = named.split("/")
+    if len(segments) <= index or segments[index - 1] != API_RELAY_PROJECTS_COLLECTION:
+        return None
+    return segments[index] or None
+
+
+def profile_api_relay_refusal(
+    principal: Any,
+    rule_id: str,
+    path: str,
+    query: str,
+    resource: str | None,
+    exclusions: "scope_exclude.Exclusions",
+) -> tuple[str, str] | None:
+    """Why the profile check refuses the relay read ``rule_id``, as (rule,
+    message); None for a read it passes, and for each other role.
+
+    Checked in ``_handle_api_relay`` after the policy allowed the route and the
+    body was read. For the Logging read, that body step has also put the
+    install's exclusion clause on the filter, so a refusal of that step (a scope
+    rule) comes before each refusal here.
+
+    In order: the entry is one of PROFILE_API_RELAY_RULES; the
+    caller has a task credential with a target (a report credential has none);
+    the task names its project by ID; the query has no key of
+    PROFILE_API_RELAY_REFUSED_QUERY_KEYS (api_relay_query_key reads a key, as
+    for the keys that the relay strips); the read names its project by ID; the
+    project is the task's project; the task's target is not excluded or held,
+    as on the exec route; and a Monitoring or Trace read, for which the broker
+    has no filter that leaves an excluded cluster out, is refused while the
+    install excludes one.
+
+    The hold is on the project that the read names. A Monitoring read on the
+    scoping project of a metrics scope can also return the series of the
+    monitored projects; nothing here holds that.
+    """
+    if getattr(principal, "role", "") != CALLER_ROLE_PROFILE:
+        return None
+    if rule_id not in PROFILE_API_RELAY_RULES:
+        return RULE_PROFILE_API_RELAY_ENTRY, PROFILE_API_RELAY_ENTRY_REFUSED
+    target = getattr(principal, "task_target", None)
+    if target is None:
+        return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_NO_TASK
+    if scope_exclude.PROJECT_NUMBER.fullmatch(target.project):
+        return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_TASK_PROJECT_NUMBER
+    for pair in PROFILE_API_RELAY_QUERY_SEPARATORS.split(query):
+        if api_relay_query_key(pair).lower() in PROFILE_API_RELAY_REFUSED_QUERY_KEYS:
+            return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_QUERY_KEY
+    project = profile_api_relay_project(rule_id, path, resource)
+    if project is None:
+        return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_NO_PROJECT
+    if scope_exclude.PROJECT_NUMBER.fullmatch(project):
+        return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_PROJECT_NUMBER
+    if project != target.project:
+        return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_OTHER_PROJECT
+    try:
+        exclusions.check(target.project, target.location, target.cluster)
+        if rule_id != api_policy.LOGGING_ENTRIES_LIST_RULE and exclusions.log_exclusion_clause() is not None:
+            return scope_exclude.RULE_EXCLUDED_CLUSTER, PROFILE_API_RELAY_UNFILTERED
+    except scope_exclude.ExcludedCluster as exc:
+        return exc.rule, str(exc)
+    return None
 
 
 def profile_vcs_refusal(principal: Any, verb: str) -> str | None:
@@ -10945,8 +11099,9 @@ def forge_ca_git_config(entries) -> tuple[tuple[str, str], ...]:
     and `followRedirects=false` for the same host, so a redirect cannot carry
     the CA to another host. git matches the key's URL against the remote's, so the
     file is the CA bundle for that host and nothing else: github.com and
-    gitlab.com go on using the system bundle. This works with git built on
-    either OpenSSL or GnuTLS, which `SSL_CERT_FILE` does not.
+    gitlab.com go on using the system bundle, or the outbound proxy's combined
+    file when one is set (`outbound_ca_git_config`). This works with git built
+    on either OpenSSL or GnuTLS, which `SSL_CERT_FILE` does not.
     """
     pairs: list[tuple[str, str]] = []
     for entry in entries or ():
@@ -10964,6 +11119,28 @@ def forge_ca_git_config(entries) -> tuple[tuple[str, str], ...]:
         # end in .git, so none of its git traffic needs a redirect.
         pairs.append((f"http.https://{host}/.followRedirects", "false"))
     return tuple(pairs)
+
+
+# The file that holds the public roots and the CA bundle of a proxy that
+# re-signs HTTPS (spec.proxy.caBundleRef), as the operator names it. Read from
+# the broker's own environment, which spec.deployment.env cannot set once the
+# operator does.
+OUTBOUND_CA_BUNDLE_ENV = "CREDENTIAL_PROXY_OUTBOUND_CA_BUNDLE"
+
+
+def outbound_ca_git_config(environ=None) -> tuple[tuple[str, str], ...]:
+    """git config that trusts the outbound proxy's CA bundle on every host.
+
+    The host-less `http.sslCAInfo`: git in the broker image is built on GnuTLS
+    and reads neither `SSL_CERT_FILE` nor `REQUESTS_CA_BUNDLE`, which carry
+    the same file to the broker's other clients. A forge's own
+    `http.https://<host>/.sslCAInfo` (`forge_ca_git_config`) is the more
+    specific key and wins for that host.
+    """
+    ca_file = str((os.environ if environ is None else environ).get(OUTBOUND_CA_BUNDLE_ENV) or "").strip()
+    if not ca_file:
+        return ()
+    return (("http.sslCAInfo", ca_file),)
 
 
 def forge_ca_sources(entries) -> dict[str, str]:
@@ -12760,6 +12937,8 @@ class CommandExecutor:
         # disagree about a host's certificate.
         entries = _ca_reading_entries(_configured_forge_entries())
         self.forge_ca_config = forge_ca_git_config(entries)
+        # The outbound proxy's CA bundle, for every host, in the same layer.
+        self.outbound_ca_config = outbound_ca_git_config()
         self.forge_ca_sources = forge_ca_sources(entries)
         self.forge_ca_files = {entry["host"]: entry["ca_file"] for entry in entries}
         self.environment = {
@@ -12831,6 +13010,7 @@ class CommandExecutor:
             "GIT_SEQUENCE_EDITOR": "false",
             **_git_forced_config_environment(
                 (
+                    *self.outbound_ca_config,
                     *self.forge_ca_config,
                     ("core.hooksPath", str(self.git_hooks_dir)),
                     *GIT_FORCED_CONFIG,
@@ -12849,6 +13029,8 @@ class CommandExecutor:
             "SSL_CERT_FILE",
             "SSL_CERT_DIR",
             "REQUESTS_CA_BUNDLE",
+            "HTTPLIB2_CA_CERTS",
+            "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
             "LANG",
             "LC_ALL",
             "TOKEN_BROKER_URL",
@@ -15443,6 +15625,7 @@ class CommandExecutor:
                 _git_forced_config_environment(
                     (
                         *extra_config,
+                        *self.outbound_ca_config,
                         *self.forge_ca_config,
                         ("core.hooksPath", str(self.git_hooks_dir)),
                         *GIT_FORCED_CONFIG,
@@ -16165,6 +16348,11 @@ def api_relay_audit_subcommand(host: str, universe_domain: str) -> str:
     return LABEL_OTHER
 
 
+def api_relay_query_key(pair: str) -> str:
+    """The key of one `key=value` pair of a relayed query, decoded once."""
+    return urllib.parse.unquote_plus(pair.partition("=")[0])
+
+
 def strip_credential_query_keys(query: str) -> str:
     """The query with API_RELAY_STRIPPED_QUERY_KEYS removed and nothing else touched.
 
@@ -16176,7 +16364,7 @@ def strip_credential_query_keys(query: str) -> str:
     for pair in query.split("&"):
         if not pair:
             continue
-        key = urllib.parse.unquote_plus(pair.partition("=")[0])
+        key = api_relay_query_key(pair)
         if key in API_RELAY_STRIPPED_QUERY_KEYS:
             continue
         kept.append(pair)
@@ -19298,8 +19486,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         The second shape the broker speaks, beside the argv of `/v1/exec`. The
         caller is already authenticated and its role checked against
         ROUTE_ROLES by `_authenticated`; what happens here, in order, is the
-        normal-form check on the caller's text, the `api_policy` decision, the
-        upstream request with exactly the broker's two headers (and its own
+        normal-form check on the caller's text, the `api_policy` decision, for
+        a profile caller `profile_api_relay_refusal`, the upstream request with exactly the broker's two headers (and its own
         `Content-Type` on a read with a body), and the
         passthrough of the upstream's status, `Content-Type` and body (a 2xx body
         cut down by the route's projection, when it has one). Two
@@ -19389,12 +19577,35 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             if checked is None:
                 return
             forwarded_body, resource = checked
-            if resource:
-                # Before the upstream call, so each verdict of this request follows a
-                # line that names what the body reads: a read that fails after the
-                # check was still let through for that resource, and over the cap
-                # the upstream has served it.
-                LOGGER.info(API_RELAY_BODY_CHECKED_LOG, request_id, decision.rule_id, resource)
+        # A profile caller's read is held to its entries, to the project of its
+        # task, and to a target that is not excluded or held
+        # (profile_api_relay_refusal). Each other role passes.
+        profile_refusal = profile_api_relay_refusal(
+            principal, decision.rule_id, path, parts.query, resource, self.exclusions,
+        )
+        if profile_refusal is not None:
+            refused_rule, refused_message = profile_refusal
+            LOGGER.warning(
+                API_RELAY_PROFILE_REFUSED_LOG, request_id, refused_rule,
+                extra=audit(AUDIT_STATUS_BLOCKED, rule=refused_rule),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": API_RELAY_REFUSED_STATUS,
+                    "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                    "rule": refused_rule,
+                    "message": refused_message,
+                },
+            )
+            return
+        if resource:
+            # Before the upstream call, so each verdict of this request follows a
+            # line that names what the body reads: a read that fails after the
+            # check was still let through for that resource, and over the cap
+            # the upstream has served it. After the profile check: a read that
+            # it refuses was not let through.
+            LOGGER.info(API_RELAY_BODY_CHECKED_LOG, request_id, decision.rule_id, resource)
         if decision.rule_id == api_policy.GKE_CLUSTER_GET_RULE and (
             self.headers.get(GET_CREDENTIALS_CHECK_HEADER) or CALLER_ROLE_SHELL in LISTING_FILTERED_ROLES
         ):

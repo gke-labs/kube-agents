@@ -248,7 +248,7 @@ locals {
   # but that is not otherwise in scope: it is not among its own service
   # projects, and is named in scope.projects when its clusters are wanted, so
   # the rest of the allowlist would have no consumer there. It gets the lookup
-  # role alone, whether or not an exclude entry names it, for the reason the
+  # role alone (the networking audit reads a declared host it is handed with it), whether or not an exclude entry names it, for the reason the
   # scoping project is bound: an unreadable host freezes its selector.
   scope_lookup_only_hosts = toset([
     for host in local.scope_shared_vpc_hosts : host
