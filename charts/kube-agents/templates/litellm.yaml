@@ -468,6 +468,54 @@ spec:
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
+      {{- if include "kube-agents.outboundCABundle" . }}
+      initContainers:
+        # Writes the image's own CA bundle followed by the proxy's into one
+        # file, on a volume the gateway mounts read-only. Naming the proxy's
+        # bundle alone in SSL_CERT_FILE would replace the public roots, and
+        # the root filesystem is read-only. A missing bundle (the Secret is
+        # optional) leaves the public roots alone in the file and says so in
+        # this container's log; model calls through the proxy then fail on its
+        # certificate.
+        - name: outbound-ca-trust
+          image: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.litellm.image.repository "registry" (include "kube-agents.thirdPartyImageRegistry" .)) }}:{{ .Values.litellm.image.tag }}"
+          imagePullPolicy: {{ .Values.litellm.image.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              cat "$1" > "$3"
+              if [ -s "$2" ]; then
+                echo >> "$3"
+                cat "$2" >> "$3"
+              else
+                echo "outbound-ca-trust: $2 is missing or empty; trusting the public CAs only" >&2
+              fi
+            - outbound-ca-trust
+            - /etc/ssl/certs/ca-certificates.crt
+            - /etc/kube-agents/outbound-ca/ca.crt
+            - /etc/kube-agents/outbound-ca-trust/ca-bundle.pem
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 10m
+              memory: 32Mi
+          volumeMounts:
+            - name: outbound-ca
+              mountPath: /etc/kube-agents/outbound-ca
+              readOnly: true
+            - name: outbound-ca-trust
+              mountPath: /etc/kube-agents/outbound-ca-trust
+      {{- end }}
       containers:
         - name: litellm-container
           image: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.litellm.image.repository "registry" (include "kube-agents.thirdPartyImageRegistry" .)) }}:{{ .Values.litellm.image.tag }}"
@@ -496,6 +544,25 @@ spec:
             # See the pod securityContext above: the only writable directory.
             - name: HOME
               value: /tmp
+            {{- /* The outbound proxy (platformAgent.proxy): the model provider
+                   is reached through it, except an openai_compatible model
+                   server the chart reaches directly. The operator adds the
+                   proxy's egress rules to the litellm-policy it manages. */}}
+            {{- with include "kube-agents.litellmProxyEnv" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- if include "kube-agents.outboundCABundle" . }}
+            # The proxy's CA bundle (platformAgent.proxy.caBundleRef), beside
+            # the public roots: the one file the outbound-ca-trust init
+            # container writes. Both names, measured in this image: httpx,
+            # aiohttp and the completion calls read SSL_CERT_FILE, which the
+            # image itself sets to its own bundle; requests, which google-auth
+            # uses, reads REQUESTS_CA_BUNDLE only.
+            - name: SSL_CERT_FILE
+              value: /etc/kube-agents/outbound-ca-trust/ca-bundle.pem
+            - name: REQUESTS_CA_BUNDLE
+              value: /etc/kube-agents/outbound-ca-trust/ca-bundle.pem
+            {{- end }}
             # The master key general_settings.master_key reads, from the Secret
             # rendered above. Not optional when the chart generates it: the
             # Secret is in the same release, so a pod without it is a broken
@@ -710,6 +777,11 @@ spec:
             {{- end }}
             - name: tmp
               mountPath: /tmp
+            {{- if include "kube-agents.outboundCABundle" . }}
+            - name: outbound-ca-trust
+              mountPath: /etc/kube-agents/outbound-ca-trust
+              readOnly: true
+            {{- end }}
             {{- if $vertexCredentials.name }}
             - name: vertex-sa-vol
               mountPath: {{ $vertexCredentialsDir }}
@@ -740,6 +812,23 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 1Gi
+        {{- with include "kube-agents.outboundCABundle" . }}
+        {{- $outboundCA := fromJson . }}
+        # The proxy's CA bundle: the one named key, as ca.crt. Optional, so a
+        # missing Secret does not keep the gateway from starting.
+        - name: outbound-ca
+          secret:
+            secretName: {{ $outboundCA.name | quote }}
+            optional: true
+            # 0444: a CA bundle is public material, read-only for everyone.
+            defaultMode: 292
+            items:
+              - key: {{ $outboundCA.key | quote }}
+                path: ca.crt
+        - name: outbound-ca-trust
+          emptyDir:
+            sizeLimit: 8Mi
+        {{- end }}
         {{- if $vertexCredentials.name }}
         - name: vertex-sa-vol
           secret:

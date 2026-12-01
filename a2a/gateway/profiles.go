@@ -78,6 +78,9 @@ const (
 	// didn't let delegate again (wakeMayDelegate): it has no delegate tool,
 	// so one arriving anyway is refused.
 	noticeWakeNotGranted = "this turn reports what came back and wasn't let delegate again"
+	// noticeWakeToPlatform refuses a wake's delegation to platform: a wake
+	// delegates only to an agent profile.
+	noticeWakeToPlatform = "a turn that reports what came back hands work on only to an agent profile; a change still needed is for the person to ask for"
 	// The profile parent's chain and scope refusals (#5686). The chain and
 	// scope named are the parent's own.
 	noticeProfileCycle         = "%s is already working on this request above this task (%s), so it can't take it again"
@@ -121,6 +124,12 @@ const (
 	// noticeDelegationRoundsChildren follows noticeDelegationRounds when
 	// the rounds used minted children: they still report back.
 	noticeDelegationRoundsChildren = "; the tasks it started will still report back"
+	// noticeDelegationRoundBusy refuses a profile parent's request made
+	// with rounds left while its current round hasn't settled on the
+	// gateway (delegation.busy): an end still to send, or a child still
+	// routed. No "still report back" here: the worker has had an end for
+	// every entry by then, and drops a later one (#7547).
+	noticeDelegationRoundBusy = "this task's last round of delegated tasks hasn't finished on the gateway, so another round can't start yet"
 )
 
 // How noticeParamUndeclared and noticeParamMissing spell a profile's
@@ -145,16 +154,20 @@ const childResultCutNote = " … (cut; the child's full result is on its own tas
 const profileGrantDelegate = "dispatcher"
 
 // mintTaskCapability mints a task's root grant: against the resolved profile
-// for a profile route, and as mintCapability does for everything else.
-func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee string, route *profileRoute) (*capability.Ref, error) {
+// for a profile route, binding claims (runClaimsFor, the same value the
+// submission's authority block claims), and as mintCapability does for
+// everything else.
+func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee string, route *profileRoute, claims capability.RunClaims) (*capability.Ref, error) {
 	if route == nil {
 		return g.mintCapability(ctx, taskID, addressee)
 	}
 	ref, err := capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, capability.Entry{
-		Tier:     route.Tier,
-		Scope:    route.Scope,
-		Profile:  route.Profile,
-		Delegate: profileGrantDelegate,
+		Tier:        route.Tier,
+		Scope:       route.Scope,
+		Profile:     route.Profile,
+		Delegate:    profileGrantDelegate,
+		Requester:   claims.Requester,
+		Interactive: claims.Interactive,
 	})
 	if err != nil {
 		return nil, err

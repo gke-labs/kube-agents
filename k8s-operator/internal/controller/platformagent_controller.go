@@ -34,6 +34,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-logr/logr"
+	"github.com/nats-io/nats.go"
 	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -734,7 +735,7 @@ type PlatformAgentReconciler struct {
 	tiersUnreadable bool
 	// schedulesUnreadable is set when the AgentSchedule CRD is missing or the
 	// role can't read schedules (SetupWithManager): the built-in renderer
-	// then does nothing, rather than fail every pass.
+	// then reads and writes no schedule, rather than fail every pass.
 	schedulesUnreadable bool
 
 	// Recorder writes Events on the PlatformAgent. Nil records nothing, which
@@ -790,6 +791,12 @@ type PlatformAgentReconciler struct {
 	// busServerViews stands in for reading each bus server's /jsz
 	// (readA2ABusServerViews) in tests.
 	busServerViews func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet) ([]a2aBusServerView, error)
+	// busTopicsStateConn opens the bus connection used to append missing
+	// rendered subjects to TOPICS-STATE when the provision Job reports them
+	// missing (appendTopicsStateSubjects). Nil defaults to
+	// operatorTopicsStateConn, which dials the bus as the operator principal
+	// when operatorBusPrincipal() is configured.
+	busTopicsStateConn func(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (*nats.Conn, error)
 
 	// clusterImageVolumes caches the cluster-wide ImageVolume capability. Server
 	// version cannot change without an API server restart, so resolving it once
@@ -7143,6 +7150,9 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.APIReader == nil && mgr != nil {
 		r.APIReader = mgr.GetAPIReader()
 	}
+	if r.busTopicsStateConn == nil {
+		r.busTopicsStateConn = r.operatorTopicsStateConn
+	}
 
 	bld := ctrl.NewControllerManagedBy(mgr).
 		For(&agentv1alpha1.PlatformAgent{}).
@@ -7232,7 +7242,7 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// it. Registered only when the CRD is installed and the role reads
 	// schedules: an operator image ahead of its CRD or ClusterRole would
 	// otherwise never sync the informer, and the manager would stop. Without
-	// it the renderer does nothing (schedulesUnreadable).
+	// it the renderer reads and writes no schedule (schedulesUnreadable).
 	scheduleGVK := agentv1alpha1.GroupVersion.WithKind("AgentSchedule")
 	if denied := AgentScheduleAccessDenied(r.RBAC); len(denied) > 0 {
 		r.schedulesUnreadable = true

@@ -122,11 +122,20 @@ const (
 	envTeamsHomeChannel   = "A2A_TEAMS_HOME_CHANNEL"
 	envTeamsTenantID      = "A2A_TEAMS_TENANT_ID"
 	envTeamsAdaptiveCards = "A2A_TEAMS_ADAPTIVE_CARDS"
+	// envTeamsMessageMarks turns the marks on a person's message off when
+	// "false" (teams_reactions.go). No CRD field renders it yet, so the
+	// operator carries it from its own environment, as it does
+	// envTeamsAnswerFeedback.
+	envTeamsMessageMarks = "A2A_TEAMS_MESSAGE_MARKS"
 )
 
 // envSlackHomeChannel carries the Slack home channel's id the chat.notify
 // route posts to; the operator renders it from slack.homeChannel.
 const envSlackHomeChannel = "A2A_SLACK_HOME_CHANNEL"
+
+// envSessionRuntimeClass names the RuntimeClass every spawned session pod runs
+// under (Config.SessionRuntimeClass).
+const envSessionRuntimeClass = "A2A_SESSION_RUNTIME_CLASS"
 
 // EnvSlackTestUsers carries Config.SlackTestUsers, comma-separated; the
 // operator renders it from its own environment of the same name, never from
@@ -368,6 +377,10 @@ type Config struct {
 	// TeamsAdaptiveCards renders Teams replies as Adaptive Cards; off, they
 	// post as plain text. On unless the env says false.
 	TeamsAdaptiveCards bool
+	// TeamsMessageMarks draws the kind of ask, and a blocked or failed end,
+	// as the bot's reaction on the person's message. On unless the env says
+	// false.
+	TeamsMessageMarks bool
 	// SlackHomeChannel is the install's Slack home channel id ("C0123"),
 	// the one place a Slack chat.notify home post may land (notify.go). Empty
 	// leaves the route serving conversation requests only.
@@ -749,6 +762,12 @@ type Config struct {
 	// start and taking the whole chat surface down.
 	SessionHarnessRefused string
 
+	// SessionRuntimeClass is the RuntimeClass every spawned session pod runs
+	// under (A2A_SESSION_RUNTIME_CLASS, from the PlatformAgent's
+	// spec.harness.experimental.shellSandbox.runtimeClassName). Empty leaves
+	// spec.runtimeClassName unset so the pod runs on the node's default runtime.
+	SessionRuntimeClass string
+
 	// SessionServiceAccount is the ServiceAccount every session pod runs
 	// as, rendered by the operator as <agent>-a2a-session and passed here
 	// so the two cannot disagree. It carries no RBAC; its only purpose is
@@ -841,6 +860,16 @@ type Config struct {
 	// checked, and no configuration makes a refused verb run.
 	CapabilityOptional bool
 
+	// MintRunClaims (A2A_MINT_RUN_CLAIMS, "true" and nothing else) has the
+	// gateway mint the run claims (#4685, Track 7) on the profile tasks a
+	// verified human's turn starts (runClaimsFor): the requester on every one
+	// of them, and interactive on the turn's own root alone, the same values
+	// on the grant and on the submission's authority block. Off, the
+	// default, neither carries any, as before the claims. Nothing renders it
+	// yet: it is flipped only once every dispatcher and verifier an install
+	// can roll back to reads the claims, so an older reader never meets them.
+	MintRunClaims bool
+
 	// MaxSessions caps how many session pods run concurrently, gateway-wide
 	// (A2A_MAX_SESSIONS). "Delegate:" makes pod creation user-triggerable and
 	// threads are free, so the principal map bounds WHO can spawn and this
@@ -921,10 +950,11 @@ type Config struct {
 
 	// DelegationRoundsMax bounds how many delegate requests one profile
 	// task may make (A2A_DELEGATION_ROUNDS_MAX), each minted or refused
-	// using up one; a request past it is refused under delegation.rounds.
-	// With rounds left, a request while the last round's children still run
-	// is no new round and stays a busy ignore; with none left (the default
-	// of one) it is refused like any other. A profile task's delegateTargets part
+	// (but for a busy refusal) using up one; a request past it is refused
+	// under delegation.rounds. With rounds left, a request while the last
+	// round's children still run is no new round: it is refused as busy
+	// (delegation.busy) and uses none. With none left (the default of one)
+	// it is refused like any other. A profile task's delegateTargets part
 	// advertises it when over one.
 	//
 	// Zero means 1. New clamps it to 1 to lib.DelegateRoundsCeiling, and
@@ -1049,6 +1079,9 @@ func (c *Config) Elected() bool { return c.GatewayLease != "" }
 // A2ADoorArmed reports whether the A2A door is open.
 func (c *Config) A2ADoorArmed() bool { return c.A2ADoorListen != "" }
 
+// EnvMintRunClaims arms the run claims' mint (Config.MintRunClaims).
+const EnvMintRunClaims = "A2A_MINT_RUN_CLAIMS"
+
 // The values A2A_GATEWAY_BUS_AUTH takes.
 const (
 	BusAuthPassword = "password"
@@ -1060,20 +1093,21 @@ const (
 // FromEnv loads the config from the environment.
 func FromEnv() (*Config, error) {
 	cfg := &Config{
-		NATSURL:          os.Getenv("NATS_URL"),
-		NATSCAFile:       os.Getenv(lib.EnvNATSCAFile),
-		NATSCAConfigMap:  os.Getenv(EnvNATSCAConfigMap),
-		NATSUser:         os.Getenv("NATS_USER"),
-		NATSPassword:     os.Getenv("NATS_PASSWORD"),
-		DiscordToken:     os.Getenv("DISCORD_TOKEN"),
-		SlackBotToken:    pyStrip(os.Getenv("SLACK_BOT_TOKEN")),
-		SlackAppToken:    pyStrip(os.Getenv("SLACK_APP_TOKEN")),
-		PrincipalMapPath: envOr("A2A_PRINCIPAL_MAP", "/etc/a2a/principal-map"),
-		DefaultAddressee: envOr("A2A_DEFAULT_ADDRESSEE", "platform"),
-		SpawnSessions:    os.Getenv("A2A_SPAWN_SESSIONS") == "true",
-		Namespace:        envOr("POD_NAMESPACE", "kubeagents-system"),
-		WorkerImage:      envOr("A2A_WORKER_IMAGE", defaultWorkerRepository+":"+defaultWorkerTag),
-		SessionHarness:   os.Getenv(envSessionHarness),
+		NATSURL:             os.Getenv("NATS_URL"),
+		NATSCAFile:          os.Getenv(lib.EnvNATSCAFile),
+		NATSCAConfigMap:     os.Getenv(EnvNATSCAConfigMap),
+		NATSUser:            os.Getenv("NATS_USER"),
+		NATSPassword:        os.Getenv("NATS_PASSWORD"),
+		DiscordToken:        os.Getenv("DISCORD_TOKEN"),
+		SlackBotToken:       pyStrip(os.Getenv("SLACK_BOT_TOKEN")),
+		SlackAppToken:       pyStrip(os.Getenv("SLACK_APP_TOKEN")),
+		PrincipalMapPath:    envOr("A2A_PRINCIPAL_MAP", "/etc/a2a/principal-map"),
+		DefaultAddressee:    envOr("A2A_DEFAULT_ADDRESSEE", "platform"),
+		SpawnSessions:       os.Getenv("A2A_SPAWN_SESSIONS") == "true",
+		Namespace:           envOr("POD_NAMESPACE", "kubeagents-system"),
+		WorkerImage:         envOr("A2A_WORKER_IMAGE", defaultWorkerRepository+":"+defaultWorkerTag),
+		SessionHarness:      os.Getenv(envSessionHarness),
+		SessionRuntimeClass: strings.TrimSpace(os.Getenv(envSessionRuntimeClass)),
 
 		SessionServiceAccount:  os.Getenv("A2A_SESSION_SERVICE_ACCOUNT"),
 		StrictEventsWriter:     os.Getenv("A2A_STRICT_EVENTS_WRITER") == "true",
@@ -1130,6 +1164,7 @@ func FromEnv() (*Config, error) {
 	cfg.TeamsHomeChannel = strings.TrimSpace(os.Getenv(envTeamsHomeChannel))
 	cfg.TeamsTenantID = strings.TrimSpace(os.Getenv(envTeamsTenantID))
 	cfg.TeamsAdaptiveCards = strings.TrimSpace(os.Getenv(envTeamsAdaptiveCards)) != strconv.FormatBool(false)
+	cfg.TeamsMessageMarks = strings.TrimSpace(os.Getenv(envTeamsMessageMarks)) != strconv.FormatBool(false)
 	cfg.SlackHomeChannel = strings.TrimSpace(os.Getenv(envSlackHomeChannel))
 	cfg.SlackHomePolicy = strings.TrimSpace(os.Getenv(envSlackHomePolicy))
 	cfg.GchatHomePolicy = strings.TrimSpace(os.Getenv(envGchatHomePolicy))
@@ -1180,6 +1215,7 @@ func FromEnv() (*Config, error) {
 	cfg.InjectToken = strings.TrimSpace(os.Getenv("A2A_INJECT_TOKEN"))
 	cfg.InjectPrincipalMapPath = envOr("A2A_INJECT_PRINCIPAL_MAP", defaultInjectPrincipalMapPath)
 	cfg.InjectConfirm = os.Getenv("A2A_INJECT_CONFIRM") == "true"
+	cfg.MintRunClaims = os.Getenv(EnvMintRunClaims) == envTrue
 	if cfg.InjectConfirm && cfg.InjectListen == "" {
 		return nil, fmt.Errorf("A2A_INJECT_CONFIRM is set but the inject door is not armed (A2A_INJECT_LISTEN)")
 	}

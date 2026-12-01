@@ -125,7 +125,9 @@ Selected by `AGENT_TRANSPORT=inject`; unset, or `api`, is the agent API transpor
    during or after a stopped ask's opening turn (`bench/kube_agents_bench/stop_hook.py`). The adapter dedupes on the backend message id,
    bounded the way the Chat adapter bounds its seen set: a repeated `POST` with an id it has
    already accepted gets the answer the first one got, the record's task id or the same refusal,
-   and starts nothing. Because the id
+   and starts nothing. Across a gateway handover the session record answers it instead, through
+   a submission key over the conversation, the id, the intent, the profile and the text (#7456).
+   Because the id
    carries the run id, the dedupe is idempotence within one invocation's retries and never
    across invocations: a rerun of the same case and repetition mints a new run id, so a new key
    and a fresh session record, and the seen set never answers it with an earlier run's task.
@@ -348,7 +350,7 @@ transport. `tool_called` reads the trajectory, which on this path carries tool-c
 when the executor publishes `activity` artifacts and the door's probe carries them: the relay
 never posts `activity` to a conversation, so the harness reads the trace off the read route when
 the probe body carries an `activity` key (`[]` for a run that called nothing), maps each entry
-the bridge does not label with a card worker's session to a trajectory item in the api path's shape (plus the entry's `callId` as `call_id`, beside `args`, when it carries one), and writes one `a2a.activity` marker whenever the key
+the bridge does not label with a card worker's session to a trajectory item in the api path's shape (plus the entry's `callId` as `call_id`, beside `args`, when it carries one, and `origin: hermes-bridge` on an entry the bridge labels as the router's), and writes one `a2a.activity` marker whenever the key
 was present at all; a probe without the key leaves the record with no marker and no calls. Which
 executor publishes `activity`, and whether the door carries it, is each component's own to state
 (the payload spec reserves the artifact; `a2a/gateway/inject.go` defines the probe body); the

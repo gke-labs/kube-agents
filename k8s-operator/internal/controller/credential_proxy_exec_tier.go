@@ -164,6 +164,7 @@ var credentialProxyExecTierEnvDropped = map[string]bool{
 	"TOKEN_BROKER_URL":              true,
 	execTierDroppedMinterEnv:        true,
 	"GOOGLE_CHAT_PROJECT_ID":        true,
+	googleChatServiceAccountEnvVar:  true,
 	"GOOGLE_CHAT_SUBSCRIPTION_NAME": true,
 	// The audit-report store's address, token file and profiles
 	// (audit_report_store.go): the store routes are the stateful broker's.
@@ -314,7 +315,11 @@ func credentialProxyExecTierLimitBytes(size string) string {
 //   - no Secret: no Secret-backed volume (forge credentials and CA bundles
 //     included) and no env read from one (chat, Teams and plugin credentials),
 //     dropped by source rather than by name so a Secret the broker gains later
-//     does not reach N exec pods; and no forge, relay or workspace settings;
+//     does not reach N exec pods; and no forge, relay or workspace settings.
+//     The one Secret volume kept, by name, is the outbound proxy's CA bundle
+//     (outboundCAVolumeName): it holds public certificates, the exec pod
+//     keeps the proxy variables, and a brokered command sent through a proxy
+//     that re-signs HTTPS fails on the certificate without it;
 //   - no github-token-minter token, which is projected rather than a Secret.
 func buildCredentialProxyExecTierDeployment(agent *agentv1alpha1.PlatformAgent, broker *appsv1.Deployment) *appsv1.Deployment {
 	dep := broker.DeepCopy()
@@ -349,7 +354,7 @@ func buildCredentialProxyExecTierDeployment(agent *agentv1alpha1.PlatformAgent, 
 	// commands and never calls the store.
 	dropped := map[string]bool{brokerMinterVolume: true, auditReportStoreTokenVolume: true}
 	for _, v := range dep.Spec.Template.Spec.Volumes {
-		if volumeHoldsSecret(v) {
+		if volumeHoldsSecret(v) && v.Name != outboundCAVolumeName {
 			dropped[v.Name] = true
 		}
 	}

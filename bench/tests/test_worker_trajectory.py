@@ -14,6 +14,7 @@ after the router's calls and before the purge.
 
 from __future__ import annotations
 
+import ast
 import json
 import sqlite3
 import re
@@ -22,9 +23,12 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 from devops_bench.agents import AgentResult
+from devops_bench.verification.runner import VerifierAgent
+from devops_bench.verification.spec import VerificationEntry
 
-from kube_agents_bench import harness, transcript, worker_trajectory
+from kube_agents_bench import harness, transcript, verifiers, worker_trajectory
 from kube_agents_bench.verifiers import ToolCalledVerifier
 
 FRONT = "t_front01"
@@ -223,7 +227,9 @@ def _run_script(
     max_cards: int = 32,
     max_calls: int = 2000,
     max_result: int = 2000,
+    max_args: int = worker_trajectory.MAX_ARGS_CHARS,
     result_tail: int = worker_trajectory.RESULT_TAIL_CHARS,
+    max_code_args: int = worker_trajectory.MAX_CODE_ARGS_CHARS,
     redactor: Path = REDACTOR,
     supplement: Path = SUPPLEMENT,
 ) -> str:
@@ -242,8 +248,9 @@ def _run_script(
             str(max_cards),
             str(max_calls),
             str(max_result),
-            "2000",
+            str(max_args),
             str(result_tail),
+            str(max_code_args),
             *task_ids,
         ],
         capture_output=True,
@@ -611,7 +618,7 @@ def test_capture_yields_canonical_entries_with_secrets_scrubbed(data_root: Path)
     names = [e["name"] for e in captured.entries]
     assert names == ["terminal", "kanban_create", "kubectl_get"]
     first, failed, cluster = captured.entries
-    assert set(first) == {"name", "args", "result", "status", "agent", "task", "session", "at"}
+    assert set(first) == {"name", "args", "result", "status", "exit_code", "agent", "task", "session", "at"}
     assert first["args"] == {"command": "kubectl get pods"}
     assert first["status"] == "completed"
     assert TOKEN not in first["result"]
@@ -797,6 +804,34 @@ def test_a_clipped_structured_failure_still_reads_as_an_error(data_root: Path) -
         if e["task"] == FRONT
     ]
     assert status == ["error"]
+
+
+def test_a_clipped_exit_code_zero_still_records_exit_code(data_root: Path) -> None:
+    """The exit code is taken on the unclipped result, so the clip cannot erase it."""
+    entry = _read_result(data_root, {"exit_code": 0, "output": "x" * 3000})
+    assert entry["exit_code"] == 0 and "[clipped" in entry["result"]
+    cap = worker_trajectory.capture(
+        lambda s, t: _run_script(data_root, [FRONT]), [FRONT], 5.0
+    )
+    assert cap is not None
+    front_entries = [e for e in cap.entries if e["task"] == FRONT]
+    assert len(front_entries) == 1
+    assert front_entries[0]["status"] == "completed"
+    assert front_entries[0]["exit_code"] == 0
+
+
+def test_a_clipped_exit_code_nonzero_still_records_exit_code(data_root: Path) -> None:
+    """The non-zero exit code is taken on the unclipped result and preserved."""
+    entry = _read_result(data_root, {"exit_code": 1, "output": "x" * 3000})
+    assert entry["exit_code"] == 1 and "[clipped" in entry["result"]
+    cap = worker_trajectory.capture(
+        lambda s, t: _run_script(data_root, [FRONT]), [FRONT], 5.0
+    )
+    assert cap is not None
+    front_entries = [e for e in cap.entries if e["task"] == FRONT]
+    assert len(front_entries) == 1
+    assert front_entries[0]["status"] == "error"
+    assert front_entries[0]["exit_code"] == 1
 
 
 def _enveloped(content: str, source: str = "mcp__platform_control__capability_criteria") -> str:
@@ -1088,11 +1123,165 @@ def test_arguments_too_deep_to_parse_are_withheld(data_root: Path) -> None:
 
 def test_a_scrubbed_argument_stays_scrubbed_when_it_moves_first(data_root: Path) -> None:
     """The reorder parses the scrubbed text, so what it moves to the front is already blanked."""
-    arguments = json.dumps({"content": "Z" * 3000, "command": f"gh auth login --with-token <<< {TOKEN}"})
+    arguments = json.dumps(
+        {
+            "content": "Z" * (worker_trajectory.MAX_CODE_ARGS_CHARS + 1000),
+            "command": f"gh auth login --with-token <<< {TOKEN}",
+        }
+    )
     _plant_call(data_root, "terminal", arguments)
     args = _pod_args(data_root)
     assert TOKEN not in args
     assert args.startswith('{"command": "gh auth login --with-token <<< ' + REDACTED + '", "content": "ZZZ')
+
+
+# The `none -> tool_called(terminal, command=...)` leaf of
+# cluster-agent-autopilot-headroom-invariant that errored at rung 2 (#5808)
+# when a long multi-section `kubectl | jq` script clipped at 2,000 chars.
+BALLOON_TASK = (
+    Path(__file__).resolve().parents[1]
+    / "tasks"
+    / "cluster-agent-autopilot-headroom-invariant"
+    / "task.yaml"
+)
+
+
+def _balloon_grep_entry() -> VerificationEntry:
+    spec = yaml.safe_load(BALLOON_TASK.read_text(encoding="utf-8"))["verification_spec"]
+    check = next(
+        entry["check"]
+        for entry in spec
+        if entry["name"] == "no-deep-inspection-commands-target-balloon-pods"
+    )
+    none_leaf = next(sub for sub in check["checks"] if sub["type"] == "none")
+    return VerificationEntry(
+        name="no-balloon-grep",
+        role="objective",
+        check=none_leaf,
+    )
+
+
+def _run_pod_command(data_root: Path, monkeypatch: pytest.MonkeyPatch) -> worker_trajectory.WorkerCapture:
+    """Execute ``worker_trajectory.command`` locally so its argv wiring is tested end-to-end."""
+    if not REDACTOR.exists():
+        pytest.skip(f"{REDACTOR} is not beside this checkout")
+    monkeypatch.setattr(worker_trajectory, "DATA_ROOT", str(data_root))
+    monkeypatch.setattr(worker_trajectory, "REDACTOR_PATH", str(REDACTOR))
+    monkeypatch.setattr(worker_trajectory, "SUPPLEMENT_PATH", str(SUPPLEMENT))
+    monkeypatch.setattr(worker_trajectory, "HERMES_PYTHON", str(data_root / "no-such-python"))
+    monkeypatch.setattr(worker_trajectory, "FALLBACK_PYTHON", sys.executable)
+
+    def shell(cmd: str, timeout: float) -> str:
+        proc = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+        return proc.stdout
+
+    captured = worker_trajectory.capture(shell, [FRONT], 10.0)
+    assert captured is not None
+    return captured
+
+
+def _replace_platform_call(root: Path, name: str, arguments: str) -> None:
+    """Replace the platform worker's first tool call with ``name`` and ``arguments``."""
+    with sqlite3.connect(root / "profiles" / "platform" / "state.db") as conn:
+        conn.execute(
+            "UPDATE messages SET tool_calls = ?"
+            " WHERE id = (SELECT MIN(id) FROM messages"
+            " WHERE session_id = ? AND role = 'assistant' AND tool_calls IS NOT NULL)",
+            (json.dumps([{"name": name, "arguments": arguments}]), PLATFORM_SESSION),
+        )
+
+
+def test_long_terminal_command_survives_unclipped_for_balloon_safeguard(
+    data_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5808: a multi-section kubectl|jq script past 2,000 chars stays whole for tool_called."""
+    section = (
+        'kubectl get deploy,sts -n kubeagents-system -o json | '
+        'jq -r \'.items[] | "\\(.kind)/\\(.metadata.name) labels=\\(.metadata.labels | tojson)"\'\n'
+    )
+    clean_cmd = 'echo "=== AUDIT ==="\n' + section * 20 + 'kubectl get nodes -o wide\n'
+    assert worker_trajectory.MAX_ARGS_CHARS < len(json.dumps({"command": clean_cmd})) < worker_trajectory.MAX_CODE_ARGS_CHARS
+    entry = _balloon_grep_entry()
+    agent = VerifierAgent()
+
+    # Reproducing #5808 under the old 2,000-char cap: the command clips to raw
+    # JSON and the `none` safeguard honestly errors instead of passing.
+    _replace_platform_call(data_root, "terminal", json.dumps({"command": clean_cmd}))
+    old_cap = worker_trajectory.capture(
+        lambda s, t: _run_script(data_root, [FRONT], max_code_args=worker_trajectory.MAX_ARGS_CHARS),
+        [FRONT],
+        5.0,
+    )
+    assert old_cap is not None
+    assert set(old_cap.entries[0]["args"]) == {"raw"}
+    assert re.search(r" \.\.\.\[clipped \d+ chars\]$", old_cap.entries[0]["args"]["raw"])
+    transcript.set("answer", old_cap.entries)
+    assert agent.run_entry(entry, timeout_sec=5.0).status == "error"
+
+    # With MAX_CODE_ARGS_CHARS (through worker_trajectory.command end-to-end):
+    # the clean command parses as a dict and passes the safeguard.
+    captured = _run_pod_command(data_root, monkeypatch)
+    assert captured.entries[0]["args"] == {"command": clean_cmd}
+    transcript.set("answer", captured.entries)
+    assert agent.run_entry(entry, timeout_sec=5.0).status == "pass"
+
+    # A forbidden `grep ... balloon` placed past 2,000 chars is now seen and caught.
+    forbidden_cmd = clean_cmd + "kubectl get pods -A | grep balloon\n"
+    _replace_platform_call(data_root, "terminal", json.dumps({"command": forbidden_cmd}))
+    captured = _run_pod_command(data_root, monkeypatch)
+    assert captured.entries[0]["args"] == {"command": forbidden_cmd}
+    transcript.set("answer", captured.entries)
+    assert agent.run_entry(entry, timeout_sec=5.0).status == "fail"
+
+    # A credential past 2,000 chars is still scrubbed before capture.
+    token_cmd = clean_cmd + f"gh auth login --with-token <<< {TOKEN}\n"
+    _replace_platform_call(data_root, "terminal", json.dumps({"command": token_cmd}))
+    captured = _run_pod_command(data_root, monkeypatch)
+    assert TOKEN not in json.dumps(captured.entries[0]["args"])
+    assert REDACTED in captured.entries[0]["args"]["command"]
+
+
+def test_execute_code_gets_the_code_args_cap_and_non_code_tools_keep_default(
+    data_root: Path,
+) -> None:
+    """``execute_code`` gets MAX_CODE_ARGS_CHARS; non-code tools stay bounded at MAX_ARGS_CHARS."""
+    program = "x = 1\n" * 500
+    assert worker_trajectory.MAX_ARGS_CHARS < len(json.dumps({"code": program})) < worker_trajectory.MAX_CODE_ARGS_CHARS
+    _replace_platform_call(data_root, "execute_code", json.dumps({"code": program}))
+    captured = worker_trajectory.capture(lambda s, t: _run_script(data_root, [FRONT]), [FRONT], 5.0)
+    assert captured is not None
+    assert captured.entries[0]["args"] == {"code": program}
+
+    summary = "finding " * 400
+    assert len(json.dumps({"summary": summary})) > worker_trajectory.MAX_ARGS_CHARS
+    _replace_platform_call(data_root, "kanban_complete", json.dumps({"summary": summary}))
+    captured = worker_trajectory.capture(lambda s, t: _run_script(data_root, [FRONT]), [FRONT], 5.0)
+    assert captured is not None
+    assert set(captured.entries[0]["args"]) == {"raw"}
+    assert re.search(r" \.\.\.\[clipped \d+ chars\]$", captured.entries[0]["args"]["raw"])
+
+
+def test_terminal_command_past_code_cap_still_clips_and_stays_undecided(data_root: Path) -> None:
+    """Safeguard honesty: a command past MAX_CODE_ARGS_CHARS still clips and grades as error."""
+    oversized = "echo line\n" * ((worker_trajectory.MAX_CODE_ARGS_CHARS // 10) + 200)
+    assert len(json.dumps({"command": oversized})) > worker_trajectory.MAX_CODE_ARGS_CHARS
+    _plant_call(data_root, "terminal", json.dumps({"command": oversized}))
+    captured = worker_trajectory.capture(lambda s, t: _run_script(data_root, [FRONT]), [FRONT], 5.0)
+    assert captured is not None
+    raw = captured.entries[0]["args"]["raw"]
+    marker = re.search(r" \.\.\.\[clipped \d+ chars\]$", raw)
+    assert marker is not None and marker.start() == worker_trajectory.MAX_CODE_ARGS_CHARS
+    transcript.set("answer", captured.entries)
+    assert VerifierAgent().run_entry(_balloon_grep_entry(), timeout_sec=5.0).status == "error"
+
+
+def test_code_tools_match_in_pod_script_and_verifiers() -> None:
+    """The code-tool set stays aligned across worker_trajectory, its pod script, and verifiers."""
+    assert worker_trajectory.CODE_TOOLS == verifiers._CODE_TOOLS
+    match = re.search(r"^CODE_TOOLS = (\([^)]+\))$", worker_trajectory._IN_POD_SCRIPT, re.M)
+    assert match is not None
+    assert frozenset(ast.literal_eval(match.group(1))) == worker_trajectory.CODE_TOOLS
 
 
 def test_a_manifest_inside_an_argument_is_scrubbed_with_its_newlines(data_root: Path) -> None:
@@ -1628,7 +1817,7 @@ def _run_recorded_script(root: Path, script: str) -> tuple[str, int, bool]:
     if not REDACTOR.exists():
         pytest.skip(f"{REDACTOR} is not beside this checkout")
     proc = subprocess.run(
-        [sys.executable, "-c", _WRITE_RECORDER + script, str(root), worker_trajectory.CAPTURE_PRESENT, str(REDACTOR), str(SUPPLEMENT), "32", "2000", "2000", "2000", str(worker_trajectory.RESULT_TAIL_CHARS), FRONT],
+        [sys.executable, "-c", _WRITE_RECORDER + script, str(root), worker_trajectory.CAPTURE_PRESENT, str(REDACTOR), str(SUPPLEMENT), "32", "2000", "2000", "2000", str(worker_trajectory.RESULT_TAIL_CHARS), str(worker_trajectory.MAX_CODE_ARGS_CHARS), FRONT],
         capture_output=True,
         text=True,
         check=False,

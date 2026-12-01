@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/nats-io/nats.go"
@@ -27,6 +28,44 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 	"github.com/gke-labs/kube-agents/a2a/lib/taskguard"
+)
+
+// activityVerbMinBytes, activityVerbMaxBytes and activityWordMaxBytes bound
+// the program and subcommand words extracted into a Bash tool call's activity
+// title (bytes, matching the ASCII-only character checks in lowerVerb and
+// bareWord).
+const (
+	activityVerbMinBytes = 2
+	activityVerbMaxBytes = 20
+	activityWordMaxBytes = 32
+)
+
+// activityFileNameMaxBytes bounds the file name an activity title carries,
+// clip mark included; a longer one is cut on a rune boundary and ends in
+// activityFileNameClipMark. The title is one line in a chat card or console
+// step, and a name that long is a path the model made up, not one a reader
+// needs whole.
+const (
+	activityFileNameMaxBytes = 80
+	activityFileNameClipMark = "…"
+)
+
+var (
+	// activityCallID is the shape of a call id the activity entry carries. The
+	// id is the harness's (ADK's "adk-<uuid>", Claude Code's "toolu_..."), not
+	// the model's, but it rides on a published artifact, so anything outside a
+	// short token alphabet is left off rather than scrubbed: the entry then has
+	// no callId, as from a harness that gives none.
+	activityCallID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+	// simpleAssignment is a leading NAME=value word with nothing a shell would
+	// treat specially in the value.
+	simpleAssignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:@%+,-]*$`)
+
+	// verbCLIs are the programs whose first argument is a verb worth a title
+	// (kubectl get, git status). Any other program's next word could be data, so
+	// its title is the program alone.
+	verbCLIs = map[string]bool{"kubectl": true, "gcloud": true, "git": true, "helm": true, "gh": true, "terraform": true, "docker": true, "kustomize": true}
 )
 
 // Config is the adapter's contract with its pod: everything here arrives as
@@ -133,9 +172,19 @@ type Config struct {
 	// Claude Code, the harness every argv below is built for.
 	Driver Driver
 	// PersonaMCP are the persona's MCP servers, for a harness that takes
-	// them in-process (core-agent): each turn's are built from these (and,
-	// once #6789 lands, the delegate server when the turn may delegate).
+	// them in-process (core-agent): each turn's are built from these, with
+	// DelegateMCP's server after them on a session turn that may delegate.
 	PersonaMCP []persona.MCPServer
+	// DelegateMCP is the delegate server for a harness that takes its MCP
+	// servers in the stdin envelope (core-agent): a turn that may delegate
+	// gets it with that turn's socket and delegateTargets part in its env
+	// (turnDelegateServer), its gate rule (withDelegateGrant) and
+	// DelegateInstructions, all three or none. Nil for any other harness and
+	// for a pod with the tool off.
+	DelegateMCP *persona.MCPServer
+	// DelegateInstructions are the system-prompt lines that tell the model of
+	// the delegate tool, added only on a turn that gets DelegateMCP.
+	DelegateInstructions []string
 	// HarnessCommand is the full argv of the harness. Tests point it at a
 	// stub; the pod default is the native binary with the stream-json flags.
 	HarnessCommand []string
@@ -487,6 +536,10 @@ type adapter struct {
 	costSeen       float64
 	costKnown      bool
 	resumedSession bool
+	// reportFramed is the key (framedReports.key) of the pushed report this
+	// task framed into its opening prompt, "" when it framed none, handed
+	// to the session loop on the outcome.
+	reportFramed string
 
 	// delegateWidth is how many children one delegate call from this turn
 	// may ask for, as the gateway advertised it on the submission's
@@ -766,6 +819,10 @@ type turnPlan struct {
 	// instead, is why it can't run: the task is rejected and nothing runs.
 	script        *scriptRun
 	scriptRefusal string
+	// framed is the pushed reports already in the harness session this run
+	// resumes (runSessionLoop); nil, as on a pod's first run or a profile
+	// task, is none.
+	framed *framedReports
 }
 
 // turnOutcome is one task's run, as the session loop needs it: the terminal
@@ -788,6 +845,10 @@ type turnOutcome struct {
 	costKnown bool
 	// task is the task this outcome is for, set by the session loop.
 	task string
+	// reportFramed is the key of the pushed report the run framed into its
+	// opening prompt, "" for none: the session loop notes it as in the
+	// session once the harness reported one (framedReports).
+	reportFramed string
 	// podBroken is a turn refused after working and before its harness ran,
 	// for a reason in the pod's own state (the per-turn socket, the user
 	// settings file, the listener, the harness binary), or a later process
@@ -906,8 +967,9 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		return done(Result{State: state}, err)
 	}
 	// The kind is the ask's words, as the bridge reads them: the message's
-	// own text, before any primer.
+	// own text, before any report or primer.
 	a.askKind = askkind.Kind(prompt)
+	prompt = a.withPushedReport(origin, prompt, plan.framed)
 	prompt = withPrimer(plan.primer, prompt)
 
 	// The live in-subject consumer opens positioned just after the
@@ -976,10 +1038,22 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 
 	// A harness that takes its MCP servers in-process gets this turn's in its
 	// envelope, built from source here each turn so nothing an earlier turn
-	// added carries over. The delegate server joins later (#6789); nil now.
-	// The turn's driver stays local: a reused pod's next turn, or a wake,
-	// starts again from the pod's.
-	drv = turnDriver(drv, cfg.PersonaMCP, nil)
+	// added carries over: the persona's, then, on a turn that may delegate,
+	// the delegate server at this turn's socket with its targets, with its
+	// gate rule and the instruction that names the tool, all three together
+	// (a wake, or a pod with the tool off, gets none). The turn's driver
+	// stays local: a reused pod's next turn, or a wake, starts again from the
+	// pod's.
+	ds := turnDelegateServer(cfg.DelegateMCP, delegate, socket, origin)
+	drv = turnDriver(drv, cfg.PersonaMCP, ds)
+	if ds != nil {
+		if drv, err = withDelegateGrant(drv, ds); err != nil {
+			state := lib.StateFailed
+			ferr := a.finalize(state, "reason: delegate-grant-failed - "+err.Error(), "")
+			return broken(Result{State: state}, ferr)
+		}
+		drv = withTurnInstructions(drv, cfg.DelegateInstructions)
+	}
 
 	if delegate {
 		// The agents this turn's requester may delegate to, as the gateway
@@ -1085,7 +1159,7 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 	res, err := a.supervise(ctx, proc, steerCh, cancelCh, delegateCh, respawn)
 	// A later process that couldn't be prepared or started is the pod's
 	// fault, as it is before the first process: the pod ends (podBroken).
-	return turnOutcome{res: res, err: err, launched: true, harnessSession: a.harnessSession, turnCommitted: a.turnCommitted, podBroken: a.respawnRefused}
+	return turnOutcome{res: res, err: err, launched: true, harnessSession: a.harnessSession, turnCommitted: a.turnCommitted, podBroken: a.respawnRefused, reportFramed: a.reportFramed}
 }
 
 // respawner is a one-turn-per-process driver's next process: prepare runs
@@ -1810,7 +1884,7 @@ func (a *adapter) publishActivity(ctx context.Context, ev Event) {
 	}
 	fields := map[string]any{
 		"tool":  ev.Tool,
-		"title": a.scrub(activityTitle(ev.Tool, ev.Input)),
+		"title": a.scrub(activityTitleScrubbed(ev.Tool, ev.Input, a.scrub)),
 	}
 	if activityCallID.MatchString(ev.CallID) {
 		fields["callId"] = ev.CallID
@@ -2694,6 +2768,55 @@ func promptFromOrigin(origin *lib.Envelope) string {
 	return textFromParts(m.Parts)
 }
 
+// withPushedReport puts the report a reply is under ahead of the reply,
+// framed as untrusted data (lib.FrameReport), when the submission carries
+// one: the gateway attaches a pushedReport part to a human turn under a
+// report its notify route posted into the conversation, on every route.
+// The hermes-bridge frames the same part the same way (attachPushedReport);
+// this executor has no session-kv lookup to fall back on, so a turn without
+// the part, or with one the gateway would not have written
+// (lib.PushedReportOf: no text, text past lib.PushedReportTextCap, a bad
+// task id, or a second part), runs on the person's words alone, and the
+// malformed part is logged. The cap is the part's own: a longer report
+// never reaches the model, since PushedReportOf refuses it.
+//
+// The opening prompt only, as on the bridge: a steer is a correction to a
+// turn that already has the report, and the gateway attaches the part to a
+// submission alone, never to a steer. Not limited to session pods: the
+// gateway writes the part on human turns alone, so a profile task does not
+// carry one, and a part that did reach one would be framed as untrusted all
+// the same.
+//
+// The gateway attaches a session-routed thread's report to every opening
+// turn there, and a reused pod's harness resumes the session that already
+// holds the report it framed before: one in framed (the reports framed into
+// the session this run resumes) is not framed again, and the turn runs on
+// the person's words. A fresh pod has none, so its first turn frames it.
+func (a *adapter) withPushedReport(origin *lib.Envelope, prompt string, framed *framedReports) string {
+	var m lib.Message
+	if err := json.Unmarshal(origin.Payload, &m); err != nil {
+		return prompt
+	}
+	report, found, err := lib.PushedReportOf(m.Parts)
+	if err != nil {
+		a.log.Warn("pushedReport part ignored; the turn runs without the report it answers", "task", a.taskID, "err", err)
+		return prompt
+	}
+	if !found {
+		return prompt
+	}
+	key := framedReportKey(report)
+	if framed.has(key) {
+		a.log.Debug("pushed report already in the resumed session; not framed again",
+			"task", a.taskID, "reportTask", report.TaskID, "bytes", len(report.Text))
+		return prompt
+	}
+	a.reportFramed = key
+	a.log.Info("pushed report attached from the gateway's relay",
+		"task", a.taskID, "reportTask", report.TaskID, "bytes", len(report.Text))
+	return lib.FrameReport(report.Text, prompt)
+}
+
 func textFromParts(parts []lib.Part) string {
 	var texts []string
 	for _, p := range parts {
@@ -2747,17 +2870,36 @@ func chunkString(s string, size int) []string {
 }
 
 // activityTitle is a tool call's title for the activity artifact, with none
-// of its arguments: a shell command's program and subcommand, a file tool's
-// file name, otherwise the tool's name. It goes through the scrub's shape
-// rules here, and the caller scrubs it again with the task's seen values, so
-// a seen value that looks like a bare word is redacted too.
+// of its arguments: a shell command's program and subcommand, a single-file
+// tool's file name, otherwise the tool's name. Claude Code's tools and
+// core-agent's get the same rules under their own names (Bash and bash, Read
+// and read_file); a tool whose argument is a pattern or a list, such as
+// Glob, Grep, glob or grep, keeps its name alone. It goes through the
+// scrub's shape rules here, and the caller scrubs it again with the task's
+// seen values, so a seen value that looks like a bare word is redacted too.
 func activityTitle(tool string, input json.RawMessage) string {
+	return activityTitleScrubbed(tool, input, answerscrub.ScrubInline)
+}
+
+// activityTitleScrubbed is activityTitle with the file name scrubbed by
+// scrub before it is clipped: the adapter passes its own scrub, which also
+// redacts the values the task has seen, so a clip can't cut one of those in
+// two and leave its head for the title's later scrub to miss.
+func activityTitleScrubbed(tool string, input json.RawMessage, scrub func(string) string) string {
 	var args map[string]any
 	_ = json.Unmarshal(input, &args)
 	str := func(k string) string { v, _ := args[k].(string); return strings.TrimSpace(v) }
 	title := tool
+	file := func(path string) {
+		if path == "" {
+			return
+		}
+		if name := activityFileName(filepath.Base(path), scrub); name != "" {
+			title = tool + " " + name
+		}
+	}
 	switch tool {
-	case "Bash":
+	case "Bash", "bash":
 		if bin, sub := leadingCommand(str("command")); bin != "" {
 			title = strings.TrimSpace(tool + " " + bin + " " + sub)
 		}
@@ -2766,19 +2908,46 @@ func activityTitle(tool string, input json.RawMessage) string {
 		if path == "" {
 			path = str("notebook_path")
 		}
-		if path != "" {
-			title = tool + " " + filepath.Base(path)
-		}
+		file(path)
+	case "read_file", "write_file", "edit_file", "view_file_outline", "stat":
+		// core-agent's single-file tools, which name their file "path".
+		file(str("path"))
 	}
 	return answerscrub.ScrubInline(title)
 }
 
-// activityCallID is the shape of a call id the activity entry carries. The
-// id is the harness's (ADK's "adk-<uuid>", Claude Code's "toolu_..."), not
-// the model's, but it rides on a published artifact, so anything outside a
-// short token alphabet is left off rather than scrubbed: the entry then has
-// no callId, as from a harness that gives none.
-var activityCallID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+// activityFileName is a file's base name as an activity title carries it:
+// scrubbed by scrub as it came, then every run of whitespace (line breaks
+// and tabs included) as one space, trimmed, and other non-printing characters
+// (escape sequences, bidirectional overrides, zero-width characters, U+FFFD)
+// dropped, scrubbed again, and clipped to activityFileNameMaxBytes on a rune
+// boundary. The first scrub sees the name with its whitespace, which some
+// shapes and a seen value may hold; the second sees a value a dropped
+// character split, joined back. Both come before the clip, so a cut can't
+// leave part of a secret, by its shape or one the task has seen, that a
+// later scrub no longer recognises. Empty when nothing printable is left.
+func activityFileName(base string, scrub func(string) string) string {
+	name := strings.Map(func(r rune) rune {
+		switch {
+		case r == utf8.RuneError:
+			return -1
+		case unicode.IsSpace(r):
+			return ' '
+		case !unicode.IsPrint(r):
+			return -1
+		}
+		return r
+	}, scrub(base))
+	name = scrub(strings.Join(strings.Fields(name), " "))
+	if len(name) <= activityFileNameMaxBytes {
+		return name
+	}
+	cut := activityFileNameMaxBytes - len(activityFileNameClipMark)
+	for cut > 0 && !utf8.RuneStart(name[cut]) {
+		cut--
+	}
+	return name[:cut] + activityFileNameClipMark
+}
 
 // leadingCommand is a shell command's program (its base name) and, when the
 // next word isn't a flag, an assignment or a quoted or path-like value, its
@@ -2810,18 +2979,11 @@ func leadingCommand(cmd string) (bin, sub string) {
 	return bin, sub
 }
 
-// simpleAssignment is a leading NAME=value word with nothing a shell would
-// treat specially in the value.
-var simpleAssignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:@%+,-]*$`)
-
-// verbCLIs are the programs whose first argument is a verb worth a title
-// (kubectl get, git status). Any other program's next word could be data, so
-// its title is the program alone.
-var verbCLIs = map[string]bool{"kubectl": true, "gcloud": true, "git": true, "helm": true, "gh": true, "terraform": true, "docker": true, "kustomize": true}
-
-// lowerVerb reports whether w is a lowercase verb: a-z and '-', 2 to 20 bytes.
+// lowerVerb reports whether w is a lowercase verb: a-z and '-', not starting
+// or ending with '-', between activityVerbMinBytes and activityVerbMaxBytes
+// long. A flag (such as -n or --all-namespaces) is rejected.
 func lowerVerb(w string) bool {
-	if len(w) < 2 || len(w) > 20 {
+	if len(w) < activityVerbMinBytes || len(w) > activityVerbMaxBytes || w[0] == '-' || w[len(w)-1] == '-' {
 		return false
 	}
 	for _, r := range w {
@@ -2834,9 +2996,10 @@ func lowerVerb(w string) bool {
 
 // bareWord reports whether w looks like a command or subcommand name:
 // letters, digits, '-', '_' and '.', not starting with '-' or '.', at most
-// 32 bytes. A flag, an assignment, a path, a URL or a quoted value isn't.
+// activityWordMaxBytes long. A flag, an assignment, a path, a URL or a quoted
+// value isn't.
 func bareWord(w string) bool {
-	if w == "" || len(w) > 32 || w[0] == '-' || w[0] == '.' {
+	if w == "" || len(w) > activityWordMaxBytes || w[0] == '-' || w[0] == '.' {
 		return false
 	}
 	for _, r := range w {

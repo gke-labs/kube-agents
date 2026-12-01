@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).parent.absolute()))
 
 import cron_catch_up_policy as ccp  # noqa: E402
 import cron_idle_policy as cip  # noqa: E402
+import cron_suspend_policy as csp  # noqa: E402
 import profile_cron_tick as pct  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[3]
@@ -875,6 +876,7 @@ class ThroughMainCase(unittest.TestCase):
             (cip.THROTTLE_DAYS_ENV, None),
             (cip.HIBERNATE_DAYS_ENV, None),
             (cip.TIMEZONE_ENV, None),  # the slots below are UTC instants
+            (csp.SETTING_ENV, None),
         ):
             self._patch_env(key, value)
         stub = self.tmp / "hermes"
@@ -1146,6 +1148,65 @@ class CatchUpPolicyThroughMainTest(ThroughMainCase):
         self.assertEqual(code, 0)
         self.assertIn("cron catch-up policy skipped: RuntimeError: torn state", out)
         self.assertIn("ticked 5 due job(s)", out)
+
+
+class SuspendPolicyThroughMainTest(ThroughMainCase):
+    """An on-demand run of a suspended job reaches Hermes once; the job is then off again."""
+
+    SLOT = "2026-08-07T06:20:00+00:00"
+
+    def setUp(self):
+        super().setUp()
+        image = self.tmp / "image-jobs.json"
+        image.write_text(json.dumps({"jobs": [job("compliance-audit")]}), encoding="utf-8")
+        self._patch(csp, "IMAGE_ROSTER", image)
+        self._patch_env(csp.SETTING_ENV, json.dumps({"suspendAll": True, "overrides": {}}))
+
+    def test_the_marked_job_is_ticked_and_goes_off_once_its_run_is_over(self):
+        mark = (self.now - timedelta(seconds=20)).isoformat()
+        self.write(self.prompt("compliance-audit", "20 6 * * *", self.now, self.now - timedelta(days=1)))
+        marked = self.jobs()["compliance-audit"]
+        marked.update(next_run_at=mark, manual_run_at=mark)
+        self.write(marked)
+
+        code, out = self.run_main()
+        self.assertEqual((code, out), (0, "platform: ticked 1 due job(s) — compliance-audit\n"))
+        self.assertTrue(self.jobs()["compliance-audit"]["enabled"])
+
+        # Hermes ran it: the mark is gone and the schedule is back on its slot.
+        ran = self.jobs()["compliance-audit"]
+        del ran["manual_run_at"]
+        ran.update(next_run_at=self.SLOT, last_run_at=self.now.isoformat(), fire_claim=None)
+        self.write(ran)
+        self.now += timedelta(minutes=1)
+        code, out = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertIn("platform: suspended compliance-audit again", out)
+        self.assertEqual(self.jobs()["compliance-audit"], {**ran, "enabled": False})
+
+        # Its slot comes and nothing is ticked.
+        self.now = datetime.fromisoformat(self.SLOT) + timedelta(seconds=30)
+        self.assertEqual(self.run_main(), (0, ""))
+        self.assertEqual(len(self.invocations()), 1)
+
+    def test_no_setting_leaves_the_enabled_job_on_its_schedule(self):
+        self._patch_env(csp.SETTING_ENV, None)
+        self.write(self.prompt("compliance-audit", "20 6 * * *", datetime.fromisoformat(self.SLOT), self.now))
+        before = self.store.read_text()
+        self.assertEqual(self.run_main(), (0, ""))
+        self.assertEqual(self.store.read_text(), before)
+
+    def test_a_policy_fault_is_one_line_and_the_tick_goes_on(self):
+        self.write(self.script("stall-watch", "*/30 * * * *", self.now))
+
+        def explode(home, now):
+            raise RuntimeError("torn store")
+
+        self._patch(csp, "apply", explode)
+        code, out = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertIn("cron suspend policy skipped: RuntimeError: torn store", out)
+        self.assertIn("ticked 1 due job(s) — stall-watch", out)
 
 
 class _FrozenClock:

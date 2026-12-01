@@ -618,6 +618,71 @@ class EventsTest(unittest.TestCase):
         self.assertEqual(report["warning_events"], [])
         self.assertEqual(report["node_warning_events"]["count"], 1)
 
+    def test_node_disk_pressure_and_log_rotation_events_are_surfaced_in_warning_events(self):
+        disk_pressure = event("n1", "NodeHasDiskPressure", 3, namespace="default", kind="Node")
+        disk_pressure["message"] = "Node n1 status is now: NodeHasDiskPressure"
+        rotate_stall = event("n2", "KubeletWarning", 2, namespace="default", kind="Node")
+        rotate_stall["message"] = "Failed to rotate log for container api: no space left on device"
+        routine = event("n3", "KubeletStart", 5, namespace="default", kind="Node")
+        report = triage(events=[disk_pressure, rotate_stall, routine])
+        by_object = {r["object"]: r for r in report["warning_events"]}
+        self.assertEqual(set(by_object), {"Node/n1", "Node/n2"})
+        self.assertEqual(by_object["Node/n1"]["state"], "-")
+        self.assertEqual(by_object["Node/n2"]["state"], "-")
+        self.assertIn("Failed to rotate log for container", by_object["Node/n2"]["message"])
+        self.assertEqual(report["node_warning_events"]["count"], 1)
+        self.assertEqual(report["node_warning_events"]["reasons"], {"KubeletStart": 1})
+
+    def test_node_disk_pressure_marker_survives_truncation_and_newer_same_reason_overwrite(self):
+        long_prefix = (
+            "failed to garbage collect container "
+            + ("a" * 64)
+            + " under /var/lib/containerd/io.containerd.runtime.v2.task/k8s.io/"
+            + ("b" * 32)
+            + ": "
+        )
+        self.assertGreater(len(long_prefix), workload_triage.EVENT_MESSAGE_CHARS)
+        truncated_marker = event("n1", "ContainerGCFailed", 2, namespace="default", kind="Node")
+        truncated_marker["message"] = long_prefix + "no space left on device"
+
+        older_with_marker = event("n2", "ContainerGCFailed", 10, namespace="default", kind="Node")
+        older_with_marker["message"] = "failed to rotate log for container api: disk full"
+        newer_without_marker = event("n2", "ContainerGCFailed", 1, namespace="default", kind="Node")
+        newer_without_marker["message"] = "container gc failed: context deadline exceeded"
+
+        # Reverse arrival order: newer markerless event arrives before older marker event.
+        newer_first = event("n4", "ContainerGCFailed", 1, namespace="default", kind="Node")
+        newer_first["message"] = "container gc failed: context deadline exceeded"
+        older_second = event("n4", "ContainerGCFailed", 10, namespace="default", kind="Node")
+        older_second["message"] = "Failed to rotate log for container worker: no space left on device"
+
+        routine = event("n3", "ContainerGCFailed", 3, namespace="default", kind="Node")
+        routine["message"] = "container gc failed: transient rpc timeout"
+
+        report = triage(
+            events=[truncated_marker, older_with_marker, newer_without_marker, newer_first, older_second, routine]
+        )
+        by_object = {r["object"]: r for r in report["warning_events"]}
+        self.assertEqual(set(by_object), {"Node/n1", "Node/n2", "Node/n4"})
+        self.assertNotIn("disk_pressure", by_object["Node/n1"])
+        # Truncated message keeps the matched marker visible within EVENT_MESSAGE_CHARS
+        # so workload-triage-scan step 2 can route it to pod-crashloop-oom step 3b.
+        self.assertLessEqual(len(by_object["Node/n1"]["message"]), workload_triage.EVENT_MESSAGE_CHARS)
+        self.assertIn("no space left on device", by_object["Node/n1"]["message"].lower())
+        # Newer markerless same-reason event updates count and last_seen without
+        # clobbering the disk-pressure marker in the displayed message (in either arrival order).
+        self.assertEqual(by_object["Node/n2"]["count"], 2)
+        self.assertEqual(by_object["Node/n2"]["last_seen"], "1m ago")
+        self.assertIn("failed to rotate log for container", by_object["Node/n2"]["message"].lower())
+        self.assertEqual(by_object["Node/n4"]["count"], 2)
+        self.assertEqual(by_object["Node/n4"]["last_seen"], "1m ago")
+        self.assertIn("failed to rotate log for container", by_object["Node/n4"]["message"].lower())
+        rendered = workload_triage.render_text(report)
+        self.assertIn("no space left on device", rendered.lower())
+        self.assertIn("failed to rotate log for container", rendered.lower())
+        self.assertEqual(report["node_warning_events"]["count"], 1)
+        self.assertEqual(report["node_warning_events"]["reasons"], {"ContainerGCFailed": 1})
+
     def test_warning_events_carry_current_object_state_and_render_state_column(self):
         evicted_old = pod("evicted-old", phase="Failed", ready=False, age=600)
         evicted_old["status"]["reason"] = "Evicted"
