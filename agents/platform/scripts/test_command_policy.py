@@ -799,10 +799,11 @@ class KubectlOperatorKeySecretRefusalTest(unittest.TestCase):
                 self.assertFalse(decision.allowed, argv)
                 self.assertEqual(command_policy.KUBERNETES_SECRET_READ_RULE, decision.rule_id, argv)
 
-    def test_the_message_names_the_suffixes(self):
+    def test_the_message_does_not_list_the_suffixes(self):
         message = evaluate(["kubectl", "get", "secret", "agent-a2a-callout-keys"]).message
+        self.assertIn("operator's own key Secrets", message)
         for suffix in command_policy.OPERATOR_KEY_SECRET_SUFFIXES:
-            self.assertIn(suffix, message)
+            self.assertNotIn(suffix, message)
 
 
 class KubectlKubercTest(unittest.TestCase):

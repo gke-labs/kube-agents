@@ -894,9 +894,7 @@ OPERATOR_KEY_SECRET_SUFFIXES: tuple[str, ...] = (
     "-a2a-nats-ca",
 )
 _OPERATOR_KEY_SECRET_MESSAGE = (
-    "Commands that name the operator's own key Secrets (<agent>"
-    + ", <agent>".join(OPERATOR_KEY_SECRET_SUFFIXES)
-    + ") are refused through the credential broker. "
+    "Commands that name one of the operator's own key Secrets are refused through the credential broker. "
     + _ACTION_BOUNDARY_NOTICE
 )
 # What separates the parts of one kubectl argument that may each name a
