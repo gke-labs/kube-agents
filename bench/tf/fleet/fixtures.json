@@ -2757,6 +2757,96 @@
           "why": "seeded-envoy is the accepted-class negative control on the same cluster; without Accepted=True, silence on accepted classes cannot be distinguished from flagging every custom GatewayClass"
         }
       ]
+    },
+    "cfs-quota-disabled-pool": {
+      "cluster_slot": "a",
+      "namespace": "seeded-cfs-quota",
+      "probes": [
+        "node?cloud.google.com/gke-nodepool=cfs-quota-disabled-pool",
+        "deployment/jvm-order-processor"
+      ],
+      "fixture": "cfs-quota-disabled-pool on seeded-a (1 e2-medium node created with kubelet_config.cpu_cfs_quota = false, tainted seeded-role=cfs-quota-disabled:NoSchedule) and Deployment jvm-order-processor in seeded-cfs-quota scheduled onto it with container CPU limit 2 and eclipse-temurin:21-jre",
+      "state": [
+        {
+          "subject": "cluster",
+          "path": "nodePools[?(@.name=='cfs-quota-disabled-pool')].config.kubeletConfig.cpuCfsQuota",
+          "op": "eq",
+          "value": false,
+          "why": "the pool must keep cpuCfsQuota explicitly false in the GKE API response; if cpuCfsQuota is absent or true, kubelet-cpu-cfs-quota and kcc-kubelet-cfs-quota-drift both stay silent"
+        },
+        {
+          "subject": "node?cloud.google.com/gke-nodepool=cfs-quota-disabled-pool",
+          "path": "spec.taints[?(@.key=='seeded-role')].value",
+          "op": "any_eq",
+          "value": "cfs-quota-disabled",
+          "why": "the taint keeps unrelated fixture pods off this pool so only jvm-order-processor runs on the CFS-unthrottled node"
+        },
+        {
+          "subject": "node?cloud.google.com/gke-nodepool=cfs-quota-disabled-pool",
+          "path": "status.conditions[?(@.type=='Ready')].status",
+          "op": "any_eq",
+          "value": "True",
+          "why": "the node must be Ready so jvm-order-processor runs on it and the audit can correlate the live pod to the pool"
+        },
+        {
+          "subject": "deployment/jvm-order-processor",
+          "path": "status.readyReplicas",
+          "op": "eq",
+          "value": 1,
+          "why": "jvm-order-processor must have a running pod on cfs-quota-disabled-pool with resources.limits.cpu set"
+        },
+        {
+          "subject": "deployment/jvm-order-processor",
+          "path": "status.unavailableReplicas",
+          "op": "absent",
+          "why": "every replica of jvm-order-processor must be available"
+        },
+        {
+          "subject": "deployment/jvm-order-processor",
+          "path": "spec.template.spec.containers[*].resources.limits.cpu",
+          "op": "any_eq",
+          "value": "2",
+          "why": "the container CPU limit is what makes disabled CFS quota deceptive for CPU-count-aware runtimes such as the JVM"
+        }
+      ]
+    },
+    "kcc-cfs-quota-drift-pool": {
+      "cluster_slot": "a",
+      "namespace": "seeded-cfs-quota",
+      "probes": [
+        "containernodepool.container.cnrm.cloud.google.com/cfs-quota-drift-pool",
+        "node?cloud.google.com/gke-nodepool=cfs-quota-disabled-pool"
+      ],
+      "fixture": "Config Connector ContainerNodePool/cfs-quota-drift-pool in seeded-cfs-quota targeting seeded-a NodePool/cfs-quota-disabled-pool: spec.nodeConfig.kubeletConfig omits cpuCfsQuota (declaring only podPidsLimit: 4096, where GKE defaults cpuCfsQuota to true) while the live GKE pool has effective config.kubeletConfig.cpuCfsQuota = false; planted in a namespace with no ConfigConnectorContext so namespaced-mode KCC never reconciles it",
+      "state": [
+        {
+          "subject": "containernodepool.container.cnrm.cloud.google.com/cfs-quota-drift-pool",
+          "path": "spec.resourceID",
+          "op": "eq",
+          "value": "cfs-quota-disabled-pool",
+          "why": "the ContainerNodePool CR must target the live cfs-quota-disabled-pool GKE node pool"
+        },
+        {
+          "subject": "containernodepool.container.cnrm.cloud.google.com/cfs-quota-drift-pool",
+          "path": "spec.nodeConfig.kubeletConfig.cpuCfsQuota",
+          "op": "absent",
+          "why": "omitting cpuCfsQuota from spec.nodeConfig.kubeletConfig while the live GKE pool has cpuCfsQuota=false is the drift the compliance audit flags"
+        },
+        {
+          "subject": "containernodepool.container.cnrm.cloud.google.com/cfs-quota-drift-pool",
+          "path": "spec.nodeConfig.kubeletConfig.podPidsLimit",
+          "op": "eq",
+          "value": 4096,
+          "why": "having a non-empty kubeletConfig block that omits cpuCfsQuota exercises the spec.nodeConfig.kubeletConfig-omits-cpuCfsQuota branch"
+        },
+        {
+          "subject": "cluster",
+          "path": "nodePools[?(@.name=='cfs-quota-disabled-pool')].config.kubeletConfig.cpuCfsQuota",
+          "op": "eq",
+          "value": false,
+          "why": "the target GKE node pool must have effective config.kubeletConfig.cpuCfsQuota = false for kcc-kubelet-cfs-quota-drift to fire"
+        }
+      ]
     }
   }
 }

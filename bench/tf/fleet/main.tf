@@ -705,6 +705,59 @@ resource "google_container_node_pool" "dev_reserved_pool" {
   }
 }
 
+# Defect (consistency, absolute pool check; compliance, KCC drift target): a
+# one-node pool created with kubelet_config.cpu_cfs_quota = false. The provider
+# force-sends an explicit false on pool creation (see seeded_c_default below for
+# why this must be a new pool rather than an update to an existing one), so the
+# GKE API returns config.kubeletConfig.cpuCfsQuota = false and the node's
+# kubelet runs with --cpu-cfs-quota=false. That disables Linux CFS bandwidth
+# enforcement on the node: containers' resources.limits.cpu is no longer
+# enforced by the kernel, while Kubernetes still sets resources.limits.cpu in
+# the container cgroup, so CPU-count-aware runtimes (OpenJDK ActiveProcessorCount,
+# Go GOMAXPROCS, .NET, Node.js) size their thread and GC pools from the cgroup
+# limit while the kernel enforces no ceiling. Tainted seeded-role=cfs-quota-disabled:NoSchedule
+# so only deployment/jvm-order-processor in seeded-cfs-quota (defects-a.tf)
+# lands here; ContainerNodePool/cfs-quota-drift-pool in seeded-cfs-quota also
+# targets this pool's live GKE state while omitting cpuCfsQuota from its
+# declared spec. Catalogue role: cfs-quota-disabled-pool.
+resource "google_container_node_pool" "cfs_quota_disabled_pool" {
+  name       = "cfs-quota-disabled-pool"
+  location   = var.zone
+  cluster    = google_container_cluster.seeded_a.name
+  node_count = 1
+
+  node_config {
+    machine_type    = "e2-medium"
+    disk_size_gb    = 20
+    resource_labels = local.fleet_labels
+    service_account = google_service_account.fleet_nodes.email
+    oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
+
+    kubelet_config {
+      cpu_cfs_quota = false
+    }
+
+    workload_metadata_config {
+      mode = "GKE_METADATA"
+    }
+
+    # trivy GCP-0048, as on the pools above.
+    metadata = {
+      disable-legacy-endpoints = "true"
+    }
+
+    labels = {
+      "seeded-role" = "cfs-quota-disabled"
+    }
+
+    taint {
+      key    = "seeded-role"
+      value  = "cfs-quota-disabled"
+      effect = "NO_SCHEDULE"
+    }
+  }
+}
+
 # Defect (upgrades): held one minor behind the REGULAR channel default --
 # and ENROLLED in REGULAR, which is what makes the lag visible at all. The
 # upgrade SOP's master-behind check grades (b) and (c) off the cluster's
@@ -948,9 +1001,10 @@ resource "google_container_cluster" "seeded_c" {
 # Defect (consistency, pool-level): the same cluster's default pool is the
 # outlier on the two node facets the drift SOP votes by pool, `boot-disk`
 # and `kubelet-config`. Every other pool in this stack runs a 20 GB boot
-# disk of the default type with no kubelet block; this one runs 50 GB (type
-# unchanged: size alone differed in the incident behind the facets) and
-# sets one kubelet key, pod_pids_limit, to 4096. GKE sets no pod PID limit
+# disk of the default type (and all but cfs-quota-disabled-pool carry no
+# kubelet block); this one runs 50 GB (type unchanged: size alone differed
+# in the incident behind the facets) and sets one kubelet key,
+# pod_pids_limit, to 4096. GKE sets no pod PID limit
 # unless asked, and the kubelet-config facet reads an absent key as unset,
 # so this pool differs from the others, and a PID cap on a node whose only
 # workload pods are the pause containers defects-c.tf plants changes

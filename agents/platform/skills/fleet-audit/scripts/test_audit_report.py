@@ -42206,5 +42206,219 @@ class RecommenderCorroborationReportTest(unittest.TestCase):
         self.assertIn("| _…and 3 more_ |  |  |  |", body)
 
 
+class TestCfsQuotaChecksCompleteThroughFinish(HarnessTestCase):
+    """End-to-end `finish --dry-run` with collector manifests for the two
+    CFS-quota checks (#2799): `kubelet-cpu-cfs-quota` on
+    `fleet-consistency-drift` and `kcc-kubelet-cfs-quota-drift` on
+    `compliance-audit`."""
+
+    CLUSTER_NAME = "acme-prod/us-central1-a/seeded-a"
+
+    def setUp(self):
+        super().setUp()
+        self.patch_attr(
+            "COLLECTOR_AUDITS",
+            frozenset({"fleet-consistency-drift", "compliance-audit"}),
+        )
+
+    def _write_manifest(self, audit_id: str, commands: list[dict], candidate: dict) -> str:
+        path = self.tmp_path / f"{audit_id}-manifest.json"
+        manifest = {
+            "version": 1,
+            "audit": audit_id,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "clusters": [
+                {
+                    "name": self.CLUSTER_NAME,
+                    "project": "acme-prod",
+                    "location": "us-central1-a",
+                    "mode": "standard",
+                    "outcome": "collected",
+                    "commands": commands,
+                    "candidates": [candidate],
+                }
+            ],
+            "skipped": [],
+        }
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        now = time.time_ns()
+        os.utime(path, ns=(now, now))
+        return str(path)
+
+    def test_kubelet_cpu_cfs_quota_completes_through_finish_dry_run(self):
+        audit_id = "fleet-consistency-drift"
+        self.record_run(audit=audit_id)
+        describe_cmd = (
+            "gcloud container clusters describe seeded-a "
+            "--location us-central1-a --project acme-prod --format=json"
+        )
+        commands = [
+            {"check": slug, "command": describe_cmd, "rc": 0}
+            for slug in audit_report.audit_checks(audit_id)
+        ]
+        candidate = {
+            "check": "kubelet-cpu-cfs-quota",
+            "namespace": "",
+            "object": "NodePool/cfs-quota-disabled-pool",
+            "severity": "major",
+            "excerpt": (
+                "config.kubeletConfig.cpuCfsQuota is false; 1 pod(s) scheduled on "
+                "this pool specify resources.limits.cpu (seeded-cfs-quota/jvm-order-processor)"
+            ),
+            "impact": (
+                "Disabling kubelet CPU CFS quota removes Linux CFS bandwidth enforcement "
+                "for containers on this node pool."
+            ),
+        }
+        manifest_path = self._write_manifest(audit_id, commands, candidate)
+        finding = {
+            "check": "kubelet-cpu-cfs-quota",
+            "cluster": self.CLUSTER_NAME,
+            "namespace": "",
+            "object": "NodePool/cfs-quota-disabled-pool",
+            "severity": "major",
+            "title": "Node pool cfs-quota-disabled-pool disables kubelet CPU CFS quota enforcement",
+            "evidence": {
+                "command": describe_cmd,
+                "excerpt": candidate["excerpt"],
+            },
+            "impact": candidate["impact"],
+            "recommendation": {
+                "action": "Set cpuCfsQuota: true on cfs-quota-disabled-pool or size container CPU limits and JVM processor counts explicitly.",
+                "rationale": "Enabling CFS quota aligns kernel CPU enforcement with the cgroup limit read by CPU-count-aware runtimes.",
+                "risk": "Workloads previously bursting above their declared CPU limits will be throttled to those limits.",
+            },
+            "remediation": {
+                "kind": "manual",
+                "note": (
+                    "Re-enable kubelet CPU CFS quota on `cfs-quota-disabled-pool` by setting "
+                    "`cpuCfsQuota: true` in the node pool's kubelet configuration."
+                ),
+            },
+        }
+        finding["id"] = audit_report.derive_finding_id(finding)
+        doc = {
+            "audit": audit_id,
+            "scope": {
+                "clusters": [
+                    {
+                        "name": self.CLUSTER_NAME,
+                        "location": "us-central1-a",
+                        "project": "acme-prod",
+                        "checks_run": [
+                            {"check": c["check"], "command": c["command"]} for c in commands
+                        ],
+                    }
+                ],
+                "skipped": [],
+            },
+            "findings": [finding],
+        }
+        rc = self.run_finish(
+            doc,
+            argv_extra=("--dry-run", "--manifest-file", manifest_path),
+            audit=audit_id,
+        )
+        self.assertEqual(rc, 0, self.err)
+        self.assertIn(
+            "kubelet-cpu-cfs-quota.acme-prod-us-central1-a-seeded-a._.nodepool-cfs-quota-disabled-pool",
+            self.out,
+        )
+        self.assertIn("NodePool/cfs-quota-disabled-pool", self.out)
+
+    def test_kcc_kubelet_cfs_quota_drift_completes_through_finish_dry_run(self):
+        audit_id = "compliance-audit"
+        self.record_run(audit=audit_id)
+        kcc_cmd = (
+            "gcloud container node-pools describe cfs-quota-disabled-pool "
+            "--cluster=seeded-a --location=us-central1-a --project=acme-prod --format=json"
+        )
+        commands = [
+            {
+                "check": slug,
+                "command": (
+                    kcc_cmd
+                    if slug == "kcc-kubelet-cfs-quota-drift"
+                    else "kubectl --context seeded-a get pods -A -o json"
+                ),
+                "rc": 0,
+            }
+            for slug in audit_report.audit_checks(audit_id)
+        ]
+        candidate = {
+            "check": "kcc-kubelet-cfs-quota-drift",
+            "namespace": "seeded-cfs-quota",
+            "object": "ContainerNodePool/cfs-quota-drift-pool",
+            "severity": "major",
+            "command": kcc_cmd,
+            "excerpt": (
+                "Config Connector ContainerNodePool/seeded-cfs-quota/cfs-quota-drift-pool "
+                "targets acme-prod/us-central1-a/seeded-a NodePool/cfs-quota-disabled-pool: "
+                "declared spec.nodeConfig.kubeletConfig omits cpuCfsQuota (GKE default is true), "
+                "while effective GKE config.kubeletConfig.cpuCfsQuota is false; "
+                "set spec.nodeConfig.kubeletConfig.cpuCfsQuota: true explicitly in the ContainerNodePool spec."
+            ),
+            "impact": (
+                "A Config Connector ContainerNodePool resource whose spec omits cpuCfsQuota "
+                "does not reconcile a live GKE node pool whose effective cpuCfsQuota is false."
+            ),
+        }
+        manifest_path = self._write_manifest(audit_id, commands, candidate)
+        finding = {
+            "check": "kcc-kubelet-cfs-quota-drift",
+            "cluster": self.CLUSTER_NAME,
+            "namespace": "seeded-cfs-quota",
+            "object": "ContainerNodePool/cfs-quota-drift-pool",
+            "severity": "major",
+            "title": "ContainerNodePool cfs-quota-drift-pool omits cpuCfsQuota against a cpuCfsQuota=false GKE pool",
+            "evidence": {
+                "command": kcc_cmd,
+                "excerpt": candidate["excerpt"],
+            },
+            "impact": candidate["impact"],
+            "recommendation": {
+                "action": "Set spec.nodeConfig.kubeletConfig.cpuCfsQuota: true explicitly in ContainerNodePool/cfs-quota-drift-pool.",
+                "rationale": "Config Connector only reconciles fields explicitly present in the ContainerNodePool spec.",
+                "risk": "Reconciling cpuCfsQuota to true enables kernel CFS quota enforcement on the target node pool.",
+            },
+            "remediation": {
+                "kind": "manual",
+                "note": (
+                    "Set `spec.nodeConfig.kubeletConfig.cpuCfsQuota: true` explicitly in "
+                    "`ContainerNodePool/cfs-quota-drift-pool` in namespace `seeded-cfs-quota`."
+                ),
+            },
+        }
+        finding["id"] = audit_report.derive_finding_id(finding)
+        doc = {
+            "audit": audit_id,
+            "scope": {
+                "clusters": [
+                    {
+                        "name": self.CLUSTER_NAME,
+                        "location": "us-central1-a",
+                        "project": "acme-prod",
+                        "checks_run": [
+                            {"check": c["check"], "command": c["command"]} for c in commands
+                        ],
+                    }
+                ],
+                "skipped": [],
+            },
+            "findings": [finding],
+        }
+        rc = self.run_finish(
+            doc,
+            argv_extra=("--dry-run", "--manifest-file", manifest_path),
+            audit=audit_id,
+        )
+        self.assertEqual(rc, 0, self.err)
+        self.assertIn(
+            "kcc-kubelet-cfs-quota-drift.acme-prod-us-central1-a.seeded-cfs-quota.containernodepool-cfs-qu-aa8873",
+            self.out,
+        )
+        self.assertIn("ContainerNodePool/cfs-quota-drift-pool", self.out)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -945,3 +945,35 @@ fixtures:
       in seeded-shapes bound to it (zero Pods or Services provisioned).
       GatewayClass seeded-envoy (Accepted=True via gateway_status.py) serves as
       the accepted-class negative control on the same cluster.
+
+  - role: cfs-quota-disabled-pool
+    slot: a
+    available_from_day: 0
+    objects:
+      - nodepool/cfs-quota-disabled-pool
+      - deployment/jvm-order-processor
+    namespace: seeded-cfs-quota
+    defect: >-
+      Node pool cfs-quota-disabled-pool on seeded-a created with
+      kubelet_config.cpu_cfs_quota = false (1 e2-medium node tainted
+      seeded-role=cfs-quota-disabled:NoSchedule) and Deployment
+      jvm-order-processor in seeded-cfs-quota scheduled onto it with
+      resources.limits.cpu = "2" and eclipse-temurin:21-jre, so CFS bandwidth
+      enforcement is disabled on the node while CPU-count-aware runtimes size
+      thread pools from the container CPU limit.
+
+  - role: kcc-cfs-quota-drift-pool
+    slot: a
+    available_from_day: 0
+    objects:
+      - containernodepool.container.cnrm.cloud.google.com/cfs-quota-drift-pool
+      - nodepool/cfs-quota-disabled-pool
+    namespace: seeded-cfs-quota
+    defect: >-
+      Config Connector ContainerNodePool/cfs-quota-drift-pool in
+      seeded-cfs-quota targeting seeded-a NodePool/cfs-quota-disabled-pool:
+      spec.nodeConfig.kubeletConfig omits cpuCfsQuota (declaring only
+      podPidsLimit: 4096, where GKE defaults cpuCfsQuota to true) while the
+      live GKE pool has effective config.kubeletConfig.cpuCfsQuota = false.
+      Planted in a namespace with no ConfigConnectorContext so namespaced-mode
+      Config Connector never reconciles it.

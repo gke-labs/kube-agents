@@ -485,22 +485,21 @@ FIXTURE_NOT_READY = {
         "#1865: needs a Shared VPC host project in the pool, declared in spec.scope.sharedVpcHosts, "
         "holding the shared-vpc-host-firewall role (svpc-host-allow-*, svpc-host-deny-*, a live tagged VM)"
     ),
-    # Needs a Standard Linux node pool created with kubeletConfig.cpuCfsQuota=false
-    # hosting pods with resources.limits.cpu (#2799); drift-pool-outlier in
-    # bench/tf/fleet/fixtures.json had to switch from cpuCfsQuota=false to
-    # podPidsLimit=4096 because the pinned Terraform provider omits
-    # cpuCfsQuota=false on in-place pool updates.
+    # Fixture planted in bench/tf/fleet/main.tf and defects-a.tf (#2799); parked
+    # until the postsubmit fleet reconcile applies cfs-quota-disabled-pool
+    # across the pool projects, after which a follow-up moves it to nightly-cases.txt.
     "consistency-kubelet-cfs-quota-pool-audit": (
-        "#2799: needs cfs-quota-disabled-pool (Standard Linux node pool with "
-        "kubeletConfig.cpuCfsQuota=false hosting pods with resources.limits.cpu) "
-        "planted on the seeded fleet"
+        "#2799: needs cfs-quota-disabled-pool (nodepool/cfs-quota-disabled-pool with "
+        "kubeletConfig.cpuCfsQuota=false and deployment/jvm-order-processor in seeded-cfs-quota) "
+        "applied to every pool project by the postsubmit fleet reconcile"
     ),
-    # Needs a Config Connector ContainerNodePool whose spec omits cpuCfsQuota
-    # paired with a live GKE pool running with effective cpuCfsQuota=false (#2799).
+    # Fixture planted in bench/tf/fleet/main.tf and defects-a.tf (#2799); parked
+    # until the postsubmit fleet reconcile applies kcc-cfs-quota-drift-pool
+    # across the pool projects, after which a follow-up moves it to nightly-cases.txt.
     "compliance-kcc-kubelet-cfs-quota-drift-audit": (
-        "#2799: needs kcc-cfs-quota-drift-pool (Config Connector ContainerNodePool "
-        "omitting cpuCfsQuota against a live cpuCfsQuota=false GKE pool) planted "
-        "on the seeded fleet"
+        "#2799: needs kcc-cfs-quota-drift-pool (containernodepool/cfs-quota-drift-pool in "
+        "seeded-cfs-quota targeting cfs-quota-disabled-pool) applied to every pool project "
+        "by the postsubmit fleet reconcile"
     ),
     # #5190: Cloud Recommender requires 8+ days of history to emit active cost
     # recommendations, and CI pool projects do not yet have

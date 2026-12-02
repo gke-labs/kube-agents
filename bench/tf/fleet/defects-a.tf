@@ -1646,6 +1646,7 @@ resource "kubernetes_network_policy_v1" "default_deny" {
     scaled_zero = kubernetes_namespace_v1.seeded_scaled_zero.metadata[0].name
     cpu_cycle   = kubernetes_namespace_v1.seeded_cpu_cycle.metadata[0].name
     reservation = kubernetes_namespace_v1.seeded_reservation.metadata[0].name
+    cfs_quota   = kubernetes_namespace_v1.seeded_cfs_quota.metadata[0].name
     # seeded-intent gets none on purpose: its missing policy is the compliance
     # SOP's 2.6 posture the pool repository's declared-intent note covers, the
     # way the same note covers notification-relay's missing budget.
@@ -3175,4 +3176,123 @@ resource "terraform_data" "scaled_zero_status" {
   lifecycle {
     replace_triggered_by = [kubernetes_manifest.scaled_zero_gateway_class, kubernetes_manifest.scaled_zero_gateway, kubernetes_manifest.scaled_zero_route]
   }
+}
+
+# Defect (consistency, absolute pool check; compliance, KCC drift): a namespace
+# for cfs-quota-disabled-pool's workload and Config Connector manifest.
+#
+# In seeded-cfs-quota:
+#  - deployment/jvm-order-processor schedules onto cfs-quota-disabled-pool
+#    (main.tf) with a container CPU limit (`limits.cpu = "2"`) and an OpenJDK
+#    runtime (`eclipse-temurin:21-jre`). Because the pool was created with
+#    kubelet_config.cpu_cfs_quota = false, Linux CFS bandwidth enforcement is
+#    off on the node while Kubernetes still populates resources.limits.cpu in
+#    the container cgroup, so CPU-count-aware runtimes size thread and GC pools
+#    from the limit while the kernel enforces no ceiling. Asserted by
+#    consistency-kubelet-cfs-quota-pool-audit (role cfs-quota-disabled-pool).
+#  - ContainerNodePool/cfs-quota-drift-pool targets cfs-quota-disabled-pool on
+#    seeded-a and declares spec.nodeConfig.kubeletConfig without setting
+#    cpuCfsQuota (it sets only podPidsLimit: 4096, so GKE's default for
+#    cpuCfsQuota is true while the live GKE pool has effective cpuCfsQuota =
+#    false). Config Connector on seeded-a runs in namespaced mode
+#    (config-connector.tf) and seeded-cfs-quota carries no
+#    ConfigConnectorContext, so no cnrm controller reconciles or touches the
+#    live GKE pool, while collect.py's kcc-kubelet-cfs-quota-drift check reads
+#    the ContainerNodePool CR and compares it against the live GKE pool via
+#    gcloud container node-pools describe. Asserted by
+#    compliance-kcc-kubelet-cfs-quota-drift-audit (role
+#    kcc-cfs-quota-drift-pool).
+resource "kubernetes_namespace_v1" "seeded_cfs_quota" {
+  metadata {
+    name   = "seeded-cfs-quota"
+    labels = local.fleet_labels
+  }
+  depends_on = [google_container_node_pool.cfs_quota_disabled_pool]
+}
+
+resource "kubernetes_deployment_v1" "jvm_order_processor" {
+  metadata {
+    name      = "jvm-order-processor"
+    namespace = kubernetes_namespace_v1.seeded_cfs_quota.metadata[0].name
+  }
+  spec {
+    replicas = 1
+    selector {
+      match_labels = { app = "jvm-order-processor" }
+    }
+    template {
+      metadata {
+        labels = { app = "jvm-order-processor" }
+      }
+      spec {
+        automount_service_account_token = false
+        security_context {
+          run_as_non_root = true
+          run_as_user     = 65534
+          seccomp_profile {
+            type = "RuntimeDefault"
+          }
+        }
+        node_selector = {
+          "cloud.google.com/gke-nodepool" = "cfs-quota-disabled-pool"
+          "seeded-role"                   = "cfs-quota-disabled"
+        }
+        toleration {
+          key      = "seeded-role"
+          operator = "Equal"
+          value    = "cfs-quota-disabled"
+          effect   = "NoSchedule"
+        }
+        container {
+          name    = "processor"
+          image   = "docker.io/library/eclipse-temurin:21-jre"
+          command = ["sh", "-c", "java -version && exec sleep infinity"]
+          security_context {
+            allow_privilege_escalation = false
+            run_as_non_root            = true
+            capabilities {
+              drop = ["ALL"]
+            }
+          }
+          resources {
+            requests = { cpu = "10m", memory = "64Mi" }
+            limits   = { cpu = "2", memory = "192Mi" }
+          }
+        }
+      }
+    }
+  }
+
+  # Presence is the apply's, state the scan's: see cache-on-emptydir.
+  wait_for_rollout = false
+}
+
+resource "kubernetes_manifest" "cfs_quota_drift_pool" {
+  manifest = {
+    apiVersion = "container.cnrm.cloud.google.com/v1beta1"
+    kind       = "ContainerNodePool"
+    metadata = {
+      name      = "cfs-quota-drift-pool"
+      namespace = kubernetes_namespace_v1.seeded_cfs_quota.metadata[0].name
+      annotations = {
+        "cnrm.cloud.google.com/project-id" = var.project_id
+        "kubeagents.x-k8s.io/stall-watch"  = "exempt"
+      }
+    }
+    spec = {
+      resourceID = google_container_node_pool.cfs_quota_disabled_pool.name
+      location   = var.zone
+      clusterRef = {
+        external = "projects/${var.project_id}/locations/${var.zone}/clusters/${google_container_cluster.seeded_a.name}"
+      }
+      nodeConfig = {
+        machineType = "e2-medium"
+        kubeletConfig = {
+          podPidsLimit = 4096
+        }
+      }
+    }
+  }
+
+  depends_on = [terraform_data.config_connector]
 }
