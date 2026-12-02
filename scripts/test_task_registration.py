@@ -597,6 +597,86 @@ class TestTheValidatorItself(unittest.TestCase):
         validator._stack_safeguard_namespaces("test-case", spec_valid, problems)
         self.assertEqual(problems, [])
 
+        # Stack relying on variables.tf default namespace without repeating it in variables
+        spec_default = {
+            "infrastructure": {
+                "stack": "prebuilt/obtainability-blocking-pdb-percent-min-available",
+            },
+            "verification_spec": [
+                {
+                    "name": "audit-did-not-change-min-available",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "seeded-drain-budget",
+                        "path": "spec.minAvailable",
+                        "op": "eq",
+                        "value": "75%",
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces("test-case", spec_default, problems)
+        self.assertEqual(problems, [])
+
+        # Stack with nested YAML manifests and nested scripts (gitops-fix-cycle)
+        spec_gitops = {
+            "infrastructure": {
+                "stack": "prebuilt/gitops-fix-cycle",
+            },
+            "verification_spec": [
+                {
+                    "name": "payments-guard",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "payments",
+                        "path": "spec.hard",
+                        "op": "exists",
+                    },
+                },
+                {
+                    "name": "argocd-guard",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "argocd",
+                        "path": "metadata.name",
+                        "op": "eq",
+                        "value": "argocd",
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces("test-case", spec_gitops, problems)
+        self.assertEqual(problems, [])
+
+        # agent_namespace in stack files does NOT count as a created workload namespace
+        spec_agent_ns = {
+            "infrastructure": {
+                "stack": "prebuilt/gitops-fix-cycle",
+            },
+            "verification_spec": [
+                {
+                    "name": "agent-ns-guard",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "kubeagents-system",
+                        "path": "metadata.name",
+                        "op": "eq",
+                        "value": "kubeagents-system",
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces("test-case", spec_agent_ns, problems)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("matches no namespace created by stack", problems[0])
+
         spec_typo = {
             "infrastructure": {
                 "stack": "prebuilt/obtainability-blocking-pdb-percent-min-available",
@@ -621,6 +701,11 @@ class TestTheValidatorItself(unittest.TestCase):
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("matches no namespace created by stack", problems[0])
         self.assertIn("'seeded-drain-budgetz'", problems[0])
+
+        # Parked / unlanded case in fixture_not_ready is exempt
+        problems = []
+        validator._stack_safeguard_namespaces("test-case", spec_typo, problems, fixture_not_ready=True)
+        self.assertEqual(problems, [])
 
     def test_a_quoted_boolean_against_a_boolean_field_is_rejected(self):
         """The verifier compares `value` raw and the API holds a bool, so a

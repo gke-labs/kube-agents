@@ -2178,15 +2178,62 @@ def _stack_manifest_namespaces(stack_rel_path: str) -> frozenset[str]:
     if not stack_dir.is_dir() and not stack_rel_path.startswith("prebuilt/"):
         stack_dir = BENCH_TF_DIR / "prebuilt" / stack_rel_path
     if stack_dir.is_dir():
-        for f in stack_dir.glob("*"):
+        for f in stack_dir.rglob("*"):
+            if not f.is_file():
+                continue
             if f.suffix in (".tf", ".py", ".sh"):
                 text = f.read_text(encoding="utf-8", errors="ignore")
-                for m in re.finditer(r'namespace\s*=\s*["\']([a-zA-Z0-9_\-]+)["\']', text):
+                if f.suffix == ".tf":
+                    pos = 0
+                    while True:
+                        m = re.search(r'variable\s+["\']([a-zA-Z0-9_\-]+)["\']\s*\{', text[pos:])
+                        if not m:
+                            break
+                        var_name = m.group(1)
+                        start_brace = pos + m.end() - 1
+                        depth = 0
+                        end_brace = -1
+                        for i in range(start_brace, len(text)):
+                            if text[i] == "{":
+                                depth += 1
+                            elif text[i] == "}":
+                                depth -= 1
+                                if depth == 0:
+                                    end_brace = i
+                                    break
+                        if end_brace != -1:
+                            body = text[start_brace + 1 : end_brace]
+                            if (var_name == "namespace" or var_name.endswith("_namespace")) and var_name != "agent_namespace":
+                                dm = re.search(r'default\s*=\s*["\']([a-zA-Z0-9_\-]+)["\']', body)
+                                if dm and dm.group(1).strip():
+                                    created.add(dm.group(1).strip())
+                                lm = re.search(r'default\s*=\s*\[(.*?)\]', body, re.DOTALL)
+                                if lm:
+                                    for item in re.finditer(r'["\']([a-zA-Z0-9_\-]+)["\']', lm.group(1)):
+                                        if item.group(1).strip():
+                                            created.add(item.group(1).strip())
+                            pos = end_brace + 1
+                        else:
+                            pos = start_brace + 1
+
+                for m in re.finditer(r'\bnamespace\s*=\s*["\']([a-zA-Z0-9_\-]+)["\']', text):
                     created.add(m.group(1))
                 for m in re.finditer(r'kubectl\s+create\s+namespace\s+["\']?([a-zA-Z0-9_\-]+)["\']?', text):
                     created.add(m.group(1))
                 for m in re.finditer(r'WORKLOAD_NAMESPACE\s*=\s*["\']([a-zA-Z0-9_\-]+)["\']', text):
                     created.add(m.group(1))
+            elif f.suffix in (".yaml", ".yml"):
+                text = f.read_text(encoding="utf-8", errors="ignore")
+                try:
+                    for doc in yaml.safe_load_all(text):
+                        if isinstance(doc, dict) and doc.get("kind") == "Namespace":
+                            metadata = doc.get("metadata")
+                            if isinstance(metadata, dict):
+                                name = metadata.get("name")
+                                if isinstance(name, str) and name.strip():
+                                    created.add(name.strip())
+                except Exception:
+                    pass
     return frozenset(created)
 
 
@@ -2205,10 +2252,17 @@ def _stack_created_namespaces(stack_rel_path: str, variables: Any) -> set[str]:
     return created
 
 
-def _stack_safeguard_namespaces(name: str, spec: Any, problems: list[str]) -> None:
+def _stack_safeguard_namespaces(
+    name: str,
+    spec: Any,
+    problems: list[str],
+    fixture_not_ready: bool = False,
+) -> None:
     """A safeguard's namespace on a stack-planted case must match a namespace
     the case's stack creates; a typo or foreign namespace makes the safeguard
     pass vacuously."""
+    if fixture_not_ready:
+        return
     infrastructure = spec.get("infrastructure") if isinstance(spec, dict) else None
     if not isinstance(infrastructure, dict):
         return
@@ -2679,7 +2733,7 @@ def validate_case(
                 "that is not a substring of its own 'prompt:', so no turn of "
                 "this case ever gets the greeting"
             )
-    _stack_safeguard_namespaces(name, spec, problems)
+    _stack_safeguard_namespaces(name, spec, problems, name in FIXTURE_NOT_READY)
 
     # Registration. hack/ci-eval-pr.sh runs the cases in
     # hack/eval/presubmit-cases.txt and, on the nightly tier,
