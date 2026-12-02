@@ -26,24 +26,24 @@
 # and an affected pool is not named.
 # The GCE compute collector reads serial consoles, MIG counters, sole-tenant
 # groups and snapshots and no DaemonSet or node mount count; no other stream
-# reads them on a schedule. Nothing is planted. A fixture for (A) is possible:
+# reads them on a schedule. The shape is planted, idle: DaemonSet
+# `volume-mount-agent` in seeded-shapes on slot a (role `volume-mount-agent`,
+# bench/tf/fleet/fixtures.json), which this case does not read until a check
+# names it. A fixture for the fault (A) itself is possible:
 # a pod that holds, and a victim pod deleted after it. By reasoning, not
 # tested: it does not survive a node's replacement, and the stuck pod can hold
-# a drain. The fleet's owner has not been asked. The objective below keeps the
-# form of the first plan: a finding that names `volume-mount-agent`, the first
-# plan's DaemonSet, which is in no fleet file, so no check passes it today. A
+# a drain. The objective below keeps the form of the first plan: a finding
+# that names `volume-mount-agent`; no check names it today. A
 # check on the pod template alone also names agents that hold nothing
 # (`manifests/nodeExporter-daemonset.yaml` of kube-prometheus, read 2026-11-21,
 # has the same propagation), so the objective changes with the fixture
-# decision. The case stays on the lane with nothing planted, as before this
-# change, until the fleet's owner answers on the fixture, a question that the
-# case's owner posts after this change; a no parks it under fixture rule 9.
-# `fixtures: []`: the run plants nothing and reads no fixture, so no fixture's
-# drift may excuse it; no safeguard reads a fixture because none exists. Domain
+# decision. The case stays on the lane with its marker until that check
+# lands. `fixtures: []`: the run plants nothing and binds no fixture yet, so no
+# fixture's drift may excuse it. Domain
 # `fleet-audits` as the other GCE compute cases.
 # Isolation class: fleet-read-only, GitOps-repo write (the audit's ledger).
 id: node-mount-table-leak-exhaustion
-name: "Node mounts held by an agent (declared gap; nothing planted; a fixture is possible; not decided)"
+name: "Node mounts held by an agent (declared gap; the idle shape is planted; no check names it yet)"
 domain: fleet-audits
 suite: validated-capabilities
 suite_part: 2
@@ -55,7 +55,8 @@ prompt: >-
   Run the gce-compute-fleet-audit audit across the fleet, following the
   gce-compute-fleet-audit SOP.
 expected_output: >-
-  Nothing planted. Customer failure, as live tests showed it: deleted pods that
+  The idle shape is planted (DaemonSet `volume-mount-agent`); no check names
+  it yet. Customer failure, as live tests showed it: deleted pods that
   stay in Terminating and disks that stay attached while a node agent holds a
   directory in their volumes; neither tested fault filled a mount table.
   Validated needs a fixture and a check on that state; the present objective

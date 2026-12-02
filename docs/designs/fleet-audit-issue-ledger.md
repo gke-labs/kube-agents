@@ -1105,7 +1105,8 @@ headroom for the trailing marker and for anything a later section appends.
   to 2,000 characters too.** The SOPs mandate pasting the confirm command verbatim into
   `evidence.command`, which makes it the dominant per-finding term, and it was previously unbounded.
   So do the remaining free-text fields — title 300, impact and each `recommendation` sub-field
-  1,500, `remediation.note` 2,000 — and `cluster`, `namespace` and `object` at 320, which clears
+  1,500, `remediation.note` 2,000, `evidence.corroboration` (at most 5 entries per finding, 300
+  characters per text field) — and `cluster`, `namespace` and `object` at 320, which clears
   `Kind/name` at its longest (a namespace is a 63-character DNS label, a resource name a
   253-character DNS subdomain, a GKE cluster name 40) while still capping a hostile value. Every one
   of these matters for the same reason: the selection loop renders the **first** finding whatever it
@@ -1211,6 +1212,10 @@ headroom for the trailing marker and for anything a later section appends.
   row-capped table bounds what the findings can lose to it. Its `repo:path` pointer is clipped at
   the 320-character identifier ceiling rather than the 120-character cell one, because it is
   followed rather than read.
+- **The _Open GKE recommendations not covered by this audit_ table** (`uncovered_recommendations`,
+  #5190) is likewise measured with the fixed sections before findings claim the remaining budget,
+  capped at 25 rows with a trailing overflow note. Rows carry no finding identity and are excluded
+  from delta tracking and `/remediate`.
 
 ### 7.2 Scope, skipped, and limitations
 

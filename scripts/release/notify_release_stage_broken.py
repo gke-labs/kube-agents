@@ -992,7 +992,9 @@ class GitHubAPI(FlakyGitHubAPI):
     broken-main reporters' own, which read their module's `LABEL`, label
     colour and description and marker function directly; making those read
     an attribute would rewrite all five in each sibling, so this client
-    carries its own copies with this label and marker.
+    carries its own copies with this label and marker. The copies do not
+    read again the issues this process wrote, as the flaky-check client's
+    do over a list that trails.
     """
 
     def __init__(self, repo: str, token: str, dry_run: bool = False, **kwargs):

@@ -137,8 +137,8 @@ added: a third reading kind, `people`, with two fields, `peopleSeen7d` and `peop
 one, `max` across pods, never moving `lastActiveTime`). They are readings and not counters because
 a window count falls when people stop writing, which a monotonic counter cannot say. The operator reads the `people` reading only while no chat platform the install enables is
 served through Hermes: not Chat on its legacy consumer, not Slack on its legacy consumer (the
-facts that choose the Slack consumer), and not Teams while Hermes serves it (the gateway's Teams backend takes it only under the
-operator's `A2A_TEAMS_BACKEND` switch); while any of them is, the fields stay absent, since a real 0 would say nobody
+facts that choose the Slack consumer), and not Teams while Hermes serves it (`spec.integration.teams.backend` is `hermes`, or names
+nothing on an operator running with `A2A_TEAMS_BACKEND=false`); while any of them is, the fields stay absent, since a real 0 would say nobody
 wrote while those platforms' users were writing, and the summary prints "no reading". The slot as
 that design specifies it reads the broker's body alone; this design generalises it to a target per
 reading, the
@@ -235,7 +235,7 @@ this design's second pull request adds the answers to the observability page.
   `platformAgent.telemetry.peopleSeen` rendered into `spec.telemetry`, with the `lookup`-gated
   `fail` against a served CRD that lacks the field, beside the guards the other new spec fields
   carry, and a test beside theirs in `tests/`.
-- **Feedback summary** (`feedback_summary.py` and `a2a/gateway/feedback_summary.go`): the three
+- **Feedback summary** (`feedback_summary.py` and `a2a/lib/feedbacksummary/summary.go`): the three
   fields, the two readings with their source suffix, the two copies held in step by
   `GatewayCopyTest` in `test_feedback_summary.py`, which reads the Go copy (added with the proposal
   readings' implementation; this design extends its expected lists).

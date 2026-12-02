@@ -259,7 +259,18 @@ read as strictly
 (`capability.RunClaimsFromAuthority`) and refused at admission when malformed. They are claims
 too: the verifier holds each equal to the grant's, and the dispatcher copies them into the
 credential-proxy credential only when the verifier's answer carries `runClaimsChecked`. An older
-verifier's permit runs the task without them (#5624, Track 7). Nothing writes them yet.
+verifier's permit runs the task without them (#5624, Track 7). The gateway is the one writer, and
+only once `A2A_MINT_RUN_CLAIMS=true` arms it (off in code, and nothing renders it yet): on a
+profile task a verified human's turn starts, through a chat backend or the eval-only inject door,
+it writes `requester` (the turn's backend and the sender's membership pseudonym: the id normalized
+per backend, lowercased on Google Chat and Teams, then install-salted, the key tier membership and
+the allow lists use. It is not the block's own `requester.subject`, the audit pseudonym of the raw
+id that the audit join keys on, and nothing compares the two), and `interactive: true` on that turn's own root task alone, never
+on a child (a delegation from a session, a wake or a profile task). A trigger's run, and every task
+below one, carries none, and so does a turn through the A2A doors (their callers reach the door
+through a program and are admitted under a rule of their own, so they mint nothing until a decision
+admits them) or the console (its users share one author). The task's grant binds the same values, from the one place the gateway works
+them out, so the verifier's comparison holds. Unarmed, the block has no `runClaims` key.
 
 **The rule.** A consumer MAY treat `authority.grants` as decision-grade, subject to all
 four of:
@@ -832,8 +843,9 @@ credential-proxy token.
   would change what runs.
 
 **Child results.** When a child task ends, the gateway publishes a `message` on its parent's `…in`
-carrying `{"childResult": {"childTaskId", "addressee", "state", "text"?, "entry"?, "round"?}}`. The parent's per-task
-reader takes it as a new turn. `state` is the child's terminal state. `text` is its deliverable
+carrying `{"childResult": {"childTaskId", "addressee", "state", "text"?, "entry"?, "round"?}}`. The parent's worker
+collects its children's ends and hands them to its model together, as one turn, once each entry has
+one (`spec-chatops-gateway.md`, "The profile parent's wait"). `state` is the child's terminal state. `text` is its deliverable
 when it completed and its reason otherwise, at most 64 KiB and cut by the gateway; the child's own
 `result` artifact keeps it whole. Only a top-level task's end goes to its conversation.
 
@@ -900,7 +912,7 @@ agents that turn's requester may delegate to, `platform` first and then each Age
 admits them, by the same checks a delegation meets (the target's list and the A2A door's own-list
 rule, for the requester and everyone else whose text reached the session, and the card's tiers). A
 wake carries none unless the gateway let it delegate again (#6861), and then it carries the list a turn
-by its requester would; every other wake runs without the tool. A profile's entry carries its card's routing
+by its requester would without `platform`, since a wake delegates only to an AgentProfile; every other wake runs without the tool. A profile's entry carries its card's routing
 blurb and the parameters the card declares (`{"name", "required"?}`). The session's delegate tool
 names them, so the model is told what it can address. The part is a hint, not a grant: the gateway
 checks the delegation again when it arrives. It rides every turn, so a reused pod keeps up with

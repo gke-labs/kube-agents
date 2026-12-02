@@ -210,3 +210,23 @@ class ExcludeClustersTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NetworkHostsTest(unittest.TestCase):
+    def test_hosts_are_kept_under_a_declared_scope_without_repeating_a_swept_project(self):
+        scope = fsa.DeclaredScope()
+        scope.set("svc-a,svc-b", None, None, "net-a, svc-a,net-a")
+        self.assertEqual(scope.network_hosts, ["net-a"])
+
+    def test_hosts_alone_declare_nothing(self):
+        scope = fsa.DeclaredScope()
+        with mock.patch.object(fsa, "sandbox_declares_scope", return_value=False):
+            scope.set(None, None, None, "net-a")
+        self.assertFalse(scope.declared)
+        self.assertEqual(scope.network_hosts, [])
+
+    def test_every_collector_accepts_the_flag(self):
+        parser = argparse.ArgumentParser()
+        fsa.add_scope_arguments(parser)
+        self.assertEqual(parser.parse_args(["--scope-network-hosts", "net-a"]).scope_network_hosts, "net-a")
+

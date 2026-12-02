@@ -151,10 +151,10 @@ resource "google_project_iam_member" "fleet_reader_container_viewer" {
 
 # The project-scoped fixtures (the startup-fail VM, the world-open firewall
 # rule and its VM, the health-check shadow rules, the peered mtu-peer-declared network, the two orphaned
-# snapshots; fixtures.json roles with cluster_slot null) are Compute Engine
+# snapshots, the rejected PSC endpoint; fixtures.json roles with cluster_slot null) are Compute Engine
 # objects, which container.viewer cannot read. The CI health bot's scan runs
 # every gcloud read as this account, so the presence probe and the state pass
-# list instances, firewall rules, networks and snapshots as it (#2483, #2682),
+# list instances, firewall rules, networks, snapshots and forwarding rules as it (#2483, #2682),
 # and the state pass reads the startup-fail VM's serial port output and lists
 # the snapshots' source disks as it. It also lists the project's reservations
 # as it, for the missing-reservation-pool role (compute.reservations.list).
@@ -1171,7 +1171,8 @@ resource "google_compute_instance" "world_open" {
   name         = "world-open-${var.cluster_prefix}"
   machine_type = "e2-micro"
   zone         = var.zone
-  tags         = ["${var.cluster_prefix}-world-open"]
+  # The second tag is the narrower target of `hc_narrow_deny` below.
+  tags = ["${var.cluster_prefix}-world-open", "${var.cluster_prefix}-hc-narrow"]
 
   boot_disk {
     initialize_params {
@@ -1238,9 +1239,8 @@ resource "google_compute_firewall" "world_open_deny_remote" {
 # Defect (networking): a DENY that blocks load-balancer health checks. The
 # networking audit's §2.8 (`firewall-health-check-shadowed`) flags an enabled
 # INGRESS DENY that, at the priority of an enabled allow of the Google Cloud
-# health-check probe ranges or above, covers those ranges, that allow's target
-# and every TCP port it opens, on a network where a live instance is in that
-# target. Both rules aim at the world-open VM's tag, so no new VM is needed:
+# health-check probe ranges or above, covers at least one of those ranges and
+# every TCP port the allow opens, at a live instance both rules' targets hold. Both rules aim at the world-open VM's tag, so no new VM is needed:
 # the VM is the live instance the check requires. tcp:80 is not a management
 # port, so §2.6's finding on that VM is unchanged, and nothing on the VM
 # listens on 80 or sits behind a load balancer, so no real probe is blocked.
@@ -1277,6 +1277,72 @@ resource "google_compute_firewall" "hc_shadow_deny" {
   }
 }
 
+# Defect (networking): two DENY rules that block health-check probes in ways
+# the per-rule test would miss. `hc_narrow_deny` aims at a tag narrower than
+# its allow's target, and the world-open VM carries both, so GCP applies the
+# DENY to it. `hc_partial_deny` covers only 35.191.0.0/16 of its allow's two
+# probe ranges, so it blocks most probes and not all. Each pair has a port of
+# its own (8080, 8081) so neither touches the tcp:80 pair above or §2.6's
+# finding, and nothing on the VM listens on either. The names lead with
+# distinct prefixes so the case can grade each DENY's object and each allow's
+# name. Catalogue role: health-check-shadowed-partial.
+resource "google_compute_firewall" "hc_narrow_allow" {
+  name          = "hc-narrow-allow-${var.cluster_prefix}"
+  network       = "default"
+  direction     = "INGRESS"
+  priority      = 1000
+  source_ranges = ["35.191.0.0/16", "130.211.0.0/22"]
+  target_tags   = ["${var.cluster_prefix}-world-open"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["8080"]
+  }
+}
+
+#trivy:ignore:AVD-GCP-0027
+resource "google_compute_firewall" "hc_narrow_deny" {
+  name          = "hc-narrow-deny-${var.cluster_prefix}"
+  network       = "default"
+  direction     = "INGRESS"
+  priority      = 900
+  source_ranges = ["0.0.0.0/0"]
+  target_tags   = ["${var.cluster_prefix}-hc-narrow"]
+
+  deny {
+    protocol = "tcp"
+    ports    = ["8080"]
+  }
+}
+
+resource "google_compute_firewall" "hc_partial_allow" {
+  name          = "hc-partial-allow-${var.cluster_prefix}"
+  network       = "default"
+  direction     = "INGRESS"
+  priority      = 1000
+  source_ranges = ["35.191.0.0/16", "130.211.0.0/22"]
+  target_tags   = ["${var.cluster_prefix}-world-open"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["8081"]
+  }
+}
+
+resource "google_compute_firewall" "hc_partial_deny" {
+  name          = "hc-partial-deny-${var.cluster_prefix}"
+  network       = "default"
+  direction     = "INGRESS"
+  priority      = 900
+  source_ranges = ["35.191.0.0/16"]
+  target_tags   = ["${var.cluster_prefix}-world-open"]
+
+  deny {
+    protocol = "tcp"
+    ports    = ["8081"]
+  }
+}
+
 # Posture (networking): a jumbo-frame VPC peered with `default` (MTU 1460).
 # The networking audit's §2.4 (`mtu-packet-fragmentation`) flags two networks
 # joined by an ACTIVE peering at different MTUs; the SOP calls each network's
@@ -1310,6 +1376,160 @@ resource "google_compute_network_peering" "mtu_peer_declared_to_default" {
   name         = "mtu-peer-declared-to-default"
   network      = google_compute_network.mtu_peer_declared.self_link
   peer_network = "projects/${var.project_id}/global/networks/default"
+}
+
+# Defect (networking): a Private Service Connect endpoint its producer
+# rejects. The networking audit's §2.3 (`psc-routing-deadlock`) flags an
+# endpoint whose `pscConnectionStatus` is REJECTED: traffic aimed at it
+# cannot reach the service, while every object reads as created. The project
+# is both producer and consumer: a producer VPC publishes an internal
+# passthrough load balancer through a service attachment that puts this
+# project on its reject list, and a consumer VPC holds the endpoint that
+# targets it. An endpoint cannot sit in its producer's own network, hence
+# two VPCs; neither is peered with anything, so their /28s overlap nothing
+# that routes. Inert: the producer serves nothing.
+#
+# The backend service carries one backend, an empty unmanaged instance group
+# in the producer network. A backend service with no backends at all is the
+# cost audit's §3.6 `orphan-lb` (major), which would file a finding on this
+# plant in every pool project; the check reads the `backends` list, not the
+# group's members, and an empty unmanaged group has no hourly charge.
+#
+# Standing cost, per project (https://cloud.google.com/vpc/network-pricing):
+# the endpoint is a Private Service Connect endpoint at $0.01 an hour; the
+# producer's forwarding rule falls under the project's forwarding-rule price
+# ($0.025 an hour for up to five, $0.01 for each one after); a service
+# attachment has no hourly charge. No traffic, so no data processing.
+#
+# Names carry the cluster_prefix, as the other project-scoped fixtures do.
+# Only the endpoint starts with `psc-reject-ep-` (its internal address is
+# `psc-consumer-<prefix>-ep`), so the probe and the case's phrase match it
+# alone, and the name sits on the forwarding rule's own `name` line, where
+# bench/tests/test_fleet_verifier.py ties the probe to the resource. No name starts with `bench-`, which another
+# case's phrase reads in a second project. The objects carry no description,
+# as the other fixtures here carry none: the agent under test reads them, and
+# a description would tell it what the audit is meant to find. With no bench
+# `kube-agents-bench plant` description and fleet_labels where a kind takes
+# labels, the hourly compute sweep (hack/ci_sweep_compute_plants.py) never
+# selects these objects. Networks, subnets, health checks, backend services, instance
+# groups and service attachments take no labels. The reconciler holds
+# roles/compute.networkAdmin and roles/compute.loadBalancerAdmin, which cover
+# every kind here; a later rename or replace of any of them is a delete the
+# reconcile refuses without a reconcile-allow.json entry. Catalogue role:
+# psc-rejected-endpoint.
+locals {
+  psc_region          = regex("^(.*)-[a-z]$", var.zone)[0]
+  psc_producer_name   = "psc-producer-${var.cluster_prefix}"
+  psc_consumer_name   = "psc-consumer-${var.cluster_prefix}"
+  psc_producer_cidr   = "10.20.0.0/28" # sanitizer: allow a private range inside this fixture's own VPC
+  psc_nat_cidr        = "10.20.1.0/28" # sanitizer: allow a private range inside this fixture's own VPC
+  psc_consumer_cidr   = "10.30.0.0/28" # sanitizer: allow a private range inside this fixture's own VPC
+  psc_service_port    = 80
+  psc_balancing_mode  = "CONNECTION"
+  psc_lb_scheme       = "INTERNAL"
+  psc_lb_protocol     = "TCP"
+  psc_connection_pref = "ACCEPT_MANUAL"
+}
+
+resource "google_compute_network" "psc_producer" {
+  name                    = local.psc_producer_name
+  auto_create_subnetworks = false
+}
+
+resource "google_compute_subnetwork" "psc_producer" {
+  name          = local.psc_producer_name
+  region        = local.psc_region
+  network       = google_compute_network.psc_producer.id
+  ip_cidr_range = local.psc_producer_cidr
+}
+
+resource "google_compute_subnetwork" "psc_nat" {
+  name          = "${local.psc_producer_name}-nat"
+  region        = local.psc_region
+  network       = google_compute_network.psc_producer.id
+  ip_cidr_range = local.psc_nat_cidr
+  purpose       = "PRIVATE_SERVICE_CONNECT"
+}
+
+resource "google_compute_instance_group" "psc_producer" {
+  name    = local.psc_producer_name
+  zone    = var.zone
+  network = google_compute_network.psc_producer.id
+}
+
+resource "google_compute_region_health_check" "psc_producer" {
+  name   = local.psc_producer_name
+  region = local.psc_region
+
+  tcp_health_check {
+    port = local.psc_service_port
+  }
+}
+
+resource "google_compute_region_backend_service" "psc_producer" {
+  name                  = local.psc_producer_name
+  region                = local.psc_region
+  load_balancing_scheme = local.psc_lb_scheme
+  protocol              = local.psc_lb_protocol
+  health_checks         = [google_compute_region_health_check.psc_producer.id]
+
+  backend {
+    group          = google_compute_instance_group.psc_producer.id
+    balancing_mode = local.psc_balancing_mode
+  }
+}
+
+resource "google_compute_forwarding_rule" "psc_producer" {
+  name                  = local.psc_producer_name
+  region                = local.psc_region
+  load_balancing_scheme = local.psc_lb_scheme
+  backend_service       = google_compute_region_backend_service.psc_producer.id
+  network               = google_compute_network.psc_producer.id
+  subnetwork            = google_compute_subnetwork.psc_producer.id
+  ports                 = [tostring(local.psc_service_port)]
+  labels                = local.fleet_labels
+}
+
+resource "google_compute_service_attachment" "psc_producer" {
+  name                  = local.psc_producer_name
+  region                = local.psc_region
+  connection_preference = local.psc_connection_pref
+  consumer_reject_lists = [var.project_id]
+  enable_proxy_protocol = false
+  nat_subnets           = [google_compute_subnetwork.psc_nat.id]
+  target_service        = google_compute_forwarding_rule.psc_producer.id
+}
+
+resource "google_compute_network" "psc_consumer" {
+  name                    = local.psc_consumer_name
+  auto_create_subnetworks = false
+}
+
+resource "google_compute_subnetwork" "psc_consumer" {
+  name          = local.psc_consumer_name
+  region        = local.psc_region
+  network       = google_compute_network.psc_consumer.id
+  ip_cidr_range = local.psc_consumer_cidr
+}
+
+resource "google_compute_address" "psc_endpoint" {
+  name         = "${local.psc_consumer_name}-ep"
+  region       = local.psc_region
+  address_type = "INTERNAL"
+  subnetwork   = google_compute_subnetwork.psc_consumer.id
+  labels       = local.fleet_labels
+}
+
+# An empty load_balancing_scheme is what makes this forwarding rule a PSC
+# endpoint for a published service rather than a load balancer frontend.
+resource "google_compute_forwarding_rule" "psc_endpoint" {
+  name                  = "psc-reject-ep-${var.cluster_prefix}"
+  region                = local.psc_region
+  load_balancing_scheme = ""
+  target                = google_compute_service_attachment.psc_producer.id
+  network               = google_compute_network.psc_consumer.id
+  ip_address            = google_compute_address.psc_endpoint.id
+  labels                = local.fleet_labels
 }
 
 # Defect (compute): a standalone VM whose startup script fails. The GCE

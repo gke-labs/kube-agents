@@ -310,6 +310,11 @@ const (
 	// a2aSessionHarnessEnvVar carries spec.harness.sessionWorker.type to
 	// the gateway (a2a/gateway/config.go reads it).
 	a2aSessionHarnessEnvVar = "A2A_SESSION_HARNESS"
+	// a2aSessionRuntimeClassEnvVar carries
+	// spec.harness.experimental.shellSandbox.runtimeClassName to the gateway
+	// so spawned A2A session pods run under the same kernel sandbox as
+	// <agent>-shell and AgentProfile workers (a2a/gateway/config.go reads it).
+	a2aSessionRuntimeClassEnvVar = "A2A_SESSION_RUNTIME_CLASS"
 	// sessionHarnessCondition is False (reason sessionHarnessReasonNotSupported)
 	// while spec.harness.sessionWorker.type names a harness this operator
 	// doesn't render, and absent otherwise.
@@ -721,17 +726,21 @@ const (
 	a2aGchatAllowedUsersEnvVar  = "A2A_GCHAT_ALLOWED_USERS"
 	a2aGchatAllowAllUsersEnvVar = "A2A_GCHAT_ALLOW_ALL_USERS"
 	// The Microsoft Teams backend the operator renders under mode: next when
-	// spec.integration.teams is enabled (a2aTeamsArmed). Names are the
+	// spec.integration.teams is enabled and the gateway is its backend
+	// (a2aTeamsArmed). Names are the
 	// gateway's (a2a/gateway/config.go, FromEnv); the relay is the broker's
 	// Teams queue and passthrough (credential_proxy.py, TeamsRelay), which
 	// the Hermes consumer reads as TEAMS_RELAY_URL when Teams stays on Hermes.
-	// a2aTeamsBackendEnvVar is the operator's own switch for the gateway's
-	// Teams backend (a2aTeamsArmed): "true" on the controller-manager
-	// Deployment arms it for every PlatformAgent with Teams enabled; unset,
-	// Teams stays on the Hermes consumer. A switch rather than a CR field
-	// while the backend is new: the Hermes path is what Teams customers
-	// run, and an upgrade must not move them without an operator's hand.
+	// a2aTeamsBackendEnvVar is the operator's own word on the gateway's
+	// Teams backend (a2aTeamsArmed) for a PlatformAgent that names none in
+	// spec.integration.teams.backend: "false" on the controller-manager
+	// Deployment keeps such an agent's Teams on the Hermes consumer; unset,
+	// or any other value, the gateway serves it. The field on the CR wins
+	// either way.
 	a2aTeamsBackendEnvVar = "A2A_TEAMS_BACKEND"
+	// The two values of spec.integration.teams.backend.
+	teamsBackendGateway = "gateway"
+	teamsBackendHermes  = "hermes"
 	// a2aNotifyPlatformTeams is Teams' name in A2A_NOTIFY_PLATFORM and
 	// A2A_NOTIFY_CONVERSATIONS, as Hermes spells it (`hermes send --to teams`).
 	a2aNotifyPlatformTeams = "teams"
@@ -743,18 +752,19 @@ const (
 	a2aTeamsTenantIDEnvVar      = "A2A_TEAMS_TENANT_ID"
 	a2aTeamsAdaptiveCardsEnvVar = "A2A_TEAMS_ADAPTIVE_CARDS"
 	// a2aTeamsAnswerFeedbackEnvVar turns answer feedback off on a gateway
-	// that holds the Teams backend: "false" on the controller-manager
-	// Deployment is carried to the gateway under the same name (a2a/gateway's
-	// envTeamsAnswerFeedback), and anything else renders nothing. An operator
-	// switch like a2aTeamsBackendEnvVar, since Teams has no answerFeedback
-	// field on the CR yet.
+	// that holds the Teams backend: "false" is carried to the gateway under
+	// this name (a2a/gateway's envTeamsAnswerFeedback) when
+	// spec.integration.teams.answerFeedback is false or the
+	// controller-manager Deployment carries the variable as "false", the
+	// install-wide switch from before the field; anything else renders
+	// nothing.
 	a2aTeamsAnswerFeedbackEnvVar = "A2A_TEAMS_ANSWER_FEEDBACK"
 	// a2aTeamsMessageMarksEnvVar turns the marks on a person's message off
 	// on a gateway that holds the Teams backend: "false" on the
 	// controller-manager Deployment is carried to the gateway under the
 	// same name (a2a/gateway's envTeamsMessageMarks), and anything else
-	// renders nothing, which leaves the marks on. An operator switch like
-	// a2aTeamsAnswerFeedbackEnvVar, for the same reason.
+	// renders nothing, which leaves the marks on. An operator switch: the
+	// marks have no field on the CR.
 	a2aTeamsMessageMarksEnvVar = "A2A_TEAMS_MESSAGE_MARKS"
 	// The gateway's rule for a Teams home conversation id
 	// (a2a/gateway/teams.go, teamsIsHomeConversationID): one of the two shapes
@@ -1497,8 +1507,8 @@ const a2aGatewayProgressDeadlineSeconds int32 = 1800
 
 // a2aGatewayProxyEnvNames is the set of HTTP/HTTPS proxy environment variable
 // names forwarded as literals from spec.deployment.env onto the A2A gateway
-// container so outbound chat adapters (such as Slack Socket Mode and Web API)
-// inherit corporate proxy settings across upgrades without new CRD fields.
+// container, where spec.proxy sets no proxy, so outbound chat adapters (such
+// as Slack Socket Mode and Web API) inherit corporate proxy settings.
 var a2aGatewayProxyEnvNames = map[string]bool{
 	"HTTP_PROXY":  true,
 	"HTTPS_PROXY": true,
@@ -1687,8 +1697,8 @@ func a2aInjectBackendEnabled() bool {
 	return os.Getenv(a2aInjectBackendEnvVar) == "true"
 }
 
-// a2aTargetAllowlistEnv renders the CR's Chat, Slack and, with the gateway's
-// Teams backend armed, Teams allowlists for the gateway. An absent list, or
+// a2aTargetAllowlistEnv renders the CR's Chat, Slack and, where the gateway
+// serves Teams, Teams allowlists for the gateway. An absent list, or
 // the allow-all spelling allowAllUsers accepts (for Teams, the CRD's explicit
 // allowAllUsers switch), renders nothing: the gateway reads no var as "all authenticated users",
 // which is what the CR field promises. Any other list renders, even one that
@@ -1966,16 +1976,34 @@ func teamsEnabled(agent *agentv1alpha1.PlatformAgent) bool {
 }
 
 // a2aTeamsArmed reports whether this install's Teams is consumed by the A2A
-// stack: the gateway's teams backend, on the broker's Teams relay, when the
-// operator runs with A2A_TEAMS_BACKEND=true and the CR enables Teams. Unlike
-// Chat and Slack, the arm is not the CR alone: spec.mode is "next" on every
-// stored object (the webhook rewrites the rest), so a mode test would move
-// every Teams install off the Hermes consumer on the upgrade that brings the
-// backend. One consumer per install either way: the broker's queue is one,
-// and two pullers would split its activities, so the Hermes env
-// (TEAMS_RELAY_URL) renders only while this is false (teamsOnHermes).
+// stack: the gateway's teams backend, on the broker's Teams relay. The CR
+// decides when it names a backend (spec.integration.teams.backend); a CR
+// that names none gets the gateway, unless the operator runs with
+// A2A_TEAMS_BACKEND=false, which keeps it on the Hermes consumer. One
+// consumer per install either way: the broker's queue is one, and two
+// pullers would split its activities, so the Hermes env (TEAMS_RELAY_URL)
+// renders only while this is false (teamsOnHermes).
 func a2aTeamsArmed(agent *agentv1alpha1.PlatformAgent) bool {
-	return teamsEnabled(agent) && os.Getenv(a2aTeamsBackendEnvVar) == "true"
+	if !teamsEnabled(agent) {
+		return false
+	}
+	switch agent.Spec.Integration.Teams.Backend {
+	case teamsBackendGateway:
+		return true
+	case teamsBackendHermes:
+		return false
+	}
+	return os.Getenv(a2aTeamsBackendEnvVar) != strconv.FormatBool(false)
+}
+
+// teamsAnswerFeedbackOff reports whether answer feedback is turned off for
+// the gateway's Teams backend: by the CR's answerFeedback, or by the
+// operator's install-wide switch from before the field.
+func teamsAnswerFeedbackOff(teams *agentv1alpha1.TeamsSpec) bool {
+	if teams != nil && teams.AnswerFeedback != nil && !*teams.AnswerFeedback {
+		return true
+	}
+	return os.Getenv(a2aTeamsAnswerFeedbackEnvVar) == strconv.FormatBool(false)
 }
 
 // teamsOnHermes reports a Teams integration served by the Hermes consumer:
@@ -7444,11 +7472,19 @@ func a2aRequiredSecretRef(ref *corev1.SecretKeySelector, defaultKey string) *cor
 	return out
 }
 
-// a2aGatewayProxyEnv returns the literal HTTP/HTTPS proxy environment entries
-// from spec.deployment.env in declaration order. ValueFrom entries and all
-// non-proxy variables are ignored so the gateway container receives corporate
-// proxy settings without inheriting unrelated agent configuration or Secret refs.
+// a2aGatewayProxyEnv returns the gateway's proxy variables: spec.proxy's
+// (proxyEnv) where a proxy is set there, else the literal HTTP/HTTPS proxy
+// entries from spec.deployment.env in declaration order. ValueFrom entries and
+// all non-proxy variables are ignored so the gateway container receives
+// corporate proxy settings without inheriting unrelated agent configuration or
+// Secret refs.
 func a2aGatewayProxyEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
+	// spec.proxy, where set, is the whole answer: it carries its own NO_PROXY,
+	// and a literal entry of spec.deployment.env beside it would be a second
+	// value for the same name.
+	if env := proxyEnv(agent); env != nil {
+		return env
+	}
 	if agent == nil || agent.Spec.Deployment == nil {
 		return nil
 	}
@@ -7732,9 +7768,9 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 		if teams.AdaptiveCards != nil && !*teams.AdaptiveCards {
 			chatEnv = append(chatEnv, corev1.EnvVar{Name: a2aTeamsAdaptiveCardsEnvVar, Value: strconv.FormatBool(false)})
 		}
-		// Answer feedback is on unless the operator's switch turns it off;
-		// only the off is rendered, as on Chat and Slack.
-		if os.Getenv(a2aTeamsAnswerFeedbackEnvVar) == strconv.FormatBool(false) {
+		// Answer feedback is on unless the CR or the operator's switch turns
+		// it off; only the off is rendered, as on Chat and Slack.
+		if teamsAnswerFeedbackOff(teams) {
 			chatEnv = append(chatEnv, corev1.EnvVar{Name: a2aTeamsAnswerFeedbackEnvVar, Value: strconv.FormatBool(false)})
 		}
 		// The marks on a person's message are on unless the operator's
@@ -7916,6 +7952,13 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	if t := a2aSessionHarness(agent); t != "" {
 		env = append(env, corev1.EnvVar{Name: a2aSessionHarnessEnvVar, Value: t})
 	}
+	// The session pod's RuntimeClass (spec.harness.experimental.shellSandbox.runtimeClassName),
+	// only when set: an install that leaves it out renders the gateway it had,
+	// so an operator upgrade doesn't roll the gateway when no runtime class is
+	// configured. Matches <agent>-shell and AgentProfile worker pods.
+	if rc := shellSandboxRuntimeClassName(agent); rc != nil {
+		env = append(env, corev1.EnvVar{Name: a2aSessionRuntimeClassEnvVar, Value: *rc})
+	}
 	// The election (a2a/gateway/election.go): the Lease the gateway
 	// campaigns for and its identity there, with the election on.
 	env = append(env, leaseEnv...)
@@ -7929,6 +7972,8 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	// unlatched gateway's template is unchanged.
 	env = append(env, a2aProfileSupervisorCutoffEnv(agent)...)
 	env = append(env, a2aGatewayProxyEnv(agent)...)
+	// The proxy's CA bundle (spec.proxy.caBundleRef), beside the public roots.
+	env = append(env, outboundCAGoEnv(agent)...)
 	pullRefs := resolveImagePullSecrets(agent.Spec.Deployment)
 	if len(pullRefs) > 0 {
 		refNames := make([]string, 0, len(pullRefs))
@@ -8009,10 +8054,10 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 						},
 						VolumeMounts: append(append([]corev1.VolumeMount{{
 							Name: a2aPrincipalMapVolume, MountPath: a2aPrincipalMapDir, ReadOnly: true,
-						}, a2aNATSCABundleMount(), a2aGatewayScopeMount()}, append(chatMounts, homeMounts...)...), append(injectMounts, reportMounts...)...),
+						}, a2aNATSCABundleMount(), a2aGatewayScopeMount()}, append(chatMounts, homeMounts...)...), append(append(injectMounts, reportMounts...), outboundCAMounts(agent)...)...),
 						SecurityContext: hardenedSecurityContext(),
 					}},
-					Volumes: append(append([]corev1.Volume{a2aPrincipalMapVolumeSource(agent), a2aNATSCABundleVolume(agent), a2aGatewayScopeVolume(agent)}, append(chatVolumes, homeVolumes...)...), append(injectVolumes, reportVolumes...)...),
+					Volumes: append(append([]corev1.Volume{a2aPrincipalMapVolumeSource(agent), a2aNATSCABundleVolume(agent), a2aGatewayScopeVolume(agent)}, append(chatVolumes, homeVolumes...)...), append(append(injectVolumes, reportVolumes...), outboundCAVolumes(agent)...)...),
 				},
 			},
 		},

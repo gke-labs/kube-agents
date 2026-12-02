@@ -1,12 +1,15 @@
-"""The web console reads every PlatformAgent status.usage field the gateway's feedback summary prints.
+"""The web console reads every PlatformAgent status.usage field the feedback summary prints.
 
-a2a/gateway/feedback_summary.go renders "/feedback summary" in chat from status.usage, and
-GatewayCopyTest in agents/platform/scripts/test_feedback_summary.py holds its field lists to the
-workstation script's. a2a/cmd/web-console/usage.go carries a third copy for the console's feedback
-modal and banner, and copies only the fields it names off the status, so a field the gateway gains
-reaches the console's report only once it is added there. These tests hold that copy to the
-gateway's, with the same reads GatewayCopyTest makes: the lists by name, and the render's own
-`usage[...]` reads, so a field the gateway starts printing without adding to a list fails here too.
+a2a/lib/feedbacksummary/summary.go renders "/feedback summary", for the gateway in chat and for
+the web console's own endpoint, from status.usage, and GatewayCopyTest in
+agents/platform/scripts/test_feedback_summary.py holds its field lists to the workstation
+script's. a2a/cmd/web-console/usage.go prints its usage lines through that render, and keeps a
+copy of the field lists for one purpose: its decoder copies only the fields it names off the
+status, so a field the summary gains reaches the console's report only once it is added there.
+These tests hold that allowlist to the render's, with the same reads GatewayCopyTest makes: the
+lists by name, and the render's own `usage[...]` reads, so a field the render starts printing
+without adding to a list fails here too. They also hold the console to having no render of its
+own: the words and line shapes it once copied have one home now.
 
 Run:
   python3 -m unittest discover -s tests -p 'test_web_console_usage_parity.py' -v
@@ -19,55 +22,34 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-GATEWAY_GO = REPO_ROOT / "a2a" / "gateway" / "feedback_summary.go"
+GATEWAY_GO = REPO_ROOT / "a2a" / "lib" / "feedbacksummary" / "summary.go"
 CONSOLE_GO = REPO_ROOT / "a2a" / "cmd" / "web-console" / "usage.go"
 
-# The gateway's list variables and the console's copies, by name.
+# The render's list variables and the console's copies, by name.
 LIST_PAIRS = (
     ("usageSummaryCounters", "usageCounters"),
     ("usageSummaryOriginFields", "usageOriginFields"),
     ("usageSummaryToolStatusOrder", "usageToolStatusOrder"),
 )
-# The readings map: the keys, and which suffix constant each key maps to.
-READINGS_PAIR = ("usageSummaryReadings", "usageReadings")
-READING_SUFFIXES = ("usageForgeReadingSuffix", "usageGatewayReadingSuffix")
-# The gateway's render reads its three totals through these constants; the console lists its
-# own three in usageTotalFields, in the same order.
-TOTALS_RENDER_FUNC = "func renderUsageSummary("
+# The render reads its three totals through these constants; the console lists its own three in
+# usageTotalFields, in the same order.
+TOTALS_RENDER_FUNC = "func UsageLines("
 TOTALS_RENDER_READ_RE = re.compile(r"usage\[(usageSummary\w+Field)\]")
 CONSOLE_TOTALS_VAR = "usageTotalFields"
-# The topTools constants both files name alike, and the render words both print.
+# The topTools row constants both files name alike: the render reads a row by them, the console's
+# decoder copies a row by them.
 SHARED_CONSTANTS = (
     "usageTopToolsKey",
     "usageToolField",
     "usageToolSubcommandField",
     "usageToolTotalField",
-    "usageToolSubcommandNone",
-    "usageToolPairSeparator",
-    "usageTopToolsLabel",
-    "usageForgeReadingSuffix",
-    "usageGatewayReadingSuffix",
-    "usageAgentReadingSuffix",
-    "usageNoReading",
 )
-SHARED_INT_CONSTANTS = ("usageTopToolsShown",)
-# The gateway's render words the console names differently (gateway name, console name).
-RENAMED_CONSTANTS = (
-    ("usageSummaryPerformanceHeader", "usagePerformanceHeader"),
-    ("usageSummaryInferenceLabel", "usageInferenceLabel"),
-    ("usageSummarySpendLabel", "usageSpendLabel"),
-    ("usageSummarySpendCurrency", "usageSpendCurrency"),
-    ("usageSummaryOriginLinePrefix", "usageOriginLinePrefix"),
-    ("usageSummaryOriginFieldPrefix", "usageOriginFieldPrefix"),
-    ("usageSummaryNever", "usageNever"),
-    ("usageSummaryNone", "usageNone"),
-    ("usageSummaryUnavailable", "usageUnavailable"),
-)
+# The scale of the spend total, which the console's banner divides by too.
 RENAMED_NUMBERS = (("usageSummaryMicrosPerUSD", "usageMicrosPerUSD"),)
-# Every function of the gateway file that reads status.usage by a literal key or through a
+# Every function of the render's file that reads status.usage by a literal key or through a
 # constant (any `usage`-prefixed identifier, whatever its suffix), and the console's lists and
 # its decoder's constant reads, which together are its allowlist.
-GATEWAY_USAGE_READERS = ("func renderUsageSummary(", "func renderTopTools(", "func usageSummaryOriginLine(")
+GATEWAY_USAGE_READERS = ("func Render(", "func UsageLines(", "func renderTopTools(", "func usageSummaryOriginLine(")
 LITERAL_READ_RE = re.compile(r'usage\["([A-Za-z0-9]+)"\]')
 CONSTANT_READ_RE = re.compile(r"usage\[(usage\w+)\]")
 CONSOLE_ALLOWLIST_VARS = ("usageCounters", "usageOriginFields", "usageTotalFields", "usageTimestampFields")
@@ -75,21 +57,14 @@ CONSOLE_DECODER = "func decodeUsage("
 DECODER_READ_RE = re.compile(r"raw\[(usage\w+)\]")
 
 QUOTED_RE = re.compile(r'"([A-Za-z0-9]+)"')
-# The render's format strings: the gateway's renderTopTools is the console's line for line. The
-# gateway's render prints an environment section before its usage lines and the chat-turns
-# roll-up after its performance lines; the console prints neither, so its render's format strings
-# are the gateway's between the two markers, in order, and its origin line's are the gateway's
-# origin function's. Equality in both directions: a line shape added to or changed in either file
-# fails here until the other carries it.
-FORMAT_RE = re.compile(r'fmt\.Sprintf\("([^"]*)"')
-TOOLS_RENDER_FUNCS = ("func renderTopTools(", "func renderTopTools(")
-GATEWAY_USAGE_RENDER = "func renderUsageSummary("
-GATEWAY_USAGE_SLICE = ('lines = append(lines, "usage:")', "usageSummaryLatencyNote")
+# The console's render is the shared one: its function hands the decoded status to the package's
+# and formats nothing itself, and the file imports no formatter to do it with. Before the render
+# had one home this file compared the two copies' words, reading sources and format strings; with
+# one producer there is no second copy to compare, and what is left to hold is that none returns.
 CONSOLE_USAGE_RENDER = "func renderUsageLines("
-ORIGIN_FUNCS = ("func usageSummaryOriginLine(", "func usageOriginLine(")
-USAGE_RENDER_FORMATS_AT_LEAST = 4
-# Lines the gateway's render spells as literals and the console names as constants.
-LITERAL_LABELS = (('"  lastActive: "', "usageLastActiveLabel"), ('"  lastHumanActive: "', "usageLastHumanActiveLabel"))
+SHARED_RENDER_CALL = "feedbacksummary.UsageLines("
+SHARED_RENDER_IMPORT = '"github.com/gke-labs/kube-agents/a2a/lib/feedbacksummary"'
+FORMATTER_USES = ("fmt.", "strings.")
 IDENT_RE = re.compile(r"\b(usage\w+)\b")
 
 
@@ -126,7 +101,7 @@ def _number(source: str, name: str) -> float:
 
 
 class ConsoleCopyTest(unittest.TestCase):
-    """The console's copy of the gateway's status.usage lists is the gateway's, verbatim."""
+    """The console's copy of the render's status.usage lists is the render's, verbatim."""
 
     @classmethod
     def setUpClass(cls):
@@ -138,17 +113,6 @@ class ConsoleCopyTest(unittest.TestCase):
             with self.subTest(gateway_var):
                 self.assertEqual(_go_strings(self.gateway, gateway_var), _go_strings(self.console, console_var))
 
-    def test_the_console_names_the_same_readings_and_sources(self):
-        gateway_var, console_var = READINGS_PAIR
-        self.assertEqual(sorted(_go_strings(self.gateway, gateway_var)), sorted(_go_strings(self.console, console_var)))
-        for suffix in READING_SUFFIXES:
-            pattern = re.compile(rf'"([A-Za-z0-9]+)":\s*{suffix}')
-            self.assertEqual(
-                sorted(pattern.findall(_var_body(self.gateway, gateway_var))),
-                sorted(pattern.findall(_var_body(self.console, console_var))),
-                suffix,
-            )
-
     def test_the_console_reads_the_same_totals_in_the_same_order(self):
         gateway_names = TOTALS_RENDER_READ_RE.findall(_func_body(self.gateway, TOTALS_RENDER_FUNC))
         gateway_values = [_constant(self.gateway, name) for name in gateway_names]
@@ -157,40 +121,21 @@ class ConsoleCopyTest(unittest.TestCase):
         self.assertEqual(gateway_values, console_values)
         self.assertEqual(len(gateway_values), 3)
 
-    def test_the_console_prints_the_same_words(self):
+    def test_the_console_reads_rows_by_the_same_names(self):
         for name in SHARED_CONSTANTS:
             with self.subTest(name):
                 self.assertEqual(_constant(self.gateway, name), _constant(self.console, name))
-        for name in SHARED_INT_CONSTANTS:
-            with self.subTest(name):
-                self.assertEqual(_number(self.gateway, name), _number(self.console, name))
-        for gateway_name, console_name in RENAMED_CONSTANTS:
-            with self.subTest(gateway_name):
-                self.assertEqual(_constant(self.gateway, gateway_name), _constant(self.console, console_name))
         for gateway_name, console_name in RENAMED_NUMBERS:
             with self.subTest(gateway_name):
                 self.assertEqual(_number(self.gateway, gateway_name), _number(self.console, console_name))
 
-    def test_the_console_prints_the_same_line_shapes(self):
-        gateway_tools, console_tools = TOOLS_RENDER_FUNCS
-        self.assertEqual(
-            FORMAT_RE.findall(_func_body(self.gateway, gateway_tools)),
-            FORMAT_RE.findall(_func_body(self.console, console_tools)),
-        )
-        render = _func_body(self.gateway, GATEWAY_USAGE_RENDER)
-        start_marker, end_marker = GATEWAY_USAGE_SLICE
-        usage_slice = render[render.index(start_marker) : render.index(end_marker)]
-        gateway_formats = FORMAT_RE.findall(usage_slice)
-        self.assertEqual(gateway_formats, FORMAT_RE.findall(_func_body(self.console, CONSOLE_USAGE_RENDER)))
-        self.assertGreaterEqual(len(gateway_formats), USAGE_RENDER_FORMATS_AT_LEAST)
-        gateway_origin, console_origin = ORIGIN_FUNCS
-        self.assertEqual(
-            FORMAT_RE.findall(_func_body(self.gateway, gateway_origin)),
-            FORMAT_RE.findall(_func_body(self.console, console_origin)),
-        )
-        for literal, console_name in LITERAL_LABELS:
-            self.assertIn(literal, render)
-            self.assertEqual(literal.strip('"'), _constant(self.console, console_name))
+    def test_the_console_prints_through_the_shared_render(self):
+        """One producer: the console's usage lines are the package's, and the file has no
+        formatter with which to grow a second render."""
+        self.assertIn(SHARED_RENDER_IMPORT, self.console)
+        self.assertIn(SHARED_RENDER_CALL, _func_body(self.console, CONSOLE_USAGE_RENDER))
+        for use in FORMATTER_USES:
+            self.assertNotIn(use, self.console.split("\npackage main\n", 1)[1], use)
 
     def test_every_field_the_gateway_renders_is_on_the_console_allowlist(self):
         """A field the gateway's render reads by name, through a list, a constant or a literal,

@@ -121,7 +121,7 @@ func TestSeenSecrets_ACardReportEchoingAWorkersValueIsRedacted(t *testing.T) {
 	// The worker printed the Secret; the door collects it.
 	act.secrets.CollectToolResult(terminalResult(t, secretJSON(t, "Opaque", map[string]string{"token": synthCardToken})))
 	card := kanbanCardRow{ID: "t_echo", Title: "Check prod-a", Status: "done", Result: "Log in with " + synthCardToken + " and retry."}
-	got := scrubAnswer(run, cardAnswerText(card))
+	got := scrubAnswer(run, cardAnswerText(card, nil))
 	if strings.Contains(got, synthCardToken) || !strings.Contains(got, "Log in with [redacted] and retry.") {
 		t.Errorf("card answer = %q, want the echoed token redacted", got)
 	}

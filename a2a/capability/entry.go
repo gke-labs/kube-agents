@@ -140,7 +140,9 @@ type Entry struct {
 	// ScheduledRun names the user schedule a run belongs to. Requester and
 	// Interactive are independent: a user schedule's run carries its
 	// creator as Requester with ScheduledRun and without Interactive.
-	// Nothing mints them yet.
+	// The gateway mints Requester and Interactive behind its default-off
+	// A2A_MINT_RUN_CLAIMS (gateway.runClaimsFor); nothing mints ScheduledRun
+	// yet.
 	Requester    *Requester    `json:"requester,omitempty"`
 	Interactive  bool          `json:"interactive,omitempty"`
 	ScheduledRun *ScheduledRun `json:"scheduledRun,omitempty"`

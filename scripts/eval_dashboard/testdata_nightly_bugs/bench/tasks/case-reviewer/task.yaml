@@ -1,3 +1,7 @@
 id: case-reviewer
 domain: security
 owner: bob
+verification_spec:
+  - name: a-check
+  - name: b-check
+  - name: front-door-stays-out-of-the-worker-verbs

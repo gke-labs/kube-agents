@@ -1093,7 +1093,7 @@ func TestGchatTurnCarriesVerifiedEmailPrincipal(t *testing.T) {
 	if auth.Requester.Principal != want {
 		t.Errorf("principal = %q, want the hashed email %q", auth.Requester.Principal, want)
 	}
-	if auth.Requester.Subject != want {
+	if string(auth.Requester.Subject) != want {
 		t.Errorf("subject = %q, want the same hash — the email is both the backend id and the principal", auth.Requester.Subject)
 	}
 	if auth.Requester.Backend != "gchat" || auth.Requester.VerifiedBy != "chat-event-topic-iam" {

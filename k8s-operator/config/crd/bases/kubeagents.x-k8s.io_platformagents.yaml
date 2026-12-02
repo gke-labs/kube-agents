@@ -9379,6 +9379,8 @@ spec:
                       description:
                         ClusterName is the logical name of the cluster (either
                         where the agent is running or the target cluster).
+                      maxLength: 63
+                      pattern: ^[a-z0-9][a-z0-9-]*$
                       type: string
                     driftDetector:
                       description: |-
@@ -9839,6 +9841,8 @@ spec:
                       type: object
                     location:
                       description: Location is the geographical location or cloud region.
+                      maxLength: 63
+                      pattern: ^[a-z0-9][a-z0-9-]*$
                       type: string
                     memory:
                       description: Memory configures agent memory settings.
@@ -9884,6 +9888,9 @@ spec:
                         that gives the agent a usable kubectl context) when all three are set.
                         Omitting it leaves every kubectl call in the sidecar pointed at
                         localhost:8080. See buildCredentialProxyEnv.
+                        A plain, domain-scoped (example.com:my-project) or partitioned ID.
+                      maxLength: 128
+                      pattern: ^([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*$
                       type: string
                     retention:
                       description: |-
@@ -11115,7 +11122,11 @@ spec:
                             - debug
                           type: string
                         projectId:
-                          description: ProjectID is the target GCP Project ID for Pub/Sub.
+                          description: |-
+                            ProjectID is the target GCP Project ID for Pub/Sub: plain, domain-scoped
+                            (example.com:my-project) or partitioned.
+                          maxLength: 128
+                          pattern: ^([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*$
                           type: string
                         serviceAccountEmail:
                           description: |-
@@ -11128,9 +11139,13 @@ spec:
                           description:
                             SubscriptionName is the GCP Chat Subscription
                             Name.
+                          maxLength: 255
+                          pattern: ^[A-Za-z][A-Za-z0-9._~%+-]{2,254}$
                           type: string
                         topicName:
                           description: TopicName is the GCP Chat Topic Name.
+                          maxLength: 255
+                          pattern: ^[A-Za-z][A-Za-z0-9._~%+-]{2,254}$
                           type: string
                       type: object
                       x-kubernetes-validations:
@@ -11403,6 +11418,15 @@ spec:
                             type: string
                           type: array
                           x-kubernetes-list-type: set
+                        answerFeedback:
+                          default: true
+                          description: |-
+                            AnswerFeedback draws thumbs-up and thumbs-down buttons under each
+                            final answer on Teams, when the gateway serves it, and keeps each
+                            rating with its question and answer (a thumbs-down with its note) on
+                            the install for the feedback bucket's max age (30 days as provisioned).
+                            False hides the buttons and keeps nothing.
+                          type: boolean
                         appIdSecretRef:
                           description:
                             AppIdSecretRef securely references a Secret containing
@@ -11459,6 +11483,21 @@ spec:
                             - key
                           type: object
                           x-kubernetes-map-type: atomic
+                        backend:
+                          description: |-
+                            Backend names what serves Teams: "gateway", the A2A chat gateway's
+                            Teams backend (cards with buttons, the Stop button, answer feedback,
+                            the typing indicator and marks on a person's message), or "hermes",
+                            the Hermes gateway's Teams adapter (text and Adaptive Card replies).
+                            One of the two reads the install's Teams queue. No schema default: the
+                            API server would write one into every stored object it reads, so the
+                            operator reads absent as "gateway", unless it runs with
+                            A2A_TEAMS_BACKEND=false, which keeps every agent that names no backend
+                            on "hermes".
+                          enum:
+                            - gateway
+                            - hermes
+                          type: string
                         enabled:
                           default: false
                           description: Enabled toggles the Microsoft Teams integration.
@@ -11467,8 +11506,8 @@ spec:
                           description: |-
                             HomeChannel is the Teams conversation the agent's proactive posts go
                             to: on the Hermes path the default conversation for scheduled
-                            messages; with the gateway's Teams backend armed (the operator's
-                            A2A_TEAMS_BACKEND switch), the home its chat.notify route posts alerts
+                            messages; with the gateway serving Teams (backend "gateway"), the
+                            home its chat.notify route posts alerts
                             and reports into. A conversation id: "19:..." (a channel ends in
                             @thread.tacv2, a group or meeting chat in @thread.v2) or "a:..." (a
                             personal chat), never a thread (no ";messageid="); the gateway refuses
@@ -11702,6 +11741,180 @@ spec:
                         - endpoint
                       type: object
                   type: object
+                proxy:
+                  description:
+                    Proxy is the outbound HTTP proxy for the requests that
+                    leave the cluster.
+                  properties:
+                    caBundleRef:
+                      description: |-
+                        CABundleRef names the CA certificates of a proxy that re-signs HTTPS.
+                        The credential broker, the A2A gateway and the Teams inbound receiver
+                        trust them beside the public CAs for every request they make out of the
+                        cluster, and the chart does the same for LiteLLM. The agent container
+                        gets nothing. It needs httpsProxy.
+                      properties:
+                        key:
+                          default: ca.crt
+                          description: |-
+                            Key is the Secret key that holds the PEM certificates. Defaults to
+                            "ca.crt".
+                          maxLength: 253
+                          pattern: ^[-._a-zA-Z0-9]+$
+                          type: string
+                        name:
+                          description: |-
+                            Name is the Secret's name, in the PlatformAgent's namespace: a
+                            lowercase DNS subdomain.
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                      required:
+                        - name
+                      type: object
+                      x-kubernetes-validations:
+                        - message: caBundleRef.key may not be . or start with ..
+                          rule: "!has(self.key) || !(self.key == '.' || self.key.startsWith('..'))"
+                    egress:
+                      description: |-
+                        Egress says where the proxy listens, as CIDR-and-port rules in the form
+                        spec.networkPolicy.additionalEgress takes and with the same checks. A
+                        NetworkPolicy cannot name a host, so a proxy on a private address is
+                        unreachable from the pods' egress policies until its address is listed
+                        here. A proxy on a public address and port 443 needs none.
+                      items:
+                        description: |-
+                          EgressRule is a deliberately narrow projection of networkingv1.NetworkPolicyEgressRule:
+                          CIDR + port list only. It keeps the CRD OpenAPI small and forbids the selector-based
+                          peers that would let a CR reference pods/namespaces the operator does not vet.
+                        properties:
+                          ports:
+                            description: |-
+                              Ports restricts the rule to these destination ports. Omitting it emits a rule
+                              with peers and no ports, which in NetworkPolicy semantics permits EVERY port
+                              to those peers -- the mirror of the case the operator refuses to emit, a rule
+                              with ports and no surviving peer. That is standard NetworkPolicy behaviour and
+                              a legitimate thing to ask for, so it is admitted rather than blocked and
+                              nothing is logged; list the ports if you did not mean it.
+                            items:
+                              description: EgressPort defines a port and transport protocol.
+                              properties:
+                                port:
+                                  format: int32
+                                  maximum: 65535
+                                  minimum: 1
+                                  type: integer
+                                protocol:
+                                  enum:
+                                    - TCP
+                                    - UDP
+                                    - SCTP
+                                  type: string
+                              required:
+                                - port
+                                - protocol
+                              type: object
+                            maxItems: 16
+                            type: array
+                          to:
+                            items:
+                              description:
+                                EgressPeer defines a CIDR block and optional
+                                exclusions.
+                              properties:
+                                cidr:
+                                  description: |-
+                                    CIDR is an IPv4/IPv6 block or host IP, e.g. 10.0.0.0/24 or 10.0.0.1.
+
+                                    The prefix length is bounded by the pattern rather than left to the resolver:
+                                    12-32 for IPv4 and 48-128 for IPv6, the same floors toEgressRules enforces.
+                                    Stating them at admission turns "the rule silently never took effect" into an
+                                    apply-time error.
+
+                                    One case the pattern cannot express and the resolver handles instead: an
+                                    IPv4-mapped IPv6 block such as ::ffff:0:0/96 is a 128-bit prefix by every
+                                    textual measure, so it clears the IPv6 floor here, and is then collapsed to its
+                                    IPv4 equivalent and re-measured against the IPv4 floor by normalizeCIDRTarget --
+                                    which is what stops it emitting as 0.0.0.0/0. Excluding the mapped form by
+                                    regex would mean enumerating every zero-compression spelling of the first five
+                                    hextets; the resolver decides it in one comparison.
+                                  maxLength: 49
+                                  minLength: 1
+                                  pattern: ^((((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(/(1[2-9]|2[0-9]|3[0-2]))?)|(([0-9a-fA-F]{0,4}:){1,7}[0-9a-fA-F]{0,4}(/(4[89]|[5-9][0-9]|1[01][0-9]|12[0-8]))?))$
+                                  type: string
+                                except:
+                                  description: |-
+                                    Except carves ranges out of CIDR. Each entry must be a strict subset of CIDR --
+                                    contained by it and narrower than it -- because ValidateIPBlock rejects the
+                                    whole NetworkPolicy otherwise, which would freeze every other egress rule at
+                                    its previous revision. The resolver applies the same test and drops an except
+                                    that fails it rather than forwarding it.
+
+                                    An entry may be a bare host address as well as a block, the same as CIDR above
+                                    -- a bare address means a /32 or /128. The prefix is optional here for that
+                                    symmetry alone: writing 10.0.1.5 next to a cidr that accepts 10.0.1.5 should
+                                    not be an apply-time rejection quoting a 200-character regex. Unlike CIDR
+                                    there is no prefix floor, because an except is bounded by having to be a
+                                    strict subset of its peer.
+                                  items:
+                                    maxLength: 49
+                                    pattern: ^((((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(/([0-9]|[12][0-9]|3[0-2]))?)|(([0-9a-fA-F]{0,4}:){1,7}[0-9a-fA-F]{0,4}(/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?))$
+                                    type: string
+                                  maxItems: 16
+                                  type: array
+                              required:
+                                - cidr
+                              type: object
+                            maxItems: 16
+                            minItems: 1
+                            type: array
+                        required:
+                          - to
+                        type: object
+                      maxItems: 8
+                      type: array
+                    httpProxy:
+                      description: |-
+                        HTTPProxy is the proxy for plain HTTP requests, as HTTP_PROXY takes it:
+                        a URL with a host and no path, such as http://proxy.corp.example:3128.
+                        The host is a name, an IPv4 address or a bracketed IPv6 address. It
+                        carries no credentials: the value is written into pod specs, which
+                        are readable far more widely than a Secret.
+                      maxLength: 255
+                      pattern: ^https?://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.?|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?/?$
+                      type: string
+                    httpsProxy:
+                      description: |-
+                        HTTPSProxy is the proxy for HTTPS requests, as HTTPS_PROXY takes it, in
+                        the same form as HTTPProxy.
+                      maxLength: 255
+                      pattern: ^https?://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.?|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?/?$
+                      type: string
+                    noProxy:
+                      description: |-
+                        NoProxy lists further hosts that bypass the proxy: a host name, a domain
+                        suffix with a leading dot, an IP address or a CIDR block. The operator
+                        always bypasses localhost, names ending in .svc or .cluster.local, the
+                        metadata server and the Kubernetes API's Service address; this adds to
+                        that list. An in-cluster host written as <svc> or <svc>.<ns> matches
+                        none of those and belongs here.
+                      items:
+                        maxLength: 253
+                        pattern: ^[A-Za-z0-9.*:/_\[\]-]+$
+                        type: string
+                      maxItems: 64
+                      type: array
+                  type: object
+                  x-kubernetes-validations:
+                    - message:
+                        "spec.proxy names no proxy: set httpsProxy, httpProxy or
+                        both"
+                      rule: has(self.httpProxy) || has(self.httpsProxy)
+                    - message:
+                        "spec.proxy.caBundleRef needs spec.proxy.httpsProxy: the
+                        bundle is for a proxy that re-signs HTTPS"
+                      rule: "!has(self.caBundleRef) || has(self.httpsProxy)"
                 schedules:
                   description: |-
                     Schedules suspends built-in schedules: the built-in AgentSchedules the
@@ -13471,7 +13684,8 @@ spec:
                         person's last message ages out of the window. A 0 is a reading. Absent
                         until the first reading, after two polls in a row without one, while a
                         chat platform the install enables is served through Hermes (Microsoft
-                        Teams, unless the operator arms the gateway's Teams backend), and
+                        Teams on the Hermes path: spec.integration.teams.backend: hermes, or the
+                        operator's A2A_TEAMS_BACKEND=false with no backend named), and
                         while the served CRD
                         predates the field. Moves neither LastActiveTime nor
                         LastHumanActiveTime.
