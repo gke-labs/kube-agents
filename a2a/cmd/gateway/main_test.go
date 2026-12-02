@@ -339,6 +339,47 @@ func TestTheInjectRouteArmsOnlyWithTheInjectDoor(t *testing.T) {
 	}
 }
 
+// keepingConversations is stubConversations that also keeps reports, as the
+// gateway's own conversations do.
+type keepingConversations struct{ stubConversations }
+
+func (keepingConversations) KeepReport(string, string, string) {}
+
+// TestThePlantRouteArmsOnlyWithTheInjectDoor holds the gateway half of the
+// plant route's gate: the door's plant route stays refused (404) until
+// realMain hands an armed door the gateway's report keeper, which it does
+// beside the inject notify route. A door built without that hand-over, and
+// every install with no inject door, has no plant route at all.
+func TestThePlantRouteArmsOnlyWithTheInjectDoor(t *testing.T) {
+	cfg := &gateway.Config{InjectListen: "127.0.0.1:0", InjectToken: "inject-plant-test-token"}
+	door, err := newInjectDoor(cfg, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if door.PlantArmed() {
+		t.Fatal("a door nothing armed takes plants")
+	}
+	keeping := func(gateway.Adapter) gateway.NotifyConversations { return keepingConversations{} }
+	if injectNotifier(door, keeping, slog.Default()) == nil || !door.PlantArmed() {
+		t.Fatal("the armed inject door has no plant route")
+	}
+	// Conversations that keep no reports arm no plant: a plant there would
+	// be kept nowhere, and no turn could carry it.
+	bare, err := newInjectDoor(cfg, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub := func(gateway.Adapter) gateway.NotifyConversations { return stubConversations{} }
+	if injectNotifier(bare, stub, slog.Default()); bare.PlantArmed() {
+		t.Fatal("a door whose conversations keep nothing takes plants")
+	}
+	// A production-shaped config arms no inject door, so there is no door to
+	// plant on.
+	if (&gateway.Config{}).InjectArmed() {
+		t.Fatal("a config with no inject listen address arms the inject door")
+	}
+}
+
 // TestComposeAdaptersKeepsTheDoorOnTop builds the stack realMain drives with
 // both doors in it, the case nothing else exercises. The inject door has to
 // sit above the mux: the gateway finds its probe and observers by type

@@ -476,13 +476,19 @@ func chatNotifiers(cfg *gateway.Config, backends map[string]gateway.Adapter, con
 // injectNotifier builds the inject door's chat.notify route, or nil when the
 // door is not armed (door nil): the gateway then neither subscribes to nor
 // answers chat.notify.inject, and a publish there finds no responder even
-// where a grant would let it through.
+// where a grant would let it through. It also arms the door's eval-only plant
+// route with the same conversations' report keeper (inject_plant.go), so the
+// plant route exists exactly where the inject notify route does.
 func injectNotifier(door *gateway.InjectAdapter, conversations func(gateway.Adapter) gateway.NotifyConversations, log *slog.Logger) *gateway.Notifier {
 	if door == nil {
 		return nil
 	}
+	conv := conversations(door)
 	n := gateway.NewInjectNotifier(door, log)
-	n.SetConversations(conversations(door))
+	n.SetConversations(conv)
+	if keeper, ok := conv.(gateway.ReportKeeper); ok {
+		door.SetReportKeeper(keeper)
+	}
 	return n
 }
 

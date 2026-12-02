@@ -730,6 +730,9 @@ type InjectAdapter struct {
 	// allowConfirm is whether the door takes intent "confirm"
 	// (Config.InjectConfirm); set once by AllowConfirm before Start.
 	allowConfirm bool
+	// keeper arms the plant route (inject_plant.go): the gateway's report
+	// keeper, handed over by realMain for an armed door alone. Under mu.
+	keeper ReportKeeper
 	// firstEventGrace is the gateway's, reported to callers and never
 	// enforced here; see injectResponse.FirstEventGraceSeconds.
 	firstEventGrace time.Duration
@@ -2088,11 +2091,15 @@ func (a *InjectAdapter) handleConversation(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	raw := strings.TrimPrefix(r.URL.Path, conversationsPath)
-	// The cancel route lives under the conversation it acts on, so one
-	// pattern serves both and the key is parsed once.
+	// The cancel and plant routes live under the conversation they act on,
+	// so one pattern serves all three and the key is parsed once.
 	cancel := strings.HasSuffix(raw, cancelSuffix)
 	if cancel {
 		raw = strings.TrimSuffix(raw, cancelSuffix)
+	}
+	plantReport := !cancel && strings.HasSuffix(raw, plantReportSuffix)
+	if plantReport {
+		raw = strings.TrimSuffix(raw, plantReportSuffix)
 	}
 	if raw == "" {
 		injectError(w, http.StatusBadRequest, "no conversation in the path")
@@ -2112,6 +2119,10 @@ func (a *InjectAdapter) handleConversation(w http.ResponseWriter, r *http.Reques
 	}
 	if cancel {
 		a.handleCancel(w, r, key)
+		return
+	}
+	if plantReport {
+		a.handlePlantReport(w, r, key)
 		return
 	}
 	if r.Method != http.MethodGet {

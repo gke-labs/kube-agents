@@ -1628,6 +1628,18 @@ not be silent about it.
   kills the run inside the kill grace with a `canceled-by-request` terminal. That look-ahead is
   the bridge's work, not the door's
   ([`a2a/docs/hermes-bridge.md`](../../a2a/docs/hermes-bridge.md), "Lifecycle, steering, cancel").
+- `POST /conversations/{key}/plant-report` puts a report on the conversation the way the
+  `chat.notify` route posts a scheduled report or a card's report into a thread, with no task or
+  agent behind it, so an eval can send a human turn under a report the answering session never
+  produced (the bench's `[bench:reply-under-planted-report]`). The body is `{"text": ...}`, held
+  to a `pushedReport` part's cap. The door appends one relayed entry marked `report` and `kept`,
+  keeps the text under a root it mints (`planted-<hex>`, a task id's shape that names no task),
+  and answers `{"conversation", "root", "messageId"}`; a turn whose `replyTo` names that root
+  carries the report as its `pushedReport` part, as a turn under a card's report does. The key
+  check is the other routes', so only an `inject:` conversation can be planted on. The route
+  answers 404 unless the gateway handed the door its report keeper, which `realMain` does
+  beside the inject notify route, for an armed door alone. No other door or route can produce
+  a planted report.
 
 All five adapter operations are implemented rather than a subset the session manager has to
 special-case. The session key is `inject:<key>`, `Kind` is `dm`, `Roster` is the requester alone
