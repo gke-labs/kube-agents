@@ -702,6 +702,7 @@ func TestAProfileWorkerBindsNoDelegateSocket(t *testing.T) {
 // predates the opt-in turns the tool off on every profile pod, and a pod with
 // the opt-in alone (the tool switched off by hand) gets no tool either.
 func TestAProfileWorkerKeepsTheDelegateSocketOnlyWhenItsProfileDelegates(t *testing.T) {
+	keepActiveHarness(t)
 	for _, tc := range []struct {
 		name, delegates, tool string
 		want                  bool
