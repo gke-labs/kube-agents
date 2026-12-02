@@ -83,7 +83,8 @@ func grantOf(t *testing.T, r *rig, env *lib.Envelope) capability.Entry {
 // dispatcher's reader takes from its authority block are want, its grant
 // binds exactly want, and the verifier's own check (PermitsProfile) permits
 // the run with the claims the block carries, against the grant the gateway
-// minted, and refuses it with none when want names any.
+// minted, checked, and with none when want names any permits it only
+// unchecked (the verifier's downgrade), so nothing mints the claims.
 func assertClaims(t *testing.T, r *rig, env *lib.Envelope, want capability.RunClaims) {
 	t.Helper()
 	claimed, err := capability.RunClaimsFromAuthority(env.Authority)
@@ -97,12 +98,12 @@ func assertClaims(t *testing.T, r *rig, env *lib.Envelope, want capability.RunCl
 	if !runClaimsEqual(capability.RunClaims{Requester: entry.Requester, Interactive: entry.Interactive, ScheduledRun: entry.ScheduledRun}, want) {
 		t.Fatalf("grant claims requester %+v interactive %v, want %+v", entry.Requester, entry.Interactive, want)
 	}
-	if err := capability.PermitsProfile(entry, entry.Profile, entry.Tier, entry.Scope, nil, claimed); err != nil {
-		t.Fatalf("the verifier refuses the block's claims against the gateway's grant: %v", err)
+	if checked, err := capability.PermitsProfile(entry, entry.Profile, entry.Tier, entry.Scope, nil, claimed); err != nil || !checked {
+		t.Fatalf("the verifier refuses the block's claims against the gateway's grant, or leaves them unchecked: checked %v, err %v", checked, err)
 	}
 	if want.Requester != nil || want.Interactive {
-		if err := capability.PermitsProfile(entry, entry.Profile, entry.Tier, entry.Scope, nil, capability.RunClaims{}); err == nil {
-			t.Fatal("the grant permits a run claiming none of the claims it binds")
+		if checked, err := capability.PermitsProfile(entry, entry.Profile, entry.Tier, entry.Scope, nil, capability.RunClaims{}); err != nil || checked {
+			t.Fatalf("a run claiming none of the claims the grant binds: checked %v, err %v; want permitted unchecked", checked, err)
 		}
 	}
 }

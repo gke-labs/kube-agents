@@ -128,8 +128,9 @@ func (m *Minter) Write(ctx context.Context, key string, e Entry) (Ref, error) {
 // profile, with the same install-wide scope. With the gateway's default-off
 // A2A_MINT_RUN_CLAIMS set, a person's profile root may also name its requester
 // (Requester, from runClaimsFor). On profile.run the verifier requires the
-// submission's run claims to equal the grant's, which is an identity check,
-// not a bound. Nothing intersects a capability with a per-requester ceiling,
+// submission's run claims to equal the grant's, or to be absent altogether, in
+// which case the task runs without them (PermitsProfile's downgrade). That is
+// an identity check, not a bound. Nothing intersects a capability with a per-requester ceiling,
 // because no per-requester ceiling exists: the bound an executor is held to is
 // its install's shared one.
 func (m *Minter) Mint(ctx context.Context, requestID string, e Entry) (Ref, error) {
