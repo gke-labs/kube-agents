@@ -143,6 +143,17 @@ GOOGLE_CHAT_SERVICE_ACCOUNT_ENV = "GOOGLE_CHAT_SERVICE_ACCOUNT"
 GOOGLE_CHAT_SUBSCRIPTION_PREFIX = "projects/"
 GOOGLE_CHAT_DISCOVERY_SERVICE = "chat"
 GOOGLE_CHAT_DISCOVERY_VERSION = "v1"
+# The platform namespace, as the operator names it in the pod spec. With the
+# namespace of a profile caller's own ServiceAccount (the profile namespace) it
+# is what a profile task's log read leaves out (withheld_log_namespaces).
+PLATFORM_NAMESPACE_ENV = "KUBE_DEFAULT_NAMESPACE"
+# A ServiceAccount's user name is `system:serviceaccount:<namespace>:<name>`.
+SERVICE_ACCOUNT_USER_PREFIX = "system:serviceaccount:"
+SERVICE_ACCOUNT_USER_SEPARATOR = ":"
+SERVICE_ACCOUNT_USER_PARTS = 2
+# A namespace's name is a DNS label; held to it here, so the names need no
+# escaping in the Logging clause that carries them.
+NAMESPACE_NAME_RE = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 
 # A kubectl read that names no cluster -- no `--context`, no `--kubeconfig`, no
 # KUBECONFIG forwarded by the shim -- runs on the host cluster through the
@@ -2787,8 +2798,8 @@ CALLER_ROLE_SHELL = "shell"
 CALLER_ROLE_CHAT = "chat"
 CALLER_ROLE_A2A_CHAT = "a2a-chat"
 # The operator sets this to "true" on the broker when the A2A gateway's teams
-# backend is the Teams queue's consumer (A2A_TEAMS_BACKEND); only then does the
-# a2a-chat role reach the Teams routes (see _teams_route_roles).
+# backend is the Teams queue's consumer (spec.integration.teams.backend); only
+# then does the a2a-chat role reach the Teams routes (see _teams_route_roles).
 TEAMS_A2A_CALLER_ENV = "CREDENTIAL_PROXY_TEAMS_A2A_CALLER"
 # The session pod the A2A gateway spawns, under the session pods' cluster
 # view (the session route's default, or the operator's A2A_SESSION_CLUSTER_VIEW). Exec route only, and within it gcloud only
@@ -3223,6 +3234,46 @@ def profile_api_relay_refusal(
     return None
 
 
+def withheld_log_namespaces(workload: str, environ: Mapping[str, str]) -> frozenset[str] | None:
+    """The namespaces whose container logs a profile task's log read leaves out:
+    the profile namespace and the platform namespace. None when the broker can't
+    name both, and then the read is refused.
+
+    The profile namespace is the namespace of the caller's attested
+    ServiceAccount (``workload``); the platform namespace is the one the
+    operator renders as PLATFORM_NAMESPACE_ENV.
+    """
+    if not workload.startswith(SERVICE_ACCOUNT_USER_PREFIX):
+        return None
+    parts = workload[len(SERVICE_ACCOUNT_USER_PREFIX):].split(SERVICE_ACCOUNT_USER_SEPARATOR)
+    if len(parts) != SERVICE_ACCOUNT_USER_PARTS:
+        return None
+    names = (parts[0], environ.get(PLATFORM_NAMESPACE_ENV, "").strip())
+    if not all(NAMESPACE_NAME_RE.fullmatch(name) for name in names):
+        return None
+    return frozenset(names)
+
+
+def withhold_own_logs(argv: list[str], workload: str, environ: Mapping[str, str]) -> list[str]:
+    """A profile caller's argv held to the log read rule, or ConfinementRefusal.
+
+    A log read by the profile role does not return the container logs of the
+    profile namespace or of the platform namespace, on each route that gives
+    the role one: a ``logging read`` gets the clause that leaves them out
+    (cluster_metadata_scope.without_namespace_logs), and a ``kubectl logs``
+    there is refused (task_confinement.check_log_namespaces). Each other
+    command comes back as it was.
+    """
+    namespaces = withheld_log_namespaces(workload, environ)
+    task_confinement.check_log_namespaces(argv, namespaces)
+    try:
+        return cluster_metadata_scope.without_namespace_logs(argv, namespaces)
+    except cluster_metadata_scope.WithheldLogs as exc:
+        raise task_confinement.ConfinementRefusal(
+            str(exc), rule=task_confinement.RULE_PROFILE_LOG_READ,
+        ) from exc
+
+
 def profile_vcs_refusal(principal: Any, verb: str) -> str | None:
     """Why a profile caller may not reach ``POST /v1/vcs/<verb>``, or None.
 
@@ -3594,9 +3645,9 @@ def _teams_route_roles(a2a_caller: bool) -> tuple[str, ...]:
     """The roles the Teams relay routes admit.
 
     The Hermes consumer's chat role always; the A2A gateway's a2a-chat role
-    only when the operator renders ``TEAMS_A2A_CALLER_ENV`` beside the switch
-    that makes the gateway the consumer. The broker has no other view of that
-    switch, and without the gate a Chat-armed gateway's token could drain or
+    only when the operator renders ``TEAMS_A2A_CALLER_ENV``, which it does
+    while the gateway serves Teams. The broker has no other view of which
+    consumer the install has, and without the gate a Chat-armed gateway's token could drain or
     feed the Hermes consumer's queue and post as the Teams bot on an install
     whose Teams stays on Hermes.
     """
@@ -3618,15 +3669,18 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # The Teams queue intake is the one route the inbound receiver reaches,
     # and by POST alone. It sits before the Teams prefix below so the exact
     # path wins: the install's Teams consumer (TEAMS_ROUTE_ROLES: the chat
-    # role, or the a2a-chat role under A2A_TEAMS_BACKEND) plus the receiver.
+    # role, or the a2a-chat role where the A2A gateway serves Teams) plus the
+    # receiver.
     # As a prefix the entry below also covers the pull (GET on the same path)
     # and the receipts under it, so _role_permits holds the teams-inbound
     # role to the exact path and method on top of this table.
     (TEAMS_INBOUND_ROUTE, TEAMS_ROUTE_ROLES + (CALLER_ROLE_TEAMS_INBOUND,)),
     # The Teams relay serves whichever gateway the install arms on it: the
     # Hermes consumer (chat role), or the A2A gateway's teams backend
-    # (a2a-chat role) when the operator runs with A2A_TEAMS_BACKEND=true and
-    # says so to the broker (TEAMS_A2A_CALLER_ENV, _teams_route_roles). One
+    # (a2a-chat role) when the operator makes it the consumer
+    # (spec.integration.teams.backend, or none named and no
+    # A2A_TEAMS_BACKEND=false on the operator)
+    # and says so to the broker (TEAMS_A2A_CALLER_ENV, _teams_route_roles). One
     # queue, one consumer per install; the prefix sits before the bare chat
     # prefix so it is reachable.
     ("/v1/chat/teams/", TEAMS_ROUTE_ROLES),
@@ -6278,7 +6332,8 @@ class Principal:
     ``caller`` stays None until then for every role but one: a profile
     caller's verified task credential (#3889) fills it with the task and the
     credential's jti, and ``task`` and ``task_target`` with its claims
-    (``task_target`` is None for a report credential, #5619). That
+    (``task_target`` is None for a report credential, #5619; a claims-only
+    credential, #5624, fills none of them, ProfileTaskGate.admit). That
     credential arrives in a request header (TASK_CREDENTIAL_HEADER), never the
     body, and is bound to the pod the TokenReview attested before anything
     reads it (ProfileTaskGate). What must hold is that none of these fields is
@@ -7279,7 +7334,8 @@ PROFILE_IDENTITIES_ENV = "CREDENTIAL_PROXY_PROFILE_IDENTITIES"
 TASK_SIGNING_KEYS_ENV = "A2A_TASK_SIGNING_PUBLIC_KEYS"
 TASK_CREDENTIAL_MAX_LIFETIME_ENV = "A2A_TASK_CREDENTIAL_MAX_LIFETIME"
 # The audit rule a refused task credential is recorded under. Confinement
-# refusals are task_confinement.RULE_TASK_TARGET, except a local-only-shaped
+# refusals are task_confinement.RULE_TASK_TARGET, or RULE_PROFILE_LOG_READ for
+# the log read rule (withhold_own_logs), except a local-only-shaped
 # command the read-only policy refuses, which carries a denylist or policy rule.
 RULE_TASK_CREDENTIAL = "caller.task-credential"
 # A report credential on a route outside REPORT_CREDENTIAL_ROUTES.
@@ -7332,8 +7388,15 @@ class ProfileTaskGate:
         Raises TaskCredentialRefused for a credential that is present and
         fails: one that doesn't verify, is bound to another pod, UID, profile
         or tier, or names a target that isn't a GKE cluster. A report
-        credential (no target) is admitted with no ``task_target``; the
-        handler holds it to REPORT_CREDENTIAL_ROUTES.
+        credential (no target, ``report_only``) is admitted with no
+        ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES.
+
+        A claims-only credential (no target, ``claims_only``, #5624) is bound
+        like any other, so one minted for another pod, UID, profile or tier is
+        refused, and is then no task: ``principal`` comes back unchanged, as
+        with no credential, so its holder gets local-only commands and nothing
+        a task, or a report credential, reaches. No reader downstream sees its
+        claims; a later piece that reads them adds the field it needs.
         """
         if token is None or not token.strip():
             return principal
@@ -7354,8 +7417,14 @@ class ProfileTaskGate:
             )
         except verifier.TaskCredentialError as exc:
             raise TaskCredentialRefused(f"{exc} (jti {claims.jti})") from exc
+        if claims.claims_only:
+            return principal
         if claims.report_only:
             return replace(principal, caller=f"task {claims.task} jti {claims.jti}", task=claims, task_target=None)
+        if claims.target is None:
+            # The verifier admits no other targetless shape; refused here too
+            # so a later one it learns is no task with a target of None.
+            raise TaskCredentialRefused(f"the task credential names no target (jti {claims.jti})")
         target = task_confinement.target_from_claims(
             claims.target.project, claims.target.location, claims.target.cluster
         )
@@ -9627,8 +9696,29 @@ TEAMS_REACTION_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 TEAMS_REACTION_METHODS = frozenset({"PUT", "DELETE"})
-TEAMS_RELAY_METHODS = frozenset({"POST", "PUT"}) | TEAMS_REACTION_METHODS
-# Bot Framework's Create Conversation: the one call outside a conversation's
+# Bot Framework's Get Conversation Paged Members: the one read the relay
+# serves, a GET with no body on one conversation's members, matched whole.
+# GET is admitted on no other path. The relay writes the query itself (one
+# page, never a continuation token) and does not pass Microsoft's answer on:
+# it returns each member's two ids and whether a further page exists, so no
+# name, email, UPN, role or tenant leaves the broker. The conversation
+# segment admits printable ASCII only, less `/ ? # % \`, matched with case
+# folding off (it would let `K`, U+212A, in as `k`), and is never a lone `.`.
+TEAMS_MEMBERS_METHOD = "GET"
+TEAMS_MEMBERS_PATH_RE = re.compile(
+    r"v3/conversations/(?!\./)((?-i:(?![/?#%\\])[\x21-\x7e])+)/pagedmembers", re.IGNORECASE
+)
+# The gateway keeps at most 32 members of a conversation and one page is all
+# it reads, so a page this size is more than it uses.
+TEAMS_MEMBERS_PAGE_SIZE = 100
+TEAMS_MEMBERS_PATH_TEMPLATE = "v3/conversations/{conversation}/pagedmembers?pageSize={page_size}"
+TEAMS_MEMBERS_LIST_KEY = "members"
+TEAMS_MEMBERS_KEPT_KEYS = ("id", "aadObjectId")
+TEAMS_MEMBERS_CONTINUATION_KEY = "continuationToken"
+TEAMS_MEMBERS_MORE_KEY = "more"
+TEAMS_MEMBERS_MALFORMED = "Teams members answer is not a member list"
+TEAMS_RELAY_METHODS = frozenset({"POST", "PUT", TEAMS_MEMBERS_METHOD}) | TEAMS_REACTION_METHODS
+# Bot Framework's Create Conversation: the one write outside a conversation's
 # activities. The relay serves it for a one-to-one chat between the bot and
 # one person of the install's tenant, and writes the request body itself from
 # the member's id, so a caller can name who the chat is with and nothing else:
@@ -9968,6 +10058,32 @@ class TeamsRelay:
             TEAMS_CREATE_IS_GROUP_KEY: False,
         }
 
+    @staticmethod
+    def _members_answer(content: bytes) -> dict[str, Any]:
+        """Microsoft's paged members answer cut down to ids and a ``more`` flag.
+
+        Each member keeps ``id`` and ``aadObjectId`` when they are strings and
+        nothing else; ``more`` says a continuation token came back. An answer
+        that is not a JSON object with a ``members`` list is an upstream
+        fault, which the route answers 502.
+        """
+        try:
+            answer = json.loads(content.decode("utf-8"))
+        except Exception as exc:
+            raise TeamsUpstreamError(TEAMS_MEMBERS_MALFORMED) from exc
+        members = answer.get(TEAMS_MEMBERS_LIST_KEY) if isinstance(answer, dict) else None
+        if not isinstance(members, list):
+            raise TeamsUpstreamError(TEAMS_MEMBERS_MALFORMED)
+        continuation = answer.get(TEAMS_MEMBERS_CONTINUATION_KEY)
+        return {
+            TEAMS_MEMBERS_LIST_KEY: [
+                {key: member[key] for key in TEAMS_MEMBERS_KEPT_KEYS if isinstance(member.get(key), str)}
+                for member in members
+                if isinstance(member, dict)
+            ],
+            TEAMS_MEMBERS_MORE_KEY: isinstance(continuation, str) and continuation != "",
+        }
+
     def api_call(
         self,
         service_url: str,
@@ -9983,13 +10099,26 @@ class TeamsRelay:
         if upper_method not in TEAMS_RELAY_METHODS:
             raise ValueError(f"Teams relay refuses HTTP method: {method}")
         clean_path = path.lstrip("/")
+        members_read = False
         if clean_path.lower() == TEAMS_CREATE_CONVERSATION_PATH:
             clean_path = TEAMS_CREATE_CONVERSATION_PATH
             payload = self._create_conversation_body(upper_method, payload)
         else:
             if ".." in clean_path.split("/"):
                 raise ValueError(f"Teams relay refuses endpoint: {path}")
-            if TEAMS_REACTION_PATH_RE.match(clean_path):
+            members_path = TEAMS_MEMBERS_PATH_RE.fullmatch(clean_path)
+            if members_path:
+                if upper_method != TEAMS_MEMBERS_METHOD:
+                    raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
+                if payload is not None:
+                    raise ValueError("Teams relay reads a conversation's members with no payload")
+                members_read = True
+                clean_path = TEAMS_MEMBERS_PATH_TEMPLATE.format(
+                    conversation=members_path.group(1), page_size=TEAMS_MEMBERS_PAGE_SIZE
+                )
+            elif upper_method == TEAMS_MEMBERS_METHOD:
+                raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
+            elif TEAMS_REACTION_PATH_RE.match(clean_path):
                 if upper_method not in TEAMS_REACTION_METHODS:
                     raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
             elif not TEAMS_ALLOWED_ACTIVITY_PATH_RE.match(clean_path):
@@ -10021,6 +10150,8 @@ class TeamsRelay:
         )
         with self._open_url(req, timeout=30) as resp:
             content = resp.read()
+            if members_read:
+                return self._members_answer(content)
             if content:
                 try:
                     return json.loads(content.decode("utf-8"))
@@ -17730,7 +17861,8 @@ def mcp_relay_decision(
     A profile worker (#3658) reaches the relay only inside a task: a warm pod
     between tasks holds no task credential, so it gets no reads. With one, it
     is held to mcp_policy.PROFILE_SERVER_TOOLS; a report credential counts as
-    none. Everyone else gets the table.
+    none, and a claims-only one never arrives as a task (ProfileTaskGate.admit).
+    Everyone else gets the table.
     """
     if principal is None or principal.role != CALLER_ROLE_PROFILE:
         return mcp_policy.evaluate(server_name, message), None
@@ -18916,6 +19048,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         confined: task_confinement.Confined | None = None
         if principal.role == CALLER_ROLE_PROFILE:
             try:
+                # A profile task's log read leaves out the container logs of
+                # the profile namespace and of the platform namespace
+                # (withhold_own_logs), whether or not the install excludes
+                # a cluster.
+                argv = withhold_own_logs(argv, principal.workload, os.environ)
                 confined = task_confinement.confine(argv, kubeconfig_context, principal.task_target)
             except task_confinement.ConfinementRefusal as exc:
                 # A local-only-shaped command the read-only policy refused is

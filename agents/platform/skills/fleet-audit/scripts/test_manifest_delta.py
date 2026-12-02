@@ -115,6 +115,14 @@ class DigestTest(unittest.TestCase):
         aged = manifest()
         aged["clusters"][0]["candidates"][0].update(excerpt="phase=Available, unclaimed, AGE=13d", impact="idle for 13 days")
         self.assertEqual(manifest_delta.manifest_digest(aged), before)
+        recomputed = manifest(
+            uncovered_recommendations=[{"name": "projects/1/locations/us-central1/recommenders/r/recommendations/u1", "monthly_saving": "59.42 USD/month"}]
+        )
+        recomputed["clusters"][0]["candidates"][0]["corroboration"] = {
+            "recommendation": "projects/1/locations/us-central1/recommenders/r/recommendations/c1",
+            "monthly_saving": "12.34 USD/month",
+        }
+        self.assertEqual(manifest_delta.manifest_digest(recomputed), before)
         shuffled = manifest()
         shuffled["clusters"][0]["candidates"].append({"check": "x", "namespace": "", "object": "Namespace/x", "severity": "minor"})
         reordered = manifest()

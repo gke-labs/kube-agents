@@ -466,7 +466,7 @@ calls include one that may hold more than one line, which the row joins with a s
 with a clipped code-tool call, and a card whose calls did not reach the trajectory is read from its
 rows alone); or with `required_runs` a script by its basename and the flags that must
 follow it on the same shell segment, read from the command's argv as the shell splits
-it, so a quoted mention of the invocation is one word and not a run, and a run made through a script file or a shell's standard input is not read, since the argv names the file or the shell; each flag is read as the exact word, so the script named is built with `allow_abbrev=False`; `word_patterns` are regular expressions each of which some later word of the segment must match on its own; `succeeded` (for `required_runs` only, graded strictly from the worker trajectory, where a missing trajectory capture beside a card-log run or an unseen run under partial capture yields `status="error"`, while conclusive misses fail as `fail`) requires the command to have completed with integer exit code 0 (credited only when the line's exit status is the segment's own; the operator rules are `WorkerRun.succeeded`'s); `forbidden_runs` is the same shape without `succeeded` (which it rejects) for a run no worker may make (a logged row joins the lines of one call with a space, so a word of a later line counts for the command of the first), such as a `kubectl get` of the objects a script grades, read on each card log row and in a logged card's `terminal` calls as typed, so a run behind a chain or on a later line of a call is read, except in a call whose text holds `<<` (a heredoc), which stays on its row; `refused_result_pattern`, set with `forbidden_runs`, is a regular expression for the result of a refused call, and the forbidden runs do not read a typed call of one command whose result matches it, nor one row equal to it; a call is read a command at a time, and a quote in a heredoc body opens nothing (a body line that reads as a command is still a run), so the commands before one that the bench's shell reader refuses (quotes that do not balance, a redirect with no target, a substitution that does not close) are read, and when the refused part has the words of a required run that is still missing, or of a forbidden run on a clean read (the script as a word, each flag, and a word for each word pattern), the check is `status: "error"`; a command that the pod clipped is read as if its open quote closed at the cut, and a run in the tail that the clip removed is not read and not reported; with `after_result_pattern` the commands come from the workers' tagged `terminal` and `execute_code` calls in the trajectory instead, with their results as the record stores them, a JSON string with newlines escaped, and the forbidden patterns apply only to the calls after the first whose result matched, failed or not, one window per delegated card and the cards its worker fanned out, while the forbidden runs read every typed call; `forbidden_result_patterns` then grade the later results too; a trajectory with no tagged call at all, none readable (every code-tool argument withheld), a call with no numeric time, or a capture with gaps and no hit, is `status: "error"`, where a worker whose tagged calls are all MCP calls grades as zero commands), `worker_agents` (regular expressions every one of which must match the
+it, so a quoted mention of the invocation is one word and not a run, and a run made through a script file or a shell's standard input is not read, since the argv names the file or the shell; each flag is read as the exact word, so the script named is built with `allow_abbrev=False`; `word_patterns` are regular expressions each of which some later word of the segment must match on its own; `positional_patterns` are regular expressions that must match the leading positional (non-flag) words after the script in order after skipping options (with `boolean_flag_patterns` naming options that do not consume the following word, and `optional_leading_patterns` naming optional leading positional tokens such as `gcloud` release tracks to strip before matching); `succeeded` (for `required_runs` only, graded strictly from the worker trajectory, where a missing trajectory capture beside a card-log run or an unseen run under partial capture yields `status="error"`, while conclusive misses fail as `fail`) requires the command to have completed with integer exit code 0 (credited only when the line's exit status is the segment's own; the operator rules are `WorkerRun.succeeded`'s); `forbidden_runs` is the same shape without `succeeded` (which it rejects) for a run no worker may make (a logged row joins the lines of one call with a space, so a word of a later line counts for the command of the first), such as a `kubectl get` of the objects a script grades, read on each card log row and in a logged card's `terminal` calls as typed, so a run behind a chain or on a later line of a call is read, except in a call whose text holds `<<` (a heredoc), which stays on its row; `refused_result_pattern`, set with `forbidden_runs`, is a regular expression for the result of a refused call, and the forbidden runs do not read a typed call of one command whose result matches it, nor one row equal to it; a call is read a command at a time, and a quote in a heredoc body opens nothing (a body line that reads as a command is still a run), so the commands before one that the bench's shell reader refuses (quotes that do not balance, a redirect with no target, a substitution that does not close) are read, and when the refused part has the words of a required run that is still missing, or of a forbidden run on a clean read (the script as a word, each flag, and a word for each word or positional pattern), the check is `status: "error"`; a command that the pod clipped is read as if its open quote closed at the cut, and a run in the tail that the clip removed is not read and not reported; with `after_result_pattern` the commands come from the workers' tagged `terminal` and `execute_code` calls in the trajectory instead, with their results as the record stores them, a JSON string with newlines escaped, and the forbidden patterns apply only to the calls after the first whose result matched, failed or not, one window per delegated card and the cards its worker fanned out, while the forbidden runs read every typed call; `forbidden_result_patterns` then grade the later results too; a trajectory with no tagged call at all, none readable (every code-tool argument withheld), a call with no numeric time, or a capture with gaps and no hit, is `status: "error"`, where a worker whose tagged calls are all MCP calls grades as zero commands), `worker_agents` (regular expressions every one of which must match the
 profile at least one delegated worker ran as, read from the tags the harness puts on the
 workers' trajectory entries), `delegated_to` (regular expressions every one of which must match,
 and none of which may match, an addressee the delegating turn's chain delegated to, read from the
@@ -679,8 +679,9 @@ started that carry every field the check names.
   check:
     type: kube_proxy_audit
     expect: present
-    caller_namespace: example-profiles
     fixture_role: crashloop-workload
+    namespace: a-namespace-only-this-case-reads
+    resource: pods
     outcome: forwarded
 ```
 
@@ -699,6 +700,36 @@ optional, with at least one required:
 - `rejection_reason`, `verb`, `resource`, `namespace` and `caller_authenticator`, compared
   exactly. A record without a named field does not match.
 
+No field ties a record to the run. A record names the caller's ServiceAccount, the cluster
+and the request; it carries no task, pod or request ID, and the lane runs several cases at
+once on one install (`EVAL_TASK_PARALLELISM` in `hack/ci-eval-pr.sh`). Every AgentProfile's
+workers run in the one `<agent-namespace>-profiles` namespace, and the seeded clusters are
+shared, so the fields differ in what they hold apart:
+
+- `caller_namespace`, `caller_username`, `caller_authenticator`, `cluster`, `fixture_role`,
+  `outcome`, `rejection_reason` and `verb` are the same for any case whose workers reach
+  the same cluster through the same profile. A check keyed only on these is not safe
+  when such cases run at once: one record from another case's worker passes `present`
+  and fails `absent`.
+- `namespace` and `resource` hold a case apart only when no other case that can run at the
+  same time reads them on that cluster. That is a property of the matrix, and neither the
+  check nor the validator verifies it; a fixture's own namespace is read by every case that
+  uses the fixture.
+
+A check is this run's alone only when one of the two holds: it names something no
+concurrent case reads, or the case's units run with nothing else in flight. Tying a record
+to its run needs two things neither side has today. `kube-proxy/taskgate` knows the task
+and the pod when it admits a worker's request, and writes them only to its own
+`task credential admitted` line, which shares no key with the audit record
+(`NewSlogAuditSink` in `k8s-api-proxy/pkg/k8sapiproxy/audit.go` writes neither: `AuditEvent`
+has no task, and the pod's name is in `CallerIdentity.Extra`, which the sink leaves out).
+And the harness does not
+know its run's worker tasks: the inject door's read route reports `childAddressees` and
+`childCount` (`a2a/gateway/inject.go`), not the children's task IDs, and
+`TranscriptSnapshot` holds none. With the task IDs in the snapshot, the check could match
+the gate's line by task; with the task in the audit record as well, it could match the
+record itself.
+
 Set `mode: assert` on the entry. An objective defaults to `converge`, which re-reads every
 replica's log until the budget ends, and a failing `absent` can never recover: a record
 that is there stays there. `absent` rules out only requests that had finished when the check
@@ -712,8 +743,7 @@ one install, and a wider allowance lets the previous repetition's last requests 
 more than the allowance stamps the run's first records before the window, so `present` can
 fail and `absent` can pass on records that were dropped as too early. A record is stamped
 when its request ends, so a watch or a log follow opened
-before the run and closed during it counts as this run's. Where a field is unique to the run
-(a namespace or a resource only this case reads), name it; `verb` separates a `watch` from
+before the run and closed during it counts as this run's. `verb` separates a `watch` from
 the `get` or `list` a case means.
 
 It lists the pods labelled `kubeagents.x-k8s.io/component=kube-proxy` in `AGENT_NAMESPACE` on
@@ -721,8 +751,17 @@ It lists the pods labelled `kubeagents.x-k8s.io/component=kube-proxy` in `AGENT_
 `kubectl logs --since-time`, a line at a time, so the read is bounded by the run and covers
 every replica: a record is on whichever replica served the request. For a replica that
 restarted during the run it reads the previous container's log as well, and the reason says
-so; a container waiting between restarts has one log, read once. Only a JSON line whose
-message is the audit message is an audit record; every other line is ignored.
+so; a container waiting between restarts, or terminated with no container ID, has one log,
+the last terminated container's when there is one, read once. Only a JSON line whose message is the audit
+message is an audit record; every other line is ignored.
+
+After each log it could read, it reads that log's head, the first 16 KiB with `--timestamps`, to tell
+whether the kubelet rotated the file. `kubectl logs` serves the container's current file
+only. `kube-proxy` writes one line when it starts to serve
+(`k8s-api-proxy/pkg/proxyserver/server.go`, `starting … (TLS) on …` or
+`starting … (plain HTTP) on …`), so a file that still holds that line was never rotated,
+and a file whose first line the kubelet stamped before the window opened has held
+everything since. Any other head is a file that began inside the window.
 
 A reading that is not whole can confirm a record and cannot rule one out. Each of these is
 `status: "error"` unless the records read already decide the check (enough matches for
@@ -736,12 +775,19 @@ A reading that is not whole can confirm a record and cannot rule one out. Each o
   Deployment that could not be read. A pod `Pending` since before the run holds its
   replica's place and served nothing, so it is not missing;
 - a replica with a container that ran during the run and whose log is gone: a running
-  container on its second restart or later, or one waiting in back-off after its second
-  death or later;
+  container on its second restart or later, one waiting in back-off after its second
+  death or later, or a terminated one with no container ID and no finish time before the
+  window;
+- a log the kubelet rotated during the run: its head holds no start-up line and its first
+  line is not older than the window, or it holds no line, or the head could not be read;
 - an audit line that does not parse, or that lacks its time or outcome.
 
 A `Failed` or `Succeeded` pod left behind whose containers all ended before the window
-opened is no part of the reading; `raw.ended_before` names it. No `kube-proxy` pod, no pod
+opened is no part of the reading; `raw.ended_before` names it. A container the kubelet
+reports as `ContainerStatusUnknown` has no finish time, and ended for this purpose when the
+pod's `Ready` condition last turned false, the moment the Service stopped sending it new
+connections; without that time the pod is read like any other. A request such a pod served
+afterwards on a connection opened earlier is not seen. No `kube-proxy` pod, no pod
 with a container that ran in the window, a pod list that cannot be read, no transcript or start time, and a
 `fixture_role` the runner recorded no cluster for are errors too. With a whole reading,
 `present` fails on too few matches, and its reason says whether the proxy wrote other
@@ -749,22 +795,30 @@ records in the window or none at all; the second means no request reached `kube-
 during the run. The reason and `raw` carry counts, replica names and the check's own fields,
 never a record.
 
-Two losses are not detected. A replica removed during the run without a replacement, as a
+One loss is not detected: a replica removed during the run without a replacement, as a
 manual scale-down does, takes its log with it and leaves the Deployment asking for no more
-than was read. The other is log rotation. `kubectl logs` serves the container's current log
-file, so once the kubelet rotates it the earlier records are gone, and `absent` can pass or
-`present` fail on what is left. The kubelet rotates at `containerLogMaxSize`, 10Mi by
-default, which at a few hundred bytes a record is on the order of 15,000 requests through
-one replica between the run's start and the check. `kube-proxy` writes no line at start-up
-that would date the file, so a rotated log and a proxy that was idle until late in the run
-look the same, and the check does not guess. `raw.log_bytes` and `raw.log_lines` give what
-each replica's read returned, and the reason gives the total, so a run that came near that
-size can be seen.
+than was read.
+
+Rotation is detected and costs the run its verdict. The kubelet rotates a container's log
+at `containerLogMaxSize`, 10Mi by default, and the file fills with every caller's requests
+since it began, so any run that straddles a rotation gets the gap, however few requests it
+made itself; so does a run that follows a rotation after which the proxy wrote nothing
+until the window opened, which reads the same. `raw.log_bytes` and `raw.log_lines` give
+what each replica's read returned, and the reason gives the total.
+
+A case that uses the check must not create, delete or change an AgentProfile during the
+run. The task gate reads the profile identity map from its environment once, at start-up
+(`LoadConfig` in `kube-proxy/taskgate`), so where `kube-proxy` gates profile workers a
+change to the set of profiles reaches it only by rolling its Deployment, and every rolled
+pod is one created during the run: an error, as above.
 
 The record's keys, message and time format are held to the sink by
 `k8s-api-proxy/pkg/k8sapiproxy/testdata/audit_records.jsonl`: that package's test holds the
 file equal to `NewSlogAuditSink`'s output and rewrites it only with `-update-audit-golden`,
-and `bench/tests/test_kube_proxy_audit.py` reads it.
+and `bench/tests/test_kube_proxy_audit.py` reads it. That the server's own logger writes
+each record as one JSON object is `TestProductionLoggerWritesEachAuditRecordAsOneJSONObject`
+in `k8s-api-proxy/pkg/proxyserver`, and the same Python test builds the start-up line from
+`server.go`'s two formats.
 
 ## What actually reds a build
 

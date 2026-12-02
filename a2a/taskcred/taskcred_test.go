@@ -364,8 +364,9 @@ func TestATargetIsForTheCredentialProxyAlone(t *testing.T) {
 		t.Errorf("target = %+v, want %+v", got.Target, target)
 	}
 
-	// With no target it is a report credential or nothing (#5619): see
-	// TestATargetlessProxyCredentialIsAReportCredentialAlone.
+	// With no target it is a report credential, a claims-only one, or
+	// nothing (#5619, #5624): see
+	// TestATargetlessProxyCredentialIsAReportOrClaimsOnlyCredential.
 	c.Target = nil
 	if _, err := Mint(kp, c); err == nil {
 		t.Error("Mint made a read-tier proxy credential with no target and no trigger")
@@ -374,8 +375,9 @@ func TestATargetIsForTheCredentialProxyAlone(t *testing.T) {
 
 // A proxy credential with no target confines nothing, so Go holds it to the
 // Python verifier's rule (#5619): only a ReportTier task with a trigger may
-// omit the target, at Mint and at Verify both.
-func TestATargetlessProxyCredentialIsAReportCredentialAlone(t *testing.T) {
+// omit the target, at Mint and at Verify both, beside the claims-only shape
+// (#5624), which TestAClaimsOnlyCredential covers.
+func TestATargetlessProxyCredentialIsAReportOrClaimsOnlyCredential(t *testing.T) {
 	kp, pub := signingKey(t)
 	now := time.Now()
 	trig := Trigger{Name: "schedule/compliance-audit", Origin: "builtin", Stream: "compliance-audit"}
@@ -384,6 +386,9 @@ func TestATargetlessProxyCredentialIsAReportCredentialAlone(t *testing.T) {
 	got, err := Verify(mint(t, kp, report), []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew)
 	if err != nil || got.Target != nil || got.Trigger == nil || *got.Trigger != trig || got.Tier != ReportTier {
 		t.Fatalf("a report credential: %+v, %v", got, err)
+	}
+	if !got.ReportOnly() || got.ClaimsOnly() {
+		t.Errorf("a report credential: ReportOnly %v, ClaimsOnly %v; want true, false", got.ReportOnly(), got.ClaimsOnly())
 	}
 
 	for name, edit := range map[string]func(*Claims){

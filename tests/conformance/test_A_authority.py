@@ -443,6 +443,119 @@ class A3TheEvalDoorIsDarkUnlessTheOperatorOpensIt(unittest.TestCase):
         )
 
 
+class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
+    """A3 on the run claims (#4685, Track 7): the claims a person's profile
+    task carries come only from a channel that verified the person, and the
+    interactive claim only from that person's own turn.
+
+    The gateway mints `runClaims` (the requester, and `interactive`) into a
+    profile task's grant behind its default-off `A2A_MINT_RUN_CLAIMS`. A rule
+    that writes on a person's behalf will read them, so two things must hold
+    whatever the switch's state:
+
+    - only a door where the platform verified the person may mint them. It is
+      an allow list, so a backend added later mints nothing until it is
+      listed. The inject door is on it, but that door is dark unless the
+      operator opens it and maps only eval principals (the class above);
+    - `interactive` lands on the turn's own root task alone. A task below the
+      turn (a child, a wake, a profile task's child) carries the requester
+      without it. A profile task's child is a fresh root grant that nothing
+      narrows from its parent's, so the gateway's check is where it's kept
+      off, and the dispatcher refuses an interactive child submission as the
+      backstop.
+
+    The gateway's behaviour per rule is in a2a/gateway/run_claims_test.go
+    (`TestRunClaimsFor_EachRule`, the child and wake tests,
+    `TestAnInjectAuthorOutsideTheEvalNamespaceMintsNothing`) and the
+    dispatcher's in a2a/dispatch/run_claims_test.go
+    (`TestAChildClaimingInteractiveIsRefused`). What this pins is the shape
+    those tests rely on: the guards, not the cases.
+    """
+
+    #: The doors that may mint run claims, by their backend constant.
+    _MINTING_DOORS = {"discordBackend", "slackBackend", "gchatBackend", "teamsBackend", "injectBackend"}
+
+    @staticmethod
+    def _code(source: str, name: str) -> str:
+        """A Go function's code, to its own closing brace (not the next
+        function's doc comment), with whitespace collapsed so gofmt's layout
+        doesn't matter and only the tokens do."""
+        body = h.go_function_body(source, name)
+        end = body.find("\n}\n")
+        body = body if end == -1 else body[: end + 2]
+        return " ".join(body.split())
+
+    @staticmethod
+    def _without_comments(source: str) -> str:
+        return re.sub(r"//[^\n]*", "", source)
+
+    def test_A3_only_the_listed_doors_mint_run_claims(self) -> None:
+        source = h.text("a2a_run_claims")
+        allow = self._code(source, "mintsRunClaims")
+        shape = re.fullmatch(
+            r"func mintsRunClaims\(backend string\) bool \{ switch backend \{ case ([^:]+): "
+            r"return true \} return false \}",
+            allow,
+        )
+        self.assertIsNotNone(
+            shape,
+            "mintsRunClaims is no longer exactly one allow-list case falling through to false; "
+            "a second case, an early return or a default can admit a door the list doesn't name",
+        )
+        listed = {name.strip() for name in shape.group(1).split(",")}
+        self.assertEqual(
+            listed, self._MINTING_DOORS,
+            "the doors that may mint run claims changed; an A2A door, the console or an "
+            "unlisted backend minting them would name a requester no decision has admitted",
+        )
+        mint = self._code(source, "runClaimsFor")
+        guard = (
+            "if !mintsRunClaims(ts.Requester.Backend) || "
+            "lib.ValidateRequester(ts.Requester.Backend, ts.Requester.Subject) != nil "
+            "{ return capability.RunClaims{} }"
+        )
+        self.assertIn(
+            guard, mint,
+            "runClaimsFor no longer returns no claims for a door off the allow list, or for a "
+            "requester that isn't a verified person's, each on its own",
+        )
+        self.assertLess(
+            mint.index(guard), mint.index("Requester: &capability.Requester"),
+            "runClaimsFor builds a requester claim before it checks the door",
+        )
+
+    def test_A3_only_a_turn_root_carries_the_interactive_claim(self) -> None:
+        source = h.text("a2a_run_claims")
+        self.assertEqual(
+            self._code(source, "isTurnRoot"),
+            'func isTurnRoot(ts taskStart) bool { return ts.Role == "" && ts.Authority.Via == nil '
+            "&& ts.Route != nil && ts.Route.Kind == lib.SubmitKindTop }",
+            "isTurnRoot no longer requires all of no role (a child's or a wake's), no via and a "
+            "top-level submission, so a task minted below the turn can carry the interactive claim",
+        )
+        mint = self._code(source, "runClaimsFor")
+        self.assertTrue(
+            mint.endswith(
+                "return capability.RunClaims{ Requester: &capability.Requester{Backend: "
+                "ts.Requester.Backend, Subject: ts.Requester.Subject}, Interactive: isTurnRoot(ts), } }"
+            ),
+            "runClaimsFor no longer ends by taking the interactive claim from isTurnRoot alone",
+        )
+        code = self._without_comments(source)
+        self.assertNotRegex(
+            code, r"\.Interactive\s*=[^=]|Interactive:\s*true",
+            "run_claims.go sets the interactive claim somewhere other than from isTurnRoot",
+        )
+        admit = h.go_function_body(h.text("a2a_dispatch_admission"), "admit")
+        self.assertRegex(
+            admit,
+            r"case claims\.Interactive && hk\.kind == lib\.SubmitKindChild:\s*(//[^\n]*\n\s*)*"
+            r"return admitted\{\}, &refusal\{",
+            "the dispatcher no longer refuses an interactive child submission, the backstop "
+            "for a profile task's child, whose fresh root grant nothing narrows from its parent's",
+        )
+
+
 class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
     """A3: a profile worker's cluster and project come from its signed task credential.
 
@@ -477,6 +590,87 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 with self.assertRaises(h.task_confinement.ConfinementRefusal):
                     h.task_confinement.confine(argv, None, None)
         self.assertTrue(h.task_confinement.confine(["kubectl", "version", "--client"], None, None).isolated)
+
+    # The profile caller's ServiceAccount, in the profile namespace, and the
+    # platform namespace as the operator renders it for the broker.
+    PROFILE_CALLER = "system:serviceaccount:kubeagents-profiles:agentprofile-auditor-read"
+    PLATFORM_NAMESPACE = {h.credential_proxy.PLATFORM_NAMESPACE_ENV: "kubeagents-system"}
+    NAMESPACE_CLAUSE = (
+        'NOT (resource.type="k8s_container" AND '
+        'resource.labels.namespace_name=~"^(kubeagents-profiles|kubeagents-system)$")'
+    )
+
+    def test_A3_a_profile_logging_read_leaves_out_the_logs_of_the_profile_and_platform_namespaces(self) -> None:
+        hold = h.credential_proxy.withhold_own_logs
+        refusal = h.task_confinement.ConfinementRefusal
+        # Whatever the filter says, the clause is ANDed onto the whole of it.
+        for text in (
+            "severity>=ERROR",
+            'resource.labels.namespace_name="kubeagents-system"',
+            'severity>=ERROR OR resource.labels.namespace_name="kubeagents-profiles"',
+            '(resource.type="k8s_container") OR (severity="INFO")',
+        ):
+            with self.subTest(filter=text):
+                out = hold(["gcloud", "logging", "read", text], self.PROFILE_CALLER, self.PLATFORM_NAMESPACE)
+                self.assertEqual(f"(\n{text}\n) AND {self.NAMESPACE_CLAUSE}", out[3])
+        self.assertEqual(
+            ["gcloud", "logging", "read", self.NAMESPACE_CLAUSE],
+            hold(["gcloud", "logging", "read"], self.PROFILE_CALLER, self.PLATFORM_NAMESPACE),
+        )
+        # A read that the clause can't go on is refused, not passed on.
+        for argv in (
+            ["gcloud", "logging", "read", 'severity>=ERROR) OR (x="y'],
+            ["gcloud", "logging", "read", "severity>=ERROR -- a comment"],
+            ["gcloud", "logging", "read", "severity>=ERROR", "severity>=INFO"],
+            ["gcloud", "logging", "read", "--log-filter=severity>=ERROR"],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(refusal) as raised:
+                    hold(argv, self.PROFILE_CALLER, self.PLATFORM_NAMESPACE)
+                self.assertEqual(h.task_confinement.RULE_PROFILE_LOG_READ, raised.exception.rule)
+        # So is each read when the broker can't name both namespaces.
+        for caller, environ in (
+            (self.PROFILE_CALLER, {}),
+            (self.PROFILE_CALLER, {h.credential_proxy.PLATFORM_NAMESPACE_ENV: ""}),
+            ("not-a-service-account", self.PLATFORM_NAMESPACE),
+        ):
+            with self.subTest(caller=caller, environ=environ):
+                with self.assertRaises(refusal):
+                    hold(["gcloud", "logging", "read", "severity>=ERROR"], caller, environ)
+
+    def test_A3_a_profile_kubectl_logs_in_the_profile_or_platform_namespace_is_refused(self) -> None:
+        hold = h.credential_proxy.withhold_own_logs
+        refusal = h.task_confinement.ConfinementRefusal
+        for argv in (
+            ["kubectl", "logs", "web-1", "-n", "kubeagents-system"],
+            ["kubectl", "logs", "web-1", "-nkubeagents-profiles"],
+            ["kubectl", "logs", "deploy/web", "--namespace=kubeagents-system"],
+            ["kubectl", "--namespace", "kubeagents-profiles", "logs", "web-1"],
+            ["kubectl", "logs", "web-1", "-n", "team-a", "-n", "kubeagents-system"],
+            ["kubectl", "logs", "-l", "app=web", "--all-namespaces"],
+            ["kubectl", "logs", "-l", "app=web", "-A"],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(refusal) as raised:
+                    hold(argv, self.PROFILE_CALLER, self.PLATFORM_NAMESPACE)
+                self.assertEqual(h.task_confinement.RULE_PROFILE_LOG_READ, raised.exception.rule)
+        # Each `kubectl logs` is refused when the broker can't name both namespaces.
+        with self.assertRaises(refusal):
+            hold(["kubectl", "logs", "web-1", "-n", "team-a"], self.PROFILE_CALLER, {})
+        # A read in another namespace comes back as it was.
+        argv = ["kubectl", "logs", "web-1", "-n", "team-a"]
+        self.assertEqual(argv, hold(argv, self.PROFILE_CALLER, self.PLATFORM_NAMESPACE))
+
+    def test_A3_the_exec_route_holds_a_profile_call_to_the_log_read_rule_before_confinement(self) -> None:
+        # The two rows above prove the rule; this one proves that the exec
+        # route asks it, for the profile role, ahead of the confinement that
+        # judges the command that will run.
+        source = h.text("credential_proxy")
+        branch = source[source.index("        if principal.role == CALLER_ROLE_PROFILE:\n            try:\n"):]
+        branch = branch[: branch.index("            except task_confinement.ConfinementRefusal as exc:")]
+        held = branch.index("argv = withhold_own_logs(argv, principal.workload, os.environ)")
+        confined = branch.index("confined = task_confinement.confine(argv, kubeconfig_context, principal.task_target)")
+        self.assertLess(held, confined)
 
     def test_A3_the_profile_role_reaches_exec_mcp_vcs_and_the_audit_reports_alone(self) -> None:
         # The MCP relay narrows a profile caller to PROFILE_SERVER_TOOLS inside
