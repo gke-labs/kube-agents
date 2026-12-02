@@ -840,10 +840,16 @@ readonly BUILD_FAILED_STATUSES="FAILURE INTERNAL_ERROR TIMEOUT CANCELLED EXPIRED
 readonly BUILD_ID_RE='^[0-9a-fA-F-]+$'
 # A build that ended failed on BuildKit's "flightcontrol: exceeded retry
 # timeout" is a Cloud Build builder flake, not the source: the same commit
-# builds on a second submit (#3911). That fixed string, and only it, earns one
-# resubmit; .github/scripts/cloud_build_submit.sh does the same for main's
+# builds on a second submit (#3911). That fixed string earns one resubmit, as
+# does the registry rate limit below, and nothing else does;
+# .github/scripts/cloud_build_submit.sh does the flightcontrol half for main's
 # publish and says why. Submits allowed in total: the first, plus one retry.
 readonly BUILD_FLIGHTCONTROL_ERROR="flightcontrol: exceeded retry timeout"
+# A base-image pull that mirror.gcr.io answered with "429 Too Many Requests"
+# is a registry rate limit, not the source (#7033): it earns the same one
+# resubmit, after a pause so the second build does not meet the same limit.
+readonly BUILD_RATE_LIMIT_ERROR="429 Too Many Requests"
+readonly BUILD_RATE_LIMIT_BACKOFF_SECONDS="${CI_BUILD_RATE_LIMIT_BACKOFF_SECONDS:-120}"
 readonly BUILD_MAX_ATTEMPTS=2
 
 # ─── 1. Validation & Pre-checks ───────────────────────────────────────────────
@@ -2248,15 +2254,15 @@ else
              --project="${PROJECT_ID}" ${BUILD_REGION_ARGS[@]+"${BUILD_REGION_ARGS[@]}"} >/dev/null \
              || echo "WARNING: gcloud builds cancel ${CLOUD_BUILD_ID} exited $?; it runs until its own timeout" >&2 ;;
       esac
-      # Kept as well as printed, for the flightcontrol check below.
+      # Kept as well as printed, for the flightcontrol and rate-limit checks below.
       CLOUD_BUILD_LOG="$(mktemp)"
       with_deadline "${BUILD_CALL_TIMEOUT_SECONDS}" gcloud builds log "${CLOUD_BUILD_ID}" \
         --project="${PROJECT_ID}" ${BUILD_REGION_ARGS[@]+"${BUILD_REGION_ARGS[@]}"} | tee "${CLOUD_BUILD_LOG}" \
         || echo "WARNING: gcloud builds log ${CLOUD_BUILD_ID} exited $?; read it at ${CLOUD_BUILD_LOG_URL:-the Cloud Build console}" >&2
       # Only a build that ended FAILURE is resubmitted. One the loop gave up on
-      # (the cap, or describe failing) is not a flightcontrol flake, and one
-      # that timed out, was cancelled or expired ended for another reason even
-      # when the line is in its log.
+      # (the cap, or describe failing) is not a flightcontrol flake or a rate
+      # limit, and one that timed out, was cancelled or expired ended for
+      # another reason even when the line is in its log.
       case "${CLOUD_BUILD_OUTCOME}" in
         "ended FAILURE")
           if [ "${CLOUD_BUILD_ATTEMPT}" -lt "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
@@ -2265,8 +2271,18 @@ else
             CLOUD_BUILD_ATTEMPT=$((CLOUD_BUILD_ATTEMPT + 1))
             continue
           fi
+          if [ "${CLOUD_BUILD_ATTEMPT}" -lt "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' (#7033) (attempt ${CLOUD_BUILD_ATTEMPT} of ${BUILD_MAX_ATTEMPTS}); submitting it again in ${BUILD_RATE_LIMIT_BACKOFF_SECONDS}s" >&2
+            rm -f "${CLOUD_BUILD_LOG}"
+            sleep "${BUILD_RATE_LIMIT_BACKOFF_SECONDS}"
+            CLOUD_BUILD_ATTEMPT=$((CLOUD_BUILD_ATTEMPT + 1))
+            continue
+          fi
           if [ "${CLOUD_BUILD_ATTEMPT}" -ge "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
             echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}' again, on the one resubmit it gets (#3911)" >&2
+          fi
+          if [ "${CLOUD_BUILD_ATTEMPT}" -ge "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' again, on the one resubmit it gets (#7033)" >&2
           fi ;;
       esac
       rm -f "${CLOUD_BUILD_LOG}"

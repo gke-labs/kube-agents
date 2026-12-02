@@ -221,7 +221,8 @@ func buildA2ATeamsInboundDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.
 						FSGroup:        ptr.To(teamsInboundFSGroup),
 						SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 					},
-					Volumes: []corev1.Volume{{
+					// The proxy's CA bundle last (spec.proxy.caBundleRef).
+					Volumes: append([]corev1.Volume{{
 						Name: teamsInboundTokenVolume,
 						VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
 							DefaultMode: ptr.To(teamsInboundTokenFileMode),
@@ -231,7 +232,7 @@ func buildA2ATeamsInboundDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.
 								Path:              teamsInboundTokenKey,
 							}}},
 						}},
-					}},
+					}}, outboundCAVolumes(agent)...),
 					Containers: []corev1.Container{{
 						Name:  teamsInboundContainer,
 						Image: a2aTeamsInboundImage(),
@@ -249,12 +250,12 @@ func buildA2ATeamsInboundDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.
 							{Name: teamsInboundEnvTenantID, Value: teams.TenantId},
 							{Name: teamsInboundEnvRelayURL, Value: credentialProxyBaseURL(agent)},
 							{Name: teamsInboundEnvTokenPath, Value: path.Join(teamsInboundTokenDir, teamsInboundTokenKey)},
-						}, proxyEnv(agent)...),
+						}, append(proxyEnv(agent), outboundCAGoEnv(agent)...)...),
 						Ports: []corev1.ContainerPort{
 							{Name: teamsInboundPortName, ContainerPort: teamsInboundPort},
 							{Name: teamsInboundStatusPortName, ContainerPort: teamsInboundStatusPort},
 						},
-						VolumeMounts: []corev1.VolumeMount{{Name: teamsInboundTokenVolume, MountPath: teamsInboundTokenDir, ReadOnly: true}},
+						VolumeMounts: append([]corev1.VolumeMount{{Name: teamsInboundTokenVolume, MountPath: teamsInboundTokenDir, ReadOnly: true}}, outboundCAMounts(agent)...),
 						ReadinessProbe: &corev1.Probe{
 							ProbeHandler:     corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: teamsInboundReadyzPath, Port: intstr.FromInt32(teamsInboundStatusPort)}},
 							PeriodSeconds:    teamsInboundReadinessPeriod,

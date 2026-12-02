@@ -6,12 +6,14 @@ import (
 )
 
 // The run claims (#4685, Track 7): who started a task chain (requester),
-// whether a human turn is at its root (interactive), and which user schedule
-// a run belongs to (scheduledRun). The capability grant binds them and the
-// task credential carries them to the broker, the way both carry a trigger.
-// These are the shape checks every holder shares. Readers come first: no
-// producer sets any of them yet, so a later release can mint them without an
-// older reader refusing the credential.
+// whether this task is a human turn's own root task (interactive: never on
+// a task below the turn, which carries the requester alone), and which user
+// schedule a run belongs to (scheduledRun). The capability grant binds them
+// and the task credential carries them to the broker, the way both carry a
+// trigger.
+// These are the shape checks every holder shares. Readers came first, so the
+// gateway's mint (behind its default-off A2A_MINT_RUN_CLAIMS) never meets an
+// older reader that refuses them.
 
 // RequesterSubjectPrefix starts a requester's subject: the gateway's
 // Pseudonymizer writes "hmac:" and the first 16 bytes of an HMAC-SHA256 under

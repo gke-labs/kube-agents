@@ -25,9 +25,17 @@ when none does (``expect: absent``).
 It reads every replica: a record is on whichever one served the request. A
 read that is not whole can confirm a record and cannot rule one out, so a
 replica whose log could not be read, one replaced during the run, one that
-restarted more than its kept log covers, fewer replicas read than the
-Deployment asks for, and an audit line that does not parse are each ``status="error"`` unless the records that were read already decide
-the check (enough matches for ``present``, any match for ``absent``).
+restarted more than its kept log covers, one whose log the kubelet rotated
+during the run, fewer replicas read than the Deployment asks for, and an audit
+line that does not parse are each ``status="error"`` unless the records that
+were read already decide the check (enough matches for ``present``, any match
+for ``absent``).
+
+A record names its caller's ServiceAccount and the cluster, and no task, pod or
+request: nothing in it says which run made the request. A check is therefore
+only as narrow as its fields, and one keyed on the caller and the cluster
+alone counts every case's workers that run at the same time
+(``docs/designs/bench-case-format.md``, "The route a read took").
 
 Its own module rather than a section of ``verifiers.py``, registered through the
 same ``devops_bench.verifiers`` entry-point group.
@@ -97,12 +105,55 @@ _CLUSTER_ID_FORMAT = "gke_{project}_{location}_{cluster}"
 POD_SELECTOR = "kubeagents.x-k8s.io/component=kube-proxy"
 CONTAINER = "kube-proxy"
 
+# The kubectl command line: the binary, how it is pointed at the install, and
+# the two subcommands with their flags.
+_KUBECTL = "kubectl"
+_KUBECONFIG_FLAG = "--kubeconfig"
+_CONTEXT_FLAG = "--context"
+_NAMESPACE_FLAG = "-n"
+_GET = "get"
+_OUTPUT_JSON = ("-o", "json")
+_PODS = "pods"
+_DEPLOYMENTS = "deployments"
+_SELECTOR_FLAG = "-l"
+_LOGS = "logs"
+_CONTAINER_FLAG = "-c"
+_SINCE_TIME_FLAG = "--since-time={}"
+_TIMESTAMPS_FLAG = "--timestamps"
+_LIMIT_BYTES_FLAG = "--limit-bytes={}"
+# The environment that names the agent's cluster and namespace, as the other
+# install-reading checks read it (kube_agents_bench/onboarding.py).
+CONTEXT_ENV = "AGENT_CLUSTER_CONTEXT"
+NAMESPACE_ENV = "AGENT_NAMESPACE"
+
 # A container's states in a pod's status, and the flag that reads the container
 # before the current one.
 _STATE_RUNNING = "running"
 _STATE_TERMINATED = "terminated"
 _STATE_WAITING = "waiting"
 _PREVIOUS_FLAG = "--previous"
+# A terminated state's fields. A state the kubelet could not find the container
+# for (reason ContainerStatusUnknown) carries neither an ID nor a finish time.
+_CONTAINER_ID = "containerID"
+_FINISHED_AT = "finishedAt"
+# The pod condition that puts a pod among its Service's endpoints, and the
+# status of one that does not hold.
+_CONDITION_READY = "Ready"
+_CONDITION_FALSE = "False"
+
+# The line the proxy writes once per process, when it starts to serve:
+# k8s-api-proxy/pkg/proxyserver/server.go's two `log.Printf("starting ...")`
+# formats (TLS and plain HTTP) behind the date and time Go's `log` package
+# puts first by default. kube-proxy's main goes through the same `serve`.
+# bench/tests/test_kube_proxy_audit.py builds both lines from that source.
+STARTUP_LINE_RE = re.compile(rb"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} starting \S.* \((?:TLS|plain HTTP)\) on \S")
+# How much of a container's log is read from its first byte to find that line.
+# The lines before it are the few warnings start-up writes, each well under a
+# kibibyte.
+HEAD_BYTES = 16 * 1024
+# What separates the kubelet's timestamp from the line under --timestamps.
+_TIMESTAMP_SEPARATOR = b" "
+_LINE_END = b"\n"
 # Pod phases: one whose containers have all exited, and one that has not
 # started any.
 _PHASES_ENDED = frozenset({"Failed", "Succeeded"})
@@ -249,13 +300,13 @@ def run_kubectl(cmd: list[str], timeout: float, on_line: LineSink | None = None)
 
 def kubectl_base(kubeconfig: str | None) -> list[str]:
     """``kubectl`` on the agent's cluster and namespace, as the other install-reading checks reach it."""
-    cmd = ["kubectl"]
+    cmd = [_KUBECTL]
     if kubeconfig:
-        cmd += ["--kubeconfig", kubeconfig]
-    context = os.environ.get("AGENT_CLUSTER_CONTEXT")
+        cmd += [_KUBECONFIG_FLAG, kubeconfig]
+    context = os.environ.get(CONTEXT_ENV)
     if context:
-        cmd += ["--context", context]
-    return cmd + ["-n", os.environ.get("AGENT_NAMESPACE", onboarding.DEFAULT_AGENT_NAMESPACE)]
+        cmd += [_CONTEXT_FLAG, context]
+    return cmd + [_NAMESPACE_FLAG, os.environ.get(NAMESPACE_ENV, onboarding.DEFAULT_AGENT_NAMESPACE)]
 
 
 def parse_time(value: Any) -> datetime | None:
@@ -308,9 +359,9 @@ def _tail(stderr: str) -> str:
 
 def _listed(kubectl: Kubectl, base: list[str], what: list[str], timeout: float) -> tuple[list[Any] | None, str]:
     """The ``items`` of ``kubectl get <what> -o json``, or None and why not."""
-    shown = "kubectl get " + " ".join(what)
+    shown = " ".join([_KUBECTL, _GET, *what])
     try:
-        code, out, err = kubectl([*base, "get", *what, "-o", "json"], timeout, None)
+        code, out, err = kubectl([*base, _GET, *what, *_OUTPUT_JSON], timeout, None)
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"{shown} could not run: {exc}"
     if code != 0:
@@ -327,7 +378,7 @@ def _listed(kubectl: Kubectl, base: list[str], what: list[str], timeout: float) 
 def desired_replicas(kubectl: Kubectl, base: list[str], timeout: float) -> tuple[int | None, str]:
     """How many replicas the Deployment that selects kube-proxy's pods asks for, or None and why not."""
     label, _, value = POD_SELECTOR.partition("=")
-    items, why = _listed(kubectl, base, ["deployments"], timeout)
+    items, why = _listed(kubectl, base, [_DEPLOYMENTS], timeout)
     if items is None:
         return None, why
     counts = []
@@ -356,14 +407,14 @@ def read_replicas(
     replica's log could be read at all. A log that could not be read beside one
     that could is a gap in the reading.
     """
-    items, why = _listed(kubectl, base, ["pods", "-l", POD_SELECTOR], timeout)
+    items, why = _listed(kubectl, base, [_PODS, _SELECTOR_FLAG, POD_SELECTOR], timeout)
     if items is None:
         return None, f"could not list the kube-proxy pods: {why}"
     if not items:
         return None, f"no pod carries {POD_SELECTOR}: kube-proxy has no replica to read"
 
     reading = Reading()
-    since_flag = f"--since-time={since.strftime(_SINCE_TIME_FORMAT)}"
+    since_flag = _SINCE_TIME_FLAG.format(since.strftime(_SINCE_TIME_FORMAT))
     # Pods pending since before the run: each holds a replica's place and
     # served nothing, so it is no missing log.
     pending_before = 0
@@ -391,15 +442,25 @@ def read_replicas(
             pending_before += phase == _PHASE_PENDING and not new
             continue
         # Which containers to read. A waiting container has no log of its own,
-        # and kubectl answers a plain read with the last terminated one's, the
-        # log --previous gives too: one read, or its records count twice.
+        # and neither has a terminated one the kubelet holds no container ID
+        # for. kubectl answers a plain read of either with the last terminated
+        # container's log, the one --previous gives too: one read, or its
+        # records count twice.
         waiting = _STATE_WAITING in state
-        logs: list[list[str]] = [[]]
+        ended = state.get(_STATE_TERMINATED)
+        lost = isinstance(ended, dict) and not ended.get(_CONTAINER_ID)
+        if lost:
+            finished = parse_time(ended.get(_FINISHED_AT))
+            if finished is None or finished >= since:
+                reading.gaps.append(
+                    f"the current container of {name} ended with no container ID and no finish time before the run, so its own log cannot be read"
+                )
+        logs: list[list[str]] = [[]] if last or not lost else []
         if last:
-            finished = parse_time(last.get("finishedAt"))
+            finished = parse_time(last.get(_FINISHED_AT))
             if finished is None or finished >= since:
                 reading.restarted.append(name)
-                if not waiting:
+                if not (waiting or lost):
                     logs.append([_PREVIOUS_FLAG])
                 # How many containers ran before the earliest one read: the
                 # count is the current container's number, and a waiting pod's
@@ -415,7 +476,7 @@ def read_replicas(
         for extra in logs:
             which = f"{name}'s previous container" if extra else name
             try:
-                code, _, err = kubectl([*base, "logs", name, "-c", CONTAINER, since_flag, *extra], timeout, tally)
+                code, _, err = kubectl([*base, _LOGS, name, _CONTAINER_FLAG, CONTAINER, since_flag, *extra], timeout, tally)
             except (OSError, subprocess.SubprocessError) as exc:
                 reading.gaps.append(f"the log of {which} could not be read: {exc}")
                 continue
@@ -428,6 +489,10 @@ def read_replicas(
             read_any = True
             if extra:
                 reading.previous_read.append(name)
+            # After the window's read, so a rotation up to here is seen.
+            rotated = _head_gap(kubectl, base, name, extra, which, since, timeout)
+            if rotated:
+                reading.gaps.append(rotated)
         if read_any:
             reading.replicas.append(name)
         if tally.size:
@@ -451,10 +516,74 @@ def read_replicas(
 
 
 def _all_ended_before(pod: dict[str, Any], since: datetime) -> bool:
-    """Whether every container of the pod is terminated with a finish time before ``since``."""
-    statuses = (pod.get("status") or {}).get("containerStatuses") or []
-    finishes = [parse_time((((s or {}).get("state") or {}).get(_STATE_TERMINATED) or {}).get("finishedAt")) for s in statuses]
-    return bool(finishes) and all(finish is not None and finish < since for finish in finishes)
+    """Whether every container of the pod is terminated and ended before ``since``.
+
+    A container ended at its finish time. One terminated without a finish
+    time (``ContainerStatusUnknown``: the kubelet no longer found it) ended
+    for this purpose when the pod stopped being Ready, the moment the Service
+    stopped sending it new connections; with neither time the pod stays part
+    of the reading. A request on a connection opened before that moment and
+    served after it is not ruled out, a limit the contract states.
+    """
+    status = pod.get("status") or {}
+    statuses = status.get("containerStatuses") or []
+    unready = _unready_since(status)
+    for container in statuses:
+        ended = ((container or {}).get("state") or {}).get(_STATE_TERMINATED)
+        if not isinstance(ended, dict):
+            return False
+        finish = parse_time(ended.get(_FINISHED_AT)) if ended.get(_FINISHED_AT) else unready
+        if finish is None or finish >= since:
+            return False
+    return bool(statuses)
+
+
+def _unready_since(status: dict[str, Any]) -> datetime | None:
+    """When the pod's Ready condition last turned false, or None when it holds or is not there."""
+    for condition in status.get("conditions") or []:
+        if isinstance(condition, dict) and condition.get("type") == _CONDITION_READY:
+            if condition.get("status") != _CONDITION_FALSE:
+                return None
+            return parse_time(condition.get("lastTransitionTime"))
+    return None
+
+
+def _head_gap(
+    kubectl: Kubectl, base: list[str], name: str, extra: list[str], which: str, since: datetime, timeout: float
+) -> str | None:
+    """Why ``which``'s log may have lost records of the window to rotation, or None when it is whole.
+
+    ``kubectl logs`` serves the container's current log file, and the kubelet
+    starts a new one when it rotates. The proxy writes its start-up line once,
+    so a file that still holds it near its head was never rotated; and a file
+    whose first line the kubelet stamped before the window opened has held
+    everything since. Any other head (a later first line, or no line at all)
+    is a file that began inside the window: what came before it is gone.
+    """
+    head = [*base, _LOGS, name, _CONTAINER_FLAG, CONTAINER, _TIMESTAMPS_FLAG, _LIMIT_BYTES_FLAG.format(HEAD_BYTES), *extra]
+    unknown = f"the head of the log of {which} could not be read, so whether the kubelet rotated it during the run is unknown"
+    try:
+        code, out, err = kubectl(head, timeout, None)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"{unknown}: {exc}"
+    if code != 0:
+        return f"{unknown}: kubectl exited {code}: {_tail(err)}"
+    first: datetime | None = None
+    lines = [line for line in out.split(_LINE_END) if line.strip()]
+    for index, line in enumerate(lines):
+        stamp, _, written = line.partition(_TIMESTAMP_SEPARATOR)
+        if STARTUP_LINE_RE.match(written):
+            return None
+        if index == 0:
+            first = parse_time(stamp.decode("ascii", errors="replace"))
+    if first is not None and first < since:
+        return None
+    if not lines:
+        return f"the log of {which} holds no line, so it cannot be told from one the kubelet rotated during the run"
+    return (
+        f"the log of {which} does not begin with kube-proxy's start-up line and its first line is not from before "
+        "the run, so the kubelet rotated it during the run and the records before that are gone"
+    )
 
 
 class _Tally:
@@ -500,11 +629,22 @@ class KubeProxyAuditVerifier(_OnboardingPollVerifier):
     less ``max_clock_skew_sec``, on each record's own time, which is when its
     request ended.
 
-    Not detected: a replica removed during the run without a replacement,
-    and a log the kubelet rotated during the run. ``kubectl logs``
-    serves the container's current file, and the proxy writes no line at
-    start-up that would date the file, so the records before the rotation are
-    gone without a sign. ``raw`` carries the bytes each replica's read gave.
+    No field ties a record to this run: a record carries no task, pod or
+    request ID. Every case's AgentProfile workers share one namespace, so a
+    check that names only the caller and the cluster also counts the workers
+    of a case running at the same time; name what only this case reads.
+
+    A log the kubelet rotated during the run is a gap. ``kubectl logs`` serves
+    the container's current file, so after each window read the check reads
+    the file's head: it is whole when the proxy's start-up line is there or
+    its first line is older than the window, and a gap otherwise. The file
+    fills with every caller's requests since it began, so any run that
+    straddles a rotation gets the gap, however few requests it made itself;
+    so does one that follows a rotation after which the proxy wrote nothing
+    until the window opened.
+
+    Not detected: a replica removed during the run without a replacement.
+    ``raw`` carries the bytes each replica's read gave.
 
     No transcript or start time, no kube-proxy pod, a pod list or every log
     that cannot be read, and a ``fixture_role`` the runner recorded no cluster
