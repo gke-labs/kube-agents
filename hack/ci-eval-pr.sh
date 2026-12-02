@@ -5080,6 +5080,10 @@ unit_cost_hint() {
     # main-e nightly (builds 2125379018969583616 and 2125741413462183936,
     # 2026-11-25 and 11-26).
     obtainability-image-pull-failing) echo 1200 ;;
+    # The obtainability audit's 3.17 baseline over a per-run namespaced stack
+    # that waits 120 s for pod addresses. About 12 minutes a repetition on a
+    # dev install (2026-12-01).
+    obtainability-service-port-name-unresolved) echo 900 ;;
     # Full audits of the same shape, registered 2026-11-06 unmeasured: SOP
     # dispatch, a delegated worker that sweeps the fleet, a ledger write. The
     # kustomize case runs in the second phase (writes_alone), so its hint
@@ -5350,6 +5354,7 @@ unit_delegation_timeout() {
     upgrades-master-behind-offered-elsewhere | upgrades-audit-reports-upgrade-blocked) echo 3000 ;;
     obtainability-planted-orphan-service | obtainability-image-pull-failing) echo 3000 ;;
     gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress) echo 3000 ;;
+    obtainability-service-port-name-unresolved) echo 3000 ;;
     networking-health-check-shadowed) echo 3000 ;;
     networking-health-check-shadowed-partial) echo 3000 ;;
     networking-shared-vpc-host-read) echo 3000 ;;
