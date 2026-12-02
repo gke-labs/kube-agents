@@ -1977,7 +1977,7 @@
           "subject": "firewall/hc-shadow-deny-*",
           "path": "destinationRanges[*]",
           "op": "absent",
-          "why": "the check skips a DENY with destination ranges, as GKE's per-load-balancer deny rules carry them; with one there is no finding"
+          "why": "a DENY with destination ranges reaches only the instances whose internal or alias IP addresses they hold; ranges that leave the world-open VM out leave no finding"
         },
         {
           "subject": "firewall/hc-shadow-allow-*",
@@ -2122,7 +2122,7 @@
           "subject": "firewall/hc-narrow-deny-*",
           "path": "destinationRanges[*]",
           "op": "absent",
-          "why": "the check skips a DENY with destination ranges"
+          "why": "a DENY with destination ranges reaches only the instances whose internal or alias IP addresses they hold"
         },
         {
           "subject": "firewall/hc-narrow-deny-*",
@@ -2211,7 +2211,7 @@
           "subject": "firewall/hc-partial-deny-*",
           "path": "destinationRanges[*]",
           "op": "absent",
-          "why": "the check skips a DENY with destination ranges"
+          "why": "a DENY with destination ranges reaches only the instances whose internal or alias IP addresses they hold"
         },
         {
           "subject": "firewall/hc-partial-deny-*",
