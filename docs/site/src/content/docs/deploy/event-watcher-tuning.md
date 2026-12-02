@@ -107,10 +107,10 @@ to save tokens. A Cluster Agent run that reaches the limit posts no report, and 
 
 ## A low-cost starter configuration
 
-The values below keep a new multi-cluster install inside a small, known number of event triage
-turns a day. They leave out the clusters and namespaces whose failures nobody acts on, and they
-lower the daily ceiling to five Critical and three Warning alerts for the fleet. Replace the cluster
-and namespace names with your own.
+The values below keep a new multi-cluster install inside a small number of event triage turns a
+day. They leave out the clusters and namespaces whose failures nobody acts on, and they lower the
+daily ceiling for the fleet. The ceilings of five Critical and three Warning alerts are examples,
+not sized values. Replace them, and the cluster and namespace names, with your own.
 
 ```yaml
 platformAgent:
@@ -150,7 +150,7 @@ The two ceilings count cluster-event alerts only. Drift alerts spend a bucket of
 alerts of the [stall watch](/kube-agents/operator/platformagent-crd/#specharnessstallwatch) spend
 none.
 
-The starter leaves four things at their defaults, because the defaults already limit cost:
+The starter leaves four things at their defaults:
 
 - The provider's default model.
 - The one-hour fold of a workload's events into one incident.
