@@ -943,6 +943,16 @@ class ServiceMeshSkewAndChannelPreflightTest(unittest.TestCase):
                     content,
                     f"{rel} must match Cloud Service Mesh channel-change documentation",
                 )
+                self.assertIn(
+                    "new cluster on the target",
+                    content.lower(),
+                    f"{rel} must prescribe provisioning a new cluster on the target channel",
+                )
+            self.assertNotIn(
+                "unless explicitly migrated via",
+                content.lower(),
+                f"{rel} must not cite unsupported in-place Fleet API / ControlPlaneRevision migration",
+            )
 
         for rel in (
             "agents/cluster/skills/workload-triage-scan/SKILL.md",

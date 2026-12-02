@@ -4,12 +4,12 @@
 Inspects Kubernetes control-plane revisions (`istiod` Deployments and
 `ControlPlaneRevision` resources in `istio-system`/`asm-system`, falling back to
 `istio-sidecar-injector*` MutatingWebhookConfigurations when no active
-control-plane resource is present), running `istio-proxy` sidecars (both regular
-containers and native-sidecar initContainers, plus `istio.io/rev` and
-`proxy.istio.io/config` metadata), `istio-proxy` `OOMKilled` (exit code 137)
-restarts, Envoy xDS NACK logs and metrics (`LDS`/`RDS`/`CDS`/`EDS`, including
-`istio_authn`), and ingress gateway HTTP 503 `UH` (`no_healthy_upstream`) access
-logs.
+control-plane resource is present), namespace `istio.io/rev` injection labels,
+running `istio-proxy` sidecars (both regular containers and native-sidecar
+initContainers, plus `istio.io/rev` and `proxy.istio.io/config` metadata),
+`istio-proxy` `OOMKilled` (exit code 137) restarts, Envoy xDS NACK logs and
+metrics (`LDS`/`RDS`/`CDS`/`EDS`/`ECDS`, including `istio_authn`), and ingress
+gateway HTTP 503 `UH` (`no_healthy_upstream`) access logs.
 
 Pure read-only `kubectl` (no GKE Hub API calls and no cluster mutations). All
 cluster-wide reads page through `collector_run.paged_list` and all log reads are
@@ -70,6 +70,7 @@ KUBECONFIG_ENV_KEY = "KUBECONFIG"
 
 DEPLOYMENTS_RESOURCE = "deployments"
 CPR_RESOURCE = "controlplanerevisions.mesh.cloud.google.com"
+NAMESPACES_RESOURCE = "namespaces"
 PODS_RESOURCE = "pods"
 MWC_RESOURCE = "mutatingwebhookconfigurations"
 
@@ -158,7 +159,7 @@ MANAGED_CHANNEL_REVISIONS = {
     "asm-managed-stable": "STABLE",
 }
 
-SEMVER_TAG_RE = re.compile(r"(?:^|[^0-9])v?(\d+)\.(\d+)(?:\.(\d+))?")
+SEMVER_TAG_RE = re.compile(r"(?:^|[^0-9])v?(1)\.(\d+)(?:\.(\d+))?")
 ASM_COMPACT_REV_RE = re.compile(
     r"(?:^|(?<!\d)[-_/])asm-(1)(\d{2})\d*(?:-(\d+))?(?:$|[^0-9])",
     re.IGNORECASE,
@@ -170,7 +171,8 @@ PROXY_CONFIG_REV_RE = re.compile(r"istiod-([a-z0-9-]+)\.(?:istio-system|asm-syst
 ENVOY_XDS_REJECT_RE = re.compile(
     r"gRPC config for type\.googleapis\.com/envoy\.config\."
     r"(?:listener\.v3\.Listener|route\.v3\.RouteConfiguration|"
-    r"cluster\.v3\.Cluster|endpoint\.v3\.ClusterLoadAssignment)"
+    r"cluster\.v3\.Cluster|endpoint\.v3\.ClusterLoadAssignment|"
+    r"core\.v3\.TypedExtensionConfig)"
     r"\s+rejected:\s*(.*)",
     re.IGNORECASE,
 )
@@ -179,12 +181,13 @@ ENVOY_XDS_TYPE_MAP = (
     ("envoy.config.route.v3.RouteConfiguration", "RDS"),
     ("envoy.config.endpoint.v3.ClusterLoadAssignment", "EDS"),
     ("envoy.config.cluster.v3.Cluster", "CDS"),
+    ("envoy.config.core.v3.TypedExtensionConfig", "ECDS"),
 )
 XDS_SHORT_TYPES = tuple(short for _, short in ENVOY_XDS_TYPE_MAP)
 ISTIO_AUTHN_MARKER = "istio_authn"
 
 ISTIOD_NACK_RE = re.compile(
-    r"\bADS:(LDS|RDS|CDS|EDS):[^\n]*\b(?:ACK\s+ERROR|NACK|rejected)\b"
+    r"\bADS:(LDS|RDS|CDS|EDS|ECDS):[^\n]*\b(?:ACK\s+ERROR|NACK|rejected)\b"
     r"|\bxds\b[^\n]*\b(?:ACK\s+ERROR|NACK|rejected)\b",
     re.IGNORECASE,
 )
@@ -197,29 +200,35 @@ PROM_XDS_REJECT_RE = re.compile(
 PROM_LABEL_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"((?:\\.|[^"\\])*)"')
 
 GATEWAY_503_UH_RE = re.compile(
-    r'(?:"response_flag"\s*:\s*"UH"|response_flag:\s*"?UH"?|\b503\s+UH\b|\bno_healthy_upstream\b)',
+    r'(?:"response_flags?"\s*:\s*"[^"]*\bUH\b[^"]*"|response_flags?:\s*"?UH"?|\b503\s+UH\b|\bno_healthy_upstream\b)',
     re.IGNORECASE,
 )
 
 PREFLIGHT_CHANNEL_WARNING = (
-    "Managed Cloud Service Mesh does not support changing GKE release channels after provisioning: "
-    "the managed mesh channel is set at provisioning (no-channel clusters map to REGULAR) and stays "
-    "on its original channel unless explicitly migrated via Fleet API / ControlPlaneRevision, while "
-    "changing the GKE release channel automatically realigns in-cluster components (CNI, "
-    "mdp-controller, Istio CRDs, and the default injected istio-proxy version) to the new channel. "
-    "An unsupported channel change or mismatched revision migration can create control-plane/sidecar "
-    "skew, triggering unbounded Envoy xDS NACK loops, istio-proxy OOMKills, and ingress 503 UH "
-    "no_healthy_upstream outages. Verify active control-plane and sidecar versions (and have an "
-    "operator confirm with `gcloud container fleet mesh describe --project <host_project>`) before "
-    "proposing any release-channel change."
+    "Managed Cloud Service Mesh does not support changing GKE release channels after provisioning "
+    '("Changing release channels is not supported" and "Having multiple control plane channels in '
+    'the cluster is not supported"): the managed mesh channel is set at provisioning (no-channel '
+    "clusters map to REGULAR) and stays on its original provisioning channel while changing the GKE "
+    "release channel realigns in-cluster components (CNI, mdp-controller, Istio CRDs, and the "
+    "default injected istio-proxy version) to the new channel. Moving to a slower channel (e.g., "
+    "REGULAR to STABLE) is unsupported in place and leaves the control plane newer than realigned "
+    "proxies; moving to a faster channel (e.g., RAPID) or leaving running sidecars ahead of an "
+    "older control plane triggers unbounded Envoy xDS NACK loops, istio-proxy OOMKills, and ingress "
+    "503 UH no_healthy_upstream outages. Verify active control-plane and sidecar versions (and have "
+    "an operator confirm with `gcloud container fleet mesh describe --project <host_project>`) "
+    "before proposing any release-channel change; for managed Cloud Service Mesh, provision a new "
+    "cluster on the target channel, migrate workloads, and roll/re-inject proxies rather than "
+    "changing the channel in place."
 )
 
 DO_NOT_RAISE_MEMORY_NOTE = (
     "Do not treat istio-proxy OOMKilled restarts as a memory-sizing issue while Envoy xDS NACK "
     "rejections are active: raising resources.limits.memory only delays OOMKill while the "
-    "reject-and-retry loop continues leaking memory. Align the mesh control-plane revision or "
-    "channel at or above the sidecar minor version (or migrate workloads to a cluster provisioned "
-    "on the target channel) and roll affected workloads so sidecars match the active control plane."
+    "reject-and-retry loop continues leaking memory. For managed Cloud Service Mesh, do not change "
+    "the GKE release channel or managed control-plane channel in place — provision a new cluster on "
+    "the target channel, migrate workloads to it, and roll/re-inject proxies so sidecars match the "
+    "active control plane (on self-managed/in-cluster Istio, roll affected workloads onto an active "
+    "istiod revision at or above the sidecar minor)."
 )
 
 # Bind shared runner names from collector_run (tested by test_collector_run.py).
@@ -554,8 +563,29 @@ def _container_has_logs(pod: dict[str, Any], container_name: str | None) -> bool
     return False
 
 
-def extract_sidecar_records(pods: list[dict[str, Any]]) -> list[SidecarRecord]:
+def extract_namespace_revisions(namespaces: list[dict[str, Any]] | None) -> dict[str, str]:
+    """Map namespace name to its `istio.io/rev` label value when present."""
+    revs: dict[str, str] = {}
+    for ns in namespaces or []:
+        if not isinstance(ns, dict):
+            continue
+        meta = ns.get("metadata") or {}
+        name = str(meta.get("name") or "")
+        labels = meta.get("labels") or {}
+        if not name or not isinstance(labels, dict):
+            continue
+        rev = str(labels.get(ISTIO_REV_LABEL) or "").strip()
+        if rev:
+            revs[name] = rev
+    return revs
+
+
+def extract_sidecar_records(
+    pods: list[dict[str, Any]],
+    namespace_revs: dict[str, str] | None = None,
+) -> list[SidecarRecord]:
     """Extract running istio-proxy sidecars (regular + native initContainer), skipping terminal/non-Running pods."""
+    ns_rev_map = namespace_revs or {}
     records: list[SidecarRecord] = []
     for pod in pods or []:
         if not isinstance(pod, dict):
@@ -569,7 +599,7 @@ def extract_sidecar_records(pods: list[dict[str, Any]]) -> list[SidecarRecord]:
         pod_name = str(meta.get("name") or "")
         labels = meta.get("labels") or {}
         annotations = meta.get("annotations") or {}
-        rev_label = str(labels.get(ISTIO_REV_LABEL) or "")
+        rev_label = str(labels.get(ISTIO_REV_LABEL) or ns_rev_map.get(namespace) or "")
         proxy_config_rev = parse_proxy_config_revision(annotations.get(PROXY_CONFIG_ANNOTATION))
 
         status_pairs = (
@@ -843,6 +873,14 @@ def analyze_mesh_skew(
             "`gcloud container fleet mesh describe --project <host_project>` as an operator step "
             "to confirm the managed control-plane minor against running istio-proxy sidecars."
         )
+        if oom_sidecars and not has_xds_nacks:
+            notes.append(
+                f"{len(oom_sidecars)} istio-proxy sidecar(s) were OOMKilled alongside an "
+                "unversioned managed Cloud Service Mesh control plane with no sampled Envoy xDS "
+                "NACKs: confirm the managed control-plane minor via "
+                "`gcloud container fleet mesh describe --project <host_project>` and inspect "
+                "full istio-proxy logs before adjusting memory limits."
+            )
 
     cp_older_than_sidecar = False
     if cp_minors and sidecars:
@@ -873,11 +911,11 @@ def analyze_mesh_skew(
             cause = (
                 f"Active mesh control plane ({', '.join(older_cp_minors)}) is older than "
                 f"{len(newer_pairs)} running istio-proxy sidecar(s) ({', '.join(newer_minors)} "
-                f"in namespace(s) {', '.join(namespaces)}). This skew typically follows an "
-                "unsupported GKE release-channel change on managed Cloud Service Mesh (which "
-                "realigns in-cluster components and default injected proxy versions while the "
-                "managed control plane stays on its provisioning channel) or a mismatched "
-                "control-plane revision or channel migration."
+                f"in namespace(s) {', '.join(namespaces)}). This control-plane-older-than-sidecar "
+                "skew typically follows moving a managed Cloud Service Mesh cluster to a faster "
+                "GKE release channel (such as RAPID, which realigns default injected proxies "
+                "ahead of the managed control plane's original provisioning channel) or "
+                "connecting newer sidecars to an older control-plane revision."
             )
             findings.append(
                 Finding(
@@ -957,8 +995,9 @@ def analyze_mesh_skew(
                 "The older mesh control plane is pushing xDS configuration that newer istio-proxy "
                 "sidecars cannot parse, driving an unbounded push/NACK retry loop that leaks Envoy "
                 "memory until istio-proxy is OOMKilled and ingress gateways return 503 UH "
-                "no_healthy_upstream. Check for a recent unsupported GKE release-channel change "
-                "or mismatched managed Cloud Service Mesh revision/channel migration."
+                "no_healthy_upstream. Check for a recent unsupported in-place GKE release-channel "
+                "change (such as moving to a faster channel) or newer sidecars connected to an "
+                "older control-plane revision."
             )
         else:
             cause = (
@@ -1050,7 +1089,9 @@ def analyze_mesh_skew(
             {
                 "namespace": sc.namespace,
                 "pod": sc.pod,
+                "container_kind": sc.container_kind,
                 "image": sc.image,
+                "version_text": sc.version_text,
                 "minor": format_minor(sc.minor),
                 "restart_count": sc.restart_count,
                 "last_exit_code": sc.last_exit_code,
@@ -1169,10 +1210,8 @@ def _fetch_container_logs(
     if PROXY_TRUNCATION_MARKER in (result.stderr or ""):
         return result.stdout or "", f"logs {namespace}/{pod}{suffix}: output truncated by credential proxy"
     if result.rc != 0:
-        if previous:
-            return "", None
         detail = (result.stderr or "no stderr").strip().replace("\n", " ")[:ERROR_EXCERPT_CHARS]
-        return "", f"logs {namespace}/{pod}: rc={result.rc}: {detail}"
+        return "", f"logs {namespace}/{pod}{suffix}: rc={result.rc}: {detail}"
     return result.stdout or "", None
 
 
@@ -1210,18 +1249,31 @@ def collect_and_analyze(
     if mwc_err:
         unread.append(mwc_err)
 
+    namespaces, ns_err = _fetch_paged_collection(NAMESPACES_RESOURCE, run=runner, env=env, context=context)
+    if ns_err:
+        unread.append(ns_err)
+    namespace_revs = extract_namespace_revisions(namespaces)
+
     pods, pods_err = _fetch_paged_collection(PODS_RESOURCE, run=runner, env=env, context=context)
     if pods_err:
         unread.append(pods_err)
 
     control_planes = extract_control_plane_records(deployments, cprs, mwcs)
-    sidecars = extract_sidecar_records(pods)
+    sidecars = extract_sidecar_records(pods, namespace_revs=namespace_revs)
 
     proxy_logs: dict[str, str] = {}
     istiod_logs: dict[str, str] = {}
     gateway_logs: dict[str, str] = {}
 
     if not skip_logs and (control_planes or sidecars):
+        active_cps = _active_control_planes(control_planes)
+
+        def _is_skewed_sidecar(sc: SidecarRecord) -> bool:
+            if sc.minor is None:
+                return False
+            bound = _bound_control_plane_minor(sc, active_cps)
+            return bound is not None and sc.minor > bound
+
         running_pods = [pod for pod in pods if _is_running_pod(pod)]
         running_pods_by_key = {
             f"{(pod.get('metadata') or {}).get('namespace') or ''}/{(pod.get('metadata') or {}).get('name') or ''}": pod
@@ -1234,7 +1286,7 @@ def collect_and_analyze(
         ]
         ordered_sidecars = sorted(
             loggable_sidecars,
-            key=lambda sc: (not sc.oom_killed, -sc.restart_count, sc.namespace, sc.pod),
+            key=lambda sc: (not sc.oom_killed, not _is_skewed_sidecar(sc), -sc.restart_count, sc.namespace, sc.pod),
         )
         for sc in ordered_sidecars[:MAX_SAMPLED_SIDECAR_LOG_PODS]:
             pod_key = f"{sc.namespace}/{sc.pod}"
@@ -1340,6 +1392,8 @@ def render_text(report: dict[str, Any]) -> str:
         lines.append(f"note: {note}")
     for err in report["unread"]:
         lines.append(f"unread: {err}")
+    if report.get("preflight_warning"):
+        lines.append(f"preflight warning: {report['preflight_warning']}")
     return "\n".join(lines)
 
 
@@ -1350,7 +1404,8 @@ def _load_input_json(path: str) -> dict[str, Any]:
         raw.get("control_plane_revisions") or [],
         raw.get("mutating_webhooks") or [],
     )
-    sidecars = extract_sidecar_records(raw.get("pods") or [])
+    namespace_revs = extract_namespace_revisions(raw.get("namespaces") or [])
+    sidecars = extract_sidecar_records(raw.get("pods") or [], namespace_revs=namespace_revs)
     xds = scan_xds_signals(
         proxy_logs=raw.get("proxy_logs") or {},
         istiod_logs=raw.get("istiod_logs") or {},

@@ -1,6 +1,6 @@
 # Check in-cluster service-mesh sidecar skew and Envoy xDS NACKs
 
-Before proposing a release-channel change on a cluster that runs Istio or managed Cloud Service Mesh — or when diagnosing `istio-proxy` `OOMKilled` restarts with Envoy xDS NACK rejections (`LDS`/`RDS`/`CDS`/`EDS`, including `istio_authn`) and ingress `503 UH no_healthy_upstream` — run `scripts/mesh_skew_check.py` against a per-target kubeconfig fetched under `${HERMES_HOME:-/opt/data}/.kubeconfigs/`:
+Before proposing a release-channel change on a cluster that runs Istio or managed Cloud Service Mesh — or when diagnosing `istio-proxy` `OOMKilled` restarts with Envoy xDS NACK rejections (`LDS`/`RDS`/`CDS`/`EDS`/`ECDS`, including `istio_authn`) and ingress `503 UH no_healthy_upstream` — run `scripts/mesh_skew_check.py` against a per-target kubeconfig fetched under `${HERMES_HOME:-/opt/data}/.kubeconfigs/`:
 
 ```bash
 KUBECONFIG="${HERMES_HOME:-/opt/data}/.kubeconfigs/kubeconfig_<project>_<cluster>_<location>.yaml" \
@@ -13,7 +13,7 @@ python3 /opt/data/profiles/platform/skills/fleet-upgrade-verification/scripts/me
 ## What it reads
 
 - `istiod` Deployments and `ControlPlaneRevision` objects (`controlplanerevisions.mesh.cloud.google.com`) in `istio-system` and `asm-system` (namespaced reads).
-- `mutatingwebhookconfigurations` (`istio-sidecar-injector*`, used as fallback only when no active `istiod` or `ControlPlaneRevision` exists) and `pods` (`istio-proxy` containers and native-sidecar initContainers, `istio.io/rev`, `proxy.istio.io/config`, and `OOMKilled` / exit code `137` status) paged through `collector_run.paged_list`.
+- `mutatingwebhookconfigurations` (`istio-sidecar-injector*`, used as fallback only when no active `istiod` or `ControlPlaneRevision` exists), `namespaces` (for namespace-level `istio.io/rev` injection labels), and `pods` (`istio-proxy` containers and native-sidecar initContainers, `istio.io/rev`, `proxy.istio.io/config`, and `OOMKilled` / exit code `137` status) paged through `collector_run.paged_list`.
 - Bounded `--tail=200` logs (unless `--skip-logs` is set) for sampled `istio-proxy` containers (including `--previous` when restarted), `istiod`, and ingress gateway pods.
 
 ## Exit codes

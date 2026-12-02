@@ -109,6 +109,9 @@ class VersionParsingTest(unittest.TestCase):
         self.assertIsNone(msc.parse_version_minor("my-rev-2026-1-30")[0])
         self.assertIsNone(msc.parse_version_minor("2026-11-30")[0])
         self.assertIsNone(msc.parse_version_minor("rev-1-2026")[0])
+        self.assertIsNone(msc.parse_version_minor("gke.gcr.io/istio-proxy:2024.05.01")[0])
+        self.assertIsNone(msc.parse_version_minor("gcr.io/gke-release/asm/proxyv2:2021.05.01")[0])
+        self.assertIsNone(msc.parse_version_minor("proxyv2:2024.11.30")[0])
         self.assertIsNone(msc.parse_version_minor("asm-managed-stable")[0])
         self.assertIsNone(msc.parse_version_minor("")[0])
 
@@ -189,7 +192,7 @@ class AnalyzeMeshSkewTest(unittest.TestCase):
         self.assertEqual(skew["severity"], msc.SEVERITY_CRITICAL)
         self.assertIn("1.19", skew["summary"])
         self.assertIn("1.20", skew["summary"])
-        self.assertIn("release-channel", skew["cause"])
+        self.assertIn("release channel", skew["cause"])
         self.assertIn("provisioning channel", skew["cause"])
         self.assertIn("Do not treat istio-proxy OOMKilled", skew["recommendation"])
 
@@ -683,6 +686,8 @@ class CollectAndCliTest(unittest.TestCase):
                 raw_path = argv[3]
                 if raw_path.startswith("/apis/admissionregistration.k8s.io/"):
                     return msc.Run(argv, 0, json.dumps({"items": []}), "", 0.01)
+                if raw_path.startswith("/api/v1/namespaces"):
+                    return msc.Run(argv, 0, json.dumps({"items": []}), "", 0.01)
                 if raw_path == "/api/v1/pods?limit=500":
                     return msc.Run(
                         argv,
@@ -905,6 +910,342 @@ class CollectAndCliTest(unittest.TestCase):
             msc.parse_proxy_config_revision("{'discoveryAddress': 'istiod-asm-120-4.asm-system.svc:15012'}"),
             "asm-120-4",
         )
+
+    def test_dotted_date_image_tags_do_not_trigger_critical_skew(self):
+        cps = msc.extract_control_plane_records(
+            deployments=[_istiod_deployment(image="gcr.io/gke-release/asm/pilot:1.22.4-asm.1", rev="asm-122-4")]
+        )
+        sidecars = msc.extract_sidecar_records(
+            [
+                _sidecar_pod(
+                    name="date-tagged",
+                    namespace="prod",
+                    image="gke.gcr.io/istio-proxy:2024.05.01",
+                    rev="custom-rev",
+                )
+            ]
+        )
+        self.assertIsNone(sidecars[0].minor)
+        report = msc.analyze_mesh_skew(control_planes=cps, sidecars=sidecars)
+        self.assertEqual(report["status"], msc.STATUS_OK)
+        self.assertEqual(report["findings"], [])
+
+    def test_ecds_ack_error_and_envoy_typed_extension_rejection_counted(self):
+        xds = msc.scan_xds_signals(
+            proxy_logs={
+                "payments/app-1": (
+                    "2026-12-01T10:00:00Z warning envoy config gRPC config for "
+                    "type.googleapis.com/envoy.config.core.v3.TypedExtensionConfig rejected: "
+                    "wasm plugin invalid\n"
+                )
+            },
+            istiod_logs={
+                "istio-system/istiod-1": (
+                    "2026-12-01T10:00:01Z warn ads ADS:ECDS: ACK ERROR app-1.payments-1 "
+                    "Internal:extension config rejected\n"
+                )
+            },
+        )
+        self.assertEqual(xds.proxy_nack_count, 1)
+        self.assertEqual(xds.istiod_nack_count, 1)
+        self.assertEqual(xds.xds_types, ["ECDS"])
+
+    def test_gateway_plural_response_flags_json_detected(self):
+        gw = msc.scan_gateway_503_uh(
+            {
+                "istio-system/gw-1": '{"response_code":503,"response_flags":"UH"}\n',
+                "istio-system/gw-2": '{"response_code":503,"response_flags":"UH,UF"}\n',
+                "istio-system/gw-3": '{"response_code":200,"response_flags":"-"}\n',
+            }
+        )
+        self.assertEqual(gw.uh_503_count, 2)
+        self.assertEqual(gw.affected_pods, ["istio-system/gw-1", "istio-system/gw-2"])
+
+    def test_managed_mesh_proxy_log_istio_authn_without_incluster_istiod_is_critical(self):
+        # On managed Cloud Service Mesh, ControlPlaneRevision carries no numeric version and
+        # istiod pods do not exist in-cluster; istio_authn in proxy logs is the critical signal.
+        cps = msc.extract_control_plane_records(
+            deployments=[],
+            control_plane_revisions=[
+                {
+                    "metadata": {"name": "asm-managed", "namespace": "istio-system"},
+                    "spec": {"channel": "REGULAR"},
+                }
+            ],
+        )
+        sidecars = msc.extract_sidecar_records(
+            [
+                _sidecar_pod(
+                    name="payments-api-1",
+                    namespace="payments",
+                    image="gcr.io/gke-release/asm/proxyv2:1.21.2-asm.1",
+                    rev="asm-managed",
+                    oom_killed=True,
+                    restart_count=5,
+                )
+            ]
+        )
+        xds = msc.scan_xds_signals(
+            proxy_logs={
+                "payments/payments-api-1": (
+                    "2026-12-01T10:00:01Z warning envoy config gRPC config for "
+                    "type.googleapis.com/envoy.config.listener.v3.Listener rejected: "
+                    "Error adding/updating listener(s): Didn't find a registered "
+                    "implementation for 'istio_authn'\n"
+                )
+            }
+        )
+        self.assertTrue(xds.istio_authn_seen)
+        self.assertEqual(xds.proxy_nack_count, 1)
+        self.assertEqual(xds.istiod_nack_count, 0)
+        report = msc.analyze_mesh_skew(control_planes=cps, sidecars=sidecars, xds_nacks=xds)
+        self.assertEqual(report["status"], msc.STATUS_FINDINGS)
+        self.assertEqual(len(report["findings"]), 1)
+        finding = report["findings"][0]
+        self.assertEqual(finding["check"], msc.CHECK_ENVOY_XDS_NACK_LOOP)
+        self.assertEqual(finding["severity"], msc.SEVERITY_CRITICAL)
+        self.assertTrue(finding["evidence"]["istio_authn_seen"])
+        self.assertIn("istio_authn", finding["summary"])
+
+        # Without NACK logs, OOMKilled sidecar beside unversioned managed CP still emits an explicit note.
+        no_nack_report = msc.analyze_mesh_skew(control_planes=cps, sidecars=sidecars)
+        self.assertTrue(
+            any("OOMKilled alongside an unversioned managed Cloud Service Mesh" in n for n in no_nack_report["notes"])
+        )
+
+    def test_namespace_rev_label_fallback_prevents_canary_misbinding(self):
+        # Standard revision injection labels the namespace rather than copying istio.io/rev to pods.
+        cps = msc.extract_control_plane_records(
+            deployments=[
+                _istiod_deployment(
+                    name="istiod-asm-119-5", image="gcr.io/gke-release/asm/pilot:1.19.5-asm.1", rev="asm-119-5"
+                ),
+                _istiod_deployment(
+                    name="istiod-asm-121-1", image="gcr.io/gke-release/asm/pilot:1.21.1-asm.1", rev="asm-121-1"
+                ),
+            ]
+        )
+        ns_revs = msc.extract_namespace_revisions(
+            [
+                {"metadata": {"name": "ns-119", "labels": {"istio.io/rev": "asm-119-5"}}},
+                {"metadata": {"name": "ns-121", "labels": {"istio.io/rev": "asm-121-1"}}},
+            ]
+        )
+        sidecars = msc.extract_sidecar_records(
+            [
+                _sidecar_pod(
+                    name="legacy-app",
+                    namespace="ns-119",
+                    image="gcr.io/gke-release/asm/proxyv2:1.19.5-asm.1",
+                    rev="",
+                ),
+                _sidecar_pod(
+                    name="new-app",
+                    namespace="ns-121",
+                    image="gcr.io/gke-release/asm/proxyv2:1.21.1-asm.1",
+                    rev="",
+                ),
+            ],
+            namespace_revs=ns_revs,
+        )
+        self.assertEqual(sidecars[0].rev_label, "asm-119-5")
+        self.assertEqual(sidecars[1].rev_label, "asm-121-1")
+        # Without namespace fallback, legacy-app (1.19) would fall back to 1.21 and trigger 2-minor lag skew.
+        report = msc.analyze_mesh_skew(control_planes=cps, sidecars=sidecars)
+        self.assertEqual(report["status"], msc.STATUS_OK)
+        self.assertEqual(report["findings"], [])
+
+    def test_webhook_fallback_used_only_when_no_deployment_or_cpr_exists(self):
+        mwc = [
+            {
+                "metadata": {
+                    "name": "istio-sidecar-injector-asm-119-5",
+                    "labels": {"istio.io/rev": "asm-119-5"},
+                }
+            }
+        ]
+        # No Deployment / CPR -> webhook is used as fallback and detects 1.19 CP < 1.20 sidecar.
+        cps_fallback = msc.extract_control_plane_records(deployments=[], control_plane_revisions=[], mutating_webhooks=mwc)
+        sidecars = msc.extract_sidecar_records(
+            [_sidecar_pod(image="gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2", rev="asm-120-4")]
+        )
+        report = msc.analyze_mesh_skew(control_planes=cps_fallback, sidecars=sidecars)
+        self.assertEqual(report["status"], msc.STATUS_FINDINGS)
+        self.assertEqual(report["findings"][0]["check"], msc.CHECK_CP_OLDER_THAN_SIDECAR)
+
+        # With authoritative 1.20 Deployment present -> 1.19 webhook is ignored.
+        cps_auth = msc.extract_control_plane_records(
+            deployments=[_istiod_deployment(image="gcr.io/gke-release/asm/pilot:1.20.4-asm.2", rev="asm-120-4")],
+            mutating_webhooks=mwc,
+        )
+        report_auth = msc.analyze_mesh_skew(control_planes=cps_auth, sidecars=sidecars)
+        self.assertEqual(report_auth["status"], msc.STATUS_OK)
+        self.assertEqual(report_auth["findings"], [])
+
+    def test_sidecar_binding_prefers_proxy_config_rev_over_rev_label(self):
+        cps = msc.extract_control_plane_records(
+            deployments=[
+                _istiod_deployment(
+                    name="istiod-asm-119-5", image="gcr.io/gke-release/asm/pilot:1.19.5-asm.1", rev="asm-119-5"
+                ),
+                _istiod_deployment(
+                    name="istiod-asm-120-4", image="gcr.io/gke-release/asm/pilot:1.20.4-asm.2", rev="asm-120-4"
+                ),
+            ]
+        )
+        # Pod label says asm-120-4, but proxy.istio.io/config discoveryAddress points to 1.19!
+        sidecars = msc.extract_sidecar_records(
+            [
+                _sidecar_pod(
+                    name="mismatched-discovery",
+                    namespace="payments",
+                    image="gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2",
+                    rev="asm-120-4",
+                    proxy_config="discoveryAddress: istiod-asm-119-5.istio-system.svc:15012",
+                )
+            ]
+        )
+        report = msc.analyze_mesh_skew(control_planes=cps, sidecars=sidecars)
+        self.assertEqual(report["status"], msc.STATUS_FINDINGS)
+        self.assertEqual(report["findings"][0]["check"], msc.CHECK_CP_OLDER_THAN_SIDECAR)
+
+    def test_context_and_tail_propagated_and_failed_previous_log_is_unread(self):
+        calls: list[list[str]] = []
+
+        def fake_run(argv: list[str], **_kwargs) -> msc.Run:
+            calls.append(argv)
+            if "--raw" in argv:
+                raw_path = argv[argv.index("--raw") + 1]
+                if raw_path.startswith("/api/v1/pods"):
+                    return msc.Run(
+                        argv,
+                        0,
+                        json.dumps(
+                            {
+                                "items": [
+                                    _sidecar_pod(
+                                        name="restarted-1",
+                                        namespace="prod",
+                                        image="gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2",
+                                        rev="asm-120-4",
+                                        restart_count=2,
+                                    )
+                                ]
+                            }
+                        ),
+                        "",
+                        0.01,
+                    )
+                return msc.Run(argv, 0, json.dumps({"items": []}), "", 0.01)
+            if "deployments" in argv and "istio-system" in argv:
+                return msc.Run(
+                    argv,
+                    0,
+                    json.dumps(
+                        {"items": [_istiod_deployment(image="gcr.io/gke-release/asm/pilot:1.20.4-asm.2", rev="asm-120-4")]}
+                    ),
+                    "",
+                    0.01,
+                )
+            if "logs" in argv and "--previous" in argv:
+                return msc.Run(argv, 1, "", "Error from server (Forbidden): pods/log denied", 0.01)
+            if "logs" in argv:
+                return msc.Run(argv, 0, "", "", 0.01)
+            return msc.Run(argv, 0, json.dumps({"items": []}), "", 0.01)
+
+        report = msc.collect_and_analyze(context="gke_proj_us-central1_c1", run=fake_run)
+        # Context must be propagated to every kubectl invocation.
+        for argv in calls:
+            self.assertEqual(argv[:3], ["kubectl", "--context", "gke_proj_us-central1_c1"])
+        # --tail=200 must be passed on every kubectl logs call.
+        log_calls = [c for c in calls if "logs" in c]
+        self.assertGreaterEqual(len(log_calls), 2)
+        for lc in log_calls:
+            self.assertIn(f"--tail={msc.LOG_TAIL_LINES}", lc)
+        # Failed --previous read must surface in unread -> partial-unread (not silently ok).
+        self.assertEqual(report["status"], msc.STATUS_UNREAD)
+        self.assertTrue(any("--previous" in err and "Forbidden" in err for err in report["unread"]))
+
+    def test_log_sampling_prioritizes_skewed_zero_restart_pods_ahead_of_alphabetical_healthy_pods(self):
+        logged_pods: list[str] = []
+        healthy_pods = [
+            _sidecar_pod(
+                name=f"healthy-{i:02d}",
+                namespace="aaa-healthy",
+                image="gcr.io/gke-release/asm/proxyv2:1.19.5-asm.1",
+                rev="asm-119-5",
+                restart_count=0,
+            )
+            for i in range(msc.MAX_SAMPLED_SIDECAR_LOG_PODS + 2)
+        ]
+        skewed_pod = _sidecar_pod(
+            name="skewed-zero-restarts",
+            namespace="zzz-payments",
+            image="gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2",
+            rev="asm-119-5",
+            restart_count=0,
+            oom_killed=False,
+        )
+
+        def fake_run(argv: list[str], **_kwargs) -> msc.Run:
+            if argv[:4] == ["kubectl", "get", "deployments", "-n"] and argv[4] == "istio-system":
+                return msc.Run(
+                    argv,
+                    0,
+                    json.dumps(
+                        {"items": [_istiod_deployment(image="gcr.io/gke-release/asm/pilot:1.19.5-asm.1", rev="asm-119-5")]}
+                    ),
+                    "",
+                    0.01,
+                )
+            if argv[:3] == ["kubectl", "get", "--raw"] and argv[3].startswith("/api/v1/pods"):
+                return msc.Run(argv, 0, json.dumps({"items": [*healthy_pods, skewed_pod]}), "", 0.01)
+            if argv[:2] == ["kubectl", "logs"]:
+                logged_pods.append(argv[2])
+                return msc.Run(argv, 0, "", "", 0.01)
+            return msc.Run(argv, 0, json.dumps({"items": []}), "", 0.01)
+
+        msc.collect_and_analyze(run=fake_run)
+        self.assertEqual(len(logged_pods), msc.MAX_SAMPLED_SIDECAR_LOG_PODS)
+        self.assertEqual(logged_pods[0], "skewed-zero-restarts")
+
+    def test_fail_closed_read_errors_and_cli_exit_code_2_and_text_preflight_warning(self):
+        # Non-NotFound error and invalid JSON on namespaced reads must record unread.
+        def fake_bad_reads(argv: list[str], **_kwargs) -> msc.Run:
+            if argv[:4] == ["kubectl", "get", "deployments", "-n"] and argv[4] == "istio-system":
+                return msc.Run(argv, 1, "", "Error from server (Forbidden): forbidden", 0.01)
+            if argv[:4] == ["kubectl", "get", "deployments", "-n"] and argv[4] == "asm-system":
+                return msc.Run(argv, 0, "{not-valid-json", "", 0.01)
+            if argv[:4] == ["kubectl", "get", msc.CPR_RESOURCE, "-n"] and argv[4] == "istio-system":
+                return msc.Run(argv, 0, "", "credential proxy output truncated at 50KB", 0.01)
+            return msc.Run(argv, 0, json.dumps({"items": []}), "", 0.01)
+
+        report = msc.collect_and_analyze(run=fake_bad_reads, skip_logs=True)
+        self.assertEqual(report["status"], msc.STATUS_UNREAD)
+        self.assertTrue(any("Forbidden" in e for e in report["unread"]))
+        self.assertTrue(any("invalid JSON" in e for e in report["unread"]))
+        self.assertTrue(any("truncated" in e for e in report["unread"]))
+
+        # CLI returns exit code 2 for partial-unread and prints preflight warning in text mode.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "unread.json"
+            path.write_text(json.dumps({"unread": ["pods: paged read failed (rc=1): timeout"]}), encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = msc.main(["--input-json", str(path), "--format", "text"])
+            self.assertEqual(rc, msc.EXIT_READ_ERROR)
+            text = buf.getvalue()
+            self.assertIn("preflight warning:", text)
+            self.assertIn("Changing release channels is not supported", text)
+            self.assertNotIn("unless explicitly migrated via", text)
+
+            ok_path = Path(tmpdir) / "empty.json"
+            ok_path.write_text(json.dumps({}), encoding="utf-8")
+            ok_buf = io.StringIO()
+            with redirect_stdout(ok_buf):
+                rc_ok = msc.main(["--input-json", str(ok_path), "--format", "text"])
+            self.assertEqual(rc_ok, msc.EXIT_OK)
+            self.assertIn("preflight warning:", ok_buf.getvalue())
 
 
 if __name__ == "__main__":
