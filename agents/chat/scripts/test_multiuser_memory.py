@@ -226,7 +226,8 @@ class TestSharedThread(MultiUserMemoryTestCase):
         )
         self.assertTrue(json.loads(result)["success"], result)
         self.assertIn("Standard region: us-central1", p.system_prompt_block())
-        self.assertIn("Shared SOPs", p.system_prompt_block())
+        self.assertIn("Shared Facts", p.system_prompt_block())
+        self.assertNotIn("Shared SOPs", p.system_prompt_block())
 
     def test_thread_sessions_per_user_restores_private_store(self):
         for config in ({"thread_sessions_per_user": True},

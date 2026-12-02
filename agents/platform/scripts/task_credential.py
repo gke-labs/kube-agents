@@ -14,12 +14,14 @@ and cannot import the Go package. So this is a second implementation of
     TestCredentialProxyFixtures -update-proxy-fixtures`` regenerates them) and
     verified again here by ``test_task_credential.py``, so the two verifiers
     are held to one verdict per token.
-  * Where this is stricter it says so: ``target`` is required (Go makes it
-    optional for this audience, and a proxy credential with no target confines
-    nothing), base64url must be canonical, the header must carry exactly
-    ``typ`` and ``alg``, and a JSON ``null`` is refused where Go would read the
-    zero value. Each of those is a fixture with ``go_ok`` and ``proxy_ok``
-    apart.
+  * ``target`` is required except on a report credential and a claims-only one
+    (a proxy credential with no target confines nothing; see REPORT_TIER and
+    ``TaskClaims.claims_only``), and Go holds the same rule, so the dispatcher
+    never mints one this refuses.
+  * Where this is stricter it says so: base64url must be canonical, the header
+    must carry exactly ``typ`` and ``alg``, and a JSON ``null`` is refused where
+    Go would read the zero value (a null target included). Each of those is a
+    fixture with ``go_ok`` and ``proxy_ok`` apart.
 
 The credential authenticates nothing by itself. The broker binds it to the pod
 the API server attested by TokenReview (pod name and UID) and to that pod's
@@ -97,13 +99,65 @@ ED25519_PUBLIC_LENGTH = 32
 ED25519_SIGNATURE_LENGTH = 64
 
 # The claim keys a credential may carry, exactly as spelled, at each level:
-# taskcred's topLevelClaims, natsClaims and targetClaims. A key outside the set
+# taskcred's topLevelClaims, natsClaims, targetClaims and triggerClaims. A key outside the set
 # is refused at every level (taskcred refuses an unknown nats or target key in
 # decodePayload, and a case variant of an allowed one in checkStrictClaims).
 TOP_LEVEL_CLAIMS = frozenset({"jti", "iat", "iss", "name", "sub", "aud", "exp", "nbf", "nats"})
-NATS_CLAIMS = frozenset({"type", "version", "task", "profile", "tier", "pod", "pod_uid", "target"})
+NATS_CLAIMS = frozenset({
+    "type", "version", "task", "profile", "tier", "pod", "pod_uid", "target", "trigger", "permits",
+    "requester", "interactive", "scheduled_run",
+})
+# Every nats key but target, trigger, permits and the run claims is required. Permits is
+# taskcred's Permits, which Mint omits when there is none (#3993). Target may be
+# absent only on a report credential (below) or a claims-only one
+# (``TaskClaims.claims_only``), in Go as here. Trigger is optional
+# in both, except beside PERMIT_VCS_UNATTENDED_WRITE.
+NATS_REQUIRED = frozenset({"type", "version", "task", "profile", "tier", "pod", "pod_uid"})
+# A report credential (#5619): a proxy credential with no target, which only an
+# unattended task started by a trigger may carry. A fleet audit names no
+# cluster, so it confines nothing; the broker admits it to the audit-report
+# routes alone (credential_proxy.REPORT_CREDENTIAL_ROUTES) and refuses it on
+# every other route, /v1/exec and the relays included. capability.TierUnattended.
+# A claims-only credential (#5624), the other shape with no target, is never at
+# this tier.
+REPORT_TIER = "unattended"
 TARGET_CLAIMS = frozenset({"project", "location", "cluster"})
+TRIGGER_CLAIMS = frozenset({"name", "origin", "stream", "script"})
+TRIGGER_REQUIRED = frozenset({"name", "origin"})
+# taskcred.TriggerOriginBuiltin: the one origin a trigger may name today (#4685).
+TRIGGER_ORIGIN_BUILTIN = "builtin"
+TRIGGER_ORIGINS = frozenset({TRIGGER_ORIGIN_BUILTIN})
+# The one source whose triggers may bind a report stream, and only their own:
+# lib.ValidateTrigger's schedule/<stream> rule.
+TRIGGER_SCHEDULE_SOURCE = "schedule"
+# The run claims (#4685, Track 7), taskcred's Requester, Interactive and
+# ScheduledRun: optional, and minted only once the gateway's default-off
+# A2A_MINT_RUN_CLAIMS is set (scheduled_run not yet). requester is the verified
+# human who started the task chain, as a gateway backend token and the sender's
+# install-salted pseudonym (lib.ValidateRequester); interactive is true on a
+# human turn's own root task alone (never on a task below it, which carries the
+# requester without it), and present only when true; scheduled_run
+# is the user schedule a run belongs to (lib.ValidateScheduledRun).
+REQUESTER_CLAIMS = frozenset({"backend", "subject"})
+SCHEDULED_RUN_CLAIMS = frozenset({"origin", "schedule"})
+SCHEDULED_RUN_ORIGIN_USER = "user"
 HEADER_KEYS = frozenset({"typ", "alg"})
+
+# taskcred.PermitVCSProposalCreate: what a profile worker's credential carries
+# when its submission asked for a change, and what the broker's version-control
+# write verbs require of a profile caller.
+PERMIT_VCS_PROPOSAL_CREATE = "vcs:proposal-create"
+
+# taskcred.PermitVCSUnattendedWrite: the write permit of a run that a built-in
+# schedule started (docs/designs/unattended-write-permit.md, rows 1 and 2).
+# Accepted only beside a trigger _unattended_write_trigger accepts, and never
+# beside PERMIT_VCS_PROPOSAL_CREATE. Nothing mints it yet, and the broker's
+# gate does not read it.
+PERMIT_VCS_UNATTENDED_WRITE = "vcs:unattended-write"
+
+# Every permit taskcred mints and verifies. Closed: a credential naming any
+# other is refused, not read as carrying fewer permits.
+KNOWN_PERMITS = frozenset({PERMIT_VCS_PROPOSAL_CREATE, PERMIT_VCS_UNATTENDED_WRITE})
 
 # int64, the width of jwt/v2's time claims. A JSON integer outside it fails
 # Go's decode; Python would read it as a bignum.
@@ -114,6 +168,8 @@ _BASE64URL = re.compile(r"\A[A-Za-z0-9_-]*\Z")
 _BASE32 = re.compile(r"\A[A-Z2-7]*\Z")
 _LABEL = re.compile(r"\A[a-z0-9]([a-z0-9-]*[a-z0-9])?\Z")
 _POD_UID = re.compile(r"\A[a-z0-9-]+\Z")
+# The gateway's Pseudonymizer: "hmac:" and 32 lowercase hex digits.
+_PSEUDONYM = re.compile(r"\Ahmac:[0-9a-f]{32}\Z")
 # Go's time.ParseDuration grammar: an optional sign, then one or more decimal
 # numbers each with a unit. "µs" is spelled both ways Go accepts.
 _GO_DURATION_PART = re.compile(r"([0-9]*(?:\.[0-9]*)?)(ns|us|µs|μs|ms|s|m|h)")
@@ -141,6 +197,42 @@ class TaskTarget:
 
 
 @dataclass(frozen=True)
+class TaskTrigger:
+    """The unattended trigger the grant binds (taskcred.Trigger).
+
+    ``name`` is ``schedule/<name>`` or a bare source, ``origin`` is
+    ``builtin``, and ``stream`` is the report stream the grant binds, which can
+    only be the schedule's own name, "" when it binds none.
+    """
+
+    name: str
+    origin: str
+    stream: str = ""
+    # The profile script a built-in schedule's run executes (taskcred.Trigger's
+    # script, #5622); empty on every other trigger.
+    script: str = ""
+
+
+@dataclass(frozen=True)
+class TaskRequester:
+    """The verified human who started the task chain (taskcred.Requester)."""
+
+    backend: str
+    subject: str
+
+
+@dataclass(frozen=True)
+class TaskScheduledRun:
+    """The user schedule a run belongs to (taskcred.ScheduledRun).
+
+    ``origin`` is ``user`` and ``schedule`` is ``<namespace>/<name>``.
+    """
+
+    origin: str
+    schedule: str
+
+
+@dataclass(frozen=True)
 class TaskClaims:
     """A verified credential's content (taskcred.Claims)."""
 
@@ -153,7 +245,50 @@ class TaskClaims:
     issued_at: int
     jti: str
     issuer: str
-    target: TaskTarget
+    # None only on a report or claims-only credential: see ``report_only`` and
+    # ``claims_only``.
+    target: TaskTarget | None
+    # The unattended trigger that started the task, when one did (#4685).
+    trigger: TaskTrigger | None = None
+    # The permits the credential carries (taskcred.Claims.Permits), empty
+    # when it carries none.
+    permits: frozenset[str] = frozenset()
+    # The run claims (#4685, Track 7), each None or False when absent.
+    # requester and interactive are independent: a user schedule's run
+    # carries its creator as requester with scheduled_run and no interactive.
+    requester: TaskRequester | None = None
+    interactive: bool = False
+    scheduled_run: TaskScheduledRun | None = None
+
+    @property
+    def report_only(self) -> bool:
+        """True for a report credential (#5619, taskcred's ReportOnly).
+
+        No target, at REPORT_TIER, started by a trigger: it confines no
+        cluster, and the broker holds it to the audit-report routes.
+        """
+        return self.target is None and self.tier == REPORT_TIER and self.trigger is not None
+
+    @property
+    def claims_only(self) -> bool:
+        """True for a claims-only credential (#5624, taskcred's ClaimsOnly).
+
+        No target, a requester and interactive, and no permit, trigger or
+        scheduled run, at any tier but REPORT_TIER: a person's own turn's run
+        claims and nothing else. It confines no cluster and grants nothing;
+        the broker treats its holder as a pod with no task, bound to its pod,
+        UID, profile and tier. Stated in full, as in Go, so a later change to
+        the run-claims rules cannot widen what may omit a target.
+        """
+        return (
+            self.target is None
+            and self.requester is not None
+            and self.interactive
+            and not self.permits
+            and self.trigger is None
+            and self.scheduled_run is None
+            and self.tier != REPORT_TIER
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -347,10 +482,39 @@ def _label(value: str, name: str) -> str:
     return value
 
 
+def _is_label(value: str) -> bool:
+    """_label's test without the refusal: taskcred's lib.ValidSubjectToken."""
+    return len(value) <= MAX_LABEL and bool(_LABEL.match(value))
+
+
 def _target_field(value: str, name: str) -> str:
     if not value or len(value) > MAX_TARGET_FIELD or any(not ("!" <= c <= "~") for c in value):
         raise TaskCredentialError(f"task credential target {name} is empty, too long or not printable")
     return value
+
+
+def _permits(nats: Mapping[str, Any]) -> frozenset[str]:
+    """The permits claim: absent, or a non-empty list of known permits, none twice.
+
+    taskcred's validate, plus what this verifier refuses on its own account: a
+    null or empty list (Mint omits the claim when there is no permit, so a
+    present-but-empty one was not minted there).
+    """
+    if "permits" not in nats:
+        return frozenset()
+    value = nats["permits"]
+    if type(value) is not list or not value:
+        raise TaskCredentialError("task credential permits is not a non-empty list")
+    seen: set[str] = set()
+    for permit in value:
+        if type(permit) is not str:
+            raise TaskCredentialError("task credential permits holds a value that is not a string")
+        if permit not in KNOWN_PERMITS:
+            raise TaskCredentialError(f"task credential permit {permit[:MAX_LABEL]!r} is not one this verifier knows")
+        if permit in seen:
+            raise TaskCredentialError(f"task credential permit {permit!r} appears twice")
+        seen.add(permit)
+    return frozenset(seen)
 
 
 # ---------------------------------------------------------------------------
@@ -371,7 +535,13 @@ def verify(
     function for why each one exists. Every failure raises TaskCredentialError
     and returns nothing, and nothing is clamped: a credential asking for more
     than the ceiling is refused, not shortened.
+
+    ``trusted`` is the task-signing keys, a tuple or list. SessionKeys is
+    refused here, so the session-signing keys are trusted only by
+    verify_session.
     """
+    if not isinstance(trusted, (tuple, list)):
+        raise TaskCredentialError("the trusted keys are not a task-signing key list")
     if not trusted:
         raise TaskCredentialError("no task-signing key is trusted")
     if len(trusted) > MAX_TRUSTED_KEYS:
@@ -415,17 +585,44 @@ def verify(
     nats = claims["nats"]
     if not isinstance(nats, dict):
         raise TaskCredentialError("task credential nats claim is not an object")
-    _exact_keys(nats, NATS_CLAIMS, NATS_CLAIMS, "nats")
+    _exact_keys(nats, NATS_CLAIMS, NATS_REQUIRED, "nats")
     if _string(nats, "type", "nats") != TOKEN_TYPE:
         raise TaskCredentialError("task credential type is not a task credential")
     if _integer(nats, "version", "nats") != JWT_CLAIMS_VERSION:
         raise TaskCredentialError(f"task credential claims version is not {JWT_CLAIMS_VERSION}")
-    target_claim = nats["target"]
-    if not isinstance(target_claim, dict):
-        raise TaskCredentialError("task credential target is not an object")
-    _exact_keys(target_claim, TARGET_CLAIMS, TARGET_CLAIMS, "nats.target")
+    target_claim = None
+    if "target" in nats:
+        # Present means an object: a JSON null is refused, not read as absent.
+        target_claim = nats["target"]
+        if not isinstance(target_claim, dict):
+            raise TaskCredentialError("task credential target is not an object")
+        _exact_keys(target_claim, TARGET_CLAIMS, TARGET_CLAIMS, "nats.target")
+    trigger = _trigger(nats["trigger"]) if "trigger" in nats else None
 
     audience = claims["aud"]
+    # taskcred's rule for permits, stated here although the audience check
+    # below refuses every other audience anyway: a permit is a grant only this
+    # audience enforces, so a credential for any other carrying one is refused
+    # for that, whatever else this verifier comes to accept.
+    if "permits" in nats and audience != AUDIENCE:
+        raise TaskCredentialError(f"task credential permits may appear only on a {AUDIENCE!r} credential")
+    permits = _permits(nats)
+    if PERMIT_VCS_UNATTENDED_WRITE in permits:
+        if PERMIT_VCS_PROPOSAL_CREATE in permits:
+            raise TaskCredentialError(
+                f"task credential may not carry both {PERMIT_VCS_UNATTENDED_WRITE!r} and {PERMIT_VCS_PROPOSAL_CREATE!r}"
+            )
+        if not _unattended_write_trigger(trigger):
+            raise TaskCredentialError(
+                f"task credential permit {PERMIT_VCS_UNATTENDED_WRITE!r} needs a builtin schedule trigger that binds its stream"
+            )
+    # taskcred's rule for the run claims, as for permits: only this
+    # audience carries them.
+    if any(key in nats for key in ("requester", "interactive", "scheduled_run")) and audience != AUDIENCE:
+        raise TaskCredentialError(
+            f"task credential requester, interactive and scheduled_run may appear only on a {AUDIENCE!r} credential"
+        )
+    requester, interactive, scheduled_run = _run_claims(nats, trigger)
     if type(audience) is not str or audience != AUDIENCE:
         raise TaskCredentialError(f"task credential is not for {AUDIENCE!r}")
 
@@ -458,7 +655,7 @@ def verify(
     pod_uid = _string(nats, "pod_uid", "nats")
     if len(pod_uid) > MAX_POD_UID or not _POD_UID.match(pod_uid):
         raise TaskCredentialError("task credential pod_uid is not a UID")
-    return TaskClaims(
+    claims = TaskClaims(
         task=_label(_string(nats, "task", "nats"), "task"),
         profile=_label(_string(nats, "profile", "nats"), "profile"),
         tier=_label(_string(nats, "tier", "nats"), "tier"),
@@ -468,11 +665,214 @@ def verify(
         issued_at=iat,
         jti=jti,
         issuer=issuer,
-        target=TaskTarget(
+        target=None if target_claim is None else TaskTarget(
             project=_target_field(_string(target_claim, "project", "nats.target"), "project"),
             location=_target_field(_string(target_claim, "location", "nats.target"), "location"),
             cluster=_target_field(_string(target_claim, "cluster", "nats.target"), "cluster"),
         ),
+        permits=permits,
+        trigger=trigger,
+        requester=requester,
+        interactive=interactive,
+        scheduled_run=scheduled_run,
+    )
+    # Only two shapes omit the target, taskcred's ReportOnly and ClaimsOnly: a
+    # report credential (an unattended task that a trigger started) and a
+    # claims-only one (a requester, interactive, and nothing else, at any tier
+    # but REPORT_TIER). The properties state each shape whole, so this check
+    # stands without _run_claims refusing first. Anything else with no target
+    # is refused as before.
+    if claims.target is None and not claims.report_only and not claims.claims_only:
+        raise TaskCredentialError(
+            "task credential names no target; only an unattended task started by a trigger, "
+            "or an interactive one naming its requester and nothing else, may omit it"
+        )
+    return claims
+
+
+# ---------------------------------------------------------------------------
+# The session-signing key (#5624, Track 7).
+# ---------------------------------------------------------------------------
+
+# taskcred.SessionSigningKeysEnv: the session-signing public keys, in
+# A2A_TASK_SIGNING_PUBLIC_KEYS's format.
+SESSION_SIGNING_KEYS_ENV = "A2A_SESSION_SIGNING_PUBLIC_KEYS"
+
+
+@dataclass(frozen=True)
+class SessionKeys:
+    """The trusted session-signing public keys (taskcred.SessionKeys).
+
+    A separate keypair from the task-signing key, in the same format. It signs
+    one shape, the claims-only credential for a person's own turn on a session
+    pod, and only verify_session trusts it: verify refuses this type, and
+    verify_session takes nothing else, so neither key set verifies the
+    other's credentials.
+    """
+
+    keys: tuple[str, ...] = ()
+
+    def overlaps(self, task_keys: Iterable[str]) -> bool:
+        """Whether a session-signing key is also a trusted task-signing key."""
+        return any(key in self.keys for key in task_keys)
+
+
+def parse_session_keys(raw: str | None) -> SessionKeys:
+    """A2A_SESSION_SIGNING_PUBLIC_KEYS, read as parse_trusted_keys reads its list."""
+    try:
+        return SessionKeys(keys=parse_trusted_keys(raw or ""))
+    except TaskCredentialError as exc:
+        raise TaskCredentialError(f"session-signing keys: {exc}") from exc
+
+
+def verify_session(
+    token: str,
+    trusted: SessionKeys,
+    now: float,
+    max_lifetime: float,
+    skew: float = SKEW_SECONDS,
+) -> TaskClaims:
+    """Check a session credential and return its claims (taskcred.VerifySession).
+
+    verify against the session-signing keys alone, then the claims-only shape
+    and nothing else: a credential with a target, a permit, a trigger or a
+    scheduled run is refused whatever key signed it. Binding it to the caller
+    is bind_session's.
+    """
+    if not isinstance(trusted, SessionKeys):
+        raise TaskCredentialError("the trusted keys are not session-signing keys")
+    if not trusted.keys:
+        raise TaskCredentialError("no session-signing key is trusted")
+    try:
+        claims = verify(token, trusted.keys, now, max_lifetime, skew)
+    except TaskCredentialError as exc:
+        raise TaskCredentialError(f"session credential: {exc}") from exc
+    if not claims.claims_only:
+        raise TaskCredentialError(
+            "a session credential must be claims-only: a requester and interactive, "
+            "with no target, permit, trigger or scheduled run"
+        )
+    return claims
+
+
+def bind_session(claims: TaskClaims, *, pod: str, pod_uid: str, profile: str) -> None:
+    """Refuse a verified session credential that is not this caller's.
+
+    ``pod`` and ``pod_uid`` come from the TokenReview of the caller's projected
+    token, never from the request, as bind's do. ``profile`` is the session
+    profile the gateway runs every session turn as. The tier is the
+    requester's at turn start, which the broker has no record of to compare;
+    verify has held it to a label that is not REPORT_TIER.
+    """
+    if not pod or claims.pod != pod:
+        raise TaskCredentialError("session credential is for another pod")
+    if not pod_uid or claims.pod_uid != pod_uid:
+        raise TaskCredentialError("session credential is for another pod UID")
+    if claims.profile != profile:
+        raise TaskCredentialError("session credential is for another profile")
+
+
+def _run_claims(
+    nats: Mapping[str, Any], trigger: TaskTrigger | None
+) -> tuple[TaskRequester | None, bool, TaskScheduledRun | None]:
+    """The run claims, shape-checked and combined as taskcred's validateRunClaims.
+
+    Stricter than Go where this verifier always is: a null requester or
+    scheduled_run is refused, not read as absent. interactive, when present,
+    must be ``true`` (taskcred's Mint omits it when false). Requester never
+    implies interactive, and interactive is never inferred.
+    """
+    requester = _requester(nats["requester"]) if "requester" in nats else None
+    scheduled_run = _scheduled_run(nats["scheduled_run"]) if "scheduled_run" in nats else None
+    interactive = False
+    if "interactive" in nats:
+        if nats["interactive"] is not True:
+            raise TaskCredentialError("task credential interactive is present and not true")
+        interactive = True
+    if interactive and requester is None:
+        raise TaskCredentialError("task credential is interactive and names no requester")
+    if interactive and trigger is not None:
+        raise TaskCredentialError("task credential is interactive and names a trigger")
+    if interactive and scheduled_run is not None:
+        raise TaskCredentialError("task credential is interactive and names a scheduled run")
+    if scheduled_run is not None and trigger is not None:
+        raise TaskCredentialError("task credential names both a scheduled run and a trigger")
+    if (interactive or scheduled_run is not None) and nats.get("tier") == REPORT_TIER:
+        raise TaskCredentialError(f"task credential is interactive or names a scheduled run at tier {REPORT_TIER!r}")
+    return requester, interactive, scheduled_run
+
+
+def _requester(claim: Any) -> TaskRequester:
+    """The nats.requester claim, lib.ValidateRequester's shape."""
+    if not isinstance(claim, dict):
+        raise TaskCredentialError("task credential requester is not an object")
+    _exact_keys(claim, REQUESTER_CLAIMS, REQUESTER_CLAIMS, "nats.requester")
+    backend = _string(claim, "backend", "nats.requester")
+    if not _is_label(backend):
+        raise TaskCredentialError("task credential requester backend is not a dot-free DNS-1123 label")
+    subject = _string(claim, "subject", "nats.requester")
+    if not _PSEUDONYM.match(subject):
+        raise TaskCredentialError("task credential requester subject is not hmac: plus 32 lowercase hex digits")
+    return TaskRequester(backend=backend, subject=subject)
+
+
+def _scheduled_run(claim: Any) -> TaskScheduledRun:
+    """The nats.scheduled_run claim, lib.ValidateScheduledRun's shape."""
+    if not isinstance(claim, dict):
+        raise TaskCredentialError("task credential scheduled_run is not an object")
+    _exact_keys(claim, SCHEDULED_RUN_CLAIMS, SCHEDULED_RUN_CLAIMS, "nats.scheduled_run")
+    origin = _string(claim, "origin", "nats.scheduled_run")
+    if origin != SCHEDULED_RUN_ORIGIN_USER:
+        raise TaskCredentialError("task credential scheduled_run origin is not user")
+    schedule = _string(claim, "schedule", "nats.scheduled_run")
+    namespace, slash, name = schedule.partition("/")
+    if not slash or not _is_label(namespace) or not _is_label(name):
+        raise TaskCredentialError(
+            "task credential scheduled_run schedule is not <namespace>/<name> of dot-free DNS-1123 labels"
+        )
+    return TaskScheduledRun(origin=origin, schedule=schedule)
+
+
+def _trigger(claim: Any) -> TaskTrigger:
+    """The nats.trigger claim, shape-checked as taskcred's Trigger.validate."""
+    if not isinstance(claim, dict):
+        raise TaskCredentialError("task credential trigger is not an object")
+    _exact_keys(claim, TRIGGER_CLAIMS, TRIGGER_REQUIRED, "nats.trigger")
+    name = _string(claim, "name", "nats.trigger")
+    source, slash, rest = name.partition("/")
+    if not _is_label(source) or (slash and not _is_label(rest)):
+        raise TaskCredentialError("task credential trigger name is not <source> or <source>/<name> of labels")
+    origin = _string(claim, "origin", "nats.trigger")
+    if origin not in TRIGGER_ORIGINS:
+        raise TaskCredentialError("task credential trigger origin is not builtin")
+    stream = _string(claim, "stream", "nats.trigger") if "stream" in claim else ""
+    # A stream is only ever the trigger's own schedule name, compared whole: no
+    # prefix stripping, so nothing but schedule/<stream> can bind <stream>.
+    if stream and (source != TRIGGER_SCHEDULE_SOURCE or rest != stream):
+        raise TaskCredentialError("task credential trigger stream is not the trigger's own schedule name")
+    script = _string(claim, "script", "nats.trigger") if "script" in claim else ""
+    if script and not _is_label(script):
+        raise TaskCredentialError("task credential trigger script is not a DNS-1123 label")
+    # As with stream: only one schedule's trigger, schedule/<name>, names a
+    # script; a bare schedule doesn't.
+    if script and (source != TRIGGER_SCHEDULE_SOURCE or not slash):
+        raise TaskCredentialError("task credential trigger script is not on a schedule's trigger")
+    return TaskTrigger(name=name, origin=origin, stream=stream, script=script)
+
+
+def _unattended_write_trigger(trigger: TaskTrigger | None) -> bool:
+    """Whether a credential may carry PERMIT_VCS_UNATTENDED_WRITE beside ``trigger``.
+
+    taskcred's unattendedWriteTrigger: origin builtin, a stream that is not
+    empty, and the name schedule/<stream>. _trigger already holds a stream to
+    that name and the origin to builtin; this states the permit's own rule
+    whole, so a trigger shape admitted later does not widen it.
+    """
+    return (
+        trigger is not None
+        and trigger.origin == TRIGGER_ORIGIN_BUILTIN
+        and bool(trigger.stream)
+        and trigger.name == f"{TRIGGER_SCHEDULE_SOURCE}/{trigger.stream}"
     )
 
 

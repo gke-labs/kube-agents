@@ -78,7 +78,9 @@ Before inspecting anything, claim the workspace:
 
 This resolves the target repository (see [Which repository](#which-repository) below), makes
 the forge credential current, establishes a clean workspace, ensures the audit's labels exist, locates
-the stream's open ledger issue, and clears any findings document a crashed run left behind. If the
+the stream's open ledger issue, and clears any findings document a crashed run left behind. It also
+writes the run's run-start record to the report store, which `finish` marks done, so a reader can say
+that the last run did not finish. If the
 user asked for a specific repository that is not yet registered, instruct the user or cluster
 administrator to add it to `$GITOPS_STATE_CONFIGMAP`. A refusal of the repository from the
 credential proxy or the broker is the same answer, and you stop there: see the skill's rule on
@@ -122,7 +124,7 @@ branch. It prints exactly one JSON line:
   "checks_contract": "Run every check above against every cluster you can read. …",
   "next_steps": [
     "Read the SOP at /opt/data/profiles/platform/governance/compliance_audit_sop.md in full, then …",
-    "Write the findings document at /opt/data/scratch/findings_compliance-audit.json, starting it with …/scripts/audit_report.py draft --audit compliance-audit --manifest-file /opt/data/scratch/manifest_compliance-audit.json. Its rules are in …/references/findings-document.md.",
+    "Run …/scripts/audit_report.py draft --audit compliance-audit --manifest-file /opt/data/scratch/manifest_compliance-audit.json: it writes the findings document to /opt/data/scratch/findings_compliance-audit.json. Fill each finding's `recommendation` and `remediation` in that file, in place: … Its rules are in …/references/findings-document.md.",
     "Run …/scripts/audit_report.py finish --audit compliance-audit --findings-file … --manifest-file /opt/data/scratch/manifest_compliance-audit.json. Its output and exit codes are in …/references/finish.md."
   ]
 }
@@ -170,7 +172,7 @@ and the issue has no readable block (`start` says so on stderr).
 
 `context_repos` names the repositories registered for **declared intent**: the `context_repos` key
 of `$GITOPS_STATE_CONFIGMAP`, added by an administrator by hand, as `owner/name` slugs. A stream
-whose SOP has a declared-intent step (`obtainability-audit` §4a, `compliance-audit` §3a, `security-patch-orchestrator` §4a, `fleet-wide-cost-analysis` §3a) searches them before it
+whose SOP has a declared-intent step (`obtainability-audit` §4a, `compliance-audit` §3a, `security-patch-orchestrator` §4a, `fleet-wide-cost-analysis` §3a, `stockout-prevention` §4a, `gce-compute-fleet-audit` §2a, `gcp-networking-fabric-audit` §2a) searches them before it
 reports a posture as a finding. The audit only reads them, and nothing writes them: the key is separate from
 `managed_repos`, the harness never merges the two, so the broker's push gate, the repository
 resolver and the sweep never see them. The list is empty when nothing is registered or the key
@@ -284,18 +286,19 @@ All three exit 2 in directory mode, where the clone already holds the file.
 
 #### Between the collector and `finish`: `draft` and `precheck`
 
-`audit_report.py draft --audit <audit-id> --manifest-file <manifest> [--out <path>]` starts the
-findings document from the collector's manifest: `scope.clusters` with each collected target's
+`audit_report.py draft --audit <audit-id> --manifest-file <manifest> [--out <path>]` writes the
+findings document to the run's `findings_path` (or to `--out`) from the collector's manifest: `scope.clusters` with each collected target's
 `checks_run` copied from the commands it ran, `scope.skipped` for every target it could not read, and
 one finding per candidate carrying its evidence, impact and severity. It leaves each finding's
 `recommendation` empty and its `remediation` `manual`, because those are the judgement the collector
-cannot make: write them, and `finish` has nothing else to reject.
+cannot make: write them into the file in place, as step 3 of the skill says, and `finish` has nothing
+else to reject. A second `draft` refuses to replace a document you have changed in any field (`--overwrite` starts it again).
 
 `audit_report.py precheck --audit <audit-id> --manifest-file <manifest> [--repo "<owner>/<repo>"] [--scheduled]`
 runs after the collector command and before the drafting by hand, where the SOP puts it (two
 SOPs' collector command writes the `draft` itself; the step still follows it). It digests what the
 manifest says about the fleet (every cluster's outcome, its checks and their exit codes, its
-candidates by identity and severity, its limitations, `checks_not_applicable`,
+candidates by identity and severity, its limitations, `notes` and `noted_objects` (with each object's read command, a string that does not change from run to run), `checks_not_applicable`,
 `checks_unevaluated` and the collector's `checks_revision`; not its timestamps, durations, output
 hashes, command strings, or a candidate's excerpt and impact text, which carry ages and counts and
 which `finish` takes from the fresh manifest on a close, except an impact the collector marks
@@ -318,7 +321,10 @@ document to `findings_path`, with each remediation's note as the worker wrote it
 notes, without the previous run's search record and with each `declared[]` entry's declaration as
 this run's `start` filed it, and runs `finish --scheduled` on it with this run's manifest, so the cross-check,
 the ledger comparison and `silent_ok` are `finish`'s own: the line is then `finish`'s, plus
-`precheck: unchanged`, and the run is over. In every other case the line says `closed: false` and
+`precheck: unchanged`, and the run is over. Copy its `report_notes` lines, when it has them,
+verbatim directly before the closing ledger line (or as the report's last lines when the run has
+no ledger line), as [`finish`](finish.md) says; a precheck-closed
+line with `silent_ok: true` answers `[SILENT]` and prints nothing else. In every other case the line says `closed: false` and
 why, the findings file is as it was, and the SOP continues; a close that dies puts the file back
 too, and the run's in-flight note stays until the SOP's own `finish`. Without the flag it never
 closes a run: an on-demand run is answered by the person who asked for it, in full.

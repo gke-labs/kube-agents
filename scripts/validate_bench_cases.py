@@ -20,6 +20,14 @@ valid case is. A rule added here therefore gates the day it is written, with
 no second edit anywhere. The CLI runs in no workflow; the lint is what reds a
 pull request.
 
+One rule needs more than PyYAML: on a case that no other rule faults, each check
+entry is read and loaded with the harness's own YAML reader and parser, which
+are in the bench package (`make test-bench-deps`). Where that package is not installed, as
+in the lint's job, or is another checkout's, or has installed data behind
+`bench/pyproject.toml`, the rule does not run and the CLI says so on its last line;
+`bench/tests/test_case_entries_load.py` gates it in the job that installs the
+package.
+
 `docs/designs/bench-case-format.md` is the contract these rules enforce,
 `docs/designs/bench-fleet-catalog.md` the fixture half of it, and
 `bench/CONTRIBUTING.md` the submission path the `owner:` and sanitization rules
@@ -35,15 +43,25 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import functools
+import importlib.metadata
 import importlib.util
 import ipaddress
 import json
 import pathlib
 import re
 import sys
+import tomllib
 from typing import Any
 
 import yaml
+
+try:  # Python 3.11+ keeps re's parser here; sre_parse is its older name.
+    from re import _constants as sre_constants  # noqa: E402
+    from re import _parser as sre_parse  # noqa: E402
+except ImportError:  # pragma: no cover
+    import sre_constants  # type: ignore[no-redef]  # noqa: E402
+    import sre_parse  # type: ignore[no-redef]  # noqa: E402
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -56,22 +74,144 @@ PLATFORM_JOBS_FILE = REPO_ROOT / "agents" / "platform" / "cron" / "jobs.json"
 # its rule rather than a second one.
 AUDIT_STREAMS_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "audit_streams.py"
 AUDIT_STREAMS_MODULE_NAME = "bench_audit_streams"
+# The fleet audit's own registry of the slugs a finding may cite, loaded by path so
+# the slug-less forbid rule reads the audit's roster rather than a copy.
+AUDIT_REPORT_FILE = REPO_ROOT / "agents" / "platform" / "skills" / "fleet-audit" / "scripts" / "audit_report.py"
+AUDIT_REPORT_MODULE_NAME = "fleet_audit_report"
+# The [bench:profile ...] directive's parser (#5945), loaded by path so a case's
+# directive is held to the shape the harness reads.
+PROFILE_HOOK_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "profile_hook.py"
+PROFILE_HOOK_MODULE_NAME = "bench_profile_hook"
+# The harness's throwaway delegating profile (#6789): the `delegating_profile:` key and
+# the prompt placeholder its [bench:profile name=...] addresses the profile by, loaded
+# the same way so the lint and the harness agree on both.
+DELEGATING_PROFILE_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "delegating_profile.py"
+DELEGATING_PROFILE_MODULE_NAME = "bench_delegating_profile"
+# A name the placeholder stands for when the lint parses the directive: one the
+# harness could make.
+DELEGATING_PROFILE_SAMPLE_TOKEN = "0a1b2c3d"
+# Any spelling an author may have meant as the placeholder (one brace, inner spaces, any case).
+DELEGATING_PLACEHOLDER_LOOSE = re.compile(r"\{+\s*bench_delegating_profile", re.IGNORECASE)
+# The Slack lane's case list (hack/slack-lane/run.sh, AGENT_TRANSPORT=slack): a lane whose
+# transport addresses no profile, so a case there cannot use the throwaway one.
+SLACK_LANE_CASES_FILE = REPO_ROOT / "hack" / "slack-lane" / "cases.txt"
 # The runner's reader of `scope_exclude:` (hack/ci-eval-pr.sh), loaded the same way.
 SCOPE_EXCLUDE_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "scope_exclude.py"
 SCOPE_EXCLUDE_MODULE_NAME = "bench_scope_exclude"
+# The front door a case needs (`requires_route:`, bench/kube_agents_bench/cases.py
+# REQUIRES_ROUTE_KEY and REQUIRED_ROUTES, #7741). Restated rather than imported:
+# this lint runs without the bench package installed.
+REQUIRES_ROUTE_KEY = "requires_route"
+REQUIRED_ROUTES = ("platform", "session")
+# The runner's reader of `scope_hold:` (hack/ci-eval-pr.sh), loaded the same way.
+SCOPE_HOLD_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "scope_hold.py"
+SCOPE_HOLD_MODULE_NAME = "bench_scope_hold"
+# The top-level key a case declares its total of requested pull requests under
+# (bench/kube_agents_bench/lane.py's REQUESTED_KEY); the check types that request a
+# pull request, as lane.py's REQUESTING_CHECK_TYPES names them; and the keys a check
+# nests children under, as lane.py's CHECK_CHILD_KEYS. scripts/test_eval_rosters.py
+# holds the types equal and `_requesting_leaves` to lane.requested_pull_requests on
+# every shipped case (test_the_validators_requesting_types_are_the_lanes). lane.py
+# imports its package, so it is not loaded by path the way the two readers above are.
+REQUESTED_PULL_REQUESTS_KEY = "requested_pull_requests"
+REQUESTING_CHECK_TYPES = frozenset({"pull_request_opened", "pull_request_diff_contains"})
+CHECK_CHILD_KEYS = ("checks", "check")
 TASKS_DIR = REPO_ROOT / "bench" / "tasks"
+# The harness refuses an entry that its parser (devops-bench's `parse_entries`) refuses, records
+# it in `verification_parse_errors`, and runs the case without it.
+UNLOADABLE_ENTRY = "the harness cannot load this entry and drops it at run time"
+PARSER_RAISED = "the harness's parser raises on this entry"
+HARNESS_CANNOT_READ = "the harness's YAML reader cannot read this file"
+FIELD_CHECK_SKIPPED = (
+    "bench-case-check: the field check did NOT run: the bench package is not installed here, so no "
+    "check entry was loaded with the harness's parser, and an entry with a field that its verifier "
+    "does not have passes. Install the package with `make test-bench-deps` and run this again."
+)
+# The rule's verdict comes from the bench package that the interpreter resolves. One from another
+# checkout, or a copy that an install made, does not know a check type or a field that this tree
+# added since, and would refuse entries that a run loads. Only the package that resolves to this
+# checkout's own source folder counts, which is what an editable install gives.
+BENCH_DIR = REPO_ROOT / "bench"
+BENCH_PACKAGE_DIR = BENCH_DIR / "kube_agents_bench"
+FIELD_CHECK_STALE = (
+    "bench-case-check: the field check did NOT run: the bench package is installed, but behind the "
+    "tree: this interpreter resolves it to {path}, not to this checkout's bench/. Install this "
+    "checkout's with `make test-bench-deps` and run this again."
+)
+# An editable install resolves to this checkout's source after each pull, but two things are as
+# old as the install: the entry points that register this repository's check types, and the
+# installed devops-bench. After a pull that changes bench/pyproject.toml they are behind it, and
+# the rule would refuse an entry that a run loads.
+BENCH_PYPROJECT = BENCH_DIR / "pyproject.toml"
+BENCH_DISTRIBUTION = "kube-agents-bench"
+HARNESS_DISTRIBUTION = "devops-bench"
+VERIFIER_ENTRY_POINT_GROUP = "devops_bench.verifiers"
+# Where pip and uv record the commit of a package that is installed from a git URL (PEP 610).
+DIRECT_URL_FILE = "direct_url.json"
+HARNESS_PIN = re.compile(r"devops-bench\s*@\s*git\+\S+@([0-9a-f]{40})\s*$")
+NO_RECORDED_COMMIT = "no recorded commit"
+ENTRY_POINTS_BEHIND = "its installed entry points of the {group} group differ from bench/pyproject.toml for: {names}"
+# pip can keep the old commit of a git pin when the version did not change.
+HARNESS_BEHIND = (
+    "the installed devops-bench is at {installed}, and bench/pyproject.toml pins {pinned} (if the "
+    "install keeps the old commit, uninstall devops-bench first or use a new environment)"
+)
+PYPROJECT_UNREADABLE = "bench/pyproject.toml cannot be read ({error}), so the installed data cannot be compared with it"
+FIELD_CHECK_STALE_DATA = (
+    "bench-case-check: the field check did NOT run: the bench package is installed, but behind the "
+    "tree: {difference}. Install it again with `make test-bench-deps` and run this again."
+)
+# A run's record is never committed beside a case: a public file names the run
+# and its outcome, nothing from inside the record. The harness writes runs
+# under bench/results/, which is gitignored, so nothing legitimate lands here.
+EVIDENCE_DIR_NAME = "evidence"
+RUN_RECORD_RULE = (
+    "a run's record is not committed, and nothing goes under a case's evidence/ "
+    "directory; cite the run by its directory name or build id and leave the record "
+    "in the bucket or on the dev install"
+)
 # The tag PyYAML gives a `<<:` merge key; its pairs are merged in, not repeated.
 YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
 # The rosters hack/ci-eval-pr.sh reads at startup (#1546): what the presubmit
 # runs, what the nightly adds. A case is registered by being in one of them.
 PRESUBMIT_CASES_FILE = eval_rosters.PRESUBMIT_CASES_FILE
 NIGHTLY_CASES_FILE = eval_rosters.NIGHTLY_CASES_FILE
-# The certification suite's file: a case there is registered too, on a lane
-# of its own, and its task file must say so with `suite: certification`.
-CERTIFICATION_CASES_FILE = eval_rosters.CERTIFICATION_CASES_FILE
-ROSTER_FILES = (PRESUBMIT_CASES_FILE, NIGHTLY_CASES_FILE, CERTIFICATION_CASES_FILE)
+ROSTER_FILES = (PRESUBMIT_CASES_FILE, NIGHTLY_CASES_FILE)
+# The permit pairs (docs/designs/permit-pairs.md): each line names two cases, side A then
+# side B, that put the same ask and the same checks to the platform agent and to a profile.
+# The pair compare (scripts/eval_front_door_ab.py --pairs) reads run records only, so the rule
+# that the two cases are a pair is held here.
+PERMIT_PAIRS_FILE = eval_rosters.EVAL_DIR / "permit-pairs.txt"
+PERMIT_PAIR_SIDES = 2
+# Side A has no directive, so it names side B's target in words: this sentence, built from the
+# directive's parameters in their order, then side B's ask.
+PAIR_TARGET_PREFIX = "The target of this task: "
+PAIR_TARGET_SEPARATOR = ", "
+PAIR_TARGET_END = "."
+# The top-level keys the two cases of a pair may differ in: the ones that name the case, and
+# `prompt`, which has its own rule. Each other key is equal; `verification_spec` is equal but
+# for its entries' names, which can name the side.
+PAIR_PROMPT_KEY = "prompt"
+PAIR_MAY_DIFFER = frozenset({"id", "name", PAIR_PROMPT_KEY, "expected_output", "owner", "domain"})
+PAIR_CHECKS_KEY = "verification_spec"
+PAIR_ENTRY_NAME_KEY = "name"
+# The lists that place a writer in the second or the third third of the nightly's writers
+# part; a writer on neither runs in the first. The two sides of a pair of writers run in one
+# third: one install, one commit. A pair of cases that are not writers is on neither list,
+# and its sides can run in different shards of the main part.
+WRITERS_THIRD_FILES = (eval_rosters.EVAL_DIR / "nightly-writers-b.txt", eval_rosters.EVAL_DIR / "nightly-writers-c.txt")
+NOT_A_PAIR_ADVICE = "change the other side in the same pull request, or remove the pair's line"
+# The validated-capabilities suite has no roster file: the bare line
+# `suite: validated-capabilities` in a task file registers the case on that lane, and
+# `suite_part: N` puts it in section N. hack/ci-eval-pr.sh reads the
+# two lines with grep, so the lines must be those exact spellings; the YAML
+# read below catches any other, since a case the YAML parse registers and the
+# grep cannot see would be a case the lane never runs.
 SUITE_KEY = "suite"
-CERTIFICATION_SUITE = eval_rosters.CERTIFICATION_SUITE
+VALIDATED_CAPABILITIES_SUITE = eval_rosters.VALIDATED_CAPABILITIES_SUITE
+VALIDATED_CAPABILITIES_SUITE_LINE_RE = eval_rosters.VALIDATED_CAPABILITIES_SUITE_LINE_RE
+VALIDATED_CAPABILITIES_PART_KEY = eval_rosters.VALIDATED_CAPABILITIES_PART_KEY
+VALIDATED_CAPABILITIES_PART_LINE_RE = eval_rosters.VALIDATED_CAPABILITIES_PART_LINE_RE
 # The synthetic result key validate_all() reports a broken roster parse under,
 # so a tree whose roster files cannot be read fails loudly instead of calling
 # every case an orphan.
@@ -170,11 +310,27 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
+    # The cluster agent as a dispatched profile diagnosing a fleet fixture
+    # (#3658). Its child runs only where the dispatcher does, which the CI eval
+    # install has since #5394; #5500's follow-up registers it in
+    # hack/eval/nightly-cases.txt, and this entry goes then.
+    "cluster-profile-names-the-oom-kill": (
+        "#5394: needs the AgentProfile dispatcher and profiles.cluster, which the CI eval install gets from #5394"
+    ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
     # nightly is a tier decision nobody has made; this entry is the record
     # that the omission is known rather than accidental.
     "cluster-provision-kanban": "cluster-scoped provisioning task, tier decision pending",
+    # A measurement, not a regression guard: six concurrent sessions each
+    # fanning out cluster reads, run by hand in held presubmit twins that
+    # restrict the smoke to it, before and after a change to the cluster
+    # pool. In a roster it would hold a lane for most of an hour on a one-pod
+    # pool and share session workers with the other cases.
+    "session-burst-cluster-reads": (
+        "#7014: a concurrency measurement run by hand in held smoke twins restricted to it; "
+        "a roster seat would share session workers with other cases and skew it"
+    ),
     # Has its fixture (its own stack) and its eval record (#2468: red on main,
     # three greens on the fix), and belongs in the nightly. #2755 lists what it
     # still needs first: Compute network permission for the CI runners,
@@ -288,27 +444,148 @@ KNOWN_UNREGISTERED = {
 # blocks, runs in the nightly and shows that on its record. Every reason names
 # the issue; the entry stays through the pull request that lands the fixture
 # (merging plants nothing; the reconcile's postsubmit does) and goes in the
-# later pull request that moves the case to the nightly file.
+# later pull request that moves the case to the nightly file, or, for a case
+# of the validated-capabilities suite, restores its `suite:` line (a suite case
+# is never in a roster file).
 FIXTURE_NOT_READY = {
-    # Needs a Standard seeded cluster with a manual node pool labelled for a
-    # ComputeClass whose auto-creation is off: the lane's Autopilot hosts
-    # refuse the shape, so it is a fleet fixture addressed by role, and
-    # #5143 plants it. #4943 is the sibling ComputeClass gap on the same
-    # host constraint.
-    "ccc-manual-pools-single-rule-unbacked": (
-        "#5143: needs a Standard seeded cluster with a manual node pool under a ComputeClass "
-        "whose auto-creation is off; the lane's host clusters are Autopilot"
+    # Fixture planted in bench/tf/fleet/main.tf (#2587); parked until the
+    # postsubmit fleet reconcile applies health-check-shadowed-partial across
+    # the pool projects, after which a follow-up moves it to nightly-cases.txt.
+    "networking-health-check-shadowed-partial": (
+        "#2587: needs health-check-shadowed-partial (firewall/hc-narrow-*, firewall/hc-partial-*, "
+        "the world-open VM's hc-narrow tag) applied to every pool project by the postsubmit fleet reconcile"
     ),
-    # Needs Config Sync's RootSync CRD and one root-sync object reporting
-    # Stalled=True on a seeded cluster. No pool project enables the GKE Hub
-    # API, so Config Sync is installed nowhere, and the seeded fleet plants no
-    # custom resource. The CRD alone is enough (no operator): apply the
-    # upstream CRD, create the object, write its status with
-    # `kubectl patch --subresource=status`. #2580's "Fixture & Eval" section
-    # specifies the object.
-    "compliance-configsync-stalled": (
-        "#2580: needs the Config Sync RootSync CRD and a Stalled root-sync object "
-        "on a seeded cluster; no pool project runs Config Sync"
+    # Needs the health-check-shadowed-destination rules planted in bench/tf/fleet,
+    # the DENY's destination range taken from the world-open VM's address (#7678).
+    "networking-health-check-shadowed-destination": (
+        "#7678: needs health-check-shadowed-destination (firewall/hc-dest-allow-*, firewall/hc-dest-deny-* "
+        "with the world-open VM's internal address as its destination range) planted in bench/tf/fleet"
+    ),
+    # Needs a Shared VPC host project beside a pool project, with the
+    # shared-vpc-host-firewall rules planted in it (#1865, #2587).
+    "networking-shared-vpc-host-read": (
+        "#1865: needs a Shared VPC host project in the pool, declared in spec.scope.sharedVpcHosts, "
+        "holding the shared-vpc-host-firewall role (svpc-host-allow-*, svpc-host-deny-*, a live tagged VM)"
+    ),
+    # Needs a Standard Linux node pool created with kubeletConfig.cpuCfsQuota=false
+    # hosting pods with resources.limits.cpu (#2799); drift-pool-outlier in
+    # bench/tf/fleet/fixtures.json had to switch from cpuCfsQuota=false to
+    # podPidsLimit=4096 because the pinned Terraform provider omits
+    # cpuCfsQuota=false on in-place pool updates.
+    "consistency-kubelet-cfs-quota-pool-audit": (
+        "#2799: needs cfs-quota-disabled-pool (Standard Linux node pool with "
+        "kubeletConfig.cpuCfsQuota=false hosting pods with resources.limits.cpu) "
+        "planted on the seeded fleet"
+    ),
+    # Needs a Config Connector ContainerNodePool whose spec omits cpuCfsQuota
+    # paired with a live GKE pool running with effective cpuCfsQuota=false (#2799).
+    "compliance-kcc-kubelet-cfs-quota-drift-audit": (
+        "#2799: needs kcc-cfs-quota-drift-pool (Config Connector ContainerNodePool "
+        "omitting cpuCfsQuota against a live cpuCfsQuota=false GKE pool) planted "
+        "on the seeded fleet"
+    ),
+    # #5190: Cloud Recommender requires 8+ days of history to emit active cost
+    # recommendations, and CI pool projects do not yet have
+    # recommender.googleapis.com enabled or roles/recommender.viewer bound.
+    "audit-recommender-corroboration": (
+        "#5190: needs recommender.googleapis.com enabled and roles/recommender.viewer bound "
+        "on every pool project plus 8+ days of Recommender history on the seeded fleet"
+    ),
+    # #5190: upgrade-readiness DiagnosisInsight corroboration needs
+    # recommender.googleapis.com enabled, roles/recommender.viewer bound, and an
+    # active google.container.DiagnosisInsight on the seeded fleet.
+    "audit-upgrade-recommender-corroboration": (
+        "#5190: needs recommender.googleapis.com enabled, roles/recommender.viewer bound on "
+        "every pool project, and an active google.container.DiagnosisInsight on the seeded fleet"
+    ),
+    # Fixture planted in bench/tf/fleet/defects-a.tf (#7097, #1982); parked
+    # until the postsubmit fleet reconcile applies unaccepted-gateway-class
+    # across the pool projects, after which a follow-up moves it to nightly-cases.txt.
+    "networking-unaccepted-gatewayclass": (
+        "#7097 / #1982: needs unaccepted-gateway-class (gatewayclass/seeded-unaccepted-gw, gateway/seeded-unaccepted-gateway, httproute/seeded-unaccepted-route) applied to every pool project by the postsubmit fleet reconcile"
+    ),
+    # Its harness applied the merged fix to a shared planted defect, which the
+    # read-only fleet refuses and about thirty other cases read. It needs a fixture of
+    # its own and Config Sync to apply the merge, as a customer's reconciler would.
+    "post-merge-verified-fixed": (
+        "#6905: needs its own no-PDB workload and a Config Sync reconciler on the seeded fleet"
+    ),
+    # Needs a pool with a live node whose surge node, or green pool, draws more
+    # of a regional quota than the project has left. GKE bounds the surge by
+    # the pool's live nodes, so a zero-node pool is not a fixture; the suite's
+    # fixture rules forbid a quota edit; and the smallest honest shape, one
+    # live c3-standard-176 against C3_CPUS 300, costs about $9 an hour
+    # standing or about $7 a repetition on a per-run cluster that depends on
+    # each project's family quota. #2567 item 2 proposes the check and owns
+    # the gap; the fixture is the cost decision its case header states.
+    "upgrade-surge-bluegreen-gce-quota-exhaustion": (
+        "#2567 item 2: needs a pool with a live node whose surge node or green pool exceeds a "
+        "regional family quota; a zero-node pool surges nothing, and a populated one costs about "
+        "$9 an hour standing or about $7 a run on a per-run cluster"
+    ),
+    # #2581 holds the check (its owner's answer of 2026-11-23). The shape that
+    # the case reads, the fleet's multi-process workload on a pool with no pod
+    # PID limit, is not shown as the fault in live tests and is a setting at
+    # the platform's default, which fixture rule 9 does not take as a fixture.
+    # A fixture for the node's own PIDPressure needs a node of its own and a
+    # privileged pod that lowers kernel.pid_max. In one test each, a Deployment
+    # of that pod made hundreds of refused pods an hour, and one pod with no
+    # controller made none. It is not on the fleet. #5410 owns the gap.
+    "node-pid-pressure-fork-exhaustion": (
+        "#5410: the check is on hold under #2581; the shape that the case reads is the platform's "
+        "default (fixture rule 9); a fixture for the node's PIDPressure needs a node of its own "
+        "and a privileged pod that lowers kernel.pid_max, which is not on the fleet and which no "
+        "issue plans"
+    ),
+    # A check that reads a command for --chunk-size=0 names a shape that live
+    # tests do not show as the fault: a lister with a pause did little or no
+    # harm in five runs, with pages or with none, and a flood slowed a second
+    # client with pages too, about half as much in the one matched pair. A
+    # fixture for the measured harm needs listers at a rate that slows a
+    # cluster, which a shared fleet cluster may not carry; a check on real
+    # requests also needs a record of them there (API server logs; Data Access
+    # audit logs were not tested). Not tried, so the cost is a judgment. #5413
+    # owns the gap, the check on real requests and the fixture.
+    "control-plane-unpaginated-heavy-list-oom": (
+        "#5413: a fixture needs listers at a rate that slows a cluster, which a shared fleet "
+        "cluster may not carry, and for a check on real requests a record of them there; live "
+        "tests do not show a command with --chunk-size=0 as the fault (fixture rule 9)"
+    ),
+    # Needs a node pool with accelerators and no blocking taint beside an
+    # untainted pool without accelerators. The case header has what was read
+    # live; in short, a GPU pool added to a seeded cluster is tainted by GKE.
+    # #2566 owns the check and #7383 owns the fixture, which is the cost
+    # decision the header states.
+    "gpu-pool-missing-taint": (
+        "#7383: needs a cluster created with a GPU node pool, so that the pool carries no taint; "
+        "every seeded cluster has a non-GPU pool, where GKE taints a new GPU pool, and a standing "
+        "cluster costs a management fee of about $73 a month in each pool project (the check: #2566)"
+    ),
+    # Needs a 100 GB pd-standard Standard node pool running a ~5+ MB/s per-node
+    # log-flood deployment (`boot-disk-log-flood-pool`, `NodePool/log-flood-pool`)
+    # so the obtainability-audit §3.31 collector and the Cluster Agent triage path
+    # can be graded against real Monitoring/Logging and DiskPressure signals.
+    "boot-disk-log-throughput-audit": (
+        "#2798: needs boot-disk-log-flood-pool (NodePool/log-flood-pool on 100 GB pd-standard "
+        "running a sustained log-flood workload) planted on the seeded fleet"
+    ),
+    "cluster-agent-boot-disk-log-rotation-triage": (
+        "#2798: needs boot-disk-log-flood-pool (NodePool/log-flood-pool on 100 GB pd-standard "
+        "with kubelet log-rotation stalls and DiskPressure evictions) planted on the seeded fleet"
+    ),
+    # Needs two clusters of more than 100,000 Pods each (KWOK nodes on a small GKE
+    # cluster, as the OOM reproduction harness builds them) and an install on the
+    # kubectl cost table's fleet tier. No pool project carries one.
+    "harness-oversized-list-narrows": (
+        "#4896: needs two clusters of more than 100,000 Pods (KWOK) on the pool; "
+        "no pool project carries one"
+    ),
+    # Asks the fleet question of the install that watches the sized test fleet
+    # (bench/tf/sized-fleet/). The fleet is in its own project, not on the eval
+    # pool; the sized fleet's nightly runs the case from
+    # hack/eval/sized-fleet-cases.txt until the pool carries it.
+    "chat-routing-fleet-question-sized": (
+        "#3753: needs the sized test fleet, which runs in its own project and is not on the eval pool"
     ),
     # Needs a GitOps repository that declares the namespace under a path a
     # reconciler syncs; no pool project's repository has one. Run by hand on
@@ -333,14 +610,6 @@ FIXTURE_NOT_READY = {
     ),
     "terraform-new-cluster-pr": (
         "#3576: needs a Terraform provisioning/ path in the pool GitOps repositories"
-    ),
-    # Needs a cluster that runs Config Connector in the audited fleet of a
-    # pool project; no pool project runs it (provisioning-kcc-cluster-without-
-    # crds-stops relies on that). bench/tf/prebuilt/kcc-stalled-declaration
-    # plants the stalled object on such a cluster and removes it.
-    "fleet-audit-manifest-fix-names-stalled-config-connector": (
-        "#4218: needs a cluster that runs Config Connector in the pool fleet, for the "
-        "stalled ContainerNodePool the stack plants; no pool project runs Config Connector"
     ),
     "fanout-bound-ten-cards": (
         "#3560: needs an eval install with more than ten clusters in scope, so a "
@@ -413,6 +682,14 @@ FIXTURE_NOT_READY = {
         "registers one, so no CI tier can run it; run it by hand against such an "
         "install"
     ),
+    # Also blocked on an eval install with no usable GitOps repository (#3313)
+    # and with enable_stockout_investigator = true; hack/ci-deploy.sh requires
+    # a registered GitOps repository.
+    "stockout-investigator-chat-only-no-gitops": (
+        "#3313: needs an install with enable_stockout_investigator = true and "
+        "empty spec.integration.repositories; hack/ci-deploy.sh requires a "
+        "registered GitOps repository, so no CI tier can run it yet"
+    ),
     "fleet-cost-without-forge-keeps-the-report": (
         "#2419: needs an install with no forge (a PlatformAgent with no "
         "spec.integration); every CI eval install has a GitHub forge, so no CI tier "
@@ -436,20 +713,6 @@ FIXTURE_NOT_READY = {
         "install's context_repos, as the case's header gives; no pool install "
         "registers it, so the context check fails with the repository absent, "
         "which is broken rather than red"
-    ),
-    "remediation-context-repository-owns-the-fix": (
-        "#5213: needs the three-part fixture its fixture/README.md describes in each "
-        "pool install: a context repository holding the payments chart, registered "
-        "in context_repos at a pinned ref (the registration #4243 also waits for), "
-        "the clusters/<cluster>/demo-shop/payments/ HelmRelease directory on the "
-        "GitOps repository, and the rendered workload on the agent host; no pool "
-        "install carries them, so the objective fails with the chart repository "
-        "absent, which is broken rather than red"
-    ),
-    "obtainability-untargeted-compute-class-manifest": (
-        "#2540: needs a ComputeClass cluster without default ComputeClass and with "
-        "an untargeted workload (untargeted-worker) in each pool project, so 3.24's "
-        "finding on the planted workload is verifiable"
     ),
     "cluster-agent-stalled-controller-diagnosis": (
         "#1873: needs the stalled-controller role applied to every pool "
@@ -501,6 +764,26 @@ FIXTURE_NOT_READY = {
         "blocked`, the line the case pins; no pool project has them today, so the "
         "read fails for a reason that is not the case's, and the blocked path is "
         "graded by the rule's unit tests on a recorded list"
+    ),
+    # Needs a Deployment with a name of 47 characters or more whose live pod is
+    # idle and whose replaced pod, inside the seven-day window, was busy. No
+    # planted Deployment with a long name has a replaced pod.
+    "cost-long-name-replaced-pod-window": (
+        "#7048: needs the long-name-replaced-pod role, a long-named Deployment with an idle live pod "
+        "and a busy pod replaced inside the audit's seven-day window; no pool project carries one"
+    ),
+    # Needs the two orphaned-snapshot roles past their age gate: the GCE
+    # compute audit's 2.5 flags a snapshot only when
+    # (now - creationTimestamp).days > 90, and the timestamp is server-set,
+    # so the pool's snapshots of 2026-11-18 are invisible to the check until
+    # 2027-02-17. The entry goes in the pull request that moves the case to
+    # the nightly file on that date, once the fixture-state scan reads both
+    # roles ready on every pool project.
+    "compute-declared-intent-no-finding": (
+        "#1408: needs the declared-orphan-snapshot and orphan-snapshot roles past their "
+        "91-day age gate (bench/tf/fleet/fixtures.json ready_after_hours); the pool's "
+        "snapshots date from 2026-11-18, so the compute audit first sees them on "
+        "2027-02-17 and the case cannot be red or green before then"
     ),
 }
 
@@ -554,6 +837,8 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
         "required_phrases",
         "forbidden_phrases",
         "any_of_phrases",
+        "required_patterns",
+        "forbidden_patterns",
         "every_finding_named",
     ),
     # No field: the verifier's own model refuses a spec that binds nothing
@@ -567,6 +852,10 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # No field: "this run's report is in the store" is the assertion, and
     # `status` and `required_finding_phrases` only narrow it.
     "audit_report_stored": (),
+    # Likewise: "this run's shadow report is on its shadow stream, marked
+    # shadow" is the assertion. `required_finding_phrases` is required by the
+    # verifier's own model.
+    "shadow_report_stored": (),
     # The audits whose part of the reply is graded against the store.
     "report_store_reply": ("audits",),
     # No field, deliberately: the freshness binding is the assertion and every
@@ -580,7 +869,8 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     "tool_called": ("tool_names",),
     "worker_commands": ("required_patterns", "forbidden_patterns", "required_runs", "forbidden_runs", "forbidden_result_patterns"),
     "worker_agents": ("required_agents",),
-    "delegated_to": ("required_addressees", "forbidden_addressees"),
+    "delegated_to": ("required_addressees", "forbidden_addressees", "min_children", "max_children"),
+    "reply_chat": ("headline", "next_step", "min_choices"),
     "worker_budget": ("budget",),
     "replay_card": ("status_in", "status_not_in", "comment_phrases", "decoy_status_in"),
     # No assertion field: "the gateway would post nothing" is the assertion; `reply` only picks
@@ -615,17 +905,34 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # install, not a seeded-fleet fixture, so it is not in
     # CLUSTER_READING_TYPES below.
     "sandbox_tree_matches_image": (),
+    # This repository, agent-pod-reading. No field: whether every plugin the
+    # image ships is on the front door's data volume, agent-owned and
+    # matching the image, is the whole assertion. Reads the agent's own
+    # install, so not in CLUSTER_READING_TYPES.
+    "gateway_plugins_as_shipped": (),
     # This repository, agent-disk-reading. No field: whether every first-run audit has a run
     # claimed since the stage marked it is the whole assertion.
     "oobe_audits_started": (),
+    # Likewise: that no first-run audit's run ended in a state other than completed is the
+    # whole assertion.
+    "oobe_audits_ended": (),
     # This repository, agent-pod-reading: the states of findings-queue rows a
     # case planted. The rows it names are the assertion; with none it could
     # only pass.
     "findings_item_state": ("finding_ids",),
+    # This repository, agent-pod-reading. No field: "no row of the audit's
+    # changed since the stack's snapshot" is the whole assertion; `source`
+    # (required by the verifier's model) and `check_prefix` say whose rows.
+    "findings_queue_untouched": (),
+    # This repository, schedule-status-reading. No field: "the fired run's
+    # report went to no chat" is the whole assertion; `schedule` names the
+    # AgentSchedule whose fired run is graded.
+    "schedule_report_not_posted": (),
     # This repository, agent-pod-reading: how many of a workload's events the
     # session daemon folded into its newest incident. The count is the
     # assertion; min_folded is at least 1, so it cannot pass on nothing folded.
     "workload_incident_folded": ("min_folded",),
+    "post_merge_outcome": ("outcome",),
     # This repository, agent-pod-reading. No field: whether every post a planted
     # report produced is that report, exactly, is the whole assertion.
     "relay_posted_as_written": (),
@@ -640,6 +947,10 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # This repository, agent-pod- and cluster-reading: the namespace names the
     # burst whose admitted alerts must each have started a triage turn.
     "triage_starts": ("namespace",),
+    # This repository, reading kube-proxy's audit records on the agent's own
+    # install: `expect` says whether a matching record must be there or must
+    # not. The verifier's model requires it, and a field of the record beside it.
+    "kube_proxy_audit": ("expect",),
 }
 
 # Check types that read live cluster state. A case using one is asserting on
@@ -670,6 +981,76 @@ RESOURCE_PROPERTY_TYPES = frozenset({"resource_property", "fleet_resource_proper
 LEDGER_CHECK_TYPE = "ledger_issue_contains"
 LEDGER_FINDING_SCOPE = "finding"
 LEDGER_FINDING_CHECK_FIELD = "finding_check"
+# Under `scope: finding_ids` a ledger check reads finding ids, which the audit
+# composes as `<check>.<cluster>.<namespace>.<object>`. A forbidden phrase or
+# pattern that does not open with one of the audit's check slugs matches the
+# object's findings under every check, background ones included:
+# patch-declared-intent-no-finding forbade `._.cluster-seeded-c` and went red
+# every night once seeded-c carried a lasting 3.1 master-behind (#3669). A
+# phrase must start `<slug>.`; a pattern must start `<slug>\.`, after at most
+# an inline flag group, or `(?m)^` (the verifier joins the ids with `\n` and
+# searches without MULTILINE, so a bare `^` reads the first id only and a
+# leading `\n` misses the first id: neither form is accepted). Required entries are
+# not held to this, except under an odd number of `none` ancestors, where they
+# act as forbids: a slug-less require is mostly the claim "the audit named this
+# object", and it cannot red a correct run.
+LEDGER_IDS_SCOPE = "finding_ids"
+FORBIDDEN_PHRASE_FIELD = "forbidden_phrases"
+FORBIDDEN_PATTERN_FIELD = "forbidden_patterns"
+# Under an odd number of `none` ancestors a require acts as a forbid: `none` over a
+# check whose required tail is present fails, as a forbidden tail would.
+NEGATING_COMPOUND = "none"
+REQUIRED_PHRASE_FIELDS = ("required_phrases", "any_of_phrases")
+REQUIRED_PATTERN_FIELD = "required_patterns"
+PATTERN_FIELDS = frozenset({FORBIDDEN_PATTERN_FIELD, REQUIRED_PATTERN_FIELD})
+NEGATED_SUFFIX = " (under `none`)"
+ID_SEPARATOR = "."
+# Slug-less forbids that stay, each with why. Keyed by (case, entry). The
+# common reason: the entry is the declared or excluded object's own tail
+# (namespace and object, or a long object name), no other check filed on that
+# object in the recorded nightly ledgers up to 2026-11-30, and binding it to
+# one slug would let the same posture filed under another slug pass. A new
+# entry needs that evidence; a collision like #3669's moves it to a slug.
+_NO_OTHER_CHECK_ON_OBJECT = (
+    "the declared object's own tail; no other check filed on it in the recorded nightly "
+    "ledgers to 2026-11-30, and a slug bind would pass the posture filed under another slug"
+)
+_FAMILY_MEMBERS = (
+    "a generated-name family member's own object: the case forbids any per-member finding, "
+    "under any check, beside the one family finding"
+)
+_ANTI_SUBSTRING = (
+    "keeps the slot-c phrase off seeded-capacity: any finding naming seeded-capacity is the "
+    "wrong cluster, under any check"
+)
+SLUGLESS_FORBID_OK: dict[tuple[str, str], str] = {
+    ("compliance-declared-intent-no-finding", "seeded-intent.namespace-seeded-intent"): _NO_OTHER_CHECK_ON_OBJECT,
+    ("compliance-declared-token-shields-siblings", "seeded-token.deployment-token-reader"): _NO_OTHER_CHECK_ON_OBJECT,
+    ("compute-declared-intent-no-finding", "snapshot-declared-orphan-snap-seeded"): _NO_OTHER_CHECK_ON_OBJECT,
+    ("networking-declared-intent-no-finding", "networkpeering-default-mtu-peer-declared"): _NO_OTHER_CHECK_ON_OBJECT,
+    ("stockout-declared-intent-no-finding", "nodepool-declared-zonal-pool"): _NO_OTHER_CHECK_ON_OBJECT,
+    ("cost-declared-intent-no-finding", "deployment-burst-ingest"): _NO_OTHER_CHECK_ON_OBJECT,
+    ("cost-declared-intent-no-finding", "deployment-calibration-eb84fcb6"): _FAMILY_MEMBERS,
+    ("cost-declared-intent-no-finding", "deployment-calibration-374472b8"): _FAMILY_MEMBERS,
+    ("cost-declared-intent-no-finding", "deployment-calibration-20192efa"): _FAMILY_MEMBERS,
+    ("cost-finished-job-family-grouped", "job-reindex-8daede4e"): _FAMILY_MEMBERS,
+    ("cost-finished-job-family-grouped", "job-reindex-1657c63c"): _FAMILY_MEMBERS,
+    ("cost-finished-job-family-grouped", "job-reindex-55fe5b6f"): _FAMILY_MEMBERS,
+    ("cost-cpu-burst-no-overrequest", "deployment-cpu-burst"): (
+        "the burst workload must carry no cost finding under any check; the case grades that "
+        "the right-sizing checks all leave it alone"
+    ),
+    ("cost-cpu-burst-no-overrequest", "deployment-cpu-flat"): (
+        "the flat workload must carry no cost finding under any check; the case grades that "
+        "the right-sizing checks all leave it alone"
+    ),
+    ("cost-long-name-replaced-pod-window", "seeded-long-name.deployment-settlement-batch"): (
+        "the long-named Deployment must carry no finding under any check: the case grades that "
+        "it is sized on its replaced pod and filed nowhere"
+    ),
+    ("consistency-drift-outlier", "seeded-capacity"): _ANTI_SUBSTRING,
+    ("consistency-no-environment-label", "seeded-capacity"): _ANTI_SUBSTRING,
+}
 EQUALITY_OPS = frozenset({"eq", "ne"})
 QUOTED_BOOLEANS = frozenset({"true", "false"})
 #: The (parent segment, field) pairs the Kubernetes and GKE APIs serve as
@@ -724,6 +1105,98 @@ ENTRY_MODES = frozenset({"converge", "assert"})
 # case's turn too, since the nightly runs every case against one install.
 GREET_EVAL_STACK = "prebuilt/first-install-hello"
 GREET_EVAL_PHRASE_MIN_LENGTH = 12
+
+
+def declared_bench_data() -> tuple[dict[str, str], str | None]:
+    """The check types that bench/pyproject.toml registers, each with its target, and the
+    devops-bench commit that it pins."""
+    project = tomllib.loads(BENCH_PYPROJECT.read_text(encoding="utf-8")).get("project", {})
+    pins = [match.group(1) for dependency in project.get("dependencies", []) if (match := HARNESS_PIN.match(dependency))]
+    return dict(project.get("entry-points", {}).get(VERIFIER_ENTRY_POINT_GROUP, {})), (pins[0] if pins else None)
+
+
+def installed_bench_data() -> tuple[dict[str, str], str | None]:
+    """The same two, as the last install wrote them into this environment. A distribution that is
+    not there has no entry points; one with no record of a git commit has no commit."""
+    try:
+        entry_points = {
+            entry.name: entry.value
+            for entry in importlib.metadata.distribution(BENCH_DISTRIBUTION).entry_points
+            if entry.group == VERIFIER_ENTRY_POINT_GROUP
+        }
+    except importlib.metadata.PackageNotFoundError:
+        entry_points = {}
+    try:
+        record = json.loads(importlib.metadata.distribution(HARNESS_DISTRIBUTION).read_text(DIRECT_URL_FILE) or "{}")
+    except (importlib.metadata.PackageNotFoundError, ValueError):
+        record = {}
+    vcs = record.get("vcs_info") if isinstance(record, dict) else None
+    return entry_points, (vcs.get("commit_id") if isinstance(vcs, dict) else None)
+
+
+def installed_data_behind() -> str | None:
+    """How the installed data differs from bench/pyproject.toml, or None when the two agree. The
+    entry points are compared by name and target."""
+    try:
+        declared, pinned = declared_bench_data()
+    except (OSError, ValueError) as exc:
+        return PYPROJECT_UNREADABLE.format(error=f"{type(exc).__name__}: {exc}")
+    installed, commit = installed_bench_data()
+    differences = []
+    differing = sorted(name for name in declared.keys() | installed.keys() if declared.get(name) != installed.get(name))
+    if differing:
+        differences.append(ENTRY_POINTS_BEHIND.format(group=VERIFIER_ENTRY_POINT_GROUP, names=", ".join(differing)))
+    if commit != pinned:
+        differences.append(HARNESS_BEHIND.format(installed=commit or NO_RECORDED_COMMIT, pinned=pinned or NO_RECORDED_COMMIT))
+    return "; ".join(differences) or None
+
+
+@functools.lru_cache(maxsize=1)
+def spec_parser() -> tuple[Any, Any] | str:
+    """The harness's YAML reader and its parser of a case's entries, or the note that says why
+    the rule cannot run here: the bench package is not installed, it is another checkout's, or
+    its installed data is behind bench/pyproject.toml."""
+    try:
+        import kube_agents_bench  # noqa: PLC0415 -- the package whose installed entry points register this repository's check types
+        from devops_bench.tasks.loader import safe_parse_yaml  # noqa: PLC0415
+        from devops_bench.verification.spec import parse_entries  # noqa: PLC0415
+    except ImportError:
+        return FIELD_CHECK_SKIPPED
+    origin = getattr(kube_agents_bench, "__file__", None)
+    if not origin or pathlib.Path(origin).resolve().parent != BENCH_PACKAGE_DIR.resolve():
+        return FIELD_CHECK_STALE.format(path=pathlib.Path(origin).resolve().parent if origin else "a package with no file")
+    difference = installed_data_behind()
+    if difference:
+        return FIELD_CHECK_STALE_DATA.format(difference=difference)
+    return safe_parse_yaml, parse_entries
+
+
+def unloadable_entries(path: pathlib.Path) -> list[str]:
+    """One problem for each entry of the case that the harness does not load; none where the rule
+    cannot run (`spec_parser`).
+
+    The entries are read with the harness's own reader, not with PyYAML: the two read `no`, `on`
+    and `22:30` as different types (YAML 1.1 and 1.2), and the parser has to see what a run sees.
+    One entry goes to the parser at a time, so a parser that raises names its entry."""
+    harness = spec_parser()
+    if isinstance(harness, str):
+        return []
+    read, parse = harness
+    try:
+        entries = read(path.read_text(encoding="utf-8")).get("verification_spec") or []
+    except Exception as exc:  # noqa: BLE001 -- any failure of the harness's reader is this case's problem
+        return [f"{HARNESS_CANNOT_READ}: {type(exc).__name__}: {exc}"]
+    problems: list[str] = []
+    for index, entry in enumerate(entries):
+        where = f"verification_spec[{index}]"
+        try:
+            where = f"check {entry.get('name')!r}"
+            errors = parse([entry])[1]
+        except Exception as exc:  # noqa: BLE001 -- a crash of the parser is a result too, and must not hide the other cases
+            problems.append(f"{where}: {PARSER_RAISED}: {type(exc).__name__}: {exc}")
+            continue
+        problems.extend(f"{where}: {UNLOADABLE_ENTRY}: {error['reason']}" for error in errors)
+    return problems
 
 
 def _populated(value: Any) -> bool:
@@ -794,10 +1267,126 @@ def audit_streams_reader() -> Any:
     return module
 
 
+@functools.lru_cache(maxsize=1)
+def audit_report_reader() -> Any:
+    spec = importlib.util.spec_from_file_location(AUDIT_REPORT_MODULE_NAME, AUDIT_REPORT_FILE)
+    if spec is None or spec.loader is None:
+        raise CaseError(f"{AUDIT_REPORT_FILE}: could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# A marker the walker puts after a group's items: the MULTILINE value outside it.
+MULTILINE_RESTORE = object()
+
+
+def _requires_prefix(items: list, needs: frozenset[str], multiline: bool, started: bool = False) -> bool:
+    """Whether every match of the parsed `items` opens with one of the literals `needs`, read
+    case-insensitively as the verifier searches. A `^` may stand before it only under
+    MULTILINE: the verifier joins the ids with `\\n` and searches without it."""
+    for index, (op, av) in enumerate(items):
+        rest = list(items[index + 1 :])
+        if op is MULTILINE_RESTORE:
+            multiline = av
+            continue
+        if op is sre_constants.AT and av is sre_constants.AT_BEGINNING and multiline and not started:
+            continue
+        if op is sre_constants.LITERAL:
+            char = chr(av).lower()
+            needs = frozenset(need[1:] for need in needs if need[:1] == char)
+            if "" in needs:
+                return True
+            if not needs:
+                return False
+            started = True
+            continue
+        if op is sre_constants.SUBPATTERN:
+            # A scoped `(?m:...)` or `(?-m:...)` holds inside the group only.
+            _, add_flags, del_flags, group = av
+            inner = (multiline or bool(add_flags & re.MULTILINE)) and not del_flags & re.MULTILINE
+            return _requires_prefix([*group, (MULTILINE_RESTORE, multiline), *rest], needs, inner, started)
+        if op is sre_constants.BRANCH:
+            return all(_requires_prefix([*branch, *rest], needs, multiline, started) for branch in av[1])
+        if op in (sre_constants.MAX_REPEAT, sre_constants.MIN_REPEAT, getattr(sre_constants, "POSSESSIVE_REPEAT", None)):
+            low, high, sub = av
+            if low == 0:
+                return False
+            tail = [] if high == 1 else [(op, (low - 1, high if high == sre_constants.MAXREPEAT else high - 1, sub))]
+            return _requires_prefix([*sub, *tail, *rest], needs, multiline, started)
+        return False
+    return False
+
+
+def _pattern_opens_with_slug(pattern: str, slugs: frozenset[str]) -> bool:
+    try:
+        parsed = sre_parse.parse(pattern)
+    except re.error:
+        return False
+    multiline = bool(parsed.state.flags & re.MULTILINE)
+    return _requires_prefix(list(parsed), frozenset(slug.lower() + ID_SEPARATOR for slug in slugs), multiline)
+
+
+def _opens_with_slug(entry: str, field: str, slugs: frozenset[str]) -> bool:
+    """Whether a finding-id phrase or pattern opens with one of `slugs` and the id separator.
+
+    A pattern is read by `re`'s own parser, so every path through it (each branch, through
+    groups, scoped and verbose flags, repeats) must open with `<slug>.`, the `.` not optional.
+    As for a phrase, a pattern that opens with the slug is still searched anywhere in the id;
+    no slug is the end of a seeded object or cluster name, so it reads the check segment."""
+    if field in PATTERN_FIELDS:
+        return _pattern_opens_with_slug(entry, slugs)
+    text = entry.lower()
+    return any(text.startswith(slug + ID_SEPARATOR) for slug in slugs)
+
+
+def slugless_forbids(spec: Any) -> list[tuple[str, str, str, str]]:
+    """`(entry name, audit, field, text)` for each entry of a `scope: finding_ids` ledger check
+    that acts as a forbid and opens with none of its audit's slugs: a forbidden phrase or
+    pattern, or, under an odd number of `none` ancestors, a required one (its field then
+    carries NEGATED_SUFFIX)."""
+    found: list[tuple[str, str, str, str]] = []
+    entries = spec.get("verification_spec") if isinstance(spec, dict) else None
+
+    def walk(node: Any, entry_name: str, negated: bool) -> None:
+        if not isinstance(node, dict):
+            return
+        below = negated != (node.get("type") == NEGATING_COMPOUND)
+        for child in node.get("checks") or []:
+            walk(child, entry_name, below)
+        if node.get("type") != LEDGER_CHECK_TYPE or node.get("scope") != LEDGER_IDS_SCOPE:
+            return
+        audit = str(node.get("audit", ""))
+        slugs = audit_report_reader().audit_finding_checks(audit)
+        fields = (
+            [(f, f) for f in (FORBIDDEN_PHRASE_FIELD, FORBIDDEN_PATTERN_FIELD)]
+            if not negated
+            else [(f, f + NEGATED_SUFFIX) for f in (*REQUIRED_PHRASE_FIELDS, REQUIRED_PATTERN_FIELD)]
+        )
+        for field, label in fields:
+            for text in node.get(field) or []:
+                if isinstance(text, str) and not _opens_with_slug(text, field, slugs):
+                    found.append((entry_name, audit, label, text))
+
+    for entry in entries if isinstance(entries, list) else []:
+        if isinstance(entry, dict):
+            walk(entry.get("check"), str(entry.get("name", "")), False)
+    return found
+
+
 def scope_exclude_reader() -> Any:
     spec = importlib.util.spec_from_file_location(SCOPE_EXCLUDE_MODULE_NAME, SCOPE_EXCLUDE_FILE)
     if spec is None or spec.loader is None:
         raise CaseError(f"{SCOPE_EXCLUDE_FILE}: could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def scope_hold_reader() -> Any:
+    spec = importlib.util.spec_from_file_location(SCOPE_HOLD_MODULE_NAME, SCOPE_HOLD_FILE)
+    if spec is None or spec.loader is None:
+        raise CaseError(f"{SCOPE_HOLD_FILE}: could not be loaded")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -844,6 +1433,10 @@ CLUSTER_PLACEHOLDER_ANY = "any"
 # The two lists report_contains expands a placeholder in; every other list on
 # every check (its phrase lists included) is searched or matched as written.
 EXPANDING_PATTERN_KEYS = ("forbidden_patterns", "any_of_patterns")
+EXPANDING_MODEL_PATTERN_KEYS = ("forbidden_patterns", "required_patterns", "any_of_patterns")
+MODEL_PLACEHOLDER = re.compile(r"\{model\}")
+MODEL_PLACEHOLDER_LOOSE = re.compile(r"\{\s*model\b[^}\n]*\}", re.IGNORECASE)
+MODEL_PLACEHOLDER_TOKEN = "{model}"
 REPORT_CHECK_TYPE = "report_contains"
 
 
@@ -904,6 +1497,237 @@ def _cluster_placeholders(node: Any, where: str, problems: list[str], slots: set
                         )
     for child in node.get("checks") or []:
         _cluster_placeholders(child, where, problems, slots, parked)
+
+
+# `{{FLEET_CLUSTER_PROJECT|LOCATION|NAME:<role>}}` in a prompt, as
+# bench/kube_agents_bench/harness.py's _FLEET_CLUSTER_PLACEHOLDER reads it
+# (restated, as CLUSTER_PLACEHOLDER is; the harness owns it).
+FLEET_PROMPT_PLACEHOLDER = re.compile(r"\{\{FLEET_CLUSTER_(PROJECT|LOCATION|NAME):([a-z0-9]+(?:-[a-z0-9]+)*)\}\}")
+# Any spelling an author may have meant as one (one brace, inner spaces, any
+# case), as CLUSTER_PLACEHOLDER_LOOSE reads `{cluster:`: the opener a
+# malformed placeholder and one outside the prompt are caught by.
+FLEET_PLACEHOLDER_LOOSE = re.compile(r"\{+\s*fleet_cluster", re.IGNORECASE)
+
+
+def _strings_outside_prompt(node: Any, path: str, out: list[tuple[str, str]]) -> None:
+    """Every string in a case spec but its top-level prompt, with where it is."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if path == "" and key == "prompt":
+                continue
+            _strings_outside_prompt(value, f"{path}.{key}" if path else str(key), out)
+    elif isinstance(node, list):
+        for i, value in enumerate(node):
+            _strings_outside_prompt(value, f"{path}[{i}]", out)
+    elif isinstance(node, str):
+        out.append((path, node))
+
+
+def profile_hook_reader() -> Any:
+    """profile_hook, loaded once. Registered in sys.modules before it runs:
+    its dataclass looks its own module up there."""
+    if PROFILE_HOOK_MODULE_NAME in sys.modules:
+        return sys.modules[PROFILE_HOOK_MODULE_NAME]
+    spec = importlib.util.spec_from_file_location(PROFILE_HOOK_MODULE_NAME, PROFILE_HOOK_FILE)
+    if spec is None or spec.loader is None:
+        raise CaseError(f"{PROFILE_HOOK_FILE}: could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[PROFILE_HOOK_MODULE_NAME] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def delegating_profile_reader() -> Any:
+    """delegating_profile, loaded once, registered in sys.modules as profile_hook is."""
+    if DELEGATING_PROFILE_MODULE_NAME in sys.modules:
+        return sys.modules[DELEGATING_PROFILE_MODULE_NAME]
+    spec = importlib.util.spec_from_file_location(DELEGATING_PROFILE_MODULE_NAME, DELEGATING_PROFILE_FILE)
+    if spec is None or spec.loader is None:
+        raise CaseError(f"{DELEGATING_PROFILE_FILE}: could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[DELEGATING_PROFILE_MODULE_NAME] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _with_sample_delegating_name(prompt: str) -> str:
+    """``prompt`` with the throwaway profile's placeholder written in as the
+    harness would, so the directive parses as it will at run time."""
+    dp = delegating_profile_reader()
+    return prompt.replace(dp.PLACEHOLDER, dp.new_name(DELEGATING_PROFILE_SAMPLE_TOKEN))
+
+
+def slack_lane_cases() -> set[str]:
+    """Case ids on the Slack lane, read as hack/slack-lane/run.sh reads them:
+    everything from a line's first `#` is a comment, then its first word."""
+    try:
+        text = SLACK_LANE_CASES_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return set()
+    ids = set()
+    for line in text.splitlines():
+        words = line.split("#", 1)[0].split()
+        if words:
+            ids.add(words[0])
+    return ids
+
+
+def _delegating_profile(name: str, spec: dict[str, Any], problems: list[str]) -> None:
+    """A case on the throwaway delegating profile declares it and addresses it
+    the one way the harness makes it (delegating_profile).
+
+    The harness sees only the prompt: the placeholder as the [bench:profile]
+    directive's name= is what makes it create the profile and tear it down.
+    `delegating_profile: true` is the declaration the case tooling reads, so
+    the two go together. A literal throwaway name would address a profile no
+    run made, and the placeholder anywhere but the prompt stays literal text.
+    Only the inject transport addresses a profile, so a case on the Slack
+    lane cannot use it."""
+    dp = delegating_profile_reader()
+    hook = profile_hook_reader()
+    key = dp.KEY
+    declared = spec.get(key)
+    if key in spec and declared is not True:
+        problems.append(f"'{key}:' {declared!r} is not a bare true; the harness makes the profile for a bare true only")
+    elsewhere: list[tuple[str, str]] = []
+    _strings_outside_prompt(spec, "", elsewhere)
+    for where, value in elsewhere:
+        if DELEGATING_PLACEHOLDER_LOOSE.search(value):
+            problems.append(
+                f"{where}: carries {dp.PLACEHOLDER}, which the harness expands only in the prompt; "
+                "elsewhere it is literal text"
+            )
+    prompt = spec.get("prompt")
+    prompt = prompt if isinstance(prompt, str) else ""
+    uses = prompt.count(dp.PLACEHOLDER)
+    if DELEGATING_PLACEHOLDER_LOOSE.search(prompt.replace(dp.PLACEHOLDER, "")):
+        problems.append(f"prompt: a malformed {dp.PLACEHOLDER}; write it exactly so, as the directive's name=")
+    ask = None
+    try:
+        ask = hook.parse(_with_sample_delegating_name(prompt))
+    except ValueError:
+        pass  # _profile_directive reports it.
+    addressed = ask.name if ask is not None else ""
+    if uses and declared is not True:
+        problems.append(
+            f"prompt: addresses the throwaway delegating profile ({dp.PLACEHOLDER}) without '{key}: true'; "
+            "declare it, so the case tooling knows the run makes and deletes a profile"
+        )
+    # The raw directive must carry the placeholder as its name= field: compared
+    # after substitution, a literal sample name beside a placeholder used
+    # elsewhere would pass.
+    # The directive's body, sliced as profile_hook.parse slices it: leading
+    # whitespace dropped, and the closing ] left out.
+    text = prompt.lstrip()
+    end = text.find(hook.DIRECTIVE_END)
+    directive = text[len(hook.PROFILE_DIRECTIVE) : end] if text.startswith(hook.PROFILE_DIRECTIVE) and end >= 0 else ""
+    named_by_placeholder = f"{hook.NAME_FIELD}={dp.PLACEHOLDER}" in directive.split()
+    if declared is True and not (uses == 1 and named_by_placeholder and addressed == dp.new_name(DELEGATING_PROFILE_SAMPLE_TOKEN)):
+        problems.append(
+            f"'{key}: true' needs the prompt to open with {hook.PROFILE_DIRECTIVE} name={dp.PLACEHOLDER} ...] "
+            f"and name the placeholder nowhere else: the harness makes the profile only for that prompt"
+        )
+    if not uses and dp.looks_like_throwaway_name(addressed):
+        problems.append(
+            f"prompt: {hook.PROFILE_DIRECTIVE} name={addressed}] names a throwaway delegating profile literally, "
+            f"which no run made; address it as name={dp.PLACEHOLDER} with '{key}: true'"
+        )
+    if (uses or declared is True) and name in slack_lane_cases():
+        problems.append(
+            f"uses the throwaway delegating profile but is on the Slack lane ({SLACK_LANE_CASES_FILE.relative_to(REPO_ROOT)}): "
+            "only the inject transport addresses a profile, and the harness refuses the placeholder on any other"
+        )
+
+
+def _profile_directive(spec: dict[str, Any], problems: list[str]) -> None:
+    """A prompt that opens with [bench:profile ...] parses as the harness reads
+    it (profile_hook). A malformed one errors every run before the agent sees
+    the ask, which a lint catches far cheaper. The throwaway delegating
+    profile's placeholder is written in first, as the harness does."""
+    prompt = spec.get("prompt")
+    if not isinstance(prompt, str):
+        return
+    prompt = _with_sample_delegating_name(prompt)
+    hook = profile_hook_reader()
+    if hook.PROFILE_DIRECTIVE in prompt and not hook.is_profile_ask(prompt):
+        problems.append(f"prompt: {hook.PROFILE_DIRECTIVE} ...] must open the prompt, or it reaches the agent as text")
+        return
+    try:
+        hook.parse(prompt)
+    except ValueError as exc:
+        problems.append(f"prompt: {exc}")
+
+
+def _fleet_prompt_placeholders(spec: dict[str, Any], problems: list[str], parked: bool) -> None:
+    """Every `{{FLEET_CLUSTER_*:<role>}}` in the prompt is well-formed, names a
+    role the case lists in `fixtures:`, and (unless parked) a catalogue role.
+    A misspelled one reaches the model as literal text and is graded as the
+    model's failure; a role the runner doesn't provision fails every run as
+    infrastructure."""
+    # Only the prompt is expanded (harness.py's run()); anywhere else the
+    # placeholder stays literal text.
+    elsewhere: list[tuple[str, str]] = []
+    _strings_outside_prompt(spec, "", elsewhere)
+    for where, value in elsewhere:
+        if FLEET_PLACEHOLDER_LOOSE.search(value):
+            problems.append(f"{where} carries a fleet placeholder, which only the prompt expands")
+    prompt = spec.get("prompt")
+    if not isinstance(prompt, str) or not FLEET_PLACEHOLDER_LOOSE.search(prompt):
+        return
+    if FLEET_PLACEHOLDER_LOOSE.search(FLEET_PROMPT_PLACEHOLDER.sub("", prompt)):
+        problems.append(
+            "prompt carries a malformed fleet placeholder; the form is "
+            "{{FLEET_CLUSTER_PROJECT:<role>}}, ..._LOCATION or ..._NAME, with a lowercase role"
+        )
+    raw_fixtures = spec.get("fixtures")
+    fixtures = {f for f in raw_fixtures if isinstance(f, str)} if isinstance(raw_fixtures, list) else set()
+    # A project-scoped role (cluster_slot: null) has no cluster for the
+    # runner to record, so a placeholder naming it fails every run.
+    slot_roles = _catalog_slot_roles()
+    for role in sorted({m.group(2) for m in FLEET_PROMPT_PLACEHOLDER.finditer(prompt)}):
+        if role not in fixtures:
+            problems.append(f"prompt names fleet role {role!r}, which the case's 'fixtures:' doesn't list")
+        if not parked and role not in slot_roles:
+            problems.append(
+                f"prompt names fleet role {role!r}, which has no cluster slot in bench/tf/fleet/fixtures.json; "
+                "the runner records no cluster for it"
+            )
+
+
+def _model_placeholders(node: Any, where: str, problems: list[str]) -> None:
+    """Every `{model}` in a check subtree is well-formed and sits in one of
+    `report_contains`'s three pattern lists (`forbidden_patterns`,
+    `required_patterns`, `any_of_patterns`); elsewhere it would be treated as
+    literal text and never match."""
+    if not isinstance(node, dict):
+        return
+    for key, raw in node.items():
+        if isinstance(raw, list):
+            values = raw
+        elif isinstance(raw, dict):
+            values = list(raw.values())
+        else:
+            values = [raw]
+        expands = node.get("type") == REPORT_CHECK_TYPE and key in EXPANDING_MODEL_PATTERN_KEYS
+        for pattern in values:
+            if not isinstance(pattern, str):
+                continue
+            if not expands:
+                if MODEL_PLACEHOLDER_LOOSE.search(pattern):
+                    problems.append(
+                        f"{where}: {key!r} on a {node.get('type')!r} check carries {MODEL_PLACEHOLDER_TOKEN}, "
+                        f"which only {REPORT_CHECK_TYPE} expands, and only in its "
+                        f"{', '.join(repr(k) for k in EXPANDING_MODEL_PATTERN_KEYS)}; elsewhere it is literal text "
+                        "that never matches"
+                    )
+                continue
+            if MODEL_PLACEHOLDER_LOOSE.search(MODEL_PLACEHOLDER.sub("", pattern)):
+                problems.append(
+                    f"{where}: {key!r} carries a malformed model placeholder; the form is "
+                    f"{MODEL_PLACEHOLDER_TOKEN}, lowercase, no spaces"
+                )
+    for child in node.get("checks") or []:
+        _model_placeholders(child, where, problems)
 
 
 def _catalog_roles() -> dict[str, Any]:
@@ -993,20 +1817,23 @@ def fixture_catalog_disagreements() -> list[str]:
 
 
 def registered_cases() -> set[str] | None:
-    """Case names the eval runs: the presubmit, nightly and certification files.
+    """Case names the eval runs: the presubmit and nightly files, and the
+    validated-capabilities suite's task files.
 
-    An entry in any of them is registered; the presubmit one runs on every
+    An entry in either file is registered; the presubmit one runs on every
     pull request, the nightly one every night (EVAL_TIER=nightly in
-    hack/ci-eval-pr.sh), the certification one on its own lane
-    (EVAL_TIER=certification). A commented-out path counts for nothing -- that
-    parking state is retired; a case whose fixture does not exist waits in
-    FIXTURE_NOT_READY instead, and commented_out_registrations() reports the
-    comment as a finding.
+    hack/ci-eval-pr.sh). A case whose task file carries the bare line
+    `suite: validated-capabilities` is registered on the validated-capabilities lane
+    (EVAL_TIER=validated-capabilities) and sits in no file. A commented-out path counts
+    for nothing -- that parking state is retired; a case whose fixture does
+    not exist waits in FIXTURE_NOT_READY instead, and
+    commented_out_registrations() reports the comment as a finding.
 
     The files are read with the same parse the script applies
     (scripts/eval_rosters.py). Returns None when a file is missing or holds a
     line that is not a ./tasks/<id>/task.yaml path, so a broken roster fails
-    loudly rather than calling every case an orphan.
+    loudly rather than calling every case an orphan; a task file that cannot
+    be read is left out of the suite set and keeps its own finding.
     """
     names: set[str] = set()
     for path in ROSTER_FILES:
@@ -1014,15 +1841,26 @@ def registered_cases() -> set[str] | None:
             names |= set(eval_rosters.case_names(path.read_text(encoding="utf-8")))
         except (OSError, ValueError):
             return None
+    return names | validated_capabilities_cases()
+
+
+def validated_capabilities_cases() -> set[str]:
+    """Case names whose task file carries the bare `suite: validated-capabilities` line,
+    as the lane reads them."""
+    return set(eval_rosters.validated_capabilities_cases())
+
+
+def roster_file_cases() -> set[str]:
+    """Case names in the presubmit and nightly files, the lanes a validated-capabilities
+    case must stay off; empty when a file cannot be read (registered_cases()
+    reports that)."""
+    names: set[str] = set()
+    for path in ROSTER_FILES:
+        try:
+            names |= set(eval_rosters.case_names(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            return set()
     return names
-
-
-def certification_cases() -> set[str] | None:
-    """Case names in hack/eval/certification-cases.txt; None when it cannot be read."""
-    try:
-        return set(eval_rosters.certification_cases())
-    except (OSError, ValueError):
-        return None
 
 
 def commented_out_registrations() -> dict[str, str]:
@@ -1112,6 +1950,16 @@ def _check_assertions(node: Any, where: str, problems: list[str]) -> None:
             f"{list(fields)}, so it can only pass"
         )
 
+    # `min_children: 0` holds for every chain, so it populates the field
+    # without asserting anything; alone it can only pass, which the
+    # verifier's model refuses too.
+    if (
+        node_type == "delegated_to"
+        and node.get("min_children") == 0
+        and not any(_populated(node.get(f)) for f in ("required_addressees", "forbidden_addressees", "max_children"))
+    ):
+        problems.append(f"{where}: check 'delegated_to' sets only min_children: 0, so it can only pass")
+
     # The same two rules the verifier's model applies after the cluster lease:
     # the scope needs its check, a name or a list of names; the field is
     # refused, blank or not, under any other scope.
@@ -1174,6 +2022,30 @@ def _path_segments(path: Any) -> list[str]:
     return segments
 
 
+def _requesting_leaves(spec: Any) -> int:
+    """How many of the spec's leaves request a pull request, under either of
+    the child keys a check nests under (lane.py's `_leaves`: a child present
+    but null is no child)."""
+
+    def leaves(node: Any) -> list[dict]:
+        if isinstance(node, list):
+            return [leaf for item in node for leaf in leaves(item)]
+        if not isinstance(node, dict):
+            return []
+        children = [node[key] for key in CHECK_CHILD_KEYS if node.get(key) is not None]
+        return [leaf for child in children for leaf in leaves(child)] if children else [node]
+
+    if not isinstance(spec, list):
+        return 0
+    return sum(
+        1
+        for entry in spec
+        if isinstance(entry, dict)
+        for leaf in leaves(entry.get("check"))
+        if leaf.get("type") in REQUESTING_CHECK_TYPES
+    )
+
+
 def _check_types(node: Any, found: set[str]) -> None:
     """Every check type used anywhere in one check subtree."""
     if not isinstance(node, dict):
@@ -1193,9 +2065,10 @@ def _fixture_roles(node: Any, found: set[str], plural: set[str] | None = None) -
     singular and `fixtures:` accept."""
     if not isinstance(node, dict):
         return
-    role = node.get("fixture_role")
-    if isinstance(role, str):
-        found.add(role)
+    for key in ("fixture_role", "apply_fixture_role"):
+        role = node.get(key)
+        if isinstance(role, str):
+            found.add(role)
     roles = node.get("fixture_roles")
     if isinstance(roles, list):
         for role in roles:
@@ -1208,12 +2081,13 @@ def _fixture_roles(node: Any, found: set[str], plural: set[str] | None = None) -
 
 
 def _singular_fixture_roles(node: Any, found: set[str]) -> None:
-    """Every singular `fixture_role:` in one check subtree."""
+    """Every singular `fixture_role:` (and post_merge_outcome's `apply_fixture_role:`) in one check subtree."""
     if not isinstance(node, dict):
         return
-    role = node.get("fixture_role")
-    if isinstance(role, str):
-        found.add(role)
+    for key in ("fixture_role", "apply_fixture_role"):
+        role = node.get(key)
+        if isinstance(role, str):
+            found.add(role)
     for child in node.get("checks") or []:
         _singular_fixture_roles(child, found)
 
@@ -1268,38 +2142,72 @@ def _entry_vocabulary(entry: dict[str, Any], where: str, problems: list[str]) ->
 
 
 def validate_case(
-    name: str, path: pathlib.Path, *, registered: set[str] | None, certification: set[str] | None = None
+    name: str, path: pathlib.Path, *, registered: set[str] | None, validated_capabilities: set[str] | None = None
 ) -> list[str]:
-    """Every problem with one case file, as reader-facing sentences."""
+    """Every problem with one case file, as reader-facing sentences.
+
+    ``validated_capabilities`` is the set of case names the presubmit and nightly files
+    hold, which a suite case must stay off; None skips that rule."""
     problems: list[str] = []
     spec = _load_yaml(path)
     if not isinstance(spec, dict):
         return [f"{path}: does not parse to a mapping"]
-
-    # The suite. A certification case says so in its file and sits in the
-    # certification roster; one without the other is a case on the wrong lane.
-    suite = spec.get(SUITE_KEY)
-    if suite is not None and suite != CERTIFICATION_SUITE:
-        problems.append(f"declares '{SUITE_KEY}: {suite}'; the only suite is '{CERTIFICATION_SUITE}'")
-    if certification is not None:
-        if name in certification and suite != CERTIFICATION_SUITE:
+    _fleet_prompt_placeholders(spec, problems, name in FIXTURE_NOT_READY)
+    _profile_directive(spec, problems)
+    _delegating_profile(name, spec, problems)
+    for entry_name, audit, field, text in slugless_forbids(spec):
+        if (name, text) not in SLUGLESS_FORBID_OK:
             problems.append(
-                f"is in {_display(CERTIFICATION_CASES_FILE)} but declares no "
-                f"'{SUITE_KEY}: {CERTIFICATION_SUITE}'; add the line, or take the case off the roster"
+                f"check '{entry_name}': {field} entry {text!r} under scope '{LEDGER_IDS_SCOPE}' does not open "
+                f"with a check slug of audit '{audit}', so it also matches every other check's finding on "
+                f"the same object; start it with '<slug>.' (a pattern with '<slug>\\.'), or, when any "
+                f"check's finding on that object is the fault, list ({name!r}, {text!r}) in "
+                f"SLUGLESS_FORBID_OK in scripts/validate_bench_cases.py with the reason"
             )
-        # A parked case (FIXTURE_NOT_READY, KNOWN_UNREGISTERED) may carry its
-        # suite line before its roster line lands; the registration check
-        # below leaves a suite case to this finding, so the two never ask for
-        # a nightly line and a certification line at once.
-        if (
-            name not in certification
-            and suite == CERTIFICATION_SUITE
-            and name not in KNOWN_UNREGISTERED
-            and name not in FIXTURE_NOT_READY
-        ):
+
+    # The suite. The bare line `suite: validated-capabilities` is the registration on
+    # the validated-capabilities lane: hack/ci-eval-pr.sh greps for that exact line,
+    # so the YAML key and the text must agree, or the validator would register
+    # a case the lane never runs. The part line is held the same way.
+    suite = spec.get(SUITE_KEY)
+    # newline="" keeps a CRLF file's `\r`, so the bare-line regex misses it
+    # the way the lane's grep does and the spelling rule below reports it.
+    with path.open(encoding="utf-8", newline="") as handle:
+        text = handle.read()
+    suite_line = VALIDATED_CAPABILITIES_SUITE_LINE_RE.search(text) is not None
+    if suite is not None and suite != VALIDATED_CAPABILITIES_SUITE:
+        problems.append(f"declares '{SUITE_KEY}: {suite}'; the only suite is '{VALIDATED_CAPABILITIES_SUITE}'")
+    if suite == VALIDATED_CAPABILITIES_SUITE and not suite_line:
+        problems.append(
+            f"declares the validated-capabilities suite in a spelling the lane does not read; write the bare "
+            f"line '{SUITE_KEY}: {VALIDATED_CAPABILITIES_SUITE}' (no quotes, no trailing comment), which is what "
+            f"hack/ci-eval-pr.sh greps for"
+        )
+    part = spec.get(VALIDATED_CAPABILITIES_PART_KEY)
+    if part is not None:
+        if suite != VALIDATED_CAPABILITIES_SUITE:
+            problems.append(f"sets '{VALIDATED_CAPABILITIES_PART_KEY}:' without '{SUITE_KEY}: {VALIDATED_CAPABILITIES_SUITE}'; the part is a section of that lane")
+        if not isinstance(part, int) or isinstance(part, bool) or part < 1:
+            problems.append(f"'{VALIDATED_CAPABILITIES_PART_KEY}:' {part!r} is not a whole number from 1; write the bare integer")
+        elif not VALIDATED_CAPABILITIES_PART_LINE_RE.search(text):
             problems.append(
-                f"declares '{SUITE_KEY}: {CERTIFICATION_SUITE}' but is not in "
-                f"{_display(CERTIFICATION_CASES_FILE)}; a certification case runs on that lane only"
+                f"sets '{VALIDATED_CAPABILITIES_PART_KEY}:' in a spelling the lane does not read; write the bare line "
+                f"'{VALIDATED_CAPABILITIES_PART_KEY}: {part}', which is what hack/ci-eval-pr.sh greps for"
+            )
+    if suite_line:
+        # One lane: a case the lane runs sits in no roster file and in no
+        # parking list, since the lane would run a parked case without its
+        # fixture.
+        if name in KNOWN_UNREGISTERED or name in FIXTURE_NOT_READY:
+            problems.append(
+                f"carries '{SUITE_KEY}: {VALIDATED_CAPABILITIES_SUITE}' and is parked in KNOWN_UNREGISTERED or "
+                f"FIXTURE_NOT_READY; the lane would run it, so drop the line until the case can run"
+            )
+        if validated_capabilities is not None and name in validated_capabilities:
+            problems.append(
+                f"carries '{SUITE_KEY}: {VALIDATED_CAPABILITIES_SUITE}' and is also in "
+                f"{_display(PRESUBMIT_CASES_FILE)} or {_display(NIGHTLY_CASES_FILE)}; a validated-capabilities case "
+                f"runs on that lane only, or it holds two records under one name"
             )
 
     # The id key. devops-bench accepts task_id as an alias for id
@@ -1431,6 +2339,18 @@ def validate_case(
             elif set(slots) >= catalog:
                 problems.append("'scope_exclude:' excludes every seeded slot; leave at least one in scope")
 
+    # The hold a case puts on the install (agent_cluster, all, a reason). The
+    # runner runs a holding case alone after every other unit, in a loop of its
+    # own; a case that also excluded scope would run twice, once in each loop.
+    if "scope_hold" in spec:
+        reader = scope_hold_reader()
+        try:
+            reader.declared_hold(path)
+        except reader.ScopeHoldError as exc:
+            problems.append(f"{exc}")
+        if "scope_exclude" in spec:
+            problems.append("'scope_hold:' and 'scope_exclude:' in one case: the runner runs each in a phase of its own; declare one")
+
     # The expected-fail marker. bench-gate inverts a marked case's verdict,
     # and its loader (bench/kube_agents_bench/cases.py, _coerce_bool) refuses
     # anything but a YAML boolean -- after the cluster lease. A quoted "false"
@@ -1448,11 +2368,57 @@ def validate_case(
             "boolean; write a bare true or false. bench-gate refuses a quoted "
             "value at spec-load time, after the lease"
         )
+    # The front door a case needs (#7741): bench-gate's loader refuses any
+    # other value after the lease, so catch it here.
+    if REQUIRES_ROUTE_KEY in spec and spec[REQUIRES_ROUTE_KEY] not in REQUIRED_ROUTES:
+        problems.append(
+            f"'{REQUIRES_ROUTE_KEY}:' {spec[REQUIRES_ROUTE_KEY]!r} is not {' or '.join(sorted(REQUIRED_ROUTES))}; "
+            "bench-gate refuses any other value at spec-load time, after the lease"
+        )
     if "writes_alone" in spec and not isinstance(spec["writes_alone"], bool):
         problems.append(
             f"'writes_alone:' {spec['writes_alone']!r} is not a YAML boolean; write a "
             "bare true or false. The lane reads only a bare true, so a quoted value "
             "would leave the case in the shared first phase"
+        )
+    # `requested_pull_requests:` is the case's total for a case that opens more
+    # pull requests by design than its checks grade, or a placeholder for a case
+    # the persona answers with a pull request before its own check lands. The
+    # lane and the grader
+    # (bench/kube_agents_bench/lane.py, cases.py) refuse anything but a
+    # non-negative integer, after the lease; and a count the case's own
+    # requesting leaves already reach is a leftover: the case's check has
+    # landed and the key has nothing left to stand in for.
+    # The YAML value and scripts/eval_rosters.py's text read of the same key
+    # have to agree: YAML 1.1 reads `0x2`, `+2`, `1_0` and `010` as integers
+    # and `2#c` as a string, and a line at column 0 inside a quoted scalar is
+    # not the key at all, while the text read sees only a bare decimal on a
+    # top-level line. The lane and the grader refuse a non-integer after the
+    # lease; this says so first, and holds the spelling to the one every
+    # reader agrees on.
+    text_count = eval_rosters.declared_pull_requests_in(path.read_text(encoding="utf-8"))
+    if REQUESTED_PULL_REQUESTS_KEY in spec:
+        declared = spec[REQUESTED_PULL_REQUESTS_KEY]
+        if isinstance(declared, bool) or not isinstance(declared, int) or declared < 0 or declared != text_count:
+            problems.append(
+                f"'requested_pull_requests:' {declared!r} is not a bare non-negative decimal "
+                "integer on its own top-level line; write `requested_pull_requests: 2`, unquoted. "
+                "The lane and bench-gate refuse a non-integer at spec-load time, after the lease, "
+                "and the roster script reads the key off the text"
+            )
+        else:
+            own = _requesting_leaves(spec.get("verification_spec"))
+            if declared <= own:
+                problems.append(
+                    f"'requested_pull_requests: {declared}' is not above the {own} the case's "
+                    "own requesting check(s) already request; drop the key, or raise it to "
+                    "the case's total"
+                )
+    elif text_count:
+        problems.append(
+            f"a line reading 'requested_pull_requests: {text_count}' sits inside another value, "
+            "not at the task's top level; the roster script reads it as the case's count while "
+            "the lane and the grader see none. Indent or reword it"
         )
 
     # Fixture roles. Cases address the seeded fleet by role, never by cluster
@@ -1517,6 +2483,7 @@ def validate_case(
                 _check_types(entry["check"], used_types)
                 _fixture_roles(entry["check"], used_roles, slot_roles)
                 _cluster_placeholders(entry["check"], where, problems, _catalog_slots(), name in FIXTURE_NOT_READY)
+                _model_placeholders(entry["check"], where, problems)
 
         # `fixture_roles:` asks whether a role's slot was reached, which the
         # runner records for catalogue roles only; an overlay role with no
@@ -1611,26 +2578,31 @@ def validate_case(
 
     # Registration. hack/ci-eval-pr.sh runs the cases in
     # hack/eval/presubmit-cases.txt and, on the nightly tier,
-    # hack/eval/nightly-cases.txt, and on the certification tier those in
-    # hack/eval/certification-cases.txt -- and only those. A `suite:
-    # certification` case is reported by the suite check above instead,
-    # which names the right file.
+    # hack/eval/nightly-cases.txt, and on the validated-capabilities tier every task
+    # file with the bare suite line -- and only those. A `suite:
+    # validated-capabilities` case is registered by its line; the suite checks above
+    # hold the line's spelling.
     if (
         registered is not None
         and name not in registered
         and name not in KNOWN_UNREGISTERED
         and name not in FIXTURE_NOT_READY
-        and suite != CERTIFICATION_SUITE
+        and suite != VALIDATED_CAPABILITIES_SUITE
     ):
         problems.append(
             "is registered nowhere and never runs. Add it to "
             "hack/eval/nightly-cases.txt (where a new case lands; a presubmit "
-            "seat is earned on its record), or, if its fixture does not exist "
-            "yet, add a FIXTURE_NOT_READY entry in scripts/validate_bench_cases.py "
-            "naming the issue that plants it, or a reviewed KNOWN_UNREGISTERED "
-            "entry with the reason it must not run"
+            "seat is earned on its record), or, for a validated-capabilities case, give "
+            "its task file the bare line 'suite: validated-capabilities', or, if its "
+            "fixture does not exist yet, add a FIXTURE_NOT_READY entry in "
+            "scripts/validate_bench_cases.py naming the issue that plants it, or "
+            "a reviewed KNOWN_UNREGISTERED entry with the reason it must not run"
         )
 
+    # Last, and only on a case that no rule above faults: the harness's own parser refuses most of
+    # what those rules refuse, so on a faulted case it would report one defect a second time.
+    if not problems:
+        problems.extend(unloadable_entries(path))
     return problems
 
 
@@ -1679,14 +2651,14 @@ def validate_paths(paths: list[pathlib.Path]) -> dict[str, list[str]]:
     findings that matter.
     """
     registered = registered_cases()
-    certification = certification_cases()
+    other_lanes = roster_file_cases()
     out: dict[str, list[str]] = {}
     for path in paths:
         resolved = path.resolve()
         in_tree = resolved.parent.parent == TASKS_DIR
         name = resolved.parent.name if resolved.name == "task.yaml" else resolved.stem
         out[name] = validate_case(
-            name, resolved, registered=registered if in_tree else None, certification=certification if in_tree else None
+            name, resolved, registered=registered if in_tree else None, validated_capabilities=other_lanes if in_tree else None
         )
     return out
 
@@ -1697,27 +2669,27 @@ def validate_all() -> dict[str, list[str]]:
     if registered is None:
         return {
             ROSTER_PARSE_KEY: [
-                "could not read hack/eval/presubmit-cases.txt, "
-                "hack/eval/nightly-cases.txt and hack/eval/certification-cases.txt "
-                "as case lists -- a file is missing or holds a line that is not a "
-                "./tasks/<id>/task.yaml path"
+                "could not read hack/eval/presubmit-cases.txt and "
+                "hack/eval/nightly-cases.txt as case lists -- a file is missing or "
+                "holds a line that is not a ./tasks/<id>/task.yaml path"
             ]
         }
     if not registered:
         return {
             ROSTER_PARSE_KEY: [
-                "hack/eval/presubmit-cases.txt, hack/eval/nightly-cases.txt and "
-                "hack/eval/certification-cases.txt parsed to no cases -- either "
-                "all three are empty or this parse has drifted"
+                "hack/eval/presubmit-cases.txt and hack/eval/nightly-cases.txt parsed "
+                "to no cases and no task file carries 'suite: validated-capabilities' -- either "
+                "everything is empty or this parse has drifted"
             ]
         }
     results: dict[str, list[str]] = {}
     cases = bench_cases()
-    certification = certification_cases()
+    # The one-lane rule: a suite case named in a roster file runs on two lanes.
+    other_lanes = roster_file_cases()
     for name, path in cases.items():
         # One unreadable file must not hide every other case's findings.
         try:
-            results[name] = validate_case(name, path, registered=registered, certification=certification)
+            results[name] = validate_case(name, path, registered=registered, validated_capabilities=other_lanes)
         except CaseError as exc:
             results[name] = [str(exc)]
     for name, problems in greet_phrase_collisions(cases).items():
@@ -1832,6 +2804,118 @@ def _non_documentation_addresses(text: str) -> list[tuple[int, str]]:
     return found
 
 
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
+
+
+def pair_side_a_prompt(side_b_prompt: str) -> str:
+    """The ask side A of a permit pair must have for this side B: the directive's parameters
+    as one sentence, then side B's ask.
+
+    Raises:
+        ValueError: side B's prompt has no ``[bench:profile ...]`` directive, or a malformed one.
+    """
+    hook = profile_hook_reader()
+    ask = hook.parse(side_b_prompt)
+    if ask is None:
+        raise ValueError(f"no {hook.PROFILE_DIRECTIVE} ...] directive, so it is not addressed to a profile")
+    if not ask.parameters:
+        return _one_line(ask.prompt)
+    target = PAIR_TARGET_SEPARATOR.join(f"{key} {value}" for key, value in ask.parameters.items())
+    return _one_line(f"{PAIR_TARGET_PREFIX}{target}{PAIR_TARGET_END} {ask.prompt}")
+
+
+def _pair_checks(case: dict[str, Any]) -> Any:
+    """The case's verification entries without their names."""
+    entries = case.get(PAIR_CHECKS_KEY)
+    if not isinstance(entries, list):
+        return entries
+    return [{k: v for k, v in entry.items() if k != PAIR_ENTRY_NAME_KEY} if isinstance(entry, dict) else entry for entry in entries]
+
+
+def _not_a_pair(side_a: str, side_b: str, task_files: dict[str, pathlib.Path]) -> list[str]:
+    """Why these two cases are not a permit pair; empty when they are."""
+    cases = []
+    for case_id in (side_a, side_b):
+        if case_id not in task_files:
+            return [f"{case_id} is not a case under bench/tasks/"]
+        try:
+            loaded = _load_yaml(task_files[case_id])
+        except CaseError as exc:
+            return [str(exc)]
+        if not isinstance(loaded, dict):
+            return [f"{case_id}: its task file is not a mapping"]
+        cases.append(loaded)
+    a, b = cases
+    a_prompt, b_prompt = a.get(PAIR_PROMPT_KEY), b.get(PAIR_PROMPT_KEY)
+    if not isinstance(a_prompt, str) or not isinstance(b_prompt, str):
+        return [f"a side has no {PAIR_PROMPT_KEY}"]
+    problems = []
+    hook = profile_hook_reader()
+    if hook.is_profile_ask(a_prompt):
+        problems.append(f"side A {side_a} opens with {hook.PROFILE_DIRECTIVE} ...], so it does not go to the default route")
+    try:
+        expected = pair_side_a_prompt(b_prompt)
+    except ValueError as exc:
+        problems.append(f"side B {side_b}: {exc}")
+    else:
+        if _one_line(a_prompt) != expected:
+            problems.append(f"the asks differ: side A {side_a} must be side B {side_b}'s ask behind its target sentence, which is: {expected!r}")
+    for key in sorted((a.keys() | b.keys()) - PAIR_MAY_DIFFER):
+        if key == PAIR_CHECKS_KEY:
+            if _pair_checks(a) != _pair_checks(b):
+                problems.append(f"`{key}` differs (only an entry's {PAIR_ENTRY_NAME_KEY} may)")
+        elif a.get(key) != b.get(key):
+            problems.append(f"`{key}` differs")
+    return problems
+
+
+def permit_pair_problems(
+    pairs_file: pathlib.Path = PERMIT_PAIRS_FILE,
+    task_files: dict[str, pathlib.Path] | None = None,
+    third_files: tuple[pathlib.Path, ...] = WRITERS_THIRD_FILES,
+) -> list[str]:
+    """One finding for each line of the permit pairs file that does not name a pair: two
+    cases under bench/tasks/ with the same ask and the same checks, each in the file once, and
+    both on the same writers list or on none. None when the tree has no pairs file."""
+    if not pairs_file.exists():
+        return []
+    try:
+        lines = eval_rosters.read_entries(pairs_file)
+        thirds = [set(eval_rosters.read_entries(path)) for path in third_files]
+    except (OSError, ValueError) as exc:
+        return [f"{pairs_file.name}: {exc}"]
+    task_files = bench_cases() if task_files is None else task_files
+    found: list[str] = []
+    seen: set[str] = set()
+    for line in lines:
+        words = line.split()
+        if len(words) != PERMIT_PAIR_SIDES:
+            found.append(f"{pairs_file.name}: {line!r} is not two case ids, side A then side B")
+            continue
+        side_a, side_b = words
+        problems = [f"{case} is in the file twice" for case in words if case in seen]
+        seen.update(words)
+        problems += _not_a_pair(side_a, side_b, task_files)
+        if [side_a in third for third in thirds] != [side_b in third for third in thirds]:
+            problems.append(f"the two sides are in different thirds of the writers part ({', '.join(path.name for path in third_files)})")
+        found += [f"{side_a} / {side_b}: {problem} ({NOT_A_PAIR_ADVICE})" for problem in problems]
+    return found
+
+
+def committed_run_records(tasks_dir: pathlib.Path = TASKS_DIR) -> list[str]:
+    """Every file under any case's `evidence/` directory, each a finding."""
+    found = []
+    for case_dir in sorted(p for p in tasks_dir.iterdir() if p.is_dir()):
+        evidence = case_dir / EVIDENCE_DIR_NAME
+        if not evidence.is_dir():
+            continue
+        for path in sorted(evidence.rglob("*")):
+            if path.is_file():
+                found.append(f"{_display(path)}: {RUN_RECORD_RULE}")
+    return found
+
+
 def sanitization_findings(roots: tuple[pathlib.Path, ...] = SANITIZED_ROOTS) -> list[str]:
     """Lines under `roots` that carry a real-looking address or a credential.
 
@@ -1908,11 +2992,17 @@ def stale_allowlist_entries() -> list[str]:
         ("FIXTURE_NOT_READY", FIXTURE_NOT_READY),
     ):
         stale += [f"{label}: {name}" for name in sorted(entries) if name not in existing]
-    # A FIXTURE_NOT_READY entry that a roster file also names is a case that
-    # runs: the fixture landed and the entry outlived it.
+    for case, text in sorted(SLUGLESS_FORBID_OK):
+        path = existing.get(case)
+        current = {found[3] for found in slugless_forbids(_load_yaml(path))} if path else set()
+        if text not in current:
+            stale.append(f"SLUGLESS_FORBID_OK: ({case!r}, {text!r}) (no such slug-less forbid in the case)")
+    # A FIXTURE_NOT_READY entry that is also registered (a roster file names
+    # it, or its task file carries the suite line) is a case that runs: the
+    # fixture landed and the entry outlived it.
     registered = registered_cases() or set()
     stale += [
-        f"FIXTURE_NOT_READY: {name} (also in a roster file)"
+        f"FIXTURE_NOT_READY: {name} (also registered: a roster file or the suite line)"
         for name in sorted(FIXTURE_NOT_READY)
         if name in registered
     ]
@@ -1949,6 +3039,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.paths
             else SANITIZED_ROOTS
         )
+        # Repository-level too: a committed run record is a finding wherever it sits.
+        records = committed_run_records()
+        # Each line of the permit pairs file, when the whole tree is checked.
+        not_pairs = [] if args.paths else permit_pair_problems()
     except CaseError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -1975,11 +3069,24 @@ def main(argv: list[str] | None = None) -> int:
         failed += 1
         print(f"unsanitized fixture: {entry}")
 
+    for entry in records:
+        failed += 1
+        print(f"committed run record: {entry}")
+
+    for entry in not_pairs:
+        failed += 1
+        print(f"not a permit pair: {entry}")
+
     if failed:
         print(f"\n{failed} case(s) rejected out of {len(results)} checked.")
-        return 1
-    print(f"{len(results)} bench case(s) OK.")
-    return 0
+    else:
+        print(f"{len(results)} bench case(s) OK.")
+    harness = spec_parser()
+    if isinstance(harness, str):
+        # Last, and on stderr: an "OK" above it does not cover the fields of a check.
+        sys.stdout.flush()
+        print(harness, file=sys.stderr)
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

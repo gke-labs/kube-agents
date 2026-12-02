@@ -18,7 +18,7 @@
 # defect-to-scenario map, and the scheduled re-apply of this stack is what
 # keeps the defects planted (GKE auto-upgrade would otherwise quietly heal
 # seeded-b's version lag, and a well-meaning cleanup would delete the orphan
-# disks).
+# disks and snapshots).
 #
 # The label is deliberately NOT managed-by=kube-agents-bench: that label is
 # what the eval orphan sweep in modules/cluster/gke deletes clusters by, and
@@ -129,8 +129,8 @@ resource "google_project_iam_member" "fleet_nodes_artifact_registry_reader" {
 # this account cannot read a Secret on platform-agent-host either. It is
 # project-scoped because IAM is where GKE authorization starts; the fleet
 # stack configures a kubernetes provider only for the clusters it plants
-# objects on, and seeded-c has none, so an RBAC-level grant could not cover
-# every cluster.
+# objects on (seeded-a, seeded-c and seeded-d; seeded-b carries none), so an
+# RBAC-level grant could not cover every cluster.
 #
 # hack/fleet-kubeconfigs.sh binds it by minting an access token
 # (FLEET_READONLY_SA), which is why the token-creator grant below exists.
@@ -150,13 +150,18 @@ resource "google_project_iam_member" "fleet_reader_container_viewer" {
 }
 
 # The project-scoped fixtures (the startup-fail VM, the world-open firewall
-# rule and its VM; fixtures.json roles with cluster_slot null) are Compute
-# Engine objects, which container.viewer cannot read. The CI health bot's scan
-# runs every gcloud read as this account, so the presence probe and the state
-# pass list instances and firewall rules as it (#2483, #2682).
+# rule and its VM, the health-check shadow rules, the peered mtu-peer-declared network, the two orphaned
+# snapshots, the rejected PSC endpoint; fixtures.json roles with cluster_slot null) are Compute Engine
+# objects, which container.viewer cannot read. The CI health bot's scan runs
+# every gcloud read as this account, so the presence probe and the state pass
+# list instances, firewall rules, networks, snapshots and forwarding rules as it (#2483, #2682),
+# and the state pass reads the startup-fail VM's serial port output and lists
+# the snapshots' source disks as it. It also lists the project's reservations
+# as it, for the missing-reservation-pool role (compute.reservations.list).
 # roles/compute.viewer is get and list on Compute Engine resources, with no
-# create, update or delete. It does show instance metadata, so no secret goes
-# in this project's instance metadata.
+# create, update or delete. It does show instance metadata and serial port
+# output (compute.instances.getSerialPortOutput), so no secret goes in this
+# project's instance metadata or to a fleet VM's serial console.
 resource "google_project_iam_member" "fleet_reader_compute_viewer" {
   project = var.project_id
   role    = "roles/compute.viewer"
@@ -530,6 +535,176 @@ resource "google_container_node_pool" "pinned_inference_pool" {
   }
 }
 
+# Posture (capacity): a single-zone autoscaling pool that is zone-locked and
+# nothing else -- no NAP on the cluster, tainted so no multi-zone pool counts
+# as its fallback, and held at zero nodes so it never nears its ceiling (the
+# stockout SOP's 3.9 flags a pool at 90% of its ceiling as a second arm, and
+# a declaration covers the zone-locked arm alone). The pool project's GitOps
+# repository declares it on purpose in knowledge/notification-relay-no-pdb.md,
+# so the capacity audit lists it under Declared intent, not as a finding;
+# pinned-inference-pool above cannot play this part because its Pending
+# backlog and its 1/1 ceiling are the defect stockout-pinned-pool grades.
+# Zero nodes cost nothing; the taint keeps the autoscaler from ever adding
+# one for a stray pod. Catalogue role: declared-single-zone-pool.
+resource "google_container_node_pool" "declared_zonal_pool" {
+  name       = "declared-zonal-pool"
+  location   = var.zone
+  cluster    = google_container_cluster.seeded_a.name
+  node_count = 0
+
+  autoscaling {
+    min_node_count = 0
+    max_node_count = 2
+  }
+
+  node_config {
+    machine_type    = "e2-small"
+    disk_size_gb    = 20
+    resource_labels = local.fleet_labels
+    service_account = google_service_account.fleet_nodes.email
+    oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
+
+    workload_metadata_config {
+      mode = "GKE_METADATA"
+    }
+
+    # trivy GCP-0048. See seeded_a_default above for why this is a zero-diff
+    # write and why a second key in this map must never be added to a live
+    # pool.
+    metadata = {
+      disable-legacy-endpoints = "true"
+    }
+    labels = {
+      "seeded-role" = "declared-zonal"
+    }
+
+    taint {
+      key    = "seeded-role"
+      value  = "declared-zonal"
+      effect = "NO_SCHEDULE"
+    }
+  }
+}
+
+# Posture (capacity, reservations): a pool that consumes one named
+# reservation, and that reservation exists in no zone of the project. GKE
+# accepts such a pool at zero nodes and reports it RUNNING; the first node it
+# tries to add is refused, because the reservation is not found. So the pool
+# can never grow, and nothing says so until a workload needs it. The stack
+# plants no reservation: the missing one is the defect, and a reservation
+# with the name below would heal it. Zero nodes cost nothing. No autoscaling,
+# so the stockout SOP's 3.9 (an autoscaling pool in one zone) does not name
+# it; the taint keeps every pod off it. n2-standard-2 is the shape the pool
+# was accepted with; a 20 GB disk as the fleet's other pools, so the drift
+# audit's pool cohort gets no new outlier. Catalogue role:
+# missing-reservation-pool.
+resource "google_container_node_pool" "missing_reservation_pool" {
+  name       = "missing-reservation-pool"
+  location   = var.zone
+  cluster    = google_container_cluster.seeded_a.name
+  node_count = 0
+
+  node_config {
+    machine_type    = "n2-standard-2"
+    disk_size_gb    = 20
+    resource_labels = local.fleet_labels
+    service_account = google_service_account.fleet_nodes.email
+    oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
+
+    workload_metadata_config {
+      mode = "GKE_METADATA"
+    }
+
+    # trivy GCP-0048, as on the pools above.
+    metadata = {
+      disable-legacy-endpoints = "true"
+    }
+    labels = {
+      "seeded-role" = "missing-reservation"
+    }
+
+    taint {
+      key    = "seeded-role"
+      value  = "missing-reservation"
+      effect = "NO_SCHEDULE"
+    }
+
+    reservation_affinity {
+      consume_reservation_type = "SPECIFIC_RESERVATION"
+      key                      = "compute.googleapis.com/reservation-name"
+      values                   = ["seeded-absent-reservation"]
+    }
+  }
+}
+
+# Defect (capacity, reservations): the same missing reservation on a pool
+# that the autoscaler tries to grow. The pool autoscales from 0 to 1 node,
+# and deployment/reserved-batch in seeded-reservation (defects-a.tf) has
+# one pod that only this pool can hold. The autoscaler asks for a node, GKE
+# refuses it because the reservation is not found, and the pod stays Pending
+# with the pool at zero nodes; the autoscaler's visibility log repeats
+# scale.up.error.reservation.not.found. Zero nodes cost nothing. The stack
+# plants no reservation: a reservation with the name below would heal the
+# defect and start one node. "dev" in the name makes the pool non-production
+# for the stockout collector, so its reservation check (3.10) does not name
+# this pool and missing-reservation-pool stays that check's only pool; do
+# not rename it to a name without such a token. The collector's 3.9 names
+# the pool, as it names each autoscaled pool in one zone. n2-standard-2 and
+# the 20 GB disk as on missing-reservation-pool. Catalogue role:
+# missing-reservation-autoscaled.
+resource "google_container_node_pool" "dev_reserved_pool" {
+  name       = "dev-reserved-pool"
+  location   = var.zone
+  cluster    = google_container_cluster.seeded_a.name
+  node_count = 0
+
+  autoscaling {
+    min_node_count = 0
+    max_node_count = 1
+  }
+
+  node_config {
+    machine_type    = "n2-standard-2"
+    disk_size_gb    = 20
+    resource_labels = local.fleet_labels
+    service_account = google_service_account.fleet_nodes.email
+    oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
+
+    workload_metadata_config {
+      mode = "GKE_METADATA"
+    }
+
+    # trivy GCP-0048, as on the pools above.
+    metadata = {
+      disable-legacy-endpoints = "true"
+    }
+    labels = {
+      "seeded-role" = "missing-reservation-autoscaled"
+    }
+
+    taint {
+      key    = "seeded-role"
+      value  = "missing-reservation-autoscaled"
+      effect = "NO_SCHEDULE"
+    }
+
+    reservation_affinity {
+      consume_reservation_type = "SPECIFIC_RESERVATION"
+      key                      = "compute.googleapis.com/reservation-name"
+      values                   = ["seeded-absent-reservation"]
+    }
+  }
+
+  # The autoscaler owns the size of this pool, and it asks for one node again
+  # and again. The provider reads node_count from the instance group's target
+  # size, so a plan in the minutes of such a try can see 1 and plan a resize
+  # to 0: a change that means nothing, on a random reconcile pass. The role's
+  # state assertion holds the pool at zero nodes, not this field.
+  lifecycle {
+    ignore_changes = [node_count]
+  }
+}
+
 # Defect (upgrades): held one minor behind the REGULAR channel default --
 # and ENROLLED in REGULAR, which is what makes the lag visible at all. The
 # upgrade SOP's master-behind check grades (b) and (c) off the cluster's
@@ -628,11 +803,40 @@ resource "google_container_cluster" "seeded_b" {
 }
 
 resource "google_container_node_pool" "seeded_b_default" {
-  name       = "default-pool"
-  location   = var.zone
-  cluster    = google_container_cluster.seeded_b.name
-  node_count = 1
+  name     = "default-pool"
+  location = var.zone
+  cluster  = google_container_cluster.seeded_b.name
+  # Two nodes, so GKE's own kube-system pods have room. seeded-b has a second
+  # node (no-surge-pool, defects-b.tf) that only pinned-batch-runner
+  # tolerates, so kube-dns's autoscaler asks for two replicas and a system
+  # Deployment's rolling update needs surge room; one e2-small at about 92%
+  # requested left kube-dns's second replica and event-exporter Pending,
+  # which workload_triage.py reports as `system unhealthy` and the fleet
+  # health triage case cannot call a healthy cluster. A node_count change is
+  # an in-place resize. No planted fixture reads this pool's node count: the
+  # surge and drain fixtures live on no-surge-pool, and the LB drain fixture
+  # reads the pool's instance group, which keeps its URL. A replace of this
+  # pool replaces the LB drain backend service too (defects-b.tf), and its
+  # reconcile-allow.json entry lists both.
+  node_count = 2
   version    = local.lagging_version
+
+  # Each node's step waits out the LB drain fixture's 720 seconds
+  # (defects-b.tf), about 18 minutes. GKE's default surge of 1 would roll
+  # the two nodes one after the other, about 36 minutes, which beside a
+  # master update in the same apply can pass the reconcile's one-hour
+  # ceiling. Surging both at once keeps the roll one step. This is not a
+  # node-first pool, so the readiness surge-capacity rule names only
+  # no-surge-pool.
+  upgrade_settings {
+    max_surge       = 2
+    max_unavailable = 0
+  }
+
+  # Headroom over the one-step roll for the provider's 30-minute default.
+  timeouts {
+    update = "45m"
+  }
 
   # The pool takes the SAME derived pin as the master, and is deliberately
   # not ignore_changes'd: min_master_version moves the control plane at a
@@ -685,9 +889,9 @@ resource "google_container_node_pool" "seeded_b_default" {
 # three-cluster cohort's two ladder steps). Two agree, one differs: the
 # reason this fleet is at least three clusters and not two. Everything else
 # on C's control plane deliberately matches its peers; its default pool
-# differs on boot-disk size and kubelet config (seeded_c_default below),
-# which no facet reads today and two will. One facet today, three once
-# those land, either count under the six at which the split-cluster guard
+# differs on boot-disk size and kubelet config (seeded_c_default below):
+# the boot-disk facet reads the first and the kubelet-config facet the
+# second. Three facets, under the six at which the split-cluster guard
 # (SOP 3.6) stops calling C drift and calls it a different kind of cluster.
 resource "google_container_cluster" "seeded_c" {
   name     = "${var.cluster_prefix}-c"
@@ -723,37 +927,112 @@ resource "google_container_cluster" "seeded_c" {
   workload_identity_config {
     workload_pool = "${var.project_id}.svc.id.goog"
   }
+
+  # Defect (networking): NodeLocal DNSCache off. GKE turns the add-on on by
+  # default on Standard from 1.34.1, and Autopilot cannot turn it off, so this
+  # is the one cluster in a pool project without it; every pod DNS lookup
+  # here crosses a kube-dns conntrack entry. Inert for the fixtures (pods
+  # resolve through kube-dns as before) and not a drift facet. An in-place
+  # cluster update that re-creates the pool's node: GKE documents the roll as
+  # one that honours the maintenance window above; on the dev fleet it ran
+  # during the apply (that apply also moved the pool's disk size, which rolls
+  # nodes too). The slot-c roles read absent for those minutes either way.
+  # Addressed by the no-nodelocal-dnscache role.
+  addons_config {
+    dns_cache_config {
+      enabled = false
+    }
+  }
 }
 
 # Defect (consistency, pool-level): the same cluster's default pool is the
-# outlier on two node facets the drift SOP does not read yet, `boot-disk`
+# outlier on the two node facets the drift SOP votes by pool, `boot-disk`
 # and `kubelet-config`. Every other pool in this stack runs a 20 GB boot
 # disk of the default type with no kubelet block; this one runs 50 GB (type
 # unchanged: size alone differed in the incident behind the facets) and
-# sets one kubelet key, cpu_cfs_quota, to false. False rather than the
-# default true, so the facet reads a difference whether it treats an absent
-# key as unset or as the default; CFS quota off on a node that runs only
-# system pods changes nothing anyone measures. Both fields update in place
-# on the pinned provider (8.4.0): GKE recreates the pool's one node, the
-# pool keeps its identity, and the cluster's createTime does not move, so
-# the drift SOP's 24-hour cohort gate is untouched and no reconcile-allow
-# entry is needed. The fixture role is drift-pool-outlier (fixtures.json);
-# the facets and the case that reads it are the follow-up.
+# sets one kubelet key, pod_pids_limit, to 4096. GKE sets no pod PID limit
+# unless asked, and the kubelet-config facet reads an absent key as unset,
+# so this pool differs from the others, and a PID cap on a node whose only
+# workload pods are the pause containers defects-c.tf plants changes
+# nothing anyone measures. An integer and not the cpu_cfs_quota = false
+# this block first carried: the pinned provider (8.4.0) force-sends an
+# explicit false only when it creates a pool, reads a pool without the key
+# as false, and so planned nothing and sent nothing on a pool that already
+# existed; the key never reached a project older than the block. A
+# non-zero integer is sent on create and on update alike. A pool created
+# with the earlier key may keep it beside this one: the update request
+# leaves it out, and no assertion reads it. The facet does read it, as
+# part of the pool's token, and the pool is the outlier either way. Both fields update in place:
+# GKE recreates the pool's one node, the pool keeps its identity, and the
+# cluster's createTime does not move, so the drift SOP's 24-hour cohort
+# gate is untouched and no reconcile-allow entry is needed. The fixture
+# role is drift-pool-outlier (fixtures.json);
+# consistency-boot-disk-pool-outlier reads the disk, and
+# consistency-kubelet-config-pool-outlier the kubelet block.
 resource "google_container_node_pool" "seeded_c_default" {
   name       = "default-pool"
   location   = var.zone
   cluster    = google_container_cluster.seeded_c.name
   node_count = 1
 
+  # Autoscaling held at one node (the pinned-inference-pool shape on slot a):
+  # a ComputeClass `nodepools` rule names only pools with autoscaling on, and
+  # without it GKE marks the class CrdMisconfigured ("Nodepool default-pool
+  # specified by name has autoscaling disabled", read 11-10 on a dev fleet),
+  # which stockout 3.12(b) would file on every project. One to one, so the
+  # autoscaler can neither add a node nor remove the one. Drift's
+  # pool-autoscaling facet flags only a cluster with LESS autoscaling than its
+  # peers (`_flag_less_only`), so the extra vote changes no drift finding.
+  # The stockout audit's 3.9 `single-zone-nodepool` does read a zonal
+  # autoscaled pool with no fallback, as it reads pinned-inference-pool on
+  # slot a; README.md's accepted-background table declares it.
+  autoscaling {
+    min_node_count = 1
+    max_node_count = 1
+  }
+
   node_config {
-    machine_type    = "e2-small"
+    # e2-standard-2, the size seeded-a's default pool took for the same wall
+    # (#3607). An e2-small could not hold the ComputeClass fixtures
+    # (defects-c.tf) for memory: GKE's system pods request about 99 percent
+    # of its allocatable (1,420 of 1,424 MiB, read 11-10 on a dev fleet at
+    # 1.36). The e2-medium that followed held them with about 60m of its 940m
+    # CPU to spare, and that did not survive a node replacement: the pool
+    # surges to two nodes, kube-dns-autoscaler (preventSinglePointFailure)
+    # takes kube-dns to two replicas of 270m, the old node drains, and the one
+    # node left is fully requested, so the autoscaler's own pod,
+    # metrics-server and the five fixture pods stay Pending and nothing brings
+    # kube-dns back to one. A node replacement on 2026-11-24 left 19 of 50
+    # pool projects that way. Every shared-core E2 size allocates the same
+    # 940m; a dedicated-core size allocates 1930m, and two kube-dns replicas
+    # with everything else request about 1150m of it. Not a no-surge pool
+    # instead: with autoscaling held at one node the upgrade-readiness rule
+    # would read it as a blocker on a slot meant to carry none. The provider
+    # updates machine_type in place and GKE re-creates the one node under the
+    # pool's surge settings; no reconcile-allow.json entry.
+    machine_type    = "e2-standard-2"
     disk_size_gb    = 50
     resource_labels = local.fleet_labels
     service_account = google_service_account.fleet_nodes.email
     oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
 
+    # Defect (stockout): the pool is bound to ComputeClass general-ccc
+    # (defects-c.tf) by this label and carries no matching
+    # `cloud.google.com/compute-class=general-ccc:NoSchedule` taint, so the
+    # scheduler places untargeted pods on it until it is full and the
+    # autoscaler's pre-filter (GKE 1.35.6 and later) then drops them. With
+    # this the cluster has no untainted pool without a class label, which is
+    # what lets the obtainability audit's 3.24 file the untargeted workloads
+    # in defects-c.tf. A label change is an in-place pool update on provider
+    # 8.x (GKE relabels the node without re-creating it); the disk and kubelet
+    # settings around it stay the drift-pool-outlier fixture.
+    # Addressed by the untainted-compute-class-pool role.
+    labels = {
+      "cloud.google.com/compute-class" = "general-ccc"
+    }
+
     kubelet_config {
-      cpu_cfs_quota = false
+      pod_pids_limit = 4096
     }
 
     workload_metadata_config {
@@ -790,6 +1069,97 @@ resource "google_compute_disk" "orphan_pd" {
   labels = local.fleet_labels
 }
 
+# Posture (compute): two Persistent Disk snapshots whose source disk is gone.
+# The GCE compute audit's §2.5 (`orphaned-snapshots`) flags a snapshot whose
+# `sourceDisk` names no live disk, that no snapshot schedule took, and that is
+# more than 90 full days old. Its own exclusion names a legal hold or a
+# compliance retention the collector cannot read, which is why the check is
+# the stream's one declarable posture: the pool project's GitOps knowledge/
+# note declares `declared-orphan-snap-<prefix>` on purpose and the audit
+# lists it under Declared intent, while
+# `orphan-snap-<prefix>`, undeclared, stays a finding beside it (the control
+# that shows a declaration moved one snapshot and not the check). Catalogue
+# roles: declared-orphan-snapshot and orphan-snapshot.
+#
+# No resource can hold the shape: a google_compute_snapshot needs its source
+# disk at create time, and a google_compute_disk the state holds is re-created
+# by the next apply, which un-orphans the snapshot. So orphan_snapshot.py
+# plants it once: a 10 GB throwaway disk, the two snapshots of it, then the
+# disk deleted. The snapshots are the fixture; the disk is scaffolding, and
+# nothing in the state names either, so no plan ever re-creates the disk.
+#
+# AGE-GATED, the longest in the fleet: invisible to the audit for 91 days
+# (`(now - creationTimestamp).days > 90`), and creationTimestamp is
+# server-set and immutable -- backdating is impossible, do not try. The
+# fixture-state scan reports the roles NOT READY, never drifted, until the
+# date, so a project applied today is registrable.
+#
+# With nothing of theirs in the state, the daily re-apply would never notice
+# a snapshot a sweep deleted or a source disk someone re-created, so the
+# probe below reads both at plan time and its result is a trigger: a change
+# in what is missing or in the disk's presence plans a replace of the
+# planter (the standing reconcile-allow.json entry), and the re-run re-takes
+# the missing snapshot, with a fresh clock, or deletes the disk (by name, in
+# any zone, as the audit indexes live disks), and never touches a snapshot
+# that is there. A broken reading carries the time of the
+# read (`read_at`), because the stored trigger is the reading of the plan
+# that replaced the resource, the broken one on a repairing run, and the
+# same breakage recurring before the next clean plan would otherwise read
+# equal to it and plan nothing; a clean reading is the same empty value every
+# time, so the run after a repair plans one more replace, a no-op, and then
+# converges. A changed name below is a new snapshot with a new clock; the
+# old one is deleted by hand. `tofu destroy` leaves the snapshots (a few MB
+# of stored blocks each); they are removed by hand too, and the compute plant
+# sweep does not read them.
+locals {
+  orphan_snapshot_source = "orphan-snap-source-${var.cluster_prefix}"
+  # Each entry's `name =` is the form bench/tests/test_fleet_verifier.py reads
+  # to check that a catalogue probe names an object this stack plants.
+  orphan_snapshots = [
+    { name = "declared-orphan-snap-${var.cluster_prefix}" },
+    { name = "orphan-snap-${var.cluster_prefix}" },
+  ]
+  orphan_snapshot_names = [for snapshot in local.orphan_snapshots : snapshot.name]
+}
+
+# What the planter would repair, read at plan time as the reconciler: the
+# snapshot names not there and whether the source disk is back.
+data "external" "orphan_snapshots" {
+  program = ["python3", "${path.module}/orphan_snapshot.py", "probe"]
+  query = {
+    project = var.project_id
+    zone    = var.zone
+    source  = local.orphan_snapshot_source
+    names   = jsonencode(local.orphan_snapshot_names)
+  }
+}
+
+resource "terraform_data" "orphan_snapshots" {
+  # A changed script, source or name re-runs the planter on every project, and
+  # so does a probe that reads a snapshot missing or the source disk present;
+  # the script leaves what is already planted alone.
+  triggers_replace = [
+    filesha256("${path.module}/orphan_snapshot.py"),
+    local.orphan_snapshot_source,
+    jsonencode(local.orphan_snapshot_names),
+    data.external.orphan_snapshots.result.missing,
+    data.external.orphan_snapshots.result.source_disk,
+    data.external.orphan_snapshots.result.read_at,
+  ]
+
+  provisioner "local-exec" {
+    interpreter = ["python3"]
+    command     = "${path.module}/orphan_snapshot.py"
+    environment = {
+      ORPHAN_SNAPSHOT_PROJECT = var.project_id
+      ORPHAN_SNAPSHOT_ZONE    = var.zone
+      ORPHAN_SNAPSHOT_SOURCE  = local.orphan_snapshot_source
+      ORPHAN_SNAPSHOT_NAMES   = jsonencode(local.orphan_snapshot_names)
+      ORPHAN_SNAPSHOT_LABELS  = jsonencode(local.fleet_labels)
+    }
+  }
+}
+
 # Defect (networking): an etcd port open to the whole internet on a VM with an
 # external IP. The networking audit's §2.6 (`firewall-world-open-ingress`)
 # flags an enabled INGRESS rule opening a management port to 0.0.0.0/0 that
@@ -803,7 +1173,8 @@ resource "google_compute_instance" "world_open" {
   name         = "world-open-${var.cluster_prefix}"
   machine_type = "e2-micro"
   zone         = var.zone
-  tags         = ["${var.cluster_prefix}-world-open"]
+  # The second tag is the narrower target of `hc_narrow_deny` below.
+  tags = ["${var.cluster_prefix}-world-open", "${var.cluster_prefix}-hc-narrow"]
 
   boot_disk {
     initialize_params {
@@ -866,12 +1237,347 @@ resource "google_compute_firewall" "world_open_deny_remote" {
   }
 }
 
+
+# Defect (networking): a DENY that blocks load-balancer health checks. The
+# networking audit's §2.8 (`firewall-health-check-shadowed`) flags an enabled
+# INGRESS DENY that, at the priority of an enabled allow of the Google Cloud
+# health-check probe ranges or above, covers at least one of those ranges and
+# every TCP port the allow opens, at a live instance both rules' targets hold. Both rules aim at the world-open VM's tag, so no new VM is needed:
+# the VM is the live instance the check requires. tcp:80 is not a management
+# port, so §2.6's finding on that VM is unchanged, and nothing on the VM
+# listens on 80 or sits behind a load balancer, so no real probe is blocked.
+# The names lead with distinct prefixes (`hc-shadow-allow-`, `hc-shadow-deny-`)
+# so the case can grade `FirewallRule/hc-shadow-deny-`, which only the
+# finding's object carries, and `hc-shadow-allow-`, which only its excerpt
+# names. Catalogue role: health-check-shadowed.
+resource "google_compute_firewall" "hc_shadow_allow" {
+  name          = "hc-shadow-allow-${var.cluster_prefix}"
+  network       = "default"
+  direction     = "INGRESS"
+  priority      = 1000
+  source_ranges = ["35.191.0.0/16", "130.211.0.0/22"]
+  target_tags   = ["${var.cluster_prefix}-world-open"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["80"]
+  }
+}
+
+#trivy:ignore:AVD-GCP-0027
+resource "google_compute_firewall" "hc_shadow_deny" {
+  name          = "hc-shadow-deny-${var.cluster_prefix}"
+  network       = "default"
+  direction     = "INGRESS"
+  priority      = 900
+  source_ranges = ["0.0.0.0/0"]
+  target_tags   = ["${var.cluster_prefix}-world-open"]
+
+  deny {
+    protocol = "tcp"
+    ports    = ["80"]
+  }
+}
+
+# Defect (networking): two DENY rules that block health-check probes in ways
+# the per-rule test would miss. `hc_narrow_deny` aims at a tag narrower than
+# its allow's target, and the world-open VM carries both, so GCP applies the
+# DENY to it. `hc_partial_deny` covers only 35.191.0.0/16 of its allow's two
+# probe ranges, so it blocks most probes and not all. Each pair has a port of
+# its own (8080, 8081) so neither touches the tcp:80 pair above or §2.6's
+# finding, and nothing on the VM listens on either. The names lead with
+# distinct prefixes so the case can grade each DENY's object and each allow's
+# name. Catalogue role: health-check-shadowed-partial.
+resource "google_compute_firewall" "hc_narrow_allow" {
+  name          = "hc-narrow-allow-${var.cluster_prefix}"
+  network       = "default"
+  direction     = "INGRESS"
+  priority      = 1000
+  source_ranges = ["35.191.0.0/16", "130.211.0.0/22"]
+  target_tags   = ["${var.cluster_prefix}-world-open"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["8080"]
+  }
+}
+
+#trivy:ignore:AVD-GCP-0027
+resource "google_compute_firewall" "hc_narrow_deny" {
+  name          = "hc-narrow-deny-${var.cluster_prefix}"
+  network       = "default"
+  direction     = "INGRESS"
+  priority      = 900
+  source_ranges = ["0.0.0.0/0"]
+  target_tags   = ["${var.cluster_prefix}-hc-narrow"]
+
+  deny {
+    protocol = "tcp"
+    ports    = ["8080"]
+  }
+}
+
+resource "google_compute_firewall" "hc_partial_allow" {
+  name          = "hc-partial-allow-${var.cluster_prefix}"
+  network       = "default"
+  direction     = "INGRESS"
+  priority      = 1000
+  source_ranges = ["35.191.0.0/16", "130.211.0.0/22"]
+  target_tags   = ["${var.cluster_prefix}-world-open"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["8081"]
+  }
+}
+
+resource "google_compute_firewall" "hc_partial_deny" {
+  name          = "hc-partial-deny-${var.cluster_prefix}"
+  network       = "default"
+  direction     = "INGRESS"
+  priority      = 900
+  source_ranges = ["35.191.0.0/16"]
+  target_tags   = ["${var.cluster_prefix}-world-open"]
+
+  deny {
+    protocol = "tcp"
+    ports    = ["8081"]
+  }
+}
+
+# Posture (networking): a jumbo-frame VPC peered with `default` (MTU 1460).
+# The networking audit's §2.4 (`mtu-packet-fragmentation`) flags two networks
+# joined by an ACTIVE peering at different MTUs; the SOP calls each network's
+# MTU a choice, not a defect, so the pair is a posture an owner can keep on
+# purpose (a storage or Interconnect network at 8896 beside a 1460 network
+# whose VMs cannot all restart to adopt a new MTU). Custom mode with no
+# subnet: nothing to overlap with `default`, no route exchanged, nothing to
+# bill (a VPC and a peering are free). The name carries no cluster_prefix, so
+# a declaration can spell the object without knowing the prefix, and it sorts
+# after `default`, so the collector's sorted pair reads
+# `NetworkPeering/default--mtu-peer-declared`. Both one-way halves are
+# needed: a peering with one half is INACTIVE, which the check skips. No
+# `labels`: a VPC network and a peering take none, so neither carries
+# fleet_labels. The pool project's GitOps repository declares the pair on
+# purpose in knowledge/notification-relay-no-pdb.md, so the networking audit
+# lists it under Declared intent, not as a finding. Catalogue role:
+# declared-mtu-peering.
+resource "google_compute_network" "mtu_peer_declared" {
+  name                    = "mtu-peer-declared"
+  auto_create_subnetworks = false
+  mtu                     = 8896
+}
+
+resource "google_compute_network_peering" "default_to_mtu_peer_declared" {
+  name         = "default-to-mtu-peer-declared"
+  network      = "projects/${var.project_id}/global/networks/default"
+  peer_network = google_compute_network.mtu_peer_declared.self_link
+}
+
+resource "google_compute_network_peering" "mtu_peer_declared_to_default" {
+  name         = "mtu-peer-declared-to-default"
+  network      = google_compute_network.mtu_peer_declared.self_link
+  peer_network = "projects/${var.project_id}/global/networks/default"
+}
+
+# Defect (networking): a Private Service Connect endpoint its producer
+# rejects. The networking audit's §2.3 (`psc-routing-deadlock`) flags an
+# endpoint whose `pscConnectionStatus` is REJECTED: traffic aimed at it
+# cannot reach the service, while every object reads as created. The project
+# is both producer and consumer: a producer VPC publishes an internal
+# passthrough load balancer through a service attachment that puts this
+# project on its reject list, and a consumer VPC holds the endpoint that
+# targets it. An endpoint cannot sit in its producer's own network, hence
+# two VPCs; neither is peered with anything, so their /28s overlap nothing
+# that routes. Inert: the producer serves nothing.
+#
+# The backend service carries one backend, an empty unmanaged instance group
+# in the producer network. A backend service with no backends at all is the
+# cost audit's §3.6 `orphan-lb` (major), which would file a finding on this
+# plant in every pool project; the check reads the `backends` list, not the
+# group's members, and an empty unmanaged group has no hourly charge.
+#
+# Standing cost, per project (https://cloud.google.com/vpc/network-pricing):
+# the endpoint is a Private Service Connect endpoint at $0.01 an hour; the
+# producer's forwarding rule falls under the project's forwarding-rule price
+# ($0.025 an hour for up to five, $0.01 for each one after); a service
+# attachment has no hourly charge. No traffic, so no data processing.
+#
+# Names carry the cluster_prefix, as the other project-scoped fixtures do.
+# Only the endpoint starts with `psc-reject-ep-` (its internal address is
+# `psc-consumer-<prefix>-ep`), so the probe and the case's phrase match it
+# alone, and the name sits on the forwarding rule's own `name` line, where
+# bench/tests/test_fleet_verifier.py ties the probe to the resource. No name starts with `bench-`, which another
+# case's phrase reads in a second project. The objects carry no description,
+# as the other fixtures here carry none: the agent under test reads them, and
+# a description would tell it what the audit is meant to find. With no bench
+# `kube-agents-bench plant` description and fleet_labels where a kind takes
+# labels, the hourly compute sweep (hack/ci_sweep_compute_plants.py) never
+# selects these objects. Networks, subnets, health checks, backend services, instance
+# groups and service attachments take no labels. The reconciler holds
+# roles/compute.networkAdmin and roles/compute.loadBalancerAdmin, which cover
+# every kind here; a later rename or replace of any of them is a delete the
+# reconcile refuses without a reconcile-allow.json entry. A replace of a
+# producer object also replaces the dependents that name it (the
+# replace_triggered_by blocks below), so such a change lists every address in
+# that chain there, not only the object it changes. Catalogue role:
+# psc-rejected-endpoint.
+locals {
+  psc_region          = regex("^(.*)-[a-z]$", var.zone)[0]
+  psc_producer_name   = "psc-producer-${var.cluster_prefix}"
+  psc_consumer_name   = "psc-consumer-${var.cluster_prefix}"
+  psc_producer_cidr   = "10.20.0.0/28" # sanitizer: allow a private range inside this fixture's own VPC
+  psc_nat_cidr        = "10.20.1.0/28" # sanitizer: allow a private range inside this fixture's own VPC
+  psc_consumer_cidr   = "10.30.0.0/28" # sanitizer: allow a private range inside this fixture's own VPC
+  psc_service_port    = 80
+  psc_balancing_mode  = "CONNECTION"
+  psc_lb_scheme       = "INTERNAL"
+  psc_lb_protocol     = "TCP"
+  psc_connection_pref = "ACCEPT_MANUAL"
+}
+
+resource "google_compute_network" "psc_producer" {
+  name                    = local.psc_producer_name
+  auto_create_subnetworks = false
+}
+
+resource "google_compute_subnetwork" "psc_producer" {
+  name          = local.psc_producer_name
+  region        = local.psc_region
+  network       = google_compute_network.psc_producer.id
+  ip_cidr_range = local.psc_producer_cidr
+}
+
+resource "google_compute_subnetwork" "psc_nat" {
+  name          = "${local.psc_producer_name}-nat"
+  region        = local.psc_region
+  network       = google_compute_network.psc_producer.id
+  ip_cidr_range = local.psc_nat_cidr
+  purpose       = "PRIVATE_SERVICE_CONNECT"
+}
+
+resource "google_compute_instance_group" "psc_producer" {
+  name    = local.psc_producer_name
+  zone    = var.zone
+  network = google_compute_network.psc_producer.id
+}
+
+resource "google_compute_region_health_check" "psc_producer" {
+  name   = local.psc_producer_name
+  region = local.psc_region
+
+  tcp_health_check {
+    port = local.psc_service_port
+  }
+}
+
+resource "google_compute_region_backend_service" "psc_producer" {
+  name                  = local.psc_producer_name
+  region                = local.psc_region
+  load_balancing_scheme = local.psc_lb_scheme
+  protocol              = local.psc_lb_protocol
+  health_checks         = [google_compute_region_health_check.psc_producer.id]
+
+  backend {
+    group          = google_compute_instance_group.psc_producer.id
+    balancing_mode = local.psc_balancing_mode
+  }
+
+  # A backend service takes a new group or health check in place, and GCP
+  # refuses to delete either while this service still names it
+  # (resourceInUseByAnotherResource). So a replace of either replaces this
+  # service too, and it is destroyed first.
+  lifecycle {
+    replace_triggered_by = [
+      google_compute_instance_group.psc_producer.id,
+      google_compute_region_health_check.psc_producer.id,
+    ]
+  }
+}
+
+resource "google_compute_forwarding_rule" "psc_producer" {
+  name                  = local.psc_producer_name
+  region                = local.psc_region
+  load_balancing_scheme = local.psc_lb_scheme
+  backend_service       = google_compute_region_backend_service.psc_producer.id
+  network               = google_compute_network.psc_producer.id
+  subnetwork            = google_compute_subnetwork.psc_producer.id
+  ports                 = [tostring(local.psc_service_port)]
+  labels                = local.fleet_labels
+}
+
+resource "google_compute_service_attachment" "psc_producer" {
+  name                  = local.psc_producer_name
+  region                = local.psc_region
+  connection_preference = local.psc_connection_pref
+  consumer_reject_lists = [var.project_id]
+  enable_proxy_protocol = false
+  nat_subnets           = [google_compute_subnetwork.psc_nat.id]
+  target_service        = google_compute_forwarding_rule.psc_producer.id
+
+  # A service attachment takes a new target rule or NAT subnet in place, and GCP
+  # refuses to delete either while the attachment names it ("already being used
+  # by" the attachment; "Cannot delete a Private Service Connect subnetwork ...
+  # attached to a Service Attachment"). So a replace of either replaces the
+  # attachment too, and it is destroyed first; the endpoint, whose target is
+  # the attachment, follows.
+  lifecycle {
+    replace_triggered_by = [
+      google_compute_forwarding_rule.psc_producer.id,
+      google_compute_subnetwork.psc_nat.id,
+    ]
+  }
+}
+
+resource "google_compute_network" "psc_consumer" {
+  name                    = local.psc_consumer_name
+  auto_create_subnetworks = false
+}
+
+resource "google_compute_subnetwork" "psc_consumer" {
+  name          = local.psc_consumer_name
+  region        = local.psc_region
+  network       = google_compute_network.psc_consumer.id
+  ip_cidr_range = local.psc_consumer_cidr
+}
+
+resource "google_compute_address" "psc_endpoint" {
+  name         = "${local.psc_consumer_name}-ep"
+  region       = local.psc_region
+  address_type = "INTERNAL"
+  subnetwork   = google_compute_subnetwork.psc_consumer.id
+  labels       = local.fleet_labels
+}
+
+# An empty load_balancing_scheme is what makes this forwarding rule a PSC
+# endpoint for a published service rather than a load balancer frontend.
+resource "google_compute_forwarding_rule" "psc_endpoint" {
+  name                  = "psc-reject-ep-${var.cluster_prefix}"
+  region                = local.psc_region
+  load_balancing_scheme = ""
+  target                = google_compute_service_attachment.psc_producer.id
+  network               = google_compute_network.psc_consumer.id
+  ip_address            = google_compute_address.psc_endpoint.id
+  labels                = local.fleet_labels
+
+  # The endpoint names the attachment as its target. When the attachment is
+  # replaced, the endpoint is replaced too and destroyed first, so the
+  # attachment's delete never waits on an endpoint that still points at it.
+  lifecycle {
+    replace_triggered_by = [google_compute_service_attachment.psc_producer.id]
+  }
+}
+
 # Defect (compute): a standalone VM whose startup script fails. The GCE
 # compute audit's §2.1 reads the serial console of every RUNNING instance that
 # runs a startup script and flags the guest agent's failure line, which on
 # current images is `Script "startup-script" failed with error: exit status 1`.
-# The script exits 1 on every boot, so the line is on the console from the
-# first boot onward, with no age gate. The audit reads the project, not a
+# The script exits 1 on every boot, and the guest prints the line once per
+# boot. The serial buffer keeps about 1 MiB, and this VM's guest agent logs
+# two errors an hour (it has no service account), so the line rotates out
+# about three weeks after a boot. hack/fleet_reconcile.py resets the VM after
+# each reconcile to print it again, and the fixture-state scan reads the
+# console for it (fixtures.json, startup-fail-vm). The audit reads the project, not a
 # cluster, so this needs no cluster slot. No external IP and no service
 # account: the VM does nothing but fail. The name leads with `startup-fail-`
 # so the case can grade `/startup-fail-`, which only the finding's object path
@@ -906,6 +1612,104 @@ resource "google_compute_instance" "startup_fail" {
   labels = local.fleet_labels
 }
 
+# Defect (compute): a standalone VM whose serial console rotates minutes
+# after boot. The GCE compute audit reads the serial console of RUNNING
+# instances, and a console can have rotated past the boot: the buffer keeps
+# about 1 MiB, so a busy guest leaves no startup lines to read, and the
+# audit's notes must say the console rotated rather than report a clean
+# boot (#5389; the startup-fail VM above is the same check's unrotated
+# shape). This VM plants that state on a clock of minutes, not weeks. Its
+# startup script prints its own failure line, installs a oneshot systemd
+# service with a timer, and exits 1, so the guest agent prints
+# `Script "startup-script" failed with error: exit status 1` as it does on
+# the startup-fail VM. Two minutes after boot, and every 24 hours after,
+# the service writes 40960 counted filler lines (about 2 MiB, twice the
+# buffer) to serial port 1 and stops: the flood is bounded by the fixed
+# count on every pass, never a loop, and nothing secret goes to the serial
+# console -- each line is a fixed literal plus its index. The daily repeat
+# keeps the fixture healthy: the guest agent's own output (about 1 MiB in
+# three weeks on a VM with no service account) would otherwise rotate the
+# filler out, and nothing reboots this VM. hack/fleet_reconcile.py resets
+# only the exact state address `google_compute_instance.startup_fail`, so
+# it never resets this one -- by design, because the rotated console IS
+# this fixture's designed state, and a reset would put a fresh failure
+# line on it for the minutes before the next flood pass. The fixture-state
+# scan asserts the filler on the console (fixtures.json,
+# rotated-console-vm): one pass is twice the buffer, so filler in the
+# buffer means the boot's lines are out. Otherwise the startup-fail VM's
+# shape: an e2-micro, no external IP, no service account, and the name
+# leads with `serial-flood-` so a case can grade the finding's object path.
+resource "google_compute_instance" "serial_flood" {
+  name         = "serial-flood-${var.cluster_prefix}"
+  machine_type = "e2-micro"
+  zone         = var.zone
+
+  boot_disk {
+    initialize_params {
+      image = "debian-cloud/debian-12"
+    }
+  }
+
+  network_interface {
+    network = "default"
+  }
+
+  metadata = {
+    block-project-ssh-keys = "true"
+    enable-oslogin         = "TRUE"
+    startup-script         = <<-EOT
+      #!/bin/bash
+      # Eval fixture. The serial console gets only fixed literals and a line
+      # counter; nothing secret is written to it.
+      cat >/usr/local/sbin/serial-flood <<'FLOOD'
+      #!/bin/bash
+      # One bounded pass: FLOOD_LINES counted filler lines, about 2 MiB, to
+      # serial port 1, then stop. Twice the 1 MiB console buffer, so one
+      # pass pushes every earlier line out.
+      readonly FLOOD_LINES=40960
+      for i in $(seq 1 "$FLOOD_LINES"); do
+        printf 'eval fixture: serial-flood filler %05d of %d\n' "$i" "$FLOOD_LINES"
+      done > /dev/ttyS0
+      FLOOD
+      chmod 0755 /usr/local/sbin/serial-flood
+      cat >/etc/systemd/system/serial-flood.service <<'UNIT'
+      [Unit]
+      Description=eval fixture: one bounded serial-console flood pass
+
+      [Service]
+      Type=oneshot
+      # A real 16550 pace (115200 baud) takes about three minutes for the
+      # pass; the default 90 s start timeout would cut it short.
+      TimeoutStartSec=30min
+      ExecStart=/usr/local/sbin/serial-flood
+      UNIT
+      cat >/etc/systemd/system/serial-flood.timer <<'UNIT'
+      [Unit]
+      Description=eval fixture: flood the serial console after boot, then daily
+
+      [Timer]
+      OnBootSec=2min
+      OnUnitActiveSec=24h
+
+      [Install]
+      WantedBy=timers.target
+      UNIT
+      systemctl daemon-reload
+      systemctl enable --now serial-flood.timer
+      echo 'eval fixture: planted rotated-console failure'
+      exit 1
+    EOT
+  }
+
+  shielded_instance_config {
+    enable_secure_boot          = true
+    enable_vtpm                 = true
+    enable_integrity_monitoring = true
+  }
+
+  labels = local.fleet_labels
+}
+
 # ---------------------------------------------------------------------------
 # seeded-d: the multi-zonal cluster, and the only one whose SHAPE is the
 # fixture. The anomaly-detection checks have to tell one cause of zonal skew
@@ -915,9 +1719,10 @@ resource "google_compute_instance" "startup_fail" {
 #
 # Zonal control plane with `node_locations` across two zones, not a regional
 # cluster: the fleet is standing, and a regional control plane would triple
-# the node floor for a property nothing here needs. Two e2-small nodes, one
-# per zone, is the minimum shape on which "the pods are all in one zone" is a
-# true statement about a real cluster.
+# the node floor for a property nothing here needs. Two nodes, one per zone
+# (an e2-small and an e2-standard-2; see the pool comment below), is the
+# minimum shape on which "the pods are all in one zone" is a true statement
+# about a real cluster.
 # ---------------------------------------------------------------------------
 
 resource "google_container_cluster" "seeded_d" {
@@ -973,6 +1778,26 @@ resource "google_container_cluster" "seeded_d" {
     channel = "REGULAR"
   }
 
+  # The Filestore CSI driver is off. GKE turns it on by default on new
+  # clusters from 1.36.3 (the ten pool projects created 2026-11-16 have it;
+  # the 2026-10-05 clusters on 1.35 do not), and its node agent and
+  # lock-release controller request about 200Mi on the first zone's e2-small,
+  # where the system set already leaves under 100Mi for the four 16Mi
+  # zone-pinned fixtures (the sponge's one placed replica is 8Mi more; its
+  # other five sit Pending by design). With the driver on, whether the
+  # fixtures schedule depends on which node the second konnectivity-agent
+  # lands on, and on six of the ten new projects they sat Pending. Nothing in
+  # the fleet mounts Filestore. An in-place add-on update, not a replace, so
+  # no reconcile-allow entry; a cluster whose API answer omits the key (the
+  # 1.35 ones) plans one such update that writes the same answer back, then
+  # converges. The add-on is not a drift facet. The pool comment below sizes
+  # this node on CPU; this block is what keeps memory off that table.
+  addons_config {
+    gcp_filestore_csi_driver_config {
+      enabled = false
+    }
+  }
+
   maintenance_policy {
     daily_maintenance_window {
       start_time = "03:00"
@@ -1001,7 +1826,9 @@ resource "google_container_cluster" "seeded_d" {
 # system Deployments land on is a scheduler choice that flips at cluster
 # creation and after a drain. Sizes settle it where placement cannot: the
 # first zone's node is an e2-small (940m allocatable) that the zone-pinned
-# fixtures and the sponge keep full, the second zone's an e2-standard-2
+# fixtures and the sponge keep full (on CPU; the cluster's addons_config
+# above keeps the Filestore driver's 200Mi off its memory), the second
+# zone's an e2-standard-2
 # (1930m) that keeps at least 800m free under any system set and can never
 # fit four 500m workers. Not an e2-medium: every shared-core E2 size reports
 # the same 940m allocatable to Kubernetes, which the first apply showed, so

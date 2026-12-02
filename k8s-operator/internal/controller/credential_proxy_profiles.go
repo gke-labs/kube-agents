@@ -83,7 +83,8 @@ type credentialProxyProfileIdentity struct {
 }
 
 // credentialProxyProfileConfig is what the broker's profile role is rendered
-// from. The zero value renders nothing.
+// from, and kube-proxy's task credential gate (kube_proxy_profiles.go): one
+// reading a pass feeds both. The zero value renders nothing.
 type credentialProxyProfileConfig struct {
 	// TaskSigningPublic is the task-signing public key (C...).
 	TaskSigningPublic string
@@ -93,6 +94,22 @@ type credentialProxyProfileConfig struct {
 	MaxLifetime corev1.EnvVar
 	// Identities are the profile worker ServiceAccounts, in map order.
 	Identities []credentialProxyProfileIdentity
+	// SessionSigningPublic is the session-signing public key (C...), for the
+	// broker's session role (credentialProxySessionSigningEnv); empty where
+	// the broker confers no session role. Not part of the profile role, and
+	// kube-proxy's gate never renders it: read here so one pass's reading
+	// feeds the broker both keys.
+	SessionSigningPublic string
+}
+
+// credentialProxyProfileRead is one pass's reading of the profile
+// configuration (credentialProxyProfileConfigFor), for kube-proxy and then the
+// broker. A failed reading stops the pass at the broker, where it always has;
+// kube-proxy and the shell sandbox before it reconcile regardless
+// (kubeProxyGateEnvFor).
+type credentialProxyProfileRead struct {
+	config credentialProxyProfileConfig
+	err    error
 }
 
 // enabled reports whether there is a profile caller to confer the role on.
@@ -196,10 +213,10 @@ func withCredentialProxyProfilePeer(np *networkingv1.NetworkPolicy, agent *agent
 // The broker renders before reconcileA2A, so this ensures the signing key
 // itself; ensureA2ATaskSigningKeySecret creates it once and is a read after.
 func (r *PlatformAgentReconciler) credentialProxyProfileConfigFor(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (credentialProxyProfileConfig, error) {
-	if !a2aStackRendering(agent) || r.agentProfilesUnreadable {
+	if r.agentProfilesUnreadable {
 		return credentialProxyProfileConfig{}, nil
 	}
-	profiles, err := boundAgentProfiles(ctx, r.Client, agent)
+	profiles, err := boundAgentProfiles(ctx, r.Client, agent, r.tiersUnreadable)
 	if err != nil {
 		return credentialProxyProfileConfig{}, fmt.Errorf("failed to list AgentProfiles for the credential proxy: %w", err)
 	}

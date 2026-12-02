@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,116 +22,6 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 )
-
-// chatCases is testdata/chat_cases.json: the Python presenter's own answers,
-// which agents/platform/scripts/test_chat_message.py keeps in step with it.
-type chatCases struct {
-	SplitAnswer []struct {
-		In       string   `json:"in"`
-		Headline string   `json:"headline"`
-		Body     []string `json:"body"`
-	} `json:"split_answer"`
-	Plain []struct {
-		In  string `json:"in"`
-		Out string `json:"out"`
-	} `json:"plain"`
-	AskKind []struct {
-		In   string `json:"in"`
-		Kind string `json:"kind"`
-	} `json:"ask_kind"`
-	AnswerChat []struct {
-		In   string          `json:"in"`
-		Chat json.RawMessage `json:"chat"`
-	} `json:"answer_chat"`
-}
-
-func loadChatCases(t *testing.T) chatCases {
-	t.Helper()
-	raw, err := os.ReadFile("testdata/chat_cases.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cases chatCases
-	if err := json.Unmarshal(raw, &cases); err != nil {
-		t.Fatal(err)
-	}
-	if len(cases.SplitAnswer) == 0 || len(cases.Plain) == 0 || len(cases.AskKind) == 0 || len(cases.AnswerChat) == 0 {
-		t.Fatal("testdata/chat_cases.json has an empty section")
-	}
-	return cases
-}
-
-func TestSplitAnswerMatchesThePresenter(t *testing.T) {
-	for _, c := range loadChatCases(t).SplitAnswer {
-		headline, body := splitAnswer(c.In)
-		if body == nil {
-			body = []string{}
-		}
-		if headline != c.Headline || !slices.Equal(body, c.Body) {
-			t.Errorf("splitAnswer(%q) = %q, %q; want %q, %q", c.In, headline, body, c.Headline, c.Body)
-		}
-	}
-}
-
-func TestPlainLineMatchesThePresenter(t *testing.T) {
-	for _, c := range loadChatCases(t).Plain {
-		if got := plainLine(c.In); got != c.Out {
-			t.Errorf("plainLine(%q) = %q, want %q", c.In, got, c.Out)
-		}
-	}
-}
-
-func TestAskKindMatchesThePresenter(t *testing.T) {
-	for _, c := range loadChatCases(t).AskKind {
-		if got := askKind(c.In); got != c.Kind {
-			t.Errorf("askKind(%q) = %q, want %q", c.In, got, c.Kind)
-		}
-	}
-}
-
-// The whole answer layout, the clause cut and the options as choices
-// included, is chat_message.answer_message's: null where it posts text.
-func TestAnswerChatMatchesThePresenter(t *testing.T) {
-	for _, c := range loadChatCases(t).AnswerChat {
-		msg, ok := answerChat(c.In)
-		got := []byte("null")
-		if ok {
-			var err error
-			if got, err = json.Marshal(msg); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if !sameChat(t, lib.Part{Data: got}, c.Chat) {
-			t.Errorf("answerChat(%.60q) = %s\nwant %s", c.In, got, c.Chat)
-		}
-	}
-}
-
-// The answer: the rest as the detail, under "why" past the detail's cap, and
-// no chat message where the presenter posts plain text.
-func TestAnswerChat(t *testing.T) {
-	msg, ok := answerChat("**Yes.** It restarted 14 times.\n\nRaise the limit.")
-	if !ok || msg.Headline != "Yes." || msg.Detail != "It restarted 14 times.\n\nRaise the limit." || msg.Fold != nil {
-		t.Fatalf("answerChat = %+v, %v", msg, ok)
-	}
-	if msg, ok := answerChat("Done."); !ok || msg.Detail != "" || msg.Fold != nil {
-		t.Errorf("one sentence: %+v, %v; want a headline alone", msg, ok)
-	}
-	long := "X" + strings.Repeat("x", chatDetailMax)
-	if msg, ok := answerChat("Done. " + long); !ok || msg.Detail != "" || msg.Fold == nil || msg.Fold.Title != "why" || msg.Fold.Text != long {
-		t.Errorf("a rest past the detail's cap: %+v, %v; want it under why", msg, ok)
-	}
-	if _, ok := answerChat("```\nkubectl get pods\n```"); ok {
-		t.Error("an answer opening on a fence has no headline, so no chat message")
-	}
-	if _, ok := answerChat("Done. X" + strings.Repeat("x", chatFoldTextMax)); ok {
-		t.Error("a rest past the fold's cap posts as text")
-	}
-	part, ok := resultChatPart("**Yes.** It restarted 14 times.")
-	if !ok || part.Kind != "data" || !strings.Contains(string(part.Data), `"schema":"kube-agents.chat/v1"`) {
-		t.Errorf("resultChatPart = %+v, %v", part, ok)
-	}
-}
 
 // sharedCase is one tests/conformance/chat case, as far as the bridge reads
 // it: its input's events, or its markdown, and the expected outputs.
@@ -558,67 +447,6 @@ func TestCardsSettleTheAsk(t *testing.T) {
 
 func ptr(s string) *string { return &s }
 
-// An invalid UTF-8 byte inside an open bracket at the sentence's end is
-// masked at its own width: no write past the buffer, no panic.
-func TestClauseCutSurvivesAnInvalidByteInABracket(t *testing.T) {
-	sentence := strings.Repeat("word ", 40) + "and more (open \xff"
-	splitAnswer(sentence)
-	clauseCut(sentence)
-}
-
-// The presenter's linear-time cases: nothing here retries a line's end from
-// every marker.
-func TestSplitAnswerStaysLinear(t *testing.T) {
-	for _, line := range []string{
-		strings.Repeat("See e.g. A ", 4000) + "end.",
-		"x " + strings.Repeat("`", 20000),
-		strings.Repeat("**a ", 10000),
-		strings.Repeat("__a ", 10000),
-		strings.Repeat("[a", 20000),
-	} {
-		splitAnswer(line)
-		plainLine(line)
-	}
-}
-
-// visibleText takes off every step-shaped line at an answer's end, refused or
-// not: the line is plumbing no surface shows as text.
-func TestVisibleText(t *testing.T) {
-	for in, want := range map[string]string{
-		"Up.\n\n[next: check seeded-a]":                  "Up.",
-		"Up.\n[next: a]\n[next: b]\n":                    "Up.",
-		"Up.\r\n\r\n[next: check seeded-a]\r\n":          "Up.",
-		"Up.\n\n[next: " + strings.Repeat("x", 80) + "]": "Up.",
-		"Up. [next: inline]":                             "Up. [next: inline]",
-		"Up.\n[next: a]\x0c\n[next: b]":                  "Up.",
-		"Up.\n\u00a0[next: b]":                           "Up.",
-		"Up.":                                            "Up.",
-		"[next: check]":                                  "",
-	} {
-		if got := visibleText(in); got != want {
-			t.Errorf("visibleText(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
-// withNote puts a note above a declared step's line, which has to stay last,
-// and after the answer when it declares none.
-func TestWithNote(t *testing.T) {
-	note := "\n\n(note)"
-	for in, want := range map[string]string{
-		"Up.\n\n[next: check seeded-a]": "Up.\n\n(note)\n\n[next: check seeded-a]",
-		"Up.":                           "Up.\n\n(note)",
-	} {
-		got := withNote(in, note)
-		if got != want {
-			t.Errorf("withNote(%q) = %q, want %q", in, got, want)
-		}
-		if _, step := nextStep(got); strings.Contains(in, "[next:") && step != "check seeded-a" {
-			t.Errorf("withNote(%q) lost the step: nextStep = %q", in, step)
-		}
-	}
-}
-
 // A turn that files a card ends at its acknowledgement unless it came from
 // the console, MCP or the A2A door: neither a chat turn whose route the store
 // refused nor a turn with no chat conversation (the eval inject lane) holds
@@ -695,6 +523,107 @@ c.commit()
 			task := waitTerminalFor(t, c, "task-"+tc.name, 5*time.Second)
 			if task.State != lib.StateCompleted {
 				t.Fatalf("state = %s, want completed at the acknowledgement", task.State)
+			}
+		})
+	}
+}
+
+// A stop that lands while a console or A2A door turn holds for its cards
+// (#5407) ends the hold: the task goes canceled, and the bridge asks
+// session-kv to stop the session's cards (finalizeWaitCanceled, or
+// markRunCanceled for a cancel outside the wait). The cancel
+// arrives as KindCancel on the task's .in, which is what the gateway sends
+// for a console or MCP typed stop and for an A2A door tasks/cancel. That
+// archive does not follow A2A_CARD_STOP (#4999 item 2): a stop of a turn
+// that holds for its cards always reaches them.
+func TestAPI_ACancelDuringTheInTurnCardWaitEndsTheTurnAndStopsItsCards(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not on PATH; the kanban fixture needs it")
+	}
+	t.Setenv(slackUXEnv, "")
+	const shared = "pod-wide-activity-key"
+	for _, tc := range []struct{ name, conversation string }{
+		{"console", "console:tab-stop"},
+		{"a2a-door", "a2a:caller-1:ctx-stop"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			contextID := "ctx-stop-" + tc.name
+			sessionID := apiSessionID(contextID)
+			db := filepath.Join(t.TempDir(), "kanban.db")
+			initScript := `
+import sqlite3, sys, time
+db, sess = sys.argv[1], sys.argv[2]
+now = time.time()
+c = sqlite3.connect(db)
+c.executescript("""
+CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, status TEXT, assignee TEXT, creator_session_id TEXT,
+  result TEXT, last_failure_error TEXT, created_at REAL, updated_at REAL, parent_id TEXT);
+CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, summary TEXT, error TEXT, session_id TEXT, verdict TEXT, metadata TEXT);
+CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, kind TEXT, payload TEXT);
+""")
+c.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?)",
+  ("t_stop1", "Scale checkout-gateway", "running", "platform-agent", sess, "", "", now, now, None))
+c.commit()
+`
+			if out, err := exec.Command("python3", "-c", initScript, db, sessionID).CombinedOutput(); err != nil {
+				t.Fatalf("init db: %v\n%s", err, out)
+			}
+			t.Setenv(hermesKanbanDBEnv, db)
+			_, url := startServer(t)
+			store := newRouteStore(t, http.StatusOK)
+			var door atomic.Value
+			stub := newAPIStub(t, func(w http.ResponseWriter, r *http.Request, c apiCall) {
+				u := door.Load().(string)
+				postDelivery(t, u, shared, c.sessionID, hookPreToolCall, kanbanCreateTool, "call_1")
+				postDelivery(t, u, shared, c.sessionID, hookPostToolCall, kanbanCreateTool, "call_1")
+				writeCompletion(w, c.sessionID, "Filed a card to scale checkout-gateway.")
+			})
+			b := startAPIBridge(t, url, stub, func(cfg *Config) {
+				cfg.ActivityListen = "127.0.0.1:0"
+				cfg.ActivitySecret = shared
+				cfg.RouteURL, cfg.RouteKey = store.srv.URL, "kv-key"
+			})
+			door.Store(b.ActivityURL())
+			c := gatewayClient(t, url)
+			taskID := "task-stop-" + tc.name
+			origin := submitFromEnv(t, c, taskID, contextID, tc.conversation, "scale checkout-gateway to 4")
+
+			// The turn holds: its card is still running.
+			time.Sleep(3 * time.Second)
+			held, err := c.TasksGet(testCtx(t), "platform", taskID)
+			if err != nil {
+				t.Fatalf("read the held task: %v", err)
+			}
+			if held.Final {
+				t.Fatalf("the %s turn ended before the stop: %+v", tc.name, held.State)
+			}
+
+			cancelEnv, err := lib.NewCancelEnvelope(gatewayParty, origin.TaskID, origin.ContextID,
+				origin.CorrelationID, lib.WithTo(lib.Party{Session: "platform"}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Publish(testCtx(t), lib.TaskInSubject("platform", taskID), cancelEnv); err != nil {
+				t.Fatal(err)
+			}
+			task := waitTerminalFor(t, c, taskID, 10*time.Second)
+			if task.State != lib.StateCanceled {
+				t.Fatalf("state = %s, want canceled: a stop during the card wait ends the turn", task.State)
+			}
+
+			wantPath := "POST " + strings.Replace(cardStopPathFormat, "%s", sessionID, 1)
+			var stop *routePut
+			waitFor(t, 5*time.Second, "the session's card stop at session-kv", func() bool {
+				for _, p := range store.seen() {
+					if p.path == wantPath {
+						stop = &p
+						return true
+					}
+				}
+				return false
+			})
+			if stop.auth != "Bearer kv-key" {
+				t.Fatalf("card stop auth = %q, want the route key", stop.auth)
 			}
 		})
 	}

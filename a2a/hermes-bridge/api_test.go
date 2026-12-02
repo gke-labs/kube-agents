@@ -123,6 +123,13 @@ func startAPIBridge(t *testing.T, url string, stub *apiStub, mutate func(*Config
 	return startAPIBridgeReaching(t, url, stub, mutate, func(net.Addr) bool { return true })
 }
 
+// absentAPIURL is the chat-completions URL of a server that is not there: a
+// held address, so nothing else can answer at it while the test runs.
+func absentAPIURL(t *testing.T) string {
+	t.Helper()
+	return "http://" + freeLoopbackAddr(t) + "/v1/chat/completions"
+}
+
 // startAPIBridgeReaching is startAPIBridge with the hook-reach check given.
 // It is set before the bridge starts and restored at cleanup, because the
 // bridge's goroutines read it.
@@ -501,9 +508,10 @@ func TestAPI_FailuresAreNamed(t *testing.T) {
 // once the connect retry gives up on it.
 func TestAPI_UnreachableServerIsNamed(t *testing.T) {
 	_, url := startServer(t)
-	stub := newAPIStub(t, nil)
-	stub.srv.Close()
-	startAPIBridge(t, url, stub, func(cfg *Config) { cfg.APIConnectRetry = 1500 * time.Millisecond })
+	startAPIBridge(t, url, newAPIStub(t, nil), func(cfg *Config) {
+		cfg.APIURL = absentAPIURL(t)
+		cfg.APIConnectRetry = 1500 * time.Millisecond
+	})
 	c := gatewayClient(t, url)
 	submitIn(t, c, "task-nobody", "ctx-nobody", "anyone there")
 	task := waitTerminal(t, c, "task-nobody")
@@ -517,9 +525,8 @@ func TestAPI_UnreachableServerIsNamed(t *testing.T) {
 // turn that ran out of time.
 func TestAPI_DeadlineWhileTheServerIsAbsentIsUnreachable(t *testing.T) {
 	_, url := startServer(t)
-	stub := newAPIStub(t, nil)
-	stub.srv.Close()
-	startAPIBridge(t, url, stub, func(cfg *Config) {
+	startAPIBridge(t, url, newAPIStub(t, nil), func(cfg *Config) {
+		cfg.APIURL = absentAPIURL(t)
 		cfg.APIConnectRetry = time.Minute
 		cfg.TaskDeadline = 2 * time.Second
 	})
@@ -845,12 +852,8 @@ func TestChildManagedScope_DropsThePodWideDoorEntry(t *testing.T) {
 // answers the task as if it had been there all along.
 func TestAPI_AServerThatStartsLateStillAnswers(t *testing.T) {
 	_, url := startServer(t)
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := l.Addr().String()
-	l.Close()
+	held := holdLoopbackAddr(t)
+	addr := held.addr
 	stub := &apiStub{}
 	stub.srv = httptest.NewUnstartedServer(http.HandlerFunc(stub.serve))
 	cfg := Config{
@@ -862,9 +865,12 @@ func TestAPI_AServerThatStartsLateStillAnswers(t *testing.T) {
 	c := gatewayClient(t, url)
 	submitIn(t, c, "task-early", "ctx-early", "are you up")
 	time.Sleep(1500 * time.Millisecond)
-	late, err := net.Listen("tcp", addr)
+	late, err := held.listen()
 	if err != nil {
-		t.Skipf("the port was taken in between: %v", err)
+		if !heldAddrIsExclusive {
+			t.Skipf("the port was taken in between: %v", err)
+		}
+		t.Fatalf("listen on the held address: %v", err)
 	}
 	stub.srv.Listener = late
 	stub.srv.Start()
@@ -1189,7 +1195,7 @@ func TestAPI_FollowUpTurnDoesNotSendAfterTheTaskStops(t *testing.T) {
 			}
 			tc.prepare(run)
 			defer b.closing.Store(false)
-			if _, ok := b.apiTurn(run, tc.ctx, "a2a-ctx-"+taskID, "next", steer, 2, "turn 1's answer"); ok {
+			if _, ok := b.apiTurn(run, tc.ctx, "a2a-ctx-"+taskID, "next", steer, 2, "turn 1's answer", apiTurnKey(run.origin.TaskID, steer)); ok {
 				t.Fatal("a follow-up turn answered after the task stopped")
 			}
 			if n := len(stub.seen()); n != 0 {
@@ -1224,7 +1230,7 @@ func TestAPI_FollowUpTurnDoesNotSendAfterTheTaskStops(t *testing.T) {
 	// Control: with nothing stopping it, the same call sends the turn under
 	// the follow-up's key, and the follow-up leaves the queue.
 	run, steer := idleRun(t, b, "task-api-nosend-control")
-	text, ok := b.apiTurn(run, context.Background(), "a2a-ctx-control", "next", steer, 2, "turn 1's answer")
+	text, ok := b.apiTurn(run, context.Background(), "a2a-ctx-control", "next", steer, 2, "turn 1's answer", apiTurnKey(run.origin.TaskID, steer))
 	if !ok || text != "answer to next" {
 		t.Fatalf("control: ok %v text %q", ok, text)
 	}
@@ -1894,7 +1900,7 @@ func TestAPI_CancelBetweenTurnsStaysCanceledWhenTheResultCopyFails(t *testing.T)
 		t.Fatalf("nextSteer = %v, want the queued follow-up", got)
 	}
 	run.canceled.Store(true)
-	if _, ok := b.apiTurn(run, context.Background(), "a2a-ctx-copyfail", "next", steer, 2, "turn 1's answer"); ok {
+	if _, ok := b.apiTurn(run, context.Background(), "a2a-ctx-copyfail", "next", steer, 2, "turn 1's answer", apiTurnKey(run.origin.TaskID, steer)); ok {
 		t.Fatal("a follow-up turn answered after the cancel")
 	}
 	if final := terminal("task-api-copyfail"); final.Status.State != lib.StateCanceled ||

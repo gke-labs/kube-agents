@@ -100,6 +100,10 @@ ARG KUBECTL_VERSION=1.35.10
 ARG KUBECTL_SHA256_AMD64=c49a28f1f4efc4d475ed05f47f2ce8e563bf7bef69ed77fe1b924ea6d83b6327
 ARG KUBECTL_SHA256_ARM64=283f1be6a46b3695b625e25030106b8ffe18bd0d3a900f5b65c259ca407f04f5
 COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
+# The wrapper below asks this first, and starts Python only when the context is not registered yet.
+# It then unsets the session pod's admission settings (session-kubectl.sh), so a sandbox session
+# keeps the sandbox's state directory, guard and refusals.
+COPY --chmod=0755 deploy/sandbox/kubectl_context_registered.sh /usr/local/libexec/kubectl-context-registered
 RUN ARCH=$(dpkg --print-architecture) && \
     case "${ARCH}" in \
       amd64) KUBECTL_SHA256="${KUBECTL_SHA256_AMD64}" ;; \
@@ -119,11 +123,12 @@ RUN ARCH=$(dpkg --print-architecture) && \
       'if [ -n "${KUBE_PROXY_URL:-}" ]; then' \
       '  case " $* " in' \
       '  *" --context"*)' \
-      '    PYTHONDONTWRITEBYTECODE=1 python3 -I /opt/defaults/scripts/credential_proxy_client.py --ensure-kubectl-context "$@" 2>/dev/null || true' \
+      '    /usr/local/libexec/kubectl-context-registered "$@" 2>/dev/null || PYTHONDONTWRITEBYTECODE=1 python3 -I /opt/defaults/scripts/credential_proxy_client.py --ensure-kubectl-context "$@" 2>/dev/null || true' \
       '    ;;' \
       '  esac' \
       'fi' \
-      'exec /usr/local/libexec/kubectl "$@"' \
+      'unset KUBECTL_ADMIT_RUN_DIR KUBECTL_ADMIT_GUARD_PATH KUBECTL_ADMIT_ON_BUSY' \
+      'exec python3 -I /usr/local/libexec/kubectl-admit "$@"' \
       >/usr/local/bin/kubectl && \
     chmod 0755 /usr/local/bin/kubectl && \
     curl -sSLf --retry 5 --retry-all-errors -o /tmp/helm.tar.gz "https://get.helm.sh/helm-v3.15.2-linux-${ARCH}.tar.gz" && \
@@ -133,7 +138,14 @@ RUN ARCH=$(dpkg --print-architecture) && \
 
 # leeway, for GKE capacity, spot, and zonal topology-skew diagnostics. It holds
 # no credentials of its own; inside the sandbox session `CREDENTIAL_PROXY_URL`
-# is set (`pkg/clusters/broker.go`: `BrokerFromEnv` sets `ShellMode: true`), so
+# is set, and since v0.1.8 that alone means native `client-go`.
+# `BrokerFromEnv` (`pkg/clusters/broker.go`) sets `ShellMode: true` when
+# `LEEWAY_CREDENTIAL_PROXY_MODE=kubectl`, or, with `kubectl` on `PATH`, when it
+# finds a kube-agents sandbox marker; this image carries several
+# (`KUBE_PROXY_URL` in the session, `/opt/credential-proxy/bin` on `PATH`,
+# `/opt/credential-proxy/libexec/credential-proxy-exec`,
+# `/usr/local/libexec/kubectl-admit`), so renaming one does not flip it, and
+# deploy/sandbox/smoke-test.sh fails if none is left. In ShellMode
 # `leeway report` (`v0.1.3+`) leaves `Cluster.Config = nil` and
 # `fetchViaKubectl` (`pkg/report/collector.go`) shells out to the sandbox's
 # stock `kubectl` on `PATH` (`/usr/local/bin/kubectl`, which reaches
@@ -142,9 +154,9 @@ RUN ARCH=$(dpkg --print-architecture) && \
 # Pinned and checked against the release's SHA256SUMS, per architecture; a
 # version bump moves the hashes and the `leeway version` check in
 # deploy/sandbox/smoke-test.sh with it.
-ARG LEEWAY_VERSION=0.1.5
-ARG LEEWAY_SHA256_AMD64=f241671cf5a6e6b642fda5238b31ea3283e8dcb7aa6b9782358f268515e71d8a
-ARG LEEWAY_SHA256_ARM64=6282ea89eeb9af23a50ac4f9f06bcf135206ff93f3beda9efa96cf94144ccc5c
+ARG LEEWAY_VERSION=0.1.9
+ARG LEEWAY_SHA256_AMD64=ad897d43404d88273d41a8bcf81a63a05b654a596550961f11f356a1e5c2318f
+ARG LEEWAY_SHA256_ARM64=7b4148fb91ee3b091cbd9b697fc1104f822cb2b4f25b43a86e7c9528098d8d28
 RUN ARCH=$(dpkg --print-architecture) && \
     case "${ARCH}" in \
       amd64) LEEWAY_SHA256="${LEEWAY_SHA256_AMD64}" ;; \
@@ -497,7 +509,20 @@ RUN groupadd --gid 1001 hermes && \
 # these wrappers resolve, run, and report "credential proxy unavailable" — which
 # is the honest answer, and a much better one than a kubectl that is silently
 # absent.
-COPY --chmod=0755 agents/platform/scripts/credential_proxy_client.py /usr/local/bin/credential-proxy-exec
+#
+# credential-proxy-exec is a launcher that imports the client as a module, so
+# Python loads the client from bytecode compiled here and does not compile its
+# source at every brokered call. `unchecked-hash` bytecode is loaded without a
+# look at the source, and PYTHONDONTWRITEBYTECODE=1 does not stop compileall
+# from writing it. No `-o`, as for the standard library above. An edit of the
+# module in a running container has no effect until it is compiled again.
+# /opt/defaults/scripts keeps its own copy, with no bytecode beside it.
+COPY --chmod=0755 deploy/shared/credential-proxy-exec.py /opt/credential-proxy/libexec/credential-proxy-exec
+COPY --chmod=0644 agents/platform/scripts/credential_proxy_client.py /opt/credential-proxy/libexec/credential_proxy_client.py
+RUN python3 -m compileall -q --invalidation-mode unchecked-hash /opt/credential-proxy/libexec/credential_proxy_client.py && \
+    ln -s /opt/credential-proxy/libexec/credential-proxy-exec /usr/local/bin/credential-proxy-exec && \
+    python3 -v /usr/local/bin/credential-proxy-exec --help 2>&1 | \
+        grep "code object from '/opt/credential-proxy/libexec/__pycache__/credential_proxy_client\.cpython-[0-9]*\.pyc'" >/dev/null
 COPY --chmod=0755 deploy/shared/credential-proxy-path.sh /etc/profile.d/credential-proxy-path.sh
 COPY --chmod=0644 deploy/sandbox/sshd_config /etc/ssh/sshd_config
 COPY --chmod=0755 deploy/sandbox/entrypoint.sh /usr/local/bin/sandbox-entrypoint
@@ -505,6 +530,27 @@ COPY --chmod=0755 deploy/sandbox/entrypoint.sh /usr/local/bin/sandbox-entrypoint
 # 0755: the model can run it and cannot rewrite it, which is the point, since
 # sshd runs it for every session that account opens.
 COPY --chmod=0755 deploy/sandbox/session-command.sh /usr/local/bin/sandbox-session-command
+# Started by the entrypoint as root before sshd: it stops the largest session
+# process when the container nears its memory limit, so one oversized command
+# fails instead of the container being OOMKilled with every session in it.
+# Root-owned under libexec, so a session can neither rewrite nor stop it.
+COPY --chmod=0755 deploy/sandbox/shell-memory-guard.py /usr/local/libexec/shell-memory-guard
+# The kubectl admission /usr/local/bin/kubectl execs: it charges a large `get` the
+# peak the cost table lists for it and refuses one the shell cannot hold, before
+# it starts. The table is profiled ahead of time
+# (.agents/skills/update-kubectl-cost-table); nothing is estimated at run time.
+COPY --chmod=0755 deploy/sandbox/kubectl-admit.py /usr/local/libexec/kubectl-admit
+# The table's directory first, so it's 0755: a COPY --chmod creates every
+# missing directory on its destination path with the file's mode (BuildKit's
+# fsutil MkdirAll), and under buildx, which publishes the images, that left
+# /usr/local/share/kube-agents 0644. The agent user couldn't read the table, and
+# the admission fails open on a table it can't read. A directory that exists
+# keeps its mode; the RUN after the table checks it as that user.
+RUN mkdir -p /usr/local/share/kube-agents
+COPY --chmod=0644 deploy/sandbox/kubectl-costs.json /usr/local/share/kube-agents/kubectl-costs.json
+# Root reads through any mode, so only a read as the agent's login sees a table
+# that login can't read.
+RUN su agent -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json'
 
 # What the agent's shell actually reads and runs, staged at /opt/defaults for the
 # entrypoint to copy onto the volume (step 1a). Same two-part arrangement as the
@@ -582,28 +628,60 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          the only way out of this container that carries a
 #                          credential. Imported by vcs_client, and through it by
 #                          every verb. The same file is also COPYed to
-#                          /usr/local/bin/credential-proxy-exec above, as the
-#                          kubectl/gcloud shim; that copy is not importable by
-#                          module name, so it is staged here as well
+#                          /opt/credential-proxy/libexec above, for the
+#                          kubectl/gcloud shim's launcher; that folder is not
+#                          on these scripts' module path, so it is staged here
+#                          as well
+#   command_policy.py      the kubectl write classifier credential_proxy_client
+#                          imports for --record-kubectl-write-attempt (the worker
+#                          image's session kubectl wrapper runs it; nothing here
+#                          does). Shipped beside the client so the client's
+#                          imports resolve to root-owned code; pure stdlib
 #   credential_shapes.py   the token shapes the feedback gate refuses and the broker
 #                          redacts before logging: one list, imported by
-#                          feedback_broker here and by credential_proxy off-pod
+#                          feedback_broker and submit_suggestion here and by
+#                          credential_proxy off-pod
 #   feedback_broker.py     the constants the kube-agents-feedback client reads (the
 #                          route, the statuses, the fallback links, the payload's
 #                          normalisation); the same module's broker half files the
 #                          form from the broker pod, which is the side with egress
+#   feedback_summary.py    the usage summary's collect, render and audit, imported
+#                          by the same client for its `summary` subcommand: the
+#                          resource read goes through the kubectl shim, and the
+#                          in-pod sources are left off (exec is a write verb to
+#                          the broker's command policy)
 #   fleet_scope_args.py    the flags (`--scope-projects`, `--scope-unread`,
-#                          `--scope-exclude-clusters`) the
+#                          `--scope-exclude-clusters`, `--scope-network-hosts`) the
 #                          fleet-audit collectors take the install's declared scope
 #                          by. The scope's snapshot sits on the agent pod's data
 #                          volume, which this container does not share, so the agent
 #                          reads it through the platform MCP server's fleet_scope tool
 #                          and passes the flags on; this module parses them
+#   kubeagents_switches.py the earned-autonomy switches' one reader: the root-owned
+#                          files entrypoint.sh writes, then the session's variables
+#   automation_rules.py    checks a GitOps checkout's .kube-agents/automation.yaml,
+#                          the checkouts being here; imports kubeagents_switches
+#   post_merge_stepdown.py opens the revert and the rules-file pull request for an
+#                          auto-merged fix still broken after merge; imports
+#                          automation_rules, kubeagents_switches and vcs_client
+#   automerge_switch.py    the autonomy dial's per-kind switch: the rules-file pull
+#                          request that turns auto-merge on or off for a kind of
+#                          fix in one repository; imports automation_rules,
+#                          post_merge_stepdown, kubeagents_switches and vcs_client
+#   post_merge_offer.py    opens the draft rules-file pull request that offers
+#                          auto-merge for a kind of fix; imports post_merge_stepdown,
+#                          repo_ref and clean_merges, whose thresholds it states
+#   clean_merges.py        the clean-merge threshold; imports repo_ref
 #   broker_admission.py    how wide the fleet-audit collectors sweep: it reads what
 #                          the broker admits at once (GET /v1/exec/admission)
 #                          through credential_proxy_client and sizes their pools
 #                          from it, falling back to four. Every sweep collector
 #                          imports it at load
+#   logging_reads.py       a `gcloud logging read` through the broker's Cloud API
+#                          relay (credential_proxy_client.ApiSession), for the
+#                          stockout collector, the GCE compute collector and the
+#                          readiness report's audit-log rules; when the relay does
+#                          not answer, they run gcloud
 #   vcs_client.py          the client half of the verb surface: it composes a
 #                          request, sends it over the line above, and raises on a
 #                          refusal. `vcs.py`, `forge.py`, submit-suggestion,
@@ -660,6 +738,18 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          schema it validates against. Its sqlite3 functions
 #                          take a connection the caller opens, and nothing here
 #                          opens one
+#   machine_family_preflight.py  read-only GKE node-pool machine-family migration
+#                          pre-flight validator (n1/e2/n2/n2d/c3/n4/c4 -> n2,
+#                          n2d, n4, c3, c4) for gke-compute-classes,
+#                          gcp-config-connector and gcp-terraform (#5733)
+#   runbook_lookup.py      read-only OKF v0.2 team runbook lookup across
+#                          configured managed and context repositories via
+#                          vcs_client.snapshot (or local --repo), shared by
+#                          Platform and Cluster Agents (#5044)
+#   cloud_billing_pricing.py  read-only Cloud Billing Catalog SKU list-price
+#                          comparison helper (VM families, GKE tiers, Standard
+#                          vs. Autopilot) for gke-cost-analysis,
+#                          gke-cost-optimization and gke-rightsizing-checks (#5735)
 #
 # agents/platform/scripts/test_sandbox_delivery.py holds this list to the agents'
 # instructions: a skill that starts calling a shared script the sandbox does not
@@ -681,11 +771,21 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/gitops_workspace.py \
      agents/platform/scripts/gitops_preflight.py \
      agents/platform/scripts/credential_proxy_client.py \
+     agents/platform/scripts/command_policy.py \
      agents/platform/scripts/credential_shapes.py \
      agents/platform/scripts/feedback_broker.py \
+     agents/platform/scripts/feedback_summary.py \
      agents/platform/scripts/fleet_scope_args.py \
+     agents/platform/scripts/kubeagents_switches.py \
+     agents/platform/scripts/automation_rules.py \
+     agents/platform/scripts/post_merge_stepdown.py \
+     agents/platform/scripts/automerge_blockers.py \
+     agents/platform/scripts/automerge_switch.py \
+     agents/platform/scripts/post_merge_offer.py \
+     agents/platform/scripts/clean_merges.py \
      agents/platform/scripts/collector_run.py \
      agents/platform/scripts/broker_admission.py \
+     agents/platform/scripts/logging_reads.py \
      agents/platform/scripts/vcs_client.py \
      agents/platform/scripts/workspace_paths.py \
      agents/platform/scripts/gke_endpoint.py \
@@ -700,7 +800,14 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/inventory_findings.py \
      agents/platform/scripts/findings_queue.py \
      agents/platform/scripts/untrusted_text.py \
+     agents/platform/scripts/machine_family_preflight.py \
+     agents/platform/scripts/runbook_lookup.py \
+     agents/platform/scripts/cloud_billing_pricing.py \
      /opt/defaults/scripts/
+# automation_rules.py reads the kinds of fix from the fix-recipe registry, a
+# package with one directory per kind, so it is its own COPY: a directory in the
+# list above would land flattened into /opt/defaults/scripts.
+COPY agents/platform/scripts/fix_recipes/ /opt/defaults/scripts/fix_recipes/
 COPY --chmod=0755 deploy/sandbox/agent-pod-only-stub.py /opt/defaults/scripts/cluster_agent_profile.py
 COPY --chmod=0755 deploy/sandbox/agent-pod-only-stub.py /opt/defaults/scripts/cluster_agent_reconcile.py
 COPY --chmod=0755 deploy/sandbox/agent-pod-only-stub.py /opt/defaults/scripts/eod_report_generator.py
@@ -761,8 +868,8 @@ RUN find /opt/defaults -name '__pycache__' -type d -prune -exec rm -rf {} + && \
 #
 # The pull-request and issue crons run in the agent pod, hold the forge
 # credential, and do their forge work by sshing in as `hermes` and running a
-# script here. The Cluster Agent reconcile does the same for its GKE reads
-# (gke_cluster_reads.py, #3703). Two of the crons cross: forge.py for every forge verb
+# script here. The Cluster Agent reconcile and stall_watch do the same for their GKE
+# reads (gke_cluster_reads.py, #3703). Two of the crons cross: forge.py for every forge verb
 # (agents/platform/scripts/forge.py, `_forward`) and resolver.py for the issues
 # sweep's `poll` (github-issue-resolver, `_forward_to_sandbox`). The copy under
 # /opt/data is root-owned and, under the operator, a read-only mount, but it
@@ -799,6 +906,7 @@ COPY agents/platform/scripts/forge.py \
      agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/vcs_client.py \
      agents/platform/scripts/credential_proxy_client.py \
+     agents/platform/scripts/command_policy.py \
      agents/platform/scripts/github_token_refresh.py \
      agents/platform/scripts/wif_credentials.py \
      agents/platform/scripts/untrusted_text.py \

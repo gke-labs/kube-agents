@@ -85,6 +85,16 @@ _EXPECTED_MAPPING = {
     "kube-agents-evals-38": "gke-agentic/kube-agents-evals-38-infra",
     "kube-agents-evals-39": "gke-agentic/kube-agents-evals-39-infra",
     "kube-agents-evals-40": "gke-agentic/kube-agents-evals-40-infra",
+    "kube-agents-evals-41": "gke-agentic/kube-agents-evals-41-infra",
+    "kube-agents-evals-42": "gke-agentic/kube-agents-evals-42-infra",
+    "kube-agents-evals-43": "gke-agentic/kube-agents-evals-43-infra",
+    "kube-agents-evals-44": "gke-agentic/kube-agents-evals-44-infra",
+    "kube-agents-evals-45": "gke-agentic/kube-agents-evals-45-infra",
+    "kube-agents-evals-46": "gke-agentic/kube-agents-evals-46-infra",
+    "kube-agents-evals-47": "gke-agentic/kube-agents-evals-47-infra",
+    "kube-agents-evals-48": "gke-agentic/kube-agents-evals-48-infra",
+    "kube-agents-evals-49": "gke-agentic/kube-agents-evals-49-infra",
+    "kube-agents-evals-50": "gke-agentic/kube-agents-evals-50-infra",
 }
 
 # The fail-closed tests need a project the mapping will never contain, and for
@@ -502,8 +512,8 @@ class CiDeployGitopsRepoTest(unittest.TestCase):
         self.assertNotIn("forges[0]", out)
 
     def test_a_ca_file_that_is_not_a_ca_is_refused_before_anything(self):
-        # A leaf certificate copied into place, or a CA made without CA:TRUE
-        # (the macOS/LibreSSL shape), passes -s and fails the grader after the
+        # A leaf certificate copied into place, or a CA made without CA:TRUE,
+        # passes -s and fails the grader after the
         # build; the gate reads basicConstraints before anything else runs.
         for forge in ("ghes", "gitlab-ce"):
             for content in ("-----BEGIN CERTIFICATE-----\nNOT-A-CA\n-----END CERTIFICATE-----\n", "this is not a certificate\n"):
@@ -517,6 +527,8 @@ class CiDeployGitopsRepoTest(unittest.TestCase):
                     self.assertNotEqual(rc, 0)
                     self.assertIn(f"{state}/ca.crt is not a CA certificate", err)
                     self.assertIn("make-certs.sh", err)
+                    # The helper makes a CA on macOS too; the text names no platform.
+                    self.assertNotIn("on Linux", err)
                     self.assertNotIn("forges[0]", out)
 
     def test_a_self_managed_forge_without_its_ca_is_refused_before_anything(self):
@@ -939,11 +951,14 @@ class CiDeployGitlabPreflightTest(unittest.TestCase):
         text = _CI_DEPLOY.read_text(encoding="utf-8")
         self.assertIn(f'GITLAB_SECRETS_PROJECT="{_GITLAB_SECRETS_PROJECT}"', text)
         # Every Secret Manager read of the pair names that home, none the lease.
-        # The agent's Gemini key is a separate secret, read from the lease on purpose.
+        # The agent's Gemini key is a separate secret, read from the lease on purpose,
+        # and the Slack lane's secrets name their own project (SLACK_LANE_SECRETS_PROJECT).
         reads = [
             ln
             for ln in text.splitlines()
-            if "secrets versions access latest" in ln and "EVAL_AGENT_GEMINI_KEY_SECRET" not in ln
+            if "secrets versions access latest" in ln
+            and "EVAL_AGENT_GEMINI_KEY_SECRET" not in ln
+            and "SLACK_LANE_SECRETS_PROJECT" not in ln
         ]
         self.assertEqual(len(reads), 2, reads)
         for ln in reads:

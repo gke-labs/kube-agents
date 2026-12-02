@@ -42,18 +42,24 @@ Rollout step 2):
 - `record`, on a trusted nightly: each pass also copies the answers the proxy
   saved (the cache directory, replay_cache.py's layout) out of the pod into
   `--keep-dir` on this machine, empties each copied file in the pod (an empty
-  file still holds its name, so the first write for a key still wins), and
+  file still holds its name, so the proxy never saves that answer to that key
+  again), and
   keeps a copy of every line and stored request it fetched. Every
   `--publish-interval` seconds, and once in the last pass, publish_cache.py
-  uploads the answers from runs that passed, as graded so far under
-  `--verdicts-dir`, to the shared cache bucket. The cache never goes to the
-  shadow bucket.
+  uploads the answers graded runs gave, passing or failing, as graded so far under
+  `--verdicts-dir`, to the shared cache bucket, each record naming the
+  checkout's commit (`--commit`). The cache never goes to the shadow bucket.
 - `replay`, in the replay lane: each pass seeds any proxy pod that has not got
   the cache (a pod that replaced one starts empty) from `--seed-dir`, which
   fetch_cache.py filled, and keeps the lines and stored requests. The last
-  pass writes lane_report.py's report and uploads it under the job's prefix,
-  in `report/`. `--seed-once` seeds every pod and exits, 0 only when every
-  pod took the cache, so the lane can stop before its cases.
+  pass copies every pod first, then writes lane_report.py's report before it
+  uploads its lines and stored text, so a deadline that cuts the pass costs
+  those, not the report. The report names the commit replayed and where it
+  came from (`--lane-commit`, `--lane-commit-source`), grades each case
+  against the newest night on that commit (`--newest-night`), and goes under the
+  job's prefix, in `report/`. `--seed-once` seeds every pod and exits, 0 only when every
+  pod took the cache, so the lane can stop before its cases. A pod being
+  deleted is never seeded, though its lines are still collected.
 
 It never fails the eval: every command has a timeout, an error is counted and
 retried on the next pass, and the exit status is always 0. The job's stdout
@@ -79,7 +85,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 import replay_cache
 
@@ -111,7 +117,7 @@ SOURCES = ((LOGS_DIR, SEGMENT_SUFFIX), (STORE_REQUESTS_DIR, JSON_SUFFIX), (STORE
 # machine or an object name: one directory from SOURCES, one plain file name.
 SAFE_NAME = re.compile(
     r"^(?:logs/[A-Za-z0-9][A-Za-z0-9._-]*\.jsonl(?:\.open)?"
-    r"|store/(?:requests|blobs)/[A-Za-z0-9][A-Za-z0-9._-]*\.json)$"
+    r"|store/(?:requests|blobs)/[A-Za-z0-9][A-Za-z0-9._-]*\.json)\Z"
 )
 
 # The proxy's saved answers, under the cache directory in the data volume
@@ -119,7 +125,7 @@ SAFE_NAME = re.compile(
 # file is one plain name under one of four directories, variants one level
 # deeper, so a name is checked like the others before it becomes a path.
 DEFAULT_CACHE_SUBDIR = "replay-cache"
-CACHE_SUBDIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+CACHE_SUBDIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 CACHE_REL_RE = replay_cache.CACHE_REL_RE
 CACHE_SEED_MARKER = ".seeded"
 # The kept copy on this machine: one directory per pod (its lines and its
@@ -127,7 +133,7 @@ CACHE_SEED_MARKER = ".seeded"
 KEEP_PODS_DIR = "pods"
 KEEP_LOGS_DIR = "logs"
 KEEP_CACHE_DIR = "cache"
-POD_NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
+POD_NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?\Z")
 DEFAULT_PUBLISH_INTERVAL_SECONDS = 300.0
 PUBLISH_THREAD_NAME = "replay-cache-publish"
 # A file being written: the store's, and the collector's own kept copies.
@@ -145,7 +151,18 @@ DEFAULT_FINAL_DEADLINE_SECONDS = 60.0
 DEFAULT_DATA_DIR = "/data"
 STAGING_PREFIX = "replay-shadow-"
 SLEEP_SLICE_SECONDS = 1.0
+# After a command is killed, how long its output is still read. A descendant
+# that left its process group can hold the pipes open; it is abandoned then.
+KILLED_DRAIN_SECONDS = 5.0
 KUBECTL_TIMEOUT_SECONDS = 120.0
+# A replay-mode seed streams the whole cache through one exec, so its timeout
+# grows with the tar: the generic one at least, more at this floor throughput.
+# The lane's seeds have run at several MiB/s per pod (a 38-58k file cache in
+# 25-40 s), so 2 MiB/s leaves room for a slow node or API server without
+# letting a stuck copy hang. The cap keeps a stuck seed inside the lane's time:
+# a 1 GiB tar at the floor needs 512 s.
+SEED_FLOOR_BYTES_PER_SECOND = 2 * 1024 * 1024
+SEED_MAX_TIMEOUT_SECONDS = 600.0
 GCLOUD_TIMEOUT_SECONDS = 180.0
 # One exec's tar stream is held in memory; one pass copies at most this much,
 # so a backlog drains over several passes and no pass outlives the deadline.
@@ -155,6 +172,9 @@ PASS_MAX_BYTES = 512 * 1024 * 1024
 MAX_ERROR_EVENTS_PER_KIND = 5
 MS_PER_SECOND = 1000
 POD_PHASE_RUNNING = "Running"
+# Set on a pod being deleted. Such a pod keeps running through the chart's
+# preStop drain, and can go at any moment of it.
+POD_DELETION_FIELD = "deletionTimestamp"
 NUL = b"\0"
 NEWLINE = b"\n"
 # Long hex runs: request ids, blob names, fingerprints. Masked in anything printed.
@@ -176,8 +196,17 @@ ERROR_CLASS_OTHER = "other"
 # and REPLAY_SHADOW_BUILD_RE), so no object key this writes holds a `.` or `..`
 # segment: the bucket's IAM conditions match a key's prefix as text, and a
 # downloader that resolved `presubmit/x/../../nightly/` would file it elsewhere.
-BUCKET_SHAPE = re.compile(r"^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]$")
-BUILD_SHAPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+BUCKET_SHAPE = re.compile(r"^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]\Z")
+BUILD_SHAPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+# A checkout's commit, or empty when git could not say (hack/ci-env.sh passes
+# empty rather than anything else): publish_cache.COMMIT_PATTERN or nothing.
+COMMIT_SHAPE = re.compile(r"^(?:[0-9a-f]{40})?\Z")
+# Where the replay lane's commit came from (hack/ci-env.sh's
+# REPLAY_LANE_COMMIT_SOURCE, which the Prow job exports): the newest recording
+# night's commit, a fallback to main, or empty when the job did not say.
+COMMIT_SOURCE_RECORDING = "recording"
+COMMIT_SOURCE_MAIN = "main"
+COMMIT_SOURCES = ("", COMMIT_SOURCE_RECORDING, COMMIT_SOURCE_MAIN)
 GCLOUD_ENV = {
     # A composite upload writes and deletes temporary objects, which needs a
     # delete grant the presubmit's identity should not hold.
@@ -397,21 +426,37 @@ def default_runner(cmd: Sequence[str], input: Optional[bytes] = None,
     SIGTERM that brings the collector's deadline forward also cuts a command
     already running. `stdin_path` feeds a file instead of `input`, for a stream
     too large to hold in memory (a seeded cache).
+
+    The command runs in a process group of its own, and the kill takes the
+    whole group: `gcloud storage cp` copies in worker processes that inherit
+    the pipes, so killing the command alone left the read after the kill
+    waiting on them for good.
     """
     merged = dict(os.environ)
     merged.update(env or {})
     if stdin_path is not None:
         with open(stdin_path, "rb") as stdin:
-            proc = subprocess.Popen(list(cmd), stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=merged)
+            proc = subprocess.Popen(list(cmd), stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=merged,
+                                    start_new_session=True)
     else:
         proc = subprocess.Popen(list(cmd), stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=merged)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=merged, start_new_session=True)
     pending = input
     while True:
         left = remaining()
         if left <= 0:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:  # the group has gone already
+                pass
             proc.kill()
-            proc.communicate()
+            try:
+                proc.communicate(timeout=KILLED_DRAIN_SECONDS)
+            except subprocess.TimeoutExpired:
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
+                proc.wait()
             raise subprocess.TimeoutExpired(list(cmd), 0)
         try:
             # Input goes on the first call only; Popen refuses it on a retry
@@ -423,6 +468,13 @@ def default_runner(cmd: Sequence[str], input: Optional[bytes] = None,
         return subprocess.CompletedProcess(list(cmd), proc.returncode, out, err)
 
 
+class ProxyPod(NamedTuple):
+    name: str
+    # Being deleted: its lines are still collected (the drain exists for them),
+    # but it is never seeded, since it can vanish mid-copy and will serve nothing.
+    draining: bool
+
+
 @dataclass
 class Totals:
     passes: int = 0
@@ -431,6 +483,8 @@ class Totals:
     emptied: int = 0
     kept_cache: int = 0
     seeded: int = 0
+    # Each successful seed's wall clock, in seconds, in the order the pods took it.
+    seed_seconds: List[float] = field(default_factory=list)
     errors: Dict[str, int] = field(default_factory=dict)
 
     def error(self, kind: str) -> int:
@@ -477,6 +531,9 @@ class Collector:
         self.publish_thread: Optional[threading.Thread] = None
         # Writes the lane's report into a directory and returns its summary.
         self.lane_report = lane_report
+        # Set once the report has been tried: replay mode's last pass writes it
+        # before its uploads, and run_loop's call after the pass is then a no-op.
+        self.lane_report_tried = False
 
     # --- plumbing ---------------------------------------------------------
 
@@ -528,20 +585,26 @@ class Collector:
         return proc
 
     def exec_in(self, kind: str, pod: str, script: str, args: Sequence[str],
-                stdin: Optional[bytes] = None, stdin_path: Optional[str] = None) -> Optional[subprocess.CompletedProcess]:
+                stdin: Optional[bytes] = None, stdin_path: Optional[str] = None,
+                timeout: float = KUBECTL_TIMEOUT_SECONDS) -> Optional[subprocess.CompletedProcess]:
         piped = stdin is not None or stdin_path is not None
         cmd = self.kubectl + ["exec"] + (["-i"] if piped else []) + [
             pod, "-c", self.container, "--", "python3", "-c", script, *args]
-        return self.run(kind, cmd, KUBECTL_TIMEOUT_SECONDS, input=stdin, stdin_path=stdin_path)
+        return self.run(kind, cmd, timeout, input=stdin, stdin_path=stdin_path)
 
     # --- steps ------------------------------------------------------------
 
-    def pods(self) -> List[str]:
+    def pods(self) -> List[ProxyPod]:
+        """Every proxy pod whose container is running, draining ones included, by name; none when the listing failed."""
+        return self.listed_pods() or []
+
+    def listed_pods(self) -> Optional[List[ProxyPod]]:
+        """As pods(), but None when the listing itself failed (counted as an error), so a caller can tell it from no pods."""
         proc = self.run("list_pods", self.kubectl + ["get", "pods", "-l", self.selector, "-o", "json"],
                         KUBECTL_TIMEOUT_SECONDS)
         if proc is None:
-            return []
-        names = []
+            return None
+        found: Dict[str, bool] = {}
         try:
             for pod in json.loads(proc.stdout).get("items") or []:
                 status = pod.get("status") or {}
@@ -549,11 +612,12 @@ class Collector:
                     continue
                 for cs in status.get("containerStatuses") or []:
                     if cs.get("name") == self.container and (cs.get("state") or {}).get("running") is not None:
-                        names.append(str(pod["metadata"]["name"]))
+                        metadata = pod["metadata"]
+                        found[str(metadata["name"])] = bool(metadata.get(POD_DELETION_FIELD))
         except (ValueError, AttributeError, KeyError, TypeError):
             self.fail("list_pods_parse")
-            return []
-        return sorted(set(names))
+            return None
+        return [ProxyPod(name, found[name]) for name in sorted(found)]
 
     def list_files(self, pod: str, with_open: bool) -> List[Tuple[str, int]]:
         proc = self.exec_in("list_files", pod, LIST_SCRIPT,
@@ -665,7 +729,7 @@ class Collector:
 
         Returns the bytes copied. A file is emptied only once it is on this
         machine, and an emptied file keeps its name, so the proxy still sees
-        its key as written and never saves a second answer under it.
+        name as written and never saves the same answer under it again.
         """
         if not POD_NAME_RE.match(pod):
             self.fail("cache_pod_name")
@@ -730,7 +794,8 @@ class Collector:
             self.fail("seed_tar")
             return None
         self.seed_tar = path
-        self.emit({"event": "seed_ready", "files": count})
+        size = os.path.getsize(path)
+        self.emit({"event": "seed_ready", "files": count, "bytes": size, "timeout_seconds": seed_timeout(size)})
         return path
 
     def seeded(self, pod: str) -> bool:
@@ -742,18 +807,40 @@ class Collector:
         tar_path = self._seed_tar()
         if tar_path is None:
             return False
+        started = self.clock()
         proc = self.exec_in("seed", pod, SEED_SCRIPT,
                             [self.data_dir, self.cache_subdir, CACHE_SEED_MARKER, CACHE_REL_RE.pattern],
-                            stdin_path=tar_path)
+                            stdin_path=tar_path, timeout=seed_timeout(os.path.getsize(tar_path)))
         if proc is None:
             return False
         self.totals.seeded += 1
+        self.totals.seed_seconds.append(round(self.clock() - started, 1))
         return True
 
     def seed_all(self) -> Tuple[int, int]:
-        """Seed every proxy pod now; (pods, pods that took it)."""
-        pods = self.pods()
-        return len(pods), sum(1 for pod in pods if self.seed(pod))
+        """Seed every proxy pod not draining now; (those pods, pods that took it).
+
+        A pod whose seed failed is listed again: one deleted while its copy ran
+        (an eviction, a node drain) is gone, not a pod that refused the cache,
+        so it leaves both counts. One still live counts as a failure, and so
+        does every failed pod when that listing itself fails (an unreachable
+        API server is no evidence a pod went).
+        """
+        listed = self.pods()
+        live = [pod.name for pod in listed if not pod.draining]
+        if len(live) < len(listed):
+            self.emit({"event": "seed_skipped_draining", "pods": len(listed) - len(live)})
+        failed = [pod for pod in live if not self.seed(pod)]
+        if not failed:
+            return len(live), len(live)
+        relisted = self.listed_pods()
+        if relisted is None:
+            return len(live), len(live) - len(failed)
+        still_live = {pod.name for pod in relisted if not pod.draining}
+        vanished = [pod for pod in failed if pod not in still_live]
+        if vanished:
+            self.emit({"event": "seed_skipped_vanished", "pods": len(vanished)})
+        return len(live) - len(vanished), len(live) - len(failed)
 
     def _publish(self, final: bool) -> None:
         try:
@@ -787,9 +874,10 @@ class Collector:
         self.publish_thread.start()
 
     def write_lane_report(self) -> None:
-        """Replay mode's last step: the lane's report, into the job's prefix under report/."""
-        if self.lane_report is None:
+        """Replay mode's report, into the job's prefix under report/, written before the last pass's uploads. Tried once."""
+        if self.lane_report is None or self.lane_report_tried:
             return
+        self.lane_report_tried = True
         root = tempfile.mkdtemp(dir=self.staging)
         try:
             try:
@@ -822,15 +910,39 @@ class Collector:
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
+    def _upload_batch(self, root: str, batch: Sequence[Tuple[str, int]], written: Dict[str, int],
+                      emptiable: List[Tuple[str, int]], stats: Dict[str, int]) -> None:
+        """Upload one fetched batch from its staging root, adding what reached the bucket to `emptiable`; removes the root."""
+        try:
+            uploaded = set(self.upload(root, written))
+            for name in uploaded:
+                self.uploaded.add(name)
+                stats["uploaded"] += 1
+                self.totals.uploaded_files += 1
+            # The size the pod's file had is the size uploaded: a
+            # closed file never changes, and an open one is never emptied.
+            emptiable += [(rel, written[object_name(rel)]) for rel, _ in batch
+                          if object_name(rel) in uploaded]
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
     def collect_pass(self, final: bool = False) -> Dict[str, int]:
-        """One pass over every proxy pod; `final` also takes the open segments."""
+        """One pass over every proxy pod; `final` also takes the open segments.
+
+        Replay mode's last pass copies every pod into the kept copy first,
+        then writes the lane's report from it, and uploads the lines and store
+        only after: the report is what the lane is for, and earlier passes
+        have uploaded most of the rest.
+        """
         stats = {"pods": 0, "listed": 0, "new": 0, "uploaded": 0}
         budget = PASS_MAX_BYTES
-        for pod in self.pods():
+        report_first = final and self.mode == MODE_REPLAY and self.lane_report is not None
+        deferred: List[Tuple[str, List[Tuple[str, Sequence[Tuple[str, int]], Dict[str, int]]], List[Tuple[str, int]]]] = []
+        for pod, draining in self.pods():
             if self.cut_short(final):
                 break
             stats["pods"] += 1
-            if self.mode == MODE_REPLAY and self.seed_dir and not self.seeded(pod):
+            if self.mode == MODE_REPLAY and self.seed_dir and not draining and not self.seeded(pod):
                 self.seed(pod)
             files = self.list_files(pod, with_open=final)
             stats["listed"] += len(files)
@@ -839,6 +951,7 @@ class Collector:
             # Uploaded already, from this pod or another: a blob both pods
             # wrote, or a file whose emptying failed last time.
             emptiable = [(rel, size) for rel, size in files if object_name(rel) in self.uploaded]
+            staged: List[Tuple[str, Sequence[Tuple[str, int]], Dict[str, int]]] = []
             for batch in batches(new, BATCH_MAX_BYTES):
                 if budget <= 0 or self.cut_short(final):
                     break
@@ -847,20 +960,27 @@ class Collector:
                 try:
                     written = self.fetch(pod, batch, root)
                     self.keep(pod, root, written)
-                    uploaded = set(self.upload(root, written))
-                    for name in uploaded:
-                        self.uploaded.add(name)
-                        stats["uploaded"] += 1
-                        self.totals.uploaded_files += 1
-                    # The size the pod's file had is the size uploaded: a
-                    # closed file never changes, and an open one is never emptied.
-                    emptiable += [(rel, written[object_name(rel)]) for rel, _ in batch
-                                  if object_name(rel) in uploaded]
-                finally:
+                except BaseException:
                     shutil.rmtree(root, ignore_errors=True)
+                    raise
+                if report_first:
+                    staged.append((root, batch, written))
+                else:
+                    self._upload_batch(root, batch, written, emptiable, stats)
+            if report_first:
+                deferred.append((pod, staged, emptiable))
+                continue
             self.empty(pod, emptiable)
             if self.mode == MODE_RECORD and self.keep_dir and budget > 0 and not self.cut_short(final):
                 budget -= self.collect_cache(pod, budget, final)
+        if report_first:
+            self.write_lane_report()
+            # Each upload gets what the deadline leaves (run()); one that
+            # cannot start is counted, and its files stay in the pod.
+            for pod, staged, emptiable in deferred:
+                for root, batch, written in staged:
+                    self._upload_batch(root, batch, written, emptiable, stats)
+                self.empty(pod, emptiable)
         self.totals.passes += 1
         self.maybe_publish(final)
         return stats
@@ -873,8 +993,14 @@ class Collector:
             "total_emptied": self.totals.emptied,
             "total_kept_cache": self.totals.kept_cache,
             "total_seeded": self.totals.seeded,
+            "seed_seconds": self.totals.seed_seconds,
             "errors": self.totals.errors,
         })
+
+
+def seed_timeout(tar_bytes: int) -> float:
+    """How long one pod's seed may take: the tar at SEED_FLOOR_BYTES_PER_SECOND, within the generic timeout and the cap."""
+    return min(SEED_MAX_TIMEOUT_SECONDS, max(KUBECTL_TIMEOUT_SECONDS, tar_bytes / SEED_FLOOR_BYTES_PER_SECOND))
 
 
 def parent_alive(pid: int) -> bool:
@@ -905,10 +1031,15 @@ def run_loop(collector: Collector, interval: float, final_deadline: float, paren
             if not manifest_done:
                 manifest_done = bool(manifest())  # type: ignore[misc]
             collector.report(collector.collect_pass(final=final), final=final)
-            if final:
-                collector.write_lane_report()
         except Exception as exc:  # one bad pass is not the end of collection
             collector.fail("pass_crashed", reason=type(exc).__name__)
+        if final:
+            # A no-op when replay mode's last pass wrote it already; here
+            # too when that pass crashed first.
+            try:
+                collector.write_lane_report()
+            except Exception as exc:
+                collector.fail("pass_crashed", reason=type(exc).__name__)
 
     while not stop() and parent_alive(parent_pid):
         one_pass(final=False)
@@ -951,11 +1082,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--publish-bucket", default="", help="record: the shared replay cache bucket")
     parser.add_argument("--publish-interval", type=float, default=DEFAULT_PUBLISH_INTERVAL_SECONDS)
     parser.add_argument("--job-name", default="", help="record: the Prow job name, written into each record")
-    parser.add_argument("--eval-mode-next", default="", help="record and replay: EVAL_MODE_NEXT (1 is next mode)")
     parser.add_argument("--forge", default="", help="record and replay: EVAL_FORGE (empty is github)")
+    parser.add_argument("--commit", default="", type=_shaped(COMMIT_SHAPE, "commit id"),
+                        help="record: the checkout's commit, written into each record")
+    parser.add_argument("--lane-commit", default="", type=_shaped(COMMIT_SHAPE, "commit id"),
+                        help="replay: the commit the lane replayed on, named in the report")
+    parser.add_argument("--lane-commit-source", default="", choices=COMMIT_SOURCES,
+                        help="replay: whether that commit is the recording night's or main")
     parser.add_argument("--seed-dir", default="", help="replay: the cache fetch_cache.py filled, seeded into each pod")
-    parser.add_argument("--seed-once", action="store_true", help="replay: seed every pod, then exit")
+    parser.add_argument("--seed-once", action="store_true", help="replay: seed every live proxy pod, then exit")
     parser.add_argument("--nightly-runs", default="", help="replay: fetch_cache.py's runs per recording build")
+    parser.add_argument("--newest-night", default="",
+                        help="replay: fetch_cache.py's newest night's builds by commit (--night-out)")
     args = parser.parse_args(argv)
     if not CACHE_SUBDIR_RE.match(args.cache_subdir) or args.cache_subdir in (LOGS_DIR, STORE_DIR):
         parser.error("--cache-subdir must be one plain directory name other than logs and store")
@@ -982,7 +1120,7 @@ def make_publisher(args: argparse.Namespace, collector: "Collector"):
     return publish_cache.Publisher(keep_dir=args.keep_dir, verdicts_dir=args.verdicts_dir,
                                    bucket=args.publish_bucket, build=args.build, run=collector.run,
                                    env=GCLOUD_ENV, emit=collector.emit,
-                                   job=publish_cache.job_identity(args.job_name, args.eval_mode_next, args.forge))
+                                   job=publish_cache.job_identity(args.job_name, args.forge, args.commit))
 
 
 def make_lane_report(args: argparse.Namespace) -> Optional[Callable[[str], Optional[str]]]:
@@ -993,7 +1131,9 @@ def make_lane_report(args: argparse.Namespace) -> Optional[Callable[[str], Optio
     def report(out_dir: str) -> Optional[str]:
         import lane_report
 
-        return lane_report.write_report(args.keep_dir, args.verdicts_dir, args.nightly_runs, out_dir)
+        return lane_report.write_report(args.keep_dir, args.verdicts_dir, args.nightly_runs, out_dir,
+                                        commit=args.lane_commit, commit_source=args.lane_commit_source,
+                                        newest_night_path=args.newest_night)
 
     return report
 
@@ -1038,7 +1178,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         collector.publisher = make_publisher(args, collector)
         if args.seed_once:
             pods, took = collector.seed_all()
-            collector.emit({"event": "seed_once", "pods": pods, "seeded": took, "errors": collector.totals.errors})
+            collector.emit({"event": "seed_once", "pods": pods, "seeded": took,
+                            "seed_seconds": collector.totals.seed_seconds, "errors": collector.totals.errors})
             status = 0 if pods and took == pods else 1
             return status
         if stopping["flag"]:

@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
@@ -106,8 +107,19 @@ const (
 // tests can shorten it.
 var termWaitBusMax = 60 * time.Second
 
+// busWatchEvery is how often a run with a BusDownLimit looks at the
+// connection. A var so tests can shorten it.
+var busWatchEvery = time.Second
+
 // errTermBusGaveUp is a term start that waited termWaitBusMax on the bus.
 var errTermBusGaveUp = errors.New("the bus didn't answer")
+
+// ErrTermBusLost is a term under way whose connection was down for
+// termWaitBusMax (RunOptions.BusDownLimit). It is a lost leadership, not a
+// term-start give-up: the campaign releases the lease, and the process exits
+// as on a lost lease, so the restarted container stands by with fresh
+// adapters and doors (a gateway's run closes them for good when it stops).
+var ErrTermBusLost = fmt.Errorf("%w: its connection to the bus was down mid-term", ErrLeadershipLost)
 
 // noticeBusUnreachable says a task's publish failed: on its rolling line, or
 // posted when the backend keeps none (StatusShower).
@@ -219,6 +231,31 @@ type Gateway struct {
 	// profiles is the AgentProfiles this gateway can address, kept from
 	// their cards on DIRECTORY (startProfileDirectory).
 	profiles *profileDirectory
+	// triggerLimits is the trigger ingress's per-trigger rate cap, made on
+	// first use (triggerLimiter).
+	triggerLimiterOnce sync.Once
+	triggerLimits      *triggerRateLimiter
+	// triggerEventLimits is the same for event sources' kinds (#6572).
+	triggerEventLimiterOnce sync.Once
+	triggerEventLimits      *triggerRateLimiter
+	// triggerMint, when set, mints trigger run grants in place of the cap
+	// bucket's minter (tests: a mint that fails).
+	triggerMint func(ctx context.Context, taskID string, e capability.Entry) (capability.Ref, error)
+	// homeReporters post a schedule trigger's report to the install's home
+	// channel (scheduled_reports.go), the chat.notify routes of this term
+	// (SetHomeReporters); guarded by homeReportersMu.
+	homeReportersMu sync.Mutex
+	homeReporters   []homeReporter
+	// scheduledRetry is how long a terminal whose scheduled report failed
+	// to post waits before it is redelivered: scheduledPostRetryDelay, per
+	// gateway so a test can shorten it on its own.
+	scheduledRetry time.Duration
+	// reports keeps the notify route's posts into conversations for the
+	// replies under them (reports.go).
+	reports pushedReports
+	// resolvedScope reads the scope publisher's ConfigMap (SetResolvedScope);
+	// nil when none is configured.
+	resolvedScope resolvedScopeSource
 	// relayInFlight counts the relay batches rendering (relayBatch), which a
 	// stop waits for.
 	relayInFlight inFlight
@@ -259,10 +296,13 @@ type Gateway struct {
 	// observeTaskDelivered to the observeTaskTerminal that follows it
 	// (consoleFrame).
 	consoleResults consoleResultStash
-	// consoleCardsPending marks a console chain end whose task handed work
-	// to kanban cards (lib.ArtifactHandoff), from the relay's terminal to
-	// the frame (consoleFrame); the value is unused.
-	consoleCardsPending consoleResultStash
+	// beforeBatchChild, when set, runs before each child of a batch is
+	// minted, with the entry's index; true stops the mint there, as a
+	// gateway that died partway through a batch would (tests only).
+	beforeBatchChild func(i int) bool
+	// childResultFails, when set, runs before each childResult publish;
+	// true fails that publish, as a bus fault would (tests only).
+	childResultFails func() bool
 
 	// runCtx is Run's context; queue workers derive their timeouts from it.
 	runCtx context.Context
@@ -283,10 +323,54 @@ type Gateway struct {
 	// session by construction (a message during a running task is a steer,
 	// never a second task). Entries are refcounted and pruned when idle.
 	sessionLocks map[string]*sessionLockEntry
+	// capCheck lets one session cap check run at a time (refuseAtSessionCap,
+	// #6033): the count, the eviction and the slot's reservation happen as
+	// one, so a burst of conversations can't all pass on the same count. It
+	// is a channel so a wait can give up with its turn's context. capHolds,
+	// guarded by capMu, are the slots granted whose pod isn't created yet,
+	// by conversation key.
+	capOnce  sync.Once
+	capCheck chan struct{}
+	capMu    sync.Mutex
+	capHolds map[string]capHold
+	// warmMu guards warmClaiming and warmDeleting, the warm pods a turn is
+	// claiming and the pool is deleting right now, so neither acts on a pod
+	// the other has in hand (warm_pool.go). It is held only to read and mark
+	// them, never across an API call.
+	warmMu       sync.Mutex
+	warmClaiming map[string]bool
+	warmDeleting map[string]bool
+	// warmMint, when set, mints the warm pool's pod names in place of
+	// mintSessionName: a test hook, so a name TASKS holds can be minted on
+	// purpose.
+	warmMint func(profile string) string
+	// warmUsedErr, when set, fails warmPodUsed for the pods it returns an
+	// error for: a test hook for a TASKS read that fails on one pod.
+	warmUsedErr func(pod string) error
+	// capQueue, guarded by capMu, is the line of turns waiting at the cap
+	// (session_cap_queue.go), oldest first; capTicket numbers the head's tries.
+	// capKick nudges the line's loop when a slot may have freed.
+	// capAdmitted, guarded by capMu, holds an admitted waiter's follow-ups
+	// by its try's id until that turn ends and replays them (capRetryDone).
+	// capWaitOverride and capPollOverride, when positive, stand in for
+	// sessionCapWaitMax and sessionCapQueuePoll (tests only).
+	capQueue  []*capWaiter
+	capTicket uint64
+	// capStopped, guarded by capMu, is set once the stop has refused the
+	// line (refuseParkedAtStop); no turn parks after it.
+	capStopped      bool
+	capAdmitted     map[uint64][]InboundMessage
+	capKick         chan struct{}
+	capWaitOverride atomic.Int64
+	capPollOverride atomic.Int64
 	// reapCursor tracks the scan position in session-state across reap passes,
 	// so a scan that hits reapPassTimeout resumes from where it left off
 	// rather than restarting from the beginning.
 	reapCursor string
+	// waitingPass caches the reap pass's waiting-children counts by profile
+	// and tier (waitingChildren, #7015); reapOnce starts each pass with a
+	// fresh one.
+	waitingPass map[string]int
 	// reapScanHook is an optional test hook invoked during reap passes on each visited record.
 	// Returning false halts the reap scan early.
 	reapScanHook func(rec *SessionRecord) bool
@@ -299,11 +383,25 @@ type Gateway struct {
 	// fails relayTerminal's replay of the task's stream, as a transport
 	// error would.
 	terminalReplayHook func(taskID string) error
+	// fanOutReplayHook is an optional test hook, called with the task id each
+	// time a fan-out path replays a task's stream in full (fanOutReplay),
+	// so a test can tell those reads from the direct gets that open no
+	// consumer, but for a profile's five-token supervisor subject on a reader
+	// with a cutoff (lib.Client.LastEnvelopeOn) (#6646). Read under mu.
+	fanOutReplayHook func(taskID string)
+	// fanOutSpotChecks is, per fan-out parent, the running child the heal
+	// replayed in full last (nextFanOutSpotCheck). Read under mu; in memory,
+	// so a restart starts each fan-out's turn over, and dropped once the
+	// parent has no running child.
+	fanOutSpotChecks map[string]string
 	// taskSessions caches taskId -> session key; the KV task index is the
 	// durable copy a restart falls back to. Entries retire with the task.
 	taskSessions map[string]string
 	// relays holds per-task render state for the rolling progress line.
 	relays map[string]*relayState
+	// namesHolds counts the relay's holds of a five-token supervisor event
+	// while the profile names are not loaded (relay.go).
+	namesHolds namesHolds
 	// cardStopTimers holds each in-flight card-stop control's timeout, by
 	// task id, under mu (cardstop.go). Memory only: a restart loses them,
 	// and the next turn on the conversation expires a control past its
@@ -323,11 +421,9 @@ type Gateway struct {
 	steersRefusedBy map[string]bool
 
 	// backend names the gateway's configured chat backend, which is what a
-	// message that names none is attributed to. Since the mux and the side
-	// door there are ingresses that name their own - the console adapter
-	// stamps console on every frame it delivers, the inject door stamps
-	// inject - so this is the answer for the configured backend's own
-	// messages rather than for all of them (backendFor).
+	// message that names none is attributed to (backendFor). Behind the mux
+	// every chat message is stamped with its adapter's key, so empty means a
+	// hand-built single-adapter gateway with no mux.
 	backend string
 	// injectAudience is injectPM's inject: section with the prefix removed
 	// and only eval: values kept -- the shape BuildAuthority and hashRoster
@@ -352,15 +448,27 @@ type Gateway struct {
 	// targetAllowed is Config.TargetAllowedUsers compiled for lookup: the
 	// platform agent's own lists, checked when a session asks to delegate.
 	targetAllowed targetAllowed
+	// tierMembers is the tier each listed person's AgentProfile tasks run
+	// at, by requester (tier_membership.go, #3659 Tier 2c).
+	tierMembers map[TaskRequester]capability.Tier
 	// slackAllowed and slackAllowAll gate the slack backend's identity
 	// resolution ahead of the principal map (Config.SlackAllowedUsers,
 	// case preserved: Slack member ids compare exactly).
 	slackAllowed  map[string]bool
 	slackAllowAll bool
+	// teamsAllowed and teamsAllowAll gate the teams backend's identity the
+	// way gchatAllowed does Chat's: the Entra object id is the principal,
+	// compared lowercased, and the allowlist is the whole verification config.
+	teamsAllowed  map[string]bool
+	teamsAllowAll bool
 	// a2aGoogleAllowed gates the A2A door's Google-verified callers
 	// (Config.A2ADoorAllowedUsers, lowercased at build). Empty admits
 	// nobody; there is no allow-all.
 	a2aGoogleAllowed map[string]bool
+	// a2aEntraAllowed gates the A2A door's Entra-verified callers
+	// (Config.A2ADoorEntraAllowedUsers, lowercased at build), on the same
+	// terms.
+	a2aEntraAllowed map[string]bool
 	// droppedNotices records which unverifiable senders have been told so —
 	// the drop is visible once per sender, not once per message. Per
 	// sender, NOT per conversation: a channel mention mints a fresh
@@ -454,14 +562,14 @@ func New(o Options) (*Gateway, error) {
 		// render looks exactly the same, and the difference between the
 		// two must not be silence.
 		if o.Config.A2ADoorArmed() {
-			log.Warn("the gateway is running on the inject and A2A doors alone: no Discord token, Slack pair or Chat relay is armed, " +
+			log.Warn("the gateway is running on the inject and A2A doors alone: no Discord token, Slack pair, Chat relay or Teams relay is armed, " +
 				"so nothing but the two doors and the console can reach this install (the read route still reports inject-only)")
 		} else {
-			log.Warn("the gateway is running on the inject door alone: no Discord token, Slack pair or Chat relay is armed, " +
+			log.Warn("the gateway is running on the inject door alone: no Discord token, Slack pair, Chat relay or Teams relay is armed, " +
 				"so nothing but the eval door can reach this install (inject-only)")
 		}
 	} else if backend == a2aBackend {
-		log.Warn("the gateway is running on the A2A door alone: no Discord token, Slack pair or Chat relay is armed, " +
+		log.Warn("the gateway is running on the A2A door alone: no Discord token, Slack pair, Chat relay or Teams relay is armed, " +
 			"so nothing but the A2A door and the console can reach this install")
 	}
 	// gchat resolves identity from the Google-asserted email, not from the
@@ -474,12 +582,12 @@ func New(o Options) (*Gateway, error) {
 	// the console subject. And a gateway whose only ingress
 	// is the side door uses the door's map below instead of this one.
 	// Naming the backend matters, because the other ingresses beside it
-	// keep working.
-	switch {
-	case backend == discordBackend && pm.Len() == 0:
+	// keep working. Each armed backend gets its own line, so both can fire.
+	if o.Config.DiscordToken != "" && pm.Len() == 0 {
 		log.Warn("principal map is empty; every discord message will be dropped at verification",
 			"path", o.Config.PrincipalMapPath)
-	case backend == slackBackend && pm.Len() == 0:
+	}
+	if o.Config.SlackBotToken != "" && pm.Len() == 0 {
 		// Not a warning since the map became an override: every listed
 		// sender is admitted and attributed by member id.
 		log.Info("the Slack principal map is empty; listed senders are attributed by their Slack member id",
@@ -521,11 +629,15 @@ func New(o Options) (*Gateway, error) {
 			gchatAllowed[strings.ToLower(u)] = true
 		}
 	}
-	a2aGoogleAllowed := googleAllowlist(o.Config.A2ADoorAllowedUsers)
+	a2aGoogleAllowed := doorAllowlist(o.Config.A2ADoorAllowedUsers)
 	if o.Config.A2ADoorGoogleClientID != "" && len(a2aGoogleAllowed) == 0 {
 		log.Warn("the A2A door's Google sign-in is armed but A2A_DOOR_ALLOWED_USERS is empty; the door refuses every Google-verified caller")
 	}
-	if backend == gchatBackend && len(gchatAllowed) == 0 && !o.Config.GchatAllowAllUsers {
+	a2aEntraAllowed := doorAllowlist(o.Config.A2ADoorEntraAllowedUsers)
+	if o.Config.A2ADoorEntraTenantID != "" && len(a2aEntraAllowed) == 0 {
+		log.Warn("the A2A door's Microsoft Entra sign-in is armed but " + envA2ADoorEntraAllowedUsers + " is empty; the door refuses every Entra-verified caller")
+	}
+	if o.Config.GchatRelayURL != "" && len(gchatAllowed) == 0 && !o.Config.GchatAllowAllUsers {
 		log.Warn("gchat allowlist is empty and allow-all is off; every inbound message will be dropped at verification")
 	}
 	ps := NewPseudonymizer(o.Config.AttributionSalt)
@@ -534,10 +646,23 @@ func New(o Options) (*Gateway, error) {
 		return nil, fmt.Errorf("people keyer: %w", err)
 	}
 	targetAllowed := buildTargetAllowed(o.Config, ps)
+	tierMembers := buildTierMembers(o.Config.TierMembership, ps)
+	if len(tierMembers) > 0 {
+		log.Info("tier membership loaded", "entries", len(tierMembers))
+	}
 	for target, byBackend := range targetAllowed {
 		for b, set := range byBackend {
 			log.Info("target allowlist loaded", "target", target, "backend", b, "entries", len(set))
 		}
+	}
+	teamsAllowed := map[string]bool{}
+	for _, u := range o.Config.TeamsAllowedUsers {
+		if u = strings.TrimSpace(u); u != "" {
+			teamsAllowed[strings.ToLower(u)] = true
+		}
+	}
+	if o.Config.TeamsRelayURL != "" && len(teamsAllowed) == 0 && !o.Config.TeamsAllowAllUsers {
+		log.Warn("teams allowlist is empty and allow-all is off; every inbound Teams message will be dropped at verification")
 	}
 	slackAllowed := map[string]bool{}
 	for _, u := range o.Config.SlackAllowedUsers {
@@ -545,7 +670,7 @@ func New(o Options) (*Gateway, error) {
 			slackAllowed[u] = true
 		}
 	}
-	if backend == slackBackend && len(slackAllowed) == 0 && !o.Config.SlackAllowAllUsers {
+	if o.Config.SlackBotToken != "" && len(slackAllowed) == 0 && !o.Config.SlackAllowAllUsers {
 		log.Warn("slack allowlist is empty and allow-all is off; every inbound message will be dropped at verification")
 	}
 	if o.RelayDurable == "" {
@@ -559,6 +684,10 @@ func New(o Options) (*Gateway, error) {
 	if o.Config.DelegationDepthMax <= 0 {
 		o.Config.DelegationDepthMax = defaultDelegationDepthMax
 	}
+	if o.Config.DelegationWidthMax <= 0 {
+		o.Config.DelegationWidthMax = defaultDelegationWidthMax
+	}
+	o.Config.DelegationRoundsMax = clampDelegationRounds(o.Config.DelegationRoundsMax, log)
 	if o.Config.TaskDeadline <= 0 {
 		o.Config.TaskDeadline = defaultTaskDeadline
 	}
@@ -589,11 +718,13 @@ func New(o Options) (*Gateway, error) {
 		peopleKeyer:      peopleKeys,
 		peoplePurgeRetry: peopleRetryInterval,
 		feedbackRetry:    feedbackRetryInterval,
+		scheduledRetry:   scheduledPostRetryDelay,
 		peopleRetry:      peopleRetryInterval,
 		peoplePurgeList:  listPeopleKeys,
 		log:              log,
 		runCtx:           context.Background(),
 		sessionLocks:     map[string]*sessionLockEntry{},
+		capHolds:         map[string]capHold{},
 		profiles:         newProfileDirectory(),
 		taskSessions:     map[string]string{},
 		relays:           map[string]*relayState{},
@@ -608,9 +739,13 @@ func New(o Options) (*Gateway, error) {
 		gchatAllowed:     gchatAllowed,
 		gchatAllowAll:    o.Config.GchatAllowAllUsers,
 		targetAllowed:    targetAllowed,
+		tierMembers:      tierMembers,
 		slackAllowed:     slackAllowed,
 		slackAllowAll:    o.Config.SlackAllowAllUsers,
+		teamsAllowed:     teamsAllowed,
+		teamsAllowAll:    o.Config.TeamsAllowAllUsers,
 		a2aGoogleAllowed: a2aGoogleAllowed,
+		a2aEntraAllowed:  a2aEntraAllowed,
 		droppedNotices:   map[string]bool{},
 		relayDurable:     o.RelayDurable,
 		relayPrecreated:  o.Config.RelayPrecreated && o.RelayDurable == relayDurable,
@@ -625,6 +760,16 @@ func New(o Options) (*Gateway, error) {
 	// backend does not implement ProbeSink and is offered nothing.
 	if sink, ok := o.Adapter.(ProbeSink); ok {
 		sink.SetProbe(g.probeConversation)
+	}
+	// The door task index, for a door that must answer for a task it didn't
+	// see start (a handover): see TaskLocator.
+	if sink, ok := o.Adapter.(TaskLocatorSink); ok {
+		sink.SetTaskLocator(g.reg.LocateDoorTask)
+	}
+	// The record's task list, for a door that rebuilds a conversation it
+	// didn't hold (a handover): see ConversationTasks.
+	if sink, ok := o.Adapter.(ConversationTasksSink); ok {
+		sink.SetConversationTasks(g.conversationTasks)
 	}
 	// The session registry as a read, for an adapter that has to decide on
 	// its own goroutine whether a conversation is one the gateway is in (the
@@ -656,8 +801,9 @@ func New(o Options) (*Gateway, error) {
 	if sink, ok := o.Adapter.(BoardActSink); ok {
 		sink.SetBoardActor(busBoardActor(o.Client))
 	}
-	// On a backend with no Home tab (Google Chat), a tap is admitted by the
-	// rule an inbound message is (gchat_board.go).
+	// On a backend with no Home tab (Google Chat, Microsoft Teams), a tap is
+	// admitted by the rule an inbound message is (gchat_board.go,
+	// teams_board.go).
 	if sink, ok := o.Adapter.(BoardAdmitSink); ok {
 		sink.SetBoardAdmits(func(backend, author string) bool { return g.resolvePrincipal(backend, author) != "" })
 	}
@@ -696,8 +842,11 @@ func (g *Gateway) Metrics() *Metrics { return g.metrics }
 // Readiness reports whether Run has bound the event relay, and why not. The
 // adapters and doors start only after the bind, so until then the gateway
 // takes no turns (its chat.notify routes are already up). The metrics
-// listener answers ReadyzPath from it. It latches: once bound it stays ready,
-// and a later loss of TASKS is the rebuild path's to recover, as before.
+// listener answers ReadyzPath from it. The bind latches, and a later loss of
+// TASKS is the rebuild path's to recover, as before; but a bound relay whose
+// NATS connection is down delivers nothing, so readiness also needs the
+// connection. Off the bus for longer than termWaitBusMax, an elected gateway
+// gives its term up (RunOptions.BusDownLimit).
 func (g *Gateway) Readiness() (bool, string) {
 	if g.termWaiting.Load() {
 		if g.termWaitBus.Load() {
@@ -706,6 +855,9 @@ func (g *Gateway) Readiness() (bool, string) {
 		return false, fmt.Sprintf("waiting for bucket %s: the gateway's term can't start until the provision Job creates it", lib.SessionStateBucket)
 	}
 	if g.relayBound.Load() {
+		if g.client != nil && !g.client.Connected() {
+			return false, fmt.Sprintf("waiting for the bus: the NATS connection is down, so the bound event relay durable %s can't deliver", g.relayDurable)
+		}
 		return true, "ready"
 	}
 	if g.relayHeldBack.Load() {
@@ -745,6 +897,10 @@ func (g *Gateway) relaySubscribeConfig() lib.SubscribeConfig {
 		MaxAckPending: relayMaxAckPending,
 		WaitForStream: true,
 		Precreated:    g.relayPrecreated,
+		// The operator moves the relay durable to read the profile
+		// supervisor form too (#5301); either set binds meanwhile.
+		AcceptFilterSets: [][]string{{"a2a.tasks.*.*." + lib.TaskClassEvents, "a2a.tasks.*.*." + lib.TaskClassSupervisor,
+			"a2a.tasks." + lib.TaskProfileSupervisorToken + ".*.*." + lib.TaskClassSupervisor}},
 	}
 }
 
@@ -766,6 +922,60 @@ type RunOptions struct {
 	// relay batches still rendering; nil means relayStopDrainTimeout. A
 	// lost lease has less time than SIGTERM.
 	StopDrain func() time.Duration
+	// BusDownLimit, when positive, ends the run with ErrTermBusLost once
+	// the NATS connection has been down that long without a break, so an
+	// elected gateway whose own path to the bus failed mid-term gives the
+	// lease to a replica whose bus may answer, as a term start already does
+	// (BeginTerm). A reconnect starts the count again. The election sets it
+	// to termWaitBusMax; zero, the default, never gives up.
+	BusDownLimit time.Duration
+}
+
+// watchBus ends the run with ErrTermBusLost, through cancel, once the
+// connection has been down for limit without a break. It returns when ctx
+// ends or it has given up, and reports the error it ended the run with.
+func (g *Gateway) watchBus(ctx context.Context, limit time.Duration, cancel context.CancelCauseFunc) error {
+	t := time.NewTicker(busWatchEvery)
+	defer t.Stop()
+	var tracker busDownTracker
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-t.C:
+		}
+		if down, giveUp := tracker.observe(g.client.Connected(), time.Now(), limit); giveUp {
+			// Once per give-up, at Info: during a full outage the lease
+			// cycles between replicas, and each cycle logs this once.
+			g.log.Info("gateway term: the bus has been down mid-term; giving the lease up so a replica whose bus answers can lead", "down", down.Round(time.Second).String(), "giveUpAfter", limit.String())
+			err := fmt.Errorf("%w for %s, so the lease goes to a replica whose bus may", ErrTermBusLost, down.Round(time.Second))
+			cancel(err)
+			return err
+		}
+	}
+}
+
+// busDownTracker is watchBus's count of how long the connection has been
+// down without a break, separate from the ticker and the client so the
+// count itself can be tested on a clock the test steps.
+type busDownTracker struct {
+	downSince time.Time
+}
+
+// observe takes one look at the connection at now. A connected look starts
+// the count again; the first disconnected look starts it. It reports how
+// long the connection has been down and whether that reaches limit.
+func (b *busDownTracker) observe(connected bool, now time.Time, limit time.Duration) (time.Duration, bool) {
+	if connected {
+		b.downSince = time.Time{}
+		return 0, false
+	}
+	if b.downSince.IsZero() {
+		b.downSince = now
+		return 0, false
+	}
+	down := now.Sub(b.downSince)
+	return down, down >= limit
 }
 
 // RunWith is Run with the elected gateway's options.
@@ -775,6 +985,17 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	g.runCtx = ctx
+	// busErr is the bus watchdog's give-up, read once watched is closed.
+	var busErr error
+	watched := make(chan struct{})
+	if o.BusDownLimit > 0 && g.client != nil {
+		go func() {
+			defer close(watched)
+			busErr = g.watchBus(ctx, o.BusDownLimit, cancel)
+		}()
+	} else {
+		close(watched)
+	}
 	// Its first try before the relay starts, so on an install with the
 	// bucket every answer the relay posts is marked alike. Their retries
 	// start once the relay binds (afterBind): the provision Job creates both
@@ -798,6 +1019,13 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	if o.RelayBindDelay <= 0 {
 		var err error
 		if sub, err = g.bindRelay(ctx); err != nil {
+			// A bind still waiting when the watchdog gave up fails on the
+			// cancel; the give-up is the reason.
+			cancel(nil)
+			<-watched
+			if busErr != nil {
+				return busErr
+			}
 			return err
 		}
 		afterBind()
@@ -834,6 +1062,14 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 		if o.StopDrain != nil {
 			drain = o.StopDrain()
 		}
+		// A run that gave up on the bus can't ack what it renders anyway,
+		// and the lease is waiting: the lost-lease bound.
+		if errors.Is(context.Cause(ctx), ErrTermBusLost) {
+			drain = min(drain, lostLeaseRelayDrain)
+		}
+		// The turns waiting at the session cap are memory; each is told it
+		// was not started while the adapter can still post.
+		g.refuseParkedAtStop()
 		g.relayInFlight.drain(drain)
 		if sub != nil {
 			sub.Stop()
@@ -842,9 +1078,15 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	}()
 
 	g.startProfileDirectory(ctx)
+	g.startTriggerIngress(ctx)
 	go g.reapLoop(ctx)
+	go g.sweepDoorTasks(ctx)
 	if g.spawner != nil {
 		go g.sweepLoop(ctx)
+		go g.capQueueLoop(ctx)
+	}
+	if g.warmPoolOn() {
+		go g.warmPoolLoop(ctx)
 	}
 
 	// The adapter's delivery goroutines only enqueue (or refuse a console
@@ -852,9 +1094,15 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	// not the backend's.
 	err := g.adapter.Run(ctx, g.enqueueInbound)
 	// Ingress has stopped, so a bind still held back won't happen; once the
-	// bind goroutine is done, bindErr is safe to read.
+	// bind goroutine is done, bindErr is safe to read, and busErr once the
+	// watchdog is.
 	cancel(nil)
 	<-bound
+	<-watched
+	// The adapter's own failure wins over a give-up that raced it.
+	if busErr != nil && (err == nil || errors.Is(err, context.Canceled)) {
+		return busErr
+	}
 	if bindErr != nil {
 		return bindErr
 	}
@@ -1035,6 +1283,11 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 	// a program say "the gateway answered without starting a task" as a fact
 	// rather than as a guess about timing.
 	defer g.observeTurnFinished(msg.Conversation)
+	// The head of the session-cap line trying again: however this turn
+	// ends, the line must not stall behind it (capRetryDone).
+	if msg.capRetry != 0 {
+		defer g.capRetryDone(msg)
+	}
 
 	if g.droppedAtStop(msg) {
 		return
@@ -1044,7 +1297,7 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 	// counts the Hermes-side ingress before its allowlist, so the two halves
 	// of chatMessagesInboundTotal mean the same thing: a message a person
 	// sent, whether or not the gateway went on to answer it.
-	if platform, ok := metricsPlatformLabel(g.backendFor(msg)); ok {
+	if platform, ok := metricsPlatformLabel(g.backendFor(msg)); ok && !msg.capReplay {
 		g.metrics.messageInbound(platform)
 	}
 
@@ -1071,7 +1324,7 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 	//
 	// A chat turn's caller is a person, for whom a late answer beats none:
 	// the lock first, then a whole turn, as before the door existed.
-	if backend == injectBackend || backend == a2aBackend || backend == a2aGoogleBackend {
+	if backend == injectBackend || backend == a2aBackend || backend == a2aGoogleBackend || backend == a2aEntraBackend {
 		ctx, cancel := context.WithTimeout(g.runCtx, g.turnBudget)
 		defer cancel()
 		g.runTurn(ctx, msg, backend, principal)
@@ -1080,6 +1333,9 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 	l := g.lockSession(msg.Conversation)
 	l.Lock()
 	defer l.Unlock()
+	// A cap slot this turn took ends with the turn, whatever happened between
+	// the grant and the spawn (#6033).
+	defer g.releaseCapHold(msg.Conversation)
 	// The stop may have begun while this turn waited for the lock.
 	if g.droppedAtStop(msg) {
 		return
@@ -1110,6 +1366,7 @@ func (g *Gateway) runTurn(ctx context.Context, msg InboundMessage, backend, prin
 	l := g.lockSession(msg.Conversation)
 	l.Lock()
 	defer l.Unlock()
+	defer g.releaseCapHold(msg.Conversation)
 	if g.droppedAtStop(msg) {
 		return
 	}
@@ -1121,7 +1378,97 @@ func (g *Gateway) runTurn(ctx context.Context, msg InboundMessage, backend, prin
 			"conversation", msg.Conversation, "messageId", msg.MessageID, "err", err)
 		return
 	}
+	if taskID := g.matchSubmission(ctx, msg); taskID != "" {
+		// The door answers with the task only if it can read it back; if it
+		// can't, the turn goes on as a new one, as before the key existed,
+		// rather than ending with nothing a retry could change.
+		if g.observeSubmissionMatched(ctx, msg.Conversation, taskID) {
+			g.log.Info("turn repeats a submission the record holds; answered with its task",
+				"conversation", msg.Conversation, "messageId", msg.MessageID, "taskId", taskID)
+			return
+		}
+		g.log.Info("turn repeats a submission the door can't read back; taking it as a new turn",
+			"conversation", msg.Conversation, "messageId", msg.MessageID, "taskId", taskID)
+	}
 	g.routeTurn(ctx, msg, backend, principal)
+}
+
+// matchSubmission is the task the conversation's record holds for the
+// turn's submission key, or "": the dedupe that survives a handover. Run
+// under the session lock, so a repeat racing its first attempt waits for
+// that attempt's record write and finds its entry.
+//
+// A match counts only when the gateway can answer for the task: a terminal
+// on its stream, or still the record's active task. A task whose publish
+// failed has neither, nor has one whose end has left the stream. Such an
+// entry is skipped, not the end of the search: a retry of it was taken as a
+// new turn and stamped with the same key, so the newest entry the gateway can
+// answer for is the one a further retry is answered with. With none, the turn
+// goes on as a new one, as it did before the key existed. A record or stream
+// that can't be read is no match either. (The door can also answer from an
+// end it holds that the stream lacks; the gateway doesn't see those, and
+// takes such a retry as new.)
+func (g *Gateway) matchSubmission(ctx context.Context, msg InboundMessage) string {
+	if msg.SubmissionKey == "" {
+		return ""
+	}
+	rec, err := g.reg.Get(ctx, msg.Conversation)
+	if err != nil || rec == nil {
+		return ""
+	}
+	for i := len(rec.Tasks) - 1; i >= 0; i-- {
+		ref := rec.Tasks[i]
+		if ref.SubmissionKey != msg.SubmissionKey || ref.rootID() != ref.ID {
+			continue
+		}
+		st, err := g.probeConversation(ctx, msg.Conversation, ref.ID)
+		// An active task nothing has taken past the grace is not one to
+		// answer with: the heal in routeTurn ends it as never started, and
+		// the retry runs.
+		neverStarted := st.Active && st.ExecutorState == "" && st.Age > st.Grace
+		if err != nil || neverStarted || !(st.Final || (st.Active && st.TaskID == ref.ID)) {
+			g.log.Info("turn repeats a submission whose task can't be answered; looking further",
+				"conversation", msg.Conversation, "taskId", ref.ID, "err", err)
+			continue
+		}
+		return ref.ID
+	}
+	return ""
+}
+
+// conversationTasks is the ConversationTasks the gateway offers a door: the
+// chain roots a door session's record lists, oldest first, read with
+// nothing changed. A key that isn't a door session's reads as nothing, as
+// does a record filed under another key, so what a door rebuilds from is
+// only ever its own conversation's.
+func (g *Gateway) conversationTasks(ctx context.Context, conversation string) ([]string, error) {
+	if !isDoorSession(conversation) {
+		return nil, nil
+	}
+	rec, err := g.reg.Get(ctx, conversation)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil || rec.Key != conversation {
+		return nil, nil
+	}
+	var ids []string
+	for _, ref := range rec.Tasks {
+		if rec.doorVisible(ref.ID) {
+			ids = append(ids, ref.ID)
+		}
+	}
+	return ids, nil
+}
+
+// observeSubmissionMatched tells a SubmissionObserver that a turn repeated a
+// submission the record holds, and reports whether it answered the turn with
+// the task. No observer answers nothing.
+func (g *Gateway) observeSubmissionMatched(ctx context.Context, conversation, taskID string) bool {
+	if observer, ok := g.adapter.(SubmissionObserver); ok {
+		return observer.SubmissionMatched(ctx, conversation, taskID)
+	}
+	return false
 }
 
 // droppedNoticeKey is the once-per-sender memory's key: the backend the
@@ -1177,9 +1524,10 @@ func (g *Gateway) verifySender(msg InboundMessage) (backend, principal string, o
 		// else's message, and the adapter tells the clicker privately
 		// (InboundMessage.Shortcut).
 		//
-		// Nor for a press of Slack's Stop button: it asked the bot for
-		// nothing, and the notice would land in a thread the channel reads.
-		notified := msg.Unaddressed || msg.Shortcut || isSlackStop(msg, backend)
+		// Nor for a press of a Stop button, Slack's, Google Chat's or
+		// Teams's: it asked the bot for nothing, and the notice, which
+		// names the presser, would land in a thread the channel reads.
+		notified := msg.Unaddressed || msg.Shortcut || isSlackStop(msg, backend) || isChatStopPress(msg, backend)
 		if !notified {
 			key := droppedNoticeKey(backend, msg.AuthorID)
 			g.mu.Lock()
@@ -1209,6 +1557,11 @@ func (g *Gateway) verifySender(msg InboundMessage) (backend, principal string, o
 // route the message. The caller holds the conversation's session lock and
 // owns the context's clock.
 func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, principal string) {
+	// The turn as it arrived, for the session-cap line to park and deliver
+	// again whole (session_cap_queue.go), before anything below rewrites it.
+	if g.spawner != nil && parksAtCap(backend) && !g.unpostableTrigger(msg.Conversation) {
+		ctx = withParkableTurn(ctx, msg)
+	}
 	rec, err := g.reg.Get(ctx, msg.Conversation)
 	if err != nil {
 		g.log.Error("session lookup failed", "conversation", msg.Conversation, "err", err)
@@ -1282,7 +1635,9 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// (probeConversation) reports the same facts and heals nothing: the
 	// heal writes the record under this conversation's lock, and a read
 	// that also wrote would be a second writer racing the next turn.
-	g.healActiveTask(ctx, rec)
+	// A wake the heal starts checks the cap for itself, never parking this
+	// turn: the turn meets the cap on its own route below.
+	g.healActiveTask(withoutParking(ctx), rec)
 	// A card-stop control past its bound whose timer this process never
 	// held (it started before a restart) is given up here, before the stop
 	// switch reads it as in flight.
@@ -1305,7 +1660,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		// Post-flip, every conversation is a session already, so
 		// "/session <text>" is <text>: the ordinary turn it would have been
 		// without the prefix, not a confirmation that drops the ask.
-		msg.Text, sessionCmd = sessionRest, false
+		msg, sessionCmd = wordsAfter(msg, sessionRest), false
 	}
 	// The bare "/feedback" and "/feedback summary" are answered in place
 	// whatever the conversation's route or task state; any other text after
@@ -1317,8 +1672,9 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// An explicit cancel from a backend that can express one is read before
 	// the text is read at all: it is not an ask, and a program must never
 	// have to spell "stop" to reach a control path. Read after the strip
-	// above, so a post-flip "/session stop" is the stop it unwraps to.
-	stopping := msg.Intent == IntentCancel || chattext.IsStop(msg.Text)
+	// above, so a post-flip "/session stop" is the stop it unwraps to. Any
+	// other intent keeps its own meaning whatever its text says.
+	stopping := msg.Intent == IntentCancel || (msg.Intent == "" && chattext.IsStop(msg.Text))
 	// A program holds a delegation chain's root id only (observedAs), so a
 	// cancel naming the root while the chain runs is a cancel of the task
 	// that is running: the child, or the wake. Published at the root's own
@@ -1338,6 +1694,15 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			if last, ok := rec.chainLast(root); ok {
 				msg.TaskID = last.ID
 			}
+		} else if ok && isChatStopPress(msg, backend) && activeRef.ID != "" &&
+			root.rootID() == activeRef.rootID() && g.liveNode(ctx, rec, root) {
+			// Google Chat's Stop button on a fan-out child's line: once the
+			// delegating turn's line has closed, the children's lines carry the
+			// only Stop buttons. A press on a child still live in the running
+			// tree is a stop of that tree, so it takes the active task's stop
+			// path (stopTree). A press on a child that has ended stays a stale
+			// button below.
+			msg.TaskID = active.TaskID
 		}
 	}
 	// Google Chat's Stop button with the card stop armed: a press on the
@@ -1347,7 +1712,12 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		g.cfg.CardStop && g.cardStopRoute(rec) {
 		msg.TaskID = ""
 	}
+	// A conversation with a turn waiting at the session cap: what a later
+	// message does waits behind that turn, but a stop or a status ask is
+	// answered now (routeParked).
+	parked := g.routeParked(rec, msg, backend, stopping)
 	switch {
+	case parked:
 	case msg.Intent == "" && bareFeedback:
 		// Answered without touching the record's task state: not a steer,
 		// not a stop, not a new task.
@@ -1361,6 +1731,11 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		if !g.sessionCommand(ctx, rec, msg, backend, sessionRest, principal, authority) {
 			return
 		}
+	case msg.Intent == "" && active != nil && chattext.IsStatusQuery(msg.Text, wideStatus) && rec.fanOutPending(active.TaskID):
+		// A turn whose batch runs answers from the tree: each child still
+		// running, by addressee and target, with its state.
+		parent, _ := rec.TaskRefFor(active.TaskID)
+		g.answerFanOutStatus(ctx, rec, parent)
 	case msg.Intent == "" && active != nil && chattext.IsStatusQuery(msg.Text, wideStatus):
 		g.answerStatusByReplay(ctx, rec)
 	case msg.Intent == "" && msg.TopLevel && active == nil && chattext.IsStatusQuery(msg.Text, false):
@@ -1369,27 +1744,40 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		// chattext.IsStatusQuery is a phrase set, so a real question such
 		// as "how is the deploy doing" still starts a task.
 		g.post(rec.Key, topLevelNothingRunningNotice)
-	case stopping && isSlackStop(msg, backend) &&
+	case stopping && isChatStopPress(msg, backend) && msg.TaskID != "" && (active == nil || active.TaskID != msg.TaskID):
+		// Google Chat's Stop button and Teams's name their task
+		// (gchat_stop.go, teams_press.go): a
+		// press on a task that is not the running one is a stale button,
+		// answered on its own line, and cancels nothing. Read before the
+		// requester gate below: it cancels nothing, so anyone may heal a
+		// dead line.
+		g.chatStopStale(rec, msg)
+	case stopping && isStopPress(msg, backend) &&
 		!mayStop(rec, backend, TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}):
-		// Only the people who asked for work in a Slack thread may press
-		// its Stop button (stopgate.go). Anyone else's press cancels
-		// nothing and posts nothing. A typed `stop` keeps the rule below.
-		g.log.Info("slack stop refused: not a requester in this conversation", "conversation", rec.Key)
+		// Only the people who asked for work in a thread may press its Stop
+		// button, Slack's native one or the one drawn on Google Chat or
+		// on Teams (stopgate.go). Anyone else's press cancels nothing; on
+		// Google Chat, in a space, the presser alone is told so, and on
+		// Teams the running task's line says so. A typed `stop` keeps the
+		// rule below.
+		g.log.Info("stop press refused: not a requester in this conversation", "backend", backend, "conversation", rec.Key)
+		// A task a requester has already asked to stop (Detached) is
+		// settling: its line reads "cancel sent", and a line telling the
+		// presser to type stop would be stale advice, so nothing is said.
+		if active := rec.ActiveTask; active == nil || !active.Detached {
+			g.tellRefusedPresser(rec.Key, msg, backend)
+			g.tellRefusedOnLine(rec, msg, backend)
+		}
 	case stopping && isSlackStop(msg, backend) && g.cardStopWanted(rec, msg):
 		g.slackStop(ctx, rec, authority, backend)
-	case stopping && isChatStopPress(msg, backend) && msg.TaskID != "" && (active == nil || active.TaskID != msg.TaskID):
-		// Google Chat's Stop button names its task (gchat_stop.go): a
-		// press on a task that is not the running one is a stale button,
-		// answered on its own line, and cancels nothing.
-		g.chatStopStale(rec, msg)
 	case stopping && isChatStopPress(msg, backend) && msg.TaskID != "":
 		// A press on the running task answers on that task's own line, and
 		// posts nothing (chat_stop_press.go). With the card stop armed the
 		// press was made a typed stop above, and takes that path below.
 		g.chatStopPress(ctx, rec, msg, authority)
 	case stopping && isChatTypedStop(msg, backend) && active != nil && active.StatusMsgID != "" && !g.cardStopWanted(rec, msg):
-		// A stop typed on Google Chat with a line to answer on answers as a
-		// press does, on the line, and posts nothing (chat_stop_press.go):
+		// A stop typed on Google Chat or Teams with a line to answer on answers
+		// as a press does, on the line, and posts nothing (chat_stop_press.go):
 		// the cancel, or "cancel already sent" while its terminal is
 		// pending. With the card stop armed, or no line, it takes the typed
 		// stop's path below, posts and all.
@@ -1448,6 +1836,18 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		// follow-up to whatever runs here; steering it in would drop the
 		// profile and its parameters without a word.
 		g.post(rec.Key, noticeTurnNotStarted+noticeProfileWhileRunning)
+	case active != nil && !active.Detached && msg.Intent == IntentConfirm:
+		// A confirm is a new task's grant, and a steer cannot widen what
+		// the running task was granted: refused rather than steered in as
+		// text that asks for a change the task has no permit to make.
+		g.post(rec.Key, noticeTurnNotStarted+noticeConfirmWhileRunning)
+	case active != nil && !active.Detached && rec.fanOutPending(active.TaskID):
+		// Text while a batch runs steers nothing: a session's turn that
+		// asked has ended, a profile parent is waiting on its children,
+		// and which task the text was meant for isn't for the gateway to
+		// guess.
+		parent, _ := rec.TaskRefFor(active.TaskID)
+		g.refuseFanOutSteer(rec, parent)
 	case active != nil && !active.Detached:
 		// The one routing decision with no other log line: a new task logs
 		// "ingress", a heal logs itself, but a steer used to be silent, and
@@ -1464,7 +1864,10 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		var route *profileRoute
 		if msg.Profile != "" {
 			requester := TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}
-			tier, err := requesterTier(requester)
+			// Every author whose text reaches the task, this one included:
+			// a thread runs at its authors' common tier (tierFor).
+			authors, unknown, _ := delegateAuthors(rec, requester)
+			tier, err := g.tierFor(authors, unknown)
 			if err == nil {
 				route, err = g.profileRouteFor(msg.Profile, msg.Parameters, tier, lib.SubmitKindTop)
 			}
@@ -1512,9 +1915,12 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			if rec.Profile == "" {
 				rec.Profile = sessionProfile
 			}
+			// Always minted, never a warm pod: a one-shot Delegate on a
+			// fixed-route conversation must not inherit a reused pod's
+			// lifetime (warmClaimEligible).
 			rec.BusSession = mintSessionName(rec.Profile)
 			rec.Addressee = rec.BusSession
-			msg.Text = rest
+			msg = wordsAfter(msg, rest)
 		} else if rec.SessionRouted {
 			// A new task on the session route goes to the conversation's
 			// live pod when it can take it, and to a fresh incarnation
@@ -1550,8 +1956,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 				}
 				rec.SessionRouted = true
 				rec.Profile = sessionProfile
-				rec.BusSession = mintSessionName(rec.Profile)
-				rec.Addressee = rec.BusSession
+				g.claimOrMint(ctx, rec)
 			}
 		}
 		// The busy notice: counted once the task is on the bus, leaving the
@@ -1570,12 +1975,59 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	}
 }
 
-// backendFor names the ingress one message arrived through. A message that
-// names none is the configured backend's, which is the Discord and Google
-// Chat adapters' case; the inject door and the console adapter stamp their
-// own, because either can be armed beside a real backend and the authority
-// block must say which door a task came in through rather than which backend
-// the process was configured with.
+// agentText is the text a turn puts to an agent: the quoted ask the adapter
+// composed beside the member's words, when the message quoted one
+// (InboundMessage.Quoted), and the words otherwise. It is read at the two
+// sinks a turn's text leaves through, startTask and steerTask, and nowhere
+// before: every matcher routeTurn and sessionCommand run on the way there
+// reads Text, the words as typed, so a quote-reply "stop" on a running task
+// stops it, a quote-reply status ask is answered as one where routeTurn
+// answers a status ask at all (a running task; a DM's top level with none),
+// and a bare "delegate" stays the one word IsDelegate refuses; whatever
+// those matchers hand to an agent carries the quote, the same words
+// elsewhere ("status" in a space with nothing running) included. A bare
+// quote has empty Text and a Quoted ask, and no matcher reads "" as its
+// command, so it reaches an agent whole.
+func agentText(msg InboundMessage) string {
+	if msg.Quoted != "" {
+		return msg.Quoted
+	}
+	return msg.Text
+}
+
+// wordsAfter is the turn with rest, what a matcher left of the member's
+// words after taking its command word off them ("/session <text>" is
+// <text>, "delegate <task>" is <task>), in Text's place. A quoted ask opens
+// with the words as typed (InboundMessage.Quoted, "the member's words
+// followed by the message they quoted"), so the command word comes off its
+// head the same way and an agent reads the task and the quote, not the
+// command. A turn with no quote is the rest alone.
+func wordsAfter(msg InboundMessage, rest string) InboundMessage {
+	if msg.Quoted != "" && strings.HasPrefix(msg.Quoted, msg.Text) {
+		msg.Quoted = rest + strings.TrimPrefix(msg.Quoted, msg.Text)
+	}
+	msg.Text = rest
+	return msg
+}
+
+// noteUnreadQuote posts the one line a member is owed when the message they
+// quoted could not be read (InboundMessage.QuotedUnread), in the
+// conversation, ahead of the turn that now reads their words alone. It runs
+// at the two sinks that hand words to an agent, startTask and steerTask,
+// and nowhere else: a "stop" or a status ask the router answers itself never
+// needed the quote, so no line says it was not read.
+func (g *Gateway) noteUnreadQuote(conversation string, msg InboundMessage) {
+	if msg.QuotedUnread {
+		g.post(conversation, gchatQuotedUnreadWords)
+	}
+}
+
+// backendFor names the ingress one message arrived through. Behind the mux
+// every chat message is stamped with its adapter's key, and the inject door
+// stamps its own; a message that names none comes from a hand-built
+// single-adapter gateway with no mux and is the configured backend's. The
+// authority block says which door a task came in through rather than which
+// backend the process was configured with.
 func (g *Gateway) backendFor(msg InboundMessage) string {
 	if msg.Backend != "" {
 		return msg.Backend
@@ -1614,8 +2066,23 @@ func (g *Gateway) principalMapFor(backend string) *PrincipalMap {
 // nothing to heal and, for a detached task, the cancel already published is
 // the answer the conversation is waiting on.
 func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
+	// Tasks a stop canceled whose terminal never came are ended first,
+	// whatever holds the conversation now (healStoppedTasks).
+	if g.healStoppedTasks(ctx, rec) {
+		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+			g.log.Error("healed record write failed", "conversation", rec.Key, "err", err)
+		}
+	}
 	active := rec.ActiveTask
 	if active == nil || active.Detached {
+		return
+	}
+	// A turn whose batch is on the record whole and still running holds the
+	// conversation for its children: they are what is healed, not its own
+	// hand-off line (healFanOut). A batch cut short heals below, where its
+	// request is read back from the stream and finished (delegationHandled).
+	if ref, ok := rec.TaskRefFor(active.TaskID); ok && ref.Tier == "" && ref.batchComplete() && rec.fanOutPending(active.TaskID) {
+		g.healFanOut(ctx, rec, active, ref)
 		return
 	}
 	// The addressee the task's own subjects carry, as probeConversation
@@ -1625,6 +2092,27 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 	// reaches; reading it off the ref keeps the heal from depending on that.
 	addressee := rec.AddresseeFor(active.TaskID)
 	task, terminalSubject, storedAt, err := g.client.TasksGetTerminal(ctx, addressee, active.TaskID)
+	// A profile parent still waiting on its batch has its children healed
+	// first, an end the relay missed or couldn't send going to it now
+	// (healProfileBatch), and is then healed below as any task is: its own
+	// terminal is its end. One whose own terminal is already on the stream
+	// (the relay missed it) has ended: its children's ends are still booked
+	// (a child that completed is recorded completed, not cancelled as live
+	// below), but none is sent to it: for that pass it is marked endedUnread,
+	// in memory only, which profileParentListens reads. Its own terminal is
+	// then handled below as always (TerminalObserved, its result's delivery).
+	// A read that failed leaves it unmarked, and the batch heal sends as
+	// before.
+	if ref, ok := rec.TaskRefFor(active.TaskID); ok && ref.Tier != "" && ref.fanOut() && ref.batchComplete() {
+		ended := err == nil && task.Final
+		if ended {
+			rec.setEndedUnread(active.TaskID, true)
+		}
+		g.healProfileBatch(ctx, rec, ref)
+		if ended {
+			rec.setEndedUnread(active.TaskID, false)
+		}
+	}
 	healed := false
 	var healedSource TerminalSource
 	var healedTask *lib.Task // the terminal the heal found, shape (a) only
@@ -1684,7 +2172,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		// caller classifying a bridge's own failure by its reason token
 		// would grade it as the persona's for the one that came this way.
 		source := TerminalFromExecutor
-		if terminalSubject == lib.TaskSupervisorSubject(addressee, active.TaskID) {
+		if lib.IsTaskSupervisorSubject(terminalSubject, addressee, active.TaskID) {
 			source = TerminalFromSupervisor
 		}
 		// The deliverable too, from the stream, for the same program: the
@@ -1698,13 +2186,20 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 				}
 			}
 		}
+		// A canceled task's card-stop result, the one part of a canceled
+		// result a program's caller is handed (CardStopObserver).
+		if task.State == lib.StateCanceled {
+			if art := task.Artifact(lib.ArtifactResult); art != nil {
+				g.observeCardStop(rec, active.TaskID, art.Parts)
+			}
+		}
 		g.logTaskTerminal(rec, addressee, active.TaskID, task.State, source, finalMessageText(task))
 		// A console client is told the task handed work to cards, as the
 		// relay tells it (relayTerminal): the fold read here carries the
 		// handoff too, so a heal-found end is not the one path without it.
 		if isConsoleConversation(rec.Key) && handedOff(task.State, foldHandedOff(task)) {
 			root, _ := rec.observedAs(active.TaskID)
-			g.consoleCardsPending.put(root, "")
+			rec.markCardsPending(root)
 		}
 		// Under the chain's root, and not at all for a child: its result
 		// is the wake's to digest, not the root's deliverable, and the
@@ -1792,7 +2287,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 			}
 			g.editLine(rec.Key, active.StatusMsgID, withLineNote(terminalLine(state, ""), active.LineNote), "")
 		}
-		rec.ActiveTask = nil
+		g.releaseEndedTask(ctx, rec, active)
 		// The same rule as relayTerminal's, for the same terminal reaching
 		// the record by the other route: an executor's end of the task is
 		// activity, and the session-thread window opens at the answer (the
@@ -1897,20 +2392,16 @@ func (g *Gateway) relayLagStart(taskID string, storedAt, now time.Time) time.Tim
 // acts twice.
 func (g *Gateway) relayUnrelayedDelegation(ctx context.Context, rec *SessionRecord, taskID, addressee string, task *lib.Task, terminalSubject string) {
 	source := TerminalFromExecutor
-	if terminalSubject == lib.TaskSupervisorSubject(addressee, taskID) {
+	if lib.IsTaskSupervisorSubject(terminalSubject, addressee, taskID) {
 		source = TerminalFromSupervisor
 	}
-	g.mu.Lock()
-	rs, ok := g.relays[taskID]
-	if !ok {
-		rs = &relayState{}
-		g.relays[taskID] = rs
-	}
-	g.mu.Unlock()
+	rs := g.relayFor(taskID)
 	g.runFoldedDelegate(ctx, rec, rs, taskID, addressee, task)
 	status := lib.StatusUpdate{TaskID: taskID, ContextID: task.ContextID,
 		Status: lib.TaskStatus{State: task.State, Message: task.FinalMessage}, Final: true}
-	g.relayTerminal(ctx, rec, rs, taskID, status, source)
+	// The heal has no delivery to hand back: a scheduled report's failed post
+	// is its last (terminalTry zero).
+	g.relayTerminal(ctx, rec, rs, taskID, status, source, terminalTry{})
 }
 
 // runFoldedDelegate runs the delegate request a task's fold carries, if any,
@@ -2001,6 +2492,10 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 		Backend:    g.backend,
 		InjectOnly: g.backend == injectBackend,
 		Grace:      g.cfg.FirstEventGrace,
+		Route:      "platform",
+	}
+	if g.cfg.DefaultAddressee == RouteSession {
+		state.Route = RouteSession
 	}
 	rec, err := g.reg.Get(ctx, key)
 	if err != nil {
@@ -2043,11 +2538,15 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 			read = active.TaskID
 		}
 	}
+	if ref, ok := rec.TaskRefFor(taskID); ok {
+		state.Canceled = ref.Canceled
+	}
 	switch {
 	case active != nil && active.TaskID == read:
 		state.Active = true
 		state.SubmittedAt = active.SubmittedAt
 		state.Detached = active.Detached
+		state.StatusMsgID = active.StatusMsgID
 		if !active.SubmittedAt.IsZero() {
 			state.Age = time.Since(active.SubmittedAt)
 		}
@@ -2074,6 +2573,12 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 				}
 			}
 		}
+	}
+	// The cancel on the task the read folds, too: a cancel naming a
+	// delegating root while a child or a wake runs lands on that running
+	// task (routeTurn), so the root's own entry doesn't carry it.
+	if ref, ok := rec.TaskRefFor(read); ok && ref.Canceled {
+		state.Canceled = true
 	}
 	task, terminalSubject, terr := g.client.TasksGetAttributed(ctx, addressee, read)
 	// What the fold shows about a delegate request, for the hand-off rule
@@ -2124,11 +2629,16 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 			// only the executor's; a supervisor terminal says an executor
 			// died or never ran, which is the install's.
 			state.TerminalSource = TerminalFromExecutor
-			if terminalSubject == lib.TaskSupervisorSubject(addressee, read) {
+			if lib.IsTaskSupervisorSubject(terminalSubject, addressee, read) {
 				state.TerminalSource = TerminalFromSupervisor
 			}
 			if art := task.Artifact(lib.ArtifactResult); art != nil {
 				state.Result = joinTextParts(art.Parts)
+				if res, ok := cardStopResultOf(art.Parts); ok {
+					if part, err := lib.CardStopPart(lib.CardStop{CardStopResult: res}); err == nil {
+						state.CardStopText, state.CardStop = canceledCardStopText(res), &part
+					}
+				}
 			}
 			if task.FinalMessage != nil {
 				state.Reason = joinTextParts(task.FinalMessage.Parts)
@@ -2152,6 +2662,8 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 		state.Usage, state.ChildUsage, state.UsagePartial = g.chainUsage(ctx, rec, taskID, read, readTask)
 	}
 	state.ChildAddressees = chainChildAddressees(rec, taskID)
+	state.SessionPod = turnSessionPod(rec, taskID)
+	state.ChildCount = chainChildCount(rec, taskID)
 	// A session turn whose request minted no child: its own completed is
 	// the hand-off line, and the observers were told the root failed with
 	// the reason (observeEnded). Report the same, by the same rule, on a
@@ -2237,6 +2749,38 @@ func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, re
 // profile's own name, or platform), once each, in the record's order, which is the order
 // they were delegated. Empty, not nil, when the chain delegated nothing, so
 // the wire tells "none" from "unknown"; nil only when taskID is unknown.
+// turnSessionPod is the session pod that ran taskID, a task rec owns: the
+// record's pod when the turn's latest front-door task was published to it,
+// "" when it went elsewhere (the platform, or a pod the conversation has
+// since replaced), and nil for a task rec doesn't own, so a read never yields
+// a pod for another conversation's task (#7653).
+//
+// A delegation chain's root is read for the whole turn, and its wake can run
+// on a fresh pod when it can't reuse the live one (startWake,
+// freshIncarnation): the root stays addressed to the old pod. So for a root
+// the front-door task is its chain's last wake when there is one, as the
+// probe's own stream read follows the chain (chainLast); a child never runs
+// on the session pod, and is compared as itself.
+func turnSessionPod(rec *SessionRecord, taskID string) *string {
+	ref, ok := rec.TaskRefFor(taskID)
+	if !ok {
+		return nil
+	}
+	front := ref
+	if ref.rootID() == ref.ID {
+		for _, t := range rec.Tasks {
+			if t.Role == taskRoleWake && t.rootID() == ref.ID {
+				front = t
+			}
+		}
+	}
+	pod := ""
+	if rec.PodName != "" && front.Addressee == rec.PodName {
+		pod = rec.PodName
+	}
+	return &pod
+}
+
 func chainChildAddressees(rec *SessionRecord, taskID string) []string {
 	ref, ok := rec.TaskRefFor(taskID)
 	if !ok {
@@ -2251,6 +2795,30 @@ func chainChildAddressees(rec *SessionRecord, taskID string) []string {
 		out = append(out, t.Addressee)
 	}
 	return out
+}
+
+// chainChildCount is how many child tasks the delegation chain rooted at
+// taskID's root minted: every delegation, so two to the same addressee count
+// two where chainChildAddressees names it once. A child minted without an
+// addressee still counts, since it is a delegation whomever it went to. Zero
+// when the chain delegated nothing; nil only when taskID is unknown, so the
+// wire tells "none" from "unknown" as the addressees do. It counts the
+// children the record still holds: a long-lived conversation whose history
+// trim (trimHistory) dropped old child entries under a live root counts
+// fewer, which a fresh bench conversation never reaches.
+func chainChildCount(rec *SessionRecord, taskID string) *int {
+	ref, ok := rec.TaskRefFor(taskID)
+	if !ok {
+		return nil
+	}
+	root := ref.rootID()
+	n := 0
+	for _, t := range rec.Tasks {
+		if t.Role == taskRoleChild && t.rootID() == root {
+			n++
+		}
+	}
+	return &n
 }
 
 // usageSum is turns folded by lib.UsageTotal, or nil when there are none.
@@ -2284,6 +2852,7 @@ func (g *Gateway) retireIncarnation(ctx context.Context, rec *SessionRecord, why
 		if err := g.spawner.Delete(ctx, rec.PodName); err != nil {
 			g.log.Warn(why+": incarnation delete failed; pod may linger", "pod", rec.PodName, "err", err)
 		}
+		g.kickCapQueue()
 	}
 	rec.PodName = ""
 	return true
@@ -2310,8 +2879,9 @@ func (g *Gateway) freshIncarnation(ctx context.Context, rec *SessionRecord) bool
 	if !g.retireIncarnation(ctx, rec, "session route", retireRefusalNotStarted) {
 		return false
 	}
-	rec.BusSession = mintSessionName(rec.Profile)
-	rec.Addressee = rec.BusSession
+	// A new conversation's first turn may be handed a warm pod instead of a
+	// fresh name (warm_pool.go); everything else mints, as before.
+	g.claimOrMint(ctx, rec)
 	return true
 }
 
@@ -2398,7 +2968,14 @@ func (g *Gateway) sessionCommand(ctx context.Context, rec *SessionRecord, msg In
 		rec.Profile = sessionProfile
 	}
 	g.log.Info("session route on", "conversation", rec.Key, "firstTurn", rest != "", "taskRunning", running)
+	fanOutRunning := running && rec.fanOutPending(rec.ActiveTask.TaskID)
 	switch {
+	case rest == "" && fanOutRunning:
+		// A message while the batch runs is refused, not a steer, so the
+		// running-task promise below would be false.
+		parent, _ := rec.TaskRefFor(rec.ActiveTask.TaskID)
+		g.post(rec.Key, fmt.Sprintf(noticeSessionOnDuringFanOut, rec.batchLeft(parent), g.cfg.DefaultAddressee))
+		return true
 	case rest == "" && running:
 		// Truthful about the order: the next message steers the running
 		// task (the steer case below), so it is the one after the task
@@ -2408,17 +2985,23 @@ func (g *Gateway) sessionCommand(ctx context.Context, rec *SessionRecord, msg In
 	case rest == "":
 		g.post(rec.Key, sessionOnAck(backend, rec.Kind, conversationIsOwnThread(backend, rec.Key), g.cfg.DefaultAddressee))
 		return true
+	case fanOutRunning && rec.AddressedToOwnSession():
+		// The steer case's text during a batch: refused as a plain message
+		// is (routeTurn), never steered into the parent's ended turn.
+		parent, _ := rec.TaskRefFor(rec.ActiveTask.TaskID)
+		g.refuseFanOutSteer(rec, parent)
+		return true
 	case running && rec.AddressedToOwnSession():
 		// Already on the route with its own task running: the text is what
 		// a plain message would have been, a steer into that task.
-		msg.Text = rest
+		msg = wordsAfter(msg, rest)
 		g.steerTask(ctx, rec, msg, backend, authority)
 		return true
 	case running:
 		g.post(rec.Key, "🧵 session route on — a task is still running, so that message was not sent; send it again when the task finishes")
 		return true
 	}
-	msg.Text = rest
+	msg = wordsAfter(msg, rest)
 	if !g.nextIncarnation(ctx, rec) {
 		return false
 	}
@@ -2464,6 +3047,13 @@ func conversationIsOwnThread(backend, conversation string) bool {
 	case slackBackend:
 		_, threadTS, ok := slackChannelThread(conversation)
 		return ok && threadTS != ""
+	case teamsBackend:
+		// A channel thread carries its ;messageid= suffix. A bare channel id
+		// names the whole channel, and a personal or group chat has no
+		// threads: every message there shares one key, so the generic
+		// wording (sessionOnAck) is the true one.
+		id, ok := strings.CutPrefix(conversation, teamsKeyPrefix)
+		return ok && strings.Contains(id, teamsThreadToken)
 	}
 	return false
 }
@@ -2507,7 +3097,21 @@ func conversationIsOwnThread(backend, conversation string) bool {
 // clock would hold a true the registry had already withdrawn). For a
 // running task there is no bound to hand over, so it is now + IdleTTL: the
 // adapter asks again then, and a task still running is answered again.
+//
+// A conversation whose turn waits in the session-cap line is a session too,
+// though nothing has started in it yet: its stop, its status ask and its
+// later messages are what routeParked answers, and an adapter that dropped
+// them as replies to a thread the gateway is not in would leave the person
+// unable to reach their place in line. The line is memory, not the
+// registry, so it is read first, under capMu alone, and its true comes with
+// an until of now: the adapter asks again on the next reply, so a thread
+// whose turn has left the line (stopped, refused, or started, when
+// TaskStarted marks it anyway) carries no unmentioned reply on the line's
+// word after that.
 func (g *Gateway) hasSession(ctx context.Context, conversation string) (bool, time.Time, error) {
+	if g.parkedAtCap(conversation) {
+		return true, time.Now(), nil
+	}
 	rec, err := g.reg.Get(ctx, conversation)
 	if err != nil || rec == nil {
 		return false, time.Time{}, err
@@ -2555,6 +3159,27 @@ func (g *Gateway) showsTaskStatus(conversation string) bool {
 	return ok && shower.ShowsTaskStatus(conversation)
 }
 
+// tellRefusedPresser posts refusedPressNotice to the presser of msg alone,
+// in conversation, where tellsRefusedPresser says so (stopgate.go), through
+// the backend's private post (PrivatePoster). A post that fails is logged
+// and nothing more: the press cancelled nothing either way, and the typed
+// stop the notice names still works.
+func (g *Gateway) tellRefusedPresser(conversation string, msg InboundMessage, backend string) {
+	if !tellsRefusedPresser(msg, backend) {
+		return
+	}
+	poster, ok := g.adapter.(PrivatePoster)
+	if !ok {
+		g.log.Warn("refused stop press: the adapter posts no private message", "backend", backend, "conversation", conversation)
+		return
+	}
+	if err := poster.PostPrivate(conversation, msg.Viewer, refusedPressNotice); err != nil {
+		g.log.Warn("refused stop press: the presser's notice was not posted", "backend", backend, "conversation", conversation, "err", err)
+		return
+	}
+	g.log.Info("refused stop press: the presser was told privately", "backend", backend, "conversation", conversation)
+}
+
 // observeTaskStarted and observeTaskTerminal tell an adapter that implements
 // TaskObserver about a task's two ends. Both are no-ops for an adapter that
 // does not implement the interface -- Discord and gchat, for which a human
@@ -2584,6 +3209,11 @@ func (g *Gateway) observeTaskStarted(conversation, taskID string) {
 // the task its turn started, without reading TASKS.
 func (g *Gateway) observeTaskTerminal(rec *SessionRecord, taskID string, state lib.TaskState, source TerminalSource, reason string) {
 	g.metrics.taskTerminal(state, source)
+	// The task's pod is idle now, so the cap can evict it, or it is
+	// exiting: a slot for the session-cap line, maybe.
+	if g.spawner != nil {
+		g.kickCapQueue()
+	}
 	if observer, ok := g.adapter.(TaskObserver); ok {
 		observer.TaskTerminal(rec.Key, taskID, state, source, reason)
 	}
@@ -2601,7 +3231,9 @@ func (g *Gateway) consoleFrame(rec *SessionRecord, taskID string, state lib.Task
 		return
 	}
 	delivered, ok := g.consoleResults.take(taskID)
-	_, cardsPending := g.consoleCardsPending.take(taskID)
+	// The chain's mark is on its root's entry (TaskRef.CardsPending), taken
+	// here once; the caller writes the record.
+	cardsPending := rec.takeCardsPending(taskID)
 	text := terminalNotice(state, reason)
 	// An end the gateway declared itself carries no executor reason; its
 	// frame says what the page's notice says rather than the bare line.
@@ -2641,8 +3273,11 @@ func (g *Gateway) consoleFrame(rec *SessionRecord, taskID string, state lib.Task
 // ends join on taskId. It is logged by the task's own id, for every task
 // that wrote an ingress line - a delegated child and a wake included - and
 // not from observeTaskTerminal, which names a chain by its root and is
-// called only for the task whose end is the chain's (observedAs). The
-// addressee is the one the task was published to, which is what ingress
+// called only for the task whose end is the chain's (observedAs). The one
+// line under a task's id that is not that task's own terminal is a chain's
+// wake-not-started end, logged under its root with its own source
+// (observeChainEnd, terminalLogChainEnd).
+// The addressee is the one the task was published to, which is what ingress
 // logged; after a Delegate re-home rec.Addressee is not it, so each caller
 // passes the one it holds. Chat already showed the user the reason; the log
 // keeps only its token (reasonToken), so a failing install's log says how
@@ -2714,6 +3349,40 @@ func (g *Gateway) observeTaskDelivered(rec *SessionRecord, taskID, result string
 	if stash && isConsoleConversation(rec.Key) {
 		g.consoleResults.put(taskID, result)
 	}
+}
+
+// observeCardStop hands a CardStopObserver a canceled task's card-stop
+// result, read from the result's cardStop part (the result form only). The
+// gateway writes both halves itself: the text in its own wording
+// (canceledCardStopText) and the part re-encoded from the parsed result
+// (lib.CardStopPart), so none of the executor's text and no field the
+// schema doesn't name reaches a door's caller: a canceled turn's partial
+// answer, chunked into the same artifact, stays unrendered. A result with
+// no such part hands over nothing. Announced under the chain's root, and
+// only for the task whose end is the chain's, as observeDelivered.
+func (g *Gateway) observeCardStop(rec *SessionRecord, taskID string, parts []lib.Part) {
+	res, ok := cardStopResultOf(parts)
+	if !ok {
+		return
+	}
+	id, ends := rec.observedAs(taskID)
+	if !ends {
+		return
+	}
+	part, err := lib.CardStopPart(lib.CardStop{CardStopResult: res})
+	if err != nil {
+		return
+	}
+	if observer, ok := g.adapter.(CardStopObserver); ok {
+		observer.TaskCardStop(rec.Key, id, canceledCardStopText(res), part)
+	}
+}
+
+// canceledCardStopText is a canceled task's card-stop result as a door's
+// caller reads it: "canceled; " and the gateway's own reply for the result
+// (cardStopReply, titles cleaned as there).
+func canceledCardStopText(r *lib.CardStopResult) string {
+	return "canceled; " + cardStopReply(r, false)
 }
 
 // finalMessageText is the text of a folded task's terminal status message,
@@ -2856,16 +3525,25 @@ func isMaxBytes(err error) bool {
 type taskStart struct {
 	// Text is the turn's ask.
 	Text string
+	// ReplyTo is InboundMessage's: the task whose report the turn answers,
+	// put on the submission as a replyTo part. Empty on a turn the gateway
+	// starts on its own.
+	ReplyTo string
 	// MessageID and Principal feed only the ingress log: the backend message
 	// id the audit chain joins on, and the plaintext principal. A turn the
 	// gateway starts on its own (a child, a wake) has no backend message.
 	MessageID string
 	Principal string
+	// SubmissionKey is InboundMessage's, stamped on the task's history entry.
+	SubmissionKey string
 	// Click and Answer are InboundMessage's: the turn continues the
 	// conversation's previous ask, whose message its chain marks. A click
 	// names no message of its own; an answer with no earlier chain marks
 	// itself.
 	Click, Answer bool
+	// ArrivedAt is InboundMessage's: when the adapter received the turn, the
+	// start of the first-ack time; zero where the adapter does not set it.
+	ArrivedAt time.Time
 	// Requester is stored on the history entry as given — backend and the
 	// already-pseudonymized subject. startTask hashes a human's author id;
 	// a child copies its parent turn's entry.
@@ -2876,6 +3554,13 @@ type taskStart struct {
 	// CorrelationID empty mints a fresh one, which is a human turn: the
 	// originating user interaction. A child rides its parent's.
 	CorrelationID string
+	// ProfileChain goes onto a profile task's history entry (TaskRef):
+	// the waiting profile tasks above it, set only by a profile parent's
+	// child mint.
+	ProfileChain []string
+	// Scheduled goes onto the task's history entry (TaskRef.Scheduled): a
+	// profile task's below a scheduled run, or a wake's continuing one.
+	Scheduled bool
 	// Role, ParentTaskID and Depth go onto the history entry as the
 	// delegation chain; all zero for a human turn.
 	Role         string
@@ -2902,6 +3587,24 @@ type taskStart struct {
 	// stored record holds the child without its parent's link (observedAs
 	// and chainLast read the link). Set for a child only.
 	LinkParent bool
+	// Addressee, when set, is where the task goes instead of rec.Addressee,
+	// which is left as it is: a batch child's (mintBatch). Empty for every
+	// other task, which goes to rec.Addressee.
+	Addressee string
+	// KeepActive mints the task beside the conversation's active task
+	// rather than in its place: rec.ActiveTask is left alone, and the
+	// task's rolling line is kept on its own entry (TaskRef.StatusMsgID),
+	// where the relay closes it on the task's terminal. Set for a batch
+	// child only.
+	KeepActive bool
+	// BatchIndex and Target are a batch child's place in its batch, from 1,
+	// and its parameters as the wake names them (TaskRef.BatchIndex). Set
+	// for a child of a batch of two or more only.
+	BatchIndex int
+	Target     string
+	// BatchRound is the delegation round a profile parent's child is minted
+	// in (TaskRef.BatchRound), 0 for round one.
+	BatchRound int
 	// Route, when set, addresses the task to an AgentProfile: the grant is
 	// minted against the resolved profile at the requester's tier with the
 	// target in scope, and the submission goes on the profile's submission
@@ -2909,20 +3612,53 @@ type taskStart struct {
 	// "Addressing"). rec.Addressee is the resolved profile. Nil for every
 	// task addressed to platform or a session.
 	Route *profileRoute
+	// ChangeRequested goes onto the entry and, for a profile task, onto
+	// its submission (TaskParameters.ChangeRequested). True for a human
+	// turn only when it arrived with IntentConfirm; a child or a wake
+	// copies its chain's entry, never anything the session wrote.
+	ChangeRequested bool
+	// WakeDelegate goes onto a wake's entry (TaskRef.WakeDelegate). Set
+	// only by startWake, from wakeMayDelegate.
+	WakeDelegate bool
+}
+
+// childKeepsLine reports whether a task keeps its rolling line on a backend
+// that shows task status itself (StatusShower): a single child delegated to
+// an AgentProfile by a session turn (#6532). The backend's own status says
+// the chain is running, but none of it carries a profile worker's progress:
+// the plan rows come from the platform agent's notices, and the worker's
+// working and progress events render only on a line. Without one the room
+// sees "delegated to <profile>" and then nothing until the answer. A child
+// to platform keeps the platform's own status; a batch child (KeepActive)
+// is left as it is, since the relay doesn't edit its line yet; and a child
+// of a profile task is left lineless, so the room never holds two live
+// lines, its parent's and its own.
+func childKeepsLine(rec *SessionRecord, ts taskStart) bool {
+	if ts.Role != taskRoleChild || ts.Route == nil || ts.KeepActive {
+		return false
+	}
+	parent, ok := rec.TaskRefFor(ts.ParentTaskID)
+	return ok && parent.Tier == ""
 }
 
 // startTask opens a turn for a human message, and returns its task id once
 // the submission is on the bus, "" otherwise (startTaskWith).
 func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg InboundMessage, backend, principal string, authority Authority, route *profileRoute) string {
+	g.noteUnreadQuote(rec.Key, msg)
 	taskID, _ := g.startTaskWith(ctx, rec, taskStart{
-		Route:     route,
-		Text:      msg.Text,
-		MessageID: msg.MessageID,
-		Click:     msg.Click,
-		Answer:    msg.Answer,
-		Principal: principal,
-		Requester: TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)},
-		Authority: authority,
+		Route:         route,
+		Text:          agentText(msg),
+		ReplyTo:       msg.ReplyTo,
+		MessageID:     msg.MessageID,
+		SubmissionKey: msg.SubmissionKey,
+		Click:         msg.Click,
+		Answer:        msg.Answer,
+		ArrivedAt:     msg.ArrivedAt,
+		Principal:     principal,
+		Requester:     TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)},
+		Authority:     authority,
+		// A structured confirm action only: free text never sets it.
+		ChangeRequested: msg.Intent == IntentConfirm,
 	})
 	return taskID
 }
@@ -2933,6 +3669,13 @@ func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg Inbound
 // or failed before that.
 func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts taskStart) (string, bool) {
 	taskID := "task-" + randHex(taskIDHexWidth)
+	// The task's addressee: the record's, unless the caller names its own
+	// and leaves the record's in place (a batch child).
+	addressee := rec.Addressee
+	if ts.Addressee != "" {
+		addressee = ts.Addressee
+	}
+	ownSession := rec.BusSession != "" && addressee == rec.BusSession
 	// correlationId is minted here and nowhere else — the originating user
 	// interaction (payload spec field rule). A turn opened on another
 	// turn's behalf carries that turn's instead.
@@ -2950,7 +3693,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		"backendMessageId", ts.MessageID,
 		"principal", ts.Principal,
 		"conversation", rec.Key,
-		"addressee", rec.Addressee)
+		"addressee", addressee,
+		// Whether a human's structured confirm asked for a change: the
+		// audit record of what this task's submission may mint a permit for.
+		"changeRequested", ts.ChangeRequested)
 
 	// The root capability, minted before anything is published. The
 	// gateway allocates the taskId and the addressee in the same breath, so
@@ -2961,9 +3707,16 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// A mint that fails refuses the turn. The alternative is a submission
 	// with no capability, which the executor refuses anyway, one round trip
 	// and a pod later, with the reason in a different component's log.
-	capRef, err := g.mintTaskCapability(ctx, taskID, rec.Addressee, ts.Route)
+	//
+	// A profile task's run claims are worked out once, here, and go both
+	// into its grant and onto its submission's authority block, which the
+	// verifier holds equal both ways. Whatever block the caller handed in
+	// is overwritten, so none is ever carried from another task.
+	claims := g.runClaimsFor(ts)
+	ts.Authority.RunClaims = authorityRunClaims(claims)
+	capRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)
 	if err != nil {
-		g.log.Error("capability mint failed", "taskId", taskID, "addressee", rec.Addressee, "err", err)
+		g.log.Error("capability mint failed", "taskId", taskID, "addressee", addressee, "err", err)
 		// A profile task never goes without its grant, whatever the switch
 		// says: the grant carries the tier and the target the dispatcher
 		// admits it on.
@@ -2979,35 +3732,100 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		// executor with grants null. Loud: an install left here has the
 		// control switched off on both sides at once.
 		g.log.Warn("A2A_CAPABILITY_REQUIRED=false; sending this task with no capability",
-			"taskId", taskID, "addressee", rec.Addressee)
+			"taskId", taskID, "addressee", addressee)
 		capRef = nil
 	}
 
 	// A turn for the conversation's own session pod carries the agents its
 	// requester may delegate to, which the pod's delegate tool names. Per
 	// turn, so a reused pod sees profiles as they come and go.
-	// A wake runs without the tool, so it carries none.
+	// A wake the gateway didn't let delegate again runs without the tool, so
+	// it carries none; one it did (WakeDelegate, #6861) carries the list a
+	// human turn by its requester would, checked against the same authors,
+	// without platform (delegateTargetsFor: a wake delegates only to a profile).
 	var extra []lib.Part
-	if ts.Route == nil && ts.Role != taskRoleWake && rec.AddressedToOwnSession() {
+	if ts.Route == nil && (ts.Role != taskRoleWake || ts.WakeDelegate) && ownSession {
 		authors, unknown, approximate := delegateAuthors(rec, ts.Requester)
+		// A wake carries its child's steer authors (startWake), which the
+		// delegation checks (delegateEntryCheck) but the record's session set
+		// doesn't hold yet, so the list is built for them too.
+		for _, a := range ts.SteerAuthors {
+			if !slices.Contains(authors, a) {
+				authors = append(authors, a)
+			}
+		}
+		unknown = unknown || ts.SteerAuthorsOverflow || len(authors) > sessionAuthorCap
 		if unknown && approximate {
 			// The record's people overflow the cap, but the pod's seeded set
 			// (the primer's turns) may not: no list, so the tool falls back
-			// to platform rather than being told there is no one.
+			// to platform rather than being told there is no one. A wake
+			// can't use that fallback (it delegates only to a profile), so
+			// it is told there is no one instead.
 			g.log.Info("delegate targets not attached: the record's people pass the author cap before the primer's turns are known", "taskId", taskID)
-		} else if part, err := lib.DelegateTargetsPart(g.delegateTargets(ts.Requester, authors, unknown, g.profiles)); err != nil {
-			g.log.Warn("delegate targets not attached; the session's delegate tool falls back to platform", "taskId", taskID, "err", err)
+			extra = appendWakeNoTargets(extra, ts.Role)
+		} else if part, err := lib.DelegateTargetsPart(g.delegateTargetsFor(ts.Role, ts.Requester, authors, unknown, g.profiles)); err != nil {
+			g.log.Warn("delegate targets not attached; the session's delegate tool falls back to platform (a wake is told there is no one)", "taskId", taskID, "err", err)
+			extra = appendWakeNoTargets(extra, ts.Role)
 		} else {
 			extra = append(extra, part)
 		}
 	}
-	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, extra...)
+	// A profile task submitted on its own, neither a child nor a wake (no
+	// via), of a profile whose card says it delegates, carries the profiles
+	// it may delegate to and the width, which its worker's delegate tool
+	// names (#6789): what the delegation will accept from it
+	// (profileDelegateTargets). Every other profile submission is as it was.
+	if ts.Route != nil && ts.Role == "" && ts.Authority.Via == nil {
+		// The entry startTaskWith writes below, as far as the delegation's
+		// checks read it.
+		requester := ts.Requester
+		parent := TaskRef{Addressee: addressee, Requester: &requester, Attribution: ts.Authority.Attribution(),
+			Depth: ts.Depth, Tier: string(ts.Route.Tier), Scope: string(ts.Route.Scope), ProfileChain: ts.ProfileChain}
+		parent.carrySteerAuthors(TaskRef{SteerAuthors: ts.SteerAuthors, SteerAuthorsOverflow: ts.SteerAuthorsOverflow})
+		extra = append(extra, g.profileTargetsParts(rec, parent, taskID)...)
+	}
+	// A turn answering a report its client named carries the task that
+	// filed it, so the executor can read the report stored for that turn.
+	// One that is not a task id's shape is dropped here, the one check on
+	// the way out, and the turn still starts: the report is a help to the
+	// answer, not a condition of it.
+	if ts.ReplyTo != "" {
+		// The value is sender-chosen, so the line carries it bounded, as the
+		// console door logs its other frame fields; the error quotes it whole.
+		if part, err := lib.ReplyToPart(lib.ReplyTo{TaskID: ts.ReplyTo}); err != nil {
+			g.log.Warn("replyTo dropped: not a task id; the turn runs without the report it answers",
+				"taskId", taskID, "replyTo", truncateRunes(ts.ReplyTo, consoleMessageIDCap), "bytes", len(ts.ReplyTo))
+		} else {
+			extra = append(extra, part)
+		}
+	}
+	// A human turn under a report the notify route posted carries that
+	// report, on every route (pushedReports); the replyTo part above stays
+	// its fallback. Every executor a human turn reaches reads text parts
+	// only and ignores a data part it does not know: the hermes-bridge
+	// (promptFromMessage) frames this one; the a2a-worker (textFromParts),
+	// which runs session pods and profile tasks, does not read it yet; the
+	// dispatcher reads taskParameters alone (dispatch/admission.go).
+	// A chat thread's kept reports are forgotten once this turn is on the
+	// bus (below), not here: a publish that fails leaves them for the retry.
+	var threadReportRead uint64
+	if ts.Role == "" {
+		if report, seq, ok := g.relayedReport(rec, ts.ReplyTo); ok {
+			if part, err := lib.PushedReportPart(report); err != nil {
+				g.log.Warn("pushed report not attached; the turn runs without it", "taskId", taskID, "err", err)
+			} else {
+				extra = append(extra, part)
+				threadReportRead = seq
+			}
+		}
+	}
+	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, ts.ChangeRequested, extra...)
 	if err != nil {
 		g.log.Error("message payload build failed", "err", err)
 		return "", false
 	}
 	env, err := lib.NewMessageEnvelope(gatewayParty, taskID, rec.ContextID, correlationID, payload,
-		lib.WithTo(lib.Party{Session: rec.Addressee}),
+		lib.WithTo(lib.Party{Session: addressee}),
 		lib.WithAuthority(ts.Authority.Render(capRef)))
 	if err != nil {
 		g.log.Error("envelope build failed", "err", err)
@@ -3030,11 +3848,14 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 
 	// Placeholder first, so the rolling line exists before the first event
 	// can arrive (the demo posts one while the pod cold-starts; same idea).
-	// None on a backend that shows the task's status itself (StatusShower).
-	statusMsgID, lineless := "", g.showsTaskStatus(rec.Key)
-	if !lineless {
+	// None on a backend that shows the task's status itself (StatusShower),
+	// except for a task delegated to a profile (childKeepsLine).
+	statusMsgID, lineless := "", g.showsTaskStatus(rec.Key) && !childKeepsLine(rec, ts)
+	// A trigger's conversation has no chat backend: no placeholder there
+	// (unpostableTrigger), for a child or a wake started on its record.
+	if !lineless && !g.unpostableTrigger(rec.Key) {
 		var err error
-		statusMsgID, err = g.adapter.PostMessage(rec.Key, OutMessage{Text: withLineNote("⏳ submitted…", ts.LineNote), Stop: taskID})
+		statusMsgID, err = g.adapter.PostMessage(rec.Key, OutMessage{Text: withLineNote("⏳ submitted…", ts.LineNote), Stop: taskID, Profile: topProfile(ts.Route), InReplyTo: topInReplyTo(ts)})
 		if err != nil {
 			g.log.Error("placeholder post failed", "conversation", rec.Key, "err", err)
 		}
@@ -3045,17 +3866,24 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// terminal edit finds the active task or a delegating parent, and after
 	// this write the task is neither. Its line closes here, as the record
 	// already counts the task (MarkCanceled), with no Stop control on it.
-	if old := rec.ActiveTask; old != nil && old.Detached && old.StatusMsgID != "" {
+	if old := rec.ActiveTask; !ts.KeepActive && old != nil && old.Detached && old.StatusMsgID != "" {
 		g.editLine(rec.Key, old.StatusMsgID, withLineNote(terminalLine(lib.StateCanceled, ""), old.LineNote), "")
+	}
+	// A detached task superseded here may never send its terminal: its ask
+	// takes the canceled end's mark, so no reaction is left on it.
+	if old := rec.ActiveTask; old != nil && old.Detached {
+		g.applyTerminalMark(rec, old.TaskID, lib.StateCanceled)
 	}
 	// Register the task everywhere the relay looks BEFORE publishing: a fast
 	// executor's submitted event must never race the mapping, because the
 	// relay acks what it cannot route and the durable won't redeliver it.
-	rec.ActiveTask = &ActiveTask{TaskID: taskID, CorrelationID: correlationID, StatusMsgID: statusMsgID,
-		Ask: truncateRunes(ts.Text, askCap), SubmittedAt: time.Now(), Capability: capRef, LineNote: ts.LineNote}
+	if !ts.KeepActive {
+		rec.ActiveTask = &ActiveTask{TaskID: taskID, CorrelationID: correlationID, StatusMsgID: statusMsgID,
+			Ask: truncateRunes(ts.Text, askCap), SubmittedAt: time.Now(), Capability: capRef, LineNote: ts.LineNote}
+	}
 	requester := ts.Requester
 	ref := TaskRef{
-		ID: taskID, Addressee: rec.Addressee, CorrelationID: correlationID, Capability: capRef,
+		ID: taskID, Addressee: addressee, CorrelationID: correlationID, Capability: capRef,
 		Requester:    &requester,
 		Attribution:  ts.Authority.Attribution(),
 		StartedAt:    time.Now().UTC(),
@@ -3064,10 +3892,30 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		Depth:        ts.Depth,
 		RootTaskID:   ts.RootTaskID,
 		Request:      ts.Request,
+		// What a child of this task inherits (handleDelegateRequest).
+		ChangeRequested: ts.ChangeRequested,
+		WakeDelegate:    ts.WakeDelegate,
+		// The grant's own claim, from the block startTaskWith rendered it
+		// onto: only this task's, never inherited.
+		Interactive: ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive,
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID
 	}
+	if ts.ParentTaskID != "" {
+		if owner, ok := interactiveOwner(rec, ts.ParentTaskID); ok {
+			ref.InteractiveBelow = true
+			if owner != nil {
+				o := *owner
+				ref.InteractiveOwner = &o
+			}
+		}
+	}
+	if ts.KeepActive {
+		ref.StatusMsgID, ref.LineNote = statusMsgID, ts.LineNote
+	}
+	ref.BatchIndex, ref.Target, ref.BatchRound = ts.BatchIndex, ts.Target, ts.BatchRound
+	ref.Lineless = lineless
 	if ts.Role == "" {
 		ref.Request = capAsk(strings.TrimSpace(ts.Text))
 		// The message the chain's mark is drawn on (mark.go).
@@ -3083,6 +3931,15 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	ref.carrySteerAuthors(TaskRef{SteerAuthors: ts.SteerAuthors, SteerAuthorsOverflow: ts.SteerAuthorsOverflow})
 	if ts.Route != nil {
 		ref.Tier = string(ts.Route.Tier)
+		ref.Scope = string(ts.Route.Scope)
+		ref.ProfileChain = ts.ProfileChain
+	}
+	// The schedule mark goes on whatever carries it: a profile task below a
+	// scheduled run, and a wake continuing such a chain, which has no route
+	// (startWake), so a delegation from it is refused as one below a schedule.
+	ref.Scheduled = ts.Scheduled
+	if ts.SubmissionKey != "" && ref.rootID() == taskID {
+		ref.SubmissionKey = ts.SubmissionKey
 	}
 	rec.Tasks = append(rec.Tasks, ref)
 	if ts.LinkParent {
@@ -3094,13 +3951,11 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	}
 	// Text published to the conversation's own incarnation joins its author
 	// set; a child to platform does not reach the incarnation.
-	if rec.AddressedToOwnSession() {
+	if ownSession {
 		rec.addTurnToSession(requester, ref.SteerAuthors, ref.SteerAuthorsOverflow)
 	}
 	rec.LastTaskActivity = time.Now().UTC()
-	if len(rec.Tasks) > taskHistoryCap {
-		rec.Tasks = rec.Tasks[len(rec.Tasks)-taskHistoryCap:]
-	}
+	trimmed := rec.trimHistory()
 	g.mu.Lock()
 	g.taskSessions[taskID] = rec.Key
 	g.relays[taskID] = &relayState{local: true}
@@ -3110,6 +3965,23 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	}
 	if err := g.reg.Put(ctx, rec); err != nil {
 		g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
+	} else if isDoorSession(rec.Key) {
+		// The door task entry, once the record lists the task: written
+		// before, a term-start sweep reading between the two would take it
+		// for an orphan. Only a chain's root, the one task the door knows
+		// (doorVisible): a child or a wake would be an entry nothing reads.
+		if ref.rootID() == taskID {
+			if err := g.reg.IndexDoorTask(ctx, taskID, rec.Key); err != nil {
+				g.log.Error("door task index write failed", "taskId", taskID, "err", err)
+			}
+		}
+		// The trimmed tasks left the record with this write, so their door
+		// entries would lead nowhere: dropped now rather than on a read.
+		for _, id := range trimmed {
+			if err := g.reg.DropDoorTask(ctx, id); err != nil {
+				g.log.Warn("door task index cleanup failed", "taskId", id, "err", err)
+			}
+		}
 	}
 
 	// PublishSeq rather than Publish: the sequence the server assigns is the
@@ -3118,7 +3990,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// per-subject cap, and past that cap a worker scanning the subject
 	// cannot tell the evicted submission's replacement from the real thing
 	// (lib.EnvOriginSeq).
-	originSeq, err := g.client.PublishSeq(ctx, submissionSubject(rec.Addressee, taskID, ts.Route), env)
+	originSeq, err := g.client.PublishSeq(ctx, submissionSubject(addressee, taskID, ts.Route), env)
 	if err != nil {
 		g.log.Error("task publish failed", "taskId", taskID, "err", err)
 		if statusMsgID != "" {
@@ -3128,7 +4000,9 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 			// went nowhere.
 			g.post(rec.Key, noticeBusUnreachable)
 		}
-		rec.ActiveTask = nil
+		if !ts.KeepActive {
+			rec.ActiveTask = nil
+		}
 		g.mu.Lock()
 		delete(g.taskSessions, taskID)
 		delete(g.relays, taskID)
@@ -3144,11 +4018,18 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		// what the chain's root is owed (handleDelegateRequest leaves the
 		// parent to end as itself, wakeSession ends the root). Every task
 		// is logged, though: each wrote its ingress line above.
-		g.logTaskTerminal(rec, rec.Addressee, taskID, lib.StateFailed, TerminalFromGateway, "")
+		g.logTaskTerminal(rec, addressee, taskID, lib.StateFailed, TerminalFromGateway, "")
 		if ts.Role == "" {
 			g.observeTaskTerminal(rec, taskID, lib.StateFailed, TerminalFromGateway, "")
 		}
 		return "", false
+	}
+	if threadReportRead > 0 {
+		// The turn under the thread's newest report is on the bus: the
+		// reports through the one it read are forgotten, so the next turn
+		// there is not under a report it was not about; one kept during the
+		// publish stays, at the cap too.
+		g.reports.forgetThrough(rec.Key, threadReportRead)
 	}
 
 	// The submission is on the subject now, which is the first moment
@@ -3171,8 +4052,25 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// have one before the pod is created. The spec's ordering rule ("the pod
 	// exists because the message is already durable") is now load-bearing
 	// rather than an optimisation.
-	if g.spawner != nil && rec.BusSession != "" && rec.Addressee == rec.BusSession {
+	if g.spawner != nil && ownSession {
 		g.ensureSessionPod(ctx, rec, taskID, originSeq)
+	}
+	// The ask's reaction, drawn now rather than at the executor's first
+	// heartbeat (mark.go, drawArrivalMark), after the pod is asked for so a
+	// slow reactions call never delays it. A click or an answer continues an
+	// earlier ask, whose mark is the executor's to redraw.
+	if ts.Role == "" && !ts.Click && !ts.Answer {
+		drawn, landed := g.drawArrivalMark(rec, taskID, ts.Text)
+		if drawn && landed {
+			// The ask's first receipt is on Slack: the reactions call succeeded.
+			g.metrics.slackFirstAck(ts.ArrivedAt, time.Now())
+		}
+		if !drawn {
+			return taskID, true
+		}
+		if err := g.reg.Put(ctx, rec); err != nil {
+			g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
+		}
 	}
 	return taskID, true
 }
@@ -3213,6 +4111,45 @@ var steerRefusalWhy = map[string]string{
 	lib.SteerReasonNoResume:   "this agent's executor can't continue a session, so follow-ups run on the api executor only",
 }
 
+// ruleSteerChangeRequested names the refusal of a steer into a task that
+// holds ChangeRequested (steerTask), and noticeSteerChangeRequested is what
+// its conversation is told. ruleSteerNotRequester and noticeSteerNotRequester
+// are the same for a steer into a task whose grant carries the interactive
+// claim, or any task below such a turn, from someone other than that turn's
+// requester. noticeSteerOwnerCleared replaces the latter once the ask bound has
+// cleared who the requester was, when every steer is refused.
+const (
+	ruleSteerNotRequester      = "steer-not-requester"
+	noticeSteerNotRequester    = "⚠️ not sent: the running task was asked for by someone else, and only they can add to it while it runs. Ask for what you need in a new message once it's done."
+	noticeSteerOwnerCleared    = "⚠️ not sent: the running task has been going long enough that it no longer takes more input. Ask for what you need in a new message once it's done."
+	ruleSteerChangeRequested   = "steer-change-requested"
+	noticeSteerChangeRequested = "⚠️ not sent: the running task is making a confirmed change, and what it's asked to do can't change while it runs. Stop it, then send what you want as a new confirm."
+)
+
+// interactiveOwner reports whether taskID is, or sits below, a turn whose
+// grant carries the interactive run claim, and if so whose turn it is: the
+// task's own requester, the owner copied onto it when it was minted
+// (TaskRef.InteractiveOwner), or its chain root's requester (nil when the
+// entry records none, which refuses every steer).
+func interactiveOwner(rec *SessionRecord, taskID string) (*TaskRequester, bool) {
+	ref, ok := rec.TaskRefFor(taskID)
+	if !ok {
+		return nil, false
+	}
+	if ref.Interactive {
+		return ref.Requester, true
+	}
+	if ref.InteractiveBelow || ref.InteractiveOwner != nil {
+		return ref.InteractiveOwner, true
+	}
+	if ref.RootTaskID != "" && ref.RootTaskID != ref.ID {
+		if root, ok := rec.TaskRefFor(ref.RootTaskID); ok && root.Interactive {
+			return root.Requester, true
+		}
+	}
+	return nil, false
+}
+
 // steerTask forwards a message that arrived while the task runs as a
 // follow-up on the same taskId — injected, absorbed at the executor's next
 // turn boundary (decided 8/24). It reuses the task's correlationId; the
@@ -3241,7 +4178,53 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 			return
 		}
 	}
+	// A task that holds ChangeRequested was started by a person's
+	// structured confirm and may write. A steer would change what it is
+	// asked to do while it runs, and the gateway can't tell who on a door
+	// sent it (the console's human and its MCP server share one author), so
+	// no steer reaches it from any door: the requester stops the task and
+	// confirms again (#5884). A confirm is already refused while a task
+	// runs (noticeConfirmWhileRunning). Before the author is recorded, as
+	// for the checks below.
+	if ref, ok := rec.TaskRefFor(active.TaskID); ok && ref.ChangeRequested {
+		g.log.Warn("steer refused", "rule", ruleSteerChangeRequested, "taskId", active.TaskID, "conversation", rec.Key,
+			"steerBackend", author.Backend, "steerAuthor", author.Subject)
+		g.post(rec.Key, noticeSteerChangeRequested)
+		return
+	}
+	// A task whose grant carries the interactive claim is its requester's
+	// own turn, and may do what only that person's turn may. A steer from
+	// anyone else would put their text under that grant, so it is refused,
+	// before the author is recorded, whatever their tier. The same holds for
+	// a task below such a turn: its grant lacks the claim, but what it
+	// reports goes back to the turn that holds it.
+	if owner, ok := interactiveOwner(rec, active.TaskID); ok && (owner == nil || *owner != author) {
+		g.log.Warn("steer refused", "rule", ruleSteerNotRequester, "taskId", active.TaskID, "conversation", rec.Key,
+			"steerBackend", author.Backend, "steerAuthor", author.Subject, "ownerCleared", owner == nil)
+		// Past AskTTL the ask bound has cleared who the requester was, so
+		// even their own steer is refused; the notice says that rather than
+		// naming someone else.
+		if owner == nil {
+			g.post(rec.Key, noticeSteerOwnerCleared)
+		} else {
+			g.post(rec.Key, noticeSteerNotRequester)
+		}
+		return
+	}
+	// A profile task's grant was minted once, at its authors' tier: a steer
+	// from someone at another tier is refused, before the author is
+	// recorded, rather than left to reach a task that runs at a tier its
+	// author doesn't have (#3659, Tier 2c).
+	if ref, ok := rec.TaskRefFor(active.TaskID); ok && ref.Tier != "" {
+		if at := g.tierOf(author); string(at) != ref.Tier {
+			g.log.Warn("steer refused", "rule", ruleSteerTier, "taskId", active.TaskID, "conversation", rec.Key,
+				"taskTier", ref.Tier, "steerTier", at, "steerBackend", author.Backend, "steerAuthor", author.Subject)
+			g.post(rec.Key, fmt.Sprintf(noticeSteerTierDiffers, ref.Tier, at))
+			return
+		}
+	}
 	rec.recordSteerAuthor(active.TaskID, author)
+	rec.SteeredSession = rec.BusSession
 	if rec.AddressedToOwnSession() {
 		rec.addSessionAuthor(author)
 	}
@@ -3250,7 +4233,15 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		g.post(rec.Key, noticeSteerNotSent)
 		return
 	}
-	payload, err := messagePayload(msg.Text, active.TaskID, rec.ContextID)
+	g.noteUnreadQuote(rec.Key, msg)
+	// A steer carries no replyTo: the executor attaches a stored report on
+	// an opening turn only, so a reply that names one while the turn still
+	// runs is steered into it without the report.
+	if msg.ReplyTo != "" {
+		g.log.Warn("replyTo not carried: the turn is still running and the message is steered into it; a report is attached on an opening turn only",
+			"taskId", active.TaskID, "replyTo", truncateRunes(msg.ReplyTo, consoleMessageIDCap), "bytes", len(msg.ReplyTo), "conversation", rec.Key)
+	}
+	payload, err := messagePayload(agentText(msg), active.TaskID, rec.ContextID)
 	if err != nil {
 		g.log.Error("steer payload build failed", "err", err)
 		return
@@ -3270,6 +4261,14 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		g.post(rec.Key, noticeSteerNotSent)
 		return
 	}
+	// A message steered into a chat thread's running task is the human
+	// talking in the thread to the session already at work there: the
+	// thread's kept reports are forgotten, so they do not ride a later,
+	// unrelated opening turn (pushedReports). A report kept since that task
+	// opened is not carried either; the executor's own lookup serves it.
+	if lib.ThreadKeyedConversation(rec.Key) {
+		g.reports.forget(rec.Key)
+	}
 	// The steer is on the stream, and what happens next is the route's
 	// contract (spec: gateway-authored posts): a session worker absorbs it at
 	// its next turn boundary if the task is still running; the fixed-route
@@ -3280,7 +4279,7 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 	// the task, which is a pod still starting or nothing at all, so no reply
 	// is promised. A read that fails keeps the route's line. The read is
 	// direct gets (taskStreamEmpty), not a replay, so a steer opens no
-	// consumer.
+	// consumer, but for the one taskStreamEmpty names.
 	empty, emptyErr := g.taskStreamEmpty(ctx, rec.AddresseeFor(active.TaskID), active.TaskID)
 	noFirstEvent := emptyErr == nil && empty
 	if noFirstEvent {
@@ -3362,6 +4361,9 @@ func (g *Gateway) cancelTaskVoiced(ctx context.Context, rec *SessionRecord, auth
 		g.publishDispatchStop(ctx, ref)
 	}
 	g.cancelWaitingProfileParents(ctx, rec, active.TaskID, authority)
+	// And down: every other live task of the tree, a fan-out's children
+	// included, so one stop stops them all, with this one notice.
+	g.stopTree(ctx, rec, active.TaskID, authority, quiet)
 	return true
 }
 
@@ -3492,11 +4494,11 @@ func (g *Gateway) verifiedByOf(backend, principal string) string {
 // be read under the same map the requester's principal was read under, and
 // one backend's map is never a fallback for another's.
 func (g *Gateway) rosterResolver(backend string) func(string) string {
-	// The console's grant and the Google class's verified email are the
-	// mechanism. The Google class must not fall through to principalMapFor,
-	// whose default is the chat map, or a door caller's id would resolve as
-	// a chat identity.
-	if backend == consoleBackend || backend == a2aGoogleBackend {
+	// The console's grant, the Google class's verified email and the Entra
+	// class's verified object id are the mechanism. Neither door class may
+	// fall through to principalMapFor, whose default is the chat map, or a
+	// door caller's id would resolve as a chat identity.
+	if backend == consoleBackend || backend == a2aGoogleBackend || backend == a2aEntraBackend {
 		return func(id string) string { return g.resolvePrincipal(backend, id) }
 	}
 	if backend == slackBackend {

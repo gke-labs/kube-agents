@@ -348,10 +348,12 @@ An _item_ is the rows that share check, project and cluster, one gathered line: 
 marked together, the item is pending while any of them is, and its severity is the highest among its
 pending and never-shown members. A decision (accept, snooze, dismiss) on any row of an item is
 applied to every other row of it that is still `surfaced`, so the one id the nudge
-prints is enough to decide the line it named; a `queued` row of the item, which no message has
-named, keeps its state (§7.2); the count the nudge prints beside that id is the number of rows
-the decision reaches, which includes shown rows a sweep stopped reporting; the nudge does not list
-those, and says how many of the count they are. Two consequences of the
+keeps for a line is enough to decide the line it named; a `queued` row of the item, which no message has
+named, keeps its state (§7.2). The nudge prints no id: the id of each line it names is in the
+context stored for the message's thread (§7.2). The `(+N more)` beside the object a line names
+is the number of other rows the decision reaches, which includes shown rows a sweep stopped
+reporting; the nudge does not list those, and the stored context says how many of the count they
+are. Two consequences of the
 severity rule are accepted rather than designed around: a new critical row that joins a pending
 non-critical line makes the line a pending critical, which lifts stop-add and is reminded rather
 than added, so it spends no daily budget; and a row that joins a pending critical line outside the
@@ -748,7 +750,7 @@ gets the same treatment, for two reasons that are not stylistic:
 | `GET /v1/findings`                               | `platform` worker, weekly brief   | the on-demand pull, filterable by project, cluster, state, severity, check prefix      |
 | `POST /v1/findings/{id}/surfaced`                | any publisher                     | after the send: `surface_count`, `surfaced_at`, `chat_id`, `thread_id`                 |
 | `POST /v1/findings/{id}/surfaced` + `publisher`  | a paced publisher (§7.2)          | also `added_class`, `run`: `first_shown_at` on a first paced showing, and the addition |
-| `GET /v1/findings/additions?day=`                | the nudge                         | items added on a UTC day, by class, from `findings_additions` (§7.2)                   |
+| `GET /v1/findings/additions?day=`                | the nudge                         | items added on a UTC day, by class, and their lines, from `findings_additions` (§7.2)  |
 | `POST /v1/findings/expire-snoozes`               | the nudge, every run              | return every row whose `snoozed_until` has lapsed to `surfaced` (§3.2)                 |
 | `PATCH /v1/findings/{id}`                        | the `platform` worker             | the three human transitions (§3.2) for the row's item, plus `pr_url`/`pr_state`        |
 | `POST /v1/findings/{id}/verified`                | the daily job                     | the three-outcome result of §7.4, with what was observed                               |
@@ -922,9 +924,28 @@ and after it `findings_nudge.py` runs hourly and names only what `findings_queue
   `FINDINGS_DAILY_CRITICALS` pending critical items not first shown that day are named again.
   They are not additions and count against nothing. A pending critical below that top is named
   only on the day it was added.
-- **The stop-add notice:** the same once-a-day part names every pending non-critical item, its
-  id, and the three decisions that release it (dismiss, snooze, accept), so stop-add is never
-  silent for more than a day. A pending critical holding non-criticals back gets no such notice.
+- **The stop-add notice:** the same once-a-day part names every pending non-critical item above
+  a notice that new findings are paused until it is accepted, snoozed or dismissed (§3.2), so
+  stop-add is never silent for more than a day. Fixing it releases the hold too, but only once a
+  complete sweep no longer reports it; the end of this section says which sweeps recur. A pending
+  critical holding non-criticals back gets no such notice.
+- **Ids stay out of the message:** a line names its object, its cluster and how many other objects
+  a decision on it reaches. The id of each line, its members' ids and the split between reported
+  and no-longer-reported objects go into the context stored for the message's thread
+  (`findings_nudge_card.thread_context`), which a reply in that thread is answered with. The message's
+  folded queue breakdown lists the next ten items by rank, one plain line each, above its
+  per-cluster table, and the same lines are in that context, so reading them needs no agent turn
+  and no read of the queue's rows. The ids are stored whenever the card file matches the report,
+  also on a leg that posts the report as text; a truncated report, or one whose card file is
+  missing, unreadable or for another report, stores the text alone.
+- **A day's nudges share one thread and one stored row:** a second nudge on the same UTC day posts
+  into the same thread and writes that row again. Its context keeps the earlier nudges' rows and
+  ids under its own (`findings_nudge_card.thread_context_with_earlier`, `EARLIER_MESSAGES_MAX`
+  messages back), so a reply about an earlier card still finds that card's finding; a nudge that
+  stores its text alone keeps them too. The card's button carries its first row's words on both
+  chat paths, and a click sends them when the card shows that row whole. The nudge cuts a title
+  that would take the row past the card's limit; a row whose object name alone passes the limit,
+  or whose title holds strike or italic markup, sends the button's label alone.
 
 The day's limits count additions from `findings_additions` (§3.1, `GET /v1/findings/additions`),
 one row per item added, with the class the item had when it was added, so neither dismissing,
@@ -951,17 +972,17 @@ there are none), and takes the top critical items in the queue's order. It never
 with fewer criticals than the limit lists those, a sweep with none gets a report that says so and
 lists nothing, and a limit of 0 lists nothing. The worker writes the report from what `select`
 printed. Its roll-up line counts every item not listed, plus each line of provider-managed
-observations once, and a line that also has an ordinary row only once, as its item (the nudge's open
-count still counts such a line twice). It says how many of them are critical, and
+observations once, and a line that also has an ordinary row only once, as its item (the count the
+nudge shows leaves provider-managed lines out, so it counts such a line once too). It says how many of them are critical, and
 when criticals were left out or none was listed it also gives the hour and daily count at which the
 nudge adds the rest. The limit is the value the onboarding hand-off read when it filed the ranking
 card, written to `/opt/data/INVENTORY.limits.json`. `select` also writes the listed rows' ids to
 `/opt/data/INVENTORY.shown.json`, and `bootstrap_delivery.py` marks each of them shown, with
 publisher `first_report` and class `critical`, right after it claims delivery and before it posts.
 The items count as shown when the report's delivery is claimed, not when it is written, so a report
-that is never claimed leaves them new for the nudge; one claimed and then lost in posting does not. The claim ends the nudge's hold, so a nudge run in the
-moment between the claim and the marks can announce the report's items as new. Under
-`spec.mode: next`, where the report goes into the conversation the user first wrote in, the marks
+that is never claimed leaves them new for the nudge, as does one retired unread a week after the sweep (`bootstrap_delivery._retire_undelivered` registers them and claims without marking); one claimed and then lost in posting does not. The claim ends the nudge's hold, so a nudge run in the
+moment between the claim and the marks can announce the report's items as new. When the report goes
+through the gateway into the conversation the user first wrote in, the marks
 follow the post instead: a claim there can be released and retried (Rule 5 in the plugin README),
 so only a kept claim marks the items (a landed post, or on the text path one that most likely
 landed), and a released one marks none. Marking never holds
@@ -976,23 +997,31 @@ of the dismissal. That finding is not marked, spends no slot and is never pendin
 
 Three things keep the hourly run from adding noise. It prints nothing on a run with nothing to say,
 which is most of them. It adds nothing until the first inventory report's delivery is claimed
-(onboarding's `.bootstrap_scan_filed` present and `.bootstrap_completed` absent; under
-`spec.mode: next`, when the report goes to a recorded conversation, `.bootstrap_conversation_done`
-absent, since a claim there can be released), so that report stays the first thing the user hears; an install that never ran onboarding is not held. The hold
+(onboarding's `.bootstrap_scan_filed` present and `.bootstrap_completed` absent; when the report goes
+through the gateway to a recorded conversation, `.bootstrap_conversation_done` absent, since a claim there can be released), so that report stays the first thing the user hears; an install that never ran onboarding is not held. The hold
 ends 24 hours (`FIRST_REPORT_HOLD_HOURS`) after the sweep was filed, by the marker's `filed_at` line
 or, failing that, its mtime: a report still undelivered by then means onboarding stalled, and
-holding on would add nothing ever again. Each run that is held, or would be but for that limit, says
+holding on would add nothing ever again. It is also when the delivery stage files a report nobody has
+aligned to as a ledger issue, and a week after the sweep it retires one it could not file (`oobe.md`
+§3). Each run that is held, or would be but for that limit, says
 which on stderr. And a run that fails before it posts, a failed queue read included, exits non-zero,
 which the scheduler posts, at most once a UTC day; later failures that day go to stderr. The day's
-state (the daily part sent, the items added today, the failure reported) is a file in the platform
-profile home, written before the rows are marked. An addition whose mark fails is not announced
+state (the daily part sent, the items added today and the ids of the findings they named, the
+failure reported) is a file in the platform profile home, written before the rows are marked. An addition whose marks all fail is not announced
 again that day and still counts against that day's limit, though `findings_additions` has no row
 for it. It also holds additions back as a pending item of its class would: a critical one holds
 non-criticals back, and a non-critical one stops every addition, though the stop-add notice does not
 name it. Unlike a recorded addition, it counts only while it stays undecided and under the class
 it has now: a decision on it the same day refunds its slot, and a re-score can move it between
-the two counts. It comes back as new the next day. If the state file cannot be written either,
-the additions and the daily part repeat every hour.
+the two counts. It comes back as new the next day. When only some of an addition's marks fail, `findings_additions` has
+its row, so a member left new does not count a second time and is not added again that day; a
+non-critical one does not stop additions, and a critical one holds non-criticals back as a
+critical waiting for the budget does. It is new again the next day. `GET /v1/findings/additions`
+names the line of each addition that day, and the nudge treats an item as on record only when its
+line has an entry for every time the line was announced that day. A finding that joins an added line later, which
+a decision can leave open, was not named: once no finding the addition named is still new, it is a
+new item of its own and holds nothing back. If the state file cannot be written either, the
+additions and the daily part repeat every hour.
 
 What this costs is the starvation §7.3 measured, brought back deliberately, from two sources. An
 ignored non-critical holds every new finding back until someone decides, and the daily notice is

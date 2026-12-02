@@ -25,6 +25,7 @@ _ROOT = pathlib.Path(__file__).resolve().parents[1]
 _CHART = _ROOT / "charts" / "kube-agents"
 _TEMPLATE = _CHART / "templates" / "litellm.yaml"
 _CI_ENV = _ROOT / "hack" / "ci-env.sh"
+_LITELLM_POLICY_GO = _ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_litellm_policy.go"
 
 _REQUIRED = (
     "platformAgent.harness.clusterName=ci-cluster",
@@ -50,6 +51,9 @@ _JOB_KINDS = ("nightly", "nightly-untrusted", "presubmit", "replay-lane")
 _PROXY_CONTAINER = "replay-shadow-proxy"
 _LITELLM_CONTAINER = "litellm-container"
 _HELM_TIMEOUT_SECONDS = 120
+# What replay mode's volume keeps free beyond the lane's cache and the proxy's
+# budget (charts/kube-agents/templates/litellm.yaml says why).
+_REPLAY_VOLUME_HEADROOM_BYTES = 256 * 1024 ** 2
 
 _PROBE_TEMPLATE = """
 apiVersion: v1
@@ -103,6 +107,14 @@ class TemplateTextTest(unittest.TestCase):
         collector = _CI_ENV.read_text()
         self.assertIn(f'readonly LITELLM_LOG_CONTAINER="{_LITELLM_CONTAINER}"', collector)
         self.assertNotEqual(_PROXY_CONTAINER, _LITELLM_CONTAINER)
+
+    def test_the_operators_usage_poller_reads_the_container_the_chart_names(self):
+        """The operator gates its LiteLLM scrape on this container's name and reads no pod
+        without it, so a rename on either side would leave the three inference totals
+        standing still with no Warning, since an unread pod opens no failure streak."""
+        match = re.search(r'^\s*litellmContainerName\s*=\s*"([^"]+)"', _LITELLM_POLICY_GO.read_text(), re.M)
+        self.assertIsNotNone(match, f"litellmContainerName not found in {_LITELLM_POLICY_GO}")
+        self.assertEqual(match.group(1), _LITELLM_CONTAINER)
 
 
 class DisabledTest(unittest.TestCase):
@@ -310,14 +322,23 @@ _REPLAY = tuple(s for s in _ON if not s.startswith("litellm.replayShadow.job.kin
     "litellm.replayShadow.job.kind=replay-lane", "litellm.replayShadow.mode=replay",
     "litellm.replayShadow.allowServe=true")
 _MODE_VARS = ("REPLAY_MODE", "REPLAY_CACHE_DIR", "REPLAY_ALLOW_SERVE")
+_SAFE_TO_EVICT = "cluster-autoscaler.kubernetes.io/safe-to-evict"
 
 
-def _proxy_env(sets):
+def _proxy_pod_template(sets):
     res = _render(sets, show_only="templates/litellm.yaml")
     if res.returncode != 0:
         raise AssertionError(res.stderr)
-    container = _find(_docs(res.stdout), "Deployment", _PROXY)["spec"]["template"]["spec"]["containers"][0]
+    return _find(_docs(res.stdout), "Deployment", _PROXY)["spec"]["template"]
+
+
+def _proxy_env(sets):
+    container = _proxy_pod_template(sets)["spec"]["containers"][0]
     return {e["name"]: e.get("value") for e in container["env"]}
+
+
+def _proxy_pod_annotations(sets):
+    return _proxy_pod_template(sets)["metadata"].get("annotations") or {}
 
 
 class ModesTest(unittest.TestCase):
@@ -340,7 +361,21 @@ class ModesTest(unittest.TestCase):
         env = _proxy_env(_REPLAY)
         self.assertEqual((env["REPLAY_MODE"], env["REPLAY_ALLOW_SERVE"], env["REPLAY_JOB_KIND"]),
                          ("replay", "yes", "replay-lane"))
-        self.assertEqual(env["REPLAY_DATA_MAX_BYTES"], "1073741824", "the seeded cache sits outside the budget")
+        self.assertEqual(env["REPLAY_DATA_MAX_BYTES"], "805306368", "the seeded cache sits outside the budget")
+
+    def test_the_lanes_cache_and_replays_budget_fit_the_volume_together(self):
+        # The lane's cache limit as CI sets it, not a copy that could drift.
+        match = re.search(r"REPLAY_LANE_CACHE_MAX_BYTES=\$\(\((\d+(?: \* \d+)*)\)\)", _CI_ENV.read_text())
+        self.assertIsNotNone(match, "hack/ci-env.sh sets REPLAY_LANE_CACHE_MAX_BYTES=$((a * b * ...)), which this reads")
+        cache = 1
+        for factor in match.group(1).split(" * "):
+            cache *= int(factor)
+        template = _proxy_pod_template(_REPLAY)
+        size = template["spec"]["volumes"][0]["emptyDir"]["sizeLimit"]
+        self.assertTrue(size.endswith("Gi"), size)
+        volume = int(size[:-len("Gi")]) * 1024 ** 3
+        budget = int(_proxy_env(_REPLAY)["REPLAY_DATA_MAX_BYTES"])
+        self.assertGreaterEqual(volume - cache - budget, _REPLAY_VOLUME_HEADROOM_BYTES)
 
     def test_replay_without_allow_serve_or_allow_serve_without_replay_is_refused(self):
         without = [s for s in _REPLAY if "allowServe" not in s]
@@ -370,6 +405,14 @@ class ModesTest(unittest.TestCase):
                 self.assertIn("/litellm/replayShadow/cacheDir", res.stderr)
         self.assertEqual(_proxy_env([*_RECORD, "litellm.replayShadow.cacheDir=/data/answers"])["REPLAY_CACHE_DIR"],
                          "/data/answers")
+
+    def test_only_a_replay_pod_refuses_autoscaler_scale_down(self):
+        """A replay pod holds the seeded cache in its emptyDir, and a replacement serves nothing
+        until the collector's next pass seeds it. Shadow and record pods have no seeded
+        cache, and lose only what their preStop drain cannot hand the collector."""
+        for mode, sets, expected in (("replay", _REPLAY, "false"), ("record", _RECORD, None), ("shadow", _ON, None)):
+            with self.subTest(mode=mode):
+                self.assertEqual(_proxy_pod_annotations(sets).get(_SAFE_TO_EVICT), expected)
 
     def test_an_unknown_mode_is_refused(self):
         res = _render([*_ON, "litellm.replayShadow.mode=serve"])

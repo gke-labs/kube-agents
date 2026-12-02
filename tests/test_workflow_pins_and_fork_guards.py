@@ -20,7 +20,8 @@ a third:
   - a Docker Hub image is pulled through `mirror.gcr.io`, because Docker Hub's
     anonymous limit is per source IP and GitHub-hosted runners share theirs:
     a `docker/setup-buildx-action` step takes its builder image from the
-    mirror (`driver-opts: image=mirror.gcr.io/moby/buildkit:...`) and reads
+    mirror (`driver-opts: image=mirror.gcr.io/moby/buildkit:...`; the retry of
+    a failed mirrored step may name Docker Hub's instead) and reads
     `.github/buildkitd.toml` so the builder resolves `docker.io` there, and a
     job `container:`, a
     `services:` image or a `docker://` action never names Docker Hub, whether
@@ -84,6 +85,14 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
 WORKFLOW_GLOBS = ("*.yml", "*.yaml")
+# The CodeQL analysis job and the condition it has to keep: it runs for every
+# event but a pull request run that GitHub resolved to the base branch.
+CODEQL_WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "codeql.yml"
+CODEQL_ANALYZE_JOB = "analyze"
+CODEQL_ANALYZE_CONDITION = (
+    "github.repository == 'gke-labs/kube-agents' && "
+    "(github.event_name != 'pull_request' || startsWith(github.ref, 'refs/pull/'))"
+)
 
 _REPO = "gke-labs/kube-agents"
 _GUARD = f"github.repository == '{_REPO}'"
@@ -162,6 +171,14 @@ _BUILDKITD_CONFIG_KEY = "buildkitd-config"
 _BUILDKITD_CONFIG_PATH = ".github/buildkitd.toml"
 _MIRROR_HOST = "mirror.gcr.io"
 _BUILDER_IMAGE_OPT = f"image={_MIRROR_HOST}/moby/buildkit"
+# The one setup-buildx step that may pull the builder image from Docker Hub: the
+# retry of a mirrored step in the same job, gated on that step's failure, naming
+# that step's image with the mirror removed and nothing else. The mirror's
+# throttle outlasts a pause, so a retry on the mirror fails again.
+_HUB_BUILDER_IMAGE_OPT = "image=moby/buildkit"
+_MIRROR_PREFIX = f"{_MIRROR_HOST}/"
+_ID_KEY = "id"
+_FAILURE_GATE = "steps.{step_id}.outcome == 'failure'"
 _CONTAINER_KEY = "container"
 _SERVICES_KEY = "services"
 _IMAGE_KEY = "image"
@@ -194,8 +211,8 @@ _MIRRORS_KEY = "mirrors"
 # a deliberate removal ever reaches one; raise them as the tree grows.
 _MIN_WORKFLOWS = 30
 _MIN_THIRD_PARTY_USES = 100
-# The mirror walk's floors: the tree carries four setup-buildx steps and one job
-# container as this lands, so three and one.
+# The mirror walk's floors: the tree carried four setup-buildx steps and one job
+# container when the floors were set, so three and one.
 _MIN_BUILDX_STEPS = 3
 _MIN_IMAGE_REFS = 1
 
@@ -485,12 +502,20 @@ def _buildx_problems(job: dict) -> list[str]:
     if not isinstance(steps, list):
         return []
     problems: list[str] = []
+    # For each mirrored setup-buildx step seen so far in the job: its failure
+    # gate, and the one Docker Hub value a retry on that gate may carry.
+    retry_gates: dict[str, str] = {}
     for step in steps:
         # Lower-cased: GitHub resolves an action's owner and repository case-insensitively.
         if not isinstance(step, dict) or not str(step.get(_USES_KEY, "")).lower().startswith(_BUILDX_ACTION_PREFIX):
             continue
         with_ = step.get(_WITH_KEY) if isinstance(step.get(_WITH_KEY), dict) else {}
-        if _BUILDER_IMAGE_OPT not in str(with_.get(_DRIVER_OPTS_KEY, "")):
+        driver_opts = str(with_.get(_DRIVER_OPTS_KEY, ""))
+        if _BUILDER_IMAGE_OPT in driver_opts:
+            if step.get(_ID_KEY):
+                gate = _FAILURE_GATE.format(step_id=step[_ID_KEY])
+                retry_gates[gate] = driver_opts.replace(_MIRROR_PREFIX, "", 1)
+        elif not driver_opts or retry_gates.get(str(step.get(_IF_KEY))) != driver_opts:
             problems.append(f"setup-buildx step has no `{_DRIVER_OPTS_KEY}: {_BUILDER_IMAGE_OPT}:<tag>`")
         if with_.get(_BUILDKITD_CONFIG_KEY) != _BUILDKITD_CONFIG_PATH:
             problems.append(f"setup-buildx step has no `{_BUILDKITD_CONFIG_KEY}: {_BUILDKITD_CONFIG_PATH}`")
@@ -897,6 +922,24 @@ jobs:
       - run: docker buildx build .
 """
 
+# The retry of a failed mirrored step pulls the builder image from Docker Hub.
+BUILDX_HUB_RETRY_WORKFLOW = f"""
+name: hub-retry
+on: pull_request
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: {_PINNED_BUILDX}
+        id: buildx
+        continue-on-error: true{_MIRROR_BUILDX_WITH}
+      - uses: {_PINNED_BUILDX}
+        if: {_FAILURE_GATE.format(step_id="buildx")}
+        with:
+          buildkitd-config: {_BUILDKITD_CONFIG_PATH}
+          driver-opts: {_HUB_BUILDER_IMAGE_OPT}:buildx-stable-1
+"""
+
 HUB_IMAGES_WORKFLOW = f"""
 name: hub-images
 on: pull_request
@@ -1155,6 +1198,28 @@ class FixtureTests(unittest.TestCase):
         self.assertIn("nodriver.yml", violations[0])
         self.assertIn(_DRIVER_OPTS_KEY, violations[0])
 
+    def test_hub_builder_image_is_allowed_only_on_a_mirrored_steps_retry(self) -> None:
+        _write_workflows(self.dir, retry=BUILDX_HUB_RETRY_WORKFLOW)
+        self.assertEqual(check_mirror(self.dir).violations, [])
+        gate = _FAILURE_GATE.format(step_id="buildx")
+        for broken in (
+            BUILDX_HUB_RETRY_WORKFLOW.replace(f"        if: {gate}\n", ""),
+            BUILDX_HUB_RETRY_WORKFLOW.replace(gate, _FAILURE_GATE.format(step_id="other")),
+            BUILDX_HUB_RETRY_WORKFLOW.replace("        id: buildx\n", ""),
+            # Not the gated step's image with the mirror removed: another
+            # repository, another tag, a second image option.
+            BUILDX_HUB_RETRY_WORKFLOW.replace(f"{_HUB_BUILDER_IMAGE_OPT}:", f"{_HUB_BUILDER_IMAGE_OPT}-other:"),
+            BUILDX_HUB_RETRY_WORKFLOW.replace(f"{_HUB_BUILDER_IMAGE_OPT}:buildx-stable-1", f"{_HUB_BUILDER_IMAGE_OPT}:master"),
+            BUILDX_HUB_RETRY_WORKFLOW.replace(
+                f"{_HUB_BUILDER_IMAGE_OPT}:buildx-stable-1", f"{_HUB_BUILDER_IMAGE_OPT}:buildx-stable-1,image=example.test/b:1"
+            ),
+        ):
+            self.assertNotEqual(broken, BUILDX_HUB_RETRY_WORKFLOW)
+            _write_workflows(self.dir, retry=broken)
+            violations = check_mirror(self.dir).violations
+            self.assertEqual(len(violations), 1, violations)
+            self.assertIn(_DRIVER_OPTS_KEY, violations[0])
+
     def test_capitalised_action_owner_is_still_a_buildx_step(self) -> None:
         _write_workflows(self.dir, cap=CAPITALISED_BUILDX_WORKFLOW)
         report = check_mirror(self.dir)
@@ -1266,6 +1331,16 @@ class RealTreeTests(unittest.TestCase):
 
     def test_buildkitd_config_mirrors_docker_hub(self) -> None:
         self.assertEqual(check_buildkitd_config(_BUILDKITD_CONFIG_FILE), [])
+
+
+
+class CodeQLAnalyzeConditionTest(unittest.TestCase):
+    def test_the_analysis_job_keeps_its_condition(self) -> None:
+        # Without its first operand the second clause skips every push and
+        # schedule run, and a skipped job is not red: scanning of main would
+        # stop with nothing to show it.
+        job = yaml.safe_load(CODEQL_WORKFLOW.read_text())["jobs"][CODEQL_ANALYZE_JOB]
+        self.assertEqual(" ".join(job["if"].split()), CODEQL_ANALYZE_CONDITION)
 
 
 if __name__ == "__main__":

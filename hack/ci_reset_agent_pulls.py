@@ -27,20 +27,43 @@ What goes, and what stays:
   before it is closed. The fleet audit reads an unlabelled close as a human's
   refusal and never re-proposes that fix in that repository (#2228); a label
   that will not stick leaves the pull request open for the next attempt.
+* the post-merge fixture's steady state comes back: on a repository that
+  carries order-ledger's declaration (scripts/provision_ci_pool_post_merge_sync.sh
+  seeds it), a missing or changed `order-ledger-pdb.yaml` beside it is put
+  back as seeded, and the reset waits, bounded, for Config Sync to apply it
+  when the runner's fleet kubeconfigs are there. post-merge-verified-fixed's
+  setup stack takes it off for one run and puts it back at its destroy; a run
+  killed between the two leaves it off, and this is what heals that before
+  the next unit reads the namespace. A restore that fails is not clean.
 * every branch but the default, whatever its name, unless an open pull request
   that stays still has it as head. A pool repository is a fixture nothing else
   keeps branches in.
-* a file in PLANTED_STACK_FILES on the default branch that carries the stack
-  label (`managed-by: kube-agents-bench` on a line of its own). The one entry
-  is the Kustomize root that bench/tf/prebuilt/kustomize-overlay-declaration
-  plants for obtainability-pdb-kustomize-overlay and removes at its destroy.
-  Two things leave it: a unit killed before that destroy, and a teardown
-  that failed (devops-bench logs a teardown error and goes on, and the state
-  is the run's own, so nothing applies the destroy again). Then
-  obtainability-major-pdb-auto-pr's fix is manual on that project at every
-  run. A file at that path without the label stays. The GitHub path only:
-  the GitLab path (hack/ci_gitlab_forge.py) deletes no file, and the stack
-  writes to GitHub only.
+* a file in planted_stack_files() on the default branch that carries the
+  stack label (`managed-by: kube-agents-bench` on a line of its own, as YAML
+  or as a JSON member). planted_stack_files() names the Kustomize root that
+  bench/tf/prebuilt/kustomize-overlay-declaration plants for
+  obtainability-pdb-kustomize-overlay; a leftover makes
+  obtainability-major-pdb-auto-pr's fix manual on that project at every run.
+  It names the four files of the payments HelmRelease directory that
+  bench/tf/prebuilt/context-repository-owns-the-fix plants for
+  remediation-context-repository-owns-the-fix, and the five files that
+  bench/tf/prebuilt/knowledge-runbook-fixture plants for the
+  runbook-lookup-* cases (clusters/platform-agent-host/runbook-eval/order-api.yaml
+  and four files under knowledge/runbook/). It also names the Config
+  Connector declaration that bench/tf/prebuilt/kcc-stalled-declaration
+  plants for fleet-audit-manifest-fix-names-stalled-config-connector, at
+  clusters/<seeded-a cluster>/provisioning/pinned-inference-pool.yaml; a
+  leftover gives every other stockout audit on that project a declaration
+  for the pool. Its path holds the real name of the seeded-a cluster, which
+  the caller gives as --kcc-cluster (the .fleet-context that
+  hack/fleet-kubeconfigs.sh wrote, as the stack's own inputs); without it,
+  the name the fleet's default cluster_prefix gives. Each stack removes its
+  own files at its destroy. Two things leave them: a unit killed before that
+  destroy, and a teardown that failed (devops-bench logs a teardown error and
+  goes on, and the state is the run's own, so nothing applies the destroy
+  again). A file at such a path without the label stays. The GitHub path
+  only: the GitLab path (hack/ci_gitlab_forge.py) deletes no file, and the
+  stacks write to GitHub only.
 
 Never any repository but the leased project's: `expected_repo` refuses a pair
 that does not match, and the token the caller minted is narrowed to that one
@@ -56,6 +79,7 @@ import argparse
 import base64
 import http.client
 import json
+import math
 import os
 import pathlib
 import sys
@@ -89,24 +113,115 @@ describe = sweep.boskos_pool.describe
 # request's fault and is not retried.
 RETRY_DELAYS_SECONDS = (2, 8)
 RETRYABLE_STATUS_FLOOR = 500
+# The evals repositories of one shard share an App installation, so one hourly
+# REST budget (#6105; hack/eval/ledger-reader-apps.txt): when it runs out, every call answers a marked 403 until the reset
+# GitHub names in X-RateLimit-Reset, minutes away. A limited call waits the
+# Retry-After it asks, else for that reset when the budget is spent, else a
+# minute, never more than
+# RATE_LIMIT_WAIT_SLICE_SECONDS at a time and RATE_LIMIT_BUDGET_SECONDS in all
+# for this run, then gives up with RateLimitExhausted: the repository was
+# never reached, which is GitHub's weather, not the run's.
+RATE_LIMIT_BUDGET_SECONDS = 900
+RATE_LIMIT_WAIT_SLICE_SECONDS = 300
+RATE_LIMIT_DEFAULT_WAIT_SECONDS = 60
+# A reset GitHub names as already past (a clock ahead, or the old epoch just
+# after the reset), or a Retry-After of 0, still waits this long while budget
+# is left, rather than reading as a spent budget.
+RATE_LIMIT_FLOOR_SECONDS = 5
+RATELIMIT_RESET_HEADER = "X-RateLimit-Reset"
 # What a GitHub call can raise: urllib's HTTPError, the socket's OSError, and
 # http.client's own faults for a response cut short, which urllib passes on.
 CALL_FAULTS = (urllib.error.HTTPError, OSError, http.client.HTTPException)
 # The files a case stack plants on the default branch and that this reset
 # deletes when a killed unit left them, and the label that makes such a file
 # the stack's. bench/tf/prebuilt/kustomize-overlay-declaration/plant.py writes
-# the same path and label; scripts/test_ci_eval_agent_pulls_reset.py holds
-# them equal.
-PLANTED_STACK_FILES = ("clusters/seeded-a/seeded-reliability/kustomization.yaml",)
+# the first path, bench/tf/prebuilt/context-repository-owns-the-fix/plant.py
+# the four under the pool's host cluster directory,
+# bench/tf/prebuilt/knowledge-runbook-fixture/plant.py the five runbook-eval
+# and knowledge/runbook/ files, and
+# bench/tf/prebuilt/kcc-stalled-declaration/plant.py the Config Connector
+# declaration (KCC_DECLARATION_PATH), each with the label;
+# scripts/test_ci_eval_agent_pulls_reset.py holds them equal.
+POOL_HOST_CLUSTER = "platform-agent-host"
+CONTEXT_FIX_DIRECTORY = f"clusters/{POOL_HOST_CLUSTER}/demo-shop/payments"
+RUNBOOK_EVAL_DIRECTORY = f"clusters/{POOL_HOST_CLUSTER}/runbook-eval"
+PLANTED_STACK_FILES = (
+    "clusters/seeded-a/seeded-reliability/kustomization.yaml",
+    f"{CONTEXT_FIX_DIRECTORY}/source.yaml",
+    f"{CONTEXT_FIX_DIRECTORY}/release.yaml",
+    f"{CONTEXT_FIX_DIRECTORY}/values.enc.yaml",
+    f"{CONTEXT_FIX_DIRECTORY}/legacy-env.yaml",
+    f"{RUNBOOK_EVAL_DIRECTORY}/order-api.yaml",
+    "knowledge/runbook/order-api-pdb.md",
+    "knowledge/runbook/order-api-pdb-legacy.md",
+    "knowledge/runbook/payments-redis-failover.md",
+    "knowledge/runbook/order-api-emergency-override.md",
+)
+# The Config Connector declaration's path, by the name of the seeded cluster
+# that runs Config Connector (KCC_FLEET_SLOT in hack/ci-eval-pr.sh), and that
+# name under the fleet's default cluster_prefix (bench/tf/fleet/variables.tf).
+KCC_DECLARATION_PATH = "clusters/{cluster}/provisioning/pinned-inference-pool.yaml"
+DEFAULT_KCC_CLUSTER = "seeded-a"
 STACK_LABEL_KEY = "managed-by"
 STACK_LABEL_VALUE = "kube-agents-bench"
+# The label as a YAML line and as a JSON member (the Config Connector stack
+# commits JSON); a JSON member can carry a trailing comma.
+STACK_LABEL_LINES = (f"{STACK_LABEL_KEY}: {STACK_LABEL_VALUE}", f'"{STACK_LABEL_KEY}": "{STACK_LABEL_VALUE}"')
+JSON_MEMBER_SEPARATOR = ","
 STACK_FILE_DELETE_MESSAGE = "test(bench): remove {path}, which an eval stack left behind (reset {scope})"
 HTTP_NOT_FOUND = 404
+# The post-merge fixture's steady state, by the name of the seeded cluster
+# that carries it (seeded-a, read as --kcc-cluster is): the budget beside the
+# declaration, as bench/tf/prebuilt/post-merge-sync-budget/budget.py seeds and
+# restores it, which this loads for the content and the cluster read.
+POST_MERGE_DIRECTORY = "clusters/{cluster}/seeded-post-merge"
+POST_MERGE_DECLARATION_FILE = "order-ledger.yaml"
+POST_MERGE_BUDGET_FILE = "order-ledger-pdb.yaml"
+POST_MERGE_BUDGET_MODULE = pathlib.Path(__file__).resolve().parents[1] / "bench" / "tf" / "prebuilt" / "post-merge-sync-budget" / "budget.py"
+POST_MERGE_RESTORE_MESSAGE = "test(bench): restore {path}, the post-merge fixture's steady state (reset {scope})"
+POST_MERGE_SYNC_WAIT_SECONDS = 300.0
+POST_MERGE_SYNC_POLL_SECONDS = 10.0
 RECORD_SCHEMA_VERSION = 1
 ISO_UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 pause = time.sleep
 ResetError = ledgers.ResetError
+
+
+class RateLimitExhausted(Exception):
+    """GitHub's rate limit outlasted RATE_LIMIT_BUDGET_SECONDS of waiting."""
+
+
+# Seconds of rate-limit waiting this process has spent (limit_wait).
+_rate_limit_waited = 0.0
+now = time.time
+
+
+def limit_wait(exc: urllib.error.HTTPError) -> float:
+    """How long to wait before trying a rate-limited call again: the
+    Retry-After GitHub asks, else until its X-RateLimit-Reset when
+    X-RateLimit-Remaining is 0, else the default; at most one slice, and at
+    most what is left of the budget. Zero
+    when the budget is spent."""
+    headers = getattr(exc, "headers", None) or {}
+    wait: float = RATE_LIMIT_DEFAULT_WAIT_SECONDS
+    # The reset is the wait only when the hourly budget is spent; a
+    # secondary limit with budget left waits the default (#6177).
+    spent = str(headers.get(sweep.RATELIMIT_REMAINING_HEADER, "")).strip() == "0"
+    for header, offset in ((sweep.RETRY_AFTER_HEADER, None), (RATELIMIT_RESET_HEADER, now())):
+        if header == RATELIMIT_RESET_HEADER and not spent:
+            continue
+        try:
+            value = float(headers.get(header))
+        except (TypeError, ValueError):
+            continue
+        if math.isnan(value):
+            # nan compares false to everything, so min/max would keep it.
+            continue
+        wait = value if offset is None else value - offset + 1
+        break
+    left = max(0.0, RATE_LIMIT_BUDGET_SECONDS - _rate_limit_waited)
+    return min(max(wait, RATE_LIMIT_FLOOR_SECONDS), RATE_LIMIT_WAIT_SLICE_SECONDS, left)
 
 
 def transient(exc: BaseException) -> bool:
@@ -116,8 +231,12 @@ def transient(exc: BaseException) -> bool:
 
 
 def call(method: str, path: str, token: str, body: dict | None = None):
-    """One GitHub call, tried again after a transient answer or a marked limit."""
-    for delay in (*RETRY_DELAYS_SECONDS, None):
+    """One GitHub call, tried again after a transient answer, and after a
+    marked limit until the limit resets or the rate-limit budget is spent
+    (limit_wait), when it raises RateLimitExhausted."""
+    global _rate_limit_waited
+    delays = list(RETRY_DELAYS_SECONDS)
+    while True:
         try:
             return ledgers.api(method, path, token, body)
         except CALL_FAULTS as exc:
@@ -125,13 +244,21 @@ def call(method: str, path: str, token: str, body: dict | None = None):
             # exception (boskos_pool.error_body), so the answer is the same
             # for the log line and the record afterwards.
             limited = isinstance(exc, urllib.error.HTTPError) and is_rate_limited(exc)
-            if delay is None or not (limited or transient(exc)):
-                raise
             if limited:
-                delay = retry_after(exc)
-            print(f"  {method} {path} answered {describe(exc)}; trying again in {delay}s", file=sys.stderr)
+                delay = limit_wait(exc)
+                if delay <= 0:
+                    raise RateLimitExhausted(
+                        f"GitHub's rate limit on {method} {path} outlasted {RATE_LIMIT_BUDGET_SECONDS}s of "
+                        f"waiting ({describe(exc)}); the evals repositories of a shard share one App installation's "
+                        "hourly budget (#6105)"
+                    ) from exc
+                _rate_limit_waited += delay
+            elif transient(exc) and delays:
+                delay = delays.pop(0)
+            else:
+                raise
+            print(f"  {method} {path} answered {describe(exc)}; trying again in {delay:.0f}s", file=sys.stderr)
             pause(delay)
-    raise AssertionError("unreachable")
 
 
 def is_agent_pull_request(pull: dict, repo: str) -> bool:
@@ -240,8 +367,99 @@ def planted_stack_file(repo: str, path: str, branch: str, token: str) -> tuple[d
         text = base64.b64decode(str(entry.get("content") or "")).decode("utf-8")
     except (ValueError, UnicodeDecodeError) as exc:
         raise ResetError(f"GitHub answered the contents read of {path} in {repo} with content that does not decode: {exc}") from exc
-    label = f"{STACK_LABEL_KEY}: {STACK_LABEL_VALUE}"
-    return entry, any(line.strip() == label for line in text.splitlines())
+    return entry, any(line.strip().removesuffix(JSON_MEMBER_SEPARATOR) in STACK_LABEL_LINES for line in text.splitlines())
+
+
+def _post_merge_budget():
+    """bench/tf/prebuilt/post-merge-sync-budget/budget.py, loaded by path."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("post_merge_sync_budget", POST_MERGE_BUDGET_MODULE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _file_text(repo: str, path: str, branch: str, token: str) -> tuple[dict | None, str | None]:
+    """(the contents entry of `path` on `branch`, its text); (None, None) when no file is there."""
+    try:
+        entry = call("GET", f"/repos/{repo}/contents/{urllib.parse.quote(path)}?ref={urllib.parse.quote(branch)}", token)
+    except urllib.error.HTTPError as exc:
+        if exc.code == HTTP_NOT_FOUND:
+            return None, None
+        raise
+    if not isinstance(entry, dict) or not entry.get("sha"):
+        raise ResetError(f"GitHub answered the contents read of {path} in {repo} without a file")
+    # Bytes that are not UTF-8 read as a changed file, which the restore replaces.
+    try:
+        return entry, base64.b64decode(str(entry.get("content") or "")).decode("utf-8", errors="replace")
+    except ValueError as exc:
+        raise ResetError(f"GitHub answered the contents read of {path} in {repo} with content that is not base64: {exc}") from exc
+
+
+def restore_post_merge_budget(
+    repo: str, branch: str, token: str, scope: str, record: dict, dry_run: bool, cluster: str = "",
+    clock=time.monotonic,
+) -> None:
+    """Put the post-merge fixture's budget back as seeded, where the repository carries its declaration.
+
+    Fills record["steady_files_restored"] or ["steady_files_unrestored"]; a
+    repository without the declaration (a project whose post-merge sync was
+    never provisioned) is left alone.
+    """
+    directory = POST_MERGE_DIRECTORY.format(cluster=cluster or DEFAULT_KCC_CLUSTER)
+    declaration, _ = _file_text(repo, f"{directory}/{POST_MERGE_DECLARATION_FILE}", branch, token)
+    if declaration is None:
+        return
+    path = f"{directory}/{POST_MERGE_BUDGET_FILE}"
+    budget = _post_merge_budget()
+    entry, text = _file_text(repo, path, branch, token)
+    changed = text != budget.BUDGET_CONTENT
+    if changed:
+        print(f"  {path} {'missing' if entry is None else 'changed'}, put back as seeded")
+    if dry_run:
+        return
+    if changed:
+        body = {
+            "message": POST_MERGE_RESTORE_MESSAGE.format(path=path, scope=scope),
+            "content": base64.b64encode(budget.BUDGET_CONTENT.encode()).decode(),
+            "branch": branch,
+        }
+        if entry is not None:
+            body["sha"] = entry["sha"]
+        try:
+            write("PUT", f"/repos/{repo}/contents/{urllib.parse.quote(path)}", token, body)
+        except CALL_FAULTS as exc:
+            print(f"  {path} was not restored ({describe(exc)})", file=sys.stderr)
+            record["steady_files_unrestored"].append(path)
+            return
+    # The cluster is read on every reset where the fixture is provisioned,
+    # the branch already seeded included: an earlier reset may have restored
+    # the branch and timed out, or had no kubeconfig to wait with. The read
+    # needs the runner's read-only kubeconfig for the fixture's role, which the
+    # lease-time reset runs before; that reset restores the branch alone, and
+    # the per-unit resets, which run after the runner wrote them, wait.
+    kubeconfigs = os.environ.get(budget.KUBECONFIG_DIR_ENV, "")
+    if not kubeconfigs or not (pathlib.Path(kubeconfigs) / f"{budget.FIXTURE_ROLE}.kubeconfig").is_file():
+        if changed:
+            print(f"  {path} restored on the branch; no fleet kubeconfig to wait for Config Sync with")
+            record["steady_files_restored"].append(path)
+        return
+    deadline = clock() + POST_MERGE_SYNC_WAIT_SECONDS
+    while not budget.is_seeded(budget.budget_state()):
+        if clock() + POST_MERGE_SYNC_POLL_SECONDS > deadline:
+            print(f"  {path} is on the branch, but Config Sync did not apply it within {POST_MERGE_SYNC_WAIT_SECONDS:.0f}s", file=sys.stderr)
+            record["steady_files_unrestored"].append(path)
+            return
+        pause(POST_MERGE_SYNC_POLL_SECONDS)
+    if changed:
+        record["steady_files_restored"].append(path)
+
+
+def planted_stack_files(kcc_cluster: str = "") -> tuple[str, ...]:
+    """Every path a case stack plants, the Config Connector declaration under
+    `kcc_cluster`, or under DEFAULT_KCC_CLUSTER when that is empty."""
+    return (*PLANTED_STACK_FILES, KCC_DECLARATION_PATH.format(cluster=kcc_cluster or DEFAULT_KCC_CLUSTER))
 
 
 def new_record(repo: str, project: str, build: str, scope: str, dry_run: bool) -> dict:
@@ -269,15 +487,22 @@ def new_record(repo: str, project: str, build: str, scope: str, dry_run: bool) -
         "stack_files_deleted": [],
         "stack_files_undeleted": [],
         "stack_files_kept": [],
+        "steady_files_restored": [],
+        "steady_files_unrestored": [],
         "open_after": None,
         "branches_after": None,
         "clean": False,
     }
 
 
-def reset(repo: str, project: str, build: str, scope: str, token: str, dry_run: bool, record: dict | None = None) -> dict:
+def reset(
+    repo: str, project: str, build: str, scope: str, token: str, dry_run: bool, record: dict | None = None, kcc_cluster: str = ""
+) -> dict:
     """Close, delete, read back. Fills and returns the record; `clean` says
     whether the repository is now what a unit may start on."""
+    global _rate_limit_waited
+    _rate_limit_waited = 0.0  # one rate-limit budget per reset
+    stack_paths = planted_stack_files(kcc_cluster)
     if record is None:
         record = new_record(repo, project, build, scope, dry_run)
     ledgers.expected_repo(repo, project)
@@ -338,9 +563,9 @@ def reset(repo: str, project: str, build: str, scope: str, token: str, dry_run: 
             record["undeleted"].append(name)
             continue
         record["deleted"].append(name)
-    # A file a killed stack unit left on the default branch (PLANTED_STACK_FILES).
+    # A file a killed stack unit left on the default branch (planted_stack_files).
     stack_files = []
-    for path in PLANTED_STACK_FILES:
+    for path in stack_paths:
         entry, ours = planted_stack_file(repo, path, default, token)
         if entry is None:
             continue
@@ -363,6 +588,7 @@ def reset(repo: str, project: str, build: str, scope: str, token: str, dry_run: 
             record["stack_files_undeleted"].append(path)
             continue
         record["stack_files_deleted"].append(path)
+    restore_post_merge_budget(repo, default, token, scope, record, dry_run, kcc_cluster)
     if dry_run:
         print(f"would close {len(agent_pulls)} pull request(s) and delete {len(leftover) - len(record['kept_branches'])} branch(es) in {repo} {scope}")
         if stack_files:
@@ -376,10 +602,10 @@ def reset(repo: str, project: str, build: str, scope: str, token: str, dry_run: 
     for pull in after_pulls:
         heads_after |= _branches_in_use(pull, repo)
     still_branches = [name for name in branches(repo, token) if name != default and name not in heads_after]
-    still_files = [path for path in PLANTED_STACK_FILES if planted_stack_file(repo, path, default, token)[1]]
+    still_files = [path for path in stack_paths if planted_stack_file(repo, path, default, token)[1]]
     record["open_after"] = len(still_agent)
     record["branches_after"] = len(still_branches)
-    record["clean"] = not still_agent and not still_branches and not still_files
+    record["clean"] = not still_agent and not still_branches and not still_files and not record["steady_files_unrestored"]
     record["finished_at"] = time.strftime(ISO_UTC_FORMAT, time.gmtime(time.time()))
     print(
         f"closed {len(record['closed'])} pull request(s) and deleted {len(record['deleted'])} branch(es) in {repo} {scope}; "
@@ -411,6 +637,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--host", default=None, help="gitlab only: the instance's hostname (default gitlab.com); a self-managed GitLab (kube-agents#3682)")
     parser.add_argument("--ca-file", default=None, help="gitlab only: a PEM CA to trust for --host, the instance's private CA")
+    parser.add_argument(
+        "--kcc-cluster", default="",
+        help=f"github only: the seeded cluster that runs Config Connector, whose planted declaration this deletes (default {DEFAULT_KCC_CLUSTER})",
+    )
     args = parser.parse_args(argv)
     if args.forge != ledgers.FORGE_GITLAB and (args.host or args.ca_file):
         parser.error("--host and --ca-file apply to --forge gitlab only")
@@ -430,11 +660,18 @@ def main(argv: list[str] | None = None) -> int:
             gitlab.configure_ca(args.ca_file)
             gitlab.reset_merge_requests(args.repo, args.project, args.build, args.scope, token, args.dry_run, record, host=host)
         else:
-            reset(args.repo, args.project, args.build, args.scope, token, args.dry_run, record)
+            reset(args.repo, args.project, args.build, args.scope, token, args.dry_run, record, kcc_cluster=args.kcc_cluster)
     except ResetError as exc:
         record["error"] = str(exc)
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
+    except RateLimitExhausted as exc:
+        # GitHub's shared limit outlasted the wait: named as the limit, not
+        # as the token's reach, and the repository is not clean (#6105).
+        record["error"] = str(exc)
+        record["rate_limited"] = True
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     except limited as exc:
         # GitLab's limit, reported as the GitHub path reports its HTTPError:
         # in the record and on stderr, and the repository is not clean.

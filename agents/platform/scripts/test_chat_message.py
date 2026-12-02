@@ -17,8 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import chat_message as cm
 import slack_presenter as sp
 
-#: The Go port's shared cases (a2a/hermes-bridge/chat.go), whose expected values are this module's.
-BRIDGE_CASES = Path(__file__).resolve().parents[3] / "a2a" / "hermes-bridge" / "testdata" / "chat_cases.json"
+#: The Go port's shared cases (a2a/lib/chatanswer), whose expected values are this module's.
+BRIDGE_CASES = Path(__file__).resolve().parents[3] / "a2a" / "lib" / "chatanswer" / "testdata" / "chat_cases.json"
 CHAT_CASES = Path(__file__).resolve().parents[3] / "tests" / "conformance" / "chat"
 
 
@@ -179,6 +179,14 @@ class PlanTest(unittest.TestCase):
         rows = [_row("a", "in_progress", title="R&D <!here>", note="x", lines=["x"], steps=1)]
         self.assertEqual(cm.plan_text(None, rows), "R&D <!here>\n◌ x")
 
+    def test_text_draws_a_lone_row_with_nothing_to_say_once(self):
+        # One card, no note yet: the plan is titled by the card, and its row would repeat it.
+        self.assertEqual(cm.plan_text(None, [_row("a", "in_progress", title="check seeded-a")]), "◌ check seeded-a")
+        self.assertEqual(cm.plan_text("the ask", [_row("a", "in_progress", title="check seeded-a")]), "the ask\n◌ check seeded-a")
+        queued = "Queued: the system is busy. Your request will start when a worker frees up."
+        rows = [_row("a", "in_progress", title="check seeded-a", note=queued, lines=[queued], steps=1)]
+        self.assertEqual(cm.plan_text(None, rows), f"check seeded-a\n◌ {queued}")
+
 
 class ChoicesTest(unittest.TestCase):
     def test_a_report_choice_the_gateway_would_act_on_stays_in_the_detail(self):
@@ -269,6 +277,22 @@ class PrOpenedTest(unittest.TestCase):
         self.assertEqual(chat["note"], "Opened PR #412 for review.")
         self.assertEqual([link["text"] for link in chat["links"]], ["Open PR ↗", "Files changed ↗"])
         self.assertEqual(chat["links"][1]["url"], pr + "/files")
+
+    def test_a_merged_proposal_says_it_auto_merged(self):
+        pr = "https://github.com/acme/fleet-config/pull/412"
+        chat = cm.pr_message(pr, "fleet-config", "412", f"Opened {pr}", state="merged")
+        self.assertEqual(chat["headline"], "I opened PR #412 in fleet-config and it auto-merged.")
+        self.assertTrue(cm.pr_text(pr, "fleet-config", "412", "x", state="merged").startswith(
+            "I opened PR #412 in fleet-config and it auto-merged."
+        ))
+        mr = "https://gitlab.com/platform/infra/-/merge_requests/12"
+        mr_chat = cm.pr_message(mr, "infra", "12", f"Opened {mr}", state="merged")
+        self.assertEqual(mr_chat["headline"], "I opened merge request !12 in infra and it auto-merged.")
+        self.assertTrue(cm.pr_text(mr, "infra", "12", "x", state="merged").startswith(
+            "I opened merge request !12 in infra and it auto-merged."
+        ))
+        open_chat = cm.pr_message(pr, "fleet-config", "412", f"Opened {pr}", state="open")
+        self.assertEqual(open_chat["headline"], "I opened PR #412 in fleet-config. It's yours to review.")
 
 
 class MarkTest(unittest.TestCase):

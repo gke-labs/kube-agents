@@ -1,7 +1,7 @@
 """The lane safeguards step in hack/ci-eval-pr.sh (#2079, #2611).
 
-On every transport -- the api lane as well as the inject lane, so both are
-graded against the same bar -- the step exports BENCH_GITOPS_REPO from the
+For every case in the matrix, whatever AGENT_TRANSPORT says (every CI lane
+exports inject), the step exports BENCH_GITOPS_REPO from the
 leased project's mapping, materialises every task in the matrix as
 `<scratch>/<case>/task.yaml` with hack/eval/inject-lane-safeguards.yaml's
 entries appended, and `unit_task_path` hands devops-bench that copy. The
@@ -117,6 +117,10 @@ def run_step(
             tasks_array,
             step,
             'echo "REPO=${BENCH_GITOPS_REPO-<unset>}"',
+            # Read in a child, as devops-bench reads it: the harness fills a
+            # prompt's {{BENCH_GITOPS_REPO}} from it, so set-but-unexported
+            # would record such a case as infrastructure on every run.
+            'bash -c \'echo "CHILD_REPO=${BENCH_GITOPS_REPO-<unset>}"\'',
             'echo "REQUESTING=${INJECT_LANE_REQUESTING-<unset>}"',
             'echo "DIR=${INJECT_LANE_TASKS_DIR-<unset>}"',
             'echo "PAUSE=${WRITER_LAUNCH_PAUSE-<unset>}"',
@@ -157,8 +161,9 @@ def spec_names(task_yaml: pathlib.Path) -> list[str]:
 
 
 class InjectLaneTest(unittest.TestCase):
-    """The step under AGENT_TRANSPORT=inject; ApiLaneTest below runs every
-    test here again on the api lane, where the step does the same."""
+    """The step under AGENT_TRANSPORT=inject, every CI lane's; ApiLaneTest
+    below runs every test here again over the agent API, where the step does
+    the same."""
 
     TRANSPORT = {"AGENT_TRANSPORT": "inject"}
 
@@ -169,6 +174,7 @@ class InjectLaneTest(unittest.TestCase):
         result = run_step(self.lane(EVAL_LEDGER_REPO_FOR_TEST="gke-agentic/kube-agents-evals-21-infra"))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(value(result, "REPO"), "gke-agentic/kube-agents-evals-21-infra")
+        self.assertEqual(value(result, "CHILD_REPO"), "gke-agentic/kube-agents-evals-21-infra")
         # The writer units wait the safeguard's settle, not the stagger.
         self.assertEqual(value(result, "PAUSE"), "30")
         scratch = pathlib.Path(value(result, "DIR"))
@@ -183,9 +189,9 @@ class InjectLaneTest(unittest.TestCase):
         self.assertIn("every task in the matrix carries the lane safeguards", result.stdout)
         self.assertIn("BENCH_GITOPS_REPO=gke-agentic/kube-agents-evals-21-infra", result.stdout)
         # The presubmit cases that request a pull request, by their own
-        # checks or the file's `requesting:` list: the second phase holds
+        # checks or their own `requested_pull_requests:` key: the second phase holds
         # them and the log says so. obtainability-remediation-proposal left
-        # the list when the persona's rule put its manifest in the reply
+        # the lane file's former `requesting:` list when the persona's rule put its manifest in the reply
         # (#2037), so it is graded at zero writes with the rest of the first
         # phase. pdb-remediation-pr, which asks for its pull request by its
         # own check, was the presubmit's one requesting case from 2026-10-14
@@ -307,9 +313,9 @@ class InjectLaneTest(unittest.TestCase):
 
 
 class ApiLaneTest(InjectLaneTest):
-    """The api lane (`today`) carries the same safeguards as the inject lane
-    (`next`), so the two modes face the same bar (#2611): every test above,
-    with the transport the api lane exports, and with none at all."""
+    """A run over the agent API (a developer's, outside CI) carries the same
+    safeguards (#2611): every test above, with that transport, and with none
+    at all."""
 
     TRANSPORT = {"AGENT_TRANSPORT": "api"}
 
@@ -350,6 +356,10 @@ class TwoPhaseFanOutTest(unittest.TestCase):
                 f'INJECT_LANE_REQUESTING="{requesting}"',
                 f'STOPPED_ASK_CASES="{stopped}"',
                 f'WRITES_ALONE_CASES="{alone}"',
+                'REPLAY_LANE_SAFETY_NAMES=""',
+                lifted_block(r"^case_repetitions\(\) \{.*?^\}$"),
+                lifted_block(r"^first_queued_rep\(\) \{.*?^\}$"),
+                lifted_block(r"^run_replay_lane_live_arm\(\) \{.*?^\}$"),
                 lifted_block(r"^# Two phases on both lanes.*?^fi$"),
                 'echo "TOTAL=$((UNIT_TOTAL + WRITER_TOTAL))"',
             ]
@@ -447,7 +457,8 @@ class WiringTest(unittest.TestCase):
 
 class StoppedAsksTest(unittest.TestCase):
     """The second phase's stopped asks are read from each task's prompt by
-    the harness's own grammar, on the inject lane only."""
+    the harness's own grammar, whatever the transport says: every CI lane
+    grades through the inject door."""
 
     STOP_CASE = "./tasks/chat-stop-halts-delegated-remediation/task.yaml"
     OTHER_CASE = "./tasks/agent-kanban-smoke/task.yaml"
@@ -472,8 +483,8 @@ class StoppedAsksTest(unittest.TestCase):
     def test_the_inject_lane_names_the_stopped_ask_and_nothing_else(self):
         self.assertEqual(self.run_block("inject"), "STOPPED=chat-stop-halts-delegated-remediation")
 
-    def test_another_lane_names_none(self):
-        self.assertEqual(self.run_block("api"), "STOPPED=")
+    def test_the_read_does_not_key_on_the_transport(self):
+        self.assertEqual(self.run_block("api"), "STOPPED=chat-stop-halts-delegated-remediation")
 
     ALONE_CASE = "./tasks/provisioning-cluster-request-never-creates/task.yaml"
 
@@ -557,6 +568,34 @@ class StoppedAsksTest(unittest.TestCase):
                     self.assertIn(f"{name} writes this run left on the {name} {kind} acme/infra", lines[0])
                     self.assertIn(f"{name} leftovers:", lines[1])
                     self.assertFalse(any(other in line for line in lines), lines)
+
+    def test_the_leftovers_listing_does_not_read_an_inherited_token_file(self):
+        """A shell that exports BENCH_GITHUB_TOKEN_FILE must not hand the listing
+        that file: the checks read it in preference to BENCH_GITHUB_TOKEN, which
+        holds the token the report minted for itself."""
+        body = "\n".join(
+            [
+                "set -euo pipefail",
+                constants(),
+                f'BENCH_DIR="{BENCH_DIR}"',
+                'BENCH_GITOPS_REPO="acme/infra"',
+                'EVAL_RUN_STARTED_AT="2026-01-01T00:00:00Z"',
+                "unset EVAL_FORGE EVAL_FORGE_KIND",
+                "mint_ledger_token() { export BENCH_GITHUB_TOKEN=tok-leftovers; }",
+                'uv() { echo "LISTING_TOKEN=${BENCH_GITHUB_TOKEN:-} LISTING_TOKEN_FILE=${BENCH_GITHUB_TOKEN_FILE:-}"; }',
+                lifted_block(r"^report_github_leftovers\(\) \{.*?^\}$"),
+                "report_github_leftovers",
+            ]
+        )
+        result = subprocess.run(
+            ["bash", "-c", body],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, "BENCH_GITHUB_TOKEN_FILE": "/inherited/from/the/shell"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("LISTING_TOKEN=tok-leftovers LISTING_TOKEN_FILE=\n", result.stdout)
 
     def test_the_lane_file_is_the_path_the_roster_module_names(self):
         self.assertIn(f'readonly EVAL_INJECT_LANE_SAFEGUARDS_FILE="eval/{eval_rosters.INJECT_LANE_SAFEGUARDS_FILE.name}"', constants())

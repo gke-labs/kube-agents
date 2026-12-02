@@ -63,10 +63,10 @@ objects whose `Ready` condition is `False`, to a cluster that serves a kind they
 Connector kind for compliance, `ContainerCluster` or `ContainerNodePool` for the other three. A
 cluster whose read failed, also at the discovery, gets `kcc_unread` with the reason. You copy
 neither into the document. `finish` reads them: any fix whose finding's own object is among them
-gets a last paragraph that starts "**Config Connector is not applying this file.**" (it names the
-declaring file when the fix is not a manifest fix of it) or, when `finish` finds no single
-declaration, "**Config Connector is not applying the declaration of this object.**". The fix keeps
-its kind. Do not write either paragraph yourself, and do not copy it from an earlier ledger:
+gets a last paragraph. It starts "**Config Connector is not applying this file.**" for a manifest
+fix of the declaring file, "**Config Connector is not applying `<path>`.**" for any other fix when
+one file declares the object, or "**Config Connector is not applying the declaration of this
+object.**". The fix keeps its kind. Do not write the paragraph yourself, and do not copy it from an earlier ledger:
 `finish` removes it and writes it again from this run's manifest.
 
 The script validates the document, reconciles every finding against the pull requests already open
@@ -82,7 +82,27 @@ search (empty everywhere but on a declaring stream that skipped the step; see
 findings a clean run was refused its close over (empty on every other outcome; see
 [The clean run](clean-run.md#the-clean-run)), and `retired_unlisted` (only when not empty), the ids
 of the previous findings a clean close retired unread because their cluster was in neither scope
-list (see [The clean run](clean-run.md#the-clean-run)). A `finish` that follows an earlier `finish` of the same
+list (see [The clean run](clean-run.md#the-clean-run)). On every status, the line also carries `notes` when a
+target has one: a list of `{target, note}`, each one a sentence from the collector about what a check
+read on that target but could not see. A note is not a coverage gap: `partial` does not count it.
+The set of noted objects speaks once: a scheduled run is not silent when its set of noted objects
+is different from the set of the last scheduled run — a new noted object, or one whose note
+cleared — and its line then carries `noted_changed: true`, with `noted_cleared`, the ids of the
+objects that left the set, when there are some: the notes list names only what is still noted, so
+this is how a reader hears that an object is visible again. When the set is the same, the notes do
+not stop `silent_ok`, so one long-lived noted object does not wake the channel each day. The
+comparison uses the objects' identities, not the note text. Beside `notes`, the line of the two
+forge statuses carries `report_notes`: the same entries as ready-made lines, one per noted target,
+capped like every rendered notes list, with a closing "…and N more" row when the cap cut some.
+Copy each line of `report_notes` into your report verbatim, directly before the closing ledger
+line — the ledger URL stays the last line; when the run has no ledger line (`issue_url` is null),
+they are the last lines of the report — and do not report the objects it
+names as clean. On `NO_FORGE` and `STORE_LEDGER` there is no `report_notes`: the report is
+`summary` verbatim, and `summary` already carries the notes. The one exception is a scheduled run with `silent_ok: true`: it
+answers `[SILENT]` and does not report the notes in chat, and they stay in the stored report. On
+any other scheduled run the chat relay posts the report `finish` leaves, which lists the notes too. A previous finding on such an object did not go away in this run's
+sight: report it again from the previous finding, because `finish` refuses a `resolved_because`
+entry for it. A `finish` that follows an earlier `finish` of the same
 repository in the run also carries `refinish: true`; when that earlier `finish` wrote the report
 store, `new` and `resolved` count against it. When that earlier `finish` reported news or opened a
 pull request, the line also carries `silent_floor: true`: its `silent_ok` stays `false` and its
@@ -119,7 +139,9 @@ Add `--dry-run` to validate and print the rendered ledger body — and every PR 
 to stdout with **zero** git or forge side effects. It applies the same grouping and the same
 degradation as the real run, so the branch names it names are the branch names it would create,
 except a PodDisruptionBudget `finish` would write for a declared `no-pdb` finding, which only the
-real run plans. It
+real run plans. The `## Safety checks` section a `no-pdb` fix's body gets while
+`KUBEAGENTS_AUTOMERGE` is not `off` is also left out: it reads the cluster, and only the real run
+does. It
 resolves every `remediation.path` against the same `workspace` directory the real run uses, not against
 the directory you happen to be standing in, so "the manifest is missing" is a finding of the dry run
 and not a surprise at publish time. Use it whenever you are unsure your document is well formed.
@@ -243,7 +265,7 @@ too: its note gives the reason and the fix, and the JSON line carries it under
 does not exist. `silent_ok` decides silence as usual: on a scheduled run, `silent_ok: true` → exactly
 `[SILENT]`. Otherwise, and on every on-demand run (where `silent_ok` is always `false`), your final response is `summary` verbatim. It
 names the most severe findings, one short line each with its cluster and the object it is about,
-counts the rest, and gives the ids held for the collector, the coverage gaps, and that no GitOps
+counts the rest, and gives the ids held for the collector, the targets' notes, the coverage gaps, and that no GitOps
 repository is connected or which repository could not be reached. Do not report the run as
 failed, and do not invent an issue URL.
 
@@ -289,5 +311,5 @@ follows it. A `capabilities` answer that cannot be read keeps the ledger issue.
   the ids they name ([remediation.md](remediation.md)).
 
 **Report.** As for `NO_FORGE`: `silent_ok` decides silence, and otherwise your final response is
-`summary` verbatim. It names the findings, the pull request links, and why the ledger is in the
-report store. Do not invent an issue URL.
+`summary` verbatim. It names the findings, the pull request links, the targets' notes, and why the
+ledger is in the report store. Do not invent an issue URL.

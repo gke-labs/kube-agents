@@ -17,16 +17,15 @@ import (
 // exit alive.
 const sideDoorDrainBound = 3 * injectShutdownGrace
 
-// The side doors beside a real backend: one gateway, several ingresses.
+// The side doors beside the real backends: one gateway, several ingresses.
 //
-// The one-backend guard refuses two real backends because two processes on
-// one Chat relay durable split its event deliveries, and the symptom is a
-// gateway that answers half the messages. A door has no such failure mode --
-// it consumes nothing and competes for nothing -- and stage 2 of the eval
-// transport needs the inject door and the Chat relay on one install so the
-// two can be compared against it (the A2A owner's reading, 2026-09-17). The
-// A2A door sits beside them for the same reason: an external agent and a
-// chat user reach the same gateway.
+// The mux carries every armed real backend, each on its own transport, so a
+// door beside them competes with nothing. The doors are still not backends,
+// decided 2026-09-17: a door consumes nothing and competes for nothing, and
+// stage 2 of the eval transport needs the inject door and the Chat relay on
+// one install so the two can be compared against it (the A2A owner's
+// reading). The A2A door sits beside them for the same reason: an external
+// agent and a chat user reach the same gateway.
 //
 // So this composite, rather than a second Deployment: Run delivers from every
 // half into the same handleInbound, and everything the gateway sends back is
@@ -289,6 +288,48 @@ func (s *sideDoorAdapter) ShowsTaskStatus(conversation string) bool {
 	return ok && shower.ShowsTaskStatus(conversation)
 }
 
+// PostPrivate goes to the primary for its own conversations (PrivatePoster);
+// a door's conversation has one reader, its caller, and no private post.
+func (s *sideDoorAdapter) PostPrivate(conversation, viewer, text string) error {
+	if s.doorFor(conversation) != nil || s.primary == nil {
+		return errNoPrivatePosts
+	}
+	poster, ok := s.primary.(PrivatePoster)
+	if !ok {
+		return errNoPrivatePosts
+	}
+	return poster.PostPrivate(conversation, viewer, text)
+}
+
+// AnswersOnLine answers for the primary's own conversations; a door keeps
+// the terminal edit, which its caller reads.
+func (s *sideDoorAdapter) AnswersOnLine(conversation string) bool {
+	if s.doorFor(conversation) != nil {
+		return false
+	}
+	answerer, ok := s.primary.(LineAnswerer)
+	return ok && answerer.AnswersOnLine(conversation)
+}
+
+// AnswersWholeOnLine answers for the primary's own conversations; a door
+// keeps the post and the terminal edit.
+func (s *sideDoorAdapter) AnswersWholeOnLine(conversation string) bool {
+	if s.doorFor(conversation) != nil {
+		return false
+	}
+	answerer, ok := s.primary.(WholeLineAnswerer)
+	return ok && answerer.AnswersWholeOnLine(conversation)
+}
+
+// PieceSize is the primary's for its own conversations (PieceSizer); a
+// door's caller reads chat-sized pieces, discordChunk.
+func (s *sideDoorAdapter) PieceSize(conversation string) int {
+	if s.doorFor(conversation) != nil {
+		return discordChunk
+	}
+	return pieceSizeOf(s.primary, conversation)
+}
+
 func (s *sideDoorAdapter) InboundVerified(conversation, messageID string, verified bool) {
 	if s.doorFor(conversation) != nil {
 		return
@@ -298,11 +339,16 @@ func (s *sideDoorAdapter) InboundVerified(conversation, messageID string, verifi
 	}
 }
 
-// OpenDirect goes to the real backend, because a user id is not qualified the
-// way a conversation is and the DM switch is a chat affordance: the caller
-// that will one day use it is a classifier deciding to move a reply out of a
-// room, which only a room has. With no real backend the first door answers,
-// as the inject door alone did when it was the gateway's only ingress.
+// OpenDirect goes to the chat stack, because the DM switch is a chat
+// affordance: the caller that will one day use it is a classifier deciding to
+// move a reply out of a room, which only a room has. Behind the mux a user id
+// may name its backend as <backend>:<id>, and the mux routes it there with
+// the bare id. A chat backend name the mux knows (gchat, slack, teams,
+// discord, console) that is not armed is refused by name. On
+// a one-backend mux any id without a known backend prefix goes whole to that
+// backend; with several backends armed, a bare or unknown-prefixed id is
+// refused. With no chat stack the first door answers, as the inject door
+// alone did when it was the gateway's only ingress.
 func (s *sideDoorAdapter) OpenDirect(userID string) (string, error) {
 	if s.primary != nil {
 		return s.primary.OpenDirect(userID)
@@ -366,6 +412,17 @@ func (s *sideDoorAdapter) TaskDelivered(conversation, taskID, result string) {
 	}
 }
 
+// TaskCardStop reaches the owning door, as TaskDelivered does.
+func (s *sideDoorAdapter) TaskCardStop(conversation, taskID, text string, cardStop lib.Part) {
+	if door := s.doorFor(conversation); door != nil {
+		if observer, ok := door.(CardStopObserver); ok {
+			observer.TaskCardStop(conversation, taskID, text, cardStop)
+		}
+	} else if observer, ok := s.primary.(CardStopObserver); ok {
+		observer.TaskCardStop(conversation, taskID, text, cardStop)
+	}
+}
+
 // MessageDropped and TurnFinished reach the owning door alone, for the same
 // reason: a chat user reads their own conversation, and a door's caller is
 // the one that would otherwise have to guess what became of its message.
@@ -381,6 +438,29 @@ func (s *sideDoorAdapter) TurnFinished(conversation string) {
 	}
 }
 
+// TurnQueued, ClaimRedelivery and ClaimReplay reach the owning door when it is a
+// CapLineObserver (the inject door). A chat conversation's queued turn is
+// told in its thread, and its redelivery needs nobody's leave, so the
+// primary is asked nothing.
+func (s *sideDoorAdapter) TurnQueued(conversation string) {
+	if observer, ok := s.doorFor(conversation).(CapLineObserver); ok {
+		observer.TurnQueued(conversation)
+	}
+}
+
+func (s *sideDoorAdapter) ClaimRedelivery(conversation string, n int) bool {
+	if observer, ok := s.doorFor(conversation).(CapLineObserver); ok {
+		return observer.ClaimRedelivery(conversation, n)
+	}
+	return true
+}
+
+func (s *sideDoorAdapter) ClaimReplay(conversation string, n int) {
+	if observer, ok := s.doorFor(conversation).(CapLineObserver); ok {
+		observer.ClaimReplay(conversation, n)
+	}
+}
+
 // SetProbe hands the gateway's probe to every door, which are the halves
 // whose callers are programs (ProbeSink). The composite implements it
 // unconditionally for the same reason it implements TaskObserver: the
@@ -388,6 +468,38 @@ func (s *sideDoorAdapter) TurnFinished(conversation string) {
 func (s *sideDoorAdapter) SetProbe(probe ConversationProbe) {
 	for _, d := range s.doors {
 		d.Door.SetProbe(probe)
+	}
+}
+
+// SubmissionMatched goes to the door that owns the conversation, as the
+// task observers do; the primary never sets a submission key.
+func (s *sideDoorAdapter) SubmissionMatched(ctx context.Context, conversation, taskID string) bool {
+	if d := s.doorFor(conversation); d != nil {
+		if observer, ok := d.(SubmissionObserver); ok {
+			return observer.SubmissionMatched(ctx, conversation, taskID)
+		}
+	}
+	return false
+}
+
+// SetTaskLocator hands the door task index to every door that can use it
+// (TaskLocatorSink); implemented unconditionally, as SetProbe is.
+func (s *sideDoorAdapter) SetTaskLocator(locate TaskLocator) {
+	for _, d := range s.doors {
+		if sink, ok := d.Door.(TaskLocatorSink); ok {
+			sink.SetTaskLocator(locate)
+		}
+	}
+}
+
+// SetConversationTasks hands the record's task list to every door that can
+// use it (ConversationTasksSink); implemented unconditionally, as SetProbe
+// is.
+func (s *sideDoorAdapter) SetConversationTasks(tasks ConversationTasks) {
+	for _, d := range s.doors {
+		if sink, ok := d.Door.(ConversationTasksSink); ok {
+			sink.SetConversationTasks(tasks)
+		}
 	}
 }
 

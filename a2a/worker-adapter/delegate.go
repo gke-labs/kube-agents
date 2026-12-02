@@ -104,12 +104,13 @@ func serveDelegateConn(c net.Conn, ch chan<- delegateAsk, done <-chan struct{}, 
 	_ = enc.Encode(<-ask.reply)
 }
 
-// delegateParametersNotYet refuses a delegate request that carries task
-// parameters, which no gateway reads yet (lib.DelegateRequest.Parameters).
-const delegateParametersNotYet = "parameters are not supported by this gateway yet; delegate without them"
+// delegatePlatform is the platform agent's addressee, the one that takes no
+// parameters (the gateway's targetPlatform).
+const delegatePlatform = "platform"
 
 // validateDelegate is the adapter's share of the check; the gateway's is the
-// one that matters (allowlist, target, depth), this one keeps junk off the bus.
+// one that matters (allowlist, target, depth, and the parameters the target
+// profile declares), this one keeps junk off the bus.
 func validateDelegate(req lib.DelegateRequest) string {
 	switch {
 	case strings.TrimSpace(req.Addressee) == "":
@@ -118,16 +119,69 @@ func validateDelegate(req lib.DelegateRequest) string {
 		return "text is required"
 	case len(req.Text) > lib.DelegateTextCap:
 		return "text is too long for a delegation"
+	case strings.TrimSpace(req.Addressee) == delegatePlatform && len(req.Parameters) > 0:
+		// The platform agent takes its target from the text; parameters
+		// sent to it would be dropped, so the turn hears why instead.
+		return "platform takes no parameters; put the target in text"
 	}
-	// The delegate tool offers no parameters yet (offering them is text
-	// the model reads, and lands with its own eval case), so a request
-	// carrying some reached the adapter some other way; refuse it rather
-	// than pass on a target the tool never asked for. The gateway reads
-	// them, validating with lib.ValidateTaskParameters.
-	if len(req.Parameters) > 0 {
-		return delegateParametersNotYet
+	// Parameters are held to the bounds every reader holds them to; which
+	// names the target takes is the gateway's to say, from the profile's
+	// card (checkDeclaredParameters).
+	if err := lib.ValidateTaskParameters(req.Parameters); err != nil {
+		return err.Error()
 	}
 	return ""
+}
+
+// The refusals of a batch the turn may not send, and the prefix that names
+// the entry a per-entry refusal is about.
+const (
+	refuseBatchNoWidth   = "this conversation takes one task per call; send addressee and text"
+	refuseBatchOverWidth = "%d tasks; this conversation may hand out at most %d in one call: split them over turns or pick the ones that matter"
+	batchEntryRefusal    = "task %d: %s"
+)
+
+// validateDelegateFor is validateDelegate for a request that may be a batch:
+// the single shape is checked as it always was, and a batch is held to the
+// shape (lib.ValidateDelegateRequest), to the width the turn's targets
+// advertised (one when none: a gateway built before batches would drop the
+// tasks list), and each entry to validateDelegate.
+func validateDelegateFor(req lib.DelegateRequest, width int) string {
+	if !req.IsBatch() {
+		return validateDelegate(req)
+	}
+	if req.Addressee != "" || req.Text != "" || len(req.Parameters) > 0 || len(req.Tasks) == 0 {
+		return lib.ValidateDelegateRequest(req).Error()
+	}
+	if width <= 1 {
+		return refuseBatchNoWidth
+	}
+	if len(req.Tasks) > width {
+		return fmt.Sprintf(refuseBatchOverWidth, len(req.Tasks), width)
+	}
+	for i, e := range req.Tasks {
+		if why := validateDelegate(lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Parameters: e.Parameters}); why != "" {
+			return fmt.Sprintf(batchEntryRefusal, i+1, why)
+		}
+	}
+	return ""
+}
+
+// delegatedTo is how a published request reads in the turn's reply and
+// result: the addressee for one child, the count and the distinct addressees
+// for a batch.
+func delegatedTo(req lib.DelegateRequest) string {
+	entries := req.Entries()
+	if len(entries) == 1 {
+		return "delegated to " + entries[0].Addressee
+	}
+	var names []string
+	for _, e := range entries {
+		if !slices.Contains(names, e.Addressee) {
+			names = append(names, e.Addressee)
+		}
+	}
+	return fmt.Sprintf("delegated %d tasks to %s", len(entries), strings.Join(names, ", "))
 }
 
 // taskSocketSuffixBytes is the random part of a reused pod's per-turn
@@ -158,10 +212,118 @@ func taskDelegateSocket(base string) (string, error) {
 // it is, and rewrote reports whether the delegate server's entry was found.
 // Neither input is modified.
 func withDelegateSocket(argv, env []string, socket string) (out, outEnv []string, rewrote bool) {
+	return withDelegateSocketFor(claudeDriver{}, argv, env, socket)
+}
+
+// withDelegateSocketFor is withDelegateSocket for the harness d drives.
+func withDelegateSocketFor(d Driver, argv, env []string, socket string) (out, outEnv []string, rewrote bool) {
 	if env == nil {
 		env = os.Environ()
 	}
 	outEnv = append(slices.Clone(env), EnvDelegateSocket+"="+socket)
+	out, rewrote = d.WithDelegateServerEnv(argv, EnvDelegateSocket, socket)
+	return out, outEnv, rewrote
+}
+
+// withDelegateTargets hands one turn's delegateTargets part to the delegate
+// MCP server, as JSON in its env inside --mcp-config. A submission with no
+// part, or one that doesn't parse, leaves argv as it is, and the server names
+// platform only. It reports whether the server's entry was found. A
+// scopeClusters part beside the targets goes to the server the same way
+// (EnvScopeClusters); one that doesn't parse is left off, and the targets
+// still go.
+func withDelegateTargets(argv []string, origin *lib.Envelope) ([]string, bool) {
+	return withDelegateTargetsFor(claudeDriver{}, argv, origin)
+}
+
+// withDelegateTargetsFor is withDelegateTargets for the harness d drives.
+func withDelegateTargetsFor(d Driver, argv []string, origin *lib.Envelope) ([]string, bool) {
+	raw, ok := delegateTargetsJSON(origin)
+	if !ok {
+		return argv, false
+	}
+	out, rewrote := d.WithDelegateServerEnv(argv, EnvDelegateTargets, raw)
+	if !rewrote {
+		return out, false
+	}
+	if scope, ok := delegateScopeJSON(origin); ok {
+		out, _ = d.WithDelegateServerEnv(out, EnvScopeClusters, scope)
+	}
+	return out, true
+}
+
+// delegateScopeJSON is the submission's scopeClusters part as the JSON the
+// delegate server reads from EnvScopeClusters, and false when it has none or
+// one that doesn't parse (the targets still go).
+func delegateScopeJSON(origin *lib.Envelope) (string, bool) {
+	var m lib.Message
+	if err := json.Unmarshal(origin.Payload, &m); err != nil {
+		return "", false
+	}
+	scope, ok, err := lib.ScopeClustersOf(m.Parts)
+	if !ok || err != nil {
+		return "", false
+	}
+	raw, err := json.Marshal(scope)
+	if err != nil {
+		return "", false
+	}
+	return string(raw), true
+}
+
+// delegateTargetsJSON is the submission's delegateTargets part as the JSON
+// the delegate server reads from EnvDelegateTargets, and false when it has no
+// part or one that doesn't parse (the server then names platform only).
+func delegateTargetsJSON(origin *lib.Envelope) (string, bool) {
+	var m lib.Message
+	if err := json.Unmarshal(origin.Payload, &m); err != nil {
+		return "", false
+	}
+	targets, ok, err := lib.DelegateTargetsOf(m.Parts)
+	if !ok || err != nil {
+		return "", false
+	}
+	raw, err := json.Marshal(targets)
+	if err != nil {
+		return "", false
+	}
+	return string(raw), true
+}
+
+// delegateWidthOf is the batch width the submission's delegateTargets part
+// advertises, or one when it has no part or one that doesn't parse: the
+// single shape, which every gateway takes.
+func delegateWidthOf(origin *lib.Envelope) int {
+	var m lib.Message
+	if err := json.Unmarshal(origin.Payload, &m); err != nil {
+		return 1
+	}
+	targets, ok, err := lib.DelegateTargetsOf(m.Parts)
+	if !ok || err != nil {
+		return 1
+	}
+	return targets.Width()
+}
+
+// delegateRoundsOf is the delegation rounds the submission's delegateTargets
+// part advertises (lib.DelegateTargets.Rounds), or one when it has no part or
+// one that doesn't parse: one request a task, which every gateway takes.
+func delegateRoundsOf(origin *lib.Envelope) int {
+	var m lib.Message
+	if err := json.Unmarshal(origin.Payload, &m); err != nil {
+		return 1
+	}
+	targets, ok, err := lib.DelegateTargetsOf(m.Parts)
+	if !ok || err != nil {
+		return 1
+	}
+	return targets.Rounds()
+}
+
+// withDelegateServerEnv sets key to value in the delegate MCP server's env
+// inside the --mcp-config argument, reporting whether the server's entry was
+// found. argv is not modified.
+func withDelegateServerEnv(argv []string, key, value string) (out []string, rewrote bool) {
 	out = slices.Clone(argv)
 	for i := 1; i < len(out); i++ {
 		if out[i-1] != MCPConfigFlag {
@@ -179,12 +341,12 @@ func withDelegateSocket(argv, env []string, socket string) (out, outEnv []string
 		if srvEnv == nil {
 			srvEnv = map[string]any{}
 		}
-		srvEnv[EnvDelegateSocket] = socket
+		srvEnv[key] = value
 		srv[MCPEnvKey] = srvEnv
 		if b, err := json.Marshal(cfg); err == nil {
 			out[i] = string(b)
 			rewrote = true
 		}
 	}
-	return out, outEnv, rewrote
+	return out, rewrote
 }

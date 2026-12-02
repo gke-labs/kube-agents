@@ -334,13 +334,15 @@ if out["error"] is None:
         for tid in out["created"]:
             if isinstance(tid, str) and tid and tid not in ids:
                 ids.append(tid)
-        # Every scanned card's status; a deliverable only for the ids wanted.
+        # Every scanned card's status and creation time; a deliverable only
+        # for the ids wanted. A board without ``created_at`` reads it as None.
+        created_col = "created_at" if "created_at" in columns(board, "tasks") else "NULL"
         for part in chunks(ids):
-            for tid, status in board.execute(
-                "SELECT id, status FROM tasks WHERE id IN (%s)" % marks(part), part
+            for tid, status, created_at in board.execute(
+                "SELECT id, status, %s FROM tasks WHERE id IN (%s)" % (created_col, marks(part)), part
             ):
                 out["cards"][str(tid)] = {"status": str(status), "result": None, "summary": None,
-                                          "block": None}
+                                          "block": None, "created_at": created_at}
         wanted = [t for t in WANT if t in out["cards"]]
         if wanted:
             if "result" in columns(board, "tasks"):
@@ -499,7 +501,9 @@ class SessionCards:
     ids the read was asked for (``want``), its ``result`` (``tasks.result``)
     and ``summary`` (the newest non-empty ``task_runs.summary``), and for a
     blocked one its ``block`` (the newest stop event's ``kind`` and
-    ``reason`` when that stop is a ``blocked`` one); ``None`` for the rest. An id in ``card_ids`` and not in
+    ``reason`` when that stop is a ``blocked`` one); ``None`` for the rest. Every
+    card carries its ``created_at`` in epoch seconds, ``None`` when the board
+    has no such column or no number in it. An id in ``card_ids`` and not in
     ``cards`` is one the board has no row for.
     """
 
@@ -573,6 +577,13 @@ def _block(raw: Any) -> dict[str, str] | None:
     }
 
 
+def _epoch(raw: Any) -> int | None:
+    """A card's ``created_at`` as the read reported it, in whole epoch seconds, or ``None``."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    return int(raw)
+
+
 def read_session_cards(
     shell: Callable[[str, float], str],
     session_id: str,
@@ -638,6 +649,7 @@ def read_session_cards(
                     if isinstance(card.get("summary"), str)
                     else None,
                     "block": _block(card.get("block")),
+                    "created_at": _epoch(card.get("created_at")),
                 }
     return SessionCards(
         session_found=bool(payload.get("session")),
@@ -646,3 +658,79 @@ def read_session_cards(
         cards=cards,
         total=max(total, len(ids)),
     )
+
+
+# Line the sessions-since script prints before its JSON.
+SESSIONS_SINCE_PRESENT = "__KANBAN_SESSIONS_SINCE__"
+
+# Runs inside the agent container, read-only like the board read: the
+# distinct creator sessions of cards created at or after a time, limited to the
+# api executor's sessions (API_SESSION_PREFIX). The pinned Hermes board keeps
+# the creating session in ``session_id`` (the originating HERMES_SESSION_ID,
+# hermes_cli/kanban_db.py) and ``created_at`` in epoch seconds; a board that
+# names it ``creator_session_id`` is read too, by the same rule the bridge's
+# card wait uses (a2a/hermes-bridge/kanban.go). Positional arguments: the data
+# root, the board file, the sentinel, the epoch seconds, the prefix.
+_SESSIONS_SINCE_SCRIPT = r"""
+import json, sqlite3, sys
+
+ROOT, BOARD, SENTINEL, SINCE, PREFIX = sys.argv[1:6]
+out = {"sessions": [], "error": None}
+try:
+    board = sqlite3.connect("file:%s/%s?mode=ro" % (ROOT, BOARD), uri=True, timeout=10)
+    cols = [r[1] for r in board.execute("PRAGMA table_info(tasks)")]
+    sess = "creator_session_id" if "creator_session_id" in cols else "session_id"
+    if sess not in cols or "created_at" not in cols:
+        out["error"] = "kanban board: tasks has no session_id or created_at"
+    else:
+        rows = board.execute(
+            "SELECT DISTINCT %s FROM tasks WHERE created_at >= ? "
+            "AND substr(%s, 1, ?) = ?" % (sess, sess),
+            (float(SINCE), len(PREFIX), PREFIX))
+        out["sessions"] = sorted(str(r[0]) for r in rows if r[0])
+    board.close()
+except (sqlite3.Error, ValueError) as exc:
+    out["error"] = "kanban board: %s" % exc
+print(SENTINEL)
+print(json.dumps(out))
+"""
+
+
+def sessions_with_cards_since(
+    shell: Callable[[str, float], str], since: float, timeout: float
+) -> list[str] | None:
+    """The api executor sessions (``a2a-*``) that filed a card at or after
+    ``since`` (epoch seconds, the pod's clock), sorted; ``None`` when the read
+    failed or can't be trusted.
+
+    A card-wait stopped ask (:mod:`stop_hook`) uses this to find the session
+    its A2A door turn runs in: the door doesn't show the gateway's bus
+    contextId, which names the session. Stopped asks run alone in the eval's
+    serial second phase, so the only session filing cards in the window is
+    the case's. Counting only cards created since the send keeps a leftover
+    session from an earlier case out.
+    """
+    args = " ".join(
+        shlex.quote(a)
+        for a in [DATA_ROOT, BOARD_FILE, SESSIONS_SINCE_PRESENT, repr(float(since)), API_SESSION_PREFIX]
+    )
+    reply = shell(
+        f'PY={shlex.quote(HERMES_PYTHON)}; [ -x "$PY" ] || PY={shlex.quote(FALLBACK_PYTHON)}; '
+        f'"$PY" -c {shlex.quote(_SESSIONS_SINCE_SCRIPT)} {args}',
+        timeout,
+    )
+    marker = reply.find(SESSIONS_SINCE_PRESENT)
+    if marker < 0:
+        return None
+    try:
+        payload = json.loads(reply[marker + len(SESSIONS_SINCE_PRESENT) :].strip())
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict) or payload.get("error"):
+        if isinstance(payload, dict):
+            _log.warning("%s", payload["error"])
+        return None
+    sessions = payload.get("sessions")
+    if not isinstance(sessions, list):
+        return None
+    return [str(s) for s in sessions]

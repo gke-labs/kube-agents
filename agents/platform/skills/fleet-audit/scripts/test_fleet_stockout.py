@@ -11,11 +11,13 @@ import contextlib
 import io
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -37,6 +39,7 @@ os.environ.pop("CREDENTIAL_PROXY_EXEC_URL", None)  # module-level, on purpose
 import fleet_scope_args as _fleet_scope_args  # noqa: E402
 import test_collector_run as _shared_run_tests  # noqa: E402
 import audit_report  # noqa: E402
+import manifest_delta  # noqa: E402
 
 # The longest identifiers a recorded command can carry in its kubeconfig path
 # under the shipped platform profile: a 30-character project id, a 40-character
@@ -134,6 +137,18 @@ def pod(name, node_selector=None, *, phase="Pending", scheduled="False", reason=
         "spec": {"nodeSelector": dict(node_selector or {}), "tolerations": [dict(t) for t in tolerations]},
         "status": {"phase": phase, "conditions": [condition]},
     }
+
+
+def running_pod(name, node_name, *, namespace="shop", owner=("ReplicaSet", "web-7d9f8b6c4"), template_hash="7d9f8b6c4", phase="Running", containers=None, init_containers=None):
+    """A pod as a read of one node's pods returns it: placed on `node_name`,
+    by default a Deployment's pod that requests no GPU."""
+    meta = {"name": name, "namespace": namespace, "labels": {"pod-template-hash": template_hash} if template_hash else {}}
+    if owner:
+        meta["ownerReferences"] = [{"kind": owner[0], "name": owner[1]}]
+    spec = {"nodeName": node_name, "containers": containers or [{"name": "app"}]}
+    if init_containers:
+        spec["initContainers"] = init_containers
+    return {"kind": "Pod", "metadata": meta, "spec": spec, "status": {"phase": phase}}
 
 
 def capacity_history(rates, machine_type="n2-standard-8", price=None):
@@ -789,6 +804,71 @@ class DanglingComputeClassTest(unittest.TestCase):
         d = deployment("api", node_selector={"cloud.google.com/compute-class": "balanced"})
         self.assertIsNotNone(fs.check_dangling_compute_class(d, {}, None, autopilot=True))
 
+    @staticmethod
+    def class_with_status(*conditions):
+        """`general-ccc` as GKE reports it; the conditions are the live read of
+        a class whose node pool carries the class label and no class taint."""
+        cc = compute_class("general-ccc", [{"nodepools": ["default-pool"]}], node_pool_auto_creation=False)
+        cc["status"] = {"conditions": [
+            {"type": kind, "status": state, "reason": reason, "message": message}
+            for kind, state, reason, message in conditions
+        ]}
+        return cc
+
+    TAINT_MISSING = ("NodepoolMisconfigured", "True", "TaintMissing", "Crd taint is missing for the nodepool default-pool.")
+    NOT_HEALTHY = ("Health", "False", "Health", "Crd is not healthy.")
+
+    def test_a_class_gke_reports_misconfigured_is_a_hit_that_quotes_the_condition(self):
+        hit = fs.check_compute_class_status(self.class_with_status(self.TAINT_MISSING, self.NOT_HEALTHY))
+        self.assertEqual(hit["object"], "ComputeClass/general-ccc")
+        self.assertEqual(
+            hit["excerpt"],
+            "status condition NodepoolMisconfigured is True (TaintMissing): Crd taint is missing for the nodepool "
+            "default-pool.; status condition Health is False (Health): Crd is not healthy.",
+        )
+
+    def test_either_condition_alone_is_a_hit(self):
+        autoscaling_off = ("CrdMisconfigured", "True", "", "Nodepool default-pool specified by name has autoscaling disabled")
+        for condition in (self.TAINT_MISSING, self.NOT_HEALTHY, autoscaling_off):
+            with self.subTest(condition=condition[0]):
+                self.assertIsNotNone(fs.check_compute_class_status(self.class_with_status(condition)))
+
+    def test_a_healthy_class_or_one_with_no_status_is_not_judged(self):
+        healthy = self.class_with_status(
+            ("NodepoolMisconfigured", "False", "", ""), ("Health", "True", "Health", "Crd is healthy."),
+            ("SomeOtherCondition", "True", "", ""),
+        )
+        self.assertIsNone(fs.check_compute_class_status(healthy))
+        self.assertIsNone(fs.check_compute_class_status(compute_class("cc1", [{"machineFamily": "n4"}])))
+        self.assertIsNone(fs.check_compute_class_status({**compute_class("cc1", []), "status": {"conditions": ["junk", None]}}))
+
+    def test_the_class_captured_from_the_fleet_is_a_hit_marked_for_triage(self):
+        """The stored capture is the live read of the fleet's class: the shape
+        the predicate is written against, not a shape typed from memory."""
+        capture = Path(__file__).resolve().parent / "testdata" / "computeclass_taint_missing.json"
+        hit = fs.check_compute_class_status(json.loads(capture.read_text(encoding="utf-8")))
+        self.assertEqual(hit["object"], "ComputeClass/general-ccc")
+        self.assertIn("status condition NodepoolMisconfigured is True (TaintMissing)", hit["excerpt"])
+        self.assertIn("status condition Health is False (Health)", hit["excerpt"])
+        self.assertEqual(hit["needs_triage"], fs.CLASS_STATUS_TRIAGE)
+        self.assertIn(fs.CLASS_STATUS_TRIAGE, audit_report.NO_SWEEP_TRIAGE)
+
+    def test_a_long_condition_message_is_clipped(self):
+        long_message = ("NodepoolMisconfigured", "True", "TaintMissing", "x" * 1000)
+        excerpt = fs.check_compute_class_status(self.class_with_status(long_message))["excerpt"]
+        self.assertLess(len(excerpt), 300)
+
+    def test_the_collector_files_the_class_and_stamps_the_read(self):
+        cc = self.class_with_status(self.TAINT_MISSING, self.NOT_HEALTHY)
+        for pools_rc in (0, 1):
+            with self.subTest(pools_rc=pools_rc):
+                entry = CollectClusterTest().run_with(dump_items=[cc], pools_rc=pools_rc)
+                hits = [c for c in entry["candidates"] if c["check"] == "dangling-compute-class"]
+                self.assertEqual([c["object"] for c in hits], ["ComputeClass/general-ccc"])
+                self.assertEqual(hits[0]["severity"], "critical")
+                self.assertIn("kubectl get", hits[0]["command"])
+                self.assertEqual(hits[0]["needs_triage"], fs.CLASS_STATUS_TRIAGE)
+
     def test_the_collector_tells_the_check_the_cluster_mode(self):
         d = deployment("api", node_selector={"cloud.google.com/compute-class": "Balanced"})
         for autopilot in (True, False):
@@ -1401,6 +1481,169 @@ class SingleZoneNodepoolTest(unittest.TestCase):
         self.assertIsNone(fs.check_single_zone_nodepool(pool, has_nap=True, current_node_count=1))
 
 
+class GpuPoolMissingTaintTest(unittest.TestCase):
+    """§3.15. The shapes are the ones read from two throwaway clusters (GKE
+    1.36.4) on 2026-11-23: a GPU pool added beside a pool without GPUs carries
+    `nvidia.com/gpu=present:NO_SCHEDULE` in its settings, and the default GPU
+    pool of a cluster created with one carried no taint, also when read 300
+    seconds after a pool without GPUs was added."""
+
+    GKE_TAINT = {"key": "nvidia.com/gpu", "value": "present", "effect": "NO_SCHEDULE"}
+
+    @staticmethod
+    def gpu_pool(name="gpu", taints=None, machine_type="n1-standard-4", labels=None):
+        config = {"machineType": machine_type, "accelerators": [{"acceleratorType": "nvidia-tesla-t4", "acceleratorCount": "1"}]}
+        if taints is not None:
+            config["taints"] = taints
+        if labels is not None:
+            config["labels"] = labels
+        return {"name": name, "config": config}
+
+    def check(self, pool, plain_pools=("default-pool",), live=0, stray=(), read=0):
+        # The pool's taints as the collector hands them over: the settings'
+        # taints in the scheduler's shape.
+        taints = fs.pool_taint_records([pool])[pool["name"]]["taints"]
+        return fs.check_gpu_pool_missing_taint(pool, taints, list(plain_pools), live, None if stray is None else list(stray), read)
+
+    def test_flags_an_untainted_gpu_pool_beside_a_pool_without_gpus(self):
+        hit = self.check(self.gpu_pool())
+        self.assertEqual(hit["object"], "NodePool/gpu")
+        self.assertIn("1 x nvidia-tesla-t4 on n1-standard-4", hit["excerpt"])
+        self.assertIn("no NoSchedule or NoExecute taint in the pool's settings", hit["excerpt"])
+        self.assertTrue(hit["excerpt"].endswith("; the pool has no node now, so no pod runs on it; the cluster also has an untainted node pool without accelerators (default-pool)"), hit["excerpt"])
+        # The settings alone: the grade is `SEVERITY`'s.
+        self.assertNotIn("severity", hit)
+        self.assertEqual(fs._emit(fs.GPU_POOL_MISSING_TAINT, hit)["severity"], "minor")
+
+    def test_does_not_flag_a_cluster_with_gpu_pools_only(self):
+        """There GKE adds no taint and every pod has nowhere else to go."""
+        self.assertIsNone(self.check(self.gpu_pool(), plain_pools=()))
+
+    def test_does_not_flag_gke_s_own_taint(self):
+        self.assertIsNone(self.check(self.gpu_pool(taints=[self.GKE_TAINT])))
+
+    def test_does_not_flag_an_owner_s_own_blocking_taint(self):
+        for effect in ("NO_SCHEDULE", "NO_EXECUTE"):
+            with self.subTest(effect=effect):
+                self.assertIsNone(self.check(self.gpu_pool(taints=[{"key": "dedicated", "value": "gpu", "effect": effect}])))
+
+    def test_a_preference_taint_does_not_protect_the_pool(self):
+        hit = self.check(self.gpu_pool(taints=[{"key": "dedicated", "value": "gpu", "effect": "PREFER_NO_SCHEDULE"}]))
+        self.assertEqual(hit["object"], "NodePool/gpu")
+
+    def test_the_procedure_carries_the_headline_and_the_impact_sentence(self):
+        """The ledger title comes from the procedure and the chat summary from
+        the renderer; one sentence, held in step here. So is the impact."""
+        sop = Path(__file__).resolve().parents[3] / "governance" / "stockout_prevention_sop.md"
+        section = sop.read_text().split(f"(`{fs.GPU_POOL_MISSING_TAINT}`)")[1].split("\n### ")[0]
+        remediation_line = next(line for line in section.splitlines() if line.startswith("- **Remediation:**"))
+        self.assertIn(audit_report.CHECK_PHRASES[fs.GPU_POOL_MISSING_TAINT].format(object="<name>"), remediation_line)
+        impact_line = next(line for line in section.splitlines() if line.startswith("- **Impact:**"))
+        self.assertIn(f'"{fs.IMPACT[fs.GPU_POOL_MISSING_TAINT]}"', impact_line)
+
+    def test_a_node_pool_finding_is_filed_without_a_namespace(self):
+        """The excerpt names workloads by namespace; the pool itself is in none.
+        A namespace on the finding would give the pool a second identity."""
+        self.assertIn(fs.GPU_POOL_MISSING_TAINT, audit_report.UNNAMESPACED_CHECKS)
+        self.assertEqual(audit_report.GPU_POOL_TAINT_CHECK, fs.GPU_POOL_MISSING_TAINT)
+
+    def test_the_procedure_s_node_count_is_the_collector_s(self):
+        """The procedure writes the number of nodes read as a word; it is the collector's constant."""
+        sop = Path(__file__).resolve().parents[3] / "governance" / "stockout_prevention_sop.md"
+        section = sop.read_text().split(f"(`{fs.GPU_POOL_MISSING_TAINT}`)")[1].split("\n### ")[0]
+        self.assertEqual(fs.GPU_POOL_NODES_READ_MAX, 5)
+        self.assertIn("for up to five of that pool's nodes", section)
+        self.assertIn("on five nodes of a pool at most", section)
+
+    def test_does_not_flag_a_pool_the_owners_opted_out(self):
+        """The standard exclusion S4, read from the node labels in the pool's settings."""
+        self.assertIsNone(self.check(self.gpu_pool(labels={fs.OPT_OUT_LABEL: fs.OPT_OUT_VALUE})))
+        self.assertIsNotNone(self.check(self.gpu_pool(labels={fs.OPT_OUT_LABEL: "no"})))
+
+    def test_other_pools_past_the_named_count_are_counted_and_come_last(self):
+        """A long list of other pools must not push the pods sentence out of a cut excerpt."""
+        pools = [f"web-{i:02d}" for i in range(fs.GPU_POOL_PLAIN_POOLS_NAMED_MAX + 77)]
+        hit = self.check(self.gpu_pool(), plain_pools=pools, live=1, stray=[running_pod("web-1", "n1")], read=1)
+        self.assertLess(len(hit["excerpt"]), audit_report.MAX_EXCERPT_CHARS)
+        self.assertLess(hit["excerpt"].index("that requests no GPU"), hit["excerpt"].index("untainted node pools"))
+        self.assertTrue(hit["excerpt"].endswith("(web-00, web-01, web-02 and 77 more)"), hit["excerpt"])
+
+    def test_does_not_flag_a_pool_without_accelerators(self):
+        self.assertIsNone(self.check({"name": "web", "config": {"machineType": "e2-standard-4"}}))
+
+    def test_pods_that_request_no_gpu_make_it_major(self):
+        stray = [running_pod("web-1", "n1", owner=("ReplicaSet", "web-7d9f8b6c4")), running_pod("web-2", "n1", owner=("ReplicaSet", "web-7d9f8b6c4")), running_pod("job-x", "n2", owner=None, template_hash="")]
+        hit = self.check(self.gpu_pool(), live=2, stray=stray, read=2)
+        self.assertEqual(hit["severity"], "major")
+        self.assertIn("3 pods that request no GPU run on its nodes now (nodes read: 2 of 2): shop/web (2), shop/job-x (1)", hit["excerpt"])
+
+    def test_one_such_pod_and_one_other_pool_read_as_one(self):
+        hit = self.check(self.gpu_pool(), live=1, stray=[running_pod("web-1", "n1")], read=1)
+        self.assertIn("1 pod that requests no GPU runs on its nodes now (nodes read: 1 of 1): shop/web (1)", hit["excerpt"])
+        self.assertIn("an untainted node pool without accelerators (default-pool)", hit["excerpt"])
+
+    def test_no_such_pod_leaves_the_configuration_grade(self):
+        hit = self.check(self.gpu_pool(), live=3, stray=[], read=3)
+        self.assertNotIn("severity", hit)
+        self.assertIn("no pod that requests no GPU runs on its nodes now (nodes read: 3 of 3; DaemonSet pods, system pods, finished pods and pods with a resource claim are not counted)", hit["excerpt"])
+
+    def test_an_unread_pod_list_is_said_and_not_graded_up(self):
+        hit = self.check(self.gpu_pool(), live=1, stray=None, read=1)
+        self.assertNotIn("severity", hit)
+        self.assertIn("the pods on its nodes were not read", hit["excerpt"])
+
+    def test_workloads_past_the_named_count_are_counted(self):
+        stray = [running_pod(f"p{i}", "n1", owner=("StatefulSet", f"db{i}"), template_hash="") for i in range(fs.GPU_POOL_WORKLOADS_NAMED_MAX + 2)]
+        hit = self.check(self.gpu_pool(), live=1, stray=stray, read=1)
+        self.assertIn(" and 2 more", hit["excerpt"])
+
+    def test_only_workload_pods_that_request_no_gpu_on_the_pool_s_nodes_count(self):
+        gpu_request = running_pod("train", "n1", containers=[{"name": "c", "resources": {"requests": {"nvidia.com/gpu": "1"}}}])
+        gpu_limit = running_pod("infer", "n1", containers=[{"name": "c", "resources": {"limits": {"nvidia.com/gpu": "1"}}}])
+        gpu_init = running_pod("warm", "n1", init_containers=[{"name": "i", "resources": {"limits": {"nvidia.com/gpu": "1"}}}])
+        # NVIDIA's device plugin can be set to advertise a MIG slice or a shared GPU
+        # under other names of its domain (`mixed` MIG strategy, `renameByDefault=true`).
+        gpu_slice = running_pod("mig-train", "n1", containers=[{"name": "c", "resources": {"limits": {"nvidia.com/mig-1g.5gb": "1"}}}])
+        gpu_shared = running_pod("shared-infer", "n1", containers=[{"name": "c", "resources": {"requests": {"nvidia.com/gpu.shared": "1"}}}])
+        daemon = running_pod("agent", "n1", owner=("DaemonSet", "agent"), template_hash="")
+        system = running_pod("dns", "n1", namespace="kube-system")
+        finished = running_pod("done", "n1", phase="Succeeded")
+        elsewhere = running_pod("web-9", "other-node")
+        # A pod with a resource claim may take its GPU through the claim.
+        claimed = running_pod("dra-train", "n1")
+        claimed["spec"]["resourceClaims"] = [{"name": "gpu", "resourceClaimTemplateName": "single-gpu"}]
+        kept = running_pod("web-1", "n1")
+        counted = fs.pods_without_gpu([gpu_request, gpu_limit, gpu_init, gpu_slice, gpu_shared, daemon, system, finished, elsewhere, claimed, kept], ["n1"])
+        self.assertEqual([p["metadata"]["name"] for p in counted], ["web-1"])
+
+    def test_a_declared_zero_gpu_quantity_is_no_gpu_request(self):
+        """A chart that writes `nvidia.com/gpu: "0"` for an optional resource asks
+        for no GPU, so its pod on a GPU machine is one that requests none."""
+        for field in fs.CONTAINER_RESOURCE_FIELDS:
+            for zero in ("0", 0, "0.0", "0m"):
+                with self.subTest(field=field, zero=zero):
+                    pod = running_pod("web-1", "n1", containers=[{"name": "c", "resources": {field: {"nvidia.com/gpu": zero}}}])
+                    self.assertFalse(fs.pod_requests_gpu(pod))
+                    self.assertEqual([p["metadata"]["name"] for p in fs.pods_without_gpu([pod], ["n1"])], ["web-1"])
+            for some in ("1", 1, "2", "10"):
+                with self.subTest(field=field, some=some):
+                    pod = running_pod("train", "n1", containers=[{"name": "c", "resources": {field: {"nvidia.com/gpu": some}}}])
+                    self.assertTrue(fs.pod_requests_gpu(pod))
+        # One container with a zero and one with a real request: the pod requests a GPU.
+        mixed = running_pod("mixed", "n1", containers=[
+            {"name": "sidecar", "resources": {"limits": {"nvidia.com/gpu": "0"}}},
+            {"name": "train", "resources": {"limits": {"nvidia.com/gpu": "1"}}},
+        ])
+        self.assertTrue(fs.pod_requests_gpu(mixed))
+
+    def test_a_pod_list_item_that_is_no_object_is_skipped(self):
+        """A pod list item that is no JSON object has no node and no owner to
+        read: it is skipped, and the pods beside it are still counted."""
+        kept = running_pod("web-1", "n1")
+        counted = fs.pods_without_gpu([None, "not-a-pod", 7, kept], ["n1"])
+        self.assertEqual([p["metadata"]["name"] for p in counted], ["web-1"])
+
+
 class ReservationTest(unittest.TestCase):
     def test_flags_mostly_idle_reservation(self):
         r = {"name": "r1", "specificReservation": {"count": 10, "inUseCount": 2}}
@@ -1819,6 +2062,9 @@ class CollectClusterTest(unittest.TestCase):
                 return run_of(0)
             if argv[:3] == ["kubectl", "get", "computeclasses"]:
                 return run_of(0, json.dumps(dump_of()))
+            if argv[:3] == ["kubectl", "get", fs.CAPACITY_BUFFER_RESOURCE]:
+                self.assertIn(fs.KUBECTL_CHUNK_SIZE_ARG, argv)
+                return run_of(0, json.dumps(dump_of()))
             if argv[:3] == ["kubectl", "get", "--raw"]:
                 return run_of(0, json.dumps({"metadata": {}, "items": []}))
             if argv[:2] == ["kubectl", "get"]:
@@ -1875,6 +2121,10 @@ class CollectClusterTest(unittest.TestCase):
         advice_rc=0,
         advice_stderr="denied",
         advice_stdout=None,
+        capacity_buffers=None,
+        capacity_buffers_rc=0,
+        capacity_buffers_stderr="denied",
+        capacity_buffers_stdout=None,
     ):
         target = cluster or self.CLUSTER
         self.issued = []
@@ -1883,6 +2133,17 @@ class CollectClusterTest(unittest.TestCase):
             self.issued.append(argv)
             if "get-credentials" in argv:
                 return run_of(0)
+            if argv[:3] == ["kubectl", "get", fs.CAPACITY_BUFFER_RESOURCE]:
+                if capacity_buffers_rc:
+                    return run_of(capacity_buffers_rc, "", capacity_buffers_stderr)
+                if capacity_buffers_stdout is not None:
+                    return run_of(0, capacity_buffers_stdout, capacity_buffers_stderr)
+                items = (
+                    list(capacity_buffers)
+                    if capacity_buffers is not None
+                    else [i for i in dump_items if i.get("kind") == fs.CAPACITY_BUFFER_KIND]
+                )
+                return run_of(0, json.dumps(dump_of(*items)))
             if argv[:2] == ["kubectl", "get"]:
                 return run_of(0, json.dumps(dump_of(*dump_items)))
             if argv[:3] == ["gcloud", "container", "node-pools"]:
@@ -2160,7 +2421,7 @@ class CollectClusterTest(unittest.TestCase):
         declared = {e["check"]: e["reason"] for e in entry.get("checks_not_applicable") or []}
         # `spot-scarcity-risk` rides along because this fixture's cluster asks
         # for no Spot capacity at all, which is its own declared non-applicability.
-        self.assertEqual(set(declared), {"single-zone-nodepool", "spot-scarcity-risk"})
+        self.assertEqual(set(declared), {"single-zone-nodepool", "spot-scarcity-risk", fs.UNBACKED_MANUAL_FALLBACK, fs.GPU_POOL_MISSING_TAINT})
         self.assertIn("Autopilot", declared["single-zone-nodepool"])
 
     def test_autopilot_never_issues_the_node_pools_read(self):
@@ -2188,6 +2449,127 @@ class CollectClusterTest(unittest.TestCase):
         self.assertIn("single-zone-nodepool", entry["limitations"])
         self.assertIn("PERMISSION_DENIED", entry["limitations"])
         self.assertIn("rc=1", entry["limitations"])
+
+    UNTAINTED_GPU_POOL = {"name": "gpu", "locations": ["us-central1-a", "us-central1-b"], "config": {"machineType": "n1-standard-4", "accelerators": [{"acceleratorType": "nvidia-tesla-t4", "acceleratorCount": "1"}]}}
+    PLAIN_POOL = {"name": "web", "locations": ["us-central1-a", "us-central1-b"], "config": {"machineType": "e2-standard-4"}}
+
+    def gpu_taint_candidates(self, entry):
+        return [c for c in entry["candidates"] if c["check"] == fs.GPU_POOL_MISSING_TAINT]
+
+    def test_an_untainted_gpu_pool_is_reported_with_the_pods_on_its_nodes(self):
+        items = [node("gke-gpu-1", "gpu"), node("gke-web-1", "web"), running_pod("web-1", "gke-gpu-1"), running_pod("web-2", "gke-web-1")]
+        entry = self.run_with(dump_items=items, pools=[self.UNTAINTED_GPU_POOL, self.PLAIN_POOL])
+        (candidate,) = self.gpu_taint_candidates(entry)
+        self.assertEqual(candidate["object"], "NodePool/gpu")
+        self.assertEqual(candidate["severity"], "major")
+        self.assertIn("1 pod that requests no GPU runs on its nodes now (nodes read: 1 of 1): shop/web (1)", candidate["excerpt"])
+        # The count comes from the pods read, so the command names that read
+        # too: once, with the procedure's `<node>` and no node's name, because
+        # a command that named the nodes would change with every replaced node.
+        self.assertIn("node-pools", candidate["command"])
+        self.assertTrue(candidate["command"].endswith("kubectl get --raw '/api/v1/pods?limit=500&fieldSelector=spec.nodeName%3D<node>'"), candidate["command"])
+        self.assertEqual(len(candidate["command"].split(fs.CHAIN_SEPARATOR)), 2, candidate["command"])
+        self.assertNotIn("gke-gpu-1", candidate["command"])
+        self.assertNotIn(fs.NODE_NAME_PLACEHOLDER, candidate["command"])
+        self.assertEqual(candidate["command"], audit_report.validate_check_command(candidate["command"], "clusters[0]", fs.GPU_POOL_MISSING_TAINT))
+        self.assertIn(fs.GPU_POOL_MISSING_TAINT, {c["check"] for c in entry["commands"]})
+
+    def test_a_failed_pods_read_is_not_an_empty_pool(self):
+        """The finding files on the settings alone and says the pods were not
+        read; one limitation says so for the cluster, with no exit code and no
+        tool output, because the sentence is read in chat."""
+        second = {**self.UNTAINTED_GPU_POOL, "name": "gpu-b"}
+        items = [node("gke-gpu-1", "gpu"), node("gke-gpu-b-1", "gpu-b"), node("gke-web-1", "web"), running_pod("web-1", "gke-gpu-1")]
+        with patch.object(fs, "read_pods_on_nodes", return_value=(None, "rc=1: Error from server (Forbidden): pods is forbidden")) as read:
+            entry = self.run_with(dump_items=items, pools=[self.UNTAINTED_GPU_POOL, second, self.PLAIN_POOL])
+        self.assertEqual(read.call_count, 2)
+        candidates = self.gpu_taint_candidates(entry)
+        self.assertEqual({c["object"] for c in candidates}, {"NodePool/gpu", "NodePool/gpu-b"})
+        for candidate in candidates:
+            self.assertEqual(candidate["severity"], "minor")
+            self.assertIn("the pods on its nodes were not read", candidate["excerpt"])
+            self.assertNotIn("no pod that requests no GPU", candidate["excerpt"])
+            # No pods read to name: the cluster's node pools read stands for the finding.
+            self.assertNotIn("command", candidate)
+        self.assertEqual(entry["limitations"].count(fs.GPU_POOL_PODS_UNREAD_LIMITATION), 1, entry["limitations"])
+        self.assertNotIn("rc=", fs.GPU_POOL_PODS_UNREAD_LIMITATION)
+        # A cluster's gaps are joined with a semicolon, so one gap holds none.
+        self.assertNotIn(";", fs.GPU_POOL_PODS_UNREAD_LIMITATION)
+        self.assertNotIn("Forbidden", entry["limitations"])
+        # The ledger's limitations cell is the tighter of the two places it is read; the chat card's line is 300.
+        self.assertLessEqual(len(fs.GPU_POOL_PODS_UNREAD_LIMITATION), audit_report.MAX_CELL_CHARS)
+
+    def test_the_pods_are_read_on_five_nodes_at_most_and_the_excerpt_says_how_many(self):
+        items = [node(f"gke-gpu-{i:02d}", "gpu") for i in range(12)] + [node("gke-web-1", "web")]
+        with patch.object(fs, "read_pods_on_nodes", return_value=([running_pod("web-1", "gke-gpu-00")], "")) as read:
+            entry = self.run_with(dump_items=items, pools=[self.UNTAINTED_GPU_POOL, self.PLAIN_POOL])
+        (call,) = read.call_args_list
+        self.assertEqual(call.args[0], [f"gke-gpu-{i:02d}" for i in range(fs.GPU_POOL_NODES_READ_MAX)])
+        (candidate,) = self.gpu_taint_candidates(entry)
+        self.assertIn("(nodes read: 5 of 12)", candidate["excerpt"])
+
+    def test_no_pod_is_read_for_a_pool_the_settings_clear(self):
+        """A tainted GPU pool, an opted-out one and a pool without GPUs cost no read."""
+        tainted = {**self.UNTAINTED_GPU_POOL, "name": "gpu-t", "config": {**self.UNTAINTED_GPU_POOL["config"], "taints": [{"key": "nvidia.com/gpu", "value": "present", "effect": "NO_SCHEDULE"}]}}
+        opted_out = {**self.UNTAINTED_GPU_POOL, "name": "gpu-o", "config": {**self.UNTAINTED_GPU_POOL["config"], "labels": {fs.OPT_OUT_LABEL: fs.OPT_OUT_VALUE}}}
+        items = [node("gke-gpu-t-1", "gpu-t"), node("gke-gpu-o-1", "gpu-o"), node("gke-web-1", "web")]
+        with patch.object(fs, "read_pods_on_nodes", return_value=([], "")) as read:
+            entry = self.run_with(dump_items=items, pools=[tainted, opted_out, self.PLAIN_POOL])
+        read.assert_not_called()
+        self.assertEqual(self.gpu_taint_candidates(entry), [])
+
+    def test_an_untainted_gpu_pool_at_zero_nodes_is_the_configuration_grade(self):
+        entry = self.run_with(dump_items=[node("gke-web-1", "web")], pools=[self.UNTAINTED_GPU_POOL, self.PLAIN_POOL])
+        (candidate,) = self.gpu_taint_candidates(entry)
+        self.assertEqual(candidate["severity"], "minor")
+        self.assertIn("the pool has no node now", candidate["excerpt"])
+        self.assertNotIn("command", candidate)
+
+    def test_a_first_or_a_last_node_alone_does_not_change_what_the_digest_counts(self):
+        """A GPU pool that scales to zero crosses it often. With no pod that
+        requests no GPU on it, the finding differs between the two states
+        in its excerpt only, which the run's digest does not count; a
+        command of its own would move the digest at each crossing."""
+        pools = [self.UNTAINTED_GPU_POOL, self.PLAIN_POOL]
+        gpu_pod = running_pod("train", "gke-gpu-1", containers=[{"name": "c", "resources": {"limits": {"nvidia.com/gpu": "1"}}}])
+        (empty,) = self.gpu_taint_candidates(self.run_with(dump_items=[node("gke-web-1", "web")], pools=pools))
+        (in_use,) = self.gpu_taint_candidates(self.run_with(dump_items=[node("gke-gpu-1", "gpu"), node("gke-web-1", "web"), gpu_pod], pools=pools))
+        self.assertIn("no pod that requests no GPU runs on its nodes now (nodes read: 1 of 1", in_use["excerpt"])
+        self.assertNotIn("command", in_use)
+        counted_empty, counted_in_use = (
+            {key: value for key, value in candidate.items() if key not in manifest_delta.VOLATILE_CANDIDATE_KEYS} for candidate in (empty, in_use)
+        )
+        self.assertEqual(counted_empty, counted_in_use)
+
+    def test_a_gpu_pool_gke_tainted_or_a_cluster_of_gpu_pools_only_is_not_reported(self):
+        tainted = {**self.UNTAINTED_GPU_POOL, "config": {**self.UNTAINTED_GPU_POOL["config"], "taints": [{"key": "nvidia.com/gpu", "value": "present", "effect": "NO_SCHEDULE"}]}}
+        for pools in ([tainted, self.PLAIN_POOL], [self.UNTAINTED_GPU_POOL]):
+            with self.subTest(pools=[p["name"] for p in pools]):
+                entry = self.run_with(pools=pools)
+                self.assertEqual(self.gpu_taint_candidates(entry), [])
+                self.assertIn(fs.GPU_POOL_MISSING_TAINT, {c["check"] for c in entry["commands"]})
+
+    def test_a_gpu_pool_beside_tainted_pools_only_is_not_reported(self):
+        """A pod with no toleration has no other pool to run on, so the GPU
+        pool is the cluster's general pool."""
+        dedicated = {**self.PLAIN_POOL, "config": {**self.PLAIN_POOL["config"], "taints": [{"key": "dedicated", "value": "batch", "effect": "NO_SCHEDULE"}]}}
+        entry = self.run_with(pools=[self.UNTAINTED_GPU_POOL, dedicated])
+        self.assertEqual(self.gpu_taint_candidates(entry), [])
+
+    def test_autopilot_declares_the_gpu_taint_check_not_applicable(self):
+        entry = self.run_with(cluster={**self.CLUSTER, "autopilot": True})
+        declared = {e["check"]: e["reason"] for e in entry.get("checks_not_applicable") or []}
+        self.assertIn("Autopilot", declared[fs.GPU_POOL_MISSING_TAINT])
+        self.assertNotIn(fs.GPU_POOL_MISSING_TAINT, {c["check"] for c in entry["commands"]})
+
+    def test_a_failed_pools_read_leaves_the_gpu_taint_check_unevaluated(self):
+        entry = self.run_with(pools_rc=1, pools_stderr="PERMISSION_DENIED on container.nodePools.list")
+        unevaluated = {e["check"]: e["reason"] for e in entry["checks_unevaluated"]}
+        self.assertIn("PERMISSION_DENIED", unevaluated[fs.GPU_POOL_MISSING_TAINT])
+        # The procedure tells the agent that the cluster's limitation names each such check.
+        self.assertIn(fs.GPU_POOL_MISSING_TAINT, fs.GPU_POOL_POOLS_UNREAD_CLAUSE)
+        self.assertIn(fs.GPU_POOL_POOLS_UNREAD_CLAUSE, entry["limitations"])
+        self.assertNotIn(fs.GPU_POOL_MISSING_TAINT, {c["check"] for c in entry["commands"]})
 
     def test_a_standard_cluster_with_no_pools_ran_the_check(self):
         """The other half of the same conflation: zero pools is an answer, and
@@ -2337,6 +2719,36 @@ class CollectClusterTest(unittest.TestCase):
         self.assertIn("answered: a2-highgpu-1g", unevaluated["spot-scarcity-risk"])
         hits = {c["object"] for c in entry["candidates"] if c["check"] == "spot-scarcity-risk"}
         self.assertEqual(hits, {"ComputeClass/gpu"})
+
+    def test_a_machine_type_that_is_not_a_name_is_not_asked_about(self):
+        classes = [
+            compute_class("odd", [{"machineType": "--project=other", "spot": True}]),
+            compute_class("cpu", [{"machineType": "n2-standard-8", "spot": True}]),
+        ]
+        entry = self.run_with(dump_items=classes, advice=lambda mt: capacity_history([0.05] * 10, mt))
+        reads = self.issued_advice_reads()
+        self.assertEqual([r[r.index("--machine-type") + 1] for r in reads], ["n2-standard-8"])
+        unevaluated = {e["check"]: e["reason"] for e in entry["checks_unevaluated"]}
+        self.assertIn("not a valid machine type name, not asked about: ComputeClass/odd", unevaluated["spot-scarcity-risk"])
+        self.assertNotIn("--project=other", unevaluated["spot-scarcity-risk"])
+        self.assertIn("answered: n2-standard-8", unevaluated["spot-scarcity-risk"])
+        self.assertIn("not a valid machine type name: ComputeClass/odd", entry["limitations"])
+
+    def test_an_invalid_machine_type_takes_no_slot_and_is_never_printed(self):
+        many = [{"machineType": f"n2-standard-{n}", "spot": True} for n in (2, 4, 8, 16, 32, 48, 64, 80)]
+        classes = [compute_class("cc1", many), compute_class("odd", [{"machineType": "n2-standard-8 --project=x", "spot": True}])]
+        entry = self.run_with(dump_items=classes, advice=lambda mt: capacity_history([0.05] * 10, mt))
+        self.assertEqual(len(self.issued_advice_reads()), fs.SPOT_MAX_SHAPES)
+        unevaluated = {e["check"]: e["reason"] for e in entry["checks_unevaluated"]}
+        self.assertNotIn("not read past", unevaluated["spot-scarcity-risk"])
+        self.assertNotIn("--project=x", unevaluated["spot-scarcity-risk"])
+        self.assertNotIn("--project=x", entry["limitations"])
+
+    def test_machine_type_names(self):
+        for value in ("e2-standard-4", "n2-custom-4-8192", "a3-highgpu-8g", "c4a-highmem-72-lssd"):
+            self.assertTrue(fs.MACHINE_TYPE_RE.fullmatch(value), value)
+        for value in ("", "-x", "--project=p", "N2-standard-8", "n2 standard", "2-standard"):
+            self.assertFalse(fs.MACHINE_TYPE_RE.fullmatch(value), value)
 
     def test_shapes_past_the_ceiling_leave_the_check_unevaluated(self):
         many = [{"machineType": f"n2-standard-{n}", "spot": True} for n in (2, 4, 8, 16, 32, 48, 64, 80, 96)]
@@ -2582,7 +2994,7 @@ class CollectClusterTest(unittest.TestCase):
         self.assertNotIn("spot-scarcity-risk", self.declared_not_applicable(entry))
         self.assertEqual(
             {e["check"] for e in entry["checks_unevaluated"]},
-            {"single-zone-nodepool", "spot-scarcity-risk"},
+            {"reservation-mismatch-risk", "single-zone-nodepool", "spot-scarcity-risk", fs.GPU_POOL_MISSING_TAINT},
         )
         self.assertIn("spot-scarcity-risk read no Spot node pool", entry["limitations"])
 
@@ -2718,6 +3130,91 @@ class CollectClusterTest(unittest.TestCase):
                 self.assertNotIn("autoscaler-out-of-resources", {c["check"] for c in entry["commands"]})
                 self.assertIn("autoscaler-out-of-resources", {e["check"] for e in entry["checks_unevaluated"]})
                 self.assertIn("not a JSON list of entries", entry["limitations"])
+
+    @staticmethod
+    def _without_durations(entry):
+        """The cluster entry less what two runs never share: each command's
+        duration, and the temporary directory each run keeps its kubeconfig in."""
+        clean = json.loads(re.sub(r'[^ "=]*/kubeconfig_', "KUBECONFIG_DIR/kubeconfig_", json.dumps(entry)))
+        for command in clean["commands"]:
+            command.pop("duration_s", None)
+        return clean
+
+    def test_the_relay_read_gives_the_same_entry_as_the_gcloud_read(self):
+        """The same entries through either door: the candidates, the recorded
+        command, the limitations and the outcome agree. (Both doors are handed one
+        text here, so the digests agree too; live, `gcloud` prints the list
+        indented and the relay's is compact, and nothing compares the digests.)"""
+        logged = [ERROR_MSG_ENTRY, {"jsonPayload": {}}]
+        by_gcloud = self.run_with(dump_items=[], log_entries=logged)
+        self.assertTrue([a for a in self.issued if a[:3] == ["gcloud", "logging", "read"]])
+        with patch.object(fs.logging_reads, "read_json", return_value=json.dumps(logged)) as relay:
+            by_relay = self.run_with(dump_items=[], log_rc=1)
+        self.assertEqual([], [a for a in self.issued if a[:3] == ["gcloud", "logging", "read"]])
+        self.assertEqual(self._without_durations(by_gcloud), self._without_durations(by_relay))
+        self.assertTrue([c for c in by_relay["candidates"] if c["check"] == "autoscaler-out-of-resources"])
+        (project, filter_text, limit), _ = relay.call_args
+        self.assertEqual((self.CLUSTER["project"], fs.AUTOSCALER_LOG_LIMIT), (project, limit))
+        # What gcloud sends for --freshness: the bound first, then the argv's filter.
+        gcloud_filter = by_gcloud["commands"][0]["command"]
+        bound, _, rest = filter_text.partition(" AND ")
+        self.assertRegex(bound, r'^timestamp>="\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z"$')
+        self.assertIn(f'resource.labels.cluster_name="{self.CLUSTER["name"]}"', rest)
+        self.assertTrue(any(shlex.quote(rest) in c["command"] for c in by_gcloud["commands"]), gcloud_filter)
+
+    def test_a_relay_that_does_not_answer_leaves_the_gcloud_read(self):
+        with patch.object(fs.logging_reads, "read_json", return_value=None):
+            entry = self.run_with(dump_items=[], log_entries=[ERROR_MSG_ENTRY])
+        self.assertEqual(1, len([a for a in self.issued if a[:3] == ["gcloud", "logging", "read"]]))
+        self.assertTrue([c for c in entry["candidates"] if c["check"] == "autoscaler-out-of-resources"])
+
+    def test_a_relay_read_that_spends_the_cap_is_a_timed_out_read_and_gcloud_is_not_run(self):
+        timed_out = fs.logging_reads.ReadTimedOut("timed out after 60 seconds")
+        with patch.object(fs.logging_reads, "read_json", side_effect=timed_out) as relay:
+            entry = self.run_with(dump_items=[], log_entries=[ERROR_MSG_ENTRY])
+        self.assertEqual([], [a for a in self.issued if a[:3] == ["gcloud", "logging", "read"]])
+        self.assertEqual(fs.DEFAULT_TIMEOUT_S, relay.call_args.kwargs["timeout_s"])
+        self.assertIn("autoscaler-out-of-resources", {e["check"] for e in entry["checks_unevaluated"]})
+        self.assertIn(f"`gcloud logging read` failed (rc={fs.TIMEOUT_RC})", entry["limitations"])
+        self.assertIn("timed out after 60 seconds", entry["limitations"])
+
+    def test_gcloud_gets_what_the_relay_left_of_the_cap(self):
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(kwargs)
+            return run_of(0, "[]")
+
+        argv = ["gcloud", "logging", "read", "x"]
+        for spent, expected in ((0.4, {}), (25.0, {"timeout": fs.DEFAULT_TIMEOUT_S - 25})):
+            with self.subTest(spent=spent):
+                calls.clear()
+                ticks = iter([100.0, 100.0 + spent])
+                with patch.object(fs.logging_reads, "read_json", return_value=None), \
+                        patch.object(fs.time, "monotonic", lambda: next(ticks)):
+                    fs.run_logging_read(argv, run=run, project="p", filter_text="x", freshness=fs.timedelta(hours=1), limit=10)
+                self.assertEqual([expected], calls)
+
+    def test_an_empty_relay_read_is_a_clean_window(self):
+        with patch.object(fs.logging_reads, "read_json", return_value="[]"):
+            entry = self.run_with(dump_items=[], log_rc=1)
+        self.assertIn("autoscaler-out-of-resources", {c["check"] for c in entry["commands"]})
+        self.assertNotIn("autoscaler-out-of-resources", {e["check"] for e in entry.get("checks_unevaluated", [])})
+        self.assertNotIn("autoscaler-out-of-resources", {c["check"] for c in entry["candidates"]})
+
+    def test_a_full_relay_page_leaves_the_check_unevaluated_as_a_full_gcloud_page_does(self):
+        full = json.dumps([{"jsonPayload": {}}] * fs.AUTOSCALER_LOG_LIMIT)
+        with patch.object(fs.logging_reads, "read_json", return_value=full):
+            entry = self.run_with(dump_items=[], log_rc=1)
+        self.assertIn("older entries", entry["limitations"])
+        self.assertIn("autoscaler-out-of-resources", {e["check"] for e in entry["checks_unevaluated"]})
+
+    def test_the_freshness_the_relay_sends_is_the_one_the_argv_names(self):
+        self.assertEqual(f"{fs.AUTOSCALER_FRESHNESS_HOURS}h", fs.AUTOSCALER_FRESHNESS)
+        with patch.object(fs.logging_reads, "freshness_filter", wraps=fs.logging_reads.freshness_filter) as bound, \
+                patch.object(fs.logging_reads, "read_json", return_value="[]"):
+            self.run_with(dump_items=[])
+        self.assertEqual(fs.timedelta(hours=fs.AUTOSCALER_FRESHNESS_HOURS), bound.call_args.args[1])
 
     def test_an_empty_autoscaler_read_is_still_clean(self):
         entry = self.run_with(dump_items=[], log_stdout="\n")
@@ -2898,7 +3395,7 @@ class NodePoolsFromTheDiscoveryListingTest(unittest.TestCase):
             projection,
             "json(name,location,locations,status,currentMasterVersion,autopilot.enabled,"
             "autoscaling.enableNodeAutoprovisioning,autoscaling.autoprovisioningLocations,"
-            "addonsConfig.configConnectorConfig.enabled,nodePools)",
+            "addonsConfig.configConnectorConfig.enabled,resourceLabels,nodePools)",
         )
         self.assertNotIn("masterauth", " ".join(argv).lower())
 
@@ -3588,6 +4085,332 @@ class CollectProjectTest(unittest.TestCase):
         self.assertEqual(entry["candidates"], [])
 
 
+def reserved_node_pool(name, reservation, zones=("us-central1-c",), **config):
+    """A trimmed copy of a `clusters list` item's node pool, read from a
+    throwaway cluster (GKE 1.35.8-gke.1796000) on 2026-11-18, with the names
+    replaced. GKE accepted the pool while the reservation was missing."""
+    return {
+        "name": name,
+        "locations": list(zones),
+        "status": "RUNNING",
+        "autoscaling": {"enabled": True, "locationPolicy": "BALANCED", "maxNodeCount": 1},
+        "config": {
+            "labels": {"pool-role": name},
+            "machineType": "n1-standard-1",
+            "reservationAffinity": {"consumeReservationType": "SPECIFIC_RESERVATION", "key": "compute.googleapis.com/reservation-name", "values": reservation.split(",")},
+            "resourceLabels": {"goog-gke-node-pool-provisioning-model": "reservation"},
+            "taints": [{"effect": "NO_SCHEDULE", "key": "pool-role", "value": name}],
+            **config,
+        },
+    }
+
+
+def listed_reservation(name, zone, project="acme"):
+    """A trimmed copy of one `gcloud compute reservations list --format json`
+    item from the same read: `zone` is a URL and the counts are strings."""
+    return {
+        "kind": "compute#reservation",
+        "name": name,
+        "shareSettings": {"shareType": "LOCAL"},
+        "specificReservation": {"assuredCount": "1", "count": "1", "inUseCount": "0", "instanceProperties": {"machineType": "n1-standard-1"}},
+        "specificReservationRequired": True,
+        "status": "READY",
+        "zone": f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{zone}",
+    }
+
+
+class ReservedPoolTest(unittest.TestCase):
+    """§3.10(d): a node pool that consumes only named reservations, none of
+    which exists in one of the pool's zones (#3006)."""
+
+    SLUG = "reservation-mismatch-risk"
+    POOLS_COMMAND = "gcloud container clusters list --project acme --format json"
+    # What `CollectClusterTest.run_with` reads from its test case.
+    CLUSTER = CollectClusterTest.CLUSTER
+    AUTOPILOT_NODE_POOLS_ERROR = CollectClusterTest.AUTOPILOT_NODE_POOLS_ERROR
+
+    def entry(self, *pools, **extra):
+        reserved = [{**fs.reserved_pool(pool, "acme"), "command": self.POOLS_COMMAND} for pool in pools]
+        return {
+            "name": "acme/us-central1/c1", "project": "acme", "location": "us-central1", "outcome": "collected",
+            "commands": [{"check": self.SLUG, "command": "kubectl get computeclasses", "rc": 0}],
+            "candidates": [],
+            fs.RESERVED_POOLS_KEY: reserved,
+            **extra,
+        }
+
+    def filed(self, *pools, reservations=(), swept=("acme",), read=("acme",), **extra):
+        entry = self.entry(*pools, **extra)
+        zones = {project: fs.reservation_zones([r for r in reservations if f"/projects/{project}/" in r["zone"]]) for project in read}
+        fs.file_reserved_pools(entry, zones, frozenset(swept))
+        self.assertNotIn(fs.RESERVED_POOLS_KEY, entry)
+        return entry
+
+    def test_the_pool_shape_gke_returns(self):
+        self.assertEqual(
+            fs.reserved_pool(reserved_node_pool("res-pool", "r1", zones=("us-central1-c", "us-central1-a")), "acme"),
+            {"pool": "res-pool", "zones": ["us-central1-a", "us-central1-c"], "reservations": [("acme", "r1")]},
+        )
+
+    def test_a_zero_node_pool_with_no_autoscaling_is_reserved_too(self):
+        """The shape the seeded fixture plants: GKE omits `autoscaling` and
+        `initialNodeCount` for it."""
+        pool = reserved_node_pool("missing-reservation-pool", "seeded-absent-reservation")
+        del pool["autoscaling"]
+        self.assertEqual(fs.reserved_pool(pool, "acme")["reservations"], [("acme", "seeded-absent-reservation")])
+
+    def test_other_pools_are_not_reserved(self):
+        any_reservation = reserved_node_pool("p", "r1")
+        any_reservation["config"]["reservationAffinity"] = {"consumeReservationType": "ANY_RESERVATION"}
+        # The type decides, not a `values` list that is present.
+        typed_otherwise = reserved_node_pool("p", "r1")
+        typed_otherwise["config"]["reservationAffinity"]["consumeReservationType"] = "ANY_RESERVATION"
+        no_affinity = reserved_node_pool("p", "r1")
+        del no_affinity["config"]["reservationAffinity"]
+        no_name = reserved_node_pool("p", "r1")
+        no_name["config"]["reservationAffinity"]["values"] = []
+        # No zone to compare a reservation with.
+        no_zones = reserved_node_pool("p", "r1", zones=())
+        for pool in (
+            any_reservation,
+            typed_otherwise,
+            no_affinity,
+            no_name,
+            no_zones,
+            # §3.10 does not flag non-production.
+            reserved_node_pool("dev-pool", "r1"),
+            reserved_node_pool("p", "r1", resourceLabels={"environment": "staging"}),
+            reserved_node_pool("p", "r1", labels={"env": "dev"}),
+        ):
+            with self.subTest(pool=pool["name"], config=pool["config"]):
+                self.assertIsNone(fs.reserved_pool(pool, "acme"))
+
+    def test_the_owner_of_a_named_reservation(self):
+        for value, owner in (
+            ("r1", "acme"),
+            ("projects/host/reservations/r1", "host"),
+            # A part of the reservation is named: the reservation is the same.
+            ("r1/reservationBlocks/b1", "acme"),
+            ("projects/host/reservations/r1/reservationBlocks/b1", "host"),
+            ("https://www.googleapis.com/compute/v1/projects/host/zones/us-central1-c/reservations/r1", "host"),
+            # A path with no project: the name is the segment after `reservations`.
+            ("zones/us-central1-c/reservations/r1", "acme"),
+            ("reservations/r1", "acme"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(fs.reservation_owner(value, "acme"), (owner, "r1"))
+
+    def test_the_zones_of_a_reservations_list(self):
+        listed = [listed_reservation("r1", "us-central1-c"), listed_reservation("r1", "us-central1-f"), listed_reservation("dev-r2", "us-central1-a")]
+        self.assertEqual(fs.reservation_zones(listed), {"r1": ["us-central1-c", "us-central1-f"], "dev-r2": ["us-central1-a"]})
+
+    def test_a_reservation_that_does_not_exist_is_a_critical_finding(self):
+        entry = self.filed(reserved_node_pool("res-missing", "no-such-reservation"))
+        [candidate] = entry["candidates"]
+        self.assertEqual((candidate["check"], candidate["object"], candidate["severity"]), (self.SLUG, "NodePool/res-missing", "critical"))
+        self.assertEqual(
+            candidate["excerpt"],
+            "reservationAffinity=SPECIFIC_RESERVATION, pool zones us-central1-c; "
+            "reservation no-such-reservation: found in no zone of project acme",
+        )
+        # The arm's own sentence, which `finish` adopts over the model's. It
+        # holds for a pool with no autoscaling too.
+        self.assertIn("cannot add a node; with autoscaling on, the autoscaler reports `scale.up.error.reservation.not.found`", candidate["impact"])
+        self.assertTrue(candidate["impact_authoritative"])
+        # Each fix costs money or replaces the pool, so the sweep opens no
+        # pull request for it, whatever kind the published remediation has.
+        self.assertEqual(candidate["needs_triage"], fs.RESERVED_POOL_TRIAGE)
+        self.assertIn(fs.RESERVED_POOL_TRIAGE, audit_report.NO_SWEEP_TRIAGE)
+        self.assertEqual(candidate["command"], f"{self.POOLS_COMMAND}; gcloud compute reservations list --project acme --format json")
+        # The check ran here: its record stays and nothing is unevaluated.
+        self.assertEqual([c["check"] for c in entry["commands"]], [self.SLUG])
+        self.assertNotIn("checks_unevaluated", entry)
+        self.assertNotIn("limitations", entry)
+
+    def test_a_reservation_in_another_zone_is_the_same_finding(self):
+        entry = self.filed(reserved_node_pool("res-other-zone", "r1"), reservations=[listed_reservation("r1", "us-central1-f")])
+        [candidate] = entry["candidates"]
+        self.assertEqual(candidate["object"], "NodePool/res-other-zone")
+        self.assertIn("reservation r1: found only in us-central1-f of project acme", candidate["excerpt"])
+
+    def test_a_reservation_in_the_pool_s_zone_is_not_flagged(self):
+        entry = self.filed(reserved_node_pool("res-same-zone", "r1"), reservations=[listed_reservation("r1", "us-central1-c")])
+        self.assertEqual(entry["candidates"], [])
+        self.assertNotIn("limitations", entry)
+
+    def test_a_reservation_in_one_of_the_pool_s_zones_is_not_flagged(self):
+        pool = reserved_node_pool("regional", "r1", zones=("us-central1-a", "us-central1-c"))
+        entry = self.filed(pool, reservations=[listed_reservation("r1", "us-central1-c")])
+        self.assertEqual(entry["candidates"], [])
+
+    def test_an_owner_project_outside_the_run_is_a_limitation_and_no_finding(self):
+        entry = self.filed(reserved_node_pool("shared", "projects/host/reservations/r1"))
+        self.assertEqual(entry["candidates"], [])
+        self.assertNotIn("checks_unevaluated", entry)
+        self.assertEqual([c["check"] for c in entry["commands"]], [self.SLUG])
+        self.assertIn("owner project is not a project ID of this run: shared (project host)", entry["limitations"])
+
+    def test_one_of_two_named_reservations_in_a_zone_is_enough(self):
+        entry = self.filed(reserved_node_pool("two", "r1,r2"), reservations=[listed_reservation("r2", "us-central1-c")])
+        self.assertEqual(entry["candidates"], [])
+        self.assertNotIn("limitations", entry)
+
+    def test_two_named_reservations_that_are_both_missing_are_one_finding(self):
+        pool = reserved_node_pool("two", "projects/host/reservations/r2,r1")
+        entry = self.filed(pool, reservations=[listed_reservation("r2", "us-central1-f", project="host")], swept=("acme", "host"), read=("acme", "host"))
+        [candidate] = entry["candidates"]
+        self.assertIn("reservation r1: found in no zone of project acme; reservation r2: found only in us-central1-f of project host", candidate["excerpt"])
+        self.assertTrue(
+            candidate["command"].endswith(
+                "gcloud compute reservations list --project acme --format json; gcloud compute reservations list --project host --format json"
+            )
+        )
+
+    def test_an_unread_owner_decides_before_an_owner_outside_the_run(self):
+        pool = reserved_node_pool("two", "projects/host/reservations/r1,projects/far/reservations/r2")
+        entry = self.filed(pool, swept=("acme", "host"))
+        self.assertEqual([e["check"] for e in entry["checks_unevaluated"]], [self.SLUG])
+        self.assertIn("two (project host)", entry["checks_unevaluated"][0]["reason"])
+
+    def test_an_owner_outside_the_run_stops_a_finding_for_the_other_name(self):
+        """The reservation that could not be compared can be the one in the
+        pool's zone."""
+        entry = self.filed(reserved_node_pool("two", "projects/far/reservations/r2,r1"))
+        self.assertEqual(entry["candidates"], [])
+        self.assertIn("two (project far)", entry["limitations"])
+
+    def test_a_shared_reservation_of_a_swept_project_is_compared(self):
+        pool = reserved_node_pool("shared", "projects/host/reservations/r1")
+        missing = self.filed(pool, swept=("acme", "host"), read=("acme", "host"))
+        [candidate] = missing["candidates"]
+        self.assertIn("found in no zone of project host", candidate["excerpt"])
+        self.assertTrue(candidate["command"].endswith("gcloud compute reservations list --project host --format json"))
+        present = self.filed(pool, reservations=[listed_reservation("r1", "us-central1-c", project="host")], swept=("acme", "host"), read=("acme", "host"))
+        self.assertEqual(present["candidates"], [])
+
+    def test_an_owner_project_whose_reservations_were_not_read_is_unevaluated(self):
+        """As every failed read here: the check recorded as run would publish
+        the pool as compared and clean. The pool that was compared still files."""
+        entry = self.filed(
+            reserved_node_pool("shared", "projects/host/reservations/r1"),
+            reserved_node_pool("res-missing", "no-such-reservation"),
+            swept=("acme", "host"),
+            limitations="an earlier limitation",
+            checks_unevaluated=[{"check": "spot-scarcity-risk", "reason": "x"}],
+        )
+        self.assertEqual([c["object"] for c in entry["candidates"]], ["NodePool/res-missing"])
+        self.assertEqual([e["check"] for e in entry["checks_unevaluated"]], [self.SLUG, "spot-scarcity-risk"])
+        self.assertIn("were not read in this run: shared (project host)", entry["checks_unevaluated"][0]["reason"])
+        self.assertEqual(entry["commands"], [])
+        self.assertTrue(entry["limitations"].startswith("an earlier limitation; reservation-mismatch-risk could not be judged: "))
+
+    def test_an_entry_with_no_reserved_pool_is_left_as_it_is(self):
+        entry = {"name": "acme/us-central1/c1", "project": "acme", "outcome": "gate-failed", "error": "x"}
+        fs.file_reserved_pools(entry, {}, frozenset({"acme"}))
+        self.assertEqual(entry, {"name": "acme/us-central1/c1", "project": "acme", "outcome": "gate-failed", "error": "x"})
+
+    def test_collect_cluster_hands_the_reserved_pools_to_the_fleet(self):
+        entry = CollectClusterTest.run_with(self, pools=[reserved_node_pool("res-missing", "no-such-reservation"), {"name": "plain", "locations": ["us-central1-a"], "config": {}}])
+        [reserved] = entry[fs.RESERVED_POOLS_KEY]
+        self.assertEqual((reserved["pool"], reserved["zones"], reserved["reservations"]), ("res-missing", ["us-central1-c"], [("acme", "no-such-reservation")]))
+        self.assertEqual(reserved["command"], next(c["command"] for c in entry["commands"] if c["check"] == "single-zone-nodepool"))
+
+    def test_an_unread_pool_list_leaves_the_check_unevaluated_and_the_affinity_arm_filed(self):
+        bypassing = compute_class("cc1", [{"machineFamily": "n4", "reservations": {"affinity": "Automatic"}}])
+        entry = CollectClusterTest.run_with(self, dump_items=[bypassing], pools_rc=1)
+        self.assertIn(self.SLUG, {e["check"] for e in entry["checks_unevaluated"]})
+        self.assertNotIn(self.SLUG, {c["check"] for c in entry["commands"]})
+        self.assertIn("reservation-mismatch-risk compared no node pool", entry["limitations"])
+        [candidate] = [c for c in entry["candidates"] if c["check"] == self.SLUG]
+        # Stamped, since the slug's record is gone.
+        self.assertIn("kubectl get computeclasses", candidate["command"])
+
+    def fleet(self, pool, *, reservations_rc=0, reservations=()):
+        """One project, one cluster whose listing carries `pool`."""
+        listing = json.dumps([{"name": "c1", "location": "us-central1", "status": "RUNNING", "nodePools": [pool]}])
+
+        def run(argv, **kwargs):
+            if argv[:3] == ["gcloud", "container", "clusters"] and "list" in argv:
+                return run_of(0, listing)
+            if "get-credentials" in argv:
+                return run_of(0)
+            if argv[:2] == ["kubectl", "get"]:
+                return run_of(0, json.dumps(dump_of()))
+            if argv[:3] == ["gcloud", "compute", "reservations"]:
+                return run_of(reservations_rc, json.dumps(list(reservations)) if not reservations_rc else "", "denied")
+            if argv[:3] == ["gcloud", "compute", "regions"]:
+                return run_of(0, json.dumps({"quotas": []}))
+            return run_of(0, "")
+
+        with TemporaryDirectory() as tmp:
+            with patch.object(fs, "KUBECONFIG_DIR", Path(tmp)):
+                manifest = fs.collect_fleet("acme", run=run)
+        self.assertNotIn(fs.RESERVED_POOLS_KEY, json.dumps(manifest))
+        self.assertNotIn(fs.RESERVATION_ZONES_KEY, json.dumps(manifest))
+        return manifest, next(e for e in manifest["clusters"] if e["name"] == "acme/us-central1/c1")
+
+    def test_the_fleet_files_the_finding_on_the_cluster_entry(self):
+        _, cluster = self.fleet(reserved_node_pool("res-other-zone", "r1"), reservations=[listed_reservation("r1", "us-central1-f")])
+        [candidate] = [c for c in cluster["candidates"] if c["check"] == self.SLUG]
+        self.assertEqual((candidate["object"], candidate["severity"]), ("NodePool/res-other-zone", "critical"))
+        self.assertIn("found only in us-central1-f of project acme", candidate["excerpt"])
+        # Both reads, each one a command `finish` accepts as evidence.
+        audit_report.validate_check_command(candidate["command"], cluster["name"], self.SLUG)
+        self.assertIn("gcloud container clusters list", candidate["command"])
+        self.assertIn("gcloud compute reservations list --project acme", candidate["command"])
+
+    def test_the_fleet_files_nothing_for_the_pool_that_can_grow(self):
+        _, cluster = self.fleet(reserved_node_pool("res-same-zone", "r1"), reservations=[listed_reservation("r1", "us-central1-c")])
+        self.assertEqual([c for c in cluster["candidates"] if c["check"] == self.SLUG], [])
+        self.assertIn(self.SLUG, {c["check"] for c in cluster["commands"]})
+
+    def test_a_non_production_reservation_in_the_pool_s_zone_counts(self):
+        """The idle-capacity arm skips a non-production reservation; a pool
+        that names one is still not missing it."""
+        _, cluster = self.fleet(reserved_node_pool("res-pool", "dev-res"), reservations=[listed_reservation("dev-res", "us-central1-c")])
+        self.assertEqual([c for c in cluster["candidates"] if c["check"] == self.SLUG], [])
+
+    def test_an_owner_project_that_could_not_be_listed_is_unevaluated_not_outside_the_run(self):
+        pool = reserved_node_pool("shared", "projects/beta/reservations/r1")
+
+        def cluster_list(project):
+            if project == "beta":
+                return run_of(1, "", "PERMISSION_DENIED: container.clusters.list")
+            return run_of(0, json.dumps([{"name": "c1", "location": "us-central1", "status": "RUNNING", "nodePools": [pool]}]))
+
+        with TemporaryDirectory() as tmp:
+            with patch.object(fs, "KUBECONFIG_DIR", Path(tmp)):
+                manifest = fs.collect_fleet(run=fleet_run({}, cluster_list=cluster_list))
+        cluster = next(e for e in manifest["clusters"] if e["name"] == "acme/us-central1/c1")
+        self.assertIn(self.SLUG, {e["check"] for e in cluster["checks_unevaluated"]})
+        self.assertEqual([c for c in cluster["candidates"] if c["check"] == self.SLUG], [])
+
+    def test_a_failed_reservations_read_reaches_finish_as_a_gap_on_the_cluster(self):
+        manifest, cluster = self.fleet(reserved_node_pool("res-missing", "no-such-reservation"), reservations_rc=1)
+        self.assertEqual([c for c in cluster["candidates"] if c["check"] == self.SLUG], [])
+        self.assertIn(self.SLUG, {e["check"] for e in cluster["checks_unevaluated"]})
+        data = {
+            "audit": "stockout-prevention",
+            "scope": {
+                "clusters": [
+                    {
+                        "name": e["name"],
+                        "checks_run": [{"check": c["check"], "command": c["command"]} for c in e["commands"]],
+                        **({"limitations": e["limitations"]} if e.get("limitations") else {}),
+                    }
+                    for e in manifest["clusters"]
+                    if e["outcome"] == "collected"
+                ],
+                "skipped": [{"cluster": fs.UNENUMERATED_PROJECTS_TARGET, "reason": "scope narrowed by --project"}],
+            },
+        }
+        audit_report.cross_check_manifest(data, manifest)  # must not raise
+        claimed = next(c for c in data["scope"]["clusters"] if c["name"] == cluster["name"])
+        claimed["checks_run"].append({"check": self.SLUG, "command": "kubectl get computeclasses -A -o json"})
+        with self.assertRaises(audit_report.ValidationError):
+            audit_report.cross_check_manifest(data, manifest)
+
+
 class CrashIsolationTest(unittest.TestCase):
     def test_one_cluster_crashing_costs_that_cluster_and_no_other(self):
         """`future.result()` re-raises, and the SOP redirects this collector's
@@ -4227,6 +5050,2108 @@ class RecordedChainUnderTheCommandCapTest(unittest.TestCase):
         text = f"KUBECONFIG={kubeconfig} {shlex.join(['kubectl', 'get', 'computeclasses', '-A', '-o', 'json'])}; {fs.paged_command_text(fs.PAGED_DUMP_KINDS, kubeconfig=kubeconfig)}"
         self.assertLessEqual(len(text), audit_report.MAX_COMMAND_CHARS, len(text))
         self.assertEqual(text, audit_report.validate_check_command(text, "clusters[0]", "dangling-compute-class"))
+
+
+class GpuPoolPodReadTest(unittest.TestCase):
+    """`read_pods_on_nodes` over the real paged read: one server-filtered read a node."""
+
+    def read(self, answers):
+        issued = []
+
+        def run(argv, **kwargs):
+            issued.append(argv)
+            for node_name, answer in answers.items():
+                if f"spec.nodeName%3D{node_name}" in argv[-1]:
+                    return answer
+            raise AssertionError(f"an unexpected read was issued: {argv}")
+
+        with patch.object(fs, "paged_dump", _shared_run_tests.cr.paged_dump):
+            return fs.read_pods_on_nodes(list(answers), run=run, env={}), issued
+
+    def test_each_node_is_one_paged_read_filtered_to_that_node(self):
+        page = lambda *names: run_of(0, json.dumps({"metadata": {}, "items": [{"metadata": {"name": n}} for n in names]}))  # noqa: E731
+        (pods, why), issued = self.read({"n1": page("a", "b"), "n2": page("c")})
+        self.assertEqual(why, "")
+        self.assertEqual([p["metadata"]["name"] for p in pods], ["a", "b", "c"])
+        self.assertEqual([a[:3] for a in issued], [["kubectl", "get", "--raw"]] * 2)
+        self.assertEqual(issued[0][3], "/api/v1/pods?limit=500&fieldSelector=spec.nodeName%3Dn1")
+
+    def test_one_failed_read_fails_the_whole_read(self):
+        page = run_of(0, json.dumps({"metadata": {}, "items": [{"metadata": {"name": "a"}}]}))
+        (pods, why), _issued = self.read({"n1": page, "n2": run_of(1, "", "Error from server (Forbidden): pods is forbidden")})
+        self.assertIsNone(pods)
+        self.assertIn("rc=1", why)
+
+
+def manual_pool(name, machine_type, compute_class_label=None):
+    labels = {fs.COMPUTE_CLASS_LABEL: compute_class_label} if compute_class_label else {}
+    return {"name": name, "locations": ["us-central1-a", "us-central1-b"], "config": {"machineType": machine_type, "labels": labels}}
+
+
+# The seeded fleet's shape: one `nodepools` rule on the labelled pool, then two
+# machine-family rules no pool backs, node pool auto-creation off.
+FLEET_CLASS_RULES = [{"nodepools": ["default-pool"]}, {"machineFamily": "n4"}, {"machineFamily": "c3"}]
+FLEET_POOL = manual_pool("default-pool", "e2-medium", "general-ccc")
+# The finding's detail for that shape, in the words a reader with no knowledge
+# of ComputeClasses gets.
+FLEET_CLASS_DETAIL = (
+    "This class lists 3 machine options in order. Only option 1 (default-pool) has a node pool. "
+    "Options 2 (n4) and 3 (c3) have none, and automatic node pool creation is off, so GKE cannot create them. "
+    "If default-pool cannot grow, pods that use this class wait."
+)
+
+
+class CccUnbackedManualFallbackTest(unittest.TestCase):
+    def check(self, priorities, pools, **spec):
+        cc = compute_class("general-ccc", priorities, node_pool_auto_creation=False)
+        cc["spec"].update(spec)
+        return fs.check_ccc_unbacked_manual_fallback(cc, pools)
+
+    def test_the_fleet_s_class_is_flagged_for_its_two_unbacked_rules(self):
+        hit = self.check(FLEET_CLASS_RULES, [FLEET_POOL])
+        self.assertEqual(hit["object"], "ComputeClass/general-ccc")
+        self.assertEqual(hit["excerpt"], FLEET_CLASS_DETAIL)
+
+    def test_a_class_with_a_pool_behind_every_rule_passes(self):
+        pools = [FLEET_POOL, manual_pool("n4-pool", "n4-standard-4", "general-ccc"), manual_pool("c3-pool", "c3-standard-8", "general-ccc")]
+        self.assertIsNone(self.check(FLEET_CLASS_RULES, pools))
+
+    def test_a_pool_of_the_family_without_the_class_label_backs_no_rule(self):
+        pools = [FLEET_POOL, manual_pool("n4-pool", "n4-standard-4"), manual_pool("c3-pool", "c3-standard-8", "another-class")]
+        self.assertEqual(self.check(FLEET_CLASS_RULES, pools)["excerpt"], FLEET_CLASS_DETAIL)
+
+    def test_a_machine_type_rule_needs_that_type_not_only_its_family(self):
+        rules = [{"nodepools": ["default-pool"]}, {"machineType": "n4-standard-8"}]
+        self.assertIn(
+            "Option 2 (n4-standard-8) has none, and automatic node pool creation is off, so GKE cannot create it.",
+            self.check(rules, [FLEET_POOL, manual_pool("n4-pool", "n4-standard-4", "general-ccc")])["excerpt"],
+        )
+        self.assertIsNone(self.check(rules, [FLEET_POOL, manual_pool("n4-pool", "n4-standard-8", "general-ccc")]))
+
+    def test_a_nodepools_rule_that_names_no_existing_pool_is_unbacked(self):
+        rules = [{"nodepools": ["gone-pool"]}, {"nodepools": ["default-pool"]}]
+        hit = self.check(rules, [FLEET_POOL])
+        self.assertEqual(
+            hit["excerpt"],
+            "This class lists 2 machine options in order. Only option 2 (default-pool) has a node pool. "
+            "Option 1 (gone-pool) names no node pool that exists. If default-pool cannot grow, pods that use this class wait.",
+        )
+        both_gone = self.check([{"nodepools": ["a"]}, {"nodepools": ["b"]}, {"nodepools": ["default-pool"]}], [FLEET_POOL])
+        self.assertIn("Options 1 (a) and 2 (b) name no node pool that exists.", both_gone["excerpt"])
+
+    def test_a_class_with_no_node_pool_of_its_own_is_filed_for_every_rule(self):
+        """The rule as the issue locks it: any rule with no manual node pool
+        files the class, also when no rule has one."""
+        for pools in ([], [manual_pool("other", "n4-standard-4"), manual_pool("else", "c3-standard-8", "another-class")]):
+            hit = self.check(FLEET_CLASS_RULES, pools)
+            self.assertEqual(
+                hit["excerpt"],
+                "This class lists 3 machine options in order. Options 2 (n4) and 3 (c3) have no node pool, "
+                "and automatic node pool creation is off, so GKE cannot create them. "
+                "Option 1 (default-pool) names no node pool that exists. Pods that use this class wait.",
+            )
+
+    def test_a_labelled_pool_that_backs_no_rule_is_filed(self):
+        """3.12 (c) passes on the label, so nothing else names this class."""
+        hit = self.check([{"machineFamily": "n4"}, {"machineFamily": "c3"}], [manual_pool("e2-pool", "e2-medium", "general-ccc")])
+        self.assertIn("Options 1 (n4) and 2 (c3) have no node pool", hit["excerpt"])
+        self.assertTrue(hit["excerpt"].endswith("Node pool e2-pool (e2-medium) has this class's label and matches no option. GKE adds no node for options 1 (n4) and 2 (c3)."))
+        two = self.check([{"machineFamily": "n4"}, {"machineFamily": "c3"}], [manual_pool("e2-pool", "e2-medium", "general-ccc"), manual_pool("bare-pool", "", "general-ccc")])
+        self.assertIn("Node pools e2-pool (e2-medium) and bare-pool have this class's label and match no option.", two["excerpt"])
+        self.assertNotIn("wait", hit["excerpt"])
+        workload = deployment("api", node_selector={fs.COMPUTE_CLASS_LABEL: "general-ccc"})
+        cc = compute_class("general-ccc", [{"machineFamily": "n4"}, {"machineFamily": "c3"}], node_pool_auto_creation=False)
+        self.assertIsNone(fs.check_dangling_compute_class(workload, {"general-ccc": cc}, {"general-ccc"}))
+
+    def test_a_labelled_pool_behind_no_option_is_named_beside_a_backed_option(self):
+        """Pods may still run on that pool, so the detail does not say that they wait."""
+        hit = self.check([{"nodepools": ["a"]}, {"machineFamily": "n4"}], [manual_pool("a", "e2-medium"), manual_pool("e2-pool", "e2-standard-4", "general-ccc")])
+        self.assertEqual(
+            hit["excerpt"],
+            "This class lists 2 machine options in order. Only option 1 (a) has a node pool. "
+            "Option 2 (n4) has none, and automatic node pool creation is off, so GKE cannot create it. "
+            "Node pool e2-pool (e2-standard-4) has this class's label and matches no option. GKE adds no node for option 2 (n4).",
+        )
+        # The last sentence names every option with no pool: the machine option and the one that names a missing pool.
+        mixed = self.check([{"nodepools": ["a"]}, {"machineFamily": "n4"}, {"nodepools": ["gone-pool"]}], [manual_pool("a", "e2-medium"), manual_pool("e2-pool", "e2-standard-4", "general-ccc")])
+        self.assertTrue(mixed["excerpt"].endswith("Option 3 (gone-pool) names no node pool that exists. Node pool e2-pool (e2-standard-4) has this class's label and matches no option. GKE adds no node for options 2 (n4) and 3 (gone-pool)."))
+
+    def test_the_detail_speaks_only_for_the_options_that_were_checked(self):
+        accelerator_only = {"gpu": {"type": "nvidia-l4", "count": 1}}
+        gpu_pool = manual_pool("gpu-pool", "g2-standard-4", "general-ccc")
+        beside_backed = self.check([{"nodepools": ["a"]}, {"machineFamily": "n4"}, accelerator_only], [manual_pool("a", "e2-medium"), gpu_pool])
+        self.assertEqual(
+            beside_backed["excerpt"],
+            "This class lists 3 machine options in order. Option 1 (a) has a node pool. "
+            "Option 2 (n4) has none, and automatic node pool creation is off, so GKE cannot create it. "
+            "Option 3 could not be checked: it names no node pool and no machine type. "
+            "Node pool gpu-pool (g2-standard-4) has this class's label and matches no option that was checked. "
+            "GKE adds no node for option 2 (n4).",
+        )
+        none_backed = self.check([{"machineFamily": "n4"}, accelerator_only], [gpu_pool])
+        self.assertTrue(none_backed["excerpt"].endswith("Option 2 could not be checked: it names no node pool and no machine type. Node pool gpu-pool (g2-standard-4) has this class's label and matches no option that was checked. GKE adds no node for option 1 (n4)."))
+        self.assertNotIn("Only", none_backed["excerpt"])
+
+    def test_the_procedure_carries_the_collector_s_headline(self):
+        """The ledger title comes from the procedure and the chat summary from
+        the renderer; one sentence, held in step here."""
+        sop = Path(__file__).resolve().parents[3] / "governance" / "stockout_prevention_sop.md"
+        section = sop.read_text().split(f"(`{fs.UNBACKED_MANUAL_FALLBACK}`)")[1]
+        remediation_line = next(line for line in section.splitlines() if line.startswith("- **Remediation:**"))
+        self.assertIn(audit_report.CHECK_PHRASES[fs.UNBACKED_MANUAL_FALLBACK].format(object="<name>"), remediation_line)
+
+    def test_the_procedure_carries_the_collector_s_impact_sentence(self):
+        sop = Path(__file__).resolve().parents[3] / "governance" / "stockout_prevention_sop.md"
+        section = sop.read_text().split(f"(`{fs.UNBACKED_MANUAL_FALLBACK}`)")[1]
+        impact_line = next(line for line in section.splitlines() if line.startswith("- **Impact:**"))
+        self.assertIn(fs.IMPACT[fs.UNBACKED_MANUAL_FALLBACK], impact_line)
+
+    def test_the_cluster_default_class_is_not_judged_by_the_check(self):
+        """Node pools serve the default class without the class label where the
+        cluster's setting is on, which the collector does not read; the
+        procedure's by-hand list has the class."""
+        cc = compute_class(fs.CLUSTER_DEFAULT_CLASS, [{"nodepools": ["default-pool"]}, {"machineFamily": "n4"}], node_pool_auto_creation=False)
+        for pools in ([manual_pool("default-pool", "e2-medium")], [manual_pool("default-pool", "e2-medium"), manual_pool("n4-pool", "n4-standard-4")]):
+            self.assertIsNone(fs.check_ccc_unbacked_manual_fallback(cc, pools))
+
+    def test_an_n1_custom_pool_backs_an_n1_rule(self):
+        rules = [{"nodepools": ["default-pool"]}, {"machineFamily": "n1"}]
+        self.assertIsNone(self.check(rules, [FLEET_POOL, manual_pool("custom-pool", "custom-4-8192", "general-ccc")]))
+        self.assertIsNotNone(self.check(rules, [FLEET_POOL, manual_pool("custom-pool", "n2-custom-4-8192", "general-ccc")]))
+        self.assertIsNone(self.check(rules, [FLEET_POOL, manual_pool("small-pool", "g1-small", "general-ccc")]))
+
+    def test_a_nodepools_rule_with_several_names_is_backed_by_one_that_exists(self):
+        rules = [{"nodepools": ["gone-pool", "default-pool"]}, {"machineFamily": "n4"}]
+        hit = self.check(rules, [FLEET_POOL])
+        self.assertIn("Only option 1 (default-pool) has a node pool.", hit["excerpt"])
+        self.assertNotIn("gone-pool", hit["excerpt"])
+        self.assertIn("If default-pool cannot grow, pods that use this class wait.", hit["excerpt"])
+
+    def test_the_finding_is_marked_for_triage(self):
+        self.assertEqual(self.check(FLEET_CLASS_RULES, [FLEET_POOL])["needs_triage"], fs.MANUAL_POOL_TRIAGE)
+        self.assertIn(fs.MANUAL_POOL_TRIAGE, audit_report.NO_SWEEP_TRIAGE)
+
+    def test_auto_creation_on_is_out_of_scope(self):
+        cc = compute_class("general-ccc", FLEET_CLASS_RULES, node_pool_auto_creation=True)
+        self.assertIsNone(fs.check_ccc_unbacked_manual_fallback(cc, [FLEET_POOL]))
+
+    def test_an_omitted_auto_creation_field_reads_as_off(self):
+        """The CRD defaults the field to off, so leaving it out is the usual
+        way to have it off."""
+        cc = compute_class("general-ccc", FLEET_CLASS_RULES)
+        del cc["spec"]["nodePoolAutoCreation"]
+        self.assertIsNotNone(fs.check_ccc_unbacked_manual_fallback(cc, [FLEET_POOL]))
+
+    def test_a_single_rule_has_no_fallback_to_back(self):
+        self.assertIsNone(self.check([{"machineFamily": "n4"}], []))
+
+    def test_an_autopilot_mode_class_is_out_of_scope(self):
+        self.assertIsNone(self.check(FLEET_CLASS_RULES, [FLEET_POOL], autopilot={"enabled": True}))
+
+    def test_a_rule_that_names_no_pool_and_no_machine_is_not_judged(self):
+        accelerator_only = {"gpu": {"type": "nvidia-l4", "count": 1}}
+        self.assertIsNone(self.check([{"nodepools": ["default-pool"]}, accelerator_only], [FLEET_POOL]))
+        hit = self.check([*FLEET_CLASS_RULES, accelerator_only], [FLEET_POOL])
+        self.assertIn("This class lists 4 machine options in order.", hit["excerpt"])
+        self.assertTrue(hit["excerpt"].endswith("Option 4 could not be checked: it names no node pool and no machine type."))
+        # An option that could not be checked may still place pods, so the detail does not say that they wait.
+        self.assertNotIn("wait", hit["excerpt"])
+        unbacked_and_unchecked = self.check([{"machineFamily": "n4"}, accelerator_only], [])
+        self.assertNotIn("wait", unbacked_and_unchecked["excerpt"])
+
+    def test_the_detail_counts_several_backed_and_several_unchecked_options(self):
+        accelerator_only = {"gpu": {"type": "nvidia-l4", "count": 1}}
+        rules = [{"nodepools": ["a"]}, {"machineFamily": "n4"}, {"nodepools": ["b"]}, accelerator_only, {"podFamily": "general-purpose"}]
+        hit = self.check(rules, [manual_pool("a", "e2-medium"), manual_pool("b", "e2-medium")])
+        self.assertIn("Options 1 (a) and 3 (b) have a node pool. Option 2 (n4) has none", hit["excerpt"])
+        self.assertNotIn("Only", hit["excerpt"])
+        self.assertTrue(hit["excerpt"].endswith("Options 4 and 5 could not be checked: they name no node pool and no machine type."))
+        checked = self.check(rules[:3], [manual_pool("a", "e2-medium"), manual_pool("b", "e2-medium")])
+        self.assertIn("Only options 1 (a) and 3 (b) have a node pool. Option 2 (n4) has none", checked["excerpt"])
+        self.assertTrue(checked["excerpt"].endswith("If a and b cannot grow, pods that use this class wait."))
+
+    def test_the_detail_keeps_the_case_of_a_name(self):
+        rules = [{"nodepools": ["default-pool"]}, {"machineType": "N4-Standard-8"}]
+        self.assertIn("Option 2 (N4-Standard-8) has none", self.check(rules, [FLEET_POOL])["excerpt"])
+
+    def test_no_customer_text_of_the_check_says_priority_rule(self):
+        """The finding is written for a reader who does not know ComputeClasses."""
+        texts = [
+            self.check(FLEET_CLASS_RULES, [FLEET_POOL])["excerpt"],
+            self.check(FLEET_CLASS_RULES, [])["excerpt"],
+            fs.IMPACT[fs.UNBACKED_MANUAL_FALLBACK],
+            audit_report.CHECK_PHRASES[fs.UNBACKED_MANUAL_FALLBACK],
+            audit_report.TRIAGE_REASONS[fs.MANUAL_POOL_TRIAGE],
+        ]
+        for text in texts:
+            self.assertNotIn("priority", text.lower())
+            self.assertNotIn("nodePoolAutoCreation", text)
+        self.assertEqual(audit_report.CHECK_PHRASES[fs.UNBACKED_MANUAL_FALLBACK], "ComputeClass `{object}` lists machine options that it cannot use")
+
+
+class UnbackedManualFallbackCollectTest(unittest.TestCase):
+    CLUSTER = CollectClusterTest.CLUSTER
+    AUTOPILOT_NODE_POOLS_ERROR = CollectClusterTest.AUTOPILOT_NODE_POOLS_ERROR
+    run_with = CollectClusterTest.run_with
+    SLUG = fs.UNBACKED_MANUAL_FALLBACK
+
+    def fleet_class(self):
+        return compute_class("general-ccc", FLEET_CLASS_RULES, node_pool_auto_creation=False)
+
+    def test_the_collector_files_the_fleet_s_class_as_major_with_both_reads(self):
+        entry = self.run_with(dump_items=[self.fleet_class()], pools=[FLEET_POOL])
+        [filed] = [c for c in entry["candidates"] if c["check"] == self.SLUG]
+        self.assertEqual((filed["object"], filed["severity"], filed["namespace"]), ("ComputeClass/general-ccc", "major", ""))
+        self.assertEqual(filed["needs_triage"], fs.MANUAL_POOL_TRIAGE)
+        self.assertIn("kubectl get computeclasses -A -o json; gcloud container node-pools list", filed["command"])
+        self.assertIn(self.SLUG, {c["check"] for c in entry["commands"]})
+
+    def test_a_cluster_with_no_class_in_scope_records_the_check_as_run(self):
+        for pools_rc in (0, 1):
+            entry = self.run_with(dump_items=[compute_class("auto", FLEET_CLASS_RULES)], pools=[FLEET_POOL], pools_rc=pools_rc)
+            self.assertEqual([c for c in entry["candidates"] if c["check"] == self.SLUG], [])
+            self.assertIn(self.SLUG, {c["check"] for c in entry["commands"]})
+            self.assertNotIn(self.SLUG, {e["check"] for e in entry.get("checks_unevaluated", [])})
+
+    def test_unread_pools_leave_a_class_in_scope_unevaluated_not_flagged(self):
+        entry = self.run_with(dump_items=[self.fleet_class()], pools_rc=1)
+        self.assertEqual([c for c in entry["candidates"] if c["check"] == self.SLUG], [])
+        [reason] = [e["reason"] for e in entry["checks_unevaluated"] if e["check"] == self.SLUG]
+        self.assertTrue(reason.startswith("ComputeClass/general-ccc leaves automatic node pool creation off and lists machine options, and the node pools those options need were not read: "))
+        self.assertIn("node-pools list", reason)
+        second = compute_class("batch-ccc", FLEET_CLASS_RULES, node_pool_auto_creation=False)
+        two = self.run_with(dump_items=[self.fleet_class(), second], pools_rc=1)
+        [reason_for_two] = [e["reason"] for e in two["checks_unevaluated"] if e["check"] == self.SLUG]
+        self.assertTrue(reason_for_two.startswith("ComputeClass/general-ccc and ComputeClass/batch-ccc leave automatic node pool creation off and list machine options, "))
+        # The limitation is one line for every check on the cluster, so it lists the classes as the other checks do.
+        self.assertIn(f"{self.SLUG} could not be judged for ComputeClass/general-ccc, ComputeClass/batch-ccc: the node pools were not read", two["limitations"])
+        self.assertNotIn(self.SLUG, {c["check"] for c in entry["commands"]})
+        self.assertIn(f"{self.SLUG} could not be judged for ComputeClass/general-ccc: the node pools were not read", entry["limitations"])
+        self.assertNotIn("priority", reason.lower())
+        # The failed read is named once, by the sentence before this one.
+        self.assertNotIn("the node pools were not read (", entry["limitations"])
+
+    def test_the_cluster_default_class_files_nothing_and_leaves_the_check_run(self):
+        """A standing unevaluated entry would keep the whole stream partial on
+        every run; the class is the procedure's by-hand sub-condition."""
+        default_class = compute_class(fs.CLUSTER_DEFAULT_CLASS, FLEET_CLASS_RULES, node_pool_auto_creation=False)
+        for pools_rc in (0, 1):
+            entry = self.run_with(dump_items=[default_class], pools=[FLEET_POOL], pools_rc=pools_rc)
+            self.assertEqual([c for c in entry["candidates"] if c["check"] == self.SLUG], [])
+            self.assertIn(self.SLUG, {c["check"] for c in entry["commands"]})
+            self.assertNotIn(self.SLUG, {e["check"] for e in entry.get("checks_unevaluated", [])})
+        entry = self.run_with(dump_items=[default_class, self.fleet_class()], pools=[FLEET_POOL])
+        self.assertEqual([c["object"] for c in entry["candidates"] if c["check"] == self.SLUG], ["ComputeClass/general-ccc"])
+
+    def test_the_procedure_lists_the_default_class_as_a_by_hand_sub_condition(self):
+        sop = Path(__file__).resolve().parents[3] / "governance" / "stockout_prevention_sop.md"
+        by_hand = sop.read_text().split("These sub-conditions are not in the collector")[1].split("**A cluster the collector covered")[0]
+        self.assertIn(f"3.13 for the cluster default class (`{fs.CLUSTER_DEFAULT_CLASS}`)", by_hand)
+
+    def test_autopilot_declares_the_check_not_applicable(self):
+        entry = self.run_with(dump_items=[self.fleet_class()], cluster={**self.CLUSTER, "autopilot": True})
+        self.assertEqual([c for c in entry["candidates"] if c["check"] == self.SLUG], [])
+        [reason] = [e["reason"] for e in entry["checks_not_applicable"] if e["check"] == self.SLUG]
+        self.assertEqual(reason, "GKE Autopilot: GKE creates the nodes for every ComputeClass, so no machine option waits on a node pool.")
+
+    def test_the_finding_s_command_stays_under_the_published_command_cap(self):
+        """The class read and the discovery listing as one line, at the longest
+        kubeconfig path the platform profile makes."""
+        with patch.object(fs, "KUBECONFIG_DIR", PLATFORM_PROFILE_KUBECONFIG_DIR):
+            kubeconfig = fs.kubeconfig_path(LONGEST_PROJECT, LONGEST_CLUSTER, LONGEST_LOCATION)
+        class_read = f"KUBECONFIG={kubeconfig} {shlex.join(['kubectl', 'get', 'computeclasses', '-A', '-o', 'json'])}"
+        issued = []
+
+        def run(argv, **kwargs):
+            issued.append(argv)
+            return run_of(0, "[]")
+
+        fs.enumerate_clusters(LONGEST_PROJECT, run=run)
+        listing = issued[0]
+        self.assertEqual(listing[:4], ["gcloud", "container", "clusters", "list"])
+        for pools_read in (
+            shlex.join(listing),
+            shlex.join(["gcloud", "container", "node-pools", "list", "--cluster", LONGEST_CLUSTER, "--location", LONGEST_LOCATION, "--project", LONGEST_PROJECT, "--format", "json"]),
+        ):
+            text = f"{class_read}; {pools_read}"
+            self.assertEqual(text, audit_report.validate_check_command(text, "clusters[0]", self.SLUG))
+
+
+def capacity_buffer(
+    name,
+    namespace="serving",
+    *,
+    conditions=(),
+    strategy="buffer.x-k8s.io/active-capacity",
+    pod_template_ref="serving-buffer-template",
+    scalable_ref=None,
+    replicas=3,
+    status_replicas=None,
+    ready_replicas=None,
+    labels=None,
+    owner_references=None,
+):
+    metadata = {"name": name, "namespace": namespace}
+    if labels:
+        metadata["labels"] = labels
+    if owner_references:
+        metadata["ownerReferences"] = owner_references
+    spec = {}
+    if pod_template_ref is not None:
+        spec["podTemplateRef"] = {"name": pod_template_ref}
+    if scalable_ref is not None:
+        spec["scalableRef"] = scalable_ref
+    if replicas is not None:
+        spec["replicas"] = replicas
+    if strategy:
+        spec["provisioningStrategy"] = strategy
+    status = {}
+    if conditions is not None:
+        status["conditions"] = list(conditions)
+    if strategy:
+        status["provisioningStrategy"] = strategy
+    if status_replicas is not None:
+        status["replicas"] = status_replicas
+    if ready_replicas is not None:
+        status["readyReplicas"] = ready_replicas
+    return {
+        "apiVersion": "autoscaling.x-k8s.io/v1beta1",
+        "kind": "CapacityBuffer",
+        "metadata": metadata,
+        "spec": spec,
+        "status": status,
+    }
+
+
+class CapacityBufferNotReadyCheckTest(unittest.TestCase):
+    NOW = datetime(2026, 10, 14, 12, 0, 0, tzinfo=timezone.utc)
+
+    def test_healthy_v1beta1_steady_state_provisioning_true_over_24h_is_clean(self):
+        """Upstream v1beta1 emits ReadyForProvisioning, LimitedByQuotas, and
+        Provisioning only; every healthy buffer stays Provisioning=True
+        (FakePodsInjected) with no Ready condition and no readyReplicas field
+        forever."""
+        old_ts = (self.NOW - timedelta(hours=48)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cb = capacity_buffer(
+            "healthy-v1beta1",
+            namespace="serving",
+            status_replicas=3,
+            conditions=[
+                {"type": "ReadyForProvisioning", "status": "True", "reason": "ok", "lastTransitionTime": old_ts},
+                {"type": "LimitedByQuotas", "status": "False", "reason": "ok", "lastTransitionTime": old_ts},
+                {
+                    "type": "Provisioning",
+                    "status": "True",
+                    "reason": "FakePodsInjected",
+                    "message": "capacity buffer 3 fake pods injected",
+                    "lastTransitionTime": old_ts,
+                },
+            ],
+        )
+        self.assertIsNone(fs.check_capacity_buffer_not_ready(cb, now=self.NOW))
+
+    def test_ready_for_provisioning_false_flags_major_with_verbatim_message(self):
+        message = 'Buffer not ready for provisioning: failed to resolve podTemplateRef "serving-buffer-template": not found'
+        cb = capacity_buffer(
+            "serving-buf",
+            namespace="serving",
+            conditions=[
+                {
+                    "type": "ReadyForProvisioning",
+                    "status": "False",
+                    "reason": "error",
+                    "message": message,
+                    "lastTransitionTime": "2026-10-14T11:59:50Z",
+                }
+            ],
+        )
+        hit = fs.check_capacity_buffer_not_ready(cb, now=self.NOW)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["namespace"], "serving")
+        self.assertEqual(hit["object"], "CapacityBuffer/serving-buf")
+        self.assertEqual(hit["severity"], "major")
+        self.assertIn("ReadyForProvisioning=False (error): " + message, hit["excerpt"])
+        self.assertIn("provisioningStrategy=buffer.x-k8s.io/active-capacity", hit["excerpt"])
+        self.assertIn("podTemplateRef=serving-buffer-template", hit["excerpt"])
+
+    def test_ready_false_flags_critical_with_verbatim_message(self):
+        message = "Scale-up failed: ZONE_RESOURCE_POOL_EXHAUSTED in us-central1-a"
+        cb = capacity_buffer(
+            "gpu-buf",
+            namespace="inference",
+            conditions=[
+                {"type": "ReadyForProvisioning", "status": "True", "reason": "ok"},
+                {"type": "Ready", "status": "False", "reason": "ScaleUpFailed", "message": message},
+            ],
+        )
+        hit = fs.check_capacity_buffer_not_ready(cb, now=self.NOW)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["namespace"], "inference")
+        self.assertEqual(hit["object"], "CapacityBuffer/gpu-buf")
+        self.assertEqual(hit["severity"], "critical")
+        self.assertIn("Ready=False (ScaleUpFailed): " + message, hit["excerpt"])
+
+    def test_ready_false_and_ready_for_provisioning_false_both_appear_at_critical(self):
+        cb = capacity_buffer(
+            "broken-buf",
+            conditions=[
+                {"type": "Ready", "status": "False", "reason": "NotReady", "message": "buffer not ready"},
+                {"type": "ReadyForProvisioning", "status": "False", "reason": "error", "message": "missing limits"},
+            ],
+        )
+        hit = fs.check_capacity_buffer_not_ready(cb, now=self.NOW)
+        self.assertEqual(hit["severity"], "critical")
+        self.assertIn("buffer not ready", hit["excerpt"])
+        self.assertIn("missing limits", hit["excerpt"])
+
+    def test_limited_by_quotas_true_with_zero_replicas_flags_critical(self):
+        message = "Buffer replicas capped at 0 by namespace ResourceQuota ns-quota"
+        cb = capacity_buffer(
+            "quota-zero-buf",
+            namespace="payments",
+            status_replicas=0,
+            conditions=[
+                {"type": "ReadyForProvisioning", "status": "True", "reason": "ok"},
+                {"type": "LimitedByQuotas", "status": "True", "reason": "QuotaExceeded", "message": message},
+                {"type": "Provisioning", "status": "False", "reason": "BufferIsEmpty", "message": "0 replicas"},
+            ],
+        )
+        hit = fs.check_capacity_buffer_not_ready(cb, now=self.NOW)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["namespace"], "payments")
+        self.assertEqual(hit["object"], "CapacityBuffer/quota-zero-buf")
+        self.assertEqual(hit["severity"], "critical")
+        self.assertIn("LimitedByQuotas=True (QuotaExceeded): " + message, hit["excerpt"])
+        self.assertIn("(status.replicas=0)", hit["excerpt"])
+
+    def test_limited_by_quotas_true_partial_or_absent_replicas_flags_major(self):
+        message = "Buffer replicas reduced from 5 to 2 by namespace ResourceQuota"
+        for status_replicas in (2, None):
+            cb = capacity_buffer(
+                "quota-partial-buf",
+                namespace="payments",
+                replicas=5,
+                status_replicas=status_replicas,
+                conditions=[
+                    {"type": "ReadyForProvisioning", "status": "True"},
+                    {"type": "LimitedByQuotas", "status": "True", "reason": "QuotaExceeded", "message": message},
+                    {"type": "Provisioning", "status": "True", "reason": "FakePodsInjected"},
+                ],
+            )
+            with self.subTest(status_replicas=status_replicas):
+                hit = fs.check_capacity_buffer_not_ready(cb, now=self.NOW)
+                self.assertIsNotNone(hit)
+                self.assertEqual(hit["severity"], "major")
+                self.assertIn("LimitedByQuotas=True (QuotaExceeded): " + message, hit["excerpt"])
+                if status_replicas is not None:
+                    self.assertIn(f"(status.replicas={status_replicas})", hit["excerpt"])
+                else:
+                    self.assertNotIn("status.replicas=", hit["excerpt"])
+
+    def test_provisioning_false_failure_reasons_flag_major(self):
+        for reason, message in (
+            ("FailedToMakeFakePods", "cannot construct fake pod from template"),
+            ("FailedToGetPodTemplate", 'PodTemplate "serving-buffer-template" not found'),
+        ):
+            cb = capacity_buffer(
+                "prov-fail-buf",
+                namespace="serving",
+                status_replicas=0,
+                conditions=[
+                    {"type": "ReadyForProvisioning", "status": "True"},
+                    {"type": "LimitedByQuotas", "status": "False"},
+                    {"type": "Provisioning", "status": "False", "reason": reason, "message": message},
+                ],
+            )
+            with self.subTest(reason=reason):
+                hit = fs.check_capacity_buffer_not_ready(cb, now=self.NOW)
+                self.assertIsNotNone(hit)
+                self.assertEqual(hit["severity"], "major")
+                self.assertIn(f"Provisioning=False ({reason}): {message}", hit["excerpt"])
+
+    def test_provisioning_false_buffer_is_empty_on_fixed_nonzero_spec_flags_major(self):
+        cb = capacity_buffer(
+            "fixed-empty-buf",
+            namespace="serving",
+            replicas=3,
+            status_replicas=0,
+            conditions=[
+                {"type": "ReadyForProvisioning", "status": "True"},
+                {"type": "LimitedByQuotas", "status": "False"},
+                {"type": "Provisioning", "status": "False", "reason": "BufferIsEmpty", "message": "buffer has 0 replicas"},
+            ],
+        )
+        hit = fs.check_capacity_buffer_not_ready(cb, now=self.NOW)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["severity"], "major")
+        self.assertIn("Provisioning=False (BufferIsEmpty): buffer has 0 replicas", hit["excerpt"])
+
+    def test_provisioning_false_benign_buffer_is_empty_is_clean(self):
+        zero_spec = capacity_buffer(
+            "scaled-zero-fixed",
+            replicas=0,
+            status_replicas=0,
+            conditions=[
+                {"type": "ReadyForProvisioning", "status": "True"},
+                {"type": "LimitedByQuotas", "status": "False"},
+                {"type": "Provisioning", "status": "False", "reason": "BufferIsEmpty", "message": "0 replicas"},
+            ],
+        )
+        dynamic_empty = capacity_buffer(
+            "scaled-zero-dynamic",
+            replicas=None,
+            pod_template_ref=None,
+            scalable_ref={"apiVersion": "apps/v1", "kind": "Deployment", "name": "serving-frontend"},
+            status_replicas=0,
+            conditions=[
+                {"type": "ReadyForProvisioning", "status": "True"},
+                {"type": "LimitedByQuotas", "status": "False"},
+                {"type": "Provisioning", "status": "False", "reason": "BufferIsEmpty", "message": "0 replicas"},
+            ],
+        )
+        dynamic_no_quota_cond = capacity_buffer(
+            "scaled-zero-dynamic-no-quota-cond",
+            replicas=None,
+            pod_template_ref=None,
+            scalable_ref={"apiVersion": "apps/v1", "kind": "Deployment", "name": "serving-frontend"},
+            status_replicas=0,
+            conditions=[
+                {"type": "ReadyForProvisioning", "status": "True"},
+                {"type": "Provisioning", "status": "False", "reason": "BufferIsEmpty"},
+            ],
+        )
+        for cb in (zero_spec, dynamic_empty, dynamic_no_quota_cond):
+            with self.subTest(name=cb["metadata"]["name"]):
+                self.assertIsNone(fs.check_capacity_buffer_not_ready(cb, now=self.NOW))
+
+    def test_ready_replicas_shortfall_past_grace_flags_critical_with_stable_excerpt(self):
+        # 15m01s = 901s past lastTransitionTime -> strictly past 900s grace window.
+        past_grace = (self.NOW - timedelta(seconds=fs.CAPACITY_BUFFER_PROVISIONING_GRACE_S + 1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cb = capacity_buffer(
+            "starved-buf",
+            namespace="payments",
+            status_replicas=3,
+            ready_replicas=1,
+            conditions=[
+                {"type": "ReadyForProvisioning", "status": "True", "reason": "ok"},
+                {"type": "LimitedByQuotas", "status": "False", "reason": "ok"},
+                {
+                    "type": "Provisioning",
+                    "status": "True",
+                    "reason": "FakePodsInjected",
+                    "message": "capacity buffer 3 fake pods triggered scale-up",
+                    "lastTransitionTime": past_grace,
+                },
+            ],
+        )
+        hit = fs.check_capacity_buffer_not_ready(cb, now=self.NOW)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["namespace"], "payments")
+        self.assertEqual(hit["object"], "CapacityBuffer/starved-buf")
+        self.assertEqual(hit["severity"], "critical")
+        self.assertIn("Provisioning=True (FakePodsInjected): capacity buffer 3 fake pods triggered scale-up", hit["excerpt"])
+        self.assertIn(f"since {past_grace} (past 15m grace)", hit["excerpt"])
+        self.assertIn("readyReplicas=1/3", hit["excerpt"])
+        # Stability invariant: running a day later against the unchanged object must
+        # emit the exact same excerpt so audit_report.carry_unchanged_findings holds.
+        hit_next_day = fs.check_capacity_buffer_not_ready(cb, now=self.NOW + timedelta(hours=24))
+        self.assertIsNotNone(hit_next_day)
+        self.assertEqual(hit_next_day["excerpt"], hit["excerpt"])
+
+    def test_ready_replicas_shortfall_within_grace_window_is_not_flagged(self):
+        for age_s in (0, 60, fs.CAPACITY_BUFFER_PROVISIONING_GRACE_S - 1, fs.CAPACITY_BUFFER_PROVISIONING_GRACE_S):
+            ts = (self.NOW - timedelta(seconds=age_s)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            cb = capacity_buffer(
+                "fresh-buf",
+                status_replicas=3,
+                ready_replicas=0,
+                conditions=[
+                    {"type": "ReadyForProvisioning", "status": "True"},
+                    {"type": "Provisioning", "status": "True", "reason": "FakePodsInjected", "lastTransitionTime": ts},
+                ],
+            )
+            with self.subTest(age_s=age_s):
+                self.assertIsNone(fs.check_capacity_buffer_not_ready(cb, now=self.NOW))
+
+    def test_ready_replicas_met_or_non_int_or_ready_true_is_healthy(self):
+        old_ts = (self.NOW - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cases = [
+            capacity_buffer(
+                "fully-ready-replicas",
+                status_replicas=3,
+                ready_replicas=3,
+                conditions=[
+                    {"type": "ReadyForProvisioning", "status": "True"},
+                    {"type": "Provisioning", "status": "True", "reason": "FakePodsInjected", "lastTransitionTime": old_ts},
+                ],
+            ),
+            capacity_buffer(
+                "explicit-ready-true",
+                status_replicas=3,
+                ready_replicas=0,
+                conditions=[
+                    {"type": "ReadyForProvisioning", "status": "True"},
+                    {"type": "Provisioning", "status": "True", "reason": "FakePodsInjected", "lastTransitionTime": old_ts},
+                    {"type": "Ready", "status": "True", "reason": "Ready"},
+                ],
+            ),
+            capacity_buffer(
+                "bool-ready-replicas-ignored",
+                status_replicas=3,
+                ready_replicas=False,
+                conditions=[
+                    {"type": "Provisioning", "status": "True", "reason": "FakePodsInjected", "lastTransitionTime": old_ts},
+                ],
+            ),
+            capacity_buffer(
+                "string-ready-replicas-ignored",
+                status_replicas=3,
+                ready_replicas="1",
+                conditions=[
+                    {"type": "Provisioning", "status": "True", "reason": "FakePodsInjected", "lastTransitionTime": old_ts},
+                ],
+            ),
+        ]
+        for cb in cases:
+            with self.subTest(name=cb["metadata"]["name"]):
+                self.assertIsNone(fs.check_capacity_buffer_not_ready(cb, now=self.NOW))
+
+    def test_nanosecond_and_offset_timestamps_parse_cleanly(self):
+        for ts in ("2026-10-14T11:30:00.123456789Z", "2026-10-14T13:30:00+02:00"):
+            cb = capacity_buffer(
+                "ts-buf",
+                status_replicas=3,
+                ready_replicas=0,
+                conditions=[
+                    {"type": "Provisioning", "status": "True", "reason": "FakePodsInjected", "lastTransitionTime": ts},
+                ],
+            )
+            with self.subTest(ts=ts):
+                hit = fs.check_capacity_buffer_not_ready(cb, now=self.NOW)
+                self.assertIsNotNone(hit)
+                self.assertEqual(hit["severity"], "critical")
+
+    def test_missing_or_unparseable_transition_time_or_empty_status_is_not_flagged(self):
+        for cb in (
+            capacity_buffer("no-status", conditions=None),
+            capacity_buffer("empty-conds", conditions=[]),
+            capacity_buffer("no-ts", status_replicas=3, ready_replicas=0, conditions=[{"type": "Provisioning", "status": "True"}]),
+            capacity_buffer("bad-ts", status_replicas=3, ready_replicas=0, conditions=[{"type": "Provisioning", "status": "True", "lastTransitionTime": "not-a-time"}]),
+        ):
+            with self.subTest(name=cb["metadata"]["name"]):
+                self.assertIsNone(fs.check_capacity_buffer_not_ready(cb, now=self.NOW))
+
+    def test_scalable_ref_context_is_included(self):
+        cb = capacity_buffer(
+            "dyn-buf",
+            pod_template_ref=None,
+            scalable_ref={"apiVersion": "apps/v1", "kind": "Deployment", "name": "serving-frontend"},
+            replicas=None,
+            conditions=[{"type": "ReadyForProvisioning", "status": "False", "reason": "error", "message": "bad ref"}],
+        )
+        hit = fs.check_capacity_buffer_not_ready(cb, now=self.NOW)
+        self.assertIn("scalableRef=Deployment/serving-frontend", hit["excerpt"])
+
+    def test_the_procedure_carries_the_collector_s_impact_sentence(self):
+        sop = Path(__file__).resolve().parents[3] / "governance" / "stockout_prevention_sop.md"
+        section = sop.read_text().split(f"(`{fs.CAPACITY_BUFFER_CHECK}`)")[1]
+        impact_line = next(line for line in section.splitlines() if line.startswith("- **Impact:**"))
+        self.assertIn(fs.IMPACT[fs.CAPACITY_BUFFER_CHECK], impact_line)
+
+
+class CapacityBufferCollectTest(unittest.TestCase):
+    CLUSTER = CollectClusterTest.CLUSTER
+    AUTOPILOT_NODE_POOLS_ERROR = CollectClusterTest.AUTOPILOT_NODE_POOLS_ERROR
+    run_with = CollectClusterTest.run_with
+    SLUG = fs.CAPACITY_BUFFER_CHECK
+
+    def test_served_crd_with_failing_buffers_records_command_and_candidates(self):
+        bad_config = capacity_buffer(
+            "bad-template",
+            namespace="team-a",
+            conditions=[
+                {
+                    "type": "ReadyForProvisioning",
+                    "status": "False",
+                    "reason": "error",
+                    "message": "Buffer not ready for provisioning: missing podTemplateRef",
+                }
+            ],
+        )
+        quota_blocked = capacity_buffer(
+            "quota-blocked",
+            namespace="team-b",
+            status_replicas=0,
+            conditions=[
+                {"type": "ReadyForProvisioning", "status": "True"},
+                {"type": "LimitedByQuotas", "status": "True", "reason": "QuotaExceeded", "message": "capped at 0"},
+                {"type": "Provisioning", "status": "False", "reason": "BufferIsEmpty"},
+            ],
+        )
+        prov_failed = capacity_buffer(
+            "fake-pods-failed",
+            namespace="team-c",
+            conditions=[
+                {"type": "ReadyForProvisioning", "status": "True"},
+                {"type": "LimitedByQuotas", "status": "False"},
+                {"type": "Provisioning", "status": "False", "reason": "FailedToMakeFakePods", "message": "pod template error"},
+            ],
+        )
+        shortfall = capacity_buffer(
+            "starved-headroom",
+            namespace="team-d",
+            status_replicas=3,
+            ready_replicas=0,
+            conditions=[
+                {"type": "ReadyForProvisioning", "status": "True"},
+                {"type": "LimitedByQuotas", "status": "False"},
+                {
+                    "type": "Provisioning",
+                    "status": "True",
+                    "reason": "FakePodsInjected",
+                    "lastTransitionTime": "2020-01-01T00:00:00Z",
+                },
+            ],
+        )
+        healthy_v1beta1 = capacity_buffer(
+            "healthy-v1beta1-buf",
+            namespace="team-a",
+            status_replicas=3,
+            conditions=[
+                {"type": "ReadyForProvisioning", "status": "True"},
+                {"type": "LimitedByQuotas", "status": "False"},
+                {
+                    "type": "Provisioning",
+                    "status": "True",
+                    "reason": "FakePodsInjected",
+                    "lastTransitionTime": "2020-01-01T00:00:00Z",
+                },
+            ],
+        )
+        benign_dynamic_empty = capacity_buffer(
+            "idle-dynamic-buf",
+            namespace="team-a",
+            replicas=None,
+            pod_template_ref=None,
+            scalable_ref={"apiVersion": "apps/v1", "kind": "Deployment", "name": "api"},
+            status_replicas=0,
+            conditions=[
+                {"type": "ReadyForProvisioning", "status": "True"},
+                {"type": "LimitedByQuotas", "status": "False"},
+                {"type": "Provisioning", "status": "False", "reason": "BufferIsEmpty"},
+            ],
+        )
+        entry = self.run_with(
+            capacity_buffers=[bad_config, quota_blocked, prov_failed, shortfall, healthy_v1beta1, benign_dynamic_empty]
+        )
+        self.assertEqual(entry["outcome"], "collected")
+        cb_cmds = [c for c in entry["commands"] if c["check"] == self.SLUG]
+        self.assertEqual(len(cb_cmds), 1)
+        self.assertIn(f"kubectl get {fs.CAPACITY_BUFFER_RESOURCE} -A {fs.KUBECTL_CHUNK_SIZE_ARG} -o json", cb_cmds[0]["command"])
+        filed = {c["object"]: c for c in entry["candidates"] if c["check"] == self.SLUG}
+        self.assertEqual(
+            set(filed),
+            {
+                "CapacityBuffer/bad-template",
+                "CapacityBuffer/quota-blocked",
+                "CapacityBuffer/fake-pods-failed",
+                "CapacityBuffer/starved-headroom",
+            },
+        )
+        self.assertEqual((filed["CapacityBuffer/bad-template"]["namespace"], filed["CapacityBuffer/bad-template"]["severity"]), ("team-a", "major"))
+        self.assertEqual((filed["CapacityBuffer/quota-blocked"]["namespace"], filed["CapacityBuffer/quota-blocked"]["severity"]), ("team-b", "critical"))
+        self.assertEqual((filed["CapacityBuffer/fake-pods-failed"]["namespace"], filed["CapacityBuffer/fake-pods-failed"]["severity"]), ("team-c", "major"))
+        self.assertEqual((filed["CapacityBuffer/starved-headroom"]["namespace"], filed["CapacityBuffer/starved-headroom"]["severity"]), ("team-d", "critical"))
+        for candidate in filed.values():
+            self.assertEqual(candidate["command"], cb_cmds[0]["command"])
+
+    def test_served_crd_with_no_buffers_records_check_as_run(self):
+        entry = self.run_with(capacity_buffers=[])
+        self.assertEqual(entry["outcome"], "collected")
+        self.assertIn(self.SLUG, {c["check"] for c in entry["commands"]})
+        self.assertNotIn(self.SLUG, {e["check"] for e in entry.get("checks_not_applicable", [])})
+        self.assertNotIn(self.SLUG, {e["check"] for e in entry.get("checks_unevaluated", [])})
+
+    def test_standard_exclusions_apply_while_dynamic_buffers_are_checked(self):
+        cond = [{"type": "Ready", "status": "False", "reason": "Failed", "message": "stockout"}]
+        excluded = [
+            capacity_buffer("sys-buf", namespace="kube-system", conditions=cond),
+            capacity_buffer("addon-buf", labels={fs.ADDON_MANAGER_LABEL: "Reconcile"}, conditions=cond),
+            capacity_buffer("owned-buf", owner_references=[{"kind": "App", "name": "x"}], conditions=cond),
+            capacity_buffer("optout-buf", labels={fs.OPT_OUT_LABEL: fs.OPT_OUT_VALUE}, conditions=cond),
+            capacity_buffer("zero-buf", replicas=0, conditions=cond),
+        ]
+        dynamic = capacity_buffer(
+            "dynamic-buf",
+            namespace="prod",
+            replicas=None,
+            scalable_ref={"apiVersion": "apps/v1", "kind": "Deployment", "name": "api"},
+            conditions=cond,
+        )
+        entry = self.run_with(capacity_buffers=[*excluded, dynamic])
+        filed = [c["object"] for c in entry["candidates"] if c["check"] == self.SLUG]
+        self.assertEqual(filed, ["CapacityBuffer/dynamic-buf"])
+
+    def test_unserved_crd_maps_to_checks_not_applicable_without_failing_dump_gate(self):
+        for stderr in (
+            'error: the server doesn\'t have a resource type "capacitybuffers"',
+            'no matches for kind "CapacityBuffer" in version "autoscaling.x-k8s.io/v1beta1"',
+        ):
+            with self.subTest(stderr=stderr):
+                entry = self.run_with(capacity_buffers_rc=1, capacity_buffers_stderr=stderr)
+                self.assertEqual(entry["outcome"], "collected")
+                [reason] = [e["reason"] for e in entry.get("checks_not_applicable", []) if e["check"] == self.SLUG]
+                self.assertEqual(reason, fs.CAPACITY_BUFFER_NOT_APPLICABLE_REASON)
+                self.assertNotIn(self.SLUG, {c["check"] for c in entry["commands"]})
+                self.assertNotIn(self.SLUG, {e["check"] for e in entry.get("checks_unevaluated", [])})
+                # Other stockout checks still evaluated cleanly.
+                self.assertIn("ccc-missing-fallbacks", {c["check"] for c in entry["commands"]})
+
+    def test_read_failures_and_bad_json_map_to_checks_unevaluated(self):
+        cases = [
+            {"capacity_buffers_rc": 1, "capacity_buffers_stderr": "Error from server (Forbidden): cannot list resource"},
+            {"capacity_buffers_rc": fs.TIMEOUT_RC, "capacity_buffers_stderr": "the server doesn't have a resource type (timed out)"},
+            {"capacity_buffers_rc": 0, "capacity_buffers_stdout": ""},
+            {"capacity_buffers_rc": 0, "capacity_buffers_stdout": "{}"},
+            {"capacity_buffers_rc": 0, "capacity_buffers_stdout": "{truncated"},
+        ]
+        for kwargs in cases:
+            with self.subTest(kwargs=kwargs):
+                entry = self.run_with(**kwargs)
+                self.assertEqual(entry["outcome"], "collected")
+                [reason] = [e["reason"] for e in entry.get("checks_unevaluated", []) if e["check"] == self.SLUG]
+                self.assertIn(fs.CAPACITY_BUFFER_RESOURCE, reason)
+                self.assertIn(self.SLUG, entry.get("limitations", ""))
+                self.assertNotIn(self.SLUG, {c["check"] for c in entry["commands"]})
+                self.assertNotIn(self.SLUG, {e["check"] for e in entry.get("checks_not_applicable", [])})
+
+    def test_typed_list_items_without_per_item_kind_are_evaluated(self):
+        item = capacity_buffer(
+            "typed-list-buf",
+            namespace="serving",
+            conditions=[{"type": "Ready", "status": "False", "reason": "InsufficientCapacity", "message": "zone out of stock"}],
+        )
+        del item["kind"]
+        other_kind = {
+            "kind": "ConfigMap",
+            "metadata": {"name": "not-a-buffer", "namespace": "serving"},
+            "status": {"conditions": [{"type": "Ready", "status": "False"}]},
+        }
+        entry = self.run_with(capacity_buffers=[item, other_kind])
+        filed = [c["object"] for c in entry["candidates"] if c["check"] == self.SLUG]
+        self.assertEqual(filed, ["CapacityBuffer/typed-list-buf"])
+
+    def test_command_stays_under_published_command_cap(self):
+        with patch.object(fs, "KUBECONFIG_DIR", PLATFORM_PROFILE_KUBECONFIG_DIR):
+            kubeconfig = fs.kubeconfig_path(LONGEST_PROJECT, LONGEST_CLUSTER, LONGEST_LOCATION)
+        cb_argv = ["kubectl", "get", fs.CAPACITY_BUFFER_RESOURCE, "-A", fs.KUBECTL_CHUNK_SIZE_ARG, "-o", "json"]
+        text = f"KUBECONFIG={kubeconfig} {shlex.join(cb_argv)}"
+        self.assertLessEqual(len(text), audit_report.MAX_COMMAND_CHARS, len(text))
+        self.assertEqual(text, audit_report.validate_check_command(text, "clusters[0]", self.SLUG))
+
+
+class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
+    """DR regional machine-family availability & quota parity pre-check (§3.7)."""
+
+    FIXTURE_PATH = Path(__file__).resolve().parent / "testdata" / "dr_region_capacity_gap.json"
+
+    def _cluster(self, name: str, location: str, pools: list[dict], *, project: str = "acme", labels: dict | None = None, annotations: dict | None = None) -> dict:
+        cluster = {"name": name, "project": project, "location": location, "nodePools": pools}
+        if labels is not None:
+            cluster["resourceLabels"] = labels
+        if annotations is not None:
+            cluster["annotations"] = annotations
+        return cluster
+
+    def test_missing_machine_family_flags_capacity_with_compatibility_and_staging_advice(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [{"name": "n2d-pool", "currentNodeCount": 12, "config": {"machineType": "n2d-standard-8"}}],
+        )
+        dr_types = [
+            {"name": "n4-standard-8", "zone": "europe-west9-a"},
+            {"name": "c3-standard-8", "zone": "europe-west9-b"},
+        ]
+        dr_quotas = [{"metric": "CPUS", "limit": 500.0, "usage": 40.0}]
+        findings = fs.check_dr_region_capacity_gap(primary, "europe-west9", dr_types, dr_quotas)
+        self.assertEqual(len(findings), 1)
+        hit = findings[0]
+        self.assertEqual(hit["cause"], fs.DR_CAUSE_CAPACITY)
+        self.assertEqual(hit["severity"], fs.DR_SEVERITY_CRITICAL)
+        self.assertEqual(hit["object"], "NodePool/n2d-pool")
+        self.assertEqual(hit["recommended_alternatives"], ["n4", "c3"])
+        self.assertEqual(hit["compatibility_checks"], list(fs.DR_COMPATIBILITY_CHECKS))
+        self.assertEqual(len(hit["compatibility_checks"]), 5)
+        self.assertIn("staging", hit["staging_test"].lower())
+        self.assertIn("not offered in europe-west9", hit["excerpt"])
+
+    def test_missing_exact_machine_type_within_offered_family_flags_capacity(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [{"name": "large-n4", "currentNodeCount": 2, "config": {"machineType": "n4-standard-80"}}],
+        )
+        dr_types = [{"name": "n4-standard-8", "zone": "europe-west9-a"}]
+        dr_quotas = [{"metric": "CPUS", "limit": 500.0, "usage": 0.0}]
+        findings = fs.check_dr_region_capacity_gap(primary, "europe-west9", dr_types, dr_quotas)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["cause"], fs.DR_CAUSE_CAPACITY)
+        self.assertIn("machine type n4-standard-80 is not offered", findings[0]["excerpt"])
+
+    def test_custom_machine_type_checks_family_availability(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [{"name": "custom-pool", "currentNodeCount": 4, "config": {"machineType": "n2-custom-8-32768"}}],
+        )
+        dr_types = [{"name": "n2-standard-8", "zone": "us-east4-a"}]
+        dr_quotas = [{"metric": "CPUS", "limit": 200.0, "usage": 0.0}, {"metric": "N2_CPUS", "limit": 64.0, "usage": 0.0}]
+        self.assertEqual(fs.check_dr_region_capacity_gap(primary, "us-east4", dr_types, dr_quotas), [])
+
+    def test_gpu_quota_shortfall_flags_quota_and_filters_unavailable_alternatives(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [
+                {
+                    "name": "gpu-l4-pool",
+                    "currentNodeCount": 4,
+                    "config": {
+                        "machineType": "g2-standard-4",
+                        "accelerators": [{"acceleratorType": "nvidia-l4", "acceleratorCount": "1"}],
+                    },
+                }
+            ],
+        )
+        dr_types = [{"name": "g2-standard-4", "zone": "europe-west9-a"}]
+        dr_quotas = [
+            {"metric": "CPUS", "limit": 200.0, "usage": 20.0},
+            {"metric": "NVIDIA_L4_GPUS", "limit": 2.0, "usage": 0.0},
+        ]
+        findings = fs.check_dr_region_capacity_gap(primary, "europe-west9", dr_types, dr_quotas)
+        self.assertEqual(len(findings), 1)
+        hit = findings[0]
+        self.assertEqual(hit["cause"], fs.DR_CAUSE_QUOTA)
+        self.assertEqual(hit["severity"], fs.DR_SEVERITY_MAJOR)
+        self.assertEqual(hit["recommended_alternatives"], [])
+        self.assertEqual(hit["quota_shortfalls"][0]["metric"], "NVIDIA_L4_GPUS")
+        self.assertEqual(hit["quota_shortfalls"][0]["needed"], 4.0)
+        self.assertEqual(hit["quota_shortfalls"][0]["headroom"], 2.0)
+
+    def test_zero_family_quota_and_missing_family_flags_both_causes_critical(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [{"name": "n2d-pool", "currentNodeCount": 6, "config": {"machineType": "n2d-standard-8"}}],
+        )
+        dr_types = [{"name": "n4-standard-8", "zone": "europe-west9-a"}]
+        dr_quotas = [
+            {"metric": "CPUS", "limit": 200.0, "usage": 0.0},
+            {"metric": "N2D_CPUS", "limit": 0.0, "usage": 0.0},
+        ]
+        findings = fs.check_dr_region_capacity_gap(primary, "europe-west9", dr_types, dr_quotas)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["cause"], fs.DR_CAUSE_CAPACITY_AND_QUOTA)
+        self.assertEqual(findings[0]["severity"], fs.DR_SEVERITY_CRITICAL)
+        self.assertEqual(findings[0]["quota_shortfalls"][0]["metric"], "N2D_CPUS")
+
+    def test_aggregate_regional_quota_breach_across_multiple_pools(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [
+                {"name": "pool-a", "currentNodeCount": 10, "config": {"machineType": "n4-standard-8"}},
+                {"name": "pool-b", "currentNodeCount": 10, "config": {"machineType": "n4-standard-8"}},
+            ],
+        )
+        dr_types = [{"name": "n4-standard-8", "zone": "us-east4-a"}]
+        # Each pool needs 80 vCPU (fits under 100), but combined 160 > 100 on N4_CPUS.
+        dr_quotas = [{"metric": "N4_CPUS", "limit": 120.0, "usage": 20.0}]
+        findings = fs.check_dr_region_capacity_gap(primary, "us-east4", dr_types, dr_quotas)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["object"], "Quota/us-east4:N4_CPUS")
+        self.assertEqual(findings[0]["cause"], fs.DR_CAUSE_QUOTA)
+        self.assertIn("pool-a, pool-b", findings[0]["excerpt"])
+        self.assertIn("combined needed 160", findings[0]["excerpt"])
+
+    def test_matching_region_and_sufficient_dr_region_produce_zero_findings(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [{"name": "web-pool", "currentNodeCount": 4, "config": {"machineType": "n4-standard-4"}}],
+        )
+        dr_types = [{"name": "n4-standard-4", "zone": "us-east4-a"}]
+        dr_quotas = [
+            {"metric": "CPUS", "limit": 200.0, "usage": 20.0},
+            {"metric": "N4_CPUS", "limit": 64.0, "usage": 16.0},
+        ]
+        # Same region produces no finding even with empty machine_types/quotas.
+        self.assertEqual(fs.check_dr_region_capacity_gap(primary, "us-central1", [], []), [])
+        # Distinct DR region with matching shape and headroom produces no finding.
+        self.assertEqual(fs.check_dr_region_capacity_gap(primary, "us-east4", dr_types, dr_quotas), [])
+
+    def test_existing_dr_standby_nodes_offset_additional_scaleup_quota(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [{"name": "app-pool", "currentNodeCount": 10, "config": {"machineType": "n4-standard-8"}}],
+        )
+        dr = self._cluster(
+            "prod-dr",
+            "us-east4",
+            [{"name": "app-pool", "currentNodeCount": 6, "config": {"machineType": "n4-standard-8"}}],
+        )
+        dr_types = [{"name": "n4-standard-8", "zone": "us-east4-a"}]
+        # Additional demand is (10 - 6) * 8 = 32 vCPU; N4_CPUS headroom is 40 vCPU -> fits!
+        dr_quotas = [{"metric": "N4_CPUS", "limit": 88.0, "usage": 48.0}]
+        self.assertEqual(fs.check_dr_region_capacity_gap(primary, "us-east4", dr_types, dr_quotas, dr_cluster=dr), [])
+        # Without the 6 standby nodes, 80 vCPU > 40 headroom breaches N4_CPUS.
+        without_dr = fs.check_dr_region_capacity_gap(primary, "us-east4", dr_types, dr_quotas)
+        self.assertEqual(len(without_dr), 1)
+        self.assertEqual(without_dr[0]["quota_shortfalls"][0]["metric"], "N4_CPUS")
+
+    def test_non_production_exempt_and_zero_node_pools_are_skipped(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [
+                {"name": "staging-n2d", "currentNodeCount": 8, "config": {"machineType": "n2d-standard-8"}},
+                {
+                    "name": "exempt-n2d",
+                    "currentNodeCount": 8,
+                    "config": {"machineType": "n2d-standard-8", "labels": {fs.OPT_OUT_LABEL: fs.OPT_OUT_VALUE}},
+                },
+                {"name": "idle-n2d", "currentNodeCount": 0, "config": {"machineType": "n2d-standard-8"}},
+            ],
+        )
+        self.assertEqual(fs.check_dr_region_capacity_gap(primary, "europe-west9", [], []), [])
+
+    def test_resolve_dr_pairs_from_labels_annotations_knowledge_and_cli(self):
+        primary = self._cluster(
+            "prod-a",
+            "us-central1",
+            [],
+            labels={"dr-role": "primary", "dr-pair": "core"},
+            annotations={"kubeagents.x-k8s.io/dr-region": "us-west1"},
+        )
+        secondary = self._cluster(
+            "dr-b",
+            "us-east4",
+            [],
+            labels={"dr-role": "dr", "dr-pair": "core"},
+        )
+        with TemporaryDirectory() as tmp:
+            note = Path(tmp) / "dr-topology.md"
+            note.write_text(
+                "---\n"
+                "dr_pairs:\n"
+                "  - primary_cluster: prod-a\n"
+                "    dr_region: europe-west4\n"
+                "---\n"
+                "Declared DR topology.\n",
+                encoding="utf-8",
+            )
+            bad_note = Path(tmp) / "malformed.md"
+            bad_note.write_text("---\n: [unclosed\n---\n", encoding="utf-8")
+            knowledge_pairs = fs.parse_knowledge_dr_pairs(tmp)
+
+        self.assertEqual(len(knowledge_pairs), 1)
+        pairs = fs.resolve_dr_pairs(
+            [primary, secondary],
+            dr_region="europe-west9",
+            primary_region="us-central1",
+            knowledge_pairs=knowledge_pairs,
+        )
+        target_regions = {p["dr_region"] for p in pairs}
+        self.assertEqual(target_regions, {"europe-west9", "us-west1", "us-east4", "europe-west4"})
+        # Single-region clusters without DR metadata produce no pairs by default.
+        bare = self._cluster("plain", "us-central1", [])
+        self.assertEqual(fs.resolve_dr_pairs([bare]), [])
+
+    def test_collect_dr_region_parity_live_reads_cache_and_degrade_on_errors(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [{"name": "n2d-pool", "currentNodeCount": 4, "config": {"machineType": "n2d-standard-8"}}],
+        )
+        issued: list[list[str]] = []
+
+        def fake_run(argv: list[str], **_kwargs):
+            issued.append(argv)
+            if argv[:4] == list(fs.DR_MACHINE_TYPES_ARGV):
+                return run_of(1, "", "PERMISSION_DENIED: compute.machineTypes.list denied")
+            if argv[:4] == list(fs.DR_REGIONS_DESCRIBE_ARGV):
+                return run_of(0, json.dumps({"quotas": [{"metric": "N2D_CPUS", "limit": 16.0, "usage": 0.0}]}))
+            return run_of(1, "", f"unexpected: {argv}")
+
+        report = fs.collect_dr_region_parity(clusters=[primary], dr_region="europe-west9", run=fake_run)
+        self.assertEqual(len(issued), 2)
+        # Machine-types failed -> recorded in unevaluated, NO false capacity finding;
+        # quota read succeeded -> real quota gap (32 > 16) IS still reported.
+        self.assertEqual(len(report["unevaluated"]), 1)
+        self.assertIn("machine-type availability", report["unevaluated"][0]["reason"])
+        self.assertEqual(len(report["findings"]), 1)
+        self.assertEqual(report["findings"][0]["cause"], fs.DR_CAUSE_QUOTA)
+
+    def test_dr_gcloud_commands_are_admitted_by_command_policy(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+        import command_policy  # noqa: PLC0415
+
+        for argv in (
+            fs._dr_machine_types_argv("acme-prod", "europe-west9"),
+            fs._dr_regions_describe_argv("acme-prod", "europe-west9"),
+        ):
+            decision = command_policy.evaluate(argv)
+            self.assertTrue(decision.allowed, f"{argv} rejected: {decision}")
+
+    def test_fixture_cli_flags_gaps_and_clean_matching_pair(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fs.main(["--fixture-file", str(self.FIXTURE_PATH)])
+        self.assertEqual(rc, 0)
+        report = json.loads(buf.getvalue())
+        self.assertEqual(report["note"], fs.DR_QUOTA_CAPACITY_SEPARATION_NOTE)
+        counts = {p["primary_cluster"]: p["findings_count"] for p in report["pairs_evaluated"]}
+        self.assertEqual(counts, {"prod-primary": 2, "matching-primary": 0})
+        by_pool = {f["node_pool"]: f for f in report["findings"]}
+        self.assertEqual(by_pool["compute-n2d-pool"]["cause"], fs.DR_CAUSE_CAPACITY)
+        self.assertEqual(by_pool["compute-n2d-pool"]["recommended_alternatives"], ["n4", "c3"])
+        self.assertEqual(by_pool["gpu-l4-pool"]["cause"], fs.DR_CAUSE_QUOTA)
+        self.assertNotIn("general-e2-pool", by_pool)
+
+    def test_fixture_cli_exits_nonzero_on_missing_file(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = fs.main(["--fixture-file", "/nonexistent/dr-fixture.json"])
+        self.assertEqual(rc, 1)
+        self.assertIn("error", json.loads(buf.getvalue()))
+
+    def test_collect_fleet_attaches_dr_parity_only_when_explicitly_enabled(self):
+        dr_gcloud_calls: list[list[str]] = []
+
+        def make_run(cluster_labels: dict):
+            cluster_item = {
+                "name": "prod-primary",
+                "location": "us-central1",
+                "locations": ["us-central1-a", "us-central1-b"],
+                "status": "RUNNING",
+                "currentMasterVersion": "1.35.8-gke.1000",
+                "autopilot": {"enabled": False},
+                "autoscaling": {"enableNodeAutoprovisioning": False},
+                "resourceLabels": cluster_labels,
+                "nodePools": [
+                    {
+                        "name": "n2d-pool",
+                        "locations": ["us-central1-a", "us-central1-b"],
+                        "initialNodeCount": 4,
+                        "config": {"machineType": "n2d-standard-8"},
+                    }
+                ],
+            }
+
+            def fake_run(argv: list[str], **_kwargs):
+                cmd = " ".join(argv)
+                if argv[:4] == ["gcloud", "container", "clusters", "list"]:
+                    return run_of(0, json.dumps([cluster_item]))
+                if argv[:4] == ["gcloud", "container", "clusters", "get-credentials"]:
+                    return run_of(0, "")
+                if argv[:3] == ["kubectl", "get", fs.COMPUTECLASS_KIND]:
+                    return run_of(0, json.dumps({"items": []}))
+                if argv[:2] == ["kubectl", "get"] and "--raw" in argv:
+                    raw_path = argv[argv.index("--raw") + 1]
+                    if "/nodes" in raw_path:
+                        nodes = [
+                            {"kind": "Node", "metadata": {"name": f"n-{i}", "labels": {fs.NODEPOOL_LABEL: "n2d-pool"}}}
+                            for i in range(6)
+                        ]
+                        return run_of(0, json.dumps({"metadata": {}, "items": nodes}))
+                    return run_of(0, json.dumps({"metadata": {}, "items": []}))
+                if argv[:3] == ["kubectl", "get", fs.CAPACITY_BUFFER_RESOURCE]:
+                    return run_of(0, json.dumps({"items": []}))
+                if argv[:3] == ["gcloud", "logging", "read"]:
+                    return run_of(0, "[]")
+                if argv[:4] == ["gcloud", "compute", "reservations", "list"]:
+                    return run_of(0, "[]")
+                if argv[:4] == list(fs.DR_MACHINE_TYPES_ARGV):
+                    dr_gcloud_calls.append(list(argv))
+                    return run_of(0, json.dumps([{"name": "n4-standard-8", "zone": "europe-west9-a"}]))
+                if argv[:4] == list(fs.DR_REGIONS_DESCRIBE_ARGV):
+                    if "europe-west9" in argv:
+                        dr_gcloud_calls.append(list(argv))
+                    return run_of(0, json.dumps({"quotas": [{"metric": "CPUS", "limit": 200.0, "usage": 10.0}]}))
+                return run_of(1, "", f"unexpected: {cmd}")
+
+            return fake_run
+
+        with TemporaryDirectory() as tmp, patch.object(fs, "KUBECONFIG_DIR", Path(tmp)), patch.object(fs, "paged_dump", _shared_run_tests.cr.paged_dump):
+            unpaired = fs.collect_fleet("acme", run=make_run({}))
+            self.assertNotIn(fs.DR_PARITY_REPORT_KEY, unpaired)
+            self.assertNotIn(fs.DR_CLUSTER_SNAPSHOT_KEY, json.dumps(unpaired))
+
+            # Unattended daily audit path: cluster dr-* labels alone must NOT activate
+            # DR parity when neither --dr-region nor --knowledge-dir is passed.
+            dr_gcloud_calls.clear()
+            labelled_without_flag = fs.collect_fleet(
+                "acme",
+                run=make_run({"dr-region": "europe-west9", "dr-role": "primary", "dr-pair": "payments"}),
+            )
+            self.assertNotIn(fs.DR_PARITY_REPORT_KEY, labelled_without_flag)
+            self.assertNotIn(fs.DR_CLUSTER_SNAPSHOT_KEY, json.dumps(labelled_without_flag))
+            self.assertEqual(dr_gcloud_calls, [])
+
+            # Explicit --dr-region activates DR parity cleanly.
+            dr_gcloud_calls.clear()
+            paired = fs.collect_fleet(
+                "acme",
+                run=make_run({"dr-region": "europe-west9"}),
+                dr_region="europe-west9",
+            )
+            self.assertIn(fs.DR_PARITY_REPORT_KEY, paired)
+            self.assertNotIn(fs.DR_CLUSTER_SNAPSHOT_KEY, json.dumps(paired))
+            parity = paired[fs.DR_PARITY_REPORT_KEY]
+            self.assertEqual(len(parity["findings"]), 1)
+            # Uses the 6 live nodes read from `kubectl get --raw /api/v1/nodes`, not initialNodeCount 4.
+            self.assertEqual(parity["findings"][0]["primary_node_count"], 6)
+            self.assertEqual(parity["findings"][0]["cause"], fs.DR_CAUSE_CAPACITY)
+            self.assertEqual(parity["findings"][0]["recommended_alternatives"], ["n4"])
+            self.assertTrue(dr_gcloud_calls)
+
+            # Explicit --knowledge-dir also activates DR parity cleanly.
+            knowledge_dir = Path(tmp) / "knowledge"
+            knowledge_dir.mkdir()
+            (knowledge_dir / "dr.md").write_text(
+                "---\ndr_pairs:\n  - primary_cluster: prod-primary\n    dr_region: europe-west9\n---\n",
+                encoding="utf-8",
+            )
+            dr_gcloud_calls.clear()
+            paired_knowledge = fs.collect_fleet(
+                "acme",
+                run=make_run({}),
+                knowledge_dir=knowledge_dir,
+            )
+            self.assertIn(fs.DR_PARITY_REPORT_KEY, paired_knowledge)
+            self.assertEqual(len(paired_knowledge[fs.DR_PARITY_REPORT_KEY]["findings"]), 1)
+            self.assertTrue(dr_gcloud_calls)
+
+    def test_authoritative_live_node_counts_treat_absent_pool_as_zero(self):
+        pool = {"name": "scaled-to-zero", "initialNodeCount": 5, "config": {"machineType": "n2d-standard-8"}}
+        # Authoritative live map omits scaled-to-zero pool -> 0 nodes, not initialNodeCount 5.
+        self.assertEqual(fs._dr_pool_node_count(pool, {}), 0)
+        self.assertEqual(fs._dr_pool_node_count(pool, {"other-pool": 3}), 0)
+        # Without live counts, falls back to initialNodeCount.
+        self.assertEqual(fs._dr_pool_node_count(pool, None), 5)
+        primary = self._cluster("prod-primary", "us-central1", [pool])
+        self.assertEqual(
+            fs.check_dr_region_capacity_gap(primary, "europe-west9", [], [], live_node_counts={}),
+            [],
+        )
+
+    def test_resolve_dr_pairs_isolates_zonal_names_projects_and_prefers_paired_cluster(self):
+        zonal_a = self._cluster("prod", "us-central1-a", [], project="proj-a", labels={"dr-region": "us-east4", "dr-cluster": "standby"})
+        zonal_b = self._cluster("prod", "us-central1-b", [], project="proj-a", labels={"dr-region": "us-east4"})
+        standby_a = self._cluster("standby", "us-east4", [], project="proj-a")
+        standby_b = self._cluster("standby", "europe-west4", [], project="proj-b")
+        cross_primary = self._cluster(
+            "cross",
+            "us-central1",
+            [],
+            project="proj-a",
+            annotations={"kubeagents.x-k8s.io/dr-cluster": "proj-b/europe-west4/standby"},
+        )
+        pairs = fs.resolve_dr_pairs([zonal_a, zonal_b, standby_a, standby_b, cross_primary], dr_region="us-east4")
+        by_loc = {(p["primary_cluster"]["name"], p["primary_cluster"]["location"], p["dr_region"]): p for p in pairs}
+        # Same-named zonal clusters in one region do not collide.
+        self.assertIn(("prod", "us-central1-a", "us-east4"), by_loc)
+        self.assertIn(("prod", "us-central1-b", "us-east4"), by_loc)
+        # Bare `dr-cluster: standby` resolves only within proj-a, not proj-b, and keeps dr_cluster despite dr-region.
+        self.assertIs(by_loc[("prod", "us-central1-a", "us-east4")]["dr_cluster"], standby_a)
+        self.assertNotIn(("prod", "us-central1-a", "europe-west4"), by_loc)
+        # Qualified `<project>/<location>/<name>` crosses projects intentionally.
+        self.assertIs(by_loc[("cross", "us-central1", "europe-west4")]["dr_cluster"], standby_b)
+
+    def test_obsolete_machine_types_ignored_and_guest_cpus_fallback_used(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [
+                {"name": "obsolete-pool", "currentNodeCount": 2, "config": {"machineType": "n2d-standard-8"}},
+                {"name": "special-pool", "currentNodeCount": 2, "config": {"machineType": "x9-exotic"}},
+                {"name": "a3-pool", "currentNodeCount": 1, "config": {"machineType": "a3-highgpu-2g"}},
+            ],
+        )
+        dr_types = [
+            {"name": "n2d-standard-8", "zone": "europe-west9-a", "guestCpus": 8, "deprecated": {"state": "OBSOLETE"}},
+            {"name": "x9-exotic", "zone": "europe-west9-a", "guestCpus": 32},
+            {"name": "a3-highgpu-2g", "zone": "europe-west9-a", "guestCpus": 52},
+        ]
+        dr_quotas = [
+            {"metric": "CPUS", "limit": 50.0, "usage": 0.0},
+            {"metric": "X9_CPUS", "limit": 50.0, "usage": 0.0},
+            {"metric": "NVIDIA_H100_GPUS", "limit": 1.0, "usage": 0.0},
+        ]
+        findings = fs.check_dr_region_capacity_gap(primary, "europe-west9", dr_types, dr_quotas)
+        by_obj = {f["object"]: f for f in findings}
+        # OBSOLETE n2d-standard-8 does not count as offered.
+        self.assertEqual(by_obj["NodePool/obsolete-pool"]["cause"], fs.DR_CAUSE_CAPACITY)
+        # x9-exotic vCPUs (32 * 2 = 64 > 50) came from guestCpus fallback.
+        self.assertEqual(by_obj["NodePool/special-pool"]["cause"], fs.DR_CAUSE_QUOTA)
+        self.assertEqual(by_obj["NodePool/special-pool"]["vcpus_needed"], 64)
+        # a3-highgpu-2g implied 2 H100 GPUs > 1 headroom.
+        self.assertEqual(by_obj["NodePool/a3-pool"]["cause"], fs.DR_CAUSE_QUOTA)
+        self.assertEqual(by_obj["NodePool/a3-pool"]["accelerators_needed"], {"nvidia-h100-80gb": 2})
+        # Command filter excludes OBSOLETE and narrows format projection.
+        mt_argv = fs._dr_machine_types_argv("acme", "europe-west9")
+        self.assertIn("deprecated.state!=OBSOLETE", mt_argv[mt_argv.index("--filter") + 1])
+        self.assertEqual(mt_argv[mt_argv.index("--format") + 1], fs.DR_MACHINE_TYPES_FORMAT)
+
+    def test_attachable_gpu_missing_from_dr_quotas_records_unevaluated(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [
+                {
+                    "name": "v100-pool",
+                    "currentNodeCount": 2,
+                    "config": {
+                        "machineType": "n1-standard-4",
+                        "accelerators": [{"acceleratorType": "nvidia-tesla-v100", "acceleratorCount": "1"}],
+                    },
+                }
+            ],
+        )
+        dr_types = [{"name": "n1-standard-4", "zone": "europe-west9-a", "guestCpus": 4}]
+        dr_quotas = [{"metric": "CPUS", "limit": 200.0, "usage": 0.0}]
+        uneval: list[dict] = []
+        findings = fs.check_dr_region_capacity_gap(
+            primary, "europe-west9", dr_types, dr_quotas, unevaluated_out=uneval
+        )
+        self.assertEqual(findings, [])
+        self.assertEqual(len(uneval), 1)
+        self.assertIn("NVIDIA_V100_GPUS", uneval[0]["reason"])
+        self.assertEqual(uneval[0]["node_pool"], "v100-pool")
+
+    def test_aggregate_quota_emits_even_when_one_pool_breached_individually(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [
+                {"name": "big-pool", "currentNodeCount": 15, "config": {"machineType": "n4-standard-8"}},
+                {"name": "small-pool", "currentNodeCount": 5, "config": {"machineType": "n4-standard-8"}},
+            ],
+        )
+        dr_types = [{"name": "n4-standard-8", "zone": "us-east4-a"}]
+        # big-pool needs 120 (>100), small-pool needs 40 (<=100), combined 160 (>100).
+        dr_quotas = [{"metric": "N4_CPUS", "limit": 100.0, "usage": 0.0}]
+        findings = fs.check_dr_region_capacity_gap(primary, "us-east4", dr_types, dr_quotas)
+        objects = [f["object"] for f in findings]
+        self.assertIn("NodePool/big-pool", objects)
+        self.assertIn("Quota/us-east4:N4_CPUS", objects)
+        agg = next(f for f in findings if f["object"] == "Quota/us-east4:N4_CPUS")
+        self.assertIn("combined needed 160", agg["excerpt"])
+        # Pure quota findings with no offered alternatives use quota staging advice.
+        self.assertEqual(agg["staging_test"], fs.DR_QUOTA_STAGING_ADVICE)
+
+    def test_non_production_and_exempt_primary_clusters_are_skipped(self):
+        staging = self._cluster(
+            "staging-primary",
+            "us-central1",
+            [{"name": "n2d-pool", "currentNodeCount": 4, "config": {"machineType": "n2d-standard-8"}}],
+            labels={"dr-region": "europe-west9"},
+        )
+        exempt = self._cluster(
+            "prod-exempt",
+            "us-central1",
+            [{"name": "n2d-pool", "currentNodeCount": 4, "config": {"machineType": "n2d-standard-8"}}],
+            labels={"dr-region": "europe-west9", fs.OPT_OUT_LABEL: fs.OPT_OUT_VALUE},
+        )
+        self.assertEqual(fs.resolve_dr_pairs([staging, exempt], dr_region="europe-west9"), [])
+        self.assertEqual(fs.check_dr_region_capacity_gap(staging, "europe-west9", [], []), [])
+        self.assertEqual(fs.check_dr_region_capacity_gap(exempt, "europe-west9", [], []), [])
+
+    def test_unreadable_primary_pools_and_expired_deadline_record_unevaluated(self):
+        unreadable = {
+            **self._cluster("prod-unreadable", "us-central1", []),
+            "pools_readable": False,
+            "autopilot": False,
+            "outcome": fs.UNREACHABLE_OUTCOME,
+            "error": "get-credentials failed",
+        }
+        issued: list[list[str]] = []
+
+        def fake_run(argv: list[str], **_kwargs):
+            issued.append(argv)
+            return run_of(0, "[]")
+
+        report = fs.collect_dr_region_parity(clusters=[unreadable], dr_region="europe-west9", run=fake_run)
+        self.assertEqual(issued, [])
+        self.assertEqual(len(report["unevaluated"]), 1)
+        self.assertIn("primary node pools were unreadable", report["unevaluated"][0]["reason"])
+
+        healthy = self._cluster(
+            "prod-healthy",
+            "us-central1",
+            [{"name": "n2d-pool", "currentNodeCount": 2, "config": {"machineType": "n2d-standard-8"}}],
+        )
+        expired = fs.collect_dr_region_parity(
+            clusters=[healthy], dr_region="europe-west9", run=fake_run, deadline=0.0
+        )
+        self.assertEqual(issued, [])
+        self.assertEqual(len(expired["unevaluated"]), 1)
+        self.assertIn("deadline expired", expired["unevaluated"][0]["reason"])
+
+    def test_fixture_missing_inputs_records_unevaluated_and_knowledge_bom_ellipsis(self):
+        with TemporaryDirectory() as tmp:
+            fixture = Path(tmp) / "partial.json"
+            fixture.write_text(
+                json.dumps(
+                    {
+                        "primary_cluster": {
+                            "name": "prod-a",
+                            "location": "us-central1",
+                            "nodePools": [{"name": "p1", "currentNodeCount": 2, "config": {"machineType": "n2d-standard-8"}}],
+                        },
+                        "dr_region": "europe-west9",
+                        "dr_quotas": [{"metric": "CPUS", "limit": 200.0, "usage": 0.0}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            report = fs.collect_dr_region_parity(fixture_file=fixture)
+            self.assertEqual(len(report["unevaluated"]), 1)
+            self.assertIn("omitted from fixture", report["unevaluated"][0]["reason"])
+
+            note = Path(tmp) / "bom-note.md"
+            note.write_text(
+                "\ufeff---\n"
+                "notes: |\n"
+                "  ---\n"
+                "  indented separator inside block scalar\n"
+                "dr_pairs:\n"
+                "  - primary_cluster: prod-a\n"
+                "    dr_region: europe-west9\n"
+                "...\n"
+                "Body text.\n",
+                encoding="utf-8",
+            )
+            parsed = fs.parse_knowledge_dr_pairs(tmp)
+            self.assertEqual(len(parsed), 1)
+            self.assertEqual(parsed[0]["dr_region"], "europe-west9")
+
+    def test_region_describing_once_deduplicates_shared_dr_region_quota_read(self):
+        calls: list[list[str]] = []
+
+        def fake_run(argv: list[str], **_kwargs):
+            calls.append(argv)
+            return run_of(0, json.dumps({"quotas": [{"metric": "CPUS", "limit": 100.0, "usage": 10.0}]}))
+
+        wrapped = fs._region_describing_once(fake_run)
+        argv = fs._dr_regions_describe_argv("acme", "us-east4")
+        first = wrapped(argv)
+        second = wrapped(argv)
+        self.assertEqual(first.stdout, second.stdout)
+        self.assertEqual(len(calls), 1)
+
+    def test_cpu_only_dr_standby_nodes_do_not_cancel_attachable_gpu_demand(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [
+                {
+                    "name": "t4-gpu-pool",
+                    "currentNodeCount": 4,
+                    "config": {
+                        "machineType": "n1-standard-4",
+                        "accelerators": [{"acceleratorType": "nvidia-tesla-t4", "acceleratorCount": "1"}],
+                    },
+                }
+            ],
+        )
+        dr = self._cluster(
+            "prod-dr",
+            "europe-west9",
+            [{"name": "cpu-pool", "currentNodeCount": 4, "config": {"machineType": "n1-standard-4"}}],
+        )
+        dr_types = [{"name": "n1-standard-4", "zone": "europe-west9-a", "guestCpus": 4}]
+        dr_quotas = [
+            {"metric": "CPUS", "limit": 200.0, "usage": 0.0},
+            {"metric": "NVIDIA_T4_GPUS", "limit": 0.0, "usage": 0.0},
+        ]
+        findings = fs.check_dr_region_capacity_gap(primary, "europe-west9", dr_types, dr_quotas, dr_cluster=dr)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["cause"], fs.DR_CAUSE_QUOTA)
+        self.assertEqual(findings[0]["dr_existing_node_count"], 0)
+        self.assertEqual(findings[0]["quota_shortfalls"][0]["metric"], "NVIDIA_T4_GPUS")
+
+    def test_cli_dr_region_does_not_attach_unpaired_clusters_and_knowledge_scopes_dr_cluster(self):
+        p1 = self._cluster("prod-a", "us-central1", [], project="proj-1")
+        p2 = self._cluster("prod-b", "us-central1", [], project="proj-1")
+        staging_dr = self._cluster("staging-sandbox", "us-east4", [], project="proj-1")
+        pairs = fs.resolve_dr_pairs([p1, p2, staging_dr], dr_region="us-east4")
+        self.assertEqual(len(pairs), 2)
+        self.assertTrue(all(p["dr_cluster"] is None for p in pairs))
+
+        dr_same = self._cluster("dr-b", "europe-west9", [], project="proj-1")
+        dr_other_proj = self._cluster("dr-b", "us-east4", [], project="proj-2")
+        k_pairs = fs.resolve_dr_pairs(
+            [p1, dr_same, dr_other_proj],
+            knowledge_pairs=[
+                {"primary_cluster": "prod-a", "dr_cluster": "dr-b", "dr_region": "europe-west9", "source": "k.md"}
+            ],
+        )
+        self.assertEqual(len(k_pairs), 1)
+        self.assertIs(k_pairs[0]["dr_cluster"], dr_same)
+        self.assertEqual(k_pairs[0]["dr_project"], "proj-1")
+
+    def test_autopilot_primary_and_out_of_scope_dr_project_skip_gcloud_and_record_unevaluated(self):
+        autopilot = {**self._cluster("prod-ap", "us-central1", []), "autopilot": True}
+        standard = self._cluster(
+            "prod-std",
+            "us-central1",
+            [{"name": "pool-a", "currentNodeCount": 2, "config": {"machineType": "n4-standard-8"}}],
+            project="proj-in",
+        )
+        issued: list[list[str]] = []
+
+        def fake_run(argv: list[str], **_kwargs):
+            issued.append(argv)
+            return run_of(0, "[]")
+
+        ap_report = fs.collect_dr_region_parity(clusters=[autopilot], dr_region="europe-west9", run=fake_run)
+        self.assertEqual(issued, [])
+        self.assertEqual(len(ap_report["unevaluated"]), 1)
+        self.assertIn("Autopilot", ap_report["unevaluated"][0]["reason"])
+
+        scope_report = fs.collect_dr_region_parity(
+            clusters=[standard],
+            knowledge_pairs=[
+                {
+                    "primary_cluster": "prod-std",
+                    "dr_region": "europe-west9",
+                    "dr_project": "proj-out",
+                    "source": "k.md",
+                }
+            ],
+            run=fake_run,
+            swept_projects=frozenset({"proj-in"}),
+        )
+        self.assertEqual(issued, [])
+        self.assertEqual(len(scope_report["unevaluated"]), 1)
+        self.assertIn("outside this run's project scope", scope_report["unevaluated"][0]["reason"])
+
+    def test_unreadable_dr_standby_is_not_credited_and_pool_order_is_deterministic(self):
+        primary_a = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [
+                {"name": "pool-b", "currentNodeCount": 10, "config": {"machineType": "n4-standard-8"}},
+                {"name": "pool-a", "currentNodeCount": 10, "config": {"machineType": "n4-standard-8"}},
+            ],
+        )
+        primary_b = self._cluster(
+            "prod-primary",
+            "us-central1",
+            list(reversed(primary_a["nodePools"])),
+        )
+        dr_types = [{"name": "n4-standard-8", "zone": "us-east4-a"}]
+        dr_quotas = [{"metric": "N4_CPUS", "limit": 120.0, "usage": 20.0}]
+        f1 = fs.check_dr_region_capacity_gap(primary_a, "us-east4", dr_types, dr_quotas)
+        f2 = fs.check_dr_region_capacity_gap(primary_b, "us-east4", dr_types, dr_quotas)
+        self.assertEqual(f1, f2)
+        self.assertEqual(f1[0]["node_pool"], "pool-a, pool-b")
+
+        unreadable_dr = {
+            **self._cluster(
+                "prod-dr",
+                "us-east4",
+                [{"name": "pool-a", "initialNodeCount": 10, "config": {"machineType": "n4-standard-8"}}],
+                labels={"dr-role": "dr", "dr-pair": "core"},
+            ),
+            "outcome": fs.UNREACHABLE_OUTCOME,
+            "pools_readable": False,
+            "error": "get-credentials failed",
+        }
+        primary_paired = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [{"name": "pool-a", "currentNodeCount": 10, "config": {"machineType": "n4-standard-8"}}],
+            labels={"dr-role": "primary", "dr-pair": "core"},
+        )
+
+        def fake_run(argv: list[str], **_kwargs):
+            if argv[:4] == list(fs.DR_MACHINE_TYPES_ARGV):
+                return run_of(0, json.dumps(dr_types))
+            if argv[:4] == list(fs.DR_REGIONS_DESCRIBE_ARGV):
+                return run_of(0, json.dumps({"quotas": [{"metric": "N4_CPUS", "limit": 40.0, "usage": 0.0}]}))
+            return run_of(1, "", f"unexpected: {argv}")
+
+        report = fs.collect_dr_region_parity(clusters=[primary_paired, unreadable_dr], run=fake_run)
+        self.assertEqual(len(report["findings"]), 1)
+        self.assertEqual(report["findings"][0]["dr_existing_node_count"], 0)
+        self.assertTrue(any("were not credited" in note for note in report["limitations"]))
+
+    def test_resolve_dr_pairs_scopes_dr_pair_grouping_to_owning_project(self):
+        prod_a = self._cluster(
+            "prod-a",
+            "us-central1",
+            [],
+            project="proj-a",
+            labels={"dr-role": "primary", "dr-pair": "payments"},
+        )
+        dr_a = self._cluster(
+            "dr-a",
+            "us-east4",
+            [],
+            project="proj-a",
+            labels={"dr-role": "dr", "dr-pair": "payments"},
+        )
+        prod_b = self._cluster(
+            "prod-b",
+            "us-central1",
+            [],
+            project="proj-b",
+            labels={"dr-role": "primary", "dr-pair": "payments"},
+        )
+        dr_b = self._cluster(
+            "dr-b",
+            "europe-west4",
+            [],
+            project="proj-b",
+            labels={"dr-role": "dr", "dr-pair": "payments"},
+        )
+        prod_c = self._cluster(
+            "prod-c",
+            "us-central1",
+            [],
+            project="proj-c",
+            labels={"dr-role": "primary", "dr-pair": "payments"},
+        )
+
+        pairs = fs.resolve_dr_pairs([prod_a, dr_a, prod_b, dr_b, prod_c])
+        resolved_tuples = [
+            (
+                p["primary_cluster"]["project"],
+                p["primary_cluster"]["name"],
+                p["dr_project"],
+                p["dr_cluster"]["name"] if p["dr_cluster"] else "",
+                p["dr_region"],
+                p["source"],
+            )
+            for p in pairs
+        ]
+        self.assertEqual(
+            resolved_tuples,
+            [
+                ("proj-a", "prod-a", "proj-a", "dr-a", "us-east4", "cluster-pair:payments"),
+                ("proj-b", "prod-b", "proj-b", "dr-b", "europe-west4", "cluster-pair:payments"),
+            ],
+        )
+
+    def test_dr_standby_non_production_and_exempt_pools_are_not_credited(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [{"name": "prod-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}}],
+        )
+        dr_mixed = self._cluster(
+            "prod-dr",
+            "us-east4",
+            [
+                {"name": "staging-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}},
+                {
+                    "name": "shared-n4",
+                    "currentNodeCount": 4,
+                    "config": {"machineType": "n4-standard-8", "resourceLabels": {"environment": "dev"}},
+                },
+                {
+                    "name": "exempt-n4",
+                    "currentNodeCount": 4,
+                    "config": {"machineType": "n4-standard-8", "labels": {fs.OPT_OUT_LABEL: fs.OPT_OUT_VALUE}},
+                },
+                {"name": "prod-standby-n4", "currentNodeCount": 1, "config": {"machineType": "n4-standard-8"}},
+            ],
+        )
+        self.assertEqual(fs._dr_existing_shape_nodes(dr_mixed), {("n4-standard-8", (), False): 1})
+
+        dr_types = [{"name": "n4-standard-8", "zone": "us-east4-a", "guestCpus": 8}]
+        dr_quotas = [{"metric": "N4_CPUS", "limit": 16.0, "usage": 0.0}]
+        findings = fs.check_dr_region_capacity_gap(primary, "us-east4", dr_types, dr_quotas, dr_cluster=dr_mixed)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["cause"], fs.DR_CAUSE_QUOTA)
+        self.assertEqual(findings[0]["dr_existing_node_count"], 1)
+        self.assertEqual(findings[0]["additional_nodes_needed"], 3)
+        self.assertEqual(findings[0]["vcpus_needed"], 24)
+
+        dr_only_excluded = self._cluster(
+            "prod-dr-excluded",
+            "us-east4",
+            [
+                {"name": "dev-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}},
+                {
+                    "name": "optout-n4",
+                    "currentNodeCount": 4,
+                    "config": {"machineType": "n4-standard-8", "resourceLabels": {fs.OPT_OUT_LABEL: fs.OPT_OUT_VALUE}},
+                },
+            ],
+        )
+        self.assertEqual(fs._dr_existing_shape_nodes(dr_only_excluded), {})
+        findings_excluded = fs.check_dr_region_capacity_gap(
+            primary,
+            "us-east4",
+            dr_types,
+            [{"metric": "N4_CPUS", "limit": 24.0, "usage": 0.0}],
+            dr_cluster=dr_only_excluded,
+        )
+        self.assertEqual(len(findings_excluded), 1)
+        self.assertEqual(findings_excluded[0]["dr_existing_node_count"], 0)
+        self.assertEqual(findings_excluded[0]["additional_nodes_needed"], 4)
+        self.assertEqual(findings_excluded[0]["vcpus_needed"], 32)
+
+    def test_dedicated_families_skip_cpus_and_spot_pools_check_preemptible_quotas(self):
+        # Dedicated families (n2, n4, c3) must NOT trigger a false CPUS shortfall
+        # even when regional CPUS headroom is 0, and must NOT sum into CPUS alongside e2.
+        primary_ondemand = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [
+                {"name": "n2-pool", "currentNodeCount": 4, "config": {"machineType": "n2-standard-8"}},
+                {"name": "n4-pool", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}},
+                {"name": "c3-pool", "currentNodeCount": 4, "config": {"machineType": "c3-standard-8"}},
+                {"name": "e2-pool", "currentNodeCount": 2, "config": {"machineType": "e2-standard-4"}},
+            ],
+        )
+        dr_types = [
+            {"name": "n2-standard-8", "zone": "us-east4-a", "guestCpus": 8},
+            {"name": "n4-standard-8", "zone": "us-east4-a", "guestCpus": 8},
+            {"name": "c3-standard-8", "zone": "us-east4-a", "guestCpus": 8},
+            {"name": "e2-standard-4", "zone": "us-east4-a", "guestCpus": 4},
+            {"name": "g2-standard-4", "zone": "us-east4-a", "guestCpus": 4},
+        ]
+        # CPUS headroom is 8 (enough for e2-pool alone, far below n2/n4/c3 demand);
+        # each dedicated family has ample <FAMILY>_CPUS headroom.
+        dr_quotas_tight_cpus = [
+            {"metric": "CPUS", "limit": 24.0, "usage": 16.0},
+            {"metric": "N2_CPUS", "limit": 64.0, "usage": 0.0},
+            {"metric": "N4_CPUS", "limit": 64.0, "usage": 0.0},
+            {"metric": "C3_CPUS", "limit": 64.0, "usage": 0.0},
+        ]
+        self.assertEqual(
+            fs.check_dr_region_capacity_gap(primary_ondemand, "us-east4", dr_types, dr_quotas_tight_cpus),
+            [],
+        )
+        # Even with CPUS headroom == 0, pure dedicated families produce zero findings.
+        primary_dedicated_only = self._cluster(
+            "prod-dedicated",
+            "us-central1",
+            [
+                {"name": "n2-pool", "currentNodeCount": 4, "config": {"machineType": "n2-standard-8"}},
+                {"name": "n4-pool", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}},
+                {"name": "c3-pool", "currentNodeCount": 4, "config": {"machineType": "c3-standard-8"}},
+            ],
+        )
+        dr_quotas_zero_cpus = [
+            {"metric": "CPUS", "limit": 24.0, "usage": 24.0},
+            {"metric": "N2_CPUS", "limit": 64.0, "usage": 0.0},
+            {"metric": "N4_CPUS", "limit": 64.0, "usage": 0.0},
+            {"metric": "C3_CPUS", "limit": 64.0, "usage": 0.0},
+        ]
+        self.assertEqual(
+            fs.check_dr_region_capacity_gap(primary_dedicated_only, "us-east4", dr_types, dr_quotas_zero_cpus),
+            [],
+        )
+
+        # Spot/preemptible pools must check positive PREEMPTIBLE_* quotas rather than
+        # clearing against ample on-demand limits.
+        primary_spot = self._cluster(
+            "prod-spot",
+            "us-central1",
+            [
+                {"name": "spot-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8", "spot": True}},
+                {"name": "preempt-c3", "currentNodeCount": 4, "config": {"machineType": "c3-standard-8", "preemptible": True}},
+                {"name": "spot-e2", "currentNodeCount": 4, "config": {"machineType": "e2-standard-4", "spot": True}},
+                {
+                    "name": "spot-l4",
+                    "currentNodeCount": 4,
+                    "config": {
+                        "machineType": "g2-standard-4",
+                        "spot": True,
+                        "accelerators": [{"acceleratorType": "nvidia-l4", "acceleratorCount": "1"}],
+                    },
+                },
+            ],
+        )
+        dr_quotas_spot = [
+            {"metric": "CPUS", "limit": 500.0, "usage": 0.0},
+            {"metric": "N4_CPUS", "limit": 500.0, "usage": 0.0},
+            {"metric": "C3_CPUS", "limit": 500.0, "usage": 0.0},
+            {"metric": "NVIDIA_L4_GPUS", "limit": 32.0, "usage": 0.0},
+            # Positive but insufficient preemptible limits:
+            {"metric": "PREEMPTIBLE_N4_CPUS", "limit": 16.0, "usage": 0.0},
+            # PREEMPTIBLE_C3_CPUS is 0 -> GCE falls back to positive PREEMPTIBLE_CPUS.
+            {"metric": "PREEMPTIBLE_C3_CPUS", "limit": 0.0, "usage": 0.0},
+            {"metric": "PREEMPTIBLE_CPUS", "limit": 12.0, "usage": 0.0},
+            {"metric": "PREEMPTIBLE_NVIDIA_L4_GPUS", "limit": 2.0, "usage": 0.0},
+        ]
+        spot_findings = fs.check_dr_region_capacity_gap(primary_spot, "us-east4", dr_types, dr_quotas_spot)
+        by_obj = {f["object"]: f for f in spot_findings}
+        self.assertEqual(by_obj["NodePool/spot-n4"]["quota_shortfalls"][0]["metric"], "PREEMPTIBLE_N4_CPUS")
+        self.assertEqual(by_obj["NodePool/preempt-c3"]["quota_shortfalls"][0]["metric"], "PREEMPTIBLE_CPUS")
+        self.assertEqual(by_obj["NodePool/spot-e2"]["quota_shortfalls"][0]["metric"], "PREEMPTIBLE_CPUS")
+        self.assertEqual(
+            {sf["metric"] for sf in by_obj["NodePool/spot-l4"]["quota_shortfalls"]},
+            {"PREEMPTIBLE_CPUS", "PREEMPTIBLE_NVIDIA_L4_GPUS"},
+        )
+        # Combined PREEMPTIBLE_CPUS demand across preempt-c3 (32) + spot-e2 (16) + spot-l4 (16) = 64 > 12.
+        self.assertIn("Quota/us-east4:PREEMPTIBLE_CPUS", by_obj)
+        self.assertIn("combined needed 64", by_obj["Quota/us-east4:PREEMPTIBLE_CPUS"]["excerpt"])
+
+        # When all PREEMPTIBLE_* limits are 0, Spot pools fall back to dedicated on-demand quota.
+        primary_spot_fallback = self._cluster(
+            "prod-spot-fb",
+            "us-central1",
+            [{"name": "spot-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8", "spot": True}}],
+        )
+        dr_quotas_zero_preempt = [
+            {"metric": "PREEMPTIBLE_N4_CPUS", "limit": 0.0, "usage": 0.0},
+            {"metric": "PREEMPTIBLE_CPUS", "limit": 0.0, "usage": 0.0},
+            {"metric": "N4_CPUS", "limit": 16.0, "usage": 0.0},
+        ]
+        fb_findings = fs.check_dr_region_capacity_gap(primary_spot_fallback, "us-east4", dr_types, dr_quotas_zero_preempt)
+        self.assertEqual(len(fb_findings), 1)
+        self.assertEqual(fb_findings[0]["quota_shortfalls"][0]["metric"], "N4_CPUS")
+
+    def test_empty_machine_types_list_records_unevaluated_not_capacity_gap(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [{"name": "prod-n4", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}}],
+        )
+        for stderr_text in ("Listed 0 items.\n", "", "WARNING: region not found"):
+            with self.subTest(stderr=stderr_text):
+                def fake_run(argv: list[str], **_kwargs):
+                    if argv[:4] == list(fs.DR_MACHINE_TYPES_ARGV):
+                        return run_of(0, "[]", stderr_text)
+                    if argv[:4] == list(fs.DR_REGIONS_DESCRIBE_ARGV):
+                        return run_of(1, "", "ERROR: The resource 'regions/europe-west99' was not found")
+                    return run_of(1, "", f"unexpected: {argv}")
+
+                report = fs.collect_dr_region_parity(clusters=[primary], dr_region="europe-west99", run=fake_run)
+                # Must NOT emit a false critical capacity gap for an invalid/typoed DR region.
+                self.assertEqual(report["findings"], [])
+                self.assertEqual(len(report["unevaluated"]), 2)
+                mt_note = next(u["reason"] for u in report["unevaluated"] if "machine-type availability" in u["reason"])
+                self.assertIn("no machine types returned", mt_note)
+                self.assertIn("gcloud compute machine-types list", mt_note)
+                if "WARNING:" in stderr_text:
+                    self.assertIn("WARNING: region not found", mt_note)
+
+    def test_collect_fleet_preserves_non_running_dr_standby_and_primary_pairings(self):
+        def make_run(cluster_items: list[dict]):
+            def fake_run(argv: list[str], **_kwargs):
+                cmd = " ".join(argv)
+                if argv[:4] == ["gcloud", "container", "clusters", "list"]:
+                    return run_of(0, json.dumps(cluster_items))
+                if argv[:4] == ["gcloud", "container", "clusters", "get-credentials"]:
+                    return run_of(0, "")
+                if argv[:3] == ["kubectl", "get", fs.COMPUTECLASS_KIND]:
+                    return run_of(0, json.dumps({"items": []}))
+                if argv[:2] == ["kubectl", "get"] and "--raw" in argv:
+                    raw_path = argv[argv.index("--raw") + 1]
+                    if "/nodes" in raw_path:
+                        nodes = [
+                            {"kind": "Node", "metadata": {"name": f"n-{i}", "labels": {fs.NODEPOOL_LABEL: "n4-pool"}}}
+                            for i in range(4)
+                        ]
+                        return run_of(0, json.dumps({"metadata": {}, "items": nodes}))
+                    return run_of(0, json.dumps({"metadata": {}, "items": []}))
+                if argv[:3] == ["kubectl", "get", fs.CAPACITY_BUFFER_RESOURCE]:
+                    return run_of(0, json.dumps({"items": []}))
+                if argv[:3] == ["gcloud", "logging", "read"]:
+                    return run_of(0, "[]")
+                if argv[:4] == ["gcloud", "compute", "reservations", "list"]:
+                    return run_of(0, "[]")
+                if argv[:4] == list(fs.DR_MACHINE_TYPES_ARGV):
+                    return run_of(0, json.dumps([{"name": "n4-standard-8", "zone": "europe-west9-a", "guestCpus": 8}]))
+                if argv[:4] == list(fs.DR_REGIONS_DESCRIBE_ARGV):
+                    return run_of(0, json.dumps({"quotas": [{"metric": "N4_CPUS", "limit": 16.0, "usage": 0.0}]}))
+                return run_of(1, "", f"unexpected: {cmd}")
+
+            return fake_run
+
+        running_primary = {
+            "name": "prod-primary",
+            "location": "us-central1",
+            "locations": ["us-central1-a", "us-central1-b"],
+            "status": "RUNNING",
+            "currentMasterVersion": "1.35.8-gke.1000",
+            "autopilot": {"enabled": False},
+            "autoscaling": {"enableNodeAutoprovisioning": False},
+            "resourceLabels": {"dr-cluster": "prod-dr"},
+            "nodePools": [
+                {
+                    "name": "n4-pool",
+                    "locations": ["us-central1-a", "us-central1-b"],
+                    "initialNodeCount": 4,
+                    "config": {"machineType": "n4-standard-8"},
+                }
+            ],
+        }
+        degraded_standby = {
+            "name": "prod-dr",
+            "location": "europe-west9",
+            "status": "DEGRADED",
+            "autopilot": {"enabled": False},
+            "autoscaling": {"enableNodeAutoprovisioning": False},
+            "resourceLabels": {},
+        }
+        # Also test pairing declared ONLY on a PROVISIONING standby cluster.
+        unlabelled_primary = {**running_primary, "resourceLabels": {}}
+        provisioning_standby = {
+            **degraded_standby,
+            "status": "PROVISIONING",
+            "resourceLabels": {"primary-cluster": "prod-primary"},
+        }
+        # Also test a DEGRADED primary cluster paired via dr-region.
+        degraded_primary = {
+            "name": "prod-sick",
+            "location": "us-central1",
+            "status": "DEGRADED",
+            "autopilot": {"enabled": False},
+            "autoscaling": {"enableNodeAutoprovisioning": False},
+            "resourceLabels": {"dr-region": "europe-west9"},
+        }
+
+        with TemporaryDirectory() as tmp, patch.object(fs, "KUBECONFIG_DIR", Path(tmp)), patch.object(fs, "paged_dump", _shared_run_tests.cr.paged_dump):
+            # Without explicit --dr-region or --knowledge-dir, non-running metadata is still
+            # stripped cleanly and dr_region_parity stays inactive.
+            unrequested = fs.collect_fleet("acme", run=make_run([running_primary, degraded_standby]))
+            self.assertNotIn(fs.DR_PARITY_REPORT_KEY, unrequested)
+            self.assertNotIn(fs.DR_NOT_RUNNING_CLUSTER_KEY, json.dumps(unrequested))
+
+            manifest = fs.collect_fleet(
+                "acme",
+                run=make_run([running_primary, degraded_standby]),
+                dr_region="europe-west9",
+            )
+            self.assertIn(fs.DR_PARITY_REPORT_KEY, manifest)
+            self.assertNotIn(fs.DR_NOT_RUNNING_CLUSTER_KEY, json.dumps(manifest))
+            parity = manifest[fs.DR_PARITY_REPORT_KEY]
+            self.assertEqual(len(parity["findings"]), 1)
+            self.assertEqual(parity["findings"][0]["dr_existing_node_count"], 0)
+            self.assertTrue(
+                any("prod-dr" in note and "DEGRADED" in note and "were not credited" in note for note in parity["limitations"]),
+                parity["limitations"],
+            )
+
+            manifest_standby_label = fs.collect_fleet(
+                "acme",
+                run=make_run([unlabelled_primary, provisioning_standby]),
+                dr_region="europe-west9",
+            )
+            self.assertIn(fs.DR_PARITY_REPORT_KEY, manifest_standby_label)
+            self.assertNotIn(fs.DR_NOT_RUNNING_CLUSTER_KEY, json.dumps(manifest_standby_label))
+            parity_standby = manifest_standby_label[fs.DR_PARITY_REPORT_KEY]
+            self.assertTrue(
+                any("prod-dr" in note and "PROVISIONING" in note and "were not credited" in note for note in parity_standby["limitations"]),
+                parity_standby["limitations"],
+            )
+
+            manifest_sick_primary = fs.collect_fleet(
+                "acme",
+                run=make_run([unlabelled_primary, degraded_primary]),
+                dr_region="europe-west9",
+            )
+            self.assertIn(fs.DR_PARITY_REPORT_KEY, manifest_sick_primary)
+            parity_sick = manifest_sick_primary[fs.DR_PARITY_REPORT_KEY]
+            self.assertEqual(len(parity_sick["unevaluated"]), 1)
+            self.assertEqual(parity_sick["unevaluated"][0]["primary_cluster"], "prod-sick")
+            self.assertIn("DEGRADED", parity_sick["unevaluated"][0]["reason"])
+
+    def test_parse_knowledge_dr_pairs_skips_invalid_utf8_notes(self):
+        with TemporaryDirectory() as tmp:
+            bad_utf8 = Path(tmp) / "latin1-note.md"
+            bad_utf8.write_bytes(b"\xff\xfe---\ndr_pairs:\n  - primary_cluster: broken\n---\n")
+            good = Path(tmp) / "valid.md"
+            good.write_text(
+                "---\n"
+                "dr_pairs:\n"
+                "  - primary_cluster: prod-a\n"
+                "    dr_region: europe-west9\n"
+                "---\n",
+                encoding="utf-8",
+            )
+            pairs = fs.parse_knowledge_dr_pairs(tmp)
+        self.assertEqual(len(pairs), 1)
+        self.assertEqual(pairs[0]["primary_cluster"], "prod-a")
+        self.assertEqual(pairs[0]["dr_region"], "europe-west9")
+
+    def test_spot_standby_nodes_do_not_offset_ondemand_primary_demand(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [{"name": "ondemand-n4", "currentNodeCount": 10, "config": {"machineType": "n4-standard-8"}}],
+        )
+        dr_cluster = self._cluster(
+            "prod-dr",
+            "europe-west9",
+            [{"name": "spot-standby-n4", "currentNodeCount": 10, "config": {"machineType": "n4-standard-8", "spot": True}}],
+        )
+        dr_mt = [{"name": "n4-standard-8", "zone": "europe-west9-a", "guestCpus": 8}]
+        dr_quotas = [{"metric": "N4_CPUS", "limit": 16.0, "usage": 0.0}]
+        findings = fs.check_dr_region_capacity_gap(primary, "europe-west9", dr_mt, dr_quotas, dr_cluster=dr_cluster)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["cause"], fs.DR_CAUSE_QUOTA)
+        self.assertEqual(findings[0]["dr_existing_node_count"], 0)
+        self.assertEqual(findings[0]["additional_nodes_needed"], 10)
+
+    def test_resolve_dr_pairs_skips_secondary_clusters_for_cli_and_region_knowledge_rules(self):
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [],
+            labels={"dr-role": "primary", "dr-pair": "payments"},
+        )
+        standby = self._cluster(
+            "prod-dr",
+            "us-east4",
+            [],
+            labels={"dr-role": "dr", "dr-pair": "payments"},
+        )
+        pairs = fs.resolve_dr_pairs([primary, standby], dr_region="europe-west9")
+        primary_names = [p["primary_cluster"]["name"] for p in pairs]
+        self.assertNotIn("prod-dr", primary_names)
+        self.assertIn("prod-primary", primary_names)
+
+        region_pairs = fs.resolve_dr_pairs(
+            [primary, standby],
+            knowledge_pairs=[{"primary_region": "us-east4", "dr_region": "europe-west9", "source": "dr.md"}],
+        )
+        self.assertNotIn("prod-dr", [p["primary_cluster"]["name"] for p in region_pairs])
+        self.assertNotIn("europe-west9", [p["dr_region"] for p in region_pairs])
+
+    def test_dr_quota_index_handles_null_usage_and_rejects_bool_and_non_finite(self):
+        idx = fs._dr_quota_index(
+            [
+                {"metric": "N4_CPUS", "limit": 16.0, "usage": None},
+                {"metric": "BAD_BOOL", "limit": True, "usage": 0},
+                {"metric": "BAD_INF", "limit": float("inf"), "usage": 0.0},
+            ]
+        )
+        self.assertEqual(idx, {"N4_CPUS": (16.0, 0.0, 16.0)})
+        primary = self._cluster(
+            "prod-primary",
+            "us-central1",
+            [{"name": "n4-pool", "currentNodeCount": 4, "config": {"machineType": "n4-standard-8"}}],
+        )
+        dr_mt = [{"name": "n4-standard-8", "zone": "europe-west9-a", "guestCpus": 8}]
+        findings = fs.check_dr_region_capacity_gap(
+            primary,
+            "europe-west9",
+            dr_mt,
+            [{"metric": "N4_CPUS", "limit": 16.0, "usage": None}],
+        )
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["cause"], fs.DR_CAUSE_QUOTA)
 
 
 if __name__ == "__main__":

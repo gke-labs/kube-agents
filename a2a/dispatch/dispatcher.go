@@ -52,6 +52,9 @@ const (
 	abandonWithdrawn    = "offer withdrawn: the accept came after the dispatcher stopped waiting"
 	abandonTimedOut     = "offer withdrawn: no accept within the accept window"
 	abandonLeaseExpired = "lease expired: the dispatcher heard no renewal in time"
+	// abandonTierEnded is the abandon reason sent a worker whose task's tier
+	// an administrator ended the drain of (#5850).
+	abandonTierEnded    = "the tier's drain was ended by an administrator"
 	abandonStopping     = "offer withdrawn: the dispatcher is stopping"
 	abandonUnrecorded   = "offer withdrawn: the dispatcher could not record the lease"
 	abandonNoCredential = "offer withdrawn: the dispatcher could not mint the task's credentials"
@@ -106,12 +109,33 @@ type holding struct {
 	// onJob is a task run on a Job of its own (job.go), whose Job endJob
 	// deletes; a pool task has none.
 	onJob bool
+	// permitJob is a permit-carrying task's own Job at a tier whose runner
+	// is its warm pool (#5646). That tier's breaker guards the pool, so this
+	// task never waits on it, is never its probe, and its end or lost worker
+	// never opens or closes it.
+	permitJob bool
 	// lease and renew are what the task was offered (or, re-adopted, what
 	// its record shows): a config change never moves them.
 	lease, renew time.Duration
 	// cluster is the cluster admission checked the task against, nil when
 	// it names none: the target of its credential-proxy token (#3889).
 	cluster *taskcred.Target
+	// changeRequested is the submission's ChangeRequested: whether its
+	// credential-proxy token carries the vcs:proposal-create permit (#3993).
+	changeRequested bool
+	// trigger is the trigger the verifier found equal to the grant's, nil
+	// when the submission names none: its credential-proxy token carries it
+	// (#4685), and with no cluster at the unattended tier it is what makes
+	// that token a report credential (#5619).
+	trigger *taskcred.Trigger
+	// claims are the run claims the verifier compared with the grant's
+	// (#4685, Track 7), none when it didn't or the submission named none:
+	// its credential-proxy token carries them, beside the trigger.
+	claims runClaims
+	// script is the helper script the task runs, resolved at admission from
+	// the profile's spec.scripts (#5622), nil for a model task. The confirm
+	// carries it.
+	script *lib.DispatchScript
 
 	// Guarded by Dispatcher.mu. pod is set from the offer on, so a pod
 	// with an offer out is busy before anything is written; confirmed is
@@ -131,6 +155,10 @@ type holding struct {
 	// when hold starts, wakes hold for it.
 	stopRequested bool
 	stopc         chan struct{}
+	// tierEnded is an administrator ending the drain of this task's tier
+	// (syncEndingTiers, #5850): the hold ends the task at once, and so does
+	// runJob for a task whose Job is still starting (#6134).
+	tierEnded bool
 
 	renewals chan renewal
 	done     chan struct{}
@@ -222,17 +250,31 @@ type Dispatcher struct {
 	grantedProfiles map[string]bool
 	// bindRetry paces the retries of durables that failed to bind.
 	bindRetry map[string]bindBackoff
-	// regrantNotBefore holds off another round of reconnects after one
-	// that left a durable unbindable.
-	regrantNotBefore time.Time
-	reconnects       atomic.Int64
-	// regranting is set while a regrant runs, off the Run loop.
-	regranting atomic.Bool
+	// regrants is each connection's regrant state: one slot for the single
+	// connection, or one per bucket connection (UseBuckets, #5381), so a
+	// profile change reconnects only its own bucket and a bucket's cooldown
+	// holds back no other.
+	regrants   []*regrantSlot
+	reconnects atomic.Int64
+	// buckets are the bucket connections, indexed by lib.DispatcherBucket,
+	// when the callout splits the dispatcher's grants (#5381); nil when
+	// every grant rides bus.
+	buckets []*lib.Client
 	// bg is Run's background work (a regrant, a sweep), waited for on the
 	// way out.
 	bg sync.WaitGroup
 	// droppedAnswers counts answers dropped over a pod's budget.
 	droppedAnswers atomic.Int64
+	// supervisorGiveUps counts profile tasks settled without a terminal on a
+	// latched install (terminalGivenUp, #5301).
+	supervisorGiveUps atomic.Int64
+	// refusals hears the server refusing a terminal publish for the
+	// connection's permissions, the one failure terminalGivenUp's bound
+	// counts.
+	refusals publishRefusals
+	// publishAck, set (tests only), stands in for lib.Client.PublishAck on
+	// the terminal's publishes.
+	publishAck func(ctx context.Context, c *lib.Client, subject string, env *lib.Envelope) (uint64, bool, error)
 	// running is set while Run holds its answer subscriptions.
 	running atomic.Bool
 	// breakers hold back a (profile, tier) whose tasks keep losing their
@@ -243,13 +285,76 @@ type Dispatcher struct {
 	// stopped the stops heard live, by profile/task (stop.go).
 	stopSubs map[string]lib.Subscription
 	stopped  map[string]time.Time
-	// stopStreamErr is why the last read of the stop stream failed ("" once
-	// one succeeds), and stopReadRetry when to read it again (stop.go).
-	stopStreamErr string
-	stopReadRetry time.Time
+	// stopStreamErr is why each connection slot's last read of the stop
+	// stream failed (no entry once one succeeds), and stopReadRetry when
+	// each slot may read it again (stop.go): per slot, so one bucket's
+	// failed read holds back no other bucket's catch-up, and one bucket's
+	// good read clears no other bucket's failure.
+	stopStreamErr map[int]string
+	stopReadRetry map[int]time.Time
 	// jobAdmissionErr is the last refusal of a Job by the admission
 	// policy, "" once one is admitted (job.go).
 	jobAdmissionErr string
+}
+
+// regrantSlot is one connection's regrant state.
+type regrantSlot struct {
+	// notBefore holds off another round of reconnects after one that left
+	// a durable unbindable.
+	notBefore time.Time
+	// regranting is set while a regrant runs, off the Run loop.
+	regranting atomic.Bool
+	// reconnects counts the reconnects config changes cost this connection.
+	reconnects atomic.Int64
+}
+
+// UseBuckets moves every per-profile subject (the durables, the stop
+// subscriptions and reads, the supervisor terminal) onto bucket connections,
+// one per lib.DispatcherBucket, which the callout grants per bucket (#5381).
+// bus keeps the rest. Call it before Run, with exactly lib.DispatcherBuckets
+// connected clients in bucket order.
+func (d *Dispatcher) UseBuckets(clients []*lib.Client) error {
+	if d.running.Load() {
+		return errors.New("dispatch: UseBuckets after Run")
+	}
+	if len(clients) != lib.DispatcherBuckets {
+		return fmt.Errorf("dispatch: %d bucket connections, want %d", len(clients), lib.DispatcherBuckets)
+	}
+	for i, c := range clients {
+		if c == nil {
+			return fmt.Errorf("dispatch: bucket connection %d is nil", i)
+		}
+	}
+	d.buckets = clients
+	d.regrants = make([]*regrantSlot, len(clients))
+	for i := range d.regrants {
+		d.regrants[i] = &regrantSlot{}
+	}
+	return nil
+}
+
+// slotOf is the connection slot a profile's grants ride on.
+func (d *Dispatcher) slotOf(profile string) int {
+	if d.buckets == nil {
+		return 0
+	}
+	return lib.DispatcherBucket(profile)
+}
+
+// busFor is the connection a profile's per-profile subjects go over.
+func (d *Dispatcher) busFor(profile string) *lib.Client {
+	if d.buckets == nil {
+		return d.bus
+	}
+	return d.buckets[lib.DispatcherBucket(profile)]
+}
+
+// busForSlot is the connection in slot i.
+func (d *Dispatcher) busForSlot(i int) *lib.Client {
+	if d.buckets == nil {
+		return d.bus
+	}
+	return d.buckets[i]
 }
 
 // New builds a dispatcher on bus. src is the install config, pool the
@@ -296,6 +401,7 @@ func New(cfg Config, bus *lib.Client, src Source, pool Pool, verifier Verifier, 
 		granted:    map[string]bool{},
 
 		grantedProfiles: map[string]bool{},
+		regrants:        []*regrantSlot{{}},
 		bindRetry:       map[string]bindBackoff{},
 		breakers:        newBreakers(),
 		stopSubs:        map[string]lib.Subscription{},
@@ -313,7 +419,7 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 	// The connection was made against the config as it stands now.
 	for _, p := range d.src.Config().Profiles {
 		d.grantedProfiles[p.Name] = true
-		for _, dur := range p.Durables {
+		for _, dur := range p.DerivedDurables() {
 			d.granted[dur.Name] = true
 		}
 	}
@@ -333,6 +439,7 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 
 	d.syncBindings(ctx)
 	d.syncStops()
+	d.syncEndingTiers()
 	defer d.stopAllStops()
 	refresh := time.NewTicker(d.cfg.RefreshInterval)
 	defer refresh.Stop()
@@ -349,6 +456,7 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 		case <-refresh.C:
 			d.syncBindings(ctx)
 			d.syncStops()
+			d.syncEndingTiers()
 			// The stream reads run off the loop, one pass at a time.
 			if rechecking.CompareAndSwap(false, true) {
 				d.bg.Add(1)
@@ -416,28 +524,42 @@ func (d *Dispatcher) syncBindings(ctx context.Context) {
 	cfg := d.src.Config()
 	want := map[string]string{} // durable name -> profile
 	durables := map[string]lib.DispatchDurable{}
-	var added, addedProfiles []string
+	// What each connection slot lacks a grant for: one slot, or one per
+	// bucket, so only the buckets whose profiles changed reconnect.
+	added := map[int][]string{}
+	addedProfiles := map[int][]string{}
 	d.mu.Lock()
 	for _, p := range cfg.Profiles {
+		slot := d.slotOf(p.Name)
 		if !d.grantedProfiles[p.Name] {
-			addedProfiles = append(addedProfiles, p.Name)
+			addedProfiles[slot] = append(addedProfiles[slot], p.Name)
 		}
-		for _, dur := range p.Durables {
+		for _, dur := range p.DerivedDurables() {
 			want[dur.Name], durables[dur.Name] = p.Name, dur
 			if !d.granted[dur.Name] {
-				added = append(added, dur.Name)
+				added[slot] = append(added[slot], dur.Name)
 			}
 		}
 	}
-	cooling := d.now().Before(d.regrantNotBefore)
+	now := d.now()
+	var start []int
+	for slot, rs := range d.regrants {
+		if (len(added[slot]) > 0 || len(addedProfiles[slot]) > 0) && !now.Before(rs.notBefore) {
+			start = append(start, slot)
+		}
+	}
 	d.mu.Unlock()
-	if (len(added) > 0 || len(addedProfiles) > 0) && !cooling && d.regranting.CompareAndSwap(false, true) {
+	for _, slot := range start {
+		rs := d.regrants[slot]
+		if !rs.regranting.CompareAndSwap(false, true) {
+			continue
+		}
 		d.bg.Add(1)
-		go func() {
+		go func(slot int, durs, profiles []string) {
 			defer d.bg.Done()
-			defer d.regranting.Store(false)
-			d.regrant(ctx, want, durables, added, addedProfiles)
-		}()
+			defer rs.regranting.Store(false)
+			d.regrant(ctx, slot, want, durables, durs, profiles)
+		}(slot, added[slot], addedProfiles[slot])
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -451,7 +573,7 @@ func (d *Dispatcher) syncBindings(ctx context.Context) {
 			delete(d.granted, name)
 		}
 	}
-	now := d.now()
+	now = d.now()
 	for name, profile := range want {
 		if !d.granted[name] || d.subs[name] != nil || d.binding[name] || now.Before(d.bindRetry[name].next) {
 			continue
@@ -475,7 +597,8 @@ func (d *Dispatcher) syncBindings(ctx context.Context) {
 // the held bind refuses) gets another reconnect, with backoff, up to
 // RegrantAttempts; then it is logged as an error and left for the next
 // refresh. Held work is untouched throughout (lib.Client.Reconnect).
-func (d *Dispatcher) regrant(ctx context.Context, want map[string]string, durables map[string]lib.DispatchDurable, added, addedProfiles []string) {
+func (d *Dispatcher) regrant(ctx context.Context, slot int, want map[string]string, durables map[string]lib.DispatchDurable, added, addedProfiles []string) {
+	rs := d.regrants[slot]
 	backoff := d.cfg.RegrantBackoff
 	pending := added
 	for attempt := 1; attempt <= d.cfg.RegrantAttempts; attempt++ {
@@ -486,11 +609,12 @@ func (d *Dispatcher) regrant(ctx context.Context, want map[string]string, durabl
 			backoff *= 2
 		}
 		rctx, cancel := context.WithTimeout(ctx, d.cfg.ReconnectTimeout)
-		err := d.bus.Reconnect(rctx)
+		err := d.busForSlot(slot).Reconnect(rctx)
 		cancel()
 		d.reconnects.Add(1)
+		rs.reconnects.Add(1)
 		if err != nil {
-			d.log.Warn("reconnect for new durables' grants", "attempt", attempt, "err", err)
+			d.log.Warn("reconnect for new durables' grants", "connection", d.slotName(slot), "attempt", attempt, "err", err)
 			continue
 		}
 		// A profile's `.supervisor` grant can't be probed without publishing;
@@ -527,13 +651,13 @@ func (d *Dispatcher) regrant(ctx context.Context, want map[string]string, durabl
 		}
 		d.mu.Unlock()
 		if len(refused) == 0 {
-			d.log.Info("reconnected for new durables and profiles", "durables", added, "profiles", addedProfiles, "attempts", attempt)
+			d.log.Info("reconnected for new durables and profiles", "connection", d.slotName(slot), "durables", added, "profiles", addedProfiles, "attempts", attempt)
 			return
 		}
 		pending = refused
 	}
 	d.mu.Lock()
-	d.regrantNotBefore = d.now().Add(d.cfg.RegrantCooldown)
+	rs.notBefore = d.now().Add(d.cfg.RegrantCooldown)
 	d.mu.Unlock()
 	d.log.Error("durables still not bindable after reconnecting; trying again after the cooldown",
 		"durables", pending, "attempts", d.cfg.RegrantAttempts, "cooldown", d.cfg.RegrantCooldown)
@@ -575,7 +699,7 @@ func (d *Dispatcher) bindNow(ctx context.Context, profile string, dur lib.Dispat
 }
 
 func (d *Dispatcher) subscribe(ctx context.Context, profile string, dur lib.DispatchDurable) (lib.HeldSubscription, error) {
-	return d.bus.SubscribeHeld(ctx, lib.SubscribeConfig{
+	return d.busFor(profile).SubscribeHeld(ctx, lib.SubscribeConfig{
 		Stream:    d.cfg.Stream,
 		Durable:   dur.Name,
 		Subject:   lib.ProfileDurableFilter(profile, dur.Tier, dur.Kind),
@@ -586,6 +710,23 @@ func (d *Dispatcher) subscribe(ctx context.Context, profile string, dur lib.Disp
 
 // Reconnects counts the reconnects config changes have cost.
 func (d *Dispatcher) Reconnects() int64 { return d.reconnects.Load() }
+
+// BucketReconnects is the reconnects config changes cost bucket b's
+// connection; 0 for a dispatcher with no buckets or a bucket out of range.
+func (d *Dispatcher) BucketReconnects(b int) int64 {
+	if d.buckets == nil || b < 0 || b >= len(d.regrants) {
+		return 0
+	}
+	return d.regrants[b].reconnects.Load()
+}
+
+// slotName names a connection slot in logs.
+func (d *Dispatcher) slotName(slot int) string {
+	if d.buckets == nil {
+		return "single"
+	}
+	return lib.DispatcherBucketCredential(slot)
+}
 
 func (d *Dispatcher) bind(ctx context.Context, profile string, dur lib.DispatchDurable) {
 	name := dur.Name
@@ -682,7 +823,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	}
 
 	now := d.now()
-	cluster, ref, err := d.admit(ctx, del, snap, prof, hk, now)
+	adm, ref, err := d.admit(ctx, del, snap, prof, hk, now)
 	if errors.Is(err, errStopped) {
 		d.dropUnstartedJob(ctx, log, hk)
 		d.stopQueued(ctx, log, del, hk)
@@ -716,7 +857,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	// as a probe: it is never stamped as one, so its end can't close the
 	// breaker while the probe runs.
 	family := d.probesChild(prof.Name, tier, kind, del.Envelope().CorrelationID)
-	h, why := d.reserve(snap, prof, tier, kind, taskID)
+	h, why := d.reserve(snap, prof, tier, kind, taskID, d.permitJobOffPool(prof, tier, adm.changeRequested, adm.cluster))
 	if h != nil {
 		// A stop heard since admission read the stream (onStop marks only
 		// the holdings it finds, and this one is new): mark it, so the
@@ -744,23 +885,39 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 		return
 	}
 	d.offeringWaiting(hk)
-	h.cluster = cluster
+	h.cluster, h.changeRequested = adm.cluster, adm.changeRequested
+	h.trigger, h.claims = adm.trigger, adm.claims
+	h.script = adm.script
 
 	// Job mode needs the profile's Job template; without it (the chart
 	// didn't install the Job admission policy) the task goes to the (profile,
 	// tier)'s pool. The operator builds pools for the read tier only, so an
 	// unattended task with no pool pod was refused at admission (noRunner).
-	if h.unattended && d.jobs != nil && len(prof.JobTemplate) > 0 {
+	// A permit-carrying task runs only in its own one-pod Job, at any tier
+	// and of any kind (#5646): admission refused one with no Job runner for
+	// its tier (change-needs-job), and the mint gives a pool pod no permit.
+	if (h.unattended || carriesPermit(h.changeRequested, h.cluster)) && d.jobRunner(prof, h.tier) {
 		h.onJob = true
 		var ended bool
 		rec, key, ended, err = d.runJob(ctx, log, del, snap, prof, h)
 		if ended {
-			// The Job path ended the task itself (no worker): it no
+			// The Job path ended the task itself (no worker, or its tier
+			// ended while the Job started): it no
 			// longer waits.
 			d.clearWaiting(hk)
 			return
 		}
 	} else {
+		// A submission is replaced under the same subject (admission reads
+		// changeRequested from each delivery), so an earlier pass may have
+		// launched a Job for this task while it carried a permit. That Job
+		// goes before the task is offered to a pool pod, or its pod would wait
+		// for an offer until its deadline, outside every cap. Attempted under
+		// Job mode (the config carries jobLabels) whatever the profile's
+		// template says now; without it the dispatcher has no Jobs Role.
+		if len(snap.JobLabels) > 0 {
+			d.dropUnstartedJob(ctx, log, hk)
+		}
 		rec, key, err = d.handOff(ctx, log, del, snap, prof, h)
 	}
 	if errors.Is(err, errStopped) {
@@ -836,8 +993,10 @@ func (d *Dispatcher) followHolder(ctx context.Context, log *slog.Logger, del lib
 // written the refusal stands, so its terminal is owed even to a stop, for up
 // to reportAfterStop; one still unpublished then (or lost to a crash) stays
 // unpublished, since the redelivery finds the tombstone and is acked as a
-// replay. A repeat terminal is a duplicate the stream drops (its envelope id
-// is fixed).
+// replay. A repeat terminal after a lost ack is a duplicate the stream drops
+// on the five-token form (its envelope id is fixed per task); on the
+// six-token form, whose id is drawn again after a failed send, it can be a
+// second identical final status, which readers fold past.
 func (d *Dispatcher) reject(ctx context.Context, log *slog.Logger, del lib.Delivery, hk holdKey, ref *refusal) {
 	d.endUnstarted(ctx, log, del, hk, lib.StateRejected, ref)
 }
@@ -854,9 +1013,13 @@ func (d *Dispatcher) endUnstarted(ctx context.Context, log *slog.Logger, del lib
 	defer cancel()
 	// A stop leaves the terminal reportAfterStop more to land.
 	defer context.AfterFunc(ctx, func() { time.AfterFunc(reportAfterStop, cancel) })()
+	var refused terminalRefusal
 	for {
-		err := d.publishTerminal(pctx, hk, del.Envelope(), state, ref.reason, ref.detail)
+		err := d.publishTerminal(pctx, &refused, hk, del.Envelope(), state, ref.reason, ref.detail)
 		if err == nil {
+			break
+		}
+		if d.terminalGivenUp(log, &refused, err, state, ref.reason) {
 			break
 		}
 		log.Warn("publish the rejection terminal; retrying", "err", err)
@@ -895,8 +1058,8 @@ const capHeld = "already held here"
 // failed for it: it stays queued. A submission already held here (a second
 // delivery that raced the first past handle's check) is refused as capHeld,
 // never given a second holding.
-func (d *Dispatcher) reserve(snap lib.DispatchConfig, prof lib.DispatchProfile, tier, kind, taskID string) (*holding, string) {
-	unattended := d.cfg.unattended(tier)
+func (d *Dispatcher) reserve(snap lib.DispatchConfig, prof lib.DispatchProfile, tier, kind, taskID string, permitJob bool) (*holding, string) {
+	unattended := d.cfg.unattendedFor(prof, tier)
 	shared := snap.Ceiling - snap.ChildReserve - snap.InteractiveReserve
 
 	d.mu.Lock()
@@ -939,8 +1102,10 @@ func (d *Dispatcher) reserve(snap lib.DispatchConfig, prof lib.DispatchProfile, 
 		return nil, "the free slots are reserved for other kinds"
 	}
 	h := &holding{profile: prof.Name, tier: tier, kind: kind, taskID: taskID, unattended: unattended,
-		probe:    d.breakers.probeEpoch(prof.Name, tier, d.now()),
-		renewals: make(chan renewal, renewalBuffer), done: make(chan struct{})}
+		permitJob: permitJob, renewals: make(chan renewal, renewalBuffer), done: make(chan struct{})}
+	if !permitJob {
+		h.probe = d.breakers.probeEpoch(prof.Name, tier, d.now())
+	}
 	d.active[hk] = h
 	return h, ""
 }
@@ -1128,7 +1293,7 @@ func (d *Dispatcher) offerTo(ctx context.Context, log *slog.Logger, envelope []b
 		// can't be minted (the pod's UID changed, or the signer failed)
 		// is an offer withdrawn, as a declined one is: nothing is
 		// written, and the next pod is tried.
-		confirm := lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: h.taskID}
+		confirm := lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: h.taskID, Script: h.script}
 		if d.mint != nil {
 			var err error
 			confirm.TaskCredential, confirm.ProxyToken, err = d.taskCredentials(log, h, pod, uid, deadline)
@@ -1142,7 +1307,8 @@ func (d *Dispatcher) offerTo(ctx context.Context, log *slog.Logger, envelope []b
 		key := lib.ProfileLeaseKey(h.profile, h.tier, pod, h.taskID)
 		rec := lib.LeaseRecord{TaskID: h.taskID, Pod: pod, Kind: h.kind,
 			ConfirmedAt: now, RenewedAt: now, ExpiresAt: now.Add(h.lease),
-			Deadline: deadline, LeaseSeconds: snap.LeaseSeconds, RenewSeconds: snap.RenewSeconds}
+			Deadline: deadline, LeaseSeconds: snap.LeaseSeconds, RenewSeconds: snap.RenewSeconds,
+			OnJob: h.onJob}
 		if err := d.putLease(ctx, key, rec); err != nil {
 			// Unrecorded, the task can't be confirmed: a restart
 			// would not know it had started.
@@ -1177,12 +1343,22 @@ func (d *Dispatcher) offerTo(ctx context.Context, log *slog.Logger, envelope []b
 
 // taskCredentials mints the task credential (audience nats) and, when the
 // task names a cluster, the credential-proxy token for the pod being
-// confirmed (#3889). Both name the task, its profile and tier, the pod and
-// the UID it had at the offer; a pod whose UID has changed since (deleted
+// confirmed (#3889). A task that names no cluster gets a credential-proxy
+// token only as a report credential (#5619): at the unattended tier with a
+// checked trigger, and then with no target, which the broker holds to the
+// audit-report routes; or as a claims-only credential (#5624, claimsOnlyTurn):
+// a top-level turn whose checked claims are interactive, carrying the
+// requester and interactive and nothing else. Any other checked trigger or
+// run claims on a task with no cluster are logged as dropped, and nothing is
+// minted for them. Both name the task,
+// its profile and tier, the pod and the UID it had at the offer; a pod whose UID has changed since (deleted
 // and re-created under its name) is not the pod that accepted, and gets
 // nothing. Both expire at the offer's deadline plus the callout's clock-skew
 // allowance, capped at the max lifetime from now so the callout never
-// refuses one as too long-lived. Each is read back with the key's public
+// refuses one as too long-lived. The proxy token carries the
+// vcs:proposal-create permit when the submission asked for a change and the
+// task runs on a Job of its own (#5646), and no permits claim at all
+// otherwise (#3993); the bus credential never carries one. Each is read back with the key's public
 // half before it is used, and only its jti is logged, never the token.
 func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid string, deadline time.Time) (natsToken, proxyToken string, err error) {
 	if now := d.pool.PodUID(h.profile, h.tier, pod); now != uid {
@@ -1194,25 +1370,103 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		expires = limit
 	}
 	base := taskcred.Claims{Task: h.taskID, Profile: h.profile, Tier: h.tier, Pod: pod, PodUID: uid, Expires: expires}
-	natsToken, err = d.mintOne(log, base, taskcred.AudienceNATS, nil, now)
+	natsToken, err = d.mintOne(log, base, taskcred.AudienceNATS, nil, nil, runClaims{}, now)
 	if err != nil {
 		return "", "", err
 	}
-	if h.cluster != nil {
-		proxyToken, err = d.mintOne(log, base, taskcred.AudienceCredentialProxy, h.cluster, now)
+	if claimsOnlyTurn(h) {
+		// A claims-only credential (#5624, Track 7): a person's own top-level
+		// turn naming no cluster, whose checked claims say it is interactive.
+		// It carries the requester and interactive and nothing else, so a
+		// later step (a schedule tool) can read interactive from the turn
+		// itself. The broker grants it nothing: it admits the holder as a pod
+		// with no task. Only those two claims go on it, never a scheduled run.
+		rc := runClaims{requester: h.claims.requester, interactive: true}
+		if h.claims.scheduledRun != nil {
+			// Can't happen today (interactive with a scheduled run fails
+			// the grant's own validation), but say so if it ever does.
+			log.Warn("run claims dropped: a claims-only credential carries only the requester and interactive, so none carries the scheduled run", "claims", runClaims{scheduledRun: h.claims.scheduledRun}.names(), "tier", h.tier, "pod", pod)
+		}
+		proxyToken, err = d.mintOne(log, base, taskcred.AudienceCredentialProxy, nil, nil, rc, now)
 		if err != nil {
 			return "", "", err
 		}
+	} else if h.cluster != nil {
+		proxy := base
+		// The permit goes only on a Job's pod, the task's alone. A pool
+		// pod runs the next task too, so a permit task that reached one
+		// (admission refuses it) is minted no permit, and its writes are
+		// refused.
+		if carriesPermit(h.changeRequested, h.cluster) {
+			if h.onJob {
+				proxy.Permits = []taskcred.Permit{taskcred.PermitVCSProposalCreate}
+			} else {
+				log.Error("a task with a confirmed change reached a pool pod; minting no write permit", "task", h.taskID, "profile", h.profile, "tier", h.tier)
+			}
+		}
+		proxyToken, err = d.mintOne(log, proxy, taskcred.AudienceCredentialProxy, h.cluster, h.trigger, h.claims, now)
+		if err != nil {
+			return "", "", err
+		}
+	} else if h.trigger != nil && h.tier == taskcred.ReportTier {
+		// A report credential (#5619): an unattended task a trigger started,
+		// naming no cluster, so there is nothing to confine it to. The
+		// broker takes it on the audit-report routes alone. The tier is the
+		// literal one taskcred and the broker require, not any
+		// unattended-mode tier: a grant binds a trigger only at it.
+		proxyToken, err = d.mintOne(log, base, taskcred.AudienceCredentialProxy, nil, h.trigger, h.claims, now)
+		if err != nil {
+			return "", "", err
+		}
+	} else if h.trigger != nil {
+		// Admission checked the trigger, but a grant binds one only at the
+		// unattended tier, so this shouldn't happen. Said, not silent, and
+		// nothing is minted: a credential with no target confines nothing.
+		log.Warn("trigger dropped: the task names no cluster and is not at the unattended tier, so no credential-proxy token carries it", "trigger", h.trigger.Name, "tier", h.tier, "pod", pod)
+	}
+	if proxyToken == "" && h.claims.any() {
+		// Only the credential-proxy token carries the run claims, and this
+		// task gets none. Named by field, never by value: a requester's
+		// subject is a person's pseudonym.
+		log.Warn("run claims dropped: no credential-proxy token is minted for the task, so none carries them", "claims", h.claims.names(), "tier", h.tier, "pod", pod)
 	}
 	return natsToken, proxyToken, nil
 }
 
+// claimsOnlyTurn reports whether h gets a claims-only credential-proxy
+// token (#5624, taskcred.Claims.ClaimsOnly): a top-level task, never a child,
+// naming no cluster and no trigger, below the report tier, whose
+// verifier-checked run claims (h.claims is empty unless the verifier answered
+// RunClaimsChecked) name a requester and say interactive. A requester alone
+// is not enough: it never implies interactive, and nothing reads it here.
+// Admission already refuses an interactive child; the kind is checked again
+// so a child never holds one even if that check moved.
+func claimsOnlyTurn(h *holding) bool {
+	return h.kind == lib.SubmitKindTop && h.cluster == nil && h.trigger == nil &&
+		h.tier != taskcred.ReportTier && h.claims.requester != nil && h.claims.interactive
+}
+
 // mintOne mints one credential for aud, reads it back and logs its jti.
-func (d *Dispatcher) mintOne(log *slog.Logger, c taskcred.Claims, aud taskcred.Audience, target *taskcred.Target, now time.Time) (string, error) {
+// rc goes on the credential as its run claims; taskcred takes them on
+// AudienceCredentialProxy alone, so every other audience is minted with none.
+func (d *Dispatcher) mintOne(log *slog.Logger, c taskcred.Claims, aud taskcred.Audience, target *taskcred.Target, trigger *taskcred.Trigger, rc runClaims, now time.Time) (string, error) {
 	c.Audience = aud
 	if target != nil {
 		t := *target
 		c.Target = &t
+	}
+	if trigger != nil {
+		t := *trigger
+		c.Trigger = &t
+	}
+	if rc.requester != nil {
+		r := *rc.requester
+		c.Requester = &r
+	}
+	c.Interactive = rc.interactive
+	if rc.scheduledRun != nil {
+		sr := *rc.scheduledRun
+		c.ScheduledRun = &sr
 	}
 	token, err := d.mint(c)
 	if err != nil {
@@ -1222,7 +1476,7 @@ func (d *Dispatcher) mintOne(log *slog.Logger, c taskcred.Claims, aud taskcred.A
 	if err != nil {
 		return "", fmt.Errorf("the %s credential just minted does not verify: %w", aud, err)
 	}
-	log.Info("task credential minted", "pod", c.Pod, "audience", string(aud), "jti", back.ID, "expires", back.Expires)
+	log.Info("task credential minted", "pod", c.Pod, "audience", string(aud), "jti", back.ID, "expires", back.Expires, "permits", back.Permits)
 	return token, nil
 }
 
@@ -1258,8 +1512,16 @@ func (d *Dispatcher) adopt(ctx context.Context, log *slog.Logger, del lib.Delive
 	if renew <= 0 {
 		renew = min(seconds(snap.RenewSeconds), lease/3)
 	}
-	h := &holding{profile: hk.profile, tier: hk.tier, kind: hk.kind, taskID: hk.taskID, unattended: d.cfg.unattended(hk.tier), onJob: d.cfg.unattended(hk.tier) && d.jobs != nil,
-		lease: lease, renew: renew, pod: pod, confirmed: true,
+	h := &holding{profile: hk.profile, tier: hk.tier, kind: hk.kind, taskID: hk.taskID, unattended: d.cfg.unattendedFor(prof, hk.tier),
+		// The record says (#5646); one from an older dispatcher doesn't, and
+		// its task ran on a Job only at an unattended tier. A delete of a Job
+		// never made is no error.
+		onJob: d.jobs != nil && (rec.OnJob || d.cfg.jobPossible(prof, hk.tier)),
+		// A Job at a tier that isn't unattended is a permit-carrying task's
+		// alone, which stays clear of the pool's breaker as it did before
+		// the restart.
+		permitJob: rec.OnJob && !d.cfg.unattendedFor(prof, hk.tier),
+		lease:     lease, renew: renew, pod: pod, confirmed: true,
 		renewals: make(chan renewal, renewalBuffer), done: make(chan struct{})}
 	d.mu.Lock()
 	if first := d.active[hk]; first != nil {
@@ -1317,10 +1579,19 @@ func (d *Dispatcher) hold(ctx context.Context, log *slog.Logger, del lib.Deliver
 	if h.stopRequested {
 		stopAt = stopDeadline(d.src.Config(), d.now())
 	}
+	ended := h.tierEnded
 	d.mu.Unlock()
+	if ended { // marked before the hold began, or a re-adopted task
+		d.endTierHeld(ctx, log, del, h, key, rec)
+		return
+	}
 	for {
 		select {
 		case <-h.stopc:
+			if d.tierEndedOn(h) {
+				d.endTierHeld(ctx, log, del, h, key, rec)
+				return
+			}
 			if stopAt.IsZero() {
 				stopAt = stopDeadline(d.src.Config(), d.now())
 				log.Info("stop requested; the executor has a grace to end the task", "until", stopAt)
@@ -1335,7 +1606,7 @@ func (d *Dispatcher) hold(ctx context.Context, log *slog.Logger, del lib.Deliver
 			}
 			if r.final {
 				log.Info("task finished", "pod", rec.Pod)
-				if !d.stopRequestedOn(h) {
+				if !d.stopRequestedOn(h) && !h.permitJob {
 					d.breakers.finished(h.profile, h.tier, h.probe)
 				}
 				d.settle(ctx, log, del, h, key, rec)
@@ -1355,7 +1626,7 @@ func (d *Dispatcher) hold(ctx context.Context, log *slog.Logger, del lib.Deliver
 				// against 90s), so a worker that went silent on the stop is
 				// counted here: silent for a renewal and a tick is a worker
 				// lost, and a stop must not hide one.
-				if !now.Before(graceUntil) && now.Sub(rec.RenewedAt) > h.renew+max(h.renew/ticksPerRenewal, minTick) {
+				if !h.permitJob && !now.Before(graceUntil) && now.Sub(rec.RenewedAt) > h.renew+max(h.renew/ticksPerRenewal, minTick) {
 					d.breakers.expired(d.src.Config(), h.profile, h.tier, now)
 				}
 				d.stopHeld(ctx, log, del, h, key, rec)
@@ -1366,7 +1637,7 @@ func (d *Dispatcher) hold(ctx context.Context, log *slog.Logger, del lib.Deliver
 				// Its worker renewed to the end, so it was no worker loss: the
 				// probe of this opening closes the breaker as on a finish. A
 				// stopped task never closes it.
-				if !d.stopRequestedOn(h) {
+				if !d.stopRequestedOn(h) && !h.permitJob {
 					d.breakers.finished(h.profile, h.tier, h.probe)
 				}
 				d.fail(ctx, log, del, h, key, rec, ReasonDeadlineExceeded,
@@ -1381,8 +1652,11 @@ func (d *Dispatcher) hold(ctx context.Context, log *slog.Logger, del lib.Deliver
 				// Counted even for a stopped task: a worker lost is a worker
 				// lost, and a stop must not hide one (stopping each poisoned
 				// task would keep the breaker shut). Only closing is denied
-				// a stopped task.
-				d.breakers.expired(d.src.Config(), h.profile, h.tier, now)
+				// a stopped task. A permit Job at a pool's tier is not the
+				// pool's worker, so it isn't counted on the pool's breaker.
+				if !h.permitJob {
+					d.breakers.expired(d.src.Config(), h.profile, h.tier, now)
+				}
 				d.fail(ctx, log, del, h, key, rec, ReasonLeaseExpired,
 					fmt.Sprintf("worker %s stopped renewing at %s", rec.Pod, rec.RenewedAt.UTC().Format(time.RFC3339)))
 				return
@@ -1427,30 +1701,43 @@ func (d *Dispatcher) failAs(ctx context.Context, log *slog.Logger, del lib.Deliv
 }
 
 // publishTerminalRetry publishes a held task's terminal until it lands or
-// ctx ends, and says whether the task may be settled: it landed, or its
-// profile has been gone from the install config for DroppedTerminalGiveUp.
-// A dropped profile's .supervisor grant goes at the next reconnect, so its
-// terminal could be refused for good; it is given up on, logged as an
-// error, and the task settled anyway, rather than hold its slot until a
-// restart. A profile still listed is retried for as long as it takes.
+// ctx ends, and says whether the task may be settled: it landed, its profile
+// has been gone from the install config for DroppedTerminalGiveUp, or, on a
+// latched install, the server has refused the terminal for DroppedTerminalGiveUp
+// (terminalGivenUp). A dropped profile's .supervisor grant goes at the next
+// reconnect, so its terminal could be refused for good; it is given up on,
+// logged as an error, and the task settled anyway, rather than hold its slot
+// until a restart. That check comes first, so a dropped profile keeps its own
+// log line on a latched install too, and not terminalGivenUp's
+// terminal-unpublished. On an unlatched install a profile still listed is
+// retried for as long as it takes, as before the six-token form.
 func (d *Dispatcher) publishTerminalRetry(ctx context.Context, log *slog.Logger, del lib.Delivery, h *holding, state lib.TaskState, reason, detail string) bool {
 	var droppedAt time.Time
+	var refused terminalRefusal
 	for {
 		// Each attempt is bounded on its own: a refused publish is never
 		// acked, and the caller's context may have no deadline at all.
 		actx, cancel := context.WithTimeout(ctx, kvOpTimeout)
-		err := d.publishTerminal(actx, h.key(), del.Envelope(), state, reason, detail)
+		err := d.publishTerminal(actx, &refused, h.key(), del.Envelope(), state, reason, detail)
 		cancel()
 		if err == nil {
 			return true
 		}
-		if _, listed := profileOf(d.src.Config(), h.profile); listed {
+		_, listed := profileOf(d.src.Config(), h.profile)
+		switch {
+		case listed:
 			droppedAt = time.Time{}
-		} else if droppedAt.IsZero() {
+		case droppedAt.IsZero():
 			droppedAt = d.now()
-		} else if d.now().Sub(droppedAt) >= d.cfg.DroppedTerminalGiveUp {
+		case d.now().Sub(droppedAt) >= d.cfg.DroppedTerminalGiveUp:
 			log.Error("gave up on the terminal of a task whose profile left the install config; settling it without one",
 				"state", state, "reason", reason, "after", d.cfg.DroppedTerminalGiveUp, "err", err)
+			return true
+		}
+		// A dropped profile's refusals are its own bound's, above.
+		if !listed {
+			refused.since = time.Time{}
+		} else if d.terminalGivenUp(log, &refused, err, state, reason) {
 			return true
 		}
 		log.Warn("publish the failure terminal; retrying", "err", err)
@@ -1459,6 +1746,73 @@ func (d *Dispatcher) publishTerminalRetry(ctx context.Context, log *slog.Logger,
 		}
 	}
 }
+
+// terminalRefusal is one terminal's retry state across its attempts: the
+// start of its run of permission refusals, for terminalGivenUp's bound, and
+// the six-token terminal's envelope id (sixTokenTerminalID), drawn on the
+// first attempt and again after any attempt that fails (publishTerminal).
+type terminalRefusal struct {
+	since time.Time
+	id    string
+}
+
+// terminalGivenUp decides, after a failed terminal publish, whether to stop
+// retrying and settle the task without a terminal (#5301). Only a latched
+// install (the dispatch config's six-token profileSupervisorForm) gives up:
+// there the five-token form is no profile task's terminal past the readers'
+// cutoff, so there is nothing to fall back to, and a refusal that outlasts
+// DroppedTerminalGiveUp (a grant that never reached the connection) would
+// otherwise hold the task's slot until a restart. Only a permission refusal
+// counts (errSupervisorPublishRefused: the server refused the six-token
+// publish while the attempt ran): the bound starts at the first and runs
+// while every failed attempt is one. Any other failure (a disconnect, no
+// responders, a timeout with no refusal, a JetStream API error) resets it, so
+// a NATS or TASKS outage of any length is retried and the terminal lands
+// after it. An unlatched install keeps retrying, as it always has. A
+// duplicate ack is never a failure: the six-token terminal's id is random per
+// retry loop (sixTokenTerminalID), so a duplicate is that loop's own send.
+//
+// Giving up is loud: the Error log names ReasonTerminalUnpublished, and the
+// health line counts it (supervisorGiveUps). The requester sees no terminal;
+// the gateway ends a task with no events as never started, and holds one with
+// executor events until the user's stop.
+func (d *Dispatcher) terminalGivenUp(log *slog.Logger, r *terminalRefusal, err error, state lib.TaskState, reason string) bool {
+	if d.src.Config().ProfileSupervisorForm != lib.ProfileSupervisorFormProfile || !errors.Is(err, errSupervisorPublishRefused) {
+		r.since = time.Time{}
+		return false
+	}
+	now := d.now()
+	if r.since.IsZero() {
+		r.since = now
+		return false
+	}
+	if now.Sub(r.since) < d.cfg.DroppedTerminalGiveUp {
+		return false
+	}
+	d.giveUpTerminal(log, state, reason, d.cfg.DroppedTerminalGiveUp, err)
+	return true
+}
+
+// giveUpTerminal records a task settled without its terminal: counted and
+// logged at Error under ReasonTerminalUnpublished, on an alert line
+// (terminalUnpublishedAlert) that names the profile, tier and task (the
+// caller's logger carries them). The give-up has no other carrier: the
+// refused six-token publish is the channel that would have told the gateway,
+// so the requester sees no end until a stop (#6884).
+func (d *Dispatcher) giveUpTerminal(log *slog.Logger, state lib.TaskState, reason string, after time.Duration, err error) {
+	d.supervisorGiveUps.Add(1)
+	log.Error(terminalUnpublishedAlert+": gave up on a profile task's terminal on the six-token supervisor subject; settling it without one, and the requester sees no end until a stop",
+		"settle", ReasonTerminalUnpublished, "state", state, "reason", reason, "after", after, "err", err)
+}
+
+// terminalUnpublishedAlert starts the give-up's log line, the fixed prefix a
+// log-based alert matches (the repo's ALERT-line convention, as
+// chat_delivery_watch's): on GKE, resource.type="k8s_container"
+// resource.labels.container_name="dispatcher"
+// jsonPayload.msg:"ALERT dispatcher_terminal_unpublished". It means a
+// profile's six-token supervisor grant never reached the dispatcher's
+// connection for DroppedTerminalGiveUp: an install fault.
+const terminalUnpublishedAlert = "ALERT dispatcher_terminal_unpublished"
 
 // settle ends a task whose outcome is decided (its final renewal came, or
 // its failure terminal is written): it turns the lease record into a
@@ -1927,14 +2281,14 @@ func submitRetention(cfg lib.DispatchConfig) time.Duration {
 }
 
 // tierBoundLocked reports whether every durable of a (profile, tier) the
-// config lists is bound. Callers hold d.mu.
+// config derives is bound. Callers hold d.mu.
 func (d *Dispatcher) tierBoundLocked(cfg lib.DispatchConfig, profile, tier string) bool {
 	prof, ok := profileOf(cfg, profile)
 	if !ok {
 		return false
 	}
 	n := 0
-	for _, dur := range prof.Durables {
+	for _, dur := range prof.DerivedDurables() {
 		if dur.Tier != tier {
 			continue
 		}

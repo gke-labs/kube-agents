@@ -122,7 +122,13 @@ func TestTheAgentProfileCRDBoundsAllowedTiers(t *testing.T) {
 		{nil, true},
 		{[]string{"read"}, true},
 		{[]string{"read", "unattended"}, true},
-		{[]string{"admin"}, false},
+		// Any DNS label up to 10 characters (#3659): a name with no Tier is
+		// the operator's to refuse (TierUnknown), not the CRD's.
+		{[]string{"admin"}, true},
+		{[]string{"read", "unattended", "oncall", "nightly"}, true},
+		{[]string{"tooverylong"}, false},              // 11 characters
+		{[]string{"on-call"}, false},                  // a hyphen: durable names would collide
+		{[]string{"read", "a", "b", "c", "d"}, false}, // 5 items
 		{[]string{"Read"}, false},
 		{[]string{"read", "read"}, false},
 		{[]string{}, true}, // omitempty: an empty list is absent, which means read
@@ -299,10 +305,9 @@ func TestAnUnmarkedNamespaceIsNotTheProfileNamespace(t *testing.T) {
 	}
 }
 
-// The delete helpers the flip and the deletion use remove the agent's quota
-// and fence from the profile namespace, and leave an object of the same name
-// that isn't its. (The flip's call sites are in
-// TestTheProfileFenceAloneDrivesTheTeardown, which runs cleanupA2A.)
+// The delete helpers the deletion uses remove the agent's quota and fence
+// from the profile namespace, and leave an object of the same name that
+// isn't its.
 func TestTheProfileDeleteHelpersTakeOnlyTheAgentsOwn(t *testing.T) {
 	c, scheme := startEnvtest(t)
 	ctx := context.Background()
@@ -715,6 +720,47 @@ func TestThePlatformAgentCRDBoundsTheDispatchIntervals(t *testing.T) {
 			t.Errorf("case %d (%+v) refused: %v", i, tc.tuning, err)
 		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
 			t.Errorf("case %d (%+v) = %v, want a refusal saying %q", i, tc.tuning, err, tc.want)
+		}
+	}
+}
+
+// spec.harness.sessionWorker.type admits only claude-code (or nothing):
+// antigravity is not selectable until its worker isolation lands.
+func TestThePlatformAgentCRDAdmitsOnlyKnownSessionHarnesses(t *testing.T) {
+	cfg, scheme := startEnvtestConfig(t)
+	c, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	const ns = "platformagent-session-harness"
+	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
+		t.Fatal(err)
+	}
+	for i, tc := range []struct {
+		worker *agentv1alpha1.SessionWorkerSpec
+		admit  bool
+	}{
+		{nil, true},
+		{&agentv1alpha1.SessionWorkerSpec{}, true},
+		{&agentv1alpha1.SessionWorkerSpec{Type: "claude-code"}, true},
+		{&agentv1alpha1.SessionWorkerSpec{Type: "antigravity"}, false},
+		{&agentv1alpha1.SessionWorkerSpec{Type: "claude"}, false},
+		{&agentv1alpha1.SessionWorkerSpec{Type: "Claude-Code"}, false},
+	} {
+		agent := a2aTestAgent()
+		agent.Name = fmt.Sprintf("agent-%d", i)
+		agent.Namespace = ns
+		agent.Spec.Harness = &agentv1alpha1.HarnessSpec{
+			ProjectID: envtestHarnessProject, Location: envtestHarnessLocation, ClusterName: envtestHarnessCluster,
+			SessionWorker: tc.worker,
+		}
+		err := c.Create(ctx, agent)
+		if (err == nil) != tc.admit {
+			t.Errorf("case %d (%+v): err %v, want admit=%v", i, tc.worker, err, tc.admit)
+		}
+		if err == nil {
+			_ = c.Delete(ctx, agent)
 		}
 	}
 }

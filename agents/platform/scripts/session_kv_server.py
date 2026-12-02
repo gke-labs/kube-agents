@@ -24,8 +24,8 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from datetime import datetime, timezone
-from typing import Any, Dict, NamedTuple, Optional, Sequence, Set
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Dict, NamedTuple, Optional, Sequence, Set
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, wait as futures_wait
 from contextlib import ExitStack, asynccontextmanager, closing, nullcontext
 from pathlib import Path
@@ -37,7 +37,11 @@ from agent_common_server import _run_env, CONFIG_PATH, DOTENV_PATH
 import board_health_card
 import board_snapshot
 import chat_notify
+import clean_merges
+import dial_state
+from fix_recipes import registry as fix_recipes_registry
 import cron_schedule
+import findings_nudge_card
 import findings_queue
 import gitops_workspace
 import kanban_board_health
@@ -59,11 +63,14 @@ logger = logging.getLogger("session_kv_server")
 # `.env` is agent-writable (`save_env_value`), and `load_dotenv` adds any key the
 # container env lacks, which on an install that did not opt in is exactly these.
 _OPERATOR_ONLY_ENV_KEYS = ("INCIDENT_TRIAGE_OPEN_PULL_REQUEST", "INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS")
-# The home channel a today-era `/sethome` or first chat mirrored into that
-# `.env` (Hermes' persist_home_channel). Under `next` with the operator's
+# The home channel a `/sethome` or first chat on an earlier release's Hermes Slack
+# platform mirrored into that `.env` (Hermes' persist_home_channel). With the operator's
 # projection mounted, the projected file is the channel the gateway posts
 # into, so the mirror must not fill the key the container env lacks.
 _PROJECTED_HOME_ENV_KEYS = ("SLACK_HOME_CHANNEL",)
+# Joins the per-platform no-route refusals when the gateway holds more than one
+# backend with no home channel; chat_delivery_watch reads refusals joined by it.
+NO_CHAT_ROUTE_JOIN = "; "
 
 # The origin of a unit of work (docs/designs/proposal-origin.md §2.1): one value
 # per session, written once under ORIGIN_KEY in its metadata, with the chat
@@ -83,6 +90,16 @@ ORIGIN_PLATFORM_MAX_CHARS = 64
 ORIGIN_JOB_ID_MAX_CHARS = 256
 PROPOSAL_URL_MAX_CHARS = 2048
 PROPOSAL_OPENED_AT_MAX_CHARS = 64
+# The post-merge check's records (design gke-labs/kube-agents#5054, step 1,
+# "Record it"): one row per fix pull request, written when its proposal is
+# claimed and the install's POST_MERGE_CHECK switch is not off. The kinds of
+# fix the check knows, by the fleet audit's check id, which is the first segment
+# of its finding id (`<check>.<cluster>.<namespace>.<object>`); the kind is
+# derived from that id here, never taken from the caller. Both this and the
+# pr_opened plugin read the kinds from fix_recipes/registry.py.
+POST_MERGE_KINDS = tuple(sorted(fix_recipes_registry.kinds()))
+POST_MERGE_RISK_PENDING_KIND = "risk:pending"
+POST_MERGE_FIELD_MAX_CHARS = 256
 # The upward compression walk `_session_origin` takes, as
 # deploy/docker/patches/kanban_event_routing.py `_compression_ancestors` takes it.
 ORIGIN_COMPRESSION_END_REASON = "compression"
@@ -92,6 +109,19 @@ ORIGIN_COMPRESSION_WALK_MAX = 32
 # sessions are in that profile's `state.db`, not in this server's own.
 GATEWAY_PROFILE_ENV = "HERMES_GATEWAY_PROFILE"
 ORIGIN_DB_TIMEOUT_SECONDS = 5.0
+# The eval run tag of a session (deploy/docker/patches/eval_run_tag.py): which
+# eval run, case and repetition an API turn belongs to, as the harness sent it
+# in X-Kube-Agents-Eval-Run. Written only while the install has
+# KUBEAGENTS_EVAL_RUN_TAGS on, once per session (the first write wins), in a
+# table of its own so no session_metadata blob is rewritten for it. Read back
+# through compression, as the origin record is.
+SESSION_EVAL_RUNS_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS session_eval_runs ("
+    " session_id TEXT PRIMARY KEY, eval_run TEXT NOT NULL, recorded_at TEXT DEFAULT CURRENT_TIMESTAMP)"
+)
+SESSION_EVAL_RUN_KEY = "eval_run"
+# `<run>/<case>/<rep>`, the pattern eval_run_tag.TAG_RE and the replay proxy hold.
+SESSION_EVAL_RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/[0-9]{1,6}")
 # The board's origin stamp (`_stamp_board_task_origin`, the drift backlog's
 # writer), a side table in the kanban database that the first stamp wins.
 KANBAN_TASK_ORIGINS_SCHEMA = """
@@ -151,6 +181,9 @@ async def _lifespan(_app: FastAPI):
     # The data volume check runs on its own thread for the life of the server;
     # see check_data_volume.
     threading.Thread(target=_data_volume_monitor, name="data-volume-monitor", daemon=True).start()
+    # The autonomy dial's level, reported to the broker every minute while
+    # KUBEAGENTS_DIAL is on; the thread reads the switch each minute.
+    dial_state.start_reporter()
     yield
 
 
@@ -158,6 +191,10 @@ app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=_lifespa
 
 SESSION_KV_DB_PATH = os.getenv("SESSION_KV_DB_PATH", "/var/lib/kube-agents/session/session_kv.db")
 CLEANUP_TTL_DAYS = int(os.getenv("SESSION_KV_CLEANUP_TTL_DAYS", "14"))
+# How long a read of a thread's stored report waits on a locked database.
+INCIDENT_DB_TIMEOUT_SECONDS = 5.0
+# The report stored for one chat thread.
+INCIDENT_REPORT_QUERY = "SELECT report FROM incidents WHERE chat_id = ? AND thread_id = ?"
 
 # The data volume warning. A full volume fails every kanban and session write
 # with a bare `disk I/O error` and nothing in chat says why, so this server, the
@@ -223,6 +260,8 @@ SQLITE_INT64_MAX = (1 << 63) - 1
 # task's full report in one response.
 FEED_EVENTS_DEFAULT_LIMIT = 50
 FEED_EVENTS_MAX_LIMIT = 500
+# `since` on the feed: the ledger's own `created_at` form, UTC, no zone.
+FEED_EVENTS_SINCE_FORMAT = "%Y-%m-%d %H:%M:%S"
 FEED_TASKS_DEFAULT_LIMIT = 50
 FEED_TASKS_MAX_LIMIT = 200
 # Per-task child rows `GET /v1/tasks/{id}` returns, the same ceilings the admin
@@ -262,7 +301,7 @@ PRE_KANBAN_STATUS_COMPLETED = "completed"
 PRE_KANBAN_STATUS_FAILED = "failed"
 # Upper bound for an unclosed front-door routing turn before it is treated as
 # stale rather than permanently `in_progress`. `_start_agent_turn` uses a 300s
-# client-side `urlopen` read timeout, but the Hermes gateway turn can continue
+# client-side read timeout, but the Hermes gateway turn can continue
 # running server-side (and a single MCP call in `agents/platform/config.yaml`
 # allows up to 420s: `connect_timeout: 120` + `timeout: 300`), so 900s (15m)
 # gives slow multi-step routing turns headroom before marking them stale.
@@ -348,6 +387,21 @@ TRIAGE_RETRY_MAX_DELAY_S = 60.0
 TRIAGE_RETRY_JITTER = (0.5, 1.0)
 # The gateway's loopback address, when PLATFORM_API_URL does not name one.
 PLATFORM_API_URL_DEFAULT = "http://127.0.0.1:8642"
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """A 3xx from the gateway API is an error, not a place to send the key to again."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
+        return None
+
+
+# The gateway API is on the pod's loopback address by default: a proxy from the
+# environment must not get a turn's prompt, and urllib does not leave out a
+# loopback host by itself. It follows no redirect either: urllib sends the
+# `Authorization` header again to the next URL, and a 200 answer there reads as
+# a session made or a turn started.
+_GATEWAY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirects())
 # A start queued longer than this still gets one attempt, then no retry, whatever
 # the budget says: the wait bounds the retries, never the first try.
 TRIAGE_QUEUE_WAIT_LIMIT_S = 1200.0
@@ -510,8 +564,9 @@ CONVERSATION_HASHED_PREFIX = "h-"
 CONVERSATION_HASHED_HEX_CHARS = 32
 # The conversation key's prefix for each platform the A2A gateway can hold, as
 # the gateway spells its session-record keys (gchatConversationID,
-# slackConversationID); a key for another backend is refused.
-CONVERSATION_KEY_PREFIXES = {"google_chat": "gchat:", "slack": "slack:", "console": "console:"}
+# slackConversationID, teamsConversationID); a key for another backend is
+# refused.
+CONVERSATION_KEY_PREFIXES = {"google_chat": "gchat:", "slack": "slack:", "teams": "teams:", "console": "console:"}
 # The metadata key the route is kept under. Its own key, not the row's
 # platform/chat_id/thread_id: those are a chat thread's address, which other
 # readers (send_notification, the delegation headers) use as one, and a
@@ -618,7 +673,9 @@ CHAT_REPORT_MAX_BYTES = 1024 * 1024
 # created at runtime keeps posting its final message.
 IMAGE_PLATFORM_ROSTER = "/opt/platform-template/cron/jobs.json"
 # The field the relay plugin (deploy/docker/plugins/chat/adapter.py) sends on
-# every scheduled delivery and `report_to_chat` never does.
+# every scheduled delivery, and onboarding's lost-summaries stage
+# (bootstrap_delivery.resend_lost_summaries) when it re-posts a first-run
+# audit that found no home channel; `report_to_chat` never does.
 SCHEDULER_LEG_KEY = "also_delivered_to"
 # deploy/docker/plugins/chat/adapter.py: SCHEDULER_FAILURE_FIELD, set when the
 # delivery is the scheduler's failure line for the run.
@@ -993,6 +1050,19 @@ DEPLOYMENT_POD_NAME_RE = re.compile(r"^(.*?)-[a-f0-9]{8,10}-[a-z0-9]{5}$")
 # name segments (`log-bd`) and fold different owners together; a missed fold
 # only announces an event, a wrong one silences it.
 POD_TEMPLATE_HASH_POD_RE = re.compile(r"^(.*?)-[4-9bcdf]{8,10}-[a-z0-9]{5}$")
+# A Deployment pod's name that Kubernetes cut, for display like
+# DEPLOYMENT_POD_NAME_RE. The name generator keeps at most 58 characters of
+# `<deployment>-<hash>-` and appends its five with no separator. With a
+# ten-character hash, a Deployment named in 47 to 56 characters has pods that
+# end in a hyphen, what is left of the hash, and the five
+# (`...-55c6d97c65q5rwx`). Only a name of exactly 63 characters can be one. At
+# least four characters of the hash must be left: with fewer, the start of a
+# name segment (`db`, `cache`) passes for a hash, and such a name stays as it
+# is. A segment that starts with four or more of the hash's characters still
+# passes: nothing in a name tells it from a hash. No fold key is read from
+# this pattern.
+K8S_GENERATED_NAME_MAX = 63
+CUT_DEPLOYMENT_POD_NAME_RE = re.compile(r"^(.*)-[4-9bcdf]{4,10}[a-z0-9]{5}$")
 # The Pod's owning workload, as the watcher reads it from the Pod's controller
 # ownerReference (cmd/k8s-event-watcher/owner.go): `context.controller_ref`,
 # "<Kind>/<name>" in the event's namespace, or empty when the Pod has no
@@ -1051,6 +1121,40 @@ WORKLOAD_INCIDENT_INDEX_TERM = (
 PR_OPENED_EVENT_KIND = "pr_opened"
 PROPOSAL_URL_RE = re.compile(r"^(https?://[^/\s]+/\S+)(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/)(\d+)(?:[/?#](?:(?!/-/|/issues/|/pull/|/pulls/|/pull-requests/|/merge_requests/)\S)*)?$")
 PROPOSAL_OPEN_STATE = "open"
+_PROPOSAL_URL_PREFIX_RE = re.compile(r"https?://[^/\s]+/")
+_PROPOSAL_URL_MARKERS = ("/pull/", "/-/merge_requests/", "/pulls/", "/pull-requests/")
+_PROPOSAL_URL_TAIL_REFUSED = ("/-/", "/issues/", "/pull/", "/pulls/", "/pull-requests/", "/merge_requests/")
+
+
+def proposal_url_parts(url: str) -> tuple[str, int] | None:
+    """``(repository url, number)``, PROPOSAL_URL_RE's two groups, when it matches ``url``; else None.
+
+    The same answer as that pattern, found by string search rather than a
+    backtracking match, for text a caller sends: its ``\\S+`` before the
+    marker alternation is polynomial on a crafted url.
+    """
+    prefix = _PROPOSAL_URL_PREFIX_RE.match(url)
+    if prefix is None or any(c.isspace() for c in url):
+        return None
+    rest = url[prefix.end():]
+    found = []
+    for marker in _PROPOSAL_URL_MARKERS:
+        at = rest.find(marker, 1)
+        while at != -1:
+            found.append((at, marker))
+            at = rest.find(marker, at + 1)
+    # The pattern's greedy group takes the last marker that leaves a valid tail.
+    for at, marker in sorted(found, reverse=True):
+        start = end = at + len(marker)
+        while end < len(rest) and rest[end].isdecimal():
+            end += 1
+        tail = rest[end:]
+        if end == start or (tail and tail[0] not in "/?#"):
+            continue
+        if any(refused in tail[1:] for refused in _PROPOSAL_URL_TAIL_REFUSED):
+            continue
+        return url[: prefix.end() + at], int(rest[start:end])
+    return None
 # How many of the workload's most recent incidents are searched for a fix.
 FIX_PR_INCIDENTS_SCANNED = 5
 # The forge lookup's budget for the whole search; past it the event is
@@ -1231,6 +1335,11 @@ DRIFT_ALERT_EMOJI = "🔀"
 # group on.
 DRIFT_LEDGER_REASON = "OutOfBandChange"
 
+# The titles a drift triage gives its two usual options. A title is the button
+# slack_ux_incident draws for the option, so these are what a person presses.
+DRIFT_REVERT_TITLE = "Put Git's version back"
+DRIFT_KEEP_TITLE = "Keep it · update Git"
+
 # What a drift card says when the install has no usable GitOps repository
 # registered (gitops_preflight's NO_REGISTERED_REPO, which also covers entries
 # that are all unusable). The object may well be synced from a repository by a
@@ -1249,9 +1358,10 @@ DRIFT_NO_GITOPS_LINE = (
 
 # The `join` value the detector sends when it actually read the live object's
 # `managedFields` (`joinEnriched` in k8s-operator/cmd/drift-detector/join.go).
-# Any other value means ownership is absent because the lookup did not happen,
-# which is a different fact from an object that has no other owners — and the
-# card has to say which.
+# Any other value the detector sends means ownership is absent because the
+# lookup did not happen, which is a different fact from an object that has no
+# other owners — and the card has to say which. One more value is the
+# daemon's own: DRIFT_JOIN_NOT_STORED, on a row stored without the list.
 DRIFT_JOIN_ENRICHED = "enriched"
 
 # What a card or chat line says where the detector sent a field empty. The
@@ -1268,9 +1378,9 @@ DRIFT_UNKNOWN_FIELD = "unknown"
 # misstate it. The title is stored on the session's routing row, where
 # gateway/slack_ux_incident.py reads it; Slack's rename refuses `·`, so " in ".
 SLACK_PLATFORM = "slack"
-# The platforms a cron report's card goes to: Slack, and Google Chat where the gateway
-# routes it (spec.mode: next) and lays the card out (kanban_notifier.CHAT_UX_PLATFORMS).
-CARD_PLATFORMS = (SLACK_PLATFORM, chat_notify.GCHAT_PLATFORM)
+# The platforms a cron report's card goes to: Slack, and Google Chat and Microsoft Teams
+# where the gateway routes it and lays the card out (kanban_notifier.CHAT_UX_PLATFORMS).
+CARD_PLATFORMS = (SLACK_PLATFORM, chat_notify.GCHAT_PLATFORM, chat_notify.TEAMS_PLATFORM)
 CRASHLOOP_REASON = "CrashLoopBackOff"
 BACKOFF_REASON = "BackOff"
 IMAGE_PULL_MARKER = "pulling image"
@@ -1353,7 +1463,9 @@ DRIFT_MAX_RENDERED_PATHS = 12
 # principal with few of them are carded instead (DRIFT_BACKLOG_CARD_BELOW). An install queues such a
 # burst under the installer's own account, and triaging it one card at a time
 # spent the day's drift budget on kube-agents' own objects. A pod roll queues
-# whatever was published while it restarted.
+# whatever was published while it restarted. The route also takes live writes
+# to kube-agents' own objects (DRIFT_OWN_RELEASE_FEATURE and the comment above
+# DRIFT_OWN_RELEASE_KEY).
 #
 # Advertised in `/healthz` `features`, so a detector reading an older daemon
 # keeps sending every record as a card.
@@ -1362,7 +1474,11 @@ DRIFT_BACKLOG_FEATURE = "drift-backlog"
 # POST /v1/excluded-events, for the daily recap's count, only when it reads this
 # feature: an older daemon has no such route.
 ALERT_EXCLUDED_FEATURE = "alert-excluded"
-DAEMON_FEATURES = [DRIFT_BACKLOG_FEATURE, INJECT_FEATURE_FOLLOWUP, ALERT_EXCLUDED_FEATURE]
+# The detector marks a write to kube-agents' own objects, and sends a live one
+# to the digest route, only when it reads this feature: a daemon without it
+# digests by count alone and would word such a row as late.
+DRIFT_OWN_RELEASE_FEATURE = "drift-own-release"
+DAEMON_FEATURES = [DRIFT_BACKLOG_FEATURE, INJECT_FEATURE_FOLLOWUP, ALERT_EXCLUDED_FEATURE, DRIFT_OWN_RELEASE_FEATURE]
 # How far back POST /v1/excluded-events looks for the object's row to add to.
 # An hour, not a day: the daily recap selects rows by `created_at`, so a row
 # that kept collecting for a day after it was created would carry sightings
@@ -1385,14 +1501,17 @@ DRIFT_BACKLOG_HEADLESS = 3
 # Carded instead of digested (DRIFT_BACKLOG_CARD_BELOW). Its `notified` and
 # `session_id` then say what a live drift row's would.
 DRIFT_BACKLOG_CARDED = 4
-# A principal with fewer late rows than this in one digest gets a card for each
-# instead. The burst the digest exists for is one principal's install, tens of
+# A principal with fewer rows than this in one digest gets a card for each
+# late row and each CRD row instead. The burst the digest exists for is one principal's install, tens of
 # rows; one or two late rows are far more likely a person's edit made just
 # before a detector restart, which on main gets its triage.
 DRIFT_BACKLOG_CARD_BELOW = 3
-# The stored payload a carded row is rebuilt from. A backlog payload carries no
-# field ownership (the join is skipped), so it is small; one past this is
-# stored empty and its card is built from the row's columns.
+# The stored payload a carded row is rebuilt from. A late record carries no
+# field ownership (its join is skipped), so it is small. A live own-release
+# record is joined, and a CRD's ownership alone can pass this: such a payload
+# is stored without its ownership list, and one still past this is stored as
+# its decision keys (DRIFT_BACKLOG_DECISION_KEYS), with its card built from
+# the row's columns.
 DRIFT_BACKLOG_PAYLOAD_MAX_CHARS = 16384
 # The digest waits for the burst to stop (no new pending row for the quiet
 # period) so one install is one message, but no longer than the max wait after
@@ -1463,6 +1582,137 @@ SECONDS_PER_DAY = 86400.0
 # The max wait as the digest words it. The detector owns the number
 # (`backlogMaxWait` in subscriber.go); this text has to change with it.
 DRIFT_BACKLOG_MAX_WAIT_TEXT = "30 minutes"
+# Why a row is in the digest and not on a card of its own. A late row is the
+# route's first reason. The detector also sends here a live write to
+# kube-agents' own objects, which an upgrade makes under the installer's
+# account while the detector is pulling (`ownRelease.wrote` in the detector's
+# ownrelease.go); "late" would be a false statement about those. It marks the
+# payload with DRIFT_OWN_RELEASE_KEY: `crd` for one of the product's CRDs,
+# `release` for anything else of the release.
+#
+# Where a write lands does not show that an upgrade made it, so a `release`
+# row is digested only inside an upgrade window of its own principal. Helm
+# creates its record Secret for a new revision first in every upgrade and
+# rollback, and updates that Secret when the upgrade ends; the detector marks
+# the create with DRIFT_OWN_RELEASE_REVISION_KEY and the update with
+# DRIFT_OWN_RELEASE_REVISION_END_KEY. The window runs between the two, by the
+# audit time each record carries, because Pub/Sub delivers in no order. With
+# no end seen it runs DRIFT_UPGRADE_WINDOW_SECONDS, above the ten minutes the
+# installer gives Helm. Outside a window a live `release` row is carded
+# whatever its principal's count. A `crd` row needs no window: the installer
+# applies the CRDs before Helm starts, by a gap with no bound.
+DRIFT_OWN_RELEASE_KEY = "own_release"
+DRIFT_OWN_RELEASE_CRD = "crd"
+DRIFT_OWN_RELEASE_OBJECT = "release"
+DRIFT_OWN_RELEASE_REVISION_KEY = "own_release_revision"
+DRIFT_OWN_RELEASE_REVISION_END_KEY = "own_release_revision_end"
+# Set by the detector on a record that reached it late.
+DRIFT_LATE_KEY = "backlog"
+# When the change was made, RFC 3339 to the second.
+DRIFT_TIMESTAMP_KEY = "timestamp"
+DRIFT_UPGRADE_WINDOW_SECONDS = 900
+# Two records of one second cannot be put in order, and the audit time is cut
+# to the second on the way here.
+DRIFT_UPGRADE_SKEW_SECONDS = 2
+# How far back the ledger is read for the start and end of an upgrade: a row
+# decided now was made at most the digest's longest wait ago, and its upgrade
+# started at most a window before that.
+DRIFT_UPGRADE_LOOKBACK_SECONDS = DRIFT_UPGRADE_WINDOW_SECONDS + DRIFT_BACKLOG_MAX_WAIT_SECONDS
+# The payload keys a stored row keeps when the whole payload is over the cap:
+# what the digest decides on.
+DRIFT_BACKLOG_DECISION_KEYS = (
+    DRIFT_OWN_RELEASE_KEY,
+    DRIFT_OWN_RELEASE_REVISION_KEY,
+    DRIFT_OWN_RELEASE_REVISION_END_KEY,
+    DRIFT_LATE_KEY,
+    DRIFT_TIMESTAMP_KEY,
+)
+# What `_mark_drift_backlog_causes` writes on a claimed row: why it is here,
+# and for an upgrade row the upgrade it was made in.
+DRIFT_CAUSE_FIELD = "_cause"
+DRIFT_UPGRADE_FIELD = "_upgrade"
+DRIFT_CAUSE_LATE = "late"
+DRIFT_CAUSE_CRD = "crd"
+DRIFT_CAUSE_UPGRADE = "upgrade"
+# A live `release` row with no window that could not be carded (the ceiling
+# refused it, or its session could not be written), so the digest names it.
+DRIFT_CAUSE_NO_UPGRADE = "no-upgrade"
+# What the digest says of the rows of one cause, as (for one row, for several).
+# The late wording is the one the digest had before the other causes existed.
+DRIFT_BACKLOG_CAUSE_TEXT = {
+    DRIFT_CAUSE_NO_UPGRADE: (
+        "touched kube-agents' own objects with no Helm upgrade by the same principal seen under way and got no "
+        "drift alert (today's limit is spent, or the alert could not be recorded)",
+        "touched kube-agents' own objects with no Helm upgrade by the same principal seen under way and got no "
+        "drift alert (today's limit is spent, or the alert could not be recorded)",
+    ),
+    DRIFT_CAUSE_LATE: (
+        f"reached drift detection late (it queued before the detector started pulling, or waited over {DRIFT_BACKLOG_MAX_WAIT_TEXT})",
+        f"reached drift detection late (they queued before it started pulling, or waited over {DRIFT_BACKLOG_MAX_WAIT_TEXT})",
+    ),
+    DRIFT_CAUSE_CRD: (
+        "was made to kube-agents' own CRDs, as its installer makes them before an upgrade",
+        "were made to kube-agents' own CRDs, as its installer makes them before an upgrade",
+    ),
+    DRIFT_CAUSE_UPGRADE: (
+        "touched only kube-agents' own objects while a Helm upgrade by the same principal was under way",
+        "touched only kube-agents' own objects while a Helm upgrade by the same principal was under way",
+    ),
+}
+# The order the causes are listed in when a digest holds more than one: the
+# cause that needs a person first.
+DRIFT_BACKLOG_CAUSE_ORDER = (DRIFT_CAUSE_NO_UPGRADE, DRIFT_CAUSE_LATE, DRIFT_CAUSE_CRD, DRIFT_CAUSE_UPGRADE)
+# Why the rows have no card each, for one row and for several.
+DRIFT_BACKLOG_OUTCOME_TEXT = (
+    "it is listed here instead of triaged on a card of its own",
+    "they are listed here instead of triaged one card each",
+)
+# Said on the first line of a digest of several causes when some of its rows
+# are of DRIFT_CAUSE_NO_UPGRADE, for one such row and for several: the other
+# causes need nothing from a person.
+DRIFT_BACKLOG_REVIEW_TEXT = ("{count} needs review", "{count} need review")
+# The line that names the DRIFT_CAUSE_NO_UPGRADE rows: the ledger does not
+# record a row's cause, so the full list cannot say which rows they are.
+DRIFT_BACKLOG_REVIEW_LINE = "Review: {objects}"
+DRIFT_BACKLOG_REVIEW_OBJECT = "{principal} changed {object}"
+# One line, so that tests/test_drift_own_release_contract.py can read it and hold the eval fixture's copy to it.
+DRIFT_UPGRADE_LINE = "Helm upgrade: {principal} started revision {revision} of release {namespace}/{release} at {started} UTC."
+# How Helm names the Secret that records one revision of a release:
+# sh.helm.release.v1.<release>.v<revision>. The upgrade line names the release.
+DRIFT_HELM_RECORD_PREFIX = "sh.helm.release.v1."
+DRIFT_HELM_RECORD_REVISION_INFIX = ".v"
+# The audit time on a payload ends in the UTC designator, which
+# datetime.fromisoformat reads only as an offset.
+DRIFT_TIMESTAMP_UTC_DESIGNATOR = "Z"
+DRIFT_TIMESTAMP_UTC_OFFSET = "+00:00"
+# How the upgrade line shows a time: the form the ledger's own times have.
+DRIFT_UPGRADE_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+# How long the read of recent ledger rows waits on a locked database.
+DRIFT_UPGRADE_LEDGER_TIMEOUT_SECONDS = 5.0
+# The key of a payload's field ownership list, the part that grows with the object.
+DRIFT_OWNERS_KEY = "owners"
+# What a payload stored without that list says of its join, and what a card
+# made from it says of ownership: the join read it and the row does not hold
+# it, which is neither "not read" nor "read, and empty".
+# No longer than DRIFT_JOIN_ENRICHED, which it replaces, so the mark cannot
+# put a payload that the trim brought under the cap back over it.
+DRIFT_JOIN_KEY = "join"
+DRIFT_JOIN_NOT_STORED = "trimmed"
+DRIFT_OWNERS_NOT_STORED_LINE = (
+    "- **Field ownership: read, but too large to keep with this record.** Read the live object's "
+    "`managedFields` for it — do not treat its absence here as evidence that no other manager owns these fields."
+)
+# What the board card says after the count: why it is a card, and who acts on it.
+# Not named CARD_NOTE: CodeQL's clear-text queries read `card` followed by `no` as a card number.
+DRIFT_BACKLOG_BOARD_REMARK = (
+    "This install has no chat platform enabled, so this card is the digest. No agent acts on it: a person "
+    "reads it and archives it."
+)
+# The board card's title when its rows are not all late, for one row and for several.
+DRIFT_BACKLOG_MIXED_CARD_TITLE = (
+    "Drift backlog: {count} change listed here, not triaged on a card of its own",
+    "Drift backlog: {count} changes listed here, not triaged one card each",
+)
 
 # A stall's ledger row is graded Warning, on the watcher's scale, and claims no
 # alert quota: the producer's own per-tick cap is the only bound, by decision
@@ -1855,6 +2105,81 @@ def init_db() -> None:
                 )
                 """
             )
+            # The post-merge check's records, one per fix pull request: what it
+            # fixes, where it came from and which thread asked, written at open
+            # (POST /v1/post-merge/records). The environment, merge, edit,
+            # revert and outcome columns are filled later by the check itself.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS post_merge_records (
+                    url             TEXT PRIMARY KEY,
+                    repo            TEXT,
+                    number          INTEGER,
+                    kind            TEXT,
+                    finding_id      TEXT,
+                    project         TEXT,
+                    location        TEXT,
+                    cluster         TEXT,
+                    namespace       TEXT,
+                    object          TEXT,
+                    environment     TEXT,
+                    origin          TEXT,
+                    origin_platform TEXT,
+                    opened_at       TEXT,
+                    task_id         TEXT,
+                    thread_platform TEXT,
+                    thread_chat_id  TEXT,
+                    thread_id       TEXT,
+                    merged_at       TEXT,
+                    merge_commit    TEXT,
+                    closed_at       TEXT,
+                    merge_checked_at TEXT,
+                    applied_at      TEXT,
+                    sync_state      TEXT,
+                    health_baseline TEXT,
+                    health_result   TEXT,
+                    health_detail   TEXT,
+                    health_at       TEXT,
+                    health_checked_at TEXT,
+                    human_edited    INTEGER,
+                    reverted_at     TEXT,
+                    outcome         TEXT,
+                    outcome_at      TEXT,
+                    outcome_detail  TEXT,
+                    reported_at     TEXT,
+                    followup_state  TEXT,
+                    followup_attempts INTEGER,
+                    followup_detail TEXT,
+                    changed_paths   TEXT,
+                    risk_level      TEXT,
+                    reason_codes    TEXT
+                )
+                """
+            )
+            # Columns added after the initial table: `changed_paths` (files changed
+            # by a merged fix), `risk_level`, and `reason_codes` (broker-verified
+            # classification metadata populated on merge for risk-gated proposals).
+            # Each ALTER TABLE stays a string literal so check_sqlite_query_plans.py
+            # does not count it as an unreadable dynamic statement.
+            existing_pm_cols = {row[1] for row in conn.execute("PRAGMA table_info(post_merge_records)")}
+            if "changed_paths" not in existing_pm_cols:
+                try:
+                    conn.execute("ALTER TABLE post_merge_records ADD COLUMN changed_paths TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if "risk_level" not in existing_pm_cols:
+                try:
+                    conn.execute("ALTER TABLE post_merge_records ADD COLUMN risk_level TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if "reason_codes" not in existing_pm_cols:
+                try:
+                    conn.execute("ALTER TABLE post_merge_records ADD COLUMN reason_codes TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
             # One-time stamp tickets for a card's board origin; spent or
             # expired rows are removed by `cleanup_old_records`.
             conn.execute(
@@ -1894,6 +2219,7 @@ def cleanup_old_records(conn: sqlite3.Connection) -> None:
     # the next sweep re-offers. Their lifecycle is `state`, not age.
     # `cron_job_origins` and `proposals_opened` are absent too: a job's origin
     # holds for as long as the job exists, and the ledger is a durable count.
+    # So is `post_merge_records`: each row is a durable record of a fix pull request.
     try:
         # Delete incident reports and session metadata older than CLEANUP_TTL_DAYS
         param = f"-{CLEANUP_TTL_DAYS} days"
@@ -2636,6 +2962,11 @@ def clean_workload_name(kind: str, name: str) -> str:
         m = DEPLOYMENT_POD_NAME_RE.match(name)
         if m:
             return m.group(1)
+        # The same replica with a name that Kubernetes cut at 63 characters
+        if len(name) == K8S_GENERATED_NAME_MAX:
+            m = CUT_DEPLOYMENT_POD_NAME_RE.match(name)
+            if m:
+                return m.group(1)
         # Match pattern of statefulset/job/pod replica (e.g. -0 or -abcde)
         m = re.match(r"^(.*?)-[a-z0-9]{5}$", name)
         if m:
@@ -2702,7 +3033,9 @@ def get_severity_details(event_type: str, reason: str) -> tuple[str, str]:
 
 # The chat platforms this harness ships an egress path for, in the order a
 # message is posted to them and in the order a single-destination caller picks
-# one. Google Chat leads, and the ordering is the whole of #1094.
+# one. Google Chat leads, and the ordering is the whole of #1094. On an install
+# the A2A gateway serves, chat_notify.in_routed_order then puts a configured
+# home ahead of a learned one.
 #
 # #855 put Slack first, on the reasoning that a dual-platform install "resolves
 # the same way whichever branch answers". It does — and the answer it resolves
@@ -2715,16 +3048,25 @@ def get_severity_details(event_type: str, reason: str) -> tuple[str, str]:
 # This does not undo #855. That defect was a Slack-*only* install calling itself
 # google_chat, and resolution below is per platform: with Google Chat off,
 # nothing puts it in the list whatever the order says.
-CHAT_PLATFORMS = ("google_chat", "slack")
+CHAT_PLATFORMS = ("google_chat", "slack", "teams")
+
+# The platforms this resolver names only when the A2A gateway routes them
+# (`chat_notify.routes`); no config file or environment signal enables them
+# here. Teams on the Hermes path has its own cron delivery (`deliver: teams`)
+# and was never a destination of these callers; the gateway's Teams backend
+# is, through its chat.notify route. The gateway serves Teams unless
+# spec.integration.teams.backend is "hermes", or the CR names no backend and
+# the operator runs with A2A_TEAMS_BACKEND=false.
+# The twin in chat_platforms.py carries the same tuple.
+ROUTE_ONLY_PLATFORMS = ("teams",)
 
 # Per-platform environment signals, consulted only when no config file settles
-# the question. The relay URL leads each list because the operator sets it on
-# this container exactly when the matching `spec.integration.<p>.enabled` is
-# true and this pod is the platform's consumer (platformagent_manifests.go, the
-# GoogleChat/Slack blocks in buildPodTemplateSpec and renderManagedEnv), so it
-# answers the question rather than approximating it. Under `mode: next` Google
-# Chat moves to the A2A gateway and the variable is absent here, which reads as
-# Chat not being this pod's to post to.
+# the question. The relay URL leads each list: it says that this pod is the
+# platform's consumer. The operator renders neither relay URL now: Google Chat
+# and Slack are the A2A gateway's (platformagent_manifests.go,
+# buildPodTemplateSpec and renderManagedEnv), so on an operator install both
+# relay URLs are absent here. SLACK_HOME_CHANNEL, later in Slack's list, is
+# still rendered when the CR has a home channel.
 #
 # SLACK_BOT_TOKEN is kept, and is inert on a deployed pod: a token is a
 # credential, so it lives in the credential-proxy container and never reaches
@@ -2747,10 +3089,11 @@ DEFAULT_CHAT_PLATFORM = "google_chat"
 HOME_CHANNEL_SETTINGS: Dict[str, str] = {
     "google_chat": "spec.integration.googleChat.homeChannel / GOOGLE_CHAT_HOME_CHANNEL",
     "slack": "spec.integration.slack.homeChannel / SLACK_HOME_CHANNEL",
+    "teams": "spec.integration.teams.homeChannel",
 }
 # The refusal when no platform can be named: no chat at all, a malformed home
 # channel the gateway refuses, or a backend this file has no route for.
-NO_CHAT_ROUTE_ERROR = "no Google Chat or Slack route to post to; check the chat integration and homeChannel"
+NO_CHAT_ROUTE_ERROR = "no Google Chat, Slack or Microsoft Teams route to post to; check the chat integration and homeChannel"
 
 
 def _mapping(value: object) -> dict:
@@ -2824,12 +3167,13 @@ def _slack_home_channel() -> str:
 
     Environment first, so an install whose CR sets the channel resolves exactly
     as it did before; the files are consulted only when it is absent, which is
-    the case that was broken. Under `spec.mode: next` a channel the gateway
-    learned is never rendered into the pod: the operator projects it into a
-    file the kubelet refreshes in place (chat_notify.home_file). A mounted file
-    decides, empty or not, so this answer is the channel the gateway posts
-    into; the config files `/sethome` writes in today mode count only where no
-    file is mounted, since the data volume keeps them across a mode switch.
+    the case that was broken. A channel the gateway learned is never rendered
+    into the pod: the operator projects it into a file the kubelet refreshes in
+    place (chat_notify.home_file). A mounted file decides, empty or not, so
+    this answer is the channel the gateway posts into; the config files
+    a `/sethome` on an earlier release's Hermes Slack platform wrote count only
+    where no file is mounted, since the data volume keeps them from before the gateway
+    held Slack.
     """
     env = os.environ.get("SLACK_HOME_CHANNEL", "").strip()
     if env:
@@ -2845,7 +3189,7 @@ def _slack_home_channel() -> str:
 
 
 def enabled_chat_platforms() -> list[str]:
-    """Every chat platform this install posts to, in CHAT_PLATFORMS order.
+    """Every chat platform this install posts to, in CHAT_PLATFORMS order, the routed ones in routing order.
 
     Three sources, most specific first, resolved **per platform** rather than
     per source — so a file that names one platform cannot silence another that
@@ -2869,15 +3213,19 @@ def enabled_chat_platforms() -> list[str]:
        than dropped because it is the truth on the installs that do write it.
     3. The environment signals above, for an install neither file describes.
 
-    One thing outranks all three: the platform ``chat_notify.routed_platform()``
-    names, from ``A2A_NOTIFY_PLATFORM`` or the projected home-channel file. Under
-    ``spec.mode: next`` the
-    managed scope says that platform's Hermes consumer is off because the A2A
-    gateway holds the backend, and posts to it go through the gateway instead,
-    so it is still a platform this install posts to, with a home channel or
-    (when it is the only chat platform) without one, the gateway keeping the
-    refused posts for a digest. The operator renders the variable only then,
-    and it is reserved against every other source.
+    One thing outranks all three: the platforms ``chat_notify.routed_platforms()``
+    names, from ``A2A_NOTIFY_PLATFORM``, ``A2A_NOTIFY_CONVERSATIONS`` and the
+    projected home-channel file. The managed scope says each such
+    platform's Hermes consumer is off because the
+    A2A gateway holds its backend, and posts to it go through the gateway
+    instead, so each is still a platform this install posts to. The operator
+    lists the armed routes with a CR home channel; ``routed_platforms()`` adds
+    a platform whose projected file names a learned home, after those, and takes every armed route when no
+    platform has a home, the gateway keeping the refused posts for a digest.
+    The routed platforms come back in that order (``chat_notify.in_routed_order``),
+    and the alert takes the first of them, so a configured home is picked
+    ahead of a learned one. The variables are the operator's, and
+    they are reserved against every other source.
 
     Never returns an empty list — an install that resolves to nothing gets
     DEFAULT_CHAT_PLATFORM.
@@ -2920,10 +3268,11 @@ def enabled_chat_platforms() -> list[str]:
 def _resolve_chat_platforms() -> tuple[list[str], Dict[str, bool]]:
     """Return `(resolved_platforms, explicit_config_choices)` across all sources.
 
-    Checks `chat_notify.routes(name)` first so `spec.mode: next` installs where
+    Checks `chat_notify.routes(name)` first so installs where
     the operator renders `platforms.<p>.enabled: false` into `/etc/hermes/config.yaml`
-    while routing notifications through the gateway (`A2A_NOTIFY_PLATFORM` or the
-    projected home-channel file) resolve that
+    while routing notifications through the gateway (`A2A_NOTIFY_PLATFORM`, the
+    projected home-channel file, or with neither, the `A2A_NOTIFY_CONVERSATIONS`
+    fallback) resolve that
     platform as enabled in both `enabled_chat_platforms` and `_chat_platforms_disabled`.
     """
     from_managed = _platforms_enabled_in(MANAGED_CONFIG_PATH)
@@ -2932,13 +3281,15 @@ def _resolve_chat_platforms() -> tuple[list[str], Dict[str, bool]]:
     resolved: list[str] = []
     explicit: Dict[str, bool] = {}
     for name in CHAT_PLATFORMS:
-        # Under next the managed scope says the Hermes platform is off, because
+        # The managed scope says the Hermes platform is off where
         # the A2A gateway holds the backend; posts to it go through the
         # gateway's chat.notify route instead (chat_notify.py), so it is
         # still a platform this install posts to.
         if chat_notify.routes(name):
             enabled = True
             explicit[name] = True
+        elif name in ROUTE_ONLY_PLATFORMS:
+            enabled = False
         elif name in from_managed:
             enabled = from_managed[name]
             explicit[name] = enabled
@@ -2952,7 +3303,9 @@ def _resolve_chat_platforms() -> tuple[list[str], Dict[str, bool]]:
             )
         if enabled:
             resolved.append(name)
-    return resolved, explicit
+    # The routed platforms in the routing rule's order, so every caller that
+    # takes one destination takes a configured home ahead of a learned one.
+    return chat_notify.in_routed_order(resolved), explicit
 
 
 def _chat_platforms_disabled() -> bool:
@@ -2977,17 +3330,21 @@ def _no_chat_route_error() -> str:
     It reaches `last_delivery_error` through the relay adapter and the 502, and
     from there the dashboard, `hermes cron list`, the cronjob tool's reply in
     chat and the `chat_delivery_watch` ledger issue. The gateway names its
-    backend whether or not a home channel is set, so with one named the cause is
-    the missing home channel; without one this cannot tell no chat from a
-    misconfigured one, so it guesses at neither. A pod the operator has routed
-    never reaches this: its send goes to the gateway, whose refusal says the
-    post is kept.
+    backends whether or not a home channel is set, so with any named the cause
+    is the missing home channel, one sentence per platform; without one this
+    cannot tell no chat from a misconfigured one, so it guesses at neither.
+    :func:`relay_cron_report` never reaches the per-platform branch:
+    ``chat_notify.routed_platforms()`` is empty only when no route is armed, and
+    then ``gateway_platforms()`` is empty too. The branch stays because
+    ``chat_delivery_watch.platforms_from`` reads its wording from ledger rows
+    that older pods wrote.
     """
-    platform = chat_notify.gateway_platform()
-    setting = HOME_CHANNEL_SETTINGS.get(platform)
-    if setting:
-        return f"composed but not delivered to {platform} (no home channel: set {setting})"
-    return NO_CHAT_ROUTE_ERROR
+    refusals = [
+        f"composed but not delivered to {platform} (no home channel: set {HOME_CHANNEL_SETTINGS[platform]})"
+        for platform in chat_notify.gateway_platforms()
+        if platform in HOME_CHANNEL_SETTINGS
+    ]
+    return NO_CHAT_ROUTE_JOIN.join(refusals) or NO_CHAT_ROUTE_ERROR
 
 
 def get_active_platform(platforms: Optional[list[str]] = None) -> str:
@@ -3021,7 +3378,7 @@ def get_active_platform(platforms: Optional[list[str]] = None) -> str:
 
 
 #: Returned by :func:`_post_initial_alert` when the send (`hermes send`, or
-#: `a2a notify` under next) reported success but no message id could be read
+#: `a2a notify` for a platform the gateway holds) reported success but no message id could be read
 #: out of its JSON stdout, or when `a2a notify` reported that the gateway took
 #: the request and did not answer in time. Distinct from
 #: `None`, which means the send itself failed. The caller must not try the next
@@ -3068,7 +3425,7 @@ def _post_initial_alert(active_platform: str, alert_msg: str, session_id: str = 
     """Send the initial warning alert and return the thread/message ID.
 
     Posts with `hermes send`, or with `a2a notify` for the platform the A2A
-    gateway holds under next (chat_notify.py). Four outcomes, not two: a thread
+    gateway holds (chat_notify.py). Four outcomes, not two: a thread
     id, `None` when the send failed, :data:`ALERT_SENT_WITHOUT_THREAD` when
     it succeeded (or may have) and the id could not be read, and
     :data:`ALERT_KEPT_FOR_DIGEST` when the gateway kept it for want of a home
@@ -3389,7 +3746,7 @@ def _gateway_failure(exc: Exception, turn_sent: bool) -> _GatewayAttempt:
     if isinstance(reason, ConnectionRefusedError):
         return _GatewayAttempt(START_RETRY, "refused", answered=False)
     detail = "timeout" if isinstance(reason, TimeoutError) else type(reason).__name__
-    # urlopen wraps an error raised while connecting or sending the request in
+    # urllib wraps an error raised while connecting or sending the request in
     # URLError; an error while waiting for the response (a read timeout) comes
     # out unwrapped. Only the unwrapped one may hide a turn that is running.
     if turn_sent and not isinstance(exc, urllib.error.URLError):
@@ -3414,7 +3771,7 @@ def _create_gateway_session(api_url: str, session_id: str, headers: Dict[str, st
             headers=headers,
             method="POST"
         )
-        with urllib.request.urlopen(req, timeout=TRIAGE_CREATE_TIMEOUT_S):
+        with _GATEWAY_OPENER.open(req, timeout=TRIAGE_CREATE_TIMEOUT_S):
             return _GatewayAttempt(START_OK)
     except urllib.error.HTTPError as exc:
         # It already exists: a retry after a create that timed out and still committed.
@@ -4251,8 +4608,13 @@ def _drift_ownership_block(payload: Dict[str, Any]) -> str:
     join happened and these managers own these fields. Only the second is a
     fact about the object. Presenting the first as the second is how an agent
     concludes nothing else manages a field that a GitOps controller owns.
+
+    A drift backlog row stored without its ownership list is a fourth: the
+    join happened and the list was not kept (DRIFT_JOIN_NOT_STORED).
     """
     join = _defang_drift_field(payload.get("join")) or DRIFT_UNKNOWN_FIELD
+    if join == DRIFT_JOIN_NOT_STORED:
+        return DRIFT_OWNERS_NOT_STORED_LINE
     if join != DRIFT_JOIN_ENRICHED:
         lookup_error = _defang_drift_field(payload.get("lookup_error"))
         detail = f" The lookup reported: {lookup_error}" if lookup_error else ""
@@ -4499,6 +4861,10 @@ def _drift_task_body(payload: Dict[str, Any]) -> str:
         f"declares, or change git to declare what is now live — and both are worth stating even when one is "
         f"obviously right, because the reader is deciding which state wins. For an object git does not declare "
         f"they are the ones above.\n\n"
+        f"**Title those two with these exact words,** because each title becomes the button a person presses in "
+        f"chat: the revert is `{DRIFT_REVERT_TITLE}`, and changing git to declare what is now live is "
+        f"`{DRIFT_KEEP_TITLE}`. The same words title a lone **Proposed fix** that does one of them. Any other "
+        f"option gets a short title of its own.\n\n"
         f"**With two or more options:** label them 'Option A', 'Option B', ... in order, name those same letters "
         f"in the call to action, and mark exactly one of them '✅ **Recommended: Option <letter>**'. "
         f"The template below shows that shape; repeat its Option line once for each further option.\n\n"
@@ -4517,8 +4883,14 @@ def _drift_task_body(payload: Dict[str, Any]) -> str:
         f"Format the report you pass to `kanban_complete`'s `result` exactly like this — "
         f"these three `##` sections are the only ones, and there is no fourth:\n\n"
         f"## What's wrong\n\n"
-        f"<1 sentence: who changed what, and whether it is still live>\n\n"
+        f"<object> on <cluster> was changed outside Git.\n\n"
+        f"<1-2 sentences: which field went from what to what, at what time and by whom, then whether the change "
+        f"still stands and what it means now>\n\n"
         f"## Why\n\n"
+        f"```diff\n"
+        f"- <field>: <its value before the change, or 'not shown by the cluster'>\n"
+        f"+ <field>: <its value now>\n"
+        f"```\n\n"
         f"- <What the live object shows now, and how it differs from what git declares (or that git declares "
         f"nothing for it), with the evidence>\n"
         f"- <What the change affects — availability, cost, security posture — in 1-2 sentences>\n\n"
@@ -4810,7 +5182,7 @@ def _start_agent_turn(api_url: str, session_id: str, query: str, headers: Dict[s
             headers=headers,
             method="POST"
         )
-        with urllib.request.urlopen(req, timeout=TRIAGE_CHAT_TIMEOUT_S) as resp:
+        with _GATEWAY_OPENER.open(req, timeout=TRIAGE_CHAT_TIMEOUT_S) as resp:
             if resp.status != 200:
                 logger.error(f"Gateway API chat execution failed (status {resp.status})")
             return _GatewayAttempt(START_OK)
@@ -5019,7 +5391,7 @@ def trigger_agent_troubleshooter(
 
     ``slack_alert_msg`` replaces ``alert_msg`` when the alert goes to Slack, and
     ``alert_title`` is recorded for a thread on a card platform: Slack, or Google
-    Chat under ``spec.mode: next``, with ``alert_kind`` beside it.
+    Chat or Microsoft Teams through the gateway, with ``alert_kind`` beside it.
 
     An exception releases the row's fold anchor before it propagates: the
     ledger row was written as admitted before this task was queued, and a task
@@ -5115,7 +5487,7 @@ def _trigger_agent_troubleshooter(
             notice = _TriageNotice(active_platform, thread_id, "")
             if (alert_title or alert_kind) and active_platform in CARD_PLATFORMS and (active_platform == SLACK_PLATFORM or chat_notify.routes(active_platform)):
                 # The title heads the plan the cards draw: on Slack, and on the
-                # platform the gateway lays the plan out for under spec.mode: next.
+                # platform the gateway lays the plan out for.
                 _record_alert_title(session_id, alert_title, alert_kind)
             # Armed here, before the gateway is contacted: an alert whose turn
             # never starts (session creation refused, the turn's POST failing)
@@ -5443,8 +5815,22 @@ def _ensure_session_row(session_id: str, profile: str, job_id: str, title: str =
         logger.error(f"Failed to create relay session row for {session_id}: {exc}")
 
 
+def _stored_incident_report(chat_id: str, thread_id: str) -> str:
+    """The text stored for a thread, or "" when it has none or the read fails."""
+    if not (chat_id and thread_id):
+        return ""
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=INCIDENT_DB_TIMEOUT_SECONDS)) as conn:
+            row = conn.execute(INCIDENT_REPORT_QUERY, (chat_id, thread_id)).fetchone()
+    except Exception as exc:
+        logger.error(f"Failed to read the stored report for thread {thread_id}: {exc}")
+        return ""
+    return str(row[0] or "") if row else ""
+
+
 def _store_incident_report(chat_id: str, thread_id: str, report: str) -> None:
-    """Persist the delivered text so a reply in this thread carries it back.
+    """Persist the delivered text so a reply in this thread carries it back
+    (for the findings nudge, the text and the finding ids it does not print).
 
     This is the half of the mechanism that makes the Chat Agent context-aware
     about something it did not investigate. `incident_context`
@@ -5561,9 +5947,9 @@ class AuditHeadline(NamedTuple):
 
 def _card_platform(platform: str, chat_id: str) -> bool:
     """Whether a cron report's card goes to ``platform``: with ``KAGE_SLACK_UX`` on, Slack
-    (Block Kit through the relay, or a chat message through the gateway under
-    ``spec.mode: next``), or Google Chat when the gateway routes it, where the gateway
-    lays the chat message out; and a destination, the thread's chat or the home
+    (Block Kit through the relay, or a chat message through the gateway when
+    it holds Slack), or Google Chat or Microsoft Teams when the gateway routes it, where
+    the gateway lays the chat message out; and a destination, the thread's chat or the home
     channel, which the gateway holds itself for the platform it routes."""
     routed = chat_notify.routes(platform)
     if not slack_presenter.enabled() or platform not in CARD_PLATFORMS or not (platform == SLACK_PLATFORM or routed):
@@ -5575,7 +5961,7 @@ def _slack_audit_headline(
     platform: str, message: str, chat_id: str, profile: str, job_id: str, deadline: float
 ) -> AuditHeadline | None:
     """With ``KAGE_SLACK_UX`` on, the headline a fleet-audit report leads with on a
-    card platform: Slack, or Google Chat under ``spec.mode: next``.
+    card platform: Slack, or Google Chat or Microsoft Teams through the gateway.
 
     None, and the leg posts `message` as it always has, unless every condition
     holds: the flag is on, the leg is a card platform with a channel known
@@ -5736,7 +6122,7 @@ def _post_audit_blocks(
 ) -> AuditPost | None:
     """Post the audit report as Block Kit (headline, findings, choice and link
     buttons, or the clean card); where it landed, or None to post text instead.
-    Under ``spec.mode: next`` the same card goes to the gateway as a chat
+    Where the gateway holds Slack the same card goes to it as a chat
     message instead (:func:`_post_audit_chat_via_gateway`).
 
     None, before anything is posted, when there are no blocks to build (no
@@ -5769,8 +6155,8 @@ def _post_summary_card(
     """Post the card of a fleet-audit report with no ledger issue (:func:`slack_audit_report.summary_card`).
 
     The no-ledger half of :func:`_post_audit_blocks`, with its outcomes: Block
-    Kit through the Slack relay, or under ``spec.mode: next`` a chat message
-    through the gateway; None, and the caller posts text, when neither is
+    Kit through the Slack relay, or a chat message through the gateway where
+    it holds Slack; None, and the caller posts text, when neither is
     there, the card cannot be built, or the post did not land.
     """
     routed = chat_notify.routes(platform)
@@ -5793,7 +6179,7 @@ def _post_audit_card(
     thread_id: str,
     deadline: float,
 ) -> AuditPost | None:
-    """Post a built audit card, ``(blocks, text)`` or under next ``(chat, text)``; where it landed, or None.
+    """Post a built audit card, ``(blocks, text)`` or ``(chat, text)`` through the gateway; where it landed, or None.
 
     The posting half of :func:`_post_audit_blocks`, whose docstring gives the
     outcomes.
@@ -5840,8 +6226,8 @@ def _post_audit_chat_via_gateway(
 ) -> AuditPost | None:
     """Post the audit report's card through the gateway's chat.notify route for ``platform``.
 
-    The next-stack half of :func:`_post_audit_blocks`: under ``spec.mode: next``
-    the broker's Slack relay is gone and the gateway holds the chat platform,
+    The gateway half of :func:`_post_audit_blocks`: where the gateway holds
+    Slack the broker's Slack relay is gone and the gateway holds the chat platform,
     Slack or Google Chat, so the card goes as a ``kube-agents.chat/v1`` message
     (``a2a notify --chat-file``, chat_notify.py) into the home channel, and the
     gateway lays it out, its buttons included. ``text`` is the message's fallback, which the gateway
@@ -5895,10 +6281,10 @@ def _post_audit_chat_via_gateway(
 def _post_failed_audit_via_gateway(
     platform: str, profile: str, job_id: str, report: str, chat_id: str, thread_id: str, deadline: float
 ) -> AuditPost | None:
-    """Under ``spec.mode: next``, post a failed fleet-audit report as its one line with the report folded under it.
+    """Through the gateway, post a failed fleet-audit report as its one line with the report folded under it.
 
     A reply in the thread reaches the gateway there, which cannot replay the
-    report as ``incident_context`` does under today, so the report rides in
+    report as ``incident_context`` did on the Hermes Slack platform, so the report rides in
     the message's fold (:func:`slack_audit_report.failed_chat`). None, and the
     caller posts the line as text, when the message cannot be built, too
     little of `deadline` is left, or the gateway did not post it.
@@ -5933,11 +6319,11 @@ def _slack_summary_text(platform: str, report: str, chat_id: str, profile: str, 
 def _board_health_card(platform: str, report: str, chat_id: str, job_id: str) -> dict | None:
     """With ``KAGE_SLACK_UX`` on, the board-health card the report was said with (:mod:`board_health_card`).
 
-    None, and the leg posts the report as written, unless the leg is Slack, the
-    flag is on, a channel is known (the leg's chat id or the Slack home
-    channel), the job is ``kanban-board-health``, and its card file was written
-    for this very report. Never raises: a card that cannot be read posts as
-    text.
+    None, and the leg posts the report as written, unless the leg is a card
+    platform (:func:`_card_platform`), the flag is on, a channel is known (the
+    leg's chat id or the home channel), the job is ``kanban-board-health``, and
+    its card file was written for this very report. Never raises: a card that
+    cannot be read posts as text.
     """
     if job_id != kanban_board_health.JOB_ID or not _card_platform(platform, chat_id):
         return None
@@ -5948,19 +6334,51 @@ def _board_health_card(platform: str, report: str, chat_id: str, job_id: str) ->
         return None
 
 
+def _post_sidecar_card(
+    platform: str,
+    profile: str,
+    job_id: str,
+    card: dict,
+    card_module: Any,
+    chat_id: str,
+    thread_id: str,
+    deadline: float,
+) -> AuditPost | None:
+    """Post a sidecar cron card through the gateway or Slack relay; None to fall back to text."""
+    routed = chat_notify.routes(platform)
+    if not (routed or slack_blocks_post.configured()):
+        return None
+    built = card_module.chat_from_card(card) if routed else card_module.blocks_from_card(card)
+    return _post_audit_card(platform, profile, job_id, built, routed, chat_id, thread_id, deadline)
+
+
 def _post_board_health_card(
     platform: str, profile: str, job_id: str, card: dict, chat_id: str, thread_id: str, deadline: float
 ) -> AuditPost | None:
     """Post the board-health card; where it landed, or None to post the report as text.
 
-    Block Kit through the Slack relay, or under ``spec.mode: next`` a chat
-    message through the gateway, with the outcomes of :func:`_post_audit_card`.
+    Block Kit through the Slack relay, or a chat message through the gateway
+    where it holds Slack, with the outcomes of :func:`_post_audit_card`.
     """
-    routed = chat_notify.routes(platform)
-    if not (routed or slack_blocks_post.configured()):
+    return _post_sidecar_card(platform, profile, job_id, card, board_health_card, chat_id, thread_id, deadline)
+
+
+def _load_findings_nudge_card(report: str, job_id: str) -> dict | None:
+    """Load the findings-nudge sidecar matching ``report``, or None when absent or stale."""
+    if job_id != findings_nudge_card.JOB_ID:
         return None
-    built = board_health_card.chat_from_card(card) if routed else board_health_card.blocks_from_card(card)
-    return _post_audit_card(platform, profile, job_id, built, routed, chat_id, thread_id, deadline)
+    try:
+        return findings_nudge_card.load(gitops_workspace.agent_home(), report)
+    except Exception as exc:  # noqa: BLE001 - the report still posts, as text
+        logger.warning(f"Relay for {job_id}: findings-nudge card unreadable, posting text: {exc!r}")
+        return None
+
+
+def _post_findings_nudge_card(
+    platform: str, profile: str, job_id: str, card: dict, chat_id: str, thread_id: str, deadline: float
+) -> AuditPost | None:
+    """Post the findings-nudge card; where it landed, or None to post the report as text."""
+    return _post_sidecar_card(platform, profile, job_id, card, findings_nudge_card, chat_id, thread_id, deadline)
 
 
 def _failed_audit_line(platform: str, report: str, chat_id: str, profile: str, job_id: str) -> str | None:
@@ -5972,7 +6390,7 @@ def _failed_audit_line(platform: str, report: str, chat_id: str, profile: str, j
     section (:func:`slack_audit_report.failed_line`), and the job runs the
     fleet-audit skill. The line is that section's first sentence, the agent's
     own words for what failed; the incident row the caller stores keeps the
-    whole report for a reply in the thread, and under ``spec.mode: next`` the
+    whole report for a reply in the thread, and through the gateway the
     report folds under the line instead (:func:`_post_failed_audit_via_gateway`).
     """
     if not _card_platform(platform, chat_id):
@@ -6367,12 +6785,10 @@ def relay_cron_report(
 
     An install with no chat route gets no send at all, where the fallback to
     DEFAULT_CHAT_PLATFORM would post to a platform it may not have (#3385): one
-    with neither platform, or a pod rendered before the operator routed its only
-    platform without a home channel (a routed pod sends, and the gateway refuses
-    and keeps the post). The error
-    names the platform and the setting that arms it, in the wording
-    `chat_delivery_watch` reads the platform from; see
-    :func:`_no_chat_route_error`.
+    with no armed route. An armed route with no home channel is routed through
+    the fallback, sends, and the gateway refuses and keeps the post. The
+    platform-naming wording of :func:`_no_chat_route_error` is reached only
+    with no armed route, so this path never produces it; see that function.
 
     No agent turn runs over the report. One did, to have the Chat Agent present
     it, and the turn replaced reports with replies about them ("noted.", a line
@@ -6450,8 +6866,15 @@ def relay_cron_report(
     # Legs whose Block Kit post landed with no ts to thread under: delivered,
     # with nothing to register.
     unthreaded: list[str] = []
+    nudge = None if truncation_notice else _load_findings_nudge_card(report, job_id)
     for platform in platforms:
         leg_chat_id, leg_thread_id = known_threads.get(platform, ("", ""))
+        if leg_thread_id and not chat_notify.names_thread(platform, leg_thread_id):
+            # The day's earlier report landed in a home with no threads (a
+            # Teams personal or group chat). This one is a post of its own
+            # there, so it goes out as the first did and the gateway draws
+            # it as a report, rating controls included, not as a reply.
+            leg_chat_id, leg_thread_id = "", ""
         try:
             headline = _slack_audit_headline(
                 platform, report, leg_chat_id, profile, job_id, posts_deadline
@@ -6470,6 +6893,10 @@ def relay_cron_report(
             # where it does not post, the report goes out as written.
             posted = _post_board_health_card(
                 platform, profile, job_id, board, leg_chat_id, leg_thread_id, blocks_deadline
+            )
+        elif nudge is not None and _card_platform(platform, leg_chat_id):
+            posted = _post_findings_nudge_card(
+                platform, profile, job_id, nudge, leg_chat_id, leg_thread_id, blocks_deadline
             )
         elif headline and not truncation_notice:
             posted = _post_audit_blocks(
@@ -6570,11 +6997,24 @@ def relay_cron_report(
     # `_store_incident_report` is INSERT OR REPLACE on `(chat_id, thread_id)`,
     # so writing those rows would overwrite each channel's stored context with a
     # report it never received and drop the one still on its screen.
+    #
+    # The findings nudge prints no id, and a day's nudges share the thread and
+    # its one row. So its newest context keeps the items of the nudges before
+    # it, read back from the row of each leg: replacing the row would leave a
+    # reply or a click under an earlier card with the newest card's items.
     registered = _lookup_platform_threads(session_id)
     for platform in threads:
         entry = registered.get(platform)
-        if entry:
-            _store_incident_report(entry[0], entry[1], message)
+        if not entry:
+            continue
+        stored_report = message
+        if job_id == findings_nudge_card.JOB_ID:
+            # Also with no card to hand (a truncated report, a card file missing or
+            # refused): its text alone must not erase the earlier cards' items.
+            stored_report = findings_nudge_card.thread_context_with_earlier(
+                nudge, message, _stored_incident_report(entry[0], entry[1])
+            )
+        _store_incident_report(entry[0], entry[1], stored_report)
 
     logger.info(
         f"Relayed {profile}/{job_id} report to {', '.join(threads)} "
@@ -6593,7 +7033,8 @@ def submit_cron_report(request_data: Dict[str, Any]) -> Dict[str, str]:
     """Relay a specialist's finished scheduled report to chat, and say whether it landed.
 
     Synchronous on purpose, unlike `/inject`. This route's caller is not an agent
-    turn waiting on a tool result — it is the cron scheduler's delivery step, and
+    turn waiting on a tool result — it is the cron scheduler's delivery step (or
+    onboarding's lost-summaries stage re-posting one of its deliveries), and
     its return value is what decides whether the run is recorded as delivered.
     Answering `accepted` before doing the work made every failure past this line
     invisible: `hermes send` exiting non-zero, unparseable `--json` stdout, or an
@@ -6861,7 +7302,8 @@ def post_drift_backlog(payload: Dict[str, Any]) -> Dict[str, str]:
     """Record one drift backlog record and owe it the next digest or a card.
 
     The detector posts here, with no session, a record it marked as having
-    reached it late (DRIFT_BACKLOG_FEATURE). Nothing here spends quota or starts
+    reached it late (DRIFT_BACKLOG_FEATURE), or a live write to kube-agents' own
+    objects (DRIFT_OWN_RELEASE_FEATURE). Nothing here spends quota or starts
     a turn: the burst this exists for is an install's or a pod roll's own
     writes, and one card each is what spent the drift budget on them.
 
@@ -6880,7 +7322,14 @@ def post_drift_backlog(payload: Dict[str, Any]) -> Dict[str, str]:
     cluster = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "")
     stored_payload = json.dumps(payload)
     if len(stored_payload) > DRIFT_BACKLOG_PAYLOAD_MAX_CHARS:
-        stored_payload = ""
+        # A card made from this row still has to say who changed what and when.
+        trimmed = {key: value for key, value in payload.items() if key != DRIFT_OWNERS_KEY}
+        if trimmed.get(DRIFT_JOIN_KEY) == DRIFT_JOIN_ENRICHED:
+            trimmed[DRIFT_JOIN_KEY] = DRIFT_JOIN_NOT_STORED
+        stored_payload = json.dumps(trimmed)
+    if len(stored_payload) > DRIFT_BACKLOG_PAYLOAD_MAX_CHARS:
+        marks = {key: payload[key] for key in DRIFT_BACKLOG_DECISION_KEYS if payload.get(key)}
+        stored_payload = json.dumps(marks) if marks else ""
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
             with conn:
@@ -7133,6 +7582,232 @@ def _finish_drift_backlog(holder: str, max_id: Optional[int], outcome: Optional[
             )
 
 
+def _drift_row_payload(row: Dict[str, Any]) -> Dict[str, Any]:
+    """The payload a backlog row stores, or {} when it stores none that parses."""
+    try:
+        payload = json.loads(row.get("payload") or "{}")
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _drift_row_time(row: Dict[str, Any]) -> Optional[datetime]:
+    """When the row's change was made, or None when its payload does not say."""
+    stamp = _drift_row_payload(row).get(DRIFT_TIMESTAMP_KEY)
+    if not isinstance(stamp, str) or not stamp:
+        return None
+    # The window arithmetic adds to and subtracts from this time. A time at
+    # the edge of what a datetime holds would raise there, in the digest
+    # worker, and the row would stay pending and raise again on every retry.
+    reach = timedelta(seconds=DRIFT_UPGRADE_WINDOW_SECONDS + DRIFT_UPGRADE_SKEW_SECONDS)
+    try:
+        parsed = datetime.fromisoformat(stamp.replace(DRIFT_TIMESTAMP_UTC_DESIGNATOR, DRIFT_TIMESTAMP_UTC_OFFSET))
+        parsed = (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+        parsed - reach, parsed + reach
+    except (ValueError, OverflowError):
+        return None
+    return parsed
+
+
+class DriftUpgrade(NamedTuple):
+    """One Helm upgrade of the install's own release: who ran it, and from when until when."""
+
+    principal: str
+    namespace: str
+    release: str
+    revision: str
+    started: datetime
+    until: datetime
+
+
+def _drift_helm_release(record: Any, revision: str) -> str:
+    """The name of the release a Helm record Secret belongs to; the Secret's own name when it does not parse."""
+    name = str(record or "")
+    suffix = DRIFT_HELM_RECORD_REVISION_INFIX + revision
+    if name.startswith(DRIFT_HELM_RECORD_PREFIX) and name.endswith(suffix):
+        name = name[len(DRIFT_HELM_RECORD_PREFIX) : -len(suffix)]
+    return name
+
+
+def _drift_upgrades(rows: Sequence[Dict[str, Any]]) -> Dict[str, list[DriftUpgrade]]:
+    """Each principal's Helm upgrades, newest first.
+
+    Read from the claimed rows and from the ledger, since an upgrade's start
+    or end may have been digested earlier. A ledger that cannot be read
+    leaves only the claimed rows, so a row whose upgrade started earlier is
+    carded.
+
+    An upgrade ends at the first update of its record after the create. Helm
+    updates that record a second time when the next upgrade supersedes it,
+    and taking that one would stretch the window over whatever the principal
+    did between the two upgrades.
+    """
+    waiting = {
+        row["principal"] for row in rows if _drift_row_payload(row).get(DRIFT_OWN_RELEASE_KEY) == DRIFT_OWN_RELEASE_OBJECT
+    }
+    if not waiting:
+        return {}
+    marks: Dict[int, Dict[str, Any]] = {row["id"]: row for row in rows if row["principal"] in waiting}
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=DRIFT_UPGRADE_LEDGER_TIMEOUT_SECONDS)) as conn:
+            conn.row_factory = sqlite3.Row
+            recent = conn.execute(
+                "SELECT id, principal, namespace, workload, payload FROM intercepted_events "
+                "WHERE created_at >= datetime('now', ?) AND backlog != 0",
+                (f"-{DRIFT_UPGRADE_LOOKBACK_SECONDS} seconds",),
+            ).fetchall()
+    except sqlite3.Error as exc:
+        logger.error(f"Drift backlog: could not read the ledger for a recent Helm upgrade: {exc}")
+        recent = []
+    for found in recent:
+        if found["principal"] in waiting:
+            marks.setdefault(found["id"], dict(found))
+
+    starts: list[tuple[Dict[str, Any], str, datetime]] = []
+    ends: Dict[tuple[str, str], list[datetime]] = {}
+    for row in marks.values():
+        payload = _drift_row_payload(row)
+        made = _drift_row_time(row)
+        if made is None:
+            continue
+        started = payload.get(DRIFT_OWN_RELEASE_REVISION_KEY)
+        ended = payload.get(DRIFT_OWN_RELEASE_REVISION_END_KEY)
+        if isinstance(started, str) and started:
+            starts.append((row, started, made))
+        if isinstance(ended, str) and ended:
+            ends.setdefault((row["principal"], ended), []).append(made)
+
+    upgrades: Dict[str, list[DriftUpgrade]] = {}
+    for row, revision, began in starts:
+        after = [made for made in ends.get((row["principal"], revision), []) if made >= began]
+        until = min(after) if after else began + timedelta(seconds=DRIFT_UPGRADE_WINDOW_SECONDS)
+        upgrades.setdefault(row["principal"], []).append(
+            DriftUpgrade(
+                principal=row["principal"],
+                namespace=row["namespace"],
+                release=_drift_helm_release(row["workload"], revision),
+                revision=revision,
+                started=began,
+                until=until,
+            )
+        )
+    for found in upgrades.values():
+        found.sort(key=lambda upgrade: upgrade.started, reverse=True)
+    return upgrades
+
+
+def _drift_upgrade_of(row: Dict[str, Any], upgrades: Dict[str, list[DriftUpgrade]]) -> Optional[DriftUpgrade]:
+    """The newest upgrade of the row's own principal that was under way when the row's change was made."""
+    made = _drift_row_time(row)
+    if made is None:
+        return None
+    skew = timedelta(seconds=DRIFT_UPGRADE_SKEW_SECONDS)
+    for upgrade in upgrades.get(row["principal"], []):
+        if upgrade.started - skew <= made <= upgrade.until + skew:
+            return upgrade
+    return None
+
+
+def _mark_drift_backlog_causes(rows: Sequence[Dict[str, Any]]) -> None:
+    """Write on each claimed row why it is in the digest route (DRIFT_CAUSE_FIELD)."""
+    upgrades = _drift_upgrades(rows)
+    for row in rows:
+        payload = _drift_row_payload(row)
+        kind = payload.get(DRIFT_OWN_RELEASE_KEY)
+        upgrade = _drift_upgrade_of(row, upgrades) if kind == DRIFT_OWN_RELEASE_OBJECT else None
+        if kind == DRIFT_OWN_RELEASE_CRD:
+            row[DRIFT_CAUSE_FIELD] = DRIFT_CAUSE_CRD
+        elif upgrade is not None:
+            row[DRIFT_CAUSE_FIELD] = DRIFT_CAUSE_UPGRADE
+            row[DRIFT_UPGRADE_FIELD] = upgrade
+        elif kind == DRIFT_OWN_RELEASE_OBJECT and payload.get(DRIFT_LATE_KEY) is not True:
+            row[DRIFT_CAUSE_FIELD] = DRIFT_CAUSE_NO_UPGRADE
+        else:
+            row[DRIFT_CAUSE_FIELD] = DRIFT_CAUSE_LATE
+
+
+def _drift_backlog_causes(rows: Sequence[Dict[str, Any]]) -> list[tuple[int, str]]:
+    """How many rows each cause has and what the digest says of them, in DRIFT_BACKLOG_CAUSE_ORDER."""
+    counts: Dict[str, int] = {}
+    for row in rows:
+        cause = row.get(DRIFT_CAUSE_FIELD, DRIFT_CAUSE_LATE)
+        counts[cause] = counts.get(cause, 0) + 1
+    return [
+        (counts[cause], DRIFT_BACKLOG_CAUSE_TEXT[cause][0 if counts[cause] == 1 else 1])
+        for cause in DRIFT_BACKLOG_CAUSE_ORDER
+        if cause in counts
+    ]
+
+
+def _drift_backlog_summary(rows: Sequence[Dict[str, Any]], with_outcome: bool, review: Sequence[str]) -> str:
+    """How many rows the digest lists and why none has its own card.
+
+    One cause is one sentence. Several put the count first, so that a reader
+    of the first line alone has the point, and one cause on each line below.
+    with_outcome adds that the rows are listed and not carded, which the chat
+    digest says and the board card's own text already does. review is
+    _drift_review_lines' answer, placed under the cause it names rows of.
+    """
+    causes = _drift_backlog_causes(rows)
+    noun = "change" if len(rows) == 1 else "changes"
+    outcome = DRIFT_BACKLOG_OUTCOME_TEXT[0 if len(rows) == 1 else 1]
+    if len(causes) == 1:
+        reason = causes[0][1]
+        sentence = f"{len(rows)} {noun} {reason}, so {outcome}." if with_outcome else f"{len(rows)} {noun} {reason}."
+        return "\n".join([sentence, *review])
+    unalerted = len(_drift_review_rows(rows))
+    needs = DRIFT_BACKLOG_REVIEW_TEXT[0 if unalerted == 1 else 1].format(count=unalerted) if unalerted else ""
+    if with_outcome:
+        first = f"{len(rows)} {noun}: {outcome}{'; ' + needs if needs else ''}."
+    else:
+        first = f"{len(rows)} {noun}{'; ' + needs if needs else ''}:"
+    cause_lines = [f"{count} {reason}." for count, reason in causes]
+    # The rows to review are of the cause listed first (DRIFT_BACKLOG_CAUSE_ORDER).
+    return "\n".join([first, cause_lines[0], *review, *cause_lines[1:]])
+
+
+def _drift_review_rows(rows: Sequence[Dict[str, Any]]) -> list[Dict[str, Any]]:
+    """The rows that should have had an alert and did not: the ones a person has to look at."""
+    return [row for row in rows if row.get(DRIFT_CAUSE_FIELD) == DRIFT_CAUSE_NO_UPGRADE]
+
+
+def _drift_review_lines(
+    rows: Sequence[Dict[str, Any]], name: Callable[[Dict[str, Any]], str], show: Callable[[Any], str]
+) -> list[str]:
+    """The line that says who changed what in the rows to review, capped as the digest's objects are; none when no row needs it."""
+    review = _drift_review_rows(rows)
+    if not review:
+        return []
+    objects = ", ".join(
+        DRIFT_BACKLOG_REVIEW_OBJECT.format(principal=show(row["principal"]), object=name(row))
+        for row in review[:DRIFT_BACKLOG_MAX_OBJECTS]
+    )
+    if len(review) > DRIFT_BACKLOG_MAX_OBJECTS:
+        objects += f", and {len(review) - DRIFT_BACKLOG_MAX_OBJECTS} more"
+    return [DRIFT_BACKLOG_REVIEW_LINE.format(objects=objects)]
+
+
+def _drift_upgrade_lines(rows: Sequence[Dict[str, Any]], show: Callable[[Any], str]) -> list[str]:
+    """One line for each upgrade the digest's rows rest on, capped as the principals are."""
+    upgrades: Dict[tuple[str, str], DriftUpgrade] = {}
+    for row in rows:
+        upgrade = row.get(DRIFT_UPGRADE_FIELD)
+        if upgrade:
+            upgrades[(upgrade.principal, upgrade.revision)] = upgrade
+    return [
+        DRIFT_UPGRADE_LINE.format(
+            principal=show(upgrade.principal),
+            revision=show(upgrade.revision),
+            namespace=show(upgrade.namespace),
+            release=show(upgrade.release),
+            started=upgrade.started.astimezone(timezone.utc).strftime(DRIFT_UPGRADE_TIME_FORMAT),
+        )
+        for upgrade in sorted(upgrades.values(), key=lambda found: (found.started, found.principal))[
+            :DRIFT_BACKLOG_MAX_PRINCIPALS
+        ]
+    ]
+
+
 def _drift_backlog_digest_text(rows: Sequence[Dict[str, Any]]) -> str:
     """The digest: how many, by whom, a few of what, and where the rest are."""
     by_principal: Dict[str, int] = {}
@@ -7143,20 +7818,28 @@ def _drift_backlog_digest_text(rows: Sequence[Dict[str, Any]]) -> str:
     principals = ", ".join(f"{_defang_drift_field(p)} ({n})" for p, n in ranked[:DRIFT_BACKLOG_MAX_PRINCIPALS])
     if len(ranked) > DRIFT_BACKLOG_MAX_PRINCIPALS:
         principals += f", and {len(ranked) - DRIFT_BACKLOG_MAX_PRINCIPALS} more"
-    objects = ", ".join(
-        f"{_defang_drift_field('/'.join(part for part in (row['namespace'], row['object_kind'], row['workload']) if part))}"
-        f" on {_defang_drift_field(row['cluster']) or DRIFT_UNKNOWN_FIELD}"
-        for row in rows[:DRIFT_BACKLOG_MAX_OBJECTS]
-    )
-    if len(rows) > DRIFT_BACKLOG_MAX_OBJECTS:
-        objects += f", and {len(rows) - DRIFT_BACKLOG_MAX_OBJECTS} more"
-    noun = "change" if len(rows) == 1 else "changes"
+
+    def named(row: Dict[str, Any]) -> str:
+        return (
+            f"{_defang_drift_field('/'.join(part for part in (row['namespace'], row['object_kind'], row['workload']) if part))}"
+            f" on {_defang_drift_field(row['cluster']) or DRIFT_UNKNOWN_FIELD}"
+        )
+
+    def shown(value: Any) -> str:
+        return _defang_drift_field(value) or DRIFT_UNKNOWN_FIELD
+
+    summary = _drift_backlog_summary(rows, with_outcome=True, review=_drift_review_lines(rows, named, shown))
+    others = [row for row in rows if row.get(DRIFT_CAUSE_FIELD) != DRIFT_CAUSE_NO_UPGRADE]
+    objects = ", ".join(named(row) for row in others[:DRIFT_BACKLOG_MAX_OBJECTS])
+    if len(others) > DRIFT_BACKLOG_MAX_OBJECTS:
+        objects += f", and {len(others) - DRIFT_BACKLOG_MAX_OBJECTS} more"
+    including = f"Including: {objects}\n" if others else ""
+    upgrades = "".join(f"{line}\n" for line in _drift_upgrade_lines(rows, shown))
     return (
-        f"{DRIFT_BACKLOG_EMOJI} **Drift backlog:** {len(rows)} {noun} reached drift detection late "
-        f"(they queued before it started pulling, or waited over "
-        f"{DRIFT_BACKLOG_MAX_WAIT_TEXT}), so they are listed here instead of triaged one card each.\n"
+        f"{DRIFT_BACKLOG_EMOJI} **Drift backlog:** {summary}\n"
+        f"{upgrades}"
         f"By principal: {principals}\n"
-        f"Including: {objects}\n"
+        f"{including}"
         f"Recorded {rows[0]['created_at']} to {rows[-1]['created_at']} UTC. The full list is the "
         f"`{FEED_STATUS_BACKLOG}` rows of `GET /v1/intercepted-events` on the Session KV server."
     )
@@ -7186,20 +7869,32 @@ def _drift_backlog_card_body(rows: Sequence[Dict[str, Any]]) -> str:
     principals = ", ".join(f"{_drift_backlog_card_name(p)} ({n})" for p, n in ranked[:DRIFT_BACKLOG_MAX_PRINCIPALS])
     if len(ranked) > DRIFT_BACKLOG_MAX_PRINCIPALS:
         principals += f", and {len(ranked) - DRIFT_BACKLOG_MAX_PRINCIPALS} more"
+
+    def named(row: Dict[str, Any]) -> str:
+        obj = "/".join(_drift_backlog_card_name(part) for part in (row["namespace"], row["object_kind"], row["workload"]) if part)
+        return f"{obj} on {_drift_backlog_card_name(row['cluster'])}"
+
+    summary = _drift_backlog_summary(
+        rows, with_outcome=False, review=_drift_review_lines(rows, named, _drift_backlog_card_name)
+    )
+    explained = _drift_upgrade_lines(rows, _drift_backlog_card_name)
+    # One sentence and the note read as one paragraph. A summary of several
+    # lines (several causes, or one cause with its Review line) is a list, and
+    # the lines that explain it stay next to it, so the note follows them.
     lines = [
-        f"{len(rows)} {'change' if len(rows) == 1 else 'changes'} reached drift detection late (they queued "
-        f"before it started pulling, or waited over {DRIFT_BACKLOG_MAX_WAIT_TEXT}). This install has no chat "
-        "platform enabled, so this card is the digest. No agent acts on it: a person reads it and archives it.",
+        *(
+            [f"{summary} {DRIFT_BACKLOG_BOARD_REMARK}", *explained]
+            if "\n" not in summary
+            else [summary, *explained, DRIFT_BACKLOG_BOARD_REMARK]
+        ),
         "",
         "By principal: " + principals,
         "",
         "Changes:",
     ]
     for row in rows[:DRIFT_BACKLOG_CARD_MAX_ROWS]:
-        obj = "/".join(_drift_backlog_card_name(part) for part in (row["namespace"], row["object_kind"], row["workload"]) if part)
         lines.append(
-            f"- {_drift_backlog_card_name(row['principal'])} changed {obj} on "
-            f"{_drift_backlog_card_name(row['cluster'])} (recorded {row['created_at']} UTC)"
+            f"- {_drift_backlog_card_name(row['principal'])} changed {named(row)} (recorded {row['created_at']} UTC)"
         )
     if len(rows) > DRIFT_BACKLOG_CARD_MAX_ROWS:
         lines.append(f"- and {len(rows) - DRIFT_BACKLOG_CARD_MAX_ROWS} more")
@@ -7214,9 +7909,11 @@ def _file_drift_backlog_card(rows: Sequence[Dict[str, Any]]) -> str:
     card that exists back rather than a second one.
     """
     noun = "change" if len(rows) == 1 else "changes"
+    all_late = all(row.get(DRIFT_CAUSE_FIELD, DRIFT_CAUSE_LATE) == DRIFT_CAUSE_LATE for row in rows)
+    title = DRIFT_BACKLOG_CARD_TITLE if all_late else DRIFT_BACKLOG_MIXED_CARD_TITLE[0 if len(rows) == 1 else 1]
     cmd = [
         chat_notify.HERMES_CLI, "kanban", "create",
-        DRIFT_BACKLOG_CARD_TITLE.format(count=len(rows), noun=noun),
+        title.format(count=len(rows), noun=noun),
         "--body", _drift_backlog_card_body(rows),
         "--initial-status", DRIFT_BACKLOG_CARD_STATUS,
         "--idempotency-key", f"{DRIFT_BACKLOG_CARD_KEY_PREFIX}{rows[0]['id']}-{rows[-1]['id']}",
@@ -7284,8 +7981,18 @@ def _card_drift_backlog_minorities(rows: Sequence[Dict[str, Any]]) -> list[Dict[
     """Card the rows of every principal with fewer than DRIFT_BACKLOG_CARD_BELOW
     rows, and return the rest for the digest.
 
-    A carded row gets what a live drift record gets, less field ownership (its
-    join was skipped): a quota claim, a session, the alert and the triage turn.
+    The count decides for a late row and a CRD row. A row inside an upgrade
+    window is never carded, and a live own-release row with no window always
+    is (DRIFT_CAUSE_FIELD, written by _mark_drift_backlog_causes).
+
+    A carded row gets what a live drift record gets: a quota claim, a session,
+    the alert and the triage turn. A late row's card has no field ownership
+    (its join was skipped), and the card of an own-release row whose ownership
+    list was too large to store says that it was not kept.
+
+    A row that is carded as a person's (DRIFT_CAUSE_NO_UPGRADE) does not count
+    toward its principal's three: it has its own card, so it is no part of a
+    burst that the digest speaks for.
     A row the ceiling refuses stays in the digest, so the change is still named
     in the digest. The row is marked DRIFT_BACKLOG_CARDED before the turn starts, so a
     crash after it cannot card it twice; a turn that fails after that is lost as
@@ -7296,10 +8003,15 @@ def _card_drift_backlog_minorities(rows: Sequence[Dict[str, Any]]) -> list[Dict[
     """
     counts: Dict[str, int] = {}
     for row in rows:
-        counts[row["principal"]] = counts.get(row["principal"], 0) + 1
+        if row.get(DRIFT_CAUSE_FIELD, DRIFT_CAUSE_LATE) != DRIFT_CAUSE_NO_UPGRADE:
+            counts[row["principal"]] = counts.get(row["principal"], 0) + 1
     digest: list[Dict[str, Any]] = []
     for row in rows:
-        if counts[row["principal"]] >= DRIFT_BACKLOG_CARD_BELOW:
+        cause = row.get(DRIFT_CAUSE_FIELD, DRIFT_CAUSE_LATE)
+        counted = (
+            cause in (DRIFT_CAUSE_LATE, DRIFT_CAUSE_CRD) and counts.get(row["principal"], 0) >= DRIFT_BACKLOG_CARD_BELOW
+        )
+        if cause == DRIFT_CAUSE_UPGRADE or counted:
             digest.append(row)
             continue
         try:
@@ -7311,7 +8023,7 @@ def _card_drift_backlog_minorities(rows: Sequence[Dict[str, Any]]) -> list[Dict[
         allowed, suppressed_today = _claim_alert_quota(DRIFT_QUOTA_KEY)
         if not allowed:
             logger.warning(
-                f"Late record {row['id']} stays in the digest: daily limit of "
+                f"Backlog record {row['id']} stays in the digest: daily limit of "
                 f"{ALERT_DAILY_LIMITS[DRIFT_QUOTA_KEY]} drift alerts reached, {suppressed_today} suppressed today"
             )
             digest.append(row)
@@ -7326,11 +8038,11 @@ def _card_drift_backlog_minorities(rows: Sequence[Dict[str, Any]]) -> list[Dict[
                         (DRIFT_BACKLOG_CARDED, session_id, row["id"]),
                     )
         except sqlite3.Error as exc:
-            logger.error(f"Late record {row['id']} could not be carded and goes to the digest: {exc}")
+            logger.error(f"Backlog record {row['id']} could not be carded and goes to the digest: {exc}")
             _refund_alert_quota(DRIFT_QUOTA_KEY)
             digest.append(row)
             continue
-        logger.info(f"Drift backlog: carding late record {row['id']} (its principal has {counts[row['principal']]} late row(s))")
+        logger.info(f"Drift backlog: carding record {row['id']} (cause {cause}; its principal has {counts.get(row['principal'], 0)} counted row(s) in this digest)")
         threading.Thread(
             target=trigger_agent_troubleshooter,
             args=(session_id, _drift_alert_message(_drift_summary(payload)), payload, row["id"]),
@@ -7424,6 +8136,7 @@ def _post_drift_backlog_digest() -> bool:
     max_id = rows[-1]["id"] if rows else None
     outcome: Optional[int] = None
     try:
+        _mark_drift_backlog_causes(rows)
         rows = _card_drift_backlog_minorities(rows)
         if not rows:
             return True
@@ -8281,6 +8994,41 @@ def get_session_origin(session_id: str) -> Dict[str, str]:
     return {"origin": origin, "platform": platform}
 
 
+def _session_eval_run_row(session_id: str) -> str:
+    """The eval run tag recorded for exactly `session_id`, or ""."""
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=ORIGIN_DB_TIMEOUT_SECONDS)) as conn:
+        try:
+            row = conn.execute("SELECT eval_run FROM session_eval_runs WHERE session_id = ?", (session_id,)).fetchone()
+        except sqlite3.OperationalError:  # no tag was ever recorded on this volume
+            return ""
+    return str(row[0]) if row and row[0] else ""
+
+
+@app.put("/v1/sessions/{session_id}/eval-run", dependencies=[Depends(verify_api_key)])
+def put_session_eval_run(session_id: str, request_data: Dict[str, Any]) -> Dict[str, str]:
+    """Record a session's eval run tag unless it has one; answers the tag the session keeps."""
+    tag = request_data.get(SESSION_EVAL_RUN_KEY)
+    if not isinstance(tag, str) or not SESSION_EVAL_RUN_RE.fullmatch(tag.strip()):
+        raise HTTPException(status_code=400, detail="eval_run must be <run>/<case>/<repetition>")
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=ORIGIN_DB_TIMEOUT_SECONDS)) as conn:
+        conn.execute(SESSION_EVAL_RUNS_SCHEMA)
+        conn.execute(
+            "INSERT OR IGNORE INTO session_eval_runs (session_id, eval_run) VALUES (?, ?)", (session_id, tag.strip())
+        )
+        conn.commit()
+    return {SESSION_EVAL_RUN_KEY: _session_eval_run_row(session_id)}
+
+
+@app.get("/v1/sessions/{session_id}/eval-run", dependencies=[Depends(verify_api_key)])
+def get_session_eval_run(session_id: str) -> Dict[str, str]:
+    """The session's eval run tag, inherited through compression; 404 when none."""
+    for candidate in (session_id, *_session_compression_ancestors(session_id)):
+        tag = _session_eval_run_row(candidate)
+        if tag:
+            return {SESSION_EVAL_RUN_KEY: tag}
+    raise HTTPException(status_code=404, detail="the session has no eval run tag")
+
+
 def _cron_job_origin(job_id: str) -> Optional[tuple[str, str]]:
     """The `(origin, platform)` recorded for a cron job id, or None."""
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=ORIGIN_DB_TIMEOUT_SECONDS)) as conn:
@@ -8343,6 +9091,132 @@ def post_proposal_opened(request_data: Dict[str, Any]) -> Dict[str, bool]:
             cursor = conn.execute(
                 "INSERT OR IGNORE INTO proposals_opened (url, origin, origin_platform, opened_at) VALUES (?, ?, ?, ?)",
                 (url.strip(), origin, platform, opened_at),
+            )
+    return {"recorded": cursor.rowcount > 0}
+
+
+def _bounded_text(request_data: Dict[str, Any], field: str) -> str:
+    """``field`` as a string of at most POST_MERGE_FIELD_MAX_CHARS, empty when absent, else a 400."""
+    value = request_data.get(field) or ""
+    if not isinstance(value, str) or len(value) > POST_MERGE_FIELD_MAX_CHARS:
+        raise HTTPException(
+            status_code=400, detail=f"{field} must be a string of at most {POST_MERGE_FIELD_MAX_CHARS} characters"
+        )
+    return value.strip()
+
+
+def _cluster_coordinates(cluster: str) -> tuple[str, str]:
+    """``(project, location)`` of the managed cluster named ``cluster``; empty when no profile names it or they disagree.
+
+    ``cluster`` is the bare GKE name or the fleet audit's qualified
+    ``<project>/<location>/<name>``; a qualified name matches only the profile
+    whose identity has all three. Read from the Cluster Agent profiles'
+    ``cluster_identity`` stamp, the fleet's own record of each cluster, rather
+    than from the caller.
+    """
+    import cluster_agent_profile
+
+    found = set()
+    profiles = board_snapshot.PROFILES_DIR
+    if not cluster or not profiles.is_dir():
+        return "", ""
+    parts = cluster.split("/")
+    if len(parts) == 3 and all(parts):
+        want = {"project": parts[0], "location": parts[1], "cluster": parts[2]}
+    elif len(parts) == 1:
+        want = {"cluster": cluster}
+    else:
+        return "", ""
+    for home in sorted(profiles.iterdir()):
+        try:
+            identity = cluster_agent_profile.read_cluster_identity(home)
+        except Exception:  # noqa: BLE001 — an unreadable profile names no cluster
+            continue
+        if identity and all(identity[key] == value for key, value in want.items()):
+            found.add((identity["project"], identity["location"]))
+    return found.pop() if len(found) == 1 else ("", "")
+
+
+@app.post("/v1/post-merge/records", dependencies=[Depends(verify_api_key)])
+def post_post_merge_record(request_data: Dict[str, Any]) -> Dict[str, bool]:
+    """Record one fix pull request for the post-merge check; the first record of a url stands.
+
+    The url must be a pull request url (PROPOSAL_URL_RE). The finding it fixes
+    (``finding_id``, ``cluster``, ``namespace``, ``object``) must be of a kind
+    the check knows: the kind is the finding id's first segment (POST_MERGE_KINDS),
+    and a ``kind`` the caller sends is ignored. The cluster's project and location
+    come from the Cluster Agent profiles (:func:`_cluster_coordinates`). 200 either
+    way, so a retry after a lost answer is not told it failed.
+    """
+    url = request_data.get("url")
+    parts = proposal_url_parts(url.strip()) if isinstance(url, str) and len(url) <= PROPOSAL_URL_MAX_CHARS else None
+    if parts is None:
+        raise HTTPException(status_code=400, detail="url must be a pull request url")
+    repository, number = parts
+    sent_number = request_data.get("number")
+    if sent_number is not None and sent_number != number:
+        raise HTTPException(status_code=400, detail="number must match the pull request url")
+    finding_id = _bounded_text(request_data, "finding_id")
+    track_risk = not finding_id and request_data.get("track_risk") is True
+    if track_risk:
+        # Never trust opener-supplied kind, risk_level, reason_codes, cluster,
+        # object, or environment: post_merge_check populates them on merge from
+        # broker-verified `proposal-classify-risk`.
+        kind = POST_MERGE_RISK_PENDING_KIND
+        cluster = ""
+        workload = ""
+        project = ""
+        location = ""
+        namespace = ""
+        environment = None
+    else:
+        kind = finding_id.split(".", 1)[0]
+        if kind not in POST_MERGE_KINDS:
+            raise HTTPException(
+                status_code=400, detail=f"finding_id must name a finding of one of {list(POST_MERGE_KINDS)}"
+            )
+        cluster = _bounded_text(request_data, "cluster")
+        workload = _bounded_text(request_data, "object")
+        if not cluster or not workload:
+            raise HTTPException(status_code=400, detail="cluster and object must name the workload the fix is for")
+        project, location = _cluster_coordinates(cluster)
+        namespace = _bounded_text(request_data, "namespace")
+        # NULL when not sent, so post_merge_environment.py can tell "not read
+        # yet" from a cluster read and found unlabelled, which it stores as "".
+        environment = _bounded_text(request_data, "environment") or None
+    origin, platform = _origin_fields(request_data)
+    opened_at = request_data.get("opened_at") or datetime.now(timezone.utc).isoformat()
+    if not isinstance(opened_at, str) or len(opened_at) > PROPOSAL_OPENED_AT_MAX_CHARS:
+        raise HTTPException(
+            status_code=400, detail=f"opened_at must be a string of at most {PROPOSAL_OPENED_AT_MAX_CHARS} characters"
+        )
+    row = (
+        url.strip(),
+        repository,
+        number,
+        kind,
+        finding_id,
+        project,
+        location,
+        cluster,
+        namespace,
+        workload,
+        environment,
+        origin,
+        platform,
+        opened_at,
+        _bounded_text(request_data, "task_id"),
+        _bounded_text(request_data, "thread_platform"),
+        _bounded_text(request_data, "thread_chat_id"),
+        _bounded_text(request_data, "thread_id"),
+    )
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=ORIGIN_DB_TIMEOUT_SECONDS)) as conn:
+        with conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO post_merge_records (url, repo, number, kind, finding_id, project, location, "
+                "cluster, namespace, object, environment, origin, origin_platform, opened_at, task_id, "
+                "thread_platform, thread_chat_id, thread_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                row,
             )
     return {"recorded": cursor.rowcount > 0}
 
@@ -8736,28 +9610,56 @@ def _feed_status(
 def list_intercepted_events(
     since_id: Optional[int] = None,
     limit: int = FEED_EVENTS_DEFAULT_LIMIT,
+    since: Optional[str] = None,
 ) -> Dict[str, Any]:
     """The event ledger, one row per event a producer forwarded.
 
     Without `since_id`, the newest `limit` rows, newest first — what a page
     shows on load. With `since_id` (including `since_id=0` after an empty
     initial poll), the rows after that id, oldest first, so a poller passes
-    back `next_since_id` and sees each row once, in order. `truncated` says
-    more rows matched than were returned.
+    back `next_since_id` and sees each row once, in order. `since`, a UTC
+    time in the ledger's own `created_at` form (`YYYY-MM-DD HH:MM:SS`),
+    keeps rows from that time on in either order; `truncated` says more rows
+    matched than were returned, counting the window's rows only.
     """
     if since_id is not None:
         since_id = _validate_non_negative_int64(since_id, "since_id")
+    if since is not None:
+        try:
+            # Re-rendered, so an unpadded field cannot reach the string compare.
+            since = datetime.strptime(since, FEED_EVENTS_SINCE_FORMAT).strftime(FEED_EVENTS_SINCE_FORMAT)
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail="since must be a UTC time of the form YYYY-MM-DD HH:MM:SS",
+            )
     limit = _clamp_limit(limit, FEED_EVENTS_MAX_LIMIT)
+    # `created_at` is the same text form, so the string compare is the time
+    # compare and the window is a range of idx_intercepted_events_created_at.
+    # Newest first within a window is read off that index backwards, with the
+    # id as the tie-break inside a second; without a window, by id as before.
+    # One literal statement per shape, so scripts/check_sqlite_query_plans.py
+    # reads each plan (a statement assembled from parts is one it cannot judge).
     columns = (
         "id, session_id, created_at, cluster, namespace, object_kind, workload, "
         "reason, severity, notified, delivery_error, message, backlog, duplicate_of, triage_state, pull_request, "
         "excluded"
     )
     with closing(_read_only(SESSION_KV_DB_PATH)) as conn:
-        if since_id is not None:
+        if since is not None and since_id is not None:
+            rows = conn.execute(
+                f"SELECT {columns} FROM intercepted_events WHERE created_at >= ? AND id > ? ORDER BY id ASC LIMIT ?",
+                (since, since_id, limit + 1),
+            ).fetchall()
+        elif since_id is not None:
             rows = conn.execute(
                 f"SELECT {columns} FROM intercepted_events WHERE id > ? ORDER BY id ASC LIMIT ?",
                 (since_id, limit + 1),
+            ).fetchall()
+        elif since is not None:
+            rows = conn.execute(
+                f"SELECT {columns} FROM intercepted_events WHERE created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?",
+                (since, limit + 1),
             ).fetchall()
         else:
             rows = conn.execute(
@@ -9847,6 +10749,13 @@ CARD_STOP_BUSY_TIMEOUT_S = 3.0
 # The bound on the answer: see the section comment. The bridge's request
 # timeout and the gateway's wait for the control task sit above it.
 CARD_STOP_WORST_CASE_S = CARD_STOP_DEADLINE_S + CARD_STOP_BUSY_TIMEOUT_S + 1.0
+# The bound on a call that joins a running stop (_card_stop_single_flight):
+# the call's one deadline covers both its wait and, when the joined answer
+# can't be reused, its own stop, which then runs on what is left of it; each
+# can overrun the deadline by a board busy timeout and a second. Under the
+# bridge's 35 s request timeout (DefaultCardStopTimeout in
+# a2a/hermes-bridge/cardstop.go), so a joined stop still answers the cancel.
+CARD_STOP_JOIN_WORST_CASE_S = CARD_STOP_WORST_CASE_S + CARD_STOP_BUSY_TIMEOUT_S + 1.0
 # Between SIGTERM and SIGKILL for what is left of a stopped card's worker group.
 CARD_STOP_KILL_GRACE_SECONDS = 3.0
 CARD_STOP_KILL_POLL_SECONDS = 0.1
@@ -9895,8 +10804,8 @@ def _card_stop_clock() -> float:
 class _Budget:
     """The call's deadline. `hit` records that something was not started for it."""
 
-    def __init__(self) -> None:
-        self.deadline = _card_stop_clock() + CARD_STOP_DEADLINE_S
+    def __init__(self, deadline: Optional[float] = None) -> None:
+        self.deadline = _card_stop_clock() + CARD_STOP_DEADLINE_S if deadline is None else deadline
         self.hit = False
 
     def left(self) -> float:
@@ -10419,8 +11328,12 @@ def stop_session_cards(session_id: str, request_data: Dict[str, Any]) -> Dict[st
     pid never appeared (a worker may still spawn for it), `errors` for a board
     error after the first pass, how many re-scans ran, `truncated` when the set
     was larger than one pass, and `deadline` when the budget ran out. Answers
-    within CARD_STOP_WORST_CASE_S. Calling it again stops nothing new, since
-    an archived card is not open.
+    within CARD_STOP_WORST_CASE_S, or CARD_STOP_JOIN_WORST_CASE_S for a call that
+    joins a running stop. A call while another for the same session
+    and conversation runs, or within CARD_STOP_JOIN_WINDOW_S of one, with no
+    card open in the conversation's tree now, answers with that stop's result marked
+    `joined` (_card_stop_single_flight). Past that, calling it again stops
+    nothing new, since an archived card is not open.
     """
     context_id = str(request_data.get("context_id") or "").strip()
     conversation = str(request_data.get("conversation") or "").strip()
@@ -10432,8 +11345,166 @@ def stop_session_cards(session_id: str, request_data: Dict[str, Any]) -> Dict[st
         raise HTTPException(status_code=400, detail="conversation or context_id is too long")
     if session_id != _conversation_session_id(context_id):
         raise HTTPException(status_code=400, detail="context_id is not this session's")
+    return _card_stop_single_flight(
+        session_id, conversation, lambda deadline: _stop_session_cards_now(session_id, conversation, deadline)
+    )
 
-    budget = _Budget()
+
+# A conversation's card stop is single-flight (#5528). With the gateway's
+# card-stop control armed, a typed console or MCP stop runs two stops on one
+# session at once: the control's and the hermes-bridge's cancel archive. The
+# second to arrive would find the cards archived and answer "stopped 0", and
+# the caller would read the two answers as contradicting each other. So a stop
+# that arrives while one for the same session and conversation is running
+# waits for it, and one that arrives within CARD_STOP_JOIN_WINDOW_S of a
+# finished stop looks at it; either answers with that stop's result, marked
+# `joined`, only when the result is complete (nothing failed, pending,
+# unresolved, past the deadline or truncated) and no card in the
+# conversation's tree is open now. A complete stop left nothing open, so an
+# open card is one filed since: real new work, which gets a fresh stop, as
+# does anything a partial stop may have left running. Read by status, not by
+# created_at, whose whole-second stamps can't tell a card filed just before
+# the stop from one filed just after. Anything uncertain scans afresh.
+CARD_STOP_JOIN_WINDOW_S = 60.0
+
+
+class _CardStopFlight:
+    """One stop for a (session, conversation): its result or error, and when
+    it ended."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.finished_at: Optional[float] = None  # monotonic
+        self.result: Optional[Dict[str, Any]] = None
+        self.error: Optional[HTTPException] = None
+
+
+_card_stop_flights_lock = threading.Lock()
+_card_stop_flights: Dict[tuple, _CardStopFlight] = {}
+
+
+def _joined(flight: _CardStopFlight) -> Dict[str, Any]:
+    if flight.error is not None:
+        raise flight.error
+    out = dict(flight.result or {})
+    out["joined"] = True
+    return out
+
+
+def _card_stop_result_complete(result: Optional[Dict[str, Any]]) -> bool:
+    """Whether a stop's result can stand in for another stop: everything it
+    found stopped or settled, nothing failed, pending, unresolved or past the
+    deadline, and the set not truncated. A partial stop is never reused."""
+    if not result:
+        return False
+    return not (
+        result.get("failed")
+        or result.get("pending")
+        or result.get("unresolved")
+        or result.get("errors")
+        or result.get("deadline")
+        or result.get("truncated")
+    )
+
+
+def _card_stop_reusable(flight: _CardStopFlight, session_id: str, conversation: str) -> bool:
+    """A finished flight's result answers this call only when it is complete
+    and no card in the conversation's tree is open now (CARD_STOP_JOIN_WINDOW_S's
+    comment); anything else needs a fresh stop (fail closed)."""
+    return (
+        flight.error is None
+        and _card_stop_result_complete(flight.result)
+        and not _card_stop_tree_has_open_card(session_id, conversation)
+    )
+
+
+def _card_stop_single_flight(session_id: str, conversation: str, run) -> Dict[str, Any]:
+    # One deadline for the whole call, so a call that joins a running stop
+    # and then has to stop for itself still answers within
+    # CARD_STOP_JOIN_WORST_CASE_S: run(deadline) gets what is left of it.
+    deadline = _card_stop_clock() + CARD_STOP_DEADLINE_S
+    key = (session_id, conversation)
+    with _card_stop_flights_lock:
+        flight = _card_stop_flights.get(key)
+        recent = (
+            flight
+            if flight is not None
+            and flight.done.is_set()
+            and flight.finished_at is not None
+            and time.monotonic() - flight.finished_at < CARD_STOP_JOIN_WINDOW_S
+            else None
+        )
+    if recent is not None and _card_stop_reusable(recent, session_id, conversation):
+        return _joined(recent)
+    # Register this stop, unless one is running for the conversation: then
+    # wait for it and take its answer only if it is reusable, else register
+    # afresh. Checked and registered under one lock, so two callers that
+    # arrive together never both scan. Bounded: a racing stop is joined at
+    # most twice before this call scans for itself regardless.
+    for attempt in range(3):
+        own: Optional[_CardStopFlight] = _CardStopFlight()
+        with _card_stop_flights_lock:
+            racing = _card_stop_flights.get(key)
+            if attempt < 2 and racing is not None and not racing.done.is_set():
+                own = None
+            else:
+                _card_stop_flights[key] = own
+                # Bounded: drop finished flights past the window.
+                now = time.monotonic()
+                for k in [
+                    k
+                    for k, f in _card_stop_flights.items()
+                    if f.finished_at is not None and now - f.finished_at >= CARD_STOP_JOIN_WINDOW_S
+                ]:
+                    del _card_stop_flights[k]
+        if own is not None:
+            break
+        # Waited on until this call's own deadline, plus the slack a busy
+        # board connection adds; a stop still running past that (it can't
+        # be, but a wedged board connection is not ours to trust) gets this
+        # call a 503 rather than a longer wait.
+        wait = max(0.0, deadline - _card_stop_clock()) + CARD_STOP_BUSY_TIMEOUT_S + 1.0
+        if not racing.done.wait(wait):
+            raise HTTPException(status_code=503, detail="a card stop for this conversation is still running")
+        if _card_stop_reusable(racing, session_id, conversation):
+            return _joined(racing)
+    try:
+        own.result = run(deadline)
+        return own.result
+    except HTTPException as exc:
+        own.error = exc
+        raise
+    except Exception:
+        own.error = HTTPException(status_code=500, detail="the card stop failed")
+        raise
+    finally:
+        own.finished_at = time.monotonic()
+        own.done.set()
+
+
+def _card_stop_tree_has_open_card(session_id: str, conversation: str) -> bool:
+    """Whether the conversation's card tree holds a card that is not done or
+    archived (CARD_STOP_SETTLED_STATUSES). Any failure to read it, or a tree
+    too large to read whole, answers True, so the caller scans afresh."""
+    board = _kanban_db_path()
+    if not os.path.isfile(board):
+        return False
+    try:
+        _, connect_tracked = _hermes_kanban()
+        conn = _card_stop_connect(connect_tracked, board)
+        with closing(conn):
+            sessions = [session_id, *_compression_descendants(session_id)]
+            tree = _collect_card_tree(conn, sessions, session_id, conversation, _Budget())
+    except Exception:
+        return True
+    if tree.truncated:
+        return True  # a tree too large to read whole may hold an open card
+    return any(card.get("status") not in CARD_STOP_SETTLED_STATUSES for card in tree.cards.values())
+
+def _stop_session_cards_now(session_id: str, conversation: str, deadline: Optional[float] = None) -> Dict[str, Any]:
+    """One stop of the conversation's cards: the route's body, run through
+    _card_stop_single_flight, on the call's deadline (_Budget)."""
+    budget = _Budget(deadline)
     result: Dict[str, Any] = {
         "session_id": session_id,
         "board": False,
@@ -10638,8 +11709,9 @@ def stop_session_cards(session_id: str, request_data: Dict[str, Any]) -> Dict[st
 # Retry and Drop on the board-health card (kanban_board_health.py,
 # board_health_card.py). Each row of the stuck-task card carries the ids of
 # the cards it stands for, and a tap on either button reaches here: from the
-# Slack adapter's click handler under today (slack_ux_clicks.py), and from the
-# gateway through the hermes-bridge's board route under next
+# Hermes Slack UX's click handler (slack_ux_clicks.py), which the image still
+# carries, and from the
+# gateway through the hermes-bridge's board route
 # (a2a/hermes-bridge/board.go). Who may press is decided before this call, by
 # whichever of the two the click came through; this route checks the card.
 #
@@ -10697,6 +11769,10 @@ def _board_action_one(kanban_db, conn: sqlite3.Connection, action: str, task_id:
 def board_action(request_data: Dict[str, Any]) -> Dict[str, Any]:
     """Retry or Drop the stuck cards one row of the board-health card names; see the section comment.
 
+    An ``action`` of ``dial.level``, ``dial.request`` or ``dial.stop`` is the
+    autonomy dial's instead (``dial_state.handle``), answered ``{action, ok,
+    message}``.
+
     Body: ``action`` (``retry`` or ``drop``), ``tasks`` (the row's card ids)
     and ``by`` (who pressed, logged). Answers each card's ``outcome``:
     ``done``, ``moved`` (no longer blocked: someone or something got there
@@ -10705,6 +11781,10 @@ def board_action(request_data: Dict[str, Any]) -> Dict[str, Any]:
     card ``gone``.
     """
     action = str(request_data.get("action") or "").strip().lower()
+    if action in dial_state.ACTIONS:
+        # The autonomy dial's taps (dial_state.handle): the switch, the admin
+        # check, the record, the broker and the sandbox are all its own.
+        return dial_state.handle(action, request_data)
     tasks = request_data.get("tasks")
     by = str(request_data.get("by") or "").strip()[:BOARD_ACTION_BY_MAX_CHARS]
     if action not in BOARD_ACTIONS:
@@ -10826,6 +11906,21 @@ def get_board() -> Dict[str, Any]:
         raise HTTPException(status_code=503, detail=f"the board could not be read: {exc}") from None
 
 
+@app.get("/v1/post-merge/clean-merges", dependencies=[Depends(verify_api_key)])
+def get_clean_merges(repo: str = "") -> Dict[str, Any]:
+    """Clean merges per repository, kind of fix and environment (`clean_merges.py`), for the offer and the dial.
+
+    `repo` narrows the answer to one repository. A database that cannot be read,
+    or a records table without a column the count needs, is a 503, never zero
+    clean merges.
+    """
+    try:
+        with closing(_read_only(SESSION_KV_DB_PATH)) as conn:
+            return clean_merges.track_record(conn, datetime.now(timezone.utc), repo=repo.strip() or None)
+    except (sqlite3.Error, clean_merges.SchemaIncomplete) as exc:
+        raise HTTPException(status_code=503, detail=f"the post-merge records could not be read: {exc}") from None
+
+
 @app.get("/v1/findings/ranked", dependencies=[Depends(verify_api_key)])
 def get_ranked_findings() -> Dict[str, Any]:
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
@@ -10865,7 +11960,7 @@ def mark_finding_surfaced(finding_id: str, body: Dict[str, Any] | None = None) -
 
 @app.get("/v1/findings/additions", dependencies=[Depends(verify_api_key)])
 def get_finding_additions(day: str = "") -> Dict[str, Any]:
-    """Items added on a UTC day (default today) by class, across every state (§7.2)."""
+    """Items added on a UTC day (default today) by class, and the line of each, across every state (§7.2)."""
     day = day or datetime.now(timezone.utc).date().isoformat()
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:

@@ -127,7 +127,8 @@ One open GitHub issue per audit stream per install, rewritten in place on every 
 - `[SILENT]` has one rule and `finish` computes it, returning the answer as `silent_ok` (§7.5). It
   is true only when the run moved nothing an operator needs to hear about: `new == 0`,
   `resolved == 0`, no new or changed coverage gap, no held close, no remediation PR opened or closed, on a
-  scheduled run the same published ids as the last scheduled run (§7.5), and no
+  scheduled run the same published ids and the same set of noted objects as the last scheduled
+  run (§7.5), and no
   collector candidate the document dropped ([collector design §3.5](fleet-audit-collector-manifest.md)). If any of those fails
   the agent reports the ledger issue URL and a one-line summary — a run that resolved five findings
   and found nothing new is _news_, the audit reporting that the fleet got better. And a run that
@@ -470,7 +471,7 @@ Three of the rendered rows are easy to misread, and two of them were wrong in an
   works from. Labels only — no push, no rewritten body — so the promise above still holds.
 - **`refused` is a human decision, not a rejected command.** It is what a finding looks like when
   someone closed its fix without merging — a considered "no" the harness must not overrule by
-  re-proposing the same fix tomorrow. (A refused `/remediate` is a _reply_, not a finding state;
+  re-proposing the same fix tomorrow. In the proposed Decision Memory ingestion pipeline ([`memory.md`](memory.md)), only a collaborator close (`can_write`) carrying a non-situational technical reason records an advisory `status:rejected` lesson (superseded when a later PR merges on that path), whereas uncommented, situational, or non-writer closes retire the pending lesson candidate (`status:retired`). (A refused `/remediate` is a _reply_, not a finding state;
   there is no finding to put in a state, which is why the draft's condition for this row did not
   correspond to anything the renderer could compute.)
 - **`withdrawn` is the other half of that row**, and splitting the two is not cosmetic. A closed
@@ -548,8 +549,10 @@ writable entry by the shared parser; a key no write path reads is read-only by c
 minter policy does read it, for a `contents: read` grant the broker's own clone presents).
 The document may carry a `declared` list beside `findings` — a finding's four identity fields plus
 the `repo`, `path` and `excerpt` of the declaration — validated for scope, a non-overlapping
-identity, and a `check` in the stream's `declarable` set (its posture checks, held in `AUDITS`
-beside the roster; a fault check or a stream with no declared-intent step is rejected), and never
+identity, a `check` in the stream's `declarable` set (its posture checks, held in `AUDITS`
+beside the roster; a fault check or a stream with no declared-intent step is rejected), and an
+`object` of a kind the check files where the check fixes one (`DECLARABLE_OBJECT_KINDS`: the cost
+checks' kinds, `NodePool/` for the stockout pool check, `Snapshot/` for the compute snapshot check and `NetworkPeering/` for the networking peering check), and never
 given an id, so it enters no delta and no pull request. The obtainability SOP (§4a) is the pilot;
 the schema and the ledger section it renders to are stated in the skill file, and `finish` reports
 the list's length as `declared`.
@@ -579,7 +582,11 @@ completely (every note under the searched paths arrived and was read) under `sea
 record, and `finish` unions that list into the document and moves each covered finding to
 `declared` before the withhold (#1576, #1577). The join moves `hpa-cannot-scale` only at the
 severity the SOP fixes for its `min == max` shape; the dangling-target fault shares the slug and
-stays a finding. An item may carry `expires`, an ISO 8601 date (`YYYY-MM-DD`, UTC) that is the
+stays a finding. It moves `netpol-missing` only on a `Namespace/` object, and `single-zone-nodepool`
+only when the collector's excerpt opens with `single-zone (` and carries no `at its autoscaling
+ceiling:` clause — the one rule read off the excerpt rather than the identity or the severity,
+because the two arms of that check share both; the prefixes are the collector's own constants,
+pinned by a test. An item may carry `expires`, an ISO 8601 date (`YYYY-MM-DD`, UTC) that is the
 last day it stands: `start` files the date and `finish` holds it to the day the run started, from
 `start`'s record, whatever day the join or a later `remediate` happens to run on, so a lapsed item
 moves nothing, declares no collector candidate and shields no sibling, and the finding
@@ -722,7 +729,7 @@ whose SOP runs a collector must pass one; on any other stream the steps below ar
    An install turns the automatic half off with `KUBEAGENTS_AUDIT_AUTO_PROMOTE=false` in
    `spec.deployment.env` (the operator forwards it to the shell sandbox, whose entrypoint writes
    it to a root-owned file the script reads first): the ledger then lists what the sweep would have
-   opened as awaiting `/remediate`, the only way a pull request opens there. The eval's inject lane runs that way.
+   opened as awaiting `/remediate`, and a pull request opens there only on a `/remediate` comment or a direct ask ([`remediation.md`](../../agents/platform/skills/fleet-audit/references/remediation.md)). The eval's inject lane runs that way.
 8. Close stale PRs (§3.3), unless partial, when only the shield's close is made; comment once on `pr-merged-persists` PRs; answer every
    `/remediate` exactly once, with an acknowledgement or a refusal. Each "once" guard reads the
    hidden markers of §3.1.
@@ -759,7 +766,10 @@ Exit contract — the keys below on every line:
 - `{"status":"UPDATED","issue_url":"…","new":0,"resolved":0,"prs_opened":[],"prs_still_open":[],"prs_closed":[],"partial":false,"coverage_gaps":[],"silent_ok":true,"declared":0,"postures_withheld":[],"unaccounted":[],"publish_s":41.2}`
 
 `postures_withheld` is the ids of the posture findings `finish` took out of the document because it
-recorded no complete declared-intent search (§7.4); empty on every other run.
+recorded no complete declared-intent search (§7.4); empty on every other run. `notes` is on the line,
+on every status, only when a target carries a note: a list of `{target, note}` (§7.2), with
+`report_notes` beside it — the same entries as ready-made lines, one per noted target, which the
+worker ends its report with, copied verbatim.
 
 When `--manifest-file` was given, `unpublished_candidates`, `wholly_unpublished_checks` and
 `uncorroborated_findings` join the line; they are absent on every other run
@@ -882,7 +892,8 @@ for a cluster or a node pool, the location of the finding's cluster.
 Only the finding's own object in the file counts, also when the file declares one Config Connector
 object: for `NodePool/<n>`, the `ContainerNodePool` `<n>` on the finding's cluster; for
 `Cluster/<n>`, the `ContainerCluster` `<n>`; for `<Kind>/<n>` of a Config Connector kind, the object
-of that kind and that name. This last rule applies only to a `kcc-object-wedged` finding, which is
+of that kind and that name. This last rule applies only to a `kcc-object-wedged` or
+`kcc-kubelet-cfs-quota-drift` finding, which is
 about a Config Connector object, and only to an object on the finding's cluster, in the fix's file
 and outside it. A finding of another kind (a `Deployment`, a `HorizontalPodAutoscaler`)
 has no Config Connector object of its own, even when the file declares one of the same name: a
@@ -909,8 +920,8 @@ unknown.
 
 A ready object is not in the list, so with more than one possible host the same name can be ready
 on one host and not ready on another. Then the `project` must also be known, for a `Cluster/` or
-`NodePool/` finding. A `kcc-object-wedged` finding's object is on the finding's own cluster, so the
-number of hosts does not apply to it. In the fix's file, a known `project` that differs from the
+`NodePool/` finding. A `kcc-object-wedged` or `kcc-kubelet-cfs-quota-drift` finding's object is on
+the finding's own cluster, so the number of hosts does not apply to it. In the fix's file, a known `project` that differs from the
 file's still blocks the match. Outside it, the files that declare the object in the stall's
 namespace, the fix's file included, are the evidence: when each of them gives a known project or
 location that differs from the stall's, the match is not certain. A possible host is an
@@ -940,11 +951,13 @@ Config Connector declaration index the `gcloud` check reads: the clone, or in co
 files that name any Config Connector group (`every_kind`), so every kind is indexed. Both read
 `.yaml`, `.yml` and `.json` files. `finish` and `remediate` build this index the same way
 (`kcc_paragraph_index`), and only when a finding needs it (`kcc_index_needed`): a
-`Cluster/` or `NodePool/` finding whose own object matches a stall, or a `kcc-object-wedged` finding
-with a stall of its kind and name on its cluster. When the `gcloud` check also runs, it takes this
-index, so the snapshot and each clone are read once. When exactly one file declares the object, the
-paragraph keeps the first sentence "**Config Connector is not applying this file.**" and names that
-file. Otherwise it starts "**Config Connector is not applying the declaration of this object.**" and
+`Cluster/` or `NodePool/` finding whose own object matches a stall, or a `kcc-object-wedged` or
+`kcc-kubelet-cfs-quota-drift` finding with a stall of its kind and name on its cluster. When the `gcloud` check also runs, it takes this
+index, so the snapshot and each clone are read once. The fix's file is not the declaration, so the
+paragraph does not say "this file": when exactly one file declares the object, its first sentence
+names that file ("**Config Connector is not applying `<path>`.**", `KCC_STALLED_DECLARED_MARK`, or
+"`<path>` in the repository `<repo>`" for a declaration in a context repository).
+Otherwise it starts "**Config Connector is not applying the declaration of this object.**" and
 says that more than one file declares the object, or only that the audit names no declaration file
 for it. It never says that no file declares the object: the index skips a file it cannot parse (a
 template, for example), so no search proves an absence. A snapshot that cannot be taken is a
@@ -954,7 +967,12 @@ two declarations. It keeps each other file that declares the same object, whole,
 `KccDeclaration.also`, and matches each file on its own fields, so two files of one object read as
 ambiguous. A `gcloud` fix's note is its command, so
 its paragraph goes in `kcc_stalled_paragraph` and renders after the command block. The
-strip-and-rewrite pattern covers both first sentences.
+strip-and-rewrite pattern covers every form: an exact first sentence (`KCC_STALLED_NOTE_PATTERN`)
+followed by " When the audit ran, Config Connector reported " (`KCC_STALLED_CONTINUATION`), which
+every paragraph `finish` writes goes on with. A worker sentence that only starts the same way stays.
+An earlier release wrote "this file.**" and then "The declaration is `<path>`." for a fix of another
+file. A previous ledger can hold that form, and the carry copies it, so the pattern also accepts
+that sentence (`KCC_STALLED_OLD_DECLARATION_SENTENCE`) before the continuation.
 
 The fix keeps `kind: manifest`: the change belongs in that file, the stall usually clears before
 anyone reads the ledger, and degrading the fix would drop the pull request. The note does not say
@@ -968,12 +986,13 @@ The note fits the note cap through `_fit_route_notes`, the route-note pass's fit
 own text is cut, never inside a code block, and the text `finish` wrote stays whole (the Kustomize
 note's own text, the closing text of `degrade_missing_remediations`, the note of
 `degrade_reverted_gcloud_remediations`, `GENERATED_FIX_NOTE`, and the route notes). The paragraph
-goes after the route notes, and one that would push out the reconciler note does not fit. The
+goes after the route notes, and a step that would push out any route note already on the note (a
+location note or the reconciler note) does not fit. The
 Kustomize note's copied file can only become shorter by whole lines, as below. When the
 whole paragraph does not fit, it names one object, then no object it waits on, then drops its tail;
 when even that core does not fit beside the text `finish` wrote and the note carries a Kustomize
-copied file, that block is made shorter by whole lines, with its fences closed, as
-`_fit_route_notes` does for the reconciler note. Only when that does not fit either does the core go
+copied file, that block is made shorter by whole lines, with its fences closed, to make room for
+the core and every route note, as `_fit_route_notes` does for the reconciler note. Only when that does not fit either does the core go
 past the cap, and the log warns that the renderer cuts its end. A cut keeps the whole worker note in
 `uncut_note`, as the route-note pass does, so the carry puts it back once the stall is gone. The
 route-note pass removes a copy of either paragraph from the worker's note before it keeps that note
@@ -990,7 +1009,7 @@ The same match makes the `pr-merged-persists` row and the comment on the merged 
 the stall in place of "the remediation was incomplete, or something outside this repository
 reverted it", with the same advice as the note; the comment is posted once and never updated. So
 does any finding whose own object is not ready (a `Cluster/` or `NodePool/` finding, or a
-`kcc-object-wedged` finding of a Config Connector kind, `<Kind>/<n>`), whatever the fix's kind.
+`kcc-object-wedged` or `kcc-kubelet-cfs-quota-drift` finding of a Config Connector kind, `<Kind>/<n>`), whatever the fix's kind.
 
 ### `remediate --audit <id> --findings-file <path> --finding <id>... [--manifest-file <path>]`
 
@@ -1004,6 +1023,14 @@ subcommand. Sharing one code path between the two is right; sharing the sweep is
 make `remediate --finding one-id` open up to six pull requests, five of them for findings the
 operator never mentioned and cannot tell apart from the one they did, on the command whose entire
 purpose is to act on a specific request.
+
+A named `no-pdb` finding the worker left `manual` because the collector found its declaration is
+the one non-`manifest` target `remediate` accepts. `finish` writes that PodDisruptionBudget itself,
+and given `--manifest-file`, `remediate` writes it the same way, with the same planner and the same
+refusals, and opens it. A pull request on the budget's own branch is left to the promotion gate, so
+a human close is reported as superseded and `--override-human-close` applies, as for any fix.
+Without this, a direct ask could not open the budget on an install whose automatic sweep is off, or
+past the sweep's cap.
 
 `remediate` degrades the same way, for the same reason at a smaller scale. A named target whose fix
 is not a readable file inside the clone is refused **by name** — logged, and returned in the
@@ -1059,13 +1086,13 @@ lose and anything present is debris from a run that did not finish.
 | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Ledger issue title    | `[audit] <human name> — <n> findings (<c> critical)`, singular `1 finding`; on a scoped install `<human name> (<scope name>)` (§2). Names from `AUDITS`, still asserted against the cron roster by test.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | Ledger issue body     | Scope, findings table with state column and a link from each id to its detail, then per-finding detail: evidence, impact, its own id, recommendation, remediation (`manifest` links fill the `fileUrl` template from the forge's `capabilities` response at the repository commit when the forge supplies one and the file exists at that commit, and keep the bare path for a newly written file or when `fileUrl` is absent), PR link. Hidden `<!-- audit-findings -->` marker at the end, listing the ids the body rendered, the collector-held ids ([collector design §3.3](fleet-audit-collector-manifest.md)) and the ids under _Not re-checked this run_ (§7.4), then the `<!-- audit-id-scheme -->` stamp, and on a truncated body an `audit-findings-all` block (§7.1). |
-| Scope                 | Targets covered (counted by kind: clusters, subnets, projects via `scope_phrase`) with their `n/applicable` checks-run count (suffixed `(m n/a)` where checks were declared inapplicable) and optional per-target `limitations`, `skipped` with reasons, partial-coverage banner. Both tables cap at 60 rows. See §7.2. A `### Coverage` list follows for the holds the document cannot express — the collector-manifest waiver (a lost memory shows in the clean run's comment) ([collector design §3.3, §4](fleet-audit-collector-manifest.md)).                                                                                                                                                                                                                               |
-| Held by the collector | On a run that passed `--manifest-file`: previous findings the collector still flags and the document did not carry, each with the identity lines a finding has and, for the first `MAX_HELD_DETAIL_ROWS`, its check and the collector's command. On a findings run over a gap, with or without a manifest: rows under _Not re-checked this run_ (§7.4). Measured after the findings; degrades before it displaces one. See collector design §3.3.                                                                                                                                                                                                                                                                                                                                |
+| Scope                 | Targets covered (counted by kind: clusters, subnets, projects via `scope_phrase`) with their `n/applicable` checks-run count (suffixed `(m n/a)` where checks were declared inapplicable) and optional per-target `limitations` and `notes` (a Notes column, §7.2), `skipped` with reasons, partial-coverage banner. Both tables cap at 60 rows. See §7.2. A `### Coverage` list follows for the holds the document cannot express — the collector-manifest waiver (a lost memory shows in the clean run's comment) ([collector design §3.3, §4](fleet-audit-collector-manifest.md)).                                                                                                                                                                                            |
+| Held by the collector | On a run that passed `--manifest-file`: previous findings the collector still flags and the document did not carry, each with the identity lines a finding has and, for the first `MAX_HELD_DETAIL_ROWS`, its check and the collector's command. A previous finding on a noted object (collector design §3.3) is held here too, with its own sentence and detail line: the collector could not see the result. The held comment marks it _not visible to the collector_. On a findings run over a gap, with or without a manifest: rows under _Not re-checked this run_ (§7.4). Measured after the findings; degrades before it displaces one. See collector design §3.3.                                                                                                        |
 | Size budget           | 60,000 characters, against GitHub's hard limit of 65,536. See §7.1.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | Delta comment         | Two lists — new (severity-first) and resolved (by id) — plus a truncation note when the body could not carry everything, and a coverage paragraph for the collector-manifest waiver, the one caller-appended hold a delta comment can carry ([collector design §4](fleet-audit-collector-manifest.md)). Reuses `render_delta_comment`.                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | Clean-close comment   | Date and the targets covered (counted by kind: clusters, subnets, projects), then either "closing as completed" or the coverage gaps that keep the ledger open. Reuses `render_clean_comment`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | Remediation PR title  | `fix(<audit-id>): <finding title>`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| Remediation PR body   | `Part of #<issue>`, the single finding's evidence, impact, **Why this fix** (the recommendation), the risk note, `## Files`, and the trailing `<!-- audit-findings -->` delta block plus `<!-- audit-id-scheme -->` stamp. For a group, one section per member.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Remediation PR body   | `Part of #<issue>`, the single finding's evidence, impact, **Why this fix** (the recommendation), the risk note, `## Files`, for a `no-pdb` fix a `## Safety checks` section while `KUBEAGENTS_AUTOMERGE` is not `off` (`fix_preflight.py`), and the trailing `<!-- audit-findings -->` delta block plus `<!-- audit-id-scheme -->` stamp. For a group, one section per member.                                                                                                                                                                                                                                                                                                                                                                                                  |
 | Stale-close comment   | Date, each finding the pull request was opened for, the `audit:stale-closed` label, and an accurate reopen note. Not the evidence — see §3.3.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
 ### 7.1 Size budget
@@ -1078,7 +1105,8 @@ headroom for the trailing marker and for anything a later section appends.
   to 2,000 characters too.** The SOPs mandate pasting the confirm command verbatim into
   `evidence.command`, which makes it the dominant per-finding term, and it was previously unbounded.
   So do the remaining free-text fields — title 300, impact and each `recommendation` sub-field
-  1,500, `remediation.note` 2,000 — and `cluster`, `namespace` and `object` at 320, which clears
+  1,500, `remediation.note` 2,000, `evidence.corroboration` (at most 5 entries per finding, 300
+  characters per text field) — and `cluster`, `namespace` and `object` at 320, which clears
   `Kind/name` at its longest (a namespace is a 63-character DNS label, a resource name a
   253-character DNS subdomain, a GKE cluster name 40) while still capping a hostile value. Every one
   of these matters for the same reason: the selection loop renders the **first** finding whatever it
@@ -1087,35 +1115,40 @@ headroom for the trailing marker and for anything a later section appends.
 - **Table caps.** The scope and skipped tables cap at 60 rows each, with a trailing "…and N more"
   row. Without the cap a body with _zero findings_ overflows: 1,200 clusters plus 1,200 skipped
   entries renders 148,627 characters of pure scope.
-- **Order of measurement.** Header, scope, and footer (the complete-list block excepted, see below) are rendered and measured first; whatever
+- **Order of measurement.** Header, scope, footer (the complete-list block excepted, see below), and the dropped check-evidence notice (when the run has check evidence) are rendered and measured first; whatever
   remains of the 60,000 is the findings budget. The collector-held section, when there is one, is
   measured after the findings and before the evidence appendix, degrading to identity lines and then
-  to a note rather than displacing a finding (collector design §3.3). It also carries the
+  to a note rather than displacing a finding or the dropped check-evidence notice (collector design §3.3). It also carries the
   _Not re-checked this run_ rows (§7.4). Findings are selected **severity-first**, so
-  truncation only ever eats the least-severe end and criticals are structurally safe — a fleet with
-  five criticals and three hundred minors publishes all five criticals no matter what. In a
+  omission only ever eats the least-severe end: full blocks past the first finding yield to one-line
+  rows across every band (critical included) before any finding is omitted, and a fleet with five
+  criticals and three hundred minors names every critical — in full while all names fit, or on one
+  line when they do not — before any minor is cut. In a
   severity band, selection takes one finding for each target in turn while the band has space: no
   target gets a second row before every target in the band has one. When the band has fewer slots
   than targets, the targets late in the alphabet lose their full rows first (see the next bullet
   for the one-line tier). The body still shows the
   selected findings in display order.
-- **A name outranks a full block, except a critical's.** When the full blocks do not all fit, the
+- **A name outranks a full block.** When the full blocks do not all fit, the
   findings left over are each listed on one line — severity, title, location, id, then any fix
   state and its pull request — under
-  `### Listed without detail (N)`; a 2.7 finding the shared-account shield made manual keeps the
-  shield's note on an indented line under its row. Bands are taken most severe first. A non-critical band shows as
-  many full blocks as still leave room to name the rest of it and every finding below it; the
-  critical band keeps room for its own names only, so a critical never loses its evidence to a less
-  severe finding's name. When naming everything below cannot fit even with no full blocks, a
-  non-critical band keeps only its floor of full blocks and spends the rest on names. Every band below the one where full blocks stop is names only,
-  as many as fit, then a count. A listed line is a
-  bullet, never a `####` heading, so the readers that recover a finding's detail from its heading
-  (`FINDING_MARKER_RE`, the Slack card) do not take it for one. Its id rides the delta marker like a
-  full row's, and `parse_finding_locations` reads its row with the full blocks, only between
+  `### Listed without detail (N)`; a new listed finding carries `<!-- finding-new -->` indented on
+  the line beneath its bullet, and a 2.7 finding the shared-account shield made manual keeps the
+  shield's note on an indented line under its row. Bands are taken most severe first, with the state
+  index charged against the full-row prefix actually shown rather than fifty rows up front. Once all
+  full blocks do not fit, every band — critical included — shows only as many full blocks from the
+  top down as still leave room to name every remaining finding below on one line. When naming
+  everything cannot fit even beside a single full block, the body keeps the first finding in full
+  and spends the rest of the budget listing remaining findings down the severity bands, then gives
+  the omitted count and per-severity breakdown for the tail. A listed line is a
+  bullet, never a `####` heading, so `FINDING_MARKER_RE` (which recovers a finding's detail from its
+  heading) does not take it for one. Its id rides the delta marker like a
+  full row's, and both `parse_finding_locations` and the chat card (`slack_audit_report.py`) read
+  its row with the full blocks, only between
   the renderer's `audit-listed:begin`/`end` comments, which model text cannot spell: the ledger names it,
-  so the delta, the collector hold, the clean close and the `carried` list `start` prints all treat
-  it as on the ledger. A listed finding that gains a full block when others resolve is not new, and
-  one that stops reproducing is resolved.
+  so the delta, the collector hold, the clean close, the chat card and the `carried` list `start`
+  prints all treat it as on the ledger. A listed finding that gains a full block when others resolve
+  is not new, and one that stops reproducing is resolved.
 - **Truncation is stated, counts are not.** When findings are omitted the body says so explicitly,
   and the title's counts remain the **true totals**. The reader is never told there are fewer
   findings than there are.
@@ -1155,7 +1188,8 @@ headroom for the trailing marker and for anything a later section appends.
   characters) it is left out rather than truncated, since a partial complete list would be the same
   ambiguity with a different name.
 - **A finding new since the last run is marked where the run knows it.** A `<!-- finding-new -->`
-  line under a finding's heading says the last run did not file it although it ran the finding's
+  line under a finding's heading — or indented beneath its one-line row in `### Listed without detail`
+  — says the last run did not file it although it ran the finding's
   check on its cluster, so the Slack card can tag it. It is worked out before rendering, against
   everything the last run filed in its stored report rather than the hidden block alone: a finding
   the last body cut for space, or a posture it withheld, is not new, and nor is one whose check that
@@ -1178,6 +1212,10 @@ headroom for the trailing marker and for anything a later section appends.
   row-capped table bounds what the findings can lose to it. Its `repo:path` pointer is clipped at
   the 320-character identifier ceiling rather than the 120-character cell one, because it is
   followed rather than read.
+- **The _Open GKE recommendations not covered by this audit_ table** (`uncovered_recommendations`,
+  #5190) is likewise measured with the fixed sections before findings claim the remaining budget,
+  capped at 25 rows with a trailing overflow note. Rows carry no finding identity and are excluded
+  from delta tracking and `/remediate`.
 
 ### 7.2 Scope, skipped, and limitations
 
@@ -1198,6 +1236,15 @@ The validator enforces both halves: the two lists must be disjoint, and a findin
 names a skipped entry is rejected. The rendered scope table carries a `limitations` column only when
 at least one cluster has one, so the common case stays two columns wide.
 
+`scope.clusters[]` also takes an optional `notes` string: what a check read on that target but could
+not see, such as a GCE serial console that rotated past the last startup-script run. It is not a
+coverage gap. The scope table carries a Notes column only when at least one target has a note, and
+clips each cell as it clips `limitations`. The clean comment and the held comment list each note in
+full, and the body carries its own capped "Read but not visible" list of the full notes, because
+the clipped cell ends before a rotated-serial note reaches its instance names. The JSON line of
+`finish` carries them under `notes`, and as ready-made report lines under `report_notes`
+([collector design](fleet-audit-collector-manifest.md)).
+
 `limitations` closed the false all-clear that came from mis-filing a cluster. It did not close the
 one that comes from not checking it, because it is optional and an audit that ran nothing has no
 particular reason to volunteer that it ran nothing. A document naming three clusters, carrying no
@@ -1211,7 +1258,7 @@ against that cluster, as `{check, command}` — the backticked slug from the SOP
 the check, and the literal invocation that ran it. `AUDITS` carries the roster per stream as an
 `AuditSpec`, which makes four things enforceable that were not: an unknown or duplicated slug is
 rejected; an absent field is rejected outright; an entry whose `command` is missing, is a call back
-into this harness, or names none of `kubectl`/`gcloud`/`gsutil`/`bq`/`helm`/`curl` (or the upgrade audit's
+into this harness, or names none of `kubectl`/`gcloud`/`bq`/`helm`/`curl` (or the upgrade audit's
 readiness reporter, `fleet_upgrade_report.py`) is rejected; and
 an empty list is rejected unless that cluster's `limitations` says why nothing ran, or, on a stream
 in `COLLECTOR_AUDITS` whose manifest names the target as collected, every check the target answers
@@ -1296,7 +1343,8 @@ Four changes close it, and none of them pretend to verify anything:
   collapsed table of every entry, one row per check and command with every cluster that ran it
   named in the row, rendered against whatever body budget the findings left and
   dropped whole rather than half if it does not fit — with a notice pointing at the run's stored
-  report, which keeps every entry.
+  report, which keeps every entry (the notice's length is reserved before finding selection so a
+  dropped table always carries it).
 
 One residual risk is worth naming because the design cannot remove it: the harness runs as a
 subprocess of the agent, so it never observes the commands the agent issued — only the document
@@ -1539,7 +1587,9 @@ applies correctly most of the time is a rule the harness should be applying.
 
 So `finish` computes it and returns `silent_ok` on both branches. It is `true` only when the run
 moved nothing an operator needs to hear about — nothing new, nothing resolved, nothing retired
-unread (§2), no new or changed coverage gap, no
+unread (§2), no new or changed coverage gap, no change in the set of noted objects (a scheduled
+run whose set differs from the last scheduled run's carries `noted_changed: true` and speaks; an
+unchanged noted object does not wake the channel), no
 held close, no remediation PR opened or closed, and, on a run that passed `--manifest-file`, no
 collector candidate the document dropped ([collector design §3.5](fleet-audit-collector-manifest.md))
 — and it is computed from the numbers `finish` is
@@ -1583,7 +1633,8 @@ last scheduled run published (`scheduled_published_ids`: with a ledger, its find
 it withheld, the held ids and the ids under _Not re-checked this run_, or for a clean run that left
 the body untouched, the ids that body still lists; with the ledger in the report store, the same ids
 as with a ledger, and no value when it held a ledger it could not read; with no forge, its findings,
-the held ids and the not-re-checked ids, which are the ids it stores as `current_ids`) and its gaps (`scheduled_coverage_gaps`, §7.4). A scheduled run writes its own
+the held ids and the not-re-checked ids, which are the ids it stores as `current_ids`), its gaps (`scheduled_coverage_gaps`, §7.4), and the ids of its
+noted objects (`scheduled_noted_ids`). A scheduled run writes its own
 values there, and an on-demand run copies them from the record before it. A scheduled run whose
 published ids differ from `scheduled_published_ids` is not silent, also when its delta against
 the last run is zero: a finding that an on-demand run saw first, new or resolved, still reaches
@@ -1591,7 +1642,7 @@ the channel. An id that a scheduled run already reported under a gap (`scheduled
 is not a difference. Its `new` and `resolved` then can be 0, so the JSON line also carries
 `since_last_scheduled`, the ids new and resolved since the last scheduled run, and the text chat
 report says them on a line of its own ("Changed since the last scheduled run: 1 resolved (…)."), with
-no count of zero. A card built from the ledger issue (`KAGE_SLACK_UX` on; Slack, and Google Chat under `spec.mode: next`) replaces the text and
+no count of zero. A card built from the ledger issue (`KAGE_SLACK_UX` on; Slack, and Google Chat) replaces the text and
 does not show this line. The card of a run with no ledger issue is built from its summary, which puts
 the line under the finding rows, so that card shows it. When no record shows
 the ids, or the record was written under another finding id scheme, the value is `null` and the
@@ -1641,7 +1692,7 @@ Agent profile holds no chat destination either — it ships no `platforms:` sect
 fleet-management profile should not acquire one — so the Platform Agent's own delivery leg has no
 destination. The channel is the Chat Agent's, which owns ingress: the cron report relay
 ([`cron-report-relay.md`](cron-report-relay.md)) posts the run's one line of counts ending with the
-ledger URL. In Slack with `KAGE_SLACK_UX` on, and in Google Chat under `spec.mode: next`, that line becomes a card built from the ledger issue:
+ledger URL. In Slack with `KAGE_SLACK_UX` on, and in Google Chat, that line becomes a card built from the ledger issue:
 a headline carrying the count of the most severe findings present, up to ten critical findings or
 the top two of a lower severity when there are none (tagged new where the body marks it so), a
 count of the rest, any clusters the run did not scan, and a link to the issue; the
@@ -1926,7 +1977,8 @@ makes no edit when the close fails, adds no second banner, and keeps the old bod
 fails.
 
 **Silence cases** (§7.5): on a run that passed `--scheduled`, `silent_ok` is `true` on a quiet clean run and a quiet `UPDATED` run, and
-`false` whenever the run reported a new finding, a resolved finding, a new or changed coverage gap, or a
+`false` whenever the run reported a new finding, a resolved finding, a new or changed coverage gap, a
+changed set of noted objects (§7.5), or a
 remediation PR opened or closed, and `true` again over a gap that did not change — asserted on both `finish` branches, since each prints its own
 JSON. The same quiet runs without `--scheduled` give `false`, on both branches and with no
 forge, and a scheduled run after an on-demand run that first saw a gap still reports the gap.

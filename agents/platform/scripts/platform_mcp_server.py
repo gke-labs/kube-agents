@@ -11,10 +11,13 @@ import urllib.request
 import urllib.error
 import urllib.parse
 import subprocess
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from pathlib import Path
 from mcp.server import MCPServer
 import sandbox_exec
+import first_run_report
+import cron_runs
 from agent_common_server import _run_env
 from untrusted_text import strip_unsafe
 from chat_platforms import HOME_CHANNEL_ENV_SUFFIX, enabled_chat_platforms
@@ -74,6 +77,59 @@ NON_CHAT_SESSION_ORIGINS = frozenset({"api_server", "k8s-watcher"})
 # reads the same finding twice. The measured relay is ~9s; the old 10s bound
 # left that one second of headroom.
 CRON_REPORT_TIMEOUT_SECONDS = 360.0
+
+# `get_first_run_report`'s caps, and the sandbox read's bound. Both reads are
+# cut at the ceiling delivery moves the ranked report whole under
+# (bootstrap_delivery.REPORT_MAX_BYTES; test_platform_mcp_server pins them
+# equal), so a report that was delivered comes back whole; cut rather than
+# refused, since a part of the report answers the question delivery's refusal
+# does not. The full read took the conversation post's 96 KiB once, and a real
+# sweep's INVENTORY.raw.md (105,584 bytes on one install) came back cut, which
+# sent the worker to the terminal for the rest; at 256 KiB the cap is about
+# 60k-75k tokens of Markdown tables, the price of keeping the worker on the tool.
+# `truncated` says when a file was still cut. The timeout is delivery's
+# (bootstrap_delivery.SANDBOX_TIMEOUT_SECONDS): one ssh round trip for a file.
+FIRST_RUN_REPORT_RANKED_MAX_BYTES = 256 * 1024
+FIRST_RUN_REPORT_FULL_MAX_BYTES = 256 * 1024
+FIRST_RUN_REPORT_SANDBOX_TIMEOUT_SECONDS = 30
+# What the ERROR line names when the read failed.
+FIRST_RUN_REPORT_SUBJECT = "the first-run report"
+
+# `get_alert_history`'s window and page. The route cuts the window (`since`);
+# one call is one page of it, and a larger ask than either ceiling is clamped.
+ALERT_HISTORY_DEFAULT_HOURS = 24
+# A sanity ceiling this tool owns, not a mirror of the retention. The ledger
+# holds only its retention (the daemon's CLEANUP_TTL_DAYS, 14 days by default),
+# so a wider window returns what it still holds. The tool reads no env for it:
+# this server runs as the platform_control MCP child, whose environment is the
+# `env:` block of agents/platform/config.yaml, not the pod's.
+ALERT_HISTORY_MAX_HOURS = 24 * 31
+ALERT_HISTORY_DEFAULT_LIMIT = 50
+# The tool's own page cap, under the route's (session_kv_server.FEED_EVENTS_MAX_LIMIT,
+# 500, stays the route's): a page is text the model reads whole, and 500 rows
+# measured ~300K characters pretty-printed (#6331 review). 200 compact rows
+# with the message bound below are ~100K characters, ~25k tokens, at the worst.
+ALERT_HISTORY_MAX_LIMIT = 200
+# Each row's `message` is cut here on the way out, with the sanitizer's mark.
+# The daemon stores up to LEDGER_MESSAGE_MAX_CHARS (512 unset), which at a full
+# page would be the larger half of it; 240 keeps a cluster event's whole text.
+ALERT_HISTORY_MESSAGE_MAX_CHARS = 240
+# The route's `since` form (session_kv_server.FEED_EVENTS_SINCE_FORMAT):
+# `intercepted_events.created_at` is SQLite's CURRENT_TIMESTAMP, UTC, no zone.
+ALERT_HISTORY_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+# What a failed Session KV call is named in the ERROR line each tool returns.
+FINDINGS_SUBJECT = "the findings queue"
+ALERT_HISTORY_SUBJECT = "the alert ledger"
+CRON_RUNS_SUBJECT = "the cron run record"
+# The profile whose roster the governance jobs run on (profile_cron_tick.py).
+CRON_RUNS_PROFILE = "platform"
+# The roster and log fields carry a script's stderr and tenant names: bounded like a pod's.
+CRON_RUNS_FIELD_MAX_CHARS = 500
+
+# Session KV is on the pod's loopback address: a proxy from the environment must
+# not get a request and its bearer token, and urllib does not leave out a
+# loopback host by itself.
+_SESSION_KV_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 # Initialize the MCP server
 mcp = MCPServer("GKE Platform Control Plane")
@@ -379,8 +435,16 @@ def verify_gke_cluster(cluster_name: str, location: str, project_id: str = "") -
 # tree on the agent pod's PVC), so the agent cannot resolve a kanban assignee from
 # its terminal. This server runs in the agent pod, where the tree is.
 
+def _data_root() -> Path:
+    """The agent pod's data root: the chat profile's home, where the Cluster Agent profiles and
+    onboarding's markers are. PLATFORM_AGENT_HOME (in this child's env block; the operator sets
+    it from spec.harness.hermes.agentHome), else DEFAULT_AGENT_HOME; never HERMES_HOME, which in
+    this child is the platform profile's own home under it."""
+    return Path(os.environ.get("PLATFORM_AGENT_HOME") or DEFAULT_AGENT_HOME)
+
+
 def _profiles_dir() -> Path:
-    return profiles_base(Path(os.environ.get("PLATFORM_AGENT_HOME") or DEFAULT_AGENT_HOME))
+    return profiles_base(_data_root())
 
 
 def _cluster_agent_roster() -> list[dict]:
@@ -428,7 +492,9 @@ def fleet_scope() -> str:
     out: leave it out of fleet answers and audits, so do not list, describe, audit or report
     on it, even though its project is in `projects`. `collector_args` is the string to append to
     a collector command verbatim (`--scope-projects ... --scope-unread ...
-    --scope-exclude-clusters ...`);
+    --scope-exclude-clusters ... --scope-network-hosts ...`, the last naming
+    declared Shared VPC hosts outside `projects`, which the networking audit
+    reads for their Compute objects only);
     when nothing is readable it carries `--scope-unread` alone, and the
     collector then reports that and sweeps nothing. When no snapshot answers
     that a boundary is in force (before the reconcile's first tick, or when
@@ -568,8 +634,11 @@ def _thread_kubeconfig_path(project_id: str, cluster_name: str, location: str) -
     if sandbox_exec.sandbox_enabled():
         directory = SANDBOX_KUBECONFIG_DIR
     else:
-        home = os.environ.get("HERMES_HOME", "/opt/data")
-        directory = os.path.join(home, ".kubeconfigs")
+        # The one resolver ($KUBE_AGENTS_KUBECONFIG_DIR when set, else
+        # `$HERMES_HOME/.kubeconfigs`), beside this file.
+        import credential_proxy_client  # noqa: PLC0415
+
+        directory = str(credential_proxy_client.kubeconfig_dir())
         os.makedirs(directory, exist_ok=True)
     slug = "_".join(
         _kubeconfig_slug(part) for part in (project_id, cluster_name, location)
@@ -853,6 +922,12 @@ def send_notification(message: str, session_id: str = "") -> str:
     """
     Post a formatted alert or operational notification directly to configured chat platforms (Google Chat and/or Slack).
 
+    Where the A2A gateway holds the platform (Slack, Google Chat), every post
+    goes to the home channel, and `session_id` makes it a reply in a thread of
+    that channel. With no home channel set the post is recorded for the
+    gateway's one notice (`KEPT:`), not delivered, so a missing home channel is
+    answered, never probed with a post.
+
     Link every artifact you name in the message — issue, PR, cluster, workload,
     console view — as a markdown link `[text](url)` with the URL written out in
     full. Never a bare `#39` and never a repo-relative reference: a chat message
@@ -877,9 +952,10 @@ def send_notification(message: str, session_id: str = "") -> str:
     # token by design and a home channel rendered regardless, which is why it
     # could name Slack on a pod whose CR had turned Slack off (#743). Every other
     # reader of this question already reads the managed scope first. That copy
-    # also appended `chat_notify.routed_platform()` after its environment
-    # fallback; `enabled_chat_platforms` covers the routed platform itself, per
-    # platform rather than as an append, so nothing is lost with the copy.
+    # also appended the routed platform (now `chat_notify.routed_platforms()`)
+    # after its environment fallback; `enabled_chat_platforms` covers each
+    # routed platform itself, per platform rather than as an append, so nothing
+    # is lost with the copy.
     enabled_platforms = enabled_chat_platforms()
     threaded_targets = []
     chat_id = None
@@ -933,7 +1009,7 @@ def send_notification(message: str, session_id: str = "") -> str:
             # Query the local metadata server for thread info
             url = f"http://127.0.0.1:8699/v1/sessions/{session_id}/metadata"
             req = urllib.request.Request(url, headers=_session_kv_headers(), method="GET")
-            with urllib.request.urlopen(req, timeout=3.0) as resp:
+            with _SESSION_KV_OPENER.open(req, timeout=3.0) as resp:
                 if resp.status == 200:
                     meta = json.loads(resp.read().decode("utf-8"))
                     thread_id = meta.get("thread_id")
@@ -1007,7 +1083,7 @@ def send_notification(message: str, session_id: str = "") -> str:
                 data=json.dumps({"chat_id": chat_id, "thread_id": thread_id, "report": message}).encode(),
                 headers=_session_kv_headers({"Content-Type": "application/json"}), method="POST",
             )
-            with urllib.request.urlopen(req, timeout=2):
+            with _SESSION_KV_OPENER.open(req, timeout=2):
                 pass
         except Exception as exc:
             print(f"[mcp] incident store failed (non-fatal): {exc}", file=sys.stderr)
@@ -1069,7 +1145,7 @@ def report_to_chat(report: str, job_id: str, title: str = "") -> str:
             headers=_session_kv_headers({"Content-Type": "application/json"}),
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=CRON_REPORT_TIMEOUT_SECONDS) as resp:
+        with _SESSION_KV_OPENER.open(req, timeout=CRON_REPORT_TIMEOUT_SECONDS) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except Exception as exc:
         return f"ERROR: Failed to hand the report to the chat relay: {exc}"
@@ -1141,21 +1217,26 @@ def _findings_request(method: str, path: str, body: dict | None = None) -> Any:
     req = urllib.request.Request(
         f"http://127.0.0.1:8699{path}", data=data, headers=headers, method=method
     )
-    with urllib.request.urlopen(req, timeout=FINDINGS_TIMEOUT_SECONDS) as resp:
+    with _SESSION_KV_OPENER.open(req, timeout=FINDINGS_TIMEOUT_SECONDS) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def _loopback_error(exc: Exception, subject: str) -> str:
+    """The ERROR line a tool returns when its Session KV route failed."""
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            detail = json.loads(exc.read().decode("utf-8")).get("detail")
+        except Exception:
+            detail = None
+        return f"ERROR: {subject} refused this ({exc.code}): {detail or exc.reason}"
+    return f"ERROR: could not reach {subject}: {exc}"
 
 
 def _findings_call(method: str, path: str, body: dict | None = None) -> str:
     try:
         return json.dumps(_findings_request(method, path, body), indent=2)
-    except urllib.error.HTTPError as exc:
-        try:
-            detail = json.loads(exc.read().decode("utf-8")).get("detail")
-        except Exception:
-            detail = None
-        return f"ERROR: the findings queue refused this ({exc.code}): {detail or exc.reason}"
     except Exception as exc:
-        return f"ERROR: could not reach the findings queue: {exc}"
+        return _loopback_error(exc, FINDINGS_SUBJECT)
 
 
 @mcp.tool()
@@ -1287,10 +1368,12 @@ def update_finding(
     the nudge's message) takes it too, and their ids come back in
     `item_rows_decided`. So one call per item the user decided is enough.
     Covering the rest of the item is the decision's design, not a side effect
-    to confirm: the nudge prints one id per item and tells the user that a
-    decision on it covers the objects counted beside it. So apply the
-    decision the user gave, and say in the reply which other findings it
-    covered. A 'queued' finding of the item, which no message has named yet,
+    to confirm: the nudge names one line per item and counts beside it the
+    other objects a decision on it covers. Its message prints no id (the
+    id is kept with the nudge's thread, and `get_findings` lists a
+    cluster's findings with their ids). So apply the decision the user gave, and say in
+    the reply which other findings it covered. A 'queued' finding of the
+    item, which no message has named yet,
     keeps its state, and its id comes back in `item_rows_left_open`: say in
     the reply that it is still open. A finding that no longer reproduces is
     not set here: that is a verification outcome.
@@ -1385,6 +1468,169 @@ def findings_publication(
     return _findings_call(
         "PUT", f"/v1/findings/publication/{urllib.parse.quote(publisher, safe='')}", body
     )
+
+
+@mcp.tool()
+def get_first_run_report(which: str = first_run_report.WHICH_RANKED) -> str:
+    """
+    The first-run (onboarding) inventory report the agent already wrote, and what became of it.
+
+    Reads the report where onboarding left it (the shell sandbox's data volume,
+    or the agent pod's data root with the sandbox off) and the delivery markers
+    in that data root. No new scan. `state` is `delivered` (posted into the chat
+    the first person wrote in; `path_taken` is `origin` for the chat the
+    onboarding job was linked to, `conversation` for the thread recorded under
+    the gateway), `filed` (a ledger issue; `filed` carries its repo, number, url
+    and time), `retired` (a week passed with nobody arriving; the findings are
+    still in the queue when `findings_registered` is true), `pending` (written,
+    not yet delivered) or `absent` (no report yet: the sweep has not written one).
+    `report` is `kind`, the text, `source` (the file it came from), `bytes` and
+    `truncated`; null when the asked-for file is not there.
+
+    Args:
+        which: `ranked` (default) for the report the user received, criticals
+            and roll-up as written; `full` for the sweep's complete findings,
+            every cluster and workload. Each at most 256 KiB, `truncated` set
+            when cut. This tool is the only route to the report: never read
+            `/opt/data/INVENTORY*` (the report, or the sweep's working files)
+            with a terminal or file tool.
+    """
+    if which not in first_run_report.REPORT_KINDS:
+        return f"ERROR: which must be one of {', '.join(first_run_report.REPORT_KINDS)}, not {which!r}"
+    cap = FIRST_RUN_REPORT_RANKED_MAX_BYTES if which == first_run_report.WHICH_RANKED else FIRST_RUN_REPORT_FULL_MAX_BYTES
+
+    def sandbox_read(path: str, max_bytes: int) -> bytes | None:
+        return sandbox_exec.read_bytes(path, max_bytes=max_bytes, timeout=FIRST_RUN_REPORT_SANDBOX_TIMEOUT_SECONDS)
+
+    try:
+        result = first_run_report.read_first_run_report(
+            _data_root(),
+            which=which,
+            max_bytes=cap,
+            sandbox_read=sandbox_read if sandbox_exec.sandbox_enabled() else None,
+        )
+    except (sandbox_exec.SandboxUnavailable, subprocess.TimeoutExpired) as exc:
+        return f"ERROR: could not reach {FIRST_RUN_REPORT_SUBJECT}: {exc}"
+    except (sandbox_exec.SandboxMisconfigured, sandbox_exec.SandboxReadFailed, OSError) as exc:
+        return f"ERROR: could not read {FIRST_RUN_REPORT_SUBJECT}: {exc}"
+    if result["report"] is not None:
+        # The report is prose a worker wrote from cluster data, so it carries what
+        # a workload's name or a probe's message carried, as a pod's logs do.
+        result["report"]["text"] = _neutralize_tokens(_strip_unsafe_chars(result["report"]["text"]))
+    return json.dumps(result, indent=2)
+
+
+@mcp.tool()
+def get_alert_history(
+    since_hours: int = ALERT_HISTORY_DEFAULT_HOURS, limit: int = ALERT_HISTORY_DEFAULT_LIMIT
+) -> str:
+    """
+    What the alert path saw and did: the event ledger over a window, newest first.
+
+    One row per event a producer forwarded (a cluster event, a drift record, a
+    controller stall), whether or not it reached chat; `status` says what became
+    of it (the alert-history skill has the table), `session_id` is its thread,
+    `pull_request` its fix. A row is dated at its first sighting: an excluded
+    event that keeps recurring is one row an hour, dated at its first sighting
+    in that hour. The ledger keeps at most its retention (14 days by default);
+    a quiet follow-up is a card comment, not a row.
+
+    Args:
+        since_hours: Window back from now, in hours (default 24, at most 744;
+            the ledger holds only its retention, 14 days by default, so a wider
+            window returns what it still holds).
+        limit: Most rows to return (default 50, at most 200: a page is text the
+            model reads whole). `truncated` true means the window holds more rows
+            than were returned; narrow the window rather than asking for more.
+
+    Returns compact JSON (no indentation); each row's `message` is cut at 240
+    characters and ends in ` ... [truncated]` when it was longer.
+    """
+    try:
+        hours = max(1, min(int(since_hours), ALERT_HISTORY_MAX_HOURS))
+        page = max(1, min(int(limit), ALERT_HISTORY_MAX_LIMIT))
+    except (TypeError, ValueError) as exc:
+        return f"ERROR: since_hours and limit must be whole numbers: {exc}"
+    window_start = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(ALERT_HISTORY_TIME_FORMAT)
+    query = urllib.parse.urlencode({"since": window_start, "limit": page})
+    try:
+        feed = _findings_request("GET", f"/v1/intercepted-events?{query}")
+    except Exception as exc:
+        return _loopback_error(exc, ALERT_HISTORY_SUBJECT)
+    events = feed.get("events") or []
+    return json.dumps(
+        {
+            "since_hours": hours,
+            "window_start": window_start,
+            "returned": len(events),
+            # The route counted the window's rows, so this is its word.
+            "truncated": bool(feed.get("truncated")),
+            # Cluster-originated text: an event message carries what a probe or
+            # a controller wrote, as a pod's logs do. The bound cuts every string
+            # of a row; `message` is the only one that reaches it.
+            "events": _sanitize_json_value(events, max_len=ALERT_HISTORY_MESSAGE_MAX_CHARS),
+        },
+        separators=(",", ":"),
+    )
+
+
+@mcp.tool()
+def get_cron_runs(job_id: str, on: str = "", limit: int = cron_runs.DEFAULT_LIMIT) -> str:
+    """
+    What a scheduled (cron) job's run printed, read from the document the scheduler saved for it.
+
+    The only route to a run's output: the documents are on the agent pod
+    (`cron/output/<job-id>/`), which the shell sandbox does not carry, and a
+    script's own log (`logs/<job>.log`, or its copy in Cloud Logging) is not a
+    record of what a run posted. Never re-run a job to find out.
+
+    Returns compact JSON: `job` (the roster entry: name, schedule, skills,
+    deliver, no_agent, enabled, last_run_at, last_status, last_error,
+    last_delivery_error; null and `on_roster` false when the platform roster
+    has no such job), `runs` (the run stamps matching `on`, newest first),
+    `total`, `run` (the newest matching run) and `delivery`.
+
+    `run` has `stamp`, `kind`, `source`, `text` and `truncated` (`text` cut at
+    16 KiB). `kind`: `printed` (the run printed `text`), `silent` (it printed
+    nothing on purpose, so nothing was posted: the only grounds for saying a
+    run printed nothing), `failed` (it did not finish; `status` is the
+    scheduler's word for why, or `refused` for a run refused before it
+    started, and `text` what followed it), or `no_response` (an agent run
+    that answered nothing, so nothing was delivered). `source`: `script_output` (a no_agent
+    script's output, which is what it posted) or `final_message` (an agent
+    run's final message, which a skill can replace before posting: a job whose
+    `skills` include `fleet-audit` posts its audit report instead).
+
+    `delivery` (top level) holds the scheduler's log lines about that run, from
+    the line saving its document on (`delivered to chat:<target>`, a skip, a
+    failure), or `unknown` when that line was not found. With no matching run,
+    `run` is null and `recent` names the job's newest stamps. A run that failed
+    before it saved anything has no document: the execution ledger
+    (`cronjob(action='runs')`) has it.
+
+    Args:
+        job_id: The job's id on the roster (`cronjob(action='list')`), for
+            example `leeway-watch`.
+        on: A run time or its leading part, in the stamp's own form:
+            `2026-11-24`, `2026-11-24_08`, `2026-11-24_08-31`. Empty for the
+            newest run.
+        limit: Most stamps to list in `runs` (default 10, at most 50).
+    """
+    try:
+        result = cron_runs.read_cron_runs(_profiles_dir() / CRON_RUNS_PROFILE, job_id, on=on, limit=limit)
+    except cron_runs.InvalidArgument as exc:
+        return f"ERROR: {exc}"
+    except OSError as exc:
+        return f"ERROR: could not read {CRON_RUNS_SUBJECT}: {exc}"
+    run = result.get("run")
+    text = run.pop("text") if run else ""
+    # A run prints what a script or a worker wrote from cluster data, and the roster and log
+    # carry stderr, as a pod's logs do. The bound cuts every field but the run's text, which
+    # read_cron_runs has already cut.
+    result = _sanitize_json_value(result, max_len=CRON_RUNS_FIELD_MAX_CHARS)
+    if run:
+        result["run"]["text"] = _neutralize_tokens(_strip_unsafe_chars(text))
+    return json.dumps(result, separators=(",", ":"))
 
 
 def start_session_kv_server() -> None:

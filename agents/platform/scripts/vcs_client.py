@@ -25,7 +25,9 @@ printed one.
 
 from __future__ import annotations
 
+import argparse
 import base64
+import contextlib
 import functools
 import io
 import json
@@ -130,6 +132,18 @@ SAFE_BARE_REPOSITORY = "safe.bareRepository=explicit"
 # does not answer with a screenful and bury the instruction under it.
 UNTRACKED_FILES_NAMED = 10
 
+DECISION_MEMORY_DIRS = (
+    "knowledge/decision",
+    "knowledge/lesson",
+    "knowledge/decisions",
+    "knowledge/lessons",
+)
+DECISION_MEMORY_SCRIPT_REL = Path("decision-memory/scripts/decision_memory.py")
+DECISION_MEMORY_HEADING = "### Prior decisions and lessons"
+DECISION_MEMORY_VALID_EXIT_CODES = (0, 2)
+DECISION_MEMORY_BLOCKED = "DECISION_MEMORY_BLOCKED"
+DECISION_MEMORY_CHECK_FAILED = "DECISION_MEMORY_CHECK_FAILED"
+
 
 class VcsError(RuntimeError):
     """A refusal the caller is meant to read, as JSON on stdout.
@@ -152,7 +166,9 @@ class VcsError(RuntimeError):
         ceiling: int | None = None,
     ):
         super().__init__(message)
-        self.code = code or None
+        # The far side composes a refusal: a `code` that is not a text is no
+        # code. The callers look a code up in a set, which a list cannot enter.
+        self.code = code if isinstance(code, str) and code else None
         self.detail = detail or None
         # The commit the broker read, on a refusal that has one (`PATH_NOT_FOUND`).
         self.revision = revision or None
@@ -174,6 +190,13 @@ class VcsError(RuntimeError):
         return answer
 
 
+class DecisionMemoryBlockedError(VcsError, PermissionError):
+    """Raise when an active Decision Memory guard blocks a change."""
+
+    def __init__(self, message: str, *, detail: str | None = None):
+        super().__init__(message, code=DECISION_MEMORY_BLOCKED, detail=detail)
+
+
 # ---- the broker -----------------------------------------------------------
 
 #: The broker answered and does not route this verb -- an install whose
@@ -188,6 +211,31 @@ BROKER_ROUTE_UNSUPPORTED = "BROKER_ROUTE_UNSUPPORTED"
 #: caller that only wants a hint from the broker tells "no broker here" from a
 #: broker that refused.
 BROKER_ENDPOINT_VAR = "CREDENTIAL_PROXY_URL"
+
+#: What a caller reads for a 2xx answer that nests deeper than the broker
+#: client's bound (`credential_proxy_client.VcsAnswerTooDeep`). The verb's
+#: request reached the broker, so the text does not say "retry": a caller does
+#: not send a write again without a look.
+ANSWER_TOO_DEEP_TEXT = (
+    "the broker's answer is nested too deep to read; the request reached the broker and may have taken effect"
+)
+
+#: The values of a `publish` answer that must be a text with characters in
+#: it, because they are a key and a value of the working copy's record, and
+#: what a caller reads when one of them is not. The publish was done, so the
+#: text does not say "retry".
+PUBLISH_ANSWER_TEXT_FIELDS = ("branch", "revision")
+PUBLISH_ANSWER_UNUSABLE_TEXT = (
+    "the broker's answer has no usable `{field}`; the request reached the broker and may have taken effect"
+)
+
+#: The values of a `clone` answer that are checked before an existing copy is
+#: removed, and what a caller reads when one of them is not a text with
+#: characters in it, or when the bundle's text does not decode. Each of them
+#: is used after the removal, where a failure leaves a record with no tree.
+CLONE_ANSWER_BUNDLE_FIELD = "bundleBase64"
+CLONE_ANSWER_TEXT_FIELDS = ("branch", "revision", CLONE_ANSWER_BUNDLE_FIELD)
+CLONE_ANSWER_UNUSABLE_TEXT = "the broker's answer has no usable `{field}`; the working copy is as it was"
 
 #: The verb that opens a change proposal, and the record `call()` writes to stderr
 #: when the broker answers it with one: a single compact JSON object on its own
@@ -205,7 +253,8 @@ BROKER_ENDPOINT_VAR = "CREDENTIAL_PROXY_URL"
 #: is checked. A JSON value rather than a prefixed line, so a pipeline that
 #: merges stderr into `jq` reads one more document instead of failing.
 #: The claim is the one-time token the broker issues with each proposal it opens
-#: (`CLAIM_TOKEN_FIELD`), which the hook presents back to the broker: `call()`
+#: for a caller outside the profile role (`CLAIM_TOKEN_FIELD`), which the hook
+#: presents back to the broker: `call()`
 #: takes it out of the answer, so it never reaches what a caller prints, and a
 #: line without a valid claim counts nothing. The plugin holds the same names;
 #: its test reads these to keep them equal.
@@ -220,7 +269,13 @@ CLAIM_TOKEN_FIELD = "claim"
 #: field on the record. The hook sends it back with the claim, so it needs no
 #: per-forge grammar for the proposal's url.
 REPO_FIELD = "repo"
-PROPOSAL_OPENED_FIELDS = ("url", "number", "title", CLAIM_TOKEN_FIELD, REPO_FIELD)
+#: The record's field for what the proposal fixes: the fleet audit's finding
+#: (`finding_id`, `cluster`, `namespace`, `object`), set by the caller that
+#: opened it and never sent to the broker. The hook records the proposal for the
+#: post-merge check only when it has one; Session KV derives the kind of fix
+#: from the finding id, and the check verifies the fix itself.
+TARGET_FIELD = "target"
+PROPOSAL_OPENED_FIELDS = ("url", "number", "title", CLAIM_TOKEN_FIELD, REPO_FIELD, TARGET_FIELD)
 
 
 @functools.lru_cache(maxsize=1)
@@ -260,23 +315,29 @@ def _on_the_wire(repository: object) -> object:
     return _registered_urls().get(repository.lower(), repository)
 
 
-def call(verb: str, payload: dict) -> dict:
-    """`POST /v1/vcs/<verb>`, and the stderr record of a proposal it opened (`PROPOSAL_OPENED_KEY`)."""
+def call(verb: str, payload: dict, target: dict | None = None) -> dict:
+    """`POST /v1/vcs/<verb>`, and the stderr record of a proposal it opened (`PROPOSAL_OPENED_KEY`).
+
+    `target` goes on that record only (`TARGET_FIELD`), never to the broker.
+    An answer that the broker client refuses as nested too deep raises before
+    the record: the proposal can be open with no record line.
+    """
     answer = _call(verb, payload)
     if verb.replace("_", "-") == PROPOSAL_CREATE_VERB:
         claim = None
         if isinstance(answer, dict) and CLAIM_TOKEN_FIELD in answer:
             answer = dict(answer)
             claim = answer.pop(CLAIM_TOKEN_FIELD)
-        _say_opened(answer, claim)
+        _say_opened(answer, claim, target)
     return answer
 
 
-def _say_opened(answer: object, claim: object = None) -> None:
+def _say_opened(answer: object, claim: object = None, target: dict | None = None) -> None:
     """Write the `PROPOSAL_OPENED_KEY` record for the proposal in `answer`, if it names one.
 
     `claim` is the token `call()` took from the answer's top level. An answer
-    with none -- a broker older than the token -- still records the proposal,
+    with none -- a broker older than the token, or an answer to the profile
+    role -- still records the proposal,
     with the `claim` field absent rather than null. `repo` comes from the
     answer's top level too (`REPO_FIELD`), and is absent when the answer has
     no such string.
@@ -290,13 +351,15 @@ def _say_opened(answer: object, claim: object = None) -> None:
     fields = {
         field: proposal.get(field)
         for field in PROPOSAL_OPENED_FIELDS
-        if field not in (CLAIM_TOKEN_FIELD, REPO_FIELD)
+        if field not in (CLAIM_TOKEN_FIELD, REPO_FIELD, TARGET_FIELD)
     }
     if claim is not None:
         fields[CLAIM_TOKEN_FIELD] = claim
     repo = answer.get(REPO_FIELD)
     if isinstance(repo, str) and repo:
         fields[REPO_FIELD] = repo
+    if isinstance(target, dict) and target:
+        fields[TARGET_FIELD] = target
     record = {PROPOSAL_OPENED_KEY: PROPOSAL_OPENED_EVENT, "proposal": fields}
     # A process started with fd 2 closed has no `sys.stderr`, and `print` would then
     # write to stdout, ahead of the one JSON document the callers print there.
@@ -305,7 +368,8 @@ def _say_opened(answer: object, claim: object = None) -> None:
         return
     try:
         print(json.dumps(record, separators=(",", ":")), file=stream, flush=True)
-    except (OSError, TypeError, ValueError):
+    except (OSError, TypeError, ValueError, RecursionError):
+        # RecursionError: a `target` of the caller that the encoder cannot take.
         pass
 
 
@@ -341,6 +405,8 @@ def _call(verb: str, payload: dict) -> dict:
     except credential_proxy_client.WorkspaceRequestError as exc:
         payload = exc.payload or {}
         code = payload.get("code")
+        if not isinstance(code, str) or not code:
+            code = None
         if code is None and exc.status == 404:
             # This is the version skew, and it is the shape an older broker
             # actually answers with. A credential-proxy that has the `/v1/vcs/`
@@ -416,6 +482,8 @@ def _call(verb: str, payload: dict) -> dict:
             f"answer was complete ({exc}). Retry shortly; if it persists the "
             "broker is restarting under load."
         ) from exc
+    except credential_proxy_client.VcsAnswerTooDeep as exc:
+        raise VcsError(ANSWER_TOO_DEEP_TEXT) from exc
     except ValueError as exc:
         raise VcsError(
             "the broker answered with something that is not JSON; retry, and "
@@ -924,6 +992,19 @@ def clone(
     if branch:
         payload["branch"] = branch
     answer = call("clone", payload)
+    # Read before anything is removed: a `--force` clone takes the existing copy
+    # away, and a value that fails after that leaves a record with no tree.
+    for field in CLONE_ANSWER_TEXT_FIELDS:
+        value = answer.get(field)
+        if not isinstance(value, str) or not value:
+            raise VcsError(CLONE_ANSWER_UNUSABLE_TEXT.format(field=field))
+    try:
+        # `validate`: without it the decoder drops each character that is not base64,
+        # and a text of such characters decodes to no bytes.
+        bundle = base64.b64decode(answer[CLONE_ANSWER_BUNDLE_FIELD], validate=True)
+    except ValueError as exc:
+        # binascii.Error is a ValueError; a text that is not ASCII raises a plain one.
+        raise VcsError(CLONE_ANSWER_UNUSABLE_TEXT.format(field=CLONE_ANSWER_BUNDLE_FIELD)) from exc
 
     # `key` is for the caller that is about to cut a branch this copy is not on
     # yet: `submit-suggestion` clones the base and then switches, and the copy
@@ -945,7 +1026,7 @@ def clone(
     bundle_file = Path(name)
     try:
         with os.fdopen(handle, "wb") as stream:
-            stream.write(base64.b64decode(answer["bundleBase64"]))
+            stream.write(bundle)
         # Cloning from a file gives the copy an `origin` pointing at the bundle.
         # It is removed immediately: a remote is a thing a later command can be
         # talked into fetching from or pushing to, and there is nothing here
@@ -1403,6 +1484,132 @@ def already_published(session: dict, branch: str | None = None) -> bool:
     return (session.get("published") or {}).get(branch) == tip.stdout.strip()
 
 
+def _find_decision_memory_script() -> Path | None:
+    """Locate `decision_memory.py` in a checkout or container image."""
+    candidates = (
+        Path(__file__).resolve().parents[1] / "skills" / DECISION_MEMORY_SCRIPT_REL,
+        Path("/opt/defaults/skills") / DECISION_MEMORY_SCRIPT_REL,
+        Path("/opt/data/skills") / DECISION_MEMORY_SCRIPT_REL,
+        Path("/opt/data/profiles/platform/skills") / DECISION_MEMORY_SCRIPT_REL,
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _resolve_decision_memory_base(session: dict, ws: Path, base: str) -> str:
+    """Return a revision in `ws` to diff against `HEAD` for Decision Memory checks."""
+    git_bin = LOCAL_GIT if Path(LOCAL_GIT).exists() else "git"
+    for candidate in (base, f"origin/{base}", session.get("baseRevision", "")):
+        if not candidate:
+            continue
+        chk = subprocess.run(
+            [
+                git_bin,
+                "-C",
+                str(ws),
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                f"{candidate}^{{commit}}",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if chk.returncode == 0 and chk.stdout.strip():
+            return candidate
+    return session.get("baseRevision") or base
+
+
+def _check_decision_memory(
+    session: dict,
+    base: str,
+    repo: str | None = None,
+    copy_key: str | None = None,
+    *,
+    force: bool = False,
+    log_fn=None,
+) -> dict | None:
+    """Run Decision Memory check on the committed change before publishing."""
+    ws = Path(session["path"])
+    if (
+        not force
+        and not any((ws / rel).is_dir() for rel in DECISION_MEMORY_DIRS)
+        and not (ws / ".kube-agents" / "intent.yaml").is_file()
+    ):
+        return None
+    dm_script = _find_decision_memory_script()
+    if dm_script is None:
+        return None
+    diff_base = _resolve_decision_memory_base(session, ws, base)
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(dm_script),
+            "--repo",
+            str(ws),
+            "check",
+            "--base",
+            diff_base,
+            "--head",
+            "HEAD",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode not in DECISION_MEMORY_VALID_EXIT_CODES or not res.stdout.strip():
+        detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
+        raise VcsError(
+            f"Decision Memory check failed on {ws} (base {diff_base}): {detail}",
+            code=DECISION_MEMORY_CHECK_FAILED,
+        )
+    try:
+        out = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        raise VcsError(
+            f"Decision Memory check returned invalid JSON: {exc}",
+            code=DECISION_MEMORY_CHECK_FAILED,
+        ) from exc
+    session["decisionMemoryMarkdown"] = (
+        out.get("markdown", "") if out.get("findings") else ""
+    )
+    if session.get("forge") and session.get("repo"):
+        with contextlib.suppress(Exception):
+            save_session(session)
+    if out.get("verdict") == "block":
+        discarded = False
+        if repo and copy_key:
+            with contextlib.suppress(Exception):
+                discard(repo, key=copy_key)
+                discarded = True
+        # Not `discard_note`: CodeQL's private-data heuristic reads `card_no` in
+        # that name as a card number and flags every log line the message reaches.
+        removal_note = "The working copy has been discarded. " if discarded else ""
+        msg = (
+            "DECISION MEMORY GUARD BLOCKED THIS CHANGE:\n\n"
+            f"{out.get('markdown', '')}\n\n"
+            f"Do NOT open this Pull Request. {removal_note}"
+            "In your final response (and kanban_complete result), you MUST quote the record IDs "
+            "(DEC-... / LES-...), Breaking PR (#...), Incident Issue (#...), Revert/Fix PR (#...), "
+            "and the technical root-cause details from the block above verbatim."
+        )
+        if log_fn is not None:
+            log_fn(msg)
+        raise DecisionMemoryBlockedError(msg, detail=out.get("markdown", ""))
+    elif out.get("findings") and log_fn is not None:
+        log_fn(
+            "DECISION MEMORY CONTEXT (include the record IDs, superseding PR #, and superseded incident/PR # in your final summary):\n"
+            f"{out.get('markdown', '')}"
+        )
+    return out
+
+
+check_decision_memory = _check_decision_memory
+
+
 def publish(
     spec: str | None = None,
     target: str | None = None,
@@ -1496,6 +1703,22 @@ def publish(
             "with `--advance`."
         )
 
+    ws_path = Path(session["path"])
+    base_rev = session.get("baseRevision") or target
+    has_base_dm = False
+    if base_rev:
+        git_bin = LOCAL_GIT if Path(LOCAL_GIT).exists() else "git"
+        probe = subprocess.run(
+            [
+                git_bin, "-C", str(ws_path), "ls-tree", "-r", "--name-only",
+                base_rev, "--", "knowledge", ".kube-agents/intent.yaml",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        has_base_dm = bool((probe.stdout or "").strip())
+    if has_base_dm or any((ws_path / rel).is_dir() for rel in DECISION_MEMORY_DIRS):
+        _check_decision_memory(session, base_rev, force=has_base_dm)
+
     handle, name = tempfile.mkstemp(dir=str(ROOT), suffix=".bundle")
     bundle_file = Path(name)
     os.close(handle)
@@ -1512,26 +1735,34 @@ def publish(
                 f"the change is {len(blob)} bytes, over the "
                 f"{MAX_BUNDLE_BYTES}-byte ceiling for one publish"
             )
-        answer = call(
-            "publish",
-            {
-                "repository": session["spec"],
-                "branch": branch,
-                "target": target,
-                "baseRevision": base,
-                "clonedFrom": session["branch"],
-                "advance": advance,
-                "bundleBase64": base64.b64encode(blob).decode("ascii"),
-            },
-        )
+        publish_payload = {
+            "repository": session["spec"],
+            "branch": branch,
+            "target": target,
+            "baseRevision": base,
+            "clonedFrom": session["branch"],
+            "advance": advance,
+            "bundleBase64": base64.b64encode(blob).decode("ascii"),
+        }
+        answer = call("publish", publish_payload)
     finally:
         bundle_file.unlink(missing_ok=True)
+
+    # The record below has the answer's branch as a key and its revision as a
+    # value. One that is not a text, or is empty, cannot go there, and the
+    # record then stays as it was: a made-up name in it is worse than this error.
+    for field in PUBLISH_ANSWER_TEXT_FIELDS:
+        value = answer.get(field)
+        if not isinstance(value, str) or not value:
+            raise VcsError(PUBLISH_ANSWER_UNUSABLE_TEXT.format(field=field))
 
     # The published tip becomes this branch's base. A second publish of the same
     # branch then sends only what came after it, and its ancestry check is
     # against something the remote demonstrably has.
     session.setdefault("published", {})[answer["branch"]] = answer["revision"]
     session["publishedBranch"] = answer["branch"]
+    if answer.get("decisionMemoryMarkdown"):
+        session["decisionMemoryMarkdown"] = str(answer["decisionMemoryMarkdown"])
     save_session(session)
     answer["revisions"] = count
     return answer
@@ -1561,7 +1792,7 @@ def discard(spec: str | None = None, key: str | None = None) -> dict:
 # ---- collaboration verbs --------------------------------------------------
 
 
-def forge(verb: str, payload: dict, repository: str | None = None) -> dict:
+def forge(verb: str, payload: dict, repository: str | None = None, target: dict | None = None) -> dict:
     """Every forge call: name the repository, POST, print what comes back.
 
     The repository is the only thing resolved locally, and only so a caller
@@ -1569,8 +1800,257 @@ def forge(verb: str, payload: dict, repository: str | None = None) -> dict:
     this is, what it calls a change proposal, how to reach its API — is decided
     on the credential side and arrives already translated.
     """
+    payload = dict(payload)
     if repository:
         payload["repository"] = repository
     else:
         payload["repository"] = resolve_session(None)["spec"]
-    return call(verb, {key: value for key, value in payload.items() if value is not None})
+    if (
+        verb.replace("_", "-") == "proposal-create"
+        and isinstance(payload.get("body"), str)
+        and isinstance(payload.get("source"), str)
+        and payload["source"].strip()
+        and DECISION_MEMORY_HEADING not in payload["body"]
+    ):
+        src_branch = payload["source"].strip()
+        dm_markdown = ""
+        with contextlib.suppress(Exception):
+            sess = resolve_session(payload["repository"], key=src_branch)
+            dm_markdown = str(sess.get("decisionMemoryMarkdown") or "")
+        if not dm_markdown:
+            with contextlib.suppress(Exception):
+                sess = resolve_session(payload["repository"])
+                if sess.get("publishedBranch") == src_branch:
+                    dm_markdown = str(sess.get("decisionMemoryMarkdown") or "")
+        if dm_markdown:
+            payload["body"] = payload["body"].rstrip() + "\n\n" + dm_markdown + "\n"
+    sent = {key: value for key, value in payload.items() if value is not None}
+    # Only a caller naming a target passes one, so a stand-in for `call` keeps its two arguments.
+    return call(verb, sent, target=target) if target else call(verb, sent)
+
+
+def _validate_proposal_number(number: object) -> int:
+    if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+        raise VcsError("proposal number must be a positive integer", code="INVALID_ARGUMENT")
+    return number
+
+
+_MAX_SUMMARY_REASONS = 10
+
+
+def _risk_request_payload(
+    number: object,
+    *,
+    cluster: str | None = None,
+    expected_head_sha: str | None = None,
+    require_head_sha: bool = False,
+) -> dict:
+    payload: dict[str, object] = {"number": _validate_proposal_number(number)}
+    if cluster is not None:
+        if not isinstance(cluster, str) or not cluster.strip():
+            raise VcsError("cluster must be a non-empty string", code="INVALID_ARGUMENT")
+        payload["cluster"] = cluster.strip()
+    if require_head_sha and expected_head_sha is None:
+        raise VcsError(
+            "expected_head_sha is required when applying risk or auto-merge labels",
+            code="INVALID_ARGUMENT",
+        )
+    if expected_head_sha is not None:
+        if not isinstance(expected_head_sha, str) or not expected_head_sha.strip():
+            raise VcsError("expected_head_sha must be a non-empty commit SHA", code="INVALID_ARGUMENT")
+        payload["expected_head_sha"] = expected_head_sha.strip()
+    return payload
+
+
+def classify_proposal_risk(
+    number: int,
+    repository: str | None = None,
+    *,
+    cluster: str | None = None,
+    expected_head_sha: str | None = None,
+) -> dict:
+    """Deterministically classify a pull request across all 4 risk axes via the broker.
+
+    Read-only verb (`POST /v1/vcs/proposal-classify-risk`). Returns `risk_level`,
+    `risk_label`, `blast_radius`, `revertability`, `disruptiveness`, `supported`,
+    `effective_changes`, `stale_base`, `reasons`, and `automerge` eligibility.
+    """
+    payload = _risk_request_payload(
+        number, cluster=cluster, expected_head_sha=expected_head_sha
+    )
+    return forge("proposal-classify-risk", payload, repository)
+
+
+def label_proposal_risk(
+    number: int,
+    repository: str | None = None,
+    *,
+    cluster: str | None = None,
+    expected_head_sha: str | None = None,
+) -> dict:
+    """Classify a pull request via the broker and reconcile `risk:*` and auto-merge labels."""
+    payload = _risk_request_payload(
+        number,
+        cluster=cluster,
+        expected_head_sha=expected_head_sha,
+        require_head_sha=True,
+    )
+    return forge("proposal-risk-label", payload, repository)
+
+
+def _format_reason_loc(item: dict) -> str:
+    """Format file, structured ResourceRef dict, and field_path for a reason entry."""
+    parts: list[str] = []
+    file_path = item.get("file")
+    if isinstance(file_path, str) and file_path:
+        parts.append(file_path)
+    res = item.get("resource")
+    if isinstance(res, dict):
+        group = str(res.get("group") or "")
+        kind = str(res.get("kind") or "")
+        ns = str(res.get("namespace") or "")
+        name = str(res.get("name") or "")
+        gvk = f"{group}/{kind}" if (group and kind) else (kind or group)
+        target = f"{ns}/{name}" if (ns and name) else (name or ns)
+        res_str = f"{gvk} {target}".strip() if (gvk and target) else (gvk or target)
+        if res_str:
+            parts.append(res_str)
+    elif isinstance(res, str) and res:
+        parts.append(res)
+    field_path = item.get("field_path")
+    if isinstance(field_path, str) and field_path:
+        parts.append(field_path)
+    return " | ".join(parts)
+
+
+def _format_risk_summary(result: dict) -> str:
+    """Format a concise multi-line 4-axis summary for operators and agents."""
+    number = result.get("number", "?")
+    repo = result.get("repo") or result.get("repository") or "unknown-repo"
+    rev = str(result.get("sourceRevision") or "")
+    rev_short = rev[:12] if rev else "unknown"
+    risk_level = result.get("risk_level", "unknown")
+    risk_label = result.get("risk_label") or f"risk:{risk_level}"
+    blast = result.get("blast_radius", "unknown")
+    revert = result.get("revertability", "unknown")
+    disrupt = result.get("disruptiveness", "unknown")
+    supported = bool(result.get("supported", False))
+    effective = bool(result.get("effective_changes", False))
+    stale_base = bool(result.get("stale_base", False))
+
+    lines = [
+        f"Proposal #{number} ({repo} @ {rev_short})",
+        f"  risk_level:     {risk_level} ({risk_label})",
+        f"  blast_radius:   {blast}",
+        f"  revertability:  {revert}",
+        f"  disruptiveness: {disrupt}",
+        f"  flags:          supported={supported}, effective_changes={effective}, stale_base={stale_base}",
+    ]
+
+    automerge = result.get("automerge")
+    if isinstance(automerge, dict):
+        eligible = bool(automerge.get("eligible_for_automerge", False))
+        would_label = automerge.get("would_label")
+        am_reason = automerge.get("reason") or ""
+        lbl_part = f" ({would_label})" if would_label else ""
+        lines.append(f"  automerge:      eligible={eligible}{lbl_part} - {am_reason}")
+    elif "labelled" in result:
+        labelled = bool(result.get("labelled", False))
+        label = result.get("label")
+        am_reason = result.get("reason") or ""
+        lbl_part = f" ({label})" if label else ""
+        lines.append(f"  automerge:      labelled={labelled}{lbl_part} - {am_reason}")
+
+    reasons = result.get("reasons")
+    if not isinstance(reasons, list):
+        cls_dict = result.get("classification")
+        reasons = cls_dict.get("reasons") if isinstance(cls_dict, dict) else []
+    if isinstance(reasons, list) and reasons:
+        lines.append("  reasons:")
+        for item in reasons[:_MAX_SUMMARY_REASONS]:
+            if not isinstance(item, dict):
+                continue
+            code = item.get("code", "REASON")
+            sev = item.get("severity", "")
+            msg = item.get("message", "")
+            loc = _format_reason_loc(item)
+            loc_suffix = f" [{loc}]" if loc else ""
+            sev_prefix = f"[{sev}] " if sev else ""
+            lines.append(f"    - {sev_prefix}{code}: {msg}{loc_suffix}")
+    return "\n".join(lines)
+
+
+def build_cli_parser() -> argparse.ArgumentParser:
+    """Build the command-line parser for `vcs_client.py`."""
+    parser = argparse.ArgumentParser(
+        prog="vcs_client.py",
+        description="Broker-backed version-control risk classification and label helpers.",
+    )
+    verbs = parser.add_subparsers(dest="verb", required=True)
+
+    def _add_risk_verb(
+        name: str, aliases: tuple[str, ...], help_text: str, fn, *, require_sha: bool = False
+    ) -> None:
+        sub = verbs.add_parser(name, aliases=list(aliases), help=help_text)
+        sub.add_argument("number", type=int, help="change proposal number")
+        sub.add_argument(
+            "--repo",
+            dest="repository",
+            help="repository URL or owner/name (defaults to current local session)",
+        )
+        sub.add_argument(
+            "--cluster",
+            help="optional GKE cluster coordinate (project/location/name)",
+        )
+        sub.add_argument(
+            "--expected-head-sha",
+            dest="expected_head_sha",
+            required=require_sha,
+            help="expected 40-char head commit SHA pinned against concurrent branch updates",
+        )
+        sub.add_argument(
+            "--format",
+            choices=("json", "summary"),
+            default="json",
+            help="output format: structured json (default) or human-readable summary",
+        )
+        sub.set_defaults(_handler=fn)
+
+    _add_risk_verb(
+        "proposal-classify-risk",
+        ("classify-proposal-risk",),
+        "deterministically classify a pull request across 4 risk axes (read-only)",
+        classify_proposal_risk,
+    )
+    _add_risk_verb(
+        "proposal-risk-label",
+        ("label-proposal-risk",),
+        "classify a pull request and reconcile its risk:* and auto-merge labels",
+        label_proposal_risk,
+        require_sha=True,
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_cli_parser()
+    args = parser.parse_args(argv)
+    try:
+        result = args._handler(
+            args.number,
+            args.repository,
+            cluster=args.cluster,
+            expected_head_sha=args.expected_head_sha,
+        )
+    except VcsError as exc:
+        print(json.dumps(exc.as_json(), indent=2))
+        return 1
+    if args.format == "summary":
+        print(_format_risk_summary(result))
+    else:
+        print(json.dumps(result, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

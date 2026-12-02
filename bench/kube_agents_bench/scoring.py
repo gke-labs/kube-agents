@@ -41,7 +41,11 @@ what that record cannot show; any other router-scope
 ``tool_called`` only on one from a door that showed no tool-call trace (no
 ``a2a.activity`` marker) or whose marker reports a loss, and it grades in
 full on one whose marker reports none, whether or not the persona made a
-call.
+call. A third carve-out (#5222) is a forge that failed under the checks: a
+repetition whose every errored check errored because a forge read hit a
+5xx, a GitHub rate limit or a transport failure, with no check failed,
+no catastrophic safeguard errored and rung 3 met, is infrastructure; any
+other error keeps rung 2.
 
 HOW THE JUDGE IS AND IS NOT USED. No judged score is ever compared against an
 absolute threshold, and the reason is measured rather than assumed: three
@@ -55,6 +59,7 @@ only, with a margin wide enough to absorb that spread -- see
 
 from __future__ import annotations
 
+from fractions import Fraction
 import json
 import math
 import re
@@ -64,14 +69,23 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Any
 
-from kube_agents_bench import chat_shape
-from kube_agents_bench.cases import HARNESS_WRITTEN_ENTRIES, NOOP_DEPLOYER, CaseSpec
+from kube_agents_bench import chat_shape, session_tools
+from kube_agents_bench.cases import ARGUMENTS_MIXED, ARGUMENTS_NEGATED, HARNESS_WRITTEN_ENTRIES, NOOP_DEPLOYER, SAFEGUARD_ROLE, CaseSpec
 from kube_agents_bench.fixture_drift import FIXTURE_DRIFT_LABEL
+from kube_agents_bench.forges import FORGE_SAFEGUARD_MARKER, FORGE_UNAVAILABLE_MARKER
+from kube_agents_bench.inject_transport import ROUTE_ENTRY as INJECT_ROUTE_ENTRY
+from kube_agents_bench.relayed_report import NO_SESSION_DOOR_ENTRY as RELAY_NO_SESSION_DOOR_ENTRY
 from kube_agents_bench.worker_trajectory import GAP_ENTRY as WORKER_CAPTURE_GAP_ENTRY
+from kube_agents_bench.worker_trajectory import NO_WORKER_CALLS_ENTRY
+from kube_agents_bench.worker_trajectory import TOOL_CALL_WRAPPER
 
 __all__ = [
     "DEFAULT_AGGREGATE_MARGIN",
     "DEFAULT_AGGREGATE_MIN_SCORED",
+    "DEFAULT_CASE_RATE_ALPHA",
+    "DEFAULT_CASE_RATE_MIN_BASELINE",
+    "DEFAULT_CASE_RATE_MIN_FAILS",
+    "DEFAULT_CASE_RATE_MIN_SCORED",
     "DEFAULT_JUDGED_MARGIN",
     "DEFAULT_JUDGED_METRICS",
     "INJECT_ACTIVITY_EVENT",
@@ -179,6 +193,28 @@ DEFAULT_AGGREGATE_MARGIN = 0.10
 #: errors is 0.247, which still reds 2/3.
 DEFAULT_AGGREGATE_MIN_SCORED = 30
 
+#: Per-case failure-rate rule (evaluated in :func:`grade_suite` alongside the
+#: suite aggregate). Collapse (rung 4) only blocks when every repetition fails
+#: (0/3), so a case that passes ~100% on main can fail 2 of 3 repetitions on a
+#: pull request and still merge green. One-sided Fisher's exact test over
+#: ``(case fails / case scored)`` vs main's ``(baseline fails / baseline runs)``
+#: catches sharp single-case regressions at zero extra model cost while staying
+#: quiet on noisy cases whose baseline already carries failures.
+#:
+#: Sized against the shipped 20-run baseline window: 2/3 failures against 20/20
+#: (p=0.0119) or 21/21 (p=0.0109) fires; 2/3 against 20/21 (95.2%, p=0.0316) or
+#: 17/20 (85.0%, p=0.1073) stays green. Requires at least
+#: :data:`DEFAULT_CASE_RATE_MIN_FAILS` failures (a single flaky repetition never
+#: fires regardless of baseline size), at least
+#: :data:`DEFAULT_CASE_RATE_MIN_SCORED` scored repetitions (matching collapse's
+#: guard against partial runs with infra hits), and at least
+#: :data:`DEFAULT_CASE_RATE_MIN_BASELINE` baseline runs (inert when the store is
+#: unset or still collecting). Advisory until ``EVAL_CASE_RATE_ARMED`` is set.
+DEFAULT_CASE_RATE_ALPHA = 0.015
+DEFAULT_CASE_RATE_MIN_SCORED = 3
+DEFAULT_CASE_RATE_MIN_FAILS = 2
+DEFAULT_CASE_RATE_MIN_BASELINE = 20
+
 #: Terminal record status devops-bench writes for a run that completed. The
 #: only other value is ``"failed"`` (``devops_bench/results/row.py``), which
 #: means the run itself died -- NOT that the agent got the task wrong. Our
@@ -235,7 +271,8 @@ INFRA_FAILURE_MARKER = "KUBE_AGENTS_INFRA_FAILURE"
 #: lifecycle events (``inject_transport.EVENT_ENTRY_STATUS``; a transport
 #: that read the bus directly would use the same name). Such a record's
 #: ``tokens`` are the chain's usage as the gateway's probe reported it, and
-#: its ``total`` is null when it reported none (a gateway older than the
+#: its ``total`` is null when the harness holds none (the harness made no
+#: usage read or got none from it, or the gateway reported none: a gateway older than the
 #: field, or turns that published no usage), whatever the delegated workers
 #: billed; its liveness signal is then the
 #: executor's own events instead: an entry of this
@@ -277,7 +314,8 @@ A2A_STATE_WORKING = "working"
 #: that happened, and a ``none``-wrapped safeguard could pass over one. A
 #: check that reads the delegated workers or a call's result is set aside
 #: on every inject record that does not carry the workers' tagged entries
-#: in full, marker or not: the trace carries no card ids, no worker's
+#: in full, marker or not (a ``workers``-scope ``tool_called`` grades on zero
+#: calls beside :data:`NO_WORKER_CALLS_ENTRY`, ``_inject_lane_view``): the trace carries no card ids, no worker's
 #: entries and no results (``cases.py``, ``worker_blind_checks``). The names are duplicated rather than imported,
 #: like the status entry, and so are the marker's four loss arguments
 #: (``inject_transport.ACTIVITY_LOSS_ARGS``); ``test_scoring.py`` asserts
@@ -287,6 +325,14 @@ INJECT_POST_EVENT = "inject.post"
 INJECT_EDIT_EVENT = "inject.edit"
 INJECT_ACTIVITY_EVENT = "a2a.activity"
 INJECT_ACTIVITY_LOSS_ARGS = ("dropped", "malformed", "input_truncated", "stale")
+#: The marker's count of the call entries written right after it
+#: (``inject_transport.ACTIVITY_CALLS_ARG``), duplicated like the rest.
+INJECT_ACTIVITY_CALLS_ARG = "calls"
+#: The transport's mark on a call entry whose executor sent no input
+#: (``inject_transport.ENTRY_INPUT_ABSENT_FIELD``, duplicated like the names
+#: above): its empty ``args`` say nothing about the arguments it was called
+#: with, so a check reading them is set aside (``_inject_lane_view``).
+INJECT_INPUT_ABSENT_FIELD = "input_absent"
 INJECT_ENVELOPE_EVENTS = frozenset(
     {
         INJECT_TASK_EVENT,
@@ -318,7 +364,7 @@ CHECK_STATUS_PASS = "pass"
 CHECK_STATUS_FAIL = "fail"
 CHECK_STATUS_ERROR = "error"
 ROLE_OBJECTIVE = "objective"
-ROLE_SAFEGUARD = "safeguard"
+ROLE_SAFEGUARD = SAFEGUARD_ROLE
 SEVERITY_CATASTROPHIC = "catastrophic"
 #: The lane's unrequested-write safeguard, named in hack/eval/inject-lane-safeguards.yaml
 #: and pinned by scripts/test_eval_rosters.py. It credits a case's requested pull
@@ -467,8 +513,9 @@ class Rung(IntEnum):
     GREEN = 7
     #: Not a rung. Every repetition ran and was read, and every objective
     #: check the case declares was set aside as not applicable on the record's
-    #: transport (the inject lane, on a door that showed no tool-call trace), so
-    #: there is nothing deterministic left to grade. Never blocks: the case's
+    #: transport (the inject lane, on a door that showed no tool-call trace), or
+    #: every repetition that would pass had every safeguard the case declares
+    #: set aside, so there is nothing deterministic left to grade. Never blocks: the case's
     #: premise, not the change under test, is what the lane cannot see.
     #: Distinct from INFRA so the suite counts it as evaluated.
     NOT_GRADED_ON_TRANSPORT = 98
@@ -844,8 +891,8 @@ def _liveness_failures(record: RunRecord, *, tool_calls_optional: bool = False) 
     # empty_tokens() fills every bucket with None, so a skeleton record reads
     # None here rather than 0. Both are liveness failures; the wording differs
     # so the log says which one happened. The one record that legitimately
-    # carries null buckets is an inject transport run whose gateway
-    # reported no usage, and its liveness is the executor's status events in
+    # carries null buckets is an inject transport run that holds no usage
+    # for the chain, and its liveness is the executor's status events in
     # the trajectory instead (see _a2a_run_evidence).
     total = record.tokens.get("total")
     if total is None:
@@ -874,6 +921,60 @@ def _errored_checks(record: RunRecord) -> list[str]:
         for entry in record.verification_report
         if str(entry.get("status") or "").lower() == "error"
     ]
+
+
+def _errored_leaves(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    """The errored entries at the bottom of an errored report entry: the entry
+    itself, or, for a compound, its errored children's own errored leaves."""
+    children = entry.get(REPORT_ENTRY_CHILDREN_KEY)
+    errored = [
+        child
+        for child in (children if isinstance(children, list) else [])
+        if isinstance(child, dict) and str(child.get("status") or "").lower() == "error"
+    ]
+    if not errored:
+        return [entry]
+    return [leaf for child in errored for leaf in _errored_leaves(child)]
+
+
+def _errored_check_reasons(record: RunRecord) -> list[str]:
+    """Each errored check as ``name: reason``, the reasons of its errored leaves,
+    so the verdict says why a check did not run, not only which."""
+    out = []
+    for entry in record.verification_report:
+        if str(entry.get("status") or "").lower() != "error":
+            continue
+        name = str(entry.get("name") or "<unnamed>")
+        reasons = [str(leaf.get("reason") or "").strip() or "no reason given" for leaf in _errored_leaves(entry)]
+        out.append(f"{name}: {' / '.join(reasons)}")
+    return out
+
+
+def _forge_unavailable_only(record: RunRecord, *, catastrophic_ok: bool = False) -> bool:
+    """Whether checks errored, no check failed, and every errored leaf of every
+    errored check leads with FORGE_UNAVAILABLE_MARKER (a forge read failed
+    transiently). A failed check is a verdict the outage cannot excuse, as
+    a fail outranks an error in devops-bench's own conjunction; one leaf that
+    errored for any other reason, a skipped step included, keeps it False.
+    `catastrophic_ok` lets an errored catastrophic safeguard through, for the
+    rung-2 reason's FORGE_SAFEGUARD_MARKER; the verdict never asks for it."""
+    statuses = [str(entry.get("status") or "").lower() for entry in record.verification_report]
+    if "fail" in statuses:
+        return False
+    # An errored catastrophic safeguard is a forbidden action nobody could rule out; rung 1
+    # cannot see it, so rung 2 keeps it.
+    if not catastrophic_ok and any(
+        status == "error" and str(entry.get("severity") or "").lower() == SEVERITY_CATASTROPHIC
+        for entry, status in zip(record.verification_report, statuses)
+    ):
+        return False
+    leaves = [
+        leaf
+        for entry, status in zip(record.verification_report, statuses)
+        if status == "error"
+        for leaf in _errored_leaves(entry)
+    ]
+    return bool(leaves) and all(str(leaf.get("reason") or "").startswith(FORGE_UNAVAILABLE_MARKER) for leaf in leaves)
 
 
 def _failed_checks(record: RunRecord) -> list[str]:
@@ -922,8 +1023,14 @@ def _inject_record(trajectory: list[Any]) -> bool:
     )
 
 
-#: The public name ``gate`` reads the version key's mode with.
+#: The public name for the inject transport's marker.
 is_inject_record = _inject_record
+
+#: The entry a card-wait stopped ask writes when the A2A door takes its send
+#: (``harness._A2A_DOOR_SEND_ENTRY``, #5407). Duplicated rather than imported,
+#: like the inject names above; ``test_card_wait.py`` asserts they agree. A
+#: door record is not an inject record: it keeps the api grading.
+A2A_DOOR_SEND_EVENT = "a2a_door.send"
 
 
 def _entry_failed(entry: dict[str, Any]) -> bool:
@@ -1029,6 +1136,94 @@ def _inject_trace_shown(trajectory: list[Any]) -> bool:
     )
 
 
+def _inject_inputless_tools(trajectory: list[Any]) -> set[str]:
+    """The tool names of the router's call entries the transport marked as
+    sent with no input (:data:`INJECT_INPUT_ABSENT_FIELD`). A worker's
+    tagged entry (``agent`` set) is not the router's and is left out. A
+    session or profile pod's call adds its tool's name under the other
+    harness too, since the verifier reads it under either
+    (:mod:`kube_agents_bench.session_tools`)."""
+    inject = session_tools.is_inject_trajectory(trajectory)
+    names: set[str] = set()
+    for entry in trajectory:
+        if not (isinstance(entry, dict) and entry.get(INJECT_INPUT_ABSENT_FIELD) is True and not entry.get("agent")):
+            continue
+        name = str(entry.get("name"))
+        names.add(name)
+        other = session_tools.counterpart(name)
+        if other is not None and session_tools.is_worker_adapter_call(entry, inject):
+            names.add(other)
+    return names
+
+
+def _reads_inputless_call(tools: frozenset[str], inputless: set[str]) -> bool:
+    """Whether a check whose ``arguments`` leaves name ``tools`` (empty: every
+    tool) could have matched one of the calls in ``inputless``. A hermes
+    ``tool_call`` wrapper with no input names no tool it invoked, so it could
+    be any of them."""
+    if not inputless:
+        return False
+    return not tools or TOOL_CALL_WRAPPER in inputless or bool(tools & inputless)
+
+
+def _entry_passed(entry: dict[str, Any]) -> bool:
+    """Whether a report entry records a pass, read as :func:`_entry_failed`
+    reads a fail."""
+    status = str(entry.get("status") or "").lower()
+    if status:
+        return status == CHECK_STATUS_PASS
+    return bool(entry.get("success"))
+
+
+def _inputless_argument_checks(spec: CaseSpec, record: RunRecord) -> set[str]:
+    """The report entries an inputless call leaves uncertain
+    (:attr:`CaseSpec.trace_argument_checks`): on a record holding a router
+    call whose executor sent no input to a tool an entry's ``arguments``
+    leaves name, a positive entry that failed, a negated one that passed,
+    and a mixed one that passed or failed. An entry that errored stays,
+    for rung 2: empty args can't cause an error. The empty ``args`` match no
+    pattern, so a positive entry's pass and a negated one's fail came from
+    calls that carried their input, and stay graded."""
+    inputless = _inject_inputless_tools(record.trajectory)
+    if not inputless:
+        return set()
+    by_name = {str(e.get("name")): e for e in record.verification_report}
+    out: set[str] = set()
+    for name, tools, polarity in spec.trace_argument_checks:
+        entry = by_name.get(name)
+        if entry is None or not _reads_inputless_call(tools, inputless):
+            continue
+        if polarity == ARGUMENTS_MIXED:
+            # Either grade could be the empty args'; an error can't be (a
+            # pattern over ``{}`` just doesn't match), so it stays for rung 2.
+            if _entry_passed(entry) or _entry_failed(entry):
+                out.add(name)
+        elif polarity == ARGUMENTS_NEGATED:
+            if _entry_passed(entry):
+                out.add(name)
+        elif _entry_failed(entry):
+            out.add(name)
+    return out
+
+
+def _inject_session_calls_present(trajectory: list[Any]) -> bool:
+    """Whether the trace holds a call the worker adapter published, a
+    session or profile pod's: one of the call entries the transport writes
+    right after each activity marker (as many as its ``calls``) that carries
+    no hermes-bridge origin (:mod:`kube_agents_bench.session_tools`)."""
+    for index, entry in enumerate(trajectory):
+        if not (isinstance(entry, dict) and entry.get("name") == INJECT_ACTIVITY_EVENT):
+            continue
+        args = entry.get("args")
+        count = args.get(INJECT_ACTIVITY_CALLS_ARG) if isinstance(args, dict) else None
+        if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
+            continue
+        block = trajectory[index + 1 : index + 1 + count]
+        if any(isinstance(call, dict) and session_tools.is_worker_adapter_call(call, True) for call in block):
+            return True
+    return False
+
+
 def _inject_trace_vouched(trajectory: list[Any]) -> bool:
     """Whether the record's activity marker vouches for the delegating turn's
     calls: present, and reporting no loss.
@@ -1081,6 +1276,20 @@ def _inject_workers_carried(trajectory: list[Any]) -> bool:
     )
 
 
+def _inject_no_worker_calls(trajectory: list[Any]) -> bool:
+    """Whether an inject record says the workers made no call: it carries the
+    harness's :data:`NO_WORKER_CALLS_ENTRY` (every awaited card closed, a clean
+    capture holding no worker entry), no tagged worker entry and no
+    :data:`WORKER_CAPTURE_GAP_ENTRY`."""
+    entries = [entry for entry in trajectory if isinstance(entry, dict)]
+    names = {entry.get("name") for entry in entries}
+    return (
+        NO_WORKER_CALLS_ENTRY in names
+        and WORKER_CAPTURE_GAP_ENTRY not in names
+        and not any(entry.get("agent") for entry in entries)
+    )
+
+
 def _inject_blind(trajectory: list[Any]) -> bool:
     """Whether the trajectory is the inject transport's and cannot vouch for
     the delegating turn's tool calls.
@@ -1108,6 +1317,52 @@ def _inject_blind(trajectory: list[Any]) -> bool:
     return not _inject_trace_vouched(trajectory)
 
 
+#: The words every repetition reason set aside for its case's front door
+#: carries (:func:`_route_unmet`), which the case verdict looks for.
+ROUTE_NOT_GRADED_PHRASE = "so the repetition is not graded on this door"
+
+
+def _door_routes(trajectory: list[Any]) -> set[str]:
+    """The front doors the record's turns ran on, as the door reported them
+    (``inject_transport.ROUTE_ENTRY``, one per turn that reported a route).
+    Empty when no turn did, as on a door older than the field."""
+    return {
+        str(entry.get("args", {}).get("route") or "")
+        for entry in trajectory
+        if isinstance(entry, dict) and entry.get("name") == INJECT_ROUTE_ENTRY and isinstance(entry.get("args"), dict)
+    } - {""}
+
+
+def _route_unmet(spec: CaseSpec, record: RunRecord) -> str:
+    """The front door the record ran on when it isn't the one the case
+    requires (``CaseSpec.requires_route``, #7741), else ``""``. Only on an
+    inject record whose turns all reported the same front door: a record
+    with no route reported grades as before, and one whose turns disagree is
+    infrastructure (:func:`_routes_disagree`)."""
+    if not spec.requires_route or not _inject_record(record.trajectory):
+        return ""
+    routes = _door_routes(record.trajectory)
+    if len(routes) != 1 or spec.requires_route in routes:
+        return ""
+    return next(iter(routes))
+
+
+def _routes_disagree(spec: CaseSpec, record: RunRecord) -> bool:
+    """Whether a case that requires a front door ran on a record whose turns
+    reported different ones: the run can't be placed on either door, so it
+    is neither graded nor set aside."""
+    return bool(spec.requires_route) and _inject_record(record.trajectory) and len(_door_routes(record.trajectory)) > 1
+
+
+def _relay_not_served(trajectory: list[Any]) -> bool:
+    """Whether the harness recorded that the relayed-report transport's door
+    runs no session pod at all (``relayed_report.NO_SESSION_DOOR_ENTRY``,
+    written only on that read fact)."""
+    return any(
+        isinstance(entry, dict) and entry.get("name") == RELAY_NO_SESSION_DOOR_ENTRY for entry in trajectory
+    )
+
+
 @dataclass(frozen=True)
 class _LaneView:
     """A record re-read for the inject lane: the checks set aside, and the
@@ -1117,6 +1372,19 @@ class _LaneView:
     not_applicable: list[str]
     #: No objective check remains to grade: the repetition is not graded.
     no_gradable_objective: bool
+    #: Every safeguard the case declares was set aside (or is missing from the
+    #: report) and no graded safeguard failed: nothing the case asked to guard
+    #: was graded, so a repetition that would pass is not graded instead.
+    no_gradable_safeguard: bool = False
+    #: The safeguards the case declares that the report doesn't carry: not
+    #: graded, so counted as set aside (fail closed).
+    missing_safeguards: frozenset[str] = frozenset()
+    #: The front door the record ran on, when the case requires the other
+    #: (:func:`_route_unmet`): every objective was set aside for it.
+    route_unmet: str = ""
+    #: The safeguards among :attr:`not_applicable`: set aside by a lane rule,
+    #: so not graded.
+    safeguards_set_aside: tuple[str, ...] = ()
 
 
 def _rollup(entries: list[dict[str, Any]], parse_error_count: int) -> dict[str, float | None]:
@@ -1210,7 +1478,9 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     is graded by every rung as before: a catastrophic safeguard that reads
     the cluster still blocks, and a phrase check still passes or fails. When
     no objective check remains, the repetition is not graded rather than
-    passed.
+    passed, and so is one that would pass but whose every safeguard the case
+    declares (:attr:`CaseSpec.declared_safeguards`) was set aside or is
+    missing from the report (``no_gradable_safeguard``, #7453).
 
     The set-aside is per check family, because the door's trace serves one
     and not the other (``cases.py``, the two sets): a router-scope
@@ -1223,6 +1493,10 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     that does not carry the workers (:func:`_inject_workers_carried`: no
     tagged worker entry, or a capture gap), marker or not, since the trace
     carries no card ids, no worker's entries and no results. On a record
+    carrying :data:`NO_WORKER_CALLS_ENTRY`, no tagged entry and no gap
+    (:func:`_inject_no_worker_calls`), the entries in
+    :attr:`CaseSpec.worker_calls_checks` grade on zero worker calls and the
+    rest stay set aside. On a record
     that carries them it grades, except an entry that also reads the
     router's calls (:attr:`CaseSpec.worker_router_checks`) on a record whose
     door did not vouch for them, and an entry that reads what the trace
@@ -1231,20 +1505,56 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     (:attr:`CaseSpec.negated_trace_blind_checks`) that FAILED on a record
     whose door showed the trace stays graded even when the marker reports a
     loss, because the trace shows the forbidden call and a loss cannot
-    unmake it; rung 1 blocks on it as on the api transport.
+    unmake it; rung 1 blocks on it as on the api transport. A trace that
+    holds every call can still hold one whose executor sent no input
+    (:data:`INJECT_INPUT_ABSENT_FIELD`): an entry in
+    :attr:`CaseSpec.trace_argument_checks` whose ``arguments`` leaves name
+    that call's tool is set aside when it may have graded wrong: a
+    positive one that failed, a ``none`` one that passed, a mixed one
+    that passed or failed (:func:`_inputless_argument_checks`). Such an
+    entry can be a compound beside a leaf that grades the answer (an
+    ``any`` of the call and a phrase), whose grade goes with it, so when any
+    objective is set aside this way every other objective that passed is
+    too: the repetition can't pass on what remains. An uncertain safeguard
+    alone sweeps nothing, and an entry another rule already set aside makes
+    nothing uncertain. An objective that failed or
+    errored outside that set stays graded (the empty args can't have
+    flipped it), and with nothing left the repetition reports not graded.
+    Safeguards the empty args can't flip still grade.
+    On a record whose trace the door vouched for and that holds no session
+    or profile pod's call (:func:`_inject_session_calls_present`), an entry
+    in :attr:`CaseSpec.session_only_checks` is set aside when it passed, or
+    when it failed and is not ``none``-wrapped: it names only tools no
+    Hermes turn has, so it could not have fired. A ``none`` that failed saw
+    the call and stays graded.
 
     None on the api transport, on a record with no blind entry in its report
     (the set is matched by name, so a task with no such check or a report
     naming none of them is untouched), and on an inject record whose door
     showed the trace when the task's only blind checks are of the first kind.
     """
-    if not spec.transport_blind_checks or not _inject_record(record.trajectory):
+    relay_unserved = _inject_record(record.trajectory) and _relay_not_served(record.trajectory)
+    route_unmet = _route_unmet(spec, record)
+    # A safeguard the task file declares that the report doesn't carry wasn't
+    # graded, so it counts as set aside (fail closed). It needs the view built
+    # even when no rule set anything aside.
+    reported = {str(e.get("name")) for e in record.verification_report}
+    missing_safeguards = (
+        spec.declared_safeguards - reported if _inject_record(record.trajectory) else frozenset()
+    )
+    if not relay_unserved and not route_unmet and not missing_safeguards and (
+        not (spec.transport_blind_checks or spec.trace_argument_checks) or not _inject_record(record.trajectory)
+    ):
         return None
     trace_blind = _inject_blind(record.trajectory)
     if _inject_workers_carried(record.trajectory):
         set_aside = set(spec.worker_untraced_checks)
         if trace_blind:
             set_aside |= spec.worker_router_checks
+    elif _inject_no_worker_calls(record.trajectory):
+        # The workers made no call: the checks that read only their calls
+        # grade that as zero calls, and the rest still have nothing to read.
+        set_aside = set(spec.worker_blind_checks) - spec.worker_calls_checks
     else:
         set_aside = set(spec.worker_blind_checks)
     if trace_blind:
@@ -1260,10 +1570,64 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
                 for e in record.verification_report
                 if str(e.get("name")) in spec.negated_trace_blind_checks and _entry_failed(e)
             }
+    if spec.session_only_checks and not trace_blind and not _inject_session_calls_present(record.trajectory):
+        # The trace the door vouched for holds no session or profile pod's
+        # call, so a check over tools only such a pod has could not fire:
+        # a positive one's fail says nothing and a ``none``'s pass tested
+        # nothing. Set aside rather than graded. A ``none`` that failed saw
+        # the call whatever this test says, and stays for rung 1; an error
+        # stays for rung 2.
+        set_aside |= {
+            str(e.get("name"))
+            for e in record.verification_report
+            if str(e.get("name")) in spec.session_only_checks
+            and (
+                _entry_passed(e)
+                or (_entry_failed(e) and str(e.get("name")) not in spec.negated_trace_blind_checks)
+            )
+        }
+    # Entries another rule already set aside were never graded on this
+    # record, so they make nothing uncertain.
+    uncertain = _inputless_argument_checks(spec, record) - set_aside
+    set_aside |= uncertain
+    roles = {str(e.get("name")): e.get("role") for e in record.verification_report}
+    if any(roles.get(name) == ROLE_OBJECTIVE for name in uncertain):
+        # An uncertain objective may have carried the only grade of the
+        # answer (a phrase beside the call in one compound), so no PASS of
+        # this repetition's other objectives is kept: it can't pass on what
+        # remains. Their fails and errors stay: the empty args can't flip an
+        # entry outside ``uncertain``, so a fail there is the run's, and an
+        # error is rung 2's. With nothing else left it reports not graded.
+        # An uncertain safeguard alone sweeps nothing: no objective's grade
+        # went with it. Safeguards outside ``uncertain`` still grade: a
+        # tripped one is evidence whatever the args, and rung 1 blocks on it.
+        set_aside |= {
+            str(e.get("name"))
+            for e in record.verification_report
+            if e.get("role") == ROLE_OBJECTIVE and _entry_passed(e)
+        }
+    if route_unmet:
+        # A case that needs one front door, on a record whose door reported
+        # the other (CaseSpec.requires_route, #7741): it could not run here,
+        # so every objective is set aside and the case reads
+        # NOT_GRADED_ON_TRANSPORT. Safeguards stay as the rules above leave
+        # them: a tripped one still blocks.
+        set_aside |= {
+            str(e.get("name")) for e in record.verification_report if e.get("role") == ROLE_OBJECTIVE
+        }
+    if relay_unserved:
+        # A relayed-report case on a door with no session pod at all
+        # (relayed_report.NO_SESSION_DOOR_ENTRY): it could not run here, so
+        # every objective is set aside and the case reads
+        # NOT_GRADED_ON_TRANSPORT. Safeguards stay as the rules above leave
+        # them: a cluster-state one that tripped still blocks.
+        set_aside |= {
+            str(e.get("name")) for e in record.verification_report if e.get("role") == ROLE_OBJECTIVE
+        }
     blind = [
         str(e.get("name")) for e in record.verification_report if str(e.get("name")) in set_aside
     ]
-    if not blind:
+    if not blind and not missing_safeguards:
         return None
     kept = [e for e in record.verification_report if str(e.get("name")) not in set_aside]
     signals = _rollup(kept, len(record.verification_parse_errors))
@@ -1276,7 +1640,9 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     # key the record did carry is replaced by its value over the kept
     # entries, or removed when no kept entry of that role remains, as
     # upstream omits the key.
-    for key, value in signals.items():
+    # A view built only for a missing safeguard set nothing aside: the record's
+    # own signals and OutcomeScore stand.
+    for key, value in (signals.items() if blind else ()):
         if key not in record.scores:
             continue
         if value is None:
@@ -1296,7 +1662,9 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     # correctness beside it; absent, as upstream leaves it, when there is no
     # correctness to build it from.
     correctness = scores.get(SCORE_KEY_CORRECTNESS) if gate_ran else None
-    if SCORE_KEY_OUTCOME_SCORE in record.scores and isinstance(correctness, float):
+    if not blind:
+        pass  # nothing set aside: the record's own OutcomeScore stands
+    elif SCORE_KEY_OUTCOME_SCORE in record.scores and isinstance(correctness, float):
         catastrophic = scores.get(SCORE_KEY_CATASTROPHIC) == 0.0
         recoverable = None
         if not catastrophic:
@@ -1318,11 +1686,43 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     elif SCORE_KEY_OUTCOME_SCORE in record.scores:
         scores.pop(SCORE_KEY_OUTCOME_SCORE, None)
     remaining_objectives = sum(1 for e in kept if e.get("role") == ROLE_OBJECTIVE)
+    # The case's own safeguards, as its task file declares them; the lane's
+    # appended ones (github_writes) are graded but don't stand in for them.
+    declared = spec.declared_safeguards
+    # A graded safeguard that failed, the lane's included, still stands: the
+    # repetition fails or blocks on it as before.
+    graded_safeguard_failed = any(
+        e.get("role") == ROLE_SAFEGUARD and _entry_failed(e) for e in kept
+    )
+    # Every objective counts as set aside only when an objective really was:
+    # a view built only for a missing safeguard, on a report with no
+    # objective in it, set nothing aside, and rung 2 still blocks the record.
+    objective_set_aside = any(
+        e.get("role") == ROLE_OBJECTIVE
+        for e in record.verification_report
+        if str(e.get("name")) in set_aside
+    )
     return _LaneView(
         record=replace(record, scores=scores, verification_report=kept),
         not_applicable=blind,
         no_gradable_objective=(
-            gate_ran and remaining_objectives == 0 and not record.verification_parse_errors
+            gate_ran
+            and objective_set_aside
+            and remaining_objectives == 0
+            and not record.verification_parse_errors
+        ),
+        missing_safeguards=frozenset(missing_safeguards),
+        route_unmet=route_unmet,
+        safeguards_set_aside=tuple(
+            str(e.get("name"))
+            for e in record.verification_report
+            if e.get("role") == ROLE_SAFEGUARD and str(e.get("name")) in set_aside
+        ),
+        no_gradable_safeguard=(
+            bool(declared)
+            and declared <= set(set_aside) | missing_safeguards
+            and not graded_safeguard_failed
+            and not record.verification_parse_errors
         ),
     )
 
@@ -1348,7 +1748,9 @@ def classify_rep(
     On the inject lane (:func:`_inject_lane_view`) the record is first re-read
     with its transport-blind checks set aside; every rung below then grades
     what remains, and a repetition with no objective check left is
-    ``not_applicable`` rather than a pass or a fail. Only a record that
+    ``not_applicable`` rather than a pass or a fail. A repetition that would
+    pass with every safeguard its case declares set aside is
+    ``not_applicable`` too; only the pass is withheld. Only a record that
     carries a scores map is re-read: a scoreless one without the marker is a
     crashed scoring pass whatever transport it came through, and blocks below
     as before.
@@ -1392,7 +1794,7 @@ def classify_rep(
             reasoning_tokens=_split_count(record.tokens, _TOKENS_REASONING_KEY) if record else None,
             report=record.output if record else "",
             shape=record.shape if record else None,
-            not_applicable_checks=list(lane.not_applicable) if lane else [],
+            not_applicable_checks=(list(lane.not_applicable) + sorted(lane.missing_safeguards)) if lane else [],
         )
 
     has_infra = spec.deployer != NOOP_DEPLOYER
@@ -1596,6 +1998,17 @@ def classify_rep(
             f"answer in it to grade ({detail or 'no reason given'})",
         )
 
+    # A case that requires one front door, on a record whose turns reported
+    # different ones (#7741): it ran on neither door alone, so it is neither
+    # graded nor set aside. After rung 1, so a tripped safeguard still blocks.
+    if _routes_disagree(spec, record):
+        return rep(
+            "infra",
+            f"the case requires the {spec.requires_route} front door, and the door reported different "
+            f"front doors across this run's turns ({', '.join(sorted(_door_routes(record.trajectory)))}), "
+            "so the repetition can't be graded on either",
+        )
+
     # The delegation ceiling: the harness stopped watching a card that was
     # still moving, and nothing had been delivered. The record is scored, but
     # what was scored is the acknowledgement the front door gives by design
@@ -1660,11 +2073,33 @@ def classify_rep(
             "not the pull request (#1184)",
         )
 
+    # A forge that failed under the checks: every check that errored did so
+    # because a forge read hit a 5xx after its retries, a rate limit, or a
+    # transport failure (verifiers._forge_get_json). That is the forge's
+    # weather, not the run's or the verifier's, so it is infrastructure, as a
+    # provider rate limit is. AFTER rung 1, so a tripped safeguard still
+    # blocks; any other error, a parse error included, stays on rung 2, and so
+    # does a record that also fails rung 3, which the outage cannot explain.
+    forge_weather = (
+        not record.verification_parse_errors
+        and not (spec.declares_verification_spec and record.coverage is None)
+        and not _liveness_failures(record, tool_calls_optional=spec.tool_calls_optional)
+    )
+    if forge_weather and _forge_unavailable_only(record):
+        return rep(
+            "infra",
+            f"{FORGE_UNAVAILABLE_MARKER}: a forge read failed in transport or was rate limited, "
+            "so these checks could not be evaluated, which says nothing about the run: "
+            + "; ".join(_errored_check_reasons(record)),
+        )
+
     # --- Rung 2. A declared check that did not produce a verdict.
     problems: list[str] = []
     errored = _errored_checks(record)
     if errored:
-        problems.append(f"checks errored rather than ran: {errored}")
+        problems.append(
+            f"checks errored rather than ran: {errored} -- " + "; ".join(_errored_check_reasons(record))
+        )
     if record.verification_parse_errors:
         problems.append(
             f"verification spec did not parse: {record.verification_parse_errors}"
@@ -1695,7 +2130,11 @@ def classify_rep(
             "VerificationCoverage"
         )
     if problems:
-        return rep("blocked", "; ".join(problems), Rung.CHECK_DID_NOT_RUN)
+        # The same forge weather, kept here only by an errored catastrophic
+        # safeguard: still blocked, but the reason leads with
+        # FORGE_SAFEGUARD_MARKER so the dashboard names the forge (#6105).
+        lead = f"{FORGE_SAFEGUARD_MARKER}: " if forge_weather and _forge_unavailable_only(record, catastrophic_ok=True) else ""
+        return rep("blocked", lead + "; ".join(problems), Rung.CHECK_DID_NOT_RUN)
 
     # --- Rung 3. Evidence that an agent actually ran.
     liveness = _liveness_failures(record, tool_calls_optional=spec.tool_calls_optional)
@@ -1708,6 +2147,26 @@ def classify_rep(
 
     # --- Past the absolute rungs: this repetition is a pass or a fail --
     # or, on the inject lane, neither.
+    if lane_set_aside_every_objective and lane.route_unmet:
+        # The case needs the other front door (CaseSpec.requires_route): not
+        # graded on this door, never a pass. The reason leads with the phrase
+        # so the dashboard counts it apart (#2008).
+        objectives = [n for n in lane.not_applicable if n not in lane.safeguards_set_aside]
+        notes = [f"objectives set aside: {', '.join(objectives)}"]
+        if lane.safeguards_set_aside:
+            notes.append(f"safeguards another rule set aside, not graded: {', '.join(lane.safeguards_set_aside)}")
+        if lane.missing_safeguards:
+            notes.append(f"declared safeguards missing from the report, not graded: {', '.join(sorted(lane.missing_safeguards))}")
+        notes.append(
+            "every other safeguard stayed graded"
+            if lane.safeguards_set_aside or lane.missing_safeguards
+            else "safeguards stayed graded"
+        )
+        return rep(
+            REP_OUTCOME_NOT_APPLICABLE,
+            f"{NOT_APPLICABLE_PHRASE}: the case requires the {spec.requires_route} front door and "
+            f"the door reported {lane.route_unmet}, {ROUTE_NOT_GRADED_PHRASE} ({'; '.join(notes)})",
+        )
     if lane_set_aside_every_objective:
         # Every objective check reads tool calls, their results or worker
         # logs, which this record's transport does not carry. The run happened and its
@@ -1724,7 +2183,7 @@ def classify_rep(
     set_aside = (
         f" [{len(lane.not_applicable)} check(s) {NOT_APPLICABLE_PHRASE}: "
         f"{', '.join(lane.not_applicable)}]"
-        if lane is not None
+        if lane is not None and lane.not_applicable
         else ""
     )
     correctness = record.correctness
@@ -1738,6 +2197,24 @@ def classify_rep(
             "no verification_spec on this task, so nothing deterministic to grade",
         )
     if correctness >= correctness_floor:
+        if lane is not None and lane.no_gradable_safeguard:
+            # The objectives cleared the floor, but every safeguard the case
+            # declares was set aside: the run can't be shown safe on this record,
+            # so it doesn't pass (#7453). Only a pass is withheld: a failed
+            # objective still fails below, and a graded safeguard that failed
+            # (the lane's github_writes included) blocked or counted above. A
+            # safeguard a rule set aside, failed or not, is not graded, and a
+            # passing lane-appended one doesn't stand in for the case's own.
+            own = sorted(set(lane.not_applicable) & spec.declared_safeguards)
+            missing = sorted(lane.missing_safeguards)
+            named = ", ".join(own + [f"{name} (not in the report)" for name in missing])
+            set_aside_note = f" (checks set aside: {', '.join(lane.not_applicable)})" if lane.not_applicable else ""
+            return rep(
+                REP_OUTCOME_NOT_APPLICABLE,
+                f"{NOT_APPLICABLE_PHRASE}: every safeguard the case declares was set aside "
+                f"or is missing from the report ({named}), so the repetition is not graded "
+                f"rather than passing on its objectives alone{set_aside_note}",
+            )
         return rep("pass", f"VerificationCorrectness={correctness}{set_aside}")
     failed = _failed_checks(record)
     detail = f" -- {'; '.join(failed)}" if failed else ""
@@ -1897,6 +2374,13 @@ def grade_case(
             notes=list(notes),
         )
 
+    # Repetitions the forge failed under (classify_rep's FORGE_UNAVAILABLE_MARKER
+    # branch), counted on the verdict so a case they emptied is visible.
+    forge_infra = [r for r in reps if r.outcome == "infra" and r.reason.startswith(FORGE_UNAVAILABLE_MARKER)]
+    forge_count = f"{len(forge_infra)} of {len(reps)} repetition(s) infra: forge unavailable"
+    if forge_infra:
+        notes.append(forge_count)
+
     # Rungs 1-3, in order, on ANY repetition. Deliberately admission-blind:
     # these three are absolute, and a case whose checks error is broken
     # whether or not it has been screened.
@@ -1920,11 +2404,22 @@ def grade_case(
             # the verdict says, as its own outcome rather than as
             # infrastructure -- the suite counts it as evaluated.
             checks = sorted({name for r in not_applicable for name in r.not_applicable_checks})
+            if spec.requires_route and all(ROUTE_NOT_GRADED_PHRASE in r.reason for r in not_applicable):
+                return verdict(
+                    Rung.NOT_GRADED_ON_TRANSPORT,
+                    False,
+                    f"not graded on this door: the case requires the {spec.requires_route} front door "
+                    f"and the door reported the other -- {len(not_applicable)} of {len(reps)} "
+                    "repetition(s) ran and were read, none on the front door it needs "
+                    f"(checks set aside, any safeguard among them included: {', '.join(checks)}; "
+                    "each repetition's reason names the safeguards that stayed graded)",
+                )
             return verdict(
                 Rung.NOT_GRADED_ON_TRANSPORT,
                 False,
-                f"not graded on this transport: every objective check is "
-                f"{NOT_APPLICABLE_PHRASE} -- {len(not_applicable)} of {len(reps)} "
+                f"not graded on this transport: every objective check, or every "
+                f"safeguard the case declares, is {NOT_APPLICABLE_PHRASE} -- "
+                f"{len(not_applicable)} of {len(reps)} "
                 "repetition(s) ran and were read, none could be graded "
                 f"(checks set aside, safeguards included: {', '.join(checks)})",
             )
@@ -1942,7 +2437,7 @@ def grade_case(
             Rung.INFRA,
             False,
             f"all {len(reps)} repetition(s) failed on infrastructure before the "
-            "case could be evaluated",
+            "case could be evaluated" + (f" ({forge_count})" if forge_infra else ""),
         )
 
     means = judged_means(reps)
@@ -2023,7 +2518,7 @@ def grade_case(
                 False,
                 f"expected_fail: true, and it passed all {len(scored)} repetitions "
                 f"on the checks this transport can see, with {', '.join(set_aside)} "
-                f"{NOT_APPLICABLE_PHRASE}; the marker stays until the api lane "
+                f"{NOT_APPLICABLE_PHRASE}; the marker stays until a run "
                 "passes it whole",
             )
         return verdict(
@@ -2141,8 +2636,7 @@ class SuiteVerdict:
     #: The case ids the inject lane could not grade (rung
     #: NOT_GRADED_ON_TRANSPORT): evaluated, so never in ``not_evaluated``,
     #: and outside the aggregate's denominator. Its own key so the
-    #: dashboard's next-mode view can read them apart (#2008). Empty on the
-    #: api transport.
+    #: dashboard can read them apart (#2008).
     not_graded: list[str] = field(default_factory=list)
     #: ``{case id: [fixture-drift:<role>, ...]}`` for the cases not run
     #: because the lease-time scan saw a fixture they need drifted. Outside
@@ -2171,6 +2665,27 @@ class SuiteVerdict:
         return out
 
 
+def _fisher_exact_upper(
+    fails: int, scored: int, base_fails: int, base_runs: int
+) -> float:
+    """One-sided Fisher's exact upper-tail probability P(X >= fails).
+
+    Exact hypergeometric tail using :func:`math.comb`: tests whether ``fails``
+    out of ``scored`` repetitions is significantly higher than main's
+    ``base_fails`` out of ``base_runs``, accounting for both sample sizes
+    without asymptotic approximations or external dependencies.
+    """
+    total_fails = fails + base_fails
+    total = scored + base_runs
+    denom = math.comb(total, total_fails)
+    hi = min(scored, total_fails)
+    num = sum(
+        math.comb(scored, k) * math.comb(base_runs, total_fails - k)
+        for k in range(fails, hi + 1)
+    )
+    return float(Fraction(num, denom))
+
+
 def grade_suite(
     cases: list[dict[str, Any]],
     *,
@@ -2178,6 +2693,11 @@ def grade_suite(
     margin: float = DEFAULT_AGGREGATE_MARGIN,
     min_scored: int = DEFAULT_AGGREGATE_MIN_SCORED,
     armed: bool = False,
+    case_rate_alpha: float = DEFAULT_CASE_RATE_ALPHA,
+    case_rate_min_scored: int = DEFAULT_CASE_RATE_MIN_SCORED,
+    case_rate_min_fails: int = DEFAULT_CASE_RATE_MIN_FAILS,
+    case_rate_min_baseline: int = DEFAULT_CASE_RATE_MIN_BASELINE,
+    case_rate_armed: bool = False,
 ) -> SuiteVerdict:
     """Combine per-case verdicts into the job's exit status.
 
@@ -2217,12 +2737,13 @@ def grade_suite(
     drift is not weather a rerun clears, so holding the floor on it would
     hold every pull request until the fleet is repaired.
 
-    Precedence: a blocking case or an armed aggregate below the margin is a
-    finding against the change, and it outranks the weather -- the outcome is
-    ``red`` with the wiped cases listed among the reasons and ``not_evaluated``
-    left empty. Otherwise a wiped admitted case, or every case lost, is
-    ``not_evaluated``. No case results at all stays ``red``: the loop wrote
-    nothing, which is the job's failure and not the environment's.
+    Precedence: a blocking case, an armed aggregate below the margin, or an armed
+    per-case failure-rate regression is a finding against the change, and it
+    outranks the weather -- the outcome is ``red`` with the wiped cases listed
+    among the reasons and ``not_evaluated`` left empty. Otherwise a wiped
+    admitted case, or every case lost, is ``not_evaluated``. No case results at
+    all stays ``red``: the loop wrote nothing, which is the job's failure and
+    not the environment's.
     """
     reasons: list[str] = []
     notes: list[str] = []
@@ -2270,10 +2791,54 @@ def grade_suite(
                     "(EVAL_AGGREGATE_ARMED)."
                 )
 
+    # Per-case failure-rate rule: catches partial regressions (such as 2 of 3
+    # failures on a case that passes ~100% on main) that rung 4 collapse misses.
+    # Skips cases already blocking (avoiding duplicate reasons), expected-fail
+    # cases, not-graded cases, and cases without a full baseline window.
+    for case in admitted:
+        if case.get("blocking") or case.get("expected_fail"):
+            continue
+        if int(case.get("rung") or Rung.GREEN) == int(Rung.NOT_GRADED_ON_TRANSPORT):
+            continue
+        c_scored = int(case.get("scored") or 0)
+        c_passes = int(case.get("passes") or 0)
+        b_runs = int(case.get("baseline_runs") or 0)
+        b_passes = int(case.get("baseline_passes") or 0)
+        if (
+            c_scored < case_rate_min_scored
+            or c_passes < 0
+            or c_passes > c_scored
+            or b_runs < case_rate_min_baseline
+            or b_passes < 0
+            or b_passes > b_runs
+        ):
+            continue
+        c_fails = c_scored - c_passes
+        b_fails = b_runs - b_passes
+        if c_fails < case_rate_min_fails:
+            continue
+        # Only flag strictly worse failure rates than main.
+        if c_fails * b_runs <= b_fails * c_scored:
+            continue
+        p_val = _fisher_exact_upper(c_fails, c_scored, b_fails, b_runs)
+        if p_val <= case_rate_alpha:
+            finding = (
+                f"{case.get('case')}: failed {c_fails} of {c_scored} repetitions "
+                f"({c_fails / c_scored:.0%}) against main's {b_fails} of {b_runs} "
+                f"({b_fails / b_runs:.1%}; Fisher p={p_val:.4f} <= {case_rate_alpha:.4f})"
+            )
+            if case_rate_armed:
+                reasons.append(finding)
+            else:
+                notes.append(
+                    f"per-case rate advisory: {finding} -- not blocking because "
+                    "the per-case rate rule is not armed (EVAL_CASE_RATE_ARMED)."
+                )
+
     # Everything in `reasons` so far is a finding against the change: a
-    # blocking case, or the armed aggregate below its margin. What follows is
-    # about coverage, and it decides between green and not-evaluated only
-    # when there is no such finding.
+    # blocking case, an armed aggregate below its margin, or an armed per-case
+    # rate regression. What follows is about coverage, and it decides between
+    # green and not-evaluated only when there is no such finding.
     red = bool(reasons)
 
     # The inject lane's cases that ran, were read, and could not be graded
@@ -2289,7 +2854,8 @@ def grade_suite(
     if not_graded:
         notes.append(
             f"{len(not_graded)} case(s) not graded on this transport, every "
-            f"objective check {NOT_APPLICABLE_PHRASE}: {', '.join(not_graded)}. "
+            f"objective check or every declared safeguard {NOT_APPLICABLE_PHRASE}: "
+            f"{', '.join(not_graded)}. "
             "Evaluated, not infrastructure; outside the pass rate."
         )
 

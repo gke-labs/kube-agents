@@ -78,7 +78,9 @@ Session pods deliberately hold no `$KV.cap.hop.<pod>.*` grant for the same reaso
 capability nothing uses is how a hole gets in ahead of the code that would have justified it.
 
 **Not built, and still open: everything §5 lists.** Nothing expires. Revocation still names no
-actor. The envelope still has no requester field. And the auth callout's signing seed is still the
+actor. The envelope still holds no requester a check bounds by: a person's profile root may name one
+(`Entry.Requester`, behind the gateway's default-off `A2A_MINT_RUN_CLAIMS`), which `profile.run`
+compares for equality and nothing else. And the auth callout's signing seed is still the
 largest concentration in the deployment - see the custody note at the end of §5, which is now
 measured against a live install rather than asserted.
 
@@ -131,7 +133,7 @@ four is necessary rather than sufficient. Against that:
   fully carry it -- so read this bullet as the target rather than as a claim of conformance. The
   root is minted from the requester's verified identity and every hop descends from it, so the
   chain ties the work to one origin without a correlation exercise across logs. Two gaps, both in
-  §5. The chain terminates at a request id and no entry holds a requester, so turning that origin
+  §5. The chain terminates at a request id, and an entry holds a requester (`Entry.Requester`, #4685 Track 7) only once the gateway mints one, so turning that origin
   into "which human" is still a lookup elsewhere, and `02` §2.3 asks for the human by name. And it
   is conditional on a request-scoped caller identity: where one identity serves several requests at
   once a resolution can attach to the wrong chain, and the walk then names the wrong origin
@@ -243,21 +245,41 @@ caller's business, and what a capability permits is.
 a child's set is inside its parent's. Two tiers exist for profile tasks: `read` (`task.execute` and
 `profile.run`) and `unattended` (`profile.run` only). Neither nests with `platform` ⊃
 `cluster-admin` ⊃ `developer-team`. A profile task's root carries one more field, `profile`, the
-AgentProfile it is minted for, and only a profile tier carries one. The gateway's per-profile mint
-is not built yet; until it is, every root is the install-wide one described in §5. A profile tier
-narrows only to itself, and a hop (a child entry a broker writes) carries its parent's profile
-unchanged, so no hop can relabel a human's `read` grant as `unattended` or choose which profile its
-chain may run. A profile task's child task does not hop: the gateway mints it a fresh root, naming
-the child's profile at the parent's tier, with a target inside the parent's, which is how fan-out
-crosses profiles. The dispatcher asks the verb `profile.run` with two request fields of its own,
-`profile` and `tier`, and a target scope (`project/P/location/L/cluster/C`, or the install's
-`namespace/N` for a task with no target, never empty). The verifier allows it only when the verb is
-in the grant's tier set, the target is inside the grant's scope, `tier` is the grant's own tier and
-`profile` is the grant's profile. It still answers yes or no, and the dispatcher never reads a tier
-out of the grant. Any other verb carrying `profile` or `tier` is refused rather than having the
-fields ignored. These refusals are verb refusals, so they keep their reasons. That tells the asker
-which tier and profile the grant carries, which the split above allows: the asker is the leaf
-delegate, already holding the capability.
+AgentProfile it is minted for, and only a profile tier carries one. The gateway mints a profile
+task's root from its route (its tier and profile) rather than the install-wide grant described in
+§5. A profile tier narrows only to itself, and a hop (a child entry a broker writes) carries its
+parent's profile unchanged, so no hop can relabel a human's `read` grant as `unattended` or choose
+which profile its chain may run. A profile task's child task does not hop: the gateway mints it a
+fresh root, naming the child's profile at the parent's tier (at `read`, with no trigger, below an
+`unattended` parent, #6744), with a target inside the parent's, which is how fan-out crosses
+profiles. An `unattended` grant may also bind a `trigger` (`{name, origin, stream, script}`, added
+11/11, #4685): the unattended trigger whose submission the gateway minted it for. `script`, on a
+built-in schedule's run, names the profile script it executes: a label, only on a schedule's
+trigger. The readers accept it; resolving it against a profile allowlist, and writing it, are later
+changes. Only that tier carries one, and a hop carries it unchanged, as it does `profile`. The
+dispatcher asks the verb `profile.run` with request fields of its own: `profile`, `tier`, an
+optional `trigger` (the one the submission claims) and the run claims the submission's
+`authority.runClaims` names (`requester`, `interactive`, `scheduledRun`, #4685 Track 7; the gateway
+mints `requester` and `interactive` into the root grant and the block together, behind its
+default-off `A2A_MINT_RUN_CLAIMS`, and never `interactive` on a profile task's child root), and a
+target scope (`project/P/location/L/cluster/C`, or the install's `namespace/N` for a task with no
+target, never empty). The verifier allows it only when the verb is in the grant's tier set, the
+target is inside the grant's scope, `tier` is the grant's own tier and `profile` is the grant's
+profile, and `trigger` and each run claim equal the grant's in both directions (a claimed trigger
+the grant lacks, or a grant trigger the request omits, is refused). It answers yes or no, and on a
+yes says it compared the run claims (`runClaimsChecked`), so the dispatcher puts them on the task's
+credential only past a verifier that checked them; the dispatcher never reads a tier, a trigger or a
+claim out of the grant. One yes comes without `runClaimsChecked`: a request carrying no run claims
+at all, against a grant binding some, is allowed on everything else, and the task runs without the
+claims (#7733). A dispatcher from before the claims forwards none, and an install that skips or
+rolls back past the release that reads them can run one beside a gateway that mints them; refusing
+there would stop every claimed run, and running without the claims only lowers the task's
+authority. A request carrying some claims that differ from the grant's, or claims the grant lacks,
+is still refused, and so is a claimless request against a grant binding a scheduled run: that
+claim restricts the task rather than granting anything, so it can't be stripped. Any other verb carrying `profile`, `tier`, `trigger` or a run claim is
+refused rather than having the fields ignored. These refusals are verb refusals, so they keep their
+reasons. That tells the asker which tier and profile the grant carries, which the split above
+allows: the asker is the leaf delegate, already holding the capability.
 
 The caller identity in the first check **must be request-scoped**. An identity shared across
 concurrent requests cannot separate them, and the guarantee this design exists to make is void
@@ -502,7 +524,12 @@ back to advisory bytes. And the reply subject has to be namespaced the same way:
 `a2a.cap.reply.<caller>.*` rather than `_INBOX`, because under `_INBOX` the verifier's publish
 grant would have to be `_INBOX.>`, which would let it forge JetStream API replies into any
 principal's inbox -- including the gateway's. The verifier also drops any request whose reply
-subject falls outside the caller's own reply namespace, since the reply-to is caller-chosen.
+subject falls outside the caller's own reply namespace, since the reply-to is caller-chosen. Each
+check also gets a fresh reply subject and carries a fresh random `requestId`, which the verifier
+echoes on every verdict, and the client acts only on a reply that echoes its own id. That's defence
+in depth for the dispatcher's admission, which mints a task's credentials on the answer: a reply
+carrying another id, or none, is dropped, and a check with no answer of its own fails closed at its
+timeout. A reply that doesn't parse is refused at once.
 
 **Where the weaker guarantee still applies.** With a shared agent identity the bound would be the
 widest capability concurrently delegated to that agent rather than the authority of the human whose
@@ -540,10 +567,16 @@ chain terminates at a root the gateway minted for that one request.
 > "narrowed less than intended", never "widened past the root minted for this request."
 
 That is the sentence to have ready when someone probes the design, and it is worth knowing both what
-carries it and what it does not say. It does not say "past the human who asked": the root is minted
-from the gateway's own install-wide tier and scope, the same pair for every requester, and nothing
-about who asked reaches the entry. §5's "the envelope has no requester field" below is the same fact
-stated from the other side. What carries what the bound does say: the two delegate rules above, a
+carries it and what it does not say. It does not say "past the human who asked": a plain root is minted
+with the gateway's own install-wide tier and scope, the same for every requester. A profile root
+takes its route's tier and scope. For a person's turn the tier is the one the turn's authors share,
+refused among other cases if they differ or if it doesn't fit under the install's `AuthorityTier`;
+a schedule's task takes the unattended tier, and a profile task's child its parent's (the read
+tier under an unattended parent). The scope is
+the install namespace or the task's target cluster. A person's profile root may also name its requester, which is compared for equality,
+never used as a bound. §5's "no requester a check bounds by" below is the envelope's side of
+this: who asked can choose a profile root's tier, but the envelope carries that tier and, at most,
+the run claims (a requester and the interactive mark), compared for equality and never a bound. What carries what the bound does say: the two delegate rules above, a
 per-request principal both of them can name, and nothing else. The write half stops a hop descending from an origin it was never handed. The read
 half stops it presenting that origin directly. The principal is what makes "it" mean this request
 rather than this agent. It holds under imperfect implementation, which is the only kind there is,
@@ -703,8 +736,10 @@ the party being revoked from. **Shipped in that state**: no component deletes a 
 revocation -- the property this design prefers over TTLs, and the reason it can tolerate "nothing
 expires" -- is the one advertised feature with no implementation behind it.
 
-**The envelope has no requester field.** It carries a tier and a scope (and, for a profile task, the
-profile it was minted for). [03](03-security-model.md)
+**The envelope holds no requester a check bounds by.** It carries a tier and a scope (and, for a
+profile task, the profile it was minted for and, behind the gateway's default-off
+`A2A_MINT_RUN_CLAIMS`, run claims naming the person who started the chain, which `profile.run`
+compares for equality, or permits unchecked when the request carries none, and nothing else). [03](03-security-model.md)
 §4a stays canonical for the requirement and that requirement is authorization against the
 requester's own identity, which a hop cannot perform from a resolved capability because it does not
 know who the human is. The goal below is written as "agent ceiling ∩ requester" while the mechanism
@@ -829,8 +864,9 @@ server, and against the shipped render rather than a hand-written config.**
   well-formed capabilities has not been tested, and the tell is a suite where every capability was
   minted by the code under test.
 - **A profile grant cannot be relabelled or repointed:** a child that changes `read` to
-  `unattended`, or changes or drops `profile`, fails resolution; `profile.run` naming another tier or
-  profile is refused; `profile` or `tier` on any other verb is refused.
+  `unattended`, or changes or drops `profile` or `trigger`, fails resolution; `profile.run` naming
+  another tier, profile or trigger is refused; `profile`, `tier` or `trigger` on any other verb is
+  refused.
 - **Widening is refused:** a child granting a tier or scope its parent does not hold fails
   resolution, whether it widens by one field or replaces the payload wholesale.
 - **A concurrent capability belonging to another request is refused:** one agent is handed two

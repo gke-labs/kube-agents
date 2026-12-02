@@ -61,8 +61,9 @@ When running the official release installer (`<RELEASE_VERSION>/install.sh`) or 
 - **Install Sources**: Puts the Terraform configuration and chart on disk (this checkout, or a clone at the requested revision) and verifies they match the image ref _before_ the interview starts. A clone an earlier one-liner left at `$HOME/kube-agents` is moved to the requested release when it is clean (detached at the tag; a branch it was on stays where it was, and untracked files such as `install.env` are kept), and left alone when it has uncommitted changes, where verification then stops the run.
 - **GKE Cluster Setup**: Provisions an Autopilot or Standard cluster (`--gke-cluster-mode`, Autopilot by default) or connects to an existing one. Autopilot is regional, so a zonal `--gcp-region` with no explicit `--gke-cluster-mode` builds Standard instead of failing; asking for `--gke-cluster-mode=autopilot` at a zone is still an error.
 - **Chat Integrations**: Configures Google Chat and/or Slack when selected.
-- **GitOps Repository**: Asks where the GitOps repository lives (GitHub, a GitHub Enterprise Server, or GitLab), or **Nowhere yet** to install without one; a later re-run of `install.sh` connects one. Without a repository the agent runs and the scheduled audits run, but an audit opens no ledger issue or pull request ([Each morning: the scheduled audits](#each-morning-the-scheduled-audits)).
+- **GitOps Repository**: Asks where the GitOps repository lives (GitHub, a GitHub Enterprise Server, or GitLab; for Bitbucket, pass `--gitops-forge` instead), or **Nowhere yet** to install without one; a later re-run of `install.sh` connects one. Without a repository the agent runs and the scheduled audits run, but an audit opens no ledger issue or pull request ([Each morning: the scheduled audits](#each-morning-the-scheduled-audits)).
 - **AI Model Credentials**: Prompts for Gemini, OpenAI, or Anthropic credentials, selects Vertex AI (no key — Workload Identity), or points the gateway at an OpenAI-compatible server you run (model name, base URL, the egress it needs, and an optional key).
+- **GKE Stockout Investigator**: Prompts on interactive runs to enable automated cluster-autoscaler `noScaleUp` diagnostics, defaulting to Yes when a Google Chat or Slack home channel is configured and No otherwise; non-interactive runs leave it off unless `--enable-stockout-investigator` or `ENABLE_STOCKOUT_INVESTIGATOR=true` is set. Also changeable from the Day-2 Control Panel (`./install.sh --menu`).
 - **Long-Term Memory**: Asks whether the agents should remember anything between conversations, and if so which store (`--memory=file|hindsight|off`, default `file`). The default is **on**, and it is the store this repository shipped before the searchable one existed, so an upgrade that says nothing about memory keeps what it already has: per-user Markdown inside the pod (`multiuser_memory`), no extra services, suited to **small or personal** deployments — but the whole store is loaded into the model's context every turn, so it stops scaling past a few pages. Pick `hindsight` for **enterprise** deployments — ranked recall that stays affordable as the store grows, at the cost of an API server and a Postgres database in the cluster; it selects the `kube_agents_memory` provider. Pick `off` to retain nothing and run no database. The measurements behind that split, and how to change it later, are in [`docs/designs/memory.md`](docs/designs/memory.md).
 - **Automated Engine Execution**: Generates `terraform/examples/full-install/terraform.tfvars` from the loaded configuration, records that configuration in `install.env` when a first install has none, and launches `lifecycle.sh apply` — a single `terraform apply` that provisions every GCP resource and installs the Helm chart, with the Terraform state kept in a versioned GCS bucket (`<project>-kube-agents-tfstate`).
 
@@ -80,28 +81,34 @@ choice is recorded; unavailable when `--enable-web-console` / `WEB_CONSOLE_ENABL
 On Standard clusters, Terraform also adds a `gvisor-pool` node pool unless `--enable-gvisor=false`.
 Outside cluster adoption, two tasks stay outside Terraform: setting the managed-OTel collection scope
 on freshly created clusters (no Terraform field exists) and the GitHub App private-key import into KMS
-(the PEM must not enter Terraform state). A GitLab install has no GitHub App, so it has no import. The installer sources
+(the PEM must not enter Terraform state). A GitLab or Bitbucket install has no GitHub App, so it has no import. The installer sources
 `scripts/installer/installer_common.sh`, which reads `install.defaults.env`, so its defaults
 (region, cluster name, model provider, registry prefix) and its accepted values live in exactly
 one place; see
 [Shared defaults live in `installer_common.sh`](scripts/installer/README.md#shared-defaults-live-in-installer_commonsh).
 
-Four behaviours worth knowing before the first run:
+Five behaviours worth knowing before the first run:
 
 - **The image/source ref defaults to the release version (in release checkouts and bundles) or the checkout's `HEAD` commit SHA (on `main`)**, and must be a SemVer release tag or a full 40-character commit SHA. Provisioning refuses to start from a dirty or mismatched checkout so the scripts and the container image stay on one revision; pass `--allow-unverified-source` to override that while iterating on the installer itself. Do not install from a `main` checkout when targeting an official release: manifests and CRD schemas on `main` diverge from older releases, and `verify_local_source_ref` blocks mismatched revisions to prevent broken installations.
 - **The agent's GCP IAM permission set defaults to `read-only`**, matching the provisioner. It
   controls cloud-plane writes only — Kubernetes RBAC is read-only in every set, and the GitOps
   pull-request path works in every set. See the site's
   [security and IAM reference](docs/site/src/content/docs/reference/security-and-iam.md).
-- **The agent runs sandboxed under gVisor**, because it executes model-authored commands and an
-  unsandboxed pod shares the node kernel with everything else on the node. Autopilot, the shape a
-  fresh install creates, ships the RuntimeClass and needs no node pool, from GKE `1.27.4-gke.800`
-  on — so the sandbox costs nothing there. On a Standard cluster it provisions a `gvisor-pool`
-  node pool of one `e2-standard-4` per zone, autoscaling to two. The module's
-  [sizing inputs](terraform/modules/gke-cluster/README.md#sizing-the-node-pools) resize it; the
-  installer writes none of them, so an `install.sh`-driven install sets them as `TF_VAR_` lines in
-  `install.env` (`TF_VAR_sizing_profile=fleet`), which Terraform reads where the generated tfvars
-  is silent, and keeps them there for every later run: `lifecycle.sh` refuses an apply that would
+- **Model-executing pods run sandboxed under gVisor** (`<agent>-shell`, `AgentProfile` workers, and
+  A2A session pods, via `platformAgent.harness.experimental.shellSandbox.runtimeClassName`),
+  because they execute model-authored commands that would otherwise share the node kernel. The
+  gateway pod (`<agent>-gateway`) stays on the standard container runtime by default so its SQLite
+  databases are not served over gVisor's gofer mount. Autopilot, the shape a fresh install creates,
+  ships the RuntimeClass and needs no node pool, from GKE `1.27.4-gke.800` on — so the sandbox
+  costs nothing there. On a Standard cluster it provisions a `gvisor-pool` node pool of one
+  `e2-standard-4` per zone, autoscaling to two. The module's
+  [sizing inputs](terraform/modules/gke-cluster/README.md#sizing-the-node-pools) resize it;
+  `install.sh` writes none of the explicit `standard_*` or `gvisor_*` inputs, and sets or offers
+  `TF_VAR_sizing_profile=fleet` on a fresh Standard install with 25 or more visible clusters when
+  runtime sizing is `auto` or `fleet` and `TF_VAR_sizing_profile` / `TF_VAR_standard_machine_type`
+  are unset (and accepts an exported `TF_VAR_sizing_profile`). Set other inputs as `TF_VAR_` lines in
+  `install.env`, which Terraform reads where the generated tfvars
+  is silent, and keep them there for every later run: `lifecycle.sh` refuses an apply that would
   resize a pool no sizing input asked to resize (the pool's own explicit input, or, for an attribute
   no explicit input decided at the last apply, a profile other than the one that apply recorded),
   the shape a lost line would otherwise plan. Pass
@@ -120,6 +127,25 @@ Four behaviours worth knowing before the first run:
   names its own three (`TF_VAR_drift_pubsub_topic`, `_subscription`, `_sink`) or `lifecycle.sh`
   refuses its apply; see
   [the composition's README](terraform/examples/full-install/README.md).
+- **Every run except `--dry-run` changes the project of your active `gcloud` configuration**, a
+  `--generate-only` run too. `install.sh` runs `gcloud config set project` for the target project
+  and does not set it back, so every terminal and process that uses that configuration points at
+  the new project from then on. To keep your default as it is, give the run a configuration of its
+  own, in the terminal that runs the installer:
+
+  ```bash
+  gcloud config configurations create kube-agents-install --no-activate
+  gcloud config set account "$(gcloud config get-value account)" --configuration=kube-agents-install
+  export CLOUDSDK_ACTIVE_CONFIG_NAME=kube-agents-install
+  ```
+
+  Then run the installer from that terminal, in any of its forms. `gcloud` reads
+  `CLOUDSDK_ACTIVE_CONFIG_NAME` only in the processes that have it, so the installer's `gcloud`
+  calls use and change `kube-agents-install`, and other terminals keep their project. The new
+  configuration holds your account and nothing else: pass `--gcp-region` if your default
+  configuration sets a region, and copy any other property that you rely on in the same way as
+  the account. Export the same variable before you run `upgrade.sh`, `uninstall.sh` or your own
+  `gcloud` commands for this install, so that they use the same project.
 
 ### Generate-Only Mode (Recommended for Existing Infrastructure)
 
@@ -140,7 +166,7 @@ curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSI
 
 #### What `--generate-only` Does:
 
-1. Probes cluster parameters and writes the complete configuration to `install.env` (if absent; over an existing one it only appends a chat key a chat flag gave, or the `PLATFORM_AGENT_MODE` a `--mode` gave, that the file lacks) and `terraform/examples/full-install/terraform.tfvars`.
+1. Probes cluster parameters and writes the complete configuration to `install.env` (if absent; over an existing one it updates only the keys listed in [The install configuration](scripts/installer/README.md#the-install-configuration-installenv)) and `terraform/examples/full-install/terraform.tfvars`.
 2. Runs the same pre-flight checks a real run does — including the existing-cluster node-pool and NetworkPolicy consent gates, and the refusal for a cluster that cannot be described — without creating or modifying GCP resources. A cluster that needs `--migrate-node-pools`, or one that enforces no NetworkPolicy and was given neither `--enable-network-policy` nor `--accept-no-network-policy`, is refused here, exiting 1 with a `REFUSED_*` status. `install.env` and `terraform.tfvars` are written before these checks run, so a refused run leaves both on disk; what it withholds is the operator handoff and the `GENERATE_ONLY_SUCCESS` report, and the tfvars it leaves behind have not been validated.
 3. Prints the exact step-by-step manual execution recipe:
    - **Out-of-Terraform prerequisites** for existing clusters (CMEK database encryption enablement, node-pool `GKE_METADATA` workload identity update, NetworkPolicy enablement, and, for GitHub only, Cloud KMS key creation for GitHub App private key signing).
@@ -152,12 +178,12 @@ curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSI
    - **Post-apply steps** (managed-OTel collection scope, on a cluster this install created; with Google Chat or Slack on, the commands that print the chat app's setup checklist).
 4. Exits with code `0` and writes `{"status": "GENERATE_ONLY_SUCCESS", ...}` to `/tmp/kube-agents-install-report.json`.
 
-On a GitLab install, the checks in step 2 skip the GitHub organization check. Generate-only never
-creates the GitLab token Secret. On a first install it writes the GitLab keys into `install.env`,
-and over an existing `install.env` it does not change them. After `lifecycle.sh apply`, create the
-Secret, as
+On a GitLab or Bitbucket install, the checks in step 2 skip the GitHub organization check.
+Generate-only never creates the token Secret. On a first install it writes the forge keys into
+`install.env` (for a Bitbucket Cloud access token, `GITOPS_IDENTITY` too), and over an existing
+`install.env` it does not change them. After `lifecycle.sh apply`, create the Secret, as
 [Dry run and generate-only](docs/site/src/content/docs/install/gitlab.md#dry-run-and-generate-only)
-shows.
+shows. The same rules apply to Bitbucket.
 
 ### Non-Interactive & AI Agent Execution Mode
 
@@ -177,7 +203,7 @@ curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSI
 
 A GitOps repository is optional: give no GitOps flags to install without one (what that changes: [GitOps Repository](#what-installsh-automatically-handles) in the interactive list above).
 
-When enabling GitOps pull-request automation with a repository on GitHub, also provide the GitOps repository and GitHub App parameters. For a repository on GitLab, see [GitOps Repository on GitLab](#gitops-repository-on-gitlab), and for one on a GitHub Enterprise Server, see [GitHub Enterprise Server](#github-enterprise-server):
+When enabling GitOps pull-request automation with a repository on GitHub, also provide the GitOps repository and GitHub App parameters. For a repository on GitLab, see [GitOps Repository on GitLab](#gitops-repository-on-gitlab), for one on Bitbucket Cloud or Bitbucket Data Center, see [GitOps Repository on Bitbucket](#gitops-repository-on-bitbucket), and for one on a GitHub Enterprise Server, see [GitHub Enterprise Server](#github-enterprise-server):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSION>/install.sh | bash -s -- \
@@ -193,7 +219,7 @@ curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSI
   --github-pem-path="/path/to/app-private-key.pem"
 ```
 
-_(If the Cloud KMS key was already imported Ahead-Of-Time, `--github-pem-path` can be omitted; see [Token Minter Guide](docs/site/src/content/docs/deploy/token-minter.md). For GitLab or self-managed Gitea GitOps repositories, see [GitLab as the GitOps forge](docs/site/src/content/docs/install/gitlab.md) and [Gitea as the GitOps forge](docs/site/src/content/docs/install/gitea.md).)_
+_(If the Cloud KMS key was already imported Ahead-Of-Time, `--github-pem-path` can be omitted; see [Token Minter Guide](docs/site/src/content/docs/deploy/token-minter.md). For GitLab, Bitbucket or self-managed Gitea GitOps repositories, see [GitLab as the GitOps forge](docs/site/src/content/docs/install/gitlab.md), [Bitbucket as the GitOps forge](docs/site/src/content/docs/install/bitbucket.md) and [Gitea as the GitOps forge](docs/site/src/content/docs/install/gitea.md).)_
 
 `--github-app-id` is the App's number (its settings page, **General**, "App ID"), not its name or slug; the installer refuses anything else, `--dry-run` included. An applying run, or a `--generate-only` handoff, records `GITOPS_ORG`, `GITOPS_REPO` and `GITHUB_APP_ID` in `install.env`, adding the ones the file lacks and replacing any it records with a different value, so `upgrade.sh`, which renders from the file alone, keeps GitOps on. The PEM path is never recorded: once imported, the key lives in Cloud KMS.
 
@@ -294,6 +320,74 @@ Rules for the agent:
   gives the commands. It also has the network, DNS, certificate, token expiry and rotation rules,
   the `install.env` keys, and what the install declares.
 
+#### GitOps Repository on Bitbucket
+
+When the GitOps repository is on Bitbucket Cloud (`bitbucket.org`) or on a Bitbucket Data Center
+instance, use the Bitbucket flags in place of the GitHub App flags. Bitbucket support starts in
+release 0.29.0. Use 0.29.0 or a later release as `<RELEASE_VERSION>`. A Bitbucket install has no
+GitHub App and no token minter. The installer refuses `--github-app-id` and `--github-pem-path` with
+a Bitbucket forge. The Go and Cloud KMS prerequisites of the PEM import do not apply.
+
+Bitbucket Cloud:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSION>/install.sh | bash -s -- \
+  --non-interactive \
+  --gcp-project-id="YOUR_GCP_PROJECT_ID" \
+  --gke-cluster-name="platform-agent-host" \
+  --gcp-region="us-central1" \
+  --model-provider="gemini" \
+  --permission-set="read-only" \
+  --gitops-forge=bitbucket \
+  --gitops-repo="acme/gitops" \
+  --gitops-token-file=<(pass show bitbucket/agent-token | head -n1)
+```
+
+Bitbucket Data Center: use `--gitops-forge=bitbucket-datacenter`, add
+`--gitops-host="bitbucket.example.com"`, and give `--gitops-repo="INFRA/gitops"`.
+
+Rules for the agent:
+
+- Ask the operator which product it is (Bitbucket Cloud or Data Center) and for the repository's
+  path. The operator creates the repository, with one commit on its default branch, before the
+  install. The installer does not create it.
+- `--gitops-repo` is `workspace/repo-slug` on Cloud (the workspace ID is lowercase) and
+  `PROJECTKEY/repo-slug` on Data Center. A Data Center personal repository (`~user/repo`) is not
+  supported. `--gitops-org` is not used.
+- Cloud needs no `--gitops-host`. Data Center needs it: the hostname alone. The instance must serve
+  at the root path on port 443. If it serves under a context path or on another port (for example
+  `:7990`), tell the operator that this release does not support it, and that a reverse proxy at
+  the root on 443 is the way. Do not guess a host.
+- The token, on Cloud: the API token (with scopes) of an Atlassian account that exists only for this
+  install, a workspace access token on Premium, or a repository access token for an install with
+  one repository. On Data Center: a project HTTP access token with Repository write. It is never a
+  person's own token. [Bitbucket as the GitOps forge](docs/site/src/content/docs/install/bitbucket.md#before-you-start)
+  lists the exact scopes.
+- A Cloud workspace, project or repository access token cannot name its own account. Give
+  `--gitops-identity='{<account-uuid>}'`, quoted. If the operator does not know the UUID yet, install
+  without it and follow "Find the identity of an access token" on the
+  [Bitbucket install page](docs/site/src/content/docs/install/bitbucket.md#find-the-identity-of-an-access-token).
+  An API token and a Data Center project token need no identity.
+- Do not ask the operator to paste the token. Do not put the token in a flag value, a variable or
+  the transcript. Either leave out `--gitops-token-file` (the install prints the command that
+  creates the Secret, and the operator runs it), or give it a file or a process substitution, as
+  above. `--gitlab-token-file` is the same flag under its old name.
+- On an install whose `install.env` records another forge with a token (GitLab, or the other
+  Bitbucket product), give the new token with `--gitops-token-file` or name its Secret with
+  `--gitops-token-secret`: the installer refuses to keep the recorded Secret, which holds the old
+  forge's token. A run with no terminal is refused like a non-interactive one. When the recorded
+  Secret is kept and no read token is given, the installer removes its `read-token` key. A switch
+  also drops the recorded repository path, so give `--gitops-repo`. A switch that stops before the
+  new token is stored stays pending in `install.env` (`GITOPS_SWITCH_FROM_FORGE`,
+  `GITOPS_SWITCH_FROM_SECRET`), and the next run needs the same flags.
+- Only for a Data Center instance whose certificate a private CA signed, add
+  `--gitops-ca-file="$HOME/secure/internal-ca.pem"`. The installer stores it in the Secret
+  `bitbucket-forge-ca`. The installer refuses it for Cloud.
+- Bitbucket has no issue tracker. The fleet audits keep their ledger in the report store and post
+  to chat, and they still open pull requests in the GitOps repository. Tell the operator so.
+- After the install, check the connection with `vcs.py identity`. [Bitbucket as the GitOps forge](docs/site/src/content/docs/install/bitbucket.md)
+  gives the commands, the network and certificate rules, and token rotation.
+
 #### AI-Assisted Installation
 
 To hand the install to an AI coding assistant, give it this prompt. It needs no checkout of this
@@ -321,7 +415,8 @@ An agent given that prompt, or reading this file on its own, follows these steps
    `clusters list` shows it), model provider (`gemini`, `vertex_ai`, `anthropic`, `openai`, `openai_compatible`, `sap`, or
    another LiteLLM provider slug),
    where the model credential comes from, and, if the operator wants GitOps pull requests, the
-   forge that holds the GitOps repository (GitHub or GitLab) and its path:
+   forge that holds the GitOps repository (GitHub, GitLab, Bitbucket Cloud or Bitbucket Data
+   Center) and its path:
 
    ```bash
    gcloud config get-value project
@@ -356,10 +451,11 @@ An agent given that prompt, or reading this file on its own, follows these steps
    their credentials from a Secret the operator creates in the agent's namespace and names with
    `--litellm-env-secret` (the SAP service key under `AICORE_SERVICE_KEY`; a slug outside the menu
    also needs `--model-default-name`); the same flag carries an `openai_compatible` gateway's OAuth2
-   client credentials. [Inference gateway](docs/site/src/content/docs/concepts/inference-gateway.md#a-credentials-secret-for-the-gateway)
+   client credentials, and a custom Vertex AI endpoint host (`VERTEXAI_API_BASE`) for `vertex_ai`. [Inference gateway](docs/site/src/content/docs/concepts/inference-gateway.md#a-credentials-secret-for-the-gateway)
    has every setting. For a GitOps repository on
-   GitLab, do not ask the operator to paste the GitLab token. The two safe ways are in
-   [GitOps Repository on GitLab](#gitops-repository-on-gitlab).
+   GitLab or Bitbucket, do not ask the operator to paste the token. The two safe ways are in
+   [GitOps Repository on GitLab](#gitops-repository-on-gitlab) and
+   [GitOps Repository on Bitbucket](#gitops-repository-on-bitbucket).
 
    ```bash
    curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSION>/install.sh | bash -s -- \
@@ -387,7 +483,7 @@ An agent given that prompt, or reading this file on its own, follows these steps
 
 A flag left out does not always take the shipped default. A flag wins over an `install.env` from an
 earlier run, which wins over an exported variable — including an exported API key — which wins over
-`install.defaults.env`. The chat flags and `--mode` are the exception: over an existing `install.env`
+`install.defaults.env`. The chat flags are the exception: over an existing `install.env`
 one that disagrees with the file is refused. See
 [`scripts/installer/README.md`](scripts/installer/README.md#the-install-configuration-installenv).
 
@@ -434,6 +530,8 @@ Before beginning installation, ensure your environment meets the requirements fo
 A cluster you bring yourself, rather than one the installer creates, also needs Workload Identity,
 NetworkPolicy enforcement, and the rest of the site's
 [cluster requirements](docs/site/src/content/docs/install/prerequisites.md#cluster-requirements).
+The site's [prerequisites](docs/site/src/content/docs/install/prerequisites.md) also cover the
+project's `default` VPC network and a second install for the same GitHub App.
 
 ---
 
@@ -518,9 +616,7 @@ KUBE_AGENTS_STATE_BUCKET=auto ./lifecycle.sh apply
   keep the value the file records rather than reverting to a default, so bumping `--image-tag`
   alone changes only the image tag. To change configuration, edit `install.env` (copy
   `install.env.example` and `chmod 600` it if the first install has not written one yet — the
-  example is tracked world-readable and the file it becomes holds your API keys; its
-  `PLATFORM_AGENT_MODE` line stays commented out, so the re-run keeps the mode the install already
-  runs and records it) and re-run, run
+  example is tracked world-readable and the file it becomes holds your API keys) and re-run, run
   the installer with `--menu` (e.g. `./install.sh --menu` or `$HOME/kube-agents/install.sh --menu`)
   where Save & Apply re-applies through the same engine, or edit your
   hand-written tfvars and re-apply.
@@ -534,35 +630,41 @@ KUBE_AGENTS_STATE_BUCKET=auto ./lifecycle.sh apply
   [GitLab as the GitOps forge](docs/site/src/content/docs/install/gitlab.md) shows, so that the token
   never enters `terraform.tfvars` or the Terraform state.
 
+- **GitOps on Bitbucket**: set `gitops_forge = "bitbucket"` (Bitbucket Cloud) or
+  `"bitbucket-datacenter"`, `gitops_repo_path` (`workspace/repo-slug` or `PROJECTKEY/repo-slug`),
+  `gitops_host` for Data Center, `gitops_token_secret_name` (default `bitbucket-forge-token`), and,
+  when needed, `gitops_ca_secret_name` (Data Center behind a private CA) and `gitops_identity` (a
+  Cloud access token). Leave `github_repo` and `enable_github_minter` unset. Create the Secrets in
+  the agent's namespace after the apply, as
+  [Bitbucket as the GitOps forge](docs/site/src/content/docs/install/bitbucket.md) shows.
+
 - **Existing Infrastructure Recommendation**: When installing on pre-existing infrastructure (such as an existing GKE cluster or shared VPC), using `./install.sh --generate-only` (see [Generate-Only Mode](#generate-only-mode-recommended-for-existing-infrastructure)) is recommended to auto-generate `terraform.tfvars`, run pre-apply validation checks, and review prerequisites before applying.
 
 - **Private Container Registry**: If your GKE clusters may only pull from an approved registry, see
   [Private container registry](#private-container-registry) below for the full recipe. Mirroring
   only the `kube-agents` images is not enough on its own: `image_registry` (or `install.sh`'s
   `--registry-prefix`) covers the first-party images this project builds, the two AgentPlugin
-  images among them when their plugins are enabled, and LiteLLM, fluent-bit, the GitHub token
-  minter and Hindsight need `third_party_image_registry` (or
+  images among them when their plugins are enabled, and LiteLLM, fluent-bit, the NATS bus's
+  four images, the GitHub token minter and Hindsight need `third_party_image_registry` (or
   `--third-party-registry-prefix`) as well; cert-manager is separate (see the composition README).
 
-- **Component stack (`--mode`)**: a first `install.sh` install runs `spec.mode: next`, which puts the NATS bus
-  and the A2A gateway in front of the agent; `--mode=today` installs the previous stack, kept as
-  a rollback. A first install that mirrors its third-party images (`--third-party-registry-prefix`)
-  runs `today` unless `--mode=next` is given, because nothing in the install points `next`'s NATS images at the mirror. When
-  neither `--mode` nor `install.env` names a mode, a cluster that already runs kube-agents keeps
-  the mode it runs. With an `install.env` you wrote
-  yourself, `--mode` adds `PLATFORM_AGENT_MODE` to it when it sets none, and is refused when it
-  sets a different one. Terraform takes `platform_agent_mode`,
-  the chart `platformAgent.mode`. To switch a running install, edit `PLATFORM_AGENT_MODE` in
-  `install.env` and re-run `install.sh` or a full `upgrade.sh` (the upgrade guide's
-  [Switching `spec.mode`](docs/site/src/content/docs/install/upgrade.md#switching-specmode));
-  [`scripts/installer/README.md`](scripts/installer/README.md) has the rules for the key. Before
-  switching an install whose Slack is on and Google Chat off to `next` (the A2A gateway then
-  takes Slack), check three Slack keys: `SLACK_ALLOWED_USERS` holds member IDs such as
-  `U0123ABCD`, not emails, which match nobody; `SLACK_HOME_CHANNEL`, if set, is a channel ID
-  (`C...` or `G...`), not a DM or a user; `SLACK_BOT_TOKEN` is one workspace's token, not a
-  comma-separated list, with no comma or space left in it. Both front doors refuse a `next` apply that fails any of them. On
-  `today` the allowlist never matched emails either: the Hermes Slack platform compares each
-  sender's member ID exactly, so an email there has never admitted anyone.
+- **The A2A stack**: every install runs it. The operator renders the NATS bus, the A2A gateway,
+  the auth callout, the capability verifier, the A2A console, the MCP server, the profile
+  dispatcher and the `hermes-bridge` container in front of the agent, whatever the
+  `PlatformAgent`'s deprecated `spec.mode` says
+  ([the upgrade guide](docs/site/src/content/docs/install/upgrade.md#moving-to-the-a2a-stack)
+  covers an install made before the stack was unconditional). An install that mirrors its
+  third-party images (`--third-party-registry-prefix`) pulls the bus's four images from the
+  mirror too: the chart renders them from `a2aBus.images` under
+  `global.thirdPartyImageRegistry`, as it does fluent-bit. A `PLATFORM_AGENT_MODE` line left in
+  `install.env` is read and ignored, with one notice.
+  The A2A gateway takes Slack, with or without Google Chat, so before applying an install whose
+  Slack is on check three Slack keys: `SLACK_ALLOWED_USERS` holds member IDs such as `U0123ABCD`, not emails, which match
+  nobody; `SLACK_HOME_CHANNEL`, if set, is a channel ID (`C...` or `G...`), not a DM or a user;
+  `SLACK_BOT_TOKEN` is one workspace's token, not a comma-separated list, with no comma or space
+  left in it. Both front doors refuse an apply that fails any of them. The Hermes Slack platform
+  never matched emails either: it compares each sender's member ID exactly, so an email there has
+  never admitted anyone.
 
 - **Dry-run check**: To preview actions without modifying cloud infrastructure:
   ```bash
@@ -639,59 +741,33 @@ If you enabled Google Chat or Slack during the install, perform the following re
 ##### 1. Google Chat Configuration (`GOOGLE_CHAT_ENABLED=true`)
 
 1. **Configure the Google Chat API endpoint in GCP Console**:
-   - Open the Google Chat API configuration page: `https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=<PROJECT_ID>`
+   - Open the Google Chat API configuration page: `https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=<CHAT_PROJECT_ID>` (where `<CHAT_PROJECT_ID>` is `<PROJECT_ID>` unless `--chat-project-id` / `CHAT_PROJECT_ID` was set to a separate project; when `--chat-manage-project=false` was used, first have the Chat project administrator run the `gcloud` commands printed by the installer)
    - Set the **App name** to `GKE Platform Agent Bot`.
    - Optionally set an **Avatar URL** pointing at an image you host.
    - Under **Connection settings**, select **Cloud Pub/Sub** and enter the Cloud Pub/Sub topic created during provisioning:
      ```text
-     projects/<PROJECT_ID>/topics/<CHAT_TOPIC_NAME>
+     projects/<CHAT_PROJECT_ID>/topics/<CHAT_TOPIC_NAME>
      ```
    - Under **Visibility**, select **Specific people and groups in your domain** and enter your email address (`ALLOWED_USERS`).
 2. **Send a Test Direct Message**:
    - Send a DM to the bot in Google Chat with the message `"Hi Platform Agent"`.
-   - If you left `GOOGLE_CHAT_HOME_CHANNEL` empty and this is the install's first chat message on either platform, it makes its space the home channel, where scheduled reports post. To send them to a team space instead, send the first message there, or run `/sethome` there afterwards.
-   - Under `spec.mode: next` neither the first message nor `/sethome` sets it: the A2A gateway posts alerts and reports only to `GOOGLE_CHAT_HOME_CHANNEL`, a space name (`spaces/<id>`), and while it is empty refuses and keeps them (up to fifty, for thirty days) for one digest into the space once it is set; with Slack enabled too, they go to the Slack Hermes platform, which delivers them only if Slack has a home channel. The installer warns before it applies with it empty (and `install.sh`'s setup interview asks you to confirm), and the PlatformAgent carries the `HomeChannelUnset` condition until it is set. A value that is not a space name turns the gateway's notify route off, so card reports back to their conversation stop too.
-3. **Approve Pairing Code (Optional / First-time setup)**:
-   - If pairing mode is enabled, approve the pairing code displayed in the gateway logs:
-     ```bash
-     kubectl exec -it deploy/platform-agent-gateway -n kubeagents-system -- hermes pairing approve google_chat <PAIRING_CODE>
-     ```
-   - The A2A gateway under `spec.mode: next` has no pairing: it answers the addresses in `ALLOWED_USERS`, or everyone the app is visible to when that is empty.
-   - Re-display these instructions at any time from the repository root. When `install.env` records `PLATFORM_AGENT_MODE=next`, it prints the A2A gateway's checklist instead. This script takes the mode from `install.env` alone, while the checklist `install.sh` prints after an apply (at the end of a run, and after Save & Apply in `--menu`) follows the mode it expects the PlatformAgent to be on after the apply, which can differ from the key when `spec.mode` was set by hand:
+   - Neither this DM nor `/sethome` sets the home channel: the A2A gateway posts Google Chat's alerts and reports only to `GOOGLE_CHAT_HOME_CHANNEL`, a space name (`spaces/<id>`), or, with that empty, to the named space where the app is first mentioned top-level. The agent sends home posts to each platform that has a home channel, including one the gateway learned. With none, every enabled platform's gateway route refuses them and keeps them (up to fifty, for thirty days) for one digest once its channel is set. The installer warns before it applies with it empty (and `install.sh`'s setup interview asks you to confirm), and the PlatformAgent carries the `HomeChannelUnset` condition until it is set. A value that is not a space name turns the gateway's notify route off, so card reports back to their conversation stop too.
+3. **Who is answered**:
+   - The A2A gateway has no pairing: it answers the addresses in `ALLOWED_USERS`, or everyone the app is visible to when that is empty.
+   - Re-display these instructions at any time from the repository root; the script prints the A2A gateway's checklist:
      ```bash
      ./scripts/installer/print_instructions_gchat.sh
      ```
 
 ##### 2. Slack Configuration (`SLACK_ENABLED=true`)
 
-[Slack app setup](docs/site/src/content/docs/install/slack-app.md) covers creating the app, its tokens, the allowlist and how to verify, for both `spec.mode` values. Under `spec.mode: next`, unless Google Chat is also enabled (Google Chat then holds the A2A gateway and Slack stays on the Hermes listener, so the steps below apply), the A2A gateway holds Slack and needs a different app manifest from the one below; follow that page instead of steps 1, 3, 4 and 5 here, and skip step 2's home-channel bullet: under `next` the home channel is `SLACK_HOME_CHANNEL`, a channel ID, or, under `homeChannelPolicy` auto (the default), the channel of the first top-level mention of the agent; that page's home-channel section says how to set it.
+[Slack app setup](docs/site/src/content/docs/install/slack-app.md) covers creating the app, its tokens, the allowlist, the home channel and how to verify. The A2A gateway holds Slack, with or without Google Chat.
 
-1. **Verify Slack App Settings**:
-   - Ensure **Socket Mode** is enabled in your Slack App console.
-   - Verify that your Bot Token (`SLACK_BOT_TOKEN`) holds every bot scope in the manifest `hermes slack manifest` emits (step 4 below). At the Hermes tag in [`tags.env`](tags.env) that list is `app_mentions:read`, `assistant:write`, `channels:history`, `channels:read`, `chat:write`, `commands`, `files:read`, `files:write`, `groups:history`, `groups:read`, `im:history`, `im:read`, `im:write`, `mpim:history`, `mpim:read`, `reactions:read`, `reactions:write`, `users:read`. Regenerate it from the command rather than editing this line: `reactions:write` is added by [`deploy/docker/patches/apply_slack_reactions_scope.py`](deploy/docker/patches/apply_slack_reactions_scope.py) rather than by Hermes, and `--no-assistant` drops `assistant:write`. If the app does not exist yet, create it from that manifest (**Create New App → From a manifest**) instead of ticking scopes by hand; the command reads nothing from Slack, so it runs on an install where Slack is not configured. The manifest names the app and its bot user "Hermes" (`display_information.name` and `features.bot_user.display_name`) and sets its description: generate it with `--name <your app name>` and `--description <text>`, or the paste renames the app.
-   - The `*:history` scopes are the ones a hand-built app most often lacks. `im:read` grants the conversation metadata; the text of a DM arrives on `message.im`, which needs `im:history`, and `groups:history` and `mpim:history` do the same for private and group channels. A bot without them connects normally and is never sent the message; the only symptom is a DM that goes unanswered.
-   - `files:write` is the one that is easy to miss, because omitting it looks like nothing is wrong. A card whose answer is text is delivered normally; a card that produces a **file** has its upload rejected with `missing_scope`, which the artifact delivery path catches and logs as a warning. The user is told the task completed and never sees the artifact. Add the scope and reinstall the app.
-   - `reactions:write` fails more quietly still. The agent adds a reaction for the kind of ask when it picks the work up, ⏸️ while work waits on you, and ❌ on failure (with `KAGE_SLACK_UX=false` it puts 👀 on a message when it picks the work up and adds ✅ or ❌ beside it when the turn ends); without the scope Slack rejects each of those with `missing_scope`, the adapter logs it at debug and carries on, and the answer still arrives. The only symptom is that no reaction ever appears. Add the scope and reinstall.
-2. **Test Bot Connection**:
+1. **Test Bot Connection**:
    - Nothing connects as the app until the install has applied its tokens, so before then the bot does not answer. That is expected, not a broken app.
    - Invite the bot to a channel or send a direct message: `"Hi Platform Agent"`.
-   - If you left `SLACK_HOME_CHANNEL` empty and this is the install's first chat message on either platform, it makes its channel or DM the home channel, where scheduled audits post (step 5).
-3. **Approve Pairing Code (Optional / First-time setup)**:
-   - Only if you set the Hermes Slack DM policy to `pairing` yourself: a kube-agents install gates Slack with the allowlist instead, and the A2A gateway under `spec.mode: next` has no pairing. A member the policy does not know gets a one-time code; approve it from the gateway logs:
-     ```bash
-     kubectl exec -it deploy/platform-agent-gateway -n kubeagents-system -- hermes pairing approve slack <PAIRING_CODE>
-     ```
-4. **Register the Native Slash Commands (Optional)**:
-   - Slack routes a leading-slash message to the app's slash handler only if that slash is registered on the app. Generate the manifest:
-     ```bash
-     kubectl exec deploy/platform-agent-gateway -n kubeagents-system -- hermes slack manifest
-     ```
-   - Paste the JSON into the Slack App Console (**Features → App Manifest → Edit**), save, and reinstall when Slack prompts. That manifest replaces the whole app definition, its "Hermes" name included — to keep an app you have already configured, add `--slashes-only` and merge the printed array into the existing `features.slash_commands`.
-   - This adds Slack's autocomplete, not the behaviour: a typed `/hermes <subcommand>` works either way, because the Planning Agent's `legacy_slash_commands` plugin unwraps it before the Hermes gateway resolves the command. (Under `next` this step is skipped; what a typed `@bot /sethome` gets there is on the [ChatOps page](docs/site/src/content/docs/concepts/chatops.md).)
-5. **Set or Move the Home Channel (if you left `SLACK_HOME_CHANNEL` empty)**:
-   - If step 2's message was the install's first chat message, it set the home channel to the channel or DM it came from. If Google Chat received the first message instead, Slack has none, and scheduled audits have nowhere to post on Slack. Either way, run `/sethome` (or `/hermes sethome`) from the Slack channel you want. It takes effect immediately and persists across restarts. Under `spec.mode: next` with Slack on the gateway, neither command sets it: pick the channel on the app's Home tab instead.
 
-- Re-display these instructions at any time from the repository root. When `install.env` records `PLATFORM_AGENT_MODE=next` and Google Chat is off, it prints the A2A gateway's checklist from the [Slack app setup](docs/site/src/content/docs/install/slack-app.md) page instead. As for Google Chat, this script takes the mode from `install.env` alone, while the checklist `install.sh` prints after an apply follows the mode it expects after it:
+- Re-display these instructions at any time from the repository root; the script prints the A2A gateway's checklist from the [Slack app setup](docs/site/src/content/docs/install/slack-app.md) page:
   ```bash
   ./scripts/installer/print_instructions_slack.sh
   ```
@@ -699,7 +775,7 @@ If you enabled Google Chat or Slack during the install, perform the following re
 #### Step 6: Talk to the Agent With No Chat Platform
 
 Both chat integrations are opt-in and off by default, so an install that enabled neither reaches
-the agent over `kubectl exec`; under `spec.mode: next` the PlatformAgent carries the `NoChatPlatform`
+the agent over `kubectl exec`; the PlatformAgent carries the `NoChatPlatform`
 condition, which says where the agent's findings go instead. `install.sh` prints these two commands when you choose "None" at the
 chat prompt and again when it finishes, with the cluster, region, project and namespace already
 filled in:
@@ -718,8 +794,8 @@ kubectl exec -it deployment/platform-agent-gateway -n kubeagents-system -c platf
   front door, which is where a chat message would have landed. See the site's
   [ChatOps](docs/site/src/content/docs/concepts/chatops.md) for the difference and for what a
   chat-less install does not exercise.
-- `kubectl port-forward` is not an alternative here: the agent runs sandboxed under gVisor by
-  default and the forward cannot see into the sandbox. `kubectl exec` enters it.
+- If you also isolate `<agent>-gateway` itself via `deployment.availability.runtimeClassName: gvisor`,
+  `kubectl port-forward` cannot see into the sandbox; use `kubectl exec` instead.
 
 To add a chat platform later, edit `install.env` and re-run `./install.sh`, then follow Step 5:
 
@@ -759,7 +835,7 @@ The agent can use a GitOps repository on a GitHub Enterprise Server instance: a 
 
     The first command prints the instance's address. The second prints `200`, or `401` on an instance in private mode, which asks for a credential even here; both mean that the cluster reaches the instance and trusts its certificate. A curl error (no route, a DNS failure, or a certificate error) means that the path is not ready: fix the route, the firewall rule or the DNS zone, and run the check again. Until it passes, the agent's calls to the instance fail. For an instance whose certificate a public CA signed, drop `--cacert /tmp/ca.crt` and the `< /path/to/ca.pem`.
 
-- **The GitHub App, on the instance.** An App belongs to one GitHub host, so create it on the GitHub Enterprise Server, not on github.com, as an App that the organization owns (the organization's **Settings → Developer settings → GitHub Apps → New GitHub App** on the instance). Give it the repository permissions `Contents: Read & write`, `Pull requests: Read & write` and `Issues: Read & write`. It needs no webhook: clear "Active" under Webhook. Install it on the organization that owns the GitOps repository, and give the installation access to the GitOps repository and to each repository that the agent reads as context ("All repositories", or "Only select repositories" with those repositories). The repository must be owned by an organization, and it must exist before the install: the installer does not create it. Record the App ID, and download the App's private key (a `.pem` file).
+- **The GitHub App, on the instance.** An App belongs to one GitHub host, so create it on the GitHub Enterprise Server, not on github.com, as an App that the organization owns (the organization's **Settings → Developer settings → GitHub Apps → New GitHub App** on the instance). Give it the repository permissions `Contents: Read & write`, `Pull requests: Read & write` and `Issues: Read & write`. It needs no webhook: clear "Active" under Webhook. Install it on the organization that owns the GitOps repository, and give the installation access to the GitOps repository, to each managed repository and to each repository that the agent reads as context ("All repositories", or "Only select repositories" with those repositories). The repository must be owned by an organization, and it must exist before the install: the installer does not create it. Record the App ID, and download the App's private key (a `.pem` file).
 - **The CA file.** Only when a private CA signed the instance's certificate: a regular PEM file with the root CA, and also the intermediate CAs if the server does not send them. It holds certificates only, no private key. Do not use `/dev/stdin` or a process substitution for it.
 - **The tools.** The tools of Method 0 (`install.sh` also checks for the GitHub CLI, `gh`, and installs it when it is missing, but does not use it for the instance), and `go` 1.21 or later for the key import (`install.sh` offers to install it). The Terraform + Helm method does not need `gh`.
 - **The release.** Use a release whose `install.sh --help` describes `--gitops-host` for a GitHub Enterprise Server.
@@ -877,7 +953,7 @@ The composition declares the github forge at `gitops_host` in `spec.integration.
 3. **Apply** from `terraform/examples/full-install` with `KUBE_AGENTS_STATE_BUCKET=auto ./lifecycle.sh apply`. `lifecycle.sh` adopts a key ring and key that already exist; a bare `terraform apply` does not. On a new cluster, create the CA Secret after the apply, and restart the minter: `kubectl rollout restart deployment/github-token-minter -n kubeagents-system`.
 4. **Check the install** as above. To upgrade, move the checkout to the new release, apply `charts/kube-agents/crds/`, and apply again. To remove it, run `KUBE_AGENTS_STATE_BUCKET=auto ./lifecycle.sh destroy`.
 
-With Helm alone (no Terraform), put the forge in `platformAgent.integration.forges` and `repositories` in your values file (`provider: github`, `host`, `namespace`, and `caBundleRef`), with `githubMinter.enabled`, `githubMinter.org`, `githubMinter.repo` and `githubMinter.appId`, and provision the minter's Google Cloud resources with the [`github-minter`](terraform/modules/github-minter) module. The manual kustomize path (`make deploy-github`, Method 2) does not set the minter's API URL or CA.
+With Helm alone (no Terraform), put the forge in `platformAgent.integration.forges` and `repositories` in your values file (`provider: github`, `host`, `namespace`, and `caBundleRef`), with `githubMinter.enabled`, `githubMinter.org`, `githubMinter.repo` and `githubMinter.appId`, and provision the minter's Google Cloud resources with the [`github-minter`](terraform/modules/github-minter) module. [Path 3: Helm with no installer](docs/site/src/content/docs/deploy/token-minter.md#path-3-helm-with-no-installer) in the token minter guide lists each item in order. The manual kustomize path (`make deploy-github`, Method 2) does not set the minter's API URL or CA.
 
 How the broker and the minter use the instance, and what is not supported (a port other than 443, a renamed repository, github.com and an instance in one install): see the [token minter guide](docs/site/src/content/docs/deploy/token-minter.md#github-enterprise-server) and the [PlatformAgent CRD reference](docs/site/src/content/docs/operator/platformagent-crd.md).
 
@@ -893,26 +969,22 @@ keypair it needs is minted for you by `install.sh`, by the Terraform composition
 `upgrade.sh` on an install that predates it, so there is no key ceremony; on Method 2 you mint it
 yourself in [Step 2](#step-2-create-api-key--access-secrets).
 
-The one thing left to choose is the container runtime. `gvisor` puts a user-space kernel under the
-sandbox pod and needs a GKE Sandbox node pool; on Standard clusters `enable_gvisor_node_pool = true`
-builds one, and Autopilot ships the `gvisor` RuntimeClass with no pool to manage. Leave it empty to
-run on the node's standard runtime.
+The container runtime defaults to `gvisor` for the shell sandbox (`<agent>-shell`), `AgentProfile`
+workers, and A2A session pods, putting a user-space kernel between model-authored code and the node
+kernel. Autopilot ships the `gvisor` RuntimeClass natively with no pool to manage; on Standard
+clusters `enable_gvisor_node_pool = true` provisions a GKE Sandbox node pool. To opt out and run on
+the node's standard runtime, set `agent_runtime_class = ""` in `terraform.tfvars` (with
+`enable_gvisor_node_pool = false`) or pass
+`--set platformAgent.harness.experimental.shellSandbox.runtimeClassName=""` to Helm.
 
-Set it on a new install by adding this to `terraform.tfvars` before the first apply
-([Method 1](#method-1-the-install-engine--terraform--helm), Step 3).
+To enable it on a Standard cluster with bare Terraform ([Method 1](#method-1-the-install-engine--terraform--helm), Step 3):
 
 ```hcl
 cluster_mode            = "standard" # omit both lines on Autopilot, which
-enable_gvisor_node_pool = true       # provides the gvisor RuntimeClass natively
-
-extra_helm_values = {
-  platformAgent = { harness = { experimental = { shellSandbox = {
-    runtimeClassName = "gvisor"
-  } } } }
-}
+enable_gvisor_node_pool = true       # defaults to gvisor natively
 ```
 
-Or on an existing one:
+Or on an existing Helm release:
 
 ```bash
 helm upgrade kube-agents ./charts/kube-agents \
@@ -923,12 +995,13 @@ helm upgrade kube-agents ./charts/kube-agents \
 
 Confirm it took: `kubectl get pod platform-agent-shell-0 -n kubeagents-system -o jsonpath='{.spec.runtimeClassName}'`.
 
-On an install that came from `install.sh`, set `ENABLE_GVISOR=true` in `install.env` instead. A
-first install writes it as true, but a file without the key reads as false to `upgrade.sh`, and a
-re-run with `--enable-gvisor=true` does not record it. The next `upgrade.sh` or
-`install.sh` run regenerates `terraform.tfvars` from `install.env` and writes
-`agent_runtime_class = "gvisor"` from that key, plus the sandbox node pool on Standard, so a value
-set only on the Helm release or only in `terraform.tfvars` is reverted.
+On an install that came from `install.sh`, set `ENABLE_GVISOR=true` (or `false` to opt out) in
+`install.env` instead. A first install writes it as true; a file without the key is read from the
+live install (the Terraform state, then the node pools), and a re-run with `--enable-gvisor=true`
+does not record it. The next `upgrade.sh` or `install.sh` run regenerates `terraform.tfvars` from
+`install.env` and writes `agent_runtime_class = "gvisor"` from that key (rendered onto
+`platformAgent.harness.experimental.shellSandbox.runtimeClassName`), plus the sandbox node pool on
+Standard, so a value set only on the Helm release or only in `terraform.tfvars` is reverted.
 
 Installing the chart directly with `helm install` gives you a sandbox the agent cannot log into: the
 chart cannot generate an `authorized_keys`-form public key, so `platform-agent-shell-authorized-keys`
@@ -952,21 +1025,24 @@ The Kubernetes Operator requires `cert-manager` (version `1.13.0+`) to generate 
   ```bash
   helm repo add jetstack https://charts.jetstack.io
   helm repo update
-  helm install cert-manager jetstack/cert-manager \
+  helm install cert-manager jetstack/cert-manager --version v1.21.3 \
     --namespace cert-manager \
     --create-namespace \
-    --set installCRDs=true
+    --set crds.enabled=true
   ```
 
+  `crds.enabled` is the key in chart 1.15 and later. If you pin a chart below 1.15, set `installCRDs=true` instead: those charts ignore `crds.enabled` and install no CRDs.
+
 - **GKE Autopilot Cluster (Leader Election Workaround)**:
-  GKE Autopilot restricts coordination Leases in `kube-system`. Disable leader election during install:
+  GKE Autopilot restricts coordination Leases in `kube-system`. Move the leader-election Leases to the `cert-manager` namespace during install:
   ```bash
-  helm install cert-manager jetstack/cert-manager \
+  helm repo add jetstack https://charts.jetstack.io
+  helm repo update
+  helm install cert-manager jetstack/cert-manager --version v1.21.3 \
     --namespace cert-manager \
     --create-namespace \
-    --set installCRDs=true \
-    --set controller.leaderElection.enabled=false \
-    --set cainjector.leaderElection.enabled=false
+    --set crds.enabled=true \
+    --set global.leaderElection.namespace=cert-manager
   ```
 
 ### Step 2: Create API Key & Access Secrets
@@ -1092,7 +1168,7 @@ AGENT_NAME="$(kubectl get platformagents -n kubeagents-system -o jsonpath='{.ite
   kubectl rollout restart deployment/"${AGENT_NAME}-gateway" statefulset/"${AGENT_NAME}-shell" -n kubeagents-system
 ```
 
-Vertex AI needs no entry here: `MODEL_PROVIDER=vertex` authenticates with Workload Identity
+Vertex AI needs no entry here: `MODEL_PROVIDER=vertex_ai` authenticates with Workload Identity
 (see [Inference gateway](docs/site/src/content/docs/concepts/inference-gateway.md#vertex-ai-and-model-garden)).
 
 ### Step 3: Build & Push the Operator Image
@@ -1113,7 +1189,10 @@ make docker-push IMG=$IMG
 
 ### Step 4: Deploy the Operator & CRDs
 
-Install the Custom Resource Definitions (CRDs) and deploy the controller manager deployment:
+Install the Custom Resource Definitions (CRDs) and deploy the controller manager deployment.
+`make deploy` applies `config/default` and then `config/profiles`, which creates the profile
+namespace (`kubeagents-system-profiles`, where profile workers run) with the
+operator's namespaced Role and its RoleBinding in it; `make undeploy` deletes that namespace too:
 
 ```bash
 make install
@@ -1131,15 +1210,19 @@ at nothing and the policies silently inert:
 kubectl apply -f config/admission/agent-rbac-policy.yaml
 kubectl apply -f config/admission/a2a-gateway-pod-policy.yaml
 kubectl apply -f config/admission/a2a-dispatcher-job-policy.yaml
+kubectl apply -f config/admission/agentschedule-builtin-policy.yaml
 ```
 
 [Method 1](#method-1-the-install-engine--terraform--helm) gets these from the chart and needs no
-such step. Skipping it here leaves agent RBAC without its admission backstop, and leaves the
-pods the A2A gateway creates under `spec.mode: next` free to run as any ServiceAccount in the
+such step. On a manual Method 2 upgrade (or a shared cluster with multiple installs), re-apply
+`config/admission/a2a-gateway-pod-policy.yaml` **before** rolling the operator or setting
+`shellSandbox.runtimeClassName: gvisor` so the cluster-singleton policy admits gVisor A2A session
+pods. Skipping it here leaves agent RBAC without its admission backstop, and leaves the
+pods the A2A gateway creates free to run as any ServiceAccount in the
 namespace. The operator on this path does not get the chart's `A2A_GATEWAY_POD_POLICY` signal, so
 an operator feature that needs the second policy stays off. Likewise `A2A_DISPATCHER_JOB_POLICY`:
 without it the operator runs no dispatcher Job mode, and unattended profile tasks have no worker
-and are refused at admission (`no-worker`); set it on the operator only once the third policy is applied. With it set, under `mode: next` with the dispatcher running (`A2A_DISPATCHER_IMAGE`), the `PlatformAgent`'s `DispatcherJobMode` condition says whether Job mode is on, and why not. Read each file's header for what the
+and are refused at admission (`no-worker`), as are confirmed changes (`change-needs-job`); set it on the operator only once the third policy is applied. With it set, with the dispatcher running (the default; `A2A_PROFILE_DISPATCHER=false` switches it off), the `PlatformAgent`'s `DispatcherJobMode` condition says whether Job mode is on, and why not. Read each file's header for what the
 policies do and do not enforce — notably, the agent-RBAC policies cannot check the rules of a role
 that a binding merely _references_.
 
@@ -1151,7 +1234,7 @@ injects into every agent pod — so nothing else sets them:
 ```bash
 kubectl set env deployment/kubeagents-controller-manager -n kubeagents-system \
   PLATFORM_AGENT_IMAGE=registry.example.com/kube-agents/platform-agent:latest \
-  FLUENT_BIT_IMAGE=registry.example.com/kube-agents/fluent-bit:5.1.2
+  FLUENT_BIT_IMAGE=registry.example.com/kube-agents/fluent-bit:5.1.5
 ```
 
 The Helm chart does this for you when a registry prefix
@@ -1195,7 +1278,9 @@ spec:
 The
 [PlatformAgent CRD reference](docs/site/src/content/docs/operator/platformagent-crd.md#specintegration)
 describes the fields, and [GitLab as the GitOps forge](docs/site/src/content/docs/install/gitlab.md)
-describes the token.
+describes the token. A Bitbucket forge is declared the same way, with `provider: bitbucket` or
+`provider: bitbucket-datacenter`: see the chart example in
+[Bitbucket as the GitOps forge](docs/site/src/content/docs/install/bitbucket.md#the-chart).
 
 `make deploy-github` renders the minter's Kubernetes half and imports nothing, so on this path the GitHub App and the Cloud KMS asymmetric signing key — the latter already holding the imported private key — must exist beforehand (see the [upstream guide](https://github.com/abcxyz/github-token-minter#readme) and [Token minter guide](docs/site/src/content/docs/deploy/token-minter.md)). `install.sh --github-pem-path` performs that import for you; this path has no equivalent.
 
@@ -1206,7 +1291,7 @@ describes the token.
 ```bash
 # Deploy LiteLLM Gateway
 export MODEL_PROVIDER=gemini
-export MODEL_DEFAULT_NAME=gemini-3.5-flash
+export MODEL_DEFAULT_NAME=gemini-3.8-flash
 # For MODEL_PROVIDER=vertex_ai also export PROJECT_ID, LITELLM_KSA_NAME,
 # LITELLM_GSA_NAME, VERTEX_PROJECT_ID, and VERTEX_LOCATION — the vertex overlay
 # renders the gateway's Workload Identity ServiceAccount from them.
@@ -1253,7 +1338,8 @@ absent the operator uses `platform-agent-secrets` / `API_SERVER_KEY` as an optio
 the gateway starts even before that entry exists. This step is for a first install. On an existing
 install keep the CR you have: the webhook admits one per cluster ("only one PlatformAgent is
 allowed per cluster"), so re-applying under a new name is refused, and the upgrade note in Step 2
-derives its names from whichever CR exists.
+derives its names from whichever CR exists. The webhook also admits the CR in the operator's
+namespace only (`kubeagents-system` here), where the operator's write Role is bound.
 
 ```bash
 sed -e 's/^  name: platformagent$/  name: platform-agent/' \
@@ -1312,11 +1398,11 @@ kubectl get pods -n kubeagents-system
 `Ready` means the gateway, the shell sandbox and the credential broker are all up. A first boot can
 take over fifteen minutes. The site's quickstart
 [Verify step](docs/site/src/content/docs/install/quickstart-gke.mdx) says what each pod is,
-which startup errors to ignore, and how to check that Slack connected. On a `next` install, which
-is what a first install runs unless `--mode=today` was passed or its third-party images are mirrored, `Ready` also waits for the NATS bus, the auth callout, the bus provisioning Job's
-first run and, with a chat backend, the A2A gateway; run the quickstart's "Verify a
-`spec.mode: next` install" checks as well, for those, the verifier and console it does not wait
-on, the conditions, and the Slack check that applies under `next`. If a pod stays unready, see
+which startup errors to ignore, and how to check that Slack connected. `Ready` also waits for
+the NATS bus, the auth callout, the bus provisioning Job's first run and, with a chat backend,
+the A2A gateway; run the quickstart's "Verify the A2A stack" checks as well, for those, the
+verifier and console it does not wait on, the conditions, and the Slack check that applies on
+the gateway. If a pod stays unready, see
 [Troubleshooting & Common FAQ](#troubleshooting--common-faq). Once `Ready` holds, check the install by
 talking to it: the site's [First prompts](docs/site/src/content/docs/install/first-prompts.md) page
 gives the first message to send and what a healthy answer looks like.
@@ -1328,12 +1414,21 @@ and ranks the findings. The ranked report is posted once, into the thread of the
 someone sends the bot in Google Chat or Slack
 ([Step 5](#step-5-enable-google-chat--slack-integrations-manual-required-steps)), after the report
 is ready. A `kubectl exec` session ([Step 6](#step-6-talk-to-the-agent-with-no-chat-platform)) does
-not receive it; with no chat platform enabled, read it from the sandbox once it is written. After
+not receive it; with no chat platform enabled, read it from the sandbox once it is written, within
+a day: when nobody has written to the agent in chat a day after the sweep, the report is filed as an
+issue labelled `agent:onboarding` instead, in the GitOps repository when it is on GitHub or else in
+the install's one managed GitHub repository (a week after the sweep, a report that could not be
+filed is retired in favour of the scheduled audits), as
+[the onboarding design](docs/designs/oobe.md#3-onboarding-before-the-fold-for-reference) describes. After
 a delivery run the file is renamed `INVENTORY.delivered.md`.
 
 ```bash
 kubectl exec platform-agent-shell-0 -n kubeagents-system -c shell -- cat /opt/data/INVENTORY.md
 ```
+
+Or ask the agent — in the [no-chat-platform session](#step-6-talk-to-the-agent-with-no-chat-platform), or in chat once a platform is on: `what did onboarding
+find?` reads the same report back through the Platform Agent, `show me the full inventory` reads
+the sweep's complete findings, and `was the first-run report delivered?` says where it went.
 
 To see how far onboarding has got:
 
@@ -1344,7 +1439,7 @@ kubectl exec deploy/platform-agent-gateway -n kubeagents-system -c platform-agen
 
 `.bootstrap_scan_filed` means the scan's task has been filed. `.bootstrap_completed` means a
 delivery run has claimed the report; it is written before the chat post, so it does not prove the
-post arrived, and the report is not sent again. Under `spec.mode: next` a claim can be released and tried
+post arrived, and the report is not sent again. A claim can be released and tried
 again later, five attempts in all (the plugin README's Rule 5 says when);
 `/opt/data/.bootstrap_conversation_attempts.json` says why the report has not gone yet. `ls` reports the one that does not exist yet.
 The site's [first-run onboarding](docs/site/src/content/docs/concepts/chatops.md#first-run-onboarding)
@@ -1364,7 +1459,8 @@ kubectl exec deploy/platform-agent-gateway -n kubeagents-system -c platform-agen
 ```
 
 Each audit's report is a ledger issue in the GitOps repository, and its fixes are pull requests
-there, so those two need a GitOps repository, on GitHub or on GitLab. With no GitOps repository
+there, so those two need a GitOps repository, on GitHub or on GitLab. On Bitbucket, which has no
+issue tracker, the ledger stays in the report store and the fixes are pull requests. With no GitOps repository
 registered, the audits still run: each keeps its findings in the report store on the agent's
 volume, and a run that changed something posts a summary to chat that says no GitOps repository is connected.
 A run whose repository the broker cannot reach, or a run on an install with several managed
@@ -1474,7 +1570,7 @@ make uninstall
 
 ### 3. GKE Autopilot Pod Pending on Lease Resources
 
-- Check if your deployment is stuck waiting for leader election Leases in `kube-system`. Disable leader election arguments `--leader-elect=false` when deploying controllers to GKE Autopilot clusters.
+- Check if your deployment is stuck waiting for leader election Leases in `kube-system`. GKE Autopilot denies Lease writes there. Move the Leases to the controller's own namespace (for cert-manager, `--set global.leaderElection.namespace=cert-manager`, as in [Step 1](#step-1-install-cert-manager)). If a controller cannot move them, disable leader election with `--leader-elect=false`.
 
 ### 4. Agent Pod Crashlooping, or CLIs Reporting `credential proxy unavailable`
 
@@ -1488,29 +1584,20 @@ make uninstall
 
 When a Slack bot connects or is online in your workspace but never replies to messages, DMs, or mentions, verify each of the following:
 
-- **Socket Mode, Scopes, and Events:** Ensure Socket Mode is enabled in your Slack App console (**Settings → Socket Mode**) and the app-level token (`SLACK_APP_TOKEN`, prefixed with `xapp-`) carries `connections:write`. Bot tokens (`SLACK_BOT_TOKEN`, prefixed with `xoxb-`) must hold every required scope and Event Subscriptions (`app_mention`, `message.*`) must be enabled.
+- **Socket Mode, Scopes, and Events:** Ensure Socket Mode is enabled in your Slack App console (**Settings → Socket Mode**) and the app-level token (`SLACK_APP_TOKEN`, prefixed with `xapp-`) carries `connections:write`. Bot tokens (`SLACK_BOT_TOKEN`, prefixed with `xoxb-`) must hold every required scope, and the `message.*` Event Subscriptions (`message.im`, `message.channels`, `message.groups`, `message.mpim`) must be enabled. The gateway finds a mention in the message text, so the `app_mention` event is not needed.
   - The `*:history` scopes (`im:history`, `channels:history`, `groups:history`, `mpim:history`) are the most common cause of silent failures: without them, Socket Mode connects successfully, but Slack never forwards message contents to the bot.
-  - Omitting `files:write` drops report artifact uploads quietly (logged as a warning).
+  - `files:write` is not needed: the gateway's manifest does not have it, and the gateway uploads no file. An app made from the `hermes slack manifest` output has both `app_mention` and `files:write`; they can stay.
   - Omitting `reactions:write` silently prevents reaction emoji from appearing on user messages.
-  - Under `spec.mode: next`, the reactions, a question's answered line, Working… and the suggested prompts also need `users:read`, `assistant:write`, the `assistant_thread_started` event (`app_home_opened` on an agent-view app) and interactivity, which the `hermes slack manifest` output carries unless generated with `--no-assistant`; without them the answers still arrive and only those go missing. The Home tab's fleet dashboard needs `home_tab_enabled` and the `app_home_opened` event, and with `spec.integration.slack.allowedUsers` left empty also `users:read`, which the workspace check behind it (`users.info`) needs; without that scope the tab stays blank ([ChatOps guide](docs/site/src/content/docs/concepts/chatops.md#slack)). The message shortcut also needs the `commands` scope and a `features.shortcuts` entry ([Slack app setup](docs/site/src/content/docs/install/slack-app.md)).
-  - For the complete manifest, instructions on generating it with `hermes slack manifest`, and event subscriptions, see [Step 5 §2 (Slack Configuration)](#2-slack-configuration-slack_enabledtrue) or run `./scripts/installer/print_instructions_slack.sh`; under `spec.mode: next` the manifest is on the [Slack app setup](docs/site/src/content/docs/install/slack-app.md#for-specmode-next-the-a2a-gateway) page.
-- **User Allowlist:** Check `spec.integration.slack.allowedUsers` on the `PlatformAgent` CR (or `SLACK_ALLOWED_USERS` in `install.env`). Under `mode: today` unlisted users are ignored without a reply; under `next` the A2A gateway answers once with a notice naming their member ID. An empty allowlist admits all members in the workspace. Under `spec.mode: next`, the A2A gateway refuses a message from a member of another workspace (a Slack Connect guest) before consulting the list, unless the list names that member as `T…:U…` (their workspace ID, a colon, their member ID); under `mode: today`, the legacy consumer has no such check: a guest in a shared channel is admitted by the allowlist alone, and under an empty list that is everyone. See the site's [ChatOps guide](docs/site/src/content/docs/concepts/chatops.md#slack) and the [PlatformAgent CRD reference](docs/site/src/content/docs/operator/platformagent-crd.md#specintegration).
-- **Single-Workspace vs Multi-Workspace (`spec.mode: next`):** Under `spec.mode: next`, the A2A gateway takes a single workspace bot token. If your secret holds a comma-separated list of tokens (supported under `mode: today`), Slack rejects it at `auth.test`; the gateway pod stays Running and Ready, retrying the Slack backend on a backoff, and Slack has no consumer until the secret holds one workspace's token or the install goes back to `today`. Because the operator arms on the CR alone, the CR's `.status` does not surface this failure; the error appears only in the gateway pod's log.
+  - On the gateway, the reactions, a question's answered line, Working… and the suggested prompts also need `users:read`, `assistant:write`, the `assistant_thread_started` event (`app_home_opened` on an agent-view app) and interactivity, which the gateway's manifest carries. An app made from the `hermes slack manifest` output has them too; one generated with `--no-assistant` lacks `assistant:write` and `assistant_thread_started`. Without these scopes and events the answers still arrive, and only the reactions, the answered line, Working… and the prompts go missing. The Home tab's fleet dashboard needs `home_tab_enabled` and the `app_home_opened` event, and with `spec.integration.slack.allowedUsers` left empty also `users:read`, which the workspace check behind it (`users.info`) needs; without that scope the tab stays blank ([ChatOps guide](docs/site/src/content/docs/concepts/chatops.md#slack)). The message shortcut also needs the `commands` scope and a `features.shortcuts` entry ([Slack app setup](docs/site/src/content/docs/install/slack-app.md)).
+  - For the complete manifest and its event subscriptions, see the [Slack app setup](docs/site/src/content/docs/install/slack-app.md#for-the-a2a-gateway) page. Its manifest is short enough to paste into Slack's **Create New App → From a manifest** dialog. `./scripts/installer/print_instructions_slack.sh` prints the gateway's checklist and the page's address.
+- **User Allowlist:** Check `spec.integration.slack.allowedUsers` on the `PlatformAgent` CR (or `SLACK_ALLOWED_USERS` in `install.env`). The A2A gateway answers an unlisted user once with a notice naming their member ID. An empty allowlist admits all members in the workspace. The A2A gateway refuses a message from a member of another workspace (a Slack Connect guest) before consulting the list, unless the list names that member as `T…:U…` (their workspace ID, a colon, their member ID). See the site's [ChatOps guide](docs/site/src/content/docs/concepts/chatops.md#slack) and the [PlatformAgent CRD reference](docs/site/src/content/docs/operator/platformagent-crd.md#specintegration).
+- **Single-Workspace vs Multi-Workspace:** The A2A gateway takes a single workspace bot token. If your secret holds a comma-separated list of tokens, Slack rejects it at `auth.test`; the gateway pod stays Running and Ready, retrying the Slack backend on a backoff, and Slack has no consumer until the secret holds one workspace's token or Slack is turned off. Because the operator arms on the CR alone, it does not reject the secret at reconcile time; after two consecutive five-minute usage polls reading `kubeagents_a2a_gateway_slack_connected` as `0`, the CR's `.status` reports `SlackConnected=False` (`ConnectionFailed`) and `Degraded=True` (`SlackConnectionFailed`) without changing `Ready` or `phase`, while the gateway pod's log carries the `invalid_auth` error.
 
 [Slack app setup](docs/site/src/content/docs/install/slack-app.md#verify) maps the A2A gateway's log lines to causes and fixes.
 
 **Which logs to read:**
 
-- **`mode: today`:**
-  - Check Socket Mode connectivity and token validation in the credential proxy:
-    ```bash
-    kubectl logs -n kubeagents-system deploy/platform-agent-credential-proxy
-    ```
-  - Check message reception, allowlist filtering, and agent processing in the gateway pod:
-    ```bash
-    kubectl logs -n kubeagents-system deploy/platform-agent-gateway -c platform-agent
-    ```
-- **A2A Stack (`spec.mode: next`):**
+- **Slack on the A2A gateway:**
   - Check the A2A gateway pod for Socket Mode connection, token errors, and session spawning:
     ```bash
     kubectl logs -n kubeagents-system deploy/platform-agent-a2a-gateway
@@ -1519,22 +1606,18 @@ When a Slack bot connects or is online in your workspace but never replies to me
     ```bash
     kubectl get platformagent platform-agent -n kubeagents-system -o yaml
     ```
-    (The gateway runs on every `next` install, on the console door alone when no chat backend is configured. The `A2AGateway` condition is present only on an install upgraded from an operator that ran no gateway without a chat backend: `status: False` with reason `NoChatBackend` (written by the older operator). A gateway that operator scaled to zero comes back with the condition as `WaitingForReplica` until its replica is ready; on an install where it never created one, the condition clears on the first pass and `Ready` waits on the new gateway. Otherwise it is absent, and that is the healthy reading. If `googleChat` is also enabled, Chat holds the gateway and Slack stays on the legacy path, so read the `mode: today` logs above instead.)
+    (The gateway runs on every install, on the console door alone when no chat backend is configured. The `A2AGateway` condition is present only on an install upgraded from an operator that ran no gateway without a chat backend: `status: False` with reason `NoChatBackend` (written by the older operator). A gateway that operator scaled to zero comes back with the condition as `WaitingForReplica` until its replica is ready; on an install where it never created one, the condition clears on the first pass and `Ready` waits on the new gateway. Otherwise it is absent, and that is the healthy reading. With `googleChat` enabled too, the same gateway holds Slack, and these checks apply unchanged.)
 
 ### 6. Tracing Where a Chat Message Stops
 
 When the checks in the entry above pass and a message still gets no reply, follow it to the component that should answer.
 
-- Find out which component answers chat. An empty result means `today`, the same as `today` itself; `next` puts Google Chat on the A2A gateway when it is enabled, and Slack otherwise:
+- Find out which component answers chat. Google Chat and Slack, either or both, are on the A2A gateway; the deprecated `spec.mode` reads `next` or nothing:
   ```bash
-  kubectl get platformagent platform-agent -n kubeagents-system -o jsonpath='{.spec.mode}{"\n"}'
-  ```
-- **`today`.** The credential broker holds the Slack connection, and its startup lines say whether the tokens work. `Slack relay enabled workspaces=N` means the relay is up with N workspaces. `Slack bot token authentication failed` means Slack's `auth.test` rejected one of the bot tokens in `SLACK_BOT_TOKEN`; the relay still starts on the others. `Slack relay initialization failed; retrying` means no bot token authenticated or the Socket Mode connection with the app token failed, and the broker tries again every 30 seconds. A `Slack relay operation failed` line is something else: one Slack call the agent made failed (its `error` field says why, such as `channel_not_found` or `missing_scope`), not the tokens.
-  ```bash
-  kubectl logs -n kubeagents-system deploy/platform-agent-credential-proxy | grep -E 'Slack relay (enabled|initialization)|Slack bot token'
+  kubectl get platformagent platform-agent -n kubeagents-system -o jsonpath='{.spec.integration.googleChat.enabled} {.spec.integration.slack.enabled}{"\n"}'
   ```
   On Google Chat, a sender must be on `ALLOWED_USERS` (emails; empty admits everyone), and the Chat app has to publish to the install's Pub/Sub topic ([ChatOps → Google Chat](docs/site/src/content/docs/concepts/chatops.md#google-chat)).
-- **`next`: is the gateway running?** The operator runs the gateway on every `next` install. With no chat backend configured it serves the console door alone (the PlatformAgent carries the `NoChatPlatform` condition), so chat messages reach nobody until you configure a backend: enable Google Chat or Slack on the install, or create the `discord-bot` Secret. A new `discord-bot` Secret is not watched, so the gateway takes it on the operator's next pass, within 15 minutes; `kubectl rollout restart deployment/platform-agent-a2a-gateway` makes it immediate. An install upgraded from an operator that ran no gateway without a backend may briefly carry `A2AGateway=False`: `Reason: NoChatBackend` clears on the first pass where that operator never created the gateway, and a gateway it scaled to zero shows `WaitingForReplica` until its replica is ready; the [`A2AGateway` condition](docs/site/src/content/docs/operator/platformagent-crd.md#status) has the details.
+- **Is the gateway running?** The operator runs the gateway on every install. With no chat backend configured it serves the console door alone (the PlatformAgent carries the `NoChatPlatform` condition), so chat messages reach nobody until you configure a backend: enable Google Chat or Slack on the install, or create the `discord-bot` Secret. A new `discord-bot` Secret is not watched, so the gateway takes it on the operator's next pass, within 15 minutes; `kubectl rollout restart deployment/platform-agent-a2a-gateway` makes it immediate. An install upgraded from an operator that ran no gateway without a backend may briefly carry `A2AGateway=False`: `Reason: NoChatBackend` clears on the first pass where that operator never created the gateway, and a gateway it scaled to zero shows `WaitingForReplica` until its replica is ready; the [`A2AGateway` condition](docs/site/src/content/docs/operator/platformagent-crd.md#status) has the details.
   ```bash
   kubectl get platformagent platform-agent -n kubeagents-system \
     -o jsonpath='{.status.conditions[?(@.type=="A2AGateway")]}{"\n"}'
@@ -1545,19 +1628,19 @@ When the checks in the entry above pass and a message still gets no reply, follo
   kubectl logs deploy/platform-agent-a2a-gateway -n kubeagents-system | grep console-only
   ```
   A match means no chat backend reached the gateway: check the backend's configuration (the `discord-bot` Secret's `token` key, or the CR's Google Chat or Slack settings).
-- **`next`: read the gateway's log.** Once it is up it logs `a2a gateway starting` naming the `backend` (a startup failure is logged before that line), a Slack gateway then logs `slack connected`, and every message that becomes a task logs `ingress` and, when it ends, `task terminal`.
+- **Read the gateway's log.** Once it is up it logs `a2a gateway starting` naming the `backends` (a startup failure is logged before that line), a Slack gateway then logs `slack connected`, and every message that becomes a task logs `ingress` and, when it ends, `task terminal`.
 
   ```bash
   kubectl logs -n kubeagents-system deploy/platform-agent-a2a-gateway | tail -n 100
   ```
 
   - The Slack lines (`dropping message from unverified sender`, `slack: ignoring a message from another workspace's member`, `chat backend stopped; restarting it, the console stays up`, and the empty-allowlist warning) and their fixes are in [Slack app setup → Verify](https://gke-labs.github.io/kube-agents/install/slack-app/#verify). A sender the allowlist refuses was sent the `⛔ I can't verify who you are …` notice once, unless all they did was reply under one of the bot's own posts without a mention, which logs only `dropping unaddressed message from unverified sender` at info level; on Google Chat, add their email to `ALLOWED_USERS` in `install.env` and run `./upgrade.sh`.
-  - `the Slack principal map maps a member to a principal carrying the reserved member-id prefix; refusing it`: that member's entry in the `a2a-slack-principal-map` Secret maps them to a value starting with `slack:`. Correct the entry ([principal map](https://gke-labs.github.io/kube-agents/install/slack-app/#principal-map-next-optional)); the gateway reads the map only when it starts, so then run `kubectl rollout restart deployment/platform-agent-a2a-gateway -n kubeagents-system`.
+  - `the Slack principal map maps a member to a principal carrying the reserved member-id prefix; refusing it`: that member's entry in the `a2a-slack-principal-map` Secret maps them to a value starting with `slack:`. Correct the entry ([principal map](https://gke-labs.github.io/kube-agents/install/slack-app/#principal-map-gateway-optional)); the gateway reads the map only when it starts, so then run `kubectl rollout restart deployment/platform-agent-a2a-gateway -n kubeagents-system`.
   - `adapter` with `slack tokens look wrong` at startup: a token is not a Slack token at all (bot tokens start `xoxb-`, app tokens `xapp-`).
   - `nats connect` and a restarting pod: the gateway cannot reach the bus. Check the next point.
   - Nothing at all for the message: on Slack, a channel message that does not mention the bot, or an unmentioned thread reply more than 30 minutes after the thread's last task, is not a turn (a reply under one of the bot's own posts, such as an alert, is the exception). Mention the bot. The rules are in [ChatOps](docs/site/src/content/docs/concepts/chatops.md#which-messages-it-answers).
 
-- **`next`: is the bus up?** The bus refuses every new connection while no auth callout replica is ready, and the operator does not create a first gateway until one is. `Ready` reads `Provisioning` and its message names what it is waiting on; `BusCredentialsReady` reports the callout.
+- **Is the bus up?** The bus refuses every new connection while no auth callout replica is ready, and the operator does not create a first gateway until one is. `Ready` reads `Provisioning` and its message names what it is waiting on; `BusCredentialsReady` reports the callout.
   ```bash
   kubectl get platformagent platform-agent -n kubeagents-system \
     -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
@@ -1565,7 +1648,7 @@ When the checks in the entry above pass and a message still gets no reply, follo
   kubectl get statefulset platform-agent-a2a-nats -n kubeagents-system
   ```
 
-### 7. A Question Gets No Answer Under `spec.mode: next`
+### 7. A Question Gets No Answer
 
 On Google Chat the gateway posts a status line for every task ([what a task looks like](docs/site/src/content/docs/concepts/chatops.md#what-a-task-looks-like)); where it stops says what went wrong. Slack keeps no status line, so there a task with no answer shows Working… on the thread until it ends; read the checks below by the bridge's and the gateway's logs.
 
@@ -1573,17 +1656,17 @@ On Google Chat the gateway posts a status line for every task ([what a task look
   ```bash
   kubectl logs -n kubeagents-system deploy/platform-agent-gateway -c hermes-bridge | tail -n 50
   ```
-  `the bus refused this bridge` means the callout is not admitting the bridge, or the bridge's identity lacks the subject named in the line's `subject` field (see the bus check in the entry above). After 10 minutes with nothing on the task's stream the gateway says so in the conversation, and your next message there starts a new task ([what it posts](docs/site/src/content/docs/concepts/chatops.md#follow-ups-while-a-task-runs)); the gateway's `kubeagents_a2a_gateway_task_terminals_total{source="gateway-never-started"}` counts these. If the `TASKS` stream was deleted and recreated, restart both readers, as the [`Ready` condition notes](docs/site/src/content/docs/operator/platformagent-crd.md#status) explain:
+  `the bus refused this bridge` means the callout is not admitting the bridge, or the bridge's identity lacks the subject named in the line's `subject` field (see the bus check in the entry above). After 10 minutes with nothing on the task's stream the gateway says so in the conversation, and your next message there starts a new task ([what it posts](docs/site/src/content/docs/concepts/chatops.md#follow-ups-while-a-task-runs)); the gateway's `kubeagents_a2a_gateway_task_terminals_total{source="gateway-never-started"}` counts these. If the `TASKS` stream was deleted and recreated, the operator restarts both readers once it's back, provided it saw the stream missing on three five-minute polls in a row, or re-ran the provision Job itself while it was missing (`A2ABusClientsRestarted` names them). After a quicker fix, restart them yourself, as the [`Ready` condition notes](docs/site/src/content/docs/operator/platformagent-crd.md#status) explain:
   ```bash
   kubectl rollout restart deployment/platform-agent-a2a-gateway deployment/platform-agent-gateway -n kubeagents-system
   ```
 - **The agent says it handed the work off, and then nothing comes.** It filed a board card, and the card's report did not come back. The gateway posts a card's report into the conversation you asked in, on Slack and Google Chat alike. Check each hop:
-  1. The gateway's notify route is armed. Its log says `chat.notify route armed` with `"conversations":true`. `chat.notify route not armed` with an `err` means the home channel is set but malformed: on Google Chat `spec.integration.googleChat.homeChannel` must be a space name (`spaces/<id>`), on Slack `spec.integration.slack.homeChannel` a channel id (`C…` or `G…`). Correct or remove it; with none set the route still arms for conversations and logs `chat.notify home posts not armed: … conversation posts are`. `chat.notify route not armed; retrying` means the bus refused the route's subscription (see the bus check in the entry above).
+  1. The gateway's notify route is armed. Its log says `chat.notify route armed` with `"conversations":true`. `chat.notify route not armed` with an `err` means the home channel is set but malformed: on Google Chat `spec.integration.googleChat.homeChannel` must be a space name (`spaces/<id>`), on Slack `spec.integration.slack.homeChannel` a channel id (`C…` or `G…`). Correct or remove it; with none set the route still arms for conversations. It then logs `chat.notify home posts use a learned home channel: …` when the gateway can learn one, and `chat.notify home posts not armed: … conversation posts are` when it cannot (the home channel policy is `manual`). `chat.notify route not armed; retrying` means the bus refused the route's subscription (see the bus check in the entry above).
      ```bash
      kubectl logs -n kubeagents-system deploy/platform-agent-a2a-gateway | grep -E 'chat.notify|notify'
      ```
      `notify refused` with `not a live conversation with that context` means the gateway has no session record for the conversation the report named, the record carries another context, or the record doesn't decode (logged first as `notify: session record unreadable`). A record that couldn't be read in time gets `the conversation's record couldn't be read in time; not posted` instead, which the sender retries.
-  2. The bridge recorded where the conversation is. If it could not, it logs `conversation route not recorded; a card this task files cannot report back`, and the answer itself ends `(If this turn filed a card, its answer cannot be posted back to this conversation: the conversation's route could not be recorded.)`.
+  2. The bridge recorded where the conversation is. If it could not, it logs `conversation route not recorded; a card this task files cannot report back`, and the answer carries `I couldn't save this conversation's details, so the result of any work I started that's still running won't be posted here on its own. If you need it, ask me about it later.` The bridge retries the session store for two minutes when it isn't listening, so `connection refused` in that line means session-kv, a background process in the `platform-agent` container, wasn't listening for longer. Nothing restarts it, so it can be gone while the container shows no restarts: check its log, `/opt/data/logs/session_kv_server.log`, with `kubectl exec` as in step 3, and the container's restarts. When the bridge gives up on the store it logs `the session store refused connections for the whole retry window`. With the agent's API server answering, session-kv is gone while the container runs on, and each later request tries once until the bridge logs `the session store is answering again`. With the API server refusing too, the container is restarting: the line says so, and the next request retries in full (`the agent container is restarting; retrying the session store`). `grep -E 'conversation route|session store'` shows them all.
      ```bash
      kubectl logs -n kubeagents-system deploy/platform-agent-gateway -c hermes-bridge | grep 'conversation route'
      ```
@@ -1593,5 +1676,5 @@ On Google Chat the gateway posts a status line for every task ([what a task look
        sh -c 'grep -rh -e "kanban event routing" -e "chat.notify" /opt/data/logs /opt/data/profiles/*/logs /opt/data/kanban/logs 2>/dev/null | tail -n 20'
      ```
      `chat.notify: route unavailable; holding deliveries for …s` there means the agent could not reach the gateway's route and is retrying.
-- **`stop` answers `🤷 nothing is running`.** The conversation you sent it in has no running task. If it has run one, the reply adds that if the agent filed a card, that card keeps working until it finishes: the agent's turn ends seconds after it hands a question to a card, and by default `stop` cannot reach a card. To have `stop` stop the conversation's cards, deploy the operator with `A2A_CARD_STOP=true` (through the chart's `operator.extraEnv`); it renders the flag onto the gateway. That needs a hermes-bridge and agent image that answer the control. If one of them is older, or the stop fails or takes longer than `A2A_CARD_STOP_TIMEOUT` (75s), `stop` answers `⚠️ couldn't confirm that this conversation's cards stopped; if the agent filed a card for it, it may still be working`. The gateway logs one `card stop ended` line per stop, with `state`, `reason` and `outcome`. `state=rejected reason=no-text-parts` means the hermes-bridge is older than the card stop. `state=failed reason=card-stop-unavailable` means the bridge got no usable answer from the agent container's session-kv, or its wait for the conversation's turn ran out (the bridge's log says which), `outcome` is one of `answered` (the reply names what was stopped), `no-result` (the control completed with no result part), `not-stopped` (the bridge rejected, failed or canceled it), `timed-out` (no answer inside the timeout), `expired` (it started before a gateway restart and ran past the timeout) or `not-started` (it never reached the bus). (Top-level in a Slack DM the reply is `🤷 nothing is running here — …`, for the same reason.) On Slack, a new top-level message, in a channel or a DM, starts a new conversation, so send `stop` as a reply in the task's thread.
+- **`stop` answers `🤷 nothing is running`.** The conversation you sent it in has no running task. If it has run one, the reply adds that if the agent filed a card, that card keeps working until it finishes: the agent's turn ends seconds after it hands a question to a card, and by default `stop` cannot reach a card. To have `stop` stop the conversation's cards, set `CARD_STOP_ENABLED=true` in `install.env` (the chart's `operator.cardStop.enabled`), which deploys the operator with `A2A_CARD_STOP=true`; it renders the flag onto the gateway. That needs a hermes-bridge and agent image that answer the control. If one of them is older, or the stop fails or takes longer than `A2A_CARD_STOP_TIMEOUT` (75s), `stop` answers `⚠️ couldn't confirm that this conversation's cards stopped; if the agent filed a card for it, it may still be working`. The gateway logs one `card stop ended` line per stop, with `state`, `reason` and `outcome`. `state=rejected reason=no-text-parts` means the hermes-bridge is older than the card stop. `state=failed reason=card-stop-unavailable` means the bridge got no usable answer from the agent container's session-kv, or its wait for the conversation's turn ran out (the bridge's log says which), `outcome` is one of `answered` (the reply names what was stopped), `no-result` (the control completed with no result part), `not-stopped` (the bridge rejected, failed or canceled it), `timed-out` (no answer inside the timeout), `expired` (it started before a gateway restart and ran past the timeout) or `not-started` (it never reached the bus). (Top-level in a Slack DM the reply is `🤷 nothing is running here — …`, for the same reason.) On Slack, a new top-level message, in a channel or a DM, starts a new conversation, so send `stop` as a reply in the task's thread.
 - **`🚦 not started: … session workers are already running (cap 10)`.** The task needed a session pod, because the conversation is on the [`/session`](docs/site/src/content/docs/concepts/chatops.md#session) route or the message started with `delegate`, and the install's session pods are all in use. Wait, `stop` a task of yours, ask without `delegate` or send `/session off` to go back to the `platform` route, or raise `spec.harness.tuning.maxSessions`.

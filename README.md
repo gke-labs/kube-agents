@@ -10,7 +10,7 @@
 | Drift discovered during incidents            | Scheduled compliance & blueprint audits ([autonomous watchdogs](agents/platform/cron/jobs.json))             |
 | Hand-rolled RBAC and tenancy reviews         | Automated RBAC & boundary enforcement, [credential isolation by design](docs/credential-isolation-design.md) |
 | Patch Tuesdays and CVE spreadsheets          | Daily vulnerability & patch scans with staggered rollout orchestration                                       |
-| One human, one terminal                      | ChatOps with the agent over Google Chat & Slack                                                              |
+| One human, one terminal                      | ChatOps with the agent over Google Chat, Slack & Microsoft Teams                                             |
 
 📗 **Full documentation: [gke-labs.github.io/kube-agents](https://gke-labs.github.io/kube-agents/)**
 
@@ -32,9 +32,9 @@ The fastest, zero-friction way to install `kube-agents` in **Google Cloud Shell*
 curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSION>/install.sh | bash
 ```
 
-_Substitute `<RELEASE_VERSION>` with the desired version tag from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases) (for example, `0.4.0`; a GitLab install needs `0.9.0` or later)._
+_Substitute `<RELEASE_VERSION>` with the desired version tag from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases) (for example, `0.4.0`; a GitLab install needs `0.9.0` or later, a Bitbucket install `0.29.0` or later)._
 
-This interactive installer (recommended for initial setup) guides you through GCP authentication, project selection, GKE cluster setup (Autopilot or Standard), chat integrations (Google Chat & Slack), and LLM model provider credentials. Sensible defaults are detected from your `gcloud` context, requiring minimal input.
+This interactive installer (recommended for initial setup) guides you through GCP authentication, project selection, GKE cluster setup (Autopilot or Standard), chat integrations (Google Chat & Slack), and LLM model provider credentials. Sensible defaults are detected from your `gcloud` context, requiring minimal input. Microsoft Teams is turned on after the install: see [Microsoft Teams app setup](https://gke-labs.github.io/kube-agents/install/teams-app/).
 
 ### 🤖 AI Agent & Automation Usage
 
@@ -60,7 +60,7 @@ and credential with me. Run install.sh with --dry-run and show me its printed su
 Only run the real install after I say yes.
 ```
 
-The full procedure behind the prompt, including the credential and consent-flag checks, is in [INSTALL.md](INSTALL.md#ai-assisted-installation). The GitOps repository can be on GitHub or on GitLab (gitlab.com or a self-managed instance); [INSTALL.md](INSTALL.md#non-interactive--ai-agent-execution-mode) gives the flags for each. An assistant working in a checkout of this repository also picks up the [`install-kube-agents`](.agents/skills/install-kube-agents/SKILL.md) skill, which covers the same install.
+The full procedure behind the prompt, including the credential and consent-flag checks, is in [INSTALL.md](INSTALL.md#ai-assisted-installation). The GitOps repository can be on GitHub, on GitLab (gitlab.com or a self-managed instance), or on Bitbucket (Cloud or Data Center); [INSTALL.md](INSTALL.md#non-interactive--ai-agent-execution-mode) gives the flags for each. An assistant working in a checkout of this repository also picks up the [`install-kube-agents`](.agents/skills/install-kube-agents/SKILL.md) skill, which covers the same install.
 
 Prefer to drive the engine by hand? Unpack `kube-agents-<RELEASE_VERSION>.tar.gz` from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases) (recommended), or clone the repository at an official release tag if a Git checkout is needed:
 
@@ -130,7 +130,7 @@ The Platform Agent runs these audits on a schedule and posts each report to chat
 | Observability | `gke-alert-configuration`, `gke-basics`, `gke-observability`, `kube-agents-observability` |
 | Reliability | `fleet-upgrade-verification`, `gke-reliability`, `gke-upgrades`, `topology-drift`, `upgrade-readiness-brief` |
 | Manifests and remediation | `gcp-config-connector`, `gcp-terraform`, `gitops-helm-chart`, `gke-manifest-generation`, `submit-suggestion` |
-| Meta | `fleet-audit`, `fleet-audit-reports`, `github-issue-resolver`, `inspect-repository`, `kube-agents-feedback`, `pr-conversation`, `version-control` |
+| Meta | `alert-history`, `chat-delivery`, `cron-runs`, `decision-memory`, `first-run-report`, `fleet-audit`, `fleet-audit-reports`, `github-issue-resolver`, `inspect-repository`, `kube-agents-feedback`, `pr-conversation`, `version-control` |
 | Cluster Agent (per-cluster runtime) | `gke-load-bearing-change`, `gke-observability`, `gke-reliability`, `gke-rightsizing-checks`, `gke-stall-detection`, `gke-storage`, `gke-workload-scaling`, `gke-workload-security`, `gke-workload-troubleshooting`, `pod-container-creating`, `pod-crashloop-oom`, `pod-pending-scheduling`, `service-connectivity`, `topology-drift`, `workload-triage-scan` |
 | GKE Support Agent (tse) | `support-escalation-bundle` |
 
@@ -143,10 +143,10 @@ The Platform Agent runs these audits on a schedule and posts each report to chat
 
 `kube-agents` is designed for enterprise fleets where agents must be powerful _and_ provably contained:
 
-- **Least-privilege RBAC** — the agent's Kubernetes identity is read-only and cannot read Secrets.
+- **Least-privilege RBAC** — the agent's Kubernetes identity is read-only and cannot read Secret values (enforced by RBAC and `<agent>-kube-proxy`).
 - **Credential isolation** — model-authored code runs in a shell sandbox pod that holds no API keys or tokens; an Envoy credential broker in a pod of its own injects them at the network boundary.
 - **At-rest database encryption & state security** — GKE etcd database encryption (CMEK) via Cloud KMS, strict state file permissions (`umask 077`), and mandatory encryption pre-flight gates.
-- **Kernel-level sandboxing** — agent workloads run under a gVisor RuntimeClass (GKE Sandbox) by default; `--enable-gvisor=false` opts out.
+- **Kernel-level sandboxing** — model-executing workloads (`<agent>-shell`, `AgentProfile` workers, and A2A session pods) run under a gVisor RuntimeClass (GKE Sandbox) by default; `--enable-gvisor=false` opts out.
 - **GitOps-only mutations** — infrastructure changes are proposed as pull requests for human review.
 
 Exactly what is _enforced_ on which plane — Kubernetes RBAC, GCP IAM, and the GitOps path each answer differently — is set out in [Security & IAM](https://gke-labs.github.io/kube-agents/reference/security-and-iam/#what-the-agent-can-and-cannot-do). Read that before granting the agent access to a production project.
@@ -170,7 +170,7 @@ flowchart TB
     subgraph cluster["☸️ Cluster Plane — Kubernetes Layer"]
         OP["k8s-operator<br/>(Go / Kubebuilder)"]
         CRD["PlatformAgent CRD<br/>kubeagents.x-k8s.io/v1alpha1"]
-        POD["Agent pod: gVisor sandbox<br/>+ Envoy credential proxy<br/>+ Fluent Bit + event watcher"]
+        POD["Gateway pod + gVisor execution pods<br/>(shell sandbox, profile workers, A2A sessions)<br/>+ Envoy credential broker"]
         RBAC["RBAC isolation boundaries<br/>(read-only view + explorer)"]
         OP -->|reconciles| CRD
         CRD --> POD
@@ -179,7 +179,7 @@ flowchart TB
 
     subgraph integration["🔀 Integration & Routing Layer"]
         LLM["LiteLLM Gateway<br/>Gemini · Vertex AI · OpenAI · Anthropic · OpenAI-compatible"]
-        CHAT["Messaging bridges<br/>Google Chat (Pub/Sub) · Slack (Socket Mode)"]
+        CHAT["Messaging bridges<br/>Google Chat (Pub/Sub) · Slack (Socket Mode) · Microsoft Teams (Bot Framework)"]
         GH["Minty — GitHub App<br/>token minter (KMS)"]
     end
 

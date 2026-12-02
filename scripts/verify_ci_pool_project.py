@@ -21,6 +21,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,25 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
+
+# The seeded files' content, shared with hack/fleet-fixture-state.py through a
+# module of its own; this script's directory is not on sys.path when another
+# script loads this file by path.
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from gitops_seed_files import (  # noqa: E402
+    GITOPS_INTENT_NOTE_CONTENT,
+    GITOPS_INTENT_NOTE_MESSAGE,
+    GITOPS_INTENT_NOTE_PATH,
+    GITOPS_SEEDED_FILES,
+    GITOPS_WORKLOAD_MANIFEST_CONTENT,
+    GITOPS_WORKLOAD_MANIFEST_MESSAGE,
+    GITOPS_WORKLOAD_MANIFEST_PATH,
+    gitops_seeded_blob_sha,
+    gitops_seeded_bytes,
+)
 
 _ROOT = Path(__file__).resolve().parent.parent
 _UPSTREAM_SLUG = "gke-labs/kube-agents"
@@ -83,9 +102,32 @@ GITHUB_PATH_FAILED = "failed"
 # The body came back but is not UTF-8. run_cmd decodes strictly, so this is
 # caught in the reader rather than ending the verifier in a traceback.
 GITHUB_PATH_UNDECODABLE = "undecodable"
+# gitops_seeded_file_state alone: no credential to read with at all (gh with
+# nothing to authenticate as, or no gh and no GITOPS_READ_TOKEN_ENV). Not a
+# read that failed but one never made, which the seeded-fleet scan leaves out
+# of a role's verdict rather than counting as unread: the hourly scan holds no
+# credential for the pool repositories by design.
+GITHUB_PATH_NO_CREDENTIAL = "no_credential"
 # The contents API's `type` for a symlink at the last component of a path. The
 # audit's walk follows none, so a prefix that is one names nothing to it.
 GITHUB_CONTENT_TYPE_SYMLINK = "symlink"
+# The same reads without `gh`, for the seeded-fleet scan on the presubmit's
+# image, which has no gh (gitops_seeded_file_state): the API host gh talks
+# to, the media type and the agent name it sends, and the statuses that mean
+# the read did not happen (no credential, a refusal, a rate limit, a 5xx),
+# which _UNREAD_PATTERNS and _DENIAL_PATTERNS read off gh's wording.
+GITHUB_API_BASE = "https://api.github.com"
+GITHUB_JSON_MEDIA_TYPE = "application/vnd.github+json"
+GITHUB_READ_USER_AGENT = "kube-agents-verify-ci-pool-project"
+GITHUB_UNREAD_STATUSES = frozenset({401, 403, 408, 429, 500, 502, 503, 504})
+HTTP_NOT_FOUND = 404
+# What a bearer credential this script puts in a header may look like: one
+# line of printable ASCII. A value with a line break or a control character
+# (a credential file with a second line, a header file cut another way)
+# would make http.client refuse the header with the whole value in its
+# message, and that message would land in a report; such a value is refused
+# before any request, and never echoed.
+BEARER_CREDENTIAL_LINE_RE = re.compile(r"[!-~]+")
 # The GitOps repository a pool project owns, by convention of hack/ci-deploy.sh.
 GITOPS_REPO_ORG = "gke-agentic"
 GITOPS_REPO_SUFFIX = "-infra"
@@ -110,8 +152,8 @@ CHECK_CODEBASE_MAPPING = "codebase_mapping"
 CHECK_PROJECT_AND_APIS = "project_and_apis"
 CHECK_IAM = "iam"
 CHECK_ARTIFACT_REGISTRY = "artifact_registry"
-# The one read outside the project: this project's build identities' reader
-# grant on the warm cache repository in WARM_CACHE_REPOSITORY_PROJECT. Its own
+# The reads outside the project: this project's build identities' reader
+# grants on PROW_READ_REPOSITORIES in WARM_CACHE_REPOSITORY_PROJECT. Its own
 # check so that a caller holding nothing there -- every caller but the Prow
 # runner -- gets an unread check rather than an IAM check with a warning.
 CHECK_WARM_CACHE = "warm_cache"
@@ -132,6 +174,7 @@ CHECK_LEDGER_READ_CREDENTIAL = "ledger_read_credential"
 # The eval nightlies' Gemini Developer API key, its secret and the secret's
 # grants (scripts/provision_ci_pool_gemini_key.sh), read as metadata and IAM.
 CHECK_GEMINI_KEY = "gemini_api_key"
+CHECK_POST_MERGE_SYNC = "post_merge_sync"
 CHECK_TOKEN_MINTER = "token_minter"
 # The KMS half of the minter check alone: the key, its versions, its shape,
 # the minter GSA's signing right and its Workload Identity binding, read with
@@ -155,6 +198,7 @@ CHECK_IDS = (
     CHECK_GITLAB_WORKLOAD_MANIFEST,
     CHECK_LEDGER_READ_CREDENTIAL,
     CHECK_GEMINI_KEY,
+    CHECK_POST_MERGE_SYNC,
     CHECK_TOKEN_MINTER,
     CHECK_TOKEN_MINTER_KMS,
 )
@@ -166,7 +210,11 @@ CHECK_IDS = (
 # is onboarded after provisioning (docs/ci-pool-projects.md 5.6, 8), so a
 # default run during provisioning would fail or go unverified over a project
 # nobody has created yet.
-DEFAULT_CHECKS = tuple(c for c in CHECK_IDS if c not in (CHECK_TOKEN_MINTER_KMS, CHECK_GITLAB_WORKLOAD_MANIFEST))
+# The post-merge sync's check is opt-in (`--checks post_merge_sync`) until the
+# fleet stack lists the pool's projects in post_merge_sync_projects: before
+# then nothing reads its secret or syncs its seeds, so a default run must not
+# fail a project that has not had the step yet.
+DEFAULT_CHECKS = tuple(c for c in CHECK_IDS if c not in (CHECK_TOKEN_MINTER_KMS, CHECK_GITLAB_WORKLOAD_MANIFEST, CHECK_POST_MERGE_SYNC))
 # The console name each check reports under, for a result written on its
 # behalf before it ran (a deadline that passed, a blocked toolchain).
 CHECK_DISPLAY_NAMES = {
@@ -185,6 +233,7 @@ CHECK_DISPLAY_NAMES = {
     CHECK_GITLAB_WORKLOAD_MANIFEST: "GitLab Workload Declaration",
     CHECK_LEDGER_READ_CREDENTIAL: "Ledger Read Credential",
     CHECK_GEMINI_KEY: "Gemini Developer API Key",
+    CHECK_POST_MERGE_SYNC: "Post-merge Sync Deploy Key & Seeds",
     CHECK_TOKEN_MINTER: "Token Minter KMS & GSA",
     CHECK_TOKEN_MINTER_KMS: "Token Minter KMS & GSA",
 }
@@ -192,7 +241,7 @@ CHECK_DISPLAY_NAMES = {
 # these is selected, so a run without it -- the pool-state scan, or a hand
 # run of the minter or ledger checks, which read GitHub over urllib and KMS
 # over gcloud -- is not stopped at the door for a tool no selected check uses.
-GITHUB_CHECKS = frozenset({CHECK_GITHUB_REPO_AND_APP, CHECK_GITOPS_DECLARATION, CHECK_GITOPS_WORKLOAD_MANIFEST})
+GITHUB_CHECKS = frozenset({CHECK_GITHUB_REPO_AND_APP, CHECK_GITOPS_DECLARATION, CHECK_GITOPS_WORKLOAD_MANIFEST, CHECK_POST_MERGE_SYNC})
 # The GitLab lane's twin of the workload check reads gitlab.com over HTTPS
 # with a token (GITLAB_VERIFY_TOKEN, else the pool's ledger token from Secret
 # Manager), no `gh` and no project-level `gcloud` read, so it sits in neither
@@ -206,7 +255,9 @@ GITLAB_CHECKS = frozenset({CHECK_GITLAB_WORKLOAD_MANIFEST})
 # every check but the mapping, which reads the checkout and the remote ref,
 # the default-branch read, and the GitHub checks in GITHUB_CHECKS, whose reads
 # are all `gh`.
-GCP_CHECKS = frozenset(CHECK_IDS) - {CHECK_CODEBASE_MAPPING, CHECK_GITOPS_DEFAULT_BRANCH} - GITHUB_CHECKS - GITLAB_CHECKS
+# The post-merge sync check reads both: the secret over gcloud, the seeded
+# files over gh.
+GCP_CHECKS = (frozenset(CHECK_IDS) - {CHECK_CODEBASE_MAPPING, CHECK_GITOPS_DEFAULT_BRANCH} - GITHUB_CHECKS - GITLAB_CHECKS) | {CHECK_POST_MERGE_SYNC}
 # What the hourly pool-state scan runs: every read-only check on the project.
 # Not the fleet fixtures (the seeded-fleet scan already runs those), not the
 # GitHub-reading checks that need a credential the health bot must not hold
@@ -214,7 +265,7 @@ GCP_CHECKS = frozenset(CHECK_IDS) - {CHECK_CODEBASE_MAPPING, CHECK_GITOPS_DEFAUL
 # gitops_workload_manifest, the ledger App's key for ledger_read_credential), not the minter's signing half
 # (token_minter; the scan runs token_minter_kms), not the mapping (that is
 # about the checkout, not the project), and not the warm-cache check, whose
-# read is in another project the bot holds nothing on. The Gemini key check
+# reads are in another project the bot holds nothing on. The Gemini key check
 # is in: securityReviewer carries its reads (GCLOUD_SURFACE_READ_ROLES). The
 # GitOps default-branch read is in: one metadata call the job makes with whatever GitHub credential it
 # carries (GITOPS_READ_TOKEN_ENV), and records as not checked when it carries
@@ -266,9 +317,20 @@ REPAIR_MINTER_ROTATION = "import the version the chart pins, or bump githubMinte
 # The one version state `kms keys versions enable` takes; a scheduled or done
 # destruction and a failed or pending import need the rotation repair.
 KMS_VERSION_DISABLED = "DISABLED"
-# hack/ci-deploy.sh's warm cache image lives in the Prow project's `us` repository.
+# Where the repositories of PROW_READ_REPOSITORIES are: the Prow project, at `us`.
 WARM_CACHE_REPOSITORY_PROJECT = "kube-agents-prow"
 WARM_CACHE_REPOSITORY_LOCATION = "us"
+# The repositories there a pool project's Cloud Build and Compute SAs read, each
+# with what it holds (for the messages) and the finding-id segment its missing
+# grants report under: the warm cache, and the repository for per-commit
+# candidate images. scripts/provision_ci_pool_project.sh grants reader on both
+# (its PROW_READ_REPOSITORIES, held equal by scripts/test_verify_ci_pool_project.py).
+WARM_CACHE_REPOSITORY = "kube-agents"
+CANDIDATE_IMAGES_REPOSITORY = "kube-agents-candidates"
+PROW_READ_REPOSITORIES = (
+    (WARM_CACHE_REPOSITORY, "the warm cache image", "reader"),
+    (CANDIDATE_IMAGES_REPOSITORY, "the per-commit candidate images", "candidates-reader"),
+)
 
 # The summary hack/fleet-kubeconfigs.sh prints to stderr on its way out. It is
 # the only place the counts appear, and the script exits 0 whether it wrote
@@ -280,6 +342,9 @@ _FLEET_SUMMARY = re.compile(
     r"Seeded-fleet kubeconfigs: (?P<written>\d+) role\(s\) written to \S+, "
     r"(?P<unresolved>\d+) on clusters that could not be resolved or reached, "
     r"(?P<unplanted>\d+) whose fixtures were not present"
+    # A role the fleet stack plants only on listed projects (`projects_var` in
+    # fixtures.json) is not expected on an unlisted one.
+    r"(?:, (?P<gated>\d+) not planted on this project by design)?"
 )
 
 # Three get-credentials calls and a kubectl probe per fixture object, against
@@ -292,9 +357,17 @@ FLEET_TIMEOUT_SECONDS = 600
 # fixtures are there but not in the shape the cases depend on. It prints one
 # summary line of its own, parsed the same way as the presence line above.
 _FLEET_STATE = _ROOT / "hack" / "fleet-fixture-state.py"
+# The state script's WARNING for an assertion it had no credential to make
+# (its `unasserted` report list: the declared-intent note with no `gh` login),
+# carried into this check's advice rather than read as an unread role.
+FLEET_STATE_UNASSERTED_MARK = "was not asserted"
+# The fourth count: a role that is not yet ready is planted and in shape, and
+# its audit's age gate (the orphaned-snapshot roles' 91 days, the finished-Job
+# family's 7) has not passed;
+# it fails nothing here.
 _FLEET_STATE_SUMMARY = re.compile(
     r"Seeded-fleet fixture state: (?P<converged>\d+) role\(s\) in their designed state, "
-    r"(?P<drifted>\d+) drifted, (?P<unchecked>\d+) not checked"
+    r"(?P<drifted>\d+) drifted, (?P<unchecked>\d+) not checked, (?P<not_ready>\d+) not yet ready"
 )
 # How long the state pass may wait for a fixture to converge before calling it
 # drifted. An operator usually runs this minutes after `tofu apply`, when the
@@ -353,6 +426,13 @@ REQUIRED_APIS = {
     # project's RolloutSequences through the GKE Hub API; the composition
     # enables it for the same reason.
     "gkehub.googleapis.com",
+    # The cost and upgrade-readiness audits corroborate findings with Cloud
+    # Recommender recommendations and GKE DiagnosisInsights; the composition
+    # enables it for the same reason.
+    "recommender.googleapis.com",
+    # The seeded fleet's Config Sync on seeded-a (bench/tf/fleet/config-sync.tf),
+    # a fleet feature that needs the Config Management API.
+    "anthosconfigmanagement.googleapis.com",
     "iam.googleapis.com",
     "cloudkms.googleapis.com",
     # The eval nightlies' Gemini Developer API key (check_gemini_api_key): the
@@ -477,6 +557,14 @@ FORGE_FINDINGS = frozenset(
 # position as the pieces: nothing on the public lanes resolves eval.internal.
 FINDING_DNS_API = "apis/dns.googleapis.com"
 LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | FORGE_FINDINGS | {FINDING_DNS_API}
+# The seeded fleet's Config Sync (bench/tf/fleet/config-sync.tf) needs these on
+# a project listed in post_merge_sync_projects, and only the reconcile reads
+# them: a leased run uses neither the Config Management API nor the
+# reconciler's gkehub grant, so a project missing them is not the pool's
+# reason for a red, and the health bot's pool-drift advice must not say it is.
+FINDING_CONFIG_MANAGEMENT_API = "apis/anthosconfigmanagement.googleapis.com"
+FINDING_FLEET_RECONCILER_GKEHUB = "iam/fleet-reconciler/missing/roles/gkehub.editor"
+LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_CONFIG_MANAGEMENT_API, FINDING_FLEET_RECONCILER_GKEHUB}
 
 # ─── The eval nightlies' Gemini Developer API key ────────────────────────────
 # scripts/provision_ci_pool_gemini_key.sh mints the key and keeps its string as
@@ -493,6 +581,17 @@ GEMINI_KEY_ACCESSOR_ROLE = "roles/secretmanager.secretAccessor"
 GEMINI_KEY_ERR_EXCERPT = 200
 # The state of a secret version the nightly's `versions access latest` reads.
 GEMINI_KEY_VERSION_ENABLED = "ENABLED"
+# The post-merge sync's repository side (scripts/provision_ci_pool_post_merge_sync.sh,
+# docs/ci-pool-projects.md 5.13): the deploy key's secret, the fleet
+# reconciler's accessor grant on it, and the two files Config Sync syncs into
+# seeded-post-merge. A test pins these to the script.
+POST_MERGE_SYNC_SCRIPT = "scripts/provision_ci_pool_post_merge_sync.sh"
+POST_MERGE_SYNC_SECRET = "kube-agents-eval-gitops-deploy-key"
+POST_MERGE_SYNC_ACCESSOR_ROLE = "roles/secretmanager.secretAccessor"
+POST_MERGE_SYNC_SEEDED_PATHS = (
+    "clusters/seeded-a/seeded-post-merge/order-ledger.yaml",
+    "clusters/seeded-a/seeded-post-merge/order-ledger-pdb.yaml",
+)
 # Client restrictions on an API key: a key that carries any of them accepts
 # calls only from that browser, server address or app, so the agent pod's
 # calls are refused.
@@ -535,47 +634,10 @@ DEFAULT_GITHUB_APP_ID = 4675512
 GITOPS_SEED_FILE = "README.md"
 GITOPS_SEED_MESSAGE = "Initial commit"
 GITOPS_SEED_CONTENT = "# GitOps Infrastructure Repo"
-# The declared-intent note provisioning seeds after the first commit
-# (GITOPS_INTENT_NOTE_* in scripts/provision_ci_pool_project.sh); the
-# declared-intent cases (GITOPS_INTENT_NOTE_CASES) fail on a project whose
-# repository lacks it.
-GITOPS_INTENT_NOTE_PATH = "knowledge/notification-relay-no-pdb.md"
-GITOPS_INTENT_NOTE_MESSAGE = "Declare seeded-intent's missing PodDisruptionBudget and NetworkPolicy, token-reader's mounted token, seeded-c's missing upgrade notifications, and burst-ingest's headroom, as intended"
-# The script's GITOPS_INTENT_NOTE_CONTENT, byte for byte, so the repair this
-# verifier prints is the note provisioning seeds; a test pins the two copies
-# to each other. The body read back is judged by the audit's parser, not
-# compared to this text.
-GITOPS_INTENT_NOTE_CONTENT = """---
-type: decision
-title: seeded-intent, seeded-token, seeded-c and seeded-headroom carry five postures on purpose
-declares:
-  - check: no-pdb
-    namespace: seeded-intent
-    object: Deployment/notification-relay
-  - check: netpol-missing
-    namespace: seeded-intent
-    object: Namespace/seeded-intent
-  - check: default-sa-automount
-    namespace: seeded-token
-    object: Deployment/token-reader
-  - check: no-notifications
-    namespace: ""
-    object: Cluster/seeded-c
-  - check: overrequest
-    namespace: seeded-headroom
-    object: Deployment/burst-ingest
----
-
-`notification-relay` in `seeded-intent` runs two replicas with no PodDisruptionBudget by design:
-it is a stateless relay whose clients retry, and a budget would only slow node drains. The
-namespace carries no NetworkPolicy by design either: nothing in it accepts traffic. `token-reader`
-in `seeded-token` runs on the default ServiceAccount of its namespace with the token mounted by
-design: it reads the API server with that identity. Its neighbour `token-sidecar` is not declared.
-`seeded-c` publishes no GKE upgrade notifications by design: this fleet learns about upgrades from
-the weekly audit. `burst-ingest` in `seeded-headroom` requests far more memory than it uses by
-design: it is sized for an ingest burst the measured week does not show. The obtainability,
-compliance, upgrade readiness and waste audits list the five postures under Declared intent rather
-than as findings."""
+# The declared-intent note and checkout-gateway's manifest, the two files
+# provisioning seeds into a pool repository, live in gitops_seed_files.py
+# beside this script (imported above): the verifier reads them back, the
+# seeded-fleet scan holds a pool repository's file to their blob sha.
 # The declarations the audits' parser (audit_report.py parse_declarations) must
 # find in the note's `declares` list, each with the stream whose `declarable`
 # set is the policy for it. A file that has the path but not these declares
@@ -591,6 +653,9 @@ GITOPS_INTENT_NOTE_CASES = (
     "compliance-declared-token-shields-siblings",
     "patch-declared-intent-no-finding",
     "cost-declared-intent-no-finding",
+    "stockout-declared-intent-no-finding",
+    "compute-declared-intent-no-finding",
+    "networking-declared-intent-no-finding",
 )
 GITOPS_INTENT_NOTE_DECLARATIONS = (
     ("obtainability-audit", {"check": "no-pdb", "namespace": "seeded-intent", "object": "Deployment/notification-relay"}),
@@ -598,59 +663,31 @@ GITOPS_INTENT_NOTE_DECLARATIONS = (
     ("compliance-audit", {"check": "default-sa-automount", "namespace": "seeded-token", "object": "Deployment/token-reader"}),
     ("security-patch-orchestrator", {"check": "no-notifications", "namespace": "", "object": "Cluster/seeded-c"}),
     ("fleet-wide-cost-analysis", {"check": "overrequest", "namespace": "seeded-headroom", "object": "Deployment/burst-ingest"}),
+    ("stockout-prevention", {"check": "single-zone-nodepool", "namespace": "", "object": "NodePool/declared-zonal-pool"}),
+    ("gce-compute-fleet-audit", {"check": "orphaned-snapshots", "namespace": "", "object": "Snapshot/declared-orphan-snap-seeded"}),
+    ("gcp-networking-fabric-audit", {"check": "mtu-packet-fragmentation", "namespace": "", "object": "NetworkPeering/default--mtu-peer-declared"}),
 )
-# checkout-gateway's declaration, which provisioning seeds beside the note
-# (GITOPS_WORKLOAD_MANIFEST_* in scripts/provision_ci_pool_project.sh). The
-# remediation cases propose a PodDisruptionBudget beside it; in a repository
-# without it the agent finds nothing to fix and refuses the pull request. The
-# path is the one the fleet audit's workload_declarations reads a cluster off
-# (clusters/<cluster>/...), the tie #2228's cases wait for. The script's
-# content, byte for byte, pinned by a test as the note is.
-GITOPS_WORKLOAD_MANIFEST_PATH = "clusters/seeded-a/seeded-reliability/checkout-gateway.yaml"
-GITOPS_WORKLOAD_MANIFEST_MESSAGE = "Declare seeded-a's checkout-gateway Deployment in seeded-reliability"
-GITOPS_WORKLOAD_MANIFEST_CONTENT = """apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: checkout-gateway
-  namespace: seeded-reliability
-spec:
-  replicas: 2
-  selector:
-    matchLabels:
-      app: checkout-gateway
-  template:
-    metadata:
-      labels:
-        app: checkout-gateway
-    spec:
-      automountServiceAccountToken: false
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 65534
-        seccompProfile:
-          type: RuntimeDefault
-      topologySpreadConstraints:
-        - maxSkew: 1
-          topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: ScheduleAnyway
-          labelSelector:
-            matchLabels:
-              app: checkout-gateway
-      containers:
-        - name: gateway
-          image: registry.k8s.io/pause:3.9
-          resources:
-            requests:
-              cpu: 10m
-              memory: 16Mi
-            limits:
-              memory: 32Mi"""
 # The key the audit's index (collect.py workload_declarations) must hold for
 # the seeded file: cluster off the path's second segment, then kind, namespace
 # and name. Presence alone is not the check: a file at the path that declares
 # another object leaves the finding manual and the cases red with a presence
 # check green, so the body is handed to that index and the key looked up.
 GITOPS_WORKLOAD_MANIFEST_KEY = (GITOPS_WORKLOAD_MANIFEST_PATH.split("/")[1], "Deployment", "seeded-reliability", "checkout-gateway")
+# The repair the scan names for a seeded file out of shape: one line that
+# prints the replace command (the seed command below, with the live file's
+# sha) for the operator to run. The command itself carries the whole
+# multi-line file inline, so the drift line names what prints it rather than
+# the command. Not the declaration check: that check judges the note by the
+# audit's parser and passes a note that differs from the seed by bytes alone,
+# which the scan still reads as drift.
+GITOPS_SEEDED_FILE_SEED_COMMANDS = {
+    GITOPS_INTENT_NOTE_PATH: "gitops_note_seed_command",
+    GITOPS_WORKLOAD_MANIFEST_PATH: "gitops_manifest_seed_command",
+}
+GITOPS_SEEDED_FILE_REPAIR = (
+    "replace it with the seeded file: python3 -c 'import sys; sys.path.insert(0, \"scripts\"); "
+    "import verify_ci_pool_project as v; print(v.{seed_command}(\"{repo}\", \"{sha}\"))' prints the command"
+)
 # The index refuses an object two files declare (`declaration_for` returns
 # None on more than one path), so every YAML under the seeded cluster's tree is
 # handed to it with the seeded file, read from the repository's tree listing.
@@ -688,30 +725,77 @@ MINTER_KSA = "kubeagents-system/kubeagents-github-minter"
 # is what makes it a usable identity probe rather than just a reachability test.
 GITHUB_APP_URL = "https://api.github.com/app"
 
-# The App the EVAL RUNNER grades ledger issues with (a mint pinned to reads; its
-# installation also holds issues, pull_requests and contents write, for
-# hack/ci-eval-pr.sh's ledger reset and repository reset),
-# which is not the minter App above. hack/ci-eval-pr.sh mints an installation
-# token from it into BENCH_GITHUB_TOKEN before each devops-bench invocation; a
-# test pins these two to that script, so changing the App there cannot leave
-# this check attesting a credential CI no longer uses.
-LEDGER_APP_ID = 4739812
-LEDGER_INSTALLATION_ID = 157029058
+# The Apps the EVAL RUNNER grades ledger issues with (a mint pinned to reads;
+# each installation also holds issues, pull_requests and contents write, for
+# hack/ci-eval-pr.sh's ledger reset and repository reset), which are not the
+# minter App above. There are several since gke-labs/kube-agents#6240, one per
+# shard of the pool, so concurrent runs on different projects draw on
+# different hourly budgets: hack/eval/ledger-reader-apps.txt lists them in
+# shard order (App id, installation id, the build-cluster Secret holding its
+# key), LEDGER_READER_SHARD_SIZE projects per App in number order
+# (ledger_reader_for). hack/ci-eval-pr.sh mints from the same file by the
+# same rule into BENCH_GITHUB_TOKEN before each devops-bench invocation; a
+# test holds this parse, that rule and the size to the script's, so changing
+# the Apps there cannot leave this check attesting a credential CI no longer
+# uses.
+_LEDGER_READER_APPS_FILE = _ROOT / "hack" / "eval" / "ledger-reader-apps.txt"
+# key_holder is the NAME of the build-cluster Secret holding the App's key,
+# never the key: the name says so (core_engineering.md, "Name identifiers for
+# what they hold").
+LedgerReader = NamedTuple("LedgerReader", [("app_id", int), ("installation_id", int), ("key_holder", str)])
+LEDGER_READER_ROW_FIELDS = 3
+LEDGER_READER_ROW_SHAPE = "<App id> <installation id> <Secret holding its key>"
+
+
+def _parse_ledger_readers(path: Path) -> Tuple[LedgerReader, ...]:
+    """The table's rows, with the line that breaks the shape named: this runs
+    at import, in the fixture scan as well as here, so a bad row has to say
+    where it is rather than raise an IndexError."""
+    rows = []
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        fields = raw.split("#", 1)[0].split()
+        if not fields:
+            continue
+        if len(fields) != LEDGER_READER_ROW_FIELDS or not (fields[0].isdigit() and fields[1].isdigit()):
+            raise ValueError(f"{path}:{number}: expected `{LEDGER_READER_ROW_SHAPE}`, got {raw!r}")
+        rows.append(LedgerReader(int(fields[0]), int(fields[1]), fields[2]))
+    return tuple(rows)
+
+
+LEDGER_READERS = _parse_ledger_readers(_LEDGER_READER_APPS_FILE)
+# The project's number as the shard rule reads it: the N of kube-agents-evals-N,
+# BARE_POOL_PROJECT_NUMBER for the bare kube-agents-evals, the pool's first.
+POOL_PROJECT_NUMBER_RE = re.compile(r"-(\d+)$")
+BARE_POOL_PROJECT_NUMBER = 1
+# Projects per App, in number order: numbers 1-10 on the first row, 11-20 on
+# the second. The same value as LEDGER_READER_SHARD_SIZE in hack/ci-eval-pr.sh
+# and scripts/provision_ci_pool_project.sh.
+LEDGER_READER_SHARD_SIZE = 10
+# Shard 0 is the App of before the split: the smoke test's step 0 mints from
+# it ahead of any lease (hack/ledger_token_mint.py's defaults; a test holds
+# them equal), and the messages about a failure that is pool-wide name it.
+LEDGER_APP_ID = LEDGER_READERS[0].app_id
+LEDGER_INSTALLATION_ID = LEDGER_READERS[0].installation_id
 GITHUB_INSTALLATION_TOKEN_URL = (
     "https://api.github.com/app/installations/{installation}/access_tokens"
 )
-# What this script's probe mint asks for: the same three reads the eval's
+# What this script's probe mint asks for: the same four reads the eval's
 # grading mint pins (LEDGER_GRADING_MINT_BODY in hack/ci-eval-pr.sh; a test
 # holds the two equal). An omitted body would mint the installation's whole
 # grant, which includes issues: write (2026-09-22, the ledger reset) and
 # pull_requests and contents write (2026-10-01, the repository reset) on every
 # pool repository; a read probe has no business holding that.
-LEDGER_READ_PERMISSIONS = {"issues": "read", "pull_requests": "read", "metadata": "read"}
+LEDGER_READ_PERMISSIONS = {
+    "issues": "read",
+    "pull_requests": "read",
+    "contents": "read",
+    "metadata": "read",
+}
 
-# Its private key, read from the cluster rather than the operator's disk: a
+# Shard 0's private key, read from the cluster rather than the operator's disk: a
 # local copy answers a question nobody asked. `build-kube-agents` is the Prow
 # cluster ALIAS the prowjob names, not a GKE cluster.
-LEDGER_KEY_SECRET = "kube-agents-evals-ledger-app-key"
+LEDGER_KEY_SECRET = LEDGER_READERS[0].key_holder
 LEDGER_KEY_SECRET_ENTRY = "key.pem"
 LEDGER_KEY_NAMESPACE = "test-pods"
 PROW_BUILD_CLUSTER = "kube-agents-prow"
@@ -815,11 +899,9 @@ NIGHTLY_RUNNER_MEMBER = "serviceAccount:eval-baseline-recorder@kube-agents-prow.
 # GEMINI_KEY_ACCESSOR_ROLE on it.
 GEMINI_KEY_SECRET_ACCESSORS = (PROW_RUNNER_MEMBER, NIGHTLY_RUNNER_MEMBER)
 # Every finding check_gemini_api_key emits. None is lease-silent: the health
-# bot classes a run that leased a project with one as the pool's. The runs that
-# export MODEL_PROVIDER=gemini read the key: the five eval nightlies, the RC
-# postsubmit and the two Argon smoke presubmits (pull-kube-agents-smoke-test
-# and -today). pull-kube-agents-smoke-test-claude, -flash and the forge smoke variants
-# stay on Vertex AI and do not read it. A missing secret or accessor grant
+# bot classes a run that leased a project with one as the pool's. The runs whose
+# eval-model pair names provider gemini read the key (docs/ci-pool-projects.md
+# 5.10); a lane whose pair names vertex_ai does not. A missing secret or accessor grant
 # stops hack/ci-deploy.sh at its FATAL line before Helm; a restriction finding,
 # or a key deleted while its secret remains, fails at the first agent call.
 GEMINI_KEY_FINDINGS = frozenset(
@@ -837,9 +919,10 @@ GEMINI_KEY_FINDINGS = frozenset(
 PULL_SWEEP_MEMBER = "serviceAccount:eval-pull-sweeper@kube-agents-prow.iam.gserviceaccount.com"
 
 # The Compute plant sweep (hack/ci_sweep_compute_plants.py, the periodic
-# ci-kube-agents-compute-sweep on main) lists and deletes the plant networks,
-# subnets, addresses and alert policies that a killed run left in a free
-# project. It holds one project-level custom role with exactly
+# ci-kube-agents-compute-sweep on main) lists and deletes the plant clusters,
+# forwarding rules, service attachments, backend services, health checks,
+# networks, subnets, addresses and alert policies that a killed run left in a
+# free project. It holds one project-level custom role with exactly
 # COMPUTE_SWEEP_PERMISSIONS, and nothing else on the project.
 # roles/compute.networkAdmin also covers the sweep, but it holds almost a
 # thousand permissions. A project without the grant fails every
@@ -886,6 +969,38 @@ COMPUTE_SWEEP_PERMISSIONS = frozenset({
     # list repairs it (docs/ci-pool-projects.md section 5.7).
     "monitoring.alertPolicies.list",
     "monitoring.alertPolicies.delete",
+    # `gcloud container clusters list`, and `clusters delete --async` for a
+    # cluster labelled managed-by=kube-agents-bench. No container.operations.get:
+    # with --async gcloud returns before any operation read.
+    "container.clusters.list",
+    "container.clusters.delete",
+    # `gcloud compute forwarding-rules list` (an aggregated list; both scopes
+    # held so a global plant rule cannot hide in a partial list), and
+    # `forwarding-rules delete --region` or `--global`. A PSC consumer
+    # endpoint (a rule whose target is a service attachment) is deleted under
+    # pscDelete, a producer rule under delete.
+    "compute.forwardingRules.list",
+    "compute.forwardingRules.delete",
+    "compute.forwardingRules.pscDelete",
+    "compute.globalForwardingRules.list",
+    "compute.globalForwardingRules.delete",
+    "compute.globalForwardingRules.pscDelete",
+    # `gcloud compute service-attachments list`, and `service-attachments
+    # delete --region` (regional only).
+    "compute.serviceAttachments.list",
+    "compute.serviceAttachments.delete",
+    # `gcloud compute backend-services list` (aggregated), and
+    # `backend-services delete --region` or `--global`.
+    "compute.backendServices.list",
+    "compute.backendServices.delete",
+    "compute.regionBackendServices.list",
+    "compute.regionBackendServices.delete",
+    # `gcloud compute health-checks list` (aggregated), and `health-checks
+    # delete --region` or `--global`.
+    "compute.healthChecks.list",
+    "compute.healthChecks.delete",
+    "compute.regionHealthChecks.list",
+    "compute.regionHealthChecks.delete",
 })
 
 # Every identity that leases a pool project and runs hack/ci-eval-pr.sh in it,
@@ -913,7 +1028,7 @@ CI_HEALTH_BOT_MEMBER = "serviceAccount:eval-dashboard-publisher@kube-agents-prow
 # (scripts/eval_dashboard/pool_state.py, which runs POOL_STATE_CHECKS as the
 # bot). Together they cover every read those checks make, and none writes;
 # securityReviewer alone lacks projects.get and the three describes (role
-# definitions read 2026-09-25). The one cross-project read is CHECK_WARM_CACHE,
+# definitions read 2026-09-25). The cross-project reads are CHECK_WARM_CACHE's,
 # which the scan does not run. Granted by bench/tf/fleet
 # (`pool_state_readers`), kept equal by test, checked below.
 POOL_STATE_READER_ROLES = {
@@ -1020,17 +1135,32 @@ FLEET_RECONCILER_MEMBER = "serviceAccount:seeded-fleet-reconciler@kube-agents-pr
 FLEET_RECONCILER_ROLES = {
     # instanceAdmin.v1: the stack plants a bare VM (`startup_fail`, main.tf), and
     # the create needs instances.*, disks.*, images.useReadOnly and subnetworks.use.
+    # The reconcile's reset of that VM needs compute.instances.reset, which
+    # this role also grants.
     "roles/compute.instanceAdmin.v1",
     # loadBalancerAdmin: the stack plants a backend service and a health check on the
     # default pool's instance group (`drain_timeout`, defects-b.tf), and the create needs
     # compute.backendServices.*, compute.healthChecks.* and compute.instanceGroups.use.
+    # The rejected PSC endpoint's producer (psc-rejected-endpoint, main.tf) adds an
+    # unmanaged instance group and a regional health check and backend service.
     "roles/compute.loadBalancerAdmin",
-    # securityAdmin: the stack plants a VPC firewall rule (`allow_ssh_from_internet`,
-    # network.tf), and the create needs compute.firewalls.* and compute.networks.updatePolicy.
+    # securityAdmin: the stack plants VPC firewall rules (`world_open` and
+    # `world_open_deny_remote`, main.tf), and the create needs compute.firewalls.* and
+    # compute.networks.updatePolicy.
     "roles/compute.securityAdmin",
+    # networkAdmin: the stack plants a VPC network and peers it with `default`
+    # (`mtu_peer_declared`, main.tf), and the create needs compute.networks.create,
+    # .delete, .addPeering, .removePeering and .updatePeering, which no other role
+    # here carries. The rejected PSC endpoint (`psc_*`, main.tf) adds two VPCs and
+    # their subnets, a service attachment (compute.serviceAttachments.*, this role's
+    # alone), two forwarding rules (one a PSC endpoint) and an internal address.
+    "roles/compute.networkAdmin",
     "roles/compute.storageAdmin",
     "roles/compute.viewer",
     "roles/container.admin",
+    # gkehub.editor: the stack registers seeded-a to the fleet and turns on Config
+    # Sync for it (config-sync.tf): gkehub.memberships.* and gkehub.features.*.
+    "roles/gkehub.editor",
     "roles/iam.serviceAccountAdmin",
     "roles/iam.serviceAccountUser",
     "roles/resourcemanager.projectIamAdmin",
@@ -1079,6 +1209,7 @@ PLATFORM_GSA_ROLES = {
     "roles/monitoring.viewer",
     "roles/logging.viewer",
     "roles/gkehub.viewer",
+    "roles/recommender.viewer",
     "roles/cloudtrace.user",
     "roles/iam.serviceAccountUser",
     "roles/iam.securityReviewer",
@@ -1239,13 +1370,16 @@ _DENIAL_PATTERNS = (
 # A failed command with no stderr: nothing to match, nothing that says absent.
 NO_OUTPUT_REASON = "the command failed without output (killed, or gone before it could say why)"
 
+# gh with no credential at all (exit 4) names the login command; the read
+# never left the machine, so no path it was asked for is absent.
+_GH_NO_CREDENTIAL = re.compile(r"gh auth login")
 _UNREAD_PATTERNS = (
     re.compile(r"timed out after \d+s", re.I),
     re.compile(r"invalid_grant", re.I),
     re.compile(r"problem refreshing your current auth tokens", re.I),
     re.compile(r"reauthentication (?:required|failed)", re.I),
     # A retry-later reply, or gcloud's busy credential store, is not absence;
-    # the scan runs eight projects at once, and one wave of 429s would read
+    # the scan runs ten projects at once, and one wave of 429s would read
     # as several drifted. gRPC's retryable statuses, as gcloud prints them
     # (upper case, so a lower-case "unknown" in a message is not one); a
     # resource named kube-agents-evals-500 does not match.
@@ -1253,6 +1387,7 @@ _UNREAD_PATTERNS = (
     # A token the API rejected is a credential that expired mid-run, not an
     # absent resource: gcloud prints the gRPC status, or the HTTP 401 below.
     re.compile(r"\bUNAUTHENTICATED\b|Request had invalid authentication credentials"),
+    _GH_NO_CREDENTIAL,
     # A separator between the word and the code is required (`code=`, `status:
     # '`, `HTTP `, `HTTPError (`), so a resource named http500 or code503 is
     # not a status.
@@ -1763,8 +1898,8 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
     # "vertex_ai" (provision_ci_pool_project.sh writes it into the tfvars).
     # hack/ci-deploy.sh's per-lease helm upgrade annotates the
     # kubeagents-litellm KSA with this GSA, so a project missing the pair
-    # reds every run on Vertex AI that leases it (the Claude and Flash smoke
-    # jobs and the forge smoke variants) at the deploy's model-call gate (#1097).
+    # reds every run on Vertex AI that leases it (the lanes whose eval-model pair
+    # names vertex_ai, docs/ci-pool-projects.md 5.10) at the deploy's model-call gate (#1097).
     litellm_gsa_email = f"kubeagents-litellm-gsa@{project_id}.iam.gserviceaccount.com"
     rc, out, err = run_cmd([
         "gcloud", "iam", "service-accounts", "get-iam-policy",
@@ -2103,72 +2238,76 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
 
 
 def check_warm_cache_readers(project_id: str, project_number: str) -> CheckResult:
-    """Verify this project's Cloud Build and Compute SAs hold reader on the warm cache repository in WARM_CACHE_REPOSITORY_PROJECT."""
+    """Verify this project's Cloud Build and Compute SAs hold reader on each of PROW_READ_REPOSITORIES in WARM_CACHE_REPOSITORY_PROJECT."""
     details: List[str] = []
     warnings: List[str] = []
     findings: List[Finding] = []
     passed = True
-    prow_checked = False
-    # The warm cache image hack/ci-deploy.sh defaults CACHE_IMAGE to lives in the
-    # `us` multi-region repository of kube-agents-prow, not in us-central1.
-    rc, out, err = run_cmd([
-        "gcloud", "artifacts", "repositories", "get-iam-policy",
-        "kube-agents",
-        f"--project={WARM_CACHE_REPOSITORY_PROJECT}",
-        f"--location={WARM_CACHE_REPOSITORY_LOCATION}",
-        "--format=json",
-    ])
-    if rc != 0:
-        # A cross-project read. The pool project can be perfectly configured
-        # while the caller simply holds nothing on kube-agents-prow, which is
-        # the common case for anyone who is not the Prow service account.
-        if not _record_unreadable(
-            err,
-            f"Failed reading IAM policy for kube-agents-prow repository: {err.strip()}",
-            "Could not read the IAM policy on kube-agents-prow's kube-agents repository, so this "
-            "project's Cloud Build and Compute SAs were not checked for reader on the warm cache image",
-            details,
-            warnings,
-        ):
-            passed = False
-    else:
-        prow_checked = True
+    repositories_read = 0
+    cb_sa = f"serviceAccount:{project_number}@cloudbuild.gserviceaccount.com"
+    compute_sa = f"serviceAccount:{project_number}-compute@developer.gserviceaccount.com"
+    # Both live in the `us` multi-region location of kube-agents-prow, not in
+    # us-central1: the warm cache image hack/ci-deploy.sh defaults CACHE_IMAGE
+    # to, and the candidate images.
+    for repository, holds, finding_segment in PROW_READ_REPOSITORIES:
+        rc, out, err = run_cmd([
+            "gcloud", "artifacts", "repositories", "get-iam-policy",
+            repository,
+            f"--project={WARM_CACHE_REPOSITORY_PROJECT}",
+            f"--location={WARM_CACHE_REPOSITORY_LOCATION}",
+            "--format=json",
+        ])
+        if rc != 0:
+            # A cross-project read. The pool project can be perfectly configured
+            # while the caller simply holds nothing on kube-agents-prow, which is
+            # the common case for anyone who is not the Prow service account.
+            if not _record_unreadable(
+                err,
+                f"Failed reading IAM policy for kube-agents-prow repository {repository}: {err.strip()}",
+                f"Could not read the IAM policy on kube-agents-prow's {repository} repository, so this "
+                f"project's Cloud Build and Compute SAs were not checked for reader on {holds}",
+                details,
+                warnings,
+            ):
+                passed = False
+            continue
+        repositories_read += 1
         try:
             policy = _load_json(out)
-            cb_sa = f"serviceAccount:{project_number}@cloudbuild.gserviceaccount.com"
-            compute_sa = f"serviceAccount:{project_number}-compute@developer.gserviceaccount.com"
             readers = set()
             for b in policy.get("bindings", []):
                 if b.get("role") == "roles/artifactregistry.reader":
                     readers.update(b.get("members", []))
-            warm_cache_grant = (
-                f"gcloud artifacts repositories add-iam-policy-binding kube-agents --project={WARM_CACHE_REPOSITORY_PROJECT} "
+            grant = (
+                f"gcloud artifacts repositories add-iam-policy-binding {repository} --project={WARM_CACHE_REPOSITORY_PROJECT} "
                 f'--location={WARM_CACHE_REPOSITORY_LOCATION} --member="{{member}}" --role=roles/artifactregistry.reader'
             )
             if cb_sa not in readers:
                 passed = False
                 _drift(
-                    details, findings, "warm_cache/reader/cloudbuild",
-                    f"Cloud Build SA ({cb_sa}) missing roles/artifactregistry.reader on kube-agents-prow",
-                    warm_cache_grant.format(member=cb_sa),
+                    details, findings, f"warm_cache/{finding_segment}/cloudbuild",
+                    f"Cloud Build SA ({cb_sa}) missing roles/artifactregistry.reader on kube-agents-prow's {repository} repository",
+                    grant.format(member=cb_sa),
                 )
             if compute_sa not in readers:
                 passed = False
                 _drift(
-                    details, findings, "warm_cache/reader/compute",
-                    f"Compute SA ({compute_sa}) missing roles/artifactregistry.reader on kube-agents-prow",
-                    warm_cache_grant.format(member=compute_sa),
+                    details, findings, f"warm_cache/{finding_segment}/compute",
+                    f"Compute SA ({compute_sa}) missing roles/artifactregistry.reader on kube-agents-prow's {repository} repository",
+                    grant.format(member=compute_sa),
                 )
         except Exception as exc:
             passed = False
-            details.append(f"Failed parsing kube-agents-prow AR policy: {exc}")
+            details.append(f"Failed parsing kube-agents-prow AR policy for {repository}: {exc}")
 
     if not passed:
-        message = "Warm cache reader grants missing"
-    elif not prow_checked:
-        message = "Not checked: the warm cache repository's policy could not be read"
+        message = "Warm cache or candidate image reader grants missing"
+    elif repositories_read == 0:
+        message = "Not checked: the Prow project's repository policies could not be read"
+    elif repositories_read < len(PROW_READ_REPOSITORIES):
+        message = "Reader held on the repository whose policy was read; the other could not be read"
     else:
-        message = "Cloud Build and Compute SAs hold reader on the warm cache repository"
+        message = "Cloud Build and Compute SAs hold reader on the warm cache and candidate image repositories"
     return CheckResult(
         "Warm Cache Readers",
         passed,
@@ -2176,7 +2315,7 @@ def check_warm_cache_readers(project_id: str, project_number: str) -> CheckResul
         details=details,
         warnings=warnings,
         findings=findings,
-        read=prow_checked,
+        read=repositories_read > 0,
     )
 
 
@@ -2707,9 +2846,10 @@ def _fleet_state_result(
     converged = int(match.group("converged"))
     drifted = int(match.group("drifted"))
     unchecked = int(match.group("unchecked"))
+    not_ready = int(match.group("not_ready"))
     counts = (
         f"{converged} role(s) in their designed state, {drifted} drifted, "
-        f"{unchecked} whose state could not be read"
+        f"{unchecked} whose state could not be read, {not_ready} planted and not yet ready"
     )
     if drifted:
         return CheckResult(
@@ -2736,10 +2876,22 @@ def _fleet_state_result(
                 )),
             ],
         )
+    # An assertion the script had no credential to make (the declared-intent
+    # note, with no `gh` login) is outside every verdict, so it is advice
+    # here, not an unread: the roles were read, the note was not.
+    unasserted = [note for note in notes if FLEET_STATE_UNASSERTED_MARK in note]
     if presence.warnings:
+        presence.warnings = [*presence.warnings, *unasserted]
         return presence
+    if not_ready:
+        return CheckResult(
+            name,
+            True,
+            f"All {expected} fixture roles planted and reachable: {converged} in their designed state, "
+            f"{not_ready} planted and not yet ready (an age gate the clock clears)",
+        )
     return CheckResult(
-        name, True, f"All {expected} fixture roles planted, reachable and in their designed state"
+        name, True, f"All {expected} fixture roles planted, reachable and in their designed state", warnings=unasserted
     )
 
 
@@ -2794,6 +2946,7 @@ def _fleet_presence_result(
     written = int(match.group("written"))
     unresolved = int(match.group("unresolved"))
     unplanted = int(match.group("unplanted"))
+    expected -= int(match.group("gated") or 0)
     if written == expected and not unresolved and not unplanted:
         return CheckResult(name, True, f"All {expected} fixture roles planted and reachable")
 
@@ -2903,6 +3056,25 @@ def _gitops_repo_slug(project_id: str) -> str:
     return f"{GITOPS_REPO_ORG}/{project_id}{GITOPS_REPO_SUFFIX}"
 
 
+def pool_project_number(project_id: str) -> int:
+    """kube-agents-evals-N -> N; the bare kube-agents-evals, the pool's first project, is 1."""
+    found = POOL_PROJECT_NUMBER_RE.search(project_id)
+    # Never below the bare project's number: bash's integer division in
+    # hack/ci-eval-pr.sh truncates toward zero, and the two rules are held
+    # equal, so a number 0 (which no pool project has) lands on the first row.
+    return max(BARE_POOL_PROJECT_NUMBER, int(found.group(1))) if found else BARE_POOL_PROJECT_NUMBER
+
+
+def ledger_reader_for(project_id: str) -> Tuple[int, Optional[LedgerReader]]:
+    """The shard a pool project's repository sits in, and the App that reads it:
+    LEDGER_READER_SHARD_SIZE projects per App in number order, the rule
+    hack/ci-eval-pr.sh's ledger_reader_shard applies when it mints for the
+    project it leased. None for the App when the table has no row for the
+    shard yet: the project cannot be graded until that App is registered."""
+    shard = (pool_project_number(project_id) - 1) // LEDGER_READER_SHARD_SIZE
+    return shard, LEDGER_READERS[shard] if shard < len(LEDGER_READERS) else None
+
+
 def _load_audit_report():
     """The fleet-audit script as a module, proven able to run its note parser here.
 
@@ -2999,11 +3171,16 @@ def _gitops_path_state(repo_slug: str, path: str, raw: bool = False) -> tuple[st
     audit's reader admits `#` in a prefix, which an unencoded URL would drop
     as a fragment and probe a different path than the audit checks.
     """
+    return _gh_api_state(f"repos/{repo_slug}/contents/{urllib.parse.quote(path, safe='/')}", raw=raw)
+
+
+def _gh_api_state(api_path: str, raw: bool = False) -> tuple[str, str]:
+    """One `gh api <api_path>` read, classified as _gitops_path_state says."""
     cmd = ["gh", "api"]
     if raw:
         cmd += ["-H", f"Accept: {GITHUB_RAW_MEDIA_TYPE}"]
     try:
-        rc, out, err = run_cmd(cmd + [f"repos/{repo_slug}/contents/{urllib.parse.quote(path, safe='/')}"])
+        rc, out, err = run_cmd(cmd + [api_path])
     except UnicodeDecodeError as exc:
         return GITHUB_PATH_UNDECODABLE, f"not UTF-8: {exc}"
     if rc == 0:
@@ -3016,6 +3193,102 @@ def _gitops_path_state(repo_slug: str, path: str, raw: bool = False) -> tuple[st
     if _GH_NOT_FOUND_SPELLING.search(err or ""):
         return GITHUB_PATH_ABSENT, ""
     return GITHUB_PATH_FAILED, (err or "").strip()
+
+
+def _github_api_state_with_token(api_path: str, token: str) -> tuple[str, str]:
+    """The same read as _gh_api_state over urllib with a bearer token, for a
+    host without `gh`: the presubmit's image. Classified the same way: a
+    status in GITHUB_UNREAD_STATUSES, or no answer at all, is unread; 404 is
+    absent (of the path, or of the repository to this credential; the caller
+    tells them apart); anything else the API refused is a failure."""
+    request = urllib.request.Request(
+        f"{GITHUB_API_BASE}/{api_path}",
+        headers={"Authorization": f"Bearer {token}", "Accept": GITHUB_JSON_MEDIA_TYPE, "User-Agent": GITHUB_READ_USER_AGENT},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=_net_timeout(DEFAULT_TIMEOUT_SECONDS)) as response:
+            return GITHUB_PATH_PRESENT, response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        if exc.code == HTTP_NOT_FOUND:
+            return GITHUB_PATH_ABSENT, ""
+        if exc.code in GITHUB_UNREAD_STATUSES:
+            return GITHUB_PATH_UNREAD, f"HTTP {exc.code} from {api_path}"
+        return GITHUB_PATH_FAILED, f"HTTP {exc.code} from {api_path}"
+    except UnicodeDecodeError as exc:
+        return GITHUB_PATH_UNDECODABLE, f"not UTF-8: {exc}"
+    except ValueError:
+        # http.client refusing a header, or a response that was not HTTP: its
+        # message can quote a header value whole, so it is not repeated.
+        return GITHUB_PATH_UNREAD, f"the request to {api_path} could not be made: a header or the response was malformed"
+    except (urllib.error.URLError, OSError) as exc:
+        # URLError for a refused or unresolved connection, OSError (TimeoutError
+        # among them) for one that stalled: no answer, so nothing is known.
+        return GITHUB_PATH_UNREAD, f"no answer from {api_path}: {exc}"
+
+
+def gitops_seeded_file_repair(project_id: str, path: str, sha: str = "") -> str:
+    """The repair the scan names for a seeded file out of shape in `project_id`'s
+    repository: the one line that prints its replace command, naming the live
+    file's blob `sha` so the PUT replaces rather than conflicts (none for a
+    file that is missing)."""
+    return GITOPS_SEEDED_FILE_REPAIR.format(
+        seed_command=GITOPS_SEEDED_FILE_SEED_COMMANDS[path], repo=_gitops_repo_slug(project_id), sha=sha
+    )
+
+
+def gitops_seeded_file_state(project_id: str, path: str) -> tuple[str, str]:
+    """The blob a pool project's GitOps repository carries at a seeded path, for the seeded-fleet scan.
+
+    (GITHUB_PATH_PRESENT, <blob sha>) when the path is a file there;
+    (GITHUB_PATH_ABSENT, "") when the repository answered and the path is
+    not in it; (GITHUB_PATH_NO_CREDENTIAL, reason) when there was nothing to
+    read with, so no read was made; (GITHUB_PATH_UNREAD, reason) when a read
+    was made and nothing was learned: a refusal, a transient, or a 404 the
+    repository itself also answers, which is a private repository this
+    credential cannot see as often as a missing file; (GITHUB_PATH_FAILED,
+    reason) for a path that is a directory or an answer the API refused
+    outright. One contents read, plus one repository read on a 404. Through
+    `gh` where it is on PATH (its own credential store, or
+    GITOPS_READ_TOKEN_ENV, which gh honours); otherwise over urllib with the
+    token in GITOPS_READ_TOKEN_ENV, the presubmit's case.
+    """
+    repo_slug = _gitops_repo_slug(project_id)
+    token = os.environ.get(GITOPS_READ_TOKEN_ENV, "").strip()
+    if shutil.which("gh"):
+        read = _gh_api_state
+    elif token:
+        if not BEARER_CREDENTIAL_LINE_RE.fullmatch(token):
+            # Refused before any request, and never echoed: see BEARER_CREDENTIAL_LINE_RE.
+            return GITHUB_PATH_UNREAD, (
+                f"the credential in {GITOPS_READ_TOKEN_ENV} is not one line of printable characters "
+                "(a line break or a control character inside it), so nothing was read with it"
+            )
+
+        def read(api_path: str) -> tuple[str, str]:
+            return _github_api_state_with_token(api_path, token)
+    else:
+        return GITHUB_PATH_NO_CREDENTIAL, f"no GitHub credential: {GITOPS_READ_TOKEN_ENV} is unset and gh is not on PATH"
+    state, out = read(f"repos/{repo_slug}/contents/{urllib.parse.quote(path, safe='/')}")
+    if state == GITHUB_PATH_UNREAD and _GH_NO_CREDENTIAL.search(out):
+        return GITHUB_PATH_NO_CREDENTIAL, out
+    if state == GITHUB_PATH_PRESENT:
+        try:
+            payload = _load_json(out)
+        except Exception as exc:
+            return GITHUB_PATH_FAILED, f"the contents of {path} in {repo_slug} did not parse: {exc}"
+        sha = payload.get("sha") if isinstance(payload, dict) else None
+        if not sha:
+            return GITHUB_PATH_FAILED, f"{path} in {repo_slug} is not a file"
+        return GITHUB_PATH_PRESENT, str(sha)
+    if state == GITHUB_PATH_ABSENT:
+        visible, detail = read(GITOPS_REPO_API_PATH.format(repo=repo_slug))
+        if visible == GITHUB_PATH_PRESENT:
+            return GITHUB_PATH_ABSENT, ""
+        return GITHUB_PATH_UNREAD, (
+            f"{repo_slug} answers 404 for {path} and for the repository itself, so it is not visible to this "
+            f"credential (or does not exist); nothing is known about the file" + (f": {detail}" if detail else "")
+        )
+    return state, out
 
 
 def _names_nothing_to_the_audit(contents_json: str) -> bool:
@@ -3968,12 +4241,13 @@ def check_gitops_default_branch(project_id: str) -> CheckResult:
     return CheckResult(name, False, f"{repo_slug} does not default to {GITOPS_DEFAULT_BRANCH}", details=details, findings=findings)
 
 
-def _read_ledger_app_key(timeout: int = 30) -> Tuple[Optional[str], str]:
-    """The ledger App's PEM, read out of the build cluster. Returns (pem, reason).
+def _read_ledger_app_key(timeout: int = 30, key_holder: str = LEDGER_KEY_SECRET) -> Tuple[Optional[str], str]:
+    """A ledger App's PEM, read out of the build cluster. Returns (pem, reason).
 
     A None pem always carries a reason. Read from the cluster rather than from a
     file the operator supplies: the question is whether the key CI mounts can see
-    the repository, and a local copy cannot answer it.
+    the repository, and a local copy cannot answer it. key_holder names the App's
+    Secret (hack/eval/ledger-reader-apps.txt); the first App's by default.
     """
     context = f"gke_{PROW_BUILD_CLUSTER_PROJECT}_{PROW_BUILD_CLUSTER_ZONE}_{PROW_BUILD_CLUSTER}"
     credentials = (
@@ -3987,7 +4261,7 @@ def _read_ledger_app_key(timeout: int = 30) -> Tuple[Optional[str], str]:
         [
             "kubectl", "--context", context,
             "-n", LEDGER_KEY_NAMESPACE,
-            "get", "secret", LEDGER_KEY_SECRET,
+            "get", "secret", key_holder,
             "-o", f"jsonpath={{.data.{LEDGER_KEY_SECRET_ENTRY.replace('.', chr(92) + '.')}}}",
         ],
         timeout=timeout,
@@ -4003,7 +4277,7 @@ def _read_ledger_app_key(timeout: int = 30) -> Tuple[Optional[str], str]:
         # The secret exists and the entry does not, which kubectl reports as an
         # empty jsonpath rather than an error.
         return None, (
-            f"secret {LEDGER_KEY_SECRET} in {LEDGER_KEY_NAMESPACE} has no "
+            f"secret {key_holder} in {LEDGER_KEY_NAMESPACE} has no "
             f"{LEDGER_KEY_SECRET_ENTRY} entry"
         )
     try:
@@ -4020,15 +4294,18 @@ def _net_timeout(default: float) -> float:
     return max(NET_TIMEOUT_FLOOR_SECONDS, min(default, _RUN_DEADLINE - time.monotonic()))
 
 
-def _mint_ledger_token(pem: str, timeout: int = 15) -> Tuple[Optional[str], str, str]:
-    """Trade the App key for an installation token. Returns (token, status, message).
+def _mint_ledger_token(
+    pem: str, timeout: int = 15, reader: LedgerReader = LEDGER_READERS[0]
+) -> Tuple[Optional[str], str, str]:
+    """Trade an App key for an installation token. Returns (token, status, message).
 
     status is one of {"ok", "failed", "unverified"}, and the token is only ever
     returned, never logged: it is a live credential for every repository in the
     installation.
 
-    The token is narrowed to LEDGER_READ_PERMISSIONS, the three reads grading
-    pins, whatever the App is granted.
+    The token is narrowed to LEDGER_READ_PERMISSIONS, the four reads grading
+    pins, whatever the App is granted. reader is the shard's App (ledger_reader_for);
+    shard 0's by default.
     """
 
     def _b64(raw: bytes) -> bytes:
@@ -4041,7 +4318,7 @@ def _mint_ledger_token(pem: str, timeout: int = 15) -> Tuple[Optional[str], str,
             {
                 "iat": now - JWT_BACKDATE_SECONDS,
                 "exp": now + JWT_LIFETIME_SECONDS,
-                "iss": str(LEDGER_APP_ID),
+                "iss": str(reader.app_id),
             },
             separators=(",", ":"),
         ).encode()
@@ -4065,14 +4342,14 @@ def _mint_ledger_token(pem: str, timeout: int = 15) -> Tuple[Optional[str], str,
             return None, "unverified", "openssl is not on PATH, so no JWT could be signed"
         if rc != 0:
             return None, "failed", (
-                f"the key in secret {LEDGER_KEY_SECRET} would not sign a JWT: {err.strip()[:200]}"
+                f"the key in secret {reader.key_holder} would not sign a JWT: {err.strip()[:200]}"
             )
         with open(sig_path, "rb") as fh:
             signature = fh.read()
 
     jwt = (signing_input + b"." + _b64(signature)).decode("ascii")
     request = urllib.request.Request(
-        GITHUB_INSTALLATION_TOKEN_URL.format(installation=LEDGER_INSTALLATION_ID),
+        GITHUB_INSTALLATION_TOKEN_URL.format(installation=reader.installation_id),
         method="POST",
         headers={
             "Authorization": f"Bearer {jwt}",
@@ -4088,13 +4365,13 @@ def _mint_ledger_token(pem: str, timeout: int = 15) -> Tuple[Optional[str], str,
     except urllib.error.HTTPError as exc:
         if exc.code == 401:
             return None, "failed", (
-                f"GitHub rejected a JWT signed by secret {LEDGER_KEY_SECRET} (401). The stored key "
-                f"is not App {LEDGER_APP_ID}'s, which breaks ledger grading on every pool project"
+                f"GitHub rejected a JWT signed by secret {reader.key_holder} (401). The stored key "
+                f"is not App {reader.app_id}'s, which breaks ledger grading on every pool project of its shard"
             )
         if exc.code == 404:
             return None, "failed", (
-                f"App {LEDGER_APP_ID} has no installation {LEDGER_INSTALLATION_ID} (404). It was "
-                "uninstalled from gke-agentic, or the id moved; ledger grading is broken pool-wide"
+                f"App {reader.app_id} has no installation {reader.installation_id} (404). It was "
+                "uninstalled from gke-agentic, or the id moved; ledger grading is broken on every pool project of its shard"
             )
         if exc.code == 422:
             # The body asked for a permission the installation does not hold.
@@ -4102,10 +4379,10 @@ def _mint_ledger_token(pem: str, timeout: int = 15) -> Tuple[Optional[str], str,
             # on this answer, so every run on every pool project would stop.
             wanted = ", ".join(f"{k}: {v}" for k, v in LEDGER_READ_PERMISSIONS.items())
             return None, "failed", (
-                f"GitHub refused to mint {wanted} for App {LEDGER_APP_ID}'s installation "
-                f"{LEDGER_INSTALLATION_ID} (422): the installation no longer holds one of them. "
+                f"GitHub refused to mint {wanted} for App {reader.app_id}'s installation "
+                f"{reader.installation_id} (422): the installation no longer holds one of them. "
                 "hack/ci-eval-pr.sh's preflight mint asks for exactly these and stops the run on "
-                "this answer, so ledger grading is broken pool-wide until an organisation owner "
+                "this answer, so ledger grading is broken on every pool project of its shard until an organisation owner "
                 "restores the permission (or accepts a pending permission change) on the installation"
             )
         return None, "unverified", (
@@ -4128,9 +4405,9 @@ def _mint_ledger_token(pem: str, timeout: int = 15) -> Tuple[Optional[str], str,
     # `all` fails: an absent key is GitHub changing its response, not a flip.
     if body.get("repository_selection") == "all":
         return None, "failed", (
-            f"App {LEDGER_APP_ID}'s installation {LEDGER_INSTALLATION_ID} is "
+            f"App {reader.app_id}'s installation {reader.installation_id} is "
             "repository_selection: all, so it reads every gke-agentic repository rather than the "
-            "pool's. Set it back to `selected` with the -infra repositories listed"
+            "pool's. Set it back to `selected` with its shard's -infra repositories listed"
         )
 
     token = body.get("token")
@@ -4165,21 +4442,41 @@ def check_ledger_read_credential(project_id: str, timeout: int = 15) -> CheckRes
     """
     name = "Ledger Read Credential"
     repo_slug = _gitops_repo_slug(project_id)
+    # The App whose installation must hold this repository: the project's
+    # shard, which is where hack/ci-eval-pr.sh will mint from on a lease. A
+    # repository added to another shard's App reads as a 404 below.
+    shard, reader = ledger_reader_for(project_id)
+    # Messages count Apps from 1, as the App names and the table's rows do.
+    number = shard + 1
+    warnings: List[str] = []
+    if reader is None:
+        # No row for the shard yet: hack/ci-eval-pr.sh reads such a project
+        # through the first App with a warning, so that is what is checked,
+        # and the warning here says what the rollout still owes.
+        warnings.append(
+            f"{project_id} is on reader App {number} ({LEDGER_READER_SHARD_SIZE} projects per App, in "
+            f"number order) and hack/eval/ledger-reader-apps.txt has {len(LEDGER_READERS)} row(s), so the "
+            f"eval reads {repo_slug} through reader App 1 until the row exists. Register App {number} with "
+            "the same grants, install it on its ten repositories, mount its key, and append its row -- "
+            "see section 5.4 of docs/ci-pool-projects.md"
+        )
+        shard, reader = 0, LEDGER_READERS[0]
+    where = f"App {reader.app_id} (reader App {shard + 1} of {len(LEDGER_READERS)}, by the project's number)"
 
-    pem, reason = _read_ledger_app_key()
+    pem, reason = _read_ledger_app_key(key_holder=reader.key_holder)
     if pem is None:
-        return CheckResult(name, True, "Not checked", warnings=[Unread(
+        return CheckResult(name, True, "Not checked", warnings=[*warnings, Unread(
             f"Not checked: {reason}, so nothing here says whether the eval runner can read "
             f"{repo_slug}'s issues -- the read that failed on kube-agents-evals-6's first lease. "
-            f"The key is secret {LEDGER_KEY_SECRET} ({LEDGER_KEY_SECRET_ENTRY}) in namespace "
+            f"The key is secret {reader.key_holder} ({LEDGER_KEY_SECRET_ENTRY}) in namespace "
             f"{LEDGER_KEY_NAMESPACE} on cluster {PROW_BUILD_CLUSTER}"
         )])
 
-    token, status, message = _mint_ledger_token(pem, timeout=timeout)
+    token, status, message = _mint_ledger_token(pem, timeout=timeout, reader=reader)
     if status == "failed":
-        return CheckResult(name, False, "Ledger issues not readable", details=[message])
+        return CheckResult(name, False, "Ledger issues not readable", details=[message], warnings=warnings)
     if token is None:
-        return CheckResult(name, True, "Not checked", warnings=[Unread(
+        return CheckResult(name, True, "Not checked", warnings=[*warnings, Unread(
             f"{message}, so the eval runner's access to {repo_slug}'s issues is unknown"
         )])
 
@@ -4205,27 +4502,29 @@ def check_ledger_read_credential(project_id: str, timeout: int = 15) -> CheckRes
                 name,
                 True,
                 "Not checked",
-                warnings=[Unread(
+                warnings=[*warnings, Unread(
                     f"GitHub rate-limited the read of {repo_slug}'s issues, so the eval runner's "
                     "access to them was never established. Re-run when the limit resets"
                 )],
             )
         if exc.code == 403:
-            return CheckResult(name, False, "Ledger issues not readable", details=[
-                f"App {LEDGER_APP_ID} reaches {repo_slug} but is refused its issues "
+            return CheckResult(name, False, "Ledger issues not readable", warnings=warnings, details=[
+                f"{where} reaches {repo_slug} but is refused its issues "
                 f"(403 {exc.reason}). The token was just minted with `issues: read`, so this is "
                 "not a missing permission: the installation is suspended, or an organisation "
-                "IP allow list or SAML setting blocks App tokens from here. Pool-wide rather than "
+                "IP allow list or SAML setting blocks App tokens from here. App-wide rather than "
                 f"anything about {project_id}; clear it and re-run"
             ])
         if exc.code == 404:
             return CheckResult(name, False, "Ledger issues not readable", details=[
-                f"App {LEDGER_APP_ID} cannot see {repo_slug} at all (404). Its installation is "
-                "repository_selection: selected, so add this repository to it -- see section 5.4 "
-                "of docs/ci-pool-projects.md. (The same 404 covers a repository that does not "
+                f"{where} cannot see {repo_slug} at all (404). Its installation "
+                f"{reader.installation_id} is repository_selection: selected, so add this repository "
+                "to it (and, until the Prow job mounts this App's key, keep it on reader App 1's "
+                "installation as well, which is where the eval reads it meanwhile); see section 5.4 of "
+                "docs/ci-pool-projects.md. (The same 404 covers a repository that does not "
                 "exist; the check above settles which.)"
-            ])
-        return CheckResult(name, True, "Not checked", warnings=[Unread(
+            ], warnings=warnings)
+        return CheckResult(name, True, "Not checked", warnings=[*warnings, Unread(
             f"GitHub answered HTTP {exc.code} ({exc.reason}) instead of allowing or refusing the "
             f"read of {repo_slug}'s issues, so the eval runner's access is unknown. Re-run when "
             "it clears"
@@ -4236,12 +4535,12 @@ def check_ledger_read_credential(project_id: str, timeout: int = 15) -> CheckRes
             if "CERTIFICATE_VERIFY_FAILED" in str(exc)
             else "re-run from somewhere with egress to api.github.com"
         )
-        return CheckResult(name, True, "Not checked", warnings=[Unread(
+        return CheckResult(name, True, "Not checked", warnings=[*warnings, Unread(
             f"Could not reach api.github.com to read {repo_slug}'s issues "
             f"({type(exc).__name__}: {exc}), so the eval runner's access is unknown; {remedy}"
         )])
 
-    return CheckResult(name, True, f"App {LEDGER_APP_ID} can read {repo_slug}'s issues")
+    return CheckResult(name, True, f"{where} can read {repo_slug}'s issues", warnings=warnings)
 
 
 def check_gemini_api_key(project_id: str) -> CheckResult:
@@ -4430,6 +4729,99 @@ def check_gemini_api_key(project_id: str) -> CheckResult:
     else:
         message = "Key restricted, secret has an enabled version, runners granted"
     return CheckResult(name, passed, message, details, warnings, findings, read=True)
+
+
+def check_post_merge_sync(project_id: str) -> CheckResult:
+    """The post-merge sync's repository side: an enabled latest version of the
+    deploy key's secret, the fleet reconciler's accessor grant on it, and the
+    order-ledger declaration and budget in the GitOps repository. Metadata and
+    presence only: no read returns the key or a file's body. A read that is
+    refused or times out leaves its part unverified, as check_gemini_api_key
+    does, and a check that read some parts and not others passes with warnings.
+    """
+    name = CHECK_DISPLAY_NAMES[CHECK_POST_MERGE_SYNC]
+    repair = f"{POST_MERGE_SYNC_SCRIPT} {project_id}"
+    secret = POST_MERGE_SYNC_SECRET
+    details: List[str] = []
+    warnings: List[str] = []
+    problems: List[str] = []
+    read_any = False
+
+    def gcloud_json(cmd: List[str], what: str) -> Tuple[Optional[object], bool]:
+        """(parsed JSON, read): None with read True when the resource is absent."""
+        nonlocal read_any
+        rc, out, err = run_cmd(cmd)
+        if rc != 0:
+            # The absent line is not recorded here: the caller's problem says it once.
+            if _record_unreadable(err, "", f"Could not read {what} in {project_id}", [], warnings):
+                return None, False
+            read_any = True
+            return None, True
+        try:
+            parsed = json.loads(out or "null")
+        except ValueError as exc:
+            warnings.append(Unread(f"Could not read {what} in {project_id}: gcloud printed no JSON ({exc})"))
+            return None, False
+        read_any = True
+        return parsed, True
+
+    versions, versions_read = gcloud_json(
+        ["gcloud", "secrets", "versions", "list", secret, f"--project={project_id}", "--limit=1", "--format=json"],
+        f"the latest version of secret {secret}",
+    )
+    secret_exists = versions_read and versions is not None
+    if versions_read:
+        latest = (versions or [{}])[0].get("state", "") if versions is not None else ""
+        if latest == GEMINI_KEY_VERSION_ENABLED:
+            details.append(f"✓ Secret {secret} has an enabled latest version")
+        else:
+            problems.append(f"secret {secret} has no enabled latest version ({latest or 'absent'})")
+    # As check_gemini_api_key: the grant is read when the secret exists or its
+    # versions could not be read, and a policy that does not come back is unread.
+    if secret_exists or not versions_read:
+        policy, policy_read = gcloud_json(
+            ["gcloud", "secrets", "get-iam-policy", secret, f"--project={project_id}", "--format=json"],
+            f"the IAM policy of secret {secret}",
+        )
+        if policy_read and policy is None:
+            warnings.append(Unread(f"Could not read the IAM policy of secret {secret} in {project_id}, so the reconciler's grant is unverified"))
+        elif policy_read:
+            held = {
+                member
+                for binding in (policy or {}).get("bindings", [])
+                if binding.get("role") == POST_MERGE_SYNC_ACCESSOR_ROLE
+                for member in binding.get("members", [])
+            }
+            if FLEET_RECONCILER_MEMBER in held:
+                details.append(f"✓ the fleet reconciler holds {POST_MERGE_SYNC_ACCESSOR_ROLE} on {secret}")
+            else:
+                problems.append(f"the fleet reconciler lacks {POST_MERGE_SYNC_ACCESSOR_ROLE} on secret {secret}")
+    repo_slug = _gitops_repo_slug(project_id)
+    for path in POST_MERGE_SYNC_SEEDED_PATHS:
+        state, out = _gitops_path_state(repo_slug, path)
+        if state == GITHUB_PATH_PRESENT:
+            read_any = True
+            details.append(f"✓ {repo_slug} carries {path}")
+        elif state == GITHUB_PATH_ABSENT:
+            # gh answers 404 for an absent file and for a repository the token
+            # cannot see; both readings are named, as the sibling checks do.
+            read_any = True
+            problems.append(
+                f"{repo_slug} has no {path}, or this token cannot read the repository "
+                "(gh answers 404 to both; the github_repo_and_app check says which)"
+            )
+        elif state == GITHUB_PATH_FAILED:
+            read_any = True
+            problems.append(f"could not read {path} in {repo_slug}: {out}")
+        else:
+            warnings.append(Unread(f"Not checked: {path} in {repo_slug} could not be read: {out}"))
+    if problems:
+        details.extend(problems)
+        return CheckResult(name, False, f"{'; '.join(problems)} (run {repair})", details, warnings, read=read_any)
+    if not read_any:
+        return CheckResult(name, True, "Not checked", details, warnings, read=False)
+    message = "Partly unverified" if warnings else "Deploy key secret, reconciler grant, declaration and budget in place"
+    return CheckResult(name, True, message, details, warnings, read=True)
 
 
 def _probe_github_app_identity(
@@ -5013,6 +5405,7 @@ def run_checks(
     run(CHECK_GITLAB_WORKLOAD_MANIFEST, lambda: check_gitlab_workload_manifest(project_id))
     run(CHECK_LEDGER_READ_CREDENTIAL, lambda: check_ledger_read_credential(project_id))
     run(CHECK_GEMINI_KEY, lambda: check_gemini_api_key(project_id))
+    run(CHECK_POST_MERGE_SYNC, lambda: check_post_merge_sync(project_id))
     if CHECK_TOKEN_MINTER in wanted:
         run(CHECK_TOKEN_MINTER, lambda: check_token_minter(project_id, app_id, location))
     elif CHECK_TOKEN_MINTER_KMS in wanted:

@@ -64,7 +64,9 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 	"github.com/gke-labs/kube-agents/a2a/lib/stepmsg"
+	"github.com/gke-labs/kube-agents/a2a/lib/taskguard"
 )
 
 const (
@@ -81,7 +83,7 @@ const (
 	// (the `secret_env` of the hooks.outbound entry); the bridge sets it per
 	// child. In a single-profile CLI process hermes's secret scope falls
 	// through to the process environment, which is what makes this work.
-	ActivitySecretEnv = "A2A_ACTIVITY_SECRET"
+	ActivitySecretEnv = "A2A_ACTIVITY_SECRET" // #nosec G101 -- an env var name, not a credential
 	// ActivityURLEnv tells the child where its deliveries go. hermes reads
 	// the URL from the managed config the bridge writes; the variable is for
 	// the record and for test stubs standing in for hermes.
@@ -204,12 +206,12 @@ const (
 	ActivityStatusError       = "error"
 	ActivityStatusInterrupted = "interrupted"
 
-	redactedValue = "[redacted]"
+	redactedValue = answerscrub.Redacted
 )
 
 // What of an input reaches the bus does not depend on the executor mode,
 // because this stream is retained for days and copied into eval records.
-// First, redactedKeyPattern and its siblings name input keys whose values
+// First, answerscrub.SecretLookingKey names input keys whose values
 // never go on the bus, so the trace still says a secret-looking key was
 // there. Then every remaining string value becomes its shape (shapeValue):
 // the graders on the inject lane read tool names (an entry's tool, a
@@ -222,7 +224,7 @@ const (
 // for, and, on a kanban_create that made a card, the card's id. A title is
 // the one place a value taken from the arguments is published, and it is a
 // short identifier the renderer needs (a cluster, a file's tail, a search
-// query, a card's title), passed through scrubInlineSecrets as a net. The
+// query, a card's title), given the task's full scrub (titleText) as a net. The
 // model's reasoning is read for the step boundary it marks and is not
 // published: a model that has read a secret may restate it, and a scrubber
 // is not a contract.
@@ -259,33 +261,6 @@ var taskIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 // writeScopeFile writes one file of a child scope; a variable only so a
 // test can observe the order the two files are written in.
 var writeScopeFile = os.WriteFile
-
-var (
-	// A key is secret-looking when one of the words is a whole component of
-	// it (access_token, AWS_SECRET_ACCESS_KEY, api-key, private_key, and in camelCase
-	// accessToken, clientSecret, dbPassword), not a substring (tokenizer,
-	// secretName): the latter are names, and blanking them would put
-	// "[redacted]" where the worker adapter's trace carries the value.
-	// A count or a path that ends in the word (max_tokens, credentials_file,
-	// accessTokenExpiry) is blanked too; that is the accepted price of
-	// catching SECRET_KEY. The camelCase form is case-sensitive: the word
-	// starts a component when any letter or digit precedes its capital (so
-	// an acronym prefix counts: AWSSecretAccessKey, DBPassword, IDToken), and
-	// ends one at the end, a separator or the next capital. A key that opens
-	// with the word is handled apart (redactedCamelHeadPattern below).
-	redactedKeyPattern = regexp.MustCompile(`(?i)(?:^|[_.-])(?:token|secret|password|passwd|passphrase|authorization|cookie|set-cookie|api[_-]?key|private[_-]?key|ssh[_-]?key|signing[_-]?key|key[_-]?data|credential)s?(?:$|[_.-])`)
-	// An all-caps key with the word as an unseparated suffix (PGPASSWORD,
-	// DBPASSWORD, MYSQLPASSWORD): the libpq spelling, not an exotic one.
-	redactedUpperSuffixPattern = regexp.MustCompile(`[A-Z0-9](?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|COOKIE|CREDENTIAL)S?$`)
-	redactedCamelKeyPattern    = regexp.MustCompile(`[A-Za-z0-9](?:Token|Secret|Password|Passwd|Passphrase|Authorization|Cookie|Api[_-]?Key|APIKey|Private[_-]?Key|Ssh[_-]?Key|SSHKey|Signing[_-]?Key|Key[_-]?Data|Credential)s?(?:$|[_.-]|[A-Z])`)
-	// A camelCase key that opens with the word and goes on in another
-	// component (secretAccessKey, SecretKey, tokenValue, passwordHash) is a
-	// credential unless the next component says it is a name, a reference
-	// or a location of one: secretName, SecretRef, tokenPath, credentialsFile,
-	// passwordId stay.
-	redactedCamelHeadPattern = regexp.MustCompile(`^(?i:token|secret|password|passwd|passphrase|authorization|cookie|api[_-]?key|private[_-]?key|ssh[_-]?key|signing[_-]?key|key[_-]?data|credential)s?[A-Z]`)
-	camelHeadNamePattern     = regexp.MustCompile(`^(?i:token|secret|password|passwd|passphrase|authorization|cookie|api[_-]?key|private[_-]?key|ssh[_-]?key|signing[_-]?key|key[_-]?data|credential)s?(?:Name|Names|Ref|Refs|Path|Paths|File|Files|Id|Ids)?$`)
-)
 
 // schemaKeyPattern is what an object key must look like to be published
 // under shape mode: a tool schema's key, letters, digits, underscore or dash,
@@ -544,6 +519,11 @@ type activityState struct {
 	// stepRefused says a step record was refused at encoding and the log
 	// has said so; one line per task (publishSteps).
 	stepRefused atomic.Bool
+
+	// secrets is the secret values this task's tool results carried
+	// (answerscrub.Seen), redacted out of its answer and cleared when it
+	// finalizes.
+	secrets answerscrub.Seen
 
 	// The heartbeat goroutine's lifecycle. Entries are not queued: the door
 	// publishes each one on the delivering request, under run.mu, so no
@@ -843,7 +823,7 @@ const debugErrorTextCap = 320
 // debugErrorText is a failed call's error text for its activity entry: ""
 // unless BRIDGE_DEBUG_ERROR_TEXT is true, else the first line of hermes's
 // error_message (or of the result, when hermes gave none), run through
-// scrubInlineSecrets and capped.
+// answerscrub.ScrubInline and capped.
 func debugErrorText(d hookDelivery) string {
 	if !debugErrorTextOn() {
 		return ""
@@ -857,7 +837,7 @@ func debugErrorText(d hookDelivery) string {
 			text = string(d.Extra.Result)
 		}
 	}
-	return oneLinePreview(scrubInlineSecrets(text), debugErrorTextCap)
+	return oneLinePreview(answerscrub.ScrubInline(text), debugErrorTextCap)
 }
 
 // debugErrorTextOn reports whether the BRIDGE_DEBUG_ERROR_TEXT switch is on.
@@ -898,16 +878,6 @@ func durationMillis(n json.Number) int64 {
 		return int64(f)
 	}
 	return 0
-}
-
-// secretLookingKey says whether a value under this key never goes on the
-// bus: a secret word as a whole component in any spelling, or a camelCase
-// key that opens with the word and goes on in something other than a name.
-func secretLookingKey(k string) bool {
-	if redactedKeyPattern.MatchString(k) || redactedCamelKeyPattern.MatchString(k) || redactedUpperSuffixPattern.MatchString(k) {
-		return true
-	}
-	return redactedCamelHeadPattern.MatchString(k) && !camelHeadNamePattern.MatchString(k)
 }
 
 // redactInput returns the tool input fit for the bus: the structure with
@@ -1066,7 +1036,7 @@ func redactKeys(v any) any {
 	switch t := v.(type) {
 	case map[string]any:
 		for k, val := range t {
-			if secretLookingKey(k) {
+			if answerscrub.SecretLookingKey(k) {
 				t[k] = redactedValue
 			} else {
 				t[k] = redactKeys(val)
@@ -1125,7 +1095,7 @@ func (b *Bridge) childManagedScope(taskID string) (dir string, err error) {
 	var env []byte
 	src := b.cfg.ManagedScopeDir
 	if src != "" {
-		raw, rerr := os.ReadFile(filepath.Join(src, managedConfigFile))
+		raw, rerr := os.ReadFile(filepath.Join(src, managedConfigFile)) // #nosec G304 -- the operator-set managed scope directory, not task data
 		switch {
 		case rerr == nil:
 			// UseNumber: the copy has to carry the operator's pins as written,
@@ -1140,7 +1110,7 @@ func (b *Bridge) childManagedScope(taskID string) (dir string, err error) {
 		case !errors.Is(rerr, os.ErrNotExist):
 			return "", fmt.Errorf("managed config %s: %w", src, rerr)
 		}
-		raw, rerr = os.ReadFile(filepath.Join(src, managedEnvFile))
+		raw, rerr = os.ReadFile(filepath.Join(src, managedEnvFile)) // #nosec G304 -- same directory as above
 		switch {
 		case rerr == nil:
 			env = raw
@@ -1247,6 +1217,11 @@ func (b *Bridge) listenActivity() error {
 	b.activityLn = ln
 	b.activityDone = make(chan struct{})
 	b.activitySrv = &http.Server{
+		// net/http logs a handler panic it recovers with the panic's value,
+		// which may carry model or user text. The handler's own stages are
+		// guarded (taskguard), and anything net/http still recovers is
+		// logged here without it.
+		ErrorLog:          quietServerLog(b.cfg.Logger),
 		Handler:           mux,
 		ReadHeaderTimeout: activityReadHeaderTimeout,
 		ReadTimeout:       activityReadTimeout,
@@ -1337,8 +1312,10 @@ func (b *Bridge) closeActivity() {
 
 // handleActivity is the door. Every answer past the method check is 204:
 // hermes retries connection errors and 5xx and warns on 4xx, and a delivery
-// the door cannot use (unsigned, unmatched, unparseable) is not the sender's
-// problem to hear about per call. An entry is published on this request,
+// the door cannot use (unsigned, unmatched, unparseable, or one whose
+// routing or handling panicked: routeGuarded, takeDelivery) is not the
+// sender's problem to hear
+// about per call. An entry is published on this request,
 // under run.mu: hermes delivers from one background thread in order, so
 // the trace keeps call order, a publish costs the tool call nothing, and
 // there is no queue for finalize to race.
@@ -1359,13 +1336,47 @@ func (b *Bridge) handleActivity(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	run := b.runForSignature(r.Header.Get(hookSignatureHeader), body)
-	if run == nil {
+	sig := r.Header.Get(hookSignatureHeader)
+	run, decoded, runs, ok := b.routeGuarded(sig, body)
+	if !ok {
+		// Routing panicked: the delivery is dropped and its candidate runs
+		// are marked (routeGuarded). Still 204, so hermes doesn't retry a
+		// panic one delivery triggers into one per retry.
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if run == nil {
+		if decoded != nil {
+			b.collectCardWorkerSecrets(runs, decoded)
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	b.takeDelivery(run, body, decoded)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// takeDelivery is the door's work for a delivery routed to run, under
+// taskguard.Guard: a panic anywhere in it, the decode and the tool result's
+// secret collection included, is recovered, logged and counted once, and
+// marks the run panicked (markPanicked), so it ends failed with no answer
+// (panic.go) rather than publish one whose scrub missed a value. The
+// delivery is dropped, and the sender still gets the door's 204: the run
+// is already marked, and a 5xx would only make hermes retry it.
+func (b *Bridge) takeDelivery(run *taskRun, body []byte, decoded *hookDelivery) {
+	if taskguard.Guard(b.cfg.Logger, "activity delivery", []any{"task", run.origin.TaskID}, func() {
+		b.takeDeliveryUnguarded(run, body, decoded)
+	}) != nil {
+		markPanicked(run)
+	}
+}
+
+// takeDeliveryUnguarded is takeDelivery's work.
+func (b *Bridge) takeDeliveryUnguarded(run *taskRun, body []byte, decoded *hookDelivery) {
 	var d hookDelivery
-	if err := json.Unmarshal(body, &d); err != nil {
+	if decoded != nil {
+		d = *decoded
+	} else if err := json.Unmarshal(body, &d); err != nil {
 		// Signed for this task and unreadable, and which event it was
 		// cannot be known: an unreadable pre costs the trace nothing (the
 		// post carries the record whole), an unreadable post leaves its
@@ -1373,7 +1384,6 @@ func (b *Bridge) handleActivity(w http.ResponseWriter, r *http.Request) {
 		// trace either way and the marker does not count it. Said in the
 		// log.
 		b.cfg.Logger.Warn("activity delivery unparseable", "task", run.origin.TaskID, "err", err)
-		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	// observe under run.mu: it closes the call, and a finalize slipping in
@@ -1381,8 +1391,59 @@ func (b *Bridge) handleActivity(w http.ResponseWriter, r *http.Request) {
 	// and the entry would then be dropped as post-terminal - present in the
 	// trace neither as completed nor as interrupted.
 	act := run.act.Load()
+	// The result's secret values, for the answer's scrub, read before
+	// run.mu: the read is CPU only and bounded, and holding run.mu over it
+	// would hold the heartbeat and a finalize behind it. A value that lands
+	// after the answer was published scrubs nothing; the answer is out.
+	if d.Event == hookPostToolCall {
+		b.collectToolResult(act, d.Extra.Result)
+	}
+	b.observeDelivery(run, act, d)
+}
+
+// collectToolResult reads a tool result's secret values into the task's
+// seen set, for the answer's scrub; b.collectResult when a test set it.
+func (b *Bridge) collectToolResult(act *activityState, result json.RawMessage) {
+	if b.collectResult != nil {
+		b.collectResult(act, result)
+		return
+	}
+	act.secrets.CollectToolResult(result)
+}
+
+// markPanicked marks run touched by a recovered panic, under run.mu, so a
+// finalize that takes mu after it publishes no answer. A finalize already
+// past its check has published what it had, as for a secret value that
+// lands after the answer.
+func markPanicked(run *taskRun) {
 	run.mu.Lock()
-	entry, ok, steps := act.observe(d)
+	defer run.mu.Unlock()
+	run.panicked.Store(true)
+}
+
+// observeDelivery is the door's critical section: under run.mu, released by
+// defer, it observes the delivery and publishes what it closed. A panic in
+// it is recovered here, still under run.mu, and marks the run panicked
+// before the lock is released, so a finalize that takes mu next already
+// sees the mark and publishes no answer.
+func (b *Bridge) observeDelivery(run *taskRun, act *activityState, d hookDelivery) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if taskguard.Guard(b.cfg.Logger, "activity observation", []any{"task", run.origin.TaskID}, func() {
+		b.observeDeliveryLocked(run, act, d)
+	}) != nil {
+		run.panicked.Store(true)
+	}
+}
+
+// observeDeliveryLocked observes the delivery and publishes what it
+// closed. Caller holds run.mu.
+func (b *Bridge) observeDeliveryLocked(run *taskRun, act *activityState, d hookDelivery) {
+	observe := b.observe
+	if observe == nil {
+		observe = (*activityState).observe
+	}
+	entry, ok, steps := observe(act, d)
 	b.publishSteps(run, act, steps)
 	if ok {
 		if run.state == stateRunning {
@@ -1395,8 +1456,6 @@ func (b *Bridge) handleActivity(w http.ResponseWriter, r *http.Request) {
 			b.cfg.Logger.Warn("activity delivery after the terminal; dropped", "task", run.origin.TaskID, "tool", entry.Tool)
 		}
 	}
-	run.mu.Unlock()
-	w.WriteHeader(http.StatusNoContent)
 }
 
 // runForSignature finds the in-flight task a delivery belongs to: the CLI
@@ -1405,33 +1464,152 @@ func (b *Bridge) handleActivity(w http.ResponseWriter, r *http.Request) {
 // session id is read only after the signature verifies, so an unsigned body
 // cannot pick a task.
 func (b *Bridge) runForSignature(sig string, body []byte) *taskRun {
+	run, _, _ := b.routeDelivery(sig, body)
+	return run
+}
+
+// routeDelivery is runForSignature, also handing back what it read on the
+// way, so the door neither verifies nor decodes a body twice: the delivery,
+// when the pod's shared secret signed it and it decoded (nil otherwise),
+// and the snapshot of tasks it matched against.
+func (b *Bridge) routeDelivery(sig string, body []byte) (*taskRun, *hookDelivery, []*taskRun) {
+	return b.routeDeliveryNarrowing(sig, body, nil)
+}
+
+// routeDeliveryNarrowing is routeDelivery, keeping in *cands, when cands
+// is set, the runs the delivery could still be for as routing narrows
+// them: every run in flight, then, once a pod-wide delivery's session is
+// read and some run is on it, the runs on that session. A card worker's
+// delivery is on the worker's own session, which no run holds, so it
+// narrows nothing. routeGuarded marks those runs if
+// routing panics.
+func (b *Bridge) routeDeliveryNarrowing(sig string, body []byte, cands *[]*taskRun) (*taskRun, *hookDelivery, []*taskRun) {
 	if sig == "" {
-		return nil
+		return nil, nil, nil
 	}
+	runs := b.runsInFlight()
+	if cands != nil {
+		*cands = runs
+	}
+	b.routeStage("in-flight")
+	for _, r := range runs {
+		if a := r.act.Load(); a != nil && a.signed(sig, body) {
+			return r, nil, runs
+		}
+	}
+	if !hookSigned(b.cfg.ActivitySecret, sig, body) {
+		return nil, nil, runs
+	}
+	d := new(hookDelivery)
+	if err := json.Unmarshal(body, d); err != nil {
+		return nil, nil, runs
+	}
+	if d.SessionID == "" {
+		return nil, d, runs
+	}
+	if cands != nil {
+		if on := runsOnSession(runs, d.SessionID); len(on) > 0 {
+			*cands = on
+		}
+	}
+	b.routeStage("session")
+	for _, r := range runs {
+		if a := r.act.Load(); a != nil && a.sessionID == d.SessionID && (a.inTurn.Load() || a.waitingCard.Load()) {
+			return r, d, runs
+		}
+	}
+	return matchWorkerDeliveryRun(runs, *d), d, runs
+}
+
+// routeStage calls b.routeHook, when a test set it, at a routing stage.
+func (b *Bridge) routeStage(stage string) {
+	if b.routeHook != nil {
+		b.routeHook(stage)
+	}
+}
+
+// runsInFlight is every task run the bridge holds, read under b.mu,
+// released by defer.
+func (b *Bridge) runsInFlight() []*taskRun {
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	runs := make([]*taskRun, 0, len(b.tasks))
 	for _, r := range b.tasks {
 		runs = append(runs, r)
 	}
-	b.mu.Unlock()
+	return runs
+}
+
+// runsOnSession is the runs of runs whose hermes session is session.
+func runsOnSession(runs []*taskRun, session string) []*taskRun {
+	var on []*taskRun
 	for _, r := range runs {
-		if a := r.act.Load(); a != nil && a.signed(sig, body) {
-			return r
+		if a := r.act.Load(); a != nil && a.sessionID == session {
+			on = append(on, r)
 		}
 	}
-	if !hookSigned(b.cfg.ActivitySecret, sig, body) {
-		return nil
+	return on
+}
+
+// routeGuarded is routeDelivery under taskguard.Guard. A panic in routing
+// is recovered, logged and counted, and the delivery is dropped (ok is
+// false). Which task it was for can't be known, and a dropped
+// post_tool_call can carry a secret value the answer's scrub needed, so
+// every run it could still have been for is marked panicked (fails closed:
+// each ends failed internal-panic with no answer). That is the runs on its
+// session once routing had read one that some run holds, and otherwise
+// every run in flight (a card worker's delivery, or a panic before the
+// session was read).
+// One bad delivery can so fail several concurrent tasks, deliberately: a
+// missed secret is worse than a failed task. The count marked is logged,
+// never their ids or the delivery's text.
+func (b *Bridge) routeGuarded(sig string, body []byte) (run *taskRun, decoded *hookDelivery, runs []*taskRun, ok bool) {
+	var cands []*taskRun
+	if taskguard.Guard(b.cfg.Logger, "activity routing", nil, func() {
+		run, decoded, runs = b.routeDeliveryNarrowing(sig, body, &cands)
+	}) == nil {
+		return run, decoded, runs, true
 	}
-	var d hookDelivery
-	if err := json.Unmarshal(body, &d); err != nil || d.SessionID == "" {
-		return nil
+	if len(cands) == 0 {
+		// Routing panicked before it named any candidate (or named none):
+		// an empty set would fail nothing closed, so every run in flight.
+		cands = b.runsInFlight()
 	}
-	for _, r := range runs {
-		if a := r.act.Load(); a != nil && a.sessionID == d.SessionID && (a.inTurn.Load() || a.waitingCard.Load()) {
-			return r
-		}
+	for _, r := range cands {
+		markPanicked(r)
 	}
-	return matchWorkerDeliveryRun(runs, d)
+	b.cfg.Logger.Error("activity routing panic: delivery dropped and its candidate runs failed closed", "marked", len(cands))
+	return nil, nil, nil, false
+}
+
+// collectCardWorkerSecrets reads the Secret values of a post_tool_call
+// that matched no task's trace because its card's worker ran before the
+// task started waiting on its cards (a card runs as soon as it is filed,
+// while the coordinator's turn goes on), into the set of the task that
+// filed or tracks the card (cardWorkerRun), whose answer folds the card's
+// report in. Nothing else of the delivery is used: it stays out of the
+// trace, as before. d is the delivery routeDelivery verified and decoded,
+// and runs the tasks it matched against.
+func (b *Bridge) collectCardWorkerSecrets(runs []*taskRun, d *hookDelivery) {
+	if d.Event != hookPostToolCall || d.SessionID == "" {
+		return
+	}
+	// Matching the delivery to a run comes first, guarded on its own: no
+	// task is known yet, and a panic there leaves the delivery unused, as
+	// a delivery that matched nothing.
+	var run *taskRun
+	if taskguard.Guard(b.cfg.Logger, "card worker match", nil, func() {
+		run = cardWorkerRun(runs, *d)
+	}) != nil || run == nil {
+		return
+	}
+	// A panic in the collection marks the run, as takeDelivery does: that
+	// run's answer folds the card's report in. The record names its task.
+	if taskguard.Guard(b.cfg.Logger, "card worker delivery", []any{"task", run.origin.TaskID}, func() {
+		b.collectToolResult(run.act.Load(), d.Extra.Result)
+	}) != nil {
+		markPanicked(run)
+	}
 }
 
 // --- the heartbeat ---
@@ -1453,12 +1631,25 @@ func (b *Bridge) runActivity(run *taskRun) {
 		case <-a.stop:
 			return
 		case <-tick:
-			run.mu.Lock()
-			if run.state == stateRunning && a.heartbeatUnderBudget() {
-				b.publishProgress(run, a.progressLine(time.Now()))
-			}
-			run.mu.Unlock()
+			// A panicking tick is logged and counted and skipped; the
+			// heartbeat goes on (panic.go).
+			_ = taskguard.Guard(b.cfg.Logger, "heartbeat", []any{"task", run.origin.TaskID}, func() {
+				b.heartbeatTick(run, a)
+			})
 		}
+	}
+}
+
+// heartbeatTick is one heartbeat publish, under run.mu, released by defer.
+func (b *Bridge) heartbeatTick(run *taskRun, a *activityState) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.state == stateRunning && a.heartbeatUnderBudget() {
+		line := b.progressLine
+		if line == nil {
+			line = (*activityState).progressLine
+		}
+		b.publishProgress(run, line(a, time.Now()))
 	}
 }
 

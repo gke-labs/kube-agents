@@ -1219,6 +1219,46 @@
         flex-shrink: 0;
         user-select: none;
       }
+      .model-note {
+        margin: 8px 16px 0;
+        padding: 8px 12px;
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+        background: var(--green-bg);
+        color: var(--text-primary);
+        font-size: 12.5px;
+      }
+      .model-note.failed {
+        background: var(--red-bg);
+      }
+      .model-note-head {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .model-note-reason {
+        margin-top: 4px;
+        color: var(--text-secondary);
+        font-size: 11.5px;
+        overflow-wrap: anywhere;
+      }
+      .model-note-lead {
+        margin-top: 8px;
+        font-weight: 600;
+      }
+      .model-note-yaml {
+        margin: 4px 0 6px;
+        padding: 8px;
+        background: var(--bg-surface);
+        border: 1px solid var(--border-color);
+        border-radius: 4px;
+        font-family: var(--font-mono);
+        font-size: 11px;
+        line-height: 1.4;
+        overflow: auto;
+        max-height: 160px;
+      }
       .header-model-select,
       .header-reasoning-select {
         background: transparent;
@@ -2369,6 +2409,27 @@
           </div>
         </header>
 
+        <div class="model-note" id="model-note" role="status" hidden>
+          <div class="model-note-head">
+            <div>
+              <div id="model-note-text"></div>
+              <div
+                class="model-note-reason"
+                id="model-note-reason"
+                hidden
+              ></div>
+            </div>
+            <button type="button" class="btn-msg-act" id="model-note-close">
+              Dismiss
+            </button>
+          </div>
+          <div class="model-note-lead" id="model-note-lead"></div>
+          <pre class="model-note-yaml" id="model-note-yaml"></pre>
+          <button type="button" class="btn-msg-act" id="model-note-copy">
+            Copy Helm values
+          </button>
+        </div>
+
         <section class="insights" aria-label="Agent metrics">
           <div
             class="tile"
@@ -2571,6 +2632,8 @@
             <div class="about" id="side-roster" hidden>
               <h3>Thread Default Agent</h3>
               <div class="roster-list" id="roster-default"></div>
+              <h3>Scoped Projects &amp; Clusters</h3>
+              <div class="roster-list" id="roster-scope"></div>
               <h3>Specialist Agents &amp; Watchers</h3>
               <div class="roster-list" id="roster-specialists"></div>
               <p class="about-caption">
@@ -2749,6 +2812,8 @@
                 <dt>Cluster</dt>
                 <dd id="about-cluster">&hellip;</dd>
               </dl>
+              <h3>Scoped Projects &amp; Clusters</h3>
+              <div class="roster-list" id="about-scope"></div>
               <h3>Install &amp; environment</h3>
               <dl id="about-environment">
                 <dt>Reading…</dt>
@@ -3091,8 +3156,11 @@
           >
             <input type="checkbox" id="feedback-include-context" checked />
             Attach environment context: versions, install and upgrade dates,
-            node/namespace/workload counts, skills seen. No names (cluster,
-            project, namespace, workload, user) are included.
+            node/namespace/workload counts, skills seen, and the agent's usage
+            block from the PlatformAgent status: usage counters, proposal
+            origins, top tools, token and spend totals, the enabled chat
+            interfaces and the times the agent and a person were last active. No
+            names (cluster, project, namespace, workload, user) are included.
           </label>
           <div
             class="skill-card"
@@ -3887,6 +3955,7 @@
       const CHANNELS_POLL_MS = 15000;
       const CHAT_LIST_POLL_MS = 30000;
       const INSIGHTS_POLL_MS = 30000;
+      const SCOPE_POLL_MS = 30000;
       // The server caches the GitHub release read for an hour, but checks
       // cluster patch state live. Polling every 30s keeps the purple PR badge current.
       const RELEASE_POLL_MS = 30000;
@@ -4305,7 +4374,7 @@
           noteMessageActivity(t.id, replyMsg);
           if (onScreen(t.id)) {
             const rows = $("chat-stream").querySelectorAll(
-              '.message-row[data-role="agent"]',
+              '.message-row[data-role="agent"]:not([data-local-row="1"])',
             );
             const last = rows[rows.length - 1];
             const extra = renderMessageActivityHtml(replyMsg, {
@@ -4704,6 +4773,28 @@
         return id;
       }
 
+      // Changes an entry's text in place, so the buttons that already name
+      // its id copy and expand the new text; the dedupe key moves with it.
+      function updateArtifactText(id, rawText) {
+        const artifact = artifactStore[id];
+        if (!artifact) return;
+        const oldKey = JSON.stringify([
+          artifact.title,
+          artifact.rawText,
+          artifact.isCode,
+          artifact.lang,
+        ]);
+        if (artifactIdByKey.get(oldKey) === id) artifactIdByKey.delete(oldKey);
+        artifact.rawText = rawText;
+        const newKey = JSON.stringify([
+          artifact.title,
+          artifact.rawText,
+          artifact.isCode,
+          artifact.lang,
+        ]);
+        if (!artifactIdByKey.has(newKey)) artifactIdByKey.set(newKey, id);
+      }
+
       // Splits on ``` fences first, so code keeps its blank lines and is never
       // run through the inline rules; the info string after the opening fence
       // (```yaml) is used as the code block header label. opts.live renders a
@@ -4915,6 +5006,32 @@
         return row;
       }
 
+      // Replaces a row's text in place: the body is rendered again and the
+      // row's own Copy and Expand act on the new text. Rows appended in the
+      // same minute with the same text share one artifact, so an entry that no
+      // longer holds `from` was already replaced through another row; this row
+      // then takes an entry of its own instead of rewriting that one.
+      function replaceRowText(row, role, from, to) {
+        const bubble = row.querySelector(".message-bubble");
+        if (bubble) bubble.innerHTML = renderAuthorBody(role, to);
+        const copyBtn = row.querySelector(".msg-actions [data-copy-art]");
+        const openBtn = row.querySelector(".msg-actions [data-open-art]");
+        const artifact = copyBtn && artifactStore[copyBtn.dataset.copyArt];
+        if (!artifact || artifact.rawText === to) return;
+        if (artifact.rawText === from) {
+          updateArtifactText(artifact.id, to);
+          return;
+        }
+        const own = registerArtifact(
+          artifact.title,
+          to,
+          artifact.isCode,
+          artifact.lang,
+        );
+        copyBtn.dataset.copyArt = own;
+        if (openBtn) openBtn.dataset.openArt = own;
+      }
+
       let centreLastDay = "";
 
       function appendTo(container, role, text, tag, at, card, meta, msg) {
@@ -5040,14 +5157,24 @@
 
       function updateComposer() {
         const busy = isThreadBusy(findThread(activeId));
-        $("btn-send").disabled = busy;
+        const input = $("prompt-input");
+        $("btn-send").disabled =
+          busy && !isLocalSlashCommand(input ? input.value : "");
         document.querySelectorAll(".chip[data-prompt]").forEach((c) => {
           c.disabled = busy;
         });
       }
 
       function updateSideComposer() {
-        $("side-send").disabled = pane.mode === "post" && !!inflight[pane.id];
+        const busy = pane.mode === "post" && !!inflight[pane.id];
+        const input = $("side-input");
+        $("side-send").disabled =
+          busy && !isLocalSlashCommand(input ? input.value : "");
+      }
+
+      function syncComposerButton(input) {
+        if (input && input.id === "side-input") updateSideComposer();
+        else updateComposer();
       }
 
       function updateTitle() {
@@ -5327,6 +5454,7 @@
           [...pinnedIds],
           channelErrors[view] || "",
           posts.map((p) => [p.id, p.message_count, p.last_active, p.summary]),
+          posts.length === 0 && view === "alerts" ? lastScope : null,
         ]);
         if (!toBottom && sig === feedSig) return;
         feedSig = sig;
@@ -5334,8 +5462,12 @@
         const top = feed.scrollTop;
         if (posts.length === 0) {
           const error = channelErrors[view];
-          feed.innerHTML = `<div class="empty-state"><div>${escapeHtml(error ? "Could not load posts." : ch.empty)}</div>
+          if (!error && view === "alerts") {
+            feed.innerHTML = renderAlertsEmptyStateHtml(lastScope);
+          } else {
+            feed.innerHTML = `<div class="empty-state"><div>${escapeHtml(error ? "Could not load posts." : ch.empty)}</div>
           ${error ? `<div>${escapeHtml(error)}</div>` : ""}</div>`;
+          }
         } else {
           feed.innerHTML = posts.map((p) => postHtml(p, ch)).join("");
         }
@@ -5473,7 +5605,7 @@
 
       // ---- Right pane: a post's thread, Agents Roster, or About this agent. ----
 
-      const pane = { mode: null, id: "", latestId: null };
+      const pane = { mode: null, id: "", latestId: null, lastMsgId: 0 };
       let paneToken = 0;
 
       function openSide(mode) {
@@ -5500,6 +5632,7 @@
       function closeSide() {
         pane.mode = null;
         pane.id = "";
+        pane.lastMsgId = 0;
         paneToken++;
         pending.side = null;
         $("side-pane").hidden = true;
@@ -5525,6 +5658,7 @@
         openSide("post");
         pane.id = id;
         pane.latestId = null;
+        pane.lastMsgId = 0;
         $("side-input").value = "";
         $("side-title").innerText = "Thread";
         $("side-sub").innerText = post ? postSubject(post) : id;
@@ -5541,6 +5675,10 @@
         await refreshPane(true);
       }
 
+      function sideLocalRows(body) {
+        return [...body.querySelectorAll('[data-local-row="1"]')];
+      }
+
       // Re-reads the open post's transcript and redraws it when it changed.
       // Returns false when the read failed.
       async function refreshPane(force) {
@@ -5552,24 +5690,94 @@
           return true;
         const body = $("side-body");
         if (result.error) {
-          if (force)
+          if (force) {
+            const localRows = sideLocalRows(body);
             body.replaceChildren(
               messageRow(
                 "agent",
                 `Could not load this thread: ${result.error}`,
                 "error",
               ),
+              ...localRows,
             );
+          }
           return false;
         }
         const data = result.data;
         if (!force && data.latest_id === pane.latestId) return true;
         pane.latestId = data.latest_id;
         const follow = force || nearBottom(body);
+        const localRows = sideLocalRows(body);
         body.replaceChildren();
         pending.side = null;
         const messages = data.messages || [];
-        if (messages.length === 0)
+        const turn = inflight[id];
+        localRows.forEach((el) => {
+          const baseId = Number(el.dataset.afterMsgId || 0);
+          const fallbackUser = el.dataset.afterFallbackUser;
+          if (fallbackUser) {
+            const userMatch = messages.find(
+              (m) =>
+                typeof m.id === "number" &&
+                m.id > baseId &&
+                m.role === "user" &&
+                (!m.author || m.author === "user") &&
+                (m.content || "").trim() === fallbackUser,
+            );
+            if (userMatch) {
+              const replyMatch = messages.find(
+                (m) =>
+                  typeof m.id === "number" &&
+                  m.id > userMatch.id &&
+                  m.role === "assistant",
+              );
+              el.dataset.afterMsgId = String((replyMatch || userMatch).id);
+            }
+            delete el.dataset.afterFallbackUser;
+          }
+          const inflightText = el.dataset.afterInflightText;
+          if (!inflightText) return;
+          const match = messages.find(
+            (m) =>
+              typeof m.id === "number" &&
+              m.id > baseId &&
+              m.role === "user" &&
+              (!m.author || m.author === "user") &&
+              (m.content || "").trim() === inflightText,
+          );
+          if (match) {
+            el.dataset.afterMsgId = String(match.id);
+            delete el.dataset.afterInflightText;
+          } else if (!turn || (turn.text || "").trim() !== inflightText) {
+            delete el.dataset.afterInflightText;
+          }
+        });
+        const numericMsgs = messages.filter(
+          (m) => typeof m.id === "number" && m.id > 0,
+        );
+        const firstMsgId = numericMsgs.length ? numericMsgs[0].id : 0;
+        pane.lastMsgId = numericMsgs.length
+          ? numericMsgs[numericMsgs.length - 1].id
+          : 0;
+        const inflightLocals = [];
+        const anchoredLocals = [];
+        localRows.forEach((el) => {
+          if (el.dataset.afterInflightText) {
+            inflightLocals.push(el);
+            return;
+          }
+          const afterId = Number(el.dataset.afterMsgId || 0);
+          if (afterId === 0 && firstMsgId > 0) {
+            if (!el.dataset.beforeMsgId) {
+              el.dataset.beforeMsgId = String(firstMsgId);
+            }
+            if (Number(el.dataset.beforeMsgId) < firstMsgId) return;
+          } else if (afterId > 0 && firstMsgId > 0 && afterId < firstMsgId) {
+            return;
+          }
+          anchoredLocals.push(el);
+        });
+        if (messages.length === 0) {
           body.appendChild(
             messageRow(
               "agent",
@@ -5577,6 +5785,12 @@
               "empty",
             ),
           );
+          anchoredLocals.forEach((el) => body.appendChild(el));
+        } else if (firstMsgId > 0) {
+          anchoredLocals
+            .filter((el) => Number(el.dataset.afterMsgId || 0) === 0)
+            .forEach((el) => body.appendChild(el));
+        }
         let lastAgentIdx = -1;
         messages.forEach((m, i) => {
           if ((m.author || m.role) !== "user" && m.role === "assistant")
@@ -5595,19 +5809,48 @@
           const role = m.author || (m.role === "user" ? "user" : "agent");
           const meta =
             i === lastAgentIdx && lastTurnMeta[id] ? lastTurnMeta[id] : null;
-          body.appendChild(
-            messageRow(role, m.content, "", m.timestamp, m.card, meta, m),
+          const row = messageRow(
+            role,
+            m.content,
+            "",
+            m.timestamp,
+            m.card,
+            meta,
+            m,
           );
+          if (typeof m.id === "number" && m.id > 0) {
+            row.dataset.msgId = String(m.id);
+          }
+          body.appendChild(row);
+          if (typeof m.id === "number" && m.id > 0) {
+            const nextNumeric = messages
+              .slice(i + 1)
+              .find((nx) => typeof nx.id === "number" && nx.id > 0);
+            const nextId = nextNumeric ? nextNumeric.id : Infinity;
+            anchoredLocals
+              .filter((el) => {
+                const afterId = Number(el.dataset.afterMsgId || 0);
+                return afterId >= m.id && afterId < nextId;
+              })
+              .forEach((el) => body.appendChild(el));
+          }
         });
+        if (messages.length > 0 && firstMsgId === 0) {
+          anchoredLocals.forEach((el) => body.appendChild(el));
+        }
         refreshSkillsBars();
-        const turn = inflight[id];
         if (turn) {
           const users = messages.filter(
             (m) => m.role === "user" && (!m.author || m.author === "user"),
           );
           const last = users.length ? users[users.length - 1].content : "";
-          if ((last || "").trim() !== turn.text.trim())
-            body.appendChild(messageRow("user", turn.text));
+          if ((last || "").trim() !== turn.text.trim()) {
+            const uRow = messageRow("user", turn.text);
+            uRow.dataset.inflightUser = "1";
+            uRow.dataset.inflightText = turn.text.trim();
+            body.appendChild(uRow);
+          }
+          inflightLocals.forEach((el) => body.appendChild(el));
           showPending("side", id);
         }
         if (follow) body.scrollTop = body.scrollHeight;
@@ -5621,19 +5864,30 @@
       // Sends a reply into the open post's session: the event triage or
       // scheduled session itself, which the server checks before the turn.
       async function sendFromSide() {
-        if (pane.mode !== "post" || inflight[pane.id]) return;
+        if (pane.mode !== "post") return;
         const input = $("side-input");
         const text = input.value.trim();
         if (!text) return;
+        if (isLocalSlashCommand(text)) {
+          input.value = "";
+          updateSideComposer();
+          handleSlashCommand(text, "side");
+          return;
+        }
+        if (inflight[pane.id]) return;
         input.value = "";
         if (handleSlashCommand(text, "side")) return;
         const id = pane.id;
         const turn = startInflight(id, text);
-        appendTo($("side-body"), "user", text);
+        const userRow = appendTo($("side-body"), "user", text);
+        userRow.dataset.inflightUser = "1";
+        userRow.dataset.inflightText = text;
         showPending("side", id);
         updateSideComposer();
 
         const outcome = await runTurn(id, text);
+        delete userRow.dataset.inflightUser;
+        delete userRow.dataset.inflightText;
         const meta =
           turn.steps && turn.steps.length > 0
             ? {
@@ -5648,7 +5902,7 @@
           if (outcome.error !== undefined) {
             appendTo($("side-body"), "agent", outcome.error, "error");
           } else if (!(await refreshPane(true))) {
-            appendTo(
+            const replyRow = appendTo(
               $("side-body"),
               "agent",
               outcome.reply || "(The agent returned an empty reply.)",
@@ -5657,6 +5911,8 @@
               undefined,
               meta,
             );
+            replyRow.dataset.fallbackReply = "1";
+            replyRow.dataset.fallbackUserText = text;
           }
         }
         updateSideComposer();
@@ -5664,6 +5920,242 @@
       }
 
       let lastInsights = null;
+      let lastScope = null;
+
+      function scopeOutcomeBadgeHtml(outcome) {
+        const key = String(outcome || "").toLowerCase();
+        const cls =
+          key === "ok"
+            ? "badge-green"
+            : key === "denied" || key === "api-disabled"
+              ? "badge-red"
+              : key === "unreachable" || key === "over-cap"
+                ? "badge-amber"
+                : "badge-grey";
+        const label = key || "unknown";
+        return `<span class="badge ${cls}" style="font-size:10.5px;padding:2px 8px;"><span class="badge-dot"></span>${escapeHtml(label)}</span>`;
+      }
+
+      function renderScopeRosterHtml(scopeData) {
+        if (!scopeData) {
+          return `<div class="roster-card">
+            <div class="roster-card-head">
+              <span class="roster-handle">Fleet scope</span>
+              ${scopeOutcomeBadgeHtml("loading")}
+            </div>
+            <div class="roster-status">Loading fleet scope and cluster connectivity…</div>
+          </div>`;
+        }
+        const projects = Array.isArray(scopeData.projects)
+          ? scopeData.projects
+          : [];
+        const failedContainers = (
+          Array.isArray(scopeData.containers) ? scopeData.containers : []
+        ).filter((c) => c && c.id && String(c.outcome || "").toLowerCase() !== "ok");
+        if (projects.length === 0 && failedContainers.length === 0) {
+          const fallbackCluster =
+            lastInsights && lastInsights.cluster && lastInsights.cluster.name
+              ? lastInsights.cluster
+              : null;
+          if (!fallbackCluster) {
+            return `<div class="roster-card"><div class="roster-status">No fleet scope snapshot reported yet.</div></div>`;
+          }
+          const loc = [fallbackCluster.location, fallbackCluster.project]
+            .filter(Boolean)
+            .join(" · ");
+          const fallbackOutcome =
+            scopeData.event_watcher && scopeData.event_watcher.healthy
+              ? "ok"
+              : "unknown";
+          return `<div class="roster-card">
+            <div class="roster-card-head">
+              <span class="roster-handle">${escapeHtml(fallbackCluster.name)}</span>
+              ${scopeOutcomeBadgeHtml(fallbackOutcome)}
+            </div>
+            <div class="roster-role">${escapeHtml(loc || "Install cluster")}</div>
+            <div class="roster-status">Discovery: install-cluster</div>
+          </div>`;
+        }
+        const projectCardsHtml = projects
+          .map((p) => {
+            const projID = p.id || "unknown";
+            const projVia =
+              (Array.isArray(p.via) ? p.via.join(", ") : p.via) || "scope";
+            const pClusters = Array.isArray(p.cluster_rows)
+              ? p.cluster_rows
+              : [];
+            const discoveredCount =
+              typeof p.clusters === "number" ? p.clusters : 0;
+            const emptyClustersText =
+              discoveredCount > 0
+                ? `${discoveredCount} ${discoveredCount === 1 ? "cluster" : "clusters"} discovered, profiles pending (${p.outcome || "unknown"}).`
+                : `No clusters active in this project (${p.outcome || "unknown"}).`;
+            const clustersHtml = pClusters.length
+              ? pClusters
+                  .map((c) => {
+                    const idLine = [c.project, c.location, c.name]
+                      .filter(Boolean)
+                      .join(" / ");
+                    const profName = c.profile || "none yet";
+                    const watchLabel = c.watching
+                      ? " · Event watcher active"
+                      : "";
+                    const rem =
+                      c.outcome !== "ok" && c.remediation
+                        ? `<div class="roster-status" style="margin-top:4px;color:var(--warn-fg, #b45309);">Onboarding hint: ${escapeHtml(c.remediation)}</div>`
+                        : "";
+                    return `<div style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border-subtle, rgba(128,128,128,0.18));">
+                      <div class="roster-card-head">
+                        <span class="roster-handle" style="font-size:12px;">${escapeHtml(idLine || c.name || c.profile || "cluster")}</span>
+                        ${scopeOutcomeBadgeHtml(c.outcome || p.outcome)}
+                      </div>
+                      <div class="roster-status">Profile: ${escapeHtml(profName)} · via ${escapeHtml(projVia)}${escapeHtml(watchLabel)}</div>
+                      ${rem}
+                    </div>`;
+                  })
+                  .join("")
+              : `<div class="roster-status" style="margin-top:4px;">${escapeHtml(emptyClustersText)}</div>`;
+            const projRem =
+              p.outcome !== "ok" && p.remediation
+                ? `<div class="roster-status" style="margin-top:6px;color:var(--warn-fg, #b45309);">Onboarding hint: ${escapeHtml(p.remediation)}</div>`
+                : "";
+            return `<div class="roster-card">
+              <div class="roster-card-head">
+                <span class="roster-handle">Project: ${escapeHtml(projID)}</span>
+                ${scopeOutcomeBadgeHtml(p.outcome)}
+              </div>
+              <div class="roster-role">Discovery source: ${escapeHtml(projVia || "scope")}</div>
+              ${projRem}
+              ${clustersHtml}
+            </div>`;
+          })
+          .join("");
+        const containerCardsHtml = failedContainers
+          .map((c) => {
+            const memberCount = typeof c.projects === "number" ? c.projects : 0;
+            const rem = c.remediation
+              ? `<div class="roster-status" style="margin-top:6px;color:var(--warn-fg, #b45309);">Onboarding hint: ${escapeHtml(c.remediation)}</div>`
+              : "";
+            return `<div class="roster-card">
+              <div class="roster-card-head">
+                <span class="roster-handle">Container: ${escapeHtml(c.id)}</span>
+                ${scopeOutcomeBadgeHtml(c.outcome)}
+              </div>
+              <div class="roster-role">Scope container · ${memberCount} ${memberCount === 1 ? "project" : "projects"} resolved</div>
+              ${rem}
+            </div>`;
+          })
+          .join("");
+        return projectCardsHtml + containerCardsHtml;
+      }
+
+      function renderScopeSection() {
+        const html = renderScopeRosterHtml(lastScope);
+        const rosterEl = $("roster-scope");
+        if (rosterEl) rosterEl.innerHTML = html;
+        const aboutEl = $("about-scope");
+        if (aboutEl) aboutEl.innerHTML = html;
+      }
+
+      function renderAlertsEmptyStateHtml(scopeData) {
+        const hasWatcher = Boolean(scopeData && scopeData.event_watcher);
+        const ew = (hasWatcher && scopeData.event_watcher) || {};
+        const sch = (scopeData && scopeData.schedule) || {};
+        const isWatching =
+          hasWatcher && ew.status === "watching" && Boolean(ew.healthy);
+        const isStarting =
+          hasWatcher &&
+          !isWatching &&
+          Boolean(ew.enabled) &&
+          ew.status === "starting";
+        const isDegraded =
+          hasWatcher &&
+          !isWatching &&
+          Boolean(ew.enabled) &&
+          ew.status === "degraded";
+        const ewBadgeCls = !hasWatcher
+          ? "badge-grey"
+          : isWatching
+            ? "badge-green"
+            : ew.enabled
+              ? "badge-amber"
+              : "badge-grey";
+        const ewBadgeLabel = !hasWatcher
+          ? "Loading"
+          : isWatching
+            ? "Watching"
+            : ew.enabled
+              ? isStarting
+                ? "Starting"
+                : isDegraded
+                  ? "Degraded"
+                  : "Unreachable"
+              : "Disabled";
+        const ewDetail = !hasWatcher
+          ? "Loading Kubernetes Event Watcher status…"
+          : ew.detail ||
+            "Kubernetes Event Watcher streams Warning events into # alerts as they occur.";
+        const alertsLeadText = !hasWatcher
+          ? "Checking Kubernetes Event Watcher status. Scheduled daily fleet audits run on their UTC schedule below."
+          : isWatching
+            ? "Proactive fleet monitoring is active. New Kubernetes warning incidents appear here automatically, and scheduled daily fleet audits run on their UTC schedule below."
+            : !ew.enabled
+              ? "Kubernetes Event Watcher is disabled for this install, so live warning incidents are not streamed here. Scheduled daily fleet audits still run on their UTC schedule below."
+              : isStarting
+                ? "Kubernetes Event Watcher is starting up and assembling its cluster watch set. Scheduled daily fleet audits still run on their UTC schedule below."
+                : isDegraded
+                  ? "Kubernetes Event Watcher is degraded and watching no clusters right now. Scheduled daily fleet audits still run on their UTC schedule below."
+                  : "Kubernetes Event Watcher is unreachable, so live warning incidents may not appear until it recovers. Scheduled daily fleet audits still run on their UTC schedule below.";
+        const nextName = sch.next_audit_name || "Daily fleet audit";
+        const nextAt = sch.next_audit_at || "";
+        const windowUtc = sch.window_utc || "";
+        let nextTimeText = windowUtc
+          ? `Daily window ${windowUtc}`
+          : "Daily window 06:20–09:20 UTC";
+        if (nextAt) {
+          const dt = new Date(nextAt);
+          if (!isNaN(dt.getTime())) {
+            const diffMin = Math.max(
+              0,
+              Math.round((dt.getTime() - Date.now()) / 60000),
+            );
+            const hrs = Math.floor(diffMin / 60);
+            const mins = diffMin % 60;
+            const rel = hrs > 0 ? `in ${hrs}h ${mins}m` : `in ${mins}m`;
+            nextTimeText = `${nextName} at ${nextAt} (${rel})`;
+          } else {
+            nextTimeText = `${nextName} at ${nextAt}`;
+          }
+        }
+        const promptText =
+          sch.starter_prompt ||
+          "@platform Run an on-demand cluster health and security posture check now";
+        return `<div class="feed-empty" style="max-width:560px;margin:24px auto;text-align:left;padding:18px 20px;border:1px solid var(--border-subtle, rgba(128,128,128,0.22));border-radius:10px;">
+          <div style="font-weight:600;font-size:14px;margin-bottom:6px;">${escapeHtml(CHANNELS.alerts.empty)}</div>
+          <div style="font-size:12.5px;opacity:0.85;margin-bottom:12px;">${escapeHtml(alertsLeadText)}</div>
+          <div style="display:flex;flex-direction:column;gap:8px;font-size:12.5px;margin-bottom:14px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <span><strong>Kubernetes Event Watcher:</strong> ${escapeHtml(ewDetail)}</span>
+              <span class="badge ${ewBadgeCls}" style="font-size:10.5px;padding:2px 8px;"><span class="badge-dot"></span>${escapeHtml(ewBadgeLabel)}</span>
+            </div>
+            <div><strong>Next scheduled daily audit:</strong> ${escapeHtml(nextTimeText)}</div>
+          </div>
+          <button type="button" class="roster-act" data-starter-prompt="${escapeHtml(promptText)}">Run on-demand health check now</button>
+        </div>`;
+      }
+
+      async function fetchScope() {
+        try {
+          const resp = await fetch("/api/scope");
+          if (!resp.ok) return;
+          const data = await resp.json();
+          lastScope = data;
+          renderScopeSection();
+          if (view === "alerts" && channelPosts.alerts.length === 0) {
+            renderFeed(false);
+          }
+        } catch (err) {}
+      }
 
       function openRoster() {
         openSide("roster");
@@ -5819,6 +6311,7 @@
           .filter((a) => !a.defaultAgent)
           .map(cardHtml)
           .join("");
+        renderScopeSection();
       }
 
       function renderAbout() {
@@ -5856,9 +6349,11 @@
           roles.appendChild(chip);
         });
         renderRepos();
+        renderScopeSection();
         renderEnvironment();
         if (!lastEnvironment) fetchEnvironment().then(renderEnvironment);
         if (!lastRelease) fetchRelease().then(renderEnvironment);
+        if (!lastScope) fetchScope();
       }
 
       // ---- Threads in the centre pane ----
@@ -6100,8 +6595,14 @@
 
       function sendFromInput() {
         const input = $("prompt-input");
-        if (isThreadBusy(findThread(activeId))) return;
         const text = input.value;
+        if (isLocalSlashCommand(text)) {
+          input.value = "";
+          updateComposer();
+          handleSlashCommand(text, "centre");
+          return;
+        }
+        if (isThreadBusy(findThread(activeId))) return;
         input.value = "";
         submitMessage(text);
       }
@@ -6184,7 +6685,12 @@
         }
 
         const u = data.usage || {};
-        if (!u.replicas_read) {
+        // The headline is the operator's totals since install when the
+        // PlatformAgent status carries them (source "platformagent"), which
+        // survive a LiteLLM restart; else the replicas' counters since each
+        // last restarted (source "litellm").
+        const sinceInstall = u.source === "platformagent";
+        if (!sinceInstall && !u.replicas_read) {
           setText("ins-tokens", "Not available", u.error);
           setText("ins-tokens-split", u.error || "", u.error);
           setText("ins-cost", "Not available", u.error);
@@ -6198,13 +6704,27 @@
           setText(
             "ins-cost",
             formatUSD(u.spend_usd),
-            "Estimated by LiteLLM from its price table",
+            sinceInstall
+              ? "Estimated by LiteLLM from its price table; the operator polls it every few minutes and keeps the total across its restarts"
+              : "Estimated by LiteLLM from its price table",
           );
           const partial = u.replicas_read < u.replicas_found;
+          const replicas = u.replicas_found
+            ? `${u.replicas_read} of ${u.replicas_found} replicas`
+            : "no replica read";
+          // The tile clips its note to one line, so the since-install note
+          // keeps the live replica reading in its tooltip.
+          const liveNote = u.live
+            ? `Live LiteLLM reading since its last restart: ${formatCount(u.live.total_tokens)} tokens, ${formatUSD(u.live.spend_usd)} · ${replicas}`
+            : `Live LiteLLM reading: ${replicas}`;
           const note = setText(
             "ins-usage-note",
-            `Since LiteLLM last restarted · ${u.replicas_read} of ${u.replicas_found} replicas`,
-            u.error,
+            sinceInstall
+              ? "Since install, as of the operator's last poll"
+              : `Since LiteLLM last restarted · ${replicas}`,
+            sinceInstall
+              ? [liveNote, u.error].filter(Boolean).join(" · ")
+              : u.error,
           );
           note.classList.toggle("warn", partial);
         }
@@ -6351,6 +6871,26 @@
           name: "fleet-audit-reports",
           cat: "fleet",
           desc: "Reads and compares stored fleet audit reports over time.",
+        },
+        {
+          name: "first-run-report",
+          cat: "fleet",
+          desc: "Answers what onboarding found, the full inventory, and where the first-run report went.",
+        },
+        {
+          name: "alert-history",
+          cat: "fleet",
+          desc: "Answers what the alert path saw and did from the on-pod event ledger.",
+        },
+        {
+          name: "cron-runs",
+          cat: "fleet",
+          desc: "Answers what a past scheduled job run posted, from the document the scheduler saved.",
+        },
+        {
+          name: "chat-delivery",
+          cat: "fleet",
+          desc: "Answers why alerts or reports do not reach chat while thread replies do, and how the home channel is set.",
         },
         {
           name: "fleet-upgrade-verification",
@@ -6585,6 +7125,11 @@
           cat: "lifecycle",
           desc: "Produces a pre-upgrade readiness brief covering deprecated APIs, PDBs and addon compatibility.",
         },
+        {
+          name: "decision-memory",
+          cat: "gitops",
+          desc: "Checks, records and recalls Git-backed operational decisions and incident lessons before opening pull requests.",
+        },
       ];
 
       const SKILL_BY_NAME = Object.fromEntries(
@@ -6602,6 +7147,16 @@
       const FEEDBACK_REPO = "gke-labs/kube-agents";
       // Placeholder address for private feedback until a real alias exists.
       const FEEDBACK_EMAIL = "kube-agents-feedback@google.com";
+
+      // "/feedback summary": the word after /feedback, the endpoint that
+      // returns the block chat prints for the same command, the row's tag, the
+      // line shown while it is read, and the line shown when it cannot be.
+      const FEEDBACK_SUMMARY_WORD = "summary";
+      const FEEDBACK_SUMMARY_PATH = "/api/feedback-summary";
+      const FEEDBACK_SUMMARY_TAG = "feedback summary";
+      const FEEDBACK_SUMMARY_PENDING = "Reading the usage summary\u2026";
+      const FEEDBACK_SUMMARY_UNAVAILABLE =
+        "The usage summary is not available right now.";
       // mailto: bodies past this length are copied to the clipboard instead,
       // since mail clients truncate long URLs.
       const FEEDBACK_MAILTO_MAX = 1800;
@@ -6985,10 +7540,12 @@
         const text = `Apply the $${name} skill: `;
         if (pane.mode === "post") {
           $("side-input").value = text;
+          updateSideComposer();
           $("side-input").focus();
         } else {
           if (view !== "thread") newChat();
           $("prompt-input").value = text;
+          updateComposer();
           $("prompt-input").focus();
         }
       }
@@ -8004,6 +8561,39 @@
         return lastEnvironment;
       }
 
+      // The text "/feedback summary" prints: GET /api/feedback-summary returns
+      // {text, available}, where text is the whole block with its own code
+      // fences, or the server's notice when the summary is not available. Both
+      // print as they are; a failed read prints one fixed line.
+      async function fetchFeedbackSummary() {
+        try {
+          const resp = await fetch(FEEDBACK_SUMMARY_PATH);
+          const data = await readBody(resp);
+          const text = resp.ok && data ? data.text : "";
+          if (typeof text === "string" && text.trim()) return text;
+        } catch (e) {}
+        return FEEDBACK_SUMMARY_UNAVAILABLE;
+      }
+
+      // Prints the summary as one row: the row appears at once with a
+      // placeholder and takes the summary's text in place when it arrives.
+      function postFeedbackSummary(where) {
+        const container = where === "side" ? $("side-body") : $("chat-stream");
+        const row = appendTo(
+          container,
+          "agent",
+          FEEDBACK_SUMMARY_PENDING,
+          FEEDBACK_SUMMARY_TAG,
+        );
+        markSideLocalRow(row, where);
+        return fetchFeedbackSummary().then((text) => {
+          if (!row.isConnected) return;
+          const follow = nearBottom(container);
+          replaceRowText(row, "agent", FEEDBACK_SUMMARY_PENDING, text);
+          if (follow) container.scrollTop = container.scrollHeight;
+        });
+      }
+
       // ---- Active LLM Model Selector: GET /api/models & POST /api/models ----
       let lastModels = null;
 
@@ -8031,7 +8621,7 @@
         // Update wrapper tooltip
         const wrap = $("header-model-wrap");
         if (wrap) {
-          wrap.title = `Preferred Model: ${activeModel} (${activeProvider})\nTarget: ${activeTarget}${data.reasoning_level ? "\nReasoning: " + data.reasoning_level : ""}\nClick dropdown to record preferred model on PlatformAgent and generate Helm values.`;
+          wrap.title = `Preferred model: ${activeModel} (${activeProvider})\nModel in use: ${data.model_in_use || "unknown"}\nTarget: ${activeTarget}${data.reasoning_level ? "\nReasoning: " + data.reasoning_level : ""}\nPick a model to test it through the inference gateway and record it as preferred. Only a Helm change switches the model in use.`;
         }
 
         // Group models by provider
@@ -8107,6 +8697,78 @@
               : `Reasoning Level: active model (${activeModel}) does not support reasoning configuration.`;
           }
         }
+        renderPreferredModelNote(data);
+      }
+
+      // The note under the header: what a pick in the model selector did,
+      // and the Helm values that switch the model in use. dismissedModelNote
+      // is the preferred model whose note the user closed; pickedModel is
+      // the model last picked in this page; failedModelNote is true while a
+      // failed pick's note shows, so a re-read of the models leaves it up.
+      let dismissedModelNote = "";
+      let pickedModel = "";
+      let failedModelNote = false;
+
+      function showModelNote(failed, text, reason, lead, yaml) {
+        $("model-note").classList.toggle("failed", failed);
+        $("model-note-text").textContent = text;
+        const reasonEl = $("model-note-reason");
+        reasonEl.textContent = reason || "";
+        reasonEl.hidden = !reason;
+        $("model-note-lead").textContent = lead;
+        $("model-note-yaml").textContent = yaml;
+        $("model-note-copy").textContent = "Copy Helm values";
+        $("model-note").hidden = false;
+      }
+
+      // A preferred model that is not the model in use: show the Helm
+      // values that switch to it, and for a pick made in this page whether
+      // it passed the gateway test.
+      function renderPreferredModelNote(data) {
+        if (failedModelNote) return;
+        const preferred = data.active_model || "";
+        const inUse = data.model_in_use || "";
+        if (
+          !preferred ||
+          !inUse ||
+          preferred === inUse ||
+          !(data.helm_values_yaml || "").includes(
+            `modelDefaultName: ${preferred}\n`,
+          ) ||
+          preferred === dismissedModelNote
+        ) {
+          $("model-note").hidden = true;
+          return;
+        }
+        const opt = (data.models || []).find(
+          (m) => m.id === preferred || m.model_target === data.active_target,
+        );
+        let recorded = `${preferred} is recorded as the preferred model.`;
+        if (preferred === pickedModel) {
+          recorded =
+            opt && opt.verified
+              ? `${preferred} answered a test request through the inference gateway and is recorded as the preferred model.`
+              : `${preferred} is recorded as the preferred model. It was not tested: this console has no inference gateway to ask.`;
+        }
+        showModelNote(
+          false,
+          `${recorded} The agent still runs on ${inUse}.`,
+          "",
+          `To switch the agent to ${preferred}, apply these Helm values:`,
+          data.helm_values_yaml,
+        );
+      }
+
+      // A pick the gateway did not answer for: nothing was recorded.
+      function showModelTestFailedNote(data) {
+        failedModelNote = true;
+        showModelNote(
+          true,
+          `${data.model} did not answer a test request through the inference gateway, so nothing was recorded. Check the model name and that your project can use it.`,
+          `Gateway's answer for ${data.target}: ${data.reason}.`,
+          `After that, switch the agent to ${data.model} with these Helm values:`,
+          data.helm_values_yaml,
+        );
       }
 
       async function switchReasoningLevel(level) {
@@ -8191,9 +8853,20 @@
           if (!resp.ok) {
             const errDetail =
               (data && (data.detail || data.error)) || `HTTP ${resp.status}`;
-            alert(`Failed to switch model: ${errDetail}`);
+            if (
+              data &&
+              data.error === "model_test_failed" &&
+              data.helm_values_yaml
+            ) {
+              showModelTestFailedNote(data);
+            } else {
+              alert(`Failed to switch model: ${errDetail}`);
+            }
             if (lastModels && select) select.value = lastModels.active_model;
           } else if (data) {
+            dismissedModelNote = "";
+            failedModelNote = false;
+            pickedModel = data.active_model || "";
             lastModels = data;
             renderModelDropdown(data);
             fetchInsights();
@@ -8773,7 +9446,7 @@
               : "?";
 
         const lines = [
-          "## Environment (no identifying names; counts, versions and dates only)",
+          "## Environment (no identifying names; counts, versions, dates and usage counters only)",
           "",
         ];
         lines.push("**kube-agents**");
@@ -8795,6 +9468,16 @@
           lines.push(
             `- Model: ${model.name}${model.provider ? ` via ${model.provider}` : ""}`,
           );
+        // The enabled chat interfaces, off status.usage.activeInterfaces as
+        // GET /api/environment copies and sorts it: the gateway's block
+        // prints them in its environment section, so they sit with the
+        // versions here, not in the Agent usage section below.
+        const interfaces =
+          env.usage && env.usage.fields
+            ? env.usage.fields.activeInterfaces
+            : undefined;
+        if (Array.isArray(interfaces))
+          lines.push(`- Chat interfaces: ${interfaces.join(", ") || "none"}`);
         const consoleBuild =
           [
             v.image_tag && `image ${v.image_tag}`,
@@ -8850,6 +9533,25 @@
         const missing = Object.keys(unavailable);
         if (missing.length)
           lines.push(`- Not readable by the console: ${missing.join(", ")}`);
+        // The PlatformAgent's status.usage block as GET /api/environment
+        // renders it: the usage, tools and performance lines of the block
+        // "/feedback summary" prints in chat. Counters, proposal origins, the
+        // broker's tool vocabulary, totals and the two last-active timestamps;
+        // the interface words are the Chat interfaces line above, and the
+        // server copies nothing else off the status.
+        if (
+          env.usage &&
+          Array.isArray(env.usage.lines) &&
+          env.usage.lines.length
+        ) {
+          lines.push("");
+          lines.push(
+            "**Agent usage** (PlatformAgent status: counters, proposal origins, tool vocabulary, totals and last-active times; no names)",
+          );
+          lines.push("```");
+          lines.push(...env.usage.lines);
+          lines.push("```");
+        }
         return lines.join("\n");
       }
 
@@ -8876,7 +9578,18 @@
       function usageStatsMarkdown() {
         const u = (lastInsights && lastInsights.usage) || {};
         const lines = ["## Usage statistics", ""];
-        if (u.replicas_read) {
+        if (u.source === "platformagent") {
+          lines.push(
+            `- Tokens since install (PlatformAgent status, as of the operator's last poll): ${formatCount(u.total_tokens)} (${formatCount(u.input_tokens)} in / ${formatCount(u.output_tokens)} out)`,
+          );
+          lines.push(
+            `- Estimated spend since install (LiteLLM price table, same reading): ${formatUSD(u.spend_usd)}`,
+          );
+          if (u.live && u.replicas_read)
+            lines.push(
+              `- Tokens since LiteLLM last restarted: ${formatCount(u.live.total_tokens)} (${formatCount(u.live.input_tokens)} in / ${formatCount(u.live.output_tokens)} out) across ${u.replicas_read} of ${u.replicas_found} replicas`,
+            );
+        } else if (u.replicas_read) {
           lines.push(
             `- Tokens since LiteLLM last restarted: ${formatCount(u.total_tokens)} (${formatCount(u.input_tokens)} in / ${formatCount(u.output_tokens)} out) across ${u.replicas_read} of ${u.replicas_found} replicas`,
           );
@@ -9067,6 +9780,52 @@
         }
       }
 
+      function markSideLocalRow(row, where) {
+        if (!row) return;
+        row.dataset.localRow = "1";
+        const container = where === "side" ? $("side-body") : $("chat-stream");
+        const pend = pending[where];
+        if (pend && pend.row && pend.row.parentNode === container) {
+          container.insertBefore(row, pend.row);
+          if (typeof row.scrollIntoView === "function") {
+            row.scrollIntoView({ block: "nearest" });
+          }
+        } else {
+          container.scrollTop = container.scrollHeight;
+        }
+        if (where !== "side") return;
+        let afterMsgId = String(pane.lastMsgId || 0);
+        let afterInflightText = "";
+        let afterFallbackUser = "";
+        let sawAnchor = false;
+        for (const el of container.querySelectorAll(
+          "[data-msg-id], [data-inflight-user], [data-fallback-reply]",
+        )) {
+          sawAnchor = true;
+          if (el.dataset.msgId) {
+            afterMsgId = el.dataset.msgId;
+            afterInflightText = "";
+            afterFallbackUser = "";
+          } else if (el.dataset.inflightUser === "1") {
+            afterInflightText = el.dataset.inflightText || "";
+            afterFallbackUser = "";
+          } else if (el.dataset.fallbackReply === "1") {
+            afterInflightText = "";
+            afterFallbackUser = el.dataset.fallbackUserText || "";
+          }
+        }
+        if (!sawAnchor && inflight[pane.id] && inflight[pane.id].text) {
+          afterInflightText = inflight[pane.id].text.trim();
+        }
+        row.dataset.afterMsgId = afterMsgId;
+        if (afterInflightText) {
+          row.dataset.afterInflightText = afterInflightText;
+        }
+        if (afterFallbackUser) {
+          row.dataset.afterFallbackUser = afterFallbackUser;
+        }
+      }
+
       // /feedback in the chat: posts an email draft into the thread as a card
       // with Copy, mail-client and edit actions. Nothing is sent by the page.
       function postFeedbackDraft(where, kindKey, title) {
@@ -9098,7 +9857,7 @@
           ${kind.emailOnly ? "" : `<button type="button" class="btn-msg-act" data-open-feedback="${escapeHtml(kindKey)}" data-feedback-title="${escapeHtml(title || "")}" data-feedback-github="1">Or file on GitHub</button>`}
         </div>
       </div>`;
-        container.scrollTop = container.scrollHeight;
+        markSideLocalRow(row, where);
         const refresh = () => {
           // Refresh the draft once the environment and report reads land, if they were not cached.
           if (!row.isConnected) return;
@@ -9437,7 +10196,7 @@
         },
         {
           token: "/feedback",
-          desc: "Draft a feedback email (bug, feature, usage, question) to paste and send; /feedback form for GitHub",
+          desc: "Draft a feedback email (bug, feature, usage, question) to paste and send; /feedback summary prints the usage summary; /feedback form for GitHub",
           local: "feedback",
         },
         {
@@ -9458,13 +10217,24 @@
         },
       ];
 
-      function handleSlashCommand(text, where) {
+      function findSlashCommand(text) {
         const trimmed = (text || "").trim();
-        if (!trimmed.startsWith("/")) return false;
+        if (!trimmed.startsWith("/")) return null;
         const cmdToken = trimmed.split(/\s+/)[0].toLowerCase();
-        const rest = trimmed.slice(cmdToken.length).trim();
         const def = SLASH_COMMANDS.find((c) => c.token === cmdToken);
-        if (!def) return false;
+        if (!def) return null;
+        return { def, rest: trimmed.slice(cmdToken.length).trim() };
+      }
+
+      function isLocalSlashCommand(text) {
+        const match = findSlashCommand(text);
+        return !!(match && match.def.local);
+      }
+
+      function handleSlashCommand(text, where) {
+        const match = findSlashCommand(text);
+        if (!match) return false;
+        const { def, rest } = match;
         if (def.local === "agents") {
           openRoster();
           return true;
@@ -9482,6 +10252,12 @@
           return true;
         }
         if (def.local === "feedback") {
+          // Exactly the word, in any case, as chat's IsFeedbackSummaryCommand
+          // reads it; checked before the kinds, which match by prefix.
+          if (rest.toLowerCase() === FEEDBACK_SUMMARY_WORD) {
+            postFeedbackSummary(where);
+            return true;
+          }
           const words = rest.split(/\s+/).filter(Boolean);
           const first = (words[0] || "").toLowerCase();
           const kindKey = first.startsWith("feat")
@@ -9509,15 +10285,17 @@
               "- `/feedback bug <title>` — a bug report with the environment attached.\n" +
               "- `/feedback feature <title>` — a feature request.\n" +
               "- `/feedback usage` — general use and statistics (tokens, spend, incidents, skills).\n" +
+              "- `/feedback summary` — print the usage summary here: environment, usage, tools and performance, with a feedback template.\n" +
               "- `/feedback question <title>` — a question.\n" +
               "- `/feedback form` — open the form instead (email or GitHub issue); the form has a **Polish** button that asks this install's own model to fix spelling and wording.\n\n" +
               "Reports carry versions, dates and counts only: no cluster, project, namespace, workload or user names.";
-            appendTo(
+            const row = appendTo(
               where === "side" ? $("side-body") : $("chat-stream"),
               "agent",
               helpMd,
               "help",
             );
+            markSideLocalRow(row, where);
             return true;
           }
           postFeedbackDraft(where, kindKey, words.slice(1).join(" "));
@@ -9544,12 +10322,14 @@
             "- `/skills` — Open the Skills pane (used here + catalog); `$skill-name` mentions a skill in a message.\n" +
             "- `/repos` — Show the GitOps repositories the agent can open pull requests on.\n" +
             "- `/feedback bug|feature|usage|question <title>` — Draft a feedback email to copy and paste; `/feedback form` for the form or a GitHub issue.\n" +
+            "- `/feedback summary` — Print the usage summary: environment, usage, tools and performance.\n" +
             "- `/export` — Download the active thread as Markdown.\n" +
             "- `/dense` — Toggle Compact / Comfortable layout.\n" +
             "- `Cmd/Ctrl + K` — Open the Quick Jump & Artifact Command Palette.";
           const container =
             where === "side" ? $("side-body") : $("chat-stream");
-          appendTo(container, "agent", helpMd, "help");
+          const row = appendTo(container, "agent", helpMd, "help");
+          markSideLocalRow(row, where);
           return true;
         }
         if (def.prompt) {
@@ -9596,6 +10376,7 @@
           const caret = replaceRange.start + inserted.length;
           input.setSelectionRange(caret, caret);
           closeAc();
+          syncComposerButton(input);
           input.focus();
         }
 
@@ -9622,6 +10403,7 @@
         }
 
         input.addEventListener("input", () => {
+          syncComposerButton(input);
           const val = input.value;
           const pos = input.selectionStart || 0;
           if (insideCodeFence(val, pos)) {
@@ -10154,6 +10936,13 @@
           selectThread(open.dataset.thread);
       });
       $("feed").addEventListener("click", (e) => {
+        const starter = e.target.closest("[data-starter-prompt]");
+        if (starter) {
+          if (view !== "thread" || isThreadBusy(findThread(activeId)))
+            newChat();
+          submitMessage(starter.dataset.starterPrompt);
+          return;
+        }
         const pin = e.target.closest("[data-pin]");
         if (pin) {
           togglePin(pin.dataset.pin);
@@ -10389,6 +11178,22 @@
       $("header-reasoning-select").addEventListener("change", (e) =>
         switchReasoningLevel(e.target.value),
       );
+      $("model-note-close").addEventListener("click", () => {
+        if (failedModelNote) {
+          failedModelNote = false;
+          $("model-note").hidden = true;
+          if (lastModels) renderPreferredModelNote(lastModels);
+          return;
+        }
+        dismissedModelNote = (lastModels && lastModels.active_model) || "";
+        $("model-note").hidden = true;
+      });
+      $("model-note-copy").addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText($("model-note-yaml").textContent);
+          $("model-note-copy").textContent = "Copied";
+        } catch (e) {}
+      });
       const tileModel = $("tile-model");
       if (tileModel) {
         tileModel.addEventListener("click", () =>
@@ -10426,10 +11231,12 @@
         const handle = btn.dataset.mentionAgent;
         if (pane.mode === "post") {
           $("side-input").value = `${handle} `;
+          updateSideComposer();
           $("side-input").focus();
         } else {
           newChat();
           $("prompt-input").value = `${handle} `;
+          updateComposer();
           $("prompt-input").focus();
         }
       });
@@ -10601,6 +11408,7 @@
       checkStatus();
       pollChannels();
       fetchInsights();
+      fetchScope();
       fetchEnvironment();
       fetchChatList();
       fetchRelease();
@@ -10609,6 +11417,7 @@
       setInterval(pollChannels, CHANNELS_POLL_MS);
       setInterval(fetchChatList, CHAT_LIST_POLL_MS);
       setInterval(fetchInsights, INSIGHTS_POLL_MS);
+      setInterval(fetchScope, SCOPE_POLL_MS);
       setInterval(fetchRelease, RELEASE_POLL_MS);
       setInterval(fetchModels, 60000);
       setInterval(pollAll, MESSAGES_POLL_MS);

@@ -25,6 +25,7 @@ import functools
 import json
 import re
 import shlex
+import subprocess
 import sys
 import unittest
 from dataclasses import dataclass, field
@@ -55,9 +56,11 @@ if str(_SCRIPTS_DIR) not in sys.path:
 # harness. Importing `command_policy` directly works only if the sys.path entry
 # above has already run, and import order inside a module is exactly the kind of
 # invisible precondition that turns into a skipped test later.
+import cluster_metadata_scope  # noqa: E402
 import command_policy  # noqa: E402
 import credential_proxy  # noqa: E402
 import mcp_policy  # noqa: E402
+import scope_exclude  # noqa: E402
 import task_confinement  # noqa: E402
 import watcher_policy  # noqa: E402
 
@@ -123,6 +126,7 @@ SOURCES: dict[str, Source] = {
         "agents/platform/scripts/credential_proxy.py",
         (
             "ALLOWED_EXECUTABLES",
+            "def withhold_own_logs(",
             "GIT_MUTATING_SUBCOMMANDS",
             "def read_only_enforced(",
             "def _sanitize_for_logging(",
@@ -131,7 +135,20 @@ SOURCES: dict[str, Source] = {
             "DESTRUCTIVE_SLACK_VERBS",
             "SLACK_REMOVE_ALLOWLIST",
             "SLACK_METHOD_SHAPE",
+            "REDACTED_OUTPUT_ROLES",
+            "def exec_response(",
+            "def redact_reply_body(",
         ),
+    ),
+    # C1 runs every tool-output case of this file through the broker's exec
+    # and MCP relay replies. The gateway hook's test
+    # (tests/test_litellm_redaction_shapes.py) reads the same file, so a case
+    # is added here once for both; a tool-output keep case the gateway masks on
+    # purpose goes on that test's DELIBERATELY_WIDER list. Its answer cases
+    # hold the answer scrubber (a2a/lib/answerscrub/shapes_test.go).
+    "credential_shapes_fixture": Source(
+        "tests/conformance/fixtures/credential-shapes.json",
+        ('"version": 1', '"cases"', '"tool-output"'),
     ),
     # B1 imports this module: the per-tool allowlist the broker applies to
     # every remote MCP call.
@@ -192,6 +209,14 @@ SOURCES: dict[str, Source] = {
         ("buildCredentialBrokerTokenReviewRole", "tokenreviews", "mcpRelayURLEnvVar", "mcpRelayPath =",
          "driftDetectorDefaultSubscription =", "credentialProxyWatcherAudience ="),
     ),
+    "kube_proxy_manifests_go": Source(
+        "k8s-operator/internal/controller/kube_proxy_manifests.go",
+        ("func buildKubeProxyDeployment(", "CREDENTIAL_PROXY_SESSION_AUDIENCE", "CREDENTIAL_PROXY_SESSION_CALLERS"),
+    ),
+    "k8s_api_proxy_server_go": Source(
+        "k8s-api-proxy/pkg/proxyserver/server.go",
+        ("sessionAudienceEnv", "sessionCallersEnv", "func parseSessionAudienceCallers("),
+    ),
     "manifest_helpers_go": Source(
         "k8s-operator/internal/controller/manifest_helpers.go",
         ("DefaultPlatformAgentVersion",),
@@ -204,8 +229,15 @@ SOURCES: dict[str, Source] = {
         # (system:auth-delegator), and A4 is once again a statement about how
         # that bind is bounded rather than about its absence. Deleting the
         # scoping is the mutation this anchor exists to make loud.
+        #
+        # "kind: Role" is the second document: the operator's write verbs on
+        # every namespaced kind it renders, rendered as a namespaced Role by
+        # the markers that carry `namespace=`. C5 asserts the ClusterRole
+        # grants no write verb on any of them,
+        # and that assertion is vacuous the day the Role document disappears
+        # with the grant moved back.
         "k8s-operator/config/rbac/role.yaml",
-        ("clusterrolebindings", "resourceNames"),
+        ("clusterrolebindings", "resourceNames", "kind: Role"),
     ),
     # The other Role a kustomize install ships. role.yaml is the operator's
     # ClusterRole and was for a long time the only RBAC A4 read; this one is
@@ -222,7 +254,9 @@ SOURCES: dict[str, Source] = {
         # is anchored too because it is the chart's RBAC object OUTSIDE that
         # block -- the one `make chart-sync` does not manage and a
         # block-scoped parse never reached.
-        ("END GENERATED RULES", "operator-leader-election-role"),
+        # The namespaced block is the chart's copy of role.yaml's Role
+        # document (the write verbs on every rendered kind); C5 reads it.
+        ("END GENERATED RULES", "operator-leader-election-role", "END GENERATED NAMESPACED RULES"),
     ),
     "admission_policy": Source(
         "k8s-operator/config/admission/agent-rbac-policy.yaml",
@@ -240,6 +274,19 @@ SOURCES: dict[str, Source] = {
         "charts/kube-agents/templates/a2a-gateway-pod-admission-policy.yaml",
         ("kube-agents.a2aGatewayPodPolicyEnabled", "policyName"),
     ),
+    # C1 reads the guard on the hindsight-postgresql NetworkPolicy, the only
+    # thing between a passwordless Postgres and the namespace. The template
+    # carries multi-line Helm comments, which helm_documents() cannot read, so
+    # the test slices the policy's block by these anchors instead.
+    "chart_hindsight": Source(
+        "charts/kube-agents/templates/hindsight.yaml",
+        (
+            "$postgresqlNetworkPolicy :=",
+            "{{- if $postgresqlNetworkPolicy }}",
+            "name: hindsight-postgresql",
+            "POSTGRES_HOST_AUTH_METHOD",
+        ),
+    ),
     # --- rendered output the operator is asserted against -----------------
     "shell_sandbox_manifests_go": Source(
         "k8s-operator/internal/controller/shell_sandbox_manifests.go",
@@ -247,11 +294,36 @@ SOURCES: dict[str, Source] = {
             "func buildShellSandboxServiceAccount",
             "shellSandboxServiceAccountName",
             "iam.gke.io/gcp-service-account",
+            "func shellSandboxRuntimeClassName(",
+        ),
+    ),
+    "agentprofile_pool_go": Source(
+        "k8s-operator/internal/controller/agentprofile_pool.go",
+        (
+            "RuntimeClassName: shellSandboxRuntimeClassName(agent)",
+        ),
+    ),
+    "a2a_session_runtime_operator": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        (
+            "a2aSessionRuntimeClassEnvVar",
+            "shellSandboxRuntimeClassName(agent)",
         ),
     ),
     "golden_default": Source(
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
         ("kind: Deployment", "policy.json"),
+    ),
+    # The settled fixture: the default CR reconciled until nothing changes,
+    # so it carries what later passes add (the A2A gateway Deployment and the
+    # bridge's activity hook) beside the roles every golden renders for the
+    # A2A stack. Not in _GOLDEN_KEYS: the first-pass invariants that walk
+    # those (one `-gateway` Deployment, say) don't hold for it, so a test that
+    # wants it reads it by name.
+    "golden_settled": Source(
+        "k8s-operator/internal/testing/testdata/platform/expected/"
+        "platformagent-settled.yaml",
+        ("name: platformagent-a2a-gateway", "name: platformagent-a2a-callout"),
     ),
     "golden_scoped_sa": Source(
         "k8s-operator/internal/testing/testdata/platform/expected/"
@@ -292,6 +364,20 @@ SOURCES: dict[str, Source] = {
     # A2A gateway's spawner stamps (Go module a2a). Two modules, so no Go test
     # can compare them, and a NetworkPolicy that selects nothing is
     # indistinguishable from one that is working.
+    # The broker's a2a-chat caller binding (#6090): the env name the operator
+    # renders, which the Python broker reads under its own constant. Two
+    # modules, so only this suite can see the two names drift apart.
+    "a2a_chat_callers_env_go": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("credentialProxyA2AChatCallersEnvVar =",),
+    ),
+    # The exec tier's list of the broker env it leaves out (#6090): the A2A
+    # gateway stays an allowed caller there, so its a2a-chat binding must not
+    # be on that list.
+    "exec_tier_env_go": Source(
+        "k8s-operator/internal/controller/credential_proxy_exec_tier.go",
+        ("credentialProxyA2AChatAudienceEnvVar: true,",),
+    ),
     "a2a_session_fence": Source(
         "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
         ("func buildA2ASessionNetworkPolicy", "a2aSessionComponent", "a2aPartOf ="),
@@ -299,8 +385,8 @@ SOURCES: dict[str, Source] = {
     # The A2A gateway's rendered ingress: its three fences and the gateway
     # container's declared ports, written by an operator Go test
     # (TestRenderedA2AGatewayIngressMatchesTheConformanceFixture) because no
-    # golden renders mode next with both doors armed (the next-mode golden is
-    # the example CR, which arms neither). The anchors are the collector's namespace and
+    # golden arms both doors (the door flags are operator env, unset when the
+    # goldens render). The anchors are the collector's namespace and
     # the metrics port's name: lose either and C1's assertion has nothing to
     # hold the fences to.
     "a2a_gateway_ingress_fixture": Source(
@@ -325,6 +411,39 @@ SOURCES: dict[str, Source] = {
     "a2a_inject_identity": Source(
         "a2a/gateway/gchat.go",
         ("func (g *Gateway) resolveInjectPrincipal", "injectEvalPrincipalPrefix"),
+    ),
+    # The run claims the gateway mints into a person's profile tasks (#4685,
+    # Track 7): which doors may mint them, and which task carries the
+    # interactive claim.
+    "a2a_run_claims": Source(
+        "a2a/gateway/run_claims.go",
+        ("func (g *Gateway) runClaimsFor", "func isTurnRoot", "func mintsRunClaims"),
+    ),
+    # The gateway's task start, which hands runClaimsFor's claims to the
+    # grant's mint and the authority block, and to nothing else.
+    "a2a_task_start": Source(
+        "a2a/gateway/gateway.go",
+        ("claims := g.runClaimsFor(ts)", "capRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)"),
+    ),
+    # The grant a profile task's claims are minted into.
+    "a2a_task_grant": Source(
+        "a2a/gateway/profiles.go",
+        ("func (g *Gateway) mintTaskCapability(",),
+    ),
+    # The gateway's other two mints, which name no run claims.
+    "a2a_trigger_grant": Source(
+        "a2a/gateway/trigger_ingress.go",
+        ("func (g *Gateway) handleTriggerSubmit(", "func (g *Gateway) mintTriggerGrant("),
+    ),
+    "a2a_plain_root": Source(
+        "a2a/gateway/authority.go",
+        ("func (g *Gateway) mintCapability(",),
+    ),
+    # The dispatcher's admission, which refuses an interactive child
+    # submission: the backstop to isTurnRoot.
+    "a2a_dispatch_admission": Source(
+        "a2a/dispatch/admission.go",
+        ("func (d *Dispatcher) admit", "case claims.Interactive && hk.kind == lib.SubmitKindChild"),
     ),
     # The operator-rendered Hermes bridge: built from the agent container, so
     # what it drops from that copy is the whole of what keeps it a separate
@@ -358,13 +477,29 @@ SOURCES: dict[str, Source] = {
         "a2a/gateway/gchat.go",
         ("func (g *Gateway) resolveA2AGooglePrincipal", "a2aGoogleCallerPrefix"),
     ),
+    # The A2A door's Microsoft Entra class: the same four seams, with the
+    # token checked locally against the tenant's keys rather than asked of
+    # an endpoint.
+    "a2a_door_entra": Source(
+        "a2a/gateway/a2adoor_entra.go",
+        (
+            "func (v *entraTokenVerifier) verify",
+            "func (v *entraTokenVerifier) identity",
+            "a2aEntraCallerPrefix =",
+            ") identifyEntra(",
+        ),
+    ),
+    "a2a_door_entra_identity": Source(
+        "a2a/gateway/gchat.go",
+        ("func (g *Gateway) resolveA2AEntraPrincipal", "a2aEntraCallerPrefix"),
+    ),
     "a2a_door_callers": Source(
         "a2a/gateway/a2adoor.go",
         ("func callerOf(",),
     ),
     "a2a_door_roster": Source(
         "a2a/gateway/gateway.go",
-        ("func (g *Gateway) rosterResolver", "a2aGoogleBackend"),
+        ("func (g *Gateway) rosterResolver", "a2aGoogleBackend", "a2aEntraBackend"),
     ),
     # The gateway's Slack identity rule: the allowlist gates, the map
     # overrides, and the member id is the principal otherwise.
@@ -382,26 +517,55 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/controller/manifest_helpers.go",
         ("labelPartOf",),
     ),
+    # The audit-report store's operator half (#5619): the env names it
+    # reserves, and the gateway-policy rule.
+    "audit_report_store_operator": Source(
+        "k8s-operator/internal/controller/audit_report_store.go",
+        ("auditReportStoreEnvNames", "auditReportStoreIngressRule("),
+    ),
+    # The listener itself, read as text: the suite does not import it (it
+    # needs FastAPI and cryptography).
+    "audit_report_store_listener": Source(
+        "agents/platform/scripts/audit_report_store.py",
+        ("ALLOWED_SUBJECT_ENV", "DEFAULT_API_SERVER", "DEFAULT_REPORTS_DIR"),
+    ),
+    # The task-credential verifier, read as text for the same reason
+    # (cryptography). The A3 permit row spells this permit as a literal; a
+    # rename in the verifier turns the anchor check red.
+    "task_credential_verifier": Source(
+        "agents/platform/scripts/task_credential.py",
+        ('PERMIT_VCS_UNATTENDED_WRITE = "vcs:unattended-write"',),
+    ),
     "operator_metrics_peer": Source(
         "k8s-operator/internal/controller/platformagent_manifests.go",
         ("operatorPodNameLabel", "operatorPodNameValue"),
     ),
     "a2a_spawner": Source(
         "a2a/gateway/spawn.go",
-        ("partOfValue", "sessionRole", "AutomountServiceAccountToken", "credentialProxySessionAudience"),
+        ("partOfValue", "sessionRole", "AutomountServiceAccountToken", "credentialProxySessionAudience", "SessionRuntimeClass"),
     ),
-    # The broker's shim, which the worker image carries as kubectl/gcloud and
-    # the spawner configures through three env names it spells itself.
+    # The broker's shim, which the worker image carries as gcloud (alongside
+    # stock kubectl wired to kube-proxy) and the spawner configures through env
+    # names it spells itself.
     "credential_proxy_client": Source(
         "agents/platform/scripts/credential_proxy_client.py",
-        ("CREDENTIAL_PROXY_URL", "CREDENTIAL_PROXY_TOKEN_FILE", "HERMES_HOME"),
+        ("CREDENTIAL_PROXY_URL", "CREDENTIAL_PROXY_TOKEN_FILE", "HERMES_HOME", "KUBE_PROXY_URL", "KUBE_PROXY_CA_FILE", "KUBE_PROXY_HOST_CONTEXT"),
     ),
     # The gateway's env contract with the operator (module a2a reading what
     # module k8s-operator renders). C1 pins the cluster-view names across the
-    # boundary; the anchors are the two names and a long-standing neighbour.
+    # boundary; the anchors are the cluster-view names and a long-standing neighbour.
     "a2a_gateway_config": Source(
         "a2a/gateway/config.go",
-        ("A2A_DEFAULT_ADDRESSEE", "A2A_SESSION_CLUSTER_VIEW", "A2A_CREDENTIAL_PROXY_URL"),
+        (
+            "A2A_DEFAULT_ADDRESSEE",
+            "A2A_SESSION_CLUSTER_VIEW",
+            "A2A_CREDENTIAL_PROXY_URL",
+            "A2A_KUBE_PROXY_URL",
+            "A2A_KUBE_PROXY_CA_CONFIGMAP",
+            "A2A_KUBE_PROXY_HOST_CONTEXT",
+            "A2A_KUBE_PROXY_MODE",
+            "envSessionRuntimeClass",
+        ),
     ),
     # The platform agent's allowlists as the gateway reads them: the per-target
     # check a session's delegation is held to. The names cross the module
@@ -409,6 +573,13 @@ SOURCES: dict[str, Source] = {
     "a2a_gateway_allowlist": Source(
         "a2a/gateway/allowlist.go",
         ("EnvTargetAllowedUsersGchat", "EnvTargetAllowedUsersSlack", "func (g *Gateway) targetAllows"),
+    ),
+    # Who runs at which tier (#3659), as the gateway reads it. The name
+    # crosses the module boundary from the operator's render of
+    # spec.tiers.membership; C1 pins the pair.
+    "a2a_gateway_tier_membership": Source(
+        "a2a/gateway/tier_membership.go",
+        ("EnvTierMembership", "func parseTierMembership", "func (g *Gateway) tierOf"),
     ),
     # --- model egress -----------------------------------------------------
     # The redactor the chart mounts into the LiteLLM gateway. It is a copy of
@@ -463,10 +634,6 @@ SOURCES: dict[str, Source] = {
     # authenticates through the callout, so it is in no served config, and
     # its publish list is appended to a per-profile slice that the identity
     # reader above can't parse; the writer tests read its body directly.
-    "a2a_dispatcher": Source(
-        "k8s-operator/internal/controller/platformagent_a2a_dispatcher.go",
-        ("func dispatcherIdentity(", "a2a.dispatch.*.*.*"),
-    ),
     "a2a_identities": Source(
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
         (
@@ -477,6 +644,19 @@ SOURCES: dict[str, Source] = {
             "a2aBusUserEnv",
             "a2aAgentBusUser",
             "a2aBridgeUser",
+        ),
+    ),
+    # The AgentProfile dispatcher's identity is built in its own file, from the
+    # profiles and durables the authmap lists, and joins the identity map
+    # beside the rows above. A writer set read from the identities file alone
+    # leaves it out of every one-writer assertion.
+    "a2a_dispatcher": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_dispatcher.go",
+        (
+            "func dispatcherIdentity(",
+            "a2a.dispatch.*.*.*",
+            "a2aDispatcherUser",
+            "var perProfile []string",
         ),
     ),
     # The JetStream halves of the publish lists live in the manifests file, and
@@ -607,7 +787,7 @@ SOURCES: dict[str, Source] = {
     # test can hold them equal.
     "a2a_worker_adapter_mcp": Source(
         "a2a/worker-adapter/mcp.go",
-        ("var delegateToolSchema", '"required": []string{"addressee", "text"}'),
+        ("func delegateToolSchema(", 'required := []string{"addressee", "text"}'),
     ),
     # The gateway's side of the delegate artifact: the switch that routes it
     # off the ordinary chat-rendering path, and the gateway's own copy of the
@@ -722,6 +902,14 @@ SOURCES: dict[str, Source] = {
         "charts/kube-agents/values.yaml",
         ("repository:", "\nplatformAgent:\n"),
     ),
+    "full_install_main_tf": Source(
+        "terraform/examples/full-install/main.tf",
+        ("sandbox_runtime_class", "shellSandbox", "availability"),
+    ),
+    "full_install_variables_tf": Source(
+        "terraform/examples/full-install/variables.tf",
+        ('variable "agent_runtime_class"', 'variable "cluster_mode"', 'variable "enable_gvisor_node_pool"'),
+    ),
     # --- the write plane --------------------------------------------------
     "codeowners_example": Source(
         "examples/gitops-repo/CODEOWNERS.example",
@@ -799,6 +987,20 @@ def site_pages() -> list[Path]:
 
 _HELM_DIRECTIVE = re.compile(r"^\s*\{\{-?.*-?\}\}\s*$")
 
+# A rendered chart, for the assertions a text read of a template cannot make:
+# `helm_documents` drops every template line, so a `range` collapses to one
+# object and rules that arrive through an `include` vanish. The release name
+# and namespace are the install defaults; the three harness values are the
+# ones the chart's schema requires before it renders at all.
+HELM_CHART_DIR = "charts/kube-agents"
+HELM_RELEASE_NAME = "kube-agents"
+HELM_RENDER_NAMESPACE = "kubeagents-system"
+HELM_REQUIRED_SETS = (
+    "platformAgent.harness.clusterName=ci-cluster",
+    "platformAgent.harness.location=us-central1",
+    "platformAgent.harness.projectId=ci-project",
+)
+
 
 @functools.lru_cache(maxsize=None)
 def yaml_documents(name: str) -> tuple[dict, ...]:
@@ -854,6 +1056,27 @@ def helm_documents(name: str) -> tuple[dict, ...]:
     )
     body = _HELM_EXPRESSION.sub(HELM_PLACEHOLDER, body)
     return tuple(d for d in yaml.safe_load_all(body) if isinstance(d, dict))
+
+
+@functools.lru_cache(maxsize=None)
+def helm_rendered(*sets: str) -> tuple[dict, ...]:
+    """Every object `helm template` renders for the chart, with `sets` as extra `--set` values.
+
+    The rendered form, where the text reader above cannot see: a Role rendered
+    once per namespace from a `range`, or rules that come through an `include`.
+    Raises rather than returning () when helm is missing or refuses the values,
+    so a test asserting on the render never passes on nothing.
+    """
+    command = ["helm", "template", HELM_RELEASE_NAME, str(REPO_ROOT / HELM_CHART_DIR), "-n", HELM_RENDER_NAMESPACE]
+    for value in (*HELM_REQUIRED_SETS, *sets):
+        command += ["--set", value]
+    proc = subprocess.run(command, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise AssertionError(f"helm template failed ({proc.returncode}): {proc.stderr.strip()}")
+    documents = tuple(d for d in yaml.safe_load_all(proc.stdout) if isinstance(d, dict))
+    if not documents:
+        raise AssertionError("helm template rendered no object; the chart is empty or the values gate everything off")
+    return documents
 
 
 def golden_documents() -> dict[str, tuple[dict, ...]]:

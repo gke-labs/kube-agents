@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-# scope_publisher.py - Publish the resolved scope the A2A gateway reads (spec.mode: next).
+# scope_publisher.py - Publish the resolved scope the A2A gateway reads.
 #
 # A folder-, organisation- or selector-scoped install cannot tell from `spec.scope` alone
 # whether a project is inside it; the gateway refuses such a target until something it can
 # trust has resolved the membership. This program is that resolver. The operator starts it
-# as a Job (every 15 minutes, when the membership fields change, and at creation) under
-# `spec.mode: next` only, from the agent image, with a ServiceAccount whose one Kubernetes
+# as a Job (every 15 minutes, when the membership fields change, and at creation),
+# from the agent image, with a ServiceAccount whose one Kubernetes
 # grant is `get` and `patch` on the `<name>-resolved-scope` ConfigMap. Nothing an agent turn
 # runs can write that ConfigMap.
 #
@@ -17,7 +17,9 @@
 #     the agent image has no gcloud, and the broker admits this caller exactly the five
 #     argv shapes those lookups send;
 #   • probes each member with `container clusters list`, so a project the broker's
-#     identity cannot read is reported as such rather than admitted;
+#     identity cannot read is reported as such rather than admitted, and probes the
+#     management project and the explicit projects the reconcile keeps for the `clusters`
+#     map alone;
 #   • merge-patches the compact document into the ConfigMap's one data key, with the
 #     resourceVersion it read, so two runs that overlap cannot silently overwrite each other.
 #
@@ -45,10 +47,10 @@ from credential_proxy_client import EXIT_SECURITY_POLICY_BLOCKED, RETRY_DEADLINE
 SCOPE_FILE_ENV = rec.SCOPE_FILE_ENV
 CONFIGMAP_ENV = "KUBEAGENTS_RESOLVED_SCOPE_CONFIGMAP"
 NAMESPACE_ENV = "POD_NAMESPACE"
-# spec.harness.projectId. The publisher never probes it and writes no row for it (the
-# gateway admits it directly); it fills the cap's first slot, as in the reconcile. It can
-# still reach the broker as a declared selector, or by number through a Metrics Scope that
-# monitors it. The operator renders it empty when the CR has no harness block; the reconcile
+# spec.harness.projectId. The publisher writes no row for it (the gateway admits it
+# directly) and probes it only for the `clusters` map; it fills the cap's first slot, as in
+# the reconcile. It can also reach the broker as a declared selector, or by number through a
+# Metrics Scope that monitors it. The operator renders it empty when the CR has no harness block; the reconcile
 # then takes its management project from the broker's gcloud config, which this Job cannot
 # see, so the slot is reserved all the same (`build_document`). If that project is also a
 # container member it is counted twice, so the publisher may then leave out a container the
@@ -84,6 +86,22 @@ ROW_CONFIRMED_AT = "confirmedAt"
 # declared source still lists every member it admits.
 DOC_NUMBERS = rec.NUMBERS_KEY
 DOC_CARRIED = "carried"
+# A third optional key the operator does not read (#5621): the clusters of each **member
+# project** a probe listed. Its readers are the agent's helper scripts
+# (`fleet_scope_targets.list_scope_clusters`) and the A2A gateway's scopeClusters page for a
+# delegating profile task (spec-a2a-payloads.md, "Scope clusters"); the gateway admits targets on
+# the rows alone, never on this map. It counts toward the document's budget, and goes
+# first when the document is over it (encode_document). It also holds the management project and
+# the explicit projects the reconcile keeps (not excluded, not over the cap), probed for this map
+# alone: the broker's `scope` role runs `clusters list` for those directly
+# (scope_policy.MANAGEMENT_PROJECT_ENV, scope.json `projects` minus `exclude.projects`), and they
+# get no row. With no management project named to the Job, it has no entry. Keyed by project ID:
+# {"at": <when the listing was read>, "clusters": [[location, name], ...]}. A probe that fails
+# keeps the previous entry, `at` included, so a reader can tell its age; it never writes an
+# empty list for a project it could not read, and a project with no entry is unread.
+DOC_CLUSTERS = "clusters"
+CLUSTERS_AT = "at"
+CLUSTERS_LIST = "clusters"
 ROW_NUMBER = rec.NUMBER_KEY
 STATE_OK = "ok"
 STATE_TOO_LARGE = "too-large"
@@ -317,7 +335,7 @@ def broker_run(argv: list[str], *, check: bool, timeout: float) -> subprocess.Co
 def _kube_request(method: str, namespace: str, name: str, body: dict | None = None) -> dict:
     """One call on the ConfigMap through the Kubernetes API, and its decoded JSON body.
 
-    Raises what `urlopen` raises (HTTPError for an API refusal, URLError and OSError for the
+    Raises what the opener raises (HTTPError for an API refusal, URLError and OSError for the
     rest); the caller treats each as "not read" or "not written".
     """
     host = os.environ.get(KUBE_HOST_ENV, "").strip()
@@ -333,7 +351,13 @@ def _kube_request(method: str, namespace: str, name: str, body: dict | None = No
         headers["Content-Type"] = MERGE_PATCH_CONTENT_TYPE
     request = urllib.request.Request(url, data=data, method=method, headers=headers)
     context = ssl.create_default_context(cafile=str(KUBE_CA_FILE))
-    with urllib.request.urlopen(request, timeout=KUBE_API_TIMEOUT_SECONDS, context=context) as response:
+    # The API server is inside the cluster: a proxy from the environment must not
+    # be in the path of the call. The opener is built for each call, because it
+    # carries this call's TLS context.
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context)
+    )
+    with opener.open(request, timeout=KUBE_API_TIMEOUT_SECONDS) as response:
         return json.loads(response.read() or b"{}")
 
 
@@ -364,8 +388,9 @@ def parse_document(raw) -> dict | None:
     numbers = document.get(DOC_NUMBERS)
     clean[DOC_NUMBERS] = ({n: p for n, p in numbers.items() if isinstance(n, str) and isinstance(p, str)}
                           if isinstance(numbers, dict) else {})
-    # The two optional keys stay out when empty, as in the documents this program writes.
-    for key in (DOC_CARRIED, DOC_NUMBERS):
+    clean[DOC_CLUSTERS] = _clean_clusters(document.get(DOC_CLUSTERS))
+    # The optional keys stay out when empty, as in the documents this program writes.
+    for key in (DOC_CARRIED, DOC_NUMBERS, DOC_CLUSTERS):
         if not clean[key]:
             del clean[key]
     return clean
@@ -379,6 +404,47 @@ def _clean_row(row) -> dict | None:
     clean = {key: row[key] for key in (ROW_ID, ROW_VIA, ROW_OUTCOME)}
     clean.update({key: row[key] for key in (ROW_CONFIRMED_AT, ROW_NUMBER) if isinstance(row.get(key), str)})
     return clean
+
+
+def _clean_clusters(value) -> dict:
+    """A previous document's `clusters` map with only its well-formed entries."""
+    if not isinstance(value, dict):
+        return {}
+    clean = {}
+    for project, entry in value.items():
+        if not (isinstance(project, str) and isinstance(entry, dict) and isinstance(entry.get(CLUSTERS_AT), str)
+                and isinstance(entry.get(CLUSTERS_LIST), list)):
+            continue
+        try:
+            datetime.strptime(entry[CLUSTERS_AT], rec.SNAPSHOT_TIME_FORMAT)
+        except ValueError:
+            continue
+        pairs = entry[CLUSTERS_LIST]
+        if not all(isinstance(p, list) and len(p) == 2 and all(isinstance(v, str) for v in p) for p in pairs):
+            continue
+        clean[project] = {CLUSTERS_AT: entry[CLUSTERS_AT], CLUSTERS_LIST: [list(p) for p in pairs]}
+    return clean
+
+
+def _clusters_map(projects: list, probes: dict, previous: dict | None, resolved_at: str) -> dict:
+    """The `clusters` map for this run's member rows and directly listed projects, by ID.
+
+    A project this run listed (a member row's, or one listed directly) gets its clusters as
+    (location, name) pairs, sorted. One it did not list (its probe failed, or its source failed
+    and it was carried unprobed) keeps the previous document's entry when there is one, and
+    otherwise has none: never an empty list standing in for a listing that did not happen. A
+    project in neither list any more drops out.
+    """
+    before = (previous or {}).get(DOC_CLUSTERS) or {}
+    out = {}
+    for project in sorted(set(projects)):
+        found, outcome = probes.get(project, (None, None))
+        if found is not None and outcome == rec.OUTCOME_OK:
+            out[project] = {CLUSTERS_AT: resolved_at,
+                            CLUSTERS_LIST: sorted([location, name] for _, name, location in found)}
+        elif project in before:
+            out[project] = before[project]
+    return out
 
 
 def read_previous(namespace: str, name: str) -> tuple[dict | None, str | None]:
@@ -402,10 +468,25 @@ def write_document(namespace: str, name: str, text: str, resource_version: str |
 
 
 def encode_document(document: dict) -> str:
-    """The document as compact JSON, or the `too-large` document when it is over the budget."""
+    """The document as compact JSON, or the `too-large` document when it is over the budget.
+
+    The `clusters` map goes first: it is for cluster listings (the helper scripts and the A2A
+    gateway's scopeClusters page), and the rows are what the gateway admits on, so a document
+    whose rows fit is published without the map rather than as `too-large` with no rows. A
+    helper-script reader then finds every member unread until a run fits, and the gateway's
+    page reads its cluster count as unknown.
+    """
     text = json.dumps(document, separators=(",", ":"), ensure_ascii=False)
     if len(text.encode("utf-8")) <= MAX_DOCUMENT_BYTES:
         return text
+    if DOC_CLUSTERS in document:
+        rows_only = {key: value for key, value in document.items() if key != DOC_CLUSTERS}
+        text = json.dumps(rows_only, separators=(",", ":"), ensure_ascii=False)
+        if len(text.encode("utf-8")) <= MAX_DOCUMENT_BYTES:
+            log(f"the resolved scope with the clusters map is over the {MAX_DOCUMENT_BYTES}-byte budget; "
+                f"publishing the rows without it, dropping {len(document[DOC_CLUSTERS])} projects' cluster "
+                "listings, so every project's cluster list reads unread.")
+            return text
     log(f"the resolved scope is {len(text.encode('utf-8'))} bytes, over the {MAX_DOCUMENT_BYTES}-byte "
         f"budget; publishing {STATE_TOO_LARGE} with no rows.")
     # The number memo rides along: it is what keeps a number entry excluding its project on
@@ -540,7 +621,7 @@ def build_document(declared: dict, management: str | None, previous: dict | None
     patterns = scope[EXCLUDE_KEY][EXCLUDE_PROJECTS_KEY]
     sources = rec._container_ids(scope) + rec._selector_ids(scope)
 
-    def place(groups: dict, earlier: dict | None = None) -> tuple[dict, dict, dict, list, list]:
+    def place(groups: dict, earlier: dict | None = None) -> tuple[dict, dict, dict, list, list, list]:
         searches = {g: r for g, r in groups.items() if rec._is_container(g)}
         selector_reports = {g: r for g, r in groups.items() if rec._is_selector(g)}
         selections = rec._selector_members(selector_reports, looked_up, deadline, patterns, SCOPE_WORKERS, budget)
@@ -553,13 +634,20 @@ def build_document(declared: dict, management: str | None, previous: dict | None
         counted = [e for e in entries if e[ROW_OUTCOME] != rec.OUTCOME_OVER_CAP]
         members = [e for e in counted
                    if not e[ROW_ID].isdigit() and not any(via in ROW_EXCLUDED_VIAS for via in e[ROW_VIA])]
+        # The management project and the explicit projects the reconcile kept: an excluded or
+        # over-cap explicit project is not counted. Probed for the clusters map alone.
+        # Only an ID the broker's argv check reads as a project ID: a domain-scoped or padded
+        # management project would be refused every run, an audit line each time, for nothing.
+        direct = sorted(e[ROW_ID] for e in counted
+                        if not e[ROW_ID].isdigit() and scope_policy.ARGUMENT_PATTERNS[scope_policy.SHAPE_CLUSTERS_LIST].match(e[ROW_ID])
+                        and any(via in ROW_EXCLUDED_VIAS for via in e[ROW_VIA]))
         # A source can carry a counted member only when the member's row names it.
         member_ids = {e[ROW_ID] for e in members}
         carried = [{ROW_ID: e[ROW_ID], ROW_VIA: e[ROW_VIA], ROW_OUTCOME: e[ROW_OUTCOME] or rec.OUTCOME_OK,
                     **({ROW_NUMBER: e[ROW_NUMBER]} if e.get(ROW_NUMBER) else {})}
                    for e in counted if e[ROW_ID] not in member_ids
                    and any(rec._is_container(via) or rec._is_selector(via) for via in e[ROW_VIA])]
-        return searches, selector_reports, selections, members, carried
+        return searches, selector_reports, selections, members, carried, direct
 
     def probe(members: list) -> dict:
         return rec._bounded_map(rec._list_project, [e[ROW_ID] for e in members if e[ROW_OUTCOME] in LISTED_OUTCOMES],
@@ -574,7 +662,7 @@ def build_document(declared: dict, management: str | None, previous: dict | None
         # source that answers again are recorded under the new one.
         log("the broker's scope.json changed during the run; resolving every source again")
         groups = _merge_pass(groups, rec._resolve_groups(sources, deadline, SCOPE_WORKERS, budget))
-    searches, selector_reports, selections, members, carried = place(groups)
+    searches, selector_reports, selections, members, carried, direct = place(groups)
     probes = probe(members)
     if ((_scope_argument_wait.probe_refused or _scope_argument_wait.gave_up)
             and deadline - time.monotonic() >= SCOPE_RECOVERY_MIN_SECONDS):
@@ -588,7 +676,7 @@ def build_document(declared: dict, management: str | None, previous: dict | None
         log(f"{reason}; resolving every source again and probing again")
         _scope_argument_wait.until = time.monotonic()
         groups = _merge_pass(groups, rec._resolve_groups(sources, deadline, SCOPE_WORKERS, budget))
-        searches, selector_reports, selections, members, carried = place(groups, selections)
+        searches, selector_reports, selections, members, carried, direct = place(groups, selections)
         probes.update(probe([e for e in members if probes.get(e[ROW_ID], (None, rec.OUTCOME_UNREACHABLE))[1]
                              == rec.OUTCOME_UNREACHABLE]))
     rows_before = {row[ROW_ID]: row for row in (previous or {}).get(DOC_PROJECTS, [])
@@ -645,6 +733,15 @@ def build_document(declared: dict, management: str | None, previous: dict | None
         document[DOC_NUMBERS] = numbers
     if carried:
         document[DOC_CARRIED] = carried
+    # Last, after every member row is decided: these listings decide no row, so neither their
+    # budget nor a refusal of one (a broker without the management project's variable, or a
+    # scope.json mount behind the Job's) may cost a member its probe or start a recovery pass.
+    direct_probes = rec._bounded_map(rec._list_project, direct, deadline, "listing clusters in", SCOPE_WORKERS,
+                                     budget, consequence="its clusters entry keeps the last listing") if direct else {}
+    clusters = _clusters_map([row[ROW_ID] for row in rows] + direct, {**probes, **direct_probes}, previous,
+                             resolved_at)
+    if clusters:
+        document[DOC_CLUSTERS] = clusters
     if groups and all(found is None for found, _ in groups.values()):
         # Every source lookup failed (a broker that refuses the `scope` caller, for one): the
         # run learned nothing, so it does not restamp the document. A short outage then

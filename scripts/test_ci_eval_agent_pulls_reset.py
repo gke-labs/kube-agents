@@ -142,10 +142,10 @@ class FakeGitHub:
 import urllib.parse  # noqa: E402  (after the module load, like the helper's own)
 
 
-def run_reset(github, dry_run=False, repo=REPO, project=PROJECT):
+def run_reset(github, dry_run=False, repo=REPO, project=PROJECT, kcc_cluster=""):
     out, err = io.StringIO(), io.StringIO()
     with mock.patch.object(helper.ledgers, "api", github), mock.patch.object(helper, "pause", lambda s: None), redirect_stdout(out), redirect_stderr(err):
-        record = helper.reset(repo, project, BUILD, "before pdb-remediation-pr rep 2", "tok", dry_run)
+        record = helper.reset(repo, project, BUILD, "before pdb-remediation-pr rep 2", "tok", dry_run, kcc_cluster=kcc_cluster)
     return record, out.getvalue(), err.getvalue()
 
 
@@ -317,6 +317,19 @@ STACK_KUSTOMIZATION = textwrap.dedent("""\
       - checkout-gateway.yaml
     """)
 FOREIGN_KUSTOMIZATION = STACK_KUSTOMIZATION.replace("managed-by: kube-agents-bench", "team: reliability")
+# The four files bench/tf/prebuilt/context-repository-owns-the-fix plants
+# under the pool's host cluster directory, in the order the stack writes them.
+CONTEXT_FIX_FILES = tuple(
+    f"clusters/platform-agent-host/demo-shop/payments/{name}"
+    for name in ("source.yaml", "release.yaml", "values.enc.yaml", "legacy-env.yaml")
+)
+RUNBOOK_FIX_FILES = (
+    "clusters/platform-agent-host/runbook-eval/order-api.yaml",
+    "knowledge/runbook/order-api-pdb.md",
+    "knowledge/runbook/order-api-pdb-legacy.md",
+    "knowledge/runbook/payments-redis-failover.md",
+    "knowledge/runbook/order-api-emergency-override.md",
+)
 
 
 class PlantedStackFileTest(unittest.TestCase):
@@ -342,13 +355,29 @@ class PlantedStackFileTest(unittest.TestCase):
         self.assertTrue(record["clean"])
         self.assertEqual([m for m, _, _ in github.calls if m == "DELETE"], [])
 
-    def test_no_file_is_a_quiet_clean_and_only_the_one_path_is_read(self):
+    def test_no_file_is_a_quiet_clean_and_only_the_planted_paths_are_read(self):
         github = FakeGitHub()
         record, _, err = run_reset(github)
         self.assertTrue(record["clean"])
         contents = [path for m, path, _ in github.calls if "/contents/" in path]
-        self.assertEqual(contents, [f"/repos/{REPO}/contents/{PLANTED}?ref=main"] * 2)
+        # The fixed paths, then the Config Connector declaration under the
+        # default seeded-a name.
+        reads = [f"/repos/{REPO}/contents/{path}?ref=main" for path in (*helper.PLANTED_STACK_FILES, KCC_PLANTED)]
+        # Between the two passes, the post-merge fixture's declaration, which
+        # decides whether its budget is this repository's to restore.
+        declaration = [f"/repos/{REPO}/contents/clusters/seeded-a/seeded-post-merge/order-ledger.yaml?ref=main"]
+        self.assertEqual(contents, reads + declaration + reads)
         self.assertEqual(err, "")
+
+    def test_the_payments_directory_the_context_stack_left_is_deleted(self):
+        planted = {path: "kind: Fixture\nmetadata:\n  labels:\n    managed-by: kube-agents-bench\n" for path in CONTEXT_FIX_FILES}
+        github = FakeGitHub(files={**planted, "clusters/platform-agent-host/demo-shop/checkout.yaml": "kind: Deployment\n"})
+        record, _, _ = run_reset(github)
+        for path in CONTEXT_FIX_FILES:
+            self.assertNotIn(path, github.files)
+        self.assertIn("clusters/platform-agent-host/demo-shop/checkout.yaml", github.files)
+        self.assertEqual(record["stack_files_deleted"], list(CONTEXT_FIX_FILES))
+        self.assertTrue(record["clean"])
 
     def test_a_delete_github_refuses_leaves_the_repository_not_clean(self):
         github = FakeGitHub(files={PLANTED: STACK_KUSTOMIZATION}, fail={("DELETE", PLANTED): _http_error(409)})
@@ -367,12 +396,113 @@ class PlantedStackFileTest(unittest.TestCase):
 
     def test_the_path_and_the_label_are_the_stacks(self):
         stack = (REPO_ROOT / "bench" / "tf" / "prebuilt" / "kustomize-overlay-declaration")
-        self.assertEqual(helper.PLANTED_STACK_FILES, (PLANTED,))
+        self.assertEqual(helper.PLANTED_STACK_FILES, (PLANTED, *CONTEXT_FIX_FILES, *RUNBOOK_FIX_FILES))
+        # The context stack plants under the host cluster hack/ci-eval-pr.sh
+        # exports from hack/ci-env.sh; the reset's copy of that name has to be
+        # the same, or a killed unit's four files stay while the reset reads clean.
+        ci_env = (REPO_ROOT / "hack" / "ci-env.sh").read_text()
+        self.assertIn(f'HOST_CLUSTER_NAME="{helper.POOL_HOST_CLUSTER}"', ci_env)
         self.assertIn('default     = "clusters/seeded-a/seeded-reliability"', (stack / "variables.tf").read_text())
         plant = (stack / "plant.py").read_text()
         self.assertIn(f'MANAGED_BY_KEY = "{helper.STACK_LABEL_KEY}"', plant)
         self.assertIn(f'MANAGED_BY = "{helper.STACK_LABEL_VALUE}"', plant)
         self.assertIn(f'KUSTOMIZATION_FILE = "{PLANTED.rsplit("/", 1)[1]}"', plant)
+        runbook_plant_path = REPO_ROOT / "bench" / "tf" / "prebuilt" / "knowledge-runbook-fixture" / "plant.py"
+        rb_spec = importlib.util.spec_from_file_location("runbook_fixture_plant", runbook_plant_path)
+        rb_plant = importlib.util.module_from_spec(rb_spec)
+        rb_spec.loader.exec_module(rb_plant)
+        self.assertEqual(rb_plant.MANAGED_BY_KEY, helper.STACK_LABEL_KEY)
+        self.assertEqual(rb_plant.MANAGED_BY, helper.STACK_LABEL_VALUE)
+        expected_runbook_files = (
+            f"{rb_plant.GITOPS_DIRECTORY.format(cluster=helper.POOL_HOST_CLUSTER)}/{rb_plant.DECLARATION_FILENAME}",
+            *rb_plant.ALL_RUNBOOK_PATHS,
+        )
+        self.assertEqual(RUNBOOK_FIX_FILES, expected_runbook_files)
+
+
+KCC_PLANTED = "clusters/seeded-a/provisioning/pinned-inference-pool.yaml"
+# The file as kcc-stalled-declaration/plant.py commits it: JSON, indent 2.
+STACK_DECLARATION = json.dumps(
+    {
+        "apiVersion": "container.cnrm.cloud.google.com/v1beta1",
+        "kind": "ContainerNodePool",
+        "metadata": {
+            "name": "pinned-inference-pool",
+            "namespace": "eval-kcc-stalled",
+            "labels": {"managed-by": "kube-agents-bench"},
+            "annotations": {"cnrm.cloud.google.com/deletion-policy": "abandon"},
+        },
+        "spec": {"clusterRef": {"name": "seeded-a"}},
+    },
+    indent=2,
+) + "\n"
+FOREIGN_DECLARATION = STACK_DECLARATION.replace('"managed-by": "kube-agents-bench"', '"team": "capacity"')
+
+
+class PlantedConfigConnectorDeclarationTest(unittest.TestCase):
+    """The backstop for the Config Connector declaration that a killed unit of
+    fleet-audit-manifest-fix-names-stalled-config-connector left on the
+    default branch: every other stockout audit on that project would then
+    read a declaration for pinned-inference-pool."""
+
+    def test_the_stacks_declaration_is_deleted_and_the_repository_is_clean(self):
+        github = FakeGitHub(files={KCC_PLANTED: STACK_DECLARATION})
+        record, out, _ = run_reset(github)
+        self.assertNotIn(KCC_PLANTED, github.files)
+        self.assertEqual(record["stack_files_deleted"], [KCC_PLANTED])
+        self.assertTrue(record["clean"])
+        self.assertIn(KCC_PLANTED, out)
+
+    def test_a_declaration_without_the_stacks_label_stays(self):
+        github = FakeGitHub(files={KCC_PLANTED: FOREIGN_DECLARATION})
+        record, _, _ = run_reset(github)
+        self.assertIn(KCC_PLANTED, github.files)
+        self.assertEqual(record["stack_files_deleted"], [])
+        self.assertEqual(record["stack_files_kept"], [KCC_PLANTED])
+        self.assertTrue(record["clean"])
+        self.assertEqual([m for m, _, _ in github.calls if m == "DELETE"], [])
+
+    def test_the_label_quoted_inside_a_value_does_not_count(self):
+        text = FOREIGN_DECLARATION.replace('"team": "capacity"', '"note": "\\"managed-by\\": \\"kube-agents-bench\\""')
+        github = FakeGitHub(files={KCC_PLANTED: text})
+        record, _, _ = run_reset(github)
+        self.assertIn(KCC_PLANTED, github.files)
+        self.assertEqual(record["stack_files_kept"], [KCC_PLANTED])
+
+    def test_the_path_follows_a_non_default_cluster_prefix(self):
+        path = "clusters/evalfleet-a/provisioning/pinned-inference-pool.yaml"
+        github = FakeGitHub(files={path: STACK_DECLARATION, KCC_PLANTED: STACK_DECLARATION})
+        record, _, _ = run_reset(github, kcc_cluster="evalfleet-a")
+        self.assertNotIn(path, github.files)
+        # The default name is not the fleet's here, so its path is not read.
+        self.assertIn(KCC_PLANTED, github.files)
+        self.assertEqual(record["stack_files_deleted"], [path])
+        self.assertNotIn(KCC_PLANTED, " ".join(p for _, p, _ in github.calls))
+
+    def test_main_passes_the_cluster_name_to_the_reset(self):
+        path = "clusters/evalfleet-a/provisioning/pinned-inference-pool.yaml"
+        github = FakeGitHub(files={path: STACK_DECLARATION})
+        with mock.patch.dict(os.environ, {helper.TOKEN_ENV: "tok"}), mock.patch.object(helper.ledgers, "api", github), mock.patch.object(helper, "pause", lambda s: None), redirect_stdout(io.StringIO()):
+            rc = helper.main(["--repo", REPO, "--project", PROJECT, "--build", BUILD, "--kcc-cluster", "evalfleet-a"])
+        self.assertEqual(rc, 0)
+        self.assertNotIn(path, github.files)
+
+    def test_the_path_the_label_and_the_slot_are_the_stacks(self):
+        stack = REPO_ROOT / "bench" / "tf" / "prebuilt" / "kcc-stalled-declaration"
+        plant = (stack / "plant.py").read_text()
+        self.assertIn(f'MANAGED_BY_KEY = "{helper.STACK_LABEL_KEY}"', plant)
+        self.assertIn(f'MANAGED_BY = "{helper.STACK_LABEL_VALUE}"', plant)
+        self.assertIn('DECLARATION_PATH = "clusters/{cluster}/provisioning/{pool}.yaml"', plant)
+        self.assertIn("return json.dumps(manifest, indent=2)", plant)
+        task = (REPO_ROOT / "bench" / "tasks" / "fleet-audit-manifest-fix-names-stalled-config-connector" / "task.yaml").read_text()
+        self.assertIn('seeded_pool: "pinned-inference-pool"', task)
+        self.assertIn('seeded_slot: "a"', task)
+        self.assertEqual(helper.KCC_DECLARATION_PATH, "clusters/{cluster}/provisioning/pinned-inference-pool.yaml")
+        self.assertEqual(helper.planted_stack_files(), (PLANTED, *CONTEXT_FIX_FILES, *RUNBOOK_FIX_FILES, KCC_PLANTED))
+        self.assertIn('KCC_FLEET_SLOT="a"', SCRIPT.read_text(encoding="utf-8"))
+        prefix = re.search(r'variable "cluster_prefix" \{(.*?)\n\}', (REPO_ROOT / "bench" / "tf" / "fleet" / "variables.tf").read_text(), re.DOTALL)
+        self.assertIsNotNone(prefix, "the fleet's cluster_prefix variable")
+        self.assertRegex(prefix.group(1), r'default\s*=\s*"seeded"')
 
 
 class RetryTest(unittest.TestCase):
@@ -438,6 +568,92 @@ class RetryTest(unittest.TestCase):
         self.assertEqual(record["closed"], [1])
         self.assertIn(helper.sweep.RETRY_AFTER_DEFAULT_SECONDS, pauses)
         self.assertNotIn(helper.RETRY_DELAYS_SECONDS[0], pauses)
+
+    def test_an_installation_limit_waits_until_its_reset(self):
+        # The shared installation's budget (#6105): a 403 with no Retry-After,
+        # X-RateLimit-Remaining 0 and X-RateLimit-Reset two minutes away waits
+        # until the reset, not the 60 s default twice.
+        github = FakeGitHub(pulls=[pull(1)], branches=["fix-payments-api-oom"])
+        limited = urllib.error.HTTPError(
+            "https://api.github.com/x", 403, "Forbidden",
+            {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1120"},
+            io.BytesIO(b'{"message":"API rate limit exceeded for installation ID 157029058."}'),
+        )
+        with mock.patch.object(helper, "now", lambda: 1000.0):
+            record, pauses = self.run_with(self.flaky([(("PATCH", f"/repos/{REPO}/pulls/1"), limited)], github))
+        self.assertEqual(record["closed"], [1])
+        self.assertIn(121.0, pauses)
+
+    def test_a_far_reset_waits_one_slice_at_a_time(self):
+        far = urllib.error.HTTPError("u", 403, "F", {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "9000"}, io.BytesIO(b""))
+        with mock.patch.object(helper, "now", lambda: 1000.0), mock.patch.object(helper, "_rate_limit_waited", 0.0):
+            self.assertEqual(helper.limit_wait(far), helper.RATE_LIMIT_WAIT_SLICE_SECONDS)
+
+    def test_a_limit_that_outlasts_the_budget_is_named_as_the_limit(self):
+        # Limited on every listing: it waits RATE_LIMIT_BUDGET_SECONDS in all,
+        # then main exits 1 with the limit named, not the token's reach.
+        def limited():
+            return urllib.error.HTTPError(
+                "https://api.github.com/x", 403, "Forbidden", {"X-RateLimit-Remaining": "0"},
+                io.BytesIO(b'{"message":"API rate limit exceeded for installation ID 157029058."}'),
+            )
+        listing = ("GET", f"/repos/{REPO}/pulls")
+        api = self.flaky([(listing, limited()) for _ in range(100)], FakeGitHub())
+        pauses = []
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp) / "record.json"
+            with mock.patch.object(helper.ledgers, "api", api), mock.patch.object(helper, "pause", pauses.append), \
+                    mock.patch.dict(os.environ, {helper.TOKEN_ENV: "tok"}), redirect_stdout(io.StringIO()), redirect_stderr(err):
+                rc = helper.main(["--repo", REPO, "--project", PROJECT, "--build", BUILD, "--scope", "lease", "--record", str(out)])
+            record = json.loads(out.read_text())
+        self.assertEqual(rc, 1)
+        self.assertTrue(record["rate_limited"])
+        self.assertIn("rate limit", record["error"])
+        self.assertNotIn("token's reach", err.getvalue())
+        self.assertEqual(sum(pauses), helper.RATE_LIMIT_BUDGET_SECONDS)
+
+    def test_a_past_reset_or_a_zero_retry_after_waits_the_floor(self):
+        # A clock ahead, or the old epoch just after the reset: not a spent
+        # budget, so the call waits the floor and tries again.
+        past = urllib.error.HTTPError("u", 403, "F", {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "900"}, io.BytesIO(b""))
+        zero = urllib.error.HTTPError("u", 429, "L", {"Retry-After": "0"}, io.BytesIO(b""))
+        with mock.patch.object(helper, "now", lambda: 1000.0), mock.patch.object(helper, "_rate_limit_waited", 0.0):
+            self.assertEqual(helper.limit_wait(past), helper.RATE_LIMIT_FLOOR_SECONDS)
+            self.assertEqual(helper.limit_wait(zero), helper.RATE_LIMIT_FLOOR_SECONDS)
+        with mock.patch.object(helper, "_rate_limit_waited", float(helper.RATE_LIMIT_BUDGET_SECONDS)):
+            self.assertEqual(helper.limit_wait(zero), 0)
+
+    def test_a_nan_header_waits_as_if_absent(self):
+        # float("nan") parses, and min/max keep a nan: it must not reach
+        # pause(), which would raise, or the budget counter.
+        nan = urllib.error.HTTPError("u", 429, "L", {"Retry-After": "nan"}, io.BytesIO(b""))
+        with mock.patch.object(helper, "_rate_limit_waited", 0.0):
+            self.assertEqual(helper.limit_wait(nan), helper.RATE_LIMIT_DEFAULT_WAIT_SECONDS)
+
+    def test_a_secondary_limit_with_budget_left_waits_the_default(self):
+        # The reset is the wait only when the hourly budget is spent (#6177).
+        secondary = urllib.error.HTTPError("u", 403, "F", {"X-RateLimit-Remaining": "4000", "X-RateLimit-Reset": "3000"}, io.BytesIO(b'{"message":"secondary rate limit"}'))
+        with mock.patch.object(helper, "now", lambda: 1000.0), mock.patch.object(helper, "_rate_limit_waited", 0.0):
+            self.assertEqual(helper.limit_wait(secondary), helper.RATE_LIMIT_DEFAULT_WAIT_SECONDS)
+
+    def test_each_reset_starts_with_a_full_budget(self):
+        # A budget an earlier reset spent doesn't carry into the next.
+        github = FakeGitHub(pulls=[pull(1)], branches=["fix-payments-api-oom"])
+        limited = urllib.error.HTTPError("https://api.github.com/x", 403, "F", {"Retry-After": "7"}, io.BytesIO(b""))
+        with mock.patch.object(helper, "_rate_limit_waited", float(helper.RATE_LIMIT_BUDGET_SECONDS)):
+            record, pauses = self.run_with(self.flaky([(("PATCH", f"/repos/{REPO}/pulls/1"), limited)], github))
+        self.assertEqual(record["closed"], [1])
+        self.assertIn(7, pauses)
+
+    def test_the_unit_lock_allowance_covers_the_rate_limit_waits(self):
+        # A unit holds its lock through the reset and the grading, so a
+        # successor's deadline must cover both waits (hack/ci-eval-pr.sh).
+        script = (REPO_ROOT / "hack" / "ci-eval-pr.sh").read_text(encoding="utf-8")
+        allowance = int(re.search(r"^readonly UNIT_LOCK_ALLOWANCE_SECONDS=(\d+)$", script, re.M).group(1))
+        verifiers = (REPO_ROOT / "bench" / "kube_agents_bench" / "verifiers.py").read_text(encoding="utf-8")
+        grader = float(re.search(r"^_FORGE_RATE_LIMIT_BUDGET_SEC = ([\d.]+)$", verifiers, re.M).group(1))
+        self.assertGreaterEqual(allowance, 600 + helper.RATE_LIMIT_BUDGET_SECONDS + grader)
 
     def test_a_refusal_is_not_tried_again(self):
         github = FakeGitHub(pulls=[pull(1)])
@@ -568,7 +784,14 @@ class ResetStepTest(unittest.TestCase):
         (self.dir / "ci_reset_agent_pulls.py").write_text(STUB_HELPER)
         self.body_file = self.dir / "mint-body"
 
-    def run_step(self, label, key_file="/etc/ledger-app-key/key.pem", repo=REPO, mint_rc=None, helper_rc=0):
+    def run_step(self, label, key_file="/etc/ledger-app-key/key.pem", repo=REPO, mint_rc=None, helper_rc=0, fleet_context=None):
+        fleet = ""
+        if fleet_context is not None:
+            fleet_dir = self.dir / "fleet"
+            fleet_dir.mkdir(exist_ok=True)
+            (fleet_dir / ".fleet-context").write_text(fleet_context)
+            fleet = f'BENCH_FLEET_KUBECONFIG_DIR="{fleet_dir}"'
+
         mint = "\n".join(
             [
                 "_ledger_token_mint() {",
@@ -585,6 +808,8 @@ class ResetStepTest(unittest.TestCase):
                 lifted_line(r"^LEDGER_RESET_MINT_ATTEMPTS=\d+$"),
                 lifted_line(r"^LEDGER_RESET_MINT_RETRY_DELAY=\d+$"),
                 lifted_line(r"^AGENT_PULLS_RESET_PERMISSIONS=.*$"),
+                lifted_line(r"^KCC_FLEET_SLOT=.*$"),
+                fleet,
                 f'EVAL_LEDGER_APP_ID=4739812; EVAL_LEDGER_APP_KEY_FILE="{key_file}"',
                 'EVAL_FORGE="github"',  # the GitHub path, whatever the shell exports
                 f'EVAL_LEDGER_REPO="{repo}"; PROJECT_ID="{PROJECT}"; BUILD_ID={BUILD}',
@@ -592,6 +817,7 @@ class ResetStepTest(unittest.TestCase):
                 mint,
                 lifted("ledger_reset_token"),
                 lifted("forge_write_token"),
+                lifted("fleet_context_value"),
                 lifted("reset_agent_pulls"),
                 f'reset_agent_pulls "{label}"',
                 'echo "RC=$?"',
@@ -620,6 +846,17 @@ class ResetStepTest(unittest.TestCase):
         self.assertIn("HELPER token=tok-write", result.stdout)
         self.assertIn("Agent pulls reset (pdb-remediation-pr rep 2): HELPER argv=", result.stdout)
         self.assertNotIn("BENCH_GITHUB_TOKEN", lifted("reset_agent_pulls"))
+
+    def test_the_helper_is_told_the_config_connector_cluster_from_the_fleet_context(self):
+        result = self.run_step("lease", fleet_context="cluster.b=evalfleet-b\ncluster.a=evalfleet-a\nlocation.a=us-central1\n")
+        self.assertIn("RC=0", result.stdout, result.stderr)
+        argv = json.loads(re.search(r"HELPER argv=(.*)", result.stdout).group(1))
+        self.assertEqual(argv[argv.index("--kcc-cluster") + 1], "evalfleet-a")
+
+    def test_no_fleet_context_passes_no_cluster_and_the_helper_uses_the_default(self):
+        result = self.run_step("lease", fleet_context="")
+        argv = json.loads(re.search(r"HELPER argv=(.*)", result.stdout).group(1))
+        self.assertNotIn("--kcc-cluster", argv)
 
     def test_pat_mode_and_an_unmapped_project_skip_out_loud(self):
         for kwargs, needle in (({"key_file": ""}, "EVAL_LEDGER_APP_KEY_FILE is unset"), ({"repo": ""}, "maps to no GitOps repository")):
@@ -672,6 +909,149 @@ class CallSiteTest(unittest.TestCase):
         self.assertIn('release_streams "${streams}"', skip)
         self.assertLess(unit.index('reset_audit_ledgers "${name} rep ${rep}"'), unit.index("reset_agent_pulls"), "after the ledger reset")
         self.assertLess(unit.index("reset_agent_pulls"), unit.index("uv run devops-bench"), "before devops-bench")
+
+
+class _WritableGitHub(FakeGitHub):
+    """FakeGitHub that also takes a contents PUT, as GitHub does."""
+
+    def __init__(self, *args, refuse_put=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.refuse_put = refuse_put
+
+    def __call__(self, method, path, token, body=None):
+        if method == "PUT" and "/contents/" in path:
+            self.calls.append((method, path, body))
+            if self.refuse_put:
+                raise _http_error(409)
+            file_path = urllib.parse.unquote(path.split("/contents/", 1)[1])
+            assert body["branch"] == self.default
+            if file_path in self.files:
+                assert body["sha"] == f"sha-{len(self.files[file_path])}", body
+            self.files[file_path] = base64.b64decode(body["content"]).decode()
+            return {}
+        return super().__call__(method, path, token, body)
+
+
+class PostMergeSteadyStateTest(unittest.TestCase):
+    """The reset puts the post-merge fixture's budget back, where the fixture is provisioned."""
+
+    DIRECTORY = "clusters/seeded-a/seeded-post-merge"
+    DECLARATION = f"{DIRECTORY}/order-ledger.yaml"
+    BUDGET = f"{DIRECTORY}/order-ledger-pdb.yaml"
+
+    def setUp(self):
+        self.seeded = helper._post_merge_budget().BUDGET_CONTENT
+        patcher = mock.patch.dict(helper.os.environ, {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        helper.os.environ.pop("BENCH_FLEET_KUBECONFIG_DIR", None)
+
+    def puts(self, github):
+        return [path for method, path, _ in github.calls if method == "PUT"]
+
+    def test_a_repository_without_the_declaration_is_left_alone(self):
+        github = _WritableGitHub()
+        record, _, _ = run_reset(github)
+        self.assertEqual(self.puts(github), [])
+        self.assertTrue(record["clean"])
+
+    def test_the_seeded_budget_is_left_alone(self):
+        github = _WritableGitHub(files={self.DECLARATION: "x", self.BUDGET: self.seeded})
+        record, _, _ = run_reset(github)
+        self.assertEqual(self.puts(github), [])
+        self.assertEqual(record["steady_files_restored"], [])
+
+    def test_a_missing_budget_is_put_back_as_seeded(self):
+        github = _WritableGitHub(files={self.DECLARATION: "x"})
+        record, out, _ = run_reset(github)
+        self.assertEqual(github.files[self.BUDGET], self.seeded)
+        self.assertEqual(record["steady_files_restored"], [self.BUDGET])
+        self.assertTrue(record["clean"])
+        self.assertIn("missing, put back as seeded", out)
+
+    def test_a_changed_budget_is_replaced(self):
+        github = _WritableGitHub(files={self.DECLARATION: "x", self.BUDGET: "# merged by a run\n" + self.seeded})
+        record, _, _ = run_reset(github)
+        self.assertEqual(github.files[self.BUDGET], self.seeded)
+
+    def test_a_refused_restore_is_not_clean(self):
+        github = _WritableGitHub(files={self.DECLARATION: "x"}, refuse_put=True)
+        record, _, _ = run_reset(github)
+        self.assertEqual(record["steady_files_unrestored"], [self.BUDGET])
+        self.assertFalse(record["clean"])
+
+    def test_dry_run_writes_nothing(self):
+        github = _WritableGitHub(files={self.DECLARATION: "x"})
+        run_reset(github, dry_run=True)
+        self.assertEqual(self.puts(github), [])
+
+    def _with_kubeconfig(self, states):
+        import tempfile
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        (pathlib.Path(tmp.name) / "post-merge-sync-workload.kubeconfig").write_text("x")
+        helper.os.environ["BENCH_FLEET_KUBECONFIG_DIR"] = tmp.name
+        budget = helper._post_merge_budget()
+        answers = iter(states)
+        budget.budget_state = lambda: next(answers)
+        helper.POST_MERGE_SYNC_POLL_SECONDS, helper.POST_MERGE_SYNC_WAIT_SECONDS = 0.0, 0.05
+        self.addCleanup(setattr, helper, "POST_MERGE_SYNC_WAIT_SECONDS", 300.0)
+        self.addCleanup(setattr, helper, "POST_MERGE_SYNC_POLL_SECONDS", 10.0)
+        return mock.patch.object(helper, "_post_merge_budget", return_value=budget)
+
+    def test_with_the_fleet_kubeconfig_it_waits_for_config_sync(self):
+        applied = {"metadata": {"labels": {"app": "order-ledger"}}, "spec": {"maxUnavailable": 1}}
+        with self._with_kubeconfig([{}, {}, applied]):
+            record, _, _ = run_reset(_WritableGitHub(files={self.DECLARATION: "x"}))
+        self.assertEqual(record["steady_files_restored"], [self.BUDGET])
+        self.assertTrue(record["clean"])
+
+    def test_a_sync_that_never_lands_is_not_clean(self):
+        import itertools
+
+        with self._with_kubeconfig(itertools.repeat({})):
+            record, _, _ = run_reset(_WritableGitHub(files={self.DECLARATION: "x"}))
+        self.assertEqual(record["steady_files_unrestored"], [self.BUDGET])
+        self.assertFalse(record["clean"])
+
+    def test_a_seeded_branch_still_waits_for_the_cluster(self):
+        # An earlier reset restored the branch and timed out (or had no
+        # kubeconfig): this one must read the cluster, not trust the branch.
+        import itertools
+
+        with self._with_kubeconfig(itertools.repeat({})):
+            record, _, _ = run_reset(_WritableGitHub(files={self.DECLARATION: "x", self.BUDGET: self.seeded}))
+        self.assertEqual(record["steady_files_unrestored"], [self.BUDGET])
+        self.assertFalse(record["clean"])
+
+    def test_a_seeded_branch_and_cluster_is_a_quiet_clean(self):
+        applied = {"metadata": {"labels": {"app": "order-ledger"}}, "spec": {"maxUnavailable": 1}}
+        with self._with_kubeconfig([applied]):
+            github = _WritableGitHub(files={self.DECLARATION: "x", self.BUDGET: self.seeded})
+            record, _, _ = run_reset(github)
+        self.assertEqual(self.puts(github), [])
+        self.assertEqual((record["steady_files_restored"], record["steady_files_unrestored"]), ([], []))
+        self.assertTrue(record["clean"])
+
+    def test_the_directory_is_the_one_the_setup_stack_restores(self):
+        main = (helper.POST_MERGE_BUDGET_MODULE.parent / "main.tf").read_text()
+        self.assertEqual(helper.POST_MERGE_DIRECTORY, "clusters/{cluster}/seeded-post-merge")
+        self.assertIn('"clusters/${var.kcc_cluster_name}/seeded-post-merge"', main)
+
+    def test_a_budget_that_is_not_utf8_is_replaced(self):
+        github = _WritableGitHub(files={self.DECLARATION: "x"})
+        github.files[self.BUDGET] = "x"
+        real = github.__call__
+
+        def call(method, path, token, body=None):
+            if method == "GET" and path.split("?")[0].endswith("order-ledger-pdb.yaml") and github.files.get(self.BUDGET) == "x":
+                github.calls.append((method, path, body))
+                return {"sha": "sha-1", "content": base64.b64encode(b"\xff\xfe").decode()}
+            return real(method, path, token, body)
+
+        record, _, _ = run_reset(call)
+        self.assertEqual(record["steady_files_restored"], [self.BUDGET])
 
 
 if __name__ == "__main__":

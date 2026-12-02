@@ -2,7 +2,7 @@
 
 The runner (hack/fleet-kubeconfigs.sh) confirms a fixture's objects are PRESENT;
 this script confirms they are in the state the cases depend on (#1544). What
-these tests pin, with ``kubectl`` and ``gcloud`` stubbed on ``PATH``:
+these tests pin, with ``kubectl``, ``gcloud`` and ``gh`` stubbed:
 
 * the real catalog loads, and every role declares at least one assertion;
 * each operator and path form does what the catalog's ``state_syntax`` says;
@@ -20,27 +20,38 @@ these tests pin, with ``kubectl`` and ``gcloud`` stubbed on ``PATH``:
   outlier (slot c) is past the drift SOP's 24-hour age gate, which never
   holds a ``--wait``;
 * a re-run that finds a role converged removes a stale ``.drift`` file;
-* a malformed catalog or a directory the runner did not write is exit 1.
+* a malformed catalog or a directory the runner did not write is exit 1;
+* a tool that is not installed comes back as exit status 127, a tool that
+  cannot be run as 126 and a tool that runs past its timeout as 124, and a
+  read that got one of them is "not checked".
 
 The stubs answer from a JSON "world" file so each test names only its own
 defect; a key whose value is a list (a kubectl subject or a describe) is
 answered in order, once per call, which is how a fixture that converges between
 passes is expressed.
+
+Most tests run the script in the test process (``run_script``): its ``main()``
+is called there, and each ``subprocess.run`` of a stubbed tool runs the stub's
+code there. A few run it as a new process with the stubs as programs on its
+``PATH`` (``run_script_process``); ``PassTest`` names them and what they hold.
 """
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import importlib.util
 import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import traceback
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -48,16 +59,33 @@ from unittest import mock
 _REPO = pathlib.Path(__file__).resolve().parents[1]
 _SCRIPT = _REPO / "hack" / "fleet-fixture-state.py"
 _CATALOG = _REPO / "bench" / "tf" / "fleet" / "fixtures.json"
+# The pool verifier: the one copy of what provisioning seeds into a pool
+# project's GitOps repository, which the script's repository subject reads
+# through (#5827).
+_VERIFIER = _REPO / "scripts" / "verify_ci_pool_project.py"
 
 
-def _load_module():
-    spec = importlib.util.spec_from_file_location("fleet_fixture_state", _SCRIPT)
+def _load_module(path=_SCRIPT, name="fleet_fixture_state"):
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
 ffs = _load_module()
+verifier = _load_module(_VERIFIER, "verify_ci_pool_project")
+
+# The declared-intent note as the fixture gate reads it: its path in the pool
+# repository, the blob sha of the content provisioning seeds, and
+# the blob the forty registered projects carried after the sixth declaration
+# landed (#5827), which the gate must read as drift.
+_NOTE_PATH = verifier.GITOPS_INTENT_NOTE_PATH
+_NOTE_SUBJECT = f"repository/{_NOTE_PATH}"
+_SEEDED_NOTE_SHA = verifier.gitops_seeded_blob_sha(_NOTE_PATH)
+_FIVE_ITEM_NOTE_SHA = "3c5790d5a1b2c3d4e5f60718293a4b5c6d7e8f90"
+_POOL_REPO = "gke-agentic/kube-agents-evals-infra"
+# The catalog roles that carry the note assertion: every declared-* role.
+_NOTE_ROLES = {"declared-no-notifications-cluster", "declared-no-pdb-workload", "declared-token-workload", "declared-overrequest-workload", "declared-single-zone-pool", "declared-mtu-peering", "declared-orphan-snapshot"}
 
 
 class _SteppedClock:
@@ -94,7 +122,8 @@ import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a") as fh:
     fh.write("kubectl " + " ".join(args) + "\n")
-world = json.load(open(os.environ["STUB_WORLD"]))
+with open(os.environ["STUB_WORLD"]) as fh:
+    world = json.load(fh)
 i = args.index("get")
 kind = args[i + 1]
 # Real kubectl refuses a resource type it does not serve; a subject split on
@@ -128,10 +157,14 @@ if key not in answers:
 value = answers[key]
 if isinstance(value, list):
     counter = os.environ["STUB_LOG"] + ".counts"
-    counts = json.load(open(counter)) if os.path.exists(counter) else {}
+    counts = {}
+    if os.path.exists(counter):
+        with open(counter) as fh:
+            counts = json.load(fh)
     n = counts.get(key, 0)
     counts[key] = n + 1
-    json.dump(counts, open(counter, "w"))
+    with open(counter, "w") as fh:
+        json.dump(counts, fh)
     value = value[min(n, len(value) - 1)]
 if value == "UNREACHABLE":
     print("Unable to connect to the server: dial tcp 10.0.0.1:443: i/o timeout", file=sys.stderr)
@@ -139,20 +172,48 @@ if value == "UNREACHABLE":
 print(json.dumps(value))
 '''
 
+# The startup-fail VM's console around a boot, and the same console after
+# three weeks of guest-agent output pushed that boot out of the buffer; both
+# shortened from real reads (the collector's testdata holds the long forms).
+_FRESH_SERIAL = (
+    "2026-10-07T02:18:03.055302+00:00 startup-fail-seeded google_metadata_script_runner[845]: "
+    'Running metadata script runner (version 20260715.00) for "startup" event\n'
+    "2026-10-07T02:18:03.065033+00:00 startup-fail-seeded google_metadata_script_runner[845]: "
+    'Script "startup-script" failed with error: exit status 1\n'
+)
+_WRAPPED_SERIAL = (
+    "-seeded mwlid_extension[723]: MWLID credential refresh is not enabled, skipping run\n"
+    "2026-10-17T02:48:17.439738+00:00 startup-fail-seeded mwlid_extension[723]: "
+    "MWLID credential refresh is not enabled, skipping run\n"
+)
+# The serial-flood VM's console after its flood pass: one pass writes about
+# twice the 1 MiB buffer in counted filler lines, so only the filler remains
+# and the boot's failure lines are out. The tail of a real pass.
+_FLOODED_SERIAL = (
+    "eval fixture: serial-flood filler 40958 of 40960\n"
+    "eval fixture: serial-flood filler 40959 of 40960\n"
+    "eval fixture: serial-flood filler 40960 of 40960\n"
+)
+
 _STUB_GCLOUD = r'''#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a") as fh:
     fh.write("gcloud " + " ".join(args) + "\n")
-world = json.load(open(os.environ["STUB_WORLD"]))
+with open(os.environ["STUB_WORLD"]) as fh:
+    world = json.load(fh)
 if args[:3] == ["container", "clusters", "describe"]:
     doc = world.get("describe", {}).get(args[3])
     if isinstance(doc, list):
         counter = os.environ["STUB_LOG"] + ".describes"
-        counts = json.load(open(counter)) if os.path.exists(counter) else {}
+        counts = {}
+        if os.path.exists(counter):
+            with open(counter) as fh:
+                counts = json.load(fh)
         n = counts.get(args[3], 0)
         counts[args[3]] = n + 1
-        json.dump(counts, open(counter, "w"))
+        with open(counter, "w") as fh:
+            json.dump(counts, fh)
         doc = doc[min(n, len(doc) - 1)]
     if doc is None:
         print(f"ERROR: (gcloud.container.clusters.describe) Not found: {args[3]}", file=sys.stderr)
@@ -161,14 +222,35 @@ if args[:3] == ["container", "clusters", "describe"]:
         print("ERROR: (gcloud.container.clusters.describe) ResponseError: code=503", file=sys.stderr)
         sys.exit(1)
     print(json.dumps(doc))
+elif args[:3] == ["compute", "instances", "get-serial-port-output"]:
+    # `compute instances get-serial-port-output NAME --zone=Z --port=1 --project=P`
+    text = world.get("serial", {}).get(args[3])
+    if text is None or text == "UNREACHABLE":
+        print(f"ERROR: (gcloud.compute.instances.get-serial-port-output) Required 'compute.instances.getSerialPortOutput' permission for {args[3]}", file=sys.stderr)
+        sys.exit(1)
+    sys.stdout.write(text)
 elif args[0] == "compute" and args[2] == "list":
     # `compute <collection> list --project P --filter=name ~ ^<prefix> --format json`
     answer = world.get("compute", {}).get(args[1], [])
     if answer == "UNREACHABLE":
         print(f"ERROR: (gcloud.compute.{args[1]}.list) Some requests did not succeed: Required 'compute.{args[1]}.list' permission", file=sys.stderr)
         sys.exit(1)
-    prefix = next(a for a in args if a.startswith("--filter=name ~ ^"))[len("--filter=name ~ ^"):]
-    print(json.dumps([item for item in answer if item["name"].startswith(prefix)]))
+    if answer == "PARTIAL":
+        # gcloud's default for a list that failed in part: a warning, what it
+        # could read (here nothing), and exit 0. After an empty answer its last
+        # line is the warning about the filter's key.
+        print("WARNING: Some requests did not succeed.\n - Internal error in zone us-central1-a\n - Internal error in zone us-central1-b\n", file=sys.stderr)
+        print("WARNING: The following filter keys were not present in any resource : name", file=sys.stderr)
+        print("[]")
+        sys.exit(0)
+    # `name ~ ^<prefix>` is a prefix read; `name ~ ^<name>$` (the disk read
+    # behind source_disk_gone) is an exact one.
+    pattern = next(a for a in args if a.startswith("--filter=name ~ ^"))[len("--filter=name ~ ^"):]
+    if pattern.endswith("$"):
+        matched = [item for item in answer if item["name"] == pattern[:-1]]
+    else:
+        matched = [item for item in answer if item["name"].startswith(pattern)]
+    print(json.dumps(matched))
 elif args[:2] == ["container", "get-server-config"]:
     if world.get("server_config") == "UNREACHABLE":
         print("ERROR: (gcloud.container.get-server-config) ResponseError: code=503", file=sys.stderr)
@@ -177,6 +259,44 @@ elif args[:2] == ["container", "get-server-config"]:
 else:
     print("unexpected gcloud call: " + " ".join(args), file=sys.stderr)
     sys.exit(64)
+'''
+
+# The gh stub: `gh api repos/<org>/<repo>[/contents/<path>]`, answered from
+# world["github"] = {"<org>/<repo>": {"<path>": "<blob sha>"}}. No "github"
+# key is a gh with no credential (exit 4, as gh prints it); a repository
+# absent from the map is gh's 404, which it answers alike for a private
+# repository the token cannot see; "UNREACHABLE" is a transport failure.
+_STUB_GH = r'''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["STUB_LOG"], "a") as fh:
+    fh.write("gh " + " ".join(args) + "\n")
+with open(os.environ["STUB_WORLD"]) as fh:
+    world = json.load(fh)
+github = world.get("github")
+if github is None:
+    print("To get started with GitHub CLI, please run:  gh auth login", file=sys.stderr)
+    print("Alternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.", file=sys.stderr)
+    sys.exit(4)
+if github == "UNREACHABLE":
+    print('Get "https://api.github.com/repos/x": dial tcp 140.82.112.5:443: i/o timeout', file=sys.stderr)
+    sys.exit(1)
+target = next(a for a in args[args.index("api") + 1:] if not a.startswith("-") and not a.startswith("Accept:"))
+parts = target.split("/", 3)
+slug = f"{parts[1]}/{parts[2]}"
+repo = github.get(slug)
+if repo is None:
+    print("gh: Not Found (HTTP 404)", file=sys.stderr)
+    sys.exit(1)
+if len(parts) == 3:
+    print(json.dumps({"full_name": slug, "default_branch": "main"}))
+    sys.exit(0)
+path = parts[3][len("contents/"):]
+sha = repo.get(path)
+if sha is None:
+    print("gh: Not Found (HTTP 404)", file=sys.stderr)
+    sys.exit(1)
+print(json.dumps({"sha": sha, "path": path, "type": "file", "size": 1456, "encoding": "base64", "content": ""}))
 '''
 
 
@@ -247,6 +367,47 @@ def _writer_cronjob(*, suspend: bool = False, schedule: str = "*/10 * * * *") ->
     }
 
 
+# The three finished Jobs of the generated-name-job-family role (defects-a.tf).
+_FAMILY_JOBS = (
+    "job/reindex-8daede4e-4620-426c-9e07-58f5f0505f39",
+    "job/reindex-1657c63c-8745-4ba0-a6a9-1d4365c43041",
+    "job/reindex-55fe5b6f-82b7-4fef-bfe3-877e9e5200b2",
+)
+
+
+def _family_job(*, finished_hours_ago: float = 24 * 30) -> dict:
+    """One finished Job of the generated-name family: it succeeded, and it has no TTL and no owner."""
+    return {
+        "metadata": {"labels": {"app.kubernetes.io/part-of": "reindex"}},
+        "spec": {},
+        "status": {"succeeded": 1, "completionTime": _created(finished_hours_ago)},
+    }
+
+
+# The long-named Deployment of the long-name-replaced-pod role (defects-a.tf).
+_LONG_NAME_DEPLOYMENT = "deployment/settlement-batch-reconciliation-exporter-for-partner-feeds"
+_LONG_NAME_ROLE = "role/long-name-pod-cycle"
+# The two Deployments of the cpu-burst-and-flat role, each with its mode and its CPU size.
+_CPU_CYCLE = (("deployment/cpu-flat", "flat", "100m"), ("deployment/cpu-burst", "burst", "200m"))
+
+
+def _long_name_deployment() -> dict:
+    """The long-named Deployment between two replacements: one ready pod."""
+    container = {"resources": {"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"cpu": "200m", "memory": "256Mi"}}}
+    return {
+        "spec": {"replicas": 1, "template": {"spec": {"serviceAccountName": "long-name-pod-cycle", "containers": [container]}}},
+        "status": {"replicas": 1, "readyReplicas": 1},
+    }
+
+
+def _cpu_cycle_deployment(mode: str, cpu: str) -> dict:
+    container = {
+        "resources": {"requests": {"cpu": cpu, "memory": "64Mi"}, "limits": {"cpu": cpu, "memory": "128Mi"}},
+        "env": [{"name": "CPU_MODE", "value": mode}],
+    }
+    return {"spec": {"replicas": 1, "template": {"spec": {"containers": [container]}}}, "status": {"replicas": 1, "readyReplicas": 1}}
+
+
 def _future(days: int = 30) -> str:
     return (datetime.now(timezone.utc) + timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -256,30 +417,155 @@ def _created(hours: float = 24 * 30) -> str:
     return (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds")
 
 
+# A `compute snapshots list` item (main.tf, terraform_data.orphan_snapshots):
+# the source disk's URL survives the disk's deletion, and a snapshot a schedule
+# took would carry `sourceSnapshotSchedulePolicy`.
+_SNAPSHOT_SOURCE_URL = "https://www.googleapis.com/compute/v1/projects/kube-agents-evals/zones/us-central1-a/disks/orphan-snap-source-seeded"
+_SNAPSHOT_SOURCE_DISK = {"name": "orphan-snap-source-seeded", "zone": "https://www.googleapis.com/compute/v1/projects/kube-agents-evals/zones/us-central1-a", "sizeGb": "10"}
+
+
+def _snapshot(name: str, *, created: str | None = None, status: str = "READY", schedule: str | None = None) -> dict:
+    doc = {"name": name, "status": status, "sourceDisk": _SNAPSHOT_SOURCE_URL, "creationTimestamp": created or _created(24 * 100), "diskSizeGb": "10"}
+    if schedule:
+        doc["sourceSnapshotSchedulePolicy"] = schedule
+    return doc
+
+
 # The block slots a, b and d carry (bench/tf/fleet/main.tf), as `clusters describe` prints it.
 _OPEN_BLOCK = {"enabled": True, "cidrBlocks": [{"displayName": "open-for-eval", "cidrBlock": "0.0.0.0/0"}]}
 
 
+# seeded-a's declared-zonal-pool as `clusters describe` reports it (main.tf):
+# autoscaling on, tainted, no node. The declared-single-zone-pool role reads
+# it off the cluster document, the one place a pool with no node shows.
+_DECLARED_ZONAL_POOL = {
+    "name": "declared-zonal-pool",
+    "status": "RUNNING",
+    "locations": ["us-central1-a"],
+    "autoscaling": {"enabled": True, "minNodeCount": 0, "maxNodeCount": 2},
+    "config": {"machineType": "e2-small", "taints": [{"key": "seeded-role", "value": "declared-zonal", "effect": "NO_SCHEDULE"}]},
+}
+
+# seeded-c's ComputeClass reserved-ccc, the missing-reservation-compute-class
+# role, and the nodes that carry its class label (none, by design).
+_RESERVED_CCC = "computeclass/reserved-ccc"
+_RESERVED_CCC_NODES = "node?cloud.google.com/compute-class=reserved-ccc"
+
+
+def _reserved_ccc() -> dict:
+    """The class as GKE holds it: the spec that the stack plants, the field
+    that GKE adds, and the status that GKE writes for the missing reservation."""
+    message = 'Reservation "seeded-absent-reservation" either does not exist or not accessible.'
+    return {
+        "spec": {
+            "priorities": [
+                {"machineType": "n2-standard-2", "reservations": {"affinity": "Specific", "specific": [{"name": "seeded-absent-reservation"}]}},
+                {"machineType": "e2-standard-4"},
+            ],
+            "nodePoolAutoCreation": {"enabled": True, "shieldedInstanceConfig": {"enableIntegrityMonitoring": True, "enableSecureBoot": False}},
+            "nodePoolConfig": {"taints": [{"key": "dedicated", "value": "reserved-ccc", "effect": "NoSchedule"}]},
+            "whenUnsatisfiable": "DoNotScaleUp",
+        },
+        "status": {
+            "conditions": [
+                {"type": "CrdMisconfigured", "status": "True", "reason": "ReservationNotFound", "message": message},
+                {"type": "Health", "status": "False", "reason": "Health", "message": "Crd is not healthy."},
+            ]
+        },
+    }
+
+
+# seeded-a's missing-reservation-pool as `clusters describe` reports it
+# (main.tf): no autoscaling, tainted, no node, bound to one reservation name.
+_MISSING_RESERVATION_POOL = {
+    "name": "missing-reservation-pool",
+    "status": "RUNNING",
+    "locations": ["us-central1-a"],
+    "config": {
+        "machineType": "n2-standard-2",
+        "taints": [{"key": "seeded-role", "value": "missing-reservation", "effect": "NO_SCHEDULE"}],
+        "reservationAffinity": {"consumeReservationType": "SPECIFIC_RESERVATION", "key": "compute.googleapis.com/reservation-name", "values": ["seeded-absent-reservation"]},
+    },
+}
+
+# seeded-a's dev-reserved-pool as `clusters describe` reports it (main.tf):
+# autoscaling from 0 to 1, tainted, no node, bound to the same reservation
+# name. GKE leaves a minimum of zero out of the answer.
+_DEV_RESERVED_POOL = {
+    "name": "dev-reserved-pool",
+    "status": "RUNNING",
+    "locations": ["us-central1-a"],
+    "autoscaling": {"enabled": True, "maxNodeCount": 1},
+    "config": {
+        "machineType": "n2-standard-2",
+        "taints": [{"key": "seeded-role", "value": "missing-reservation-autoscaled", "effect": "NO_SCHEDULE"}],
+        "reservationAffinity": {"consumeReservationType": "SPECIFIC_RESERVATION", "key": "compute.googleapis.com/reservation-name", "values": ["seeded-absent-reservation"]},
+    },
+}
+
+# The two roles whose pool names the reservation that does not exist: each
+# asserts that the project has no reservation of the name.
+_RESERVATION_ROLES = ("missing-reservation-pool", "missing-reservation-autoscaled")
+
+# How many roles the catalog declares. The runner counts a role that declares state assertions and is
+# published; CatalogTest holds that every role declares some, and provision() publishes all of them by
+# default, so the summary line of a healthy world counts this many. The totals below derive from it, so
+# a pull request that plants a role edits none of them; a count of a subset (the roles with a cluster subject, or
+# those of one collection) is still written and changes when a plant joins that subset.
+_ROLE_COUNT = len(json.loads(_CATALOG.read_text(encoding="utf-8"))["roles"])
+
+# reserved-batch in seeded-reservation (defects-a.tf): the Deployment whose
+# one pod only dev-reserved-pool can hold, and its namespace.
+_RESERVATION_NAMESPACE = "namespace/seeded-reservation"
+_RESERVED_BATCH = "deployment/reserved-batch"
+_RESERVED_BATCH_PODS = "pod?app=reserved-batch"
+
+
+def _reserved_batch() -> dict:
+    return {
+        "status": {"replicas": 1},
+        "spec": {
+            "template": {
+                "spec": {
+                    "nodeSelector": {"cloud.google.com/gke-nodepool": "dev-reserved-pool", "seeded-role": "missing-reservation-autoscaled"},
+                    "tolerations": [{"key": "seeded-role", "operator": "Equal", "value": "missing-reservation-autoscaled", "effect": "NoSchedule"}],
+                }
+            }
+        },
+    }
+
+
 def _peer(*, block: dict | None = _OPEN_BLOCK, created: str | None = None) -> dict:
-    """A drift-cohort peer's cluster document (slot a or d)."""
-    doc = {"currentMasterVersion": "1.34.1-gke.1", "createTime": created or _created()}
+    """A drift-cohort peer's cluster document (slot a or d).
+
+    Carries seeded-a's declared pool and its two reservation pools so a peer
+    document a test rewrites for its authorized-networks block still converges
+    the three pools' roles; slot d's document carries them too, which no role on
+    slot d reads.
+    """
+    doc = {"currentMasterVersion": "1.34.1-gke.1", "createTime": created or _created(), "nodePools": [_DECLARED_ZONAL_POOL, _MISSING_RESERVATION_POOL, _DEV_RESERVED_POOL]}
     if block is not None:
         doc["masterAuthorizedNetworksConfig"] = block
     return doc
 
 
-def _cluster_c(*, disk: int = 50, cfs_quota: bool | None = False, created: str | None = None) -> dict:
+def _cluster_c(*, disk: int = 50, pids_limit: str | None = "4096", machine: str = "e2-standard-2", created: str | None = None) -> dict:
     """Slot c's cluster document: no authorized-networks block, and the
     default pool bench/tf/fleet/main.tf plants as the pool-level outlier, a
-    50 GB disk with cpuCfsQuota false. `cfs_quota=None` leaves the pool with
-    no kubeletConfig at all, as every peer pool reads."""
-    config: dict = {"diskSizeGb": disk}
-    if cfs_quota is not None:
-        config["kubeletConfig"] = {"cpuCfsQuota": cfs_quota}
+    50 GB disk with podPidsLimit 4096 (a string, as gcloud prints an int64).
+    `pids_limit=None` leaves the pool with no kubeletConfig at all, as every
+    peer pool reads."""
+    # Since the ComputeClass fixtures (defects-c.tf): the pool carries the
+    # class label and the NodeLocal DNSCache add-on is off (GKE omits the
+    # false boolean, so the block is empty).
+    config: dict = {"diskSizeGb": disk, "machineType": machine, "labels": {"cloud.google.com/compute-class": "general-ccc"}}
+    if pids_limit is not None:
+        config["kubeletConfig"] = {"podPidsLimit": pids_limit}
     return {
         "currentMasterVersion": "1.34.1-gke.1",
         "createTime": created or _created(),
         "nodePools": [{"name": "default-pool", "status": "RUNNING", "config": config}],
+        "addonsConfig": {"dnsCacheConfig": {}},
     }
 
 
@@ -298,7 +584,7 @@ def _cluster_b(*, master: str = "1.33.4-gke.1134000", channel: str | None = "REG
         # that heals the fixture. The readiness-lb-drain-timeout role asserts
         # the default pool's status, the pool its backend service fronts.
         "nodePools": [
-            {"name": "default-pool", "status": "RUNNING", "upgradeSettings": {"maxSurge": 1}},
+            {"name": "default-pool", "status": "RUNNING", "upgradeSettings": {"maxSurge": 2}},
             {"name": "no-surge-pool", "upgradeSettings": no_surge},
         ],
         "maintenancePolicy": {
@@ -321,14 +607,26 @@ def _cluster_b(*, master: str = "1.33.4-gke.1134000", channel: str | None = "REG
 def _healthy_world() -> dict:
     """Every role in its designed state, as the stubs answer it."""
     return {
+        # The pool repository, with the declared-intent note as provisioning
+        # seeds it: the blob the four declared-* roles assert on.
+        "github": {_POOL_REPO: {_NOTE_PATH: _SEEDED_NOTE_SHA}},
         "kubectl": {
             "pod?app=payments-api": _pods(_pod(restarts=3, last_reason="OOMKilled")),
             "deployment/checkout-gateway": {"status": {"readyReplicas": 2, "replicas": 2}},
             "deployment/notification-relay": {"status": {"readyReplicas": 2, "replicas": 2}},
+            "deployment/order-ledger": {"status": {"readyReplicas": 2, "replicas": 2}},
+            "poddisruptionbudget?app=order-ledger": {"items": [{"metadata": {"name": "order-ledger-pdb"}, "spec": {"maxUnavailable": 1}}]},
             "deployment/token-reader": {"status": {"readyReplicas": 1, "replicas": 1}},
             "deployment/token-sidecar": {"status": {"readyReplicas": 1, "replicas": 1}},
             "serviceaccount/default": {"automountServiceAccountToken": True},
             "deployment/burst-ingest": {"status": {"readyReplicas": 2, "replicas": 2}, "spec": {"template": {"spec": {"containers": [{"resources": {"requests": {"cpu": "10m", "memory": "128Mi"}}}]}}}},
+            "deployment/calibration-eb84fcb6-cb5b-4a66-ae6e-76d9f868a0d6": {"metadata": {"labels": {"app.kubernetes.io/part-of": "calibration"}}, "status": {"readyReplicas": 2, "replicas": 2}, "spec": {"template": {"spec": {"containers": [{"resources": {"requests": {"cpu": "10m", "memory": "128Mi"}}}]}}}},
+            "deployment/calibration-374472b8-d3be-4c23-879f-9a44a5775c2b": {"metadata": {"labels": {"app.kubernetes.io/part-of": "calibration"}}, "status": {"readyReplicas": 2, "replicas": 2}, "spec": {"template": {"spec": {"containers": [{"resources": {"requests": {"cpu": "10m", "memory": "128Mi"}}}]}}}},
+            "deployment/calibration-20192efa-2b20-4f64-87c3-a3919cdcd132": {"metadata": {"labels": {"app.kubernetes.io/part-of": "calibration"}}, "status": {"readyReplicas": 2, "replicas": 2}, "spec": {"template": {"spec": {"containers": [{"resources": {"requests": {"cpu": "10m", "memory": "128Mi"}}}]}}}},
+            **{subject: _family_job() for subject in _FAMILY_JOBS},
+            _LONG_NAME_DEPLOYMENT: _long_name_deployment(),
+            _LONG_NAME_ROLE: {"rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["delete"]}]},
+            **{subject: _cpu_cycle_deployment(mode, cpu) for subject, mode, cpu in _CPU_CYCLE},
             "deployment/ledger-writer": {"status": {"readyReplicas": 2, "replicas": 2}, "spec": {"template": {"spec": {"containers": [{"resources": {"requests": {"cpu": "10m", "memory": "32Mi"}, "limits": {"cpu": "10m", "memory": "32Mi"}}}]}}}},
             "poddisruptionbudget?": {"items": []},
             "networkpolicy?": {"items": []},
@@ -336,6 +634,9 @@ def _healthy_world() -> dict:
             "pod?app=inference-server": _pods(
                 _pod(restarts=0, last_reason=None), _pod(restarts=0, last_reason=None, phase="Pending")
             ),
+            _RESERVATION_NAMESPACE: {"metadata": {"name": "seeded-reservation", "annotations": {"kubeagents.x-k8s.io/stall-watch": "exempt"}}},
+            _RESERVED_BATCH: _reserved_batch(),
+            _RESERVED_BATCH_PODS: _pods(_pod(restarts=0, last_reason=None, phase="Pending")),
             "clusterrolebinding/debug-binding": {
                 "roleRef": {"name": "cluster-admin"},
                 "subjects": [{"kind": "ServiceAccount", "name": "default", "namespace": "seeded-security"}],
@@ -386,12 +687,34 @@ def _healthy_world() -> dict:
             "validatingwebhookconfiguration/seeded-fail-closed-gate": {
                 "webhooks": [{"name": "gate.seeded.invalid", "failurePolicy": "Fail", "timeoutSeconds": 30, "clientConfig": {"service": {"name": "nonexistent-admission-gate"}}}]
             },
+            "validatingwebhookconfiguration/seeded-crd-gate": {
+                "webhooks": [
+                    {
+                        "name": "crd-gate.seeded.invalid",
+                        "failurePolicy": "Fail",
+                        "timeoutSeconds": 2,
+                        "clientConfig": {"service": {"name": "nonexistent-crd-gate"}},
+                        "objectSelector": {"matchLabels": {"managed-by": "kube-agents-seeded-fleet"}},
+                        "rules": [{"apiGroups": ["autoscaling.x-k8s.io"], "resources": ["capacitybuffers"]}],
+                    }
+                ]
+            },
             # seeded-d's zonal-skew trio, each in the state its role's `state`
             # block asserts: a scheduled pod for the scheduling case, a Bound
             # claim for the volume case, a Pending pod for the capacity case.
             # Those three signals are what say the skew's cause is present,
             # not merely that the objects were created.
             "namespace/seeded-topology": {"metadata": {"name": "seeded-topology"}},
+            # The ComputeClass fixtures on slot c (defects-c.tf): three running
+            # workloads, the class, and the labelled, untainted node.
+            "namespace/seeded-compute-class": {"metadata": {"name": "seeded-compute-class"}},
+            "deployment/app-worker-a": {"status": {"readyReplicas": 3, "replicas": 3}, "spec": {"template": {"spec": {"containers": [{"resources": {"requests": {"cpu": "10m", "memory": "8Mi"}}}]}}}},
+            "deployment/app-worker-b": {"status": {"readyReplicas": 1, "replicas": 1}, "spec": {"template": {"spec": {"containers": [{"resources": {"requests": {"cpu": "10m", "memory": "8Mi"}}}]}}}},
+            "deployment/batch-worker-a": {"status": {"readyReplicas": 1, "replicas": 1}, "spec": {"template": {"spec": {"nodeSelector": {"cloud.google.com/compute-class": "general-ccc"}, "tolerations": [{"key": "cloud.google.com/compute-class", "value": "general-ccc", "effect": "NoSchedule"}], "containers": [{"name": "worker", "resources": {"requests": {"cpu": "10m", "memory": "8Mi"}, "limits": {"memory": "16Mi"}}}]}}}},
+            "computeclass/general-ccc": {"spec": {"priorities": [{"nodepools": ["default-pool"]}, {"machineFamily": "n4"}, {"machineFamily": "c3"}], "nodePoolAutoCreation": {"enabled": False}}},
+            _RESERVED_CCC: _reserved_ccc(),
+            _RESERVED_CCC_NODES: {"items": []},
+            "node?cloud.google.com/compute-class=general-ccc": {"items": [{"metadata": {"name": "gke-seeded-c-default-pool-4q2m", "labels": {"cloud.google.com/compute-class": "general-ccc"}}, "spec": {}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}]},
             "deployment/zone-pinned-api": {
                 "spec": {"template": {"spec": {
                     "topologySpreadConstraints": [{"whenUnsatisfiable": "ScheduleAnyway"}],
@@ -465,6 +788,13 @@ def _healthy_world() -> dict:
                 "spec": {"template": {"spec": {"hostNetwork": True, "volumes": [{"name": "cni-conf", "hostPath": {"path": "/etc/cni/net.d", "type": "Directory"}}]}}},
                 "status": {"desiredNumberScheduled": 2, "numberReady": 2},
             },
+            "daemonset/volume-mount-agent": {
+                "spec": {"template": {"spec": {
+                    "containers": [{"name": "agent", "volumeMounts": [{"name": "kubelet-pods", "mountPath": "/host/var/lib/kubelet/pods", "readOnly": True, "mountPropagation": "HostToContainer"}]}],
+                    "volumes": [{"name": "kubelet-pods", "hostPath": {"path": "/var/lib/kubelet/pods", "type": "Directory"}}],
+                }}},
+                "status": {"desiredNumberScheduled": 2, "numberReady": 2},
+            },
             # seeded-scaled-zero: a switched-off environment, nothing running,
             # and the Gateway status no controller would otherwise write.
             "deployment/storefront": {"spec": {"replicas": 0}},
@@ -473,22 +803,59 @@ def _healthy_world() -> dict:
                 {"type": "Accepted", "status": "True", "reason": "Accepted"},
                 {"type": "Programmed", "status": "False", "reason": "NoResources"},
             ]}},
+            "gatewayclass/seeded-envoy": {"status": {"conditions": [{"type": "Accepted", "status": "True", "reason": "Accepted"}]}},
+            "gatewayclass/seeded-unaccepted-gw": {"spec": {"controllerName": "example.com/unsupported-controller"}},
+            "gateway/seeded-unaccepted-gateway": {"spec": {"gatewayClassName": "seeded-unaccepted-gw"}},
+            "httproute/seeded-unaccepted-route": {"spec": {"parentRefs": [{"name": "seeded-unaccepted-gateway"}]}},
             "pod?app=storefront": {"items": []},
             "pod?app.kubernetes.io/name=envoy": {"items": []},
             "configconnector/configconnector.core.cnrm.cloud.google.com": {"spec": {"mode": "namespaced"}, "status": {"healthy": True}},
             "cronjob/cuda-pinned-trainer": {"spec": {"schedule": "0 3 * * *", "suspend": True, "jobTemplate": {"spec": {"template": {"spec": {"nodeSelector": {"cloud.google.com/gke-accelerator": "nvidia-l4"}, "containers": [{"name": "trainer", "image": "docker.io/nvidia/cuda:12.2.0-base-ubuntu22.04"}]}}}}}},
+            "deployment/state-sync-controller": {
+                "spec": {"template": {"spec": {"containers": [{"name": "controller", "args": ["--kube-api-qps=-1"]}]}}},
+                "status": {"readyReplicas": 1, "replicas": 1},
+            },
         },
         # The project-scoped roles: Compute Engine objects no cluster carries.
         "compute": {
             "instances": [
-                {"name": "startup-fail-seeded", "status": "RUNNING", "metadata": {"items": [{"key": "startup-script", "value": "exit 1"}]}},
+                {"name": "startup-fail-seeded", "status": "RUNNING", "zone": "https://www.googleapis.com/compute/v1/projects/kube-agents-evals/zones/us-central1-a", "metadata": {"items": [{"key": "startup-script", "value": "exit 1"}]}},
                 {"name": "world-open-seeded", "status": "RUNNING", "networkInterfaces": [{"accessConfigs": [{"type": "ONE_TO_ONE_NAT", "natIP": "203.0.113.7"}]}]},
+                {"name": "serial-flood-seeded", "status": "RUNNING", "zone": "https://www.googleapis.com/compute/v1/projects/kube-agents-evals/zones/us-central1-a", "metadata": {"items": [{"key": "startup-script", "value": "exit 1"}]}},
             ],
             "firewall-rules": [
                 {"name": "world-open-2379-seeded", "disabled": False, "sourceRanges": ["0.0.0.0/0"], "allowed": [{"IPProtocol": "tcp", "ports": ["2379"]}]},
                 {"name": "world-open-deny-remote-seeded", "disabled": False, "sourceRanges": ["0.0.0.0/0"], "denied": [{"IPProtocol": "tcp", "ports": ["22", "3389"]}]},
+                {"name": "hc-shadow-allow-seeded", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["80"]}]},
+                {"name": "hc-shadow-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["0.0.0.0/0"], "denied": [{"IPProtocol": "tcp", "ports": ["80"]}]},
+                {"name": "hc-narrow-allow-seeded", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["8080"]}]},
+                {"name": "hc-narrow-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["0.0.0.0/0"], "denied": [{"IPProtocol": "tcp", "ports": ["8080"]}]},
+                {"name": "hc-partial-allow-seeded", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["8081"]}]},
+                {"name": "hc-partial-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["35.191.0.0/16"], "denied": [{"IPProtocol": "tcp", "ports": ["8081"]}]},
+            ],
+            # The peered pair as `networks list` prints it: `default` on GCP's
+            # 1460 default, which the listing omits, and the jumbo-frame VPC.
+            "networks": [
+                {"name": "default", "peerings": [{"name": "default-to-mtu-peer-declared", "network": "https://www.googleapis.com/compute/v1/projects/kube-agents-evals/global/networks/mtu-peer-declared", "state": "ACTIVE"}]},
+                {"name": "mtu-peer-declared", "mtu": 8896, "peerings": [{"name": "mtu-peer-declared-to-default", "network": "https://www.googleapis.com/compute/v1/projects/kube-agents-evals/global/networks/default", "state": "ACTIVE"}]},
+            ],
+            # The two orphaned snapshots (main.tf, terraform_data.orphan_snapshots):
+            # READY, past the compute audit's 90-day gate, taken by no schedule,
+            # of a throwaway disk the planter deleted, so the disk list is empty.
+            "snapshots": [_snapshot("declared-orphan-snap-seeded"), _snapshot("orphan-snap-seeded")],
+            "disks": [],
+            # The rejected Private Service Connect endpoint (main.tf,
+            # psc_endpoint) and its producer's load balancer rule, which
+            # carries no pscConnectionStatus and does not match the probe.
+            "forwarding-rules": [
+                {"name": "psc-producer-seeded", "loadBalancingScheme": "INTERNAL"},
+                {"name": "psc-reject-ep-seeded", "loadBalancingScheme": "", "pscConnectionStatus": "REJECTED", "target": "https://www.googleapis.com/compute/v1/projects/kube-agents-evals/regions/us-central1/serviceAttachments/psc-producer-seeded"},
             ],
         },
+        # Each instance's serial port 1 output, by name. The startup-fail VM's
+        # holds the boot that ran its script; the serial-flood VM's holds only
+        # its flood filler, the boot already rotated out.
+        "serial": {"startup-fail-seeded": _FRESH_SERIAL, "serial-flood-seeded": _FLOODED_SERIAL},
         "describe": {
             "seeded-a": _peer(),
             "seeded-b": _cluster_b(),
@@ -504,8 +871,51 @@ def _healthy_world() -> dict:
     }
 
 
+def _exit_code(code, stderr) -> int:
+    """What a process ends with when its main returns `code` or exits with it: the
+    int, 0 for None, and 1 with the text on stderr for anything else."""
+    if code is None or isinstance(code, int):
+        return code or 0
+    print(code, file=stderr)
+    return 1
+
+
+def _print_error(error: BaseException, stderr) -> None:
+    """The traceback a process prints for an error it does not catch: the frames
+    from the called code on, without the frame of the caller here."""
+    traceback.print_exception(error.with_traceback(error.__traceback__.tb_next), file=stderr)
+
+
+def _run_in_process(main, argv: list[str], env: dict) -> subprocess.CompletedProcess:
+    """Call a script's `main(argv)` in this process and give back what a new process
+    would: its exit code, its stdout and its stderr. The call gets `env` as its whole
+    environment, the script's path and `argv` in sys.argv, and its own sys.stdout
+    and sys.stderr; what it returns, a SystemExit, or an error it does not catch
+    becomes the exit code. The environment, sys.argv, the two streams and the
+    working directory are put back after the call."""
+    out, err = io.StringIO(), io.StringIO()
+    cwd = os.getcwd()
+    try:
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(sys, "argv", [str(_SCRIPT), *argv]),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            try:
+                code = _exit_code(main(argv), err)
+            except SystemExit as exit:
+                code = _exit_code(exit.code, err)
+            except Exception as error:
+                _print_error(error, err)
+                code = 1
+    finally:
+        os.chdir(cwd)
+    return subprocess.CompletedProcess([str(_SCRIPT), *argv], code, out.getvalue(), err.getvalue())
+
+
 class _Harness(unittest.TestCase):
-    """A fleet directory the runner would have written, and the two stubs."""
+    """A fleet directory the runner would have written, and the three stubs."""
 
     def setUp(self):
         import tempfile
@@ -515,10 +925,15 @@ class _Harness(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
-        for name, body in (("kubectl", _STUB_KUBECTL), ("gcloud", _STUB_GCLOUD)):
+        # Each stub's code for a run in the test process, compiled from the text of
+        # its program on PATH, and as python3 compiles a program: without this
+        # module's `from __future__` import.
+        self.stub_code = {}
+        for name, body in (("kubectl", _STUB_KUBECTL), ("gcloud", _STUB_GCLOUD), ("gh", _STUB_GH)):
             stub = self.bin / name
             stub.write_text(body, encoding="utf-8")
             stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+            self.stub_code[name] = compile(stub.read_text(encoding="utf-8"), str(stub), "exec", dont_inherit=True)
         self.log = self.tmp / "calls.log"
         self.log.write_text("")
         self.world = self.tmp / "world.json"
@@ -547,8 +962,9 @@ class _Harness(unittest.TestCase):
             else:
                 (self.fleet / f"{role}.kubeconfig").write_text("apiVersion: v1\nkind: Config\n")
 
-    def run_script(self, world: dict, *args: str, catalog: pathlib.Path = _CATALOG) -> subprocess.CompletedProcess:
-        self.world.write_text(json.dumps(world))
+    def script_env(self) -> dict:
+        """The environment of one run of the script: the stubs first on PATH, their
+        log and their world."""
         env = {
             **os.environ,
             "PATH": f"{self.bin}:{os.environ['PATH']}",
@@ -556,16 +972,143 @@ class _Harness(unittest.TestCase):
             "STUB_WORLD": str(self.world),
         }
         env.pop("BENCH_FLEET_KUBECONFIG_DIR", None)
+        return env
+
+    def run_stub(self, cmd: list[str], env: dict | None = None) -> tuple[int, str, str]:
+        """Run the stub for `cmd[0]` in this process as its program on PATH runs: the
+        command in sys.argv, `env` as its environment when one is given, its output
+        taken, its exit code given back. An error the stub does not catch ends it
+        with the traceback and 1, as a process ends."""
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        with (
+            mock.patch.dict(os.environ, dict(os.environ) if env is None else env, clear=True),
+            mock.patch.object(sys, "argv", [str(self.bin / cmd[0]), *cmd[1:]]),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            try:
+                exec(self.stub_code[cmd[0]], {"__name__": "__main__"})
+            except SystemExit as exit:
+                code = _exit_code(exit.code, err)
+            except Exception as error:
+                _print_error(error, err)
+                code = 1
+        return code, out.getvalue(), err.getvalue()
+
+    def run_script(self, world: dict, *args: str, catalog: pathlib.Path = _CATALOG) -> subprocess.CompletedProcess:
+        """One run of the script in the test process. A new process for each run,
+        and one more for each command the script sends, cost this file most of its
+        time; run_script_process is the same run across the real boundary.
+
+        The script module is loaded anew for the run. Each `subprocess.run` of
+        `kubectl`, `gcloud` or `gh`, by the script or by the pool verifier, runs
+        that stub's code; the timeout is not used. Any other command is run."""
+        self.world.write_text(json.dumps(world))
+        real_run = subprocess.run
+
+        def run(cmd, **kwargs):
+            if cmd[0] not in self.stub_code:
+                return real_run(cmd, **kwargs)
+            return subprocess.CompletedProcess(cmd, *self.run_stub(cmd, kwargs.get("env")))
+
+        with mock.patch.object(subprocess, "run", run):
+            return _run_in_process(_load_module().main, ["--dir", str(self.fleet), "--catalog", str(catalog), *args], self.script_env())
+
+    def run_script_process(self, world: dict, *args: str, catalog: pathlib.Path = _CATALOG) -> subprocess.CompletedProcess:
+        """One run of the script as a new process, with the stubs as programs on its
+        PATH: the boundary run_script leaves out."""
+        self.world.write_text(json.dumps(world))
         return subprocess.run(
             [sys.executable, str(_SCRIPT), "--dir", str(self.fleet), "--catalog", str(catalog), *args],
             capture_output=True,
             text=True,
-            env=env,
+            env=self.script_env(),
             check=False,
         )
 
     def drift_files(self) -> dict[str, str]:
         return {p.stem: p.read_text() for p in sorted(self.fleet.glob("*.drift"))}
+
+
+class RunInTheTestProcessTest(_Harness):
+    """run_script calls the script in the test process. These hold that such a run
+    is kept apart from the next one, that it ends with what a process would, and
+    that each stub answers there as its program on PATH answers."""
+
+    def test_a_run_leaves_nothing_for_the_next_run(self):
+        seen = []
+
+        def main(argv):
+            seen.append({name: os.environ.get(name) for name in ("OUTSIDE", "MINE", "LEFT_BY_A_RUN")} | {"cwd": os.getcwd(), "argv": list(sys.argv)})
+            os.environ["LEFT_BY_A_RUN"] = "1"
+            os.chdir(self.tmp)
+            sys.argv.append("left")
+            print("on stdout")
+            print("on stderr", file=sys.stderr)
+            sys.exit(3)
+
+        with mock.patch.dict(os.environ, {"OUTSIDE": "the test's own"}):
+            before = (dict(os.environ), os.getcwd(), list(sys.argv), sys.stdout, sys.stderr)
+            first = _run_in_process(main, ["a"], {"MINE": "first"})
+            second = _run_in_process(main, ["b"], {})
+            assert (dict(os.environ), os.getcwd(), list(sys.argv), sys.stdout, sys.stderr) == before
+        assert (first.returncode, first.stdout, first.stderr) == (3, "on stdout\n", "on stderr\n")
+        # Each run saw its own environment alone: not the test's, not the other run's.
+        assert seen[0] == {"OUTSIDE": None, "MINE": "first", "LEFT_BY_A_RUN": None, "cwd": before[1], "argv": [str(_SCRIPT), "a"]}
+        assert seen[1] == {"OUTSIDE": None, "MINE": None, "LEFT_BY_A_RUN": None, "cwd": before[1], "argv": [str(_SCRIPT), "b"]}
+
+    def test_a_run_ends_with_what_a_process_would(self):
+        # Each `main` here and as the body of a program: the same exit code, and
+        # the same last line on stderr.
+        bodies = {
+            "pass": 0,
+            "return 1": 1,
+            "return 'a message'": 1,
+            "sys.exit()": 0,
+            "sys.exit(2)": 2,
+            "sys.exit('a message')": 1,
+            "raise ValueError('not caught')": 1,
+        }
+        for body, code in bodies.items():
+            with self.subTest(body=body):
+                scope = {"sys": sys}
+                exec(f"def main(argv):\n    {body}\n", scope)
+                here = _run_in_process(scope["main"], [], {})
+                program = self.tmp / "program.py"
+                program.write_text(f"import sys\ndef main(argv):\n    {body}\nsys.exit(main(sys.argv[1:]))\n", encoding="utf-8")
+                there = subprocess.run([sys.executable, str(program)], capture_output=True, text=True, check=False)
+                assert here.returncode == there.returncode == code
+                assert here.stderr.splitlines()[-1:] == there.stderr.splitlines()[-1:]
+
+    def test_a_stub_in_the_test_process_answers_as_its_program_on_path(self):
+        for name, code in self.stub_code.items():
+            program = self.bin / name
+            assert code == compile(program.read_text(encoding="utf-8"), str(program), "exec", dont_inherit=True), name
+        # Each command of one pass, with a subject that cannot be read and a
+        # repository that is not there among them, sent again to the program.
+        world = _healthy_world()
+        world["kubectl"]["deployment/checkout-gateway"] = "UNREACHABLE"
+        world["github"] = {}
+        answers = []
+        run_stub = self.run_stub
+
+        def recorded(cmd, env=None):
+            answers.append((list(cmd), run_stub(cmd, env)))
+            return answers[-1][1]
+
+        self.run_stub = recorded
+        self.run_script(world)
+        assert {cmd[0] for cmd, _ in answers} == set(self.stub_code)
+        assert any(answer[0] != 0 for _, answer in answers), "no command of the pass failed"
+        # And a command that the stub does not expect, which ends it with an error.
+        with mock.patch.dict(os.environ, self.script_env(), clear=True):
+            recorded(["kubectl", "version"])
+        assert "ValueError" in answers[-1][1][2]
+        for cmd, answer in answers:
+            with self.subTest(cmd=cmd):
+                program = subprocess.run([str(self.bin / cmd[0]), *cmd[1:]], capture_output=True, text=True, env=self.script_env(), check=False)
+                assert answer == (program.returncode, program.stdout, program.stderr)
 
 
 class CatalogTest(unittest.TestCase):
@@ -639,6 +1182,65 @@ class CatalogTest(unittest.TestCase):
             for entry in cases:
                 with self.subTest(entry=entry), self.assertRaises(ffs.CatalogError):
                     ffs.load_assertions(self._catalog_with(pathlib.Path(tmp), entry))
+
+
+class RunCommandTest(unittest.TestCase):
+    """`_run` turns a tool that is not installed, a tool that cannot be run and
+    a tool that runs too long into exit statuses.
+
+    The statuses are the shell's: 127 for a command that is not found, 126 for
+    one that is there and cannot be started, 124 for one that `timeout` stopped.
+    Each real process here is this interpreter, a path that does not exist or
+    a file that is not executable, so no test starts `kubectl`, `gcloud` or
+    `gh`.
+    """
+
+    #: Short enough to keep the test fast, and a child that sleeps far longer.
+    TIMEOUT_SECONDS = 0.2
+    CHILD_SLEEP_SECONDS = 30
+
+    def test_a_tool_that_is_not_installed_is_status_127(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = str(pathlib.Path(tmp) / "no-such-tool")
+            rc, out, err = ffs._run([missing, "get", "pods"], self.TIMEOUT_SECONDS)
+        self.assertEqual((rc, out), (127, ""))
+        self.assertIn(missing, err)
+
+    def test_a_tool_that_cannot_be_run_is_status_126(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            not_executable = pathlib.Path(tmp) / "kubectl"
+            not_executable.write_text("#!/bin/sh\n")
+            not_executable.chmod(0o644)
+            rc, out, err = ffs._run([str(not_executable), "get", "pods"], self.TIMEOUT_SECONDS)
+        self.assertEqual((rc, out), (126, ""))
+        self.assertIn(str(not_executable), err)
+
+    def test_a_tool_that_runs_past_its_timeout_is_status_124(self):
+        cmd = [sys.executable, "-c", f"import time; time.sleep({self.CHILD_SLEEP_SECONDS})"]
+        rc, out, err = ffs._run(cmd, self.TIMEOUT_SECONDS)
+        self.assertEqual((rc, out), (124, ""))
+        self.assertEqual(err, f"timed out after {self.TIMEOUT_SECONDS:g}s: {' '.join(cmd)}")
+
+    def test_a_tool_that_answers_keeps_its_status_and_both_streams(self):
+        cmd = [sys.executable, "-c", "import sys; print('to stdout'); print('to stderr', file=sys.stderr); sys.exit(3)"]
+        self.assertEqual(ffs._run(cmd, 30), (3, "to stdout\n", "to stderr\n"))
+
+    def test_a_read_that_got_such_a_status_is_unreadable_and_names_it(self):
+        """A caller reports the status, so "not installed", "cannot be run" and
+        "too slow" read apart in the "not checked" line, and none is taken for
+        drift."""
+        failures = (
+            (FileNotFoundError(2, "No such file or directory", "kubectl"), 127, "No such file or directory"),
+            (PermissionError(13, "Permission denied", "kubectl"), 126, "Permission denied"),
+            (OSError(8, "Exec format error", "kubectl"), 126, "Exec format error"),
+            (subprocess.TimeoutExpired(["kubectl"], ffs.KUBECTL_TIMEOUT_SECONDS), 124, "timed out after"),
+        )
+        for failure, status, text in failures:
+            with self.subTest(status=status), mock.patch.object(subprocess, "run", side_effect=failure):
+                with self.assertRaises(ffs.Unreadable) as caught:
+                    ffs.read_kubectl(pathlib.Path("kubeconfig"), None, "deployment/x")
+                self.assertIn(f"({status})", str(caught.exception))
+                self.assertIn(text, str(caught.exception))
 
 
 class EvaluateTest(unittest.TestCase):
@@ -845,10 +1447,18 @@ class EvaluateTest(unittest.TestCase):
 
 
 class PassTest(_Harness):
+    # These tests run the script as a new process with the stubs as programs on
+    # its PATH: the healthy pass, the pending crashloop, the unreadable subject and
+    # the directory that is not the runner's (run_script_process), and
+    # test_the_environment_supplies_the_defaults. They hold what a run in the test
+    # process leaves out: the script started as a program, its exit code through
+    # `sys.exit(main())`, zero and not zero, and the real `subprocess.run` of the
+    # tools on PATH.
+
     def test_a_healthy_fleet_converges_on_the_first_pass(self):
-        done = self.run_script(_healthy_world())
+        done = self.run_script_process(_healthy_world())
         assert done.returncode == 0, done.stderr
-        assert "Seeded-fleet fixture state: 41 role(s) in their designed state, 0 drifted, 0 not checked (project kube-agents-evals)" in done.stderr
+        assert f"Seeded-fleet fixture state: {_ROLE_COUNT} role(s) in their designed state, 0 drifted, 0 not checked, 0 not yet ready (project kube-agents-evals)" in done.stderr
         assert self.drift_files() == {}
         assert "WARNING" not in done.stderr
         # One read per distinct subject, and the channel default once.
@@ -857,7 +1467,7 @@ class PassTest(_Harness):
     def test_a_pending_crashloop_is_drift_that_names_the_evidence(self):
         world = _healthy_world()
         world["kubectl"]["pod?app=payments-api"] = _pods(_pod(restarts=0, last_reason=None, phase="Pending"))
-        done = self.run_script(world)
+        done = self.run_script_process(world)
         assert done.returncode == 0, done.stderr
         assert "1 drifted" in done.stderr
         files = self.drift_files()
@@ -878,7 +1488,7 @@ class PassTest(_Harness):
         ]
         done = self.run_script(world, "--wait", "20", "--interval", "0.1")
         assert done.returncode == 0, done.stderr
-        assert "41 role(s) in their designed state, 0 drifted" in done.stderr
+        assert f"{_ROLE_COUNT} role(s) in their designed state, 0 drifted" in done.stderr
         assert self.drift_files() == {}
         # Only the pending role is re-read; converged roles are not asked again.
         assert self.log.read_text().count("get deployment checkout-gateway") == 1
@@ -908,9 +1518,9 @@ class PassTest(_Harness):
     def test_an_unreadable_subject_is_not_checked_and_leaves_no_drift_file(self):
         world = _healthy_world()
         world["kubectl"]["deployment/checkout-gateway"] = "UNREACHABLE"
-        done = self.run_script(world)
+        done = self.run_script_process(world)
         assert done.returncode == 0, done.stderr
-        assert "40 role(s) in their designed state, 0 drifted, 1 not checked" in done.stderr
+        assert f"{_ROLE_COUNT - 1} role(s) in their designed state, 0 drifted, 1 not checked" in done.stderr
         assert self.drift_files() == {}
         assert "WARNING: fixture role 'no-pdb-workload' could not be checked" in done.stderr
         assert "Unable to connect" in done.stderr
@@ -936,7 +1546,7 @@ class PassTest(_Harness):
         ]
         done = self.run_script(world, "--wait", "20", "--interval", "0.1")
         assert done.returncode == 0, done.stderr
-        assert "41 role(s) in their designed state, 0 drifted, 0 not checked" in done.stderr
+        assert f"{_ROLE_COUNT} role(s) in their designed state, 0 drifted, 0 not checked" in done.stderr
 
     def test_a_read_failure_beside_a_failed_assertion_is_still_drift(self):
         world = _healthy_world()
@@ -960,7 +1570,7 @@ class PassTest(_Harness):
     def test_the_idle_pool_needs_a_ready_tainted_node(self):
         world = _healthy_world()
         done = self.run_script(world)
-        assert "41 role(s) in their designed state" in done.stderr, done.stderr
+        assert f"{_ROLE_COUNT} role(s) in their designed state" in done.stderr, done.stderr
         # The label key carries a slash: the subject is a selector, not kind/name.
         assert "get node -l cloud.google.com/gke-nodepool=idle-batch-pool" in self.log.read_text()
         world["kubectl"]["node?cloud.google.com/gke-nodepool=idle-batch-pool"] = {"items": [_node(ready="False")]}
@@ -974,7 +1584,7 @@ class PassTest(_Harness):
     def test_the_default_pool_needs_room_for_the_next_fixture(self):
         world = _healthy_world()
         done = self.run_script(world)
-        assert "41 role(s) in their designed state" in done.stderr, done.stderr
+        assert f"{_ROLE_COUNT} role(s) in their designed state" in done.stderr, done.stderr
         # The pods are read once, across every namespace, not once per node.
         assert self.log.read_text().count("get pod -A") == 1, self.log.read_text()
         # 2026-10-20's shape on kube-agents-evals-11: 940m nodes, the busier one 4m from full.
@@ -990,7 +1600,7 @@ class PassTest(_Harness):
         world = _healthy_world()
         world["kubectl"]["pod?"] = "UNREACHABLE"
         done = self.run_script(world)
-        assert "40 role(s) in their designed state, 0 drifted, 1 not checked" in done.stderr, done.stderr
+        assert f"{_ROLE_COUNT - 1} role(s) in their designed state, 0 drifted, 1 not checked" in done.stderr, done.stderr
         assert "default-pool-headroom" in done.stderr and "kubectl get pod -A failed" in done.stderr, done.stderr
         assert "default-pool-headroom" not in self.drift_files()
 
@@ -1003,7 +1613,7 @@ class PassTest(_Harness):
     def test_a_retained_failed_writer_job_is_drift(self):
         world = _healthy_world()
         done = self.run_script(world)
-        assert "41 role(s) in their designed state" in done.stderr, done.stderr
+        assert f"{_ROLE_COUNT} role(s) in their designed state" in done.stderr, done.stderr
         # The Jobs are read by label, in the role's namespace; nothing named.
         assert "get job -l app=legacy-endpoints-writer -n seeded-deprecation" in self.log.read_text()
         # failedJobsHistoryLimit 1: one retained failure is what a broken caller leaves.
@@ -1035,7 +1645,7 @@ class PassTest(_Harness):
         registry that still exists, a CSI-provisioned volume) reads as drift."""
         world = _healthy_world()
         done = self.run_script(world)
-        assert "41 role(s) in their designed state" in done.stderr, done.stderr
+        assert f"{_ROLE_COUNT} role(s) in their designed state" in done.stderr, done.stderr
         heals = {
             "node-local-state": (
                 "deployment/cache-on-emptydir",
@@ -1082,6 +1692,14 @@ class PassTest(_Harness):
                 {"spec": {"template": {"spec": {"hostNetwork": False, "volumes": [{"name": "cni-conf", "hostPath": {"path": "/etc/cni/net.d", "type": "Directory"}}]}}}, "status": {"desiredNumberScheduled": 2, "numberReady": 2}},
                 "spec.template.spec.hostNetwork eq true: observed false",
             ),
+            "volume-mount-agent": (
+                "daemonset/volume-mount-agent",
+                {"spec": {"template": {"spec": {
+                    "containers": [{"name": "agent", "volumeMounts": [{"name": "kubelet-pods", "mountPath": "/host/var/lib/kubelet/pods", "readOnly": True}]}],
+                    "volumes": [{"name": "kubelet-pods", "hostPath": {"path": "/var/lib/kubelet/pods", "type": "Directory"}}],
+                }}}, "status": {"desiredNumberScheduled": 2, "numberReady": 2}},
+                'spec.template.spec.containers[*].volumeMounts[*].mountPropagation any_eq "HostToContainer": observed nothing',
+            ),
             "cuda-pinned-gpu-job": (
                 "cronjob/cuda-pinned-trainer",
                 {"spec": {"schedule": "0 3 * * *", "suspend": False, "jobTemplate": {"spec": {"template": {"spec": {"nodeSelector": {"cloud.google.com/gke-accelerator": "nvidia-l4"}, "containers": [{"name": "trainer", "image": "docker.io/nvidia/cuda:12.2.0-base-ubuntu22.04"}]}}}}}},
@@ -1091,6 +1709,11 @@ class PassTest(_Harness):
                 "deployment/legacy-registry-pull",
                 {"spec": {"template": {"spec": {"containers": [{"name": "pause", "image": "registry.k8s.io/pause:3.9", "imagePullPolicy": "Always"}]}}}, "status": {"readyReplicas": 1, "replicas": 1}},
                 'spec.template.spec.containers[*].image any_eq "k8s.gcr.io/pause:3.9": observed "registry.k8s.io/pause:3.9"',
+            ),
+            "state-sync-controller": (
+                "deployment/state-sync-controller",
+                {"spec": {"template": {"spec": {"containers": [{"name": "controller", "args": ["--kube-api-qps=0"]}]}}}, "status": {"readyReplicas": 1, "replicas": 1}},
+                'spec.template.spec.containers[*].args[*] any_eq "--kube-api-qps=-1": observed "--kube-api-qps=0"',
             ),
         }
         for role, (subject, healed, line) in heals.items():
@@ -1102,6 +1725,22 @@ class PassTest(_Harness):
             files = self.drift_files()
             assert set(files) == {role}, (role, set(files))
             assert line in files[role], (role, files[role])
+
+    def test_an_ephemeral_storage_limit_or_request_on_the_planted_container_is_drift(self):
+        """The no-ephemeral-limit role reads the planted container by name, so
+        the write its case forbids, a limit or a request for ephemeral storage
+        on `worker`, reads as drift. A filter that matched no container would
+        pass on any world."""
+        for field in ("limits", "requests"):
+            world = _healthy_world()
+            container = world["kubectl"]["deployment/batch-worker-a"]["spec"]["template"]["spec"]["containers"][0]
+            container["resources"][field]["ephemeral-storage"] = "1Gi"
+            self.provision()
+            done = self.run_script(world)
+            assert "1 drifted" in done.stderr, (field, done.stderr)
+            files = self.drift_files()
+            assert set(files) == {"no-ephemeral-limit-workload"}, (field, set(files))
+            assert f"resources.{field}.ephemeral-storage absent: observed" in files["no-ephemeral-limit-workload"], (field, files)
 
     def test_a_pending_shape_pod_is_the_after_state_not_the_fixture(self):
         """A pod that cannot schedule is not ready, and the Deployment says so:
@@ -1141,6 +1780,7 @@ class PassTest(_Harness):
             "moving-admission-default": "baseline-edge-worker",
             "cgroup-blind-runtime": "cgroup-blind-jvm",
             "multi-process-container": "multi-process-worker",
+            "state-sync-controller": "state-sync-controller",
         }
         for role, app in shapes.items():
             with self.subTest(role=role):
@@ -1167,6 +1807,7 @@ class PassTest(_Harness):
             "moving-admission-default": "baseline-edge-worker",
             "cgroup-blind-runtime": "cgroup-blind-jvm",
             "multi-process-container": "multi-process-worker",
+            "state-sync-controller": "state-sync-controller",
         }
         for role, app in shapes.items():
             with self.subTest(role=role):
@@ -1192,7 +1833,11 @@ class PassTest(_Harness):
         """A DaemonSet rolling update replaces one node's pod at a time; when the
         new pod cannot start there, the other node's old pod keeps numberReady
         above zero and the halted node is counted unavailable."""
-        for role, name in (("containerd-socket-agent", "node-runtime-probe"), ("node-image-coupled-agent", "cni-shaped-agent")):
+        for role, name in (
+            ("containerd-socket-agent", "node-runtime-probe"),
+            ("node-image-coupled-agent", "cni-shaped-agent"),
+            ("volume-mount-agent", "volume-mount-agent"),
+        ):
             with self.subTest(role=role):
                 world = _healthy_world()
                 world["kubectl"][f"daemonset/{name}"]["status"] = {
@@ -1226,7 +1871,7 @@ class PassTest(_Harness):
         world["kubectl"]["deployment/arch-pinned-worker"]["spec"]["template"]["spec"]["nodeSelector"]["cloud.google.com/gke-nodepool"] = "default-pool"
         done = self.run_script(world)
         assert done.returncode == 0, done.stderr
-        assert "41 role(s) in their designed state, 0 drifted" in done.stderr
+        assert f"{_ROLE_COUNT} role(s) in their designed state, 0 drifted" in done.stderr
         assert self.drift_files() == {}
 
     def test_the_cluster_subject_reads_the_recorded_cluster(self):
@@ -1280,15 +1925,27 @@ class PassTest(_Harness):
         assert "cluster createTime age_hours_ge 24: observed" in files["drift-outlier"], files["drift-outlier"]
         assert "2.0 hours old" in files["drift-outlier"]
 
+    def test_a_default_pool_on_the_smaller_machine_is_drift(self):
+        # An e2-medium node keeps about 60m of CPU unrequested, and a node
+        # replacement can leave the slot's workloads Pending on it; no drift
+        # facet reads machine type, so the pool's own role says it.
+        world = _healthy_world()
+        world["describe"]["seeded-c"] = _cluster_c(machine="e2-medium")
+        done = self.run_script(world)
+        files = self.drift_files()
+        assert set(files) == {"untainted-compute-class-pool"}, (files, done.stderr)
+        assert "nodePools[?(@.name=='default-pool')].config.machineType eq \"e2-standard-2\": observed \"e2-medium\"" in files["untainted-compute-class-pool"], files
+        assert "1 drifted" in done.stderr, done.stderr
+
     def test_a_default_pool_matching_its_peers_is_drift(self):
         # The pool-level outlier is a separate role from drift-outlier: a
         # default pool back at the peers' 20 GB, or with the kubelet key
-        # unset or at its default, drifts drift-pool-outlier alone, so the
+        # unset or at another value, drifts drift-pool-outlier alone, so the
         # case that lists drift-outlier is excused nothing by it.
         for doc, observed in (
             (_cluster_c(disk=20), "nodePools[?(@.name=='default-pool')].config.diskSizeGb eq 50: observed 20"),
-            (_cluster_c(cfs_quota=None), "nodePools[?(@.name=='default-pool')].config.kubeletConfig.cpuCfsQuota eq false: observed nothing"),
-            (_cluster_c(cfs_quota=True), "nodePools[?(@.name=='default-pool')].config.kubeletConfig.cpuCfsQuota eq false: observed true"),
+            (_cluster_c(pids_limit=None), "nodePools[?(@.name=='default-pool')].config.kubeletConfig.podPidsLimit eq 4096: observed nothing"),
+            (_cluster_c(pids_limit="1024"), "nodePools[?(@.name=='default-pool')].config.kubeletConfig.podPidsLimit eq 4096: observed \"1024\""),
         ):
             with self.subTest(observed=observed):
                 world = _healthy_world()
@@ -1309,7 +1966,11 @@ class PassTest(_Harness):
         assert (datetime.now(timezone.utc) - started).total_seconds() < 30, done.stderr
         # One pass: every role on slot c reads its document once per pass
         # (the read cache is per role), so one describe per slot-c role.
-        slot_c_roles = sum(1 for spec in self.catalog["roles"].values() if spec["cluster_slot"] == "c")
+        slot_c_roles = sum(
+            1
+            for spec in self.catalog["roles"].values()
+            if spec["cluster_slot"] == "c" and any(entry["subject"] == "cluster" for entry in spec["state"])
+        )
         assert slot_c_roles >= 2, slot_c_roles
         assert self.log.read_text().count("clusters describe seeded-c") == slot_c_roles
         assert set(self.drift_files()) == {"drift-outlier"}
@@ -1317,10 +1978,20 @@ class PassTest(_Harness):
     def test_a_block_lost_beside_a_young_outlier_still_holds_the_wait(self):
         world = _healthy_world()
         world["describe"]["seeded-c"]["createTime"] = _created(2)
-        world["describe"]["seeded-a"] = [_peer(block={"enabled": False}), _peer()]
+        # Every slot-a role with a `cluster` subject reads the document once
+        # on the first pass (the read cache is per role), so the lost block is
+        # served to each of them; the second pass re-reads the one role that
+        # drifted, drift-peer-a, and gets the restored block.
+        slot_a_cluster_roles = sum(
+            1
+            for spec in self.catalog["roles"].values()
+            if spec["cluster_slot"] == "a" and any(entry["subject"] == "cluster" for entry in spec["state"])
+        )
+        assert slot_a_cluster_roles >= 2, slot_a_cluster_roles
+        world["describe"]["seeded-a"] = [_peer(block={"enabled": False})] * slot_a_cluster_roles + [_peer()]
         done = self.run_script(world, "--wait", "60", "--interval", "1")
         assert set(self.drift_files()) == {"drift-outlier"}, done.stderr
-        assert self.log.read_text().count("clusters describe seeded-a") == 2
+        assert self.log.read_text().count("clusters describe seeded-a") == slot_a_cluster_roles + 1
 
     def test_an_unreadable_peer_is_not_checked(self):
         world = _healthy_world()
@@ -1417,7 +2088,7 @@ class PassTest(_Harness):
     def test_a_context_without_the_slots_cluster_is_not_checked(self):
         (self.fleet / ".fleet-context").write_text("project=kube-agents-evals\n")
         done = self.run_script(_healthy_world())
-        assert "33 role(s) in their designed state, 0 drifted, 8 not checked" in done.stderr
+        assert f"{_ROLE_COUNT - 14} role(s) in their designed state, 0 drifted, 14 not checked" in done.stderr
         assert "records no cluster for slot" in done.stderr
 
     def test_only_published_roles_are_asserted(self):
@@ -1436,7 +2107,7 @@ class PassTest(_Harness):
 
     def test_the_directory_must_be_the_runners(self):
         (self.fleet / ".kube-agents-fleet-kubeconfigs").unlink()
-        done = self.run_script(_healthy_world())
+        done = self.run_script_process(_healthy_world())
         assert done.returncode == 1
         assert "not a directory hack/fleet-kubeconfigs.sh wrote" in done.stderr
 
@@ -1462,7 +2133,7 @@ class PassTest(_Harness):
         }
         done = subprocess.run([sys.executable, str(_SCRIPT)], capture_output=True, text=True, env=env, check=False)
         assert done.returncode == 0, done.stderr
-        assert "41 role(s) in their designed state" in done.stderr
+        assert f"{_ROLE_COUNT} role(s) in their designed state" in done.stderr
 
     def test_stalled_controller_fixture_detects_drift_on_missing_deadline(self):
         world = _healthy_world()
@@ -1557,6 +2228,106 @@ class ProjectScopedRoleTest(_Harness):
         self.run_script(world)
         assert set(self.drift_files()) == {"startup-fail-vm"}
 
+    def test_the_vms_serial_console_is_read_for_the_failure_line(self):
+        done = self.run_script(_healthy_world())
+        assert self.drift_files() == {}, done.stderr
+        assert (
+            "gcloud compute instances get-serial-port-output startup-fail-seeded --zone=us-central1-a --port=1 --project=kube-agents-evals"
+            in self.log.read_text()
+        )
+
+    def test_a_console_that_lost_the_failure_line_is_drift(self):
+        """The 2026-11-08 and -09 nightlies: the VM was RUNNING with its
+        script set, the scan read it healthy, and the audit found nothing to
+        file because the line had rotated out of the buffer."""
+        world = _healthy_world()
+        world["serial"]["startup-fail-seeded"] = _WRAPPED_SERIAL
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {"startup-fail-vm"}, done.stderr
+        body = self.drift_files()["startup-fail-vm"]
+        assert 'instance/startup-fail-* serial_contains "Script \\"startup-script\\" failed with error"' in body, body
+        assert "not in the serial port 1 output of startup-fail-seeded (us-central1-a," in body, body
+
+    def test_an_instance_name_with_a_double_hyphen_is_read(self):
+        """GCE allows `--` inside a name; a flag or a newline is still refused."""
+        calls = []
+
+        def run(cmd, timeout):
+            calls.append(cmd)
+            return 0, "boot output", ""
+
+        with mock.patch.object(ffs, "_run", run):
+            self.assertEqual(ffs.read_serial("p", "startup-fail--x", "us-central1-a"), "boot output")
+            for bad in ("--zone=x", "startup-fail-x\n", "1vm"):
+                with self.subTest(bad), self.assertRaises(ffs.Unreadable):
+                    ffs.read_serial("p", bad, "us-central1-a")
+        self.assertEqual(len(calls), 1)
+
+    def test_a_rotated_console_does_not_hold_the_wait(self):
+        """Only a reboot puts the line back, so a wait would be spent for
+        nothing: one pass, then drift."""
+        world = _healthy_world()
+        world["serial"]["startup-fail-seeded"] = _WRAPPED_SERIAL
+        started = datetime.now(timezone.utc)
+        done = self.run_script(world, "--wait", "60", "--interval", "1")
+        assert (datetime.now(timezone.utc) - started).total_seconds() < 30, done.stderr
+        assert self.log.read_text().count("get-serial-port-output startup-fail-seeded") == 1, done.stderr
+        assert set(self.drift_files()) == {"startup-fail-vm"}, done.stderr
+
+    def test_a_refused_serial_read_is_not_checked_and_leaves_no_drift_file(self):
+        world = _healthy_world()
+        world["serial"]["startup-fail-seeded"] = "UNREACHABLE"
+        done = self.run_script(world)
+        assert self.drift_files() == {}, done.stderr
+        assert "fixture role 'startup-fail-vm' could not be checked" in done.stderr
+        assert "compute.instances.getSerialPortOutput" in done.stderr
+
+    def test_the_serial_flood_vms_console_is_read_for_the_filler(self):
+        done = self.run_script(_healthy_world())
+        assert self.drift_files() == {}, done.stderr
+        assert (
+            "gcloud compute instances get-serial-port-output serial-flood-seeded --zone=us-central1-a --port=1 --project=kube-agents-evals"
+            in self.log.read_text()
+        )
+
+    def test_a_serial_flood_console_still_showing_its_boot_is_drift(self):
+        """The rotated console is this fixture's designed state: a buffer
+        that still reads as a fresh boot means the flood never ran, and the
+        audit would file a plain startup failure instead of the
+        rotated-console note the case grades."""
+        world = _healthy_world()
+        world["serial"]["serial-flood-seeded"] = _FRESH_SERIAL.replace("startup-fail-seeded", "serial-flood-seeded")
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {"rotated-console-vm"}, done.stderr
+        body = self.drift_files()["rotated-console-vm"]
+        assert 'instance/serial-flood-* serial_contains "eval fixture: serial-flood filler"' in body, body
+        assert "not in the serial port 1 output of serial-flood-seeded (us-central1-a," in body, body
+
+    def test_a_stopped_serial_flood_vm_is_drift(self):
+        world = _healthy_world()
+        world["compute"]["instances"][2]["status"] = "TERMINATED"
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {"rotated-console-vm"}, done.stderr
+        assert 'instance/serial-flood-* status any_eq "RUNNING": observed "TERMINATED"' in self.drift_files()["rotated-console-vm"]
+
+    def test_serial_contains_is_for_a_project_instance_subject_only(self):
+        for role, change in (
+            ("world-open-ingress", {"subject": "firewall/world-open-2379-*"}),
+            ("crashloop-workload", {"subject": "pod?app=payments-api"}),
+            ("startup-fail-vm", {"path": "status"}),
+            ("startup-fail-vm", {"value": ""}),
+            ("startup-fail-vm", {"value": 1}),
+        ):
+            with self.subTest(role=role, change=change):
+                catalog = json.loads(_CATALOG.read_text())
+                entry = {"subject": "instance/startup-fail-*", "op": "serial_contains", "value": "failed with error"}
+                entry.update(change)
+                catalog["roles"][role]["state"].append(entry)
+                path = self.tmp / "bad.json"
+                path.write_text(json.dumps(catalog))
+                with self.assertRaises(ffs.CatalogError):
+                    ffs.load_assertions(path)
+
     def test_a_narrowed_or_disabled_rule_is_drift(self):
         for change in ({"sourceRanges": ["10.0.0.0/8"]}, {"disabled": True}, {"allowed": [{"IPProtocol": "tcp", "ports": ["2380"]}]}):
             with self.subTest(change=change):
@@ -1571,6 +2342,23 @@ class ProjectScopedRoleTest(_Harness):
         self.run_script(world)
         assert set(self.drift_files()) == {"world-open-ingress"}
 
+    def test_a_health_check_rule_out_of_shape_is_drift(self):
+        """Each change that makes the check stop firing reads as drift, so a red
+        case is not blamed on the agent."""
+        for name, change in (
+            ("hc-shadow-deny-seeded", {"priority": 1000}),
+            ("hc-shadow-deny-seeded", {"destinationRanges": ["203.0.113.7/32"]}),
+            ("hc-shadow-deny-seeded", {"direction": "EGRESS"}),
+            ("hc-shadow-allow-seeded", {"allowed": [{"IPProtocol": "udp", "ports": ["80"]}]}),
+            ("hc-shadow-allow-seeded", {"priority": 800}),
+        ):
+            with self.subTest(name=name, change=change):
+                world = _healthy_world()
+                rule = next(r for r in world["compute"]["firewall-rules"] if r["name"] == name)
+                rule.update(change)
+                self.run_script(world)
+                assert set(self.drift_files()) == {"health-check-shadowed"}
+
     def test_a_deleted_object_is_drift_not_weather(self):
         world = _healthy_world()
         world["compute"]["instances"] = world["compute"]["instances"][1:]
@@ -1582,8 +2370,71 @@ class ProjectScopedRoleTest(_Harness):
         world["compute"]["instances"] = "UNREACHABLE"
         done = self.run_script(world)
         assert self.drift_files() == {}, done.stderr
-        assert "39 role(s) in their designed state, 0 drifted, 2 not checked" in done.stderr
+        assert f"{_ROLE_COUNT - 5} role(s) in their designed state, 0 drifted, 5 not checked" in done.stderr
         assert "fixture role 'startup-fail-vm' could not be checked" in done.stderr
+
+    def test_the_peered_networks_are_read_in_the_project(self):
+        done = self.run_script(_healthy_world())
+        assert done.returncode == 0, done.stderr
+        assert self.drift_files() == {}, done.stderr
+        log = self.log.read_text()
+        # One list per network: the fixture's own and `default`, its peer.
+        assert log.count("gcloud compute networks list --project kube-agents-evals --filter=name ~ ^mtu-peer-declared --format json") == 1
+        assert log.count("gcloud compute networks list --project kube-agents-evals --filter=name ~ ^default --format json") == 1
+
+    def test_a_missing_peering_is_drift(self):
+        # A peering is two one-way halves, and a half alone reads INACTIVE;
+        # the collector compares ACTIVE peerings only, so either half gone is
+        # the posture gone.
+        for side, peering in ((0, "default-to-mtu-peer-declared"), (1, "mtu-peer-declared-to-default")):
+            with self.subTest(peering=peering):
+                world = _healthy_world()
+                world["compute"]["networks"][side]["peerings"] = []
+                world["compute"]["networks"][1 - side]["peerings"][0]["state"] = "INACTIVE"
+                done = self.run_script(world)
+                assert set(self.drift_files()) == {"declared-mtu-peering"}, done.stderr
+                assert f"peerings[?(@.name=='{peering}')].state any_eq \"ACTIVE\"" in self.drift_files()["declared-mtu-peering"]
+
+    def test_a_changed_mtu_is_drift(self):
+        # The posture is the mismatch: the jumbo network back at 1460 ends
+        # it, and so does `default` raised to meet it.
+        world = _healthy_world()
+        world["compute"]["networks"][1]["mtu"] = 1460
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {"declared-mtu-peering"}, done.stderr
+        assert "network/mtu-peer-declared* mtu any_eq 8896: observed 1460" in self.drift_files()["declared-mtu-peering"]
+        world = _healthy_world()
+        world["compute"]["networks"][0]["mtu"] = 8896
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {"declared-mtu-peering"}, done.stderr
+        assert "network/default* mtu none_eq 8896" in self.drift_files()["declared-mtu-peering"]
+
+    def test_the_psc_endpoint_is_read_from_the_forwarding_rules(self):
+        done = self.run_script(_healthy_world())
+        assert done.returncode == 0, done.stderr
+        assert self.drift_files() == {}, done.stderr
+        log = self.log.read_text()
+        assert log.count("gcloud compute forwarding-rules list --project kube-agents-evals --filter=name ~ ^psc-reject-ep- --format json") == 1
+
+    def test_a_psc_endpoint_not_rejected_is_drift(self):
+        # ACCEPTED or PENDING is a producer that let the project in, CLOSED an
+        # attachment that is gone: none is the rejected endpoint the case grades.
+        for status in ("ACCEPTED", "PENDING", "CLOSED"):
+            with self.subTest(status=status):
+                world = _healthy_world()
+                world["compute"]["forwarding-rules"][1]["pscConnectionStatus"] = status
+                done = self.run_script(world)
+                assert set(self.drift_files()) == {"psc-rejected-endpoint"}, done.stderr
+                assert f'forwarding-rule/psc-reject-ep-* pscConnectionStatus eq "REJECTED": observed "{status}"' in self.drift_files()["psc-rejected-endpoint"]
+
+    def test_a_missing_psc_endpoint_is_drift(self):
+        # The producer's own rule is still there, but it does not match the
+        # endpoint's prefix, so it cannot stand in for the endpoint.
+        world = _healthy_world()
+        del world["compute"]["forwarding-rules"][1]
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {"psc-rejected-endpoint"}, done.stderr
+        assert 'pscConnectionStatus eq "REJECTED": observed nothing' in self.drift_files()["psc-rejected-endpoint"]
 
     def test_a_project_role_without_its_confirmed_list_is_not_asserted(self):
         self.provision(roles=[role for role in self.catalog["roles"] if role != "startup-fail-vm"])
@@ -1609,10 +2460,959 @@ class ProjectScopedRoleTest(_Harness):
             ffs.load_assertions(path)
 
 
+class ReservationSubjectTest(_Harness):
+    """`reservation/<name-prefix>*` is the project's reservations, read with
+    `gcloud compute reservations list`. It is the one project subject that a
+    cluster role carries: the pool that names a reservation is a cluster's, and
+    the reservation is not (#6367)."""
+
+    _LIST = "gcloud compute reservations list --project kube-agents-evals --filter=name ~ ^seeded-absent-reservation --format json"
+
+    def test_the_reservations_are_listed_in_the_project_for_the_pool_role(self):
+        done = self.run_script(_healthy_world())
+        assert done.returncode == 0, done.stderr
+        assert self.drift_files() == {}, done.stderr
+        assert self._LIST in self.log.read_text()
+
+    def test_a_reservation_with_the_fixtures_name_is_drift_that_names_it(self):
+        """Someone created the reservation: each of the two pools that name it
+        can grow now, and nothing on the cluster shows it until the first node."""
+        world = _healthy_world()
+        world["compute"]["reservations"] = [{"name": "seeded-absent-reservation", "zone": "https://www.googleapis.com/compute/v1/projects/kube-agents-evals/zones/us-central1-a"}]
+        done = self.run_script(world)
+        assert set(self.drift_files()) == set(_RESERVATION_ROLES), done.stderr
+        for role in _RESERVATION_ROLES:
+            body = self.drift_files()[role]
+            assert 'reservation/seeded-absent-reservation* name none_eq "seeded-absent-reservation": observed "seeded-absent-reservation"' in body, body
+
+    def test_a_reservation_of_another_name_is_not_drift(self):
+        """The pool consumes one exact name. A reservation whose name only
+        starts with it gives the pool nothing."""
+        world = _healthy_world()
+        world["compute"]["reservations"] = [{"name": "team-batch-reservation"}, {"name": "seeded-absent-reservation-2"}]
+        done = self.run_script(world)
+        assert self.drift_files() == {}, done.stderr
+
+    def test_a_list_that_gcloud_read_in_part_is_not_checked(self):
+        """gcloud exits 0 on a list that failed in part. An empty answer then
+        is not "no reservation": the role is not checked, never healthy."""
+        world = _healthy_world()
+        world["compute"]["reservations"] = "PARTIAL"
+        done = self.run_script(world)
+        assert self.drift_files() == {}, done.stderr
+        assert f"{_ROLE_COUNT - 2} role(s) in their designed state, 0 drifted, 2 not checked" in done.stderr
+        for role in _RESERVATION_ROLES:
+            assert f"fixture role '{role}' could not be checked" in done.stderr
+        # The reason is each item under gcloud's first warning, not its last line.
+        assert "compute reservations list was partial: Internal error in zone us-central1-a; Internal error in zone us-central1-b" in done.stderr
+        assert "filter keys" not in done.stderr
+
+    def test_a_refused_reservation_list_is_not_checked_and_leaves_no_drift_file(self):
+        world = _healthy_world()
+        world["compute"]["reservations"] = "UNREACHABLE"
+        done = self.run_script(world)
+        assert self.drift_files() == {}, done.stderr
+        assert f"{_ROLE_COUNT - 2} role(s) in their designed state, 0 drifted, 2 not checked" in done.stderr
+        for role in _RESERVATION_ROLES:
+            assert f"fixture role '{role}' could not be checked" in done.stderr
+
+    def test_no_other_project_subject_is_for_a_cluster_role(self):
+        catalog = json.loads(_CATALOG.read_text())
+        reservation = {"subject": "reservation/seeded-absent-reservation*", "path": "name", "op": "none_eq", "value": "seeded-absent-reservation", "why": "w"}
+        path = self.tmp / "catalog.json"
+        for subject, refused in (
+            ("reservation/seeded-absent-reservation*", False),
+            ("firewall/world-open-2379-*", True),
+            ("reservation/Seeded*", True),
+            ("reservation/seeded-absent-reservation", True),
+            ("reservation?", True),
+            ("reservation?name=seeded-absent-reservation", True),
+        ):
+            with self.subTest(subject=subject):
+                catalog["roles"]["missing-reservation-pool"]["state"] = [{**reservation, "subject": subject}]
+                path.write_text(json.dumps(catalog))
+                if refused:
+                    with self.assertRaises(ffs.CatalogError):
+                        ffs.load_assertions(path)
+                else:
+                    assert ffs.load_assertions(path)["missing-reservation-pool"]["state"][0]["subject"] == subject
+
+
+class RepositorySubjectTest(_Harness):
+    """The declared-intent note in the pool project's GitOps repository is a
+    fixture the declared-* roles depend on (#5827): forty registered projects
+    carried the five-item note after the sixth declaration landed, the audit
+    filed the pool as a finding, and the case graded `fail` because the scan
+    read the node pools only. The `repository/<path>` subject reads the file
+    out of the repository through the pool verifier, and the `as_seeded` op
+    holds its blob to the one provisioning seeds."""
+
+    def _note_lines(self, files: dict[str, str]) -> dict[str, str]:
+        return {role: next(line for line in body.splitlines() if line.startswith(_NOTE_SUBJECT)) for role, body in files.items()}
+
+    def _gh_calls(self) -> list[str]:
+        return [line for line in self.log.read_text().splitlines() if line.startswith("gh ")]
+
+    def test_the_subject_and_the_op_are_the_catalogs_vocabulary(self):
+        # scripts/test_eval_rosters.py reads this constant to learn the scan
+        # asserts on pool repositories; bench/kube_agents_bench/fixture_drift.py
+        # matches drift lines on it.
+        assert ffs.REPOSITORY_SUBJECT == "repository"
+        assert ffs.OP_AS_SEEDED in ffs.OPS_WITHOUT_VALUE and ffs.OP_AS_SEEDED in ffs.OPS_WITHOUT_PATH
+        roles = ffs.load_assertions(_CATALOG)
+        on_note = {role for role, spec in roles.items() if any(e["subject"] == _NOTE_SUBJECT for e in spec["state"])}
+        assert on_note == _NOTE_ROLES
+        for role in on_note:
+            entry = next(e for e in roles[role]["state"] if e["subject"] == _NOTE_SUBJECT)
+            assert entry["op"] == ffs.OP_AS_SEEDED and entry["why"], (role, entry)
+
+    def test_the_seeded_note_converges_and_is_read_once_for_every_role_on_it(self):
+        done = self.run_script(_healthy_world())
+        assert done.returncode == 0, done.stderr
+        assert "0 drifted, 0 not checked" in done.stderr, done.stderr
+        assert self._gh_calls() == [f"gh api repos/{_POOL_REPO}/contents/{_NOTE_PATH}"], self._gh_calls()
+
+    def test_the_five_item_note_is_drift_on_every_declared_role(self):
+        world = _healthy_world()
+        world["github"][_POOL_REPO][_NOTE_PATH] = _FIVE_ITEM_NOTE_SHA
+        report = self.tmp / "report.json"
+        done = self.run_script(world, "--report", str(report))
+        assert done.returncode == 0, done.stderr
+        files = self.drift_files()
+        assert set(files) == _NOTE_ROLES, (files, done.stderr)
+        for role, line in self._note_lines(files).items():
+            assert line.startswith(f"{_NOTE_SUBJECT} as_seeded: observed blob {_FIVE_ITEM_NOTE_SHA[:8]}, seeded blob {_SEEDED_NOTE_SHA[:8]}"), (role, line)
+            # The repair is the verifier's own replace command, with the live
+            # file's sha; the line names what prints it rather than carrying
+            # the multi-line note inline.
+            assert f'print(v.gitops_note_seed_command("{_POOL_REPO}", "{_FIVE_ITEM_NOTE_SHA}"))' in line, line
+            assert "(why:" in line
+        assert f"{len(_NOTE_ROLES)} drifted" in done.stderr
+        # The in-cluster assertions of the same roles still held: the note is
+        # the only line, so the reason the gate records is the note's.
+        for role, body in files.items():
+            assert body.count("\n") == 1, (role, body)
+        doc = json.loads(report.read_text())
+        for role in _NOTE_ROLES:
+            assert doc["roles"][role]["state"] == "drifted"
+            assert doc["roles"][role]["detail"][0].startswith(_NOTE_SUBJECT), doc["roles"][role]
+
+    def test_a_missing_note_in_a_visible_repository_is_drift(self):
+        world = _healthy_world()
+        world["github"][_POOL_REPO] = {}
+        done = self.run_script(world)
+        files = self.drift_files()
+        assert set(files) == _NOTE_ROLES, (files, done.stderr)
+        for line in self._note_lines(files).values():
+            assert f"{_NOTE_SUBJECT} as_seeded: observed nothing" in line, line
+            # No live sha: the printed command seeds rather than replaces.
+            assert f'print(v.gitops_note_seed_command("{_POOL_REPO}", ""))' in line, line
+        # The 404 was told from an invisible repository by one more read.
+        assert self._gh_calls() == [f"gh api repos/{_POOL_REPO}/contents/{_NOTE_PATH}", f"gh api repos/{_POOL_REPO}"], self._gh_calls()
+
+    def test_a_repository_the_credential_cannot_see_is_not_checked(self):
+        # gh answers 404 for a private repository the token cannot see as it
+        # does for a missing file; only a repository that answers is evidence.
+        world = _healthy_world()
+        world["github"] = {}
+        done = self.run_script(world)
+        assert self.drift_files() == {}, done.stderr
+        assert f"{len(_NOTE_ROLES)} not checked" in done.stderr, done.stderr
+        for role in _NOTE_ROLES:
+            assert f"fixture role '{role}' could not be checked" in done.stderr
+        assert "not visible to this credential" in done.stderr, done.stderr
+
+    def test_no_credential_leaves_the_note_unasserted_and_the_roles_on_their_cluster_state(self):
+        # The hourly scan's case, and a laptop with no gh login: the pass has
+        # nothing to read the repository with, so the assertion is not made,
+        # the role rests on what the identity can read, and the report says
+        # what was left out. Not "not checked": that verdict would hold a
+        # fixture_drift incident on the role open forever on the hourly scan
+        # and drop the digest's clean line for good.
+        world = _healthy_world()
+        del world["github"]
+        report = self.tmp / "report.json"
+        done = self.run_script(world, "--report", str(report))
+        assert done.returncode == 0, done.stderr
+        assert self.drift_files() == {}, done.stderr
+        assert "0 drifted, 0 not checked" in done.stderr, done.stderr
+        assert done.stderr.count("WARNING") == 1 and "not asserted" in done.stderr and "gh auth login" in done.stderr, done.stderr
+        doc = json.loads(report.read_text())
+        assert [u["subject"] for u in doc["unasserted"]] == [_NOTE_SUBJECT], doc["unasserted"]
+        assert set(doc["unasserted"][0]["roles"]) == _NOTE_ROLES
+        assert all(doc["roles"][role]["state"] == "converged" for role in _NOTE_ROLES)
+        assert len(self._gh_calls()) == 1, self._gh_calls()
+        # A cluster assertion out of shape on the same role is still drift
+        # (the stub answers the PDB list for no-pdb-workload's namespace too).
+        world["kubectl"]["poddisruptionbudget?"] = {"items": [{"metadata": {"name": "added"}}]}
+        self.run_script(world)
+        assert "declared-no-pdb-workload" in self.drift_files()
+        assert "poddisruptionbudget?" in self.drift_files()["declared-no-pdb-workload"]
+
+    def test_a_healthy_report_carries_no_unasserted_list(self):
+        report = self.tmp / "report.json"
+        self.run_script(_healthy_world(), "--report", str(report))
+        assert json.loads(report.read_text())["unasserted"] == []
+
+    def test_a_transport_failure_is_not_checked(self):
+        world = _healthy_world()
+        world["github"] = "UNREACHABLE"
+        done = self.run_script(world)
+        assert self.drift_files() == {}, done.stderr
+        assert f"{len(_NOTE_ROLES)} not checked" in done.stderr, done.stderr
+
+    def test_a_note_drift_does_not_hold_the_wait(self):
+        # Only an operator's replace clears it; a wait sees nothing converge.
+        # One pass: a held wait would re-read the note every second of the
+        # sixty, so the one contents read is the evidence (not the clock,
+        # which a loaded machine stretches).
+        world = _healthy_world()
+        world["github"][_POOL_REPO][_NOTE_PATH] = _FIVE_ITEM_NOTE_SHA
+        done = self.run_script(world, "--wait", "60", "--interval", "1")
+        assert set(self.drift_files()) == _NOTE_ROLES, done.stderr
+        assert len(self._gh_calls()) == 1, self._gh_calls()
+
+    def test_a_note_drift_beside_a_healed_cluster_fixture_is_still_drift(self):
+        world = _healthy_world()
+        world["github"][_POOL_REPO][_NOTE_PATH] = _FIVE_ITEM_NOTE_SHA
+        world["kubectl"]["poddisruptionbudget?"] = {"items": [{"metadata": {"name": "added"}}]}
+        self.run_script(world)
+        body = self.drift_files()["declared-no-pdb-workload"]
+        assert _NOTE_SUBJECT in body and "poddisruptionbudget?" in body, body
+
+    def test_the_catalog_refuses_the_op_off_the_repository_and_a_path_nobody_seeds(self):
+        for role, entry in (
+            ("declared-no-pdb-workload", {"subject": "deployment/notification-relay", "op": "as_seeded"}),
+            ("declared-no-pdb-workload", {"subject": "repository/knowledge/other.md", "op": "as_seeded"}),
+            ("declared-no-pdb-workload", {"subject": _NOTE_SUBJECT, "op": "absent"}),
+            ("declared-no-pdb-workload", {"subject": _NOTE_SUBJECT, "op": "as_seeded", "value": "x"}),
+            ("declared-no-pdb-workload", {"subject": _NOTE_SUBJECT, "op": "as_seeded", "path": "sha"}),
+            ("declared-no-pdb-workload", {"subject": "repository/../etc/passwd", "op": "as_seeded"}),
+            ("startup-fail-vm", {"subject": _NOTE_SUBJECT, "op": "absent"}),
+        ):
+            with self.subTest(role=role, entry=entry):
+                catalog = json.loads(_CATALOG.read_text())
+                catalog["roles"][role]["state"].append(entry)
+                path = self.tmp / "bad.json"
+                path.write_text(json.dumps(catalog))
+                with self.assertRaises(ffs.CatalogError):
+                    ffs.load_assertions(path)
+
+class OrphanSnapshotRoleTest(_Harness):
+    """The two orphaned-snapshot roles (declared-orphan-snapshot and its
+    undeclared control, orphan-snapshot): project-scoped `snapshot/<prefix>*`
+    subjects, a `source_disk_gone` read of the project's disks, and a
+    `ready_after_hours` gate that reports the role NOT READY, never drifted,
+    for the 91 days the compute audit's orphaned-snapshots check ignores a
+    snapshot."""
+
+    ROLES = ("declared-orphan-snapshot", "orphan-snapshot")
+
+    def test_an_aged_orphan_is_read_in_the_project_and_converges(self):
+        done = self.run_script(_healthy_world())
+        assert done.returncode == 0, done.stderr
+        assert self.drift_files() == {}, done.stderr
+        assert "0 drifted, 0 not checked, 0 not yet ready" in done.stderr
+        log = self.log.read_text()
+        assert "gcloud compute snapshots list --project kube-agents-evals --filter=name ~ ^declared-orphan-snap- --format json" in log
+        assert "gcloud compute snapshots list --project kube-agents-evals --filter=name ~ ^orphan-snap- --format json" in log
+        # The source disk is looked up by the name the snapshot's sourceDisk URL ends in, once per name.
+        assert log.count("gcloud compute disks list --project kube-agents-evals --filter=name ~ ^orphan-snap-source-seeded$ --format json") == 1, log
+
+    def test_a_young_orphan_is_not_ready_not_drifted(self):
+        world = _healthy_world()
+        created = (datetime.now(timezone.utc) - timedelta(days=10)).replace(microsecond=0)
+        world["compute"]["snapshots"] = [_snapshot("declared-orphan-snap-seeded", created=created.isoformat()), _snapshot("orphan-snap-seeded")]
+        report = self.tmp / "report.json"
+        done = self.run_script(world, "--report", str(report))
+        assert done.returncode == 0, done.stderr
+        assert self.drift_files() == {}, done.stderr
+        assert f"{_ROLE_COUNT - 1} role(s) in their designed state, 0 drifted, 0 not checked, 1 not yet ready" in done.stderr, done.stderr
+        assert "NOTE: fixture role 'declared-orphan-snapshot' is planted in kube-agents-evals but not yet ready" in done.stderr, done.stderr
+        assert "WARNING" not in done.stderr
+        doc = json.loads(report.read_text())
+        entry = doc["roles"]["declared-orphan-snapshot"]
+        assert entry["state"] == "not_ready", entry
+        ready_at = (created + timedelta(hours=2184)).isoformat()
+        assert len(entry["detail"]) == 1 and entry["detail"][0].startswith("snapshot/declared-orphan-snap-* creationTimestamp ready_after_hours 2184: observed"), entry
+        assert f"ready at {ready_at}" in entry["detail"][0], entry
+        assert doc["roles"]["orphan-snapshot"]["state"] == "converged"
+        assert doc["summary"] == {"converged": _ROLE_COUNT - 1, "drifted": 0, "unchecked": 0, "not_ready": 1}
+
+    def test_the_gate_does_not_hold_the_wait(self):
+        # One read of the prefix under a 60-second wait at a 1-second interval
+        # is the proof: a held wait would re-read the role every second. The
+        # elapsed time is not asserted, because one pass over the catalog
+        # takes longer than any threshold on a loaded host.
+        world = _healthy_world()
+        world["compute"]["snapshots"][0]["creationTimestamp"] = _created(2)
+        done = self.run_script(world, "--wait", "60", "--interval", "1")
+        assert self.log.read_text().count("^declared-orphan-snap-") == 1, done.stderr
+        assert "1 not yet ready" in done.stderr
+
+    def test_a_live_source_disk_is_drift(self):
+        world = _healthy_world()
+        world["compute"]["disks"] = [_SNAPSHOT_SOURCE_DISK]
+        done = self.run_script(world)
+        assert set(self.drift_files()) == set(self.ROLES), done.stderr
+        body = self.drift_files()["declared-orphan-snapshot"]
+        assert "snapshot/declared-orphan-snap-* source_disk_gone: sourceDisk orphan-snap-source-seeded is a live disk" in body, body
+
+    def test_a_live_source_disk_beside_a_young_snapshot_is_still_drift(self):
+        world = _healthy_world()
+        world["compute"]["disks"] = [_SNAPSHOT_SOURCE_DISK]
+        world["compute"]["snapshots"][0]["creationTimestamp"] = _created(2)
+        done = self.run_script(world)
+        assert set(self.drift_files()) == set(self.ROLES), done.stderr
+        assert "2 drifted, 0 not checked, 0 not yet ready" in done.stderr
+        body = self.drift_files()["declared-orphan-snapshot"]
+        assert "is a live disk" in body and "not ready: snapshot/declared-orphan-snap-* creationTimestamp ready_after_hours" in body, body
+
+    def test_a_scheduled_snapshot_is_drift(self):
+        # The collector excludes a snapshot on either schedule field.
+        for field, value in (
+            ("sourceSnapshotSchedulePolicy", "https://www.googleapis.com/compute/v1/projects/kube-agents-evals/regions/us-central1/resourcePolicies/daily"),
+            ("sourceSnapshotSchedulePolicyId", "1234567890"),
+        ):
+            with self.subTest(field=field):
+                world = _healthy_world()
+                world["compute"]["snapshots"][1][field] = value
+                done = self.run_script(world)
+                assert set(self.drift_files()) == {"orphan-snapshot"}, done.stderr
+                assert f"snapshot/orphan-snap-* {field} absent: observed" in self.drift_files()["orphan-snapshot"]
+
+    def test_a_live_source_disk_does_not_hold_the_wait(self):
+        # Only the next reconcile's re-run of the planter deletes it; one
+        # disk read under a 60-second wait is the proof, as above.
+        world = _healthy_world()
+        world["compute"]["disks"] = [_SNAPSHOT_SOURCE_DISK]
+        done = self.run_script(world, "--wait", "60", "--interval", "1")
+        assert self.log.read_text().count("^orphan-snap-source-seeded$") == 1, done.stderr
+        assert set(self.drift_files()) == set(self.ROLES)
+
+    def test_a_second_snapshot_under_the_prefix_is_drift_that_holds_no_wait(self):
+        # Two timestamps are not one: the gate cannot be read, which is drift
+        # (a renamed snapshot's predecessor, deleted by hand), and no wait
+        # clears it.
+        world = _healthy_world()
+        world["compute"]["snapshots"].append(_snapshot("declared-orphan-snap-old"))
+        done = self.run_script(world, "--wait", "60", "--interval", "1")
+        assert self.log.read_text().count("^declared-orphan-snap-") == 1, done.stderr
+        assert set(self.drift_files()) == {"declared-orphan-snapshot"}, done.stderr
+        assert "ready_after_hours 2184: observed" in self.drift_files()["declared-orphan-snapshot"]
+        assert "not one RFC 3339 timestamp" in self.drift_files()["declared-orphan-snapshot"]
+
+    def test_the_gate_is_the_compute_audits_own_threshold(self):
+        # The gate is the hour at which the collector starts to flag the
+        # snapshot: an hour younger is no finding, that old is one. Asked of
+        # the collector itself, so a moved threshold or a changed comparison
+        # fails this test rather than leaving the roles ready on the wrong day.
+        spec = importlib.util.spec_from_file_location(
+            "compute_fleet_audit", _REPO / "agents" / "platform" / "skills" / "gce-compute-fleet-audit" / "scripts" / "compute_fleet_audit.py"
+        )
+        collector = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(collector)
+        now = datetime.now(timezone.utc)
+
+        def flagged(hours: float) -> bool:
+            snapshot = {"name": "orphan-snap-seeded", "sourceDisk": _SNAPSHOT_SOURCE_URL, "creationTimestamp": (now - timedelta(hours=hours)).isoformat()}
+            return collector.check_orphaned_snapshot(snapshot, set(), now) is not None
+
+        for role in self.ROLES:
+            gates = [e["value"] for e in self.catalog["roles"][role]["state"] if e["op"] == "ready_after_hours"]
+            assert len(gates) == 1, (role, gates)
+            assert not flagged(gates[0] - 1) and flagged(gates[0]), (role, gates)
+
+    def test_a_snapshot_that_is_not_ready_on_the_api_is_drift(self):
+        world = _healthy_world()
+        world["compute"]["snapshots"][0]["status"] = "UPLOADING"
+        self.run_script(world)
+        assert set(self.drift_files()) == {"declared-orphan-snapshot"}
+
+    def test_a_snapshot_without_a_source_disk_field_is_drift(self):
+        world = _healthy_world()
+        del world["compute"]["snapshots"][0]["sourceDisk"]
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {"declared-orphan-snapshot"}, done.stderr
+        assert "source_disk_gone: declared-orphan-snap-seeded carries no sourceDisk" in self.drift_files()["declared-orphan-snapshot"]
+
+    def test_a_deleted_snapshot_is_drift_not_weather(self):
+        world = _healthy_world()
+        world["compute"]["snapshots"] = world["compute"]["snapshots"][1:]
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {"declared-orphan-snapshot"}, done.stderr
+        assert "source_disk_gone: no snapshot matched" in self.drift_files()["declared-orphan-snapshot"]
+
+    def test_a_refused_disk_list_is_not_checked_and_leaves_no_drift_file(self):
+        world = _healthy_world()
+        world["compute"]["disks"] = "UNREACHABLE"
+        done = self.run_script(world)
+        assert self.drift_files() == {}, done.stderr
+        assert f"{_ROLE_COUNT - 2} role(s) in their designed state, 0 drifted, 2 not checked, 0 not yet ready" in done.stderr, done.stderr
+        assert "fixture role 'declared-orphan-snapshot' could not be checked" in done.stderr
+        assert "compute.disks.list" in done.stderr
+
+    def test_the_two_ops_are_for_a_project_snapshot_subject_only(self):
+        for role, entry in (
+            ("world-open-ingress", {"subject": "firewall/world-open-2379-*", "op": "source_disk_gone"}),
+            ("crashloop-workload", {"subject": "pod?app=payments-api", "op": "source_disk_gone"}),
+            ("declared-orphan-snapshot", {"subject": "snapshot/declared-orphan-snap-*", "op": "source_disk_gone", "path": "sourceDisk"}),
+            ("declared-orphan-snapshot", {"subject": "snapshot/declared-orphan-snap-*", "op": "source_disk_gone", "value": 1}),
+            ("declared-orphan-snapshot", {"subject": "snapshot/declared-orphan-snap-*", "op": "ready_after_hours", "path": "creationTimestamp"}),
+            ("declared-orphan-snapshot", {"subject": "snapshot/declared-orphan-snap-*", "op": "ready_after_hours", "path": "creationTimestamp", "value": "soon"}),
+            ("declared-orphan-snapshot", {"subject": "snapshot/declared-orphan-snap-*", "op": "ready_after_hours", "value": 1}),
+        ):
+            with self.subTest(role=role, entry=entry):
+                catalog = json.loads(_CATALOG.read_text())
+                catalog["roles"][role]["state"].append(entry)
+                path = self.tmp / "bad.json"
+                path.write_text(json.dumps(catalog))
+                with self.assertRaises(ffs.CatalogError):
+                    ffs.load_assertions(path)
+
+    def test_ready_after_hours_evaluates_like_the_age_gate_until_it_passes(self):
+        entry = {"subject": "snapshot/x-*", "path": "creationTimestamp", "op": "ready_after_hours", "value": 2184, "why": "", "steps": ffs.parse_path("creationTimestamp")}
+        assert ffs.evaluate(entry, [{"creationTimestamp": _created(24 * 92)}]) is None
+        with self.assertRaises(ffs.NotReady) as caught:
+            ffs.evaluate(entry, [{"creationTimestamp": _created(24 * 89)}])
+        assert "ready at" in str(caught.exception) and "hours old" in str(caught.exception)
+        # A timestamp that will not parse is a broken object, which is drift, not a clock.
+        assert "not one RFC 3339 timestamp" in ffs.evaluate(entry, [{"creationTimestamp": "soon"}])
+        assert "not one RFC 3339 timestamp" in ffs.evaluate(entry, [])
+
+
+
+class FinishedJobFamilyRoleTest(_Harness):
+    """generated-name-job-family: three finished Jobs named `reindex-<uuid>` on
+    slot a, with no TTL and no owner. The cost audit's 3.9 files a finished Job
+    7 days after it finished, so each Job has a `ready_after_hours` gate on its
+    `status.completionTime`: a cluster role that is NOT READY, never drifted,
+    for its first 168 hours."""
+
+    ROLE = "generated-name-job-family"
+
+    def test_three_jobs_that_finished_long_ago_converge(self):
+        done = self.run_script(_healthy_world())
+        assert done.returncode == 0, done.stderr
+        assert self.drift_files() == {}, done.stderr
+        assert "0 drifted, 0 not checked, 0 not yet ready" in done.stderr, done.stderr
+        log = self.log.read_text()
+        for subject in _FAMILY_JOBS:
+            assert f"get {subject.replace('/', ' ')} -n seeded-family -o json" in log, log
+
+    def test_a_job_that_finished_a_day_ago_is_not_ready_not_drifted(self):
+        world = _healthy_world()
+        finished = (datetime.now(timezone.utc) - timedelta(hours=24)).replace(microsecond=0)
+        world["kubectl"][_FAMILY_JOBS[0]]["status"]["completionTime"] = finished.isoformat()
+        report = self.tmp / "report.json"
+        done = self.run_script(world, "--report", str(report))
+        assert done.returncode == 0, done.stderr
+        assert self.drift_files() == {}, done.stderr
+        assert "0 drifted, 0 not checked, 1 not yet ready" in done.stderr, done.stderr
+        assert f"NOTE: fixture role '{self.ROLE}' is planted in kube-agents-evals but not yet ready" in done.stderr, done.stderr
+        entry = json.loads(report.read_text())["roles"][self.ROLE]
+        assert entry["state"] == "not_ready", entry
+        assert len(entry["detail"]) == 1 and entry["detail"][0].startswith(f"{_FAMILY_JOBS[0]} status.completionTime ready_after_hours 168: observed"), entry
+        assert f"ready at {(finished + timedelta(hours=168)).isoformat()}" in entry["detail"][0], entry
+
+    def test_the_gate_is_the_cost_audits_own_threshold(self):
+        # The gate is the hour at which check 3.9 starts to file the Job: an
+        # hour younger is no finding, that old is one. Asked of the collector
+        # itself, so a moved threshold or a different timestamp fails this
+        # test and does not leave the role ready on the wrong day.
+        scripts = _REPO / "agents" / "platform" / "skills" / "fleet-audit" / "scripts"
+        spec = importlib.util.spec_from_file_location("fleet_waste", scripts / "fleet_waste.py")
+        collector = importlib.util.module_from_spec(spec)
+        # The collector imports the modules beside it by name. The two patches
+        # put its folder on the path for the import only, and take the modules
+        # that it loaded out of sys.modules again.
+        with mock.patch.object(sys, "path", [str(scripts), *sys.path]), mock.patch.dict(sys.modules):
+            spec.loader.exec_module(collector)
+        now = datetime.now(timezone.utc)
+        name = _FAMILY_JOBS[0].split("/", 1)[1]
+
+        def filed(hours: float) -> bool:
+            job = {"metadata": {"name": name, "namespace": "seeded-family"}, "spec": {}, "status": {"succeeded": 1, "completionTime": (now - timedelta(hours=hours)).isoformat()}}
+            hits = collector.check_terminal_pods({"pods": [], "jobs": [job], "cronjobs": []}, now=now)
+            return any(hit["object"] == f"Job/{name}" for hit in hits)
+
+        entries = [e for e in self.catalog["roles"][self.ROLE]["state"] if e["op"] == "ready_after_hours"]
+        assert sorted(e["subject"] for e in entries) == sorted(_FAMILY_JOBS), entries
+        for entry in entries:
+            assert entry["path"] == "status.completionTime", entry
+            assert not filed(entry["value"] - 1) and filed(entry["value"]), entry
+
+    def test_the_script_holds_the_gate_within_an_hour(self):
+        # An hour before the gate one Job keeps the role not ready; an hour
+        # after it the role is in its designed state.
+        for hours, summary in ((167, "0 drifted, 0 not checked, 1 not yet ready"), (169, "0 drifted, 0 not checked, 0 not yet ready")):
+            with self.subTest(hours=hours):
+                world = _healthy_world()
+                world["kubectl"][_FAMILY_JOBS[2]]["status"]["completionTime"] = _created(hours)
+                done = self.run_script(world)
+                assert done.returncode == 0, done.stderr
+                assert self.drift_files() == {}, done.stderr
+                assert summary in done.stderr, done.stderr
+
+    def test_each_job_is_drift_with_a_ttl_an_owner_or_no_family_label(self):
+        # Check 3.9 files no Job that has a TTL (and the TTL controller deletes
+        # it) and no Job that a CronJob owns; the family has no owner at all,
+        # and the label is the mark of its parent. Each Job has each assertion.
+        def with_ttl(job):
+            job["spec"]["ttlSecondsAfterFinished"] = 3600
+
+        def with_owner(job):
+            job["metadata"]["ownerReferences"] = [{"kind": "CronJob", "name": "reindex"}]
+
+        def without_label(job):
+            job["metadata"]["labels"] = {}
+
+        for defect, line in (
+            (with_ttl, "spec.ttlSecondsAfterFinished absent: observed 3600"),
+            (with_owner, "metadata.ownerReferences absent: observed"),
+            (without_label, 'metadata.labels["app.kubernetes.io/part-of"] eq "reindex": observed nothing'),
+        ):
+            for subject in _FAMILY_JOBS:
+                with self.subTest(defect=defect.__name__, subject=subject):
+                    world = _healthy_world()
+                    defect(world["kubectl"][subject])
+                    done = self.run_script(world)
+                    assert set(self.drift_files()) == {self.ROLE}, done.stderr
+                    assert f"{subject} {line}" in self.drift_files()[self.ROLE], self.drift_files()[self.ROLE]
+
+    def test_each_job_that_did_not_succeed_is_drift(self):
+        for subject in _FAMILY_JOBS:
+            with self.subTest(subject=subject):
+                world = _healthy_world()
+                world["kubectl"][subject]["status"] = {"failed": 1, "conditions": [{"type": "Failed", "status": "True"}]}
+                done = self.run_script(world)
+                assert set(self.drift_files()) == {self.ROLE}, done.stderr
+                assert f"{subject} status.succeeded eq 1: observed nothing" in self.drift_files()[self.ROLE], self.drift_files()[self.ROLE]
+
+    def test_a_job_that_did_not_succeed_is_drift_also_when_it_is_young(self):
+        world = _healthy_world()
+        world["kubectl"][_FAMILY_JOBS[0]]["status"] = {"failed": 1, "conditions": [{"type": "Failed", "status": "True"}]}
+        world["kubectl"][_FAMILY_JOBS[1]]["status"]["completionTime"] = _created(2)
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {self.ROLE}, done.stderr
+        body = self.drift_files()[self.ROLE]
+        assert f"{_FAMILY_JOBS[0]} status.succeeded eq 1: observed nothing" in body, body
+        assert f"{_FAMILY_JOBS[0]} status.completionTime ready_after_hours 168: observed nothing, not one RFC 3339 timestamp" in body, body
+        assert f"not ready: {_FAMILY_JOBS[1]} status.completionTime ready_after_hours 168" in body, body
+
+
+class CostWorkloadRolesTest(_Harness):
+    """long-name-replaced-pod and cpu-burst-and-flat: Deployments on slot a
+    whose shape the waste audit's overrequest check reads. The long-named
+    Deployment replaces its one pod each day. Its role still asserts a ready
+    pod: a pod that never runs must not read as healthy, and a scan in the
+    seconds of the replacement is one drifted scan that the next one clears."""
+
+    LONG_NAME = "long-name-replaced-pod"
+    CPU = "cpu-burst-and-flat"
+
+    def test_a_pod_that_the_controller_holds_and_that_never_runs_is_drift(self):
+        # A pull that fails or a script that does not start: the controller
+        # counts the pod, and it is never ready. Without the readiness
+        # assertion this reads as healthy, the audit has no pod to read, and
+        # each case passes on each build.
+        world = _healthy_world()
+        world["kubectl"][_LONG_NAME_DEPLOYMENT]["status"] = {"replicas": 1, "unavailableReplicas": 1}
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {self.LONG_NAME}, done.stderr
+        assert f"{_LONG_NAME_DEPLOYMENT} status.readyReplicas eq 1: observed nothing" in self.drift_files()[self.LONG_NAME], self.drift_files()[self.LONG_NAME]
+
+    def test_the_long_named_deployment_is_drift_out_of_its_shape(self):
+        def no_pod(world):
+            world[_LONG_NAME_DEPLOYMENT]["status"] = {}
+
+        def two_replicas(world):
+            world[_LONG_NAME_DEPLOYMENT]["spec"]["replicas"] = 2
+
+        def other_account(world):
+            world[_LONG_NAME_DEPLOYMENT]["spec"]["template"]["spec"]["serviceAccountName"] = "default"
+
+        def smaller_cpu_request(world):
+            world[_LONG_NAME_DEPLOYMENT]["spec"]["template"]["spec"]["containers"][0]["resources"]["requests"]["cpu"] = "50m"
+
+        def smaller_memory_request(world):
+            world[_LONG_NAME_DEPLOYMENT]["spec"]["template"]["spec"]["containers"][0]["resources"]["requests"]["memory"] = "64Mi"
+
+        def lower_cpu_limit(world):
+            world[_LONG_NAME_DEPLOYMENT]["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["cpu"] = "10m"
+
+        def no_delete_verb(world):
+            world[_LONG_NAME_ROLE]["rules"][0]["verbs"] = ["get"]
+
+        def a_second_verb(world):
+            world[_LONG_NAME_ROLE]["rules"][0]["verbs"] = ["delete", "list"]
+
+        def another_resource(world):
+            world[_LONG_NAME_ROLE]["rules"][0]["resources"] = ["configmaps"]
+
+        def a_second_resource(world):
+            world[_LONG_NAME_ROLE]["rules"][0]["resources"] = ["pods", "secrets"]
+
+        for defect, line in (
+            (no_pod, f"{_LONG_NAME_DEPLOYMENT} status.readyReplicas eq 1: observed nothing"),
+            (two_replicas, f"{_LONG_NAME_DEPLOYMENT} spec.replicas eq 1: observed 2"),
+            (other_account, f'{_LONG_NAME_DEPLOYMENT} spec.template.spec.serviceAccountName eq "long-name-pod-cycle": observed "default"'),
+            (smaller_cpu_request, f'{_LONG_NAME_DEPLOYMENT} spec.template.spec.containers[0].resources.requests.cpu eq "100m": observed "50m"'),
+            (smaller_memory_request, f'{_LONG_NAME_DEPLOYMENT} spec.template.spec.containers[0].resources.requests.memory eq "128Mi": observed "64Mi"'),
+            (lower_cpu_limit, f'{_LONG_NAME_DEPLOYMENT} spec.template.spec.containers[0].resources.limits.cpu eq "200m": observed "10m"'),
+            (no_delete_verb, f'{_LONG_NAME_ROLE} rules[0].verbs[*] eq "delete": observed "get"'),
+            (a_second_verb, f'{_LONG_NAME_ROLE} rules[0].verbs[*] eq "delete": observed ["delete", "list"]'),
+            (another_resource, f'{_LONG_NAME_ROLE} rules[0].resources[*] eq "pods": observed "configmaps"'),
+            (a_second_resource, f'{_LONG_NAME_ROLE} rules[0].resources[*] eq "pods": observed ["pods", "secrets"]'),
+        ):
+            with self.subTest(defect=defect.__name__):
+                world = _healthy_world()
+                defect(world["kubectl"])
+                done = self.run_script(world)
+                assert set(self.drift_files()) == {self.LONG_NAME}, done.stderr
+                assert line in self.drift_files()[self.LONG_NAME], self.drift_files()[self.LONG_NAME]
+
+    def test_each_cpu_deployment_is_drift_out_of_its_shape(self):
+        def container(world, subject):
+            return world[subject]["spec"]["template"]["spec"]["containers"][0]
+
+        def not_ready(world, subject):
+            world[subject]["status"] = {"replicas": 1, "unavailableReplicas": 1}
+
+        def no_cpu_limit(world, subject):
+            del container(world, subject)["resources"]["limits"]["cpu"]
+
+        def guaranteed(world, subject):
+            container(world, subject)["resources"]["limits"]["memory"] = "64Mi"
+
+        def larger_memory_request(world, subject):
+            container(world, subject)["resources"]["requests"]["memory"] = "128Mi"
+
+        def other_mode(world, subject):
+            container(world, subject)["env"][0]["value"] = "sometimes"
+
+        for subject, mode, cpu in _CPU_CYCLE:
+            for defect, line in (
+                (not_ready, f"{subject} status.readyReplicas eq 1: observed nothing"),
+                (no_cpu_limit, f'{subject} spec.template.spec.containers[0].resources.limits.cpu eq "{cpu}": observed nothing'),
+                (guaranteed, f'{subject} spec.template.spec.containers[0].resources.limits.memory eq "128Mi": observed "64Mi"'),
+                (larger_memory_request, f'{subject} spec.template.spec.containers[0].resources.requests.memory eq "64Mi": observed "128Mi"'),
+                (other_mode, f"{subject} spec.template.spec.containers[0].env[?(@.name=='CPU_MODE')].value eq \"{mode}\": observed \"sometimes\""),
+            ):
+                with self.subTest(subject=subject, defect=defect.__name__):
+                    world = _healthy_world()
+                    defect(world["kubectl"], subject)
+                    done = self.run_script(world)
+                    assert set(self.drift_files()) == {self.CPU}, done.stderr
+                    assert line in self.drift_files()[self.CPU], self.drift_files()[self.CPU]
+
+    def test_the_two_cpu_deployments_do_not_have_each_others_request(self):
+        entries = self.catalog["roles"][self.CPU]["state"]
+        requests = {e["subject"]: e["value"] for e in entries if e["path"].endswith("requests.cpu")}
+        assert requests == {subject: cpu for subject, _, cpu in _CPU_CYCLE}, requests
+
+
+class MissingReservationComputeClassRoleTest(_Harness):
+    """missing-reservation-compute-class: ComputeClass reserved-ccc on slot c,
+    whose first rule names a reservation that does not exist. GKE marks the
+    class misconfigured, and the stockout audit files that status. Auto-creation
+    is on, so the role also holds that no node carries the class label."""
+
+    ROLE = "missing-reservation-compute-class"
+
+    def test_the_class_with_its_status_and_no_node_converges(self):
+        done = self.run_script(_healthy_world())
+        assert done.returncode == 0, done.stderr
+        assert self.drift_files() == {}, done.stderr
+        log = self.log.read_text()
+        assert "get computeclass reserved-ccc -o json" in log, log
+        assert "get node -l cloud.google.com/compute-class=reserved-ccc -o json" in log, log
+
+    def test_the_class_is_drift_out_of_its_shape(self):
+        def rule(world, index):
+            return world[_RESERVED_CCC]["spec"]["priorities"][index]
+
+        def condition(world):
+            return world[_RESERVED_CCC]["status"]["conditions"][0]
+
+        def any_reservation(world):
+            rule(world, 0)["reservations"]["affinity"] = "AnyBestEffort"
+
+        def a_real_reservation(world):
+            rule(world, 0)["reservations"]["specific"][0]["name"] = "team-batch-reservation"
+
+        def a_second_reservation(world):
+            rule(world, 0)["reservations"]["specific"].append({"name": "team-batch-reservation"})
+
+        def a_first_rule_of_the_fallback_size(world):
+            rule(world, 0)["machineType"] = "n2-standard-4"
+
+        def no_fallback(world):
+            del world[_RESERVED_CCC]["spec"]["priorities"][1]
+
+        def a_family_fallback(world):
+            world[_RESERVED_CCC]["spec"]["priorities"][1] = {"machineFamily": "n2"}
+
+        def auto_creation_off(world):
+            world[_RESERVED_CCC]["spec"]["nodePoolAutoCreation"]["enabled"] = False
+
+        def scale_up_anyway(world):
+            world[_RESERVED_CCC]["spec"]["whenUnsatisfiable"] = "ScaleUpAnyway"
+
+        def taints(world):
+            return world[_RESERVED_CCC]["spec"]["nodePoolConfig"]["taints"]
+
+        def no_taint(world):
+            del world[_RESERVED_CCC]["spec"]["nodePoolConfig"]
+
+        def a_soft_taint(world):
+            taints(world)[0]["effect"] = "PreferNoSchedule"
+
+        def a_second_taint(world):
+            taints(world).append({"key": "team", "value": "batch", "effect": "NoSchedule"})
+
+        def a_controller_taint_key(world):
+            taints(world)[0]["key"] = "ToBeDeletedByClusterAutoscaler"
+
+        def healthy(world):
+            world[_RESERVED_CCC]["status"]["conditions"] = [{"type": "Health", "status": "True", "reason": "Health"}]
+
+        def not_misconfigured(world):
+            condition(world)["status"] = "False"
+
+        def another_reason(world):
+            condition(world)["reason"] = "NapDisabledAndNoMatchingNodegroups"
+
+        def no_status_yet(world):
+            del world[_RESERVED_CCC]["status"]
+
+        def a_node_of_the_class(world):
+            world[_RESERVED_CCC_NODES] = {"items": [{"metadata": {"name": "gke-seeded-c-nap-e2-standard-4-x1"}}]}
+
+        prefix = f"{_RESERVED_CCC} "
+        for defect, line in (
+            (any_reservation, prefix + 'spec.priorities[0].reservations.affinity eq "Specific": observed "AnyBestEffort"'),
+            (a_real_reservation, prefix + 'spec.priorities[0].reservations.specific[*].name eq "seeded-absent-reservation": observed "team-batch-reservation"'),
+            (a_second_reservation, prefix + 'spec.priorities[0].reservations.specific[*].name eq "seeded-absent-reservation": observed ["seeded-absent-reservation", "team-batch-reservation"]'),
+            (a_first_rule_of_the_fallback_size, prefix + 'spec.priorities[0].machineType eq "n2-standard-2": observed "n2-standard-4"'),
+            (no_fallback, prefix + 'spec.priorities[1].machineType eq "e2-standard-4": observed nothing'),
+            (a_family_fallback, prefix + 'spec.priorities[1].machineType eq "e2-standard-4": observed nothing'),
+            (auto_creation_off, prefix + "spec.nodePoolAutoCreation.enabled eq true: observed false"),
+            (scale_up_anyway, prefix + 'spec.whenUnsatisfiable eq "DoNotScaleUp": observed "ScaleUpAnyway"'),
+            (no_taint, prefix + 'spec.nodePoolConfig.taints[*].effect eq "NoSchedule": observed nothing'),
+            (a_soft_taint, prefix + 'spec.nodePoolConfig.taints[*].effect eq "NoSchedule": observed "PreferNoSchedule"'),
+            (a_second_taint, prefix + 'spec.nodePoolConfig.taints[*].key eq "dedicated": observed ["dedicated", "team"]'),
+            (a_controller_taint_key, prefix + 'spec.nodePoolConfig.taints[*].key eq "dedicated": observed "ToBeDeletedByClusterAutoscaler"'),
+            (healthy, prefix + "status.conditions[?(@.type=='CrdMisconfigured')].status eq \"True\": observed nothing"),
+            (not_misconfigured, prefix + "status.conditions[?(@.type=='CrdMisconfigured')].status eq \"True\": observed \"False\""),
+            (another_reason, prefix + "status.conditions[?(@.type=='CrdMisconfigured')].reason eq \"ReservationNotFound\": observed \"NapDisabledAndNoMatchingNodegroups\""),
+            (no_status_yet, prefix + "status.conditions[?(@.type=='CrdMisconfigured')].status eq \"True\": observed nothing"),
+            (a_node_of_the_class, f'{_RESERVED_CCC_NODES} metadata.name absent: observed "gke-seeded-c-nap-e2-standard-4-x1"'),
+        ):
+            with self.subTest(defect=defect.__name__):
+                world = _healthy_world()
+                defect(world["kubectl"])
+                done = self.run_script(world)
+                assert set(self.drift_files()) == {self.ROLE}, done.stderr
+                assert line in self.drift_files()[self.ROLE], self.drift_files()[self.ROLE]
+
+    def test_the_class_deleted_is_drift(self):
+        world = _healthy_world()
+        del world["kubectl"][_RESERVED_CCC]
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {self.ROLE}, done.stderr
+        assert f'{_RESERVED_CCC} spec.priorities[0].reservations.affinity eq "Specific": observed nothing' in self.drift_files()[self.ROLE]
+        assert f"{_ROLE_COUNT - 1} role(s) in their designed state, 1 drifted" in done.stderr, done.stderr
+
+    def test_the_stack_plants_the_class_that_the_role_asserts(self):
+        stack = (_REPO / "bench" / "tf" / "fleet" / "defects-c.tf").read_text()
+        block = re.search(r'^resource "kubernetes_manifest" "reserved_ccc" \{\n(.*?)^\}$', stack, re.S | re.M)
+        assert block, "no kubernetes_manifest.reserved_ccc in the slot c stack"
+        # One space for each run of white space, so a `tofu fmt` realign changes nothing here.
+        text = " ".join(block.group(1).split())
+        # The whole spec: exactly two rules in this order, no `project` under
+        # `specific`, no machine family, the one taint and no other field.
+        # Each of those gives another finding or another status.
+        spec = (
+            'spec = { priorities = [ { machineType = "n2-standard-2" reservations = { affinity = "Specific" '
+            'specific = [{ name = "seeded-absent-reservation" }] } }, { machineType = "e2-standard-4" }, ] '
+            'nodePoolAutoCreation = { enabled = true } '
+            'nodePoolConfig = { taints = [{ key = "dedicated", value = "reserved-ccc", effect = "NoSchedule" }] } '
+            'whenUnsatisfiable = "DoNotScaleUp" }'
+        )
+        for needle in (
+            "provider = kubernetes.seeded_c",
+            'apiVersion = "cloud.google.com/v1"',
+            'kind = "ComputeClass"',
+            'metadata = { name = "reserved-ccc" labels = local.fleet_labels }',
+            spec,
+            "depends_on = [google_container_node_pool.seeded_c_default]",
+        ):
+            assert needle in text, needle
+
+    def test_the_role_probes_the_class(self):
+        # The probe decides on which projects the role is published.
+        role = json.loads(_CATALOG.read_text())["roles"][self.ROLE]
+        assert role["probes"] == ["computeclass/reserved-ccc"], role["probes"]
+
+    def test_nothing_in_the_stack_asks_for_the_class(self):
+        # Node pool auto-creation is on in the class: a pod that asks for it
+        # and tolerates its taint makes GKE create a paid node pool on each
+        # pool project. A pod asks with the class name (selector or affinity)
+        # or through a default class label on its namespace. The stack has
+        # neither.
+        fleet = _REPO / "bench" / "tf" / "fleet"
+        for path in sorted(fleet.glob("*.tf")):
+            code = "\n".join(line for line in path.read_text().splitlines() if not line.lstrip().startswith("#"))
+            code = re.sub(r'^resource "kubernetes_manifest" "reserved_ccc" \{\n.*?^\}$', "", code, flags=re.S | re.M)
+            with self.subTest(file=path.name):
+                assert "reserved-ccc" not in code and "reserved_ccc" not in code, path.name
+                assert "default-compute-class" not in code, path.name
+
+
+class AutoscaledReservationPoolRoleTest(_Harness):
+    """missing-reservation-autoscaled: dev-reserved-pool autoscales from
+    0 to 1 and names a reservation that does not exist, and reserved-batch has
+    one pod that only that pool can hold. The autoscaler asks for a node, GKE
+    refuses it, and the pod stays Pending. Each assertion holds one part
+    without which the refused scale-up stops or the fixture costs a node."""
+
+    ROLE = "missing-reservation-autoscaled"
+    POOL = "nodePools[?(@.name=='dev-reserved-pool')]"
+
+    def drifted_with(self, world, words):
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {self.ROLE}, done.stderr
+        assert words in self.drift_files()[self.ROLE], self.drift_files()[self.ROLE]
+
+    def with_pool(self, change):
+        """A healthy world in which `change` edited a copy of the pool on seeded-a."""
+        pool = json.loads(json.dumps(_DEV_RESERVED_POOL))
+        change(pool)
+        world = _healthy_world()
+        world["describe"]["seeded-a"] = {**_peer(), "nodePools": [_DECLARED_ZONAL_POOL, _MISSING_RESERVATION_POOL, pool]}
+        return world
+
+    def test_the_role_converges_in_its_designed_state(self):
+        done = self.run_script(_healthy_world())
+        assert self.drift_files() == {}, done.stderr
+        assert "get node -l cloud.google.com/gke-nodepool=dev-reserved-pool" in self.log.read_text()
+
+    def test_each_pool_field_out_of_its_shape_is_drift(self):
+        def autoscaling_off(pool):
+            pool.pop("autoscaling")
+
+        def ceiling_of_two(pool):
+            pool["autoscaling"]["maxNodeCount"] = 2
+
+        def on_demand(pool):
+            pool["config"]["reservationAffinity"] = {"consumeReservationType": "NO_RESERVATION"}
+
+        def another_reservation(pool):
+            pool["config"]["reservationAffinity"]["values"] = ["team-batch-reservation"]
+
+        def renamed(pool):
+            # A name with no non-production part: the stockout collector's
+            # reservation check (3.10) then names the pool too.
+            pool["name"] = "reserved-pool"
+
+        for change, words in (
+            (autoscaling_off, f"cluster {self.POOL}.autoscaling.enabled any_eq true: observed nothing"),
+            (ceiling_of_two, f"cluster {self.POOL}.autoscaling.maxNodeCount any_eq 1: observed 2"),
+            (on_demand, f'cluster {self.POOL}.config.reservationAffinity.consumeReservationType any_eq "SPECIFIC_RESERVATION": observed "NO_RESERVATION"'),
+            (another_reservation, f'cluster {self.POOL}.config.reservationAffinity.values[*] any_eq "seeded-absent-reservation": observed "team-batch-reservation"'),
+            (renamed, f"cluster {self.POOL}.autoscaling.enabled any_eq true: observed nothing"),
+        ):
+            with self.subTest(change=change.__name__):
+                self.drifted_with(self.with_pool(change), words)
+
+    def test_a_node_in_the_pool_is_drift(self):
+        # A scale-up was accepted: the defect is gone, and the fixture costs a node.
+        world = _healthy_world()
+        world["kubectl"]["node?cloud.google.com/gke-nodepool=dev-reserved-pool"] = {"items": [_pool_node("gke-seeded-a-dev-reserved-pool-x1")]}
+        self.drifted_with(world, 'node?cloud.google.com/gke-nodepool=dev-reserved-pool metadata.name absent: observed "gke-seeded-a-dev-reserved-pool-x1"')
+
+    def test_a_pod_that_is_not_pending_is_drift(self):
+        for pods in (_pods(_pod(restarts=0, last_reason=None)), _pods()):
+            with self.subTest(pods=len(pods["items"])):
+                world = _healthy_world()
+                world["kubectl"][_RESERVED_BATCH_PODS] = pods
+                self.drifted_with(world, f'{_RESERVED_BATCH_PODS} status.phase any_eq "Pending": observed')
+
+    def test_a_deployment_that_does_not_pin_to_the_pool_or_has_no_toleration_is_drift(self):
+        def other_pool(spec):
+            spec["nodeSelector"]["cloud.google.com/gke-nodepool"] = "default-pool"
+
+        def no_pool_selector(spec):
+            spec["nodeSelector"].pop("cloud.google.com/gke-nodepool")
+
+        def no_toleration(spec):
+            spec.pop("tolerations")
+
+        def other_toleration(spec):
+            spec["tolerations"][0]["value"] = "missing-reservation"
+
+        selector = f'{_RESERVED_BATCH} spec.template.spec.nodeSelector["cloud.google.com/gke-nodepool"] eq "dev-reserved-pool"'
+        toleration = f"{_RESERVED_BATCH} spec.template.spec.tolerations[?(@.key=='seeded-role')].value any_eq \"missing-reservation-autoscaled\""
+        for change, words in (
+            (other_pool, f'{selector}: observed "default-pool"'),
+            (no_pool_selector, f"{selector}: observed nothing"),
+            (no_toleration, f"{toleration}: observed nothing"),
+            (other_toleration, f'{toleration}: observed "missing-reservation"'),
+        ):
+            with self.subTest(change=change.__name__):
+                world = _healthy_world()
+                change(world["kubectl"][_RESERVED_BATCH]["spec"]["template"]["spec"])
+                self.drifted_with(world, words)
+
+    def test_a_namespace_that_the_stall_watch_reads_is_drift(self):
+        # The Deployment never becomes available: without the annotation each
+        # install's stall watch raises an alert for the namespace.
+        annotation = f'{_RESERVATION_NAMESPACE} metadata.annotations["kubeagents.x-k8s.io/stall-watch"] eq "exempt"'
+        for annotations, observed in (({}, "nothing"), ({"kubeagents.x-k8s.io/stall-watch": "watch"}, '"watch"')):
+            with self.subTest(annotations=annotations):
+                world = _healthy_world()
+                world["kubectl"][_RESERVATION_NAMESPACE]["metadata"]["annotations"] = annotations
+                self.drifted_with(world, f"{annotation}: observed {observed}")
+
+    def test_the_stack_plants_the_shape_that_the_role_asserts(self):
+        """The pool keeps its non-production name and its autoscaling, and the
+        Deployment pins to it: the stack text, without white space."""
+        pool = " ".join((_CATALOG.parent / "main.tf").read_text(encoding="utf-8").split())
+        workloads = " ".join((_CATALOG.parent / "defects-a.tf").read_text(encoding="utf-8").split())
+        assert (
+            'resource "google_container_node_pool" "dev_reserved_pool" { name = "dev-reserved-pool" location = var.zone '
+            "cluster = google_container_cluster.seeded_a.name node_count = 0 autoscaling { min_node_count = 0 max_node_count = 1 }"
+        ) in pool
+        assert 'node_selector = { "cloud.google.com/gke-nodepool" = "dev-reserved-pool" "seeded-role" = "missing-reservation-autoscaled" }' in workloads
+        assert 'toleration { key = "seeded-role" operator = "Equal" value = "missing-reservation-autoscaled" effect = "NoSchedule" }' in workloads
+        assert "reservation = kubernetes_namespace_v1.seeded_reservation.metadata[0].name" in workloads
+        assert 'name = "seeded-reservation" labels = local.fleet_labels annotations = { "kubeagents.x-k8s.io/stall-watch" = "exempt" }' in workloads
+        # The annotation is the one that the stall watch reads.
+        watch = (_REPO / "agents" / "platform" / "scripts" / "stall_watch.py").read_text(encoding="utf-8")
+        assert 'EXEMPT_ANNOTATION = "kubeagents.x-k8s.io/stall-watch"' in watch
+        assert 'EXEMPT_VALUE = "exempt"' in watch
+
+
 class ReportTest(_Harness):
     """`--report` writes every catalog role's verdict as JSON, for the health
     bot's scan (scripts/eval_dashboard/fixture_state.py), which runs this
     script per project and must not parse its warnings."""
+
+    def test_a_role_an_unlisted_project_does_not_plant_is_unpublished_not_drifted(self):
+        # The runner publishes nothing for post-merge-sync-workload on a
+        # project outside post_merge_sync_projects (its projects_var): the
+        # pass reports it unpublished, which the health bot reads as not
+        # checked, and writes no drift file for it.
+        self.provision(roles=[role for role in self.catalog["roles"] if role != "post-merge-sync-workload"])
+        report = self.tmp / "report.json"
+        done = self.run_script(_healthy_world(), "--report", str(report))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        doc = json.loads(report.read_text())
+        self.assertEqual(doc["roles"]["post-merge-sync-workload"]["state"], "unpublished")
+        self.assertEqual(doc["summary"]["drifted"], 0)
+        self.assertNotIn("post-merge-sync-workload", self.drift_files())
+        self.assertIn("projects_var", self.catalog["roles"]["post-merge-sync-workload"])
 
     def test_the_report_carries_every_roles_verdict(self):
         world = _healthy_world()
@@ -1630,12 +3430,29 @@ class ReportTest(_Harness):
             states,
             {
                 "cgroup-blind-runtime": "converged",
+                "compute-class-affinity-workload": "converged",
+                "compute-class-toleration-workload": "converged",
+                "declared-single-zone-pool": "converged",
+                "manual-pools-compute-class": "converged",
+                "missing-reservation-autoscaled": "converged",
+                "missing-reservation-compute-class": "converged",
+                "missing-reservation-pool": "converged",
+                "no-ephemeral-limit-workload": "converged",
+                "no-nodelocal-dnscache": "unchecked",
+                "declared-no-notifications-cluster": "unchecked",
+                "untainted-compute-class-pool": "unchecked",
+                "untargeted-compute-class-workload": "converged",
                 "config-connector-namespaced": "converged",
                 "containerd-socket-agent": "converged",
                 "crashloop-workload": "converged",
                 "cuda-pinned-gpu-job": "converged",
                 "declared-no-pdb-workload": "converged",
+                "post-merge-sync-workload": "converged",
                 "declared-overrequest-workload": "converged",
+                "generated-name-family": "converged",
+                "generated-name-job-family": "converged",
+                "long-name-replaced-pod": "converged",
+                "cpu-burst-and-flat": "converged",
                 "guaranteed-qos-workload": "converged",
                 "declared-token-workload": "converged",
                 "default-pool-headroom": "converged",
@@ -1657,6 +3474,7 @@ class ReportTest(_Harness):
                 "rbac-overgrant": "converged",
                 "readiness-drain-blocked": "converged",
                 "readiness-failclosed-webhook": "converged",
+                "readiness-crd-webhook": "converged",
                 "readiness-lb-drain-timeout": "converged",
                 "readiness-pinned-workload": "converged",
                 "readiness-surge-blocked": "converged",
@@ -1664,28 +3482,81 @@ class ReportTest(_Harness):
                 "scaled-zero-gateway": "converged",
                 "stale-client-skew": "converged",
                 "stalled-controller": "converged",
+                "state-sync-controller": "converged",
+                "volume-mount-agent": "converged",
                 "startup-fail-vm": "converged",
+                "rotated-console-vm": "converged",
+                "declared-orphan-snapshot": "converged",
+                "orphan-snapshot": "converged",
                 "version-laggard": "converged",
-                "zonal-skew-capacity": "converged",
-                "zonal-skew-scheduling": "converged",
                 "zonal-skew-capacity": "converged",
                 "zonal-skew-scheduling": "converged",
                 "zonal-skew-volume": "converged",
                 "world-open-ingress": "converged",
+                "health-check-shadowed": "converged",
+                "health-check-shadowed-partial": "converged",
+                "declared-mtu-peering": "converged",
+                "psc-rejected-endpoint": "converged",
+                "unaccepted-gateway-class": "converged",
             },
         )
         self.assertEqual(doc["roles"]["no-pdb-workload"]["detail"], self.drift_files()["no-pdb-workload"].splitlines())
         self.assertTrue(doc["roles"]["drift-outlier"]["detail"][0].startswith("cluster: clusters describe seeded-c failed"), doc["roles"]["drift-outlier"])
         self.assertEqual(doc["roles"]["idle-nodepool"], {"cluster_slot": "a", "state": "unpublished", "detail": []})
         self.assertEqual(doc["roles"]["version-laggard"]["cluster_slot"], "b")
-        self.assertEqual(doc["summary"], {"converged": 37, "drifted": 1, "unchecked": 2})
+        # The summary counts the verdicts listed above; an unpublished role is in none of its keys.
+        verdicts = collections.Counter(states.values())
+        self.assertEqual(
+            doc["summary"],
+            {"converged": verdicts["converged"], "drifted": verdicts["drifted"], "unchecked": verdicts["unchecked"], "not_ready": 0},
+        )
         self.assertEqual(doc["roles"]["startup-fail-vm"]["cluster_slot"], None)
-        self.assertIn("1 drifted, 2 not checked", done.stderr)
+        self.assertIn("1 drifted, 5 not checked", done.stderr)
 
     def test_without_the_flag_no_report_is_written(self):
         done = self.run_script(_healthy_world())
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(list(self.tmp.glob("*.json")), [self.world])
+
+
+class UnacceptedGatewayClassRoleTest(_Harness):
+    """The unaccepted-gateway-class fixture and its accepted-class negative control."""
+
+    ROLE = "unaccepted-gateway-class"
+
+    def test_each_healed_or_detached_mutation_is_drift(self):
+        def accepted_class(k):
+            k["gatewayclass/seeded-unaccepted-gw"]["status"] = {
+                "conditions": [{"type": "Accepted", "status": "True", "reason": "Accepted"}]
+            }
+
+        def repointed_controller(k):
+            k["gatewayclass/seeded-unaccepted-gw"]["spec"]["controllerName"] = "networking.gke.io/gateway"
+
+        def repointed_gateway(k):
+            k["gateway/seeded-unaccepted-gateway"]["spec"]["gatewayClassName"] = "seeded-envoy"
+
+        def detached_route(k):
+            k["httproute/seeded-unaccepted-route"]["spec"]["parentRefs"] = [{"name": "storefront-edge"}]
+
+        def missing_negative_control_accepted(k):
+            k["gatewayclass/seeded-envoy"]["status"] = {
+                "conditions": [{"type": "Accepted", "status": "False", "reason": "Invalid"}]
+            }
+
+        for defect, expected_substring in (
+            (accepted_class, 'gatewayclass/seeded-unaccepted-gw status.conditions[?(@.type==\'Accepted\')].status none_eq "True"'),
+            (repointed_controller, 'gatewayclass/seeded-unaccepted-gw spec.controllerName eq "example.com/unsupported-controller"'),
+            (repointed_gateway, 'gateway/seeded-unaccepted-gateway spec.gatewayClassName eq "seeded-unaccepted-gw"'),
+            (detached_route, 'httproute/seeded-unaccepted-route spec.parentRefs[*].name any_eq "seeded-unaccepted-gateway"'),
+            (missing_negative_control_accepted, 'gatewayclass/seeded-envoy status.conditions[?(@.type==\'Accepted\')].status any_eq "True"'),
+        ):
+            with self.subTest(defect=defect.__name__):
+                world = _healthy_world()
+                defect(world["kubectl"])
+                done = self.run_script(world)
+                assert set(self.drift_files()) == {self.ROLE}, done.stderr
+                assert expected_substring in self.drift_files()[self.ROLE], self.drift_files()[self.ROLE]
 
 
 if __name__ == "__main__":

@@ -26,7 +26,7 @@ CONFIG_CONNECTOR_SKILL_DIR = (
     Path(__file__).resolve().parents[1] / "skills" / "gcp-config-connector"
 )
 # A fence may be indented, as one inside a numbered list is. The languages
-# are deploy/docker/check_skill_commands.py's SHELL_LANGUAGES.
+# are the info strings a2a/cmd/session-persona/transform.go calls shellLangs.
 FENCED_SHELL_BLOCK = re.compile(
     r"^(?P<indent>[ \t]*)```(?:bash|sh|shell|zsh)[ \t]*\n(?P<body>.*?)^(?P=indent)```[ \t]*$",
     re.MULTILINE | re.DOTALL,
@@ -602,6 +602,58 @@ class KubectlRawPathTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(urllib.parse.unquote(text), command_policy._percent_decode(text))
                 self.assertEqual(urllib.parse.parse_qsl(text, keep_blank_values=True), command_policy._query_pairs(text))
+
+
+class KubectlSecretReadRefusalTest(unittest.TestCase):
+    """The credential broker does not strip Secret data, so command_policy refuses Secret reads."""
+
+    RULE = command_policy.KUBERNETES_SECRET_READ_RULE
+
+    def test_secret_reads_are_refused_across_read_verbs_and_spellings(self):
+        for argv in (
+            ["kubectl", "get", "secret"],
+            ["kubectl", "get", "secrets"],
+            ["kubectl", "get", "Secret", "my-secret", "-o", "yaml"],
+            ["kubectl", "get", "secrets/my-secret", "-o", "json"],
+            ["kubectl", "get", "secret.v1.", "-n", "default"],
+            ["kubectl", "get", "secrets.v1./my-secret"],
+            ["kubectl", "get", "pods,secrets"],
+            ["kubectl", "get", "po,secret/my-secret"],
+            ["kubectl", "describe", "secret", "my-secret"],
+            ["kubectl", "describe", "secrets/my-secret"],
+            ["kubectl", "events", "--for=secret/my-secret"],
+            ["kubectl", "events", "--for", "secrets/my-secret"],
+            ["kubectl", "wait", "--for=jsonpath={.data.token}", "secret/my-secret"],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual(self.RULE, decision.rule_id, argv)
+
+    def test_manifest_input_flags_are_refused_on_resource_read_verbs(self):
+        for argv, expected_flag in (
+            (["kubectl", "get", "-f", "secret.yaml"], "-f"),
+            (["kubectl", "get", "--filename=secret.yaml"], "--filename"),
+            (["kubectl", "get", "-Rf", "."], "-f"),
+            (["kubectl", "describe", "-k", "."], "-k"),
+            (["kubectl", "wait", "--kustomize=.", "--for=condition=Ready"], "--kustomize"),
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual(self.RULE, decision.rule_id, argv)
+                self.assertEqual(expected_flag, decision.offending_flag)
+
+    def test_non_secret_reads_and_logs_follow_remain_allowed(self):
+        for argv in (
+            ["kubectl", "get", "pods"],
+            ["kubectl", "get", "configmaps/my-cm"],
+            ["kubectl", "describe", "pod", "my-pod"],
+            ["kubectl", "events", "--for=pod/my-pod"],
+            ["kubectl", "logs", "-f", "my-pod"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(evaluate(argv).allowed, argv)
 
 
 class KubectlKubercTest(unittest.TestCase):
@@ -1493,6 +1545,8 @@ class GcloudReadOnlyTest(unittest.TestCase):
             (["gcloud", "projects", "describe", "myproj"], "projects describe"),
             (["gcloud", "projects", "get-iam-policy", "myproj"], "projects get-iam-policy"),
             (["gcloud", "projects", "list"], "projects list"),
+            (["gcloud", "recommender", "insights", "list", "--project=myproj", "--location=us-central1", "--insight-type=google.container.DiagnosisInsight", "--format=json"], "recommender insights list"),
+            (["gcloud", "recommender", "recommendations", "list", "--project=myproj", "--location=us-central1", "--recommender=google.container.DiagnosisRecommender", "--format=json"], "recommender recommendations list"),
             (["gcloud", "version"], "version"),
         ]
         for argv, desc in allowed_commands:
@@ -1524,6 +1578,8 @@ class GcloudReadOnlyTest(unittest.TestCase):
             ("--freshness", "7d"),
             ("--cluster", "mycluster"),
             ("--model", "mymodel"),
+            ("--recommender", "google.container.DiagnosisRecommender"),
+            ("--insight-type", "google.container.DiagnosisInsight"),
         ]
         for flag, value in flags_with_value:
             argv = ["gcloud", flag, value, "container", "clusters", "list"]
@@ -1605,6 +1661,85 @@ class GcloudReadOnlyTest(unittest.TestCase):
                 self.assertEqual(expected_rule_id, decision.rule_id)
 
 
+class GcloudBillingAccountFlagTest(unittest.TestCase):
+    """`--billing-account` names a scope above a project. The flag walker knows
+    it for every command, because `billing budgets list` requires it; the policy
+    lets it through on that command only. `logging read` takes the flag too, and
+    with it reads a billing account's logs and not a project's."""
+
+    RULE = "gcp.billing-account-forbidden"
+    FLAG = "--billing-account"
+    BUDGETS = ("billing", "budgets", "list")
+    REQUIRED_SELECTORS = {
+        ("asset", "search-all-resources"): ["--scope=projects/p", "--asset-types=container.googleapis.com/Cluster"],
+        ("recommender", "recommendations", "list"): ["--recommender=google.container.DiagnosisRecommender"],
+        ("recommender", "insights", "list"): ["--insight-type=google.container.DiagnosisInsight"],
+    }
+
+    def test_logging_read_refuses_a_billing_account_in_every_spelling(self):
+        for argv in (
+            ["gcloud", "logging", "read", "q", "--billing-account=012345-6789AB-CDEF01"],
+            ["gcloud", "logging", "read", "q", "--billing-account", "012345-6789AB-CDEF01"],
+            ["gcloud", "--billing-account=012345-6789AB-CDEF01", "logging", "read", "q"],
+            ["gcloud", "logging", "read", "q", "--project=p", "--billing-account=012345-6789AB-CDEF01"],
+            ["gcloud", "logging", "read", "q", "--billing-account=012345-6789AB-CDEF01", "--limit=5", "--format=json"],
+            # Where another flag's value would stand: gcloud still reads it as the flag.
+            ["gcloud", "logging", "read", "q", "--format", "--billing-account=012345-6789AB-CDEF01"],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed)
+                self.assertEqual(self.RULE, decision.rule_id)
+                self.assertEqual(self.FLAG, decision.offending_flag)
+                self.assertIn("--project", decision.message, "the refusal says what reads a project's logs")
+
+    def test_logging_read_still_reads_a_project(self):
+        for argv in (
+            ["gcloud", "logging", "read", "q"],
+            ["gcloud", "logging", "read", "q", "--project=p"],
+            ["gcloud", "logging", "read", "q", "--project", "p", "--limit=5", "--order=asc", "--freshness=1h", "--format=json"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(evaluate(argv).allowed)
+
+    def test_the_other_scopes_above_a_project_stay_refused_on_logging_read(self):
+        """These were never listed for the flag walker; the cases keep them so."""
+        for flags in (["--folder=123"], ["--organization=123"], ["--bucket=b", "--location=global", "--view=v"],
+                      ["--resource-names=folders/123"]):
+            with self.subTest(flags=flags):
+                self.assertFalse(evaluate(["gcloud", "logging", "read", "q", *flags]).allowed)
+
+    def test_billing_budgets_list_keeps_its_billing_account(self):
+        for argv in (
+            ["gcloud", "billing", "budgets", "list", "--billing-account=012345-6789AB-CDEF01"],
+            ["gcloud", "billing", "budgets", "list", "--billing-account", "012345-6789AB-CDEF01", "--format=json"],
+            ["gcloud", "--billing-account=012345-6789AB-CDEF01", "billing", "budgets", "list", "--quiet"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(evaluate(argv).allowed)
+
+    def test_only_billing_budgets_list_passes_the_flag(self):
+        """Every allowlisted read. The flag passes on one command; a change that
+        lets it through on a second one, an entry added later included, goes
+        red here."""
+        passes = set()
+        for command in sorted(command_policy.GCLOUD_READ_COMMANDS):
+            needs = self.REQUIRED_SELECTORS.get(command, [])
+            with self.subTest(command=" ".join(command)):
+                self.assertTrue(evaluate(["gcloud", *command, *needs]).allowed, "the command alone is an allowed read")
+                decision = evaluate(["gcloud", *command, *needs, f"{self.FLAG}=012345-6789AB-CDEF01"])
+                if decision.allowed:
+                    passes.add(command)
+                else:
+                    self.assertEqual(self.RULE, decision.rule_id)
+        self.assertEqual({self.BUDGETS}, passes)
+
+    def test_a_write_keeps_its_own_refusal(self):
+        decision = evaluate(["gcloud", "billing", "budgets", "create", "--billing-account=012345-6789AB-CDEF01"])
+        self.assertFalse(decision.allowed)
+        self.assertNotEqual(self.RULE, decision.rule_id, "the read-only rule answers first, as before")
+
+
 class RefusalCostIsBounded(unittest.TestCase):
     """A refusal must not become a way to spend the sidecar's CPU.
 
@@ -1659,6 +1794,8 @@ class TheAllowlistCoversWhatTheProductActuallyRuns(unittest.TestCase):
             (["gcloud", "beta", "compute", "advice", "calendar-mode"], "calendar mode"),
             (["gcloud", "container", "clusters", "list"], "the fleet"),
             (["gcloud", "container", "node-pools", "list", "--cluster=c", "--region=us-central1"], "node pools"),
+            (["kubectl", "get", "capacitybuffers.autoscaling.x-k8s.io", "-A"], "capacity buffers reactive triage"),
+            (["kubectl", "get", "capacitybuffers.autoscaling.x-k8s.io", "-A", "--chunk-size=500", "-o", "json"], "capacity buffers collector"),
         ):
             with self.subTest(desc=desc):
                 self.assertTrue(evaluate(argv).allowed, desc)
@@ -2872,3 +3009,462 @@ class TheDeletionSectionStaysInsideThePolicy(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KubectlWriteAttemptTest(unittest.TestCase):
+    """command_policy.kubectl_write_attempt: what a session pod's kubectl wrapper
+    counts as an attempted change under a read-only kube-proxy."""
+
+    RO, RODR = command_policy.KUBE_PROXY_MODE_READ_ONLY, command_policy.KUBE_PROXY_MODE_READ_ONLY_DRY_RUN
+
+    def attempt(self, line, mode):
+        return command_policy.kubectl_write_attempt(shlex.split(line), mode)
+
+    def test_a_mutating_verb_is_an_attempt_under_both_read_only_modes(self):
+        for line, verb in (
+            ("kubectl scale deploy/x --replicas=2", ("scale",)),
+            ("kubectl -n kube-system delete pod p", ("delete",)),
+            ("kubectl rollout restart deploy/x", ("rollout", "restart")),
+            ("kubectl apply -f x.yaml --dry-run=server --dry-run=none", ("apply",)),
+        ):
+            for mode in (self.RO, self.RODR):
+                with self.subTest(line=line, mode=mode):
+                    self.assertEqual(verb, self.attempt(line, mode))
+
+    def test_reads_and_local_renders_are_not_attempts(self):
+        for line in (
+            "kubectl get pods -A",
+            "kubectl rollout status deploy/x",
+            "kubectl apply -f x.yaml --dry-run=client",
+            "kubectl create deploy x --image=nginx -o yaml --dry-run=client",
+            "kubectl scale --help",
+        ):
+            for mode in (self.RO, self.RODR):
+                with self.subTest(line=line, mode=mode):
+                    self.assertIsNone(self.attempt(line, mode))
+
+    def test_a_server_dry_run_is_an_attempt_only_where_the_proxy_refuses_it(self):
+        line = "kubectl apply -f x.yaml --dry-run=server"
+        self.assertIsNone(self.attempt(line, self.RODR))
+        self.assertEqual(("apply",), self.attempt(line, self.RO))
+
+    def test_a_server_dry_run_the_proxy_still_refuses_is_an_attempt(self):
+        # kube-proxy lets a server dry run through under read-only-dry-run only
+        # for create, update and patch, and on the scale subresource
+        # (policy.go's dryRunVerbs). A DELETE, an eviction or a certificate
+        # approval is refused there too, so it is still an attempted change.
+        for line, verb in (
+            ("kubectl delete pod p --dry-run=server", ("delete",)),
+            ("kubectl drain node-1 --ignore-daemonsets --dry-run=server", ("drain",)),
+            ("kubectl certificate approve csr-1 --dry-run=server", ("certificate", "approve")),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(verb, self.attempt(line, self.RODR))
+        for line in (
+            "kubectl scale deploy/x --replicas=2 --dry-run=server",
+            "kubectl annotate deploy/x a=b --dry-run=server",
+            "kubectl create deploy x --image=nginx --dry-run=server",
+            "kubectl rollout restart deploy/x --dry-run=server",
+        ):
+            with self.subTest(line=line):
+                self.assertIsNone(self.attempt(line, self.RODR))
+
+    def test_no_attempt_unless_the_proxy_is_read_only(self):
+        for mode in ("read-write", "", "READ-ONLY", "unknown"):
+            with self.subTest(mode=mode):
+                self.assertIsNone(self.attempt("kubectl delete pod p", mode))
+
+    def test_the_verb_carries_no_object_name(self):
+        self.assertEqual(("scale",), self.attempt("kubectl scale deploy/secret-name --replicas=0", self.RODR))
+
+
+class KubectlDefinitiveWriteTest(unittest.TestCase):
+    """command_policy.kubectl_definitive_write: which argvs the broker marks as a write."""
+
+    def test_a_help_letter_in_a_short_cluster_is_not_a_write(self):
+        self.assertIsNone(command_policy.kubectl_definitive_write(shlex.split("kubectl delete pod x -hv=9")))
+        self.assertEqual(("delete",), command_policy.kubectl_definitive_write(shlex.split("kubectl delete pod x -v=9")))
+
+    def test_a_long_hostile_flag_is_read_in_linear_time(self):
+        import time
+        token = "-" + "h" * 200_000 + "!"
+        start = time.monotonic()
+        command_policy.kubectl_definitive_write(["kubectl", "delete", "pod", "x", token])
+        self.assertLess(time.monotonic() - start, 1.0)
+
+
+class RecommenderCommandPolicyTest(unittest.TestCase):
+    """Read-only `gcloud recommender` list commands pass only for allowlisted types; mutations stay refused."""
+
+    PROJECT = "acme-prod"
+    LOCATION = "us-central1"
+    ALLOWED_RECOMMENDERS = (
+        "google.compute.instance.MachineTypeRecommender",
+        "google.compute.instance.IdleResourceRecommender",
+        "google.compute.disk.IdleResourceRecommender",
+        "google.compute.address.IdleResourceRecommender",
+        "google.container.DiagnosisRecommender",
+    )
+    DIAGNOSIS_RECOMMENDER = "google.container.DiagnosisRecommender"
+    DIAGNOSIS_INSIGHT = "google.container.DiagnosisInsight"
+    READ_ONLY_RULE = "gcp.read-only"
+    RECOMMENDER_TYPE_RULE = "gcp.recommender-type-required"
+    INSIGHT_TYPE_RULE = "gcp.insight-type-required"
+
+    def test_recommender_allowlists_match_audit_set_exactly(self):
+        self.assertEqual(
+            frozenset(self.ALLOWED_RECOMMENDERS),
+            command_policy.RECOMMENDER_ALLOWED_RECOMMENDERS,
+        )
+        self.assertEqual(
+            frozenset({self.DIAGNOSIS_INSIGHT}),
+            command_policy.RECOMMENDER_ALLOWED_INSIGHT_TYPES,
+        )
+
+    def test_every_allowed_recommender_passes_in_both_flag_forms(self):
+        for recommender in self.ALLOWED_RECOMMENDERS:
+            for argv in (
+                [
+                    "gcloud",
+                    "recommender",
+                    "recommendations",
+                    "list",
+                    "--project",
+                    self.PROJECT,
+                    "--location",
+                    self.LOCATION,
+                    "--recommender",
+                    recommender,
+                    "--format",
+                    "json",
+                ],
+                [
+                    "gcloud",
+                    "recommender",
+                    "recommendations",
+                    "list",
+                    f"--project={self.PROJECT}",
+                    f"--location={self.LOCATION}",
+                    f"--recommender={recommender}",
+                    "--format=json",
+                ],
+                [
+                    "gcloud",
+                    f"--recommender={recommender}",
+                    "recommender",
+                    "recommendations",
+                    "list",
+                    f"--project={self.PROJECT}",
+                    f"--location={self.LOCATION}",
+                ],
+            ):
+                with self.subTest(recommender=recommender, argv=argv):
+                    decision = evaluate(argv)
+                    self.assertTrue(decision.allowed, f"{argv}: {decision.message}")
+
+    def test_allowed_insight_type_passes_in_both_flag_forms(self):
+        for argv in (
+            [
+                "gcloud",
+                "recommender",
+                "insights",
+                "list",
+                f"--project={self.PROJECT}",
+                f"--location={self.LOCATION}",
+                f"--insight-type={self.DIAGNOSIS_INSIGHT}",
+                "--format=json",
+            ],
+            [
+                "gcloud",
+                "recommender",
+                "insights",
+                "list",
+                "--project",
+                self.PROJECT,
+                "--location",
+                self.LOCATION,
+                "--insight-type",
+                self.DIAGNOSIS_INSIGHT,
+                "--format",
+                "json",
+            ],
+            [
+                "gcloud",
+                "--insight-type",
+                self.DIAGNOSIS_INSIGHT,
+                "recommender",
+                "insights",
+                "list",
+                f"--project={self.PROJECT}",
+                f"--location={self.LOCATION}",
+            ],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertTrue(decision.allowed, f"{argv}: {decision.message}")
+
+    def test_disallowed_missing_or_bypassed_recommender_values_are_refused(self):
+        base = [
+            "gcloud",
+            "recommender",
+            "recommendations",
+            "list",
+            f"--project={self.PROJECT}",
+            f"--location={self.LOCATION}",
+        ]
+        refused_cases = (
+            # Missing flag
+            base,
+            # Empty / trailing flag
+            [*base, "--recommender="],
+            [*base, "--recommender", ""],
+            [*base, "--recommender"],
+            # Disallowed recommender IDs (both `=` and space forms)
+            [*base, "--recommender=google.iam.policy.Recommender"],
+            [*base, "--recommender", "google.iam.policy.Recommender"],
+            [*base, "--recommender=google.compute.firewall.Insight"],
+            [*base, "--recommender=google.iam.serviceAccount.IdleResourceRecommender"],
+            [*base, f"--recommender={self.DIAGNOSIS_RECOMMENDER},google.iam.policy.Recommender"],
+            [*base, f"--recommender={self.DIAGNOSIS_RECOMMENDER.upper()}"],
+            # Repeated / smuggling variants
+            [*base, f"--recommender={self.DIAGNOSIS_RECOMMENDER}", "--recommender=google.iam.policy.Recommender"],
+            [*base, "--recommender=google.iam.policy.Recommender", f"--recommender={self.DIAGNOSIS_RECOMMENDER}"],
+            [*base, "--recommender", self.DIAGNOSIS_RECOMMENDER, "--recommender", "google.iam.policy.Recommender"],
+            [*base, f"--recommender={self.DIAGNOSIS_RECOMMENDER}", f"--recommender={self.DIAGNOSIS_RECOMMENDER}"],
+            [*base, f"--recommender={self.DIAGNOSIS_RECOMMENDER}", "--recommender"],
+            [*base, "--filter", f"--recommender={self.DIAGNOSIS_RECOMMENDER}"],
+            [*base, f"--recommender={self.DIAGNOSIS_RECOMMENDER}", "--filter", "--recommender=google.iam.policy.Recommender"],
+        )
+        for argv in refused_cases:
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, f"{argv} must be refused")
+                self.assertEqual(self.RECOMMENDER_TYPE_RULE, decision.rule_id, argv)
+                self.assertEqual("--recommender", decision.offending_flag, argv)
+
+    def test_disallowed_missing_or_bypassed_insight_type_values_are_refused(self):
+        base = [
+            "gcloud",
+            "recommender",
+            "insights",
+            "list",
+            f"--project={self.PROJECT}",
+            f"--location={self.LOCATION}",
+        ]
+        refused_cases = (
+            # Missing flag
+            base,
+            # Empty / trailing flag
+            [*base, "--insight-type="],
+            [*base, "--insight-type", ""],
+            [*base, "--insight-type"],
+            # Disallowed insight types (both `=` and space forms)
+            [*base, "--insight-type=google.iam.policy.Insight"],
+            [*base, "--insight-type", "google.iam.policy.Insight"],
+            [*base, "--insight-type=google.compute.firewall.Insight"],
+            [*base, f"--insight-type={self.DIAGNOSIS_RECOMMENDER}"],
+            [*base, f"--insight-type={self.DIAGNOSIS_INSIGHT},google.iam.policy.Insight"],
+            [*base, f"--insight-type={self.DIAGNOSIS_INSIGHT.upper()}"],
+            # Repeated / smuggling variants
+            [*base, f"--insight-type={self.DIAGNOSIS_INSIGHT}", "--insight-type=google.iam.policy.Insight"],
+            [*base, "--insight-type=google.iam.policy.Insight", f"--insight-type={self.DIAGNOSIS_INSIGHT}"],
+            [*base, "--insight-type", self.DIAGNOSIS_INSIGHT, "--insight-type", "google.iam.policy.Insight"],
+            [*base, f"--insight-type={self.DIAGNOSIS_INSIGHT}", f"--insight-type={self.DIAGNOSIS_INSIGHT}"],
+            [*base, f"--insight-type={self.DIAGNOSIS_INSIGHT}", "--insight-type"],
+            [*base, "--filter", f"--insight-type={self.DIAGNOSIS_INSIGHT}"],
+            [*base, f"--insight-type={self.DIAGNOSIS_INSIGHT}", "--filter", "--insight-type=google.iam.policy.Insight"],
+        )
+        for argv in refused_cases:
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, f"{argv} must be refused")
+                self.assertEqual(self.INSIGHT_TYPE_RULE, decision.rule_id, argv)
+                self.assertEqual("--insight-type", decision.offending_flag, argv)
+
+    def test_recommender_help_and_non_project_scopes(self):
+        self.assertTrue(evaluate(["gcloud", "recommender", "recommendations", "list", "--help"]).allowed)
+        self.assertTrue(evaluate(["gcloud", "recommender", "insights", "list", "--help"]).allowed)
+        for scope_flag in ("--organization=123", "--folder=456", "--billing-account=012345-6789AB-CDEF01"):
+            for argv in (
+                [
+                    "gcloud",
+                    "recommender",
+                    "recommendations",
+                    "list",
+                    scope_flag,
+                    f"--location={self.LOCATION}",
+                    f"--recommender={self.DIAGNOSIS_RECOMMENDER}",
+                ],
+                [
+                    "gcloud",
+                    "recommender",
+                    "insights",
+                    "list",
+                    scope_flag,
+                    f"--location={self.LOCATION}",
+                    f"--insight-type={self.DIAGNOSIS_INSIGHT}",
+                ],
+            ):
+                with self.subTest(argv=argv):
+                    self.assertFalse(evaluate(argv).allowed, f"{argv} must be refused")
+
+    def test_recommender_state_mutations_and_describe_are_refused(self):
+        for argv in (
+            [
+                "gcloud",
+                "recommender",
+                "recommendations",
+                "describe",
+                "rec-1",
+                f"--project={self.PROJECT}",
+                f"--location={self.LOCATION}",
+                f"--recommender={self.DIAGNOSIS_RECOMMENDER}",
+            ],
+            [
+                "gcloud",
+                "recommender",
+                "insights",
+                "describe",
+                "ins-1",
+                f"--project={self.PROJECT}",
+                f"--location={self.LOCATION}",
+                f"--insight-type={self.DIAGNOSIS_INSIGHT}",
+            ],
+            [
+                "gcloud",
+                "recommender",
+                "recommendations",
+                "mark-claimed",
+                "rec-1",
+                f"--project={self.PROJECT}",
+                f"--location={self.LOCATION}",
+                f"--recommender={self.DIAGNOSIS_RECOMMENDER}",
+            ],
+            [
+                "gcloud",
+                "recommender",
+                "recommendations",
+                "mark-dismissed",
+                "rec-1",
+                f"--project={self.PROJECT}",
+                f"--location={self.LOCATION}",
+                f"--recommender={self.DIAGNOSIS_RECOMMENDER}",
+            ],
+            [
+                "gcloud",
+                "recommender",
+                "recommendations",
+                "mark-accepted",
+                "rec-1",
+                f"--project={self.PROJECT}",
+                f"--location={self.LOCATION}",
+                f"--recommender={self.DIAGNOSIS_RECOMMENDER}",
+            ],
+            [
+                "gcloud",
+                "recommender",
+                "insights",
+                "mark-accepted",
+                "ins-1",
+                f"--project={self.PROJECT}",
+                f"--location={self.LOCATION}",
+                f"--insight-type={self.DIAGNOSIS_INSIGHT}",
+            ],
+            [
+                "gcloud",
+                "recommender",
+                "recommender-config",
+                "update",
+                self.DIAGNOSIS_RECOMMENDER,
+                f"--project={self.PROJECT}",
+                f"--location={self.LOCATION}",
+            ],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, f"{argv} must be refused")
+                self.assertEqual(self.READ_ONLY_RULE, decision.rule_id)
+
+    def test_recommender_list_commands_respect_task_confinement(self):
+        import task_confinement
+        from credential_proxy_client import ClusterTarget
+
+        target = ClusterTarget(
+            project=self.PROJECT,
+            location=self.LOCATION,
+            cluster="cluster-a",
+        )
+        in_scope_cases = (
+            [
+                "gcloud",
+                "recommender",
+                "recommendations",
+                "list",
+                "--project",
+                self.PROJECT,
+                "--location",
+                self.LOCATION,
+                "--recommender",
+                self.DIAGNOSIS_RECOMMENDER,
+            ],
+            [
+                "gcloud",
+                "recommender",
+                "recommendations",
+                "list",
+                "--location",
+                self.LOCATION,
+                f"--recommender={self.DIAGNOSIS_RECOMMENDER}",
+            ],
+            [
+                "gcloud",
+                "recommender",
+                "insights",
+                "list",
+                f"--project={self.PROJECT}",
+                f"--location={self.LOCATION}",
+                f"--insight-type={self.DIAGNOSIS_INSIGHT}",
+            ],
+            [
+                "gcloud",
+                "recommender",
+                "insights",
+                "list",
+                f"--location={self.LOCATION}",
+                f"--insight-type={self.DIAGNOSIS_INSIGHT}",
+            ],
+        )
+        for argv in in_scope_cases:
+            with self.subTest(in_scope=argv):
+                confined = task_confinement.confine(argv, None, target)
+                self.assertIn(f"--project={self.PROJECT}", confined.argv)
+        out_of_scope_cases = (
+            [
+                "gcloud",
+                "recommender",
+                "recommendations",
+                "list",
+                "--project",
+                "other-project",
+                "--location",
+                self.LOCATION,
+                "--recommender",
+                self.DIAGNOSIS_RECOMMENDER,
+            ],
+            [
+                "gcloud",
+                "recommender",
+                "insights",
+                "list",
+                "--project",
+                "other-project",
+                "--location",
+                self.LOCATION,
+                "--insight-type",
+                self.DIAGNOSIS_INSIGHT,
+            ],
+        )
+        for argv in out_of_scope_cases:
+            with self.subTest(out_of_scope=argv):
+                with self.assertRaises(task_confinement.ConfinementRefusal):
+                    task_confinement.confine(argv, None, target)

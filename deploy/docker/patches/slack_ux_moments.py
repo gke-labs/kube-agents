@@ -77,7 +77,7 @@ legacy attachment holding every block below the headline. A settle sends the
 attachment again, since ``chat.update`` would otherwise keep the old one, buttons
 and all; a question settled down to its headline alone loses the bar.
 
-Under ``spec.mode: next`` a card reaches the thread through the kanban
+Where the gateway holds the platform, a card reaches the thread through the kanban
 notifier's chat.notify stand-in (``kanban_chat_notify``), which has no Slack
 client. The same moments go out as ``kube-agents.chat/v1`` messages
 (``agents/platform/scripts/chat_message.py``): the PR card once per thread and
@@ -121,6 +121,9 @@ try:
 except ImportError:  # not staged for the image-build check: gitlab.com only
     _gitops = None
     _repo_ref = None
+
+#: The ``pr_opened`` event field carrying the forge's proposal state (``open`` or ``merged``).
+PR_STATE_FIELD = "state"
 
 #: The ``type`` of a ``managed_repos`` entry on GitLab, as in
 #: ``gitops_workspace.FORGE_PROPOSAL_NOUNS``. The host of each such entry is one
@@ -314,7 +317,9 @@ def _managed_gitlab_hosts() -> frozenset[str]:
     return frozenset(ref.host for ref in refs if ref and ref.host)
 
 
-async def _announce(adapter: Any, sub: dict, url: str, repo: str, number: str, line: str) -> bool:
+async def _announce(
+    adapter: Any, sub: dict, url: str, repo: str, number: str, line: str, state: str = ""
+) -> bool:
     """Post the PR at ``url`` in the card's thread unless that thread already has it; True when it posted.
 
     The one place both paths post, so a PR the event announced is never posted
@@ -324,11 +329,11 @@ async def _announce(adapter: Any, sub: dict, url: str, repo: str, number: str, l
     if key in _announced:
         return False
     if _chat_route(adapter):
-        chat = _chat.pr_message(url, repo, number, line)
-        if not await _send_chat(adapter, sub, _chat.pr_text(url, repo, number, line), chat):
+        chat = _chat.pr_message(url, repo, number, line, state=state)
+        if not await _send_chat(adapter, sub, _chat.pr_text(url, repo, number, line, state=state), chat):
             return False
     else:
-        blocks, fallback = _moments.pr_opened(url, repo, number, line)
+        blocks, fallback = _moments.pr_opened(url, repo, number, line, state=state)
         if await _post(adapter, sub, blocks, fallback, _moments.PR_SIDE_BAR) is None:
             return False
     _remember(_announced, key, None)
@@ -338,11 +343,11 @@ async def _announce(adapter: Any, sub: dict, url: str, repo: str, number: str, l
 async def pr_event(adapter: Any, sub: dict, payload: Any, text: str = "") -> bool:
     """Post the PR a ``pr_opened`` event recorded, once per thread; True when it posted.
 
-    ``payload`` is the event's: the ``url``, ``number`` and ``title`` the forge
-    answered with when the work opened it. No wording is read to decide, and the
-    url must be one :func:`pr_opened` would announce. The evidence line is the
-    first line of ``text`` (the worker's words delivered after the event) naming
-    the PR, else its title.
+    ``payload`` is the event's: the ``url``, ``number``, ``title`` and optional
+    ``state`` the forge answered with when the work opened it. No wording is
+    read to decide, and the url must be one :func:`pr_opened` would announce.
+    The evidence line is the first line of ``text`` (the worker's words
+    delivered after the event) naming the PR, else its title.
     """
     if not isinstance(payload, dict):
         return False
@@ -353,7 +358,9 @@ async def pr_event(adapter: Any, sub: dict, payload: Any, text: str = "") -> boo
         return False
     url, repo, number = found
     line = _moments.evidence_line(text, url, number) or str(payload.get("title") or "").strip()
-    return await _announce(adapter, sub, url, repo, number, line)
+    raw_state = payload.get(PR_STATE_FIELD)
+    state = raw_state if isinstance(raw_state, str) else ""
+    return await _announce(adapter, sub, url, repo, number, line, state=state)
 
 
 async def pr_opened(adapter: Any, sub: dict, text: str) -> bool:

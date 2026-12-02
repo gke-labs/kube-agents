@@ -173,6 +173,15 @@ Rules:
   `custom` role set to exclude the management cluster by that variable; a scope that silently
   ended the exclusion would recreate the one profile they were told to prevent. The places that
   name the variable as the opt-out (§8) change with it.
+- **A declared Shared VPC host is a Compute-only target for the networking audit.** Decided
+  2026-11-30 (#2587). The `fleet_scope` tool hands each `sharedVpcHosts` entry that is not
+  swept, unread or excluded to the collectors as `--scope-network-hosts`, beside a sweep only.
+  The networking audit runs its project-level checks there on Compute reads, so the host's
+  firewall rules meet the service projects' instances, with the `roles/compute.viewer` the
+  host already holds; its cluster check is not applicable there, and its subnets are not
+  swept yet. A run narrowed to one project reads no host. The other collectors accept the flag and ignore it. A cluster on a host the
+  scope does not declare gets a `limitations` line naming the host, and nothing reads the host:
+  reading outside the declaration is what the boundary forbids.
 - **`exclude.clusters` bounds fleet answers and the per-cluster audits, not only the roster.** Decided 2026-10-15
   (#3081). An excluded cluster gets no Cluster Agent. The platform MCP server's `fleet_scope` tool
   lists it under `excluded_clusters` and hands the collectors `--scope-exclude-clusters`, which
@@ -198,11 +207,10 @@ Rules:
 
 Resolution turns the declared scope into a set of `(project, cluster, location)` tuples, plus a
 per-project outcome. It runs inside the existing reconcile job under the agent's identity, through
-the credential broker, because the operator deliberately holds no GCP credential. Outside
-`spec.mode: next`, the reconcile is the only process in the install that talks to GCP on a
-schedule.
+the credential broker, because the operator deliberately holds no GCP credential. The reconcile and the scope
+publisher are the two processes in the install that talk to GCP on a schedule.
 
-Under `spec.mode: next` there is a second scheduled caller, the scope publisher. The operator
+The scope publisher is the second scheduled caller. The operator
 starts it as a Job every 15 minutes, and soon after the membership fields of `spec.scope` change,
 while the scope declares a folder, organisation, Shared VPC host or Metrics Scope. It resolves the
 same members through the broker's `scope` role, under a ServiceAccount of its own, and writes them
@@ -378,7 +386,7 @@ carries `spec.deployment.env` (`common_types.go:368-372`) only as a generic pass
 rendered file's hash joins the ConfigMap hash that rolls the agent workload, so editing the scope
 takes effect at the next pod start and the next reconcile tick, whichever is later.
 
-Under `spec.mode: next` the A2A gateway also needs the membership, to check a delegated task's
+The A2A gateway also needs the membership, to check a delegated task's
 target cluster before it mints a grant, and it cannot read this volume. The design adds a
 separate publisher for it. `scope_publisher.py` ships in the agent image: it runs the reconcile's
 own lookups, exclusion rules and cap with a runner that sends each gcloud command to the
@@ -393,17 +401,39 @@ member with its `via`, its probe `outcome`, and `confirmedAt`, the last run in w
 listed it and its probe answered `ok`. Explicit projects and the management project have no rows.
 A failed source carries its members' rows forward with their outcome and `confirmedAt`, and two
 fields the gateway does not read carry the rest of what the reconcile's own snapshot carries: the
-number-to-ID memo and the members counted against the cap that have no row. The operator starts
+number-to-ID memo and the members counted against the cap that have no row. A third field the
+operator does not read, `clusters` (added 11/11, #5621), keeps what each member's probe listed,
+`{"<project>": {"at": <when>, "clusters": [[location, name], ...]}}`. Its readers are the agent's
+helper scripts (`fleet_scope_targets.list_scope_clusters`;
+[`scheduling-on-profiles.md`](scheduling-on-profiles.md), section 8) and the A2A gateway's
+`scopeClusters` page for a delegating profile task
+([`spec-a2a-payloads.md`](spec-a2a-payloads.md), "Scope clusters"), which reads unknown when the
+map is absent. The gateway admits targets on the rows alone, never on this map. It also covers
+the management project and the explicit projects the reconcile keeps (not excluded, not over the
+cap): the publisher lists those after every member probe, for the map alone, and they still get
+no row. A probe that fails keeps the previous entry, `at` included, and never writes an empty list
+for a project it could not read. The `projects` rows don't change with it. The map counts toward the 900 KiB budget, but it is
+dropped first: a document whose rows fit is published without it rather than as `too-large`. The operator starts
 it as a Job every 15 minutes, when the membership fields change, and at creation. The broker's
 `scope` caller role admits only the lookups' five argv shapes, each on an argument the broker's
-own copy of `scope.json` declares or an earlier lookup returned. The gateway's check of the
-document does not ship yet; it admits explicit projects and the management project from the
-declaration and its own environment. The reconcile, its snapshot and today-mode installs do not
-change.
+own copy of `scope.json` declares or an earlier lookup returned. The read-only
+`container clusters list --project` shape also takes the management project, which the operator
+renders on the broker as `CREDENTIAL_PROXY_SCOPE_MANAGEMENT_PROJECT` from `spec.harness.projectId`
+and which no `exclude.projects` entry removes, and a project `scope.json` names in `projects` that
+no `exclude.projects` entry matches, by the reconcile's own rule; no other shape takes them. The gateway checks a profile
+task's target against the document, as described below. The reconcile and its snapshot do not change.
 
 Whether the snapshot should also be lifted into `.status` is open (§11). It would make `kubectl get
 platformagent -o yaml` answer "which projects does this install manage" without a pod exec, but the
 pod has no channel to the operator today and building one for this alone is out of proportion.
+
+The A2A gateway reads the scope publisher's `<name>-resolved-scope` ConfigMap (section 4) to
+check a profile task's cluster target, with a `get` on that one name, and fails closed. It admits
+a project that only a container or selector reaches only from a document of the current
+`memberHash` and state `ok`, a row with outcome `ok`, and a `resolvedAt` and `confirmedAt` within
+two publisher cycles (2 × (15 min + 300 s × ceil(maxProjects / 100))), a stamp more than a
+minute in the future counting as stale. Explicit projects, the management project and
+`exclude.clusters` keep their direct checks from `scope.json`.
 
 ## 6. IAM
 
@@ -432,7 +462,8 @@ follow the selector type:
   too, and a Shared VPC host not otherwise in scope with `roles/compute.viewer` alone, even when an
   exclude entry names them, because the reconcile's lookups read them (`compute.projects.get` in
   the host; `resourcemanager.projects.get` and `.list` in the scoping project, which both managing
-  roles carry) and an unbound one would read `denied` every tick and freeze the selector; the plan
+  roles carry) and an unbound one would read `denied` every tick and freeze the selector (the
+  networking audit also reads a host's Compute objects with that role); the plan
   is refused when the intersection lacks `roles/compute.viewer` beside a host. A read that fails
   fails the plan, with the selector and the API's answer in the error, before anything is applied,
   which is why the installer runs no preflight for the selectors' reads: a container's failure
@@ -449,8 +480,8 @@ follow the selector type:
 `scope_roles` is a fixed allowlist of read roles intersected with `project_roles`, never
 `project_roles` itself, and it is what every grant outside the host project carries, whether the
 project was named or reached through a container. The allowlist is `container.clusterViewer`,
-`container.viewer`, `compute.viewer`, `monitoring.viewer`, `logging.viewer`, `gkehub.viewer` and
-`iam.securityReviewer`: the read roles in the list the composition binds, `local.read_only_roles`
+`container.viewer`, `compute.viewer`, `monitoring.viewer`, `logging.viewer`, `gkehub.viewer`,
+`recommender.viewer` and `iam.securityReviewer`: the read roles in the list the composition binds, `local.read_only_roles`
 in `terraform/examples/full-install/main.tf`, which the module default (`variable "project_roles"`
 in `terraform/modules/kube-agents-iam/variables.tf`) mirrors. The intersection matters on the
 `custom` permission set, where the operator names `project_roles` outright: a list that carries

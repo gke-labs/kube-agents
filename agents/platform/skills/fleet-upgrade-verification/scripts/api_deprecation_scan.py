@@ -141,6 +141,21 @@ UNREAD_NO_LISTING = "refused as too large, and the refusal named no entries belo
 REPLACEMENT_CHARACTER = "\ufffd"
 UNREAD_NOT_UTF8 = "its name is not UTF-8, so the broker's listing could not name it to ask for"
 UNREAD_NO_MEASURE = "the broker's refusal gave no size for it, so it could not be put in a part"
+# The broker marks an entry whose name its listing could not decode as UTF-8
+# with this field, holding why; the scan lists it as not read and never asks
+# for it. The scan's own U+FFFD check stays for a broker too old to mark it.
+ENTRY_UNNAMED = "unnamed"
+# A batch the broker refuses as a whole with PATH_NOT_FOUND (the branch moved
+# and one of its paths is gone), or as too large with no entries to continue
+# from, is asked for again in two halves, each a snapshot inside
+# NARROW_SNAPSHOT_CAP. The halves wait until no other batch or listed subtree
+# is left to ask for, so one bad name costs the cap's last snapshots and not
+# the rest of the tree.
+# A refused entry that stands alone is listed with its own refusal, and what
+# the cap leaves is listed as past it. Any other refusal (authentication, an
+# unavailable broker, a timeout) is not about one entry, and the batch is
+# listed as not read.
+PATH_NOT_FOUND = "PATH_NOT_FOUND"
 UNREAD_PART_ERROR = "its part could not be unpacked: {error}"
 
 # `[v]MAJOR.MINOR[.PATCH][-gke.BUILD]`: the GKE form Phase 1 prints, and the bare
@@ -178,9 +193,9 @@ SHA_UNKNOWN = "unknown sha"
 
 # Where live usage of deprecated APIs is read, which this script does not do:
 # GKE builds Deprecation Insights from audit logs of what clients actually call.
-# The command is for a human or a later change; `recommender insights list` is
-# not in the agent's gcloud read allowlist and the read-only permission set does
-# not carry the role it needs.
+# `fleet_upgrade_report.py --readiness` and `patch_readiness.py` run this
+# read-only command once per `(project, location)` when `roles/recommender.viewer`
+# is granted; this script stays focused on static manifest scanning.
 DEPRECATION_INSIGHTS_URL = (
     "https://cloud.google.com/kubernetes-engine/docs/deprecations/"
     "viewing-deprecation-insights-and-recommendations"
@@ -488,9 +503,17 @@ def read_repo_in_parts(
     limit = min(ceiling, vcs_client.SNAPSHOT_MAX_UNPACKED_BYTES)
     pending = [entry for entry in entries if _holds_manifests(entry)]
     total_bytes = 0
-    while pending and not read.stopped:
+    # Halves of a refused batch, asked for only in a pass that has nothing
+    # else to ask for, so every batch and every subtree a refusal lists is
+    # read first.
+    halves: list[list[dict]] = []
+    requests: list[list[dict]] = []
+    # Each split entry's refusal, so one still queued when the scan stops is
+    # listed with it: the broker refused it once already.
+    refused_with: dict[str, str] = {}
+    while (pending or halves) and not read.stopped:
         for entry in list(pending):
-            reason = _name_refusal(entry["path"])
+            reason = entry.get(ENTRY_UNNAMED) or _name_refusal(entry["path"])
             if reason is None and (isinstance(entry.get("bytes"), bool) or not isinstance(entry.get("bytes"), int)):
                 reason = UNREAD_NO_MEASURE
             if reason is not None:
@@ -506,13 +529,17 @@ def read_repo_in_parts(
                 read.unread.append(
                     {"path": entry["path"], "reason": UNREAD_OVER_CEILING.format(limit=limit, env=CEILING_ENV)}
                 )
-        for batch in requests:
+        if not requests:
+            requests, halves = halves, []
+        while requests:
+            batch = requests.pop(0)
             # Checked before the next clone, not only inside `read_tree` after it.
             if len(read.files) >= max_files:
                 read.stopped = STOPPED_MAX_FILES
             elif total_bytes >= max_bytes:
                 read.stopped = STOPPED_MAX_BYTES
             if read.stopped:
+                requests.insert(0, batch)
                 break
             if read.parts >= NARROW_SNAPSHOT_CAP:
                 read.unread.extend(
@@ -528,6 +555,10 @@ def read_repo_in_parts(
                     # The entries below every asked path, whatever the batch's size
                     # (a part can grow past the ceiling when the branch moves).
                     pending.extend(entry for entry in refused.entries if _holds_manifests(entry))
+                elif len(batch) > 1 and refused.code in (PATH_NOT_FOUND, vcs_client.SNAPSHOT_TOO_LARGE):
+                    half = len(batch) // 2
+                    halves.extend([batch[:half], batch[half:]])
+                    refused_with.update((entry["path"], str(refused)) for entry in batch)
                 elif refused.code == vcs_client.SNAPSHOT_TOO_LARGE and len(batch) == 1:
                     read.unread.append(
                         {"path": batch[0]["path"], "reason": UNREAD_NO_LISTING.format(refusal=refused)}
@@ -553,6 +584,13 @@ def read_repo_in_parts(
             total_bytes += sum(len(data) for data in got.files.values())
             read.skipped.extend(list(answer.get("skipped") or []) + got.skipped)
             read.stopped = got.stopped
+    if read.stopped:
+        read.unread.extend(
+            {"path": entry["path"], "reason": refused_with[entry["path"]]}
+            for batch in requests + halves
+            for entry in batch
+            if entry["path"] in refused_with
+        )
     # The section names a commit its files came from; the refused one only
     # when no part was read.
     read.sha = read.revisions[0] if read.revisions else read.refused_revision
@@ -879,9 +917,9 @@ def render_report(report: dict) -> str:
             f"(as of Kubernetes {table['as_of']}, source {table['source_url']}). "
             "Files that did not parse are listed as skipped above and were not scanned. "
             "Live client usage of deprecated APIs is read from the audit log, not from Git: "
-            "`fleet_upgrade_report.py --readiness` reads seven days of it per member, and GKE "
-            f"Deprecation Insights read thirty: {DEPRECATION_INSIGHTS_URL} in the console, or "
-            f"`{DEPRECATION_INSIGHTS_COMMAND}` run by a human; this script does not run it.",
+            "`fleet_upgrade_report.py --readiness` reads seven days of it per member and also "
+            f"reads GKE Diagnosis Insights (`{DEPRECATION_INSIGHTS_COMMAND}`), which read thirty "
+            f"days ({DEPRECATION_INSIGHTS_URL} in the console); this script scans Git manifests only.",
         ]
     )
     return "\n".join(lines)

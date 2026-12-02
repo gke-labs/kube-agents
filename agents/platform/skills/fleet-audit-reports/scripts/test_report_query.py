@@ -449,6 +449,46 @@ class TestStreams(StoreTestCase):
         self.assertEqual(rows[AUDIT]["liveness"], "error")
 
 
+class TestShadowStreams(StoreTestCase):
+    """A shadow run's stream (#5623) is a canary's: hidden unless --include-shadow asks for it."""
+
+    SHADOW = "compliance-audit-canary"
+
+    def setUp(self):
+        super().setUp()
+        self.write_run(AUDIT, "20260826T063100.000000Z", [finding("a")])
+        self.write_run(self.SHADOW, "20260826T064100.000000Z", [finding("b")], shadow=True)
+
+    def test_streams_leaves_it_out_and_counts_it(self):
+        payload = self.ok("streams")
+        self.assertEqual([row["audit_id"] for row in payload["streams"]], [AUDIT])
+        self.assertEqual(payload["shadow_hidden"], 1)
+
+    def test_streams_lists_it_with_the_opt_in(self):
+        payload = self.ok("streams", report_query.INCLUDE_SHADOW_FLAG)
+        self.assertEqual(sorted(row["audit_id"] for row in payload["streams"]), sorted([AUDIT, self.SHADOW]))
+        self.assertEqual(payload["shadow_hidden"], 0)
+
+    def test_a_question_about_it_is_refused_without_the_opt_in(self):
+        for argv in (("show", self.SHADOW), ("findings", self.SHADOW), ("finding", self.SHADOW, "b"), ("checks", self.SHADOW), ("runs", self.SHADOW), ("diff", self.SHADOW)):
+            with self.subTest(argv=argv):
+                payload = self.refused(*argv)
+                self.assertIs(payload["shadow"], True)
+                self.assertIn("shadow run", payload["error"])
+
+    def test_a_question_about_it_is_answered_with_the_opt_in(self):
+        payload = self.ok("findings", self.SHADOW, report_query.INCLUDE_SHADOW_FLAG)
+        self.assertEqual([row["id"] for row in payload["findings"]], ["b"])
+        self.assertEqual(self.ok("runs", self.SHADOW, report_query.INCLUDE_SHADOW_FLAG)["count"], 1)
+        # A diff with the opt-in reaches the ring's own answer: one run, nothing to diff.
+        payload = self.refused("diff", self.SHADOW, report_query.INCLUDE_SHADOW_FLAG)
+        self.assertNotIn("shadow", payload)
+        self.assertIn("oldest entry", payload["error"])
+
+    def test_a_live_stream_is_answered_as_before(self):
+        self.assertEqual([row["id"] for row in self.ok("findings", AUDIT)["findings"]], ["a"])
+
+
 class TestShow(StoreTestCase):
     def setUp(self):
         super().setUp()
@@ -1263,6 +1303,98 @@ class TestTheWriterIsWhatIsRead(StoreTestCase):
         diff = self.ok("diff", AUDIT)
         self.assertEqual([row["id"] for row in diff["resolved"]], ["a1"])
         self.assertEqual(diff["added_total"], 0)
+
+
+class TestThroughTheBroker(TestTheWriterIsWhatIsRead):
+    """The same written runs, read and written through the broker store
+    (FLEET_AUDIT_REPORT_STORE=broker): every subcommand answers as over the
+    file store, and nothing is written to the local root."""
+
+    def setUp(self):
+        super().setUp()
+        import test_report_store_broker  # noqa: PLC0415 — on the path report_query put there
+
+        self.broker = test_report_store_broker.FakeBroker()
+        self.addCleanup(self.broker.close)
+        env = patch.dict(os.environ, {
+            "FLEET_AUDIT_REPORT_STORE": "broker",
+            "CREDENTIAL_PROXY_URL": self.broker.url,
+            "CREDENTIAL_PROXY_TOKEN_FILE": "",
+            "CREDENTIAL_PROXY_TASK_TOKEN_FILE": "",
+            "FLEET_AUDIT_REPORTS_DIR": os.path.join(self.root, "absent"),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        self.audit_report._BROKER_CLIENTS.clear()
+        self.addCleanup(self.audit_report._BROKER_CLIENTS.clear)
+
+    def query(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = report_query.main(list(argv))
+        self.assertEqual(
+            f"report store: broker {self.broker.url} (FLEET_AUDIT_REPORT_STORE=broker)\n", err.getvalue()
+        )
+        return code, json.loads(out.getvalue())
+
+    def test_a_written_run_answers_every_subcommand(self):
+        super().test_a_written_run_answers_every_subcommand()
+        self.assertEqual(os.listdir(self.root), [])
+        self.assertEqual(f"broker {self.broker.url}", self.ok("streams")["root"])
+
+    def test_an_absent_stream_is_absent(self):
+        payload = self.refused("show", AUDIT)
+        self.assertIn("no reports for stream", payload["error"])
+        self.broker.down = 503
+        payload = self.refused("show", AUDIT)
+        self.assertIn("not readable", payload["error"])
+
+
+
+class TestUnfinishedRun(StoreTestCase):
+    """The run-start record (#6812): a newest run that never finished is said beside the report."""
+
+    STAMP = "20260826T063100.000000Z"
+
+    def setUp(self):
+        super().setUp()
+        self.write_run(AUDIT, self.STAMP, [finding("a")])
+
+    def started(self, run_id, at, done=False):
+        status = report_query.report_status
+        record = status.run_start_record(
+            run_id, at, True, done_at="2026-08-26T07:00:00+00:00" if done else None, outcome="UPDATED" if done else None
+        )
+        status.write_run_start(self.root, AUDIT, REPO, record)
+
+    def test_no_record_and_a_finished_run_add_nothing(self):
+        self.assertIsNone(self.ok("streams")["streams"][0]["unfinished_run"])
+        self.assertIsNone(self.ok("show", AUDIT)["unfinished_run"])
+        self.started("task-1", "2026-08-26T06:00:00+00:00", done=True)
+        self.assertIsNone(self.ok("streams")["streams"][0]["unfinished_run"])
+        self.assertIsNone(self.ok("show", AUDIT)["unfinished_run"])
+
+    def test_a_run_that_did_not_finish_is_named_beside_the_report(self):
+        self.started("task-1", "2026-08-26T06:00:00+00:00", done=True)
+        self.started("task-2", "2026-08-27T06:00:00+00:00")
+        expected = {
+            "note": "the last run did not finish",
+            "run_id": "task-2",
+            "started_at": "2026-08-27T06:00:00+00:00",
+            "scheduled": True,
+        }
+        row = self.ok("streams")["streams"][0]
+        self.assertEqual(expected, row["unfinished_run"])
+        # The report is the run before it, unaltered.
+        self.assertEqual(finished_at_for(self.STAMP), row["finished_at"])
+        shown = self.ok("show", AUDIT)
+        self.assertEqual(expected, shown["unfinished_run"])
+        self.assertNotIn("unfinished_run", shown["envelope"])
+        self.assertEqual(finished_at_for(self.STAMP), shown["envelope"]["finished_at"])
+        # An older run asked for by name is that run, with nothing about the newest.
+        self.assertIsNone(self.ok("show", AUDIT, "--run", self.STAMP)["unfinished_run"])
+        # The ring holds the reports alone.
+        self.assertEqual(1, row["runs"])
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	appsv1 "k8s.io/api/apps/v1"
@@ -27,7 +28,7 @@ import (
 
 // reconcileIterations bounds a golden's reconcile loop; a settled run takes a
 // pass per step of the bring-up it waits through (the callout serving, the
-// provisioning Job completing, the bridge joining the agent pod), so it gets more.
+// provisioning Job completing), so it gets more.
 const (
 	reconcileIterations        = 5
 	settledReconcileIterations = 12
@@ -212,8 +213,9 @@ func RunGoldenTest(
 // it is given: between reconcile passes every Deployment and StatefulSet is
 // marked ready and every Job complete, so the golden is the steady state rather
 // than the first pass. Next mode needs it: the A2A gateway waits for the
-// callout to serve and the hermes bridge for the provisioning Job, so a
-// first-pass golden leaves out the pods an installed cluster runs.
+// callout to serve, so a first-pass golden leaves out the pods an installed
+// cluster runs. (The hermes bridge is in the agent pod from the first pass,
+// #5962.)
 func RunSettledGoldenTest(
 	t *testing.T,
 	inputPath, expectedPath string,
@@ -336,9 +338,13 @@ const hashPlaceholder = "<SHA256_FOR_TESTS>"
 // sha256Hex matches the hex encoding of a SHA-256 digest.
 var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-// a2aConfigHashKey is the one hash annotation cut short: next mode's
-// a2aConfigHashLength is 16 characters, and a2aConfigHex is its shape.
-const a2aConfigHashKey = "kubeagents.x-k8s.io/a2a-config-hash"
+// a2aConfigHashKey and a2aTaskSigningKeyHashKey are the hash annotations cut
+// short: next mode's a2aConfigHashLength, and the dispatcher's
+// a2aTaskSigningKeyHash, are 16 characters, and a2aConfigHex is their shape.
+const (
+	a2aConfigHashKey         = "kubeagents.x-k8s.io/a2a-config-hash"
+	a2aTaskSigningKeyHashKey = "kubeagents.x-k8s.io/task-signing-key-hash"
+)
 
 var a2aConfigHex = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
@@ -352,7 +358,7 @@ func redactHashAnnotations(t *testing.T, annotations map[string]string) {
 			continue
 		}
 		want := sha256Hex
-		if key == a2aConfigHashKey {
+		if key == a2aConfigHashKey || key == a2aTaskSigningKeyHashKey {
 			want = a2aConfigHex
 		}
 		if !want.MatchString(value) {
@@ -410,6 +416,33 @@ func redactGeneratedPublicKeys(containers []corev1.Container) {
 	}
 }
 
+// latchTimePlaceholder replaces the profile supervisor cutoff in golden
+// files.
+const latchTimePlaceholder = "<LATCH_TIME_PLUS_MARGIN_FOR_TESTS>"
+
+// latchTimeEnvs are the env vars whose value is a time the operator derives
+// from a condition's LastTransitionTime: A2A_PROFILE_SUPERVISOR_CUTOFF, the
+// ProfileSupervisorForm latch's time plus a margin (#5301), which a settled
+// render reaches and which differs on every run.
+var latchTimeEnvs = map[string]bool{"A2A_PROFILE_SUPERVISOR_CUTOFF": true}
+
+// redactLatchTimes replaces each latchTimeEnvs value with a placeholder,
+// asserting first that it is an RFC3339 UTC time, as the readers parse it.
+func redactLatchTimes(t *testing.T, containers []corev1.Container) {
+	for i := range containers {
+		for j := range containers[i].Env {
+			env := &containers[i].Env[j]
+			if !latchTimeEnvs[env.Name] {
+				continue
+			}
+			if at, err := time.Parse(time.RFC3339, env.Value); err != nil || at.Location() != time.UTC {
+				t.Errorf("env %s = %q on container %s, want an RFC3339 UTC time", env.Name, env.Value, containers[i].Name)
+			}
+			env.Value = latchTimePlaceholder
+		}
+	}
+}
+
 // CleanAndMarshalResources cleans up volatile runtime fields and marshals objects to a multi-doc YAML string
 func CleanAndMarshalResources(t *testing.T, resources []client.Object) string {
 	generated := generatedValues(resources)
@@ -426,6 +459,7 @@ func CleanAndMarshalResources(t *testing.T, resources []client.Object) string {
 		case *appsv1.Deployment:
 			redactHashAnnotations(t, obj.Spec.Template.Annotations)
 			redactGeneratedPublicKeys(obj.Spec.Template.Spec.Containers)
+			redactLatchTimes(t, obj.Spec.Template.Spec.Containers)
 		case *appsv1.StatefulSet:
 			redactHashAnnotations(t, obj.Spec.Template.Annotations)
 		case *corev1.ConfigMap:

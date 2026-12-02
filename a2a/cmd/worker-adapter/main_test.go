@@ -5,13 +5,18 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 	workeradapter "github.com/gke-labs/kube-agents/a2a/worker-adapter"
 )
 
@@ -70,6 +75,50 @@ func TestHarnessEnvDefaultsToTheInstallLiteLLM(t *testing.T) {
 	}
 	if base != "http://inference-gateway" {
 		t.Errorf("ANTHROPIC_BASE_URL = %q, want the in-namespace inference gateway", base)
+	}
+}
+
+// An AgentProfile worker pod sets ANTHROPIC_BASE_URL (the full gateway name)
+// and no ANTHROPIC_API_KEY: a literal key in a pod spec is a finding of the
+// AI workload audit. The adapter must then add the placeholder key to the
+// child env, and keep the base URL that the pod sets. With Vertex or a bearer
+// token, the adapter must not add the key.
+func TestHarnessEnvAddsThePlaceholderKeyWhenThePodSetsNone(t *testing.T) {
+	const podBaseURL = "http://inference-gateway.kubeagents-system.svc.cluster.local"
+	lookup := func(env []string) map[string][]string {
+		got := map[string][]string{}
+		for _, kv := range env {
+			key, value, _ := strings.Cut(kv, "=")
+			got[key] = append(got[key], value)
+		}
+		return got
+	}
+	for name, tc := range map[string]struct {
+		set     map[string]string
+		wantKey []string
+	}{
+		"nothing set":            {set: map[string]string{}, wantKey: []string{"a2a-playground"}},
+		"base URL set, no key":   {set: map[string]string{"ANTHROPIC_BASE_URL": podBaseURL}, wantKey: []string{"a2a-playground"}},
+		"key set":                {set: map[string]string{"ANTHROPIC_BASE_URL": podBaseURL, "ANTHROPIC_API_KEY": "from-a-secret"}, wantKey: []string{"from-a-secret"}},
+		"vertex":                 {set: map[string]string{"CLAUDE_CODE_USE_VERTEX": "1"}, wantKey: nil},
+		"bearer token, base URL": {set: map[string]string{"ANTHROPIC_BASE_URL": podBaseURL, "ANTHROPIC_AUTH_TOKEN": "t"}, wantKey: nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, key := range []string{"ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"} {
+				t.Setenv(key, "")
+				_ = os.Unsetenv(key)
+			}
+			for k, v := range tc.set {
+				t.Setenv(k, v)
+			}
+			got := lookup(harnessEnv())
+			if !reflect.DeepEqual(got["ANTHROPIC_API_KEY"], tc.wantKey) {
+				t.Errorf("ANTHROPIC_API_KEY in the child env = %q, want %q", got["ANTHROPIC_API_KEY"], tc.wantKey)
+			}
+			if base, ok := tc.set["ANTHROPIC_BASE_URL"]; ok && !reflect.DeepEqual(got["ANTHROPIC_BASE_URL"], []string{base}) {
+				t.Errorf("ANTHROPIC_BASE_URL in the child env = %q, want only the pod's %q", got["ANTHROPIC_BASE_URL"], base)
+			}
+		})
 	}
 }
 
@@ -616,9 +665,9 @@ func TestAProfileWorkersBaseArgvLeavesToolsToThePersona(t *testing.T) {
 	}
 }
 
-// A profile worker binds no delegate socket: its harness argv is the
-// persona's, which carries no delegate MCP server, so a listener would serve
-// a tool the harness is never told of.
+// A profile worker whose profile doesn't delegate binds no delegate socket:
+// its harness argv is the persona's, which carries no delegate MCP server, so
+// a listener would serve a tool the harness is never told of.
 func TestAProfileWorkerBindsNoDelegateSocket(t *testing.T) {
 	t.Setenv("TASK_ID", "task-profile")
 	t.Setenv("PROFILE", "chat")
@@ -640,6 +689,50 @@ func TestAProfileWorkerBindsNoDelegateSocket(t *testing.T) {
 	}
 }
 
+// A profile that delegates keeps the socket, but only with both switches: the
+// operator's opt-in and the tool's own switch not off. An operator that
+// predates the opt-in turns the tool off on every profile pod, and a pod with
+// the opt-in alone (the tool switched off by hand) gets no tool either.
+func TestAProfileWorkerKeepsTheDelegateSocketOnlyWhenItsProfileDelegates(t *testing.T) {
+	for _, tc := range []struct {
+		name, delegates, tool string
+		want                  bool
+	}{
+		{"opted in", "true", "", true},
+		{"no opt-in", "", "", false},
+		{"opt-in but the tool off", "true", "off", false},
+		{"no opt-in, the tool off (an older operator)", "", "off", false},
+		{"opt-in not literal true", "yes", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TASK_ID", "task-profile")
+			t.Setenv("PROFILE", "chat")
+			t.Setenv("NATS_URL", "nats://127.0.0.1:1")
+			t.Setenv("A2A_CAPABILITY_REQUIRED", "false")
+			t.Setenv(lib.EnvProfileDelegates, tc.delegates)
+			t.Setenv(lib.EnvDelegateTool, tc.tool)
+			cfg, ok := configFromEnv(slog.New(slog.NewJSONHandler(io.Discard, nil)))
+			if !ok {
+				t.Fatal("configFromEnv rejected the environment")
+			}
+			got := profileModeConfig(cfg)
+			if (got.DelegateSocket != "") != tc.want {
+				t.Fatalf("delegate socket = %q, want one: %v", got.DelegateSocket, tc.want)
+			}
+			d := workeradapter.ProfileDelegate("/self", got.DelegateSocket)
+			if (d.Command != "") != tc.want {
+				t.Fatalf("persona delegate server = %+v, want one: %v", d, tc.want)
+			}
+			if tc.want && (d.Tool != workeradapter.DelegateToolName || d.Env[workeradapter.EnvDelegateSocket] != got.DelegateSocket) {
+				t.Fatalf("persona delegate server = %+v", d)
+			}
+			if !reflect.DeepEqual(got.HarnessCommand, profileHarnessCommand()) || got.HarnessCommandNoDelegate != nil {
+				t.Errorf("profile mode argv = %q / %q", got.HarnessCommand, got.HarnessCommandNoDelegate)
+			}
+		})
+	}
+}
+
 // The reset paths come from the operator, and the worker empties only
 // absolute paths it was given: never a relative one (the worker's own
 // directory) or the root.
@@ -651,5 +744,226 @@ func TestResetPathsTakeOnlyAbsoluteDirectories(t *testing.T) {
 	}
 	if got := resetPaths(""); len(got) != 0 {
 		t.Errorf("resetPaths(\"\") = %q, want none", got)
+	}
+}
+
+// For the default harness, Claude Code, harnessConfigDir is
+// $CLAUDE_CONFIG_DIR, else ~/.claude, else unknown.
+func TestHarnessConfigDir(t *testing.T) {
+	t.Setenv(claudeConfigDirEnv, "/cfg")
+	t.Setenv("HOME", "/home/u")
+	if got := harnessConfigDir(); got != "/cfg" {
+		t.Errorf("with %s set: %q", claudeConfigDirEnv, got)
+	}
+	t.Setenv(claudeConfigDirEnv, "")
+	if got := harnessConfigDir(); got != filepath.Join("/home/u", claudeDefaultConfigDir) {
+		t.Errorf("with HOME only: %q", got)
+	}
+	t.Setenv("HOME", "")
+	if got := harnessConfigDir(); got != "" {
+		t.Errorf("with neither: %q", got)
+	}
+}
+
+// TestSessionWriteRefusalDir: only a session pod with the cluster view keeps a
+// per-turn write-refusal record, under its workdir.
+func TestSessionWriteRefusalDir(t *testing.T) {
+	for _, tc := range []struct {
+		name, session, clusterView, want string
+	}{
+		{"session with the cluster view", "chat-a", "true", "/scratch/.kube-agents"},
+		{"session without the cluster view", "chat-a", "", ""},
+		{"cluster view spelled otherwise", "chat-a", "TRUE", ""},
+		{"no session (a profile pod)", "", "true", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(lib.EnvClusterView, tc.clusterView)
+			if got := sessionWriteRefusalDir(tc.session, "/scratch"); got != tc.want {
+				t.Fatalf("sessionWriteRefusalDir(%q) = %q, want %q", tc.session, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSessionTurnCredentialFile: only a session pod writes a per-turn
+// credential, at the absolute path the gateway names; a profile pod's worker
+// keeps its own task token there.
+func TestSessionTurnCredentialFile(t *testing.T) {
+	const path = "/var/run/kube-agents/turn-credential/token"
+	for _, tc := range []struct {
+		name, session, profileWorker, file, want string
+	}{
+		{"session with the file", "chat-a", "", path, path},
+		{"session without the file", "chat-a", "", "", ""},
+		{"a relative path", "chat-a", "", "token", ""},
+		{"an unclean path", "chat-a", "", "/var/run/../token", ""},
+		{"no session (a profile pod)", "", "", path, ""},
+		{"a profile worker", "chat-a", "true", path, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := map[string]string{
+				lib.EnvProfileWorker:                         tc.profileWorker,
+				workeradapter.EnvCredentialProxySessionToken: tc.file,
+			}
+			if got := sessionTurnCredentialFile(tc.session, func(k string) string { return env[k] }); got != tc.want {
+				t.Fatalf("sessionTurnCredentialFile = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	if got := profileModeConfig(workeradapter.Config{TurnCredentialFile: path}).TurnCredentialFile; got != "" {
+		t.Errorf("profileModeConfig kept the turn credential file %q", got)
+	}
+}
+
+// On a core-agent worker the session check reads the rendered persona the
+// harness reads, never Claude Code's config directory, whatever the Claude
+// variables say, and it checks only the names a rendering holds.
+func TestACoreAgentWorkerChecksItsOwnPersonaTree(t *testing.T) {
+	prev := activeHarness
+	t.Cleanup(func() { activeHarness = prev })
+	activeHarness = coreAgentBuilder{}
+	t.Setenv(claudeConfigDirEnv, "/cfg")
+	t.Setenv("HOME", "/home/u")
+	t.Setenv(lib.EnvProfileWorker, "")
+	if got := harnessConfigDir(); got != coreAgentSessionPersonaDir {
+		t.Errorf("harnessConfigDir() on a session pod = %q, want %q", got, coreAgentSessionPersonaDir)
+	}
+	t.Setenv(lib.EnvProfileWorker, "true")
+	if got := harnessConfigDir(); got != coreAgentProfilePersonaDir {
+		t.Errorf("harnessConfigDir() on a profile pod = %q, want %q", got, coreAgentProfilePersonaDir)
+	}
+	for rel, want := range map[string]bool{
+		"instructions.md": true, "skills/triage/SKILL.md": true,
+		"CLAUDE.md": false, "GEMINI.md": false, "hooks.json": false,
+	} {
+		if got := activeHarness.personaCovers(rel); got != want {
+			t.Errorf("personaCovers(%q) = %v, want %v", rel, got, want)
+		}
+	}
+}
+
+// The session check takes its scope from the active harness: a core-agent
+// rendering with a manifest over instructions.md passes, where Claude Code's
+// scope would refuse instructions.md as outside the files it covers.
+func TestTheSessionCheckUsesTheActiveHarnessScope(t *testing.T) {
+	files := map[string][]byte{"instructions.md": []byte("persona\n")}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "instructions.md"), files["instructions.md"], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, persona.IntegrityManifestFile), persona.FormatIntegrityManifest(files), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if err := checkSessionPersona(coreAgentBuilder{}, dir, log); err != nil {
+		t.Errorf("core-agent's scope: %v", err)
+	}
+	if err := checkSessionPersona(claudeBuilder{}, dir, log); err == nil {
+		t.Error("Claude Code's scope passed a manifest naming instructions.md")
+	}
+}
+
+// A session with the cluster view reads for itself, and that pulls an ask
+// that also needs a change toward reading first: the reads fan out to read
+// delegations and the change never reaches platform (#6859). The delegate
+// prompt says to hand such an ask over whole, in the turn it arrives, when
+// platform is listed and the person named no other agent; a fix only asked
+// for as a proposal stays in the reply. It rests that on the shorter path,
+// not on a wake turn being unable to delegate, which a later change makes
+// false (#6861). A pod without the delegate tool gets no such line, since it
+// has nothing to hand over with.
+func TestTheClusterViewSessionHandsAChangeRequiringAskToPlatformWhole(t *testing.T) {
+	for _, key := range []string{"A2A_ALLOWED_TOOLS", "A2A_HARNESS_CMD", "A2A_HARNESS_EXTRA_ARGS", "A2A_DELEGATE_TOOL", lib.EnvProfileExecutor} {
+		t.Setenv(key, "")
+		_ = os.Unsetenv(key)
+	}
+	prompt := func() string {
+		argv := harnessCommand()
+		for i, a := range argv {
+			if a == "--append-system-prompt" && i+1 < len(argv) {
+				return argv[i+1]
+			}
+		}
+		return ""
+	}
+	t.Setenv(lib.EnvClusterView, "true")
+	p := prompt()
+	if !strings.Contains(p, clusterViewPrompt) {
+		t.Fatalf("view-on session prompt lacks the view's own prompt, so this is not the case under test: %q", p)
+	}
+	for _, want := range []string{
+		"wants a change made",
+		"opened as a pull request",
+		"`platform` is listed",
+		"hand the whole ask to `platform` in the turn it arrives",
+		"with the reads it depends on",
+		"unless they named another agent",
+		"only asked to propose is not a change",
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("view-on session prompt lacks %q: %q", want, p)
+		}
+	}
+	for _, never := range []string{"can't delegate again", "cannot delegate again", "only one delegation"} {
+		if strings.Contains(strings.ToLower(p), never) {
+			t.Errorf("view-on session prompt rests the handoff on %q, which re-delegation on a wake makes false: %q", never, p)
+		}
+	}
+	// Read-only asks keep the view's latency win: the read-it-yourself line stays.
+	if !strings.Contains(p, "answer yourself when you can") {
+		t.Errorf("view-on session prompt dropped the answer-yourself line: %q", p)
+	}
+	t.Setenv(lib.EnvDelegateTool, "off")
+	p = prompt()
+	if !strings.Contains(p, clusterViewPrompt) {
+		t.Fatalf("delegate-off view pod lost the view's prompt, so the check below would pass on nothing: %q", p)
+	}
+	if strings.Contains(p, "hand the whole ask") {
+		t.Errorf("a pod without the delegate tool is told to hand asks over: %q", p)
+	}
+}
+
+// A warm session pod's env: no TASK_ID, warm and reuse on, the idle bound in
+// seconds, and the pod's ready file. Without the warm switch an empty TASK_ID
+// still refuses to start. The readiness subcommand answers from the file.
+func TestAWarmSessionPodStartsWithNoTaskID(t *testing.T) {
+	quiet := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	t.Setenv("TASK_ID", "")
+	t.Setenv("PROFILE", "chat")
+	t.Setenv("NATS_URL", "nats://127.0.0.1:1")
+	t.Setenv(lib.EnvSessionReuse, "true")
+	t.Setenv(lib.EnvSessionWarm, "")
+	if _, ok := configFromEnv(quiet); ok {
+		t.Fatal("an empty TASK_ID started without the warm switch")
+	}
+	t.Setenv(lib.EnvSessionWarm, "true")
+	t.Setenv(lib.EnvSessionWarmIdleSeconds, "1800")
+	cfg, ok := configFromEnv(quiet)
+	if !ok {
+		t.Fatal("a warm pod's environment was refused")
+	}
+	if !cfg.Warm || !cfg.SessionReuse || cfg.WarmIdle != 30*time.Minute || cfg.WarmStatusAddr != warmStatusHostPort() {
+		t.Errorf("warm config = Warm %v SessionReuse %v WarmIdle %v WarmStatusAddr %q", cfg.Warm, cfg.SessionReuse, cfg.WarmIdle, cfg.WarmStatusAddr)
+	}
+	if !strings.HasPrefix(cfg.WarmStatusAddr, warmStatusHost+":") {
+		t.Errorf("the warm status endpoint binds %q, not the loopback interface alone", cfg.WarmStatusAddr)
+	}
+	// The probe waits out the adapter's start rather than failing during it,
+	// so a routine warm pod start records no Unhealthy Event, and fails only
+	// when nothing ever answers.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := "http://" + ln.Addr().String() + lib.SessionWarmReadyPath
+	if warmReady(url, 0) == 0 {
+		t.Error("the readiness probe passed with nothing answering")
+	}
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		_ = http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	}()
+	if warmReady(url, 10*time.Second) != 0 {
+		t.Error("the readiness probe failed while the endpoint was on its way")
 	}
 }

@@ -138,13 +138,22 @@ func TestGatewayJetStreamGrantOnARealServer(t *testing.T) {
 	}
 	allowed("$JS.ACK TASKS gateway-relay (msg.Ack)", delivered.Ack())
 	// The ack landed, read from web's side, the observer for every consumer
-	// in this test.
+	// in this test. Ack is fire-and-forget, as it is in the gateway, so the
+	// server may not have processed it yet: wait for the floor to move rather
+	// than read it once (#5860).
 	relayView, err := web.Consumer(ctx, a2aTasksStream, a2aGatewayRelayDurable)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info, err := relayView.Info(ctx); err != nil || info.AckFloor.Consumer != 1 {
-		t.Fatalf("ack floor after the gateway's ack: %+v (%v)", info, err)
+	var info *jetstream.ConsumerInfo
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		info, err = relayView.Info(ctx)
+		if err == nil && info.AckFloor.Consumer == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ack floor after the gateway's ack: %+v (%v)", info, err)
+		}
 	}
 
 	// The supervisor's terminal, the gateway's own write on the task plane.
@@ -171,6 +180,25 @@ func TestGatewayJetStreamGrantOnARealServer(t *testing.T) {
 		allowed(fmt.Sprintf("CONSUMER.MSG.NEXT TASKS ordered, replay message %d", i), err)
 	}
 	it.Stop()
+
+	// lib.lastBySubject: the stored-time read the busy count and the empty
+	// read make on a profile task's five-token supervisor subject (#5301),
+	// a plain ephemeral pull consumer delivering that subject's last message,
+	// under a client-generated name, never deleted.
+	last, err := js.CreateConsumer(ctx, a2aTasksStream, jetstream.ConsumerConfig{
+		FilterSubject:     supervisorSubject,
+		DeliverPolicy:     jetstream.DeliverLastPerSubjectPolicy,
+		AckPolicy:         jetstream.AckNonePolicy,
+		InactiveThreshold: 5 * time.Second,
+		MemoryStorage:     true,
+		Replicas:          1,
+	})
+	allowed("CONSUMER.CREATE TASKS ephemeral last-per-subject, supervisor (lib.lastBySubject)", err)
+	lastMsg, err := last.Next(jetstream.FetchMaxWait(5 * time.Second))
+	allowed("CONSUMER.MSG.NEXT TASKS ephemeral last-per-subject (lib.lastBySubject)", err)
+	if meta, err := lastMsg.Metadata(); err != nil || meta.Timestamp.IsZero() {
+		t.Errorf("the stored-time read's metadata: %+v, %v", meta, err)
+	}
 
 	// The direct-get route a2a/gateway/live_test.go takes to find a task by
 	// subject filter, which is the same API subject with a wildcard in the
@@ -265,6 +293,21 @@ func TestGatewayJetStreamGrantOnARealServer(t *testing.T) {
 		}
 	}
 	allowed("$KV.people delete (purgePeople)", people.Delete(ctx, personKey))
+
+	// A schedule's runs (a2a/gateway/scheduled_reports.go): bound, a run's
+	// record read back (absent), created, and updated in place.
+	reports, err := js.KeyValue(ctx, a2aScheduledReportsBucket)
+	allowed("STREAM.INFO KV_SCHEDULED_REPORTS (deliverScheduledReport js.KeyValue)", err)
+	const reportKey = "compliance-audit.task-0123456789abcdef"
+	_, err = reports.Get(ctx, reportKey)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		err = nil
+	}
+	allowed("DIRECT.GET KV_SCHEDULED_REPORTS (getScheduledReport)", err)
+	rev, err := reports.Create(ctx, reportKey, []byte(`{"status":"posting"}`))
+	allowed("$KV.SCHEDULED_REPORTS create (putScheduledReport)", err)
+	_, err = reports.Update(ctx, reportKey, []byte(`{"status":"posted"}`), rev)
+	allowed("$KV.SCHEDULED_REPORTS update (putScheduledReport)", err)
 
 	if v := log.publishViolations("gateway"); len(v) != 0 {
 		t.Errorf("the gateway's own operations tripped %d publish violations; each is a grant a2aGatewayJetStreamGrants is missing:\n%s",

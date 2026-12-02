@@ -55,7 +55,7 @@ GOLDEN = Path(__file__).parent / "fixtures" / "golden" / "store-unset"
 #: The version pins the golden was captured under. Written into an empty
 #: directory per test rather than read from the live ``bench/baselines/``.
 SHIPPED_VERSIONS = {"fleet": 1, "verifiers": 1}
-JUDGE = "gemini-3.1-pro-preview"
+JUDGE = "model-x"
 PATH_TOKEN = "<FIXTURE_RUNS>"
 #: Additive since the golden was captured; popped before comparing. The last
 #: two are the suite verdict's: ``outcome`` restates ``green`` as one of three
@@ -80,6 +80,9 @@ def _clean_env(monkeypatch):
         "EVAL_AGGREGATE_MARGIN",
         "EVAL_AGGREGATE_MIN_SCORED",
         "EVAL_AGGREGATE_ARMED",
+        "EVAL_CASE_RATE_ALPHA",
+        "EVAL_CASE_RATE_MIN_BASELINE",
+        "EVAL_CASE_RATE_ARMED",
         "EVAL_ADMISSION_MODE",
         "EVAL_ADMISSION_RATE",
         "EVAL_ADMISSION_MIN_RUNS",
@@ -90,6 +93,9 @@ def _clean_env(monkeypatch):
         "EVAL_BASELINE_STORE",
         "EVAL_BASELINE_MAX_OBJECTS",
         "EVAL_BASELINE_CAT_WORKERS",
+        # The agent stamp reads these; the golden was captured without them.
+        "MODEL_PROVIDER",
+        "EVAL_REASONING_EFFORT",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("JUDGE_MODEL", JUDGE)

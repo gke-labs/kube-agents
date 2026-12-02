@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -51,6 +52,23 @@ const (
 	taskTerminalsName       = "task_terminals_total"
 	gchatEventsReceivedName = "gchat_events_received_total"
 	gchatPullsName          = "gchat_pulls_total"
+	// gchatAPIDurationName times each Chat API call the Google Chat adapter
+	// makes through the credential proxy's relay, by method and outcome, and
+	// gchatRateLimitedName counts the ones answered 429. The event pull and
+	// its ack are relay routes, not Chat API calls, and are not timed; the
+	// pull is a long poll gchatPullsName already counts.
+	gchatAPIDurationName = "gchat_api_request_duration_seconds"
+	gchatRateLimitedName = "gchat_api_rate_limited_total"
+	// The Teams backend's equivalents: each pull of the broker's Teams queue
+	// by outcome and the events it carried; each Bot Framework call the
+	// adapter makes through the broker's passthrough, by operation and
+	// outcome, and the ones Microsoft answered 429; and how long an activity
+	// it takes as a turn took from its own timestamp to the gateway's receipt.
+	teamsEventsReceivedName = "teams_events_received_total"
+	teamsPullsName          = "teams_pulls_total"
+	teamsAPIDurationName    = "teams_api_request_duration_seconds"
+	teamsRateLimitedName    = "teams_api_rate_limited_total"
+	teamsIngressLagName     = "teams_ingress_lag_seconds"
 	chatMessagesName        = "chat_messages_total"
 	notifyMarksDroppedName  = "notify_marks_dropped_total"
 	// messagesInboundName counts the chat messages the gateway accepted as
@@ -62,6 +80,11 @@ const (
 	// platform, rating and answer (feedback.go): the dashboard's 👍/👎
 	// series.
 	answerFeedbackName = "answer_feedback_total"
+	// postFeedbackName counts the ratings chat users gave the posts the agent
+	// made on its own (alerts and reports on the chat.notify route), by
+	// platform, rating and kind (feedback.go): apart from answer_feedback_total,
+	// so a 👎 on a noisy alert reads as noise rather than as a bad answer.
+	postFeedbackName = "post_feedback_total"
 	// sessionsName counts the conversations the gateway minted a session
 	// record for, by platform: the next-mode chat half of status.usage's
 	// sessionsTotal, beside the watcher's triage sessions and the
@@ -81,6 +104,45 @@ const (
 	peopleSeenName = "people_seen"
 	// peopleSeenHelp is peopleSeenName's help text.
 	peopleSeenHelp = "Distinct people whose last verified chat turn, within an hour, is inside the window."
+	// slackConnectedName is the gauge of the Slack adapter's Socket Mode
+	// connection, 1 while the websocket is up and 0 from a drop or a
+	// reconnect until it is up again; slackLastEventName is when the adapter
+	// last received an event or a click from Slack. Neither serves a sample
+	// unless a Slack adapter runs (slackCollector): a gateway on another
+	// backend never arms them, and a replica whose adapter stopped with its
+	// context, as on losing the lease, disarms them, so neither adds to a max
+	// over the install.
+	slackConnectedName = "slack_connected"
+	slackConnectedHelp = "1 while the Slack adapter's Socket Mode connection is up, 0 from a drop or a reconnect until it is up again; no sample unless a Slack adapter runs."
+	slackLastEventName = "slack_last_event_timestamp_seconds"
+	slackLastEventHelp = "When the Slack adapter last received an event or an interactive payload from Slack, in seconds since the unix epoch; no sample until the first."
+	// slackIngressLagName is how long a Slack message or click took to reach
+	// the gateway: its arrival time less the event's own timestamp (a
+	// message's event_ts, a click's action_ts), so a slow Socket Mode leg
+	// shows apart from the agent's own time. slackAPIDurationName times each
+	// Slack Web API call the adapter makes, by method and outcome, and
+	// slackRateLimitedName counts the ones Slack answered 429.
+	slackIngressLagName  = "slack_ingress_lag_seconds"
+	slackAPIDurationName = "slack_api_request_duration_seconds"
+	slackRateLimitedName = "slack_api_rate_limited_total"
+	// slackFirstAckName is how long a Slack ask waited for its first receipt:
+	// from the adapter receiving the message to its arrival reaction landing
+	// (the reactions call succeeded). Ingress lag before it
+	// and the agent's own time after it are measured apart.
+	slackFirstAckName = "slack_first_ack_seconds"
+	// The profile supervisor gate a reader runs with (#5301), so it shows
+	// outside the log line: the cutoff as a timestamp, by where it came from
+	// (lib.CutoffSource*), 0 when unset; whether the operator's profile
+	// names are loaded, and when they were last read; and the five-token
+	// messages the gate refused.
+	profileCutoffName      = "profile_supervisor_cutoff_timestamp_seconds"
+	profileCutoffHelp      = "The profile supervisor cutoff this gateway runs with, in seconds since the unix epoch, 0 when unset; source is env (the operator's value), malformed (a value that did not parse, read as the unix epoch, so every five-token terminal on a profile task is refused) or unset."
+	profileNamesName       = "profile_names_loaded"
+	profileNamesHelp       = "1 when the operator's profile names file is loaded, 0 when it is not; with a cutoff set and no names loaded, every addressee reads as a profile."
+	profileNamesLoadedName = "profile_names_last_load_timestamp_seconds"
+	profileNamesLoadedHelp = "When this gateway last read the operator's profile names file, changed or not, in seconds since the unix epoch, 0 when never; it is re-read every 30 seconds, so a value that stops moving is reads failing and the names last read kept."
+	profileDropsName       = "profile_supervisor_drops_total"
+	profileDropsHelp       = "Five-token supervisor messages this gateway's reads refused as a profile task's terminal; one message read three times counts three."
 
 	// The label names. Every value under them comes from a closed list
 	// below, never from a task, a conversation or an executor's text, so
@@ -91,14 +153,36 @@ const (
 	labelPlatform = "platform"
 	labelRating   = "rating"
 	labelAnswer   = "answer"
+	labelKind     = "kind"
 	labelWindow   = "window"
+	labelMethod   = "method"
+	// The Slack API outcomes: ok (a 2xx), rate_limited (a 429) and error
+	// (any other status, or no response at all). Slack answers most API
+	// errors 200 with ok false; those read ok here, as the call's latency
+	// is what this series is for.
+	slackAPIOK          = "ok"
+	slackAPIRateLimited = "rate_limited"
+	slackAPIError       = "error"
+	// The Chat API outcomes, under the Slack ones' names: ok (the relay
+	// answered 200 with the API's response), rate_limited (the Chat API's 429,
+	// as the relay carries it) and error (any other status, the relay's own
+	// 429 included, or no response at all).
+	gchatCallOK          = "ok"
+	gchatCallRateLimited = "rate_limited"
+	gchatCallError       = "error"
+	// The Teams passthrough's call outcomes: the same three words, spelled
+	// on their own so a change to one backend's cannot move the other's.
+	teamsCallOK          = "ok"
+	teamsCallRateLimited = "rate_limited"
+	teamsCallError       = "error"
 	// The platform label's values: the chat backends, under the names the
 	// operator's activeInterfaces vocabulary and the chat_metrics plugin use
 	// for the ones they share, so one series name reads the same on either
-	// ingress. The doors (inject, a2a, a2a-google) carry programs' turns, not
+	// ingress. The doors (inject, a2a, a2a-google, a2a-entra) carry programs' turns, not
 	// chat, and are not counted.
 	platformGoogleChat = "googlechat"
 	platformSlack      = "slack"
+	platformTeams      = "teams"
 	platformDiscord    = "discord"
 	platformConsole    = "console"
 	// The answer label's values: what the rated message answered with, the
@@ -107,6 +191,11 @@ const (
 	// or the root aged out of its history) is counted as other.
 	answerReply = "reply"
 	answerCard  = "card"
+	// The kind label's values: what the rated post was, an alert (a keyed
+	// home post, whose thread its triage edits) or a report (any other home
+	// post: a scheduled or audit report, a digest).
+	postKindAlert  = "alert"
+	postKindReport = "report"
 	// The window label's values: peopleWindowShort and peopleWindowLong.
 	peopleWindowShortLabel = "7d"
 	peopleWindowLongLabel  = "30d"
@@ -123,6 +212,11 @@ const (
 	gchatPullEvents = "events"
 	gchatPullEmpty  = "empty"
 	gchatPullFailed = "failed"
+	// The Teams queue's pull outcomes, the same three words spelled on
+	// their own.
+	teamsPullEvents = "events"
+	teamsPullEmpty  = "empty"
+	teamsPullFailed = "failed"
 
 	// The chat-message outcomes (spec-a2a-payloads.md, "Chat messages"):
 	// rendered, laid out by the backend; text-only, a backend that renders
@@ -173,21 +267,57 @@ var (
 	}
 	metricsTerminalSources = []TerminalSource{TerminalFromExecutor, TerminalFromSupervisor, TerminalFromGateway, TerminalNeverStarted}
 	metricsGchatOutcomes   = []string{gchatPullEvents, gchatPullEmpty, gchatPullFailed}
+	metricsTeamsOutcomes   = []string{teamsPullEvents, teamsPullEmpty, teamsPullFailed}
 	metricsChatOutcomes    = []string{chatRendered, chatTextOnly, chatRefused, chatInvalid}
-	metricsPlatforms       = []string{platformGoogleChat, platformSlack, platformDiscord, platformConsole}
+	metricsPlatforms       = []string{platformGoogleChat, platformSlack, platformTeams, platformDiscord, platformConsole}
 	metricsRatings         = []string{FeedbackUp, FeedbackDown}
 	metricsAnswers         = []string{answerReply, answerCard}
-	// metricsRatedPlatforms are the backends that draw rating controls, each
-	// given a zero answer_feedback_total series per rating and answer.
-	metricsRatedPlatforms = []string{platformGoogleChat, platformSlack}
+	metricsPostKinds       = []string{postKindAlert, postKindReport}
+	// metricsRatedPlatforms are the backends that draw rating controls on
+	// the posts the agent makes on its own, each given a zero
+	// post_feedback_total series per rating and kind;
+	// metricsAnswerRatedPlatforms are the ones that draw them on an answer,
+	// each given a zero answer_feedback_total series per rating and answer.
+	metricsRatedPlatforms       = []string{platformGoogleChat, platformSlack, platformTeams}
+	metricsAnswerRatedPlatforms = []string{platformGoogleChat, platformSlack, platformTeams}
 	// metricsBackendPlatforms maps each chat backend to its platform label; a
 	// backend outside it is a door and is not counted.
 	metricsBackendPlatforms = map[string]string{
 		gchatBackend:   platformGoogleChat,
 		slackBackend:   platformSlack,
+		teamsBackend:   platformTeams,
 		discordBackend: platformDiscord,
 		consoleBackend: platformConsole,
 	}
+	// metricsSlackAPIMethods are the Slack Web API methods the method label
+	// names; a call to any other (a method added later) is counted as other.
+	// A shortcut's response_url post goes through its own client and is not
+	// timed.
+	metricsSlackAPIMethods = []string{
+		"chat.postMessage", "chat.update", "chat.postEphemeral",
+		"reactions.add", "reactions.remove",
+		"views.publish", "views.open",
+		"users.info", "conversations.info", "conversations.members", "conversations.open",
+		"conversations.replies", "conversations.history",
+		"auth.test", "apps.connections.open", "assistant.threads.setSuggestedPrompts",
+		slackSessionsSetStatusMethod, slackSessionsRenameMethod,
+	}
+	// metricsGchatAPIMethods are the Chat API methods the method label names,
+	// each its resource path and method joined by dots as the Chat API
+	// reference writes it; a call to any other (a method added later) is
+	// counted as other.
+	metricsGchatAPIMethods = []string{
+		"spaces.messages.create", "spaces.messages.patch", "spaces.messages.get",
+		"spaces.members.list", "spaces.findDirectMessage", "spaces.setup",
+	}
+	// metricsSlackIngressBuckets reach from a Socket Mode delivery that is
+	// near instant to one a minute late; metricsSlackAPIBuckets from a fast
+	// Web API call to the client's 30-second bound (slackAPITimeout).
+	metricsSlackIngressBuckets = []float64{0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60}
+	metricsSlackAPIBuckets     = []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30}
+	// metricsGchatAPIBuckets are the Slack API buckets, reaching on to the
+	// relay client's 45-second bound (gchatRelayTimeout).
+	metricsGchatAPIBuckets = []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 45}
 )
 
 // Metrics is the gateway's counters and the private registry that serves
@@ -201,17 +331,140 @@ type Metrics struct {
 	taskTerminals       *prometheus.CounterVec
 	gchatEventsReceived prometheus.Counter
 	gchatPulls          *prometheus.CounterVec
+	gchatAPIDuration    *prometheus.HistogramVec
+	gchatRateLimited    *prometheus.CounterVec
+	teamsEventsReceived prometheus.Counter
+	teamsPulls          *prometheus.CounterVec
+	teamsAPIDuration    *prometheus.HistogramVec
+	teamsRateLimited    *prometheus.CounterVec
+	teamsIngressLag     *prometheus.HistogramVec
 	chatMessages        *prometheus.CounterVec
 	notifyMarksDropped  prometheus.Counter
 	messagesInbound     *prometheus.CounterVec
 	answerFeedback      *prometheus.CounterVec
+	postFeedback        *prometheus.CounterVec
 	sessions            *prometheus.CounterVec
+	slackIngressLag     *prometheus.HistogramVec
+	slackAPIDuration    *prometheus.HistogramVec
+	slackFirstAckSecs   *prometheus.HistogramVec
+	slackRateLimited    *prometheus.CounterVec
 	// processStart is processStartTimeName, set once in NewMetrics and constant
 	// for the life of the process by construction.
 	processStart prometheus.Gauge
 	// peopleSource is the people desk's count, set once the count is on;
 	// unset, the people gauge serves no sample.
 	peopleSource atomic.Pointer[peopleCount]
+	// slack is the Slack adapter's connection, which the slack gauges serve.
+	slack slackConn
+	// profileGate is the profile supervisor gate, which the gate series
+	// serve once SetProfileSupervisorGate has run.
+	profileGate atomic.Pointer[profileGateSource]
+}
+
+// profileGateSource is what the profile supervisor gate series read.
+type profileGateSource struct {
+	gate  lib.ProfileSupervisorGate
+	drops func() int64
+}
+
+// profileGateCollector serves the profile supervisor gate series: nothing
+// until SetProfileSupervisorGate has run.
+type profileGateCollector struct {
+	m           *Metrics
+	cutoff      *prometheus.Desc
+	names       *prometheus.Desc
+	namesLoaded *prometheus.Desc
+	drops       *prometheus.Desc
+}
+
+// Describe sends the gate series' Descs.
+func (c *profileGateCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.cutoff
+	ch <- c.names
+	ch <- c.namesLoaded
+	ch <- c.drops
+}
+
+// Collect emits the cutoff by source, the names' load state and the drops.
+func (c *profileGateCollector) Collect(ch chan<- prometheus.Metric) {
+	src := c.m.profileGate.Load()
+	if src == nil {
+		return
+	}
+	at := 0.0
+	if !src.gate.Cutoff.IsZero() {
+		at = float64(src.gate.Cutoff.UnixNano()) / float64(time.Second)
+	}
+	ch <- prometheus.MustNewConstMetric(c.cutoff, prometheus.GaugeValue, at, src.gate.Source)
+	loaded := 0.0
+	if src.gate.Names.Loaded() {
+		loaded = 1
+	}
+	ch <- prometheus.MustNewConstMetric(c.names, prometheus.GaugeValue, loaded)
+	loadedAt := 0.0
+	if at := src.gate.Names.LoadedAt(); !at.IsZero() {
+		loadedAt = float64(at.UnixNano()) / float64(time.Second)
+	}
+	ch <- prometheus.MustNewConstMetric(c.namesLoaded, prometheus.GaugeValue, loadedAt)
+	var drops int64
+	if src.drops != nil {
+		drops = src.drops()
+	}
+	ch <- prometheus.MustNewConstMetric(c.drops, prometheus.CounterValue, float64(drops))
+}
+
+// SetProfileSupervisorGate makes gate, and drops (the client's
+// ProfileSupervisorDrops), the gate series' source.
+func (m *Metrics) SetProfileSupervisorGate(gate lib.ProfileSupervisorGate, drops func() int64) {
+	if m == nil {
+		return
+	}
+	m.profileGate.Store(&profileGateSource{gate: gate, drops: drops})
+}
+
+// slackConn is the Slack adapter's Socket Mode connection as the adapter last
+// reported it, under mu. armed is set while a Slack adapter runs; up is
+// whether its socket is connected; lastEvent is when the last event arrived,
+// zero before the first.
+type slackConn struct {
+	mu        sync.Mutex
+	armed     bool
+	up        bool
+	lastEvent time.Time
+}
+
+// slackCollector serves slackConnectedName and slackLastEventName from the
+// Metrics' slackConn: nothing until a Slack adapter runs.
+type slackCollector struct {
+	m         *Metrics
+	connected *prometheus.Desc
+	lastEvent *prometheus.Desc
+}
+
+// Describe sends the two Slack gauges' Descs.
+func (c *slackCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.connected
+	ch <- c.lastEvent
+}
+
+// Collect emits the connection gauge while a Slack adapter runs, and the last
+// event's time once one has arrived.
+func (c *slackCollector) Collect(ch chan<- prometheus.Metric) {
+	sc := &c.m.slack
+	sc.mu.Lock()
+	armed, up, last := sc.armed, sc.up, sc.lastEvent
+	sc.mu.Unlock()
+	if !armed {
+		return
+	}
+	connected := 0.0
+	if up {
+		connected = 1
+	}
+	ch <- prometheus.MustNewConstMetric(c.connected, prometheus.GaugeValue, connected)
+	if !last.IsZero() {
+		ch <- prometheus.MustNewConstMetric(c.lastEvent, prometheus.GaugeValue, float64(last.UnixNano())/float64(time.Second))
+	}
 }
 
 // peopleCount reports the distinct people seen in the short and long windows,
@@ -266,6 +519,51 @@ func NewMetrics() *Metrics {
 			Name:      gchatPullsName,
 			Help:      "Pulls of the Google Chat relay, by outcome: events (one arrived), empty (none did), failed (the relay refused or did not answer, or the pull was never made or could not be read).",
 		}, []string{labelOutcome}),
+		gchatAPIDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      gchatAPIDurationName,
+			Help:      "Seconds each Google Chat API call the Google Chat adapter made through the credential broker's relay took, by method (spaces.messages.create, spaces.messages.patch, spaces.members.list, ..., other) and outcome (ok, the relay returned the API's response; rate_limited, a 429 from the Chat API; error, any other status or no response).",
+			Buckets:   metricsGchatAPIBuckets,
+		}, []string{labelMethod, labelOutcome}),
+		gchatRateLimited: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      gchatRateLimitedName,
+			Help:      "Google Chat API calls answered 429 (rate limited), by the Chat API as the relay carries its status, by method (spaces.messages.create, spaces.messages.patch, spaces.members.list, ..., other).",
+		}, []string{labelMethod}),
+		teamsEventsReceived: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      teamsEventsReceivedName,
+			Help:      "Microsoft Teams activities the gateway pulled from the credential broker's Teams queue, before parsing or classification.",
+		}),
+		teamsPulls: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      teamsPullsName,
+			Help:      "Pulls of the credential broker's Teams queue, by outcome: events (one arrived), empty (none did), failed (the broker refused or did not answer, or the pull could not be read).",
+		}, []string{labelOutcome}),
+		teamsAPIDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      teamsAPIDurationName,
+			Help:      "Seconds each Bot Framework call the Teams adapter made through the credential broker's passthrough took, by method (conversations.activities.create, conversations.activities.update, conversations.activities.reactions.add, conversations.activities.reactions.remove, conversations.create, conversations.members.list, other) and outcome (ok, the broker returned Microsoft's response; rate_limited, a 429 from Microsoft; error, any other status or no response).",
+			Buckets:   metricsGchatAPIBuckets,
+		}, []string{labelMethod, labelOutcome}),
+		teamsRateLimited: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      teamsRateLimitedName,
+			Help:      "Bot Framework calls Microsoft answered 429 (rate limited), as the credential broker carries its status, by method (conversations.activities.create, conversations.activities.update, conversations.activities.reactions.add, conversations.activities.reactions.remove, conversations.create, conversations.members.list, other).",
+		}, []string{labelMethod}),
+		teamsIngressLag: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      teamsIngressLagName,
+			Help:      "Seconds from a Teams activity's own timestamp to the gateway's receipt of it, for an activity it takes as a turn: Microsoft's delivery, the receiver in front of the broker and the broker's queue together; a negative lag (clock skew) is observed as 0 and an activity with no readable timestamp is not observed. No sample until the first.",
+			Buckets:   metricsSlackIngressBuckets,
+		}, []string{}),
 		chatMessages: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: metricsNamespace,
 			Subsystem: metricsSubsystem,
@@ -282,20 +580,55 @@ func NewMetrics() *Metrics {
 			Namespace: metricsNamespace,
 			Subsystem: metricsSubsystem,
 			Name:      messagesInboundName,
-			Help:      "Chat messages the gateway accepted as turns, by platform (googlechat, slack, discord, console, other), counted before the sender is verified; a door's turns are not chat and are not counted.",
+			Help:      "Chat messages the gateway accepted as turns, by platform (googlechat, slack, teams, discord, console, other), counted before the sender is verified; a door's turns are not chat and are not counted.",
 		}, []string{labelPlatform}),
 		answerFeedback: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: metricsNamespace,
 			Subsystem: metricsSubsystem,
 			Name:      answerFeedbackName,
-			Help:      "Ratings verified chat users gave the gateway's answers, by platform (googlechat, slack, discord, console, other), rating (up, down, other) and answer (reply, the chain's own; card, a card's report that settled the ask; other, no session record names the rated task); counted once per rating change, so a repeated rating and one the gateway did not keep are not counted.",
+			Help:      "Ratings verified chat users gave the gateway's answers, by platform (googlechat, slack, teams, discord, console, other), rating (up, down, other) and answer (reply, the chain's own; card, a card's report that settled the ask; other, no session record names the rated task); counted once per rating change, so a repeated rating and one the gateway did not keep are not counted.",
 		}, []string{labelPlatform, labelRating, labelAnswer}),
+		postFeedback: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      postFeedbackName,
+			Help:      "Ratings verified chat users gave the posts the agent made on its own, by platform (googlechat, slack, teams, discord, console, other), rating (up, down, other) and kind (alert, a keyed home post its triage edits; report, any other home post; other); counted once per rating change, apart from answer_feedback_total.",
+		}, []string{labelPlatform, labelRating, labelKind}),
 		sessions: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: metricsNamespace,
 			Subsystem: metricsSubsystem,
 			Name:      sessionsName,
-			Help:      "Conversations the gateway minted a session for, by the platform of the first message (googlechat, slack, discord, console, other); a conversation is counted once, and a door's are not chat and are not counted.",
+			Help:      "Conversations the gateway minted a session for, by the platform of the first message (googlechat, slack, teams, discord, console, other); a conversation is counted once, and a door's are not chat and are not counted.",
 		}, []string{labelPlatform}),
+		slackIngressLag: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      slackIngressLagName,
+			Help:      "Seconds from a Slack message's event_ts, or a click's action_ts, to the gateway receiving it over Socket Mode; a negative lag (clock skew) is observed as 0. No sample until the first.",
+			Buckets:   metricsSlackIngressBuckets,
+			// No labels; a vec so the series appears with the first
+			// observation, and a gateway on another backend serves none.
+		}, nil),
+		slackAPIDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      slackAPIDurationName,
+			Help:      "Seconds each Slack Web API call the Slack adapter made took, by method (chat.postMessage, chat.update, reactions.add, ..., other) and outcome (ok, a 2xx including Slack's ok:false answers; rate_limited, a 429; error, any other status or no response).",
+			Buckets:   metricsSlackAPIBuckets,
+		}, []string{labelMethod, labelOutcome}),
+		slackFirstAckSecs: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      slackFirstAckName,
+			Help:      "Seconds from the Slack adapter receiving an ask to its arrival reaction landing (the reactions call succeeded); a click, an answer or a steer draws none, and a refused reaction is not counted. No sample until the first.",
+			Buckets:   metricsSlackIngressBuckets,
+		}, nil),
+		slackRateLimited: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      slackRateLimitedName,
+			Help:      "Slack Web API calls Slack answered 429 (rate limited), by method (chat.postMessage, chat.update, reactions.add, ..., other).",
+		}, []string{labelMethod}),
 		processStart: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: processStartTimeName,
 			Help: "Start time of the process since unix epoch in seconds, captured once at start.",
@@ -306,7 +639,19 @@ func NewMetrics() *Metrics {
 		m:    m,
 		desc: prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, metricsSubsystem, peopleSeenName), peopleSeenHelp, []string{labelWindow}, nil),
 	}
-	m.registry.MustRegister(m.taskTerminals, m.gchatEventsReceived, m.gchatPulls, m.chatMessages, m.notifyMarksDropped, m.messagesInbound, m.answerFeedback, m.sessions, m.processStart, people)
+	slackGauges := &slackCollector{
+		m:         m,
+		connected: prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, metricsSubsystem, slackConnectedName), slackConnectedHelp, nil, nil),
+		lastEvent: prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, metricsSubsystem, slackLastEventName), slackLastEventHelp, nil, nil),
+	}
+	gate := &profileGateCollector{
+		m:           m,
+		cutoff:      prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, metricsSubsystem, profileCutoffName), profileCutoffHelp, []string{labelSource}, nil),
+		names:       prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, metricsSubsystem, profileNamesName), profileNamesHelp, nil, nil),
+		namesLoaded: prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, metricsSubsystem, profileNamesLoadedName), profileNamesLoadedHelp, nil, nil),
+		drops:       prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, metricsSubsystem, profileDropsName), profileDropsHelp, nil, nil),
+	}
+	m.registry.MustRegister(m.taskTerminals, m.gchatEventsReceived, m.gchatPulls, m.gchatAPIDuration, m.gchatRateLimited, m.teamsEventsReceived, m.teamsPulls, m.teamsAPIDuration, m.teamsRateLimited, m.teamsIngressLag, m.chatMessages, m.notifyMarksDropped, m.messagesInbound, m.answerFeedback, m.postFeedback, m.sessions, m.slackIngressLag, m.slackAPIDuration, m.slackFirstAckSecs, m.slackRateLimited, m.processStart, people, slackGauges, gate)
 	for _, outcome := range metricsChatOutcomes {
 		m.chatMessages.WithLabelValues(outcome)
 	}
@@ -322,10 +667,20 @@ func NewMetrics() *Metrics {
 	for _, outcome := range metricsGchatOutcomes {
 		m.gchatPulls.WithLabelValues(outcome)
 	}
-	for _, platform := range metricsRatedPlatforms {
+	for _, outcome := range metricsTeamsOutcomes {
+		m.teamsPulls.WithLabelValues(outcome)
+	}
+	for _, platform := range metricsAnswerRatedPlatforms {
 		for _, rating := range metricsRatings {
 			for _, answer := range metricsAnswers {
 				m.answerFeedback.WithLabelValues(platform, rating, answer)
+			}
+		}
+	}
+	for _, platform := range metricsRatedPlatforms {
+		for _, rating := range metricsRatings {
+			for _, kind := range metricsPostKinds {
+				m.postFeedback.WithLabelValues(platform, rating, kind)
 			}
 		}
 	}
@@ -338,6 +693,50 @@ func (m *Metrics) setPeopleSource(fn peopleCount) {
 		return
 	}
 	m.peopleSource.Store(&fn)
+}
+
+// slackDown records the Slack connection as down: the adapter has started and
+// not yet connected, Socket Mode is reconnecting, or the adapter's Run failed.
+func (m *Metrics) slackDown() {
+	m.slackSet(true, false)
+}
+
+// slackUp records the Slack connection as up.
+func (m *Metrics) slackUp() {
+	m.slackSet(true, true)
+}
+
+// slackStopped disarms the Slack gauges: the adapter's Run ended because its
+// context did, a replica that lost the lease or a gateway shutting down, so
+// the replica holds no socket and is not the one to report it. The next Run
+// arms them again from down.
+func (m *Metrics) slackStopped() {
+	if m == nil {
+		return
+	}
+	m.slack.mu.Lock()
+	defer m.slack.mu.Unlock()
+	m.slack.armed, m.slack.up, m.slack.lastEvent = false, false, time.Time{}
+}
+
+// slackSet records whether a Slack adapter runs and whether its socket is up.
+func (m *Metrics) slackSet(armed, up bool) {
+	if m == nil {
+		return
+	}
+	m.slack.mu.Lock()
+	defer m.slack.mu.Unlock()
+	m.slack.armed, m.slack.up = armed, up
+}
+
+// slackEvent records an event or an interactive payload received from Slack.
+func (m *Metrics) slackEvent(now time.Time) {
+	if m == nil {
+		return
+	}
+	m.slack.mu.Lock()
+	defer m.slack.mu.Unlock()
+	m.slack.lastEvent = now
 }
 
 // Handler serves the registry in the Prometheus text format.
@@ -367,6 +766,18 @@ func (m *Metrics) gchatPull(outcome string) {
 		m.gchatEventsReceived.Inc()
 	}
 	m.gchatPulls.WithLabelValues(outcome).Inc()
+}
+
+// teamsPull counts one pull of the broker's Teams queue under its outcome,
+// and the activity it carried when it carried one.
+func (m *Metrics) teamsPull(outcome string) {
+	if m == nil {
+		return
+	}
+	if outcome == teamsPullEvents {
+		m.teamsEventsReceived.Inc()
+	}
+	m.teamsPulls.WithLabelValues(outcome).Inc()
 }
 
 // chatMessage counts one chat message under its outcome, one of
@@ -415,7 +826,7 @@ func metricsPlatformLabel(backend string) (string, bool) {
 		return platform, true
 	}
 	switch backend {
-	case injectBackend, a2aBackend, a2aGoogleBackend:
+	case injectBackend, a2aBackend, a2aGoogleBackend, a2aEntraBackend:
 		return "", false
 	}
 	return metricsLabelOther, true
@@ -555,4 +966,23 @@ func (m *Metrics) answerRated(platform, rating, answer string) {
 		answer = metricsLabelOther
 	}
 	m.answerFeedback.WithLabelValues(platform, rating, answer).Inc()
+}
+
+// postRated counts one rating of a post the agent made on its own. Every
+// label comes from a closed list: a platform, rating or kind outside them is
+// counted as other.
+func (m *Metrics) postRated(platform, rating, kind string) {
+	if m == nil {
+		return
+	}
+	if !slices.Contains(metricsPlatforms, platform) {
+		platform = metricsLabelOther
+	}
+	if !slices.Contains(metricsRatings, rating) {
+		rating = metricsLabelOther
+	}
+	if !slices.Contains(metricsPostKinds, kind) {
+		kind = metricsLabelOther
+	}
+	m.postFeedback.WithLabelValues(platform, rating, kind).Inc()
 }
