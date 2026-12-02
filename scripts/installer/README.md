@@ -512,7 +512,7 @@ when Terraform plans (the `kube-agents-scope-resolver` module), with the same re
 makes each run (the Compute API for a host's service projects, the Monitoring API for a scope's
 monitored projects, Resource Manager to name each of those by ID) made with the google provider's
 own token, and the IAM module binds the read roles in each and in the scoping project, and
-`roles/compute.viewer` alone in a host not otherwise in scope, which the reconcile's lookups read. A
+`roles/compute.viewer` alone in a host not otherwise in scope, which the reconcile's lookups and the networking audit's Compute reads use. A
 read that identity cannot make fails
 the plan, before anything is applied, naming the selector, the status and the API's message: it
 needs `compute.projects.get` on a host, to read the Metrics Scope in its scoping project with the

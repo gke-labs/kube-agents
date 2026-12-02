@@ -19,6 +19,7 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
 )
 
@@ -68,6 +69,10 @@ type injectRig struct {
 	bus     *lib.Client
 	url     string
 	base    string
+	// stop ends the gateway's Run, and ran is closed once it has returned,
+	// for a test that hands the door to a fresh gateway (handOverInject).
+	stop func()
+	ran  chan struct{}
 }
 
 // startInjectRig assembles a gateway on an embedded server with the inject
@@ -88,9 +93,19 @@ func startInjectRigWith(t *testing.T, tweak func(*Config)) *injectRig {
 // spawn when it is not nil, for the door's turns on the session route.
 func startInjectRigSpawning(t *testing.T, tweak func(*Config), spawn *fakeSpawner) *injectRig {
 	t.Helper()
-	s := startServer(t)
-	url := s.ClientURL()
-	provision(t, url)
+	return startInjectRigOn(t, "", tweak, spawn)
+}
+
+// startInjectRigOn is startInjectRigSpawning on the server at url, or on a
+// fresh one when url is "": a second gateway on the first one's bus is how a
+// test hands the door over (handOverInject).
+func startInjectRigOn(t *testing.T, url string, tweak func(*Config), spawn *fakeSpawner) *injectRig {
+	t.Helper()
+	if url == "" {
+		s := startServer(t)
+		url = s.ClientURL()
+		provision(t, url)
+	}
 
 	// The door's own map, keys prefixed: the lookup is
 	// injectPrincipalPrefix + author, so an unprefixed entry is unreachable
@@ -154,7 +169,11 @@ func startInjectRigSpawning(t *testing.T, tweak func(*Config), spawn *fakeSpawne
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	go func() { _ = g.Run(ctx) }()
+	ran := make(chan struct{})
+	go func() {
+		defer close(ran)
+		_ = g.Run(ctx)
+	}()
 
 	rig := &injectRig{
 		g:       g,
@@ -162,6 +181,8 @@ func startInjectRigSpawning(t *testing.T, tweak func(*Config), spawn *fakeSpawne
 		bus:     bus,
 		url:     url,
 		base:    "http://" + ln.Addr().String(),
+		stop:    cancel,
+		ran:     ran,
 	}
 	// The listener is bound already, so the only race is Run installing the
 	// handler; a POST before that is refused with 503 by design.
@@ -671,9 +692,18 @@ func TestInjectEntriesArePollableWithoutGapsOrRepeats(t *testing.T) {
 	if len(seqs) == 0 {
 		t.Fatal("the conversation is empty")
 	}
+	// Dense from the door's serving base, not from 1: a conversation minted
+	// while the door serves starts at its serving start in milliseconds
+	// (InjectEntry.Seq, #7456).
+	r.adapter.mu.Lock()
+	base := r.adapter.seqBase
+	r.adapter.mu.Unlock()
+	if base < 2 {
+		t.Fatalf("the serving door's sequence base is %d, want its serving start in milliseconds", base)
+	}
 	for i, seq := range seqs {
-		if seq != i+1 {
-			t.Fatalf("sequence %d of the poll is %d; the numbering must be dense and start at 1: %v", i, seq, seqs)
+		if seq != base+i {
+			t.Fatalf("sequence %d of the poll is %d; the numbering must be dense from the serving base %d: %v", i, seq, base, seqs)
 		}
 	}
 }
@@ -3572,8 +3602,8 @@ func TestInjectACancelIsHandedOverAfterItsClientLeft(t *testing.T) {
 func TestInjectEvictionDropsEveryAuthorsMappingToTheConversation(t *testing.T) {
 	f := startFakeDoor(t, func(InboundMessage) {})
 	const key = injectKeyPrefix + "two-authors"
-	f.door.noteRequester(key, "author-a")
-	f.door.noteRequester(key, "author-b")
+	f.door.noteRequester(key, "author-a", false)
+	f.door.noteRequester(key, "author-b", false)
 	f.evictEverything(t, "two-authors")
 	f.door.mu.Lock()
 	defer f.door.mu.Unlock()
@@ -3598,7 +3628,7 @@ func TestInjectDirectOfIsCappedAcrossDistinctAuthors(t *testing.T) {
 	const key = injectKeyPrefix + "many-authors"
 	const over = 3
 	for i := range injectMaxDirectAuthors + over {
-		f.door.noteRequester(key, fmt.Sprintf("author-%d", i))
+		f.door.noteRequester(key, fmt.Sprintf("author-%d", i), false)
 	}
 	f.door.mu.Lock()
 	defer f.door.mu.Unlock()
@@ -3627,16 +3657,15 @@ func TestInjectAReMintedConversationContinuesItsSequence(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, last, _ := f.door.snapshot(key, 0, ""); last != 2 {
-		t.Fatalf("lastSeq before the eviction = %d, want 2", last)
-	}
+	_, before, _ := f.door.snapshot(key, 0, "")
 	f.evictEverything(t, "long-runner")
 	if _, err := f.door.Post(key, "the answer"); err != nil {
 		t.Fatal(err)
 	}
-	entries, last, _ := f.door.snapshot(key, 2, "")
-	if len(entries) != 1 || entries[0].Seq != 3 || last != 3 {
-		t.Fatalf("after the eviction a poller at after=2 sees entries=%+v lastSeq=%d; want the one new post at seq 3", entries, last)
+	entries, last, _ := f.door.snapshot(key, before, "")
+	if len(entries) != 1 || entries[0].Seq != before+1 || last != before+1 {
+		t.Fatalf("after the eviction a poller at after=%d sees entries=%+v lastSeq=%d; want the one new post at seq %d",
+			before, entries, last, before+1)
 	}
 }
 
@@ -3986,5 +4015,147 @@ func TestInjectProbeCarriesTheRouteAndTheSessionPod(t *testing.T) {
 				t.Errorf("sessionPod = %s (present %v), want %s", got, ok, tc.wantPod)
 			}
 		})
+	}
+}
+
+// A result laid out with a chat message is recorded as a chat entry, its
+// text whole beside it, just ahead of the text post that is the reply, which
+// is unchanged; a result without one records none.
+func TestInjectRecordsAResultsChatMessageAheadOfItsText(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	answer := "The fleet is fine. All 12 clusters are on the stable channel."
+	part, err := chatmsg.Part(chatmsg.Result, chatmsg.Message{
+		Schema:   chatmsg.Schema,
+		Headline: "The fleet is fine.",
+		Detail:   "All 12 clusters are on the stable channel.",
+		Choices:  []chatmsg.Choice{{Text: "check the node pools", Next: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		key   string
+		parts []lib.Part
+		chat  bool
+	}{
+		{"case-chat", []lib.Part{{Kind: "text", Text: answer}, part}, true},
+		{"case-plain", []lib.Part{{Kind: "text", Text: answer}}, false},
+	} {
+		r := startInjectRig(t)
+		reply := r.inject(t, c.key, injectTestAuthor, "is the fleet fine")
+		origin := r.awaitTask(t, "platform")
+		exec := r.execFor(t, origin, "platform")
+		if err := exec.PublishStatus(ctx, lib.StateWorking, false); err != nil {
+			t.Fatal(err)
+		}
+		// The result as one chunk, marked last: a chat message rides only a
+		// result's last chunk.
+		payload, err := json.Marshal(lib.ArtifactUpdate{TaskID: origin.TaskID, ContextID: origin.ContextID,
+			Artifact:  lib.Artifact{ArtifactID: "artifact-" + origin.TaskID, Name: lib.ArtifactResult, Parts: c.parts},
+			LastChunk: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, err := lib.NewArtifactUpdateEnvelope(lib.Party{Session: "platform", AgentType: "test-executor"},
+			origin.TaskID, origin.ContextID, origin.CorrelationID, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.bus.Publish(ctx, lib.TaskEventsSubject("platform", origin.TaskID), env); err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.PublishStatus(ctx, lib.StateCompleted, true); err != nil {
+			t.Fatal(err)
+		}
+		var entries []InjectEntry
+		after, terminal := 0, ""
+		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline) && terminal == ""; {
+			page := r.conversation(t, reply.Conversation, after, reply.TaskID, injectTestWait)
+			entries = append(entries, page.Entries...)
+			after, terminal = page.LastSeq, page.Terminal
+		}
+		if terminal != string(lib.StateCompleted) {
+			t.Fatalf("%s: terminal = %q, want completed", c.key, terminal)
+		}
+		posts := entryTexts(entries, InjectEntryPost)
+		if len(posts) == 0 || posts[len(posts)-1] != answer {
+			t.Fatalf("%s: the reply is not the text post it always was: %v", c.key, posts)
+		}
+		var chats []InjectEntry
+		for _, e := range entries {
+			if e.Kind == InjectEntryChat {
+				chats = append(chats, e)
+			}
+		}
+		if !c.chat {
+			if len(chats) != 0 {
+				t.Fatalf("%s: a result with no chat message recorded %d chat entries", c.key, len(chats))
+			}
+			continue
+		}
+		if len(chats) != 1 {
+			t.Fatalf("%s: chat entries = %d, want 1", c.key, len(chats))
+		}
+		got := chats[0]
+		if got.AnswerTo != reply.TaskID {
+			t.Fatalf("%s: chat entry answerTo = %q, want the submitted task %q: it lays out the chain's final answer", c.key, got.AnswerTo, reply.TaskID)
+		}
+		if got.Text != answer || got.Chat == nil || got.Chat.Headline != "The fleet is fine." ||
+			len(got.Chat.Choices) != 1 || !got.Chat.Choices[0].Next {
+			t.Fatalf("%s: chat entry = %+v (chat %+v)", c.key, got, got.Chat)
+		}
+		var answerSeq int
+		for _, e := range entries {
+			if e.Kind == InjectEntryPost && e.Text == answer {
+				answerSeq = e.Seq
+			}
+		}
+		if got.Seq >= answerSeq {
+			t.Fatalf("%s: the chat entry (seq %d) does not come ahead of its text post (seq %d)", c.key, got.Seq, answerSeq)
+		}
+	}
+}
+
+// A notice's chat message is recorded untagged: it is no chain's final
+// answer, so a reader grading the answer's layout passes over it.
+func TestInjectANoticesChatEntryIsNotTaggedAsTheAnswer(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	r := startInjectRig(t)
+	reply := r.inject(t, "case-notice", injectTestAuthor, "is the fleet fine")
+	origin := r.awaitTask(t, "platform")
+	exec := r.execFor(t, origin, "platform")
+	if err := exec.PublishStatus(ctx, lib.StateWorking, false); err != nil {
+		t.Fatal(err)
+	}
+	notice, err := chatmsg.Parts(chatmsg.Notice, "Heads up: one cluster is still upgrading.", chatmsg.Message{Schema: chatmsg.Schema, Headline: "Heads up: one cluster is still upgrading."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.PublishArtifact(ctx, lib.Artifact{Name: lib.ArtifactNotice, Parts: notice}); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.PublishArtifact(ctx, lib.Artifact{Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: "the fleet is fine"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.PublishStatus(ctx, lib.StateCompleted, true); err != nil {
+		t.Fatal(err)
+	}
+	var entries []InjectEntry
+	after, terminal := 0, ""
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline) && terminal == ""; {
+		page := r.conversation(t, reply.Conversation, after, reply.TaskID, injectTestWait)
+		entries = append(entries, page.Entries...)
+		after, terminal = page.LastSeq, page.Terminal
+	}
+	var chats []InjectEntry
+	for _, e := range entries {
+		if e.Kind == InjectEntryChat {
+			chats = append(chats, e)
+		}
+	}
+	if len(chats) != 1 || chats[0].Chat == nil || chats[0].AnswerTo != "" {
+		t.Fatalf("chat entries %+v, want the notice's alone, untagged", chats)
 	}
 }

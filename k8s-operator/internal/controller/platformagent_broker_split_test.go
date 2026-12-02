@@ -122,6 +122,8 @@ func hasVolume(volumes []corev1.Volume, name string) bool {
 // rests on: nothing in the gateway Pod mints a credential, and nothing in it
 // holds the configuration that would let it.
 func TestTheBrokerIsNotInTheAgentPod(t *testing.T) {
+	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	agent := brokerPodAgent()
 	pod := buildPodTemplateSpec(agent, "c", "f", "s", "p", nil, renderOptions{})
 
@@ -384,6 +386,8 @@ func TestTheBrokerServiceAddressesTheBrokerPod(t *testing.T) {
 // time, which is why this checks the URL the agent is actually given rather
 // than a port somebody remembered to write down.
 func TestTheGatewayMayReachTheRelayItIsPointedAt(t *testing.T) {
+	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	// Teams is the one chat relay Hermes still polls: the A2A gateway holds
 	// Chat and Slack, so their relay URLs are not rendered.
 	agent := brokerPodAgentWithTeams()

@@ -106,6 +106,13 @@
                 }
               },
               {
+                "name": "gitops-state",
+                "configMap": {
+                  "name": "test-agent-gitops-state",
+                  "optional": true
+                }
+              },
+              {
                 "name": "persona",
                 "image": {
                   "reference": "registry.example/persona-cluster:1",
@@ -205,6 +212,10 @@
                     "value": "/var/run/kube-agents/task-token/token"
                   },
                   {
+                    "name": "FLEET_AUDIT_REPORT_STORE",
+                    "value": "broker"
+                  },
+                  {
                     "name": "A2A_MODEL",
                     "value": "model-default"
                   },
@@ -264,6 +275,11 @@
                     "name": "a2a-nats-ca",
                     "readOnly": true,
                     "mountPath": "/etc/a2a-nats-ca"
+                  },
+                  {
+                    "name": "gitops-state",
+                    "readOnly": true,
+                    "mountPath": "/etc/gitops"
                   },
                   {
                     "name": "persona",
@@ -408,6 +424,13 @@
             }
           },
           {
+            "name": "gitops-state",
+            "configMap": {
+              "name": "test-agent-gitops-state",
+              "optional": true
+            }
+          },
+          {
             "name": "persona",
             "image": {
               "reference": "registry.example/persona-cluster:1",
@@ -507,6 +530,10 @@
                 "value": "/var/run/kube-agents/task-token/token"
               },
               {
+                "name": "FLEET_AUDIT_REPORT_STORE",
+                "value": "broker"
+              },
+              {
                 "name": "A2A_MODEL",
                 "value": "model-default"
               },
@@ -570,6 +597,11 @@
                 "name": "a2a-nats-ca",
                 "readOnly": true,
                 "mountPath": "/etc/a2a-nats-ca"
+              },
+              {
+                "name": "gitops-state",
+                "readOnly": true,
+                "mountPath": "/etc/gitops"
               },
               {
                 "name": "persona",
@@ -744,6 +776,13 @@
                 }
               },
               {
+                "name": "gitops-state",
+                "configMap": {
+                  "name": "test-agent-gitops-state",
+                  "optional": true
+                }
+              },
+              {
                 "name": "persona",
                 "image": {
                   "reference": "registry.example/persona-cluster:1",
@@ -843,6 +882,10 @@
                     "value": "/var/run/kube-agents/task-token/token"
                   },
                   {
+                    "name": "FLEET_AUDIT_REPORT_STORE",
+                    "value": "broker"
+                  },
+                  {
                     "name": "A2A_PROFILE_RESET_PATHS",
                     "value": "/scratch:/home/node:/tmp:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
                   }
@@ -894,6 +937,11 @@
                     "name": "a2a-nats-ca",
                     "readOnly": true,
                     "mountPath": "/etc/a2a-nats-ca"
+                  },
+                  {
+                    "name": "gitops-state",
+                    "readOnly": true,
+                    "mountPath": "/etc/gitops"
                   },
                   {
                     "name": "persona",
@@ -1038,6 +1086,13 @@
             }
           },
           {
+            "name": "gitops-state",
+            "configMap": {
+              "name": "test-agent-gitops-state",
+              "optional": true
+            }
+          },
+          {
             "name": "persona",
             "image": {
               "reference": "registry.example/persona-cluster:1",
@@ -1137,6 +1192,10 @@
                 "value": "/var/run/kube-agents/task-token/token"
               },
               {
+                "name": "FLEET_AUDIT_REPORT_STORE",
+                "value": "broker"
+              },
+              {
                 "name": "PROFILE_WORKER_ONE_SHOT",
                 "value": "1"
               },
@@ -1192,6 +1251,11 @@
                 "name": "a2a-nats-ca",
                 "readOnly": true,
                 "mountPath": "/etc/a2a-nats-ca"
+              },
+              {
+                "name": "gitops-state",
+                "readOnly": true,
+                "mountPath": "/etc/gitops"
               },
               {
                 "name": "persona",
@@ -1366,6 +1430,13 @@
                 }
               },
               {
+                "name": "gitops-state",
+                "configMap": {
+                  "name": "test-agent-gitops-state",
+                  "optional": true
+                }
+              },
+              {
                 "name": "persona",
                 "image": {
                   "reference": "registry.example/persona-cluster:1",
@@ -1472,6 +1543,10 @@
                     "value": "/var/run/kube-agents/task-token/token"
                   },
                   {
+                    "name": "FLEET_AUDIT_REPORT_STORE",
+                    "value": "broker"
+                  },
+                  {
                     "name": "A2A_MODEL",
                     "value": "model-default"
                   },
@@ -1535,6 +1610,11 @@
                     "name": "a2a-nats-ca",
                     "readOnly": true,
                     "mountPath": "/etc/a2a-nats-ca"
+                  },
+                  {
+                    "name": "gitops-state",
+                    "readOnly": true,
+                    "mountPath": "/etc/gitops"
                   },
                   {
                     "name": "persona",
@@ -1685,6 +1765,13 @@
             }
           },
           {
+            "name": "gitops-state",
+            "configMap": {
+              "name": "test-agent-gitops-state",
+              "optional": true
+            }
+          },
+          {
             "name": "persona",
             "image": {
               "reference": "registry.example/persona-cluster:1",
@@ -1791,6 +1878,10 @@
                 "value": "/var/run/kube-agents/task-token/token"
               },
               {
+                "name": "FLEET_AUDIT_REPORT_STORE",
+                "value": "broker"
+              },
+              {
                 "name": "A2A_MODEL",
                 "value": "model-default"
               },
@@ -1858,6 +1949,11 @@
                 "name": "a2a-nats-ca",
                 "readOnly": true,
                 "mountPath": "/etc/a2a-nats-ca"
+              },
+              {
+                "name": "gitops-state",
+                "readOnly": true,
+                "mountPath": "/etc/gitops"
               },
               {
                 "name": "persona",

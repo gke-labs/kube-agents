@@ -19,7 +19,7 @@ from eval_dashboard import post_health
 from eval_dashboard import weekly_chat as wc
 
 SPACE = "spaces/AAAAtestspace"
-TOKEN = "ya29.weekly-token-value"
+TOKEN = "test-weekly-token-value"
 ENV = {post_health.SPACE_ENV: SPACE, post_health.TOKEN_ENV: TOKEN}
 WEEK_END = "2026-10-25"
 TEXT = "*kube-agents weekly health · Oct 19–25*\n83% of nightly test runs passed (767 of 924) across 103 scenarios."
@@ -44,6 +44,7 @@ class FakeOpener:
     def __init__(self, fail=False, refuse_cards=False):
         self.texts = []
         self.bodies = []
+        self.urls = []
         self.fail = fail
         self.refuse_cards = refuse_cards
 
@@ -53,6 +54,7 @@ class FakeOpener:
         body = json.loads(request.data.decode("utf-8"))
         if self.refuse_cards and "cardsV2" in body:
             raise urllib.error.HTTPError(request.full_url, 400, "bad card", {}, None)
+        self.urls.append(request.full_url)
         self.bodies.append(body)
         self.texts.append(body.get("text", body.get("fallbackText")))
         return FakeResponse()
@@ -271,6 +273,34 @@ class GsState(Base):
             self.assertEqual(self.tick(now, state=GS_STATE, runner=gs), 0)
         self.assertEqual(self.opener.texts, [TEXT])
         self.assertEqual(json.loads(gs.content)["week_end"], WEEK_END)
+
+
+class WeeklyChannel(Base):
+    """WEEKLY_HEALTH_CHAT_SPACE overrides CI_HEALTH_CHAT_SPACE for the weekly
+    summary and falls back to it when unset or empty."""
+
+    def test_weekly_space_overrides_ci_health_space(self):
+        env = {**ENV, wc.SPACE_ENV: "spaces/AAAAweeklyspace"}
+        self.assertEqual(self.tick(DUE, env=env), 0)
+        self.assertEqual(self.opener.urls, [f"{post_health.CHAT_API_ROOT}/spaces/AAAAweeklyspace/messages"])
+
+    def test_bare_weekly_space_id_gets_spaces_prefix(self):
+        env = {**ENV, wc.SPACE_ENV: "AAAAweeklyspace"}
+        self.assertEqual(self.tick(DUE, env=env), 0)
+        self.assertEqual(self.opener.urls, [f"{post_health.CHAT_API_ROOT}/spaces/AAAAweeklyspace/messages"])
+
+    def test_empty_weekly_space_falls_back_to_ci_health_space(self):
+        env = {**ENV, wc.SPACE_ENV: "   "}
+        self.assertEqual(self.tick(DUE, env=env), 0)
+        self.assertEqual(self.opener.urls, [f"{post_health.CHAT_API_ROOT}/{SPACE}/messages"])
+
+    def test_weekly_space_without_token_does_not_fall_back_to_ci_health_webhook(self):
+        env = {wc.SPACE_ENV: "spaces/AAAAweeklyspace", post_health.WEBHOOK_ENV: "https://chat.example/webhook"}
+        self.assertEqual(self.tick(DUE, env=env), 0)
+        self.assertEqual(self.opener.urls, [])
+        self.assertIn("not configured", self.log)
+        self.assertFalse(self.state.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

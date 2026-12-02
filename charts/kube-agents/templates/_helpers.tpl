@@ -3224,6 +3224,20 @@ variables that may point at an address its policy blocks.
 {{- end }}
 
 {{/*
+The CA bundle of a proxy that re-signs HTTPS (platformAgent.proxy.caBundleRef),
+as {"name": ..., "key": ...}, or nothing when no bundle applies. It applies
+only with httpsProxy set: platform-agent-cr.yaml refuses the bundle without
+one, and this repeats the test for a render with the PlatformAgent off.
+*/}}
+{{- define "kube-agents.outboundCABundle" -}}
+{{- $proxy := .Values.platformAgent.proxy | default dict -}}
+{{- $ref := $proxy.caBundleRef | default dict -}}
+{{- if and $proxy.httpsProxy $ref.name -}}
+{{- dict "name" $ref.name "key" ($ref.key | default "ca.crt") | toJson -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Fails the render when the installed PlatformAgent CRD does not declare a field a set value
 needs. `helm upgrade` never applies crds/, and an API server serving a CRD from before the
 field admits the CR with the value pruned, so the operator reads nothing while the release

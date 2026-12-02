@@ -369,6 +369,11 @@ type OutMessage struct {
 	// feedback, feedback.go). A backend that draws rating controls draws
 	// them on this message; every other backend ignores it.
 	Feedback string
+	// AnswerTo, when set, is the chain root a completed task's answer is the
+	// final answer of (SessionRecord.answerTarget, feedbackTarget's rule
+	// whatever the install's feedback). Only the inject door reads it, to tag
+	// the chat entry it records (InjectEntry.AnswerTo).
+	AnswerTo string
 	// Stop, when set, is the id of the running task whose live message
 	// this is: the status line the gateway posts for a task and edits as
 	// it moves (relay.go). A backend that draws a Stop control draws it on
@@ -390,7 +395,9 @@ type OutMessage struct {
 // ErrTextOnly is a backend's answer to a message value with a chat message
 // when it renders none: Discord, the inject door, the console and the A2A
 // door. The gateway posts the text instead, so every one of them posts
-// exactly what it posted before chat messages existed. Slack, Google Chat
+// exactly what it posted before chat messages existed (the inject door also
+// records the declined chat message as a transcript entry, InjectEntryChat,
+// ahead of the text). Slack, Google Chat
 // and Teams render one (slack_chat.go, gchat_chat.go, teams_chat.go); Teams
 // with its cards turned off answers as these do.
 var ErrTextOnly = errors.New("this backend posts text only")
@@ -641,6 +648,25 @@ type SubmissionObserver interface {
 // task it didn't see start, as after a gateway handover (#7454).
 type TaskLocatorSink interface {
 	SetTaskLocator(TaskLocator)
+}
+
+// ConversationTasks answers which tasks a door conversation's record holds
+// that a door may answer for: its chain roots (doorVisible), oldest first.
+// Nothing when there is no record, or when conversation is not a door
+// session's key, so a door can't read a chat conversation's tasks through
+// it. A PURE READ, one KV get: it takes no session lock and writes nothing.
+//
+// It is how a door rebuilds a conversation it didn't hold, as after a
+// gateway handover (#7456): the inject door's conversation key is the
+// session key, so it needs the record's task list, not a task's location
+// (TaskLocator).
+type ConversationTasks func(ctx context.Context, conversation string) ([]string, error)
+
+// ConversationTasksSink is the optional extension a door implements to
+// receive the gateway's ConversationTasks. Wired in New the way
+// TaskLocatorSink is.
+type ConversationTasksSink interface {
+	SetConversationTasks(ConversationTasks)
 }
 
 // SessionLookup answers whether the gateway has started a task in a

@@ -974,7 +974,7 @@ state is that small on purpose: the claim proves that this install opened the
 proposal, which no caller-supplied field can prove.
 
 The broker checks what the create kept with the token, never a repository or
-number the caller sends. The claim answers 200 with `{url, number, title}` when
+number the caller sends. The claim answers 200 with `{url, number, title, state}` when
 the forge confirms the proposal: open or already merged, at that url, authored by this
 credential, and created inside the window. It answers 404 `CLAIM_UNKNOWN` for a
 token that is unknown, already burned or expired, or whose `url` does not
@@ -993,7 +993,7 @@ it; `ROLE_VCS_VERBS` refuses it to the `mcp` role.
 | `snapshot`                           | `{repository, ref?, paths?, maxBytes?}`                              | `{forge, repo, role, ref, revision, size, archiveBase64, history: "none"}`               |
 | `publish`                            | `{repository, branch, target, baseRevision, bundleBase64, advance?}` | `{forge, repo, branch, revision, decisionMemoryMarkdown?}`                               |
 | `proposal-create`                    | `{repository, source, target, title, body?, draft?}`                 | `{proposal, forge, repo, claim?}`                                                        |
-| `proposal-claim`                     | `{claim, url}`                                                       | `{url, number, title}`                                                                   |
+| `proposal-claim`                     | `{claim, url}`                                                       | `{url, number, title, state}`                                                            |
 | `proposal-practice-label`            | `{repository, number}`                                               | `{labelled, label, switch, reason, checks}`                                              |
 | `proposal-list`                      | `{repository, state?, limit?, page?, labels?, source?, target?}`     | `{proposals, count, truncated}`                                                          |
 | `issue-list`                         | `{repository, state?, limit?, labels?, excludeLabels?, query?}`      | `{issues, count, truncated}`                                                             |
@@ -2863,6 +2863,10 @@ refuse the field, because a CA that nothing reads would hide a certificate
 problem from the administrator who set it. On a GitHub Enterprise Server the
 token minter reads the same CA too: see
 [GitHub Enterprise Server](#github-enterprise-server).
+
+A CA for one forge host does not serve an install whose proxy re-signs every
+HTTPS call; [outbound-ca-bundle.md](outbound-ca-bundle.md) designs the bundle
+for that.
 
 ### GitLab in the snapshot verb
 

@@ -365,6 +365,11 @@ type TaskRequester struct {
 type TaskRef struct {
 	ID        string `json:"id"`
 	Addressee string `json:"addressee"`
+	// Delivery is a schedule trigger's run's delivery, recorded at submit
+	// (publishTriggerRun): the conversation's own Delivery is the newest
+	// submission's, and a later run's must not route this one's report.
+	// nil on every other task.
+	Delivery *lib.ScheduleDelivery `json:"delivery,omitempty"`
 	// SubmissionKey is the door's hash of the caller, the messageId and the
 	// text of the turn that started this task (InboundMessage.SubmissionKey),
 	// on a chain's root only. A repeat of it on the conversation is answered with
@@ -415,6 +420,23 @@ type TaskRef struct {
 	// which copy it from here rather than from anything the session wrote.
 	// False on entries written before it existed.
 	ChangeRequested bool `json:"changeRequested,omitempty"`
+	// Interactive records that the task's grant carries the interactive run
+	// claim (runClaimsFor): it is a person's own turn, which may do what only
+	// that person's turn may (#6791's schedule writes). A steer from anyone
+	// but its requester is refused (steerTask), so no one else's text rides
+	// that grant. Never copied to a child or a wake. False on entries written
+	// before it existed, and on every task while the mint is off.
+	Interactive bool `json:"interactive,omitempty"`
+	// InteractiveBelow marks a task minted below a turn whose grant carries
+	// the interactive claim, and InteractiveOwner is that turn's requester:
+	// the one person who may steer it (steerTask). Both are copied down the
+	// chain when each task is minted, so the rule holds even once the turn's
+	// own entry has left the history. The owner is a requester copy, so the
+	// ask bound clears it past AskTTL like the others; the mark stays, so
+	// the task then refuses every steer, as its turn's entry does once its
+	// Requester is cleared. Neither marks anything on the task's grant.
+	InteractiveBelow bool           `json:"interactiveBelow,omitempty"`
+	InteractiveOwner *TaskRequester `json:"interactiveOwner,omitempty"`
 	// WakeDelegate marks a wake the gateway let delegate again
 	// (wakeMayDelegate): its pod is started with the delegate tool on
 	// (delegateToolFor), and its submission's via says so to a reused pod's

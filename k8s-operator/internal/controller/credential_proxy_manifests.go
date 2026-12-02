@@ -661,6 +661,7 @@ func buildCredentialProxyDeploymentForPlugins(agent *agentv1alpha1.PlatformAgent
 					Affinity:         affinity,
 					NodeSelector:     nodeSelector,
 					Tolerations:      tolerations,
+					InitContainers:   outboundCABrokerInitContainers(agent),
 					Containers:       []corev1.Container{buildCredentialProxyContainerForPlugins(agent, agentPlugins, owned, profiles, autopilot)},
 					Volumes:          buildCredentialProxyRuntimeVolumes(agent),
 				},
@@ -699,6 +700,15 @@ func buildCredentialProxyContainer(agent *agentv1alpha1.PlatformAgent) corev1.Co
 	return buildCredentialProxyContainerForPlugins(agent, nil, allBrokerCallersOwned, credentialProxyProfileConfig{}, false)
 }
 
+// credentialProxyImagePullPolicy is the broker container's pull policy, which
+// an init container from the same image shares.
+func credentialProxyImagePullPolicy(agent *agentv1alpha1.PlatformAgent) corev1.PullPolicy {
+	if agent.Spec.Deployment != nil && agent.Spec.Deployment.ImagePullPolicy != nil {
+		return *agent.Spec.Deployment.ImagePullPolicy
+	}
+	return corev1.PullAlways
+}
+
 // buildCredentialProxyContainerForPlugins is the credential half of the old sidecar: Envoy
 // and the credential runtime, with the chat relays the runtime hosts. The event
 // watcher and the agent API authenticator stay in the gateway pod, because both
@@ -708,10 +718,7 @@ func buildCredentialProxyContainer(agent *agentv1alpha1.PlatformAgent) corev1.Co
 // It shares no pod with the agent, which holds the credentials it mints from,
 // and no pod with the sandbox, which runs model-authored code.
 func buildCredentialProxyContainerForPlugins(agent *agentv1alpha1.PlatformAgent, agentPlugins []*agentv1alpha1.AgentPlugin, owned brokerCallerOwnership, profiles credentialProxyProfileConfig, autopilot bool) corev1.Container {
-	pullPolicy := corev1.PullAlways
-	if agent.Spec.Deployment != nil && agent.Spec.Deployment.ImagePullPolicy != nil {
-		pullPolicy = *agent.Spec.Deployment.ImagePullPolicy
-	}
+	pullPolicy := credentialProxyImagePullPolicy(agent)
 	// The role, the listen address and the caller authentication come from
 	// buildCredentialProxyEnv. 0.0.0.0 because both callers arrive over the
 	// Service — the sandbox's wrapped CLIs and the gateway's chat relays, which
@@ -851,6 +858,7 @@ func buildCredentialProxyVolumeMounts(agent *agentv1alpha1.PlatformAgent) []core
 	}
 	_, tiersMount, _ := a2aTiersVolumeAndMount(agent)
 	mounts = append(mounts, tiersMount)
+	mounts = append(mounts, outboundCABrokerMounts(agent)...)
 	return append(mounts, buildVCSForgesVolumeMounts(agent)...)
 }
 
@@ -951,8 +959,8 @@ func buildCredentialProxyNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *netw
 		{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": agent.Name + "-gateway"}}},
 	}
 	// The A2A gateway pod, on every install: its report reader calls the
-	// store routes, and its Google Chat adapter, when armed, the relay. The
-	// same condition as allowedBrokerCallers.
+	// store routes, and its Google Chat and Teams adapters, where the gateway
+	// serves them, their relays. The same condition as allowedBrokerCallers.
 	callers = append(callers, networkingv1.NetworkPolicyPeer{
 		PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": a2aGatewayName(agent)}},
 	})
@@ -1074,6 +1082,8 @@ func buildCredentialProxyRuntimeVolumes(agent *agentv1alpha1.PlatformAgent) []co
 	// mode next the scope role reads it to bound its arguments.
 	volumes = append(volumes, scopeConfigVolume(agent), holdVolume(agent))
 	volumes = append(volumes, buildVCSForgesVolumes(agent)...)
+	// The CA bundle of a proxy that re-signs HTTPS (spec.proxy.caBundleRef).
+	volumes = append(volumes, outboundCABrokerVolumes(agent)...)
 	// The token the broker presents to the audit-report store.
 	volumes = append(volumes, auditReportStoreBrokerVolumes(agent)...)
 	if credentialProxyActiveStandby(agent) {

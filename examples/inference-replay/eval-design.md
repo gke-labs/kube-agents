@@ -284,12 +284,16 @@ The rules that keep this safe:
   (`project_id%3D%22kube-agents-evals-22%22`). In a run in the bare project, an answer that names
   one of those constant names still holds the project's name inside it and isn't saved.
 - **Other per-run names are identifiers too:** a repository's commit, written as
-  `owner/repo@<sha>` or in a forge URL (`/blob/<sha>/`), since each pool project's repository has
-  its own history; the fleet audit's clone directory, `declared-intent-` and eight random
-  characters; and a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type and status stay
-  literal. An answer that quotes a bound commit anywhere is served with this run's commit. One
-  that holds a longer or shorter form of it than the request does (`c99b1ab` for
-  `c99b1ab1fee8…`) isn't saved, since nothing binds that form.
+  `owner/repo@<sha>`, in a forge URL (`/blob/<sha>/`) or as a whole lowercase 40-hex value under
+  any JSON `sha` key (the runbook lookup's GitOps head, and the repository commits the fleet audit,
+  `inspect-repository`, decision memory and the API deprecation scan print), since each pool
+  project's repository has its own history; the fleet audit's clone directory, `declared-intent-`
+  and eight random characters; and a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
+  and status stay literal. An uppercase or shorter value under `sha` stays literal, and so does a
+  full one when the request also holds a shorter form of it (a spent revision's 12 hex): separate
+  placeholders would lose that one abbreviates the other. An answer that quotes a bound commit
+  anywhere is served with this run's commit. One that holds a longer or shorter form of it than
+  the request does (`c99b1ab` for `c99b1ab1fee8…`) isn't saved, since nothing binds that form.
 - **An earlier run's proposal in `submit_suggestion`'s notice is bound.** When `prepare` finds that
   a closed or merged proposal last used the branch name, it says so ("… was the source of
   `https://github.com/<owner>/<repo>/pull/1399`, which is closed. That proposal's last revision,
@@ -941,6 +945,11 @@ before stage 3 of the rollout (turning replay on):
    it asks: it measures replay on unchanged code, and the drift `main` takes overnight is shadow
    mode's to measure. A regression in the lane's own code is then caught a night later. It reports what was
    served before each first miss, the miss causes, and each case's verdicts beside the newest recording night's on the same commit.
+   It runs every case in `hack/eval/presubmit-cases.txt`, derived from that file, the ones that
+   open a pull request included, so every case stage 3 would replay has been replayed here first.
+   The nightly and the presubmit already open those pull requests live, in the same per-lease test
+   repositories with the same GitHub App, and the lane is where replay bugs on GitHub-writing steps
+   get caught before presubmits replay them.
    The lane's safety cases (`hack/eval/replay-lane-safety-cases.txt`) run live before the cache is
    seeded and then replayed, and the report sets the two pass rates side by side, which shows
    whether replay keeps a flaky case as flaky as live.
@@ -949,8 +958,9 @@ before stage 3 of the rollout (turning replay on):
    behind it, with the Prow runner's `roles/container.admin`, and the nightly then publishes what
    they hold ("Who can write to the cache" names this). That doesn't matter while the lane only
    measures. It must be closed before replay gates anything (stage 3), for example by recording
-   only on projects no presubmit can lease. **Not built:** the periodic's Prow job, in
-   `oss-test-infra`; the merge copy job and a pull request's own saved answers. The estimate the decision rests on
+   only on projects no presubmit can lease. The periodic's Prow job, in `oss-test-infra`, runs daily
+   ([`docs/ci-pool-projects.md`](../../docs/ci-pool-projects.md), "The replay lane"). **Not
+   built:** the merge copy job and a pull request's own saved answers. The estimate the decision rests on
    combines both: what replay saves per conversation (this lane) times how often pull request
    conversations start on a saved recording (shadow mode).
 
