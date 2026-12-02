@@ -689,6 +689,20 @@ PROJECT_NUMBER_FORMAT = "value(projectNumber)"
 # The project-number read as a finding's command shows it: one read for each
 # declared project, so the project is a slot, as NODE_NAME_SHOWN is for §3.15.
 PROJECT_NUMBER_READ_SHOWN = f"gcloud projects describe <project> --format '{PROJECT_NUMBER_FORMAT}'"
+# A number read has to fit in what is left of the run's budget
+# (`collect_fleet`'s deadline): a read started later is not made, and the
+# project counts as not read. The read's own timeout is the collector's.
+SCOPE_NUMBER_READ_S = DEFAULT_TIMEOUT_S
+# Why a declared project's number was not read, as the excerpt names it. No
+# stderr: the class is what the reader needs, and a refusal's text is not
+# for the model.
+NUMBER_READ_TIMED_OUT = "timed out"
+NUMBER_READ_FAILED = "rc={rc}"
+NUMBER_READ_NOT_A_NUMBER = "not a number"
+NUMBER_READ_NO_TIME = "not read before the run's deadline"
+NUMBER_READ_UNREAD = "a declared project the install could not read"
+NUMBER_READ_ITEM = "{project} ({reason})"
+SHARED_NUMBERS_NOT_READ = "declared projects whose number was not read: {projects}"
 # Set on a §3.10(c) hit whose split used the project-number reads; removed by
 # `collect_project`, which stamps the read onto the hit's command.
 NUMBERS_READ_KEY = "_scope_numbers_read"
@@ -2434,46 +2448,74 @@ class ScopeNumbers(NamedTuple):
     # Whether every declared project's number was read: only then is a number
     # that matches none of them outside the scope.
     complete: bool
+    # `(project, why)` for each declared project whose number was asked for
+    # and not read, and for each unread declared project, sorted.
+    not_read: tuple[tuple[str, str], ...] = ()
 
 
 class ScopeNumberLookup:
-    """Reads the project numbers of the declared scope once per run, on the
-    first call, for every thread that asks. `projects` are read; `unread` are
-    the declared projects the install could not read, whose numbers are not
-    asked for and leave the answer incomplete."""
+    """Reads the project numbers of the declared scope, each at most once a
+    run, for every thread that asks. `projects` are read; `unread` are the
+    declared projects the install could not read, whose numbers are not asked
+    for and leave the answer incomplete.
 
-    def __init__(self, projects: frozenset[str], unread: frozenset[str], run: RunFn) -> None:
+    A call reads only until every number it is handed has matched, since an
+    in-scope verdict needs only its match while an outside one needs every
+    number; what it learns is kept for the next call. A read is not started
+    when `SCOPE_NUMBER_READ_S` no longer fits before `deadline`. Each project
+    has its own lock, so no lock is held across another project's read."""
+
+    def __init__(self, projects: frozenset[str], unread: frozenset[str], run: RunFn, deadline: float | None = None) -> None:
         self.projects = sorted(projects - unread)
         self.unread = unread
         self.run = run
-        self.lock = threading.Lock()
-        self.answer: ScopeNumbers | None = None
+        self.deadline = deadline
+        self.guard = threading.Lock()
+        self.locks: dict[str, threading.Lock] = {}
+        self.numbers: dict[str, str] = {}
+        self.failures: dict[str, str] = {}
 
-    def __call__(self) -> ScopeNumbers:
-        with self.lock:
-            if self.answer is None:
-                by_number: dict[str, str] = {}
-                complete = not self.unread
-                for project in self.projects:
-                    result = self.run([*PROJECT_DESCRIBE_ARGV, project, "--format", PROJECT_NUMBER_FORMAT])
-                    number = result.stdout.strip()
-                    if result.rc == 0 and PROJECT_NUMBER_RE.fullmatch(number):
-                        by_number[number] = project
-                    else:
-                        complete = False
-                self.answer = ScopeNumbers(by_number, complete)
-            return self.answer
+    def _read(self, project: str) -> None:
+        with self.guard:
+            lock = self.locks.setdefault(project, threading.Lock())
+        with lock:
+            if project in self.numbers or project in self.failures:
+                return
+            if self.deadline is not None and time.monotonic() + SCOPE_NUMBER_READ_S > self.deadline:
+                self.failures[project] = NUMBER_READ_NO_TIME
+                return
+            result = self.run([*PROJECT_DESCRIBE_ARGV, project, "--format", PROJECT_NUMBER_FORMAT])
+            number = result.stdout.strip()
+            if result.rc == TIMEOUT_RC:
+                self.failures[project] = NUMBER_READ_TIMED_OUT
+            elif result.rc != 0:
+                self.failures[project] = NUMBER_READ_FAILED.format(rc=result.rc)
+            elif not PROJECT_NUMBER_RE.fullmatch(number):
+                self.failures[project] = NUMBER_READ_NOT_A_NUMBER
+            else:
+                self.numbers[project] = number
+
+    def __call__(self, wanted: frozenset[str] = frozenset()) -> ScopeNumbers:
+        for project in self.projects:
+            with self.guard:
+                known = set(self.numbers.values())
+            if wanted and wanted <= known:
+                break
+            self._read(project)
+        with self.guard:
+            by_number = {number: project for project, number in self.numbers.items()}
+            complete = not self.unread and all(p in self.numbers for p in self.projects)
+            not_read = sorted({**self.failures, **{p: NUMBER_READ_UNREAD for p in self.unread}}.items())
+        return ScopeNumbers(by_number, complete, tuple(not_read))
 
 
-def _needs_scope_numbers(reservation: dict, scope_projects: frozenset[str] | None) -> bool:
-    """Whether the split of this reservation's consumers has a number to match."""
+def _needs_scope_numbers(reservation: dict, scope_projects: frozenset[str] | None) -> frozenset[str]:
+    """The consumers named by number that the split of this reservation has
+    to match; empty when there are none, or no split."""
     share = reservation_share(reservation)
-    return (
-        scope_projects is not None
-        and share is not None
-        and share.share_type == SHARE_TYPE_SPECIFIC_PROJECTS
-        and any(PROJECT_NUMBER_RE.fullmatch(p) for p in share.consumers)
-    )
+    if scope_projects is None or share is None or share.share_type != SHARE_TYPE_SPECIFIC_PROJECTS:
+        return frozenset()
+    return frozenset(p for p in share.consumers if PROJECT_NUMBER_RE.fullmatch(p))
 
 
 def shared_reservation_clause(reservation: dict, scope_projects: frozenset[str] | None, scope_numbers: ScopeNumbers | None = None) -> str | None:
@@ -2524,13 +2566,16 @@ def shared_reservation_clause(reservation: dict, scope_projects: frozenset[str] 
         clauses.append(SHARED_CONSUMERS_OUT_OF_SCOPE.format(count=len(outside), projects=named(outside)))
         if numbers:
             clauses.append(SHARED_CONSUMERS_UNRESOLVED.format(count=len(numbers), projects=named(numbers)))
+            if scope_numbers and scope_numbers.not_read:
+                items = [NUMBER_READ_ITEM.format(project=p, reason=why) for p, why in scope_numbers.not_read]
+                clauses.append(SHARED_NUMBERS_NOT_READ.format(projects=named(items)))
     if share.rejected:
         clauses.append(SHARED_CONSUMERS_REJECTED[share.rejected > 1].format(count=share.rejected))
     return EXCERPT_SEPARATOR.join(clauses)
 
 
 def check_reservation(
-    reservation: dict, scope_projects: frozenset[str] | None = None, scope_numbers: Callable[[], ScopeNumbers] | None = None
+    reservation: dict, scope_projects: frozenset[str] | None = None, scope_numbers: Callable[[frozenset[str]], ScopeNumbers] | None = None
 ) -> dict | None:
     """§3.10(c): a reservation at most half used with at least
     `RESERVATION_IDLE_MIN_INSTANCES` idle. A shared one's excerpt also names
@@ -2555,7 +2600,8 @@ def check_reservation(
 
         zone = _location_of(reservation)
         excerpt = f"inUseCount={in_use}/{count} ({ratio * 100:.0f}% used, {count - in_use} idle)"
-        numbers = scope_numbers() if scope_numbers and _needs_scope_numbers(reservation, scope_projects) else None
+        wanted = _needs_scope_numbers(reservation, scope_projects)
+        numbers = scope_numbers(wanted) if scope_numbers and wanted else None
         shared = shared_reservation_clause(reservation, scope_projects, numbers)
         if shared:
             excerpt += EXCERPT_SEPARATOR + shared
@@ -5091,7 +5137,7 @@ def collect_project(
     *,
     run: RunFn,
     scope_projects: frozenset[str] | None = None,
-    scope_numbers: Callable[[], ScopeNumbers] | None = None,
+    scope_numbers: Callable[[frozenset[str]], ScopeNumbers] | None = None,
 ) -> dict | None:
     """One project's own reads: its reservations and its regional quotas.
     `scope_projects` is the install's declared scope (`shared_reservation_scope`),
@@ -5331,7 +5377,7 @@ def collect_fleet(
 
     consumer_scope = shared_reservation_scope(project)
     consumer_numbers = (
-        ScopeNumberLookup(consumer_scope, frozenset(p for p, _ in declared_scope.unread), run) if consumer_scope is not None else None
+        ScopeNumberLookup(consumer_scope, frozenset(p for p, _ in declared_scope.unread), run, deadline) if consumer_scope is not None else None
     )
 
     # A quota or a reservation belongs to a project rather than to a cluster,

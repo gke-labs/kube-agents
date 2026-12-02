@@ -1907,7 +1907,7 @@ class SharedReservationExcerptTest(unittest.TestCase):
         number is outside the scope; the bench case matches this string."""
         captured = v1_reservation(SHARED_RES, idle=False)
         numbers = fs.ScopeNumbers({"100000000001": "owner-project"}, True)
-        hit = fs.check_reservation(captured, frozenset({"owner-project"}), lambda: numbers)
+        hit = fs.check_reservation(captured, frozenset({"owner-project"}), lambda wanted: numbers)
         self.assertEqual(
             hit["excerpt"],
             "inUseCount=0/4 (0% used, 4 idle); shareType=SPECIFIC_PROJECTS with 1 consumer project(s) besides the owner; "
@@ -1931,7 +1931,7 @@ class SharedReservationExcerptTest(unittest.TestCase):
                 self.assertIn("outside the declared scope (0): none", clause)
 
     def test_a_flagged_reservation_with_no_number_asks_for_none(self):
-        def never():
+        def never(wanted):
             raise AssertionError("no numeric consumer: nothing to read")
 
         for reservation in (v1_reservation(SHARED_RES, shareSettings=MIXED_SHARE), v1_reservation(LOCAL_RES), v1_reservation(ORG_RES)):
@@ -2052,7 +2052,7 @@ class SharedReservationExcerptTest(unittest.TestCase):
 class ScopeNumberLookupTest(unittest.TestCase):
     """The declared projects' numbers, read once for the whole run."""
 
-    def lookup(self, answers, unread=frozenset()):
+    def lookup(self, answers, unread=frozenset(), deadline=None):
         self.asked: list[str] = []
 
         def run(argv, **kwargs):
@@ -2062,7 +2062,7 @@ class ScopeNumberLookupTest(unittest.TestCase):
             self.asked.append(project)
             return answers[project]
 
-        return fs.ScopeNumberLookup(frozenset(answers) | unread, unread, run)
+        return fs.ScopeNumberLookup(frozenset(answers) | unread, unread, run, deadline)
 
     def test_every_number_read_is_complete_and_asked_once(self):
         lookup = self.lookup({"owner-project": run_of(0, "100000000001\n"), "svc-payments": run_of(0, "100000000002\n")})
@@ -2073,12 +2073,68 @@ class ScopeNumberLookupTest(unittest.TestCase):
 
     def test_a_failed_read_is_incomplete_even_with_a_number_on_stdout(self):
         lookup = self.lookup({"owner-project": run_of(0, "100000000001\n"), "svc-payments": run_of(1, "100000000002\n", "PERMISSION_DENIED")})
-        self.assertEqual(lookup(), fs.ScopeNumbers({"100000000001": "owner-project"}, False))
+        self.assertEqual(lookup(), fs.ScopeNumbers({"100000000001": "owner-project"}, False, (("svc-payments", "rc=1"),)))
+
+    def test_each_failure_is_recorded_by_its_class(self):
+        lookup = self.lookup(
+            {
+                "owner-project": run_of(fs.TIMEOUT_RC, "", "timed out"),
+                "svc-alpha": run_of(0, "svc-alpha\n"),
+                "svc-bravo": run_of(2, "", "PERMISSION_DENIED"),
+            }
+        )
+        self.assertEqual(
+            lookup().not_read, (("owner-project", "timed out"), ("svc-alpha", "not a number"), ("svc-bravo", "rc=2"))
+        )
 
     def test_an_unread_project_is_not_asked_and_leaves_it_incomplete(self):
         lookup = self.lookup({"owner-project": run_of(0, "100000000001\n")}, unread=frozenset({"svc-denied"}))
-        self.assertEqual(lookup(), fs.ScopeNumbers({"100000000001": "owner-project"}, False))
+        self.assertEqual(
+            lookup(), fs.ScopeNumbers({"100000000001": "owner-project"}, False, (("svc-denied", fs.NUMBER_READ_UNREAD),))
+        )
         self.assertEqual(self.asked, ["owner-project"])
+
+    def test_a_call_stops_once_its_numbers_matched_and_the_next_continues(self):
+        lookup = self.lookup(
+            {"svc-alpha": run_of(0, "100000000001\n"), "svc-bravo": run_of(0, "100000000002\n"), "svc-charlie": run_of(0, "100000000003\n")}
+        )
+        first = lookup(frozenset({"100000000001"}))
+        self.assertEqual(first.by_number, {"100000000001": "svc-alpha"})
+        self.assertFalse(first.complete)
+        self.assertEqual(self.asked, ["svc-alpha"])
+        # A known match asks nothing more; an unmatched number reads the rest, once each.
+        self.assertEqual(lookup(frozenset({"100000000001"})).by_number, {"100000000001": "svc-alpha"})
+        self.assertEqual(self.asked, ["svc-alpha"])
+        last = lookup(frozenset({"100000000009"}))
+        self.assertTrue(last.complete)
+        self.assertEqual(self.asked, ["svc-alpha", "svc-bravo", "svc-charlie"])
+
+    def test_a_call_reads_on_until_every_number_matched(self):
+        lookup = self.lookup(
+            {"svc-alpha": run_of(0, "100000000001\n"), "svc-bravo": run_of(0, "100000000002\n"), "svc-charlie": run_of(0, "100000000003\n")}
+        )
+        lookup(frozenset({"100000000001", "100000000002"}))
+        self.assertEqual(self.asked, ["svc-alpha", "svc-bravo"])
+
+    def test_a_failed_read_is_not_asked_again(self):
+        lookup = self.lookup({"svc-alpha": run_of(1, "", "PERMISSION_DENIED")})
+        lookup()
+        lookup()
+        self.assertEqual(self.asked, ["svc-alpha"])
+
+    def test_no_read_starts_without_time_for_it_before_the_deadline(self):
+        now = 1000.0
+        with patch.object(fs.time, "monotonic", return_value=now):
+            lookup = self.lookup(
+                {"svc-alpha": run_of(0, "100000000001\n")}, deadline=now + fs.SCOPE_NUMBER_READ_S - 1
+            )
+            answer = lookup(frozenset({"100000000001"}))
+        self.assertEqual(self.asked, [])
+        self.assertEqual(answer, fs.ScopeNumbers({}, False, (("svc-alpha", fs.NUMBER_READ_NO_TIME),)))
+        with patch.object(fs.time, "monotonic", return_value=now):
+            lookup = self.lookup({"svc-alpha": run_of(0, "100000000001\n")}, deadline=now + fs.SCOPE_NUMBER_READ_S)
+            self.assertTrue(lookup(frozenset({"100000000001"})).by_number)
+        self.assertEqual(self.asked, ["svc-alpha"])
 
 
 class SharedReservationScopeTest(unittest.TestCase):
@@ -2177,18 +2233,52 @@ class SharedReservationScopeTest(unittest.TestCase):
         shared = self.reservation_excerpt(share=project_map(CAPTURED_CONSUMER_NUMBER), numbers={"capacity-host": "100000000001"})
         excerpt = shared["Reservation/us-east4-b:prod-shared-res"]
         self.assertIn("outside the declared scope (0): none", excerpt)
-        self.assertTrue(excerpt.endswith(f"was read (1): {CAPTURED_CONSUMER_NUMBER}"), excerpt)
+        self.assertTrue(
+            excerpt.endswith(f"was read (1): {CAPTURED_CONSUMER_NUMBER}; declared projects whose number was not read: {IN_SCOPE_CONSUMER} (rc=1)"),
+            excerpt,
+        )
 
     def test_an_unanswered_describe_that_is_no_number_is_a_failed_read(self):
         fs.declared_scope.set("capacity-host", None)
         shared = self.reservation_excerpt(share=project_map(CAPTURED_CONSUMER_NUMBER), numbers={"capacity-host": "owner-project"})
-        self.assertTrue(shared["Reservation/us-east4-b:prod-shared-res"].endswith(f"was read (1): {CAPTURED_CONSUMER_NUMBER}"))
+        self.assertTrue(
+            shared["Reservation/us-east4-b:prod-shared-res"].endswith(
+                f"was read (1): {CAPTURED_CONSUMER_NUMBER}; declared projects whose number was not read: capacity-host (not a number)"
+            )
+        )
 
     def test_an_unread_declared_project_leaves_the_number_unresolved_and_is_not_asked(self):
         fs.declared_scope.set("capacity-host", f"{IN_SCOPE_CONSUMER}=denied")
         shared = self.reservation_excerpt(share=project_map(CAPTURED_CONSUMER_NUMBER), numbers={"capacity-host": "100000000001"})
-        self.assertTrue(shared["Reservation/us-east4-b:prod-shared-res"].endswith(f"was read (1): {CAPTURED_CONSUMER_NUMBER}"))
+        self.assertTrue(
+            shared["Reservation/us-east4-b:prod-shared-res"].endswith(
+                f"declared projects whose number was not read: {IN_SCOPE_CONSUMER} ({fs.NUMBER_READ_UNREAD})"
+            )
+        )
         self.assertEqual(self.described, ["capacity-host"])
+
+    def test_a_matched_number_records_no_failure_and_stops_reading(self):
+        fs.declared_scope.set(f"aaa-match,capacity-host,{IN_SCOPE_CONSUMER}", None)
+        shared = self.reservation_excerpt(share=project_map(CAPTURED_CONSUMER_NUMBER), numbers={"aaa-match": CAPTURED_CONSUMER_NUMBER})
+        excerpt = shared["Reservation/us-east4-b:prod-shared-res"]
+        self.assertTrue(excerpt.endswith("in the declared scope (1): aaa-match; outside the declared scope (0): none"), excerpt)
+        self.assertEqual(self.described, ["aaa-match"])
+
+    def test_an_id_consumer_beside_the_number_does_not_hold_the_reads_open(self):
+        fs.declared_scope.set(f"aaa-match,capacity-host,{IN_SCOPE_CONSUMER}", None)
+        self.reservation_excerpt(share=project_map(CAPTURED_CONSUMER_NUMBER, OUT_OF_SCOPE_CONSUMER), numbers={"aaa-match": CAPTURED_CONSUMER_NUMBER})
+        self.assertEqual(self.described, ["aaa-match"])
+
+    def test_the_run_s_deadline_leaves_the_number_unresolved(self):
+        fs.declared_scope.set("capacity-host", None)
+        with patch.object(fs, "SCOPE_NUMBER_READ_S", fs.PROJECT_READ_DEADLINE_S * 2):
+            shared = self.reservation_excerpt(share=project_map(CAPTURED_CONSUMER_NUMBER), numbers={"capacity-host": "100000000001"})
+        self.assertTrue(
+            shared["Reservation/us-east4-b:prod-shared-res"].endswith(
+                f"was read (1): {CAPTURED_CONSUMER_NUMBER}; declared projects whose number was not read: capacity-host ({fs.NUMBER_READ_NO_TIME})"
+            )
+        )
+        self.assertEqual(self.described, [])
 
     def test_each_declared_number_is_read_once_per_run(self):
         fs.declared_scope.set("capacity-host,beta-host", None)
