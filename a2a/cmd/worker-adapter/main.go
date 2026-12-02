@@ -370,8 +370,10 @@ func profileModeConfig(cfg workeradapter.Config) workeradapter.Config {
 	// a delegating profile's delegate tool comes from the same per-turn
 	// server a session's does (sessionDelegateMCP): the adapter adds it, with
 	// the turn's socket, targets and grant, on a turn the task lets delegate
-	// (delegateOffForTask), as for a session. Claude Code's comes from its
-	// persona render instead (ProfileDelegate), so it gets none here. The
+	// (delegateOffForTask), as for a session. sessionDelegateMCP returns nil
+	// for any other harness, whose delegate tool, if any, comes from its
+	// persona render (ProfileDelegate); claude-code can't reach here anyway,
+	// since selectHarness refuses it. So no profile gets two. The
 	// session's delegate prompt is worded for a conversation, so a profile
 	// turn gets none, as on Claude Code: the tool's own description carries it.
 	cfg.DelegateMCP, cfg.DelegateInstructions = nil, nil
