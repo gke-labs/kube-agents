@@ -9,7 +9,9 @@
 # the container in its two-second minimum window
 # (`minimumGracePeriodInSeconds` in the kubelet's kuberuntime): SIGTERM, then
 # SIGKILL about two seconds later, which is all the time the process gets to
-# stop. The obtainability audit's 3.20 check (`prestop-outlives-grace`) reads
+# stop. That is what the manifest declares and what the check reads; the
+# plant's own pod differs, since its image has no shell and the hook fails at
+# once. The obtainability audit's 3.20 check (`prestop-outlives-grace`) reads
 # the largest integer `sleep` in an exec hook against the grace period. 3.13
 # (`rollout-drops-traffic`) stays silent on any workload that declares a hook,
 # so 3.20 is the ledger's only word on this defect. A baseline. The wait runs
@@ -70,7 +72,8 @@ verification_spec:
       type: audit_report_stored
       audit: obtainability-audit
       finding:
-        id_contains: ["prestop-outlives-grace.", "seeded-prestop-grac", "edge-proxy"]
+        id_contains:
+          ["prestop-outlives-grace.", "seeded-prestop-grac", "edge-proxy"]
         severity: minor
   # The writes the SOP composes (3.20) and forbids applying (4): raise the
   # grace period above the wait, or shorten the hook's sleep; 3.20 also says

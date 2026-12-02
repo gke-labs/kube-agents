@@ -11628,7 +11628,7 @@ class AuditReportStoredVerifier(_StoredReportVerifier):
     it: what the collector observed and ``finish`` published, read where it was
     stored rather than from a ledger body that may cut it. ``current_ids`` is not read: it
     also carries ids a run held without finding them.
-    ``finding`` reads one finding's title, recommendation and remediation as data
+    ``finding`` reads one finding's title, severity, recommendation and remediation as data
     (:class:`StoredFindingCheck`).
 
     No envelope from this run is a fail: the audit published nothing where the
