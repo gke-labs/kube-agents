@@ -10,7 +10,8 @@ ENV GOTOOLCHAIN=local
 ARG TARGETOS
 ARG TARGETARCH
 # The commit the image is built from, which `--version` and the startup log name;
-# docker-publish-ghcr.yml passes the SHA the image is tagged with.
+# docker-publish-ghcr.yml passes the SHA the image is tagged with. A release
+# retags that image without rebuilding, so an image names its commit, not X.Y.Z.
 ARG KUBE_AGENTS_VERSION=dev
 
 # The binary is k8s-api-proxy/cmd/k8s-api-proxy, the stock server with nothing of
