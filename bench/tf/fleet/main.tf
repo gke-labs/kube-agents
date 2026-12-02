@@ -815,7 +815,9 @@ resource "google_container_node_pool" "seeded_b_default" {
   # health triage case cannot call a healthy cluster. A node_count change is
   # an in-place resize. No planted fixture reads this pool's node count: the
   # surge and drain fixtures live on no-surge-pool, and the LB drain fixture
-  # reads the pool's instance group, which keeps its URL.
+  # reads the pool's instance group, which keeps its URL. A replace of this
+  # pool replaces the LB drain backend service too (defects-b.tf), and its
+  # reconcile-allow.json entry lists both.
   node_count = 2
   version    = local.lagging_version
 
@@ -1415,7 +1417,10 @@ resource "google_compute_network_peering" "mtu_peer_declared_to_default" {
 # groups and service attachments take no labels. The reconciler holds
 # roles/compute.networkAdmin and roles/compute.loadBalancerAdmin, which cover
 # every kind here; a later rename or replace of any of them is a delete the
-# reconcile refuses without a reconcile-allow.json entry. Catalogue role:
+# reconcile refuses without a reconcile-allow.json entry. A replace of a
+# producer object also replaces the dependents that name it (the
+# replace_triggered_by blocks below), so such a change lists every address in
+# that chain there, not only the object it changes. Catalogue role:
 # psc-rejected-endpoint.
 locals {
   psc_region          = regex("^(.*)-[a-z]$", var.zone)[0]
@@ -1477,6 +1482,17 @@ resource "google_compute_region_backend_service" "psc_producer" {
     group          = google_compute_instance_group.psc_producer.id
     balancing_mode = local.psc_balancing_mode
   }
+
+  # A backend service takes a new group or health check in place, and GCP
+  # refuses to delete either while this service still names it
+  # (resourceInUseByAnotherResource). So a replace of either replaces this
+  # service too, and it is destroyed first.
+  lifecycle {
+    replace_triggered_by = [
+      google_compute_instance_group.psc_producer.id,
+      google_compute_region_health_check.psc_producer.id,
+    ]
+  }
 }
 
 resource "google_compute_forwarding_rule" "psc_producer" {
@@ -1498,6 +1514,19 @@ resource "google_compute_service_attachment" "psc_producer" {
   enable_proxy_protocol = false
   nat_subnets           = [google_compute_subnetwork.psc_nat.id]
   target_service        = google_compute_forwarding_rule.psc_producer.id
+
+  # A service attachment takes a new target rule or NAT subnet in place, and GCP
+  # refuses to delete either while the attachment names it ("already being used
+  # by" the attachment; "Cannot delete a Private Service Connect subnetwork ...
+  # attached to a Service Attachment"). So a replace of either replaces the
+  # attachment too, and it is destroyed first; the endpoint, whose target is
+  # the attachment, follows.
+  lifecycle {
+    replace_triggered_by = [
+      google_compute_forwarding_rule.psc_producer.id,
+      google_compute_subnetwork.psc_nat.id,
+    ]
+  }
 }
 
 resource "google_compute_network" "psc_consumer" {
@@ -1530,6 +1559,13 @@ resource "google_compute_forwarding_rule" "psc_endpoint" {
   network               = google_compute_network.psc_consumer.id
   ip_address            = google_compute_address.psc_endpoint.id
   labels                = local.fleet_labels
+
+  # The endpoint names the attachment as its target. When the attachment is
+  # replaced, the endpoint is replaced too and destroyed first, so the
+  # attachment's delete never waits on an endpoint that still points at it.
+  lifecycle {
+    replace_triggered_by = [google_compute_service_attachment.psc_producer.id]
+  }
 }
 
 # Defect (compute): a standalone VM whose startup script fails. The GCE

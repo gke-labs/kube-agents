@@ -7743,6 +7743,12 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 		homeVolumes = []corev1.Volume{homeChannelProjectionVolume(agent)}
 		homeMounts = []corev1.VolumeMount{homeChannelProjectionMount(a2aGatewayChatHomeDir)}
 	}
+	// The schedule destinations table, with any chat backend
+	// (platformagent_schedule_destinations.go).
+	if scheduleDestinationsMounted(agent) {
+		homeVolumes = append(homeVolumes, scheduleDestinationsVolume(agent))
+		homeMounts = append(homeMounts, scheduleDestinationsMount(a2aGatewayScheduleDestinationsDir))
+	}
 	var chatVolumes []corev1.Volume
 	if a2aChatArmed(agent) {
 		gchat := agent.Spec.Integration.GoogleChat
@@ -9067,6 +9073,9 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		buildA2AGatewayRoleBinding(agent),
 		buildHomeChannelRecord(agent),
 		buildHomeChannelProjection(agent, state.homeRecord),
+		// The schedule destinations table, which no Role names
+		// (platformagent_schedule_destinations.go).
+		buildScheduleDestinations(agent),
 	} {
 		if err := ctrl.SetControllerReference(agent, obj, r.Scheme); err != nil {
 			return state, err
