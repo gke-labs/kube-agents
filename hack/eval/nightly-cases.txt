@@ -1693,6 +1693,14 @@
 # deployer: noop, read-only.
 ./tasks/observability-log-throughput-boot-disk-eviction/task.yaml
 
+# The obtainability audit's 3.4 check (blocking-pdb), a baseline: a budget's
+# minAvailable "75%" over three replicas resolves to all three and permits no
+# eviction. A full audit over a per-run namespaced stack; about 8 minutes a
+# repetition on a dev install (2026-12-01), priced with
+# obtainability-planted-orphan-service. Moved from the validated-capabilities
+# suite, where it landed first.
+./tasks/obtainability-blocking-pdb-percent-min-available/task.yaml
+
 # The obtainability stream's `image-pull-failing` check (3.28), nightly from
 # the start: a per-run plant (`prebuilt/image-pull-failing`) of two Deployments
 # whose image pull the registry refuses, one through the node identity and one
