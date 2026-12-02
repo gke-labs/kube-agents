@@ -5095,13 +5095,14 @@ def check_service_port_unresolved(context: dict) -> list[dict]:
     """Cluster-scoped: a Service whose `targetPort` names a port no container declares.
 
     The near miss of §3.16, and the one that survives review more easily. The
-    selector is right, the pods are up, the EndpointSlices list them, and
-    `kubectl get endpoints` prints addresses — so every check anyone would
-    think to run says the Service is healthy. But a `targetPort` given as a
-    name is resolved against the pod's `containerPort` names, and when no
-    container declares that name the controller drops the port from the slice
-    rather than guessing. kube-proxy programs nothing, and the Service refuses
-    on that port while looking entirely fine.
+    selector is right, the pods are up, and the EndpointSlices and `kubectl
+    describe svc` list them. But a `targetPort` given as a name is resolved
+    against the pod's `containerPort` names, and when no container declares
+    that name the controller drops the port from the slice rather than
+    guessing, and the Service refuses on that port. `kubectl get endpoints`
+    reads the v1 Endpoints object, whose controller skips the port the same
+    way, so on a one-port Service it shows no address at all and points the
+    reader at the selector rather than at the port name.
 
     It is a rename that does it: a container port renamed `web` to `http`, a
     chart whose Service and Deployment templates take the name from two
@@ -12038,10 +12039,10 @@ OBTAINABILITY_CHECKS: tuple[CheckSpec, ...] = (
         "major",
         None,
         "This Service asks for a port by a name none of its pods declare, so "
-        "the endpoint controller left that port out and kube-proxy programmed "
-        "nothing for it. The pods are up and the Service lists their "
-        "addresses, so every check anyone would run says it is healthy while "
-        "the port refuses.",
+        "the endpoint controller left that port out and the port refuses. The "
+        "pods are up and the EndpointSlices list their addresses, while kubectl "
+        "get endpoints shows none on a one-port Service, so the routine reads "
+        "point at the pods or the selector rather than at the port name.",
     ),
     CheckSpec(
         "liveness-preempts-readiness",
