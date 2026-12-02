@@ -2640,7 +2640,10 @@ not a line on the task's first post, because nothing ties a post to the task it 
 Agent Sessions there is no placeholder, and the first post in the thread can be the gateway's
 reply to another turn (a steer's ack, a refusal). A shortcut whose turn starts no task (a
 steer into a running one) posts no line, and any other verified turn in the thread clears a
-line still waiting for its task. Before handing anything
+line still waiting for its task. A second shortcut on a message whose first shortcut still
+waits for the gateway's word on its sender is dropped. A turn parked at the session cap is
+verified again when it is handed over: a shortcut's second verdict keeps its own line and
+clears a line another shortcut left since. Before handing anything
 over the adapter asks `conversations.info` whether it can post there. A channel it is not a
 member of, and a conversation it cannot see at all (a private channel or a DM it is not in,
 `channel_not_found`), gets a note only the clicker sees, through the payload's
