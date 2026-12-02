@@ -131,8 +131,9 @@ spec:
                   type: object
                 profileRef:
                   description: |-
-                    ProfileRef is the AgentProfile the runs go to. It must allow the
-                    unattended tier.
+                    ProfileRef is the AgentProfile the runs go to. A built-in schedule's
+                    must allow the unattended tier; a user schedule's need only exist,
+                    since its runs go at its creator's tier.
                   properties:
                     name:
                       description:

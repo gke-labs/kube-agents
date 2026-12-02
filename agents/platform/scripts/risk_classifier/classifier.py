@@ -810,7 +810,7 @@ def classify_changes(changes: list[FileChange]) -> ClassificationResult:
         if (_MODE_SYMLINK in modes or _MODE_GITLINK in modes) and b_raw is None and a_raw is None:
             continue
         _, ext = posixpath.splitext(norm_path.lower())
-        if ext in _MANIFEST_EXTENSIONS:
+        if fc.rendered or ext in _MANIFEST_EXTENSIONS:
             blob_sz = len(b_raw or b"") + len(a_raw or b"")
             candidate_parse_indices.append((blob_sz, idx))
 
@@ -854,8 +854,13 @@ def classify_changes(changes: list[FileChange]) -> ClassificationResult:
                     if isinstance(lbls, dict):
                         c_map[res.ref.name] = _merge_ns_labels_monotonic(c_map.get(res.ref.name, {}), lbls)
 
-        if not _is_unrendered_package_path(norm_path):
-            scope = _sync_scope_key(norm_path)
+        fc_cached = norm_entries[idx][0]
+        if fc_cached.rendered or not _is_unrendered_package_path(norm_path):
+            scope = (
+                f"rendered:{posixpath.dirname(norm_path.lower())}"
+                if fc_cached.rendered
+                else _sync_scope_key(norm_path)
+            )
             seen_b_in_file: set[tuple[str, str, str, str]] = set()
             for res in b_out.resources:
                 rk = _canonical_identity_key(res)
@@ -1270,7 +1275,7 @@ def classify_changes(changes: list[FileChange]) -> ClassificationResult:
             continue
 
         # 2f. Non-YAML/JSON unrendered Helm / Kustomize / template files -> `unknown`
-        is_unrendered_pkg = _is_unrendered_package_path(norm_path)
+        is_unrendered_pkg = (not fc.rendered) and _is_unrendered_package_path(norm_path)
         if is_unrendered_pkg and idx not in parsed_cache:
             any_effective = True
             all_supported = False

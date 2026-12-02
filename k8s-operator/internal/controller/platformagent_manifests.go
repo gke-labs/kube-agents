@@ -3941,6 +3941,13 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		// no pod; the agent's readers follow the file within a kubelet sync.
 		volumes = append(volumes, homeChannelProjectionVolume(agent))
 	}
+	if scheduleDestinationsMounted(agent) {
+		// The schedule destinations table, for the bridge sidecar alone
+		// (platformagent_schedule_destinations.go). In the pod whether the
+		// operator renders the bridge or the CR declares its own, as the
+		// home-channel projection is, so a declared bridge can mount it by name.
+		volumes = append(volumes, scheduleDestinationsVolume(agent))
+	}
 	volumes = append(volumes, a2aBusTokenVolumeSource())
 	// Optional here and only here: on a first pass the bus, and so the
 	// bundle, may not have rendered yet, and a required ConfigMap volume
