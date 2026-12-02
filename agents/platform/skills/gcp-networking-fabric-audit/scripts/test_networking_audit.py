@@ -2840,6 +2840,15 @@ def backend(name="backend-1", **extra):
     return {"name": name, "status": "RUNNING", "networkInterfaces": [{"network": NETWORK}], **extra}
 
 
+def node_nic(ip="10.128.0.45", alias="10.45.8.0/24"):
+    """A VPC-native GKE node's nic0: an internal address in the subnet and an
+    alias range of the Pod secondary range, the shape `instances list` returns."""
+    nic = {"network": NETWORK, "networkIP": ip}
+    if alias is not None:
+        nic["aliasIpRanges"] = [{"ipCidrRange": alias, "subnetworkRangeName": "gke-c-pods-1234abcd"}]
+    return nic
+
+
 def shadowed(firewalls, instances=None, **kwargs):
     return na.health_check_shadowed(firewalls, [backend()] if instances is None else instances, "p1", **kwargs)
 
@@ -2870,23 +2879,214 @@ class HealthCheckShadowedTest(unittest.TestCase):
         deny.pop("priority")
         self.assertEqual(len(shadowed([allow, deny])[0]), 1)
 
-    def test_gke_destination_scoped_denies_are_never_flagged(self):
+    def test_gke_load_balancer_denies_are_never_flagged(self):
         """GKE 1.35.1+ writes `k8s-fw-<hash>-deny` from 0.0.0.0/0, all
-        protocols, priority 1000, aimed at one load balancer's IP: beside an
-        internal LB's node health-check allow at 1000, the tie would otherwise
-        flag every cluster with an internal and an external LoadBalancer."""
+        protocols, priority 1000, on the node tags, aimed at one load
+        balancer's IP (cloud-provider-gcp `ensureDenyNodeFirewall`; ingress-gce
+        `denyFirewall` for `k8s2-…-deny`): beside an internal LB's node
+        health-check allow at 1000, the tie would otherwise flag every cluster
+        with an internal and an external LoadBalancer. The load balancer's IP
+        is no address of a node, so the rule reaches none."""
+        lb_address = "198.51.100.20"
         gke_deny = {
-            "name": "k8s-fw-a1b2c3-deny",
+            "name": "k8s-fw-a8f3c2e1d0b94f7e8a6c5b4d3e2f1a0b-deny",
             "network": NETWORK,
             "direction": "INGRESS",
             "priority": 1000,
             "sourceRanges": ["0.0.0.0/0"],
-            "destinationRanges": ["198.51.100.20/32"],
+            # The controller writes the bare IP; the API may return it as a /32.
+            "destinationRanges": [lb_address],
+            "targetTags": ["gke-c-node"],
             "denied": [{"IPProtocol": "all"}],
         }
         node_hc = hc_allow(name="k8s-1234abcd-node-hc", ports=("10256",), targetTags=["gke-c-node"])
-        node = backend(tags={"items": ["gke-c-node"]})
-        self.assertEqual(shadowed([node_hc, gke_deny], [node])[0], [])
+        node = backend(tags={"items": ["gke-c-node"]}, networkInterfaces=[node_nic()])
+        self.assertEqual(shadowed([node_hc, gke_deny], [node]), ([], []))
+        as_cidr = dict(gke_deny, destinationRanges=[f"{lb_address}/32"])
+        self.assertEqual(shadowed([node_hc, as_cidr], [node]), ([], []))
+        # An internal LB's IP sits in the nodes' subnet, beside their addresses.
+        internal = dict(gke_deny, destinationRanges=["10.128.0.40/32"])
+        self.assertEqual(shadowed([node_hc, internal], [node]), ([], []))
+        # On an Autopilot network, with no node visible, it is not undecided.
+        network = na._network_key(NETWORK, "p1")
+        self.assertEqual(shadowed([node_hc, gke_deny], [], autopilot_networks={network: {"ap-1"}}), ([], []))
+
+    def test_a_deny_whose_destination_ranges_hold_the_internal_address_is_flagged(self):
+        """The narrowing §2.8's remediation names: a DENY narrowed with
+        destination ranges that still hold a backend's internal address blocks
+        the probes proxy load balancers and instance groups send there."""
+        node = backend(networkInterfaces=[node_nic()])
+        for ranges in (["10.128.0.45/32"], ["10.128.0.0/20"], ["10.128.0.45"], ["192.0.2.0/24", "10.128.0.0/9"]):
+            with self.subTest(ranges=ranges):
+                hits, undecided = shadowed([hc_allow(), blanket_deny(destinationRanges=ranges)], [node])
+                self.assertEqual(undecided, [])
+                self.assertEqual([h["object"] for h in hits], ["FirewallRule/deny-web"])
+                excerpt = hits[0]["excerpt"]
+                self.assertIn(f"destinationRanges {', '.join(ranges)};", excerpt)
+                self.assertIn("in both rules' targets and hold an address in the DENY's destination ranges: backend-1;", excerpt)
+                self.assertIn(na.HC_SHADOW_DESTINATION_BLIND_SPOT, excerpt)
+        # Ranges that leave the backend out: the fix the SOP recommends, verified.
+        self.assertEqual(shadowed([hc_allow(), blanket_deny(destinationRanges=["10.128.1.0/24"])], [node]), ([], []))
+        # A DENY without ranges carries neither the phrase nor the extra blind spot.
+        excerpt = shadowed([hc_allow(), blanket_deny()], [node])[0][0]["excerpt"]
+        self.assertNotIn("destination", excerpt)
+        self.assertNotIn(na.HC_SHADOW_DESTINATION_BLIND_SPOT, excerpt)
+
+    def test_a_deny_whose_destination_ranges_overlap_an_alias_range_is_flagged(self):
+        """`GCE_VM_IP_PORT` NEGs probe Pod IPs, which come from the node's
+        alias range. Which addresses hold a backend is not read, so any
+        overlap counts: the alias range inside the DENY's, or the DENY's
+        inside the alias range."""
+        node = backend(networkInterfaces=[node_nic()])
+        for ranges in (["10.45.0.0/17"], ["10.45.8.7/32"], ["10.45.8.0/24"]):
+            with self.subTest(ranges=ranges):
+                hits, _ = shadowed([hc_allow(), blanket_deny(destinationRanges=ranges)], [node])
+                self.assertEqual([h["object"] for h in hits], ["FirewallRule/deny-web"])
+        # A Pod range of another node is not this node's.
+        self.assertEqual(shadowed([hc_allow(), blanket_deny(destinationRanges=["10.45.9.0/24"])], [node]), ([], []))
+
+    def test_a_partial_alias_overlap_is_named_as_such(self):
+        """A range over part of a node's Pod range reports the whole node, and
+        those Pod IPs may hold no backend: the excerpt says which instances
+        matched only that way."""
+        node = backend(networkInterfaces=[node_nic()])
+        hits, _ = shadowed([hc_allow(), blanket_deny(destinationRanges=["10.45.8.7/32"])], [node])
+        self.assertIn("; " + na.HC_SHADOW_PARTIAL_ALIAS_NOTE.format(names="backend-1") + ";", hits[0]["excerpt"])
+        # The whole alias range inside a destination range, or the internal
+        # address inside one, is a full match: no note.
+        for ranges in (["10.45.0.0/17"], ["10.45.8.0/24"], ["10.128.0.45/32", "10.45.8.7/32"]):
+            with self.subTest(ranges=ranges):
+                hits, _ = shadowed([hc_allow(), blanket_deny(destinationRanges=ranges)], [node])
+                self.assertNotIn("may hold no backend", hits[0]["excerpt"])
+        # Among several instances, only the partial ones are named in the note.
+        full = backend(name="node-a", networkInterfaces=[node_nic("10.128.0.45", "10.45.8.0/24")])
+        partial = backend(name="node-b", networkInterfaces=[node_nic("10.128.0.46", "10.45.9.0/24")])
+        hits, _ = shadowed([hc_allow(), blanket_deny(destinationRanges=["10.128.0.45/32", "10.45.9.3/32"])], [full, partial])
+        excerpt = hits[0]["excerpt"]
+        self.assertIn(": node-a, node-b;", excerpt)
+        self.assertIn("; " + na.HC_SHADOW_PARTIAL_ALIAS_NOTE.format(names="node-b") + ";", excerpt)
+        self.assertEqual(na._destination_match(blanket_deny(destinationRanges=["10.45.9.3/32"]), partial, "p1"), na.DESTINATION_MATCH_PARTIAL_ALIAS)
+
+    def test_a_wide_destination_range_on_an_unseen_network_is_undecided(self):
+        """A DENY narrowed to a range that can hold an unseen Autopilot node is
+        undecided, as the same DENY without ranges is; only one naming single
+        addresses, GKE's per-load-balancer shape, stays quiet."""
+        network = na._network_key(NETWORK, "p1")
+        autopilot = {"autopilot_networks": {network: {"ap-1"}}}
+        wide = blanket_deny(destinationRanges=["10.128.0.0/20"])
+        self.assertEqual(shadowed([hc_allow(), wide], [], **autopilot), ([], ["deny-web (shadowing allow-hc)"]))
+        self.assertEqual(shadowed([hc_allow(), wide], [], clusters_unread=["p1"]), ([], ["deny-web (shadowing allow-hc)"]))
+        hidden = hc_allow(targetTags=["gk3-pool"])
+        self.assertEqual(shadowed([hidden, wide], [backend()]), ([], ["deny-web (shadowing allow-hc)"]))
+        # One wide range among single addresses is wide.
+        mixed = blanket_deny(destinationRanges=["198.51.100.20/32", "10.128.0.0/20"])
+        self.assertEqual(shadowed([hc_allow(), mixed], [], **autopilot), ([], ["deny-web (shadowing allow-hc)"]))
+        for ranges in (["198.51.100.20"], ["198.51.100.20/32"], ["198.51.100.20/32", "203.0.113.9"]):
+            with self.subTest(ranges=ranges):
+                single = blanket_deny(destinationRanges=ranges)
+                self.assertEqual(shadowed([hc_allow(), single], [], **autopilot), ([], []))
+        # Visible instances outside a wide range on a plain network: clear.
+        self.assertEqual(shadowed([hc_allow(), wide], [backend(networkInterfaces=[node_nic("10.130.0.5", None)])]), ([], []))
+
+    def test_an_ipv4_destination_does_not_block_ipv6_probes(self):
+        """IPv6 probes do not reach an IPv4 destination range, so a DENY from
+        both world ranges aimed at an IPv4 address blocks only the IPv4 ones."""
+        node = backend(networkInterfaces=[node_nic()])
+        both_worlds = blanket_deny(sourceRanges=["0.0.0.0/0", "::/0"], destinationRanges=["10.128.0.45/32"])
+        v6_allow = hc_allow(sourceRanges=["2600:2d00:1:b029::/64"])
+        self.assertEqual(shadowed([v6_allow, both_worlds], [node]), ([], []))
+        dual_allow = hc_allow(sourceRanges=["35.191.0.0/16", "2600:2d00:1:b029::/64"])
+        hits, _ = shadowed([dual_allow, both_worlds], [node])
+        self.assertIn("probes from 35.191.0.0/16 that", hits[0]["excerpt"])
+        self.assertNotIn("2600:2d00:1:b029::/64", hits[0]["excerpt"])
+        # An IPv6 destination range beside the IPv4 one is not matched, so it
+        # does not bring the IPv6 probes back.
+        with_v6 = dict(both_worlds, destinationRanges=["10.128.0.45/32", "fd20::/64"])
+        self.assertEqual(shadowed([v6_allow, with_v6], [node]), ([], []))
+        # A DENY without destination ranges still blocks the IPv6 probes.
+        hits, _ = shadowed([v6_allow, blanket_deny(sourceRanges=["::/0"])], [node])
+        self.assertEqual(len(hits), 1)
+
+    def test_a_deny_covering_some_instances_names_only_those(self):
+        """A destination range over one backend's address leaves the others'
+        probes alone: the excerpt names that backend, and the per-instance
+        remediation and blocked ranges are worked out for it alone."""
+        covered = backend(name="node-a", networkInterfaces=[node_nic("10.128.0.45", "10.45.8.0/24")])
+        other = backend(name="node-b", networkInterfaces=[node_nic("10.128.0.46", "10.45.9.0/24")])
+        third = backend(name="node-c", networkInterfaces=[node_nic("10.128.0.47", "10.45.10.0/24")])
+        deny = blanket_deny(destinationRanges=["10.128.0.45/32", "10.45.10.0/24"])
+        hits, _ = shadowed([hc_allow(), deny], [covered, other, third])
+        excerpt = hits[0]["excerpt"]
+        self.assertIn("2 instance(s)", excerpt)
+        self.assertIn(": node-a, node-c;", excerpt)
+        self.assertNotIn("node-b", excerpt)
+        # A fix allow on a tag only node-a carries leaves node-c named.
+        tagged = dict(covered, tags={"items": ["web"]})
+        tagged_c = dict(third, tags={"items": ["api"]})
+        fix_a = hc_allow(name="fix", priority=800, targetTags=["web"])
+        hits, _ = shadowed([hc_allow(), deny, fix_a], [tagged, other, tagged_c])
+        excerpt = hits[0]["excerpt"]
+        self.assertIn("1 instance(s)", excerpt)
+        self.assertIn(": node-c;", excerpt)
+        self.assertIn("probes from 130.211.0.0/22, 35.191.0.0/16 that", excerpt)
+        # A partial fix at node-c leaves only the range it does not admit named.
+        part_c = dict(hc_allow(name="fix-c", priority=800, targetTags=["api"]), sourceRanges=["35.191.0.0/16"])
+        hits, _ = shadowed([hc_allow(), deny, fix_a, part_c], [tagged, other, tagged_c])
+        self.assertIn("probes from 130.211.0.0/22 that", hits[0]["excerpt"])
+        # With a full fix on node-c's tag too, the DENY blocks no probe.
+        full_c = hc_allow(name="fix-c", priority=800, targetTags=["api"])
+        self.assertEqual(shadowed([hc_allow(), deny, fix_a, full_c], [tagged, other, tagged_c]), ([], []))
+
+    def test_malformed_or_ipv6_destination_ranges_reach_nothing(self):
+        node = backend(networkInterfaces=[node_nic()])
+        for ranges in (["not-a-range"], ["10.128.0.45/40"], [None], ["2600:1900::/28"], ["::/0"]):
+            with self.subTest(ranges=ranges):
+                self.assertEqual(shadowed([hc_allow(), blanket_deny(destinationRanges=ranges)], [node]), ([], []))
+        # An IPv6 range is not matched, even against an IPv6 address it holds.
+        v6_node = backend(networkInterfaces=[{
+            "network": NETWORK, "networkIP": "fd20::5", "aliasIpRanges": [{"ipCidrRange": "fd20::/96"}],
+        }])
+        self.assertEqual(shadowed([hc_allow(), blanket_deny(destinationRanges=["fd20::/64"])], [v6_node]), ([], []))
+        # ...nor beside an IPv4 range that holds no address of the instance.
+        mixed = blanket_deny(destinationRanges=["10.200.0.0/24", "fd20::/64"])
+        self.assertEqual(shadowed([hc_allow(), mixed], [v6_node]), ([], []))
+        # One unreadable entry beside a good one does not hide the good one.
+        hits, _ = shadowed([hc_allow(), blanket_deny(destinationRanges=["junk", "10.128.0.45/32"])], [node])
+        self.assertEqual(len(hits), 1)
+        # An empty list is no destination restriction, as GCP reads it.
+        self.assertEqual(len(shadowed([hc_allow(), blanket_deny(destinationRanges=[])], [node])[0]), 1)
+
+    def test_an_instance_without_an_address_on_the_denys_network_is_not_reached(self):
+        """No `networkIP`, an unreadable one or an unreadable alias range: the
+        instance holds no address the ranges can name. An address on another
+        network's interface does not count either: that interface's traffic
+        meets the other network's rules."""
+        wide = blanket_deny(destinationRanges=["10.0.0.0/8"])
+        for nic in (
+            {"network": NETWORK},
+            {"network": NETWORK, "networkIP": ""},
+            {"network": NETWORK, "networkIP": "garbage", "aliasIpRanges": [{"ipCidrRange": "/24"}, "x", {}]},
+            {"network": NETWORK, "networkIP": "fd20::5"},
+        ):
+            with self.subTest(nic=nic):
+                self.assertEqual(shadowed([hc_allow(), wide], [backend(networkInterfaces=[nic])]), ([], []))
+        two_nics = backend(networkInterfaces=[
+            {"network": OTHER_NETWORK, "networkIP": "10.1.0.5"},
+            {"network": NETWORK, "networkIP": "192.168.0.5"},
+        ])
+        self.assertEqual(shadowed([hc_allow(), wide], [two_nics]), ([], []))
+        self.assertEqual(len(shadowed([hc_allow(), blanket_deny(destinationRanges=["192.168.0.0/24"])], [two_nics])[0]), 1)
+        # Alias ranges are read without a `networkIP` too.
+        alias_only = backend(networkInterfaces=[{"network": NETWORK, "aliasIpRanges": [{"ipCidrRange": "10.45.8.0/24"}]}])
+        self.assertEqual(len(shadowed([hc_allow(), wide], [alias_only])[0]), 1)
+
+    def test_a_deny_without_destination_ranges_reaches_instances_without_addresses(self):
+        """Unchanged: a DENY with no destination ranges applies to every
+        address, so an instance whose addresses were not read is still reached."""
+        bare = backend()
+        self.assertNotIn("networkIP", bare["networkInterfaces"][0])
+        self.assertEqual(len(shadowed([hc_allow(), blanket_deny()], [bare])[0]), 1)
+        self.assertTrue(na._destination_match(blanket_deny(), bare, "p1") == na.DESTINATION_MATCH_FULL)
 
     def test_a_deny_covering_part_of_the_ports_is_not_flagged(self):
         """`gke-<cluster>-exkubelet` denies tcp:10255 from the internet; a

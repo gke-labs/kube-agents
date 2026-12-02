@@ -247,6 +247,7 @@ class DelegationCeilingTest(unittest.TestCase):
             "networking-world-open-ingress",
             "networking-health-check-shadowed",
             "networking-health-check-shadowed-partial",
+            "networking-health-check-shadowed-destination",
             "networking-shared-vpc-host-read",
             "networking-orphaned-cluster-firewall-rule",
             "networking-service-owned-firewall-rules",

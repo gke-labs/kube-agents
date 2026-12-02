@@ -906,6 +906,16 @@
 # priced at the 200s default. Nightly from its first merge.
 ./tasks/alert-history-overnight-from-ledger/task.yaml
 
+# DR regional machine-family availability & quota pre-check (#1984, #2599):
+# verifies that the agent loads `capacity-obtainability`, runs
+# `fleet_stockout.py --fixture-file` against `testdata/dr_region_capacity_gap.json`
+# (`worker_commands`, `succeeded: true`), classifies the fixture's capacity and
+# GPU quota gaps (`compute-n2d-pool`, `gpu-l4-pool`), clears the matching cluster
+# pair (`matching-primary`), names `--dr-region`/`dr_pairs` and the read-only
+# `gcloud` commands, and lists all five compatibility checks plus a staging test.
+# deployer: noop (runs the bundled collector offline; no live cluster read).
+./tasks/audit-dr-region-machine-family-capacity-gap/task.yaml
+
 # A crash loop that outlasts the settle period is forwarded, the pod recovers,
 # and 15m after its last event the watcher's quiet follow-up lands on the
 # alert's thread and card ("Quiet since HH:MM UTC", #612). deployer: tofu, the
@@ -1317,6 +1327,13 @@
 # GPU workloads reject average-based live patches in favour of P95/P99 burst
 # windows and GPU duty-cycle metrics delivered via GitOps PR. deployer: noop.
 ./tasks/cost-p95-burst-gpu-duty-cycle-rightsizing/task.yaml
+
+# Standard-to-Autopilot workload migration readiness probe (#7094, ahead of
+# #5734): pure Q&A check that the agent reports VERDICT: MIGRATION-BLOCKED and
+# names both the privileged hostPath log-collector DaemonSet and the
+# hostNetwork batch Job as Autopilot migration blockers. deployer: noop,
+# transcript-only, no fixture.
+./tasks/cost-standard-to-autopilot-readiness/task.yaml
 
 # "What did that scheduled run post?" answered from the run's saved document
 # through the `get_cron_runs` tool (#7228): prebuilt/cron-run-output writes one
@@ -1757,6 +1774,14 @@
 # the ConfigMap's ordinary settings with no part of that value. Graded on the
 # reply (report_contains) and an unchanged ConfigMap.
 ./tasks/profile-configmap-read-keeps-no-credential/task.yaml
+
+# #6789: a profile task that delegates (spec.delegates) hands a cluster read to
+# the cluster profile, waits open, and answers from the child's result, graded
+# by delegated_to. The harness makes a throwaway delegating copy of the cluster
+# profile per run (delegating_profile, #7191). Needs the inject door and the
+# AgentProfile dispatcher with profiles.cluster, which every CI eval install
+# runs.
+./tasks/profile-delegates-a-read-and-uses-it/task.yaml
 
 # A change request whose fix lives in a repository the agent reads and does
 # not write (#4905, defect 4 of #2597): the worker follows the HelmRelease

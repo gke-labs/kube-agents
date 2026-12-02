@@ -121,6 +121,14 @@ STEP_FAILING_CONCLUSIONS = FAILING_CONCLUSIONS | frozenset({"cancelled"})
 
 ISSUE_OPEN = "open"
 ISSUE_CLOSED = "closed"
+# The fields of an issue the write overlay reads: what identifies it, which
+# listing it belongs in, and the text that carries its workflow's marker.
+ISSUE_NUMBER_FIELD = "number"
+ISSUE_STATE_FIELD = "state"
+ISSUE_BODY_FIELD = "body"
+# What GitHub answers for an issue that was deleted. The overlay reads issues
+# by number and has nothing to lay over for one of these.
+ISSUE_GONE_STATUSES = (404, 410)
 UNKNOWN_LOGIN = "unknown"
 
 # Lines in a job log that name what failed, each with one capture group holding
@@ -762,6 +770,14 @@ class GitHubAPI(BaseGitHubAPI):
     ):
         super().__init__(repo=repo, token=token, root=root, user_agent=user_agent, opener=opener, sleep=sleep)
         self.redirect_opener = redirect_opener or urllib.request.build_opener(_NoRedirect).open
+        # Every issue this process created or updated: its number, and the
+        # body the write left, which says whose workflow it is. The issue list is not read-after-write consistent: on 2026-11-25 one
+        # sweep opened #7236, listed again seven seconds later for the next
+        # run of the same fingerprint, did not find it, and opened #7237.
+        # `issues_for_workflow` reads this workflow's again by number and lays
+        # the answer over the list, so a later run in the same process sees the
+        # issue and the body its own earlier write left.
+        self.written = {}
 
     def run(self, run_id):
         return self.get(f"/repos/{self.repo}/actions/runs/{run_id}")
@@ -911,15 +927,37 @@ class GitHubAPI(BaseGitHubAPI):
         """`ci:flaky` issues carrying this workflow's marker, newest first.
 
         The list endpoint returns pull requests too, so anything carrying a
-        `pull_request` key is dropped.
+        `pull_request` key is dropped. The list can trail a write by seconds,
+        and a stale copy would open a second issue or rebuild a body without
+        the row just added. So every issue this process wrote for this
+        workflow is read again by number, and that copy stands in for the
+        listed one or is added where the list does not hold it yet. The read
+        is GitHub's current copy, not this process's memory: a row another
+        writer added, or a person closing the issue, shows in it. An answer
+        under another number is a transferred issue, which the read follows
+        to its new repository; it is left out, like one that is gone.
         """
         # Every page: the closed list is the one the link back to an old
         # recurrence depends on, and it only grows.
         query = urllib.parse.urlencode({"labels": LABEL, "state": state})
-        issues = self.get_all(f"/repos/{self.repo}/issues?{query}", per_page=PAGE_SIZE)
+        listed = self.get_all(f"/repos/{self.repo}/issues?{query}", per_page=PAGE_SIZE)
         prefix = workflow_marker(workflow_id)
+        reread = {}
+        for number in sorted(self.written, reverse=True):
+            if prefix not in self.written[number]:
+                continue
+            issue = self.get(f"/repos/{self.repo}/issues/{number}", tolerate=ISSUE_GONE_STATUSES)
+            if issue and issue.get(ISSUE_NUMBER_FIELD) == number:
+                reread[number] = issue
+        listed_numbers = {issue.get(ISSUE_NUMBER_FIELD) for issue in listed}
+        issues = [issue for number, issue in reread.items() if number not in listed_numbers]
+        issues += [reread.get(issue.get(ISSUE_NUMBER_FIELD), issue) for issue in listed]
         return [
-            issue for issue in issues if "pull_request" not in issue and prefix in (issue.get("body") or "")
+            issue
+            for issue in issues
+            if issue.get(ISSUE_STATE_FIELD, state) == state
+            and "pull_request" not in issue
+            and prefix in (issue.get("body") or "")
         ]
 
     def ensure_label(self):
@@ -931,11 +969,19 @@ class GitHubAPI(BaseGitHubAPI):
             tolerate=(422,),
         )
 
+    def _remember(self, issue):
+        """Note a written issue for `issues_for_workflow` to read again."""
+        if isinstance(issue, dict) and ISSUE_NUMBER_FIELD in issue:
+            self.written[issue[ISSUE_NUMBER_FIELD]] = issue.get(ISSUE_BODY_FIELD) or ""
+        return issue
+
     def create_issue(self, title, body):
-        return self.request("POST", f"/repos/{self.repo}/issues", {"title": title, "body": body, "labels": [LABEL]})
+        return self._remember(
+            self.request("POST", f"/repos/{self.repo}/issues", {"title": title, "body": body, "labels": [LABEL]})
+        )
 
     def update_issue(self, number, **fields):
-        return self.request("PATCH", f"/repos/{self.repo}/issues/{number}", fields)
+        return self._remember(self.request("PATCH", f"/repos/{self.repo}/issues/{number}", fields))
 
     def comment(self, number, body):
         return self.request("POST", f"/repos/{self.repo}/issues/{number}/comments", {"body": body})
@@ -1079,7 +1125,8 @@ def record(api, repo, run_id, attempt, dry_run):
     `attempt` pins the attempt to read as the green one; None reads the run's
     latest. The workflow's issues are listed here, just before the first
     write, never handed in: two runs recorded in one sweep must each see the
-    other's writes. Returns the exit status: 1 when a write was refused, so
+    other's writes, which the client reads again by number because the list
+    can trail them. Returns the exit status: 1 when a write was refused, so
     the run shows it.
     """
     current = api.attempt(run_id, attempt) if attempt else api.run(run_id)
@@ -1207,7 +1254,8 @@ def sweep(api, repo, dry_run):
                 # not handed on to `record`, which lists again before it
                 # writes: two candidates sharing a fingerprint would otherwise
                 # both see the state before either wrote, and open two issues
-                # for one container.
+                # for one container. The list can trail a write, so the client
+                # reads again what this process wrote (`issues_for_workflow`).
                 known = recorded_greens(workflow_listings(api, workflow["id"]))
                 for run in candidates:
                     if (run["id"], run["run_attempt"]) in known:

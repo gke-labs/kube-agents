@@ -32,6 +32,18 @@ include_holds).
 
 Every other command, and every command on an install that excludes
 nothing, is returned unchanged.
+
+One rule here does not depend on an exclusion. A `logging read` of the profile
+role gets a clause that leaves out the container logs of the namespaces the
+broker names (without_namespace_logs): the profile namespace and the platform
+namespace. The clause goes on with the same guards as the exclusion clause. A
+read whose filter can't take it, or whose flags can't be walked, is refused.
+A release track that this module does not know is not a `logging read` here;
+task confinement refuses it, as it refuses each track.
+
+The Logging body of the Cloud API relay gets the same clause for a profile
+caller (filter_without_namespace_logs), joined with the exclusion clause when
+the install excludes a cluster.
 """
 
 from __future__ import annotations
@@ -108,6 +120,25 @@ UNREADABLE_LISTING_FILTER = (
 UNREADABLE_COMMAND = (
     "this install excludes clusters, and the broker can't read this command's flags"
     " to tell which cluster it names"
+)
+
+# Cloud Logging's resource type for a container's log entries, and its label
+# for the namespace (without_namespace_logs).
+LOG_CONTAINER_TYPE = 'resource.type="k8s_container"'
+LOG_NAMESPACE_LABEL = "resource.labels.namespace_name"
+LOG_CLAUSE_AND = " AND "
+WITHHELD_FILTER = (
+    "a profile task's logging read leaves out the container logs of the profile namespace and of"
+    " the platform namespace, and the broker can't add that clause to this filter safely (an open"
+    " string, a single quote, a -- comment, unbalanced parentheses or a second filter); fix the filter"
+)
+WITHHELD_COMMAND = (
+    "a profile task's logging read leaves out the container logs of the profile namespace and of"
+    " the platform namespace, and the broker can't read this command's flags to add that clause"
+)
+WITHHELD_NAMESPACES_UNKNOWN = (
+    "a profile task's logging read leaves out the container logs of the profile namespace and of"
+    " the platform namespace, and the broker can't name those namespaces on this install"
 )
 
 
@@ -306,6 +337,80 @@ def scoped_argv(argv: list[str], exclusions: scope_exclude.Exclusions) -> list[s
     if clause is None:
         return argv
     return _with_log_exclusion(argv, surface, clause)
+
+
+class WithheldLogs(Exception):
+    """A `logging read` the broker can't hold to the namespace clause."""
+
+
+def namespace_log_clause(namespaces: frozenset[str]) -> str:
+    """One Logging query term that drops the container log entries of every
+    namespace in namespaces: a single anchored regex on the namespace label, as
+    the exclusion clause is one on the cluster label. It names no cluster, so
+    the entries of a namespace with one of these names are dropped on each
+    cluster of the project: more than the rule, never less. The caller holds
+    each name to the DNS label grammar, so it needs no escaping in the regex
+    or the quotes."""
+    names = scope_exclude.LOG_REGEX_OR.join(sorted(namespaces))
+    match = (
+        f"{LOG_NAMESPACE_LABEL}{scope_exclude.LOG_REGEX_MATCH}"
+        f"{_QUOTE}{scope_exclude.LOG_REGEX_OPEN}{names}{scope_exclude.LOG_REGEX_CLOSE}{_QUOTE}"
+    )
+    return f"{scope_exclude.LOG_CLAUSE_NOT}{_OPEN}{LOG_CONTAINER_TYPE}{LOG_CLAUSE_AND}{match}{_CLOSE}"
+
+
+def without_namespace_logs(argv: list[str], namespaces: frozenset[str] | None) -> list[str]:
+    """argv with a `logging read` filter that leaves out the container logs of
+    namespaces; argv itself for another command.
+
+    For the profile role (credential_proxy), after scoped_argv and before task
+    confinement and policy, so each judges the command that will run. Unlike
+    scoped_argv it never passes a `logging read` it can't hold: one whose flags
+    can't be walked, one whose filter can't take the clause, and any at all
+    when namespaces is None or empty (the broker can't name them) raise
+    WithheldLogs. A help query gets the clause as each other read does, in
+    each spelling of the flag: a clause on a help query changes nothing.
+    """
+    if not argv or os.path.basename(argv[0]) != GCLOUD:
+        return argv
+    walked = _gcloud_walk(argv)
+    if walked is None:
+        if frozenset(LOGGING_READ) <= set(argv):
+            raise WithheldLogs(WITHHELD_COMMAND)
+        return argv
+    _, surface, words = walked
+    if words[:len(LOGGING_READ)] != LOGGING_READ:
+        return argv
+    if not namespaces:
+        raise WithheldLogs(WITHHELD_NAMESPACES_UNKNOWN)
+    try:
+        return _with_log_exclusion(argv, surface, namespace_log_clause(namespaces))
+    except scope_exclude.ExcludedCluster as exc:
+        raise WithheldLogs(WITHHELD_FILTER) from exc
+
+
+def filter_without_namespace_logs(
+    text: str, exclusions: scope_exclude.Exclusions | None, namespaces: frozenset[str] | None
+) -> str:
+    """A profile caller's Logging filter (the relay's `entries:list` body) with
+    the install's exclusion clause, when it excludes a cluster, and the
+    namespace clause (namespace_log_clause) ANDed on, the two as one clause.
+
+    Unlike filter_with_exclusion it returns no filter that it did not check,
+    also on an install that excludes nothing and for a caller with no
+    exclusions: a filter that could swallow the clause, and each filter when
+    namespaces is None or empty (the broker can't name them), raise
+    WithheldLogs. A scope file the broker can't read raises
+    scope_exclude.ExcludedCluster, as it does for filter_with_exclusion.
+    """
+    if not namespaces:
+        raise WithheldLogs(WITHHELD_NAMESPACES_UNKNOWN)
+    excluded = exclusions.log_exclusion_clause() if exclusions is not None else None
+    clauses = [clause for clause in (excluded, namespace_log_clause(namespaces)) if clause is not None]
+    try:
+        return _combine(text, LOG_CLAUSE_AND.join(clauses))
+    except scope_exclude.ExcludedCluster as exc:
+        raise WithheldLogs(WITHHELD_FILTER) from exc
 
 
 def check_cluster_reads(argv: list[str], exclusions: scope_exclude.Exclusions) -> None:

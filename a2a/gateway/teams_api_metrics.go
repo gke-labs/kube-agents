@@ -16,6 +16,7 @@ const (
 	teamsAPIMethodReact   = "conversations.activities.reactions.add"
 	teamsAPIMethodUnreact = "conversations.activities.reactions.remove"
 	teamsAPIMethodOpen    = "conversations.create"
+	teamsAPIMethodMembers = "conversations.members.list"
 )
 
 // teamsAPIMethodLabel is the method label for one passthrough call: the
@@ -23,7 +24,8 @@ const (
 // conversation's activities creates one, a PUT to an activity updates it,
 // a PUT or a DELETE under an activity's reactions adds or removes the bot's
 // own reaction, a POST to the conversations collection opens a personal
-// chat), other for anything else, a DELETE of an activity included: the
+// chat, a GET of one conversation's paged members lists them), other for
+// anything else, any other GET and a DELETE of an activity included: the
 // broker's passthrough admits a DELETE on the reactions path only, so the
 // adapter never deletes a message. The endpoint is the adapter's own, never
 // a user's text, and the label set is closed either way.
@@ -33,6 +35,13 @@ func teamsAPIMethodLabel(httpMethod, endpoint string) string {
 		return teamsAPIMethodOpen
 	}
 	if !strings.HasPrefix(path, teamsConversationsPath) {
+		return metricsLabelOther
+	}
+	if httpMethod == http.MethodGet {
+		conv, onMembers := strings.CutSuffix(strings.TrimPrefix(path, teamsConversationsPath), teamsMembersSuffix)
+		if onMembers && conv != "" && !strings.Contains(conv, "/") {
+			return teamsAPIMethodMembers
+		}
 		return metricsLabelOther
 	}
 	onActivities := strings.HasSuffix(path, teamsActivitiesSuffix)

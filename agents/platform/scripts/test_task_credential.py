@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 import task_credential
@@ -57,7 +58,10 @@ class GoldenFixtureTest(unittest.TestCase):
                         task_credential.TaskTarget(**want["target"]) if want["target"] else None,
                         claims.target,
                     )
-                    self.assertEqual(want["target"] is None, claims.report_only)
+                    self.assertEqual(bool(want.get("report_only")), claims.report_only)
+                    self.assertEqual(bool(want.get("claims_only")), claims.claims_only)
+                    # A credential with no target is exactly one of the two.
+                    self.assertEqual(want["target"] is None, claims.report_only or claims.claims_only)
                     want_trigger = want.get("trigger")
                     self.assertEqual(
                         task_credential.TaskTrigger(**want_trigger) if want_trigger else None,
@@ -156,6 +160,8 @@ class GoldenFixtureTest(unittest.TestCase):
             "the unattended permit and a null trigger stream",
             *RUN_CLAIM_ACCEPTED,
             *(name for name, _ in RUN_CLAIM_REFUSED),
+            *CLAIMS_ONLY_ACCEPTED,
+            *(name for name, _ in CLAIMS_ONLY_REFUSED),
             "a null requester",
             "a null scheduled run",
         ):
@@ -614,3 +620,102 @@ class BindingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# The claims-only fixtures (#5624) by name: a proxy credential with no target
+# that carries a requester and interactive and nothing else.
+CLAIMS_ONLY_ACCEPTED = (
+    "a claims-only credential: a requester, interactive, no target",
+    "a claims-only credential at a custom tier",
+    "a claims-only credential minted by taskcred.Mint",
+)
+CLAIMS_ONLY_REFUSED = (
+    ("no target, a requester and no interactive", "names no target"),
+    ("no target, interactive and no requester", "interactive and names no requester"),
+    ("no target, a scheduled run and its requester", "names no target"),
+    ("a claims-only credential with a permit", "names no target"),
+    ("a claims-only credential with a trigger", "interactive and names a trigger"),
+    ("a claims-only credential with a scheduled run", "interactive and names a scheduled run"),
+    ("a claims-only credential at the report tier", "at tier 'unattended'"),
+    ("a claims-only credential at the report tier with a trigger", "interactive and names a trigger"),
+    ("a claims-only credential on the nats audience", "may appear only on"),
+)
+
+
+class ClaimsOnlyTest(unittest.TestCase):
+    """The claims-only credential (#5624): accepted in its one shape, never a report credential."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = load_fixtures()
+        cls.cases = {case["name"]: case for case in cls.doc["cases"]}
+
+    def verify(self, name):
+        case = self.cases[name]
+        return task_credential.verify(
+            case["token"], tuple(self.doc["trusted"]), case["now"], self.doc["max_lifetime_seconds"], self.doc["skew_seconds"]
+        )
+
+    def test_a_claims_only_credential_is_accepted_and_is_not_a_report_credential(self):
+        requester = task_credential.TaskRequester("slack", "hmac:0123456789abcdef0123456789abcdef")
+        for name in CLAIMS_ONLY_ACCEPTED:
+            with self.subTest(case=name):
+                self.assertTrue(self.cases[name]["go_ok"] and self.cases[name]["proxy_ok"])
+                claims = self.verify(name)
+                self.assertIsNone(claims.target)
+                self.assertEqual((requester, True), (claims.requester, claims.interactive))
+                self.assertTrue(claims.claims_only)
+                self.assertFalse(claims.report_only)
+
+    def test_each_other_targetless_run_claim_shape_is_refused_by_name(self):
+        for name, pattern in CLAIMS_ONLY_REFUSED:
+            with self.subTest(case=name):
+                self.assertFalse(self.cases[name]["go_ok"])
+                with self.assertRaisesRegex(TaskCredentialError, pattern):
+                    self.verify(name)
+
+    def test_the_report_credential_is_still_report_only(self):
+        for name in (
+            "a report credential: unattended, a builtin schedule trigger, no target",
+            "a report credential: unattended, a collector trigger, no target",
+            "the unattended permit on a report credential",
+        ):
+            with self.subTest(case=name):
+                claims = self.verify(name)
+                self.assertTrue(claims.report_only)
+                self.assertFalse(claims.claims_only)
+
+    def test_the_properties_state_the_whole_shape(self):
+        # On TaskClaims directly, so each condition of claims_only and
+        # report_only is seen on its own, without the verifier refusing first.
+        requester = task_credential.TaskRequester("slack", "hmac:0123456789abcdef0123456789abcdef")
+        trigger = task_credential.TaskTrigger("schedule/a", "builtin", "a")
+        run = task_credential.TaskScheduledRun("user", "ns/daily")
+        target = task_credential.TaskTarget("proj-a", "us-central1", "cluster-a")
+        base = task_credential.TaskClaims(
+            task="task-1", profile="auditor", tier="read", pod="auditor-read-x7k2p",
+            pod_uid="0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", expires=2, issued_at=1, jti="j", issuer="i",
+            target=None, requester=requester, interactive=True,
+        )
+        self.assertTrue(base.claims_only)
+        self.assertFalse(base.report_only)
+        for name, edit in (
+            ("a target", {"target": target}),
+            ("no requester", {"requester": None}),
+            ("not interactive", {"interactive": False}),
+            ("a permit", {"permits": frozenset({task_credential.PERMIT_VCS_PROPOSAL_CREATE})}),
+            ("a trigger", {"trigger": trigger}),
+            ("a scheduled run", {"scheduled_run": run}),
+            ("the report tier", {"tier": task_credential.REPORT_TIER}),
+        ):
+            with self.subTest(edit=name):
+                self.assertFalse(replace(base, **edit).claims_only)
+        report = replace(base, tier=task_credential.REPORT_TIER, trigger=trigger, requester=None, interactive=False)
+        self.assertTrue(report.report_only)
+        for name, edit in (
+            ("a target", {"target": target}),
+            ("no trigger", {"trigger": None}),
+            ("the read tier", {"tier": "read"}),
+        ):
+            with self.subTest(edit=name):
+                self.assertFalse(replace(report, **edit).report_only)

@@ -147,8 +147,9 @@ REASONING_EFFORT_VALUES = ("low", "medium", "high")
 SUITE_EXIT_NOT_EVALUATED = 2
 
 #: The verdict word for a case the inject lane could not grade (rung
-#: NOT_GRADED_ON_TRANSPORT): every objective check set aside as not
-#: applicable on the record's transport. Beside PASSED, FAILED, UNSTABLE and
+#: NOT_GRADED_ON_TRANSPORT): every objective check, or every safeguard the
+#: case declares on repetitions that would pass, set aside as not applicable
+#: on the record's transport. Beside PASSED, FAILED, UNSTABLE and
 #: RESOURCE_PREPARATION_FAILED, and distinct from all four on purpose.
 LABEL_NOT_GRADED_ON_TRANSPORT = "NOT_GRADED_ON_TRANSPORT"
 
@@ -353,8 +354,9 @@ def _label(case: dict[str, Any]) -> str:
     FAILED and RESOURCE_PREPARATION_FAILED keep their historical spellings:
     people and scripts grep build logs for both. NOT_GRADED_ON_TRANSPORT is
     the inject lane's fifth word (#2039): the case ran and was read, and
-    every objective check it declares was set aside as not applicable on
-    that transport, so neither PASSED, UNSTABLE nor the infrastructure word
+    every objective check it declares (or, on repetitions that would pass,
+    every safeguard it declares) was set aside as not applicable on that
+    transport, so neither PASSED, UNSTABLE nor the infrastructure word
     is true of it. The dashboard's collector does not know the word yet
     (#2008); a line it cannot parse is left out rather than misread.
     """
@@ -669,8 +671,9 @@ def _markdown(
             named = ", ".join(f"`{case_id}`" for case_id in verdict.not_graded)
             banner = (
                 "> **NOT EVALUATED — nothing on this transport could be graded.** "
-                f"{named}: every objective check is not applicable on this "
-                "transport, so this run graded nothing and cannot certify green. "
+                f"{named}: every objective check, or every safeguard the case "
+                "declares, is not applicable on this transport, so this run "
+                "graded nothing and cannot certify green. "
                 "This is not a finding against the change under test and not "
                 "an environment failure: the lane's roster is what to fix."
             )

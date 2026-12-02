@@ -44,8 +44,8 @@ As a sidecar, the same flags go in the container's `args`:
 
 ```yaml
 - name: k8s-api-proxy
-  # Replace X.Y.Z with a kube-agents release.
-  image: ghcr.io/gke-labs/kube-agents/kube-proxy:X.Y.Z
+  # Replace X.Y.Z with a kube-agents release that ships this image, or a commit SHA tag (see the module README).
+  image: ghcr.io/gke-labs/kube-agents/k8s-api-proxy:X.Y.Z
   args:
     - --listen-addr=127.0.0.1:8443
     - --tls-cert-file=

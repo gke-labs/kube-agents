@@ -1615,8 +1615,8 @@ spec:
                         The same reserved names and reserved sources as SidecarVolumes are refused
                         at admission -- a ServiceAccount token projection for the "a2a-bus"
                         audience, or a reference to <agent>-a2a-nats-creds, <agent>-a2a-nats-config,
-                        <agent>-a2a-callout-keys, <agent>-a2a-nats-tls, <agent>-a2a-nats-ca or
-                        <agent>-a2a-task-signing-key -- and
+                        <agent>-a2a-callout-keys, <agent>-a2a-nats-tls, <agent>-a2a-nats-ca,
+                        <agent>-a2a-task-signing-key or <agent>-a2a-session-signing-key -- and
                         dropped from the render on an install
                         running the A2A surface.
                       items:
@@ -5503,8 +5503,8 @@ spec:
                         ServiceAccount token projection for the "a2a-bus" audience, or a reference
                         to one of the Secrets the operator renders bus credentials into
                         (<agent>-a2a-nats-creds, <agent>-a2a-nats-config, <agent>-a2a-callout-keys,
-                        <agent>-a2a-nats-tls, <agent>-a2a-nats-ca, <agent>-a2a-task-signing-key),
-                        as either a secret volume or a projected secret source. The refusal is on
+                        <agent>-a2a-nats-tls, <agent>-a2a-nats-ca, <agent>-a2a-task-signing-key,
+                        <agent>-a2a-session-signing-key), as either a secret volume or a projected secret source. The refusal is on
                         the name and the shape of the source, not on what a given Secret happens to
                         hold at the time. Reading those Secrets through env is not refused here. On
                         an install running the A2A surface the same entries are dropped from the
@@ -11418,6 +11418,15 @@ spec:
                             type: string
                           type: array
                           x-kubernetes-list-type: set
+                        answerFeedback:
+                          default: true
+                          description: |-
+                            AnswerFeedback draws thumbs-up and thumbs-down buttons under each
+                            final answer on Teams, when the gateway serves it, and keeps each
+                            rating with its question and answer (a thumbs-down with its note) on
+                            the install for the feedback bucket's max age (30 days as provisioned).
+                            False hides the buttons and keeps nothing.
+                          type: boolean
                         appIdSecretRef:
                           description:
                             AppIdSecretRef securely references a Secret containing
@@ -11474,6 +11483,21 @@ spec:
                             - key
                           type: object
                           x-kubernetes-map-type: atomic
+                        backend:
+                          description: |-
+                            Backend names what serves Teams: "gateway", the A2A chat gateway's
+                            Teams backend (cards with buttons, the Stop button, answer feedback,
+                            the typing indicator and marks on a person's message), or "hermes",
+                            the Hermes gateway's Teams adapter (text and Adaptive Card replies).
+                            One of the two reads the install's Teams queue. No schema default: the
+                            API server would write one into every stored object it reads, so the
+                            operator reads absent as "gateway", unless it runs with
+                            A2A_TEAMS_BACKEND=false, which keeps every agent that names no backend
+                            on "hermes".
+                          enum:
+                            - gateway
+                            - hermes
+                          type: string
                         enabled:
                           default: false
                           description: Enabled toggles the Microsoft Teams integration.
@@ -11482,8 +11506,8 @@ spec:
                           description: |-
                             HomeChannel is the Teams conversation the agent's proactive posts go
                             to: on the Hermes path the default conversation for scheduled
-                            messages; with the gateway's Teams backend armed (the operator's
-                            A2A_TEAMS_BACKEND switch), the home its chat.notify route posts alerts
+                            messages; with the gateway serving Teams (backend "gateway"), the
+                            home its chat.notify route posts alerts
                             and reports into. A conversation id: "19:..." (a channel ends in
                             @thread.tacv2, a group or meeting chat in @thread.v2) or "a:..." (a
                             personal chat), never a thread (no ";messageid="); the gateway refuses
@@ -11725,10 +11749,10 @@ spec:
                     caBundleRef:
                       description: |-
                         CABundleRef names the CA certificates of a proxy that re-signs HTTPS.
-                        The credential broker, the A2A gateway and the Teams inbound receiver
-                        trust them beside the public CAs for every request they make out of the
-                        cluster, and the chart does the same for LiteLLM. The agent container
-                        gets nothing. It needs httpsProxy.
+                        The credential broker, the A2A gateway, the Teams inbound receiver and
+                        kube-proxy trust them beside the public CAs for every request they make
+                        out of the cluster, and the chart does the same for LiteLLM. The agent
+                        container gets nothing. It needs httpsProxy.
                       properties:
                         key:
                           default: ca.crt
@@ -13660,7 +13684,8 @@ spec:
                         person's last message ages out of the window. A 0 is a reading. Absent
                         until the first reading, after two polls in a row without one, while a
                         chat platform the install enables is served through Hermes (Microsoft
-                        Teams, unless the operator arms the gateway's Teams backend), and
+                        Teams on the Hermes path: spec.integration.teams.backend: hermes, or the
+                        operator's A2A_TEAMS_BACKEND=false with no backend named), and
                         while the served CRD
                         predates the field. Moves neither LastActiveTime nor
                         LastHumanActiveTime.

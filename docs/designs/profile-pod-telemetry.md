@@ -1,7 +1,8 @@
 # Telemetry and Log Shipping for Profile Pods
 
-> **STATUS: draft for a decision.** One part here ships: the adapter's per-tool line, with the task
-> id as its one task key ("The activity of a task"). This is the telemetry design for the epic
+> **STATUS: draft for a decision.** Two parts here ship: the adapter's per-tool line, with the
+> task id as its one task key ("The activity of a task"), and the log read rule of "Who can read
+> these lines". This is the telemetry design for the epic
 > [#6526](https://github.com/gke-labs/kube-agents/issues/6526), for its group
 > [#6674](https://github.com/gke-labs/kube-agents/issues/6674). Each network rule, port and record
 > below needs the decision of the security approver before any code, and the approver confirms
@@ -179,9 +180,10 @@ this document are in those logs: the adapter's lines, its copy of undecoded harn
 the failure reasons.
 
 - The broker already rewrites the filter of a logging read, on the exec route and on the Cloud
-  API relay, to drop the entries of an excluded cluster. We propose the same rewrite as the means
-  of this rule on each route that gives the profile role a log read, with a conformance row for
-  each.
+  API relay, to drop the entries of an excluded cluster. The same rewrite is the means of this
+  rule for a `gcloud logging read` of the profile role. A `kubectl logs` cannot take a clause,
+  so the broker refuses one in either namespace. These are the two routes that give the profile
+  role a log read, and a conformance row holds each.
 - A duty that must read the install's own logs gets a grant of its own.
 
 The broker-surface design ([`profile-broker-surface.md`](profile-broker-surface.md)) proposes to

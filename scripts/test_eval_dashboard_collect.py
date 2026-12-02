@@ -2968,7 +2968,7 @@ class TestNotEvaluatedRun(unittest.TestCase):
         inner = collect._dir_reader(NOTEVAL_TESTDATA / BUILD_108_NOT_EVALUATED)
         transport_line = (
             "❌ [2025-09-22T15:38:13Z] PR Smoke Test Evaluation Failed -- NOT EVALUATED: every case in the matrix was not graded"
-            " on this transport (every objective check not applicable), so this run graded nothing and cannot certify green."
+            " on this transport (every objective check or declared safeguard not applicable), so this run graded nothing and cannot certify green."
             " Not a finding against the change and not an environment failure: the lane's roster is what to fix."
             " See /logs/artifacts/eval-verdict.md (Total Duration: 1191s)"
         )
