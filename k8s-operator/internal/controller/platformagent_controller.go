@@ -1520,6 +1520,18 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if _, err := r.reconcileKubeProxy(ctx, renderAgent, otlpEndpoint, otlpDisabled, brokerProfiles); err != nil {
 		return ctrl.Result{}, err
 	}
+	// The session-signing public key, for the broker's session role, which
+	// renders only under the session pods' cluster view. Read after
+	// kube-proxy, which never renders it, so a failed read leaves kube-proxy's
+	// gate alone; it is the broker step's to return, as the profile read's is.
+	if brokerProfiles.err == nil && a2aSessionClusterViewEnabled(renderAgent) {
+		key, err := r.ensureA2ASessionSigningKeySecret(ctx, renderAgent)
+		if err != nil {
+			brokerProfiles.err = fmt.Errorf("failed to ensure the A2A session-signing key for the credential proxy: %w", err)
+		} else {
+			brokerProfiles.config.SessionSigningPublic = key.Public
+		}
+	}
 
 	// 10c. Reconcile the shell sandbox before the credential proxy, and both before
 	// the workload that connects to them. Neither client blocks on the proxy — the

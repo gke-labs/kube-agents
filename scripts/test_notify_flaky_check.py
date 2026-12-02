@@ -14,6 +14,7 @@ fingerprint drifted; and doubling a row when the same event is handled twice.
 
 import io
 import json
+import re
 import sys
 import time
 import unittest
@@ -751,6 +752,135 @@ class IssueListingTest(unittest.TestCase):
         self.assertEqual([i["number"] for i in api.issues_for_workflow(WORKFLOW_ID, "closed")], [999])
         self.assertEqual(len(calls), 2)
         self.assertIn("page=2", calls[1])
+
+
+class LaggingListingTest(unittest.TestCase):
+    """The issue list can trail a write. On 2026-11-25 one sweep opened #7236
+    for a `CodeQL` flake, listed again seven seconds later for the next run
+    with the same fingerprint, was not shown the new issue, and opened #7237.
+    The real client against a list that never shows this process's writes."""
+
+    LINES = ["Analyze / Analyze"]
+
+    def _api(self, listed_open=(), gone=False, moved=False):
+        writes = []
+        state = {"next": 900}
+        listed = [dict(issue) for issue in listed_open]
+        held = {}
+
+        class API(reporter.GitHubAPI):
+            def request(self, method, path, payload=None, tolerate=()):
+                single = re.search(r"/issues/(\d+)$", path)
+                if method == "GET" and single:
+                    # Current, unlike the list. None is a tolerated 404; a
+                    # transfer is followed to a copy under another number.
+                    number = int(single.group(1))
+                    return None if gone else dict(held[number], number=4 if moved else number)
+                if method == "GET":
+                    # Stale: the state before any write of this process.
+                    return [dict(issue) for issue in listed] if "state=open" in path and "page=1" in path else []
+                if method == "POST" and path.endswith("/issues"):
+                    state["next"] += 1
+                    writes.append(("create", state["next"]))
+                    held[state["next"]] = {"number": state["next"], "state": "open", **payload}
+                    return dict(held[state["next"]])
+                if method == "PATCH":
+                    number = int(single.group(1))
+                    writes.append(("update", number))
+                    held[number] = {"number": number, "state": "open", **payload}
+                    return dict(held[number])
+                writes.append((method, path))
+                return None
+
+        return API(REPO, "tok"), writes
+
+    def _record(self, run_id):
+        current = dict(attempt(2, "success"), id=run_id)
+        return reporter.occurrence(current, attempt(1, "failure"), 1321)
+
+    def _reconcile(self, api, run_id):
+        return reporter.reconcile(api, REPO, WORKFLOW_ID, "CodeQL", self.LINES, [self._record(run_id)])
+
+    def test_a_second_run_finds_the_issue_the_list_does_not_show_yet(self):
+        api, writes = self._api()
+        self.assertEqual(self._reconcile(api, 45649615878), "opened #901")
+        self.assertEqual(self._reconcile(api, 45649651190), "updated #901 (2 occurrences)")
+        self.assertEqual([kind for kind, _ in writes if kind in ("create", "update")], ["create", "update"])
+
+    def test_a_third_run_builds_on_the_body_the_second_wrote(self):
+        """A listed copy that trails an update would rebuild the body without
+        the row the update added."""
+        api, _ = self._api()
+        for run_id in (1, 2, 3):
+            self._reconcile(api, run_id)
+        (issue,) = api.issues_for_workflow(WORKFLOW_ID, "open")
+        self.assertEqual([record["run_id"] for record in reporter.occurrences_in(issue["body"])], [1, 2, 3])
+
+    def test_a_written_issue_replaces_its_stale_listed_copy_and_is_listed_once(self):
+        stale = existing_issue(77, self.LINES, [self._record(1)], workflow_id=WORKFLOW_ID)
+        api, _ = self._api([stale])
+        self.assertEqual(self._reconcile(api, 2), "updated #77 (2 occurrences)")
+        listed = api.issues_for_workflow(WORKFLOW_ID, "open")
+        self.assertEqual([issue["number"] for issue in listed], [77])
+        self.assertEqual([record["run_id"] for record in reporter.occurrences_in(listed[0]["body"])], [1, 2])
+
+    def test_an_open_issue_this_process_wrote_is_not_listed_as_closed(self):
+        api, _ = self._api()
+        self._reconcile(api, 1)
+        self.assertEqual(api.issues_for_workflow(WORKFLOW_ID, "closed"), [])
+
+    def test_a_written_issue_that_is_gone_is_left_out_and_does_not_raise(self):
+        api, _ = self._api(gone=True)
+        self._reconcile(api, 1)
+        self.assertEqual(api.issues_for_workflow(WORKFLOW_ID, "open"), [])
+
+    def test_a_transferred_issue_answering_under_another_number_is_left_out(self):
+        api, _ = self._api(moved=True)
+        self._reconcile(api, 1)
+        self.assertEqual(api.issues_for_workflow(WORKFLOW_ID, "open"), [])
+
+    def _server(self):
+        """One consistent GitHub, and a factory for clients of it: the sweep,
+        and whoever else writes beside it."""
+        issues = {}
+
+        class API(reporter.GitHubAPI):
+            def request(self, method, path, payload=None, tolerate=()):
+                single = re.search(r"/issues/(\d+)$", path)
+                if method == "GET" and single:
+                    return dict(issues[int(single.group(1))])
+                if method == "GET":
+                    wanted = "closed" if "state=closed" in path else "open"
+                    held = [dict(issue) for issue in issues.values() if issue["state"] == wanted]
+                    return held if "page=1" in path else []
+                if method == "POST" and path.endswith("/issues"):
+                    number = 901 + len(issues)
+                    issues[number] = {"number": number, "state": "open", **payload}
+                    return dict(issues[number])
+                if method == "PATCH":
+                    issues[int(single.group(1))].update(payload)
+                    return dict(issues[int(single.group(1))])
+                return None
+
+        return issues, lambda: API(REPO, "tok")
+
+    def test_a_row_another_writer_added_after_this_process_wrote_is_kept(self):
+        """A `run_id` dispatch runs beside a sweep. The sweep reads the issue
+        again and must not rebuild the body from what it wrote before."""
+        issues, client = self._server()
+        sweep, dispatch = client(), client()
+        self._reconcile(sweep, 1)
+        self._reconcile(dispatch, 2)
+        self.assertEqual(self._reconcile(sweep, 3), "updated #901 (3 occurrences)")
+        self.assertEqual([record["run_id"] for record in reporter.occurrences_in(issues[901]["body"])], [1, 2, 3])
+
+    def test_an_issue_closed_after_this_process_wrote_it_is_not_reopened_from_memory(self):
+        issues, client = self._server()
+        sweep = client()
+        self._reconcile(sweep, 1)
+        issues[901].update(state="closed")
+        self.assertEqual(self._reconcile(sweep, 2), "opened #902 (recurrence of #901)")
+        self.assertEqual([record["run_id"] for record in reporter.occurrences_in(issues[901]["body"])], [1])
 
 
 class JobLogTest(unittest.TestCase):

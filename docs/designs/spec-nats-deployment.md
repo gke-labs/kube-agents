@@ -320,7 +320,7 @@ Job, which reaches the CR as `Degraded`/`A2AProvisionFailed`.
 
 W is TBD - see Open questions. It is not just a cost knob; see the audit section.
 
-Six KV buckets ride the same JetStream deployment:
+Seven KV buckets ride the same JetStream deployment:
 
 - `runtime-state` - which agents are alive, what is in flight. Runtime state does not
   belong in git, and this is where it goes instead.
@@ -383,7 +383,7 @@ Six KV buckets ride the same JetStream deployment:
   asserted of one. 09 §3 owns the entry shape; the permissions are asserted in
   `a2a/authcallout` against the config the operator renders.
 - `feedback` - the 👍 and 👎 ratings chat users gave the gateway's answers, each with the
-  exchange it rated: user content that can hold cluster data. One of the two buckets with a
+  exchange it rated: user content that can hold cluster data. One of the buckets with a
   max age (`--ttl=720h`), which is its retention, and capped at 64MiB, which 👍 and 👎 share:
   past it a new rating is refused until older ones expire. The gateway's user is
   the only reader and writer of its records by grant, with the registry's four verbs on
@@ -392,8 +392,8 @@ Six KV buckets ride the same JetStream deployment:
   and the session-state deliver-subject residue above applies to `$KV.feedback.>` the
   same way. The gateway keeps nothing in a bucket without a max age. The chatops gateway
   design owns what a record holds ("Answer feedback").
-- `people` - one hashed key and a last-put time per chat person the gateway has seen. The
-  other bucket with a max age (`--ttl=720h`), which is its retention: NATS deletes a person
+- `people` - one hashed key and a last-put time per chat person the gateway has seen. Another
+  bucket with a max age (`--ttl=720h`), which is its retention: NATS deletes a person
   30 days after their last turn. Capped at 32MiB, about a hundred thousand entries: past it
   a put is refused and the count under-counts. The gateway's user is the only reader and
   writer of its records by grant, with the registry's four verbs on `KV_people`; provision
@@ -411,6 +411,15 @@ Six KV buckets ride the same JetStream deployment:
   dispatcher can still read every lease it has to re-adopt or fail. Provision and seed
   hold CREATE and INFO on it for the info-then-add guard. The dispatcher design owns
   what a record holds (`lib.LeaseRecord`).
+- `SCHEDULED_REPORTS` - one record per finished run of a schedule trigger, keyed
+  `<jobKey>.<taskID>`: the report, its delivery status, and where it was posted. The gateway
+  writes it before any post and is its only writer by grant, with STREAM.INFO and DIRECT.GET
+  on `KV_SCHEDULED_REPORTS` and no consumer verb. A 90-day max age (`--ttl=2160h`), a
+  256KiB value cap (the gateway cuts a report at 24KiB) and a 256MiB bucket cap: it is the
+  durable record later readers enumerate, and without the age a full bucket would refuse
+  every later run's record. Provision and seed hold CREATE and INFO on it for the
+  info-then-add guard. The [scheduling design](scheduling-on-profiles.md) owns what a
+  record holds (section 4).
 
 ## Accounts and connection-time authorization
 
@@ -1211,16 +1220,16 @@ ServiceAccount, so any container in that pod presenting a token for this audienc
 authenticates as `agent` - and `spec.deployment.sidecarVolumes` and `.extraVolumes` are
 copied into the pod verbatim. The operator therefore refuses and strips user-authored
 volumes by SOURCE as well as by name: a projection of this audience under any name, and a
-`secret` volume or projected `secret` source naming one of the six Secrets the bus renders
+`secret` volume or projected `secret` source naming one of the seven Secrets the bus renders
 with a credential or key in it. (Those two source fields only - the ones that mount the
 Secret into the container. `csi.nodePublishSecretRef` and the storage drivers' `secretRef`
 hand it to a node plugin instead, and are not matched.) The first three are
 `<agent>-a2a-nats-creds`, which holds the static users' passwords;
 `<agent>-a2a-nats-config`, whose `nats.conf` interpolates every one of those passwords in
 clear text; and `<agent>-a2a-callout-keys`, which signs the bus's own tokens. The other
-three are `<agent>-a2a-nats-tls` and `<agent>-a2a-nats-ca`, the bus's serving key and the CA
-key that can mint another, and `<agent>-a2a-task-signing-key`, the dispatcher's task-signing
-seed (#3889). The Secrets are cheaper than the projection, because reading one needs no
+four are `<agent>-a2a-nats-tls` and `<agent>-a2a-nats-ca`, the bus's serving key and the CA
+key that can mint another, `<agent>-a2a-task-signing-key`, the dispatcher's task-signing
+seed (#3889), and `<agent>-a2a-session-signing-key`, the gateway's session-signing seed (#5624). The Secrets are cheaper than the projection, because reading one needs no
 token at all. All of them are closed together, because closing one narrows the expensive
 route, leaves the cheap ones, and names the class while doing it.
 

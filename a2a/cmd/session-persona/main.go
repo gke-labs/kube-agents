@@ -9,10 +9,12 @@
 //
 //	session-persona -skills agents/cluster/skills -persona a2a/persona/session/persona.md -out /out/claude [-core-agent-out /out/core-agent-session]
 //
-// With -core-agent-out it also writes the same persona and skills in the
+// With -core-agent-out it also writes the persona and skills in the
 // core-agent harness's layout (coreagent.InstructionsFile and
 // coreagent.SkillsDir, with its own content manifest), which the worker
-// image ships read-only for a core-agent session pod.
+// image ships read-only for a core-agent session pod. That tree differs from
+// the Claude Code one in tool names: its text names core-agent's tools
+// (coreAgentLayout's toolNames).
 //
 // Of each skill, only SKILL.md is shipped. The skills' scripts and assets are not: the
 // session pod has no shell beyond the cluster view's kubectl and gcloud, and
@@ -120,7 +122,7 @@ var (
 		skillsDir:   coreagent.SkillsDir,
 		// core-agent surfaces skills through list_skills, load_skill and
 		// load_skill_resource (toolgrant.CoreAgentSkillTools).
-		toolNames: []toolRename{{regexp.MustCompile(`with\s+the\s+Skill\s+tool`), "with `load_skill`"}},
+		toolNames: []toolRename{{regexp.MustCompile(`with\s+the\s+Skill\s+tool\b`), "with `load_skill`"}},
 	}
 )
 

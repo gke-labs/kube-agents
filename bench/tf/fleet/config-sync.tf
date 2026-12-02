@@ -59,7 +59,7 @@ resource "google_gke_hub_feature_membership" "seeded_a_config_sync" {
   feature    = google_gke_hub_feature.configmanagement[0].name
   membership = google_gke_hub_membership.seeded_a[0].membership_id
   configmanagement {
-    management = "MANAGEMENT_AUTOMATIC"
+    management = "MANAGEMENT_MANUAL"
     config_sync {
       enabled = true
     }

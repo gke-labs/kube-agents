@@ -256,6 +256,27 @@ jobs:
           build-args: |
             KUBE_AGENTS_VERSION=${{ github.sha }}
 
+      # The stock proxy binary with nothing of kube-agents in it, for running the
+      # proxy outside an install; the kube-proxy image above is the one an
+      # install runs. The source label ties the GHCR package to this repository.
+      - name: Build and Push K8s API Proxy
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build-k8s-api-proxy
+        with:
+          context: .
+          file: deploy/k8s-api-proxy/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ github.ref == 'refs/heads/main' && format('ghcr.io/{0}/k8s-api-proxy:latest', env.IMAGE_REPOSITORY) || '' }}
+            ghcr.io/${{ env.IMAGE_REPOSITORY }}/k8s-api-proxy:${{ github.sha }}
+            ${{ env.CANDIDATE_REGISTRY_PREFIX }}/k8s-api-proxy:${{ github.sha }}
+          # The SHA it is tagged with, for `k8s-api-proxy --version` and the startup log.
+          build-args: |
+            KUBE_AGENTS_VERSION=${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
       - name: Build and Push Agent Sandbox
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: build-agent-sandbox
@@ -478,6 +499,7 @@ jobs:
           REPLAY_PROXY_DIGEST: ${{ steps.build-replay-proxy.outputs.digest }}
           CREDENTIAL_PROXY_DIGEST: ${{ steps.build-credential-proxy.outputs.digest }}
           KUBE_PROXY_DIGEST: ${{ steps.build-kube-proxy.outputs.digest }}
+          K8S_API_PROXY_DIGEST: ${{ steps.build-k8s-api-proxy.outputs.digest }}
           AGENT_SANDBOX_DIGEST: ${{ steps.build-agent-sandbox.outputs.digest }}
           PUBSUB_PLATFORM_DIGEST: ${{ steps.build-pubsub-platform.outputs.digest }}
           STOCKOUT_INVESTIGATOR_DIGEST: ${{ steps.build-stockout-investigator.outputs.digest }}
@@ -498,6 +520,7 @@ jobs:
           cosign sign --yes "ghcr.io/$IMAGE_REPOSITORY/replay-proxy@$REPLAY_PROXY_DIGEST"
           cosign sign --yes "ghcr.io/$IMAGE_REPOSITORY/credential-proxy@$CREDENTIAL_PROXY_DIGEST"
           cosign sign --yes "ghcr.io/$IMAGE_REPOSITORY/kube-proxy@$KUBE_PROXY_DIGEST"
+          cosign sign --yes "ghcr.io/$IMAGE_REPOSITORY/k8s-api-proxy@$K8S_API_PROXY_DIGEST"
           cosign sign --yes "ghcr.io/$IMAGE_REPOSITORY/agent-sandbox@$AGENT_SANDBOX_DIGEST"
           cosign sign --yes "ghcr.io/$IMAGE_REPOSITORY/pubsub-platform@$PUBSUB_PLATFORM_DIGEST"
           cosign sign --yes "ghcr.io/$IMAGE_REPOSITORY/gke-stockout-investigator@$STOCKOUT_INVESTIGATOR_DIGEST"
@@ -513,49 +536,3 @@ jobs:
           cosign sign --yes "ghcr.io/$IMAGE_REPOSITORY/a2a-dispatcher@$A2A_DISPATCHER_DIGEST"
           cosign sign --yes "ghcr.io/$IMAGE_REPOSITORY/hermes-bridge@$HERMES_BRIDGE_DIGEST"
           cosign sign --yes "ghcr.io/$IMAGE_REPOSITORY/web-console@$WEB_CONSOLE_DIGEST"
-
-      # The stock proxy binary with nothing of kube-agents in it, for running the
-      # proxy outside an install. The kube-proxy image above is the one an install
-      # runs. The source label ties the GHCR package to this repository.
-      #
-      # It is not in REQUIRED_RELEASE_IMAGES, so nothing the release ladder or
-      # autopush reads depends on it, and it must not be able to stop the images
-      # that are: it is built after they are pushed and signed, a failure here
-      # does not fail the job, and the timeout bounds a build that hangs. The
-      # signing step below then finds no digest and says so in a warning.
-      - name: Build and Push K8s API Proxy
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        id: build-k8s-api-proxy
-        continue-on-error: true
-        timeout-minutes: 20
-        with:
-          context: .
-          file: deploy/k8s-api-proxy/Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ github.ref == 'refs/heads/main' && format('ghcr.io/{0}/k8s-api-proxy:latest', env.IMAGE_REPOSITORY) || '' }}
-            ghcr.io/${{ env.IMAGE_REPOSITORY }}/k8s-api-proxy:${{ github.sha }}
-            ${{ env.CANDIDATE_REGISTRY_PREFIX }}/k8s-api-proxy:${{ github.sha }}
-          build-args: |
-            KUBE_AGENTS_VERSION=${{ github.sha }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-
-      # After the required images are signed, and unable to fail the job: an
-      # unsigned k8s-api-proxy is a warning on the run, since nothing verifies a
-      # commit image's signature and nothing requires this image. The digest is
-      # empty when the build step above failed, timed out, or pushed only some
-      # of its tags.
-      - name: Sign K8s API Proxy (GHCR)
-        env:
-          K8S_API_PROXY_DIGEST: ${{ steps.build-k8s-api-proxy.outputs.digest }}
-        run: |
-          sign_k8s_api_proxy() {
-            cosign sign --yes "ghcr.io/$IMAGE_REPOSITORY/k8s-api-proxy@$K8S_API_PROXY_DIGEST"
-          }
-          if [ -z "$K8S_API_PROXY_DIGEST" ]; then
-            echo "::warning::k8s-api-proxy has no digest for this commit: the build or one of its pushes failed, so nothing is signed and any tag that was pushed is unsigned; see the Build and Push K8s API Proxy step."
-          elif ! sign_k8s_api_proxy; then
-            echo "::warning::k8s-api-proxy was pushed for this commit but could not be signed."
-          fi

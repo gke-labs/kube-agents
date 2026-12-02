@@ -49,7 +49,12 @@ const (
 	EnvCredentialProxyURL       = "CREDENTIAL_PROXY_URL"             // #nosec G101 -- an env var name, not a credential
 	EnvCredentialProxyTokenFile = "CREDENTIAL_PROXY_TOKEN_FILE"      // #nosec G101 -- an env var name, not a credential
 	EnvCredentialProxyTaskToken = "CREDENTIAL_PROXY_TASK_TOKEN_FILE" // #nosec G101 -- an env var name, not a credential
-	taskCredentialHeader        = "X-Kube-Agents-Task-Credential"    // #nosec G101 -- a header name, not a credential
+	// EnvCredentialProxySessionToken names a session turn's credential file
+	// (turncredential.go). Its own name, so the broker client's profile-task
+	// mode (keyed on CREDENTIAL_PROXY_TASK_TOKEN_FILE) never switches on for a
+	// session turn.
+	EnvCredentialProxySessionToken = "CREDENTIAL_PROXY_SESSION_TOKEN_FILE" // #nosec G101 -- an env var name, not a credential
+	taskCredentialHeader           = "X-Kube-Agents-Task-Credential"       // #nosec G101 -- a header name, not a credential
 	// The broker's ceiling on a task credential (task_credential.MAX_TOKEN_BYTES).
 	maxTaskCredentialBytes = 8192
 
