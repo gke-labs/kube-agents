@@ -261,6 +261,7 @@ class FileChange:
     is_binary: bool = False
     oversized: bool = False
     integrity_error: str = ""
+    rendered: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.path, str):
@@ -272,6 +273,7 @@ class FileChange:
             raise TypeError(f"FileChange.after must be bytes or None, got {type(self.after).__name__}")
         _require_bool(self.is_binary, "FileChange.is_binary")
         _require_bool(self.oversized, "FileChange.oversized")
+        _require_bool(self.rendered, "FileChange.rendered")
 
 
 @dataclass(frozen=True)
