@@ -562,6 +562,12 @@ func (p *harnessProc) kill(grace time.Duration) {
 // container attached with --target, which shares the namespace. Outside a
 // container (a local run, a test) only the group is signalled: kill(-1)
 // there would reach every process the user owns.
+//
+// core-agent's own cleanup (go-steer/core-agent#1599) ends the process group
+// of a bash call the harness cancels, and a headless run cancels on SIGINT and
+// SIGHUP. That covers a cancelled command's group only: a command that finished
+// and left a background child, a child that started a session of its own, and
+// the harness's other children (an MCP server) still need this.
 func (p *harnessProc) killLeftovers() {
 	_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
 	if adapterPID() == containerInitPID {
