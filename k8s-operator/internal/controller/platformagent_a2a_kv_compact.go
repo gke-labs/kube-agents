@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"os"
 	"strings"
 	"time"
 
@@ -136,11 +137,18 @@ func a2aKVCompactCommand(agent *agentv1alpha1.PlatformAgent) []string {
 	}
 }
 
+// a2aKVCompactOperatorRepository is the operator image's repository name.
+const a2aKVCompactOperatorRepository = "k8s-operator"
+
 // a2aKVCompactImage is the image the compact runs: the operator's own
-// (OPERATOR_IMAGE), as the bus migration's pods do (busMigrationImage). ""
-// when the manager was deployed without it, and then no compact Job is made.
+// (OPERATOR_IMAGE), else the published operator image at this build's
+// release tag, derived as the bus components' images are (a2aReleaseImage).
+// Either way its binary is this operator's version.
 func a2aKVCompactImage() string {
-	return busMigrationImage()
+	if img := os.Getenv(operatorImageEnvVar); img != "" {
+		return img
+	}
+	return deriveImageFromOperator(defaultPlatformAgentImage(), a2aKVCompactOperatorRepository)
 }
 
 // a2aKVCompactPodSpec is the compact's pod: its own ServiceAccount holding no
@@ -211,11 +219,11 @@ func buildA2ASessionStateCompactJob(agent *agentv1alpha1.PlatformAgent, now time
 }
 
 // a2aKVCompactWanted reports whether this pass may start the compact: the
-// current provision Job completed (provisioned), so the bucket exists; no
+// current provision Job completed (provisioned), so the bucket exists, and no
 // bus migration holds provisioning, since a migration takes the streams
-// apart underneath; and the manager knows its own image to run it on.
+// apart underneath.
 func a2aKVCompactWanted(agent *agentv1alpha1.PlatformAgent, provisioned bool) bool {
-	return provisioned && !busMigrationHoldsProvision(agent) && a2aKVCompactImage() != ""
+	return provisioned && !busMigrationHoldsProvision(agent)
 }
 
 // a2aJobFinished reports whether job has a true Complete or Failed

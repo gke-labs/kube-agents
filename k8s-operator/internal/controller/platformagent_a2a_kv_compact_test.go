@@ -456,16 +456,26 @@ func TestForgettingAnAgentClearsItsCompactRecords(t *testing.T) {
 	}
 }
 
-// Without OPERATOR_IMAGE there is no image to run the compact on, so no Job
-// is wanted, however provisioned the bus.
-func TestTheCompactWaitsForTheOperatorImage(t *testing.T) {
+// Without OPERATOR_IMAGE the compact runs the published operator image at
+// the build's own release tag, derived as the bus components' images are
+// (a2aReleaseImage), so the Job is made and its binary is this operator's
+// version.
+func TestTheCompactImageFallsBackToTheReleasedOperator(t *testing.T) {
 	agent := a2aTestAgent()
 	t.Setenv(operatorImageEnvVar, "")
-	if a2aKVCompactWanted(agent, true) {
-		t.Error("the compact is wanted with no operator image to run it on")
+	t.Setenv(platformAgentImageEnvVar, "")
+	want := deriveImageFromOperator(defaultPlatformAgentImage(), a2aKVCompactOperatorRepository)
+	if !strings.Contains(want, "/k8s-operator:") {
+		t.Fatalf("the derived image %q is not the operator's repository", want)
+	}
+	if got := buildA2ASessionStateCompactJob(agent, kvCompactTestHour).Spec.Template.Spec.Containers[0].Image; got != want {
+		t.Errorf("image %q with no OPERATOR_IMAGE, want %q", got, want)
+	}
+	if !a2aKVCompactWanted(agent, true) {
+		t.Error("the compact is not wanted on a provisioned bus with no OPERATOR_IMAGE")
 	}
 	t.Setenv(operatorImageEnvVar, kvCompactTestOperatorImage)
-	if !a2aKVCompactWanted(agent, true) {
-		t.Error("the compact is not wanted on a provisioned bus with the operator image set")
+	if got := buildA2ASessionStateCompactJob(agent, kvCompactTestHour).Spec.Template.Spec.Containers[0].Image; got != kvCompactTestOperatorImage {
+		t.Errorf("image %q, want OPERATOR_IMAGE %q", got, kvCompactTestOperatorImage)
 	}
 }

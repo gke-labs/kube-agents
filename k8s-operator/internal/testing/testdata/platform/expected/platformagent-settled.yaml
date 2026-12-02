@@ -7299,22 +7299,22 @@ spec:
       automountServiceAccountToken: false
       containers:
         - command:
-            - sh
-            - -c
-            - |
-              set -eu
-              BUS_TOKEN="$(cat /var/run/secrets/a2a-bus/token)"
-              exec nats --server tls://platformagent-a2a-nats.kubeagents-system.svc:4222 --tlsca /etc/a2a-nats-ca/ca.crt --user ${BUS_USER} --password ${BUS_TOKEN} --inbox-prefix=_INBOX.kv-compact kv compact session-state -f
+            - /manager
+            - kv-compact
+            - --server
+            - tls://platformagent-a2a-nats.kubeagents-system.svc:4222
+            - --ca-file
+            - /etc/a2a-nats-ca/ca.crt
+            - --user
+            - kv-compact
+            - --token-file
+            - /var/run/secrets/a2a-bus/token
+            - --bucket
+            - session-state
           env:
-            - name: HOME
-              value: /tmp
-            - name: XDG_CONFIG_HOME
-              value: /tmp
-            - name: BUS_USER
-              value: system:serviceaccount:kubeagents-system:platformagent-a2a-kv-compact
             - name: GOMEMLIMIT
               value: 640MiB
-          image: natsio/nats-box:0.14.5
+          image: ghcr.io/gke-labs/kube-agents/k8s-operator:latest
           name: kv-compact
           resources:
             limits:
@@ -7332,19 +7332,16 @@ spec:
                 - ALL
             readOnlyRootFilesystem: true
           volumeMounts:
-            - mountPath: /tmp
-              name: tmp
             - mountPath: /var/run/secrets/a2a-bus
               name: a2a-bus-token
               readOnly: true
             - mountPath: /etc/a2a-nats-ca
               name: a2a-nats-ca
               readOnly: true
-          workingDir: /tmp
       restartPolicy: Never
       securityContext:
         runAsNonRoot: true
-        runAsUser: 1000
+        runAsUser: 65532
         seccompProfile:
           type: RuntimeDefault
       serviceAccountName: platformagent-a2a-kv-compact
@@ -7359,9 +7356,6 @@ spec:
         - configMap:
             name: platformagent-a2a-nats-ca-bundle
           name: a2a-nats-ca
-        - emptyDir:
-            sizeLimit: 64Mi
-          name: tmp
   ttlSecondsAfterFinished: 3600
 status: {}
 ---
