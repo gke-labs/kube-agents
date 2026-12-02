@@ -511,6 +511,8 @@ The run also writes a machine-readable report to `/tmp/kube-agents-upgrade-repor
 
 ### After an upgrade that rolls the bus
 
+<!-- TODO(#7907): once the operator reports a server outside the meta group on every pass (a Degraded reason), switch this check from each server's /jsz to that condition. -->
+
 An upgrade that changes the A2A bus's pod template, such as its image, restarts a three-server bus
 one server at a time. Each server rejoins the JetStream meta group as it comes back. Rarely, a
 server stays outside the group after its restart. A server's pod reports `Ready` before it rejoins,
