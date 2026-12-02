@@ -68,6 +68,15 @@ mcp>=2.3.0
 python-dotenv
 pyyaml
 
+# tests/test_chat_client_uses_the_proxy.py sends a request through the
+# credential broker's Google Chat transport (google-api-python-client on
+# httplib2) to a proxy on loopback. PySocks is what makes httplib2 use a proxy
+# at all; the image installs the three by name (deploy/docker/Dockerfile), and
+# without them here that test skips on every runner.
+google-api-python-client
+google-auth-httplib2
+pysocks
+
 # agents/platform/scripts/task_credential.py verifies the dispatcher's task
 # credentials (Ed25519) for the credential broker's profile role. The broker
 # runs on the Hermes venv, which carries it through hermes-agent's own

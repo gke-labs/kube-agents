@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 )
 
 // The card stop (#3263): `stop` in a gateway conversation cancels the front
@@ -209,7 +210,7 @@ func (b *Bridge) cardStop(ctx context.Context, run *taskRun) {
 		b.finalizeCardStopError(run, err)
 		return
 	}
-	result := cardStopResult(resp)
+	result := cardStopResult(resp, run.act.Load())
 	part, err := lib.CardStopPart(lib.CardStop{CardStopResult: result})
 	if err != nil {
 		b.finalizeCardStopError(run, err)
@@ -312,8 +313,10 @@ func (b *Bridge) postCardStop(ctx context.Context, sessionID string, origin *lib
 }
 
 // cardStopResult is session-kv's answer as the result part's fields, each
-// list and title bounded (cardStopListMax, cardStopTitleMax).
-func cardStopResult(r *cardStopResponse) *lib.CardStopResult {
+// list and title bounded (cardStopListMax, cardStopTitleMax), each title
+// cleaned and given the run's full scrub first (cardStopTitle).
+func cardStopResult(r *cardStopResponse, act *activityState) *lib.CardStopResult {
+	seen := runSeen(act)
 	out := &lib.CardStopResult{
 		Stopped:    []lib.CardStopCard{},
 		Settled:    []lib.CardStopCard{},
@@ -328,14 +331,14 @@ func cardStopResult(r *cardStopResponse) *lib.CardStopResult {
 			out.ListsCut = true
 			break
 		}
-		out.Stopped = append(out.Stopped, lib.CardStopCard{ID: c.ID, Title: cardStopTitle(c.Title), PriorStatus: c.PriorStatus})
+		out.Stopped = append(out.Stopped, lib.CardStopCard{ID: c.ID, Title: cardStopTitle(c.Title, seen), PriorStatus: c.PriorStatus})
 	}
 	for _, c := range r.Settled {
 		if len(out.Settled) == cardStopListMax {
 			out.ListsCut = true
 			break
 		}
-		out.Settled = append(out.Settled, lib.CardStopCard{ID: c.ID, Title: cardStopTitle(c.Title)})
+		out.Settled = append(out.Settled, lib.CardStopCard{ID: c.ID, Title: cardStopTitle(c.Title, seen)})
 	}
 	var notStopped []cardStopCardRef
 	for _, c := range r.Failed {
@@ -347,14 +350,16 @@ func cardStopResult(r *cardStopResponse) *lib.CardStopResult {
 			out.ListsCut = true
 			break
 		}
-		out.NotStopped = append(out.NotStopped, lib.CardStopCard{ID: c.ID, Title: cardStopTitle(c.Title)})
+		out.NotStopped = append(out.NotStopped, lib.CardStopCard{ID: c.ID, Title: cardStopTitle(c.Title, seen)})
 	}
 	return out
 }
 
-// cardStopTitle is a card's title in at most cardStopTitleMax runes, the
-// "…" that marks a cut one included.
-func cardStopTitle(s string) string {
+// cardStopTitle is a card's title as a step title carries it (titleText:
+// cleaned, then the task's full scrub), in at most cardStopTitleMax runes,
+// the "…" that marks a cut one included.
+func cardStopTitle(s string, seen *answerscrub.Seen) string {
+	s = titleText(s, seen)
 	if utf8.RuneCountInString(s) <= cardStopTitleMax {
 		return s
 	}

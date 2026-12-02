@@ -900,7 +900,7 @@ func TestCardStepCarriesNoReportText(t *testing.T) {
 		{ID: "t_4", Title: "Check prod-d", Status: "done", Verdict: canary},
 		{ID: "t_5", Title: "Check prod-e", Status: "done", Verdict: "healthy but the key is " + canary},
 	} {
-		s := cardStep(c, 1, 3, "task-parent")
+		s := cardStep(c, 1, 3, "task-parent", nil)
 		raw, err := json.Marshal(s)
 		if err != nil {
 			t.Fatal(err)
@@ -919,7 +919,7 @@ func TestCardStepCarriesNoReportText(t *testing.T) {
 
 // A known verdict word passes through, lower-cased.
 func TestAKnownCardVerdictPassesThrough(t *testing.T) {
-	if got := cardStep(kanbanCardRow{ID: "t_1", Title: "x", Status: "done", Verdict: " Degraded "}, 1, 1, "").Subtask.Verdict; got != "degraded" {
+	if got := cardStep(kanbanCardRow{ID: "t_1", Title: "x", Status: "done", Verdict: " Degraded "}, 1, 1, "", nil).Subtask.Verdict; got != "degraded" {
 		t.Errorf("verdict = %q, want degraded", got)
 	}
 }
@@ -960,7 +960,7 @@ func TestDeliveredCardsAreBoundedByAgeAndCount(t *testing.T) {
 // the step and the subtask.
 func TestCardStepScrubsTheTitle(t *testing.T) {
 	const secret = "hunter2xyzzy-title"
-	s := cardStep(kanbanCardRow{ID: "t_1", Title: "Rotate creds password=" + secret, Status: "done"}, 1, 1, "")
+	s := cardStep(kanbanCardRow{ID: "t_1", Title: "Rotate creds password=" + secret, Status: "done"}, 1, 1, "", nil)
 	raw, _ := json.Marshal(s)
 	if strings.Contains(string(raw), secret) {
 		t.Errorf("a card title's secret reached the step: %s", raw)
@@ -977,17 +977,17 @@ func TestCardAnswerTextKeepsErrorTextBehindTheDebugSwitch(t *testing.T) {
 	done := kanbanCardRow{ID: "t_1", Title: "Check prod-a", Status: "done", Result: "prod-a is healthy"}
 	failed := kanbanCardRow{ID: "t_2", Title: "Check prod-b", Status: "failed", Err: "psql: FATAL " + errSecret}
 	blocked := kanbanCardRow{ID: "t_3", Title: "Check prod-c", Status: "blocked", BlockPayload: `{"question":"May I restart prod-c?"}`}
-	if got := cardAnswerText(done); got != "prod-a is healthy" {
+	if got := cardAnswerText(done, nil); got != "prod-a is healthy" {
 		t.Errorf("completed card answer = %q, want its report", got)
 	}
-	if got := cardAnswerText(blocked); got != "May I restart prod-c?" {
+	if got := cardAnswerText(blocked, nil); got != "May I restart prod-c?" {
 		t.Errorf("blocked card answer = %q, want its question", got)
 	}
-	got := cardAnswerText(failed)
+	got := cardAnswerText(failed, nil)
 	if strings.Contains(got, errSecret) || !strings.Contains(got, "t_2") || !strings.Contains(got, "failed") {
 		t.Errorf("failed card answer = %q, want a status line without the error text", got)
 	}
-	if got := cardAnswerText(kanbanCardRow{ID: "t_4", Title: "x", Status: "done", Err: errSecret}); strings.Contains(got, errSecret) {
+	if got := cardAnswerText(kanbanCardRow{ID: "t_4", Title: "x", Status: "done", Err: errSecret}, nil); strings.Contains(got, errSecret) {
 		t.Errorf("a completed card with no report answered with its error text: %q", got)
 	}
 	// A blocked card with no question in its payload answers with a status
@@ -996,23 +996,23 @@ func TestCardAnswerTextKeepsErrorTextBehindTheDebugSwitch(t *testing.T) {
 		{ID: "t_5", Title: "x", Status: "blocked", Err: errSecret},
 		{ID: "t_6", Title: "x", Status: "blocked", BlockPayload: `{"error":"` + errSecret + `"}`, Err: errSecret},
 	} {
-		if got := cardAnswerText(c); strings.Contains(got, errSecret) || !strings.Contains(got, c.ID) {
+		if got := cardAnswerText(c, nil); strings.Contains(got, errSecret) || !strings.Contains(got, c.ID) {
 			t.Errorf("blocked card %s answer = %q, want a status line without the error text", c.ID, got)
 		}
 	}
 	// The status line's title is scrubbed.
-	if got := cardAnswerText(kanbanCardRow{ID: "t_7", Title: "Rotate password=hunter2xyzzy-status", Status: "failed"}); strings.Contains(got, "hunter2xyzzy-status") {
+	if got := cardAnswerText(kanbanCardRow{ID: "t_7", Title: "Rotate password=hunter2xyzzy-status", Status: "failed"}, nil); strings.Contains(got, "hunter2xyzzy-status") {
 		t.Errorf("status line carries the title's secret: %q", got)
 	}
 	t.Setenv(debugErrorTextEnv, "true")
-	if got := cardAnswerText(failed); !strings.Contains(got, "psql: FATAL") {
+	if got := cardAnswerText(failed, nil); !strings.Contains(got, "psql: FATAL") {
 		t.Errorf("failed card answer with the debug switch on = %q, want its error text", got)
 	}
 	// Under the switch, as on an activity entry: the error's first line,
 	// scrubbed and capped, ahead of the worker's run summary.
 	loud := kanbanCardRow{ID: "t_8", Title: "x", Status: "failed", Result: "worker summary " + errSecret,
 		Err: "psql: FATAL password=hunter2loud " + strings.Repeat("y", 2*debugErrorTextCap) + "\nsecond line"}
-	got = cardAnswerText(loud)
+	got = cardAnswerText(loud, nil)
 	if strings.Contains(got, "hunter2loud") || strings.Contains(got, "second line") || strings.Contains(got, errSecret) ||
 		len(got) > debugErrorTextCap || !strings.Contains(got, "psql: FATAL") {
 		t.Errorf("failed card answer with the debug switch on = %q (%d bytes), want the error's first line, scrubbed, within %d bytes", got, len(got), debugErrorTextCap)
@@ -1023,7 +1023,7 @@ func TestCardAnswerTextKeepsErrorTextBehindTheDebugSwitch(t *testing.T) {
 // settled cards, not completed ones.
 func TestACardStepNamesItsEnd(t *testing.T) {
 	for status, want := range map[string]string{"done": "completed", "blocked": "blocked", "failed": "failed", "gave_up": "failed", "canceled": "canceled"} {
-		st := cardStep(kanbanCardRow{ID: "t_1", Title: "Check prod-a", Status: status}, 1, 2, "")
+		st := cardStep(kanbanCardRow{ID: "t_1", Title: "Check prod-a", Status: status}, 1, 2, "", nil)
 		if want := "Specialist check " + want + ": Check prod-a."; st.Title != want {
 			t.Errorf("%s card step title = %q, want %q", status, st.Title, want)
 		}

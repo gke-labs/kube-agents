@@ -224,7 +224,7 @@ const (
 // for, and, on a kanban_create that made a card, the card's id. A title is
 // the one place a value taken from the arguments is published, and it is a
 // short identifier the renderer needs (a cluster, a file's tail, a search
-// query, a card's title), passed through answerscrub.ScrubInline as a net. The
+// query, a card's title), given the task's full scrub (titleText) as a net. The
 // model's reasoning is read for the step boundary it marks and is not
 // published: a model that has read a secret may restate it, and a scrubber
 // is not a contract.
