@@ -1095,12 +1095,32 @@ class NetworkHostSubnetTest(unittest.TestCase):
         with patch.object(networking_audit, "run_gcloud_json", side_effect=warned):
             self.assertEqual(networking_audit.read_attached_projects(cmd), ([], "WARNING: Some requests did not respond"))
 
-    def test_a_secondary_range_no_swept_cluster_reports_on_is_named(self):
+    def test_a_secondary_range_no_swept_cluster_reports_on_is_a_note_not_a_gap(self):
+        """The host's own cluster's Pod range is used by no project in scope:
+        named in `notes`, which finish never counts, so the entry is not
+        limited and the run is not partial for it."""
         host_subnets = [subnet("shared", "10.0.0.0/24", [("pods", "10.4.0.0/20"), ("host-pods", "10.8.0.0/20")],
                                project="host")]
         _, _, active, _ = self.sweep(host={"subnets": host_subnets})
-        self.assertEqual(active[0]["limitations"],
+        self.assertNotIn("limitations", active[0])
+        self.assertEqual(active[0]["notes"],
                          networking_audit.NETWORK_HOST_RANGES_UNREAD.format(names="host-pods", host="host"))
+        # The floor is still a limitation beside the note.
+        _, _, active, _ = self.sweep(host={"subnets": host_subnets, "attached": attached("svc", "svc-out")})
+        self.assertIn(networking_audit.NETWORK_HOST_OUTSIDE.format(count=1, names="svc-out"), active[0]["limitations"])
+        self.assertIn("host-pods", active[0]["notes"])
+        self.assertNotIn("host-pods", active[0]["limitations"])
+
+    def test_the_note_reaches_the_manifest_target_and_no_limitation(self):
+        host_subnets = [subnet("shared", "10.0.0.0/24", [("pods", "10.4.0.0/20"), ("host-pods", "10.8.0.0/20")],
+                               project="host")]
+        per_project = {"host": {"subnets": host_subnets, "attached": attached("svc")}, "svc": self.svc_reads()}
+        with patch.object(networking_audit, "run_gcloud_json", side_effect=fleet_reads(per_project)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            targets = networking_audit.subnet_targets(["svc"], network_hosts=["host"])
+        target = {t["name"]: t for t in targets}["host/us-central1/shared"]
+        self.assertIn("host-pods", target["notes"])
+        self.assertNotIn("limitations", target)
 
     def test_a_swept_clusters_services_range_on_a_host_subnet_is_not_named(self):
         host_subnets = [subnet("shared", "10.0.0.0/24", [("pods", "10.4.0.0/20"), ("svc-services", "10.8.0.0/20")],
@@ -1139,6 +1159,27 @@ class NetworkHostSubnetTest(unittest.TestCase):
         self.assertEqual([t["cluster"] for t in skipped], ["host/UNENUMERATED_SUBNETS"])
         self.assertIn("the subnet listing of host failed", active[0]["limitations"])
         self.assertEqual([f["object"] for f in findings], ["SecondaryRange/pods"])
+
+    def test_a_swept_hosts_unlisted_subnet_is_not_called_a_narrowed_run(self):
+        """A Pod range on a host subnet the swept host's listing did not count
+        names that cause, not the narrowed-run reason."""
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set("svc", None, None, "host")
+        self.addCleanup(networking_audit.declared_scope.set, None, None)
+        psc = [subnet("shared", "10.0.0.0/29", [("pods", "10.4.0.0/20")], purpose="PRIVATE_SERVICE_CONNECT",
+                      project="host")]
+        _, _, active, _ = self.sweep(host={"subnets": psc})
+        limitations = active[0]["limitations"]
+        self.assertIn("the subnet listing of host did not name it among the subnets this sweep counts", limitations)
+        self.assertNotIn(networking_audit.NETWORK_HOST_SUBNETS_UNSWEPT.format(owner="host"), limitations)
+
+    def test_a_swept_projects_unlisted_subnet_is_not_called_outside_the_scope(self):
+        psc = [subnet("shared", "10.0.0.0/29", [("pods", "10.4.0.0/20")], purpose="PRIVATE_SERVICE_CONNECT",
+                      project="host")]
+        _, _, active, _ = self.sweep(projects=("host", "svc"), hosts=(), host={"subnets": psc})
+        limitations = active[0]["limitations"]
+        self.assertIn("the subnet listing of host did not name it among the subnets this sweep counts", limitations)
+        self.assertNotIn("outside this run's scope", limitations)
 
     def test_a_host_also_in_the_sweep_is_swept_once_as_a_project(self):
         calls = []
