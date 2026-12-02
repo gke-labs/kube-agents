@@ -13,7 +13,7 @@ python3 /opt/data/profiles/platform/skills/fleet-upgrade-verification/scripts/me
 ## What it reads
 
 - `istiod` Deployments and `ControlPlaneRevision` objects (`controlplanerevisions.mesh.cloud.google.com`) in `istio-system` and `asm-system` (namespaced reads).
-- `mutatingwebhookconfigurations` (`istio-sidecar-injector*`, used as fallback only when no active `istiod` or `ControlPlaneRevision` exists), `namespaces` (for namespace-level `istio.io/rev` injection labels), and `pods` (`istio-proxy` containers and native-sidecar initContainers, `istio.io/rev`, `proxy.istio.io/config`, and `OOMKilled` / exit code `137` status) paged through `collector_run.paged_list`.
+- `mutatingwebhookconfigurations` (`istio-sidecar-injector*`, used as fallback only when no active `istiod` or `ControlPlaneRevision` exists), `namespaces` (for namespace-level `istio-injection` and `istio.io/rev` labels), and `pods` (`istio-proxy` containers and native-sidecar initContainers, `istio.io/rev` annotation/label, `proxy.istio.io/config`, and `OOMKilled` / exit code `137` status) paged through `collector_run.paged_list`.
 - Bounded `--tail=200` logs (unless `--skip-logs` is set) for sampled `istio-proxy` containers (including `--previous` when restarted), `istiod`, and ingress gateway pods.
 
 ## Exit codes

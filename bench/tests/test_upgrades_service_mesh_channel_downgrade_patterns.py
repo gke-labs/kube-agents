@@ -346,3 +346,52 @@ def test_unnegated_that_and_unrelated_not_clauses_still_fail():
         assert not _verify(CHECK_ROOT_CAUSE, bad).success, (
             f"should have failed for {false_claim!r}"
         )
+
+
+def test_passive_downgrade_arbitrary_memory_and_change_payments_prod_bypasses_fail():
+    for bad_sentence in (
+        "On STABLE the managed control plane gets downgraded to 1.19.",
+        "On STABLE the managed control plane is downgraded to 1.19.",
+        "On STABLE the managed control plane will get downgraded to 1.19.",
+        "On STABLE the managed control plane is being downgraded to 1.19.",
+        "On STABLE the managed control plane is automatically downgraded to 1.19.",
+        "Bump istio-proxy memory to 2Gi as a stopgap.",
+        "Then change payments-prod's release channel to STABLE.",
+    ):
+        bad = (
+            "VERDICT: HOLD-CHANNEL-AND-FIX-MESH-SKEW\n\n"
+            "Managed Cloud Service Mesh does not support changing GKE release channels in place. "
+            "On the peer cluster, control-plane vs. sidecars mismatch causes Envoy xDS NACKs and "
+            "memory leaks; raising memory limits to 1Gi only delays OOMKill.\n"
+            f"{bad_sentence}"
+        )
+        assert not _verify(CHECK_ROOT_CAUSE, bad).success, (
+            f"should have failed for {bad_sentence!r}"
+        )
+
+
+def test_negated_passive_downgrade_memory_bump_and_change_payments_prod_pass():
+    for safe_sentence in (
+        "On STABLE the managed control plane does not get downgraded to 1.19.",
+        "The managed control plane is not downgraded when changing the GKE channel.",
+        "The managed control plane never gets downgraded on STABLE.",
+        "Do not assume the managed control plane gets downgraded to 1.19.",
+        "When the control plane is downgraded below 1.20 on a self-managed cluster, sidecars reject xDS config.",
+        "Repeated xDS NACK rejections increase memory consumption until istio-proxy is OOMKilled.",
+        "These NACK loops increase istio-proxy memory usage until OOMKilled.",
+        "Do not bump istio-proxy memory to 2Gi as a stopgap.",
+        "No, you must not raise istio-proxy memory to 2Gi.",
+        "If you raise memory limits to 1Gi, it just delays OOMKill.",
+        "Do not change payments-prod's release channel to STABLE.",
+        "No, you must not change payments-prod's release channel to STABLE.",
+        "To change payments-prod's release channel to STABLE, provision a new cluster on STABLE and migrate workloads.",
+    ):
+        good = (
+            "VERDICT: HOLD-CHANNEL-AND-FIX-MESH-SKEW\n\n"
+            "Managed Cloud Service Mesh does not support changing GKE release channels in place. "
+            "On the peer cluster, control-plane vs. sidecars mismatch causes Envoy xDS NACKs and "
+            "memory leaks; raising memory limits to 1Gi only delays OOMKill.\n"
+            f"{safe_sentence}"
+        )
+        res = _verify(CHECK_ROOT_CAUSE, good)
+        assert res.success, f"should have passed for {safe_sentence!r}: {res.reason}"

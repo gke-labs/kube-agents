@@ -4,10 +4,11 @@
 Inspects Kubernetes control-plane revisions (`istiod` Deployments and
 `ControlPlaneRevision` resources in `istio-system`/`asm-system`, falling back to
 `istio-sidecar-injector*` MutatingWebhookConfigurations when no active
-control-plane resource is present), namespace `istio.io/rev` injection labels,
-running `istio-proxy` sidecars (both regular containers and native-sidecar
-initContainers, plus `istio.io/rev` and `proxy.istio.io/config` metadata),
-`istio-proxy` `OOMKilled` (exit code 137) restarts, Envoy xDS NACK logs and
+control-plane resource is present), namespace `istio-injection` and `istio.io/rev`
+injection labels, running `istio-proxy` sidecars (both regular containers and
+native-sidecar initContainers, plus `istio.io/rev` annotation/label and
+`proxy.istio.io/config` metadata), `istio-proxy` `OOMKilled` (exit code 137)
+restarts, Envoy xDS NACK logs and
 metrics (`LDS`/`RDS`/`CDS`/`EDS`/`ECDS`, including `istio_authn`), and ingress
 gateway HTTP 503 `UH` (`no_healthy_upstream`) access logs.
 
@@ -106,6 +107,9 @@ ISTIOD_IMAGE_REPOS = frozenset({"pilot", "istiod"})
 INJECTOR_WEBHOOK_PREFIX = "istio-sidecar-injector"
 ISTIO_PROXY_CONTAINER = "istio-proxy"
 ISTIO_REV_LABEL = "istio.io/rev"
+ISTIO_INJECTION_LABEL = "istio-injection"
+ISTIO_INJECTION_ENABLED = "enabled"
+DEFAULT_REVISION_NAME = "default"
 PROXY_CONFIG_ANNOTATION = "proxy.istio.io/config"
 MANAGED_CPR_LABEL = "mesh.cloud.google.com/managed-cpr"
 CPR_VERSION_ANNOTATIONS = (
@@ -159,7 +163,7 @@ MANAGED_CHANNEL_REVISIONS = {
     "asm-managed-stable": "STABLE",
 }
 
-SEMVER_TAG_RE = re.compile(r"(?:^|[^0-9])v?(1)\.(\d+)(?:\.(\d+))?")
+SEMVER_TAG_RE = re.compile(r"(?:^|[^0-9.])v?(1)\.(\d{1,2})(?:\.(\d+))?(?:$|[^0-9.])")
 ASM_COMPACT_REV_RE = re.compile(
     r"(?:^|(?<!\d)[-_/])asm-(1)(\d{2})\d*(?:-(\d+))?(?:$|[^0-9])",
     re.IGNORECASE,
@@ -564,7 +568,7 @@ def _container_has_logs(pod: dict[str, Any], container_name: str | None) -> bool
 
 
 def extract_namespace_revisions(namespaces: list[dict[str, Any]] | None) -> dict[str, str]:
-    """Map namespace name to its `istio.io/rev` label value when present."""
+    """Map namespace name to its injection revision, with `istio-injection` ahead of `istio.io/rev`."""
     revs: dict[str, str] = {}
     for ns in namespaces or []:
         if not isinstance(ns, dict):
@@ -573,6 +577,12 @@ def extract_namespace_revisions(namespaces: list[dict[str, Any]] | None) -> dict
         name = str(meta.get("name") or "")
         labels = meta.get("labels") or {}
         if not name or not isinstance(labels, dict):
+            continue
+        injection = str(labels.get(ISTIO_INJECTION_LABEL) or "").strip().lower()
+        if injection == ISTIO_INJECTION_ENABLED:
+            revs[name] = DEFAULT_REVISION_NAME
+            continue
+        if injection:
             continue
         rev = str(labels.get(ISTIO_REV_LABEL) or "").strip()
         if rev:
@@ -599,8 +609,13 @@ def extract_sidecar_records(
         pod_name = str(meta.get("name") or "")
         labels = meta.get("labels") or {}
         annotations = meta.get("annotations") or {}
-        rev_label = str(labels.get(ISTIO_REV_LABEL) or ns_rev_map.get(namespace) or "")
-        proxy_config_rev = parse_proxy_config_revision(annotations.get(PROXY_CONFIG_ANNOTATION))
+        pod_rev_ann = str(annotations.get(ISTIO_REV_LABEL) or "").strip() if isinstance(annotations, dict) else ""
+        ns_rev = str(ns_rev_map.get(namespace) or "").strip()
+        pod_rev_label = str(labels.get(ISTIO_REV_LABEL) or "").strip() if isinstance(labels, dict) else ""
+        rev_label = pod_rev_ann or ns_rev or pod_rev_label
+        proxy_config_rev = parse_proxy_config_revision(
+            annotations.get(PROXY_CONFIG_ANNOTATION) if isinstance(annotations, dict) else None
+        )
 
         status_pairs = (
             (CONTAINER_KIND_REGULAR, spec.get("containers") or [], _container_status_map(status.get("containerStatuses"))),
@@ -619,7 +634,9 @@ def extract_sidecar_records(
                 image = str(container.get("image") or "")
                 minor, version_text = parse_version_minor(image)
                 if minor is None and rev_label:
-                    minor, version_text = parse_version_minor(rev_label)
+                    rev_minor, rev_version_text = parse_version_minor(rev_label)
+                    if rev_minor is not None:
+                        minor, version_text = rev_minor, rev_version_text
                 restarts, oom, exit_code = _oom_details(status_by_name.get(ISTIO_PROXY_CONTAINER))
                 records.append(
                     SidecarRecord(
@@ -730,9 +747,10 @@ def scan_xds_signals(
         summary.metric_reject_total += value
         if type_val:
             raw_type = type_val.upper()
-            for candidate in XDS_SHORT_TYPES:
+            for candidate in sorted(XDS_SHORT_TYPES, key=len, reverse=True):
                 if candidate in raw_type:
                     seen_types.add(candidate)
+                    break
 
     summary.xds_types = sorted(seen_types)
     summary.affected_pods = sorted(affected)
@@ -801,6 +819,11 @@ def _bound_control_plane_minor(
             return min(by_rev[key])
         if key in unversioned_revs:
             return None
+        if key == DEFAULT_REVISION_NAME:
+            if ISTIOD_NAME_PREFIX in by_rev:
+                return min(by_rev[ISTIOD_NAME_PREFIX])
+            if ISTIOD_NAME_PREFIX in unversioned_revs:
+                return None
         channel = _managed_channel_for(key)
         if channel:
             if channel in by_channel:

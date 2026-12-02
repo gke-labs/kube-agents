@@ -53,10 +53,13 @@ def _sidecar_pod(
     restart_count: int = 0,
     proxy_state: dict | None = None,
     proxy_config: str | None = None,
+    rev_annotation: str | None = None,
     extra_labels: dict | None = None,
 ) -> dict:
-    labels = {"istio.io/rev": rev, **(extra_labels or {})}
+    labels = {**({"istio.io/rev": rev} if rev else {}), **(extra_labels or {})}
     annotations = {}
+    if rev_annotation is not None:
+        annotations["istio.io/rev"] = rev_annotation
     if proxy_config is not None:
         annotations["proxy.istio.io/config"] = proxy_config
     proxy_container = {"name": "istio-proxy", "image": image}
@@ -89,6 +92,9 @@ def _sidecar_pod(
 class VersionParsingTest(unittest.TestCase):
     def test_parses_asm_proxy_and_pilot_images(self):
         self.assertEqual(msc.parse_version_minor("gcr.io/gke-release/asm/proxyv2:1.20.4-asm.2")[0], (1, 20))
+        self.assertEqual(msc.parse_version_minor("gcr.io/gke-release/asm/proxyv2:1.20.3-gke.1")[0], (1, 20))
+        self.assertEqual(msc.parse_version_minor("docker.io/istio/proxyv2:1.20-distroless")[0], (1, 20))
+        self.assertEqual(msc.parse_version_minor("docker.io/istio/proxyv2:v1.21.0")[0], (1, 21))
         self.assertEqual(msc.parse_version_minor("docker.io/istio/proxyv2:1.19.8-distroless@sha256:abc")[0], (1, 19))
         self.assertEqual(msc.parse_version_minor("asm-120-2")[0], (1, 20))
         self.assertEqual(msc.parse_version_minor("asm-120-5")[0], (1, 20))
@@ -112,6 +118,11 @@ class VersionParsingTest(unittest.TestCase):
         self.assertIsNone(msc.parse_version_minor("gke.gcr.io/istio-proxy:2024.05.01")[0])
         self.assertIsNone(msc.parse_version_minor("gcr.io/gke-release/asm/proxyv2:2021.05.01")[0])
         self.assertIsNone(msc.parse_version_minor("proxyv2:2024.11.30")[0])
+        self.assertIsNone(msc.parse_version_minor("proxyv2:build-1.20240501")[0])
+        self.assertIsNone(msc.parse_version_minor("proxyv2:2024.1.15")[0])
+        self.assertIsNone(msc.parse_version_minor("proxyv2:2025.1.30")[0])
+        self.assertIsNone(msc.parse_version_minor("proxyv2:0.1.20")[0])
+        self.assertIsNone(msc.parse_version_minor("proxyv2:1.20.3.4")[0])
         self.assertIsNone(msc.parse_version_minor("asm-managed-stable")[0])
         self.assertIsNone(msc.parse_version_minor("")[0])
 
@@ -665,6 +676,271 @@ class AnalyzeMeshSkewTest(unittest.TestCase):
         )
         self.assertEqual(clean.metric_reject_total, 0.0)
         self.assertEqual(clean.xds_types, [])
+
+    def test_ecds_prometheus_metrics_do_not_record_phantom_cds(self):
+        xds = msc.scan_xds_signals(
+            metrics_text=(
+                'pilot_total_xds_rejects{type="ecds"} 4\n'
+                'pilot_xds_pushes{type="ecds_rejected"} 2\n'
+            )
+        )
+        self.assertEqual(xds.metric_reject_total, 6.0)
+        self.assertEqual(xds.xds_types, ["ECDS"])
+
+        cds = msc.scan_xds_signals(metrics_text='pilot_xds_pushes{type="cds_rejected"} 3\n')
+        self.assertEqual(cds.metric_reject_total, 3.0)
+        self.assertEqual(cds.xds_types, ["CDS"])
+
+    def test_canary_rollback_prefers_pod_rev_annotation_over_relabelled_namespace_and_pod_label(self):
+        cps = msc.extract_control_plane_records(
+            deployments=[
+                _istiod_deployment(
+                    name="istiod-1-19", image="docker.io/istio/pilot:1.19.5", rev="1-19"
+                ),
+                _istiod_deployment(
+                    name="istiod-1-20", image="docker.io/istio/pilot:1.20.3", rev="1-20"
+                ),
+            ]
+        )
+        # Operator relabelled namespace `prod` back to 1-19 during a canary rollback, while
+        # existing pods still run 1.20.3 sidecars stamped with annotation `istio.io/rev: 1-20`.
+        ns_revs = msc.extract_namespace_revisions(
+            [{"metadata": {"name": "prod", "labels": {"istio.io/rev": "1-19"}}}]
+        )
+        sidecars = msc.extract_sidecar_records(
+            [
+                _sidecar_pod(
+                    name="app-no-pod-label",
+                    namespace="prod",
+                    image="docker.io/istio/proxyv2:1.20.3",
+                    rev="",
+                    rev_annotation="1-20",
+                ),
+                _sidecar_pod(
+                    name="app-conflicting-pod-label",
+                    namespace="prod",
+                    image="docker.io/istio/proxyv2:1.20.3",
+                    rev="1-19",
+                    rev_annotation="1-20",
+                ),
+            ],
+            namespace_revs=ns_revs,
+        )
+        self.assertEqual([sc.rev_label for sc in sidecars], ["1-20", "1-20"])
+        report = msc.analyze_mesh_skew(control_planes=cps, sidecars=sidecars)
+        self.assertEqual(report["status"], msc.STATUS_OK)
+        self.assertEqual(report["findings"], [])
+
+        # Without the pod annotation, the same 1.20 sidecar in the 1-19 namespace binds to 1-19
+        # and reports CRITICAL control-plane-older-than-sidecar.
+        unannotated = msc.extract_sidecar_records(
+            [
+                _sidecar_pod(
+                    name="app-unannotated",
+                    namespace="prod",
+                    image="docker.io/istio/proxyv2:1.20.3",
+                    rev="",
+                )
+            ],
+            namespace_revs=ns_revs,
+        )
+        self.assertEqual(unannotated[0].rev_label, "1-19")
+        skew_report = msc.analyze_mesh_skew(control_planes=cps, sidecars=unannotated)
+        self.assertEqual(skew_report["status"], msc.STATUS_FINDINGS)
+        self.assertEqual(skew_report["findings"][0]["check"], msc.CHECK_CP_OLDER_THAN_SIDECAR)
+
+    def test_dual_labeled_namespace_prefers_istio_injection_over_rev_and_namespace_over_pod_label(self):
+        # Namespace carries BOTH `istio-injection=enabled` and `istio.io/rev=1-19`.
+        # Istio's webhook gives `istio-injection` precedence over `istio.io/rev` and namespace
+        # labels precedence over pod labels.
+        ns_revs = msc.extract_namespace_revisions(
+            [
+                {
+                    "metadata": {
+                        "name": "prod",
+                        "labels": {"istio-injection": "enabled", "istio.io/rev": "1-19"},
+                    }
+                },
+                {
+                    "metadata": {
+                        "name": "disabled-ns",
+                        "labels": {"istio-injection": "disabled", "istio.io/rev": "1-19"},
+                    }
+                },
+                {
+                    "metadata": {
+                        "name": "rev-only",
+                        "labels": {"istio.io/rev": "1-20"},
+                    }
+                },
+            ]
+        )
+        self.assertEqual(ns_revs, {"prod": "default", "rev-only": "1-20"})
+
+        # Default revision 1.20 (`rev="default"`) + canary 1.19 (`rev="1-19"`): 1.20 sidecar in
+        # dual-labeled `prod` binds to default 1.20 (even with a conflicting pod label) -> ok.
+        cps_default_120 = msc.extract_control_plane_records(
+            deployments=[
+                _istiod_deployment(name="istiod", image="docker.io/istio/pilot:1.20.3", rev="default"),
+                _istiod_deployment(name="istiod-1-19", image="docker.io/istio/pilot:1.19.5", rev="1-19"),
+            ]
+        )
+        sidecars_120 = msc.extract_sidecar_records(
+            [
+                _sidecar_pod(
+                    name="svc-no-label",
+                    namespace="prod",
+                    image="docker.io/istio/proxyv2:1.20.3",
+                    rev="",
+                ),
+                _sidecar_pod(
+                    name="svc-conflicting-pod-label",
+                    namespace="prod",
+                    image="docker.io/istio/proxyv2:1.20.3",
+                    rev="1-19",
+                ),
+            ],
+            namespace_revs=ns_revs,
+        )
+        self.assertEqual([sc.rev_label for sc in sidecars_120], ["default", "default"])
+        report_ok = msc.analyze_mesh_skew(control_planes=cps_default_120, sidecars=sidecars_120)
+        self.assertEqual(report_ok["status"], msc.STATUS_OK)
+        self.assertEqual(report_ok["findings"], [])
+
+        # Bare default `istiod` Deployment (no `istio.io/rev` label) also binds to `default`.
+        bare_default_dep = {
+            "metadata": {"name": "istiod", "namespace": "istio-system", "labels": {}},
+            "spec": {
+                "replicas": 2,
+                "template": {"spec": {"containers": [{"name": "discovery", "image": "docker.io/istio/pilot:1.20.3"}]}},
+            },
+        }
+        cps_bare = msc.extract_control_plane_records(
+            deployments=[
+                bare_default_dep,
+                _istiod_deployment(name="istiod-1-19", image="docker.io/istio/pilot:1.19.5", rev="1-19"),
+            ]
+        )
+        report_bare = msc.analyze_mesh_skew(control_planes=cps_bare, sidecars=sidecars_120)
+        self.assertEqual(report_bare["status"], msc.STATUS_OK)
+        self.assertEqual(report_bare["findings"], [])
+
+        # Inverse mutant killer: default revision is OLDER (1.19.5) while canary is NEWER (1.20.3).
+        # Dual-labeled namespace (`istio-injection=enabled` + `istio.io/rev=1-20`) must bind to
+        # default 1.19 (NOT 1-20 and NOT newest active minor), flagging CRITICAL skew on a 1.20 sidecar.
+        ns_revs_inv = msc.extract_namespace_revisions(
+            [
+                {
+                    "metadata": {
+                        "name": "prod",
+                        "labels": {"istio-injection": "enabled", "istio.io/rev": "1-20"},
+                    }
+                }
+            ]
+        )
+        cps_default_119 = msc.extract_control_plane_records(
+            deployments=[
+                _istiod_deployment(name="istiod", image="docker.io/istio/pilot:1.19.5", rev="default"),
+                _istiod_deployment(name="istiod-1-20", image="docker.io/istio/pilot:1.20.3", rev="1-20"),
+            ]
+        )
+        sidecars_inv = msc.extract_sidecar_records(
+            [
+                _sidecar_pod(
+                    name="svc-skewed",
+                    namespace="prod",
+                    image="docker.io/istio/proxyv2:1.20.3",
+                    rev="",
+                )
+            ],
+            namespace_revs=ns_revs_inv,
+        )
+        report_inv = msc.analyze_mesh_skew(control_planes=cps_default_119, sidecars=sidecars_inv)
+        self.assertEqual(report_inv["status"], msc.STATUS_FINDINGS)
+        self.assertEqual(report_inv["findings"][0]["check"], msc.CHECK_CP_OLDER_THAN_SIDECAR)
+
+        # Bare default `istiod` (no `istio.io/rev` label) on OLDER 1.19.5 + canary 1.20.3:
+        # kills mutants deleting the `ISTIOD_NAME_PREFIX in by_rev` fallback.
+        bare_older_dep = {
+            "metadata": {"name": "istiod", "namespace": "istio-system", "labels": {}},
+            "spec": {
+                "replicas": 2,
+                "template": {"spec": {"containers": [{"name": "discovery", "image": "docker.io/istio/pilot:1.19.5"}]}},
+            },
+        }
+        cps_bare_older = msc.extract_control_plane_records(
+            deployments=[
+                bare_older_dep,
+                _istiod_deployment(name="istiod-1-20", image="docker.io/istio/pilot:1.20.3", rev="1-20"),
+            ]
+        )
+        report_bare_older = msc.analyze_mesh_skew(control_planes=cps_bare_older, sidecars=sidecars_inv)
+        self.assertEqual(report_bare_older["status"], msc.STATUS_FINDINGS)
+        self.assertEqual(report_bare_older["findings"][0]["check"], msc.CHECK_CP_OLDER_THAN_SIDECAR)
+
+        # Unversioned digest-pinned bare `istiod` + older versioned canary 1.19.5:
+        # kills mutants deleting `ISTIOD_NAME_PREFIX in unversioned_revs`.
+        bare_unversioned_dep = {
+            "metadata": {"name": "istiod", "namespace": "istio-system", "labels": {}},
+            "spec": {
+                "replicas": 2,
+                "template": {
+                    "spec": {
+                        "containers": [{"name": "discovery", "image": "docker.io/istio/pilot@sha256:deadbeef"}]
+                    }
+                },
+            },
+        }
+        cps_bare_unversioned = msc.extract_control_plane_records(
+            deployments=[
+                bare_unversioned_dep,
+                _istiod_deployment(name="istiod-1-19", image="docker.io/istio/pilot:1.19.5", rev="1-19"),
+            ]
+        )
+        report_bare_unversioned = msc.analyze_mesh_skew(
+            control_planes=cps_bare_unversioned, sidecars=sidecars_120
+        )
+        self.assertEqual(report_bare_unversioned["status"], msc.STATUS_OK)
+        self.assertEqual(report_bare_unversioned["findings"], [])
+
+        # Digest-pinned sidecar with non-numeric `rev_label="default"` preserves its image in `version_text`.
+        digest_sidecars = msc.extract_sidecar_records(
+            [
+                _sidecar_pod(
+                    name="svc-digest",
+                    namespace="prod",
+                    image="docker.io/istio/proxyv2@sha256:feedface",
+                    rev="",
+                )
+            ],
+            namespace_revs=ns_revs,
+        )
+        self.assertIsNone(digest_sidecars[0].minor)
+        self.assertEqual(digest_sidecars[0].rev_label, "default")
+        self.assertEqual(digest_sidecars[0].version_text, "proxyv2")
+
+        # Namespace `istio.io/rev` beats conflicting pod label when pod has no annotation.
+        cps_two = msc.extract_control_plane_records(
+            deployments=[
+                _istiod_deployment(name="istiod-1-19", image="docker.io/istio/pilot:1.19.5", rev="1-19"),
+                _istiod_deployment(name="istiod-1-20", image="docker.io/istio/pilot:1.20.3", rev="1-20"),
+            ]
+        )
+        ns_beats_pod = msc.extract_sidecar_records(
+            [
+                _sidecar_pod(
+                    name="svc-ns-wins",
+                    namespace="rev-only",
+                    image="docker.io/istio/proxyv2:1.20.3",
+                    rev="1-19",
+                )
+            ],
+            namespace_revs=ns_revs,
+        )
+        self.assertEqual(ns_beats_pod[0].rev_label, "1-20")
+        report_ns_wins = msc.analyze_mesh_skew(control_planes=cps_two, sidecars=ns_beats_pod)
+        self.assertEqual(report_ns_wins["status"], msc.STATUS_OK)
+        self.assertEqual(report_ns_wins["findings"], [])
 
 
 class CollectAndCliTest(unittest.TestCase):
