@@ -19,3 +19,5 @@ alert-history-overnight-from-ledger
 # cron-run-output-answered-from-saved-run (#7228): one kubectl exec write, 200s default, into
 # the shortest chain at the time.
 cron-run-output-answered-from-saved-run
+# Added 2026-12-02 with #7905's fix: the shortest chain on main that day.
+obtainability-prestop-outlives-grace-period

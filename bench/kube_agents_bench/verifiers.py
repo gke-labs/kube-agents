@@ -2656,6 +2656,9 @@ AuditId = Literal[
 # Every `status` a fleet-audit `finish` stores, for `audit_report_stored`:
 # a typo fails at spec-load time, as `AuditId` does for the stream.
 AuditStatus = Literal["OPENED", "UPDATED", "CLEAN", "HELD", "NO_FORGE", "STORE_LEDGER"]
+# The grades a fleet audit gives a finding, `SEVERITIES` in the fleet-audit
+# skill's `audit_report.py`; a misspelt grade fails at load, not as a quiet miss.
+FindingSeverity = Literal["critical", "major", "minor"]
 
 # Environment names carrying the read credential, in precedence order. See
 # LedgerIssueContainsVerifier's docstring for what it has to be. A literal
@@ -11330,7 +11333,10 @@ class StoredFindingCheck(BaseModel):
     must each occur in its ``title``: the witness that ``finish`` kept a
     planted run's wording for this finding. ``title_lacks`` must each be
     absent from it: the title holds nothing of a planted run's wording (the
-    impact, which ``finish`` keeps with the title, is not read). ``planted_mark`` is
+    impact, which ``finish`` keeps with the title, is not read). ``severity`` is
+    the finding's ``severity`` as stored, the grade the collector computed and
+    the run published, read as data rather than from a ledger body that may
+    list or cut a finding by its grade. ``planted_mark`` is
     the mark of a previous run the case's stack planted: when no envelope of
     the store holds it, the plant is gone and the check is an error, not a pass.
     """
@@ -11346,6 +11352,7 @@ class StoredFindingCheck(BaseModel):
     forbidden_text: list[str] = Field(default_factory=list)
     title_contains: list[str] = Field(default_factory=list)
     title_lacks: list[str] = Field(default_factory=list)
+    severity: FindingSeverity | None = None
     planted_mark: str | None = None
 
     @model_validator(mode="after")
@@ -11403,6 +11410,8 @@ class StoredFindingCheck(BaseModel):
         kept = [word for word in self.title_lacks if word in title]
         if kept:
             found.append(f"its title holds {kept}")
+        if self.severity is not None and finding.get("severity") != self.severity:
+            found.append(f"its severity is {finding.get('severity')!r}, not {self.severity!r}")
         return found
 
 

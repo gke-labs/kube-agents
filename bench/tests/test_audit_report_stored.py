@@ -25,6 +25,7 @@ import re
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import get_args
 
 import pytest
 import yaml
@@ -886,3 +887,27 @@ def test_the_controls_guard_on_the_store_sees_a_read_by_its_three_spellings(comm
         assert WorkerCommandsVerifier(**check).verify(5.0).status == status
     finally:
         transcript.clear()
+
+
+def test_a_stored_finding_of_the_named_severity_passes():
+    check = verifiers.StoredFindingCheck(id_contains=["prestop-outlives-grace"], severity="minor")
+    assert check.problems({"id": "prestop-outlives-grace.x", "severity": "minor"}) == []
+
+
+def test_a_stored_finding_of_another_severity_fails_naming_both():
+    check = verifiers.StoredFindingCheck(id_contains=["prestop-outlives-grace"], severity="minor")
+    assert check.problems({"id": "prestop-outlives-grace.x", "severity": "major"}) == [
+        "its severity is 'major', not 'minor'"
+    ]
+
+
+def test_a_misspelt_severity_fails_at_load():
+    with pytest.raises(ValueError):
+        verifiers.StoredFindingCheck(id_contains=["prestop-outlives-grace"], severity="Minor")
+
+
+def test_the_severity_set_matches_the_audit_scripts():
+    """The grades the check accepts are the grades `finish` publishes."""
+    source = (REPO / "agents" / "platform" / "skills" / "fleet-audit" / "scripts" / "audit_report.py").read_text()
+    published = re.search(r"^SEVERITIES = \(([^)]*)\)", source, re.M).group(1)
+    assert tuple(re.findall(r'"([a-z]+)"', published)) == get_args(verifiers.FindingSeverity)
