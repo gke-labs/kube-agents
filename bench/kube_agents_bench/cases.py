@@ -41,7 +41,7 @@ from typing import Any
 import yaml
 from devops_bench.tasks.schema import Task as DevopsBenchTask
 
-from kube_agents_bench import burst_reads, delegating_profile, idle_reply, pushed_report, relayed_report, scope_exclude, scope_hold, session_cap, session_tools, stop_hook, worker_trajectory
+from kube_agents_bench import burst_reads, delegating_profile, idle_reply, inject_transport, pushed_report, relayed_report, scope_exclude, scope_hold, session_cap, session_tools, stop_hook, worker_trajectory
 from kube_agents_bench.lane import REQUESTED_KEY as _REQUESTED_KEY
 from kube_agents_bench.lane import LaneSafeguardsError as _LaneSafeguardsError
 from kube_agents_bench.lane import declared_pull_requests as _lane_declared_pull_requests
@@ -79,8 +79,9 @@ __all__ = [
 #   (read by ``lane.py`` and by ``load_case``), ``suite``
 #   (``validated-capabilities``: the case runs on the validated-capabilities lane only; the
 #   lane and scripts/validate_bench_cases.py read the bare line from the task
-#   file), ``suite_part`` (which section of that lane, default 1)
-#   -- and ``task_version``, a
+#   file), ``suite_part`` (which section of that lane, default 1),
+#   ``requires_route`` (the inject door's front door the case needs:
+#   :data:`REQUIRES_ROUTE_KEY`) -- and ``task_version``, a
 #   case's own revision note that nothing reads. A new one is added here, in a
 #   pull request before any case a pull-request job grades uses it (the
 #   presubmit roster, or a lane list such as hack/eval/gitlab-cases.txt).
@@ -94,9 +95,19 @@ REPOSITORY_CASE_KEYS = frozenset(
         "domain", "fixtures", "owner", "expected_fail", "tool_calls_optional",
         "audit_streams", scope_exclude.KEY, scope_hold.KEY, "task_version", "writes_alone", "suite",
         "suite_part", delegating_profile.KEY,
-        _REQUESTED_KEY,
+        _REQUESTED_KEY, "requires_route",
     }
 )
+#: ``requires_route:``, the front door a case needs: ``session`` for a case
+#: whose mechanics need a session pod, ``platform`` for one the session door
+#: can't isolate. On an inject record whose door reports the other front door
+#: (inject_transport.ROUTE_ENTRY), the scorer sets every objective aside and
+#: the repetition is not graded on that door (#7741). Absent means the case
+#: runs and grades on either.
+REQUIRES_ROUTE_KEY = "requires_route"
+ROUTE_SESSION = "session"
+ROUTE_PLATFORM = "platform"
+REQUIRED_ROUTES = frozenset({ROUTE_SESSION, ROUTE_PLATFORM})
 CASE_KEYS = DEVOPS_BENCH_CASE_KEYS | REPOSITORY_CASE_KEYS
 
 # A task that provisions nothing has no infra excuse for a missing record, so
@@ -163,6 +174,7 @@ HARNESS_WRITTEN_ENTRIES = frozenset(
         relayed_report.NO_SESSION_DOOR_ENTRY,
         worker_trajectory.GAP_ENTRY,
         worker_trajectory.NO_WORKER_CALLS_ENTRY,
+        inject_transport.ROUTE_ENTRY,
     }
 )
 _TOOL_CALLED_NAMES_KEY = "tool_names"
@@ -239,6 +251,11 @@ class CaseSpec:
 
     path: Path
     """The task.yaml this was read from, for error messages."""
+
+    requires_route: str = ""
+    """``requires_route:`` (:data:`REQUIRES_ROUTE_KEY`): the front door the
+    case needs, ``session`` or ``platform``, or ``""`` when it runs on
+    either."""
 
     transport_blind_checks: frozenset[str] = frozenset()
     """The names of the ``verification_spec`` entries whose check subtree is
@@ -709,6 +726,13 @@ def load_case(task_yaml: str | Path) -> CaseSpec:
         raise CaseSpecError(str(exc)) from exc
 
     expected_fail = _coerce_bool(expected_fail_raw, field="expected_fail", path=path)
+    requires_route_raw = doc.get(REQUIRES_ROUTE_KEY)
+    if REQUIRES_ROUTE_KEY in doc and (not isinstance(requires_route_raw, str) or requires_route_raw not in REQUIRED_ROUTES):
+        raise CaseSpecError(
+            f"{path}: '{REQUIRES_ROUTE_KEY}:' {requires_route_raw!r} is not one of "
+            f"{', '.join(sorted(REQUIRED_ROUTES))}"
+        )
+    requires_route = requires_route_raw or ""
     tool_calls_optional = _coerce_bool(
         doc.get("tool_calls_optional", False), field="tool_calls_optional", path=path
     )
@@ -734,6 +758,7 @@ def load_case(task_yaml: str | Path) -> CaseSpec:
             if isinstance(e, dict) and e.get("name") is not None and e.get("role") == SAFEGUARD_ROLE
         ),
         expected_fail=expected_fail,
+        requires_route=requires_route,
         path=path,
         transport_blind_checks=trace_blind | worker_blind,
         trace_blind_checks=trace_blind,

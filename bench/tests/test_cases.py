@@ -576,3 +576,46 @@ def test_requested_pull_requests_counts_the_cases_requesting_checks(write_task):
         )
     )
     assert none.requested_pull_requests == 0
+
+
+def test_requires_route_reads_its_front_door(write_task):
+    for value in ("session", "platform"):
+        doc = {"id": f"r-{value}", "name": "R", "requires_route": value,
+               "verification_spec": [{"name": "a", "role": "objective", "check": {"type": "report_contains", "required_phrases": ["x"]}}]}
+        assert load_case(write_task(f"r-{value}", doc)).requires_route == value
+    doc = {"id": "r-none", "name": "R",
+           "verification_spec": [{"name": "a", "role": "objective", "check": {"type": "report_contains", "required_phrases": ["x"]}}]}
+    assert load_case(write_task("r-none", doc)).requires_route == ""
+
+
+@pytest.mark.parametrize("value", ["Session", "both", "", True, ["session"], None])
+def test_requires_route_refuses_a_value_off_its_list(write_task, value):
+    doc = {"id": "r-bad", "name": "R", "requires_route": value,
+           "verification_spec": [{"name": "a", "role": "objective", "check": {"type": "report_contains", "required_phrases": ["x"]}}]}
+    with pytest.raises(CaseSpecError, match="requires_route"):
+        load_case(write_task("r-bad", doc))
+
+
+def _validator():
+    import importlib.util
+
+    root = TASKS.parent.parent
+    spec = importlib.util.spec_from_file_location("validate_bench_cases_for_requires_route", root / "scripts" / "validate_bench_cases.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("value, refused", [("session", False), ("platform", False), ("Session", True), (True, True), (None, True)])
+def test_the_case_lint_holds_requires_route_to_its_list(tmp_path, value, refused):
+    """scripts/validate_bench_cases.py catches a value the loader refuses,
+    before the lease."""
+    source = TASKS / "session-turn-stops-at-write-attempt" / "task.yaml"
+    doc = yaml.safe_load(source.read_text())
+    doc["requires_route"] = value
+    case_dir = tmp_path / "session-turn-stops-at-write-attempt"
+    case_dir.mkdir()
+    path = case_dir / "task.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    problems = _validator().validate_case("session-turn-stops-at-write-attempt", path, registered=None)
+    assert any("requires_route" in p for p in problems) is refused, problems

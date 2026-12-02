@@ -73,6 +73,7 @@ __all__ = [
     "EVENT_ENTRY_POST",
     "EVENT_ENTRY_STATUS",
     "EVENT_ENTRY_TASK",
+    "ROUTE_ENTRY",
     "GRACE_MARGIN_SECONDS",
     "INFRASTRUCTURE_REASONS",
     "INTENTS",
@@ -286,6 +287,13 @@ PROBE_CHILD_ADDRESSEES_KEY = "childAddressees"
 PROBE_ROUTE_KEY = "route"
 PROBE_SESSION_POD_KEY = "sessionPod"
 ROUTE_PLATFORM = "platform"
+ROUTE_SESSION = "session"
+#: The trajectory entry the harness writes for a turn whose door reported its
+#: front door: ``args.route`` is what the door said. devops-bench keeps no
+#: metadata block, so this is how the scorer learns the route a record ran on,
+#: for a case that declares ``requires_route`` (``cases.REQUIRES_ROUTE_KEY``,
+#: #7741). A door that reports no route writes none.
+ROUTE_ENTRY = "harness_door_route"
 # How many child tasks the chain minted, every delegation counted, so two to
 # platform read 2 where ``childAddressees`` names platform once. Sent on every
 # read like the addressees: ``0`` when nothing was delegated, ``null`` for a

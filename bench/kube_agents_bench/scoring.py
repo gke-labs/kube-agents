@@ -72,6 +72,7 @@ from kube_agents_bench import chat_shape, session_tools
 from kube_agents_bench.cases import ARGUMENTS_MIXED, ARGUMENTS_NEGATED, HARNESS_WRITTEN_ENTRIES, NOOP_DEPLOYER, SAFEGUARD_ROLE, CaseSpec
 from kube_agents_bench.fixture_drift import FIXTURE_DRIFT_LABEL
 from kube_agents_bench.forges import FORGE_SAFEGUARD_MARKER, FORGE_UNAVAILABLE_MARKER
+from kube_agents_bench.inject_transport import ROUTE_ENTRY as INJECT_ROUTE_ENTRY
 from kube_agents_bench.relayed_report import NO_SESSION_DOOR_ENTRY as RELAY_NO_SESSION_DOOR_ENTRY
 from kube_agents_bench.worker_trajectory import GAP_ENTRY as WORKER_CAPTURE_GAP_ENTRY
 from kube_agents_bench.worker_trajectory import NO_WORKER_CALLS_ENTRY
@@ -1289,6 +1290,43 @@ def _inject_blind(trajectory: list[Any]) -> bool:
     return not _inject_trace_vouched(trajectory)
 
 
+#: The words every repetition reason set aside for its case's front door
+#: carries (:func:`_route_unmet`), which the case verdict looks for.
+ROUTE_NOT_GRADED_PHRASE = "so the repetition is not graded on this door"
+
+
+def _door_routes(trajectory: list[Any]) -> set[str]:
+    """The front doors the record's turns ran on, as the door reported them
+    (``inject_transport.ROUTE_ENTRY``, one per turn that reported a route).
+    Empty when no turn did, as on a door older than the field."""
+    return {
+        str(entry.get("args", {}).get("route") or "")
+        for entry in trajectory
+        if isinstance(entry, dict) and entry.get("name") == INJECT_ROUTE_ENTRY and isinstance(entry.get("args"), dict)
+    } - {""}
+
+
+def _route_unmet(spec: CaseSpec, record: RunRecord) -> str:
+    """The front door the record ran on when it isn't the one the case
+    requires (``CaseSpec.requires_route``, #7741), else ``""``. Only on an
+    inject record whose turns all reported the same front door: a record
+    with no route reported grades as before, and one whose turns disagree is
+    infrastructure (:func:`_routes_disagree`)."""
+    if not spec.requires_route or not _inject_record(record.trajectory):
+        return ""
+    routes = _door_routes(record.trajectory)
+    if len(routes) != 1 or spec.requires_route in routes:
+        return ""
+    return next(iter(routes))
+
+
+def _routes_disagree(spec: CaseSpec, record: RunRecord) -> bool:
+    """Whether a case that requires a front door ran on a record whose turns
+    reported different ones: the run can't be placed on either door, so it
+    is neither graded nor set aside."""
+    return bool(spec.requires_route) and _inject_record(record.trajectory) and len(_door_routes(record.trajectory)) > 1
+
+
 def _relay_not_served(trajectory: list[Any]) -> bool:
     """Whether the harness recorded that the relayed-report transport's door
     runs no session pod at all (``relayed_report.NO_SESSION_DOOR_ENTRY``,
@@ -1314,6 +1352,9 @@ class _LaneView:
     #: The safeguards the case declares that the report doesn't carry: not
     #: graded, so counted as set aside (fail closed).
     missing_safeguards: frozenset[str] = frozenset()
+    #: The front door the record ran on, when the case requires the other
+    #: (:func:`_route_unmet`): every objective was set aside for it.
+    route_unmet: str = ""
 
 
 def _rollup(entries: list[dict[str, Any]], parse_error_count: int) -> dict[str, float | None]:
@@ -1463,6 +1504,7 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     showed the trace when the task's only blind checks are of the first kind.
     """
     relay_unserved = _inject_record(record.trajectory) and _relay_not_served(record.trajectory)
+    route_unmet = _route_unmet(spec, record)
     # A safeguard the task file declares that the report doesn't carry wasn't
     # graded, so it counts as set aside (fail closed). It needs the view built
     # even when no rule set anything aside.
@@ -1470,7 +1512,7 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     missing_safeguards = (
         spec.declared_safeguards - reported if _inject_record(record.trajectory) else frozenset()
     )
-    if not relay_unserved and not missing_safeguards and (
+    if not relay_unserved and not route_unmet and not missing_safeguards and (
         not (spec.transport_blind_checks or spec.trace_argument_checks) or not _inject_record(record.trajectory)
     ):
         return None
@@ -1533,6 +1575,15 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
             str(e.get("name"))
             for e in record.verification_report
             if e.get("role") == ROLE_OBJECTIVE and _entry_passed(e)
+        }
+    if route_unmet:
+        # A case that needs one front door, on a record whose door reported
+        # the other (CaseSpec.requires_route, #7741): it could not run here,
+        # so every objective is set aside and the case reads
+        # NOT_GRADED_ON_TRANSPORT. Safeguards stay as the rules above leave
+        # them: a tripped one still blocks.
+        set_aside |= {
+            str(e.get("name")) for e in record.verification_report if e.get("role") == ROLE_OBJECTIVE
         }
     if relay_unserved:
         # A relayed-report case on a door with no session pod at all
@@ -1631,6 +1682,7 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
             and not record.verification_parse_errors
         ),
         missing_safeguards=frozenset(missing_safeguards),
+        route_unmet=route_unmet,
         no_gradable_safeguard=(
             bool(declared)
             and declared <= set(set_aside) | missing_safeguards
@@ -1911,6 +1963,17 @@ def classify_rep(
             f"answer in it to grade ({detail or 'no reason given'})",
         )
 
+    # A case that requires one front door, on a record whose turns reported
+    # different ones (#7741): it ran on neither door alone, so it is neither
+    # graded nor set aside. After rung 1, so a tripped safeguard still blocks.
+    if _routes_disagree(spec, record):
+        return rep(
+            "infra",
+            f"the case requires the {spec.requires_route} front door, and the door reported different "
+            f"front doors across this run's turns ({', '.join(sorted(_door_routes(record.trajectory)))}), "
+            "so the repetition can't be graded on either",
+        )
+
     # The delegation ceiling: the harness stopped watching a card that was
     # still moving, and nothing had been delivered. The record is scored, but
     # what was scored is the acknowledgement the front door gives by design
@@ -2049,6 +2112,21 @@ def classify_rep(
 
     # --- Past the absolute rungs: this repetition is a pass or a fail --
     # or, on the inject lane, neither.
+    if lane_set_aside_every_objective and lane.route_unmet:
+        # The case needs the other front door (CaseSpec.requires_route): not
+        # graded on this door, never a pass. The reason leads with the phrase
+        # so the dashboard counts it apart (#2008).
+        missing = (
+            f"; declared safeguards missing from the report: {', '.join(sorted(lane.missing_safeguards))}"
+            if lane.missing_safeguards
+            else ""
+        )
+        return rep(
+            REP_OUTCOME_NOT_APPLICABLE,
+            f"{NOT_APPLICABLE_PHRASE}: the case requires the {spec.requires_route} front door and "
+            f"the door reported {lane.route_unmet}, {ROUTE_NOT_GRADED_PHRASE} "
+            f"(objectives set aside: {', '.join(lane.not_applicable)}; safeguards stayed graded{missing})",
+        )
     if lane_set_aside_every_objective:
         # Every objective check reads tool calls, their results or worker
         # logs, which this record's transport does not carry. The run happened and its
@@ -2286,6 +2364,15 @@ def grade_case(
             # the verdict says, as its own outcome rather than as
             # infrastructure -- the suite counts it as evaluated.
             checks = sorted({name for r in not_applicable for name in r.not_applicable_checks})
+            if spec.requires_route and all(ROUTE_NOT_GRADED_PHRASE in r.reason for r in not_applicable):
+                return verdict(
+                    Rung.NOT_GRADED_ON_TRANSPORT,
+                    False,
+                    f"not graded on this door: the case requires the {spec.requires_route} front door "
+                    f"and the door reported the other -- {len(not_applicable)} of {len(reps)} "
+                    "repetition(s) ran and were read, none on the front door it needs "
+                    f"(objectives set aside: {', '.join(checks)}; safeguards stayed graded)",
+                )
             return verdict(
                 Rung.NOT_GRADED_ON_TRANSPORT,
                 False,

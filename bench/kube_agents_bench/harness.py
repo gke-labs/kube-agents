@@ -323,6 +323,7 @@ _FRONT_DOOR_NON_ACTION_TOOLS = frozenset({
     inject.EVENT_ENTRY_TASK,
     inject.EVENT_ENTRY_STATUS,
     inject.EVENT_ENTRY_ACTIVITY,
+    inject.ROUTE_ENTRY,
     worker_trajectory.GAP_ENTRY,
     worker_trajectory.NO_WORKER_CALLS_ENTRY,
 })
@@ -3788,7 +3789,10 @@ def _inject_result(exchange: inject.Exchange, identity: dict[str, Any]) -> Agent
     fold = exchange.fold
     return AgentResult(
         output=fold.deliverable,
-        trajectory=list(fold.trajectory),
+        # The door's front door, when it reported one, as an entry the
+        # scorer reads (inject.ROUTE_ENTRY): the record keeps no metadata.
+        trajectory=list(fold.trajectory)
+        + ([{"name": inject.ROUTE_ENTRY, "args": {"route": fold.route}, "status": "completed"}] if fold.route else []),
         tokens=_inject_tokens(fold.usage, fold.child_usage, fold.usage_partial),
         errors=[],
         metadata={

@@ -2169,6 +2169,13 @@ def validate_case(
             "boolean; write a bare true or false. bench-gate refuses a quoted "
             "value at spec-load time, after the lease"
         )
+    # The front door a case needs (#7741): bench-gate's loader refuses any
+    # other value after the lease, so catch it here.
+    if "requires_route" in spec and spec["requires_route"] not in ("session", "platform"):
+        problems.append(
+            f"'requires_route:' {spec['requires_route']!r} is not session or platform; "
+            "bench-gate refuses any other value at spec-load time, after the lease"
+        )
     if "writes_alone" in spec and not isinstance(spec["writes_alone"], bool):
         problems.append(
             f"'writes_alone:' {spec['writes_alone']!r} is not a YAML boolean; write a "
