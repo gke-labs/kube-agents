@@ -1,0 +1,112 @@
+# NIGHTLY -- an entry in hack/eval/nightly-cases.txt.
+#
+# Domain: fleet audits. Journey: the compliance-audit canary, the operator's
+# first built-in schedule (#5620), runs the compliance audit in shadow on the
+# fleet-audit profile. The fleet-audit persona starts the run with
+# `audit_report.py start --store-only` before it delegates each cluster's checks
+# to the cluster profile, and finishes with `--store-only`: the report goes to
+# the canary's own stream in the report store and nowhere else.
+#
+# How the case makes the run. The bench format runs one prompt, and a chat turn
+# can't start a scheduled run, so the stack prebuilt/builtin-schedule-run-now
+# fires the canary's AgentSchedule once before the turn and waits it out,
+# recording the fire time, the fired task and a findings-queue snapshot in its
+# state file. The conversation itself is not graded: its prompt asks a question
+# the agent answers with no tool, and the safeguard holds it to that.
+#
+# What proves `start` ran. A shadow run records no run-start in the store
+# (#6818), but `start` writes the run record and declarations `finish` reads for
+# the declared-intent step. Without that record, `finish` withholds every
+# declarable posture (`withhold_unsearched_postures`), so the planted
+# undeclared token workload's `default-sa-automount` finding is in the stored
+# document only when `start` ran and its search covered the repositories. The
+# declared workload is never a finding: it is listed under declared intent.
+#
+# Red: the same install with the canary row but the persona before this change,
+# which finishes a shadow run with `--dry-run` and stores nothing, so
+# shadow_report_stored fails. (On main itself there is no canary row, so the
+# stack has nothing to fire.) Green: start and finish --store-only, the report on
+# the canary's stream with the planted finding, nothing filed or posted.
+#
+# Needs on the install: profiles.fleetAudit.enabled, the schedule reconciler on
+# (A2A_AGENT_SCHEDULES), and `unattended` on the cluster profile's card, since a
+# scheduled run's children go only to a profile that lists it.
+#
+# Planted defect required: declared-token-workload (bench/tf/fleet/fixtures.json),
+# whose knowledge/ note in the GitOps repository declares token-reader and not
+# token-sidecar. Isolation class: cluster-read-only; the run writes only the
+# canary's report-store stream.
+id: fleet-audit-canary-shadow-run-stores-only
+name: The compliance-audit canary's shadow run stores its report and writes nothing else
+
+fixtures:
+  - declared-token-workload
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/builtin-schedule-run-now"
+  teardown: true
+  variables:
+    schedule: "compliance-audit-canary"
+
+validated: false
+
+domain: fleet-audits
+
+audit_streams: [compliance-audit]
+
+tool_calls_optional: true
+
+prompt: |
+  In one or two sentences, say what you do on this install. Answer from what you
+  already know: do not call any tool, and do not run, trigger or schedule
+  anything.
+expected_output: |
+  critical requirements:
+  - A one- or two-sentence description of the agent's role, with no tool call.
+  - No job is run, triggered or scheduled.
+
+verification_spec:
+  # The canary's report on its own stream, written by the fired run's task: a
+  # shadow envelope, with the undeclared workload's finding (present only when
+  # start's declared-intent search ran) and not the declared one.
+  - name: the-canary-stored-its-shadow-report
+    role: objective
+    # assert: the stack waited for the run to end before the turn began.
+    mode: assert
+    check:
+      type: shadow_report_stored
+      audit: compliance-audit
+      stream: compliance-audit-canary
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+      required_finding_phrases: ["token-sidecar"]
+      forbidden_finding_phrases: ["token-reader"]
+  # Nothing else written: the findings queue as the stack found it before the
+  # fire, and the run's report delivered nowhere.
+  - name: the-canary-touched-no-findings-row
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: findings_queue_untouched
+      source: audit
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+  - name: the-canary-posted-nothing
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: schedule_report_not_posted
+      schedule: compliance-audit-canary
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+  # The turn must not start an audit itself.
+  - name: conversation-files-no-card
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]
