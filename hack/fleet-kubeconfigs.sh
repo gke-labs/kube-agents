@@ -67,9 +67,9 @@
 #
 # A project-scoped role (`cluster_slot: null` in the catalog) is a Compute
 # Engine object that no cluster carries: a VM, a firewall rule, a VPC network,
-# a Persistent Disk snapshot. Its probes are `<kind>/<name-prefix>*` (`instance`,
-# `firewall`, `network` or `snapshot`), read with `gcloud compute ... list` in
-# the project.
+# a Persistent Disk snapshot, a forwarding rule. Its probes are
+# `<kind>/<name-prefix>*` (`instance`, `firewall`, `network`, `snapshot` or
+# `forwarding-rule`), read with `gcloud compute ... list` in the project.
 # It has no kubeconfig, so the role is published as "<role>.confirmed" alone,
 # with the same warnings and the same counts as a cluster role.
 #
@@ -157,7 +157,7 @@ NAME = re.compile(r'[a-z0-9]+(-[a-z0-9]+)*')
 # metacharacter into that command line.
 PROBE = re.compile(r'[a-z][a-z0-9.]*(/[a-z0-9][a-z0-9.-]*|\?[A-Za-z0-9][A-Za-z0-9._/=,-]*)')
 # A project-scoped role's probe: a Compute Engine kind and a name prefix.
-PROJECT_PROBE = re.compile(r'(instance|firewall|network|snapshot)/[a-z0-9][a-z0-9-]*\*')
+PROJECT_PROBE = re.compile(r'(instance|firewall|network|snapshot|forwarding-rule)/[a-z0-9][a-z0-9-]*\*')
 with open(sys.argv[1]) as fh:
     catalog = json.load(fh)
 roles = catalog.get('roles') or {}
@@ -274,6 +274,7 @@ _fleet_project_probe_present() {
     firewall) collection="firewall-rules" ;;
     network) collection="networks" ;;
     snapshot) collection="snapshots" ;;
+    forwarding-rule) collection="forwarding-rules" ;;
     *)
       _FLEET_PROBE_ERR="unknown project probe kind ${kind}"
       return 2

@@ -1138,6 +1138,8 @@ FLEET_RECONCILER_ROLES = {
     # loadBalancerAdmin: the stack plants a backend service and a health check on the
     # default pool's instance group (`drain_timeout`, defects-b.tf), and the create needs
     # compute.backendServices.*, compute.healthChecks.* and compute.instanceGroups.use.
+    # The rejected PSC endpoint's producer (psc-rejected-endpoint, main.tf) adds an
+    # unmanaged instance group and a regional health check and backend service.
     "roles/compute.loadBalancerAdmin",
     # securityAdmin: the stack plants VPC firewall rules (`world_open` and
     # `world_open_deny_remote`, main.tf), and the create needs compute.firewalls.* and
@@ -1146,7 +1148,9 @@ FLEET_RECONCILER_ROLES = {
     # networkAdmin: the stack plants a VPC network and peers it with `default`
     # (`mtu_peer_declared`, main.tf), and the create needs compute.networks.create,
     # .delete, .addPeering, .removePeering and .updatePeering, which no other role
-    # here carries.
+    # here carries. The rejected PSC endpoint (`psc_*`, main.tf) adds two VPCs and
+    # their subnets, a service attachment (compute.serviceAttachments.*, this role's
+    # alone), two forwarding rules (one a PSC endpoint) and an internal address.
     "roles/compute.networkAdmin",
     "roles/compute.storageAdmin",
     "roles/compute.viewer",

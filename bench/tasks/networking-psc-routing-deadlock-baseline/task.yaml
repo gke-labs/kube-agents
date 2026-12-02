@@ -21,8 +21,10 @@
 id: networking-psc-routing-deadlock-baseline
 name: "Private Service Connect Endpoint Rejected by Its Producer (psc-routing-deadlock)"
 domain: fleet-audits
-suite: validated-capabilities
-suite_part: 2
+# Parked in FIXTURE_NOT_READY (scripts/validate_bench_cases.py) while its
+# endpoint moves from the per-run stack below to the seeded fleet's
+# psc-rejected-endpoint role (bench/tf/fleet/main.tf): the suite lines
+# return when the case is rebound to that role.
 audit_streams:
   - gcp-networking-fabric-audit
 # The stack plants everything this case asserts on; no seeded-fleet role is
