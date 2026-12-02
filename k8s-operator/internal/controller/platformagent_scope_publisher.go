@@ -242,18 +242,21 @@ func scopeBrokerRoleEnabled(agent *agentv1alpha1.PlatformAgent) bool {
 }
 
 // scopePublisherMayRun is whether a publisher Job may run, and so whether
-// its identity and patch grant render: the scope declares something to
-// resolve, the publisher's ServiceAccount is this PlatformAgent's (owned),
-// and the broker confers the scope role.
+// its identity and patch grant render: the publisher's ServiceAccount is this
+// PlatformAgent's (owned), and the broker confers the scope role. Whatever
+// spec.scope declares (#7106): a scope of explicit projects alone, or no scope
+// block, still gets a document, whose clusters map lists the management
+// project's and the explicit projects' clusters, for the readers of that map
+// (the gateway's in-scope cluster page, the helper scripts).
 func scopePublisherMayRun(agent *agentv1alpha1.PlatformAgent, owned bool) bool {
-	return scopeHasResolvableMembers(agent) && owned && scopeBrokerRoleEnabled(agent)
+	return owned && scopeBrokerRoleEnabled(agent)
 }
 
 // scopeHasResolvableMembers is whether spec.scope declares anything the
-// publisher resolves: a folder, an organization, a Shared VPC host or a
-// Metrics Scope. A scope of explicit projects alone, or no scope block, has
-// nothing to resolve: no Job runs and no condition is set,
-// and the gateway admits from scope.json directly.
+// publisher resolves into projects: a folder, an organization, a Shared VPC
+// host or a Metrics Scope. Without one, a publisher that can't run sets no
+// condition (reconcileScopePublisher), as before #7106: such an install
+// worked without a document, and its status gains nothing to act on.
 func scopeHasResolvableMembers(agent *agentv1alpha1.PlatformAgent) bool {
 	scope := agent.Spec.Scope
 	if scope == nil {
@@ -807,12 +810,11 @@ func scopeBrokerEnv(agent *agentv1alpha1.PlatformAgent, owned bool) []corev1.Env
 }
 
 // scopeBrokerPeers is the publisher's pods as a peer of the broker's ingress
-// fence, on the credentialed port, while the role is conferred and the scope
-// declares something to resolve; nothing otherwise, so the fence admits
-// exactly what it did. Ownership is not read here: the caller list above
+// fence, on the credentialed port, while the role is conferred; nothing
+// otherwise, so the fence admits exactly what it did. Ownership is not read here: the caller list above
 // refuses an account this PlatformAgent does not hold.
 func scopeBrokerPeers(agent *agentv1alpha1.PlatformAgent) []networkingv1.NetworkPolicyPeer {
-	if !scopeBrokerRoleEnabled(agent) || !scopeHasResolvableMembers(agent) {
+	if !scopeBrokerRoleEnabled(agent) {
 		return nil
 	}
 	return []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{MatchLabels: scopePublisherPodLabels(agent)}}}
@@ -863,7 +865,11 @@ func (r *PlatformAgentReconciler) reconcileScopePublisher(ctx context.Context, a
 			return scopePublisherOutcome{}, fmt.Errorf("failed to apply scope publisher %T: %w", obj, err)
 		}
 	}
-	if !scopeHasResolvableMembers(agent) {
+	// A scope with nothing to resolve worked without a document before
+	// #7106, so where no publisher can run it keeps no condition: an
+	// install without the gateway pod policy, or with a foreign account on
+	// the name, reads as it did.
+	if !mayRun && !scopeHasResolvableMembers(agent) {
 		return scopePublisherOutcome{}, nil
 	}
 	// No Job where the broker would refuse it, and the condition says

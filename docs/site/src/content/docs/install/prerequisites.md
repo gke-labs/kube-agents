@@ -150,10 +150,10 @@ Totals by install profile, as the chart's quota preflight sums them (the operato
 
 | Profile | Pods | CPU requests | Memory requests | CPU limits | Memory limits | Ephemeral storage requests / limits | Claims | `requests.storage` | Session quota `pods` |
 | ------- | ---- | ------------ | --------------- | ---------- | ------------- | ----------------------------------- | ------ | ------------------ | -------------------- |
-| GKE Standard | 32 | 6036m | 18448Mi | 43550m | 53792Mi | 26432Mi / 26432Mi | 7 | 228Gi | 40 |
-| GKE Autopilot | 32 | 8536m | 21392Mi | 43550m | 53792Mi | 26432Mi / 26432Mi | 7 | 228Gi | 40 |
-| One NATS server, GKE Standard | 30 | 5416m | 17200Mi | 40450m | 51296Mi | 26176Mi / 26176Mi | 5 | 148Gi | 38 |
-| Hindsight and the GitHub minter, GKE Standard | 36 | 6886m | 20880Mi | 49550m | 59424Mi | 27584Mi / 27584Mi | 8 | 236Gi | 46 |
+| GKE Standard | 33 | 6086m | 18640Mi | 44050m | 54304Mi | 26432Mi / 26432Mi | 7 | 228Gi | 40 |
+| GKE Autopilot | 33 | 8586m | 21584Mi | 44050m | 54304Mi | 26432Mi / 26432Mi | 7 | 228Gi | 40 |
+| One NATS server, GKE Standard | 31 | 5466m | 17392Mi | 40950m | 51808Mi | 26176Mi / 26176Mi | 5 | 148Gi | 38 |
+| Hindsight and the GitHub minter, GKE Standard | 37 | 6936m | 21072Mi | 50050m | 59936Mi | 27584Mi / 27584Mi | 8 | 236Gi | 46 |
 
 Of those totals, the session pods at the default cap of 10 are 10 pods, 1500m CPU and 3200Mi memory requested, 20 CPU and 20Gi memory in limits, and 10880Mi of ephemeral storage: one `a2a-worker` row below per session. `spec.harness.tuning.maxSessions` scales them. On GKE Autopilot without Pod bursting, Autopilot admits each pod at its per-Pod minimums where those exceed the request, with limits equal to requests: 2500m CPU and 5Gi memory at the same cap, the figures the quota preflight uses on Autopilot (the Autopilot profile's row above carries them).
 
