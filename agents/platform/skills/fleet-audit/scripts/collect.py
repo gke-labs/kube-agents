@@ -5095,8 +5095,8 @@ def check_service_port_unresolved(context: dict) -> list[dict]:
     """Cluster-scoped: a Service whose `targetPort` names a port no container declares.
 
     The near miss of §3.16, and the one that survives review more easily. The
-    selector is right, the pods are up, and the EndpointSlices and `kubectl
-    describe svc` list them. But a `targetPort` given as a name is resolved
+    selector is right, the pods are up, and the EndpointSlices list them (as
+    does `kubectl describe svc` from kubectl 1.31, which reads them). But a `targetPort` given as a name is resolved
     against the pod's `containerPort` names, and when no container declares
     that name the controller drops the port from the slice rather than
     guessing, and the Service refuses on that port. `kubectl get endpoints`
@@ -12041,8 +12041,9 @@ OBTAINABILITY_CHECKS: tuple[CheckSpec, ...] = (
         "This Service asks for a port by a name none of its pods declare, so "
         "the endpoint controller left that port out and the port refuses. The "
         "pods are up and the EndpointSlices list their addresses, while kubectl "
-        "get endpoints shows none on a one-port Service, so the routine reads "
-        "point at the pods or the selector rather than at the port name.",
+        "get endpoints lists them only under the Service's ports that do "
+        "resolve, none on a one-port Service, so reading the addresses does not "
+        "lead to the port name.",
     ),
     CheckSpec(
         "liveness-preempts-readiness",

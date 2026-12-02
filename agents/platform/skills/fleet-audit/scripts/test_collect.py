@@ -4135,7 +4135,6 @@ class TestServicePortUnresolved(unittest.TestCase):
         one-port Service. The impact must not say every read looks healthy,
         and the SOP's Impact line is the same sentence."""
         impact = next(s for s in collect.OBTAINABILITY_CHECKS if s.slug == "service-port-unresolved").impact
-        self.assertIn("kubectl get endpoints shows none", impact)
         self.assertNotIn("every check anyone would run", impact)
         self.assertNotIn("kube-proxy", impact)
         sop = (Path(__file__).resolve().parents[3] / "governance" / "obtainability_audit_sop.md").read_text()
