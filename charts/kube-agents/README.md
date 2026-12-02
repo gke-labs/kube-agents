@@ -1755,11 +1755,14 @@ inventory. It takes no target: it reads no cluster itself, and each cluster's
 checks run as a delegated `cluster` task. Its one parameter, `dry_run`, marks a
 shadow run. Its persona is the `persona-fleet-audit`
 image, built from `agents/fleet-audit/persona`, and its report scripts are in the
-`a2a-worker` image under `/opt/kube-agents/scripts/fleet-audit`. `profiles.fleetAudit.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
+`a2a-worker` image under `/opt/kube-agents/scripts/fleet-audit`. `profiles.fleetAudit.{description,persona.image,harness,allowedTiers,delegates,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a scheduled audit runs
 at. It has no `read` tier until its persona can do an on-demand run, since a
-`read` tier would make it a delegate target of every chat session. No schedule
-runs on it yet.
+`read` tier would make it a delegate target of every chat session. With it
+enabled and the operator's schedules on, the operator runs the
+`compliance-audit-canary` built-in on it daily, a shadow run that keeps its report
+in the report store and posts nothing. Its children go to the `cluster` profile,
+which must list `unattended` for a scheduled run's children.
 
 ## Uninstalling
 

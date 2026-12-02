@@ -73,10 +73,12 @@ type builtinSchedule struct {
 // The compliance-audit canary (#5620): the first built-in. It runs the compliance audit in
 // shadow on the fleet-audit profile, beside the Platform Agent's Hermes cron job of the same
 // audit, until a comparison of the two shows parity. As a canary it delivers locally (no chat
-// post) and carries dry_run=true, which the fleet-audit persona maps to
-// `audit_report.py start/finish --store-only`: the report goes to this schedule's own stream in
-// the report store and nowhere else (no ledger issue, no forge write, no remediation, no
-// findings-queue row). It runs at the Hermes job's time (agents/platform/cron/jobs.json:
+// post) and carries dry_run=true. What keeps it shadow is enforcement: the parent task's
+// credential is a report-only one the broker takes on the audit-report routes alone, and
+// only for this schedule's own stream; its delegated children run at read with no permit; and
+// the gateway posts nothing to a trigger's conversation. The fleet-audit persona maps dry_run
+// to `audit_report.py start/finish --store-only` (#7633), which stores the report on that
+// stream; with an older persona it finishes `--dry-run` and stores nothing. It runs at the Hermes job's time (agents/platform/cron/jobs.json:
 // compliance-audit, "20 6 * * *") so the two runs see the same fleet.
 const (
 	complianceAuditCanaryName     = "compliance-audit" + builtinCanarySuffix
@@ -85,8 +87,8 @@ const (
 	// profiles.fleetAudit.enabled (charts/kube-agents/templates/profiles.yaml).
 	fleetAuditProfileName = "fleet-audit"
 	// complianceAuditCanaryPrompt is the task's request; the fleet-audit persona delegates one
-	// cluster task per cluster the delegate tool offers in scope (scopeClusters, #6789).
-	complianceAuditCanaryPrompt = "Run the compliance-audit fleet audit (audit id compliance-audit) on every cluster in the install's scope."
+	// cluster task per cluster the delegate tool lists in scope (scopeClusters, #6789).
+	complianceAuditCanaryPrompt = "Run the compliance-audit fleet audit (audit id compliance-audit) on every cluster the delegate tool lists as in scope."
 )
 
 // builtinSchedules is the install's built-in table. Onboarding (#5623) adds its row later.
@@ -513,6 +515,12 @@ const builtinSchedulesPendingRequeue = 5 * time.Second
 // the table is deleted). A role that can't read AgentProfiles reads as none installed; any other
 // read error is an error, and nothing is written.
 func (r *PlatformAgentReconciler) installedProfileRows(ctx context.Context, agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule) ([]builtinSchedule, error) {
+	if len(rows) == 0 || r.agentProfilesUnreadable {
+		// A role that can't read AgentProfiles: the controller skipped that watch, and a cached
+		// read would start an informer that never syncs and stall the reconcile. Nothing would
+		// run the schedule anyway, since no profile workers render either.
+		return nil, nil
+	}
 	var kept []builtinSchedule
 	present := map[string]bool{}
 	for _, row := range rows {
@@ -524,10 +532,9 @@ func (r *PlatformAgentReconciler) installedProfileRows(ctx context.Context, agen
 			switch {
 			case err == nil:
 				ok = profile.DeletionTimestamp == nil
-			case apierrors.IsNotFound(err), apierrors.IsForbidden(err):
-				// Forbidden: an operator role that can't read AgentProfiles
-				// (agentProfilesUnreadable) renders no profile workers either,
-				// so nothing would run the schedule.
+			case apierrors.IsNotFound(err), apierrors.IsForbidden(err), meta.IsNoMatchError(err):
+				// Forbidden, or no AgentProfile CRD: no profile workers
+				// render either, so nothing would run the schedule.
 				ok = false
 			default:
 				return nil, fmt.Errorf("read AgentProfile %s for built-in schedule %s: %w", name, row.Name, err)

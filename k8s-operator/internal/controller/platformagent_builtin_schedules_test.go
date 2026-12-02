@@ -861,3 +861,34 @@ func TestABuiltinIsNotRenderedWhenProfilesAreUnreadable(t *testing.T) {
 		t.Errorf("with profiles unreadable, schedules %v were rendered", list.Items)
 	}
 }
+
+// With the role's AgentProfile read off (the controller skipped that watch), no read is made at
+// all: a cached read would start an informer that never syncs.
+func TestABuiltinIsNotRenderedAndNothingIsReadWhenProfilesAreMarkedUnreadable(t *testing.T) {
+	agent := builtinTestAgent()
+	row := builtinTestRow("compliance-audit-canary", func(r *builtinSchedule) { r.Canary = true })
+	profile := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "fleet-audit", Namespace: agent.Namespace}}
+	reads := 0
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, profile).
+		WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*agentv1alpha1.AgentProfile); ok {
+				reads++
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		}}).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), agentProfilesUnreadable: true,
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return []builtinSchedule{row} }}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	if reads != 0 {
+		t.Errorf("%d AgentProfile reads with profiles marked unreadable, want none", reads)
+	}
+	var list agentv1alpha1.AgentScheduleList
+	if err := c.List(context.Background(), &list, client.InNamespace(agent.Namespace)); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 0 {
+		t.Errorf("schedules %v rendered with profiles marked unreadable", list.Items)
+	}
+}

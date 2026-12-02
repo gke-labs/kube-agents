@@ -264,7 +264,7 @@ For #6667:
    sweep that reads a project with no cluster runs as a profile task on a nightly lane, and its
    pair passes in 3 consecutive nightly runs. Not there today: a profile that takes a project
    target and lists `read` and `unattended`; the `fleet-audit` profile is off by default
-   and sets no `spec.delegates`; the built-in schedule table is empty; no lane sets
+   (it sets `spec.delegates` since #5620); the built-in table holds only the shadow compliance-audit canary; no lane sets
    `A2A_AGENT_SCHEDULES`.
 5. These state the project target: `spec-subagent-profiles.md`, `spec-profiles-dispatch.md`,
    `multi-project-scope.md`, `09-capability-envelope.md` (the scope of a grant), the conformance
@@ -289,7 +289,7 @@ list for a credential with no target; the role set of the listing filter; the re
 whose own target is excluded or held, and that a metadata read does not apply a hold; that the
 broker reads only excluded clusters from the scope file, and the holds from the hold file, for
 callers other than the `scope` role; the IAM roles that Terraform binds on a scoped project;
-the empty built-in schedule table; the `fleet-audit` profile's parameters and its persona's
+the built-in schedule table (the shadow canary alone); the `fleet-audit` profile's parameters and its persona's
 rule on `kubectl` and `gcloud`; section 8 of `scheduling-on-profiles.md`; the attenuation rule
 in the architecture specification.
 
