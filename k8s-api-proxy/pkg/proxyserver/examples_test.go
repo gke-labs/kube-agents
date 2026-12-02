@@ -36,7 +36,7 @@ const (
 	exampleJWTFlagPrefix   = "jwt-"
 	exampleManifestSuffix  = ".yaml"
 	exampleDecodeBuffer    = 4096
-	exampleProxyRepository = "/kube-proxy"
+	exampleProxyRepository = "/k8s-api-proxy"
 	exampleImageDigestSep  = "@"
 	exampleImageTagSep     = ":"
 	exampleGoSuffix        = ".go"

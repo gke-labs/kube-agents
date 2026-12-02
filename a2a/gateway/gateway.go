@@ -4104,10 +4104,12 @@ var steerRefusalWhy = map[string]string{
 // its conversation is told. ruleSteerNotRequester and noticeSteerNotRequester
 // are the same for a steer into a task whose grant carries the interactive
 // claim, or any task below such a turn, from someone other than that turn's
-// requester.
+// requester. noticeSteerOwnerCleared replaces the latter once the ask bound has
+// cleared who the requester was, when every steer is refused.
 const (
 	ruleSteerNotRequester      = "steer-not-requester"
 	noticeSteerNotRequester    = "⚠️ not sent: the running task was asked for by someone else, and only they can add to it while it runs. Ask for what you need in a new message once it's done."
+	noticeSteerOwnerCleared    = "⚠️ not sent: the running task has been going long enough that it no longer takes more input. Ask for what you need in a new message once it's done."
 	ruleSteerChangeRequested   = "steer-change-requested"
 	noticeSteerChangeRequested = "⚠️ not sent: the running task is making a confirmed change, and what it's asked to do can't change while it runs. Stop it, then send what you want as a new confirm."
 )
@@ -4186,8 +4188,15 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 	// reports goes back to the turn that holds it.
 	if owner, ok := interactiveOwner(rec, active.TaskID); ok && (owner == nil || *owner != author) {
 		g.log.Warn("steer refused", "rule", ruleSteerNotRequester, "taskId", active.TaskID, "conversation", rec.Key,
-			"steerBackend", author.Backend, "steerAuthor", author.Subject)
-		g.post(rec.Key, noticeSteerNotRequester)
+			"steerBackend", author.Backend, "steerAuthor", author.Subject, "ownerCleared", owner == nil)
+		// Past AskTTL the ask bound has cleared who the requester was, so
+		// even their own steer is refused; the notice says that rather than
+		// naming someone else.
+		if owner == nil {
+			g.post(rec.Key, noticeSteerOwnerCleared)
+		} else {
+			g.post(rec.Key, noticeSteerNotRequester)
+		}
 		return
 	}
 	// A profile task's grant was minted once, at its authors' tier: a steer

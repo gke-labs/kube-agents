@@ -326,7 +326,7 @@ click too, since both arrive as steers. A steer into a running task whose grant 
 `interactive` run claim (a person's own profile turn, #5624) from anyone but that task's
 requester is refused too (rule `steer-not-requester`), whatever their tier, and so is a steer into
 any task below such a turn (its owner is copied down the chain as each task is minted): it is not published,
-its author is not recorded, and the room is told only the requester can add to it.
+its author is not recorded, and the room is told only the requester can add to it. Past the ask bound (`AskTTL`), which clears who the requester was, even the requester's own steer is refused, and the room is told the task no longer takes input.
 
 **The busy notice.** The gateway tells a person when their turn is going to wait, on the
 turn's own status line. Once a fixed-route turn's task is on the bus, the gateway counts the
