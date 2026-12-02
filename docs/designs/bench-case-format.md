@@ -474,7 +474,10 @@ inject read route's `childAddressees`: the profile each child resolved to, or `p
 `min_children` / `max_children`, inclusive bounds on how many child tasks the chain minted, read
 from the route's `childCount`, which counts a repeated addressee each time where
 `childAddressees` names it once; an error on the api transport, so a case using it runs over the
-inject transport alone, and a bound is an error on a door older than `childCount`),
+inject transport alone, and a bound is an error on a door older than `childCount`), `reply_chat` (the kube-agents.chat/v1 message the delivered answer was laid out with,
+which the inject door records as a chat entry tagged with the task it answers, ahead of the answer's text posts: `headline`, that it
+has one; `next_step`, exactly one `next: true` choice; `min_choices`, at least that many other
+choices; an answer posted as text alone fails, and the check errors on the api transport and on an answer the door rebuilt after a restart, which keeps no chat entry),
 `worker_budget` (the turn budget a delegated worker ran under,
 read from two records: Hermes' one-shot checkpoint notice, `You have used N of M iterations`,
 which a kanban worker gets in its newest tool result at 90% of a finite cap and the worker
@@ -658,7 +661,8 @@ written against the rendering can miss that card's command behind a `cd … &&` 
 line, and a capture gap on that card does not change the result (#3406). `worker_agents` reads only which profile made the workers' tagged entries, and the
 judged metrics receive those entries as the execution trace. `delegated_to` reads only whom the
 delegating turn's chain delegated to, by profile name, and how many times, from the inject read
-route's `childAddressees` and `childCount`.
+route's `childAddressees` and `childCount`. `reply_chat` reads only the answer's chat message as the inject door
+recorded it, never its words.
 
 Every one fails closed. A check that cannot observe its subject returns `status: "error"`,
 never a pass and never a fail, and an errored check drops `VerificationCoverage` below
@@ -691,6 +695,11 @@ optional, with at least one required:
 
 - the caller: `caller_username`, compared exactly, or `caller_namespace`, any ServiceAccount of
   that namespace (`system:serviceaccount:<namespace>:<name>`); not both;
+- or the caller by role: `caller_role: profile-worker`, one of this install's AgentProfile
+  workers. It is `caller_namespace` set at run time to `<agent-namespace>-profiles`, the
+  agent namespace being `AGENT_NAMESPACE`, the one the check reads the log in; it is refused
+  beside `caller_username` or `caller_namespace`, and a graded result names the namespace
+  it resolved to;
 - the cluster: `cluster`, the ID the proxy routes by (`gke_<project>_<location>_<name>`), or
   `fixture_role`, the seeded cluster that carries the role, which the case lists under
   `fixtures:`; not both;
@@ -706,6 +715,8 @@ once on one install (`EVAL_TASK_PARALLELISM` in `hack/ci-eval-pr.sh`). Every Age
 workers run in the one `<agent-namespace>-profiles` namespace, and the seeded clusters are
 shared, so the fields differ in what they hold apart:
 
+- `caller_role` does not hold two cases apart: their profile workers share the profile
+  namespace, so a case still names a namespace or resource only it touches.
 - `caller_namespace`, `caller_username`, `caller_authenticator`, `cluster`, `fixture_role`,
   `outcome`, `rejection_reason` and `verb` are the same for any case whose workers reach
   the same cluster through the same profile. A check keyed only on these is not safe

@@ -631,7 +631,7 @@ When an auto-merged fix is still broken, the post-merge check opens a pull reque
 
 A member listed in `KUBEAGENTS_DIAL_ADMINS` also gets the level's radio buttons and a **Request auto-merge** or **Stop** button for the repository shown. Everyone else sees the same lines read-only. The agent checks the presser on every change, and its one-line answer appears under the panel for the person who pressed. While a step-down's pull request is open, **Stop** answers that it is already stopping and opens nothing, and **Request auto-merge** is refused until that pull request is merged or closed.
 
-Risk-tier rules (`max_risk` in `.kube-agents/automation.yaml`) apply only to `dev` and `test` environments and obey the dial's top-level Auto-merge ceiling. They do not appear as per-kind clean-merge rows on the panel, and post-merge health tracking currently covers registered fix recipes only.
+Risk-tier rules (`max_risk` in `.kube-agents/automation.yaml`) apply only to `dev` and `test` environments and obey the dial's top-level Auto-merge ceiling. They do not yet appear as per-kind clean-merge rows on the panel. For changes under `clusters/<cluster>/`, `KUBEAGENTS_POST_MERGE_CHECK` verifies merged risk-classified pull requests (`verified_healthy`) and opens a `reason:` step-down pull request if an auto-merged change is still broken.
 
 ### People seen
 
@@ -825,7 +825,7 @@ The counter is fleet-wide, so the demand on it increases with the number of clus
 1. For each of 7 days, read `sent` and `suppressed` for the bucket from `/v1/alert-quota?day=YYYY-MM-DD`. For `Critical` and `Warning`, `suppressed` counts repeat offers, so the sum can be higher than the real demand. For `GitOpsDrift`, `suppressed` has no repeat offers. The recap's withheld line cannot give a count for one bucket or for one UTC day.
 2. Add the `sent` and the `suppressed` counts, and divide the sum by the number of clusters. The result is the demand for each cluster.
 3. Set the bucket to that demand multiplied by the number of clusters that you will run. Do not set it higher than the number of alerts each day that the on-call can act on.
-4. If the demand is higher than that number, reduce the inflow: fix the workloads that alert most. Do not raise the bucket.
+4. If the demand is higher than that number, reduce the inflow: fix the workloads that alert most. Do not raise the bucket. [Event watcher tuning and cost](/kube-agents/deploy/event-watcher-tuning/) lists the settings that reduce the inflow.
 
 ### One incident per workload
 

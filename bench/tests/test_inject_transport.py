@@ -5331,3 +5331,136 @@ def test_a_queued_turn_given_up_on_is_taken_out_of_the_line(
     assert len(stub_gateway.cancels) == 1
     assert "taskId" not in stub_gateway.cancels[0]
     assert stub_gateway.cancels[0]["messageId"].endswith(inject.LEAVE_LINE_MESSAGE_ID_SUFFIX)
+
+
+# ------------------------------------------------------------ chat entries
+
+_ANSWER_CHAT = {"schema": "kube-agents.chat/v1", "headline": "The fleet is fine.", "choices": [{"text": "check pools", "next": True}]}
+
+
+def test_the_answers_chat_message_is_the_chat_entry_its_text_falls_back_to() -> None:
+    """A chat entry is kept apart from the posts, the reply is unchanged, and
+    the answer's chat message is the entry tagged with this task (answerTo)."""
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="The fleet is fine. All good.", chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(3, inject.ENTRY_POST, text="The fleet is fine. All good.", messageId="inj-1"))
+    assert fold.deliverable == "The fleet is fine. All good."
+    assert fold.answer_chat == _ANSWER_CHAT
+    assert fold.malformed == 0
+
+
+def test_a_notice_beside_the_answer_is_not_the_answers_chat_message() -> None:
+    notice = {"schema": "kube-agents.chat/v1", "headline": "Heads up."}
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="The answer.", chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(3, inject.ENTRY_POST, text="The answer.", messageId="inj-1"))
+    # Not in the deliverable's text: a notice whose own text never posted.
+    fold.apply(entry(4, inject.ENTRY_CHAT, text="Heads up: something else.", chat=notice))
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_an_earlier_tasks_chat_message_is_not_this_answers() -> None:
+    fold = inject.Fold("task-two")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="same words", chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(3, inject.ENTRY_POST, text="same words", messageId="inj-1"))
+    fold.apply(entry(4, inject.ENTRY_TASK, taskId="task-two"))
+    fold.apply(entry(5, inject.ENTRY_POST, text="same words", messageId="inj-2"))
+    assert fold.deliverable == "same words"
+    assert fold.answer_chat == {}
+
+
+def test_an_answer_with_no_chat_entry_has_no_chat_message() -> None:
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_POST, text="plain text answer", messageId="inj-1"))
+    assert fold.answer_chat == {}
+
+
+def test_a_chat_entry_without_a_chat_object_is_malformed() -> None:
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_CHAT, text="x", chat="not an object"))
+    assert fold.malformed == 1
+    assert fold.chats == []
+
+
+def test_an_adopted_stream_result_has_no_chat_message() -> None:
+    """The relay drew nothing, so nothing was laid out."""
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="answer", chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.stream_result = "answer"
+    assert fold.answer_chat == {}
+
+
+def test_a_split_answer_still_matches_its_chat_entry() -> None:
+    """A long answer the gateway posts in pieces, a code fence closed and
+    reopened at the cut (gateway/text.go, chatChunks), still reads its tagged
+    chat entry: the tag, not the posts' text, names the answer's layout."""
+    text = "payments-api is OOMKilled.\n\n```\nline one\nline two\n```\n\nRaise the limit."
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_POST, text="⏳ submitted…", messageId="inj-1"))
+    fold.apply(entry(3, inject.ENTRY_CHAT, text=text, chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(4, inject.ENTRY_POST, text="payments-api is OOMKilled.\n\n```\nline one\n```", messageId="inj-2"))
+    fold.apply(entry(5, inject.ENTRY_POST, text="```\nline two\n```\n\nRaise the limit.", messageId="inj-3"))
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_a_split_answer_does_not_fall_back_to_an_earlier_chat_entry() -> None:
+    """An acknowledgement's chat entry earlier in the window is not the answer's."""
+    ack = {"schema": "kube-agents.chat/v1", "headline": "Asking the cluster agent."}
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="Asking the cluster agent.", chat=ack))
+    fold.apply(entry(3, inject.ENTRY_POST, text="Asking the cluster agent.", messageId="inj-1"))
+    fold.apply(entry(4, inject.ENTRY_CHAT, text="The answer.\n\n| a | b |\n|---|---|\n| 1 | 2 |", chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(5, inject.ENTRY_POST, text="The answer.\n\n| a | b |\n|---|---|", messageId="inj-2"))
+    fold.apply(entry(6, inject.ENTRY_POST, text="| a | b |\n|---|---|\n| 1 | 2 |", messageId="inj-3"))
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_an_answer_the_door_rebuilt_cannot_say() -> None:
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_POST, text="the answer", messageId="inj-1", recovered=True))
+    assert fold.answer_chat is None
+
+
+def test_a_cut_past_a_tables_first_row_still_matches() -> None:
+    """A table cut past its first row, its header repeated ahead of the rows
+    after the cut (gateway/text.go, tableHeadAtCut), still reads the tagged
+    chat entry."""
+    text = "Three nodes are NotReady.\n\n| node | state |\n|---|---|\n| n1 | NotReady |\n| n2 | NotReady |\n| n3 | NotReady |"
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text=text, chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(3, inject.ENTRY_POST, text="Three nodes are NotReady.\n\n| node | state |\n|---|---|\n| n1 | NotReady |\n| n2 | NotReady |", messageId="inj-1"))
+    fold.apply(entry(4, inject.ENTRY_POST, text="| node | state |\n|---|---|\n| n3 | NotReady |", messageId="inj-2"))
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_a_notice_posted_after_the_answer_does_not_hide_its_chat_message() -> None:
+    """The relay posts a deferred notice or a steer shortfall after the answer,
+    as text with no chat entry (gateway/relay.go, flushNotices)."""
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="The answer.", chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(3, inject.ENTRY_POST, text="The answer.", messageId="inj-1"))
+    fold.apply(entry(4, inject.ENTRY_POST, text="ℹ️ One of your messages arrived too late to apply.", messageId="inj-2"))
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_a_plain_final_answer_is_not_graded_with_an_earlier_layout() -> None:
+    """A question, a notice or an earlier turn's answer laid out before a
+    final answer posted as text alone is no answer's layout: their chat
+    entries carry no answerTo, so the answer reads as having none."""
+    question = {"schema": "kube-agents.chat/v1", "headline": "Which pool first?", "choices": [{"text": "pool-a"}, {"text": "pool-b"}]}
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="Which pool first?", chat=question))
+    fold.apply(entry(3, inject.ENTRY_POST, text="Which pool first?", messageId="inj-1"))
+    fold.apply(entry(4, inject.ENTRY_POST, text="Drained pool-a; pool-b is next.", messageId="inj-2"))
+    assert fold.answer_chat == {}

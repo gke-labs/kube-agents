@@ -1023,6 +1023,10 @@ API_RELAY_BODY_CHECKED_LOG = "api body checked request_id=%s rule=%s resource=%s
 # the rule, as on the policy's own refusal.
 API_RELAY_PROFILE_REFUSED_LOG = "api refused for a profile caller request_id=%s rule=%s"
 API_RELAY_REFUSED_STATUS = "blocked"
+# The line of a Logging read that the relay's body step refused for the log
+# rule of a profile caller (_api_relay_body): the text of the policy's own
+# refusal line.
+API_RELAY_BLOCKED_LOG = "api blocked request_id=%s rule=%s"
 # The width a principal is logged at, on the exec route's audit records and
 # the relay's lines alike. The value comes from the TokenReview, not from the
 # request, and a ServiceAccount username truncated at the default 64 loses
@@ -3188,9 +3192,11 @@ def profile_api_relay_refusal(
     message); None for a read it passes, and for each other role.
 
     Checked in ``_handle_api_relay`` after the policy allowed the route and the
-    body was read. For the Logging read, that body step has also put the
-    install's exclusion clause on the filter, so a refusal of that step (a scope
-    rule) comes before each refusal here.
+    body was read. For the Logging read of a profile caller, that body step has
+    also put the install's exclusion clause and the namespace clause of the log
+    rule on the filter, so a refusal of that step (task_confinement's
+    RULE_PROFILE_LOG_READ, or a scope rule for a scope file the broker can't
+    read) comes before each refusal here.
 
     In order: the entry is one of PROFILE_API_RELAY_RULES; the
     caller has a task credential with a target (a report credential has none);
@@ -7469,6 +7475,108 @@ def build_profile_gate(
     )
     if gate.lifetime_problem is not None:
         LOGGER.error("%s; every profile task credential is refused", gate.lifetime_problem)
+    return gate
+
+
+# The session role's credential (#5624, Track 7): a claims-only
+# credential-proxy credential for a person's own turn on a session pod, signed
+# with the session-signing key, a separate keypair from the task-signing one.
+# The broker trusts that key for this role and this shape alone. Reserved
+# against spec.deployment.env, and rendered only beside the session audience.
+SESSION_SIGNING_KEYS_ENV = "A2A_SESSION_SIGNING_PUBLIC_KEYS"
+# The AgentProfile every session turn runs as: the gateway's sessionProfile
+# (a2a/gateway/gateway.go).
+SESSION_TURN_PROFILE = "chat"
+
+
+class SessionTurnGate:
+    """Verify a session caller's credential and bind it to the caller.
+
+    Built once at startup (build_session_gate); ``admit`` runs per request,
+    for ProfileTaskGate's reason: a session pod outlives its turns. The
+    credential grants nothing in this release. A bound one admits its caller
+    exactly as the session role is admitted without one, so what it adds is
+    that a credential which is present has to be this pod's, from the session
+    key, and claims-only.
+    """
+
+    def __init__(
+        self,
+        trusted: Any,
+        max_lifetime_raw: str | None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        # trusted is a task_credential.SessionKeys, or None when the broker
+        # has no session-signing key, which refuses every credential without
+        # loading task_credential (it needs `cryptography`).
+        self.trusted = trusted
+        self.clock = clock
+        self.max_lifetime: float | None = None
+        self.lifetime_problem: str | None = None
+        self._verifier: Any = None
+        if trusted is None:
+            return
+        import task_credential
+
+        self._verifier = task_credential
+        try:
+            self.max_lifetime = task_credential.max_lifetime_from_env(max_lifetime_raw)
+        except task_credential.TaskCredentialError as exc:
+            self.lifetime_problem = str(exc)
+
+    def admit(self, principal: Principal, token: str | None) -> Principal:
+        """``principal`` unchanged, or TaskCredentialRefused.
+
+        No credential, or a blank one, is the session role as it was. A
+        present one must verify under the session-signing key alone, be
+        claims-only, and name the TokenReview's pod and UID and the session
+        profile; anything else refuses the request.
+        """
+        if token is None or not token.strip():
+            return principal
+        verifier = self._verifier
+        if verifier is None:
+            raise TaskCredentialRefused("this broker verifies no session credentials")
+        if self.lifetime_problem is not None:
+            raise TaskCredentialRefused(self.lifetime_problem)
+        try:
+            claims = verifier.verify_session(token.strip(), self.trusted, self.clock(), self.max_lifetime)
+        except verifier.TaskCredentialError as exc:
+            raise TaskCredentialRefused(str(exc)) from exc
+        try:
+            verifier.bind_session(claims, pod=principal.pod, pod_uid=principal.pod_uid, profile=SESSION_TURN_PROFILE)
+        except verifier.TaskCredentialError as exc:
+            raise TaskCredentialRefused(f"{exc} (jti {claims.jti})") from exc
+        return principal
+
+
+def build_session_gate(
+    authenticator: NullAuthenticator | ServiceAccountAuthenticator,
+) -> SessionTurnGate | None:
+    """The session-credential gate, when the authenticator confers the session role.
+
+    The keys are validated at startup, as build_profile_gate's are, and a
+    session-signing key that is also a trusted task-signing key stops the
+    broker: the two key sets have to stay apart for either verifier to mean
+    anything.
+    """
+    if CALLER_ROLE_SESSION not in getattr(authenticator, "audience_roles", {}).values():
+        return None
+    raw = os.getenv(SESSION_SIGNING_KEYS_ENV, "")
+    if not raw.strip():
+        return SessionTurnGate(trusted=None, max_lifetime_raw=None)
+    import task_credential
+
+    try:
+        trusted = task_credential.parse_session_keys(raw)
+        task_keys = task_credential.parse_trusted_keys(os.getenv(TASK_SIGNING_KEYS_ENV, ""))
+    except task_credential.TaskCredentialError as exc:
+        raise RuntimeError(f"{SESSION_SIGNING_KEYS_ENV} or {TASK_SIGNING_KEYS_ENV} is malformed: {exc}") from exc
+    if trusted.overlaps(task_keys):
+        raise RuntimeError(f"{SESSION_SIGNING_KEYS_ENV} names a key {TASK_SIGNING_KEYS_ENV} also names")
+    gate = SessionTurnGate(trusted=trusted, max_lifetime_raw=os.getenv(TASK_CREDENTIAL_MAX_LIFETIME_ENV))
+    if gate.lifetime_problem is not None:
+        LOGGER.error("%s; every session credential is refused", gate.lifetime_problem)
     return gate
 
 
@@ -18034,6 +18142,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # serve() when the authenticator confers that role. None leaves a profile
     # caller with no task, so local-only commands only.
     profile_gate: ProfileTaskGate | None = None
+    # The session role's credential gate (build_session_gate), set by serve()
+    # when the authenticator confers that role. None: a session caller's
+    # credential header is refused, and without one it is admitted as always.
+    session_gate: SessionTurnGate | None = None
     # The audit-report store's relay (#5619), set by serve() from
     # AUDIT_REPORT_STORE_URL and AUDIT_REPORT_STORE_TOKEN_FILE; None (an exec
     # pod, an operator that predates the store, a test that has not set it) answers the store routes 503.
@@ -18088,6 +18200,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if not self._role_permits(self.principal):
             return None
         if self.principal.role == CALLER_ROLE_PROFILE and not self._admit_task(self.principal):
+            return None
+        if self.principal.role == CALLER_ROLE_SESSION and not self._admit_session(self.principal):
             return None
         return self.principal
 
@@ -18174,6 +18288,48 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     "code": "SECURITY_POLICY_BLOCKED",
                     "rule": RULE_REPORT_CREDENTIAL_ROUTE,
                     "message": "A report credential names no cluster and reaches only the audit-report routes.",
+                },
+            )
+            return False
+        return True
+
+    def _admit_session(self, principal: Principal) -> bool:
+        """Bind a session caller's credential, or answer 403 and return False.
+
+        With no credential header the session role is admitted exactly as
+        before. A present one goes through the session gate (SessionTurnGate)
+        and nothing else: the task-signing key never verifies it, and the
+        session-signing key never verifies a profile caller's. Refused the
+        way _admit_task refuses, under RULE_TASK_CREDENTIAL; the token is never
+        logged.
+        """
+        values = self.headers.get_all(TASK_CREDENTIAL_HEADER) or []
+        if not values:
+            return True
+        try:
+            if len(values) > 1:
+                raise TaskCredentialRefused("more than one task credential header")
+            if not values[0].strip():
+                return True
+            gate = self.session_gate
+            if gate is None:
+                raise TaskCredentialRefused("this broker verifies no session credentials")
+            self.principal = gate.admit(principal, values[0])
+        except TaskCredentialRefused as exc:
+            LOGGER.warning(
+                "refused a session credential path=%s principal=%s pod=%s reason=%s",
+                _sanitize_for_logging(self.path),
+                _sanitize_for_logging(principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+                _sanitize_for_logging(principal.pod),
+                _sanitize_for_logging(str(exc), max_length=256),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": RULE_TASK_CREDENTIAL,
+                    "message": f"The session credential was refused: {exc}.",
                 },
             )
             return False
@@ -19965,7 +20121,39 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return None
         exclusions = getattr(self, "exclusions", None)
-        if rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE and exclusions is not None:
+        principal = self.principal
+        if rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE and getattr(principal, "role", "") == CALLER_ROLE_PROFILE:
+            # A profile caller's read also leaves out the container logs of the
+            # profile namespace and of the platform namespace, as its `gcloud
+            # logging read` does (withhold_own_logs), whether or not the install
+            # excludes a cluster; a filter the clause can't go on is refused.
+            try:
+                parsed[api_policy.LOGGING_FILTER] = cluster_metadata_scope.filter_without_namespace_logs(
+                    parsed.get(api_policy.LOGGING_FILTER, ""),
+                    exclusions,
+                    withheld_log_namespaces(principal.workload, os.environ),
+                )
+            except cluster_metadata_scope.WithheldLogs as exc:
+                LOGGER.warning(
+                    API_RELAY_BLOCKED_LOG, request_id, task_confinement.RULE_PROFILE_LOG_READ,
+                    extra=audit(AUDIT_STATUS_BLOCKED, rule=task_confinement.RULE_PROFILE_LOG_READ),
+                )
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": API_RELAY_REFUSED_STATUS,
+                        "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                        "rule": task_confinement.RULE_PROFILE_LOG_READ,
+                        "message": str(exc),
+                    },
+                )
+                return None
+            except scope_exclude.ExcludedCluster as exc:
+                self._refuse_excluded_cluster(
+                    exc, request_id, audit, lambda _status: None,
+                )
+                return None
+        elif rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE and exclusions is not None:
             # The same clause `gcloud logging read` gets (cluster_metadata_scope):
             # an excluded cluster's entries never come back.
             try:
@@ -22469,6 +22657,7 @@ def serve(args: argparse.Namespace) -> None:
     # deployment fails at boot rather than on the first request.
     CredentialProxyHandler.authenticator = build_authenticator()
     CredentialProxyHandler.profile_gate = build_profile_gate(CredentialProxyHandler.authenticator)
+    CredentialProxyHandler.session_gate = build_session_gate(CredentialProxyHandler.authenticator)
     if getattr(args, "unix_socket", "") and getattr(CredentialProxyHandler.authenticator, "pod_binding", None) is not None:
         # Read once, before the listener exists: the socket's peer header is
         # believed from this pid alone (EnvoyPeerCheck).

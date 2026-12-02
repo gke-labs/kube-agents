@@ -974,3 +974,89 @@ func TestDelegateTargetsCarryTheRounds(t *testing.T) {
 		}
 	}
 }
+
+const testTurnToken = "eyJhbGciOiJFZERTQSJ9.eyJuYXRzIjp7fX0.c2ln"
+
+// A session turn's credential round-trips through its part, beside a text
+// part, and a message without one has none.
+func TestSessionTurnCredentialRoundTrip(t *testing.T) {
+	want := SessionTurnCredential{Token: testTurnToken}
+	part, err := SessionTurnCredentialPart(want)
+	if err != nil {
+		t.Fatalf("SessionTurnCredentialPart: %v", err)
+	}
+	if part.Kind != "data" || string(part.Data) != `{"sessionTurnCredential":{"token":"`+testTurnToken+`"}}` {
+		t.Fatalf("part = %s %s", part.Kind, part.Data)
+	}
+	text := Part{Kind: "text", Text: "hi"}
+	got, ok, err := SessionTurnCredentialOf([]Part{text, part})
+	if !ok || err != nil || got != want {
+		t.Fatalf("SessionTurnCredentialOf = %+v %v %v, want %+v", got, ok, err, want)
+	}
+	if _, ok, err := SessionTurnCredentialOf([]Part{text}); ok || err != nil {
+		t.Errorf("no part: %v %v, want none", ok, err)
+	}
+	// The other data parts a submission carries are not it.
+	dt, _ := DelegateTargetsPart(DelegateTargets{Targets: []DelegateTarget{}})
+	if _, ok, err := SessionTurnCredentialOf([]Part{dt}); ok || err != nil {
+		t.Errorf("delegateTargets part: %v %v, want none", ok, err)
+	}
+}
+
+// The part decodes strictly: anything beyond one token-only object, a token
+// that is not one compact JWT, or a second part is refused, never half-read.
+func TestSessionTurnCredentialDecodesStrictly(t *testing.T) {
+	for name, raw := range map[string]string{
+		"unknown field": `{"sessionTurnCredential":{"token":"` + testTurnToken + `","target":"x"}}`,
+		"extra key":     `{"sessionTurnCredential":{"token":"` + testTurnToken + `"},"other":1}`,
+		"null":          `{"sessionTurnCredential":null}`,
+		"empty object":  `{"sessionTurnCredential":{}}`,
+		"empty token":   `{"sessionTurnCredential":{"token":""}}`,
+		"not a string":  `{"sessionTurnCredential":{"token":7}}`,
+		"an array":      `{"sessionTurnCredential":["` + testTurnToken + `"]}`,
+		"two segments":  `{"sessionTurnCredential":{"token":"a.b"}}`,
+		"four segments": `{"sessionTurnCredential":{"token":"a.b.c.d"}}`,
+		"empty segment": `{"sessionTurnCredential":{"token":"a..c"}}`,
+		"padding":       `{"sessionTurnCredential":{"token":"a.b=.c"}}`,
+		"newline":       `{"sessionTurnCredential":{"token":"a.b.c\n"}}`,
+		"space":         `{"sessionTurnCredential":{"token":" a.b.c"}}`,
+		"path-ish":      `{"sessionTurnCredential":{"token":"../b.c"}}`,
+	} {
+		if _, ok, err := SessionTurnCredentialOf([]Part{{Kind: "data", Data: json.RawMessage(raw)}}); !ok || err == nil {
+			t.Errorf("%s: read %v %v, want found and refused", name, ok, err)
+		}
+	}
+	for name, tok := range map[string]string{"empty": "", "two segments": "a.b", "newline": "a.b.c\n"} {
+		if _, err := SessionTurnCredentialPart(SessionTurnCredential{Token: tok}); err == nil {
+			t.Errorf("%s: built, want refused", name)
+		}
+	}
+	part, _ := SessionTurnCredentialPart(SessionTurnCredential{Token: testTurnToken})
+	if _, ok, err := SessionTurnCredentialOf([]Part{part, part}); !ok || err == nil {
+		t.Errorf("two parts: %v %v, want refused", ok, err)
+	}
+}
+
+// The token is capped at the broker's own ceiling, on build and on read.
+func TestSessionTurnCredentialSizeCap(t *testing.T) {
+	head, sig := "eyJhbGciOiJFZERTQSJ9.", ".c2ln"
+	at := head + strings.Repeat("A", SessionTurnCredentialMaxBytes-len(head)-len(sig)) + sig
+	if len(at) != SessionTurnCredentialMaxBytes {
+		t.Fatalf("test token is %d bytes", len(at))
+	}
+	part, err := SessionTurnCredentialPart(SessionTurnCredential{Token: at})
+	if err != nil {
+		t.Fatalf("a token of exactly %d bytes: %v", SessionTurnCredentialMaxBytes, err)
+	}
+	if got, _, err := SessionTurnCredentialOf([]Part{part}); err != nil || got.Token != at {
+		t.Fatalf("read back: %v", err)
+	}
+	over := head + strings.Repeat("A", SessionTurnCredentialMaxBytes-len(head)-len(sig)+1) + sig
+	if _, err := SessionTurnCredentialPart(SessionTurnCredential{Token: over}); err == nil {
+		t.Errorf("a token of %d bytes: built, want refused", len(over))
+	}
+	raw, _ := json.Marshal(map[string]SessionTurnCredential{"sessionTurnCredential": {Token: over}})
+	if _, ok, err := SessionTurnCredentialOf([]Part{{Kind: "data", Data: raw}}); !ok || err == nil {
+		t.Errorf("a token of %d bytes: read %v %v, want refused", len(over), ok, err)
+	}
+}

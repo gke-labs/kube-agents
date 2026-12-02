@@ -57,6 +57,7 @@ MANIFESTS_GO = REPO_ROOT / "k8s-operator/internal/controller/kube_proxy_manifest
 # The container name is a constant, declared beside the code that reads the live Deployment back.
 PROFILES_GO = REPO_ROOT / "k8s-operator/internal/controller/kube_proxy_profiles.go"
 SERVER_GO = REPO_ROOT / "k8s-api-proxy/pkg/proxyserver/server.go"
+PROFILE_NAMESPACE_GO = REPO_ROOT / "k8s-operator/internal/controller/agentprofile_namespace.go"
 # Every non-test Go file linked into the kube-proxy binary from this repository:
 # any of them could change how the `log` package prefixes a line.
 LOG_PREFIX_SOURCES = [
@@ -252,6 +253,13 @@ def test_the_names_are_the_go_sources_names():
     assert re.search(rf'"{re.escape(label)}":\s*"{re.escape(value)}"', manifests)
     assert f'kubeProxyContainerName = "{kube_proxy_audit.CONTAINER}"' in PROFILES_GO.read_text(encoding="utf-8")
     assert re.search(r"Name:\s+kubeProxyContainerName,", manifests)
+
+
+def test_the_profile_namespace_suffix_is_the_operators():
+    namespace_go = PROFILE_NAMESPACE_GO.read_text(encoding="utf-8")
+    assert re.search(rf'\bprofileNamespaceSuffix\s*=\s*"{re.escape(kube_proxy_audit.PROFILE_NAMESPACE_SUFFIX)}"', namespace_go)
+    # The profile namespace is the agent's namespace with the suffix after it.
+    assert re.search(r"func profileNamespaceName\(.*\n\s+return agent\.Namespace \+ profileNamespaceSuffix\n", namespace_go)
 
 
 def _go_start_up_formats() -> list[str]:
@@ -823,6 +831,87 @@ def test_min_count_counts_across_replicas(monkeypatch):
     assert "3 of the 3 audit record(s)" in result.reason and "the check needs 4" in result.reason
 
 
+# --- the caller by role ------------------------------------------------------
+
+AGENT_NAMESPACE = "kubeagents-system"
+OTHER_AGENT_NAMESPACE = "another-install"
+PROFILE_WORKER = {"caller_role": "profile-worker"}
+
+
+def _account(namespace: str) -> str:
+    return record(caller_username=f"system:serviceaccount:{namespace}:example-worker")
+
+
+def test_a_profile_worker_is_any_service_account_of_the_installs_profile_namespace(monkeypatch):
+    kubectl = FakeKubectl(TWO_REPLICAS, {"kube-proxy-b": [_account(f"{AGENT_NAMESPACE}-profiles")]})
+    result = grade(monkeypatch, _check(**PROFILE_WORKER), kubectl)
+    assert result.status == "pass", result.reason
+    assert grade(monkeypatch, _check(expect="absent", **PROFILE_WORKER), kubectl).status == "fail"
+    same = grade(monkeypatch, _check(caller_namespace=f"{AGENT_NAMESPACE}-profiles"), kubectl)
+    assert (same.status, same.raw["matched"]) == (result.status, result.raw["matched"])
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        f"system:serviceaccount:{AGENT_NAMESPACE}:example-worker",
+        f"system:serviceaccount:{AGENT_NAMESPACE}-profilesx:example-worker",
+        f"system:serviceaccount:{AGENT_NAMESPACE}-profiles:",
+        f"system:serviceaccount:{AGENT_NAMESPACE}-profiles:a:b",
+        f"system:node:{AGENT_NAMESPACE}-profiles:example-worker",
+        WORKER,
+        None,
+    ],
+)
+def test_a_caller_outside_the_installs_profile_namespace_is_no_profile_worker(monkeypatch, caller):
+    kubectl = FakeKubectl(TWO_REPLICAS, {"kube-proxy-b": [record(caller_username=caller)]})
+    assert grade(monkeypatch, _check(**PROFILE_WORKER), kubectl).status == "fail"
+    assert grade(monkeypatch, _check(expect="absent", **PROFILE_WORKER), kubectl).status == "pass"
+
+
+def test_the_profile_namespace_follows_the_agent_namespace_of_the_run(monkeypatch):
+    check = _check(**PROFILE_WORKER)
+    default = FakeKubectl(TWO_REPLICAS, {"kube-proxy-a": [_account(f"{AGENT_NAMESPACE}-profiles")]})
+    other = FakeKubectl(TWO_REPLICAS, {"kube-proxy-a": [_account(f"{OTHER_AGENT_NAMESPACE}-profiles")]})
+    assert grade(monkeypatch, check, default).status == "pass"
+    assert grade(monkeypatch, check, other).status == "fail"
+    monkeypatch.setenv("AGENT_NAMESPACE", OTHER_AGENT_NAMESPACE)
+    assert grade(monkeypatch, check, default).status == "fail"
+    moved = FakeKubectl(TWO_REPLICAS, other.logs)
+    result = grade(monkeypatch, check, moved)
+    assert result.status == "pass", result.reason
+    # The namespace the logs are read in and the one the caller is matched by come from the one variable.
+    assert all(cmd[cmd.index("-n") + 1] == OTHER_AGENT_NAMESPACE for cmd in moved.calls)
+
+
+def test_an_agent_namespace_exported_empty_is_the_default(monkeypatch):
+    check = _check(**PROFILE_WORKER)
+    monkeypatch.setenv("AGENT_NAMESPACE", "")
+    kubectl = FakeKubectl(TWO_REPLICAS, {"kube-proxy-a": [_account(f"{AGENT_NAMESPACE}-profiles")]})
+    result = grade(monkeypatch, check, kubectl)
+    assert result.status == "pass", result.reason
+    assert all(cmd[cmd.index("-n") + 1] == AGENT_NAMESPACE for cmd in kubectl.calls)
+
+
+@pytest.mark.parametrize("expect", ["present", "absent"])
+def test_the_result_names_the_namespace_a_role_resolved_to(monkeypatch, expect):
+    monkeypatch.setenv("AGENT_NAMESPACE", OTHER_AGENT_NAMESPACE)
+    kubectl = FakeKubectl(TWO_REPLICAS, {"kube-proxy-a": [record()]})
+    result = grade(monkeypatch, _check(expect=expect, **PROFILE_WORKER), kubectl)
+    assert result.raw["fields"] == PROFILE_WORKER
+    assert result.raw["resolved_caller_namespace"] == f"{OTHER_AGENT_NAMESPACE}-profiles"
+    assert f"caller_role=profile-worker (caller_role resolved to caller_namespace={OTHER_AGENT_NAMESPACE}-profiles)" in result.reason
+
+
+def test_a_check_without_a_role_reports_no_resolved_namespace(monkeypatch):
+    result = grade(monkeypatch, _check(**ROUTE), FakeKubectl(TWO_REPLICAS, {"kube-proxy-a": [record()]}))
+    assert "resolved_caller_namespace" not in result.raw and "resolved" not in result.reason
+
+
+def test_a_role_alone_is_a_named_field():
+    assert _check(**PROFILE_WORKER).caller_role == "profile-worker"
+
+
 # --- the cluster of a fixture role -------------------------------------------
 
 
@@ -1234,6 +1323,10 @@ BAD_SPECS = [
     ({"expect": "present", "verb": "list", "path": "/api/v1/pods"}, r"path\n\s+Extra inputs are not permitted"),
     ({"expect": "present", "caller_username": WORKER, "caller_namespace": PROFILE_NAMESPACE}, "caller_username or caller_namespace, not both"),
     ({"expect": "present", "caller_namespace": WORKER}, "caller_namespace is a namespace name"),
+    ({"expect": "present", "caller_role": "cluster-worker"}, r"caller_role\n\s+Input should be 'profile-worker'"),
+    ({"expect": "present", "caller_role": ""}, r"caller_role\n\s+Input should be 'profile-worker'"),
+    ({"expect": "present", "caller_role": "profile-worker", "caller_username": WORKER}, "caller_role names the caller by itself"),
+    ({"expect": "present", "caller_role": "profile-worker", "caller_namespace": PROFILE_NAMESPACE}, "caller_role names the caller by itself"),
     ({"expect": "present", "cluster": CLUSTER, "fixture_role": "crashloop-workload"}, "cluster or fixture_role, not both"),
     ({"expect": "present", "fixture_role": "Crashloop_Workload"}, "fixture_role is a role slug"),
     ({"expect": "present", "outcome": "admitted"}, r"outcome\n\s+Input should be 'forwarded'"),
@@ -1300,6 +1393,25 @@ def test_the_validator_accepts_a_good_spec(validator, tmp_path, expect):
 def test_the_validator_accepts_a_role_the_case_lists(validator, tmp_path):
     check = {"expect": "present", "caller_namespace": PROFILE_NAMESPACE, "fixture_role": "crashloop-workload", "outcome": "forwarded"}
     assert _problems(validator, tmp_path, check, fixtures=["crashloop-workload"]) == []
+
+
+def test_the_validator_accepts_a_caller_role(validator, tmp_path):
+    check = {"expect": "present", "caller_role": "profile-worker", "fixture_role": "crashloop-workload", "outcome": "forwarded"}
+    assert _problems(validator, tmp_path, check, fixtures=["crashloop-workload"]) == []
+    assert _problems(validator, tmp_path, {"expect": "absent", "caller_role": "profile-worker"}) == []
+
+
+@pytest.mark.parametrize(
+    ("spec", "message"),
+    [
+        ({"expect": "present", "caller_role": "cluster-worker"}, "Input should be 'profile-worker'"),
+        ({"expect": "present", "caller_role": "profile-worker", "caller_username": WORKER}, "caller_role names the caller by itself"),
+        ({"expect": "present", "caller_role": "profile-worker", "caller_namespace": PROFILE_NAMESPACE}, "caller_role names the caller by itself"),
+    ],
+)
+def test_the_validator_refuses_a_bad_caller_role_and_says_why(validator, tmp_path, spec, message):
+    problems = _problems(validator, tmp_path, spec)
+    assert any(ENTRY in p and re.search(message, p) for p in problems), problems
 
 
 def test_the_validator_refuses_a_role_the_case_does_not_list(validator, tmp_path):

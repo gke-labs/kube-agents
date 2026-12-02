@@ -411,6 +411,25 @@ MUTATIONS: list[Mutation] = [
         "no target to confine it",
     ),
     Mutation(
+        "A3-claims-only-admitted-as-a-task",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if claims.claims_only:\n            return principal\n",
+         "        if False:\n            return principal\n"),
+        "test_A3_a_claims_only_credential_is_admitted_as_no_task",
+        "drop the claims-only branch, since the verifier already checked the "
+        "shape -- the credential then reaches the targetless-task path, not "
+        "the no-task one",
+    ),
+    Mutation(
+        "A3-other-targetless-credential-admitted",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if claims.target is None:\n            # The verifier admits no other targetless shape;",
+         "        if False:\n            # The verifier admits no other targetless shape;"),
+        "test_A3_a_claims_only_credential_is_admitted_as_no_task",
+        "trust the verifier to admit only the two targetless shapes, so a third "
+        "it learns later is admitted as a task with no target",
+    ),
+    Mutation(
         "A3-report-write-any-stream",
         "agents/platform/scripts/credential_proxy.py",
         ("            or stream != audit_id\n",
@@ -858,6 +877,28 @@ MUTATIONS: list[Mutation] = [
         "test_A3_a_profile_gets_no_monitoring_or_trace_read_while_the_install_excludes_a_cluster",
         "pass a Monitoring or Trace read while the install excludes a cluster, "
         "so the task of a neighbour cluster reads the excluded cluster's series and traces",
+    ),
+    Mutation(
+        "A3-relay-body-skips-the-profile-log-clause",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE and getattr(principal, "role", "") == CALLER_ROLE_PROFILE:\n',
+         '        if False:\n'),
+        "test_A3_a_profile_log_read_through_the_relay_leaves_out_the_installs_two_namespaces",
+        "give each caller of the relay the one exclusion clause, so a profile "
+        "task reads the container logs of the platform and profile namespaces "
+        "through the relay while its gcloud logging read leaves them out",
+    ),
+    Mutation(
+        "A3-relay-log-clause-only-with-an-exclusion",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ('    excluded = exclusions.log_exclusion_clause() if exclusions is not None else None\n',
+         '    excluded = exclusions.log_exclusion_clause() if exclusions is not None else None\n'
+         '    if excluded is None:\n'
+         '        return text\n'),
+        "test_A3_a_profile_log_read_through_the_relay_leaves_out_the_installs_two_namespaces",
+        "return the caller's filter when the install excludes nothing, as "
+        "filter_with_exclusion does, so the log rule holds only on an install "
+        "that excludes a cluster",
     ),
     Mutation(
         "A3-exclusion-keeps-an-excluded-clusters-node-entries",
@@ -3027,11 +3068,90 @@ Mutation(
     Mutation(
         "A3-run-claims-allow-list-defaults-open",
         "a2a/gateway/run_claims.go",
-        ("\treturn false\n}", "\treturn true\n}"),
+        ("\t\treturn true\n\t}\n\treturn false\n}", "\t\treturn true\n\t}\n\treturn true\n}"),
         "test_A3_only_the_listed_doors_mint_run_claims",
         "turn the allow list into a deny list by defaulting to true. Every "
         "backend added later, and the console and the A2A doors today, would "
         "mint run claims without anyone listing them",
+    ),
+    Mutation(
+        "A3-run-claims-reassigned-before-mint",
+        "a2a/gateway/gateway.go",
+        ("\tclaims := g.runClaimsFor(ts)\n",
+         "\tclaims := g.runClaimsFor(ts)\n"
+         "\tif g.cfg.MintRunClaims && ts.Requester.Backend == a2aGoogleBackend {\n"
+         "\t\tclaims = capability.RunClaims{Requester: &capability.Requester{}}\n"
+         "\t}\n"),
+        "test_A3_the_minted_claims_reach_the_grant_unchanged",
+        "give a Google A2A caller's profile task a requester claim after "
+        "runClaimsFor refused it, at the call site the doors row doesn't read",
+    ),
+    Mutation(
+        "A3-run-claims-second-call-site",
+        "a2a/gateway/profiles.go",
+        ("func (g *Gateway) mintTaskCapability(",
+         "func (g *Gateway) claimsAgain(ts taskStart) capability.RunClaims { return g.runClaimsFor(ts) }\n\n"
+         "func (g *Gateway) mintTaskCapability("),
+        "test_A3_the_minted_claims_reach_the_grant_unchanged",
+        "add a second place that works out run claims, which a later change "
+        "could hand to a grant without the task start's checks",
+    ),
+    Mutation(
+        "A3-run-claims-grant-always-interactive",
+        "a2a/gateway/profiles.go",
+        ("\t\tInteractive: claims.Interactive,\n", "\t\tInteractive: true,\n"),
+        "test_A3_the_minted_claims_reach_the_grant_unchanged",
+        "mint every profile grant as interactive, whatever runClaimsFor "
+        "returned, inside the mint rather than at the call",
+    ),
+    Mutation(
+        "A3-run-claims-block-renders-another-requester",
+        "a2a/gateway/run_claims.go",
+        ("\treturn &AuthorityRunClaims{Requester: c.Requester, Interactive: c.Interactive}\n",
+         "\tc.Requester.Subject = \"x\"\n\treturn &AuthorityRunClaims{Requester: c.Requester, Interactive: c.Interactive}\n"),
+        "test_A3_the_minted_claims_reach_the_grant_unchanged",
+        "rewrite the requester while rendering the authority block, which "
+        "shares its pointer with the grant's claims",
+    ),
+    Mutation(
+        "A3-run-claims-block-reassigned-after-mint",
+        "a2a/gateway/gateway.go",
+        ("\tcapRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)\n",
+         "\tcapRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)\n"
+         "\tts.Authority.RunClaims = &AuthorityRunClaims{Interactive: true}\n"),
+        "test_A3_the_minted_claims_reach_the_grant_unchanged",
+        "set the authority block's interactive claim after the grant is "
+        "minted, so the block differs from the grant and steering reads it",
+    ),
+    Mutation(
+        "A3-run-claims-block-subfield-after-mint",
+        "a2a/gateway/gateway.go",
+        ("\tcapRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)\n",
+         "\tcapRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)\n"
+         "\tif ts.Authority.RunClaims != nil {\n\t\tts.Authority.RunClaims.Interactive = true\n\t}\n"),
+        "test_A3_the_minted_claims_reach_the_grant_unchanged",
+        "set the block's interactive claim through a subfield after the "
+        "mint, which a whole-field write check doesn't see",
+    ),
+    Mutation(
+        "A3-run-claims-block-literal-after-mint",
+        "a2a/gateway/gateway.go",
+        ("\tcapRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)\n",
+         "\tcapRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)\n"
+         "\tts.Authority = Authority{Via: ts.Authority.Via, RunClaims: &AuthorityRunClaims{Interactive: true}}\n"),
+        "test_A3_the_minted_claims_reach_the_grant_unchanged",
+        "rebuild the authority block as a struct literal after the mint, "
+        "naming an interactive claim the grant doesn't carry",
+    ),
+    Mutation(
+        "A3-run-claims-comment-on-the-case-line",
+        "a2a/gateway/run_claims.go",
+        ("\tcase discordBackend, slackBackend, gchatBackend, teamsBackend, injectBackend:\n",
+         "\tcase discordBackend, slackBackend, gchatBackend, teamsBackend, injectBackend: // the chat doors and inject\n"),
+        "test_A3_only_the_listed_doors_mint_run_claims",
+        "a trailing comment on the allow list's case line: a harmless edit "
+        "the row must not go red on",
+        must_survive=True,
     ),
     Mutation(
         "A3-run-claims-door-unchecked",

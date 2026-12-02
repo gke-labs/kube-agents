@@ -100,7 +100,10 @@ so a fork keeps the same path.
   Docker Hub), and `driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1`, because the
   action pulls the builder image on the runner's own daemon before the builder exists, so the
   config cannot cover it. Both on every step, whether or not the job builds today: a job's build
-  can be a `run:` line, which no check can tell from one that does not.
+  can be a `run:` line, which no check can tell from one that does not. The retry of a
+  setup-buildx step, gated on that step's failure, may name the same image on Docker Hub
+  (`image=moby/buildkit:buildx-stable-1`), because the mirror's throttle outlasts the pause;
+  `docker-build.yml` does.
 - A job `container:`, a `services:` image, a `docker://` action, or a `docker run` or
   `docker pull` of a Docker Hub image, names it as `mirror.gcr.io/<repository>` with the same tag
   and digest.

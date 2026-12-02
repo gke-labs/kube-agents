@@ -52,6 +52,10 @@ namespace. The clause goes on with the same guards as the exclusion clause. A
 read whose filter can't take it, or whose flags can't be walked, is refused.
 A release track that this module does not know is not a `logging read` here;
 task confinement refuses it, as it refuses each track.
+
+The Logging body of the Cloud API relay gets the same clause for a profile
+caller (filter_without_namespace_logs), joined with the exclusion clause when
+the install excludes a cluster.
 """
 
 from __future__ import annotations
@@ -410,6 +414,30 @@ def without_namespace_logs(argv: list[str], namespaces: frozenset[str] | None) -
         raise WithheldLogs(WITHHELD_NAMESPACES_UNKNOWN)
     try:
         return _with_log_exclusion(argv, surface, namespace_log_clause(namespaces))
+    except scope_exclude.ExcludedCluster as exc:
+        raise WithheldLogs(WITHHELD_FILTER) from exc
+
+
+def filter_without_namespace_logs(
+    text: str, exclusions: scope_exclude.Exclusions | None, namespaces: frozenset[str] | None
+) -> str:
+    """A profile caller's Logging filter (the relay's `entries:list` body) with
+    the install's exclusion clause, when it excludes a cluster, and the
+    namespace clause (namespace_log_clause) ANDed on, the two as one clause.
+
+    Unlike filter_with_exclusion it returns no filter that it did not check,
+    also on an install that excludes nothing and for a caller with no
+    exclusions: a filter that could swallow the clause, and each filter when
+    namespaces is None or empty (the broker can't name them), raise
+    WithheldLogs. A scope file the broker can't read raises
+    scope_exclude.ExcludedCluster, as it does for filter_with_exclusion.
+    """
+    if not namespaces:
+        raise WithheldLogs(WITHHELD_NAMESPACES_UNKNOWN)
+    excluded = exclusions.log_exclusion_clause() if exclusions is not None else None
+    clauses = [clause for clause in (excluded, namespace_log_clause(namespaces)) if clause is not None]
+    try:
+        return _combine(text, LOG_CLAUSE_AND.join(clauses))
     except scope_exclude.ExcludedCluster as exc:
         raise WithheldLogs(WITHHELD_FILTER) from exc
 
