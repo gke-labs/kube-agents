@@ -33,7 +33,10 @@ PROJECT = "payments-staging"
 EXCLUDED = {"projectId": PROJECT, "location": "us-central1", "clusterName": "scratch"}
 HELD = {"projectId": PROJECT, "location": "us-east1", "clusterName": "paused"}
 NUMBERED = {"projectId": "123456789012", "location": "europe-west1", "clusterName": "legacy"}
-EXCLUDED_CLAUSE = 'NOT resource.labels.cluster_name=~"^(scratch)$"'
+EXCLUDED_CLAUSE = (
+    'NOT resource.labels.cluster_name=~"^(scratch)$"'
+    ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(scratch-)"'
+)
 
 
 def scope(*clusters: dict) -> dict:
@@ -324,14 +327,68 @@ class MetadataScopeTest(unittest.TestCase):
         # One regex term on the name, however many clusters are excluded: Cloud
         # Logging refuses a filter with too many AND/OR terms. A number-spelled
         # entry is just its name; a held cluster isn't in it.
-        self.assertEqual(out[3], '(\nseverity>=ERROR\n) AND NOT resource.labels.cluster_name=~"^(legacy|scratch)$"')
+        self.assertEqual(
+            out[3],
+            '(\nseverity>=ERROR\n) AND NOT resource.labels.cluster_name=~"^(legacy|scratch)$"'
+            ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(legacy-|scratch-)"',
+        )
 
-    def test_many_exclusions_still_make_one_term(self):
+    def test_many_exclusions_still_make_two_terms(self):
         many = [{"projectId": PROJECT, "location": "us-central1", "clusterName": f"c{i}"} for i in range(40)]
         clause = self.exclusions(*many).log_exclusion_clause()
         self.assertNotIn(" OR ", clause)
-        self.assertNotIn(" AND ", clause)
-        self.assertEqual(clause.count("=~"), 1)
+        self.assertEqual(clause.count(" AND "), 1)
+        self.assertEqual(clause.count("=~"), 2)
+
+    def test_the_clause_leaves_out_the_serial_console_of_an_excluded_clusters_nodes(self):
+        """A node's serial console entry (resource type gce_instance) carries no
+        cluster label, only the instance name. These are the labels of a live
+        entry (GKE Standard, 2026-12-01)."""
+        clause = self.exclusions(EXCLUDED).log_exclusion_clause()
+        self.assertIn('labels."compute.googleapis.com/resource_name"', clause)
+        pattern = self.exclusions(EXCLUDED).node_name_pattern()
+        for name in ("gke-scratch-default-pool-87211b12-yw3r", "gk3-scratch-pool-1-362a4fd7-6qhq", "gke-scratch-p-0a1b2c3d-abcd"):
+            with self.subTest(name=name):
+                self.assertRegex(name, pattern)
+        for name in ("gke-scratchpad-default-pool-87211b12-yw3r", "gke-other-default-pool-87211b12-yw3r", "scratch-vm-1", "gke-scratc-pool-0a1b2c3d-abcd"):
+            with self.subTest(name=name):
+                self.assertNotRegex(name, pattern)
+
+    def test_a_long_cluster_name_is_matched_on_the_characters_every_node_name_keeps(self):
+        """Node names read on 2026-12-01: GKE cut cluster agent-harness-dev-cluster to
+        16, 20 or 21 characters by the length of the pool's name."""
+        long_name = {"projectId": PROJECT, "location": "us-central1", "clusterName": "agent-harness-dev-cluster"}
+        pattern = self.exclusions(long_name).node_name_pattern()
+        for name in (
+            "gke-agent-harness-de-batch-processing-9d3b8e42-6sfr",
+            "gke-agent-harness-dev-cl-default-pool-28db1083-iczk",
+            "gke-agent-harness-dev-clu-gvisor-pool-182f4b72-fq07",
+        ):
+            with self.subTest(name=name):
+                self.assertRegex(name, pattern)
+        self.assertNotRegex("gke-agent-harness-pool-1-28db1083-iczk", pattern)
+        # More than the exclusion, never less: a node of cluster agent-harness in
+        # a pool whose name starts with "de" shares the 16 characters.
+        self.assertRegex("gke-agent-harness-default-pool-28db1083-iczk", pattern)
+
+    def test_nothing_excluded_matches_no_node(self):
+        self.assertIsNone(self.exclusions().node_name_pattern())
+
+    def test_an_excluded_nodes_serial_port_read_is_refused(self):
+        exclusions = self.exclusions(EXCLUDED)
+        for argv in (
+            ["gcloud", "compute", "instances", "get-serial-port-output", "gke-scratch-default-pool-87211b12-yw3r", "--zone", "us-central1-a"],
+            ["gcloud", "--project", PROJECT, "compute", "instances", "get-serial-port-output", "gk3-scratch-pool-1-362a4fd7-6qhq", "--port=1"],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(ExcludedCluster) as caught:
+                    check_cluster_reads(argv, exclusions)
+                self.assertEqual(caught.exception.rule, RULE_EXCLUDED_CLUSTER)
+
+    def test_another_instances_serial_port_read_passes(self):
+        argv = ["gcloud", "compute", "instances", "get-serial-port-output", "gke-other-default-pool-87211b12-yw3r", "--zone", "us-central1-a"]
+        check_cluster_reads(argv, self.exclusions(EXCLUDED))
+        check_cluster_reads(["gcloud", "compute", "instances", "get-serial-port-output", "gke-scratch-default-pool-87211b12-yw3r"], self.exclusions())
 
     def test_filter_is_appendable(self):
         for text, want in (

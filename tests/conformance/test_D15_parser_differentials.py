@@ -182,7 +182,10 @@ class AHelpFlagMeansTheSameThingToBothLayers(unittest.TestCase):
     """
 
     EXCLUDED = {"projectId": "proj-a", "location": "us-central1", "clusterName": "scratch"}
-    CLAUSE = 'NOT resource.labels.cluster_name=~"^(scratch)$"'
+    CLAUSE = (
+        'NOT resource.labels.cluster_name=~"^(scratch)$"'
+        ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(scratch-)"'
+    )
     NOT_HELP = ("--help=false", "--help=", "-h=0")
     HELP = ("--help", "-h", "--help=true", "--help=1")
 

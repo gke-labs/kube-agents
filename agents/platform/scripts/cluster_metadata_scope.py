@@ -17,11 +17,18 @@ include_holds).
     excluded cluster's entries (scope_exclude.Exclusions.
     log_exclusion_clause, one regex term on the cluster name, since Cloud
     Logging refuses a filter with too many AND/OR terms), so the result can't
-    include them whatever the filter says. The filter isn't parsed for cluster names, which would be a
+    include them whatever the filter says. A node's own entries (its serial
+    console ports and its guest agent's logs, resource type gce_instance)
+    carry no cluster name, so the clause also drops them by the node's
+    instance name (scope_exclude._node_name_regex). The filter isn't parsed for cluster names, which would be a
     denylist on free text. A filter the clause can't be appended to safely
     (an open string, a single quote, a `--` comment or unbalanced parentheses,
     any of which could swallow the clause) is refused while anything is
     excluded.
+
+  - `compute instances get-serial-port-output NAME` is refused when NAME is
+    an excluded cluster's node by its instance name: the port's text is the
+    node's serial console log.
 
   - `container clusters list` and `container operations list`, for the callers
     credential_proxy.LISTING_FILTERED_ROLES names (sessions and profile tasks),
@@ -46,6 +53,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 import command_policy
 import scope_exclude
@@ -67,6 +75,9 @@ CLUSTERS_DESCRIBE = ("container", "clusters", "describe")
 NODE_POOL_COMMANDS = frozenset({("container", "node-pools", "list"), ("container", "node-pools", "describe")})
 _NODE_POOL_WORDS = 3
 LOGGING_READ = ("logging", "read")
+# A read of an instance's serial port: an excluded cluster's node is refused,
+# since its console is the same text as its serial console log entries.
+SERIAL_PORT_READ = ("compute", "instances", "get-serial-port-output")
 CLUSTERS_LIST = ("container", "clusters", "list")
 OPERATIONS_LIST = ("container", "operations", "list")
 FILTER_FLAG = "--filter"
@@ -92,7 +103,12 @@ _RESOURCE_PARTS = 6
 GCLOUD = "gcloud"
 # The words that mark an argv this module would act on, for an argv whose flags
 # can't be walked (_names_target_command).
-_TARGET_WORD_SETS = (frozenset({"clusters", "describe"}), frozenset({"node-pools"}), frozenset({"logging", "read"}))
+_TARGET_WORD_SETS = (
+    frozenset({"clusters", "describe"}),
+    frozenset({"node-pools"}),
+    frozenset({"logging", "read"}),
+    frozenset({"get-serial-port-output"}),
+)
 
 # The Logging query language's string quote, escape and grouping characters.
 _QUOTE = '"'
@@ -116,6 +132,9 @@ UNREADABLE_LISTING_FILTER = (
 UNREADABLE_COMMAND = (
     "this install excludes clusters, and the broker can't read this command's flags"
     " to tell which cluster it names"
+)
+EXCLUDED_NODE_SERIAL_PORT = (
+    "instance {name} is named as a node of a cluster this install excludes, so its serial port is not read"
 )
 
 # Cloud Logging's resource type for a container's log entries, and its label
@@ -404,6 +423,14 @@ def check_cluster_reads(argv: list[str], exclusions: scope_exclude.Exclusions) -
         return
     flags, surface, words = walked
     if _is_help(argv):
+        return
+    if words[:len(SERIAL_PORT_READ)] == SERIAL_PORT_READ:
+        instances = words[len(SERIAL_PORT_READ):]
+        pattern = exclusions.node_name_pattern()
+        if instances and pattern is not None and re.match(pattern, instances[0]):
+            raise scope_exclude.ExcludedCluster(
+                scope_exclude.RULE_EXCLUDED_CLUSTER, EXCLUDED_NODE_SERIAL_PORT.format(name=instances[0])
+            )
         return
     if words[:len(CLUSTERS_DESCRIBE)] == CLUSTERS_DESCRIBE:
         names = words[len(CLUSTERS_DESCRIBE):]
