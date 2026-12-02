@@ -335,18 +335,19 @@ ACTION_ID_PREFIX = "kage_audit"
 LOOK_FIRST = "Look at the first one"
 LEDGER_BUTTON = "Ledger issue #{number} ↗"
 
-#: A line in fleet-audit's chat report naming pull requests this run opened
+#: Exact line fleet-audit's chat report writer emits for pull requests opened this run
 #: (``audit_report.render_chat_report`` writes ``- Pull requests opened: <url>, ...``).
 OPENED_PRS_LINE = re.compile(
-    r"^[ \t]*(?:[-*+][ \t]+)?(?:fix[ \t]+)?pull[ \t]+requests?[ \t]+opened[ \t]*:(?P<rest>[^\r\n]{0,4000})",
-    re.IGNORECASE | re.MULTILINE,
+    r"^- Pull requests opened:[ \t]+(?P<rest>[^\r\n]{1,4000})$",
+    re.MULTILINE,
 )
+#: A single bare URL item on ``OPENED_PRS_LINE`` (rejects free-form prose mentioning a PR).
+OPENED_PR_URL_TOKEN = re.compile(r"\Ahttps?://[^\s,<>()\[\]]+\Z", re.IGNORECASE)
 #: Path segments separating a repository URL from its issue or pull request number.
 ISSUE_PATH_PART = "/issues/"
 PR_PATH_PART = "/pull/"
-#: Lookbehind and number pattern bounding an opened PR URL in the ledger's repository.
-PR_URL_LOOKBEHIND = r"(?<![^\s,;(<\[])"
-PR_NUMBER_SUFFIX = r"(?P<number>[1-9]\d{0,8})(?![0-9A-Za-z_-])"
+#: Number pattern bounding an opened PR URL in the ledger's repository.
+PR_NUMBER_SUFFIX = r"(?P<number>[1-9]\d{0,8})\Z"
 #: The most opened fix pull requests named individually on a card (and given
 #: their own link buttons); matches fleet-audit's per-run sweep cap of 5 and
 #: stays under ``chat_message.LINKS_MAX`` with the ledger button beside them.
@@ -849,18 +850,25 @@ def _card(parsed: AuditReport) -> Card:
 def _opened_prs(report: str, ref: LedgerRef) -> list[PullRequestRef]:
     """Fix pull requests named on ``report``'s opened-PR line in ``ref``'s repository, in order.
 
-    Only URLs on the exact host and ``owner/repo`` of the verified ledger ``ref``
-    are accepted, deduplicated by PR number while preserving order. Lines for
-    already-open ("waiting for review") or closed pull requests are ignored.
+    Only lines matching the exact writer form ``- Pull requests opened: <url>, ...``
+    where every comma-separated item is a bare URL are accepted, and only URLs on
+    the exact host and ``owner/repo`` of the verified ledger ``ref`` are kept,
+    deduplicated by PR number while preserving order.
     """
     if not report or ISSUE_PATH_PART not in ref.url:
         return []
     pr_base = ref.url.rsplit(ISSUE_PATH_PART, 1)[0] + PR_PATH_PART
-    pattern = re.compile(PR_URL_LOOKBEHIND + re.escape(pr_base) + PR_NUMBER_SUFFIX, re.IGNORECASE)
+    pattern = re.compile(r"\A" + re.escape(pr_base) + PR_NUMBER_SUFFIX, re.IGNORECASE)
     found: list[PullRequestRef] = []
     seen: set[int] = set()
     for line_match in OPENED_PRS_LINE.finditer(report):
-        for pr_match in pattern.finditer(line_match.group("rest")):
+        items = [part.strip() for part in line_match.group("rest").split(",")]
+        if not items or any(not OPENED_PR_URL_TOKEN.fullmatch(item) for item in items):
+            continue
+        for item in items:
+            pr_match = pattern.fullmatch(item)
+            if not pr_match:
+                continue
             number = int(pr_match.group("number"))
             if number not in seen:
                 seen.add(number)
