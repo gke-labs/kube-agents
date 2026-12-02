@@ -656,6 +656,155 @@ class KubectlSecretReadRefusalTest(unittest.TestCase):
                 self.assertTrue(evaluate(argv).allowed, argv)
 
 
+class KubectlOperatorKeySecretRefusalTest(unittest.TestCase):
+    """command_policy names the operator's own key Secrets and refuses a kubectl
+    argv that names one of them as a Secret."""
+
+    RULE = command_policy.KUBERNETES_OPERATOR_KEY_SECRET_RULE
+    NAMES = (
+        "agent-a2a-task-signing-key",
+        "agent-a2a-session-signing-key",
+        "agent-a2a-callout-keys",
+        "agent-a2a-nats-creds",
+        "agent-a2a-nats-config",
+        "agent-a2a-nats-tls",
+        "agent-a2a-nats-ca",
+    )
+
+    def assertRefused(self, argv):
+        decision = evaluate(argv)
+        self.assertFalse(decision.allowed, argv)
+        self.assertEqual(self.RULE, decision.rule_id, argv)
+
+    def test_suffixes_match_the_operator_names(self):
+        self.assertEqual(
+            tuple(name.removeprefix("agent") for name in self.NAMES),
+            command_policy.OPERATOR_KEY_SECRET_SUFFIXES,
+        )
+
+    def test_every_spelling_is_refused_for_every_name(self):
+        for name in self.NAMES:
+            for argv in (
+                ["kubectl", "get", f"secret/{name}"],
+                ["kubectl", "get", f"secrets/{name}"],
+                ["kubectl", "get", "secret", name],
+                ["kubectl", "get", "secrets", name, "-n", "kube-agents"],
+                ["kubectl", "get", f"secret.v1/{name}"],
+                ["kubectl", "get", f"secrets.v1./{name}"],
+                ["kubectl", "get", f"secret.v1./{name}", "-o", "yaml"],
+                ["kubectl", "get", f"pods,secrets/{name}"],
+                ["kubectl", "get", f"secrets/other,secrets/{name}"],
+                ["kubectl", "get", "secret", f"other,{name}"],
+                ["kubectl", "get", "secrets", f"--field-selector=metadata.name={name}"],
+                ["kubectl", "get", "secrets", "--field-selector", f"metadata.name=={name}"],
+                ["kubectl", "get", "secrets", "--field-selector", f"type=Opaque,metadata.name={name}"],
+                [
+                    "kubectl", "get", "secrets", "-o",
+                    f'jsonpath={{.items[?(@.metadata.name=="{name}")].data}}',
+                ],
+                ["kubectl", "get", "secrets", "-o", f"jsonpath='{{.items[?(@.metadata.name==\'{name}\')]}}'"],
+                ["kubectl", "get", "--raw", f"/api/v1/namespaces/kube-agents/secrets/{name}"],
+                ["kubectl", "get", f"--raw=/api/v1/namespaces/kube-agents/secrets/{name}"],
+                ["kubectl", "get", "--raw", f"/api/v1/namespaces/kube-agents/secrets/{name}?limit=1"],
+                ["kubectl", "get", "--raw", f"/api/v1/namespaces/kube-agents/secrets%2F{name}"],
+                ["kubectl", "describe", "secret", name],
+                ["kubectl", "describe", f"secrets/{name}"],
+                ["kubectl", "events", f"--for=secret/{name}"],
+                ["kubectl", "events", "--for", f"secrets/{name}"],
+                [
+                    "kubectl", "get", "events",
+                    f"--field-selector=involvedObject.kind=Secret,involvedObject.name={name}",
+                ],
+                ["kubectl", "wait", "--for=delete", f"secret/{name}"],
+                ["kubectl", "auth", "can-i", "get", f"secret/{name}"],
+                ["kubectl", "auth", "can-i", "get", "secrets", f"--resource-name={name}"],
+                ["kubectl", "-n", "kube-agents", "get", f"secret/{name}"],
+            ):
+                with self.subTest(argv=argv):
+                    self.assertRefused(argv)
+
+    def test_case_trailing_slash_quotes_and_assignments_are_refused(self):
+        name = "agent-a2a-task-signing-key"
+        for argv in (
+            ["kubectl", "get", "Secret", name],
+            ["kubectl", "get", "SECRETS/" + name.upper()],
+            ["kubectl", "get", "Secrets.v1./Agent-A2A-Task-Signing-Key"],
+            ["kubectl", "get", f"secret/{name}/"],
+            ["kubectl", "get", "secret", f"{name}/"],
+            ["kubectl", "get", "secret", f"{name}."],
+            ["kubectl", "get", "secret", f'"{name}"'],
+            ["kubectl", "get", "secret", f"'{name}'"],
+            ["kubectl", "get", f'secret/"{name}"'],
+            ["kubectl", "get", "secret", f"name={name}"],
+            ["kubectl", "get", "secret", f" {name} "],
+            ["kubectl", "get", "secret", f"{name}", "-o", "name"],
+            ["kubectl", "describe", "secret", "-l", f"app={name}"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertRefused(argv)
+
+    def test_writes_naming_a_key_secret_stay_refused_as_writes(self):
+        # A mutating verb is refused by the read-only rule before any target
+        # is read, which the write-refusal stop keys on; this rule adds to
+        # the read verbs' refusals and leaves that one as it is.
+        name = "agent-a2a-session-signing-key"
+        for argv in (
+            ["kubectl", "delete", "secret", name],
+            ["kubectl", "edit", f"secret/{name}"],
+            ["kubectl", "patch", f"secret/{name}", "-p", "{}"],
+            ["kubectl", "label", f"secret/{name}", "a=b"],
+            ["kubectl", "annotate", "secrets", name, "a=b"],
+            ["kubectl", "set", "env", "deploy/x", f"--from=secret/{name}"],
+            ["kubectl", "create", "secret", "generic", name],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual(command_policy.KUBERNETES_READ_ONLY_RULE, decision.rule_id, argv)
+
+    def test_other_kinds_and_other_names_are_not_this_rule(self):
+        # A name ending in a suffix under a kind that is not Secret, a name
+        # holding a suffix only in its middle, and the bare suffix are
+        # allowed here (or left to the rules that already judge them).
+        name = "agent-a2a-task-signing-key"
+        for argv in (
+            ["kubectl", "get", "pod", name],
+            ["kubectl", "get", f"pod/{name}"],
+            ["kubectl", "get", f"configmap/{name}"],
+            ["kubectl", "get", "configmaps", name, "-o", "yaml"],
+            ["kubectl", "describe", "pod", name],
+            ["kubectl", "logs", name],
+            ["kubectl", "events", f"--for=pod/{name}"],
+            ["kubectl", "get", "pods", f"--field-selector=metadata.name={name}"],
+            ["kubectl", "get", "pods", "-o", f'jsonpath={{.items[?(@.metadata.name=="{name}")]}}'],
+            ["kubectl", "get", "configmap", f"{name}-notes"],
+            ["kubectl", "get", "pod", "my-a2a-task-signing-key-reader-0"],
+            ["kubectl", "get", "configmap", "agent-a2a-nats-config-backup"],
+            ["kubectl", "get", "pod", "agent-a2a-nats-cache"],
+            ["kubectl", "get", "pods", "-n", "agent-a2a-nats-tls-demo"],
+            ["kubectl", "auth", "can-i", "get", f"pods/{name}"],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertNotEqual(self.RULE, decision.rule_id, argv)
+                self.assertTrue(decision.allowed, argv)
+        for argv in (
+            ["kubectl", "get", "secret", "agent-a2a-task-signing-key-old"],
+            ["kubectl", "get", "secret", "-a2a-task-signing-key"],
+            ["kubectl", "get", "secret", "agent-a2a-callout"],
+            ["kubectl", "get", "secrets", "my-secret"],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual(command_policy.KUBERNETES_SECRET_READ_RULE, decision.rule_id, argv)
+
+    def test_the_message_names_the_suffixes(self):
+        message = evaluate(["kubectl", "get", "secret", "agent-a2a-callout-keys"]).message
+        for suffix in command_policy.OPERATOR_KEY_SECRET_SUFFIXES:
+            self.assertIn(suffix, message)
+
+
 class KubectlKubercTest(unittest.TestCase):
     """--kuberc is a flags file, and it launders the impersonation refusal."""
 
