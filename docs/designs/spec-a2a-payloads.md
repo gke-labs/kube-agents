@@ -1095,7 +1095,11 @@ the reaction stands before the first heartbeat and a turn that ends sooner still
 click or an answer continues an earlier ask and draws nothing new), and, when the turn filed a card (a
 `kanban_create` call that did not fail) in a Slack conversation with `KAGE_SLACK_UX` on and its conversation route recorded,
 the terminal's mark-only message; anywhere else nothing settles the ask later, so the
-terminal keeps its default. The kanban notifier, in the Hermes gateway process where the
+terminal keeps its default. The worker adapter lays out a completed turn's `result` the
+same way (`a2a/lib/chatanswer`, `publishResult`), from the scrubbed answer, with the step line
+left out of its text; a script run's output carries none, since it is tool output and not a model
+answer. It puts the prompt's `mark.ask` on each `progress` heartbeat as the bridge does and sends
+no mark-only terminal. The kanban notifier, in the Hermes gateway process where the
 board is, sends a card's work through `a2a notify --chat-file <object> --update <key>`
 with these keys: `plan-<first card>-<serial>` for a plan, `question-<card>-<blocked event>`
 for a card's question and its answered form, and `alert-<event session>` for an incident's
@@ -1192,8 +1196,8 @@ and only when the operator renders `A2A_CARD_STOP=true` (spec-chatops-gateway, S
   a group or a channel. A markdown link renders only when its url passes the `links` rule,
   label check included. The fallback keeps the gateway's existing escaping.
 - **The gateway renders, it doesn't compose.** It neither invents fields nor reads the text
-  to fill one. The Hermes bridge emits the chat message, as a port of the
-  Hermes Slack presenter's rules with the same fixtures (#2149).
+  to fill one. The Hermes bridge and the worker adapter emit the chat message through
+  `a2a/lib/chatanswer`, a port of the Hermes Slack presenter's rules with the same fixtures (#2149).
 - **Size.** The part counts against the envelope's max message size like any other. A
   carrier too large with it is published without it: the text is the deliverable.
 - **A backend that can't hold it.** The caps fit Slack. A valid chat message may still be
