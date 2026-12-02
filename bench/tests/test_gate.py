@@ -76,6 +76,9 @@ def _clean_env(monkeypatch):
         "DETERMINISTIC_CORRECTNESS_FLOOR",
         "EVAL_AGGREGATE_MARGIN",
         "EVAL_AGGREGATE_ARMED",
+        "EVAL_CASE_RATE_ALPHA",
+        "EVAL_CASE_RATE_MIN_BASELINE",
+        "EVAL_CASE_RATE_ARMED",
         "EVAL_ADMISSION_MODE",
         "EVAL_ADMISSION_RATE",
         "EVAL_ADMISSION_MIN_RUNS",
@@ -1883,3 +1886,131 @@ def test_an_unreachable_store_keeps_its_scope(tmp_path, monkeypatch, gcloud):
     assert store.history_for("a") == []
     with pytest.raises(CaseOutOfScope):
         store.history_for("b")
+
+
+def test_per_case_rate_rule_in_cli_is_advisory_until_armed(tmp_path, monkeypatch, capsys):
+    path = case_file(tmp_path, "stable", passes=1, scored=3, baseline_runs=21, baseline_passes=21)
+    args = ["suite", "--case-result", str(path)]
+
+    assert main(args) == 0
+    out = capsys.readouterr().out
+    assert "**GREEN**" in out
+    assert "per-case rate advisory" in out and "EVAL_CASE_RATE_ARMED" in out
+
+    monkeypatch.setenv("EVAL_CASE_RATE_ARMED", "0")
+    assert main(args) == 0
+    for spelling in ("1", "true", "YES"):
+        monkeypatch.setenv("EVAL_CASE_RATE_ARMED", spelling)
+        assert main(args) == 1, spelling
+
+    # Tightening alpha below p=0.0109 lets the same case stay green.
+    monkeypatch.setenv("EVAL_CASE_RATE_ALPHA", "0.005")
+    assert main(args) == 0
+
+
+def test_per_case_rate_rule_composes_end_to_end_with_store(kanban_task, tmp_path, monkeypatch):
+    """`bench-gate case` records baseline_runs/baseline_passes from the store,
+    and `bench-gate suite` reads them for the per-case rate rule."""
+    monkeypatch.setenv("JUDGE_MODEL", JUDGE)
+    monkeypatch.setenv("BOOTSTRAP_ADMITTED", "agent-kanban-smoke")
+    monkeypatch.setenv("EVAL_CASE_RATE_ARMED", "1")
+    store = store_with(tmp_path, baseline_line("agent-kanban-smoke", runs=21, passes=21))
+    out = tmp_path / "case.json"
+    # 1 pass + 2 fails (does not collapse on rung 4, passes 1/3).
+    runs = [FIXTURE_RUNS / GREEN_RUNS[0], FIXTURE_RUNS / RED_RUNS[0], FIXTURE_RUNS / RED_RUNS[1]]
+    doc = graded_case(kanban_task, runs, out, store)
+    assert doc["admitted"] is True
+    assert doc["rung_name"] == "GREEN" and not doc["blocking"]
+    assert (doc["baseline_runs"], doc["baseline_passes"]) == (21, 21)
+
+    assert main(["suite", "--case-result", str(out), "--baseline-dir", str(store)]) == 1
+
+
+@pytest.mark.parametrize(
+    ("admission_min_runs", "case_rate_min_baseline", "store_lines", "expected_runs"),
+    [
+        # Raising case-rate floor above the admission window (20 -> 30).
+        ("20", "30", 10, 30),
+        # Lowering admission window below the default case-rate floor (10 < 20).
+        ("10", "20", 7, 21),
+    ],
+)
+def test_per_case_rate_rule_snapshots_wider_baseline_at_case_time_before_record(
+    kanban_task,
+    tmp_path,
+    monkeypatch,
+    admission_min_runs,
+    case_rate_min_baseline,
+    store_lines,
+    expected_runs,
+):
+    """`bench-gate case` snapshots baseline_runs/baseline_passes at
+    `max(EVAL_ADMISSION_MIN_RUNS, EVAL_CASE_RATE_MIN_BASELINE)` before
+    `bench-gate record` appends the current run, so the CI order
+    (`case` -> `record` -> `suite`) never contaminates a run's own baseline."""
+    monkeypatch.delenv("PULL_NUMBER", raising=False)
+    monkeypatch.setenv("JUDGE_MODEL", JUDGE)
+    monkeypatch.setenv("BOOTSTRAP_ADMITTED", "agent-kanban-smoke")
+    monkeypatch.setenv("EVAL_ADMISSION_MIN_RUNS", admission_min_runs)
+    monkeypatch.setenv("EVAL_CASE_RATE_MIN_BASELINE", case_rate_min_baseline)
+    monkeypatch.setenv("EVAL_CASE_RATE_ARMED", "1")
+    lines = [
+        baseline_line(
+            "agent-kanban-smoke",
+            runs=3,
+            passes=3,
+            at=f"2026-08-{i + 1:02d}T00:00:00Z",
+        )
+        for i in range(store_lines)
+    ]
+    store = store_with(tmp_path, *lines)
+    out = tmp_path / "case.json"
+    runs = [FIXTURE_RUNS / GREEN_RUNS[0], FIXTURE_RUNS / RED_RUNS[0], FIXTURE_RUNS / RED_RUNS[1]]
+    doc = graded_case(kanban_task, runs, out, store)
+    assert (doc["baseline_runs"], doc["baseline_passes"]) == (expected_runs, expected_runs)
+
+    # Record the current 1/3 run before running suite (the exact main/nightly CI order).
+    assert main(["record", "--case-result", str(out), "--baseline-dir", str(store)]) == 0
+    recorded_lines = (store / "agent-kanban-smoke.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(recorded_lines) == store_lines + 1
+
+    # Suite uses the pre-record snapshot (0/30 or 0/21 failures), not the post-record store (2/30 or 2/21).
+    assert main(["suite", "--case-result", str(out), "--baseline-dir", str(store)]) == 1
+
+
+def test_wider_case_rate_baseline_does_not_widen_rung_6_judged_window(
+    kanban_task, tmp_path, monkeypatch
+):
+    """Raising `EVAL_CASE_RATE_MIN_BASELINE` above `EVAL_ADMISSION_MIN_RUNS`
+    widens `baseline_runs`/`baseline_passes` without altering `baseline_judged`."""
+    monkeypatch.setenv("JUDGE_MODEL", JUDGE)
+    monkeypatch.setenv("BOOTSTRAP_ADMITTED", "agent-kanban-smoke")
+    monkeypatch.setenv("EVAL_ADMISSION_MIN_RUNS", "20")
+    monkeypatch.setenv("EVAL_CASE_RATE_MIN_BASELINE", "30")
+    older = [
+        baseline_line(
+            "agent-kanban-smoke",
+            runs=3,
+            passes=3,
+            judged={"OutcomeValidity": {"mean": 0.0, "n": 3}},
+            at=f"2026-08-{i + 1:02d}T00:00:00Z",
+        )
+        for i in range(3)
+    ]
+    recent = [
+        baseline_line(
+            "agent-kanban-smoke",
+            runs=3,
+            passes=3,
+            judged={"OutcomeValidity": {"mean": 1.0, "n": 3}},
+            at=f"2026-08-{i + 4:02d}T00:00:00Z",
+        )
+        for i in range(7)
+    ]
+    store = store_with(tmp_path, *older, *recent)
+    out = tmp_path / "case.json"
+    runs = [FIXTURE_RUNS / GREEN_RUNS[0], FIXTURE_RUNS / GREEN_RUNS[0], FIXTURE_RUNS / GREEN_RUNS[0]]
+    doc = graded_case(kanban_task, runs, out, store)
+    assert (doc["baseline_runs"], doc["baseline_passes"]) == (30, 30)
+    assert doc["baseline_judged"]["OutcomeValidity"] == 1.0
+

@@ -1120,6 +1120,30 @@ class BlocksReportTest(unittest.TestCase):
         self.assertLessEqual(len(detail), sp.ROW_TEXT_MAX)
         self.assertNotIn("*", detail)
 
+    def test_fallback_text_places_detail_between_headline_and_rows(self):
+        text = sp.fallback_text(
+            "Audit: 2 critical findings",
+            detail="Opened 1 fix pull request: #101",
+            rows=[{"severity": "critical", "text": "seeded-a: public"}],
+            links=[("Fix PR #101 ↗", "https://github.com/acme/fleet/pull/101")],
+        )
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "*Audit: 2 critical findings*")
+        self.assertEqual(lines[1], "Opened 1 fix pull request: #101")
+        self.assertEqual(lines[2], "`critical` seeded-a: public")
+        self.assertIn("<https://github.com/acme/fleet/pull/101|Fix PR #101 ↗>", lines[3])
+        # Empty detail leaves fallback text unchanged.
+        self.assertEqual(
+            sp.fallback_text("Audit: 2 critical findings", rows=[{"severity": "critical", "text": "x"}]),
+            sp.fallback_text("Audit: 2 critical findings", detail="", rows=[{"severity": "critical", "text": "x"}]),
+        )
+        # Detail strips markdown, escapes Slack mentions/entities, and clips at ROW_TEXT_MAX.
+        escaped = sp.fallback_text("Audit", detail="**A & B** <!channel> " + "z" * (sp.ROW_TEXT_MAX + 50)).splitlines()[1]
+        self.assertNotIn("**", escaped)
+        self.assertIn("&amp;", escaped)
+        self.assertIn("&lt;!channel&gt;", escaped)
+        self.assertLessEqual(len(sp.fallback_text("Audit", detail="z" * (sp.ROW_TEXT_MAX + 50)).splitlines()[1]), sp.ROW_TEXT_MAX)
+
     def test_names_gap_reads_a_negation_as_no_gap(self):
         self.assertTrue(sp.names_gap("seeded-c could not be scanned"))
         self.assertTrue(sp.names_gap("No drift, but 2 clusters were unreachable"))

@@ -479,9 +479,22 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
     #: The doors that may mint run claims, by their backend constant.
     _MINTING_DOORS = {"discordBackend", "slackBackend", "gchatBackend", "teamsBackend", "injectBackend"}
 
-    @staticmethod
-    def _without_comments(source: str) -> str:
-        return re.sub(r"//[^\n]*", "", source)
+    #: Go's comments and string and rune literals, in one left-to-right
+    #: alternation, so a quote or backtick inside a comment never opens a
+    #: string, and a "//", "/*" or brace inside a string never reads as a
+    #: comment or as code.
+    _GO_TOKENS = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`[^`]*`')
+
+    @classmethod
+    def _without_comments(cls, source: str, blank_strings: bool = False) -> str:
+        """Go source with its comments dropped; with blank_strings, its string
+        and rune literals emptied too."""
+        def token(m: re.Match) -> str:
+            text = m.group(0)
+            if text.startswith("//") or text.startswith("/*"):
+                return " "
+            return text[0] * 2 if blank_strings else text
+        return cls._GO_TOKENS.sub(token, source)
 
     @classmethod
     def _code(cls, source: str, name: str) -> str:
@@ -590,6 +603,47 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
             "mintTaskCapability uses claims other than as its parameter and the two fields the "
             "grant takes, so the grant can differ from the claims runClaimsFor returned",
         )
+
+    def test_A3_only_a_profile_tasks_grant_names_run_claims(self) -> None:
+        """Only mintTaskCapability's capability.Entry names a requester or the
+        interactive claim. The scan reads `capability.Entry{` literals with
+        comments dropped and string literals blanked; an Entry built under
+        another spelling (a type or import alias, or inside package
+        capability) is outside it. The two other gateway mints, the trigger's
+        grant (built in handleTriggerSubmit, minted through mintTriggerGrant)
+        and the plain root, are pinned to set neither field."""
+        gateway = h.path_of("a2a_run_claims").parent
+        naming = []
+        for path in sorted(gateway.glob("*.go")):
+            if path.name.endswith("_test.go"):
+                continue
+            code = self._without_comments(path.read_text(encoding="utf-8"), blank_strings=True)
+            for start in (m.end() for m in re.finditer(r"\bcapability\.Entry\{", code)):
+                depth, end = 1, start
+                while depth and end < len(code):
+                    depth += {"{": 1, "}": -1}.get(code[end], 0)
+                    end += 1
+                if re.search(r"\b(Requester|Interactive)\s*:", code[start:end]):
+                    naming.append(path.name)
+        self.assertEqual(
+            naming, ["profiles.go"],
+            "a capability.Entry literal other than mintTaskCapability's names a requester or the "
+            "interactive claim, so a grant the run-claims rows don't read can carry them (a "
+            "trigger's grant, or the plain root mintCapability writes)",
+        )
+        # The trigger's Entry is built in handleTriggerSubmit and passed through
+        # mintTriggerGrant; the plain root is built and minted in mintCapability.
+        for source, name in (
+            ("a2a_trigger_grant", "handleTriggerSubmit"),
+            ("a2a_trigger_grant", "mintTriggerGrant"),
+            ("a2a_plain_root", "mintCapability"),
+        ):
+            with self.subTest(mint=name):
+                self.assertNotRegex(
+                    self._code(h.text(source), name), r"\b(Requester|Interactive)\b",
+                    f"{name} sets a requester or the interactive claim on the grant it mints, "
+                    "outside the one path the run-claims rows pin",
+                )
 
     def test_A3_only_a_turn_root_carries_the_interactive_claim(self) -> None:
         source = h.text("a2a_run_claims")

@@ -2916,12 +2916,13 @@ type AgentSpec struct {
 
 // ProxySpec is the install's outbound HTTP proxy. The operator sets the proxy
 // variables (HTTP_PROXY, HTTPS_PROXY, NO_PROXY and their lowercase forms) on
-// the credential broker, the A2A gateway and the Teams inbound receiver, and
-// the chart sets them on LiteLLM. The agent container gets none. Egress is
-// added to the egress policies of the A2A gateway, the Teams inbound receiver
-// and LiteLLM, so a pod that is told to use the proxy can also reach it; the
-// broker's policy limits no egress. With a proxy set here, literal proxy
-// entries in spec.deployment.env reach neither the broker nor the gateway.
+// the credential broker, the A2A gateway, the Teams inbound receiver and
+// kube-proxy, and the chart sets them on LiteLLM. The agent container gets
+// none. Egress is added to the egress policies of the A2A gateway, the Teams
+// inbound receiver and LiteLLM, so a pod that is told to use the proxy can
+// also reach it; the policies of the broker and kube-proxy limit no egress.
+// With a proxy set here, literal proxy entries in spec.deployment.env reach
+// neither the broker nor the gateway.
 // +kubebuilder:validation:XValidation:rule="has(self.httpProxy) || has(self.httpsProxy)",message="spec.proxy names no proxy: set httpsProxy, httpProxy or both"
 // +kubebuilder:validation:XValidation:rule="!has(self.caBundleRef) || has(self.httpsProxy)",message="spec.proxy.caBundleRef needs spec.proxy.httpsProxy: the bundle is for a proxy that re-signs HTTPS"
 type ProxySpec struct {
@@ -2964,10 +2965,10 @@ type ProxySpec struct {
 	Egress []EgressRule `json:"egress,omitempty"`
 
 	// CABundleRef names the CA certificates of a proxy that re-signs HTTPS.
-	// The credential broker, the A2A gateway and the Teams inbound receiver
-	// trust them beside the public CAs for every request they make out of the
-	// cluster, and the chart does the same for LiteLLM. The agent container
-	// gets nothing. It needs httpsProxy.
+	// The credential broker, the A2A gateway, the Teams inbound receiver and
+	// kube-proxy trust them beside the public CAs for every request they make
+	// out of the cluster, and the chart does the same for LiteLLM. The agent
+	// container gets nothing. It needs httpsProxy.
 	// +optional
 	CABundleRef *ProxyCABundleRef `json:"caBundleRef,omitempty"`
 }

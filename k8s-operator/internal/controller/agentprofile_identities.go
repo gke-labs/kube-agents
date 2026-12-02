@@ -173,6 +173,7 @@ func reservedProfileServiceAccounts(agent *agentv1alpha1.PlatformAgent) map[stri
 		gatewayServiceAccountName(agent):      "the platform agent gateway's own ServiceAccount",
 		a2aSessionServiceAccountName(agent):   "the gateway's session pods' ServiceAccount",
 		a2aProvisionServiceAccountName(agent): "the bus provisioner's ServiceAccount",
+		a2aKVCompactServiceAccountName(agent): "the session-state compact Job's ServiceAccount, which carries its bus principal",
 		a2aGatewayName(agent):                 "the A2A gateway's ServiceAccount",
 		a2aVerifierName(agent):                "the capability verifier's ServiceAccount",
 		a2aCalloutName(agent):                 "the auth callout's ServiceAccount",

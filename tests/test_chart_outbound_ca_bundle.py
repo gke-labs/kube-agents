@@ -1,8 +1,8 @@
 """The chart's side of the outbound proxy's CA bundle (platformAgent.proxy.caBundleRef).
 
 The chart renders the bundle on the PlatformAgent, where the operator mounts it
-in the credential broker, the A2A gateway and the Teams inbound receiver, and
-on LiteLLM itself: an init container writes the image's own CA bundle and the
+in the credential broker, the A2A gateway, the Teams inbound receiver and
+kube-proxy, and on LiteLLM itself: an init container writes the image's own CA bundle and the
 proxy's into one file, on a volume the gateway mounts read-only, and
 SSL_CERT_FILE and REQUESTS_CA_BUNDLE name that file. The operator's constants
 for the same paths are in platformagent_outbound_ca.go; the last test keeps
