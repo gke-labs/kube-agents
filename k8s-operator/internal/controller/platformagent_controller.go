@@ -4239,6 +4239,15 @@ func (r *PlatformAgentReconciler) reconcileAgentNetworkGuardrails(ctx context.Co
 	if err := r.reconcileLiteLLMNetworkPolicy(ctx, guardrailAgent, netpolProf); err != nil {
 		errs = append(errs, err)
 	}
+	// The A2A console requires NetworkPolicy enforcement. A refused pass never
+	// reaches reconcileA2A, so a console left running on an install recorded
+	// as enforcing none is removed here too, before the A2AConsole condition
+	// says it isn't run. Its bus login goes on the next full pass.
+	if a2aConsoleRefused(agent) {
+		if err := r.removeA2AConsole(ctx, agent); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return goerrors.Join(errs...)
 }
 

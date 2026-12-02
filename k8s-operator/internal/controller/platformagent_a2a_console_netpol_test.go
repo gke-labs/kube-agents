@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -237,5 +238,82 @@ func TestTheRefusalLeavesAConsoleItDoesntOwn(t *testing.T) {
 	h.reconcile(2)
 	if err := h.cl.Get(h.ctx, client.ObjectKeyFromObject(foreign), &appsv1.Deployment{}); errors.IsNotFound(err) {
 		t.Errorf("the refusal deleted a console Deployment the PlatformAgent doesn't control")
+	}
+}
+
+// The withheld console login leaves auth_users too: a name exempt from the
+// callout with no user block is a nats-server error at every load.
+func TestTheWithheldConsoleLoginLeavesTheAuthUsers(t *testing.T) {
+	agent := a2aTestAgent()
+	agent.Annotations = map[string]string{networkPolicyEnforcementAnnotation: networkPolicyAbsentAccepted}
+	if slices.Contains(strings.Split(renderA2AAuthUsers(agent), a2aAuthUsersSeparator), a2aConsoleConfUser) {
+		t.Errorf("auth_users lists %q with its login withheld: %q", a2aConsoleConfUser, renderA2AAuthUsers(agent))
+	}
+	if !slices.Contains(strings.Split(renderA2AAuthUsers(a2aTestAgent()), a2aAuthUsersSeparator), a2aConsoleConfUser) {
+		t.Errorf("auth_users lacks %q on an enforcing install", a2aConsoleConfUser)
+	}
+}
+
+// A console Service left behind after its Deployment is gone is removed too.
+func TestTheRefusalRemovesAConsoleServiceLeftAlone(t *testing.T) {
+	h := newConsoleNetpolHarness(t, "")
+	h.reconcile(2)
+	name := types.NamespacedName{Name: a2aConsoleName(h.agent), Namespace: h.agent.Namespace}
+	dep := &appsv1.Deployment{}
+	if err := h.cl.Get(h.ctx, name, dep); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.cl.Delete(h.ctx, dep); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.r.removeA2AConsole(h.ctx, func() *agentv1alpha1.PlatformAgent {
+		var pa agentv1alpha1.PlatformAgent
+		if err := h.cl.Get(h.ctx, client.ObjectKeyFromObject(h.agent), &pa); err != nil {
+			t.Fatal(err)
+		}
+		return &pa
+	}()); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.cl.Get(h.ctx, name, &corev1.Service{}); !errors.IsNotFound(err) {
+		t.Errorf("the console Service survived with its Deployment already gone (err=%v)", err)
+	}
+}
+
+// The Warning event goes out once, when the condition is first stored, not on
+// every pass.
+func TestTheA2AConsoleWarningGoesOutOnce(t *testing.T) {
+	h := newConsoleNetpolHarness(t, networkPolicyAbsentAccepted)
+	rec := record.NewFakeRecorder(50)
+	h.r.Recorder = rec
+	h.reconcile(4)
+	n := 0
+	for len(rec.Events) > 0 {
+		if e := <-rec.Events; strings.Contains(e, a2aConsoleReasonNetworkPolicyRequired) {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("%d %s events over four passes, want 1", n, a2aConsoleReasonNetworkPolicyRequired)
+	}
+}
+
+// A refused pass (one that returns before reconcileA2A) still removes a
+// console left running on an install recorded as enforcing none: the
+// guardrails it does run take it down, so the condition never claims a
+// removal that didn't happen.
+func TestARefusedPassStillRemovesTheConsole(t *testing.T) {
+	h := newConsoleNetpolHarness(t, "")
+	h.reconcile(2)
+	h.setAnnotation(networkPolicyAbsentAccepted)
+	var pa agentv1alpha1.PlatformAgent
+	if err := h.cl.Get(h.ctx, client.ObjectKeyFromObject(h.agent), &pa); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.r.reconcileAgentNetworkGuardrails(h.ctx, &pa); err != nil {
+		t.Fatalf("guardrails: %v", err)
+	}
+	if dep, svc := h.consolePresent(); dep || svc {
+		t.Errorf("after the guardrails alone: console Deployment %v, Service %v; want neither", dep, svc)
 	}
 }

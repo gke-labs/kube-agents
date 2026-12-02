@@ -27,7 +27,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -392,20 +391,12 @@ func (r *PlatformAgentReconciler) reconcileA2AConsole(ctx context.Context, agent
 }
 
 // removeA2AConsole deletes the console server's Deployment and Service when
-// this PlatformAgent controls them; one it doesn't control is left alone.
+// this PlatformAgent controls them; one it doesn't control is left alone
+// (deleteA2AObjectIfOwned).
 func (r *PlatformAgentReconciler) removeA2AConsole(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
-	for _, obj := range []client.Object{&appsv1.Deployment{}, &corev1.Service{}} {
-		err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: a2aConsoleName(agent)}, obj)
-		switch {
-		case apierrors.IsNotFound(err):
-			continue
-		case err != nil:
-			return fmt.Errorf("failed to read A2A console %T: %w", obj, err)
-		}
-		if !metav1.IsControlledBy(obj, agent) {
-			continue
-		}
-		if err := r.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+	key := metav1.ObjectMeta{Namespace: agent.Namespace, Name: a2aConsoleName(agent)}
+	for _, obj := range []client.Object{&appsv1.Deployment{ObjectMeta: key}, &corev1.Service{ObjectMeta: key}} {
+		if err := r.deleteA2AObjectIfOwned(ctx, agent, obj, r.Client, nil); err != nil {
 			return fmt.Errorf("failed to remove A2A console %T: %w", obj, err)
 		}
 	}

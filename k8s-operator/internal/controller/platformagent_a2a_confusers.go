@@ -239,7 +239,10 @@ func renderA2ASubjectList(indent, kind string, subjects []string) string {
 func renderA2AAuthUsers(agent *agentv1alpha1.PlatformAgent) string {
 	names := []string{a2aCalloutConfUser}
 	for _, id := range staticIdentities(agent) {
-		if !frozenOut(agent, id) {
+		// A withheld console login has no user block, so its name leaves the
+		// exemption too; it stays reserved (a2aStaticPrincipalNames), so the
+		// callout refuses a connect under it.
+		if !frozenOut(agent, id) && !consoleLoginWithheld(agent, id) {
 			names = append(names, id.user)
 		}
 	}
