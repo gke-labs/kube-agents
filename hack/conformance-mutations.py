@@ -866,7 +866,8 @@ MUTATIONS: list[Mutation] = [
          '    return cluster_term\n'),
         "test_A3_a_logging_read_leaves_out_an_excluded_clusters_node_entries",
         "keep the clause to the cluster label alone, the form it had before, so "
-        "a node's serial console entries, which carry no cluster label, reach the reader",
+        "a node's serial console entries, which carry no cluster label, reach the reader. "
+        "NOISY against D15 by construction: its help-flag differential pins the whole clause",
     ),
     Mutation(
         "A3-serial-port-read-of-an-excluded-node",
