@@ -77,8 +77,8 @@ type builtinSchedule struct {
 // credential is a report-only one the broker takes on the audit-report routes alone, and
 // only for this schedule's own stream; its delegated children run at read with no permit; and
 // the gateway posts nothing to a trigger's conversation. The fleet-audit persona maps dry_run
-// to `audit_report.py start/finish --store-only` (#7633), which stores the report on that
-// stream; with an older persona it finishes `--dry-run` and stores nothing. It runs at the Hermes job's time (agents/platform/cron/jobs.json:
+// to `audit_report.py start/finish --store-only`, which stores the report on that stream
+// (a persona image older than that mapping finishes `--dry-run` and stores nothing). It runs at the Hermes job's time (agents/platform/cron/jobs.json:
 // compliance-audit, "20 6 * * *") so the two runs see the same fleet.
 const (
 	complianceAuditCanaryName     = "compliance-audit" + builtinCanarySuffix
