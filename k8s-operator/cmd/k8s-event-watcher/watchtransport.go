@@ -6,6 +6,13 @@ import (
 	"k8s.io/client-go/rest"
 )
 
+const (
+	// watchTransportReadBufferSize sets the per-connection bufio.Reader size on
+	// non-pooled Events watch connections (half of net/http's 4096-byte default)
+	// to cut resident read-buffer memory across large multi-cluster fleets.
+	watchTransportReadBufferSize = 2048
+)
+
 // watchConfig returns a twin of cfg for the Events watch alone, whose
 // connections are never reused, and true; or cfg itself and false where the
 // twin would not be an exact copy of what client-go builds for cfg.
@@ -28,19 +35,25 @@ import (
 // get a transport that keeps no connection alive, and lists stay pooled.
 // gke-labs/kube-agents#4823 traced the same race in the test fake.
 //
-// The twin is a clone of http.DefaultTransport with keep-alives off, so it
-// keeps everything the shared transport has (proxy-from-environment, dial and
-// TLS-handshake timeouts, the HTTP/2 attempt) and differs in that one field;
-// client-go still applies its wrappers to it (bearer token, user agent,
-// impersonation). It applies to a deliberately narrow subset of the configs
-// client-go puts on http.DefaultTransport: no TLS options, no dialer, no proxy,
-// no custom or wrapped transport, which is the broker's plain-HTTP config.
-// Everything else keeps the single client it had. A config with only a
-// WrapTransport (a GKE DNS-endpoint profile reached directly) also sits on the
-// default pool, but over HTTPS, where the transport negotiates HTTP/2 and the
-// race, which lives in HTTP/1.1's per-connection read loop, does not apply.
-// TestBrokerConfigGetsANonPooledWatchTransport fails if the broker's config
-// ever stops qualifying.
+// The twin is a clone of http.DefaultTransport with keep-alives off,
+// transparent gzip disabled (Events watch streams negotiate Protobuf via
+// preferProtobuf, so omitting Accept-Encoding: gzip avoids net/http's
+// request-header clone and prevents any non-stripping proxy or server from
+// opening a per-stream gzip.Reader, while leaving http.DefaultTransport
+// untouched), and a smaller per-connection read buffer
+// (watchTransportReadBufferSize, halving persistConn's default 4 KiB
+// bufio.Reader across multi-cluster fleets). It keeps everything else the
+// shared transport has (proxy-from-environment, dial and TLS-handshake
+// timeouts, the HTTP/2 attempt); client-go still applies its wrappers to it
+// (bearer token, user agent, impersonation). It applies to a deliberately
+// narrow subset of the configs client-go puts on http.DefaultTransport: no TLS
+// options, no dialer, no proxy, no custom or wrapped transport, which is the
+// broker's plain-HTTP config. Everything else keeps the single client it had.
+// A config with only a WrapTransport (a GKE DNS-endpoint profile reached
+// directly) also sits on the default pool, but over HTTPS, where the transport
+// negotiates HTTP/2 and the race, which lives in HTTP/1.1's per-connection
+// read loop, does not apply. TestBrokerConfigGetsANonPooledWatchTransport
+// fails if the broker's config ever stops qualifying.
 //
 // The watch client has its own client-go rate limiter (the default 5 QPS, burst
 // 10), so the watch no longer queues behind the cluster's list pages. A
@@ -49,8 +62,9 @@ import (
 // Go 1.27.2 fixes the race, and go.mod's toolchain line puts CI on a Go with
 // the fix, but the image builds set GOTOOLCHAIN=local, which ignores that
 // line: a golang builder image mirrored before Go 1.27.2 still builds the
-// watcher with the race. The twin can go once go.mod's go line is 1.27.2 or
-// later, since an older Go then refuses to build the module.
+// watcher with the race. Once go.mod's go line is 1.27.2 or later (#5416),
+// DisableKeepAlives is no longer required; ReadBufferSize and
+// DisableCompression apply only while watches use this separate transport.
 func watchConfig(cfg *rest.Config) (*rest.Config, bool) {
 	if cfg.Transport != nil || cfg.WrapTransport != nil || cfg.Dial != nil || cfg.Proxy != nil {
 		return cfg, false
@@ -64,6 +78,8 @@ func watchConfig(cfg *rest.Config) (*rest.Config, bool) {
 	}
 	transport := base.Clone()
 	transport.DisableKeepAlives = true
+	transport.DisableCompression = true
+	transport.ReadBufferSize = watchTransportReadBufferSize
 	twin := rest.CopyConfig(cfg)
 	twin.Transport = transport
 	return twin, true

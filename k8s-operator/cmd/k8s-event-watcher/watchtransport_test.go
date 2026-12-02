@@ -50,8 +50,9 @@ func brokerFor(t *testing.T, servers ...*fakeapiserver.Server) (clusterprofiles.
 }
 
 // The broker's config qualifies for the watch twin, and the twin differs from
-// the shared transport in keep-alives alone. Fails if Broker.ClientConfig ever
-// gains TLS, a dialer or a proxy, which would turn the twin off.
+// the shared transport only in DisableKeepAlives, DisableCompression, and
+// ReadBufferSize. Fails if Broker.ClientConfig ever gains TLS, a dialer or a
+// proxy, which would turn the twin off.
 func TestBrokerConfigGetsANonPooledWatchTransport(t *testing.T) {
 	broker, ids := brokerFor(t, fakeapiserver.Start(fakeapiserver.Options{Seed: 1, Sizes: fakeapiserver.Sizes{Nodes: 1, Pods: 1, Events: 1}}))
 	cfg, err := broker.ClientConfig(ids[0])
@@ -66,20 +67,85 @@ func TestBrokerConfigGetsANonPooledWatchTransport(t *testing.T) {
 		t.Fatal("watchConfig changed the original config's transport; lists must stay on the shared pool")
 	}
 	got, ok := twin.Transport.(*http.Transport)
-	if !ok || !got.DisableKeepAlives {
-		t.Fatalf("watch twin transport = %#v; want an *http.Transport with keep-alives off", twin.Transport)
+	if !ok || !got.DisableKeepAlives || !got.DisableCompression || got.ReadBufferSize != watchTransportReadBufferSize {
+		t.Fatalf("watch twin transport = %#v; want *http.Transport with DisableKeepAlives=true, DisableCompression=true, ReadBufferSize=%d", twin.Transport, watchTransportReadBufferSize)
 	}
 	want := http.DefaultTransport.(*http.Transport).Clone()
+	if want.DisableCompression || want.ReadBufferSize != 0 {
+		t.Fatalf("http.DefaultTransport mutated: DisableCompression=%v ReadBufferSize=%d; list pool must stay unchanged", want.DisableCompression, want.ReadBufferSize)
+	}
 	want.DisableKeepAlives = true
+	want.DisableCompression = true
+	want.ReadBufferSize = watchTransportReadBufferSize
 	if reflect.ValueOf(got.Proxy).Pointer() != reflect.ValueOf(want.Proxy).Pointer() ||
 		reflect.ValueOf(got.DialContext).IsNil() != reflect.ValueOf(want.DialContext).IsNil() ||
 		got.TLSHandshakeTimeout != want.TLSHandshakeTimeout || got.IdleConnTimeout != want.IdleConnTimeout ||
 		got.MaxIdleConns != want.MaxIdleConns || got.ExpectContinueTimeout != want.ExpectContinueTimeout ||
 		got.ForceAttemptHTTP2 != want.ForceAttemptHTTP2 {
-		t.Fatalf("watch twin transport differs from http.DefaultTransport beyond keep-alives:\n got %+v\nwant %+v", got, want)
+		t.Fatalf("watch twin transport differs from http.DefaultTransport beyond keep-alives, compression, and read buffer:\n got %+v\nwant %+v", got, want)
 	}
 	if twin.Host != cfg.Host || twin.BearerTokenFile != cfg.BearerTokenFile {
 		t.Fatalf("watch twin addresses %q with %q; want the original's %q with %q", twin.Host, twin.BearerTokenFile, cfg.Host, cfg.BearerTokenFile)
+	}
+}
+
+// TestWatchConfig_DisablesCompressionAndSizesReadBuffer verifies that the
+// non-pooled watch twin disables transparent gzip and bounds the read buffer
+// while leaving http.DefaultTransport (used for Event lists) gzip-capable.
+func TestWatchConfig_DisablesCompressionAndSizesReadBuffer(t *testing.T) {
+	var lastAcceptEncoding atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastAcceptEncoding.Store(r.Header.Get("Accept-Encoding"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfg := &rest.Config{Host: srv.URL}
+	preferProtobuf(cfg)
+	twin, separate := watchConfig(cfg)
+	if !separate {
+		t.Fatal("watchConfig returned separate=false for plain-HTTP broker-shaped config")
+	}
+	tr, ok := twin.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("watch twin transport = %T; want *http.Transport", twin.Transport)
+	}
+	if !tr.DisableKeepAlives {
+		t.Error("watch transport DisableKeepAlives = false; want true (#4825)")
+	}
+	if !tr.DisableCompression {
+		t.Error("watch transport DisableCompression = false; want true")
+	}
+	if tr.ReadBufferSize != watchTransportReadBufferSize {
+		t.Errorf("watch transport ReadBufferSize = %d; want %d", tr.ReadBufferSize, watchTransportReadBufferSize)
+	}
+
+	watchRT, err := rest.TransportFor(twin)
+	if err != nil {
+		t.Fatalf("rest.TransportFor(twin): %v", err)
+	}
+	watchHTTP := &http.Client{Transport: watchRT}
+	resp, err := watchHTTP.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if got := lastAcceptEncoding.Load().(string); got != "" {
+		t.Errorf("watch request Accept-Encoding = %q; want empty with DisableCompression=true", got)
+	}
+
+	listRT, err := rest.TransportFor(cfg)
+	if err != nil {
+		t.Fatalf("rest.TransportFor(cfg): %v", err)
+	}
+	listHTTP := &http.Client{Transport: listRT}
+	resp, err = listHTTP.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if got := lastAcceptEncoding.Load().(string); got != "gzip" {
+		t.Errorf("list request Accept-Encoding = %q; want gzip on shared http.DefaultTransport", got)
 	}
 }
 
@@ -305,8 +371,8 @@ func TestDiscoveryGivesBrokerClustersAWatchClient(t *testing.T) {
 				if !ok || rc.Client == nil {
 					t.Fatalf("watch client's REST client is %T; want a *rest.RESTClient with an HTTP client", c.WatchClient.CoreV1().RESTClient())
 				}
-				if tr, ok := baseTransport(rc.Client.Transport).(*http.Transport); !ok || !tr.DisableKeepAlives {
-					t.Fatalf("watch client's transport is %T (%v); want an *http.Transport with keep-alives off", baseTransport(rc.Client.Transport), ok)
+				if tr, ok := baseTransport(rc.Client.Transport).(*http.Transport); !ok || !tr.DisableKeepAlives || !tr.DisableCompression || tr.ReadBufferSize != watchTransportReadBufferSize {
+					t.Fatalf("watch client's transport is %T (%v); want an *http.Transport with keep-alives off, compression off, and ReadBufferSize=%d", baseTransport(rc.Client.Transport), ok, watchTransportReadBufferSize)
 				}
 				lrc := c.Client.CoreV1().RESTClient().(*rest.RESTClient)
 				if baseTransport(lrc.Client.Transport) != http.DefaultTransport {
