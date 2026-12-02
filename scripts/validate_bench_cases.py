@@ -305,7 +305,7 @@ KNOWN_UNREGISTERED = {
     # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
     # and `unattended` on the cluster profile's card, which no shared CI lane
     # sets; its red and green runs come from held twin pull requests that set
-    # them. This entry goes when a nightly lane enables the three.
+    # them. This entry goes when a nightly lane enables the three (#7832).
     "fleet-audit-canary-shadow-run-stores-only": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which no shared lane sets"
     ),
