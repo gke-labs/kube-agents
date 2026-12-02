@@ -383,7 +383,11 @@ leave open:
   `trigger` and apart from the block's own top-level `requester`, read as strictly) go to the verifier the same way, and `proxyToken` carries them (as `requester`,
   `interactive`, `scheduled_run`) only when the verifier's answer says it compared them with the
   grant's (`runClaimsChecked`). Past an older verifier the task runs without them, as before the
-  claims, and is never refused for it; a task that gets no `proxyToken` drops them, logged by
+  claims, and is never refused for it. A dispatcher from before the claims forwards none, and the
+  verifier allows a request carrying no run claims at all against a grant binding some, but without
+  `runClaimsChecked`, so that task runs without them too (#7733): an install that skips or rolls
+  back past the release that forwards them keeps running claimed tasks, with less authority, never
+  more. A request carrying some claims that differ from the grant's is still refused; a task that gets no `proxyToken` drops them, logged by
   field name (#5624). A `script` must also be one
   the profile allowlists in `spec.scripts`, which the operator renders into the dispatch config with
   each script's path and timeout. A script-run task's path comes from that render, never from the

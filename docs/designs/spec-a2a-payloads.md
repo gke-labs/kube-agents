@@ -259,7 +259,11 @@ read as strictly
 (`capability.RunClaimsFromAuthority`) and refused at admission when malformed. They are claims
 too: the verifier holds each equal to the grant's, and the dispatcher copies them into the
 credential-proxy credential only when the verifier's answer carries `runClaimsChecked`. An older
-verifier's permit runs the task without them (#5624, Track 7). The gateway is the one writer, and
+verifier's permit runs the task without them (#5624, Track 7). So does a block with no
+`runClaims` against a grant binding some, as an older dispatcher's request carries none: the
+verifier allows it on everything else, without `runClaimsChecked` (#7733), rather than refuse
+every claimed run on an install that skipped or rolled back past the release that forwards them.
+A block naming some claims that differ from the grant's is still refused. The gateway is the one writer, and
 only once `A2A_MINT_RUN_CLAIMS=true` arms it (off in code, and nothing renders it yet): on a
 profile task a verified human's turn starts, through a chat backend or the eval-only inject door,
 it writes `requester` (the turn's backend and the sender's membership pseudonym: the id normalized
