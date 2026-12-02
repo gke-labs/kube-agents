@@ -70,6 +70,10 @@ import eval_rosters  # noqa: E402
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 BENCH_TF_DIR = REPO_ROOT / "bench" / "tf"
+STACK_NAMESPACES_FILENAME = "namespaces.json"
+DEFAULT_NAMESPACE = "default"
+AGENT_NAMESPACE_VAR = "agent_namespace"
+TASK_SELECTOR_VARS: tuple[str, ...] = ("gitops_task", "task", "scenario")
 PLATFORM_JOBS_FILE = REPO_ROOT / "agents" / "platform" / "cron" / "jobs.json"
 # The runner's reader of `audit_streams:` (hack/ci-eval-pr.sh), loaded by path so the lint applies
 # its rule rather than a second one.
@@ -2172,95 +2176,65 @@ def _entry_vocabulary(entry: dict[str, Any], where: str, problems: list[str]) ->
 
 
 @functools.lru_cache(maxsize=128)
-def _stack_manifest_namespaces(stack_rel_path: str) -> frozenset[str]:
-    created: set[str] = set()
+def _stack_declared_namespaces(stack_rel_path: str) -> dict[str, Any]:
     stack_dir = BENCH_TF_DIR / stack_rel_path
     if not stack_dir.is_dir() and not stack_rel_path.startswith("prebuilt/"):
         stack_dir = BENCH_TF_DIR / "prebuilt" / stack_rel_path
-    if stack_dir.is_dir():
-        for f in stack_dir.rglob("*"):
-            if not f.is_file():
-                continue
-            if f.suffix in (".tf", ".py", ".sh"):
-                text = f.read_text(encoding="utf-8", errors="ignore")
-                if f.suffix == ".tf":
-                    pos = 0
-                    while True:
-                        m = re.search(r'variable\s+["\']([a-zA-Z0-9_\-]+)["\']\s*\{', text[pos:])
-                        if not m:
-                            break
-                        var_name = m.group(1)
-                        start_brace = pos + m.end() - 1
-                        depth = 0
-                        end_brace = -1
-                        for i in range(start_brace, len(text)):
-                            if text[i] == "{":
-                                depth += 1
-                            elif text[i] == "}":
-                                depth -= 1
-                                if depth == 0:
-                                    end_brace = i
-                                    break
-                        if end_brace != -1:
-                            body = text[start_brace + 1 : end_brace]
-                            if (var_name == "namespace" or var_name.endswith("_namespace")) and var_name != "agent_namespace":
-                                dm = re.search(r'default\s*=\s*["\']([a-zA-Z0-9_\-]+)["\']', body)
-                                if dm and dm.group(1).strip():
-                                    created.add(dm.group(1).strip())
-                                lm = re.search(r'default\s*=\s*\[(.*?)\]', body, re.DOTALL)
-                                if lm:
-                                    for item in re.finditer(r'["\']([a-zA-Z0-9_\-]+)["\']', lm.group(1)):
-                                        if item.group(1).strip():
-                                            created.add(item.group(1).strip())
-                            pos = end_brace + 1
-                        else:
-                            pos = start_brace + 1
-
-                for m in re.finditer(r'\bnamespace\s*=\s*["\']([a-zA-Z0-9_\-]+)["\']', text):
-                    created.add(m.group(1))
-                for m in re.finditer(r'kubectl\s+create\s+namespace\s+["\']?([a-zA-Z0-9_\-]+)["\']?', text):
-                    created.add(m.group(1))
-                for m in re.finditer(r'WORKLOAD_NAMESPACE\s*=\s*["\']([a-zA-Z0-9_\-]+)["\']', text):
-                    created.add(m.group(1))
-            elif f.suffix in (".yaml", ".yml"):
-                text = f.read_text(encoding="utf-8", errors="ignore")
-                try:
-                    for doc in yaml.safe_load_all(text):
-                        if isinstance(doc, dict) and doc.get("kind") == "Namespace":
-                            metadata = doc.get("metadata")
-                            if isinstance(metadata, dict):
-                                name = metadata.get("name")
-                                if isinstance(name, str) and name.strip():
-                                    created.add(name.strip())
-                except Exception:
-                    pass
-    return frozenset(created)
+    ns_file = stack_dir / STACK_NAMESPACES_FILENAME
+    if ns_file.is_file():
+        try:
+            data = json.loads(ns_file.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return {"namespaces": [str(x) for x in data if isinstance(x, str)]}
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
 
 
 def _stack_created_namespaces(stack_rel_path: str, variables: Any) -> set[str]:
-    created: set[str] = set(_stack_manifest_namespaces(stack_rel_path))
+    created: set[str] = set()
+    declared = _stack_declared_namespaces(stack_rel_path)
+    for ns in declared.get("namespaces") or []:
+        if isinstance(ns, str) and ns.strip():
+            created.add(ns.strip())
+
+    tasks_map = declared.get("tasks")
+    if isinstance(tasks_map, dict) and isinstance(variables, dict):
+        for task_key in TASK_SELECTOR_VARS:
+            task_val = variables.get(task_key)
+            if isinstance(task_val, str) and task_val in tasks_map:
+                task_namespaces = tasks_map[task_val]
+                if isinstance(task_namespaces, list):
+                    for ns in task_namespaces:
+                        if isinstance(ns, str) and ns.strip():
+                            created.add(ns.strip())
+                break
+
     if isinstance(variables, dict):
         for k, v in variables.items():
-            if (k == "namespace" or k.endswith("_namespace")) and k != "agent_namespace":
+            if (k == "namespace" or k.endswith("_namespace")) and k != AGENT_NAMESPACE_VAR:
                 if isinstance(v, str) and v.strip():
                     created.add(v.strip())
                 elif isinstance(v, list):
                     for item in v:
                         if isinstance(item, str) and item.strip():
                             created.add(item.strip())
-    created.add("default")
+    created.add(DEFAULT_NAMESPACE)
     return created
 
 
 def _stack_safeguard_namespaces(
-    name: str,
     spec: Any,
     problems: list[str],
     fixture_not_ready: bool = False,
 ) -> None:
     """A safeguard's namespace on a stack-planted case must match a namespace
     the case's stack creates; a typo or foreign namespace makes the safeguard
-    pass vacuously."""
+    pass vacuously. Stacks declare static namespaces in namespaces.json
+    (optionally keyed by task under tasks), or receive them via
+    infrastructure.variables (namespace or *_namespace)."""
     if fixture_not_ready:
         return
     infrastructure = spec.get("infrastructure") if isinstance(spec, dict) else None
@@ -2733,7 +2707,7 @@ def validate_case(
                 "that is not a substring of its own 'prompt:', so no turn of "
                 "this case ever gets the greeting"
             )
-    _stack_safeguard_namespaces(name, spec, problems, name in FIXTURE_NOT_READY)
+    _stack_safeguard_namespaces(spec, problems, name in FIXTURE_NOT_READY)
 
     # Registration. hack/ci-eval-pr.sh runs the cases in
     # hack/eval/presubmit-cases.txt and, on the nightly tier,

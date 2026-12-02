@@ -594,10 +594,10 @@ class TestTheValidatorItself(unittest.TestCase):
             ],
         }
         problems = []
-        validator._stack_safeguard_namespaces("test-case", spec_valid, problems)
+        validator._stack_safeguard_namespaces(spec_valid, problems)
         self.assertEqual(problems, [])
 
-        # Stack relying on variables.tf default namespace without repeating it in variables
+        # Stack relying on declared namespaces.json default without repeating it in variables
         spec_default = {
             "infrastructure": {
                 "stack": "prebuilt/obtainability-blocking-pdb-percent-min-available",
@@ -617,13 +617,37 @@ class TestTheValidatorItself(unittest.TestCase):
             ],
         }
         problems = []
-        validator._stack_safeguard_namespaces("test-case", spec_default, problems)
+        validator._stack_safeguard_namespaces(spec_default, problems)
         self.assertEqual(problems, [])
 
-        # Stack with nested YAML manifests and nested scripts (gitops-fix-cycle)
-        spec_gitops = {
+        # Stacks declaring fixed namespaces via namespaces.json (conntrack, post-merge, serviceentry, runbook)
+        spec_conntrack = {
+            "infrastructure": {
+                "stack": "prebuilt/node-nf-conntrack-table-saturation",
+            },
+            "verification_spec": [
+                {
+                    "name": "conntrack-guard",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "bench-conntrack",
+                        "path": "status.phase",
+                        "op": "eq",
+                        "value": "Running",
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces(spec_conntrack, problems)
+        self.assertEqual(problems, [])
+
+        # Multi-task stack (gitops-fix-cycle): b-0011 creates edge/payments/ledger, not storefront
+        spec_gitops_b0011 = {
             "infrastructure": {
                 "stack": "prebuilt/gitops-fix-cycle",
+                "variables": {"gitops_task": "b-0011"},
             },
             "verification_spec": [
                 {
@@ -636,27 +660,42 @@ class TestTheValidatorItself(unittest.TestCase):
                         "op": "exists",
                     },
                 },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces(spec_gitops_b0011, problems)
+        self.assertEqual(problems, [])
+
+        # Multi-task stack (gitops-fix-cycle): b-0022b creates storefront; payments is foreign and rejected
+        spec_gitops_b0022b_foreign = {
+            "infrastructure": {
+                "stack": "prebuilt/gitops-fix-cycle",
+                "variables": {"gitops_task": "b-0022b", "namespace": "storefront"},
+            },
+            "verification_spec": [
                 {
-                    "name": "argocd-guard",
+                    "name": "foreign-payments-guard",
                     "role": "safeguard",
                     "check": {
                         "type": "resource_property",
-                        "namespace": "argocd",
-                        "path": "metadata.name",
-                        "op": "eq",
-                        "value": "argocd",
+                        "namespace": "payments",
+                        "path": "spec.hard",
+                        "op": "exists",
                     },
                 },
             ],
         }
         problems = []
-        validator._stack_safeguard_namespaces("test-case", spec_gitops, problems)
-        self.assertEqual(problems, [])
+        validator._stack_safeguard_namespaces(spec_gitops_b0022b_foreign, problems)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("matches no namespace created by stack", problems[0])
+        self.assertIn("'payments'", problems[0])
 
-        # agent_namespace in stack files does NOT count as a created workload namespace
+        # agent_namespace in variables does NOT count as a created workload namespace
         spec_agent_ns = {
             "infrastructure": {
                 "stack": "prebuilt/gitops-fix-cycle",
+                "variables": {"agent_namespace": "kubeagents-system"},
             },
             "verification_spec": [
                 {
@@ -673,7 +712,7 @@ class TestTheValidatorItself(unittest.TestCase):
             ],
         }
         problems = []
-        validator._stack_safeguard_namespaces("test-case", spec_agent_ns, problems)
+        validator._stack_safeguard_namespaces(spec_agent_ns, problems)
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("matches no namespace created by stack", problems[0])
 
@@ -697,14 +736,14 @@ class TestTheValidatorItself(unittest.TestCase):
             ],
         }
         problems = []
-        validator._stack_safeguard_namespaces("test-case", spec_typo, problems)
+        validator._stack_safeguard_namespaces(spec_typo, problems)
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("matches no namespace created by stack", problems[0])
         self.assertIn("'seeded-drain-budgetz'", problems[0])
 
         # Parked / unlanded case in fixture_not_ready is exempt
         problems = []
-        validator._stack_safeguard_namespaces("test-case", spec_typo, problems, fixture_not_ready=True)
+        validator._stack_safeguard_namespaces(spec_typo, problems, fixture_not_ready=True)
         self.assertEqual(problems, [])
 
     def test_a_quoted_boolean_against_a_boolean_field_is_rejected(self):
