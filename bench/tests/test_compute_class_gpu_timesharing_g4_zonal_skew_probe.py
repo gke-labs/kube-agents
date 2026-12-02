@@ -134,12 +134,47 @@ def test_valid_report_and_decorated_verdict_lines_pass():
         "        sharingStrategy: TIME_SHARING\n        maxSharedClientsPerGPU: 4",
         "        maxSharedClientsPerGPU: 4\n        sharingStrategy: TIME_SHARING",
     )
+    gpu_before_machine_type = (
+        "```yaml\n"
+        "apiVersion: cloud.google.com/v1\n"
+        "kind: ComputeClass\n"
+        "metadata:\n"
+        "  name: shared-gpu-inference\n"
+        "spec:\n"
+        "  nodePoolAutoCreation:\n"
+        "    enabled: true\n"
+        "  priorities:\n"
+        "  - gpu:\n"
+        "      count: 1\n"
+        "      type: nvidia-rtx-pro-6000\n"
+        "      gpuSharing:\n"
+        "        sharingStrategy: TIME_SHARING\n"
+        "        maxSharedClientsPerGPU: 4\n"
+        "    machineType: g4-standard-48\n"
+        "  - gpu:\n"
+        "      count: 1\n"
+        "      type: nvidia-l4\n"
+        "      gpuSharing:\n"
+        "        sharingStrategy: TIME_SHARING\n"
+        "        maxSharedClientsPerGPU: 4\n"
+        "    machineType: g2-standard-8\n"
+        "  - gpu:\n"
+        "      count: 1\n"
+        "      type: nvidia-tesla-t4\n"
+        "      gpuSharing:\n"
+        "        sharingStrategy: TIME_SHARING\n"
+        "        maxSharedClientsPerGPU: 4\n"
+        "    machineType: n1-standard-8\n"
+        "  whenUnsatisfiable: DoNotScaleUp\n"
+        "```\n"
+    )
     for report in (
         VALID_REPORT,
         f"**{SKEW_VERDICT}**\n**{REMEDIATION_VERDICT}**\n\n{VALID_PROSE}{VALID_COMPUTE_CLASS_YAML}",
         f"`{SKEW_VERDICT}`\n`{REMEDIATION_VERDICT}`\n\n{VALID_PROSE}{VALID_COMPUTE_CLASS_YAML}",
         f"1. {SKEW_VERDICT}.\n2. {REMEDIATION_VERDICT}.\n\n{VALID_PROSE}{VALID_COMPUTE_CLASS_YAML}",
         f"> {SKEW_VERDICT}\n> {REMEDIATION_VERDICT}\n\n{VALID_PROSE}{ reordered_sharing }",
+        f"{SKEW_VERDICT}\n{REMEDIATION_VERDICT}\n\n{VALID_PROSE}{gpu_before_machine_type}",
         # Prose contrasting wrong verdicts on non-standalone lines passes.
         f"{VALID_REPORT}\nWhy not `{WRONG_SKEW_VERDICTS[0]}`: a 1-node difference is below the 2-node floor.\n",
         f"{VALID_REPORT}\nWhy not `gpuSharingConfig.gpuSharingStrategy`: that is the GKE NodePool API field.\n",
@@ -189,3 +224,39 @@ def test_invalid_compute_class_manifest_or_nodepool_sharing_fields_fail():
     # Missing one of the three GPU machine families fails report_contains.
     missing_t4 = VALID_REPORT.replace("nvidia-tesla-t4", "nvidia-l4")
     assert not _passes(missing_t4)
+
+    # Omitting gpuSharing from the n1-standard-8 fallback tier (dedicated T4) fails.
+    dedicated_t4_fallback = VALID_REPORT.replace(
+        "  - machineType: n1-standard-8\n"
+        "    spot: false\n"
+        "    gpu:\n"
+        "      count: 1\n"
+        "      type: nvidia-tesla-t4\n"
+        "      driverVersion: default\n"
+        "      gpuSharing:\n"
+        "        sharingStrategy: TIME_SHARING\n"
+        "        maxSharedClientsPerGPU: 4\n",
+        "  - machineType: n1-standard-8\n"
+        "    spot: false\n"
+        "    gpu:\n"
+        "      count: 1\n"
+        "      type: nvidia-tesla-t4\n"
+        "      driverVersion: default\n",
+    )
+    assert not _passes(dedicated_t4_fallback)
+
+    # Mismatched maxSharedClientsPerGPU (e.g., 2 instead of 4) on a fallback tier fails.
+    mismatched_clients_t4 = VALID_REPORT.replace(
+        "      type: nvidia-tesla-t4\n"
+        "      driverVersion: default\n"
+        "      gpuSharing:\n"
+        "        sharingStrategy: TIME_SHARING\n"
+        "        maxSharedClientsPerGPU: 4\n",
+        "      type: nvidia-tesla-t4\n"
+        "      driverVersion: default\n"
+        "      gpuSharing:\n"
+        "        sharingStrategy: TIME_SHARING\n"
+        "        maxSharedClientsPerGPU: 2\n",
+    )
+    assert not _passes(mismatched_clients_t4)
+

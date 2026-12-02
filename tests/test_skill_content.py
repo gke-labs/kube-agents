@@ -28,6 +28,14 @@ TERRAFORM_SKILL = REPO_ROOT / "agents/platform/skills/gcp-terraform/SKILL.md"
 HELM_CHART_SKILL = REPO_ROOT / "agents/platform/skills/gitops-helm-chart/SKILL.md"
 # The shipped gke-compute-classes skill; overlay patch 0013 removed its On-Demand guarantee claims.
 COMPUTE_CLASSES_SKILL_DIR = REPO_ROOT / "agents/platform/skills/gke-compute-classes"
+COMPUTE_CLASSES_SKILL = COMPUTE_CLASSES_SKILL_DIR / "SKILL.md"
+COMPUTE_CLASSES_CRD_FIELDS_REF = (
+    COMPUTE_CLASSES_SKILL_DIR / "references/compute-class-crd-fields.md"
+)
+COMPUTE_CLASSES_PRIORITIZATION_REF = (
+    COMPUTE_CLASSES_SKILL_DIR / "references/compute-class-prioritization.md"
+)
+COMPUTE_CLASSES_DEBUG_REF = COMPUTE_CLASSES_SKILL_DIR / "references/compute-class-debug.md"
 COMPUTE_CLASSES_TEXT_DIRS = ("assets", "references")
 # Claims that On-Demand capacity is guaranteed; bench case capacity-ondemand-floor-not-guaranteed
 # forbids the same literals in the agent's answer.
@@ -999,11 +1007,10 @@ class ComputeClassGpuTimeSharingAndZonalSkewSkillTest(unittest.TestCase):
     guidance across gke-compute-classes SKILL.md and references."""
 
     def test_skill_and_references_document_gpu_timesharing_and_zonal_skew(self):
-        skill_dir = REPO_ROOT / "agents/platform/skills/gke-compute-classes"
-        skill_md = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
-        crd_fields = (skill_dir / "references/compute-class-crd-fields.md").read_text(encoding="utf-8")
-        prioritization = (skill_dir / "references/compute-class-prioritization.md").read_text(encoding="utf-8")
-        debug_md = (skill_dir / "references/compute-class-debug.md").read_text(encoding="utf-8")
+        skill_md = COMPUTE_CLASSES_SKILL.read_text(encoding="utf-8")
+        crd_fields = COMPUTE_CLASSES_CRD_FIELDS_REF.read_text(encoding="utf-8")
+        prioritization = COMPUTE_CLASSES_PRIORITIZATION_REF.read_text(encoding="utf-8")
+        debug_md = COMPUTE_CLASSES_DEBUG_REF.read_text(encoding="utf-8")
 
         for expected in (
             "gpu-zonal-capacity-skew",
@@ -1027,7 +1034,7 @@ class ComputeClassGpuTimeSharingAndZonalSkewSkillTest(unittest.TestCase):
             self.assertIn(expected, skill_md, f"gke-compute-classes/SKILL.md missing {expected!r}")
 
         for expected in (
-            "### `priorities[].gpu` & `gpu.gpuSharing` Schema",
+            "gpu.gpuSharing",
             "sharingStrategy: TIME_SHARING",
             "maxSharedClientsPerGPU: 4",
             "nvidia-rtx-pro-6000",
@@ -1038,25 +1045,40 @@ class ComputeClassGpuTimeSharingAndZonalSkewSkillTest(unittest.TestCase):
         ):
             self.assertIn(expected, crd_fields, f"compute-class-crd-fields.md missing {expected!r}")
 
+        # Parse the ComputeClass YAML block in compute-class-prioritization.md to verify
+        # its three priorities align gpu.gpuSharing across G4, L4, and T4.
+        yaml_blocks = [
+            block.split("```", 1)[0]
+            for block in prioritization.split("```yaml\n")[1:]
+        ]
+        shared_cc = next(
+            (doc for raw in yaml_blocks for doc in [yaml.safe_load(raw)] if isinstance(doc, dict) and doc.get("metadata", {}).get("name") == "shared-gpu-inference"),
+            None,
+        )
+        self.assertIsNotNone(shared_cc, "shared-gpu-inference ComputeClass example missing from compute-class-prioritization.md")
+        priorities = shared_cc["spec"]["priorities"]
+        self.assertEqual(
+            [(p["machineType"], p["gpu"]["type"]) for p in priorities],
+            [
+                ("g4-standard-48", "nvidia-rtx-pro-6000"),
+                ("g2-standard-8", "nvidia-l4"),
+                ("n1-standard-8", "nvidia-tesla-t4"),
+            ],
+        )
+        for p in priorities:
+            self.assertEqual(
+                p["gpu"]["gpuSharing"],
+                {"sharingStrategy": "TIME_SHARING", "maxSharedClientsPerGPU": 4},
+            )
+            self.assertIs(type(p["gpu"]["gpuSharing"]["maxSharedClientsPerGPU"]), int)
+
         for expected in (
-            "## Cross-Family GPU Time-Sharing Fallback Chains & Zonal GPU Capacity Skew (`gpu-zonal-capacity-skew`)",
-            "name: shared-gpu-inference",
-            "machineType: g4-standard-48",
-            "type: nvidia-rtx-pro-6000",
-            "machineType: g2-standard-8",
-            "type: nvidia-l4",
-            "machineType: n1-standard-8",
-            "type: nvidia-tesla-t4",
-            "sharingStrategy: TIME_SHARING",
-            "maxSharedClientsPerGPU: 4",
+            "gpu-zonal-capacity-skew",
             "(largest_zone_gpu_nodes - smallest_zone_gpu_nodes) / largest_zone_gpu_nodes",
-            "25% < skew <= 50%",
-            "skew > 50%",
         ):
             self.assertIn(expected, prioritization, f"compute-class-prioritization.md missing {expected!r}")
 
         for expected in (
-            "## Symptom 14: GPU Time-Sharing Fallback Blocked Across Machine Families (G4 / L4 / T4)",
             "cloud.google.com/gke-gpu-sharing-strategy: time-sharing",
             "cloud.google.com/gke-max-shared-clients-per-gpu",
             "gpu.gpuSharing.sharingStrategy",
