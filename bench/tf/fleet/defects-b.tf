@@ -572,4 +572,16 @@ resource "google_compute_backend_service" "drain_timeout" {
     group          = google_container_node_pool.seeded_b_default.managed_instance_group_urls[0]
     balancing_mode = "UTILIZATION"
   }
+
+  # A backend service takes a new health check or instance group in place, and
+  # GCP refuses to delete either while this service still names it
+  # (resourceInUseByAnotherResource). So a replace of the health check, or of
+  # the node pool whose instance group this names, replaces this service too,
+  # and it is destroyed first. As for the PSC fixture's backend in main.tf.
+  lifecycle {
+    replace_triggered_by = [
+      google_compute_health_check.drain_timeout.id,
+      google_container_node_pool.seeded_b_default.id,
+    ]
+  }
 }
