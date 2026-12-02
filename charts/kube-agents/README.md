@@ -1155,7 +1155,7 @@ is canonical for the behaviour.
 `platformAgent.deployment.availability`
 expose the remaining PlatformAgent CR fields, so a chart install can reach every
 field of the CR without editing it by hand. Each one defaults
-to `null`/`""`, which **omits** the field and lets the CRD's own default apply
+to `null`/`""` (or `{}`/`[]` for the scheduling fields under `deployment.availability`), which **omits** the field and lets the CRD's own default apply
 — setting `false` is therefore distinct from leaving it unset, and `replicas: 0`
 means zero rather than unset. Setting `platformAgent.harness.universeDomain` fails
 `helm upgrade` on an install whose served `PlatformAgent` CRD predates
@@ -1397,8 +1397,10 @@ These knobs need context beyond the chart:
   and `Deployment/github-token-minter`). The `platformAgent.deployment.availability`
   block forwards non-empty fields into `spec.deployment.availability` on the
   `PlatformAgent` CR, which the operator applies to `<agent>-gateway`,
-  `<agent>-credential-proxy`, and `<agent>-kube-proxy` (it does not apply them to
-  `<agent>-shell`, the credential broker's exec tier, or the A2A stack pods).
+  `<agent>-credential-proxy`, `<agent>-credential-proxy-exec-tier` (when
+  `credentialProxy.exec.replicas` is above 0), and `<agent>-kube-proxy`, and not
+  to `<agent>-shell` or the A2A stack pods (see the
+  [`spec.deployment` section of the CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/#specdeployment)).
   Neither the installer nor `quotaPreflight` evaluates node-pool labels, taints,
   or per-node schedulable capacity against custom placement rules.
 - `harness.experimental.shellSandbox.resources` sizes the shell container; see

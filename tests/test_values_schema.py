@@ -145,38 +145,54 @@ def _unmodelled_keywords() -> tuple[str, ...]:
     return ast.literal_eval(match.group(1))
 
 
+def _prune_deref(schema: dict, node):
+    if not isinstance(node, dict) or "$ref" not in node:
+        return node
+    ref = node.get("$ref")
+    if not isinstance(ref, str) or not ref.startswith(_DEFINITIONS_REF_PREFIX):
+        return None
+    definitions = schema.get("definitions")
+    if not isinstance(definitions, dict):
+        return None
+    return definitions.get(ref[len(_DEFINITIONS_REF_PREFIX) :])
+
+
 def _prune_stops_at(node, unmodelled: tuple[str, ...]) -> bool:
     return not isinstance(node, dict) or any(keyword in node for keyword in unmodelled)
 
 
-def _prune_reaches_a_closed_object(node, unmodelled: tuple[str, ...]) -> bool:
+def _prune_reaches_a_closed_object(schema: dict, node, unmodelled: tuple[str, ...]) -> bool:
     """Whether `prune`, walking down from `node`, reaches an object that refuses unknown keys."""
+    node = _prune_deref(schema, node)
     if _prune_stops_at(node, unmodelled):
         return False
     if node.get("additionalProperties", True) is False:
         return True
     children = [*node.get("properties", {}).values(), node.get("additionalProperties"), node.get("items")]
-    return any(_prune_reaches_a_closed_object(child, unmodelled) for child in children)
+    return any(_prune_reaches_a_closed_object(schema, child, unmodelled) for child in children)
 
 
 def _maps_keyed_into_a_closed_object(
-    node, unmodelled: tuple[str, ...], path: tuple[str, ...] = ()
+    node, unmodelled: tuple[str, ...], path: tuple[str, ...] = (), root_schema: dict | None = None
 ) -> list[str]:
     """Values paths of the maps whose keys `prune` would carry into a refused key's path.
 
-    Follows the schema the way `prune` does, through `properties`, `items` and an
-    `additionalProperties` schema, stopping at the keywords it leaves to Helm.
+    Follows the schema the way `prune` does, through `properties`, `items`, local
+    `#/definitions/` `$ref` entries and an `additionalProperties` schema, stopping at
+    the keywords it leaves to Helm.
     """
+    schema = node if root_schema is None and isinstance(node, dict) else (root_schema or {})
+    node = _prune_deref(schema, node)
     if _prune_stops_at(node, unmodelled):
         return []
     found = []
     if isinstance(node.get("additionalProperties"), dict) and _prune_reaches_a_closed_object(
-        node["additionalProperties"], unmodelled
+        schema, node["additionalProperties"], unmodelled
     ):
         found.append(".".join(path) or "<root>")
     for key, child in node.get("properties", {}).items():
-        found.extend(_maps_keyed_into_a_closed_object(child, unmodelled, path + (key,)))
-    found.extend(_maps_keyed_into_a_closed_object(node.get("items"), unmodelled, path + (_ITEM,)))
+        found.extend(_maps_keyed_into_a_closed_object(child, unmodelled, path + (key,), schema))
+    found.extend(_maps_keyed_into_a_closed_object(node.get("items"), unmodelled, path + (_ITEM,), schema))
     return found
 
 
@@ -466,15 +482,19 @@ class ResolverTest(unittest.TestCase):
         self.assertIn("anyOf", unmodelled)
         closed = {"type": "object", "additionalProperties": False, "properties": {"a": {"type": "string"}}}
         schema = {
+            "definitions": {"closed": closed},
             "properties": {
                 "byTeam": {"type": "object", "additionalProperties": closed},
+                "byRef": {"type": "object", "additionalProperties": {"$ref": "#/definitions/closed"}},
                 "teams": {"type": "array", "items": {"additionalProperties": {"properties": {"x": closed}}}},
                 "labels": {"type": "object", "additionalProperties": {"type": "string"}},
                 "either": {"anyOf": [{"type": "null"}, {"additionalProperties": closed}]},
                 "additionalProperties": closed,
-            }
+            },
         }
-        self.assertEqual(_maps_keyed_into_a_closed_object(schema, unmodelled), ["byTeam", "teams.[]"])
+        self.assertEqual(
+            _maps_keyed_into_a_closed_object(schema, unmodelled), ["byTeam", "byRef", "teams.[]"]
+        )
 
     def test_hcl_walker_skips_for_expression_arrows(self) -> None:
         paths = _composition_value_paths(

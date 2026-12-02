@@ -1645,9 +1645,10 @@ platformAgent:
       runtimeClassName: ""
       # Pod placement forwarded to spec.deployment.availability on the
       # PlatformAgent CR when non-empty. The operator applies these three
-      # fields to <agent>-gateway, <agent>-credential-proxy and
-      # <agent>-kube-proxy; they do not reach <agent>-shell, the credential
-      # broker's exec tier, or the A2A stack pods.
+      # fields to <agent>-gateway, <agent>-credential-proxy,
+      # <agent>-credential-proxy-exec-tier (when credentialProxy.exec.replicas
+      # is above 0), and <agent>-kube-proxy; they do not reach <agent>-shell or
+      # the A2A stack pods.
       nodeSelector: {}
       tolerations: []
       affinity: {}
