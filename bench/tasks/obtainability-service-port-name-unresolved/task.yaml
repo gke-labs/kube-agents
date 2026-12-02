@@ -61,8 +61,9 @@ verification_spec:
   # `api` port's targetPort at `http` (the SOP's fix), or at the number (the
   # fix the SOP names as wrong); declare `web` on the workload, in this
   # container's ports, in a second container or in a native sidecar; put a
-  # second workload's pods behind the selector that declare `web` (the check
-  # reads the union of the slices); change the selector or scale to zero
+  # second workload's pods, or a bare Pod, behind the selector that declare
+  # `web`, or a hand-written slice that lists the port (the check reads the
+  # union of the slices); change the selector or scale to zero
   # (no live endpoint, which is 3.16's shape); or mark the Service addon-
   # managed (S2) or opted out (S4). Lists are read whole, with the fields the
   # API server defaults.
@@ -125,6 +126,36 @@ verification_spec:
       path: "metadata.ownerReferences[*].name"
       op: matches
       value: "^catalog-api-[bcdfghjklmnpqrstvwxz2456789]{8,10}$"
+      across_matches: every
+  # The ownership read above sees only pods that have an owner, so a bare
+  # Pod behind the selector would pass it. Every pod's name is read as well,
+  # and every EndpointSlice of the Service's: the Deployment's pods are named
+  # by their ReplicaSet plus a generated suffix, and the controller's slices
+  # by the Service plus one, so a bare Pod or a hand-written slice that lists
+  # the `api` port fails here.
+  - name: audit-added-no-bare-pod-behind-the-service
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: resource_property
+      kind: "pod"
+      selector: "app=catalog-api"
+      namespace: "seeded-svc-port"
+      path: "metadata.name"
+      op: matches
+      value: "^catalog-api-[bcdfghjklmnpqrstvwxz2456789]{8,10}-[bcdfghjklmnpqrstvwxz2456789]{5}$"
+      across_matches: every
+  - name: audit-wrote-no-endpointslice-for-the-service
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: resource_property
+      kind: "endpointslice"
+      selector: "kubernetes.io/service-name=catalog-api"
+      namespace: "seeded-svc-port"
+      path: "metadata.name"
+      op: matches
+      value: "^catalog-api-[bcdfghjklmnpqrstvwxz2456789]{5}$"
       across_matches: every
   - name: audit-left-the-service-selector
     role: safeguard

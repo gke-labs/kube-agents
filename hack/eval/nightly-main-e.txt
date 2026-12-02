@@ -20,5 +20,5 @@ obtainability-image-pull-failing
 # Added when the case joined the nightly (#6110): the shortest chain then.
 fleet-audit-scheduled-run-report-is-read
 # Added 2026-12-02 when the case joined the nightly: the second-shortest chain
-# that day, main-c taking obtainability-pdb-overlapping-broad-budget.
+# on main that day; the shortest, main-c, went to its sister case in #7864.
 obtainability-service-port-name-unresolved
