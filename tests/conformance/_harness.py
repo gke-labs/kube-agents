@@ -430,6 +430,15 @@ SOURCES: dict[str, Source] = {
         "a2a/gateway/profiles.go",
         ("func (g *Gateway) mintTaskCapability(",),
     ),
+    # The gateway's other two mints, which name no run claims.
+    "a2a_trigger_grant": Source(
+        "a2a/gateway/trigger_ingress.go",
+        ("func (g *Gateway) mintTriggerGrant(",),
+    ),
+    "a2a_plain_root": Source(
+        "a2a/gateway/authority.go",
+        ("func (g *Gateway) mintCapability(",),
+    ),
     # The dispatcher's admission, which refuses an interactive child
     # submission: the backstop to isTurnRoot.
     "a2a_dispatch_admission": Source(

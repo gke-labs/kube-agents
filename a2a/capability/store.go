@@ -135,7 +135,8 @@ func (m *Minter) Write(ctx context.Context, key string, e Entry) (Ref, error) {
 // (a2a/gateway/trigger_ingress.go) at the unattended tier, on the same
 // route scope, and names no run claims.
 // With the gateway's default-off A2A_MINT_RUN_CLAIMS set, a person's profile
-// root may also name its requester (Requester, from runClaimsFor). On
+// root may also name its requester and, on the turn's own root, the
+// interactive mark (Requester and Interactive, from runClaimsFor). On
 // profile.run the verifier requires the submission's run claims to equal the
 // grant's, which is an identity check, not a bound.
 func (m *Minter) Mint(ctx context.Context, requestID string, e Entry) (Ref, error) {
