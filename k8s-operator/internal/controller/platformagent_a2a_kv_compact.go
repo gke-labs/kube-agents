@@ -80,6 +80,19 @@ const (
 	// most runs find a few hundred markers.
 	a2aKVCompactMemoryRequest = "128Mi"
 	a2aKVCompactMemoryLimit   = "768Mi"
+	// a2aKVCompactGoMemLimit is the compact container's GOMEMLIMIT. The
+	// compact (internal/kvcompact) holds every listed marker in memory
+	// before its first purge, so with the default GOGC the heap would grow
+	// to about twice the live set before a collection and be killed under
+	// the limit well short of a full bucket; a soft limit below the
+	// container's makes the runtime collect first.
+	a2aKVCompactGoMemLimit = "640MiB"
+	// a2aKVCompactOperatorRepository is the operator image's repository
+	// name, for the image used when OPERATOR_IMAGE is unset.
+	a2aKVCompactOperatorRepository = "k8s-operator"
+	// a2aKVCompactRunAsUser is the uid the compact runs as: the distroless
+	// static image's nonroot user, which the operator image is built on.
+	a2aKVCompactRunAsUser int64 = 65532
 )
 
 // a2aKVCompactClock is the reconcile's clock for the compact's hour, a
@@ -104,13 +117,6 @@ func buildA2AKVCompactServiceAccount(agent *agentv1alpha1.PlatformAgent) *corev1
 		},
 	}
 }
-
-// a2aKVCompactGoMemLimit is the compact container's GOMEMLIMIT. natscli is a
-// Go binary and the compact holds every marker in memory before its first
-// purge, so with the default GOGC the heap would grow to about twice the live
-// set before a collection and be killed under the limit well short of a full
-// bucket; a soft limit below the container's makes the runtime collect first.
-const a2aKVCompactGoMemLimit = "640MiB"
 
 // a2aKVCompactResources is the provision Job's resources with the compact's
 // own memory.
@@ -137,9 +143,6 @@ func a2aKVCompactCommand(agent *agentv1alpha1.PlatformAgent) []string {
 	}
 }
 
-// a2aKVCompactOperatorRepository is the operator image's repository name.
-const a2aKVCompactOperatorRepository = "k8s-operator"
-
 // a2aKVCompactImage is the image the compact runs: the operator's own
 // (OPERATOR_IMAGE), else the published operator image at this build's
 // release tag, derived as the bus components' images are (a2aReleaseImage).
@@ -163,7 +166,7 @@ func a2aKVCompactPodSpec(agent *agentv1alpha1.PlatformAgent) corev1.PodSpec {
 		SecurityContext: &corev1.PodSecurityContext{
 			SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 			RunAsNonRoot:   ptr.To(true),
-			RunAsUser:      ptr.To(int64(65532)),
+			RunAsUser:      ptr.To(a2aKVCompactRunAsUser),
 		},
 		Volumes: []corev1.Volume{a2aBusTokenVolumeSource(), a2aNATSCABundleVolume(agent)},
 		Containers: []corev1.Container{{

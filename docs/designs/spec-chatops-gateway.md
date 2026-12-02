@@ -1314,7 +1314,7 @@ in the session KV - truncated, one revision, deleted with the active-task record
 terminal event or when the gateway releases the record (Session lifecycle) - for
 status rendering. The copy adds one reader and no writer: the gateway is the bucket's only
 writer by grant, `kv-compact`'s purge aside, and its only reader but for `kv-compact`, the hourly compact's principal,
-which reads every value as it compacts the bucket and is also its only purger; `provision`
+which could read every value (its compact asks for headers only) and is also its only purger; `provision`
 holds neither (see the deployment spec's `session-state` entry and its note on the one
 residual write route). The copy has a shorter horizon than the stream copy it
 duplicates. What would breach the posture is content anywhere with a wider audience or
