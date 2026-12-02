@@ -39,6 +39,7 @@ REPORT_COLLECTOR = CASES["a report credential: unattended, a collector trigger, 
 TARGETED_SCHEDULE = CASES["a builtin schedule trigger"]
 TARGETED_COLLECTOR = CASES["a collector trigger with no stream"]
 TARGETED_EMPTY_STREAM = CASES["a schedule trigger with an explicit empty stream"]
+CLAIMS_ONLY = CASES["a claims-only credential: a requester, interactive, no target"]
 
 AUDIT = "compliance-audit"
 OTHER_AUDIT = "obtainability-audit"
@@ -476,6 +477,19 @@ class RefusalTest(RoutesTestCase):
         for method, path in READS + WRITES:
             with self.subTest(method=method, path=path):
                 self.assert_refused(self.request(method, path), credential_proxy.RULE_REPORT_NO_TASK)
+
+    def test_a_claims_only_credential_reaches_no_route(self):
+        # A claims-only credential (#5624) names no target, as a report
+        # credential does, and is no task: refused every read and write, at a
+        # profile on the allowlist whose targeted credential reads, exactly as
+        # no credential is.
+        self.set_gate("read")
+        self.assert_relayed("GET", f"{STREAM}/latest", self.request("GET", f"{STREAM}/latest", token=VALID["token"]))
+        self.store.seen.clear()
+        for method, path in READS + WRITES:
+            with self.subTest(method=method, path=path):
+                self.assert_refused(self.request(method, path, token=CLAIMS_ONLY["token"]), credential_proxy.RULE_REPORT_NO_TASK)
+        self.assertNotIn(CLAIMS_ONLY["token"], "\n".join(self.records))
 
     def test_a_broker_that_verifies_no_credentials_refuses_a_profile_caller(self):
         CredentialProxyHandler.profile_gate = None

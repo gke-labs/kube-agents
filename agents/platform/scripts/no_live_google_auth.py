@@ -1,12 +1,12 @@
 """Test support: keep a test module from reaching GCP through `google.auth`.
 
 Some collectors open a Cloud Monitoring session with `google.auth.default()`,
-the developer's application default credentials. The test requirements hold no
-Google client library, so in CI that import fails and the collector goes on
-with no session. On a machine that also has `google-auth` installed, a test
-that leaves the session unstubbed read the real credentials file, refreshed a
-token and called the Cloud Monitoring API. `install()` closes that for a whole
-test module, two ways:
+the developer's application default credentials. Where `google-auth` is not
+installed that import fails and the collector goes on with no session. Where
+it is, which now includes the test requirements (google-api-python-client
+brings it in), a test that leaves the session unstubbed read the real
+credentials file, refreshed a token and called the Cloud Monitoring API.
+`install()` closes that for a whole test module, two ways:
 
 - in the process, `import google.auth` (and every module under it) fails with
   `ModuleNotFoundError`, with the library installed or not, and the guard
@@ -135,7 +135,7 @@ class Guard:
         # lets the import reach it. A blocked name gets the stand-in also where a
         # Google package is installed: the real package would lift the block for
         # every other module under `google`. With another Google package installed
-        # and no block, which is what the test requirements give through protobuf,
+        # and no block, which is what protobuf alone gives,
         # `google` is a real namespace package and stays as it is.
         self._saved_package_entry = sys.modules.get(GOOGLE, _NO_ENTRY)
         self._stand_in_package = None

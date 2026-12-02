@@ -833,7 +833,11 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
         The release path mints Contents and Workflows write to push its tags.
         `auto-enqueue.yml` alone also mints Pull requests write, for the
         enqueue sweep above: it turns auto-merge on and off and dequeues, and
-        the script scan holds it to that. Its key is read nowhere else, so no
+        the script scan holds scripts to that merge/approve call. When
+        `SMOKE_TRIGGER_MODE` is enabled, `auto-enqueue.yml` also mints a
+        separate `smoke-trigger-token` step pinned below to
+        `permission-pull-requests: write` only, for posting `/test
+        pull-kube-agents-smoke-test`. Its key is read nowhere else, so no
         other workflow can mint the same token. `ci-health.yml` mints Issues
         write for the bots' issue repository (`KUBE_AGENTS_ISSUES_REPO`, a
         different App and key, `ISSUES_APP_PRIVATE_KEY`), scoped to that one
@@ -850,6 +854,7 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
         """
         grants = set()
         key_readers = set()
+        saw_smoke_trigger_step = False
         for path, document in _workflow_documents():
             if "MERGE_QUEUE_APP_PRIVATE_KEY" in path.read_text():
                 key_readers.add(path.name)
@@ -864,6 +869,13 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
                     }
                     # No `permission-*` input mints every permission the App holds.
                     self.assertTrue(scopes, f"{path.name} mints an App token with the App's full permission set")
+                    if path.name == "auto-enqueue.yml" and step.get("id") == "smoke-trigger-token":
+                        saw_smoke_trigger_step = True
+                        self.assertEqual(
+                            {"permission-pull-requests": "write"},
+                            scopes,
+                            "smoke-trigger-token must stay scoped to pull-requests: write only",
+                        )
                     for name, value in scopes.items():
                         if value != "read":
                             grants.add((path.name, name))
@@ -879,6 +891,7 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
         expected.add(("release-publish.yml", "permission-pull-requests"))
         self.assertEqual(expected, grants)
         self.assertEqual({"auto-enqueue.yml"}, key_readers)
+        self.assertTrue(saw_smoke_trigger_step, "auto-enqueue.yml smoke-trigger-token step missing or renamed")
 
 
 class B3TheSubstrateIsNotAgentAuthorable(unittest.TestCase):

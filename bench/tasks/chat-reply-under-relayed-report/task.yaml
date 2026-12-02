@@ -26,6 +26,12 @@
 # replies carry the planted defect's two facts, which the opening's answer
 # must not: OOMKilled and the 64Mi limit (bench/tf/fleet/fixtures.json).
 #
+# PLATFORM FRONT DOOR ONLY (requires_route: platform). On the session front
+# door the opening's delegation runs as a gateway child, and the wake hands
+# the child's result back into the session, so the session holds the
+# report's facts before either reply: the case can't isolate the attached
+# report there. chat-reply-under-planted-report covers the session door.
+#
 # Needs the inject door, which every CI lane grades through.
 id: chat-reply-under-relayed-report
 name: Two replies under a card's relayed report are answered from it
@@ -46,6 +52,7 @@ infrastructure:
 validated: false
 
 domain: chat-and-routing
+requires_route: platform
 
 # Who answers when this case flakes -- see bench/CONTRIBUTING.md.
 owner: bnaylor

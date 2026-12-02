@@ -77,6 +77,22 @@ LOADED = "loaded"
 # `fullmatch`, never `match`: `$` also matches before a trailing newline, so a
 # block scalar reading `prod\n` would pass and then match nothing.
 _FIX_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+# Risk classifier reason codes (e.g. `REPLICA_COUNT_CHANGE`, `RESOURCE_LIMIT_INCREASE`).
+_REASON_CODE_RE = re.compile(r"[A-Z][A-Z0-9_]{1,95}")
+# Prefix for risk-gated post-merge records (`kind = "risk:<primary_reason_code>"`).
+RISK_KIND_PREFIX = "risk:"
+# Placeholder kind for risk-gated proposals before broker-verified classification on merge.
+RISK_PENDING_KIND = "risk:pending"
+# Reason codes that represent non-effective changes and are excluded when earning/keying.
+_NON_EFFECTIVE_REASON_CODES = frozenset(
+    {
+        "DOCUMENTATION_ONLY",
+        "COMMENT_OR_WHITESPACE_ONLY",
+        "ALLOWLISTED_METADATA_EDIT",
+    }
+)
+# PR-wide aggregate reason prefixes deprioritized when choosing the primary reason code.
+_AGGREGATE_REASON_PREFIXES = ("BLAST_RADIUS_", "COMPOUND_CAPACITY_", "MULTI_CLUSTER_")
 # A GKE label value: lowercase letters, digits, `_` and `-`, at most 63.
 _ENV_RE = re.compile(r"[a-z0-9_-]{1,63}")
 _GLOB_PATH_RE = re.compile(r"[A-Za-z0-9._/*?-]{1,256}")
@@ -84,8 +100,55 @@ _BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
 _TOP_KEYS = frozenset({"version", "automerge", "environments"})
 _AUTOMERGE_KEYS = frozenset({"allow", "deny"})
 _ALLOW_RULE_KEYS = frozenset({"fix", "max_risk", "environments"})
-_DENY_RULE_KEYS = frozenset({"fix", "risk", "environments"})
+_DENY_RULE_KEYS = frozenset({"fix", "risk", "reason", "environments"})
 _ENV_BINDING_KEYS = frozenset({"paths", "branches"})
+
+
+def risk_reason_code(kind: Any) -> str:
+    """Return the uppercase reason code from a `risk:<REASON_CODE>` kind, or `""`."""
+    if not isinstance(kind, str) or not kind.startswith(RISK_KIND_PREFIX):
+        return ""
+    code = kind[len(RISK_KIND_PREFIX) :]
+    return code if _REASON_CODE_RE.fullmatch(code) else ""
+
+
+def is_risk_kind(kind: Any) -> bool:
+    """Return True iff `kind` is a valid `risk:<REASON_CODE>` post-merge kind."""
+    return bool(risk_reason_code(kind))
+
+
+def _all_valid_reason_codes(reasons: Any) -> list[str]:
+    """Return deduplicated valid reason codes from a classification's reasons (including non-effective codes)."""
+    if not isinstance(reasons, Sequence) or isinstance(reasons, (str, bytes)):
+        return []
+    codes: list[str] = []
+    for item in reasons:
+        if isinstance(item, str):
+            code = item
+        elif isinstance(item, Mapping):
+            code = item.get("code") if isinstance(item.get("code"), str) else ""
+        else:
+            raw = getattr(item, "code", "")
+            code = raw if isinstance(raw, str) else ""
+        if code and _REASON_CODE_RE.fullmatch(code) and code not in codes:
+            codes.append(code)
+    return codes
+
+
+def extract_earnable_reason_codes(reasons: Any) -> list[str]:
+    """Return deduplicated, valid, effective reason codes from a classification's reasons."""
+    return [c for c in _all_valid_reason_codes(reasons) if c not in _NON_EFFECTIVE_REASON_CODES]
+
+
+def primary_risk_reason_code(reason_codes: Sequence[str]) -> str:
+    """Select the primary reason code for a risk-gated PR, preferring change-level codes."""
+    valid = [c for c in reason_codes if isinstance(c, str) and _REASON_CODE_RE.fullmatch(c)]
+    if not valid:
+        return ""
+    for code in valid:
+        if not code.startswith(_AGGREGATE_REASON_PREFIXES):
+            return code
+    return valid[0]
 
 
 def is_unearned_risk_environment(env: str) -> bool:
@@ -123,6 +186,7 @@ class Rule:
     environments: tuple[str, ...] = ()
     max_risk: str = ""
     risk: str = ""
+    reason: str = ""
 
     def matches(self, fix_type: str, environment: str) -> bool:
         if not self.fix:
@@ -134,7 +198,7 @@ class Rule:
     def matches_risk_allow(self, risk_level: str, environment: str) -> bool:
         if not isinstance(risk_level, str) or not isinstance(environment, str):
             return False
-        if not self.max_risk or self.fix or self.risk:
+        if not self.max_risk or self.fix or self.risk or self.reason:
             return False
         if risk_level not in ALLOWABLE_RISK_LEVELS or self.max_risk not in ALLOWABLE_RISK_LEVELS:
             return False
@@ -147,7 +211,12 @@ class Rule:
             and environment in self.environments
         )
 
-    def matches_risk_deny(self, risk_level: str, environment: str) -> bool:
+    def matches_risk_deny(
+        self,
+        risk_level: str,
+        environment: str,
+        reason_codes: Sequence[str] = (),
+    ) -> bool:
         if not isinstance(environment, str):
             return False
         env_match = WILDCARD in self.environments or environment in self.environments
@@ -159,6 +228,10 @@ class Rule:
             return True
         if isinstance(risk_level, str) and self.risk in CONCRETE_RISK_ORDER and risk_level in CONCRETE_RISK_ORDER:
             return CONCRETE_RISK_ORDER[risk_level] >= CONCRETE_RISK_ORDER[self.risk]
+        if self.reason and reason_codes:
+            if isinstance(reason_codes, (str, bytes)):
+                return isinstance(reason_codes, str) and reason_codes == self.reason
+            return any(isinstance(code, str) and code == self.reason for code in reason_codes)
         return False
 
     def to_summary_dict(self) -> dict[str, Any]:
@@ -169,6 +242,8 @@ class Rule:
             out["max_risk"] = self.max_risk
         if self.risk:
             out["risk"] = self.risk
+        if self.reason:
+            out["reason"] = self.reason
         out["environments"] = list(self.environments)
         return out
 
@@ -259,12 +334,13 @@ def _parse_rule(raw: Any, where: str, *, wildcard_ok: bool, warnings: list[str])
     has_fix = "fix" in data
     has_max_risk = "max_risk" in data
     has_risk = "risk" in data
-    selectors = int(has_fix) + int(has_max_risk) + int(has_risk)
+    has_reason = "reason" in data
+    selectors = int(has_fix) + int(has_max_risk) + int(has_risk) + int(has_reason)
     if selectors == 0:
-        expected_key = "`fix` or `risk`" if wildcard_ok else "`fix` or `max_risk`"
+        expected_key = "`fix`, `risk`, or `reason`" if wildcard_ok else "`fix` or `max_risk`"
         raise RulesError(f"{where}: missing {expected_key}")
     if selectors > 1:
-        raise RulesError(f"{where}: specify only one of `fix` or risk selector, not both")
+        raise RulesError(f"{where}: specify only one of `fix`, `risk`, `max_risk`, or `reason`, not multiple")
 
     if has_fix:
         fix = data["fix"]
@@ -291,6 +367,12 @@ def _parse_rule(raw: Any, where: str, *, wildcard_ok: bool, warnings: list[str])
                     f"(such as `dev`, `test`, `qa`, `sandbox`), not `{env}`"
                 )
         return Rule(max_risk=max_risk, environments=tuple(envs))
+
+    if has_reason:
+        reason = data["reason"]
+        if not isinstance(reason, str) or not _REASON_CODE_RE.fullmatch(reason):
+            raise RulesError(f"{where}.reason: expected an uppercase reason code such as `REPLICA_COUNT_CHANGE`")
+        return Rule(reason=reason, environments=tuple(envs))
 
     risk = data["risk"]
     deny_risk_levels = tuple(CONCRETE_RISK_ORDER)
@@ -586,13 +668,15 @@ def decide_risk(
     supported: bool = True,
     install_max_risk: str | None = None,
     classification: Mapping[str, Any] | None = None,
+    reason_codes: Sequence[str] | None = None,
 ) -> Decision:
     """Whether rules + safety gates allow a PR at `risk_level` in `environment` to auto-merge.
 
     When `classification` is provided (from live broker/git classification), all 4 axes plus
-    `supported` and `effective_changes` are read directly from it with fail-closed defaults so
-    an untrusted `risk:*` label or partial payload can never authorize auto-merge.
+    `supported`, `effective_changes`, and `reasons` are read directly from it with fail-closed
+    defaults so an untrusted `risk:*` label or partial payload can never authorize auto-merge.
     """
+    collected_codes: list[str] = []
     if classification is not None:
         if not isinstance(classification, Mapping):
             return Decision(False, "invalid classification payload; nothing merges unattended")
@@ -604,6 +688,18 @@ def decide_risk(
         revertability = raw_revert if isinstance(raw_revert, str) and raw_revert else "unknown"
         effective_changes = classification.get("effective_changes") is True
         supported = classification.get("supported") is True
+        for code in _all_valid_reason_codes(classification.get("reasons")):
+            if code not in collected_codes:
+                collected_codes.append(code)
+    if reason_codes is not None:
+        if isinstance(reason_codes, str):
+            if reason_codes and reason_codes not in collected_codes:
+                collected_codes.append(reason_codes)
+        elif not isinstance(reason_codes, bytes):
+            for code in reason_codes:
+                if isinstance(code, str) and code and code not in collected_codes:
+                    collected_codes.append(code)
+    effective_reason_codes = tuple(collected_codes)
 
     if rules.status == SWITCH_OFF:
         return Decision(False, "KUBEAGENTS_AUTOMERGE is off; the rules file was not read")
@@ -645,7 +741,7 @@ def decide_risk(
             f"risk-based auto-merge (`max_risk`) is restricted to dev/test environments, not `{environment}`",
         )
     for index, rule in enumerate(rules.deny):
-        if rule.matches_risk_deny(risk_level, environment):
+        if rule.matches_risk_deny(risk_level, environment, effective_reason_codes):
             return Decision(False, f"denied by automerge.deny[{index}]")
     for index, rule in enumerate(rules.allow):
         if rule.matches_risk_allow(risk_level, environment):
@@ -664,12 +760,17 @@ def with_deny(text: str, fix_type: str, environment: str, note: str = "") -> str
     add to, and checks its own output: the result must parse, with exactly
     this rule added.
     """
-    return _with_rule(text, "deny", fix_type, environment, note)
+    return _with_rule(text, "deny", "fix", fix_type, environment, note)
+
+
+def with_deny_reason(text: str, reason_code: str, environment: str, note: str = "") -> str:
+    """The file's text with one more deny rule for risk `reason_code` in `environment`."""
+    return _with_rule(text, "deny", "reason", reason_code, environment, note)
 
 
 def with_allow(text: str, fix_type: str, environment: str, note: str = "") -> str:
     """`with_deny`, for an allow rule; `automerge` is created too when absent."""
-    return _with_rule(text, "allow", fix_type, environment, note)
+    return _with_rule(text, "allow", "fix", fix_type, environment, note)
 
 
 def new_file(fix_type: str, environment: str) -> str:
@@ -683,26 +784,33 @@ def new_file(fix_type: str, environment: str) -> str:
     return with_allow(text, fix_type, environment)
 
 
-def _with_rule(text: str, section: str, fix_type: str, environment: str, note: str) -> str:
+def _with_rule(
+    text: str,
+    section: str,
+    selector_key: str,
+    selector_value: str,
+    environment: str,
+    note: str,
+) -> str:
     import yaml
 
     before = parse(text)
     if before.status != LOADED:
         raise RulesError(f"{RULES_FILE} does not parse; not edited")
-    fix_q, env_q = json.dumps(fix_type), json.dumps(environment)
+    val_q, env_q = json.dumps(selector_value), json.dumps(environment)
     root = yaml.compose(text, Loader=yaml.SafeLoader)
     automerge_key = next((k for k, v in root.value if k.value == "automerge"), None)
     automerge = next((v for k, v in root.value if k.value == "automerge"), None)
     entries = automerge.value if isinstance(automerge, yaml.MappingNode) else []
     rules = next((v for k, v in entries if k.value == section), None)
     rules_key = next((k for k, v in entries if k.value == section), None)
-    flow_item = f"{{fix: {fix_q}, environments: [{env_q}]}}"
+    flow_item = f"{{{selector_key}: {val_q}, environments: [{env_q}]}}"
     nl = "\r\n" if "\r\n" in text else "\n"
     comment = f"# {' '.join(note.split())}" if note else ""
 
     def block_item(pad: str) -> str:
         head = f"{pad}{comment}{nl}" if comment else ""
-        return f"{head}{pad}- fix: {fix_q}{nl}{pad}  environments: [{env_q}]{nl}"
+        return f"{head}{pad}- {selector_key}: {val_q}{nl}{pad}  environments: [{env_q}]{nl}"
 
     if automerge_key is None:
         if root.flow_style:
@@ -739,10 +847,10 @@ def _with_rule(text: str, section: str, fix_type: str, environment: str, note: s
     # marks, so a position found from it can land inside another list.
     what = "an allow" if section == "allow" else "a deny"
     try:
-        # The rule on its own: a bad fix type or environment says so, while a
+        # The rule on its own: a bad selector or environment says so, while a
         # splice that does not re-parse is a layout this cannot add to.
         added = _parse_rule(
-            {"fix": fix_type, "environments": [environment]},
+            {selector_key: selector_value, "environments": [environment]},
             f"automerge.{section}",
             wildcard_ok=section == "deny",
             warnings=[],
@@ -755,9 +863,11 @@ def _with_rule(text: str, section: str, fix_type: str, environment: str, note: s
         expected = (before.allow, before.deny + (added,))
     if edited.status != LOADED or (edited.allow, edited.deny) != expected or edited.environments != before.environments:
         raise RulesError(f"could not add {what} rule to this layout of {RULES_FILE}")
-    if section == "allow" and not decide(edited, fix_type, environment).allowed:
+    if section == "allow" and selector_key == "fix" and not decide(edited, selector_value, environment).allowed:
         # A deny already covers it, so the edit would allow nothing.
-        raise RulesError(f"{RULES_FILE} already denies {fix_type} in {environment}; an allow rule would change nothing")
+        raise RulesError(
+            f"{RULES_FILE} already denies {selector_value} in {environment}; an allow rule would change nothing"
+        )
     return out
 
 
@@ -806,6 +916,12 @@ def main(argv: list[str] | None = None) -> int:
         help="PR revertability axis when evaluating --risk (default: easy)",
     )
     parser.add_argument("--environment", default="", help="and this environment")
+    parser.add_argument(
+        "--reason",
+        action="append",
+        default=[],
+        help="risk classifier reason code when evaluating --risk (repeatable)",
+    )
     args = parser.parse_args(argv)
     rules = read_rules(args.tree)
     out: dict[str, Any] = {
@@ -830,6 +946,7 @@ def main(argv: list[str] | None = None) -> int:
             disruptiveness=args.disruptiveness,
             revertability=args.revertability,
             install_max_risk=install_max_risk_ceiling(),
+            reason_codes=args.reason or None,
         )
         out["decision"] = {"allowed": decision.allowed, "reason": decision.reason}
     print(json.dumps(out, indent=2))

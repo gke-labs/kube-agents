@@ -50,10 +50,11 @@ jobs:
       - name: Generated tables are current
         run: make docs-check-generated
 
-      # Relative links, and design-doc paths cited from code, must resolve,
-      # and every tracked document must be reachable from where a reader
-      # starts. Catches paths broken by moved files, citations of unmerged
-      # docs, and a page nothing links.
+      # Relative links, site routes, published site URLs, and design-doc
+      # paths cited from code must resolve, and every tracked document must be
+      # reachable from where a reader starts. Catches paths broken by moved
+      # files, broken site routes or anchors, citations of unmerged docs, and
+      # a page nothing links.
       - name: Links and cited design docs resolve
         run: make docs-check-links
 

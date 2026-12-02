@@ -323,6 +323,7 @@ _FRONT_DOOR_NON_ACTION_TOOLS = frozenset({
     inject.EVENT_ENTRY_TASK,
     inject.EVENT_ENTRY_STATUS,
     inject.EVENT_ENTRY_ACTIVITY,
+    inject.ROUTE_ENTRY,
     worker_trajectory.GAP_ENTRY,
     worker_trajectory.NO_WORKER_CALLS_ENTRY,
 })
@@ -3788,13 +3789,19 @@ def _inject_result(exchange: inject.Exchange, identity: dict[str, Any]) -> Agent
     fold = exchange.fold
     return AgentResult(
         output=fold.deliverable,
-        trajectory=list(fold.trajectory),
+        # The door's front door, when it reported one, as an entry the
+        # scorer reads (inject.ROUTE_ENTRY): the record keeps no metadata.
+        trajectory=list(fold.trajectory)
+        + ([{"name": inject.ROUTE_ENTRY, "args": {"route": fold.route}, "status": "completed"}] if fold.route else []),
         tokens=_inject_tokens(fold.usage, fold.child_usage, fold.usage_partial),
         errors=[],
         metadata={
             "transport": TRANSPORT_INJECT,
             "child_addressees": None if fold.child_addressees is None else list(fold.child_addressees),
             "child_count": fold.child_count,
+            # The chat message the answer was laid out with, {} for none
+            # (inject_transport.Fold.answer_chat), for reply_chat.
+            "answer_chat": fold.answer_chat,
             # The door's front door and the session pod that ran this task
             # (inject_transport.PROBE_SESSION_POD_KEY, #7653): "session_pod"
             # is present only when the door reported it, its value the pod's
@@ -4165,6 +4172,7 @@ class KubeAgentsHarness(AgentHarness):
             worker_runs=worker_trajectory.runs(result.metadata.get("worker_trajectory")),
             child_addressees=result.metadata.get("child_addressees"),
             child_count=result.metadata.get("child_count"),
+            answer_chat=result.metadata.get("answer_chat"),
         )
         _write_chat_shape(result)
         return result

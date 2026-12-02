@@ -83,7 +83,8 @@ func grantOf(t *testing.T, r *rig, env *lib.Envelope) capability.Entry {
 // dispatcher's reader takes from its authority block are want, its grant
 // binds exactly want, and the verifier's own check (PermitsProfile) permits
 // the run with the claims the block carries, against the grant the gateway
-// minted, and refuses it with none when want names any.
+// minted, checked, and with none when want names any permits it only
+// unchecked (the verifier's downgrade), so nothing mints the claims.
 func assertClaims(t *testing.T, r *rig, env *lib.Envelope, want capability.RunClaims) {
 	t.Helper()
 	claimed, err := capability.RunClaimsFromAuthority(env.Authority)
@@ -97,12 +98,12 @@ func assertClaims(t *testing.T, r *rig, env *lib.Envelope, want capability.RunCl
 	if !runClaimsEqual(capability.RunClaims{Requester: entry.Requester, Interactive: entry.Interactive, ScheduledRun: entry.ScheduledRun}, want) {
 		t.Fatalf("grant claims requester %+v interactive %v, want %+v", entry.Requester, entry.Interactive, want)
 	}
-	if err := capability.PermitsProfile(entry, entry.Profile, entry.Tier, entry.Scope, nil, claimed); err != nil {
-		t.Fatalf("the verifier refuses the block's claims against the gateway's grant: %v", err)
+	if checked, err := capability.PermitsProfile(entry, entry.Profile, entry.Tier, entry.Scope, nil, claimed); err != nil || !checked {
+		t.Fatalf("the verifier refuses the block's claims against the gateway's grant, or leaves them unchecked: checked %v, err %v", checked, err)
 	}
 	if want.Requester != nil || want.Interactive {
-		if err := capability.PermitsProfile(entry, entry.Profile, entry.Tier, entry.Scope, nil, capability.RunClaims{}); err == nil {
-			t.Fatal("the grant permits a run claiming none of the claims it binds")
+		if checked, err := capability.PermitsProfile(entry, entry.Profile, entry.Tier, entry.Scope, nil, capability.RunClaims{}); err != nil || checked {
+			t.Fatalf("a run claiming none of the claims the grant binds: checked %v, err %v; want permitted unchecked", checked, err)
 		}
 	}
 }
@@ -331,8 +332,9 @@ func TestRunClaimsFor_EachRule(t *testing.T) {
 		{"no subject", true, func(ts *taskStart) { ts.Requester.Subject = "" }, none},
 		{"a subject not in the pseudonym's shape", true, func(ts *taskStart) { ts.Requester.Subject = strings.ToUpper(rigRequester.Subject) }, none},
 		{"no backend", true, func(ts *taskStart) { ts.Requester.Backend = "" }, none},
-		// The A2A doors' callers are agents and the console's users share
-		// one author: neither mints, whatever the subject.
+		// The A2A doors' callers reach the door through a program and are
+		// held to a rule of their own (doorUnlisted), and the console's
+		// users share one author: neither mints, whatever the subject.
 		{"the A2A door", true, func(ts *taskStart) { ts.Requester.Backend = a2aBackend }, none},
 		{"the Google A2A door", true, func(ts *taskStart) { ts.Requester.Backend = a2aGoogleBackend }, none},
 		{"the Entra A2A door", true, func(ts *taskStart) { ts.Requester.Backend = a2aEntraBackend }, none},
@@ -390,10 +392,14 @@ func TestRunClaims_ACarriedBlockClaimIsReplaced(t *testing.T) {
 	assertClaims(t, r, env, capability.RunClaims{})
 }
 
-// The mint is off unless A2A_MINT_RUN_CLAIMS is "true", and nothing else.
+// The mint is off unless A2A_MINT_RUN_CLAIMS is exactly "true": no other
+// spelling, case or padding turns it on.
 func TestFromEnvMintRunClaimsIsOffByDefault(t *testing.T) {
 	setBaseEnv(t)
-	for value, want := range map[string]bool{"": false, "false": false, "yes": false, "1": false, "true": true} {
+	for value, want := range map[string]bool{
+		"": false, "false": false, "yes": false, "1": false, "TRUE": false, "True": false, " true": false, "true ": false,
+		"true": true,
+	} {
 		t.Setenv(EnvMintRunClaims, value)
 		cfg, err := FromEnv()
 		if err != nil || cfg.MintRunClaims != want {

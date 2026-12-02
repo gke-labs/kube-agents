@@ -316,6 +316,59 @@ class TeamsEndpointsSeamTest(unittest.TestCase):
                 self.assertEqual(status, 400, payload)
             opened.assert_not_called()
 
+    def test_reading_a_conversations_members_answers_ids_only(self):
+        """The route relays one page of a conversation's members as a GET the
+        relay writes the query of, and answers member ids and a ``more`` flag."""
+        from credential_proxy import _TEAMS_OPENER
+
+        self.relay._token = "cached-bot-token"
+        self.relay._token_expires_at = 9999999999.0
+        person = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        upstream = mock.MagicMock()
+        upstream.read.return_value = json.dumps(
+            {
+                "continuationToken": "page-2-token",
+                "members": [
+                    {"id": "29:1aBc", "aadObjectId": person, "name": "Ada Lovelace", "email": "ada@example.com"}
+                ],
+            }
+        ).encode("utf-8")
+        upstream.__enter__.return_value = upstream
+        with mock.patch.object(_TEAMS_OPENER, "open", return_value=upstream) as opened:
+            status, body = self._call(
+                "/v1/chat/teams/api",
+                {
+                    "serviceUrl": "https://smba.trafficmanager.net/teams/",
+                    "endpoint": "v3/conversations/19:abc@thread.tacv2/pagedmembers",
+                    "method": "GET",
+                },
+                method="POST",
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(
+                body, {"response": {"members": [{"id": "29:1aBc", "aadObjectId": person}], "more": True}}
+            )
+            request = opened.call_args.args[0]
+            self.assertEqual(request.get_method(), "GET")
+            self.assertEqual(
+                request.full_url,
+                "https://smba.trafficmanager.net/teams/v3/conversations/19:abc@thread.tacv2/pagedmembers?pageSize=100",
+            )
+            self.assertIsNone(request.data)
+            opened.reset_mock()
+            status, _ = self._call(
+                "/v1/chat/teams/api",
+                {
+                    "serviceUrl": "https://smba.trafficmanager.net/teams/",
+                    "endpoint": "v3/conversations/19:abc@thread.tacv2/pagedmembers",
+                    "method": "GET",
+                    "payload": {"continuationToken": "page-2-token"},
+                },
+                method="POST",
+            )
+            self.assertEqual(status, 400)
+            opened.assert_not_called()
+
     def test_microsoft_rejection_reaches_the_caller_as_a_teams_field(self):
         """A Bot Framework 403 goes through ``_open_url``'s conversion: the
         route answers 502 with Microsoft's code in a ``teams`` object."""

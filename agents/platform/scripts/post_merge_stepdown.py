@@ -171,27 +171,39 @@ def _revert_writer(fix: dict, number: int, diff: str) -> Callable[[Path, Any, st
 
 
 def _step_down_writer(kind: str, environment: str, fix_url: str) -> Callable[[Path, Any, str, str], None]:
+    reason_code = automation_rules.risk_reason_code(kind)
+
     def write(tree: Path, vcs_client: Any, repo: str, branch: str) -> None:
         path = tree / automation_rules.RULES_FILE
         rules = automation_rules.load(tree)
         if rules.status != automation_rules.LOADED:
             raise StepDownError(f"{automation_rules.RULES_FILE} is absent or refused on the base branch")
-        if any(rule.matches(kind, environment) for rule in rules.deny):
+        if reason_code:
+            if any(rule.matches_risk_deny("", environment, (reason_code,)) for rule in rules.deny):
+                raise StepDownError(f"it already denies `{reason_code}` changes in {environment}")
+        elif any(rule.matches(kind, environment) for rule in rules.deny):
             # Nothing is published: a second failed fix of the kind opens no duplicate rule.
             raise StepDownError(f"it already denies {kind} fixes in {environment}")
         # `newline=""` both ways: a CRLF file comes back CRLF, not rewritten whole.
         with path.open(encoding="utf-8", newline="") as handle:
             text = handle.read()
+        note = f"Added by kube-agents: {fix_url} was still broken after merge."
         try:
-            edited = automation_rules.with_deny(
-                text, kind, environment, f"Added by kube-agents: {fix_url} was still broken after merge."
-            )
+            if reason_code:
+                edited = automation_rules.with_deny_reason(text, reason_code, environment, note)
+            else:
+                edited = automation_rules.with_deny(text, kind, environment, note)
         except automation_rules.RulesError as exc:
             raise StepDownError(str(exc)) from exc
         with path.open("w", encoding="utf-8", newline="") as handle:
             handle.write(edited)
+        subject = (
+            f"chore(kube-agents): stop auto-merging {reason_code} changes in {environment}"
+            if reason_code
+            else f"chore(kube-agents): stop auto-merging {kind} fixes in {environment}"
+        )
         vcs_client.commit(
-            f"chore(kube-agents): stop auto-merging {kind} fixes in {environment}",
+            subject,
             paths=[automation_rules.RULES_FILE],
             spec=repo,
             key=branch,
@@ -266,6 +278,7 @@ def step_down(
     except Exception as exc:  # noqa: BLE001 -- one failure must not stop the other pull request
         errors.append(f"revert: {exc}")
 
+    reason_code = automation_rules.risk_reason_code(kind)
     step_down_branch = STEP_DOWN_BRANCH.format(number=number)
     try:
         if automerge != "on":
@@ -274,13 +287,26 @@ def step_down(
         if existing:
             result["stepDown"] = existing.get("url")
         else:
+            if reason_code:
+                pr_title = f"Stop auto-merging {reason_code} changes in {environment}"
+                pr_body = (
+                    f"{fix_url} merged without a human review and was still broken after merge, so "
+                    f"this adds a deny rule for reason `{reason_code}` in `{environment}` to "
+                    f"`{automation_rules.RULES_FILE}`. Until it merges, changes with this reason code "
+                    "can still merge on their own. Remove the rule later to allow them again."
+                )
+            else:
+                pr_title = f"Stop auto-merging {kind} fixes in {environment}"
+                pr_body = (
+                    f"{fix_url} merged without a human review and was still broken after merge, so "
+                    f"this adds a deny rule for `{kind}` in `{environment}` to "
+                    f"`{automation_rules.RULES_FILE}`. Until it merges, fixes of this kind can still "
+                    "merge on their own. Remove the rule later to allow them again."
+                )
             result["stepDown"] = open_proposal(
                 forge, repo, step_down_branch, base,
-                f"Stop auto-merging {kind} fixes in {environment}",
-                f"{fix_url} merged without a human review and was still broken after merge, so "
-                f"this adds a deny rule for `{kind}` in `{environment}` to "
-                f"`{automation_rules.RULES_FILE}`. Until it merges, fixes of this kind can still "
-                "merge on their own. Remove the rule later to allow them again.",
+                pr_title,
+                pr_body,
                 _step_down_writer(kind, environment, fix_url),
             )
     except StepDownError as exc:
@@ -298,7 +324,8 @@ def step_down(
     if result.get("revert"):
         opened.append(f"a revert ({result['revert']})")
     if result.get("stepDown"):
-        opened.append(f"a pull request to stop auto-merging {kind} fixes in {environment} ({result['stepDown']})")
+        target_desc = f"{reason_code} changes" if reason_code else f"{kind} fixes"
+        opened.append(f"a pull request to stop auto-merging {target_desc} in {environment} ({result['stepDown']})")
     line = f"Still broken after merge, so I opened {' and '.join(opened)}." if opened else "Still broken after merge."
     if "revert" in refused:
         line += f" I did not open a revert: {refused['revert']}."

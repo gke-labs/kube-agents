@@ -125,18 +125,19 @@ LABEL_FIELDS: tuple[str, ...] = ("labels", "labelsAdd", "labelsRemove", "exclude
 # COLLABORATION_VERBS because only a library caller runs them.
 BROKER_VERBS: tuple[str, ...] = (
     "capabilities", "clone", "snapshot", "publish", "identity", "branch-view", "branch-delete",
-    "proposal-claim", "revision-contains", "proposal-practice-label", "proposal-classify-risk",
-    "proposal-risk-label", "proposal-reviews", "proposal-closer",
+    "branch-protection", "proposal-claim", "revision-contains", "proposal-practice-label",
+    "proposal-classify-risk", "proposal-risk-label", "proposal-reviews", "proposal-closer",
 )
 # Served to library callers only (`vcs_client.snapshot`, the `pr_opened` hook's
 # claim, the post-merge check's ancestry and change-request reads, the fleet
 # audit's auto-merge label, deterministic PR risk classification and labelling,
-# the proposal sweep's closer check), so `capabilities` does not advertise them: no
-# `vcs.py` command runs them, and an advertised verb sends the agent to a
-# command that does not exist.
+# the proposal sweep's closer check, and the autonomy dial's branch protection
+# check), so `capabilities` does not advertise them: no `vcs.py` command runs
+# them, and an advertised verb sends the agent to a command that does not exist.
 LIBRARY_VERBS: frozenset[str] = frozenset(
     {
         "snapshot",
+        "branch-protection",
         "proposal-claim",
         "revision-contains",
         "proposal-practice-label",
@@ -635,6 +636,10 @@ class Forge:
     def commit_status_set(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         """Record a broker-owned commit status on `payload["revision"]`."""
         return self._unsupported("commit-status-set")
+
+    def branch_protection(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """Read branch protection, rulesets, and repository auto-merge setting for `payload["branch"]`."""
+        return self._unsupported("branch-protection")
 
 
 class StubForge(Forge):

@@ -115,8 +115,8 @@ class _Broker:
     Each token :meth:`mint` hands out is accepted once, for the url it was minted for.
     """
 
-    def __init__(self, title=TITLE, fail=None, refuse=None):
-        self.title, self.fail, self.refuse = title, fail, refuse
+    def __init__(self, title=TITLE, fail=None, refuse=None, state=None):
+        self.title, self.fail, self.refuse, self.state = title, fail, refuse, state
         self.live = {}
         self.asked = []
         self.timeouts = []
@@ -143,7 +143,10 @@ class _Broker:
                 raise _Refusal(test.refuse)
             if url is None or url != payload.get("url"):
                 raise _Refusal("CLAIM_UNKNOWN")
-            return {"url": url, "number": int(url.rsplit("/", 1)[-1]), "title": test.title}
+            answer = {"url": url, "number": int(url.rsplit("/", 1)[-1]), "title": test.title}
+            if test.state is not None:
+                answer["state"] = test.state
+            return answer
 
         forge.call = call
         return forge
@@ -233,13 +236,37 @@ class PrOpenedTest(unittest.TestCase):
     def test_a_proposal_with_no_known_finding_is_not_recorded_for_the_post_merge_check(self):
         with mock.patch.object(plugin, "post_merge_check_on", return_value=True), \
                 mock.patch.object(plugin, "card_thread", return_value=plugin.NO_THREAD):
-            for target in (None, dict(TARGET, finding_id="no-hpa.prod.shop.Deployment/checkout"),
+            for target in (dict(TARGET, finding_id="no-hpa.prod.shop.Deployment/checkout"),
                            dict(TARGET, object=""), {"finding_id": "no-pdb.x"}):
                 with self.subTest(target=target):
                     self.ledger.clear()
                     broker = _Broker()
                     self.run_hook(broker.line(target=target), _Kanban(), broker=broker)
                     self.assertEqual([path for path, _ in self.ledger], ["/v1/proposals/opened"])
+
+    def test_non_recipe_proposal_records_track_risk_when_post_merge_check_enabled(self):
+        # KUBEAGENTS_AUTOMERGE_MAX_RISK is stripped in the agent pod by the operator;
+        # risk tracking must activate from KUBEAGENTS_POST_MERGE_CHECK alone.
+        with mock.patch.object(plugin, "post_merge_check_on", return_value=True), \
+                mock.patch.object(plugin, "card_thread", return_value=plugin.NO_THREAD), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KUBEAGENTS_AUTOMERGE_MAX_RISK", None)
+            self.ledger.clear()
+            broker = _Broker()
+            self.run_hook(broker.line(target=None), _Kanban(), broker=broker)
+        self.assertEqual([path for path, _ in self.ledger], ["/v1/proposals/opened", "/v1/post-merge/records"])
+        pm_payload = self.ledger[1][1]
+        self.assertTrue(pm_payload.get("track_risk"))
+        self.assertNotIn("finding_id", pm_payload)
+        self.assertNotIn("risk_level", pm_payload)
+
+    def test_non_recipe_proposal_not_recorded_when_post_merge_check_off(self):
+        with mock.patch.object(plugin, "post_merge_check_on", return_value=False), \
+                mock.patch.object(plugin, "card_thread", return_value=plugin.NO_THREAD):
+            self.ledger.clear()
+            broker = _Broker()
+            self.run_hook(broker.line(target=None), _Kanban(), broker=broker)
+        self.assertEqual([path for path, _ in self.ledger], ["/v1/proposals/opened"])
 
     def test_no_post_merge_record_when_the_claim_left_too_little_time(self):
         with mock.patch.object(plugin, "post_merge_check_on", return_value=True), \
@@ -306,6 +333,24 @@ class PrOpenedTest(unittest.TestCase):
         self.assertEqual(out, stdout)
         self.assertEqual(kanban.events, [(TASK, "pr_opened", {"url": URL, "number": 99, "title": TITLE}, 7)])
         self.assertEqual([payload["url"] for _, payload in self.ledger], [URL])
+
+    def test_a_claimed_state_is_carried_onto_the_pr_opened_event(self):
+        for state in ("open", "merged"):
+            with self.subTest(state=state):
+                kanban, broker = _Kanban(), _Broker(state=state)
+                self.run_hook(broker.line(), kanban, broker=broker)
+                self.assertEqual(
+                    kanban.events,
+                    [(TASK, "pr_opened", {"url": URL, "number": 99, "title": TITLE, "state": state}, 7)],
+                )
+        for bad_state in ("", "   ", 123):
+            with self.subTest(bad_state=bad_state):
+                kanban, broker = _Kanban(), _Broker(state=bad_state)
+                self.run_hook(broker.line(), kanban, broker=broker)
+                self.assertEqual(
+                    kanban.events,
+                    [(TASK, "pr_opened", {"url": URL, "number": 99, "title": TITLE}, 7)],
+                )
 
     def test_records_past_the_cap_lose_their_token_unclaimed(self):
         cap = plugin.RECORDS_CHECKED_MAX
