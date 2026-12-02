@@ -2789,9 +2789,11 @@ func promptFromOrigin(origin *lib.Envelope) string {
 //
 // The gateway attaches a session-routed thread's report to every opening
 // turn there, and a reused pod's harness resumes the session that already
-// holds the report it framed before: one in framed (the reports framed into
-// the session this run resumes) is not framed again, and the turn runs on
-// the person's words. A fresh pod has none, so its first turn frames it.
+// holds the report it framed before: the one framed there last (framed: the
+// reports framed into the session this run resumes) is not framed again, and
+// the turn runs on the person's words. A reply under an earlier report, after
+// another was framed, is framed again, so the model knows which report it
+// answers. A fresh pod has none, so its first turn frames it.
 func (a *adapter) withPushedReport(origin *lib.Envelope, prompt string, framed *framedReports) string {
 	var m lib.Message
 	if err := json.Unmarshal(origin.Payload, &m); err != nil {
@@ -2806,7 +2808,7 @@ func (a *adapter) withPushedReport(origin *lib.Envelope, prompt string, framed *
 		return prompt
 	}
 	key := framedReportKey(report)
-	if framed.has(key) {
+	if framed.latest(key) {
 		a.log.Debug("pushed report already in the resumed session; not framed again",
 			"task", a.taskID, "reportTask", report.TaskID, "bytes", len(report.Text))
 		return prompt

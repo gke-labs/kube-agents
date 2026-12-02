@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -282,7 +283,7 @@ func TestPushedReport_AReusedPodFramesAReportOnce(t *testing.T) {
 		1: lib.FrameReport("np-quartz-7 is at 92%", "and the other pool?"),
 		2: "and after that?",
 		3: lib.FrameReport("np-quartz-8 is at 97%", "what changed?"),
-		4: "back to the first?",
+		4: lib.FrameReport("np-quartz-7 is at 92%", "back to the first?"),
 	}
 	for n := 1; n <= 4; n++ {
 		if got := promptOfRun(t, dir, n); got != want[n] {
@@ -311,13 +312,12 @@ func TestPushedReport_AReusedPodFramesAReportOnce(t *testing.T) {
 	waitOutcome(t, done2, 30*time.Second)
 }
 
-// A run whose harness never reported a session leaves its report unnoted:
-// the session a later run resumes never read it. The same text under
-// another task is another report. The set keeps framedReportsMax, the
-// oldest forgotten first.
+// The same text under another task is another report. Only the report
+// framed last counts as latest, and framing an earlier one again makes it
+// latest. The set keeps framedReportsMax, the oldest forgotten first.
 func TestPushedReport_FramedReportsKeysAndBound(t *testing.T) {
 	var none *framedReports
-	if none.has(framedReportKey(lib.PushedReport{Text: "r"})) {
+	if none.latest(framedReportKey(lib.PushedReport{Text: "r"})) {
 		t.Fatal("a nil set holds a report")
 	}
 	none.add("k") // a nil set takes nothing, and does not panic
@@ -342,8 +342,16 @@ func TestPushedReport_FramedReportsKeysAndBound(t *testing.T) {
 		t.Fatalf("set holds %d, want %d", len(f.keys), framedReportsMax)
 	}
 	for i, k := range keys {
-		if want := i >= 3; f.has(k) != want {
-			t.Errorf("report %d held=%v, want %v", i, f.has(k), want)
+		if want := i >= 3; slices.Contains(f.keys, k) != want {
+			t.Errorf("report %d held=%v, want %v", i, slices.Contains(f.keys, k), want)
 		}
+	}
+	last := keys[len(keys)-1]
+	if !f.latest(last) || f.latest(keys[3]) {
+		t.Fatal("latest is not the report framed last")
+	}
+	f.add(keys[3]) // framed again: now the latest, still one entry
+	if !f.latest(keys[3]) || f.latest(last) || len(f.keys) != framedReportsMax {
+		t.Fatalf("an earlier report framed again is not the latest alone: %d held", len(f.keys))
 	}
 }

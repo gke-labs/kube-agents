@@ -544,18 +544,20 @@ func framedReportKey(r lib.PushedReport) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// has reports whether key was framed into the session. A nil set holds
-// nothing.
-func (f *framedReports) has(key string) bool {
-	return f != nil && key != "" && slices.Contains(f.keys, key)
+// latest reports whether key is the report framed into the session last.
+// A reply under an earlier report, after another was framed, carries no
+// marker of which report it answers, so only the latest goes unframed.
+func (f *framedReports) latest(key string) bool {
+	return f != nil && key != "" && len(f.keys) > 0 && f.keys[len(f.keys)-1] == key
 }
 
-// add notes key as framed into the session, forgetting the oldest past
-// framedReportsMax. An empty key is nothing framed.
+// add notes key as the report framed into the session last, forgetting the
+// oldest past framedReportsMax. An empty key is nothing framed.
 func (f *framedReports) add(key string) {
-	if f == nil || key == "" || f.has(key) {
+	if f == nil || key == "" {
 		return
 	}
+	f.keys = slices.DeleteFunc(f.keys, func(k string) bool { return k == key })
 	f.keys = append(f.keys, key)
 	if len(f.keys) > framedReportsMax {
 		f.keys = f.keys[len(f.keys)-framedReportsMax:]
