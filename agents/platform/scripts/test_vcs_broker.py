@@ -2473,7 +2473,8 @@ class CollaborationTest(unittest.TestCase):
         broker, recorder = self.broker(self.CLAIM_STATUS, self._claim_node())
         answer = broker.proposal_claim(dict(self.CLAIM))
         self.assertEqual(
-            {"url": "https://github.com/acme/infra/pull/7", "number": 7, "title": "Bump replicas"}, answer
+            {"url": "https://github.com/acme/infra/pull/7", "number": 7, "title": "Bump replicas", "state": "open"},
+            answer,
         )
         self.assertEqual(recorder.calls[0][1:3], ["auth", "status"])
         self.assertEqual(recorder.path, "repos/acme/infra/pulls/7")
@@ -2488,7 +2489,8 @@ class CollaborationTest(unittest.TestCase):
         broker, _ = self.broker(self.CLAIM_STATUS, self._claim_node(state="closed", merged_at=merged))
         answer = broker.proposal_claim(dict(self.CLAIM))
         self.assertEqual(
-            {"url": "https://github.com/acme/infra/pull/7", "number": 7, "title": "Bump replicas"}, answer
+            {"url": "https://github.com/acme/infra/pull/7", "number": 7, "title": "Bump replicas", "state": "merged"},
+            answer,
         )
 
     def test_write_mode_reads_the_two_tier_values_and_fails_closed(self):

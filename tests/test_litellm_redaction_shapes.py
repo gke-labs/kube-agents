@@ -2,8 +2,8 @@
 
 `tests/conformance/fixtures/credential-shapes.json` is the one list of
 credential shapes and must-keep text. Conformance C1 holds the credential
-broker's tool-output redactor to it (no test holds the answer scrubber to it
-yet: #7610). This holds the LiteLLM
+broker's tool-output redactor to it, and the answer scrubber
+(a2a/lib/answerscrub) is held to its answer cases. This holds the LiteLLM
 pre-call hook (`charts/kube-agents/files/litellm_redaction_callback.py`) to
 the same list, at these positions where a tool's output reaches the model:
 

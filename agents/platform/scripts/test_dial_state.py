@@ -87,6 +87,7 @@ class DialCase(unittest.TestCase):
             (mock.patch.object(dial_state, "managed_repos", lambda: [REPO]), None),
             (mock.patch.object(dial_state, "report_level", lambda level: self.reported.append(level) or True), None),
             (mock.patch.object(dial_state, "refresh_pending_async", lambda state: None), None),
+            (mock.patch.object(dial_state, "refresh_blockers_async", lambda state: None), None),
             # The switch and the check run in place, so a test reads their outcome.
             (mock.patch.object(dial_state, "_spawn", lambda target, *args: target(*args)), None),
         ):
@@ -96,11 +97,13 @@ class DialCase(unittest.TestCase):
         self.answer = [{"repo": REPO, "state": "proposed", "pr": f"{REPO}/pull/35", "number": 35}]
         self.check_answer = "open"
         dial_state._checking = False
+        dial_state._blocker_checking = False
         runner = mock.patch.object(dial_state, "run_switch", self.fake_run)
         runner.start()
         self.addCleanup(runner.stop)
         dial_state._busy.clear()
         dial_state._last_checked.clear()
+        dial_state._last_blocker_checked.clear()
         self.db = sqlite3.connect(":memory:")
 
     def fake_run(self, argv, timeout):
@@ -554,6 +557,99 @@ class ReporterTest(DialCase):
             answers.append(answer)
             with mock.patch.dict(os.environ, env):
                 self.assertFalse(real("explain"))
+
+
+class MergeBlockerTest(DialCase):
+    def test_request_records_merge_blocker_and_surfaces_on_row(self):
+        dial_state.write_level("automerge", ADMIN)
+        blocker = "Won't merge on its own: main needs 1 approval from CODEOWNERS"
+        self.answer = [{
+            "repo": REPO,
+            "state": "proposed",
+            "pr": f"{REPO}/pull/35",
+            "number": 35,
+            "mergeBlocker": blocker,
+        }]
+        self.assertTrue(self.request()["ok"])
+        row = self.row()
+        self.assertEqual(row["state"], "pending")
+        self.assertEqual(row["merge_blocker"], blocker)
+        self.assertEqual(row["note"], blocker)
+
+        # Merging the rules PR keeps the blocker visible while auto-merge is on.
+        self.check_answer = "merged"
+        dial_state.refresh_pending([("no-pdb", KEY, dial_state.read_state()["kinds"]["no-pdb"][KEY])])
+        row = self.row()
+        self.assertEqual(row["state"], "on")
+        self.assertEqual(row["merge_blocker"], blocker)
+        self.assertEqual(row["note"], blocker)
+
+        # Stopping and merging the deny PR clears the blocker.
+        self.answer = [{"repo": REPO, "state": "proposed", "pr": f"{REPO}/pull/36", "number": 36}]
+        self.assertTrue(self.request(dial_state.ACTION_STOP)["ok"])
+        self.check_answer = "merged"
+        dial_state.refresh_pending([("no-pdb", KEY, dial_state.read_state()["kinds"]["no-pdb"][KEY])])
+        row = self.row()
+        self.assertEqual(row["state"], "off")
+        self.assertNotIn("merge_blocker", row)
+        self.assertNotIn("note", row)
+
+    def test_refresh_blockers_updates_and_clears_active_rows(self):
+        dial_state.write_repo("no-pdb", KEY, {"on": True, "state": "on", "url": REPO})
+        blocker = "Won't merge on its own: no merge workflow found for kube-agents:auto-merge"
+        with mock.patch.object(
+            dial_state,
+            "run_switch",
+            return_value=done([{"repo": REPO, "mergeBlocker": blocker, "mergeBlockerStatus": "blocked"}]),
+        ):
+            dial_state.refresh_blockers([(KEY, REPO)])
+        self.assertEqual(self.row()["merge_blocker"], blocker)
+        self.assertEqual(self.row()["note"], blocker)
+
+        with mock.patch.object(
+            dial_state,
+            "run_switch",
+            return_value=done([{"repo": REPO, "mergeBlocker": "", "mergeBlockerStatus": "clear"}]),
+        ):
+            dial_state.refresh_blockers([(KEY, REPO)])
+        self.assertNotIn("merge_blocker", self.row())
+        self.assertNotIn("note", self.row())
+
+    def test_closed_stop_pr_restores_merge_blocker_on_active_row(self):
+        blocker = "Won't merge on its own: main needs 1 approval from CODEOWNERS"
+        dial_state.write_repo(
+            "no-pdb", KEY, {"on": True, "state": "on", "url": REPO, "set_at": REQUESTED, "merge_blocker": blocker}
+        )
+        self.answer = [{"repo": REPO, "state": "proposed", "pr": f"{REPO}/pull/37", "number": 37}]
+        self.assertTrue(self.request(dial_state.ACTION_STOP)["ok"])
+        self.check_answer = "closed"
+        dial_state.refresh_pending([("no-pdb", KEY, dial_state.read_state()["kinds"]["no-pdb"][KEY])])
+        row = self.row()
+        self.assertEqual(row["state"], "on")
+        self.assertEqual(row["merge_blocker"], blocker)
+        self.assertEqual(row["note"], blocker)
+
+    def test_closed_step_down_pr_restores_merge_blocker_on_active_row(self):
+        blocker = "Won't merge on its own: main needs 1 approval from CODEOWNERS"
+        dial_state.write_repo(
+            "no-pdb", KEY, {"on": True, "state": "on", "url": REPO, "set_at": REQUESTED, "merge_blocker": blocker}
+        )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS post_merge_records (repo TEXT, number INTEGER, kind TEXT, environment TEXT, "
+            "outcome TEXT, merged_at TEXT, human_edited INTEGER, reverted_at TEXT, followup_state TEXT, followup_detail TEXT)"
+        )
+        self.db.execute(
+            "INSERT INTO post_merge_records VALUES (?, 11, 'no-pdb', 'dev', 'still_broken', '2026-11-16T11:00:00Z', 0, NULL, 'stepped-down', ?)",
+            (REPO, json.dumps({"stepDown": f"{REPO}/pull/12"})),
+        )
+        # Adopting the step-down moves the row to pending.
+        self.assertEqual(self.row()["state"], "pending")
+        self.check_answer = "closed"
+        dial_state.refresh_pending([("no-pdb", KEY, dial_state.read_state()["kinds"]["no-pdb"][KEY])])
+        row = self.row()
+        self.assertEqual(row["state"], "on")
+        self.assertEqual(row["merge_blocker"], blocker)
+        self.assertEqual(row["note"], blocker)
 
 
 if __name__ == "__main__":

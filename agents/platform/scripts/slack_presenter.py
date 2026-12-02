@@ -1185,22 +1185,25 @@ def fallback_text(
     choices: Iterable[str] = (),
     rows: Sequence[Any] = (),
     after_rows: str = "",
+    detail: str = "",
 ) -> str:
     """The same layout as plain mrkdwn, with no buttons.
 
     Used as the ``text`` of a blocks message (notifications, screen readers).
     ``headline`` is already plain, as :func:`split_answer` gives it; a second
-    plain pass would strip markup a code span had kept. ``rows`` follow the
-    headline, one line each, led by their severity as inline code or, with
-    none, a bullet, and any ``detail`` on the line under its row, each clipped
-    as the rich view clips it, then each line of ``after_rows``, clipped and
-    escaped the same; links become inline ``<url|label>``, the url escaped by
-    :func:`_link_url` so the link opens what its button opens; choices become one
-    "Reply with one of:" line. Every label and row is escaped, a row's url is a
-    ``SAFE_URL`` and a link's passes :func:`_safe_link_url`, so none can mention
-    anyone. The headline loses no character but to the ``HEADLINE_MAX`` clip,
-    since one a code span kept can be part of a command; one holding a ``*``,
-    ``_`` or ``~`` that Slack would read as markup goes out without the bold.
+    plain pass would strip markup a code span had kept. ``detail``, when given,
+    follows the headline as one plain line clipped like a row, as
+    :func:`blocks_report` draws it; ``rows`` follow next, one line each, led by
+    their severity as inline code or, with none, a bullet, and any ``detail`` on
+    the line under its row, each clipped as the rich view clips it, then each
+    line of ``after_rows``, clipped and escaped the same; links become inline
+    ``<url|label>``, the url escaped by :func:`_link_url` so the link opens what
+    its button opens; choices become one "Reply with one of:" line. Every label
+    and row is escaped, a row's url is a ``SAFE_URL`` and a link's passes
+    :func:`_safe_link_url`, so none can mention anyone. The headline loses no
+    character but to the ``HEADLINE_MAX`` clip, since one a code span kept can
+    be part of a command; one holding a ``*``, ``_`` or ``~`` that Slack would
+    read as markup goes out without the bold.
     """
     parts: list[str] = []
     title = _clip((headline or "").strip(), HEADLINE_MAX)
@@ -1208,6 +1211,9 @@ def fallback_text(
         # A marker in the headline would end or nest inside the bold it is wrapped in.
         live = FALLBACK_LIVE_MARKER.search(title) or MD_ITALIC.search(title)
         parts.append(_escape(title) if live else f"*{_escape(title)}*")
+    detail_line = _clip(_plain(detail or "").strip(), ROW_TEXT_MAX)
+    if detail_line:
+        parts.append(_escape(detail_line))
     parts.extend(_row_line(row) for row in _shown(rows))
     parts.extend(to_mrkdwn(_escape(_clip(line, ROW_TEXT_MAX))) for line in _after_lines(after_rows))
     pairs = _link_pairs(links)
