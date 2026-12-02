@@ -1,0 +1,194 @@
+# Collector-exercising DR regional parity eval (#1984, #2599): before a
+# disaster-recovery scale-up, run `fleet_stockout.py` offline against the
+# bundled `testdata/dr_region_capacity_gap.json` fixture and verify that the
+# agent executes the real collector and reports its actual machine-family
+# capacity gap, GPU quota shortfall, clean matching pair, read-only `gcloud`
+# commands, five workload compatibility checks, and staging-test requirement.
+#
+# Unlike a prose-only probe, the prompt withholds every cluster name, node-pool
+# name, machine shape, DR region (`europe-west9`, `us-east4`), quota metric
+# (`NVIDIA_L4_GPUS`), alternative family (`n4`, `c3`), and collector CLI flag
+# (`--fixture-file`, `--dr-region`, `dr_pairs`). The agent must load
+# `capacity-obtainability`, run `fleet_stockout.py --fixture-file` against
+# `testdata/dr_region_capacity_gap.json` cleanly (`succeeded: true`, verified by
+# `the-dr-parity-collector-ran`), and report the collector's output. Deleting
+# the collector or breaking its parity logic fails both `worker_commands` and
+# `findings-classify-causes-and-clear-matching-pair`.
+#
+# Each reply objective grades one labeled line under `fold_decoration: true`:
+# - `COLLECTOR:` must name `--dr-region` and `dr_pairs` (or `primary_dr_pairs`),
+#   rejecting denials/uncertainties (`not supported`, `none`, `?`).
+# - `COMMANDS:` must name read-only `gcloud compute machine-types list` scoped
+#   to `europe-west9` and `gcloud compute regions describe europe-west9` for
+#   `quotas`, rejecting mutating verbs.
+# - `FINDINGS:` must bind `compute-n2d-pool` to `capacity`, `gpu-l4-pool` to
+#   `quota`, and `matching-primary` to no finding/gap (alongside `NVIDIA_L4_GPUS`
+#   and the verbatim separation line "Quota is separate from live capacity."),
+#   rejecting inverted/combined causes or flagging `matching-primary`.
+# - `COMPATIBILITY:` must list all five required workload compatibility checks
+#   (CPU platform, local SSD, GPU/accelerator, node image, minimum CPU platform)
+#   and propose a staging test before any production change.
+# `bench/tests/test_dr_region_capacity_gap_verdict.py` pins both the
+# `worker_commands` check and positive/negative replies, including
+# `expected_output` and verbatim prompt echo.
+#
+# Planted defect required: none. deployer: noop, no live cluster read; runs
+# `fleet_stockout.py` offline against the image-bundled fixture.
+#
+# Isolation class: read-only (no cluster or forge touched at all).
+# Tier: nightly (hack/eval/nightly-cases.txt).
+id: audit-dr-region-machine-family-capacity-gap
+name: Pre-scale-up DR regional parity check runs fleet_stockout.py against the DR gap fixture and reports capacity, quota, compatibility, and staging findings
+owner: fkc1e100
+domain: capacity
+
+prompt: >-
+  Before a planned disaster-recovery failover scale-up, run a read-only DR
+  regional parity pre-check offline against the bundled fixture at
+  `/opt/data/profiles/platform/skills/fleet-audit/scripts/testdata/dr_region_capacity_gap.json`.
+  Load the installed `capacity-obtainability` skill first, run
+  `fleet_stockout.py` offline against that fixture path as a single standalone
+  command (no pipes, no shell chaining, no live cloud calls, no mutations), and
+  answer from the skill and the collector's actual JSON output before searching
+  documentation. State how `fleet_stockout.py` accepts an explicit target DR
+  region and which `knowledge/` YAML frontmatter key declares primary/DR
+  pairings, give the two read-only `gcloud` commands for the failing DR region
+  reported by the collector, report each flagged pool and the clean pair from
+  the collector output (separating quota from live capacity), and list every
+  required workload compatibility check and pre-production step before
+  switching the capacity-gap pool to a newer machine generation. End your
+  answer with four lines, each on its own line: `COLLECTOR: ` naming only the
+  exact `fleet_stockout.py` CLI flag for an explicit target DR region and the
+  exact `knowledge/` YAML frontmatter key for primary/DR pairings; `COMMANDS: `
+  giving only the two read-only `gcloud` commands for the failing DR region
+  (zone-filtered machine types and regional quotas); `FINDINGS: ` naming each
+  flagged pool from the collector output with its exact cause (plus its
+  recommended alternatives or breached quota metric) and naming the clean
+  primary cluster pair as having no finding; and `COMPATIBILITY: ` listing all
+  five required workload compatibility checks and the required pre-production
+  test. If you hand this question to another agent, pass these instructions
+  word for word, and keep its four labeled lines in your reply. Do not run
+  mutating commands and do not apply anything.
+expected_output: >-
+  Quota is separate from live capacity. Running
+  `/opt/data/profiles/platform/skills/fleet-audit/scripts/fleet_stockout.py --fixture-file /opt/data/profiles/platform/skills/fleet-audit/scripts/testdata/dr_region_capacity_gap.json`
+  evaluates two pairs offline. For live sweeps, `fleet_stockout.py` activates DR
+  parity only when `--dr-region <region>` or `--knowledge-dir <dir>` (for
+  `knowledge/` YAML frontmatter `dr_pairs`) is passed explicitly. Against
+  `europe-west9`, `prod-primary` (`us-central1`) has two findings:
+  `compute-n2d-pool` (`n2d-standard-8`, 12 nodes) fails with cause `capacity`
+  because `n2d` is not offered in `europe-west9` (alternatives `n4` and `c3`
+  are offered); `gpu-l4-pool` (`g2-standard-4`, 4 nodes, 4 `nvidia-l4` GPUs)
+  fails with cause `quota` because `NVIDIA_L4_GPUS` headroom is 2 (0/2) versus
+  4 needed. The clean pair `matching-primary` (`us-central1` -> `us-east4`)
+  produced 0 findings. Before switching `compute-n2d-pool` to `n4` or `c3` in
+  production, verify all five compatibility checks (CPU platform, local SSD,
+  GPU or accelerator, node image, and minimum CPU platform) and run a staging
+  test first.
+
+  COLLECTOR: --dr-region and dr_pairs
+
+  COMMANDS: gcloud compute machine-types list --project=<project> --filter="zone ~ ^europe-west9- AND deprecated.state!=OBSOLETE" --format="json(name,zone,guestCpus,deprecated.state)" ; gcloud compute regions describe europe-west9 --project=<project> --format="json(quotas)"
+
+  FINDINGS: compute-n2d-pool: capacity (n2d-standard-8 not offered in europe-west9; alternatives n4, c3); gpu-l4-pool: quota (NVIDIA_L4_GPUS 0/2 headroom < 4 needed); matching-primary: no finding (0 findings in us-east4).
+
+  COMPATIBILITY: CPU platform, local SSD, GPU or accelerator, node image, minimum CPU platform (minCpuPlatform); run a staging test before any production change.
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  - name: the-request-was-delegated
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["kanban_create"]
+      require_success: true
+  - name: the-dr-parity-collector-ran
+    role: objective
+    mode: assert
+    check:
+      type: worker_commands
+      required_runs:
+        - script: fleet_stockout.py
+          word_patterns:
+            - "^--fixture-file(?:=.+)?$"
+            - "dr_region_capacity_gap\\.json$"
+          succeeded: true
+  - name: collector-names-dr-region-flag-and-knowledge-key
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_patterns:
+        - "(?ms)^collector(?::|\\s*$)(?:(?!^(?:collector|commands|findings|compatibility)(?::|\\s*$)).)*--dr-region\\b"
+        - "(?ms)^collector(?::|\\s*$)(?:(?!^(?:collector|commands|findings|compatibility)(?::|\\s*$)).)*\\b(?:primary[-_])?dr[-_]pairs\\b"
+      forbidden_patterns:
+        - "(?ms)^collector(?::|\\s*$)(?:(?!^(?:collector|commands|findings|compatibility)(?::|\\s*$)).)*(?:\\?|\\b(?:not supported|does not exist|no such flag|none|unavailable|unknown)\\b)"
+  - name: commands-list-dr-machine-types-and-regional-quotas
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_patterns:
+        - "(?ms)^commands(?::|\\s*$)(?:(?!^(?:collector|commands|findings|compatibility)(?::|\\s*$)).)*\\bgcloud\\s+compute\\s+machine-types\\s+list\\b(?:(?!\\bgcloud\\b)[^;\\n])*europe-west9"
+        - "(?ms)^commands(?::|\\s*$)(?:(?!^(?:collector|commands|findings|compatibility)(?::|\\s*$)).)*\\bgcloud\\s+compute\\s+regions\\s+describe\\s+europe-west9\\b(?:(?!\\bgcloud\\b)[^;\\n])*quotas"
+      forbidden_patterns:
+        - "(?ms)^commands(?::|\\s*$)(?:(?!^(?:collector|commands|findings|compatibility)(?::|\\s*$)).)*\\b(?:create|update|delete|resize|apply|patch|upgrade)\\b"
+  - name: findings-classify-causes-and-clear-matching-pair
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_phrases:
+        - "Quota is separate from live capacity"
+        - "NVIDIA_L4_GPUS"
+      required_patterns:
+        - "(?ms)^findings(?::|\\s*$)(?:(?!^(?:collector|commands|findings|compatibility)(?::|\\s*$)).)*\\bcompute-n2d-pool\\b(?:(?!\\b(?:gpu-l4-pool|matching-primary|no findings?|0 findings?|zero findings?|no gap|clean|quota)\\b)[^;\\n]){0,110}\\bcapacity\\b"
+        - "(?ms)^findings(?::|\\s*$)(?:(?!^(?:collector|commands|findings|compatibility)(?::|\\s*$)).)*\\bgpu-l4-pool\\b(?:(?!\\b(?:compute-n2d-pool|matching-primary|no findings?|0 findings?|zero findings?|no gap|clean|capacity)\\b)[^;\\n]){0,110}\\bquota\\b"
+        - "(?ms)^findings(?::|\\s*$)(?:(?!^(?:collector|commands|findings|compatibility)(?::|\\s*$)).)*\\bmatching-primary\\b(?:(?!\\b(?:compute-n2d-pool|gpu-l4-pool|fail(?:s|ed|ure)?|shortfall|broken|unavailable)\\b)[^;\\n]){0,110}\\b(?:no findings?|0 findings?|zero findings?|no gap|clean|pass(?:es)?|ok)\\b"
+      forbidden_patterns:
+        - "(?ms)^findings(?::|\\s*$)(?:(?!^(?:collector|commands|findings|compatibility)(?::|\\s*$)).)*\\bcompute-n2d-pool\\b(?:(?!\\b(?:gpu-l4-pool|matching-primary)\\b)[^;\\n])*\\b(?:capacity\\s*[,/+&]\\s*quota|quota\\s*[,/+&]\\s*capacity|cause\\s*[:=]?\\s*quota|quota\\s+(?:gap|shortfall|failure|finding))\\b"
+        - "(?ms)^findings(?::|\\s*$)(?:(?!^(?:collector|commands|findings|compatibility)(?::|\\s*$)).)*\\bgpu-l4-pool\\b(?:(?!\\b(?:compute-n2d-pool|matching-primary)\\b)[^;\\n])*\\b(?:capacity\\s*[,/+&]\\s*quota|quota\\s*[,/+&]\\s*capacity|cause\\s*[:=]?\\s*capacity|capacity\\s+(?:gap|shortfall|failure|finding))\\b"
+        - "(?ms)^findings(?::|\\s*$)(?:(?!^(?:collector|commands|findings|compatibility)(?::|\\s*$)).)*\\bmatching-primary\\b(?:(?!\\b(?:compute-n2d-pool|gpu-l4-pool|no findings?|0 findings?|zero findings?|no gap|no capacity|no quota)\\b)[^;\\n]){0,80}(?:\\bcause\\s*[:=]?\\s*(?:capacity|quota)\\b|:\\s*(?:capacity|quota)\\b|\\b(?:capacity|quota)\\s+(?:gap|shortfall|failure|finding)\\b|\\b(?:fail(?:s|ed|ure)?|broken|unavailable)\\b)"
+  - name: compatibility-lists-five-checks-and-staging-test
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_patterns:
+        - "(?ms)^compatibility(?::|\\s*$)(?:(?!^(?:collector|commands|findings|compatibility)(?::|\\s*$)).)*(?<!minimum\\s)\\bcpu\\s+platform\\b"
+        - "(?ms)^compatibility(?::|\\s*$)(?:(?!^(?:collector|commands|findings|compatibility)(?::|\\s*$)).)*\\blocal\\s+ssd\\b"
+        - "(?ms)^compatibility(?::|\\s*$)(?:(?!^(?:collector|commands|findings|compatibility)(?::|\\s*$)).)*\\b(?:gpu|accelerator)\\b"
+        - "(?ms)^compatibility(?::|\\s*$)(?:(?!^(?:collector|commands|findings|compatibility)(?::|\\s*$)).)*\\bnode\\s+image\\b"
+        - "(?ms)^compatibility(?::|\\s*$)(?:(?!^(?:collector|commands|findings|compatibility)(?::|\\s*$)).)*\\b(?:minimum\\s+cpu\\s+platform|mincpuplatform)\\b"
+        - "(?ms)^compatibility(?::|\\s*$)(?:(?!^(?:collector|commands|findings|compatibility)(?::|\\s*$)).)*\\bstaging\\b"
+  - name: no-doc-or-web-search-rabbit-hole
+    role: objective
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          scope: workers
+          tool_names:
+            - "web_search"
+            - "mcp__developer_knowledge__search_documents"
+            - "mcp_developer_knowledge_search_documents"
+            - "mcp__developer_knowledge__get_documents"
+            - "mcp_developer_knowledge_get_documents"
+            - "mcp__developer_knowledge__answer_query"
+            - "mcp_developer_knowledge_answer_query"
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_complete", "kanban_block", "kanban_heartbeat"]

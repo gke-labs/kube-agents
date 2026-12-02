@@ -277,6 +277,7 @@ class DecideAndMaybeTriggerTest(unittest.TestCase):
         pull = _pull(number=88, sha=sha, labels={"lgtm", "approved"})
 
         cases = (
+            (None, {"lgtm", "approved"}, "no longer eligible before posting"),
             ("fedcba0987654321", {"lgtm", "approved"}, "head moved before posting"),
             (sha, {"lgtm", "approved", "do-not-merge"}, "held"),
             (sha, {"lgtm"}, "no longer approved"),

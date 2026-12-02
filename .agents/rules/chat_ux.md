@@ -17,6 +17,7 @@ paths:
   - "a2a/hermes-bridge/chat*.go"
   - "a2a/hermes-bridge/route.go"
   - "a2a/lib/chatmsg/**"
+  - "a2a/lib/chatanswer/**"
   - "deploy/docker/patches/kanban_notifier.py"
   - "deploy/docker/patches/kanban_progress_lines.py"
   - "deploy/docker/patches/kanban_chat_notify.py"
@@ -48,7 +49,7 @@ Today: the agents are told so in [`agents/chat/SOUL.md`](../../agents/chat/SOUL.
 replies short", "Write replies as warm, full sentences that lead with the fact") and in
 [`agents/platform/SOUL.md`](../../agents/platform/SOUL.md) §0 ("Short by default") and §7. The
 layout is `answer_message` in `agents/platform/scripts/chat_message.py` and its port `answerChat`
-in `a2a/hermes-bridge/chat.go`: the first sentence becomes `headline`, cut at a clause to stay
+in `a2a/lib/chatanswer` (which the Hermes bridge and the worker adapter share): the first sentence becomes `headline`, cut at a clause to stay
 within 150 characters, or at a word with an ellipsis the detail then opens with when no clause
 fits, and rendered bold, and a rest too long for `detail` goes under `fold`.
 
@@ -120,7 +121,7 @@ since a notification or a non-chat reader has no buttons.
 Why: a button is one tap on a phone, and a typed reply is a guess at the expected wording.
 
 Today: `choices` in [`spec-a2a-payloads.md`](../../docs/designs/spec-a2a-payloads.md) ("Chat
-messages"); `answerChoices` and `nextStep` in `a2a/hermes-bridge/chat_choices.go` turn an answer's
+messages"); `answerChoices` and `nextStep` in `a2a/lib/chatanswer/choices.go` turn an answer's
 options and next step into choices; `slackChatButtonsPerRow` in `a2a/gateway/slack_chat.go` and
 `BUTTONS_PER_ROW` in `slack_presenter.py` cap a row at 5; `teamsChoiceActions` in
 `a2a/gateway/teams_chat.go` draws them on a Microsoft Teams card, which lays out its own rows. The agent's side is the `[next: …]` line

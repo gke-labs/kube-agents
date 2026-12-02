@@ -147,5 +147,20 @@ class MainTest(unittest.TestCase):
             self.assertEqual(pme.main(["bogus"]), 2)
 
 
+    def test_verified_healthy_gets_environment_filled(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.execute(schema())
+        conn.execute(
+            "INSERT INTO post_merge_records (url, project, location, cluster, outcome, outcome_at) "
+            "VALUES (?, 'p', 'us-central1', 'dev-c', 'verified_healthy', ?)",
+            (f"{REPO}/pull/42", NOW.isoformat()),
+        )
+        seen = pme.fill_environments(conn, environment_of=lambda rec: "dev", now=NOW)
+        self.assertEqual(seen["filled"], [f"{REPO}/pull/42"])
+        env = conn.execute("SELECT environment FROM post_merge_records WHERE url = ?", (f"{REPO}/pull/42",)).fetchone()[0]
+        self.assertEqual(env, "dev")
+
+
 if __name__ == "__main__":
     unittest.main()

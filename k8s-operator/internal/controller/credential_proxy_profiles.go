@@ -94,6 +94,12 @@ type credentialProxyProfileConfig struct {
 	MaxLifetime corev1.EnvVar
 	// Identities are the profile worker ServiceAccounts, in map order.
 	Identities []credentialProxyProfileIdentity
+	// SessionSigningPublic is the session-signing public key (C...), for the
+	// broker's session role (credentialProxySessionSigningEnv); empty where
+	// the broker confers no session role. Not part of the profile role, and
+	// kube-proxy's gate never renders it: read here so one pass's reading
+	// feeds the broker both keys.
+	SessionSigningPublic string
 }
 
 // credentialProxyProfileRead is one pass's reading of the profile

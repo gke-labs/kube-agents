@@ -724,3 +724,43 @@ func TestCardStop_AClosingBridgeStartsNoStop(t *testing.T) {
 		t.Fatalf("session-kv requests = %d, want 0: no stop starts once the bridge is closing", n)
 	}
 }
+
+// The in-turn card wait's cancel (finalizeWaitCanceled) passes the run's
+// seen values: a stopped card whose title names one reaches the canceled
+// terminal with the value redacted.
+func TestAWaitCanceledResultScrubsWithTheRunsSeenValues(t *testing.T) {
+	_, url := startServer(t)
+	store := newStopStore(t, http.StatusOK, `{"session_id":"x","board":true,`+
+		`"stopped":[{"id":"t_1","title":"Check nodes for `+seenValue+`","prior_status":"running"}],"settled":[],"failed":[]}`)
+	b := startAPIBridge(t, url, newAPIStub(t, nil), withStore(store))
+	sessionID := "a2a-ctx-wait-cancel"
+	run := &taskRun{
+		origin: &lib.Envelope{TaskID: "task-wait-cancel", ContextID: "ctx-wait-cancel", CorrelationID: "corr-wait-cancel"},
+		state:  stateRunning,
+	}
+	act := newSessionActivityState(sessionID, false)
+	act.secrets.Add(seenValue)
+	run.act.Store(act)
+	run.canceled.Store(true)
+	// No activity publisher runs for this hand-built state; mark it joined so
+	// the terminal's waitActivity doesn't wait out activityPublishTimeout.
+	close(act.done)
+	b.finalizeWaitCanceled(run, context.Background(), context.Canceled, 1, sessionID, true)
+	events := replayEvents(t, url, "task-wait-cancel")
+	var sawCard bool
+	for _, env := range events {
+		raw, err := json.Marshal(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "t_1") {
+			sawCard = true
+		}
+		if strings.Contains(string(raw), seenValue[:7]) {
+			t.Errorf("a published event carries the seen value: %s", raw)
+		}
+	}
+	if !sawCard {
+		t.Fatalf("no published event names the stopped card; %d events", len(events))
+	}
+}

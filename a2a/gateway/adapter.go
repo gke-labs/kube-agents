@@ -369,6 +369,11 @@ type OutMessage struct {
 	// feedback, feedback.go). A backend that draws rating controls draws
 	// them on this message; every other backend ignores it.
 	Feedback string
+	// AnswerTo, when set, is the chain root a completed task's answer is the
+	// final answer of (SessionRecord.answerTarget, feedbackTarget's rule
+	// whatever the install's feedback). Only the inject door reads it, to tag
+	// the chat entry it records (InjectEntry.AnswerTo).
+	AnswerTo string
 	// Stop, when set, is the id of the running task whose live message
 	// this is: the status line the gateway posts for a task and edits as
 	// it moves (relay.go). A backend that draws a Stop control draws it on
@@ -390,7 +395,9 @@ type OutMessage struct {
 // ErrTextOnly is a backend's answer to a message value with a chat message
 // when it renders none: Discord, the inject door, the console and the A2A
 // door. The gateway posts the text instead, so every one of them posts
-// exactly what it posted before chat messages existed. Slack, Google Chat
+// exactly what it posted before chat messages existed (the inject door also
+// records the declined chat message as a transcript entry, InjectEntryChat,
+// ahead of the text). Slack, Google Chat
 // and Teams render one (slack_chat.go, gchat_chat.go, teams_chat.go); Teams
 // with its cards turned off answers as these do.
 var ErrTextOnly = errors.New("this backend posts text only")

@@ -103,6 +103,14 @@ class FollowupsTest(unittest.TestCase):
         self.follow(script, minutes=30)
         self.assertEqual((len(script.calls), len(self.comments)), (pmf.FOLLOWUP_ATTEMPTS, 1))
 
+    def test_give_up_text_names_risk_reason_code_changes(self):
+        text = pmf.give_up_text(
+            {"kind": "risk:REPLICA_COUNT_CHANGE", "environment": "dev"},
+            {"reason": "branch protected"},
+        )
+        self.assertIn("stop auto-merging REPLICA_COUNT_CHANGE changes in dev", text)
+        self.assertNotIn("risk:REPLICA_COUNT_CHANGE fixes", text)
+
     def test_a_script_that_does_not_answer_counts_as_an_attempt(self):
         add_record(self.conn, 1)
         script = Script(**{pmf.STEPDOWN_SCRIPT: RuntimeError("post_merge_stepdown.py exited 1 without an answer")})

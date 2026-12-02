@@ -45,7 +45,7 @@ import unittest
 import yaml
 
 from tests.testing.common import create_mock_git_repo, get_isolated_test_env
-from tests.testing.release import PUBLISHED_NOT_REQUIRED_IMAGES, parse_required_release_images
+from tests.testing.release import parse_required_release_images
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _WORKFLOWS = _REPO_ROOT / ".github" / "workflows"
@@ -956,15 +956,11 @@ class DockerPublishGhcrWiringTest(unittest.TestCase):
         image in the list but not the workflow makes check_commit_images_exist
         refuse every commit; one in the workflow but not the sign loop ships
         unsigned. So the names the steps tag with :<sha> must equal the array,
-        and each must be signed once. The one exception is declared, not
-        inferred: PUBLISHED_NOT_REQUIRED_IMAGES are built and signed here and
-        absent from the array."""
+        and each must be signed once."""
         try:
             required = set(parse_required_release_images(_COMMON_SH.read_text()))
         except ValueError as err:
             self.fail(str(err))
-        self.assertFalse(required & set(PUBLISHED_NOT_REQUIRED_IMAGES), "an image is both required and declared not required")
-        required |= set(PUBLISHED_NOT_REQUIRED_IMAGES)
         built = set()
         signed = []
         for job in self.jobs.values():
@@ -974,8 +970,8 @@ class DockerPublishGhcrWiringTest(unittest.TestCase):
                     built.update(self._SHA_TAG_RE.findall(tags))
                 if "cosign sign" in str(step.get("run", "")):
                     signed.extend(self._COSIGN_RE.findall(str(step["run"])))
-        self.assertEqual(built, required, "workflow build steps disagree with REQUIRED_RELEASE_IMAGES plus PUBLISHED_NOT_REQUIRED_IMAGES")
-        self.assertEqual(sorted(signed), sorted(required), "cosign loop disagrees with REQUIRED_RELEASE_IMAGES plus PUBLISHED_NOT_REQUIRED_IMAGES")
+        self.assertEqual(built, required, "workflow build steps and REQUIRED_RELEASE_IMAGES disagree")
+        self.assertEqual(sorted(signed), sorted(required), "cosign loop and REQUIRED_RELEASE_IMAGES disagree")
         self.assertEqual(len(signed), len(set(signed)), "an image is signed twice")
 
 
