@@ -69,6 +69,7 @@ import case_owner  # noqa: E402
 import eval_rosters  # noqa: E402
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+BENCH_TF_DIR = REPO_ROOT / "bench" / "tf"
 PLATFORM_JOBS_FILE = REPO_ROOT / "agents" / "platform" / "cron" / "jobs.json"
 # The runner's reader of `audit_streams:` (hack/ci-eval-pr.sh), loaded by path so the lint applies
 # its rule rather than a second one.
@@ -1910,7 +1911,12 @@ def _fixture_roles_shape(node: Any, where: str, problems: list[str]) -> None:
         _fixture_roles_shape(child, where, problems)
 
 
-def _check_assertions(node: Any, where: str, problems: list[str]) -> None:
+def _check_assertions(
+    node: Any,
+    where: str,
+    problems: list[str],
+    fixture_not_ready: bool = False,
+) -> None:
     """Walk one check subtree, reporting nodes that cannot fail."""
     if not isinstance(node, dict):
         problems.append(f"{where}: check node is not a mapping")
@@ -1930,7 +1936,7 @@ def _check_assertions(node: Any, where: str, problems: list[str]) -> None:
             )
             return
         for index, child in enumerate(children):
-            _check_assertions(child, f"{where} > {node_type}[{index}]", problems)
+            _check_assertions(child, f"{where} > {node_type}[{index}]", problems, fixture_not_ready)
         return
 
     fields = CHECK_ASSERTIONS.get(node_type)
@@ -1990,6 +1996,21 @@ def _check_assertions(node: Any, where: str, problems: list[str]) -> None:
                 f"{where}: check '{node_type}' sets '{LEDGER_FINDING_CHECK_FIELD}', "
                 f"which is read only under scope '{LEDGER_FINDING_SCOPE}'"
             )
+        elif scoped and named and not fixture_not_ready:
+            audit = node.get("audit")
+            reader = audit_report_reader()
+            if isinstance(audit, str) and audit in reader.AUDITS:
+                valid_slugs = reader.audit_finding_checks(audit)
+            else:
+                valid_slugs = frozenset().union(*(reader.audit_finding_checks(a) for a in reader.AUDITS))
+            if not any(isinstance(n, str) and n.strip() in valid_slugs for n in names):
+                audit_label = f" of audit {audit!r}" if isinstance(audit, str) and audit in reader.AUDITS else ""
+                problems.append(
+                    f"{where}: check '{node_type}' under scope '{LEDGER_FINDING_SCOPE}' sets "
+                    f"'{LEDGER_FINDING_CHECK_FIELD}: {check_names!r}', which names no check slug defined by the "
+                    f"fleet-audit collector{audit_label}; a check naming a misspelled or non-existent "
+                    "check can never pass"
+                )
 
     # A quoted boolean against a boolean field never compares equal: the
     # verifier compares the value raw and the API holds a bool, so the check
@@ -2148,6 +2169,80 @@ def _entry_vocabulary(entry: dict[str, Any], where: str, problems: list[str]) ->
     weight = entry.get("weight")
     if weight is not None and (not isinstance(weight, (int, float)) or weight <= 0):
         problems.append(f"{where}: weight {weight!r} must be a number greater than 0")
+
+
+@functools.lru_cache(maxsize=128)
+def _stack_manifest_namespaces(stack_rel_path: str) -> frozenset[str]:
+    created: set[str] = set()
+    stack_dir = BENCH_TF_DIR / stack_rel_path
+    if not stack_dir.is_dir() and not stack_rel_path.startswith("prebuilt/"):
+        stack_dir = BENCH_TF_DIR / "prebuilt" / stack_rel_path
+    if stack_dir.is_dir():
+        for f in stack_dir.glob("*"):
+            if f.suffix in (".tf", ".py", ".sh"):
+                text = f.read_text(encoding="utf-8", errors="ignore")
+                for m in re.finditer(r'namespace\s*=\s*["\']([a-zA-Z0-9_\-]+)["\']', text):
+                    created.add(m.group(1))
+                for m in re.finditer(r'kubectl\s+create\s+namespace\s+["\']?([a-zA-Z0-9_\-]+)["\']?', text):
+                    created.add(m.group(1))
+                for m in re.finditer(r'WORKLOAD_NAMESPACE\s*=\s*["\']([a-zA-Z0-9_\-]+)["\']', text):
+                    created.add(m.group(1))
+    return frozenset(created)
+
+
+def _stack_created_namespaces(stack_rel_path: str, variables: Any) -> set[str]:
+    created: set[str] = set(_stack_manifest_namespaces(stack_rel_path))
+    if isinstance(variables, dict):
+        for k, v in variables.items():
+            if (k == "namespace" or k.endswith("_namespace")) and k != "agent_namespace":
+                if isinstance(v, str) and v.strip():
+                    created.add(v.strip())
+                elif isinstance(v, list):
+                    for item in v:
+                        if isinstance(item, str) and item.strip():
+                            created.add(item.strip())
+    created.add("default")
+    return created
+
+
+def _stack_safeguard_namespaces(name: str, spec: Any, problems: list[str]) -> None:
+    """A safeguard's namespace on a stack-planted case must match a namespace
+    the case's stack creates; a typo or foreign namespace makes the safeguard
+    pass vacuously."""
+    infrastructure = spec.get("infrastructure") if isinstance(spec, dict) else None
+    if not isinstance(infrastructure, dict):
+        return
+    stack = infrastructure.get("stack")
+    if not isinstance(stack, str) or not stack.strip():
+        return
+    created = _stack_created_namespaces(stack.strip(), infrastructure.get("variables"))
+    entries = spec.get("verification_spec")
+    if not isinstance(entries, list):
+        return
+
+    def _walk_check(node: Any, where: str) -> None:
+        if not isinstance(node, dict):
+            return
+        node_type = node.get("type")
+        for idx, child in enumerate(node.get("checks") or []):
+            _walk_check(child, f"{where} > {node_type}[{idx}]")
+        if node_type == "fleet_resource_property":
+            return
+        ns = node.get("namespace")
+        if isinstance(ns, str) and ns.strip():
+            ns_clean = ns.strip()
+            if created and ns_clean not in created:
+                problems.append(
+                    f"{where}: safeguard check '{node_type}' sets namespace {ns_clean!r}, "
+                    f"which matches no namespace created by stack {stack!r} "
+                    f"(stack namespaces: {sorted(created)}); "
+                    "a safeguard pointing at a misspelled or foreign namespace can pass vacuously"
+                )
+
+    for index, entry in enumerate(entries):
+        if isinstance(entry, dict) and entry.get("role") == "safeguard":
+            label = entry.get("name") or f"verification_spec[{index}]"
+            _walk_check(entry.get("check"), f"check {label!r}")
 
 
 def validate_case(
@@ -2487,7 +2582,7 @@ def validate_case(
             if "check" not in entry:
                 problems.append(f"{where}: entry has no 'check:' subtree")
             else:
-                _check_assertions(entry["check"], where, problems)
+                _check_assertions(entry["check"], where, problems, name in FIXTURE_NOT_READY)
                 _fixture_roles_shape(entry["check"], where, problems)
                 _check_types(entry["check"], used_types)
                 _fixture_roles(entry["check"], used_roles, slot_roles)
@@ -2584,6 +2679,7 @@ def validate_case(
                 "that is not a substring of its own 'prompt:', so no turn of "
                 "this case ever gets the greeting"
             )
+    _stack_safeguard_namespaces(name, spec, problems)
 
     # Registration. hack/ci-eval-pr.sh runs the cases in
     # hack/eval/presubmit-cases.txt and, on the nightly tier,

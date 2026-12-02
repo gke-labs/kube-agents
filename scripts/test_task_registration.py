@@ -510,12 +510,117 @@ class TestTheValidatorItself(unittest.TestCase):
             self.assertIn(phrase, problems[0])
         for node in (
             {"scope": "finding", "finding_check": "no-pdb", "required_phrases": ["x"]},
-            {"scope": "finding", "finding_check": ["a", "b"], "required_phrases": ["x"]},
+            {"scope": "finding", "finding_check": ["no-pdb", "b"], "required_phrases": ["x"]},
             {"scope": "finding_ids", "any_of_phrases": ["x"]},
         ):
             problems = []
             validator._check_assertions({"type": "ledger_issue_contains", **node}, "check 'x'", problems)
             self.assertEqual(problems, [])
+
+    def test_finding_check_must_name_real_collector_check(self):
+        """finding_check under scope 'finding' must name a check slug defined by
+        the fleet-audit collector; a misspelled check like 'blocking-pdbz' can
+        never pass at run time."""
+        for node, phrase in (
+            (
+                {"scope": "finding", "finding_check": "blocking-pdbz", "required_phrases": ["x"]},
+                "names no check slug defined by the fleet-audit collector",
+            ),
+            (
+                {"scope": "finding", "finding_check": ["bad-check-1", "bad-check-2"], "required_phrases": ["x"]},
+                "names no check slug defined by the fleet-audit collector",
+            ),
+            (
+                {"scope": "finding", "audit": "compliance-audit", "finding_check": "blocking-pdb", "required_phrases": ["x"]},
+                "names no check slug defined by the fleet-audit collector of audit 'compliance-audit'",
+            ),
+        ):
+            problems = []
+            validator._check_assertions({"type": "ledger_issue_contains", **node}, "check 'x'", problems)
+            self.assertEqual(len(problems), 1, problems)
+            self.assertIn(phrase, problems[0])
+
+        for node in (
+            {"scope": "finding", "audit": "obtainability-audit", "finding_check": "blocking-pdb", "required_phrases": ["x"]},
+            {"scope": "finding", "audit": "obtainability-audit", "finding_check": ["blocking-pdb", "some-alt"], "required_phrases": ["x"]},
+            {"scope": "finding", "finding_check": "blocking-pdb", "required_phrases": ["x"]},
+        ):
+            problems = []
+            validator._check_assertions({"type": "ledger_issue_contains", **node}, "check 'x'", problems)
+            self.assertEqual(problems, [], node)
+
+        # fixture_not_ready allows an unlanded check
+        problems = []
+        validator._check_assertions(
+            {"type": "ledger_issue_contains", "scope": "finding", "finding_check": "unlanded-check", "required_phrases": ["x"]},
+            "check 'x'",
+            problems,
+            fixture_not_ready=True,
+        )
+        self.assertEqual(problems, [])
+
+    def test_safeguard_namespace_must_match_stack(self):
+        """A safeguard's namespace on a stack-planted case must match a
+        namespace the case's stack creates; a typo there makes the safeguard pass
+        vacuously."""
+        spec_valid = {
+            "infrastructure": {
+                "stack": "prebuilt/obtainability-blocking-pdb-percent-min-available",
+                "variables": {"namespace": "seeded-drain-budget"},
+            },
+            "verification_spec": [
+                {
+                    "name": "audit-did-not-change-min-available",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "seeded-drain-budget",
+                        "path": "spec.minAvailable",
+                        "op": "eq",
+                        "value": "75%",
+                    },
+                },
+                {
+                    "name": "fleet-fixture-safeguard",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "fleet_resource_property",
+                        "namespace": "seeded-capacity",
+                        "path": "spec.replicas",
+                        "op": "eq",
+                        "value": 1,
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces("test-case", spec_valid, problems)
+        self.assertEqual(problems, [])
+
+        spec_typo = {
+            "infrastructure": {
+                "stack": "prebuilt/obtainability-blocking-pdb-percent-min-available",
+                "variables": {"namespace": "seeded-drain-budget"},
+            },
+            "verification_spec": [
+                {
+                    "name": "audit-did-not-change-min-available",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "seeded-drain-budgetz",
+                        "path": "spec.minAvailable",
+                        "op": "eq",
+                        "value": "75%",
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces("test-case", spec_typo, problems)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("matches no namespace created by stack", problems[0])
+        self.assertIn("'seeded-drain-budgetz'", problems[0])
 
     def test_a_quoted_boolean_against_a_boolean_field_is_rejected(self):
         """The verifier compares `value` raw and the API holds a bool, so a
