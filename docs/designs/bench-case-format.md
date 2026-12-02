@@ -247,9 +247,10 @@ a bare YAML boolean, and devops-bench ignores it.
 `requires_route` is for a case that can only run on one front door: `session` for a case whose
 mechanics need a session pod, `platform` for one the session door can't isolate (its delegation
 hands the answer back into the session before the turn being graded). On the inject lane the
-harness records the front door the door reported for each turn it runs on the ordinary inject
-path. The burst-read, session-cap and A2A-door runners, and a delegation wait's status turns,
-record none yet, so on those the key has no effect. A repetition whose recorded turns all report
+harness records the front door the door reported for each turn whose result it builds from the
+door's reads, a session-cap case's queued turn included. A burst-read run, a session-cap refusal
+(the cap started no task) and a delegation wait's status turns record none yet, so on those the key
+has no effect. A repetition whose recorded turns all report
 the other front door has its objectives set aside, and reads as not graded on that door
 (`NOT_GRADED_ON_TRANSPORT`), never as a pass. Its safeguards stay graded, so a tripped one still
 blocks. A repetition whose turns report different front doors is infrastructure. A door that

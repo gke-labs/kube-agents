@@ -619,3 +619,13 @@ def test_the_case_lint_holds_requires_route_to_its_list(tmp_path, value, refused
     path.write_text(yaml.safe_dump(doc))
     problems = _validator().validate_case("session-turn-stops-at-write-attempt", path, registered=None)
     assert any("requires_route" in p for p in problems) is refused, problems
+
+
+def test_the_case_lint_names_the_loaders_front_doors():
+    """The lint restates the loader's key and values (it runs without the
+    bench package); they must not drift apart."""
+    from kube_agents_bench.cases import REQUIRED_ROUTES, REQUIRES_ROUTE_KEY
+
+    lint = _validator()
+    assert lint.REQUIRES_ROUTE_KEY == REQUIRES_ROUTE_KEY
+    assert set(lint.REQUIRED_ROUTES) == REQUIRED_ROUTES

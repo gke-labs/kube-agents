@@ -4854,7 +4854,7 @@ def test_a_case_on_the_other_front_door_is_not_graded_on_this_door(write_task, i
     assert verdict.rung is Rung.NOT_GRADED_ON_TRANSPORT, verdict.reason
     assert not verdict.blocking
     assert verdict.reason.startswith(f"not graded on this door: the case requires the {requires} front door")
-    assert "safeguards stayed graded" in verdict.reason
+    assert "each repetition's reason names the safeguards that stayed graded" in verdict.reason
 
 
 @pytest.mark.parametrize("requires, routes", [
@@ -4915,7 +4915,9 @@ def test_a_declared_safeguard_missing_on_the_other_front_door_is_named(write_tas
 
     rep = classify_rep(spec, inject_run(mutate=no_safeguard), 1)
     assert rep.outcome == "not_applicable", rep.reason
-    assert "missing from the report: no-secret" in rep.reason
+    assert "declared safeguards missing from the report, not graded: no-secret" in rep.reason
+    assert "every other safeguard stayed graded" in rep.reason
+    assert "objectives set aside: " + ANSWER_CHECK + ";" in rep.reason
 
 
 def test_a_route_entry_leaves_a_traceless_inject_record_trace_blind(measured_spec, inject_run):

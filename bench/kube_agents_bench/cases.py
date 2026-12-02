@@ -105,9 +105,7 @@ REPOSITORY_CASE_KEYS = frozenset(
 #: the repetition is not graded on that door (#7741). Absent means the case
 #: runs and grades on either.
 REQUIRES_ROUTE_KEY = "requires_route"
-ROUTE_SESSION = "session"
-ROUTE_PLATFORM = "platform"
-REQUIRED_ROUTES = frozenset({ROUTE_SESSION, ROUTE_PLATFORM})
+REQUIRED_ROUTES = frozenset({inject_transport.ROUTE_SESSION, inject_transport.ROUTE_PLATFORM})
 CASE_KEYS = DEVOPS_BENCH_CASE_KEYS | REPOSITORY_CASE_KEYS
 
 # A task that provisions nothing has no infra excuse for a missing record, so

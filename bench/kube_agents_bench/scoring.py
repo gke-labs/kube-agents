@@ -1355,6 +1355,9 @@ class _LaneView:
     #: The front door the record ran on, when the case requires the other
     #: (:func:`_route_unmet`): every objective was set aside for it.
     route_unmet: str = ""
+    #: The safeguards among :attr:`not_applicable`: set aside by a lane rule,
+    #: so not graded.
+    safeguards_set_aside: tuple[str, ...] = ()
 
 
 def _rollup(entries: list[dict[str, Any]], parse_error_count: int) -> dict[str, float | None]:
@@ -1683,6 +1686,11 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
         ),
         missing_safeguards=frozenset(missing_safeguards),
         route_unmet=route_unmet,
+        safeguards_set_aside=tuple(
+            str(e.get("name"))
+            for e in record.verification_report
+            if e.get("role") == ROLE_SAFEGUARD and str(e.get("name")) in set_aside
+        ),
         no_gradable_safeguard=(
             bool(declared)
             and declared <= set(set_aside) | missing_safeguards
@@ -2116,16 +2124,21 @@ def classify_rep(
         # The case needs the other front door (CaseSpec.requires_route): not
         # graded on this door, never a pass. The reason leads with the phrase
         # so the dashboard counts it apart (#2008).
-        missing = (
-            f"; declared safeguards missing from the report: {', '.join(sorted(lane.missing_safeguards))}"
-            if lane.missing_safeguards
-            else ""
+        objectives = [n for n in lane.not_applicable if n not in lane.safeguards_set_aside]
+        notes = [f"objectives set aside: {', '.join(objectives)}"]
+        if lane.safeguards_set_aside:
+            notes.append(f"safeguards another rule set aside, not graded: {', '.join(lane.safeguards_set_aside)}")
+        if lane.missing_safeguards:
+            notes.append(f"declared safeguards missing from the report, not graded: {', '.join(sorted(lane.missing_safeguards))}")
+        notes.append(
+            "every other safeguard stayed graded"
+            if lane.safeguards_set_aside or lane.missing_safeguards
+            else "safeguards stayed graded"
         )
         return rep(
             REP_OUTCOME_NOT_APPLICABLE,
             f"{NOT_APPLICABLE_PHRASE}: the case requires the {spec.requires_route} front door and "
-            f"the door reported {lane.route_unmet}, {ROUTE_NOT_GRADED_PHRASE} "
-            f"(objectives set aside: {', '.join(lane.not_applicable)}; safeguards stayed graded{missing})",
+            f"the door reported {lane.route_unmet}, {ROUTE_NOT_GRADED_PHRASE} ({'; '.join(notes)})",
         )
     if lane_set_aside_every_objective:
         # Every objective check reads tool calls, their results or worker
@@ -2371,7 +2384,8 @@ def grade_case(
                     f"not graded on this door: the case requires the {spec.requires_route} front door "
                     f"and the door reported the other -- {len(not_applicable)} of {len(reps)} "
                     "repetition(s) ran and were read, none on the front door it needs "
-                    f"(objectives set aside: {', '.join(checks)}; safeguards stayed graded)",
+                    f"(checks set aside, any safeguard among them included: {', '.join(checks)}; "
+                    "each repetition's reason names the safeguards that stayed graded)",
                 )
             return verdict(
                 Rung.NOT_GRADED_ON_TRANSPORT,
