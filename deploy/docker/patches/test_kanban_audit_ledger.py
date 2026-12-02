@@ -409,7 +409,10 @@ class TestStoredShapes(Fixture):
             (3, "assistant", "", None, call("c2", FINISH)),
             (4, "tool", json.dumps({"output": finish_line(), "exit_code": 0}) + "\n\n[Subdirectory context: AGENTS.md]", "c2", None),
         ]
-        self.assertEqual(audit_run(rows), {"started": True, "open_audit": None, "urls": [LEDGER], "hidden": False})
+        self.assertEqual(
+            audit_run(rows),
+            {"started": True, "open_audit": None, "urls": [LEDGER], "hidden": False, "start_issued": True},
+        )
 
     def test_arguments_stored_as_a_dict_and_results_with_no_output_key_are_read(self):
         rows = [
@@ -772,6 +775,163 @@ class TestTheApplier(unittest.TestCase):
             self.assertLess(out.index("_require_children_settled("), out.index("_require_result("))
             self.assertLess(out.index("_require_result("), out.index("_require_audit_ledger("))
             ast.parse(out)
+
+
+# The #7744 shape: a card that names the stream's SOP, a worker that took the
+# chat route (the collector into a chat_manifest_ file, a chat answer), and no
+# `start` at all.
+NET = "gcp-networking-fabric-audit"
+SOP_CARD = (
+    f"Run the GCP networking fabric audit, following the `{NET}` SOP. Deliver the "
+    "audit's findings.\n\nPropose only: put the fix in result; do not open a pull request."
+)
+STANZA = "\n\n## Report format\n\nPut the full answer in `result`.\n"
+CHAT_RUN = (
+    f"python3 /opt/data/profiles/platform/skills/{NET}/scripts/networking_audit.py "
+    f"--scope-projects p1 > /opt/data/scratch/chat_manifest_{NET}.json"
+)
+CHAT_ANSWER = "**One orphaned firewall rule is open in `p1`.**"
+AUDIT_REPORT = Path(__file__).resolve().parents[3] / "agents/platform/skills/fleet-audit/scripts/audit_report.py"
+
+
+class RequestFixture(Fixture):
+    """The board as Hermes keeps it, title and body included."""
+
+    def setUp(self):
+        super().setUp()
+        kal._request_refused_at.clear()
+        self.addCleanup(kal._request_refused_at.clear)
+        self.card(SOP_CARD + STANZA)
+
+    def card(self, body, title="Run GCP networking fabric audit"):
+        with sqlite3.connect(self.board_path) as conn:
+            conn.execute("DROP TABLE tasks")
+            conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT, result TEXT, title TEXT, body TEXT)")
+            conn.execute("INSERT INTO tasks VALUES (?, 'running', NULL, ?, ?)", (CARD, title, body))
+
+
+class TestACardThatAsksForARun(RequestFixture):
+    def test_the_chat_route_on_a_card_that_names_the_sop_is_refused(self):
+        self.run_tool(CHAT_RUN, "")
+        err, kept = self.complete(CHAT_ANSWER)
+        self.assertIsNotNone(err)
+        self.assertIn(NET, err)
+        self.assertIn("audit_report.py start --audit " + NET, err)
+        self.assertIn("kanban_block", err)
+        self.assertEqual(kept, CHAT_ANSWER)
+        status, saved = self.card_row()
+        self.assertEqual(status, "running")
+        self.assertTrue(saved.startswith(kal.REQUEST_NOT_PUBLISHED_PREFIX.format(audit=NET)))
+        self.assertTrue(saved.endswith(CHAT_ANSWER))
+
+    def test_the_retry_is_accepted_and_says_not_published(self):
+        self.run_tool(CHAT_RUN, "")
+        self.complete(CHAT_ANSWER)
+        err, kept = self.complete(CHAT_ANSWER)
+        self.assertIsNone(err)
+        self.assertEqual(kept, kal.REQUEST_NOT_PUBLISHED_PREFIX.format(audit=NET) + CHAT_ANSWER)
+
+    def test_a_stale_refusal_earns_a_fresh_one(self):
+        self.complete(CHAT_ANSWER)
+        kal._request_refused_at[CARD] -= NUDGE_TTL_SECONDS + 1
+        err, _ = self.complete(CHAT_ANSWER)
+        self.assertIsNotNone(err)
+
+    def test_the_run_after_the_refusal_publishes_and_is_accepted(self):
+        self.run_tool(CHAT_RUN, "")
+        self.complete(CHAT_ANSWER)
+        self.run_tool(START, STARTED)
+        self.run_tool(FINISH, finish_line())
+        err, kept = self.complete(CHAT_ANSWER)
+        self.assertIsNone(err)
+        self.assertIn(LEDGER, kept)
+
+    def test_the_request_refusal_does_not_spend_the_open_runs_refusal(self):
+        self.complete(CHAT_ANSWER)
+        self.run_tool(START, STARTED)
+        err, _ = self.complete(CHAT_ANSWER)
+        self.assertIsNotNone(err)
+        self.assertIn("no `finish` result line", err)
+
+    def test_a_refused_start_is_not_refused_again(self):
+        """`START REFUSED`: the worker tried the ledger route; the skill says stop."""
+        self.run_tool(START, "START REFUSED: compliance-audit is in flight", exit_code=2)
+        self.assertEqual(self.complete(CHAT_ANSWER), (None, CHAT_ANSWER))
+
+    def test_a_start_run_through_execute_code_counts_as_issued(self):
+        code = "import subprocess; subprocess.run(['python3', 'audit_report.py', 'start', '--audit', 'x'])"
+        self.run_tool(None, "", tool="execute_code", arguments={"code": code})
+        self.assertEqual(self.complete(CHAT_ANSWER), (None, CHAT_ANSWER))
+
+
+class TestCardsThatAskNoRun(RequestFixture):
+    def test_a_fleet_wide_question_is_untouched(self):
+        self.card("Look at our VPC firewall rules across the fleet for problems." + STANZA)
+        self.run_tool(CHAT_RUN, "")
+        self.assertEqual(self.complete(CHAT_ANSWER), (None, CHAT_ANSWER))
+
+    def test_an_sop_named_only_below_the_stanza_is_not_read(self):
+        self.card("Look at our firewall rules." + STANZA + f"\nfollowing the {NET} SOP\n")
+        self.assertEqual(self.complete(CHAT_ANSWER), (None, CHAT_ANSWER))
+
+    def test_the_title_is_read(self):
+        self.card("Deliver the findings." + STANZA, title=f"Audit per the {NET} SOP")
+        err, _ = self.complete(CHAT_ANSWER)
+        self.assertIsNotNone(err)
+
+    def test_a_failed_board_read_lets_the_completion_through(self):
+        def broken():
+            raise sqlite3.OperationalError("no such column: body")
+
+        self.assertEqual(
+            require_audit_ledger(CARD, broken, CHAT_ANSWER, state_db=self.state), (None, CHAT_ANSWER)
+        )
+
+    def test_a_card_missing_from_the_board_is_untouched(self):
+        with sqlite3.connect(self.board_path) as conn:
+            conn.execute("DELETE FROM tasks")
+        self.assertEqual(self.complete(CHAT_ANSWER), (None, CHAT_ANSWER))
+
+    def test_another_card_is_untouched(self):
+        with mock.patch.dict(os.environ, {WORKER_TASK_ENV: "t_other"}):
+            self.assertEqual(self.complete(CHAT_ANSWER), (None, CHAT_ANSWER))
+
+
+class TestRequestedAudit(unittest.TestCase):
+    def test_the_recorded_card_wordings_name_the_stream(self):
+        for body, audit in (
+            (f"Run the GCP networking fabric audit following the {NET} SOP.", NET),
+            (f"Execute the GCP networking fabric audit following the {NET} SOP.", NET),
+            (f"Run the GCP networking fabric audit, following the `{NET}` SOP.", NET),
+            ("Run the fleet stockout prevention and capacity audit, strictly following the "
+             "stockout-prevention SOP.", "stockout-prevention"),
+            ("- Goal: Run the fleet audit, following the stockout-prevention SOP.", "stockout-prevention"),
+            ("Run it per the Compliance-Audit SOP", "compliance-audit"),
+            ("Run it according to the fleet-wide-cost-analysis SOP", "fleet-wide-cost-analysis"),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(kal.requested_audit("", body), audit)
+
+    def test_a_card_that_asks_no_run_names_none(self):
+        for body in (
+            "Look at our VMs for problems.",
+            "What did the last stockout-prevention audit find?",
+            "The stockout-prevention SOP explains each check; which pools are single-zone?",
+            "following the not-a-stream SOP",
+            "following the stockout-prevention runbook",
+        ):
+            with self.subTest(body=body):
+                self.assertIsNone(kal.requested_audit("", body))
+
+    def test_the_streams_match_the_registry(self):
+        """``AUDIT_IDS`` is ``audit_report.AUDITS``'s keys, in order."""
+        tree = ast.parse(AUDIT_REPORT.read_text(encoding="utf-8"))
+        keys = next(
+            [k.value for k in node.value.keys]
+            for node in tree.body
+            if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", None) == "AUDITS"
+        )
+        self.assertEqual(list(kal.AUDIT_IDS), keys)
 
 
 if __name__ == "__main__":
