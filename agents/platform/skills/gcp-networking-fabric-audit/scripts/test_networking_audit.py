@@ -3776,6 +3776,42 @@ class OrphanedClusterRuleCollectTest(unittest.TestCase):
         self.assertEqual(self.orphan_candidates(target), [])
         self.assertIn("node pool p1/us-central1/cluster-1/blue", target["limitations"])
 
+    PARTIAL = "WARNING: The following zones did not respond: us-east1-b. List results may be incomplete."
+
+    def test_a_partial_instances_read_holds_the_projects_rules(self):
+        for check in ("all", "psc-routing-deadlock"):
+            per_project = {"p1": project_answers(**{
+                "firewall-rules list": [gke_rule()], "clusters list": [live_cluster()],
+                "instances list": Warned([], self.PARTIAL),
+            })}
+            with patch.object(networking_audit, "get_target_projects", return_value=["p1"]), \
+                    patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project)), \
+                    patch("sys.stderr", new_callable=io.StringIO):
+                manifest = networking_audit.collect_fleet(check=check)
+            target = {e["name"]: e for e in manifest["clusters"]}["project/p1"]
+            self.assertEqual(self.orphan_candidates(target), [], check)
+            self.assertIn(na.ORPHAN_INSTANCES_UNREAD.format(projects="p1"), target["limitations"], check)
+
+    def test_another_projects_partial_instances_read_holds_a_host_only(self):
+        def fleet(host):
+            return self.fleet({
+                "p1": project_answers(**{"firewall-rules list": [gke_rule()], "clusters list": [live_cluster()],
+                                         **({"project-info describe": {"xpnProjectStatus": "HOST"}} if host else {})}),
+                "p2": project_answers(**{"instances list": Warned([], self.PARTIAL)}),
+            })["project/p1"]
+        self.assertEqual(len(self.orphan_candidates(fleet(False))), 1)
+        self.assertIn(na.ORPHAN_INSTANCES_UNREAD.format(projects="p2"), fleet(True)["limitations"])
+
+    def test_the_evidence_names_the_instances_read(self):
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": [live_cluster()],
+        })})["project/p1"]
+        found = self.orphan_candidates(target)
+        self.assertIn("gcloud compute instances list --project=p1", found[0]["command"])
+        record = [c for c in target["commands"] if c["check"] == "firewall-orphaned-cluster-rule"][0]
+        self.assertIn("gcloud compute instances list --project=p1", record["command"])
+        self.assertIn("instance templates are not read", found[0]["excerpt"])
+
     def test_a_partial_listing_still_names_its_node_pools_as_carriers(self):
         warning = "WARNING: The following zones did not respond: us-east1-b. List results may be incomplete."
         moved = live_cluster(name="other", cluster_id="ab5cec81" + "0" * 56,

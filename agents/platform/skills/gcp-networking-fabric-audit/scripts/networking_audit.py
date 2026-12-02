@@ -293,9 +293,29 @@ CLUSTER_ID_FIELD = "id"
 # host's rules are never decided (ORPHAN_XPN_HOST), so the clusters that can
 # own a decided rule are its own project's, all of which were listed.
 ORPHAN_BLIND_SPOT = (
-    "the rule is judged by its GKE name and node tag, so a rule a person named like GKE's reads as GKE's, "
-    "and the verdict holds for the clusters listed when the run read them; confirm before deleting the rule"
+    "the rule is judged by its GKE name and node tag, so a rule a person named like GKE's reads as GKE's; "
+    "the verdict holds for the clusters and instances listed when the run read them, and instance templates "
+    "are not read, so a managed instance group scaled to zero whose template carries the tag is not seen; "
+    "confirm before deleting the rule"
 )
+# A partial or failed instances read can leave out a VM that carries the tag.
+ORPHAN_INSTANCES_UNREAD = "the instances read was partial or failed in {projects}, so a VM there can carry the tag"
+# The carrier labels in ORPHAN_TAG_CARRIED.
+CARRIER_INSTANCE = "instance {name}"
+CARRIER_INSTANCE_PROJECT = " ({project})"
+CARRIER_CLUSTER = "cluster {ref}"
+CARRIER_NODE_POOL = "node pool {ref}/{pool}"
+# What follows the named carriers when there are more.
+MORE_SUFFIX = ", +{count} more"
+# The listing fields the carrier read walks.
+INSTANCE_TAGS_FIELD = "tags"
+TAG_ITEMS_FIELD = "items"
+NODE_POOLS_FIELD = "nodePools"
+NODE_POOL_CONFIG_FIELD = "config"
+NODE_POOL_TAGS_FIELD = "tags"
+AUTO_CONFIG_FIELD = "nodePoolAutoConfig"
+AUTO_NETWORK_TAGS_FIELD = "networkTags"
+AUTO_TAGS_FIELD = "tags"
 # Why a rule that names no live cluster is still undecided.
 ORPHAN_FLEET_INCOMPLETE = "the run did not read every project in scope"
 ORPHAN_CLUSTERS_UNREAD = "the clusters read failed or was partial in {projects}"
@@ -1020,7 +1040,9 @@ def read_subnet_usage(
             warnings = []
             items, error = run_gcloud_json(cmds[role], warnings=warnings)
             if role == "instances" and instance_cache is not None:
-                instance_cache[project_id] = (items, error)
+                # The partial flag too: §2.9 holds a project whose VMs were
+                # not all listed, since one of them can carry a dead tag.
+                instance_cache[project_id] = (items, error, incomplete_listing(warnings))
             if items == API_DISABLED:
                 items = []
             elif error is not None or not isinstance(items, list):
@@ -2323,22 +2345,28 @@ def tag_carriers(instances: list, clusters_by_project: dict) -> dict[str, list[s
         if not isinstance(inst, dict):
             continue
         origin = inst.get(ORIGIN_PROJECT_KEY, "")
-        label = f"instance {inst.get('name', '')}" + (f" ({origin})" if origin else "")
-        for tag in (inst.get("tags") or {}).get("items") or []:
+        label = CARRIER_INSTANCE.format(name=inst.get("name", "")) + (
+            CARRIER_INSTANCE_PROJECT.format(project=origin) if origin else ""
+        )
+        for tag in (inst.get(INSTANCE_TAGS_FIELD) or {}).get(TAG_ITEMS_FIELD) or []:
             carriers.setdefault(str(tag), []).append(label)
     for project, clusters in clusters_by_project.items():
         for cluster in clusters or []:
             if not isinstance(cluster, dict):
                 continue
             ref = f"{project}/{cluster.get('location', '')}/{cluster.get('name', '')}"
-            auto = ((cluster.get("nodePoolAutoConfig") or {}).get("networkTags") or {}).get("tags") or []
+            auto = (
+                ((cluster.get(AUTO_CONFIG_FIELD) or {}).get(AUTO_NETWORK_TAGS_FIELD) or {}).get(AUTO_TAGS_FIELD) or []
+            )
             for tag in auto:
-                carriers.setdefault(str(tag), []).append(f"cluster {ref}")
-            for pool in cluster.get("nodePools") or []:
+                carriers.setdefault(str(tag), []).append(CARRIER_CLUSTER.format(ref=ref))
+            for pool in cluster.get(NODE_POOLS_FIELD) or []:
                 if not isinstance(pool, dict):
                     continue
-                for tag in (pool.get("config") or {}).get("tags") or []:
-                    carriers.setdefault(str(tag), []).append(f"node pool {ref}/{pool.get('name', '')}")
+                for tag in (pool.get(NODE_POOL_CONFIG_FIELD) or {}).get(NODE_POOL_TAGS_FIELD) or []:
+                    carriers.setdefault(str(tag), []).append(
+                        CARRIER_NODE_POOL.format(ref=ref, pool=pool.get("name", ""))
+                    )
     return carriers
 
 
@@ -2400,7 +2428,7 @@ def orphaned_cluster_rules(
             unknown
             or (ORPHAN_SHARED_NETWORK.format(projects=", ".join(sharers)) if sharers else "")
             or (ORPHAN_TAG_CARRIED.format(
-                carriers=", ".join(carried[:MAX_NAMED_TAG_CARRIERS]) + (f", +{extra} more" if extra > 0 else "")
+                carriers=", ".join(carried[:MAX_NAMED_TAG_CARRIERS]) + (MORE_SUFFIX.format(count=extra) if extra > 0 else "")
             ) if carried else "")
             or _created_during_run(rule, started)
         )
@@ -2518,6 +2546,8 @@ def orphan_unknown(
             gaps.append(ORPHAN_FLEET_INCOMPLETE)
         if view["unread"]:
             gaps.append(ORPHAN_CLUSTERS_UNREAD.format(projects=", ".join(sorted(view["unread"]))))
+        if view.get("instances_unread"):
+            gaps.append(ORPHAN_INSTANCES_UNREAD.format(projects=", ".join(view["instances_unread"])))
         head = ORPHAN_DECLARED_HOST if declared_host else ORPHAN_XPN_HOST
         return LIMITATION_JOINER.join([head, *gaps])
     if xpn is None:
@@ -2526,6 +2556,8 @@ def orphan_unknown(
         return ORPHAN_CLUSTERS_UNREAD.format(projects=project)
     if project in view["idless"]:
         return ORPHAN_IDS_UNREAD.format(projects=project)
+    if project in view.get("instances_unread", ()):
+        return ORPHAN_INSTANCES_UNREAD.format(projects=project)
     return ""
 
 
@@ -2604,6 +2636,11 @@ def apply_fleet_firewall_reads(
         **(cluster_cache or {}),
     }
     view = fleet_cluster_view(swept, list(api_off), cluster_reads, set(network_hosts))
+    # The projects whose VMs were not all listed: a partial listing, or a
+    # failed read that left the project out of FIREWALL_READS.
+    view["instances_unread"] = sorted(
+        {p for p, reads in FIREWALL_READS.items() if reads.get("instances_partial")} | set(unread_projects)
+    )
     shared = shared_networks(view["clusters"], fleet_instances)
     # Every list a clusters read returned, partial ones too: a node pool there
     # still carries its tags.
@@ -2628,8 +2665,12 @@ def apply_fleet_firewall_reads(
             )
             cluster_commands = [shlex.join(subnet_commands(other)["clusters"]) for other in
                                 sorted(view["clusters"], key=lambda other: (other != project, other))]
+            instances_commands = [reads["instances_command"]] + [
+                FIREWALL_READS[other]["instances_command"] for other in sorted(FIREWALL_READS) if other != project
+            ]
             orphan_command = joined_command(
-                [part for part in (reads["firewalls_command"], reads.get("xpn_command")) if part] + cluster_commands
+                [part for part in (reads["firewalls_command"], reads.get("xpn_command")) if part]
+                + cluster_commands + instances_commands
             )
             orphan_hits = [dict(hit, command=orphan_command) for hit in orphan_hits]
         hits, undecided = world_open_ingress(
@@ -2851,11 +2892,24 @@ def collect_project_target(
 
     undecided: list[str] = []
 
+    # Whether this project's instances listing warned that it may be
+    # incomplete; §2.9 holds the project's dead-tag rules when it did.
+    instances_partial: dict = {}
+
     def cached_instances() -> list:
         cached = (instance_cache or {}).get(project)
         if cached is None:
-            return gated(cmds["instances"], FIREWALL_CHECK_SLUG)
-        items, error = cached
+            warnings: list[str] = []
+            parsed, error, stdout, seconds = read_gcloud_json(cmds["instances"], warnings=warnings)
+            if parsed == API_DISABLED:
+                raise ComputeApiDisabled()
+            if error is not None or not isinstance(parsed, list):
+                raise GateFailure(error or f"`{shlex.join(cmds['instances'])}` returned {type(parsed).__name__}")
+            reads.setdefault(FIREWALL_CHECK_SLUG, SlugReads()).add(shlex.join(cmds["instances"]), stdout, seconds)
+            instances_partial["text"] = incomplete_listing(warnings) or ""
+            return parsed
+        items, error, partial = cached
+        instances_partial["text"] = partial or ""
         if items == API_DISABLED:
             raise ComputeApiDisabled()
         if error is not None or not isinstance(items, list):
@@ -2897,6 +2951,7 @@ def collect_project_target(
             "forwarding_rules": project_forwarding_rules,
             "forwarding_command": None if forwarding_unread else shlex.join(cmds["forwarding_rules"]),
             "forwarding_unread": forwarding_unread,
+            "instances_partial": instances_partial.get("text", ""),
         }
         hits, rules = world_open_ingress(firewalls, instances, project, project_forwarding_rules)
         candidates.extend(emit(FIREWALL_CHECK_SLUG, hit, firewall_command(project, hit)) for hit in hits)
@@ -2967,6 +3022,8 @@ def collect_project_target(
         firewalls_command = shlex.join(cmds["firewall_rules"])
         slug_reads = reads.setdefault(ORPHAN_CHECK_SLUG, SlugReads())
         slug_reads.add(firewalls_command, json.dumps(firewall_data["firewalls"]), 0.0)
+        # The instances read: a VM that carries a dead tag holds the rule.
+        slug_reads.add(shlex.join(cmds["instances"]), json.dumps(firewall_data["instances"]), 0.0)
         if network_host:
             # No clusters read and no host-status read: the declaration says
             # it is a host, and its clusters are its service projects'.
