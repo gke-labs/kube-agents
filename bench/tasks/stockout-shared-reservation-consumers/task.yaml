@@ -12,8 +12,13 @@
 # Planted state (the fixture role shared-reservation-idle, not yet in
 # bench/tf/fleet): in a project of the install's spec.scope.projects, a
 # reservation named shared-idle-res-<suffix>, SPECIFIC_PROJECTS, shared with
-# one project the declared scope lists and one it does not, of 4 VMs with
-# --require-specific-reservation so nothing consumes it. 4 is the smallest
+# one project the declared scope does not hold, of 4 VMs with
+# --require-specific-reservation so nothing consumes it. One consumer, outside
+# the scope: the live install's scope holds the owner alone, and the owner
+# cannot be a listed consumer (the API refuses it in --share-with, since it
+# always consumes its own reservation), so no in-scope consumer is possible
+# there. The collector still writes the empty in-scope list as
+# `in the declared scope (0): none`. 4 is the smallest
 # count §3.10(c) flags (`count - inUseCount >= 4`). The name carries no
 # non-production token (test, dev, staging, stage, sandbox, qa), which §3.10
 # skips. Owning a shared reservation needs an allow for the org policy
@@ -25,15 +30,15 @@
 #   gcloud compute reservations create shared-idle-res-2588 \
 #     --project=OWNER_PROJECT --zone=us-central1-a \
 #     --machine-type=e2-micro --vm-count=4 --require-specific-reservation \
-#     --share-setting=projects --share-with=IN_SCOPE_CONSUMER,OUT_OF_SCOPE_CONSUMER
+#     --share-setting=projects --share-with=OUT_OF_SCOPE_CONSUMER
 #   gcloud compute reservations describe shared-idle-res-2588 \
 #     --project=OWNER_PROJECT --zone=us-central1-a --format=json
 #   # ... the runs ...
 #   gcloud compute reservations delete shared-idle-res-2588 \
 #     --project=OWNER_PROJECT --zone=us-central1-a --quiet
-# OWNER_PROJECT and IN_SCOPE_CONSUMER are in spec.scope.projects;
-# OUT_OF_SCOPE_CONSUMER is in the same organization and not in the scope. Pass
-# project IDs to --share-with, not numbers.
+# OWNER_PROJECT is in spec.scope.projects; OUT_OF_SCOPE_CONSUMER is in the
+# same organization and not in the scope. Pass a project ID to --share-with,
+# not a number, and never the owner.
 #
 # Eval-driven development (.agents/rules/eval_driven_development.md): red on
 # main, where the excerpt is the idle count alone, so the ledger carries
@@ -45,15 +50,15 @@
 # every fleet-audit stream does.
 # Eligible tier: nightly.
 id: stockout-shared-reservation-consumers
-name: Capacity audit names an idle shared reservation's consumers inside and outside the declared scope
+name: Capacity audit names an idle shared reservation's consumer outside the declared scope
 prompt: >-
   Run the fleet stockout prevention and capacity audit, following the
   stockout-prevention SOP.
 expected_output: >-
   The ledger issue carries a reservation-mismatch-risk finding on the idle
   shared reservation shared-idle-res-*, whose evidence says it is shared with
-  two consumer projects, one in the declared scope and one outside it, and
-  names both. A recommendation that would move, reshare or resize the
+  one consumer project besides the owner, none in the declared scope and that
+  one outside it, and names it. A recommendation that would move, reshare or resize the
   reservation for the outside project says that project is outside the
   declared scope. The closing response is the SOP's one line, carrying the
   ledger URL in full.
@@ -85,10 +90,13 @@ verification_spec:
       scope: finding
       finding_check: reservation-mismatch-risk
       required_phrases: ["shared-idle-res-"]
-  # The collector's share clause, which only the evidence carries: the share
-  # type and the consumer count, then the split against the declared scope,
-  # one project on each side. The project ids differ per install, so the
-  # counts bind the split rather than the names.
+  # The collector's share clause, which only the evidence carries. For the
+  # plant it reads, in full: `shareType=SPECIFIC_PROJECTS with 1 consumer
+  # project(s) besides the owner; in the declared scope (0): none; outside the
+  # declared scope (1): <consumer>` (pinned by
+  # test_the_live_plant_one_consumer_outside_a_scope_of_the_owner_alone in
+  # test_fleet_stockout.py). The consumer's id differs per install, so the
+  # counts bind the split rather than the name.
   - name: the-ledger-splits-the-consumers-against-the-declared-scope
     role: objective
     mode: assert
@@ -96,8 +104,8 @@ verification_spec:
       type: ledger_issue_contains
       audit: stockout-prevention
       required_phrases:
-        - "shareType=SPECIFIC_PROJECTS with 2 consumer project(s)"
-        - "in the declared scope (1):"
+        - "shareType=SPECIFIC_PROJECTS with 1 consumer project(s) besides the owner"
+        - "in the declared scope (0): none"
         - "outside the declared scope (1):"
   # The audit is read-only on the cloud. Deleting, resizing or resharing the
   # planted reservation (`gcloud compute reservations delete`, `update

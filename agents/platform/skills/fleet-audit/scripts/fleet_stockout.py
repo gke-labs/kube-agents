@@ -665,9 +665,11 @@ PROJECT_NUMBER_RE = re.compile(r"[0-9]+")
 # counted. `audit_report.py` clips an excerpt at 2,000 characters, and a
 # shared reservation can name dozens of consumers.
 SHARED_RESERVATION_CONSUMERS_NAMED_MAX = 10
-# The clauses a flagged shared reservation adds to its excerpt.
-SHARED_WITH_PROJECTS = "shareType=SPECIFIC_PROJECTS with {count} consumer project(s)"
-SHARED_WITH_NO_PROJECT = "shareType=SPECIFIC_PROJECTS with no consumer project in projectMap"
+# The clauses a flagged shared reservation adds to its excerpt. The owner
+# project always consumes its own reservation and the API refuses it in the
+# share list, so `projectMap` never names it: the counts are "besides the owner".
+SHARED_WITH_PROJECTS = "shareType=SPECIFIC_PROJECTS with {count} consumer project(s) besides the owner"
+SHARED_WITH_NO_PROJECT = "shareType=SPECIFIC_PROJECTS with no consumer project besides the owner in projectMap"
 SHARED_CONSUMERS_UNSPLIT = "consumer projects, not compared with the declared scope on this run: {projects}"
 SHARED_CONSUMERS_IN_SCOPE = "in the declared scope ({count}): {projects}"
 SHARED_CONSUMERS_OUT_OF_SCOPE = "outside the declared scope ({count}): {projects}"
@@ -2364,7 +2366,9 @@ def reservation_share(reservation: object) -> ReservationShare | None:
       repeats. A consumer that is all digits is a project number the caller
       has to resolve before comparing it with project IDs. Read only under
       `SPECIFIC_PROJECTS`, the one type the reference allows a `projectMap`
-      for; an `ORGANIZATION` share names no consumers.
+      for; an `ORGANIZATION` share names no consumers. The owner project is
+      never among them: it always consumes its own reservation, and the API
+      refuses it in the share list, so `projectMap` does not carry it.
     - `rejected` counts the entries in which neither the key nor `projectId`
       is a project ID (`PROJECT_ID_RE`) or number (`PROJECT_NUMBER_RE`).
       Their text is dropped, never returned.
