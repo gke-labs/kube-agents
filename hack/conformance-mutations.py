@@ -411,6 +411,25 @@ MUTATIONS: list[Mutation] = [
         "no target to confine it",
     ),
     Mutation(
+        "A3-claims-only-admitted-as-a-task",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if claims.claims_only:\n            return principal\n",
+         "        if False:\n            return principal\n"),
+        "test_A3_a_claims_only_credential_is_admitted_as_no_task",
+        "drop the claims-only branch, since the verifier already checked the "
+        "shape -- the credential then reaches the targetless-task path, not "
+        "the no-task one",
+    ),
+    Mutation(
+        "A3-other-targetless-credential-admitted",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if claims.target is None:\n            # The verifier admits no other targetless shape;",
+         "        if False:\n            # The verifier admits no other targetless shape;"),
+        "test_A3_a_claims_only_credential_is_admitted_as_no_task",
+        "trust the verifier to admit only the two targetless shapes, so a third "
+        "it learns later is admitted as a task with no target",
+    ),
+    Mutation(
         "A3-report-write-any-stream",
         "agents/platform/scripts/credential_proxy.py",
         ("            or stream != audit_id\n",
@@ -858,6 +877,28 @@ MUTATIONS: list[Mutation] = [
         "test_A3_a_profile_gets_no_monitoring_or_trace_read_while_the_install_excludes_a_cluster",
         "pass a Monitoring or Trace read while the install excludes a cluster, "
         "so the task of a neighbour cluster reads the excluded cluster's series and traces",
+    ),
+    Mutation(
+        "A3-relay-body-skips-the-profile-log-clause",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE and getattr(principal, "role", "") == CALLER_ROLE_PROFILE:\n',
+         '        if False:\n'),
+        "test_A3_a_profile_log_read_through_the_relay_leaves_out_the_installs_two_namespaces",
+        "give each caller of the relay the one exclusion clause, so a profile "
+        "task reads the container logs of the platform and profile namespaces "
+        "through the relay while its gcloud logging read leaves them out",
+    ),
+    Mutation(
+        "A3-relay-log-clause-only-with-an-exclusion",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ('    excluded = exclusions.log_exclusion_clause() if exclusions is not None else None\n',
+         '    excluded = exclusions.log_exclusion_clause() if exclusions is not None else None\n'
+         '    if excluded is None:\n'
+         '        return text\n'),
+        "test_A3_a_profile_log_read_through_the_relay_leaves_out_the_installs_two_namespaces",
+        "return the caller's filter when the install excludes nothing, as "
+        "filter_with_exclusion does, so the log rule holds only on an install "
+        "that excludes a cluster",
     ),
     Mutation(
         "A3-inject-auth",

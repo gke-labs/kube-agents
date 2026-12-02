@@ -863,7 +863,7 @@ terminal. No Hermes turn runs. Instead the bridge:
    still start; `pending` archives were still running when session-kv ran out of time;
    `failed` cards could not be archived; `truncated` means the conversation had more open
    cards than one stop takes. Each list is cut at 200 cards, which sets `listsCut` (the cards
-   themselves are as the counts say), and each title, cleaned and scrubbed as a step title's text is, at 200 runes, its "…" included. If the bus
+   themselves are as the counts say), and each title, cleaned and scrubbed as a step title's text is, at 200 runes, its "…" included. A `stop` control is a run of its own and knows none of the turn's seen values, so its titles get the scrubber's shape rules only; the cancel of a turn holding for its cards scrubs with that turn's seen values too. If the bus
    refuses the result with the part, it goes out as the text alone, so the gateway must expect
    a completed control with no cardStop part.
 
@@ -1041,7 +1041,7 @@ A step the record refuses to encode is skipped, with one log line per task. One 
 (the `activity-budget` marker counts calls). The relay ignores `steps`, as it ignores `activity`.
 
 Each of these also carries a `kube-agents.chat/v1` chat message where the payload spec's
-"Chat messages" section puts one (`chat.go`): a completed `result`'s last chunk holds the
+"Chat messages" section puts one (`chat.go`, the answer laid out by `a2a/lib/chatanswer`): a completed `result`'s last chunk holds the
 answer laid out (its first sentence as the headline, the rest as the detail), and is
 published without it if the bus refuses the chunk as too large; every heartbeat holds the
 prompt's kind of ask as `mark.ask`; and the terminal of a completed task that filed a kanban

@@ -375,6 +375,33 @@ class TestWriters(unittest.TestCase):
         with self.assertRaises(pms.StepDownError):
             pms._step_down_writer("no-pdb", "dev", "u")(self.tree, self.vcs, REPO, "b")
 
+    def test_step_down_for_risk_kind_writes_reason_deny_rule(self):
+        (self.tree / ar.RULES_FILE).write_text(
+            "version: 1\nautomerge:\n  allow:\n    - max_risk: low\n      environments: [dev]\n",
+            encoding="utf-8",
+        )
+        pms._step_down_writer("risk:REPLICA_COUNT_CHANGE", "dev", "https://github.com/acme/fleet/pull/12")(
+            self.tree, self.vcs, REPO, "b"
+        )
+        rules = ar.load(self.tree)
+        self.assertEqual(rules.status, ar.LOADED)
+        self.assertEqual(len(rules.deny), 1)
+        self.assertEqual(rules.deny[0].reason, "REPLICA_COUNT_CHANGE")
+        self.assertEqual(rules.deny[0].environments, ("dev",))
+        self.assertFalse(ar.decide_risk(rules, "low", "dev", reason_codes=["REPLICA_COUNT_CHANGE"]).allowed)
+        self.assertTrue(ar.decide_risk(rules, "low", "dev", reason_codes=["RESOURCE_LIMIT_INCREASE"]).allowed)
+        self.assertIn("REPLICA_COUNT_CHANGE", self.vcs.committed[0])
+
+    def test_step_down_for_risk_kind_refuses_duplicate_reason_deny(self):
+        (self.tree / ar.RULES_FILE).write_text(
+            "version: 1\nautomerge:\n  allow:\n    - max_risk: low\n      environments: [dev]\n"
+            "  deny:\n    - reason: REPLICA_COUNT_CHANGE\n      environments: [dev]\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(pms.StepDownError):
+            pms._step_down_writer("risk:REPLICA_COUNT_CHANGE", "dev", "u")(self.tree, self.vcs, REPO, "b")
+        self.assertFalse(hasattr(self.vcs, "committed"))
+
 
 class TestOpen(unittest.TestCase):
     def test_published_branch_without_a_pull_request_is_opened_as_is(self):

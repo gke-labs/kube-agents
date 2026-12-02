@@ -1087,7 +1087,7 @@ by the rule `slack_moments.answer_choices` applied on the Hermes Slack platform;
 declares its one next step on a last line of its own, `[next: <label>]`, carries that
 step as its only choice, `next` and not `primary`, and leaves the line out of `headline`, `detail`
 and `fold`, by `slack_moments.next_step`'s rule; the line is plumbing, so the text fallback
-leaves it out too (`slack_moments.visible_text`, the bridge's `visibleText`), and a renderer
+leaves it out too (`slack_moments.visible_text`, `chatanswer.VisibleText`), and a renderer
 without buttons shows the answer alone),
 the prompt's `mark.ask` on each `progress` heartbeat (the gateway draws the same kind on the ask
 when it accepts a human turn on any route, from the same keyword match, `a2a/lib/askkind`, so

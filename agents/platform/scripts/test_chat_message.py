@@ -17,8 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import chat_message as cm
 import slack_presenter as sp
 
-#: The Go port's shared cases (a2a/hermes-bridge/chat.go), whose expected values are this module's.
-BRIDGE_CASES = Path(__file__).resolve().parents[3] / "a2a" / "hermes-bridge" / "testdata" / "chat_cases.json"
+#: The Go port's shared cases (a2a/lib/chatanswer), whose expected values are this module's.
+BRIDGE_CASES = Path(__file__).resolve().parents[3] / "a2a" / "lib" / "chatanswer" / "testdata" / "chat_cases.json"
 CHAT_CASES = Path(__file__).resolve().parents[3] / "tests" / "conformance" / "chat"
 
 
