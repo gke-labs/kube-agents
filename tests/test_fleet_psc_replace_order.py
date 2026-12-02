@@ -8,7 +8,9 @@ the old object cannot go. The `replace_triggered_by` blocks in
 bench/tf/fleet/main.tf make each such replace carry the dependents with it,
 and OpenTofu destroys a dependent before what it depends on. A plan on a dev
 project that holds the objects shows the effect (`-replace=` each producer
-object); this test pins the blocks themselves.
+object); this test pins the blocks themselves. EXPECTED_TRIGGERS is kept by
+hand: a new reference among the psc_* objects that GCP updates in place needs
+its trigger in main.tf and its entry here.
 """
 
 import pathlib

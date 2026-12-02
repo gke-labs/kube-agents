@@ -1415,7 +1415,10 @@ resource "google_compute_network_peering" "mtu_peer_declared_to_default" {
 # groups and service attachments take no labels. The reconciler holds
 # roles/compute.networkAdmin and roles/compute.loadBalancerAdmin, which cover
 # every kind here; a later rename or replace of any of them is a delete the
-# reconcile refuses without a reconcile-allow.json entry. Catalogue role:
+# reconcile refuses without a reconcile-allow.json entry. A replace of a
+# producer object also replaces the dependents that name it (the
+# replace_triggered_by blocks below), so such a change lists every address in
+# that chain there, not only the object it changes. Catalogue role:
 # psc-rejected-endpoint.
 locals {
   psc_region          = regex("^(.*)-[a-z]$", var.zone)[0]
