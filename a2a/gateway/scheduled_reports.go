@@ -572,8 +572,10 @@ func (n *Notifier) postHomeReport(ctx context.Context, home, thread, text string
 
 // keepHomeReport keeps a scheduled report that landed for the reply under it,
 // as the notify route keeps a card's report (reply, Report): under the thread
-// it landed in, with no root, for the next human turn there to take once. A
-// reply in the thread names no task, so the thread's key is what finds it.
+// it landed in, with no root, for the next human turn that opens a task there
+// to carry once as a pushedReport part. A reply in the thread names no task, so
+// the thread's key is what finds it. Which executor reads the part is the
+// route's business (the hermes-bridge frames it; spec-chatops-gateway.md).
 func (n *Notifier) keepHomeReport(home string, r lib.NotifyReply, text string) {
 	if r.MessageID == "" {
 		return
@@ -600,7 +602,9 @@ func (n *Notifier) homeThreadConversation(home, landed string) string {
 	case lib.NotifyPlatformSlack:
 		return slackConversationID("", home, landed)
 	case lib.NotifyPlatformGchat:
-		return gchatConversationID(home, landed, "group")
+		// A threaded space's reply key. An unthreaded space or a group chat
+		// has no thread to reply in, so a report kept here is never taken.
+		return gchatConversationID(home, landed, sessionKindGroup)
 	case lib.NotifyPlatformTeams:
 		if teamsThreadInHome(landed, home) && landed != home {
 			return teamsConversationID(landed)

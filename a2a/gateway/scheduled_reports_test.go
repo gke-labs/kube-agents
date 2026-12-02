@@ -673,8 +673,8 @@ func TestACanceledScheduledRunDeliversNoReport(t *testing.T) {
 
 // TestAThreadReplyUnderAScheduledReportCarriesTheReport: a scheduled report the
 // route posted into the home channel is kept under the thread it landed in, so
-// the first human turn in that thread carries it to the session pod (the
-// pushedReport part), as a reply under a card's report does.
+// the first human turn in that thread carries it as a pushedReport part, as a
+// turn under a card's report does.
 func TestAThreadReplyUnderAScheduledReportCarriesTheReport(t *testing.T) {
 	t.Parallel()
 	r := startRig(t)
@@ -749,7 +749,7 @@ func TestTheHomeThreadKeyIsTheKeyAReplyThereArrivesUnder(t *testing.T) {
 	}{
 		{slack, "C9HOME", "1796167726.843039", slackConversationID("", "C9HOME", "1796167726.843039")},
 		{slack, "C9HOME", "", ""},
-		{gchat, testHome, testHome + "/threads/t1", gchatConversationID(testHome, testHome+"/threads/t1", "group")},
+		{gchat, testHome, testHome + "/threads/t1", gchatConversationID(testHome, testHome+"/threads/t1", sessionKindGroup)},
 		{teams, "19:home@thread.tacv2", "19:home@thread.tacv2;messageid=1", teamsConversationID("19:home@thread.tacv2;messageid=1")},
 		{teams, "19:home@thread.tacv2", "19:home@thread.tacv2", ""},
 		{teams, "19:home@thread.tacv2", "19:other@thread.tacv2;messageid=1", ""},
