@@ -4465,7 +4465,12 @@ class VcsBroker:
                         from risk_classifier import helm as _risk_helm
 
                         if decode_failed or _risk_helm.target_advances_external_consumer(
-                            bare_git, bare, target_tip, target_paths, root
+                            bare_git,
+                            bare,
+                            target_tip,
+                            target_paths,
+                            root,
+                            disable_gitattributes=True,
                         ):
                             stale_base = True
 

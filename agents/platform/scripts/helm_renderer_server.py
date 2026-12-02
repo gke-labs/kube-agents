@@ -13,8 +13,9 @@ Security boundary:
   anchors, aliases, merge keys, duplicate keys, case-folded duplicates, remote
   or unvendored dependencies, `condition`/`tags` gates, `requirements.yaml`,
   `Chart.lock`, `.helmignore`, and `crds/`), rejects offline-invisible template
-  directives (`lookup`, `.Capabilities`, `.Release.IsUpgrade`,
-  `.Release.IsInstall`, and non-trivial `.Release.*` expressions), and runs
+  directives (`lookup`, `tpl`, `.Capabilities`, `.Release.IsUpgrade`,
+  `.Release.IsInstall`, dynamic root-context access, and non-trivial
+  `.Release.*` expressions) across all files under `templates/`, and runs
   `helm template` with a scrubbed environment, disabled plugins/registries,
   strict wall-clock timeout, guaranteed process-group cleanup, and bounded
   output capture.
@@ -114,7 +115,6 @@ _RELEASE_NAME_RE = re.compile(r"\A[a-z0-9](?:[-a-z0-9]{0,51}[a-z0-9])?\Z")
 _SAFE_DEP_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _OPAQUE_ARCHIVE_SUFFIXES = (".tgz", ".tar.gz", ".tar", ".zip")
 _VALUES_SUFFIXES = (".yaml", ".yml")
-_TEMPLATE_SUFFIXES = (".yaml", ".yml", ".json", ".tpl")
 _DISALLOWED_CHART_FILES_LOWER = frozenset(
     {"requirements.yaml", "requirements.lock", "chart.lock", ".helmignore"}
 )
@@ -130,11 +130,16 @@ _ALLOWED_YAML_TAGS = frozenset(
         "tag:yaml.org,2002:map",
     }
 )
-_GO_ACTION_RE = re.compile(r"\{\{(.*?)\}\}", flags=re.DOTALL)
 _LOOKUP_CALL_RE = re.compile(r"(?<![.\w-])lookup\b")
+_TPL_CALL_RE = re.compile(r"(?<![.\w-])tpl\b")
 _CAPABILITIES_RE = re.compile(r"\.Capabilities\b")
 _DYNAMIC_ROOT_ACCESS_RE = re.compile(
-    r"\b(?:index|get|dig|pluck|values)\b[^}]*[\"'](?:Release|Capabilities)[\"']"
+    r"\b(?:index|get|dig|pluck|values|keys|pick|omit|unset|merge|mergeOverwrite|"
+    r"deepCopy|toJson|toYaml|toPrettyJson|toRawJson)\b[^|]*?(?:^|[\s(])(?:\.|\$)(?=[\s)|]|$)"
+    r"|(?:^|[\s(])(?:\.|\$)\s*\|\s*(?:index|get|dig|pluck|values|keys|pick|omit|unset|"
+    r"merge|mergeOverwrite|deepCopy|toJson|toYaml|toPrettyJson|toRawJson)\b"
+    r"|(?::=|(?:^|[^=!<>])=(?!=))\s*(?:\.|\$)(?=[\s)|]|$)"
+    r"|\b(?:with|range)\s+(?:\.|\$)(?=[\s)|]|$)"
 )
 _RELEASE_ANY_RE = re.compile(r"\.Release\b")
 _RELEASE_UNSAFE_FIELD_RE = re.compile(r"\.Release(?!\.(?:Name|Namespace)\b)")
@@ -458,23 +463,99 @@ def _casefold_mapping_unique(mapping: dict[str, Any], *, context: str) -> dict[s
     return folded
 
 
+def _iter_go_template_actions(text: str, rel_path: str) -> list[str]:
+    """Lex Go `text/template` `{{ ... }}` actions while respecting string/raw/rune literals."""
+    actions: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        start = text.find("{{", i)
+        if start == -1:
+            break
+        j = start + 2
+        # Optional left trim marker `{{- `
+        if j < n and text[j] == "-" and (j + 1 < n and text[j + 1].isspace()):
+            j += 1
+            while j < n and text[j].isspace():
+                j += 1
+        # Pure Go template comment `{{/* ... */}}`
+        if text.startswith("/*", j):
+            end_comment = text.find("*/", j + 2)
+            if end_comment == -1:
+                raise RenderValidationError(f"unclosed Go template comment in {rel_path!r}")
+            k = end_comment + 2
+            while k < n and text[k].isspace():
+                k += 1
+            if k < n and text[k] == "-":
+                k += 1
+            if not text.startswith("}}", k):
+                raise RenderValidationError(f"malformed Go template comment in {rel_path!r}")
+            i = k + 2
+            continue
+        body_start = j
+        in_double = False
+        in_raw = False
+        in_rune = False
+        closed = False
+        while j < n:
+            ch = text[j]
+            if in_double:
+                if ch == "\\":
+                    j += 2
+                    continue
+                if ch == '"':
+                    in_double = False
+                j += 1
+                continue
+            if in_raw:
+                if ch == "`":
+                    in_raw = False
+                j += 1
+                continue
+            if in_rune:
+                if ch == "\\":
+                    j += 2
+                    continue
+                if ch == "'":
+                    in_rune = False
+                j += 1
+                continue
+            if ch == '"':
+                in_double = True
+                j += 1
+                continue
+            if ch == "`":
+                in_raw = True
+                j += 1
+                continue
+            if ch == "'":
+                in_rune = True
+                j += 1
+                continue
+            if ch == "}" and j + 1 < n and text[j + 1] == "}":
+                body = text[body_start:j].strip()
+                if body.endswith("-"):
+                    body = body[:-1].rstrip()
+                actions.append(body)
+                i = j + 2
+                closed = True
+                break
+            j += 1
+        if not closed:
+            raise RenderValidationError(f"unclosed Go template action in {rel_path!r}")
+    return actions
+
+
 def scan_template_for_offline_directives(text: str, rel_path: str) -> None:
     """Reject Helm template directives whose behavior cannot be verified offline."""
-    last_end = 0
-    for match in _GO_ACTION_RE.finditer(text):
-        last_end = match.end()
-        body = match.group(1)
-        trimmed = body.strip()
-        if trimmed.startswith("-"):
-            trimmed = trimmed[1:].lstrip()
-        if trimmed.endswith("-"):
-            trimmed = trimmed[:-1].rstrip()
-        # Skip pure Go template comments only if they cannot close early.
-        if trimmed.startswith("/*") and trimmed.endswith("*/") and "*/" not in trimmed[2:-2]:
-            continue
+    for trimmed in _iter_go_template_actions(text, rel_path):
         if _LOOKUP_CALL_RE.search(trimmed):
             raise RenderValidationError(
                 f"offline-invisible Helm lookup directive in {rel_path!r} is not supported"
+            )
+        if _TPL_CALL_RE.search(trimmed):
+            raise RenderValidationError(
+                f"dynamic Helm tpl directive in {rel_path!r} is not supported offline"
             )
         if _CAPABILITIES_RE.search(trimmed):
             raise RenderValidationError(
@@ -482,7 +563,7 @@ def scan_template_for_offline_directives(text: str, rel_path: str) -> None:
             )
         if _DYNAMIC_ROOT_ACCESS_RE.search(trimmed):
             raise RenderValidationError(
-                f"dynamic Release/Capabilities lookup in {rel_path!r} is not supported"
+                f"dynamic root context access in {rel_path!r} is not supported"
             )
         if _RELEASE_ANY_RE.search(trimmed):
             if _RELEASE_UNSAFE_FIELD_RE.search(trimmed):
@@ -493,8 +574,6 @@ def scan_template_for_offline_directives(text: str, rel_path: str) -> None:
                 raise RenderValidationError(
                     f"conditional or derived .Release.Name/.Namespace in {rel_path!r} is not supported"
                 )
-    if "{{" in text[last_end:]:
-        raise RenderValidationError(f"unclosed Go template action in {rel_path!r}")
 
 
 def _is_under_templates_dir(rel_from_root: str) -> bool:
@@ -583,7 +662,7 @@ def _validate_chart_tree(dest_root: Path, chart_dir: str, extracted_files: set[s
                 raise RenderValidationError(f"case-variant Chart.yaml {rel!r} is not supported")
             chart_sub_dir = posixpath.dirname(rel)
             chart_yamls.append((rel, chart_sub_dir))
-        if _is_under_templates_dir(sub_rel) and base_low.endswith(_TEMPLATE_SUFFIXES):
+        if _is_under_templates_dir(sub_rel):
             try:
                 tmpl_text = (dest_root / rel).read_text(encoding="utf-8", errors="strict")
             except (OSError, UnicodeDecodeError) as exc:

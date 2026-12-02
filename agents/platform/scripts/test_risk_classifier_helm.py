@@ -900,6 +900,48 @@ class HelmSecurityRegressionTests(unittest.TestCase):
                     "chart/templates/d.yaml": b"{{/* ok */ lookup \"v1\" \"Namespace\" \"\" \"default\" }}\n",
                 },
             ),
+            (
+                "quoted_close_braces_bypass",
+                {
+                    "chart/Chart.yaml": b"apiVersion: v2\nname: app\nversion: 0.1.0\n",
+                    "chart/templates/d.yaml": b"{{- if and (ne \"}}\" \"\") (eq .Release.Namespace \"prod\") }}x{{- end }}\n",
+                },
+            ),
+            (
+                "backtick_close_braces_bypass",
+                {
+                    "chart/Chart.yaml": b"apiVersion: v2\nname: app\nversion: 0.1.0\n",
+                    "chart/templates/d.yaml": b"{{- if and (ne `}}` ``) .Release.IsUpgrade }}x{{- end }}\n",
+                },
+            ),
+            (
+                "dynamic_root_index_var",
+                {
+                    "chart/Chart.yaml": b"apiVersion: v2\nname: app\nversion: 0.1.0\n",
+                    "chart/templates/d.yaml": b"{{- $k := printf \"%s%s\" \"Cap\" \"abilities\" -}}{{- $c := index . $k -}}\n",
+                },
+            ),
+            (
+                "dynamic_root_alias",
+                {
+                    "chart/Chart.yaml": b"apiVersion: v2\nname: app\nversion: 0.1.0\n",
+                    "chart/templates/d.yaml": b"{{- $root := . -}}\n",
+                },
+            ),
+            (
+                "tpl_directive",
+                {
+                    "chart/Chart.yaml": b"apiVersion: v2\nname: app\nversion: 0.1.0\n",
+                    "chart/templates/d.yaml": b"{{ tpl .Values.extra . }}\n",
+                },
+            ),
+            (
+                "non_template_suffix_txt_helper",
+                {
+                    "chart/Chart.yaml": b"apiVersion: v2\nname: app\nversion: 0.1.0\n",
+                    "chart/templates/_helpers.txt": b"{{- define \"x\" -}}{{- if .Release.IsUpgrade }}y{{- end -}}{{- end -}}\n",
+                },
+            ),
         ]
         for label, entries in bad_charts:
             with self.subTest(case=label):
@@ -1268,6 +1310,44 @@ class HelmSecurityRegressionTests(unittest.TestCase):
                 {},
                 {"charts/web/requirements.yaml": "dependencies:\n  - name: ext\n    repository: https://example.com\n"},
             ),
+            (
+                "client_quoted_close_braces_bypass",
+                {
+                    "charts/web/templates/deployment.yaml": (
+                        _REAL_HELM_DEPLOYMENT_TMPL
+                        + "{{- if and (ne \"}}\" \"\") (eq .Release.Namespace \"prod\") }}\n{{- end }}\n"
+                    )
+                },
+                {"charts/web/values-dev.yaml": "env: dev\nnamespace: dev\nreplicas: 4\n"},
+            ),
+            (
+                "client_dynamic_root_index_var",
+                {
+                    "charts/web/templates/deployment.yaml": (
+                        _REAL_HELM_DEPLOYMENT_TMPL
+                        + "{{- $k := printf \"%s%s\" \"Cap\" \"abilities\" -}}{{- $c := index . $k -}}\n"
+                    )
+                },
+                {"charts/web/values-dev.yaml": "env: dev\nnamespace: dev\nreplicas: 4\n"},
+            ),
+            (
+                "client_tpl_directive",
+                {
+                    "charts/web/templates/deployment.yaml": (
+                        _REAL_HELM_DEPLOYMENT_TMPL + "{{ tpl .Values.extra . }}\n"
+                    )
+                },
+                {"charts/web/values-dev.yaml": "env: dev\nnamespace: dev\nreplicas: 4\n"},
+            ),
+            (
+                "client_untouched_txt_template_helper",
+                {
+                    "charts/web/templates/_helpers.txt": (
+                        "{{- define \"chart.spec\" -}}{{- if .Release.IsUpgrade }}hostNetwork: true{{- end -}}{{- end -}}\n"
+                    )
+                },
+                {"charts/web/values-dev.yaml": "env: dev\nnamespace: dev\nreplicas: 4\n"},
+            ),
         ]
         for label, extra_base, updates in artifact_cases:
             with self.subTest(case=label):
@@ -1602,6 +1682,46 @@ class HelmBrokerStaleBaseTests(unittest.TestCase):
 
                     # Unrelated non-YAML edit on main -> NOT stale.
                     _check_with_main_update("notes/unrelated.txt", "hello\n", expect_stale=False)
+                    # Unrelated YAML edit on main with pre-existing .gitattributes export-ignore -> NOT stale.
+                    _git(harness.work, "checkout", "-q", "main")
+                    _git(harness.work, "reset", "--hard", "-q", base_main)
+                    (harness.work / ".gitattributes").write_text("other/config.yaml export-ignore\n", encoding="utf-8")
+                    _git(harness.work, "add", ".gitattributes")
+                    _git(harness.work, "commit", "-q", "-m", "commit export-ignore on base")
+                    _git(harness.work, "push", "-q", "--force", "origin", "main")
+                    base_with_attrs = _git(harness.work, "rev-parse", "HEAD")
+                    pr_sha2 = harness._push_branch(
+                        "platform-agent/helm-dev-bump-attrs",
+                        {"charts/web/values-dev.yaml": "env: dev\nnamespace: dev\nreplicas: 5\n"},
+                    )
+                    harness.forge.proposals[902] = {
+                        "number": 902,
+                        "state": "open",
+                        "author": "kube-agents-bot",
+                        "source": "platform-agent/helm-dev-bump-attrs",
+                        "sourceRepo": "acme/infra",
+                        "sourceRevision": pr_sha2,
+                        "target": "main",
+                        "labels": [],
+                    }
+                    _git(harness.work, "checkout", "-q", "main")
+                    _git(harness.work, "reset", "--hard", "-q", base_with_attrs)
+                    (harness.work / "other").mkdir(parents=True, exist_ok=True)
+                    (harness.work / "other" / "config.yaml").write_text(
+                        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: unrelated\n", encoding="utf-8"
+                    )
+                    _git(harness.work, "add", "other/config.yaml")
+                    _git(harness.work, "commit", "-q", "-m", "unrelated yaml under export-ignore")
+                    _git(harness.work, "push", "-q", "--force", "origin", "main")
+                    broker_attrs = harness._make_broker(switch="on")
+                    with (
+                        mock.patch.dict(os.environ, {HELM_RENDERER_URL_ENV: url}),
+                        mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True),
+                    ):
+                        res_attrs = harness._risk_label(broker_attrs, 902)
+                    self.assertEqual(res_attrs["risk_level"], "low", res_attrs)
+                    self.assertFalse(res_attrs["stale_base"], res_attrs)
+
                     # Advancing chart template on main -> STALE.
                     _check_with_main_update(
                         "charts/web/templates/deployment.yaml",

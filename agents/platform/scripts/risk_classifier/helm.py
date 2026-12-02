@@ -11,9 +11,10 @@ Every invariant fails closed:
   dependencies, zero `condition`/`tags` dependency gates, zero Helm v1
   `requirements.yaml`/`requirements.lock`, zero `Chart.lock`/`.helmignore`,
   zero `crds/`, zero opaque `.tgz`/`.tar.gz` subcharts under `charts/`, and
-  zero offline-invisible template directives (`lookup`, `.Capabilities`,
-  `.Release.IsUpgrade`, `.Release.IsInstall`, or conditional/derived
-  `.Release.Name`/`.Release.Namespace`).
+  zero offline-invisible template directives (`lookup`, `tpl`, `.Capabilities`,
+  `.Release.IsUpgrade`, `.Release.IsInstall`, dynamic root-context access, or
+  conditional/derived `.Release.Name`/`.Release.Namespace`) across all files
+  under `templates/`.
 - Rejects symlinks, gitlinks, binary/oversized/integrity-error changes,
   governance/supply-chain/Terraform files, raw-blob secrets, cross-boundary
   path aggregation, unrecognized YAML/JSON files inside the chart directory
@@ -141,11 +142,16 @@ _NON_PATH_TOP_KEYS: frozenset[str] = frozenset(
     }
 )
 _SAFE_DEP_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
-_GO_ACTION_RE = re.compile(r"\{\{(.*?)\}\}", flags=re.DOTALL)
 _LOOKUP_CALL_RE = re.compile(r"(?<![.\w-])lookup\b")
+_TPL_CALL_RE = re.compile(r"(?<![.\w-])tpl\b")
 _CAPABILITIES_RE = re.compile(r"\.Capabilities\b")
 _DYNAMIC_ROOT_ACCESS_RE = re.compile(
-    r"\b(?:index|get|dig|pluck|values)\b[^}]*[\"'](?:Release|Capabilities)[\"']"
+    r"\b(?:index|get|dig|pluck|values|keys|pick|omit|unset|merge|mergeOverwrite|"
+    r"deepCopy|toJson|toYaml|toPrettyJson|toRawJson)\b[^|]*?(?:^|[\s(])(?:\.|\$)(?=[\s)|]|$)"
+    r"|(?:^|[\s(])(?:\.|\$)\s*\|\s*(?:index|get|dig|pluck|values|keys|pick|omit|unset|"
+    r"merge|mergeOverwrite|deepCopy|toJson|toYaml|toPrettyJson|toRawJson)\b"
+    r"|(?::=|(?:^|[^=!<>])=(?!=))\s*(?:\.|\$)(?=[\s)|]|$)"
+    r"|\b(?:with|range)\s+(?:\.|\$)(?=[\s)|]|$)"
 )
 _RELEASE_ANY_RE = re.compile(r"\.Release\b")
 _RELEASE_UNSAFE_FIELD_RE = re.compile(r"\.Release(?!\.(?:Name|Namespace)\b)")
@@ -472,23 +478,97 @@ def _casefold_mapping_unique(mapping: Mapping[str, Any], *, context: str) -> dic
     return folded
 
 
-def _scan_template_for_offline_directives(text: str, rel_path: str) -> None:
-    last_end = 0
-    for match in _GO_ACTION_RE.finditer(text):
-        last_end = match.end()
-        trimmed = match.group(1).strip()
-        if trimmed.startswith("-"):
-            trimmed = trimmed[1:].lstrip()
-        if trimmed.endswith("-"):
-            trimmed = trimmed[:-1].rstrip()
-        if trimmed.startswith("/*") and trimmed.endswith("*/") and "*/" not in trimmed[2:-2]:
+def _iter_go_template_actions(text: str, rel_path: str) -> list[str]:
+    """Lex Go `text/template` `{{ ... }}` actions while respecting string/raw/rune literals."""
+    actions: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        start = text.find("{{", i)
+        if start == -1:
+            break
+        j = start + 2
+        if j < n and text[j] == "-" and (j + 1 < n and text[j + 1].isspace()):
+            j += 1
+            while j < n and text[j].isspace():
+                j += 1
+        if text.startswith("/*", j):
+            end_comment = text.find("*/", j + 2)
+            if end_comment == -1:
+                raise _HelmUnsupported(f"unclosed Go template comment in {rel_path!r}")
+            k = end_comment + 2
+            while k < n and text[k].isspace():
+                k += 1
+            if k < n and text[k] == "-":
+                k += 1
+            if not text.startswith("}}", k):
+                raise _HelmUnsupported(f"malformed Go template comment in {rel_path!r}")
+            i = k + 2
             continue
+        body_start = j
+        in_double = False
+        in_raw = False
+        in_rune = False
+        closed = False
+        while j < n:
+            ch = text[j]
+            if in_double:
+                if ch == "\\":
+                    j += 2
+                    continue
+                if ch == '"':
+                    in_double = False
+                j += 1
+                continue
+            if in_raw:
+                if ch == "`":
+                    in_raw = False
+                j += 1
+                continue
+            if in_rune:
+                if ch == "\\":
+                    j += 2
+                    continue
+                if ch == "'":
+                    in_rune = False
+                j += 1
+                continue
+            if ch == '"':
+                in_double = True
+                j += 1
+                continue
+            if ch == "`":
+                in_raw = True
+                j += 1
+                continue
+            if ch == "'":
+                in_rune = True
+                j += 1
+                continue
+            if ch == "}" and j + 1 < n and text[j + 1] == "}":
+                body = text[body_start:j].strip()
+                if body.endswith("-"):
+                    body = body[:-1].rstrip()
+                actions.append(body)
+                i = j + 2
+                closed = True
+                break
+            j += 1
+        if not closed:
+            raise _HelmUnsupported(f"unclosed Go template action in {rel_path!r}")
+    return actions
+
+
+def _scan_template_for_offline_directives(text: str, rel_path: str) -> None:
+    for trimmed in _iter_go_template_actions(text, rel_path):
         if _LOOKUP_CALL_RE.search(trimmed):
             raise _HelmUnsupported(f"offline-invisible Helm lookup in {rel_path!r}")
+        if _TPL_CALL_RE.search(trimmed):
+            raise _HelmUnsupported(f"dynamic Helm tpl directive in {rel_path!r}")
         if _CAPABILITIES_RE.search(trimmed):
             raise _HelmUnsupported(f"offline-invisible .Capabilities in {rel_path!r}")
         if _DYNAMIC_ROOT_ACCESS_RE.search(trimmed):
-            raise _HelmUnsupported(f"dynamic Release/Capabilities access in {rel_path!r}")
+            raise _HelmUnsupported(f"dynamic root context access in {rel_path!r}")
         if _RELEASE_ANY_RE.search(trimmed):
             if _RELEASE_UNSAFE_FIELD_RE.search(trimmed):
                 raise _HelmUnsupported(f"offline-invisible .Release directive in {rel_path!r}")
@@ -496,8 +576,6 @@ def _scan_template_for_offline_directives(text: str, rel_path: str) -> None:
                 raise _HelmUnsupported(
                     f"conditional or derived .Release.Name/.Namespace in {rel_path!r}"
                 )
-    if "{{" in text[last_end:]:
-        raise _HelmUnsupported(f"unclosed Go template action in {rel_path!r}")
 
 
 def _validate_chart_rel_entry(
@@ -532,8 +610,7 @@ def _validate_chart_rel_entry(
     if top == CRDS_DIRNAME:
         raise _HelmUnsupported(f"chart CRD directory file {full_path!r} is not supported")
     if top == TEMPLATES_DIRNAME:
-        if base_low.endswith(_TEMPLATE_SUFFIXES):
-            template_files.append(full_path)
+        template_files.append(full_path)
         return
     if top == CHARTS_DIRNAME:
         if base_low.endswith(_OPAQUE_ARCHIVE_SUFFIXES):
@@ -953,9 +1030,17 @@ def target_advances_external_consumer(
     target_rev: str,
     target_changed_paths: list[str],
     scratch_dir: Path,
+    *,
+    disable_gitattributes: bool = True,
 ) -> bool:
     """Fail-closed check for whether `diff_base..target_tip` touched any external chart consumer."""
-    from .git_loader import _as_bytes, _parse_ls_tree_sizes, _read_blobs_via_archive, _run_git
+    from .git_loader import (
+        _as_bytes,
+        _parse_ls_tree_sizes,
+        _read_blobs_via_archive,
+        _run_git,
+        _temporary_disable_gitattributes,
+    )
 
     if not target_changed_paths:
         return False
@@ -973,34 +1058,35 @@ def target_advances_external_consumer(
     if not yaml_candidates:
         return False
     try:
-        proc = _run_git(
-            runner,
-            repo_dir,
-            "--literal-pathspecs",
-            "ls-tree",
-            "-r",
-            "-l",
-            "-z",
-            target_rev,
-            "--",
-            *yaml_candidates,
-        )
-        sizes = _parse_ls_tree_sizes(_as_bytes(proc.stdout))
-        present = sorted(sizes.keys())
-        if not present:
-            return False
-        if any(sizes[p] > MAX_FILE_BYTES for p in present):
-            return True
-        budget = [MAX_TOTAL_BYTES]
-        blobs, mismatch, oversized = _read_blobs_via_archive(
-            runner,
-            repo_dir,
-            target_rev,
-            present,
-            scratch_dir,
-            expected_sizes=sizes,
-            remaining_budget=budget,
-        )
+        with _temporary_disable_gitattributes(repo_dir, enabled=disable_gitattributes):
+            proc = _run_git(
+                runner,
+                repo_dir,
+                "--literal-pathspecs",
+                "ls-tree",
+                "-r",
+                "-l",
+                "-z",
+                target_rev,
+                "--",
+                *yaml_candidates,
+            )
+            sizes = _parse_ls_tree_sizes(_as_bytes(proc.stdout))
+            present = sorted(sizes.keys())
+            if not present:
+                return False
+            if any(sizes[p] > MAX_FILE_BYTES for p in present):
+                return True
+            budget = [MAX_TOTAL_BYTES]
+            blobs, mismatch, oversized = _read_blobs_via_archive(
+                runner,
+                repo_dir,
+                target_rev,
+                present,
+                scratch_dir,
+                expected_sizes=sizes,
+                remaining_budget=budget,
+            )
         if mismatch or oversized or len(blobs) != len(present):
             return True
         for raw in blobs.values():
