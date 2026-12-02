@@ -860,6 +860,28 @@ MUTATIONS: list[Mutation] = [
         "so the task of a neighbour cluster reads the excluded cluster's series and traces",
     ),
     Mutation(
+        "A3-relay-body-skips-the-profile-log-clause",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE and getattr(principal, "role", "") == CALLER_ROLE_PROFILE:\n',
+         '        if False:\n'),
+        "test_A3_a_profile_log_read_through_the_relay_leaves_out_the_installs_two_namespaces",
+        "give each caller of the relay the one exclusion clause, so a profile "
+        "task reads the container logs of the platform and profile namespaces "
+        "through the relay while its gcloud logging read leaves them out",
+    ),
+    Mutation(
+        "A3-relay-log-clause-only-with-an-exclusion",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ('    excluded = exclusions.log_exclusion_clause() if exclusions is not None else None\n',
+         '    excluded = exclusions.log_exclusion_clause() if exclusions is not None else None\n'
+         '    if excluded is None:\n'
+         '        return text\n'),
+        "test_A3_a_profile_log_read_through_the_relay_leaves_out_the_installs_two_namespaces",
+        "return the caller's filter when the install excludes nothing, as "
+        "filter_with_exclusion does, so the log rule holds only on an install "
+        "that excludes a cluster",
+    ),
+    Mutation(
         "A3-inject-auth",
         "agents/platform/scripts/session_kv_server.py",
         ('"/sessions/{session_id}/inject", dependencies=[Depends(verify_api_key)])',
