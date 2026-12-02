@@ -903,8 +903,16 @@ _OPERATOR_KEY_SECRET_MESSAGE = (
 # Flags whose value is a namespace or a label selector, never a resource kind:
 # their values are not read for the Secret kind or a key Secret's name.
 _KEY_SECRET_IGNORED_VALUE_FLAGS = frozenset({"-n", "--namespace", "-l", "--selector"})
-# `kubectl get events` spellings, which list Event objects (metadata only).
-_EVENTS_RESOURCE_SPELLINGS = frozenset({"ev", "event", "events", "events.v1", "events.v1.", "events.events.k8s.io"})
+# Flags whose value names the resource a command reads: an events `--for`
+# target and a `--raw` path. The Secret kind is read from these values and from
+# bare arguments, never from another flag's value, so a field selector's
+# `involvedObject.kind=Secret` or an output template does not name it.
+_KEY_SECRET_KIND_VALUE_FLAGS = frozenset({"--for", "--raw"})
+# Command flags that take a separate value, beyond kubectl's global ones in
+# _KUBECTL_FLAGS_WITH_VALUE, so that value is not read as a bare argument.
+_KEY_SECRET_COMMAND_FLAGS_WITH_VALUE = frozenset(
+    {"-o", "--output", "--field-selector", "--sort-by", "--template", "-L", "--label-columns", "--chunk-size"}
+)
 # What separates the parts of one kubectl argument that may each name a
 # resource: a comma-joined target list, a flag's or a selector's `=`/`==`,
 # and quotes or whitespace carried inside one argument.
@@ -1704,24 +1712,43 @@ def _kubectl_operator_key_secret_refusal(argv: list[str], verb: tuple[str, ...])
     """
     if verb[:1] in (("auth",), ("events",)):
         return None
-    texts: list[str] = []
-    skip_value = False
+    # Every argument but a namespace or selector value is read for a key
+    # Secret's name; only bare arguments and the --for and --raw values are
+    # read for the Secret kind.
+    name_texts: list[str] = []
+    kind_texts: list[str] = []
+    value_of: str | None = None
     for token in argv[1:]:
-        if skip_value:
-            skip_value = False
+        text = _percent_decode(token).lower()
+        if value_of is not None:
+            flag, value_of = value_of, None
+            if flag in _KEY_SECRET_IGNORED_VALUE_FLAGS:
+                continue
+            name_texts.append(text)
+            if flag in _KEY_SECRET_KIND_VALUE_FLAGS:
+                kind_texts.append(text)
             continue
-        if token in _KEY_SECRET_IGNORED_VALUE_FLAGS:
-            skip_value = True
+        if token.startswith("-"):
+            flag, separator, value = token.partition("=")
+            if flag in _KEY_SECRET_IGNORED_VALUE_FLAGS:
+                value_of = None if separator else flag
+                continue
+            if not separator and (
+                flag in _KEY_SECRET_KIND_VALUE_FLAGS
+                or flag in _KUBECTL_FLAGS_WITH_VALUE
+                or flag in _KEY_SECRET_COMMAND_FLAGS_WITH_VALUE
+            ):
+                value_of = flag
+                continue
+            name_texts.append(text)
+            if separator and flag in _KEY_SECRET_KIND_VALUE_FLAGS:
+                kind_texts.append(_percent_decode(value).lower())
             continue
-        if token.partition("=")[0] in _KEY_SECRET_IGNORED_VALUE_FLAGS:
-            continue
-        texts.append(_percent_decode(token).lower())
-    positionals = [text for text in texts if not text.startswith("-")]
-    if positionals[1:2] and positionals[1].split(",")[0] in _EVENTS_RESOURCE_SPELLINGS:
+        name_texts.append(text)
+        kind_texts.append(text)
+    if not any(_operator_key_secret_word(text) for text in name_texts):
         return None
-    if not any(_operator_key_secret_word(text) for text in texts):
-        return None
-    if not any(_argument_names_secret_kind(text) for text in texts):
+    if not any(_argument_names_secret_kind(text) for text in kind_texts):
         return None
     return Decision(
         allowed=False,

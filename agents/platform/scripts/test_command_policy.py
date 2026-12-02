@@ -732,6 +732,24 @@ class KubectlOperatorKeySecretRefusalTest(unittest.TestCase):
         self.assertFalse(decision.allowed)
         self.assertEqual("kubernetes.secret-read-forbidden", decision.rule_id)
 
+    def test_events_reads_stay_allowed_whatever_flags_come_first(self):
+        name = "agent-a2a-task-signing-key"
+        selector = f"--field-selector=involvedObject.kind=Secret,involvedObject.name={name}"
+        for argv in (
+            ["kubectl", "--context", "prod", "get", "events", selector],
+            ["kubectl", "get", "-o", "json", "events", selector],
+            ["kubectl", "get", "--request-timeout", "5s", "ev", selector],
+            ["kubectl", "-n", "kube-agents", "get", "events", "--field-selector", selector.partition("=")[2]],
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(evaluate(argv).allowed, argv)
+
+    def test_a_secret_target_in_a_list_after_events_gets_this_rule(self):
+        name = "agent-a2a-task-signing-key"
+        self.assertRefused(["kubectl", "get", f"events,secrets/{name}"])
+        self.assertRefused(["kubectl", "--context", "prod", "get", f"secret/{name}"])
+        self.assertRefused(["kubectl", "get", "secret", "-o", "yaml", name])
+
     def test_namespace_and_selector_values_do_not_name_the_secret_kind(self):
         name = "agent-a2a-task-signing-key"
         self.assertTrue(evaluate(["kubectl", "get", "pods", "-l", f"secret={name}"]).allowed)
