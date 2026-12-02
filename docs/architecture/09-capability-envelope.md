@@ -275,7 +275,8 @@ claims (#7733). A dispatcher from before the claims forwards none, and an instal
 rolls back past the release that reads them can run one beside a gateway that mints them; refusing
 there would stop every claimed run, and running without the claims only lowers the task's
 authority. A request carrying some claims that differ from the grant's, or claims the grant lacks,
-is still refused. Any other verb carrying `profile`, `tier`, `trigger` or a run claim is
+is still refused, and so is a claimless request against a grant binding a scheduled run: that
+claim restricts the task rather than granting anything, so it can't be stripped. Any other verb carrying `profile`, `tier`, `trigger` or a run claim is
 refused rather than having the fields ignored. These refusals are verb refusals, so they keep their
 reasons. That tells the asker which tier and profile the grant carries, which the split above
 allows: the asker is the leaf delegate, already holding the capability.

@@ -368,11 +368,23 @@ func TestAnUnattendedModeTierUnderAnotherNameTakesNoInteractiveOrScheduledRun(t 
 // it. A request with only some stripped still differs from the grant, and is
 // refused both by PermitsProfile and over the wire. Every grant that binds a
 // claim gets the downgrade; one binding none answers a claimless request as
-// checked, the claims being equal.
+// checked, the claims being equal. A grant binding a scheduled run never
+// gets it: that claim restricts, so stripping it is refused.
 func TestAStrippedRequestNeverPassesAClaimGatedCheck(t *testing.T) {
+	// A scheduled run is a deny marker, not an authority, so a grant binding
+	// one never gets the downgrade: a request stripped of it is refused.
+	t.Run("every claim stripped against a scheduled grant", func(t *testing.T) {
+		if _, err := PermitsProfile(scheduledGrant(), "tse", TierRead, targetInScope, nil, RunClaims{}); err == nil {
+			t.Fatal("PermitsProfile permitted a claimless request against a grant binding a scheduled run")
+		}
+		s := newStore()
+		ref := s.write(t, rootKey(t, gwTask), scheduledGrant())
+		if got := askRun(t, s, podA, ref, RunClaims{}); got.Allowed || got.RunClaimsChecked {
+			t.Fatalf("the verifier answered %+v; want refused", got)
+		}
+	})
 	for name, g := range map[string]Entry{
 		"an interactive grant": interactiveGrant(),
-		"a scheduled grant":    scheduledGrant(),
 	} {
 		t.Run("every claim stripped against "+name, func(t *testing.T) {
 			checked, err := PermitsProfile(g, "tse", TierRead, targetInScope, nil, RunClaims{})

@@ -387,7 +387,8 @@ leave open:
   verifier allows a request carrying no run claims at all against a grant binding some, but without
   `runClaimsChecked`, so that task runs without them too (#7733): an install that skips or rolls
   back past the release that forwards them keeps running claimed tasks, with less authority, never
-  more. A request carrying some claims that differ from the grant's is still refused; a task that gets no `proxyToken` drops them, logged by
+  more. A request carrying some claims that differ from the grant's is still refused, and so is a
+  claimless one against a grant binding a scheduled run, which restricts rather than grants; a task that gets no `proxyToken` drops them, logged by
   field name (#5624). A `script` must also be one
   the profile allowlists in `spec.scripts`, which the operator renders into the dispatch config with
   each script's path and timeout. A script-run task's path comes from that render, never from the

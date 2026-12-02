@@ -155,7 +155,8 @@ func Permits(e Entry, v Verb, r Scope) error {
 // Unchecked, the dispatcher mints none of the claims into any credential,
 // so the task runs with less authority than its grant, never more. A
 // request naming some claims that differ from the grant's, or claims the
-// grant lacks, is still refused.
+// grant lacks, is still refused, and so is a claimless request against a
+// grant binding a scheduled run (a restriction, not an authority).
 func PermitsProfile(e Entry, profile string, tier Tier, r Scope, trigger *Trigger, claims RunClaims) (claimsChecked bool, err error) {
 	if err := Permits(e, VerbProfileRun, r); err != nil {
 		return false, err
@@ -184,7 +185,12 @@ func PermitsProfile(e Entry, profile string, tier Tier, r Scope, trigger *Trigge
 		return false, refuse("the request's trigger is not the grant's")
 	}
 	// The downgrade, above: none asked, some bound, so permitted unchecked.
-	if claims.none() && !e.runClaims().none() {
+	// Never for a grant that binds a scheduled run: that claim is a deny
+	// marker (scheduled work gets the schedule tool's reads only), so
+	// stripping it would lift a restriction rather than drop an authority.
+	// No dispatcher from before #7644 can meet one, as the marker ships
+	// after those readers, so the comparison below refuses it.
+	if claims.none() && !e.runClaims().none() && e.ScheduledRun == nil {
 		return false, nil
 	}
 	// The run claims, each held to the grant's as the trigger is (#4685,

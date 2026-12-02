@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -195,8 +196,6 @@ func TestAStrippedRequestNeverPassesAClaimGatedCheck(t *testing.T) {
 	}{
 		"an interactive grant, no cluster": {interactive, nil},
 		"an interactive grant, a cluster":  {interactive, clusterParams},
-		"a scheduled grant, no cluster":    {scheduled, nil},
-		"a scheduled grant, a cluster":     {scheduled, clusterParams},
 	} {
 		t.Run("every claim stripped against "+name, func(t *testing.T) {
 			w, pub, logs, b := claimsRun(t, permitsVerifier{tc.grant}, "read", lib.SubmitKindTop, "", tc.params)
@@ -223,6 +222,19 @@ func TestAStrippedRequestNeverPassesAClaimGatedCheck(t *testing.T) {
 			}
 			if strings.Contains(logs.String(), "run claims dropped") {
 				t.Errorf("claims logged as dropped though none were checked:\n%s", logs.String())
+			}
+		})
+	}
+	// A grant binding a scheduled run never gets the downgrade: stripping a
+	// restriction is refused, and the task is confirmed with nothing.
+	for _, params := range []map[string]string{nil, clusterParams} {
+		t.Run(fmt.Sprintf("every claim stripped against a scheduled grant, cluster %v", params != nil), func(t *testing.T) {
+			w, _, _, b := claimsRun(t, permitsVerifier{scheduled}, "read", lib.SubmitKindTop, "", params)
+			if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateRejected || !hasReason(ts, ReasonVerifierRefused) {
+				t.Fatalf("terminal %+v; want refused by the verifier", ts)
+			}
+			if confirms := confirmsOf(w); len(confirms) != 0 {
+				t.Fatalf("a refused run was confirmed: %+v", confirms)
 			}
 		})
 	}
