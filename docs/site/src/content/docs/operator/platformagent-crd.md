@@ -1352,13 +1352,14 @@ spec:
   `gcloud logging read` or the broker's Logging relay, leaves out the cluster's entries. The broker
   adds one clause to the filter that matches the cluster's name, in any project and location, so a
   cluster that shares an excluded cluster's name loses its entries too. It refuses a
-  filter it can't add one to safely. A node's own entries, such as its serial console log and the
-  audit entries about it, carry no cluster name, so the clause matches them by the node's instance
-  name: `gke-` or `gk3-`, then the cluster's name and a hyphen, or its first 16 characters when it is
-  longer. The nodes of a cluster whose name starts with the excluded name and a hyphen, or with those
-  16 characters, lose those entries too. An entry that names a node by its instance id alone stays in.
-  `gcloud compute instances get-serial-port-output` is refused for such a node, as
-  `scope.excluded-cluster`.
+  filter it can't add one to safely.
+
+  A node's own entries, such as its serial console log and the audit entries about it, carry no
+  cluster name. So the clause matches them by the node's instance name: `gke-` or `gk3-`, then the
+  cluster's name and a hyphen, or its first 16 characters when it is longer. A cluster whose name
+  starts with the excluded name and a hyphen, or with those 16 characters, loses its node entries too.
+  An entry that names a node by its instance id alone stays in. `gcloud compute instances
+get-serial-port-output` is refused for such a node, as `scope.excluded-cluster`.
 
   A session's or profile task's `gcloud container clusters list` and `gcloud container operations
 list` leave an excluded cluster out too. The broker adds a `--filter` clause that matches its name,
