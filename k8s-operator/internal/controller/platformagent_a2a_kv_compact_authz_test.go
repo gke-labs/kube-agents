@@ -18,26 +18,10 @@ import (
 const a2aKVCompactStandInPW = "pw-kv-compact-stand-in"
 
 // a2aWithKVCompactStandIn returns conf with the kv-compact stand-in added to
-// the TRUSTED account's users, as a2aWithProvisionStandIn adds provision's.
+// the TRUSTED account's users.
 func a2aWithKVCompactStandIn(t *testing.T, conf string) string {
 	t.Helper()
-	trusted := strings.Index(conf, "\n  TRUSTED {\n")
-	if trusted < 0 {
-		t.Fatal("no TRUSTED account in the rendered nats.conf")
-	}
-	const usersOpen = "\n    users [\n"
-	users := strings.Index(conf[trusted:], usersOpen)
-	if users < 0 {
-		t.Fatal("no users list in the TRUSTED account")
-	}
-	at := trusted + users + len(usersOpen)
-	id := kvCompactIdentity(a2aTestAgent(), a2aTestAgent().Namespace)
-	conf = conf[:at] + renderA2AStaticUser(id, func(string) string { return a2aKVCompactStandInPW }) + conf[at:]
-	const bypass = "auth_users: [ "
-	if strings.Count(conf, bypass) != 1 {
-		t.Fatal("no single auth_users list in the rendered nats.conf")
-	}
-	return strings.Replace(conf, bypass, bypass+a2aKVCompactUser+", ", 1)
+	return a2aWithStaticTrustedUser(t, conf, kvCompactIdentity(a2aTestAgent(), a2aTestAgent().Namespace), a2aKVCompactStandInPW)
 }
 
 // a2aKVCompactTestMarkers is how many delete markers the gateway leaves in
