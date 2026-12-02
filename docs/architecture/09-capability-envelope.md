@@ -564,7 +564,8 @@ carries it and what it does not say. It does not say "past the human who asked":
 with the gateway's own install-wide tier and scope, the same for every requester. A profile root
 takes its route's tier and scope. For a person's turn the tier is the one the turn's authors share,
 refused among other cases if they differ or if it doesn't fit under the install's `AuthorityTier`;
-a schedule's task takes the unattended tier, and a profile task's child its parent's. The scope is
+a schedule's task takes the unattended tier, and a profile task's child its parent's (the read
+tier under an unattended parent). The scope is
 the install namespace or the task's target cluster. A person's profile root may also name its requester, which is compared for equality,
 never used as a bound. §5's "no requester a check bounds by" below is the envelope's side of
 this: who asked can choose a profile root's tier, but the envelope carries the tier, not who asked. What carries what the bound does say: the two delegate rules above, a

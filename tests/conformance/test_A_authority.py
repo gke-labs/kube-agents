@@ -531,22 +531,31 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
 
     def test_A3_the_minted_claims_reach_the_grant_unchanged(self) -> None:
         gateway = h.path_of("a2a_run_claims").parent
-        calls, block_sets = [], []
+        calls, block_uses = [], []
         for path in sorted(gateway.glob("*.go")):
             if path.name.endswith("_test.go"):
                 continue
             code = self._without_comments(path.read_text(encoding="utf-8"))
             calls += [path.name] * len(re.findall(r"\brunClaimsFor\b", code))
-            block_sets += [path.name] * len(re.findall(r"\.RunClaims\s*=[^=]", code))
+            block_uses += [
+                (path.name, " ".join(line.split()))
+                for line in code.splitlines()
+                if re.search(r"(?<!capability)\.RunClaims\b|\bRunClaims\s*:", line)
+            ]
         self.assertEqual(
             calls, ["gateway.go", "run_claims.go"],
             "runClaimsFor is named somewhere other than its definition and the one task start; "
             "a second call site can mint claims the rows above don't see",
         )
         self.assertEqual(
-            block_sets, ["gateway.go"],
-            "an authority block's runClaims is set somewhere other than the task start's one "
-            "rendering, so the block can differ from the grant",
+            block_uses,
+            [
+                ("gateway.go", "ts.Authority.RunClaims = authorityRunClaims(claims)"),
+                ("gateway.go", "Interactive: ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive,"),
+            ],
+            "an authority block's runClaims is written somewhere other than the task start's one "
+            "rendering (a whole-field or subfield write, or a struct-literal field), or read "
+            "somewhere new, so the block can differ from the grant",
         )
         start = " ".join(self._without_comments(h.text("a2a_task_start")).split())
         handoff = re.search(

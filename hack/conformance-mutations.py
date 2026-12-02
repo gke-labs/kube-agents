@@ -3064,6 +3064,26 @@ Mutation(
         "minted, so the block differs from the grant and steering reads it",
     ),
     Mutation(
+        "A3-run-claims-block-subfield-after-mint",
+        "a2a/gateway/gateway.go",
+        ("\tcapRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)\n",
+         "\tcapRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)\n"
+         "\tif ts.Authority.RunClaims != nil {\n\t\tts.Authority.RunClaims.Interactive = true\n\t}\n"),
+        "test_A3_the_minted_claims_reach_the_grant_unchanged",
+        "set the block's interactive claim through a subfield after the "
+        "mint, which a whole-field write check doesn't see",
+    ),
+    Mutation(
+        "A3-run-claims-block-literal-after-mint",
+        "a2a/gateway/gateway.go",
+        ("\tcapRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)\n",
+         "\tcapRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)\n"
+         "\tts.Authority = Authority{Via: ts.Authority.Via, RunClaims: &AuthorityRunClaims{Interactive: true}}\n"),
+        "test_A3_the_minted_claims_reach_the_grant_unchanged",
+        "rebuild the authority block as a struct literal after the mint, "
+        "naming an interactive claim the grant doesn't carry",
+    ),
+    Mutation(
         "A3-run-claims-comment-on-the-case-line",
         "a2a/gateway/run_claims.go",
         ("\tcase discordBackend, slackBackend, gchatBackend, teamsBackend, injectBackend:\n",
