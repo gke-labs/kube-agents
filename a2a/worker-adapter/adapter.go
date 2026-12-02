@@ -253,7 +253,7 @@ type Config struct {
 	WriteRefusalDir string
 
 	// TurnCredentialFile is a session pod's per-turn credential file
-	// (CREDENTIAL_PROXY_TASK_TOKEN_FILE, on a tmpfs emptyDir the gateway
+	// (CREDENTIAL_PROXY_SESSION_TOKEN_FILE, on a tmpfs emptyDir the gateway
 	// mounts). Every turn removes whatever is there first, writes the token
 	// of a turn whose submission carries a sessionTurnCredential part, names
 	// the file in that turn's harness environment only, and removes it when
