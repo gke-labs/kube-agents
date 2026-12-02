@@ -729,7 +729,8 @@ func TestAFailedScheduledReportPostKeepsNothing(t *testing.T) {
 
 // TestTheHomeThreadKeyIsTheKeyAReplyThereArrivesUnder: the key a scheduled
 // report is kept under is the session key the backend gives a reply in that
-// thread; a backend with no one thread key keeps nothing.
+// thread; a post with no thread of its own, or one outside the home, keeps
+// nothing.
 func TestTheHomeThreadKeyIsTheKeyAReplyThereArrivesUnder(t *testing.T) {
 	t.Parallel()
 	slack, err := NewSlackNotifier(&fakeNotifyPoster{}, "C9HOME", nil)
@@ -749,7 +750,9 @@ func TestTheHomeThreadKeyIsTheKeyAReplyThereArrivesUnder(t *testing.T) {
 		{slack, "C9HOME", "1796167726.843039", slackConversationID("", "C9HOME", "1796167726.843039")},
 		{slack, "C9HOME", "", ""},
 		{gchat, testHome, testHome + "/threads/t1", gchatConversationID(testHome, testHome+"/threads/t1", "group")},
-		{teams, "19:home@thread.tacv2", "19:home@thread.tacv2;messageid=1", ""},
+		{teams, "19:home@thread.tacv2", "19:home@thread.tacv2;messageid=1", teamsConversationID("19:home@thread.tacv2;messageid=1")},
+		{teams, "19:home@thread.tacv2", "19:home@thread.tacv2", ""},
+		{teams, "19:home@thread.tacv2", "19:other@thread.tacv2;messageid=1", ""},
 	} {
 		if got := c.n.homeThreadConversation(c.home, c.landed); got != c.want {
 			t.Errorf("%s %q %q: key = %q, want %q", c.n.backend, c.home, c.landed, got, c.want)

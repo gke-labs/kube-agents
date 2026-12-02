@@ -589,9 +589,9 @@ func (n *Notifier) keepHomeReport(home string, r lib.NotifyReply, text string) {
 
 // homeThreadConversation is the session key a reply in the home thread a post
 // landed in arrives under (landed: the poster's thread), or "" when there is
-// none to name. Teams is left out: a channel reply's key is the conversation id
-// with the message id of the thread's root, which the notify post does not
-// answer with.
+// none to name. On Teams the poster answers a channel post with the thread's
+// conversation id (teamsNotifyLanded: the channel and ";messageid=" the root),
+// which is the key a reply there joins; a chat with no threads keeps nothing.
 func (n *Notifier) homeThreadConversation(home, landed string) string {
 	if home == "" || landed == "" {
 		return ""
@@ -601,6 +601,10 @@ func (n *Notifier) homeThreadConversation(home, landed string) string {
 		return slackConversationID("", home, landed)
 	case lib.NotifyPlatformGchat:
 		return gchatConversationID(home, landed, "group")
+	case lib.NotifyPlatformTeams:
+		if teamsThreadInHome(landed, home) && landed != home {
+			return teamsConversationID(landed)
+		}
 	}
 	return ""
 }
