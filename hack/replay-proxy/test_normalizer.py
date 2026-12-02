@@ -1147,6 +1147,7 @@ class RunbookShaTest(unittest.TestCase):
 
     def test_other_values_under_a_sha_key_stay(self):
         for doc in ({"sha": RECORDED_SHA[:12]}, {"sha": ""}, {"sha": RECORDED_SHA.upper()}, {"sha": "main"},
+                    {"sha": RECORDED_SHA + "\n"},
                     {"blob_sha": RECORDED_SHA}, {"sha256": RECORDED_SHA}):
             with self.subTest(doc=doc):
                 self.assertEqual(json.loads(norm(json.dumps(doc))), doc)
