@@ -88,6 +88,28 @@ MAX_KUSTOMIZE_DEPTH = 8
 MAX_KUSTOMIZE_FILES = 200
 MAX_KUSTOMIZE_RESOURCES = 200
 MAX_KUSTOMIZE_OVERLAYS = 50
+MAX_EXTERNAL_KUSTOMIZATIONS = 200
+
+_PURE_AGGREGATOR_KEYS: frozenset[str] = frozenset({"apiVersion", "kind", "metadata", "resources", "bases"})
+_NON_PATH_TOP_KEYS: frozenset[str] = frozenset(
+    {
+        "apiVersion",
+        "kind",
+        "metadata",
+        "namespace",
+        "commonAnnotations",
+        "commonLabels",
+        "labels",
+        "namePrefix",
+        "nameSuffix",
+        "images",
+        "replicas",
+        "vars",
+        "sortOptions",
+        "buildMetadata",
+    }
+)
+_SYMLINK_OR_GITLINK_MODES: frozenset[str] = frozenset({"120000", "160000"})
 
 _LITERAL_TARGET_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$")
@@ -697,6 +719,88 @@ class _GitTreeReader:
         referenced_out.add(path)
         return blobs[path]
 
+    def list_kustomizations_and_specials(
+        self,
+    ) -> tuple[dict[str, tuple[str, str, int]], frozenset[str]]:
+        """List all kustomization-named entries and symlink/gitlink paths in `self.rev`."""
+        from .git_loader import _as_bytes, _run_git
+
+        proc = _run_git(
+            self.runner,
+            self.repo_dir,
+            "ls-tree",
+            "-r",
+            "-l",
+            "-z",
+            self.rev,
+        )
+        kustomizations: dict[str, tuple[str, str, int]] = {}
+        specials: set[str] = set()
+        raw = _as_bytes(proc.stdout)
+        for rec in raw.split(b"\x00"):
+            if not rec:
+                continue
+            if b"\t" not in rec:
+                raise _KustomizeUnsupported("malformed ls-tree record while scanning kustomizations")
+            meta_b, path_b = rec.split(b"\t", 1)
+            parts = meta_b.decode("ascii", errors="replace").split()
+            if len(parts) < 4:
+                raise _KustomizeUnsupported("malformed ls-tree metadata while scanning kustomizations")
+            mode, obj_type, _, size_s = parts[0], parts[1], parts[2], parts[3]
+            size = int(size_s) if size_s.isdigit() else 0
+            try:
+                p_str = path_b.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise _KustomizeUnsupported("non-UTF-8 path in tree while scanning kustomizations") from exc
+            if mode in _SYMLINK_OR_GITLINK_MODES or obj_type != "blob":
+                specials.add(p_str)
+            if _is_kustomization_basename(p_str):
+                kustomizations[p_str] = (mode, obj_type, size)
+                self._meta_cache[p_str] = (mode, obj_type, size)
+        return kustomizations, frozenset(specials)
+
+    def read_regular_files_batch(
+        self,
+        entries: dict[str, tuple[str, str, int]],
+    ) -> dict[str, bytes]:
+        """Batch-read regular blobs via one `git archive` call, honoring `MAX_FILE_BYTES` and budget."""
+        from .git_loader import _read_blobs_via_archive
+
+        result: dict[str, bytes] = {}
+        to_fetch: list[str] = []
+        expected_sizes: dict[str, int] = {}
+        pending_bytes = 0
+        for path, (mode, obj_type, size) in sorted(entries.items()):
+            if obj_type != "blob" or mode not in _REGULAR_FILE_MODES:
+                raise _KustomizeUnsupported(f"non-regular kustomization file {path!r} (mode {mode})")
+            if path in self._blob_cache:
+                result[path] = self._blob_cache[path]
+                continue
+            if size > MAX_FILE_BYTES or pending_bytes + size > self.remaining_budget[0]:
+                raise _KustomizeUnsupported(f"kustomization file {path!r} exceeds size budget")
+            pending_bytes += size
+            to_fetch.append(path)
+            expected_sizes[path] = size
+        if to_fetch:
+            blobs, mismatch, oversized = _read_blobs_via_archive(
+                self.runner,
+                self.repo_dir,
+                self.rev,
+                to_fetch,
+                self.scratch_dir,
+                expected_sizes=expected_sizes,
+                remaining_budget=self.remaining_budget,
+            )
+            if mismatch or oversized:
+                raise _KustomizeUnsupported("failed integrity check scanning external kustomizations")
+            for path in to_fetch:
+                raw = blobs.get(path)
+                if raw is None or len(raw) != expected_sizes[path]:
+                    raise _KustomizeUnsupported(f"missing or truncated kustomization blob {path!r}")
+                self._blob_cache[path] = raw
+                result[path] = raw
+        return result
+
 
 def _render_dir(
     reader: _GitTreeReader,
@@ -971,6 +1075,244 @@ def _discover_candidate_overlay_dirs(
     return ordered[:MAX_KUSTOMIZE_OVERLAYS]
 
 
+@dataclass(frozen=True)
+class _ParsedKustomization:
+    """Summary of a kustomization file scanned for external-consumer detection."""
+
+    path: str
+    directory: str
+    local_refs: frozenset[str]
+    is_pure_aggregator_shape: bool
+
+
+@dataclass
+class _PendingRender:
+    """Candidate rendered overlay awaiting external-consumer verification before consumption."""
+
+    overlay_dir: str
+    kust_path: str
+    base_res: KustomizeRenderResult | None
+    head_res: KustomizeRenderResult | None
+    referenced: set[str]
+    matched_indices: list[int]
+
+
+def _path_hits_special(path: str, special_paths: frozenset[str]) -> bool:
+    """Whether `path` or any of its ancestor directories is a symlink or gitlink."""
+    if not special_paths or not path:
+        return False
+    cur = path
+    while cur:
+        if cur in special_paths:
+            return True
+        cur = posixpath.dirname(cur)
+    return False
+
+
+def _has_pure_aggregator_shape(doc: Mapping[str, Any]) -> bool:
+    """Whether `doc` is strictly a pass-through `resources`/`bases` aggregator with no mutations."""
+    if not set(doc.keys()).issubset(_PURE_AGGREGATOR_KEYS):
+        return False
+    api_ver = doc.get("apiVersion")
+    if api_ver is not None and api_ver not in _ALLOWED_API_VERSIONS:
+        return False
+    kind = doc.get("kind")
+    if kind is not None and kind != "Kustomization":
+        return False
+    for field in ("resources", "bases"):
+        entries = doc.get(field)
+        if entries is None:
+            continue
+        if not isinstance(entries, list) or not all(isinstance(item, str) for item in entries):
+            return False
+    return True
+
+
+def _collect_local_refs_from_value(base_dir: str, value: Any, out: set[str]) -> None:
+    """Recursively resolve relative string scalars under `base_dir`; raise on unsafe syntax."""
+    if isinstance(value, str):
+        if "\x00" in value:
+            raise _KustomizeUnsupported("NUL byte in external kustomization scalar")
+        stripped = value.strip()
+        if not stripped or "\n" in stripped or "\r" in stripped:
+            return
+        candidates = [stripped]
+        if "=" in stripped:
+            _, rhs_first = stripped.split("=", 1)
+            _, rhs_last = stripped.rsplit("=", 1)
+            for rhs in (rhs_first.strip(), rhs_last.strip()):
+                if rhs and rhs not in candidates:
+                    candidates.append(rhs)
+        for raw_cand in candidates:
+            cand = raw_cand.replace("\\", "/")
+            low = cand.lower()
+            if low.startswith("file://"):
+                raise _KustomizeUnsupported("file:// reference in external kustomization")
+            if "://" in cand or "::" in cand or low.startswith(("git@", "github.com/", "gitlab.com/")):
+                continue
+            if cand.startswith("/"):
+                continue
+            variants = [cand]
+            if "?" in cand:
+                head_part = cand.split("?", 1)[0].strip()
+                if head_part:
+                    variants.append(head_part)
+            for variant in variants:
+                joined = posixpath.join(base_dir, variant) if base_dir else variant
+                norm = posixpath.normpath(joined)
+                if norm == ".":
+                    out.add("")
+                elif norm != ".." and not norm.startswith("../") and not norm.startswith("/"):
+                    out.add(norm)
+    elif isinstance(value, list):
+        for item in value:
+            _collect_local_refs_from_value(base_dir, item, out)
+    elif isinstance(value, Mapping):
+        for v in value.values():
+            _collect_local_refs_from_value(base_dir, v, out)
+
+
+def _scan_tree_kustomizations(
+    reader: _GitTreeReader,
+    *,
+    extra_allowed: int,
+) -> list[_ParsedKustomization]:
+    """Enumerate and strictly parse every kustomization file in `reader.rev` (fail closed)."""
+    entries, specials = reader.list_kustomizations_and_specials()
+    if len(entries) > MAX_EXTERNAL_KUSTOMIZATIONS + extra_allowed:
+        raise _KustomizeUnsupported("too many kustomization files in tree to prove no external consumer")
+    blobs = reader.read_regular_files_batch(entries)
+    parsed: list[_ParsedKustomization] = []
+    for path in sorted(entries):
+        directory = posixpath.dirname(path)
+        doc = _parse_strict_doc(blobs[path], is_json=path.lower().endswith(".json"))
+        if not isinstance(doc, dict):
+            raise _KustomizeUnsupported(f"external kustomization {path!r} must be a mapping")
+        refs: set[str] = set()
+        for key, val in doc.items():
+            if key in _NON_PATH_TOP_KEYS:
+                continue
+            _collect_local_refs_from_value(directory, val, refs)
+        for ref in refs:
+            if _path_hits_special(ref, specials):
+                raise _KustomizeUnsupported(
+                    f"external kustomization {path!r} references symlink or gitlink {ref!r}"
+                )
+        parsed.append(
+            _ParsedKustomization(
+                path=path,
+                directory=directory,
+                local_refs=frozenset(refs),
+                is_pure_aggregator_shape=_has_pure_aggregator_shape(doc),
+            )
+        )
+    return parsed
+
+
+def _is_exempt_parent_aggregator(
+    other: _ParsedKustomization,
+    ref: str,
+    *,
+    overlay_dir: str,
+    kust_path: str,
+    has_overlay_at_rev: bool,
+) -> bool:
+    """Allow an untouched, pure ancestor aggregator referencing only `overlay_dir` itself."""
+    if not has_overlay_at_rev or not other.is_pure_aggregator_shape:
+        return False
+    if ref != overlay_dir or other.directory == overlay_dir or not _is_under_dir(overlay_dir, other.directory):
+        return False
+    other_prod, other_cluster, other_sync = _path_boundary_sig(other.path)
+    ov_prod, ov_cluster, ov_sync = _path_boundary_sig(kust_path)
+    if other_prod and not ov_prod:
+        return False
+    if other_cluster and other_cluster != ov_cluster:
+        return False
+    if other_sync and other_sync != ov_sync:
+        return False
+    return True
+
+
+def _has_external_consumer(
+    target_path: str,
+    *,
+    overlay_dir: str,
+    kust_path: str,
+    has_overlay_at_rev: bool,
+    tree_kustomizations: list[_ParsedKustomization],
+    active_dirs: frozenset[str],
+) -> bool:
+    """Whether any unrendered kustomization in `tree_kustomizations` references `target_path`."""
+    for other in tree_kustomizations:
+        if other.directory in active_dirs:
+            continue
+        for ref in other.local_refs:
+            if ref == target_path or _is_under_dir(target_path, ref):
+                if _is_exempt_parent_aggregator(
+                    other,
+                    ref,
+                    overlay_dir=overlay_dir,
+                    kust_path=kust_path,
+                    has_overlay_at_rev=has_overlay_at_rev,
+                ):
+                    continue
+                return True
+    return False
+
+
+def _filter_externally_consumed(
+    pending: list[_PendingRender],
+    raw_changes: list[FileChange],
+    base_reader: _GitTreeReader,
+    head_reader: _GitTreeReader,
+) -> list[_PendingRender]:
+    """Drop raw-file consumptions referenced by any unrendered kustomization (fail closed)."""
+    if not pending:
+        return []
+    base_kustomizations = _scan_tree_kustomizations(base_reader, extra_allowed=len(pending))
+    head_kustomizations = _scan_tree_kustomizations(head_reader, extra_allowed=len(pending))
+
+    surviving = list(pending)
+    while surviving:
+        active_dirs = frozenset(item.overlay_dir for item in surviving)
+        next_surviving: list[_PendingRender] = []
+        dropped_any = False
+        for item in surviving:
+            kept: list[int] = []
+            for idx in item.matched_indices:
+                fc = raw_changes[idx]
+                before_path = fc.old_path or fc.path
+                check_before = not (fc.change_type == CHANGE_ADDED and not fc.old_path)
+                check_after = fc.change_type != CHANGE_DELETED
+                blocked_before = check_before and _has_external_consumer(
+                    before_path,
+                    overlay_dir=item.overlay_dir,
+                    kust_path=item.kust_path,
+                    has_overlay_at_rev=item.base_res is not None,
+                    tree_kustomizations=base_kustomizations,
+                    active_dirs=active_dirs,
+                )
+                blocked_after = check_after and _has_external_consumer(
+                    fc.path,
+                    overlay_dir=item.overlay_dir,
+                    kust_path=item.kust_path,
+                    has_overlay_at_rev=item.head_res is not None,
+                    tree_kustomizations=head_kustomizations,
+                    active_dirs=active_dirs,
+                )
+                if not blocked_before and not blocked_after:
+                    kept.append(idx)
+            if kept:
+                item.matched_indices = kept
+                next_surviving.append(item)
+            else:
+                dropped_any = True
+        surviving = next_surviving
+        if not dropped_any:
+            break
+    return surviving
+
+
 def resolve_kustomize_changes(
     repo_dir: Path,
     base_rev: str,
@@ -986,8 +1328,9 @@ def resolve_kustomize_changes(
 
     Fails closed per overlay: any unsupported Kustomize feature, remote base,
     symlink, traversal, governance/supply-chain/secret hit, cross-boundary
-    aggregation, executable file, or unreferenced file leaves the raw
-    `FileChange` intact for `classify_changes`.
+    aggregation, executable file, unreferenced file, or file referenced by a
+    kustomization outside the rendered set leaves the raw `FileChange` intact
+    for `classify_changes`.
     """
     from .classifier import _is_unrendered_package_path
 
@@ -1002,17 +1345,17 @@ def resolve_kustomize_changes(
     if not candidate_dirs:
         return raw_changes
 
-    consumed_indices: set[int] = set()
-    rendered_changes: list[FileChange] = []
+    claimed_indices: set[int] = set()
+    pending_renders: list[_PendingRender] = []
 
     for overlay_dir in candidate_dirs:
-        already_consumed_kust = any(
-            idx in consumed_indices
+        already_claimed_kust = any(
+            idx in claimed_indices
             and _is_kustomization_basename(raw_changes[idx].path)
             and posixpath.dirname(raw_changes[idx].path) == overlay_dir
             for idx in range(len(raw_changes))
         )
-        if already_consumed_kust:
+        if already_claimed_kust:
             continue
 
         kust_touched = any(
@@ -1065,7 +1408,7 @@ def resolve_kustomize_changes(
 
         matched_indices: list[int] = []
         for idx, fc in enumerate(raw_changes):
-            if idx in consumed_indices:
+            if idx in claimed_indices:
                 continue
             if not _is_clean_consumable_change(fc):
                 continue
@@ -1099,28 +1442,52 @@ def resolve_kustomize_changes(
         if not matched_indices:
             continue
 
-        consumed_indices.update(matched_indices)
+        claimed_indices.update(matched_indices)
+        pending_renders.append(
+            _PendingRender(
+                overlay_dir=overlay_dir,
+                kust_path=kust_path,
+                base_res=base_res,
+                head_res=head_res,
+                referenced=referenced,
+                matched_indices=matched_indices,
+            )
+        )
+
+    if not pending_renders:
+        return raw_changes
+
+    try:
+        verified_renders = _filter_externally_consumed(pending_renders, raw_changes, base_reader, head_reader)
+    except (_KustomizeUnsupported, ValueError, TimeoutError, subprocess.CalledProcessError):
+        return raw_changes
+
+    if not verified_renders:
+        return raw_changes
+
+    consumed_indices: set[int] = set()
+    rendered_changes: list[FileChange] = []
+    for item in verified_renders:
+        consumed_indices.update(item.matched_indices)
         if out_referenced_paths is not None:
-            out_referenced_paths.update(referenced)
-        if base_res is None:
+            out_referenced_paths.update(item.referenced)
+        if item.base_res is None:
             ctype = CHANGE_ADDED
-        elif head_res is None:
+        elif item.head_res is None:
             ctype = CHANGE_DELETED
         else:
             ctype = CHANGE_MODIFIED
         rendered_changes.append(
             FileChange(
-                path=kust_path,
+                path=item.kust_path,
                 change_type=ctype,
-                before=base_res.rendered_bytes if base_res is not None else None,
-                after=head_res.rendered_bytes if head_res is not None else None,
-                before_mode="100644" if base_res is not None else "",
-                after_mode="100644" if head_res is not None else "",
+                before=item.base_res.rendered_bytes if item.base_res is not None else None,
+                after=item.head_res.rendered_bytes if item.head_res is not None else None,
+                before_mode="100644" if item.base_res is not None else "",
+                after_mode="100644" if item.head_res is not None else "",
                 rendered=True,
             )
         )
 
-    if not rendered_changes:
-        return raw_changes
     remaining = [fc for idx, fc in enumerate(raw_changes) if idx not in consumed_indices]
     return remaining + rendered_changes

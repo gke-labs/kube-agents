@@ -1205,6 +1205,207 @@ class KustomizeAdversarialAndFailClosedTests(unittest.TestCase):
             self.assertEqual(paths, ["overlays/dev/kustomization.yaml"])
             self.assertTrue(stale_base)
 
+    def test_sibling_kustomization_referencing_patch_prevents_consumption(self) -> None:
+        base_files = {
+            "base/kustomization.yaml": (
+                "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                "kind: Kustomization\n"
+                "resources:\n  - deployment.yaml\n"
+            ),
+            "base/deployment.yaml": BASE_DEPLOYMENT,
+            "overlays/prod/kustomization.yaml": (
+                "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                "kind: Kustomization\n"
+                "namespace: prod\n"
+                "resources:\n  - ../../base\n"
+                "patches:\n"
+                "  - path: shared.yaml\n"
+                "  - path: pin.yaml\n"
+            ),
+            "overlays/prod/shared.yaml": (
+                "apiVersion: apps/v1\n"
+                "kind: Deployment\n"
+                "metadata:\n"
+                "  name: web\n"
+                "spec:\n"
+                "  template:\n"
+                "    spec:\n"
+                "      hostNetwork: false\n"
+            ),
+            "overlays/prod/pin.yaml": (
+                "apiVersion: apps/v1\n"
+                "kind: Deployment\n"
+                "metadata:\n"
+                "  name: web\n"
+                "spec:\n"
+                "  template:\n"
+                "    spec:\n"
+                "      hostNetwork: false\n"
+            ),
+            "overlays/staging/kustomization.yaml": (
+                "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                "kind: Kustomization\n"
+                "namespace: staging\n"
+                "resources:\n  - ../../base\n"
+                "patches:\n"
+                "  - path: ../prod/shared.yaml\n"
+            ),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            repo, base_sha = _init_repo(Path(td), base_files)
+            # 1. Editing shared.yaml is masked in prod by pin.yaml, but staging consumes ../prod/shared.yaml.
+            shared_sha = _commit_changes(
+                repo,
+                {
+                    "overlays/prod/shared.yaml": base_files["overlays/prod/shared.yaml"].replace(
+                        "hostNetwork: false", "hostNetwork: true"
+                    )
+                },
+            )
+            res_shared, paths_shared = classify_git_range(repo, base_sha, shared_sha, disable_gitattributes=True)
+            codes_shared = {r.code for r in res_shared.reasons}
+            self.assertEqual(paths_shared, ["overlays/prod/shared.yaml"])
+            self.assertFalse(res_shared.supported)
+            self.assertEqual(res_shared.risk_level, RISK_CRITICAL)
+            self.assertIn("HOST_NAMESPACE_ACCESS", codes_shared)
+            self.assertIn("PRODUCTION_ENVIRONMENT_ESCALATION", codes_shared)
+            self.assertEqual([fv.path for fv in res_shared.files], ["overlays/prod/shared.yaml"])
+
+            # 2. Control: editing pin.yaml (unreferenced by staging) still consumes and renders overlays/prod.
+            _git(repo, "checkout", "-q", base_sha)
+            pin_sha = _commit_changes(
+                repo,
+                {
+                    "overlays/prod/pin.yaml": base_files["overlays/prod/pin.yaml"].replace(
+                        "hostNetwork: false", "hostNetwork: true"
+                    )
+                },
+            )
+            res_pin, _ = classify_git_range(repo, base_sha, pin_sha, disable_gitattributes=True)
+            codes_pin = {r.code for r in res_pin.reasons}
+            self.assertTrue(res_pin.supported, res_pin.reasons)
+            self.assertEqual(res_pin.risk_level, RISK_CRITICAL)
+            self.assertIn("HOST_NAMESPACE_ACCESS", codes_pin)
+            self.assertIn("PRODUCTION_ENVIRONMENT_ESCALATION", codes_pin)
+            self.assertEqual([fv.path for fv in res_pin.files], ["overlays/prod/kustomization.yaml"])
+
+    def test_external_consumer_variants_and_unparseable_sibling_fail_closed(self) -> None:
+        base_files = {
+            "base/deployment.yaml": BASE_DEPLOYMENT,
+            "overlays/dev/kustomization.yaml": (
+                "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                "kind: Kustomization\n"
+                "namespace: dev\n"
+                "resources:\n  - ../../base/deployment.yaml\n"
+                "patches:\n  - path: patch.yaml\n"
+                "replicas:\n  - name: web\n    count: 2\n"
+            ),
+            "overlays/dev/patch.yaml": (
+                "apiVersion: apps/v1\n"
+                "kind: Deployment\n"
+                "metadata:\n"
+                "  name: web\n"
+                "spec:\n"
+                "  replicas: 2\n"
+            ),
+        }
+        cases = [
+            (
+                "sibling_dir_ref",
+                {
+                    "overlays/prod/kustomization.yaml": (
+                        "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                        "kind: Kustomization\n"
+                        "resources:\n  - ../dev\n"
+                    )
+                },
+            ),
+            (
+                "sibling_configmap_generator_key_eq_path",
+                {
+                    "overlays/other/kustomization.yaml": (
+                        "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                        "kind: Kustomization\n"
+                        "configMapGenerator:\n"
+                        "  - name: cfg\n"
+                        "    files:\n"
+                        "      - p.yaml=../dev/patch.yaml\n"
+                    )
+                },
+            ),
+            (
+                "mutating_parent_aggregator",
+                {
+                    "overlays/kustomization.yaml": (
+                        "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                        "kind: Kustomization\n"
+                        "resources:\n  - dev\n"
+                        "commonAnnotations:\n  owner: platform\n"
+                    )
+                },
+            ),
+            (
+                "unparseable_external_kustomization",
+                {"overlays/broken/kustomization.yaml": "apiVersion: [unterminated\n"},
+            ),
+            (
+                "base_only_sibling_ref_removed_in_head",
+                {
+                    "overlays/staging/kustomization.yaml": (
+                        "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                        "kind: Kustomization\n"
+                        "patches:\n  - path: ../dev/patch.yaml\n"
+                    )
+                },
+            ),
+        ]
+        for label, extra in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                files = dict(base_files)
+                files.update(extra)
+                repo, base_sha = _init_repo(Path(td), files)
+                head_updates = {
+                    "overlays/dev/patch.yaml": base_files["overlays/dev/patch.yaml"].replace(
+                        "replicas: 2", "replicas: 3"
+                    )
+                }
+                if label == "base_only_sibling_ref_removed_in_head":
+                    head_updates["overlays/staging/kustomization.yaml"] = (
+                        "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                        "kind: Kustomization\n"
+                        "resources: []\n"
+                    )
+                head_sha = _commit_changes(repo, head_updates)
+                res, _ = classify_git_range(repo, base_sha, head_sha, disable_gitattributes=True)
+                self.assertFalse(res.supported, f"{label} should not consume raw patch.yaml")
+                self.assertIn("overlays/dev/patch.yaml", {fv.path for fv in res.files})
+
+        # Unrelated sibling referencing a symlink must also fail closed.
+        with tempfile.TemporaryDirectory() as td:
+            repo, _ = _init_repo(Path(td), base_files)
+            (repo / "overlays" / "staging").mkdir(parents=True, exist_ok=True)
+            (repo / "overlays" / "staging" / "link.yaml").symlink_to("../dev/patch.yaml")
+            (repo / "overlays" / "staging" / "kustomization.yaml").write_text(
+                "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                "kind: Kustomization\n"
+                "patches:\n  - path: link.yaml\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-q", "-m", "add symlink sibling")
+            base_sha = _git(repo, "rev-parse", "HEAD").strip()
+            head_sha = _commit_changes(
+                repo,
+                {
+                    "overlays/dev/patch.yaml": base_files["overlays/dev/patch.yaml"].replace(
+                        "replicas: 2", "replicas: 3"
+                    )
+                },
+            )
+            res, _ = classify_git_range(repo, base_sha, head_sha, disable_gitattributes=True)
+            self.assertFalse(res.supported)
+            self.assertIn("overlays/dev/patch.yaml", {fv.path for fv in res.files})
+
 
 if __name__ == "__main__":
     unittest.main()
