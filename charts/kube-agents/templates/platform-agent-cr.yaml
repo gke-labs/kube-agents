@@ -674,7 +674,7 @@ spec:
     {{- if hasKey $autonomyPilot "mode" }}
     {{- $rawMode := index $autonomyPilot "mode" }}
     {{- if not (kindIs "string" $rawMode) }}
-    {{- fail (printf "platformAgent.deployment.autonomyPilot.mode must be \"practice\" or \"on\", got %q (type %s)." (toString $rawMode) (kindOf $rawMode)) }}
+    {{- fail (printf "platformAgent.deployment.autonomyPilot.mode must be \"practice\" or \"on\", got %q (type %s); quote the value, e.g. mode: \"on\"." (toString $rawMode) (kindOf $rawMode)) }}
     {{- else if not (has $rawMode (list "practice" "on")) }}
     {{- fail (printf "platformAgent.deployment.autonomyPilot.mode must be \"practice\" or \"on\", got %q." $rawMode) }}
     {{- end }}
@@ -684,7 +684,7 @@ spec:
     {{- if hasKey $autonomyPilot "maxRisk" }}
     {{- $rawMaxRisk := index $autonomyPilot "maxRisk" }}
     {{- if not (kindIs "string" $rawMaxRisk) }}
-    {{- fail (printf "platformAgent.deployment.autonomyPilot.maxRisk must be \"\", \"off\", \"low\", or \"medium\", got %q (type %s)." (toString $rawMaxRisk) (kindOf $rawMaxRisk)) }}
+    {{- fail (printf "platformAgent.deployment.autonomyPilot.maxRisk must be \"\", \"off\", \"low\", or \"medium\", got %q (type %s); quote the value, e.g. maxRisk: \"off\"." (toString $rawMaxRisk) (kindOf $rawMaxRisk)) }}
     {{- else if not (has $rawMaxRisk (list "" "off" "low" "medium")) }}
     {{- fail (printf "platformAgent.deployment.autonomyPilot.maxRisk must be \"\", \"off\", \"low\", or \"medium\", got %q." $rawMaxRisk) }}
     {{- end }}

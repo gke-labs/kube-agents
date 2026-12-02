@@ -321,6 +321,41 @@ class AutonomyPilotRenderTest(unittest.TestCase):
                     self.assertIn("autonomyPilot", res.stderr)
                     self.assertIn("mode", res.stderr)
 
+    def test_unquoted_yaml_bool_mode_and_max_risk_fail_with_quote_hint(self):
+        raw_mode_on = (
+            "platformAgent:\n"
+            "  deployment:\n"
+            "    autonomyPilot:\n"
+            "      enabled: true\n"
+            "      mode: on\n"
+        )
+        raw_max_risk_off = (
+            "platformAgent:\n"
+            "  deployment:\n"
+            "    autonomyPilot:\n"
+            "      enabled: true\n"
+            "      maxRisk: off\n"
+        )
+        for label, raw_yaml in (("mode: on", raw_mode_on), ("maxRisk: off", raw_max_risk_off)):
+            with self.subTest(case=label):
+                with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as tmp:
+                    tmp.write(raw_yaml)
+                    path = tmp.name
+                try:
+                    for extra in ((), ("--skip-schema-validation",)):
+                        res = subprocess.run(
+                            ["helm", "template", "test-release", str(CHART_DIR), "-s", TEMPLATE, "-f", path, *extra],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertNotEqual(res.returncode, 0, res.stdout)
+                        self.assertIn("autonomyPilot", res.stderr)
+                        if "--skip-schema-validation" in extra:
+                            self.assertIn("quote the value", res.stderr)
+                finally:
+                    os.unlink(path)
+
     def test_invalid_max_risk_fails(self):
         for bad_risk in ("high", "critical", "LOW", False, 1):
             for extra in ((), ("--skip-schema-validation",)):
