@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -151,10 +152,10 @@ func TestAnInstallWithoutNetworkPolicyRunsNoA2AConsole(t *testing.T) {
 			if hasConsoleUser(h.natsConf()) {
 				t.Errorf("nats.conf admits the console login on an install without NetworkPolicy")
 			}
-			for _, id := range a2aIdentities(h.agent) {
-				if id.user == a2aConsoleConfUser {
-					t.Errorf("a2aIdentities lists the console identity")
-				}
+			// The login goes, the name doesn't: a narrowed pod may still not
+			// be named after the console, whose name is its inbox prefix.
+			if !slices.Contains(strings.Split(renderA2AReservedPrincipals(h.agent), a2aReservedPrincipalsSeparator), a2aConsoleConfUser) {
+				t.Errorf("the console's name is no longer a reserved principal: %q", renderA2AReservedPrincipals(h.agent))
 			}
 			c := h.condition()
 			if c == nil || c.Status != metav1.ConditionFalse || c.Reason != a2aConsoleReasonNetworkPolicyRequired ||

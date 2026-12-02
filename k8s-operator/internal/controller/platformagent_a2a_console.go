@@ -352,7 +352,8 @@ const (
 // a2aConsoleRefused is whether the install is recorded as running on a
 // cluster that enforces no NetworkPolicy. The A2A console requires
 // NetworkPolicy enforcement, so on such an install the operator runs no
-// console server and mints no console bus credential (a2aIdentities). The
+// console server and the bus accepts no console login (consoleLoginWithheld;
+// the name stays reserved). The
 // value is read trimmed and case-blind, as the operator reads its other
 // annotations.
 func a2aConsoleRefused(agent *agentv1alpha1.PlatformAgent) bool {

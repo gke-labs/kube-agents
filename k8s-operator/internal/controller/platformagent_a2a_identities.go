@@ -586,14 +586,10 @@ func a2aIdentities(agent *agentv1alpha1.PlatformAgent) []a2aIdentity {
 	}
 	// The bus migration's principal for the step it is in, while it runs.
 	ids = append(ids, busMigrationIdentities(agent)...)
-	ids = append(ids, seedIdentity(), webIdentity())
-	// The A2A console's credential only where the console runs: an install
-	// that enforces no NetworkPolicy runs no console server
-	// (a2aConsoleRefused), so the bus accepts no console login there.
-	if !a2aConsoleRefused(agent) {
-		ids = append(ids, consoleIdentity())
-	}
 	return append(ids,
+		seedIdentity(),
+		webIdentity(),
+		consoleIdentity(),
 		consoleMCPIdentity(),
 		sysIdentity(),
 	)
