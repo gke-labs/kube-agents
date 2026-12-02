@@ -1,4 +1,7 @@
 {
+  "namespaces": [
+    "argocd"
+  ],
   "tasks": {
     "b-0011": [
       "edge",

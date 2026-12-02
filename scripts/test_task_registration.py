@@ -666,6 +666,30 @@ class TestTheValidatorItself(unittest.TestCase):
         validator._stack_safeguard_namespaces(spec_gitops_b0011, problems)
         self.assertEqual(problems, [])
 
+        # Multi-task stack (gitops-fix-cycle): common namespaces like argocd pass for all tasks
+        spec_gitops_argocd = {
+            "infrastructure": {
+                "stack": "prebuilt/gitops-fix-cycle",
+                "variables": {"gitops_task": "b-0022b"},
+            },
+            "verification_spec": [
+                {
+                    "name": "argocd-guard",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "argocd",
+                        "path": "metadata.name",
+                        "op": "eq",
+                        "value": "argocd",
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces(spec_gitops_argocd, problems)
+        self.assertEqual(problems, [])
+
         # Multi-task stack (gitops-fix-cycle): b-0022b creates storefront; payments is foreign and rejected
         spec_gitops_b0022b_foreign = {
             "infrastructure": {
@@ -745,6 +769,91 @@ class TestTheValidatorItself(unittest.TestCase):
         problems = []
         validator._stack_safeguard_namespaces(spec_typo, problems, fixture_not_ready=True)
         self.assertEqual(problems, [])
+
+    def test_prebuilt_stacks_declare_namespace_parity(self):
+        """Every prebuilt stack that declares a namespace or *_namespace variable
+        with a default, or creates a namespace, must have a namespaces.json covering it."""
+        prebuilt_dir = REPO_ROOT / "bench" / "tf" / "prebuilt"
+        self.assertTrue(prebuilt_dir.is_dir(), f"{prebuilt_dir} does not exist")
+
+        missing_or_uncovered: list[str] = []
+
+        for stack_dir in sorted(prebuilt_dir.iterdir()):
+            if not stack_dir.is_dir():
+                continue
+
+            expected_namespaces: set[str] = set()
+
+            for tf_file in stack_dir.glob("*.tf"):
+                text = tf_file.read_text(encoding="utf-8", errors="ignore")
+                pos = 0
+                while True:
+                    m = re.search(r'variable\s+["\']([a-zA-Z0-9_\-]+)["\']\s*\{', text[pos:])
+                    if not m:
+                        break
+                    var_name = m.group(1)
+                    start_brace = pos + m.end() - 1
+                    depth = 0
+                    end_brace = -1
+                    for i in range(start_brace, len(text)):
+                        if text[i] == "{":
+                            depth += 1
+                        elif text[i] == "}":
+                            depth -= 1
+                            if depth == 0:
+                                end_brace = i
+                                break
+                    if end_brace != -1:
+                        body = text[start_brace + 1 : end_brace]
+                        if (var_name == "namespace" or var_name.endswith("_namespace")) and var_name != validator.AGENT_NAMESPACE_VAR:
+                            dm = re.search(r'default\s*=\s*["\']([a-zA-Z0-9_\-]+)["\']', body)
+                            if dm and dm.group(1).strip():
+                                expected_namespaces.add(dm.group(1).strip())
+                            lm = re.search(r'default\s*=\s*\[(.*?)\]', body, re.DOTALL)
+                            if lm:
+                                for item in re.finditer(r'["\']([a-zA-Z0-9_\-]+)["\']', lm.group(1)):
+                                    if item.group(1).strip():
+                                        expected_namespaces.add(item.group(1).strip())
+                        pos = end_brace + 1
+                    else:
+                        pos = start_brace + 1
+
+            for script_file in stack_dir.rglob("*.sh"):
+                text = script_file.read_text(encoding="utf-8", errors="ignore")
+                for m in re.finditer(r'kubectl\s+create\s+namespace\s+["\']?([a-zA-Z0-9_\-]+)["\']?', text):
+                    expected_namespaces.add(m.group(1))
+
+            if not expected_namespaces:
+                continue
+
+            validator._stack_declared_namespaces.cache_clear()
+            declared_data = validator._stack_declared_namespaces(stack_dir.name)
+            covered_namespaces: set[str] = set()
+            for ns in declared_data.get("namespaces") or []:
+                if isinstance(ns, str) and ns.strip():
+                    covered_namespaces.add(ns.strip())
+            tasks_map = declared_data.get("tasks")
+            if isinstance(tasks_map, dict):
+                for task_ns_list in tasks_map.values():
+                    if isinstance(task_ns_list, list):
+                        for ns in task_ns_list:
+                            if isinstance(ns, str) and ns.strip():
+                                covered_namespaces.add(ns.strip())
+
+            uncovered = expected_namespaces - covered_namespaces
+            if uncovered:
+                missing_or_uncovered.append(
+                    f"{stack_dir.name}: expected namespaces {sorted(uncovered)} from variables/scripts "
+                    f"not covered in namespaces.json (covered: {sorted(covered_namespaces)})"
+                )
+
+        self.assertEqual(
+            missing_or_uncovered,
+            [],
+            "\n\nPrebuilt stacks must declare their default and created namespaces in "
+            f"{validator.STACK_NAMESPACES_FILENAME} so safeguards resolve them without false rejections:\n  "
+            + "\n  ".join(missing_or_uncovered),
+        )
 
     def test_a_quoted_boolean_against_a_boolean_field_is_rejected(self):
         """The verifier compares `value` raw and the API holds a bool, so a
