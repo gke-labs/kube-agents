@@ -36,6 +36,14 @@ MOCK_REQUIRED_RELEASE_IMAGES = [
     "web-console",
 ]
 
+# Images docker-publish-ghcr.yml builds, pushes and signs that are not in
+# REQUIRED_RELEASE_IMAGES: published for every commit, and no rung of the
+# release ladder asks for them. k8s-api-proxy is a new GHCR package, and the
+# ladder's anonymous probe cannot read a package until a maintainer makes it
+# public. tests/test_publish_both_registries.py holds this list to its one
+# member and holds each member's build and signing apart from the required ones.
+PUBLISHED_NOT_REQUIRED_IMAGES = ["k8s-api-proxy"]
+
 # A list from before the growths: what a candidate or a release line cut
 # before #1068 and #2206 carries in its own common.sh. Shorter than
 # MOCK_REQUIRED_RELEASE_IMAGES on purpose, so a gate reading this checkout's

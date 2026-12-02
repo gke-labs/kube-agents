@@ -148,7 +148,7 @@ var usageSummaryBrokerSubcommands = map[string][]string{
 	"gcloud": {
 		"artifacts", "asset", "auth", "billing", "components", "compute", "config",
 		"container", "iam", "info", "init", "logging", "monitoring", "projects",
-		"resource-manager", "services", "version",
+		"recommender", "resource-manager", "services", "version",
 	},
 	"git": {
 		"add", "am", "apply", "archive", "blame", "branch", "bundle", "cat-file",

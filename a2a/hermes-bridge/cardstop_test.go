@@ -501,7 +501,7 @@ func TestCardStopResult_IsBounded(t *testing.T) {
 			PriorStatus string `json:"prior_status"`
 		}{ID: "t", Title: long, PriorStatus: "running"})
 	}
-	got := cardStopResult(&r)
+	got := cardStopResult(&r, nil)
 	if len(got.Stopped) != cardStopListMax || !got.ListsCut || got.Truncated {
 		t.Fatalf("result = %d stopped, listsCut %v, truncated %v; want %d, true, false",
 			len(got.Stopped), got.ListsCut, got.Truncated, cardStopListMax)

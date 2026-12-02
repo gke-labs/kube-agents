@@ -238,6 +238,240 @@ class ArgoTest(unittest.TestCase):
         obj["status"] = {}
         self.assertEqual(rs.read_sync(obj, MERGE).state, rs.UNKNOWN)
 
+    def test_single_source_git_helm_chart_is_applied(self):
+        obj = argo()
+        obj["spec"]["source"]["helm"] = {"valueFiles": ["values-prod.yaml"]}
+        self.assertEqual(rs.read_sync(obj, MERGE).state, rs.APPLIED)
+
+    def test_non_git_helm_chart_and_oci_sources_fail_closed_to_unknown(self):
+        helm_repo = argo(sync_status="OutOfSync", revision="")
+        helm_repo["spec"]["source"] = {"repoURL": "https://charts.example.com/helm", "chart": "shop", "targetRevision": "1.4.2"}
+        self.assertEqual(rs.read_sync(helm_repo, MERGE).state, rs.UNKNOWN)
+
+        oci_repo = argo(sync_status="OutOfSync", revision="")
+        oci_repo["spec"]["source"] = {"repoURL": "oci://ghcr.io/acme/charts/shop", "targetRevision": "1.4.2"}
+        self.assertEqual(rs.read_sync(oci_repo, MERGE).state, rs.UNKNOWN)
+
+        multi_non_git = argo(sync_status="Synced", revision="")
+        del multi_non_git["spec"]["source"]
+        multi_non_git["spec"]["sources"] = [
+            {"repoURL": "https://charts.example.com/helm", "chart": "shop", "targetRevision": "1.4.2"},
+            {"repoURL": "oci://ghcr.io/acme/charts", "chart": "common", "targetRevision": "0.2.0"},
+        ]
+        multi_non_git["status"]["sync"] = {"status": "Synced", "revisions": ["1.4.2", "0.2.0"]}
+        self.assertEqual(rs.read_sync(multi_non_git, MERGE).state, rs.UNKNOWN)
+
+    def test_multi_source_helm_and_values_ref_pairs_by_repo(self):
+        repo = "https://github.com/acme/fleet"
+        obj = argo()
+        del obj["spec"]["source"]
+        obj["metadata"]["ownerReferences"] = [
+            {"apiVersion": "argoproj.io/v1alpha1", "kind": "ApplicationSet", "name": "shop-appset", "controller": True}
+        ]
+        obj["spec"]["sources"] = [
+            {
+                "repoURL": "https://charts.example.com/helm",
+                "chart": "shop",
+                "targetRevision": "1.4.2",
+                "helm": {"valueFiles": ["$values/clusters/prod/shop/values.yaml"]},
+            },
+            {"repoURL": repo + ".git", "targetRevision": "main", "ref": "values"},
+        ]
+        obj["status"]["sync"] = {"status": "Synced", "revisions": ["1.4.2", MERGE]}
+        reading = rs.read_sync(obj, MERGE, repo=repo)
+        self.assertEqual((reading.state, reading.revision), (rs.APPLIED, MERGE))
+
+        obj["status"]["sync"] = {"status": "Synced", "revisions": ["1.4.2", BEFORE]}
+        check = ancestry(False)
+        reading = rs.read_sync(obj, MERGE, check, repo=repo)
+        self.assertEqual((reading.state, reading.revision), (rs.PENDING, BEFORE))
+        check.assert_called_once_with(MERGE, BEFORE)
+
+        obj["status"]["sync"] = {"status": "Synced", "revisions": ["1.4.2", "not-a-commit"]}
+        self.assertEqual(rs.read_sync(obj, MERGE, repo=repo).state, rs.UNKNOWN)
+
+    def test_multi_source_two_git_repos_checks_only_the_matching_repo(self):
+        fleet = "https://github.com/acme/fleet"
+        charts = "https://github.com/acme/charts"
+        other_sha = "b" * 40
+        obj = argo()
+        del obj["spec"]["source"]
+        obj["spec"]["sources"] = [
+            {"repoURL": charts, "path": "charts/shop", "targetRevision": "main"},
+            {"repoURL": fleet + ".git", "targetRevision": "main", "ref": "values"},
+        ]
+        obj["status"]["sync"] = {"status": "Synced", "revisions": [other_sha, BEFORE]}
+        check = ancestry(False)
+        reading = rs.read_sync(obj, MERGE, check, repo=fleet)
+        self.assertEqual((reading.state, reading.revision), (rs.PENDING, BEFORE))
+        check.assert_called_once_with(MERGE, BEFORE)
+
+        # A failed sync where only the other repo moved is not this merge's error.
+        obj["status"]["sync"] = {"status": "OutOfSync", "revisions": [other_sha, BEFORE]}
+        obj["status"]["operationState"] = {
+            "phase": "Failed",
+            "message": "other repo failed",
+            "syncResult": {"revisions": [other_sha, BEFORE]},
+        }
+        self.assertEqual(rs.read_sync(obj, MERGE, ancestry(False), repo=fleet).state, rs.PENDING)
+
+        # syncResult.sources overrides index order if spec.sources changed since the sync ran.
+        obj["status"]["operationState"] = {
+            "phase": "Failed",
+            "message": "values schema error",
+            "syncResult": {
+                "revisions": [MERGE, other_sha],
+                "sources": [
+                    {"repoURL": fleet + ".git", "targetRevision": "main", "ref": "values"},
+                    {"repoURL": charts, "path": "charts/shop", "targetRevision": "main"},
+                ],
+            },
+        }
+        reading = rs.read_sync(obj, MERGE, ancestry(False), repo=fleet)
+        self.assertEqual(reading.state, rs.ERROR)
+        self.assertIn("values schema error", reading.detail)
+
+        # A running sync names the matching repo's target revision, not the other repo's.
+        obj["status"]["operationState"] = {
+            "phase": "Running",
+            "operation": {"sync": {"revisions": [other_sha, MERGE]}},
+        }
+        reading = rs.read_sync(obj, MERGE, repo=fleet)
+        self.assertEqual(reading.state, rs.PENDING)
+        self.assertIn(MERGE[:8], reading.detail)
+
+    def test_multi_source_mismatched_revision_count_or_repo_fails_closed(self):
+        fleet = "https://github.com/acme/fleet"
+        obj = argo()
+        del obj["spec"]["source"]
+        obj["spec"]["sources"] = [
+            {"repoURL": "https://charts.example.com/helm", "chart": "shop", "targetRevision": "1.4.2"},
+            {"repoURL": fleet, "targetRevision": "main", "ref": "values"},
+        ]
+        # Length mismatch between spec.sources and status.sync.revisions -> unknown.
+        obj["status"]["sync"] = {"status": "Synced", "revisions": [MERGE]}
+        self.assertEqual(rs.read_sync(obj, MERGE, repo=fleet).state, rs.UNKNOWN)
+
+        # Repo not in spec.sources -> unknown.
+        obj["status"]["sync"] = {"status": "Synced", "revisions": ["1.4.2", MERGE]}
+        self.assertEqual(rs.read_sync(obj, MERGE, repo="https://github.com/acme/other").state, rs.UNKNOWN)
+
+        # Unparseable repo -> unknown.
+        self.assertEqual(rs.read_sync(obj, MERGE, repo="not-a-repo").state, rs.UNKNOWN)
+
+        # Application with no spec.source(s) and a repo filter -> unknown.
+        bare = {"apiVersion": "argoproj.io/v1alpha1", "kind": "Application", "status": {"sync": {"status": "Synced", "revision": MERGE}}}
+        self.assertEqual(rs.read_sync(bare, MERGE, repo=fleet).state, rs.UNKNOWN)
+
+    def test_applicationset_itself_is_refused(self):
+        appset = {"apiVersion": "argoproj.io/v1alpha1", "kind": "ApplicationSet", "status": {}}
+        with self.assertRaises(ValueError):
+            rs.read_sync(appset, MERGE)
+
+    def test_multi_source_edge_cases_fail_closed_and_prefer_sources(self):
+        fleet = "https://github.com/acme/fleet"
+        obj = argo()
+        # spec.sources takes precedence over a stale spec.source.
+        obj["spec"]["source"] = {"repoURL": "https://charts.example.com/helm", "chart": "stale", "targetRevision": "0.1.0"}
+        obj["spec"]["sources"] = [
+            {"repoURL": "https://charts.example.com/helm", "chart": "shop", "targetRevision": "1.4.2"},
+            {"repoURL": fleet + ".git", "targetRevision": "main", "ref": "values"},
+        ]
+        # Read without repo= still skips the Helm chart source and reads the Git source.
+        obj["status"]["sync"] = {"status": "Synced", "revisions": ["1.4.2", MERGE]}
+        self.assertEqual(rs.read_sync(obj, MERGE).state, rs.APPLIED)
+
+        # Missing/empty status.sync.revisions on a multi-source Application reads pending, not applied.
+        obj["status"]["sync"] = {"status": "Synced", "revisions": []}
+        self.assertEqual(rs.read_sync(obj, MERGE, repo=fleet).state, rs.PENDING)
+
+        # Failed sync with mismatched syncResult.revisions length fails closed to error.
+        obj["status"]["sync"] = {"status": "OutOfSync", "revisions": ["1.4.2", BEFORE]}
+        obj["status"]["operationState"] = {
+            "phase": "Failed",
+            "message": "sync failed",
+            "syncResult": {"revisions": [BEFORE]},
+        }
+        self.assertEqual(rs.read_sync(obj, MERGE, ancestry(False), repo=fleet).state, rs.ERROR)
+
+        # Failed multi-source sync with only scalar revision (no revisions list) fails closed to error.
+        obj["status"]["operationState"] = {
+            "phase": "Failed",
+            "message": "sync failed without revisions list",
+            "syncResult": {"revision": BEFORE},
+            "operation": {"sync": {"revision": BEFORE}},
+        }
+        reading = rs.read_sync(obj, MERGE, ancestry(False), repo=fleet)
+        self.assertEqual(reading.state, rs.ERROR)
+        self.assertIn("names no revision", reading.detail)
+
+    def test_empty_repo_url_is_not_a_git_source(self):
+        for bad_source in ({"path": "k8s"}, {"repoURL": "", "path": "k8s"}, {"repoURL": "   ", "path": "k8s"}):
+            with self.subTest(source=bad_source):
+                obj = argo()
+                obj["spec"]["source"] = bad_source
+                self.assertEqual(rs.read_sync(obj, MERGE).state, rs.UNKNOWN)
+
+        # In a multi-source app, an entry with empty repoURL is ignored as non-Git.
+        obj = argo()
+        del obj["spec"]["source"]
+        obj["spec"]["sources"] = [
+            {"repoURL": "   ", "path": "broken"},
+            {"repoURL": "https://github.com/acme/fleet.git", "targetRevision": "main"},
+        ]
+        obj["status"]["sync"] = {"status": "Synced", "revisions": [BEFORE, MERGE]}
+        reading = rs.read_sync(obj, MERGE)
+        self.assertEqual((reading.state, reading.revision), (rs.APPLIED, MERGE))
+
+    def test_running_sync_prefers_requested_revision_over_stale_sync_result(self):
+        obj = argo(
+            sync_status="OutOfSync",
+            revision=BEFORE,
+            operationState={
+                "phase": "Running",
+                "syncResult": {"revision": BEFORE},
+                "operation": {"sync": {"revision": MERGE}},
+            },
+        )
+        reading = rs.read_sync(obj, MERGE)
+        self.assertEqual(reading.state, rs.PENDING)
+        self.assertIn(MERGE[:8], reading.detail)
+        self.assertNotIn(BEFORE[:8], reading.detail)
+
+        # Multi-source running sync also prefers operation.sync.revisions over stale syncResult.revisions.
+        fleet = "https://github.com/acme/fleet"
+        other_sha = "b" * 40
+        multi = argo()
+        del multi["spec"]["source"]
+        multi["spec"]["sources"] = [
+            {"repoURL": "https://github.com/acme/charts", "path": "charts/shop"},
+            {"repoURL": fleet + ".git", "ref": "values"},
+        ]
+        multi["status"]["sync"] = {"status": "OutOfSync", "revisions": [other_sha, BEFORE]}
+        multi["status"]["operationState"] = {
+            "phase": "Running",
+            "syncResult": {"revisions": [other_sha, BEFORE]},
+            "operation": {"sync": {"revisions": [other_sha, MERGE]}},
+        }
+        reading = rs.read_sync(multi, MERGE, repo=fleet)
+        self.assertEqual(reading.state, rs.PENDING)
+        self.assertIn(MERGE[:8], reading.detail)
+        self.assertNotIn(BEFORE[:8], reading.detail)
+
+        # Falls back to syncResult when operation.sync names a non-commit ref like HEAD.
+        fallback = argo(
+            sync_status="OutOfSync",
+            revision=BEFORE,
+            operationState={
+                "phase": "Running",
+                "syncResult": {"revision": MERGE},
+                "operation": {"sync": {"revision": "HEAD"}},
+            },
+        )
+        reading = rs.read_sync(fallback, MERGE)
+        self.assertEqual(reading.state, rs.PENDING)
+        self.assertIn(MERGE[:8], reading.detail)
+
 
 class FluxTest(unittest.TestCase):
     def test_both_revision_formats_at_the_merge_are_applied(self):
@@ -587,6 +821,13 @@ class CliTest(unittest.TestCase):
             )
             self.assertEqual((code, out), (2, ""))
             self.assertIn("reconciler_sync:", err)
+
+    def test_cli_accepts_optional_repo_flag(self):
+        code, out, _ = self.run_main(
+            json.dumps(ARGO_SYNCED_AT_MERGE), "--merge-commit", MERGE, "--repo", "https://github.com/acme/other"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["state"], rs.UNKNOWN)
 
     def test_bad_input_exits_2(self):
         for stdin, merge in (("not json", MERGE), (json.dumps(ARGO_SYNCED_AT_MERGE), "abc"), ("[]", MERGE)):

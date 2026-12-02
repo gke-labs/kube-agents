@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
 	"maps"
@@ -803,7 +804,7 @@ func NewHandler(ctx context.Context, fs *flag.FlagSet, args []string, opts Optio
 	if versionOnly {
 		return nil, errors.New("--version asks for no handler")
 	}
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	logger := newLogger(os.Stdout)
 	return buildHandler(ctx, cfg, mode, logger, k8sapiproxy.NewMetrics(), nil)
 }
 
@@ -900,9 +901,17 @@ func newServer(ctx context.Context, cfg proxyConfig, mode k8sapiproxy.Mode, logg
 	return srv, true, nil
 }
 
+// newLogger is the logger NewHandler and serve hand the handler, and so the one the audit
+// sink writes through: one JSON object per record on w. The form is read outside this
+// module: bench/kube_agents_bench/kube_proxy_audit.py parses kube-proxy's container log for
+// these records, and a handler that wrote text would leave it none to find.
+func newLogger(w io.Writer) *slog.Logger {
+	return slog.New(slog.NewJSONHandler(w, nil))
+}
+
 // serve builds the handler from cfg and serves it until ctx ends and the drain is over.
 func serve(ctx context.Context, cfg proxyConfig, mode k8sapiproxy.Mode, version string, tp trace.TracerProvider) error {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	logger := newLogger(os.Stdout)
 	metrics := k8sapiproxy.NewMetrics()
 	srv, tlsEnabled, err := newServer(ctx, cfg, mode, logger, metrics, tp)
 	if err != nil {

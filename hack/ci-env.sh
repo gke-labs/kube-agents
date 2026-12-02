@@ -331,10 +331,14 @@ readonly REPLAY_RECORD_PUBLISH_INTERVAL_SECONDS=300
 readonly REPLAY_MODE_FINAL_DEADLINE_SECONDS=240
 readonly REPLAY_MODE_STOP_WAIT_SECONDS=255
 # The lane replays what nightlies selected in the last 30 hours (the night's
-# three jobs), at most 512 MiB of it: the proxy's data volume holds the cache
-# beside its logs (charts/kube-agents/templates/litellm.yaml).
+# three jobs), at most 1 GiB of it on disk. What replay serves (alternates,
+# weights, slots, variants) is chosen first; the rest holds the stored
+# messages a miss is diagnosed from, with headroom. The
+# proxy's data volume holds the cache beside its logs, and the chart's
+# replay-mode budget for those leaves room for this
+# (charts/kube-agents/templates/litellm.yaml; tests/test_chart_replay_shadow.py).
 readonly REPLAY_LANE_CACHE_MAX_AGE_HOURS=30
-readonly REPLAY_LANE_CACHE_MAX_BYTES=$((512 * 1024 * 1024))
+readonly REPLAY_LANE_CACHE_MAX_BYTES=$((1024 * 1024 * 1024))
 # A recording names the commit its checkout was at, and the lane's report the
 # commit it replayed: a full SHA-1, publish_cache.COMMIT_PATTERN. Anything else
 # goes to the collector as empty, which it takes, rather than as a value it
