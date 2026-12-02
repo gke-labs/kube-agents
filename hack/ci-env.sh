@@ -354,7 +354,7 @@ readonly REPLAY_LANE_COMMIT_SOURCE_MAIN="main"
 # the night that ran the commit it replays (--newest-night).
 readonly REPLAY_LANE_NEWEST_NIGHT_FILE="newest-night.json"
 # The commit the lane's report-only anchor check (_replay_lane_check_ancestor_anchor)
-# passes to fetch_cache.py --ancestor-of: the checkout, which is the recording's.
+# passes to fetch_cache.py --ancestor-of: the checkout.
 readonly REPLAY_LANE_ANCESTOR_REF="HEAD"
 # The variable the chart stamps the mode into, read back the same way: the
 # deploy decides the mode once, and the eval's collector runs in that mode.
@@ -1226,20 +1226,24 @@ prepare_replay_lane_cache() {
 
 # Report-only: whether fetch_cache.py --print-commit --ancestor-of HEAD, the
 # anchor a run whose checkout is older than the newest night will use, picks
-# the commit --print-commit picks. On the lane HEAD is the recording commit,
-# its own ancestor, so the two should agree. A disagreement or a failed call
-# only warns: it never changes the checkout, the fetch or the verdict.
+# the commit this job checked out. That holds only when the job is on a
+# recording commit (REPLAY_LANE_COMMIT_SOURCE=recording), the checkout being its
+# own ancestor; on main it only says so. A disagreement or a failed call only
+# warns: it never changes the checkout, the fetch or the verdict.
 _replay_lane_check_ancestor_anchor() {
-  local plain ancestor
-  local -a fetch_args=(--bucket "${REPLAY_CACHE_BUCKET}" --print-commit
-    --max-age-hours "${REPLAY_LANE_CACHE_MAX_AGE_HOURS}" --forge "${EVAL_FORGE:-}")
-  plain="$(python3 "${REPLAY_CACHE_FETCH_SCRIPT}" "${fetch_args[@]}" 2>/dev/null < /dev/null)" || plain=""
-  ancestor="$(python3 "${REPLAY_CACHE_FETCH_SCRIPT}" "${fetch_args[@]}" --ancestor-of "${REPLAY_LANE_ANCESTOR_REF}" \
-    --repo "${REPLAY_CHECKOUT_DIR:-${PWD}}" < /dev/null)" || ancestor=""
-  if [ -n "${plain}" ] && [ "${plain}" = "${ancestor}" ]; then
-    echo "Replay lane: the ancestor anchor (--ancestor-of ${REPLAY_LANE_ANCESTOR_REF}) agrees with --print-commit: ${plain}."
+  local checkout ancestor
+  if [ "${REPLAY_LANE_COMMIT_SOURCE:-}" != "${REPLAY_LANE_COMMIT_SOURCE_RECORDING}" ]; then
+    echo "Replay lane: the ancestor anchor check does not apply: REPLAY_LANE_COMMIT_SOURCE is '${REPLAY_LANE_COMMIT_SOURCE:-}', not ${REPLAY_LANE_COMMIT_SOURCE_RECORDING}, so the checkout is no recording night's commit."
+    return 0
+  fi
+  checkout="$(_replay_checkout_commit)"
+  ancestor="$(python3 "${REPLAY_CACHE_FETCH_SCRIPT}" --bucket "${REPLAY_CACHE_BUCKET}" --print-commit \
+    --max-age-hours "${REPLAY_LANE_CACHE_MAX_AGE_HOURS}" --forge "${EVAL_FORGE:-}" \
+    --ancestor-of "${REPLAY_LANE_ANCESTOR_REF}" --repo "${REPLAY_CHECKOUT_DIR:-${PWD}}" < /dev/null)" || ancestor=""
+  if [ -n "${checkout}" ] && [ "${checkout}" = "${ancestor}" ]; then
+    echo "Replay lane: the ancestor anchor (--ancestor-of ${REPLAY_LANE_ANCESTOR_REF}) agrees with the checkout: ${checkout}."
   else
-    echo "WARNING: the ancestor anchor (--ancestor-of ${REPLAY_LANE_ANCESTOR_REF}) printed '${ancestor}' where --print-commit printed '${plain}'; report-only, the lane goes on unchanged." >&2
+    echo "WARNING: the ancestor anchor (--ancestor-of ${REPLAY_LANE_ANCESTOR_REF}) printed '${ancestor}' where the checkout is '${checkout}'; report-only, the lane goes on unchanged." >&2
   fi
   return 0
 }

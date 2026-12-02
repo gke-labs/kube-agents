@@ -114,18 +114,27 @@ the working directory) restricts the choice, for --print-commit and for
 --night-out alike, to builds whose commit is that commit or an ancestor of it
 (`git merge-base --is-ancestor`), so a run whose checkout is older than the
 newest night (a presubmit's base) anchors on the newest night it descends
-from. The filter comes before the night and before the tie-break: the night
-is every remaining build that started within NIGHT_SPAN_HOURS of the newest
-remaining one, and the most-confirmed rule picks among ancestors only, so a
-non-ancestor neither wins nor shifts the window. A build naming no commit
-cannot be shown to be an ancestor and is left out. A commit git cannot read
-in that repository (absent from a shallow clone) counts as unknown, never as
-an ancestor, and is counted on stderr: this reads the repository and never
-fetches, so the caller decides how deep a clone it trusts (a shallow one can
-also answer "no" for a real ancestor past its boundary, which leaves an older
-night or none, never a wrong one). With no ancestor night, or a commit that
-does not resolve, it prints nothing and exits 1, as when no night names a
-commit. Without the option the choice is unchanged.
+from, among the builds with a record within `--max-age-hours`: the search is
+no deeper than the window, so a base older than every night in it finds none,
+and a caller with older bases needs a wider window. The filter comes before
+the night and before the tie-break: the night is every remaining build that
+started within NIGHT_SPAN_HOURS of the newest remaining one, and the
+most-confirmed rule picks among ancestors only, so a non-ancestor neither wins
+nor shifts the window. A build naming no commit cannot be shown to be an
+ancestor and is left out. A commit git cannot read in that repository (absent
+from a shallow clone) counts as unknown, never as an ancestor: this reads the
+repository and never fetches, so the caller decides how deep a clone it
+trusts (a shallow one can also answer "no" for a real ancestor past its
+boundary, which leaves an older night or none, never a wrong one). With
+--print-commit, stderr counts the builds left out either way; with no
+ancestor night in the window it prints nothing on stdout and exits 1, saying
+how many hours it searched, and with a commit that does not resolve
+(`error: ancestor_unresolved`) the same. With --night-out, the night file
+names the ancestor night's builds, and is empty when there is none; the fetch
+and its exit status are as without the option. In a fetch, a commit that does
+not resolve aborts before any download: the summary line carries
+`error: ancestor_unresolved` and it exits 1. Without the option the choice is
+unchanged.
 """
 
 from __future__ import annotations
@@ -945,8 +954,9 @@ def print_commit(fetcher: Fetcher) -> int:
                        unknown_ancestry_builds=night.unknown_ancestry_builds)
     print(json.dumps(summary, sort_keys=True), file=sys.stderr)
     if not night.commit and ancestry is not None:
-        print("no recording night in the window ran an ancestor of the --ancestor-of commit; nothing to anchor on",
-              file=sys.stderr)
+        print(f"no recording night with a record in the last {fetcher.max_age_seconds / SECONDS_PER_HOUR:g} hours ran"
+              " an ancestor of the --ancestor-of commit; nothing to anchor on (an older one needs a wider"
+              " --max-age-hours)", file=sys.stderr)
         return 1
     if not night.commit:
         print("no record of the newest night names a commit; the lane stays on main", file=sys.stderr)

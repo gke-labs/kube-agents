@@ -1,5 +1,7 @@
 """The replay lane's download: what recent records confirmed, at this version, and nothing outside the layout."""
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -834,6 +836,20 @@ class AncestorOfTest(unittest.TestCase):
         self.assertEqual((status, out), (1, ""))
         self.assertIn("nothing to anchor on", err)
 
+    def test_the_search_is_bounded_by_the_window_and_says_so(self):
+        # Tonight is on side; the ancestor night on base is 26 hours old.
+        self.two_nights(self.side)
+        for hours, status, commit in ((24, 1, ""), (30, 0, self.base)):
+            with self.subTest(hours=hours):
+                fetcher = self.fetcher(max_age_hours=hours, ancestry=self.ancestry())
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    got = FC.print_commit(fetcher)
+                self.assertEqual((got, out.getvalue().strip()), (status, commit))
+                message = f"with a record in the last {hours} hours ran an ancestor"
+                self.assertEqual(message in err.getvalue(), not commit, err.getvalue())
+                self.assertEqual("wider --max-age-hours" in err.getvalue(), not commit, err.getvalue())
+
     def test_a_contested_night_is_decided_among_its_ancestors_only(self):
         # Tonight names side (more answers) and head; only head descends to head.
         self.record("200", 1, {VERSION: [f"answers/{fp(1)}.json", f"answers/{fp(2)}.json"]},
@@ -874,6 +890,16 @@ class AncestorOfTest(unittest.TestCase):
         with open(night_out) as handle:
             self.assertEqual(json.load(handle), {"builds": ["100"], "commit_builds": {self.base: ["100"]}})
         self.assertEqual(result.downloaded, 3, "what is fetched does not change: only the night does")
+
+    def test_the_night_out_is_empty_with_no_ancestor_night(self):
+        self.objects(VERSION, *(f"answers/{fp(i)}.json" for i in (2, 3)))
+        self.record("200", 1, {VERSION: [f"answers/{fp(2)}.json"]}, created=NOW - 2 * HOUR, job=self.job(self.side))
+        self.record("201", 1, {VERSION: [f"answers/{fp(3)}.json"]}, created=NOW - 1 * HOUR, job=self.job(self.side))
+        night_out = os.path.join(os.path.dirname(self.runs_out), FC.NIGHT_FILE)
+        result = self.fetcher(max_age_hours=30, ancestry=self.ancestry()).fetch(self.dest, self.runs_out, night_out)
+        with open(night_out) as handle:
+            self.assertEqual(json.load(handle), {"builds": [], "commit_builds": {}})
+        self.assertEqual(result.downloaded, 2, "the fetch goes on: only the night is empty")
 
 
 if __name__ == "__main__":
