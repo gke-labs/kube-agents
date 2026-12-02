@@ -9,6 +9,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"slices"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
@@ -34,6 +35,10 @@ const (
 	// kubectl backs off and retries without the caller seeing the 429.
 	headerRetryAfter  = "Retry-After"
 	retryAfterSeconds = "1"
+
+	// proxyBufferSize is the copy buffer size for httputil.ReverseProxy.BufferPool, replacing
+	// the per-request 32 KiB allocation with a pooled 64 KiB buffer.
+	proxyBufferSize = 64 << 10
 )
 
 // Config configures NewHandler.
@@ -146,6 +151,27 @@ type Config struct {
 // auditEventKey carries the request's *AuditEvent to the transport and the error handler.
 type auditEventKey struct{}
 
+// proxyBufferPool implements httputil.BufferPool backed by a sync.Pool of fixed-size
+// buffers so reverse-proxied responses reuse copy buffers across requests.
+type proxyBufferPool struct {
+	pool sync.Pool
+}
+
+func (p *proxyBufferPool) Get() []byte {
+	if v := p.pool.Get(); v != nil {
+		return v.(*[proxyBufferSize]byte)[:]
+	}
+	return new([proxyBufferSize]byte)[:]
+}
+
+func (p *proxyBufferPool) Put(b []byte) {
+	if cap(b) != proxyBufferSize {
+		return
+	}
+	b = b[:proxyBufferSize]
+	p.pool.Put((*[proxyBufferSize]byte)(b))
+}
+
 type handler struct {
 	authenticator    CallerAuthenticator
 	exclusions       *Exclusions
@@ -254,6 +280,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 				}
 				return baseRoundTrip(req)
 			}),
+			BufferPool:    &proxyBufferPool{},
 			FlushInterval: flushImmediately,
 			// The transport's error goes to the audit event, not to the caller: it can name
 			// the upstream endpoint.
