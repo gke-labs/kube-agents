@@ -967,10 +967,11 @@ operator renders on the gateway beside the seed). It goes only on a person's own
 requester, on an install whose session pods have the cluster view, and only to a session pod that
 is already running when the turn is submitted (a reused pod, or a warm pod the turn claimed). A
 conversation's first turn on a pod spawned for it gets none, since that pod has no UID until after
-the submission is on the bus. A seed that can't be read, a pod UID that can't be fetched, or any
+the submission is on the bus, and neither does any turn when pod reuse is off; such a turn can't
+write a schedule. A seed that can't be read, a pod UID that can't be fetched, or any
 other failure mints nothing and is logged; the turn runs without the part. The token is never
-logged or posted; the mint is logged by its `jti`. A credentialed turn's entry is marked
-`interactive`, so a steer from anyone but its requester is refused (rule `steer-not-requester`,
+logged or posted; the mint is logged by its `jti`. A turn that qualifies has its entry marked
+`interactive`, whether or not the mint succeeded, so a steer from anyone but its requester is refused (rule `steer-not-requester`,
 [spec-chatops-gateway.md](spec-chatops-gateway.md)). The session worker writes the token,
 mode 0400, to the file `CREDENTIAL_PROXY_SESSION_TOKEN_FILE` names. The file is on a tmpfs emptyDir
 that the gateway mounts on every session pod with the cluster view (a pod without it has no broker,
