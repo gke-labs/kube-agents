@@ -462,16 +462,6 @@ FIXTURE_NOT_READY = {
         "omitting cpuCfsQuota against a live cpuCfsQuota=false GKE pool) planted "
         "on the seeded fleet"
     ),
-    # Fixture planted in bench/tf/fleet/main.tf (psc-rejected-endpoint); parked
-    # until the postsubmit fleet reconcile applies it across the pool projects
-    # and the fixture-state scan reads it healthy on every one, after which a
-    # follow-up rebinds the case to the role, drops its per-run stack (whose
-    # network creates the lane's runner may not make) and returns its
-    # validated-capabilities suite lines.
-    "networking-psc-routing-deadlock-baseline": (
-        "#3978: needs psc-rejected-endpoint (forwarding-rule/psc-reject-ep-*) applied to every "
-        "pool project by the postsubmit fleet reconcile, then the case rebound to it"
-    ),
     # #5190: Cloud Recommender requires 8+ days of history to emit active cost
     # recommendations, and CI pool projects do not yet have
     # recommender.googleapis.com enabled or roles/recommender.viewer bound.
