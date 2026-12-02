@@ -439,6 +439,12 @@ FIXTURE_NOT_READY = {
         "#2587: needs health-check-shadowed-partial (firewall/hc-narrow-*, firewall/hc-partial-*, "
         "the world-open VM's hc-narrow tag) applied to every pool project by the postsubmit fleet reconcile"
     ),
+    # Needs the health-check-shadowed-destination rules planted in bench/tf/fleet,
+    # the DENY's destination range taken from the world-open VM's address (#7678).
+    "networking-health-check-shadowed-destination": (
+        "#7678: needs health-check-shadowed-destination (firewall/hc-dest-allow-*, firewall/hc-dest-deny-* "
+        "with the world-open VM's internal address as its destination range) planted in bench/tf/fleet"
+    ),
     # Needs a Shared VPC host project beside a pool project, with the
     # shared-vpc-host-firewall rules planted in it (#1865, #2587).
     "networking-shared-vpc-host-read": (
