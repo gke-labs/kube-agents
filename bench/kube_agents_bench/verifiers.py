@@ -11159,7 +11159,7 @@ def report_store_command(
     only carried), or the ``error`` that kept it unread. With ``excerpts``, also
     each finding's ``evidence.excerpt`` as ``finding_excerpts`` (id -> excerpt),
     which ``finish`` takes from the collector. With ``fragments``, also
-    the ``title``, ``recommendation`` and ``remediation`` of each finding whose id contains
+    the ``title``, ``severity``, ``recommendation`` and ``remediation`` of each finding whose id contains
     every fragment (``findings``); with ``mark``, how many envelopes of that
     directory, ``latest.json`` and the ring, hold it (``mark_envelopes``). A
     directory with a ring and no ``latest.json`` gives an entry with that count
@@ -11186,7 +11186,7 @@ for path in sorted(glob.glob(os.path.join({REPORT_STORE_ROOT!r}, {audit!r}, "*",
             }}
         if {fragments!r}:
             entry[{_LISTED_FINDINGS_KEY!r}] = [
-                {{"id": str(f.get("id", "")), "title": str(f.get("title", "")), "recommendation": f.get("recommendation"), "remediation": f.get("remediation")}}
+                {{"id": str(f.get("id", "")), "title": str(f.get("title", "")), "severity": f.get("severity"), "recommendation": f.get("recommendation"), "remediation": f.get("remediation")}}
                 for f in findings
                 if isinstance(f, dict) and all(part in str(f.get("id", "")) for part in {fragments!r})
             ]

@@ -511,12 +511,15 @@ MARK = "stale-remedy-7b2e"
 
 
 def _store_finding(root: Path, *, kind: str = "gcloud", note: str = RIGHT_NOTE, action: str = "Enable authorized networks.",
-                   fid: str = OUTLIER_ID, ring_mark: str | None = MARK, title: str | None = None, latest: bool = True) -> None:
+                   fid: str = OUTLIER_ID, ring_mark: str | None = MARK, title: str | None = None, latest: bool = True,
+                   severity: str | None = None) -> None:
     directory = root / "fleet-consistency-drift" / "acme" / "infra"
     (directory / "runs").mkdir(parents=True)
     finding = {"id": fid, "recommendation": {"action": action}, "remediation": {"kind": kind, "note": note}}
     if title is not None:
         finding["title"] = title
+    if severity is not None:
+        finding["severity"] = severity
     envelope = {"repo": "acme/infra", "status": "UPDATED", "finished_at": (STARTED + timedelta(minutes=5)).isoformat(),
                 "document": {"findings": [finding, {"id": "no-environment-label.acme._.cluster-x"}]}}
     if latest:
@@ -911,3 +914,18 @@ def test_the_severity_set_matches_the_audit_scripts():
     source = (REPO / "agents" / "platform" / "skills" / "fleet-audit" / "scripts" / "audit_report.py").read_text()
     published = re.search(r"^SEVERITIES = \(([^)]*)\)", source, re.M).group(1)
     assert tuple(re.findall(r'"([a-z]+)"', published)) == get_args(verifiers.FindingSeverity)
+
+
+def test_the_store_read_carries_the_findings_severity(root):
+    """End to end through the store listing the pod runs: the severity has to
+    reach the check, or every grade reads as None (the first live red of the
+    3.20 case, #7905, read None for that reason)."""
+    _store_finding(root, severity="minor", ring_mark=None)
+    assert _verify_finding(severity="minor").status == "pass"
+
+
+def test_a_stored_finding_of_another_grade_fails_through_the_store(root):
+    _store_finding(root, severity="major", ring_mark=None)
+    result = _verify_finding(severity="minor")
+    assert result.status == "fail"
+    assert "its severity is 'major', not 'minor'" in result.reason
