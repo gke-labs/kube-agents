@@ -290,11 +290,12 @@ class NotificationMessageTest(unittest.TestCase):
     CONSOLE = "https://console.cloud.google.com/kubernetes/list"
 
     def test_links_become_buttons_under_the_text(self):
-        chat = cm.notification_message("**Upgrade ready**", [
+        links, dropped = cm.notification_links([
             {"text": "Review PR", "url": self.PR, "primary": True},
             {"text": "Console", "url": self.CONSOLE},
         ])
-        self.assertEqual(chat, {
+        self.assertEqual(dropped, 0)
+        self.assertEqual(cm.notification_message("**Upgrade ready**", links), {
             "schema": cm.SCHEMA,
             "detail": "**Upgrade ready**",
             "links": [{"text": "Review PR", "url": self.PR, "primary": True},
@@ -302,32 +303,39 @@ class NotificationMessageTest(unittest.TestCase):
         })
 
     def test_one_primary_at_most(self):
-        chat = cm.notification_message("x", [
+        links, _ = cm.notification_links([
             {"text": "a", "url": self.PR, "primary": True},
             {"text": "b", "url": self.CONSOLE, "primary": True},
         ])
-        self.assertEqual([link.get("primary") for link in chat["links"]], [True, None])
+        self.assertEqual([link.get("primary") for link in links], [True, None])
 
-    def test_unsafe_and_excess_links_are_dropped(self):
+    def test_unsafe_empty_and_excess_links_are_dropped_and_counted(self):
         entries = [{"text": "bad", "url": "javascript:alert(1)"},
                    {"text": "user", "url": "https://console.cloud.google.com@evil.example/"},
-                   {"text": "misnamed https://other.example", "url": self.PR}]
+                   {"text": "misnamed https://other.example", "url": self.PR},
+                   {"text": "   ", "url": self.PR}]
         entries += [{"text": f"pr {i}", "url": f"{self.PR}{i}"} for i in range(cm.LINKS_MAX + 2)]
-        chat = cm.notification_message("x", entries)
-        self.assertEqual(len(chat["links"]), cm.LINKS_MAX)
-        self.assertEqual(chat["links"][0]["text"], "pr 0")
+        links, dropped = cm.notification_links(entries)
+        self.assertEqual(len(links), cm.LINKS_MAX)
+        self.assertEqual(links[0]["text"], "pr 0")
+        self.assertEqual(dropped, 4 + 2)
 
     def test_no_layout_without_a_link_or_past_detail(self):
+        links, _ = cm.notification_links([{"text": "PR", "url": self.PR}])
         self.assertIsNone(cm.notification_message("x", []))
-        self.assertIsNone(cm.notification_message("x", [{"text": "bad", "url": "ftp://x"}]))
-        self.assertIsNone(cm.notification_message("x" * (cm.DETAIL_MAX + 1), [{"text": "PR", "url": self.PR}]))
+        self.assertIsNone(cm.notification_message("x" * (cm.DETAIL_MAX + 1), links))
 
-    def test_the_fallback_carries_the_links(self):
-        chat = cm.notification_message("done", [{"text": "PR", "url": self.PR},
-                                                {"text": "Console", "url": self.CONSOLE}])
-        self.assertEqual(cm.notification_text("done", chat),
-                         f"done\n\n[PR]({self.PR}) · [Console]({self.CONSOLE})")
-        self.assertEqual(cm.notification_text("done", None), "done")
+    def test_the_fallback_carries_the_links_even_past_detail(self):
+        links, _ = cm.notification_links([{"text": "PR", "url": self.PR},
+                                          {"text": "Console", "url": self.CONSOLE}])
+        long_text = "x" * (cm.DETAIL_MAX + 1)
+        self.assertEqual(cm.notification_text(long_text, links),
+                         f"{long_text}\n\n[PR]({self.PR}) · [Console]({self.CONSOLE})")
+        self.assertEqual(cm.notification_text("done", []), "done")
+
+    def test_the_fallback_link_cannot_end_early(self):
+        links, _ = cm.notification_links([{"text": "Fix [prod]", "url": "https://example.com/a_(b)"}])
+        self.assertEqual(cm.notification_text("t", links), "t\n\n[Fix prod](https://example.com/a_%28b%29)")
 
 
 if __name__ == "__main__":

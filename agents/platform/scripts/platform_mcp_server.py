@@ -11,6 +11,7 @@ import urllib.request
 import urllib.error
 import urllib.parse
 import subprocess
+import tempfile
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from pathlib import Path
@@ -23,10 +24,11 @@ from untrusted_text import strip_unsafe
 from chat_platforms import HOME_CHANNEL_ENV_SUFFIX, enabled_chat_platforms
 import chat_notify
 import chat_message
-import tempfile
 
 #: The chat message file `a2a notify --chat-file` reads for a notification's link buttons.
 NOTIFICATION_CHAT_FILE_SUFFIX = ".json"
+NOTIFICATION_LINKS_DROPPED = ("NOTE: {count} link(s) could not be a button (not http or https, an empty label, "
+                              "or past the tenth) and were not posted; put them in the message instead.")
 # send_notification gives `hermes send` no kill timeout, as before; a routed
 # send gets `a2a notify`'s own bound (chat_notify.subprocess_timeout).
 SEND_NOTIFICATION_TIMEOUT_SECONDS = None
@@ -943,12 +945,14 @@ def send_notification(message: str, session_id: str = "", links: list[dict[str, 
     gateway lays it out (Slack, Google Chat, Microsoft Teams): the pull request
     to review, the console page to open. Elsewhere, or when the message is too
     long to lay out, they are appended to the text as markdown links, so the
-    message itself need not repeat them.
+    message itself need not repeat them. A link that cannot be a button (not
+    http or https, an empty label, past the tenth) is dropped and the result
+    says so: put it in the message instead.
 
     Args:
         message: The plaintext or markdown-formatted message string to post.
         session_id: The active session ID (e.g. k8s-evt-XYZ) to route the notification as a threaded reply. Optional.
-        links: Up to 10 buttons, each {"text": label, "url": full https URL, "primary": true on the one main action}. Optional.
+        links: Buttons, each {"text": label, "url": full https URL, "primary": true on the one main action}. Optional.
     """
     import urllib.request
     import json
@@ -968,8 +972,9 @@ def send_notification(message: str, session_id: str = "", links: list[dict[str, 
     # routed platform itself, per platform rather than as an append, so nothing
     # is lost with the copy.
     enabled_platforms = enabled_chat_platforms()
-    chat = chat_message.notification_message(message, links or [])
-    fallback = chat_message.notification_text(message, chat)
+    buttons, dropped_links = chat_message.notification_links(links or [])
+    chat = chat_message.notification_message(message, buttons)
+    fallback = chat_message.notification_text(message, buttons)
     threaded_targets = []
     chat_id = None
     thread_id = None
@@ -990,9 +995,13 @@ def send_notification(message: str, session_id: str = "", links: list[dict[str, 
         chat_path = ""
         try:
             if chat and chat_notify.routes(platform_name):
-                with tempfile.NamedTemporaryFile("w", suffix=NOTIFICATION_CHAT_FILE_SUFFIX, delete=False) as handle:
-                    json.dump(chat, handle)
-                    chat_path = handle.name
+                try:
+                    with tempfile.NamedTemporaryFile("w", suffix=NOTIFICATION_CHAT_FILE_SUFFIX, delete=False) as handle:
+                        chat_path = handle.name
+                        json.dump(chat, handle)
+                except OSError as exc:
+                    # No file, no buttons: the fallback still carries every link.
+                    print(f"send_notification: chat file not written, posting text: {exc}", file=sys.stderr)
             # Stays in the agent pod. `hermes` is not cluster tooling: it needs
             # the profiles on the data PVC and the gateway on loopback, and the
             # sandbox image does not carry the binary.
@@ -1112,6 +1121,8 @@ def send_notification(message: str, session_id: str = "", links: list[dict[str, 
         except Exception as exc:
             print(f"[mcp] incident store failed (non-fatal): {exc}", file=sys.stderr)
 
+    if dropped_links and results:
+        results.append(NOTIFICATION_LINKS_DROPPED.format(count=dropped_links))
     return "\n".join(results) if results else "ERROR: No target platform configured."
 
 

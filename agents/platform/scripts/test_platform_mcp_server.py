@@ -903,6 +903,20 @@ class TestSendNotification(unittest.TestCase):
         **BLANK_CHAT_ENV,
         'GOOGLE_CHAT_HOME_CHANNEL': 'spaces/AAAA',
     })
+    def test_send_notification_says_which_links_were_dropped(self, mock_run, mock_env):
+        mock_env.return_value = {}
+        mock_run.return_value = MagicMock(stdout="posted")
+        result = send_notification("alert", links=[{"text": "Bucket", "url": "gs://b/o"}])
+        self.assertIn("SUCCESS: Notification posted to google_chat", result)
+        self.assertIn("NOTE: 1 link(s)", result)
+        self.assertEqual(mock_run.call_args[0][0][-1], "alert")
+
+    @patch('platform_mcp_server._run_env')
+    @patch('platform_mcp_server.subprocess.run')
+    @patch.dict(os.environ, {
+        **BLANK_CHAT_ENV,
+        'GOOGLE_CHAT_HOME_CHANNEL': 'spaces/AAAA',
+    })
     def test_send_notification_google_chat_only(self, mock_run, mock_env):
         mock_env.return_value = {}
         mock_response = MagicMock()

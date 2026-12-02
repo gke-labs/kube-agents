@@ -61,6 +61,9 @@ LINKS_MAX = 10
 #: How a notification's text fallback carries its link buttons: after a blank line, one line.
 NOTIFICATION_LINKS_SEPARATOR = "\n\n"
 NOTIFICATION_LINK_JOIN = " · "
+#: What a markdown link in that fallback cannot carry: brackets in the label, parentheses in the url.
+NOTIFICATION_LABEL_UNSAFE = str.maketrans("", "", "[]")
+NOTIFICATION_URL_ESCAPES = str.maketrans({"(": "%28", ")": "%29"})
 REPLY_MAX = 400
 PLAN_RESULT_MAX = 256
 PLAN_ID_MAX = 64
@@ -271,36 +274,51 @@ def _links(pairs: Iterable[Any], primary_first: bool = False) -> list[dict]:
     return out
 
 
-def notification_message(text: str, entries: Iterable[Any]) -> dict | None:
-    """A notification's text with link buttons, or None when it posts as plain text.
+def notification_links(entries: Iterable[Any]) -> tuple[list[dict], int]:
+    """Caller-given ``{"text", "url", "primary"}`` links as chat links, and how many were dropped.
 
-    ``entries`` are ``{"text", "url", "primary"}`` mappings, kept or dropped as
-    :func:`_links` keeps them, at most :data:`LINKS_MAX`; the first one asking for
-    ``primary`` is the only primary. None when no link survives or the text does
-    not fit ``detail``.
+    Kept or dropped as :func:`_links` keeps them, an empty label dropped too, at
+    most :data:`LINKS_MAX`; the first one asking for ``primary`` is the only primary.
     """
     links: list[dict] = []
+    dropped = 0
     for entry in entries or ():
         kept = _links([entry])
-        if not kept or len(links) >= LINKS_MAX:
+        if not kept or not kept[0]["text"] or len(links) >= LINKS_MAX:
+            dropped += 1
             continue
         link = kept[0]
         if (isinstance(entry, Mapping) and entry.get("primary") is True
                 and not any(seen.get("primary") for seen in links)):
             link["primary"] = True
         links.append(link)
+    return links, dropped
+
+
+def notification_message(text: str, links: Sequence[Mapping[str, Any]]) -> dict | None:
+    """A notification's text with :func:`notification_links` as buttons, or None when it posts as plain text.
+
+    None when there is no link or the text does not fit ``detail``.
+    """
     if not links or len(text) > DETAIL_MAX:
         return None
-    return message(detail=text, links=links)
+    return message(detail=text, links=list(links))
 
 
-def notification_text(text: str, chat: Mapping[str, Any] | None) -> str:
-    """The fallback of :func:`notification_message`: ``text``, then each link as a markdown link."""
-    links = (chat or {}).get("links") or []
+def notification_text(text: str, links: Sequence[Mapping[str, Any]]) -> str:
+    """The fallback of :func:`notification_message`: ``text``, then each link as a markdown link.
+
+    Brackets leave the label and parentheses are percent-encoded in the url, so
+    neither ends the link early.
+    """
     if not links:
         return text
     return text + NOTIFICATION_LINKS_SEPARATOR + NOTIFICATION_LINK_JOIN.join(
-        f"[{link['text']}]({link['url']})" for link in links)
+        "[{}]({})".format(
+            str(link["text"]).translate(NOTIFICATION_LABEL_UNSAFE),
+            str(link["url"]).translate(NOTIFICATION_URL_ESCAPES),
+        )
+        for link in links)
 
 
 def ask_kind(text: str | None) -> str:
