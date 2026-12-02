@@ -30,7 +30,8 @@ watcher, and the others run in the agent's session server.
    reported the same object and reason inside the dedup window.
 5. Its type is `Warning`, or it has no type. An event of another type, such as `Normal`, is counted
    for the daily recap and starts nothing.
-6. No earlier alert for the same workload folds it in.
+6. No earlier alert for the same workload folds it in, and no fix pull request for one of its
+   recent incidents is still open.
 7. The daily alert ceiling for its severity is not spent.
 
 ## Settings that decide how many events reach the agent
@@ -96,11 +97,11 @@ describes.
 One model serves chat, event triage and the scheduled checks. No setting selects a model for triage
 alone, so each setting in this table changes every answer of the install.
 
-| Setting                                                                                                                      | Default                                    | Effect on token cost                                                                                                                                                                              |
-| ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`litellm.modelProvider` and `litellm.modelDefaultName`](/kube-agents/concepts/inference-gateway/#setting-the-default-model) | `gemini` and that provider's default model | The price of each token. A lower-cost model lowers the cost of each triage turn and of each chat answer together.                                                                                 |
-| [`litellm.reasoningEffort`](/kube-agents/concepts/inference-gateway/#setting-the-reasoning-effort)                           | Empty: the model's own level               | A lower level asks the model for less reasoning on each call. Measure the saving on your install.                                                                                                 |
-| [`litellm.budget`](/kube-agents/concepts/inference-gateway/#setting-a-spend-ceiling)                                         | `usd: 0`, off                              | An upper limit on what the inference gateway spends in each period. When the limit is spent, the gateway refuses every model call until the period ends, chat included. It bounds a runaway only. |
+| Setting                                                                                                                      | Default                                    | Effect on token cost                                                                                                                                                                                   |
+| ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [`litellm.modelProvider` and `litellm.modelDefaultName`](/kube-agents/concepts/inference-gateway/#setting-the-default-model) | `gemini` and that provider's default model | The price of each token. A lower-cost model lowers the cost of each triage turn and of each chat answer together.                                                                                      |
+| [`litellm.reasoningEffort`](/kube-agents/concepts/inference-gateway/#setting-the-reasoning-effort)                           | Empty: the model's own level               | A lower level asks the model for less reasoning on each call. Measure the saving on your install.                                                                                                      |
+| [`litellm.budget`](/kube-agents/concepts/inference-gateway/#setting-a-spend-ceiling)                                         | `usd: 0`, off                              | A loose upper limit on what the inference gateway spends in each period. When the limit is spent, the gateway refuses every model call until the period ends, chat included. It bounds a runaway only. |
 
 Do not lower [`spec.harness.tuning.cluster.maxTurns`](/kube-agents/operator/platformagent-crd/#specharnesstuning)
 to save tokens. A Cluster Agent run that reaches the limit posts no report, and the card runs again.
@@ -172,7 +173,8 @@ Three places show what a change did:
   ([Observability](/kube-agents/concepts/observability/#event-watcher-series)).
 - The `PlatformAgent`'s `status.usage`, which the operator refreshes every five minutes
   ([Observability](/kube-agents/concepts/observability/#the-operators-five-minute-statususage-rollup)).
-  `sessionsTotal` less `chatSessionsTotal` is the number of triage sessions. `inputTokensTotal`,
+  `sessionsTotal` less `chatSessionsTotal` is the number of triage sessions. It can read low after
+  a re-seed of the counters from a status that has no `chatSessionsTotal`. `inputTokensTotal`,
   `outputTokensTotal` and `spendMicrosUSDTotal` cover every model call of the install, chat
   included.
 - The inference gateway's `litellm_spend_metric_total`
