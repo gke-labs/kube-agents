@@ -691,6 +691,11 @@ optional, with at least one required:
 
 - the caller: `caller_username`, compared exactly, or `caller_namespace`, any ServiceAccount of
   that namespace (`system:serviceaccount:<namespace>:<name>`); not both;
+- or the caller by role: `caller_role: profile-worker`, one of this install's AgentProfile
+  workers. It is `caller_namespace` set at run time to `<agent-namespace>-profiles`, the
+  agent namespace being `AGENT_NAMESPACE`, the one the check reads the log in; it is refused
+  beside `caller_username` or `caller_namespace`, and a graded result names the namespace
+  it resolved to;
 - the cluster: `cluster`, the ID the proxy routes by (`gke_<project>_<location>_<name>`), or
   `fixture_role`, the seeded cluster that carries the role, which the case lists under
   `fixtures:`; not both;
@@ -706,6 +711,8 @@ once on one install (`EVAL_TASK_PARALLELISM` in `hack/ci-eval-pr.sh`). Every Age
 workers run in the one `<agent-namespace>-profiles` namespace, and the seeded clusters are
 shared, so the fields differ in what they hold apart:
 
+- `caller_role` does not hold two cases apart: their profile workers share the profile
+  namespace, so a case still names a namespace or resource only it touches.
 - `caller_namespace`, `caller_username`, `caller_authenticator`, `cluster`, `fixture_role`,
   `outcome`, `rejection_reason` and `verb` are the same for any case whose workers reach
   the same cluster through the same profile. A check keyed only on these is not safe
