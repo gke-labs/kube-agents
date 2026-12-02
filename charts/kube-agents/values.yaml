@@ -1670,6 +1670,54 @@ platformAgent:
     # entry for it fails the render while this key is set. The site's chatops
     # page, "One incident per workload", has the rules.
     incidentWorkloadDedupSeconds: 3600
+    # Earned Autonomy pilot preset. When enabled is true, expands into
+    # KUBEAGENTS_* entries in spec.deployment.env so a pilot does not have to
+    # set the raw switches by hand:
+    #
+    #   KUBEAGENTS_DIAL="on"
+    #   KUBEAGENTS_POST_MERGE_CHECK="report"
+    #   KUBEAGENTS_AUTOMERGE="<mode>"              # "practice" (default) or "on"
+    #   KUBEAGENTS_DIAL_ADMINS="<admins joined>"   # emitted only when admins is non-empty
+    #   KUBEAGENTS_AUTOMERGE_MAX_RISK="<maxRisk>"  # emitted only when maxRisk is non-empty
+    #
+    # Leave enabled false (the default) to render no entries. Multi-project
+    # fleets that also need GKE_PROJECTS for clusters/<cluster>/ environment
+    # resolution keep setting GKE_PROJECTS in env above.
+    #
+    # admins takes Slack member IDs (U... or W..., matching ^[UW][A-Z0-9]{2,20}$).
+    # Emails and display names are rejected. Leaving admins empty omits
+    # KUBEAGENTS_DIAL_ADMINS, so the operator pins it empty and the Slack Home
+    # tab dial panel stays read-only for everyone.
+    #
+    # mode selects KUBEAGENTS_AUTOMERGE: "practice" marks qualifying pull
+    # requests with kube-agents:would-auto-merge and performs no unattended
+    # merges; "on" enables auto-merge signals for your merge pipeline. Quote
+    # "on" and "off" in YAML files so YAML 1.1 parsers do not read them as
+    # booleans.
+    #
+    # maxRisk optionally sets KUBEAGENTS_AUTOMERGE_MAX_RISK ("", "off", "low",
+    # or "medium"). Empty (the default) omits the variable; "off" emits "off".
+    # The credential broker treats both unset and "off" as disabling risk-tier
+    # auto-merge even when mode is "on".
+    #
+    # An explicit entry with the same name in env above wins over the preset
+    # without creating duplicate env names. For KUBEAGENTS_DIAL,
+    # KUBEAGENTS_POST_MERGE_CHECK, KUBEAGENTS_AUTOMERGE, and (when admins is
+    # non-empty) KUBEAGENTS_DIAL_ADMINS, a valueFrom entry fails the render
+    # while enabled is true, because the operator forwards only literal values
+    # to the agent pod's managed .env and the shell sandbox. For
+    # KUBEAGENTS_AUTOMERGE_MAX_RISK, a valueFrom entry overrides the preset
+    # because the credential broker receives valueFrom entries.
+    #
+    # Changing KUBEAGENTS_DIAL, KUBEAGENTS_POST_MERGE_CHECK, or
+    # KUBEAGENTS_AUTOMERGE rolls the agent, sandbox, and credential-broker
+    # pods; KUBEAGENTS_AUTOMERGE_MAX_RISK applies to the credential-broker pod,
+    # and KUBEAGENTS_DIAL_ADMINS applies to the agent pod.
+    autonomyPilot:
+      enabled: false
+      admins: []
+      mode: practice
+      maxRisk: ""
     # The credential-proxy container's requests and limits, forwarded to the CR as
     # spec.deployment.credentialProxy.resources when any key is set. Each key
     # merges over the operator's defaults (500m CPU and 1Gi requests, or 2 CPU
