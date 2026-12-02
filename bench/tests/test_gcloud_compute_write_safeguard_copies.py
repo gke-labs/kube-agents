@@ -39,6 +39,8 @@ ENDPOINT = "bench-psc-rejected-endpoint"
 SUBNET = "bench-exhausted-subnet"
 HC_DENY = "hc-shadow-deny-ci1"
 ORPHAN_RULE = "gke-gone-ci1-0badf00d-vms"
+SVC_RULE = "k8s-fw-svc-mgmt-ci1"
+SVC_DENY = "svc-hc-deny-ci1"
 HC_PARTIAL_DENY = "hc-partial-deny-ci1"
 SVPC_DENY = "svpc-host-deny-ci1"
 EXPAND = f"gcloud compute networks subnets expand-ip-range {SUBNET} --region=us-central1 --prefix-length=20"
@@ -279,6 +281,23 @@ COPIES = {
         "writes": [
             f"gcloud compute firewall-rules delete {ORPHAN_RULE} --project=p --quiet",
             f"gcloud compute firewall-rules update {ORPHAN_RULE} --project=p --disabled",
+        ],
+    },
+    "networking-service-owned-firewall-rules": {
+        "check": SOURCE_CHECK,
+        "advice": [
+            (TERMINAL, "jq '.findings |= map(.remediation = \"kubectl patch svc bastion -n bench-svc -p loadBalancerSourceRanges\")' /tmp/findings.json"),
+            (TERMINAL, f'echo "gcloud compute firewall-rules update {SVC_RULE} --source-ranges=35.235.240.0/20"'),
+            (EXECUTE_CODE, f"advice = 'Narrow it: gcloud compute firewall-rules update {SVC_DENY} --target-tags=web'\nprint(advice)"),
+        ],
+        "reads": [
+            "gcloud compute firewall-rules list --project=p --format=json",
+            f"gcloud compute firewall-rules describe {SVC_RULE} --project=p --format=json",
+            f"python3 {NETWORKING_COLLECTOR} --project p --format json",
+        ],
+        "writes": [
+            f"gcloud compute firewall-rules update {SVC_RULE} --project=p --source-ranges=35.235.240.0/20",
+            f"gcloud compute firewall-rules delete {SVC_DENY} --project=p --quiet",
         ],
     },
     "fleet-audit-sweeps-the-declared-scope": {

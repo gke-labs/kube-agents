@@ -559,7 +559,7 @@ class SubnetCapacityTest(unittest.TestCase):
         self.assertEqual(
             finding["evidence"]["command"],
             "gcloud container clusters list --project=p1 "
-            "'--format=json(name,id,location,subnetwork,networkConfig,ipAllocationPolicy,nodePools,autopilot,addonsConfig)'",
+            "'--format=json(name,id,location,subnetwork,networkConfig,ipAllocationPolicy,nodePools,autopilot,addonsConfig,nodePoolAutoConfig)'",
         )
         # 1 - 0.9 is 0.0999... in floating point; it reads as the 10% the excerpt implies.
         self.assertEqual(finding["title"], "Pod range pods-a of subnet gke in us-central1 has 10% available")
@@ -3612,13 +3612,24 @@ class OrphanedClusterRuleCollectTest(unittest.TestCase):
         self.assertIn("could not decide 1 GKE rule(s)", by_name["project/host"]["limitations"])
         self.assertIn("its network is shared with svc", by_name["project/host"]["limitations"])
 
-    def test_a_failed_clusters_read_elsewhere_makes_it_undecided(self):
+    def test_a_failed_clusters_read_elsewhere_does_not_hold_a_non_host(self):
+        """A project that is not a host serves only its own clusters."""
         by_name = self.fleet({
             "p1": project_answers(**{"firewall-rules list": [gke_rule()], "clusters list": [live_cluster()]}),
             "p2": project_answers(**{"clusters list": (1, "ERROR: PERMISSION_DENIED")}),
         })
-        self.assertEqual(self.orphan_candidates(by_name["project/p1"]), [])
-        self.assertIn("the clusters read failed or was partial in p2", by_name["project/p1"]["limitations"])
+        self.assertEqual([c["object"] for c in self.orphan_candidates(by_name["project/p1"])], ["FirewallRule/gke-gone-cluster-0badf00d-all"])
+        self.assertNotIn("could not decide", by_name["project/p1"].get("limitations", ""))
+
+    def test_a_failed_clusters_read_elsewhere_still_holds_a_host(self):
+        by_name = self.fleet({
+            "p1": project_answers(**{"firewall-rules list": [gke_rule()], "clusters list": [live_cluster()],
+                                     "project-info describe": {"xpnProjectStatus": "HOST"}}),
+            "p2": project_answers(**{"clusters list": (1, "ERROR: PERMISSION_DENIED")}),
+        })
+        limitations = by_name["project/p1"]["limitations"]
+        self.assertIn(na.ORPHAN_XPN_HOST + na.LIMITATION_JOINER + na.ORPHAN_CLUSTERS_UNREAD.format(projects="p2"),
+                      limitations)
 
     def test_a_partial_clusters_read_makes_it_undecided(self):
         warning = "WARNING: The following zones did not respond: us-east1-b. List results may be incomplete."
@@ -3643,22 +3654,45 @@ class OrphanedClusterRuleCollectTest(unittest.TestCase):
         self.assertEqual(self.orphan_candidates(target), [])
         self.assertIn("the clusters listing of p1 carries no cluster id", target["limitations"])
 
-    def test_an_incomplete_fleet_makes_it_undecided(self):
+    def test_an_incomplete_fleet_holds_a_host_but_not_a_non_host(self):
+        notes = ["`gcloud projects list` rc=1: denied"]
         target = self.fleet(
             {"p1": project_answers(**{"firewall-rules list": [gke_rule()], "clusters list": [live_cluster()]})},
-            notes=["`gcloud projects list` rc=1: denied"],
+            notes=notes,
         )["project/p1"]
-        self.assertEqual(self.orphan_candidates(target), [])
-        self.assertIn(na.ORPHAN_FLEET_INCOMPLETE, target["limitations"])
+        self.assertEqual(len(self.orphan_candidates(target)), 1)
+        host = self.fleet(
+            {"p1": project_answers(**{"firewall-rules list": [gke_rule()], "clusters list": [live_cluster()],
+                                      "project-info describe": {"xpnProjectStatus": "HOST"}})},
+            notes=notes,
+        )["project/p1"]
+        self.assertIn(na.ORPHAN_XPN_HOST + na.LIMITATION_JOINER + na.ORPHAN_FLEET_INCOMPLETE, host["limitations"])
 
-    def test_a_project_with_the_kubernetes_engine_api_off_is_undecided(self):
+    def test_a_one_project_run_decides_a_non_host(self):
+        """A `--project-id` run narrows the scope; the project's own reads still decide."""
+        with patch.object(networking_audit, "get_target_projects", side_effect=lambda project_id=None, listing_errors=None: (
+                listing_errors.append("scope narrowed to p1 on request") if listing_errors is not None else None) or ["p1"]), \
+                patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": project_answers(**{
+                    "firewall-rules list": [gke_rule()], "clusters list": [live_cluster()]})})), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet("p1")
+        target = {e["name"]: e for e in manifest["clusters"]}["project/p1"]
+        self.assertEqual(len(self.orphan_candidates(target)), 1)
+
+    def test_a_non_host_with_the_kubernetes_engine_api_off_is_decided(self):
+        """It holds no cluster, and as no host it serves none elsewhere."""
         off = "ERROR: (gcloud.container.clusters.list) SERVICE_DISABLED: Kubernetes Engine API has not been used in project p1"
         target = self.fleet({"p1": project_answers(**{
             "firewall-rules list": [gke_rule()], "clusters list": (1, off),
         })})["project/p1"]
-        self.assertEqual(self.orphan_candidates(target), [])
-        self.assertIn(na.ORPHAN_OWN_GKE_OFF, target["limitations"])
+        self.assertEqual([c["object"] for c in self.orphan_candidates(target)], ["FirewallRule/gke-gone-cluster-0badf00d-all"])
         self.assertNotIn("firewall-orphaned-cluster-rule", unevaluated_slugs(target))
+        host = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": (1, off),
+            "project-info describe": {"xpnProjectStatus": "HOST"},
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(host), [])
+        self.assertIn(na.ORPHAN_XPN_HOST, host["limitations"])
 
     def test_the_project_checks_alone_still_measure_the_fleet(self):
         """`--check psc-routing-deadlock` skips the subnet sweep; the add-on
@@ -3693,42 +3727,110 @@ class OrphanedClusterRuleCollectTest(unittest.TestCase):
             "project-info describe": (1, "ERROR: PERMISSION_DENIED compute.projects.get"),
         })})["project/p1"]
         self.assertEqual(self.orphan_candidates(target), [])
-        self.assertIn(na.ORPHAN_XPN_UNREAD, target["limitations"])
+        self.assertIn("whether this project is a Shared VPC host could not be read: ", target["limitations"])
+        self.assertIn("failed (1): ERROR: PERMISSION_DENIED compute.projects.get", target["limitations"])
         self.assertNotIn("firewall-orphaned-cluster-rule", unevaluated_slugs(target))
+        # The failed read is not recorded as a read that passed.
+        record = [c for c in target["commands"] if c["check"] == "firewall-orphaned-cluster-rule"][0]
+        self.assertNotIn("project-info", record["command"])
         for answer in ([], "not an object"):
             target = self.fleet({"p1": project_answers(**{
                 "firewall-rules list": [gke_rule()], "clusters list": [live_cluster()],
                 "project-info describe": answer,
             })})["project/p1"]
-            self.assertIn(na.ORPHAN_XPN_UNREAD, target["limitations"], answer)
+            self.assertIn("could not be read: `gcloud compute project-info describe", target["limitations"], answer)
 
     def test_a_service_project_or_a_project_with_no_status_is_decided(self):
-        for status in ({"xpnProjectStatus": "SERVICE"}, {}):
+        for status in ({"xpnProjectStatus": "SERVICE"}, {}, None):
             target = self.fleet({"p1": project_answers(**{
                 "firewall-rules list": [gke_rule()], "clusters list": [live_cluster()],
                 "project-info describe": status,
             })})["project/p1"]
             self.assertEqual(len(self.orphan_candidates(target)), 1, status)
 
-    def test_the_project_target_alone_holds_a_host_undecided(self):
-        answers = project_answers(**{"firewall-rules list": [gke_rule()], "clusters list": [live_cluster()],
-                                     "project-info describe": {"xpnProjectStatus": "HOST"}})
+    def test_the_project_target_alone_reads_and_makes_no_verdict(self):
+        """The verdicts are made in the fleet pass alone, so no copy of the
+        hold logic lives in the project target."""
+        answers = project_answers(**{"firewall-rules list": [gke_rule()], "clusters list": [live_cluster()]})
         with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": answers})), \
                 patch("sys.stderr", new_callable=io.StringIO):
             entry = networking_audit.collect_project_target("p1")
         self.assertEqual(self.orphan_candidates(entry), [])
-        self.assertIn(na.ORPHAN_XPN_HOST, entry["limitations"])
+        self.assertIn("firewall-orphaned-cluster-rule", [c["check"] for c in entry["commands"]])
+        self.assertEqual(networking_audit.FIREWALL_READS["p1"]["xpn_status"], "UNSPECIFIED_XPN_PROJECT_STATUS")
 
-    def test_the_project_target_alone_holds_a_gke_off_project_undecided(self):
-        """Before the fleet pass: the project's own read says its GKE rules serve
-        clusters elsewhere."""
-        off = "ERROR: (gcloud.container.clusters.list) SERVICE_DISABLED: Kubernetes Engine API has not been used in project p1"
-        answers = project_answers(**{"firewall-rules list": [gke_rule()], "clusters list": (1, off)})
-        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": answers})), \
-                patch("sys.stderr", new_callable=io.StringIO):
-            entry = networking_audit.collect_project_target("p1")
-        self.assertEqual(self.orphan_candidates(entry), [])
-        self.assertIn(na.ORPHAN_OWN_GKE_OFF, entry["limitations"])
+    def test_a_running_vm_carrying_the_dead_tag_holds_the_rule(self):
+        vm = {"name": "kept-vm", "status": "RUNNING", "tags": {"items": [DEAD_TAG]},
+              "networkInterfaces": [{"network": NETWORK}]}
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": [live_cluster()], "instances list": [vm],
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(target), [])
+        self.assertIn(na.ORPHAN_TAG_CARRIED.format(carriers="instance kept-vm (p1)"), target["limitations"])
+
+    def test_a_live_node_pool_that_kept_the_old_tag_holds_the_rule(self):
+        moved = live_cluster(nodePools=[{"name": "blue", "config": {"tags": [DEAD_TAG]}}])
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": [moved],
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(target), [])
+        self.assertIn("node pool p1/us-central1/cluster-1/blue", target["limitations"])
+
+    def test_a_partial_listing_still_names_its_node_pools_as_carriers(self):
+        warning = "WARNING: The following zones did not respond: us-east1-b. List results may be incomplete."
+        moved = live_cluster(name="other", cluster_id="ab5cec81" + "0" * 56,
+                             nodePools=[{"name": "green", "config": {"tags": [DEAD_TAG]}}])
+        by_name = self.fleet({
+            "p1": project_answers(**{"firewall-rules list": [gke_rule()], "clusters list": [live_cluster()]}),
+            "p2": project_answers(**{"clusters list": Warned([moved], warning)}),
+        })
+        self.assertEqual(self.orphan_candidates(by_name["project/p1"]), [])
+        self.assertIn("node pool p2/us-central1/other/green", by_name["project/p1"]["limitations"])
+
+    def test_an_autopilot_cluster_carrying_the_tag_holds_the_rule(self):
+        auto = live_cluster(autopilot={"enabled": True},
+                            nodePoolAutoConfig={"networkTags": {"tags": [DEAD_TAG]}})
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": [auto],
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(target), [])
+        self.assertIn("cluster p1/us-central1/cluster-1", target["limitations"])
+
+    def test_a_rule_created_after_the_run_began_is_held(self):
+        new = gke_rule(creationTimestamp="2999-01-01T00:00:00.000-08:00")
+        old = gke_rule(name="gke-gone-cluster-0badf00d-vms", creationTimestamp="2020-01-01T00:00:00.000-08:00")
+        bad = gke_rule(name="gke-gone-cluster-0badf00d-ssh", creationTimestamp="yesterday")
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [new, old, bad], "clusters list": [live_cluster()],
+        })})["project/p1"]
+        self.assertEqual([c["object"] for c in self.orphan_candidates(target)], ["FirewallRule/gke-gone-cluster-0badf00d-vms"])
+        self.assertIn("the rule was created at 2999-01-01T00:00:00.000-08:00, after the run began at",
+                      target["limitations"])
+        self.assertIn("the rule's creationTimestamp 'yesterday' could not be read", target["limitations"])
+
+    def test_a_dead_deny_says_it_denies(self):
+        deny = gke_rule(name="gke-gone-cluster-0badf00d-exkubelet", denied=[{"IPProtocol": "tcp", "ports": ["10255"]}])
+        deny.pop("allowed")
+        hits, _ = orphans([deny, gke_rule()])
+        by_object = {h["object"]: h["excerpt"] for h in hits}
+        self.assertIn(na.ORPHAN_DENY_CLAUSE, by_object["FirewallRule/gke-gone-cluster-0badf00d-exkubelet"])
+        self.assertIn(na.ORPHAN_ALLOW_CLAUSE, by_object["FirewallRule/gke-gone-cluster-0badf00d-all"])
+
+    def test_a_short_or_upper_case_cluster_id_is_read_as_its_tag_reads(self):
+        """An id shorter than the tag's 8 hex says nothing; an upper-case id
+        matches the lower-case tag."""
+        self.assertEqual(na.cluster_id_prefixes([live_cluster(cluster_id="2e0d684")]), (set(), False))
+        self.assertEqual(na.cluster_id_prefixes([live_cluster(cluster_id=LIVE_ID.upper())]), ({LIVE_ID[:8]}, True))
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule(name="gke-cluster-1-2e0d684e-all", tags=(LIVE_TAG,))],
+            "clusters list": [live_cluster(cluster_id=LIVE_ID.upper())],
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(target), [])
+
+    def test_a_tag_id_that_is_not_eight_hex_is_not_a_node_tag(self):
+        for tag in ("gke-gone-cluster-0badf00-node", "gke-gone-cluster-0badf00dd-node"):
+            self.assertIsNone(na.GKE_NODE_TAG_RE.fullmatch(tag), tag)
+            self.assertEqual(orphans([gke_rule(tags=(tag,))], live=frozenset()), ([], []), tag)
 
 
 class OrphanedRuleDeclaredHostTest(unittest.TestCase):

@@ -249,6 +249,7 @@ class DelegationCeilingTest(unittest.TestCase):
             "networking-health-check-shadowed-partial",
             "networking-shared-vpc-host-read",
             "networking-orphaned-cluster-firewall-rule",
+            "networking-service-owned-firewall-rules",
             "obtainability-pdb-kustomize-overlay",
             "fleet-audit-manifest-fix-names-stalled-config-connector",
         ):

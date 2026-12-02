@@ -432,6 +432,15 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
+    # No fixture yet (#2587): the service-owned-firewall-rules role, a
+    # world-open per-Service rule and a shadowed per-Service health-check
+    # allow, is not in bench/tf/fleet; a follow-up plants it, and the one after
+    # moves the case to nightly-cases.txt.
+    "networking-service-owned-firewall-rules": (
+        "#2587: needs service-owned-firewall-rules (firewall/k8s-fw-svc-mgmt-*, firewall/k8s2-svchc-*-fw, "
+        "firewall/svc-hc-deny-*) planted in bench/tf/fleet and applied to every pool project by the "
+        "postsubmit fleet reconcile"
+    ),
     # No fixture yet (#2587): the orphaned-cluster-rule role, two firewall
     # rules aimed at the node tag of a cluster that does not exist, is not in
     # bench/tf/fleet; a follow-up plants it, and the one after moves the case
