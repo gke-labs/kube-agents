@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -643,6 +644,47 @@ func TestRealMainWiresTeamsMetrics(t *testing.T) {
 	waitForRisingMetric(t, metricsPort, "kubeagents_a2a_gateway_teams_pulls_total{outcome=\"empty\"} ")
 }
 
+// The Teams adapter the gateway builds takes the config's message-marks
+// switch: off, a mark adds no reaction through the relay; on, it adds one.
+func TestBuildBackendAdaptersWiresTheTeamsMessageMarksSwitch(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		var calls atomic.Int32
+		relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/chat/teams/api" && r.Method == http.MethodPost {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"response":{}}`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		tokenFile := filepath.Join(t.TempDir(), "teams-token")
+		if err := os.WriteFile(tokenFile, []byte("test-token"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := &gateway.Config{TeamsRelayURL: relaySrv.URL, TeamsTokenPath: tokenFile, TeamsAdaptiveCards: true, TeamsMessageMarks: on}
+		adapters, err := buildBackendAdapters(cfg, gateway.NewMetrics(), slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		teams, ok := adapters[gateway.BackendTeams]
+		if !ok {
+			t.Fatalf("no Teams adapter among %v", adapters)
+		}
+		if err := teams.React("teams:19:abc@thread.tacv2", "act-1", "question"); err != nil {
+			t.Fatalf("marks %v: react: %v", on, err)
+		}
+		relaySrv.Close()
+		want := int32(0)
+		if on {
+			want = 1
+		}
+		if got := calls.Load(); got != want {
+			t.Errorf("marks %v: %d reaction calls reached the relay, want %d", on, got, want)
+		}
+	}
+}
+
 // waitForRisingMetric runs realMain under the environment the caller set and
 // waits for the series named by metricPrefix to leave zero on the metrics
 // listener, then cancels and checks realMain returned cleanly.
@@ -854,18 +896,13 @@ func TestTheChatNotifyRouteArmsWithConversations(t *testing.T) {
 // it every elected leader's doors would fail to listen and the replica
 // would crash-loop.
 func TestALeaderCanBindTheDoorTheStandbyAnsweredOn(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	cfg := &gateway.Config{InjectListen: addr, InjectToken: "t"}
+	cfg := &gateway.Config{InjectListen: "127.0.0.1:0", InjectToken: "t"}
 	standby, err := gateway.StartStandbyDoors(standbyListens(cfg), "kubeagents-system", &gateway.LeaseView{}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer standby.Stop()
+	addr := standby.Addrs()[0]
 	lead := leadAfterStandby(standby, func(context.Context, gateway.RunOptions) error {
 		door, err := net.Listen("tcp", addr)
 		if err != nil {

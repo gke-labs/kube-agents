@@ -377,17 +377,41 @@ leave open:
   `proxyToken` (audience `credential-proxy`) carries the cluster the verifier checked at
   admission. When an unattended trigger submitted the
   task, `proxyToken` also carries that `trigger` (`{name, origin, stream, script}`), which the verifier
-  found equal to the grant's at admission (added 11/11, #4685). A `script` must also be one
+  found equal to the grant's at admission (added 11/11, #4685). The submission's run claims
+  (`requester`, `interactive`, `scheduledRun` in the authority block's `runClaims` object, which the
+  gateway writes behind its default-off `A2A_MINT_RUN_CLAIMS`, beside
+  `trigger` and apart from the block's own top-level `requester`, read as strictly) go to the verifier the same way, and `proxyToken` carries them (as `requester`,
+  `interactive`, `scheduled_run`) only when the verifier's answer says it compared them with the
+  grant's (`runClaimsChecked`). Past an older verifier the task runs without them, as before the
+  claims, and is never refused for it; a task that gets no `proxyToken` drops them, logged by
+  field name (#5624). A `script` must also be one
   the profile allowlists in `spec.scripts`, which the operator renders into the dispatch config with
   each script's path and timeout. A script-run task's path comes from that render, never from the
   task. Every path lies under `/opt/kube-agents/scripts/`, the one place helper scripts ship in the
   worker image. The CRD and the dispatcher's config check both hold paths to it, and
   `deploy/docker/test_script_root_ownership.py` keeps what a Dockerfile puts there root-owned and not
   group- or world-writable (#5622). A task that names no cluster gets
-  no `proxyToken`, except an `unattended` task a trigger started: it gets a report credential, a
+  no `proxyToken`, except an `unattended` task a trigger started (and a claims-only one,
+  below): it gets a report credential, a
   `proxyToken` with no cluster that carries the trigger. The broker admits a report credential to
   the audit-report routes only and refuses it on every other route, `/v1/exec` included (#5619). The worker sends a report credential
   only on the audit-report routes, so its other calls go as a task with no `proxyToken`'s do.
+  Both verifiers, the broker and the kube-proxy gate also read one more `proxyToken` with no
+  cluster, a claims-only credential: `requester` and `interactive`, no permit, trigger or
+  scheduled run, never at `unattended`. The dispatcher mints it for a top-level task that names no
+  cluster and no trigger when the verifier checked its claims and they are interactive, never for
+  a child (#5624). The broker binds it to the pod,
+  UID, profile and tier as any other and then treats it as no task, the audit-report routes
+  included; the kube-proxy gate refuses it for naming no cluster (#5624).
+  A person's own turn on a session pod will get the same claims-only shape, signed with the
+  session-signing key (`<agent>-a2a-session-signing-key`), a keypair separate from the
+  task-signing key whose seed the gateway mounts. The broker trusts its public half
+  (`A2A_SESSION_SIGNING_PUBLIC_KEYS`) for the session role alone: it verifies a session caller's
+  credential against that key only, requires the claims-only shape, binds it to the pod and UID
+  the TokenReview attests and to the session profile, and then admits the caller as the session
+  role without one. The task-signing key never verifies a session caller's credential, and the
+  session-signing key never verifies a profile worker's, the callout's or the kube-proxy gate's.
+  Nothing mints with it yet.
   The [unattended write permit](unattended-write-permit.md) design proposes named version-control
   routes on both lists for a run that holds its permit; the lists are as stated here until then.
   Any other task with a trigger and no cluster gets no `proxyToken`, and the dispatcher logs the

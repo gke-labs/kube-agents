@@ -1,3 +1,7 @@
 id: case-maint
 domain: capacity
 owner: maintainers
+verification_spec:
+  - name: a-check
+  - name: b-check
+  - name: front-door-stays-out-of-the-worker-verbs

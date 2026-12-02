@@ -191,7 +191,7 @@ func run() int {
 	}
 	// `worker-adapter mcp` forwards the session's one delegate tool call to
 	// this adapter process over a unix socket (worker-adapter/mcp.go).
-	if len(os.Args) > 1 && os.Args[1] == "mcp" {
+	if len(os.Args) > 1 && os.Args[1] == workeradapter.DelegateMCPCommand {
 		if err := serveMCP(context.Background(), os.Stdin, os.Stdout, log); err != nil && !errors.Is(err, io.EOF) {
 			fmt.Fprintln(os.Stderr, "mcp:", err)
 			return 1
@@ -224,6 +224,7 @@ func run() int {
 		log.Warn("workdir unavailable; staying put", "workdir", workdir, "err", err)
 	}
 	cfg.WriteRefusalDir = sessionWriteRefusalDir(cfg.Session, workdir)
+	cfg.TurnCredentialFile = sessionTurnCredentialFile(cfg.Session, os.Getenv)
 
 	// SIGTERM is the eviction path: context cancellation tells the adapter
 	// to flush, publish terminal failed reason worker-evicted, and exit 143 -
@@ -268,7 +269,10 @@ func run() int {
 			// The broker's task-token file (#3889's proxy confinement).
 			TaskTokenFile: os.Getenv("CREDENTIAL_PROXY_TASK_TOKEN_FILE"),
 			// The persona's MCP servers through the broker's relay (#5495).
-			Relay:      workeradapter.ProfileRelay(selfPath(), os.Getenv),
+			Relay: workeradapter.ProfileRelay(selfPath(), os.Getenv),
+			// The delegate tool, for a profile that delegates: none when
+			// profileModeConfig cleared the socket.
+			Delegate:   workeradapter.ProfileDelegate(selfPath(), cfg.DelegateSocket),
 			ResetPaths: resetPaths(os.Getenv(lib.EnvProfileResetPaths)),
 			// What a script-run task's credential is verified against
 			// (#5622): rendered into Job templates only.
@@ -350,17 +354,35 @@ func resetPaths(v string) []string {
 }
 
 // profileModeConfig is cfg for a profile worker. The persona supplies the
-// tool flags, so the base argv carries none, and the delegate tool is not
-// among them, so no delegate socket is bound for a harness that would never
-// be told of it.
+// tool flags, so the base argv carries none. The delegate tool is rendered
+// into the persona's flags only for a profile that delegates
+// (profileDelegates); for any other no delegate socket is bound, since its
+// harness is never told of one.
 func profileModeConfig(cfg workeradapter.Config) workeradapter.Config {
 	cfg.HarnessCommand = profileHarnessCommand()
 	cfg.HarnessCommandNoDelegate = nil
 	// The persona is a profile worker's instruction layer; the session
 	// lines are not its own.
 	cfg.Driver = workeradapter.WithInstructions(cfg.Driver, nil)
-	cfg.DelegateSocket = ""
+	if !profileDelegates() {
+		cfg.DelegateSocket = ""
+	}
+	// The session delegate server and prompt (core-agent) are a session
+	// turn's; a profile worker's delegate tool, when its profile delegates,
+	// is rendered from its persona (ProfileDelegate) instead.
+	cfg.DelegateMCP, cfg.DelegateInstructions = nil, nil
+	// The profile worker writes its own task token at that path.
+	cfg.TurnCredentialFile = ""
 	return cfg
+}
+
+// profileDelegates reports a profile worker whose AgentProfile sets
+// spec.delegates: the operator renders lib.EnvProfileDelegates "true" for it
+// and leaves the tool's own switch on. Both must hold, so an operator that
+// predates the variable, which turns the tool off on every profile pod,
+// gets no tool.
+func profileDelegates() bool {
+	return os.Getenv(lib.EnvProfileDelegates) == "true" && delegateToolEnabled()
 }
 
 // configFromEnv is the whole environment contract in one place, split out of
@@ -438,9 +460,10 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 		return workeradapter.Config{}, false
 	}
 	// core-agent reads a session pod's system-prompt lines from each turn's
-	// envelope, not its argv. No delegate line: core-agent has no delegate
-	// tool yet (its MCP servers aren't wired), and a model told of a tool it
-	// doesn't have calls it. A profile worker drops these (profileModeConfig).
+	// envelope, not its argv. The delegate line isn't here: the adapter adds
+	// it per turn (Config.DelegateInstructions) only on a turn that gets the
+	// delegate server, since a model told of a tool it doesn't have calls it.
+	// A profile worker drops these (profileModeConfig).
 	driver = workeradapter.WithInstructions(driver, sessionPrompts(os.Getenv))
 	// Chosen before anything below builds an argv or env from it.
 	activeHarness = builder
@@ -484,6 +507,11 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 		Namespace:       namespace,
 		Scope:           scope,
 		DelegateSocket:  delegateSocket,
+		// A harness that takes its MCP servers in the stdin envelope
+		// (core-agent) gets the delegate server, its grant and its
+		// instruction there, per turn, rather than in argv.
+		DelegateMCP:          sessionDelegateMCP(driver, delegateSocket),
+		DelegateInstructions: sessionDelegateInstructions(driver, delegateSocket),
 		// Unset means required: a submission with no capability is
 		// refused. "false" is the mixed-version window only — a gateway
 		// that predates the mint. It does not switch enforcement off; a
@@ -572,6 +600,21 @@ func sessionWriteRefusalDir(session, workdir string) string {
 		return ""
 	}
 	return filepath.Join(workdir, writeRefusalSubdir)
+}
+
+// sessionTurnCredentialFile is where a session pod writes each turn's
+// credential (Config.TurnCredentialFile): CREDENTIAL_PROXY_SESSION_TOKEN_FILE
+// as the gateway renders it, on the pod's tmpfs. A profile pod gets none, and
+// neither does a path that isn't absolute.
+func sessionTurnCredentialFile(session string, getenv func(string) string) string {
+	if session == "" || getenv(lib.EnvProfileWorker) == "true" {
+		return ""
+	}
+	p := strings.TrimSpace(getenv(workeradapter.EnvCredentialProxySessionToken))
+	if p == "" || !filepath.IsAbs(p) || filepath.Clean(p) != p {
+		return ""
+	}
+	return p
 }
 
 // sessionToolLists is a session pod's tool allowlist and denylist, whether
@@ -993,4 +1036,35 @@ func builderFor(h persona.Harness) (harnessBuilder, error) {
 		return coreAgentBuilder{}, nil
 	}
 	return nil, fmt.Errorf("harness %q has no argv builder", h)
+}
+
+// delegateMCPSubcommand is the subcommand this binary serves the delegate MCP
+// server under (main's dispatch, and harness_claude.go's --mcp-config).
+const delegateMCPSubcommand = "mcp"
+
+// sessionDelegateMCP is a session pod's delegate server for a harness that
+// takes its MCP servers in the stdin envelope (core-agent): this binary's
+// delegate subcommand at the pod's socket, under the reserved name, with the
+// one delegate tool, as harnessCommand gives Claude Code's --mcp-config. The
+// adapter adds it to a turn that may delegate, with that turn's socket,
+// targets, grant and instruction. Nil for any other harness, or with the tool
+// off.
+func sessionDelegateMCP(driver workeradapter.Driver, socket string) *persona.MCPServer {
+	if driver == nil || driver.Harness() != persona.CoreAgent || socket == "" {
+		return nil
+	}
+	return &persona.MCPServer{
+		Name: persona.ReservedServer, Command: selfPath(), Args: []string{delegateMCPSubcommand},
+		Env: map[string]string{workeradapter.EnvDelegateSocket: socket}, Tools: []string{workeradapter.DelegateToolName},
+	}
+}
+
+// sessionDelegateInstructions is the line that tells a core-agent session's
+// model of the delegate tool, added on exactly the turns that get
+// sessionDelegateMCP. Nil wherever that is nil.
+func sessionDelegateInstructions(driver workeradapter.Driver, socket string) []string {
+	if sessionDelegateMCP(driver, socket) == nil {
+		return nil
+	}
+	return []string{delegatePrompt}
 }

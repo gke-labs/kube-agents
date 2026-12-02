@@ -30,9 +30,10 @@ import (
 // encodings the Python verifier refuses (non-canonical base64url, a JSON
 // null, header keys beyond typ and alg). A credential with no target is
 // refused by both unless it is a report credential (tier unattended and a
-// trigger, #5619): a proxy credential with no target confines nothing, and
-// Verify holds the same rule so the dispatcher never mints a shape the proxy
-// refuses.
+// trigger, #5619) or a claims-only one (a requester and interactive, no
+// permit, trigger or scheduled run, any other tier, #5624): a proxy
+// credential with no target confines nothing, and Verify holds the same rule
+// so the dispatcher never mints a shape the proxy refuses.
 //
 // To regenerate after changing a case or the format:
 //
@@ -95,6 +96,15 @@ type proxyFixtureClaims struct {
 	// (null in the file) for a credential that carries none.
 	Permits []Permit `json:"permits"`
 	Trigger *Trigger `json:"trigger,omitempty"`
+	// The run claims (#4685, Track 7), each omitted when the credential
+	// carries none.
+	Requester    *Requester    `json:"requester,omitempty"`
+	Interactive  bool          `json:"interactive,omitempty"`
+	ScheduledRun *ScheduledRun `json:"scheduled_run,omitempty"`
+	// ReportOnly and ClaimsOnly are Claims.ReportOnly and Claims.ClaimsOnly
+	// (#5624), which the proxy's report_only and claims_only must match.
+	ReportOnly bool `json:"report_only,omitempty"`
+	ClaimsOnly bool `json:"claims_only,omitempty"`
 }
 
 // fixtureKey is a task-signing key from a fixed 32-byte seed.
@@ -235,7 +245,7 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	}
 	reportClaims := func(trigger Trigger) *proxyFixtureClaims {
 		c := *wantClaims
-		c.Tier, c.Target, c.Trigger = "unattended", nil, &trigger
+		c.Tier, c.Target, c.Trigger, c.ReportOnly = "unattended", nil, &trigger, true
 		return &c
 	}
 	add(proxyFixture{Name: "a report credential: unattended, a builtin schedule trigger, no target",
@@ -453,6 +463,122 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	add(refused("a trigger origin as a number", withTrigger(`{"name":"schedule/a","origin":1}`)))
 	add(refused("an empty target field", edited(`"cluster":"cluster-a"`, `"cluster":""`)))
 
+	// The run claims (#4685, Track 7): optional, read by both verifiers, and
+	// refused when present and malformed.
+	withRun := func(claims string) string { return edited(trig, trig+claims) }
+	requesterJSON := `"requester":{"backend":"slack","subject":"hmac:0123456789abcdef0123456789abcdef"}`
+	scheduledJSON := `"scheduled_run":{"origin":"user","schedule":"kubeagents-system/daily-report"}`
+	requester := Requester{Backend: "slack", Subject: "hmac:0123456789abcdef0123456789abcdef"}
+	scheduledRun := ScheduledRun{Origin: "user", Schedule: "kubeagents-system/daily-report"}
+	runClaims := func(r *Requester, interactive bool, s *ScheduledRun) *proxyFixtureClaims {
+		c := *wantClaims
+		c.Requester, c.Interactive, c.ScheduledRun = r, interactive, s
+		return &c
+	}
+	add(proxyFixture{Name: "an interactive credential with its requester", Token: withRun(`,` + requesterJSON + `,"interactive":true`),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: runClaims(&requester, true, nil)})
+	add(proxyFixture{Name: "a requester alone", Token: withRun(`,` + requesterJSON),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: runClaims(&requester, false, nil)})
+	add(proxyFixture{Name: "a scheduled run alone", Token: withRun(`,` + scheduledJSON),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: runClaims(nil, false, &scheduledRun)})
+	add(proxyFixture{Name: "a user scheduled run with its creator as requester", Token: withRun(`,` + requesterJSON + `,` + scheduledJSON),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: runClaims(&requester, false, &scheduledRun)})
+	mintedRun, err := Mint(kp, Claims{
+		Task: "task-1", Profile: "auditor", Tier: "read", Pod: "auditor-read-x7k2p",
+		PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: AudienceCredentialProxy,
+		Expires: mintNow.Add(10 * time.Minute), Target: &fixtureTarget, Requester: &requester, Interactive: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mintedRunClaims := mintedClaims
+	mintedRunClaims.Requester, mintedRunClaims.Interactive = &requester, true
+	add(proxyFixture{Name: "run claims minted by taskcred.Mint", Token: mintedRun, Now: mintNow.Unix(), GoOK: true, ProxyOK: true, Claims: &mintedRunClaims})
+	// Go reads a null object claim as none, as it does a null trigger; the
+	// proxy refuses a null.
+	add(proxyFixture{Name: "a null requester", Token: withRun(`,"requester":null`), Now: fixtureNow, GoOK: true})
+	add(proxyFixture{Name: "a null scheduled run", Token: withRun(`,"scheduled_run":null`), Now: fixtureNow, GoOK: true})
+	scheduleTriggerJSON := `"trigger":{"name":"schedule/a","origin":"builtin","stream":"a"}`
+	for _, c := range []struct{ name, claims string }{
+		{"interactive with no requester", `,"interactive":true`},
+		{"interactive false", `,` + requesterJSON + `,"interactive":false`},
+		{"interactive null", `,` + requesterJSON + `,"interactive":null`},
+		{"interactive as a string", `,` + requesterJSON + `,"interactive":"true"`},
+		{"interactive as a number", `,` + requesterJSON + `,"interactive":1`},
+		{"interactive with a trigger", `,` + requesterJSON + `,"interactive":true,` + scheduleTriggerJSON},
+		{"interactive with a scheduled run", `,` + requesterJSON + `,"interactive":true,` + scheduledJSON},
+		{"a scheduled run with a trigger", `,` + scheduledJSON + `,` + scheduleTriggerJSON},
+		{"a requester with a raw user id", `,"requester":{"backend":"slack","subject":"U012ABCDEF"}`},
+		{"a requester with uppercase hex", `,"requester":{"backend":"slack","subject":"hmac:0123456789ABCDEF0123456789abcdef"}`},
+		{"a requester with 31 hex digits", `,"requester":{"backend":"slack","subject":"hmac:0123456789abcdef0123456789abcde"}`},
+		{"a requester with a dotted backend", `,"requester":{"backend":"sl.ack","subject":"hmac:0123456789abcdef0123456789abcdef"}`},
+		{"a requester with an uppercase backend", `,"requester":{"backend":"Slack","subject":"hmac:0123456789abcdef0123456789abcdef"}`},
+		{"a requester with no subject", `,"requester":{"backend":"slack"}`},
+		{"a requester with an unknown key", `,"requester":{"backend":"slack","subject":"hmac:0123456789abcdef0123456789abcdef","name":"x"}`},
+		{"a requester with a case-variant key", `,"requester":{"Backend":"slack","subject":"hmac:0123456789abcdef0123456789abcdef"}`},
+		{"a requester that is a string", `,"requester":"slack"`},
+		{"a requester subject as a number", `,"requester":{"backend":"slack","subject":1}`},
+		{"a scheduled run with a builtin origin", `,"scheduled_run":{"origin":"builtin","schedule":"kubeagents-system/daily-report"}`},
+		{"a scheduled run with no namespace", `,"scheduled_run":{"origin":"user","schedule":"daily-report"}`},
+		{"a scheduled run with a dotted name", `,"scheduled_run":{"origin":"user","schedule":"kubeagents-system/daily.report"}`},
+		{"a scheduled run with three segments", `,"scheduled_run":{"origin":"user","schedule":"kubeagents-system/a/b"}`},
+		{"a scheduled run with no origin", `,"scheduled_run":{"schedule":"kubeagents-system/daily-report"}`},
+		{"a scheduled run with an unknown key", `,"scheduled_run":{"origin":"user","schedule":"kubeagents-system/daily-report","stream":"x"}`},
+		{"a scheduled run with a case-variant key", `,"scheduled_run":{"origin":"user","SCHEDULE":"kubeagents-system/daily-report"}`},
+		{"a case-variant scheduled_run claim", `,"Scheduled_Run":{"origin":"user","schedule":"kubeagents-system/daily-report"}`},
+		{"a camelCase scheduledRun claim", `,"scheduledRun":{"origin":"user","schedule":"kubeagents-system/daily-report"}`},
+		{"a duplicate requester", `,` + requesterJSON + `,` + requesterJSON},
+	} {
+		add(refused(c.name, withRun(c.claims)))
+	}
+	add(refused("interactive at the unattended tier", edited(`"tier":"read"`, `"tier":"unattended"`, trig, trig+`,`+requesterJSON+`,"interactive":true`)))
+	add(refused("a scheduled run at the unattended tier", edited(`"tier":"read"`, `"tier":"unattended"`, trig, trig+`,`+scheduledJSON)))
+	add(refused("a requester on the nats audience", edited(`"aud":"credential-proxy"`, `"aud":"nats"`, trig, trig+`,`+requesterJSON)))
+	add(refused("a scheduled run on the nats audience", edited(`"aud":"credential-proxy"`, `"aud":"nats"`, trig, trig+`,`+scheduledJSON)))
+
+	// A claims-only credential (#5624): no target, a requester and
+	// interactive, nothing else, at any tier but the report tier. Both
+	// verifiers take it, neither reads it as a report credential, and
+	// kube-proxy/taskgate refuses it for naming no cluster.
+	claimsOnly := func(tier, claims string) string {
+		edits := []string{trig, `,` + requesterJSON + `,"interactive":true` + claims}
+		if tier != "read" {
+			edits = append(edits, `"tier":"read"`, `"tier":"`+tier+`"`)
+		}
+		return edited(edits...)
+	}
+	claimsOnlyClaims := func(tier string) *proxyFixtureClaims {
+		c := *wantClaims
+		c.Tier, c.Target, c.Requester, c.Interactive, c.ClaimsOnly = tier, nil, &requester, true, true
+		return &c
+	}
+	add(proxyFixture{Name: "a claims-only credential: a requester, interactive, no target", Token: claimsOnly("read", ""),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: claimsOnlyClaims("read")})
+	add(proxyFixture{Name: "a claims-only credential at a custom tier", Token: claimsOnly("nightly", ""),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: claimsOnlyClaims("nightly")})
+	mintedClaimsOnly, err := Mint(kp, Claims{
+		Task: "task-1", Profile: "auditor", Tier: "read", Pod: "auditor-read-x7k2p",
+		PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: AudienceCredentialProxy,
+		Expires: mintNow.Add(10 * time.Minute), Requester: &requester, Interactive: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mintedClaimsOnlyClaims := *claimsOnlyClaims("read")
+	mintedClaimsOnlyClaims.Expires = mintNow.Add(10 * time.Minute).Unix()
+	add(proxyFixture{Name: "a claims-only credential minted by taskcred.Mint", Token: mintedClaimsOnly, Now: mintNow.Unix(), GoOK: true, ProxyOK: true,
+		Claims: &mintedClaimsOnlyClaims})
+	add(refused("no target, a requester and no interactive", edited(trig, `,`+requesterJSON)))
+	add(refused("no target, interactive and no requester", edited(trig, `,"interactive":true`)))
+	add(refused("no target, a scheduled run and its requester", edited(trig, `,`+requesterJSON+`,`+scheduledJSON)))
+	add(refused("a claims-only credential with a permit", claimsOnly("read", `,"permits":["vcs:proposal-create"]`)))
+	add(refused("a claims-only credential with a trigger", claimsOnly("read", `,`+scheduleTriggerJSON)))
+	add(refused("a claims-only credential with a scheduled run", claimsOnly("read", `,`+scheduledJSON)))
+	add(refused("a claims-only credential at the report tier", claimsOnly(ReportTier, "")))
+	add(refused("a claims-only credential at the report tier with a trigger", claimsOnly(ReportTier, `,`+scheduleTriggerJSON)))
+	add(refused("a claims-only credential on the nats audience",
+		edited(`"aud":"credential-proxy"`, `"aud":"nats"`, trig, `,`+requesterJSON+`,"interactive":true`)))
+
 	return proxyFixtureFile{
 		Comment: "Task credentials for the credential-proxy audience, with the verdict taskcred.Verify gives each (go_ok) " +
 			"and the one agents/platform/scripts/task_credential.py must give (proxy_ok). Generated by proxy_fixtures_test.go; " +
@@ -529,7 +655,11 @@ func TestCredentialProxyFixtures(t *testing.T) {
 				got.PodUID != w.PodUID || got.Expires.Unix() != w.Expires ||
 				(got.Target == nil) != (w.Target == nil) || (got.Target != nil && *got.Target != *w.Target) ||
 				(got.Trigger == nil) != (w.Trigger == nil) || (got.Trigger != nil && *got.Trigger != *w.Trigger) ||
-				!slices.Equal(got.Permits, w.Permits) {
+				(got.Requester == nil) != (w.Requester == nil) || (got.Requester != nil && *got.Requester != *w.Requester) ||
+				got.Interactive != w.Interactive ||
+				(got.ScheduledRun == nil) != (w.ScheduledRun == nil) || (got.ScheduledRun != nil && *got.ScheduledRun != *w.ScheduledRun) ||
+				!slices.Equal(got.Permits, w.Permits) ||
+				got.ReportOnly() != w.ReportOnly || got.ClaimsOnly() != w.ClaimsOnly {
 				t.Errorf("%s: claims = %+v (target %+v), fixture says %+v", c.Name, got, got.Target, w)
 			}
 		}

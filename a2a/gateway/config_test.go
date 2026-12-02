@@ -75,6 +75,8 @@ func setBaseEnv(t *testing.T) {
 	t.Setenv("A2A_DOOR_PRINCIPAL_MAP", "")
 	t.Setenv("A2A_DOOR_PUBLIC_URL", "")
 	t.Setenv("A2A_CONSOLE_DOOR", "")
+	t.Setenv(EnvMintRunClaims, "")
+	t.Setenv(envSessionRuntimeClass, "")
 }
 
 // TestFromEnvSaltPrecedence: the salt is SESSION_KV_SALT, the one the
@@ -714,6 +716,9 @@ func TestFromEnvTeamsBackendSelection(t *testing.T) {
 	if !cfg.TeamsAdaptiveCards {
 		t.Fatal("cards must be on unless stated")
 	}
+	if !cfg.TeamsMessageMarks {
+		t.Fatal("message marks must be on unless stated")
+	}
 	t.Setenv("A2A_TEAMS_ALLOW_ALL_USERS", "true")
 	t.Setenv("A2A_TEAMS_ADAPTIVE_CARDS", "false")
 	t.Setenv("A2A_TEAMS_TOKEN_PATH", "/var/run/secrets/teams/token")
@@ -727,6 +732,14 @@ func TestFromEnvTeamsBackendSelection(t *testing.T) {
 	t.Setenv("A2A_TEAMS_ADAPTIVE_CARDS", "off")
 	if cfg, err = FromEnv(); err != nil || !cfg.TeamsAdaptiveCards {
 		t.Fatalf("only the word false turns cards off: cards %v err %v", cfg.TeamsAdaptiveCards, err)
+	}
+	t.Setenv("A2A_TEAMS_MESSAGE_MARKS", "false")
+	if cfg, err = FromEnv(); err != nil || cfg.TeamsMessageMarks {
+		t.Fatalf("false turns message marks off: marks %v err %v", cfg.TeamsMessageMarks, err)
+	}
+	t.Setenv("A2A_TEAMS_MESSAGE_MARKS", "off")
+	if cfg, err = FromEnv(); err != nil || !cfg.TeamsMessageMarks {
+		t.Fatalf("only the word false turns message marks off: marks %v err %v", cfg.TeamsMessageMarks, err)
 	}
 }
 
@@ -1473,5 +1486,33 @@ func TestFromEnvTriggerEventKinds(t *testing.T) {
 		if _, err := FromEnv(); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
+	}
+}
+
+func TestFromEnvReadsSessionRuntimeClass(t *testing.T) {
+	const gvisorRuntimeClass = "gvisor"
+	setBaseEnv(t)
+	cfg, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SessionRuntimeClass != "" {
+		t.Fatalf("unset %s gave %q, want empty", envSessionRuntimeClass, cfg.SessionRuntimeClass)
+	}
+	t.Setenv(envSessionRuntimeClass, "  \t\n ")
+	cfg, err = FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SessionRuntimeClass != "" {
+		t.Fatalf("whitespace %s gave %q, want empty", envSessionRuntimeClass, cfg.SessionRuntimeClass)
+	}
+	t.Setenv(envSessionRuntimeClass, " "+gvisorRuntimeClass+"\n")
+	cfg, err = FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SessionRuntimeClass != gvisorRuntimeClass {
+		t.Fatalf("trimmed %s gave %q, want %q", envSessionRuntimeClass, cfg.SessionRuntimeClass, gvisorRuntimeClass)
 	}
 }

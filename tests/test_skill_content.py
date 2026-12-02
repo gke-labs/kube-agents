@@ -598,5 +598,259 @@ class KubeDnsAutoscalingDiagnosticsTest(unittest.TestCase):
                 self.assertIn(expected, content, f"{rel} missing {expected!r}")
 
 
+    def test_cluster_skills_diagnose_boot_disk_log_rotation_stalls(self):
+        for rel in (
+            "agents/cluster/skills/workload-triage-scan/SKILL.md",
+            "agents/cluster/persona/skills/workload-triage-scan/SKILL.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            for expected in (
+                "NodeHasDiskPressure",
+                "EvictionThresholdMet",
+                "FreeDiskSpaceFailed",
+                "Failed to rotate log for container",
+                "no space left on device",
+                "pod-crashloop-oom",
+            ):
+                self.assertIn(expected, content, f"{rel} missing {expected!r}")
+
+        for rel in (
+            "agents/cluster/skills/pod-crashloop-oom/SKILL.md",
+            "agents/cluster/persona/skills/pod-crashloop-oom/SKILL.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            for expected in (
+                "Failed to rotate log for container",
+                "no space left on device",
+                "gcloud container node-pools describe",
+                "pd-standard",
+                "0.12 MB/s",
+                "0.75",
+                "pd-balanced",
+                "hyperdisk-balanced",
+                "containerLogMaxSize",
+                "containerLogMaxFiles",
+            ):
+                self.assertIn(expected, content, f"{rel} missing {expected!r}")
+
+
+class WorkloadScalingVpaUnownedPodsAndSwapTest(unittest.TestCase):
+    """Pins #5738 VPA targetRef unowned-Pod and GKE node swap (KEP-2400) guidance across platform and cluster skills."""
+
+    def test_workload_scaling_skills_document_vpa_targetref_and_node_swap_constraints(self):
+        for rel in (
+            "agents/platform/skills/gke-workload-scaling/SKILL.md",
+            "agents/platform/skill-overlays/gke-workload-scaling/append.md",
+            "agents/cluster/skills/gke-workload-scaling/SKILL.md",
+            "agents/cluster/persona/skills/gke-workload-scaling/SKILL.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            for expected in (
+                "VerticalPodAutoscaler",
+                "targetRef",
+                "metadata.ownerReferences",
+                "InPlaceOrRecreate",
+                "KEP-2400",
+                "NodeSwap",
+                "LimitedSwap",
+                "swap disabled",
+                "OOMKilled",
+                "exitCode: 137",
+            ):
+                self.assertIn(expected, content, f"{rel} missing {expected!r}")
+
+
+class PlatformPluginSkillRoutingTest(unittest.TestCase):
+    @staticmethod
+    def _h2_section(markdown: str, heading: str) -> str:
+        marker = f"\n## {heading}\n"
+        start = markdown.index(marker) + 1
+        next_heading = markdown.find("\n## ", start + len(marker))
+        return markdown[start:] if next_heading == -1 else markdown[start:next_heading]
+
+    def test_platform_soul_loads_plugin_skills_before_delegating(self):
+        soul_text = (REPO_ROOT / "agents/platform/SOUL.md").read_text(encoding="utf-8")
+        agents_text = (REPO_ROOT / "agents/platform/AGENTS.md").read_text(encoding="utf-8")
+        chat_soul_text = (REPO_ROOT / "agents/chat/SOUL.md").read_text(encoding="utf-8")
+
+        soul_delegation = self._h2_section(soul_text, "6. Delegation & Cluster-Agent Lifecycle")
+        agents_delegation = self._h2_section(agents_text, "Delegation")
+        chat_routing = self._h2_section(chat_soul_text, "3. What Lives Behind You")
+
+        self.assertNotIn("the exception is a cluster that has no Cluster Agent", soul_delegation)
+        self.assertNotIn("non-alert scheduling or autoscaling failures", soul_delegation)
+        self.assertIn("observability gaps, scheduling or autoscaling failures", soul_delegation)
+        for section in (soul_delegation, agents_delegation):
+            self.assertIn("skill_view", section)
+            self.assertIn("GKE Scale-up Failure Alert", section)
+            self.assertIn("noScaleUp", section)
+            self.assertIn("gkestockoutinvestigator:gke-stockout-investigator", section)
+            self.assertIn("platform-scoped plugin skill", section)
+            self.assertIn("Cluster Agents lack platform-scoped plugins", section)
+        self.assertIn("gitops_preflight.py --list", agents_delegation)
+        self.assertIn("No GitOps repository is configured, so no pull request was opened.", agents_delegation)
+        self.assertIn(
+            "No pull request was opened because this request asked for diagnosis only; <repo> is registered if you want a remediation PR.",
+            agents_delegation,
+        )
+        self.assertIn("[next: open a remediation PR", agents_delegation)
+        self.assertIn("MANAGED: none usable", agents_delegation)
+        self.assertIn("GKE Scale-up Failure Alert", chat_routing)
+        self.assertIn("installed plugins:", chat_routing)
+        self.assertIn("gkestockoutinvestigator:gke-stockout-investigator", chat_routing)
+        self.assertIn("skill's report format", chat_routing)
+        self.assertIn("if `platform` does not list `gkestockoutinvestigator`", chat_routing)
+        self.assertIn("Cluster Agents do not have platform-scoped plugins", chat_routing)
+
+
+class PlatformWorkloadTroubleshootingBatchingTest(unittest.TestCase):
+    """Pins #3226 batched kubectl + jq/custom-columns reads via kube-proxy --context."""
+
+    def test_platform_gke_workload_troubleshooting_batches_kubectl_without_gke_mcp(self):
+        skill = (
+            REPO_ROOT / "agents/platform/skills/gke-workload-troubleshooting/SKILL.md"
+        ).read_text(encoding="utf-8")
+        flat = " ".join(skill.split())
+
+        # Must not prefer or name in-cluster gke MCP tools (blocked on AgentProfile
+        # workers and unredacted for Secrets; stock kubectl through kube-proxy is primary).
+        for forbidden in (
+            "> **MCP Tools:**",
+            "get_k8s_resource",
+            "describe_k8s_resource",
+            "get_k8s_logs",
+            "list_k8s_events",
+        ):
+            self.assertNotIn(forbidden, skill, f"unexpected gke MCP reference: {forbidden!r}")
+
+        context_flag = "--context=gke_{project_id}_{cluster_location}_{cluster_name}"
+        kubeconfig_export = (
+            'export KUBECONFIG="$HERMES_HOME/.kubeconfigs/'
+            'kubeconfig_{project_id}_{cluster_name}_{cluster_location}.yaml"'
+        )
+        for expected in (
+            context_flag,
+            "kube-proxy",
+            "L7 `Secret` redaction",
+            "without calling `gcloud container clusters get-credentials`",
+            "one compound `terminal` call",
+            "per-target `KUBECONFIG` under `$HERMES_HOME/.kubeconfigs/`",
+            kubeconfig_export,
+            f"kubectl {context_flag} logs {{pod_name}} -n {{workload_namespace}} --all-containers --tail=100 || true",
+            f"kubectl {context_flag} logs {{pod_name}} -n {{workload_namespace}} --all-containers -p --tail=100 || true",
+        ):
+            self.assertIn(expected, flat)
+
+        step0 = skill[skill.index("### Step 0:") : skill.index("### Step 1:")]
+        step1 = skill[skill.index("### Step 1:") : skill.index("### Step 2:")]
+        step2 = skill[skill.index("### Step 2:") : skill.index("### Step 3:")]
+        step3 = skill[skill.index("### Step 3:") : skill.index("### Step 4:")]
+        step4 = skill[skill.index("### Step 4:") : skill.index("### Step 5:")]
+
+        for name, section in (
+            ("Step 0", step0),
+            ("Step 1", step1),
+            ("Step 2", step2),
+            ("Step 3", step3),
+            ("Step 4", step4),
+        ):
+            self.assertIn(context_flag, section, f"{name} missing --context=gke_... flag")
+
+        self.assertIn(kubeconfig_export, step0)
+        self.assertIn(f"DEPLOY_JSON=$(kubectl {context_flag} get deploy/{{workload_name}}", step1)
+        self.assertEqual(step1.count("get deploy"), 1)
+        self.assertIn("| jq ", step1)
+        for field in (
+            "volumeMounts",
+            "securityContext",
+            "initContainers",
+            "volumes",
+            "tolerations",
+            "nodeSelector",
+            "affinity",
+            "imagePullSecrets",
+        ):
+            self.assertIn(field, step1, f"Step 1 jq projection missing {field!r}")
+        self.assertIn(f"kubectl {context_flag} get events -n {{workload_namespace}}", step1)
+        for col in (
+            "READY:.status.containerStatuses[*].ready",
+            "WAITING:.status.containerStatuses[*].state.waiting.reason",
+            "TERM:.status.containerStatuses[*].state.terminated.reason",
+            "LAST_TERM:.status.containerStatuses[*].lastState.terminated.reason",
+            "EXIT:.status.containerStatuses[*].lastState.terminated.exitCode",
+            "INIT:.status.initContainerStatuses[*].state.waiting.reason",
+        ):
+            self.assertIn(col, step1)
+
+        self.assertIn(f"kubectl {context_flag} get events -n {{workload_namespace}}", step2)
+        self.assertIn(f"kubectl {context_flag} logs {{pod_name}}", step3)
+        self.assertIn(
+            f"kubectl {context_flag} get endpoints {{target_service_name}} -n {{target_namespace}}",
+            step4,
+        )
+        self.assertIn(
+            f"kubectl {context_flag} get networkpolicies -n {{workload_namespace}} -o yaml",
+            step4,
+        )
+
+
+class DrRegionMachineFamilyCapacitySkillTest(unittest.TestCase):
+    """Pins the DR regional machine-family availability & quota pre-check across
+    capacity-obtainability/SKILL.md and stockout_prevention_sop.md."""
+
+    def test_capacity_obtainability_documents_dr_regional_parity_workflow(self):
+        skill = (
+            REPO_ROOT / "agents/platform/skills/capacity-obtainability/SKILL.md"
+        ).read_text(encoding="utf-8")
+        for expected in (
+            "## Disaster recovery (DR) regional parity pre-check",
+            "--dr-region",
+            "--primary-region",
+            "--knowledge-dir",
+            "--fixture-file",
+            "Unattended daily stockout-prevention sweeps pass neither flag",
+            "dr_pairs",
+            "gcloud compute machine-types list",
+            "zone ~ ^<dr-region>- AND deprecated.state!=OBSOLETE",
+            "gcloud compute regions describe <dr-region>",
+            "resourceLabels",
+            "Quota is separate from live capacity.",
+            "Matching regions produce no finding",
+            "**`capacity`**",
+            "**`quota`**",
+            "**`capacity,quota`**",
+            "**CPU platform**",
+            "**Local SSD**",
+            "**GPU or accelerator**",
+            "**Node image**",
+            "**Minimum CPU platform**",
+            "staging",
+        ):
+            self.assertIn(expected, skill, f"capacity-obtainability/SKILL.md missing {expected!r}")
+
+    def test_stockout_sop_documents_dr_regional_parity_under_section_3_7(self):
+        sop = (
+            REPO_ROOT / "agents/platform/governance/stockout_prevention_sop.md"
+        ).read_text(encoding="utf-8")
+        section = sop.split("#### 3.7 ")[1].split("#### 3.8 ")[0]
+        for expected in (
+            "DR regional parity pre-check",
+            "activates in `fleet_stockout.py` only when an operator explicitly passes",
+            "--dr-region",
+            "--knowledge-dir",
+            "unattended daily sweeps pass none of these flags",
+            "dr_pairs",
+            "gcloud compute machine-types list",
+            "deprecated.state!=OBSOLETE",
+            "manifest.dr_region_parity",
+            "findings.json",
+            "capacity,quota",
+            "CPU platform, local SSD, GPU or accelerator, node image, and minimum CPU platform",
+            "staging test",
+            "matching DR regions",
+        ):
+            self.assertIn(expected, section, f"stockout_prevention_sop.md §3.7 missing {expected!r}")
+
+
 if __name__ == "__main__":
     unittest.main()

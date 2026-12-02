@@ -59,7 +59,8 @@ const (
 	a2aNATSTLSSuffix     = "-tls"
 	a2aNATSCASuffix      = "-ca"
 
-	a2aTaskSigningKeySuffix = "-a2a-task-signing-key"
+	a2aTaskSigningKeySuffix    = "-a2a-task-signing-key"
+	a2aSessionSigningKeySuffix = "-a2a-session-signing-key"
 
 	// DefaultUniverseDomain is Google Cloud's commercial API universe domain.
 	DefaultUniverseDomain = "googleapis.com"
@@ -146,6 +147,15 @@ func A2ATaskSigningKeySecretName(agentName string) string {
 	return agentName + a2aTaskSigningKeySuffix
 }
 
+// A2ASessionSigningKeySecretName is the Secret holding the session-signing
+// key (#5624): a keypair separate from the task-signing key, whose seed signs
+// the claims-only credential for a person's own turn on a session pod, and
+// whose public half the credential broker trusts for the session role alone.
+// The A2A gateway mounts it.
+func A2ASessionSigningKeySecretName(agentName string) string {
+	return agentName + a2aSessionSigningKeySuffix
+}
+
 // A2ANATSTLSSecretName is the Secret holding the bus's serving certificate
 // and key, which the NATS pod mounts for its client listener.
 func A2ANATSTLSSecretName(agentName string) string {
@@ -176,6 +186,9 @@ func A2ACredentialSecretNames(agentName string) []string {
 		// The task-signing seed: with a worker pod's own token, it scopes
 		// that pod to any task of its profile.
 		A2ATaskSigningKeySecretName(agentName),
+		// The session-signing seed: with a session pod's own token, it signs
+		// a claims-only credential for that pod's turn.
+		A2ASessionSigningKeySecretName(agentName),
 	}
 }
 
@@ -424,14 +437,15 @@ const BusCredentialRouteVolumeSource = -1
 // ServiceAccount, so the name on the volume changes nothing about what the
 // callout sees. The Secrets in A2ACredentialSecretNames need no token minting
 // at all and are the cheaper route; a check on the audience alone would narrow
-// the expensive route and advertise the cheap one. There are six of them:
+// the expensive route and advertise the cheap one. There are seven of them:
 // the creds Secret holds the static passwords (`bridge-password` among them),
 // the nats-config Secret holds nats.conf with every one of those passwords
 // inline, the callout-keys Secret holds the issuer seed that signs every
 // identity the bus accepts, which is worth more than any password in the
 // others, and the two TLS Secrets hold the keys that let a pod pass as the
 // bus: the serving key, and the CA key that can mint another. The sixth holds
-// the dispatcher's task-signing seed.
+// the dispatcher's task-signing seed, and the seventh the gateway's
+// session-signing seed.
 //
 // Volume shapes only. A `secret` volume and a projected `secret` source are
 // the two volume shapes that put a Secret's data in the container; the other
@@ -528,10 +542,14 @@ type HermesSpec struct {
 // This extracts environmental context that doesn't belong in infrastructure blocks.
 type HarnessSpec struct {
 	// ClusterName is the logical name of the cluster (either where the agent is running or the target cluster).
+	// +kubebuilder:validation:Pattern=`^[a-z0-9][a-z0-9-]*$`
+	// +kubebuilder:validation:MaxLength=63
 	// +required
 	ClusterName string `json:"clusterName,omitempty"`
 
 	// Location is the geographical location or cloud region.
+	// +kubebuilder:validation:Pattern=`^[a-z0-9][a-z0-9-]*$`
+	// +kubebuilder:validation:MaxLength=63
 	// +required
 	Location string `json:"location,omitempty"`
 
@@ -541,6 +559,9 @@ type HarnessSpec struct {
 	// that gives the agent a usable kubectl context) when all three are set.
 	// Omitting it leaves every kubectl call in the sidecar pointed at
 	// localhost:8080. See buildCredentialProxyEnv.
+	// A plain, domain-scoped (example.com:my-project) or partitioned ID.
+	// +kubebuilder:validation:Pattern=`^([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*$`
+	// +kubebuilder:validation:MaxLength=128
 	// +required
 	ProjectID string `json:"projectId,omitempty"`
 
@@ -1653,8 +1674,8 @@ type DeploymentSpec struct {
 	// ServiceAccount token projection for the "a2a-bus" audience, or a reference
 	// to one of the Secrets the operator renders bus credentials into
 	// (<agent>-a2a-nats-creds, <agent>-a2a-nats-config, <agent>-a2a-callout-keys,
-	// <agent>-a2a-nats-tls, <agent>-a2a-nats-ca, <agent>-a2a-task-signing-key),
-	// as either a secret volume or a projected secret source. The refusal is on
+	// <agent>-a2a-nats-tls, <agent>-a2a-nats-ca, <agent>-a2a-task-signing-key,
+	// <agent>-a2a-session-signing-key), as either a secret volume or a projected secret source. The refusal is on
 	// the name and the shape of the source, not on what a given Secret happens to
 	// hold at the time. Reading those Secrets through env is not refused here. On
 	// an install running the A2A surface the same entries are dropped from the
@@ -1671,8 +1692,8 @@ type DeploymentSpec struct {
 	// The same reserved names and reserved sources as SidecarVolumes are refused
 	// at admission -- a ServiceAccount token projection for the "a2a-bus"
 	// audience, or a reference to <agent>-a2a-nats-creds, <agent>-a2a-nats-config,
-	// <agent>-a2a-callout-keys, <agent>-a2a-nats-tls, <agent>-a2a-nats-ca or
-	// <agent>-a2a-task-signing-key -- and
+	// <agent>-a2a-callout-keys, <agent>-a2a-nats-tls, <agent>-a2a-nats-ca,
+	// <agent>-a2a-task-signing-key or <agent>-a2a-session-signing-key -- and
 	// dropped from the render on an install
 	// running the A2A surface.
 	// +listType=map
@@ -2887,6 +2908,94 @@ type AgentSpec struct {
 	// NetworkPolicy configures the operator-generated egress NetworkPolicy.
 	// +optional
 	NetworkPolicy *NetworkPolicySpec `json:"networkPolicy,omitempty"`
+
+	// Proxy is the outbound HTTP proxy for the requests that leave the cluster.
+	// +optional
+	Proxy *ProxySpec `json:"proxy,omitempty"`
+}
+
+// ProxySpec is the install's outbound HTTP proxy. The operator sets the proxy
+// variables (HTTP_PROXY, HTTPS_PROXY, NO_PROXY and their lowercase forms) on
+// the credential broker, the A2A gateway, the Teams inbound receiver and
+// kube-proxy, and the chart sets them on LiteLLM. The agent container gets
+// none. Egress is added to the egress policies of the A2A gateway, the Teams
+// inbound receiver and LiteLLM, so a pod that is told to use the proxy can
+// also reach it; the policies of the broker and kube-proxy limit no egress.
+// With a proxy set here, literal proxy entries in spec.deployment.env reach
+// neither the broker nor the gateway.
+// +kubebuilder:validation:XValidation:rule="has(self.httpProxy) || has(self.httpsProxy)",message="spec.proxy names no proxy: set httpsProxy, httpProxy or both"
+// +kubebuilder:validation:XValidation:rule="!has(self.caBundleRef) || has(self.httpsProxy)",message="spec.proxy.caBundleRef needs spec.proxy.httpsProxy: the bundle is for a proxy that re-signs HTTPS"
+type ProxySpec struct {
+	// HTTPProxy is the proxy for plain HTTP requests, as HTTP_PROXY takes it:
+	// a URL with a host and no path, such as http://proxy.corp.example:3128.
+	// The host is a name, an IPv4 address or a bracketed IPv6 address. It
+	// carries no credentials: the value is written into pod specs, which
+	// are readable far more widely than a Secret.
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern=`^https?://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.?|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?/?$`
+	// +optional
+	HTTPProxy string `json:"httpProxy,omitempty"`
+
+	// HTTPSProxy is the proxy for HTTPS requests, as HTTPS_PROXY takes it, in
+	// the same form as HTTPProxy.
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern=`^https?://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.?|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?/?$`
+	// +optional
+	HTTPSProxy string `json:"httpsProxy,omitempty"`
+
+	// NoProxy lists further hosts that bypass the proxy: a host name, a domain
+	// suffix with a leading dot, an IP address or a CIDR block. The operator
+	// always bypasses localhost, names ending in .svc or .cluster.local, the
+	// metadata server and the Kubernetes API's Service address; this adds to
+	// that list. An in-cluster host written as <svc> or <svc>.<ns> matches
+	// none of those and belongs here.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=253
+	// +kubebuilder:validation:items:Pattern=`^[A-Za-z0-9.*:/_\[\]-]+$`
+	// +optional
+	NoProxy []string `json:"noProxy,omitempty"`
+
+	// Egress says where the proxy listens, as CIDR-and-port rules in the form
+	// spec.networkPolicy.additionalEgress takes and with the same checks. A
+	// NetworkPolicy cannot name a host, so a proxy on a private address is
+	// unreachable from the pods' egress policies until its address is listed
+	// here. A proxy on a public address and port 443 needs none.
+	// +kubebuilder:validation:MaxItems=8
+	// +optional
+	Egress []EgressRule `json:"egress,omitempty"`
+
+	// CABundleRef names the CA certificates of a proxy that re-signs HTTPS.
+	// The credential broker, the A2A gateway, the Teams inbound receiver and
+	// kube-proxy trust them beside the public CAs for every request they make
+	// out of the cluster, and the chart does the same for LiteLLM. The agent
+	// container gets nothing. It needs httpsProxy.
+	// +optional
+	CABundleRef *ProxyCABundleRef `json:"caBundleRef,omitempty"`
+}
+
+// ProxyCABundleRef names the Secret key that holds the CA certificates of a
+// proxy that re-signs HTTPS. Whoever holds the private key of a CA in it can
+// answer for any host to the pods that trust it. A CA certificate is public,
+// but it is kept in a Secret for its integrity, as ForgeCABundleRef's is:
+// changing it then needs the same rights as changing the token Secrets.
+//
+// The key rule is ForgeCABundleRef's.
+// +kubebuilder:validation:XValidation:rule="!has(self.key) || !(self.key == '.' || self.key.startsWith('..'))",message="caBundleRef.key may not be . or start with .."
+type ProxyCABundleRef struct {
+	// Name is the Secret's name, in the PlatformAgent's namespace: a
+	// lowercase DNS subdomain.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	Name string `json:"name"`
+
+	// Key is the Secret key that holds the PEM certificates. Defaults to
+	// "ca.crt".
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[-._a-zA-Z0-9]+$`
+	// +kubebuilder:default="ca.crt"
+	// +optional
+	Key string `json:"key,omitempty"`
 }
 
 type DeploymentStatus struct {
@@ -3736,7 +3845,8 @@ type AgentUsageStatus struct {
 	// person's last message ages out of the window. A 0 is a reading. Absent
 	// until the first reading, after two polls in a row without one, while a
 	// chat platform the install enables is served through Hermes (Microsoft
-	// Teams, unless the operator arms the gateway's Teams backend), and
+	// Teams on the Hermes path: spec.integration.teams.backend: hermes, or the
+	// operator's A2A_TEAMS_BACKEND=false with no backend named), and
 	// while the served CRD
 	// predates the field. Moves neither LastActiveTime nor
 	// LastHumanActiveTime.

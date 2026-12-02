@@ -30,9 +30,10 @@ Five Hermes plugins are enabled in `agents/platform/config.yaml`:
 | `tool_call_audit`  | `pre_tool_call`, `post_tool_call`, two approval hooks, `pre_gateway_dispatch` | Appends one JSON line for each event to the profile's `audit.jsonl`. A tool line holds the session id, the tool's name, the redacted arguments and the result. Other lines hold an approval request, its answer, and a dispatched message with its principal | No                                                                                                         | The fluent-bit sidecar and Cloud Logging, the admin console, the skill-invocation metrics                                            |
 
 The local MCP server `platform_control` (`agents/platform/scripts/platform_mcp_server.py`) is a
-stdio child of the agent with 20 tools: six cluster and Config Connector reads, three reads of
+stdio child of the agent: six cluster and Config Connector reads, three reads of
 the fleet scope and of Hermes profile directories, two chat tools (`send_notification`,
-`report_to_chat`), seven findings-queue tools, the first-run report and the alert history. The
+`report_to_chat`), seven findings-queue tools, the first-run report, the alert history and the
+scheduled runs' saved documents (`get_cron_runs`). The
 six reads run the credential-proxy shims in the sandbox. `send_notification` runs `a2a notify`
 for a platform that the gateway holds and `hermes send` for another platform; it reads the
 thread from the Session KV and writes the incident record there. The other tools read the agent
@@ -161,8 +162,9 @@ not have it today:
 - An Antigravity driver gets the same from its stream. A tool step has a step index (today it
   only removes a duplicate), an end state of DONE or ERROR with an error type and message, and a
   duration. The driver maps the two end states to one event today and reads none of these
-  fields. A denied call is a step that ends in ERROR, and it is also in the list of denied
-  actions at the end. Antigravity cannot run a profile task today.
+  fields. Until it reads the end state, each end line under that driver would say `status: ok`,
+  also for a step that ends in ERROR. A denied call is a step that ends in ERROR, and it is also
+  in the list of denied actions at the end. Antigravity cannot run a profile task today.
 - The core-agent driver has more today: its result event carries the tool and a failed flag,
   and its wire has the call's id, which the driver does not pass on. The AgentProfile does not
   accept that harness type today.
@@ -172,8 +174,9 @@ Limits of the record:
 - As built, a call does not always leave both lines. A call with no result event (a stopped
   harness, a cancel, a deadline) leaves its start line only. Events that the adapter drains
   after an abandon, or after it stops the harness at a write refusal, leave no line. An end line
-  has no duration when its call id was cut for the line or when more than 1024 calls wait for a
-  result.
+  has no duration when its call id was cut for the line, when more than 1024 calls wait for a
+  result, or when the driver reads no call id on the result. The core-agent driver reads none
+  there, so none of its end lines has a duration.
 - The harness reports it. The harness and each tool run as one user, so treat a line as one
   that a process in the worker can omit or forge. For a `/v1/exec` call and an MCP relay call,
   the broker's record is the one that counts. For a `/v1/vcs/` call the broker's record is the
@@ -231,13 +234,13 @@ plugins; that plan stays with the plugin track (#1726).
 
 ### Where the need of each `platform_control` tool goes
 
-| Tools                                                                       | Need on a profile                                                                          | Where it goes                                                                                                                                                                                                                                                       |
-| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `verify_gke_cluster`, the four Config Connector tools, `audit_log_searcher` | Cluster and cloud reads                                                                    | The profile's brokered commands (#6670)                                                                                                                                                                                                                             |
-| `fleet_scope`                                                               | The projects in scope, the declared projects that were not read, and the excluded clusters | Not decided here. The tool reads the Cluster Agent reconcile's snapshot (`fleet_scope.json` on the agent pod's volume) and, with no snapshot, the operator's render of `spec.scope`. The inventory lists it under blocker 4 (#6667); #6669 if a state home gives it |
-| `list_cluster_profiles`, `get_cluster_profile_name`                         | None: they read Hermes profile directories                                                 | Not needed                                                                                                                                                                                                                                                          |
-| `send_notification`, `report_to_chat`                                       | A chat post from a task                                                                    | The chat delivery work (#6668)                                                                                                                                                                                                                                      |
-| The seven findings tools, `get_first_run_report`, `get_alert_history`       | Durable state of the agent pod                                                             | The state work (#6669)                                                                                                                                                                                                                                              |
+| Tools                                                                                  | Need on a profile                                                                          | Where it goes                                                                                                                                                                                                                                                       |
+| -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `verify_gke_cluster`, the four Config Connector tools, `audit_log_searcher`            | Cluster and cloud reads                                                                    | The profile's brokered commands (#6670)                                                                                                                                                                                                                             |
+| `fleet_scope`                                                                          | The projects in scope, the declared projects that were not read, and the excluded clusters | Not decided here. The tool reads the Cluster Agent reconcile's snapshot (`fleet_scope.json` on the agent pod's volume) and, with no snapshot, the operator's render of `spec.scope`. The inventory lists it under blocker 4 (#6667); #6669 if a state home gives it |
+| `list_cluster_profiles`, `get_cluster_profile_name`                                    | None: they read Hermes profile directories                                                 | Not needed                                                                                                                                                                                                                                                          |
+| `send_notification`, `report_to_chat`                                                  | A chat post from a task                                                                    | The chat delivery work (#6668)                                                                                                                                                                                                                                      |
+| The seven findings tools, `get_first_run_report`, `get_alert_history`, `get_cron_runs` | Durable state of the agent pod                                                             | The state work (#6669)                                                                                                                                                                                                                                              |
 
 In each row the surface that the model calls is a brokered command, a broker route or a tool of
 a broker relay. The named work decides which one. None is a new process in the worker.

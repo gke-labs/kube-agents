@@ -155,6 +155,14 @@ SLEEP_SLICE_SECONDS = 1.0
 # that left its process group can hold the pipes open; it is abandoned then.
 KILLED_DRAIN_SECONDS = 5.0
 KUBECTL_TIMEOUT_SECONDS = 120.0
+# A replay-mode seed streams the whole cache through one exec, so its timeout
+# grows with the tar: the generic one at least, more at this floor throughput.
+# The lane's seeds have run at several MiB/s per pod (a 38-58k file cache in
+# 25-40 s), so 2 MiB/s leaves room for a slow node or API server without
+# letting a stuck copy hang. The cap keeps a stuck seed inside the lane's time:
+# a 1 GiB tar at the floor needs 512 s.
+SEED_FLOOR_BYTES_PER_SECOND = 2 * 1024 * 1024
+SEED_MAX_TIMEOUT_SECONDS = 600.0
 GCLOUD_TIMEOUT_SECONDS = 180.0
 # One exec's tar stream is held in memory; one pass copies at most this much,
 # so a backlog drains over several passes and no pass outlives the deadline.
@@ -475,6 +483,8 @@ class Totals:
     emptied: int = 0
     kept_cache: int = 0
     seeded: int = 0
+    # Each successful seed's wall clock, in seconds, in the order the pods took it.
+    seed_seconds: List[float] = field(default_factory=list)
     errors: Dict[str, int] = field(default_factory=dict)
 
     def error(self, kind: str) -> int:
@@ -575,11 +585,12 @@ class Collector:
         return proc
 
     def exec_in(self, kind: str, pod: str, script: str, args: Sequence[str],
-                stdin: Optional[bytes] = None, stdin_path: Optional[str] = None) -> Optional[subprocess.CompletedProcess]:
+                stdin: Optional[bytes] = None, stdin_path: Optional[str] = None,
+                timeout: float = KUBECTL_TIMEOUT_SECONDS) -> Optional[subprocess.CompletedProcess]:
         piped = stdin is not None or stdin_path is not None
         cmd = self.kubectl + ["exec"] + (["-i"] if piped else []) + [
             pod, "-c", self.container, "--", "python3", "-c", script, *args]
-        return self.run(kind, cmd, KUBECTL_TIMEOUT_SECONDS, input=stdin, stdin_path=stdin_path)
+        return self.run(kind, cmd, timeout, input=stdin, stdin_path=stdin_path)
 
     # --- steps ------------------------------------------------------------
 
@@ -783,7 +794,8 @@ class Collector:
             self.fail("seed_tar")
             return None
         self.seed_tar = path
-        self.emit({"event": "seed_ready", "files": count})
+        size = os.path.getsize(path)
+        self.emit({"event": "seed_ready", "files": count, "bytes": size, "timeout_seconds": seed_timeout(size)})
         return path
 
     def seeded(self, pod: str) -> bool:
@@ -795,12 +807,14 @@ class Collector:
         tar_path = self._seed_tar()
         if tar_path is None:
             return False
+        started = self.clock()
         proc = self.exec_in("seed", pod, SEED_SCRIPT,
                             [self.data_dir, self.cache_subdir, CACHE_SEED_MARKER, CACHE_REL_RE.pattern],
-                            stdin_path=tar_path)
+                            stdin_path=tar_path, timeout=seed_timeout(os.path.getsize(tar_path)))
         if proc is None:
             return False
         self.totals.seeded += 1
+        self.totals.seed_seconds.append(round(self.clock() - started, 1))
         return True
 
     def seed_all(self) -> Tuple[int, int]:
@@ -979,8 +993,14 @@ class Collector:
             "total_emptied": self.totals.emptied,
             "total_kept_cache": self.totals.kept_cache,
             "total_seeded": self.totals.seeded,
+            "seed_seconds": self.totals.seed_seconds,
             "errors": self.totals.errors,
         })
+
+
+def seed_timeout(tar_bytes: int) -> float:
+    """How long one pod's seed may take: the tar at SEED_FLOOR_BYTES_PER_SECOND, within the generic timeout and the cap."""
+    return min(SEED_MAX_TIMEOUT_SECONDS, max(KUBECTL_TIMEOUT_SECONDS, tar_bytes / SEED_FLOOR_BYTES_PER_SECOND))
 
 
 def parent_alive(pid: int) -> bool:
@@ -1158,7 +1178,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         collector.publisher = make_publisher(args, collector)
         if args.seed_once:
             pods, took = collector.seed_all()
-            collector.emit({"event": "seed_once", "pods": pods, "seeded": took, "errors": collector.totals.errors})
+            collector.emit({"event": "seed_once", "pods": pods, "seeded": took,
+                            "seed_seconds": collector.totals.seed_seconds, "errors": collector.totals.errors})
             status = 0 if pods and took == pods else 1
             return status
         if stopping["flag"]:

@@ -31,6 +31,7 @@ IMAGES_WITH_THE_ARG = {
     f"{REGISTRY}/credential-proxy:latest",
     f"{REGISTRY}/hermes-bridge:latest",
     f"{REGISTRY}/kube-proxy:latest",
+    f"{REGISTRY}/k8s-api-proxy:latest",
 }
 # What the official golang image exports under the same name: a bare version.
 VERSION_OF_A_GOLANG_CONTAINER = "1.27.3"

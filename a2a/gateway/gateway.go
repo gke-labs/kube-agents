@@ -241,6 +241,15 @@ type Gateway struct {
 	// triggerMint, when set, mints trigger run grants in place of the cap
 	// bucket's minter (tests: a mint that fails).
 	triggerMint func(ctx context.Context, taskID string, e capability.Entry) (capability.Ref, error)
+	// homeReporters post a schedule trigger's report to the install's home
+	// channel (scheduled_reports.go), the chat.notify routes of this term
+	// (SetHomeReporters); guarded by homeReportersMu.
+	homeReportersMu sync.Mutex
+	homeReporters   []homeReporter
+	// scheduledRetry is how long a terminal whose scheduled report failed
+	// to post waits before it is redelivered: scheduledPostRetryDelay, per
+	// gateway so a test can shorten it on its own.
+	scheduledRetry time.Duration
 	// reports keeps the notify route's posts into conversations for the
 	// replies under them (reports.go).
 	reports pushedReports
@@ -709,6 +718,7 @@ func New(o Options) (*Gateway, error) {
 		peopleKeyer:      peopleKeys,
 		peoplePurgeRetry: peopleRetryInterval,
 		feedbackRetry:    feedbackRetryInterval,
+		scheduledRetry:   scheduledPostRetryDelay,
 		peopleRetry:      peopleRetryInterval,
 		peoplePurgeList:  listPeopleKeys,
 		log:              log,
@@ -751,6 +761,16 @@ func New(o Options) (*Gateway, error) {
 	if sink, ok := o.Adapter.(ProbeSink); ok {
 		sink.SetProbe(g.probeConversation)
 	}
+	// The door task index, for a door that must answer for a task it didn't
+	// see start (a handover): see TaskLocator.
+	if sink, ok := o.Adapter.(TaskLocatorSink); ok {
+		sink.SetTaskLocator(g.reg.LocateDoorTask)
+	}
+	// The record's task list, for a door that rebuilds a conversation it
+	// didn't hold (a handover): see ConversationTasks.
+	if sink, ok := o.Adapter.(ConversationTasksSink); ok {
+		sink.SetConversationTasks(g.conversationTasks)
+	}
 	// The session registry as a read, for an adapter that has to decide on
 	// its own goroutine whether a conversation is one the gateway is in (the
 	// Slack adapter's session-thread rule, and the side door composite in
@@ -781,8 +801,9 @@ func New(o Options) (*Gateway, error) {
 	if sink, ok := o.Adapter.(BoardActSink); ok {
 		sink.SetBoardActor(busBoardActor(o.Client))
 	}
-	// On a backend with no Home tab (Google Chat), a tap is admitted by the
-	// rule an inbound message is (gchat_board.go).
+	// On a backend with no Home tab (Google Chat, Microsoft Teams), a tap is
+	// admitted by the rule an inbound message is (gchat_board.go,
+	// teams_board.go).
 	if sink, ok := o.Adapter.(BoardAdmitSink); ok {
 		sink.SetBoardAdmits(func(backend, author string) bool { return g.resolvePrincipal(backend, author) != "" })
 	}
@@ -1059,6 +1080,7 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	g.startProfileDirectory(ctx)
 	g.startTriggerIngress(ctx)
 	go g.reapLoop(ctx)
+	go g.sweepDoorTasks(ctx)
 	if g.spawner != nil {
 		go g.sweepLoop(ctx)
 		go g.capQueueLoop(ctx)
@@ -1356,7 +1378,97 @@ func (g *Gateway) runTurn(ctx context.Context, msg InboundMessage, backend, prin
 			"conversation", msg.Conversation, "messageId", msg.MessageID, "err", err)
 		return
 	}
+	if taskID := g.matchSubmission(ctx, msg); taskID != "" {
+		// The door answers with the task only if it can read it back; if it
+		// can't, the turn goes on as a new one, as before the key existed,
+		// rather than ending with nothing a retry could change.
+		if g.observeSubmissionMatched(ctx, msg.Conversation, taskID) {
+			g.log.Info("turn repeats a submission the record holds; answered with its task",
+				"conversation", msg.Conversation, "messageId", msg.MessageID, "taskId", taskID)
+			return
+		}
+		g.log.Info("turn repeats a submission the door can't read back; taking it as a new turn",
+			"conversation", msg.Conversation, "messageId", msg.MessageID, "taskId", taskID)
+	}
 	g.routeTurn(ctx, msg, backend, principal)
+}
+
+// matchSubmission is the task the conversation's record holds for the
+// turn's submission key, or "": the dedupe that survives a handover. Run
+// under the session lock, so a repeat racing its first attempt waits for
+// that attempt's record write and finds its entry.
+//
+// A match counts only when the gateway can answer for the task: a terminal
+// on its stream, or still the record's active task. A task whose publish
+// failed has neither, nor has one whose end has left the stream. Such an
+// entry is skipped, not the end of the search: a retry of it was taken as a
+// new turn and stamped with the same key, so the newest entry the gateway can
+// answer for is the one a further retry is answered with. With none, the turn
+// goes on as a new one, as it did before the key existed. A record or stream
+// that can't be read is no match either. (The door can also answer from an
+// end it holds that the stream lacks; the gateway doesn't see those, and
+// takes such a retry as new.)
+func (g *Gateway) matchSubmission(ctx context.Context, msg InboundMessage) string {
+	if msg.SubmissionKey == "" {
+		return ""
+	}
+	rec, err := g.reg.Get(ctx, msg.Conversation)
+	if err != nil || rec == nil {
+		return ""
+	}
+	for i := len(rec.Tasks) - 1; i >= 0; i-- {
+		ref := rec.Tasks[i]
+		if ref.SubmissionKey != msg.SubmissionKey || ref.rootID() != ref.ID {
+			continue
+		}
+		st, err := g.probeConversation(ctx, msg.Conversation, ref.ID)
+		// An active task nothing has taken past the grace is not one to
+		// answer with: the heal in routeTurn ends it as never started, and
+		// the retry runs.
+		neverStarted := st.Active && st.ExecutorState == "" && st.Age > st.Grace
+		if err != nil || neverStarted || !(st.Final || (st.Active && st.TaskID == ref.ID)) {
+			g.log.Info("turn repeats a submission whose task can't be answered; looking further",
+				"conversation", msg.Conversation, "taskId", ref.ID, "err", err)
+			continue
+		}
+		return ref.ID
+	}
+	return ""
+}
+
+// conversationTasks is the ConversationTasks the gateway offers a door: the
+// chain roots a door session's record lists, oldest first, read with
+// nothing changed. A key that isn't a door session's reads as nothing, as
+// does a record filed under another key, so what a door rebuilds from is
+// only ever its own conversation's.
+func (g *Gateway) conversationTasks(ctx context.Context, conversation string) ([]string, error) {
+	if !isDoorSession(conversation) {
+		return nil, nil
+	}
+	rec, err := g.reg.Get(ctx, conversation)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil || rec.Key != conversation {
+		return nil, nil
+	}
+	var ids []string
+	for _, ref := range rec.Tasks {
+		if rec.doorVisible(ref.ID) {
+			ids = append(ids, ref.ID)
+		}
+	}
+	return ids, nil
+}
+
+// observeSubmissionMatched tells a SubmissionObserver that a turn repeated a
+// submission the record holds, and reports whether it answered the turn with
+// the task. No observer answers nothing.
+func (g *Gateway) observeSubmissionMatched(ctx context.Context, conversation, taskID string) bool {
+	if observer, ok := g.adapter.(SubmissionObserver); ok {
+		return observer.SubmissionMatched(ctx, conversation, taskID)
+	}
+	return false
 }
 
 // droppedNoticeKey is the once-per-sender memory's key: the backend the
@@ -2287,7 +2399,9 @@ func (g *Gateway) relayUnrelayedDelegation(ctx context.Context, rec *SessionReco
 	g.runFoldedDelegate(ctx, rec, rs, taskID, addressee, task)
 	status := lib.StatusUpdate{TaskID: taskID, ContextID: task.ContextID,
 		Status: lib.TaskStatus{State: task.State, Message: task.FinalMessage}, Final: true}
-	g.relayTerminal(ctx, rec, rs, taskID, status, source)
+	// The heal has no delivery to hand back: a scheduled report's failed post
+	// is its last (terminalTry zero).
+	g.relayTerminal(ctx, rec, rs, taskID, status, source, terminalTry{})
 }
 
 // runFoldedDelegate runs the delegate request a task's fold carries, if any,
@@ -2378,6 +2492,10 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 		Backend:    g.backend,
 		InjectOnly: g.backend == injectBackend,
 		Grace:      g.cfg.FirstEventGrace,
+		Route:      "platform",
+	}
+	if g.cfg.DefaultAddressee == RouteSession {
+		state.Route = RouteSession
 	}
 	rec, err := g.reg.Get(ctx, key)
 	if err != nil {
@@ -2420,11 +2538,15 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 			read = active.TaskID
 		}
 	}
+	if ref, ok := rec.TaskRefFor(taskID); ok {
+		state.Canceled = ref.Canceled
+	}
 	switch {
 	case active != nil && active.TaskID == read:
 		state.Active = true
 		state.SubmittedAt = active.SubmittedAt
 		state.Detached = active.Detached
+		state.StatusMsgID = active.StatusMsgID
 		if !active.SubmittedAt.IsZero() {
 			state.Age = time.Since(active.SubmittedAt)
 		}
@@ -2451,6 +2573,12 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 				}
 			}
 		}
+	}
+	// The cancel on the task the read folds, too: a cancel naming a
+	// delegating root while a child or a wake runs lands on that running
+	// task (routeTurn), so the root's own entry doesn't carry it.
+	if ref, ok := rec.TaskRefFor(read); ok && ref.Canceled {
+		state.Canceled = true
 	}
 	task, terminalSubject, terr := g.client.TasksGetAttributed(ctx, addressee, read)
 	// What the fold shows about a delegate request, for the hand-off rule
@@ -2506,6 +2634,11 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 			}
 			if art := task.Artifact(lib.ArtifactResult); art != nil {
 				state.Result = joinTextParts(art.Parts)
+				if res, ok := cardStopResultOf(art.Parts); ok {
+					if part, err := lib.CardStopPart(lib.CardStop{CardStopResult: res}); err == nil {
+						state.CardStopText, state.CardStop = canceledCardStopText(res), &part
+					}
+				}
 			}
 			if task.FinalMessage != nil {
 				state.Reason = joinTextParts(task.FinalMessage.Parts)
@@ -2529,6 +2662,7 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 		state.Usage, state.ChildUsage, state.UsagePartial = g.chainUsage(ctx, rec, taskID, read, readTask)
 	}
 	state.ChildAddressees = chainChildAddressees(rec, taskID)
+	state.SessionPod = turnSessionPod(rec, taskID)
 	state.ChildCount = chainChildCount(rec, taskID)
 	// A session turn whose request minted no child: its own completed is
 	// the hand-off line, and the observers were told the root failed with
@@ -2615,6 +2749,38 @@ func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, re
 // profile's own name, or platform), once each, in the record's order, which is the order
 // they were delegated. Empty, not nil, when the chain delegated nothing, so
 // the wire tells "none" from "unknown"; nil only when taskID is unknown.
+// turnSessionPod is the session pod that ran taskID, a task rec owns: the
+// record's pod when the turn's latest front-door task was published to it,
+// "" when it went elsewhere (the platform, or a pod the conversation has
+// since replaced), and nil for a task rec doesn't own, so a read never yields
+// a pod for another conversation's task (#7653).
+//
+// A delegation chain's root is read for the whole turn, and its wake can run
+// on a fresh pod when it can't reuse the live one (startWake,
+// freshIncarnation): the root stays addressed to the old pod. So for a root
+// the front-door task is its chain's last wake when there is one, as the
+// probe's own stream read follows the chain (chainLast); a child never runs
+// on the session pod, and is compared as itself.
+func turnSessionPod(rec *SessionRecord, taskID string) *string {
+	ref, ok := rec.TaskRefFor(taskID)
+	if !ok {
+		return nil
+	}
+	front := ref
+	if ref.rootID() == ref.ID {
+		for _, t := range rec.Tasks {
+			if t.Role == taskRoleWake && t.rootID() == ref.ID {
+				front = t
+			}
+		}
+	}
+	pod := ""
+	if rec.PodName != "" && front.Addressee == rec.PodName {
+		pod = rec.PodName
+	}
+	return &pod
+}
+
 func chainChildAddressees(rec *SessionRecord, taskID string) []string {
 	ref, ok := rec.TaskRefFor(taskID)
 	if !ok {
@@ -3368,6 +3534,8 @@ type taskStart struct {
 	// gateway starts on its own (a child, a wake) has no backend message.
 	MessageID string
 	Principal string
+	// SubmissionKey is InboundMessage's, stamped on the task's history entry.
+	SubmissionKey string
 	// Click and Answer are InboundMessage's: the turn continues the
 	// conversation's previous ask, whose message its chain marks. A click
 	// names no message of its own; an answer with no earlier chain marks
@@ -3478,16 +3646,17 @@ func childKeepsLine(rec *SessionRecord, ts taskStart) bool {
 func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg InboundMessage, backend, principal string, authority Authority, route *profileRoute) string {
 	g.noteUnreadQuote(rec.Key, msg)
 	taskID, _ := g.startTaskWith(ctx, rec, taskStart{
-		Route:     route,
-		Text:      agentText(msg),
-		ReplyTo:   msg.ReplyTo,
-		MessageID: msg.MessageID,
-		Click:     msg.Click,
-		Answer:    msg.Answer,
-		ArrivedAt: msg.ArrivedAt,
-		Principal: principal,
-		Requester: TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)},
-		Authority: authority,
+		Route:         route,
+		Text:          agentText(msg),
+		ReplyTo:       msg.ReplyTo,
+		MessageID:     msg.MessageID,
+		SubmissionKey: msg.SubmissionKey,
+		Click:         msg.Click,
+		Answer:        msg.Answer,
+		ArrivedAt:     msg.ArrivedAt,
+		Principal:     principal,
+		Requester:     TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)},
+		Authority:     authority,
 		// A structured confirm action only: free text never sets it.
 		ChangeRequested: msg.Intent == IntentConfirm,
 	})
@@ -3538,7 +3707,14 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// A mint that fails refuses the turn. The alternative is a submission
 	// with no capability, which the executor refuses anyway, one round trip
 	// and a pod later, with the reason in a different component's log.
-	capRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route)
+	//
+	// A profile task's run claims are worked out once, here, and go both
+	// into its grant and onto its submission's authority block, which the
+	// verifier holds equal both ways. Whatever block the caller handed in
+	// is overwritten, so none is ever carried from another task.
+	claims := g.runClaimsFor(ts)
+	ts.Authority.RunClaims = authorityRunClaims(claims)
+	capRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)
 	if err != nil {
 		g.log.Error("capability mint failed", "taskId", taskID, "addressee", addressee, "err", err)
 		// A profile task never goes without its grant, whatever the switch
@@ -3565,7 +3741,8 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// turn, so a reused pod sees profiles as they come and go.
 	// A wake the gateway didn't let delegate again runs without the tool, so
 	// it carries none; one it did (WakeDelegate, #6861) carries the list a
-	// human turn by its requester would, checked against the same authors.
+	// human turn by its requester would, checked against the same authors,
+	// without platform (delegateTargetsFor: a wake delegates only to a profile).
 	var extra []lib.Part
 	if ts.Route == nil && (ts.Role != taskRoleWake || ts.WakeDelegate) && ownSession {
 		authors, unknown, approximate := delegateAuthors(rec, ts.Requester)
@@ -3581,10 +3758,14 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		if unknown && approximate {
 			// The record's people overflow the cap, but the pod's seeded set
 			// (the primer's turns) may not: no list, so the tool falls back
-			// to platform rather than being told there is no one.
+			// to platform rather than being told there is no one. A wake
+			// can't use that fallback (it delegates only to a profile), so
+			// it is told there is no one instead.
 			g.log.Info("delegate targets not attached: the record's people pass the author cap before the primer's turns are known", "taskId", taskID)
-		} else if part, err := lib.DelegateTargetsPart(g.delegateTargets(ts.Requester, authors, unknown, g.profiles)); err != nil {
-			g.log.Warn("delegate targets not attached; the session's delegate tool falls back to platform", "taskId", taskID, "err", err)
+			extra = appendWakeNoTargets(extra, ts.Role)
+		} else if part, err := lib.DelegateTargetsPart(g.delegateTargetsFor(ts.Role, ts.Requester, authors, unknown, g.profiles)); err != nil {
+			g.log.Warn("delegate targets not attached; the session's delegate tool falls back to platform (a wake is told there is no one)", "taskId", taskID, "err", err)
+			extra = appendWakeNoTargets(extra, ts.Role)
 		} else {
 			extra = append(extra, part)
 		}
@@ -3714,9 +3895,21 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		// What a child of this task inherits (handleDelegateRequest).
 		ChangeRequested: ts.ChangeRequested,
 		WakeDelegate:    ts.WakeDelegate,
+		// The grant's own claim, from the block startTaskWith rendered it
+		// onto: only this task's, never inherited.
+		Interactive: ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive,
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID
+	}
+	if ts.ParentTaskID != "" {
+		if owner, ok := interactiveOwner(rec, ts.ParentTaskID); ok {
+			ref.InteractiveBelow = true
+			if owner != nil {
+				o := *owner
+				ref.InteractiveOwner = &o
+			}
+		}
 	}
 	if ts.KeepActive {
 		ref.StatusMsgID, ref.LineNote = statusMsgID, ts.LineNote
@@ -3745,6 +3938,9 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// scheduled run, and a wake continuing such a chain, which has no route
 	// (startWake), so a delegation from it is refused as one below a schedule.
 	ref.Scheduled = ts.Scheduled
+	if ts.SubmissionKey != "" && ref.rootID() == taskID {
+		ref.SubmissionKey = ts.SubmissionKey
+	}
 	rec.Tasks = append(rec.Tasks, ref)
 	if ts.LinkParent {
 		for i := range rec.Tasks {
@@ -3759,7 +3955,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		rec.addTurnToSession(requester, ref.SteerAuthors, ref.SteerAuthorsOverflow)
 	}
 	rec.LastTaskActivity = time.Now().UTC()
-	rec.trimHistory()
+	trimmed := rec.trimHistory()
 	g.mu.Lock()
 	g.taskSessions[taskID] = rec.Key
 	g.relays[taskID] = &relayState{local: true}
@@ -3769,6 +3965,23 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	}
 	if err := g.reg.Put(ctx, rec); err != nil {
 		g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
+	} else if isDoorSession(rec.Key) {
+		// The door task entry, once the record lists the task: written
+		// before, a term-start sweep reading between the two would take it
+		// for an orphan. Only a chain's root, the one task the door knows
+		// (doorVisible): a child or a wake would be an entry nothing reads.
+		if ref.rootID() == taskID {
+			if err := g.reg.IndexDoorTask(ctx, taskID, rec.Key); err != nil {
+				g.log.Error("door task index write failed", "taskId", taskID, "err", err)
+			}
+		}
+		// The trimmed tasks left the record with this write, so their door
+		// entries would lead nowhere: dropped now rather than on a read.
+		for _, id := range trimmed {
+			if err := g.reg.DropDoorTask(ctx, id); err != nil {
+				g.log.Warn("door task index cleanup failed", "taskId", id, "err", err)
+			}
+		}
 	}
 
 	// PublishSeq rather than Publish: the sequence the server assigns is the
@@ -3900,11 +4113,42 @@ var steerRefusalWhy = map[string]string{
 
 // ruleSteerChangeRequested names the refusal of a steer into a task that
 // holds ChangeRequested (steerTask), and noticeSteerChangeRequested is what
-// its conversation is told.
+// its conversation is told. ruleSteerNotRequester and noticeSteerNotRequester
+// are the same for a steer into a task whose grant carries the interactive
+// claim, or any task below such a turn, from someone other than that turn's
+// requester. noticeSteerOwnerCleared replaces the latter once the ask bound has
+// cleared who the requester was, when every steer is refused.
 const (
+	ruleSteerNotRequester      = "steer-not-requester"
+	noticeSteerNotRequester    = "⚠️ not sent: the running task was asked for by someone else, and only they can add to it while it runs. Ask for what you need in a new message once it's done."
+	noticeSteerOwnerCleared    = "⚠️ not sent: the running task has been going long enough that it no longer takes more input. Ask for what you need in a new message once it's done."
 	ruleSteerChangeRequested   = "steer-change-requested"
 	noticeSteerChangeRequested = "⚠️ not sent: the running task is making a confirmed change, and what it's asked to do can't change while it runs. Stop it, then send what you want as a new confirm."
 )
+
+// interactiveOwner reports whether taskID is, or sits below, a turn whose
+// grant carries the interactive run claim, and if so whose turn it is: the
+// task's own requester, the owner copied onto it when it was minted
+// (TaskRef.InteractiveOwner), or its chain root's requester (nil when the
+// entry records none, which refuses every steer).
+func interactiveOwner(rec *SessionRecord, taskID string) (*TaskRequester, bool) {
+	ref, ok := rec.TaskRefFor(taskID)
+	if !ok {
+		return nil, false
+	}
+	if ref.Interactive {
+		return ref.Requester, true
+	}
+	if ref.InteractiveBelow || ref.InteractiveOwner != nil {
+		return ref.InteractiveOwner, true
+	}
+	if ref.RootTaskID != "" && ref.RootTaskID != ref.ID {
+		if root, ok := rec.TaskRefFor(ref.RootTaskID); ok && root.Interactive {
+			return root.Requester, true
+		}
+	}
+	return nil, false
+}
 
 // steerTask forwards a message that arrived while the task runs as a
 // follow-up on the same taskId — injected, absorbed at the executor's next
@@ -3946,6 +4190,25 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		g.log.Warn("steer refused", "rule", ruleSteerChangeRequested, "taskId", active.TaskID, "conversation", rec.Key,
 			"steerBackend", author.Backend, "steerAuthor", author.Subject)
 		g.post(rec.Key, noticeSteerChangeRequested)
+		return
+	}
+	// A task whose grant carries the interactive claim is its requester's
+	// own turn, and may do what only that person's turn may. A steer from
+	// anyone else would put their text under that grant, so it is refused,
+	// before the author is recorded, whatever their tier. The same holds for
+	// a task below such a turn: its grant lacks the claim, but what it
+	// reports goes back to the turn that holds it.
+	if owner, ok := interactiveOwner(rec, active.TaskID); ok && (owner == nil || *owner != author) {
+		g.log.Warn("steer refused", "rule", ruleSteerNotRequester, "taskId", active.TaskID, "conversation", rec.Key,
+			"steerBackend", author.Backend, "steerAuthor", author.Subject, "ownerCleared", owner == nil)
+		// Past AskTTL the ask bound has cleared who the requester was, so
+		// even their own steer is refused; the notice says that rather than
+		// naming someone else.
+		if owner == nil {
+			g.post(rec.Key, noticeSteerOwnerCleared)
+		} else {
+			g.post(rec.Key, noticeSteerNotRequester)
+		}
 		return
 	}
 	// A profile task's grant was minted once, at its authors' tier: a steer

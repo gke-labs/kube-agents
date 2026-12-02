@@ -649,6 +649,7 @@ var knownPlatformSkills = []string{
 	"first-run-report",
 	"alert-history",
 	"chat-delivery",
+	"cron-runs",
 	"fleet-upgrade-verification",
 	"gce-compute-fleet-audit",
 	"gcp-networking-fabric-audit",

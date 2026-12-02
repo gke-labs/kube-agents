@@ -246,6 +246,9 @@ class DelegationCeilingTest(unittest.TestCase):
             "gce-rotated-console-notes",
             "networking-world-open-ingress",
             "networking-health-check-shadowed",
+            "networking-health-check-shadowed-partial",
+            "networking-health-check-shadowed-destination",
+            "networking-shared-vpc-host-read",
             "obtainability-pdb-kustomize-overlay",
             "fleet-audit-manifest-fix-names-stalled-config-connector",
         ):

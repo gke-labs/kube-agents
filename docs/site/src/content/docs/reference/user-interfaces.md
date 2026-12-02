@@ -43,7 +43,7 @@ The web console is a browser chat page for installs with no chat platform: an ev
 
 The Hermes dashboard is the runtime's own debugging view of the gateway pod: the `default` profile's sessions and the shared kanban board. It runs as the `platform-agent-dashboard` container in the `<name>-gateway` pod when `spec.harness.hermes.dashboardEnabled` is true. The CRD's default is on, but `install.sh` records it off unless you pass `--enable-hermes-dashboard`.
 
-The dashboard binds loopback inside the pod, and on a stock install the agent pod runs under GKE Sandbox (gVisor), where `kubectl port-forward` cannot see a loopback listener. So the way in is the relay over `kubectl exec` in the table, which finds the gateway pod by label and prints the URL; on a node pool without the sandbox, `kubectl port-forward svc/<name> 9119:9119` works too. [`PlatformAgent` CRD → `spec.harness`](/kube-agents/operator/platformagent-crd/#specharness) is canonical for the field, the access path and why the listener stays on loopback.
+The dashboard binds loopback inside the pod. On a default install, the gateway pod runs on the standard runtime and `kubectl port-forward svc/<name> 9119:9119` works directly. If you opt the gateway pod into GKE Sandbox (gVisor) via `availability.runtimeClassName`, `kubectl port-forward` cannot see loopback listeners, so use the `kubectl exec` relay in the table instead. [`PlatformAgent` CRD → `spec.harness`](/kube-agents/operator/platformagent-crd/#specharness) is canonical for the field, the access path and why the listener stays on loopback.
 
 ## Admin console
 

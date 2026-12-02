@@ -433,11 +433,54 @@ KNOWN_UNREGISTERED = {
 # is never in a roster file).
 FIXTURE_NOT_READY = {
     # Fixture planted in bench/tf/fleet/main.tf (#2587); parked until the
-    # postsubmit fleet reconcile applies health-check-shadowed across the pool
-    # projects, after which a follow-up moves it to nightly-cases.txt.
-    "networking-health-check-shadowed": (
-        "#2587: needs health-check-shadowed (firewall/hc-shadow-allow-*, firewall/hc-shadow-deny-*) "
-        "applied to every pool project by the postsubmit fleet reconcile"
+    # postsubmit fleet reconcile applies health-check-shadowed-partial across
+    # the pool projects, after which a follow-up moves it to nightly-cases.txt.
+    "networking-health-check-shadowed-partial": (
+        "#2587: needs health-check-shadowed-partial (firewall/hc-narrow-*, firewall/hc-partial-*, "
+        "the world-open VM's hc-narrow tag) applied to every pool project by the postsubmit fleet reconcile"
+    ),
+    # Needs the health-check-shadowed-destination rules planted in bench/tf/fleet,
+    # the DENY's destination range taken from the world-open VM's address (#7678).
+    "networking-health-check-shadowed-destination": (
+        "#7678: needs health-check-shadowed-destination (firewall/hc-dest-allow-*, firewall/hc-dest-deny-* "
+        "with the world-open VM's internal address as its destination range) planted in bench/tf/fleet"
+    ),
+    # Needs a Shared VPC host project beside a pool project, with the
+    # shared-vpc-host-firewall rules planted in it (#1865, #2587).
+    "networking-shared-vpc-host-read": (
+        "#1865: needs a Shared VPC host project in the pool, declared in spec.scope.sharedVpcHosts, "
+        "holding the shared-vpc-host-firewall role (svpc-host-allow-*, svpc-host-deny-*, a live tagged VM)"
+    ),
+    # Needs a Standard Linux node pool created with kubeletConfig.cpuCfsQuota=false
+    # hosting pods with resources.limits.cpu (#2799); drift-pool-outlier in
+    # bench/tf/fleet/fixtures.json had to switch from cpuCfsQuota=false to
+    # podPidsLimit=4096 because the pinned Terraform provider omits
+    # cpuCfsQuota=false on in-place pool updates.
+    "consistency-kubelet-cfs-quota-pool-audit": (
+        "#2799: needs cfs-quota-disabled-pool (Standard Linux node pool with "
+        "kubeletConfig.cpuCfsQuota=false hosting pods with resources.limits.cpu) "
+        "planted on the seeded fleet"
+    ),
+    # Needs a Config Connector ContainerNodePool whose spec omits cpuCfsQuota
+    # paired with a live GKE pool running with effective cpuCfsQuota=false (#2799).
+    "compliance-kcc-kubelet-cfs-quota-drift-audit": (
+        "#2799: needs kcc-cfs-quota-drift-pool (Config Connector ContainerNodePool "
+        "omitting cpuCfsQuota against a live cpuCfsQuota=false GKE pool) planted "
+        "on the seeded fleet"
+    ),
+    # #5190: Cloud Recommender requires 8+ days of history to emit active cost
+    # recommendations, and CI pool projects do not yet have
+    # recommender.googleapis.com enabled or roles/recommender.viewer bound.
+    "audit-recommender-corroboration": (
+        "#5190: needs recommender.googleapis.com enabled and roles/recommender.viewer bound "
+        "on every pool project plus 8+ days of Recommender history on the seeded fleet"
+    ),
+    # #5190: upgrade-readiness DiagnosisInsight corroboration needs
+    # recommender.googleapis.com enabled, roles/recommender.viewer bound, and an
+    # active google.container.DiagnosisInsight on the seeded fleet.
+    "audit-upgrade-recommender-corroboration": (
+        "#5190: needs recommender.googleapis.com enabled, roles/recommender.viewer bound on "
+        "every pool project, and an active google.container.DiagnosisInsight on the seeded fleet"
     ),
     # Fixture planted in bench/tf/fleet/defects-a.tf (#7097, #1982); parked
     # until the postsubmit fleet reconcile applies unaccepted-gateway-class
@@ -501,6 +544,18 @@ FIXTURE_NOT_READY = {
         "#7383: needs a cluster created with a GPU node pool, so that the pool carries no taint; "
         "every seeded cluster has a non-GPU pool, where GKE taints a new GPU pool, and a standing "
         "cluster costs a management fee of about $73 a month in each pool project (the check: #2566)"
+    ),
+    # Needs a 100 GB pd-standard Standard node pool running a ~5+ MB/s per-node
+    # log-flood deployment (`boot-disk-log-flood-pool`, `NodePool/log-flood-pool`)
+    # so the obtainability-audit §3.31 collector and the Cluster Agent triage path
+    # can be graded against real Monitoring/Logging and DiskPressure signals.
+    "boot-disk-log-throughput-audit": (
+        "#2798: needs boot-disk-log-flood-pool (NodePool/log-flood-pool on 100 GB pd-standard "
+        "running a sustained log-flood workload) planted on the seeded fleet"
+    ),
+    "cluster-agent-boot-disk-log-rotation-triage": (
+        "#2798: needs boot-disk-log-flood-pool (NodePool/log-flood-pool on 100 GB pd-standard "
+        "with kubelet log-rotation stalls and DiskPressure evictions) planted on the seeded fleet"
     ),
     # Needs two clusters of more than 100,000 Pods each (KWOK nodes on a small GKE
     # cluster, as the OOM reproduction harness builds them) and an install on the
@@ -610,6 +665,14 @@ FIXTURE_NOT_READY = {
         "whose spec.integration.repositories is empty); every CI eval install "
         "registers one, so no CI tier can run it; run it by hand against such an "
         "install"
+    ),
+    # Also blocked on an eval install with no usable GitOps repository (#3313)
+    # and with enable_stockout_investigator = true; hack/ci-deploy.sh requires
+    # a registered GitOps repository.
+    "stockout-investigator-chat-only-no-gitops": (
+        "#3313: needs an install with enable_stockout_investigator = true and "
+        "empty spec.integration.repositories; hack/ci-deploy.sh requires a "
+        "registered GitOps repository, so no CI tier can run it yet"
     ),
     "fleet-cost-without-forge-keeps-the-report": (
         "#2419: needs an install with no forge (a PlatformAgent with no "
@@ -791,6 +854,7 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     "worker_commands": ("required_patterns", "forbidden_patterns", "required_runs", "forbidden_runs", "forbidden_result_patterns"),
     "worker_agents": ("required_agents",),
     "delegated_to": ("required_addressees", "forbidden_addressees", "min_children", "max_children"),
+    "reply_chat": ("headline", "next_step", "min_choices"),
     "worker_budget": ("budget",),
     "replay_card": ("status_in", "status_not_in", "comment_phrases", "decoy_status_in"),
     # No assertion field: "the gateway would post nothing" is the assertion; `reply` only picks
@@ -867,6 +931,10 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # This repository, agent-pod- and cluster-reading: the namespace names the
     # burst whose admitted alerts must each have started a triage turn.
     "triage_starts": ("namespace",),
+    # This repository, reading kube-proxy's audit records on the agent's own
+    # install: `expect` says whether a matching record must be there or must
+    # not. The verifier's model requires it, and a field of the record beside it.
+    "kube_proxy_audit": ("expect",),
 }
 
 # Check types that read live cluster state. A case using one is asserting on

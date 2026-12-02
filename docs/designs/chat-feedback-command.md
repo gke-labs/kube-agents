@@ -4,8 +4,9 @@
 > The behaviour it designs works where a chat message reaches the
 > A2A gateway and the bridge runs it as a Planning Agent turn
 > ([`spec-chatops-gateway.md`](spec-chatops-gateway.md)), and for a message
-> that reaches the Planning Agent as text through a Hermes chat platform (Teams, the one
-> platform Hermes still serves). The form it files to is
+> that reaches the Planning Agent as text through a Hermes chat platform (Teams on the Hermes
+> path, the one platform Hermes still serves: `spec.integration.teams.backend: hermes`, or the
+> operator's `A2A_TEAMS_BACKEND=false` with no backend named). The form it files to is
 > [`scripts/feedback_form/README.md`](../../scripts/feedback_form/README.md). An earlier
 > attempt at the agent half, gke-labs/kube-agents#1415, was closed unmerged; its persona text,
 > filing script and tests are reused here.
@@ -264,7 +265,7 @@ The one `/feedback <text>` the gateway answers itself: `chattext.IsFeedbackSumma
 is true when the text after the word is exactly `summary`, and `IsCommand` reports it, so a
 chat message's button may not carry it either. The dispatch case sits beside the bare form,
 ahead of `/session`, status, stop and steer, and changes nothing about the record's task
-state. `a2a/gateway/feedback_summary.go` renders the install's usage and feedback summary
+state. `a2a/lib/feedbacksummary/summary.go`, which the built-in web console serves the same block from, renders the install's usage and feedback summary
 deterministically, with the environment, usage, performance and feedback sections `scripts/feedback-summary.sh`
 prints from a workstation (epic #3426's share surface; the script alone adds the cluster scale
 counts, LiteLLM's live figures and recent task rows): environment (tag, mode, model from
@@ -293,10 +294,13 @@ prints them; latency is not the gateway's to see and the block says where it is.
 string leaf of the spec's naming subtrees plus the resource's name and namespace, as whole
 tokens, with booleans, numbers, short strings and the template's own vocabulary skipped; a
 hit posts a fixed refusal instead, and a resource that cannot be read posts a fixed
-unavailability notice. No error text reaches chat. The web console classifies the turn as
+unavailability notice. No error text reaches chat. The A2A console (`a2a/web`) classifies the turn as
 settled, like the bare form, sends it from a `usage summary` button in the chat footer, and puts
 a `copy` button on any gateway notice that holds a fenced block, so the block reaches the
-clipboard in one click (the third surface #3428 asks for). No model is in the loop, so the eval
+clipboard in one click (the third surface #3428 asks for). The built-in web console
+(`a2a/cmd/web-console`) is a fourth: its `/feedback summary` prints the block from its own
+read of the resource, with the `chat turns` line `unavailable` over the default fourteen days,
+since it cannot read the gateway's session records. No model is in the loop, so the eval
 loop does not apply.
 
 ### 8. The usage summary in a report (added 2026-11-05, issue #4723)
@@ -362,7 +366,7 @@ turn files, and grades the reply to a third message; the directive and the case 
   could not be reached, refused the payload, or answered `503` leaves no marker (nothing was
   sent); a connection that broke after the request went out keeps it and exits 2, and the
   rerun asks the broker to recheck only.
-- The web console (`a2a/web`) mirrors the bare `/feedback` as a settled turn, as it does the
+- The A2A console (`a2a/web`) mirrors the bare `/feedback` as a settled turn, as it does the
   `/session` forms, so the page does not wait on a task the gateway never submits.
 - The sandbox image's script allowlist (`deploy/sandbox/Dockerfile`) stages
   `feedback_broker.py` beside the client that imports it; `test_sandbox_delivery.py` is the

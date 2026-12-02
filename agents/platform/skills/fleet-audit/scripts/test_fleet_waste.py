@@ -7458,7 +7458,7 @@ class CrashIsolationTest(unittest.TestCase):
                 return run_of(0, "[]")
             if argv[:3] == ["gcloud", "compute", "disks"] and argv[argv.index("--project") + 1] == "beta":
                 raise ValueError("could not convert string to float: 'ten'")
-            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"]):
+            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"], ["gcloud", "recommender"]):
                 return run_of(0, "[]")
             raise AssertionError(argv)
 
@@ -7477,7 +7477,7 @@ class CrashIsolationTest(unittest.TestCase):
             if argv[:3] == ["gcloud", "container", "clusters"]:
                 # A cluster with no name: `enumerate_clusters` indexes it.
                 return run_of(0, "[]" if argv[argv.index("--project") + 1] == "acme" else '[{"status": "RUNNING"}]')
-            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"]):
+            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"], ["gcloud", "recommender"]):
                 return run_of(0, "[]")
             raise AssertionError(argv)
 
@@ -7612,7 +7612,7 @@ class GetTargetProjectsTest(unittest.TestCase):
                 return run_of(0, "proj-a\nproj-b\n")
             if argv[:3] == ["gcloud", "container", "clusters"]:
                 return run_of(0, "[]")
-            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"]):
+            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"], ["gcloud", "recommender"]):
                 return run_of(0, "[]")
             raise AssertionError(argv)
 
@@ -7641,7 +7641,7 @@ class GetTargetProjectsTest(unittest.TestCase):
                 return run_of(0, json.dumps([{"name": "lane-b", "location": "us-central1", "status": "RUNNING"}]))
             if argv[:3] == ["gcloud", "compute", "disks"]:
                 return run_of(0, json.dumps([disk]))
-            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"]):
+            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"], ["gcloud", "recommender"]):
                 return run_of(0, "[]")
             raise AssertionError(argv)
 
@@ -7740,7 +7740,7 @@ class GetTargetProjectsTest(unittest.TestCase):
             if argv[:3] == ["gcloud", "compute", "disks"] and argv[argv.index("--project") + 1] == "beta":
                 disk = {"name": "left-behind", "creationTimestamp": "2020-01-01T00:00:00Z", "sizeGb": "10", "type": "pd-standard", "zone": "z"}
                 return run_of(0, json.dumps([disk]))
-            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"]):
+            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"], ["gcloud", "recommender"]):
                 return run_of(0, "[]")
             raise AssertionError(argv)
 
@@ -7826,6 +7826,8 @@ def cluster_free_run(compute=None, registry=None, projects="acme\n"):
             return run_of(0, projects)
         project = argv[argv.index("--project") + 1]
         if argv[:3] == ["gcloud", "container", "clusters"]:
+            return run_of(0, "[]")
+        if argv[:2] == ["gcloud", "recommender"]:
             return run_of(0, "[]")
         answer = (compute if argv[1] == "compute" else registry if argv[1] == "artifacts" else None)
         if answer is None:
@@ -9710,6 +9712,893 @@ class PrepareKubeconfigTest(unittest.TestCase):
             with patch.object(fw, "KUBECONFIG_DIR", kc.parent), patch.object(os, "geteuid", return_value=0), owned_by(kc.parent, 1), owned_by(kc, 1):
                 path, _ = fw.fetch_credentials("p", "c", "l", run=lambda argv, env=None, **kwargs: None)
             self.assertEqual((path, kc.parent.stat().st_mode & 0o7777, kc.exists(), [p.name for p in Path(tmp).iterdir()]), (kc, 0o755, False, [".kubeconfigs"]))
+
+
+class ConfigSyncSystemNamespacesTest(unittest.TestCase):
+    """The waste audit's S1 set matches the collector's for Config Sync."""
+
+    def test_config_syncs_namespaces_are_system_namespaces(self):
+        for ns in ("resource-group-system", "config-management-system", "config-management-monitoring"):
+            self.assertTrue(fw._is_system_namespace(ns), ns)
+        self.assertFalse(fw._is_system_namespace("resource-group"))
+
+
+class RecommenderCorroborationTest(unittest.TestCase):
+    PROJECT = "acme"
+    LOCATION = "us-central1-a"
+    CLUSTER = "prod-a"
+    WORKLOAD_REC_NAME = "projects/123/locations/us-central1-a/recommenders/google.container.DiagnosisRecommender/recommendations/rec-wl"
+    UNCOVERED_REC_NAME = "projects/123/locations/us-central1-a/recommenders/google.container.DiagnosisRecommender/recommendations/rec-other"
+    DISK_REC_NAME = "projects/123/locations/us-central1-a/recommenders/google.compute.disk.IdleResourceRecommender/recommendations/rec-disk"
+    ADDR_REC_NAME = "projects/123/locations/us-central1/recommenders/google.compute.address.IdleResourceRecommender/recommendations/rec-addr"
+    DISMISSED_REC_NAME = "projects/123/locations/us-central1-a/recommenders/google.container.DiagnosisRecommender/recommendations/rec-dismissed"
+    SECURITY_REC_NAME = "projects/123/locations/us-central1-a/recommenders/google.container.DiagnosisRecommender/recommendations/rec-sec"
+
+    def _cost_projection(self, units, nanos=0, currency="USD", duration="2592000s"):
+        return {
+            "category": "COST",
+            "costProjection": {
+                "cost": {"currencyCode": currency, "units": str(units), "nanos": nanos},
+                "duration": duration,
+            },
+        }
+
+    def test_formats_monthly_saving_from_negative_cost_projection(self):
+        rec_usd = {"primaryImpact": self._cost_projection(-59, -429803650)}
+        self.assertEqual(fw._format_recommender_monthly_saving(rec_usd), "59.43 USD/month")
+        rec_daily = {"primaryImpact": self._cost_projection(-2, 0, duration="86400s")}
+        self.assertEqual(fw._format_recommender_monthly_saving(rec_daily), "60.00 USD/month")
+        rec_eur = {"primaryImpact": self._cost_projection(-12, -500000000, currency="EUR")}
+        self.assertEqual(fw._format_recommender_monthly_saving(rec_eur), "12.50 EUR/month")
+        rec_positive_cost = {"primaryImpact": self._cost_projection(15, 0)}
+        self.assertEqual(fw._format_recommender_monthly_saving(rec_positive_cost), "")
+        self.assertEqual(fw._format_recommender_monthly_saving({}), "")
+
+    def test_attaches_corroboration_collects_uncovered_and_caches_per_location(self):
+        cluster_entry_1 = {
+            "name": f"{self.PROJECT}/{self.LOCATION}/{self.CLUSTER}",
+            "project": self.PROJECT,
+            "location": self.LOCATION,
+            "outcome": "collected",
+            "candidates": [
+                {
+                    "check": "overrequest",
+                    "namespace": "payments",
+                    "object": "Deployment/checkout",
+                    "excerpt": "cpu overrequested",
+                }
+            ],
+        }
+        cluster_entry_2 = {
+            "name": f"{self.PROJECT}/{self.LOCATION}/other-c",
+            "project": self.PROJECT,
+            "location": self.LOCATION,
+            "outcome": "collected",
+            "candidates": [],
+        }
+        project_entry = {
+            "name": f"{fw.PROJECT_TARGET_PREFIX}{self.PROJECT}",
+            "project": self.PROJECT,
+            "location": fw.RECOMMENDER_GLOBAL_LOCATION,
+            "outcome": "collected",
+            "candidates": [
+                {
+                    "check": "unattached-disk",
+                    "namespace": "",
+                    "object": "Disk/us-central1-a:orphan-disk",
+                    "excerpt": "disk unattached",
+                },
+                {
+                    "check": "idle-address",
+                    "namespace": "",
+                    "object": "Address/us-central1:orphan-ip",
+                    "excerpt": "ip reserved",
+                },
+            ],
+        }
+        gke_recs = [
+            {
+                "name": self.WORKLOAD_REC_NAME,
+                "recommenderSubtype": "WORKLOAD_OVERPROVISIONED",
+                "description": "Reduce CPU requests on payments/checkout",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-59, -429803650),
+                "content": {
+                    "overview": {
+                        "targetClusters": [{"clusterUri": f"//container.googleapis.com/projects/123/locations/{self.LOCATION}/clusters/{self.CLUSTER}"}],
+                        "targetWorkloads": [{"kubernetesNamespace": "payments", "workloadName": "checkout", "workloadType": "Deployment"}],
+                    }
+                },
+            },
+            {
+                "name": self.UNCOVERED_REC_NAME,
+                "recommenderSubtype": "CLUSTER_IDLE_NO_RUNNING_PODS",
+                "description": "Cluster has no running pods",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-73, 0),
+                "content": {
+                    "overview": {
+                        "targetClusters": [{"clusterUri": f"//container.googleapis.com/projects/123/locations/{self.LOCATION}/clusters/other-c"}],
+                    }
+                },
+            },
+            {
+                "name": self.DISMISSED_REC_NAME,
+                "recommenderSubtype": "WORKLOAD_OVERPROVISIONED",
+                "stateInfo": {"state": "DISMISSED"},
+                "primaryImpact": self._cost_projection(-10, 0),
+            },
+            {
+                "name": self.SECURITY_REC_NAME,
+                "recommenderSubtype": "SECURITY_FINDING",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": {"category": "SECURITY"},
+            },
+        ]
+        disk_recs = [
+            {
+                "name": self.DISK_REC_NAME,
+                "recommenderSubtype": "SNAPSHOT_AND_DELETE_DISK",
+                "description": "Idle persistent disk",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-8, -500000000),
+                "content": {
+                    "overview": {
+                        "location": self.LOCATION,
+                        "resourceName": "orphan-disk",
+                        "resource": f"//compute.googleapis.com/projects/{self.PROJECT}/zones/{self.LOCATION}/disks/orphan-disk",
+                    }
+                },
+            }
+        ]
+        addr_recs = [
+            {
+                "name": self.ADDR_REC_NAME,
+                "recommenderSubtype": "DELETE_ADDRESS",
+                "description": "Idle static IP",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-7, -200000000),
+                "content": {
+                    "overview": {
+                        "location": "us-central1",
+                        "resourceName": "orphan-ip",
+                        "resource": f"//compute.googleapis.com/projects/{self.PROJECT}/regions/us-central1/addresses/orphan-ip",
+                    }
+                },
+            }
+        ]
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            rec_id = argv[argv.index("--recommender") + 1]
+            if rec_id == fw.RECOMMENDER_GKE_DIAGNOSIS:
+                return run_of(0, json.dumps(gke_recs))
+            if rec_id == fw.RECOMMENDER_COMPUTE_DISK_IDLE:
+                return run_of(0, json.dumps(disk_recs))
+            if rec_id == fw.RECOMMENDER_COMPUTE_ADDRESS_IDLE:
+                return run_of(0, json.dumps(addr_recs))
+            return run_of(0, "[]")
+
+        uncovered = fw.enrich_manifest_with_recommender(
+            [cluster_entry_1, cluster_entry_2], [project_entry], run=fake_run
+        )
+        gke_calls = [c for c in calls if fw.RECOMMENDER_GKE_DIAGNOSIS in c]
+        self.assertEqual(len(gke_calls), 1, "two clusters in one (project, location) must issue one cached Recommender call")
+        wl_corr = cluster_entry_1["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]
+        self.assertEqual(wl_corr["recommendation"], self.WORKLOAD_REC_NAME)
+        self.assertEqual(wl_corr["monthly_saving"], "59.43 USD/month")
+        disk_corr = project_entry["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]
+        self.assertEqual(disk_corr["recommendation"], self.DISK_REC_NAME)
+        self.assertEqual(disk_corr["monthly_saving"], "8.50 USD/month")
+        addr_corr = project_entry["candidates"][1][fw.RECOMMENDER_CORROBORATION_KEY]
+        self.assertEqual(addr_corr["recommendation"], self.ADDR_REC_NAME)
+        self.assertEqual(addr_corr["monthly_saving"], "7.20 USD/month")
+        self.assertEqual([u["name"] for u in uncovered], [self.UNCOVERED_REC_NAME])
+        self.assertEqual(uncovered[0]["monthly_saving"], "73.00 USD/month")
+        self.assertEqual(cluster_entry_2["candidates"], [], "uncovered recommendations must not become candidates")
+
+    def test_permission_denied_records_note_not_limitation_and_short_circuits(self):
+        cluster_entry = {
+            "name": f"{self.PROJECT}/{self.LOCATION}/{self.CLUSTER}",
+            "project": self.PROJECT,
+            "location": self.LOCATION,
+            "outcome": "collected",
+            "candidates": [],
+        }
+        project_entry = {
+            "name": f"{fw.PROJECT_TARGET_PREFIX}{self.PROJECT}",
+            "project": self.PROJECT,
+            "location": fw.RECOMMENDER_GLOBAL_LOCATION,
+            "outcome": "collected",
+            "candidates": [{"check": "unattached-disk", "namespace": "", "object": "Disk/us-central1-a:d1", "excerpt": "idle"}],
+        }
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            return run_of(1, "", "Error 403: Permission denied on recommender.containerDiagnosisRecommendations.list")
+
+        uncovered = fw.enrich_manifest_with_recommender([cluster_entry], [project_entry], run=fake_run)
+        self.assertEqual(uncovered, [])
+        self.assertEqual(len(calls), 1, "project-level 403 must short-circuit remaining recommenders")
+        self.assertEqual(project_entry["outcome"], "collected")
+        self.assertNotIn("limitations", project_entry)
+        self.assertIn("roles/recommender.viewer", project_entry[fw.RECOMMENDER_NOTES_KEY])
+
+    def test_disabled_api_records_note_not_limitation(self):
+        cluster_entry = {
+            "name": f"{self.PROJECT}/{self.LOCATION}/{self.CLUSTER}",
+            "project": self.PROJECT,
+            "location": self.LOCATION,
+            "outcome": "collected",
+            "candidates": [],
+        }
+        uncovered = fw.enrich_manifest_with_recommender(
+            [cluster_entry],
+            [],
+            run=lambda argv, **kwargs: run_of(1, "", "ERROR: SERVICE_DISABLED: Recommender API has not been used in project 123"),
+        )
+        self.assertEqual(uncovered, [])
+        self.assertNotIn("limitations", cluster_entry)
+        self.assertIn("Cloud Recommender API (recommender.googleapis.com) is not enabled", cluster_entry[fw.RECOMMENDER_NOTES_KEY])
+
+    def test_missing_state_fails_closed_and_partial_query_failure_keeps_successful_recommendations(self):
+        self.assertFalse(
+            fw._is_active_cost_recommendation(
+                {"name": self.WORKLOAD_REC_NAME, "primaryImpact": self._cost_projection(-10, 0)},
+                fw.RECOMMENDER_GKE_DIAGNOSIS,
+            )
+        )
+        cluster_entry = {
+            "name": f"{self.PROJECT}/{self.LOCATION}/{self.CLUSTER}",
+            "project": self.PROJECT,
+            "location": self.LOCATION,
+            "outcome": "collected",
+            "candidates": [
+                {"check": "overrequest", "namespace": "payments", "object": "Deployment/checkout", "excerpt": "cpu overrequested"},
+            ],
+        }
+        project_entry = {
+            "name": f"{fw.PROJECT_TARGET_PREFIX}{self.PROJECT}",
+            "project": self.PROJECT,
+            "location": fw.RECOMMENDER_GLOBAL_LOCATION,
+            "outcome": "collected",
+            "candidates": [
+                {"check": "unattached-disk", "namespace": "", "object": "Disk/us-central1-a:orphan-disk", "excerpt": "idle"},
+            ],
+        }
+        gke_recs = [
+            {
+                "name": self.WORKLOAD_REC_NAME,
+                "recommenderSubtype": "WORKLOAD_OVERPROVISIONED",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-10, 0),
+                "content": {
+                    "overview": {
+                        "targetClusters": [{"clusterUri": f"//container.googleapis.com/projects/123/locations/{self.LOCATION}/clusters/{self.CLUSTER}"}],
+                        "targetWorkloads": [{"kubernetesNamespace": "payments", "workloadName": "checkout", "workloadType": "Deployment"}],
+                    }
+                },
+            }
+        ]
+
+        def fake_run(argv, **kwargs):
+            rec_id = argv[argv.index("--recommender") + 1]
+            if rec_id == fw.RECOMMENDER_GKE_DIAGNOSIS:
+                return run_of(0, json.dumps(gke_recs))
+            return run_of(1, "", "ERROR: INTERNAL: transient 500 on projects/my-proj-403/zones/us-central1-a")
+
+        fw.enrich_manifest_with_recommender([cluster_entry], [project_entry], run=fake_run)
+        self.assertEqual(
+            cluster_entry["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]["recommendation"],
+            self.WORKLOAD_REC_NAME,
+        )
+        self.assertIn("transient 500", project_entry[fw.RECOMMENDER_NOTES_KEY])
+        self.assertNotIn("roles/recommender.viewer", project_entry[fw.RECOMMENDER_NOTES_KEY])
+        self.assertNotIn("limitations", project_entry)
+
+    def test_spent_deadline_skips_recommender_calls_with_budget_note(self):
+        cluster_entry = {
+            "name": f"{self.PROJECT}/{self.LOCATION}/{self.CLUSTER}",
+            "project": self.PROJECT,
+            "location": self.LOCATION,
+            "outcome": "collected",
+            "candidates": [],
+        }
+        calls = []
+        uncovered = fw.enrich_manifest_with_recommender(
+            [cluster_entry],
+            [],
+            run=lambda argv, **kwargs: (calls.append(argv), run_of(0, "[]"))[1],
+            deadline=0.0,
+        )
+        self.assertEqual(uncovered, [])
+        self.assertEqual(calls, [])
+        self.assertIn("budget spent", cluster_entry[fw.RECOMMENDER_NOTES_KEY])
+
+    def test_idle_nodepool_matching_enforces_cluster_location_and_zone(self):
+        entry_central = {
+            "name": f"{self.PROJECT}/us-central1-a/app",
+            "project": self.PROJECT,
+            "location": "us-central1-a",
+            "outcome": "collected",
+            "candidates": [{"check": "idle-nodepool", "namespace": "", "object": "NodePool/batch", "excerpt": "idle"}],
+        }
+        entry_east = {
+            "name": f"{self.PROJECT}/us-east1-b/app",
+            "project": self.PROJECT,
+            "location": "us-east1-b",
+            "outcome": "collected",
+            "candidates": [{"check": "idle-nodepool", "namespace": "", "object": "NodePool/batch", "excerpt": "idle"}],
+        }
+        inst_rec_name = "projects/123/locations/us-central1-a/recommenders/google.compute.instance.IdleResourceRecommender/recommendations/inst-1"
+        inst_recs = [
+            {
+                "name": inst_rec_name,
+                "recommenderSubtype": "IDLE_RESOURCE",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-40, 0),
+                "content": {
+                    "overview": {
+                        "resource": "//compute.googleapis.com/projects/acme/zones/us-central1-a/instances/gke-app-batch-1234abcd-ab12",
+                    }
+                },
+            }
+        ]
+
+        def fake_run(argv, **kwargs):
+            rec_id = argv[argv.index("--recommender") + 1]
+            loc = argv[argv.index("--location") + 1]
+            if rec_id == fw.RECOMMENDER_COMPUTE_INSTANCE_IDLE and loc == "us-central1-a":
+                return run_of(0, json.dumps(inst_recs))
+            return run_of(0, "[]")
+
+        fw.enrich_manifest_with_recommender([entry_central, entry_east], [], run=fake_run)
+        self.assertEqual(
+            entry_central["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]["recommendation"],
+            inst_rec_name,
+        )
+        self.assertNotIn(fw.RECOMMENDER_CORROBORATION_KEY, entry_east["candidates"][0])
+
+    def test_performance_upsize_recommendations_are_excluded(self):
+        upsize_machine = {
+            "name": "projects/123/locations/us-central1-a/recommenders/google.compute.instance.MachineTypeRecommender/recommendations/up-1",
+            "recommenderSubtype": "CHANGE_MACHINE_TYPE",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": {
+                "category": "PERFORMANCE",
+                "costProjection": {"cost": {"currencyCode": "USD", "units": "25", "nanos": 0}, "duration": "2592000s"},
+            },
+        }
+        upsize_workload = {
+            "name": "projects/123/locations/us-central1/recommenders/google.container.DiagnosisRecommender/recommendations/up-2",
+            "recommenderSubtype": "WORKLOAD_RIGHTSIZING",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": {"category": "PERFORMANCE"},
+        }
+        positive_cost_only = {
+            "name": "projects/123/locations/us-central1/recommenders/google.container.DiagnosisRecommender/recommendations/up-3",
+            "recommenderSubtype": "WORKLOAD_RIGHTSIZING",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": {
+                "category": "COST",
+                "costProjection": {"cost": {"currencyCode": "USD", "units": "10", "nanos": 0}, "duration": "2592000s"},
+            },
+        }
+        self.assertFalse(fw._is_active_cost_recommendation(upsize_machine, fw.RECOMMENDER_COMPUTE_MACHINE_TYPE))
+        self.assertFalse(fw._is_active_cost_recommendation(upsize_workload, fw.RECOMMENDER_GKE_DIAGNOSIS))
+        self.assertFalse(fw._is_active_cost_recommendation(positive_cost_only, fw.RECOMMENDER_GKE_DIAGNOSIS))
+
+    def test_malformed_payload_and_project_exception_are_isolated(self):
+        good_entry = {
+            "name": "good/us-central1/c1",
+            "project": "good",
+            "location": "us-central1",
+            "outcome": "collected",
+            "candidates": [],
+        }
+        bad_entry = {
+            "name": "bad/us-central1/c2",
+            "project": "bad",
+            "location": "us-central1",
+            "outcome": "collected",
+            "candidates": [],
+        }
+        malformed_and_valid = [
+            {"name": "projects/good/locations/us-central1/recommenders/google.container.DiagnosisRecommender/recommendations/bad-shape", "stateInfo": "ACTIVE", "primaryImpact": [], "content": []},
+            {
+                "name": "projects/good/locations/us-central1/recommenders/google.container.DiagnosisRecommender/recommendations/valid-sts",
+                "recommenderSubtype": "WORKLOAD_OVERPROVISIONED",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-15, 0),
+                "content": {
+                    "overview": {
+                        "targetWorkloads": [{"kubernetesNamespace": "db", "workloadType": "statefulset", "workloadName": "pg"}]
+                    }
+                },
+            },
+        ]
+
+        def fake_run(argv, **kwargs):
+            proj = argv[argv.index("--project") + 1]
+            if proj == "bad":
+                raise RuntimeError("boom in bad project")
+            return run_of(0, json.dumps(malformed_and_valid))
+
+        uncovered = fw.enrich_manifest_with_recommender([good_entry, bad_entry], [], run=fake_run, max_workers=2)
+        self.assertEqual(len(uncovered), 1)
+        self.assertEqual(uncovered[0]["target"], "StatefulSet/db/pg")
+        self.assertIn("RuntimeError: boom in bad project", bad_entry[fw.RECOMMENDER_NOTES_KEY])
+        self.assertNotIn("limitations", bad_entry)
+
+    def test_partial_permission_denied_preserves_earlier_recommender_results(self):
+        cluster_entry = {
+            "name": f"{self.PROJECT}/{self.LOCATION}/{self.CLUSTER}",
+            "project": self.PROJECT,
+            "location": self.LOCATION,
+            "outcome": "collected",
+            "candidates": [{"check": "overrequest", "namespace": "prod", "object": "Deployment/web", "excerpt": "2x"}],
+        }
+        project_entry = {
+            "name": f"project/{self.PROJECT}",
+            "project": self.PROJECT,
+            "location": "global",
+            "outcome": "collected",
+            "candidates": [{"check": "unattached-disk", "namespace": "", "object": "Disk/us-central1-a:orphan-1", "excerpt": "idle"}],
+        }
+        gke_recs = [
+            {
+                "name": self.WORKLOAD_REC_NAME,
+                "recommenderSubtype": "WORKLOAD_OVERPROVISIONED",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-20, 0),
+                "content": {
+                    "overview": {
+                        "targetClusters": [{"clusterUri": f"//container.googleapis.com/projects/123/locations/{self.LOCATION}/clusters/{self.CLUSTER}"}],
+                        "targetWorkloads": [{"kubernetesNamespace": "prod", "workloadType": "Deployment", "workloadName": "web"}],
+                    }
+                },
+            }
+        ]
+
+        def fake_run(argv, **kwargs):
+            rec_id = argv[argv.index("--recommender") + 1]
+            if rec_id == fw.RECOMMENDER_GKE_DIAGNOSIS:
+                return run_of(0, json.dumps(gke_recs))
+            return run_of(1, "", "ERROR: PERMISSION_DENIED: recommender.computeDiskIdleResourceRecommendations.list")
+
+        fw.enrich_manifest_with_recommender([cluster_entry], [project_entry], run=fake_run)
+        self.assertEqual(
+            cluster_entry["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]["recommendation"],
+            self.WORKLOAD_REC_NAME,
+        )
+        self.assertIn("permission denied", project_entry[fw.RECOMMENDER_NOTES_KEY])
+
+    def test_regional_cluster_idle_nodepool_queries_node_zones(self):
+        reg_entry = {
+            "name": f"{self.PROJECT}/us-central1/reg-app",
+            "project": self.PROJECT,
+            "location": "us-central1",
+            "outcome": "collected",
+            "candidates": [{"check": "idle-nodepool", "namespace": "", "object": "NodePool/batch", "excerpt": "idle"}],
+        }
+        inst_rec_name = "projects/123/locations/us-central1-b/recommenders/google.compute.instance.IdleResourceRecommender/recommendations/inst-reg"
+        inst_recs = [
+            {
+                "name": inst_rec_name,
+                "recommenderSubtype": "IDLE_RESOURCE",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-55, 0),
+                "content": {
+                    "overview": {
+                        "resource": "//compute.googleapis.com/projects/acme/zones/us-central1-b/instances/gke-reg-app-batch-1234abcd-ab12",
+                    }
+                },
+            }
+        ]
+        seen_timeouts = []
+
+        def fake_run(argv, **kwargs):
+            if "timeout" in kwargs:
+                seen_timeouts.append(kwargs["timeout"])
+            rec_id = argv[argv.index("--recommender") + 1]
+            loc = argv[argv.index("--location") + 1]
+            if rec_id == fw.RECOMMENDER_COMPUTE_INSTANCE_IDLE and loc == "us-central1-b":
+                return run_of(0, json.dumps(inst_recs))
+            return run_of(0, "[]")
+
+        fw.enrich_manifest_with_recommender(
+            [reg_entry],
+            [],
+            run=fake_run,
+            deadline=fw.time.monotonic() + 25,
+            cluster_zones={reg_entry["name"]: ["us-central1-b"]},
+        )
+        self.assertEqual(
+            reg_entry["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]["recommendation"],
+            inst_rec_name,
+        )
+        self.assertTrue(seen_timeouts)
+        self.assertTrue(all(1 <= t <= 25 for t in seen_timeouts))
+
+    def test_nodepool_instance_match_rejects_sibling_pool_prefix_collision(self):
+        entry = {
+            "name": f"{self.PROJECT}/us-central1-a/app",
+            "project": self.PROJECT,
+            "location": "us-central1-a",
+            "outcome": "collected",
+            "candidates": [{"check": "idle-nodepool", "namespace": "", "object": "NodePool/batch", "excerpt": "idle"}],
+        }
+        sibling_rec_name = "projects/123/locations/us-central1-a/recommenders/google.compute.instance.IdleResourceRecommender/recommendations/inst-sibling"
+        sibling_rec = {
+            "name": sibling_rec_name,
+            "recommenderSubtype": "IDLE_RESOURCE",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-90, 0),
+            "content": {
+                "overview": {
+                    "resource": "//compute.googleapis.com/projects/acme/zones/us-central1-a/instances/gke-app-batch-gpu-1234abcd-ab12",
+                }
+            },
+        }
+
+        def fake_run(argv, **kwargs):
+            rec_id = argv[argv.index("--recommender") + 1]
+            loc = argv[argv.index("--location") + 1]
+            if rec_id == fw.RECOMMENDER_COMPUTE_INSTANCE_IDLE and loc == "us-central1-a":
+                return run_of(0, json.dumps([sibling_rec]))
+            return run_of(0, "[]")
+
+        uncovered = fw.enrich_manifest_with_recommender([entry], [], run=fake_run)
+        self.assertNotIn(fw.RECOMMENDER_CORROBORATION_KEY, entry["candidates"][0])
+        self.assertEqual([u["name"] for u in uncovered], [sibling_rec_name])
+
+    def test_collect_fleet_populates_cluster_zones_from_listed_node_pools(self):
+        inst_rec_name = "projects/123/locations/us-central1-b/recommenders/google.compute.instance.IdleResourceRecommender/recommendations/inst-reg-cf"
+        inst_rec = {
+            "name": inst_rec_name,
+            "recommenderSubtype": "IDLE_RESOURCE",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-65, 0),
+            "content": {
+                "overview": {
+                    "resource": "//compute.googleapis.com/projects/acme/zones/us-central1-b/instances/gke-reg-app-batch-1234abcd-ab12",
+                }
+            },
+        }
+        clusters_payload = [
+            {
+                "name": "reg-app",
+                "location": "us-central1",
+                "status": "RUNNING",
+                "autopilot": {"enabled": False},
+                "createTime": "2026-01-01T00:00:00Z",
+                "nodePools": [
+                    {
+                        "name": "batch",
+                        "locations": ["us-central1-a", "us-central1-b"],
+                        "initialNodeCount": 1,
+                        "status": "RUNNING",
+                    }
+                ],
+            }
+        ]
+        seen_instance_zones = []
+
+        def fake_run(argv, **kwargs):
+            if argv[:4] == ["gcloud", "container", "clusters", "list"]:
+                return run_of(0, json.dumps(clusters_payload))
+            if argv[:3] == ["gcloud", "recommender", "recommendations"]:
+                rec_id = argv[argv.index("--recommender") + 1]
+                loc = argv[argv.index("--location") + 1]
+                if rec_id == fw.RECOMMENDER_COMPUTE_INSTANCE_IDLE:
+                    seen_instance_zones.append(loc)
+                    if loc == "us-central1-b":
+                        return run_of(0, json.dumps([inst_rec]))
+                return run_of(0, "[]")
+            return run_of(0, "[]")
+
+        reg_entry = {
+            "name": "acme/us-central1/reg-app",
+            "project": "acme",
+            "location": "us-central1",
+            "outcome": "collected",
+            "commands": [],
+            "candidates": [{"check": "idle-nodepool", "namespace": "", "object": "NodePool/batch", "excerpt": "idle"}],
+        }
+        proj_entry = {
+            "name": "project/acme",
+            "project": "acme",
+            "location": "project",
+            "outcome": "collected",
+            "commands": [],
+            "candidates": [],
+        }
+
+        with (
+            patch.object(fw, "collect_cluster", return_value=(reg_entry, fw.empty_fleet_facts())),
+            patch.object(fw, "collect_project_compute", return_value=proj_entry),
+        ):
+            manifest = fw.collect_fleet("acme", run=fake_run, session=FakeSession(**NO_USAGE), now=NOW)
+
+        self.assertEqual(sorted(seen_instance_zones), ["us-central1-a", "us-central1-b"])
+        cluster_out = next(c for c in manifest["clusters"] if c["name"] == "acme/us-central1/reg-app")
+        self.assertEqual(
+            cluster_out["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]["recommendation"],
+            inst_rec_name,
+        )
+
+    def test_rolled_up_idle_address_queries_member_locations_and_attaches_corroboration(self):
+        addresses = [
+            {
+                "name": f"idle-us-{i}",
+                "address": f"34.1.0.{i + 1}",
+                "addressType": "EXTERNAL",
+                "status": "RESERVED",
+                "creationTimestamp": "2026-01-01T00:00:00Z",
+                "region": "https://www.googleapis.com/compute/v1/projects/acme/regions/us-central1",
+            }
+            for i in range(6)
+        ] + [
+            {
+                "name": f"idle-eu-{i}",
+                "address": f"35.2.0.{i + 1}",
+                "addressType": "EXTERNAL",
+                "status": "RESERVED",
+                "creationTimestamp": "2026-01-01T00:00:00Z",
+                "region": "https://www.googleapis.com/compute/v1/projects/acme/regions/europe-west1",
+            }
+            for i in range(4)
+        ]
+        hits = fw.check_idle_address(addresses, set(), project=self.PROJECT, now=NOW)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["object"], f"Project/{self.PROJECT}")
+        cand = fw._emit("idle-address", hits[0])
+        proj_entry = {
+            "name": f"project/{self.PROJECT}",
+            "project": self.PROJECT,
+            "location": "global",
+            "outcome": "collected",
+            "candidates": [cand],
+        }
+        us_rec = {
+            "name": "projects/123/locations/us-central1/recommenders/google.compute.address.IdleResourceRecommender/recommendations/addr-us-0",
+            "recommenderSubtype": "IDLE_RESOURCE",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-7, 300_000_000),
+            "content": {
+                "overview": {
+                    "resource": "//compute.googleapis.com/projects/acme/regions/us-central1/addresses/idle-us-0",
+                }
+            },
+        }
+        eu_rec = {
+            "name": "projects/123/locations/europe-west1/recommenders/google.compute.address.IdleResourceRecommender/recommendations/addr-eu-1",
+            "recommenderSubtype": "IDLE_RESOURCE",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-7, 300_000_000),
+            "content": {
+                "overview": {
+                    "resource": "//compute.googleapis.com/projects/acme/regions/europe-west1/addresses/idle-eu-1",
+                }
+            },
+        }
+        other_rec = {
+            "name": "projects/123/locations/us-central1/recommenders/google.compute.address.IdleResourceRecommender/recommendations/addr-other",
+            "recommenderSubtype": "IDLE_RESOURCE",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-7, 300_000_000),
+            "content": {
+                "overview": {
+                    "resource": "//compute.googleapis.com/projects/acme/regions/us-central1/addresses/not-in-rollup",
+                }
+            },
+        }
+        queried_locations = []
+
+        def fake_run(argv, **kwargs):
+            rec_id = argv[argv.index("--recommender") + 1]
+            loc = argv[argv.index("--location") + 1]
+            self.assertEqual(rec_id, fw.RECOMMENDER_COMPUTE_ADDRESS_IDLE)
+            queried_locations.append(loc)
+            if loc == "us-central1":
+                return run_of(0, json.dumps([us_rec, other_rec]))
+            if loc == "europe-west1":
+                return run_of(0, json.dumps([eu_rec]))
+            return run_of(0, "[]")
+
+        uncovered = fw.enrich_manifest_with_recommender([], [proj_entry], run=fake_run)
+        self.assertEqual(sorted(queried_locations), ["europe-west1", "us-central1"])
+        corr = proj_entry["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]
+        self.assertIsInstance(corr, list)
+        self.assertEqual(sorted(c["recommendation"] for c in corr), [eu_rec["name"], us_rec["name"]])
+        self.assertEqual([u["name"] for u in uncovered], [other_rec["name"]])
+        self.assertNotIn(fw.ROLLUP_ADDRESS_MEMBERS_KEY, proj_entry["candidates"][0])
+
+    def test_generated_family_overrequest_attaches_corroboration_and_omits_from_uncovered(self):
+        """Generated-name Deployment families match GKE Recommender targets on concrete member names."""
+        member_a = "calibration-12345678-1234-1234-1234-123456789abc"
+        member_b = "calibration-abcdef01-2345-6789-abcd-ef0123456789"
+        old = "2026-01-01T00:00:00Z"
+        deployments = [
+            {"metadata": {"namespace": "ml", "name": member, "creationTimestamp": old}}
+            for member in (member_a, member_b)
+        ]
+        pods = [
+            {
+                "metadata": {
+                    "namespace": "ml",
+                    "name": f"{member}-5b9d8c7f6-abcde",
+                    "labels": {"pod-template-hash": "5b9d8c7f6"},
+                    "ownerReferences": [{"kind": "ReplicaSet", "name": f"{member}-5b9d8c7f6"}],
+                },
+                "spec": {
+                    "containers": [
+                        {
+                            "name": "app",
+                            "resources": {
+                                "requests": {"cpu": "1000m", "memory": "1Gi"},
+                                "limits": {"cpu": "2000m", "memory": "2Gi"},
+                            },
+                        }
+                    ]
+                },
+                "status": {"phase": "Running", "startTime": old},
+            }
+            for member in (member_a, member_b)
+        ]
+        context = {
+            "pods": pods,
+            "deployments": deployments,
+            "statefulsets": [],
+            "replicasets": [],
+            "hpas": [],
+            "limitranges": [],
+        }
+        usage_peaks = {("ml", p["metadata"]["name"]): (0.05, 64.0) for p in pods}
+        hits = fw.check_overrequest(context, usage_peaks, now=NOW, autopilot=False)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["object"], "Deployment/calibration")
+        self.assertEqual(hits[0][fw.ROLLUP_FAMILY_MEMBERS_KEY], [member_a, member_b])
+
+        cand = fw._emit("overrequest", hits[0])
+        self.assertEqual(cand[fw.ROLLUP_FAMILY_MEMBERS_KEY], [member_a, member_b])
+        cluster_entry = {
+            "name": "acme/c1",
+            "project": "acme",
+            "location": "us-central1",
+            "outcome": "collected",
+            "candidates": [cand],
+        }
+        member_rec = {
+            "name": "projects/123/locations/us-central1/recommenders/google.container.DiagnosisRecommender/recommendations/fam-a",
+            "recommenderSubtype": "RIGHTSIZE_WORKLOAD",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-18, 500_000_000),
+            "content": {
+                "overview": {
+                    "targetClusters": [
+                        {"clusterUri": "//container.googleapis.com/projects/123/locations/us-central1/clusters/c1"}
+                    ],
+                    "targetWorkloads": [
+                        {
+                            "kubernetesNamespace": "ml",
+                            "workloadType": "Deployment",
+                            "workloadName": member_a,
+                        }
+                    ],
+                }
+            },
+        }
+        other_rec = {
+            "name": "projects/123/locations/us-central1/recommenders/google.container.DiagnosisRecommender/recommendations/other-dep",
+            "recommenderSubtype": "RIGHTSIZE_WORKLOAD",
+            "stateInfo": {"state": "ACTIVE"},
+            "primaryImpact": self._cost_projection(-9, 0),
+            "content": {
+                "overview": {
+                    "targetClusters": [
+                        {"clusterUri": "//container.googleapis.com/projects/123/locations/us-central1/clusters/c1"}
+                    ],
+                    "targetWorkloads": [
+                        {
+                            "kubernetesNamespace": "ml",
+                            "workloadType": "Deployment",
+                            "workloadName": "unrelated-app",
+                        }
+                    ],
+                }
+            },
+        }
+
+        def fake_run(argv, **kwargs):
+            return run_of(0, json.dumps([member_rec, other_rec]))
+
+        uncovered = fw.enrich_manifest_with_recommender([cluster_entry], [], run=fake_run)
+        corr = cluster_entry["candidates"][0][fw.RECOMMENDER_CORROBORATION_KEY]
+        self.assertEqual(corr["recommendation"], member_rec["name"])
+        self.assertEqual([u["name"] for u in uncovered], [other_rec["name"]])
+        self.assertNotIn(fw.ROLLUP_FAMILY_MEMBERS_KEY, cluster_entry["candidates"][0])
+
+    def test_k8s_plural_uris_for_jobs_cronjobs_and_pods_corroborate_label_and_deduplicate(self):
+        """`jobs`, `cronjobs`, and `pods` targetResources URIs normalize to singular kinds."""
+        base_cluster = "//container.googleapis.com/projects/123/locations/us-central1/clusters/c1"
+        cases = [
+            ("batch", "jobs", "Job", "nightly-etl"),
+            ("batch", "cronjobs", "CronJob", "hourly-sync"),
+            ("core", "pods", "Pod", "standalone-worker"),
+        ]
+        # 1. Corroboration matching via targetResources URI (without targetWorkloads).
+        for group, plural, kind, name in cases:
+            uri = f"{base_cluster}/k8s/namespaces/prod/{group}/{plural}/{name}"
+            rec = {
+                "name": f"projects/123/locations/us-central1/recommenders/google.container.DiagnosisRecommender/recommendations/rec-{plural}",
+                "recommenderSubtype": "WORKLOAD_RIGHTSIZING",
+                "stateInfo": {"state": "ACTIVE"},
+                "primaryImpact": self._cost_projection(-11, 0),
+                "targetResources": [uri],
+                "content": {
+                    "overview": {
+                        "targetClusters": [{"clusterUri": base_cluster}],
+                    },
+                },
+            }
+            cluster_entry = {
+                "name": "acme/c1",
+                "project": "acme",
+                "location": "us-central1",
+                "outcome": "collected",
+                "candidates": [
+                    {
+                        "check": "overrequest",
+                        "namespace": "prod",
+                        "object": f"{kind}/{name}",
+                        "summary": f"{kind}/{name} over-requested",
+                    }
+                ],
+            }
+            uncovered = fw.enrich_manifest_with_recommender(
+                [cluster_entry], [], run=lambda argv, r=rec, **kw: run_of(0, json.dumps([r]))
+            )
+            corr = cluster_entry["candidates"][0].get(fw.RECOMMENDER_CORROBORATION_KEY)
+            self.assertIsNotNone(corr, f"{plural} URI failed to corroborate {kind}/{name}")
+            self.assertEqual(corr["recommendation"], rec["name"])
+            self.assertEqual(uncovered, [])
+
+            # 2. Uncovered target labels use singular CamelCase kinds.
+            empty_cluster = {
+                "name": "acme/c1",
+                "project": "acme",
+                "location": "us-central1",
+                "outcome": "collected",
+                "candidates": [],
+            }
+            uncovered_only = fw.enrich_manifest_with_recommender(
+                [empty_cluster], [], run=lambda argv, r=rec, **kw: run_of(0, json.dumps([r]))
+            )
+            self.assertEqual(len(uncovered_only), 1)
+            self.assertEqual(uncovered_only[0]["target"], f"{kind}/prod/{name}")
+
+        # 3. Recommendation with both targetWorkloads and plural URI deduplicates to one tuple.
+        for group, plural, kind, name in cases:
+            uri = f"{base_cluster}/k8s/namespaces/prod/{group}/{plural}/{name}"
+            both_rec = {
+                "targetResources": [uri],
+                "content": {
+                    "overview": {
+                        "targetWorkloads": [
+                            {
+                                "kubernetesNamespace": "prod",
+                                "workloadType": kind,
+                                "workloadName": name,
+                            }
+                        ]
+                    },
+                },
+            }
+            self.assertEqual(fw._rec_workloads(both_rec), {("prod", kind.lower(), name)})
+
 
 if __name__ == "__main__":
     unittest.main()

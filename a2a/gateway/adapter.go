@@ -34,6 +34,13 @@ type InboundMessage struct {
 	// correlationId in the ingress log so the audit chain runs chat message ->
 	// correlationId -> every hop -> change.
 	MessageID string
+	// SubmissionKey, set by the A2A door on a send that names a messageId,
+	// is a hash of the caller, that id and the text (a2aSubmissionKey). The gateway
+	// stamps it on the task the turn starts (TaskRef.SubmissionKey) and
+	// answers a repeat of it on the conversation with that task instead of
+	// starting another (matchSubmission): the dedupe a gateway handover
+	// doesn't forget.
+	SubmissionKey string
 	// Text is the message content.
 	Text string
 	// Quoted is the turn's text when it reaches an agent: the member's words
@@ -318,8 +325,8 @@ type LineAnswerer interface {
 // WholeLineAnswerer is a LineAnswerer that takes a completed task's whole
 // answer on the task's live message when it fits one piece (PieceSizer):
 // the line becomes the answer, in place of a post under a bare mark. Teams
-// implements it: it draws no reaction, so without it every direct answer
-// sits under a card holding ✅ alone. An answer past the piece size posts
+// implements it: without it every direct answer sits under a card holding
+// ✅ alone. An answer past the piece size posts
 // as on any backend, and the line ends as lineDoneMark. An edit raises no
 // notification where a post does; a backend takes that trade knowingly.
 type WholeLineAnswerer interface {
@@ -362,6 +369,11 @@ type OutMessage struct {
 	// feedback, feedback.go). A backend that draws rating controls draws
 	// them on this message; every other backend ignores it.
 	Feedback string
+	// AnswerTo, when set, is the chain root a completed task's answer is the
+	// final answer of (SessionRecord.answerTarget, feedbackTarget's rule
+	// whatever the install's feedback). Only the inject door reads it, to tag
+	// the chat entry it records (InjectEntry.AnswerTo).
+	AnswerTo string
 	// Stop, when set, is the id of the running task whose live message
 	// this is: the status line the gateway posts for a task and edits as
 	// it moves (relay.go). A backend that draws a Stop control draws it on
@@ -383,7 +395,9 @@ type OutMessage struct {
 // ErrTextOnly is a backend's answer to a message value with a chat message
 // when it renders none: Discord, the inject door, the console and the A2A
 // door. The gateway posts the text instead, so every one of them posts
-// exactly what it posted before chat messages existed. Slack, Google Chat
+// exactly what it posted before chat messages existed (the inject door also
+// records the declined chat message as a transcript entry, InjectEntryChat,
+// ahead of the text). Slack, Google Chat
 // and Teams render one (slack_chat.go, gchat_chat.go, teams_chat.go); Teams
 // with its cards turned off answers as these do.
 var ErrTextOnly = errors.New("this backend posts text only")
@@ -614,6 +628,47 @@ type ProbeSink interface {
 	SetProbe(ConversationProbe)
 }
 
+// TaskLocator answers which door conversation's record lists a task, or ""
+// when none does (Registry.LocateDoorTask). It says where a task is, not
+// whose: the door checks the conversation is its caller's before it reads
+// the task. It may delete an index entry it finds leading nowhere, so only
+// the active gateway hands it out.
+type TaskLocator func(ctx context.Context, taskID string) (string, error)
+
+// SubmissionObserver is the optional extension a door implements to be told
+// that a turn repeats a submission the conversation's record already holds
+// (InboundMessage.SubmissionKey): the turn started nothing, and taskID is the
+// task the first attempt started. ctx is the turn's. It reports whether it
+// answered the turn with that task; false sends the turn on as a new one.
+type SubmissionObserver interface {
+	SubmissionMatched(ctx context.Context, conversation, taskID string) bool
+}
+
+// TaskLocatorSink is the optional extension a door implements to find a
+// task it didn't see start, as after a gateway handover (#7454).
+type TaskLocatorSink interface {
+	SetTaskLocator(TaskLocator)
+}
+
+// ConversationTasks answers which tasks a door conversation's record holds
+// that a door may answer for: its chain roots (doorVisible), oldest first.
+// Nothing when there is no record, or when conversation is not a door
+// session's key, so a door can't read a chat conversation's tasks through
+// it. A PURE READ, one KV get: it takes no session lock and writes nothing.
+//
+// It is how a door rebuilds a conversation it didn't hold, as after a
+// gateway handover (#7456): the inject door's conversation key is the
+// session key, so it needs the record's task list, not a task's location
+// (TaskLocator).
+type ConversationTasks func(ctx context.Context, conversation string) ([]string, error)
+
+// ConversationTasksSink is the optional extension a door implements to
+// receive the gateway's ConversationTasks. Wired in New the way
+// TaskLocatorSink is.
+type ConversationTasksSink interface {
+	SetConversationTasks(ConversationTasks)
+}
+
 // SessionLookup answers whether the gateway has started a task in a
 // conversation and the session is not idle past the idle TTL, and, with a
 // true, the moment that answer stops being trustworthy. A running task
@@ -716,6 +771,13 @@ type ConversationState struct {
 	SubmittedAt time.Time
 	Age         time.Duration
 	Detached    bool
+	// Canceled is the record's word that the gateway canceled TaskID
+	// (TaskRef.Canceled), active or not: the relay mutes such a task's end
+	// and reports it canceled, whatever its stream says. StatusMsgID is the
+	// active task's rolling line, the message id the relay edits; "" when
+	// TaskID isn't the active task.
+	Canceled    bool
+	StatusMsgID string
 	// ExecutorState is the state the task's stream shows -- "" when the
 	// stream has no events for it at all (no executor has touched it),
 	// otherwise the latest status event's state, which for a stream that
@@ -740,6 +802,12 @@ type ConversationState struct {
 	TerminalSource TerminalSource
 	Result         string
 	Reason         string
+	// CardStopText and CardStop are a final task's card-stop result, read
+	// off its result artifact as the relay's observeCardStop reads it: the
+	// gateway's text for it and the cardStop part. A door shows them as a
+	// canceled task's one artifact. Empty when the result carries none.
+	CardStopText string
+	CardStop     *lib.Part
 	// Activity is the task's tool-call trace as the stream holds it: the
 	// data part of every part of the activity artifact, in arrival order
 	// (stream order for an executor that appends to one artifact id),
@@ -782,6 +850,16 @@ type ConversationState struct {
 	// nil when the task is unknown. Read from the record, and carried only
 	// by the inject door's read route, like ChildAddressees.
 	ChildCount *int
+	// Route is the install's front door, RouteSession or "platform"
+	// (Config.DefaultAddressee), and SessionPod the session pod that ran
+	// TaskID: the record's pod when TaskID was published to it, "" when it
+	// ran on none (the platform, or an earlier pod), nil when the task is
+	// unknown (turnSessionPod). A warm-pool pod carries no session-key
+	// annotation, so this is how a caller names the pod that ran a turn
+	// (#7653). Carried only by the inject door's read route, like
+	// ChildAddressees: no other door or route reports a pod name.
+	Route      string
+	SessionPod *string
 }
 
 // chainUsageKey marks a probe's context as asking for

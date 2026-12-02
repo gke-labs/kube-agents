@@ -1,6 +1,7 @@
 package lib
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -572,6 +573,90 @@ func DelegateTargetsOf(parts []Part) (DelegateTargets, bool, error) {
 	return *found, true, nil
 }
 
+// SessionTurnCredential is the sessionTurnCredential data part: the
+// credential-proxy credential the gateway mints for one session turn, on the
+// turn's own submission rather than the pod, since one session pod can serve
+// several people in a thread. The session worker writes Token to its
+// CREDENTIAL_PROXY_TASK_TOKEN_FILE for that turn only and removes it when the
+// turn ends; a turn without the part runs with no file. The worker never
+// reads the claims: the broker verifies whatever is sent.
+type SessionTurnCredential struct {
+	Token string `json:"token"`
+}
+
+// SessionTurnCredentialMaxBytes bounds the token: the broker's own ceiling on
+// a task credential (task_credential.MAX_TOKEN_BYTES).
+const SessionTurnCredentialMaxBytes = 8192
+
+const sessionTurnCredentialKey = "sessionTurnCredential"
+
+// sessionTurnCredentialShape is one compact JWS: three non-empty base64url
+// segments, nothing else.
+var sessionTurnCredentialShape = regexp.MustCompile(`\A[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\z`)
+
+func validateSessionTurnCredential(c SessionTurnCredential) error {
+	if len(c.Token) > SessionTurnCredentialMaxBytes {
+		return fmt.Errorf("session turn credential: %d bytes, at most %d", len(c.Token), SessionTurnCredentialMaxBytes)
+	}
+	if !sessionTurnCredentialShape.MatchString(c.Token) {
+		return errors.New("session turn credential: the token is not one compact JWT")
+	}
+	return nil
+}
+
+// SessionTurnCredentialPart is c as a data part, refused when the token is
+// empty, past SessionTurnCredentialMaxBytes, or not one compact JWT.
+func SessionTurnCredentialPart(c SessionTurnCredential) (Part, error) {
+	if err := validateSessionTurnCredential(c); err != nil {
+		return Part{}, err
+	}
+	data, err := json.Marshal(map[string]SessionTurnCredential{sessionTurnCredentialKey: c})
+	if err != nil {
+		return Part{}, err
+	}
+	return Part{Kind: "data", Data: data}, nil
+}
+
+// SessionTurnCredentialOf finds the sessionTurnCredential part among parts.
+// It decodes strictly: the part's object carries only the key, the
+// credential only its token, with no unknown field or trailing data, and the
+// token holds to SessionTurnCredentialPart's bounds. A part that doesn't, or
+// a second one, is an error (found true), and the reader treats the turn as
+// carrying no credential.
+func SessionTurnCredentialOf(parts []Part) (SessionTurnCredential, bool, error) {
+	var found *SessionTurnCredential
+	for _, p := range parts {
+		raw, ok := wrappedData(p, sessionTurnCredentialKey)
+		if !ok {
+			continue
+		}
+		if found != nil {
+			return SessionTurnCredential{}, true, errors.New("session turn credential: more than one sessionTurnCredential part")
+		}
+		var wrap map[string]json.RawMessage
+		if err := json.Unmarshal(p.Data, &wrap); err != nil || len(wrap) != 1 {
+			return SessionTurnCredential{}, true, errors.New("session turn credential: the part carries more than the credential")
+		}
+		var c SessionTurnCredential
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&c); err != nil {
+			return SessionTurnCredential{}, true, fmt.Errorf("session turn credential: %w", err)
+		}
+		if dec.More() {
+			return SessionTurnCredential{}, true, errors.New("session turn credential: trailing data")
+		}
+		if err := validateSessionTurnCredential(c); err != nil {
+			return SessionTurnCredential{}, true, err
+		}
+		found = &c
+	}
+	if found == nil {
+		return SessionTurnCredential{}, false, nil
+	}
+	return *found, true, nil
+}
+
 // ScopeClusters is the scopeClusters data part a delegating profile
 // parent's submission carries beside delegateTargets: one bounded page of
 // the install's in-scope clusters, each one a `cluster` child delegation
@@ -944,9 +1029,17 @@ func ChildResultOf(parts []Part) (ChildResult, bool) {
 // so the children of the earlier request are still the task's to wait for.
 // Any other JSON type there, or a round out of bounds, makes the part no
 // refusal at all (DelegationRefusalOf).
+//
+// Busy marks a refusal of a request made, with rounds left, before the
+// current round had settled on the gateway (delegation.busy, #7547): it
+// ends the wait for its Round like any refusal, but the gateway used no
+// round for it, so a parent counting its rounds doesn't count it either, or
+// its next request's round and the gateway's would differ. Omitted when
+// false, so a reader that predates it reads the rest unchanged.
 type DelegationRefusal struct {
 	Text  string `json:"text"`
 	Round int    `json:"round,omitempty"`
+	Busy  bool   `json:"busy,omitempty"`
 }
 
 func validDelegationRefusal(r DelegationRefusal) bool {

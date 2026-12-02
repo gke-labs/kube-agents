@@ -5082,6 +5082,15 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 			// may present it.
 			corev1.EnvVar{Name: "CREDENTIAL_PROXY_SESSION_CALLERS", Value: a2aSessionBrokerCaller(agent)},
 		)
+		// And the session-signing public key the session role's credential
+		// is verified against (platformagent_a2a_sessionsigningkey.go).
+		envVars = append(envVars, credentialProxySessionSigningEnv(profiles.SessionSigningPublic)...)
+		// The session gate holds a session credential to the same lifetime
+		// ceiling as a task credential. The profile env carries it when there
+		// are profile callers; without them, render it here, once.
+		if profiles.SessionSigningPublic != "" && !(profiles.enabled() && profiles.MaxLifetime.Name != "") {
+			envVars = append(envVars, a2aTaskCredentialMaxLifetimeEnv(agent))
+		}
 	}
 	// The MCP server's audience, under its flag on a mode-next install only
 	// (a2aMCPBrokerEnabled), so an install without it confers no mcp role.
@@ -5226,8 +5235,20 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 	// configs (platformagent_pubsub_relay.go). Absent when no plugin configures
 	// a Pub/Sub platform, and the broker refuses every relayed Pub/Sub call.
 	envVars = append(envVars, platformPubsubEnv(pluginPubsubSubscriptions(agent, agentPlugins))...)
+	// The outbound proxy (spec.proxy). With one set, no literal proxy entry
+	// of spec.deployment.env passes, whichever of the six names it has: a
+	// literal HTTP_PROXY beside spec.proxy's HTTPS pair would be a second
+	// proxy, with spec.proxy's NO_PROXY applied to it.
+	envVars = append(envVars, proxyEnv(agent)...)
+	// The proxy's CA bundle (spec.proxy.caBundleRef): the one file that holds
+	// the public roots and the bundle, which an init container writes.
+	envVars = append(envVars, outboundCABrokerEnv(agent)...)
 	if agent.Spec.Deployment != nil {
-		envVars = mergeCredentialProxyEnv(envVars, agent.Spec.Deployment.Env)
+		custom := agent.Spec.Deployment.Env
+		if proxyConfigured(agent) {
+			custom = withoutProxyEnv(custom)
+		}
+		envVars = mergeCredentialProxyEnv(envVars, custom)
 	}
 	return envVars
 }
@@ -5365,6 +5386,12 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// The dispatcher's seed path, which no broker-side container
 		// reads; reserved so a CR can't hand one a seed file of its choosing.
 		a2aTaskSigningSeedFileEnvVar,
+		// The session role's two: one that could set the public keys would
+		// choose whose session credentials the broker trusts, and the
+		// gateway's seed path is reserved for the dispatcher's seed path's
+		// reason.
+		credentialProxySessionSigningKeysEnvVar,
+		a2aSessionSigningSeedFileEnvVar,
 		// One that could set the watcher audience would decide who holds the
 		// watcher role; one that could set the subscription would point the
 		// watcher relay at any subscription the broker's credential can pull;

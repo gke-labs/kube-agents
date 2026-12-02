@@ -201,8 +201,8 @@ const (
 	// by provider: whether every repository answered, the repositories by
 	// connection state, and the seconds since the provider was last attempted.
 	// The value series are absent before the first sweep, on an install with no
-	// managed repository, and once a provider's check is an hour old, where its
-	// age series alone stays. They set the ForgeConnected condition
+	// managed repository, and once the sweep's last report is an hour old, where
+	// the age series alone stay. They set the ForgeConnected condition
 	// (usage_forge_connection.go) and project to no status.usage field.
 	vcsForgeConnectedSeries    = "kubeagents_vcs_forge_connected"
 	vcsForgeRepositoriesSeries = "kubeagents_vcs_forge_repositories"
@@ -390,7 +390,7 @@ var (
 	// has none). The vocabulary lives in four places: the broker's own, the
 	// summary script's BROKER_SUBCOMMANDS (held to the broker's by its
 	// GatewayCopyTest), the A2A gateway's usageSummaryBrokerSubcommands in
-	// a2a/gateway/feedback_summary.go (held to the script's by the same test;
+	// a2a/lib/feedbacksummary/summary.go (held to the script's by the same test;
 	// it is the chat block's audit vocabulary, so a word missing there has a
 	// cluster named after it refuse the block), and this one, which
 	// tests/test_usage_counters_series_names.py holds to the broker's along
@@ -408,7 +408,7 @@ var (
 		"gcloud": {
 			"artifacts", "asset", "auth", "billing", "components", "compute", "config",
 			"container", "iam", "info", "init", "logging", "monitoring", "projects",
-			"resource-manager", "services", "version",
+			"recommender", "resource-manager", "services", "version",
 		},
 		"git": {
 			"add", "am", "apply", "archive", "blame", "branch", "bundle", "cat-file",
@@ -723,8 +723,8 @@ type usageForgeReading struct {
 }
 
 // usageForge is one provider's connection as the broker's readings sweep left
-// it. HasState is false for a provider whose check is over an hour old, for
-// which the body serves the age alone.
+// it. HasState is false once the sweep's last report is over an hour old,
+// when the body serves the age alone.
 type usageForge struct {
 	Provider string
 	// Connected and Repositories are the value series; read only with HasState.
@@ -1133,8 +1133,8 @@ func foldUsageBody(body io.Reader, counters []string, kinds []usageReadingKind) 
 								forge.Repositories[state] = count
 							}
 						}
-						// The age series only names the provider: one whose
-						// check is over an hour old has no other series.
+						// The age series only names the provider: once the sweep's
+						// report is over an hour old it has no other series.
 						continue
 					}
 					if name == kanbanDispatcherFailedTicksSeries {

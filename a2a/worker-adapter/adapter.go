@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/nats-io/nats.go"
@@ -27,6 +28,44 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 	"github.com/gke-labs/kube-agents/a2a/lib/taskguard"
+)
+
+// activityVerbMinBytes, activityVerbMaxBytes and activityWordMaxBytes bound
+// the program and subcommand words extracted into a Bash tool call's activity
+// title (bytes, matching the ASCII-only character checks in lowerVerb and
+// bareWord).
+const (
+	activityVerbMinBytes = 2
+	activityVerbMaxBytes = 20
+	activityWordMaxBytes = 32
+)
+
+// activityFileNameMaxBytes bounds the file name an activity title carries,
+// clip mark included; a longer one is cut on a rune boundary and ends in
+// activityFileNameClipMark. The title is one line in a chat card or console
+// step, and a name that long is a path the model made up, not one a reader
+// needs whole.
+const (
+	activityFileNameMaxBytes = 80
+	activityFileNameClipMark = "…"
+)
+
+var (
+	// activityCallID is the shape of a call id the activity entry carries. The
+	// id is the harness's (ADK's "adk-<uuid>", Claude Code's "toolu_..."), not
+	// the model's, but it rides on a published artifact, so anything outside a
+	// short token alphabet is left off rather than scrubbed: the entry then has
+	// no callId, as from a harness that gives none.
+	activityCallID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+	// simpleAssignment is a leading NAME=value word with nothing a shell would
+	// treat specially in the value.
+	simpleAssignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:@%+,-]*$`)
+
+	// verbCLIs are the programs whose first argument is a verb worth a title
+	// (kubectl get, git status). Any other program's next word could be data, so
+	// its title is the program alone.
+	verbCLIs = map[string]bool{"kubectl": true, "gcloud": true, "git": true, "helm": true, "gh": true, "terraform": true, "docker": true, "kustomize": true}
 )
 
 // Config is the adapter's contract with its pod: everything here arrives as
@@ -133,9 +172,19 @@ type Config struct {
 	// Claude Code, the harness every argv below is built for.
 	Driver Driver
 	// PersonaMCP are the persona's MCP servers, for a harness that takes
-	// them in-process (core-agent): each turn's are built from these (and,
-	// once #6789 lands, the delegate server when the turn may delegate).
+	// them in-process (core-agent): each turn's are built from these, with
+	// DelegateMCP's server after them on a session turn that may delegate.
 	PersonaMCP []persona.MCPServer
+	// DelegateMCP is the delegate server for a harness that takes its MCP
+	// servers in the stdin envelope (core-agent): a turn that may delegate
+	// gets it with that turn's socket and delegateTargets part in its env
+	// (turnDelegateServer), its gate rule (withDelegateGrant) and
+	// DelegateInstructions, all three or none. Nil for any other harness and
+	// for a pod with the tool off.
+	DelegateMCP *persona.MCPServer
+	// DelegateInstructions are the system-prompt lines that tell the model of
+	// the delegate tool, added only on a turn that gets DelegateMCP.
+	DelegateInstructions []string
 	// HarnessCommand is the full argv of the harness. Tests point it at a
 	// stub; the pod default is the native binary with the stream-json flags.
 	HarnessCommand []string
@@ -202,6 +251,16 @@ type Config struct {
 	// it on a session pod turns StopOnWriteRefusal on (applyDefaults). Empty
 	// on a profile pod, whose worker makes its file beside the task token.
 	WriteRefusalDir string
+
+	// TurnCredentialFile is a session pod's per-turn credential file
+	// (CREDENTIAL_PROXY_TASK_TOKEN_FILE, on a tmpfs emptyDir the gateway
+	// mounts). Every turn removes whatever is there first, writes the token
+	// of a turn whose submission carries a sessionTurnCredential part, names
+	// the file in that turn's harness environment only, and removes it when
+	// the turn ends, however it ends (turncredential.go). Empty on a profile
+	// pod, whose worker writes its own task token, and on a session pod
+	// rendered without the mount: the adapter then touches no file.
+	TurnCredentialFile string
 
 	// TaskDeadline bounds the harness wall clock below the pod's own
 	// activeDeadlineSeconds so the failure is ours to report, not the
@@ -493,6 +552,10 @@ type adapter struct {
 	// delegateTargets part (delegateWidthOf); zero or one is the single
 	// shape only.
 	delegateWidth int
+	// delegateRounds is how many delegate calls a profile task may make, as
+	// the gateway advertised it on the submission's delegateTargets part
+	// (delegateRoundsOf); zero or one is one.
+	delegateRounds int
 
 	// dispatched is a task a profile worker took from the dispatcher
 	// (profile.go). The dispatcher checked the grant at admission
@@ -516,6 +579,12 @@ type adapter struct {
 	// model-written text the task publishes (scrub). The adapter is per
 	// task, so the set is too, and finalize clears and closes it.
 	seen answerscrub.Seen
+
+	// childCh carries a dispatched task's child ends from its .in
+	// (handleInMsg) to supervise, which waits on them once the task has
+	// delegated (childwait.go). Nil for every other task, whose .in drops
+	// them as it always has.
+	childCh chan childEnd
 }
 
 // errAbandoned is finalize's answer for an abandoned task: no terminal went
@@ -595,6 +664,9 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 		return Result{}, err
 	}
 	defer closeBus()
+	// A file an earlier process of this pod left goes before anything waits
+	// or runs.
+	removeTurnCredential(cfg.TurnCredentialFile, cfg.Logger)
 	if cfg.Warm {
 		return runWarm(ctx, cfg, b)
 	}
@@ -801,6 +873,9 @@ type turnOutcome struct {
 // own on.
 func (a *adapter) execute(ctx context.Context, origin *lib.Envelope, originSeq uint64, plan turnPlan) turnOutcome {
 	a.costSeen, a.costKnown = plan.costSeen, plan.costKnown
+	// Removed after the run however it ends, a panic included: a later turn
+	// or a wake never sees this one's credential.
+	defer a.beginTurnCredential(origin)()
 	var out turnOutcome
 	if perr := taskguard.Guard(a.log, "task", []any{"task", a.cfg.TaskID}, func() {
 		out = a.run(ctx, origin, originSeq, plan)
@@ -916,6 +991,9 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 	// originSeq+1 means input published before this line still arrives.
 	steerCh := make(chan string, steerQueueDepth)
 	cancelCh := make(chan struct{}, 1)
+	if a.dispatched {
+		a.childCh = make(chan childEnd, childQueueDepth)
+	}
 	stopIn, err := a.consumeIn(ctx, originSeq+1, origin.EnvelopeID, steerCh, cancelCh)
 	if err != nil {
 		state := lib.StateFailed
@@ -976,10 +1054,22 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 
 	// A harness that takes its MCP servers in-process gets this turn's in its
 	// envelope, built from source here each turn so nothing an earlier turn
-	// added carries over. The delegate server joins later (#6789); nil now.
-	// The turn's driver stays local: a reused pod's next turn, or a wake,
-	// starts again from the pod's.
-	drv = turnDriver(drv, cfg.PersonaMCP, nil)
+	// added carries over: the persona's, then, on a turn that may delegate,
+	// the delegate server at this turn's socket with its targets, with its
+	// gate rule and the instruction that names the tool, all three together
+	// (a wake, or a pod with the tool off, gets none). The turn's driver
+	// stays local: a reused pod's next turn, or a wake, starts again from the
+	// pod's.
+	ds := turnDelegateServer(cfg.DelegateMCP, delegate, socket, origin)
+	drv = turnDriver(drv, cfg.PersonaMCP, ds)
+	if ds != nil {
+		if drv, err = withDelegateGrant(drv, ds); err != nil {
+			state := lib.StateFailed
+			ferr := a.finalize(state, "reason: delegate-grant-failed - "+err.Error(), "")
+			return broken(Result{State: state}, ferr)
+		}
+		drv = withTurnInstructions(drv, cfg.DelegateInstructions)
+	}
 
 	if delegate {
 		// The agents this turn's requester may delegate to, as the gateway
@@ -987,6 +1077,7 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		// keeps up with profiles added and removed.
 		argv, _ = withDelegateTargetsFor(drv, argv, origin)
 		a.delegateWidth = delegateWidthOf(origin)
+		a.delegateRounds = delegateRoundsOf(origin)
 	}
 
 	if cfg.SessionReuse {
@@ -1201,10 +1292,24 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		reapTook      time.Duration
 		resultText    string
 		resultErr     string // failure subtype from the harness, if any
-		// delegated is set once a delegate request is published: the
-		// turn's deliverable is decided, and nothing the harness says
+		// delegated is set once a session's delegate request is published:
+		// the turn's deliverable is decided, and nothing the harness says
 		// after it changes that.
 		delegated bool
+		// wait is a dispatched task's open delegation (childwait.go): set
+		// when its delegate request is published, it keeps the task open
+		// until the children's ends are delivered as one more turn, whose
+		// result is the deliverable. Kept apart from delegated, which ends
+		// a session's turn, so a profile parent's answer is held to the
+		// same checks as any other.
+		wait *childWait
+		// roundsUsed counts a dispatched task's published delegate
+		// requests, each a delegation round (delegateRounds bounds it).
+		roundsUsed int
+		// reserve fires the wait's delivery ahead of the deadline
+		// (childWaitReserve); nil until the task delegates.
+		reserve  *time.Timer
+		reserveC <-chan time.Time
 		// pendingTurns counts user messages written minus result events
 		// seen: the opening prompt is turn one, every absorbed steer runs
 		// another turn, and the task's deliverable is the result that
@@ -1228,6 +1333,16 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		// halted is every stop recorded for the task (halt). A respawn
 		// needs it empty.
 		halted []supervisorStop
+		// heldWhy is why a settled wait settled, while its delivery turn is
+		// held under a driver that holds steers because it settled mid-turn:
+		// the delivery is built and written at that turn's result, after
+		// PrepareTurn, so its close counts the rounds left then.
+		heldWhy string
+		// deliveryAhead is how many turns run before a written delivery's
+		// own: one written mid-turn under a driver that doesn't hold steers
+		// waits on stdin until the running turn (and any steer queued before
+		// it) ends. Until then, as while it is held, the model hasn't read it.
+		deliveryAhead int
 	)
 
 	// halt records a stop. Every place below that stops the task calls it.
@@ -1301,6 +1416,86 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		}
 		return true
 	}
+
+	// writeDelivery writes the children's ends onto stdin as one user turn,
+	// counted like a steer, so the result that settles it is the
+	// deliverable. A driver that holds steers prepares the turn first, as it
+	// does for a held steer; its failure ends the task.
+	writeDelivery := func(text string) {
+		if holdSteers {
+			if err := a.cfg.driver().PrepareTurn(ctx, a.turnDirs(proc.cmd.Env)); err != nil {
+				log.Warn("preparing the delivery turn failed; ending the task", "task", a.taskID, "err", err)
+				sawResult, resultErr, resultText = true, prepareFailedToken+reasonDetailSeparator+err.Error(), ""
+				halt(stopDecided)
+				proc.closeStdin()
+				return
+			}
+		}
+		if err := proc.writeUser(text); err != nil {
+			log.Warn("delivering the delegated tasks' results failed", "task", a.taskID, "err", err)
+			return
+		}
+		deliveryAhead = pendingTurns
+		pendingTurns++
+		log.Info("delegated tasks' results delivered as one turn", "task", a.taskID)
+	}
+
+	// deliver settles the wait once: all of its ends, or what has arrived
+	// when the request was refused or the reserve fired, scrubbed (a.scrub,
+	// which reads the seen-values set and never feeds it). Written at once
+	// when the harness is between turns or queues a mid-turn message; a
+	// driver that holds steers gets it at the running turn's result
+	// (heldWhy).
+	// reserveAt is when the deadline reserve fires (childWaitReserve). A
+	// round may start only before it: a later one's children couldn't
+	// report before the reserve delivers.
+	reserveAt := started.Add(a.cfg.TaskDeadline - childWaitReserve(a.cfg.TaskDeadline))
+	// roundsLeft is how many more delegation rounds a dispatched task may
+	// start now: the rounds the gateway advertised less those used, and none
+	// once the reserve's time has come.
+	roundsLeft := func() int {
+		if !time.Now().Before(reserveAt) {
+			return 0
+		}
+		return max(max(a.delegateRounds, 1)-roundsUsed, 0)
+	}
+	// deliveryText is the settled wait's delivery, built when it is
+	// written: its close offers the rounds left then, and none after the
+	// reserve delivered it.
+	deliveryText := func(why string) string {
+		left := 0
+		if why != "deadline-reserve" {
+			left = roundsLeft()
+		}
+		return wait.childDelivery(a.scrub, left)
+	}
+	// deliveryUnread is whether the settled wait's delivery has yet to reach
+	// the model: held for the turn's result, or written and queued behind
+	// the running turn.
+	deliveryUnread := func() bool { return heldWhy != "" || deliveryAhead > 0 }
+	deliver := func(why string) {
+		if wait == nil || wait.delivered {
+			return
+		}
+		wait.delivered = true
+		if reserve != nil {
+			reserve.Stop()
+			reserveC = nil
+		}
+		log.Info("delegated tasks' wait settled", "task", a.taskID, "why", why,
+			"results", len(wait.got), "asked", len(wait.asked), "refused", wait.refusal != nil)
+		if holdSteers && pendingTurns > 0 {
+			heldWhy = why
+			log.Info("delivery held until the turn boundary", "task", a.taskID)
+			return
+		}
+		writeDelivery(deliveryText(why))
+	}
+	defer func() {
+		if reserve != nil {
+			reserve.Stop()
+		}
+	}()
 
 	events := proc.events
 	for {
@@ -1414,6 +1609,9 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 							}
 						}
 						pendingTurns--
+						if deliveryAhead > 0 {
+							deliveryAhead--
+						}
 						// Another turn follows when a steer is held and the turn
 						// neither failed nor was ended by cancel or the deadline,
 						// whose kill is already on its way. One steer per
@@ -1457,6 +1655,37 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 							sawResult = true
 							resultErr = ev.Token
 							resultText = ev.Text
+						} else if pendingTurns <= 0 && wait != nil && !wait.delivered {
+							// A turn that ends while the children run is not the
+							// deliverable: stdin stays open for the delivery turn,
+							// and the stream says what the task is waiting on.
+							pendingTurns = 0
+							log.Info("turn result absorbed; waiting on delegated tasks",
+								"task", a.taskID, "outstanding", wait.outstanding())
+							// Not after a stop: the task isn't waiting any more.
+							if !canceled && !deadlineHit {
+								a.publishWorkingNote(waitingText(wait.outstanding()))
+							}
+							continue
+						} else if pendingTurns <= 0 && heldWhy != "" && !canceled && !deadlineHit {
+							// The children's ends arrived mid-turn under a driver
+							// that holds steers: this boundary is the delivery
+							// turn's, and its result is the deliverable unless
+							// that turn starts another round.
+							why := heldWhy
+							heldWhy = ""
+							writeDelivery(deliveryText(why))
+							continue
+						} else if pendingTurns <= 0 && heldWhy != "" {
+							// Cancel or the deadline came while the children's
+							// ends were held: the delivery turn won't run, and
+							// this result was written before they reported, so
+							// it isn't the deliverable. The stop decides the end.
+							heldWhy = ""
+							log.Info("held delivery dropped: the task was stopped first", "task", a.taskID,
+								"canceled", canceled, "deadline", deadlineHit)
+							proc.closeStdin()
+							continue
 						} else if pendingTurns <= 0 {
 							halt(stopDecided)
 							sawResult = true
@@ -1513,6 +1742,37 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 					ask.reply <- delegateReply{Message: "a task is already delegated this turn"}
 					continue
 				}
+				// A profile task makes at most the rounds the gateway
+				// advertised (delegateRounds; one when it advertised none),
+				// so at one a second call is refused as it always was. With
+				// rounds left, a call while the last round's children run is
+				// refused (their results come first), and so is one after the
+				// reserve's time (a new round's children couldn't report); a
+				// call once their results are delivered starts the next round.
+				// Once the children's results are delivered, every refusal says
+				// so: promising them as the next turn would send the model
+				// waiting for something it already has.
+				if a.dispatched && roundsUsed >= max(a.delegateRounds, 1) {
+					msg := refuseSecondDelegation
+					if a.delegateRounds > 1 {
+						msg = fmt.Sprintf(refuseRoundsUsed, a.delegateRounds)
+					}
+					if wait != nil && wait.delivered && !deliveryUnread() {
+						msg = refuseAfterDelivery
+					}
+					ask.reply <- delegateReply{Message: msg}
+					continue
+				}
+				// A delivery held for the turn boundary hasn't reached the model
+				// yet: the round it settled is still the one being waited on.
+				if wait != nil && (!wait.delivered || deliveryUnread()) {
+					ask.reply <- delegateReply{Message: refuseWhileWaiting}
+					continue
+				}
+				if wait != nil && roundsLeft() == 0 {
+					ask.reply <- delegateReply{Message: refuseNoTimeForRound}
+					continue
+				}
 				// Cancel and the deadline end the turn when they fire, not when
 				// the harness finally dies: a call in that window would publish
 				// a child and turn the canceled task into a completed one.
@@ -1531,9 +1791,25 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 					ask.reply <- delegateReply{Message: "could not publish the delegation; try again"}
 					continue
 				}
+				line := delegatedTo(ask.req)
+				if a.dispatched {
+					// A profile task stays open: no deliverable, no kill, no
+					// final. Its children's ends arrive on its .in, and the
+					// reserve delivers what has arrived ahead of the deadline.
+					roundsUsed++
+					wait = newChildWait(ask.req, roundsUsed)
+					next := profileDelegatedOne
+					if len(wait.asked) > 1 {
+						next = profileDelegatedMany
+					}
+					ask.reply <- delegateReply{OK: true, Message: line + next}
+					reserve = time.NewTimer(max(time.Until(started.Add(a.cfg.TaskDeadline-childWaitReserve(a.cfg.TaskDeadline))), 0))
+					reserveC = reserve.C
+					log.Info("delegation published; the task waits on its children", "task", a.taskID, "tasks", len(wait.asked), "delegated", line)
+					continue
+				}
 				delegated = true
 				halt(stopDelegated)
-				line := delegatedTo(ask.req)
 				next := "; this turn ends now and the result arrives as your next turn"
 				if ask.req.IsBatch() {
 					next = "; this turn ends now and the results arrive together as your next turn"
@@ -1548,6 +1824,53 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 				// it before the terminal decision below.
 				proc.closeStdin()
 				proc.kill(a.cfg.KillGrace)
+
+			case end := <-a.childCh:
+				if stopForAbandon() {
+					continue
+				}
+				if wait == nil || wait.delivered || sawResult || exited || canceled || deadlineHit || refused != nil {
+					log.Warn("child result with no open wait dropped", "task", a.taskID)
+					continue
+				}
+				if end.refusal != nil && !wait.refusalEnds(*end.refusal) {
+					// A refusal for another round (lib.DelegationRefusal.Round):
+					// a lower one is stale, and a higher one refused a request
+					// made after the one the wait is on, whose children are
+					// still running or have reported. It ends nothing.
+					log.Info("delegation refusal for another round dropped; the wait goes on",
+						"task", a.taskID, "round", roundOf(end.refusal.Round), "waitRound", wait.round,
+						"notice", truncate(end.refusal.Text, otherRoundRefusalLogCap))
+					continue
+				}
+				if end.refusal != nil {
+					// Nothing was minted: the whole wait ends. A busy
+					// refusal (the last round hadn't settled on the gateway,
+					// #7547) used no round there, so it uses none here: the
+					// delivery offers the round again, and the next request
+					// is numbered as the gateway numbers it.
+					wait.refusal = end.refusal
+					if end.refusal.Busy && roundsUsed > 0 {
+						roundsUsed--
+					}
+					deliver("refused")
+					continue
+				}
+				if !wait.add(*end.result) {
+					log.Info("child result not counted (a duplicate, or an entry not asked for)",
+						"task", a.taskID, "child", end.result.ChildTaskID, "entry", end.result.Entry)
+					continue
+				}
+				if wait.complete() {
+					deliver("complete")
+				}
+
+			case <-reserveC:
+				reserveC = nil
+				if sawResult || exited || canceled || deadlineHit || refused != nil || stopForAbandon() {
+					continue
+				}
+				deliver("deadline-reserve")
 
 			case reason := <-a.abandon:
 				// The dispatcher took the task back (deadline, lease expiry, a
@@ -1810,7 +2133,7 @@ func (a *adapter) publishActivity(ctx context.Context, ev Event) {
 	}
 	fields := map[string]any{
 		"tool":  ev.Tool,
-		"title": a.scrub(activityTitle(ev.Tool, ev.Input)),
+		"title": a.scrub(activityTitleScrubbed(ev.Tool, ev.Input, a.scrub)),
 	}
 	if activityCallID.MatchString(ev.CallID) {
 		fields["callId"] = ev.CallID
@@ -1987,6 +2310,31 @@ func (a *adapter) publishSteerRefusal(steer, reason string) {
 	if echo := truncateRunes(strings.TrimSpace(steer), steerEchoCap); echo != "" {
 		text += "\nrefused message: " + echo
 	}
+	if err := a.publishWorking(ctx, text); err != nil {
+		// Loud: the user's correction is now lost with nothing on the
+		// stream saying so, which is exactly the failure this publish
+		// exists to prevent.
+		a.log.Error("steer refusal publish failed; the refused message is now silent",
+			"task", a.taskID, "err", err)
+		return
+	}
+	a.log.Info("steer refusal published", "task", a.taskID)
+}
+
+// publishWorkingNote publishes text as a non-final working status-update,
+// best-effort like publishSteerRefusal: a dispatched task's word, mid-wait,
+// of what it is waiting on.
+func (a *adapter) publishWorkingNote(text string) {
+	ctx, cancel := context.WithTimeout(context.Background(), steerRefusalPublishTimeout)
+	defer cancel()
+	if err := a.publishWorking(ctx, text); err != nil {
+		a.log.Warn("working note publish failed", "task", a.taskID, "err", err)
+	}
+}
+
+// publishWorking publishes one non-final status-update in state working
+// carrying text: never the thing that moves the task, and never final.
+func (a *adapter) publishWorking(ctx context.Context, text string) error {
 	update := lib.StatusUpdate{
 		TaskID:    a.taskID,
 		ContextID: a.contextID,
@@ -2002,23 +2350,13 @@ func (a *adapter) publishSteerRefusal(steer, reason string) {
 	}
 	payload, err := json.Marshal(update)
 	if err != nil {
-		a.log.Error("steer refusal marshal failed", "task", a.taskID, "err", err)
-		return
+		return fmt.Errorf("marshal: %w", err)
 	}
 	env, err := lib.NewStatusUpdateEnvelope(a.from, a.taskID, a.contextID, a.correlationID, payload)
 	if err != nil {
-		a.log.Error("steer refusal envelope failed", "task", a.taskID, "err", err)
-		return
+		return fmt.Errorf("envelope: %w", err)
 	}
-	if err := a.c.Publish(ctx, lib.TaskEventsSubject(a.cfg.Addressee(), a.taskID), env); err != nil {
-		// Loud: the user's correction is now lost with nothing on the
-		// stream saying so, which is exactly the failure this publish
-		// exists to prevent.
-		a.log.Error("steer refusal publish failed; the refused message is now silent",
-			"task", a.taskID, "err", err)
-		return
-	}
-	a.log.Info("steer refusal published", "task", a.taskID)
+	return a.c.Publish(ctx, lib.TaskEventsSubject(a.cfg.Addressee(), a.taskID), env)
 }
 
 // truncateRunes cuts on a rune boundary. The steer echo is user text and may
@@ -2640,6 +2978,22 @@ func (a *adapter) handleInMsg(msg jetstream.Msg, subject string, seen map[string
 				a.log.Error("follow-up message unparseable", "err", err)
 				return
 			}
+			// A child's end, or the refusal of the task's delegation, is the
+			// gateway's word to a dispatched task that waits on its
+			// children (childwait.go); supervise decides whether a wait is
+			// open for it, and whether a refusal is for its round.
+			if end, ok := childEndOf(m.Parts); ok {
+				if a.childCh == nil {
+					a.log.Warn("child result on a task that waits on no children dropped", "task", a.cfg.TaskID)
+					return
+				}
+				select {
+				case a.childCh <- end:
+				default:
+					a.log.Error("child result queue full; the end is dropped and the deadline reserve bounds the wait", "task", a.cfg.TaskID)
+				}
+				return
+			}
 			text := textFromParts(m.Parts)
 			if text == "" {
 				a.log.Warn("follow-up with no text parts dropped", "task", a.cfg.TaskID)
@@ -2747,17 +3101,36 @@ func chunkString(s string, size int) []string {
 }
 
 // activityTitle is a tool call's title for the activity artifact, with none
-// of its arguments: a shell command's program and subcommand, a file tool's
-// file name, otherwise the tool's name. It goes through the scrub's shape
-// rules here, and the caller scrubs it again with the task's seen values, so
-// a seen value that looks like a bare word is redacted too.
+// of its arguments: a shell command's program and subcommand, a single-file
+// tool's file name, otherwise the tool's name. Claude Code's tools and
+// core-agent's get the same rules under their own names (Bash and bash, Read
+// and read_file); a tool whose argument is a pattern or a list, such as
+// Glob, Grep, glob or grep, keeps its name alone. It goes through the
+// scrub's shape rules here, and the caller scrubs it again with the task's
+// seen values, so a seen value that looks like a bare word is redacted too.
 func activityTitle(tool string, input json.RawMessage) string {
+	return activityTitleScrubbed(tool, input, answerscrub.ScrubInline)
+}
+
+// activityTitleScrubbed is activityTitle with the file name scrubbed by
+// scrub before it is clipped: the adapter passes its own scrub, which also
+// redacts the values the task has seen, so a clip can't cut one of those in
+// two and leave its head for the title's later scrub to miss.
+func activityTitleScrubbed(tool string, input json.RawMessage, scrub func(string) string) string {
 	var args map[string]any
 	_ = json.Unmarshal(input, &args)
 	str := func(k string) string { v, _ := args[k].(string); return strings.TrimSpace(v) }
 	title := tool
+	file := func(path string) {
+		if path == "" {
+			return
+		}
+		if name := activityFileName(filepath.Base(path), scrub); name != "" {
+			title = tool + " " + name
+		}
+	}
 	switch tool {
-	case "Bash":
+	case "Bash", "bash":
 		if bin, sub := leadingCommand(str("command")); bin != "" {
 			title = strings.TrimSpace(tool + " " + bin + " " + sub)
 		}
@@ -2766,19 +3139,46 @@ func activityTitle(tool string, input json.RawMessage) string {
 		if path == "" {
 			path = str("notebook_path")
 		}
-		if path != "" {
-			title = tool + " " + filepath.Base(path)
-		}
+		file(path)
+	case "read_file", "write_file", "edit_file", "view_file_outline", "stat":
+		// core-agent's single-file tools, which name their file "path".
+		file(str("path"))
 	}
 	return answerscrub.ScrubInline(title)
 }
 
-// activityCallID is the shape of a call id the activity entry carries. The
-// id is the harness's (ADK's "adk-<uuid>", Claude Code's "toolu_..."), not
-// the model's, but it rides on a published artifact, so anything outside a
-// short token alphabet is left off rather than scrubbed: the entry then has
-// no callId, as from a harness that gives none.
-var activityCallID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+// activityFileName is a file's base name as an activity title carries it:
+// scrubbed by scrub as it came, then every run of whitespace (line breaks
+// and tabs included) as one space, trimmed, and other non-printing characters
+// (escape sequences, bidirectional overrides, zero-width characters, U+FFFD)
+// dropped, scrubbed again, and clipped to activityFileNameMaxBytes on a rune
+// boundary. The first scrub sees the name with its whitespace, which some
+// shapes and a seen value may hold; the second sees a value a dropped
+// character split, joined back. Both come before the clip, so a cut can't
+// leave part of a secret, by its shape or one the task has seen, that a
+// later scrub no longer recognises. Empty when nothing printable is left.
+func activityFileName(base string, scrub func(string) string) string {
+	name := strings.Map(func(r rune) rune {
+		switch {
+		case r == utf8.RuneError:
+			return -1
+		case unicode.IsSpace(r):
+			return ' '
+		case !unicode.IsPrint(r):
+			return -1
+		}
+		return r
+	}, scrub(base))
+	name = scrub(strings.Join(strings.Fields(name), " "))
+	if len(name) <= activityFileNameMaxBytes {
+		return name
+	}
+	cut := activityFileNameMaxBytes - len(activityFileNameClipMark)
+	for cut > 0 && !utf8.RuneStart(name[cut]) {
+		cut--
+	}
+	return name[:cut] + activityFileNameClipMark
+}
 
 // leadingCommand is a shell command's program (its base name) and, when the
 // next word isn't a flag, an assignment or a quoted or path-like value, its
@@ -2810,18 +3210,11 @@ func leadingCommand(cmd string) (bin, sub string) {
 	return bin, sub
 }
 
-// simpleAssignment is a leading NAME=value word with nothing a shell would
-// treat specially in the value.
-var simpleAssignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:@%+,-]*$`)
-
-// verbCLIs are the programs whose first argument is a verb worth a title
-// (kubectl get, git status). Any other program's next word could be data, so
-// its title is the program alone.
-var verbCLIs = map[string]bool{"kubectl": true, "gcloud": true, "git": true, "helm": true, "gh": true, "terraform": true, "docker": true, "kustomize": true}
-
-// lowerVerb reports whether w is a lowercase verb: a-z and '-', 2 to 20 bytes.
+// lowerVerb reports whether w is a lowercase verb: a-z and '-', not starting
+// or ending with '-', between activityVerbMinBytes and activityVerbMaxBytes
+// long. A flag (such as -n or --all-namespaces) is rejected.
 func lowerVerb(w string) bool {
-	if len(w) < 2 || len(w) > 20 {
+	if len(w) < activityVerbMinBytes || len(w) > activityVerbMaxBytes || w[0] == '-' || w[len(w)-1] == '-' {
 		return false
 	}
 	for _, r := range w {
@@ -2834,9 +3227,10 @@ func lowerVerb(w string) bool {
 
 // bareWord reports whether w looks like a command or subcommand name:
 // letters, digits, '-', '_' and '.', not starting with '-' or '.', at most
-// 32 bytes. A flag, an assignment, a path, a URL or a quoted value isn't.
+// activityWordMaxBytes long. A flag, an assignment, a path, a URL or a quoted
+// value isn't.
 func bareWord(w string) bool {
-	if w == "" || len(w) > 32 || w[0] == '-' || w[0] == '.' {
+	if w == "" || len(w) > activityWordMaxBytes || w[0] == '-' || w[0] == '.' {
 		return false
 	}
 	for _, r := range w {

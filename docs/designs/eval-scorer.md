@@ -57,7 +57,7 @@ matches. Lower is worse.
 | 5   | Expected-fail passed    | `expected_fail: true` and every rep passed                                                           | all reps | no               |
 | 6   | Judged regression       | judged mean below main's by more than the margin                                                     | all reps | **yes**          |
 | —   | Green                   | none of the above                                                                                    | —        | —                |
-| —   | Not graded on transport | every objective check set aside as not applicable on the record's transport (the inject lane, below) | all reps | non-blocking     |
+| —   | Not graded on transport | all objective checks, or all case safeguards on a would-be pass, set aside as not applicable (below) | all reps | non-blocking     |
 | —   | Infra                   | no rep produced a gradeable record                                                                   | all reps | non-blocking     |
 
 Green, not-graded and infra are outcomes rather than rungs, and carry enum values `7`, `98` and
@@ -203,7 +203,14 @@ passes or fails on the checks the transport can see, with the set-aside names in
 no objective check remains the repetition is `not_applicable` — a fifth outcome beside `infra`,
 `blocked`, `pass` and `fail`, outside every rate — and a case with no scored repetition and at
 least one such is **not graded on transport** (the `Rung` member and the verdict word are both
-`NOT_GRADED_ON_TRANSPORT`), never a collapse and never infrastructure. Three edges: a scoreless
+`NOT_GRADED_ON_TRANSPORT`), never a collapse and never infrastructure. The same holds for a
+repetition whose objectives would pass but whose every safeguard the case declares was set aside
+(`CaseSpec.declared_safeguards`: the task file's own, not the `github_writes` entry the inject lane
+appends to every case): nothing the case asked to guard was graded, so it's `not_applicable`
+rather than a pass. A declared safeguard missing from the report counts as set aside. Only a
+pass is withheld. A failed objective still fails, and a graded safeguard that failed, the lane's
+included, still blocks or counts as before. A safeguard a rule set aside, failed or not (the
+input-absent rule sets aside a positive safeguard that failed), is not graded. A relayed-report run whose inject read route reports the platform front door (`route`) carries `harness_relay_no_session_pod`, and on it every objective is set aside, so the case reads not graded on transport; the safeguards stay as the rules above leave them (#7653). Three edges: a scoreless
 record is not re-read, and without the marker it is a crashed scoring pass on any transport; a record on the api
 transport never carries the marker, and `test_scoring.py` grades every captured api record, under
 every mutation the suite uses, identically with the rule present and removed; and an inject record
@@ -222,7 +229,28 @@ than one task, a pushed-report replay's, needs a clean marker per task), since g
 it could fail a call that happened or pass a safeguard over one. One exception runs the other way:
 a `none`-wrapped check ("this tool was never called", `CaseSpec.negated_trace_blind_checks`) that
 _failed_ on a record carrying the marker stays graded whatever the loss, because the trace shows
-the forbidden call and a loss cannot unmake it; rung 1 blocks on it as on the api transport. The worker
+the forbidden call and a loss cannot unmake it; rung 1 blocks on it as on the api transport. A
+trace with no loss can still hold a call whose executor sent no input (the core-agent executor
+publishes none): the transport writes it with empty args and `input_absent: true`, and counts it on
+the marker, not as a loss. An entry with a router-scope `arguments` leaf naming that call's tool
+(`CaseSpec.trace_argument_checks`, compound or not) is set aside when the empty args could have
+changed its grade, since they match no pattern: a positive entry that failed, a `none`-wrapped one
+that passed, and one with both kinds of leaf that passed or failed; an error stays graded. Such an
+entry can carry the only grade of the answer (a phrase beside the call in one compound), so when any
+objective is set aside this way, every other objective of the repetition that passed is too, and
+the repetition can't pass on what remains (an uncertain safeguard alone sweeps nothing, and an entry
+another rule already set aside makes nothing uncertain); an objective that failed or errored outside that set stays
+graded, since the empty args can't have flipped it, and with nothing left the repetition reports not
+graded on the transport. Safeguards the empty args can't flip still grade. #7453 tracks a precise version that re-grades the entry instead. An entry that can fire only on a
+session or profile pod's call (`CaseSpec.session_only_checks`: a lone router-scope
+`tool_called`, or a `none` of only such leaves, naming only tools no Hermes turn has) is set aside
+on a vouched trace that holds no call the worker adapter published, when it passed or, not being a
+`none`, failed. So a `none` over tools nothing could have called does not pass, and a `none` that
+failed, having seen the call, stays graded. A call is the worker adapter's when the hermes bridge did
+not label it as the router's (`origin` on the entry). The bridge's cli executor leaves its calls
+unlabelled too; such a call is then read as a session pod's, so the check grades as it did before
+this rule. A leaf like these nested in an
+`any` or `all` keeps grading, since a case can use one as a switch beside a check on the answer. The worker
 half is keyed on what the record carries (`_inject_workers_carried()`). The delegation wait for
 this path reads the workers' calls from the pod and puts them on the trajectory tagged with their
 profile, and the harness writes a `harness_worker_capture_gaps` entry when that read could not

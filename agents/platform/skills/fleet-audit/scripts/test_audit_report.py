@@ -271,6 +271,11 @@ NUMBER_WORDS = {
             "twenty-seven",
             "twenty-eight",
             "twenty-nine",
+            "thirty",
+            "thirty-one",
+            "thirty-two",
+            "thirty-three",
+            "thirty-four",
         )
     )
 }
@@ -3835,6 +3840,7 @@ class TestAuditCatalogue(unittest.TestCase):
                 "monitoring-components",
                 "boot-disk",
                 "kubelet-config",
+                "kubelet-cpu-cfs-quota",
             ],
         }
         for audit_id, checks in expected_na_checks.items():
@@ -8367,7 +8373,7 @@ class TestComputeDeclaredShapes(HarnessTestCase):
         # Pinned as a literal: the catalogue test only checks the set is a
         # subset of the roster, and a fault slipping in would pass it.
         self.assertEqual(audit_report.audit_declarable_checks(self.COMPUTE), frozenset({"orphaned-snapshots"}))
-        for fault in ("gce-startup-script-status", "mig-convergence-stalled", "sole-tenant-headroom"):
+        for fault in ("gce-startup-script-status", "mig-convergence-stalled", "sole-tenant-headroom", "node-conntrack-saturation"):
             self.assertNotIn(fault, audit_report.audit_declarable_checks(self.COMPUTE))
 
     def test_a_declaration_moves_the_snapshot_and_leaves_the_failed_startup_script(self):
@@ -8419,7 +8425,7 @@ class TestComputeDeclaredShapes(HarnessTestCase):
         doc = self._doc([])
         doc["declared"] = [make_declared(check="orphaned-snapshots", cluster=self.PROJECT, namespace="", obj="Snapshot/legal-hold-2025", title="legal-hold-2025 is kept under a legal hold by design", repo="acme/fleet", path="knowledge/legal-hold.md", excerpt="x")]
         audit_report.validate_findings(copy.deepcopy(doc), self.COMPUTE)
-        for fault in ("gce-startup-script-status", "mig-convergence-stalled", "sole-tenant-headroom"):
+        for fault in ("gce-startup-script-status", "mig-convergence-stalled", "sole-tenant-headroom", "node-conntrack-saturation"):
             with self.subTest(fault):
                 doc["declared"][0]["check"] = fault
                 with self.assertRaises(audit_report.ValidationError) as cm:
@@ -19043,6 +19049,131 @@ class TestCarryUnchangedFindings(unittest.TestCase):
     def test_an_identical_run_reports_nothing_carried(self):
         ids, _ = self.carry(self.before(), self.before())
         self.assertEqual(ids, [])
+
+    def test_corroboration_monthly_saving_drift_still_carries_wording(self):
+        rec_name = (
+            "projects/123/locations/us-east4/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1"
+        )
+        base_corr = {
+            "recommendation": rec_name,
+            "recommender": "google.container.DiagnosisRecommender",
+            "subtype": "WORKLOAD_OVERPROVISIONED",
+            "description": "Reduce CPU request.",
+        }
+        # Single corroboration dict: rolling monthly_saving changes by 1 cent.
+        before = self.before(
+            evidence={
+                "command": "gcloud container node-pools list",
+                "excerpt": "a",
+                audit_report.CORROBORATION_KEY: {**base_corr, "monthly_saving": "59.43 USD/month"},
+            }
+        )
+        now = self.before(
+            title="rewritten title",
+            impact="rewritten impact",
+            recommendation={"action": "rewritten action"},
+            remediation={"kind": "manual", "note": "rewritten note"},
+            evidence={
+                "command": "gcloud container node-pools list",
+                "excerpt": "a",
+                audit_report.CORROBORATION_KEY: {**base_corr, "monthly_saving": "59.44 USD/month"},
+            },
+        )
+        ids, out = self.carry(before, now)
+        self.assertEqual(ids, [self.FID])
+        self.assertEqual(out["title"], before["title"])
+        self.assertEqual(out["impact"], before["impact"])
+        self.assertEqual(out["recommendation"], before["recommendation"])
+        self.assertEqual(out["remediation"], before["remediation"])
+        # Newly adopted corroboration (including updated monthly_saving) stays intact.
+        self.assertEqual(
+            out["evidence"][audit_report.CORROBORATION_KEY]["monthly_saving"],
+            "59.44 USD/month",
+        )
+
+        # List of corroboration dicts: monthly_saving drift in any entry still carries.
+        second_corr = {
+            "name": f"{rec_name}-2",
+            "description": "Resize disk.",
+        }
+        before_list = self.before(
+            evidence={
+                "command": "gcloud container node-pools list",
+                "excerpt": "a",
+                audit_report.CORROBORATION_KEY: [
+                    {**base_corr, "monthly_saving": "59.43 USD/month"},
+                    {**second_corr, "monthly_saving": "8.50 USD/month"},
+                ],
+            }
+        )
+        now_list = self.before(
+            title="rewritten title",
+            impact="rewritten impact",
+            recommendation={"action": "rewritten action"},
+            remediation={"kind": "manual", "note": "rewritten note"},
+            evidence={
+                "command": "gcloud container node-pools list",
+                "excerpt": "a",
+                audit_report.CORROBORATION_KEY: [
+                    {**base_corr, "monthly_saving": "59.44 USD/month"},
+                    second_corr,
+                ],
+            },
+        )
+        ids_list, out_list = self.carry(before_list, now_list)
+        self.assertEqual(ids_list, [self.FID])
+        self.assertEqual(out_list["title"], before_list["title"])
+        self.assertEqual(
+            out_list["evidence"][audit_report.CORROBORATION_KEY][0]["monthly_saving"],
+            "59.44 USD/month",
+        )
+
+    def test_corroboration_identity_change_stops_carry(self):
+        rec_name = (
+            "projects/123/locations/us-east4/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1"
+        )
+        base_corr = {
+            "recommendation": rec_name,
+            "recommender": "google.container.DiagnosisRecommender",
+            "subtype": "WORKLOAD_OVERPROVISIONED",
+            "description": "Reduce CPU request.",
+            "monthly_saving": "59.43 USD/month",
+        }
+        before = self.before(
+            evidence={
+                "command": "gcloud container node-pools list",
+                "excerpt": "a",
+                audit_report.CORROBORATION_KEY: base_corr,
+            }
+        )
+        for label, new_corr in (
+            ("changed recommendation name", {**base_corr, "recommendation": f"{rec_name}-new"}),
+            ("changed description", {**base_corr, "description": "Reduce memory request."}),
+            (
+                "added corroboration entry",
+                [base_corr, {**base_corr, "recommendation": f"{rec_name}-2"}],
+            ),
+            ("removed corroboration", None),
+        ):
+            with self.subTest(case=label):
+                ev = {"command": "gcloud container node-pools list", "excerpt": "a"}
+                if new_corr is not None:
+                    ev[audit_report.CORROBORATION_KEY] = new_corr
+                now = self.before(
+                    title="fresh title",
+                    impact="fresh impact",
+                    recommendation={"action": "fresh action"},
+                    remediation={"kind": "manual", "note": "fresh note"},
+                    evidence=ev,
+                )
+                ids, out = self.carry(before, now)
+                self.assertEqual(ids, [])
+                self.assertEqual(out["title"], "fresh title")
+                self.assertEqual(out["impact"], "fresh impact")
+                self.assertEqual(out["recommendation"], {"action": "fresh action"})
+                self.assertEqual(out["remediation"], {"kind": "manual", "note": "fresh note"})
 
 
 class TestCarryRules(unittest.TestCase):
@@ -37681,6 +37812,23 @@ class TestPlainChatLines(unittest.TestCase):
             "`major` seeded-a/kube-system: ip-masq-agent can't start on one or more node pools",
         )
 
+    def test_missing_ephemeral_storage_limit_is_rostered_and_phrased(self):
+        self.assertIn(
+            "missing-ephemeral-storage-limit",
+            audit_report.AUDITS["obtainability-audit"].checks,
+        )
+        finding = make_finding(
+            check="missing-ephemeral-storage-limit",
+            severity="minor",
+            cluster="proj/us-central1-c/seeded-c",
+            namespace="seeded-compute-class",
+            obj="Deployment/batch-worker-a",
+        )
+        self.assertEqual(
+            audit_report.summary_row(finding),
+            "`minor` seeded-c/seeded-compute-class: batch-worker-a has no ephemeral-storage limit",
+        )
+
     def test_a_cluster_setting_on_an_object_names_it_in_brackets(self):
         finding = make_finding(check="workload-identity-off", obj="NodePool/pool-1", namespace="")
         self.assertEqual(audit_report.summary_row(finding), "`critical` prod-us-east: Workload Identity is off (pool-1)")
@@ -41629,6 +41777,354 @@ class ComplianceWiGsaUnverifiableDeclarableTests(unittest.TestCase):
                     audit_report.validate_findings(copy.deepcopy(doc), AUDIT)
                 self.assertIn("declared[0].object", str(cm.exception))
                 self.assertIn("serviceaccount", str(cm.exception))
+
+
+class TestKubeletCfsQuotaAuditReportIntegration(unittest.TestCase):
+    """Roster, chat phrases, and stalled-KCC disclosure for `kubelet-cpu-cfs-quota`
+    and `kcc-kubelet-cfs-quota-drift`."""
+
+    def test_both_checks_have_roster_entries_and_chat_phrases(self):
+        self.assertIn("kubelet-cpu-cfs-quota", audit_report.AUDITS["fleet-consistency-drift"].checks)
+        self.assertIn("kcc-kubelet-cfs-quota-drift", audit_report.AUDITS["compliance-audit"].checks)
+        self.assertIn("kubelet-cpu-cfs-quota", audit_report.CHECK_PHRASES)
+        self.assertIn("kcc-kubelet-cfs-quota-drift", audit_report.CHECK_PHRASES)
+        drift_row = audit_report.summary_row(
+            {"check": "kubelet-cpu-cfs-quota", "severity": "major", "cluster": "prod-a", "object": "NodePool/app-pool"}
+        )
+        self.assertIn("app-pool", drift_row)
+        self.assertIn("CPU quota", drift_row)
+        kcc_row = audit_report.summary_row(
+            {
+                "check": "kcc-kubelet-cfs-quota-drift",
+                "severity": "major",
+                "cluster": "hub",
+                "namespace": "infra",
+                "object": "ContainerNodePool/hyperdisk-pool",
+            }
+        )
+        self.assertIn("hyperdisk-pool", kcc_row)
+        self.assertIn("CPU quota", kcc_row)
+        self.assertNotIn("cpuCfsQuota", kcc_row)
+
+    def test_kcc_kubelet_cfs_quota_drift_triggers_kcc_index_and_in_file_disclosure(self):
+        manifest = {
+            "clusters": [
+                {
+                    "name": "acme/us-central1/hub-other",
+                    "outcome": "collected",
+                    "kcc_unready": [],
+                },
+                {
+                    "name": "acme/us-central1/hub",
+                    "outcome": "collected",
+                    "kcc_unready": [
+                        {
+                            "kind": "ContainerNodePool",
+                            "namespace": "infra",
+                            "name": "hyperdisk-pool",
+                            "why": "UpdateFailed: quota exceeded",
+                            "cluster": "spoke-a",
+                            "location": "us-central1-a",
+                            "project": "spoke-proj",
+                        }
+                    ],
+                },
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            decl_path = root / "clusters/spoke-a/hyperdisk-pool.yaml"
+            decl_path.parent.mkdir(parents=True, exist_ok=True)
+            decl_path.write_text(
+                "apiVersion: container.cnrm.cloud.google.com/v1beta1\n"
+                "kind: ContainerNodePool\n"
+                "metadata:\n"
+                "  name: hyperdisk-pool\n"
+                "  namespace: infra\n"
+                "  annotations:\n"
+                "    cnrm.cloud.google.com/project-id: spoke-proj\n"
+                "spec:\n"
+                "  location: us-central1-a\n"
+                "  clusterRef:\n"
+                "    name: spoke-a\n"
+                "  nodeConfig:\n"
+                "    kubeletConfig:\n"
+                "      cpuCfsQuota: true\n"
+            )
+            finding = make_finding(
+                fid="kcc-cfs",
+                check="kcc-kubelet-cfs-quota-drift",
+                cluster="acme/us-central1/hub",
+                namespace="infra",
+                obj="ContainerNodePool/hyperdisk-pool",
+                remediation={
+                    "kind": "manifest",
+                    "path": "clusters/spoke-a/hyperdisk-pool.yaml",
+                    "note": "Set cpuCfsQuota: true explicitly.",
+                },
+            )
+            self.assertTrue(audit_report.kcc_index_needed([finding], manifest))
+            changed = audit_report.disclose_stalled_kcc_remediations(
+                [finding], manifest, root, audit_report.kcc_declarations(root)
+            )
+            self.assertEqual(changed, ["kcc-cfs"])
+            self.assertIn("**Config Connector is not applying this file.**", finding["remediation"]["note"])
+            self.assertIn("UpdateFailed: quota exceeded", finding["remediation"]["note"])
+
+
+class RecommenderCorroborationReportTest(unittest.TestCase):
+    COST_AUDIT = "fleet-wide-cost-analysis"
+    CLUSTER = "acme/us-central1-a/prod-a"
+    REC_NAME = "projects/123/locations/us-central1-a/recommenders/google.container.DiagnosisRecommender/recommendations/rec-1"
+    UNCOVERED_NAME = (
+        "projects/123456789012/locations/us-central1-a/recommenders/"
+        "google.container.DiagnosisRecommender/recommendations/550e8400-e29b-41d4-a716-446655440000"
+    )
+    INSIGHT_NAME = "projects/123/locations/us-central1-a/insightTypes/google.container.DiagnosisInsight/insights/ins-1"
+
+    def _cost_doc(self, corroboration=None, uncovered=None):
+        finding = {
+            "check": "overrequest",
+            "severity": "major",
+            "title": "checkout over-requests CPU",
+            "cluster": self.CLUSTER,
+            "namespace": "payments",
+            "object": "Deployment/checkout",
+            "evidence": {
+                "command": "kubectl get deploy checkout -n payments -o json",
+                "excerpt": "cpu request 2000m, peak 100m",
+            },
+            "impact": "1.9 vCPU sits reserved and unused.",
+            "recommendation": {
+                "action": "Lower CPU request to 250m.",
+                "rationale": "Peak usage stayed below 100m across 7 days; leaving 2000m blocks bin-packing.",
+                "risk": "Burst latency could rise; confirm traffic seasonality first.",
+            },
+            "remediation": {"kind": "manual", "note": "Update CPU request in deployment YAML."},
+        }
+        if corroboration is not None:
+            finding["evidence"][audit_report.CORROBORATION_KEY] = corroboration
+        doc = {
+            "audit": self.COST_AUDIT,
+            "scope": {
+                "clusters": [
+                    {
+                        "name": self.CLUSTER,
+                        "location": "us-central1-a",
+                        "project": "acme",
+                        "checks_run": [{"check": "overrequest", "command": "kubectl get deploy -A -o json"}],
+                    }
+                ],
+                "skipped": [],
+            },
+            "findings": [finding],
+        }
+        if uncovered is not None:
+            doc[audit_report.UNCOVERED_RECOMMENDATIONS_KEY] = uncovered
+        return doc
+
+    def test_validate_accepts_corroboration_and_uncovered_and_rejects_bad_shapes(self):
+        valid = self._cost_doc(
+            corroboration={
+                "recommendation": self.REC_NAME,
+                "subtype": "WORKLOAD_OVERPROVISIONED",
+                "monthly_saving": "$59.43/month",
+            },
+            uncovered=[
+                {
+                    "name": self.UNCOVERED_NAME,
+                    "subtype": "CLUSTER_IDLE_NO_RUNNING_PODS",
+                    "target": "Cluster/idle-c",
+                    "monthly_saving": "$73.00/month",
+                }
+            ],
+        )
+        audit_report.validate_findings(copy.deepcopy(valid), self.COST_AUDIT)
+
+        valid_list = self._cost_doc(
+            corroboration=[{"insight": self.INSIGHT_NAME, "subtype": "K8S_ADMISSION_WEBHOOK_UNAVAILABLE"}]
+        )
+        audit_report.validate_findings(copy.deepcopy(valid_list), self.COST_AUDIT)
+
+        bad_corr = self._cost_doc(corroboration={"subtype": "WORKLOAD_OVERPROVISIONED"})
+        with self.assertRaises(audit_report.ValidationError):
+            audit_report.validate_findings(bad_corr, self.COST_AUDIT)
+
+        bad_uncovered = self._cost_doc(uncovered="not-a-list")
+        with self.assertRaises(audit_report.ValidationError):
+            audit_report.validate_findings(bad_uncovered, self.COST_AUDIT)
+
+        bad_uncovered_entry = self._cost_doc(uncovered=[{"subtype": "MISSING_NAME"}])
+        with self.assertRaises(audit_report.ValidationError):
+            audit_report.validate_findings(bad_uncovered_entry, self.COST_AUDIT)
+
+    def test_draft_and_adopt_copy_corroboration_and_uncovered_recommendations(self):
+        manifest = {
+            "version": 1,
+            "audit": self.COST_AUDIT,
+            "clusters": [
+                {
+                    "name": self.CLUSTER,
+                    "project": "acme",
+                    "location": "us-central1-a",
+                    "outcome": "collected",
+                    "commands": [{"check": "overrequest", "command": "kubectl get deploy -A -o json", "rc": 0}],
+                    "candidates": [
+                        {
+                            "check": "overrequest",
+                            "namespace": "payments",
+                            "object": "Deployment/checkout",
+                            "severity": "major",
+                            "excerpt": "cpu request 2000m, peak 100m",
+                            "impact": "1.9 vCPU unused.",
+                            audit_report.CORROBORATION_KEY: {
+                                "recommendation": self.REC_NAME,
+                                "subtype": "WORKLOAD_OVERPROVISIONED",
+                                "monthly_saving": "$59.43/month",
+                            },
+                        }
+                    ],
+                }
+            ],
+            audit_report.UNCOVERED_RECOMMENDATIONS_KEY: [
+                {
+                    "name": self.UNCOVERED_NAME,
+                    "subtype": "CLUSTER_IDLE_NO_RUNNING_PODS",
+                    "target": "Cluster/idle-c",
+                    "monthly_saving": "$73.00/month",
+                }
+            ],
+        }
+        drafted = audit_report.draft_findings(manifest, self.COST_AUDIT)
+        self.assertEqual(drafted["findings"][0]["evidence"][audit_report.CORROBORATION_KEY]["recommendation"], self.REC_NAME)
+        self.assertEqual(drafted[audit_report.UNCOVERED_RECOMMENDATIONS_KEY][0]["name"], self.UNCOVERED_NAME)
+
+        doc = self._cost_doc()
+        audit_report.validate_findings(doc, self.COST_AUDIT)
+        audit_report.adopt_collector_evidence(doc["findings"], manifest)
+        audit_report.adopt_uncovered_recommendations(doc, manifest)
+        self.assertEqual(doc["findings"][0]["evidence"][audit_report.CORROBORATION_KEY]["recommendation"], self.REC_NAME)
+        self.assertEqual(doc[audit_report.UNCOVERED_RECOMMENDATIONS_KEY][0]["name"], self.UNCOVERED_NAME)
+
+    def test_render_issue_body_includes_corroboration_and_uncovered_section_without_delta_ids(self):
+        doc = self._cost_doc(
+            corroboration={
+                "recommendation": self.REC_NAME,
+                "subtype": "WORKLOAD_OVERPROVISIONED",
+                "monthly_saving": "59.43 USD/month",
+            },
+            uncovered=[
+                {
+                    "name": self.UNCOVERED_NAME,
+                    "subtype": "CLUSTER_IDLE_NO_RUNNING_PODS",
+                    "target": "Cluster/idle-c",
+                    "monthly_saving": "73.00 USD/month",
+                }
+            ],
+        )
+        audit_report.validate_findings(doc, self.COST_AUDIT)
+        rendered = audit_report.render_issue_body(
+            doc,
+            generated_at=datetime(2026, 11, 27, tzinfo=timezone.utc),
+            audit_id=self.COST_AUDIT,
+            new_ids={doc["findings"][0]["id"]},
+        )
+        body = rendered.body
+        self.assertIn("**Corroboration (Cloud Recommender):**", body)
+        self.assertIn(self.REC_NAME, body)
+        self.assertIn("stated monthly saving: 59.43 USD/month", body)
+        self.assertIn(audit_report.UNCOVERED_RECOMMENDATIONS_HEADING, body)
+        self.assertIn(self.UNCOVERED_NAME, body)
+        self.assertIn("not eligible for `/remediate`", body)
+        # Uncovered recommendations must never enter the hidden finding-id delta block.
+        parsed_ids = set(audit_report.parse_delta_block(body))
+        self.assertEqual(parsed_ids, {doc["findings"][0]["id"]})
+
+    def test_corroboration_sanitizes_markdown_and_adoption_clears_stale_values(self):
+        injected = "projects/1/locations/us-central1/recommenders/r/recommendations/x` [click](https://evil.test)\n## Injected"
+        doc = self._cost_doc(
+            corroboration={
+                "recommendation": injected,
+                "subtype": "WORKLOAD_OVERPROVISIONED\n## Bad",
+                "monthly_saving": "12.00 USD/month\n## Bad2",
+            },
+            uncovered=[{"name": self.UNCOVERED_NAME, "subtype": "IDLE_CLUSTER"}],
+        )
+        audit_report.validate_findings(doc, self.COST_AUDIT)
+        rendered = audit_report.render_issue_body(
+            doc,
+            generated_at=datetime(2026, 11, 27, tzinfo=timezone.utc),
+            audit_id=self.COST_AUDIT,
+        )
+        self.assertNotIn("\n## Injected", rendered.body)
+        self.assertNotIn("\n## Bad", rendered.body)
+        self.assertIn(self.UNCOVERED_NAME, rendered.body)
+
+        empty_manifest = {
+            "version": 1,
+            "audit": self.COST_AUDIT,
+            "clusters": [
+                {
+                    "name": self.CLUSTER,
+                    "project": "acme",
+                    "location": "us-central1-a",
+                    "outcome": "collected",
+                    "commands": [{"check": "overrequest", "command": "kubectl get deploy -A -o json", "rc": 0}],
+                    "candidates": [
+                        {
+                            "check": "overrequest",
+                            "namespace": "payments",
+                            "object": "Deployment/checkout",
+                            "severity": "major",
+                            "excerpt": "cpu request 2000m, peak 100m",
+                            "impact": "1.9 vCPU unused.",
+                        }
+                    ],
+                }
+            ],
+        }
+        audit_report.adopt_collector_evidence(doc["findings"], empty_manifest)
+        audit_report.adopt_uncovered_recommendations(doc, empty_manifest)
+        self.assertNotIn(audit_report.CORROBORATION_KEY, doc["findings"][0]["evidence"])
+        self.assertNotIn(audit_report.UNCOVERED_RECOMMENDATIONS_KEY, doc)
+
+    def test_render_issue_body_enforces_corroboration_and_uncovered_caps(self):
+        long_subtype = "S" * (audit_report.MAX_CORROBORATION_TEXT_CHARS + 50)
+        corroboration = [
+            {
+                "recommendation": f"{self.REC_NAME}-{i}",
+                "subtype": long_subtype if i == 0 else "WORKLOAD_OVERPROVISIONED",
+                "monthly_saving": f"{i + 1}.00 USD/month",
+            }
+            for i in range(audit_report.MAX_CORROBORATION_ENTRIES + 2)
+        ]
+        uncovered = [
+            {
+                "name": f"{self.UNCOVERED_NAME}-{i}",
+                "subtype": "IDLE_CLUSTER",
+                "target": f"Cluster/idle-{i}",
+                "monthly_saving": f"{i + 10}.00 USD/month",
+            }
+            for i in range(audit_report.MAX_UNCOVERED_RECOMMENDATIONS_ROWS + 3)
+        ]
+        doc = self._cost_doc(corroboration=corroboration, uncovered=uncovered)
+        audit_report.validate_findings(doc, self.COST_AUDIT)
+        rendered = audit_report.render_issue_body(
+            doc,
+            generated_at=datetime(2026, 11, 27, tzinfo=timezone.utc),
+            audit_id=self.COST_AUDIT,
+        )
+        body = rendered.body
+        # Corroboration entries capped at MAX_CORROBORATION_ENTRIES with overflow footer.
+        self.assertIn(f"{self.REC_NAME}-{audit_report.MAX_CORROBORATION_ENTRIES - 1}", body)
+        self.assertNotIn(f"{self.REC_NAME}-{audit_report.MAX_CORROBORATION_ENTRIES}", body)
+        self.assertIn("_…and 2 more corroborating Recommender item(s)_", body)
+        # Corroboration text fields truncated to MAX_CORROBORATION_TEXT_CHARS.
+        self.assertNotIn(long_subtype, body)
+        # Uncovered recommendations table capped at MAX_UNCOVERED_RECOMMENDATIONS_ROWS.
+        self.assertIn(f"{self.UNCOVERED_NAME}-{audit_report.MAX_UNCOVERED_RECOMMENDATIONS_ROWS - 1}", body)
+        self.assertNotIn(f"{self.UNCOVERED_NAME}-{audit_report.MAX_UNCOVERED_RECOMMENDATIONS_ROWS}", body)
+        self.assertIn("| _…and 3 more_ |  |  |  |", body)
 
 
 if __name__ == "__main__":

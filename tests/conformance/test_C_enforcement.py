@@ -2723,6 +2723,139 @@ class C1IsolationIsStructural(unittest.TestCase):
                     "a peer other than the hindsight-api pod reaches the passwordless database",
                 )
 
+    def test_C1_default_install_sandboxes_model_executing_workloads_under_gvisor(self) -> None:
+        """Default installs sandbox every model-executing workload under gVisor.
+
+        Model-authored commands run in three workload classes: <agent>-shell,
+        AgentProfile workers, and A2A session pods. Wiring --enable-gvisor to
+        deployment.availability.runtimeClassName sandboxed only <agent>-gateway
+        (which holds SQLite databases and runs no model shell) while leaving all
+        three model-executing pod classes on the host kernel.
+
+        This pins all four halves of the default path together:
+        - Helm chart defaults set shellSandbox.runtimeClassName to "gvisor" and
+          leave deployment.availability.runtimeClassName empty (checked in
+          values.yaml and, when helm is installed, in a real rendered CR);
+        - Terraform full-install defaults agent_runtime_class to null so bare
+          Autopilot applies resolve sandbox_runtime_class to "gvisor" and wire
+          it to harness.experimental.shellSandbox while leaving availability
+          empty;
+        - the operator wires shellSandboxRuntimeClassName(agent) to
+          <agent>-shell, AgentProfile workers, and the A2A gateway's
+          A2A_SESSION_RUNTIME_CLASS env var, spelled identically in a2a/gateway,
+          where spawn.go applies it to pod.Spec.RuntimeClassName and checks it
+          before pod reuse;
+        - kube-agents-a2a-gateway-pod admits runtimeClassName == 'gvisor' (and
+          gates the GKE sandbox.gke.io/runtime selector and toleration on it).
+        """
+        gvisor = "gvisor"
+
+        # 1. Helm chart defaults.
+        values = yaml.safe_load(h.text("chart_values"))
+        pa_values = values["platformAgent"]
+        self.assertEqual(
+            gvisor,
+            pa_values["harness"]["experimental"]["shellSandbox"]["runtimeClassName"],
+            "chart default must sandbox model-executing workloads under gVisor",
+        )
+        self.assertEqual(
+            "",
+            pa_values["deployment"]["availability"]["runtimeClassName"],
+            "chart default must leave deployment.availability.runtimeClassName empty",
+        )
+        crs = h.objects_of_kind(h.helm_rendered(), "PlatformAgent")
+        self.assertEqual(1, len(crs))
+        spec = crs[0]["spec"]
+        self.assertEqual(
+            gvisor,
+            spec.get("harness", {}).get("experimental", {}).get("shellSandbox", {}).get("runtimeClassName"),
+        )
+        self.assertIsNone(spec.get("deployment", {}).get("availability"))
+
+        # 2. Terraform full-install defaults and wiring.
+        vars_tf = h.text("full_install_variables_tf")
+        var_block = self._one_match(
+            r'(?s)variable\s+"agent_runtime_class"\s*\{(.*?)\n\}',
+            vars_tf,
+            'variable "agent_runtime_class"',
+        )
+        self.assertRegex(
+            var_block,
+            r"(?m)^\s*default\s*=\s*null\s*$",
+            "agent_runtime_class must default to null so bare Autopilot applies inherit gvisor",
+        )
+        main_tf = h.text("full_install_main_tf")
+        rc_local = self._one_match(
+            r"(?s)\bsandbox_runtime_class\s*=\s*\((.*?)\n\s*\)",
+            main_tf,
+            "local.sandbox_runtime_class",
+        )
+        self.assertIn('var.create_cluster && var.cluster_mode == "autopilot" ? "gvisor" : ""', rc_local)
+        self.assertIn('var.enable_gvisor_node_pool ? "gvisor"', rc_local)
+        self.assertRegex(
+            main_tf,
+            r"(?s)shellSandbox\s*=\s*\{[^}]*runtimeClassName\s*=\s*local\.sandbox_runtime_class",
+            "full-install must wire local.sandbox_runtime_class to shellSandbox.runtimeClassName",
+        )
+        self.assertRegex(
+            main_tf,
+            r'(?s)availability\s*=\s*\{[^}]*runtimeClassName\s*=\s*""',
+            "full-install must leave deployment.availability.runtimeClassName empty",
+        )
+
+        # 3. Operator and gateway wiring for all three model-executing classes.
+        self.assertIn(
+            "RuntimeClassName: shellSandboxRuntimeClassName(agent)",
+            h.text("shell_sandbox_manifests_go"),
+        )
+        self.assertIn(
+            "RuntimeClassName: shellSandboxRuntimeClassName(agent)",
+            h.text("agentprofile_pool_go"),
+        )
+        op_a2a = h.text("a2a_session_runtime_operator")
+        op_env = self._one_match(
+            r'\ba2aSessionRuntimeClassEnvVar\s*=\s*"([^"]+)"',
+            op_a2a,
+            "operator a2aSessionRuntimeClassEnvVar",
+        )
+        gw_env = self._one_match(
+            r'\benvSessionRuntimeClass\s*=\s*"([^"]+)"',
+            h.text("a2a_gateway_config"),
+            "gateway envSessionRuntimeClass",
+        )
+        self.assertEqual(
+            op_env,
+            gw_env,
+            "operator and gateway disagree on the session RuntimeClass env var name",
+        )
+        gw_dep_body = _go_code(op_a2a, "buildA2AGatewayDeployment")
+        self.assertIn("shellSandboxRuntimeClassName(agent)", gw_dep_body)
+        self.assertIn("a2aSessionRuntimeClassEnvVar", gw_dep_body)
+
+        spawner = h.text("a2a_spawner")
+        spawn_body = _go_code(spawner, "sessionPodSpec")
+        self.assertIn("pod.Spec.RuntimeClassName = ptr.To(s.cfg.SessionRuntimeClass)", spawn_body)
+        reuse_body = _go_code(spawner, "podReusable")
+        self.assertIn("p.Spec.RuntimeClassName", reuse_body)
+
+        # 4. Admission policy admits gVisor session pods and gates GKE's injected fields on it.
+        policy_docs = h.yaml_documents("gateway_pod_policy")
+        policy = next(d for d in policy_docs if d.get("kind") == "ValidatingAdmissionPolicy")
+        variables = {v["name"]: v["expression"] for v in policy["spec"].get("variables", [])}
+        self.assertEqual(
+            "has(object.spec.runtimeClassName) && object.spec.runtimeClassName == 'gvisor'",
+            variables.get("isGvisor"),
+            "kube-agents-a2a-gateway-pod must define variables.isGvisor for gVisor admission",
+        )
+        validations = "\n".join(v["expression"] for v in policy["spec"]["validations"])
+        self.assertIn("!has(object.spec.runtimeClassName) || variables.isGvisor", validations)
+        self.assertIn(
+            "variables.isGvisor && has(t.key) && t.key == 'sandbox.gke.io/runtime'",
+            validations,
+            "sandbox.gke.io/runtime toleration must be gated on variables.isGvisor",
+        )
+        self.assertIn("variables.isGvisor && size(object.spec.nodeSelector) == 1", validations)
+
 
 class C2FailClosed(unittest.TestCase):
     """C2: anything the policy layer cannot parse, resolve or verify is refused."""

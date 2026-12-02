@@ -1,0 +1,116 @@
+{
+  "pairs": [
+    {
+      "primary_cluster": {
+        "name": "prod-primary",
+        "project": "example-prod",
+        "location": "us-central1",
+        "resourceLabels": {
+          "dr-role": "primary",
+          "dr-pair": "payments",
+          "dr-region": "europe-west9"
+        },
+        "nodePools": [
+          {
+            "name": "compute-n2d-pool",
+            "currentNodeCount": 12,
+            "config": {
+              "machineType": "n2d-standard-8"
+            }
+          },
+          {
+            "name": "gpu-l4-pool",
+            "currentNodeCount": 4,
+            "config": {
+              "machineType": "g2-standard-4",
+              "accelerators": [
+                {
+                  "acceleratorType": "nvidia-l4",
+                  "acceleratorCount": "1"
+                }
+              ]
+            }
+          },
+          {
+            "name": "general-e2-pool",
+            "currentNodeCount": 2,
+            "config": {
+              "machineType": "e2-standard-4"
+            }
+          }
+        ]
+      },
+      "dr_cluster": {
+        "name": "prod-dr",
+        "project": "example-prod",
+        "location": "europe-west9",
+        "resourceLabels": {
+          "dr-role": "dr",
+          "dr-pair": "payments"
+        },
+        "nodePools": [
+          {
+            "name": "standby-e2-pool",
+            "currentNodeCount": 1,
+            "config": {
+              "machineType": "e2-standard-4"
+            }
+          }
+        ]
+      },
+      "dr_region": "europe-west9",
+      "dr_machine_types": [
+        { "name": "e2-standard-4", "zone": "europe-west9-a", "guestCpus": 4 },
+        { "name": "e2-standard-4", "zone": "europe-west9-b", "guestCpus": 4 },
+        { "name": "n4-standard-8", "zone": "europe-west9-a", "guestCpus": 8 },
+        { "name": "c3-standard-8", "zone": "europe-west9-b", "guestCpus": 8 },
+        { "name": "g2-standard-4", "zone": "europe-west9-a", "guestCpus": 4 },
+        { "name": "g2-standard-4", "zone": "europe-west9-b", "guestCpus": 4 }
+      ],
+      "dr_quotas": [
+        { "metric": "CPUS", "limit": 200.0, "usage": 20.0 },
+        { "metric": "N4_CPUS", "limit": 128.0, "usage": 0.0 },
+        { "metric": "NVIDIA_L4_GPUS", "limit": 2.0, "usage": 0.0 }
+      ]
+    },
+    {
+      "primary_cluster": {
+        "name": "matching-primary",
+        "project": "example-prod",
+        "location": "us-central1",
+        "nodePools": [
+          {
+            "name": "web-n4-pool",
+            "currentNodeCount": 4,
+            "config": {
+              "machineType": "n4-standard-4"
+            }
+          }
+        ]
+      },
+      "dr_cluster": {
+        "name": "matching-dr",
+        "project": "example-prod",
+        "location": "us-east4",
+        "nodePools": [
+          {
+            "name": "web-n4-pool",
+            "currentNodeCount": 1,
+            "config": {
+              "machineType": "n4-standard-4"
+            }
+          }
+        ]
+      },
+      "dr_region": "us-east4",
+      "dr_machine_types": [
+        { "name": "n4-standard-4", "zone": "us-east4-a", "guestCpus": 4 },
+        { "name": "n4-standard-4", "zone": "us-east4-b", "guestCpus": 4 }
+      ],
+      "dr_quotas": [
+        { "metric": "CPUS", "limit": 200.0, "usage": 20.0 },
+        { "metric": "N4_CPUS", "limit": 64.0, "usage": 16.0 }
+      ]
+    }
+  ]
+}

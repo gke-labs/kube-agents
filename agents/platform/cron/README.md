@@ -212,7 +212,7 @@ its in-cluster reads (`--scope-readiness-excluded-clusters`). On an install that
 pod (`fleet_scope_targets.declared_scope_targets()`) and hands the script the
 resolved scope beside each `--project`, the `collector_args` the
 platform_control `fleet_scope` tool hands the SOPs less the cluster exclusion
-(`--scope-projects`, `--scope-unread`): the script reads a project inside the scope and refuses one
+(`--scope-projects`, `--scope-unread`, `--scope-network-hosts`): the script reads a project inside the scope and refuses one
 outside it, one listed but unread, a project number it cannot resolve, and any project in a
 sandbox still marked scoped after the scope is gone, each with the reason; the watch adds the
 install's remedy, and the table carries each as that project's failure, and a tick whose every project is
@@ -728,7 +728,7 @@ row ("Holding back: Open GitOps PR for x."). No task ids, block reasons or
 `hermes kanban` commands are shown in chat; `hermes kanban list` and `show` on
 the agent pod have them.
 
-In Slack and Google Chat, with `KAGE_SLACK_UX` on, each row carries Retry and Drop. When the
+In Slack, Google Chat and Microsoft Teams, with `KAGE_SLACK_UX` on, each row carries Retry and Drop. When the
 stuck cards are all a run says, the script leaves a card file beside its record
 (`kanban_board_health.card.json`): each row as printed, with the ids of the
 cards it stands for, and the text it printed. The relay posts that card in
@@ -741,7 +741,8 @@ and acts on one that has blocked again. The row is edited in place
 to "✓ Retrying. <name>, <time>" or "Dropped. <name>, <time>" ("No longer
 stuck. <name>, <time>" when the cards had already moved). Whoever the gateway would answer may
 press: the Home tab's admission rule on Slack, and the allowed-users list (`resolvePrincipal`) on Google Chat, where
-the rows are numbered and the buttons read "Retry 1" and "Drop 1". A tap is
+the rows are numbered and the buttons read "Retry 1" and "Drop 1", and the same list on Microsoft Teams, where
+the buttons sit under each row and the result is a line under it. A tap is
 never an agent turn. A run that also reports the board's other findings gets
 the text.
 
@@ -1083,6 +1084,17 @@ on each suspended job this roster ships, in the same write as the merge. It is
 the one exception to "the image wins every key it ships": a volume can hold
 `enabled: false` for a job this file enables. It can only hold a job off, and
 it never touches a job this file does not ship.
+
+An on-demand run turns a suspended job on: `cron.jobs.trigger_job` writes
+`enabled: true`. `agents/chat/scripts/cron_suspend_policy.py` runs in
+`profile-cron-tick` on every tick and writes `enabled: false` again, with the
+same `suspend_cron_jobs` rule, once the job carries no `manual_run_at` and no
+live `fire_claim`. Hermes removes both when the run completes, so the requested
+run happens once. A requested run that never completes leaves `manual_run_at`
+in place, and the job stays on until a later run completes. The record does
+not say why a job is on, so `hermes cron resume` on a suspended job is undone
+at the next tick as well. Under `platformFrontDoor`, where `profile-cron-tick`
+never fires, none of this runs.
 
 ## Retiring a watchdog
 
