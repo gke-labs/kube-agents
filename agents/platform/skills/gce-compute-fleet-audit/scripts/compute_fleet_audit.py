@@ -621,9 +621,9 @@ STARTUP_SCRIPT_KEYS = (
 # node (excluded_node_name), so §2.1 asks for no console. No count: the
 # instances are an excluded cluster's.
 EXCLUDED_STARTUP_TARGETS_REASON = (
-    "Each RUNNING instance here that runs a startup script is named as a node of a cluster "
-    "that the install excludes, and the credential broker refuses those consoles, so §2.1 "
-    "reads none on this project. Structural, not a missed read."
+    "Each RUNNING instance whose console §2.1 would read here is named as a node of a "
+    "cluster that the install excludes, and the credential broker refuses those consoles, so "
+    "§2.1 reads none on this project. Structural, not a missed read."
 )
 NO_STARTUP_SCRIPT_REASON = (
     "No Compute Engine instance on this project runs a startup script: none of "

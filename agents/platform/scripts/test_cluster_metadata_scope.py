@@ -36,7 +36,7 @@ NUMBERED = {"projectId": "123456789012", "location": "europe-west1", "clusterNam
 EXCLUDED_CLAUSE = (
     'NOT resource.labels.cluster_name=~"^(scratch)$"'
     ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(scratch-)"'
-    ' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates)/gk[e3]-(scratch-)"'
+    ' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-(scratch-)"'
 )
 
 
@@ -332,7 +332,7 @@ class MetadataScopeTest(unittest.TestCase):
             out[3],
             '(\nseverity>=ERROR\n) AND NOT resource.labels.cluster_name=~"^(legacy|scratch)$"'
             ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(legacy-|scratch-)"'
-            ' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates)/gk[e3]-(legacy-|scratch-)"',
+            ' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-(legacy-|scratch-)"',
         )
 
     def test_many_exclusions_still_make_three_terms(self):
@@ -352,6 +352,8 @@ class MetadataScopeTest(unittest.TestCase):
         for resource in (
             "projects/payments-staging/zones/us-central1-a/instances/gke-scratch-default-pool-87211b12-yw3r",
             "projects/payments-staging/zones/us-central1-a/disks/gk3-scratch-pool-1-362a4fd7-6qhq",
+            "projects/payments-staging/global/firewalls/gke-scratch-9d3b8e42-all",
+            "projects/payments-staging/regions/us-central1/addresses/gk3-scratch-9d3b8e42-pe",
         ):
             with self.subTest(resource=resource):
                 self.assertRegex(resource, regex)

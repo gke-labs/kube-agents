@@ -185,7 +185,7 @@ class AHelpFlagMeansTheSameThingToBothLayers(unittest.TestCase):
     CLAUSE = (
         'NOT resource.labels.cluster_name=~"^(scratch)$"'
         ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(scratch-)"'
-        ' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates)/gk[e3]-(scratch-)"'
+        ' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-(scratch-)"'
     )
     NOT_HELP = ("--help=false", "--help=", "-h=0")
     HELP = ("--help", "-h", "--help=true", "--help=1")

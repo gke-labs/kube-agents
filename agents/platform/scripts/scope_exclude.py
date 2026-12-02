@@ -169,10 +169,11 @@ NODE_NAME_START = "^gk[e3]-("
 NODE_NAME_END = ")"
 # The same names as the node's own resource in a resource name
 # (projects/P/zones/Z/instances/NAME), its boot disk, its group and its
-# template. Only those collections: a managed component's resource elsewhere
-# can be named gke-<word>, as gke-managed-filestorecsi is in a cluster's own
-# audit entries.
-NODE_SEGMENT_START = "/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates)/gk[e3]-("
+# template, and the cluster's firewall rules, addresses and forwarding rules,
+# which GKE names gke-<cluster>- or gk3-<cluster>- too. Only those Compute
+# collections: a managed component's resource elsewhere can be named
+# gke-<word>, as gke-managed-filestorecsi is in a cluster's own audit entries.
+NODE_SEGMENT_START = "/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-("
 # A node name alone can't tell cluster `prod` with pool `eu-x` from cluster
 # `prod-eu` with pool `x`, so excluding `prod` also matches every node of a
 # cluster whose name starts with `prod-`. A longer name is matched on the
