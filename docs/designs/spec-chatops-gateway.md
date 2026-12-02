@@ -326,7 +326,7 @@ click too, since both arrive as steers. A steer into a running task whose grant 
 `interactive` run claim (a person's own profile turn, #5624) from anyone but that task's
 requester is refused too (rule `steer-not-requester`), whatever their tier, and so is a steer into
 any task below such a turn (its owner is copied down the chain as each task is minted): it is not published,
-its author is not recorded, and the room is told only the requester can add to it.
+its author is not recorded, and the room is told only the requester can add to it. Past the ask bound (`AskTTL`), which clears who the requester was, even the requester's own steer is refused, and the room is told the task no longer takes input.
 
 **The busy notice.** The gateway tells a person when their turn is going to wait, on the
 turn's own status line. Once a fixed-route turn's task is on the bus, the gateway counts the
@@ -1575,7 +1575,11 @@ not be silent about it.
   the answer should carry. Those three are the whole of "await terminal of task id X". Replies
   come back the way the relay posts them - the placeholder, the rolling progress line's edits,
   the deliverable, the terminal - because what a verifier grades has to be what a customer would
-  have read. With `probe=1` the same read is also the **read route**: a pure read of the
+  have read. A post the relay offered with a kube-agents.chat/v1 message (spec-a2a-payloads.md,
+  "Chat messages") is preceded by a `chat` entry: that message, already validated, with its whole
+  text fallback in `text`, and, when it lays out a chain's final answer, `answerTo`: the chain root's
+  task id, the task the caller submitted. It records the layout a chat user would have seen, and is not a post:
+  the text posts after it are still the reply. An edit's chat message is not recorded. With `probe=1` the same read is also the **read route**: a pure read of the
   conversation's session record and of the active task's stream (or, with `task=`, of a named task the record owns, its active one or one of the last fifty it ran; another conversation's task, or one older than that, is not read; the named
   task's stream whether or not the record still holds it as active - the relay clears the active
   task when it posts the terminal, and that is how a harness reads a finished run's trace after
@@ -2907,7 +2911,10 @@ nothing out. A result recovered by replaying the stream after a restart arrives 
 `PostMessage` and `EditMessage` with the text and the chat message, beside the string `Post`
 and `Edit`. Discord, the inject door, the console and the A2A door answer
 `ErrTextOnly`, and the relay posts the text through `Post`, chunked under the cap, so each of
-them posts exactly what it posted before chat messages existed; Slack, Google Chat and Teams lay the
+them posts exactly what it posted before chat messages existed. The inject door first records the
+chat message it declines as a `chat` transcript entry (`InjectEntryChat`), with its whole text
+fallback and, for a chain's final answer, the task it answers (`answerTo`, from `OutMessage.AnswerTo`),
+so an eval can grade the layout; an edit's chat message is not recorded. Slack, Google Chat and Teams lay the
 message out ("Chat messages on Google Chat" under the Google Chat adapter, "Chat messages on Teams" under the Teams adapter), and Teams with its cards off answers `ErrTextOnly` too. The relay never hands the
 adapter a chat message without its text, and a backend that cannot hold one, or whose API
 refuses it, gets the text instead, once. Every carrier's `mark`, the terminal's included, is

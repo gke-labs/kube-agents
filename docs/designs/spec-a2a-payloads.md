@@ -1176,7 +1176,8 @@ and only when the operator renders `A2A_CARD_STOP=true` (spec-chatops-gateway, S
 ### Rules
 
 - **The text fallback is the answer.** It stands alone, because a consumer that is not a
-  chat renderer (another agent, the eval, an older gateway) reads only it. The chat
+  chat renderer (another agent, the eval's answer checks, an older gateway) reads only it; the
+  eval's `reply_chat` check reads the chat message the inject door records, for its layout alone. The chat
   message lays out the same content and adds no fact the text lacks, except an answer's
   next step (`next`), an optional follow-up the text's own offer, if any, already makes. A
   chat message with no text fallback is invalid, except the terminal mark-only one above.

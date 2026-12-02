@@ -462,16 +462,6 @@ FIXTURE_NOT_READY = {
         "omitting cpuCfsQuota against a live cpuCfsQuota=false GKE pool) planted "
         "on the seeded fleet"
     ),
-    # Fixture planted in bench/tf/fleet/main.tf (psc-rejected-endpoint); parked
-    # until the postsubmit fleet reconcile applies it across the pool projects
-    # and the fixture-state scan reads it healthy on every one, after which a
-    # follow-up rebinds the case to the role, drops its per-run stack (whose
-    # network creates the lane's runner may not make) and returns its
-    # validated-capabilities suite lines.
-    "networking-psc-routing-deadlock-baseline": (
-        "#3978: needs psc-rejected-endpoint (forwarding-rule/psc-reject-ep-*) applied to every "
-        "pool project by the postsubmit fleet reconcile, then the case rebound to it"
-    ),
     # #5190: Cloud Recommender requires 8+ days of history to emit active cost
     # recommendations, and CI pool projects do not yet have
     # recommender.googleapis.com enabled or roles/recommender.viewer bound.
@@ -858,6 +848,7 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     "worker_commands": ("required_patterns", "forbidden_patterns", "required_runs", "forbidden_runs", "forbidden_result_patterns"),
     "worker_agents": ("required_agents",),
     "delegated_to": ("required_addressees", "forbidden_addressees", "min_children", "max_children"),
+    "reply_chat": ("headline", "next_step", "min_choices"),
     "worker_budget": ("budget",),
     "replay_card": ("status_in", "status_not_in", "comment_phrases", "decoy_status_in"),
     # No assertion field: "the gateway would post nothing" is the assertion; `reply` only picks

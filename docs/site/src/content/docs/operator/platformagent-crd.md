@@ -385,6 +385,9 @@ renders the list from `platformAgent.harness.eventWatcher.alertExclude`; a `helm
 removes the last rule removes the whole `eventWatcher` block from the CR, `enabled: false` with it,
 so set the emergency stop again after one.
 
+[Event watcher tuning and cost](/kube-agents/deploy/event-watcher-tuning/) maps these fields, and
+the watcher's other settings, to their effect on alert noise and on token spend.
+
 ### `spec.harness.driftDetector`
 
 The `drift-detector` runs beside the watcher in the gateway pod's `agent-api-auth` sidecar. It pulls
