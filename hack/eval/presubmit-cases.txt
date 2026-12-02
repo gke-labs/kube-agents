@@ -339,4 +339,4 @@
 #   superseded here by reliability-pdb-probe; and on 2026-09-15 the nine
 #   cases this file's predecessor held commented out.
 # DO NOT MERGE: twin-only, the compliance-audit canary case
-fleet-audit-canary-shadow-run-stores-only
+./tasks/fleet-audit-canary-shadow-run-stores-only/task.yaml
