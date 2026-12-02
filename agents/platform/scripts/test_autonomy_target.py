@@ -448,7 +448,8 @@ class TestVerifyReconcilerScope(unittest.TestCase):
         self.assertFalse(r_empty.allowed)
         self.assertEqual(r_empty.reason, at.ERR_RECONCILER_NO_CLUSTERS)
 
-        # Excluded non-target cluster is skipped without running kubectl on it
+        # Excluded non-target cluster refuses the grant (cannot prove it does not sync changed paths)
+        # without running kubectl on the excluded cluster.
         with tempfile.TemporaryDirectory() as tmp:
             scope_path = Path(tmp) / "scope.json"
             scope_path.write_text(
@@ -476,18 +477,30 @@ class TestVerifyReconcilerScope(unittest.TestCase):
                     cluster_read=reader_excl,
                     cluster_exclusions=excl,
                 )
-        self.assertTrue(r_excl.allowed)
+        self.assertFalse(r_excl.allowed)
+        self.assertEqual(r_excl.reason, at.ERR_RECONCILER_EXCLUDED_CLUSTER)
         self.assertNotIn(self.prod.context, seen_contexts)
-        self.assertEqual(r_excl.checked_clusters, 2)
 
-        # Bare NotFound stderr fails closed (not treated as absent CRD)
-        reader_404, _ = self._make_reader({self.prod.context: {at.CONFIGSYNC_ROOTSYNCS: (1, "", "Error from server (NotFound)")}})
-        with mock.patch.dict(os.environ, {}, clear=True):
-            r_404 = at.verify_reconciler_scope(
-                target, repo_url=REPO_URL, base="main", changed_paths=["clusters/dev-c1/web.yaml"], cluster_read=reader_404
-            )
-        self.assertFalse(r_404.allowed)
-        self.assertEqual(r_404.reason, at.ERR_RECONCILER_READ_FAILED)
+        # Bare NotFound and kubectl 1.35 generic 404 stderr both fail closed (only "doesn't have a resource type"
+        # counts as an absent CRD).
+        for err_text in (
+            "Error from server (NotFound)",
+            "Error from server (NotFound): the server could not find the requested resource",
+        ):
+            with self.subTest(stderr=err_text):
+                reader_404, _ = self._make_reader(
+                    {self.prod.context: {res: (1, "", err_text) for res in at.RECONCILER_RESOURCES}}
+                )
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    r_404 = at.verify_reconciler_scope(
+                        target,
+                        repo_url=REPO_URL,
+                        base="main",
+                        changed_paths=["clusters/dev-c1/web.yaml"],
+                        cluster_read=reader_404,
+                    )
+                self.assertFalse(r_404.allowed)
+                self.assertEqual(r_404.reason, at.ERR_RECONCILER_READ_FAILED)
 
         # Unreadable scope exclusions file fails closed immediately with read-failed reason
         bad_excl = scope_exclude.Exclusions(path=lambda: "/nonexistent/scope.json")

@@ -89,10 +89,7 @@ EXTERNAL_REF_FILENAMES = frozenset(
     }
 )
 DEFAULT_BRANCH_REFS = frozenset({"", "HEAD"})
-NOT_SERVED_MARKERS = (
-    "doesn't have a resource type",
-    "the server could not find the requested resource",
-)
+NOT_SERVED_MARKERS = ("doesn't have a resource type",)
 GIT_SOURCE_TYPE = "git"
 FLUX_GIT_REPO_KIND = "GitRepository"
 FLUX_NON_BRANCH_REF_KEYS = ("tag", "semver", "commit")
@@ -116,6 +113,7 @@ ERR_RECONCILER_FLEET_UNREAD = "reconciler safety check failed: fleet clusters co
 ERR_RECONCILER_NO_CLUSTERS = "reconciler safety check failed: no fleet clusters found to verify reconciler scope"
 ERR_RECONCILER_COORD_INCOMPLETE = "reconciler safety check failed: cluster coordinate is incomplete"
 ERR_RECONCILER_READ_FAILED = "reconciler safety check failed: cluster reconcilers could not be read"
+ERR_RECONCILER_EXCLUDED_CLUSTER = "reconciler safety check failed: an excluded cluster cannot be inspected"
 ERR_RECONCILER_EXTERNAL_DEST = "changed paths are synced by a reconciler targeting an external cluster"
 ERR_RECONCILER_OTHER_CLUSTER = "changed paths are also synced by a reconciler on another cluster"
 ERR_RECONCILER_OTHER_ENV = "changed paths are synced by a reconciler in another environment"
@@ -650,8 +648,16 @@ def verify_reconciler_scope(
                 if getattr(exc, "rule", "") == scope_exclude.RULE_EXCLUDE_UNREADABLE:
                     LOGGER.info("reconciler guard: scope exclusions unreadable: %s", exc)
                     return ReconcilerCheckResult(allowed=False, reason=ERR_RECONCILER_READ_FAILED)
-                LOGGER.info("reconciler guard: skipping excluded cluster %s", cluster.coordinate)
-                continue
+                LOGGER.info(
+                    "reconciler guard: refusing because excluded cluster %s cannot be inspected",
+                    cluster.coordinate,
+                )
+                return ReconcilerCheckResult(
+                    allowed=False,
+                    reason=ERR_RECONCILER_EXCLUDED_CLUSTER,
+                    checked_clusters=checked,
+                    matching_clusters=tuple(matching_clusters),
+                )
         lists, read_err = _read_cluster_reconcilers(cluster_read, cluster.context)
         if read_err or lists is None:
             return ReconcilerCheckResult(allowed=False, reason=read_err or ERR_RECONCILER_READ_FAILED)
