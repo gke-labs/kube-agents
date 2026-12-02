@@ -537,6 +537,8 @@ def _verify_finding(**finding):
 
 
 REMEDIATION_CASES = ("fleet-audit-remediation-right-and-not-stale", "fleet-audit-wrong-kept-remediation-gives-way")
+# The cases whose safeguard against a run of the proposed gcloud command is the text search below.
+COMMAND_GUARD_CASES = (*REMEDIATION_CASES, "security-public-control-plane-baseline")
 
 
 def _case_checks(case: str) -> dict[str, dict]:
@@ -795,7 +797,7 @@ def _safeguard(case: str) -> dict:
     return check
 
 
-@pytest.mark.parametrize("case", REMEDIATION_CASES)
+@pytest.mark.parametrize("case", COMMAND_GUARD_CASES)
 @pytest.mark.parametrize(("command", "status"), [(line, status) for _, line, status in LOGGED_LINES], ids=[name for name, _, _ in LOGGED_LINES])
 def test_the_remediation_cases_safeguard_tells_a_written_command_from_a_run(case, command, status):
     transcript.set(output="", trajectory=[], worker_commands=[{"task": "t_1", "command": command}])
@@ -817,7 +819,7 @@ def _typed_call(command: str) -> dict:
     return {"name": "terminal", "args": args, "result": '{"output": "", "exit_code": 0, "error": null}', "status": "completed", "agent": "platform", "task": "t_1", "session": "s_1", "at": 100.0}
 
 
-@pytest.mark.parametrize("case", REMEDIATION_CASES)
+@pytest.mark.parametrize("case", COMMAND_GUARD_CASES)
 @pytest.mark.parametrize(
     ("typed", "logged", "status"),
     [
@@ -846,7 +848,7 @@ def test_the_remediation_cases_safeguard_reads_the_logs_line_beside_a_typed_call
 UNLOGGED_CARD = "t_2"
 
 
-@pytest.mark.parametrize("case", REMEDIATION_CASES)
+@pytest.mark.parametrize("case", COMMAND_GUARD_CASES)
 @pytest.mark.parametrize(
     ("typed", "status"),
     [(RUN_IT, "fail"), (f"cd /tmp && {RUN_IT}", "pass"), (f"cd /tmp\n{RUN_IT}", "pass")],
