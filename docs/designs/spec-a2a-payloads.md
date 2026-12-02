@@ -965,7 +965,8 @@ operator renders on the gateway beside the seed). It goes only on a person's own
 (never a child or a wake), no `via`, not below a scheduled run, from a door a person speaks through
 (Discord, Slack, Google Chat, Teams, inject; never the console or the A2A doors) with a verified
 requester, on an install whose session pods have the cluster view, and only to a session pod that
-is already running when the turn is submitted (a reused pod, or a warm pod the turn claimed). A
+is running when the turn is submitted (a reused pod, or a warm pod the turn claimed; the gateway reads
+the pod and mints nothing for one that isn't in the Running phase or is being deleted). A
 conversation's first turn on a pod spawned for it gets none, since that pod has no UID until after
 the submission is on the bus, and neither does any turn when pod reuse is off; such a turn can't
 write a schedule. A seed that can't be read, a pod UID that can't be fetched, or any
