@@ -2489,6 +2489,11 @@ profiles:
     # only says it can't and stops.
     allowedTiers:
       - unattended
+    # The profile's tasks delegate each cluster's checks to the cluster
+    # profile (spec.delegates, #6789): its worker offers them the delegate
+    # tool. A child is still held to the gateway's delegation checks (tier,
+    # scope, chain), whatever this says.
+    delegates: true
     lifecycle:
       activeDeadlineSeconds: 3600
       ttlSecondsAfterFinished: 600
