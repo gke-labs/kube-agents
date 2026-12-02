@@ -183,9 +183,9 @@ The A2A stack, per pod:
 
 `--accept-no-network-policy` installs onto a cluster that has neither Dataplane V2 nor the Calico addon
 without modifying it (unavailable when `--enable-web-console` / `WEB_CONSOLE_ENABLED=true` is enabled,
-because the web console requires NetworkPolicy enforcement to confine access to `kubectl port-forward`).
+because the web console requires NetworkPolicy enforcement to confine access to `kubectl port-forward`). The A2A console isn't run on such an install either (below).
 The install works: every NetworkPolicy it ships is accepted by the API server
-and enforced by nothing, so nothing crashes and nothing degrades functionally. What is lost is
+and enforced by nothing, so nothing crashes, and apart from the A2A console nothing degrades functionally. What is lost is
 confinement, and it is the confinement of kube-agents' own workloads rather than yours:
 
 - The agent pod's ingress restriction and its egress confinement. Enforced, external egress is port
@@ -206,9 +206,7 @@ enforces. The pre-flight summary shows the choice as `NetworkPolicy Enforcement:
 
 The A2A console requires NetworkPolicy enforcement too. On a `PlatformAgent` carrying that
 annotation, the operator runs no `<agent>-a2a-console`, and the `PlatformAgent` reports the
-`A2AConsole` condition as `False` with the reason `NetworkPolicyNotEnforced`. Once the cluster
-enforces and the installer has run again, which removes the annotation, the console comes back on
-the next reconcile. A direct Helm install, or a kind cluster, runs no enforcement check and stamps no
+`A2AConsole` condition as `False` with the reason `NetworkPolicyNotEnforced`. Once the cluster enforces and the installer has run again, which removes the annotation (or, on a direct Helm install that set it, once you remove it), the console comes back on the next reconcile. A direct Helm install, or a kind cluster, runs no enforcement check and stamps no
 annotation: on a cluster that enforces no NetworkPolicy, set
 `platformAgent.annotations."kubeagents.x-k8s.io/network-policy-enforcement"=absent-accepted` yourself,
 so that the operator holds the A2A console back there too.

@@ -4,6 +4,7 @@ Canonical GKE-oriented Helm chart for deploying the Kube-Agents Kubernetes Opera
 
 ## Prerequisites
 
+- NetworkPolicy enforcement on the cluster (Dataplane V2 or Calico): the chart's NetworkPolicies need it, and the A2A console requires it. On a cluster without it, set `platformAgent.annotations."kubeagents.x-k8s.io/network-policy-enforcement": absent-accepted` so the operator holds the A2A console back
 - Kubernetes 1.29+ (GKE Autopilot or Standard) — the credential proxy is a native sidecar, and `SidecarContainers` is beta and on by default from 1.29 (alpha and off in 1.28, GA in 1.33)
 - A Google Service Account (GSA) with a Workload Identity binding to the credential
   broker's Kubernetes ServiceAccount — `kubeagents-platform-agent` in the release

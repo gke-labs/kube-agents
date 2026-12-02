@@ -334,9 +334,10 @@ func buildA2AConsoleNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkin
 }
 
 // networkPolicyEnforcementAnnotation is the record an install leaves on its
-// PlatformAgent of whether the cluster enforces NetworkPolicy: install.sh and
-// the Terraform composition stamp absent-accepted when the install proceeded
-// onto a cluster that enforces none (install.sh's NP_ENFORCEMENT_* values).
+// PlatformAgent of whether the cluster enforces NetworkPolicy: the Terraform
+// composition (which install.sh runs) stamps absent-accepted from what it read
+// of the cluster when the install proceeded onto one that enforces none, and a
+// direct Helm install can set it through platformAgent.annotations.
 const (
 	networkPolicyEnforcementAnnotation = "kubeagents.x-k8s.io/network-policy-enforcement"
 	networkPolicyAbsentAccepted        = "absent-accepted"
