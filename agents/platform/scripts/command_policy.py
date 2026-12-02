@@ -879,10 +879,13 @@ _KUBECTL_SECRET_READ_MESSAGE = (
 
 # The Secrets the operator generates for a PlatformAgent's bus and signing
 # keys, named `<agent><suffix>` (k8s-operator/api/v1alpha1
-# A2ACredentialSecretNames). A brokered kubectl command that names one of them
-# as a Secret, under any verb, is refused with its own rule id, ahead of the
-# Secret-read and raw-path rules that refuse most of the same commands. The
-# agent name is the install's, so a name is matched by its suffix.
+# A2ACredentialSecretNames). A brokered kubectl read that names one of them as
+# a Secret is refused with its own rule id, ahead of the Secret-read and
+# raw-path rules that refuse the same commands; writes are refused earlier, by
+# kubernetes.read-only. `auth can-i` and events reads stay with the existing
+# rules: both return metadata only. The agent name is the install's, so a name
+# is matched by its suffix. TestCommandPolicyNamesEveryOperatorKeySecret
+# (k8s-operator) keeps this list equal to A2ACredentialSecretNames.
 KUBERNETES_OPERATOR_KEY_SECRET_RULE = "kubernetes.operator-key-secret-forbidden"
 OPERATOR_KEY_SECRET_SUFFIXES: tuple[str, ...] = (
     "-a2a-task-signing-key",
@@ -897,6 +900,11 @@ _OPERATOR_KEY_SECRET_MESSAGE = (
     "Commands that name one of the operator's own key Secrets are refused through the credential broker. "
     + _ACTION_BOUNDARY_NOTICE
 )
+# Flags whose value is a namespace or a label selector, never a resource kind:
+# their values are not read for the Secret kind or a key Secret's name.
+_KEY_SECRET_IGNORED_VALUE_FLAGS = frozenset({"-n", "--namespace", "-l", "--selector"})
+# `kubectl get events` spellings, which list Event objects (metadata only).
+_EVENTS_RESOURCE_SPELLINGS = frozenset({"ev", "event", "events", "events.v1", "events.v1.", "events.events.k8s.io"})
 # What separates the parts of one kubectl argument that may each name a
 # resource: a comma-joined target list, a flag's or a selector's `=`/`==`,
 # and quotes or whitespace carried inside one argument.
@@ -1694,7 +1702,23 @@ def _kubectl_operator_key_secret_refusal(argv: list[str], verb: tuple[str, ...])
     ending in a suffix under another kind (`pod/<name>`, `configmap <name>`)
     is not refused here, nor is a name that only holds a suffix in its middle.
     """
-    texts = [_percent_decode(token).lower() for token in argv[1:]]
+    if verb[:1] in (("auth",), ("events",)):
+        return None
+    texts: list[str] = []
+    skip_value = False
+    for token in argv[1:]:
+        if skip_value:
+            skip_value = False
+            continue
+        if token in _KEY_SECRET_IGNORED_VALUE_FLAGS:
+            skip_value = True
+            continue
+        if token.partition("=")[0] in _KEY_SECRET_IGNORED_VALUE_FLAGS:
+            continue
+        texts.append(_percent_decode(token).lower())
+    positionals = [text for text in texts if not text.startswith("-")]
+    if positionals[1:2] and positionals[1].split(",")[0] in _EVENTS_RESOURCE_SPELLINGS:
+        return None
     if not any(_operator_key_secret_word(text) for text in texts):
         return None
     if not any(_argument_names_secret_kind(text) for text in texts):
