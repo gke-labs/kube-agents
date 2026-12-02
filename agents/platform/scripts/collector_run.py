@@ -102,6 +102,11 @@ PAGED_SUMMARY_FORMAT = "{items} items in {pages} pages; sha256 {digest}"
 #: recorded read binds the cluster's kubeconfig to.
 CHAIN_SEPARATOR = "; "
 KUBECONFIG_VAR = "KUBECONFIG"
+#: Path segment and DNS-label shape for a namespaced raw collection read
+#: (`/api/v1/namespaces/<ns>/pods`), matching `command_policy._RAW_SEGMENT`.
+NAMESPACES_PATH_SEGMENT = "namespaces"
+PATH_SEPARATOR = "/"
+NAMESPACE_SEGMENT_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
 #: Regional GCE quota reads shared by `fleet_stockout.py`, `patch_readiness.py`
 #: and `fleet_upgrade_report.py`. One owner so every consumer sends the exact
@@ -261,8 +266,8 @@ LIST_KINDS: dict[str, ListKind] = {
     "cronjobs": ListKind("/apis/batch/v1/cronjobs", "batch/v1", "CronJob"),
     "jobs": ListKind("/apis/batch/v1/jobs", "batch/v1", "Job"),
     "endpointslices": ListKind("/apis/discovery.k8s.io/v1/endpointslices", "discovery.k8s.io/v1", "EndpointSlice"),
-    # No collector pages these; they are here because the policy admits them
-    # for the capacity-obtainability skill and the two tables are one set.
+    # Admitted for the capacity-obtainability skill; `pods.metrics.k8s.io` is
+    # also paged by `collect.py` for obtainability §3.33.
     "nodes.metrics.k8s.io": ListKind("/apis/metrics.k8s.io/v1beta1/nodes", "metrics.k8s.io/v1beta1", "NodeMetrics"),
     "pods.metrics.k8s.io": ListKind("/apis/metrics.k8s.io/v1beta1/pods", "metrics.k8s.io/v1beta1", "PodMetrics"),
     "ingresses": ListKind("/apis/networking.k8s.io/v1/ingresses", "networking.k8s.io/v1", "Ingress"),
@@ -419,18 +424,37 @@ def canonical_resource(name: str) -> str:
     return resource
 
 
+def collection_path(resource: str, *, namespace: str | None = None) -> str:
+    """The API collection path for `resource`, scoped to `namespace` when given."""
+    canonical = canonical_resource(resource)
+    base = LIST_KINDS[canonical].path
+    if namespace is None:
+        return base
+    if not NAMESPACE_SEGMENT_RE.fullmatch(namespace):
+        raise ValueError(f"{namespace!r} is not a valid namespace segment for a raw read")
+    prefix, segment = base.rsplit(PATH_SEPARATOR, 1)
+    return f"{prefix}{PATH_SEPARATOR}{NAMESPACES_PATH_SEGMENT}{PATH_SEPARATOR}{namespace}{PATH_SEPARATOR}{segment}"
+
+
 def list_argv(
-    resource: str, *, limit: int | None = None, continue_token: str = "", query: dict[str, str] | None = None
+    resource: str,
+    *,
+    limit: int | None = None,
+    continue_token: str = "",
+    query: dict[str, str] | None = None,
+    namespace: str | None = None,
 ) -> list[str]:
     """The `kubectl get --raw` argv for one page of `resource`: the collection
-    path with `limit`, the extra `query` (a field or label selector), and the
-    `continue` token when one is being followed, percent-encoded."""
+    path (scoped to `namespace` when given) with `limit`, the extra `query`
+    (a field or label selector), and the `continue` token when one is being
+    followed, percent-encoded."""
     canonical = canonical_resource(resource)
     params: dict[str, str] = {LIMIT_KEY: str(limit or PAGE_SIZE_BY_RESOURCE.get(canonical, PAGE_SIZE))}
     params.update(query or {})
     if continue_token:
         params[CONTINUE_KEY] = continue_token
-    return ["kubectl", "get", KUBECTL_RAW_FLAG, f"{LIST_KINDS[canonical].path}{QUERY_MARK}{urllib.parse.urlencode(params)}"]
+    path = collection_path(canonical, namespace=namespace)
+    return ["kubectl", "get", KUBECTL_RAW_FLAG, f"{path}{QUERY_MARK}{urllib.parse.urlencode(params)}"]
 
 
 def failed_page_text(argv: list[str]) -> str:
@@ -450,7 +474,13 @@ def failed_page_text(argv: list[str]) -> str:
     return shlex.join(shown)
 
 
-def paged_command_text(resources: Iterable[str], *, query: dict[str, str] | None = None, kubeconfig=None) -> str:
+def paged_command_text(
+    resources: Iterable[str],
+    *,
+    query: dict[str, str] | None = None,
+    namespace: str | None = None,
+    kubeconfig=None,
+) -> str:
     """The shell line a paged read is recorded as: each kind's first page under
     the kubeconfig the reads ran under; a reader follows `continue`. One kind is
     `KUBECONFIG=<path> kubectl get --raw …`, the assignment scoping to the one
@@ -461,7 +491,7 @@ def paged_command_text(resources: Iterable[str], *, query: dict[str, str] | None
     because the line is published under `audit_report.MAX_COMMAND_CHARS`, and
     fifteen copies of a profile-directory path put a collector's chain over it
     (`test_fleet_waste` holds the longest chain under the cap)."""
-    reads = [shlex.join(list_argv(resource, query=query)) for resource in resources]
+    reads = [shlex.join(list_argv(resource, query=query, namespace=namespace)) for resource in resources]
     if not kubeconfig:
         return CHAIN_SEPARATOR.join(reads)
     assignment = f"{KUBECONFIG_VAR}={shlex.quote(str(kubeconfig))}"
@@ -490,6 +520,7 @@ def paged_list(
     *,
     run: RunFn,
     query: dict[str, str] | None = None,
+    namespace: str | None = None,
     page_size: int | None = None,
     max_pages: int | None = None,
     digest: "hashlib._Hash | None" = None,
@@ -517,7 +548,7 @@ def paged_list(
     pages = 0
     first_argv: list[str] | None = None
     while True:
-        argv = list_argv(resource, limit=page_size, continue_token=token, query=query)
+        argv = list_argv(resource, limit=page_size, continue_token=token, query=query, namespace=namespace)
         first_argv = first_argv or argv
         result = run(argv, **run_kwargs)
         elapsed += result.duration_s
@@ -556,6 +587,7 @@ def paged_dump(
     *,
     run: RunFn,
     query: dict[str, str] | None = None,
+    namespace: str | None = None,
     max_pages: int | None = None,
     **run_kwargs,
 ) -> tuple[dict | None, Run]:
@@ -572,7 +604,7 @@ def paged_dump(
     first: Run | None = None
     for resource in resources:
         items, result, kind_pages = paged_list(
-            resource, run=run, query=query, max_pages=max_pages, digest=digest, **run_kwargs
+            resource, run=run, query=query, namespace=namespace, max_pages=max_pages, digest=digest, **run_kwargs
         )
         elapsed += result.duration_s
         pages += kind_pages
@@ -589,11 +621,41 @@ def paged_dump(
     )
 
 
-def run_and_gate(argv: list[str], *, run: RunFn, env: dict | None = None) -> tuple[object | None, Run]:
+PERMISSION_DENIED_RE = re.compile(
+    r"permission[ _]denied|iam_permission_denied|does not have permission|denied on resource"
+    r"|403 forbidden|(?:httperror|http error|http|code|status|error)(?:['\"]?\s*[=:]\s*['\"]?|\s+\(?|\s*\()403\b",
+    re.IGNORECASE,
+)
+
+
+def append_entry_text(entry: dict, field: str, text: str) -> None:
+    """Append `text` once to a semicolon-separated string field on a manifest entry."""
+    clean = str(text or "").strip()
+    if not clean:
+        return
+    existing = str(entry.get(field) or "").strip()
+    if not existing:
+        entry[field] = clean
+    elif clean not in existing:
+        entry[field] = f"{existing}; {clean}"
+
+
+def run_and_gate(
+    argv: list[str],
+    *,
+    run: RunFn,
+    env: dict | None = None,
+    timeout: int | None = None,
+) -> tuple[object | None, Run]:
     """One JSON-producing command behind a fail-closed gate: `(None, run)` when
     the command failed, printed nothing, or printed something that is not JSON,
     so a caller never reads a truncated or empty answer as "nothing here"."""
-    result = run(argv) if env is None else run(argv, env=env)
+    kwargs: dict[str, object] = {}
+    if env is not None:
+        kwargs["env"] = env
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    result = run(argv, **kwargs) if kwargs else run(argv)
     if result.rc != 0 or not result.stdout.strip():
         return None, result
     try:

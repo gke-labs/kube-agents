@@ -1072,7 +1072,10 @@ def github_enterprise_ref(entry: str, host: str | None = None) -> tuple[str, str
 
 # The operator's read-only projection of the gitops-state ConfigMap
 # (`gitopsStateDir` in `platformagent_manifests.go`). The agent container, the
-# shell sandbox and the credential proxy all mount it here.
+# shell sandbox and the credential proxy all mount it here, and AgentProfile
+# workers mount the operator's copy of it (`copyProfileGitopsState` in
+# `agentprofile_pool.go`), which holds only managed_repos, context_repos,
+# gitops_repo and github_host.
 GITOPS_STATE_DIR = "/etc/gitops"
 DEFAULT_GITOPS_STATE_PATH = GITOPS_STATE_DIR + "/managed_repos"
 # How long `_read_state_key`'s ConfigMap fallback read waits on the API server

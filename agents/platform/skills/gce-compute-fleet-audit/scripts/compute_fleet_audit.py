@@ -726,7 +726,7 @@ NO_GKE_NODES_REASON = (
 # leaves out. The operator's choice, so not a coverage gap.
 EXCLUDED_GKE_NODES_REASON = (
     "Every RUNNING GKE node on this project belongs to a cluster that the install's "
-    "declared scope leaves out ({total} node(s)), so §2.6 has no node in scope whose "
+    "declared scope leaves out, so §2.6 has no node in scope whose "
     "connection tracking table could be full. Structural, not a missed read."
 )
 # The `checks_unevaluated` cases for §2.6: a read of this run failed, so
@@ -896,6 +896,11 @@ class SlugReads:
         self.commands.append(command)
         self.duration_s += result.duration_s
         self._digest.update((result.stdout or "").encode("utf-8"))
+
+    def lead(self, command: str) -> None:
+        """Move one recorded command to the front. Only the order of the
+        record changes; the digest keeps the order in which the reads came."""
+        self.commands.insert(0, self.commands.pop(self.commands.index(command)))
 
     def hexdigest(self) -> str:
         return self._digest.hexdigest()
@@ -1660,13 +1665,17 @@ def shown_names(names: list[str]) -> str:
     return shown
 
 
-def check_conntrack_saturation(entries: list, units: dict[str, dict], *, at_least: bool = False) -> list[dict]:
+def check_conntrack_saturation(
+    entries: list, units: dict[str, dict], *, at_least: bool = False, floors: frozenset = frozenset()
+) -> list[dict]:
     """§2.6: one hit for each GKE node pool whose nodes' serial console log
     carries the kernel's line for a full connection tracking table.
 
     `entries` are Cloud Logging entries, `units` is `conntrack_units`' answer,
     and `at_least` says that a read filled its page, so every count is a
-    floor. A pool is the unit because a node's name changes with each repair
+    floor. `floors` holds the `ledger_segment` of each pool whose count alone
+    is a floor: a pool of several zones read through one instance group and
+    not another. A pool is the unit because a node's name changes with each repair
     and upgrade, and a finding per node would open a new one each time; the
     lines of a node that was deleted since count for its pool, because its
     name still carries the group's base name. An entry of an instance that is
@@ -1689,9 +1698,9 @@ def check_conntrack_saturation(entries: list, units: dict[str, dict], *, at_leas
         if stamp:
             group["stamps"].append(stamp)
     hits: list[dict] = []
-    prefix = CONNTRACK_AT_LEAST if at_least else ""
     for key in sorted(groups):
         group = groups[key]
+        prefix = CONNTRACK_AT_LEAST if at_least or key in floors else ""
         objects = sorted(group["objects"])
         pools = [group["objects"][obj] for obj in objects if group["objects"][obj]]
         total = sum(group["lines"].values())
@@ -2247,7 +2256,7 @@ def collect_project(project: str, *, run: RunFn = default_run) -> dict | None:
             conntrack_cause = UNREAD_GKE_NODES_REASON
             conntrack_error = _failure_text(nodes_argv, nodes_result)
         elif not nodes:
-            reason = EXCLUDED_GKE_NODES_REASON.format(total=len(left_out)) if left_out else NO_GKE_NODES_REASON
+            reason = EXCLUDED_GKE_NODES_REASON if left_out else NO_GKE_NODES_REASON
             not_applicable.append({"check": CONNTRACK_SLUG, "reason": reason})
         else:
             reads.setdefault(CONNTRACK_SLUG, SlugReads()).add(shlex.join(nodes_argv), nodes_result)
@@ -2299,22 +2308,44 @@ def collect_project(project: str, *, run: RunFn = default_run) -> dict | None:
                                 unit = conntrack_unit(units, instance)
                                 if unit:
                                     first_read.setdefault(ledger_segment(units[unit]["object"]), command)
+                        # The first log read leads the record, ahead of the two list
+                        # reads, where it fits whole with the count of the reads after
+                        # it: a clipped record keeps its first part whole and counts the
+                        # rest. A read of many long group names (about 28) does not fit, and
+                        # the record keeps its run order.
+                        first_command = lines.pages[0][0]
+                        if len(first_command) <= MAX_COMMAND_CHARS - JOIN_TAIL_BUDGET_CHARS:
+                            reads[CONNTRACK_SLUG].lead(first_command)
                         # A full page anywhere makes every count a floor.
                         floor = any(len(page) >= CONNTRACK_LOG_LIMIT for _command, _result, page in lines.pages)
-                        for hit in check_conntrack_saturation(entries, units, at_least=floor):
+                        # A pool with an instance group that no read reached has a
+                        # count that is a floor of its own.
+                        partly = frozenset(ledger_segment(units[unit]["object"]) for unit in lines.unread)
+                        for hit in check_conntrack_saturation(entries, units, at_least=floor, floors=partly):
                             spelled = ledger_segment(hit["object"])
                             candidates.append(_emit(CONNTRACK_SLUG, hit, first_read[spelled]))
                             found.add(spelled)
                         if lines.unread:
                             # The node pools that no read reached: not reported
                             # this run, and an earlier finding on one stays open.
-                            missed = sorted({units[unit]["object"] for unit in lines.unread})
-                            limitation = (
-                                CONNTRACK_UNREAD_FAILED_LIMITATION if lines.failed else CONNTRACK_UNREAD_FULL_LIMITATION
+                            # A pool of several zones has one instance group for
+                            # each, so it can be read through one and not another:
+                            # with a finding this run it was reached, and its
+                            # count says "At least".
+                            missed = sorted(
+                                {
+                                    units[unit]["object"]
+                                    for unit in lines.unread
+                                    if ledger_segment(units[unit]["object"]) not in found
+                                }
                             )
-                            unread_limitation = limitation.format(count=len(missed), reads=len(lines.pages))
                             if lines.failed:
                                 log(CONNTRACK_LATER_READ_FAILED_LOG.format(project=project, error=_failure_text(*lines.failed)))
+                            if missed:
+                                limitation = (
+                                    CONNTRACK_UNREAD_FAILED_LIMITATION if lines.failed else CONNTRACK_UNREAD_FULL_LIMITATION
+                                )
+                                unread_limitation = limitation.format(count=len(missed), reads=len(lines.pages))
                             for obj in missed:
                                 unseen.setdefault(obj, "")
                         if not entries:
@@ -2358,8 +2389,8 @@ def collect_project(project: str, *, run: RunFn = default_run) -> dict | None:
                     # switch read is written on an entry: it is the same text on
                     # every run. A log read names that day's groups, and its text
                     # on every entry would be most of a large manifest; the
-                    # target's `commands` record shows the first reads whole and
-                    # counts the rest.
+                    # target's `commands` record leads with the first log read
+                    # where it fits, and counts the reads that do not.
                     noted: dict[str, dict] = {}
                     for obj, command in sorted(unseen.items()):
                         if ledger_segment(obj) not in found:

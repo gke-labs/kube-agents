@@ -515,20 +515,27 @@ def post_merge_target(target):
 
 
 def write_post_merge_record(confirmed, target, origin, task_id):
-    """Record the claimed fix at ``confirmed`` for the post-merge check. Logged, never raised.
+    """Record the claimed proposal at ``confirmed`` for the post-merge check. Logged, never raised.
 
-    Nothing is written unless ``target`` names a finding of a kind the check
-    knows and the switch is on. A scheduled run is not a kanban worker, so its
-    record has no thread.
+    Recipe fixes carry a ``target`` naming a known finding kind. Non-recipe
+    proposals (``target is None``) are recorded as ``track_risk=True`` with no
+    opener-supplied classification whenever ``KUBEAGENTS_POST_MERGE_CHECK`` is
+    enabled; ``post_merge_check.py`` populates broker-verified risk metadata on
+    merge and drops non-trackable rows. (``KUBEAGENTS_AUTOMERGE_MAX_RISK`` is a
+    credential-broker-only switch stripped from the agent pod.) Nothing is
+    written while ``KUBEAGENTS_POST_MERGE_CHECK`` is off. A scheduled run is
+    not a kanban worker, so its record has no thread.
     """
+    if not post_merge_check_on():
+        return
     found = post_merge_target(target)
-    if found is None or not post_merge_check_on():
+    if found is None and target is not None:
         return
     platform, chat_id, thread_id = card_thread(task_id)
     payload = {
         "url": confirmed["url"],
         "number": confirmed.get("number"),
-        **found,
+        **(found if found is not None else {"track_risk": True}),
         "origin": origin[0],
         "platform": origin[1],
         "task_id": task_id,

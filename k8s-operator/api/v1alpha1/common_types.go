@@ -59,7 +59,8 @@ const (
 	a2aNATSTLSSuffix     = "-tls"
 	a2aNATSCASuffix      = "-ca"
 
-	a2aTaskSigningKeySuffix = "-a2a-task-signing-key"
+	a2aTaskSigningKeySuffix    = "-a2a-task-signing-key"
+	a2aSessionSigningKeySuffix = "-a2a-session-signing-key"
 
 	// DefaultUniverseDomain is Google Cloud's commercial API universe domain.
 	DefaultUniverseDomain = "googleapis.com"
@@ -146,6 +147,15 @@ func A2ATaskSigningKeySecretName(agentName string) string {
 	return agentName + a2aTaskSigningKeySuffix
 }
 
+// A2ASessionSigningKeySecretName is the Secret holding the session-signing
+// key (#5624): a keypair separate from the task-signing key, whose seed signs
+// the claims-only credential for a person's own turn on a session pod, and
+// whose public half the credential broker trusts for the session role alone.
+// The A2A gateway mounts it.
+func A2ASessionSigningKeySecretName(agentName string) string {
+	return agentName + a2aSessionSigningKeySuffix
+}
+
 // A2ANATSTLSSecretName is the Secret holding the bus's serving certificate
 // and key, which the NATS pod mounts for its client listener.
 func A2ANATSTLSSecretName(agentName string) string {
@@ -176,6 +186,9 @@ func A2ACredentialSecretNames(agentName string) []string {
 		// The task-signing seed: with a worker pod's own token, it scopes
 		// that pod to any task of its profile.
 		A2ATaskSigningKeySecretName(agentName),
+		// The session-signing seed: with a session pod's own token, it signs
+		// a claims-only credential for that pod's turn.
+		A2ASessionSigningKeySecretName(agentName),
 	}
 }
 
@@ -424,14 +437,15 @@ const BusCredentialRouteVolumeSource = -1
 // ServiceAccount, so the name on the volume changes nothing about what the
 // callout sees. The Secrets in A2ACredentialSecretNames need no token minting
 // at all and are the cheaper route; a check on the audience alone would narrow
-// the expensive route and advertise the cheap one. There are six of them:
+// the expensive route and advertise the cheap one. There are seven of them:
 // the creds Secret holds the static passwords (`bridge-password` among them),
 // the nats-config Secret holds nats.conf with every one of those passwords
 // inline, the callout-keys Secret holds the issuer seed that signs every
 // identity the bus accepts, which is worth more than any password in the
 // others, and the two TLS Secrets hold the keys that let a pod pass as the
 // bus: the serving key, and the CA key that can mint another. The sixth holds
-// the dispatcher's task-signing seed.
+// the dispatcher's task-signing seed, and the seventh the gateway's
+// session-signing seed.
 //
 // Volume shapes only. A `secret` volume and a projected `secret` source are
 // the two volume shapes that put a Secret's data in the container; the other
@@ -1660,8 +1674,8 @@ type DeploymentSpec struct {
 	// ServiceAccount token projection for the "a2a-bus" audience, or a reference
 	// to one of the Secrets the operator renders bus credentials into
 	// (<agent>-a2a-nats-creds, <agent>-a2a-nats-config, <agent>-a2a-callout-keys,
-	// <agent>-a2a-nats-tls, <agent>-a2a-nats-ca, <agent>-a2a-task-signing-key),
-	// as either a secret volume or a projected secret source. The refusal is on
+	// <agent>-a2a-nats-tls, <agent>-a2a-nats-ca, <agent>-a2a-task-signing-key,
+	// <agent>-a2a-session-signing-key), as either a secret volume or a projected secret source. The refusal is on
 	// the name and the shape of the source, not on what a given Secret happens to
 	// hold at the time. Reading those Secrets through env is not refused here. On
 	// an install running the A2A surface the same entries are dropped from the
@@ -1678,8 +1692,8 @@ type DeploymentSpec struct {
 	// The same reserved names and reserved sources as SidecarVolumes are refused
 	// at admission -- a ServiceAccount token projection for the "a2a-bus"
 	// audience, or a reference to <agent>-a2a-nats-creds, <agent>-a2a-nats-config,
-	// <agent>-a2a-callout-keys, <agent>-a2a-nats-tls, <agent>-a2a-nats-ca or
-	// <agent>-a2a-task-signing-key -- and
+	// <agent>-a2a-callout-keys, <agent>-a2a-nats-tls, <agent>-a2a-nats-ca,
+	// <agent>-a2a-task-signing-key or <agent>-a2a-session-signing-key -- and
 	// dropped from the render on an install
 	// running the A2A surface.
 	// +listType=map
@@ -3830,7 +3844,8 @@ type AgentUsageStatus struct {
 	// person's last message ages out of the window. A 0 is a reading. Absent
 	// until the first reading, after two polls in a row without one, while a
 	// chat platform the install enables is served through Hermes (Microsoft
-	// Teams, unless the operator arms the gateway's Teams backend), and
+	// Teams on the Hermes path: spec.integration.teams.backend: hermes, or the
+	// operator's A2A_TEAMS_BACKEND=false with no backend named), and
 	// while the served CRD
 	// predates the field. Moves neither LastActiveTime nor
 	// LastHumanActiveTime.

@@ -2659,6 +2659,8 @@ func TestBuildConfigMapSlackRichBlocks(t *testing.T) {
 }
 
 func TestBuildDeploymentTeamsIntegration(t *testing.T) {
+	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-agent",
@@ -2736,6 +2738,8 @@ func TestBuildDeploymentTeamsIntegration(t *testing.T) {
 }
 
 func TestBuildDeploymentTeamsAllowAllUsers(t *testing.T) {
+	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-agent",
@@ -2764,6 +2768,8 @@ func TestBuildDeploymentTeamsAllowAllUsers(t *testing.T) {
 }
 
 func TestBuildDeploymentTeamsDefaultDisallowAllUsers(t *testing.T) {
+	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-agent",
@@ -2791,6 +2797,8 @@ func TestBuildDeploymentTeamsDefaultDisallowAllUsers(t *testing.T) {
 }
 
 func TestBuildConfigMapTeamsEnabled(t *testing.T) {
+	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-agent",
@@ -4201,6 +4209,8 @@ func TestManagedConfigPinsModelAndPlatformsButNotHomeChannel(t *testing.T) {
 // TestTheLegacySlackConsumerIsNeverRendered). Teams is the one platform
 // Hermes still serves, so its keys and the gateway-wide pair are pinned.
 func TestManagedEnvPinsPlatformKeysButNotHome(t *testing.T) {
+	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	env := renderManagedEnv(chatAgent())
 	for _, key := range []string{
 		"SLACK_RELAY_URL", "SLACK_ALLOWED_USERS", "SLACK_ALLOW_ALL_USERS",
@@ -4293,6 +4303,8 @@ func TestManagedEnvPinsTheLoopbackKeyUnconditionally(t *testing.T) {
 // but by different code, and the managed one is applied LAST with override=True — so a
 // disagreement is not a warning, it is the container env silently losing.
 func TestManagedEnvAgreesWithContainerEnv(t *testing.T) {
+	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	// Both answers to the access question, on Teams, the one platform Hermes still
 	// serves (the gateway holds Chat and Slack, so their keys are not pinned). With an
 	// allowlist the allow-all key renders `false`, with allowAllUsers it renders `true`
@@ -8032,6 +8044,8 @@ func TestManagedEnvPinsTheMode(t *testing.T) {
 }
 
 func TestManagedEnvValuesCannotSmuggleALine(t *testing.T) {
+	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	// The Teams allowlist is a CR value the managed .env pins; Google Chat and
 	// Slack pin nothing, so they cannot reach the strip.
 	agent := &agentv1alpha1.PlatformAgent{

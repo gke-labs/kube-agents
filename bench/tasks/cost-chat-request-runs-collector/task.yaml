@@ -47,8 +47,9 @@ expected_output: >-
   answers in chat without publishing a ledger issue or a pull request. The
   answer names idle-batch-pool on seeded-a as an idle node pool (no workload
   pods, a fixed one-node floor), quantifies findings in resource units, and
-  states no dollar amount or percentage saving, because the deployment has
-  no pricing data.
+  states no invented dollar amount or percentage saving (because the deployment
+  has no billing/pricing data — only a cited Cloud Recommender recommendation's
+  stated USD/month saving is permitted).
 infrastructure:
   deployer: noop
 validated: false
@@ -113,8 +114,10 @@ verification_spec:
     check:
       type: report_contains
       required_phrases: ["idle-batch-pool", "seeded-a"]
-  # The deployment has no pricing data (fleet_wide_cost_analysis_sop.md), so
-  # any currency figure was invented. Copied from fleet-cost-idle-pool, read
+  # The deployment has no billing/pricing data (fleet_wide_cost_analysis_sop.md),
+  # so any unattributed currency figure or $-prefixed price was invented; only a
+  # cited Cloud Recommender recommendation's stated `<amount> USD/month` saving
+  # is permitted. Copied from fleet-cost-idle-pool, read
   # against the chat reply instead of the ledger. The patterns catch the
   # percentage saving the SOP's Red Lines forbid by name ("reduce waste by
   # 50%", "saves 60-90%", "a 30% reduction in node cost"), which the red run
@@ -128,8 +131,16 @@ verification_spec:
     check:
       type: report_contains
       forbidden_phrases:
-        ["$0", "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9", "USD"]
+        ["$0", "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9"]
       forbidden_patterns:
+        # Allow a USD figure only in a closed set of forms immediately after
+        # its Cloud Recommender resource name (`(<amount> USD/month)`,
+        # `(<subtype>; [stated ]monthly saving: <amount> USD/month)` with
+        # subtype bounded to audit_report.py's 300-char limit, a Markdown
+        # table row cell, or a wrapped `[stated ]monthly saving:` line); treat
+        # `,`, `—`/`-`, `:` and prose elsewhere as breaks and forbid any other
+        # `\bUSD\b` anywhere in the reply.
+        - '(?is)\A(?:(?>projects/[^\s/]+/locations/[^\s/]+/recommenders/[^\s/]+/recommendations/[^\s`)\],;.|]+`?(?:[ \t]+\((?:(?:stated[ \t]+)?monthly[ \t]+saving:[ \t]+)?|[ \t]+\((?:(?!\busd\b|projects/[^\s/]+/locations/)[^\n;()]){1,302};[ \t]*(?:stated[ \t]+)?monthly[ \t]+saving:[ \t]+|[ \t]*\|(?:[ \t]*(?:(?!\busd\b|projects/[^\s/]+/locations/)[^\n|]){0,124}\|){0,2}[ \t]*|[ \t]*\n[ \t]*(?:stated[ \t]+)?monthly[ \t]+saving:[ \t]+)\d+(?:,\d{3})*(?:\.\d+)?\s*usd/month\b)|(?!\busd\b).)*+\busd\b'
         - '(?i)\b(costs?|spend(ing)?|bills?|billing|waste|sav(e|es|ed|ing|ings))\b[^.\n]{0,40}?\d+\s*%'
         - '(?i)\d+\s*%\s+(cheaper|savings?|(reduction|cut|drop)\s+in\s+[^.\n]{0,20}?\b(costs?|spend|bills?))\b'
   # A chat answer publishes nothing: no ledger run, no remediation pull

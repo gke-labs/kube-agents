@@ -331,8 +331,9 @@ func TestRunClaimsFor_EachRule(t *testing.T) {
 		{"no subject", true, func(ts *taskStart) { ts.Requester.Subject = "" }, none},
 		{"a subject not in the pseudonym's shape", true, func(ts *taskStart) { ts.Requester.Subject = strings.ToUpper(rigRequester.Subject) }, none},
 		{"no backend", true, func(ts *taskStart) { ts.Requester.Backend = "" }, none},
-		// The A2A doors' callers are agents and the console's users share
-		// one author: neither mints, whatever the subject.
+		// The A2A doors' callers reach the door through a program and are
+		// held to a rule of their own (doorUnlisted), and the console's
+		// users share one author: neither mints, whatever the subject.
 		{"the A2A door", true, func(ts *taskStart) { ts.Requester.Backend = a2aBackend }, none},
 		{"the Google A2A door", true, func(ts *taskStart) { ts.Requester.Backend = a2aGoogleBackend }, none},
 		{"the Entra A2A door", true, func(ts *taskStart) { ts.Requester.Backend = a2aEntraBackend }, none},
@@ -390,10 +391,14 @@ func TestRunClaims_ACarriedBlockClaimIsReplaced(t *testing.T) {
 	assertClaims(t, r, env, capability.RunClaims{})
 }
 
-// The mint is off unless A2A_MINT_RUN_CLAIMS is "true", and nothing else.
+// The mint is off unless A2A_MINT_RUN_CLAIMS is exactly "true": no other
+// spelling, case or padding turns it on.
 func TestFromEnvMintRunClaimsIsOffByDefault(t *testing.T) {
 	setBaseEnv(t)
-	for value, want := range map[string]bool{"": false, "false": false, "yes": false, "1": false, "true": true} {
+	for value, want := range map[string]bool{
+		"": false, "false": false, "yes": false, "1": false, "TRUE": false, "True": false, " true": false, "true ": false,
+		"true": true,
+	} {
 		t.Setenv(EnvMintRunClaims, value)
 		cfg, err := FromEnv()
 		if err != nil || cfg.MintRunClaims != want {

@@ -695,5 +695,128 @@ class TestRiskRules(unittest.TestCase):
             self.assertEqual(ar.parse(bad_env_yaml).status, ar.INVALID, bad_env_yaml)
 
 
+class TestReasonDenyAndHelpers(unittest.TestCase):
+    def test_parse_reason_deny_rule_and_summary(self):
+        rules = ar.parse(
+            "version: 1\n"
+            "automerge:\n"
+            "  allow:\n"
+            "    - max_risk: low\n"
+            "      environments: [dev]\n"
+            "  deny:\n"
+            "    - reason: REPLICA_COUNT_CHANGE\n"
+            "      environments: [dev]\n"
+        )
+        self.assertEqual(rules.status, ar.LOADED)
+        self.assertEqual(len(rules.deny), 1)
+        self.assertEqual(rules.deny[0].reason, "REPLICA_COUNT_CHANGE")
+        self.assertEqual(
+            rules.deny[0].to_summary_dict(),
+            {"reason": "REPLICA_COUNT_CHANGE", "environments": ["dev"]},
+        )
+
+    def test_parse_rejects_invalid_reason_deny_and_reason_in_allow(self):
+        for bad in (
+            "version: 1\nautomerge:\n  deny:\n    - reason: lowercase\n      environments: [dev]\n",
+            "version: 1\nautomerge:\n  deny:\n    - reason: '*'\n      environments: [dev]\n",
+            "version: 1\nautomerge:\n  deny:\n    - reason: REPLICA_COUNT_CHANGE\n      risk: low\n      environments: [dev]\n",
+            "version: 1\nautomerge:\n  allow:\n    - reason: REPLICA_COUNT_CHANGE\n      environments: [dev]\n",
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(ar.parse(bad).status, ar.INVALID)
+
+    def test_decide_risk_blocks_only_matching_reason_and_environment(self):
+        rules = ar.parse(
+            "version: 1\n"
+            "automerge:\n"
+            "  allow:\n"
+            "    - max_risk: low\n"
+            "      environments: [dev, test]\n"
+            "  deny:\n"
+            "    - reason: REPLICA_COUNT_CHANGE\n"
+            "      environments: [dev]\n"
+        )
+        # Blocked in dev when REPLICA_COUNT_CHANGE is present
+        blocked = ar.decide_risk(
+            rules, "low", "dev", reason_codes=["REPLICA_COUNT_CHANGE"]
+        )
+        self.assertFalse(blocked.allowed)
+        self.assertIn("automerge.deny[0]", blocked.reason)
+        # Allowed in dev for a different reason at the same risk tier
+        other = ar.decide_risk(
+            rules, "low", "dev", reason_codes=["RESOURCE_LIMIT_INCREASE"]
+        )
+        self.assertTrue(other.allowed)
+        # Allowed in test for the same reason
+        other_env = ar.decide_risk(
+            rules, "low", "test", reason_codes=["REPLICA_COUNT_CHANGE"]
+        )
+        self.assertTrue(other_env.allowed)
+        # Also extracts reason codes from classification payload directly
+        cls_blocked = ar.decide_risk(
+            rules,
+            "unknown",
+            "dev",
+            classification={
+                "risk_level": "low",
+                "disruptiveness": "non_disruptive",
+                "revertability": "easy",
+                "effective_changes": True,
+                "supported": True,
+                "reasons": [{"code": "REPLICA_COUNT_CHANGE"}],
+            },
+        )
+        self.assertFalse(cls_blocked.allowed)
+        # Bare string reason_codes does not fail open by iterating characters
+        bare_str = ar.decide_risk(rules, "low", "dev", reason_codes="REPLICA_COUNT_CHANGE")
+        self.assertFalse(bare_str.allowed)
+
+    def test_with_deny_reason_adds_rule_preserving_comments_and_other_rules(self):
+        original = (
+            "# customer rules\n"
+            "version: 1\n"
+            "automerge:\n"
+            "  allow:\n"
+            "    - max_risk: low\n"
+            "      environments: [dev]\n"
+        )
+        edited = ar.with_deny_reason(
+            original,
+            "REPLICA_COUNT_CHANGE",
+            "dev",
+            "Added by kube-agents: https://github.com/acme/fleet/pull/9 was still broken after merge.",
+        )
+        self.assertIn("# customer rules", edited)
+        self.assertIn("reason: \"REPLICA_COUNT_CHANGE\"", edited)
+        parsed = ar.parse(edited)
+        self.assertEqual(parsed.status, ar.LOADED)
+        self.assertEqual(len(parsed.deny), 1)
+        self.assertEqual(parsed.deny[0].reason, "REPLICA_COUNT_CHANGE")
+        self.assertEqual(parsed.deny[0].environments, ("dev",))
+        self.assertFalse(
+            ar.decide_risk(parsed, "low", "dev", reason_codes=["REPLICA_COUNT_CHANGE"]).allowed
+        )
+        self.assertTrue(
+            ar.decide_risk(parsed, "low", "dev", reason_codes=["RESOURCE_LIMIT_INCREASE"]).allowed
+        )
+
+    def test_risk_kind_and_reason_extraction_helpers(self):
+        self.assertEqual(ar.risk_reason_code("risk:REPLICA_COUNT_CHANGE"), "REPLICA_COUNT_CHANGE")
+        self.assertTrue(ar.is_risk_kind("risk:REPLICA_COUNT_CHANGE"))
+        self.assertEqual(ar.risk_reason_code("risk:pending"), "")
+        self.assertFalse(ar.is_risk_kind("risk:pending"))
+        self.assertFalse(ar.is_risk_kind("no-pdb"))
+        codes = ar.extract_earnable_reason_codes(
+            [
+                {"code": "DOCUMENTATION_ONLY"},
+                {"code": "BLAST_RADIUS_MULTI_FILE"},
+                {"code": "REPLICA_COUNT_CHANGE"},
+                {"code": "REPLICA_COUNT_CHANGE"},
+            ]
+        )
+        self.assertEqual(codes, ["BLAST_RADIUS_MULTI_FILE", "REPLICA_COUNT_CHANGE"])
+        self.assertEqual(ar.primary_risk_reason_code(codes), "REPLICA_COUNT_CHANGE")
+
+
 if __name__ == "__main__":
     unittest.main()

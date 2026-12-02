@@ -1370,6 +1370,7 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 			// Notifier.postConversation).
 			if !toCards {
 				answer.Feedback = g.feedbackTarget(rec, taskID)
+				answer.AnswerTo = rec.answerTarget(taskID)
 			}
 		}
 		result = answer.Text

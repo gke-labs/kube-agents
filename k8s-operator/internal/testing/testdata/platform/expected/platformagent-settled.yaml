@@ -3134,6 +3134,28 @@ metadata:
 ---
 apiVersion: v1
 data:
+  session-signing-public: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
+  session-signing-seed: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
+kind: Secret
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: a2a-next
+    kubeagents.x-k8s.io/a2a-component: session-signing-key
+  name: platformagent-a2a-session-signing-key
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+---
+apiVersion: v1
+data:
   ca.crt: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
   ca.key: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
 kind: Secret
@@ -6490,6 +6512,8 @@ spec:
               value: /etc/a2a-profile-names/profiles.json
             - name: A2A_TIERS_FILE
               value: /etc/a2a-tiers/tiers.json
+            - name: A2A_SESSION_SIGNING_SEED_FILE
+              value: /var/run/kube-agents/session-signing/seed
           image: ghcr.io/gke-labs/kube-agents/a2a-gateway:latest
           name: gateway
           ports:
@@ -6538,12 +6562,16 @@ spec:
             - mountPath: /etc/a2a-profile-names
               name: a2a-profile-names
               readOnly: true
+            - mountPath: /var/run/kube-agents/session-signing
+              name: session-signing-seed
+              readOnly: true
           workingDir: /
       dnsConfig:
         options:
           - name: ndots
             value: "3"
       securityContext:
+        fsGroup: 1000
         runAsNonRoot: true
         runAsUser: 1000
         seccompProfile:
@@ -6603,6 +6631,13 @@ spec:
             name: platformagent-a2a-profile-names
             optional: true
           name: a2a-profile-names
+        - name: session-signing-seed
+          secret:
+            defaultMode: 256
+            items:
+              - key: session-signing-seed
+                path: seed
+            secretName: platformagent-a2a-session-signing-key
 status: {}
 ---
 apiVersion: batch/v1

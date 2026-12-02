@@ -55,7 +55,10 @@ on:
 # A dispatch with a `run_id` is the one record no sweep will redo, so it
 # gets a group of its own rather than a place in the sweeps' queue, where the
 # next sweep would cancel it. It writes through the same path, which lists
-# the issue before writing, so it needs no serialising against a sweep.
+# the issue before writing. The issue list can trail a write by seconds, so
+# a second process that lists within seconds of another opening an issue for
+# the same fingerprint (a dispatch beside a sweep, or a waiting sweep that
+# starts as one ends) can open a second one; close that one as a duplicate.
 concurrency:
   group: ${{ github.workflow }}-${{ inputs.run_id || 'sweep' }}
   cancel-in-progress: false

@@ -88,9 +88,16 @@ func ElectedReadiness(gw *Gateway, view *LeaseView, identity string) func() (boo
 
 // StandbyDoors serve the 503 on the doors' addresses until Stop.
 type StandbyDoors struct {
-	servers  []*http.Server
-	served   sync.WaitGroup
-	stopOnce sync.Once
+	servers   []*http.Server
+	listeners []net.Listener
+	addrs     []string
+	served    sync.WaitGroup
+	stopOnce  sync.Once
+}
+
+// Addrs returns the addresses the standby doors are listening on.
+func (s *StandbyDoors) Addrs() []string {
+	return append([]string(nil), s.addrs...)
 }
 
 // standbyAnswer is the 503's body: the door's own error shape (injectError),
@@ -101,37 +108,54 @@ type standbyAnswer struct {
 	Command string `json:"command,omitempty"`
 }
 
-// StartStandbyDoors listens on each of listens (the armed doors' addresses)
-// and answers there until Stop. namespace goes into the port-forward
-// command.
-func StartStandbyDoors(listens []string, namespace string, view *LeaseView, log *slog.Logger) (*StandbyDoors, error) {
+// ServeStandbyDoors answers 503 on each of lns (the doors' listeners) until
+// Stop. namespace goes into the port-forward command.
+func ServeStandbyDoors(lns []net.Listener, namespace string, view *LeaseView, log *slog.Logger) (*StandbyDoors, error) {
 	s := &StandbyDoors{}
-	for _, listen := range listens {
-		port, err := listenPort(listen)
+	for i, ln := range lns {
+		port, err := listenPort(ln.Addr().String())
 		if err != nil {
+			for _, l := range lns[i:] {
+				_ = l.Close()
+			}
 			s.Stop()
-			return nil, fmt.Errorf("standby door %s: %w", listen, err)
+			return nil, fmt.Errorf("standby door %s: %w", ln.Addr().String(), err)
 		}
-		ln, err := net.Listen("tcp", listen)
-		if err != nil {
-			s.Stop()
-			return nil, fmt.Errorf("standby door listen on %s: %w", listen, err)
-		}
+		s.listeners = append(s.listeners, ln)
+		s.addrs = append(s.addrs, ln.Addr().String())
 		srv := &http.Server{
 			Handler:           standbyHandler(namespace, port, view),
 			ReadHeaderTimeout: standbyReadHeaderTimeout,
 		}
 		s.servers = append(s.servers, srv)
 		s.served.Add(1)
-		go func() {
+		go func(srv *http.Server, l net.Listener, listen string) {
 			defer s.served.Done()
-			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if err := srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 				log.Error("standby door stopped", "listen", listen, "err", err)
 			}
-		}()
-		log.Info("standby door answering 503 until this replica leads", "listen", listen)
+		}(srv, ln, ln.Addr().String())
+		log.Info("standby door answering 503 until this replica leads", "listen", ln.Addr().String())
 	}
 	return s, nil
+}
+
+// StartStandbyDoors listens on each of listens (the armed doors' addresses)
+// and answers there until Stop. namespace goes into the port-forward
+// command.
+func StartStandbyDoors(listens []string, namespace string, view *LeaseView, log *slog.Logger) (*StandbyDoors, error) {
+	var lns []net.Listener
+	for _, listen := range listens {
+		ln, err := net.Listen("tcp", listen)
+		if err != nil {
+			for _, l := range lns {
+				_ = l.Close()
+			}
+			return nil, fmt.Errorf("standby door listen on %s: %w", listen, err)
+		}
+		lns = append(lns, ln)
+	}
+	return ServeStandbyDoors(lns, namespace, view, log)
 }
 
 // listenPort is the port number a listen address binds, as net.Listen
@@ -153,6 +177,9 @@ func listenPort(listen string) (string, error) {
 // the doors can bind the same addresses. Safe to call more than once.
 func (s *StandbyDoors) Stop() {
 	s.stopOnce.Do(func() {
+		for _, ln := range s.listeners {
+			_ = ln.Close()
+		}
 		for _, srv := range s.servers {
 			_ = srv.Close()
 		}

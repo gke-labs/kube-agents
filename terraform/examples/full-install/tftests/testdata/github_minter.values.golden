@@ -104,5 +104,6 @@
     - "roles/logging.viewer"
     - "roles/mcp.toolUser"
     - "roles/monitoring.viewer"
+    - "roles/recommender.viewer"
     - "roles/serviceusage.serviceUsageConsumer"
   "enabled": false
