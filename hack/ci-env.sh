@@ -1418,6 +1418,60 @@ collect_agent_pod_diagnostics() {
   esac
 
   collect_a2a_component_logs "${artifact_dir}" "${prefix}" "${ns}" "${kctl[@]}"
+  collect_twin_canary_diagnostics "${artifact_dir}" "${prefix}" "${ns}" "${kctl[@]}"
+}
+
+# DO NOT MERGE: twin-only diagnostics for #7825's canary case: metadata of
+# the stored compliance-audit report envelopes (the report store in the
+# agent container), of the resolved-scope document the delegate tool's
+# cluster page reads, and the AgentProfile worker pods' names. Same contract: every command ends in
+# `|| true`.
+collect_twin_canary_diagnostics() {
+  local artifact_dir="$1" prefix="$2" ns="$3"
+  shift 3
+  local kctl=("$@") pns="${ns}-profiles"
+  # Metadata only, since presubmit artifacts are public: each stored
+  # compliance-audit envelope's status, times, writer, finding ids and gap
+  # count, never its report text; and the resolved scope's project and
+  # cluster names with their listing times.
+  "${kctl[@]}" exec -n "${ns}" "${AGENT_DIAG_DEPLOYMENT}" -c "${AGENT_DIAG_AGENT_CONTAINER}" -- \
+    /opt/hermes/.venv/bin/python3 -c '
+import json, os
+root = "/opt/data/fleet-audit/reports"
+keep = ("repo", "status", "started_at", "finished_at", "writer", "shadow", "shadow_stream", "finding_ids")
+for d, _, fs in sorted(os.walk(root)):
+    if "compliance-audit" not in d:
+        continue
+    for f in sorted(fs):
+        p = os.path.join(d, f)
+        try:
+            e = json.load(open(p))
+        except Exception as exc:
+            print(p, "unreadable:", type(exc).__name__)
+            continue
+        if not isinstance(e, dict):
+            print(p, "not an object")
+            continue
+        row = {k: e.get(k) for k in keep if k in e}
+        row["gap_count"] = len(e.get("gaps") or [])
+        row["keys"] = sorted(e)
+        print(p, json.dumps(row, sort_keys=True))
+' > "${artifact_dir}/${prefix}twin-canary-report-store.txt" 2>&1 || true
+  "${kctl[@]}" get configmap platform-agent-resolved-scope -n "${ns}" -o jsonpath='{.data.resolved-scope\.json}' 2>/dev/null \
+    | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception as exc:
+    print("unreadable:", type(exc).__name__); sys.exit(0)
+print(json.dumps({"state": d.get("state"), "resolvedAt": d.get("resolvedAt"), "projects": len(d.get("projects") or []),
+                  "clusters": {p: {"at": (v or {}).get("at"), "clusters": (v or {}).get("clusters")} for p, v in (d.get("clusters") or {}).items()}},
+                 indent=1, sort_keys=True))
+' > "${artifact_dir}/${prefix}twin-canary-resolved-scope.json" 2>&1 || true
+  # Pod names only: the workers' raw logs are not dumped, since presubmit
+  # artifacts are public and those logs pass through no scrubber.
+  "${kctl[@]}" get pods -n "${pns}" -o name > "${artifact_dir}/${prefix}twin-canary-profile-pods.txt" 2>&1 || true
+  return 0
 }
 
 # ─── A2A Component Logs ──────────────────────────────────────────────────────
