@@ -200,6 +200,34 @@ pool) on a pool that carries the compute-class label: see Symptom 13.
     label is set. Adding the missing taint does not
     start these Pods: a tainted pool takes only Pods that name the class.
 
+## Symptom 14: GPU Time-Sharing Fallback Blocked Across Machine Families (G4 / L4 / T4)
+
+-   **Symptom:** Primary shared GPU tiers (`g4-standard-*` with
+    `nvidia-rtx-pro-6000` or `g2-standard-*` with `nvidia-l4`) hit a zonal
+    stockout (`scale.up.error.out.of.resources`), and a lower-priority GPU
+    fallback tier (such as `n1-standard-*` with `nvidia-tesla-t4`) has available
+    capacity and quota, but pods stay `Pending` with `scale.up.no.scale.up`
+    (`noScaleUp`).
+-   **Cause:** The PodSpec sets a hard `nodeSelector` (or required
+    `nodeAffinity`) on `cloud.google.com/gke-gpu-sharing-strategy: time-sharing`
+    (or `mps`) and `cloud.google.com/gke-max-shared-clients-per-gpu: "<N>"`,
+    while the fallback priority rule in the `ComputeClass` (or the target manual
+    fallback node pool) either omits `gpu.gpuSharing` (dedicated GPUs only),
+    sets a different `maxSharedClientsPerGPU`, or uses GKE NodePool field names
+    (`gpuSharingConfig.gpuSharingStrategy` / `maxSharedClientsPerGpu` instead of
+    the `ComputeClass` CRD fields `gpu.gpuSharing.sharingStrategy` and
+    `gpu.gpuSharing.maxSharedClientsPerGPU`).
+-   **Fix:**
+    1.  Declare matching `gpu.gpuSharing` (`sharingStrategy: TIME_SHARING` and
+        `maxSharedClientsPerGPU: <N>`, uppercase `GPU`) on every GPU fallback
+        priority rule (`g4-standard-*`, `g2-standard-*`, and `n1-standard-*`)
+        and any backing manual node pools.
+    2.  Or, if falling back to dedicated (non-shared) GPUs is acceptable, remove
+        `cloud.google.com/gke-gpu-sharing-strategy` and
+        `cloud.google.com/gke-max-shared-clients-per-gpu` from the Pod's
+        `nodeSelector` so it selects only `cloud.google.com/compute-class:
+        <NAME>` (plus the `nvidia.com/gpu: Exists` toleration).
+
 ## Useful Commands
 
 ```bash
