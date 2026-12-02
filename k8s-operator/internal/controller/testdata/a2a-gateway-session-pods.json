@@ -605,6 +605,13 @@
           }
         },
         {
+          "name": "task-token",
+          "emptyDir": {
+            "medium": "Memory",
+            "sizeLimit": "1Mi"
+          }
+        },
+        {
           "name": "credential-proxy-token",
           "projected": {
             "sources": [
@@ -702,6 +709,10 @@
               "value": "true"
             },
             {
+              "name": "CREDENTIAL_PROXY_SESSION_TOKEN_FILE",
+              "value": "/var/run/kube-agents/task-token/token"
+            },
+            {
               "name": "KUBE_PROXY_URL",
               "value": "https://pa-kube-proxy.a2a-pod-policy.svc.cluster.local:8443"
             },
@@ -749,6 +760,10 @@
               "name": "credential-proxy-token",
               "readOnly": true,
               "mountPath": "/var/run/secrets/kubeagents/credential-proxy"
+            },
+            {
+              "name": "task-token",
+              "mountPath": "/var/run/kube-agents/task-token"
             },
             {
               "name": "kube-proxy-ca",

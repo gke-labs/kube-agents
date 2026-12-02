@@ -241,12 +241,15 @@ func TestAnUnarmedGatewayRendersAsBefore(t *testing.T) {
 			want = append(want, a2aReportStoreURLEnvVar, a2aReportStoreTokenFileEnvVar)
 			// The tiers file (#3659), appended after the gateway is built.
 			want = append(want, a2aTiersFileEnvVar)
+			// The session-signing seed's path, appended after the tiers file.
+			want = append(want, a2aSessionSigningSeedFileEnvVar)
 			if strings.Join(names, ",") != strings.Join(want, ",") {
 				t.Errorf("unarmed env order %v, want %v", names, want)
 			}
-			if len(c.VolumeMounts) != 5 || c.VolumeMounts[0].Name != "principal-map" || c.VolumeMounts[1].Name != a2aNATSCABundleVolumeName ||
-				c.VolumeMounts[2].Name != a2aGatewayScopeVolumeName || c.VolumeMounts[3].Name != a2aReportsTokenVolume || c.VolumeMounts[4].Name != a2aTiersVolume {
-				t.Errorf("unarmed mounts %v, want the principal map, the bus CA, the scope file, the report reader's token and the tiers file alone", c.VolumeMounts)
+			if len(c.VolumeMounts) != 6 || c.VolumeMounts[0].Name != "principal-map" || c.VolumeMounts[1].Name != a2aNATSCABundleVolumeName ||
+				c.VolumeMounts[2].Name != a2aGatewayScopeVolumeName || c.VolumeMounts[3].Name != a2aReportsTokenVolume || c.VolumeMounts[4].Name != a2aTiersVolume ||
+				c.VolumeMounts[5].Name != a2aSessionSigningSeedVolume {
+				t.Errorf("unarmed mounts %v, want the principal map, the bus CA, the scope file, the report reader's token, the tiers file and the session-signing seed alone", c.VolumeMounts)
 			}
 		})
 	}

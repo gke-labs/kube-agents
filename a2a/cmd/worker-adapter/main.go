@@ -224,6 +224,7 @@ func run() int {
 		log.Warn("workdir unavailable; staying put", "workdir", workdir, "err", err)
 	}
 	cfg.WriteRefusalDir = sessionWriteRefusalDir(cfg.Session, workdir)
+	cfg.TurnCredentialFile = sessionTurnCredentialFile(cfg.Session, os.Getenv)
 
 	// SIGTERM is the eviction path: context cancellation tells the adapter
 	// to flush, publish terminal failed reason worker-evicted, and exit 143 -
@@ -377,6 +378,8 @@ func profileModeConfig(cfg workeradapter.Config) workeradapter.Config {
 	if cfg.DelegateSocket != "" {
 		cfg.DelegateMCP = sessionDelegateMCP(cfg.Driver, cfg.DelegateSocket)
 	}
+	// The profile worker writes its own task token at that path.
+	cfg.TurnCredentialFile = ""
 	return cfg
 }
 
@@ -600,6 +603,21 @@ func sessionWriteRefusalDir(session, workdir string) string {
 		return ""
 	}
 	return filepath.Join(workdir, writeRefusalSubdir)
+}
+
+// sessionTurnCredentialFile is where a session pod writes each turn's
+// credential (Config.TurnCredentialFile): CREDENTIAL_PROXY_SESSION_TOKEN_FILE
+// as the gateway renders it, on the pod's tmpfs. A profile pod gets none, and
+// neither does a path that isn't absolute.
+func sessionTurnCredentialFile(session string, getenv func(string) string) string {
+	if session == "" || getenv(lib.EnvProfileWorker) == "true" {
+		return ""
+	}
+	p := strings.TrimSpace(getenv(workeradapter.EnvCredentialProxySessionToken))
+	if p == "" || !filepath.IsAbs(p) || filepath.Clean(p) != p {
+		return ""
+	}
+	return p
 }
 
 // sessionToolLists is a session pod's tool allowlist and denylist, whether

@@ -252,6 +252,17 @@ const (
 	primerVolume    = "rehydration-primer"
 	primerMountPath = "/etc/a2a-primer"
 	primerFileName  = "primer"
+
+	// The per-turn credential file (#5624), on a session pod with the
+	// cluster view: a memory-backed emptyDir the worker writes a turn's sessionTurnCredential token to, for that turn
+	// only, named to it in CREDENTIAL_PROXY_SESSION_TOKEN_FILE. The same path
+	// and size as a profile worker's task token (the operator's
+	// agentprofile_pool.go), so the broker client reads it the same way.
+	turnCredentialVolume    = "task-token"
+	turnCredentialMountPath = "/var/run/kube-agents/task-token" // #nosec G101 -- mount path, not a credential
+	turnCredentialFile      = "token"
+	turnCredentialSizeLimit = "1Mi"
+	envTurnCredentialFile   = "CREDENTIAL_PROXY_SESSION_TOKEN_FILE" // #nosec G101 -- an env var name, not a credential
 )
 
 // sessionNameAnimals seeds minted session names. W5 owns the canonical
@@ -740,6 +751,19 @@ func (s *podSpawner) sessionPodSpec(rec *SessionRecord, taskID, primer string, o
 			c.Env = append(c.Env, corev1.EnvVar{Name: envGoogleCloudUniverseDomain, Value: s.cfg.UniverseDomain})
 		}
 		c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: credentialProxyTokenVolume, MountPath: credentialProxyTokenMountPath, ReadOnly: true})
+		// Where the worker writes a turn's credential for the broker when
+		// the turn's submission carries one (#5624), on tmpfs so it never
+		// reaches the node's disk. The worker names the file to that turn's
+		// harness only; a turn without one sees no such variable and no
+		// file. Only with the view: without it the pod has no broker.
+		c.Env = append(c.Env, corev1.EnvVar{Name: envTurnCredentialFile, Value: turnCredentialMountPath + "/" + turnCredentialFile})
+		c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: turnCredentialVolume, MountPath: turnCredentialMountPath})
+		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
+			Name: turnCredentialVolume,
+			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
+				Medium: corev1.StorageMediumMemory, SizeLimit: ptr.To(resource.MustParse(turnCredentialSizeLimit)),
+			}},
+		})
 		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
 			Name: credentialProxyTokenVolume,
 			VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
