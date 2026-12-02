@@ -3779,7 +3779,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// alone and doesn't vary with a transient failure (a cold pod, an
 	// unreadable seed).
 	credentialed := false
-	if g.mintsSessionTurnCredential(ts, ownSession) {
+	if g.mintsSessionTurnCredential(ts, ownSession) && capability.IsInteractiveProfileTier(g.tierOf(ts.Requester)) {
 		credentialed = true
 		if part, ok := g.sessionTurnCredential(ctx, rec, ts, taskID, addressee, time.Now()); ok {
 			extra = append(extra, part)

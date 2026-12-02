@@ -197,7 +197,12 @@ func TestSessionTurnCredential_AnUnattendedMemberGetsNone(t *testing.T) {
 	if hasSessionCredential(t, parts) {
 		t.Fatal("a requester at the unattended tier got a session turn credential")
 	}
-	waitFor(t, "the log line", loggedContaining(c.rig, "no session turn credential", taskID, "tier=unattended"))
+	// Nor is the turn marked interactive: a tier no person holds doesn't
+	// qualify.
+	got, _ := c.g.reg.Get(context.Background(), rec.Key)
+	if ref, ok := got.TaskRefFor(taskID); !ok || ref.Interactive {
+		t.Fatalf("an unattended member's turn was marked interactive: %+v", ref)
+	}
 }
 
 // Each case the mint excludes gets no part, and the turn still goes.
@@ -621,7 +626,8 @@ func TestFromEnvReadsTheSessionSigningSeedAndTheCeiling(t *testing.T) {
 func TestSessionPodUIDIsALiveSessionPodsAlone(t *testing.T) {
 	now := metav1.Now()
 	pod := func(name string, labels map[string]string, deleting bool) *corev1.Pod {
-		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test-ns", UID: types.UID("uid-" + name), Labels: labels}}
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test-ns", UID: types.UID("uid-" + name), Labels: labels},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning}}
 		if deleting {
 			p.DeletionTimestamp = &now
 			p.Finalizers = []string{"test/hold"}
@@ -633,13 +639,15 @@ func TestSessionPodUIDIsALiveSessionPodsAlone(t *testing.T) {
 		pod("live", session, false),
 		pod("going", session, true),
 		pod("other", map[string]string{labelRole: "a2a-gateway"}, false),
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: "test-ns", UID: "uid-pending", Labels: session},
+			Status: corev1.PodStatus{Phase: corev1.PodPending}},
 	)
 	s := &podSpawner{cfg: &Config{Namespace: "test-ns"}, client: cs, log: slog.Default()}
 	ctx := context.Background()
 	if uid, err := s.SessionPodUID(ctx, "live"); err != nil || uid != "uid-live" {
 		t.Fatalf("live: %q, %v; want uid-live", uid, err)
 	}
-	for _, name := range []string{"going", "other", "absent"} {
+	for _, name := range []string{"going", "other", "pending", "absent"} {
 		if uid, err := s.SessionPodUID(ctx, name); err == nil {
 			t.Errorf("%s: %q, want an error", name, uid)
 		}

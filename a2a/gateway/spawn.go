@@ -910,11 +910,8 @@ func (s *podSpawner) PodStarted(ctx context.Context, podName string) (time.Time,
 	return p.Status.StartTime.Time, nil
 }
 
-// Reusable reads the pod itself rather than the session record: only the API
-// knows whether the worker has exited or the kubelet is about to end it.
-// Running only, not Pending: a pod that has not started yet has no task
-// behind it to have proved it can, and the heal that released its first task
-// may have done so because it never will.
+// SessionPodUID is the UID of a running session pod, for the session turn
+// credential the gateway binds to it (sessionTurnCredential).
 func (s *podSpawner) SessionPodUID(ctx context.Context, podName string) (string, error) {
 	p, err := s.client.CoreV1().Pods(s.cfg.Namespace).Get(ctx, podName, metav1.GetOptions{})
 	if err != nil {
@@ -924,20 +921,27 @@ func (s *podSpawner) SessionPodUID(ctx context.Context, podName string) (string,
 }
 
 // sessionPodUID is SessionPodUID's judgement on a pod already read: the UID
-// of a session pod (the role label spawn.go stamps) that is not being
-// deleted, else an error.
+// of a session pod (the role label spawn.go stamps) that is running and not
+// being deleted, else an error.
 func sessionPodUID(p *corev1.Pod) (string, error) {
 	switch {
 	case p.Labels[labelRole] != sessionRole:
 		return "", fmt.Errorf("pod %s is not a session pod", p.Name)
 	case p.DeletionTimestamp != nil:
 		return "", fmt.Errorf("pod %s is being deleted", p.Name)
+	case p.Status.Phase != corev1.PodRunning:
+		return "", fmt.Errorf("pod %s is not running (%s)", p.Name, p.Status.Phase)
 	case p.UID == "":
 		return "", fmt.Errorf("pod %s has no UID", p.Name)
 	}
 	return string(p.UID), nil
 }
 
+// Reusable reads the pod itself rather than the session record: only the API
+// knows whether the worker has exited or the kubelet is about to end it.
+// Running only, not Pending: a pod that has not started yet has no task
+// behind it to have proved it can, and the heal that released its first task
+// may have done so because it never will.
 func (s *podSpawner) Reusable(ctx context.Context, podName string) (bool, error) {
 	p, err := s.client.CoreV1().Pods(s.cfg.Namespace).Get(ctx, podName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
