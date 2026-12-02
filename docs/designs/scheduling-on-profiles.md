@@ -29,7 +29,7 @@ metadata:
   annotations:
     # Set by the broker on origin: user schedules from the requester on the caller's credential:
     # kubeagents.x-k8s.io/created-by-backend: "<verified-backend>" # e.g. slack
-        # kubeagents.x-k8s.io/created-by-subject: "hmac:<32 hex digits>" # install-salted pseudonym
+    # kubeagents.x-k8s.io/created-by-subject: "hmac:<32 hex digits>" # install-salted pseudonym
     # kubeagents.x-k8s.io/created-under-policy: "<creator policy metadata.uid>" # provenance
 spec:
   schedule: "20 6 * * *" # 5-field UTC cron expression

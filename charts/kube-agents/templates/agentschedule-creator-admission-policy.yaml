@@ -16,8 +16,8 @@
 # (docs/designs/scheduling-on-profiles.md, section 6). Whoever writes an AgentSchedule writes its
 # annotations, so without this a principal that may write schedules could name anyone as the
 # creator and have a run go at that person's tier, or rewrite what someone's schedule does and keep
-# it running at theirs. Brian decided on #5624 (2026-12-01) that only the writer the schedule tool
-# runs as may set them, and that anyone else's change to what a run does must clear them.
+# it running at theirs. Decided on #5624 (2026-12-01): only the writer the schedule tool runs as
+# may set them, and anyone else's change to what a run does must clear them.
 #
 # WHAT IT CHECKS, for a CREATE or UPDATE of an AgentSchedule by anyone but the operator's
 # ServiceAccount:
@@ -37,9 +37,11 @@
 # one, so no user schedule can run at anyone's tier.
 #
 # The operator reads this policy and its binding before it admits a user schedule
-# (agentschedule_creator_policy.go), on each reconcile, and treats every user schedule as deferred
-# while either is missing or loosened, as on a Kubernetes 1.29 cluster, where the chart doesn't
-# render it.
+# (agentschedule_creator_policy.go), on each reconcile, and admits no user schedule
+# (Accepted=False, CreatorPolicyMissing) while either is missing, loosened, or exempts anyone but
+# the operator's own username, or while its Deployment lacks A2A_AGENTSCHEDULE_CREATOR_POLICY=true:
+# Kubernetes 1.29 and admissionPolicy.enabled=false, where the chart renders neither, and the
+# kustomize path, whose config/manager doesn't set the variable (add it by hand there).
 #
 # PROVENANCE (decided on #5624, 2026-12-01): the creator's writer also stamps
 # `kubeagents.x-k8s.io/created-under-policy` with this policy's metadata.uid, and the rules below
