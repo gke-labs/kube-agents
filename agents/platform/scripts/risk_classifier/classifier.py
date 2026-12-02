@@ -252,12 +252,17 @@ _SUPPLY_CHAIN_BASENAMES = frozenset(
     }
 )
 
-# Unrendered Helm / Kustomize / template packaging files -> `unknown` floor
-_UNRENDERED_PACKAGE_BASENAMES = frozenset(
+_KUSTOMIZATION_BASENAMES_LOWER = frozenset(
     {
         "kustomization.yaml",
         "kustomization.yml",
         "kustomization",
+    }
+)
+
+# Unrendered Helm / Kustomize / template packaging files -> `unknown` floor
+_UNRENDERED_PACKAGE_BASENAMES = _KUSTOMIZATION_BASENAMES_LOWER | frozenset(
+    {
         "chart.yaml",
         "chart.yml",
         "chart.lock",
@@ -856,7 +861,11 @@ def classify_changes(changes: list[FileChange]) -> ClassificationResult:
 
         fc_cached = norm_entries[idx][0]
         if fc_cached.rendered or not _is_unrendered_package_path(norm_path):
-            scope = _sync_scope_key(norm_path)
+            scope = (
+                f"rendered:{posixpath.dirname(norm_path.lower())}"
+                if fc_cached.rendered and posixpath.basename(norm_path).lower() in _KUSTOMIZATION_BASENAMES_LOWER
+                else _sync_scope_key(norm_path)
+            )
             seen_b_in_file: set[tuple[str, str, str, str]] = set()
             for res in b_out.resources:
                 rk = _canonical_identity_key(res)

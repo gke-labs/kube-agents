@@ -554,6 +554,7 @@ _GKE_PROJECT_ID_RE = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
 _PACKAGING_UNSUPPORTED_CODES: frozenset[str] = frozenset(
     {
         "UNRENDERED_PACKAGE_OR_OVERLAY",
+        "UNRENDERED_KUSTOMIZE",
         "UNRENDERED_TEMPLATE",
         "KUSTOMIZE_OVERLAY",
         "TERRAFORM_OR_HCL_CHANGE",
@@ -3350,7 +3351,7 @@ class VcsBroker:
         return created
 
     def proposal_claim(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """`{url, number, title}` when the forge says this install just opened the proposal.
+        """`{url, number, title, state}` when the forge says this install just opened the proposal.
 
         Reached through the HTTP layer only with a claim token it minted for
         a `proposal-create` answer, and with that answer's url, number and
@@ -3381,13 +3382,14 @@ class VcsBroker:
             )
             or {}
         ).get("proposal") or {}
+        state = view.get("state")
         age = _age_seconds(view.get("created"), datetime.now(timezone.utc))
         if not (
             viewer
             and isinstance(url, str)
             and view.get("url") == url
             and view.get("number") == number
-            and view.get("state") in CLAIM_STATES
+            and state in CLAIM_STATES
             and age is not None
             and -CLAIM_CLOCK_SKEW_SECONDS <= age <= CLAIM_WINDOW_SECONDS
             and _login_key(str(view.get("author") or "")) == _login_key(viewer)
@@ -3399,7 +3401,12 @@ class VcsBroker:
                 status=409,
                 code="CLAIM_NOT_CONFIRMED",
             )
-        return {"url": url, "number": number, "title": str(view.get("title") or "")[:CLAIM_TITLE_MAX]}
+        return {
+            "url": url,
+            "number": number,
+            "title": str(view.get("title") or "")[:CLAIM_TITLE_MAX],
+            "state": state,
+        }
 
     def proposal_list(self, payload):
         return self._forge_verb("proposal-list", payload)
@@ -3480,6 +3487,11 @@ class VcsBroker:
         # Who closed an unmerged proposal, for the Decision Memory sweep's
         # closer authority check. A library verb: no `vcs.py` command runs it.
         return self._forge_verb("proposal-closer", payload)
+
+    def branch_protection(self, payload):
+        # Branch protection, rulesets, and repository auto-merge setting for
+        # unattended merge blocker detection. A library verb: no `vcs.py` command runs it.
+        return self._forge_verb("branch-protection", payload)
 
     def proposal_acknowledge(self, payload):
         return self._forge_verb("proposal-acknowledge", payload)
@@ -4373,7 +4385,8 @@ class VcsBroker:
             )
 
             # For open PRs, check if target branch advanced on any of the same paths
-            # (including chart directories/files referenced by rendered Helm charts).
+            # (including base/patch files and chart directories/files referenced by
+            # rendered Kustomize overlays or Helm charts).
             # Scope diff-tree to staleness_paths in chunks and fail closed on error/truncation.
             full_tree_staleness = "" in referenced_paths or "." in referenced_paths
             staleness_paths = sorted((set(changed_paths) | referenced_paths) - {"", "."})
@@ -5719,6 +5732,7 @@ VCS_VERBS = frozenset(
         "identity",
         "branch-view",
         "branch-delete",
+        "branch-protection",
         "revision-contains",
         "proposal-practice-label",
         "proposal-classify-risk",
@@ -5760,6 +5774,7 @@ def route_table(broker: VcsBroker) -> dict[str, Callable[[dict], dict]]:
         "identity": broker.identity,
         "branch-view": broker.branch_view,
         "branch-delete": broker.branch_delete,
+        "branch-protection": broker.branch_protection,
         "revision-contains": broker.revision_contains,
         "proposal-practice-label": broker.proposal_practice_label,
         "proposal-classify-risk": broker.proposal_classify_risk,
