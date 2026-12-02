@@ -308,6 +308,18 @@ func (g *Gateway) feedbackTarget(rec *SessionRecord, taskID string) string {
 	if g.feedback.Load() == nil {
 		return ""
 	}
+	return rec.answerTarget(taskID)
+}
+
+// answerTarget is the chain root taskID's completed answer is the final
+// answer of, or "" when it is not one: feedbackTarget's rule, whatever the
+// install's feedback. A hand-off turn's end is no answer (handOffEnd), nor
+// is a turn whose end is not the chain's (observedAs), nor any turn of a
+// chain that handed the ask to cards, whose report answers it
+// (TaskRef.CardsAnswer). The inject door tags the final answer's chat entry
+// with it (OutMessage.AnswerTo), so the rated answer and the graded one are
+// the same answer by construction.
+func (rec *SessionRecord) answerTarget(taskID string) string {
 	if _, _, handOff := rec.handOffEnd(taskID, lib.StateCompleted); handOff {
 		return ""
 	}

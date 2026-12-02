@@ -332,8 +332,9 @@ func TestRunClaimsFor_EachRule(t *testing.T) {
 		{"no subject", true, func(ts *taskStart) { ts.Requester.Subject = "" }, none},
 		{"a subject not in the pseudonym's shape", true, func(ts *taskStart) { ts.Requester.Subject = strings.ToUpper(rigRequester.Subject) }, none},
 		{"no backend", true, func(ts *taskStart) { ts.Requester.Backend = "" }, none},
-		// The A2A doors' callers are agents and the console's users share
-		// one author: neither mints, whatever the subject.
+		// The A2A doors' callers reach the door through a program and are
+		// held to a rule of their own (doorUnlisted), and the console's
+		// users share one author: neither mints, whatever the subject.
 		{"the A2A door", true, func(ts *taskStart) { ts.Requester.Backend = a2aBackend }, none},
 		{"the Google A2A door", true, func(ts *taskStart) { ts.Requester.Backend = a2aGoogleBackend }, none},
 		{"the Entra A2A door", true, func(ts *taskStart) { ts.Requester.Backend = a2aEntraBackend }, none},

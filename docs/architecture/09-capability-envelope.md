@@ -567,11 +567,15 @@ chain terminates at a root the gateway minted for that one request.
 > "narrowed less than intended", never "widened past the root minted for this request."
 
 That is the sentence to have ready when someone probes the design, and it is worth knowing both what
-carries it and what it does not say. It does not say "past the human who asked": the root is minted
-with the gateway's own install-wide scope, the same for every requester (a profile root takes its
-route's tier and profile; a person's may also name its requester, which is compared for equality,
-never used as a bound). §5's "no requester a check bounds by" below is the same fact stated from the
-other side. What carries what the bound does say: the two delegate rules above, a
+carries it and what it does not say. It does not say "past the human who asked": a plain root is minted
+with the gateway's own install-wide tier and scope, the same for every requester. A profile root
+takes its route's tier and scope. For a person's turn the tier is the one the turn's authors share,
+refused among other cases if they differ or if it doesn't fit under the install's `AuthorityTier`;
+a schedule's task takes the unattended tier, and a profile task's child its parent's (the read
+tier under an unattended parent). The scope is
+the install namespace or the task's target cluster. A person's profile root may also name its requester, which is compared for equality,
+never used as a bound. §5's "no requester a check bounds by" below is the envelope's side of
+this: who asked can choose a profile root's tier, but the envelope carries the tier, not who asked. What carries what the bound does say: the two delegate rules above, a
 per-request principal both of them can name, and nothing else. The write half stops a hop descending from an origin it was never handed. The read
 half stops it presenting that origin directly. The principal is what makes "it" mean this request
 rather than this agent. It holds under imperfect implementation, which is the only kind there is,
