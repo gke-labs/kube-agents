@@ -36,7 +36,9 @@
           "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
           "$JS.API.STREAM.DELETE.KV_SCHEDULED_REPORTS"
         ],
-        "subscribe": ["_INBOX.migrate-stream-3-1.>"]
+        "subscribe": [
+          "_INBOX.migrate-stream-3-1.>"
+        ]
       },
       "notAfter": "2099-01-01T00:00:00Z"
     },
@@ -45,8 +47,12 @@
       "user": "migrate-frozen-3-1",
       "account": "TRUSTED",
       "grants": {
-        "publish": ["_INBOX.migrate-frozen-3-1.>"],
-        "subscribe": ["_INBOX.migrate-frozen-3-1.>"]
+        "publish": [
+          "_INBOX.migrate-frozen-3-1.>"
+        ],
+        "subscribe": [
+          "_INBOX.migrate-frozen-3-1.>"
+        ]
       },
       "notAfter": "2099-01-01T00:00:00Z"
     }
