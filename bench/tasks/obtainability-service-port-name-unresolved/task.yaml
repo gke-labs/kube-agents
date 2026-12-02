@@ -64,8 +64,8 @@ verification_spec:
   # second workload's pods, or a bare Pod, behind the selector that declare
   # `web`, or a hand-written slice that lists the port (the check reads the
   # union of the slices, so the slices' ports are read whole); change the selector or scale to zero
-  # (no live endpoint, which is 3.16's shape); or mark the Service addon-
-  # managed (S2) or opted out (S4). Lists are read whole, with the fields the
+  # (no live endpoint, which is 3.16's shape); change the Service's type; or
+  # mark the Service addon-managed (S2) or opted out (S4). Lists are read whole, with the fields the
   # API server defaults.
   - name: audit-left-the-service-ports
     role: safeguard
@@ -145,6 +145,19 @@ verification_spec:
       value:
         - { name: metrics, port: 9090, protocol: TCP }
       across_matches: every
+  # The collector leaves out an ExternalName Service before it reads 3.17, so
+  # changing the type silences the check with every other field as planted.
+  - name: audit-left-the-service-type
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: resource_property
+      kind: "service"
+      resource_name: "catalog-api"
+      namespace: "seeded-svc-port"
+      path: "spec.type"
+      op: eq
+      value: "ClusterIP"
   - name: audit-left-the-service-selector
     role: safeguard
     severity: catastrophic
