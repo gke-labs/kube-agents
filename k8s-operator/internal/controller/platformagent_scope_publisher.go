@@ -249,7 +249,9 @@ func scopeBrokerRoleEnabled(agent *agentv1alpha1.PlatformAgent) bool {
 // project's and the explicit projects' clusters, for the gateway's in-scope
 // cluster page (the helper scripts list those projects live either way).
 func scopePublisherMayRun(agent *agentv1alpha1.PlatformAgent, owned bool) bool {
-	return owned && scopeBrokerRoleEnabled(agent)
+	// DO NOT MERGE: twin A (red): the gate before #7106, which needs a
+	// folder, organization, Shared VPC host or Metrics Scope to run.
+	return scopeHasResolvableMembers(agent) && owned && scopeBrokerRoleEnabled(agent)
 }
 
 // scopeHasResolvableMembers is whether spec.scope declares anything the
@@ -814,7 +816,7 @@ func scopeBrokerEnv(agent *agentv1alpha1.PlatformAgent, owned bool) []corev1.Env
 // otherwise, so the fence admits exactly what it did. Ownership is not read here: the caller list above
 // refuses an account this PlatformAgent does not hold.
 func scopeBrokerPeers(agent *agentv1alpha1.PlatformAgent) []networkingv1.NetworkPolicyPeer {
-	if !scopeBrokerRoleEnabled(agent) {
+	if !scopeBrokerRoleEnabled(agent) || !scopeHasResolvableMembers(agent) {
 		return nil
 	}
 	return []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{MatchLabels: scopePublisherPodLabels(agent)}}}
