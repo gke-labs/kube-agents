@@ -2019,8 +2019,8 @@ platformAgent:
   # The outbound HTTP proxy, for an install whose traffic leaves the cluster
   # through one (PlatformAgent.spec.proxy). The operator sets HTTP_PROXY,
   # HTTPS_PROXY and NO_PROXY, in both spellings, on the credential broker, the
-  # A2A gateway and the Teams inbound receiver, and this chart sets them on
-  # LiteLLM. The agent container and the GitHub token minter get none.
+  # A2A gateway, the Teams inbound receiver and kube-proxy, and this chart sets
+  # them on LiteLLM. The agent container and the GitHub token minter get none.
   # NO_PROXY always holds localhost, the cluster's .svc and .cluster.local
   # names, the metadata server and the Kubernetes API address, and on LiteLLM
   # the host of a litellm.openaiCompatible.apiBase the chart reaches directly
@@ -2030,21 +2030,21 @@ platformAgent:
   # in the form networkPolicy.additionalEgress takes: a NetworkPolicy cannot
   # name a host, so the egress policies of the A2A gateway, the Teams inbound
   # receiver and LiteLLM reach a proxy on a private address only through these
-  # rules (the broker's policy limits no egress). A proxy needs the operator
-  # and the PlatformAgent enabled, which manage LiteLLM's policy, unless
-  # litellm.networkPolicy is off. A proxy URL
+  # rules (the policies of the broker and kube-proxy limit no egress). A proxy
+  # needs the operator and the PlatformAgent enabled, which manage LiteLLM's
+  # policy, unless litellm.networkPolicy is off. A proxy URL
   # carries no credentials. Empty, the default, sets nothing; literal proxy
   # entries in deployment.env then pass as before, and with a proxy set here
   # none of them reaches the broker or the gateway.
   #
   # caBundleRef is for a proxy that re-signs HTTPS with a private CA: it names
   # a Secret key, in the release namespace, holding that CA's certificates in
-  # PEM (key defaults to ca.crt). The same four pods trust them beside the
+  # PEM (key defaults to ca.crt). The same pods trust them beside the
   # public CAs for every request they make out of the cluster, so whoever
   # holds that CA's private key can read and change those requests. It needs
   # httpsProxy. A pod reads the bundle when it starts: restart the credential
-  # broker and its exec tier, the A2A gateway, the Teams inbound receiver and
-  # LiteLLM after creating or changing the Secret.
+  # broker and its exec tier, the A2A gateway, the Teams inbound receiver,
+  # kube-proxy and LiteLLM after creating or changing the Secret.
   #
   #   proxy:
   #     httpsProxy: http://proxy.corp.example:3128
