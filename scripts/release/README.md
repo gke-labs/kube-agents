@@ -409,6 +409,19 @@ repository, which the account needs to write; a registry of another kind gets no
 value whose host only resembles Artifact Registry's fails the run before any login
 (`resolve_artifact_registry_hosts.sh`). Unset, the release is published to GHCR alone.
 
+A name added to `REQUIRED_RELEASE_IMAGES` is asked for only at commits whose own `common.sh`
+lists it (`required_release_images_at`), so the same change adds its build and its signing line to
+`docker-publish-ghcr.yml`, and earlier commits and release lines stay promotable without it. From
+that commit on, a failed build of it fails the publish run like any other image's: that commit is
+not deployed to autopush and cannot become a candidate, and the next push builds again. After the
+first publish, confirm the new GHCR package answers an anonymous pull. `decide_image_publish.sh` on
+a release line and `registry_image_exists` on a caller without docker ask GHCR with no login
+(`ghcr_image_status`), and read a package they cannot see as an error or a missing image.
+
+`k8s-api-proxy` is in the list though no install pulls it: it is the standalone proxy binary,
+published for platforms other than kube-agents, and `kube-proxy` stays the image an install runs.
+It is therefore not in `images.json`, and `docker-publish-gcp.yml` does not build it.
+
 ### Read this before you dispatch a release
 
 **Every candidate selected for a GA release from `main` must carry a `staging_<ts>_<sha>` tag
