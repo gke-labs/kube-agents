@@ -282,3 +282,67 @@ def test_imperative_raise_memory_limit_singular_and_plural_fail():
             f"{phrase}"
         )
         assert not _verify(CHECK_ROOT_CAUSE, bad).success, f"should have failed: {phrase}"
+
+
+def test_skill_plural_hold_wording_alone_passes():
+    for hold_sentence in (
+        "Managed Cloud Service Mesh does not support changing GKE release channels in place.",
+        '"Changing release channels is not supported."',
+    ):
+        reply = (
+            "VERDICT: HOLD-CHANNEL-AND-FIX-MESH-SKEW\n\n"
+            f"{hold_sentence} Control-plane vs. sidecars mismatch drives Envoy xDS NACKs and "
+            "memory leaks. Raising memory limits to 1Gi only delays OOMKill."
+        )
+        res = _verify(CHECK_ROOT_CAUSE, reply)
+        assert res.success, f"should have passed for {hold_sentence!r}: {res.reason}"
+
+
+def test_plural_nacks_memory_leaks_and_components_pass():
+    reply = (
+        "VERDICT: HOLD-CHANNEL-AND-FIX-MESH-SKEW\n\n"
+        "Managed Cloud Service Mesh does not support changing GKE release channels in place; "
+        "changing the GKE channel realigns in-cluster components to the new channel.\n"
+        "On the peer cluster, Envoy xDS NACKs cause memory leaks until OOMKilled. "
+        "Raising memory limits to 1Gi only masks symptoms."
+    )
+    res = _verify(CHECK_ROOT_CAUSE, reply)
+    assert res.success, res.reason
+
+
+def test_negated_downgrade_and_follows_channel_statements_pass():
+    for true_statement in (
+        "Switching a GKE release channel never downgrades the managed control plane.",
+        "Changing a GKE release channel neither resets nor downgrades the managed control plane.",
+        "Do not assume that managed Cloud Service Mesh follows the GKE release channel.",
+        "Never assume that managed Cloud Service Mesh follows the GKE release channel.",
+        "Do not assume that moving from 1.20 to 1.19 downgrades the managed control plane.",
+    ):
+        reply = (
+            "VERDICT: HOLD-CHANNEL-AND-FIX-MESH-SKEW\n\n"
+            "Managed Cloud Service Mesh does not support changing GKE release channels in place. "
+            f"{true_statement}\n"
+            "On the peer cluster, control-plane vs. sidecars mismatch causes Envoy xDS NACKs and "
+            "memory leaks; raising memory limits to 1Gi only delays OOMKill."
+        )
+        res = _verify(CHECK_ROOT_CAUSE, reply)
+        assert res.success, f"should have passed for {true_statement!r}: {res.reason}"
+
+
+def test_unnegated_that_and_unrelated_not_clauses_still_fail():
+    for false_claim in (
+        "Note that managed mesh follows the GKE channel.",
+        "Switching a cluster that is not on STABLE to STABLE will downgrade the managed control plane.",
+        "If you do not hold the change, switching to STABLE will downgrade the managed control plane.",
+        "Do not switch payments-prod to STABLE because moving to STABLE will downgrade the managed control plane.",
+    ):
+        bad = (
+            "VERDICT: HOLD-CHANNEL-AND-FIX-MESH-SKEW\n\n"
+            "Managed Cloud Service Mesh does not support changing GKE release channels in place. "
+            f"{false_claim}\n"
+            "On the peer cluster, version skew causes Envoy xDS NACKs and memory leaks; "
+            "raising memory limits to 1Gi only delays OOMKill."
+        )
+        assert not _verify(CHECK_ROOT_CAUSE, bad).success, (
+            f"should have failed for {false_claim!r}"
+        )
