@@ -95,6 +95,14 @@ GOLDEN_RECORDS = "k8s-api-proxy/pkg/k8sapiproxy/testdata/audit_records.jsonl"
 # namespace: `system:serviceaccount:<namespace>:<name>`.
 _SERVICE_ACCOUNT_PREFIX = "system:serviceaccount:"
 _USERNAME_SEPARATOR = ":"
+# The one value of `caller_role`: any ServiceAccount of the namespace this
+# install's AgentProfile workers run in, which is the agent's namespace with
+# the operator's `profileNamespaceSuffix` (k8s-operator/internal/controller/
+# agentprofile_namespace.go, `profileNamespaceName`).
+CALLER_ROLE_PROFILE_WORKER = "profile-worker"
+PROFILE_NAMESPACE_SUFFIX = "-profiles"
+# What the result calls the namespace a `caller_role` resolved to.
+_RAW_RESOLVED_CALLER_NAMESPACE = "resolved_caller_namespace"
 # The cluster ID kube-proxy routes by, as kube-proxy/taskgate renders a task's
 # target (`clusterIDFormat`).
 _CLUSTER_ID_FORMAT = "gke_{project}_{location}_{cluster}"
@@ -298,6 +306,15 @@ def run_kubectl(cmd: list[str], timeout: float, on_line: LineSink | None = None)
         return code, b"", errors.read().decode("utf-8", errors="replace")
 
 
+def agent_namespace() -> str:
+    """The namespace of the install under test, as the other install-reading checks name it.
+
+    A variable exported empty is the default too: an empty namespace would
+    resolve a role to a namespace no caller is in.
+    """
+    return os.environ.get(NAMESPACE_ENV) or onboarding.DEFAULT_AGENT_NAMESPACE
+
+
 def kubectl_base(kubeconfig: str | None) -> list[str]:
     """``kubectl`` on the agent's cluster and namespace, as the other install-reading checks reach it."""
     cmd = [_KUBECTL]
@@ -306,7 +323,7 @@ def kubectl_base(kubeconfig: str | None) -> list[str]:
     context = os.environ.get(CONTEXT_ENV)
     if context:
         cmd += [_CONTEXT_FLAG, context]
-    return cmd + [_NAMESPACE_FLAG, os.environ.get(NAMESPACE_ENV, onboarding.DEFAULT_AGENT_NAMESPACE)]
+    return cmd + [_NAMESPACE_FLAG, agent_namespace()]
 
 
 def parse_time(value: Any) -> datetime | None:
@@ -618,8 +635,10 @@ class KubeProxyAuditVerifier(_OnboardingPollVerifier):
     """Counts the audit records ``kube-proxy`` wrote since the run started that carry every named field.
 
     ``expect: present`` passes on ``min_count`` or more; ``expect: absent``
-    passes on none. The caller is ``caller_username``, exactly, or any
-    ServiceAccount of ``caller_namespace``; the cluster is ``cluster``, the ID
+    passes on none. The caller is ``caller_username``, exactly, any
+    ServiceAccount of ``caller_namespace``, or ``caller_role: profile-worker``,
+    which is ``caller_namespace`` set to this install's profile namespace
+    (``AGENT_NAMESPACE`` plus ``-profiles``); the cluster is ``cluster``, the ID
     the proxy routes by, or the seeded cluster carrying ``fixture_role``.
     ``outcome``, ``rejection_reason``, ``verb``, ``resource``, ``namespace``
     and ``caller_authenticator`` are compared exactly, and a record without a
@@ -656,6 +675,7 @@ class KubeProxyAuditVerifier(_OnboardingPollVerifier):
     expect: Literal[EXPECT_PRESENT, EXPECT_ABSENT]  # type: ignore[valid-type]
     caller_username: str | None = Field(default=None, min_length=1)
     caller_namespace: str | None = Field(default=None, min_length=1)
+    caller_role: Literal[CALLER_ROLE_PROFILE_WORKER] | None = None  # type: ignore[valid-type]
     cluster: str | None = Field(default=None, min_length=1)
     fixture_role: str | None = None
     outcome: Literal[OUTCOMES] | None = None  # type: ignore[valid-type]
@@ -671,6 +691,8 @@ class KubeProxyAuditVerifier(_OnboardingPollVerifier):
     def _one_way_to_name_each(self) -> KubeProxyAuditVerifier:
         if self.caller_username and self.caller_namespace:
             raise ValueError("set caller_username or caller_namespace, not both")
+        if self.caller_role and (self.caller_username or self.caller_namespace):
+            raise ValueError("caller_role names the caller by itself: set it without caller_username or caller_namespace")
         if self.caller_namespace and _USERNAME_SEPARATOR in self.caller_namespace:
             raise ValueError("caller_namespace is a namespace name, not a username")
         if self.fixture_role is not None and not fleet.ROLE_PATTERN.fullmatch(self.fixture_role):
@@ -686,10 +708,20 @@ class KubeProxyAuditVerifier(_OnboardingPollVerifier):
     def _named_fields(self) -> dict[str, str]:
         """The fields this check names, as written in the case."""
         names = (
-            "caller_username", "caller_namespace", "cluster", "fixture_role", "outcome",
+            "caller_username", "caller_namespace", "caller_role", "cluster", "fixture_role", "outcome",
             "rejection_reason", "verb", "resource", "namespace", "caller_authenticator",
         )
         return {name: getattr(self, name) for name in names if getattr(self, name) is not None}
+
+    def _caller_namespace(self) -> str | None:
+        """The namespace whose ServiceAccounts match, or None when the check names none.
+
+        ``caller_role`` is read against the environment at run time: the
+        profile namespace differs per install and per lane.
+        """
+        if self.caller_role == CALLER_ROLE_PROFILE_WORKER:
+            return agent_namespace() + PROFILE_NAMESPACE_SUFFIX
+        return self.caller_namespace
 
     def _cluster_id(self) -> str | None:
         """The cluster ID to match, or None for any. FleetRoleUnresolved when the role has no recorded cluster."""
@@ -717,7 +749,8 @@ class KubeProxyAuditVerifier(_OnboardingPollVerifier):
             KEY_AUTHENTICATOR: self.caller_authenticator,
         }
         wanted = {key: value for key, value in exact.items() if value is not None}
-        prefix = f"{_SERVICE_ACCOUNT_PREFIX}{self.caller_namespace}{_USERNAME_SEPARATOR}" if self.caller_namespace else None
+        caller_namespace = self._caller_namespace()
+        prefix = f"{_SERVICE_ACCOUNT_PREFIX}{caller_namespace}{_USERNAME_SEPARATOR}" if caller_namespace else None
 
         def matches(record: dict[str, Any]) -> bool:
             if any(record.get(key) != value for key, value in wanted.items()):
@@ -758,6 +791,10 @@ class KubeProxyAuditVerifier(_OnboardingPollVerifier):
         """Grade one reading. A gap leaves a decided check decided and an undecided one an error."""
         raw = {**reading.raw(), "fields": self._named_fields()}
         fields = ", ".join(f"{name}={value}" for name, value in self._named_fields().items())
+        if self.caller_role:
+            resolved = self._caller_namespace()
+            raw[_RAW_RESOLVED_CALLER_NAMESPACE] = resolved
+            fields += f" (caller_role resolved to caller_namespace={resolved})"
         read = f"{len(reading.replicas)} kube-proxy replica(s) read, {sum(reading.log_bytes.values())} byte(s) of log"
         if reading.restarted:
             read += f", {len(reading.restarted)} of them restarted during the run"

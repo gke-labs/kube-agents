@@ -14,6 +14,7 @@ parsed from the shape GitHub names it.
 import os
 import sys
 import unittest
+import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -22,7 +23,9 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+import hold_unresolved_threads
 import merge_gate as gate
+import smoke_trigger
 
 REPO = "gke-labs/kube-agents"
 SHA = "a" * 40
@@ -66,6 +69,7 @@ class FakeAPI:
         self.nodes = list(nodes)
         self.comments = list(comments)
         self.comment_reads = []
+        self.file_reads = 0
         self.refuse_comments = False
         self.refuse_comment_reads = False
         self.mutations = []
@@ -79,6 +83,7 @@ class FakeAPI:
 
     def get_all(self, path, per_page=100):
         if path.endswith("/files"):
+            self.file_reads += 1
             return self.files
         if path.endswith("/statuses"):
             return self.all_statuses
@@ -761,6 +766,317 @@ class SweepTest(unittest.TestCase):
         lines, _ = gate.sweep(api, dry_run=True)
         self.assertEqual((api.mutations, api.posts), ([], []))
         self.assertTrue(any("would turn auto-merge on" in line for line in lines))
+
+
+def _raw_pr(sha=SHA, labels=APPROVED, draft=False, state="open", base="main"):
+    return {
+        "state": state,
+        "draft": draft,
+        "head": {"sha": sha},
+        "base": {"ref": base},
+        "labels": [{"name": name} for name in labels],
+    }
+
+
+def _member_node(number, labels=APPROVED, assoc="MEMBER", **kwargs):
+    item = node(number, labels, **kwargs)
+    item["authorAssociation"] = assoc
+    return item
+
+
+class SmokeTriggerWiringTest(unittest.TestCase):
+    """Integration tests for wiring `smoke_trigger` into `merge_gate.sweep` and `main`."""
+
+    def test_pulls_query_fetches_scalar_author_association_without_review_threads(self):
+        self.assertIn("authorAssociation", gate.PULLS_QUERY)
+        self.assertNotIn("reviewThreads", gate.PULLS_QUERY)
+
+    def test_allow_external_smoke_from_env_parses_and_rejects_invalid(self):
+        for env, expected in (
+            ({}, False),
+            ({gate.SMOKE_TRIGGER_EXTERNAL_ENV: "   "}, False),
+            ({gate.SMOKE_TRIGGER_EXTERNAL_ENV: "FALSE"}, False),
+            ({gate.SMOKE_TRIGGER_EXTERNAL_ENV: " true "}, True),
+        ):
+            with self.subTest(env=env):
+                self.assertEqual(gate.allow_external_smoke_from_env(env), expected)
+        with self.assertRaises(ValueError):
+            gate.allow_external_smoke_from_env({gate.SMOKE_TRIGGER_EXTERNAL_ENV: "yes"})
+
+    def test_mode_off_makes_no_thread_or_comment_calls(self):
+        api, poster = FakeAPI(nodes=[_member_node(1)], files=[{"filename": "a2a/main.go"}]), FakeAPI()
+        with mock.patch.object(hold_unresolved_threads, "unresolved_threads", side_effect=AssertionError("called")):
+            lines, failures = gate.sweep(api, smoke_config=smoke_trigger.TriggerConfig(), smoke_poster=poster)
+        self.assertEqual((failures, poster.posts, api.comment_reads), (0, [], []))
+        self.assertFalse(any("smoke trigger" in line or "/test " in line for line in lines))
+
+    def test_approval_mode_posts_via_smoke_poster_and_memoizes_files(self):
+        api = FakeAPI(
+            nodes=[_member_node(7)],
+            files=[{"filename": "a2a/gateway/main.go"}],
+            raw_pull=_raw_pr(),
+        )
+        enqueuer, poster = FakeAPI(), FakeAPI()
+        cfg = smoke_trigger.TriggerConfig(mode=smoke_trigger.MODE_APPROVAL)
+        with mock.patch.object(hold_unresolved_threads, "unresolved_threads", return_value=0) as threads_mock:
+            lines, failures = gate.sweep(api, enqueuer=enqueuer, smoke_config=cfg, smoke_poster=poster)
+        self.assertEqual(failures, 0)
+        threads_mock.assert_called_once_with(api, 7)
+        self.assertEqual(api.file_reads, 1, "changed files must be fetched once and shared with gate_pull")
+        self.assertEqual(enqueuer.posts, [], "enqueue token must never post trigger comments")
+        self.assertEqual([p for p, _ in api.posts if p.endswith("/comments")], [])
+        self.assertEqual(len(poster.posts), 1)
+        path, payload = poster.posts[0]
+        self.assertEqual(path, f"/repos/{REPO}/issues/7/comments")
+        self.assertIn(f"/test {gate.SMOKE_CONTEXT}", payload["body"])
+        self.assertIn(f"#7: posted /test {gate.SMOKE_CONTEXT} (approved)", lines)
+
+    def test_approval_mode_blocks_on_unresolved_threads(self):
+        api = FakeAPI(nodes=[_member_node(7)], files=[{"filename": "a2a/main.go"}], raw_pull=_raw_pr())
+        poster = FakeAPI()
+        cfg = smoke_trigger.TriggerConfig(mode=smoke_trigger.MODE_APPROVAL)
+        with mock.patch.object(hold_unresolved_threads, "unresolved_threads", return_value=2):
+            _, failures = gate.sweep(api, smoke_config=cfg, smoke_poster=poster)
+        self.assertEqual((failures, poster.posts), (0, []))
+
+    def test_approval_mode_external_pr_skips_thread_lookup_unless_allowed(self):
+        cfg = smoke_trigger.TriggerConfig(mode=smoke_trigger.MODE_APPROVAL)
+        api = FakeAPI(nodes=[_member_node(9, assoc="NONE")], files=[{"filename": "a2a/main.go"}], raw_pull=_raw_pr())
+        poster = FakeAPI()
+        with mock.patch.object(hold_unresolved_threads, "unresolved_threads", side_effect=AssertionError("called")):
+            _, failures = gate.sweep(api, smoke_config=cfg, smoke_poster=poster, allow_external_smoke=False)
+        self.assertEqual((failures, poster.posts), (0, []))
+
+        with mock.patch.object(hold_unresolved_threads, "unresolved_threads", return_value=0) as threads_mock:
+            _, failures = gate.sweep(api, smoke_config=cfg, smoke_poster=poster, allow_external_smoke=True)
+        self.assertEqual(failures, 0)
+        threads_mock.assert_called_once_with(api, 9)
+        self.assertEqual(len(poster.posts), 1)
+
+    def test_confirm_head_aborts_on_drift_draft_closed_retargeted_malformed_or_live_smoke(self):
+        cfg = smoke_trigger.TriggerConfig(mode=smoke_trigger.MODE_APPROVAL)
+        for label, fresh, statuses, expected in (
+            ("sha moved", _raw_pr(sha="c" * 40), (), "head moved before posting"),
+            ("draft", _raw_pr(draft=True), (), "no longer eligible before posting"),
+            ("draft none", {**_raw_pr(), "draft": None}, (), "no longer eligible before posting"),
+            ("closed", _raw_pr(state="closed"), (), "no longer eligible before posting"),
+            ("retargeted base", _raw_pr(base="release-1.0"), (), "no longer eligible before posting"),
+            ("missing base ref", {**_raw_pr(), "base": {}}, (), "no longer eligible before posting"),
+            ("labels none", {**_raw_pr(), "labels": None}, (), "no longer eligible before posting"),
+            ("non-dict response", None, (), "no longer eligible before posting"),
+            ("label hold added", _raw_pr(labels=APPROVED | {"do-not-merge/hold"}), (), "held"),
+            ("lgtm removed", _raw_pr(labels={"approved"}), (), "no longer approved"),
+            (
+                "live smoke status already posted",
+                _raw_pr(),
+                ({"context": gate.SMOKE_CONTEXT, "state": "success", "description": "ok"},),
+                "no longer eligible before posting",
+            ),
+        ):
+            with self.subTest(label=label):
+                api = FakeAPI(
+                    nodes=[_member_node(5)],
+                    files=[{"filename": "a2a/main.go"}],
+                    raw_pull=fresh,
+                    statuses=statuses,
+                )
+                poster = FakeAPI()
+                with mock.patch.object(hold_unresolved_threads, "unresolved_threads", return_value=0):
+                    lines, failures = gate.sweep(api, smoke_config=cfg, smoke_poster=poster)
+                self.assertEqual((failures, poster.posts), (0, []))
+                self.assertTrue(any(expected in line for line in lines), lines)
+
+    def test_skips_thread_lookup_for_skipped_paths_existing_smoke_queued_eager_and_push(self):
+        approval_cfg = smoke_trigger.TriggerConfig(mode=smoke_trigger.MODE_APPROVAL)
+        with mock.patch.object(hold_unresolved_threads, "unresolved_threads", side_effect=AssertionError("called")):
+            # Approved skipped-path PR.
+            api = FakeAPI(nodes=[_member_node(10)], files=[{"filename": "docs/README.md"}], raw_pull=_raw_pr())
+            poster = FakeAPI()
+            self.assertEqual(gate.sweep(api, smoke_config=approval_cfg, smoke_poster=poster)[1], 0)
+            self.assertEqual(poster.posts, [])
+
+            # Approved PR with smoke already present in GraphQL rollup.
+            api_seen = FakeAPI(
+                nodes=[_member_node(11, contexts=[status_node(gate.SMOKE_CONTEXT, "PENDING")])],
+                files=[{"filename": "a2a/main.go"}],
+                raw_pull=_raw_pr(),
+            )
+            self.assertEqual(gate.sweep(api_seen, smoke_config=approval_cfg, smoke_poster=poster)[1], 0)
+            self.assertEqual(poster.posts, [])
+
+            # Approved PR already in the merge queue.
+            api_q = FakeAPI(
+                nodes=[_member_node(12, auto_merge=True, queue_entry="MQE_12")],
+                files=[{"filename": "a2a/main.go"}],
+                raw_pull=_raw_pr(),
+            )
+            self.assertEqual(gate.sweep(api_q, smoke_config=approval_cfg, smoke_poster=poster)[1], 0)
+            self.assertEqual(poster.posts, [])
+
+            # Unapproved PR hitting SMOKE_EAGER_RE / SMOKE_SAMPLE_PCT triggers without reading threads.
+            eager_cfg = smoke_trigger.TriggerConfig.from_env({
+                smoke_trigger.MODE_ENV: "approval",
+                smoke_trigger.EAGER_RE_ENV: r"^a2a/gateway/",
+                smoke_trigger.SAMPLE_PCT_ENV: "100",
+            })
+            api_eager = FakeAPI(
+                nodes=[_member_node(13, labels={"lgtm"})],
+                files=[{"filename": "a2a/gateway/main.go"}],
+                raw_pull=_raw_pr(labels={"lgtm"}),
+            )
+            eager_poster = FakeAPI()
+            self.assertEqual(gate.sweep(api_eager, smoke_config=eager_cfg, smoke_poster=eager_poster)[1], 0)
+            self.assertEqual(len(eager_poster.posts), 1)
+
+            # Push mode posts via smoke_poster without reading threads.
+            push_cfg = smoke_trigger.TriggerConfig(mode=smoke_trigger.MODE_PUSH)
+            api_push = FakeAPI(
+                nodes=[_member_node(14, labels=set())],
+                files=[{"filename": "a2a/main.go"}],
+                raw_pull=_raw_pr(labels=set()),
+            )
+            push_poster = FakeAPI()
+            self.assertEqual(gate.sweep(api_push, smoke_config=push_cfg, smoke_poster=push_poster)[1], 0)
+            self.assertEqual(len(push_poster.posts), 1)
+
+            # Omitted authorAssociation in GraphQL fails closed.
+            api_no_assoc = FakeAPI(nodes=[node(15, APPROVED)], files=[{"filename": "a2a/main.go"}], raw_pull=_raw_pr())
+            no_assoc_poster = FakeAPI()
+            self.assertEqual(gate.sweep(api_no_assoc, smoke_config=approval_cfg, smoke_poster=no_assoc_poster)[1], 0)
+            self.assertEqual(no_assoc_poster.posts, [])
+
+    def test_dry_run_base_never_triggers_live_smoke(self):
+        api = FakeAPI(nodes=[_member_node(16)], files=[{"filename": "a2a/main.go"}], raw_pull=_raw_pr(base=gate.DRY_RUN_BASE))
+        poster = FakeAPI()
+        cfg = smoke_trigger.TriggerConfig(mode=smoke_trigger.MODE_APPROVAL)
+        with mock.patch.object(hold_unresolved_threads, "unresolved_threads", side_effect=AssertionError("called")):
+            _, failures = gate.sweep(api, base=gate.DRY_RUN_BASE, smoke_config=cfg, smoke_poster=poster)
+        self.assertEqual((failures, poster.posts), (0, []))
+
+    def test_enabled_mode_without_poster_fails_closed_but_still_enqueues(self):
+        api, enqueuer = FakeAPI(nodes=[_member_node(3)], files=[{"filename": "a2a/main.go"}]), FakeAPI()
+        cfg = smoke_trigger.TriggerConfig(mode=smoke_trigger.MODE_APPROVAL)
+        lines, failures = gate.sweep(api, enqueuer=enqueuer, smoke_config=cfg, smoke_poster=None)
+        self.assertEqual(failures, 1)
+        self.assertEqual(enqueuer.mutations, [("enablePullRequestAutoMerge", "PR_3")])
+        self.assertEqual([p for p, _ in api.posts if p.endswith("/comments")], [])
+        self.assertEqual(enqueuer.posts, [])
+        self.assertTrue(any("smoke_poster" in line for line in lines))
+
+        # Direct helper call also fails closed instead of falling back to `api`.
+        line, failed = gate._trigger_smoke_for_pull(
+            api,
+            pull(labels=APPROVED),
+            lambda: ["a2a/main.go"],
+            cfg,
+            None,
+            dry_run=False,
+        )
+        self.assertTrue(failed)
+        self.assertIn("smoke_poster", line)
+
+    def test_dry_run_logs_without_smoke_poster(self):
+        api = FakeAPI(nodes=[_member_node(3)], files=[{"filename": "a2a/main.go"}])
+        cfg = smoke_trigger.TriggerConfig(mode=smoke_trigger.MODE_APPROVAL)
+        with mock.patch.object(hold_unresolved_threads, "unresolved_threads", return_value=0):
+            lines, failures = gate.sweep(api, dry_run=True, smoke_config=cfg, smoke_poster=None)
+        self.assertEqual((failures, api.posts), (0, []))
+        self.assertIn(f"#3: would post /test {gate.SMOKE_CONTEXT} (approved)", lines)
+
+    def test_error_classification_and_bidirectional_isolation(self):
+        cfg = smoke_trigger.TriggerConfig(mode=smoke_trigger.MODE_APPROVAL)
+        cases = (
+            ("refusal 403", urllib.error.HTTPError("https://api.github.com", 403, "Forbidden", {}, None), 1, "smoke trigger refused"),
+            ("transient URLError", urllib.error.URLError("timed out"), 0, "transient error"),
+            ("GraphQL error", RuntimeError("GraphQL: [{'type': 'FORBIDDEN'}]"), 1, "smoke trigger failed"),
+            ("programming bug", TypeError("unexpected None"), 1, "smoke trigger failed"),
+        )
+        for label, exc, expected_failures, expected_text in cases:
+            with self.subTest(label=label):
+                api = FakeAPI(nodes=[_member_node(4)], files=[{"filename": "a2a/main.go"}], raw_pull=_raw_pr())
+                enqueuer, poster = FakeAPI(), FakeAPI()
+                with (
+                    mock.patch.object(hold_unresolved_threads, "unresolved_threads", return_value=0),
+                    mock.patch.object(poster, "post", side_effect=exc),
+                ):
+                    lines, failures = gate.sweep(api, enqueuer=enqueuer, smoke_config=cfg, smoke_poster=poster)
+                self.assertEqual(failures, expected_failures)
+                self.assertEqual(enqueuer.mutations, [("enablePullRequestAutoMerge", "PR_4")])
+                self.assertTrue(any(expected_text in line for line in lines), lines)
+
+        # An enqueue mutation failure does not prevent smoke triggering.
+        api_enq = FakeAPI(nodes=[_member_node(6)], files=[{"filename": "a2a/main.go"}], raw_pull=_raw_pr())
+        bad_enqueuer, ok_poster = FakeAPI(), FakeAPI()
+        with (
+            mock.patch.object(bad_enqueuer, "graphql", side_effect=RuntimeError("enqueue failed")),
+            mock.patch.object(hold_unresolved_threads, "unresolved_threads", return_value=0),
+        ):
+            _, failures = gate.sweep(api_enq, enqueuer=bad_enqueuer, smoke_config=cfg, smoke_poster=ok_poster)
+        self.assertEqual((failures, len(ok_poster.posts)), (1, 1))
+
+        # A /files fetch failure inside gate_pull is not retried or double-counted by smoke trigger.
+        api_files = FakeAPI(nodes=[_member_node(8)], raw_pull=_raw_pr())
+        files_poster = FakeAPI()
+        with (
+            mock.patch.object(gate, "changed_files", side_effect=RuntimeError("HTTP 502")) as cf_mock,
+            mock.patch.object(hold_unresolved_threads, "unresolved_threads", side_effect=AssertionError("called")),
+        ):
+            _, failures = gate.sweep(api_files, smoke_config=cfg, smoke_poster=files_poster)
+        self.assertEqual((failures, cf_mock.call_count, files_poster.posts), (1, 1, []))
+
+    def test_main_dry_run_and_dry_run_base_do_not_require_smoke_token(self):
+        for argv, env in (
+            (["--repo", REPO, "--dry-run", "sweep"], {"GITHUB_TOKEN": "gh", smoke_trigger.MODE_ENV: "approval"}),
+            (
+                ["--repo", REPO, "sweep", "--base", gate.DRY_RUN_BASE],
+                {"GITHUB_TOKEN": "gh", "ENQUEUE_TOKEN": "enq", smoke_trigger.MODE_ENV: "approval"},
+            ),
+        ):
+            with self.subTest(argv=argv):
+                with (
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch.object(gate, "sweep", return_value=([], 0)) as sweep_mock,
+                ):
+                    self.assertEqual(gate.main(argv), 0)
+                self.assertIsNone(sweep_mock.call_args.kwargs["smoke_poster"])
+
+    def test_main_invalid_or_missing_smoke_token_exits_nonzero_without_blocking_sweep(self):
+        for label, extra in (
+            ("bad mode", {smoke_trigger.MODE_ENV: "always"}),
+            ("bad allow_external", {gate.SMOKE_TRIGGER_EXTERNAL_ENV: "maybe"}),
+            ("missing smoke token", {smoke_trigger.MODE_ENV: "approval"}),
+        ):
+            with self.subTest(label=label):
+                env = {"GITHUB_TOKEN": "gh", "ENQUEUE_TOKEN": "enq", **extra}
+                with (
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch.object(gate, "sweep", return_value=([], 0)) as sweep_mock,
+                ):
+                    rc = gate.main(["--repo", REPO, "sweep"])
+                self.assertEqual(rc, 1)
+                sweep_mock.assert_called_once()
+                self.assertIsNone(sweep_mock.call_args.kwargs["smoke_config"])
+                self.assertIsNone(sweep_mock.call_args.kwargs["smoke_poster"])
+
+    def test_main_wires_separate_smoke_poster_token_when_enabled(self):
+        env = {
+            "GITHUB_TOKEN": "gh-tok",
+            "ENQUEUE_TOKEN": "enq-tok",
+            smoke_trigger.MODE_ENV: "approval",
+            gate.SMOKE_TRIGGER_EXTERNAL_ENV: "true",
+            gate.SMOKE_TRIGGER_TOKEN_ENV: "smoke-tok",
+        }
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(gate, "sweep", return_value=([], 0)) as sweep_mock,
+        ):
+            rc = gate.main(["--repo", REPO, "sweep"])
+        self.assertEqual(rc, 0)
+        kwargs = sweep_mock.call_args.kwargs
+        self.assertEqual(kwargs["smoke_config"].mode, smoke_trigger.MODE_APPROVAL)
+        self.assertTrue(kwargs["allow_external_smoke"])
+        self.assertEqual(kwargs["smoke_poster"].token, "smoke-tok")
+        self.assertNotEqual(kwargs["smoke_poster"].token, sweep_mock.call_args.args[2].token)
 
 
 if __name__ == "__main__":

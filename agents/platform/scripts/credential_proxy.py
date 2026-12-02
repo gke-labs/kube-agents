@@ -1023,6 +1023,10 @@ API_RELAY_BODY_CHECKED_LOG = "api body checked request_id=%s rule=%s resource=%s
 # the rule, as on the policy's own refusal.
 API_RELAY_PROFILE_REFUSED_LOG = "api refused for a profile caller request_id=%s rule=%s"
 API_RELAY_REFUSED_STATUS = "blocked"
+# The line of a Logging read that the relay's body step refused for the log
+# rule of a profile caller (_api_relay_body): the text of the policy's own
+# refusal line.
+API_RELAY_BLOCKED_LOG = "api blocked request_id=%s rule=%s"
 # The width a principal is logged at, on the exec route's audit records and
 # the relay's lines alike. The value comes from the TokenReview, not from the
 # request, and a ServiceAccount username truncated at the default 64 loses
@@ -3188,9 +3192,11 @@ def profile_api_relay_refusal(
     message); None for a read it passes, and for each other role.
 
     Checked in ``_handle_api_relay`` after the policy allowed the route and the
-    body was read. For the Logging read, that body step has also put the
-    install's exclusion clause on the filter, so a refusal of that step (a scope
-    rule) comes before each refusal here.
+    body was read. For the Logging read of a profile caller, that body step has
+    also put the install's exclusion clause and the namespace clause of the log
+    rule on the filter, so a refusal of that step (task_confinement's
+    RULE_PROFILE_LOG_READ, or a scope rule for a scope file the broker can't
+    read) comes before each refusal here.
 
     In order: the entry is one of PROFILE_API_RELAY_RULES; the
     caller has a task credential with a target (a report credential has none);
@@ -19964,7 +19970,39 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return None
         exclusions = getattr(self, "exclusions", None)
-        if rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE and exclusions is not None:
+        principal = self.principal
+        if rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE and getattr(principal, "role", "") == CALLER_ROLE_PROFILE:
+            # A profile caller's read also leaves out the container logs of the
+            # profile namespace and of the platform namespace, as its `gcloud
+            # logging read` does (withhold_own_logs), whether or not the install
+            # excludes a cluster; a filter the clause can't go on is refused.
+            try:
+                parsed[api_policy.LOGGING_FILTER] = cluster_metadata_scope.filter_without_namespace_logs(
+                    parsed.get(api_policy.LOGGING_FILTER, ""),
+                    exclusions,
+                    withheld_log_namespaces(principal.workload, os.environ),
+                )
+            except cluster_metadata_scope.WithheldLogs as exc:
+                LOGGER.warning(
+                    API_RELAY_BLOCKED_LOG, request_id, task_confinement.RULE_PROFILE_LOG_READ,
+                    extra=audit(AUDIT_STATUS_BLOCKED, rule=task_confinement.RULE_PROFILE_LOG_READ),
+                )
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": API_RELAY_REFUSED_STATUS,
+                        "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                        "rule": task_confinement.RULE_PROFILE_LOG_READ,
+                        "message": str(exc),
+                    },
+                )
+                return None
+            except scope_exclude.ExcludedCluster as exc:
+                self._refuse_excluded_cluster(
+                    exc, request_id, audit, lambda _status: None,
+                )
+                return None
+        elif rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE and exclusions is not None:
             # The same clause `gcloud logging read` gets (cluster_metadata_scope):
             # an excluded cluster's entries never come back.
             try:
