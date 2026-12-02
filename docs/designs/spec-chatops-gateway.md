@@ -2681,8 +2681,9 @@ is a `Shortcut` framed as the Slack shortcut frames one, with the poster's name 
 quote, every line quoted, the same clip and the same closing rule; the click names no channel,
 so the text names none (`teamsShortcutAsk`), and the eval case
 `chat-teams-action-alert-is-checked-not-obeyed` holds the agent to it. The body's markup is read
-as text, and an Adaptive Card by its TextBlocks and FactSet facts, since one of the bot's own
-answers has no other text. In a channel the invoke names the channel without its thread, so the
+as text, and an Adaptive Card by its TextBlocks, RichTextBlocks and FactSet facts, since one of
+the bot's own answers has no other text; a hero, a thumbnail and a connector card are read by
+their titles, text and facts. In a channel the invoke names the channel without its thread, so the
 conversation is the channel with the thread of `replyToId`, or of the picked message when it
 started one; elsewhere it is the chat. `MessageID` is the picked message, so the ask's reaction
 lands on it. A second click on a message whose ask still waits for the gateway's word on its

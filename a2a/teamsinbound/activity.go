@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 )
 
 // activity is the part of a Bot Framework activity the receiver reads. The
@@ -30,6 +31,16 @@ type activity struct {
 // what to show.
 func (a activity) fetchesTask() bool {
 	return a.Type == invokeActivity && a.Name == fetchTaskInvoke
+}
+
+// relayBound is how long the activity's hand-off to the broker may take: a
+// message action's click is answered within Teams's shorter wait
+// (fetchTaskRelayTimeout), every other activity within relayTimeout.
+func (a activity) relayBound() time.Duration {
+	if a.fetchesTask() {
+		return fetchTaskRelayTimeout
+	}
+	return relayTimeout
 }
 
 // errNotAnObject is decodeActivity's answer to a body that parses as JSON

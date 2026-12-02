@@ -45,6 +45,12 @@ const (
 	shortcutAskSomeApp = "An app"
 )
 
+// shortcutAskLineEnds reads every line end a message can carry as "\n": a
+// carriage return with or without its line feed, the Unicode line and
+// paragraph separators, and the next-line control. Each shows as a new
+// line, so each must start a quoted one.
+var shortcutAskLineEnds = strings.NewReplacer("\r\n", "\n", "\r", "\n", "\u2028", "\n", "\u2029", "\n", "\u0085", "\n")
+
 // shortcutAskName is a poster's name on one line, clipped to
 // shortcutAskNameMax code points.
 func shortcutAskName(name string) string {
@@ -62,9 +68,10 @@ func shortcutAskClip(text string, max int) string {
 }
 
 // shortcutAskQuote quotes text line by line, so the ask shows where the
-// message starts and ends.
+// message starts and ends. Every kind of line end starts a quoted line
+// (shortcutAskLineEnds), so none leaves text outside the quote.
 func shortcutAskQuote(text string) string {
-	lines := strings.Split(text, "\n")
+	lines := strings.Split(shortcutAskLineEnds.Replace(text), "\n")
 	for i, line := range lines {
 		lines[i] = shortcutAskQuotePrefix + line
 	}

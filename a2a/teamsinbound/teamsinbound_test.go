@@ -631,3 +631,28 @@ func TestAMessageActionsClickTheInstallDidNotTakeGetsNoDialog(t *testing.T) {
 		t.Fatalf("bad token: %d, broker calls %d -> %d", rec.Code, before, r.br.calls.Load())
 	}
 }
+
+// Teams gives a message action's click about five seconds in all, so its
+// hand-off is bounded shorter than every other activity's.
+func TestAMessageActionsClickIsHandedOverWithinAShorterBound(t *testing.T) {
+	decode := func(overrides map[string]any) activity {
+		t.Helper()
+		act, err := decodeActivity([]byte(activityJSON(overrides)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return act
+	}
+	click := decode(map[string]any{"type": "invoke", "name": "composeExtension/fetchTask"})
+	if got := click.relayBound(); got != 4*time.Second {
+		t.Fatalf("a click's bound = %v, want 4s", got)
+	}
+	for name, overrides := range map[string]map[string]any{
+		"a message":      nil,
+		"another invoke": {"type": "invoke", "name": "adaptiveCard/action"},
+	} {
+		if got := decode(overrides).relayBound(); got != 5*time.Second {
+			t.Fatalf("%s: bound = %v, want 5s", name, got)
+		}
+	}
+}

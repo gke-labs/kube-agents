@@ -113,7 +113,7 @@ A reference Microsoft Teams app manifest template is included at [`docs/samples/
 2. Package `manifest.json` together with your `color.png` (192x192) and `outline.png` (32x32) icons into a ZIP archive. On the Planning Agent path, remove the `composeExtensions` block first; only the gateway backend serves the message action it declares.
 3. In Microsoft Teams, navigate to **Apps** -> **Manage your apps** -> **Upload an app** to install the bot into the target team or conversation so the bot is authorized to post outbound activities to that `conversation.id`.
 
-An app uploaded before the sample declared the message action gains it when you add the `composeExtensions` block to its manifest, raise `version`, and upload the package again.
+An app uploaded before the sample declared the message action has a manifest at version 1.16. The action needs the sample's version, 1.30: Teams refused the 1.16 sample on upload with "We couldn't parse the app manifest from your app package. Update your manifest to include `supportsChannelFeatures=tier1`". The app gains the action when you copy the sample's `$schema` and `manifestVersion` into its manifest, remove `packageName`, spell the scope `groupchat` as `groupChat` wherever it appears, add the `composeExtensions` block, raise `version`, and upload the package again.
 
 ---
 

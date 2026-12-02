@@ -38,10 +38,18 @@ const (
 	// so a scanner hammering the public endpoint cannot flood the log while
 	// a misconfigured install still names its reason within a minute.
 	refusalLogInterval = time.Minute
-	// relayTimeout bounds the hand-off to the broker. Bot Framework waits
-	// fifteen seconds for the endpoint; this leaves room for the token
-	// check and the answer.
+	// relayTimeout bounds the hand-off to the broker for every activity but
+	// a message action's click. Bot Framework waits fifteen seconds for the
+	// endpoint on those; this leaves room for the token check and the
+	// answer.
 	relayTimeout = 5 * time.Second
+	// fetchTaskRelayTimeout bounds the hand-off of a message action's click
+	// (fetchTaskInvoke). Teams gives that invoke about five seconds in all,
+	// so the hand-off stops short of it and leaves room for the token check
+	// and the dialog. A broker slower than this bound has still received
+	// the click: the member is shown Teams's error, and the install may
+	// answer the ask all the same.
+	fetchTaskRelayTimeout = 4 * time.Second
 	// bearerScheme is the Authorization scheme Microsoft uses.
 	bearerScheme = "Bearer "
 	// The challenges a refusal answers with, and the body an acceptance
@@ -222,7 +230,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		s.refuse(w, http.StatusForbidden, reasonTenant, "the activity is not from the tenant this install serves")
 		return
 	}
-	status, err := s.forward(r.Context(), body)
+	status, err := s.forward(r.Context(), body, act.relayBound())
 	switch {
 	case err != nil:
 		s.requests.WithLabelValues(outcomeRelay).Inc()
@@ -281,13 +289,14 @@ func (s *Server) refusalLogDue(reason string) (int, bool) {
 // forward posts the activity to the broker's Teams intake under the pod's
 // projected ServiceAccount token, read fresh because the kubelet rotates it.
 // It returns the broker's status; the broker answers 202 when queued and 503
-// when its queue is full, and anything else is a fault.
-func (s *Server) forward(ctx context.Context, body []byte) (int, error) {
+// when its queue is full, and anything else is a fault. bound is how long
+// the hand-off may take (relayBound).
+func (s *Server) forward(ctx context.Context, body []byte, bound time.Duration) (int, error) {
 	token, err := os.ReadFile(s.cfg.TokenPath)
 	if err != nil {
 		return 0, fmt.Errorf("the pod's ServiceAccount token could not be read: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, relayTimeout)
+	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.RelayURL+relayEventsPath, bytes.NewReader(body))
 	if err != nil {

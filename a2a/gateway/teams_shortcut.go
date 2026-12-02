@@ -44,13 +44,27 @@ const (
 
 	// teamsContentHTML is a message body's content type when it is markup.
 	teamsContentHTML = "html"
-	// The keys of an Adaptive Card the quote reads: a TextBlock's text, and
-	// a FactSet's facts, each a title and a value.
-	teamsCardTypeKey  = "type"
-	teamsCardTextKey  = "text"
-	teamsCardFactsKey = "facts"
-	teamsCardTitleKey = "title"
-	teamsCardValueKey = "value"
+	// The keys of an Adaptive Card the quote reads: a TextBlock's text, a
+	// RichTextBlock's inlines, and a FactSet's facts, each a title and a
+	// value.
+	teamsCardTypeKey      = "type"
+	teamsCardTextKey      = "text"
+	teamsCardFactsKey     = "facts"
+	teamsCardTitleKey     = "title"
+	teamsCardValueKey     = "value"
+	teamsCardRichTextType = "RichTextBlock"
+	teamsCardInlinesKey   = "inlines"
+	// The other cards a message can carry, by content type: a hero card and
+	// a thumbnail card, which hold the same words, and a connector card,
+	// the kind an incoming webhook posts.
+	teamsHeroCardContentType      = "application/vnd.microsoft.card.hero"
+	teamsThumbnailCardContentType = "application/vnd.microsoft.card.thumbnail"
+	teamsConnectorCardContentType = "application/vnd.microsoft.teams.card.o365connector"
+	// The keys of a connector card the quote reads beside its title and
+	// text: its summary, its sections, and a fact's name.
+	teamsConnectorSummaryKey  = "summary"
+	teamsConnectorSectionsKey = "sections"
+	teamsConnectorNameKey     = "name"
 	// teamsCardDepthMax bounds the walk into a card's nesting.
 	teamsCardDepthMax = 32
 )
@@ -68,6 +82,14 @@ var (
 // a ColumnSet's columns, a Table's rows and a row's cells. A card's actions
 // are buttons, not content, and are not read.
 var teamsCardContainerKeys = []string{"body", "items", "columns", "rows", "cells"}
+
+// teamsHeroCardKeys are the keys a hero or a thumbnail card keeps its words
+// under, and teamsConnectorSectionKeys those of a connector card's section,
+// each in reading order. Their images and buttons are not read.
+var (
+	teamsHeroCardKeys         = []string{teamsCardTitleKey, "subtitle", teamsCardTextKey}
+	teamsConnectorSectionKeys = []string{teamsCardTitleKey, "activityTitle", "activitySubtitle", "activityText", teamsCardTextKey}
+)
 
 // teamsShortcutValue is the part of the invoke's value the adapter reads.
 type teamsShortcutValue struct {
@@ -236,7 +258,9 @@ func (a *TeamsAdapter) creditShortcut(conversation, line string) {
 }
 
 // teamsShortcutPoster is who posted the picked message, as Teams names
-// them: a person, an app, or an app with no name.
+// them: a person, an app, a person with no name, or an app with no name.
+// A person with no name is "Someone" and never an app, as in Slack's quote
+// (shortcutAuthor).
 func teamsShortcutPoster(m teamsShortcutMessage) string {
 	if m.From.User != nil && strings.TrimSpace(m.From.User.DisplayName) != "" {
 		return m.From.User.DisplayName
@@ -244,11 +268,15 @@ func teamsShortcutPoster(m teamsShortcutMessage) string {
 	if m.From.Application != nil && strings.TrimSpace(m.From.Application.DisplayName) != "" {
 		return m.From.Application.DisplayName
 	}
+	if m.From.User != nil {
+		return namelessClicker
+	}
 	return shortcutAskSomeApp
 }
 
 // teamsShortcutQuoted is the picked message's content as text: its body
-// with the markup read away, the words of each card it carries, and the
+// with the markup read away, the words of each card it carries (an
+// Adaptive Card, a hero or thumbnail card, a connector card), and the
 // names of its files, clipped to shortcutAskQuoteMax code points.
 func teamsShortcutQuoted(m teamsShortcutMessage) string {
 	var parts []string
@@ -263,8 +291,15 @@ func teamsShortcutQuoted(m teamsShortcutMessage) string {
 		add(m.Body.Content)
 	}
 	for _, at := range m.Attachments {
-		if at.ContentType == teamsCardContentType {
+		switch at.ContentType {
+		case teamsCardContentType:
 			add(strings.Join(teamsCardWords(at.Content), "\n"))
+			continue
+		case teamsHeroCardContentType, teamsThumbnailCardContentType:
+			add(strings.Join(teamsHeroCardWords(at.Content), "\n"))
+			continue
+		case teamsConnectorCardContentType:
+			add(strings.Join(teamsConnectorCardWords(at.Content), "\n"))
 			continue
 		}
 		if name := strings.TrimSpace(at.Name); name != "" {
@@ -283,16 +318,85 @@ func teamsHTMLText(content string) string {
 	return strings.TrimSpace(teamsBlankLines.ReplaceAllString(text, "\n\n"))
 }
 
-// teamsCardWords is an Adaptive Card's words in reading order: each
-// TextBlock's text and each FactSet's facts. raw is the card as Teams
-// hands it over, a JSON string holding the card's JSON, or the card itself.
-func teamsCardWords(raw json.RawMessage) []string {
+// teamsCardJSON is a card's content decoded. raw is the card as Teams hands
+// it over, a JSON string holding the card's JSON, or the card itself; nil
+// when it is neither.
+func teamsCardJSON(raw json.RawMessage) any {
 	var inner string
 	if json.Unmarshal(raw, &inner) == nil {
 		raw = json.RawMessage(inner)
 	}
 	var card any
 	if json.Unmarshal(raw, &card) != nil {
+		return nil
+	}
+	return card
+}
+
+// teamsCardPair is a fact as one line: its two sides, or the one it has,
+// each trimmed, as a TextBlock's text is: a side of spaces alone is an
+// empty side. "" when it has neither.
+func teamsCardPair(title, value string) string {
+	title, value = strings.TrimSpace(title), strings.TrimSpace(value)
+	if title != "" && value != "" {
+		return fmt.Sprintf(slackShortcutField, title, value)
+	}
+	return title + value
+}
+
+// teamsCardStrings are the words node keeps under keys, in that order,
+// each trimmed, the blank ones left out.
+func teamsCardStrings(node map[string]any, keys []string) []string {
+	var words []string
+	for _, key := range keys {
+		if text, ok := node[key].(string); ok && strings.TrimSpace(text) != "" {
+			words = append(words, strings.TrimSpace(text))
+		}
+	}
+	return words
+}
+
+// teamsHeroCardWords is a hero or a thumbnail card's words: its title, its
+// subtitle and its text.
+func teamsHeroCardWords(raw json.RawMessage) []string {
+	card, _ := teamsCardJSON(raw).(map[string]any)
+	return teamsCardStrings(card, teamsHeroCardKeys)
+}
+
+// teamsConnectorCardWords is a connector card's words in reading order: its
+// title and text, then each section's titles, text and facts. Its summary
+// is what a client shows in place of the card, so it is read only when the
+// card gave nothing else, as a Slack attachment's fallback is
+// (slackShortcutQuoted).
+func teamsConnectorCardWords(raw json.RawMessage) []string {
+	card, _ := teamsCardJSON(raw).(map[string]any)
+	words := teamsCardStrings(card, []string{teamsCardTitleKey, teamsCardTextKey})
+	sections, _ := card[teamsConnectorSectionsKey].([]any)
+	for _, s := range sections {
+		section, _ := s.(map[string]any)
+		words = append(words, teamsCardStrings(section, teamsConnectorSectionKeys)...)
+		facts, _ := section[teamsCardFactsKey].([]any)
+		for _, f := range facts {
+			fact, _ := f.(map[string]any)
+			name, _ := fact[teamsConnectorNameKey].(string)
+			value, _ := fact[teamsCardValueKey].(string)
+			if line := teamsCardPair(name, value); line != "" {
+				words = append(words, line)
+			}
+		}
+	}
+	if len(words) == 0 {
+		words = teamsCardStrings(card, []string{teamsConnectorSummaryKey})
+	}
+	return words
+}
+
+// teamsCardWords is an Adaptive Card's words in reading order: each
+// TextBlock's text, each RichTextBlock's runs joined into its one line, and
+// each FactSet's facts. raw is the card as teamsCardJSON reads it.
+func teamsCardWords(raw json.RawMessage) []string {
+	card := teamsCardJSON(raw)
+	if card == nil {
 		return nil
 	}
 	var words []string
@@ -313,19 +417,33 @@ func teamsCardWords(raw json.RawMessage) []string {
 				}
 				return
 			}
+			if n[teamsCardTypeKey] == teamsCardRichTextType {
+				// The runs read as one line, as the leaves of a Slack
+				// rich_text paragraph do (slackShortcutBlock.words): a
+				// run is a TextRun, or a bare string.
+				var line strings.Builder
+				inlines, _ := n[teamsCardInlinesKey].([]any)
+				for _, inline := range inlines {
+					switch run := inline.(type) {
+					case string:
+						line.WriteString(run)
+					case map[string]any:
+						text, _ := run[teamsCardTextKey].(string)
+						line.WriteString(text)
+					}
+				}
+				if text := strings.TrimSpace(line.String()); text != "" {
+					words = append(words, text)
+				}
+				return
+			}
 			if facts, ok := n[teamsCardFactsKey].([]any); ok {
 				for _, f := range facts {
 					fact, _ := f.(map[string]any)
 					title, _ := fact[teamsCardTitleKey].(string)
 					value, _ := fact[teamsCardValueKey].(string)
-					// Each side trimmed, as a TextBlock's text is: a side
-					// of spaces alone is an empty side.
-					title, value = strings.TrimSpace(title), strings.TrimSpace(value)
-					switch {
-					case title != "" && value != "":
-						words = append(words, fmt.Sprintf(slackShortcutField, title, value))
-					case title != "" || value != "":
-						words = append(words, title+value)
+					if line := teamsCardPair(title, value); line != "" {
+						words = append(words, line)
 					}
 				}
 				return
