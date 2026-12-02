@@ -19,7 +19,7 @@ import readiness_rules as shared  # noqa: E402
 import upgrade_readiness as r  # noqa: E402
 import upgrade_shape_tables as tables  # noqa: E402
 from fleet_upgrade_report import parse_version  # noqa: E402
-from readiness_rules import cluster_status_age, control_plane_upgrade_history, finding, known_issues_matrix, lb_connection_draining, orphan_node_objects, rollout_sequence_precheck, target_patch_valid, zonal_control_plane  # noqa: E402
+from readiness_rules import cluster_status_age, compute_class_pool_taint, control_plane_upgrade_history, finding, known_issues_matrix, lb_connection_draining, orphan_node_objects, rollout_sequence_precheck, target_patch_valid, zonal_control_plane  # noqa: E402
 
 CATALOGUE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), *([os.pardir] * 5), "docs", "designs", "upgrade-failure-catalogue.md")
 CATALOGUE_HEADING_RE = re.compile(r"^### (\d+)\. ", re.MULTILINE)
@@ -1641,9 +1641,160 @@ class KnownIssuesMatrixRuleTest(unittest.TestCase):
         self.assertEqual((table, error), (None, "known-issues table known_issues.json could not be read beside upgrade_shape_tables (the module loader served no data)"))
 
 
+class ComputeClassPoolTaintRuleTest(unittest.TestCase):
+    V134 = "1.34.13-gke.1051000"
+    V135 = "1.35.8-gke.1796000"
+    V136 = "1.36.4-gke.2377000"
+    CCC_CASE_PATH = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        *([os.pardir] * 5),
+        "bench",
+        "tasks",
+        "upgrade-readiness-multi-pool-topology-audit",
+        "task.yaml",
+    )
+
+    def test_untainted_compute_class_pool_on_135_emits_risk_and_134_or_136_target_is_clean(self):
+        untainted = pool("default-pool", version=self.V134, labels={"cloud.google.com/compute-class": "general-ccc"})
+        rec = cluster("seeded-c", pools=[untainted], currentMasterVersion=self.V134)
+        # 1.34 -> 1.35 emits a risk with transition "1.34 -> 1.35".
+        res_134_to_135 = compute_class_pool_taint.evaluate(
+            rec, {}, read(items=[]), parse_version(self.V135), {shared.CONTEXT_POOLS: [untainted]}
+        )
+        self.assertEqual((res_134_to_135["blocking"], res_134_to_135["unknown"]), ([], []))
+        self.assertEqual(len(res_134_to_135["risks"]), 1)
+        f_cross = res_134_to_135["risks"][0]
+        self.assertEqual(
+            (f_cross["pool"], f_cross["compute_class"], f_cross["transition"]),
+            ("default-pool", "general-ccc", "1.34 -> 1.35"),
+        )
+        text_cross = compute_class_pool_taint.describe(f_cross)
+        self.assertIn("pool default-pool carries label cloud.google.com/compute-class=general-ccc", text_cross)
+
+        # Running on 1.35 with target 1.35 (or None) emits a risk with transition "on 1.35".
+        on_135 = pool("default-pool", version=self.V135, labels={"cloud.google.com/compute-class": "general-ccc"})
+        rec_135 = cluster("seeded-c", pools=[on_135], currentMasterVersion=self.V135)
+        res_on_135 = compute_class_pool_taint.evaluate(
+            rec_135, {}, read(items=[]), parse_version(self.V135), {shared.CONTEXT_POOLS: [on_135]}
+        )
+        self.assertEqual(len(res_on_135["risks"]), 1)
+        self.assertEqual(res_on_135["risks"][0]["transition"], "on 1.35")
+        res_no_target = compute_class_pool_taint.evaluate(
+            rec_135, {}, read(items=[]), None, {shared.CONTEXT_POOLS: [on_135]}
+        )
+        self.assertEqual(len(res_no_target["risks"]), 1)
+        self.assertEqual(res_no_target["risks"][0]["transition"], "on 1.35")
+
+        # 1.34 -> 1.34 and 1.35 -> 1.36 (where GKE fixed the pre-filter regression) are clean.
+        res_134 = compute_class_pool_taint.evaluate(
+            rec, {}, read(items=[]), parse_version(self.V134), {shared.CONTEXT_POOLS: [untainted]}
+        )
+        self.assertEqual(res_134["risks"], [])
+        res_136 = compute_class_pool_taint.evaluate(
+            rec_135, {}, read(items=[]), parse_version(self.V136), {shared.CONTEXT_POOLS: [on_135]}
+        )
+        self.assertEqual(res_136["risks"], [])
+
+    def test_tainted_compute_class_pool_and_autopilot_are_clean(self):
+        for effect in ("NoSchedule", "NoExecute", "NO_SCHEDULE", "NO_EXECUTE"):
+            tainted = pool(
+                "ccc-pool",
+                version=self.V135,
+                labels={"cloud.google.com/compute-class": "general-ccc"},
+                taints=[{"key": "cloud.google.com/compute-class", "value": "general-ccc", "effect": effect}],
+            )
+            rec = cluster("seeded-c", pools=[tainted], currentMasterVersion=self.V135)
+            res = compute_class_pool_taint.evaluate(
+                rec, {}, read(items=[]), parse_version(self.V135), {shared.CONTEXT_POOLS: [tainted]}
+            )
+            self.assertEqual(res["risks"], [], effect)
+
+        # PreferNoSchedule or a mismatched taint value does not isolate the pool.
+        soft_taint = pool(
+            "ccc-pool",
+            version=self.V135,
+            labels={"cloud.google.com/compute-class": "general-ccc"},
+            taints=[{"key": "cloud.google.com/compute-class", "value": "general-ccc", "effect": "PREFER_NO_SCHEDULE"}],
+        )
+        rec_soft = cluster("seeded-c", pools=[soft_taint], currentMasterVersion=self.V135)
+        self.assertEqual(
+            len(
+                compute_class_pool_taint.evaluate(
+                    rec_soft, {}, read(items=[]), parse_version(self.V135), {shared.CONTEXT_POOLS: [soft_taint]}
+                )["risks"]
+            ),
+            1,
+        )
+
+        # Autopilot clusters are skipped.
+        untainted = pool("default-pool", version=self.V135, labels={"cloud.google.com/compute-class": "general-ccc"})
+        ap = cluster("ap", pools=[untainted], currentMasterVersion=self.V135, autopilot={"enabled": True})
+        self.assertEqual(
+            compute_class_pool_taint.evaluate(
+                ap, {}, read(items=[]), parse_version(self.V135), {shared.CONTEXT_POOLS: [untainted], shared.CONTEXT_AUTOPILOT: True}
+            )["risks"],
+            [],
+        )
+
+        # Live Node objects supply the label when pool config omits it, and clear the risk when all nodes carry the taint.
+        bare_pool = pool("node-labeled-pool", version=self.V135)
+        rec_bare = cluster("seeded-c", pools=[bare_pool], currentMasterVersion=self.V135)
+        untainted_node = node(
+            "n1", "node-labeled-pool", labels={"cloud.google.com/compute-class": "general-ccc"}, taints=[]
+        )
+        self.assertEqual(
+            len(
+                compute_class_pool_taint.evaluate(
+                    rec_bare,
+                    {},
+                    read(items=[untainted_node]),
+                    parse_version(self.V135),
+                    {shared.CONTEXT_POOLS: [bare_pool]},
+                )["risks"]
+            ),
+            1,
+        )
+        tainted_node = node(
+            "n1",
+            "node-labeled-pool",
+            labels={"cloud.google.com/compute-class": "general-ccc"},
+            taints=[{"key": "cloud.google.com/compute-class", "value": "general-ccc", "effect": "NoSchedule"}],
+        )
+        self.assertEqual(
+            compute_class_pool_taint.evaluate(
+                rec_bare,
+                {},
+                read(items=[tainted_node]),
+                parse_version(self.V135),
+                {shared.CONTEXT_POOLS: [bare_pool]},
+            )["risks"],
+            [],
+        )
+
+    def test_describe_matches_the_bench_task_pattern(self):
+        with open(self.CCC_CASE_PATH, encoding="utf-8") as handle:
+            case_text = handle.read()
+        pattern_match = re.search(
+            r"name:\s*the-planted-clusters-line-quotes-the-rules-risk.*?any_of_patterns:\s*-\s*'((?:[^']|'')+)'",
+            case_text,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(pattern_match)
+        pattern = pattern_match.group(1).replace("''", "'").replace("{cluster:c}", "seeded-c")
+        for p_ver in (self.V134, self.V135):
+            untainted = pool("default-pool", version=p_ver, labels={"cloud.google.com/compute-class": "general-ccc"})
+            rec = cluster("seeded-c", pools=[untainted], currentMasterVersion=p_ver)
+            res = compute_class_pool_taint.evaluate(
+                rec, {}, read(items=[]), parse_version(self.V135), {shared.CONTEXT_POOLS: [untainted]}
+            )
+            cell = compute_class_pool_taint.describe(res["risks"][0])
+            line = f"seeded-c: compute-class-pool-taint: {cell}".lower()
+            self.assertRegex(line, pattern)
+
+
 class RegistryOrderTest(unittest.TestCase):
     def test_the_incident_rules_are_registered_by_entry(self):
-        self.assertEqual([m.RULE_ID for m in r.EXTRA_RULES], ["surge-capacity", "data-on-the-node", "removed-api-callers", "changed-defaults", "deprecated-api-callers", "client-addon-skew", "zonal-control-plane", "removed-node-label", "container-runtime", "cgroup-v2-runtime", "group-oom-kill", "network-dataplane", "node-image-coupled-agent", "gpu-driver", "in-tree-volumes", "retired-registry", "lb-connection-draining", "orphan-node-objects", "control-plane-upgrade-history", "cluster-status-age", "target-patch-valid", "known-issues-matrix", "rollout-sequence-precheck"])  # the plan-level rule last
+        self.assertEqual([m.RULE_ID for m in r.EXTRA_RULES], ["surge-capacity", "data-on-the-node", "removed-api-callers", "changed-defaults", "deprecated-api-callers", "client-addon-skew", "zonal-control-plane", "removed-node-label", "compute-class-pool-taint", "container-runtime", "cgroup-v2-runtime", "group-oom-kill", "network-dataplane", "node-image-coupled-agent", "gpu-driver", "in-tree-volumes", "retired-registry", "lb-connection-draining", "orphan-node-objects", "control-plane-upgrade-history", "cluster-status-age", "target-patch-valid", "known-issues-matrix", "rollout-sequence-precheck"])  # the plan-level rule last
         # Every blocking rule says what its mechanism holds; the node-removal rules hold the pool move alone.
         self.assertEqual({m.RULE_ID: m.HOLDS for m in r.EXTRA_RULES if m.CAN_BLOCK and hasattr(m, r.HOLDS_ATTRIBUTE)}, {"cluster-status-age": shared.HOLDS_BOTH, "target-patch-valid": shared.HOLDS_BOTH, "lb-connection-draining": (shared.HOLDS_NODE_POOL,), "orphan-node-objects": (shared.HOLDS_NODE_POOL,)})
 

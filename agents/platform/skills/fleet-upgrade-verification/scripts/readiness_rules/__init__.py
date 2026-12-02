@@ -1502,3 +1502,8 @@ def _shell_heredoc_body(body: str, state: _ShellScan) -> int | None:
         if j is None:
             return None
     return None if inner.pending else n
+
+
+from readiness_rules.compute_class_pool_taint import (  # noqa: E402
+    check_compute_class_pool_taint as check_compute_class_pool_taint,
+)

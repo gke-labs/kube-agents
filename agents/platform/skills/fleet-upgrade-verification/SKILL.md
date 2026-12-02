@@ -184,9 +184,11 @@ file and the JSON: `references/track-a-rollout.md`.
 ## Check upgrade readiness
 
 `--readiness` adds a readiness table after the version table, one row per member, graded against
-the same target as the member's version row, and a `readiness` object per member in the JSON
+the same target as the member's version row, a `readiness` object per member in the JSON
 (`members[].readiness`, with a top-level `readiness` block holding the instant evaluated and a
-count per verdict), then the add-on inventory table (`members[].readiness.addons` in the JSON, the
+count per verdict), a per-node-pool readiness table (`members[].readiness.node_pools` in the JSON:
+one row per pool with its version, readiness verdict, skew, attributed rule blockers, risks and
+note), then the add-on inventory table (`members[].readiness.addons` in the JSON, the
 known-issues rule's input). Without the flag nothing changes. The rules below each name the governance
 SOP check they derive from, except the webhook rule, which has no SOP check yet; after them run
 the per-entry rules registered in `upgrade_readiness.EXTRA_RULES` (`scripts/readiness_rules/`, one

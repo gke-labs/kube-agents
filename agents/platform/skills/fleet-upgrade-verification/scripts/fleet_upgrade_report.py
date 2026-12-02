@@ -494,6 +494,19 @@ READINESS_READ_FAILED_CELL = "read failed"
 READINESS_READ_SKIPPED_CELL = "read skipped"
 READINESS_NOT_EVALUATED_CELL = "not evaluated"
 READINESS_NO_OPENING_CELL = f"none within {readiness.DAYS_PER_WEEK} days"
+NODE_POOL_READINESS_HEADING = "Node-pool readiness, per member (`members[].readiness.node_pools` in the JSON):"
+NODE_POOL_READINESS_COLUMNS = (
+    "project",
+    "cluster",
+    "location",
+    "node pool",
+    "version",
+    "readiness",
+    "skew",
+    "blockers",
+    "risks",
+    "note",
+)
 
 # The reads the per-entry rules take from the project rather than the cluster, made once per
 # project with `--readiness` on (`ProjectReads`) and handed to every member's rules through
@@ -1497,6 +1510,7 @@ def assess_readiness(cluster: dict, member: dict, read: dict, at: datetime, flee
         "webhooks": webhooks,
         "maintenance": maintenance,
         "skew": skew,
+        "node_pools": readiness.evaluate_node_pool_readiness(pools, skew, rules),
         "rules": rules["rules"],
         "rule_blocking": rules["blocking"],
         "risks": rules["risks"],
@@ -1821,6 +1835,52 @@ def render_readiness(report: dict) -> str:
         + "; a maintenance exclusion holds back GKE's automatic upgrades only, a drain-blocking PDB, a fail-closed webhook with an unreachable backend in the upgrade's path, able to refuse the control plane's bootstrap RBAC writes (ClusterRoles and ClusterRoleBindings; Roles and RoleBindings in kube-system and kube-public), or (on clusters running or upgrading to GKE >= 1.35) intercepting non-add-on system CRD writes, skew or an other blocker any upgrade; a risk does not block."
     )
     return "\n".join(lines)
+
+
+def render_node_pool_readiness(report: dict) -> str:
+    """The per-node-pool readiness table printed after the cluster readiness table: one row per
+    node pool across every graded member (`members[].readiness.node_pools` carries the rows)."""
+    lines = [
+        NODE_POOL_READINESS_HEADING,
+        "",
+        "| " + " | ".join(NODE_POOL_READINESS_COLUMNS) + " |",
+        "| " + " | ".join(TABLE_SEPARATOR_CELL for _ in NODE_POOL_READINESS_COLUMNS) + " |",
+    ]
+    for m in report["members"]:
+        for pool in m["readiness"].get("node_pools") or []:
+            row = (
+                m["project"],
+                m["cluster"],
+                m["location"],
+                pool.get("name"),
+                pool.get("version"),
+                pool.get("status"),
+                _pool_skew_cell(pool.get("skew") or {}),
+                _rule_cell(pool, "blocking"),
+                _rule_cell(pool, "risks"),
+                pool.get("note", ""),
+            )
+            lines.append("| " + " | ".join(_cell(v) for v in row) + " |")
+    return "\n".join(lines)
+
+
+def _pool_skew_cell(pool_skew: dict) -> str:
+    verdict = pool_skew.get("verdict")
+    detail = pool_skew.get("detail") or ""
+    behind = pool_skew.get("minors_behind_target")
+    if verdict == readiness.SKEW_NOT_APPLICABLE:
+        return f"{readiness.SKEW_NOT_APPLICABLE} ({detail})" if detail else readiness.SKEW_NOT_APPLICABLE
+    if verdict == readiness.SKEW_UNKNOWN:
+        return f"{READINESS_NOT_EVALUATED_CELL} ({detail})" if detail else READINESS_NOT_EVALUATED_CELL
+    if verdict == readiness.SKEW_BLOCKS:
+        return detail or readiness.SKEW_BLOCKS
+    if verdict == readiness.SKEW_AT_CEILING:
+        if behind is not None:
+            return f"{readiness.SKEW_AT_CEILING} ({behind} minors behind the target)"
+        return detail or readiness.SKEW_AT_CEILING
+    if behind is not None and behind > 0:
+        return f"{readiness.SKEW_OK} ({behind} minor(s) behind the target)"
+    return readiness.SKEW_OK
 
 
 def render_addons(report: dict) -> str:
@@ -2160,6 +2220,8 @@ def main(argv: list[str] | None = None) -> int:
     if readiness_options is not None:
         print()
         print(render_readiness(report))
+        print()
+        print(render_node_pool_readiness(report))
         print()
         print(render_addons(report))
     write_failed = False

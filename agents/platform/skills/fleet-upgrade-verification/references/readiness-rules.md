@@ -153,6 +153,15 @@ numbered rule, and is listed last here.
   Autopilot, nor for a pool that is empty today and scales from zero (a note), and it is `unknown`
   when the Node read failed. Action: Replace the label in the selector with its GA name
   (`kubernetes.io/arch`, `topology.kubernetes.io/zone`) before the pool crosses the drop.
+- `compute-class-pool-taint` (Untainted ComputeClass node pool), entry 12, risk. Reads: Every node
+  pool in `cluster.nodePools` (`context["pools"]`, plus live Node labels/taints when read) carrying
+  `cloud.google.com/compute-class` without a matching `cloud.google.com/compute-class`
+  `NoSchedule`/`NoExecute` taint when the pool's running minor or the target minor is 1.35 (GKE 1.35
+  Cluster Autoscaler default ComputeClass pre-filter regression, evaluated across `1.34.13-gke.1051000`,
+  `1.35.8-gke.1796000`, and `1.36.4-gke.2377000`; fixed in 1.36). Autopilot members are not graded.
+  Action: Taint the pool with `cloud.google.com/compute-class=<class>:NoSchedule` (or verify
+  Cluster-Default ComputeClass rules isolate it) so general workloads without a `compute-class`
+  nodeSelector do not trigger scale-up of the specialized pool on GKE 1.35.
 - `container-runtime` (Container runtime), entry 13, risk. Reads: For each pool below the target,
   the containerd major its nodes report (`status.nodeInfo.containerRuntimeVersion`, or the table by
   the pool's minor when the nodes were not read or no node of the pool reports a runtime, saying

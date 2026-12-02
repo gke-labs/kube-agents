@@ -2277,5 +2277,89 @@ class DiagnosisInsightTest(unittest.TestCase):
         self.assertEqual(len(extracted), 1)
         self.assertEqual(extracted[0]["node_pools"], ["gpu-pool"])
 
+
+class NodePoolReadinessTest(unittest.TestCase):
+    def test_evaluate_node_pool_readiness_attributes_structured_and_text_findings_per_pool(self):
+        pools = [
+            {"name": "pool-1", "version": "1.34.13-gke.1051000", "parsed": (1, 34, 13, 1051000)},
+            {"name": "pool-10", "version": "1.32.1-gke.1000", "parsed": (1, 32, 1, 1000)},
+            {"name": "gpu-pool", "version": "1.35.8-gke.1796000", "parsed": (1, 35, 8, 1796000)},
+            {"name": "ccc-pool", "version": "1.34.13-gke.1051000", "parsed": (1, 34, 13, 1051000)},
+        ]
+        target = (1, 35, 8, 1796000)
+        skew = r.evaluate_skew(target, pools, autopilot=False)
+        rules = {
+            "blocking": [
+                {
+                    "rule": "gpu-driver",
+                    "entry": 18,
+                    "pool": "pool gpu-pool",
+                    "text": "Deployment ml/trainer: CUDA 12.4 above pool gpu-pool target driver",
+                },
+                {
+                    "rule": "surge-capacity",
+                    "entry": 2,
+                    "pools": [{"pool": "pool-1", "max_surge": 1}],
+                    "text": "regional CPUS short on pool-1",
+                },
+            ],
+            "risks": [
+                {
+                    "rule": "compute-class-pool-taint",
+                    "entry": 12,
+                    "pool": "ccc-pool",
+                    "text": "pool ccc-pool (1.34 -> 1.35): carries label cloud.google.com/compute-class=general-ccc",
+                },
+                {
+                    "rule": "removed-node-label",
+                    "entry": 12,
+                    "pools_crossing": ["pool-10"],
+                    "text": "Deployment app/w: selects on label dropped on pool-10",
+                },
+            ],
+            "unknown": [
+                {
+                    "rule": "cgroup-v2-runtime",
+                    "entry": 14,
+                    "can_block": False,
+                    "reason": "pool-10 carries no effectiveCgroupMode",
+                    "text": "cgroup-v2-runtime: pool-10 carries no effectiveCgroupMode",
+                }
+            ],
+            "notes": [
+                "cgroup-v2-runtime: pool-10 already on cgroup v2",
+            ],
+        }
+        rows = r.evaluate_node_pool_readiness(pools, skew, rules)
+        by_name = {row["name"]: row for row in rows}
+        self.assertEqual(list(by_name), ["pool-1", "pool-10", "gpu-pool", "ccc-pool"])
+
+        # pool-1 gets its surge-capacity blocker and does NOT match pool-10's text notes/unknowns.
+        self.assertEqual(by_name["pool-1"]["status"], r.READINESS_BLOCKED)
+        self.assertEqual([b["rule"] for b in by_name["pool-1"]["blocking"]], ["surge-capacity"])
+        self.assertEqual(by_name["pool-1"]["risks"], [])
+        self.assertEqual(by_name["pool-1"]["notes"], [])
+
+        # pool-10 is 3 minors behind 1.35 (skew blocks), gets removed-node-label risk, and token-bounded pool-10 note/unknown.
+        self.assertEqual(by_name["pool-10"]["status"], r.READINESS_BLOCKED)
+        self.assertEqual(by_name["pool-10"]["skew"]["verdict"], r.SKEW_BLOCKS)
+        self.assertEqual([ri["rule"] for ri in by_name["pool-10"]["risks"]], ["removed-node-label"])
+        self.assertEqual(len(by_name["pool-10"]["unknown"]), 1)
+        self.assertEqual(by_name["pool-10"]["notes"], ["cgroup-v2-runtime: pool-10 already on cgroup v2"])
+        self.assertIn("cgroup-v2-runtime: pool-10 carries no effectiveCgroupMode", by_name["pool-10"]["note"])
+
+        # gpu-pool normalizes "pool gpu-pool" -> "gpu-pool" and is blocked.
+        self.assertEqual(by_name["gpu-pool"]["status"], r.READINESS_BLOCKED)
+        self.assertEqual([b["rule"] for b in by_name["gpu-pool"]["blocking"]], ["gpu-driver"])
+
+        # ccc-pool has only a risk and is ready.
+        self.assertEqual(by_name["ccc-pool"]["status"], r.READINESS_READY)
+        self.assertEqual([ri["rule"] for ri in by_name["ccc-pool"]["risks"]], ["compute-class-pool-taint"])
+
+    def test_check_compute_class_pool_taint_is_exported_and_registered(self):
+        self.assertIs(r.check_compute_class_pool_taint, r.compute_class_pool_taint.check_compute_class_pool_taint)
+        self.assertIn(r.compute_class_pool_taint, r.EXTRA_RULES)
+
+
 if __name__ == "__main__":
     unittest.main()
