@@ -3133,6 +3133,30 @@ Mutation(
         "where the run-claims rows look",
     ),
     Mutation(
+        "A3-run-claims-trigger-entry-assigned-at-the-call",
+        "a2a/gateway/trigger_ingress.go",
+        ("""\t\tminted, err := g.mintTriggerGrant(ctx, taskID, capability.Entry{
+\t\t\tTier:     capability.TierUnattended,
+\t\t\tScope:    route.Scope,
+\t\t\tProfile:  route.Profile,
+\t\t\tDelegate: profileGrantDelegate,
+\t\t\tTrigger:  trigger,
+\t\t})
+""", """\t\te := capability.Entry{
+\t\t\tTier:     capability.TierUnattended,
+\t\t\tScope:    route.Scope,
+\t\t\tProfile:  route.Profile,
+\t\t\tDelegate: profileGrantDelegate,
+\t\t\tTrigger:  trigger,
+\t\t}
+\t\te.Interactive = true
+\t\tminted, err := g.mintTriggerGrant(ctx, taskID, e)
+"""),
+        "test_A3_only_a_profile_tasks_grant_names_run_claims",
+        "bind the trigger's Entry to a local and set the interactive claim "
+        "by assignment before minting it, at the call site",
+    ),
+    Mutation(
         "A3-run-claims-plain-root-requester",
         "a2a/gateway/authority.go",
         ("\t\tDelegate: delegate,\n",

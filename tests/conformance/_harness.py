@@ -433,7 +433,7 @@ SOURCES: dict[str, Source] = {
     # The gateway's other two mints, which name no run claims.
     "a2a_trigger_grant": Source(
         "a2a/gateway/trigger_ingress.go",
-        ("func (g *Gateway) mintTriggerGrant(",),
+        ("func (g *Gateway) handleTriggerSubmit(", "func (g *Gateway) mintTriggerGrant("),
     ),
     "a2a_plain_root": Source(
         "a2a/gateway/authority.go",

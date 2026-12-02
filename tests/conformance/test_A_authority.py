@@ -479,17 +479,29 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
     #: The doors that may mint run claims, by their backend constant.
     _MINTING_DOORS = {"discordBackend", "slackBackend", "gchatBackend", "teamsBackend", "injectBackend"}
 
-    @staticmethod
-    def _without_comments(source: str) -> str:
-        return re.sub(r"//[^\n]*", "", source)
+    #: Go's comments and string and rune literals, in one left-to-right
+    #: alternation, so a quote or backtick inside a comment never opens a
+    #: string, and a "//", "/*" or brace inside a string never reads as a
+    #: comment or as code.
+    _GO_TOKENS = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`[^`]*`')
+
+    @classmethod
+    def _without_comments(cls, source: str, blank_strings: bool = False) -> str:
+        """Go source with its comments dropped; with blank_strings, its string
+        and rune literals emptied too."""
+        def token(m: re.Match) -> str:
+            text = m.group(0)
+            if text.startswith("//") or text.startswith("/*"):
+                return " "
+            return text[0] * 2 if blank_strings else text
+        return cls._GO_TOKENS.sub(token, source)
 
     @classmethod
     def _code(cls, source: str, name: str) -> str:
         """A Go function's code, to its own closing brace (not the next
-        function's doc comment), with `//` comments dropped and whitespace
-        collapsed, so a line comment or gofmt's layout doesn't matter and only
-        the tokens do. A `/* */` comment is not dropped: none of these
-        functions has one, and one added inside them turns a row red."""
+        function's doc comment), with comments dropped and whitespace
+        collapsed, so a comment or gofmt's layout doesn't matter and only the
+        tokens do."""
         body = h.go_function_body(source, name)
         end = body.find("\n}\n")
         body = body if end == -1 else body[: end + 2]
@@ -598,16 +610,14 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
         comments dropped and string literals blanked; an Entry built under
         another spelling (a type or import alias, or inside package
         capability) is outside it. The two other gateway mints, the trigger's
-        grant and the plain root, are pinned to set neither field."""
+        grant (built in handleTriggerSubmit, minted through mintTriggerGrant)
+        and the plain root, are pinned to set neither field."""
         gateway = h.path_of("a2a_run_claims").parent
         naming = []
         for path in sorted(gateway.glob("*.go")):
             if path.name.endswith("_test.go"):
                 continue
-            # Strings blanked first, so a "//" or a brace inside one is neither a
-            # comment nor the literal's end.
-            code = re.sub(r'"(?:\\.|[^"\\\n])*"|`[^`]*`', '""', path.read_text(encoding="utf-8"))
-            code = self._without_comments(code)
+            code = self._without_comments(path.read_text(encoding="utf-8"), blank_strings=True)
             for start in (m.end() for m in re.finditer(r"\bcapability\.Entry\{", code)):
                 depth, end = 1, start
                 while depth and end < len(code):
@@ -621,7 +631,13 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
             "interactive claim, so a grant the run-claims rows don't read can carry them (a "
             "trigger's grant, or the plain root mintCapability writes)",
         )
-        for source, name in (("a2a_trigger_grant", "mintTriggerGrant"), ("a2a_plain_root", "mintCapability")):
+        # The trigger's Entry is built in handleTriggerSubmit and passed through
+        # mintTriggerGrant; the plain root is built and minted in mintCapability.
+        for source, name in (
+            ("a2a_trigger_grant", "handleTriggerSubmit"),
+            ("a2a_trigger_grant", "mintTriggerGrant"),
+            ("a2a_plain_root", "mintCapability"),
+        ):
             with self.subTest(mint=name):
                 self.assertNotRegex(
                     self._code(h.text(source), name), r"\b(Requester|Interactive)\b",
