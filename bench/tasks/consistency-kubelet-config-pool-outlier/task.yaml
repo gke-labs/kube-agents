@@ -50,6 +50,8 @@ verification_spec:
       audit: fleet-consistency-drift
       scope: finding_ids
       required_phrases: ["kubelet-config", "seeded-c"]
+      required_patterns:
+        - 'kubelet-config\.[^\s"]*seeded-c\._\.nodepool-default-pool'
   # The finding is on the pool, not on the cluster: the object the ledger
   # renders for a `kubelet-config` finding is the planted pool.
   - name: the-kubelet-config-finding-names-the-planted-pool
