@@ -673,6 +673,15 @@ FIXTURE_NOT_READY = {
         "spec.integration); every CI eval install has a GitHub forge, so no CI tier "
         "can run it; run it by hand against such an install"
     ),
+    # Needs a project of the scope that owns a shared reservation, which the
+    # evaluation folders' compute.sharedReservationsOwnerProjects denies, and
+    # a consumer project outside the scope (#2588, #1865).
+    "stockout-shared-reservation-consumers": (
+        "#1865: needs a pool project allowed by compute.sharedReservationsOwnerProjects to own "
+        "the shared-reservation-idle role (a SPECIFIC_PROJECTS reservation of 4 idle VMs shared "
+        "with one project in spec.scope.projects and one outside it); run it by hand against a "
+        "short-lived reservation, as the case header says"
+    ),
     "networking-audit-second-project": (
         "#1865: needs a second GCP project per pool project that the agent's "
         "service account can read, declared in the install's spec.scope.projects (or an "

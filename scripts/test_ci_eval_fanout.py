@@ -248,6 +248,7 @@ class DelegationCeilingTest(unittest.TestCase):
             "networking-health-check-shadowed",
             "networking-health-check-shadowed-partial",
             "networking-shared-vpc-host-read",
+            "stockout-shared-reservation-consumers",
             "obtainability-pdb-kustomize-overlay",
             "fleet-audit-manifest-fix-names-stalled-config-connector",
         ):
