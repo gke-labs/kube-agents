@@ -138,7 +138,9 @@ func (m *Minter) Write(ctx context.Context, key string, e Entry) (Ref, error) {
 // root may also name its requester and, on the turn's own root, the
 // interactive mark (Requester and Interactive, from runClaimsFor). On
 // profile.run the verifier requires the submission's run claims to equal the
-// grant's, which is an identity check, not a bound.
+// grant's, or to be absent altogether against a grant binding no scheduled
+// run, in which case the task runs without them (PermitsProfile's
+// downgrade). That is an identity check, not a bound.
 func (m *Minter) Mint(ctx context.Context, requestID string, e Entry) (Ref, error) {
 	key, err := RootKey(requestID)
 	if err != nil {

@@ -269,7 +269,14 @@ profile, and `trigger` and each run claim equal the grant's in both directions (
 the grant lacks, or a grant trigger the request omits, is refused). It answers yes or no, and on a
 yes says it compared the run claims (`runClaimsChecked`), so the dispatcher puts them on the task's
 credential only past a verifier that checked them; the dispatcher never reads a tier, a trigger or a
-claim out of the grant. Any other verb carrying `profile`, `tier`, `trigger` or a run claim is
+claim out of the grant. One yes comes without `runClaimsChecked`: a request carrying no run claims
+at all, against a grant binding some, is allowed on everything else, and the task runs without the
+claims (#7733). A dispatcher from before the claims forwards none, and an install that skips or
+rolls back past the release that reads them can run one beside a gateway that mints them; refusing
+there would stop every claimed run, and running without the claims only lowers the task's
+authority. A request carrying some claims that differ from the grant's, or claims the grant lacks,
+is still refused, and so is a claimless request against a grant binding a scheduled run: that
+claim restricts the task rather than granting anything, so it can't be stripped. Any other verb carrying `profile`, `tier`, `trigger` or a run claim is
 refused rather than having the fields ignored. These refusals are verb refusals, so they keep their
 reasons. That tells the asker which tier and profile the grant carries, which the split above
 allows: the asker is the leaf delegate, already holding the capability.
@@ -732,7 +739,7 @@ expires" -- is the one advertised feature with no implementation behind it.
 **The envelope holds no requester a check bounds by.** It carries a tier and a scope (and, for a
 profile task, the profile it was minted for and, behind the gateway's default-off
 `A2A_MINT_RUN_CLAIMS`, run claims naming the person who started the chain, which `profile.run`
-compares for equality and nothing else). [03](03-security-model.md)
+compares for equality, or permits unchecked when the request carries none, and nothing else). [03](03-security-model.md)
 §4a stays canonical for the requirement and that requirement is authorization against the
 requester's own identity, which a hop cannot perform from a resolved capability because it does not
 know who the human is. The goal below is written as "agent ceiling ∩ requester" while the mechanism
