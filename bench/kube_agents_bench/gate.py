@@ -524,6 +524,16 @@ def _cmd_case(args: argparse.Namespace) -> int:
     # quiet until one has recorded the case there.
     evidence = store.evidence_for(spec.case_id, key, min_runs=bar.min_runs)
     baseline_judged = evidence.judged_means if evidence else None
+    # Snapshot the per-case rate baseline here, before `bench-gate record` appends
+    # the current run's line to the store on main/nightly runs. Keep `evidence`
+    # (and `baseline_judged`) on `bar.min_runs` so raising
+    # `EVAL_CASE_RATE_MIN_BASELINE` does not widen rung 6's judged window.
+    case_rate_min = _env_int(CASE_RATE_MIN_BASELINE_ENV, DEFAULT_CASE_RATE_MIN_BASELINE)
+    count_evidence = (
+        store.evidence_for(spec.case_id, key, min_runs=case_rate_min)
+        if case_rate_min > bar.min_runs
+        else evidence
+    )
 
     verdict = grade_case(
         spec,
@@ -548,8 +558,8 @@ def _cmd_case(args: argparse.Namespace) -> int:
     payload["record_verdict"] = decision.record
     payload["version_key"] = key.to_dict() if key else None
     payload["baseline_judged"] = baseline_judged
-    payload["baseline_runs"] = evidence.runs if evidence else 0
-    payload["baseline_passes"] = evidence.passes if evidence else 0
+    payload["baseline_runs"] = count_evidence.runs if count_evidence else 0
+    payload["baseline_passes"] = count_evidence.passes if count_evidence else 0
     # The shell used to grep this out of the task file itself and echo it; it
     # is reported here instead so there is one parser, not two that can
     # disagree about which task provisions infrastructure.
@@ -791,40 +801,6 @@ def _baseline_rate(
     return (passes / runs) if runs else None
 
 
-def _with_case_rate_baselines(
-    cases: list[dict[str, Any]], store: BaselineStore, min_baseline: int
-) -> list[dict[str, Any]]:
-    """Refill per-case baseline counts from ``store`` up to ``min_baseline``.
-
-    ``bench-gate case`` pools evidence using ``EVAL_ADMISSION_MIN_RUNS``, so
-    raising ``EVAL_CASE_RATE_MIN_BASELINE`` above the admission window (or
-    lowering ``EVAL_ADMISSION_MIN_RUNS`` below it) would otherwise cap
-    ``baseline_runs`` below ``min_baseline`` and silently disable the rule.
-    """
-    out: list[dict[str, Any]] = []
-    for case in cases:
-        existing_runs = int(case.get("baseline_runs") or 0)
-        raw_key = case.get("version_key")
-        if (
-            not case.get("admitted")
-            or existing_runs >= min_baseline
-            or not isinstance(raw_key, dict)
-        ):
-            out.append(case)
-            continue
-        case_id = str(case.get("case") or "")
-        evidence = store.evidence_for(
-            case_id, VersionKey.from_dict(raw_key), min_runs=min_baseline
-        )
-        if evidence is not None and evidence.runs > existing_runs:
-            out.append(
-                {**case, "baseline_runs": evidence.runs, "baseline_passes": evidence.passes}
-            )
-        else:
-            out.append(case)
-    return out
-
-
 def _cmd_suite(args: argparse.Namespace) -> int:
     cases = _read_case_results(args.case_result)
     if isinstance(cases, str):
@@ -847,10 +823,8 @@ def _cmd_suite(args: argparse.Namespace) -> int:
     if baseline_rate is None:
         baseline_rate = _baseline_rate(cases, store, AdmissionBar.from_env())
 
-    suite_cases = _with_case_rate_baselines(cases, store, args.case_rate_min_baseline)
-
     verdict = grade_suite(
-        suite_cases,
+        cases,
         baseline_rate=baseline_rate,
         margin=args.margin,
         min_scored=args.min_scored,
@@ -1272,7 +1246,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=_env_int(CASE_RATE_MIN_BASELINE_ENV, DEFAULT_CASE_RATE_MIN_BASELINE),
         help=(
             "baseline runs a case needs before the per-case failure-rate rule "
-            "evaluates it (default: %(default)s)"
+            f"evaluates it (default: %(default)s; set via {CASE_RATE_MIN_BASELINE_ENV} "
+            "so `bench-gate case` snapshots a pre-record window at least this large)"
         ),
     )
     suite.add_argument(

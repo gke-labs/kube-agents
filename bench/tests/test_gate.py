@@ -1927,25 +1927,28 @@ def test_per_case_rate_rule_composes_end_to_end_with_store(kanban_task, tmp_path
 
 
 @pytest.mark.parametrize(
-    ("admission_min_runs", "case_rate_min_baseline", "store_lines", "expected_case_runs"),
+    ("admission_min_runs", "case_rate_min_baseline", "store_lines", "expected_runs"),
     [
         # Raising case-rate floor above the admission window (20 -> 30).
-        ("20", "30", 10, 21),
+        ("20", "30", 10, 30),
         # Lowering admission window below the default case-rate floor (10 < 20).
-        ("10", "20", 7, 12),
+        ("10", "20", 7, 21),
     ],
 )
-def test_per_case_rate_rule_refills_baseline_when_floor_exceeds_admission_window(
+def test_per_case_rate_rule_snapshots_wider_baseline_at_case_time_before_record(
     kanban_task,
     tmp_path,
     monkeypatch,
     admission_min_runs,
     case_rate_min_baseline,
     store_lines,
-    expected_case_runs,
+    expected_runs,
 ):
-    """`_cmd_suite` refills baseline counts from the store when
-    `EVAL_CASE_RATE_MIN_BASELINE` exceeds the window `bench-gate case` pooled."""
+    """`bench-gate case` snapshots baseline_runs/baseline_passes at
+    `max(EVAL_ADMISSION_MIN_RUNS, EVAL_CASE_RATE_MIN_BASELINE)` before
+    `bench-gate record` appends the current run, so the CI order
+    (`case` -> `record` -> `suite`) never contaminates a run's own baseline."""
+    monkeypatch.delenv("PULL_NUMBER", raising=False)
     monkeypatch.setenv("JUDGE_MODEL", JUDGE)
     monkeypatch.setenv("BOOTSTRAP_ADMITTED", "agent-kanban-smoke")
     monkeypatch.setenv("EVAL_ADMISSION_MIN_RUNS", admission_min_runs)
@@ -1964,8 +1967,50 @@ def test_per_case_rate_rule_refills_baseline_when_floor_exceeds_admission_window
     out = tmp_path / "case.json"
     runs = [FIXTURE_RUNS / GREEN_RUNS[0], FIXTURE_RUNS / RED_RUNS[0], FIXTURE_RUNS / RED_RUNS[1]]
     doc = graded_case(kanban_task, runs, out, store)
-    assert doc["baseline_runs"] == expected_case_runs
-    assert doc["baseline_runs"] < int(case_rate_min_baseline)
+    assert (doc["baseline_runs"], doc["baseline_passes"]) == (expected_runs, expected_runs)
 
+    # Record the current 1/3 run before running suite (the exact main/nightly CI order).
+    assert main(["record", "--case-result", str(out), "--baseline-dir", str(store)]) == 0
+    recorded_lines = (store / "agent-kanban-smoke.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(recorded_lines) == store_lines + 1
+
+    # Suite uses the pre-record snapshot (0/30 or 0/21 failures), not the post-record store (2/30 or 2/21).
     assert main(["suite", "--case-result", str(out), "--baseline-dir", str(store)]) == 1
+
+
+def test_wider_case_rate_baseline_does_not_widen_rung_6_judged_window(
+    kanban_task, tmp_path, monkeypatch
+):
+    """Raising `EVAL_CASE_RATE_MIN_BASELINE` above `EVAL_ADMISSION_MIN_RUNS`
+    widens `baseline_runs`/`baseline_passes` without altering `baseline_judged`."""
+    monkeypatch.setenv("JUDGE_MODEL", JUDGE)
+    monkeypatch.setenv("BOOTSTRAP_ADMITTED", "agent-kanban-smoke")
+    monkeypatch.setenv("EVAL_ADMISSION_MIN_RUNS", "20")
+    monkeypatch.setenv("EVAL_CASE_RATE_MIN_BASELINE", "30")
+    older = [
+        baseline_line(
+            "agent-kanban-smoke",
+            runs=3,
+            passes=3,
+            judged={"OutcomeValidity": {"mean": 0.0, "n": 3}},
+            at=f"2026-08-{i + 1:02d}T00:00:00Z",
+        )
+        for i in range(3)
+    ]
+    recent = [
+        baseline_line(
+            "agent-kanban-smoke",
+            runs=3,
+            passes=3,
+            judged={"OutcomeValidity": {"mean": 1.0, "n": 3}},
+            at=f"2026-08-{i + 4:02d}T00:00:00Z",
+        )
+        for i in range(7)
+    ]
+    store = store_with(tmp_path, *older, *recent)
+    out = tmp_path / "case.json"
+    runs = [FIXTURE_RUNS / GREEN_RUNS[0], FIXTURE_RUNS / GREEN_RUNS[0], FIXTURE_RUNS / GREEN_RUNS[0]]
+    doc = graded_case(kanban_task, runs, out, store)
+    assert (doc["baseline_runs"], doc["baseline_passes"]) == (30, 30)
+    assert doc["baseline_judged"]["OutcomeValidity"] == 1.0
 
