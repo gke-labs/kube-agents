@@ -11751,8 +11751,9 @@ spec:
                         CABundleRef names the CA certificates of a proxy that re-signs HTTPS.
                         The credential broker, the A2A gateway, the Teams inbound receiver and
                         kube-proxy trust them beside the public CAs for every request they make
-                        out of the cluster, and the chart does the same for LiteLLM. The agent
-                        container gets nothing. It needs httpsProxy.
+                        out of the cluster, and the chart does the same for LiteLLM and the
+                        GitHub token minter. The agent container gets nothing. It needs
+                        httpsProxy.
                       properties:
                         key:
                           default: ca.crt
