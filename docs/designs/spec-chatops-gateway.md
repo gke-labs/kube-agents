@@ -982,7 +982,7 @@ whether its card declares them or not.
 `A2A_DELEGATE_TOOL=off`) and its submission carries no `via`, so a delegated child or a wake runs
 without it. The tool is an `a2a` MCP server rendered beside the persona's own, and a persona that
 declares a server named `a2a` is refused at render. The delegate call publishes the `delegate`
-artifact and doesn't end the task: no deliverable, no final status, and the harness keeps running.
+artifact and doesn't end the task: no deliverable, no final status, and the harness keeps running (on a harness that runs one turn per process, until its turn's result; see below).
 The tool's reply tells the model its children's results arrive as its next turn. A result the harness writes meanwhile isn't the deliverable (a failed one still ends the task); the worker publishes a non-final `working` status
 saying how many delegated tasks it waits on. A delegate call past the rounds the submission's
 `delegateTargets` part advertises (`roundsMax`, one when absent) is refused at the tool, so at one
@@ -991,7 +991,7 @@ a second call is refused. With rounds left, a call while the last round's childr
 the task's `.in`, deduping on `round` and `entry` when `entry` is set and on `childTaskId` otherwise
 (an absent `round` reads as one, and an older gateway's ends carry no `entry` and read as a single
 delegation's), and counts its own round's ends to the entries it asked for: an end for another round isn't counted, so it can't complete the wait or hide a missing entry. When every entry has its end, or a
-`delegationRefused` for the round the wait is on arrives, it writes them to the same harness as one user turn. A refusal marked `busy` (the gateway refused only because the last round hadn't settled, #7547) uses no round, as the gateway counts none, so the delivery offers the round again. Under a driver that holds steers, ends that arrive mid-turn are held for that turn's result; if a cancel or the deadline comes first, the delivery isn't written, and the stop decides the task's end. A refusal for a lower round (stale) or a higher one (a later request's) is logged and
+`delegationRefused` for the round the wait is on arrives, it writes them to the same harness as one user turn (on a harness that runs one turn per process, as the next process's prompt; see below). A refusal marked `busy` (the gateway refused only because the last round hadn't settled, #7547) uses no round, as the gateway counts none, so the delivery offers the round again. Under a driver that holds steers, ends that arrive mid-turn are held for that turn's result; if a cancel or the deadline comes first, the delivery isn't written, and the stop decides the task's end. A harness that runs one turn per process (core-agent, once its profile turn has the delegate tool) exits at the hand-off turn's result. The task stays open with no process alive, and the delivery starts a fresh process that resumes the conversation with it as the prompt (#7894). A steer that arrives meanwhile is held and runs after the delivery. Cancel or the deadline while no process runs starts none. A hand-off process that exits with an error ends the task, as it would any other. A refusal for a lower round (stale) or a higher one (a later request's) is logged and
 dropped: the wait goes on for the children already running. At the task's
 deadline less a reserve, the larger of two minutes and 15% of the task's budget but at most half of
 it, it delivers what has arrived and names the entries that sent nothing, so the parent still
