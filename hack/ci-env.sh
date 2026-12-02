@@ -353,6 +353,9 @@ readonly REPLAY_LANE_COMMIT_SOURCE_MAIN="main"
 # builds by commit (--night-out), so the lane's report grades each case against
 # the night that ran the commit it replays (--newest-night).
 readonly REPLAY_LANE_NEWEST_NIGHT_FILE="newest-night.json"
+# The commit the lane's report-only anchor check (_replay_lane_check_ancestor_anchor)
+# passes to fetch_cache.py --ancestor-of: the checkout, which is the recording's.
+readonly REPLAY_LANE_ANCESTOR_REF="HEAD"
 # The variable the chart stamps the mode into, read back the same way: the
 # deploy decides the mode once, and the eval's collector runs in that mode.
 readonly REPLAY_SHADOW_PROXY_MODE_VAR="REPLAY_MODE"
@@ -1217,6 +1220,27 @@ prepare_replay_lane_cache() {
     return 1
   fi
   echo "Replay lane: the cache is fetched; no proxy pod holds it until seed_replay_lane_cache."
+  _replay_lane_check_ancestor_anchor
+  return 0
+}
+
+# Report-only: whether fetch_cache.py --print-commit --ancestor-of HEAD, the
+# anchor a run whose checkout is older than the newest night will use, picks
+# the commit --print-commit picks. On the lane HEAD is the recording commit,
+# its own ancestor, so the two should agree. A disagreement or a failed call
+# only warns: it never changes the checkout, the fetch or the verdict.
+_replay_lane_check_ancestor_anchor() {
+  local plain ancestor
+  local -a fetch_args=(--bucket "${REPLAY_CACHE_BUCKET}" --print-commit
+    --max-age-hours "${REPLAY_LANE_CACHE_MAX_AGE_HOURS}" --forge "${EVAL_FORGE:-}")
+  plain="$(python3 "${REPLAY_CACHE_FETCH_SCRIPT}" "${fetch_args[@]}" 2>/dev/null < /dev/null)" || plain=""
+  ancestor="$(python3 "${REPLAY_CACHE_FETCH_SCRIPT}" "${fetch_args[@]}" --ancestor-of "${REPLAY_LANE_ANCESTOR_REF}" \
+    --repo "${REPLAY_CHECKOUT_DIR:-${PWD}}" < /dev/null)" || ancestor=""
+  if [ -n "${plain}" ] && [ "${plain}" = "${ancestor}" ]; then
+    echo "Replay lane: the ancestor anchor (--ancestor-of ${REPLAY_LANE_ANCESTOR_REF}) agrees with --print-commit: ${plain}."
+  else
+    echo "WARNING: the ancestor anchor (--ancestor-of ${REPLAY_LANE_ANCESTOR_REF}) printed '${ancestor}' where --print-commit printed '${plain}'; report-only, the lane goes on unchanged." >&2
+  fi
   return 0
 }
 

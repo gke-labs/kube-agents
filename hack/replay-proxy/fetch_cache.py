@@ -108,6 +108,24 @@ and exits 1 when no build of that night names a commit (records written
 before publish_cache.py wrote one), when it refuses, or when the listing
 fails; the caller then stays on main. Its counts go to stderr, so stdout is
 the commit or nothing.
+
+`--ancestor-of <commit>` (resolved in the git repository at `--repo`, default
+the working directory) restricts the choice, for --print-commit and for
+--night-out alike, to builds whose commit is that commit or an ancestor of it
+(`git merge-base --is-ancestor`), so a run whose checkout is older than the
+newest night (a presubmit's base) anchors on the newest night it descends
+from. The filter comes before the night and before the tie-break: the night
+is every remaining build that started within NIGHT_SPAN_HOURS of the newest
+remaining one, and the most-confirmed rule picks among ancestors only, so a
+non-ancestor neither wins nor shifts the window. A build naming no commit
+cannot be shown to be an ancestor and is left out. A commit git cannot read
+in that repository (absent from a shallow clone) counts as unknown, never as
+an ancestor, and is counted on stderr: this reads the repository and never
+fetches, so the caller decides how deep a clone it trusts (a shallow one can
+also answer "no" for a real ancestor past its boundary, which leaves an older
+night or none, never a wrong one). With no ancestor night, or a commit that
+does not resolve, it prints nothing and exits 1, as when no night names a
+commit. Without the option the choice is unchanged.
 """
 
 from __future__ import annotations
@@ -199,6 +217,15 @@ WEIGHTS = replay_cache.WEIGHTS_DIR
 # against --max-bytes, and per kind the disk what was left out would have taken.
 SUMMARY_DISK = "disk"
 SUMMARY_LEFT_OUT_BYTES = "left_out_bytes"
+# --ancestor-of: `git merge-base --is-ancestor` exits 0 for an ancestor (or the
+# commit itself), 1 for none; anything else (128 for an object git can't read)
+# leaves the commit unknown. A lookup is local, so a minute is generous.
+GIT_IS_ANCESTOR = 0
+GIT_NOT_ANCESTOR = 1
+GIT_TIMEOUT_SECONDS = 60.0
+# What `--ancestor-of` resolves to: a commit, never a tree or tag object.
+GIT_COMMIT_SUFFIX = "^{commit}"
+ANCESTOR_UNRESOLVED = "ancestor_unresolved"
 
 Run = Callable[..., Optional[subprocess.CompletedProcess]]
 
@@ -216,6 +243,67 @@ class NightCommit:
     commit_builds: Dict[str, List[str]] = field(default_factory=dict)
     # Per commit, the keys its records confirmed an answer to: counted only when the night names more than one.
     answers: Dict[str, int] = field(default_factory=dict)
+    # --ancestor-of: the young builds of the lane's job left out because their
+    # commit is not an ancestor, or is one git can't read (or names none).
+    not_ancestor_builds: int = 0
+    unknown_ancestry_builds: int = 0
+
+
+Ancestry = Callable[[str], Optional[bool]]
+
+
+class GitAncestry:
+    """--ancestor-of: whether a commit is `target` or an ancestor of it, in the repository at `repo`.
+
+    True or False as `git merge-base --is-ancestor` says; None when git can't
+    tell (the commit is not in the repository, or git failed). Never fetches.
+    """
+
+    def __init__(self, repo: str, target: str):
+        self.repo = repo
+        self.target = target
+        self.known: Dict[str, Optional[bool]] = {}
+
+    @classmethod
+    def resolve(cls, repo: str, ref: str) -> Optional["GitAncestry"]:
+        """The ancestry of the commit `ref` names in `repo`, or None when it names none."""
+        proc = _git(repo, ["rev-parse", "--verify", "--quiet", ref + GIT_COMMIT_SUFFIX])
+        commit = proc.stdout.decode(TEXT_ENCODING, "replace").strip() if proc is not None and proc.returncode == 0 else ""
+        return cls(repo, commit) if P.COMMIT_RE.match(commit) else None
+
+    def __call__(self, commit: str) -> Optional[bool]:
+        if commit not in self.known:
+            proc = _git(self.repo, ["merge-base", "--is-ancestor", commit, self.target])
+            status = proc.returncode if proc is not None else None
+            self.known[commit] = {GIT_IS_ANCESTOR: True, GIT_NOT_ANCESTOR: False}.get(status)  # type: ignore[arg-type]
+        return self.known[commit]
+
+
+def _git(repo: str, args: Sequence[str]) -> Optional[subprocess.CompletedProcess]:
+    try:
+        return subprocess.run(["git", "-C", repo, *args], capture_output=True, stdin=subprocess.DEVNULL,
+                              timeout=GIT_TIMEOUT_SECONDS)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+
+def ancestor_builds(commits: Dict[str, str], ancestry: Ancestry) -> Tuple[Dict[str, str], int, int]:
+    """`commits` kept to the builds whose commit `ancestry` says is an ancestor (module docstring, --ancestor-of).
+
+    Returns those, how many builds were left out as not ancestors, and how
+    many as unknown: a commit git can't read, or no commit at all.
+    """
+    kept: Dict[str, str] = {}
+    not_ancestor = unknown = 0
+    for build, commit in commits.items():
+        verdict = ancestry(commit) if commit else None
+        if verdict:
+            kept[build] = commit
+        elif verdict is None:
+            unknown += 1
+        else:
+            not_ancestor += 1
+    return kept, not_ancestor, unknown
 
 
 class Refused(Exception):
@@ -318,8 +406,10 @@ def newest_night(started: Dict[str, float], commits: Dict[str, str]) -> Tuple[Li
 class Fetcher:
     def __init__(self, *, bucket: str, version: str, run: Run, max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
                  max_bytes: int = DEFAULT_MAX_BYTES, clock: Callable[[], float] = time.time,
-                 mode: str = P.MODE_NEXT, forge: str = P.DEFAULT_FORGE):
+                 mode: str = P.MODE_NEXT, forge: str = P.DEFAULT_FORGE, ancestry: Optional[Ancestry] = None):
         self.bucket = bucket
+        # --ancestor-of: the night is chosen among builds whose commit this says is an ancestor.
+        self.ancestry = ancestry
         # The lane's own install mode and forge: objects come only from records of the same.
         self.mode = mode
         self.forge = forge
@@ -513,6 +603,9 @@ class Fetcher:
                     result.other_job_records += 1
                     continue
                 commits[RECORD_KEY_RE.match(key).group(1)] = commit  # type: ignore[union-attr]
+            if self.ancestry is not None:
+                commits, result.not_ancestor_builds, result.unknown_ancestry_builds = ancestor_builds(
+                    commits, self.ancestry)
             if not commits:
                 return result
             result.builds, result.commit_builds, result.uncommitted_builds = newest_night(started, commits)
@@ -761,6 +854,8 @@ class Fetcher:
             result.disk = used
         finally:
             shutil.rmtree(stage, ignore_errors=True)
+        if self.ancestry is not None:
+            commits = ancestor_builds(commits, self.ancestry)[0]
         result.night_builds, result.night_commit_builds, _ = newest_night(started, commits)
         if runs_out:
             with open(runs_out, "w", encoding=TEXT_ENCODING) as handle:
@@ -844,7 +939,15 @@ def print_commit(fetcher: Fetcher) -> int:
     summary.update(records=night.records, other_job_records=night.other_job_records, builds=night.builds,
                    uncommitted_builds=night.uncommitted_builds, commit_builds=night.commit_builds,
                    answers=night.answers)
+    ancestry = fetcher.ancestry
+    if ancestry is not None:
+        summary.update(ancestor_of=getattr(ancestry, "target", ""), not_ancestor_builds=night.not_ancestor_builds,
+                       unknown_ancestry_builds=night.unknown_ancestry_builds)
     print(json.dumps(summary, sort_keys=True), file=sys.stderr)
+    if not night.commit and ancestry is not None:
+        print("no recording night in the window ran an ancestor of the --ancestor-of commit; nothing to anchor on",
+              file=sys.stderr)
+        return 1
     if not night.commit:
         print("no record of the newest night names a commit; the lane stays on main", file=sys.stderr)
         return 1
@@ -869,6 +972,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--max-age-hours", type=float, default=DEFAULT_MAX_AGE_HOURS)
     parser.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES)
     parser.add_argument("--forge", default="", help="the lane's EVAL_FORGE (empty is github)")
+    parser.add_argument("--ancestor-of", default="",
+                        help="choose the newest night among builds whose commit is this commit or an ancestor of it")
+    parser.add_argument("--repo", default=os.curdir, help="the git repository --ancestor-of is resolved in")
     args = parser.parse_args(argv)
     if not args.print_commit and not args.dest:
         parser.error("--dest is required unless --print-commit")
@@ -878,10 +984,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # --print-commit keeps stdout for the commit alone.
         print(json.dumps(summary, sort_keys=True), file=sys.stderr if args.print_commit else sys.stdout)
         return 1
+    ancestry = None
+    if args.ancestor_of:
+        ancestry = GitAncestry.resolve(args.repo, args.ancestor_of)
+        if ancestry is None:
+            summary["error"] = ANCESTOR_UNRESOLVED
+            print(json.dumps(summary, sort_keys=True), file=sys.stderr if args.print_commit else sys.stdout)
+            return 1
     job = P.job_identity("", args.forge)
     fetcher = Fetcher(bucket=args.bucket, version=args.version, run=default_run,
                       max_age_hours=args.max_age_hours, max_bytes=args.max_bytes,
-                      mode=job[P.JOB_MODE], forge=job[P.JOB_FORGE])
+                      mode=job[P.JOB_MODE], forge=job[P.JOB_FORGE], ancestry=ancestry)
     if args.print_commit:
         return print_commit(fetcher)
     try:

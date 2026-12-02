@@ -759,5 +759,122 @@ class PrintCommitTest(FetchTest):
         self.assertEqual((status, out), (1, ""), "a bad argument keeps stdout empty too")
 
 
+class AncestorOfTest(unittest.TestCase):
+    """--ancestor-of: the newest night whose commit is the given commit or an ancestor of it."""
+
+    # FetchTest's fixtures without rerunning its tests.
+    NEXT_GITHUB = FetchTest.NEXT_GITHUB
+    setUp = FetchTest.setUp
+    fetcher = FetchTest.fetcher
+    record = FetchTest.record
+    objects = FetchTest.objects
+    job = PrintCommitTest.job
+    main = PrintCommitTest.main
+
+    @classmethod
+    def setUpClass(cls):
+        cls.repo = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.repo, ignore_errors=True)
+
+        def git(*args):
+            return subprocess.run(["git", "-C", cls.repo, "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                   *args], check=True, capture_output=True, text=True).stdout.strip()
+
+        def commit(message):
+            git("commit", "--allow-empty", "-q", "-m", message)
+            return git("rev-parse", "HEAD")
+
+        git("init", "-q", "-b", "main")
+        # base -> head on main; side branches off base, so it is no ancestor of head.
+        cls.base = commit("base")
+        cls.head = commit("head")
+        git("switch", "-q", "-c", "side", cls.base)
+        cls.side = commit("side")
+        git("switch", "-q", "main")
+        # Well-formed, but in no object store here (a shallow clone's missing history).
+        cls.absent = "d" * 40
+
+    def ancestry(self, target=None):
+        return FC.GitAncestry.resolve(self.repo, target or self.head)
+
+    def two_nights(self, tonight):
+        """Last night on base, tonight's shards on `tonight`."""
+        self.record("100", 1, {VERSION: [f"answers/{fp(1)}.json"]}, created=NOW - 26 * HOUR, job=self.job(self.base))
+        self.record("200", 1, {VERSION: [f"answers/{fp(2)}.json"]}, created=NOW - 2 * HOUR, job=self.job(tonight))
+        self.record("201", 1, {VERSION: [f"answers/{fp(3)}.json"]}, created=NOW - 1 * HOUR, job=self.job(tonight))
+
+    def test_without_the_option_the_newest_night_wins_as_before(self):
+        self.two_nights(self.side)
+        night = self.fetcher(max_age_hours=30).night_commit()
+        self.assertEqual((night.commit, night.builds), (self.side, ["200", "201"]))
+        status, out, err = self.main("--max-age-hours", "30")
+        self.assertEqual((status, out), (0, self.side + "\n"))
+        self.assertNotIn("ancestor_of", err, "the summary is unchanged without the option")
+
+    def test_a_newest_night_that_is_no_ancestor_gives_way_to_an_older_one(self):
+        self.two_nights(self.side)
+        night = self.fetcher(max_age_hours=30, ancestry=self.ancestry()).night_commit()
+        self.assertEqual((night.commit, night.builds, night.not_ancestor_builds), (self.base, ["100"], 2))
+        status, out, err = self.main("--max-age-hours", "30", "--ancestor-of", self.head, "--repo", self.repo)
+        self.assertEqual((status, out), (0, self.base + "\n"))
+        self.assertIn(f'"ancestor_of": "{self.head}"', err)
+
+    def test_the_commit_itself_counts_as_an_ancestor(self):
+        self.two_nights(self.head)
+        status, out, _ = self.main("--max-age-hours", "30", "--ancestor-of", "HEAD", "--repo", self.repo)
+        self.assertEqual((status, out), (0, self.head + "\n"), "HEAD resolves in --repo")
+
+    def test_no_ancestor_night_prints_nothing_and_exits_1(self):
+        self.record("200", 1, {VERSION: [f"answers/{fp(2)}.json"]}, created=NOW - 1 * HOUR, job=self.job(self.side))
+        self.record("201", 1, {VERSION: [f"answers/{fp(3)}.json"]}, created=NOW, job=dict(self.NEXT_GITHUB))
+        night = self.fetcher(ancestry=self.ancestry()).night_commit()
+        self.assertEqual((night.commit, night.builds, night.not_ancestor_builds, night.unknown_ancestry_builds),
+                         ("", [], 1, 1), "a build naming no commit can't be shown to be an ancestor")
+        status, out, err = self.main("--ancestor-of", self.head, "--repo", self.repo)
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("nothing to anchor on", err)
+
+    def test_a_contested_night_is_decided_among_its_ancestors_only(self):
+        # Tonight names side (more answers) and head; only head descends to head.
+        self.record("200", 1, {VERSION: [f"answers/{fp(1)}.json", f"answers/{fp(2)}.json"]},
+                    created=NOW - 2 * HOUR, job=self.job(self.side))
+        self.record("201", 1, {VERSION: [f"answers/{fp(3)}.json"]}, created=NOW - 1 * HOUR, job=self.job(self.head))
+        self.assertEqual(self.fetcher().night_commit().commit, self.side, "without it, the most answers win")
+        night = self.fetcher(ancestry=self.ancestry()).night_commit()
+        self.assertEqual((night.commit, night.builds, night.commit_builds), (self.head, ["201"], {self.head: ["201"]}))
+        # Both ancestors of head: the existing tie-break decides between them.
+        self.bucket.created.clear()
+        self.record("200", 1, {VERSION: [f"answers/{fp(1)}.json", f"answers/{fp(2)}.json"]},
+                    created=NOW - 2 * HOUR, job=self.job(self.base))
+        self.record("201", 1, {VERSION: [f"answers/{fp(3)}.json"]}, created=NOW - 1 * HOUR, job=self.job(self.head))
+        night = self.fetcher(ancestry=self.ancestry()).night_commit()
+        self.assertEqual((night.commit, night.answers), (self.base, {self.base: 2, self.head: 1}))
+
+    def test_a_commit_git_cannot_read_is_unknown_and_never_an_ancestor(self):
+        self.two_nights(self.absent)
+        night = self.fetcher(max_age_hours=30, ancestry=self.ancestry()).night_commit()
+        self.assertEqual((night.commit, night.unknown_ancestry_builds, night.not_ancestor_builds), (self.base, 2, 0))
+        status, out, err = self.main("--max-age-hours", "30", "--ancestor-of", self.head, "--repo", self.repo)
+        self.assertEqual((status, out), (0, self.base + "\n"))
+        self.assertIn('"unknown_ancestry_builds": 2', err)
+
+    def test_an_ancestor_of_that_does_not_resolve_prints_nothing_and_exits_1(self):
+        self.two_nights(self.head)
+        for target in (self.absent, "no-such-ref"):
+            with self.subTest(target):
+                status, out, err = self.main("--ancestor-of", target, "--repo", self.repo)
+                self.assertEqual((status, out), (1, ""))
+                self.assertIn(FC.ANCESTOR_UNRESOLVED, err)
+
+    def test_the_night_out_follows_the_ancestor_anchor(self):
+        self.objects(VERSION, *(f"answers/{fp(i)}.json" for i in (1, 2, 3)))
+        self.two_nights(self.side)
+        night_out = os.path.join(os.path.dirname(self.runs_out), FC.NIGHT_FILE)
+        result = self.fetcher(max_age_hours=30, ancestry=self.ancestry()).fetch(self.dest, self.runs_out, night_out)
+        with open(night_out) as handle:
+            self.assertEqual(json.load(handle), {"builds": ["100"], "commit_builds": {self.base: ["100"]}})
+        self.assertEqual(result.downloaded, 3, "what is fetched does not change: only the night does")
+
+
 if __name__ == "__main__":
     unittest.main()

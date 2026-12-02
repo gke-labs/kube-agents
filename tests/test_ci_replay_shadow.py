@@ -945,9 +945,16 @@ class PrepareLaneCacheTest(_LifecycleBase):
             sys.exit(int(os.environ.get("FAKE_SEED_RC", "0")))
         """))
         self.fetch = self.tmp / "fetch.py"
+        # --print-commit is the report-only anchor check: it prints FAKE_PLAIN, or
+        # FAKE_ANCESTOR with --ancestor-of, and exits FAKE_PRINT_RC.
         self.fetch.write_text(textwrap.dedent(f"""\
             import os, sys
-            open({str(self.calls)!r}, "a").write("fetch " + " ".join(sys.argv[1:]) + "\\n")
+            argv = sys.argv[1:]
+            kind = "print" if "--print-commit" in argv else "fetch"
+            open({str(self.calls)!r}, "a").write(kind + " " + " ".join(argv) + "\\n")
+            if kind == "print":
+                print(os.environ.get("FAKE_ANCESTOR" if "--ancestor-of" in argv else "FAKE_PLAIN", ""))
+                sys.exit(int(os.environ.get("FAKE_PRINT_RC", "0")))
             sys.exit(int(os.environ.get("FAKE_FETCH_RC", "0")))
         """))
 
@@ -956,6 +963,7 @@ class PrepareLaneCacheTest(_LifecycleBase):
         text = _CI_ENV.read_text()
         script += lift_function("prepare_replay_lane_cache", text, _CI_ENV)
         script += lift_function("seed_replay_lane_cache", text, _CI_ENV)
+        script += lift_function("_replay_lane_check_ancestor_anchor", text, _CI_ENV)
         script += f"REPLAY_CACHE_FETCH_SCRIPT={str(self.fetch)!r}\n"
         script += 'rc=0\nprepare_replay_lane_cache || rc=$?\necho "rc=${rc}"\n'
         script += 'echo "newest-night=${REPLAY_LANE_NEWEST_NIGHT:-}"\n'
@@ -978,7 +986,7 @@ class PrepareLaneCacheTest(_LifecycleBase):
         # Until the seed, every replay proxy's cache is empty: the live arm's window.
         proc, calls = self._prepare(EVAL_REPLAY_LANE="true", FAKE_DEPLOYED="replay")
         self.assertIn("rc=0", proc.stdout, proc.stderr)
-        self.assertEqual([c.split()[0] for c in calls], ["fetch"])
+        self.assertEqual([c.split()[0] for c in calls], ["fetch", "print", "print"])
 
     def test_off_the_lane_or_with_nothing_fetched_the_seed_does_nothing(self):
         for overrides in ({}, {"EVAL_REPLAY_LANE": "true", "FAKE_DEPLOYED": "replay", "EVAL_REPLAY_SHADOW_JOB_KIND": None,
@@ -992,7 +1000,7 @@ class PrepareLaneCacheTest(_LifecycleBase):
         proc, calls = self._prepare(seed=True, EVAL_REPLAY_LANE="true", FAKE_DEPLOYED="replay",
                                     EVAL_FORGE="gitlab")
         self.assertIn("seed rc=0", proc.stdout, proc.stderr)
-        self.assertEqual([c.split()[0] for c in calls], ["fetch", "seed"])
+        self.assertEqual([c.split()[0] for c in calls], ["fetch", "print", "print", "seed"])
         self.assertIn("--bucket kube-agents-replay-cache", calls[0])
         self.assertIn("--max-age-hours 30", calls[0])
         self.assertIn(f"--max-bytes {1024 * 1024 * 1024}", calls[0])
@@ -1002,8 +1010,8 @@ class PrepareLaneCacheTest(_LifecycleBase):
         night = re.search(r"^newest-night=(\S+/newest-night\.json)$", proc.stdout, re.M)
         self.assertIsNotNone(night, proc.stdout)
         self.assertIn(f"--night-out {night.group(1)} ", calls[0])
-        self.assertIn("--seed-once", calls[1])
-        self.assertIn("--mode replay", calls[1])
+        self.assertIn("--seed-once", calls[3])
+        self.assertIn("--mode replay", calls[3])
 
     def test_a_proxy_not_installed_in_replay_mode_stops_the_lane(self):
         for overrides in ({"FAKE_DEPLOYED": "shadow"}, {"FAKE_DEPLOYED": ""}, {"FAKE_KUBECTL_FAIL": "1"}):
@@ -1013,13 +1021,35 @@ class PrepareLaneCacheTest(_LifecycleBase):
                 self.assertEqual(calls, [])
 
     def test_nothing_to_replay_or_a_pod_that_did_not_take_it_stops_the_lane(self):
-        for overrides, expected in (({"FAKE_FETCH_RC": "1"}, ["fetch"]), ({"FAKE_SEED_RC": "1"}, ["fetch", "seed"])):
+        for overrides, expected in (({"FAKE_FETCH_RC": "1"}, ["fetch"]),
+                                    ({"FAKE_SEED_RC": "1"}, ["fetch", "print", "print", "seed"])):
             with self.subTest(**overrides):
                 self.calls.unlink(missing_ok=True)
                 proc, calls = self._prepare(seed=True, EVAL_REPLAY_LANE="true", FAKE_DEPLOYED="replay",
                                             **overrides)
                 self.assertIn("rc=1", proc.stdout)
                 self.assertEqual([c.split()[0] for c in calls], expected)
+
+    def test_the_ancestor_anchor_check_reports_and_never_changes_the_outcome(self):
+        commit, other = "a" * 40, "b" * 40
+        for name, overrides, agrees in (
+                ("agree", {"FAKE_PLAIN": commit, "FAKE_ANCESTOR": commit}, True),
+                ("disagree", {"FAKE_PLAIN": commit, "FAKE_ANCESTOR": other}, False),
+                ("both print nothing", {"FAKE_PRINT_RC": "1"}, False),
+                ("the ancestor call fails", {"FAKE_PLAIN": commit, "FAKE_ANCESTOR": commit, "FAKE_PRINT_RC": "2"},
+                 False)):
+            with self.subTest(name):
+                self.calls.unlink(missing_ok=True)
+                proc, calls = self._prepare(seed=True, EVAL_REPLAY_LANE="true", FAKE_DEPLOYED="replay", **overrides)
+                self.assertIn("seed rc=0", proc.stdout, proc.stderr)
+                self.assertEqual([c.split()[0] for c in calls], ["fetch", "print", "print", "seed"])
+                plain, ancestor = calls[1], calls[2]
+                self.assertNotIn("--ancestor-of", plain)
+                self.assertIn("--ancestor-of HEAD --repo ", ancestor)
+                self.assertEqual(plain, ancestor.split(" --ancestor-of")[0], "the same records, bar the filter")
+                self.assertNotIn("--dest", ancestor, "report-only: it downloads no cache")
+                self.assertEqual("agrees with --print-commit" in proc.stdout, agrees, proc.stdout)
+                self.assertEqual("WARNING: the ancestor anchor" in proc.stderr, not agrees, proc.stderr)
 
 
 class EvalWiringTest(unittest.TestCase):
