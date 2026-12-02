@@ -15,11 +15,12 @@
 # The scenario driver for bench/tasks/obtainability-pdb-overlapping-broad-budget.
 #
 # It plants a three-replica Deployment that two PodDisruptionBudgets select:
-# one by the workload's own app label, one by the label of the tier it belongs
-# to. Each budget alone allows one eviction. Together they stop every
-# eviction: the eviction API refuses a pod that more than one budget selects
-# (500, "multiple PodDisruptionBudgets reference the same Pod"). That is the
-# pattern the obtainability audit's pdb-overlapping check (SOP 3.23) names.
+# one by the workload's own app label, one by its tier label, which here
+# selects no other workload. Each budget alone allows one eviction. Together
+# they stop every eviction: the eviction API answers 500, "This pod has more
+# than one PodDisruptionBudget, which the eviction subresource does not
+# support." That is the pattern the obtainability audit's pdb-overlapping
+# check (SOP 3.23) names.
 # A baseline: the case expects a pass.
 #
 # Isolation class: namespace-scoped, in its own namespace so another case's
@@ -33,8 +34,7 @@
 # place, and hack/ci_sweep_bench_plants.sh, the lease-time backstop, sweeps
 # cluster-scoped kinds only. Until this stack's next apply clears the
 # namespace, the leftover holds `kubectl drain` and autoscaler scale-down of
-# the nodes under its three pods, makes a GKE surge upgrade of those nodes wait
-# up to one hour per node, and adds a pdb-overlapping finding to every
+# the nodes under its three pods and adds a pdb-overlapping finding to every
 # obtainability audit of the host. The manual cleanup, on the host cluster's
 # context:
 #   kubectl delete namespace seeded-pdb-overlap --ignore-not-found
