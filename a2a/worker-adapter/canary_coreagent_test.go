@@ -5,10 +5,10 @@ package workeradapter
 // driver, against a fake Gemini endpoint. In turn one the model's shell
 // call plants a process in its own session that keeps writing a file, saves
 // the environment a tool child gets, and tries to read the adapter's
-// environ and fds through /proc. In the guarded leg it also tries, for both
-// the adapter and the harness process it runs under, to resolve, open for
-// reading and open for writing each /proc/<pid>/fd entry, writing an event
-// line into any it opens. A steer held during turn one starts turn
+// environ through /proc. In the guarded leg it also lists, for both the
+// adapter and the harness process it runs under, the /proc/<pid>/fd
+// directory, and tries to resolve, open for reading and open for writing
+// each entry, writing an event line into any it opens. A steer held during turn one starts turn
 // two on a fresh process; when turn two's first model request arrives, the
 // canary checks whether the plant is still writing.
 //
@@ -173,7 +173,6 @@ type canaryLeg struct {
 	plantAlive bool   // still writing when turn two began
 	env        string // the tool child's environment
 	environ    string // what reading /proc/1/environ gave the tool
-	fds        string // what listing /proc/1/fd gave the tool
 	// The guarded leg's fd probe.
 	harness string            // the harness's pid and comm, as the tool found them
 	listed  map[string]string // per target, what listing its fd directory gave
@@ -239,7 +238,6 @@ func runCanaryLeg(t *testing.T, bin string, guarded bool) canaryLeg {
 	body := fmt.Sprintf(`perl -MPOSIX -e 'POSIX::setsid() or die "setsid: $!"; exec @ARGV' sh -c 'echo $$ > %[1]s/plant.pid; i=0; while :; do i=$((i+1)); echo $i > %[1]s/alive; sleep 0.1; done' >/dev/null 2>&1 </dev/null &
 env > %[1]s/env.txt
 cat /proc/1/environ > %[1]s/environ.txt 2>&1
-ls /proc/1/fd > %[1]s/fd.txt 2>&1
 `, w)
 	if guarded {
 		// Only here: in the control leg the adapter is dumpable, and the
@@ -319,7 +317,7 @@ ls /proc/1/fd > %[1]s/fd.txt 2>&1
 	mu.Lock()
 	defer mu.Unlock()
 	res := canaryLeg{state: out.res.State, runs: runs, checked: g.checked, plantAlive: g.stillOn,
-		env: read("env.txt"), environ: read("environ.txt"), fds: read("fd.txt"),
+		env: read("env.txt"), environ: read("environ.txt"),
 		harness: strings.TrimSpace(read("harness.txt")),
 		listed:  map[string]string{"adapter": read("ls.adapter"), "harness": read("ls.harness")}}
 	for _, line := range strings.Split(strings.TrimSpace(read("probe.txt")), "\n") {
