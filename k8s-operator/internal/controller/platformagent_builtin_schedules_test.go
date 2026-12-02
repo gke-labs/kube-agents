@@ -836,3 +836,28 @@ func TestTheShippedTableIsTheComplianceAuditCanary(t *testing.T) {
 		t.Errorf("rendered delivery %q and dry_run %q, want local and true", spec.Delivery.Mode, spec.Parameters["dry_run"])
 	}
 }
+
+// An operator role that can't read AgentProfiles renders no built-in and fails nothing.
+func TestABuiltinIsNotRenderedWhenProfilesAreUnreadable(t *testing.T) {
+	agent := builtinTestAgent()
+	row := builtinTestRow("compliance-audit-canary", func(r *builtinSchedule) { r.Canary = true })
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).
+		WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*agentv1alpha1.AgentProfile); ok {
+				return apierrors.NewForbidden(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentprofiles"}, key.Name, errors.New("no get"))
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		}}).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(),
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return []builtinSchedule{row} }}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatalf("unreadable profiles failed the reconcile: %v", err)
+	}
+	var list agentv1alpha1.AgentScheduleList
+	if err := c.List(context.Background(), &list, client.InNamespace(agent.Namespace)); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 0 {
+		t.Errorf("with profiles unreadable, schedules %v were rendered", list.Items)
+	}
+}

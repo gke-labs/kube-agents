@@ -510,7 +510,8 @@ const builtinSchedulesPendingRequeue = 5 * time.Second
 // namespace: a built-in renders only where the AgentProfile it runs on exists, so an install
 // that doesn't enable that profile (the fleet-audit profile is off by default) gets no schedule
 // at all, and one that turns the profile off has the schedule removed with it (a row that leaves
-// the table is deleted). A profile that can't be read is an error, and nothing is written.
+// the table is deleted). A role that can't read AgentProfiles reads as none installed; any other
+// read error is an error, and nothing is written.
 func (r *PlatformAgentReconciler) installedProfileRows(ctx context.Context, agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule) ([]builtinSchedule, error) {
 	var kept []builtinSchedule
 	present := map[string]bool{}
@@ -523,7 +524,10 @@ func (r *PlatformAgentReconciler) installedProfileRows(ctx context.Context, agen
 			switch {
 			case err == nil:
 				ok = profile.DeletionTimestamp == nil
-			case apierrors.IsNotFound(err):
+			case apierrors.IsNotFound(err), apierrors.IsForbidden(err):
+				// Forbidden: an operator role that can't read AgentProfiles
+				// (agentProfilesUnreadable) renders no profile workers either,
+				// so nothing would run the schedule.
 				ok = false
 			default:
 				return nil, fmt.Errorf("read AgentProfile %s for built-in schedule %s: %w", name, row.Name, err)
