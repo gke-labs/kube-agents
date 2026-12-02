@@ -390,10 +390,14 @@ func TestRunClaims_ACarriedBlockClaimIsReplaced(t *testing.T) {
 	assertClaims(t, r, env, capability.RunClaims{})
 }
 
-// The mint is off unless A2A_MINT_RUN_CLAIMS is "true", and nothing else.
+// The mint is off unless A2A_MINT_RUN_CLAIMS is exactly "true": no other
+// spelling, case or padding turns it on.
 func TestFromEnvMintRunClaimsIsOffByDefault(t *testing.T) {
 	setBaseEnv(t)
-	for value, want := range map[string]bool{"": false, "false": false, "yes": false, "1": false, "true": true} {
+	for value, want := range map[string]bool{
+		"": false, "false": false, "yes": false, "1": false, "TRUE": false, "True": false, " true": false, "true ": false,
+		"true": true,
+	} {
 		t.Setenv(EnvMintRunClaims, value)
 		cfg, err := FromEnv()
 		if err != nil || cfg.MintRunClaims != want {

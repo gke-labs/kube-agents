@@ -443,6 +443,119 @@ class A3TheEvalDoorIsDarkUnlessTheOperatorOpensIt(unittest.TestCase):
         )
 
 
+class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
+    """A3 on the run claims (#4685, Track 7): the claims a person's profile
+    task carries come only from a channel that verified the person, and the
+    interactive claim only from that person's own turn.
+
+    The gateway mints `runClaims` (the requester, and `interactive`) into a
+    profile task's grant behind its default-off `A2A_MINT_RUN_CLAIMS`. A rule
+    that writes on a person's behalf will read them, so two things must hold
+    whatever the switch's state:
+
+    - only a door where the platform verified the person may mint them. It is
+      an allow list, so a backend added later mints nothing until it is
+      listed. The inject door is on it, but that door is dark unless the
+      operator opens it and maps only eval principals (the class above);
+    - `interactive` lands on the turn's own root task alone. A task below the
+      turn (a child, a wake, a profile task's child) carries the requester
+      without it. A profile task's child is a fresh root grant that nothing
+      narrows from its parent's, so the gateway's check is where it's kept
+      off, and the dispatcher refuses an interactive child submission as the
+      backstop.
+
+    The gateway's behaviour per rule is in a2a/gateway/run_claims_test.go
+    (`TestRunClaimsFor_EachRule`, the child and wake tests,
+    `TestAnInjectAuthorOutsideTheEvalNamespaceMintsNothing`) and the
+    dispatcher's in a2a/dispatch/run_claims_test.go
+    (`TestAChildClaimingInteractiveIsRefused`). What this pins is the shape
+    those tests rely on: the guards, not the cases.
+    """
+
+    #: The doors that may mint run claims, by their backend constant.
+    _MINTING_DOORS = {"discordBackend", "slackBackend", "gchatBackend", "teamsBackend", "injectBackend"}
+
+    @staticmethod
+    def _code(source: str, name: str) -> str:
+        """A Go function's code, to its own closing brace (not the next
+        function's doc comment), with whitespace collapsed so gofmt's layout
+        doesn't matter and only the tokens do."""
+        body = h.go_function_body(source, name)
+        end = body.find("\n}\n")
+        body = body if end == -1 else body[: end + 2]
+        return " ".join(body.split())
+
+    @staticmethod
+    def _without_comments(source: str) -> str:
+        return re.sub(r"//[^\n]*", "", source)
+
+    def test_A3_only_the_listed_doors_mint_run_claims(self) -> None:
+        source = h.text("a2a_run_claims")
+        allow = self._code(source, "mintsRunClaims")
+        shape = re.fullmatch(
+            r"func mintsRunClaims\(backend string\) bool \{ switch backend \{ case ([^:]+): "
+            r"return true \} return false \}",
+            allow,
+        )
+        self.assertIsNotNone(
+            shape,
+            "mintsRunClaims is no longer exactly one allow-list case falling through to false; "
+            "a second case, an early return or a default can admit a door the list doesn't name",
+        )
+        listed = {name.strip() for name in shape.group(1).split(",")}
+        self.assertEqual(
+            listed, self._MINTING_DOORS,
+            "the doors that may mint run claims changed; an A2A door, the console or an "
+            "unlisted backend minting them would name a requester no decision has admitted",
+        )
+        mint = self._code(source, "runClaimsFor")
+        guard = (
+            "if !mintsRunClaims(ts.Requester.Backend) || "
+            "lib.ValidateRequester(ts.Requester.Backend, ts.Requester.Subject) != nil "
+            "{ return capability.RunClaims{} }"
+        )
+        self.assertIn(
+            guard, mint,
+            "runClaimsFor no longer returns no claims for a door off the allow list, or for a "
+            "requester that isn't a verified person's, each on its own",
+        )
+        self.assertLess(
+            mint.index(guard), mint.index("Requester: &capability.Requester"),
+            "runClaimsFor builds a requester claim before it checks the door",
+        )
+
+    def test_A3_only_a_turn_root_carries_the_interactive_claim(self) -> None:
+        source = h.text("a2a_run_claims")
+        self.assertEqual(
+            self._code(source, "isTurnRoot"),
+            'func isTurnRoot(ts taskStart) bool { return ts.Role == "" && ts.Authority.Via == nil '
+            "&& ts.Route != nil && ts.Route.Kind == lib.SubmitKindTop }",
+            "isTurnRoot no longer requires all of no role (a child's or a wake's), no via and a "
+            "top-level submission, so a task minted below the turn can carry the interactive claim",
+        )
+        mint = self._code(source, "runClaimsFor")
+        self.assertTrue(
+            mint.endswith(
+                "return capability.RunClaims{ Requester: &capability.Requester{Backend: "
+                "ts.Requester.Backend, Subject: ts.Requester.Subject}, Interactive: isTurnRoot(ts), } }"
+            ),
+            "runClaimsFor no longer ends by taking the interactive claim from isTurnRoot alone",
+        )
+        code = self._without_comments(source)
+        self.assertNotRegex(
+            code, r"\.Interactive\s*=[^=]|Interactive:\s*true",
+            "run_claims.go sets the interactive claim somewhere other than from isTurnRoot",
+        )
+        admit = h.go_function_body(h.text("a2a_dispatch_admission"), "admit")
+        self.assertRegex(
+            admit,
+            r"case claims\.Interactive && hk\.kind == lib\.SubmitKindChild:\s*(//[^\n]*\n\s*)*"
+            r"return admitted\{\}, &refusal\{",
+            "the dispatcher no longer refuses an interactive child submission, the backstop "
+            "for a profile task's child, whose fresh root grant nothing narrows from its parent's",
+        )
+
+
 class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
     """A3: a profile worker's cluster and project come from its signed task credential.
 

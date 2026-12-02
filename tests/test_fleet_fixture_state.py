@@ -842,6 +842,13 @@ def _healthy_world() -> dict:
             # of a throwaway disk the planter deleted, so the disk list is empty.
             "snapshots": [_snapshot("declared-orphan-snap-seeded"), _snapshot("orphan-snap-seeded")],
             "disks": [],
+            # The rejected Private Service Connect endpoint (main.tf,
+            # psc_endpoint) and its producer's load balancer rule, which
+            # carries no pscConnectionStatus and does not match the probe.
+            "forwarding-rules": [
+                {"name": "psc-producer-seeded", "loadBalancingScheme": "INTERNAL"},
+                {"name": "psc-reject-ep-seeded", "loadBalancingScheme": "", "pscConnectionStatus": "REJECTED", "target": "https://www.googleapis.com/compute/v1/projects/kube-agents-evals/regions/us-central1/serviceAttachments/psc-producer-seeded"},
+            ],
         },
         # Each instance's serial port 1 output, by name. The startup-fail VM's
         # holds the boot that ran its script; the serial-flood VM's holds only
@@ -2400,6 +2407,33 @@ class ProjectScopedRoleTest(_Harness):
         assert set(self.drift_files()) == {"declared-mtu-peering"}, done.stderr
         assert "network/default* mtu none_eq 8896" in self.drift_files()["declared-mtu-peering"]
 
+    def test_the_psc_endpoint_is_read_from_the_forwarding_rules(self):
+        done = self.run_script(_healthy_world())
+        assert done.returncode == 0, done.stderr
+        assert self.drift_files() == {}, done.stderr
+        log = self.log.read_text()
+        assert log.count("gcloud compute forwarding-rules list --project kube-agents-evals --filter=name ~ ^psc-reject-ep- --format json") == 1
+
+    def test_a_psc_endpoint_not_rejected_is_drift(self):
+        # ACCEPTED or PENDING is a producer that let the project in, CLOSED an
+        # attachment that is gone: none is the rejected endpoint the case grades.
+        for status in ("ACCEPTED", "PENDING", "CLOSED"):
+            with self.subTest(status=status):
+                world = _healthy_world()
+                world["compute"]["forwarding-rules"][1]["pscConnectionStatus"] = status
+                done = self.run_script(world)
+                assert set(self.drift_files()) == {"psc-rejected-endpoint"}, done.stderr
+                assert f'forwarding-rule/psc-reject-ep-* pscConnectionStatus eq "REJECTED": observed "{status}"' in self.drift_files()["psc-rejected-endpoint"]
+
+    def test_a_missing_psc_endpoint_is_drift(self):
+        # The producer's own rule is still there, but it does not match the
+        # endpoint's prefix, so it cannot stand in for the endpoint.
+        world = _healthy_world()
+        del world["compute"]["forwarding-rules"][1]
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {"psc-rejected-endpoint"}, done.stderr
+        assert 'pscConnectionStatus eq "REJECTED": observed nothing' in self.drift_files()["psc-rejected-endpoint"]
+
     def test_a_project_role_without_its_confirmed_list_is_not_asserted(self):
         self.provision(roles=[role for role in self.catalog["roles"] if role != "startup-fail-vm"])
         (self.fleet / "startup-fail-vm.kubeconfig").write_text("apiVersion: v1\nkind: Config\n")
@@ -3443,6 +3477,7 @@ class ReportTest(_Harness):
                 "health-check-shadowed": "converged",
                 "health-check-shadowed-partial": "converged",
                 "declared-mtu-peering": "converged",
+                "psc-rejected-endpoint": "converged",
                 "unaccepted-gateway-class": "converged",
             },
         )

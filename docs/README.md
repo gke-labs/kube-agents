@@ -148,18 +148,22 @@ CI enforcement: `make docs-check` runs the same checks as
   operator's Go source, and `helm` for the install footprint, which
   `scripts/install_footprint.py` renders from the chart.
 - `docs-check-links` — `scripts/check_docs_links.py` and
-  `scripts/check_okf_knowledge.py`; relative links must
-  resolve to **git-tracked** targets; a `#fragment` on a relative link, a
-  same-page link or a site route whose target is a tracked Markdown file must
-  name a heading there (slugged as GitHub and Starlight slug it) or an explicit
-  `id` or `<a name>`; a site page named by its route or linked from another
-  site page is read as Starlight serves it (`_top` present, a slug's trailing
-  hyphen trimmed), by a relative path from any other document as GitHub
+  `scripts/check_okf_knowledge.py`; relative links, site-absolute routes
+  (`/kube-agents/...`), and published site URLs
+  (`https://gke-labs.github.io/kube-agents/...`) must resolve to **git-tracked**
+  targets (pages under `docs/site/src/content/docs/`, static assets under
+  `docs/site/public/`, or redirects declared in `docs/site/astro.config.mjs`); a
+  `#fragment` on a relative link, a same-page link, a site route, or a published
+  site URL whose target is a tracked Markdown file must name a heading there
+  (slugged as GitHub and Starlight slug it) or an explicit `id` or `<a name>`; a
+  site page named by its route, by its published site URL, or linked from
+  another site page is read as Starlight serves it (`_top` present, a slug's
+  trailing hyphen trimmed), by a relative path from any other document as GitHub
   renders it; a break that has to be staged goes in the script's second
   allowlist, which only shrinks the same way and starts empty; and a
-  `docs/designs/…` or `docs/architecture/…` path
-  cited from a code or configuration file (Python, Go, shell, Dockerfiles,
-  YAML, Terraform, TypeScript) must be one too. The
+  `docs/designs/…` or `docs/architecture/…` path or published site URL cited
+  from a code or configuration file (Python, Go, shell, Dockerfiles, YAML,
+  Terraform, TypeScript) must resolve too. The
   same script holds the **reachability rule**: every tracked `.md`/`.mdx`
   outside a root-level dot-directory, the skill overlays' `append.md` fragments aside, must be reachable from where a reader
   starts. The starting points are files at the repository root, any
@@ -170,8 +174,8 @@ CI enforcement: `make docs-check` runs the same checks as
   names by glob — the agents' personas, SOPs, skills and skill references, the upstream skill copies under `third_party/google-skills/`, the
   onboarding templates and the GitOps template's per-directory documents — and
   every design document a code file cites. From there reach follows
-  relative links, site routes and repository blob URLs (the generated skill
-  catalogue's form), written as a Markdown link, a reference-style definition,
+  relative links, site routes, published site URLs and repository blob URLs
+  (the generated skill catalogue's form), written as a Markdown link, a reference-style definition,
   an autolink or an `href` attribute (the site's hub pages link by
   `<LinkCard href=...>`). A document linked only from documents no reader reaches
   is reported like one linked from nowhere. The documents that were
@@ -426,7 +430,7 @@ identifier appears, add its source here.
 | Presubmit-gate health rules (windows, thresholds, hysteresis), the Chat posting variables and the digest hour; the nightly bug filer's streaks, labels and `NIGHTLY_BUGS_LIVE` switch; the coverage-gap filer's issue and digest lines; the digest's nightly section and its `CI_HEALTH_CHAT_MENTIONS` map; the weekly health email's thresholds and its weekly Chat post's hour and state object; the weekly presubmit full-run report's filenames and bucket keys | `scripts/eval_dashboard/health.py`, `scripts/eval_dashboard/post_health.py`, `scripts/eval_dashboard/periodics.py`, `scripts/eval_dashboard/nightly_bugs.py`, `scripts/eval_dashboard/nightly_infra.py`, `scripts/eval_dashboard/nightly_digest.py`, `scripts/eval_dashboard/nightly_latency.py`, `scripts/eval_dashboard/nightly_tone.py`, `scripts/eval_dashboard/coverage_gaps.py`, `scripts/eval_dashboard/weekly_email.py`, `scripts/eval_dashboard/weekly_chat.py`, `scripts/eval_dashboard/weekly_presubmit.py` and `.github/workflows/ci-health.yml` |
 | The eval dashboard's roster-page contract (the `demoted YYYY-MM-DD` phrase inside a `- **case-name** —` hold-out bullet), its page files and its URL parameter vocabularies | `ROSTER_ENTRY_RE` / `DEMOTED_RE` and `PAGES` in `scripts/eval_dashboard/render.py`; `linkState()` in `scripts/eval_dashboard/template/pages.js` |
 | Testing-domain slugs a bench case may claim | `docs/designs/domains.yaml` |
-| Seeded-fleet fixture role names and the cluster slot each lives on (or null for the project-scoped roles: `startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`, `declared-mtu-peering`, `declared-orphan-snapshot` and `orphan-snapshot`) | `bench/tf/fleet/fixtures.json` |
+| Seeded-fleet fixture role names and the cluster slot each lives on (or null for the project-scoped roles: `startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`, `declared-mtu-peering`, `psc-rejected-endpoint`, `declared-orphan-snapshot` and `orphan-snapshot`) | `bench/tf/fleet/fixtures.json` |
 | Day-N availability gate per fixture, and the project-scoped fixtures that sit on no cluster | `docs/designs/fleet-fixtures.yaml`, which overlays `fixtures.json` and may not rename a role |
 | Credential-proxy refusal rule ids, refused flags, forced git config | `agents/platform/scripts/credential_proxy.py`; the `gcp.api.*` relay rule ids and the relayed-read table in `agents/platform/scripts/api_policy.py`; the `gcp.watcher.*`, `kubernetes.watcher.*` and `gcp.pubsub.*` rule ids in `agents/platform/scripts/watcher_policy.py`; the `caller.scope-*` rule ids and the scope role's refused flags in `agents/platform/scripts/scope_policy.py`; the `caller.task-target` and `caller.profile-log-read` rule ids in `agents/platform/scripts/task_confinement.py`; the `scope.excluded-cluster`, `scope.exclude-unreadable`, `scope.held-cluster` and `scope.hold-unreadable` rule ids in `agents/platform/scripts/scope_exclude.py` (mirrored by the `Reason*` constants in `k8s-api-proxy/pkg/k8sapiproxy/exclude.go` and `hold.go`) |
 | Cloud Billing Catalog comparative SKU list-price helper: supported VM families, 730 hours/month conversion, Compute Engine and Kubernetes Engine service IDs, pricing source labels, regional multipliers, and reference SKU table | `SUPPORTED_VM_FAMILIES`, `DEFAULT_HOURS_PER_MONTH`, `COMPUTE_ENGINE_SERVICE_ID`, `KUBERNETES_ENGINE_SERVICE_ID`, `PRICING_SOURCE_*`, `REGION_MULTIPLIERS`, and `REFERENCE_US_CENTRAL1_SKUS` in `agents/platform/scripts/cloud_billing_pricing.py` |

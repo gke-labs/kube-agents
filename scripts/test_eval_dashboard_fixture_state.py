@@ -423,6 +423,12 @@ def healthy_world(*projects):
         # The reservation that missing-reservation-pool names is not there: that is
         # the fixture. The reader can list the collection (roles/compute.viewer).
         "reservations": [],
+        # The rejected Private Service Connect endpoint and its producer's
+        # load balancer rule, which does not match the endpoint's prefix.
+        "forwarding-rules": [
+            {"name": "psc-producer-seeded", "loadBalancingScheme": "INTERNAL"},
+            {"name": "psc-reject-ep-seeded", "loadBalancingScheme": "", "pscConnectionStatus": "REJECTED"},
+        ],
     }
     return {
         "clusters": {project: fleet for project in projects},
@@ -901,7 +907,7 @@ class NotChecked(ScanHarness):
         states = self.states(doc)
         # The project-scoped roles are read with gcloud compute, not through a
         # cluster, so a refused cluster list leaves them readable.
-        project_roles = {"startup-fail-vm", "rotated-console-vm", "world-open-ingress", "health-check-shadowed", "health-check-shadowed-partial", "declared-mtu-peering", "declared-orphan-snapshot", "orphan-snapshot"}
+        project_roles = {"startup-fail-vm", "rotated-console-vm", "world-open-ingress", "health-check-shadowed", "health-check-shadowed-partial", "declared-mtu-peering", "psc-rejected-endpoint", "declared-orphan-snapshot", "orphan-snapshot"}
         self.assertEqual({s for r, s in states.items() if r not in project_roles}, {"not_checked"})
         self.assertEqual({states[r] for r in project_roles}, {"healthy"})
         detail = doc["projects"][PROJECT]["roles"]["crashloop-workload"]["detail"]
