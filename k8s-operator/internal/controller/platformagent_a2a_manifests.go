@@ -8015,7 +8015,7 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 					TopologySpreadConstraints: a2aGatewayTopologySpread(agent),
 					SecurityContext: &corev1.PodSecurityContext{
 						RunAsNonRoot:   ptr.To(true),
-						RunAsUser:      ptr.To(int64(1000)),
+						RunAsUser:      ptr.To(int64(a2aGatewayUID)),
 						SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 					},
 					Containers: []corev1.Container{{
@@ -8064,6 +8064,9 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	}
 	withA2ATiersFile(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	withA2AProfileNamesFile(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
+	// The session-signing seed (platformagent_a2a_sessionsigningkey.go),
+	// mounted for the gateway alone; nothing in the gateway reads it yet.
+	withA2ASessionSigningSeed(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	return dep
 }
 
@@ -8403,6 +8406,10 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	taskSigningKey, err := r.ensureA2ATaskSigningKeySecret(ctx, agent)
 	if err != nil {
 		return state, fmt.Errorf("failed to ensure the A2A task-signing key: %w", err)
+	}
+	// Before the gateway, which mounts its seed and can't start without it.
+	if _, err := r.ensureA2ASessionSigningKeySecret(ctx, agent); err != nil {
+		return state, fmt.Errorf("failed to ensure the A2A session-signing key: %w", err)
 	}
 
 	// Before the config and every client: the server mounts the serving pair
