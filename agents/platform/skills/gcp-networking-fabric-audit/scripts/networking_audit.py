@@ -2979,14 +2979,17 @@ def apply_fleet_firewall_reads(
                 ),
                 carriers, started,
             )
-            cluster_commands = [shlex.join(subnet_commands(other)["clusters"]) for other in
-                                sorted(view["clusters"], key=lambda other: (other != project, other))]
-            instances_commands = [reads["instances_command"]] + [
+            # The project's own reads first, so a clip on a large fleet cuts
+            # other projects' reads rather than its own instances read.
+            own_clusters = [shlex.join(subnet_commands(project)["clusters"])] if project in view["clusters"] else []
+            other_clusters = [shlex.join(subnet_commands(other)["clusters"])
+                              for other in sorted(view["clusters"]) if other != project]
+            other_instances = [
                 FIREWALL_READS[other]["instances_command"] for other in sorted(FIREWALL_READS) if other != project
             ]
             orphan_command = joined_command(
                 [part for part in (reads["firewalls_command"], reads.get("xpn_command")) if part]
-                + cluster_commands + instances_commands
+                + own_clusters + [reads["instances_command"]] + other_clusters + other_instances
             )
             orphan_hits = [dict(hit, command=orphan_command) for hit in orphan_hits]
         hits, undecided = world_open_ingress(
