@@ -810,7 +810,7 @@ def classify_changes(changes: list[FileChange]) -> ClassificationResult:
         if (_MODE_SYMLINK in modes or _MODE_GITLINK in modes) and b_raw is None and a_raw is None:
             continue
         _, ext = posixpath.splitext(norm_path.lower())
-        if ext in _MANIFEST_EXTENSIONS:
+        if fc.rendered or ext in _MANIFEST_EXTENSIONS:
             blob_sz = len(b_raw or b"") + len(a_raw or b"")
             candidate_parse_indices.append((blob_sz, idx))
 
@@ -827,7 +827,7 @@ def classify_changes(changes: list[FileChange]) -> ClassificationResult:
         fc, norm_path, _, _ = norm_entries[idx]
         b_raw = fc.before if fc.before_mode not in (_MODE_SYMLINK, _MODE_GITLINK) else None
         a_raw = fc.after if fc.after_mode not in (_MODE_SYMLINK, _MODE_GITLINK) else None
-        is_json = norm_path.lower().endswith(".json")
+        is_json = (not fc.rendered) and norm_path.lower().endswith(".json")
         b_out = parse_manifest_bytes(b_raw, is_json=is_json)
         a_out = parse_manifest_bytes(a_raw, is_json=is_json)
         parsed_cache[idx] = (b_out, a_out)
@@ -854,7 +854,8 @@ def classify_changes(changes: list[FileChange]) -> ClassificationResult:
                     if isinstance(lbls, dict):
                         c_map[res.ref.name] = _merge_ns_labels_monotonic(c_map.get(res.ref.name, {}), lbls)
 
-        if not _is_unrendered_package_path(norm_path):
+        fc_cached = norm_entries[idx][0]
+        if fc_cached.rendered or not _is_unrendered_package_path(norm_path):
             scope = _sync_scope_key(norm_path)
             seen_b_in_file: set[tuple[str, str, str, str]] = set()
             for res in b_out.resources:
@@ -872,13 +873,20 @@ def classify_changes(changes: list[FileChange]) -> ClassificationResult:
     cross_file_dup_peers: dict[int, set[str]] = {}
     for owners in (*before_scope_owners.values(), *after_scope_owners.values()):
         if len(owners) > 1:
-            paths_involved = [norm_entries[i][1] for i in owners]
             for i in owners:
-                own_path = norm_entries[i][1]
-                peers = cross_file_dup_peers.setdefault(i, set())
-                for p in paths_involved:
-                    if p != own_path:
-                        peers.add(p)
+                fc_i, own_path, _, _ = norm_entries[i]
+                dir_i = posixpath.dirname(own_path)
+                for j in owners:
+                    if i == j:
+                        continue
+                    fc_j, peer_path, _, _ = norm_entries[j]
+                    if peer_path == own_path:
+                        continue
+                    # Suppress duplicate-identity collisions only between sibling overlay
+                    # fan-out renders produced from the same chart directory.
+                    if fc_i.rendered and fc_j.rendered and dir_i == posixpath.dirname(peer_path):
+                        continue
+                    cross_file_dup_peers.setdefault(i, set()).add(peer_path)
 
     # Pass 2: evaluate every file cleanly
     overall_risk = RISK_LOW
@@ -1270,7 +1278,7 @@ def classify_changes(changes: list[FileChange]) -> ClassificationResult:
             continue
 
         # 2f. Non-YAML/JSON unrendered Helm / Kustomize / template files -> `unknown`
-        is_unrendered_pkg = _is_unrendered_package_path(norm_path)
+        is_unrendered_pkg = (not fc.rendered) and _is_unrendered_package_path(norm_path)
         if is_unrendered_pkg and idx not in parsed_cache:
             any_effective = True
             all_supported = False
@@ -1324,7 +1332,7 @@ def classify_changes(changes: list[FileChange]) -> ClassificationResult:
 
         # 2g. Pure non-executable, non-agent documentation outside sync trees -> `low`
         # (Still scanned for leaked credentials so private keys/PATs in README.md are CRITICAL!)
-        if _is_pure_doc_path(norm_path) and fc.after_mode != _MODE_EXEC and not has_dup_file_entry:
+        if (not fc.rendered) and _is_pure_doc_path(norm_path) and fc.after_mode != _MODE_EXEC and not has_dup_file_entry:
             sec_reasons = _scan_raw_blob_secrets(fc.after, norm_path, is_binary=fc.is_binary)
             if sec_reasons:
                 any_effective = True

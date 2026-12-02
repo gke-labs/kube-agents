@@ -4361,6 +4361,7 @@ class VcsBroker:
                 diff_base = mb.stdout.strip()
                 diff_head = head_sha
 
+            referenced_paths: set[str] = set()
             verdict, changed_paths = risk_classifier.classify_git_range(
                 bare,
                 diff_base,
@@ -4368,13 +4369,18 @@ class VcsBroker:
                 git=bare_git,
                 scratch_dir=root,
                 disable_gitattributes=True,
+                out_referenced_paths=referenced_paths,
             )
 
-            # For open PRs, check if target branch advanced on any of the same paths.
-            # Scope diff-tree to changed_paths in chunks and fail closed on error/truncation.
-            if state == OPEN_PROPOSAL_STATE and target_tip and target_tip != diff_base and changed_paths:
-                for start in range(0, len(changed_paths), 200):
-                    chunk = changed_paths[start : start + 200]
+            # For open PRs, check if target branch advanced on any of the same paths
+            # (including chart directories/files referenced by rendered Helm charts).
+            # Scope diff-tree to staleness_paths in chunks and fail closed on error/truncation.
+            full_tree_staleness = "" in referenced_paths or "." in referenced_paths
+            staleness_paths = sorted((set(changed_paths) | referenced_paths) - {"", "."})
+            if state == OPEN_PROPOSAL_STATE and target_tip and target_tip != diff_base and (
+                full_tree_staleness or staleness_paths
+            ):
+                if full_tree_staleness:
                     adv = bare_git(
                         bare,
                         "--literal-pathspecs",
@@ -4385,13 +4391,11 @@ class VcsBroker:
                         diff_base,
                         target_tip,
                         "--",
-                        *chunk,
                         check=False,
                     )
                     if adv.returncode != 0 or getattr(adv, "truncated", False):
                         stale_base = True
-                        break
-                    if adv.stdout:
+                    elif adv.stdout:
                         raw_adv = (
                             adv.stdout
                             if isinstance(adv.stdout, bytes)
@@ -4399,7 +4403,71 @@ class VcsBroker:
                         )
                         if any(p for p in raw_adv.split(b"\x00") if p):
                             stale_base = True
+                else:
+                    for start in range(0, len(staleness_paths), 200):
+                        chunk = staleness_paths[start : start + 200]
+                        adv = bare_git(
+                            bare,
+                            "--literal-pathspecs",
+                            "diff-tree",
+                            "-r",
+                            "--name-only",
+                            "-z",
+                            diff_base,
+                            target_tip,
+                            "--",
+                            *chunk,
+                            check=False,
+                        )
+                        if adv.returncode != 0 or getattr(adv, "truncated", False):
+                            stale_base = True
                             break
+                        if adv.stdout:
+                            raw_adv = (
+                                adv.stdout
+                                if isinstance(adv.stdout, bytes)
+                                else adv.stdout.encode("utf-8", errors="replace")
+                            )
+                            if any(p for p in raw_adv.split(b"\x00") if p):
+                                stale_base = True
+                                break
+                if not stale_base and referenced_paths:
+                    adv_all = bare_git(
+                        bare,
+                        "--literal-pathspecs",
+                        "diff-tree",
+                        "-r",
+                        "--name-only",
+                        "-z",
+                        diff_base,
+                        target_tip,
+                        "--",
+                        check=False,
+                    )
+                    if adv_all.returncode != 0 or getattr(adv_all, "truncated", False):
+                        stale_base = True
+                    elif adv_all.stdout:
+                        raw_all = (
+                            adv_all.stdout
+                            if isinstance(adv_all.stdout, bytes)
+                            else adv_all.stdout.encode("utf-8", errors="replace")
+                        )
+                        target_paths: list[str] = []
+                        decode_failed = False
+                        for tok in raw_all.split(b"\x00"):
+                            if not tok:
+                                continue
+                            try:
+                                target_paths.append(tok.decode("utf-8", errors="strict"))
+                            except UnicodeDecodeError:
+                                decode_failed = True
+                                break
+                        from risk_classifier import helm as _risk_helm
+
+                        if decode_failed or _risk_helm.target_advances_external_consumer(
+                            bare_git, bare, target_tip, target_paths, root
+                        ):
+                            stale_base = True
 
             if out_context is not None:
                 out_context["diff_base"] = diff_base
