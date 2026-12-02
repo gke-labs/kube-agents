@@ -115,7 +115,8 @@ func withoutProxyEnv(env []corev1.EnvVar) []corev1.EnvVar {
 // same checks spec.networkPolicy.additionalEgress gets (toEgressRulesOf), or
 // nil when no proxy is configured. It is added to the egress policy of each
 // pod that is given the proxy variables and has one: the A2A gateway, the
-// Teams inbound receiver and LiteLLM. The broker's policy limits no egress.
+// Teams inbound receiver and LiteLLM. The policies of the broker and
+// kube-proxy limit no egress.
 func proxyEgressRules(log logr.Logger, agent *agentv1alpha1.PlatformAgent) []networkingv1.NetworkPolicyEgressRule {
 	if !proxyConfigured(agent) {
 		return nil

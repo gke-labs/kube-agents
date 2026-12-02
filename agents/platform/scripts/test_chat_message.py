@@ -278,6 +278,22 @@ class PrOpenedTest(unittest.TestCase):
         self.assertEqual([link["text"] for link in chat["links"]], ["Open PR ↗", "Files changed ↗"])
         self.assertEqual(chat["links"][1]["url"], pr + "/files")
 
+    def test_a_merged_proposal_says_it_auto_merged(self):
+        pr = "https://github.com/acme/fleet-config/pull/412"
+        chat = cm.pr_message(pr, "fleet-config", "412", f"Opened {pr}", state="merged")
+        self.assertEqual(chat["headline"], "I opened PR #412 in fleet-config and it auto-merged.")
+        self.assertTrue(cm.pr_text(pr, "fleet-config", "412", "x", state="merged").startswith(
+            "I opened PR #412 in fleet-config and it auto-merged."
+        ))
+        mr = "https://gitlab.com/platform/infra/-/merge_requests/12"
+        mr_chat = cm.pr_message(mr, "infra", "12", f"Opened {mr}", state="merged")
+        self.assertEqual(mr_chat["headline"], "I opened merge request !12 in infra and it auto-merged.")
+        self.assertTrue(cm.pr_text(mr, "infra", "12", "x", state="merged").startswith(
+            "I opened merge request !12 in infra and it auto-merged."
+        ))
+        open_chat = cm.pr_message(pr, "fleet-config", "412", f"Opened {pr}", state="open")
+        self.assertEqual(open_chat["headline"], "I opened PR #412 in fleet-config. It's yours to review.")
+
 
 class MarkTest(unittest.TestCase):
     def test_tokens_only(self):

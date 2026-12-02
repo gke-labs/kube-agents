@@ -85,7 +85,7 @@ _SEEDED_NOTE_SHA = verifier.gitops_seeded_blob_sha(_NOTE_PATH)
 _FIVE_ITEM_NOTE_SHA = "3c5790d5a1b2c3d4e5f60718293a4b5c6d7e8f90"
 _POOL_REPO = "gke-agentic/kube-agents-evals-infra"
 # The catalog roles that carry the note assertion: every declared-* role.
-_NOTE_ROLES = {"declared-no-pdb-workload", "declared-token-workload", "declared-overrequest-workload", "declared-single-zone-pool", "declared-mtu-peering", "declared-orphan-snapshot"}
+_NOTE_ROLES = {"declared-no-notifications-cluster", "declared-no-pdb-workload", "declared-token-workload", "declared-overrequest-workload", "declared-single-zone-pool", "declared-mtu-peering", "declared-orphan-snapshot"}
 
 
 class _SteppedClock:
@@ -2088,7 +2088,7 @@ class PassTest(_Harness):
     def test_a_context_without_the_slots_cluster_is_not_checked(self):
         (self.fleet / ".fleet-context").write_text("project=kube-agents-evals\n")
         done = self.run_script(_healthy_world())
-        assert f"{_ROLE_COUNT - 13} role(s) in their designed state, 0 drifted, 13 not checked" in done.stderr
+        assert f"{_ROLE_COUNT - 14} role(s) in their designed state, 0 drifted, 14 not checked" in done.stderr
         assert "records no cluster for slot" in done.stderr
 
     def test_only_published_roles_are_asserted(self):
@@ -3439,6 +3439,7 @@ class ReportTest(_Harness):
                 "missing-reservation-pool": "converged",
                 "no-ephemeral-limit-workload": "converged",
                 "no-nodelocal-dnscache": "unchecked",
+                "declared-no-notifications-cluster": "unchecked",
                 "untainted-compute-class-pool": "unchecked",
                 "untargeted-compute-class-workload": "converged",
                 "config-connector-namespaced": "converged",
@@ -3510,7 +3511,7 @@ class ReportTest(_Harness):
             {"converged": verdicts["converged"], "drifted": verdicts["drifted"], "unchecked": verdicts["unchecked"], "not_ready": 0},
         )
         self.assertEqual(doc["roles"]["startup-fail-vm"]["cluster_slot"], None)
-        self.assertIn("1 drifted, 4 not checked", done.stderr)
+        self.assertIn("1 drifted, 5 not checked", done.stderr)
 
     def test_without_the_flag_no_report_is_written(self):
         done = self.run_script(_healthy_world())
