@@ -15,20 +15,24 @@ include_holds).
     any excluded cluster has that name in that project.
   - `logging read [FILTER]` gets a clause ANDed onto its filter that drops every
     excluded cluster's entries (scope_exclude.Exclusions.
-    log_exclusion_clause, one regex term on the cluster name, since Cloud
+    log_exclusion_clause, one regex term on the cluster name and two on its
+    nodes' names (below), since Cloud
     Logging refuses a filter with too many AND/OR terms), so the result can't
-    include them whatever the filter says. A node's own entries (its serial
-    console ports and its guest agent's logs, resource type gce_instance)
-    carry no cluster name, so the clause also drops them by the node's
-    instance name (scope_exclude._node_name_regex). The filter isn't parsed for cluster names, which would be a
+    include them whatever the filter says. A node's own entries (resource type
+    gce_instance) carry no cluster name, so the clause also drops a serial
+    console entry by the node's instance name label, and an audit entry by the
+    node's name in its resource name (scope_exclude._log_clause). An entry
+    that names the node by instance id alone stays in. The filter isn't parsed for cluster names, which would be a
     denylist on free text. A filter the clause can't be appended to safely
     (an open string, a single quote, a `--` comment or unbalanced parentheses,
     any of which could swallow the clause) is refused while anything is
     excluded.
 
-  - `compute instances get-serial-port-output NAME` is refused when NAME is
-    an excluded cluster's node by its instance name: the port's text is the
-    node's serial console log.
+  - `compute instances get-serial-port-output NAME` is refused when NAME, or
+    the last segment of an instance URL or resource name, is named as an
+    excluded cluster's node: the port's text is the node's serial console log.
+    A NAME the broker can't read as an instance name is refused while anything
+    is excluded, and every serial port read while the scope file can't be read.
 
   - `container clusters list` and `container operations list`, for the callers
     credential_proxy.LISTING_FILTERED_ROLES names (sessions and profile tasks),
@@ -406,7 +410,7 @@ def without_namespace_logs(argv: list[str], namespaces: frozenset[str] | None) -
 
 def check_cluster_reads(argv: list[str], exclusions: scope_exclude.Exclusions) -> None:
     """Raise scope_exclude.ExcludedCluster when a describe or node-pool read names
-    an excluded cluster, names it in a spelling the broker can't read while any
+    an excluded cluster, a serial port read names one's node, names it in a spelling the broker can't read while any
     is excluded, or leaves it to gcloud's default while any is.
 
     Called after task confinement and the policy gates, on the argv that will
@@ -427,9 +431,16 @@ def check_cluster_reads(argv: list[str], exclusions: scope_exclude.Exclusions) -
     if words[:len(SERIAL_PORT_READ)] == SERIAL_PORT_READ:
         instances = words[len(SERIAL_PORT_READ):]
         pattern = exclusions.node_name_pattern()
-        if instances and pattern is not None and re.match(pattern, instances[0]):
+        if not instances or pattern is None:
+            return
+        # gcloud also takes the instance's URL or relative resource name; its
+        # last segment is the name.
+        name = instances[0].rstrip(_RESOURCE_SEPARATOR).rsplit(_RESOURCE_SEPARATOR, 1)[-1]
+        if not scope_exclude.NAME_PART.fullmatch(name):
+            raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, UNREADABLE_COMMAND)
+        if re.match(pattern, name):
             raise scope_exclude.ExcludedCluster(
-                scope_exclude.RULE_EXCLUDED_CLUSTER, EXCLUDED_NODE_SERIAL_PORT.format(name=instances[0])
+                scope_exclude.RULE_EXCLUDED_CLUSTER, EXCLUDED_NODE_SERIAL_PORT.format(name=name)
             )
         return
     if words[:len(CLUSTERS_DESCRIBE)] == CLUSTERS_DESCRIBE:

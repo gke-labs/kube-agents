@@ -36,6 +36,7 @@ NUMBERED = {"projectId": "123456789012", "location": "europe-west1", "clusterNam
 EXCLUDED_CLAUSE = (
     'NOT resource.labels.cluster_name=~"^(scratch)$"'
     ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(scratch-)"'
+    ' AND NOT protoPayload.resourceName=~"/gk[e3]-(scratch-)"'
 )
 
 
@@ -330,15 +331,37 @@ class MetadataScopeTest(unittest.TestCase):
         self.assertEqual(
             out[3],
             '(\nseverity>=ERROR\n) AND NOT resource.labels.cluster_name=~"^(legacy|scratch)$"'
-            ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(legacy-|scratch-)"',
+            ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(legacy-|scratch-)"'
+            ' AND NOT protoPayload.resourceName=~"/gk[e3]-(legacy-|scratch-)"',
         )
 
-    def test_many_exclusions_still_make_two_terms(self):
+    def test_many_exclusions_still_make_three_terms(self):
         many = [{"projectId": PROJECT, "location": "us-central1", "clusterName": f"c{i}"} for i in range(40)]
         clause = self.exclusions(*many).log_exclusion_clause()
         self.assertNotIn(" OR ", clause)
-        self.assertEqual(clause.count(" AND "), 1)
-        self.assertEqual(clause.count("=~"), 2)
+        self.assertEqual(clause.count(" AND "), 2)
+        self.assertEqual(clause.count("=~"), 3)
+
+    def test_the_clause_leaves_out_audit_entries_about_an_excluded_clusters_node(self):
+        """An audit entry about a node (an insert, a disk attach) names it in its
+        resource name, not in the instance name label."""
+        clause = self.exclusions(EXCLUDED).log_exclusion_clause()
+        term = clause.split(" AND ")[-1]
+        self.assertTrue(term.startswith("NOT protoPayload.resourceName=~"), term)
+        regex = term.split("=~", 1)[1].strip('"')
+        for resource in (
+            "projects/payments-staging/zones/us-central1-a/instances/gke-scratch-default-pool-87211b12-yw3r",
+            "projects/payments-staging/zones/us-central1-a/disks/gk3-scratch-pool-1-362a4fd7-6qhq",
+        ):
+            with self.subTest(resource=resource):
+                self.assertRegex(resource, regex)
+        self.assertNotRegex("projects/payments-staging/zones/us-central1-a/instances/gke-other-default-pool-87211b12-yw3r", regex)
+
+    def test_a_short_name_also_matches_a_cluster_that_starts_with_it_and_a_hyphen(self):
+        """A node name can't tell cluster scratch with pool dev-pool from cluster
+        scratch-dev with pool pool: more than the exclusion, never less."""
+        pattern = self.exclusions(EXCLUDED).node_name_pattern()
+        self.assertRegex("gke-scratch-dev-default-pool-87211b12-yw3r", pattern)
 
     def test_the_clause_leaves_out_the_serial_console_of_an_excluded_clusters_nodes(self):
         """A node's serial console entry (resource type gce_instance) carries no
@@ -384,6 +407,25 @@ class MetadataScopeTest(unittest.TestCase):
                 with self.assertRaises(ExcludedCluster) as caught:
                     check_cluster_reads(argv, exclusions)
                 self.assertEqual(caught.exception.rule, RULE_EXCLUDED_CLUSTER)
+
+    def test_a_serial_port_read_by_url_or_resource_name_is_held_as_by_name(self):
+        exclusions = self.exclusions(EXCLUDED)
+        node = "gke-scratch-default-pool-87211b12-yw3r"
+        for spelling in (
+            f"https://www.googleapis.com/compute/v1/projects/{PROJECT}/zones/us-central1-a/instances/{node}",
+            f"projects/{PROJECT}/zones/us-central1-a/instances/{node}",
+        ):
+            with self.subTest(spelling=spelling):
+                with self.assertRaises(ExcludedCluster):
+                    check_cluster_reads(["gcloud", "compute", "instances", "get-serial-port-output", spelling], exclusions)
+        other = f"projects/{PROJECT}/zones/us-central1-a/instances/gke-other-default-pool-87211b12-yw3r"
+        check_cluster_reads(["gcloud", "compute", "instances", "get-serial-port-output", other], exclusions)
+
+    def test_a_serial_port_read_of_an_unreadable_name_is_refused_while_anything_is_excluded(self):
+        argv = ["gcloud", "compute", "instances", "get-serial-port-output", "projects/p/zones/z/instances/Bad_Name"]
+        with self.assertRaises(ExcludedCluster):
+            check_cluster_reads(argv, self.exclusions(EXCLUDED))
+        check_cluster_reads(argv, self.exclusions())
 
     def test_another_instances_serial_port_read_passes(self):
         argv = ["gcloud", "compute", "instances", "get-serial-port-output", "gke-other-default-pool-87211b12-yw3r", "--zone", "us-central1-a"]

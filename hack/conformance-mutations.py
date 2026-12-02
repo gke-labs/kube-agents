@@ -862,7 +862,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-exclusion-keeps-an-excluded-clusters-node-entries",
         "agents/platform/scripts/scope_exclude.py",
-        ('    return f"{cluster_term}{LOG_CLAUSE_AND}{node_term}"\n',
+        ('    return f"{cluster_term}{LOG_CLAUSE_AND}{node_term}{LOG_CLAUSE_AND}{audit_term}"\n',
          '    return cluster_term\n'),
         "test_A3_a_logging_read_leaves_out_an_excluded_clusters_node_entries",
         "keep the clause to the cluster label alone, the form it had before, so "
@@ -872,7 +872,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-serial-port-read-of-an-excluded-node",
         "agents/platform/scripts/cluster_metadata_scope.py",
-        ("        if instances and pattern is not None and re.match(pattern, instances[0]):\n",
+        ("        if re.match(pattern, name):\n",
          "        if False:\n"),
         "test_A3_a_serial_port_read_of_an_excluded_clusters_node_is_refused",
         "let the serial port read through, so the agent reads an excluded "
