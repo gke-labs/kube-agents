@@ -345,8 +345,9 @@ A2A surface, because a volume hands a second container far more than the `bridge
 principal's one password. `<agent>-a2a-nats-creds` and the `nats.conf` in
 `<agent>-a2a-nats-config` both carry `sys-password`, which is the `$SYS` account, and
 `<agent>-a2a-callout-keys` holds the issuer seed the auth callout signs with. The same
-refusal covers the other three Secrets the bus renders with a key in them:
-`<agent>-a2a-nats-tls`, `<agent>-a2a-nats-ca` and `<agent>-a2a-task-signing-key`. The
+refusal covers the other four Secrets the bus renders with a key in them:
+`<agent>-a2a-nats-tls`, `<agent>-a2a-nats-ca`, `<agent>-a2a-task-signing-key` and
+`<agent>-a2a-session-signing-key`. The
 agent's own credential is in none of them: under the callout the `agent` principal has
 no shared secret at all, and the `a2a-bus` audience projection is the only route to it
 as a credential. The seed is a way to mint one, which is the other reason that Secret is
@@ -863,7 +864,7 @@ terminal. No Hermes turn runs. Instead the bridge:
    still start; `pending` archives were still running when session-kv ran out of time;
    `failed` cards could not be archived; `truncated` means the conversation had more open
    cards than one stop takes. Each list is cut at 200 cards, which sets `listsCut` (the cards
-   themselves are as the counts say), and each title, cleaned and scrubbed as a step title's text is, at 200 runes, its "…" included. If the bus
+   themselves are as the counts say), and each title, cleaned and scrubbed as a step title's text is, at 200 runes, its "…" included. A `stop` control is a run of its own and knows none of the turn's seen values, so its titles get the scrubber's shape rules only; the cancel of a turn holding for its cards scrubs with that turn's seen values too. If the bus
    refuses the result with the part, it goes out as the text alone, so the gateway must expect
    a completed control with no cardStop part.
 
@@ -1041,7 +1042,7 @@ A step the record refuses to encode is skipped, with one log line per task. One 
 (the `activity-budget` marker counts calls). The relay ignores `steps`, as it ignores `activity`.
 
 Each of these also carries a `kube-agents.chat/v1` chat message where the payload spec's
-"Chat messages" section puts one (`chat.go`): a completed `result`'s last chunk holds the
+"Chat messages" section puts one (`chat.go`, the answer laid out by `a2a/lib/chatanswer`): a completed `result`'s last chunk holds the
 answer laid out (its first sentence as the headline, the rest as the detail), and is
 published without it if the bus refuses the chunk as too large; every heartbeat holds the
 prompt's kind of ask as `mark.ask`; and the terminal of a completed task that filed a kanban

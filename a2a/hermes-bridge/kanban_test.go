@@ -1348,3 +1348,68 @@ func TestAnOldUnsettledCardDoesNotHoldALaterTurn(t *testing.T) {
 		t.Fatalf("waitForKanbanCards = (%q, %v) after %s, want the turn's own answer at once", got, ok, time.Since(start))
 	}
 }
+
+// The wait loop's card steps get the run's full scrub: a settled card whose
+// title names a value the task has seen reaches the bus, step and progress
+// line alike, with the value redacted.
+func TestWaitForKanbanCards_ScrubsCardTitlesWithTheRunsSeenValues(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not on PATH; the kanban fixture needs it")
+	}
+	since := time.Now().Unix() - 10
+	db := filepath.Join(t.TempDir(), "kanban.db")
+	initScript := `
+import sqlite3, sys
+db, since, title = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+c = sqlite3.connect(db)
+c.executescript("""
+CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, status TEXT, assignee TEXT, creator_session_id TEXT,
+  result TEXT, last_failure_error TEXT, created_at REAL, updated_at REAL, parent_id TEXT);
+CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, summary TEXT, error TEXT, session_id TEXT, verdict TEXT, metadata TEXT);
+CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, kind TEXT, payload TEXT);
+""")
+c.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?)",
+  ("t_seen", title, "done", "cluster-diagnostics", "a2a-ctx-seen", "Card report: nodes ready.", "", since + 1, since + 1, None))
+c.commit()
+`
+	title := "Check nodes for " + seenValue
+	if out, err := exec.Command("python3", "-c", initScript, db, strconv.FormatInt(since, 10), title).CombinedOutput(); err != nil {
+		t.Fatalf("init db: %v\n%s", err, out)
+	}
+	t.Setenv(hermesKanbanDBEnv, db)
+
+	_, url := startServer(t)
+	stub := newAPIStub(t, nil)
+	b := startAPIBridge(t, url, stub, nil)
+
+	sessionID := "a2a-ctx-seen"
+	run := &taskRun{
+		origin: &lib.Envelope{TaskID: "task-seen", ContextID: "ctx-seen", CorrelationID: "corr-seen"},
+		state:  stateRunning,
+	}
+	act := newSessionActivityState(sessionID, false)
+	act.secrets.Add(seenValue)
+	act.cardsFiled.Store(true)
+	run.act.Store(act)
+
+	if _, ok := b.waitForKanbanCards(run, context.Background(), act, sessionID, since, 1, "Dispatched a node check."); !ok {
+		t.Fatal("waitForKanbanCards returned ok = false, want true")
+	}
+	events := replayEvents(t, url, "task-seen")
+	var sawStep bool
+	for _, env := range events {
+		raw, err := json.Marshal(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "t_seen") || strings.Contains(string(raw), "Check nodes") {
+			sawStep = true
+		}
+		if strings.Contains(string(raw), seenValue[:7]) {
+			t.Errorf("a published event carries the seen value: %s", raw)
+		}
+	}
+	if !sawStep {
+		t.Fatalf("no published event names the settled card; %d events", len(events))
+	}
+}

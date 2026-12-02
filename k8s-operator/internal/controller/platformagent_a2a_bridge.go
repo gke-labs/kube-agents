@@ -411,7 +411,7 @@ var a2aBridgeDroppedAgentEnv = map[string]bool{
 // buildA2ABridgeContainer renders the bridge from the finished agent
 // container. Called after every mount the agent container gets, so the copy is
 // of what the agent actually runs with; the bus token is then removed, since
-// the bridge never holds it.
+// the bridge never holds it, and the schedule destinations table is added.
 func buildA2ABridgeContainer(agent *agentv1alpha1.PlatformAgent, agentContainer corev1.Container) corev1.Container {
 	env := make([]corev1.EnvVar, 0, len(agentContainer.Env))
 	for _, e := range agentContainer.Env {
@@ -426,6 +426,11 @@ func buildA2ABridgeContainer(agent *agentv1alpha1.PlatformAgent, agentContainer 
 		if !a2aIsBusTokenMount(m) {
 			mounts = append(mounts, m)
 		}
+	}
+	// The schedule destinations table, the bridge's own mount: the agent
+	// container does not carry it (platformagent_schedule_destinations.go).
+	if scheduleDestinationsMounted(agent) {
+		mounts = append(mounts, scheduleDestinationsMount(agentScheduleDestinationsDir))
 	}
 
 	c := corev1.Container{

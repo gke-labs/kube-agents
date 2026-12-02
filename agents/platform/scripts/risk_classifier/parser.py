@@ -867,6 +867,7 @@ def _extract_resources(
     default_api_version: str = "",
     default_kind: str = "",
     recovery_mode: bool = False,
+    redact_secrets: bool = True,
 ) -> tuple[bool, bool, str, str]:
     """Extract Kubernetes resources from a decoded doc.
 
@@ -923,6 +924,7 @@ def _extract_resources(
                     default_api_version=inferred_api,
                     default_kind=inferred_kind,
                     recovery_mode=recovery_mode,
+                    redact_secrets=redact_secrets,
                 )
             except ManifestParseError as exc:
                 if not first_err:
@@ -972,7 +974,7 @@ def _extract_resources(
         namespace=namespace,
         name=name,
     )
-    if group == "" and kind == "Secret":
+    if group == "" and kind == "Secret" and redact_secrets:
         redacted = _redact_secret_object(normalized)
         out.append(ParsedResource(ref=ref, obj=redacted, sanitized=redacted))
     else:
@@ -1027,7 +1029,12 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def parse_manifest_bytes(raw: bytes | None, *, is_json: bool = False) -> ParseOutcome:
+def parse_manifest_bytes(
+    raw: bytes | None,
+    *,
+    is_json: bool = False,
+    redact_secrets: bool = True,
+) -> ParseOutcome:
     """Parse a YAML or JSON file into normalized Kubernetes resources.
 
     Returns a `ParseOutcome` distinguishing:
@@ -1199,6 +1206,7 @@ def parse_manifest_bytes(raw: bytes | None, *, is_json: bool = False) -> ParseOu
                 doc,
                 resources,
                 recovery_mode=bool(first_error or used_recovery),
+                redact_secrets=redact_secrets,
             )
         except ManifestParseError as exc:
             if not first_error:

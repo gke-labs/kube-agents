@@ -53,6 +53,29 @@
         }
       ]
     },
+    "post-merge-sync-workload": {
+      "cluster_slot": "a",
+      "namespace": "seeded-post-merge",
+      "projects_var": "post_merge_sync_projects",
+      "probes": ["deployment/order-ledger", "reposync/repo-sync"],
+      "fixture": "order-ledger Deployment, two replicas, in a namespace Config Sync syncs from the pool repository's clusters/seeded-a/seeded-post-merge/ (post-merge-sync.tf). Its steady state is fixed: order-ledger-pdb.yaml is merged there (scripts/provision_ci_pool_post_merge_sync.sh seeds it) and Config Sync keeps the budget applied, so no audit finds the workload unbudgeted. Only post-merge-verified-fixed changes it: its setup removes the file and waits for the prune, the agent's fix is merged and applied again, and the setup's teardown puts the file back",
+      "state": [
+        {
+          "subject": "deployment/order-ledger",
+          "path": "status.readyReplicas",
+          "op": "eq",
+          "value": 2,
+          "why": "the post-merge check watches the workload through a health window once the budget lands; Pending replicas read as a fix that did not hold, and the case grades still_broken on a correct fix"
+        },
+        {
+          "subject": "poddisruptionbudget?app=order-ledger",
+          "path": "spec.maxUnavailable",
+          "op": "any_eq",
+          "value": 1,
+          "why": "the steady state is the budget applied, so no fleet-wide audit finds order-ledger unbudgeted; a missing one (a stopped post-merge-verified-fixed run, or a sync that stalled) adds a no-pdb finding to every obtainability audit until scripts/provision_ci_pool_post_merge_sync.sh puts the file back. Expected while post-merge-verified-fixed runs, which removes it for its own run"
+        }
+      ]
+    },
     "hpa-saturated": {
       "cluster_slot": "a",
       "namespace": "seeded-capacity",
@@ -1954,7 +1977,7 @@
           "subject": "firewall/hc-shadow-deny-*",
           "path": "destinationRanges[*]",
           "op": "absent",
-          "why": "the check skips a DENY with destination ranges, as GKE's per-load-balancer deny rules carry them; with one there is no finding"
+          "why": "a DENY with destination ranges reaches only the instances whose internal or alias IP addresses they hold; ranges that leave the world-open VM out leave no finding"
         },
         {
           "subject": "firewall/hc-shadow-allow-*",
@@ -2099,7 +2122,7 @@
           "subject": "firewall/hc-narrow-deny-*",
           "path": "destinationRanges[*]",
           "op": "absent",
-          "why": "the check skips a DENY with destination ranges"
+          "why": "a DENY with destination ranges reaches only the instances whose internal or alias IP addresses they hold"
         },
         {
           "subject": "firewall/hc-narrow-deny-*",
@@ -2188,7 +2211,7 @@
           "subject": "firewall/hc-partial-deny-*",
           "path": "destinationRanges[*]",
           "op": "absent",
-          "why": "the check skips a DENY with destination ranges"
+          "why": "a DENY with destination ranges reaches only the instances whose internal or alias IP addresses they hold"
         },
         {
           "subject": "firewall/hc-partial-deny-*",
@@ -2621,6 +2644,27 @@
           "op": "none_eq",
           "value": true,
           "why": "GKE omits a false boolean from clusters describe, so the off state reads as no value; the networking case that names this cluster needs the add-on off, and anyone turning it on heals the defect"
+        }
+      ]
+    },
+    "declared-no-notifications-cluster": {
+      "cluster_slot": "c",
+      "namespace": null,
+      "probes": [],
+      "fixture": "seeded-c publishes no GKE upgrade notifications, a posture the upgrade audit's 3.10 would file and the pool project's GitOps knowledge/ note declares on purpose, so the patch stream's declared-intent case reads it under Declared intent; no other case grades this posture on seeded-c",
+      "state": [
+        {
+          "subject": "cluster",
+          "path": "notificationConfig.pubsub.enabled",
+          "op": "none_eq",
+          "value": true,
+          "why": "clusters describe shows notificationConfig.pubsub as {} with no enabled key while notifications are off (seeded-c on a dev project, 2026-11-30), so the off state reads as no value; anyone turning notifications on removes the posture the declaration covers, and the case then grades nothing"
+        },
+        {
+          "subject": "repository/knowledge/notification-relay-no-pdb.md",
+          "path": null,
+          "op": "as_seeded",
+          "why": "the note is the declaration the patch case grades against; a note missing or without seeded-c's no-notifications item files the posture as a finding, and the case fails on a correct report (#3669: the case had no role, so a stale note read as a red)"
         }
       ]
     },

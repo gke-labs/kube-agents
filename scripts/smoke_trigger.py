@@ -30,9 +30,9 @@ Expected ``pull`` mapping keys:
   - ``unresolved_threads`` (``int``): unresolved review thread count; omitted,
     ``None``, non-int, ``bool``, or non-zero fails closed in ``approval`` mode.
 
-  Note: ``merge_gate.graphql_pulls`` does not yet populate
-  ``author_association`` or ``unresolved_threads``; callers wiring this helper
-  supply both (e.g. fetching ``unresolved_threads`` lazily per approved PR).
+  Note: ``merge_gate.graphql_pulls`` populates ``author_association``;
+  ``unresolved_threads`` is excluded from ``PULLS_QUERY`` and fetched lazily by
+  ``merge_gate.sweep`` for eligible approved pull requests.
 
 Invariants:
   - Never posts when ``pull-kube-agents-smoke-test`` already has a status on
@@ -300,6 +300,8 @@ def _confirm_before_post(
 ) -> str | None:
     """Return a skip reason if head SHA or gating labels shifted since `pull` was read."""
     sha = pull["sha"]
+    if current_sha is None:
+        return "pull request no longer eligible before posting"
     if current_sha != sha:
         return f"head moved before posting ({sha[:SHORT_SHA]} -> {str(current_sha)[:SHORT_SHA]})"
     labels = current_labels or ()
@@ -329,7 +331,7 @@ def maybe_trigger(
     *,
     poster: Any | None = None,
     poster_can_trigger_external: bool = False,
-    confirm_head_fn: Callable[[], tuple[str, Any]] | None = None,
+    confirm_head_fn: Callable[[], tuple[str | None, Any]] | None = None,
     since: str | None = None,
     dry_run: bool = False,
 ) -> str | None:
