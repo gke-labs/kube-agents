@@ -374,6 +374,8 @@ readonly REPLAY_PROXY_FROM_BASE_DEFAULT="false"
 # Cloud Build upload carries them (cloudbuild-ci.yaml's replay-shadow-proxy
 # step builds from it), and every path hack/replay-proxy/Dockerfile copies.
 readonly REPLAY_PROXY_BASE_CONTEXT_DIR=".replay-proxy-base"
+# What the deploy log names when the base normalizer's version cannot be read.
+readonly REPLAY_PROXY_BASE_VERSION_UNREADABLE="unreadable"
 readonly REPLAY_PROXY_DOCKERFILE="hack/replay-proxy/Dockerfile"
 readonly REPLAY_PROXY_BASE_PATHS=(hack/replay-proxy agents/chat/defaults/plugins/common/redactor.py agents/platform/scripts/worker_transcript.py bench/kube_agents_bench/shell_words.py)
 # The clonerefs remote, fetched from when the base is not in the checkout.
@@ -1048,7 +1050,7 @@ stage_replay_proxy_base() {
   fi
   # The version the base's normalizer keys with, read from its own constant.
   version="$(python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import normalizer; print(normalizer.NORMALIZER_VERSION)' \
-    "${out}/hack/replay-proxy" 2>/dev/null)" || version="unreadable"
+    "${out}/hack/replay-proxy" 2>/dev/null)" || version="${REPLAY_PROXY_BASE_VERSION_UNREADABLE}"
   echo "Replay proxy from base: building from PULL_BASE_SHA=${sha} (hack/replay-proxy tree $(git -C "${repo}" rev-parse "${sha}:hack/replay-proxy"), NORMALIZER_VERSION ${version})"
   # shellcheck disable=SC2034 # read by hack/ci-deploy.sh, which sources this file
   REPLAY_SHADOW_CONTEXT_SUBSTITUTION=",_REPLAY_SHADOW_PROXY_CONTEXT=${REPLAY_PROXY_BASE_CONTEXT_DIR}"
