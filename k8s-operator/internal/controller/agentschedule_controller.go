@@ -1080,15 +1080,17 @@ const (
 )
 
 // userScheduleIntervalFrom and userScheduleIntervalSpan are where and how far
-// a schedule's fire times are walked to find its shortest gap: the whole of a
-// leap year, so every month end and 29 February are crossed, plus a day into
-// the next. A fixed start makes the answer a property of the expression
-// alone, not of when it was asked, so it is cached per expression and never
-// changes under a schedule that didn't. It can miss a gap that appears only
-// when a day of the week falls on a particular date in another year.
+// a schedule's fire times are walked to find its shortest gap: a leap year
+// and the common year after it (2024 and 2025), plus a day into the next, so
+// every month end is crossed, 29 February and the 28 February that runs
+// straight into 1 March included. A fixed start makes the answer a property
+// of the expression alone, not of when it was asked, so it is cached per
+// expression and never changes under a schedule that didn't. It can miss a
+// gap that appears only when a day of the week falls on a particular date in
+// a year it doesn't walk.
 var (
 	userScheduleIntervalFrom = time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-	userScheduleIntervalSpan = 367 * 24 * time.Hour
+	userScheduleIntervalSpan = (366 + 365 + 1) * 24 * time.Hour
 	shortestIntervalCache    sync.Map // expression -> time.Duration
 )
 
