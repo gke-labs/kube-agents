@@ -204,6 +204,15 @@ and the `PlatformAgent` carries the annotation
 composition from what it read on the cluster and dropped on the next apply once the cluster
 enforces. The pre-flight summary shows the choice as `NetworkPolicy Enforcement: Absent, accepted`.
 
+The A2A console requires NetworkPolicy enforcement too. On a `PlatformAgent` carrying that
+annotation, the operator runs no `<agent>-a2a-console`, and the `PlatformAgent` reports the
+`A2AConsole` condition as `False` with the reason `NetworkPolicyNotEnforced`. Once the cluster
+enforces and the installer has run again, which removes the annotation, the console comes back on
+the next reconcile. A direct Helm install, or a kind cluster, runs no enforcement check and stamps no
+annotation: on a cluster that enforces no NetworkPolicy, set
+`platformAgent.annotations."kubeagents.x-k8s.io/network-policy-enforcement"=absent-accepted` yourself,
+so that the operator holds the A2A console back there too.
+
 The choice has to survive the run. `install.sh` writes `ACCEPT_NO_NETWORK_POLICY=true` into the
 `install.env` it creates; if you already had one, add the key yourself, as the installer tells you
 to. `upgrade.sh` and the Day-2 menu regenerate `terraform.tfvars` from that file, and without the
