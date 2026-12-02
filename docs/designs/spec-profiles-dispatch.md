@@ -391,10 +391,18 @@ leave open:
   worker image. The CRD and the dispatcher's config check both hold paths to it, and
   `deploy/docker/test_script_root_ownership.py` keeps what a Dockerfile puts there root-owned and not
   group- or world-writable (#5622). A task that names no cluster gets
-  no `proxyToken`, except an `unattended` task a trigger started: it gets a report credential, a
+  no `proxyToken`, except an `unattended` task a trigger started (and a claims-only one,
+  below): it gets a report credential, a
   `proxyToken` with no cluster that carries the trigger. The broker admits a report credential to
   the audit-report routes only and refuses it on every other route, `/v1/exec` included (#5619). The worker sends a report credential
   only on the audit-report routes, so its other calls go as a task with no `proxyToken`'s do.
+  Both verifiers, the broker and the kube-proxy gate also read one more `proxyToken` with no
+  cluster, a claims-only credential: `requester` and `interactive`, no permit, trigger or
+  scheduled run, never at `unattended`. The dispatcher mints it for a top-level task that names no
+  cluster and no trigger when the verifier checked its claims and they are interactive, never for
+  a child (#5624). The broker binds it to the pod,
+  UID, profile and tier as any other and then treats it as no task, the audit-report routes
+  included; the kube-proxy gate refuses it for naming no cluster (#5624).
   The [unattended write permit](unattended-write-permit.md) design proposes named version-control
   routes on both lists for a run that holds its permit; the lists are as stated here until then.
   Any other task with a trigger and no cluster gets no `proxyToken`, and the dispatcher logs the

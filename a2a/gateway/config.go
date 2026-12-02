@@ -113,7 +113,8 @@ const envGchatHomeChannel = "A2A_GCHAT_HOME_CHANNEL"
 // backend's token by default), the allowlist and allow-all gates, the home
 // channel the chat.notify route posts to, the tenant it serves, and whether
 // replies render as Adaptive Cards. The operator renders them from
-// spec.integration.teams when it runs with A2A_TEAMS_BACKEND=true.
+// spec.integration.teams when the gateway serves Teams
+// (spec.integration.teams.backend).
 const (
 	envTeamsRelayURL      = "A2A_TEAMS_RELAY_URL"
 	envTeamsTokenPath     = "A2A_TEAMS_TOKEN_PATH" // #nosec G101 -- an environment variable name, not a credential
@@ -175,10 +176,11 @@ const (
 // off when "false" (feedback.go); the operator renders each only from its
 // backend's answerFeedback=false. The gateway keeps one switch for every
 // backend it holds, so either name turns feedback off on Chat and Slack
-// alike. envTeamsAnswerFeedback is the same switch under Teams's name; no
-// CRD field renders it yet, so the operator carries it from its own
-// environment (A2A_TEAMS_ANSWER_FEEDBACK=false on the controller-manager,
-// the chart's operator.extraEnv) onto a gateway that holds Teams.
+// alike. envTeamsAnswerFeedback is the same switch under Teams's name: the
+// operator renders it from teams.answerFeedback=false, and also carries it
+// from its own environment (A2A_TEAMS_ANSWER_FEEDBACK=false on the
+// controller-manager, the chart's operator.extraEnv), onto a gateway that
+// holds Teams.
 const (
 	envSlackAnswerFeedback = "A2A_SLACK_ANSWER_FEEDBACK"
 	envGchatAnswerFeedback = "A2A_GOOGLE_CHAT_ANSWER_FEEDBACK"
@@ -402,8 +404,9 @@ type Config struct {
 	// PodName is its identity there. Empty runs the gateway unelected.
 	GatewayLease string
 	PodName      string
-	// AnswerFeedbackOff is the install's slack.answerFeedback=false or
-	// googleChat.answerFeedback=false, or A2A_TEAMS_ANSWER_FEEDBACK=false:
+	// AnswerFeedbackOff is the install's slack.answerFeedback=false,
+	// googleChat.answerFeedback=false or teams.answerFeedback=false, or the
+	// operator's A2A_TEAMS_ANSWER_FEEDBACK=false:
 	// no rating controls are drawn on any backend and nothing is kept,
 	// whatever the feedback bucket holds.
 	AnswerFeedbackOff bool

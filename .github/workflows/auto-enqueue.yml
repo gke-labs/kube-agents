@@ -23,12 +23,19 @@ name: Auto Enqueue
 # GitHub refuses auto-merge on a pull request that changes a workflow file
 # unless the token can write workflows, and a queue merge closes the issues
 # the pull request links with a closing keyword on behalf of the App that
-# turned auto-merge on, which needs Issues write; the token minted below
-# does not ask for it).
+# turned auto-merge on, which needs Issues write; the tokens minted below
+# do not ask for it).
 # `GITHUB_TOKEN` cannot do them: an event it causes starts no workflow run, so
 # its queue entries could get no `merge_group` runs. The job's own
 # `GITHUB_TOKEN` reads, posts the gate statuses, and posts one comment on a
 # pull request removed from the queue, with the reason and what to do.
+#
+# Optional on-demand smoke triggering (`scripts/smoke_trigger.py`) is disabled
+# by default (`vars.SMOKE_TRIGGER_MODE` unset or `off`; invalid companion vars
+# still fail scheduled/dispatched runs). When set to `approval` or `push` on
+# `main` (non-dry-run), the job mints a second, narrower token from the same
+# App (`permission-pull-requests: write` only, no contents or workflows write)
+# so `merge_gate.py sweep` can post `/test pull-kube-agents-smoke-test`.
 #
 # Two triggers, as in `hold-unresolved-threads.yml`. The schedule is the
 # guarantee; the label fast path enqueues the moment the last label lands and
@@ -113,6 +120,22 @@ jobs:
           permission-contents: write
           permission-workflows: write
 
+      # Separate least-privilege token for posting `/test pull-kube-agents-smoke-test`
+      # when on-demand smoke triggering is enabled on `main` (no contents or workflows
+      # write). Skipped while `vars.SMOKE_TRIGGER_MODE` is unset/`off`, on dry runs,
+      # or on `merge-queue-dry-run`. `continue-on-error: true` keeps a transient mint
+      # error from aborting auto-merge/dequeue; `merge_gate.py` still detects the
+      # empty token and exits 1 so scheduled/dispatched runs go red.
+      - name: Mint the smoke trigger token
+        id: smoke-trigger-token
+        continue-on-error: true
+        if: ${{ !inputs.dry_run && inputs.base != 'merge-queue-dry-run' && (vars.SMOKE_TRIGGER_MODE == 'approval' || vars.SMOKE_TRIGGER_MODE == 'push') }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.MERGE_QUEUE_APP_ID }}
+          private-key: ${{ secrets.MERGE_QUEUE_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+
       # On `pull_request_target` the run's check sits on the head of the pull
       # request whose label started it, and a failure is about the whole
       # sweep, not that pull request, so it is logged and left to the next
@@ -123,6 +146,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SMOKE_PIN_NOT_BEFORE: ${{ vars.SMOKE_PIN_NOT_BEFORE }}
+          SMOKE_TRIGGER_MODE: ${{ vars.SMOKE_TRIGGER_MODE }}
+          SMOKE_SAMPLE_PCT: ${{ vars.SMOKE_SAMPLE_PCT }}
+          SMOKE_EAGER_RE: ${{ vars.SMOKE_EAGER_RE }}
+          SMOKE_TRIGGER_ALLOW_EXTERNAL: ${{ vars.SMOKE_TRIGGER_ALLOW_EXTERNAL }}
+          SMOKE_TRIGGER_TOKEN: ${{ steps.smoke-trigger-token.outputs.token }}
           ENQUEUE_TOKEN: ${{ steps.enqueue-token.outputs.token }}
           ACTOR: ${{ steps.enqueue-token.outputs.app-slug }}
           DRY_RUN: ${{ inputs.dry_run }}

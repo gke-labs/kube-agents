@@ -155,6 +155,18 @@ DECISION_MEMORY_VERDICT_ALLOW = "allow"
 DECISION_MEMORY_VERDICT_WARN = "warn"
 DECISION_MEMORY_VERDICT_BLOCK = "block"
 DECISION_MEMORY_VERDICT_ERROR = "error"
+DECISION_MEMORY_HOLDBACK_VERDICTS = frozenset({DECISION_MEMORY_VERDICT_WARN, DECISION_MEMORY_VERDICT_BLOCK})
+DECISION_MEMORY_HOLDBACK_ERROR_REASON = "Decision Memory guard check failed; auto-merge held for human review"
+_MAX_DM_HOLDBACK_IDS = 3
+_MAX_DM_LOG_CHARS = 300
+_MAX_DM_ERROR_CHARS = 200
+DM_KNOWLEDGE_DIR = "knowledge"
+DM_INTENT_FILE = ".kube-agents/intent.yaml"
+DM_FILE_EXTENSIONS = (".md", ".yaml", ".yml")
+DM_SCRATCH_KIND_CHECK = "dmcheck"
+DM_SCRATCH_KIND_HEAD = "dmhead"
+DM_SCRATCH_KIND_PRACTICE = "practicedm"
+DM_STATUS_HELD_PREFIX = "held: "
 DECISION_OVERRIDE_PREFIX = "decision-override:"
 FORBIDDEN_LABEL = "FORBIDDEN_LABEL"
 DM_MAX_GUARD_FILE_BYTES = 4 << 20  # 4 MiB ceiling per inspected text/YAML file
@@ -584,6 +596,29 @@ def _format_risk_status_description(
         f"base:{base_short}{code_part}"
     )
     return text[:_MAX_STATUS_DESC_LEN]
+
+
+def _decision_memory_automerge_holdback(dm_out: Mapping[str, Any] | None) -> str | None:
+    """Return a holdback reason when OKF findings carry a warn/block verdict, else None."""
+    if not isinstance(dm_out, Mapping):
+        return None
+    verdict = str(dm_out.get("verdict") or "")
+    if verdict not in DECISION_MEMORY_HOLDBACK_VERDICTS:
+        return None
+    findings = dm_out.get("findings") or []
+    ids = [
+        str(f.get("id") or "").strip()
+        for f in findings
+        if isinstance(f, Mapping)
+        and str(f.get("severity") or "") in DECISION_MEMORY_HOLDBACK_VERDICTS
+        and str(f.get("id") or "").strip()
+    ]
+    if ids:
+        shown = ", ".join(ids[:_MAX_DM_HOLDBACK_IDS])
+        extra = len(ids) - _MAX_DM_HOLDBACK_IDS
+        suffix = f" (+{extra} more)" if extra > 0 else ""
+        return f"Decision Memory {verdict} finding ({shown}{suffix}) requires human review before auto-merge"
+    return f"Decision Memory {verdict} finding requires human review before auto-merge"
 
 
 def _risk_summary_payload(risk_res: Mapping[str, Any]) -> dict[str, Any]:
@@ -2186,7 +2221,8 @@ class VcsBroker:
         extracted: dict[str, str] = {}
         if not paths:
             return extracted
-        attrs = root / ".git" / SNAPSHOT_ATTRIBUTES_FILE
+        git_dir = root / ".git" if (root / ".git").is_dir() else root
+        attrs = git_dir / SNAPSHOT_ATTRIBUTES_FILE
         attrs.parent.mkdir(parents=True, exist_ok=True)
         attrs.write_text(SNAPSHOT_ATTRIBUTES, encoding="utf-8")
 
@@ -2207,6 +2243,12 @@ class VcsBroker:
             )
             if written.returncode != 0 or not tar_path.is_file():
                 tar_path.unlink(missing_ok=True)
+                if out_dir is not None:
+                    raise WorkspaceError(
+                        "Decision Memory guard check failed against base branch: archive extraction failed",
+                        status=409,
+                        code=DECISION_MEMORY_CHECK_FAILED,
+                    )
                 continue
             try:
                 with tarfile.open(tar_path, "r:") as tf:
@@ -2242,81 +2284,74 @@ class VcsBroker:
         if self.on_decision_memory_check is not None:
             self.on_decision_memory_check(verdict)
 
-    def _check_decision_memory_on_publish(
+    def _list_base_knowledge_files(
         self,
         git: Callable,
         root: Path,
         policy_base_rev: str,
-        tip: str,
-    ) -> str:
-        """Run deterministic OKF `scope` and `guard.expect` checks against base `knowledge/`.
-
-        Reads `knowledge/` and `.kube-agents/intent.yaml` from `policy_base_rev` (the
-        operator-pinned `baseBranch` or `_default_branch_of_remote` on `origin`, never a
-        caller-supplied `target`) via `git ls-tree` and `git archive` without checkout.
-        Runs `okf_guard.check_changed_files` in-process with zero LLM calls, zero
-        subprocesses, and zero sandbox-supplied override flags.
-        """
+    ) -> list[str]:
+        """List OKF knowledge and intent files present on `policy_base_rev`."""
         tree_ls = git(
             root, "--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", policy_base_rev, "--",
-            "knowledge", ".kube-agents/intent.yaml", check=False,
+            DM_KNOWLEDGE_DIR, DM_INTENT_FILE, check=False,
         )
-        if getattr(tree_ls, "truncated", False):
-            self._record_decision_memory_check(DECISION_MEMORY_VERDICT_ERROR)
+        if tree_ls.returncode != 0 or getattr(tree_ls, "truncated", False):
             raise WorkspaceError(
-                "Decision Memory guard check failed against base branch: base tree listing was truncated",
+                "Decision Memory guard check failed against base branch: base tree listing failed or was truncated",
                 status=409,
                 code=DECISION_MEMORY_CHECK_FAILED,
             )
-        base_knowledge_files = [
+        return [
             validate_path(entry)
             for entry in (tree_ls.stdout or "").split("\0")
-            if entry and entry.endswith((".md", ".yaml", ".yml"))
+            if entry and entry.endswith(DM_FILE_EXTENSIONS)
         ]
-        if not base_knowledge_files:
-            return ""
 
-        mb_res = git(root, "merge-base", policy_base_rev, tip, check=False)
-        diff_base = (
-            (mb_res.stdout or "").strip()
-            if mb_res.returncode == 0 and (mb_res.stdout or "").strip()
-            else policy_base_rev
+    def _evaluate_decision_memory_changed_map(
+        self,
+        git: Callable,
+        root: Path,
+        policy_base_rev: str,
+        changed_map: Mapping[str, str | None],
+        *,
+        oversize_files: set[str] | None = None,
+        base_knowledge_files: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate `okf_guard.check_changed_files` against base knowledge files in `root`."""
+        knowledge_files = (
+            self._list_base_knowledge_files(git, root, policy_base_rev)
+            if base_knowledge_files is None
+            else base_knowledge_files
         )
-        diff_ns = git(
-            root, "diff-tree", "-r", "--no-renames", "--name-status", "-z", diff_base, tip, check=False,
-        )
-        if diff_ns.returncode != 0 or getattr(diff_ns, "truncated", False):
-            self._record_decision_memory_check(DECISION_MEMORY_VERDICT_ERROR)
-            raise WorkspaceError(
-                "Decision Memory guard check failed against base branch: diff-tree failed or was truncated",
-                status=409,
-                code=DECISION_MEMORY_CHECK_FAILED,
-            )
-        changed_paths: list[tuple[str, str]] = []
-        tokens = [t for t in (diff_ns.stdout or "").split("\0") if t]
-        idx = 0
-        while idx + 1 < len(tokens):
-            status = tokens[idx].strip()
-            if status.startswith(("R", "C")) and idx + 2 < len(tokens):
-                changed_paths.append((status, tokens[idx + 2]))
-                idx += 3
-            else:
-                changed_paths.append((status, tokens[idx + 1]))
-                idx += 2
-        if not changed_paths:
-            self._record_decision_memory_check(DECISION_MEMORY_VERDICT_ALLOW)
-            return ""
+        if not knowledge_files:
+            return {
+                "status": "no_match",
+                "verdict": "ok",
+                "changed": [],
+                "findings": [],
+                "markdown": "",
+                "has_knowledge": False,
+            }
+        if not changed_map:
+            return {
+                "status": "no_match",
+                "verdict": "ok",
+                "changed": [],
+                "findings": [],
+                "markdown": "",
+                "has_knowledge": True,
+            }
 
-        check_dir = self._scratch("dmcheck")
+        check_dir = self._scratch(DM_SCRATCH_KIND_CHECK)
         try:
             k_root = check_dir / "base"
             k_root.mkdir(parents=True, exist_ok=True)
 
             self._extract_revision_paths_to_dir(
-                git, root, policy_base_rev, base_knowledge_files, k_root, check_dir,
+                git, root, policy_base_rev, knowledge_files, k_root, check_dir,
             )
 
-            intent_file = k_root / ".kube-agents" / "intent.yaml"
+            intent_file = k_root / DM_INTENT_FILE
             if intent_file.is_file():
                 try:
                     intent_doc = yaml.safe_load(
@@ -2339,15 +2374,14 @@ class VcsBroker:
                             root, "--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only",
                             policy_base_rev, "--", safe_prefix, check=False,
                         )
-                        if getattr(extra_ls, "truncated", False):
-                            self._record_decision_memory_check(DECISION_MEMORY_VERDICT_ERROR)
+                        if extra_ls.returncode != 0 or getattr(extra_ls, "truncated", False):
                             raise WorkspaceError(
-                                "Decision Memory guard check failed against base branch: extra path listing was truncated",
+                                "Decision Memory guard check failed against base branch: extra path listing failed or was truncated",
                                 status=409,
                                 code=DECISION_MEMORY_CHECK_FAILED,
                             )
                         for erel in (extra_ls.stdout or "").split("\0"):
-                            if not erel or not erel.endswith((".md", ".yaml", ".yml")):
+                            if not erel or not erel.endswith(DM_FILE_EXTENSIONS):
                                 continue
                             try:
                                 extra_files.append(validate_path(erel))
@@ -2358,65 +2392,162 @@ class VcsBroker:
                             git, root, policy_base_rev, extra_files, k_root, check_dir,
                         )
 
-            rel_args: list[str] = []
-            non_deleted: list[str] = []
-            deleted_set: set[str] = set()
-            for status, raw_rel in changed_paths:
-                rel = validate_path(raw_rel)
-                rel_args.append(rel)
-                if status.startswith("D"):
-                    deleted_set.add(rel)
-                else:
-                    non_deleted.append(rel)
-
-            oversize_files: set[str] = set()
-            extracted_head = self._extract_revision_paths_to_dir(
-                git, root, tip, non_deleted, None, check_dir, oversize_out=oversize_files,
-            )
-            for rel in non_deleted:
-                if rel not in extracted_head:
-                    oversize_files.add(rel)
-            changed_map: dict[str, str | None] = {}
-            for rel in rel_args:
-                if rel in deleted_set:
-                    changed_map[rel] = None
-                else:
-                    changed_map[rel] = extracted_head.get(rel)
-
             try:
                 out = okf_guard.check_changed_files(
-                    k_root, changed_map, oversize_files=oversize_files
+                    k_root, dict(changed_map), oversize_files=oversize_files
                 )
             except ValueError as exc:
-                self._record_decision_memory_check(DECISION_MEMORY_VERDICT_ERROR)
                 raise WorkspaceError(
                     f"Decision Memory guard check failed against base branch: {exc}",
                     status=409,
                     code=DECISION_MEMORY_CHECK_FAILED,
                 ) from exc
-
-            markdown = str(out.get("markdown") or "") if out.get("findings") else ""
-            if out.get("verdict") == "block":
-                self._record_decision_memory_check(DECISION_MEMORY_VERDICT_BLOCK)
-                msg = (
-                    "DECISION MEMORY GUARD BLOCKED THIS CHANGE:\n\n"
-                    f"{markdown}\n\n"
-                    "Do NOT open this Pull Request. In your final response, quote the "
-                    "record IDs (DEC-... / LES-...), Breaking PR (#...), Incident Issue (#...), "
-                    "Revert/Fix PR (#...), and the technical root-cause details verbatim."
-                )
-                raise WorkspaceError(
-                    msg,
-                    status=409,
-                    code=DECISION_MEMORY_BLOCKED,
-                    detail=markdown,
-                )
-            self._record_decision_memory_check(
-                DECISION_MEMORY_VERDICT_WARN if markdown else DECISION_MEMORY_VERDICT_ALLOW
-            )
-            return markdown
+            out["has_knowledge"] = True
+            return out
         finally:
             self._discard_scratch(check_dir)
+
+    def _evaluate_decision_memory_git(
+        self,
+        git: Callable,
+        root: Path,
+        policy_base_rev: str,
+        tip: str,
+        *,
+        diff_base: str = "",
+    ) -> dict[str, Any]:
+        """Run deterministic OKF `scope` and `guard.expect` checks for `policy_base_rev`..`tip`."""
+        base_knowledge_files = self._list_base_knowledge_files(git, root, policy_base_rev)
+        if not base_knowledge_files:
+            return {
+                "status": "no_match",
+                "verdict": "ok",
+                "changed": [],
+                "findings": [],
+                "markdown": "",
+                "has_knowledge": False,
+            }
+
+        resolved_diff_base = diff_base
+        if not resolved_diff_base:
+            mb_res = git(root, "merge-base", policy_base_rev, tip, check=False)
+            resolved_diff_base = (
+                (mb_res.stdout or "").strip()
+                if mb_res.returncode == 0 and (mb_res.stdout or "").strip()
+                else policy_base_rev
+            )
+        diff_ns = git(
+            root, "diff-tree", "-r", "--no-renames", "--name-status", "-z", resolved_diff_base, tip, check=False,
+        )
+        if diff_ns.returncode != 0 or getattr(diff_ns, "truncated", False):
+            raise WorkspaceError(
+                "Decision Memory guard check failed against base branch: diff-tree failed or was truncated",
+                status=409,
+                code=DECISION_MEMORY_CHECK_FAILED,
+            )
+        changed_paths: list[tuple[str, str]] = []
+        tokens = [t for t in (diff_ns.stdout or "").split("\0") if t]
+        idx = 0
+        while idx + 1 < len(tokens):
+            status = tokens[idx].strip()
+            if status.startswith(("R", "C")) and idx + 2 < len(tokens):
+                changed_paths.append((status, tokens[idx + 2]))
+                idx += 3
+            else:
+                changed_paths.append((status, tokens[idx + 1]))
+                idx += 2
+        if not changed_paths:
+            return {
+                "status": "no_match",
+                "verdict": "ok",
+                "changed": [],
+                "findings": [],
+                "markdown": "",
+                "has_knowledge": True,
+            }
+
+        rel_args: list[str] = []
+        non_deleted: list[str] = []
+        deleted_set: set[str] = set()
+        for status, raw_rel in changed_paths:
+            rel = validate_path(raw_rel)
+            rel_args.append(rel)
+            if status.startswith("D"):
+                deleted_set.add(rel)
+            else:
+                non_deleted.append(rel)
+
+        extract_dir = self._scratch(DM_SCRATCH_KIND_HEAD)
+        try:
+            oversize_files: set[str] = set()
+            extracted_head = self._extract_revision_paths_to_dir(
+                git, root, tip, non_deleted, None, extract_dir, oversize_out=oversize_files,
+            )
+            for rel in non_deleted:
+                if rel not in extracted_head:
+                    oversize_files.add(rel)
+        finally:
+            self._discard_scratch(extract_dir)
+
+        changed_map: dict[str, str | None] = {}
+        for rel in rel_args:
+            if rel in deleted_set:
+                changed_map[rel] = None
+            else:
+                changed_map[rel] = extracted_head.get(rel)
+
+        return self._evaluate_decision_memory_changed_map(
+            git,
+            root,
+            policy_base_rev,
+            changed_map,
+            oversize_files=oversize_files,
+            base_knowledge_files=base_knowledge_files,
+        )
+
+    def _check_decision_memory_on_publish(
+        self,
+        git: Callable,
+        root: Path,
+        policy_base_rev: str,
+        tip: str,
+    ) -> str:
+        """Run deterministic OKF `scope` and `guard.expect` checks against base `knowledge/`.
+
+        Reads `knowledge/` and `.kube-agents/intent.yaml` from `policy_base_rev` (the
+        operator-pinned `baseBranch` or `_default_branch_of_remote` on `origin`, never a
+        caller-supplied `target`) via `git ls-tree` and `git archive` without checkout.
+        Runs `okf_guard.check_changed_files` in-process with zero LLM calls, zero
+        subprocesses, and zero sandbox-supplied override flags.
+        """
+        try:
+            out = self._evaluate_decision_memory_git(git, root, policy_base_rev, tip)
+        except WorkspaceError as exc:
+            if exc.fields.get("code") == DECISION_MEMORY_CHECK_FAILED:
+                self._record_decision_memory_check(DECISION_MEMORY_VERDICT_ERROR)
+            raise
+        if not out.get("has_knowledge"):
+            return ""
+        markdown = str(out.get("markdown") or "") if out.get("findings") else ""
+        if out.get("verdict") == DECISION_MEMORY_VERDICT_BLOCK:
+            self._record_decision_memory_check(DECISION_MEMORY_VERDICT_BLOCK)
+            msg = (
+                "DECISION MEMORY GUARD BLOCKED THIS CHANGE:\n\n"
+                f"{markdown}\n\n"
+                "Do NOT open this Pull Request. In your final response, quote the "
+                "record IDs (DEC-... / LES-...), Breaking PR (#...), Incident Issue (#...), "
+                "Revert/Fix PR (#...), and the technical root-cause details verbatim."
+            )
+            raise WorkspaceError(
+                msg,
+                status=409,
+                code=DECISION_MEMORY_BLOCKED,
+                detail=markdown,
+            )
+        self._record_decision_memory_check(
+            DECISION_MEMORY_VERDICT_WARN if markdown else DECISION_MEMORY_VERDICT_ALLOW
+        )
+        return markdown
 
     def branch_view(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Whether `branch` exists on the remote, and at which revision.
@@ -3657,7 +3788,73 @@ class VcsBroker:
             return "the added file is not, byte for byte, what the recipe generates from the workload's live selector"
         checks += recipe_checks.checks(fix, dump)
         failed = [check["name"] for check in checks if not check["passed"]]
-        return f"safety checks failed: {', '.join(failed)}" if failed else None
+        if failed:
+            return f"safety checks failed: {', '.join(failed)}"
+        dm_refusal = self._practice_decision_memory_refusal(bound, base, {fix.path: fix.text})
+        if dm_refusal:
+            return dm_refusal
+        return None
+
+    def _practice_decision_memory_refusal(
+        self,
+        bound: Binding,
+        base: str,
+        changed: Mapping[str, str | None],
+    ) -> str | None:
+        """Return a holdback reason if base Decision Memory guards warn/block `changed`."""
+        root = self._scratch(DM_SCRATCH_KIND_PRACTICE)
+        clone_dir = root / SNAPSHOT_CLONE_DIR
+        try:
+            bound.ensure()
+            url = bound.forge.clone_url(bound.repo)
+            last, stopped = [0.0], [False]
+
+            def over_ceiling() -> bool:
+                now = time.monotonic()
+                if now - last[0] < CLONE_WATCH_SECONDS:
+                    return False
+                last[0] = now
+                stopped[0] = _tree_bytes(clone_dir, self.max_clone_bytes) > self.max_clone_bytes
+                return stopped[0]
+
+            cloned = bound.git(
+                root,
+                "clone",
+                "--quiet",
+                "--bare",
+                "--depth",
+                "1",
+                "--single-branch",
+                "--no-recurse-submodules",
+                "--branch",
+                base,
+                url,
+                SNAPSHOT_CLONE_DIR,
+                check=False,
+                stop=over_ceiling,
+            )
+            if stopped[0] or cloned.returncode != 0:
+                LOGGER.warning(
+                    "practice label: decision memory clone failed repo=%s base=%s exit=%s",
+                    bound.repo, base, cloned.returncode,
+                )
+                return DECISION_MEMORY_HOLDBACK_ERROR_REASON
+            self._enforce_ceiling(clone_dir, bound.repo, remedy="base branch clone exceeded size ceiling")
+            bare_git = functools.partial(bound.git, bare=True)
+            head_res = bare_git(clone_dir, "rev-parse", "HEAD", check=False)
+            head_rev = (head_res.stdout or "").strip() if head_res.returncode == 0 else ""
+            if not head_rev:
+                return DECISION_MEMORY_HOLDBACK_ERROR_REASON
+            dm_out = self._evaluate_decision_memory_changed_map(bare_git, clone_dir, head_rev, changed)
+            return _decision_memory_automerge_holdback(dm_out)
+        except (WorkspaceError, subprocess.SubprocessError, OSError) as exc:
+            LOGGER.warning(
+                "practice label: decision memory check failed repo=%s base=%s: %s",
+                bound.repo, base, str(exc)[:_MAX_DM_LOG_CHARS],
+            )
+            return DECISION_MEMORY_HOLDBACK_ERROR_REASON
+        finally:
+            self._discard_scratch(root)
 
     def _edit_manifest_refusal(
         self, bound: Binding, payload: dict[str, Any], proposal: dict[str, Any], diff: Any
@@ -4381,6 +4578,29 @@ class VcsBroker:
                             status=automation_rules.INVALID,
                             error=f"not read ({type(exc).__name__})",
                         )
+                rules_in_ctx = out_context.get("rules")
+                wants_dm = (
+                    bool(resolved_base)
+                    and target_branch == resolved_base
+                    and self._automerge_switch() in automerge_eligibility.LABELLING_SWITCH_VALUES
+                    and automation_rules.install_max_risk_ceiling() != "off"
+                    and (rules_in_ctx is None or automation_rules.has_risk_allow_rules(rules_in_ctx))
+                )
+                if wants_dm:
+                    try:
+                        out_context["decision_memory"] = self._evaluate_decision_memory_git(
+                            bare_git,
+                            bare,
+                            target_tip,
+                            diff_head,
+                            diff_base=diff_base,
+                        )
+                    except (WorkspaceError, subprocess.SubprocessError, OSError) as exc:
+                        LOGGER.info(
+                            "risk classifier: decision memory check failed repo=%s number=%s: %s",
+                            bound.repo, number, str(exc)[:_MAX_DM_LOG_CHARS],
+                        )
+                        out_context["decision_memory_error"] = str(exc)[:_MAX_DM_ERROR_CHARS] or type(exc).__name__
 
             return proposal, verdict, changed_paths, stale_base
         except WorkspaceError as exc:
@@ -4663,8 +4883,10 @@ class VcsBroker:
         stale_base: bool,
         *,
         rules_override: automation_rules.Rules | None = None,
+        decision_memory: Mapping[str, Any] | None = None,
+        decision_memory_error: str = "",
     ) -> tuple[str | None, str]:
-        """Evaluate switch, autonomy dial, stale-base guard, cluster env, and `.kube-agents/automation.yaml`."""
+        """Evaluate switch, autonomy dial, stale-base guard, cluster env, `.kube-agents/automation.yaml`, and OKF."""
         if switch not in automerge_eligibility.LABELLING_SWITCH_VALUES:
             return None, "KUBEAGENTS_AUTOMERGE is off"
         if switch == "on" and not dial_allows_automerge():
@@ -4697,12 +4919,18 @@ class VcsBroker:
             effective_changes=verdict.effective_changes,
             supported=verdict.supported,
             install_max_risk=ceiling,
+            reason_codes=[r.code for r in verdict.reasons if r.code],
         )
         if not decision.allowed:
             LOGGER.info("risk automerge refused env=%s level=%s: %s", env, verdict.risk_level, decision.reason)
             if decision.reason.startswith(("denied by automerge.deny[", "no allow rule permits risk")):
                 return None, f"{automation_rules.RULES_FILE} does not allow this change in this cluster's environment"
             return None, decision.reason
+        if decision_memory_error:
+            return None, DECISION_MEMORY_HOLDBACK_ERROR_REASON
+        dm_hold = _decision_memory_automerge_holdback(decision_memory)
+        if dm_hold:
+            return None, dm_hold
         return automerge_eligibility.LABEL_FOR_SWITCH[switch], f"{automation_rules.RULES_FILE} allows auto-merge"
 
     def _practice_risk_qualifies(
@@ -4731,11 +4959,23 @@ class VcsBroker:
             _, verdict, changed_paths, stale_base = self._classify_proposal_from_git(
                 bound, number, proposal_override=proposal, out_context=git_ctx
             )
+            dm_out = git_ctx.get("decision_memory")
+            dm_err = str(git_ctx.get("decision_memory_error") or "")
+            if git_ctx.get("base") != base or (dm_out is None and not dm_err):
+                dm_err = DECISION_MEMORY_HOLDBACK_ERROR_REASON
             want, reason = self._evaluate_risk_automerge(
-                payload, base, switch, verdict, changed_paths, stale_base, rules_override=rules
+                payload,
+                base,
+                switch,
+                verdict,
+                changed_paths,
+                stale_base,
+                rules_override=rules,
+                decision_memory=dm_out,
+                decision_memory_error=dm_err,
             )
+            head_rev = str(proposal.get("sourceRevision") or "")
             if want == automerge_eligibility.AUTOMERGE_LABEL:
-                head_rev = str(proposal.get("sourceRevision") or "")
                 base_rev = str(git_ctx.get("target_tip") or git_ctx.get("diff_base") or "")
                 if not getattr(bound.forge, "commit_statuses", False) or not _OBJECT_ID.fullmatch(head_rev):
                     return False, "forge cannot record a commit-bound auto-merge status", verdict
@@ -4749,6 +4989,29 @@ class VcsBroker:
                         "description": _format_risk_status_description(verdict, base_rev, prefix="eligible "),
                     },
                 )
+            elif (
+                want is None
+                and switch == "on"
+                and reason in (DECISION_MEMORY_HOLDBACK_ERROR_REASON, _decision_memory_automerge_holdback(dm_out))
+                and getattr(bound.forge, "commit_statuses", False)
+                and _OBJECT_ID.fullmatch(head_rev)
+            ):
+                try:
+                    bound.forge.commit_status_set(
+                        bound.api,
+                        bound.repo,
+                        {
+                            "revision": head_rev,
+                            "state": "pending",
+                            "context": RISK_AUTOMERGE_STATUS_CONTEXT,
+                            "description": f"{DM_STATUS_HELD_PREFIX}{reason}"[:_MAX_STATUS_DESC_LEN],
+                        },
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    LOGGER.info(
+                        "auto-merge holdback status failed repo=%s number=%s: %s",
+                        bound.repo, number, str(exc)[:_MAX_DM_LOG_CHARS],
+                    )
             return want is not None, reason, verdict
         except Exception as exc:  # noqa: BLE001
             LOGGER.info("practice risk fallback failed repo=%s number=%s: %s", bound.repo, number, str(exc)[:300])
@@ -4865,6 +5128,8 @@ class VcsBroker:
                     changed_paths,
                     stale_base,
                     rules_override=git_ctx.get("rules"),
+                    decision_memory=git_ctx.get("decision_memory"),
+                    decision_memory_error=str(git_ctx.get("decision_memory_error") or ""),
                 )
                 if want_eval is not None:
                     diff_view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}
@@ -4930,6 +5195,8 @@ class VcsBroker:
 
         want_auto_eval: str | None = None
         eval_reason = ""
+        dm_out = git_ctx.get("decision_memory")
+        dm_err = str(git_ctx.get("decision_memory_error") or "")
         if prov_ok:
             want_auto_eval, eval_reason = self._evaluate_risk_automerge(
                 payload,
@@ -4939,6 +5206,8 @@ class VcsBroker:
                 changed_paths,
                 stale_base,
                 rules_override=git_ctx.get("rules"),
+                decision_memory=dm_out,
+                decision_memory_error=dm_err,
             )
             if want_auto_eval is not None:
                 diff_view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}
@@ -5022,11 +5291,18 @@ class VcsBroker:
                         eval_reason = "could not record commit-bound auto-merge status on head revision"
             elif (
                 getattr(bound.forge, "commit_statuses", False)
-                and any(
-                    lbl.casefold() == automerge_eligibility.AUTOMERGE_LABEL.casefold()
-                    for lbl in carried_auto
-                )
                 and automerge_eligibility.AUTOMERGE_LABEL not in keep_auto
+                and (
+                    (
+                        switch == "on"
+                        and bool(eval_reason)
+                        and eval_reason in (DECISION_MEMORY_HOLDBACK_ERROR_REASON, _decision_memory_automerge_holdback(dm_out))
+                    )
+                    or any(
+                        lbl.casefold() == automerge_eligibility.AUTOMERGE_LABEL.casefold()
+                        for lbl in carried_auto
+                    )
+                )
             ):
                 try:
                     bound.forge.commit_status_set(

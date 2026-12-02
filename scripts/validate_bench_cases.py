@@ -462,6 +462,30 @@ FIXTURE_NOT_READY = {
         "omitting cpuCfsQuota against a live cpuCfsQuota=false GKE pool) planted "
         "on the seeded fleet"
     ),
+    # Fixture planted in bench/tf/fleet/main.tf (psc-rejected-endpoint); parked
+    # until the postsubmit fleet reconcile applies it across the pool projects
+    # and the fixture-state scan reads it healthy on every one, after which a
+    # follow-up rebinds the case to the role, drops its per-run stack (whose
+    # network creates the lane's runner may not make) and returns its
+    # validated-capabilities suite lines.
+    "networking-psc-routing-deadlock-baseline": (
+        "#3978: needs psc-rejected-endpoint (forwarding-rule/psc-reject-ep-*) applied to every "
+        "pool project by the postsubmit fleet reconcile, then the case rebound to it"
+    ),
+    # #5190: Cloud Recommender requires 8+ days of history to emit active cost
+    # recommendations, and CI pool projects do not yet have
+    # recommender.googleapis.com enabled or roles/recommender.viewer bound.
+    "audit-recommender-corroboration": (
+        "#5190: needs recommender.googleapis.com enabled and roles/recommender.viewer bound "
+        "on every pool project plus 8+ days of Recommender history on the seeded fleet"
+    ),
+    # #5190: upgrade-readiness DiagnosisInsight corroboration needs
+    # recommender.googleapis.com enabled, roles/recommender.viewer bound, and an
+    # active google.container.DiagnosisInsight on the seeded fleet.
+    "audit-upgrade-recommender-corroboration": (
+        "#5190: needs recommender.googleapis.com enabled, roles/recommender.viewer bound on "
+        "every pool project, and an active google.container.DiagnosisInsight on the seeded fleet"
+    ),
     # Fixture planted in bench/tf/fleet/defects-a.tf (#7097, #1982); parked
     # until the postsubmit fleet reconcile applies unaccepted-gateway-class
     # across the pool projects, after which a follow-up moves it to nightly-cases.txt.
