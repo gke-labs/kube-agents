@@ -40,6 +40,10 @@ import (
 // it after the operator rolls.
 const creatorPolicyRetry = 2 * time.Minute
 
+// agentScheduleResource is the AgentSchedule's resource name, as an
+// admission rule names it.
+const agentScheduleResource = "agentschedules"
+
 // agentScheduleCreatorPolicyName names the creator admission policy and its
 // binding (config/admission/agentschedule-creator-policy.yaml).
 const agentScheduleCreatorPolicyName = "kube-agents-agentschedule-creator"
@@ -171,7 +175,7 @@ func creatorPolicyMatchesEverySchedule(mc *admissionregistrationv1.MatchResource
 	}
 	for _, r := range mc.ResourceRules {
 		if slices.Contains(r.APIGroups, agentv1alpha1.GroupVersion.Group) && slices.Contains(r.APIVersions, "*") &&
-			slices.Contains(r.Resources, "agentschedules") && len(r.ResourceNames) == 0 &&
+			slices.Contains(r.Resources, agentScheduleResource) && len(r.ResourceNames) == 0 &&
 			slices.Contains(r.Operations, admissionregistrationv1.Create) && slices.Contains(r.Operations, admissionregistrationv1.Update) &&
 			(r.Scope == nil || *r.Scope == admissionregistrationv1.AllScopes || *r.Scope == admissionregistrationv1.NamespacedScope) {
 			return true

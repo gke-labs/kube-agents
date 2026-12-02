@@ -90,7 +90,7 @@ func shippedCreatorPolicy(t *testing.T) (*admissionregistrationv1.ValidatingAdmi
 
 // The operator's idea of the shipped policy is the file's: its rules and
 // variables, word for word, so editing one without the other fails here
-// rather than deferring every user schedule on every install.
+// rather than every user schedule reading CreatorPolicyMissing on every install.
 func TestTheShippedCreatorPolicyIsInPlace(t *testing.T) {
 	policy, binding := shippedCreatorPolicy(t)
 	if why := creatorPolicyLoosened(policy, binding, testOperatorUsername, "kubeagents-system"); why != "" {
@@ -318,7 +318,6 @@ func (r failingReader) Get(context.Context, client.ObjectKey, client.Object, ...
 	return r.err
 }
 
-var _ = agentv1alpha1.GroupVersion
 
 // A creator counts only if it was written under the creator admission policy
 // in force (decided on #5624, 2026-12-01): its provenance names the live

@@ -2,8 +2,7 @@
 
 k8s-operator/config/admission/agentschedule-creator-policy.yaml refuses anyone
 but the operator who sets or changes a user AgentSchedule's creator
-annotations. The envtest runs the source file, whose operator identities are the
-kustomize path's; the chart's copy has hack/sync-chart-manifests.sh put the
+annotations. The envtest runs the source file, whose operator identity is the kustomize path's; the chart's copy has hack/sync-chart-manifests.sh put the
 release's in its place. This renders the chart and holds three things:
 
 - the exempt chart username is the operator Deployment's own ServiceAccount, so

@@ -67,13 +67,16 @@ const (
 	agentScheduleReasonProfileDisallowed = "ProfileTierDisallowed"
 	agentScheduleReasonNoPlatformAgent   = "NoPlatformAgent"
 	// agentScheduleReasonUserDeferred: a user schedule that is admitted (a
-	// creator, within the limits, its profile exists) but doesn't fire yet:
+	// creator, within the limits, its profile exists, the creator policy in
+	// place and the creator written under it) but doesn't fire yet:
 	// the gateway takes user submissions from Track 7's fire path (#5624),
 	// which this operator doesn't send yet.
 	agentScheduleReasonUserDeferred = "UserSchedulesDeferred"
 	// agentScheduleReasonNeedsAdoption: a user schedule with no creator
-	// stamped on it (a migrated job, or one written around the broker), so
-	// no one's tier to run at. The schedule tool's update adopts it.
+	// stamped on it (a migrated job, or one written around the broker), or a
+	// creator not written under the live creator policy (created-under-policy
+	// isn't its uid), so no one's tier to run at. The schedule tool's update
+	// adopts it.
 	agentScheduleReasonNeedsAdoption = "NeedsAdoption"
 	// agentScheduleReasonUserLimitExceeded: a user schedule beyond the
 	// install's maxUserSchedules oldest, or firing more often than every
@@ -1153,7 +1156,7 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 	if over {
 		return agentScheduleReasonUserLimitExceeded, fmt.Sprintf("beyond the install's %d oldest user schedules", maxUserSchedules), nil
 	}
-	return agentScheduleReasonUserDeferred, "admitted: it has a creator, is within the limits, and its profile exists; user schedules fire once the gateway takes them (Track 7, #5624)", nil
+	return agentScheduleReasonUserDeferred, "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; user schedules fire once the gateway takes them (Track 7, #5624)", nil
 }
 
 // creatorWrittenUnder is whether sched's creator provenance names policyUID,
