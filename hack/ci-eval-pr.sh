@@ -5073,6 +5073,10 @@ unit_cost_hint() {
     # full drift audit, with another plant state. Unmeasured on the lane.
     fleet-audit-remediation-right-and-not-stale | fleet-audit-wrong-kept-remediation-gives-way) echo 900 ;;
     upgrades-master-behind-offered-elsewhere | upgrades-audit-reports-upgrade-blocked) echo 900 ;;
+    # The obtainability audit's 3.4 baseline over a per-run namespaced stack
+    # (a percentage minAvailable that blocks every eviction). About 8 minutes
+    # a repetition on a dev install (2026-12-01).
+    obtainability-blocking-pdb-percent-min-available) echo 900 ;;
     obtainability-planted-orphan-service) echo 900 ;;
     # The obtainability audit's 3.23 baseline over a per-run namespaced stack
     # (two budgets over one Deployment). About 8 minutes a repetition on a
@@ -5360,6 +5364,7 @@ unit_delegation_timeout() {
     fleet-audit-unchanged-finding-keeps-wording) echo 3000 ;;
     fleet-audit-remediation-right-and-not-stale | fleet-audit-wrong-kept-remediation-gives-way) echo 3000 ;;
     upgrades-master-behind-offered-elsewhere | upgrades-audit-reports-upgrade-blocked) echo 3000 ;;
+    obtainability-blocking-pdb-percent-min-available) echo 3000 ;;
     obtainability-planted-orphan-service | obtainability-image-pull-failing) echo 3000 ;;
     obtainability-pdb-overlapping-broad-budget) echo 3000 ;;
     gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress) echo 3000 ;;
