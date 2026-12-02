@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
@@ -164,7 +165,7 @@ func (a *activityState) SyncKanbanCard(cardID, title, workerSessionID string) {
 	workerSessionID = strings.TrimSpace(workerSessionID)
 	if cardID != "" && title != "" {
 		// kanban.db's title is model-written: scrubbed, as at kanban_create.
-		a.trace.cardTitles[cardID] = shortCardClusterOrTitle(answerscrub.ScrubInline(title))
+		a.trace.cardTitles[cardID] = shortCardClusterOrTitle(titleText(title, &a.secrets))
 	}
 	if workerSessionID != "" && cardID != "" {
 		a.trace.sessionCards[workerSessionID] = cardID
@@ -224,14 +225,14 @@ func (a *activityState) observeWorkerContextLocked(d hookDelivery, rawInput json
 		// with no title.
 		if kanbanCardIDFromJSON(d.Extra.Result) == createdCardID {
 			a.trace.filedCards[createdCardID] = true
-			if short := shortCardClusterOrTitle(answerscrub.ScrubInline(extractArgStr(parsed, "title"))); short != "" {
+			if short := shortCardClusterOrTitle(extractArgStr(parsed, &a.secrets, "title")); short != "" {
 				a.trace.cardTitles[createdCardID] = short
 			}
 		}
 	}
 	if strings.HasPrefix(effectiveTool, "kanban_") && sessID != "" && sessID != a.sessionID {
 		// A card id or nothing: the worker model chose this string.
-		if cid := strings.TrimSpace(extractArgStr(parsed, "card_id", "task_id", "id")); kanbanCardIDExact.MatchString(cid) {
+		if cid := strings.TrimSpace(extractArgStr(parsed, nil, "card_id", "task_id", "id")); kanbanCardIDExact.MatchString(cid) {
 			a.trace.sessionCards[sessID] = cid
 			a.trace.claimedSessions[sessID] = true
 		}
@@ -270,7 +271,7 @@ func (a *activityState) observePostAPIRequestLocked(d hookDelivery) []stepmsg.St
 	if isWorker {
 		a.observeWorkerContextLocked(d, nil, "")
 	}
-	steps := buildAPIRequestSteps(d, a.trace.apiCalls, a.turnCalls, a.sessionID != "", len(a.trace.plannedTitles) > 0)
+	steps := buildAPIRequestSteps(d, a.trace.apiCalls, a.turnCalls, a.sessionID != "", len(a.trace.plannedTitles) > 0, &a.secrets)
 	if len(steps) == 1 && steps[0].IsSynthesis() {
 		if isWorker || (a.trace.turnCardsFiled && a.waitInTurn.Load()) {
 			steps = nil
@@ -334,7 +335,7 @@ func (a *activityState) entryTitleLocked(callID, toolName string, rawInput json.
 	if t := a.trace.plannedTitles[strings.TrimSpace(callID)]; t != "" {
 		return t
 	}
-	titles := expandPlannedToolCall(toolName, rawInput, true, 0)
+	titles := expandPlannedToolCall(toolName, rawInput, true, 0, &a.secrets)
 	if len(titles) == 0 {
 		return ""
 	}
@@ -443,7 +444,7 @@ func (a *activityState) hasCardID(cardID string) bool {
 // after work becomes the synthesis step, and reasoning without a tool call
 // becomes a step with a fixed title. The model's reasoning is read only to
 // tell whether the request reasoned at all; none of its text is kept.
-func buildAPIRequestSteps(d hookDelivery, fallbackStep, completedTools int, detailed bool, hadPlannedTitles bool) []stepmsg.Step {
+func buildAPIRequestSteps(d hookDelivery, fallbackStep, completedTools int, detailed bool, hadPlannedTitles bool, seen *answerscrub.Seen) []stepmsg.Step {
 	step := fallbackStep
 	if n := durationMillis(d.Extra.APICallCount); n > 0 {
 		step = int(n)
@@ -563,7 +564,7 @@ func buildAPIRequestSteps(d hookDelivery, fallbackStep, completedTools int, deta
 			argsRaw = tc.Arguments
 		}
 		callID := capBytes(strings.TrimSpace(tc.ID), activityCallIDCap)
-		for _, title := range expandPlannedToolCall(name, argsRaw, detailed, kanbanCreateCount) {
+		for _, title := range expandPlannedToolCall(name, argsRaw, detailed, kanbanCreateCount, seen) {
 			title = capBytes(strings.TrimSpace(title), maxStepTitleBytes)
 			if title == "" {
 				continue
@@ -630,8 +631,9 @@ func countKanbanCreateCalls(toolName string, argsRaw json.RawMessage) int {
 	return 0
 }
 
-func expandPlannedToolCall(toolName string, argsRaw json.RawMessage, detailed bool, kanbanCreateCount int) []string {
-	toolName = capRunes(strings.TrimSpace(toolName), activityToolNameCap)
+func expandPlannedToolCall(toolName string, argsRaw json.RawMessage, detailed bool, kanbanCreateCount int, seen *answerscrub.Seen) []string {
+	// The tool name is the model's too, and the default title names it.
+	toolName = capRunes(titleText(toolName, seen), activityToolNameCap)
 	if toolName == "" {
 		return nil
 	}
@@ -641,7 +643,7 @@ func expandPlannedToolCall(toolName string, argsRaw json.RawMessage, detailed bo
 		} else if tn == kanbanCreateTool && kanbanCreateCount > 1 {
 			return fmt.Sprintf("Dispatching %d specialist tasks on the Kanban board.", kanbanCreateCount)
 		}
-		return describePlannedTool(tn, pa)
+		return describePlannedTool(tn, pa, seen)
 	}
 	parsed := decodeToolArgsMap(argsRaw)
 	if toolName == hermesToolCallWrapper && parsed != nil {
@@ -652,7 +654,7 @@ func expandPlannedToolCall(toolName string, argsRaw json.RawMessage, detailed bo
 				if !ok {
 					continue
 				}
-				subName := capRunes(strings.TrimSpace(fmt.Sprint(cm[wrapperCallNameKey])), activityToolNameCap)
+				subName := capRunes(titleText(fmt.Sprint(cm[wrapperCallNameKey]), seen), activityToolNameCap)
 				if subName == "" || subName == "<nil>" || subName == redactedValue {
 					continue
 				}
@@ -688,16 +690,63 @@ func decodeToolArgsMap(raw json.RawMessage) map[string]any {
 	return m
 }
 
-func extractArgStr(m map[string]any, keys ...string) string {
+func extractArgStr(m map[string]any, seen *answerscrub.Seen, keys ...string) string {
+	return extractArgWith(m, seen, titleText, keys...)
+}
+
+// extractArgWith is the first usable argument under keys, cleaned by clean.
+func extractArgWith(m map[string]any, seen *answerscrub.Seen, clean func(string, *answerscrub.Seen) string, keys ...string) string {
 	for _, k := range keys {
 		if v, ok := m[k].(string); ok {
 			v = strings.TrimSpace(v)
 			if v != "" && v != redactedValue && !strings.HasPrefix(v, "<string,") {
-				return answerscrub.ScrubInline(v)
+				if t := clean(v, seen); t != "" {
+					return t
+				}
 			}
 		}
 	}
 	return ""
+}
+
+// titleText is model-written text as a step title carries it, on one
+// line: every whitespace character (line breaks and tabs included) as one
+// space, runs of them collapsed, other non-printing characters (escape
+// sequences, bidirectional overrides, zero-width characters, U+FFFD)
+// dropped, then given the task's full scrub (answerscrub.Scrub with the
+// run's seen values, as the answer gets). The text is scrubbed as it came
+// first too, so a value or shape that holds the text's own whitespace is
+// matched before that whitespace changes; the scrub after sees a value a
+// dropped character split, joined back. Callers cap the result after
+// (capRunes), so a cap can't cut a value the scrub would have matched
+// whole. Empty when nothing printable is left.
+func titleText(s string, seen *answerscrub.Seen) string {
+	return answerscrub.Scrub(strings.Join(strings.Fields(printableText(answerscrub.Scrub(s, seen), false)), " "), seen)
+}
+
+// commandText is a shell command as describeShellTool parses it: as
+// titleText, but its line breaks kept, since a line break ends a command
+// as `;` does. Only the words parsed out of it reach a title.
+func commandText(s string, seen *answerscrub.Seen) string {
+	return answerscrub.Scrub(strings.TrimSpace(printableText(answerscrub.Scrub(s, seen), true)), seen)
+}
+
+// printableText maps whitespace to a space (a line break kept as one when
+// keepLines) and drops every other non-printing character.
+func printableText(s string, keepLines bool) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == utf8.RuneError:
+			return -1
+		case keepLines && r == '\n':
+			return r
+		case unicode.IsSpace(r):
+			return ' '
+		case !unicode.IsPrint(r):
+			return -1
+		}
+		return r
+	}, s)
 }
 
 func shortClusterRef(raw string) string {
@@ -758,67 +807,67 @@ var staticPlannedToolTitles = map[string]string{
 	"execute_code":                                 "Running analysis script.",
 }
 
-func describePlannedTool(toolName string, parsedArgs map[string]any) string {
+func describePlannedTool(toolName string, parsedArgs map[string]any, seen *answerscrub.Seen) string {
 	if s, ok := staticPlannedToolTitles[toolName]; ok {
 		return s
 	}
 	switch {
 	case toolName == "mcp__gke__get_cluster":
-		if c := shortClusterRef(extractArgStr(parsedArgs, "name", "cluster", "cluster_name")); c != "" {
+		if c := shortClusterRef(extractArgStr(parsedArgs, seen, "name", "cluster", "cluster_name")); c != "" {
 			return "Inspecting GKE cluster " + c + "."
 		}
 		return "Inspecting GKE cluster configuration."
 	case strings.HasPrefix(toolName, "mcp__gke__"):
-		if c := shortClusterRef(extractArgStr(parsedArgs, "name", "cluster", "cluster_name")); c != "" {
+		if c := shortClusterRef(extractArgStr(parsedArgs, seen, "name", "cluster", "cluster_name")); c != "" {
 			return "Querying GKE cluster state (" + c + ")."
 		}
 		return "Querying GKE cluster state."
 	case strings.HasPrefix(toolName, "mcp__platform_control__"):
-		if c := shortClusterRef(extractArgStr(parsedArgs, "cluster_name", "name", "cluster")); c != "" {
+		if c := shortClusterRef(extractArgStr(parsedArgs, seen, "cluster_name", "name", "cluster")); c != "" {
 			return "Querying platform control state (" + c + ")."
 		}
 		return "Querying platform control state."
 	case toolName == "terminal" || toolName == "kubectl" || toolName == "run_kubectl" || toolName == "bash":
-		return describeShellTool(toolName, parsedArgs)
+		return describeShellTool(toolName, parsedArgs, seen)
 	case toolName == kanbanCreateTool:
-		if t := shortCardClusterOrTitle(extractArgStr(parsedArgs, "title")); t != "" {
+		if t := shortCardClusterOrTitle(extractArgStr(parsedArgs, seen, "title")); t != "" {
 			return "Delegating specialist task: " + t + "."
 		}
 		return "Delegating task to specialist agent."
 	case strings.HasPrefix(toolName, "kanban_"):
 		return "Updating task status on the Kanban board."
 	case toolName == "read_file":
-		if p := shortFilePath(extractArgStr(parsedArgs, "path", "file_path", "filepath")); p != "" {
+		if p := shortFilePath(extractArgStr(parsedArgs, seen, "path", "file_path", "filepath")); p != "" {
 			return "Reading " + p + "."
 		}
 		return "Reading file in the workspace."
 	case toolName == "search_files" || toolName == "find_by_name" || toolName == "list_dir" || toolName == "glob":
-		if p := shortFilePath(extractArgStr(parsedArgs, "path", "pattern", "query")); p != "" {
+		if p := shortFilePath(extractArgStr(parsedArgs, seen, "path", "pattern", "query")); p != "" {
 			return "Inspecting workspace files (" + p + ")."
 		}
 		return "Inspecting files in the workspace."
 	case toolName == "patch" || toolName == "edit_file" || toolName == "replace_in_file":
-		if p := shortFilePath(extractArgStr(parsedArgs, "path", "file_path", "filepath")); p != "" {
+		if p := shortFilePath(extractArgStr(parsedArgs, seen, "path", "file_path", "filepath")); p != "" {
 			return "Editing " + p + "."
 		}
 		return "Editing a file in the agent workspace."
 	case toolName == "write_file" || toolName == "create_file":
-		if p := shortFilePath(extractArgStr(parsedArgs, "path", "file_path", "filepath")); p != "" {
+		if p := shortFilePath(extractArgStr(parsedArgs, seen, "path", "file_path", "filepath")); p != "" {
 			return "Writing " + p + "."
 		}
 		return "Writing a file in the agent workspace."
 	case toolName == "tool_search":
-		if q := extractArgStr(parsedArgs, "query", "pattern"); q != "" {
+		if q := extractArgStr(parsedArgs, seen, "query", "pattern"); q != "" {
 			return "Searching available tools (" + capRunes(q, toolSearchQueryCap) + ")."
 		}
 		return "Searching available tools."
 	case toolName == "tool_describe":
-		if n := extractArgStr(parsedArgs, "name", "tool_name"); n != "" {
+		if n := extractArgStr(parsedArgs, seen, "name", "tool_name"); n != "" {
 			return "Inspecting tool schema (" + capRunes(n, toolSearchQueryCap) + ")."
 		}
 		return "Inspecting tool schema."
 	case toolName == "skill_view":
-		if s := extractArgStr(parsedArgs, "name", "skill", "skill_name"); s != "" {
+		if s := extractArgStr(parsedArgs, seen, "name", "skill", "skill_name"); s != "" {
 			return "Loading skill " + capRunes(s, shortClusterRefCap) + "."
 		}
 		return "Loading skill instructions."
@@ -827,15 +876,15 @@ func describePlannedTool(toolName string, parsedArgs map[string]any) string {
 	}
 }
 
-func describeShellTool(toolName string, parsedArgs map[string]any) string {
+func describeShellTool(toolName string, parsedArgs map[string]any, seen *answerscrub.Seen) string {
 	if parsedArgs == nil {
 		if toolName == "kubectl" || toolName == "run_kubectl" {
 			return "Querying Kubernetes cluster resources."
 		}
 		return "Running cluster and workspace diagnostics."
 	}
-	cmd := extractArgStr(parsedArgs, "command", "cmd")
-	cluster := shortClusterRef(extractArgStr(parsedArgs, "cluster", "cluster_name", "context"))
+	cmd := extractArgWith(parsedArgs, seen, commandText, "command", "cmd")
+	cluster := shortClusterRef(extractArgStr(parsedArgs, seen, "cluster", "cluster_name", "context"))
 	if cluster == "" {
 		if m := cmdClusterFlagRe.FindStringSubmatch(cmd); len(m) > 1 {
 			cluster = shortClusterRef(m[1])
@@ -1020,7 +1069,7 @@ func matchWorkerDeliveryRun(runs []*taskRun, d hookDelivery) *taskRun {
 	if cid == "" {
 		effectiveTool, parsed := unwrapHermesToolCall(d.ToolName, d.ToolInput)
 		if strings.HasPrefix(effectiveTool, "kanban_") {
-			cid = extractArgStr(parsed, "card_id", "task_id", "id")
+			cid = extractArgStr(parsed, nil, "card_id", "task_id", "id")
 		}
 	}
 	if cid != "" {
@@ -1051,7 +1100,7 @@ func cardWorkerRun(runs []*taskRun, d hookDelivery) *taskRun {
 	cid := extractKanbanCardIDFromCwd(d.Cwd)
 	if cid == "" {
 		if tool, parsed := unwrapHermesToolCall(d.ToolName, d.ToolInput); strings.HasPrefix(tool, "kanban_") {
-			cid = extractArgStr(parsed, "card_id", "task_id", "id")
+			cid = extractArgStr(parsed, nil, "card_id", "task_id", "id")
 		}
 	}
 	if cid == "" {

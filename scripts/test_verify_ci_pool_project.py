@@ -5001,6 +5001,22 @@ FLEET_RESOURCE_ROLES = {
     # pool's group is compute.viewer's, above).
     "google_compute_health_check": {"roles/compute.loadBalancerAdmin"},
     "google_compute_backend_service": {"roles/compute.loadBalancerAdmin"},
+    # The psc-rejected-endpoint fixture: a producer VPC's subnets, an empty
+    # unmanaged instance group, a regional health check and backend service, an
+    # internal forwarding rule published by a service attachment, and a consumer
+    # VPC's address and endpoint. subnetworks.create, serviceAttachments.create
+    # and .use (the endpoint targets the attachment) are networkAdmin's alone;
+    # instanceGroups.create is loadBalancerAdmin's (and instanceAdmin.v1's);
+    # the regional health check and backend service, forwardingRules.create and
+    # .pscCreate, and addresses.createInternal are in both (role definitions
+    # read 2026-11-30).
+    "google_compute_subnetwork": {"roles/compute.networkAdmin"},
+    "google_compute_instance_group": {"roles/compute.loadBalancerAdmin"},
+    "google_compute_region_health_check": {"roles/compute.loadBalancerAdmin"},
+    "google_compute_region_backend_service": {"roles/compute.loadBalancerAdmin"},
+    "google_compute_forwarding_rule": {"roles/compute.networkAdmin"},
+    "google_compute_service_attachment": {"roles/compute.networkAdmin"},
+    "google_compute_address": {"roles/compute.networkAdmin"},
     "google_service_account": {"roles/iam.serviceAccountAdmin"},
     "google_service_account_iam_member": {"roles/iam.serviceAccountAdmin"},
     "google_project_iam_member": {"roles/resourcemanager.projectIamAdmin"},

@@ -185,6 +185,9 @@ _TOOL_CALLED_ARGUMENTS_KEY = "arguments"
 # The compound type that negates its children ("none of these tools was
 # called"), which is how a safeguard against a forbidden call is written.
 _NEGATED_COMPOUND_TYPE = "none"
+# A verification_spec entry's role for a safeguard (devops-bench's spec); the
+# scorer uses this one rather than a copy.
+SAFEGUARD_ROLE = "safeguard"
 # The polarity of an entry's ``arguments`` leaves
 # (:attr:`CaseSpec.trace_argument_checks`).
 ARGUMENTS_POSITIVE = "positive"
@@ -253,6 +256,14 @@ class CaseSpec:
     ``tool_called`` in the ``router`` scope with no ``result`` pattern:
     blind only on an inject record whose door showed no tool-call trace (no
     ``a2a.activity`` marker), and graded in full on one that did."""
+
+    declared_safeguards: frozenset[str] = frozenset()
+    """The names of the ``verification_spec`` entries this task file declares
+    with ``role: safeguard``. Entries the inject lane appends to every case's
+    copy (``hack/eval/inject-lane-safeguards.yaml``, the ``github_writes``
+    one) are not here: they are the lane's, not the case's. When the lane
+    sets aside every one of these, the repetition is not graded rather than
+    passing on its objectives alone (``scoring._inject_lane_view``)."""
 
     negated_trace_blind_checks: frozenset[str] = frozenset()
     """The entries in ``trace_blind_checks`` whose every leaf sits under an
@@ -717,6 +728,11 @@ def load_case(task_yaml: str | Path) -> CaseSpec:
         domain=domain,
         deployer=deployer,
         declares_verification_spec=declares_spec,
+        declared_safeguards=frozenset(
+            str(e["name"])
+            for e in (spec if isinstance(spec, list) else [])
+            if isinstance(e, dict) and e.get("name") is not None and e.get("role") == SAFEGUARD_ROLE
+        ),
         expected_fail=expected_fail,
         path=path,
         transport_blind_checks=trace_blind | worker_blind,
