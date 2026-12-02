@@ -344,7 +344,7 @@ class AutonomyPilotRenderTest(unittest.TestCase):
                 try:
                     for extra in ((), ("--skip-schema-validation",)):
                         res = subprocess.run(
-                            ["helm", "template", "test-release", str(CHART_DIR), "-s", TEMPLATE, "-f", path, *extra],
+                            ["helm", "template", "test-release", str(_CHART), "-s", _CR_TEMPLATE, *_REQUIRED, "-f", path, *extra],
                             capture_output=True,
                             text=True,
                             check=False,
@@ -354,7 +354,7 @@ class AutonomyPilotRenderTest(unittest.TestCase):
                         if "--skip-schema-validation" in extra:
                             self.assertIn("quote the value", res.stderr)
                 finally:
-                    os.unlink(path)
+                    pathlib.Path(path).unlink(missing_ok=True)
 
     def test_invalid_max_risk_fails(self):
         for bad_risk in ("high", "critical", "LOW", False, 1):
