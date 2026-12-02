@@ -212,8 +212,8 @@ publisher are the two processes in the install that talk to GCP on a schedule.
 
 The scope publisher is the second scheduled caller. The operator
 starts it as a Job every 15 minutes, and soon after the membership fields of `spec.scope` change,
-while the scope declares a folder, organisation, Shared VPC host or Metrics Scope. It resolves the
-same members through the broker's `scope` role, under a ServiceAccount of its own, and writes them
+for any scope (#7106): with explicit projects alone or no scope block it only lists the clusters
+of the management project and the explicit projects. It resolves the declared members through the broker's `scope` role, under a ServiceAccount of its own, and writes them
 to the `<name>-resolved-scope` ConfigMap, which the A2A gateway reads before it admits a target
 that `spec.scope.projects` does not list. The broker confers that role only where the chart
 renders the gateway pod admission policy. The operator still holds no GCP credential.

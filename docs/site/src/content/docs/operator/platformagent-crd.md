@@ -1449,9 +1449,9 @@ condition on the `PlatformAgent` says whether the resolved scope is current.
 The resolved scope also lists the clusters of the agent's own project and of each project named
 in `projects` that no `exclude.projects` entry matches. It is published for every scope, explicit
 projects alone or no `scope` block included, wherever the chart renders the gateway-pod admission
-policy. The delegate tool's list of in-scope clusters and the helper scripts' cluster lists read
-it. A project named in `projects` is still admitted directly, whether or not the resolved scope
-is current.
+policy. The delegate tool's list of in-scope clusters reads it; the helper scripts still list the
+agent's own project and the explicit projects live. A project named in `projects` is still
+admitted directly, whether or not the resolved scope is current.
 
 ### Rolling the release back past the scope fields
 

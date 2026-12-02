@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -808,6 +809,7 @@ func TestReconcileScopePublisher(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		assertNoIdentity(t, cl, agent)
 		if jobs := scopePublisherJobs(t, cl, agent); len(jobs) != 0 {
 			t.Errorf("Jobs = %d, want none", len(jobs))
 		}
@@ -832,6 +834,15 @@ func TestReconcileScopePublisher(t *testing.T) {
 		if meta.FindStatusCondition(agent.Status.Conditions, scopeResolvedConditionType) == nil {
 			t.Fatal("no ScopeResolved condition after the first pass")
 		}
+		// The publisher's write, as it merge-patches the one key.
+		cm := &corev1.ConfigMap{}
+		if err := cl.Get(ctx, types.NamespacedName{Name: scopeResolvedConfigMapName(agent), Namespace: agent.Namespace}, cm); err != nil {
+			t.Fatal(err)
+		}
+		cm.Data = map[string]string{scopeResolvedDataKey: `{"v":1}`}
+		if err := cl.Update(ctx, cm); err != nil {
+			t.Fatal(err)
+		}
 		t.Setenv(a2aGatewayPodPolicyEnvVar, "")
 		outcome, err = r.reconcileScopePublisher(ctx, agent, now.Add(time.Minute))
 		if err != nil {
@@ -844,6 +855,13 @@ func TestReconcileScopePublisher(t *testing.T) {
 		}
 		if c := meta.FindStatusCondition(agent.Status.Conditions, scopeResolvedConditionType); c != nil {
 			t.Errorf("ScopeResolved %+v survived, want it cleared", c)
+		}
+		// No frozen document for the gateway's cluster page to read.
+		if err := cl.Get(ctx, types.NamespacedName{Name: scopeResolvedConfigMapName(agent), Namespace: agent.Namespace}, cm); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := cm.Data[scopeResolvedDataKey]; ok {
+			t.Errorf("the resolved scope survived: %v", cm.Data)
 		}
 	})
 
@@ -1009,5 +1027,54 @@ func TestKubeProxyReadsTheScopeDeclaration(t *testing.T) {
 	c := buildKubeProxyDeployment(agent, "", true, "tls-hash").Spec.Template.Spec.Containers[0]
 	if host, found := brokerEnvValue(c.Env, "KUBE_PROXY_EXCLUDE_HOST_CLUSTER_ID"); found {
 		t.Errorf("a harness naming no cluster rendered KUBE_PROXY_EXCLUDE_HOST_CLUSTER_ID = %q", host)
+	}
+}
+
+// clearResolvedScope takes the publisher's key out of the owned ConfigMap and
+// leaves any other key, and leaves a ConfigMap this PlatformAgent doesn't
+// control alone. (TestReconcileScopePublisher can't see this: the fake
+// client's apply drops the data a real server would keep.)
+func TestClearResolvedScopeRemovesOnlyThePublishersKey(t *testing.T) {
+	ctx := context.Background()
+	agent := scopePublisherAgent()
+	for _, tc := range []struct {
+		name    string
+		owned   bool
+		wantKey bool
+	}{
+		{"owned", true, false},
+		{"not ours", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cm := buildResolvedScopeConfigMap(agent)
+			cm.Data = map[string]string{scopeResolvedDataKey: `{"v":1}`, "other": "kept"}
+			r, cl := scopePublisherReconciler(t, agent)
+			if tc.owned {
+				if err := ctrl.SetControllerReference(agent, cm, r.Scheme); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := cl.Create(ctx, cm); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.clearResolvedScope(ctx, agent); err != nil {
+				t.Fatal(err)
+			}
+			got := &corev1.ConfigMap{}
+			if err := cl.Get(ctx, types.NamespacedName{Name: cm.Name, Namespace: cm.Namespace}, got); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := got.Data[scopeResolvedDataKey]; ok != tc.wantKey {
+				t.Errorf("publisher's key present = %v, want %v", ok, tc.wantKey)
+			}
+			if got.Data["other"] != "kept" {
+				t.Errorf("another key went: %v", got.Data)
+			}
+		})
+	}
+	// No ConfigMap is no error.
+	r, _ := scopePublisherReconciler(t, agent)
+	if err := r.clearResolvedScope(ctx, agent); err != nil {
+		t.Errorf("no ConfigMap: %v", err)
 	}
 }

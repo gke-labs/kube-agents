@@ -246,8 +246,8 @@ func scopeBrokerRoleEnabled(agent *agentv1alpha1.PlatformAgent) bool {
 // PlatformAgent's (owned), and the broker confers the scope role. Whatever
 // spec.scope declares (#7106): a scope of explicit projects alone, or no scope
 // block, still gets a document, whose clusters map lists the management
-// project's and the explicit projects' clusters, for the readers of that map
-// (the gateway's in-scope cluster page, the helper scripts).
+// project's and the explicit projects' clusters, for the gateway's in-scope
+// cluster page (the helper scripts list those projects live either way).
 func scopePublisherMayRun(agent *agentv1alpha1.PlatformAgent, owned bool) bool {
 	return owned && scopeBrokerRoleEnabled(agent)
 }
@@ -870,6 +870,12 @@ func (r *PlatformAgentReconciler) reconcileScopePublisher(ctx context.Context, a
 	// install without the gateway pod policy, or with a foreign account on
 	// the name, reads as it did.
 	if !mayRun && !scopeHasResolvableMembers(agent) {
+		// And no document: one a publisher wrote while it could run would
+		// otherwise stay, frozen, and the gateway's in-scope cluster page
+		// reads its clusters map with no freshness check.
+		if err := r.clearResolvedScope(ctx, agent); err != nil {
+			return scopePublisherOutcome{}, err
+		}
 		return scopePublisherOutcome{}, nil
 	}
 	// No Job where the broker would refuse it, and the condition says
@@ -920,6 +926,24 @@ func (r *PlatformAgentReconciler) reconcileScopePublisher(ctx context.Context, a
 		outcome.requeue = fresh
 	}
 	return outcome, nil
+}
+
+// clearResolvedScope removes the publisher's data key from the owned
+// resolved-scope ConfigMap, if it holds one. The operator applies the
+// ConfigMap with no data, so server-side apply never resets the key itself.
+func (r *PlatformAgentReconciler) clearResolvedScope(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
+	cm := &corev1.ConfigMap{}
+	if err := r.Get(ctx, types.NamespacedName{Name: scopeResolvedConfigMapName(agent), Namespace: agent.Namespace}, cm); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if _, ok := cm.Data[scopeResolvedDataKey]; !ok || !metav1.IsControlledBy(cm, agent) {
+		return nil
+	}
+	patch := client.RawPatch(types.MergePatchType, []byte(`{"data":{"`+scopeResolvedDataKey+`":null}}`))
+	if err := r.Patch(ctx, cm, patch); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	return nil
 }
 
 // removeScopePublisher deletes what reconcileScopePublisher rendered, owned

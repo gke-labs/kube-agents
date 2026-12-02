@@ -3320,6 +3320,7 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
 {{- $chartSurgePods := 0 -}}
 {{- /* The scope publisher's Job pods in the totals, for the refusal's note. */ -}}
 {{- $spPods := 0 -}}
+{{- $spCountedBefore := false -}}
 {{- $spReqCpu := 0 -}}
 {{- $spLimCpu := 0 -}}
 {{- $spReqMem := 0 -}}
@@ -3869,6 +3870,16 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
   {{- if $policy -}}
     {{- $n := $sp.pods | default 1 | int64 -}}
     {{- $spPods = $n -}}
+    {{- /* Before #7106 the pod counted only for a scope naming one of these; the
+           refusal says what changed only where this release changed it. */ -}}
+    {{- $scope := .Values.platformAgent.scope -}}
+    {{- if kindIs "map" $scope -}}
+      {{- range $field := list "folders" "organizations" "sharedVpcHosts" "metricsScopes" -}}
+        {{- if gt (len (index $scope $field | default list)) 0 -}}
+          {{- $spCountedBefore = true -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
     {{- $spReqCpu = mul $n ($sp.cpuMillisRequest | default 0 | int64) -}}
     {{- $spLimCpu = mul $n ($sp.cpuMillisLimit | default 0 | int64) -}}
     {{- $spReqMem = mul $n ($sp.memoryBytesRequest | default 0 | int64) -}}
@@ -3971,6 +3982,7 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
       "surgeRequestsEphemeral" $surgeEphReq "surgeLimitsEphemeral" $surgeEphLim
       "chartSurgePods" $chartSurgePods
       "scopePublisherPods" $spPods
+      "scopePublisherCountedBefore" $spCountedBefore
       "scopePublisherRequestsCpu" $spReqCpu "scopePublisherLimitsCpu" $spLimCpu
       "scopePublisherRequestsMemory" $spReqMem "scopePublisherLimitsMemory" $spLimMem
       "maxSessions" (include "kube-agents.clampInt64" ($session.maxSessions | default 0) | int64)
@@ -4317,7 +4329,8 @@ true
              scope naming a folder, organization, Shared VPC host or Metrics Scope before), so
              a quota that fit the release before reads what changed. */ -}}
       {{- if gt (int64 ($r.scopePublisherPods | default 0)) 0 -}}
-        {{- $ephNote = printf "%s\n(required includes the scope publisher's Job pod, which the operator starts every 15 minutes wherever the gateway pod policy is on, for every scope since this release; before, only for a scope naming a folder, organization, Shared VPC host or Metrics Scope: %d pod, %dm CPU and %dMi memory requested, %dm CPU and %dMi memory limit)" $ephNote (int64 $r.scopePublisherPods) (int64 $r.scopePublisherRequestsCpu) (div (int64 $r.scopePublisherRequestsMemory) 1048576) (int64 $r.scopePublisherLimitsCpu) (div (int64 $r.scopePublisherLimitsMemory) 1048576) -}}
+        {{- $spSince := ternary "" ", for every scope since this release; before, only for a scope naming a folder, organization, Shared VPC host or Metrics Scope" (eq (toString $r.scopePublisherCountedBefore) "true") -}}
+        {{- $ephNote = printf "%s\n(required includes the scope publisher's Job pod, which the operator starts every 15 minutes wherever the gateway pod policy is on%s: %d pod, %dm CPU and %dMi memory requested, %dm CPU and %dMi memory limit)" $ephNote $spSince (int64 $r.scopePublisherPods) (int64 $r.scopePublisherRequestsCpu) (div (int64 $r.scopePublisherRequestsMemory) 1048576) (int64 $r.scopePublisherLimitsCpu) (div (int64 $r.scopePublisherLimitsMemory) 1048576) -}}
       {{- end -}}
       {{- $report := printf "ResourceQuota %q in namespace %q has insufficient capacity for release %q:\n%s\n\nRemediation: increase the quota with:\n  %s\n(those values leave room for one rollout surge Pod, except for claim counts and storage, which a surge Pod does not add to)%s" $qName $ctx.Release.Namespace $ctx.Release.Name (join "\n" $shortfalls) $patchCmd $ephNote -}}
       {{- $quotaReports = append $quotaReports $report -}}

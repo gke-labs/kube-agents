@@ -751,6 +751,11 @@ class PreflightDecisionTest(unittest.TestCase):
         self.assertIn(
             f"{sp['pods']} pod, {sp['cpuMillisRequest']}m CPU and {sp['memoryBytesRequest'] // 1024**2}Mi memory"
             f" requested, {sp['cpuMillisLimit']}m CPU and {sp['memoryBytesLimit'] // 1024**2}Mi memory limit", on.stderr)
+        # A folder scope counted the pod before, so its refusal says nothing changed.
+        folder = self._render(quota, ["platformAgent.scope.folders[0]=1"])
+        self.assertNotEqual(folder.returncode, 0)
+        self.assertIn("required includes the scope publisher's Job pod", folder.stderr)
+        self.assertNotIn("since this release", folder.stderr)
         off = self._render(quota, ["admissionPolicy.enabled=false"])
         self.assertNotEqual(off.returncode, 0)
         self.assertNotIn("scope publisher", off.stderr)

@@ -46,13 +46,13 @@ func TestTheChartCountsTheScopePublishersJobPod(t *testing.T) {
 	}
 	var file struct {
 		ScopePublisher struct {
-			Pods                         int64    `json:"pods"`
-			CPUMillisRequest             int64    `json:"cpuMillisRequest"`
-			CPUMillisLimit               int64    `json:"cpuMillisLimit"`
-			MemoryBytesRequest           int64    `json:"memoryBytesRequest"`
-			MemoryBytesLimit             int64    `json:"memoryBytesLimit"`
-			EphemeralStorageBytesRequest int64    `json:"ephemeralStorageBytesRequest"`
-			EphemeralStorageBytesLimit   int64    `json:"ephemeralStorageBytesLimit"`
+			Pods                         int64 `json:"pods"`
+			CPUMillisRequest             int64 `json:"cpuMillisRequest"`
+			CPUMillisLimit               int64 `json:"cpuMillisLimit"`
+			MemoryBytesRequest           int64 `json:"memoryBytesRequest"`
+			MemoryBytesLimit             int64 `json:"memoryBytesLimit"`
+			EphemeralStorageBytesRequest int64 `json:"ephemeralStorageBytesRequest"`
+			EphemeralStorageBytesLimit   int64 `json:"ephemeralStorageBytesLimit"`
 		} `json:"scopePublisher"`
 	}
 	if err := yaml.UnmarshalStrict(raw, &file); err != nil {

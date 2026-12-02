@@ -558,9 +558,11 @@ class ListScopeClustersTest(unittest.TestCase):
 
     def test_an_explicit_only_scopes_answer_does_not_depend_on_the_document(self):
         # #7106: the publisher now runs for a scope of explicit projects alone,
-        # or no scope block, so those installs gain a document. Their answer
-        # (the management project and the explicit projects to list live, the
-        # excluded clusters left out) must be the one they get with none.
+        # or no scope block, so those installs gain a document. Their projects
+        # and statuses (the management project and the explicit projects to
+        # list live) and the excluded clusters must be the ones they get with
+        # none. The `note` may differ: a current document clears the "cannot
+        # be read" note, which nothing acts on without an unread row.
         for name, render in (
             ("explicit projects only", {"present": True, "projects": ["explicit-a", "explicit-b"],
                                         "exclude": {"projects": ["explicit-b"],
