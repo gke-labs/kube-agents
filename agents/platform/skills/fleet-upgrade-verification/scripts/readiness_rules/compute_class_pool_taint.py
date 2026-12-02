@@ -23,9 +23,8 @@ RULE_ID = "compute-class-pool-taint"
 ENTRY = 12
 CAN_BLOCK = False
 
-KIND_NODE_POOL = "NodePool"
-NODE_POOL_OBJECT_FORMAT = "NodePool/{name}"
 NODE_POOLS_KEY = "nodePools"
+POOL_CONFIG_KEY = "config"
 POOL_NAME_KEY = "name"
 POOL_VERSION_KEY = "version"
 POOL_PARSED_KEY = "parsed"
@@ -133,8 +132,8 @@ def _pool_records(cluster: dict | None, context: dict | None) -> list[dict]:
             name = str(p.get(POOL_NAME_KEY) or "")
             raw = raw_by_name.get(name, {})
             combined = {**raw, **p}
-            if not combined.get("config") and isinstance(raw.get("config"), dict):
-                combined["config"] = raw["config"]
+            if not combined.get(POOL_CONFIG_KEY) and isinstance(raw.get(POOL_CONFIG_KEY), dict):
+                combined[POOL_CONFIG_KEY] = raw[POOL_CONFIG_KEY]
             merged.append(combined)
             seen.add(name)
         for p in raw_pools:
@@ -144,31 +143,15 @@ def _pool_records(cluster: dict | None, context: dict | None) -> list[dict]:
     return [p for p in raw_pools if isinstance(p, dict)]
 
 
-def _nodes_by_pool(read) -> dict[str, list[dict]]:
-    grouped: dict[str, list[dict]] = {}
-    for item in rules.items_of_kind(rules.read_items(read), rules.KIND_NODE):
-        pool_name = rules.node_pool(item)
-        if pool_name:
-            grouped.setdefault(pool_name, []).append(item)
-    return grouped
-
-
-def _pool_compute_class(pool: dict, pool_nodes: list[dict] | None = None) -> str:
+def _pool_compute_class(pool: dict) -> str:
     config = rules.pool_config(pool)
     labels = config.get(POOL_LABELS_KEY)
     if not isinstance(labels, dict):
         labels = pool.get(POOL_LABELS_KEY)
-    if isinstance(labels, dict):
-        value = labels.get(tables.COMPUTE_CLASS_LABEL)
-        if value is not None and str(value).strip():
-            return str(value).strip()
-    for node_obj in pool_nodes or []:
-        node_labels = (node_obj.get("metadata") or {}).get(POOL_LABELS_KEY)
-        if isinstance(node_labels, dict):
-            value = node_labels.get(tables.COMPUTE_CLASS_LABEL)
-            if value is not None and str(value).strip():
-                return str(value).strip()
-    return ""
+    if not isinstance(labels, dict):
+        return ""
+    value = labels.get(tables.COMPUTE_CLASS_LABEL)
+    return str(value).strip() if value is not None else ""
 
 
 def _taints_carry_compute_class(taints, compute_class: str) -> bool:
@@ -184,7 +167,7 @@ def _taints_carry_compute_class(taints, compute_class: str) -> bool:
     return False
 
 
-def has_matching_compute_class_taint(pool: dict, compute_class: str, pool_nodes: list[dict] | None = None) -> bool:
+def has_matching_compute_class_taint(pool: dict, compute_class: str) -> bool:
     """Whether `pool` carries a `NoSchedule` or `NoExecute` taint for `compute_class`."""
     if not compute_class:
         return False
@@ -192,11 +175,7 @@ def has_matching_compute_class_taint(pool: dict, compute_class: str, pool_nodes:
     taints = config.get(POOL_TAINTS_KEY)
     if not isinstance(taints, list):
         taints = pool.get(POOL_TAINTS_KEY)
-    if _taints_carry_compute_class(taints, compute_class):
-        return True
-    if pool_nodes:
-        return all(_taints_carry_compute_class((n.get("spec") or {}).get(POOL_TAINTS_KEY), compute_class) for n in pool_nodes)
-    return False
+    return _taints_carry_compute_class(taints, compute_class)
 
 
 def _in_prefilter_boundary(minor: tuple[int, int] | None) -> bool:
@@ -218,20 +197,6 @@ def _version_affected(
     return _in_prefilter_boundary(current_minor)
 
 
-def _transition_label(
-    pool_minor: tuple[int, int] | None,
-    master_minor: tuple[int, int] | None,
-    target_minor: tuple[int, int] | None,
-) -> str:
-    current = pool_minor if pool_minor is not None else master_minor
-    effective_target = target_minor if target_minor is not None else current
-    if current is not None and effective_target is not None and current != effective_target:
-        return f"{tables.format_minor(current)} -> {tables.format_minor(effective_target)}"
-    if effective_target is not None:
-        return f"on {tables.format_minor(effective_target)}"
-    return "on 1.35"
-
-
 def check_compute_class_pool_taint(
     cluster: dict,
     member: dict | None = None,
@@ -246,19 +211,16 @@ def check_compute_class_pool_taint(
     target_minor = _resolve_target_minor(cluster, member, target, context)
     target_text = _resolve_target_text(cluster, member, target, context)
     master_minor = _resolve_master_minor(cluster, member, context)
-    nodes_by_pool = _nodes_by_pool(read)
     for pool in _pool_records(cluster, context):
         pool_name = str(pool.get(POOL_NAME_KEY) or "")
-        pool_nodes = nodes_by_pool.get(pool_name, [])
-        compute_class = _pool_compute_class(pool, pool_nodes)
+        compute_class = _pool_compute_class(pool)
         if not compute_class:
             continue
-        if has_matching_compute_class_taint(pool, compute_class, pool_nodes):
+        if has_matching_compute_class_taint(pool, compute_class):
             continue
         pool_minor = _to_minor(pool.get(POOL_PARSED_KEY)) or _to_minor(pool.get(POOL_VERSION_KEY))
         if not _version_affected(pool_minor, master_minor, target_minor):
             continue
-        transition = _transition_label(pool_minor, master_minor, target_minor)
         detail = FINDING_TEXT.format(
             pool=pool_name,
             label=tables.COMPUTE_CLASS_LABEL,
@@ -270,13 +232,8 @@ def check_compute_class_pool_taint(
                 "rule": RULE_ID,
                 "entry": ENTRY,
                 "grade": rules.GRADE_RISK,
-                "kind": KIND_NODE_POOL,
-                "namespace": "",
-                "name": pool_name,
-                "object": NODE_POOL_OBJECT_FORMAT.format(name=pool_name),
                 "pool": pool_name,
                 "compute_class": compute_class,
-                "transition": transition,
                 "pool_version": pool.get(POOL_VERSION_KEY),
                 "target_version": target_text,
                 "detail": detail,
@@ -299,10 +256,3 @@ def describe(finding: dict) -> str:
         compute_class=finding.get("compute_class", ""),
         taint_key=tables.COMPUTE_CLASS_TAINT_KEY,
     )
-
-
-check_compute_class_pool_taint.RULE_ID = RULE_ID
-check_compute_class_pool_taint.ENTRY = ENTRY
-check_compute_class_pool_taint.CAN_BLOCK = CAN_BLOCK
-check_compute_class_pool_taint.evaluate = evaluate
-check_compute_class_pool_taint.describe = describe

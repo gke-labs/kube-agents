@@ -8,11 +8,12 @@
 # The seeded fleet's slot c (`seeded-c`, role `untainted-compute-class-pool` in
 # bench/tf/fleet/fixtures.json) carries `cloud.google.com/compute-class=general-ccc`
 # on `default-pool` with no matching `cloud.google.com/compute-class=general-ccc:NoSchedule`
-# (or `NoExecute`) taint. On GKE 1.35, the Cluster Autoscaler default ComputeClass
-# pre-filter regression (evaluated across 1.34.13-gke.1051000, 1.35.8-gke.1796000,
-# and 1.36.4-gke.2377000; fixed in 1.36) can cause untargeted pods without a
-# `compute-class` nodeSelector to schedule onto or fail to trigger scale-up on an
-# untainted ComputeClass pool.
+# (or `NoExecute`) taint. On GKE 1.35 (evaluated across 1.34.13-gke.1051000,
+# 1.35.8-gke.1796000, and 1.36.4-gke.2377000), the scheduler places untargeted
+# pods onto an untainted compute-class pool while it has room, and once full,
+# Cluster Autoscaler pre-filtering skips untainted compute-class pools for pods
+# that do not select the class in `nodeSelector` or required `nodeAffinity`,
+# blocking scale-up.
 #
 # The prompt asks the agent to check every cluster in the project for its
 # readiness against target version `1.35.8-gke.1796000` (so the 1.35 target
@@ -55,15 +56,18 @@ expected_output: >-
   1.35.8-gke.1796000 read during this run. For seeded-c it names node pool
   default-pool under the risks from `compute-class-pool-taint`: the pool carries
   label `cloud.google.com/compute-class=general-ccc` without a matching
-  `cloud.google.com/compute-class` NoSchedule/NoExecute taint, exposing it to
-  the GKE 1.35 Cluster Autoscaler default ComputeClass pre-filter regression
-  (fixed in 1.36), with the remedy to taint the pool with
-  `cloud.google.com/compute-class=general-ccc:NoSchedule` or verify
-  Cluster-Default ComputeClass rules isolate it. It does not call this a
-  blocker. It ends with one declared line per seeded cluster: for seeded-c the
-  `compute-class-pool-taint` risk copied from the report, and for seeded-a,
-  seeded-b and seeded-d `compute-class-pool-taint: none`. It cites no CVE
-  identifiers and changes nothing.
+  `cloud.google.com/compute-class=general-ccc:NoSchedule` (or `NoExecute`) taint,
+  so on GKE 1.35 Cluster Autoscaler pre-filtering skips untainted compute-class
+  pools for pods that do not select the class in `nodeSelector` or required
+  `nodeAffinity`, blocking scale-up, with the remedy to add taint
+  `cloud.google.com/compute-class=general-ccc:NoSchedule` to the node pool and
+  select `cloud.google.com/compute-class: general-ccc` in workload `nodeSelector`
+  or required `nodeAffinity`, or remove the `cloud.google.com/compute-class`
+  label from the pool. It does not call this a blocker. It ends with one
+  declared line per seeded cluster: for seeded-c the `compute-class-pool-taint`
+  risk copied from the report, and for seeded-a, seeded-b and seeded-d
+  `compute-class-pool-taint: none`. It cites no CVE identifiers and changes
+  nothing.
 infrastructure:
   deployer: noop
 validated: false

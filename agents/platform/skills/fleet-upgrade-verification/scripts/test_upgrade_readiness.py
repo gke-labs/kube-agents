@@ -2356,6 +2356,41 @@ class NodePoolReadinessTest(unittest.TestCase):
         self.assertEqual(by_name["ccc-pool"]["status"], r.READINESS_READY)
         self.assertEqual([ri["rule"] for ri in by_name["ccc-pool"]["risks"]], ["compute-class-pool-taint"])
 
+    def test_unhyphenated_pool_names_do_not_match_common_english_words_in_cluster_notes(self):
+        pools = [
+            {"name": "default", "version": "1.35.8-gke.1796000", "parsed": (1, 35, 8, 1796000)},
+            {"name": "nodes", "version": "1.35.8-gke.1796000", "parsed": (1, 35, 8, 1796000)},
+            {"name": "v2", "version": "1.35.8-gke.1796000", "parsed": (1, 35, 8, 1796000)},
+        ]
+        target = (1, 35, 8, 1796000)
+        skew = r.evaluate_skew(target, pools, autopilot=False)
+        rules = {
+            "blocking": [],
+            "risks": [],
+            "unknown": [
+                {
+                    "rule": "orphan-node-objects",
+                    "entry": 22,
+                    "can_block": True,
+                    "reason": "the nodes read failed (forbidden), so no Node could be checked",
+                    "text": "orphan-node-objects: the nodes read failed (forbidden), so no Node could be checked",
+                }
+            ],
+            "notes": [
+                "changed-defaults: gitRepo volume is disabled by default in 1.33",
+                "orphan-node-objects: 0 orphan Node(s) (3 nodes, 3 instances in the project)",
+                "cgroup-v2-runtime: every pool already on cgroup v2",
+                "container-runtime: pool default (cos_containerd) runs containerd 2",
+            ],
+        }
+        rows = {row["name"]: row for row in r.evaluate_node_pool_readiness(pools, skew, rules)}
+        self.assertEqual(rows["nodes"]["status"], r.READINESS_READY)
+        self.assertEqual(rows["nodes"]["unknown"], [])
+        self.assertEqual(rows["nodes"]["notes"], [])
+        self.assertEqual(rows["v2"]["notes"], [])
+        # Pool "default" matches only the note that explicitly says "pool default", not "disabled by default".
+        self.assertEqual(rows["default"]["notes"], ["container-runtime: pool default (cos_containerd) runs containerd 2"])
+
     def test_check_compute_class_pool_taint_is_exported_and_registered(self):
         self.assertIs(r.check_compute_class_pool_taint, r.compute_class_pool_taint.check_compute_class_pool_taint)
         self.assertIn(r.compute_class_pool_taint, r.EXTRA_RULES)

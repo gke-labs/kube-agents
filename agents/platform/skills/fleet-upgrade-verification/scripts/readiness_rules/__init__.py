@@ -3,7 +3,8 @@ readiness_rules — the per-entry rules `upgrade_readiness.EXTRA_RULES` runs aft
 maintenance and skew rules of `fleet_upgrade_report.py --readiness`.
 
 One or more modules per entry of docs/designs/upgrade-failure-catalogue.md (entry 10 has two,
-the version side and the add-on matrix), and after them the plan-level rules, which grade the
+the version side and the add-on matrix; entry 12 has two, removed-node-label and
+compute-class-pool-taint), and after them the plan-level rules, which grade the
 upgrade plan rather than a catalogue scenario (the rollout-sequence precheck). Each module exposes:
 
 - `RULE_ID`, the slug the report keys the rule's counts under and stamps on its findings;

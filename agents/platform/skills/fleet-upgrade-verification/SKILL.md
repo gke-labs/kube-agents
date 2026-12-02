@@ -330,7 +330,7 @@ rule said so); `ready` only when every rule was evaluated and none blocks. A ris
 verdict, and neither does an unknown from a rule that declares it can never block, which is
 reported in the note. In the JSON each member carries `readiness.rules` (per rule id: its entry,
 whether it can block, and a count of its blocking, risk, unknown and note entries),
-`rule_blocking`, `risks` and `unknown` (the findings across rules, once: `rule`, `entry`, `text`; an unknown adds `reason` and `can_block`), `notes`, `addons` (the add-on inventory rows), `read_errors` (per kind), `audit_log` (per read), `diagnosis_insights` and `diagnosis_insights_limitation`; the top-level
+`rule_blocking`, `risks` and `unknown` (the findings across rules, once: `rule`, `entry`, `text`; an unknown adds `reason` and `can_block`), `notes`, `node_pools` (the per-node-pool readiness rows), `addons` (the add-on inventory rows), `read_errors` (per kind), `audit_log` (per read), `diagnosis_insights` and `diagnosis_insights_limitation`; the top-level
 `readiness` block counts the members with risks (`members_with_risks`). `notes[]` are strings prefixed `<rule id>: <text>`; `rule_blocking[]`, `risks[]` and `unknown[]` are objects with `rule` and `text`. A per-rule question is answered from the JSON per member by [the recipe](references/readiness-rules.md#a-per-rule-answer): a note is an entry unless the question is for a risk or blocker (its finding-only form); `none` where `readiness.rules.<id>` counts nothing. A failed
 `get-credentials`, PDB read or webhook read is listed under the table as a read failure for that
 member and sets exit code 1, like a failed gcloud read. A failed `get-credentials` or PDB read
@@ -434,7 +434,9 @@ it too and name each `stalled` member with its elapsed time and the previous run
 observation rather than a fault: a member whose wave has not been scheduled yet reads the same
 as one that is stuck, and the elapsed time is what lets the user tell them apart. A first-run
 baseline line means there is nothing to compare yet; say when to run again. When the run printed
-a readiness table, paste it too and name each `blocked` member with what blocks it as the table
+a readiness table, paste it (and the node-pool readiness table when the question asks for per-pool
+readiness or a pool has its own blockers or risks) and name each `blocked` member with what blocks
+it as the table
 states it: the PDB by `namespace/name` with its field and workload, the exclusion by name with
 its scope and end time and that it holds back automatic upgrades only, the webhook as
 `configuration/webhook` with its configuration kind, why its backend is unreachable and what it

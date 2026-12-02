@@ -595,11 +595,15 @@ DIAGNOSIS_INSIGHT_NOTE_SEPARATOR = ", "
 
 # Per-node-pool readiness breakdown (`members[].readiness.node_pools`).
 POOL_FINDING_KEY = "pool"
+POOL_NAME_FIELD = "name"
+POOL_VERSION_FIELD = "version"
 POOL_LIST_KEYS = ("pools", "pools_crossing", "pools_below_target", "node_pools")
 POOL_NAME_KEYS = ("pool", "name")
 POOL_TEXT_KEYS = (TEXT_KEY, DETAIL_KEY, REASON_KEY)
 POOL_PREFIX = "pool "
+POOL_HYPHEN = "-"
 POOL_TOKEN_BOUNDARY_FORMAT = r"(?<![A-Za-z0-9_-]){name}(?![A-Za-z0-9_-])"
+POOL_EXPLICIT_REF_FORMAT = r"(?:\bpool(?:\(s\))?\s+|^(?:[a-z0-9-]+:\s+)?){name}(?![A-Za-z0-9_-])"
 POOL_NOTE_SEPARATOR = "; "
 
 
@@ -2219,7 +2223,8 @@ def _finding_pools(entry, known_pools: list[str]) -> list[str]:
     if not texts:
         return []
     for pool_name in known_pools:
-        pattern = re.compile(POOL_TOKEN_BOUNDARY_FORMAT.format(name=re.escape(pool_name)))
+        fmt = POOL_TOKEN_BOUNDARY_FORMAT if POOL_HYPHEN in pool_name else POOL_EXPLICIT_REF_FORMAT
+        pattern = re.compile(fmt.format(name=re.escape(pool_name)))
         if any(pattern.search(text) for text in texts) and pool_name not in matched:
             matched.append(pool_name)
     return matched
@@ -2232,16 +2237,16 @@ def evaluate_node_pool_readiness(pools: list[dict], skew: dict, rules: dict | No
     known_pools: list[str] = []
     for pool in pools or []:
         if isinstance(pool, dict):
-            name = str(pool.get("name") or "")
+            name = str(pool.get(POOL_NAME_FIELD) or "")
             if name and name not in known_pools:
                 known_pools.append(name)
     skew_dict = skew if isinstance(skew, dict) else {}
     skew_applicable = bool(skew_dict.get("applicable", True))
     skew_reason = skew_dict.get("reason")
     skew_by_pool = {
-        str(p.get("name") or ""): p
+        str(p.get(POOL_NAME_FIELD) or ""): p
         for p in (skew_dict.get("pools") or [])
-        if isinstance(p, dict) and str(p.get("name") or "")
+        if isinstance(p, dict) and str(p.get(POOL_NAME_FIELD) or "")
     }
     skew_unknown = {str(name) for name in (skew_dict.get("unknown") or []) if name}
 
@@ -2268,8 +2273,8 @@ def evaluate_node_pool_readiness(pools: list[dict], skew: dict, rules: dict | No
     for pool in pools or []:
         if not isinstance(pool, dict):
             continue
-        name = str(pool.get("name") or "")
-        version = pool.get("version")
+        name = str(pool.get(POOL_NAME_FIELD) or "")
+        version = pool.get(POOL_VERSION_FIELD)
         if not skew_applicable:
             pool_skew = {
                 "verdict": SKEW_NOT_APPLICABLE,

@@ -1,7 +1,7 @@
 # Readiness rules, one per catalogue entry
 
 The per-entry rules `fleet_upgrade_report.py --readiness` runs after the PodDisruptionBudget,
-webhook, maintenance and skew rules: one module per entry of the repository's upgrade-failure
+webhook, maintenance and skew rules: one or more modules per entry of the repository's upgrade-failure
 catalogue (its design document names the twenty-six; entries 21 to 26 are the support-case rules, each reading a list the report makes once per project or per location) under `scripts/readiness_rules/`, registered in
 `EXTRA_RULES` in `scripts/upgrade_readiness.py` in catalogue-entry order, which is the order the
 table and the JSON list their findings in. The package docstring in
@@ -154,14 +154,17 @@ numbered rule, and is listed last here.
   when the Node read failed. Action: Replace the label in the selector with its GA name
   (`kubernetes.io/arch`, `topology.kubernetes.io/zone`) before the pool crosses the drop.
 - `compute-class-pool-taint` (Untainted ComputeClass node pool), entry 12, risk. Reads: Every node
-  pool in `cluster.nodePools` (`context["pools"]`, plus live Node labels/taints when read) carrying
-  `cloud.google.com/compute-class` without a matching `cloud.google.com/compute-class`
-  `NoSchedule`/`NoExecute` taint when the pool's running minor or the target minor is 1.35 (GKE 1.35
-  Cluster Autoscaler default ComputeClass pre-filter regression, evaluated across `1.34.13-gke.1051000`,
-  `1.35.8-gke.1796000`, and `1.36.4-gke.2377000`; fixed in 1.36). Autopilot members are not graded.
-  Action: Taint the pool with `cloud.google.com/compute-class=<class>:NoSchedule` (or verify
-  Cluster-Default ComputeClass rules isolate it) so general workloads without a `compute-class`
-  nodeSelector do not trigger scale-up of the specialized pool on GKE 1.35.
+  pool in `cluster.nodePools` (`context["pools"]`) carrying `cloud.google.com/compute-class` in its
+  labels without a matching `cloud.google.com/compute-class=<class>` `NoSchedule` or `NoExecute`
+  taint when the target minor is 1.35 (or when no target is resolved and the pool's or control
+  plane's running minor is 1.35; GKE 1.35 Cluster Autoscaler pre-filtering boundary, evaluated
+  across `1.34.13-gke.1051000`, `1.35.8-gke.1796000`, and `1.36.4-gke.2377000`): on GKE 1.35 the
+  scheduler places untargeted pods onto an untainted compute-class pool while it has room, and once
+  full, Cluster Autoscaler pre-filtering skips untainted compute-class pools for pods that do not
+  select the class in `nodeSelector` or required `nodeAffinity`, blocking scale-up. Autopilot
+  members are not graded. Action: Add taint `cloud.google.com/compute-class=<class>:NoSchedule` to
+  the node pool and select `cloud.google.com/compute-class: <class>` in workload `nodeSelector` or
+  required `nodeAffinity`, or remove the `cloud.google.com/compute-class` label from the pool.
 - `container-runtime` (Container runtime), entry 13, risk. Reads: For each pool below the target,
   the containerd major its nodes report (`status.nodeInfo.containerRuntimeVersion`, or the table by
   the pool's minor when the nodes were not read or no node of the pool reports a runtime, saying

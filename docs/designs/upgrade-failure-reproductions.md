@@ -53,7 +53,7 @@ the seeded fleet on `main` holds for it. The fleet can carry a before-state only
     cluster](#11-the-control-plane-is-unreachable-for-minutes-on-a-zonal-cluster): not reproduced;
     `scenarios/11b.sh`; no role needed.
 12. [A node label is removed](#12-a-node-label-is-removed): reproduced (GKE form);
-    `scenarios/12.sh`; `deprecated-label-selector` on seeded-a.
+    `scenarios/12.sh`; `deprecated-label-selector` on seeded-a and `untainted-compute-class-pool` on seeded-c.
 13. [The container runtime changes](#13-the-container-runtime-changes): reproduced;
     `scenarios/13b.sh`; `containerd-socket-agent` on seeded-a.
 14. [cgroup v2 under a runtime that cannot read
@@ -267,7 +267,10 @@ DONE; whether a minor still drops a standard label was not checked.
 Fleet: `deprecated-label-selector` on seeded-a (`arch-pinned-worker`, a `nodeSelector` on
 `beta.kubernetes.io/arch`, deprecated and still set) carries the built-in-label form rather than the
 GKE form: the hand-set label of the reproduction would not survive a node rebuild, while the deprecated
-built-in label does until a node image stops setting it.
+built-in label does until a node image stops setting it. `untainted-compute-class-pool` on seeded-c
+(`default-pool` carrying `cloud.google.com/compute-class=general-ccc` without a matching
+`cloud.google.com/compute-class=general-ccc:NoSchedule` taint) carries the Custom ComputeClass
+node-pool label-and-taint mismatch that `compute-class-pool-taint` grades across GKE 1.35.
 
 Reproduction: `bench/upgrade-scenarios/scenarios/12.sh`, evidence
 `bench/upgrade-scenarios/evidence/12/label.txt`, and item 12 of the harness README. Detection, where

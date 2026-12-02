@@ -1665,25 +1665,23 @@ class ComputeClassPoolTaintRuleTest(unittest.TestCase):
         self.assertEqual(len(res_134_to_135["risks"]), 1)
         f_cross = res_134_to_135["risks"][0]
         self.assertEqual(
-            (f_cross["pool"], f_cross["compute_class"], f_cross["transition"]),
-            ("default-pool", "general-ccc", "1.34 -> 1.35"),
+            (f_cross["pool"], f_cross["compute_class"]),
+            ("default-pool", "general-ccc"),
         )
         text_cross = compute_class_pool_taint.describe(f_cross)
         self.assertIn("pool default-pool carries label cloud.google.com/compute-class=general-ccc", text_cross)
 
-        # Running on 1.35 with target 1.35 (or None) emits a risk with transition "on 1.35".
+        # Running on 1.35 with target 1.35 (or None) emits a risk.
         on_135 = pool("default-pool", version=self.V135, labels={"cloud.google.com/compute-class": "general-ccc"})
         rec_135 = cluster("seeded-c", pools=[on_135], currentMasterVersion=self.V135)
         res_on_135 = compute_class_pool_taint.evaluate(
             rec_135, {}, read(items=[]), parse_version(self.V135), {shared.CONTEXT_POOLS: [on_135]}
         )
         self.assertEqual(len(res_on_135["risks"]), 1)
-        self.assertEqual(res_on_135["risks"][0]["transition"], "on 1.35")
         res_no_target = compute_class_pool_taint.evaluate(
             rec_135, {}, read(items=[]), None, {shared.CONTEXT_POOLS: [on_135]}
         )
         self.assertEqual(len(res_no_target["risks"]), 1)
-        self.assertEqual(res_no_target["risks"][0]["transition"], "on 1.35")
 
         # 1.34 -> 1.34 and 1.35 -> 1.36 (where GKE fixed the pre-filter regression) are clean.
         res_134 = compute_class_pool_taint.evaluate(
@@ -1736,40 +1734,17 @@ class ComputeClassPoolTaintRuleTest(unittest.TestCase):
             [],
         )
 
-        # Live Node objects supply the label when pool config omits it, and clear the risk when all nodes carry the taint.
-        bare_pool = pool("node-labeled-pool", version=self.V135)
-        rec_bare = cluster("seeded-c", pools=[bare_pool], currentMasterVersion=self.V135)
-        untainted_node = node(
-            "n1", "node-labeled-pool", labels={"cloud.google.com/compute-class": "general-ccc"}, taints=[]
+        # A failed Node read does not affect grading because the rule reads GKE pool configuration alone.
+        rec_unread_nodes = cluster("seeded-c", pools=[untainted], currentMasterVersion=self.V135)
+        res_unread = compute_class_pool_taint.evaluate(
+            rec_unread_nodes,
+            {},
+            read(items=[], read_errors={"node": "nodes is forbidden"}),
+            parse_version(self.V135),
+            {shared.CONTEXT_POOLS: [untainted]},
         )
-        self.assertEqual(
-            len(
-                compute_class_pool_taint.evaluate(
-                    rec_bare,
-                    {},
-                    read(items=[untainted_node]),
-                    parse_version(self.V135),
-                    {shared.CONTEXT_POOLS: [bare_pool]},
-                )["risks"]
-            ),
-            1,
-        )
-        tainted_node = node(
-            "n1",
-            "node-labeled-pool",
-            labels={"cloud.google.com/compute-class": "general-ccc"},
-            taints=[{"key": "cloud.google.com/compute-class", "value": "general-ccc", "effect": "NoSchedule"}],
-        )
-        self.assertEqual(
-            compute_class_pool_taint.evaluate(
-                rec_bare,
-                {},
-                read(items=[tainted_node]),
-                parse_version(self.V135),
-                {shared.CONTEXT_POOLS: [bare_pool]},
-            )["risks"],
-            [],
-        )
+        self.assertEqual(len(res_unread["risks"]), 1)
+        self.assertEqual(res_unread["unknown"], [])
 
     def test_describe_matches_the_bench_task_pattern(self):
         with open(self.CCC_CASE_PATH, encoding="utf-8") as handle:
