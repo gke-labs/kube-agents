@@ -1505,6 +1505,35 @@ topologySpreadConstraints:
 {{- end }}
 
 {{/*
+Pod-level nodeSelector, tolerations and affinity for a component values block,
+or nothing at all when all three are empty or unset.
+
+Returns the non-empty keys as a YAML map, so callers write
+`{{- with (include "kube-agents.podScheduling" <block>) }}{{ . | nindent N }}{{- end }}`
+on a PodSpec (or under spec.deployment.availability on the PlatformAgent CR)
+and default empty values add no key and no blank line.
+
+Takes a component values map (for example .Values.operator or
+.Values.platformAgent.deployment.availability).
+*/}}
+{{- define "kube-agents.podScheduling" -}}
+{{- $v := . | default dict -}}
+{{- $out := dict -}}
+{{- with $v.nodeSelector -}}
+{{- $_ := set $out "nodeSelector" . -}}
+{{- end -}}
+{{- with $v.tolerations -}}
+{{- $_ := set $out "tolerations" . -}}
+{{- end -}}
+{{- with $v.affinity -}}
+{{- $_ := set $out "affinity" . -}}
+{{- end -}}
+{{- if $out -}}
+{{- toYaml $out -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 The shadow-mode replay proxy's pod labels (litellm.replayShadow,
 templates/litellm.yaml), and so its Deployment's selector, the
 inference-gateway Service's selector while the proxy is on, and its egress

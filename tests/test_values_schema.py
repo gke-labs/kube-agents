@@ -62,6 +62,7 @@ _REQUIRED_SET_FLAGS = (
 _HELM_TIMEOUT_SECONDS = 120
 
 _DRAFT_07 = "http://json-schema.org/draft-07/schema#"
+_DEFINITIONS_REF_PREFIX = "#/definitions/"
 # The marker a list index becomes in a dotted path, so `--set a[0].b` and a
 # `for` expression in HCL resolve through the schema's `items` the same way.
 _ITEM = "[]"
@@ -100,25 +101,36 @@ def _load_schema() -> dict:
     return json.loads(_SCHEMA_PATH.read_text())
 
 
+def _deref(schema: dict, node: dict) -> dict:
+    """Resolve a local `#/definitions/<name>` `$ref` against `schema`."""
+    ref = node.get("$ref")
+    if ref is None:
+        return node
+    if not ref.startswith(_DEFINITIONS_REF_PREFIX):
+        raise KeyError(f"unsupported $ref {ref!r}")
+    name = ref[len(_DEFINITIONS_REF_PREFIX) :]
+    return schema["definitions"][name]
+
+
 def _resolve(schema: dict, path: tuple[str, ...]) -> dict | None:
     """The schema node at `path`, or None where the schema stops typing.
 
     Raises KeyError naming the offending segment when a closed object has no
     property for it, which is the failure these tests exist to report.
     """
-    node = schema
+    node = _deref(schema, schema)
     for depth, segment in enumerate(path):
         if segment == _ITEM:
             items = node.get("items")
             if not items:
                 return None
-            node = items
+            node = _deref(schema, items)
             continue
         properties = node.get("properties")
         if properties is None:
             return None
         if segment in properties:
-            node = properties[segment]
+            node = _deref(schema, properties[segment])
             continue
         if node.get("additionalProperties", True) is False:
             raise KeyError(".".join(path[: depth + 1]))
@@ -291,10 +303,12 @@ class SchemaShapeTest(unittest.TestCase):
         to stop.
         """
         open_typed = []
+        schema = _load_schema()
 
         def walk(node, path):
             if not isinstance(node, dict):
                 return
+            node = _deref(schema, node)
             properties = node.get("properties")
             if properties is not None and node.get("additionalProperties", True) is not False:
                 open_typed.append(".".join(path) or "<root>")
@@ -303,7 +317,9 @@ class SchemaShapeTest(unittest.TestCase):
             if isinstance(node.get("items"), dict):
                 walk(node["items"], path + (_ITEM,))
 
-        walk(_load_schema(), ())
+        walk(schema, ())
+        for name, definition in schema.get("definitions", {}).items():
+            walk(definition, ("definitions", name))
         self.assertEqual(open_typed, [])
 
     def test_no_map_keys_lead_to_a_closed_object(self) -> None:
@@ -436,6 +452,14 @@ class ResolverTest(unittest.TestCase):
         self.assertIsNone(_resolve(schema, ("platformAgent", "annotations", "anything")))
         self.assertIsNone(_resolve(schema, ("global", "imagePullSecrets", _ITEM, "name")))
         self.assertIsNone(_resolve(schema, ("platformAgent", "harness", "tuning", "platform", "maxTurns")))
+        self.assertIsNone(_resolve(schema, ("operator", "nodeSelector", "cloud.google.com/gke-nodepool")))
+
+    def test_definitions_ref_resolves_and_enforces_closed_children(self) -> None:
+        schema = _load_schema()
+        self.assertEqual(_resolve(schema, ("operator", "tolerations", _ITEM, "key")), {"type": "string"})
+        with self.assertRaises(KeyError) as ctx:
+            _resolve(schema, ("operator", "tolerations", _ITEM, "efect"))
+        self.assertIn("operator.tolerations.[].efect", str(ctx.exception))
 
     def test_a_map_is_reported_only_where_prune_would_print_its_keys(self) -> None:
         unmodelled = _unmodelled_keywords()
