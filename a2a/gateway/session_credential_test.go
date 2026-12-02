@@ -656,3 +656,24 @@ func TestTheCeilingParsesAsTheCalloutsDoes(t *testing.T) {
 		}
 	}
 }
+
+// A turn that qualifies is held to its requester by the steer rule whether
+// or not its credential could be minted: one whose seed can't be read is
+// still marked Interactive, so the rule doesn't vary with a transient failure.
+func TestSessionTurnCredential_AQualifyingTurnIsInteractiveEvenWhenTheMintFails(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, nil)
+	if err := os.Remove(c.seed); err != nil {
+		t.Fatal(err)
+	}
+	rec := c.liveSessionRecord(t, "discord:g1/t-cred-mark", "chat-otter-0031")
+	taskID, parts := c.submitTurn(t, rec, humanSessionTurn())
+	if hasSessionCredential(t, parts) {
+		t.Fatal("a turn with no readable seed carried a credential")
+	}
+	got, _ := c.g.reg.Get(context.Background(), rec.Key)
+	ref, ok := got.TaskRefFor(taskID)
+	if !ok || !ref.Interactive {
+		t.Fatalf("a qualifying turn whose mint failed isn't marked Interactive: %+v", ref)
+	}
+}
