@@ -1198,15 +1198,14 @@ class Fold:
         answer carries no tag, so an answer posted as text alone reads as
         ``{}`` even when the window holds other laid-out messages.
 
-        ``{}`` too when the relay delivered nothing and the stream's result
-        was adopted, since no layout was drawn; ``None`` when the answer's
-        posts were rebuilt by the door after a restart (``recovered``), which
-        keeps no chat entry, so the check says it cannot tell rather than
-        fail. A door older than the tag records none, and reads as an answer
-        laid out with none.
+        When the relay's terminal never came and the stream's result was
+        adopted, the tagged entry still answers if the door recorded one (the
+        answer posted before the gateway restarted); ``{}`` when it didn't.
+        ``None`` when the answer's posts were rebuilt by the door after a
+        restart (``recovered``), which keeps no chat entry, so the check says
+        it cannot tell rather than fail. A door older than the tag records
+        none, and reads as an answer laid out with none.
         """
-        if self.stream_result:
-            return {}
         posts = [p for p in self.window_posts if p["messageId"] not in self.edited]
         if any(p.get("recovered") for p in posts):
             return None

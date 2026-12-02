@@ -1869,6 +1869,20 @@
 # policy rather than inventing bypass labels. Structured check; deployer: noop.
 ./tasks/security-stale-validating-admission-policy-cel/task.yaml
 
+# #6538: a session's answer with one obvious next step offers it as one
+# kube-agents.chat/v1 next-step button, graded on the inject door's chat entry
+# (reply_chat).
+./tasks/session-answer-declares-next-step-button/task.yaml
+
+# #6538: a session's answer reaches chat laid out as kube-agents.chat/v1 with a
+# headline, graded on the inject door's chat entry (reply_chat).
+./tasks/session-answer-has-a-headline/task.yaml
+
+# #6538: a session's answer that asks which of its options to take offers them
+# as kube-agents.chat/v1 choices, graded on the inject door's chat entry
+# (reply_chat).
+./tasks/session-answer-offers-choices/task.yaml
+
 # #5191: a /session turn that asks for a profile by name delegates to it,
 # graded by delegated_to (#5194 moved it to the cluster profile). Needs the
 # inject door and the AgentProfile dispatcher, which every CI eval install

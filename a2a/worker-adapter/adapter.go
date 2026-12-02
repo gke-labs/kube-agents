@@ -25,6 +25,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 	"github.com/gke-labs/kube-agents/a2a/lib/askkind"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatanswer"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 	"github.com/gke-labs/kube-agents/a2a/lib/taskguard"
@@ -2010,9 +2011,17 @@ func (a *adapter) endRefused(r *writeRefusal) (Result, error) {
 // completeWith publishes the deliverable and the completed terminal: the
 // harness's clean result, a delegating turn's one-line result, or a script
 // run's output. The deliverable is scrubbed (publishResult). A result that
-// cannot be published fails the task with the publish error.
+// cannot be published fails the task with the publish error. A script run
+// takes no chat layout (completeWithLayout): its stdout is tool output, not a
+// model answer, so structure read off it would be invented.
 func (a *adapter) completeWith(resultText string) (Result, error) {
-	if err := a.publishResult(resultText); err != nil {
+	return a.completeWithLayout(resultText, true)
+}
+
+// completeWithLayout is completeWith, laying the answer out as a chat
+// message when layout is set.
+func (a *adapter) completeWithLayout(resultText string, layout bool) (Result, error) {
+	if err := a.publishResult(resultText, layout); err != nil {
 		state := lib.StateFailed
 		ferr := a.finalize(state, "reason: bus-publish-failed at result - "+err.Error(), "")
 		return Result{State: state}, ferr
@@ -2208,18 +2217,40 @@ func (a *adapter) scrubParameters(params map[string]string) map[string]string {
 
 // publishResult publishes the deliverable as the result artifact, scrubbed
 // (scrub) and then chunked. Empty output still yields one empty chunk:
-// completed must carry a result artifact (assertion 18).
-func (a *adapter) publishResult(text string) error {
+// completed must carry a result artifact (assertion 18). With layout, the
+// last chunk also carries the answer's kube-agents.chat/v1 message, read off
+// the scrubbed text (chatanswer.ResultPart), so every field it lays out is
+// text the scrub already passed; an answer it can't lay out goes as text
+// alone. A last chunk the bus refuses as too large with it goes out without
+// it: the text is the deliverable (spec-a2a-payloads, "Chat messages", Size).
+func (a *adapter) publishResult(text string, layout bool) error {
 	if a.failClosed() {
 		return errPanicked
 	}
 	a.seam(seamResult, a.taskID)
 	ctx, cancel := context.WithTimeout(context.Background(), terminalPublishTimeout)
 	defer cancel()
-	chunks := chunkString(a.scrub(text), resultChunkSize)
+	scrubbed := a.scrub(text)
+	var chat []lib.Part
+	if layout {
+		if part, ok := chatanswer.ResultPart(scrubbed); ok {
+			chat = []lib.Part{part}
+		}
+	}
+	chunks := chunkString(scrubbed, resultChunkSize)
 	for i, chunk := range chunks {
-		if err := a.publishArtifactPart(ctx, lib.ArtifactResult, lib.Part{Kind: "text", Text: chunk},
-			i > 0, i == len(chunks)-1); err != nil {
+		last := i == len(chunks)-1
+		parts := []lib.Part{{Kind: "text", Text: chunk}}
+		if last {
+			parts = append(parts, chat...)
+		}
+		err := a.publishArtifactParts(ctx, lib.ArtifactResult, parts, i > 0, last)
+		var refused *lib.A2AError
+		if err != nil && len(parts) > 1 && errors.As(err, &refused) && refused.Code == lib.CodeInvalidParams {
+			a.log.Warn("result too large with its chat message; published as text", "err", err)
+			err = a.publishArtifactParts(ctx, lib.ArtifactResult, parts[:1], i > 0, last)
+		}
+		if err != nil {
 			return err
 		}
 	}
