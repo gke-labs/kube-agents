@@ -3941,6 +3941,13 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		// no pod; the agent's readers follow the file within a kubelet sync.
 		volumes = append(volumes, homeChannelProjectionVolume(agent))
 	}
+	if scheduleDestinationsMounted(agent) {
+		// The schedule destinations table, for the bridge sidecar alone
+		// (platformagent_schedule_destinations.go). In the pod whether the
+		// operator renders the bridge or the CR declares its own, as the
+		// home-channel projection is, so a declared bridge can mount it by name.
+		volumes = append(volumes, scheduleDestinationsVolume(agent))
+	}
 	volumes = append(volumes, a2aBusTokenVolumeSource())
 	// Optional here and only here: on a first pass the bus, and so the
 	// bundle, may not have rendered yet, and a required ConfigMap volume
@@ -5082,6 +5089,15 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 			// may present it.
 			corev1.EnvVar{Name: "CREDENTIAL_PROXY_SESSION_CALLERS", Value: a2aSessionBrokerCaller(agent)},
 		)
+		// And the session-signing public key the session role's credential
+		// is verified against (platformagent_a2a_sessionsigningkey.go).
+		envVars = append(envVars, credentialProxySessionSigningEnv(profiles.SessionSigningPublic)...)
+		// The session gate holds a session credential to the same lifetime
+		// ceiling as a task credential. The profile env carries it when there
+		// are profile callers; without them, render it here, once.
+		if profiles.SessionSigningPublic != "" && !(profiles.enabled() && profiles.MaxLifetime.Name != "") {
+			envVars = append(envVars, a2aTaskCredentialMaxLifetimeEnv(agent))
+		}
 	}
 	// The MCP server's audience, under its flag on a mode-next install only
 	// (a2aMCPBrokerEnabled), so an install without it confers no mcp role.
@@ -5377,6 +5393,12 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// The dispatcher's seed path, which no broker-side container
 		// reads; reserved so a CR can't hand one a seed file of its choosing.
 		a2aTaskSigningSeedFileEnvVar,
+		// The session role's two: one that could set the public keys would
+		// choose whose session credentials the broker trusts, and the
+		// gateway's seed path is reserved for the dispatcher's seed path's
+		// reason.
+		credentialProxySessionSigningKeysEnvVar,
+		a2aSessionSigningSeedFileEnvVar,
 		// One that could set the watcher audience would decide who holds the
 		// watcher role; one that could set the subscription would point the
 		// watcher relay at any subscription the broker's credential can pull;

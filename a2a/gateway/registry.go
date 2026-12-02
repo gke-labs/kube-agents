@@ -365,6 +365,11 @@ type TaskRequester struct {
 type TaskRef struct {
 	ID        string `json:"id"`
 	Addressee string `json:"addressee"`
+	// Delivery is a schedule trigger's run's delivery, recorded at submit
+	// (publishTriggerRun): the conversation's own Delivery is the newest
+	// submission's, and a later run's must not route this one's report.
+	// nil on every other task.
+	Delivery *lib.ScheduleDelivery `json:"delivery,omitempty"`
 	// SubmissionKey is the door's hash of the caller, the messageId and the
 	// text of the turn that started this task (InboundMessage.SubmissionKey),
 	// on a chain's root only. A repeat of it on the conversation is answered with
