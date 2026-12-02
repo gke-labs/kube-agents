@@ -19176,6 +19176,85 @@ class TestCarryUnchangedFindings(unittest.TestCase):
                 self.assertEqual(out["remediation"], {"kind": "manual", "note": "fresh note"})
 
 
+class TestServiceOwnedRuleCarry(unittest.TestCase):
+    """A carried delete or update of a firewall rule GKE wrote for a Service
+    gives way to this run's text: GKE reconciles the rule back, and SOP §2.6
+    fixes the Service's loadBalancerSourceRanges instead."""
+
+    RULE = "k8s-fw-svc-mgmt-ci1"
+    EXCERPT = (
+        "sourceRanges 0.0.0.0/0 allows tcp:22 (SSH); targetTags ['http-server']; 1 instance(s) visible to the "
+        "audit identity are reachable today: claw; the rule written by GKE for Service(s) bench-svc/bastion; "
+        "network firewall rules only; firewall policies were not read"
+    )
+    DELETE = f"gcloud compute firewall-rules delete {RULE} --project=p --quiet"
+    UPDATE = f"gcloud compute firewall-rules update {RULE} --project=p --source-ranges=35.235.240.0/20"
+    RIGHT = "Set spec.loadBalancerSourceRanges on Service bench-svc/bastion; GKE writes it into the rule."
+
+    def finding(self, note, kind="manual", check="firewall-world-open-ingress", obj=None, excerpt=None, **overrides):
+        finding = {
+            "id": f"{check}.project-p._.firewallrule-{self.RULE}",
+            "check": check,
+            "cluster": "project/p",
+            "object": obj or f"FirewallRule/{self.RULE}",
+            "title": "previous title",
+            "impact": "Any host on the internet can open a TCP connection.",
+            "recommendation": {"action": "Fix it.", "risk": "None."},
+            "remediation": {"kind": kind, "note": note},
+            "evidence": {"command": "gcloud compute firewall-rules list --project=p --format=json",
+                         "excerpt": self.EXCERPT if excerpt is None else excerpt},
+            "severity": "critical",
+        }
+        finding.update(overrides)
+        return finding
+
+    def carry(self, before, now):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            audit_report.carry_unchanged_findings([now], {"findings": [before]})
+        return now, err.getvalue()
+
+    def test_a_carried_delete_or_update_gives_way_to_the_service_fix(self):
+        for wrong in (self.DELETE, self.UPDATE, f"Run `{self.DELETE}` after review.",
+                      f"gcloud beta compute firewall-rules delete other-rule {self.RULE} --project=p"):
+            with self.subTest(wrong=wrong):
+                out, err = self.carry(self.finding(wrong, kind="gcloud"), self.finding(self.RIGHT))
+                self.assertEqual(out["remediation"], {"kind": "manual", "note": self.RIGHT})
+                self.assertIn(f"({audit_report.CARRY_RULE_SERVICE_OWNED_RULE})", err)
+
+    def test_a_carried_delete_stays_when_this_runs_text_also_fails(self):
+        out, err = self.carry(self.finding(self.DELETE, kind="gcloud"), self.finding(self.UPDATE, kind="gcloud"))
+        self.assertEqual(out["remediation"]["note"], self.DELETE)
+        self.assertNotIn("not carried forward", err)
+
+    def test_other_checks_other_rules_and_other_excerpts_are_not_judged(self):
+        shadowed = self.EXCERPT.replace("the rule written by GKE", "the shadowed allow(s) written by GKE")
+        for label, kwargs in (
+            ("health-check DENY", {"check": "firewall-health-check-shadowed", "excerpt": shadowed}),
+            ("orphan", {"check": "firewall-orphaned-cluster-rule"}),
+            ("no Service clause", {"excerpt": "sourceRanges 0.0.0.0/0 allows tcp:22 (SSH)"}),
+            ("another rule", {"obj": "FirewallRule/allow-ssh"}),
+            ("not a firewall rule object", {"obj": "k8s-fw-svc-mgmt-ci1"}),
+        ):
+            with self.subTest(case=label):
+                out, err = self.carry(self.finding(self.DELETE, kind="gcloud", **kwargs),
+                                      self.finding(self.RIGHT, **kwargs))
+                self.assertEqual(out["remediation"]["note"], self.DELETE)
+                self.assertNotIn("not carried forward", err)
+
+    def test_a_list_or_describe_of_the_rule_is_not_judged(self):
+        for read in (f"gcloud compute firewall-rules describe {self.RULE} --project=p",
+                     "gcloud compute firewall-rules list --project=p"):
+            with self.subTest(read=read):
+                out, _ = self.carry(self.finding(read, kind="gcloud"), self.finding(self.RIGHT))
+                self.assertEqual(out["remediation"]["note"], read)
+
+    def test_known_limit_a_carried_delete_in_prose_only_still_carries(self):
+        """A rule reads commands; prose naming the delete has none to read."""
+        prose = f"Delete the {self.RULE} firewall rule."
+        out, _ = self.carry(self.finding(prose), self.finding(self.RIGHT))
+        self.assertEqual(out["remediation"]["note"], prose)
+
+
 class TestCarryRules(unittest.TestCase):
     """A carried remediation that fails a `CARRY_RULES` rule gives way to this
     run's, and one that no rule can judge stays."""

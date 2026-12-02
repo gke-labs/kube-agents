@@ -3677,6 +3677,24 @@ def orphans(firewalls, live=frozenset({LIVE_ID[:8]}), **kwargs):
     return na.orphaned_cluster_rules(firewalls, "p1", set(live), **kwargs)
 
 
+class ServiceOwnedRulePhrasePinTest(unittest.TestCase):
+    """audit_report.py's carry rule keys on the §2.6 excerpt clause; it holds
+    its own copy, because each script ships standalone."""
+
+    def test_the_carry_rule_phrase_is_the_clause_the_collector_writes(self):
+        sys.path.insert(0, FLEET_AUDIT_SCRIPTS)
+        self.addCleanup(sys.path.remove, FLEET_AUDIT_SCRIPTS)
+        import audit_report
+
+        clause = na.SERVICE_CLAUSE.format(subject=na.SERVICE_SUBJECT_RULE, services="ns/svc")
+        self.assertEqual(clause, "; " + audit_report.SERVICE_OWNED_RULE_PHRASE + "ns/svc")
+        shadowed = na.SERVICE_CLAUSE.format(subject=na.SERVICE_SUBJECT_SHADOWED, services="ns/svc")
+        self.assertNotIn(audit_report.SERVICE_OWNED_RULE_PHRASE, shadowed)
+        self.assertNotIn(na.ORPHAN_CHECK_SLUG, audit_report.SERVICE_OWNED_RULE_CHECKS)
+        self.assertNotIn(na.HC_SHADOW_CHECK_SLUG, audit_report.SERVICE_OWNED_RULE_CHECKS)
+        self.assertIn(na.FIREWALL_CHECK_SLUG, audit_report.SERVICE_OWNED_RULE_CHECKS)
+
+
 class OrphanedClusterRuleTest(unittest.TestCase):
     """SOP 2.9: a GKE rule whose every target node tag names a cluster no read returned."""
 
