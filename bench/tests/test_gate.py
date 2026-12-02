@@ -350,13 +350,14 @@ def test_the_report_line_is_one_flat_line_with_no_angle_brackets_and_a_cap(
     assert len(text) == REPORT_EXCERPT_MAX_CHARS and text.endswith("…")
 
 
-def _timed_run(make_run, latency, turn1_s=None):
+def _timed_run(make_run, latency, turn1_s=None, llm_s=None):
     def timed(rec):
         rec["latency"] = latency
 
     run = make_run("kanban_red_1", timed)
-    if turn1_s is not None:
-        (run / "timing.json").write_text(json.dumps({"turn1_s": turn1_s}), encoding="utf-8")
+    timing = {k: v for k, v in (("turn1_s", turn1_s), ("llm_s", llm_s)) if v is not None}
+    if timing:
+        (run / "timing.json").write_text(json.dumps(timing), encoding="utf-8")
     return run
 
 
@@ -385,7 +386,23 @@ def test_the_timing_line_follows_the_grading_line_and_omits_missing_fields(
     assert lines[graded + 3].startswith(REPORT_PREFIX)
 
 
-def test_no_timing_line_when_both_values_are_missing(kanban_task, make_run, tmp_path, capsys):
+def test_the_timing_line_ends_with_the_model_call_seconds(kanban_task, make_run, tmp_path, capsys):
+    run_case(kanban_task, [_timed_run(make_run, 97.29, 12.0, 63.84)], tmp_path / "case.json")
+    lines = capsys.readouterr().out.splitlines()
+    assert TIMING_PREFIX + "agent_s=97.3 turn1_s=12.0 llm_s=63.8" in lines
+
+
+def test_the_timing_line_leaves_out_a_partial_model_time(kanban_task, make_run, tmp_path, capsys):
+    run = _timed_run(make_run, 97.29, 12.0)
+    (run / "timing.json").write_text(
+        json.dumps({"turn1_s": 12.0, "llm_partial_s": 63.84, "llm_calls": 9}), encoding="utf-8"
+    )
+    run_case(kanban_task, [run], tmp_path / "case.json")
+    lines = capsys.readouterr().out.splitlines()
+    assert TIMING_PREFIX + "agent_s=97.3 turn1_s=12.0" in lines
+
+
+def test_no_timing_line_when_every_value_is_missing(kanban_task, make_run, tmp_path, capsys):
     run_case(kanban_task, [_timed_run(make_run, None)], tmp_path / "case.json")
     printed = capsys.readouterr().out
     assert "  rep 1: " in printed and TIMING_PREFIX not in printed

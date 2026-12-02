@@ -178,8 +178,9 @@ readonly EVAL_FIXTURE_DRIFT_DIR="fixture-drift"
 # fence did not clear.
 readonly EVAL_FENCE_UNFENCED_DIR="fence-unfenced"
 readonly EVAL_FIXTURE_DRIFT_CHANGED_FILES="fixture-drift-changed-files.txt"
-# The opening chat turn's seconds beside results.json, where
-# bench/kube_agents_bench/scoring.py (_TIMING_FILE) reads them.
+# The opening chat turn's seconds and the seconds the model calls of the run's
+# opening turn and workers took, beside results.json, where bench/kube_agents_bench/scoring.py (_TIMING_FILE)
+# reads them.
 readonly EVAL_TIMING_FILE="timing.json"
 # The delivered reply's shape beside results.json, where
 # bench/kube_agents_bench/scoring.py (_SHAPE_FILE) reads it. Reported, never scored.
@@ -6163,9 +6164,11 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   else
     unset EVAL_STREAM_STARTED_AT EVAL_AUDIT_STREAM EVAL_STREAM_REPO
   fi
-  # The harness writes the opening chat turn's seconds here (harness.py,
-  # KUBE_AGENTS_TIMING_FILE); removed first so a stale file from an earlier
-  # lease is never copied in for this repetition.
+  # The harness writes the opening chat turn's seconds here, and after the run
+  # the seconds the model calls of its opening turn and workers took
+  # (harness.py, KUBE_AGENTS_TIMING_FILE);
+  # removed first so a stale file from an earlier lease is never copied in for
+  # this repetition.
   local timing="${STATE_DIR}/${name}.rep${rep}.${EVAL_TIMING_FILE}"
   rm -f "${timing}"
   # The same for the delivered reply's shape (harness.py, KUBE_AGENTS_SHAPE_FILE).
