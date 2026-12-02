@@ -9520,6 +9520,15 @@ class PrepareKubeconfigTest(unittest.TestCase):
             self.assertEqual((path, kc.parent.stat().st_mode & 0o7777, kc.exists(), [p.name for p in Path(tmp).iterdir()]), (kc, 0o755, False, [".kubeconfigs"]))
 
 
+class ConfigSyncSystemNamespacesTest(unittest.TestCase):
+    """The waste audit's S1 set matches the collector's for Config Sync."""
+
+    def test_config_syncs_namespaces_are_system_namespaces(self):
+        for ns in ("resource-group-system", "config-management-system", "config-management-monitoring"):
+            self.assertTrue(fw._is_system_namespace(ns), ns)
+        self.assertFalse(fw._is_system_namespace("resource-group"))
+
+
 class RecommenderCorroborationTest(unittest.TestCase):
     PROJECT = "acme"
     LOCATION = "us-central1-a"
