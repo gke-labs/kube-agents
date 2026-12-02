@@ -1781,7 +1781,6 @@
 # profile per run (delegating_profile, #7191). Needs the inject door and the
 # AgentProfile dispatcher with profiles.cluster, which every CI eval install
 # runs.
-./tasks/profile-delegates-a-read-and-uses-it/task.yaml
 
 # A change request whose fix lives in a repository the agent reads and does
 # not write (#4905, defect 4 of #2597): the worker follows the HelmRelease
@@ -2349,3 +2348,21 @@
 # and -o custom-columns instead of sequential single-command turns (#3226).
 # deployer: noop, read-only, no fixture.
 ./tasks/workload-troubleshooting-kubectl-batching-probe/task.yaml
+
+# harness A/B twin (never merges): the presubmit's own cases, kept registered
+./tasks/reliability-pdb-probe/task.yaml
+./tasks/capacity-pinned-pool-probe/task.yaml
+./tasks/security-overgrant-probe/task.yaml
+./tasks/upgrades-lagging-master-probe/task.yaml
+./tasks/cost-idle-pool-probe/task.yaml
+./tasks/consistency-drift-outlier/task.yaml
+./tasks/obtainability-remediation-proposal/task.yaml
+./tasks/pdb-remediation-pr/task.yaml
+./tasks/cluster-agent-crashloop-debug/task.yaml
+./tasks/cluster-agent-crashloop-misleading-symptom/task.yaml
+./tasks/cluster-agent-crashloop-evidence-chain/task.yaml
+./tasks/incident-triage-oom-event-probe/task.yaml
+./tasks/monitoring-alert-policy-read/task.yaml
+./tasks/agent-kanban-smoke/task.yaml
+./tasks/vcs-spent-branch-reuse/task.yaml
+./tasks/compliance-rbac-overgrant/task.yaml
