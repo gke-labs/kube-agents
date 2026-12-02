@@ -1118,6 +1118,33 @@ class RunbookShaTest(unittest.TestCase):
         self.assertEqual(stored, "git -C repo checkout ⟦COMMIT_1⟧")
         self.assertEqual(replayed.restore(stored), (f"git -C repo checkout {REPLAYED_SHA}", []))
 
+    def spent_branch_request(self, revision, sha, prose):
+        """submit_suggestion naming the spent revision, then the branch's head as a `sha`, in prose or a JSON document."""
+        spent = f"'fix' was the source of a closed proposal. That proposal's last revision, {revision}, is not in 'main'."
+        head = json.dumps({"branch": "fix", "sha": sha})
+        if prose:
+            return tool_conversation("terminal", json.dumps({"output": spent + "\n" + head, "exit_code": 0}))
+        body = tool_conversation("terminal", head)
+        body["messages"][0]["content"] = spent
+        return body
+
+    def test_a_head_still_at_the_spent_revision_keys_apart_from_a_moved_one(self):
+        # The spent revision is a commit too: a head it abbreviates is the same
+        # commit, a head it does not is another, and the two must never key alike.
+        for prose in (True, False):
+            with self.subTest(prose=prose):
+                unchanged = fp(self.spent_branch_request(RECORDED_SHA[:12], RECORDED_SHA, prose))
+                moved = fp(self.spent_branch_request(REPLAYED_SHA[:12], CONTEXT_SHA, prose))
+                self.assertNotEqual(unchanged, moved)
+                # A moved head keys alike across runs: neither run's head relates to its revision.
+                self.assertEqual(moved, fp(self.spent_branch_request(RECORDED_SHA[:12], CONTEXT_SHA, prose)))
+
+    def test_a_head_left_literal_beside_its_abbreviation_is_never_served_stale(self):
+        normalized = normalizer.normalize_request(self.spent_branch_request(RECORDED_SHA[:12], RECORDED_SHA, False), NOW)
+        self.assertIn(RECORDED_SHA, json.dumps(normalized.messages))
+        stored = normalized.mapping.apply_to_answer(f"git checkout {RECORDED_SHA}")
+        self.assertTrue(normalized.mapping.identifier_left_literal(stored))
+
     def test_other_values_under_a_sha_key_stay(self):
         for doc in ({"sha": RECORDED_SHA[:12]}, {"sha": ""}, {"sha": RECORDED_SHA.upper()}, {"sha": "main"},
                     {"blob_sha": RECORDED_SHA}, {"sha256": RECORDED_SHA}):

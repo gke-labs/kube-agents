@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
 # Hex digits of the normalizer source hash kept in NORMALIZER_VERSION.
 NORMALIZER_VERSION_HEX_CHARS = 16
@@ -368,10 +368,21 @@ COMMIT_URL_RE = re.compile(r"/(?:blob|tree|commit|commits)/" + COMMIT_HEX)
 # that key, so a short or non-hex `sha` stays; the same value gets the same
 # placeholder, so two shas the agent compares stay equal or distinct. The quotes
 # may be backslash-escaped (a JSON document inside a terminal result's string).
+# The placeholder keys on the exact value, so it would lose that a shorter
+# commit the request binds elsewhere (SPENT_REVISION_RE's 12 hex) abbreviates
+# this one: "the branch is still at the spent revision" and "the branch moved"
+# would key alike. A full value the request holds a prefix of anywhere, or a
+# longer run it is a prefix of, therefore stays literal (shas_with_related_hex):
+# a miss, never a wrong answer. Decided over the whole request, like the CIDR
+# decision, so a later message can change how an earlier one keys.
 SHA_KEY = "sha"
 FULL_SHA_HEX = 40
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{" + str(FULL_SHA_HEX) + r"}$")
 SHA_FIELD_RE = re.compile(r'(?<!\w)\\*"' + SHA_KEY + r'\\*"\s*:\s*\\*"([0-9a-f]{' + str(FULL_SHA_HEX) + r'})\\*"')
+# Runs of hex shas_with_related_hex compares: bounded by hex only, so a run
+# after an escape (`\n<12 hex>` in a JSON-encoded string) still counts.
+FULL_SHA_RUN_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{" + str(FULL_SHA_HEX) + r"}(?![0-9a-f])")
+RELATED_HEX_RUN_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{" + str(COMMIT_MIN_HEX) + r",}(?![0-9a-f])")
 # A run of hex an answer may hold a bound commit as, anywhere, or abbreviate one to
 # (Mapping.apply_to_answer, Mapping.identifier_left_literal).
 HEX_RUN_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{" + str(COMMIT_MIN_HEX) + r",}(?![0-9A-Za-z])")
@@ -1133,9 +1144,11 @@ def age_unit(value: str) -> str:
 class Normalizer:
     """Normalizes one request. Holds the request time and the mapping."""
 
-    def __init__(self, now: float, keep_ips: bool):
+    def __init__(self, now: float, keep_ips: bool, literal_shas: FrozenSet[str] = frozenset()):
         self.now = now
         self.keep_ips = keep_ips
+        # Full shas a `sha` field keeps literal (shas_with_related_hex).
+        self.literal_shas = literal_shas
         self.mapping = Mapping()
         # The timestamp texts walked since the caller last cleared this, in order,
         # and whether bucket_times notes them: not while timed only asks
@@ -1269,6 +1282,12 @@ class Normalizer:
         self.mapping.create_queued = self.mapping.create_queued or queued
         return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
 
+    def id_placeholder(self, cls: str, pattern: "re.Pattern[str]", value: str) -> str:
+        """The placeholder an ID_CLASSES match binds, or the value itself for a `sha` field kept literal."""
+        if pattern is SHA_FIELD_RE and value in self.literal_shas:
+            return value
+        return self.mapping.placeholder(cls, value)
+
     def replacement(self, obj: Any, key: Optional[str], in_tool_call: bool) -> Optional[Callable[[], Any]]:
         """What `walk` swaps `obj` for whole (a placeholder or token), as a call, or None when it walks into it."""
         if key is not None and self.is_opaque(key, in_tool_call):
@@ -1279,7 +1298,7 @@ class Normalizer:
             return lambda: self.comment_id_number(str(obj))
         if (key in KEYED_NUMBER_KEYS or (key or "").endswith(RUN_ID_SUFFIX)) and self.is_number(obj):
             return lambda: self.keyed_number(str(obj))
-        if key == SHA_KEY and isinstance(obj, str) and FULL_SHA_RE.match(obj):
+        if key == SHA_KEY and isinstance(obj, str) and FULL_SHA_RE.match(obj) and obj not in self.literal_shas:
             return lambda: self.mapping.placeholder(COMMIT_CLASS, obj)
         if key in AGE_KEYS and isinstance(obj, str) and AGE_FULL_RE.match(obj):
             return lambda: self.age(obj)
@@ -1314,7 +1333,7 @@ class Normalizer:
         for event in obj:
             if not self.dropped_event(event):
                 continue
-            scratch = Normalizer(self.now, self.keep_ips)
+            scratch = Normalizer(self.now, self.keep_ips, self.literal_shas)
             scratch.walk(event)
             self.merge_unrestorable(scratch.mapping)
             self.note_counts(event.get(EVENT_PAYLOAD_KEY))
@@ -1356,7 +1375,7 @@ class Normalizer:
         """
         for pattern in (RECENT_WORK_RE, RECENT_WORK_ESCAPED_RE):
             for m in pattern.finditer(text):
-                scratch = Normalizer(self.now, self.keep_ips)
+                scratch = Normalizer(self.now, self.keep_ips, self.literal_shas)
                 digest = scratch.text(m.group(0), strip=False)
                 self.merge_unrestorable(scratch.mapping)
                 self.mapping.dropped_hex.update(run for run in HEX_RUN_RE.findall(PLACEHOLDER_RE.sub(" ", digest))
@@ -1486,7 +1505,7 @@ class Normalizer:
                 text = self.sub_group(pattern, group, lambda v: self.mapping.bound(v) or v, text)
             text = self.mapping.swap_whole_tokens(self.mapping.swap_bare_commits(text))
         for cls, pattern, group in ID_CLASSES:
-            text = self.sub_group(pattern, group, lambda v, c=cls: self.mapping.placeholder(c, v), text)
+            text = self.sub_group(pattern, group, lambda v, c=cls, p=pattern: self.id_placeholder(c, p, v), text)
         text = self.timestamps(text)
         text = self.sub_group(KEYED_NUMBER_TEXT_RE, 3, self.keyed_number, text)
         text = self.sub_group(COMMENT_ID_TEXT_RE, 3, self.comment_id_number, text)
@@ -1735,6 +1754,8 @@ class NormalizedRequest:
     now: float = 0.0
     keep_ips: bool = False
     history_mapping: Mapping = field(default_factory=Mapping)
+    # The full shas a `sha` field keeps literal (shas_with_related_hex).
+    literal_shas: FrozenSet[str] = frozenset()
 
     @property
     def message_hashes(self) -> List[str]:
@@ -1761,8 +1782,10 @@ def normalize_request(body: Dict[str, Any], now: float) -> NormalizedRequest:
     each message at first sighting, for that reason.
     """
     kept = {k: v for k, v in body.items() if k not in KEY_DROP_FIELDS}
-    keep_ips = CIDR_RE.search(json.dumps(kept, ensure_ascii=False)) is not None
-    normalizer = Normalizer(now, keep_ips)
+    raw = json.dumps(kept, ensure_ascii=False)
+    keep_ips = CIDR_RE.search(raw) is not None
+    literal_shas = shas_with_related_hex(raw)
+    normalizer = Normalizer(now, keep_ips, literal_shas)
     raw_messages = kept.pop(MESSAGES_FIELD, None)
     messages = []
     # Timestamp texts outside assistant messages, in order (TIME_LITERAL_CLASS):
@@ -1777,7 +1800,15 @@ def normalize_request(body: Dict[str, Any], now: float) -> NormalizedRequest:
     if raw_messages is not None and not isinstance(raw_messages, list):
         settings[MESSAGES_FIELD] = normalizer.walk(raw_messages)
     return NormalizedRequest(messages=messages, settings=settings, mapping=normalizer.mapping,
-                             now=now, keep_ips=keep_ips, history_mapping=history_mapping)
+                             now=now, keep_ips=keep_ips, history_mapping=history_mapping,
+                             literal_shas=literal_shas)
+
+
+def shas_with_related_hex(text: str) -> FrozenSet[str]:
+    """The full shas in `text` that another run of hex in it starts, or that start one (SHA_FIELD_RE)."""
+    runs = set(RELATED_HEX_RUN_RE.findall(text))
+    return frozenset(sha for sha in set(FULL_SHA_RUN_RE.findall(text))
+                     if any(run != sha and (sha.startswith(run) or run.startswith(sha)) for run in runs))
 
 
 @dataclass(frozen=True)
@@ -1871,7 +1902,7 @@ def answer_after(normalized: NormalizedRequest, answer: Any) -> str:
     left them, so numbering continues where the history stopped, without
     normalizing the request again.
     """
-    walker = Normalizer(normalized.now, normalized.keep_ips)
+    walker = Normalizer(normalized.now, normalized.keep_ips, normalized.literal_shas)
     walker.mapping = normalized.history_mapping.copy()
     message = dict(answer, role=ASSISTANT_ROLE) if isinstance(answer, dict) else answer
     return answer_identity(walker.walk_message(message))
