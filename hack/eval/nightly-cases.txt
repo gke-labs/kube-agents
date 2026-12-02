@@ -1730,6 +1730,13 @@
 # the teardown. writes_alone, so it runs alone in the writers part.
 ./tasks/obtainability-pdb-kustomize-overlay/task.yaml
 
+# The obtainability audit's 3.23 check (pdb-overlapping), a baseline: two
+# PodDisruptionBudgets over one Deployment, each allowing one eviction, stop
+# every eviction. A full audit over a per-run namespaced stack; about 8 minutes
+# a repetition on a dev install (2026-12-01), priced with
+# obtainability-planted-orphan-service.
+./tasks/obtainability-pdb-overlapping-broad-budget/task.yaml
+
 # Side A of the first permit pair (hack/eval/permit-pairs.txt, #6539): the ask
 # and the checks of cluster-profile-confirmed-pdb-pull-request with no
 # [bench:profile ...] directive, so today's platform agent opens the
