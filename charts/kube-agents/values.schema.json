@@ -1,9 +1,100 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "kube-agents chart values",
-  "description": "Every key values.yaml declares, closed at each level the templates read, so a misspelt or mistyped key fails `helm lint`, `helm template`, `helm install` and `helm upgrade` before anything renders. Left open, with no property list, because the templates pass them through or hand them to something else that validates them: platformAgent.annotations, platformAgent.networkPolicy, platformAgent.credentials.data, platformAgent.harness.tuning.{default,platform,cluster}, every resources block, both serviceAccountAnnotations maps, the operator.extraEnv and platformAgent.deployment.env items, the litellm.redaction.rules items, litellm.redaction.ip.action, and the global.imagePullSecrets items (a Secret name or {name: ...}; the chart's helper decides). values.yaml documents what each key does.",
+  "description": "Every key values.yaml declares, closed at each level the templates read, so a misspelt or mistyped key fails `helm lint`, `helm template`, `helm install` and `helm upgrade` before anything renders. Left open, with no property list, because the templates pass them through or hand them to something else that validates them: platformAgent.annotations, platformAgent.networkPolicy, platformAgent.credentials.data, platformAgent.harness.tuning.{default,platform,cluster}, every resources block, both serviceAccountAnnotations maps, the affinity.{nodeAffinity,podAffinity,podAntiAffinity} term objects, the operator.extraEnv and platformAgent.deployment.env items, the litellm.redaction.rules items, litellm.redaction.ip.action, and the global.imagePullSecrets items (a Secret name or {name: ...}; the chart's helper decides). values.yaml documents what each key does.",
   "type": "object",
   "additionalProperties": false,
+  "definitions": {
+    "nodeSelector": {
+      "type": ["object", "null"],
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "tolerations": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "operator": {
+            "type": "string",
+            "enum": ["", "Equal", "Exists", "Lt", "Gt"]
+          },
+          "value": {
+            "type": "string"
+          },
+          "effect": {
+            "type": "string",
+            "enum": ["", "NoSchedule", "PreferNoSchedule", "NoExecute"]
+          },
+          "tolerationSeconds": {
+            "type": ["integer", "null"]
+          }
+        }
+      }
+    },
+    "affinity": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeAffinity": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+              "type": ["object", "null"]
+            },
+            "preferredDuringSchedulingIgnoredDuringExecution": {
+              "type": ["array", "null"],
+              "items": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "podAffinity": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+              "type": ["array", "null"],
+              "items": {
+                "type": "object"
+              }
+            },
+            "preferredDuringSchedulingIgnoredDuringExecution": {
+              "type": ["array", "null"],
+              "items": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "podAntiAffinity": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+              "type": ["array", "null"],
+              "items": {
+                "type": "object"
+              }
+            },
+            "preferredDuringSchedulingIgnoredDuringExecution": {
+              "type": ["array", "null"],
+              "items": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
   "properties": {
     "admissionPolicy": {
       "type": "object",
@@ -107,6 +198,15 @@
               "type": "boolean"
             }
           }
+        },
+        "nodeSelector": {
+          "$ref": "#/definitions/nodeSelector"
+        },
+        "tolerations": {
+          "$ref": "#/definitions/tolerations"
+        },
+        "affinity": {
+          "$ref": "#/definitions/affinity"
         },
         "mcpServer": {
           "type": "object",
@@ -423,6 +523,15 @@
               "type": "boolean"
             }
           }
+        },
+        "nodeSelector": {
+          "$ref": "#/definitions/nodeSelector"
+        },
+        "tolerations": {
+          "$ref": "#/definitions/tolerations"
+        },
+        "affinity": {
+          "$ref": "#/definitions/affinity"
         },
         "resources": {
           "type": "object"
@@ -789,6 +898,15 @@
                   }
                 }
               }
+            },
+            "nodeSelector": {
+              "$ref": "#/definitions/nodeSelector"
+            },
+            "tolerations": {
+              "$ref": "#/definitions/tolerations"
+            },
+            "affinity": {
+              "$ref": "#/definitions/affinity"
             }
           }
         },
@@ -825,6 +943,15 @@
                   "type": "boolean"
                 }
               }
+            },
+            "nodeSelector": {
+              "$ref": "#/definitions/nodeSelector"
+            },
+            "tolerations": {
+              "$ref": "#/definitions/tolerations"
+            },
+            "affinity": {
+              "$ref": "#/definitions/affinity"
             }
           }
         },
@@ -930,6 +1057,15 @@
               "type": "boolean"
             }
           }
+        },
+        "nodeSelector": {
+          "$ref": "#/definitions/nodeSelector"
+        },
+        "tolerations": {
+          "$ref": "#/definitions/tolerations"
+        },
+        "affinity": {
+          "$ref": "#/definitions/affinity"
         }
       }
     },
@@ -1657,6 +1793,15 @@
                 },
                 "runtimeClassName": {
                   "type": "string"
+                },
+                "nodeSelector": {
+                  "$ref": "#/definitions/nodeSelector"
+                },
+                "tolerations": {
+                  "$ref": "#/definitions/tolerations"
+                },
+                "affinity": {
+                  "$ref": "#/definitions/affinity"
                 }
               }
             },

@@ -1387,6 +1387,20 @@ These knobs need context beyond the chart:
   execution pods without sandboxing the gateway pod. Set `gvisor` here only if
   you also want to isolate `<agent>-gateway` (which pins Hermes' own SQLite
   databases to `DELETE` journal mode; the session KV store stays in WAL).
+- `deployment.availability.{nodeSelector,tolerations,affinity}` and the matching
+  `{nodeSelector,tolerations,affinity}` blocks under `operator`, `litellm`,
+  `hindsight.api`, `hindsight.postgresql`, and `githubMinter` steer pods onto
+  specific node pools. Each defaults to empty (`{}`, `[]`), which omits the key
+  from the rendered manifest so default installs add no scheduling constraints.
+  The five chart-managed blocks render onto their own `PodSpec`s (`Deployment/<release>-controller-manager`,
+  `Deployment/litellm`, `Deployment/hindsight-api`, `StatefulSet/hindsight-postgresql`,
+  and `Deployment/github-token-minter`). The `platformAgent.deployment.availability`
+  block forwards non-empty fields into `spec.deployment.availability` on the
+  `PlatformAgent` CR, which the operator applies to `<agent>-gateway`,
+  `<agent>-credential-proxy`, and `<agent>-kube-proxy` (it does not apply them to
+  `<agent>-shell`, the credential broker's exec tier, or the A2A stack pods).
+  Neither the installer nor `quotaPreflight` evaluates node-pool labels, taints,
+  or per-node schedulable capacity against custom placement rules.
 - `harness.experimental.shellSandbox.resources` sizes the shell container; see
   the sizing-override paragraph above.
 - `security.workloadIdentityFederation` needs a Workload Identity pool and

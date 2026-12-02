@@ -181,6 +181,15 @@ operator:
   # chart cannot see and the hint would fight it.
   topologySpread:
     enabled: true
+  # Pod placement onto specific node pools — the canonical home for these three
+  # knobs; litellm, hindsight.api, hindsight.postgresql and githubMinter defer
+  # here. Empty values omit each field from the rendered PodSpec, so a default
+  # render adds no scheduling constraints. Neither the installer nor the chart's
+  # quota preflight checks node-pool labels, taints, or per-node schedulable
+  # capacity against custom placement rules.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
   # The MCP server (<agent>-a2a-mcp), a Model Context Protocol endpoint that lets
   # an external coding agent or IDE talk to the install over its message bus.
   # Rendered beside every PlatformAgent the operator manages: Deployment,
@@ -673,6 +682,9 @@ litellm:
     # Renders maxSkew: 1 over kubernetes.io/hostname at the default
     # replicaCount of 2, same rationale as operator.topologySpread.
     enabled: true
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
   # The memory request is sized from this gateway's Cloud Monitoring history,
   # not from a round number. A week on the reference install put it at p50
   # 870Mi, p95 978Mi, peak 1098Mi per replica; thirty days across six more
@@ -933,6 +945,9 @@ hindsight:
       #     - to: [{ cidr: "10.200.0.0/16" }]
       #       ports: [{ protocol: TCP, port: 443 }]
       additionalEgress: []
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
   postgresql:
     # Keep in step with images.json (`make mirror-images` copies from it), where
     # the entry is named hindsight-postgresql and carries the constraints on
@@ -962,6 +977,9 @@ hindsight:
     # its install notes when the store renders without it.
     networkPolicy:
       enabled: true
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
   # The umbrella over both Hindsight NetworkPolicies: false renders neither,
   # whatever api.networkPolicy.enabled and postgresql.networkPolicy.enabled
   # say. When litellm.enabled=false and api.networkPolicy.additionalEgress is
@@ -1047,6 +1065,9 @@ githubMinter:
     # Renders maxSkew: 1 over kubernetes.io/hostname at the default
     # replicaCount of 2, same rationale as operator.topologySpread.
     enabled: true
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
 
 # The logging sidecar the operator injects into every agent pod. The chart
 # never renders this container itself — it passes the reference to the
@@ -1622,6 +1643,14 @@ platformAgent:
       # want to isolate the gateway pod itself (which pins Hermes' SQLite
       # databases to DELETE journal mode; the session KV store stays in WAL).
       runtimeClassName: ""
+      # Pod placement forwarded to spec.deployment.availability on the
+      # PlatformAgent CR when non-empty. The operator applies these three
+      # fields to <agent>-gateway, <agent>-credential-proxy and
+      # <agent>-kube-proxy; they do not reach <agent>-shell, the credential
+      # broker's exec tier, or the A2A stack pods.
+      nodeSelector: {}
+      tolerations: []
+      affinity: {}
     # Extra environment for the agent container, applied after the operator's own
     # values so it overrides them. Telemetry is the case this exists for, though
     # a cluster with no collector no longer needs it: when discovery completes
