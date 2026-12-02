@@ -18,18 +18,18 @@ The Platform Agent's `SOUL.md` forbids direct infrastructure mutations. When the
 
 Each entry in [`spec.integration.repositories`](/kube-agents/operator/platformagent-crd/#specintegrationrepositories) has a `role`. The role says what the agent does with that repository.
 
-|                     | `gitops`                                                                              | `managed`                                                                                  | `context`                                                |
-| ------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
-| How many            | At most one                                                                           | Any number                                                                                 | Any number                                               |
-| Access              | Read and write, through pull requests                                                 | Read and write, through pull requests                                                      | Read only                                                |
-| Fleet audit         | Each run puts its ledger issue and its fix pull requests here                         | Only when a run names it, or when it is the only `managed` repository and none is `gitops` | Never the target. An audit reads it for declared intent. |
-| Other pull requests | When it is the only writable repository, or when the request or the resource names it | When it is the only writable repository, or when the request or the resource names it      | Never                                                    |
+|                                 | `gitops`                                                                              | `managed`                                                                                  | `context`                                                          |
+| ------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| How many                        | At most one                                                                           | Any number                                                                                 | Any number                                                         |
+| Access                          | Read and write. File changes go through pull requests.                                | Read and write. File changes go through pull requests.                                     | Read only                                                          |
+| Fleet audit                     | By default, a run puts its ledger issue and its fix pull requests here                | Only when a run names it, or when it is the only `managed` repository and none is `gitops` | Never the target. An audit reads a GitHub one for declared intent. |
+| A pull request that you ask for | When it is the only writable repository, or when the request or the resource names it | When it is the only writable repository, or when the request or the resource names it      | Never                                                              |
 
 The list holds up to 64 entries across the three roles.
 
-The `gitops` and `managed` roles give the agent the same access. The `gitops` role adds one thing: it is the default target of the fleet audit. If your team has several repositories that it calls GitOps repositories, give `role: gitops` to the one that gets the audit ledger and `role: managed` to the others. [Which repository gets the ledger](#which-repository-gets-the-ledger) has the details.
+The `gitops` and `managed` roles give the agent the same access. The `gitops` role also makes the repository a default target: the fleet audit goes there, and so does the issue of the [first-run report](/kube-agents/concepts/chatops/#first-run-onboarding) when the repository is on GitHub. If your team has several repositories that it calls GitOps repositories, give `role: gitops` to the one that gets the audit ledger and `role: managed` to the others. [Which repository gets the ledger](#which-repository-gets-the-ledger) has the details.
 
-Outside the fleet audit, an install with one writable repository, `gitops` or `managed`, sends each pull request to that repository. An install with more than one writable repository has no default. The agent then uses the repository that your request names. For an existing resource, it also reads the labels and annotations of the resource for the repository that controls it. If neither names a repository, the agent asks which one to use.
+For a pull request that you ask for outside the fleet audit, an install with one writable repository, `gitops` or `managed`, uses that repository. An install with more than one writable repository has no default. The agent then uses the repository that your request names. For an existing resource, it also reads the labels and annotations of the resource for the repository that controls it. If neither names a repository, the agent asks which one to use.
 
 This values file declares one `gitops` repository, three `managed` repositories and one `context` repository in one GitHub organization. The names are examples.
 
@@ -41,7 +41,8 @@ platformAgent:
         provider: github
         namespace: example-org
     repositories:
-      # The fleet audit puts its ledger issue and its fix pull requests here.
+      # The default target of the fleet audit: its ledger issue and its fix
+      # pull requests.
       - forge: github
         repository: fleet-infra
         role: gitops
