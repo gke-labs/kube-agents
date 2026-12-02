@@ -1,0 +1,283 @@
+# Reference GitLab CI auto-merge pipeline for kube-agents GitOps repositories.
+#
+# Hosting and trust boundary:
+# - Configure this file in a SEPARATE protected CI repository and point your
+#   dedicated zero-approval dev/test GitOps project at it via
+#   Settings -> CI/CD -> General pipelines -> CI/CD configuration file
+#   (for example `gitlab-ci-automerge.yml@group/ci-templates`), or enforce it
+#   with a GitLab Pipeline Execution Policy.
+# - Do NOT keep this file in-repo alongside an unprotected Maintainer token:
+#   GitLab MR pipelines execute `.gitlab-ci.yml` from the MR source branch, so
+#   any branch pusher could edit `.gitlab-ci.yml` to bypass checks and read an
+#   unprotected token.
+# - Scope `GITLAB_AUTOMERGE_TOKEN` to the `automerge` environment (not `All`).
+#   Hosting the CI file externally protects the pipeline definition, not what
+#   `validate-manifests` runs: an unprotected variable scoped to `All`
+#   environments is exposed to every job, so MR-controlled scripts or
+#   Helm/Kustomize plugins run during validation could exfiltrate the token.
+#
+# Why commit status instead of MR labels:
+# - On GitLab, any commenter or MR description can apply labels via `/label`
+#   quick actions, so kube-agents never applies `kube-agents:auto-merge` or
+#   `risk:*` labels on GitLab.
+# - Instead, for qualifying `max_risk` merge requests under
+#   `KUBEAGENTS_AUTOMERGE=on` and `KUBEAGENTS_AUTOMERGE_MAX_RISK=low|medium`,
+#   kube-agents posts a SHA-bound `kube-agents/auto-merge` commit status
+#   (`state: success`) alongside `kube-agents/risk`.
+# - Earned fix recipes (such as `no-pdb`) rely on the `kube-agents:auto-merge`
+#   label, which kube-agents applies only on GitHub and Gitea today. Do not
+#   configure a GitLab pipeline to auto-merge on the `kube-agents:auto-merge`
+#   MR label alone.
+#
+# Required CI/CD variables on the dedicated dev/test project
+# (Settings -> CI/CD -> Variables):
+# - GITLAB_AUTOMERGE_TOKEN (Masked, Environment scope: `automerge`): Project
+#   Access Token on THIS project only, Maintainer role, `api` scope. Keep it
+#   separate from kube-agents' own Developer token so kube-agents still cannot
+#   merge its own MRs.
+#   Note: `platform-agent/*` branches must stay unprotected so kube-agents can
+#   push to them, so this variable cannot be marked Protected for MR pipelines.
+#   Scoping it to the `automerge` environment ensures earlier validation jobs
+#   never receive the token; only `kube-agents-automerge` declares
+#   `environment: automerge`. Use this pipeline only in a dedicated
+#   non-production (dev/test) project and host the CI config externally as
+#   noted above.
+# - KUBE_AGENTS_BOT_USERNAME: GitLab username of kube-agents' forge token
+#   (check with `GET /api/v4/user` using kube-agents' token).
+# - KUBE_AGENTS_GIT_EMAILS (optional): Comma-separated git author/committer
+#   emails allowed for kube-agents commits (default:
+#   platform-agent@kube-agents.invalid,kube-agents@users.noreply.invalid,
+#   matching CREDENTIAL_PROXY_GIT_AUTHOR_EMAIL and
+#   KUBE_AGENTS_VCS_AUTHOR_EMAIL).
+#
+# Project merge method:
+# - Configure Settings -> Merge requests -> Merge method to "Fast-forward merge"
+#   or "Merge commit with semi-linear history" (or enable Merge Trains) so
+#   GitLab enforces an up-to-date target branch atomically at merge time in
+#   addition to the base-SHA check below.
+#
+# GitLab version note:
+# - GitLab 17.11+ (including 19.x): uses `"auto_merge": true`.
+# - GitLab 16.11 to 17.10: replace `"auto_merge": true` with
+#   `"merge_when_pipeline_succeeds": true` in the merge request payload below.
+
+stages:
+  - validate
+  - automerge
+
+# Replace with your organization's manifest validation jobs (for example
+# kubeconform, policy checks, or dry-run rendering). The `automerge` stage
+# runs only after every job in `validate` succeeds.
+validate-manifests:
+  stage: validate
+  image: alpine:3.21
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  script:
+    - echo "Run your manifest and policy checks here."
+
+kube-agents-automerge:
+  stage: automerge
+  # Only this job declares `environment: automerge` so validation jobs cannot
+  # read the environment-scoped GITLAB_AUTOMERGE_TOKEN.
+  environment: automerge
+  # Replace with an approved internal image that ships curl and jq if your
+  # runners cannot pull from Docker Hub.
+  image: alpine:3.21
+  variables:
+    AUTOMERGE_TARGET_BRANCH: "main"
+    KUBE_AGENTS_GIT_EMAILS: "platform-agent@kube-agents.invalid,kube-agents@users.noreply.invalid"
+    AUTOMERGE_STATUS_POLL_ATTEMPTS: "6"
+    AUTOMERGE_STATUS_POLL_SECONDS: "10"
+  rules:
+    - if: >-
+        $CI_PIPELINE_SOURCE == "merge_request_event" &&
+        $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID &&
+        $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $AUTOMERGE_TARGET_BRANCH &&
+        $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^platform-agent\//
+  before_script:
+    - apk add --no-cache curl jq
+  script:
+    - |
+      set -eu
+
+      : "${GITLAB_AUTOMERGE_TOKEN:?Set masked CI/CD variable GITLAB_AUTOMERGE_TOKEN (environment scope: automerge)}"
+      : "${KUBE_AGENTS_BOT_USERNAME:?Set CI/CD variable KUBE_AGENTS_BOT_USERNAME}"
+
+      # Pass the token via a private JSON-escaped curl config file so it never
+      # appears in process arguments.
+      umask 077
+      CURL_CFG="$(mktemp)"
+      HDR_OUT="$(mktemp)"
+      trap 'rm -f "$CURL_CFG" "$HDR_OUT"' EXIT
+      jq -nr --arg t "$GITLAB_AUTOMERGE_TOKEN" \
+        '"header = " + ("PRIVATE-TOKEN: " + $t | tojson)' > "$CURL_CFG"
+
+      API="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}"
+      MR_IID="${CI_MERGE_REQUEST_IID}"
+      # Use the MR source branch SHA when Merged Results Pipelines are enabled.
+      HEAD_SHA="${CI_MERGE_REQUEST_SOURCE_BRANCH_SHA:-$CI_COMMIT_SHA}"
+
+      # 1. Verify live MR state, same-project origin, author, head SHA, and
+      # up-to-date target branch base.
+      MR_JSON="$(curl -fsS -K "$CURL_CFG" "${API}/merge_requests/${MR_IID}")"
+      MR_STATE="$(printf '%s' "$MR_JSON" | jq -r '.state')"
+      MR_DRAFT="$(printf '%s' "$MR_JSON" | jq -r '.draft // .work_in_progress // false')"
+      MR_SHA="$(printf '%s' "$MR_JSON" | jq -r '.sha')"
+      MR_BASE_SHA="$(printf '%s' "$MR_JSON" | jq -r '.diff_refs.base_sha // ""')"
+      MR_AUTHOR="$(printf '%s' "$MR_JSON" | jq -r '.author.username')"
+      MR_SRC_PROJ="$(printf '%s' "$MR_JSON" | jq -r '.source_project_id')"
+      MR_TGT_PROJ="$(printf '%s' "$MR_JSON" | jq -r '.target_project_id')"
+      MR_TGT_BRANCH="$(printf '%s' "$MR_JSON" | jq -r '.target_branch')"
+
+      if [ "$MR_STATE" != "opened" ] || [ "$MR_DRAFT" = "true" ]; then
+        echo "Skipping auto-merge: MR !${MR_IID} is not an open ready MR."
+        exit 0
+      fi
+      if [ "$MR_SRC_PROJ" != "$CI_PROJECT_ID" ] || [ "$MR_TGT_PROJ" != "$CI_PROJECT_ID" ] || [ "$MR_TGT_BRANCH" != "$AUTOMERGE_TARGET_BRANCH" ]; then
+        echo "Skipping auto-merge: MR !${MR_IID} does not target ${AUTOMERGE_TARGET_BRANCH} within project ${CI_PROJECT_ID}."
+        exit 0
+      fi
+      if [ "$MR_AUTHOR" != "$KUBE_AGENTS_BOT_USERNAME" ]; then
+        echo "Skipping auto-merge: MR !${MR_IID} author (${MR_AUTHOR}) is not ${KUBE_AGENTS_BOT_USERNAME}."
+        exit 0
+      fi
+      if [ "$MR_SHA" != "$HEAD_SHA" ]; then
+        echo "Skipping auto-merge: MR head moved (${MR_SHA} != ${HEAD_SHA}); a newer pipeline will evaluate."
+        exit 0
+      fi
+      TARGET_BRANCH_ENC="$(jq -nr --arg b "$AUTOMERGE_TARGET_BRANCH" '$b | @uri')"
+      TARGET_SHA="$(curl -fsS -K "$CURL_CFG" "${API}/repository/branches/${TARGET_BRANCH_ENC}" | jq -r '.commit.id // ""')"
+      if [ -z "$MR_BASE_SHA" ] || [ -z "$TARGET_SHA" ] || [ "$MR_BASE_SHA" != "$TARGET_SHA" ]; then
+        echo "Skipping auto-merge: MR !${MR_IID} base (${MR_BASE_SHA:-unknown}) is behind ${AUTOMERGE_TARGET_BRANCH} (${TARGET_SHA:-unknown}); rebase required."
+        exit 0
+      fi
+
+      # 2. Require a green `kube-agents/auto-merge` commit status posted by
+      # kube-agents on this exact HEAD_SHA. Poll briefly if missing to handle
+      # the race between MR pipeline start and broker risk classification.
+      # Always inspect the latest status entry (highest id) so a later
+      # `pending` or `failed` status blocks merge.
+      ATTEMPT=1
+      AUTOMERGE_STATE="missing"
+      while [ "$ATTEMPT" -le "$AUTOMERGE_STATUS_POLL_ATTEMPTS" ]; do
+        STATUSES_JSON="$(curl -fsS -K "$CURL_CFG" -D "$HDR_OUT" \
+          "${API}/repository/commits/${HEAD_SHA}/statuses?name=kube-agents%2Fauto-merge&per_page=100")"
+        NEXT_PAGE="$(awk 'tolower($1) == "x-next-page:" {gsub(/\r/, "", $2); print $2}' "$HDR_OUT")"
+        if [ -n "$NEXT_PAGE" ]; then
+          echo "Refusing auto-merge: commit statuses response is paginated." >&2
+          exit 1
+        fi
+
+        AUTOMERGE_STATE="$(printf '%s' "$STATUSES_JSON" | jq -r --arg bot "$KUBE_AGENTS_BOT_USERNAME" '
+          [ .[] | select(.name == "kube-agents/auto-merge" and .author.username == $bot) ]
+          | sort_by(.id)
+          | last
+          | .status // "missing"
+        ')"
+
+        if [ "$AUTOMERGE_STATE" != "missing" ] || [ "$ATTEMPT" -eq "$AUTOMERGE_STATUS_POLL_ATTEMPTS" ]; then
+          break
+        fi
+        sleep "$AUTOMERGE_STATUS_POLL_SECONDS"
+        ATTEMPT=$((ATTEMPT + 1))
+      done
+
+      if [ "$AUTOMERGE_STATE" != "success" ]; then
+        echo "Skipping auto-merge: latest kube-agents/auto-merge status by ${KUBE_AGENTS_BOT_USERNAME} on ${HEAD_SHA} is '${AUTOMERGE_STATE}'."
+        exit 0
+      fi
+
+      # 3. Verify every commit in the MR was authored and committed by
+      # kube-agents (no outside commits). Fail closed on pagination or empty.
+      COMMITS_JSON="$(curl -fsS -K "$CURL_CFG" -D "$HDR_OUT" \
+        "${API}/merge_requests/${MR_IID}/commits?per_page=100")"
+      NEXT_PAGE="$(awk 'tolower($1) == "x-next-page:" {gsub(/\r/, "", $2); print $2}' "$HDR_OUT")"
+      if [ -n "$NEXT_PAGE" ]; then
+        echo "Refusing auto-merge: MR !${MR_IID} has more than 100 commits." >&2
+        exit 1
+      fi
+
+      COMMIT_COUNT="$(printf '%s' "$COMMITS_JSON" | jq 'length')"
+      if [ "$COMMIT_COUNT" -eq 0 ]; then
+        echo "Refusing auto-merge: MR !${MR_IID} has no commits." >&2
+        exit 1
+      fi
+
+      ALLOWED_EMAILS_JSON="$(printf '%s' "$KUBE_AGENTS_GIT_EMAILS" | jq -Rc '
+        split(",")
+        | map(gsub("^\\s+|\\s+$"; "") | ascii_downcase)
+        | map(select(length > 0))
+      ')"
+      if [ "$(printf '%s' "$ALLOWED_EMAILS_JSON" | jq 'length')" -eq 0 ]; then
+        echo "Refusing auto-merge: KUBE_AGENTS_GIT_EMAILS is empty." >&2
+        exit 1
+      fi
+
+      OUTSIDE_COMMITS="$(printf '%s' "$COMMITS_JSON" | jq -r --argjson allowed "$ALLOWED_EMAILS_JSON" '
+        [ .[]
+          | select(
+              (((.author_email // "") | ascii_downcase) as $a | ($allowed | index($a) | not))
+              or (((.committer_email // "") | ascii_downcase) as $c | ($allowed | index($c) | not))
+            )
+          | "\(.short_id) (author=\(.author_email), committer=\(.committer_email))"
+        ] | join(", ")
+      ')"
+      if [ -n "$OUTSIDE_COMMITS" ]; then
+        echo "Refusing auto-merge: commit(s) not authored/committed by allowed kube-agents identity (${KUBE_AGENTS_GIT_EMAILS}): ${OUTSIDE_COMMITS}" >&2
+        exit 1
+      fi
+
+      # 4. Refuse unattended merge if GitLab truncated the diff list (for
+      # example `changes_count: "24+"`, where `/diffs` drops files without
+      # paginating) or if any changed path touches .kube-agents/ or GitLab CI
+      # configuration. Fall back to omitting `per_page` on GitLab 16.11, where
+      # `/diffs?per_page=...` returns HTTP 500.
+      MR_CHANGES_COUNT="$(printf '%s' "$MR_JSON" | jq -r '.changes_count // "" | tostring')"
+      case "$MR_CHANGES_COUNT" in
+        "" | *+)
+          echo "Refusing auto-merge: MR !${MR_IID} diff list is incomplete or truncated (changes_count=${MR_CHANGES_COUNT:-empty})." >&2
+          exit 1
+          ;;
+      esac
+
+      if ! DIFFS_JSON="$(curl -fsS -K "$CURL_CFG" -D "$HDR_OUT" \
+        "${API}/merge_requests/${MR_IID}/diffs?per_page=100" 2>/dev/null)"; then
+        DIFFS_JSON="$(curl -fsS -K "$CURL_CFG" -D "$HDR_OUT" \
+          "${API}/merge_requests/${MR_IID}/diffs")"
+      fi
+      NEXT_PAGE="$(awk 'tolower($1) == "x-next-page:" {gsub(/\r/, "", $2); print $2}' "$HDR_OUT")"
+      if [ -n "$NEXT_PAGE" ]; then
+        echo "Refusing auto-merge: MR !${MR_IID} diff list is paginated." >&2
+        exit 1
+      fi
+
+      DIFF_COUNT="$(printf '%s' "$DIFFS_JSON" | jq 'length')"
+      if [ "$DIFF_COUNT" -eq 0 ]; then
+        echo "Refusing auto-merge: MR !${MR_IID} has no file diffs." >&2
+        exit 1
+      fi
+
+      FORBIDDEN_PATHS="$(printf '%s' "$DIFFS_JSON" | jq -r '
+        [ .[] | .old_path, .new_path | select(. != null)
+          | select(test("^(\\.kube-agents(/|$)|\\.gitlab-ci\\.ya?ml$|\\.gitlab(/|$))"))
+        ] | unique | join(", ")
+      ')"
+      if [ -n "$FORBIDDEN_PATHS" ]; then
+        echo "Refusing auto-merge: MR !${MR_IID} modifies protected automation/CI path(s): ${FORBIDDEN_PATHS}" >&2
+        exit 1
+      fi
+
+      # 5. Request GitLab auto-merge pinned to HEAD_SHA. GitLab returns HTTP 409
+      # if any commit lands on the branch before merge completes.
+      # For GitLab 16.11 to 17.10, use "merge_when_pipeline_succeeds": true.
+      PAYLOAD="$(jq -nc --arg sha "$HEAD_SHA" \
+        '{sha: $sha, auto_merge: true, should_remove_source_branch: true}')"
+
+      curl -fsS -K "$CURL_CFG" \
+        -X PUT \
+        -H "Content-Type: application/json" \
+        --data "$PAYLOAD" \
+        "${API}/merge_requests/${MR_IID}/merge" > /dev/null
+
+      echo "Scheduled auto-merge for MR !${MR_IID} at ${HEAD_SHA}."
