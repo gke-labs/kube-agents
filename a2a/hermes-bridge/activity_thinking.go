@@ -732,7 +732,8 @@ func commandText(s string, seen *answerscrub.Seen) string {
 }
 
 // printableText maps whitespace to a space (a line break kept as one when
-// keepLines) and drops every other non-printing character.
+// keepLines) and drops every other non-printing character, default-ignorable
+// code point, and blank character that counts as printable for Go.
 func printableText(s string, keepLines bool) string {
 	return strings.Map(func(r rune) rune {
 		switch {
@@ -742,7 +743,10 @@ func printableText(s string, keepLines bool) string {
 			return r
 		case unicode.IsSpace(r):
 			return ' '
-		case !unicode.IsPrint(r):
+		case !unicode.IsPrint(r) ||
+			unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) ||
+			unicode.Is(unicode.Variation_Selector, r) ||
+			r == '\u2800':
 			return -1
 		}
 		return r

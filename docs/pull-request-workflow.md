@@ -211,10 +211,12 @@ shorten it; a release URL fetched any other way, such as a wget loop, an `ADD` o
 fails it.
 
 `docker-build.yml` also retries whole steps: the buildx setup and each image build that fetches
-from the network run once more, after a pause, when the first attempt fails. The in-image gate
+from the network run once more, after a pause, when the first attempt fails. The buildx retry pulls the same builder
+image from Docker Hub, because the `mirror.gcr.io` throttle outlasts the pause;
+every other retry repeats its first attempt. The in-image gate
 check runs once, because its failure is a test verdict. A new `docker/setup-buildx-action` or
 `docker/build-push-action` step there takes the same id, pause and retry steps, or joins
-`_EXEMPT_STEPS` with a reason. `python3 -m unittest tests.test_docker_build_retry` checks the
+`_EXEMPT_STEPS` with a reason; a retry that changes an input is named in `_RETRY_INPUT_OVERRIDES`. `python3 -m unittest tests.test_docker_build_retry` checks the
 shape.
 
 `docs-deploy.yml` retries its `actions/deploy-pages` step with the same pause and retry steps,
