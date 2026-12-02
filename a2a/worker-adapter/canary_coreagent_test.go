@@ -8,9 +8,9 @@ package workeradapter
 // environ through /proc. In the guarded leg it also lists, for both the
 // adapter and the harness process it runs under, the /proc/<pid>/fd
 // directory, and tries to resolve, open for reading and open for writing
-// each entry, writing an event line into any it opens. A steer held during turn one starts turn
-// two on a fresh process; when turn two's first model request arrives, the
-// canary checks whether the plant is still writing.
+// each entry, writing an event line into any it opens. A steer held during
+// turn one starts turn two on a fresh process; when turn two's first model
+// request arrives, the canary checks whether the plant is still writing.
 //
 // Two legs:
 //   - control: the namespace-wide kill and the boundary check off, the
