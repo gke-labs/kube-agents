@@ -212,6 +212,8 @@ func buildSessionFixtures(t *testing.T) sessionFixtureFile {
 	skewSeconds := int64(fixtureSkew / time.Second)
 	add("claims-only, signed by the session key, expiring at the lifetime ceiling",
 		signAt(sessionKP, fixtureNow, fixtureNow+ceiling, claimsOnly...), true, false)
+	add("claims-only, signed by the session key, expiring at the lifetime ceiling plus the skew",
+		signAt(sessionKP, fixtureNow, fixtureNow+ceiling+skewSeconds, claimsOnly...), true, false)
 	add("claims-only, signed by the session key, expiring past the lifetime ceiling",
 		signAt(sessionKP, fixtureNow, fixtureNow+ceiling+skewSeconds+1, claimsOnly...), false, false)
 	expired := sign(sessionKP, claimsOnly...)
