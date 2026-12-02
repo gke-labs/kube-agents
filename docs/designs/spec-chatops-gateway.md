@@ -2476,8 +2476,9 @@ button's function and parameters) or the legacy one (`message`, `user`, `space`,
 `common` at the top level), which is the layout the one install measured so far delivers
 clicks in while its messages arrive in the add-on layout; both are read the same.
 The adapter turns it into a text turn from the clicker whose text is the
-choice's reply, bound to the conversation the clicked message sits in by the rule a message
-takes, marked as a click, and handed over like a typed message, so the allowlist decides.
+choice's reply (an older incident option's is cut to its fixed option reply:
+spec-a2a-payloads.md, "Chat messages"), bound to the conversation the clicked message sits in
+by the rule a message takes, marked as a click, and handed over like a typed message, so the allowlist decides.
 Once the gateway says the clicker is verified it rewrites the clicked message, off the inbox
 worker, from the message's one layout record (above): the choice buttons go, every other
 button stays (links, a row's Retry and Drop, Stop), the rating buttons are drawn last, and
@@ -2897,7 +2898,9 @@ question was answered then lifts ⏸️ on the ask rather than marking the answe
 continued no longer marks that ask, so its late terminal (a stop confirmed after the answer)
 leaves the reactions to the continuing chain. Interactive
 envelopes are acked like events. A click on a choice button the renderer drew is a message from
-the clicker whose text is the choice's reply, handed to the gateway like a typed one, so the
+the clicker whose text is the choice's reply (for an incident option that an earlier release drew,
+the fixed option reply that its reply ends in: spec-a2a-payloads.md, "Chat messages"), handed to
+the gateway like a typed one, so the
 allowlist and the map judge it the same way and it carries no intent. The gateway tells the
 adapter whether each message's sender passed (`VerifiedObserver`; a shortcut's verdict goes to
 `ShortcutVerifiedObserver` where the adapter implements it), and only then does the
@@ -3055,8 +3058,9 @@ chat message changes, and the Slack adapter's text `Edit` sends the blocks and s
 so a live message laid out before a gateway restart does not keep a stale plan. A post or edit
 that fails for any other reason (a rate limit, an outage, a message that is gone) is no refusal:
 it is not counted, and the live message tries the layout again on its next artifact. A click on
-a choice button is a message from the clicker whose text is the button's `value` (Reactions,
-clicks and Agent Sessions, above); a link button opens its url and its click is only acked.
+a choice button is a message from the clicker whose text is the button's `value`, with the cut
+of an older incident option's reply (Reactions, clicks and Agent Sessions, above); a link button
+opens its url and its click is only acked.
 That is the exception to the notify route's refusal of interactive blocks: a raw `blocks`
 request is the sender's layout and the gateway cannot vouch for what a click sends, while a chat
 message's buttons are the gateway's own, built from validated choices whose click text the
@@ -3542,7 +3546,9 @@ message that opens with the row's text, which the buttons carry. The session-kv 
 the plan.
 
 A press of a choice (`teams_clicks.go`) arrives as the Stop press does and becomes the turn its
-reply spells, marked a click, from the presser, so the allowlist decides as for a typed
+reply spells (an older incident option's reply is cut to its fixed option reply:
+spec-a2a-payloads.md, "Chat messages"), marked a click, from the presser, so the allowlist
+decides as for a typed
 message. Teams acknowledges a Submit with nothing and leaves the buttons pressable, so the
 adapter keeps the Google Chat adapter's bookkeeping: one press waits on the gateway's verdict
 at a time, the first verified answer stands (`InboundVerified`), and the card is edited to its
