@@ -1920,7 +1920,7 @@ class SharedReservationExcerptTest(unittest.TestCase):
         clause = fs.shared_reservation_clause(
             v1_reservation(SHARED_RES, shareSettings=share), self.SCOPE, fs.ScopeNumbers({"100000000007": IN_SCOPE_CONSUMER}, False)
         )
-        self.assertEqual(clause, f"shareType=SPECIFIC_PROJECTS with 2 consumer project(s) besides the owner; in the declared scope (1): {IN_SCOPE_CONSUMER}; outside the declared scope (0): none")
+        self.assertEqual(clause, f"shareType=SPECIFIC_PROJECTS with 1 consumer project(s) besides the owner; in the declared scope (1): {IN_SCOPE_CONSUMER}; outside the declared scope (0): none")
 
     def test_an_unmatched_number_stays_unresolved_when_the_numbers_are_incomplete(self):
         share = project_map(CAPTURED_CONSUMER_NUMBER)

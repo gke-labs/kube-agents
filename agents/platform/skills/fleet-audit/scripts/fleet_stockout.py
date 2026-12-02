@@ -2546,7 +2546,6 @@ def shared_reservation_clause(reservation: dict, scope_projects: frozenset[str] 
         clauses = [SHARED_WITH_PROJECTS.format(count=len(share.consumers))]
         clauses.append(SHARED_CONSUMERS_UNSPLIT.format(projects=named(list(share.consumers))))
     else:
-        clauses = [SHARED_WITH_PROJECTS.format(count=len(share.consumers))]
         known = scope_numbers.by_number if scope_numbers else {}
         complete = bool(scope_numbers and scope_numbers.complete)
         inside: list[str] = []
@@ -2562,6 +2561,9 @@ def shared_reservation_clause(reservation: dict, scope_projects: frozenset[str] 
             else:
                 numbers.append(p)
         inside = sorted(set(inside))
+        # Counted after the numbers resolve: one project listed by both its
+        # number and its ID is one consumer, as the lists below show it.
+        clauses = [SHARED_WITH_PROJECTS.format(count=len(inside) + len(outside) + len(numbers))]
         clauses.append(SHARED_CONSUMERS_IN_SCOPE.format(count=len(inside), projects=named(inside)))
         clauses.append(SHARED_CONSUMERS_OUT_OF_SCOPE.format(count=len(outside), projects=named(outside)))
         if numbers:

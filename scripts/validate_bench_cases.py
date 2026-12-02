@@ -679,7 +679,7 @@ FIXTURE_NOT_READY = {
     "stockout-shared-reservation-consumers": (
         "#1865: needs a pool project allowed by compute.sharedReservationsOwnerProjects to own "
         "the shared-reservation-idle role (a SPECIFIC_PROJECTS reservation of 4 idle VMs shared "
-        "with one project in spec.scope.projects and one outside it); run it by hand against a "
+        "with one project outside spec.scope.projects; the owner itself can't be listed); run it by hand against a "
         "short-lived reservation, as the case header says"
     ),
     "networking-audit-second-project": (
