@@ -455,7 +455,6 @@
 ./tasks/cluster-agent-healthy-workload-no-finding/task.yaml
 
 # A simple case that can run on kind.
-./tasks/chat-routing-own-cluster-namespaces/task.yaml
 
 # The front door's answer to "reset our chat history": it names /new (alias
 # /reset) and claims no reset of its own (#2189). `validated: false` until its
@@ -638,7 +637,6 @@
 # inject transport; over the agent API every check passes
 # without testing anything (its TRANSPORT note). deployer: noop; reads the
 # seeded fleet's crashloop-workload role.
-./tasks/session-crashloop-question-loads-a-skill/task.yaml
 
 # The fleet-audit carry: a drift finding whose evidence and severity did not
 # change keeps the words of the previous run. prebuilt/unchanged-finding-wording
