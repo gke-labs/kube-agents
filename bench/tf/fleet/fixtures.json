@@ -1977,7 +1977,7 @@
           "subject": "firewall/hc-shadow-deny-*",
           "path": "destinationRanges[*]",
           "op": "absent",
-          "why": "the check skips a DENY with destination ranges, as GKE's per-load-balancer deny rules carry them; with one there is no finding"
+          "why": "a DENY with destination ranges reaches only the instances whose internal or alias IP addresses they hold; ranges that leave the world-open VM out leave no finding"
         },
         {
           "subject": "firewall/hc-shadow-allow-*",
@@ -2122,7 +2122,7 @@
           "subject": "firewall/hc-narrow-deny-*",
           "path": "destinationRanges[*]",
           "op": "absent",
-          "why": "the check skips a DENY with destination ranges"
+          "why": "a DENY with destination ranges reaches only the instances whose internal or alias IP addresses they hold"
         },
         {
           "subject": "firewall/hc-narrow-deny-*",
@@ -2211,7 +2211,7 @@
           "subject": "firewall/hc-partial-deny-*",
           "path": "destinationRanges[*]",
           "op": "absent",
-          "why": "the check skips a DENY with destination ranges"
+          "why": "a DENY with destination ranges reaches only the instances whose internal or alias IP addresses they hold"
         },
         {
           "subject": "firewall/hc-partial-deny-*",
@@ -2644,6 +2644,27 @@
           "op": "none_eq",
           "value": true,
           "why": "GKE omits a false boolean from clusters describe, so the off state reads as no value; the networking case that names this cluster needs the add-on off, and anyone turning it on heals the defect"
+        }
+      ]
+    },
+    "declared-no-notifications-cluster": {
+      "cluster_slot": "c",
+      "namespace": null,
+      "probes": [],
+      "fixture": "seeded-c publishes no GKE upgrade notifications, a posture the upgrade audit's 3.10 would file and the pool project's GitOps knowledge/ note declares on purpose, so the patch stream's declared-intent case reads it under Declared intent; no other case grades this posture on seeded-c",
+      "state": [
+        {
+          "subject": "cluster",
+          "path": "notificationConfig.pubsub.enabled",
+          "op": "none_eq",
+          "value": true,
+          "why": "clusters describe shows notificationConfig.pubsub as {} with no enabled key while notifications are off (seeded-c on a dev project, 2026-11-30), so the off state reads as no value; anyone turning notifications on removes the posture the declaration covers, and the case then grades nothing"
+        },
+        {
+          "subject": "repository/knowledge/notification-relay-no-pdb.md",
+          "path": null,
+          "op": "as_seeded",
+          "why": "the note is the declaration the patch case grades against; a note missing or without seeded-c's no-notifications item files the posture as a finding, and the case fails on a correct report (#3669: the case had no role, so a stale note read as a red)"
         }
       ]
     },

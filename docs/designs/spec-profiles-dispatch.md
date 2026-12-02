@@ -403,6 +403,15 @@ leave open:
   a child (#5624). The broker binds it to the pod,
   UID, profile and tier as any other and then treats it as no task, the audit-report routes
   included; the kube-proxy gate refuses it for naming no cluster (#5624).
+  A person's own turn on a session pod will get the same claims-only shape, signed with the
+  session-signing key (`<agent>-a2a-session-signing-key`), a keypair separate from the
+  task-signing key whose seed the gateway mounts. The broker trusts its public half
+  (`A2A_SESSION_SIGNING_PUBLIC_KEYS`) for the session role alone: it verifies a session caller's
+  credential against that key only, requires the claims-only shape, binds it to the pod and UID
+  the TokenReview attests and to the session profile, and then admits the caller as the session
+  role without one. The task-signing key never verifies a session caller's credential, and the
+  session-signing key never verifies a profile worker's, the callout's or the kube-proxy gate's.
+  Nothing mints with it yet.
   The [unattended write permit](unattended-write-permit.md) design proposes named version-control
   routes on both lists for a run that holds its permit; the lists are as stated here until then.
   Any other task with a trigger and no cluster gets no `proxyToken`, and the dispatcher logs the

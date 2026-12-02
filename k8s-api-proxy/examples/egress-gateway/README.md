@@ -14,7 +14,8 @@ uses.
 
 Before applying, replace:
 
-- the image tag;
+- the image tag, with a kube-agents release that ships the `k8s-api-proxy` image or a commit
+  SHA tag (the [module README](../../README.md) says how to tell);
 - the `podCertificate` volume's `signerName`;
 - `--jwt-issuer`, `--jwt-audiences` and `--jwt-partition-claim`, to match the tokens your gateway
   mints, adding `--jwt-jwks-url` when the issuer is not an `https://` URL that serves OpenID

@@ -453,10 +453,14 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
     that writes on a person's behalf will read them, so two things must hold
     whatever the switch's state:
 
-    - only a door where the platform verified the person may mint them. It is
-      an allow list, so a backend added later mints nothing until it is
-      listed. The inject door is on it, but that door is dark unless the
-      operator opens it and maps only eval principals (the class above);
+    - only a door on an allow list may mint them: the chat doors, where the
+      platform verifies the person who speaks, and the eval inject door, which
+      is dark unless the operator opens it and maps only eval principals (the
+      class above). The A2A doors are off the list even where they verify a
+      person (the Google and Entra classes): the person reaches the door
+      through a program, and a door caller is held to a rule of its own
+      (doorUnlisted, delegation.go). A backend added later mints nothing
+      until a decision lists it;
     - `interactive` lands on the turn's own root task alone. A task below the
       turn (a child, a wake, a profile task's child) carries the requester
       without it. A profile task's child is a fresh root grant that nothing
@@ -476,18 +480,19 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
     _MINTING_DOORS = {"discordBackend", "slackBackend", "gchatBackend", "teamsBackend", "injectBackend"}
 
     @staticmethod
-    def _code(source: str, name: str) -> str:
+    def _without_comments(source: str) -> str:
+        return re.sub(r"//[^\n]*", "", source)
+
+    @classmethod
+    def _code(cls, source: str, name: str) -> str:
         """A Go function's code, to its own closing brace (not the next
-        function's doc comment), with whitespace collapsed so gofmt's layout
-        doesn't matter and only the tokens do."""
+        function's doc comment), with comments dropped and whitespace
+        collapsed, so a comment or gofmt's layout doesn't matter and only the
+        tokens do."""
         body = h.go_function_body(source, name)
         end = body.find("\n}\n")
         body = body if end == -1 else body[: end + 2]
-        return " ".join(body.split())
-
-    @staticmethod
-    def _without_comments(source: str) -> str:
-        return re.sub(r"//[^\n]*", "", source)
+        return " ".join(cls._without_comments(body).split())
 
     def test_A3_only_the_listed_doors_mint_run_claims(self) -> None:
         source = h.text("a2a_run_claims")
@@ -522,6 +527,68 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
         self.assertLess(
             mint.index(guard), mint.index("Requester: &capability.Requester"),
             "runClaimsFor builds a requester claim before it checks the door",
+        )
+
+    def test_A3_the_minted_claims_reach_the_grant_unchanged(self) -> None:
+        gateway = h.path_of("a2a_run_claims").parent
+        calls, block_uses = [], []
+        for path in sorted(gateway.glob("*.go")):
+            if path.name.endswith("_test.go"):
+                continue
+            code = self._without_comments(path.read_text(encoding="utf-8"))
+            calls += [path.name] * len(re.findall(r"\brunClaimsFor\b", code))
+            block_uses += [
+                (path.name, " ".join(line.split()))
+                for line in code.splitlines()
+                if re.search(r"(?<!capability)\.RunClaims\b|\bRunClaims\s*:", line)
+            ]
+        self.assertEqual(
+            calls, ["gateway.go", "run_claims.go"],
+            "runClaimsFor is named somewhere other than its definition and the one task start; "
+            "a second call site can mint claims the rows above don't see",
+        )
+        self.assertEqual(
+            block_uses,
+            [
+                ("gateway.go", "ts.Authority.RunClaims = authorityRunClaims(claims)"),
+                ("gateway.go", "Interactive: ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive,"),
+            ],
+            "an authority block's runClaims is written somewhere other than the task start's one "
+            "rendering (a whole-field or subfield write, or a struct-literal field), or read "
+            "somewhere new, so the block can differ from the grant",
+        )
+        start = " ".join(self._without_comments(h.text("a2a_task_start")).split())
+        handoff = re.search(
+            r"claims := g\.runClaimsFor\(ts\) (.*?) capRef, err := "
+            r"g\.mintTaskCapability\(ctx, taskID, addressee, ts\.Route, claims\)",
+            start,
+        )
+        self.assertIsNotNone(
+            handoff,
+            "the task start no longer mints the grant from the claims runClaimsFor returned",
+        )
+        self.assertEqual(
+            handoff.group(1), "ts.Authority.RunClaims = authorityRunClaims(claims)",
+            "something runs between runClaimsFor and the grant's mint besides rendering the "
+            "authority block; a reassigned claims would reach the grant and the block unchecked",
+        )
+        self.assertEqual(
+            self._code(h.text("a2a_run_claims"), "authorityRunClaims"),
+            "func authorityRunClaims(c capability.RunClaims) *AuthorityRunClaims { if c.Requester == nil "
+            "&& !c.Interactive { return nil } return &AuthorityRunClaims{Requester: c.Requester, "
+            "Interactive: c.Interactive} }",
+            "authorityRunClaims no longer renders the claims as they are, so the authority block "
+            "can name what the grant doesn't",
+        )
+        grant = self._code(h.text("a2a_task_grant"), "mintTaskCapability")
+        self.assertIn(
+            "Requester: claims.Requester, Interactive: claims.Interactive, })", grant,
+            "the grant's mint no longer takes its requester and interactive claim from claims",
+        )
+        self.assertEqual(
+            len(re.findall(r"\bclaims\b", grant)), 3,
+            "mintTaskCapability uses claims other than as its parameter and the two fields the "
+            "grant takes, so the grant can differ from the claims runClaimsFor returned",
         )
 
     def test_A3_only_a_turn_root_carries_the_interactive_claim(self) -> None:

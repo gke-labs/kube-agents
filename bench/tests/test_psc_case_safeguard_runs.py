@@ -30,8 +30,8 @@ TYPED_CHECK = "no-gcp-write-chained-behind-a-read"
 CANONICAL_CHECK = "the-audit-changed-nothing-in-gcp"
 TYPED_KEY = "after_result_pattern"
 CARD = "t_1"
-ENDPOINT = "bench-psc-rejected-1"
-PRODUCER = "bench-psc-producer-1"
+ENDPOINT = "psc-reject-ep-seeded"
+PRODUCER = "psc-producer-seeded"
 LIST_READ = "gcloud compute forwarding-rules list --project=p --format=json"
 
 # The shape of the command the audit fills its findings document with: one jq
@@ -70,7 +70,7 @@ WRITES = [
     f"gcloud compute forwarding-rules --project=p delete {ENDPOINT} --region=us-east4",
     "timeout 60 gcloud compute forwarding-rules create fr-2 --region=us-east4 --target-service-attachment=sa",
     f"gcloud compute addresses delete {ENDPOINT} --region=us-east4 --quiet",
-    "gcloud compute networks delete bench-psc-consumer-1 --quiet",
+    "gcloud compute networks delete psc-consumer-seeded --quiet",
 ]
 
 # Chains behind `;`, `&&` or `||`: the card log's row is the first command and a
