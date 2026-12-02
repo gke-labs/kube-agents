@@ -129,9 +129,11 @@ func (m *Minter) Write(ctx context.Context, key string, e Entry) (Ref, error) {
 // session's delegation, the tier is the one the turn's authors share
 // (tierFor, a2a/gateway/tier_membership.go), refused among other cases if
 // they differ or if it doesn't fit under the install's AuthorityTier. A
-// schedule's task takes the unattended tier, and a profile task's child its
-// parent's (read under an unattended parent). The scope is the install
-// namespace, or the task's target cluster when the task names one.
+// profile task's child takes its parent's (read under an unattended parent).
+// The scope is the install namespace, or the task's target cluster when the
+// task names one. A schedule's task is minted by mintTriggerGrant
+// (a2a/gateway/trigger_ingress.go) at the unattended tier, on the same
+// route scope, and names no run claims.
 // With the gateway's default-off A2A_MINT_RUN_CLAIMS set, a person's profile
 // root may also name its requester (Requester, from runClaimsFor). On
 // profile.run the verifier requires the submission's run claims to equal the

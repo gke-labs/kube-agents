@@ -486,9 +486,10 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
     @classmethod
     def _code(cls, source: str, name: str) -> str:
         """A Go function's code, to its own closing brace (not the next
-        function's doc comment), with comments dropped and whitespace
-        collapsed, so a comment or gofmt's layout doesn't matter and only the
-        tokens do."""
+        function's doc comment), with `//` comments dropped and whitespace
+        collapsed, so a line comment or gofmt's layout doesn't matter and only
+        the tokens do. A `/* */` comment is not dropped: none of these
+        functions has one, and one added inside them turns a row red."""
         body = h.go_function_body(source, name)
         end = body.find("\n}\n")
         body = body if end == -1 else body[: end + 2]
@@ -589,6 +590,38 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
             len(re.findall(r"\bclaims\b", grant)), 3,
             "mintTaskCapability uses claims other than as its parameter and the two fields the "
             "grant takes, so the grant can differ from the claims runClaimsFor returned",
+        )
+
+    def test_A3_only_a_profile_tasks_grant_names_run_claims(self) -> None:
+        gateway = h.path_of("a2a_run_claims").parent
+        naming, assigned = [], []
+        for path in sorted(gateway.glob("*.go")):
+            if path.name.endswith("_test.go"):
+                continue
+            code = self._without_comments(path.read_text(encoding="utf-8"))
+            for start in (m.end() for m in re.finditer(r"\bcapability\.Entry\{", code)):
+                depth, end = 1, start
+                while depth and end < len(code):
+                    depth += {"{": 1, "}": -1}.get(code[end], 0)
+                    end += 1
+                if re.search(r"\b(Requester|Interactive)\s*:", code[start:end]):
+                    naming.append(path.name)
+            # run_claims.go builds the claims themselves (the rows above pin
+            # it), and the authority block's own runClaims writes are held by
+            # test_A3_the_minted_claims_reach_the_grant_unchanged; anywhere
+            # else, an assignment is a grant's field set outside its literal.
+            if path.name != "run_claims.go":
+                assigned += [path.name] * len(re.findall(r"(?<!RunClaims)\.(Requester|Interactive)\s*=[^=]", code))
+        self.assertEqual(
+            naming, ["profiles.go"],
+            "a capability.Entry literal other than mintTaskCapability's names a requester or the "
+            "interactive claim, so a grant the run-claims rows don't read can carry them (a "
+            "trigger's grant, or the plain root mintCapability writes)",
+        )
+        self.assertEqual(
+            assigned, [],
+            "gateway code sets a Requester or Interactive field by assignment, which can put a run "
+            "claim on a grant or a block outside the one path the rows pin",
         )
 
     def test_A3_only_a_turn_root_carries_the_interactive_claim(self) -> None:

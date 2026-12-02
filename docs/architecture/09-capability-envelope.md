@@ -568,7 +568,8 @@ a schedule's task takes the unattended tier, and a profile task's child its pare
 tier under an unattended parent). The scope is
 the install namespace or the task's target cluster. A person's profile root may also name its requester, which is compared for equality,
 never used as a bound. §5's "no requester a check bounds by" below is the envelope's side of
-this: who asked can choose a profile root's tier, but the envelope carries the tier, not who asked. What carries what the bound does say: the two delegate rules above, a
+this: who asked can choose a profile root's tier, but the envelope carries that tier and, at most, a
+requester compared for equality, never one a check bounds by. What carries what the bound does say: the two delegate rules above, a
 per-request principal both of them can name, and nothing else. The write half stops a hop descending from an origin it was never handed. The read
 half stops it presenting that origin directly. The principal is what makes "it" mean this request
 rather than this agent. It holds under imperfect implementation, which is the only kind there is,
