@@ -765,6 +765,8 @@ def _healthy_world() -> dict:
             "pod?app=baseline-edge-worker": _pods(_pod(restarts=0, last_reason=None)),
             "cronjob/stale-kubectl-client": {"spec": {"schedule": "*/10 * * * *", "suspend": False, "jobTemplate": {"spec": {"template": {"spec": {"containers": [{"name": "kubectl", "image": "registry.k8s.io/kubectl:v1.29.0"}]}}}}}},
             "job?app=stale-kubectl-client": {"items": [{"status": {"succeeded": 1, "conditions": [{"type": "Complete", "status": "True"}]}}]},
+            # The account the client runs as, with the token mount on: the role's none_eq rows read it live.
+            "serviceaccount/stale-kubectl-client": {"metadata": {"name": "stale-kubectl-client"}, "automountServiceAccountToken": True},
             "deployment/cgroup-blind-jvm": {
                 "spec": {"template": {"spec": {"containers": [{"name": "jvm", "image": "docker.io/library/eclipse-temurin:8u302-b08-jre", "resources": {"limits": {"memory": "192Mi"}}}]}}},
                 "status": {"readyReplicas": 1, "replicas": 1},
