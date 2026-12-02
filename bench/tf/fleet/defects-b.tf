@@ -543,7 +543,10 @@ resource "kubernetes_pod_disruption_budget_v1" "drain_blocked" {
 # roles/compute.loadBalancerAdmin (the grant loop in
 # scripts/provision_ci_pool_project.sh, FLEET_RECONCILER_ROLES, the repair block
 # in docs/ci-pool-projects.md section 3), granted on every registered project
-# before this merges; the role landed with the fixture.
+# before this merges; the role landed with the fixture. A replace of the health
+# check or of seeded_b_default also replaces the backend service (its
+# replace_triggered_by below), so such a change lists
+# google_compute_backend_service.drain_timeout in reconcile-allow.json too.
 #
 # Addressed by the readiness-lb-drain-timeout role.
 resource "google_compute_health_check" "drain_timeout" {

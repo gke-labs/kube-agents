@@ -815,7 +815,9 @@ resource "google_container_node_pool" "seeded_b_default" {
   # health triage case cannot call a healthy cluster. A node_count change is
   # an in-place resize. No planted fixture reads this pool's node count: the
   # surge and drain fixtures live on no-surge-pool, and the LB drain fixture
-  # reads the pool's instance group, which keeps its URL.
+  # reads the pool's instance group, which keeps its URL. A replace of this
+  # pool replaces the LB drain backend service too (defects-b.tf), and its
+  # reconcile-allow.json entry lists both.
   node_count = 2
   version    = local.lagging_version
 

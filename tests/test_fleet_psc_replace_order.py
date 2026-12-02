@@ -9,7 +9,7 @@ bench/tf/fleet/main.tf and defects-b.tf make each such replace carry the depende
 and OpenTofu destroys a dependent before what it depends on. A plan on a dev
 project that holds the objects shows the effect (`-replace=` each producer
 object); this test pins the blocks themselves. EXPECTED_TRIGGERS is kept by
-hand: a new reference among the psc_* objects that GCP updates in place needs
+hand: a new reference among the psc_* and drain_timeout objects that GCP updates in place needs
 its trigger and its entry here.
 """
 
