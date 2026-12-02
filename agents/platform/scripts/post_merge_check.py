@@ -68,6 +68,21 @@ CLOSED_GRACE = timedelta(days=1)
 
 STATE_MERGED = "merged"
 STATE_CLOSED = "closed"
+RISK_PENDING_KIND = "risk:pending"
+CLASSIFY_RISK_VERB = "proposal-classify-risk"
+CLASSIFY_TIMEOUT_MULTIPLIER = 3
+QUALIFIED_CLUSTER_PARTS = 3
+DEFAULT_NAMESPACE = "default"
+# Broker `proposal-classify-risk` reason codes that represent transient git
+# fetch / workspace / eventual-consistency faults rather than a permanent
+# non-trackable verdict: keep the `risk:pending` row and retry next tick.
+TRANSIENT_CLASSIFY_REASON_CODES = frozenset({
+    "GIT_CLASSIFICATION_ERROR",
+    "MERGED_PARENT_UNAVAILABLE",
+    "HEAD_REVISION_UNAVAILABLE",
+    "MERGE_BASE_UNAVAILABLE",
+    "PROPOSAL_BRANCH_MOVED",
+})
 
 CANDIDATES_SQL = (
     f"SELECT url, repo, number, closed_at, merge_checked_at, opened_at FROM {RECORDS_TABLE} "
@@ -76,6 +91,165 @@ CANDIDATES_SQL = (
 
 #: Reads one pull request: ``view(repo_url, number)`` -> the forge's proposal dict.
 View = Callable[[str, int], dict]
+#: Classifies one merged pull request from broker-verified git state: ``classify_risk(repo, number, proposal)`` -> dict | None.
+ClassifyRisk = Callable[[str, int, dict], "dict | None"]
+#: Resolves a cluster short name or qualified name to ``(project, location)``.
+ResolveCluster = Callable[[str], tuple[str, str]]
+
+
+def _is_transient_risk_classification(classification: dict | None) -> bool:
+    """Whether ``classification`` reflects a transient broker/git read fault that should be retried."""
+    if not isinstance(classification, dict):
+        return True
+    if classification.get("supported") is True:
+        return False
+    reasons = classification.get("reasons") or []
+    return any(
+        isinstance(r, dict) and r.get("code") in TRANSIENT_CLASSIFY_REASON_CODES
+        for r in reasons
+    )
+
+
+def forge_classify_risk(repo: str, number: int, proposal: dict) -> dict | None:
+    """Broker-verified ``proposal-classify-risk`` for ``repo`` ``number``."""
+    import forge
+
+    answer = forge.call(
+        CLASSIFY_RISK_VERB,
+        {"number": number},
+        repo,
+        retry_transient=True,
+        timeout_s=VIEW_TIMEOUT_SECONDS * CLASSIFY_TIMEOUT_MULTIPLIER,
+    )
+    return answer if isinstance(answer, dict) else None
+
+
+def _resolve_cluster_coordinates(cluster: str) -> tuple[str, str]:
+    """``(project, location)`` of ``cluster`` from Cluster Agent profiles, else ``("", "")``."""
+    if not cluster:
+        return "", ""
+    try:
+        import board_snapshot
+        import cluster_agent_profile
+    except ImportError:
+        return "", ""
+    profiles = board_snapshot.PROFILES_DIR
+    if not profiles.is_dir():
+        return "", ""
+    parts = cluster.split("/")
+    if len(parts) == QUALIFIED_CLUSTER_PARTS and all(parts):
+        want = {"project": parts[0], "location": parts[1], "cluster": parts[2]}
+    elif len(parts) == 1:
+        want = {"cluster": cluster}
+    else:
+        return "", ""
+    found: set[tuple[str, str]] = set()
+    for home in sorted(profiles.iterdir()):
+        try:
+            identity = cluster_agent_profile.read_cluster_identity(home)
+        except Exception:  # noqa: BLE001
+            continue
+        if identity and all(identity.get(k) == v for k, v in want.items()):
+            found.add((identity["project"], identity["location"]))
+    return found.pop() if len(found) == 1 else ("", "")
+
+
+def _extract_risk_record_fields(
+    classification: dict | None,
+    proposal: dict,
+    resolve_cluster: ResolveCluster,
+) -> dict[str, object] | None:
+    """Derive post-merge record columns from broker-verified classification, or None if not trackable."""
+    import automation_rules
+    import automerge_edit
+
+    if not isinstance(classification, dict):
+        return None
+    verdict = classification
+
+    earnable = automation_rules.extract_earnable_reason_codes(verdict.get("reasons"))
+    primary = automation_rules.primary_risk_reason_code(earnable)
+    risk_level = str(verdict.get("risk_level") or "").strip().lower()
+    supported = verdict.get("supported") is True
+    effective = verdict.get("effective_changes") is True
+    labels = proposal.get("labels") or []
+    auto_merged = automation_rules.AUTOMERGE_LABEL in labels
+    # Require supported + effective even when auto-merged so internal error codes
+    # (e.g. MERGED_PR_NO_MERGE_COMMIT) can never be stored as `risk:<ERROR_CODE>`.
+    eligible = bool(primary) and supported and effective and (
+        risk_level in automation_rules.ALLOWABLE_RISK_LEVELS or auto_merged
+    )
+    if not eligible:
+        return None
+
+    resources = [r for r in (verdict.get("resources") or []) if isinstance(r, dict) and r.get("kind") and r.get("name")]
+    chosen = next((r for r in resources if r.get("kind") in WORKLOAD_RESOURCES), resources[0] if resources else None)
+    if chosen is None:
+        return None
+
+    # Derive the cluster from resource-bearing manifest paths so a PR touching
+    # README.md or other docs alongside a cluster manifest still resolves.
+    resource_paths = [str(r["file"]) for r in resources if isinstance(r.get("file"), str) and r["file"]]
+    if resource_paths:
+        cluster_paths = resource_paths
+    else:
+        files = verdict.get("files") or []
+        cluster_paths = [
+            str(item["path"])
+            for item in files
+            if isinstance(item, dict)
+            and isinstance(item.get("path"), str)
+            and item["path"]
+            and item.get("category") != "documentation"
+        ]
+    cluster = ""
+    raw_cluster = verdict.get("cluster")
+    if isinstance(raw_cluster, str) and raw_cluster.strip():
+        cluster = raw_cluster.strip()
+    elif cluster_paths:
+        clusters = {automerge_edit.cluster_of(p) for p in cluster_paths}
+        if len(clusters) == 1 and None not in clusters:
+            cluster = next(iter(clusters)) or ""
+    if not cluster:
+        return None
+    project, location = resolve_cluster(cluster)
+    if not (project and location):
+        return None
+
+    namespace = str(chosen.get("namespace") or DEFAULT_NAMESPACE)
+    obj = f"{chosen['kind']}/{chosen['name']}"
+
+    # Populate `changed_paths` from the classifier's parsed `file` entries for the
+    # chosen target so RootSync matching works even when an edit leaves metadata.name
+    # on unchanged context lines; leave unset to fall back to diff matching if absent.
+    target_paths = list(
+        dict.fromkeys(
+            str(r["file"])
+            for r in resources
+            if r.get("kind") == chosen["kind"]
+            and r.get("name") == chosen["name"]
+            and str(r.get("namespace") or DEFAULT_NAMESPACE) == namespace
+            and isinstance(r.get("file"), str)
+            and r["file"]
+        )
+    )
+
+    updates: dict[str, object] = {
+        "kind": f"{automation_rules.RISK_KIND_PREFIX}{primary}",
+        "risk_level": risk_level or None,
+        "reason_codes": json.dumps(earnable),
+        "cluster": cluster,
+        "project": project,
+        "location": location,
+        "namespace": namespace,
+        "object": obj,
+    }
+    if target_paths:
+        updates["changed_paths"] = json.dumps(target_paths)
+    env = verdict.get("environment")
+    if isinstance(env, str) and env.strip():
+        updates["environment"] = env.strip().lower()
+    return updates
 
 
 def forge_view(repo: str, number: int) -> dict:
@@ -125,23 +299,94 @@ def waiting(conn: sqlite3.Connection, now: datetime, limit: int = READS_PER_TICK
 
 
 def notice_merges(
-    conn: sqlite3.Connection, view: View = forge_view, now: datetime | None = None, limit: int = READS_PER_TICK
+    conn: sqlite3.Connection,
+    view: View = forge_view,
+    now: datetime | None = None,
+    limit: int = READS_PER_TICK,
+    *,
+    classify_risk: ClassifyRisk = forge_classify_risk,
+    resolve_cluster: ResolveCluster = _resolve_cluster_coordinates,
 ) -> dict[str, list[str]]:
     """Read each waiting record's pull request once and record a merge or a close.
 
+    For pending risk-gated proposals (``kind == "risk:pending"``), a merge is
+    classified from broker-verified ``proposal-classify-risk``, never from
+    opener self-reports. Transient git fetch or workspace failures keep the
+    ``risk:pending`` row for retry on the next tick.
     Returns the urls under ``merged``, ``closed``, ``open`` and ``failed``.
     One record's failed read is logged and does not stop the others.
     """
     now = now or datetime.now(timezone.utc)
     stamp = _now_text(now)
     seen: dict[str, list[str]] = {"merged": [], "closed": [], "open": [], "failed": []}
-    for url, repo, number in waiting(conn, now, limit):
+    candidates = waiting(conn, now, limit)
+    kinds = (
+        dict(
+            conn.execute(
+                f"SELECT url, kind FROM {RECORDS_TABLE} WHERE url IN ({','.join('?' for _ in candidates)})",
+                [u for u, _, _ in candidates],
+            ).fetchall()
+        )
+        if candidates
+        else {}
+    )
+    for url, repo, number in candidates:
         try:
             proposal = view(repo, number)
             state = proposal.get("state")
         except Exception as exc:  # noqa: BLE001 — one unreadable pull request must not stop the tick
             logger.warning("post-merge check: could not read %s: %r", url, exc)
             state, proposal = None, {}
+        if state == STATE_MERGED and kinds.get(url) == RISK_PENDING_KIND:
+            try:
+                classification = classify_risk(repo, number, proposal)
+            except Exception as exc:  # noqa: BLE001 — transient broker fault retried next tick
+                logger.warning("post-merge check: could not classify merged risk PR %s: %r", url, exc)
+                classification = None
+                state = None
+            if state == STATE_MERGED and _is_transient_risk_classification(classification):
+                logger.warning(
+                    "post-merge check: transient risk classification fault for %s, retrying next tick: %r",
+                    url,
+                    (classification or {}).get("reasons") if isinstance(classification, dict) else classification,
+                )
+                state = None
+            if state == STATE_MERGED:
+                try:
+                    risk_fields = _extract_risk_record_fields(classification, proposal, resolve_cluster)
+                except Exception as exc:  # noqa: BLE001 — transient helper fault retried next tick
+                    logger.warning("post-merge check: could not extract risk fields for %s: %r", url, exc)
+                    risk_fields = None
+                    state = None
+            if state == STATE_MERGED:
+                if risk_fields is None:
+                    try:
+                        with conn:
+                            conn.execute(f"DELETE FROM {RECORDS_TABLE} WHERE url = ?", (url,))
+                        seen["closed"].append(url)
+                    except sqlite3.Error as exc:
+                        logger.warning("post-merge check: could not drop non-risk record %s: %r", url, exc)
+                        seen["failed"].append(url)
+                    continue
+                merge_commit = proposal.get("mergeCommit")
+                risk_updates = {
+                    **risk_fields,
+                    "merged_at": str(proposal.get("closed") or stamp),
+                    "merge_commit": merge_commit if isinstance(merge_commit, str) and merge_commit else None,
+                    "closed_at": None,
+                    "merge_checked_at": stamp,
+                }
+                try:
+                    with conn:
+                        conn.execute(
+                            f"UPDATE {RECORDS_TABLE} SET {', '.join(f'{k} = ?' for k in risk_updates)} WHERE url = ?",
+                            (*risk_updates.values(), url),
+                        )
+                    seen["merged"].append(url)
+                except sqlite3.Error as exc:
+                    logger.warning("post-merge check: could not record merged risk PR %s: %r", url, exc)
+                    seen["failed"].append(url)
+                continue
         if state == STATE_MERGED:
             merge_commit = proposal.get("mergeCommit")
             update = (
@@ -406,19 +651,62 @@ def _holds(directory: object, paths: list[str]) -> bool:
     return not prefix or any(path == prefix or path.startswith(prefix + "/") for path in paths)
 
 
+def _argo_is_git_source(source: dict) -> bool:
+    """Whether an Argo CD ApplicationSource is a Git repository (not a Helm chart or OCI source)."""
+    repo_url = str(source.get("repoURL") or "").strip()
+    if not repo_url or repo_url.lower().startswith("oci://") or str(source.get("chart") or "").strip():
+        return False
+    return True
+
+
+def _argo_source_paths(source: dict, all_sources: list[dict]) -> list[object]:
+    """Paths in ``source``'s repository that this Argo CD Application consumes.
+
+    Covers ``source.path`` and, for a multi-source ``ref`` source (such as a Git
+    values repository referenced via ``$values/clusters/prod/values.yaml``), any
+    ``$<ref>/...`` entries in sibling sources' ``helm.valueFiles`` or
+    ``helm.fileParameters``. Falls back to ``[""]`` (repository root) when
+    neither names a path.
+    """
+    found: list[object] = []
+    if str(source.get("path") or "").strip():
+        found.append(source["path"])
+    ref = str(source.get("ref") or "").strip()
+    if ref:
+        prefix = f"${ref}/"
+        for other in all_sources:
+            helm = other.get("helm") if isinstance(other, dict) else None
+            if not isinstance(helm, dict):
+                continue
+            value_files = helm.get("valueFiles")
+            if isinstance(value_files, list):
+                for value_file in value_files:
+                    if isinstance(value_file, str) and value_file.startswith(prefix):
+                        found.append(value_file[len(prefix):])
+            file_params = helm.get("fileParameters")
+            if isinstance(file_params, list):
+                for param in file_params:
+                    path = param.get("path") if isinstance(param, dict) else None
+                    if isinstance(path, str) and path.startswith(prefix):
+                        found.append(path[len(prefix):])
+    return found or [""]
+
+
 def reconcilers_for(repo: str, namespace: str, lists: dict[str, dict],
                     paths: list[str] | Callable[[], list[str] | None] | None = None) -> list[dict]:
     """The reconciler objects on this cluster that deliver the fix in ``repo`` to ``namespace``.
 
-    An Argo CD Application counts when one of its Git sources is ``repo``, it
-    deploys to this cluster and its destination namespace is ``namespace``; a
-    Flux Kustomization when its GitRepository is ``repo`` and its
-    ``targetNamespace`` is ``namespace``; a Config Sync RepoSync in ``namespace``
-    with ``repo`` as its source. With ``paths`` (the files the fix changed),
-    those whose path (the Argo source's ``path``, the Kustomization's
-    ``path``, the RepoSync's ``dir``) holds one of them are preferred; when
-    none does, all of them still count, since a kustomization can reach files
-    outside its own directory. So a path narrows the match and never empties it.
+    An Argo CD Application (standalone or ``ApplicationSet``-generated) counts
+    when one of its Git sources is ``repo`` (excluding non-Git Helm chart and
+    OCI sources), it deploys to this cluster and its destination namespace is
+    ``namespace``; a Flux Kustomization when its GitRepository is ``repo`` and
+    its ``targetNamespace`` is ``namespace``; a Config Sync RepoSync in
+    ``namespace`` with ``repo`` as its source. With ``paths`` (the files the fix
+    changed), those whose path (the Argo source's ``path`` or ``$<ref>/...``
+    Helm ``valueFiles`` / ``fileParameters``, the Kustomization's ``path``, the
+    RepoSync's ``dir``) holds one of them are preferred; when none does, all of
+    them still count, since a kustomization can reach files outside its own
+    directory. So a path narrows the match and never empties it.
     The cost: a match that reaches a changed file only through a ``../base``
     is dropped when another match holds it directly, so the record can read
     applied once that one has synced.
@@ -443,12 +731,17 @@ def reconcilers_for(repo: str, namespace: str, lists: dict[str, dict],
     for app in lists.get(ARGO_APPLICATIONS, {}).get("items", []):
         spec = app.get("spec") or {}
         destination = spec.get("destination") or {}
-        if str(destination.get("server") or "") not in ARGO_IN_CLUSTER[0] or str(destination.get("name") or "") not in ARGO_IN_CLUSTER[1]:
+        if (str(destination.get("server") or "").rstrip("/") not in ARGO_IN_CLUSTER[0]
+                or str(destination.get("name") or "") not in ARGO_IN_CLUSTER[1]):
             continue
-        sources = ([spec["source"]] if isinstance(spec.get("source"), dict) else []) + list(spec.get("sources") or [])
-        matching = [source for source in sources if isinstance(source, dict) and repo_key(source.get("repoURL")) == key]
+        raw_sources = spec.get("sources") if isinstance(spec.get("sources"), list) and spec.get("sources") else (
+            [spec["source"]] if isinstance(spec.get("source"), dict) else []
+        )
+        sources = [source for source in raw_sources if isinstance(source, dict)]
+        matching = [source for source in sources if _argo_is_git_source(source) and repo_key(source.get("repoURL")) == key]
         if destination.get("namespace") == namespace and matching:
-            scoped.append((app, [source.get("path") for source in matching]))
+            dirs = [path for source in matching for path in _argo_source_paths(source, sources)]
+            scoped.append((app, dirs))
     repositories = {
         ((r.get("metadata") or {}).get("namespace"), (r.get("metadata") or {}).get("name")): r
         for r in lists.get(FLUX_GIT_REPOSITORIES, {}).get("items", [])
@@ -480,7 +773,12 @@ def reconcilers_for(repo: str, namespace: str, lists: dict[str, dict],
     return found
 
 
-def combined_sync(objects: list[dict], merge_commit: str, contains: Callable[[str, str], bool | None] | None = None) -> tuple[str, str]:
+def combined_sync(
+    objects: list[dict],
+    merge_commit: str,
+    contains: Callable[[str, str], bool | None] | None = None,
+    repo: str | None = None,
+) -> tuple[str, str]:
     """``(state, detail)`` over the reconcilers that deliver the fix: applied only when every one is."""
     import reconciler_sync
 
@@ -489,7 +787,7 @@ def combined_sync(objects: list[dict], merge_commit: str, contains: Callable[[st
     readings = []
     for obj in objects:
         try:
-            readings.append(reconciler_sync.read_sync(obj, merge_commit, contains))
+            readings.append(reconciler_sync.read_sync(obj, merge_commit, contains, repo=repo))
         except (TypeError, ValueError) as exc:
             readings.append(reconciler_sync.SyncReading(reconciler_sync.UNKNOWN, "", "", str(exc)))
     for state in (reconciler_sync.ERROR, reconciler_sync.UNKNOWN, reconciler_sync.UNCONFIRMED, reconciler_sync.PENDING):
@@ -702,6 +1000,19 @@ def _names_workload(record: dict) -> bool:
     return str(record["object"] or "").partition("/")[0] in WORKLOAD_RESOURCES
 
 
+def _holds_health_window(record: dict) -> bool:
+    """Whether ``watch_health`` holds a pod-health window for ``record``.
+
+    Risk-gated records hold a health window when they target a Deployment or
+    StatefulSet; non-workload risk changes pass once reconciler sync confirms apply.
+    """
+    import automation_rules
+
+    if automation_rules.is_risk_kind(record["kind"] or ""):
+        return _names_workload(record)
+    return probes.holds_health_window(_recipe(record))
+
+
 def observed_directly(kubectl_json: KubectlJson, record: dict, workload: dict | None) -> tuple[bool, str]:
     """Whether the fix is on the cluster, by the recipe's ``applied`` probe (``fix_recipes/probes.py``):
     for ``no-pdb``, a PodDisruptionBudget selecting the workload (design: "the driver observes the object
@@ -870,7 +1181,7 @@ def watch_health(
                     return found
 
                 objects = reconcilers_for(record["repo"], record["namespace"] or "default", lists, changed)
-                watched = probes.holds_health_window(_recipe(record))
+                watched = _holds_health_window(record)
                 # A kind with no health window reads a workload only when the record names one, for
                 # an ``object_present`` probe that matches on its selector.
                 if watched or _names_workload(record):
@@ -878,7 +1189,7 @@ def watch_health(
                 else:
                     workload, pods = None, {"items": []}
                 if objects:
-                    state, detail = combined_sync(objects, record["merge_commit"], asked)
+                    state, detail = combined_sync(objects, record["merge_commit"], asked, repo=record["repo"])
                     applied = state == reconciler_sync.APPLIED
                     if state == reconciler_sync.UNCONFIRMED:
                         # The broker could not say whether the applied commit contains the merge (an
@@ -911,10 +1222,14 @@ def watch_health(
                 applied_at = _parse_time(record["applied_at"])
                 if applied_at is None:
                     raise WorkloadGone("the apply time is unreadable")
-                if not probes.holds_health_window(_recipe(record)):
-                    # ``health: none``: the fix's object is not a workload, so applied is the whole check.
-                    updates.update(health_result=HEALTH_PASSED, health_at=stamp,
-                                   health_detail=f"no health window: {record['kind']} declares health: none")
+                if not _holds_health_window(record):
+                    # ``health: none`` recipe or non-workload risk change: applied is the whole check.
+                    detail = (
+                        f"no workload health window: {record['object']} is not a Deployment or StatefulSet"
+                        if not _recipe(record)
+                        else f"no health window: {record['kind']} declares health: none"
+                    )
+                    updates.update(health_result=HEALTH_PASSED, health_at=stamp, health_detail=detail)
                     raise _Judged("passed")
                 window = max(HEALTH_WINDOW.get(record["kind"] or "", max(HEALTH_WINDOW.values())), HEALTHY_AFTER_SYNC)
                 last = record["health_detail"]

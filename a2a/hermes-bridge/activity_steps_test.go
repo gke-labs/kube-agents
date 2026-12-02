@@ -948,7 +948,7 @@ func TestExtractLeadingCommand_SkipsFlagArgumentsAndEnvFlags(t *testing.T) {
 		if bin != tc.wantBin || sub != tc.wantSub {
 			t.Fatalf("extractLeadingCommand(%q) = (%q, %q), want (%q, %q)", tc.cmd, bin, sub, tc.wantBin, tc.wantSub)
 		}
-		if gotTitle := describeShellTool("terminal", map[string]any{"command": tc.cmd}); gotTitle != tc.wantTitle {
+		if gotTitle := describeShellTool("terminal", map[string]any{"command": tc.cmd}, nil); gotTitle != tc.wantTitle {
 			t.Fatalf("describeShellTool(%q) = %q, want %q", tc.cmd, gotTitle, tc.wantTitle)
 		}
 	}

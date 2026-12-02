@@ -871,6 +871,37 @@ The follow-up that drops that lever sets `EVAL_REVALIDATION_NOT_BEFORE` on the j
 as the variable, so step 0 never reuses a green first reported before it, however long its pull
 request sat.
 
+On-demand smoke triggering in [`auto-enqueue.yml`](../.github/workflows/auto-enqueue.yml) is wired
+through [`scripts/smoke_trigger.py`](../scripts/smoke_trigger.py) and defaults to
+`SMOKE_TRIGGER_MODE=off` (inert for minting and posting; runs on `main` only and never on
+`merge-queue-dry-run`). It shares `auto-enqueue.yml`'s `vars.MERGE_QUEUE == 'on'` gate and its
+`lgtm`/`approved`/`do-not-merge*` label fast path, so `push` mode, `ok-to-test`, eager/sample runs,
+and `hold-unresolved-threads.yml` unholds wait up to five minutes for the scheduled sweep. When
+switched on (`approval` or `push`), the sweep posts a deduplicated
+`/test pull-kube-agents-smoke-test` comment using a separate `permission-pull-requests: write`-only
+token minted from the merge-queue App (`SMOKE_TRIGGER_TOKEN`), skipping pull requests already in the
+merge queue or already carrying a smoke status (re-checked via REST right before posting). Optional
+repository variables `SMOKE_EAGER_RE` (regex matching high-signal paths) and `SMOKE_SAMPLE_PCT`
+(`0`–`100` deterministic bucket) trigger earlier on unheld trusted pull requests in `approval` mode.
+Before enabling on-demand mode, verify two runtime assumptions against the live repository: (a) that
+`GITHUB_TOKEN` sees `OWNER`/`MEMBER` in GraphQL `authorAssociation` for private org members (see
+[`pr-comment-conversation.md`](designs/pr-comment-conversation.md) — installation tokens without org
+`members: read` can return `CONTRIBUTOR`), and (b) that one real comment post succeeds under the
+`permission-pull-requests: write`-only App token. To switch the blocking job to on-demand: (1) list
+the posting App under `trusted_apps` in `GoogleCloudPlatform/oss-test-infra`'s
+`prow/oss/plugins.yaml`, (2) set `SMOKE_TRIGGER_MODE=approval` (and
+`SMOKE_TRIGGER_ALLOW_EXTERNAL=true` only after `trusted_apps` is live, otherwise approved external
+pull requests without `ok-to-test` wait), and (3) remove `skip_if_only_changed` (leaving explicit
+`always_run: false` with no path trigger or YAML merge) from `pull-kube-agents-smoke-test` in
+`oss-test-infra` alongside flipping `PROW_JOB_EXPECTED_MODE` to `PROW_MODE_ON_DEMAND` in
+[`scripts/test_smoke_skip_paths.py`](../scripts/test_smoke_skip_paths.py). To revert immediately
+without waiting on `oss-test-infra`, set `SMOKE_TRIGGER_MODE=push`; once `skip_if_only_changed` is
+restored in `oss-test-infra` (and `PROW_JOB_EXPECTED_MODE` is back to `PROW_MODE_SKIP_LIST`), set
+`SMOKE_TRIGGER_MODE=off`. Invalid trigger variable values (even while `SMOKE_TRIGGER_MODE=off`), a
+token-mint failure, or a missing `SMOKE_TRIGGER_TOKEN` skip only the trigger so auto-merge and
+dequeue keep running; scheduled and manually dispatched runs exit non-zero (red), while
+`pull_request_target` runs log the error and continue.
+
 **To see what a pull request is waiting for,** read the two gates and the smoke on its head, then
 its labels and whether auto-merge is on. The gates are posted only when green; the log of a
 `Merge Gate` run names the reason for one that is not (a run that a smoke status started is listed

@@ -592,11 +592,15 @@ done
 # compute.loadBalancerAdmin: the stack plants a backend service and a health
 # check on the default pool's instance group (readiness-lb-drain-timeout,
 # defects-b.tf), and the create needs compute.backendServices.*,
-# compute.healthChecks.* and compute.instanceGroups.use.
+# compute.healthChecks.* and compute.instanceGroups.use; the rejected PSC
+# endpoint (psc-rejected-endpoint, main.tf) adds an unmanaged instance group
+# (compute.instanceGroups.create), a regional health check and backend service.
 # compute.networkAdmin: the stack plants a VPC network peered with `default`
 # (declared-mtu-peering, main.tf), and the create needs compute.networks.create,
 # .delete, .addPeering, .removePeering and .updatePeering, which no other role
-# here carries.
+# here carries; the rejected PSC endpoint adds two VPCs and their subnets, a
+# service attachment (compute.serviceAttachments.*, networkAdmin's alone), two
+# forwarding rules (one a PSC endpoint) and an internal address.
 # gkehub.editor: the stack registers seeded-a to the project's fleet and turns
 # on the Config Sync feature for it on a project listed in
 # post_merge_sync_projects (bench/tf/fleet/config-sync.tf), which needs

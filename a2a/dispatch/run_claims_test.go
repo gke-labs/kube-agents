@@ -244,10 +244,10 @@ func TestAnOlderVerifiersPermitRunsWithoutTheClaims(t *testing.T) {
 }
 
 // A task that gets no credential-proxy token (no cluster, not a report
-// credential) drops its checked claims, and says so by field name alone,
-// never the requester's subject.
+// credential, not interactive so not a claims-only one) drops its checked
+// claims, and says so by field name alone, never the requester's subject.
 func TestDroppedRunClaimsAreLoggedByName(t *testing.T) {
-	w, _, logs, b := claimsRun(t, &fakeVerifier{}, "read", lib.SubmitKindTop, interactiveClaims, nil)
+	w, _, logs, b := claimsRun(t, &fakeVerifier{}, "read", lib.SubmitKindTop, `"requester":`+requesterJSON+`,"scheduledRun":`+scheduledRunJSON, nil)
 	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
 		t.Fatalf("terminal %+v", ts)
 	}
@@ -262,7 +262,7 @@ func TestDroppedRunClaimsAreLoggedByName(t *testing.T) {
 			break
 		}
 	}
-	if !strings.Contains(dropped, "requester") || !strings.Contains(dropped, "interactive") {
+	if !strings.Contains(dropped, "requester") || !strings.Contains(dropped, "scheduled_run") {
 		t.Errorf("no log line naming the dropped run claims in:\n%s", out)
 	}
 	if strings.Contains(out, testSubject) {

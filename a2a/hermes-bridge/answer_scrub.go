@@ -14,11 +14,16 @@ import "github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 // is waiting on them yet (cardWorkerRun). The set lives on the task's
 // activityState and is cleared when the task finalizes.
 
+// runSeen is the run's seen values, or nil (the shape rules alone) for a
+// run with no activity state.
+func runSeen(act *activityState) *answerscrub.Seen {
+	if act == nil {
+		return nil
+	}
+	return &act.secrets
+}
+
 // scrubAnswer is answerscrub.Scrub with the run's own seen values.
 func scrubAnswer(run *taskRun, text string) string {
-	var seen *answerscrub.Seen
-	if a := run.act.Load(); a != nil {
-		seen = &a.secrets
-	}
-	return answerscrub.Scrub(text, seen)
+	return answerscrub.Scrub(text, runSeen(run.act.Load()))
 }
