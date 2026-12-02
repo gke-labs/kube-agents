@@ -14,19 +14,25 @@
 
 # The scenario driver for bench/tasks/obtainability-service-port-name-unresolved.
 #
-# It plants a two-replica Deployment whose container declares its port under
-# the name `http`, and a ClusterIP Service in front of it whose port asks for
-# `targetPort: web`, the name before a rename. The EndpointSlice controller
-# resolves a named targetPort against the pod's declared ports and skips a
-# port it cannot find (`getEndpointPorts` in kubernetes/endpointslice), so the
-# slices list both pods' addresses and no port, and kube-proxy programs
-# nothing for the Service. That is the pattern the obtainability audit's
-# service-port-unresolved check (SOP 3.17) names. A baseline: the case expects
+# It plants a two-replica Deployment whose container declares its ports as
+# `http` and `metrics`, and a ClusterIP Service in front of it with two ports:
+# `api`, which asks for `targetPort: web`, the name before a rename, and
+# `metrics`, which resolves. The EndpointSlice controller resolves a named
+# targetPort against the pod's declared ports and skips a port it cannot find
+# (`getEndpointPorts` in kubernetes/endpointslice), so the slices list both
+# pods' addresses under `metrics` and carry no entry for `api`, and the data
+# plane programs no backend for port 80. That is the pattern the obtainability
+# audit's service-port-unresolved check (SOP 3.17) names. The second port
+# makes the case fail a check that only asks whether the slices carry any
+# port at all, and the Service port's name differs from its targetPort so the
+# case fails a check that keys on the wrong one. A baseline: the case expects
 # a pass.
 #
-# The check needs live endpoints: a slice lists a pod once it has an address.
-# The apply waits `settle_seconds` after the plant so both pods are scheduled
-# before the audit reads the cluster.
+# The check needs live endpoints: a slice lists a pod once it has an address,
+# and with none the audit files 3.16 (`service-selects-nothing`) instead. The
+# apply waits `settle_seconds` after the plant so both pods are scheduled
+# before the audit reads the cluster; the module documents the wait for alert
+# cases, and it serves the same purpose here.
 #
 # Isolation class: namespace-scoped, in its own namespace so another case's
 # namespace left Terminating on the same host cluster cannot stop this plant.
@@ -71,6 +77,8 @@ locals {
               ports:
                 - name: http
                   containerPort: 8080
+                - name: metrics
+                  containerPort: 9090
               resources:
                 requests:
                   cpu: 10m
@@ -89,9 +97,12 @@ locals {
       selector:
         app: ${var.target_resource_name}
       ports:
-        - name: web
+        - name: api
           port: 80
           targetPort: web
+        - name: metrics
+          port: 9090
+          targetPort: metrics
   MANIFEST
 }
 
