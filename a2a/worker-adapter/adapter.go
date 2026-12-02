@@ -1221,13 +1221,16 @@ const (
 	stopDeadline     supervisorStop = "deadline"
 	stopAbandoned    supervisorStop = "abandoned"
 	stopWriteRefused supervisorStop = "write-refused"
-	// stopDelegated is a record only in respawn mode: a delegation can't
-	// precede a respawn. The next process's steer is taken only at a turn's
-	// result, and the delegate arm refuses once one is taken (nextPrompt)
-	// or the result is in; a delegation before the result ends the turn
-	// with no steer taken, so the loop ends the task with the delegation
-	// line before any respawn decision. TestNoSupervisorStopStartsAnotherProcess
-	// pins that behaviour; this record backs it up.
+	// stopDelegated is a record only in respawn mode: a session's
+	// delegation can't precede a respawn. The next process's steer is taken
+	// only at a turn's result, and the delegate arm refuses once one is
+	// taken (nextPrompt) or the result is in; a delegation before the
+	// result ends the turn with no steer taken, so the loop ends the task
+	// with the delegation line before any respawn decision.
+	// TestNoSupervisorStopStartsAnotherProcess pins that behaviour; this
+	// record backs it up. A profile task's delegation (a.dispatched) is not
+	// a stop: it opens a wait, and its delivery starts the next process
+	// (#7894, waitingBetweenProcesses).
 	stopDelegated supervisorStop = "delegated"
 	// stopEvicted: SIGTERM; supervise returns from that arm at once.
 	stopEvicted supervisorStop = "evicted"
@@ -1328,8 +1331,10 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		held       []string
 		// nextPrompt is the held steer the next process starts with, in
 		// respawn mode: taken at a turn boundary, sent once the current
-		// process is gone.
-		nextPrompt string
+		// process is gone. It is the children's delivery instead when
+		// nextIsDelivery is set (#7894), which is never refused as a steer.
+		nextPrompt     string
+		nextIsDelivery bool
 		// halted is every stop recorded for the task (halt). A respawn
 		// needs it empty.
 		halted []supervisorStop
@@ -1389,11 +1394,12 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 			held, nextPrompt = nil, ""
 			return
 		}
-		// A steer taken for the next process (respawn mode) never ran.
-		if nextPrompt != "" {
+		// A steer taken for the next process (respawn mode) never ran. A
+		// delivery taken for it is no one's message, so nothing is refused.
+		if nextPrompt != "" && !nextIsDelivery {
 			a.publishSteerRefusal(nextPrompt, "")
-			nextPrompt = ""
 		}
+		nextPrompt, nextIsDelivery = "", false
 		for _, text := range held {
 			a.publishSteerRefusal(text, "")
 		}
@@ -1422,6 +1428,19 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 	// deliverable. A driver that holds steers prepares the turn first, as it
 	// does for a held steer; its failure ends the task.
 	writeDelivery := func(text string) {
+		// One turn per process (respawn mode, #7894): the delivery is the
+		// next process's prompt, started on a fresh process that resumes the
+		// conversation once this one is gone, as a held steer is. The
+		// respawn prepares that turn (respawner.prepare).
+		if respawn != nil {
+			nextPrompt, nextIsDelivery = text, true
+			deliveryAhead = pendingTurns
+			pendingTurns++
+			a.turnCommitted = true
+			proc.closeStdin()
+			log.Info("delegated tasks' results start the next harness process", "task", a.taskID)
+			return
+		}
 		if holdSteers {
 			if err := a.cfg.driver().PrepareTurn(ctx, a.turnDirs(proc.cmd.Env)); err != nil {
 				log.Warn("preparing the delivery turn failed; ending the task", "task", a.taskID, "err", err)
@@ -1473,6 +1492,17 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 	// the model: held for the turn's result, or written and queued behind
 	// the running turn.
 	deliveryUnread := func() bool { return heldWhy != "" || deliveryAhead > 0 }
+	// waitingBetweenProcesses is a one-turn-per-process task (respawn mode)
+	// whose harness exited cleanly at its hand-off turn's result while its
+	// children run (#7894): no process is alive, and the task stays open on
+	// the children's ends, the reserve, a steer, cancel, the deadline and
+	// eviction until its delivery starts the next process. A process that
+	// exited with an error, or any stop, ends the wait as it ends the task.
+	waitingBetweenProcesses := func() bool {
+		return respawn != nil && exited && waitErr == nil && wait != nil && !wait.delivered &&
+			nextPrompt == "" && !sawResult && !canceled && !deadlineHit && refused == nil &&
+			len(halted) == 0 && !a.abandoned()
+	}
 	deliver := func(why string) {
 		if wait == nil || wait.delivered {
 			return
@@ -1499,7 +1529,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 
 	events := proc.events
 	for {
-		for events != nil || !exited {
+		for events != nil || !exited || waitingBetweenProcesses() {
 			select {
 			case evs, ok := <-events:
 				if !ok {
@@ -1706,7 +1736,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 					log.Info("steer for an abandoned task dropped", "task", a.taskID)
 					continue
 				}
-				if sawResult || exited || refused != nil {
+				if sawResult || (exited && !waitingBetweenProcesses()) || refused != nil {
 					// Post-deliverable steer: the deliverable is chosen and
 					// the harness is wrapping up, so this correction cannot be
 					// absorbed. The payload spec requires the refusal be
@@ -1829,7 +1859,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 				if stopForAbandon() {
 					continue
 				}
-				if wait == nil || wait.delivered || sawResult || exited || canceled || deadlineHit || refused != nil {
+				if wait == nil || wait.delivered || sawResult || (exited && !waitingBetweenProcesses()) || canceled || deadlineHit || refused != nil {
 					log.Warn("child result with no open wait dropped", "task", a.taskID)
 					continue
 				}
@@ -1867,7 +1897,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 
 			case <-reserveC:
 				reserveC = nil
-				if sawResult || exited || canceled || deadlineHit || refused != nil || stopForAbandon() {
+				if sawResult || (exited && !waitingBetweenProcesses()) || canceled || deadlineHit || refused != nil || stopForAbandon() {
 					continue
 				}
 				deliver("deadline-reserve")
@@ -1972,18 +2002,24 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 			log.Info("a stop arrived while the next turn was prepared; refusing the held steer", "task", a.taskID, "stops", halted)
 			break
 		}
-		prompt := nextPrompt
-		nextPrompt = ""
+		prompt, isDelivery := nextPrompt, nextIsDelivery
+		nextPrompt, nextIsDelivery = "", false
 		next, err := respawn.start(prompt, a.cfg.TaskDeadline-time.Since(started))
 		if err != nil {
 			log.Warn("starting the next harness process failed; ending the task", "task", a.taskID, "err", err)
 			sawResult, resultErr, resultText = true, "spawn-failed"+reasonDetailSeparator+err.Error(), ""
 			a.respawnRefused = true
 			halt(stopDecided)
-			a.publishSteerRefusal(prompt, "")
+			if !isDelivery {
+				a.publishSteerRefusal(prompt, "")
+			}
 			break
 		}
-		log.Info("held steer started a fresh harness process", "task", a.taskID)
+		if isDelivery {
+			log.Info("the delegated tasks' results started a fresh harness process", "task", a.taskID)
+		} else {
+			log.Info("held steer started a fresh harness process", "task", a.taskID)
+		}
 		proc = next
 		events, exited, waitErr, reapTook = proc.events, false, nil, 0
 		startReap(proc)
