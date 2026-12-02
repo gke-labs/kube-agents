@@ -79,7 +79,7 @@ func TestATeamsMessageActionInAPersonalChatAsksAboutThePickedMessage(t *testing.
 	if msg.Text != want {
 		t.Fatalf("text:\n%s\nwant:\n%s", msg.Text, want)
 	}
-	if !msg.Shortcut || msg.Kind != sessionKindDM || msg.MessageID != testTeamsPicked ||
+	if !msg.Shortcut || msg.ShortcutID != "f:1" || msg.Kind != sessionKindDM || msg.MessageID != testTeamsPicked ||
 		msg.Conversation != teamsConversationID(testTeamsDM) || msg.AuthorID == "" {
 		t.Fatalf("turn = %+v", msg)
 	}
@@ -366,7 +366,7 @@ func TestATeamsMessageActionDeliveredTwiceOrClickedTwiceIsOneTurn(t *testing.T) 
 		t.Fatalf("second click while the first waits: %q", reason)
 	}
 	// The gateway's word on the sender frees the message for another ask.
-	a.InboundVerified(teamsConversationID(testTeamsDM), testTeamsPicked, true)
+	a.ShortcutVerified(teamsConversationID(testTeamsDM), testTeamsPicked, "f:5", true)
 	if reason := click("f:7"); reason != "" {
 		t.Fatalf("a click after the verdict: %s", reason)
 	}
@@ -398,7 +398,7 @@ func TestATeamsMessageActionInAChannelNamesWhoAskedAsTheTaskStarts(t *testing.T)
 	if got := posts(); len(got) != 0 {
 		t.Fatalf("posted before the verdict: %v", got)
 	}
-	a.InboundVerified(thread, testTeamsPicked, true)
+	a.ShortcutVerified(thread, testTeamsPicked, "f:8", true)
 	a.TaskStarted(thread, "t_1")
 	a.rewrites.Wait()
 	got := posts()
@@ -436,7 +436,7 @@ func TestATeamsMessageActionsCreditIsNotSaidForAnUnverifiedSenderAPersonalChatOr
 	// A sender the gateway does not serve.
 	a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
 	channelClick(a, "f:9")
-	a.InboundVerified(thread, testTeamsPicked, false)
+	a.ShortcutVerified(thread, testTeamsPicked, "f:9", false)
 	a.TaskStarted(thread, "t_1")
 	a.rewrites.Wait()
 	if n := count(); n != 0 {
@@ -449,7 +449,7 @@ func TestATeamsMessageActionsCreditIsNotSaidForAnUnverifiedSenderAPersonalChatOr
 		t.Fatalf("click: %s", reason)
 	}
 	dm := teamsConversationID(testTeamsDM)
-	a.InboundVerified(dm, "1796141999999", true)
+	a.ShortcutVerified(dm, "1796141999999", "f:10", true)
 	a.TaskStarted(dm, "t_2")
 	a.rewrites.Wait()
 	if n := count(); n != 0 {
@@ -459,7 +459,7 @@ func TestATeamsMessageActionsCreditIsNotSaidForAnUnverifiedSenderAPersonalChatOr
 	// Another verified turn in the thread before the task starts: the line
 	// would name someone over a reply that is not to their ask.
 	channelClick(a, "f:11")
-	a.InboundVerified(thread, testTeamsPicked, true)
+	a.ShortcutVerified(thread, testTeamsPicked, "f:11", true)
 	a.InboundVerified(thread, "a-typed-message", true)
 	a.TaskStarted(thread, "t_3")
 	a.rewrites.Wait()
@@ -478,7 +478,7 @@ func TestATeamsClickerWithNoNameIsSomeone(t *testing.T) {
 	if reason != "" {
 		t.Fatalf("click: %s", reason)
 	}
-	a.InboundVerified(msg.Conversation, testTeamsPicked, true)
+	a.ShortcutVerified(msg.Conversation, testTeamsPicked, "f:12", true)
 	a.TaskStarted(msg.Conversation, "t_1")
 	a.rewrites.Wait()
 	relay.mu.Lock()
@@ -570,8 +570,8 @@ func TestATeamsMessageActionsCreditSurvivesASecondVerdictAndAnUnverifiedTurn(t *
 	if reason != "" {
 		t.Fatalf("click: %s", reason)
 	}
-	a.InboundVerified(msg.Conversation, testTeamsPicked, true)
-	a.InboundVerified(msg.Conversation, testTeamsPicked, true)
+	a.ShortcutVerified(msg.Conversation, testTeamsPicked, "f:21", true)
+	a.ShortcutVerified(msg.Conversation, testTeamsPicked, "f:21", true)
 	a.InboundVerified(msg.Conversation, "someone-elses-typed-message", false)
 	a.TaskStarted(msg.Conversation, "t_1")
 	relay.mu.Lock()
@@ -593,7 +593,7 @@ func TestATeamsMessageActionsCreditIsPostedBeforeTaskStartedReturns(t *testing.T
 	if reason != "" {
 		t.Fatalf("click: %s", reason)
 	}
-	a.InboundVerified(msg.Conversation, testTeamsPicked, true)
+	a.ShortcutVerified(msg.Conversation, testTeamsPicked, "f:22", true)
 	a.TaskStarted(msg.Conversation, "t_1")
 	// No wait: the post is not left to a goroutine.
 	if _, err := a.Post(msg.Conversation, "⏳ submitted…"); err != nil {
@@ -623,7 +623,7 @@ func TestATeamsClickersNameCarriesNoLinkIntoTheCreditLine(t *testing.T) {
 	if reason != "" {
 		t.Fatalf("click: %s", reason)
 	}
-	a.InboundVerified(msg.Conversation, testTeamsPicked, true)
+	a.ShortcutVerified(msg.Conversation, testTeamsPicked, "f:23", true)
 	a.TaskStarted(msg.Conversation, "t_1")
 	relay.mu.Lock()
 	defer relay.mu.Unlock()
@@ -721,5 +721,172 @@ func TestATeamsMessageActionQuotesEveryLineALineEndEntityStarts(t *testing.T) {
 	}
 	if strings.ContainsAny(msg.Text, "\r\u2028\u2029\u0085") {
 		t.Fatalf("text keeps a line end the quote does not read:\n%q", msg.Text)
+	}
+}
+
+// A typed message can be the picked one: it shares the click's conversation
+// and message id. Its verdict is its own turn's, so it neither takes the
+// click's waiting ask nor is taken for the click's.
+func TestATypedTurnOnThePickedTeamsMessageIsNotTakenForTheClick(t *testing.T) {
+	relay := newFakeTeamsRelay(t, nil)
+	defer relay.srv.Close()
+	posts := func() string {
+		relay.mu.Lock()
+		defer relay.mu.Unlock()
+		raw, _ := json.Marshal(relay.apiCall)
+		return string(raw)
+	}
+	click := func(a *TeamsAdapter, id string) InboundMessage {
+		t.Helper()
+		msg, reason := a.classify(decodeTeamsActivity(t, testTeamsShortcut(id, testTeamsBareChannel, "channel",
+			testTeamsTyped(testTeamsPicked, "<p>hi</p>"))))
+		if reason != "" {
+			t.Fatalf("click: %s", reason)
+		}
+		return msg
+	}
+
+	// The typed turn's sender is refused while the click waits: the click's
+	// own verdict still finds its ask and names the clicker.
+	a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
+	msg := click(a, "f:31")
+	a.InboundVerified(msg.Conversation, testTeamsPicked, false)
+	a.ShortcutVerified(msg.Conversation, testTeamsPicked, "f:31", true)
+	a.TaskStarted(msg.Conversation, "t_1")
+	if got := posts(); !strings.Contains(got, "Pat Lee asked me to look at this") {
+		t.Fatalf("the typed turn's verdict took the click's ask: %s", got)
+	}
+
+	// The typed turn's sender is served while a refused click waits: nobody
+	// is named over the typed turn's task.
+	b := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
+	msg = click(b, "f:32")
+	before := posts()
+	b.InboundVerified(msg.Conversation, testTeamsPicked, true)
+	b.TaskStarted(msg.Conversation, "t_2")
+	b.ShortcutVerified(msg.Conversation, testTeamsPicked, "f:32", false)
+	b.TaskStarted(msg.Conversation, "t_3")
+	if got := posts(); got != before {
+		t.Fatalf("a refused clicker was named: %s", got)
+	}
+
+	// The typed turn is verified after the click's verdict and before its
+	// task starts: the line is cleared, same message id or not.
+	c := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
+	msg = click(c, "f:33")
+	c.ShortcutVerified(msg.Conversation, testTeamsPicked, "f:33", true)
+	c.InboundVerified(msg.Conversation, testTeamsPicked, true)
+	c.TaskStarted(msg.Conversation, "t_4")
+	if got := posts(); got != before {
+		t.Fatalf("a line outlived the typed turn on the picked message: %s", got)
+	}
+}
+
+// Two members use the action in one conversation while the first turn is
+// parked at the session cap: the first turn's second verdict clears the
+// second clicker's line, so the task started for the first ask names nobody
+// rather than the wrong person.
+func TestAParkedTeamsMessageActionsTaskIsNotCreditedToALaterClicker(t *testing.T) {
+	relay := newFakeTeamsRelay(t, nil)
+	defer relay.srv.Close()
+	a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
+	const other = "1796142000001"
+	thread := teamsConversationID(testTeamsBareChannel + ";messageid=" + testTeamsPicked)
+	click := func(id, picked string) {
+		t.Helper()
+		typed := testTeamsTyped(picked, "<p>hi</p>")
+		if picked != testTeamsPicked {
+			typed["replyToId"] = testTeamsPicked
+		}
+		msg, reason := a.classify(decodeTeamsActivity(t, testTeamsShortcut(id, testTeamsBareChannel, "channel", typed)))
+		if reason != "" {
+			t.Fatalf("click: %s", reason)
+		}
+		if msg.Conversation != thread {
+			t.Fatalf("conversation %q, want %q", msg.Conversation, thread)
+		}
+	}
+	posts := func() int {
+		relay.mu.Lock()
+		defer relay.mu.Unlock()
+		return len(relay.apiCall)
+	}
+	// The later click picks another message of the thread.
+	click("f:41", testTeamsPicked)
+	a.ShortcutVerified(thread, testTeamsPicked, "f:41", true)
+	click("f:42", other)
+	a.ShortcutVerified(thread, other, "f:42", true)
+	a.ShortcutVerified(thread, testTeamsPicked, "f:41", true)
+	a.TaskStarted(thread, "t_1")
+	if n := posts(); n != 0 {
+		t.Fatalf("the first ask's task was credited to a later clicker on another message: %d posts", n)
+	}
+	// The later click picks the same message.
+	click("f:43", testTeamsPicked)
+	a.ShortcutVerified(thread, testTeamsPicked, "f:43", true)
+	click("f:44", testTeamsPicked)
+	a.ShortcutVerified(thread, testTeamsPicked, "f:44", true)
+	a.ShortcutVerified(thread, testTeamsPicked, "f:43", true)
+	a.TaskStarted(thread, "t_2")
+	if n := posts(); n != 0 {
+		t.Fatalf("the first ask's task was credited to a later clicker on the same message: %d posts", n)
+	}
+	// A typed turn clears the first line, and then the same message is
+	// picked again: the line there is the later clicker's.
+	click("f:45", testTeamsPicked)
+	a.ShortcutVerified(thread, testTeamsPicked, "f:45", true)
+	a.InboundVerified(thread, "a-typed-message", true)
+	click("f:46", testTeamsPicked)
+	a.ShortcutVerified(thread, testTeamsPicked, "f:46", true)
+	a.ShortcutVerified(thread, testTeamsPicked, "f:45", true)
+	a.TaskStarted(thread, "t_3")
+	if n := posts(); n != 0 {
+		t.Fatalf("the first ask's task was credited to a later clicker after a typed turn: %d posts", n)
+	}
+	// The later click on the same message has no verdict yet when the
+	// first turn is handed over again: the line is still the first
+	// clicker's, and the later click's ask is left for its own verdict.
+	clickAs := func(id, name string) {
+		t.Helper()
+		act := testTeamsShortcut(id, testTeamsBareChannel, "channel", testTeamsTyped(testTeamsPicked, "<p>hi</p>"))
+		act["from"].(map[string]any)["name"] = name
+		if _, reason := a.classify(decodeTeamsActivity(t, act)); reason != "" {
+			t.Fatalf("click: %s", reason)
+		}
+	}
+	clickAs("f:48", "Ann One")
+	a.ShortcutVerified(thread, testTeamsPicked, "f:48", true)
+	clickAs("f:49", "Bo Two")
+	a.ShortcutVerified(thread, testTeamsPicked, "f:48", true)
+	a.TaskStarted(thread, "t_3b")
+	relay.mu.Lock()
+	raw, _ := json.Marshal(relay.apiCall)
+	relay.mu.Unlock()
+	if n := posts(); n != 1 || !strings.Contains(string(raw), "Ann One asked me to look at this") {
+		t.Fatalf("the first clicker's own line, with a later click waiting: %s", raw)
+	}
+	a.ShortcutVerified(thread, testTeamsPicked, "f:49", false)
+	a.TaskStarted(thread, "t_3c")
+	if n := posts(); n != 1 {
+		t.Fatalf("a refused later clicker was named: %d posts, want 1", n)
+	}
+	// Clicks Teams gave no activity id cannot be told apart: a parked one's
+	// second verdict clears the line rather than keep a later clicker's.
+	click("", testTeamsPicked)
+	a.ShortcutVerified(thread, testTeamsPicked, "", true)
+	click("", testTeamsPicked)
+	a.ShortcutVerified(thread, testTeamsPicked, "", true)
+	a.ShortcutVerified(thread, testTeamsPicked, "", true)
+	a.TaskStarted(thread, "t_3d")
+	if n := posts(); n != 1 {
+		t.Fatalf("a click with no id was credited to a later one: %d posts, want 1", n)
+	}
+	// One click alone, parked and handed over again, keeps its line.
+	click("f:47", testTeamsPicked)
+	a.ShortcutVerified(thread, testTeamsPicked, "f:47", true)
+	a.ShortcutVerified(thread, testTeamsPicked, "f:47", true)
+	a.TaskStarted(thread, "t_4")
+	if n := posts(); n != 2 {
+		t.Fatalf("a lone parked click's line: %d posts, want 2", n)
 	}
 }

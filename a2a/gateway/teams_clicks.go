@@ -130,7 +130,10 @@ func (a *TeamsAdapter) uxLocked() *teamsUX {
 	return a.ux
 }
 
-var _ VerifiedObserver = (*TeamsAdapter)(nil)
+var (
+	_ VerifiedObserver         = (*TeamsAdapter)(nil)
+	_ ShortcutVerifiedObserver = (*TeamsAdapter)(nil)
+)
 
 // trackQuestion records what message id shows after a post or an edit.
 // Choices open it as a question, even one answered before: a card asking
@@ -361,12 +364,14 @@ func teamsLineWords(words string) string {
 // InboundVerified learns whether a press, or a typed reply to an open
 // question, came from a sender the gateway serves (VerifiedObserver). The
 // first verified answer stands: the question is drawn again without its
-// choices and with the answered line, off the pull loop.
+// choices and with the answered line, off the pull loop. A message action's
+// turn is not told here (ShortcutVerified); any verified turn that is
+// clears a credit line still waiting, so the line never names someone over
+// a reply that is not to their ask.
 func (a *TeamsAdapter) InboundVerified(conversation, messageID string, verified bool) {
 	a.mu.Lock()
-	if a.shortcutVerifiedLocked(conversation, messageID, verified) {
-		a.mu.Unlock()
-		return
+	if verified {
+		a.uncreditLocked(conversation)
 	}
 	ux := a.uxLocked()
 	p, ok := ux.pending[messageID]

@@ -126,17 +126,19 @@ type teamsShortcutMessage struct {
 }
 
 // teamsPendingShortcut is a shortcut's turn waiting for the gateway's word
-// on its sender: who clicked, and whether others read the conversation.
+// on its sender: which click it is (the invoke's activity id), who clicked,
+// and whether others read the conversation.
 type teamsPendingShortcut struct {
+	id      string
 	clicker string
 	group   bool
 }
 
 // teamsCredit is a verified shortcut's line naming who asked, waiting for
-// its task to start, and the picked message it is for.
+// its task to start, and the click it is for (the invoke's activity id).
 type teamsCredit struct {
-	line    string
-	message string
+	line string
+	id   string
 }
 
 // teamsShortcutKey is the key a waiting ask is kept under.
@@ -184,6 +186,7 @@ func (a *TeamsAdapter) classifyShortcut(act *teamsActivity, conversation, kind s
 		MessageID:    m.ID,
 		Text:         fmt.Sprintf(teamsShortcutAsk, shortcutAskQuoted(teamsShortcutPoster(m), teamsShortcutQuoted(m))),
 		Shortcut:     true,
+		ShortcutID:   act.ID,
 	}
 	key := teamsShortcutKey(msg.Conversation, m.ID)
 	a.mu.Lock()
@@ -197,35 +200,39 @@ func (a *TeamsAdapter) classifyShortcut(act *teamsActivity, conversation, kind s
 	}
 	// The name as an answered line shows one (teamsClicker): on one line,
 	// its links taken apart, "Someone" for a clicker Teams did not name.
-	ux.shortcuts[key] = teamsPendingShortcut{clicker: teamsClicker(act.From.Name), group: kind != sessionKindDM}
+	ux.shortcuts[key] = teamsPendingShortcut{id: act.ID, clicker: teamsClicker(act.From.Name), group: kind != sessionKindDM}
 	a.mu.Unlock()
 	return msg, ""
 }
 
-// shortcutVerifiedLocked takes the gateway's word on a shortcut's sender: a
-// verified one in a conversation others read leaves its credit line waiting
-// for the task's start. It reports whether messageID was a shortcut's.
-// Caller holds a.mu.
-func (a *TeamsAdapter) shortcutVerifiedLocked(conversation, messageID string, verified bool) bool {
+// ShortcutVerified takes the gateway's word on a shortcut's sender
+// (ShortcutVerifiedObserver): a verified one in a conversation others read
+// leaves its credit line waiting for the task's start. The verdict names
+// the click (shortcutID), so neither a typed message that is also the
+// picked one nor another click on that message is taken for it. A turn
+// parked at the session cap is handed over again, and its second verdict
+// finds its ask already taken: it leaves its own line as it is, and clears
+// a line another click left there since, which would name that clicker
+// over this task.
+func (a *TeamsAdapter) ShortcutVerified(conversation, messageID, shortcutID string, verified bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	ux := a.uxLocked()
 	key := teamsShortcutKey(conversation, messageID)
 	p, ok := ux.shortcuts[key]
-	if !ok {
-		// Another verified turn there clears a line still waiting, so it
-		// never names someone over a reply that is not to their ask. The
-		// shortcut's own turn keeps it: a turn parked at the session cap
-		// is handed over again, and its second verdict finds no entry.
-		if c, waiting := ux.credits[conversation]; waiting && verified && c.message != messageID {
+	if !ok || p.id != shortcutID {
+		// A click Teams gave no id cannot be told from another: its line
+		// is cleared like another click's.
+		if c, waiting := ux.credits[conversation]; waiting && verified && (c.id != shortcutID || shortcutID == "") {
 			a.uncreditLocked(conversation)
 		}
-		return false
+		return
 	}
 	delete(ux.shortcuts, key)
 	if verified && p.group {
 		remember(&ux.creditsOrder, conversation, func(k string) { delete(ux.credits, k) })
-		ux.credits[conversation] = teamsCredit{line: fmt.Sprintf(slackShortcutCredit, p.clicker), message: messageID}
+		ux.credits[conversation] = teamsCredit{line: fmt.Sprintf(slackShortcutCredit, p.clicker), id: shortcutID}
 	}
-	return true
 }
 
 // uncreditLocked forgets conversation's waiting credit line. Caller holds

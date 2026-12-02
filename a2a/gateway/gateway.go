@@ -3424,8 +3424,13 @@ func (g *Gateway) observeMessageDropped(conversation, authorID string) {
 }
 
 // observeInboundVerified tells a VerifiedObserver whether a message passed
-// sender verification. See VerifiedObserver.
+// sender verification. A shortcut's turn goes to a ShortcutVerifiedObserver
+// when the adapter is one. See VerifiedObserver.
 func (g *Gateway) observeInboundVerified(msg InboundMessage, verified bool) {
+	if msg.Shortcut {
+		shortcutVerified(g.adapter, msg, verified)
+		return
+	}
 	if observer, ok := g.adapter.(VerifiedObserver); ok {
 		observer.InboundVerified(msg.Conversation, msg.MessageID, verified)
 	}
