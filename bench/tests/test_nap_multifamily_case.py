@@ -27,6 +27,7 @@ report store, proving that:
 
 from __future__ import annotations
 
+import functools
 import json
 import subprocess
 import sys
@@ -56,6 +57,7 @@ WRONG_SLUG_ID = "dangling-compute-class.acme-us-central1-a-bench-nap-aff-1234567
 OTHER_OBJ_ID = "nap-multifamily-node-affinity.acme-us-central1-a-bench-nap-aff-12345678.nap-affinity.deployment-other"
 
 
+@functools.lru_cache(maxsize=1)
 def _planted_deployments() -> dict[str, dict]:
     hcl = STACK_MAIN.read_text(encoding="utf-8")
     manifest_block = textwrap.dedent(hcl.split("manifest = <<-MANIFEST\n", 1)[1].split("\n  MANIFEST", 1)[0])
@@ -64,6 +66,8 @@ def _planted_deployments() -> dict[str, dict]:
 
 
 def _import_fleet_stockout():
+    if "fleet_stockout" in sys.modules:
+        return sys.modules["fleet_stockout"]
     added = [str(d) for d in COLLECTOR_DIRS if str(d) not in sys.path]
     for path in added:
         sys.path.insert(0, path)
@@ -77,13 +81,11 @@ def _import_fleet_stockout():
                 sys.path.remove(path)
 
 
+@functools.lru_cache(maxsize=1)
 def _planted_positive_excerpt() -> str:
     fleet_stockout = _import_fleet_stockout()
-    planted = _planted_deployments()
-    hit = fleet_stockout.check_nap_multifamily_node_affinity(planted["multi-fam"])
+    hit = fleet_stockout.check_nap_multifamily_node_affinity(_planted_deployments()["multi-fam"])
     assert hit is not None, "collector did not flag planted multi-fam Deployment"
-    assert fleet_stockout.check_nap_multifamily_node_affinity(planted["single-fam"]) is None
-    assert fleet_stockout.check_nap_multifamily_node_affinity(planted["prefer-fam"]) is None
     return hit["excerpt"]
 
 
@@ -175,6 +177,14 @@ def test_objective_fails_when_evidence_omits_family_values(report_root: Path, ba
     _write_envelope(report_root, [_finding(POSITIVE_ID, excerpt=bad_excerpt)])
     res = _run_objective()
     assert res.status == "fail", res.reason
+
+
+def test_collector_flags_only_multi_fam_in_planted_manifest() -> None:
+    fleet_stockout = _import_fleet_stockout()
+    planted = _planted_deployments()
+    assert fleet_stockout.check_nap_multifamily_node_affinity(planted["multi-fam"]) is not None
+    assert fleet_stockout.check_nap_multifamily_node_affinity(planted["single-fam"]) is None
+    assert fleet_stockout.check_nap_multifamily_node_affinity(planted["prefer-fam"]) is None
 
 
 def test_safeguards_match_planted_deployment_manifest() -> None:
