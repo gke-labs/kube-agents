@@ -93,6 +93,12 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 	credentialProxyWithPlugins := buildCredentialProxyDeploymentForPlugins(agent, "p", nil, allBrokerCallersOwned, credentialProxyProfileConfig{}, false)
 	credentialProxyExecTier := buildCredentialProxyExecTierDeployment(agent, credentialProxy)
 	kubeProxy := buildKubeProxyDeployment(agent, "", true, "t")
+	// With the task credential gate an install with AgentProfiles renders,
+	// through the wrapper that takes a profile configuration and the render
+	// the reconciler calls with the gate's environment. All three are
+	// pod-bearing builders, so all three pods reach the assertion.
+	kubeProxyGated := buildKubeProxyDeploymentForProfiles(agent, "", true, "t", profileBrokerConfig())
+	kubeProxyWithGateEnv := buildKubeProxyDeploymentWithGateEnv(agent, "", true, "t", kubeProxyProfileEnv(profileBrokerConfig()))
 	a2aGateway := buildA2AGatewayDeployment(agent)
 	a2aCallout := buildA2ACalloutDeployment(agent, "", 1)
 	a2aVerifier := buildA2AVerifierDeployment(agent)
@@ -125,6 +131,8 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 		{"buildCredentialProxyDeploymentForPlugins", credentialProxyWithPlugins.Name, credentialProxyWithPlugins.Spec.Template.Spec},
 		{"buildCredentialProxyExecTierDeployment", credentialProxyExecTier.Name, credentialProxyExecTier.Spec.Template.Spec},
 		{"buildKubeProxyDeployment", kubeProxy.Name, kubeProxy.Spec.Template.Spec},
+		{"buildKubeProxyDeploymentForProfiles", kubeProxyGated.Name, kubeProxyGated.Spec.Template.Spec},
+		{"buildKubeProxyDeploymentWithGateEnv", kubeProxyWithGateEnv.Name, kubeProxyWithGateEnv.Spec.Template.Spec},
 		{"buildA2AGatewayDeployment", a2aGateway.Name, a2aGateway.Spec.Template.Spec},
 		{"buildA2ACalloutDeployment", a2aCallout.Name, a2aCallout.Spec.Template.Spec},
 		{"buildA2AVerifierDeployment", a2aVerifier.Name, a2aVerifier.Spec.Template.Spec},

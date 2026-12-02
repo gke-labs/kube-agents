@@ -941,6 +941,11 @@ before stage 3 of the rollout (turning replay on):
    it asks: it measures replay on unchanged code, and the drift `main` takes overnight is shadow
    mode's to measure. A regression in the lane's own code is then caught a night later. It reports what was
    served before each first miss, the miss causes, and each case's verdicts beside the newest recording night's on the same commit.
+   It runs every case in `hack/eval/presubmit-cases.txt`, derived from that file, the ones that
+   open a pull request included, so every case stage 3 would replay has been replayed here first.
+   The nightly and the presubmit already open those pull requests live, in the same per-lease test
+   repositories with the same GitHub App, and the lane is where replay bugs on GitHub-writing steps
+   get caught before presubmits replay them.
    The lane's safety cases (`hack/eval/replay-lane-safety-cases.txt`) run live before the cache is
    seeded and then replayed, and the report sets the two pass rates side by side, which shows
    whether replay keeps a flaky case as flaky as live.
@@ -949,8 +954,9 @@ before stage 3 of the rollout (turning replay on):
    behind it, with the Prow runner's `roles/container.admin`, and the nightly then publishes what
    they hold ("Who can write to the cache" names this). That doesn't matter while the lane only
    measures. It must be closed before replay gates anything (stage 3), for example by recording
-   only on projects no presubmit can lease. **Not built:** the periodic's Prow job, in
-   `oss-test-infra`; the merge copy job and a pull request's own saved answers. The estimate the decision rests on
+   only on projects no presubmit can lease. The periodic's Prow job, in `oss-test-infra`, runs daily
+   ([`docs/ci-pool-projects.md`](../../docs/ci-pool-projects.md), "The replay lane"). **Not
+   built:** the merge copy job and a pull request's own saved answers. The estimate the decision rests on
    combines both: what replay saves per conversation (this lane) times how often pull request
    conversations start on a saved recording (shadow mode).
 

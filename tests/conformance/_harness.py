@@ -56,9 +56,11 @@ if str(_SCRIPTS_DIR) not in sys.path:
 # harness. Importing `command_policy` directly works only if the sys.path entry
 # above has already run, and import order inside a module is exactly the kind of
 # invisible precondition that turns into a skipped test later.
+import cluster_metadata_scope  # noqa: E402
 import command_policy  # noqa: E402
 import credential_proxy  # noqa: E402
 import mcp_policy  # noqa: E402
+import scope_exclude  # noqa: E402
 import task_confinement  # noqa: E402
 import watcher_policy  # noqa: E402
 
@@ -124,6 +126,7 @@ SOURCES: dict[str, Source] = {
         "agents/platform/scripts/credential_proxy.py",
         (
             "ALLOWED_EXECUTABLES",
+            "def withhold_own_logs(",
             "GIT_MUTATING_SUBCOMMANDS",
             "def read_only_enforced(",
             "def _sanitize_for_logging(",
@@ -291,6 +294,20 @@ SOURCES: dict[str, Source] = {
             "func buildShellSandboxServiceAccount",
             "shellSandboxServiceAccountName",
             "iam.gke.io/gcp-service-account",
+            "func shellSandboxRuntimeClassName(",
+        ),
+    ),
+    "agentprofile_pool_go": Source(
+        "k8s-operator/internal/controller/agentprofile_pool.go",
+        (
+            "RuntimeClassName: shellSandboxRuntimeClassName(agent)",
+        ),
+    ),
+    "a2a_session_runtime_operator": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        (
+            "a2aSessionRuntimeClassEnvVar",
+            "shellSandboxRuntimeClassName(agent)",
         ),
     ),
     "golden_default": Source(
@@ -395,6 +412,19 @@ SOURCES: dict[str, Source] = {
         "a2a/gateway/gchat.go",
         ("func (g *Gateway) resolveInjectPrincipal", "injectEvalPrincipalPrefix"),
     ),
+    # The run claims the gateway mints into a person's profile tasks (#4685,
+    # Track 7): which doors may mint them, and which task carries the
+    # interactive claim.
+    "a2a_run_claims": Source(
+        "a2a/gateway/run_claims.go",
+        ("func (g *Gateway) runClaimsFor", "func isTurnRoot", "func mintsRunClaims"),
+    ),
+    # The dispatcher's admission, which refuses an interactive child
+    # submission: the backstop to isTurnRoot.
+    "a2a_dispatch_admission": Source(
+        "a2a/dispatch/admission.go",
+        ("func (d *Dispatcher) admit", "case claims.Interactive && hk.kind == lib.SubmitKindChild"),
+    ),
     # The operator-rendered Hermes bridge: built from the agent container, so
     # what it drops from that copy is the whole of what keeps it a separate
     # principal from the agent beside it.
@@ -492,7 +522,7 @@ SOURCES: dict[str, Source] = {
     ),
     "a2a_spawner": Source(
         "a2a/gateway/spawn.go",
-        ("partOfValue", "sessionRole", "AutomountServiceAccountToken", "credentialProxySessionAudience"),
+        ("partOfValue", "sessionRole", "AutomountServiceAccountToken", "credentialProxySessionAudience", "SessionRuntimeClass"),
     ),
     # The broker's shim, which the worker image carries as gcloud (alongside
     # stock kubectl wired to kube-proxy) and the spawner configures through env
@@ -514,6 +544,7 @@ SOURCES: dict[str, Source] = {
             "A2A_KUBE_PROXY_CA_CONFIGMAP",
             "A2A_KUBE_PROXY_HOST_CONTEXT",
             "A2A_KUBE_PROXY_MODE",
+            "envSessionRuntimeClass",
         ),
     ),
     # The platform agent's allowlists as the gateway reads them: the per-target
@@ -850,6 +881,14 @@ SOURCES: dict[str, Source] = {
     "chart_values": Source(
         "charts/kube-agents/values.yaml",
         ("repository:", "\nplatformAgent:\n"),
+    ),
+    "full_install_main_tf": Source(
+        "terraform/examples/full-install/main.tf",
+        ("sandbox_runtime_class", "shellSandbox", "availability"),
+    ),
+    "full_install_variables_tf": Source(
+        "terraform/examples/full-install/variables.tf",
+        ('variable "agent_runtime_class"', 'variable "cluster_mode"', 'variable "enable_gvisor_node_pool"'),
     ),
     # --- the write plane --------------------------------------------------
     "codeowners_example": Source(

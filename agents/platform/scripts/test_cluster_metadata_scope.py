@@ -169,6 +169,37 @@ class MetadataScopeTest(unittest.TestCase):
                 f"projects/{PROJECT}/locations/us-central1/clusters/prod/nodePools/default-pool"]
         self.assertIs(scoped_argv(argv, exclusions), argv)
 
+    def test_a_help_flag_with_another_value_is_a_read(self):
+        # The policy gate reads a help flag as help only when it is bare or
+        # valued true (command_policy._gcloud_asks_for_help). Each other
+        # spelling is a read there, so it is one here.
+        exclusions = self.exclusions(EXCLUDED)
+        for flag in ("--help=false", "--help=", "--help=0", "-h=false", "--help=no"):
+            with self.subTest(flag=flag):
+                out = scoped_argv(["gcloud", "logging", "read", flag, "severity>=ERROR"], exclusions)
+                self.assertIn(f"(\nseverity>=ERROR\n) AND {EXCLUDED_CLAUSE}", out)
+                with self.assertRaises(ExcludedCluster):
+                    scoped_argv([
+                        "gcloud", "container", "clusters", "describe", EXCLUDED["clusterName"], flag,
+                        f"--location={EXCLUDED['location']}", f"--project={EXCLUDED['projectId']}",
+                    ], exclusions)
+                with self.assertRaises(ExcludedCluster):
+                    scoped_argv([
+                        "gcloud", "container", "node-pools", "list", f"--cluster={EXCLUDED['clusterName']}", flag,
+                        f"--location={EXCLUDED['location']}", f"--project={EXCLUDED['projectId']}",
+                    ], exclusions)
+                listing = ["gcloud", "container", "clusters", "list", flag]
+                self.assertNotEqual(listing, cluster_metadata_scope.scoped_listing_argv(listing, exclusions))
+
+    def test_a_help_flag_valued_true_is_help(self):
+        exclusions = self.exclusions(EXCLUDED)
+        for flag in ("--help", "-h", "--help=true", "--help=1"):
+            with self.subTest(flag=flag):
+                argv = ["gcloud", "logging", "read", flag, "severity>=ERROR"]
+                self.assertEqual(argv, scoped_argv(argv, exclusions))
+                listing = ["gcloud", "container", "clusters", "list", flag]
+                self.assertEqual(listing, cluster_metadata_scope.scoped_listing_argv(listing, exclusions))
+
     def test_help_reads_nothing_and_passes(self):
         exclusions = self.exclusions(EXCLUDED)
         for argv in (
@@ -397,6 +428,112 @@ class ListingScopeTest(unittest.TestCase):
         out = json.loads(cluster_metadata_scope.filtered_cluster_list(body, PROJECT, exclusions))
         self.assertEqual([c["id"] for c in out["clusters"]], ["2", "3"])
         self.assertEqual(out["missingZones"], [])
+
+
+class NamespaceLogClauseTest(unittest.TestCase):
+    """without_namespace_logs: a `logging read` of the profile role leaves out the
+    container logs of the namespaces the broker names, and a read the clause can't
+    go on is refused, whether or not the install excludes a cluster."""
+
+    NAMESPACES = frozenset({"kubeagents-system", "kubeagents-profiles"})
+    CLAUSE = (
+        'NOT (resource.type="k8s_container" AND '
+        'resource.labels.namespace_name=~"^(kubeagents-profiles|kubeagents-system)$")'
+    )
+
+    def rewrite(self, argv, namespaces=NAMESPACES):
+        return cluster_metadata_scope.without_namespace_logs(argv, namespaces)
+
+    def test_the_clause_is_one_term_that_names_each_namespace_in_order(self):
+        self.assertEqual(self.CLAUSE, cluster_metadata_scope.namespace_log_clause(self.NAMESPACES))
+
+    def test_a_filter_gets_the_clause_anded_on(self):
+        out = self.rewrite(["gcloud", "logging", "read", "severity>=ERROR", "--limit=5"])
+        self.assertEqual(["gcloud", "logging", "read", f"(\nseverity>=ERROR\n) AND {self.CLAUSE}", "--limit=5"], out)
+
+    def test_a_read_with_no_filter_gets_the_clause_as_its_filter(self):
+        for argv in (["gcloud", "logging", "read"], ["gcloud", "logging", "read", "   "]):
+            with self.subTest(argv=argv):
+                self.assertEqual(["gcloud", "logging", "read", self.CLAUSE], self.rewrite(argv))
+
+    def test_a_release_track_gets_the_clause_as_well(self):
+        out = self.rewrite(["gcloud", "beta", "logging", "read", "severity>=ERROR"])
+        self.assertEqual(f"(\nseverity>=ERROR\n) AND {self.CLAUSE}", out[4])
+
+    def test_filters_that_name_the_namespaces_can_not_shed_the_clause(self):
+        # None is parsed: the clause is ANDed onto the whole, so whatever the
+        # filter matches, the container logs of the two namespaces are dropped.
+        for text in (
+            'resource.labels.namespace_name="kubeagents-system"',
+            'resource.type="k8s_container" AND resource.labels.namespace_name:"kubeagents"',
+            'severity>=ERROR OR resource.labels.namespace_name="kubeagents-profiles"',
+            'NOT NOT resource.labels.namespace_name="kubeagents-system"',
+            '(resource.labels.namespace_name="kubeagents-system") OR (severity="INFO")',
+            'jsonPayload.message="a \\" quote" OR resource.labels.namespace_name="kubeagents-system"',
+        ):
+            with self.subTest(filter=text):
+                out = self.rewrite(["gcloud", "logging", "read", text])
+                self.assertEqual(f"(\n{text}\n) AND {self.CLAUSE}", out[3])
+
+    def test_filters_that_could_swallow_the_clause_are_refused(self):
+        for text in (
+            'severity>=ERROR) OR (x="y',
+            'severity>=ERROR -- the rest is a comment',
+            "severity>=ERROR OR textPayload='x",
+            'textPayload="open',
+            "(severity>=ERROR",
+        ):
+            with self.subTest(filter=text):
+                with self.assertRaises(cluster_metadata_scope.WithheldLogs):
+                    self.rewrite(["gcloud", "logging", "read", text])
+
+    def test_two_filter_positionals_are_refused(self):
+        with self.assertRaises(cluster_metadata_scope.WithheldLogs):
+            self.rewrite(["gcloud", "logging", "read", "severity>=ERROR", "severity>=INFO"])
+
+    def test_a_read_whose_flags_can_not_be_walked_is_refused(self):
+        # scoped_argv passes these to the gates after it. This rule does not
+        # rest on a later gate.
+        for argv in (
+            ["gcloud", "logging", "read", "--log-filter=severity>=ERROR"],
+            ["gcloud", "logging", "read", "--", "severity>=ERROR"],
+            ["gcloud", "logging", "--unknown-flag", "read"],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(cluster_metadata_scope.WithheldLogs):
+                    self.rewrite(argv)
+
+    def test_each_read_is_refused_when_the_namespaces_are_not_known(self):
+        for namespaces in (None, frozenset()):
+            with self.subTest(namespaces=namespaces):
+                with self.assertRaises(cluster_metadata_scope.WithheldLogs):
+                    self.rewrite(["gcloud", "logging", "read", "severity>=ERROR"], namespaces)
+
+    def test_a_help_query_gets_the_clause_in_each_spelling(self):
+        # No spelling of the flag takes a read past the clause.
+        for flag in ("--help", "--help=false", "--help=TRUE", "--help=", "-h", "-h=0"):
+            with self.subTest(flag=flag):
+                out = self.rewrite(["gcloud", "logging", "read", flag, "severity>=ERROR"])
+                self.assertIn(f"(\nseverity>=ERROR\n) AND {self.CLAUSE}", out)
+                with self.assertRaises(cluster_metadata_scope.WithheldLogs):
+                    self.rewrite(["gcloud", "logging", "read", flag], None)
+
+    def test_each_other_command_comes_back_unchanged(self):
+        for argv in (
+            ["gcloud", "container", "clusters", "list"],
+            ["gcloud", "logging", "sinks", "list"],
+            ["kubectl", "logs", "web-1"],
+            [],
+        ):
+            with self.subTest(argv=argv):
+                self.assertIs(argv, self.rewrite(argv))
+                # Also with no namespaces: only a logging read is held up.
+                self.assertIs(argv, self.rewrite(argv, None))
+
+    def test_the_clause_goes_on_around_the_exclusion_clause(self):
+        scoped = f"(\nseverity>=ERROR\n) AND {EXCLUDED_CLAUSE}"
+        out = self.rewrite(["gcloud", "logging", "read", scoped])
+        self.assertEqual(f"(\n{scoped}\n) AND {self.CLAUSE}", out[3])
 
 
 if __name__ == "__main__":

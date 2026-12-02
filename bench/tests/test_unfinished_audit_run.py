@@ -325,6 +325,8 @@ def stream_dir():
 
 
 def test_teardown_finds_the_plant_without_resolving_the_repository(store, monkeypatch):
+    # The image's script directories aren't here; the modules are already imported.
+    monkeypatch.setattr(plant, "script_path", lambda *args: [])
     # #7499: a teardown that resolved the repository again could land in
     # another store directory on a forge or broker hiccup and remove nothing.
     real_stream()
@@ -465,7 +467,9 @@ def test_teardown_will_not_unlink_through_a_linked_runs_directory(store, tmp_pat
     assert skipped and note_path.exists()
 
 
-def test_an_unreadable_note_is_kept_and_fails_the_teardown(store):
+def test_an_unreadable_note_is_kept_and_fails_the_teardown(store, monkeypatch):
+    # The image's script directories aren't here; the modules are already imported.
+    monkeypatch.setattr(plant, "script_path", lambda *args: [])
     real_stream()
     plant.seed(audit_report, AUDIT, GITOPS, NOW)
     note_path = stream_dir() / plant.PLANT_NOTE

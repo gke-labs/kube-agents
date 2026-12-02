@@ -139,9 +139,10 @@ def paged_dump_over(legacy_run=None):
     (a `--raw` in argv) is left alone. Patched over the collector's own
     `paged_dump` binding by its test module; `run` is the fake the test passed."""
 
-    def paged_dump(resources, *, run, query=None, **run_kwargs):
+    def paged_dump(resources, *, run, query=None, namespace=None, **run_kwargs):
         resources = list(resources)
-        legacy_argv = ["kubectl", "get", ",".join(resources), "-A", "-o", "json"]
+        ns_flags = ["-n", namespace] if namespace else ["-A"]
+        legacy_argv = ["kubectl", "get", ",".join(resources), *ns_flags, "-o", "json"]
         answered = {}
 
         def raw_run(argv, **kwargs):
@@ -155,7 +156,9 @@ def paged_dump_over(legacy_run=None):
             if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
                 return legacy._replace(argv=argv)
             path = argv[3].partition("?")[0]
-            listed = next(k for k in cr.LIST_KINDS.values() if k.path == path)
+            listed = next(
+                k for name, k in cr.LIST_KINDS.items() if cr.collection_path(name, namespace=namespace) == path
+            )
             items = []
             for item in parsed["items"]:
                 # A fake's item with no `kind` belongs to a single-kind read,
@@ -167,7 +170,7 @@ def paged_dump_over(legacy_run=None):
                     items.append(item)
             return cr.Run(argv, 0, json.dumps({"metadata": {}, "items": items}), legacy.stderr, legacy.duration_s)
 
-        return cr.paged_dump(resources, run=raw_run, query=query, **run_kwargs)
+        return cr.paged_dump(resources, run=raw_run, query=query, namespace=namespace, **run_kwargs)
 
     return paged_dump
 
@@ -388,7 +391,7 @@ class PagedReadTest(unittest.TestCase):
         """The collectors' kind lists are constants; a misspelt one fails here,
         not inside a sweep."""
         lists = []
-        for name in ("collect", "fleet_waste", "fleet_stockout", "upgrade_retrospective"):
+        for name in ("collect", "fleet_waste", "fleet_stockout", "upgrade_retrospective", "patch_readiness"):
             mod = load_collector(name)
             if name == "collect":
                 lists += [mod.DUMP_COMMAND_KINDS, mod.COMPLIANCE_DUMP_KINDS, mod.RBAC_DUMP_KINDS,
@@ -397,6 +400,8 @@ class PagedReadTest(unittest.TestCase):
                 lists.append(mod.CLUSTER_DUMP_KINDS)
             elif name == "fleet_stockout":
                 lists.append(",".join(mod.PAGED_DUMP_KINDS))
+            elif name == "patch_readiness":
+                lists.append(",".join(mod.SYSTEM_CRD_WEBHOOK_KINDS))
             else:
                 lists += [kinds for _, kinds, _ in mod.KUBECTL_READS]
         report = load_collector("fleet_upgrade_report")
@@ -1022,6 +1027,43 @@ class SurgeQuotaHelperTest(unittest.TestCase):
         self.assertIsNotNone(spot_res)
         self.assertEqual([s["metric"] for s in spot_res["shortfalls"]], ["PREEMPTIBLE_A3_CPUS"])
         self.assertEqual(spot_res["shortfalls"][0]["needed"], 52.0)
+
+
+class NamespacedPagedReadTest(unittest.TestCase):
+    """Namespaced raw reads (`/api/v1/namespaces/<ns>/pods`, `/apis/metrics.k8s.io/...`)
+    stay inside command_policy's allowlist and reject malformed namespace names."""
+
+    def test_namespaced_paths_for_core_and_metrics_collections_pass_command_policy(self):
+        for resource, ns, expected_prefix in (
+            ("pods", "kube-system", "/api/v1/namespaces/kube-system/pods?limit=500"),
+            ("pods.metrics.k8s.io", "seeded-logging", "/apis/metrics.k8s.io/v1beta1/namespaces/seeded-logging/pods?limit=500"),
+        ):
+            argv = cr.list_argv(resource, namespace=ns)
+            self.assertEqual(argv, ["kubectl", "get", "--raw", expected_prefix])
+            decision = command_policy.evaluate(argv)
+            self.assertTrue(decision.allowed, f"{argv} rejected: {decision}")
+
+    def test_paged_dump_forwards_namespace_and_command_text_records_it(self):
+        seen = []
+
+        def fake_run(argv, **_kw):
+            seen.append(argv)
+            return cr.Run(argv, 0, json.dumps({"items": [{"metadata": {"name": "p1"}}]}), "", 0.01)
+
+        parsed, result = cr.paged_dump(("pods",), namespace="gmp-system", run=fake_run)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(result.rc, 0)
+        self.assertEqual(seen, [["kubectl", "get", "--raw", "/api/v1/namespaces/gmp-system/pods?limit=500"]])
+        self.assertEqual(
+            cr.paged_command_text(("pods",), namespace="gmp-system", kubeconfig="/tmp/kc"),
+            "KUBECONFIG=/tmp/kc kubectl get --raw '/api/v1/namespaces/gmp-system/pods?limit=500'",
+        )
+
+    def test_malformed_namespace_is_rejected(self):
+        for bad in ("", "../kube-system", "kube/system", "Kube-System", "ns?x=1", "-leading"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    cr.list_argv("pods", namespace=bad)
 
 
 if __name__ == "__main__":

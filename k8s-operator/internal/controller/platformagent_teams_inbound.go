@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"github.com/go-logr/logr"
 	"path"
 	"regexp"
 	"strconv"
@@ -220,7 +221,8 @@ func buildA2ATeamsInboundDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.
 						FSGroup:        ptr.To(teamsInboundFSGroup),
 						SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 					},
-					Volumes: []corev1.Volume{{
+					// The proxy's CA bundle last (spec.proxy.caBundleRef).
+					Volumes: append([]corev1.Volume{{
 						Name: teamsInboundTokenVolume,
 						VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
 							DefaultMode: ptr.To(teamsInboundTokenFileMode),
@@ -230,26 +232,30 @@ func buildA2ATeamsInboundDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.
 								Path:              teamsInboundTokenKey,
 							}}},
 						}},
-					}},
+					}}, outboundCAVolumes(agent)...),
 					Containers: []corev1.Container{{
 						Name:  teamsInboundContainer,
 						Image: a2aTeamsInboundImage(),
 						// The image's own WORKDIR is /home/nonroot, which uid 1000
 						// cannot enter (#1259); "/" is 0755 on distroless static.
 						WorkingDir: "/",
-						Env: []corev1.EnvVar{
+						// The proxy variables last (spec.proxy): the receiver
+						// fetches Microsoft's signing keys from outside the
+						// cluster; the broker's address is a cluster name,
+						// which NO_PROXY keeps off the proxy.
+						Env: append([]corev1.EnvVar{
 							{Name: teamsInboundEnvListen, Value: teamsInboundListenAnyHost + ":" + strconv.Itoa(int(teamsInboundPort))},
 							{Name: teamsInboundEnvStatusListen, Value: teamsInboundListenAnyHost + ":" + strconv.Itoa(int(teamsInboundStatusPort))},
 							{Name: teamsInboundEnvAppID, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: defaultSecretRef(teams.AppIdSecretRef, defaultPlatformAgentSecrets, "TEAMS_APP_ID")}},
 							{Name: teamsInboundEnvTenantID, Value: teams.TenantId},
 							{Name: teamsInboundEnvRelayURL, Value: credentialProxyBaseURL(agent)},
 							{Name: teamsInboundEnvTokenPath, Value: path.Join(teamsInboundTokenDir, teamsInboundTokenKey)},
-						},
+						}, append(proxyEnv(agent), outboundCAGoEnv(agent)...)...),
 						Ports: []corev1.ContainerPort{
 							{Name: teamsInboundPortName, ContainerPort: teamsInboundPort},
 							{Name: teamsInboundStatusPortName, ContainerPort: teamsInboundStatusPort},
 						},
-						VolumeMounts: []corev1.VolumeMount{{Name: teamsInboundTokenVolume, MountPath: teamsInboundTokenDir, ReadOnly: true}},
+						VolumeMounts: append([]corev1.VolumeMount{{Name: teamsInboundTokenVolume, MountPath: teamsInboundTokenDir, ReadOnly: true}}, outboundCAMounts(agent)...),
 						ReadinessProbe: &corev1.Probe{
 							ProbeHandler:     corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: teamsInboundReadyzPath, Port: intstr.FromInt32(teamsInboundStatusPort)}},
 							PeriodSeconds:    teamsInboundReadinessPeriod,
@@ -306,9 +312,10 @@ func buildTeamsInboundService(agent *agentv1alpha1.PlatformAgent) *corev1.Servic
 // public port from anywhere, since the Ingress controller or load balancer
 // that fronts it is the cluster owner's and has no label this policy can
 // name; and the status port from the collector's namespace. Egress: the
-// cluster's DNS, the broker's port, and 443 to the internet less every
-// private range, for Microsoft's key endpoint. Nothing else: not the bus,
-// not the gateway, and nothing in-cluster on 443, the API server included.
+// cluster's DNS, the broker's port, 443 to the internet less every
+// private range, for Microsoft's key endpoint, and the outbound proxy where
+// spec.proxy.egress names one. Nothing else: not the bus, not the gateway,
+// and nothing in-cluster on 443, the API server included.
 func buildTeamsInboundNetworkPolicy(agent *agentv1alpha1.PlatformAgent, dnsClusterIPs []string) *networkingv1.NetworkPolicy {
 	return &networkingv1.NetworkPolicy{
 		TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},
@@ -329,7 +336,9 @@ func buildTeamsInboundNetworkPolicy(agent *agentv1alpha1.PlatformAgent, dnsClust
 					Ports: []networkingv1.NetworkPolicyPort{tcpPort(teamsInboundStatusPort)},
 				},
 			},
-			Egress: []networkingv1.NetworkPolicyEgressRule{
+			// The proxy's rules last (spec.proxy.egress), as in the gateway's
+			// egress policy.
+			Egress: append([]networkingv1.NetworkPolicyEgressRule{
 				{
 					Ports: []networkingv1.NetworkPolicyPort{udpPort(a2aDNSPort), tcpPort(a2aDNSPort)},
 					To:    clusterDNSPeers(dnsClusterIPs),
@@ -345,7 +354,7 @@ func buildTeamsInboundNetworkPolicy(agent *agentv1alpha1.PlatformAgent, dnsClust
 						Except: teamsInboundEgressExcept,
 					}}},
 				},
-			},
+			}, proxyEgressRules(logr.Discard(), agent)...),
 		},
 	}
 }

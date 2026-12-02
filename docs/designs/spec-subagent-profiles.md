@@ -367,7 +367,11 @@ What the operator renders per profile, as built (amended 10/6):
   ask the metadata server for the broker's Workload Identity token). `worker-adapter` also
   carries a loopback proxy that sends `kubectl` to `<agent>-kube-proxy`; it holds no
   upstream credential, and it starts only when the worker pod has `KUBE_PROXY_URL`, which
-  no install sets ([the kube-proxy design](kube-proxy.md#11-deployment-topology-in-kube-agents)). The broker gives the
+  no install sets ([the kube-proxy design](kube-proxy.md#11-deployment-topology-in-kube-agents)).
+  The operator already renders `<agent>-kube-proxy`'s side of that path from the values
+  below: the audience, the identity map, the signing key and the max lifetime on its
+  Deployment (the workers on neither of its own caller lists), the profile namespace on its
+  fence, its pod read in the profile namespace and a copy of its CA bundle there. The broker gives the
   worker's `kubectl` and `gcloud` a role of its own, `profile`, by the audience `kubeagents-credential-proxy-profile`: the exec
   route, `kubectl` and `gcloud` only, with the session pods' `kubectl` flag allowlist; with a
   task credential, the MCP relay for Developer Knowledge's two document reads alone
@@ -485,6 +489,9 @@ What the operator renders per profile, as built (amended 10/6):
     And the injection is unconditional: every credentialed `kubectl` call carries `--context`
     for the target, and every `gcloud` call `--project` (a GKE call `--location`, a node-pool
     call `--cluster`), so a stored default changed some other way still can't move a call.
+  - A log read leaves out the container logs of the profile namespace and of the platform
+    namespace: a `gcloud logging read` gets a filter clause, and a `kubectl logs` there, or with
+    `--all-namespaces`, is refused (`caller.profile-log-read`).
   - Known limits. It is a confinement layer over the broker's IAM, not a sandbox. A project
     named by number is refused; one inside a `--filter` or `--format` expression, or in a form
     the allowlist doesn't parse for a command it admits as flag-named, is bounded by IAM

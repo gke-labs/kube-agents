@@ -11,7 +11,7 @@ The skill is read-only. It produces checks and arithmetic, and a proposal the pe
 
 ## The rule
 
-Run all five checks for each workload or pool you propose to change, and show each one in the answer: what you checked, the command, and what it returned. A check you could not run is reported as not run, with the reason, and you propose no number for the dimension it governs. Every effect claim (nodes freed, CPU or memory freed, a percentage, "fits without scale-up") carries its calculation, with the inputs it used. Give no prices: this deployment has no price data, and a dollar figure here is a guess.
+Run all five checks for each workload or pool you propose to change, and show each one in the answer: what you checked, the command, and what it returned. A check you could not run is reported as not run, with the reason, and you propose no number for the dimension it governs. Every effect claim (nodes freed, CPU or memory freed, a percentage, "fits without scale-up") carries its calculation, with the inputs it used. Never invent prices from memory: report general rightsizing findings in resource units, and when the request explicitly asks for a VM machine-family (`n1`, `e2`, `n2`, `n2d`, `n4`, `c3`, `c4`), GKE tier, or GKE Standard vs. Autopilot cost comparison, run `python3 /opt/data/scripts/cloud_billing_pricing.py` (passing `--skus-json <path>` if a SKU fixture file is provided) and report its regional Cloud Billing Catalog SKU list-price hourly and monthly dollar and percentage figures, explicitly labeled as public list prices (noting BigQuery billing export is required for actual discounted spend).
 
 On GKE Autopilot, `kube-system/gke-system-balloon-pod` pods and GKE system reservation pods in `kube-system` or `gke-managed-*` hold low-priority spare scheduling headroom that GKE preempts automatically when user pods need CPU or memory. Never run these checks on them, never query or describe `balloon` pods, and never propose lowering or deleting them; scope rightsizing checks strictly to non-system user namespaces.
 
@@ -92,6 +92,6 @@ Pass at most 8 entries. Each field is one line of at most 200 characters, with n
 In `result` itself, after at most one bold sentence, for each workload or pool:
 
 1. **The proposal:** the new figures, or why no cut is safe. A dependency that makes the cut unsafe is the answer, stated first.
-2. **The arithmetic:** each effect claim with its inputs and its result, in resource units, never in currency.
+2. **The arithmetic:** each effect claim with its inputs and its result, in resource units (plus labeled Cloud Billing Catalog SKU list-price figures from `python3 /opt/data/scripts/cloud_billing_pricing.py` only when a machine-family, GKE tier, or Standard vs. Autopilot cost comparison was requested; never invented currency).
 
 Hand the change back to the Platform Agent as a proposal. You do not apply it.

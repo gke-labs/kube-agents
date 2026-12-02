@@ -80,10 +80,10 @@ _ALLOWED = Decision(allowed=True, rule_id="", message="")
 # sanctioned route often exists but differs per flag: `get-credentials` then
 # `--context` is the answer to a refused `--server`, and no fixed sentence
 # could name every such route.
-# The generic unreadable-command refusal and the asset-search type refusal
-# carry neither notice, on purpose: re-running with a spelling this module
-# accepts is the legitimate outcome there, and calling that a boundary would
-# stop retries the policy permits. The unreadable refusal's refused-retry
+# The generic unreadable-command refusal, the asset-search type refusal, and
+# the recommender/insight type refusals carry neither notice, on purpose:
+# re-running with a spelling this module accepts is the legitimate outcome
+# there, and calling that a boundary would stop retries the policy permits. The unreadable refusal's refused-retry
 # variant (#2979) carries the action notice, through the read-only refusal it
 # quotes, because there no spelling would be allowed.
 _ACTION_BOUNDARY_NOTICE = (
@@ -604,6 +604,15 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         ("projects", "describe"),
         ("projects", "get-iam-policy"),
         ("projects", "list"),
+        # Cloud Recommender reads: cost audit corroboration (`recommendations list`)
+        # and GKE upgrade-readiness DiagnosisInsight evidence (`insights list`).
+        # Both are pure reads held to `RECOMMENDER_ALLOWED_RECOMMENDERS` and
+        # `RECOMMENDER_ALLOWED_INSIGHT_TYPES` below; mutations (`mark-claimed`,
+        # `mark-succeeded`, `mark-failed`, `mark-dismissed`, `mark-accepted`,
+        # config updates) and all other recommender/insight types stay refused,
+        # and the tests hold that door.
+        ("recommender", "insights", "list"),
+        ("recommender", "recommendations", "list"),
         ("version",),
     }
 )
@@ -681,6 +690,8 @@ _GCLOUD_FLAGS_WITH_VALUE = frozenset(
         "--accelerator-type", "--serving-stack", "--serving-stack-version",
         "--target-itl-milliseconds", "--target-ntpot-milliseconds",
         "--target-ttft-milliseconds", "--use-case", "--namespace", "--output",
+        # `recommender recommendations list` and `recommender insights list` selectors.
+        "--recommender", "--insight-type",
     }
 )
 
@@ -701,6 +712,32 @@ _GCLOUD_FILE_WRITE_FLAGS = frozenset({"--output-path", "--log-http-log-file"})
 _ASSET_SEARCH_VERB = ("asset", "search-all-resources")
 _ASSET_SEARCH_TYPE_FLAG = "--asset-types"
 _ASSET_SEARCH_REQUIRED_TYPE = "container.googleapis.com/Cluster"
+
+# `recommender recommendations list` and `recommender insights list` are held to the exact
+# recommender and insight-type IDs the cost and upgrade-readiness audits read. `roles/recommender.viewer`
+# covers every recommender and insight type in a scoped project (including IAM, firewall, and
+# service-account recommenders), so this allowlist is what keeps unrelated recommender surfaces
+# closed to the sandbox.
+_RECOMMENDER_RECOMMENDATIONS_LIST_VERB = ("recommender", "recommendations", "list")
+_RECOMMENDER_INSIGHTS_LIST_VERB = ("recommender", "insights", "list")
+_RECOMMENDER_FLAG = "--recommender"
+_INSIGHT_TYPE_FLAG = "--insight-type"
+_RECOMMENDER_TYPE_REQUIRED_RULE = "gcp.recommender-type-required"
+_INSIGHT_TYPE_REQUIRED_RULE = "gcp.insight-type-required"
+RECOMMENDER_ALLOWED_RECOMMENDERS: frozenset[str] = frozenset(
+    {
+        "google.compute.instance.MachineTypeRecommender",
+        "google.compute.instance.IdleResourceRecommender",
+        "google.compute.disk.IdleResourceRecommender",
+        "google.compute.address.IdleResourceRecommender",
+        "google.container.DiagnosisRecommender",
+    }
+)
+RECOMMENDER_ALLOWED_INSIGHT_TYPES: frozenset[str] = frozenset(
+    {
+        "google.container.DiagnosisInsight",
+    }
+)
 
 # `--billing-account` names a scope above a project. _GCLOUD_FLAGS_WITH_VALUE is one list for every
 # command, so the flag `billing budgets list` requires was also read on every other allowlisted
@@ -1017,6 +1054,44 @@ def _asset_search_type(argv: list[str]) -> str | None:
         elif token == _ASSET_SEARCH_TYPE_FLAG and i + 1 < len(argv):
             values.append(argv[i + 1])
     return values[0] if len(values) == 1 else None
+
+
+def _gcloud_single_flag_value(argv: list[str], flag: str) -> str | None:
+    """The single value supplied for `flag` in either spelling, or None when absent, empty, or repeated.
+
+    Walks argv with the same arity rules as `_gcloud_words_and_flag` so a value
+    belonging to another flag is not mistaken for `flag`, and also counts raw
+    token names across `argv[1:]` so a second occurrence hidden behind another
+    value-taking flag cannot smuggle a disallowed value past the check.
+    """
+    if sum(1 for token in argv[1:] if token.partition("=")[0] == flag) != 1:
+        return None
+    values: list[str | None] = []
+    index = 1
+    while index < len(argv):
+        token = argv[index]
+        if token.startswith("-"):
+            name, separator, value = token.partition("=")
+            if name in _GCLOUD_BOOLEAN_FLAGS:
+                index += 1
+                continue
+            if name in _GCLOUD_FLAGS_WITH_VALUE:
+                if name == flag:
+                    if separator:
+                        values.append(value)
+                    elif index + 1 < len(argv):
+                        values.append(argv[index + 1])
+                    else:
+                        values.append(None)
+                if not separator:
+                    index += 1
+                index += 1
+                continue
+            return None
+        index += 1
+    if len(values) != 1 or not values[0]:
+        return None
+    return values[0]
 
 
 def _gcloud_verb_tuple(words: list[str]) -> tuple[str, ...]:
@@ -2144,6 +2219,38 @@ def _evaluate(argv: list[str], readings: bool = True) -> Decision:
                     "index stays closed to the sandbox."
                 ),
                 offending_flag=_ASSET_SEARCH_TYPE_FLAG,
+            )
+
+        if (
+            tuple(words[: len(_RECOMMENDER_RECOMMENDATIONS_LIST_VERB)]) == _RECOMMENDER_RECOMMENDATIONS_LIST_VERB
+            and _gcloud_single_flag_value(argv, _RECOMMENDER_FLAG) not in RECOMMENDER_ALLOWED_RECOMMENDERS
+        ):
+            allowed = ", ".join(sorted(RECOMMENDER_ALLOWED_RECOMMENDERS))
+            return Decision(
+                allowed=False,
+                rule_id=_RECOMMENDER_TYPE_REQUIRED_RULE,
+                message=(
+                    "recommender recommendations list is restricted to the audit recommenders: pass "
+                    f"one {_RECOMMENDER_FLAG} value from {{{allowed}}}. Every other recommender stays "
+                    "closed to the sandbox."
+                ),
+                offending_flag=_RECOMMENDER_FLAG,
+            )
+
+        if (
+            tuple(words[: len(_RECOMMENDER_INSIGHTS_LIST_VERB)]) == _RECOMMENDER_INSIGHTS_LIST_VERB
+            and _gcloud_single_flag_value(argv, _INSIGHT_TYPE_FLAG) not in RECOMMENDER_ALLOWED_INSIGHT_TYPES
+        ):
+            allowed = ", ".join(sorted(RECOMMENDER_ALLOWED_INSIGHT_TYPES))
+            return Decision(
+                allowed=False,
+                rule_id=_INSIGHT_TYPE_REQUIRED_RULE,
+                message=(
+                    "recommender insights list is restricted to the upgrade-readiness insight type: pass "
+                    f"one {_INSIGHT_TYPE_FLAG} value from {{{allowed}}}. Every other insight type stays "
+                    "closed to the sandbox."
+                ),
+                offending_flag=_INSIGHT_TYPE_FLAG,
             )
 
         if not _gcloud_is_read_only(words):
