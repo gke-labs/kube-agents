@@ -56,7 +56,9 @@ The operator renders the A2A stack:
 
 The operator also renders the task-signing key Secret `<agent>-a2a-task-signing-key`. Only its public half reaches the callout, and only the dispatcher will mount its seed.
 
-It also renders the session-signing key Secret `<agent>-a2a-session-signing-key`, a separate keypair. Its seed will sign a short-lived credential for a person's own chat turn on a session pod, naming that pod and its UID, the person, and the turn, and nothing it may reach. The A2A gateway mounts the seed. The credential proxy trusts the public half only for session pods, and only for that shape of credential, so it renders beside the session pods' audience. To rotate the key, delete the Secret: on its next pass the operator generates a new one (the operator doesn't watch Secrets, so this can take up to its resync interval), the credential proxy and its exec tier restart with the new public half, and the gateway's mounted file updates in place.
+It also renders the session-signing key Secret `<agent>-a2a-session-signing-key`, a separate keypair. Its seed will sign a short-lived credential for a person's own chat turn on a session pod, naming that pod and its UID, the person, and the turn, and nothing it may reach. The A2A gateway mounts the seed. The credential proxy trusts the public half only for session pods, and only for that shape of credential, so it renders beside the session pods' audience.
+
+To rotate the session-signing key, delete the Secret. The operator generates a new one on its next pass, which can take up to its resync interval. The credential proxy and its exec tier then restart with the new public half, and the gateway's mounted file updates in place.
 
 The bus runs [`harness.tuning.busReplicas`](/kube-agents/operator/platformagent-fields/#spec) NATS servers, three by default. They spread one per node with `DoNotSchedule`, so one drain takes one server. At three, the bus also has a routes Service and a PodDisruptionBudget of `maxUnavailable: 1`.
 
