@@ -1470,6 +1470,49 @@ class RetagValuesTest(_StubHelm, unittest.TestCase):
         self.assertEqual(self._values(proc), values)
         self.assertNotIn("Dropping", proc.stdout)
 
+    def test_local_definitions_refs_are_resolved_for_closed_objects_and_items(self):
+        schema_text = json.dumps(
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "definitions": {
+                    "tolerations": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {"key": {"type": "string"}},
+                        },
+                    },
+                    "affinity": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {"nodeAffinity": {"type": "object"}},
+                    },
+                },
+                "properties": {
+                    "operator": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "tolerations": {"$ref": "#/definitions/tolerations"},
+                            "affinity": {"$ref": "#/definitions/affinity"},
+                        },
+                    }
+                },
+            }
+        )
+        proc = self._run(
+            '{"operator":{"tolerations":[{"key":"k","stray":1}],"affinity":{"nodeAffinity":{},"unknown":{}}}}',
+            schema_text=schema_text,
+        )
+        self.assertEqual(
+            self._values(proc),
+            {"operator": {"tolerations": [{"key": "k"}], "affinity": {"nodeAffinity": {}}}},
+        )
+        self.assertIn("Dropping 'operator.tolerations[0].stray'", proc.stdout)
+        self.assertIn("Dropping 'operator.affinity.unknown'", proc.stdout)
+
     def test_a_chart_without_a_schema_drops_nothing(self):
         values = {"platformAgent": {"scope": {"projects": []}}}
         proc = self._run(json.dumps(values), schema_text="")
