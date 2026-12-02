@@ -36,7 +36,9 @@ import (
 // and only for that shape (credential_proxy.py, SessionTurnGate).
 //
 // The A2A gateway mounts the seed: a file, read-only, mode 0400, with its
-// path in A2A_SESSION_SIGNING_SEED_FILE. Nothing in the gateway reads it yet.
+// path in A2A_SESSION_SIGNING_SEED_FILE, and gets the lifetime ceiling beside
+// it, so the credentials it mints (behind A2A_MINT_RUN_CLAIMS) never outlive
+// what the broker accepts. It reads the file afresh on every mint.
 // The broker gets the public half as a plain value beside the session
 // audience, so it renders only where the session role does.
 //
@@ -101,8 +103,9 @@ func a2aSessionSigningSeedVolumeSource(agent *agentv1alpha1.PlatformAgent) corev
 }
 
 // withA2ASessionSigningSeed mounts the seed into the gateway container,
-// read-only, with its path in the environment, and sets the pod's FSGroup to
-// the gateway's user so the 0400 file is readable to it.
+// read-only, with its path and the credential lifetime ceiling in the
+// environment, and sets the pod's FSGroup to the gateway's user so the 0400
+// file is readable to it.
 func withA2ASessionSigningSeed(agent *agentv1alpha1.PlatformAgent, spec *corev1.PodSpec, container string) {
 	spec.Volumes = append(spec.Volumes, a2aSessionSigningSeedVolumeSource(agent))
 	if spec.SecurityContext == nil {
@@ -114,7 +117,8 @@ func withA2ASessionSigningSeed(agent *agentv1alpha1.PlatformAgent, spec *corev1.
 		if c.Name != container {
 			continue
 		}
-		c.Env = append(c.Env, corev1.EnvVar{Name: a2aSessionSigningSeedFileEnvVar, Value: a2aSessionSigningSeedMountPath + "/" + a2aSessionSigningSeedFile})
+		c.Env = append(c.Env, corev1.EnvVar{Name: a2aSessionSigningSeedFileEnvVar, Value: a2aSessionSigningSeedMountPath + "/" + a2aSessionSigningSeedFile},
+			a2aTaskCredentialMaxLifetimeEnv(agent))
 		c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: a2aSessionSigningSeedVolume, MountPath: a2aSessionSigningSeedMountPath, ReadOnly: true})
 	}
 }

@@ -1456,6 +1456,11 @@ type fakeSpawner struct {
 	// started is each pod's start time for PodStarted; startedErr fails it.
 	started    map[string]time.Time
 	startedErr error
+	// uids is each pod's UID for SessionPodUID, uidErr fails it, and
+	// uidReads records the pods it was asked about.
+	uids     map[string]string
+	uidErr   error
+	uidReads []string
 	// warm is what WarmPods lists; warmSpawns records SpawnWarm's names,
 	// each added to warm as a pod not yet Ready; warmSpawnErr fails
 	// SpawnWarm and warmErr fails WarmPods.
@@ -1477,6 +1482,36 @@ func (s *fakeSpawner) Reusable(_ context.Context, podName string) (bool, error) 
 		return false, s.reusableErr
 	}
 	return s.reusable[podName], nil
+}
+
+// SessionPodUID answers from uids; a pod not in it is not found.
+func (s *fakeSpawner) SessionPodUID(_ context.Context, podName string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.uidReads = append(s.uidReads, podName)
+	if s.uidErr != nil {
+		return "", s.uidErr
+	}
+	uid, ok := s.uids[podName]
+	if !ok {
+		return "", fmt.Errorf("pods %q not found", podName)
+	}
+	return uid, nil
+}
+
+func (s *fakeSpawner) uidReadsFor() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.uidReads...)
+}
+
+func (s *fakeSpawner) setUID(pod, uid string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.uids == nil {
+		s.uids = map[string]string{}
+	}
+	s.uids[pod] = uid
 }
 
 // PodStarted answers from started; a pod not in it has no start time.

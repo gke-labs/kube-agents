@@ -954,9 +954,24 @@ unchanged, and a worker that predates the part ignores it.
 **Session turn credential.** A task submitted to a conversation's own session pod may carry
 `{"sessionTurnCredential": {"token"}}` (#5624, Track 7): a credential-proxy credential for that
 task, on the submission rather than the pod, because one session pod can serve several people in a
-thread. Nothing mints it yet; a later change has the gateway mint a claims-only credential
-(`requester` and `interactive`, no target), and that change also decides how a steer from another
-person into the task is handled while the file is there. The session worker writes the token,
+thread. The gateway mints it behind `A2A_MINT_RUN_CLAIMS` (off by default): a claims-only
+credential (`requester` and `interactive`, no target, permit, trigger or scheduled run) signed with
+the session-signing seed it alone mounts (`A2A_SESSION_SIGNING_SEED_FILE`, read afresh on every
+mint so a rotated key is used at the next turn). It names the turn's task, the `chat` profile, the
+requester's tier at turn start, and the session pod and the UID the API server gives it at that
+moment. It expires at the turn's deadline (`A2A_TASK_DEADLINE_SECONDS`) plus the verifiers' clock
+skew, capped at the credential lifetime ceiling (`A2A_TASK_CREDENTIAL_MAX_LIFETIME`, which the
+operator renders on the gateway beside the seed). It goes only on a person's own turn: no role
+(never a child or a wake), no `via`, not below a scheduled run, from a door a person speaks through
+(Discord, Slack, Google Chat, Teams, inject; never the console or the A2A doors) with a verified
+requester, on an install whose session pods have the cluster view, and only to a session pod that
+is already running when the turn is submitted (a reused pod, or a warm pod the turn claimed). A
+conversation's first turn on a pod spawned for it gets none, since that pod has no UID until after
+the submission is on the bus. A seed that can't be read, a pod UID that can't be fetched, or any
+other failure mints nothing and is logged; the turn runs without the part. The token is never
+logged or posted; the mint is logged by its `jti`. A credentialed turn's entry is marked
+`interactive`, so a steer from anyone but its requester is refused (rule `steer-not-requester`,
+[spec-chatops-gateway.md](spec-chatops-gateway.md)). The session worker writes the token,
 mode 0400, to the file `CREDENTIAL_PROXY_SESSION_TOKEN_FILE` names. The file is on a tmpfs emptyDir
 that the gateway mounts on every session pod with the cluster view (a pod without it has no broker,
 and gets neither). The worker names that variable to the task's harness. The name is its own, not

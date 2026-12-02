@@ -3770,6 +3770,19 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 			extra = append(extra, part)
 		}
 	}
+	// A person's own turn on the conversation's own session pod carries a
+	// claims-only credential for the broker (#5624, Track 7) when every
+	// condition holds (mintsSessionTurnCredential) and the mint succeeds
+	// (sessionTurnCredential); otherwise it runs without one, as before.
+	// Its entry is then marked Interactive below, so the steer rule holds
+	// the turn to its requester's text alone.
+	credentialed := false
+	if g.mintsSessionTurnCredential(ts, ownSession) {
+		if part, ok := g.sessionTurnCredential(ctx, rec, ts, taskID, addressee, time.Now()); ok {
+			extra = append(extra, part)
+			credentialed = true
+		}
+	}
 	// A profile task submitted on its own, neither a child nor a wake (no
 	// via), of a profile whose card says it delegates, carries the profiles
 	// it may delegate to and the width, which its worker's delegate tool
@@ -3896,8 +3909,9 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		ChangeRequested: ts.ChangeRequested,
 		WakeDelegate:    ts.WakeDelegate,
 		// The grant's own claim, from the block startTaskWith rendered it
-		// onto: only this task's, never inherited.
-		Interactive: ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive,
+		// onto, or the session turn credential's: only this task's, never
+		// inherited.
+		Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID
