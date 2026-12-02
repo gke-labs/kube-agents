@@ -1041,7 +1041,7 @@ A step the record refuses to encode is skipped, with one log line per task. One 
 (the `activity-budget` marker counts calls). The relay ignores `steps`, as it ignores `activity`.
 
 Each of these also carries a `kube-agents.chat/v1` chat message where the payload spec's
-"Chat messages" section puts one (`chat.go`): a completed `result`'s last chunk holds the
+"Chat messages" section puts one (`chat.go`, the answer laid out by `a2a/lib/chatanswer`): a completed `result`'s last chunk holds the
 answer laid out (its first sentence as the headline, the rest as the detail), and is
 published without it if the bus refuses the chunk as too large; every heartbeat holds the
 prompt's kind of ask as `mark.ask`; and the terminal of a completed task that filed a kanban
