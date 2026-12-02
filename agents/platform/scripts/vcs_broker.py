@@ -3350,7 +3350,7 @@ class VcsBroker:
         return created
 
     def proposal_claim(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """`{url, number, title}` when the forge says this install just opened the proposal.
+        """`{url, number, title, state}` when the forge says this install just opened the proposal.
 
         Reached through the HTTP layer only with a claim token it minted for
         a `proposal-create` answer, and with that answer's url, number and
@@ -3381,13 +3381,14 @@ class VcsBroker:
             )
             or {}
         ).get("proposal") or {}
+        state = view.get("state")
         age = _age_seconds(view.get("created"), datetime.now(timezone.utc))
         if not (
             viewer
             and isinstance(url, str)
             and view.get("url") == url
             and view.get("number") == number
-            and view.get("state") in CLAIM_STATES
+            and state in CLAIM_STATES
             and age is not None
             and -CLAIM_CLOCK_SKEW_SECONDS <= age <= CLAIM_WINDOW_SECONDS
             and _login_key(str(view.get("author") or "")) == _login_key(viewer)
@@ -3399,7 +3400,12 @@ class VcsBroker:
                 status=409,
                 code="CLAIM_NOT_CONFIRMED",
             )
-        return {"url": url, "number": number, "title": str(view.get("title") or "")[:CLAIM_TITLE_MAX]}
+        return {
+            "url": url,
+            "number": number,
+            "title": str(view.get("title") or "")[:CLAIM_TITLE_MAX],
+            "state": state,
+        }
 
     def proposal_list(self, payload):
         return self._forge_verb("proposal-list", payload)

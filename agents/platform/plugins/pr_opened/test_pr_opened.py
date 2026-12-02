@@ -115,8 +115,8 @@ class _Broker:
     Each token :meth:`mint` hands out is accepted once, for the url it was minted for.
     """
 
-    def __init__(self, title=TITLE, fail=None, refuse=None):
-        self.title, self.fail, self.refuse = title, fail, refuse
+    def __init__(self, title=TITLE, fail=None, refuse=None, state=None):
+        self.title, self.fail, self.refuse, self.state = title, fail, refuse, state
         self.live = {}
         self.asked = []
         self.timeouts = []
@@ -143,7 +143,10 @@ class _Broker:
                 raise _Refusal(test.refuse)
             if url is None or url != payload.get("url"):
                 raise _Refusal("CLAIM_UNKNOWN")
-            return {"url": url, "number": int(url.rsplit("/", 1)[-1]), "title": test.title}
+            answer = {"url": url, "number": int(url.rsplit("/", 1)[-1]), "title": test.title}
+            if test.state is not None:
+                answer["state"] = test.state
+            return answer
 
         forge.call = call
         return forge
@@ -330,6 +333,24 @@ class PrOpenedTest(unittest.TestCase):
         self.assertEqual(out, stdout)
         self.assertEqual(kanban.events, [(TASK, "pr_opened", {"url": URL, "number": 99, "title": TITLE}, 7)])
         self.assertEqual([payload["url"] for _, payload in self.ledger], [URL])
+
+    def test_a_claimed_state_is_carried_onto_the_pr_opened_event(self):
+        for state in ("open", "merged"):
+            with self.subTest(state=state):
+                kanban, broker = _Kanban(), _Broker(state=state)
+                self.run_hook(broker.line(), kanban, broker=broker)
+                self.assertEqual(
+                    kanban.events,
+                    [(TASK, "pr_opened", {"url": URL, "number": 99, "title": TITLE, "state": state}, 7)],
+                )
+        for bad_state in ("", "   ", 123):
+            with self.subTest(bad_state=bad_state):
+                kanban, broker = _Kanban(), _Broker(state=bad_state)
+                self.run_hook(broker.line(), kanban, broker=broker)
+                self.assertEqual(
+                    kanban.events,
+                    [(TASK, "pr_opened", {"url": URL, "number": 99, "title": TITLE}, 7)],
+                )
 
     def test_records_past_the_cap_lose_their_token_unclaimed(self):
         cap = plugin.RECORDS_CHECKED_MAX
