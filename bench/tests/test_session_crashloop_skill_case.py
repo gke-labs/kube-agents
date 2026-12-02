@@ -228,6 +228,18 @@ def test_reading_the_skill_files_by_hand_fails(call: dict[str, Any]):
     assert _status(NO_SKILL_READ, ANSWER, _inject(SKILL_CALL, call)) == "fail"
 
 
+@pytest.mark.parametrize(
+    "call",
+    [
+        _call("Glob", {"pattern": "/usr/local/bin/*"}),
+        _call("Glob", {"pattern": "/usr/bin/kubectl*"}),
+        _call("Glob", {"pattern": "/usr/lib/**/*.so"}),
+    ],
+)
+def test_a_glob_under_usr_that_never_reaches_the_skills_passes(call: dict[str, Any]):
+    assert _status(NO_SKILL_READ, ANSWER, _inject(SKILL_CALL, call)) == "pass"
+
+
 def test_other_reads_do_not_trip_the_skill_file_check():
     record = _inject(
         SKILL_CALL,

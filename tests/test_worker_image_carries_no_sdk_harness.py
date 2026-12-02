@@ -22,7 +22,9 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SDK_PACKAGE = re.compile(r"@anthropic-ai/")
 _CLAUDE_INSTALL = re.compile(
     r"claude\.ai/install|/bin/claude\b|\bnpm\b[^\n]*\bclaude\b"
-    r"|claude[-_]agent[-_]sdk|claude[-_]code\b|^\s*ADD\s+\S*claude",
+    r"|claude[-_]agent[-_]sdk|claude[-_]code\b"
+    # ADD with any flags, or curl/wget, fetching a URL that ends in a claude binary.
+    r"|^\s*ADD\b[^\n]*\bclaude\b|\b(curl|wget)\b[^\n]*/claude(\s|$)",
     re.IGNORECASE | re.MULTILINE,
 )
 # The Claude Code home the worker image used to ship.

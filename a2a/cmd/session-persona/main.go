@@ -1,26 +1,18 @@
 // session-persona builds the session agent's persona tree: the persona and
 // the cluster agent's read-only skills as skills/<name>/SKILL.md, adapted for
-// a session (transform.go). The image builds core-agent's layout
-// (-core-agent-out); -out writes the older Claude Code home layout, which
-// the image no longer ships. It runs at
-// image build time (a2a/Dockerfile.worker), so agents/cluster/skills stays
-// the one source of those skills and a2a/persona/session/persona.md the one
-// source of the persona. It also writes the tree's content manifest
-// (persona.IntegrityManifestFile) over CLAUDE.md and skills/, which the
-// session worker checks the shipped tree against at start.
+// a session (transform.go), in the core-agent harness's layout
+// (coreagent.InstructionsFile and coreagent.SkillsDir) with its content
+// manifest. Its text names core-agent's tools (coreAgentLayout's toolNames).
+// It runs at image build time (a2a/Dockerfile.worker), so agents/cluster/skills
+// stays the one source of those skills and a2a/persona/session/persona.md the
+// one source of the persona, and the image ships the tree read-only for a
+// core-agent session pod.
 //
-//	session-persona -skills agents/cluster/skills -persona a2a/persona/session/persona.md [-out /out/claude] [-core-agent-out /out/core-agent-session]
+//	session-persona -skills agents/cluster/skills -persona a2a/persona/session/persona.md -core-agent-out /out/core-agent-session [-out /out/claude]
 //
-// The worker image runs it with -core-agent-out only: it no longer ships a
-// Claude Code home. -out stays for the Claude Code layout's tests until the
-// dormant Claude Code code is removed (#7795).
-//
-// With -core-agent-out it also writes the persona and skills in the
-// core-agent harness's layout (coreagent.InstructionsFile and
-// coreagent.SkillsDir, with its own content manifest), which the worker
-// image ships read-only for a core-agent session pod. That tree differs from
-// the Claude Code one in tool names: its text names core-agent's tools
-// (coreAgentLayout's toolNames).
+// -out also writes the older Claude Code home layout (CLAUDE.md, skills/ and
+// its manifest). The image no longer ships it; the flag stays for that
+// layout's tests until the dormant Claude Code code is removed (#7795).
 //
 // Of each skill, only SKILL.md is shipped. The skills' scripts and assets are not: the
 // session pod has no shell beyond the cluster view's kubectl and gcloud, and

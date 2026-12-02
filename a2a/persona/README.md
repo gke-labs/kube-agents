@@ -94,13 +94,10 @@ stops the turn (see
 [Content manifest](../lib/persona/README.md#content-manifest)). The image no
 longer ships a Claude Code home.
 
-The same tool also writes the persona and skills in the core-agent harness's
-layout (`instructions.md` and `skills/`, with their own manifest; tool
-references written for Claude Code become core-agent's, so "the Skill tool"
-reads `load_skill`), and the
-Dockerfile copies that tree to `/usr/share/kube-agents/persona/session`,
-owned by root with every write bit cleared. A session pod running the
-core-agent harness reads it there (`--persona-dir`) and always requires it,
+The tree is in the core-agent harness's layout (`instructions.md` and
+`skills/`, with its own manifest; tool references written for Claude Code
+become core-agent's, so "the Skill tool" reads `load_skill`). A session pod
+reads it there (`--persona-dir`) and always requires it,
 so a missing, writable or changed tree fails the turn. A core-agent profile
 pod never reads it: its persona is the operator's rendering at
 `/var/lib/agent-persona`, so a profile pod whose rendering is missing fails
