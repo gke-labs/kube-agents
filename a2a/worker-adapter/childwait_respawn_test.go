@@ -27,9 +27,13 @@ import (
 //     a clean result;
 //   - handoff-nosession: the same, without saying its session first, so
 //     there is no conversation for a later process to resume;
+//   - handoff-linger: the same, then it stays up reading stdin until it
+//     closes, so only the adapter's close ends it;
+//   - handoff-noresult: the same wait, then it exits 0 with no result;
 //   - anything else: a clean result naming its run, "answer <n>".
 //
-// Every other mode says "S conv-t" first. It exits right after its result, with $dir/exit.<n> (0 if none), without
+// Every mode but handoff-nosession says "S conv-t" first. It exits right
+// after its result, with $dir/exit.<n> (0 if none), without
 // waiting for its stdin to close: one turn per process.
 func respawnWaitStub(t *testing.T, dir string) []string {
 	t.Helper()
@@ -43,10 +47,12 @@ while IFS= read -r -t 0.3 more; do printf '\n%%s' "$more" >> "$dir/prompt.$n"; d
 mode=$(cat "$dir/mode.$n" 2>/dev/null)
 [ "$mode" = handoff-nosession ] || echo 'S conv-t'
 case "$mode" in
-handoff|handoff-nosession)
+handoff|handoff-nosession|handoff-linger|handoff-noresult)
   echo 1 > "$dir/mid.$n"
   i=0; while [ ! -e "$dir/delegated.$n" ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done
-  echo "OK handed off $n" ;;
+  [ "$mode" = handoff-noresult ] && exit 0
+  echo "OK handed off $n"
+  [ "$mode" = handoff-linger ] && while read -r more; do :; done ;;
 *) echo "OK answer $n" ;;
 esac
 exit $(cat "$dir/exit.$n" 2>/dev/null || echo 0)
@@ -67,8 +73,9 @@ type respawnWait struct {
 
 // startRespawnWait submits a task (with parts), sets each run's mode, and
 // starts the dispatched adapter with the toy driver in respawn mode. tune,
-// if set, adjusts the config first.
-func startRespawnWait(t *testing.T, addressee, taskID string, modes map[int]string, parts []lib.Part, tune func(*Config, *toyDriver)) *respawnWait {
+// if set, adjusts the config first; it gets the stub's directory, so a hook
+// it installs never reads a variable the test sets after the run starts.
+func startRespawnWait(t *testing.T, addressee, taskID string, modes map[int]string, parts []lib.Part, tune func(cfg *Config, d *toyDriver, dir string)) *respawnWait {
 	t.Helper()
 	url := startServer(t)
 	c := testClient(t, url)
@@ -87,7 +94,7 @@ func startRespawnWait(t *testing.T, addressee, taskID string, modes map[int]stri
 	cfg.Driver = d
 	useRespawnScope(t)
 	if tune != nil {
-		tune(&cfg, d)
+		tune(&cfg, d, dir)
 	}
 	return &respawnWait{t: t, dir: dir, sock: sock, url: url, c: c, addressee: addressee, task: taskID, origin: origin,
 		done: runDispatched(context.Background(), cfg), driver: d}
@@ -255,7 +262,7 @@ func TestCancelWhileAOneTurnTaskWaitsStartsNoProcess(t *testing.T) {
 // child that never reported, and that turn's answer is the deliverable.
 func TestTheReserveDeliversToAFreshProcessWhileNoneIsAlive(t *testing.T) {
 	var deadline time.Duration
-	r := startRespawnWait(t, "auditor-rw3", "task-rw-3", map[int]string{1: "handoff"}, nil, func(cfg *Config, _ *toyDriver) {
+	r := startRespawnWait(t, "auditor-rw3", "task-rw-3", map[int]string{1: "handoff"}, nil, func(cfg *Config, _ *toyDriver, _ string) {
 		// A budget under twice the reserve's floor: the reserve is half of it.
 		cfg.TaskDeadline = 12 * time.Second
 		deadline = cfg.TaskDeadline
@@ -358,8 +365,7 @@ func TestAOneTurnTaskStartsASecondRoundFromItsDeliveryProcess(t *testing.T) {
 // A delivery turn that can't be prepared ends the task failed, and the
 // delivery isn't refused as a steer (it is nobody's message).
 func TestAOneTurnDeliveryThatCantBePreparedFailsTheTaskWithNoSteerRefusal(t *testing.T) {
-	var dir string
-	r := startRespawnWait(t, "auditor-rw6", "task-rw-6", map[int]string{1: "handoff"}, nil, func(cfg *Config, d *toyDriver) {
+	r := startRespawnWait(t, "auditor-rw6", "task-rw-6", map[int]string{1: "handoff"}, nil, func(cfg *Config, d *toyDriver, dir string) {
 		d.prepare = func(int, TurnDirs) error {
 			if _, err := os.Stat(filepath.Join(dir, "delegated.1")); err == nil {
 				return fmt.Errorf("the turn's directories are gone")
@@ -367,7 +373,6 @@ func TestAOneTurnDeliveryThatCantBePreparedFailsTheTaskWithNoSteerRefusal(t *tes
 			return nil
 		}
 	})
-	dir = r.dir
 	r.handOff(1, lib.DelegateRequest{Addressee: "cluster", Text: "audit prod"}, "waiting on 1 delegated task")
 	r.childEnd("child-1", "prod is healthy", 0)
 	out := r.outcome()
@@ -429,5 +434,101 @@ func TestAOneTurnDeliveryWhoseProcessCantStartFailsTheTaskWithNoSteerRefusal(t *
 	}
 	if n := r.steerRefusals(); n != 0 {
 		t.Errorf("%d steer refusals, want none: the delivery is nobody's steer", n)
+	}
+}
+
+// The children report while the hand-off turn is still running: the delivery
+// is held for that turn's result, then starts the next process. The hand-off
+// process lingers on stdin, so only the adapter's close of it lets the next
+// process start.
+func TestAOneTurnDeliveryHeldThroughTheHandOffTurnStartsTheNextProcess(t *testing.T) {
+	r := startRespawnWait(t, "auditor-rw9", "task-rw-9", map[int]string{1: "handoff-linger"}, nil, nil)
+	waitFileFor(t, r.path("mid", 1), 20*time.Second)
+	if reply := askDelegate(t, r.sock, lib.DelegateRequest{Addressee: "cluster", Text: "audit prod"}); !reply.OK {
+		t.Fatalf("delegate reply = %+v", reply)
+	}
+	// The child reports before the hand-off turn ends.
+	r.childEnd("child-1", "prod is healthy", 0)
+	time.Sleep(childWaitPause)
+	if err := os.WriteFile(r.path("delegated", 1), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := r.outcome()
+	if out.err != nil || out.res.State != lib.StateCompleted {
+		t.Fatalf("run: state=%q err=%v", out.res.State, out.err)
+	}
+	if n := r.runs(); n != 2 {
+		t.Fatalf("runs = %d, want the hand-off's and the delivery's", n)
+	}
+	if p := r.read("prompt", 2); !strings.Contains(p, "> prod is healthy") {
+		t.Errorf("run 2's prompt %q isn't the delivery", p)
+	}
+	if res := r.result(); res != "answer 2" {
+		t.Errorf("result = %q, want the delivery turn's answer", res)
+	}
+}
+
+// A refusal of the delegation (nothing was minted) while no process is alive
+// ends the wait: the refusal is delivered on a fresh process, whose answer is
+// the deliverable.
+func TestARefusalWhileAOneTurnTaskWaitsIsDeliveredOnAFreshProcess(t *testing.T) {
+	r := startRespawnWait(t, "auditor-rw10", "task-rw-10", map[int]string{1: "handoff"}, nil, nil)
+	r.handOff(1, lib.DelegateRequest{Addressee: "cluster", Text: "audit prod"}, "waiting on 1 delegated task")
+	part, err := lib.DelegationRefusalPart(lib.DelegationRefusal{Text: "cluster isn't reachable from here"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendChildEnd(t, r.c, r.addressee, r.task, part)
+	out := r.outcome()
+	if out.err != nil || out.res.State != lib.StateCompleted {
+		t.Fatalf("run: state=%q err=%v", out.res.State, out.err)
+	}
+	if n := r.runs(); n != 2 {
+		t.Fatalf("runs = %d, want two", n)
+	}
+	if p := r.read("prompt", 2); !strings.Contains(p, "cluster isn't reachable from here") {
+		t.Errorf("run 2's prompt %q doesn't carry the refusal", p)
+	}
+}
+
+// A delegate call that reaches the socket while no process is alive (a
+// late one) is refused: the task is waiting on its children.
+func TestALateDelegateCallWhileAOneTurnTaskWaitsIsRefused(t *testing.T) {
+	r := startRespawnWait(t, "auditor-rw11", "task-rw-11", map[int]string{1: "handoff"}, nil, nil)
+	r.handOff(1, lib.DelegateRequest{Addressee: "cluster", Text: "audit prod"}, "waiting on 1 delegated task")
+	if reply := askDelegate(t, r.sock, lib.DelegateRequest{Addressee: "cluster", Text: "again"}); reply.OK {
+		t.Fatalf("a delegate call with no process alive was accepted: %+v", reply)
+	}
+	r.childEnd("child-1", "prod is healthy", 0)
+	if out := r.outcome(); out.err != nil || out.res.State != lib.StateCompleted {
+		t.Fatalf("run: state=%q err=%v", out.res.State, out.err)
+	}
+	if n := r.runs(); n != 2 {
+		t.Errorf("runs = %d, want two", n)
+	}
+}
+
+// A hand-off process that exits cleanly without its turn's result doesn't
+// leave the task waiting on its children: it ends failed at once, as a
+// process that stops before answering ends any task.
+func TestAOneTurnHandOffThatExitsWithNoResultEndsTheTaskAtOnce(t *testing.T) {
+	r := startRespawnWait(t, "auditor-rw12", "task-rw-12", map[int]string{1: "handoff-noresult"}, nil, nil)
+	waitFileFor(t, r.path("mid", 1), 20*time.Second)
+	if reply := askDelegate(t, r.sock, lib.DelegateRequest{Addressee: "cluster", Text: "audit prod"}); !reply.OK {
+		t.Fatalf("delegate reply = %+v", reply)
+	}
+	if err := os.WriteFile(r.path("delegated", 1), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	out := r.outcome()
+	if out.res.State != lib.StateFailed {
+		t.Fatalf("run: state=%q err=%v, want failed", out.res.State, out.err)
+	}
+	if took := time.Since(start); took > 15*time.Second {
+		t.Errorf("the task ended %s after its hand-off process stopped with no result; it waited on its children", took)
+	}
+	if n := r.runs(); n != 1 {
+		t.Errorf("runs = %d, want only the hand-off's", n)
 	}
 }
