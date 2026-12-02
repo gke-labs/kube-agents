@@ -2077,10 +2077,12 @@ func TestEveryA2AContainerLandsInAWorkingDirectoryItsUserCanUse(t *testing.T) {
 		// HOME, so it has to be writable, which leaves the emptyDir.
 		{render: "provision", builder: "buildA2AProvisionJob", container: "provision", spec: job.Spec.Template.Spec,
 			imageWorkDir: "/root", usable: []string{a2aProvisionWritablePath}, wantWritable: true},
-		// The same nats-box pod as provision (a2aBusJobPodSpec).
+		// The operator image (k8s-operator/Dockerfile): distroless static
+		// nonroot with WORKDIR /, which is 0755, and the compact writes
+		// nothing, so traversable is enough.
 		{render: "kv-compact", builder: "buildA2ASessionStateCompactJob", container: a2aKVCompactContainerName,
 			spec:         buildA2ASessionStateCompactJob(agent, time.Time{}).Spec.Template.Spec,
-			imageWorkDir: "/root", usable: []string{a2aProvisionWritablePath}, wantWritable: true},
+			imageWorkDir: "/", traversable: true},
 		// distroless static nonroot -- WORKDIR /home/nonroot, drwx------
 		// owned by 65532, and the pod runs as 1000. Latent rather than broken
 		// because the gateway binary never stats ".". It writes nothing, so

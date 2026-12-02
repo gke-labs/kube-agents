@@ -27,9 +27,6 @@ import (
 // principal. Why the bucket needs it, and what the principal may do, is
 // kvCompactIdentity's.
 const (
-	// a2aKVCompactInboxPrefix is the inbox the CLI is told to use, the one
-	// the principal's subscribe grant covers.
-	a2aKVCompactInboxPrefix = "_INBOX." + a2aKVCompactUser
 	// a2aKVCompactComponent is the a2aComponentLabel value the compact Jobs,
 	// their pods and their ServiceAccount carry, and the selector the
 	// reconcile lists the Jobs by. Not "provision": the provision Job's sweep
@@ -123,15 +120,54 @@ func a2aKVCompactResources() corev1.ResourceRequirements {
 	return resources
 }
 
-// a2aKVCompactScript runs the compact as the kv-compact principal, at the
-// library's default threshold, which keeps a marker younger than thirty
-// minutes, so a key deleted a moment ago still reads as deleted to a watcher
-// that has not caught up.
-func a2aKVCompactScript(agent *agentv1alpha1.PlatformAgent) string {
-	return `set -eu
-BUS_TOKEN="$(cat ` + a2aBusTokenPath + `/` + a2aBusTokenFile + `)"
-exec ` + a2aBusCLICommand(agent, a2aKVCompactInboxPrefix) + ` kv compact ` + a2aSessionStateBucket + ` -f
-`
+// a2aKVCompactCommand runs the operator binary's kv-compact (cmd/main.go,
+// internal/kvcompact) as the kv-compact principal over TLS, at the default
+// threshold, which keeps a marker younger than thirty minutes, so a key
+// deleted a moment ago still reads as deleted to a watcher that has not
+// caught up. Each marker is purged up to its own sequence, so a key the
+// gateway writes again while the compact runs keeps its new value.
+func a2aKVCompactCommand(agent *agentv1alpha1.PlatformAgent) []string {
+	return []string{busMigrationBinary, "kv-compact",
+		"--server", a2aNATSTLSScheme + a2aNATSAddress(agent),
+		"--ca-file", a2aNATSCAFile(),
+		"--user", a2aKVCompactUser,
+		"--token-file", a2aBusTokenPath + "/" + a2aBusTokenFile,
+		"--bucket", a2aSessionStateBucket,
+	}
+}
+
+// a2aKVCompactImage is the image the compact runs: the operator's own
+// (OPERATOR_IMAGE), as the bus migration's pods do (busMigrationImage). ""
+// when the manager was deployed without it, and then no compact Job is made.
+func a2aKVCompactImage() string {
+	return busMigrationImage()
+}
+
+// a2aKVCompactPodSpec is the compact's pod: its own ServiceAccount holding no
+// RBAC, with the API token not mounted; the projected bus token and the bus
+// CA as its only volumes; non-root on a read-only root.
+func a2aKVCompactPodSpec(agent *agentv1alpha1.PlatformAgent) corev1.PodSpec {
+	return corev1.PodSpec{
+		ImagePullSecrets:             resolveImagePullSecrets(agent.Spec.Deployment),
+		RestartPolicy:                corev1.RestartPolicyNever,
+		ServiceAccountName:           a2aKVCompactServiceAccountName(agent),
+		AutomountServiceAccountToken: ptr.To(false),
+		SecurityContext: &corev1.PodSecurityContext{
+			SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+			RunAsNonRoot:   ptr.To(true),
+			RunAsUser:      ptr.To(int64(65532)),
+		},
+		Volumes: []corev1.Volume{a2aBusTokenVolumeSource(), a2aNATSCABundleVolume(agent)},
+		Containers: []corev1.Container{{
+			Name:            a2aKVCompactContainerName,
+			Image:           a2aKVCompactImage(),
+			Command:         a2aKVCompactCommand(agent),
+			SecurityContext: hardenedSecurityContext(),
+			Resources:       a2aKVCompactResources(),
+			Env:             []corev1.EnvVar{{Name: "GOMEMLIMIT", Value: a2aKVCompactGoMemLimit}},
+			VolumeMounts:    []corev1.VolumeMount{a2aBusTokenVolumeMount(), a2aNATSCABundleMount()},
+		}},
+	}
 }
 
 // a2aKVCompactJobName is the hour's Job name, fitted to a DNS-1123 label (the
@@ -149,10 +185,10 @@ func a2aKVCompactJobName(agent *agentv1alpha1.PlatformAgent, now time.Time) stri
 	return prefix + suffix
 }
 
-// buildA2ASessionStateCompactJob is the hour's compact run: the operator's
-// nats-box pod (a2aBusJobPodSpec) as the kv-compact principal, running `nats
-// kv compact session-state -f`, with no retry, a bounded deadline, and a TTL
-// that takes it away an hour after it finishes. The caller sets the
+// buildA2ASessionStateCompactJob is the hour's compact run: the operator
+// binary's kv-compact (a2aKVCompactPodSpec) as the kv-compact principal, with
+// no retry, a bounded deadline, and a TTL that takes it away an hour after it
+// finishes. The caller sets the
 // controller reference.
 func buildA2ASessionStateCompactJob(agent *agentv1alpha1.PlatformAgent, now time.Time) *batchv1.Job {
 	return &batchv1.Job{
@@ -168,20 +204,18 @@ func buildA2ASessionStateCompactJob(agent *agentv1alpha1.PlatformAgent, now time
 			TTLSecondsAfterFinished: ptr.To(int32(a2aKVCompactTTLSeconds)),
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: a2aLabels(agent, a2aKVCompactComponent)},
-				Spec: a2aBusJobPodSpec(agent, a2aKVCompactContainerName, a2aKVCompactServiceAccountName(agent),
-					a2aKVCompactResources(), a2aKVCompactScript(agent),
-					corev1.EnvVar{Name: "GOMEMLIMIT", Value: a2aKVCompactGoMemLimit}),
+				Spec:       a2aKVCompactPodSpec(agent),
 			},
 		},
 	}
 }
 
 // a2aKVCompactWanted reports whether this pass may start the compact: the
-// current provision Job completed (provisioned), so the bucket exists, and no
+// current provision Job completed (provisioned), so the bucket exists; no
 // bus migration holds provisioning, since a migration takes the streams
-// apart underneath.
+// apart underneath; and the manager knows its own image to run it on.
 func a2aKVCompactWanted(agent *agentv1alpha1.PlatformAgent, provisioned bool) bool {
-	return provisioned && !busMigrationHoldsProvision(agent)
+	return provisioned && !busMigrationHoldsProvision(agent) && a2aKVCompactImage() != ""
 }
 
 // a2aJobFinished reports whether job has a true Complete or Failed

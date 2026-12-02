@@ -1,14 +1,19 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/kvcompact"
 )
 
 // a2aKVCompactStandInPW is the password of the static stand-in for the
@@ -117,28 +122,42 @@ func TestKVCompactCompactsSessionStateOnARealServer(t *testing.T) {
 	}
 
 	// kv-compact, as the Job connects: its own inbox prefix, the legacy
-	// JetStream context natscli v0.1.5 builds its KV on.
+	// JetStream context kvcompact builds on.
 	compact, _ := a2aConnectAs(t, s.ClientURL(), a2aKVCompactUser, a2aKVCompactStandInPW)
 	legacy, err := compact.JetStream(nats.Context(ctx))
 	if err != nil {
 		t.Fatal(err)
 	}
-	kv, err := legacy.KeyValue(a2aSessionStateBucket)
-	if err != nil {
+	if _, err := legacy.KeyValue(a2aSessionStateBucket); err != nil {
 		t.Fatalf("kv-compact binds session-state (STREAM.INFO): %v\nserver log: %q", err, log.publishViolations(a2aKVCompactUser))
 	}
 
-	// The default threshold, as `nats kv compact` runs it.
-	if err := kv.PurgeDeletes(nats.Context(ctx)); err != nil {
-		t.Fatalf("kv-compact PurgeDeletes at the default threshold: %v\nserver log: %q", err, log.publishViolations(a2aKVCompactUser))
+	// The default threshold, as the Job runs it.
+	if _, _, err := kvcompact.Compact(ctx, legacy, a2aSessionStateBucket, kvcompact.DefaultOlderThan, time.Now()); err != nil {
+		t.Fatalf("kv-compact at the default threshold: %v\nserver log: %q", err, log.publishViolations(a2aKVCompactUser))
 	}
 	if got, want := msgs(), uint64(len(live)+markers); got != want {
 		t.Errorf("after a default-threshold compact session-state holds %d messages, want %d: markers younger than thirty minutes are kept", got, want)
 	}
 
-	// Every marker, whatever its age.
-	if err := kv.PurgeDeletes(nats.Context(ctx), nats.DeleteMarkersOlderThan(-1)); err != nil {
-		t.Fatalf("kv-compact PurgeDeletes of every marker: %v\nserver log: %q", err, log.publishViolations(a2aKVCompactUser))
+	// Every marker, whatever its age, through the subcommand the Job runs:
+	// its own flags, connection and inbox prefix. The stand-in's password
+	// stands in for the projected bus token.
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(a2aKVCompactStandInPW+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tlsDir, _ := a2aTestTLSMaterial(t)
+	caFile := filepath.Join(tlsDir, a2aNATSTLSCAKey)
+	// The server's certificate names a2aTestServerName, so dial it by that.
+	url := strings.Replace(s.ClientURL(), "127.0.0.1", a2aTestServerName, 1)
+	var out, errOut bytes.Buffer
+	if code := kvcompact.Main(ctx, []string{"--server", url, "--ca-file", caFile, "--user", a2aKVCompactUser, "--token-file", tokenFile,
+		"--bucket", a2aSessionStateBucket, "--older-than", "-1ns"}, &out, &errOut); code != 0 {
+		t.Fatalf("kv-compact exited %d: %s\nserver log: %q", code, errOut.String(), log.publishViolations(a2aKVCompactUser))
+	}
+	if want := fmt.Sprintf("purged %d of %d markers", markers, markers); !strings.Contains(out.String(), want) {
+		t.Errorf("kv-compact said %q, want %q", out.String(), want)
 	}
 	if got, want := msgs(), uint64(len(live)); got != want {
 		t.Errorf("after compacting every marker session-state holds %d messages, want %d (the live keys alone)", got, want)
@@ -193,5 +212,83 @@ func TestKVCompactCompactsSessionStateOnARealServer(t *testing.T) {
 			continue
 		}
 		t.Logf("%s %-64s refused (server: Publish Violation)", c.user, c.subj)
+	}
+}
+
+// TestKVCompactKeepsAKeyRecreatedDuringThePurge is the race a reviewer
+// found: the compact lists the markers, the gateway writes a key whose marker
+// was listed, and the purge runs. A purge bounded by each marker's own
+// sequence removes the marker and keeps the new value; an unbounded per-key
+// purge (keep 0, no sequence) took the live value with it.
+func TestKVCompactKeepsAKeyRecreatedDuringThePurge(t *testing.T) {
+	creds := a2aFullCreds("a", "1")
+	conf := a2aWithKVCompactStandIn(t, a2aWithProvisionStandIn(t, string(buildA2ANATSConfigSecret(a2aTestAgent(), creds, a2aTestCalloutKeys(t), nil).Data["nats.conf"])))
+	s, log := a2aStartRenderedServer(t, conf)
+	a2aProvisionLikeTheScript(t, s.ClientURL(), string(creds.Data["seed-password"]))
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	_, gwJS := a2aConnectAs(t, s.ClientURL(), "gateway", string(creds.Data["gateway-password"]))
+	gwKV, err := gwJS.KeyValue(ctx, a2aSessionStateBucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const returning = "sessions.returning-thread"
+	for _, key := range []string{returning, "tasks.done-a", "tasks.done-b"} {
+		if _, err := gwKV.Put(ctx, key, []byte("first")); err != nil {
+			t.Fatal(err)
+		}
+		if err := gwKV.Delete(ctx, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	compact, _ := a2aConnectAs(t, s.ClientURL(), a2aKVCompactUser, a2aKVCompactStandInPW)
+	js, err := compact.JetStream(nats.Context(ctx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv, err := js.KeyValue(a2aSessionStateBucket)
+	if err != nil {
+		t.Fatalf("kv-compact binds session-state: %v", err)
+	}
+	markers, err := kvcompact.List(ctx, kv, kvcompact.Every, time.Now())
+	if err != nil {
+		t.Fatalf("listing the markers: %v\nserver log: %q", err, log.publishViolations(a2aKVCompactUser))
+	}
+	if len(markers) != 3 {
+		t.Fatalf("listed %d markers, want 3: %+v", len(markers), markers)
+	}
+
+	// The conversation comes back between the listing and the purge.
+	if _, err := gwKV.Put(ctx, returning, []byte("second")); err != nil {
+		t.Fatal(err)
+	}
+
+	purged, err := kvcompact.Purge(ctx, js, a2aSessionStateBucket, markers)
+	if err != nil {
+		t.Fatalf("purging: %v\nserver log: %q", err, log.publishViolations(a2aKVCompactUser))
+	}
+	if purged != 3 {
+		t.Errorf("purged %d markers, want 3", purged)
+	}
+	entry, err := gwKV.Get(ctx, returning)
+	if err != nil || string(entry.Value()) != "second" {
+		t.Fatalf("the key re-created after the listing reads %v (%v), want its new value: the purge took a live write", entry, err)
+	}
+	for _, key := range []string{"tasks.done-a", "tasks.done-b"} {
+		if _, err := gwKV.Get(ctx, key); err != jetstream.ErrKeyNotFound {
+			t.Errorf("%s after the purge: %v, want not found", key, err)
+		}
+	}
+	info, err := gwJS.Stream(ctx, a2aKVStreamPrefix+a2aSessionStateBucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.CachedInfo().State.Msgs; got != 1 {
+		t.Errorf("session-state holds %d messages after the purge, want 1 (the re-created key alone)", got)
+	}
+	if v := log.publishViolations(a2aKVCompactUser); len(v) != 0 {
+		t.Errorf("kv-compact tripped publish violations:\n%s", strings.Join(v, "\n"))
 	}
 }

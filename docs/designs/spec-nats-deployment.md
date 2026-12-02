@@ -346,23 +346,26 @@ Seven KV buckets ride the same JetStream deployment:
   every delete leaves a delete marker that stays until something purges it. With
   `discard: new` a bucket full of markers refuses every write, and the bus's nats 2.10 has
   no marker TTL. What keeps it bounded is an hourly Job the operator creates for itself
-  (no CronJob): `nats kv compact session-state -f` as its own callout principal,
-  `kv-compact`, which purges each deleted key's subject and keeps a marker younger than 30
-  minutes, so a watcher that has not caught up still sees the delete. `kv-compact` holds
+  (no CronJob): the operator binary's `kv-compact` (on the operator image, as the bus
+  migration's pods are) as its own callout principal, `kv-compact`. It lists each key's
+  last message, headers only, and purges each marker older than 30 minutes up to the
+  marker's own sequence, so a marker younger than that stays for a watcher that hasn't
+  caught up, and a key the gateway writes again while the compact runs keeps its new value
+  (a purge of the whole key, as `nats kv compact` does, took that value too). `kv-compact` holds
   `STREAM.INFO`, a consumer create filtered to the whole bucket, consumer delete, flow
   control and `STREAM.PURGE` on `KV_session-state`, and nothing on any other stream, no
   topic and no account-level request. Neither `provision` nor the gateway holds a purge
-  anywhere. What its grants can't take away: it reads every value in the bucket, the
-  bounded copy of a task's ask included, because the compact's watch delivers values as
-  well as markers into its inbox; the purge's subject filter and keep count are body
+  anywhere. What its grants can't take away: it could read every value in the bucket, the
+  bounded copy of a task's ask included, since its consumer create can't be held to
+  headers only (the compact asks for headers only and reads no value); the purge's subject filter and keep count are body
   fields, so it could purge the whole bucket, live keys included, not just markers; its
   consumer delete takes any consumer name on `KV_session-state`, the gateway's own watchers
   there included (they end, and the gateway makes them again); and its consumer create
   carries the deliver-subject residue below. A run that fails is one
   failed Job an hour: no retry, a five-minute deadline, removed an hour after it finishes.
   The first run after an upgrade can be one: a completed provision Job doesn't show the
-  callouts serve a map with `kv-compact` in it yet. The compact holds every marker in
-  memory before it purges, about 233 bytes each, so its pod has its own 768Mi memory limit
+  callouts serve a map with `kv-compact` in it yet. The compact holds every listed
+  marker's key and sequence in memory before it purges, so its pod has its own 768Mi memory limit
   and a `GOMEMLIMIT` of 640MiB, so the Go runtime collects before the limit rather than
   letting its heap reach twice the live set; in a bucket near full, a run purges until its
   deadline and the next hour's carries on. No compact starts while a bus migration holds

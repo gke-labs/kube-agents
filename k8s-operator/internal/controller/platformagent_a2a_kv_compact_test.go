@@ -25,7 +25,11 @@ import (
 // and the requeue to the next one are known.
 var kvCompactTestHour = time.Date(2026, 12, 1, 14, 20, 0, 0, time.UTC)
 
+// kvCompactTestOperatorImage is OPERATOR_IMAGE in the compact's tests.
+const kvCompactTestOperatorImage = "example.test/kube-agents/k8s-operator:v9"
+
 func TestBuildA2ASessionStateCompactJob(t *testing.T) {
+	t.Setenv(operatorImageEnvVar, kvCompactTestOperatorImage)
 	agent := a2aTestAgent()
 	job := buildA2ASessionStateCompactJob(agent, kvCompactTestHour)
 
@@ -73,48 +77,62 @@ func TestBuildA2ASessionStateCompactJob(t *testing.T) {
 	if pod.AutomountServiceAccountToken == nil || *pod.AutomountServiceAccountToken {
 		t.Error("the API token is automounted; the pod's only credential is the projected bus token")
 	}
-	if len(pod.Containers) != 1 {
-		t.Fatalf("%d containers", len(pod.Containers))
+	if len(pod.Containers) != 1 || len(pod.InitContainers) != 0 {
+		t.Fatalf("%d containers, %d init containers; want the compact alone", len(pod.Containers), len(pod.InitContainers))
 	}
 	c := pod.Containers[0]
-	if c.Image != a2aProvisionImage() {
-		t.Errorf("image %q, want %q", c.Image, a2aProvisionImage())
+	// The operator's own image and binary (cmd/main.go's kv-compact), so
+	// the compact is the Go code the real-server tests drive.
+	if c.Image != kvCompactTestOperatorImage {
+		t.Errorf("image %q, want the operator's %q", c.Image, kvCompactTestOperatorImage)
 	}
-	script := strings.Join(c.Command, " ")
-	for _, want := range []string{
-		"kv compact session-state -f",
-		"--inbox-prefix=_INBOX.kv-compact ",
-		"--user ${BUS_USER} --password ${BUS_TOKEN}",
-		"--tlsca " + a2aNATSCAFile(),
-		a2aBusTokenPath + "/" + a2aBusTokenFile,
-	} {
-		if !strings.Contains(script, want) {
-			t.Errorf("command lacks %q:\n%s", want, script)
+	wantCmd := []string{busMigrationBinary, "kv-compact",
+		"--server", a2aNATSTLSScheme + a2aNATSAddress(agent),
+		"--ca-file", a2aNATSCAFile(),
+		"--user", a2aKVCompactUser,
+		"--token-file", a2aBusTokenPath + "/" + a2aBusTokenFile,
+		"--bucket", a2aSessionStateBucket,
+	}
+	if !reflect.DeepEqual(c.Command, wantCmd) || len(c.Args) != 0 {
+		t.Errorf("command %q args %q, want %q", c.Command, c.Args, wantCmd)
+	}
+	// The pod's posture: its own ServiceAccount (above) with no API token,
+	// no RBAC, the bus token and CA as its only volumes, non-root on a
+	// read-only root.
+	wantVolumes := []corev1.Volume{a2aBusTokenVolumeSource(), a2aNATSCABundleVolume(agent)}
+	if !reflect.DeepEqual(pod.Volumes, wantVolumes) {
+		t.Errorf("volumes %+v, want the bus token and the CA bundle alone", pod.Volumes)
+	}
+	wantMounts := []corev1.VolumeMount{a2aBusTokenVolumeMount(), a2aNATSCABundleMount()}
+	if !reflect.DeepEqual(c.VolumeMounts, wantMounts) {
+		t.Errorf("mounts %+v, want the bus token and the CA bundle alone", c.VolumeMounts)
+	}
+	for _, m := range c.VolumeMounts {
+		if !m.ReadOnly {
+			t.Errorf("mount %s is writable", m.Name)
 		}
 	}
-	// A soft heap limit under the container's, so the runtime collects before
-	// the compact's marker set, held whole until the first purge, gets killed.
-	var goMem string
-	for _, e := range c.Env {
-		if e.Name == "GOMEMLIMIT" {
-			goMem = e.Value
-		}
+	if !reflect.DeepEqual(c.SecurityContext, hardenedSecurityContext()) || c.SecurityContext.ReadOnlyRootFilesystem == nil || !*c.SecurityContext.ReadOnlyRootFilesystem {
+		t.Errorf("container securityContext %+v, want the hardened one with a read-only root", c.SecurityContext)
 	}
-	if goMem == "" {
-		t.Error("no GOMEMLIMIT: the Go heap can reach twice the live set before a collection and be killed under the limit")
-	} else if soft, hard := resource.MustParse(strings.TrimSuffix(goMem, "B")), c.Resources.Limits[corev1.ResourceMemory]; soft.Cmp(hard) >= 0 {
-		t.Errorf("GOMEMLIMIT %s is not below the memory limit %s", goMem, hard.String())
+	if psc := pod.SecurityContext; psc == nil || psc.RunAsNonRoot == nil || !*psc.RunAsNonRoot || psc.SeccompProfile == nil || psc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Errorf("pod securityContext %+v, want non-root under RuntimeDefault seccomp", pod.SecurityContext)
 	}
-	// The provision Job's pod in everything but the identity, the command,
-	// the replica count the script reads, and memory.
+	if !reflect.DeepEqual(pod.ImagePullSecrets, resolveImagePullSecrets(agent.Spec.Deployment)) {
+		t.Errorf("imagePullSecrets %v, want the install's", pod.ImagePullSecrets)
+	}
+	// A soft heap limit under the container's, so the runtime collects
+	// before a large bucket's marker list gets the pod killed. No other env:
+	// the compact takes everything else as flags.
+	if len(c.Env) != 1 || c.Env[0].Name != "GOMEMLIMIT" || c.Env[0].ValueFrom != nil {
+		t.Fatalf("env %+v, want GOMEMLIMIT alone", c.Env)
+	}
+	if soft, hard := resource.MustParse(strings.TrimSuffix(c.Env[0].Value, "B")), c.Resources.Limits[corev1.ResourceMemory]; soft.Cmp(hard) >= 0 {
+		t.Errorf("GOMEMLIMIT %s is not below the memory limit %s", c.Env[0].Value, hard.String())
+	}
+	// Memory for a full bucket's markers (a2aKVCompactMemoryLimit); CPU
+	// and the provision Job's own memory as they were.
 	pc := provision.Containers[0]
-	if !reflect.DeepEqual(pod.Volumes, provision.Volumes) || !reflect.DeepEqual(c.VolumeMounts, pc.VolumeMounts) ||
-		!reflect.DeepEqual(c.SecurityContext, pc.SecurityContext) ||
-		!reflect.DeepEqual(pod.SecurityContext, provision.SecurityContext) {
-		t.Error("the compact pod's volumes, mounts or security contexts differ from the provision Job's")
-	}
-	// Memory for a full bucket's markers (a2aKVCompactMemoryLimit), and the
-	// provision Job's own limit left where it was.
 	if got := c.Resources.Limits[corev1.ResourceMemory]; got.Cmp(resource.MustParse("768Mi")) != 0 {
 		t.Errorf("memory limit %s, want 768Mi", got.String())
 	}
@@ -123,15 +141,6 @@ func TestBuildA2ASessionStateCompactJob(t *testing.T) {
 	}
 	if c.Resources.Limits[corev1.ResourceCPU] != pc.Resources.Limits[corev1.ResourceCPU] {
 		t.Error("the compact's CPU limit differs from the provision Job's")
-	}
-	var busUser string
-	for _, e := range c.Env {
-		if e.Name == "BUS_USER" {
-			busUser = e.Value
-		}
-	}
-	if want := a2aServiceAccountName(agent.Namespace, a2aKVCompactServiceAccountName(agent)); busUser != want {
-		t.Errorf("BUS_USER %q, want %q", busUser, want)
 	}
 }
 
@@ -325,6 +334,7 @@ func TestAFailedCompactDoesNotStopTheNextHour(t *testing.T) {
 // compact's requeue (fifteen seconds) is below every other requeue the pass
 // can take, and the result is decisive about it.
 func TestTheReconcileCreatesTheCompactOnlyOnAProvisionedBus(t *testing.T) {
+	t.Setenv(operatorImageEnvVar, kvCompactTestOperatorImage)
 	standAt := time.Date(2026, 12, 1, 14, 59, 50, 0, time.UTC)
 	restore := a2aKVCompactClock
 	a2aKVCompactClock = func() time.Time { return standAt }
@@ -365,6 +375,7 @@ func TestTheReconcileCreatesTheCompactOnlyOnAProvisionedBus(t *testing.T) {
 // are being taken apart underneath it. Asked of the hook's gate, with the
 // same agent before, during and after a run.
 func TestABusMigrationHoldSuppressesTheCompact(t *testing.T) {
+	t.Setenv(operatorImageEnvVar, kvCompactTestOperatorImage)
 	agent := a2aTestAgent()
 	if !a2aKVCompactWanted(agent, true) {
 		t.Fatal("a provisioned bus with no migration does not compact")
@@ -442,5 +453,19 @@ func TestForgettingAnAgentClearsItsCompactRecords(t *testing.T) {
 	}
 	if _, ok := r.a2aKVCompactForeignLogged.Load(otherKey); !ok {
 		t.Error("another agent's foreign-Job record was cleared")
+	}
+}
+
+// Without OPERATOR_IMAGE there is no image to run the compact on, so no Job
+// is wanted, however provisioned the bus.
+func TestTheCompactWaitsForTheOperatorImage(t *testing.T) {
+	agent := a2aTestAgent()
+	t.Setenv(operatorImageEnvVar, "")
+	if a2aKVCompactWanted(agent, true) {
+		t.Error("the compact is wanted with no operator image to run it on")
+	}
+	t.Setenv(operatorImageEnvVar, kvCompactTestOperatorImage)
+	if !a2aKVCompactWanted(agent, true) {
+		t.Error("the compact is not wanted on a provisioned bus with the operator image set")
 	}
 }
