@@ -259,7 +259,7 @@ Before a move across several releases:
 The release notes list pull request titles only. A `!` before the colon marks a breaking change.
 0.10.0 and 0.11.0 have no `!` changes. The table also lists changes with no `!` that turn on something new for an existing install.
 A row labelled `pending` is for a change that had not shipped in a release when the row was written; the row is relabelled with the release number after the release ships. Rows run newest first, with `pending` rows on top, so the top of the table is what the newest release changed.
-After an upgrade whose row says it rolls the A2A bus, check that every server rejoined it ([After an upgrade that rolls the bus](#after-an-upgrade-that-rolls-the-bus)).
+After an upgrade whose row says the A2A bus rolls or restarts, check that every server rejoined it ([After an upgrade that rolls the bus](#after-an-upgrade-that-rolls-the-bus)).
 
 <!-- For contributors: put a new `pending` row where its Change text sorts among the other `pending` rows,
 ignoring case, backticks and a `#<number>: ` prefix, not at the very top. Changes open at the same time then
@@ -511,38 +511,41 @@ The run also writes a machine-readable report to `/tmp/kube-agents-upgrade-repor
 
 ### After an upgrade that rolls the bus
 
-An upgrade that changes the A2A bus's pod template, such as its image or its rendered `nats.conf`,
-restarts a three-server bus one server at a time. Each server rejoins the JetStream meta group as
-it comes back. Rarely, a server stays outside the group after its restart. A server's pod reports
-`Ready` before it rejoins, and on a bus that has been provisioned the operator never restarts a
-server for this, so check each server's own view after an upgrade whose row says it rolls the bus:
+An upgrade that changes the A2A bus's pod template, such as its image, restarts a three-server bus
+one server at a time. Each server rejoins the JetStream meta group as it comes back. Rarely, a
+server stays outside the group after its restart. A server's pod reports `Ready` before it rejoins,
+and on a bus that has been provisioned the operator never restarts a server for this, so check the
+bus whenever an upgrade restarted its pods: an upgrade row says the bus rolls or restarts, or the
+pods' age shows it. Wait for the roll to finish first, then read each server's own view:
 
 ```bash
+kubectl rollout status statefulset/platform-agent-a2a-nats -n kubeagents-system
 for i in 0 1 2; do
-  kubectl exec platform-agent-a2a-nats-$i -n kubeagents-system -c nats -- \
+  echo "nats-$i: $(kubectl exec platform-agent-a2a-nats-$i -n kubeagents-system -c nats -- \
     wget -qO- http://127.0.0.1:8222/jsz |
-    jq -c '{leader: .meta_cluster.leader, current: [.meta_cluster.replicas[]? | {(.name): .current}]}'
+    jq -c '{leader: .meta_cluster.leader, current: [.meta_cluster.replicas[]? | {(.name): (.current and (.offline | not))}]}')"
 done
 ```
 
-All three servers name the same leader, and the leader's line lists the other two as `true`:
-the bus is whole. The PlatformAgent's `A2ABusMetaGroup` condition reports the same thing only
-on a pass that creates the bus's provisioning Job, so its absence doesn't show that every server
-rejoined ([`status`](/kube-agents/operator/platformagent-crd/#status)).
+All three servers name the same leader, and the leader's line lists the other two as `true`: the
+bus is whole. The PlatformAgent's `A2ABusMetaGroup` condition reports the same thing only on a pass
+that creates the bus's provisioning Job, so its absence doesn't show that every server rejoined
+([`status`](/kube-agents/operator/platformagent-crd/#status)).
 
-Act only when exactly one server is out: it names no leader or another leader, or the leader lists
-it as `false`, and the other two agree on the leader. If that same server is still out 10 minutes
-after its pod went `Ready`, delete its pod:
+A server is out when it names no leader or another leader, when the leader lists it as `false` or
+doesn't list it, or when its line printed nothing. Act only when exactly one server is out and the
+other two agree on the leader. If that server is still out 10 minutes after the roll finished,
+delete its pod, with `N` its number:
 
 ```bash
-kubectl delete pod platform-agent-a2a-nats-2 -n kubeagents-system
+kubectl delete pod platform-agent-a2a-nats-N -n kubeagents-system
 ```
 
-The StatefulSet recreates it on the same volume. Run the check again once the pod is `Ready`: its
-`Ready` alone doesn't mean it rejoined. Delete it once only. If it is still out, or more than one
-server is out, or the servers don't agree on a leader, leave the pods as they are: deleting more
-servers takes the streams' other copies away. Open an issue with each server's `/jsz` output. A
-one-server bus has no meta group and needs no check.
+The StatefulSet recreates it on the same volume. Its `Ready` alone doesn't mean it rejoined, so run
+the check again a minute or two after the pod is `Ready`. Delete it once only. If it is still out,
+or more than one server is out, or the servers don't agree on a leader, leave the pods as they are:
+deleting more servers takes the streams' other copies away. Open an issue with each server's `/jsz`
+output. A one-server bus has no meta group and needs no check.
 
 ### Slack
 
