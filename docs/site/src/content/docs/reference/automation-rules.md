@@ -97,7 +97,7 @@ environments:
     branches: [main]
 ```
 
-Every changed file in the pull request must match at least one glob in `paths` (and target a branch in `branches` when set). If zero or multiple declared environments match, evaluation fails closed.
+Every changed file in the pull request must match at least one glob in `paths` (and target a branch in `branches` when set). If zero or multiple declared environments match, evaluation fails closed. Before granting `max_risk` auto-merge, the broker checks every in-scope cluster's GitOps reconcilers (Argo CD `Application`, Flux `Kustomization`, Config Sync `RootSync` and `RepoSync`). Auto-merge is refused if any reconciler outside the resolved cluster or environment syncs a changed path, targets an external cluster, or cannot be read.
 
 ## How a fix is decided
 
@@ -168,8 +168,9 @@ the broker also runs deterministic git risk classification (`proposal-risk-label
 3. The broker checks `KUBEAGENTS_AUTOMERGE_MAX_RISK` (`low` or `medium`) and `.kube-agents/automation.yaml`
    on the base branch for a matching `max_risk` rule in the verified cluster environment. It also requires
    `disruptiveness: non_disruptive`, `revertability: easy`, `supported: true`, `effective_changes: true`,
-   `stale_base: false`, and no `active` or `proposed` Decision Memory `warn`/`block` finding (or
-   guard-check error) on the changed files. When all hold, it records a green
+   and `stale_base: false`. No GitOps reconciler outside the resolved cluster or environment may sync
+   the changed paths, and no `active` or `proposed` Decision Memory `warn`/`block` finding (or
+   guard-check error) may match the changed files. When all hold, it records a green
    `kube-agents/auto-merge` commit status on the head SHA (`on`) and applies
    `kube-agents:would-auto-merge` (`practice`) or `kube-agents:auto-merge` (`on`, when the autonomy
    dial allows auto-merge).
