@@ -105,7 +105,7 @@ the cell names no other file.
 | Methods                | 5: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`. Each other method is refused                                                                                                                                   | `RELAYED_METHODS`                                                                                                                                              |
 | Credential             | The broker's Google token as `Authorization: Bearer`, and the header `X-Goog-User-Project`. Both go to each server of the table                                                                                                                  | `GoogleApiRelay`, `MCP_RELAY_USER_PROJECT`                                                                                                                     |
 | Headers                | The broker sends `Accept: application/json`. It drops each caller header but two that pass with a shape check: `User-Agent` and `MCP-Protocol-Version`. `Mcp-Session-Id` is dropped                                                              | `API_RELAY_ACCEPT`, the comment "The remote MCP relay"                                                                                                         |
-| Bounds                 | Connect 10 s, deadline 120 s, reply 8 MiB, port 443, no redirect. A reply whose content type is not JSON is refused; the body is parsed only for `tools/list`. A 401 starts no sign-in                                                           | `API_RELAY_CONNECT_TIMEOUT_S`, `API_RELAY_DEADLINE_S`, `API_RELAY_MAX_RESPONSE_BYTES`, `API_RELAY_UPSTREAM_PORT`, `UPSTREAM_NOT_JSON`, `UPSTREAM_UNAUTHORIZED` |
+| Bounds                 | Connect 10 s, deadline 120 s, reply 8 MiB, port 443, no redirect. A reply whose content type is not JSON is refused; the body is parsed for `tools/list`, and for a `profile` caller to redact it. A 401 starts no sign-in                       | `API_RELAY_CONNECT_TIMEOUT_S`, `API_RELAY_DEADLINE_S`, `API_RELAY_MAX_RESPONSE_BYTES`, `API_RELAY_UPSTREAM_PORT`, `UPSTREAM_NOT_JSON`, `UPSTREAM_UNAUTHORIZED` |
 | Connection             | A direct TLS connection for each call. The relay reads no proxy variable, also when `spec.proxy` sets them on the broker. Its TLS context trusts the CA bundle of `spec.proxy.caBundleRef` when that is set                                      | `GoogleApiRelay.connection`                                                                                                                                    |
 | Callers                | 2 of the 11 caller roles: `chat` (the token of the Hermes container) and `profile` (an AgentProfile worker). Session pods and the sandbox are not admitted                                                                                       | `CALLER_ROLES`, `ROUTE_ROLES`                                                                                                                                  |
 | The `profile` role     | Needs a task credential. Gets only `developer_knowledge` with two tools; this set is also "Widened only by pull request". `gke` stays out: the relay has no check of the task's target                                                           | `PROFILE_SERVER_TOOLS`, `mcp_relay_decision`                                                                                                                   |
@@ -550,10 +550,11 @@ the image needs no new package.
 
 - The proxy setting and the CA bundle (points 1 and 2 of #7242) are not work of this design.
   `spec.proxy` and `spec.proxy.caBundleRef` are on `main` since 2026-12-01 (#7683 and #7728) for
-  the broker, the A2A gateway, the Teams inbound receiver and LiteLLM; the agent container gets
-  none, and #7242 stays open. The bundle is the CA of a proxy that opens TLS, and it needs
-  `httpsProxy`. Row 21 uses what they give to the broker. The proxy variables for the A2A gateway
-  were #6227, which [#7386](https://github.com/gke-labs/kube-agents/pull/7386) closed.
+  the broker, the A2A gateway, the Teams inbound receiver and LiteLLM, and since 2026-12-02 for
+  kube-proxy (#7833); the agent container gets none, and #7242 stays open. The bundle is the CA
+  of a proxy that opens TLS, and it needs `httpsProxy`. Row 21 uses what they give to the
+  broker. The proxy variables for the A2A gateway were #6227, which
+  [#7386](https://github.com/gke-labs/kube-agents/pull/7386) closed.
 - Write tools and the approval path (#1724).
 - The `chat` role as a caller of an external server is not in the first release: it is step 7 of the
   order of the work, after the `chat` row (row 15). Rows 16, 22 and 28 state now what that step
@@ -621,8 +622,10 @@ The admin-set form is not a step of this work: it is a follow-up design after #1
 ## Checked, and not checked
 
 Checked in the code on `main` at `a6b4bcbe7`: each line of [What exists today](#what-exists-today)
-but the line on the core-agent harness, and each name in a "Where" cell but the names of rows 18
-and 28 (next paragraph); the counts (2 servers, 15 and 3 read tools, 5 methods, 11 caller
+but the line on the core-agent harness, the sentence on the CA bundle, the sentence on the relay
+in the paragraph "Redaction" and the body parse for a `profile` caller (later paragraphs), and
+each name in a "Where" cell but the names of rows 18 and 28 (next paragraph); the counts (2
+servers, 15 and 3 read tools, 5 methods, 11 caller
 roles, 2 roles on the relay); that the relay reads no proxy variable; that the persona format
 refuses `url:`; that the overlay of one Hermes profile merges a mapping key; that a scheduled job
 with no `enabled_toolsets` list gets the toolsets of its profile; that the Pub/Sub relay of the
@@ -643,6 +646,10 @@ record and not in a credential.
 Checked on `main` at `a3eb4e57b` on 2026-11-30: `REDACTED_OUTPUT_ROLES`; that `_handle_mcp_relay`
 passes each reply of a server that it forwards through `redact_reply_body`; that the relay admits a
 caller with no role (`_role_permits`).
+
+Checked on `main` at `0575b61f0` on 2026-12-02: that `redact_reply_body` parses the body of a reply
+only for a role of `REDACTED_OUTPUT_ROLES`, which is the `profile` role on the relay; that #7833
+merged on that day and gives the proxy setting and the CA bundle to kube-proxy.
 
 Checked in the documents on `main` at `ed5b32e4e` on 2026-11-30, and not in the code
 (`spec-chatops-gateway.md`, the site pages `concepts/chatops.md` and `operator/agentprofile-crd.md`,
