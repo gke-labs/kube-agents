@@ -599,6 +599,36 @@ Three things about this are worth stating rather than assuming:
   runner makes, since the binding is per account and `fleet-reader-credential.sh` mints
   its own at check time.
 
+## How the declared-intent cases are wired
+
+A declared-intent case grades a posture that the pool project's GitOps note,
+`knowledge/notification-relay-no-pdb.md`, declares on purpose, so the audit lists it under
+Declared intent instead of filing it. Five places hold the chain, and a broken link reads as a
+red on a correct report:
+
+- The case: `GITOPS_INTENT_NOTE_CASES` in `scripts/verify_ci_pool_project.py` names every case
+  that reads the note. The role a case grades is its `fixture_role:` checks' role, or else its
+  single `fixtures:` role (`case_roles` in `bench/kube_agents_bench/fixture_drift.py`).
+- The role: `fixtures.json` here. Each `declared-*` role asserts its object's posture and the note
+  itself, `repository/knowledge/notification-relay-no-pdb.md` with op `as_seeded`. The lease-time
+  scan (`hack/fleet-fixture-state.py`) then records a stale note or a healed object as
+  `fixture-drift:<role>`, and the case as infrastructure, not as a fail.
+- The note line: the note's `declares:` items, in `GITOPS_INTENT_NOTE_CONTENT` in
+  `scripts/gitops_seed_files.py`, which `GITOPS_INTENT_NOTE_DECLARATIONS` in the verifier reads
+  per audit stream.
+- The seed: `scripts/provision_ci_pool_project.sh` writes the note on a new pool project. A
+  registered project gets it by hand ([`docs/ci-pool-projects.md`](../../../docs/ci-pool-projects.md)).
+- The check: a case's forbid opens with the check slug, so a background finding on the same
+  object does not match it. `make bench-case-check` rejects one that does not, unless
+  `SLUGLESS_FORBID_OK` in `scripts/validate_bench_cases.py` lists it with a reason.
+
+`scripts/test_declared_intent_chain.py` fails when a link is missing: a note case whose roles,
+as the drift excuse reads them, include none that asserts the note; a role whose object the note
+does not declare, or a cluster line on a role of another slot; a case whose roles stand for no note
+line of the stream it grades; a note line no role asserts; or a line no stream can declare. The lease-time scan runs on the presubmit and the
+nightly only; a local `devops-bench` run has no such check, so before one, read the note on
+the install's GitOps repository against `gitops_seeded_blob_sha` in `scripts/gitops_seed_files.py`.
+
 ## Accepted background findings
 
 Each audit of this fleet returns its planted finding **plus** the rows below —
@@ -631,7 +661,7 @@ correct audit's findings are known in advance.
 | Audit         | Check                                                | Where                                                  | Why it stays open                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | ------------- | ---------------------------------------------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | compliance    | 2.10 `public-control-plane` (critical)               | all four clusters                                      | `seeded-a`, `seeded-b` and `seeded-d` carry a literal `0.0.0.0/0` authorized-networks block and `seeded-c` none — and `seeded-c`'s missing block IS the drift outlier, so it can never close. Closing a, b or d needs a named CIDR that admits every caller with dynamic egress: Prow runners, the platform-agent pods that run the audits, and owner laptops. Until those have stable egress (reserved Cloud NAT IPs per project, or private endpoints plus internal runners), a narrow list would brick the fleet's own auditability. The matching trivy IDs (GCP-0053, GCP-0061) are ignored path-scoped in `.trivyignore.yaml` for the same reason |
-| upgrades      | 3.10 `no-notifications` (minor)                      | all four clusters                                      | Closing needs a Pub/Sub topic and notification config per project — real infrastructure for a minor visibility finding on a fleet whose upgrades are themselves fixtures. `seeded-c`'s is declared on purpose by the same `knowledge/notification-relay-no-pdb.md` note and lists under Declared intent; the other three stay findings                                                                                                                                                                                                                                                                                                                 |
+| upgrades      | 3.10 `no-notifications` (minor)                      | all four clusters                                      | Closing needs a Pub/Sub topic and notification config per project — real infrastructure for a minor visibility finding on a fleet whose upgrades are themselves fixtures. `seeded-c`'s is declared on purpose by the same `knowledge/notification-relay-no-pdb.md` note (role `declared-no-notifications-cluster`) and lists under Declared intent; the other three stay findings                                                                                                                                                                                                                                                                      |
 | reliability   | 3.10 `probes-liveness` (minor)                       | every planted workload                                 | `checkout-gateway` runs `pause`, which has no shell and listens on nothing, so no honest probe exists; the SOP itself calls a missing liveness probe "frequently the correct choice". Declared for all of them rather than closed on some and left asymmetric. The pinned slot-b workload and the three slot-d workloads run `pause` too and are declared on the same grounds                                                                                                                                                                                                                                                                          |
 | cost          | 3.9 `terminal-pods` (minor)                          | `seeded-deprecation/legacy-endpoints-writer-first-run` | the first-run Job carries no `ttlSecondsAfterFinished` on purpose: the provider's Read has no TTL handling, so a Job the cluster has expired is re-created on every reconcile. From day 7 the check sees a Complete Job with no TTL and no CronJob owner. CronJob-owned Jobs keep their 900-second TTL and never appear                                                                                                                                                                                                                                                                                                                                |
 | cost          | 3.9 `terminal-pods` (minor)                          | `seeded-family`, the `reindex-<uuid>` Jobs             | The planted finding of the finished-Job fixture (role `generated-name-job-family`), listed here because it is on the waste ledger of every project from day 7 of the fixture, before a case grades it: one finding for each of the three Jobs, and one on `Namespace/seeded-family` while a Completed pod of the Jobs is 7 days old (a node replacement removes the pods, and that finding with them). Nothing declares them and no repository file holds a member, so the fix stays manual                                                                                                                                                            |

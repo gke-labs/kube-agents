@@ -118,7 +118,8 @@ func outboundCAMounts(agent *agentv1alpha1.PlatformAgent) []corev1.VolumeMount {
 }
 
 // outboundCAGoEnv makes a Go binary on the default transport trust the bundle
-// beside the public roots: the A2A gateway and the Teams inbound receiver.
+// beside the public roots: the A2A gateway, the Teams inbound receiver and
+// kube-proxy.
 func outboundCAGoEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	if !outboundCAConfigured(agent) {
 		return nil

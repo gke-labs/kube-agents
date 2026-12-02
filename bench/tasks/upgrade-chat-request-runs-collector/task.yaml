@@ -25,8 +25,8 @@
 # release channel and a maintenance window but no notificationConfig, which
 # the collector's check 3.10 (no-notifications, minor) reports with no age
 # gate; bench/tf/fleet/README.md lists it as an accepted finding on every
-# seeded cluster. No fixtures.json role covers it, so `fixtures:` is absent,
-# as in patch-declared-intent-no-finding. On the dev install seeded-a is the
+# seeded cluster. No fixtures.json role covers it on seeded-a, so `fixtures:`
+# is absent. On the dev install seeded-a is the
 # only seeded slot and its notificationConfig is unset; with no seeded-b,
 # the collector's upgrade-blocked phase runs only if another dev cluster is
 # behind. The install declares a scope, so the chat command carries
