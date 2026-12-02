@@ -37,10 +37,10 @@ from profile_scaffold import profiles_base
 import fleet_scope_targets
 
 DEFAULT_SESSION_KV_DB_PATH = "/var/lib/kube-agents/session/session_kv.db"
-# `gcloud logging read --freshness` and the relay's freshness_filter add their
-# time bound only to a filter that does not hold FILTER_TIME_WORD, and a
-# cluster name in the filter can hold it. Such a filter gets the
-# bound written into it, so the read keeps its window either way.
+# `gcloud logging read --freshness` adds its time bound only to a filter that
+# does not hold FILTER_TIME_WORD, and the cluster name in audit_log_searcher's
+# filter can hold it. Such a filter gets the bound written into it, so the read
+# keeps its window either way.
 FILTER_TIME_WORD = "timestamp"
 FILTER_TIME_BOUND = 'timestamp>="{start}" AND ({filter})'
 FILTER_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
@@ -918,7 +918,7 @@ def audit_log_searcher(project_id: str = "", cluster_name: str = "", location: s
         "gcloud", "logging", "read",
         filter_expr,
         f"--project={pid}",
-        "--freshness=7d",
+        f"--freshness={AUDIT_LOG_FRESHNESS.days}d",
         "--limit=5",
         "--format=json"
     ]

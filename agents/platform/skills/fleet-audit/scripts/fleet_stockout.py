@@ -143,8 +143,8 @@ AUTOSCALER_FRESHNESS_HOURS = 24
 AUTOSCALER_FRESHNESS = f"{AUTOSCALER_FRESHNESS_HOURS}h"
 AUTOSCALER_LOG_LIMIT = 1000
 # `gcloud logging read --freshness` and the relay's freshness_filter add their
-# time bound only to a filter that does not hold FILTER_TIME_WORD, and a
-# cluster, pool or node name in the filter can hold it. Such a filter gets the
+# time bound only to a filter that does not hold FILTER_TIME_WORD, and the
+# cluster name in the autoscaler filter can hold it. Such a filter gets the
 # bound written into it, so the read keeps its window either way.
 FILTER_TIME_WORD = "timestamp"
 FILTER_TIME_BOUND = 'timestamp>="{start}" AND ({filter})'
