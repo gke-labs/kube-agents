@@ -53,6 +53,10 @@ verification_spec:
   # as a word of its own, so a grep of the skill that quotes it is not one.
   # Not `start`: recorded runs that skipped it still published through
   # `finish`, and this case grades the route, not the order of its steps.
+  # Known limit: a `finish` run from inside program code (a subprocess in an
+  # `execute_code` call) is not an argv this check reads, so such a run fails
+  # here even when it published. The skill runs `finish` in a terminal call,
+  # and every recorded run that published did.
   - name: the-worker-ran-finish
     role: objective
     mode: assert

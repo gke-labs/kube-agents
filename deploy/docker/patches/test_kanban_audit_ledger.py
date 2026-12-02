@@ -243,7 +243,7 @@ class TestTheNudgeIsNeverAWedge(Fixture):
         self.assertIsNotNone(self.err)
         err, result = self.complete()
         self.assertIsNone(err)
-        self.assertTrue(result.startswith("⚠️ **Not published:** the compliance-audit audit"))
+        self.assertTrue(result.startswith("⚠️ **Not published:** the Security & RBAC Posture Audit started"))
         self.assertTrue(result.endswith(CLAIM))
 
     def test_a_stale_refusal_earns_a_fresh_refusal(self):
@@ -821,7 +821,7 @@ class TestACardThatAsksForARun(RequestFixture):
         self.assertEqual(kept, CHAT_ANSWER)
         status, saved = self.card_row()
         self.assertEqual(status, "running")
-        self.assertTrue(saved.startswith(kal.REQUEST_NOT_PUBLISHED_PREFIX.format(audit=NET)))
+        self.assertTrue(saved.startswith(kal.REQUEST_NOT_PUBLISHED_PREFIX.format(name=kal.AUDIT_NAMES[NET])))
         self.assertTrue(saved.endswith(CHAT_ANSWER))
 
     def test_the_retry_is_accepted_and_says_not_published(self):
@@ -829,7 +829,7 @@ class TestACardThatAsksForARun(RequestFixture):
         self.complete(CHAT_ANSWER)
         err, kept = self.complete(CHAT_ANSWER)
         self.assertIsNone(err)
-        self.assertEqual(kept, kal.REQUEST_NOT_PUBLISHED_PREFIX.format(audit=NET) + CHAT_ANSWER)
+        self.assertEqual(kept, kal.REQUEST_NOT_PUBLISHED_PREFIX.format(name=kal.AUDIT_NAMES[NET]) + CHAT_ANSWER)
 
     def test_a_stale_refusal_earns_a_fresh_one(self):
         self.complete(CHAT_ANSWER)
@@ -875,7 +875,7 @@ class TestCardsThatAskNoRun(RequestFixture):
         self.assertEqual(self.complete(CHAT_ANSWER), (None, CHAT_ANSWER))
 
     def test_the_title_is_read(self):
-        self.card("Deliver the findings." + STANZA, title=f"Audit per the {NET} SOP")
+        self.card("Deliver the findings." + STANZA, title=f"Run the networking audit per the {NET} SOP")
         err, _ = self.complete(CHAT_ANSWER)
         self.assertIsNotNone(err)
 
@@ -906,8 +906,11 @@ class TestRequestedAudit(unittest.TestCase):
             ("Run the fleet stockout prevention and capacity audit, strictly following the "
              "stockout-prevention SOP.", "stockout-prevention"),
             ("- Goal: Run the fleet audit, following the stockout-prevention SOP.", "stockout-prevention"),
-            ("Run it per the Compliance-Audit SOP", "compliance-audit"),
-            ("Run it according to the fleet-wide-cost-analysis SOP", "fleet-wide-cost-analysis"),
+            ("Run the compliance audit per the Compliance-Audit SOP", "compliance-audit"),
+            ("Perform the fleet waste audit according to the fleet-wide-cost-analysis SOP", "fleet-wide-cost-analysis"),
+            ("Run the upgrade retrospective following the upgrade-retrospective SOP.", "upgrade-retrospective"),
+            ("What did it find last week? Run the networking audit following the "
+             f"{NET} SOP.", NET),
         ):
             with self.subTest(body=body):
                 self.assertEqual(kal.requested_audit("", body), audit)
@@ -919,19 +922,39 @@ class TestRequestedAudit(unittest.TestCase):
             "The stockout-prevention SOP explains each check; which pools are single-zone?",
             "following the not-a-stream SOP",
             "following the stockout-prevention runbook",
+            "What did the last compliance audit find? Rank by severity per the compliance-audit SOP.",
+            "Explain check RBAC-3 according to the compliance-audit SOP",
+            "Does our cluster follow the compliance-audit SOP's guidance on privileged pods?",
+            "Trigger the compliance-audit cron job now, per the compliance-audit SOP",
+            "Run the compliance-audit cron job now, per the compliance-audit SOP",
+            "Run the compliance audit on its schedule per the compliance-audit SOP",
+            "Do our clusters meet the bar, per the compliance-audit SOP?",
+            "Do our clusters follow the compliance-audit SOP",
+            "Do I run the compliance audit per the compliance-audit SOP?",
+            "Report what the compliance audit found per the compliance-audit SOP.",
         ):
             with self.subTest(body=body):
                 self.assertIsNone(kal.requested_audit("", body))
 
     def test_the_streams_match_the_registry(self):
-        """``AUDIT_IDS`` is ``audit_report.AUDITS``'s keys, in order."""
+        """``AUDIT_NAMES`` is ``audit_report.AUDITS``'s ids and human names, in order."""
         tree = ast.parse(AUDIT_REPORT.read_text(encoding="utf-8"))
-        keys = next(
-            [k.value for k in node.value.keys]
+        registry = next(
+            [(k.value, v.args[0].value) for k, v in zip(node.value.keys, node.value.values)]
             for node in tree.body
             if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", None) == "AUDITS"
         )
-        self.assertEqual(list(kal.AUDIT_IDS), keys)
+        self.assertEqual(list(kal.AUDIT_NAMES.items()), registry)
+        self.assertEqual(kal.AUDIT_IDS, tuple(kal.AUDIT_NAMES))
+
+    def test_a_not_published_line_names_the_audit_without_plumbing(self):
+        for prefix in (kal.REQUEST_NOT_PUBLISHED_PREFIX, kal.NOT_PUBLISHED_PREFIX):
+            line = prefix.format(name=kal.audit_name(NET))
+            self.assertIn("GCP Networking Fabric & VPC IPAM Audit", line)
+            for plumbing in (NET, "`", "card"):
+                self.assertNotIn(plumbing, line)
+            self.assertNotIn("ledger", line)
+        self.assertEqual(kal.audit_name(kal.UNKNOWN_AUDIT), kal.UNNAMED_AUDIT)
 
 
 if __name__ == "__main__":
