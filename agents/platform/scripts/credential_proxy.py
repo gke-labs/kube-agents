@@ -9804,10 +9804,11 @@ TEAMS_REACTION_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 TEAMS_REACTION_METHODS = frozenset({"PUT", "DELETE"})
-# Bot Framework's Get Conversation Paged Members: the one read the relay
-# serves, a GET with no body on one conversation's members, matched whole.
-# GET is admitted on no other path. The relay writes the query itself (one
-# page, never a continuation token) and does not pass Microsoft's answer on:
+# Bot Framework's Get Conversation Paged Members: one of the two reads the
+# relay serves, a GET with no body on one conversation's members, matched
+# whole. GET is admitted on no path but the two. The relay writes the query
+# itself (one page, never a continuation token) and does not pass Microsoft's
+# answer on:
 # it returns each member's two ids and whether a further page exists, so no
 # name, email, UPN, role or tenant leaves the broker. The conversation
 # segment admits printable ASCII only, less `/ ? # % \`, matched with case
@@ -9825,6 +9826,20 @@ TEAMS_MEMBERS_KEPT_KEYS = ("id", "aadObjectId")
 TEAMS_MEMBERS_CONTINUATION_KEY = "continuationToken"
 TEAMS_MEMBERS_MORE_KEY = "more"
 TEAMS_MEMBERS_MALFORMED = "Teams members answer is not a member list"
+# Bot Framework's Get Conversation Member: the other read, a GET with no body
+# and no query on one member of one conversation, matched whole, both segments
+# held to the paged path's rule. The relay answers the member's two ids and,
+# when the record names a tenant, whether it is the install's: the gateway
+# refuses a sender of another tenant on that flag, and one with no flag too,
+# and the tenant id itself stays in the broker.
+TEAMS_MEMBER_PATH_RE = re.compile(
+    r"v3/conversations/(?!\./)((?-i:(?![/?#%\\])[\x21-\x7e])+)/members/(?!\.\Z)((?-i:(?![/?#%\\])[\x21-\x7e])+)",
+    re.IGNORECASE,
+)
+TEAMS_MEMBER_PATH_TEMPLATE = "v3/conversations/{conversation}/members/{member}"
+TEAMS_MEMBER_TENANT_KEY = "tenantId"
+TEAMS_MEMBER_SAME_TENANT_KEY = "sameTenant"
+TEAMS_MEMBER_MALFORMED = "Teams member answer is not a member record"
 TEAMS_RELAY_METHODS = frozenset({"POST", "PUT", TEAMS_MEMBERS_METHOD}) | TEAMS_REACTION_METHODS
 # Bot Framework's Create Conversation: the one write outside a conversation's
 # activities. The relay serves it for a one-to-one chat between the bot and
@@ -10192,6 +10207,30 @@ class TeamsRelay:
             TEAMS_MEMBERS_MORE_KEY: isinstance(continuation, str) and continuation != "",
         }
 
+    def _member_answer(self, content: bytes) -> dict[str, Any]:
+        """Microsoft's record of one member cut down to its ids and a tenant flag.
+
+        The member keeps ``id`` and ``aadObjectId`` when they are strings;
+        ``sameTenant`` says the record's tenant id is the install's, compared
+        without case. A record with no tenant id, an empty one, or one that is
+        not a string carries no flag: unknown is not another tenant, and the
+        gateway refuses an answer without the flag in silence. An answer that
+        is not a JSON object is an upstream fault, which the route answers 502.
+        """
+        try:
+            member = json.loads(content.decode("utf-8"))
+        except Exception as exc:
+            raise TeamsUpstreamError(TEAMS_MEMBER_MALFORMED) from exc
+        if not isinstance(member, dict):
+            raise TeamsUpstreamError(TEAMS_MEMBER_MALFORMED)
+        answer: dict[str, Any] = {
+            key: member[key] for key in TEAMS_MEMBERS_KEPT_KEYS if isinstance(member.get(key), str)
+        }
+        tenant = member.get(TEAMS_MEMBER_TENANT_KEY)
+        if isinstance(tenant, str) and tenant.strip() and self.tenant_id:
+            answer[TEAMS_MEMBER_SAME_TENANT_KEY] = tenant.strip().lower() == self.tenant_id.lower()
+        return answer
+
     def api_call(
         self,
         service_url: str,
@@ -10208,6 +10247,7 @@ class TeamsRelay:
             raise ValueError(f"Teams relay refuses HTTP method: {method}")
         clean_path = path.lstrip("/")
         members_read = False
+        member_read = False
         if clean_path.lower() == TEAMS_CREATE_CONVERSATION_PATH:
             clean_path = TEAMS_CREATE_CONVERSATION_PATH
             payload = self._create_conversation_body(upper_method, payload)
@@ -10215,6 +10255,7 @@ class TeamsRelay:
             if ".." in clean_path.split("/"):
                 raise ValueError(f"Teams relay refuses endpoint: {path}")
             members_path = TEAMS_MEMBERS_PATH_RE.fullmatch(clean_path)
+            member_path = TEAMS_MEMBER_PATH_RE.fullmatch(clean_path)
             if members_path:
                 if upper_method != TEAMS_MEMBERS_METHOD:
                     raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
@@ -10223,6 +10264,17 @@ class TeamsRelay:
                 members_read = True
                 clean_path = TEAMS_MEMBERS_PATH_TEMPLATE.format(
                     conversation=members_path.group(1), page_size=TEAMS_MEMBERS_PAGE_SIZE
+                )
+            elif member_path:
+                if upper_method != TEAMS_MEMBERS_METHOD:
+                    raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
+                if payload is not None:
+                    raise ValueError("Teams relay reads a conversation's member with no payload")
+                if not self.tenant_id:
+                    raise ValueError("Teams relay reads a member's tenant only with TEAMS_TENANT_ID set")
+                member_read = True
+                clean_path = TEAMS_MEMBER_PATH_TEMPLATE.format(
+                    conversation=member_path.group(1), member=member_path.group(2)
                 )
             elif upper_method == TEAMS_MEMBERS_METHOD:
                 raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
@@ -10260,6 +10312,8 @@ class TeamsRelay:
             content = resp.read()
             if members_read:
                 return self._members_answer(content)
+            if member_read:
+                return self._member_answer(content)
             if content:
                 try:
                     return json.loads(content.decode("utf-8"))

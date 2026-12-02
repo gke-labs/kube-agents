@@ -2284,8 +2284,11 @@ platformAgent:
       # When empty and allowAllUsers is false, interactions are rejected.
       allowedUsers: []
       # Set to true to allow every sender in a conversation of the tenant to interact with the bot.
-      # The check is on the conversation's tenant, not each sender's: in a shared channel or a
-      # group chat a member of another organization is admitted too.
+      # Where the A2A gateway serves Teams and tenantId is set, a sender of another organization in a
+      # channel or a group chat is refused. A guest account of the install's tenant is served, and an
+      # Entra object ID listed in allowedUsers admits one outside person.
+      # On the hermes backend the check is on the conversation's tenant, not each sender's: there
+      # a member of another organization is admitted too.
       allowAllUsers: false
       # Default conversation ID / channel for asynchronous alerts and reports.
       homeChannel: ""
