@@ -1083,6 +1083,50 @@ class RunNameTest(unittest.TestCase):
         self.assertEqual(norm("operation-999999999999-9f9999"), "operation-999999999999-9f9999")
 
 
+RECORDED_SHA = "dba2f1ee5b9aa5f835116e58aa154f233199537b"
+REPLAYED_SHA = "0045315ed5ba4ce8f1091c2dcbc7626fde7f2aaa"
+CONTEXT_SHA = "3f2a9c1d8e7b6a5f4c3d2e1f0a9b8c7d6e5f4a3b"
+
+
+def runbook_result(*shas, before="LAST SEEN   TYPE   REASON\n4m36s   Normal   NotTriggerScaleUp\n"):
+    """A terminal result holding runbook_lookup.py's JSON after other output, one searched repo per sha."""
+    lookup = {"status": "no_match", "query": "web FailedScheduling", "matches": [],
+              "searched_repos": [{"repo": f"acme/repo-{i}", "role": "managed", "ref": None, "sha": sha,
+                                  "runbooks_scanned": 0} for i, sha in enumerate(shas)]}
+    return json.dumps({"output": before + json.dumps(lookup, indent=2), "exit_code": 0, "error": None})
+
+
+class RunbookShaTest(unittest.TestCase):
+    def test_runs_differing_only_in_the_gitops_head_key_alike(self):
+        self.assertEqual(fp(tool_conversation("terminal", runbook_result(RECORDED_SHA))),
+                         fp(tool_conversation("terminal", runbook_result(REPLAYED_SHA))))
+        # The lookup's JSON alone (parsed and walked by key), and with its quotes escaped once more.
+        self.assertEqual(norm(json.dumps({"sha": RECORDED_SHA})), norm(json.dumps({"sha": REPLAYED_SHA})))
+        self.assertEqual(norm(json.dumps(f'x "sha": "{RECORDED_SHA}"')[1:-1]), 'x \\"sha\\": \\"⟦COMMIT_1⟧\\"')
+
+    def test_different_shas_in_one_request_stay_distinct(self):
+        normalized = json.loads(norm(runbook_result(RECORDED_SHA, CONTEXT_SHA, RECORDED_SHA)))
+        repos = json.loads(normalized["output"].split("\n", 2)[2])["searched_repos"]
+        self.assertEqual([r["sha"] for r in repos], ["⟦COMMIT_1⟧", "⟦COMMIT_2⟧", "⟦COMMIT_1⟧"])
+        self.assertNotEqual(fp(tool_conversation("terminal", runbook_result(RECORDED_SHA, CONTEXT_SHA))),
+                            fp(tool_conversation("terminal", runbook_result(RECORDED_SHA, RECORDED_SHA))))
+
+    def test_an_answer_naming_the_sha_is_served_with_this_runs(self):
+        recorded = normalizer.normalize_request(tool_conversation("terminal", runbook_result(RECORDED_SHA)), NOW).mapping
+        replayed = normalizer.normalize_request(tool_conversation("terminal", runbook_result(REPLAYED_SHA)), NOW).mapping
+        stored = recorded.apply_to_answer(f"git -C repo checkout {RECORDED_SHA}")
+        self.assertEqual(stored, "git -C repo checkout ⟦COMMIT_1⟧")
+        self.assertEqual(replayed.restore(stored), (f"git -C repo checkout {REPLAYED_SHA}", []))
+
+    def test_other_values_under_a_sha_key_stay(self):
+        for doc in ({"sha": RECORDED_SHA[:12]}, {"sha": ""}, {"sha": RECORDED_SHA.upper()}, {"sha": "main"},
+                    {"blob_sha": RECORDED_SHA}, {"sha256": RECORDED_SHA}):
+            with self.subTest(doc=doc):
+                self.assertEqual(json.loads(norm(json.dumps(doc))), doc)
+                text = "x " + json.dumps(doc)
+                self.assertEqual(norm(text), text)
+
+
 def not_found(path="/opt/data/AGENTS.md", similar=None, error=None):
     """A read_file result for a missing file as Hermes writes one (tools/file_operations.py), `similar_files` left out when empty."""
     result = {"content": "", "total_lines": 0, "file_size": 0, "truncated": False, "is_binary": False,

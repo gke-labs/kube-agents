@@ -284,7 +284,8 @@ The rules that keep this safe:
   (`project_id%3D%22kube-agents-evals-22%22`). In a run in the bare project, an answer that names
   one of those constant names still holds the project's name inside it and isn't saved.
 - **Other per-run names are identifiers too:** a repository's commit, written as
-  `owner/repo@<sha>` or in a forge URL (`/blob/<sha>/`), since each pool project's repository has
+  `owner/repo@<sha>`, in a forge URL (`/blob/<sha>/`) or as a full 40-hex value under a JSON
+  `sha` key (the runbook lookup's GitOps head), since each pool project's repository has
   its own history; the fleet audit's clone directory, `declared-intent-` and eight random
   characters; and a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type and status stay
   literal. An answer that quotes a bound commit anywhere is served with this run's commit. One

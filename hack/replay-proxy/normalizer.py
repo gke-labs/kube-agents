@@ -362,6 +362,16 @@ COMMIT_HEX = r"([0-9a-f]{" + str(COMMIT_MIN_HEX) + "," + str(COMMIT_MAX_HEX) + r
 COMMIT_RE = re.compile(r"[\w.⟦⟧-]+/[\w.⟦⟧-]+@" + COMMIT_HEX)
 # The same commits in a forge URL: `…/blob/<sha>/README.md`, `…/tree/<sha>`, `…/commit/<sha>`.
 COMMIT_URL_RE = re.compile(r"/(?:blob|tree|commit|commits)/" + COMMIT_HEX)
+# A full commit under a JSON `sha` key: runbook_lookup.py's `searched_repos[].sha`
+# and `matches[].sha` are the head of the install's own GitOps repository, so
+# they differ between otherwise identical runs. Only a whole 40-hex value under
+# that key, so a short or non-hex `sha` stays; the same value gets the same
+# placeholder, so two shas the agent compares stay equal or distinct. The quotes
+# may be backslash-escaped (a JSON document inside a terminal result's string).
+SHA_KEY = "sha"
+FULL_SHA_HEX = 40
+FULL_SHA_RE = re.compile(r"^[0-9a-f]{" + str(FULL_SHA_HEX) + r"}$")
+SHA_FIELD_RE = re.compile(r'(?<!\w)\\*"' + SHA_KEY + r'\\*"\s*:\s*\\*"([0-9a-f]{' + str(FULL_SHA_HEX) + r'})\\*"')
 # A run of hex an answer may hold a bound commit as, anywhere, or abbreviate one to
 # (Mapping.apply_to_answer, Mapping.identifier_left_literal).
 HEX_RUN_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{" + str(COMMIT_MIN_HEX) + r",}(?![0-9A-Za-z])")
@@ -404,6 +414,7 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     (COMMIT_CLASS, COMMIT_RE, 1),
     (COMMIT_CLASS, COMMIT_URL_RE, 1),
     (COMMIT_CLASS, SPENT_REVISION_RE, 1),
+    (COMMIT_CLASS, SHA_FIELD_RE, 1),
     (SPENT_PROPOSAL_CLASS, SPENT_PROPOSAL_RE, 1),
     (EVAL_POOL_CLASS, EVAL_POOL_PROJECT_RE, 0),
     # The fleet audit's declared-intent clone directory, a Python tempfile name:
@@ -1268,6 +1279,8 @@ class Normalizer:
             return lambda: self.comment_id_number(str(obj))
         if (key in KEYED_NUMBER_KEYS or (key or "").endswith(RUN_ID_SUFFIX)) and self.is_number(obj):
             return lambda: self.keyed_number(str(obj))
+        if key == SHA_KEY and isinstance(obj, str) and FULL_SHA_RE.match(obj):
+            return lambda: self.mapping.placeholder(COMMIT_CLASS, obj)
         if key in AGE_KEYS and isinstance(obj, str) and AGE_FULL_RE.match(obj):
             return lambda: self.age(obj)
         return None
