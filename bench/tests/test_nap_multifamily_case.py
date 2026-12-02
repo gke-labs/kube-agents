@@ -132,8 +132,15 @@ def test_objective_fails_on_wrong_remediation_kind(report_root: Path) -> None:
     assert res.status == "fail", res.reason
 
 
-def test_objective_fails_when_evidence_omits_family_values(report_root: Path) -> None:
-    _write_envelope(report_root, [_finding(POSITIVE_ID, excerpt="multi-family nodeAffinity")])
+@pytest.mark.parametrize(
+    "bad_excerpt",
+    [
+        "multi-family nodeAffinity",
+        "required nodeAffinity lists cloud.google.com/machine-family values (n2d)",
+    ],
+)
+def test_objective_fails_when_evidence_omits_family_values(report_root: Path, bad_excerpt: str) -> None:
+    _write_envelope(report_root, [_finding(POSITIVE_ID, excerpt=bad_excerpt)])
     res = _run_objective()
     assert res.status == "fail", res.reason
 

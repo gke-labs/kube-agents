@@ -76,8 +76,7 @@ verification_spec:
       required_finding_phrases: ["nap-affinity.deployment-multi-fam"]
       forbidden_finding_phrases:
         ["deployment-single-fam", "deployment-prefer-fam"]
-      required_evidence_phrases:
-        ["cloud.google.com/machine-family", "n2", "n2d"]
+      required_evidence_phrases: ["cloud.google.com/machine-family", "n2, n2d"]
       finding:
         id_contains:
           - "nap-multifamily-node-affinity"
