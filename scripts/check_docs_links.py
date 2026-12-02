@@ -14,38 +14,47 @@ Scope is deliberately narrow and offline:
   must point at a git-tracked file (or a directory) -- existence on disk is
   not enough, because generated or ignored files exist in a local clone but
   not in a fresh checkout or on GitHub;
-* ``http(s)``, ``mailto:`` and protocol-relative links are not fetched;
-* site-absolute routes (``/kube-agents/...``) are Starlight routes rather than
-  paths on disk, so their existence is not checked here -- broken ones
-  surface as a failed site build in ``docs-build.yml``;
+* ``http(s)``, ``mailto:`` and protocol-relative links are not fetched,
+  except published URLs for this site (``https://gke-labs.github.io/kube-agents/...``),
+  which resolve locally like site routes;
+* site-absolute routes (``/kube-agents/...``) and published site URLs are
+  resolved offline against git-tracked pages under
+  ``docs/site/src/content/docs/``, git-tracked static assets under
+  ``docs/site/public/``, and redirects declared in
+  ``docs/site/astro.config.mjs`` (Astro's ``docs-build.yml`` build does not
+  validate internal routes or anchors);
 * a ``#fragment`` on a link whose target is a tracked ``.md``/``.mdx`` (a
-  relative link, a same-page ``#anchor``, or a site route) must name an
-  anchor on that page: a heading, slugged as GitHub and Starlight both slug
-  one (lowercased, punctuation dropped, spaces to hyphens, a repeat suffixed
-  ``-1``, ``-2``), or an explicit ``id`` attribute on an HTML tag or ``name``
-  on an ``<a>``. A site page is read two ways: named by its route or linked
-  from another site page it is served by Starlight, which adds ``_top``, the
-  frontmatter title's anchor, and trims a slug's trailing hyphen as Astro
-  does; linked by a relative path from any other document it is read on
-  GitHub, which does neither.
+  relative link, a same-page ``#anchor``, a site route, or a published site
+  URL) must name an anchor on that page: a heading, slugged as GitHub and
+  Starlight both slug one (lowercased, punctuation dropped, spaces to hyphens,
+  a repeat suffixed ``-1``, ``-2``), or an explicit ``id`` attribute on an
+  HTML tag or ``name`` on an ``<a>``. A site page is read two ways: named by
+  its route, by its published site URL, or linked from another site page it is
+  served by Starlight, which adds ``_top``, the frontmatter title's anchor,
+  and trims a slug's trailing hyphen as Astro does; linked by a relative path
+  from any other document it is read on GitHub, which does neither.
   A heading inside a generated region counts; one inside a fenced block or
-  a comment does not. A fragment on a repository blob URL or on a
+  a comment does not. A fragment on a repository blob URL, a redirect, or a
   non-Markdown target is not checked. A break that has to be staged is
   named in ``BROKEN_ANCHOR_ALLOWLIST``, keyed by source and target as
   written; the list only shrinks -- an entry whose link is no longer
   written, whose target is no longer a page the rule reads, or whose anchor
   now resolves fails the check until it is dropped;
-* a ``docs/designs/...`` or ``docs/architecture/...`` path written inside a
+* a ``docs/designs/...`` or ``docs/architecture/...`` path, or a published
+  site URL (``https://gke-labs.github.io/kube-agents/...``), written inside a
   code or configuration file (the ``CODE_GLOBS`` below: Python, Go, shell,
-  Dockerfiles, YAML, Terraform, TypeScript) is resolved from the repository
-  root and must be git-tracked too. Comments cite design documents as the
-  reasoning behind what they sit above, and a citation of a document that
-  was never merged reads the same as a real one (#992). No other path in
-  those files is inspected. A test fixture that needs a fake document path
-  cites something like ``docs/x.md``, outside the two directories, as the
-  existing ones do, or assembles the path from parts at runtime the way
-  this script's own tests do; a literal in a tracked file is a citation
-  like any other;
+  Dockerfiles, YAML, Terraform, TypeScript) is resolved locally: citations
+  must be git-tracked from the repository root, and published site URLs must
+  resolve to a tracked site page, tracked static asset, or configured
+  redirect (with any ``#fragment`` checked against Starlight's anchors; URLs
+  containing template/format placeholders are skipped). Comments cite design
+  documents as the reasoning behind what they sit above, and a citation of a
+  document that was never merged reads the same as a real one (#992). No
+  other path in those files is inspected. A test fixture that needs a fake
+  document path cites something like ``docs/x.md``, outside the two
+  directories, as the existing ones do, or assembles the path or URL from
+  parts at runtime the way this script's own tests do; a literal in a tracked
+  file is checked like any other;
 * every tracked ``.md``/``.mdx`` outside a root-level dot-directory must be
   reachable from where a reader starts. The starting points are the documents
   a reader reaches without a link: files at the repository root (the front
@@ -57,7 +66,8 @@ Scope is deliberately narrow and offline:
   families in ``LINK_EXEMPT_FAMILY_GLOBS``, which a reader reaches by
   browsing the directory and which no page links one by one, and every
   design document a code file cites. From there, reach follows links: a
-  relative link, a site route (``/kube-agents/...``), or a repository blob
+  relative link, a site route (``/kube-agents/...``), a published site URL
+  (``https://gke-labs.github.io/kube-agents/...``), or a repository blob
   URL (the form the generated skill catalogue uses; the URL itself is not
   fetched or validated), however the link is written -- a Markdown link, a
   reference-style definition, an autolink, or an HTML or JSX ``href``
@@ -91,6 +101,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 REPO = Path(__file__).resolve().parent.parent
+UTF8_ENCODING = "utf-8"
 
 MARKDOWN_GLOBS = ("*.md", "*.mdx")
 MARKDOWN_SUFFIXES = (".md", ".mdx")
@@ -125,7 +136,8 @@ LINKED_IMAGE_RE = re.compile(rf"\[{IMAGE_RE}\]{LINK_DESTINATION_RE}")
 # definition, `[label]: target`, alone on its line with at most a title
 # after it, so a footnote (`[^1]: prose`) and a paragraph that happens to open
 # with a bracketed word are not read as one. An autolink, `<https://...>`,
-# which reaches a document only when it is a repository blob URL.
+# which reaches a document when it is a repository blob URL or a published
+# site URL.
 HREF_RE = re.compile(r"""\bhref=(?P<quote>["'])(?P<target>[^\n]*?)(?P=quote)""")
 # A definition stands at most three spaces in: four columns is indented code,
 # and a tab reaches the fourth column, so a tab-indented one is code too.
@@ -139,13 +151,12 @@ SKIP_PREFIXES = (
     "tel:",
     "//",
     "#",
-    "/kube-agents/",  # Starlight route, not a filesystem path
 )
 
 # A link to a file in this repository on GitHub, as the generated skill
 # catalogue writes them. Read only for the linked-from-somewhere rule: the
 # path after the prefix is the file the link reaches. Whether that file exists
-# is not checked here -- an absolute URL is a remote resource to this script,
+# is not checked here -- repository blob URLs are treated as remote resources,
 # and the catalogue is regenerated from the tree on every `make docs-generate`.
 REPO_BLOB_URL_PREFIXES = (
     "https://github.com/gke-labs/kube-agents/blob/main/",
@@ -256,6 +267,8 @@ README_NAME = "README.md"
 # it would publish with no navigation to it. The `404` page is served by name
 # and listed nowhere.
 SITE_CONTENT_DIR = "docs/site/src/content/docs/"
+SITE_PUBLIC_DIR = "docs/site/public/"
+SITE_PUBLIC_INDEX = "index.html"
 SITE_CONFIG = "docs/site/astro.config.mjs"
 # The config is JavaScript, and an entry commented out is an entry gone: a
 # `// { label: ..., link: ... }` line or a `/* ... */` group is not
@@ -275,6 +288,14 @@ JS_BLOCK_COMMENT_REPLACEMENT = " "
 SITE_SIDEBAR_START_RE = re.compile(r"\bsidebar:\s*\[")
 SIDEBAR_TOKEN_RE = re.compile(rf"{JS_STRING_RE}|[\[\]]", re.DOTALL)
 SIDEBAR_OPEN, SIDEBAR_CLOSE = "[", "]"
+# Configured Astro redirects (`redirects: { '/feedback': ... }`) are served
+# routes with no file under content/ or public/. Read with the same comment
+# stripping and brace matching as the sidebar; only depth-1 keys count so
+# object-form values (`{ status: 302, destination: ... }`) are not read as
+# routes.
+SITE_REDIRECTS_START_RE = re.compile(r"\bredirects:\s*\{")
+REDIRECTS_TOKEN_RE = re.compile(rf"{JS_STRING_RE}|[{{}}]", re.DOTALL)
+REDIRECTS_OPEN, REDIRECTS_CLOSE = "{", "}"
 # Starlight's grammar for an entry that names a page, each read after comment
 # stripping: `link: '/route/'` (a site route; an `https://` link is not a
 # page), `slug: 'dir/page'` (the content slug), the bare-string shorthand for
@@ -284,15 +305,38 @@ SIDEBAR_OPEN, SIDEBAR_CLOSE = "[", "]"
 # template literal that interpolates names no page and is skipped.
 JS_QUOTED_VALUE_RE = r"""(?P<quote>['"`])(?P<value>[^'"`\n]*)(?P=quote)"""
 JS_INTERPOLATION = "${"
+SITE_REDIRECT_TOKEN_RE = re.compile(
+    rf"(?P<key>{JS_QUOTED_VALUE_RE})\s*:|(?P<string>{JS_STRING_RE})|(?P<brace>[{{}}])",
+    re.DOTALL,
+)
 SITE_AUTOGENERATE_RE = re.compile(rf"autogenerate:\s*\{{[^}}]*?\bdirectory:\s*{JS_QUOTED_VALUE_RE}")
 SITE_SIDEBAR_LINK_RE = re.compile(rf"\blink:\s*{JS_QUOTED_VALUE_RE}")
 SITE_SIDEBAR_SLUG_RE = re.compile(rf"\bslug:\s*{JS_QUOTED_VALUE_RE}")
 SITE_SIDEBAR_SHORTHAND_RE = re.compile(rf"(?<=[\[,])\s*{JS_QUOTED_VALUE_RE}\s*(?=[,\]])")
-SITE_ROUTE_PREFIX = "/kube-agents/"  # the Astro `base`; a sidebar `link:` omits it
+SITE_ROUTE_BASE = "/kube-agents"  # the Astro `base`
+SITE_ROUTE_PREFIX = f"{SITE_ROUTE_BASE}/"  # a sidebar `link:` omits it
+SITE_PUBLISHED_URL = "https://gke-labs.github.io/kube-agents"  # `site` + `base` in astro.config.mjs
+SITE_PUBLISHED_URL_PREFIX = f"{SITE_PUBLISHED_URL}/"
 SITE_ROUTE_SEPARATOR = "/"  # a `link:` value starts with it; a slug is wrapped in it to make a route
+SITE_ROUTE_BOUNDARIES = (SITE_ROUTE_SEPARATOR, "#", "?")
 SITE_PAGE_SUFFIXES = MARKDOWN_SUFFIXES
 SITE_INDEX_STEM = "index"
+SITE_PARENT_SEGMENT = ".."
+SITE_INVALID_STEM = "__invalid_site_route__"  # guaranteed untracked sentinel for escaping routes
 SITE_CONVENTION_PAGES = frozenset({"404.md"})
+# A published site URL held in code or configuration (e.g. help links in the
+# installer or Go error messages). Stops before whitespace, quotes, delimiters,
+# and backslashes (e.g. `\n` in string literals); trailing sentence punctuation
+# is trimmed and URLs with template, glob, ellipsis, angle-bracket, or
+# printf-style format placeholders are skipped.
+SITE_PUBLISHED_URL_RE = re.compile(
+    rf"{re.escape(SITE_PUBLISHED_URL)}(?![A-Za-z0-9_-])(?:[/?#][^\s\"'`<>)\]}}\\]*)?"
+)
+SITE_URL_TRAILING_PUNCTUATION = ".,;:"
+SITE_URL_ELLIPSIS = "..."
+SITE_URL_TEMPLATE_CHARS = ("{", "$", "*")
+SITE_URL_ANGLE_PLACEHOLDER_RE = re.compile(r"<[A-Za-z0-9_.-]+>")
+SITE_URL_FORMAT_RE = re.compile(r"%[^0-9A-Fa-f]|%[0-9A-Fa-f](?![0-9A-Fa-f])|%\Z")
 
 # Uniform families a reader reaches by browsing the directory and that no page
 # links member by member: the agents' runtime material (personas, SOPs, skills
@@ -688,15 +732,37 @@ def site_page(path: Path) -> bool:
     return path.relative_to(REPO).as_posix().startswith(SITE_CONTENT_DIR)
 
 
+def is_site_target(target: str) -> bool:
+    """Whether ``target`` names a route on the published docs site (site-absolute or full URL)."""
+    for base in (SITE_ROUTE_BASE, SITE_PUBLISHED_URL):
+        if target == base or (target.startswith(base) and target[len(base)] in SITE_ROUTE_BOUNDARIES):
+            return True
+    return False
+
+
+def site_route_stem(route: str) -> str:
+    """The normalized route path under the site root (``""`` for the home page)."""
+    stem = file_part(route)
+    for base, prefix in ((SITE_PUBLISHED_URL, SITE_PUBLISHED_URL_PREFIX), (SITE_ROUTE_BASE, SITE_ROUTE_PREFIX)):
+        if stem == base:
+            stem = ""
+            break
+        if stem.startswith(prefix):
+            stem = stem[len(prefix) :]
+            break
+    return stem.strip(SITE_ROUTE_SEPARATOR)
+
+
 def read_on_site(path: Path, target: str, page: Path) -> bool:
     """Whether the fragment of ``target``, linked from ``path`` to ``page``, is read on the site.
 
-    A site page is served by Starlight when it is named by its route or
-    linked from another site page, and that reader finds Astro's anchors. A
-    relative path to it from any other document is followed on GitHub, which
-    gives it GitHub's, as it does every page outside the content root.
+    A site page is served by Starlight when it is named by its route, by its
+    published site URL, or linked from another site page, and that reader finds
+    Astro's anchors. A relative path to it from any other document is followed
+    on GitHub, which gives it GitHub's, as it does every page outside the
+    content root.
     """
-    return site_page(page) and (target.startswith(SITE_ROUTE_PREFIX) or site_page(path))
+    return site_page(page) and (is_site_target(target) or site_page(path))
 
 
 def page_anchors(path: Path, cache: AnchorCache | None = None, site: bool = False) -> frozenset[str]:
@@ -734,36 +800,58 @@ def page_anchors(path: Path, cache: AnchorCache | None = None, site: bool = Fals
 
 
 def site_route_page(route: str) -> Path:
-    """The content file a site route denotes.
+    """The content page or static public asset a site route denotes.
 
     ``/overview/architecture/`` is ``overview/architecture.mdx`` or ``.md``
     under the content root, or ``overview/architecture/index.*``; ``/`` is
-    the root ``index.*``. The first candidate on disk wins; when none is,
-    the first is returned so the route resolves to nothing that is tracked.
+    the root ``index.*``; explicit ``/index/`` routes are rejected because
+    Starlight serves index files at their parent route. A non-empty stem also
+    checks ``docs/site/public/`` for static assets (exact file only without a
+    trailing slash, or ``<dir>/index.html`` with or without one). Any ``..``
+    segment or candidate that escapes its owning site root is rejected. The
+    first matching file on disk wins; when none exists, an untracked candidate
+    path is returned so the route fails existence checks.
     """
-    stem = file_part(route)
-    if stem.startswith(SITE_ROUTE_PREFIX):
-        stem = stem[len(SITE_ROUTE_PREFIX) :]
-    stem = stem.strip("/") or SITE_INDEX_STEM
-    content = REPO / SITE_CONTENT_DIR
-    candidates = [content / f"{stem}{suffix}" for suffix in SITE_PAGE_SUFFIXES]
-    candidates += [content / stem / f"{SITE_INDEX_STEM}{suffix}" for suffix in SITE_PAGE_SUFFIXES]
-    return next((c for c in candidates if c.is_file()), candidates[0])
+    raw_part = file_part(route)
+    raw_stem = site_route_stem(route)
+    content = (REPO / SITE_CONTENT_DIR).resolve()
+    invalid = content / f"{SITE_INVALID_STEM}{SITE_PAGE_SUFFIXES[0]}"
+    if SITE_PARENT_SEGMENT in raw_stem.split(SITE_ROUTE_SEPARATOR):
+        return invalid
+    public = (REPO / SITE_PUBLIC_DIR).resolve()
+    candidates: list[tuple[Path, Path]] = []
+    if not raw_stem:
+        candidates.extend((content / f"{SITE_INDEX_STEM}{suffix}", content) for suffix in SITE_PAGE_SUFFIXES)
+    else:
+        if raw_stem.rsplit(SITE_ROUTE_SEPARATOR, 1)[-1] != SITE_INDEX_STEM:
+            candidates.extend((content / f"{raw_stem}{suffix}", content) for suffix in SITE_PAGE_SUFFIXES)
+        candidates.extend((content / raw_stem / f"{SITE_INDEX_STEM}{suffix}", content) for suffix in SITE_PAGE_SUFFIXES)
+        if not raw_part.endswith(SITE_ROUTE_SEPARATOR):
+            candidates.append((public / raw_stem, public))
+        candidates.append((public / raw_stem / SITE_PUBLIC_INDEX, public))
+
+    for candidate, root in candidates:
+        if candidate.resolve().is_relative_to(root) and candidate.is_file():
+            return candidate
+    fallback, root = candidates[0]
+    if not fallback.resolve().is_relative_to(root):
+        return invalid
+    return fallback
 
 
 def link_target(path: Path, target: str) -> Path | None:
     """The file a link denotes, unresolved, or None when it names no file here.
 
     A repository blob URL denotes the path after its prefix and a site route
-    denotes a page under the content root; any other absolute URL, a mail or
-    phone link and a bare anchor denote nothing on disk. A leading ``/`` is
-    repository-root-relative; anything else is relative to the linking
-    document.
+    (site-absolute or published site URL) denotes a page or static asset under
+    the site root; any other absolute URL, a mail or phone link and a bare
+    anchor denote nothing on disk. A leading ``/`` is repository-root-relative;
+    anything else is relative to the linking document.
     """
     for prefix in REPO_BLOB_URL_PREFIXES:
         if target.startswith(prefix):
             return REPO / file_part(target[len(prefix) :])
-    if target.startswith(SITE_ROUTE_PREFIX):
+    if is_site_target(target):
         return site_route_page(target)
     if target.startswith(SKIP_PREFIXES):
         return None
@@ -775,17 +863,45 @@ def link_target(path: Path, target: str) -> Path | None:
     return path.parent / part
 
 
-def code_citations(path: Path) -> Iterator[tuple[int, str]]:
+def code_citations(path: Path, lines: Sequence[str] | None = None) -> Iterator[tuple[int, str]]:
     """Yield (line number, cited path) for every design-document path in a code file.
 
     Citations are repository-root paths by convention, so nothing is resolved
     relative to the citing file. Code fences and inline code are not stripped
     here: in a comment, backticks are how a path is quoted, not a sign that it
-    is a specimen.
+    is a specimen. ``lines`` avoids re-reading ``path`` when the caller has
+    already read it.
     """
-    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    source = path.read_text(encoding=UTF8_ENCODING).splitlines() if lines is None else lines
+    for lineno, line in enumerate(source, start=1):
         for m in CITATION_RE.finditer(line):
             yield lineno, m.group(0)
+
+
+def code_site_urls(path: Path, lines: Sequence[str] | None = None) -> Iterator[tuple[int, str]]:
+    """Yield (line number, url) for every literal published site URL in a code file.
+
+    URLs containing template, glob, ellipsis, angle-bracket, or printf-style
+    format placeholders are skipped so specimen or interpolated strings are not
+    misread as literal routes. ``lines`` avoids re-reading ``path`` when the
+    caller has already read it.
+    """
+    source = path.read_text(encoding=UTF8_ENCODING).splitlines() if lines is None else lines
+    for lineno, line in enumerate(source, start=1):
+        for m in SITE_PUBLISHED_URL_RE.finditer(line):
+            raw = m.group(0)
+            if (
+                SITE_URL_ELLIPSIS in raw
+                or any(ch in raw for ch in SITE_URL_TEMPLATE_CHARS)
+                or SITE_URL_FORMAT_RE.search(raw)
+            ):
+                continue
+            trailing = line[m.end() : m.end() + 1]
+            if trailing in SITE_URL_TEMPLATE_CHARS or SITE_URL_ANGLE_PLACEHOLDER_RE.match(line, m.end()):
+                continue
+            url = raw.rstrip(SITE_URL_TRAILING_PUNCTUATION)
+            if url:
+                yield lineno, url
 
 
 def anchor_page(path: Path, target: str, tracked: set[Path]) -> Path | None:
@@ -822,21 +938,31 @@ def check_file(
     tracked: set[Path],
     links: Iterable[tuple[int, str]] | None = None,
     anchors: AnchorCache | None = None,
+    redirects: frozenset[str] | None = None,
 ) -> list[str]:
-    """Report every relative link in a document whose target is not tracked, and every fragment its page lacks.
+    """Report every broken relative link, site route, published site URL, and section anchor in a document.
 
     ``links`` is the document's links when the caller has read them already;
     ``main()`` reads each document once and hands the same links here and to
     ``reached_files()``. ``anchors`` is the run's cache of each page's anchors,
-    shared the same way. A break in ``BROKEN_ANCHOR_ALLOWLIST`` is not
+    shared the same way, and ``redirects`` is the site's configured redirects
+    from ``astro.config.mjs``. A break in ``BROKEN_ANCHOR_ALLOWLIST`` is not
     reported; ``check_anchor_allowlist()`` reports the entry once it is stale.
     """
     problems: list[str] = []
     anchors = {} if anchors is None else anchors
+    redirects = site_redirects() if redirects is None else redirects
     rel = path.relative_to(REPO)
     for lineno, target in markdown_links(path) if links is None else links:
-        if not target.startswith(REPO_BLOB_URL_PREFIXES) and not target.startswith(SKIP_PREFIXES):
-            resolved = link_target(path, target)  # a remote resource or a Starlight route: existence is not checked here
+        if is_site_target(target):
+            if site_route_stem(target) in redirects:
+                continue
+            resolved = site_route_page(target).resolve()
+            if resolved not in tracked:
+                problems.append(f"{rel}:{lineno}: broken link -> {target}")
+                continue
+        elif not target.startswith(REPO_BLOB_URL_PREFIXES) and not target.startswith(SKIP_PREFIXES):
+            resolved = link_target(path, target)
             if resolved is not None and resolved.resolve() not in tracked and not resolved.is_dir():
                 problems.append(f"{rel}:{lineno}: broken link -> {target}")
                 continue
@@ -873,16 +999,37 @@ def check_anchor_allowlist(
     return problems
 
 
-def check_code_file(path: Path, tracked: set[Path], citations: Iterable[tuple[int, str]] | None = None) -> list[str]:
-    """Report every design-document path cited in a code file that is not tracked.
+def check_code_file(
+    path: Path,
+    tracked: set[Path],
+    citations: Iterable[tuple[int, str]] | None = None,
+    site_urls: Iterable[tuple[int, str]] | None = None,
+    anchors: AnchorCache | None = None,
+    redirects: frozenset[str] | None = None,
+) -> list[str]:
+    """Report every broken design-document citation or published site URL in a code file.
 
-    ``citations`` is the file's citations when the caller has read them already.
+    ``citations`` and ``site_urls`` are what the caller has read already;
+    ``anchors`` and ``redirects`` are shared across the run.
     """
     problems: list[str] = []
+    anchors = {} if anchors is None else anchors
+    redirects = site_redirects() if redirects is None else redirects
+    rel = path.relative_to(REPO)
     for lineno, cited in code_citations(path) if citations is None else citations:
         if (REPO / cited).resolve() not in tracked:
-            rel = path.relative_to(REPO)
             problems.append(f"{rel}:{lineno}: broken citation -> {cited}")
+    for lineno, url in code_site_urls(path) if site_urls is None else site_urls:
+        if site_route_stem(url) in redirects:
+            continue
+        resolved = site_route_page(url).resolve()
+        if resolved not in tracked:
+            problems.append(f"{rel}:{lineno}: broken link -> {url}")
+            continue
+        if FRAGMENT_MARK in url and resolved.suffix in MARKDOWN_SUFFIXES:
+            fragment = fragment_part(url)
+            if fragment and fragment not in page_anchors(resolved, anchors, site=True):
+                problems.append(f"{rel}:{lineno}: broken anchor -> {url}")
     return problems
 
 
@@ -924,6 +1071,29 @@ def strip_js_comments(text: str) -> str:
     return JS_STRING_OR_COMMENT_RE.sub(keep_or_drop, text)
 
 
+def js_balanced_block(
+    text: str,
+    start_re: re.Pattern[str],
+    token_re: re.Pattern[str],
+    open_char: str,
+    close_char: str,
+) -> str:
+    """The balanced ``open_char``..``close_char`` block opened by ``start_re``, or "" when absent."""
+    start = start_re.search(text)
+    if start is None:
+        return ""
+    opened = start.end() - 1
+    depth = 0
+    for token in token_re.finditer(text, opened):
+        if token.group() == open_char:
+            depth += 1
+        elif token.group() == close_char:
+            depth -= 1
+            if depth == 0:
+                return text[opened : token.end()]
+    return text[opened:]
+
+
 def sidebar_array(text: str) -> str:
     """The ``sidebar: [...]`` array in comment-stripped config text, or "" when there is none.
 
@@ -931,19 +1101,7 @@ def sidebar_array(text: str) -> str:
     and reads as empty, which reports every hand-listed page: the loud
     direction, and the signal to teach this function the new shape.
     """
-    start = SITE_SIDEBAR_START_RE.search(text)
-    if start is None:
-        return ""
-    opened = start.end() - 1
-    depth = 0
-    for token in SIDEBAR_TOKEN_RE.finditer(text, opened):
-        if token.group() == SIDEBAR_OPEN:
-            depth += 1
-        elif token.group() == SIDEBAR_CLOSE:
-            depth -= 1
-            if depth == 0:
-                return text[opened : token.end()]
-    return text[opened:]
+    return js_balanced_block(text, SITE_SIDEBAR_START_RE, SIDEBAR_TOKEN_RE, SIDEBAR_OPEN, SIDEBAR_CLOSE)
 
 
 def sidebar_values(pattern: re.Pattern[str], text: str) -> Iterator[str]:
@@ -954,7 +1112,40 @@ def sidebar_values(pattern: re.Pattern[str], text: str) -> Iterator[str]:
             yield value
 
 
-def site_sidebar() -> tuple[frozenset[str], frozenset[Path]]:
+def redirects_object(text: str) -> str:
+    """The ``redirects: {...}`` object in comment-stripped config text, or "" when there is none."""
+    return js_balanced_block(text, SITE_REDIRECTS_START_RE, REDIRECTS_TOKEN_RE, REDIRECTS_OPEN, REDIRECTS_CLOSE)
+
+
+def site_config_text() -> str:
+    """The site config with JavaScript comments removed, or "" when no config exists."""
+    config = REPO / SITE_CONFIG
+    if not config.is_file():
+        return ""
+    return strip_js_comments(config.read_text(encoding=UTF8_ENCODING))
+
+
+def site_redirects(config_text: str | None = None) -> frozenset[str]:
+    """The normalized route stems configured under ``redirects:`` in the site config."""
+    text = redirects_object(site_config_text() if config_text is None else config_text)
+    if not text:
+        return frozenset()
+    routes: set[str] = set()
+    depth = 0
+    for match in SITE_REDIRECT_TOKEN_RE.finditer(text):
+        brace = match.group("brace")
+        if brace == REDIRECTS_OPEN:
+            depth += 1
+        elif brace == REDIRECTS_CLOSE:
+            depth -= 1
+        elif match.group("key") is not None and depth == 1:
+            value = match.group("value")
+            if JS_INTERPOLATION not in value:
+                routes.add(value.strip(SITE_ROUTE_SEPARATOR))
+    return frozenset(routes)
+
+
+def site_sidebar(config_text: str | None = None) -> tuple[frozenset[str], frozenset[Path]]:
     """The autogenerated directories and the pages the sidebar lists, from the site config.
 
     Both are empty when there is no site config, which leaves every site page
@@ -962,17 +1153,25 @@ def site_sidebar() -> tuple[frozenset[str], frozenset[Path]]:
     A commented-out entry or group is read as absent. A page is listed by a
     ``link:`` route, a ``slug:``, or the bare-string shorthand for one.
     """
-    config = REPO / SITE_CONFIG
-    if not config.is_file():
+    stripped = site_config_text() if config_text is None else config_text
+    if not stripped:
         return frozenset(), frozenset()
-    text = sidebar_array(strip_js_comments(config.read_text(encoding="utf-8")))
+    text = sidebar_array(stripped)
     directories = frozenset(
         SITE_CONTENT_DIR + d.strip(SITE_ROUTE_SEPARATOR) + SITE_ROUTE_SEPARATOR
         for d in sidebar_values(SITE_AUTOGENERATE_RE, text)
     )
     routes = [r for r in sidebar_values(SITE_SIDEBAR_LINK_RE, text) if r.startswith(SITE_ROUTE_SEPARATOR)]
+    index_suffix = f"{SITE_ROUTE_SEPARATOR}{SITE_INDEX_STEM}"
     for pattern in (SITE_SIDEBAR_SLUG_RE, SITE_SIDEBAR_SHORTHAND_RE):
-        routes += [SITE_ROUTE_SEPARATOR + slug + SITE_ROUTE_SEPARATOR for slug in sidebar_values(pattern, text)]
+        for slug in sidebar_values(pattern, text):
+            stripped_slug = slug.strip(SITE_ROUTE_SEPARATOR)
+            if stripped_slug == SITE_INDEX_STEM:
+                routes.append(SITE_ROUTE_SEPARATOR)
+            elif stripped_slug.endswith(index_suffix):
+                routes.append(SITE_ROUTE_SEPARATOR + stripped_slug[: -len(index_suffix)] + SITE_ROUTE_SEPARATOR)
+            else:
+                routes.append(SITE_ROUTE_SEPARATOR + stripped_slug + SITE_ROUTE_SEPARATOR)
     pages = frozenset(site_route_page(route).resolve() for route in routes)
     return directories, pages
 
@@ -1072,27 +1271,33 @@ def main() -> int:
         print("ERROR: no Markdown files found.", file=sys.stderr)
         return 1
 
-    # Each document, code file and the site config is read once; the broken-link
-    # checks and the reachability walk read the same links and citations.
+    # Each document, code file, and the site config is read once; the
+    # broken-link checks and the reachability walk share those reads.
     tracked = tracked_paths()
     problems: list[str] = []
     links = {f.resolve(): tuple(markdown_links(f)) for f in files}
     anchors: AnchorCache = {}
+    config_text = site_config_text()
+    redirects = site_redirects(config_text)
     for f in files:
-        problems.extend(check_file(f, tracked, links[f.resolve()], anchors))
+        problems.extend(check_file(f, tracked, links[f.resolve()], anchors, redirects))
     problems.extend(check_anchor_allowlist(tracked, links, anchors))
 
     code = tracked_code()
-    citations = {f: tuple(code_citations(f)) for f in code}
+    citations: dict[Path, tuple[tuple[int, str], ...]] = {}
     for f in code:
-        problems.extend(check_code_file(f, tracked, citations[f]))
+        lines = f.read_text(encoding=UTF8_ENCODING).splitlines()
+        file_citations = tuple(code_citations(f, lines))
+        file_urls = tuple(code_site_urls(f, lines))
+        citations[f] = file_citations
+        problems.extend(check_code_file(f, tracked, file_citations, file_urls, anchors, redirects))
 
-    sidebar = site_sidebar()
+    sidebar = site_sidebar(config_text)
     problems.extend(check_unlinked(files, reached_files(files, code, links, citations, sidebar), sidebar[0]))
 
     print(
-        f"Checked relative links and section anchors in {len(files)} Markdown files "
-        f"and design-doc citations in {len(code)} code files, "
+        f"Checked links, site routes and section anchors in {len(files)} Markdown files "
+        f"and design-doc citations and published site URLs in {len(code)} code files, "
         f"and that a reader reaches every document "
         f"({len(BROKEN_ANCHOR_ALLOWLIST)} broken anchors and {len(UNLINKED_ALLOWLIST)} unreachable documents allowlisted)."
     )
@@ -1104,7 +1309,10 @@ def main() -> int:
         for p in problems:
             print(f"    {p}", file=sys.stderr)
         return 1
-    print("All relative links, section anchors and design-doc citations resolve, and a reader reaches every document.")
+    print(
+        "All relative links, site routes, section anchors, design-doc citations and published site URLs resolve, "
+        "and a reader reaches every document."
+    )
     return 0
 
 

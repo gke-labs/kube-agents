@@ -1148,69 +1148,16 @@ class Tokens(Base):
         self.assertIn("(flat vs last week on the same scenarios)", we.chat_tokens(week))
         self.assertIn("; flat vs last week on the same scenarios", page)
 
-    def test_rep_cache(self):
-        self.assertIsNone(we.rep_cache({"n": 1}))
-        # No split (the inject transport, a line from before the split): no rate.
-        self.assertIsNone(we.rep_cache({"tokens": {"input": 9, "output": 1, "total": 10, "partial": False}}))
-        self.assertEqual(we.rep_cache({"tokens": {"input": 10, "cached": 70, "cache_write": 20, "total": 101}}), (70, 100))
-        # No cache_write: zero, so the prompt is input + cached.
-        self.assertEqual(we.rep_cache({"tokens": {"input": 30, "cached": 70, "total": 101}}), (70, 100))
-        self.assertIsNone(we.rep_cache({"tokens": {"input": None, "cached": 70, "total": 101}}))
-
-    def test_the_cache_hit_rate_pools_the_full_counts_that_carry_the_split(self):
-        # This week chat reps read 60 of every 100 prompt tokens from cache
-        # and cost reps 90; obs carries no split, and a partial cost rep's
-        # split is left out like its count.
-        def split(day, case, n):
-            return {"chat": (40, 60, 0), "cost": (5, 90, 5)}.get(CASES[case]) if day in THIS_WEEK else None
-
-        runs = with_tokens(timed_runs(), lambda day, case: LAST_WEEK_TOKENS if day in LAST_WEEK else THIS_WEEK_TOKENS[CASES[case]],
-                           partial=lambda day, case, n: day in THIS_WEEK and CASES[case] == "cost" and n == 1)
+    def test_prompt_cache_split_is_not_shown_on_the_tile_or_chat_line(self):
+        runs = with_tokens(timed_runs(), lambda day, case: LAST_WEEK_TOKENS if day in LAST_WEEK else THIS_WEEK_TOKENS[CASES[case]])
         for r in runs:
-            day = int(r["started"][8:10])
             for t in r["tasks"]:
                 for rep in t["reps"]:
-                    parts = split(day, t["name"], rep["n"])
-                    if parts is not None:
-                        rep["tokens"].update(dict(zip(("input", "cached", "cache_write"), parts)))
-                        if rep["tokens"]["partial"]:
-                            rep["tokens"]["cached"] = 0
+                    rep["tokens"].update(input=30, cached=60, cache_write=10)
         week, page = self.produce_week(runs)
-        overall = week["overall"]
-        # 63 chat reps and 42 full cost reps: (63*60 + 42*90) / (105*100).
-        self.assertEqual(overall["cache_runs"], 105)
-        self.assertEqual(overall["cached_tokens"], 63 * 60 + 42 * 90)
-        self.assertEqual(overall["prompt_tokens"], 105 * 100)
-        self.assertEqual(we.tokens_figures(overall)["cache_pct"], 72)
-        line = "🔢 Tokens: typical 120k per scenario run (▲ 20% vs last week on the same scenarios) · 72% of prompt from cache · 21 partial"
-        self.assertEqual(we.chat_tokens(week), line)
-        self.assertEqual(card_texts(we.chat_card(week)["card"]["sections"][3])[1], line)
-        self.assertIn("one repetition of one scenario, all agents; middle of 147 counted runs; &#9650; 20% vs last week on the same scenarios; "
-                      "72% of prompt tokens read from cache (105 runs); 21 partial left out<", page)
-
-    def test_a_cache_share_from_few_runs_or_small_coverage_stays_off_the_tile(self):
-        # Below the absolute run floor, even at 100% coverage.
-        figures = {"typical": "556k", "pct": None, "partial": 0, "counted": 20, "cache_pct": 74, "cache_runs": 20}
-        self.assertNotIn("cache", we.tokens_tile_text(figures)[1])
-        # Above 30 runs, but only 50 of 2000 counted runs (2.5% < 50% floor).
-        figures = {"typical": "500k", "pct": None, "partial": 0, "counted": 2000, "cache_pct": 60, "cache_runs": 50}
-        self.assertNotIn("cache", we.tokens_tile_text(figures)[1])
-        # Meets both floors (30+ runs and >= 50% of counted runs).
-        figures = {"typical": "556k", "pct": None, "partial": 0, "counted": 60, "cache_pct": 74, "cache_runs": we.TOKENS_CACHE_MIN_RUNS}
-        self.assertIn("74% of prompt tokens read from cache (30 runs)", we.tokens_tile_text(figures)[1])
-
-    def test_a_cache_share_from_few_runs_or_small_coverage_stays_off_the_chat_line(self):
-        week, _ = self.produce_week(tokened_runs())
-        figures = we.tokens_figures(week["overall"])
-        with unittest.mock.patch.object(we, "tokens_figures", return_value=figures):
-            figures.update(cache_pct=74, cache_runs=6)
-            self.assertNotIn("cache", we.chat_tokens(week))
-            # 30 of 168 counted runs is below the 50% coverage floor.
-            figures["cache_runs"] = we.TOKENS_CACHE_MIN_RUNS
-            self.assertNotIn("cache", we.chat_tokens(week))
-            # Half of 168 counted runs meets both floors.
-            figures["cache_runs"] = figures["counted"] // 2
-            self.assertIn("74% of prompt from cache", we.chat_tokens(week))
+        self.assertNotIn("cache", we.chat_tokens(week).lower())
+        self.assertNotIn("cache", card_texts(we.chat_card(week)["card"]["sections"][3])[1].lower())
+        self.assertNotIn("cache", page.lower())
 
     def test_the_page_and_the_card_show_the_same_numbers(self):
         for runs in (tokened_runs(), with_tokens(timed_runs(), lambda day, case: 1_234_567),
