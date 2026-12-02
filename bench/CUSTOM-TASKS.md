@@ -107,7 +107,10 @@ cluster call with their namespace, stack name, labels and manifest, leaving the 
 the leftover pre-clear and the teardown to it. Prefer a module to inlining the text with `file()`, which
 costs `shellcheck -x` its ability to follow the call and puts the whole helper into every rendered
 plan — and whose interpolation, placed at a smaller indent than the heredoc body, silently sets the
-`<<-` dedent to zero and leaves every embedded heredoc terminator indented.
+`<<-` dedent to zero and leaves every embedded heredoc terminator indented. A `local-exec` command is
+one argument of one exec, which Linux caps at 131,072 bytes, so a script embedded as base64 counts once
+per copy: write it to a file once at the top of the command and feed it from there.
+`tests/test_prebuilt_command_size.py` renders the heredoc commands of each prebuilt stack's `main.tf` with their embedded files and holds them under the cap.
 
 The deployer only reads `*.tf` and `*.tf.json` in the stack directory itself and never descends into
 modules, so re-declare every variable you want to reach a module in the stack's own `variables.tf`
