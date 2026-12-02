@@ -252,6 +252,16 @@ type Config struct {
 	// on a profile pod, whose worker makes its file beside the task token.
 	WriteRefusalDir string
 
+	// TurnCredentialFile is a session pod's per-turn credential file
+	// (CREDENTIAL_PROXY_TASK_TOKEN_FILE, on a tmpfs emptyDir the gateway
+	// mounts). Every turn removes whatever is there first, writes the token
+	// of a turn whose submission carries a sessionTurnCredential part, names
+	// the file in that turn's harness environment only, and removes it when
+	// the turn ends, however it ends (turncredential.go). Empty on a profile
+	// pod, whose worker writes its own task token, and on a session pod
+	// rendered without the mount: the adapter then touches no file.
+	TurnCredentialFile string
+
 	// TaskDeadline bounds the harness wall clock below the pod's own
 	// activeDeadlineSeconds so the failure is ours to report, not the
 	// enforcer's.
@@ -654,6 +664,9 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 		return Result{}, err
 	}
 	defer closeBus()
+	// A file an earlier process of this pod left goes before anything waits
+	// or runs.
+	removeTurnCredential(cfg.TurnCredentialFile, cfg.Logger)
 	if cfg.Warm {
 		return runWarm(ctx, cfg, b)
 	}
@@ -860,6 +873,9 @@ type turnOutcome struct {
 // own on.
 func (a *adapter) execute(ctx context.Context, origin *lib.Envelope, originSeq uint64, plan turnPlan) turnOutcome {
 	a.costSeen, a.costKnown = plan.costSeen, plan.costKnown
+	// Removed after the run however it ends, a panic included: a later turn
+	// or a wake never sees this one's credential.
+	defer a.beginTurnCredential(origin)()
 	var out turnOutcome
 	if perr := taskguard.Guard(a.log, "task", []any{"task", a.cfg.TaskID}, func() {
 		out = a.run(ctx, origin, originSeq, plan)
