@@ -2094,12 +2094,13 @@ def record_write_refusal(status: int, payload, route: str, verb_words) -> None:
 
 
 def record_kubectl_write_attempt(argv: list[str], exit_code: int) -> None:
-    """Record a session pod's kubectl call that tried a change and failed.
+    """Record a kubectl call through kube-proxy that tried a change and failed.
 
-    A session pod's kubectl reaches the cluster through kube-proxy, not the
-    broker, so no broker answer marks its refusal. The kubectl wrapper calls
-    this after a non-zero exit. The record is written when KUBE_PROXY_MODE_ENV,
-    which the gateway sets from the mode the operator gives kube-proxy, is a
+    A session pod's kubectl, and a profile worker's the operator routes there,
+    reaches the cluster through kube-proxy, not the broker, so no broker answer
+    marks its refusal. The kubectl wrapper calls this after a non-zero exit.
+    The record is written when KUBE_PROXY_MODE_ENV, which the gateway sets on a
+    session pod and the operator on a routed worker from kube-proxy's mode, is a
     read-only mode and the argv tries a change that mode refuses
     (command_policy.kubectl_write_attempt). It reads the argv and the exit
     code, never what kubectl printed, and a failure before kubectl reached the
