@@ -856,6 +856,51 @@ class TestSendNotification(unittest.TestCase):
     @patch('platform_mcp_server.subprocess.run')
     @patch.dict(os.environ, {
         **BLANK_CHAT_ENV,
+        'SLACK_BOT_TOKEN': 'xoxb-dummy',
+        'A2A_NOTIFY_CONVERSATIONS': 'slack',
+    })
+    def test_send_notification_links_go_as_a_chat_file_through_the_gateway(self, mock_run, mock_env):
+        mock_env.return_value = {}
+        pr = "https://github.com/example/infra/pull/12"
+        seen = {}
+
+        def run(argv, **kwargs):
+            path = argv[argv.index("--chat-file") + 1]
+            with open(path, encoding="utf-8") as handle:
+                seen["chat"] = json.load(handle)
+            seen["argv"], seen["path"] = argv, path
+            return MagicMock(stdout='{"ok": true}')
+
+        mock_run.side_effect = run
+        result = send_notification("Upgrade ready", links=[{"text": "Review PR", "url": pr, "primary": True}])
+        self.assertIn("SUCCESS: Notification posted to slack", result)
+        self.assertEqual(seen["argv"][:4], ["a2a", "notify", "--platform", "slack"])
+        self.assertEqual(seen["argv"][-2:], ["--", f"Upgrade ready\n\n[Review PR]({pr})"])
+        self.assertEqual(seen["chat"]["detail"], "Upgrade ready")
+        self.assertEqual(seen["chat"]["links"], [{"text": "Review PR", "url": pr, "primary": True}])
+        self.assertFalse(os.path.exists(seen["path"]))
+
+    @patch('platform_mcp_server._run_env')
+    @patch('platform_mcp_server.subprocess.run')
+    @patch.dict(os.environ, {
+        **BLANK_CHAT_ENV,
+        'GOOGLE_CHAT_HOME_CHANNEL': 'spaces/AAAA',
+    })
+    def test_send_notification_links_fall_back_to_text_off_the_gateway(self, mock_run, mock_env):
+        mock_env.return_value = {}
+        mock_run.return_value = MagicMock(stdout="posted")
+        pr = "https://github.com/example/infra/pull/12"
+        result = send_notification("alert", links=[{"text": "PR", "url": pr}])
+        self.assertIn("SUCCESS: Notification posted to google_chat", result)
+        mock_run.assert_called_once_with(
+            ["hermes", "send", "--to", "google_chat:spaces/AAAA", f"alert\n\n[PR]({pr})"],
+            capture_output=True, text=True, check=True, env={}, timeout=None, stdin=subprocess.DEVNULL
+        )
+
+    @patch('platform_mcp_server._run_env')
+    @patch('platform_mcp_server.subprocess.run')
+    @patch.dict(os.environ, {
+        **BLANK_CHAT_ENV,
         'GOOGLE_CHAT_HOME_CHANNEL': 'spaces/AAAA',
     })
     def test_send_notification_google_chat_only(self, mock_run, mock_env):

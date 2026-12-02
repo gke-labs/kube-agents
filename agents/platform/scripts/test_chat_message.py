@@ -285,5 +285,50 @@ class MarkTest(unittest.TestCase):
         self.assertEqual(cm.mark("Fleet!", "maybe"), {})
 
 
+class NotificationMessageTest(unittest.TestCase):
+    PR = "https://github.com/example/infra/pull/12"
+    CONSOLE = "https://console.cloud.google.com/kubernetes/list"
+
+    def test_links_become_buttons_under_the_text(self):
+        chat = cm.notification_message("**Upgrade ready**", [
+            {"text": "Review PR", "url": self.PR, "primary": True},
+            {"text": "Console", "url": self.CONSOLE},
+        ])
+        self.assertEqual(chat, {
+            "schema": cm.SCHEMA,
+            "detail": "**Upgrade ready**",
+            "links": [{"text": "Review PR", "url": self.PR, "primary": True},
+                      {"text": "Console", "url": self.CONSOLE}],
+        })
+
+    def test_one_primary_at_most(self):
+        chat = cm.notification_message("x", [
+            {"text": "a", "url": self.PR, "primary": True},
+            {"text": "b", "url": self.CONSOLE, "primary": True},
+        ])
+        self.assertEqual([link.get("primary") for link in chat["links"]], [True, None])
+
+    def test_unsafe_and_excess_links_are_dropped(self):
+        entries = [{"text": "bad", "url": "javascript:alert(1)"},
+                   {"text": "user", "url": "https://console.cloud.google.com@evil.example/"},
+                   {"text": "misnamed https://other.example", "url": self.PR}]
+        entries += [{"text": f"pr {i}", "url": f"{self.PR}{i}"} for i in range(cm.LINKS_MAX + 2)]
+        chat = cm.notification_message("x", entries)
+        self.assertEqual(len(chat["links"]), cm.LINKS_MAX)
+        self.assertEqual(chat["links"][0]["text"], "pr 0")
+
+    def test_no_layout_without_a_link_or_past_detail(self):
+        self.assertIsNone(cm.notification_message("x", []))
+        self.assertIsNone(cm.notification_message("x", [{"text": "bad", "url": "ftp://x"}]))
+        self.assertIsNone(cm.notification_message("x" * (cm.DETAIL_MAX + 1), [{"text": "PR", "url": self.PR}]))
+
+    def test_the_fallback_carries_the_links(self):
+        chat = cm.notification_message("done", [{"text": "PR", "url": self.PR},
+                                                {"text": "Console", "url": self.CONSOLE}])
+        self.assertEqual(cm.notification_text("done", chat),
+                         f"done\n\n[PR]({self.PR}) · [Console]({self.CONSOLE})")
+        self.assertEqual(cm.notification_text("done", None), "done")
+
+
 if __name__ == "__main__":
     unittest.main()

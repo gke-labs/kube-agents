@@ -321,7 +321,7 @@ def subprocess_timeout(target: str, default: float | None) -> float | None:
 
 
 def command(target: str, message: str, json_output: bool = True, hermes_bin: str = HERMES_CLI,
-            wait_seconds: float | None = None, update: str = "") -> list[str]:
+            wait_seconds: float | None = None, update: str = "", chat_path: str = "") -> list[str]:
     """The argv that posts ``message`` to ``target``.
 
     ``target`` is a ``hermes send --to`` target. ``json_output`` asks the
@@ -330,7 +330,10 @@ def command(target: str, message: str, json_output: bool = True, hermes_bin: str
     caller with a deadline shorter than the CLI's default. ``update`` names the
     message on the gateway path (``a2a notify --update``), so a later notify
     with the same key in the same conversation or home thread edits it; the
-    Hermes path has no such key and ignores it.
+    Hermes path has no such key and ignores it. ``chat_path`` names a
+    ``kube-agents.chat/v1`` message file the gateway lays the post out with,
+    ``message`` as its fallback (``a2a notify --chat-file``); the Hermes path
+    posts ``message`` and ignores it.
     """
     platform, _, rest = target.partition(":")
     if not routes(platform):
@@ -350,6 +353,8 @@ def command(target: str, message: str, json_output: bool = True, hermes_bin: str
         argv += ["--timeout", f"{max(1, int(wait_seconds))}s"]
     if update:
         argv += ["--update", update]
+    if chat_path:
+        argv += ["--chat-file", chat_path]
     if thread:
         # A Slack thread is a bare ts, which names no channel: it goes out
         # qualified by the target's own channel, and the gateway posts it only

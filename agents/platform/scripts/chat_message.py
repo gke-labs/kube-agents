@@ -58,6 +58,9 @@ FOLD_TITLE_MAX = 40
 FOLD_TEXT_MAX = 12000
 CHOICES_MAX = 10
 LINKS_MAX = 10
+#: How a notification's text fallback carries its link buttons: after a blank line, one line.
+NOTIFICATION_LINKS_SEPARATOR = "\n\n"
+NOTIFICATION_LINK_JOIN = " · "
 REPLY_MAX = 400
 PLAN_RESULT_MAX = 256
 PLAN_ID_MAX = 64
@@ -266,6 +269,38 @@ def _links(pairs: Iterable[Any], primary_first: bool = False) -> list[dict]:
             link["primary"] = True
         out.append(link)
     return out
+
+
+def notification_message(text: str, entries: Iterable[Any]) -> dict | None:
+    """A notification's text with link buttons, or None when it posts as plain text.
+
+    ``entries`` are ``{"text", "url", "primary"}`` mappings, kept or dropped as
+    :func:`_links` keeps them, at most :data:`LINKS_MAX`; the first one asking for
+    ``primary`` is the only primary. None when no link survives or the text does
+    not fit ``detail``.
+    """
+    links: list[dict] = []
+    for entry in entries or ():
+        kept = _links([entry])
+        if not kept or len(links) >= LINKS_MAX:
+            continue
+        link = kept[0]
+        if (isinstance(entry, Mapping) and entry.get("primary") is True
+                and not any(seen.get("primary") for seen in links)):
+            link["primary"] = True
+        links.append(link)
+    if not links or len(text) > DETAIL_MAX:
+        return None
+    return message(detail=text, links=links)
+
+
+def notification_text(text: str, chat: Mapping[str, Any] | None) -> str:
+    """The fallback of :func:`notification_message`: ``text``, then each link as a markdown link."""
+    links = (chat or {}).get("links") or []
+    if not links:
+        return text
+    return text + NOTIFICATION_LINKS_SEPARATOR + NOTIFICATION_LINK_JOIN.join(
+        f"[{link['text']}]({link['url']})" for link in links)
 
 
 def ask_kind(text: str | None) -> str:

@@ -22,7 +22,11 @@ from agent_common_server import _run_env
 from untrusted_text import strip_unsafe
 from chat_platforms import HOME_CHANNEL_ENV_SUFFIX, enabled_chat_platforms
 import chat_notify
+import chat_message
+import tempfile
 
+#: The chat message file `a2a notify --chat-file` reads for a notification's link buttons.
+NOTIFICATION_CHAT_FILE_SUFFIX = ".json"
 # send_notification gives `hermes send` no kill timeout, as before; a routed
 # send gets `a2a notify`'s own bound (chat_notify.subprocess_timeout).
 SEND_NOTIFICATION_TIMEOUT_SECONDS = None
@@ -918,7 +922,7 @@ def audit_log_searcher(project_id: str = "", cluster_name: str = "", location: s
 
 
 @mcp.tool()
-def send_notification(message: str, session_id: str = "") -> str:
+def send_notification(message: str, session_id: str = "", links: list[dict[str, Any]] | None = None) -> str:
     """
     Post a formatted alert or operational notification directly to configured chat platforms (Google Chat and/or Slack).
 
@@ -935,9 +939,16 @@ def send_notification(message: str, session_id: str = "") -> str:
     guessing which repo was meant. If you cannot resolve the URL, name the
     artifact plainly — never construct or guess one.
 
+    `links` draws those artifacts as buttons under the message where the
+    gateway lays it out (Slack, Google Chat, Microsoft Teams): the pull request
+    to review, the console page to open. Elsewhere, or when the message is too
+    long to lay out, they are appended to the text as markdown links, so the
+    message itself need not repeat them.
+
     Args:
         message: The plaintext or markdown-formatted message string to post.
         session_id: The active session ID (e.g. k8s-evt-XYZ) to route the notification as a threaded reply. Optional.
+        links: Up to 10 buttons, each {"text": label, "url": full https URL, "primary": true on the one main action}. Optional.
     """
     import urllib.request
     import json
@@ -957,6 +968,8 @@ def send_notification(message: str, session_id: str = "") -> str:
     # routed platform itself, per platform rather than as an append, so nothing
     # is lost with the copy.
     enabled_platforms = enabled_chat_platforms()
+    chat = chat_message.notification_message(message, links or [])
+    fallback = chat_message.notification_text(message, chat)
     threaded_targets = []
     chat_id = None
     thread_id = None
@@ -974,12 +987,17 @@ def send_notification(message: str, session_id: str = "") -> str:
     def attempt(target: str) -> tuple[bool, str]:
         """Post to one target; report whether it landed and what to say about it."""
         platform_name = target.split(":", 1)[0]
+        chat_path = ""
         try:
+            if chat and chat_notify.routes(platform_name):
+                with tempfile.NamedTemporaryFile("w", suffix=NOTIFICATION_CHAT_FILE_SUFFIX, delete=False) as handle:
+                    json.dump(chat, handle)
+                    chat_path = handle.name
             # Stays in the agent pod. `hermes` is not cluster tooling: it needs
             # the profiles on the data PVC and the gateway on loopback, and the
             # sandbox image does not carry the binary.
             res = subprocess.run(
-                chat_notify.command(target, message, json_output=False),
+                chat_notify.command(target, fallback, json_output=False, chat_path=chat_path),
                 capture_output=True, text=True, check=True, env=_run_env(),
                 timeout=chat_notify.subprocess_timeout(target, SEND_NOTIFICATION_TIMEOUT_SECONDS),
                 # This process's stdin is the MCP JSON-RPC pipe; a child that
@@ -1003,6 +1021,12 @@ def send_notification(message: str, session_id: str = "") -> str:
             return False, f"ERROR: Failed to send notification to {platform_name}: {e.stderr.strip()}"
         except Exception as e:
             return False, f"ERROR: {platform_name}: {e}"
+        finally:
+            if chat_path:
+                try:
+                    os.unlink(chat_path)
+                except OSError:
+                    pass
 
     if session_id:
         try:
@@ -1080,7 +1104,7 @@ def send_notification(message: str, session_id: str = "") -> str:
         try:
             req = urllib.request.Request(
                 "http://127.0.0.1:8699/v1/incidents",
-                data=json.dumps({"chat_id": chat_id, "thread_id": thread_id, "report": message}).encode(),
+                data=json.dumps({"chat_id": chat_id, "thread_id": thread_id, "report": fallback}).encode(),
                 headers=_session_kv_headers({"Content-Type": "application/json"}), method="POST",
             )
             with _SESSION_KV_OPENER.open(req, timeout=2):

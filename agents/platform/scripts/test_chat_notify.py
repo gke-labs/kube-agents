@@ -316,6 +316,20 @@ class CommandTest(unittest.TestCase):
                 ["a2a", "notify", "--platform", "google_chat", "--", "x"],
             )
 
+    def test_a_chat_file_rides_the_gateway_path_only(self):
+        with mock.patch.dict(os.environ, ROUTED):
+            self.assertEqual(
+                chat_notify.command("google_chat:spaces/H:spaces/H/threads/T", "alert", json_output=False,
+                                    chat_path="/tmp/m.json"),
+                ["a2a", "notify", "--platform", "google_chat", "--chat-file", "/tmp/m.json",
+                 "--thread", "spaces/H/threads/T", "--", "alert"],
+            )
+        with mock.patch.dict(os.environ, {chat_notify.NOTIFY_PLATFORM_ENV: ""}):
+            self.assertEqual(
+                chat_notify.command("slack:C1", "alert", json_output=False, chat_path="/tmp/m.json"),
+                ["hermes", "send", "--to", "slack:C1", "alert"],
+            )
+
     def test_a_teams_thread_target_keeps_its_colon(self):
         # Every Teams conversation id carries a ":" ("19:…", "a:…"), and the
         # relay names a Teams thread's chat by the thread itself, so the
