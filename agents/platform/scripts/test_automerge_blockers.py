@@ -169,6 +169,8 @@ class TestGitHubBranchProtection(unittest.TestCase):
         def api(method, path, **kwargs):
             if path == "repos/org/infra":
                 return {"allow_auto_merge": True}
+            if path == "repos/org/infra/branches/main":
+                return {"name": "main", "protected": True}
             if path == "repos/org/infra/branches/main/protection":
                 return {
                     "required_pull_request_reviews": {
@@ -201,10 +203,27 @@ class TestGitHubBranchProtection(unittest.TestCase):
         self.assertTrue(prot["requireCodeOwners"])
         self.assertTrue(prot["hasBypassActors"])
 
+    def test_skips_classic_protection_when_branch_reports_unprotected(self):
+        def api(method, path, **kwargs):
+            if path == "repos/org/infra":
+                return {"allow_auto_merge": True}
+            if path == "repos/org/infra/branches/main":
+                return {"name": "main", "protected": False}
+            if path == "repos/org/infra/rules/branches/main":
+                return []
+            raise AssertionError(path)
+
+        res = self.forge.branch_protection(api, "org/infra", {"branch": "main"})
+        self.assertTrue(res["allowAutoMerge"])
+        self.assertEqual(res["protection"]["status"], "none")
+        self.assertEqual(res["protection"]["rulesetsStatus"], "none")
+
     def test_handles_unprotected_404_distinct_from_forbidden_403(self):
         def api(method, path, **kwargs):
             if path == "repos/org/infra":
                 return {"allow_auto_merge": False}
+            if path == "repos/org/infra/branches/main":
+                return {"name": "main", "protected": True}
             if path == "repos/org/infra/branches/main/protection":
                 raise forge_error(404, "Branch not protected")
             if path == "repos/org/infra/rules/branches/main":
@@ -220,6 +239,8 @@ class TestGitHubBranchProtection(unittest.TestCase):
     def test_handles_generic_404_as_unreadable(self):
         def api(method, path, **kwargs):
             if path == "repos/org/infra":
+                raise forge_error(404, "Not Found")
+            if path == "repos/org/infra/branches/main":
                 raise forge_error(404, "Not Found")
             if path == "repos/org/infra/branches/main/protection":
                 raise forge_error(404, "Not Found")

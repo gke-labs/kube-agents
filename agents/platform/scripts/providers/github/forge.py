@@ -1084,32 +1084,42 @@ class GitHubForge(Forge):
             if exc.status not in (HTTP_FORBIDDEN, HTTP_NOT_FOUND):
                 raise
 
+        branch_protected: bool | None = None
+        try:
+            branch_node = api("GET", f"repos/{repo}/branches/{quoted}")
+            if isinstance(branch_node, dict) and isinstance(branch_node.get("protected"), bool):
+                branch_protected = branch_node["protected"]
+        except WorkspaceError as exc:
+            if exc.status not in (HTTP_FORBIDDEN, HTTP_NOT_FOUND):
+                raise
+
         required_approvals = 0
         require_code_owners = False
         has_bypass_actors = False
         protection_status = PROTECTION_STATUS_NONE
         protection_reason = ""
-        try:
-            prot = api("GET", f"repos/{repo}/branches/{quoted}/protection")
-            protection_status = PROTECTION_STATUS_OK
-            reviews = prot.get("required_pull_request_reviews") if isinstance(prot, dict) else None
-            if isinstance(reviews, dict):
-                count = reviews.get("required_approving_review_count")
-                if isinstance(count, int) and not isinstance(count, bool) and count > 0:
-                    required_approvals = count
-                require_code_owners = bool(reviews.get("require_code_owner_reviews"))
-                bypass = reviews.get("bypass_pull_request_allowances")
-                if isinstance(bypass, dict) and any(bool(bypass.get(key)) for key in BYPASS_ALLOWANCE_KEYS):
-                    has_bypass_actors = True
-        except WorkspaceError as exc:
-            detail = f"{exc} {exc.fields.get('detail', '')}".lower()
-            if exc.status == HTTP_NOT_FOUND and BRANCH_NOT_PROTECTED_MARKER in detail:
-                protection_status = PROTECTION_STATUS_NONE
-            elif exc.status in (HTTP_FORBIDDEN, HTTP_NOT_FOUND):
-                protection_status = PROTECTION_STATUS_UNREADABLE
-                protection_reason = f"HTTP {exc.status}"
-            else:
-                raise
+        if branch_protected is not False:
+            try:
+                prot = api("GET", f"repos/{repo}/branches/{quoted}/protection")
+                protection_status = PROTECTION_STATUS_OK
+                reviews = prot.get("required_pull_request_reviews") if isinstance(prot, dict) else None
+                if isinstance(reviews, dict):
+                    count = reviews.get("required_approving_review_count")
+                    if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                        required_approvals = count
+                    require_code_owners = bool(reviews.get("require_code_owner_reviews"))
+                    bypass = reviews.get("bypass_pull_request_allowances")
+                    if isinstance(bypass, dict) and any(bool(bypass.get(key)) for key in BYPASS_ALLOWANCE_KEYS):
+                        has_bypass_actors = True
+            except WorkspaceError as exc:
+                detail = f"{exc} {exc.fields.get('detail', '')}".lower()
+                if exc.status == HTTP_NOT_FOUND and BRANCH_NOT_PROTECTED_MARKER in detail:
+                    protection_status = PROTECTION_STATUS_NONE
+                elif exc.status in (HTTP_FORBIDDEN, HTTP_NOT_FOUND):
+                    protection_status = PROTECTION_STATUS_UNREADABLE
+                    protection_reason = f"HTTP {exc.status}"
+                else:
+                    raise
 
         rulesets_status = PROTECTION_STATUS_NONE
         rulesets_reason = ""

@@ -194,7 +194,9 @@ When an install admin requests auto-merge from the autonomy dial, and periodical
 - It inspects workflow and CI files in the repository (`.github/workflows/*.{yml,yaml}`, `.gitlab-ci.yml`, `.gitlab/**/*.{yml,yaml}`) for a job referencing `kube-agents:auto-merge` or `kube-agents/auto-merge`.
 - On GitHub, it reads the repository's auto-merge setting, classic branch protection, and active branch rulesets to check required approvals, `CODEOWNERS` reviews, and bypass actors.
 
-Reading classic branch protection on GitHub requires the repository permission `Administration: read`. A stock kube-agents installation grants only `Contents`, `Pull requests`, and `Issues` in its GitHub App and token-minter scope policy. Without `Administration: read`, kube-agents shows `Could not verify unattended merge` on the dial row and rules pull request while still checking repository workflows. Granting `Administration: read` to both the GitHub App and the token-minter scope policy enables branch-protection inspection.
+Reading classic branch protection on GitHub requires `Administration: read`. A stock kube-agents installation keeps only `Contents`, `Pull requests`, and `Issues` (plus GitHub's automatic `Metadata: read`) so upgrades do not fail with HTTP 422 on unapproved permissions. Auto-merge settings, active branch rulesets (required approvals and `CODEOWNERS`), unprotected branches, and repository workflows all work with stock permissions.
+
+On a protected branch without `Administration: read`, kube-agents shows `Could not verify unattended merge` on the dial row and rules pull request while still checking workflows and active rulesets. GitHub also strips ruleset `bypass_actors` from read-only tokens, so kube-agents omits the bypass hint unless write access returns it. Granting `Administration: read` to both the GitHub App and the token-minter scope policy enables classic branch-protection reads.
 
 ## When an auto-merged fix is still broken
 
