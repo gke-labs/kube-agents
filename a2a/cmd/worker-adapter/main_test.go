@@ -802,8 +802,8 @@ func TestSessionTurnCredentialFile(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := map[string]string{
-				lib.EnvProfileWorker:                      tc.profileWorker,
-				workeradapter.EnvCredentialProxyTaskToken: tc.file,
+				lib.EnvProfileWorker:                         tc.profileWorker,
+				workeradapter.EnvCredentialProxySessionToken: tc.file,
 			}
 			if got := sessionTurnCredentialFile(tc.session, func(k string) string { return env[k] }); got != tc.want {
 				t.Fatalf("sessionTurnCredentialFile = %q, want %q", got, tc.want)

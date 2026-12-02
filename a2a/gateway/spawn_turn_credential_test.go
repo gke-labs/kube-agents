@@ -14,7 +14,7 @@ import (
 
 // A session pod with the cluster view, spawned for a turn or warm, mounts a
 // memory-backed emptyDir for the per-turn credential and names the file in
-// CREDENTIAL_PROXY_TASK_TOKEN_FILE, where the worker writes a turn's
+// CREDENTIAL_PROXY_SESSION_TOKEN_FILE, where the worker writes a turn's
 // sessionTurnCredential token (#5624). The mount is writable (the worker
 // writes it) and the volume tmpfs, so the token never reaches the node's
 // disk. A pod without the view has no broker, and gets neither.
@@ -48,7 +48,7 @@ func TestSessionPodsMountATmpfsForTheTurnCredential(t *testing.T) {
 			c := pod.Spec.Containers[0]
 			var env []string
 			for _, e := range c.Env {
-				if e.Name == "CREDENTIAL_PROXY_TASK_TOKEN_FILE" {
+				if e.Name == "CREDENTIAL_PROXY_SESSION_TOKEN_FILE" {
 					env = append(env, e.Value)
 					if e.ValueFrom != nil {
 						t.Errorf("the variable reads from %+v, want a literal path", e.ValueFrom)
@@ -62,13 +62,13 @@ func TestSessionPodsMountATmpfsForTheTurnCredential(t *testing.T) {
 					}
 				}
 				if len(env) != 0 {
-					t.Errorf("CREDENTIAL_PROXY_TASK_TOKEN_FILE = %q with the view off, want none", env)
+					t.Errorf("CREDENTIAL_PROXY_SESSION_TOKEN_FILE = %q with the view off, want none", env)
 				}
 				return
 			}
 			const want = "/var/run/kube-agents/task-token/token"
 			if len(env) != 1 || env[0] != want {
-				t.Errorf("CREDENTIAL_PROXY_TASK_TOKEN_FILE = %q, want exactly %q", env, want)
+				t.Errorf("CREDENTIAL_PROXY_SESSION_TOKEN_FILE = %q, want exactly %q", env, want)
 			}
 			var mounts []corev1.VolumeMount
 			for _, m := range c.VolumeMounts {

@@ -603,15 +603,14 @@ func sessionWriteRefusalDir(session, workdir string) string {
 }
 
 // sessionTurnCredentialFile is where a session pod writes each turn's
-// credential (Config.TurnCredentialFile): CREDENTIAL_PROXY_TASK_TOKEN_FILE as
-// the gateway renders it, on the pod's tmpfs. A profile pod gets none, since
-// its worker writes its own task token at that path, and so does a path that
-// isn't absolute.
+// credential (Config.TurnCredentialFile): CREDENTIAL_PROXY_SESSION_TOKEN_FILE
+// as the gateway renders it, on the pod's tmpfs. A profile pod gets none, and
+// neither does a path that isn't absolute.
 func sessionTurnCredentialFile(session string, getenv func(string) string) string {
 	if session == "" || getenv(lib.EnvProfileWorker) == "true" {
 		return ""
 	}
-	p := strings.TrimSpace(getenv(workeradapter.EnvCredentialProxyTaskToken))
+	p := strings.TrimSpace(getenv(workeradapter.EnvCredentialProxySessionToken))
 	if p == "" || !filepath.IsAbs(p) || filepath.Clean(p) != p {
 		return ""
 	}

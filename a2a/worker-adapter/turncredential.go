@@ -23,14 +23,12 @@ const turnCredentialMode fs.FileMode = 0o400
 // whose part is refused, runs with no file. A turn whose submission carries a
 // sessionTurnCredential part gets its token written there, mode 0400, and
 // the path named in its harness's environment as
-// CREDENTIAL_PROXY_TASK_TOKEN_FILE. A turn without it gets no such variable:
+// CREDENTIAL_PROXY_SESSION_TOKEN_FILE. A turn without it gets no such variable:
 // the pod's own value is withheld, so the turn's harness environment is what
-// it was before the file existed.
-//
-// The pod's own environment carries the variable for the adapter, but the
-// broker client takes any value of it to mean a profile task (task_mode) and
-// changes how it reads KUBECONFIG; naming it only on a turn that has a
-// credential keeps a turn without one exactly as it was.
+// it was before the file existed. The name is its own, not the profile task
+// token's CREDENTIAL_PROXY_TASK_TOKEN_FILE, which the broker client takes to
+// mean a profile task (task_mode); that one is withheld from every session
+// turn too.
 //
 // The token is never logged. A part that can't be read is logged by its
 // error, which never quotes the token, and the turn runs as one without it:
@@ -43,7 +41,7 @@ func (a *adapter) beginTurnCredential(origin *lib.Envelope) func() {
 	}
 	log := a.cfg.Logger
 	removeTurnCredential(path, log)
-	a.cfg.HarnessEnv = withoutEnv(a.cfg.HarnessEnv, EnvCredentialProxyTaskToken)
+	a.cfg.HarnessEnv = withoutEnv(withoutEnv(a.cfg.HarnessEnv, EnvCredentialProxySessionToken), EnvCredentialProxyTaskToken)
 	if origin == nil {
 		return func() {}
 	}
@@ -65,7 +63,7 @@ func (a *adapter) beginTurnCredential(origin *lib.Envelope) func() {
 		removeTurnCredential(path, log)
 		return func() {}
 	}
-	a.cfg.HarnessEnv = append(a.cfg.HarnessEnv, EnvCredentialProxyTaskToken+"="+path)
+	a.cfg.HarnessEnv = append(a.cfg.HarnessEnv, EnvCredentialProxySessionToken+"="+path)
 	return func() { removeTurnCredential(path, log) }
 }
 
@@ -73,7 +71,7 @@ func (a *adapter) beginTurnCredential(origin *lib.Envelope) func() {
 // anything already there, a link included, so the token only ever lands in a
 // file this call made.
 func writeTurnCredential(path, token string) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, turnCredentialMode) // #nosec G304 -- the pod's own tmpfs path, from CREDENTIAL_PROXY_TASK_TOKEN_FILE
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, turnCredentialMode) // #nosec G304 -- the pod's own tmpfs path, from CREDENTIAL_PROXY_SESSION_TOKEN_FILE
 	if err != nil {
 		return err
 	}

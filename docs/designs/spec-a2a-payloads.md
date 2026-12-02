@@ -951,18 +951,23 @@ unchanged, and a worker that predates the part ignores it.
 - A reader that finds a part breaking these bounds ignores it (`lib.DelegateTargetsOf`), as though
   the turn carried none.
 
-**Session turn credential.** A turn submitted to a conversation's own session pod may carry
-`{"sessionTurnCredential": {"token"}}` (#5624, Track 7): the credential-proxy credential for that
-turn alone, on the submission rather than the pod, because one session pod can serve several people
-in a thread. Nothing mints it yet; a later change has the gateway mint a claims-only credential
-(`requester` and `interactive`, no target) per turn. The session worker writes the token to the
-file `CREDENTIAL_PROXY_TASK_TOKEN_FILE` names, on a tmpfs emptyDir the gateway mounts on every
-session pod with the cluster view (a pod without it has no broker, and gets neither), mode 0400, and names that variable to the turn's harness, so the broker client sends it. Every
-turn removes any file already there before it starts, and the worker removes the turn's file when
-the turn ends, however it ends; a warm or restarted worker removes a file left there before it
-waits. A turn without the part runs with no file, and its harness isn't told the variable, so it
-runs exactly as it did before the part existed: the broker client reads any value of that variable
-as a profile task's.
+**Session turn credential.** A task submitted to a conversation's own session pod may carry
+`{"sessionTurnCredential": {"token"}}` (#5624, Track 7): a credential-proxy credential for that
+task, on the submission rather than the pod, because one session pod can serve several people in a
+thread. Nothing mints it yet; a later change has the gateway mint a claims-only credential
+(`requester` and `interactive`, no target), and that change also decides how a steer from another
+person into the task is handled while the file is there. The session worker writes the token,
+mode 0400, to the file `CREDENTIAL_PROXY_SESSION_TOKEN_FILE` names. The file is on a tmpfs emptyDir
+that the gateway mounts on every session pod with the cluster view (a pod without it has no broker,
+and gets neither). The worker names that variable to the task's harness. The name is its own, not
+the profile task token's `CREDENTIAL_PROXY_TASK_TOKEN_FILE`, so the broker client's profile-task
+mode never switches on for a session task. That variable is withheld from every session task.
+
+Every task removes any file already there before it starts, and the worker removes the task's file
+when the task ends, however it ends. A warm or restarted worker removes a file left there before
+it waits. A task without the part runs with no file, and its harness isn't told the variable, so
+it runs exactly as before. Today's broker client doesn't send a credential with no target outside
+the audit-report routes, so it sends none of these yet; the route that reads one will make it.
 
 - The token is one compact JWT (three base64url segments) of at most 8192 bytes, the broker's own
   ceiling on a task credential. The part's object holds only `sessionTurnCredential`, and that

@@ -705,7 +705,7 @@
               "value": "true"
             },
             {
-              "name": "CREDENTIAL_PROXY_TASK_TOKEN_FILE",
+              "name": "CREDENTIAL_PROXY_SESSION_TOKEN_FILE",
               "value": "/var/run/kube-agents/task-token/token"
             },
             {

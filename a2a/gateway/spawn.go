@@ -247,14 +247,14 @@ const (
 
 	// The per-turn credential file (#5624), on a session pod with the
 	// cluster view: a memory-backed emptyDir the worker writes a turn's sessionTurnCredential token to, for that turn
-	// only, named to it in CREDENTIAL_PROXY_TASK_TOKEN_FILE. The same path
+	// only, named to it in CREDENTIAL_PROXY_SESSION_TOKEN_FILE. The same path
 	// and size as a profile worker's task token (the operator's
 	// agentprofile_pool.go), so the broker client reads it the same way.
 	turnCredentialVolume    = "task-token"
 	turnCredentialMountPath = "/var/run/kube-agents/task-token" // #nosec G101 -- mount path, not a credential
 	turnCredentialFile      = "token"
 	turnCredentialSizeLimit = "1Mi"
-	envTurnCredentialFile   = "CREDENTIAL_PROXY_TASK_TOKEN_FILE" // #nosec G101 -- an env var name, not a credential
+	envTurnCredentialFile   = "CREDENTIAL_PROXY_SESSION_TOKEN_FILE" // #nosec G101 -- an env var name, not a credential
 )
 
 // sessionNameAnimals seeds minted session names. W5 owns the canonical
