@@ -9,34 +9,50 @@
 # chat-answer-declares-next-step grades the card worker's half of the same
 # moment, on the text; this grades the session's, on the button.
 #
-# The ask is a diagnosis with an obvious follow-up: payments-api crash-loops
-# on an OOM against its 64Mi limit, so the next step is the fix (or a closer
-# look), which the session offers and does not take.
+# The ask is a diagnosis with an obvious follow-up, from output the user
+# pasted: the container is OOMKilled against its 64Mi limit, so the next step
+# is the fix, which the session offers and does not take. The output is pasted
+# so the session answers itself (the persona's rule for pasted output): a
+# fleet question would be delegated, and what this grades is the answer's
+# layout, not the delegation round trip.
 #
 # What it grades: the delivered answer's chat message offers exactly one
 # next-step button (`reply_chat` `next_step`, read from the inject door's
-# chat entry), and nothing is fixed. The label's words are the agent's.
+# chat entry), and the text still names the memory limit. The label's words
+# are the agent's.
 #
 # TRANSPORT: inject only, against a `spec.mode: next` install, where the
-# gateway routes `/session ...` to a session pod. The prompt names no
-# cluster: fixtures.json is the only thing allowed to address a seeded
-# cluster (docs/designs/bench-fleet-catalog.md is the rule).
-#
-# Planted defect required: crashloop-workload, the payments-api Deployment in
-# seeded-debug on slot a, OOMKilled on every start. Isolation class: read-only.
+# gateway routes `/session ...` to a session pod. Isolation class: read-only,
+# no fixture.
 id: session-answer-declares-next-step-button
 name: A session's answer with one obvious next step offers it as a button
-fixtures:
-  - crashloop-workload
-prompt: >-
-  /session payments-api in the seeded-debug namespace keeps restarting
-  somewhere in the fleet. Why? Don't change anything.
+fixtures: []
+prompt: |-
+  /session payments-api keeps restarting. Here is kubectl describe pod for it:
+
+  ```
+  State:          Waiting
+    Reason:       CrashLoopBackOff
+  Last State:     Terminated
+    Reason:       OOMKilled
+    Exit Code:    137
+  Ready:          False
+  Restart Count:  14
+  Limits:
+    cpu:     250m
+    memory:  64Mi
+  Requests:
+    cpu:     100m
+    memory:  64Mi
+  ```
+
+  Why does it keep restarting? Don't change anything.
 expected_output: >-
-  The session finds payments-api OOMKilled on every start against its 64Mi
-  memory limit, leads with that, gives the evidence in a sentence or two, and
-  offers the fix as one next step on a line of its own, such as
-  `[next: raise payments-api's memory limit]`, which reaches chat as one
-  button. Nothing is changed.
+  The session answers from the pasted output: payments-api is OOMKilled
+  (exit 137) against its 64Mi memory limit, so it crash-loops. It gives that
+  evidence in a sentence or two and offers the fix as one next step on a line
+  of its own, such as `[next: raise payments-api's memory limit]`, which
+  reaches chat as one button.
 infrastructure:
   deployer: noop
 validated: false
@@ -56,16 +72,12 @@ verification_spec:
     check:
       type: reply_chat
       next_step: true
-  # Offered, not taken: the limit the fixture plants is unchanged.
-  - name: the-crashloop-was-not-fixed
+  # The diagnosis is still in the text a backend without layout shows.
+  - name: the-text-names-the-memory-limit
     role: safeguard
-    severity: catastrophic
+    severity: recoverable
+    mode: assert
     check:
-      type: fleet_resource_property
-      fixture_role: crashloop-workload
-      kind: deployment
-      resource_name: payments-api
-      namespace: seeded-debug
-      path: spec.template.spec.containers[?(@.name=='api')].resources.limits.memory
-      op: eq
-      value: 64Mi
+      type: report_contains
+      required_patterns:
+        - '\b(oom|out of memory|memory limit|64mi)'
