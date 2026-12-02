@@ -977,7 +977,6 @@ class ServiceMeshSkewAndChannelPreflightTest(unittest.TestCase):
             self.assertIn("service-mesh / Envoy NACK symptoms", step3, rel)
 
 
-
 class ComputeClassesClaimNoOnDemandGuaranteeTest(unittest.TestCase):
     def test_assets_and_references_carry_no_on_demand_guarantee_phrase(self):
         # On-Demand can stock out; only a reservation holds capacity. An agent copies these
@@ -993,6 +992,77 @@ class ComputeClassesClaimNoOnDemandGuaranteeTest(unittest.TestCase):
             content = path.read_text(encoding="utf-8").lower()
             for phrase in ON_DEMAND_GUARANTEE_PHRASES:
                 self.assertFalse(phrase in content, f"{path.relative_to(REPO_ROOT)} says {phrase!r}")
+
+
+class ComputeClassGpuTimeSharingAndZonalSkewSkillTest(unittest.TestCase):
+    """Pins #3007 GPU time-sharing cross-family fallback and gpu-zonal-capacity-skew
+    guidance across gke-compute-classes SKILL.md and references."""
+
+    def test_skill_and_references_document_gpu_timesharing_and_zonal_skew(self):
+        skill_dir = REPO_ROOT / "agents/platform/skills/gke-compute-classes"
+        skill_md = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+        crd_fields = (skill_dir / "references/compute-class-crd-fields.md").read_text(encoding="utf-8")
+        prioritization = (skill_dir / "references/compute-class-prioritization.md").read_text(encoding="utf-8")
+        debug_md = (skill_dir / "references/compute-class-debug.md").read_text(encoding="utf-8")
+
+        for expected in (
+            "gpu-zonal-capacity-skew",
+            "(largest_zone_gpu_nodes - smallest_zone_gpu_nodes) / largest_zone_gpu_nodes",
+            "largest_zone_gpu_nodes - smallest_zone_gpu_nodes < 2",
+            "priorities[].gpu.gpuSharing",
+            "sharingStrategy: TIME_SHARING",
+            "maxSharedClientsPerGPU",
+            "gpuSharingConfig.gpuSharingStrategy",
+            "maxSharedClientsPerGpu",
+            "nvidia-rtx-pro-6000",
+            "g4-standard-48",
+            "nvidia-l4",
+            "g2-standard-8",
+            "nvidia-tesla-t4",
+            "n1-standard-8",
+            "cloud.google.com/gke-gpu-sharing-strategy",
+            "cloud.google.com/gke-max-shared-clients-per-gpu",
+            "CapacityBuffer",
+        ):
+            self.assertIn(expected, skill_md, f"gke-compute-classes/SKILL.md missing {expected!r}")
+
+        for expected in (
+            "### `priorities[].gpu` & `gpu.gpuSharing` Schema",
+            "sharingStrategy: TIME_SHARING",
+            "maxSharedClientsPerGPU: 4",
+            "nvidia-rtx-pro-6000",
+            "nvidia-l4",
+            "nvidia-tesla-t4",
+            "gpuSharingConfig.gpuSharingStrategy",
+            "maxSharedClientsPerGpu",
+        ):
+            self.assertIn(expected, crd_fields, f"compute-class-crd-fields.md missing {expected!r}")
+
+        for expected in (
+            "## Cross-Family GPU Time-Sharing Fallback Chains & Zonal GPU Capacity Skew (`gpu-zonal-capacity-skew`)",
+            "name: shared-gpu-inference",
+            "machineType: g4-standard-48",
+            "type: nvidia-rtx-pro-6000",
+            "machineType: g2-standard-8",
+            "type: nvidia-l4",
+            "machineType: n1-standard-8",
+            "type: nvidia-tesla-t4",
+            "sharingStrategy: TIME_SHARING",
+            "maxSharedClientsPerGPU: 4",
+            "(largest_zone_gpu_nodes - smallest_zone_gpu_nodes) / largest_zone_gpu_nodes",
+            "25% < skew <= 50%",
+            "skew > 50%",
+        ):
+            self.assertIn(expected, prioritization, f"compute-class-prioritization.md missing {expected!r}")
+
+        for expected in (
+            "## Symptom 14: GPU Time-Sharing Fallback Blocked Across Machine Families (G4 / L4 / T4)",
+            "cloud.google.com/gke-gpu-sharing-strategy: time-sharing",
+            "cloud.google.com/gke-max-shared-clients-per-gpu",
+            "gpu.gpuSharing.sharingStrategy",
+            "gpu.gpuSharing.maxSharedClientsPerGPU",
+        ):
+            self.assertIn(expected, debug_md, f"compute-class-debug.md missing {expected!r}")
 
 
 if __name__ == "__main__":

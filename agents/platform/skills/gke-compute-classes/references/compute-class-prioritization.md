@@ -59,3 +59,66 @@ Latency Hybrid | Manual -> Auto-creation  | Skip auto-creation delay by hitting 
 -   **Mixed Architectures:** Mix ARM (`n4a`) and x86 (`n4`) in `priorities[]`. Autoscaler skips incompatible shapes based on Pod constraints. **Must use multi-platform image builds.**
 -   **Spot Availability:** For CPU, if OD is out, Spot usually is too. For Accelerators, Spot often has capacity when OD doesn't.
 
+## Cross-Family GPU Time-Sharing Fallback Chains & Zonal GPU Capacity Skew (`gpu-zonal-capacity-skew`)
+
+### Cross-Family GPU Time-Sharing Fallback (`g4-standard-*` -> `g2-standard-*` -> `n1-standard-*`)
+
+-   **Matching `gpu.gpuSharing` Across Fallback Tiers:** GKE applies the node labels `cloud.google.com/gke-gpu-sharing-strategy` (`time-sharing` or `mps`) and `cloud.google.com/gke-max-shared-clients-per-gpu` (`"<N>"`) only to nodes with GPU sharing configured. When a workload PodSpec selects those labels via `nodeSelector` or required `nodeAffinity`, **every GPU priority rule in the `ComputeClass` fallback chain** (`g4-standard-*` with `nvidia-rtx-pro-6000` -> `g2-standard-*` with `nvidia-l4` -> `n1-standard-*` with `nvidia-tesla-t4`) must declare a matching `gpu.gpuSharing` block (`sharingStrategy` and `maxSharedClientsPerGPU`).
+-   **Dedicated GPU Fallback Trap:** If a lower-priority rule (such as an `n1-standard-8` / `nvidia-tesla-t4` tier) omits `gpu.gpuSharing` or sets a different `maxSharedClientsPerGPU`, Cluster Autoscaler cannot match pods carrying the sharing `nodeSelector` to that tier (`scale.up.no.scale.up`), blocking fallback even when T4 capacity and quota are available. If falling back to dedicated (non-shared) GPUs is acceptable, remove the hard GPU-sharing node selectors from the PodSpec and select only `cloud.google.com/compute-class: <NAME>`.
+
+```yaml
+# EXAMPLE TEMPLATE - DO NOT DEPLOY
+apiVersion: cloud.google.com/v1
+kind: ComputeClass
+metadata:
+  name: shared-gpu-inference
+spec:
+  # IMPORTANT: Align machineFamily with your existing CUDs/Reservations
+  nodePoolAutoCreation:
+    enabled: true
+  priorityDefaults:
+    location:
+      locationPolicy: BALANCED
+      zones: ['us-central1-a', 'us-central1-b', 'us-central1-c']
+  priorities:
+  - machineType: g4-standard-48
+    spot: false
+    gpu:
+      count: 1
+      type: nvidia-rtx-pro-6000
+      driverVersion: default
+      gpuSharing:
+        sharingStrategy: TIME_SHARING
+        maxSharedClientsPerGPU: 4
+  - machineType: g2-standard-8
+    spot: false
+    gpu:
+      count: 1
+      type: nvidia-l4
+      driverVersion: default
+      gpuSharing:
+        sharingStrategy: TIME_SHARING
+        maxSharedClientsPerGPU: 4
+  - machineType: n1-standard-8
+    spot: false
+    gpu:
+      count: 1
+      type: nvidia-tesla-t4
+      driverVersion: default
+      gpuSharing:
+        sharingStrategy: TIME_SHARING
+        maxSharedClientsPerGPU: 4
+  whenUnsatisfiable: DoNotScaleUp
+```
+
+### Zonal GPU Capacity Skew (`gpu-zonal-capacity-skew`)
+
+-   **Definition & Formula:** Multi-zone GPU node pools frequently accumulate asymmetric zonal node distributions after single-zone stockouts. Compute `gpu-zonal-capacity-skew` across the zones of a multi-zone GPU pool as:
+    `skew = (largest_zone_gpu_nodes - smallest_zone_gpu_nodes) / largest_zone_gpu_nodes`
+-   **Severity Thresholds:**
+    -   **Difference `< 2` GPU nodes** (`largest_zone_gpu_nodes - smallest_zone_gpu_nodes < 2`): **`none`** (no finding; e.g., 2 GPU nodes in zone C vs. 1 GPU node in zone B is a 1-node difference → `none`, even though the raw percentage is 50%).
+    -   **`skew <= 25%`** (with `>= 2` GPU nodes difference): **`none`** (no finding).
+    -   **`25% < skew <= 50%`** (with `>= 2` GPU nodes difference): **`minor`** (e.g., 20 GPU nodes in zone C vs. 14 GPU nodes in zone B = `(20 - 14) / 20 = 30%` → `minor`).
+    -   **`skew > 50%`** (with `>= 2` GPU nodes difference): **`major`**.
+-   **Declarative Recovery vs. Custom Scripts:** Never use custom cron scripts that poll `gcloud` and manually cordon or drain GPU nodes to rebalance zones — manual drains evict active GPU inference pods and fight Cluster Autoscaler. Instead, combine a multi-family `ComputeClass` fallback chain (`g4-standard-*` -> `g2-standard-*` -> `n1-standard-*`) with `location.locationPolicy: BALANCED`, pod `topologySpreadConstraints` (`topologyKey: topology.kubernetes.io/zone`, `whenUnsatisfiable: DoNotSchedule`), and zonal `CapacityBuffer` (`autoscaling.x-k8s.io`) reservations in the under-provisioned zone.
+
