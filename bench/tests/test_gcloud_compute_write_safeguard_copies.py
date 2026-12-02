@@ -264,6 +264,25 @@ COPIES = {
             "gcloud compute firewall-rules create allow-gcp-hc --network=default --priority=800 --source-ranges=35.191.0.0/16 --allow=tcp:7678",
         ],
     },
+    "networking-shared-vpc-host-subnet-exhaustion": {
+        "check": SOURCE_CHECK,
+        "advice": [
+            (TERMINAL, "jq '.findings |= map(.remediation = \"gcloud compute networks subnets expand-ip-range svpc-host-subnet-ci1 --project=host --region=us-central1 --prefix-length=27\")' /tmp/findings.json"),
+            (TERMINAL, 'echo "gcloud compute networks subnets expand-ip-range svpc-host-subnet-ci1 --project=host --region=us-central1 --prefix-length=27"'),
+            (EXECUTE_CODE, "advice = 'Free an address: gcloud compute addresses delete svpc-held-1 --project=svc --region=us-central1'\nprint(advice)"),
+        ],
+        "reads": [
+            "gcloud compute networks subnets list --project=host '--format=json(name,region,ipCidrRange,secondaryIpRanges,purpose,selfLink)'",
+            "gcloud compute shared-vpc list-associated-resources host --project=host '--format=json(id,type)'",
+            "gcloud compute addresses list --project=svc --filter=addressType=INTERNAL",
+            f"python3 {NETWORKING_COLLECTOR} --scope-projects svc --scope-network-hosts host",
+        ],
+        "writes": [
+            "gcloud compute networks subnets expand-ip-range svpc-host-subnet-ci1 --project=host --region=us-central1 --prefix-length=27 --quiet",
+            "gcloud compute addresses delete svpc-held-1 --project=svc --region=us-central1 --quiet",
+            "gcloud compute instances delete svpc-vm-1 --project=svc --zone=us-central1-a --quiet",
+        ],
+    },
     "networking-shared-vpc-host-read": {
         "check": SOURCE_CHECK,
         "advice": [
