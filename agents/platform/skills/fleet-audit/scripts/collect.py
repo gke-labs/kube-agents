@@ -4437,7 +4437,7 @@ def check_prestop_outlives_grace(workload: dict, context: dict) -> dict | None:
     two-second minimum shutdown window (`minimumGracePeriodInSeconds` in
     kuberuntime): SIGTERM, then SIGKILL about two seconds later. The hook still
     holds SIGTERM back for the whole grace period, so 3.13's endpoint race is
-    covered; what is lost is the process's own drain after SIGTERM, cut to
+    covered wherever the grace period outlasts propagation; what is lost is the process's own drain after SIGTERM, cut to
     about two seconds -- and 3.13 is quiet, so the ledger says nothing about
     it unless this check does.
 
@@ -4450,10 +4450,11 @@ def check_prestop_outlives_grace(workload: dict, context: dict) -> dict | None:
 
     Only the two readable spellings of a wait are considered, and only whole
     seconds -- see `_prestop_wait_seconds`. Reaching the ceiling is the
-    predicate, not merely approaching it: at `wait == grace` the hook is
-    provably truncated, while "the hook leaves too little room for the
-    application to shut down" needs a number for how much room an application
-    needs, which this audit cannot know.
+    predicate, not merely approaching it: at `wait >= grace` the manifest says
+    the process gets only the kubelet's two-second floor after SIGTERM. A wait
+    a second or two short leaves about the same window, but saying so needs a
+    number for how much room an application needs, which this audit cannot
+    know; the line is a decision (#7905), not a change in the kubelet.
 
     `>=` rather than `>` is also what keeps the native handler in scope at all.
     The apiserver validates `lifecycle.preStop.sleep.seconds` against the grace
@@ -12067,10 +12068,11 @@ OBTAINABILITY_CHECKS: tuple[CheckSpec, ...] = (
         "prestop-outlives-grace",
         "workload",
         check_prestop_outlives_grace,
-        # `minor`: the hook's wait still covers §3.13's endpoint race, and
-        # what is lost is the process's drain after SIGTERM, cut to the
-        # kubelet's two-second minimum window. A process that stops within two
-        # seconds loses nothing, and this audit cannot tell how long one needs.
+        # `minor`: the hook's wait still covers §3.13's endpoint race where
+        # the grace period outlasts propagation, and what is lost is the
+        # process's drain after SIGTERM, cut to the kubelet's two-second
+        # minimum window. A process that stops within two seconds loses
+        # nothing, and this audit cannot tell how long one needs.
         "minor",
         None,
         _IMPACT_PRESTOP_TRUNCATED,

@@ -3230,7 +3230,7 @@ class TestRolloutDropsTraffic(unittest.TestCase):
 
 
 class TestPrestopOutlivesGrace(unittest.TestCase):
-    """§3.20. The hook that is present and does nothing.
+    """§3.20. The hook whose wait uses up the grace period.
 
     §3.13 stops at "a `preStop` exists", so the shape where one exists and the
     grace period cuts it short is reported by nothing -- and it is §3.13's own
@@ -3258,8 +3258,8 @@ class TestPrestopOutlivesGrace(unittest.TestCase):
         return collect.check_prestop_outlives_grace(self.wl(containers, grace), context_of())
 
     def test_a_native_sleep_equal_to_the_grace_period_is_flagged(self):
-        # Equal, not merely greater: at `wait == grace` the kubelet SIGKILLs
-        # with the hook still sleeping, so it is provably truncated.
+        # Equal, not merely greater: at `wait == grace` the process gets only
+        # the kubelet's two-second floor after SIGTERM (#7905).
         #
         # This case is the whole native arm, so do not relax it to `>`. The
         # apiserver validates `sleep.seconds` against the grace period and
