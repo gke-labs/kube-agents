@@ -199,6 +199,17 @@ compare the pull requests that carry it with the ones your team merged. Under `o
 merge a pull request that carries `kube-agents:auto-merge` or a green `kube-agents/auto-merge` commit status. kube-agents merges nothing in either
 mode.
 
+## Unattended merge checks
+
+When an install admin requests auto-merge from the autonomy dial, and periodically while a rule is on, kube-agents checks whether the target branch can merge pull requests unattended:
+
+- It inspects workflow and CI files in the repository (`.github/workflows/*.{yml,yaml}`, `.gitlab-ci.yml`, `.gitlab/**/*.{yml,yaml}`) for a job referencing `kube-agents:auto-merge` or `kube-agents/auto-merge`.
+- On GitHub, it reads the repository's auto-merge setting, classic branch protection, and active branch rulesets to check required approvals, `CODEOWNERS` reviews, and bypass actors.
+
+Reading classic branch protection on GitHub requires `Administration: read`. A stock kube-agents installation keeps only `Contents`, `Pull requests`, and `Issues` (plus GitHub's automatic `Metadata: read`) so upgrades do not fail with HTTP 422 on unapproved permissions. Auto-merge settings, active branch rulesets (required approvals and `CODEOWNERS`), unprotected branches, and repository workflows all work with stock permissions.
+
+On a protected branch without `Administration: read`, kube-agents shows `Could not verify unattended merge` on the dial row and rules pull request while still checking workflows and active rulesets. GitHub also strips ruleset `bypass_actors` from read-only tokens, so kube-agents omits the bypass hint unless write access returns it. Granting `Administration: read` to both the GitHub App and the token-minter scope policy enables classic branch-protection reads.
+
 ## When an auto-merged fix is still broken
 
 A fix that carries the `kube-agents:auto-merge` label merged without a human review. When it has
@@ -223,6 +234,12 @@ it. The rules change is skipped when the file is absent or refused on that branc
 that kind there, or is laid out in a way kube-agents cannot add a rule to. A failure that persists
 is tried again on later runs, five attempts in all; then kube-agents comments once on the fix with what did and did not
 open, and stops.
+
+## GitLab CI auto-merge example
+
+On GitLab, kube-agents posts `kube-agents/risk` and `kube-agents/auto-merge` commit statuses for qualifying `max_risk` merge requests, and never applies `kube-agents:auto-merge` labels (because `/label` quick actions are not broker-exclusive). Earned fix recipes such as `no-pdb` rely on the `kube-agents:auto-merge` label and remain human-reviewed on GitLab.
+
+Use [`docs/samples/gitlab-ci-automerge.yml`](https://github.com/gke-labs/kube-agents/blob/main/docs/samples/gitlab-ci-automerge.yml) via an external protected CI configuration (or Pipeline Execution Policy) on a dedicated zero-approval `dev` or `test` GitLab project using fast-forward or semi-linear merges (or Merge Trains). The sample verifies the live merge request head SHA and up-to-date target branch base SHA, and confirms the latest `kube-agents/auto-merge` commit status by kube-agents' token user is `success`. It also checks commit authorship, refuses `.kube-agents/` and GitLab CI file changes, and calls the GitLab merge API pinned to that SHA with a separate scoped Project Access Token. See [Auto-merge pipeline](/kube-agents/install/gitlab/#auto-merge-pipeline) for the required GitLab CI/CD variables and version notes.
 
 ## Check a file or classify a pull request
 
