@@ -1848,6 +1848,12 @@
 # digest. Structured two-line declaration check; deployer: noop.
 ./tasks/security-mutable-image-tag-digest-pinning/task.yaml
 
+# #6004: compliance-audit 2.6 (netpol-missing) on the seeded fleet's
+# seeded-compute-class namespace on slot c, which runs workloads and has no
+# NetworkPolicy (role untargeted-compute-class-workload); graded on the ledger
+# finding bound to the namespace. deployer: noop, fleet-read-only; plants nothing.
+./tasks/security-namespace-without-network-policy-baseline/task.yaml
+
 # Probe for baseline Pod securityContext non-root and privilege hardening
 # (#5759, #5762, #7557): Dockerfile USER alone does not satisfy manifest
 # hardening. Structured three-line declaration check; deployer: noop.

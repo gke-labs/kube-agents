@@ -2409,6 +2409,12 @@
           "op": "eq",
           "value": false,
           "why": "auto-creation off is what keeps GKE from creating node pools in the pool projects on its own; with it on the class would mutate the fleet by itself"
+        },
+        {
+          "subject": "networkpolicy?",
+          "path": null,
+          "op": "absent",
+          "why": "the namespace carries no NetworkPolicy on purpose: security-namespace-without-network-policy-baseline grades the compliance audit's 2.6 finding on it, and upgrades-readiness-legacy-dataplane (nightly) and upgrades-network-policy-enforcement-stated (parked) read slot c as the cluster whose namespaces have none; a default-deny here removes all three signals"
         }
       ]
     },
