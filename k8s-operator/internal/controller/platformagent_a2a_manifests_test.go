@@ -2077,7 +2077,7 @@ func TestEveryA2AContainerLandsInAWorkingDirectoryItsUserCanUse(t *testing.T) {
 		// HOME, so it has to be writable, which leaves the emptyDir.
 		{render: "provision", builder: "buildA2AProvisionJob", container: "provision", spec: job.Spec.Template.Spec,
 			imageWorkDir: "/root", usable: []string{a2aProvisionWritablePath}, wantWritable: true},
-		// The same nats-box pod as provision (a2aProvisionPodSpec).
+		// The same nats-box pod as provision (a2aBusJobPodSpec).
 		{render: "kv-compact", builder: "buildA2ASessionStateCompactJob", container: a2aKVCompactContainerName,
 			spec:         buildA2ASessionStateCompactJob(agent, time.Time{}).Spec.Template.Spec,
 			imageWorkDir: "/root", usable: []string{a2aProvisionWritablePath}, wantWritable: true},

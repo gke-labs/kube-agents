@@ -567,8 +567,9 @@ type PlatformAgentReconciler struct {
 	// run is logged once rather than on every pass until its TTL
 	// (reconcileA2ASessionStateCompact).
 	a2aKVCompactFailureLogged sync.Map
-	// a2aKVCompactForeignLogged holds the UIDs of Jobs under a compact name
-	// this agent does not control, said once each rather than every pass.
+	// a2aKVCompactForeignLogged holds, per agent key, the UID of the latest
+	// Job under a compact name the agent does not control, so it is said
+	// once rather than every pass. One entry per agent, replaced each time.
 	a2aKVCompactForeignLogged sync.Map
 	// busReshapeRefused records, per CR, the bus-reshape request and the
 	// reason this process last reported for not starting it, so the Event
@@ -6047,6 +6048,13 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 	r.steppedBackAt.Delete(client.ObjectKeyFromObject(agent))
 	r.heldBusMigrationWarned.Delete(client.ObjectKeyFromObject(agent))
 	r.busReshapeRefused.Delete(client.ObjectKeyFromObject(agent))
+	r.a2aKVCompactForeignLogged.Delete(client.ObjectKeyFromObject(agent))
+	r.a2aKVCompactFailureLogged.Range(func(uid, owner any) bool {
+		if owner == client.ObjectKeyFromObject(agent) {
+			r.a2aKVCompactFailureLogged.Delete(uid)
+		}
+		return true
+	})
 	r.prunedNewerFieldsMu.Lock()
 	delete(r.prunedNewerFields, usagePollKey(agent))
 	r.prunedNewerFieldsMu.Unlock()

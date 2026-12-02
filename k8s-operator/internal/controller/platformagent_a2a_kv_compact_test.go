@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -387,5 +388,59 @@ func TestABusMigrationHoldSuppressesTheCompact(t *testing.T) {
 	}
 	if !a2aKVCompactWanted(agent, true) {
 		t.Error("the compact stays held after the migration finished")
+	}
+}
+
+// The foreign-Job record holds one entry per agent, the latest foreign Job,
+// so foreign Jobs over many hours don't grow it; a repeat isn't logged again.
+func TestTheForeignJobRecordStaysOneEntryPerAgent(t *testing.T) {
+	var foreigns []client.Object
+	for h := 0; h < 3; h++ {
+		f := buildA2ASessionStateCompactJob(a2aTestAgent(), kvCompactTestHour.Add(time.Duration(h)*time.Hour))
+		f.OwnerReferences = nil
+		f.UID = types.UID(fmt.Sprintf("foreign-%d", h))
+		foreigns = append(foreigns, f)
+	}
+	r, cl := kvCompactRig(t, foreigns...)
+	agent := kvCompactAgent(t, cl)
+	for h := 0; h < 3; h++ {
+		r.reconcileA2ASessionStateCompact(context.Background(), agent, kvCompactTestHour.Add(time.Duration(h)*time.Hour))
+		r.reconcileA2ASessionStateCompact(context.Background(), agent, kvCompactTestHour.Add(time.Duration(h)*time.Hour+time.Minute))
+	}
+	n := 0
+	r.a2aKVCompactForeignLogged.Range(func(_, _ any) bool { n++; return true })
+	if n != 1 {
+		t.Errorf("the foreign-Job record holds %d entries after three hours of foreign Jobs, want 1", n)
+	}
+	if got, ok := r.a2aKVCompactForeignLogged.Load(client.ObjectKeyFromObject(agent)); !ok || got != types.UID("foreign-2") {
+		t.Errorf("the agent's foreign-Job entry is %v, want the latest hour's", got)
+	}
+}
+
+// Deleting the agent forgets both compact records for it, and only for it.
+func TestForgettingAnAgentClearsItsCompactRecords(t *testing.T) {
+	r := &PlatformAgentReconciler{}
+	agent := a2aTestAgent()
+	other := a2aTestAgent()
+	other.Name = "other"
+	key, otherKey := client.ObjectKeyFromObject(agent), client.ObjectKeyFromObject(other)
+	r.a2aKVCompactFailureLogged.Store(types.UID("mine"), key)
+	r.a2aKVCompactFailureLogged.Store(types.UID("theirs"), otherKey)
+	r.a2aKVCompactForeignLogged.Store(key, types.UID("f1"))
+	r.a2aKVCompactForeignLogged.Store(otherKey, types.UID("f2"))
+
+	r.forgetUsageStatus(agent)
+
+	if _, ok := r.a2aKVCompactFailureLogged.Load(types.UID("mine")); ok {
+		t.Error("the deleted agent's failed-Job record survived")
+	}
+	if _, ok := r.a2aKVCompactForeignLogged.Load(key); ok {
+		t.Error("the deleted agent's foreign-Job record survived")
+	}
+	if _, ok := r.a2aKVCompactFailureLogged.Load(types.UID("theirs")); !ok {
+		t.Error("another agent's failed-Job record was cleared")
+	}
+	if _, ok := r.a2aKVCompactForeignLogged.Load(otherKey); !ok {
+		t.Error("another agent's foreign-Job record was cleared")
 	}
 }

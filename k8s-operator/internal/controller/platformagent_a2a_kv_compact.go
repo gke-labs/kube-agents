@@ -278,10 +278,11 @@ func (r *PlatformAgentReconciler) reconcileA2ASessionStateCompact(ctx context.Co
 		// Not in the list above, so not this agent's: a Job under this
 		// hour's name that something else made, or this agent's own that a
 		// stale list missed. Either way nothing is created; a foreign one is
-		// said once (per Job) and the next hour's name is tried at the hour.
+		// said once (the record keeps only the agent's latest), and the next
+		// hour's name is tried at the hour.
 		existing := &batchv1.Job{}
 		if gerr := r.a2aReader().Get(ctx, client.ObjectKeyFromObject(want), existing); gerr == nil && !metav1.IsControlledBy(existing, agent) {
-			if _, seen := r.a2aKVCompactForeignLogged.LoadOrStore(existing.UID, agentKey); seen {
+			if last, seen := r.a2aKVCompactForeignLogged.Swap(agentKey, existing.UID); seen && last == existing.UID {
 				return nextHour
 			}
 			log.Info("a Job under this hour's session-state compact name exists and this agent does not control it; skipping this hour's run", "job", want.Name)

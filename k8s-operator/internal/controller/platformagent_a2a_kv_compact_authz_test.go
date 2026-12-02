@@ -46,6 +46,11 @@ func a2aWithKVCompactStandIn(t *testing.T, conf string) string {
 // up here as a stalled watch and a violation rather than on a full bucket.
 const a2aKVCompactTestMarkers = 8000
 
+// a2aKVCompactTestPublishBatch markers (two publishes each) go out before the
+// setup waits for them, well under the client's default of 4000 pending, so a
+// publish never waits on a full backlog.
+const a2aKVCompactTestPublishBatch = 500
+
 // TestKVCompactCompactsSessionStateOnARealServer is the measurement behind
 // the kv-compact principal's grants (kvCompactIdentity).
 // The operator's nats.conf, run by an embedded server, the streams
@@ -86,8 +91,19 @@ func TestKVCompactCompactsSessionStateOnARealServer(t *testing.T) {
 	}
 	// The markers, as the gateway's deletes leave them: put, then delete,
 	// each a publish on $KV.session-state.<key>. Async, or the setup is
-	// most of the test's time.
+	// most of the test's time. Drained every batch: on a loaded machine a
+	// backlog the server hasn't caught up with stalls the next publish.
+	drain := func() {
+		select {
+		case <-gwJS.PublishAsyncComplete():
+		case <-ctx.Done():
+			t.Fatal("the gateway's puts and deletes did not complete")
+		}
+	}
 	for i := 0; i < a2aKVCompactTestMarkers; i++ {
+		if i > 0 && i%a2aKVCompactTestPublishBatch == 0 {
+			drain()
+		}
 		key := fmt.Sprintf("tasks.done-%d", i)
 		if _, err := gwJS.PublishAsync("$KV."+a2aSessionStateBucket+"."+key, []byte("gone")); err != nil {
 			t.Fatal(err)
@@ -98,11 +114,7 @@ func TestKVCompactCompactsSessionStateOnARealServer(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	select {
-	case <-gwJS.PublishAsyncComplete():
-	case <-ctx.Done():
-		t.Fatal("the gateway's puts and deletes did not complete")
-	}
+	drain()
 	if err := gwKV.Delete(ctx, "sessions.gone-by-api"); err != nil {
 		t.Fatalf("gateway delete: %v", err)
 	}
