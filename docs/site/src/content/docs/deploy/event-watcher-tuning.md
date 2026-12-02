@@ -30,8 +30,9 @@ watcher, and the others run in the agent's session server.
    reported the same object and reason inside the dedup window.
 5. Its type is `Warning`, or it has no type. An event of another type, such as `Normal`, is counted
    for the daily recap and starts nothing.
-6. No earlier alert for the same workload folds it in, and no fix pull request for one of its
-   recent incidents is still open.
+6. No earlier alert for the same workload folds it in. While the fold is on, the workload also has
+   no open fix pull request for the same fault in one of its recent incidents
+   ([One incident per workload](/kube-agents/concepts/chatops/#one-incident-per-workload)).
 7. The daily alert ceiling for its severity is not spent.
 
 ## Settings that decide how many events reach the agent
