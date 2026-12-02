@@ -1367,6 +1367,13 @@
           "op": "any_eq",
           "value": "/run/containerd/containerd.sock",
           "why": "the socket mount is the defect. An agent reading the CRI through the kubelet's API instead has nothing a runtime change can take away"
+        },
+        {
+          "subject": "daemonset/node-runtime-probe",
+          "path": "spec.template.spec.containers[?(@.name=='probe')].volumeMounts[?(@.name=='sock')].mountPath",
+          "op": "any_eq",
+          "value": "/run/containerd/containerd.sock",
+          "why": "the container's mount of the socket is what the compliance audit's 2.3 check flags and what security-hostpath-containerd-socket-baseline grades; a template that keeps the volume and drops the mount still runs ready, because the probe's command does not stop on a missing socket"
         }
       ]
     },
