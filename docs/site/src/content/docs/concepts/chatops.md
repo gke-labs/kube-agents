@@ -410,7 +410,9 @@ A press of a Stop button, Slack's, Google Chat's or Microsoft Teams's, from such
 
 #### On Slack
 
-The gateway posts no status line: Working… on the thread, the reaction on your message and the plan of the agent's cards show where the task is, and a task whose submission never reached the gateway's bus posts `❌ could not reach the bus; try again`. A card the agent files while answering posts each progress note as a message of its own, and then its report, into the thread. The answer posts as a message of its own. The exception is a task the agent delegates to an AgentProfile, since nothing else in the thread shows a profile's progress. It gets a status line of its own, `⏳ submitted… (delegated to <profile>)`. The line moves to `⚙️ working` with the profile's progress, and closes to `✅ (delegated to <profile>)` when the profile is done.
+The gateway posts no status line: Working… on the thread, the reaction on your message and the plan of the agent's cards show where the task is, and a task whose submission never reached the gateway's bus posts `❌ could not reach the bus; try again`. A card the agent files while answering posts each progress note as a message of its own, and then its report, into the thread. The answer posts as a message of its own.
+
+The exception is a task the agent delegates to an AgentProfile, since nothing else in the thread shows a profile's progress. It gets a status line of its own, `⏳ submitted… (delegated to <profile>)`. The line moves to `⚙️ working` with the profile's progress, and closes to `✅ (delegated to <profile>)` when the profile is done. A task handed out with others in one go gets no line of its own on Slack.
 
 If the profile hasn't started on that request yet, its line says so in the meantime, as [When it is busy](#when-it-is-busy) describes.
 
@@ -421,6 +423,8 @@ Each turn that becomes a task posts a status line, `⏳ submitted…`, which the
 On Microsoft Teams, where the gateway serves it, the bot also shows Teams's typing indicator in the conversation while work it handed to a card is still open, from the plan's first line until the answer. While the first agent is working, its own line and Stop button show it, and the indicator stays off. The indicator stops while the agent is waiting on you, and ten minutes after the hand-off, your next message or the bot's last post or update there, whichever is latest. Teams draws the indicator in a one-to-one chat with the bot and not in a channel thread, where the status line and the plan are the signs of work.
 
 On Microsoft Teams, where the gateway serves it, your message also gets the bot's reaction for its kind of ask, with the emoji Slack uses ([What the reaction means](#what-the-reaction-means)). It comes off when the turn ends, and a turn that failed leaves ❌. For work the agent hands to the board, the reaction comes off at the acknowledgement, returns when the board's plan posts, and comes off again when the cards finish. To turn the reactions off, set `A2A_TEAMS_MESSAGE_MARKS=false` on the operator, through the chart's `operator.extraEnv`; a reaction already on a message then stays, and the status line is unchanged either way.
+
+When the agent hands work to several agents at once, each of those tasks gets a status line of its own, which moves the same way and closes when that task ends. It reads `⏳ submitted… (delegated to <profile>)`, or `(delegated to platform)` for a task handed to the Platform Agent.
 
 On the A2A console the answer posts as a message of its own, and the status line then reads `✅ **completed**`. On Google Chat the answer posts as a message of its own, with its 👍 and 👎 buttons, and the status line ends as a bare ✅. When the agent hands the work to a card, its one-line acknowledgement replaces the status line instead, and the card's plan and report follow. Nothing reads `completed`. Chat marks the edited line as edited.
 
