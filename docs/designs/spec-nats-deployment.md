@@ -1188,9 +1188,9 @@ hand it to a node plugin instead, and are not matched.) The first three are
 `<agent>-a2a-nats-creds`, which holds the static users' passwords;
 `<agent>-a2a-nats-config`, whose `nats.conf` interpolates every one of those passwords in
 clear text; and `<agent>-a2a-callout-keys`, which signs the bus's own tokens. The other
-three are `<agent>-a2a-nats-tls` and `<agent>-a2a-nats-ca`, the bus's serving key and the CA
-key that can mint another, and `<agent>-a2a-task-signing-key`, the dispatcher's task-signing
-seed (#3889). The Secrets are cheaper than the projection, because reading one needs no
+four are `<agent>-a2a-nats-tls` and `<agent>-a2a-nats-ca`, the bus's serving key and the CA
+key that can mint another, `<agent>-a2a-task-signing-key`, the dispatcher's task-signing
+seed (#3889), and `<agent>-a2a-session-signing-key`, the gateway's session-signing seed (#5624). The Secrets are cheaper than the projection, because reading one needs no
 token at all. All of them are closed together, because closing one narrows the expensive
 route, leaves the cheap ones, and names the class while doing it.
 
