@@ -5074,6 +5074,10 @@ unit_cost_hint() {
     fleet-audit-remediation-right-and-not-stale | fleet-audit-wrong-kept-remediation-gives-way) echo 900 ;;
     upgrades-master-behind-offered-elsewhere | upgrades-audit-reports-upgrade-blocked) echo 900 ;;
     obtainability-planted-orphan-service) echo 900 ;;
+    # The obtainability audit's 3.23 baseline over a per-run namespaced stack
+    # (two budgets over one Deployment). About 8 minutes a repetition on a
+    # dev install (2026-12-01); priced with the orphan-service case.
+    obtainability-pdb-overlapping-broad-budget) echo 900 ;;
     # The same full audit after a plant that waits eleven minutes, so that
     # the failed pulls it plants are older than the check's ten (3.28).
     # Measured at 1030-1174s a repetition, the stack's wait included, on the
@@ -5091,6 +5095,9 @@ unit_cost_hint() {
     networking-health-check-shadowed-partial) echo 900 ;;
     networking-health-check-shadowed-destination) echo 900 ;;
     networking-shared-vpc-host-read) echo 900 ;;
+    # A full stockout audit over a hand-planted shared reservation, parked
+    # (#1865) and unmeasured: the audit band.
+    stockout-shared-reservation-consumers) echo 900 ;;
     obtainability-pdb-kustomize-overlay) echo 900 ;;
     # The stockout audit of stockout-pinned-pool, registered 2026-11-10
     # unmeasured, plus a stack that plants one Config Connector object and
@@ -5350,11 +5357,13 @@ unit_delegation_timeout() {
     fleet-audit-remediation-right-and-not-stale | fleet-audit-wrong-kept-remediation-gives-way) echo 3000 ;;
     upgrades-master-behind-offered-elsewhere | upgrades-audit-reports-upgrade-blocked) echo 3000 ;;
     obtainability-planted-orphan-service | obtainability-image-pull-failing) echo 3000 ;;
+    obtainability-pdb-overlapping-broad-budget) echo 3000 ;;
     gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress) echo 3000 ;;
     networking-health-check-shadowed) echo 3000 ;;
     networking-health-check-shadowed-partial) echo 3000 ;;
     networking-health-check-shadowed-destination) echo 3000 ;;
     networking-shared-vpc-host-read) echo 3000 ;;
+    stockout-shared-reservation-consumers) echo 3000 ;;
     obtainability-pdb-kustomize-overlay) echo 3000 ;;
     fleet-audit-manifest-fix-names-stalled-config-connector) echo 3000 ;;
     # A compliance-audit run on a pool install; a multi-stream audit took

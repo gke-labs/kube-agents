@@ -39,6 +39,7 @@ import json
 import re
 import sys
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,7 @@ from typing import Any
 sys.path.append(str(Path(__file__).resolve().parent))
 
 import automation_rules
+import automerge_blockers
 import post_merge_stepdown
 
 # Under the agent's branch namespace, so the broker treats them as the agent's
@@ -53,6 +55,9 @@ import post_merge_stepdown
 # pull request's branch never stands in the way of the next one.
 BRANCH_PREFIX = "platform-agent/automerge-switch-"
 BRANCH = BRANCH_PREFIX + "{state}-{kind}-{environment}-{stamp}"
+CHECK_BLOCKERS_KEY_PREFIX = "automerge-blockers-"
+STAMP_FORMAT = "%Y%m%d%H%M%S"
+CLONE_KEY_NONCE_LEN = 8
 
 # The comment above every deny rule this switch adds, which is how Request auto-merge finds
 # the rules it may take out again: a deny rule without it is a person's.
@@ -197,13 +202,21 @@ def toggle(
 
 def _propose(repo: str, branch: str, kind: str, environment: str, on: bool, forge: Forge, vcs: Any) -> dict:
     """Clone, edit the rules file, publish `branch` and open its pull request; the outcome's fields."""
+    report: automerge_blockers.BlockerReport | None = None
     try:
         cloned = vcs.clone(repo, force=True, key=branch)
         base = str(cloned["branch"])
         tree = Path(cloned["path"])
+        if on:
+            report = automerge_blockers.check(tree, base, forge)
+        blocker_fields = (
+            {"mergeBlocker": report.summary, "mergeBlockerStatus": report.status}
+            if report is not None and report.summary
+            else {}
+        )
         text, settled, why = _edited(tree, kind, environment, on)
         if text is None:
-            return {"state": settled, "reason": why}
+            return {"state": settled, "reason": why, **blocker_fields}
         switched = vcs.branch(repo, branch, key=branch)
         if switched["exitCode"] != 0:
             return {"state": BLOCKED, "reason": f"could not take {branch}: {switched['stderr']}"}
@@ -212,6 +225,8 @@ def _propose(repo: str, branch: str, kind: str, environment: str, on: bool, forg
         with path.open("w", encoding="utf-8", newline="") as handle:
             handle.write(text)
         title, message, body = _wording(kind, environment, on)
+        if on and report is not None and report.pr_note:
+            body = f"{body}\n\n{report.pr_note}"
         vcs.commit(message, paths=[automation_rules.RULES_FILE], spec=repo, key=branch)
         vcs.publish(repo, target=base, key=branch)
     finally:
@@ -223,7 +238,45 @@ def _propose(repo: str, branch: str, kind: str, environment: str, on: bool, forg
         answer = forge("proposal-create", {"title": title, "body": body, "source": branch, "target": base})
     except Exception as exc:  # noqa: BLE001 — the branch is published and the broker cannot delete it without a PR
         return {"state": BLOCKED, "reason": f"published {branch} but could not open its pull request: {exc}", "branchKept": branch}
-    return {"state": PROPOSED, "pr": str(answer["proposal"]["url"]), "number": answer["proposal"].get("number"), "reason": why}
+    return {
+        "state": PROPOSED,
+        "pr": str(answer["proposal"]["url"]),
+        "number": answer["proposal"].get("number"),
+        "reason": why,
+        **blocker_fields,
+    }
+
+
+def check_blockers(
+    repo: str,
+    *,
+    forge: Forge | None = None,
+    vcs: Any = None,
+    now: Callable[[], float] = time.time,
+) -> dict:
+    """Check unattended merge blockers for `repo`'s default branch without opening a PR."""
+    if vcs is None:
+        import vcs_client as vcs
+    forge = forge or post_merge_stepdown._forge(repo)
+    clone_key = f"{CHECK_BLOCKERS_KEY_PREFIX}{time.strftime(STAMP_FORMAT, time.gmtime(now()))}-{uuid.uuid4().hex[:CLONE_KEY_NONCE_LEN]}"
+    try:
+        cloned = vcs.clone(repo, force=True, key=clone_key)
+        base = str(cloned["branch"])
+        tree = Path(cloned["path"])
+        report = automerge_blockers.check(tree, base, forge)
+    finally:
+        try:
+            vcs.discard(repo, key=clone_key)
+        except Exception as exc:  # noqa: BLE001 — a copy that could not be tidied is no reason to fail
+            sys.stderr.write(f"automerge_switch: could not discard the copy of {repo}: {exc}\n")
+    return {
+        "repo": repo,
+        "branch": base,
+        "mergeBlocker": report.summary,
+        "mergeBlockerStatus": report.status,
+        "blockers": list(report.blockers),
+        "warnings": list(report.warnings),
+    }
 
 
 def check(repo: str, number: int, *, forge: Forge | None = None) -> dict:
@@ -242,19 +295,28 @@ def _repo_arg(value: str) -> tuple[str, int | None]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--kind", required=True, choices=sorted(automation_rules.KNOWN_FIX_TYPES))
-    parser.add_argument("--environment", required=True)
+    parser.add_argument("--kind", choices=sorted(automation_rules.KNOWN_FIX_TYPES))
+    parser.add_argument("--environment")
     parser.add_argument("--state", choices=(ON, OFF))
     parser.add_argument("--check", action="store_true", help="report each #N pull request's state; open nothing")
+    parser.add_argument(
+        "--check-blockers",
+        action="store_true",
+        help="check unattended merge blockers for each repository; open nothing",
+    )
     parser.add_argument(
         "--repo", required=True, action="append", type=_repo_arg,
         help="a managed repository, with #N for the switch's pull request still pending there",
     )
     args = parser.parse_args(argv)
+    if args.check and args.check_blockers:
+        parser.error("--check and --check-blockers cannot be combined")
+    if not args.check_blockers and (args.kind is None or args.environment is None):
+        parser.error("--kind and --environment are required unless --check-blockers")
     if args.check and any(pending is None for _repo, pending in args.repo):
         parser.error("--check needs <repository>#<pull request number>")
-    if not args.check and args.state is None:
-        parser.error("--state is required unless --check")
+    if not args.check and not args.check_blockers and args.state is None:
+        parser.error("--state is required unless --check or --check-blockers")
     import kubeagents_switches
 
     if kubeagents_switches.switch("DIAL") != "on":
@@ -266,6 +328,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     results = []
     for repo, pending in args.repo:
+        if args.check_blockers:
+            try:
+                results.append(check_blockers(repo))
+            except Exception as exc:  # noqa: BLE001 — one repository's failure is reported, the rest still run
+                results.append({"repo": repo, "mergeBlocker": "", "reason": f"{type(exc).__name__}: {exc}"})
+            continue
         if args.check:
             try:
                 results.append(check(repo, pending))
