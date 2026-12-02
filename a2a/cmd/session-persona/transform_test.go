@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"sigs.k8s.io/yaml"
-
 )
 
 // The real sources, relative to this package: the tests build the shipped

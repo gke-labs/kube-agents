@@ -1,6 +1,8 @@
-// session-persona builds the session agent's Claude Code home: the persona
-// as CLAUDE.md and the cluster agent's read-only skills as
-// skills/<name>/SKILL.md, adapted for a session (transform.go). It runs at
+// session-persona builds the session agent's persona tree: the persona and
+// the cluster agent's read-only skills as skills/<name>/SKILL.md, adapted for
+// a session (transform.go). The image builds core-agent's layout
+// (-core-agent-out); -out writes the older Claude Code home layout, which
+// the image no longer ships. It runs at
 // image build time (a2a/Dockerfile.worker), so agents/cluster/skills stays
 // the one source of those skills and a2a/persona/session/persona.md the one
 // source of the persona. It also writes the tree's content manifest

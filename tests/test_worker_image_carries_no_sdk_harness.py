@@ -20,7 +20,11 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 # Any @anthropic-ai package, Claude Code's install script, or a copied or
 # downloaded `claude` binary.
 _SDK_PACKAGE = re.compile(r"@anthropic-ai/")
-_CLAUDE_INSTALL = re.compile(r"claude\.ai/install|/bin/claude\b|\bnpm\b[^\n]*\bclaude\b")
+_CLAUDE_INSTALL = re.compile(
+    r"claude\.ai/install|/bin/claude\b|\bnpm\b[^\n]*\bclaude\b"
+    r"|claude[-_]agent[-_]sdk|claude[-_]code\b|^\s*ADD\s+\S*claude",
+    re.IGNORECASE | re.MULTILINE,
+)
 # The Claude Code home the worker image used to ship.
 _CLAUDE_HOME = re.compile(r"\.claude\b|CLAUDE_CONFIG_DIR")
 _REMOVED_DIR = _REPO_ROOT / "a2a" / "worker-harness"
@@ -43,7 +47,9 @@ class NoImageCarriesTheSdkHarness(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             with self.subTest(dockerfile=str(path.relative_to(_REPO_ROOT))):
                 self.assertIsNone(_SDK_PACKAGE.search(text), "installs an @anthropic-ai package")
-                self.assertIsNone(_CLAUDE_INSTALL.search(text), "installs or copies a claude binary")
+                # Comments may name the removed harness; instructions may not.
+                instructions = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+                self.assertIsNone(_CLAUDE_INSTALL.search(instructions), "installs or copies a claude binary")
                 self.assertNotIn("worker-harness", text, "copies the removed harness package tree")
 
     def test_the_worker_image_ships_no_claude_code_home(self) -> None:

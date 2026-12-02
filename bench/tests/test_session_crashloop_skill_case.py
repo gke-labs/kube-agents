@@ -217,6 +217,11 @@ def test_a_view_on_session_that_never_runs_bash_reads_as_view_off():
         _call("Glob", {"pattern": "/home/node/**"}),
         _call("Glob", {"pattern": "/home/node/**/*"}),
         _call("Glob", {"pattern": "~/**/kubectl"}),
+        # Above core-agent's skills tree, naming no skill file.
+        _call("Grep", {"pattern": "OOMKilled", "path": "/usr/share/kube-agents"}),
+        _call("Grep", {"pattern": "OOMKilled", "path": "/usr"}),
+        _call("Glob", {"pattern": "**/*.md", "path": "/usr/share"}),
+        _call("Glob", {"pattern": "/usr/share/**/*.md"}),
     ],
 )
 def test_reading_the_skill_files_by_hand_fails(call: dict[str, Any]):

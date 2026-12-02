@@ -105,10 +105,10 @@ leaves out a file of the manifest's name at any depth; here only the root
 manifest is left out, because a skill's files are rendered.
 
 `CheckTree(dir, scope)` runs the same check over the part of a directory
-that `scope` selects, for a tree that is not a persona directory. The
-session worker uses it on its Claude Code home, where only `CLAUDE.md` and
-`skills/` are the image's and the harness keeps its own state beside them.
-Another harness's worker runs it over that harness's persona directory.
+that `scope` selects, for a tree that is not a persona directory. A session
+worker runs it over its harness's persona directory. (The Claude Code home it
+was written for, where the harness kept its own state beside the image's
+files, is no longer in the image.)
 Paths outside the scope are not entered, and a manifest entry outside it is
 refused.
 
