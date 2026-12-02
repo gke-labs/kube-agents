@@ -53,10 +53,10 @@ const (
 	// carry the principal) fails once an hour rather than in a loop.
 	a2aKVCompactBackoffLimit = 0
 	// a2aKVCompactDeadlineSeconds bounds a run. Two things make a run long:
-	// a refused request, which the CLI sees as a reply that never comes and
-	// waits on (a missing consumer-create grant hangs the watch outright),
-	// and a bucket with markers in the millions, where the compact purges
-	// one key per request after reading them all. The deadline ends the
+	// a refused request, which the compact sees as a reply that never comes
+	// and waits on (a missing consumer-create grant hangs the watch
+	// outright), and a bucket with markers in the millions, where the
+	// compact purges one marker per request after listing them all. The deadline ends the
 	// first; the second keeps every purge it made before the deadline, so
 	// the next hour's run starts from fewer.
 	a2aKVCompactDeadlineSeconds = 300
@@ -73,11 +73,13 @@ const (
 	// it schedules renders the next hour's name and not this one's.
 	a2aKVCompactHourSlack = 5 * time.Second
 	// The compact's memory, apart from the provision Job's. The compact holds
-	// every delete marker it read before it purges any, about 233 bytes of
-	// heap each; a full 256 MiB bucket is about 2.1 million markers, so about
-	// 512 MiB. Under the provision Job's 256Mi limit it would be killed past
-	// about 1.1 million and never get further. The request stays modest:
-	// most runs find a few hundred markers.
+	// every listed marker's key, sequence and time before it purges any,
+	// about 100 bytes of heap each: a full 256 MiB bucket is about 2.1
+	// million markers, measured at about 200 MiB live and 340 MiB of heap at
+	// its peak while the list grows. That is under the provision Job's 256Mi
+	// limit only in its live set, so the compact has its own limit, with
+	// room left for the client's buffers. The request stays modest: most runs
+	// find a few hundred markers.
 	a2aKVCompactMemoryRequest = "128Mi"
 	a2aKVCompactMemoryLimit   = "768Mi"
 	// a2aKVCompactGoMemLimit is the compact container's GOMEMLIMIT. The
