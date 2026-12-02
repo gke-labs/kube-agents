@@ -1522,7 +1522,11 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						if answerscrub.OpensWithUnstructuredReasoning(ev.Text) {
 							break
 						}
-						if text := a.scrub(ev.Text); text != "" {
+						// The step line is the result's button, not prose: the
+						// last text block repeats on progress, where a reader
+						// takes its last line, so it goes there without it
+						// (chatanswer.VisibleText), as the result's text does.
+						if text := chatanswer.VisibleText(a.scrub(ev.Text)); text != "" {
 							a.publishArtifactChunks(ctx, lib.ArtifactProgress, progressParts(text, a.askKind), false)
 						}
 					case EventActivity:

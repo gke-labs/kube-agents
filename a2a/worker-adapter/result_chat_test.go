@@ -129,3 +129,20 @@ func TestAResultTooLargeWithItsChatMessageGoesAsText(t *testing.T) {
 		t.Errorf("result text of %d bytes, want the answer's %d", len(got), len(answer))
 	}
 }
+
+// The answer's last text block also goes out as progress, where a reader
+// takes its last line: it carries no step line there either.
+func TestProgressCarriesNoStepLine(t *testing.T) {
+	answer := "**payments-api is OOMKilled on every start.** It hits its 64Mi limit.\n\n[next: raise payments-api's memory limit]"
+	task, _, res := runLines(t, "chat-heron-c5", "task-chat-progress", assistantTextLine(t, answer), resultLine(t, answer))
+	if res.State != lib.StateCompleted {
+		t.Fatalf("state %q", res.State)
+	}
+	got := artifactText(task, lib.ArtifactProgress)
+	if !strings.Contains(got, "OOMKilled") {
+		t.Fatalf("progress %q, want the answer's prose", got)
+	}
+	if strings.Contains(got, "[next:") {
+		t.Errorf("progress %q carries the step line", got)
+	}
+}
