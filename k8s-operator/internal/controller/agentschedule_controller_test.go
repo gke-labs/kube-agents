@@ -1794,6 +1794,9 @@ func TestTheFloorFindsAShortGapWhereverItFalls(t *testing.T) {
 		{"a late month end", "0,5,10,15,20,25,30,35,40,45,50,56 0,2,4,6,8,10,12,14,16,18,20,23 1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31 1,3,4 *", 4 * time.Minute},
 		// 23:58 on 29 February to 00:00 on 1 March, in a leap year only.
 		{"29 February", "0,58 0,23 1,3,5,7,9,11,13,15,17,19,21,23,25,27,29 1,2,3,4,5,6,7,8,9,10,11,12 *", 2 * time.Minute},
+		// 23:58 on 28 February to 00:00 on 1 March, in a common year only
+		// (reported in review): a leap year puts 29 February between them.
+		{"28 February in a common year", "0,58 0,23 1,28 * *", 2 * time.Minute},
 		// 23:58 on 31 December to 00:00 on 1 January: only at the year end.
 		{"the year end", "0,58 0,23 1,31 1,12 *", 2 * time.Minute},
 		{"every five minutes", "*/5 * * * *", 5 * time.Minute},
