@@ -92,7 +92,9 @@ project target (row 1).
 2. A credential with no target does not reach `/v1/exec` or the MCP relay. This is the decision
    that the approver recorded for row 9 of the write-permit design: that row was "accepted as
    scoped, meaning enumerated, gated by the permit and the broker table, with no `/v1/exec` or
-   MCP". This design adds nothing to that credential.
+   MCP". This design adds nothing to that credential. A claims-only credential (#5624) also
+   names no target; the broker admits it as no task, so like a profile caller with no credential
+   it gets local-only `/v1/exec` and no MCP relay.
 3. A project task reads its project. It gets no write permit, no `kubectl` and no child. Its
    one write is the audit-report stream of a top task that a built-in schedule started, as for
    a cluster task (row 7).

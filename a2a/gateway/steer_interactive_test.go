@@ -134,7 +134,7 @@ func TestAChildOfAnInteractiveTurnCarriesItsOwner(t *testing.T) {
 	want := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
 	waitForRecord(t, r, conv, "the child's owner", func(rec *SessionRecord) bool {
 		ref, ok := rec.TaskRefFor(child.TaskID)
-		return ok && !ref.Interactive && ref.InteractiveOwner != nil && *ref.InteractiveOwner == want
+		return ok && !ref.Interactive && ref.InteractiveBelow && ref.InteractiveOwner != nil && *ref.InteractiveOwner == want
 	})
 	// With the turn's entry gone from the history, the child is still owned.
 	rec, _ := r.g.reg.Get(ctx, conv)
@@ -211,5 +211,29 @@ func TestTheAskBoundClearsTheInteractiveOwnerAndKeepsTheMark(t *testing.T) {
 	}
 	if owner, owned := interactiveOwner(got, "child"); !owned || owner != nil {
 		t.Fatalf("after the bound: owner %+v owned %v, want owned with no owner (every steer refused)", owner, owned)
+	}
+}
+
+// Past AskTTL the ask bound clears the requester's copy on an interactive
+// turn, and then even the requester's own steer is refused, with a notice
+// that says the task no longer takes input rather than naming someone else.
+func TestPastTheAskBoundTheRequestersOwnSteerIsRefusedAsTooLate(t *testing.T) {
+	r := startSteerClaimsRig(t)
+	ctx := context.Background()
+	r.g.cfg.AskTTL = time.Hour
+	conv := "discord:steer-int/late"
+	taskID := startInteractiveTask(t, r, conv)
+	rec, _ := r.g.reg.Get(ctx, conv)
+	r.g.boundAskCopyAt(ctx, rec, time.Now().Add(2*time.Hour))
+	waitForRecord(t, r, conv, "the requester cleared", func(rec *SessionRecord) bool {
+		ref, ok := rec.TaskRefFor(taskID)
+		return ok && ref.Interactive && ref.Requester == nil
+	})
+
+	steerAs(r, conv, "st-1", "1001", "one more thing")
+	waitFor(t, "the refusal", postedContaining(r, noticeSteerOwnerCleared))
+	waitFor(t, "the audit line", loggedContaining(r, "steer refused", "rule="+ruleSteerNotRequester, taskID))
+	if postedContaining(r, noticeSteerNotRequester)() {
+		t.Fatal("the requester was told someone else asked for the task")
 	}
 }

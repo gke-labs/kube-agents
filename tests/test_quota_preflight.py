@@ -116,7 +116,8 @@ data:
 # are the same numbers the install prerequisites table quotes, so a change that moves one
 # without updating the other fails here. The A2A stack is in them: the three NATS servers,
 # two callouts, two verifiers, the console, the MCP server, the gateway and its standby, the
-# profile dispatcher, the provisioning Job, and the hermes-bridge container in the agent pod.
+# profile dispatcher, the provisioning Job, the scope publisher's Job pod (counted on every
+# scope since #7106), and the hermes-bridge container in the agent pod.
 # The session pods at the default cap (#6028): maxSessions (10) times the operator's
 # DefaultSession* figures, 150m / 320Mi requested, 2 CPU / 2Gi limits, 1088Mi ephemeral.
 _DEFAULT_MAX_SESSIONS = 10
@@ -127,14 +128,14 @@ _SESSION_LIMIT_MILLIS = 2000
 _SESSION_REQUEST_MEMORY_BYTES = 320 * 1024**2
 _SESSION_LIMIT_MEMORY_BYTES = 2 * 1024**3
 _SESSION_EPHEMERAL_BYTES = 1088 * 1024**2
-_DEFAULT_PODS = 22 + _DEFAULT_MAX_SESSIONS
-_DEFAULT_REQUESTS_CPU_MILLIS = 4536 + _DEFAULT_MAX_SESSIONS * _SESSION_REQUEST_MILLIS
-_DEFAULT_LIMITS_CPU_MILLIS = 23550 + _DEFAULT_MAX_SESSIONS * _SESSION_LIMIT_MILLIS
+_DEFAULT_PODS = 23 + _DEFAULT_MAX_SESSIONS
+_DEFAULT_REQUESTS_CPU_MILLIS = 4586 + _DEFAULT_MAX_SESSIONS * _SESSION_REQUEST_MILLIS
+_DEFAULT_LIMITS_CPU_MILLIS = 24050 + _DEFAULT_MAX_SESSIONS * _SESSION_LIMIT_MILLIS
 # Memory and ephemeral storage are summed by the same helper as CPU but were asserted
 # nowhere, so a generator that stopped parsing them could be regenerated and committed
 # together with a green `--check` (both sides move at once) and nothing would catch it.
-_DEFAULT_REQUESTS_MEMORY_BYTES = 15248 * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_REQUEST_MEMORY_BYTES
-_DEFAULT_LIMITS_MEMORY_BYTES = 33312 * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_LIMIT_MEMORY_BYTES
+_DEFAULT_REQUESTS_MEMORY_BYTES = 15440 * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_REQUEST_MEMORY_BYTES
+_DEFAULT_LIMITS_MEMORY_BYTES = 33824 * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_LIMIT_MEMORY_BYTES
 # Ephemeral-storage requests: the footprint's 11Gi (the agent pod's 3Gi and the credential
 # proxy's 8Gi) plus 512Mi (128Mi on each NATS server and on the provisioning Job), LiteLLM's
 # 1280Mi per replica (its tmp emptyDir's sizeLimit plus logs) on two replicas, the cleanup
@@ -737,6 +738,27 @@ class PreflightDecisionTest(unittest.TestCase):
         # With no session pods there is no share to name.
         self.assertNotEqual(none.returncode, 0)
         self.assertNotIn("session pods at the cap", none.stderr)
+
+    def test_the_refusal_names_the_scope_publishers_pod(self) -> None:
+        """Counted on every scope since #7106, so a quota that fit before reads what changed."""
+        quota = {"probe": {"quotas": [{"metadata": {"name": "tight"}, "spec": {"hard": {"pods": "2"}}}]}}
+        sp = yaml.safe_load(_TRANSIENT_PODS.read_text())["scopePublisher"]
+        on = self._render(quota, ["platformAgent.scope.projects[0]=p"])
+        self.assertNotEqual(on.returncode, 0)
+        self.assertIn(
+            f"required includes the scope publisher's Job pod, which the operator starts every 15 minutes"
+            f" wherever the gateway pod policy is on, for every scope since this release", on.stderr)
+        self.assertIn(
+            f"{sp['pods']} pod, {sp['cpuMillisRequest']}m CPU and {sp['memoryBytesRequest'] // 1024**2}Mi memory"
+            f" requested, {sp['cpuMillisLimit']}m CPU and {sp['memoryBytesLimit'] // 1024**2}Mi memory limit", on.stderr)
+        # A folder scope counted the pod before, so its refusal says nothing changed.
+        folder = self._render(quota, ["platformAgent.scope.folders[0]=1"])
+        self.assertNotEqual(folder.returncode, 0)
+        self.assertIn("required includes the scope publisher's Job pod", folder.stderr)
+        self.assertNotIn("since this release", folder.stderr)
+        off = self._render(quota, ["admissionPolicy.enabled=false"])
+        self.assertNotEqual(off.returncode, 0)
+        self.assertNotIn("scope publisher", off.stderr)
 
     def test_the_gate_is_the_one_switch(self) -> None:
         """kube-agents.quotaCountsSessions false keeps the share reported but out of the
@@ -1597,45 +1619,63 @@ class PreflightDecisionTest(unittest.TestCase):
         sp = yaml.safe_load(_TRANSIENT_PODS.read_text())["scopePublisher"]
         return {**sp, "replicas": sp["pods"]}  # the shape _assert_counts reads
 
-    def _scope_delta(self, values: dict, extra_args: list[str] | None = None) -> dict:
-        base = self._requirements(extra_args=extra_args)
+    _POLICY_OFF = {"admissionPolicy": {"enabled": False}}
+
+    def _policy_delta(self, values: dict, extra_args: list[str] | None = None) -> dict:
+        """The count values add over the same values with the gateway pod policy off."""
+        off = {**values, **self._POLICY_OFF}
+        if "operator" in values:
+            off = {**off, "operator": {}}
+        base = self._requirements(values=off, extra_args=extra_args)
         req = self._requirements(values=values, extra_args=extra_args)
         return {key: req[key] - base[key] for key in base}
 
-    def test_the_scope_publishers_job_pod_is_counted_for_a_scope_with_members(self) -> None:
-        """The operator starts the scope publisher's Job, one pod at a time, where the gateway
-        pod policy is on and the scope names something to resolve (#4816)."""
+    _SCOPES = (
+        ("no scope", {}),
+        ("projects only", {"platformAgent": {"scope": {"projects": ["p"]}}}),
+        ("empty member lists", {"platformAgent": {"scope": {"folders": [], "metricsScopes": []}}}),
+        ("folders", {"platformAgent": {"scope": {"folders": ["x"]}}}),
+        ("organizations", {"platformAgent": {"scope": {"organizations": ["1"]}}}),
+        ("sharedVpcHosts", {"platformAgent": {"scope": {"sharedVpcHosts": ["h"]}}}),
+        ("metricsScopes", {"platformAgent": {"scope": {"metricsScopes": ["m"]}}}),
+    )
+
+    def test_the_scope_publishers_job_pod_is_counted_for_every_scope(self) -> None:
+        """The operator starts the scope publisher's Job, one pod at a time, wherever the gateway
+        pod policy is on, whatever the scope declares (#4816, #7106)."""
         sp = self._scope_publisher()
-        self.assertEqual(sp["scopeMembers"], ["folders", "organizations", "sharedVpcHosts", "metricsScopes"])
+        self.assertNotIn("scopeMembers", sp)
         self.assertGreater(sp["cpuMillisLimit"], 0, "a limits.cpu quota refuses a pod with none")
-        for field in sp["scopeMembers"]:
-            with self.subTest(field):
-                self._assert_counts(self._scope_delta({"platformAgent": {"scope": {field: ["x"]}}}), sp)
+        for name, values in self._SCOPES:
+            with self.subTest(name):
+                self._assert_counts(self._policy_delta(values), sp)
         for name, env in (
             ("true", {"value": "true"}),
             ("by valueFrom", {"valueFrom": {"configMapKeyRef": {"name": "x", "key": "p"}}}),
             ("a $(VAR) reference", {"value": "$(P)"}),
         ):
             with self.subTest(f"policy off in the chart, on by operator.extraEnv: {name}"):
-                values = {"admissionPolicy": {"enabled": False},
+                values = {**self._POLICY_OFF,
                           "operator": {"extraEnv": [{"name": "A2A_GATEWAY_POD_POLICY", **env}]},
-                          "platformAgent": {"scope": {"folders": ["x"]}}}
-                self._assert_counts(self._scope_delta(values), sp)
+                          "platformAgent": {"scope": {"projects": ["p"]}}}
+                base = self._requirements(values={**self._POLICY_OFF, "platformAgent": values["platformAgent"]})
+                req = self._requirements(values=values)
+                self._assert_counts({key: req[key] - base[key] for key in base}, sp)
 
     def test_the_scope_publishers_job_pod_is_not_counted_when_it_cannot_run(self) -> None:
         for name, values, extra in (
-            ("projects only", {"platformAgent": {"scope": {"projects": ["p"]}}}, None),
-            ("empty member lists", {"platformAgent": {"scope": {"folders": [], "metricsScopes": []}}}, None),
-            ("policy off", {"admissionPolicy": {"enabled": False},
-                            "platformAgent": {"scope": {"folders": ["x"]}}}, None),
-            ("policy off, extraEnv false", {"admissionPolicy": {"enabled": False},
+            ("policy off", {**self._POLICY_OFF, "platformAgent": {"scope": {"folders": ["x"]}}}, None),
+            ("policy off, extraEnv false", {**self._POLICY_OFF,
                                             "operator": {"extraEnv": [{"name": "A2A_GATEWAY_POD_POLICY", "value": "false"}]},
                                             "platformAgent": {"scope": {"folders": ["x"]}}}, None),
             ("Kubernetes 1.29, where the policy doesn't render",
              {"platformAgent": {"scope": {"folders": ["x"]}}}, ["--kube-version", "1.29.0"]),
         ):
             with self.subTest(name):
-                self.assertEqual(set(self._scope_delta(values, extra).values()), {0})
+                base = self._requirements(values={**self._POLICY_OFF, "platformAgent": {"scope": {"folders": ["x"]}}},
+                                          extra_args=extra)
+                req = self._requirements(values=values, extra_args=extra)
+                self.assertEqual({key: req[key] - base[key] for key in base}, {key: 0 for key in base})
 
     @unittest.skipUnless(_HELM, "helm is not installed")
     def test_a_missing_or_unreadable_transient_pods_file_fails_the_render(self) -> None:
@@ -1643,10 +1683,8 @@ class PreflightDecisionTest(unittest.TestCase):
         for name, damage in (
             ("missing", lambda f: f.unlink()),
             ("unreadable", lambda f: f.write_text("scopePublisher: [unclosed\n")),
-            ("no scopeMembers list", lambda f: f.write_text("scopePublisher: {pods: 1}\n")),
-            ("a scopeMembers entry that isn't a field name", lambda f: f.write_text(
-                f.read_text().replace("[folders, organizations, sharedVpcHosts, metricsScopes]", "[folders, 42]"))),
-            ("cut short after scopeMembers", lambda f: f.write_text(
+            ("no sizes", lambda f: f.write_text("scopePublisher: {pods: 1}\n")),
+            ("cut short before its sizes", lambda f: f.write_text(
                 f.read_text().split("  cpuMillisRequest")[0])),
         ):
             with self.subTest(name):
@@ -1910,7 +1948,8 @@ class PreflightDecisionTest(unittest.TestCase):
                 self.assertGreater(required["chartSurgePods"], 0)
                 self.assertEqual(
                     chart_pods,
-                    required["pods"] - operator_pods - required["sessionPods"] - hook + required["chartSurgePods"],
+                    required["pods"] - operator_pods - required["sessionPods"] - required["scopePublisherPods"] - hook
+                    + required["chartSurgePods"],
                 )
 
     def test_a_chart_count_past_the_operators_cap_fails_the_render(self) -> None:
@@ -2462,7 +2501,7 @@ class PreflightDecisionTest(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0, "a too-small limits.cpu quota must fail")
         self.assertIn("  - limits.cpu:", res.stderr)
-        self.assertIn('"limits.cpu":"44050m"', res.stderr)
+        self.assertIn('"limits.cpu":"44550m"', res.stderr)
 
     def test_limits_memory_shortfall_is_enforced(self) -> None:
         """A quota deficient in limits.memory must be refused and named in the patch."""
@@ -2471,7 +2510,7 @@ class PreflightDecisionTest(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0, "a too-small limits.memory quota must fail")
         self.assertIn("  - limits.memory:", res.stderr)
-        self.assertIn('"limits.memory":"56864Mi"', res.stderr)
+        self.assertIn('"limits.memory":"57376Mi"', res.stderr)
 
     def test_limits_ephemeral_storage_shortfall_is_enforced(self) -> None:
         """A quota deficient in limits.ephemeral-storage must be refused and named in the patch."""
@@ -2492,8 +2531,8 @@ class PreflightDecisionTest(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0, "a too-small cpu shorthand quota must fail")
         self.assertIn("  - cpu:", res.stderr)
-        # The release's 6036m, the session pods at the cap included, plus one LiteLLM surge Pod's 100m.
-        self.assertIn('"cpu":"6136m"', res.stderr)
+        # The release's 6086m, the session pods at the cap included, plus one LiteLLM surge Pod's 100m.
+        self.assertIn('"cpu":"6186m"', res.stderr)
 
     def test_shorthand_memory_spelling_is_enforced(self) -> None:
         """`memory` is the shorthand spelling for `requests.memory` and must be checked."""
@@ -2502,8 +2541,8 @@ class PreflightDecisionTest(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0, "a too-small memory shorthand quota must fail")
         self.assertIn("  - memory:", res.stderr)
-        # The release's 18448Mi, the session pods at the cap included, plus one LiteLLM surge Pod's 2Gi.
-        self.assertIn('"memory":"20496Mi"', res.stderr)
+        # The release's 18640Mi, the session pods at the cap included, plus one LiteLLM surge Pod's 2Gi.
+        self.assertIn('"memory":"20688Mi"', res.stderr)
 
     def test_shorthand_ephemeral_storage_spelling_is_enforced(self) -> None:
         """`ephemeral-storage` is the shorthand spelling for `requests.ephemeral-storage`."""

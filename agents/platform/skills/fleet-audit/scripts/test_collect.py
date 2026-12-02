@@ -18521,6 +18521,37 @@ class TestWiGsaIamBindingMissing(unittest.TestCase):
         )
 
 
+class ConfigSyncSystemNamespacesTest(unittest.TestCase):
+    """Config Sync's own namespaces are S1: its controllers are GKE-managed
+    infrastructure, and a cluster running it would otherwise file findings on
+    pods its owner cannot edit (resource-group-controller in
+    resource-group-system, the reconcilers and their monitoring under
+    config-management-*)."""
+
+    def test_config_syncs_namespaces_are_system_namespaces(self):
+        for ns in ("resource-group-system", "config-management-system", "config-management-monitoring"):
+            self.assertTrue(collect._is_system_namespace(ns), ns)
+
+    def test_a_workload_namespace_is_not(self):
+        for ns in ("resource-group", "resource-group-system-x", "seeded-post-merge"):
+            self.assertFalse(collect._is_system_namespace(ns), ns)
+
+    def test_every_copy_of_the_set_is_the_collectors(self):
+        # The stockout and waste streams and the upgrade readiness rules copy
+        # S1 rather than import it; a copy that drifts reads Config Sync's
+        # controller in one stream and not another.
+        import importlib.util
+
+        import fleet_stockout
+        import fleet_waste
+
+        tables = Path(__file__).resolve().parents[2] / "fleet-upgrade-verification" / "scripts" / "upgrade_shape_tables.py"
+        spec = importlib.util.spec_from_file_location("upgrade_shape_tables_for_parity", tables)
+        upgrade = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(upgrade)
+        for copy in (fleet_stockout, fleet_waste, upgrade):
+            self.assertEqual(copy.SYSTEM_NAMESPACES, collect.SYSTEM_NAMESPACES, copy.__name__)
+
 
 class TestOnlyCluster(unittest.TestCase):
     """`--cluster <location>/<name>` (#5623): one cluster of --project, the rest
@@ -20132,6 +20163,213 @@ class TestNoLiveGoogleAuth(unittest.TestCase):
     def test_default_monitoring_session_is_blocked(self):
         with self.assertRaises(ModuleNotFoundError):
             collect.default_monitoring_session()
+
+
+def mount_agent(
+    name="volume-mount-agent",
+    ns="seeded-shapes",
+    *,
+    path="/var/lib/kubelet/pods",
+    propagation="HostToContainer",
+    read_only=True,
+    sub_path=None,
+    init=False,
+    labels=None,
+):
+    """A DaemonSet with one container mounting one hostPath volume."""
+    mount = {"name": "host", "mountPath": "/host", "readOnly": read_only}
+    if propagation is not None:
+        mount["mountPropagation"] = propagation
+    if sub_path is not None:
+        mount["subPath"] = sub_path
+    container = {"name": "agent", "image": "busybox:1.36", "volumeMounts": [mount]}
+    spec = {"volumes": [{"name": "host", "hostPath": {"path": path}}]}
+    if init:
+        spec["containers"] = [{"name": "main", "image": "busybox:1.36"}]
+        spec["initContainers"] = [container]
+    else:
+        spec["containers"] = [container]
+    return {
+        "kind": "DaemonSet",
+        "metadata": {"namespace": ns, "name": name, "labels": labels or {}},
+        "spec": {"template": {"spec": spec}},
+    }
+
+
+class TestHostpathMountPropagation(unittest.TestCase):
+    """§3.34 (`hostpath-mount-propagation`): a hostPath mount with mount
+    propagation, `Bidirectional` on any path, `HostToContainer` on a path that
+    holds other pods' volumes; a CSI node plugin is skipped."""
+
+    SLUG = "hostpath-mount-propagation"
+
+    def _hits(self, *items):
+        dump = dump_of(*items)
+        workloads = collect.normalize_workloads(dump)
+        context = collect.build_context(dump, workloads)
+        hits = []
+        for workload in workloads:
+            hit = collect.check_hostpath_mount_propagation(workload, context)
+            if hit is not None:
+                hits.append(hit)
+        return hits
+
+    def test_planted_shape_is_flagged(self):
+        (hit,) = self._hits(mount_agent())
+        self.assertEqual(hit["object"], "DaemonSet/volume-mount-agent")
+        self.assertNotIn("severity", hit)
+        self.assertIn("agent: /var/lib/kubelet/pods HostToContainer", hit["excerpt"])
+        self.assertIn("not a measured leak", hit["excerpt"])
+        self.assertIn("Terminating", hit["impact"])
+
+    def test_host_to_container_on_paths_that_receive_pod_volumes_is_flagged(self):
+        for path in (
+            "/var/lib/kubelet/pods",
+            "/var/lib/kubelet/pods/",
+            "/var/lib/kubelet/pods/abc",
+            "/var/lib/kubelet",
+            "/var/lib",
+            "/var",
+            "//var/lib/kubelet/pods",
+            "/var/lib/kubelet/./pods",
+        ):
+            with self.subTest(path=path):
+                (hit,) = self._hits(mount_agent(path=path))
+                self.assertIn("HostToContainer", hit["excerpt"])
+
+    def test_host_to_container_elsewhere_is_not_flagged(self):
+        for path in (
+            "/",
+            "//",
+            "/etc/cni/net.d",
+            "/var/lib/kubelet/pods/../plugins",
+            "/var/log",
+            "/var/lib/kubelet/plugins",
+            "/var/lib/kubelet/podsx",
+            "/proc",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self._hits(mount_agent(path=path)), [])
+
+    def test_sub_path_is_joined_to_the_host_path(self):
+        (hit,) = self._hits(mount_agent(path="/var/lib/kubelet", sub_path="pods"))
+        self.assertIn("/var/lib/kubelet/pods HostToContainer", hit["excerpt"])
+        self.assertEqual(self._hits(mount_agent(path="/var/lib/kubelet", sub_path="plugins")), [])
+
+    def test_node_exporter_at_its_chart_default_is_not_flagged(self):
+        """prometheus-community/prometheus-node-exporter's default
+        `hostRootFsMount`: host path `/` at `/host/root`, read-only,
+        `HostToContainer`, beside `/proc` and `/sys` with no propagation."""
+        exporter = {
+            "kind": "DaemonSet",
+            "metadata": {"namespace": "monitoring", "name": "prometheus-node-exporter"},
+            "spec": {"template": {"spec": {
+                "containers": [{
+                    "name": "node-exporter",
+                    "image": "quay.io/prometheus/node-exporter:v1.9.1",
+                    "volumeMounts": [
+                        {"name": "proc", "mountPath": "/host/proc", "readOnly": True},
+                        {"name": "sys", "mountPath": "/host/sys", "readOnly": True},
+                        {"name": "root", "mountPath": "/host/root", "mountPropagation": "HostToContainer", "readOnly": True},
+                    ],
+                }],
+                "volumes": [
+                    {"name": "proc", "hostPath": {"path": "/proc"}},
+                    {"name": "sys", "hostPath": {"path": "/sys"}},
+                    {"name": "root", "hostPath": {"path": "/"}},
+                ],
+            }}},
+        }
+        self.assertEqual(self._hits(exporter), [])
+
+    def test_velero_node_agent_is_flagged(self):
+        (hit,) = self._hits(mount_agent("node-agent", "velero", path="/var/lib/kubelet/pods"))
+        self.assertEqual(hit["object"], "DaemonSet/node-agent")
+
+    def test_host_path_without_a_path_is_ignored(self):
+        agent = mount_agent(propagation="Bidirectional")
+        agent["spec"]["template"]["spec"]["volumes"] = [{"name": "host", "hostPath": {}}]
+        self.assertEqual(self._hits(agent), [])
+
+    def test_bidirectional_on_any_path_is_flagged(self):
+        for path in ("/var/lib/kubelet", "/mnt/disks", "/etc/cni/net.d"):
+            with self.subTest(path=path):
+                (hit,) = self._hits(mount_agent(path=path, propagation="Bidirectional", read_only=False))
+                self.assertIn(f"{path} Bidirectional", hit["excerpt"])
+                self.assertIn("propagates to the node", hit["impact"])
+
+    def test_csi_node_plugin_is_skipped(self):
+        driver = mount_agent("csi-node", "storage", path="/var/lib/kubelet", propagation="Bidirectional")
+        driver["spec"]["template"]["spec"]["containers"].append(
+            {"name": "registrar", "image": "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.13.0"}
+        )
+        self.assertEqual(self._hits(driver), [])
+
+    def test_no_propagation_is_not_flagged(self):
+        for propagation in (None, "None"):
+            with self.subTest(propagation=propagation):
+                self.assertEqual(self._hits(mount_agent(propagation=propagation)), [])
+
+    def test_propagation_on_a_non_host_path_volume_is_not_flagged(self):
+        agent = mount_agent(propagation="Bidirectional")
+        agent["spec"]["template"]["spec"]["volumes"] = [{"name": "host", "emptyDir": {}}]
+        self.assertEqual(self._hits(agent), [])
+
+    def test_init_container_counts(self):
+        (hit,) = self._hits(mount_agent(init=True, propagation="Bidirectional"))
+        self.assertIn("agent: /var/lib/kubelet/pods Bidirectional", hit["excerpt"])
+
+    def test_bidirectional_impact_wins_when_one_container_is_bidirectional(self):
+        agent = mount_agent()
+        agent["spec"]["template"]["spec"]["containers"].append(
+            {"name": "driver", "volumeMounts": [{"name": "host", "mountPath": "/x", "mountPropagation": "Bidirectional"}]}
+        )
+        (hit,) = self._hits(agent)
+        self.assertIn("propagates to the node", hit["impact"])
+        self.assertIn("agent: /var/lib/kubelet/pods HostToContainer", hit["excerpt"])
+        self.assertIn("driver: /var/lib/kubelet/pods Bidirectional", hit["excerpt"])
+
+    def test_registered_in_the_obtainability_roster(self):
+        spec = next(s for s in collect.OBTAINABILITY_CHECKS if s.slug == self.SLUG)
+        self.assertIs(spec.run, collect.check_hostpath_mount_propagation)
+        self.assertEqual((spec.kind, spec.severity, spec.autopilot_severity), ("workload", "minor", None))
+
+    def test_collect_cluster_files_the_planted_shape_and_skips_system_and_addon_agents(self):
+        """The whole path: GKE's own CSI node driver in kube-system and an
+        addon-managed agent are dropped by S1/S2 before the check runs; the
+        planted agent in seeded-shapes is filed at `minor` with the
+        HostToContainer impact."""
+        gke_driver = mount_agent("pdcsi-node", "kube-system", path="/var/lib/kubelet", propagation="Bidirectional")
+        addon = mount_agent(
+            "addon-agent",
+            "monitoring",
+            propagation="Bidirectional",
+            labels={"addonmanager.kubernetes.io/mode": "Reconcile"},
+        )
+        planted = mount_agent()
+
+        def run(argv, **kwargs):
+            if "get-credentials" in argv:
+                return Run(argv, 0, "", "", 0.01)
+            if argv[:3] == ["kubectl", "get", "computeclasses"] or (
+                argv[:2] == ["kubectl", "get"] and argv[2] in collect.INGRESS_GATEWAY_CRD_RESOURCES
+            ):
+                return Run(argv, 1, "", 'error: the server doesn\'t have a resource type "x"', 0.01)
+            if argv[:2] == ["kubectl", "get"]:
+                return Run(argv, 0, json.dumps(dump_of(gke_driver, addon, planted)), "", 0.01)
+            return Run(argv, 0, "", "", 0.01)
+
+        cluster = {"name": "seeded-a", "project": "acme", "location": "us-central1", "autopilot": False}
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)):
+            result = collect.collect_cluster(cluster, "obtainability-audit", collect.OBTAINABILITY_CHECKS, run=run)
+        self.assertEqual(result["outcome"], "collected", result.get("error"))
+        found = [c for c in result["candidates"] if c["check"] == self.SLUG]
+        self.assertEqual(
+            [(c["namespace"], c["object"], c["severity"]) for c in found],
+            [("seeded-shapes", "DaemonSet/volume-mount-agent", "minor")],
+        )
+        self.assertEqual(found[0]["impact"], collect._IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER)
+        self.assertIn(self.SLUG, {c["check"] for c in result["commands"]})
 
 
 if __name__ == "__main__":

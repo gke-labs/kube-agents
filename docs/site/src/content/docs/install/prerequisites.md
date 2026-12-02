@@ -105,7 +105,7 @@ One of the stack's workloads runs only behind an operator flag, and the check co
 
 With `platformAgent.deployment.credentialProxy.exec.replicas` above 0, each exec-tier replica is one more pod with 2 CPU and 2 GiB in requests and limits, plus the broker's ephemeral storage, and the chart's check counts them. It does not check node room. On a Standard cluster whose nodes lack 2 free CPU, a replica stays `Pending`. Turning the tier on also restarts the shell sandbox, which then needs its own room again.
 
-The scope publisher's Job runs in the release namespace too, one pod at a time every 15 minutes. It runs where the gateway pod admission policy is on and `platformAgent.scope` names a folder, organization, Shared VPC host or Metrics Scope, and the check counts it then.
+The scope publisher's Job runs in the release namespace too, one pod at a time every 15 minutes. It runs wherever the gateway pod admission policy is on, whatever `platformAgent.scope` declares, and the check counts it there.
 
 The `install.sh` pre-flight summary prints the release's requested CPU, memory, pods and persistent storage, with a monthly cost modeled from us-central1 list prices, model tokens excluded, before anything is applied. The apply shows no chart notes; `helm get notes kube-agents -n <NAMESPACE>` prints the same figures afterwards.
 
@@ -150,10 +150,10 @@ Totals by install profile, as the chart's quota preflight sums them (the operato
 
 | Profile | Pods | CPU requests | Memory requests | CPU limits | Memory limits | Ephemeral storage requests / limits | Claims | `requests.storage` | Session quota `pods` |
 | ------- | ---- | ------------ | --------------- | ---------- | ------------- | ----------------------------------- | ------ | ------------------ | -------------------- |
-| GKE Standard | 32 | 6036m | 18448Mi | 43550m | 53792Mi | 26432Mi / 26432Mi | 7 | 228Gi | 40 |
-| GKE Autopilot | 32 | 8536m | 21392Mi | 43550m | 53792Mi | 26432Mi / 26432Mi | 7 | 228Gi | 40 |
-| One NATS server, GKE Standard | 30 | 5416m | 17200Mi | 40450m | 51296Mi | 26176Mi / 26176Mi | 5 | 148Gi | 38 |
-| Hindsight and the GitHub minter, GKE Standard | 36 | 6886m | 20880Mi | 49550m | 59424Mi | 27584Mi / 27584Mi | 8 | 236Gi | 46 |
+| GKE Standard | 33 | 6086m | 18640Mi | 44050m | 54304Mi | 26432Mi / 26432Mi | 7 | 228Gi | 40 |
+| GKE Autopilot | 33 | 8586m | 21584Mi | 44050m | 54304Mi | 26432Mi / 26432Mi | 7 | 228Gi | 40 |
+| One NATS server, GKE Standard | 31 | 5466m | 17392Mi | 40950m | 51808Mi | 26176Mi / 26176Mi | 5 | 148Gi | 38 |
+| Hindsight and the GitHub minter, GKE Standard | 37 | 6936m | 21072Mi | 50050m | 59936Mi | 27584Mi / 27584Mi | 8 | 236Gi | 46 |
 
 Of those totals, the session pods at the default cap of 10 are 10 pods, 1500m CPU and 3200Mi memory requested, 20 CPU and 20Gi memory in limits, and 10880Mi of ephemeral storage: one `a2a-worker` row below per session. `spec.harness.tuning.maxSessions` scales them. On GKE Autopilot without Pod bursting, Autopilot admits each pod at its per-Pod minimums where those exceed the request, with limits equal to requests: 2500m CPU and 5Gi memory at the same cap, the figures the quota preflight uses on Autopilot (the Autopilot profile's row above carries them).
 
@@ -173,7 +173,7 @@ The A2A stack, per pod:
 | Bus provisioning Job | 1 | 50m | 64Mi | 200m | 256Mi | 128Mi / 128Mi | At install, again whenever its spec changes, and about daily |
 | `hermes-bridge` container | in the agent pod | 250m | 512Mi | 1 | 1Gi | — | Under the default `api` executor; `A2A_BRIDGE_EXECUTOR=cli` raises it to 1 CPU and 4Gi memory (limits 3 and 8Gi), and `A2A_BRIDGE_RESOURCES` overrides either |
 | OKF memory curator | 1 | 50m | 64Mi | 500m | 256Mi | 128Mi / 128Mi | With the operator's `A2A_CURATOR=true` |
-| Scope publisher Job | 1 | 50m | 192Mi | 500m | 512Mi | — | One pod at a time, every 15 minutes, where `platformAgent.scope` names a folder, organization, Shared VPC host or Metrics Scope |
+| Scope publisher Job | 1 | 50m | 192Mi | 500m | 512Mi | — | One pod at a time, every 15 minutes, wherever the gateway pod admission policy is on |
 | `a2a-worker` session pod | up to `maxSessions` | 150m | 320Mi | 2 | 2Gi | 1088Mi / 1088Mi | One per `delegate:` from chat and per conversation moved to `/session` |
 
 <!-- prettier-ignore-end -->
