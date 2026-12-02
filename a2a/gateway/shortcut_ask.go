@@ -46,10 +46,10 @@ const (
 )
 
 // shortcutAskLineEnds reads every line end a message can carry as "\n": a
-// carriage return with or without its line feed, the Unicode line and
-// paragraph separators, and the next-line control. Each shows as a new
-// line, so each must start a quoted one.
-var shortcutAskLineEnds = strings.NewReplacer("\r\n", "\n", "\r", "\n", "\u2028", "\n", "\u2029", "\n", "\u0085", "\n")
+// carriage return with or without its line feed, a vertical tab, a form
+// feed, the Unicode line and paragraph separators, and the next-line
+// control. Each shows as a new line, so each must start a quoted one.
+var shortcutAskLineEnds = strings.NewReplacer("\r\n", "\n", "\r", "\n", "\v", "\n", "\f", "\n", "\u2028", "\n", "\u2029", "\n", "\u0085", "\n")
 
 // shortcutAskName is a poster's name on one line, clipped to
 // shortcutAskNameMax code points.

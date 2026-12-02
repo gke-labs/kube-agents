@@ -352,12 +352,14 @@ func teamsCardPair(title, value string) string {
 }
 
 // teamsCardStrings are the words node keeps under keys, in that order,
-// each trimmed, the blank ones left out.
+// each with its markup read away as a message body's is (teamsHTMLText:
+// these cards' text may carry it), the blank ones left out.
 func teamsCardStrings(node map[string]any, keys []string) []string {
 	var words []string
 	for _, key := range keys {
-		if text, ok := node[key].(string); ok && strings.TrimSpace(text) != "" {
-			words = append(words, strings.TrimSpace(text))
+		text, _ := node[key].(string)
+		if text = teamsHTMLText(text); text != "" {
+			words = append(words, text)
 		}
 	}
 	return words

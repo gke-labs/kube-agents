@@ -216,6 +216,12 @@ func TestTeamsShortcutQuotedReadsEachKindOfContent(t *testing.T) {
 					"content": `{"title":"Deploy failed","subtitle":" prod-east ","text":"rollout stuck","buttons":[{"title":"Open","value":"not content"}]}`}}},
 			want: "Deploy failed\nprod-east\nrollout stuck",
 		},
+		"a hero card whose text carries markup": {
+			message: map[string]any{"id": "1", "body": map[string]any{"contentType": "html", "content": ""},
+				"attachments": []map[string]any{{"contentType": "application/vnd.microsoft.card.hero",
+					"content": map[string]any{"title": "Deploy", "text": "rollout <b>stuck</b><br>see &lt;logs&gt;"}}}},
+			want: "Deploy\nrollout stuck\nsee <logs>",
+		},
 		"a thumbnail card handed over as an object": {
 			message: map[string]any{"id": "1", "body": map[string]any{"contentType": "html", "content": ""},
 				"attachments": []map[string]any{{"contentType": "application/vnd.microsoft.card.thumbnail",
@@ -691,6 +697,8 @@ func TestATeamsMessageActionWhoseConversationNamesAThreadGetsNoSecondThreadToken
 }
 
 // Empty paragraphs leave one blank line at most, and none at either end.
+// A paragraph holding only spaces is not an empty one to this path, and
+// each is kept: the last case pins that as it is today.
 func TestTeamsHTMLTextKeepsOneBlankLineAtMost(t *testing.T) {
 	for name, c := range map[string]struct{ html, want string }{
 		"paragraphs follow each other":     {html: "<p>a</p><p>b</p>", want: "a\nb"},

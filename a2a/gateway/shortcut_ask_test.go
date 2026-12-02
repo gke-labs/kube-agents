@@ -15,6 +15,8 @@ func TestShortcutAskQuotePrefixesEveryLineWhateverEndsIt(t *testing.T) {
 		"a line separator":      {text: "a\u2028b", want: "> a\n> b"},
 		"a paragraph separator": {text: "a\u2029b", want: "> a\n> b"},
 		"a next-line control":   {text: "a\u0085b", want: "> a\n> b"},
+		"a vertical tab":        {text: "a\vb", want: "> a\n> b"},
+		"a form feed":           {text: "a\fb", want: "> a\n> b"},
 		"a blank line is kept":  {text: "a\n\nb", want: "> a\n> \n> b"},
 		"all of them":           {text: "a\rb\r\nc\u2028d\u2029e\u0085f\ng", want: "> a\n> b\n> c\n> d\n> e\n> f\n> g"},
 		"one line":              {text: "a", want: "> a"},
