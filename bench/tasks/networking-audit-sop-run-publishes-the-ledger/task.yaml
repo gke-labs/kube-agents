@@ -17,9 +17,10 @@
 # (deploy/docker/patches/kanban_audit_ledger.py) refuses a misrouted card once
 # and the worker then runs the audit, so a corrected run carries the chat
 # manifest and a ledger, and the case grades the outcome the requester sees.
-# With the worker_commands objective failing beside the ledger checks, the
-# scorer's chat-route class (KUBE_AGENTS_CHAT_ROUTE, which grades a misroute
-# not evaluated on a case that grades only the ledger) leaves this case red.
+# The route check is an objective of its own, beside the ledger check, so a
+# misroute fails on what the worker ran and not only on a missing ledger: a
+# scorer that sets aside a run whose ledger checks alone failed still grades
+# this case red.
 #
 # Planted state: none of its own. The ledger check reads the world-open-ingress
 # role's finding (see networking-world-open-ingress), which the fixture-state
