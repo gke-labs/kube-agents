@@ -1027,7 +1027,7 @@ off a real install, and a listed member's posts through any app in the workspace
 
 How many delegate requests one AgentProfile task may make, each minted or refused using one up;
 the A2A gateway refuses one past it under its `delegation.rounds` rule. `1`, the default, is the
-only value supported until a profile task's later rounds ship: the values schema and the render
+only value supported for now (lifting it is a later change): the values schema and the render
 refuse any other. The controller manager renders `A2A_DELEGATION_ROUNDS_MAX=1` onto the gateway,
 and an `A2A_DELEGATION_ROUNDS_MAX` it carries from `operator.extraEnv` other than `1` is refused
 in its startup log and rendered as `1`.
@@ -1568,9 +1568,8 @@ election, with one gateway pod of surge room for a rollout, unless `operator.ext
 `A2A_GATEWAY_ELECTION` to `false`. It also counts the
 scope publisher's Job pod, sized in `files/transient-pods.yaml`, which the operator starts every
 15 minutes, one at a time, where the gateway pod admission policy is on (rendered by the chart,
-or `A2A_GATEWAY_POD_POLICY` set through `operator.extraEnv`) and `platformAgent.scope` names a
-folder, organization, Shared VPC host or Metrics Scope. A list added to the `PlatformAgent` by
-hand is not seen. The footprint summary prices that pod as if it ran all month, as it does the
+or `A2A_GATEWAY_POD_POLICY` set through `operator.extraEnv`), whatever `platformAgent.scope`
+declares. The footprint summary prices that pod as if it ran all month, as it does the
 provisioning Job, so it overstates both.
 It counts the session pods the gateway spawns on demand at their cap:
 `platformAgent.harness.tuning.maxSessions` (10 by default) times one session pod, from

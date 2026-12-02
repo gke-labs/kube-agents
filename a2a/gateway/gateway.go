@@ -241,6 +241,15 @@ type Gateway struct {
 	// triggerMint, when set, mints trigger run grants in place of the cap
 	// bucket's minter (tests: a mint that fails).
 	triggerMint func(ctx context.Context, taskID string, e capability.Entry) (capability.Ref, error)
+	// homeReporters post a schedule trigger's report to the install's home
+	// channel (scheduled_reports.go), the chat.notify routes of this term
+	// (SetHomeReporters); guarded by homeReportersMu.
+	homeReportersMu sync.Mutex
+	homeReporters   []homeReporter
+	// scheduledRetry is how long a terminal whose scheduled report failed
+	// to post waits before it is redelivered: scheduledPostRetryDelay, per
+	// gateway so a test can shorten it on its own.
+	scheduledRetry time.Duration
 	// reports keeps the notify route's posts into conversations for the
 	// replies under them (reports.go).
 	reports pushedReports
@@ -709,6 +718,7 @@ func New(o Options) (*Gateway, error) {
 		peopleKeyer:      peopleKeys,
 		peoplePurgeRetry: peopleRetryInterval,
 		feedbackRetry:    feedbackRetryInterval,
+		scheduledRetry:   scheduledPostRetryDelay,
 		peopleRetry:      peopleRetryInterval,
 		peoplePurgeList:  listPeopleKeys,
 		log:              log,
@@ -2389,7 +2399,9 @@ func (g *Gateway) relayUnrelayedDelegation(ctx context.Context, rec *SessionReco
 	g.runFoldedDelegate(ctx, rec, rs, taskID, addressee, task)
 	status := lib.StatusUpdate{TaskID: taskID, ContextID: task.ContextID,
 		Status: lib.TaskStatus{State: task.State, Message: task.FinalMessage}, Final: true}
-	g.relayTerminal(ctx, rec, rs, taskID, status, source)
+	// The heal has no delivery to hand back: a scheduled report's failed post
+	// is its last (terminalTry zero).
+	g.relayTerminal(ctx, rec, rs, taskID, status, source, terminalTry{})
 }
 
 // runFoldedDelegate runs the delegate request a task's fold carries, if any,
@@ -4104,10 +4116,12 @@ var steerRefusalWhy = map[string]string{
 // its conversation is told. ruleSteerNotRequester and noticeSteerNotRequester
 // are the same for a steer into a task whose grant carries the interactive
 // claim, or any task below such a turn, from someone other than that turn's
-// requester.
+// requester. noticeSteerOwnerCleared replaces the latter once the ask bound has
+// cleared who the requester was, when every steer is refused.
 const (
 	ruleSteerNotRequester      = "steer-not-requester"
 	noticeSteerNotRequester    = "⚠️ not sent: the running task was asked for by someone else, and only they can add to it while it runs. Ask for what you need in a new message once it's done."
+	noticeSteerOwnerCleared    = "⚠️ not sent: the running task has been going long enough that it no longer takes more input. Ask for what you need in a new message once it's done."
 	ruleSteerChangeRequested   = "steer-change-requested"
 	noticeSteerChangeRequested = "⚠️ not sent: the running task is making a confirmed change, and what it's asked to do can't change while it runs. Stop it, then send what you want as a new confirm."
 )
@@ -4186,8 +4200,15 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 	// reports goes back to the turn that holds it.
 	if owner, ok := interactiveOwner(rec, active.TaskID); ok && (owner == nil || *owner != author) {
 		g.log.Warn("steer refused", "rule", ruleSteerNotRequester, "taskId", active.TaskID, "conversation", rec.Key,
-			"steerBackend", author.Backend, "steerAuthor", author.Subject)
-		g.post(rec.Key, noticeSteerNotRequester)
+			"steerBackend", author.Backend, "steerAuthor", author.Subject, "ownerCleared", owner == nil)
+		// Past AskTTL the ask bound has cleared who the requester was, so
+		// even their own steer is refused; the notice says that rather than
+		// naming someone else.
+		if owner == nil {
+			g.post(rec.Key, noticeSteerOwnerCleared)
+		} else {
+			g.post(rec.Key, noticeSteerNotRequester)
+		}
 		return
 	}
 	// A profile task's grant was minted once, at its authors' tier: a steer

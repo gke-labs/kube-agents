@@ -1641,6 +1641,9 @@ PROFILE_VCS_READS = frozenset(
 PROFILE_VCS_WRITES = frozenset({"publish", "proposal-create", "proposal-update"})
 PERMIT = CASES["a permit"]
 CLAIMS_ONLY = CASES["a claims-only credential: a requester, interactive, no target"]
+# The claims-only shape with interactive stripped: no grant-checked turn, so
+# no verifier admits it.
+REQUESTER_NO_INTERACTIVE = CASES["no target, a requester and no interactive"]
 # The task both fixture credentials name, and an expiry well past any test's clock.
 TASK_ID = PERMIT["claims"]["task"]
 FAR = 4_000_000_000.0
@@ -3138,9 +3141,9 @@ class UnattendedPermitIsInertTest(unittest.TestCase):
 class ClaimsOnlyCredentialTest(unittest.TestCase):
     """A claims-only credential (#5624): bound like any other, then no task.
 
-    No target, a requester and interactive, nothing else. Nothing mints it
-    yet; the broker learns the shape first so it grants nothing when
-    something does: no cluster call, no MCP read, no version control, no
+    No target, a requester and interactive, nothing else. The dispatcher
+    mints it for a top-level turn that names no cluster; the broker grants
+    it nothing: no cluster call, no MCP read, no version control, no
     audit-report route, and none of what a report credential reaches. Its
     holder gets what a profile caller with no credential gets: local-only
     commands.
@@ -3195,6 +3198,53 @@ class ClaimsOnlyCredentialTest(unittest.TestCase):
         self.assertEqual(403, status, body)
         self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL, body.get("rule"), body)
         self.assertEqual([], self.executor.calls)
+
+    def test_the_gate_refuses_any_other_targetless_credential(self):
+        # The gate's own guard, past the verifier: were the verifier to admit a
+        # targetless shape that is neither claims-only nor a report
+        # credential, the gate still refuses it rather than admitting a task
+        # with no target. The verifier is stubbed to return each such shape;
+        # binding stays the real one, so only the guard can refuse.
+        good = task_credential.verify(
+            CLAIMS_ONLY["token"], tuple(DOC["trusted"]), CLAIMS_ONLY["now"], DOC["max_lifetime_seconds"], DOC["skew_seconds"],
+        )
+        gate = CredentialProxyHandler.profile_gate
+        for name, edit in (
+            ("a requester and no interactive", {"interactive": False}),
+            ("no run claims at all", {"interactive": False, "requester": None}),
+            ("a requester and a scheduled run", {"interactive": False,
+                                                 "scheduled_run": task_credential.TaskScheduledRun("user", "ns/daily")}),
+        ):
+            claims = dataclasses.replace(good, **edit)
+            self.assertIsNone(claims.target)
+            self.assertFalse(claims.claims_only or claims.report_only)
+            stub = mock.Mock(wraps=task_credential, TaskCredentialError=task_credential.TaskCredentialError)
+            stub.verify.return_value = claims
+            with self.subTest(shape=name), mock.patch.object(gate, "_verifier", stub):
+                with self.assertRaisesRegex(credential_proxy.TaskCredentialRefused, "names no target"):
+                    gate.admit(self.principal, CLAIMS_ONLY["token"])
+                stub.bind.assert_called()
+
+    def test_a_stripped_request_never_passes_a_claim_gated_check(self):
+        # The planner's three-layer test, layer 3 (layers 1 and 2 are Go's
+        # TestAStrippedRequestNeverPassesAClaimGatedCheck in capability and
+        # dispatch). No schedule route reads interactive yet, so this pins
+        # the credential reading such a route would rest on: the claims-only
+        # shape with interactive stripped fails verification, and the gate
+        # refuses it on exec; with the claims stripped altogether (no
+        # credential) the caller is no task, so carries no interactive.
+        with self.assertRaisesRegex(task_credential.TaskCredentialError, "names no target"):
+            task_credential.verify(
+                REQUESTER_NO_INTERACTIVE["token"], tuple(DOC["trusted"]), REQUESTER_NO_INTERACTIVE["now"],
+                DOC["max_lifetime_seconds"], DOC["skew_seconds"],
+            )
+        with self.assertRaises(credential_proxy.TaskCredentialRefused):
+            CredentialProxyHandler.profile_gate.admit(self.principal, REQUESTER_NO_INTERACTIVE["token"])
+        status, body = self.post({"argv": ["kubectl", "version", "--client"]}, token=REQUESTER_NO_INTERACTIVE["token"])
+        self.assertEqual(403, status, body)
+        self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL, body.get("rule"), body)
+        self.assertEqual([], self.executor.calls)
+        self.assertIsNone(CredentialProxyHandler.profile_gate.admit(self.principal, None).task)
 
     # -- what it reaches: what no credential reaches ---------------------------
 

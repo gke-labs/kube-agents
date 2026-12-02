@@ -277,3 +277,58 @@ func TestAStepTitleScrubsBeforeItsWhitespaceChanges(t *testing.T) {
 		}
 	}
 }
+
+// A canceled turn's card-stop result, text and CardStop part alike, gets the
+// run's full scrub on its titles.
+func TestACanceledCardStopResultScrubsWithTheRunsSeenValues(t *testing.T) {
+	a := &activityState{sessionID: "s"}
+	a.secrets.Add(seenValue)
+	raw, err := json.Marshal(map[string]any{
+		"stopped": []any{map[string]any{"id": "t_1", "title": "Check nodes for " + seenValue, "prior_status": "running"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r cardStopResponse
+	if err := json.Unmarshal(raw, &r); err != nil {
+		t.Fatal(err)
+	}
+	text, data := canceledCardStopResult(&r, "", a)
+	if !strings.Contains(string(data), "t_1") {
+		t.Fatalf("the CardStop part lacks the stopped card: %s", data)
+	}
+	for name, got := range map[string]string{"text": text, "CardStop part": string(data)} {
+		if strings.Contains(got, seenValue[:7]) {
+			t.Errorf("%s carries the seen value: %q", name, got)
+		}
+	}
+}
+
+// A seen value inside the shell command itself, not only in its cluster
+// argument, is scrubbed from the title the command's words make.
+func TestAShellTitleScrubsASeenValueInTheCommand(t *testing.T) {
+	a := &activityState{sessionID: "s"}
+	a.secrets.Add(seenValue)
+	for _, cmd := range []string{
+		"kubectl --context " + seenValue + " get pods",
+		"kubectl get pods --context " + seenValue,
+		"cd /work\nkubectl get pods --context " + seenValue,
+		// Split by a zero-width character, which the cleaning drops: only
+		// the scrub after it sees the value whole.
+		"kubectl get pods --context " + seenValue[:4] + "\u200b" + seenValue[4:],
+	} {
+		got := describePlannedTool("terminal", map[string]any{"command": cmd}, &a.secrets)
+		if strings.Contains(got, seenValue[:4]) {
+			t.Errorf("shell title for %q = %q, carries the seen value", cmd, got)
+		}
+	}
+	// A seen value holding a tab, which the cleaning turns into a space and
+	// so into two words: only the scrub before it sees the value whole, and
+	// without it the title names the value's first word.
+	b := &activityState{sessionID: "s"}
+	const withTab = "Zq8v\tT2mWc4xLp9Rb"
+	b.secrets.Add(withTab)
+	if got := describePlannedTool("terminal", map[string]any{"command": "kubectl get pods --context " + withTab}, &b.secrets); strings.Contains(got, "Zq8v") {
+		t.Errorf("shell title for a tab-holding seen value = %q, carries part of it", got)
+	}
+}

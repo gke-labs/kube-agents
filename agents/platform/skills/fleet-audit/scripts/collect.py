@@ -7,7 +7,7 @@ docs/designs/fleet-audit-collector-manifest.md, which `audit_report.py finish
 --manifest-file` cross-checks the published document against.
 
 **Scope: three streams' check tables in full.** `obtainability-audit`'s
-thirty-three-check roster (§3.1–§3.33 of `governance/obtainability_audit_sop.md`),
+thirty-four-check roster (§3.1–§3.34 of `governance/obtainability_audit_sop.md`),
 `compliance-audit`'s twenty-two-check roster (§2.1–§2.22 of
 `governance/compliance_audit_sop.md`), and `ai-security-audit`'s six-check
 roster (§3.1–§3.6 of `governance/ai_security_audit_sop.md`). Every check the
@@ -92,6 +92,7 @@ import ipaddress
 import json
 import math
 import os
+import posixpath
 import re
 import shlex
 import stat
@@ -1048,6 +1049,59 @@ _IMPACT_FLUENTBIT_CPU_THROTTLING = (
     "queues and drops log entries or metrics behind pods that still report Running with zero restarts."
 )
 
+# §3.34 `hostpath-mount-propagation`: a container whose mount of a `hostPath`
+# volume carries mount propagation, the shape that can keep mounts on its node.
+# `Bidirectional` (allowed only in a privileged container) sends the mounts the
+# container makes back to the node, where they stay unless the container
+# unmounts them ("any volume mounts created by containers in Pods must be
+# destroyed (unmounted) by the containers on termination", Kubernetes Volumes,
+# "Mount propagation"); flagged on any path. `HostToContainer` only receives
+# the node's mounts, so it matters where the path holds other pods' volumes:
+# while the container holds a file or a working directory inside one, the
+# kubelet's unmount fails, the deleted pod stays Terminating and its disk stays
+# attached (a live test on GKE Standard 1.35.8, one node, recorded in the case
+# node-mount-table-leak-exhaustion; an idle container of the shape left
+# nothing); flagged when the path is `/var/lib/kubelet/pods`, a directory under
+# it, or a parent of it other than `/` (`/var`, `/var/lib`, `/var/lib/kubelet`
+# receive the same pod-volume mounts; Velero's node agent mounts the pods
+# directory itself). `/` is not flagged: prometheus node-exporter's chart mounts
+# it with `HostToContainer` by default to read file system usage, and a finding
+# on every cluster that runs it would be noise; the cost is a root mount that
+# does hold a file in a pod volume. Both arms are `minor`: the template shows the
+# shape, not the behaviour, and the excerpt says so. A CSI node plugin needs
+# `Bidirectional` by design (Kubernetes CSI documentation, "Driver Volume
+# Mounts"), so a pod that runs the CSI node-driver-registrar is skipped: its
+# finding would name a correct driver with nothing for the owner to change.
+# `None` (the default) is not flagged: it receives no later mount, it is not
+# what the live test held, and a mount of these paths is already a critical
+# compliance §2.3 `hostpath-mount` finding.
+HOSTPATH_MOUNT_PROPAGATION_SLUG = "hostpath-mount-propagation"
+MOUNT_PROPAGATION_KEY = "mountPropagation"
+MOUNT_PROPAGATION_BIDIRECTIONAL = "Bidirectional"
+MOUNT_PROPAGATION_HOST_TO_CONTAINER = "HostToContainer"
+KUBELET_PODS_DIR = "/var/lib/kubelet/pods"
+REPEATED_SEPARATORS = re.compile(r"/{2,}")
+CSI_NODE_DRIVER_REGISTRAR_IMAGE = "csi-node-driver-registrar"
+MOUNT_PROPAGATION_CONTAINER_DEFAULT_NAME = "container"
+MOUNT_PROPAGATION_HIT_TEMPLATE = "{container}: {path} {mode}"
+MOUNT_PROPAGATION_HIT_JOIN = "; "
+MOUNT_PROPAGATION_EXCERPT_TEMPLATE = (
+    "{hits} (the shape that can keep mounts on its node, read from the pod "
+    "template; not a measured leak)"
+)
+_IMPACT_HOSTPATH_MOUNT_PROPAGATION_BIDIRECTIONAL = (
+    "A mount this container makes under the host path propagates to the node "
+    "and stays there unless the container unmounts it; mounts left at each "
+    "restart accumulate in the node's mount table, and a full table makes new "
+    "volume mounts on that node fail with FailedMount."
+)
+_IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER = (
+    "This container receives the volume mounts of the other pods on its node. "
+    "While it holds a file or working directory inside one of them, the "
+    "kubelet cannot unmount that volume: the deleted pod stays Terminating and "
+    "its persistent disk stays attached to the node until the container lets go."
+)
+
 
 def _platform_script_dirs() -> tuple[str, ...]:
     checkout = Path(__file__).resolve().parents
@@ -1453,6 +1507,8 @@ SERVICEENTRY_COLLISION_MINIMUM = 2
 # script ships and runs standalone (see the module docstring), and a
 # constant four SOPs already agree on is safer copied once than imported
 # across a module boundary that changes what "the collector" depends on.
+# Config Sync's resource-group-system is the one entry the SOPs do not list
+# yet: a cluster running Config Sync gets it beside config-management-system.
 SYSTEM_NAMESPACES = frozenset(
     {
         "kube-system",
@@ -1469,6 +1525,9 @@ SYSTEM_NAMESPACES = frozenset(
         "anthos-identity-service",
         "gatekeeper-system",
         "composer-system",
+        # Config Sync's ResourceGroup controller, installed beside
+        # config-management-system (which the prefix below covers).
+        "resource-group-system",
     }
 )
 
@@ -8553,6 +8612,81 @@ def read_observability_pods_and_metrics(
     )
 
 
+def _receives_pod_volumes(path: str) -> bool:
+    """Whether a host path is `/var/lib/kubelet/pods`, a directory under it, or
+    a parent of it other than `/`: the paths through which a container receives
+    other pods' volume mounts."""
+    norm = posixpath.normpath(REPEATED_SEPARATORS.sub(HOST_PATH_SEPARATOR, path))
+    if norm == HOST_PATH_SEPARATOR:
+        return False
+    return (
+        norm == KUBELET_PODS_DIR
+        or norm.startswith(KUBELET_PODS_DIR + HOST_PATH_SEPARATOR)
+        or KUBELET_PODS_DIR.startswith(norm + HOST_PATH_SEPARATOR)
+    )
+
+
+def check_hostpath_mount_propagation(workload: dict, context: dict) -> dict | None:
+    """§3.34 -- a container or init container mounting a `hostPath` volume with
+    `mountPropagation: Bidirectional` (any path) or `HostToContainer` on a path
+    that receives other pods' volume mounts (`_receives_pod_volumes`). A pod running the CSI node-driver-registrar
+    is a CSI node plugin, which needs `Bidirectional`, and is skipped."""
+    del context
+    template = workload["template"]
+    host_paths = {
+        volume["name"]: volume[HOST_PATH_VOLUME]["path"]
+        for volume in template.get("volumes") or []
+        if isinstance(volume, dict)
+        and volume.get("name")
+        and isinstance(volume.get(HOST_PATH_VOLUME), dict)
+        and volume[HOST_PATH_VOLUME].get("path")
+    }
+    if not host_paths:
+        return None
+    containers = (template.get("containers") or []) + (template.get("initContainers") or [])
+    if any(CSI_NODE_DRIVER_REGISTRAR_IMAGE in str(c.get("image") or "") for c in containers):
+        return None
+    hits: list[str] = []
+    bidirectional = False
+    for container in containers:
+        for mount in container.get("volumeMounts") or []:
+            if not isinstance(mount, dict) or mount.get("name") not in host_paths:
+                continue
+            mode = mount.get(MOUNT_PROPAGATION_KEY)
+            path = host_paths[mount["name"]]
+            if mount.get("subPath"):
+                path = posixpath.join(path, mount["subPath"])
+            if mode == MOUNT_PROPAGATION_BIDIRECTIONAL:
+                bidirectional = True
+            elif not (mode == MOUNT_PROPAGATION_HOST_TO_CONTAINER and _receives_pod_volumes(path)):
+                continue
+            hits.append(
+                MOUNT_PROPAGATION_HIT_TEMPLATE.format(
+                    container=container.get("name") or MOUNT_PROPAGATION_CONTAINER_DEFAULT_NAME,
+                    path=path,
+                    mode=mode,
+                )
+            )
+    if not hits:
+        return None
+    return {
+        "object": f"{workload['kind']}/{workload['name']}",
+        "excerpt": MOUNT_PROPAGATION_EXCERPT_TEMPLATE.format(hits=MOUNT_PROPAGATION_HIT_JOIN.join(hits)),
+        "impact": (
+            _IMPACT_HOSTPATH_MOUNT_PROPAGATION_BIDIRECTIONAL
+            if bidirectional
+            else _IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER
+        ),
+    }
+
+# --------------------------------------------------------------------------- #
+# obtainability-audit §3.31 (`boot-disk-log-throughput`): node-pool boot-disk
+# sizing against measured log/disk write throughput, kubelet log-rotation
+# stalls, DiskPressure conditions, containerLogMaxSize x containerLogMaxFiles
+# bounds, and GKE 1.34 pd-standard page-cache regression advisory note.
+# --------------------------------------------------------------------------- #
+
+
 # --------------------------------------------------------------------------- #
 # compliance-audit: all twenty-two checks of §2.
 #
@@ -12036,6 +12170,14 @@ OBTAINABILITY_CHECKS: tuple[CheckSpec, ...] = (
         SEVERITY_MAJOR,  # overridden per hit: minor when 80%-89% on a single pod
         None,
         _IMPACT_FLUENTBIT_CPU_THROTTLING,
+    ),
+    CheckSpec(
+        HOSTPATH_MOUNT_PROPAGATION_SLUG,
+        CHECK_KIND_WORKLOAD,
+        check_hostpath_mount_propagation,
+        SEVERITY_MINOR,
+        None,
+        _IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER,
     ),
 )
 

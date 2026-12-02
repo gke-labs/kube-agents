@@ -3,8 +3,8 @@
 ``clean_merges.py`` and the dial's progress count merges per repository, kind
 of fix and environment, so a record with no ``environment`` counts under
 ``""`` with every unlabelled cluster's, not under its own cluster's.
-:func:`fill_environments` gives each ``verified_fixed`` or ``still_broken``
-record without one its cluster's environment: the cluster's GKE resource
+:func:`fill_environments` gives each ``verified_fixed``, ``verified_healthy``,
+or ``still_broken`` record without one its cluster's environment: the cluster's GKE resource
 labels, read with ``gcloud`` in the shell sandbox and resolved by
 ``automation_rules.cluster_environment`` (the same rule the rules file and the
 broker's auto-merge label use), ``""`` when the cluster declares none.
@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 #: The outcomes a clean merge or a step-down is counted from.
 VERIFIED_FIXED = "verified_fixed"
+VERIFIED_HEALTHY = "verified_healthy"
 STILL_BROKEN = "still_broken"
 #: How long after the outcome an unreadable cluster is still read.
 GIVE_UP_AFTER = timedelta(days=1)
@@ -42,7 +43,7 @@ EnvironmentOf = Callable[[dict], str]
 
 FILL_SQL = (
     f"SELECT url, project, location, cluster, outcome_at FROM {post_merge_check.RECORDS_TABLE} "
-    f"WHERE outcome IN ('{VERIFIED_FIXED}', '{STILL_BROKEN}') AND environment IS NULL "
+    f"WHERE outcome IN ('{VERIFIED_FIXED}', '{VERIFIED_HEALTHY}', '{STILL_BROKEN}') AND environment IS NULL "
     "AND COALESCE(cluster, '') <> '' ORDER BY outcome_at DESC"
 )
 

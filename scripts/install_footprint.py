@@ -132,8 +132,7 @@ FLAGGED_WHEN = {
 TRANSIENT_LABELS = {
     "scopePublisher": (
         "Scope publisher Job",
-        "One pod at a time, every 15 minutes, where `platformAgent.scope` names a folder,"
-        " organization, Shared VPC host or Metrics Scope",
+        "One pod at a time, every 15 minutes, wherever the gateway pod admission policy is on",
     ),
 }
 
