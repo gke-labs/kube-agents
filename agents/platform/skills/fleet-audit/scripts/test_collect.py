@@ -3401,6 +3401,22 @@ class TestPrestopOutlivesGrace(unittest.TestCase):
     def test_a_zero_grace_period_truncates_any_hook(self):
         self.assertIsNotNone(self.check([self.container({"sleep": {"seconds": 1}})], grace=0))
 
+    def test_the_finding_is_minor_and_names_the_two_second_drain(self):
+        """#7905: the kubelet waits out the grace period on the hook and then
+        stops the container inside its two-second minimum window, SIGTERM then
+        SIGKILL, so what a truncated hook costs is the drain after SIGTERM, not
+        3.13's race. The finding is `minor`, its impact says so, and the SOP's
+        Impact line is the same sentence."""
+        spec = next(s for s in collect.OBTAINABILITY_CHECKS if s.slug == "prestop-outlives-grace")
+        self.assertEqual(spec.severity, "minor")
+        self.assertIn("about two seconds to drain", spec.impact)
+        self.assertNotIn("never given the SIGTERM", spec.impact)
+        sop = (Path(__file__).resolve().parents[3] / "governance" / "obtainability_audit_sop.md").read_text()
+        section = sop.split("#### 3.20 ", 1)[1].split("#### 3.21 ", 1)[0]
+        impact_line = next(line for line in section.splitlines() if line.startswith("- **Impact:**"))
+        self.assertEqual(impact_line, f'- **Impact:** "{spec.impact}"')
+        self.assertIn("- **Severity:** `minor`.", section)
+
 
 class TestMaxSurgeCount(unittest.TestCase):
     """`maxSurge` resolves the opposite way to `maxUnavailable`, and §3.21

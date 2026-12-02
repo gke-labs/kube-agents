@@ -4390,13 +4390,12 @@ def check_rollout_drops_traffic(workload: dict, context: dict) -> dict | None:
 _PRESTOP_SLEEP_RE = re.compile(r"\bsleep\s+(\d+)(?![\w.])")
 
 _IMPACT_PRESTOP_TRUNCATED = (
-    "This container declares a preStop hook that cannot finish. The grace "
-    "period is the ceiling the hook runs inside, and it expires while the hook "
-    "is still sleeping, so the kubelet sends SIGKILL: the wait never completes "
-    "and the process is never given the SIGTERM it was supposed to delay. "
-    "Every rollout, node drain, and preemption therefore resets the connections "
-    "in flight, which is the failure the hook was added to prevent -- and 3.13 "
-    "is silent on this workload because a preStop hook does exist."
+    "This container declares a preStop hook that cannot finish inside the grace "
+    "period. The kubelet waits for the hook until the grace period runs out, then "
+    "sends SIGTERM and SIGKILL about two seconds later, so the process gets about "
+    "two seconds to drain. Requests, streams or long polls it is still serving at "
+    "that point are cut off on every rollout, node drain and preemption -- and "
+    "3.13 is silent on this workload because a preStop hook does exist."
 )
 
 
@@ -4430,15 +4429,17 @@ def check_prestop_outlives_grace(workload: dict, context: dict) -> dict | None:
     "do NOT flag" list ends with "any container that already declares a
     `preStop`, whatever it runs -- this check does not grade the hook's
     contents". That is the right scope for 3.13 and it leaves one shape
-    unreported, the shape where the hook is present and does nothing.
+    unreported, the shape where the hook's wait uses up the grace period.
 
     `terminationGracePeriodSeconds` is the ceiling the whole termination runs
     inside, hook included. When the hook's wait reaches that ceiling the
-    kubelet sends SIGKILL with the hook still sleeping, so the delay never
-    happens and the container never even receives the SIGTERM the delay was
-    protecting. The workload is in exactly the state 3.13 describes while
-    carrying the fix for it in its manifest -- and 3.13 is quiet, so the ledger
-    says nothing at all.
+    kubelet stops waiting for the hook and stops the container inside its
+    two-second minimum shutdown window (`minimumGracePeriodInSeconds` in
+    kuberuntime): SIGTERM, then SIGKILL about two seconds later. The hook still
+    holds SIGTERM back for the whole grace period, so 3.13's endpoint race is
+    covered; what is lost is the process's own drain after SIGTERM, cut to
+    about two seconds -- and 3.13 is quiet, so the ledger says nothing about
+    it unless this check does.
 
     This is 3.13's own remediation getting written wrong, which is why it is
     worth a check rather than a sentence. That remediation already says to
@@ -12066,12 +12067,11 @@ OBTAINABILITY_CHECKS: tuple[CheckSpec, ...] = (
         "prestop-outlives-grace",
         "workload",
         check_prestop_outlives_grace,
-        # `major`, matching §3.13, because the workload is in the state §3.13
-        # describes -- the hook does not run, so nothing it was added to
-        # prevent is prevented. Rated no lower for having a fix already in the
-        # manifest: a defect with its own remediation applied and inert is
-        # harder to find, not less costly, and §3.13 is not reporting it.
-        "major",
+        # `minor`: the hook's wait still covers §3.13's endpoint race, and
+        # what is lost is the process's drain after SIGTERM, cut to the
+        # kubelet's two-second minimum window. A process that stops within two
+        # seconds loses nothing, and this audit cannot tell how long one needs.
+        "minor",
         None,
         _IMPACT_PRESTOP_TRUNCATED,
     ),
