@@ -951,6 +951,27 @@ unchanged, and a worker that predates the part ignores it.
 - A reader that finds a part breaking these bounds ignores it (`lib.DelegateTargetsOf`), as though
   the turn carried none.
 
+**Session turn credential.** A turn submitted to a conversation's own session pod may carry
+`{"sessionTurnCredential": {"token"}}` (#5624, Track 7): the credential-proxy credential for that
+turn alone, on the submission rather than the pod, because one session pod can serve several people
+in a thread. Nothing mints it yet; a later change has the gateway mint a claims-only credential
+(`requester` and `interactive`, no target) per turn. The session worker writes the token to the
+file `CREDENTIAL_PROXY_TASK_TOKEN_FILE` names, a tmpfs emptyDir the gateway mounts on every session
+pod, mode 0400, and names that variable to the turn's harness, so the broker client sends it. Every
+turn removes any file already there before it starts, and the worker removes the turn's file when
+the turn ends, however it ends; a warm or restarted worker removes a file left there before it
+waits. A turn without the part runs with no file, and its harness isn't told the variable, so it
+runs exactly as it did before the part existed: the broker client reads any value of that variable
+as a profile task's.
+
+- The token is one compact JWT (three base64url segments) of at most 8192 bytes, the broker's own
+  ceiling on a task credential. The part's object holds only `sessionTurnCredential`, and that
+  holds only `token`.
+- A reader decodes it strictly (`lib.SessionTurnCredentialOf`): an unknown field, another key, a
+  token out of shape or past the cap, or a second part is refused, and the worker runs the turn as
+  one without a credential.
+- The worker never reads the claims and never logs the token; the broker verifies whatever is sent.
+
 **Scope clusters.** Beside its `delegateTargets` part, a delegating profile's own task (the same
 gate: a card that says it delegates, no `via`, a route set) carries
 `{"scopeClusters": {"count", "clusters": [{"project", "location", "cluster"}, …], "truncated", "cursor", "unknown"?, "unlistedProjects"?, "unlistedCount"?, "oldestListing"?, "parentScoped"?, "unbounded"?}}`:

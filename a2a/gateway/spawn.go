@@ -244,6 +244,17 @@ const (
 	primerVolume    = "rehydration-primer"
 	primerMountPath = "/etc/a2a-primer"
 	primerFileName  = "primer"
+
+	// The per-turn credential file (#5624): a memory-backed emptyDir the
+	// worker writes a turn's sessionTurnCredential token to, for that turn
+	// only, named to it in CREDENTIAL_PROXY_TASK_TOKEN_FILE. The same path
+	// and size as a profile worker's task token (the operator's
+	// agentprofile_pool.go), so the broker client reads it the same way.
+	turnCredentialVolume    = "task-token"
+	turnCredentialMountPath = "/var/run/kube-agents/task-token" // #nosec G101 -- mount path, not a credential
+	turnCredentialFile      = "token"
+	turnCredentialSizeLimit = "1Mi"
+	envTurnCredentialFile   = "CREDENTIAL_PROXY_TASK_TOKEN_FILE" // #nosec G101 -- an env var name, not a credential
 )
 
 // sessionNameAnimals seeds minted session names. W5 owns the canonical
@@ -617,12 +628,18 @@ func (s *podSpawner) sessionPodSpec(rec *SessionRecord, taskID, primer string, o
 					// executor insists on a capability.
 					{Name: "A2A_AUTHORITY_SCOPE", Value: string(s.cfg.AuthorityScope)},
 					{Name: "A2A_CAPABILITY_REQUIRED", Value: strconv.FormatBool(!s.cfg.CapabilityOptional)},
+					// Where the worker writes a turn's credential when the
+					// turn's submission carries one. The worker names it to
+					// that turn's harness only; a turn without one sees no
+					// such variable and no file.
+					{Name: envTurnCredentialFile, Value: turnCredentialMountPath + "/" + turnCredentialFile},
 				},
 				Resources: s.workerResources(),
 				VolumeMounts: []corev1.VolumeMount{
 					{Name: "scratch", MountPath: "/scratch"},
 					{Name: "bus-token", MountPath: path.Dir(lib.BusTokenPath), ReadOnly: true},
 					{Name: primerVolume, MountPath: primerMountPath, ReadOnly: true},
+					{Name: turnCredentialVolume, MountPath: turnCredentialMountPath},
 				},
 				SecurityContext: &corev1.SecurityContext{
 					AllowPrivilegeEscalation: ptr.To(false),
@@ -634,6 +651,14 @@ func (s *podSpawner) sessionPodSpec(rec *SessionRecord, taskID, primer string, o
 				{
 					Name:         "scratch",
 					VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(resource.MustParse(workerScratchSizeLimit))}},
+				},
+				// The per-turn credential, on tmpfs so it never reaches the
+				// node's disk.
+				{
+					Name: turnCredentialVolume,
+					VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
+						Medium: corev1.StorageMediumMemory, SizeLimit: ptr.To(resource.MustParse(turnCredentialSizeLimit)),
+					}},
 				},
 				// The transcript primer, read by the worker before its
 				// first turn (lib.EnvPrimerFile). The annotation is the
