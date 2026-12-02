@@ -2231,13 +2231,18 @@ func (a *adapter) publishResult(text string, layout bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), terminalPublishTimeout)
 	defer cancel()
 	scrubbed := a.scrub(text)
+	shown := scrubbed
 	var chat []lib.Part
 	if layout {
 		if part, ok := chatanswer.ResultPart(scrubbed); ok {
 			chat = []lib.Part{part}
 		}
+		// The text a person reads carries no step line: the step is the chat
+		// message's button, and a backend that shows the text alone shows no
+		// bracketed line either (the Hermes bridge's rule, chatanswer.VisibleOr).
+		shown = chatanswer.VisibleOr(scrubbed)
 	}
-	chunks := chunkString(scrubbed, resultChunkSize)
+	chunks := chunkString(shown, resultChunkSize)
 	for i, chunk := range chunks {
 		last := i == len(chunks)-1
 		parts := []lib.Part{{Kind: "text", Text: chunk}}

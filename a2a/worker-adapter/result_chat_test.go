@@ -56,8 +56,10 @@ func TestACompletedAnswerCarriesItsChatLayout(t *testing.T) {
 	if len(msg.Choices) != 1 || !msg.Choices[0].Next || msg.Choices[0].Text != "raise payments-api's memory limit" {
 		t.Errorf("choices %+v, want the declared next step as one next choice", msg.Choices)
 	}
-	if got := artifactText(task, lib.ArtifactResult); got != answer {
-		t.Errorf("result text %q, want the answer unchanged", got)
+	// The text carries no step line: the step is the button.
+	want := "**payments-api is OOMKilled on every start.** It hits its 64Mi limit within seconds."
+	if got := artifactText(task, lib.ArtifactResult); got != want {
+		t.Errorf("result text %q, want the answer without its step line, %q", got, want)
 	}
 }
 
