@@ -487,3 +487,31 @@ func TestAHomeChannelChangedTodayPostsANewMessage(t *testing.T) {
 		t.Fatalf("the day's entry = %+v, want it left as it was", got)
 	}
 }
+
+// TestAPostThatCantComeBackPostsPastALiveClaim: a terminal that can't be
+// handed back (the heal's try, or an in-memory requeue) and finds another
+// run's live claim on the day posts its report as a new message, rather than
+// recording post_failed: the thread may cost the report its place in the
+// day's thread, never the report.
+func TestAPostThatCantComeBackPostsPastALiveClaim(t *testing.T) {
+	t.Parallel()
+	r, home, clock, _ := threadRig(t)
+	key := scheduleThreadKey("compliance-audit", clock.now())
+	if _, err := putScheduleThread(r.g.threadStore(context.Background()), key,
+		ScheduleThread{Claim: "task-other", CreatedAt: clock.now()}, 0); err != nil {
+		t.Fatal(err)
+	}
+	rec, ref, s := scheduledChatRun("task-0000000000000071")
+	if r.g.deliverScheduledReport(shortPostCtx(t, 1500*time.Millisecond), rec, ref, ref.ID, s, "Past the claim.", terminalTry{redeliverable: false, delivery: 1}) {
+		t.Fatal("a terminal that can't come back was handed back")
+	}
+	if rep := readScheduledReport(t, r, "compliance-audit", ref.ID); rep.Status != scheduledPosted {
+		t.Fatalf("record = %+v, want posted as a new message", rep)
+	}
+	if posts := home.all(); len(posts) != 1 || posts[0].thread != "" || posts[0].text != "Past the claim." {
+		t.Fatalf("posts = %+v, want one new message", posts)
+	}
+	if got := dayThreadOf(t, r, clock.now()); got == nil || got.Claim != "task-other" {
+		t.Fatalf("the live claim was disturbed: %+v", got)
+	}
+}

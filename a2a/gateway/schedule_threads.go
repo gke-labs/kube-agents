@@ -76,7 +76,11 @@ var errThreadClaimBusy = errors.New("the day's first post is still opening its t
 // can't be read or kept costs the thread, never the report: it posts as a
 // new message. The thread's reads spend at most scheduleThreadShare of the
 // post's time, and its writes after the post run in scheduledKVReserve.
-func (g *Gateway) postScheduledReport(ctx context.Context, reporter homeReporter, home string, report ScheduledReport) (homePost, error) {
+//
+// canWait says whether the run's terminal can come back for another try. A
+// run that finds another's live claim on the day waits for it only then;
+// one that can't come back posts as a new message past the claim.
+func (g *Gateway) postScheduledReport(ctx context.Context, reporter homeReporter, home string, report ScheduledReport, canWait bool) (homePost, error) {
 	key := scheduleThreadKey(report.JobKey, report.FinishedAt)
 	logArgs := []any{"jobKey", report.JobKey, "taskId", report.TaskID, "threadKey", key}
 
@@ -84,7 +88,11 @@ func (g *Gateway) postScheduledReport(ctx context.Context, reporter homeReporter
 	thread, rev, owned, err := g.dayThread(lookupCtx, g.threadStore(lookupCtx), key, report.TaskID)
 	cancel()
 	if errors.Is(err, errThreadClaimBusy) {
-		return homePost{}, fmt.Errorf("%s: %w", key, err)
+		if canWait {
+			return homePost{}, fmt.Errorf("%s: %w", key, err)
+		}
+		g.log.Warn("schedule thread still opening and this try can't come back; posting as a new message", logArgs...)
+		return reporter.postHomeReport(ctx, home, "", report.Text)
 	}
 	if ctx.Err() != nil {
 		// The thread's reads used the post's time and nothing was queued:

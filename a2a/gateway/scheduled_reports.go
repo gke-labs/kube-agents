@@ -203,9 +203,8 @@ type homePost struct {
 // homeReporter posts a report to the install's home channel through the
 // chat.notify route (Notifier): homeChannel is the channel a home post goes
 // to now, "" for none (the route's notifyNoHome), and postHomeReport posts
-// text there. thread is "" for a new message; one thread per schedule per UTC
-// day (the design's SCHEDULE_THREADS) passes the day's thread here in a
-// later change.
+// text there. thread is "" for a new message, or the schedule's thread for
+// the UTC day (postScheduledReport, schedule_threads.go).
 type homeReporter interface {
 	homeChannel() string
 	postHomeReport(ctx context.Context, home, thread, text string) (homePost, error)
@@ -363,7 +362,8 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	// Into the schedule's thread for the UTC day, or a new one
 	// (schedule_threads.go).
 	postCtx, cancel := context.WithTimeout(ctx, postTimeout)
-	post, postErr := g.postScheduledReport(postCtx, reporter, home, report)
+	canWait := try.redeliverable && report.Attempts+1 < scheduledPostAttempts && try.delivery < scheduledPostAttempts
+	post, postErr := g.postScheduledReport(postCtx, reporter, home, report, canWait)
 	cancel()
 	report.Attempts++
 	report.PostStartedAt = time.Time{}
