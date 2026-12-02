@@ -207,18 +207,19 @@ operator:
   slackTestUsers: []
   # How many delegate requests one AgentProfile task may make, each minted or
   # refused using one up (the A2A gateway's delegation.rounds rule). 1, the
-  # only value supported until a profile task's later rounds ship: the schema
+  # only value supported for now (lifting it is a later change): the schema
   # and the render refuse anything else. Rendered onto the gateway as
   # A2A_DELEGATION_ROUNDS_MAX by the controller manager, which renders 1 for
   # any other value it carries and says so in its log.
   delegation:
     roundsMax: 1
-  # The A2A gateway's Microsoft Teams backend is off until the operator runs
-  # with A2A_TEAMS_BACKEND=true (an extraEnv entry; no value key yet): with it,
-  # a PlatformAgent whose integration.teams is enabled has the gateway, not the
-  # Planning Agent's adapter, consume the broker's Teams queue. Without it the
-  # Planning Agent path stays, which is what an upgrade must not move on its
-  # own. docs/chatops/microsoft-teams.md has the details.
+  # The A2A gateway's Microsoft Teams backend consumes the broker's Teams queue
+  # for a PlatformAgent whose integration.teams is enabled, unless the CR's
+  # spec.integration.teams.backend is hermes. With A2A_TEAMS_BACKEND=false (an
+  # extraEnv entry; no value key) every PlatformAgent that names no backend
+  # stays on the Planning Agent's adapter; the field on the CR wins either way.
+  # platformAgent.integration.teams.backend sets the field.
+  # docs/chatops/microsoft-teams.md has the details.
   # The manager's own metrics listener, port 8080, plain HTTP on the pod
   # network: controller-runtime's series plus the operator's view of every
   # PlatformAgent, status.usage and status.phase as three gauge families
@@ -2132,6 +2133,18 @@ platformAgent:
     #     namespace: other-org    # qualifies a bare name, overriding the forge's namespace
     #     role: context           # read-only reference material
     #
+    # role is what the agent does with the repository. The list holds up to
+    # 64 entries.
+    #   gitops   At most one. Read-write. By default, the fleet audit puts its
+    #            ledger issue and its fix pull requests here.
+    #   managed  Any number. Read-write, with the same access as the gitops
+    #            repository.
+    #   context  Any number. Read-only: the agent never writes to it.
+    # With more than one writable repository (gitops or managed), a pull
+    # request that a person asks for outside the fleet audit has no default
+    # repository: the agent uses the one that the request or the resource
+    # names, or asks.
+    #
     # baseBranch, on a gitops or managed repository, is the branch every pull
     # request onto it must target. The credential broker refuses a proposal
     # onto any other branch, and a clone that names no branch checks this one
@@ -2228,6 +2241,14 @@ platformAgent:
       homeChannel: ""
       # Render responses with Microsoft Adaptive Cards v1.5 (markdown fallback if false).
       adaptiveCards: true
+      # Which component serves Teams: "gateway" is the A2A gateway; "hermes"
+      # is the agent's own Teams platform. Empty names no backend: the gateway,
+      # unless the operator runs with A2A_TEAMS_BACKEND=false, which keeps
+      # Teams on the agent's own platform.
+      backend: ""
+      # Set to false to leave the thumbs-up and thumbs-down buttons off the
+      # agent's answers in Teams. Read only when the gateway serves Teams.
+      answerFeedback: true
       # The receiver for the messages Microsoft delivers to the bot. Off, the
       # bot can post to Teams but a message typed in Teams does not reach the
       # agent: Bot Framework delivers by an HTTPS request to the address

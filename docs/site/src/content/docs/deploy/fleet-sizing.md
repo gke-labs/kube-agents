@@ -121,6 +121,8 @@ cluster's real size, as the shell does. Raise the session Pods' limit with
 or read per namespace or with a selector. A session Pod never refuses a read for being busy; it
 waits, then runs.
 
+The cost and upgrade-readiness audit collectors also run read-only `gcloud recommender` queries (`recommendations list` and `insights list`, requiring `roles/recommender.viewer` and `recommender.googleapis.com`). The cost collector caches `recommendations list` once per `(project, location, recommender)`, and the upgrade-readiness collector and standalone readiness report cache `insights list` once per `(project, location)` for the run. Both short-circuit a project on permission denial or a disabled API, so large multi-cluster projects do not multiply Recommender API traffic.
+
 Two more stacks add to the total:
 
 - **Hindsight memory** (`platformAgent.harness.memory.provider: kube_agents_memory`): the API

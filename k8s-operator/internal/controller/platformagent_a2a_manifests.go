@@ -549,13 +549,13 @@ const (
 	// the gateway under the same name: how many delegate requests one
 	// profile task may make (the gateway's delegation.rounds rule, #6789).
 	// The chart sets it from operator.delegation.roundsMax. Rendered
-	// explicitly at 1, the only value supported until a profile task's later
-	// rounds land: the operator refuses any other value, logging why at
+	// explicitly at 1, the only value supported for now (lifting it is a
+	// later change): the operator refuses any other value, logging why at
 	// startup (ValidateA2ADelegationRoundsMax) and rendering 1, and the
 	// gateway clamps one over 1 the same way.
 	a2aDelegationRoundsMaxEnvVar = "A2A_DELEGATION_ROUNDS_MAX"
 	// a2aDelegationRoundsSupported is the one value a2aDelegationRoundsMax
-	// renders until rounds past the first are supported.
+	// renders for now.
 	a2aDelegationRoundsSupported = 1
 	// a2aCardStopTimeout is the gateway's default wait for a card-stop
 	// control, rendered explicitly: above the bridge's worst case for one
@@ -732,17 +732,21 @@ const (
 	a2aGchatAllowedUsersEnvVar  = "A2A_GCHAT_ALLOWED_USERS"
 	a2aGchatAllowAllUsersEnvVar = "A2A_GCHAT_ALLOW_ALL_USERS"
 	// The Microsoft Teams backend the operator renders under mode: next when
-	// spec.integration.teams is enabled (a2aTeamsArmed). Names are the
+	// spec.integration.teams is enabled and the gateway is its backend
+	// (a2aTeamsArmed). Names are the
 	// gateway's (a2a/gateway/config.go, FromEnv); the relay is the broker's
 	// Teams queue and passthrough (credential_proxy.py, TeamsRelay), which
 	// the Hermes consumer reads as TEAMS_RELAY_URL when Teams stays on Hermes.
-	// a2aTeamsBackendEnvVar is the operator's own switch for the gateway's
-	// Teams backend (a2aTeamsArmed): "true" on the controller-manager
-	// Deployment arms it for every PlatformAgent with Teams enabled; unset,
-	// Teams stays on the Hermes consumer. A switch rather than a CR field
-	// while the backend is new: the Hermes path is what Teams customers
-	// run, and an upgrade must not move them without an operator's hand.
+	// a2aTeamsBackendEnvVar is the operator's own word on the gateway's
+	// Teams backend (a2aTeamsArmed) for a PlatformAgent that names none in
+	// spec.integration.teams.backend: "false" on the controller-manager
+	// Deployment keeps such an agent's Teams on the Hermes consumer; unset,
+	// or any other value, the gateway serves it. The field on the CR wins
+	// either way.
 	a2aTeamsBackendEnvVar = "A2A_TEAMS_BACKEND"
+	// The two values of spec.integration.teams.backend.
+	teamsBackendGateway = "gateway"
+	teamsBackendHermes  = "hermes"
 	// a2aNotifyPlatformTeams is Teams' name in A2A_NOTIFY_PLATFORM and
 	// A2A_NOTIFY_CONVERSATIONS, as Hermes spells it (`hermes send --to teams`).
 	a2aNotifyPlatformTeams = "teams"
@@ -754,18 +758,19 @@ const (
 	a2aTeamsTenantIDEnvVar      = "A2A_TEAMS_TENANT_ID"
 	a2aTeamsAdaptiveCardsEnvVar = "A2A_TEAMS_ADAPTIVE_CARDS"
 	// a2aTeamsAnswerFeedbackEnvVar turns answer feedback off on a gateway
-	// that holds the Teams backend: "false" on the controller-manager
-	// Deployment is carried to the gateway under the same name (a2a/gateway's
-	// envTeamsAnswerFeedback), and anything else renders nothing. An operator
-	// switch like a2aTeamsBackendEnvVar, since Teams has no answerFeedback
-	// field on the CR yet.
+	// that holds the Teams backend: "false" is carried to the gateway under
+	// this name (a2a/gateway's envTeamsAnswerFeedback) when
+	// spec.integration.teams.answerFeedback is false or the
+	// controller-manager Deployment carries the variable as "false", the
+	// install-wide switch from before the field; anything else renders
+	// nothing.
 	a2aTeamsAnswerFeedbackEnvVar = "A2A_TEAMS_ANSWER_FEEDBACK"
 	// a2aTeamsMessageMarksEnvVar turns the marks on a person's message off
 	// on a gateway that holds the Teams backend: "false" on the
 	// controller-manager Deployment is carried to the gateway under the
 	// same name (a2a/gateway's envTeamsMessageMarks), and anything else
-	// renders nothing, which leaves the marks on. An operator switch like
-	// a2aTeamsAnswerFeedbackEnvVar, for the same reason.
+	// renders nothing, which leaves the marks on. An operator switch: the
+	// marks have no field on the CR.
 	a2aTeamsMessageMarksEnvVar = "A2A_TEAMS_MESSAGE_MARKS"
 	// The gateway's rule for a Teams home conversation id
 	// (a2a/gateway/teams.go, teamsIsHomeConversationID): one of the two shapes
@@ -1698,8 +1703,8 @@ func a2aInjectBackendEnabled() bool {
 	return os.Getenv(a2aInjectBackendEnvVar) == "true"
 }
 
-// a2aTargetAllowlistEnv renders the CR's Chat, Slack and, with the gateway's
-// Teams backend armed, Teams allowlists for the gateway. An absent list, or
+// a2aTargetAllowlistEnv renders the CR's Chat, Slack and, where the gateway
+// serves Teams, Teams allowlists for the gateway. An absent list, or
 // the allow-all spelling allowAllUsers accepts (for Teams, the CRD's explicit
 // allowAllUsers switch), renders nothing: the gateway reads no var as "all authenticated users",
 // which is what the CR field promises. Any other list renders, even one that
@@ -1977,16 +1982,34 @@ func teamsEnabled(agent *agentv1alpha1.PlatformAgent) bool {
 }
 
 // a2aTeamsArmed reports whether this install's Teams is consumed by the A2A
-// stack: the gateway's teams backend, on the broker's Teams relay, when the
-// operator runs with A2A_TEAMS_BACKEND=true and the CR enables Teams. Unlike
-// Chat and Slack, the arm is not the CR alone: spec.mode is "next" on every
-// stored object (the webhook rewrites the rest), so a mode test would move
-// every Teams install off the Hermes consumer on the upgrade that brings the
-// backend. One consumer per install either way: the broker's queue is one,
-// and two pullers would split its activities, so the Hermes env
-// (TEAMS_RELAY_URL) renders only while this is false (teamsOnHermes).
+// stack: the gateway's teams backend, on the broker's Teams relay. The CR
+// decides when it names a backend (spec.integration.teams.backend); a CR
+// that names none gets the gateway, unless the operator runs with
+// A2A_TEAMS_BACKEND=false, which keeps it on the Hermes consumer. One
+// consumer per install either way: the broker's queue is one, and two
+// pullers would split its activities, so the Hermes env (TEAMS_RELAY_URL)
+// renders only while this is false (teamsOnHermes).
 func a2aTeamsArmed(agent *agentv1alpha1.PlatformAgent) bool {
-	return teamsEnabled(agent) && os.Getenv(a2aTeamsBackendEnvVar) == "true"
+	if !teamsEnabled(agent) {
+		return false
+	}
+	switch agent.Spec.Integration.Teams.Backend {
+	case teamsBackendGateway:
+		return true
+	case teamsBackendHermes:
+		return false
+	}
+	return os.Getenv(a2aTeamsBackendEnvVar) != strconv.FormatBool(false)
+}
+
+// teamsAnswerFeedbackOff reports whether answer feedback is turned off for
+// the gateway's Teams backend: by the CR's answerFeedback, or by the
+// operator's install-wide switch from before the field.
+func teamsAnswerFeedbackOff(teams *agentv1alpha1.TeamsSpec) bool {
+	if teams != nil && teams.AnswerFeedback != nil && !*teams.AnswerFeedback {
+		return true
+	}
+	return os.Getenv(a2aTeamsAnswerFeedbackEnvVar) == strconv.FormatBool(false)
 }
 
 // teamsOnHermes reports a Teams integration served by the Hermes consumer:
@@ -7452,8 +7475,9 @@ func buildA2AGatewayNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkin
 // primitive spec-chatops-gateway.md, "The mapping table", keeps the table out
 // of a ConfigMap to avoid. The Secret is referenced, never rendered: it is the
 // install admin's to write, through the install path, and no product
-// ServiceAccount holds a verb on it. No DefaultMode: the pod runs as uid 1000
-// with no fsGroup, and a 0400 Secret file would be root's and unreadable.
+// ServiceAccount holds a verb on it. No DefaultMode: the pod runs as uid 1000,
+// and a 0400 file of this Secret is readable only through the pod's fsGroup,
+// which the session-signing seed's mount sets (sessionsigningkey.go).
 //
 // A gateway that also carries Chat reads the same Secret: the Chat backend
 // reads no principal map.
@@ -7794,9 +7818,9 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 		if teams.AdaptiveCards != nil && !*teams.AdaptiveCards {
 			chatEnv = append(chatEnv, corev1.EnvVar{Name: a2aTeamsAdaptiveCardsEnvVar, Value: strconv.FormatBool(false)})
 		}
-		// Answer feedback is on unless the operator's switch turns it off;
-		// only the off is rendered, as on Chat and Slack.
-		if os.Getenv(a2aTeamsAnswerFeedbackEnvVar) == strconv.FormatBool(false) {
+		// Answer feedback is on unless the CR or the operator's switch turns
+		// it off; only the off is rendered, as on Chat and Slack.
+		if teamsAnswerFeedbackOff(teams) {
 			chatEnv = append(chatEnv, corev1.EnvVar{Name: a2aTeamsAnswerFeedbackEnvVar, Value: strconv.FormatBool(false)})
 		}
 		// The marks on a person's message are on unless the operator's
@@ -8041,7 +8065,7 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 					TopologySpreadConstraints: a2aGatewayTopologySpread(agent),
 					SecurityContext: &corev1.PodSecurityContext{
 						RunAsNonRoot:   ptr.To(true),
-						RunAsUser:      ptr.To(int64(1000)),
+						RunAsUser:      ptr.To(int64(a2aGatewayUID)),
 						SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 					},
 					Containers: []corev1.Container{{
@@ -8090,6 +8114,9 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	}
 	withA2ATiersFile(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	withA2AProfileNamesFile(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
+	// The session-signing seed (platformagent_a2a_sessionsigningkey.go),
+	// mounted for the gateway alone; nothing in the gateway reads it yet.
+	withA2ASessionSigningSeed(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	return dep
 }
 
@@ -8429,6 +8456,10 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	taskSigningKey, err := r.ensureA2ATaskSigningKeySecret(ctx, agent)
 	if err != nil {
 		return state, fmt.Errorf("failed to ensure the A2A task-signing key: %w", err)
+	}
+	// Before the gateway, which mounts its seed and can't start without it.
+	if _, err := r.ensureA2ASessionSigningKeySecret(ctx, agent); err != nil {
+		return state, fmt.Errorf("failed to ensure the A2A session-signing key: %w", err)
 	}
 
 	// Before the config and every client: the server mounts the serving pair

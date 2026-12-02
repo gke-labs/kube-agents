@@ -352,3 +352,30 @@ func TestAnUnattendedModeTierUnderAnotherNameTakesNoInteractiveOrScheduledRun(t 
 	scheduled.Requester, scheduled.ScheduledRun = ptr(testRequester), ptr(testScheduledRun)
 	mustRefuse(t, scheduled.Validate(), "scheduled run at the unattended tier")
 }
+
+// The planner's three-layer test, layer 1 (layer 2 is the dispatcher's
+// TestAStrippedRequestNeverPassesAClaimGatedCheck; layer 3 is the broker's
+// test_a_stripped_request_never_passes_a_claim_gated_check): a request with
+// its run claims stripped, against a grant binding requester and interactive,
+// is refused by PermitsProfile, which holds each claim equal to the grant's
+// both ways, and so the verifier never answers it allowed (and never says it
+// checked the claims, RunClaimsChecked).
+func TestAStrippedRequestNeverPassesAClaimGatedCheck(t *testing.T) {
+	g := interactiveGrant()
+	for name, stripped := range map[string]RunClaims{
+		"every claim stripped":   {},
+		"interactive stripped":   {Requester: ptr(testRequester)},
+		"the requester stripped": {Interactive: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := PermitsProfile(g, "tse", TierRead, targetInScope, nil, stripped); err == nil {
+				t.Fatal("PermitsProfile permitted a stripped request")
+			}
+			s := newStore()
+			ref := s.write(t, rootKey(t, gwTask), interactiveGrant())
+			if got := askRun(t, s, podA, ref, stripped); got.Allowed || got.RunClaimsChecked {
+				t.Fatalf("the verifier answered a stripped request %+v", got)
+			}
+		})
+	}
+}

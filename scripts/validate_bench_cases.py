@@ -462,6 +462,20 @@ FIXTURE_NOT_READY = {
         "omitting cpuCfsQuota against a live cpuCfsQuota=false GKE pool) planted "
         "on the seeded fleet"
     ),
+    # #5190: Cloud Recommender requires 8+ days of history to emit active cost
+    # recommendations, and CI pool projects do not yet have
+    # recommender.googleapis.com enabled or roles/recommender.viewer bound.
+    "audit-recommender-corroboration": (
+        "#5190: needs recommender.googleapis.com enabled and roles/recommender.viewer bound "
+        "on every pool project plus 8+ days of Recommender history on the seeded fleet"
+    ),
+    # #5190: upgrade-readiness DiagnosisInsight corroboration needs
+    # recommender.googleapis.com enabled, roles/recommender.viewer bound, and an
+    # active google.container.DiagnosisInsight on the seeded fleet.
+    "audit-upgrade-recommender-corroboration": (
+        "#5190: needs recommender.googleapis.com enabled, roles/recommender.viewer bound on "
+        "every pool project, and an active google.container.DiagnosisInsight on the seeded fleet"
+    ),
     # Fixture planted in bench/tf/fleet/defects-a.tf (#7097, #1982); parked
     # until the postsubmit fleet reconcile applies unaccepted-gateway-class
     # across the pool projects, after which a follow-up moves it to nightly-cases.txt.
@@ -834,6 +848,7 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     "worker_commands": ("required_patterns", "forbidden_patterns", "required_runs", "forbidden_runs", "forbidden_result_patterns"),
     "worker_agents": ("required_agents",),
     "delegated_to": ("required_addressees", "forbidden_addressees", "min_children", "max_children"),
+    "reply_chat": ("headline", "next_step", "min_choices"),
     "worker_budget": ("budget",),
     "replay_card": ("status_in", "status_not_in", "comment_phrases", "decoy_status_in"),
     # No assertion field: "the gateway would post nothing" is the assertion; `reply` only picks

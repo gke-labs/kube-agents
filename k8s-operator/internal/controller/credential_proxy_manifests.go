@@ -959,8 +959,8 @@ func buildCredentialProxyNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *netw
 		{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": agent.Name + "-gateway"}}},
 	}
 	// The A2A gateway pod, on every install: its report reader calls the
-	// store routes, and its Google Chat adapter, when armed, the relay. The
-	// same condition as allowedBrokerCallers.
+	// store routes, and its Google Chat and Teams adapters, where the gateway
+	// serves them, their relays. The same condition as allowedBrokerCallers.
 	callers = append(callers, networkingv1.NetworkPolicyPeer{
 		PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": a2aGatewayName(agent)}},
 	})

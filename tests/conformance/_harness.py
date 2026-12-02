@@ -126,6 +126,7 @@ SOURCES: dict[str, Source] = {
         "agents/platform/scripts/credential_proxy.py",
         (
             "ALLOWED_EXECUTABLES",
+            "def withhold_own_logs(",
             "GIT_MUTATING_SUBCOMMANDS",
             "def read_only_enforced(",
             "def _sanitize_for_logging(",
@@ -410,6 +411,30 @@ SOURCES: dict[str, Source] = {
     "a2a_inject_identity": Source(
         "a2a/gateway/gchat.go",
         ("func (g *Gateway) resolveInjectPrincipal", "injectEvalPrincipalPrefix"),
+    ),
+    # The run claims the gateway mints into a person's profile tasks (#4685,
+    # Track 7): which doors may mint them, and which task carries the
+    # interactive claim.
+    "a2a_run_claims": Source(
+        "a2a/gateway/run_claims.go",
+        ("func (g *Gateway) runClaimsFor", "func isTurnRoot", "func mintsRunClaims"),
+    ),
+    # The gateway's task start, which hands runClaimsFor's claims to the
+    # grant's mint and the authority block, and to nothing else.
+    "a2a_task_start": Source(
+        "a2a/gateway/gateway.go",
+        ("claims := g.runClaimsFor(ts)", "capRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)"),
+    ),
+    # The grant a profile task's claims are minted into.
+    "a2a_task_grant": Source(
+        "a2a/gateway/profiles.go",
+        ("func (g *Gateway) mintTaskCapability(",),
+    ),
+    # The dispatcher's admission, which refuses an interactive child
+    # submission: the backstop to isTurnRoot.
+    "a2a_dispatch_admission": Source(
+        "a2a/dispatch/admission.go",
+        ("func (d *Dispatcher) admit", "case claims.Interactive && hk.kind == lib.SubmitKindChild"),
     ),
     # The operator-rendered Hermes bridge: built from the agent container, so
     # what it drops from that copy is the whole of what keeps it a separate

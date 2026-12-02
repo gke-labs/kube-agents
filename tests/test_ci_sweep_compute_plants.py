@@ -1029,7 +1029,7 @@ LABELS = {"managed-by": "kube-agents-bench", "build-id": "7"}
 
 
 class ChainSweepTest(unittest.TestCase):
-    """The five kinds the PSC and cluster fixtures plant: clusters first, then
+    """The five kinds a per-run PSC plant and a cluster plant leave: clusters first, then
     the load-balancing chain in the order each link holds the next, each by
     its rule-8 mark, nothing else touched."""
 

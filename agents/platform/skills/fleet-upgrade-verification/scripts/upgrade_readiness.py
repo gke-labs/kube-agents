@@ -568,6 +568,28 @@ CACHE_DEFECT_REASON = "the rule left the audit-log cache unreadable: {defect}"
 # over EXTRA_RULES is what keeps a duplicate registration from merging.
 DUPLICATE_RULE_REASON = "a second module registers RULE_ID {rule}; the duplicate was not evaluated"
 
+# Cloud Recommender `google.container.DiagnosisInsight` corroboration. Insights are read-only
+# evidence attached alongside the cluster's readiness verdict; they never change `readiness_status`
+# or create new finding types. Only active webhook, deprecated-API, and node-pool insights are
+# attached; cost or unrelated operational insights are ignored here.
+DIAGNOSIS_INSIGHT_TYPE = "google.container.DiagnosisInsight"
+DIAGNOSIS_INSIGHT_ACTIVE_STATE = "ACTIVE"
+DIAGNOSIS_INSIGHT_CATEGORY_WEBHOOK = "webhook"
+DIAGNOSIS_INSIGHT_CATEGORY_DEPRECATED_API = "deprecated-api"
+DIAGNOSIS_INSIGHT_CATEGORY_NODE_POOL = "node-pool"
+DIAGNOSIS_WEBHOOK_SUBTYPE_MARKERS = ("WEBHOOK",)
+DIAGNOSIS_DEPRECATED_API_SUBTYPE_MARKERS = ("DEPRECATION", "DEPRECATED", "API_REMOVAL", "REMOVED_API")
+DIAGNOSIS_NODE_POOL_SUBTYPE_MARKERS = ("NODE_POOL", "NODEPOOL", "NODE_IMAGE", "NODE_UPGRADE", "NODE_SA")
+DIAGNOSIS_WEBHOOK_CONTENT_KEY = "admissionWebhookInsight"
+DIAGNOSIS_DEPRECATED_API_CONTENT_KEY = "deprecationInsight"
+DIAGNOSIS_CLUSTER_URI_RE = re.compile(r"/(?:locations|zones)/([^/]+)/clusters/([^/]+)(?:/|$)")
+DIAGNOSIS_NODE_POOL_URI_RE = re.compile(r"/(?:locations|zones)/([^/]+)/clusters/([^/]+)/nodePools/([^/]+)(?:/|$)")
+DIAGNOSIS_INSIGHT_SUMMARY_MAX_CHARS = 200
+DIAGNOSIS_INSIGHT_NOTE_PREFIX = "diagnosis-insights: "
+DIAGNOSIS_INSIGHT_LIMITATION_PREFIX = "diagnosis-insights not read: "
+DIAGNOSIS_INSIGHT_NOTE_ITEM_FORMAT = "{subtype} ({category}; {name})"
+DIAGNOSIS_INSIGHT_NOTE_SEPARATOR = ", "
+
 
 # ---------------------------------------------------------------------------- PDBs
 
@@ -1962,3 +1984,166 @@ def readiness_status(pdbs: dict | None, webhooks: dict | None, maintenance: dict
     if rules and any(_unknown_moves_verdict(item) for item in rules["unknown"]):
         return READINESS_UNKNOWN
     return READINESS_READY
+
+
+# ------------------------------------------------------------------ DiagnosisInsight
+
+
+def classify_diagnosis_insight_category(insight: dict) -> str | None:
+    """Category of an active `google.container.DiagnosisInsight`, or None if unrelated.
+
+    Only active webhook, deprecated-API, and node-pool insights are attached as
+    upgrade-readiness corroboration; dismissed/accepted insights and unrelated
+    subtypes (such as cost or PDB insights) return None.
+    """
+    if not isinstance(insight, dict):
+        return None
+    state_info = insight.get("stateInfo")
+    state = str(state_info.get("state") or "").upper() if isinstance(state_info, dict) else ""
+    if state != DIAGNOSIS_INSIGHT_ACTIVE_STATE:
+        return None
+    subtype = str(insight.get("insightSubtype") or "").upper()
+    content = insight.get("content") if isinstance(insight.get("content"), dict) else {}
+    if DIAGNOSIS_WEBHOOK_CONTENT_KEY in content or any(marker in subtype for marker in DIAGNOSIS_WEBHOOK_SUBTYPE_MARKERS):
+        return DIAGNOSIS_INSIGHT_CATEGORY_WEBHOOK
+    if DIAGNOSIS_DEPRECATED_API_CONTENT_KEY in content:
+        return DIAGNOSIS_INSIGHT_CATEGORY_DEPRECATED_API
+    if any(marker in subtype for marker in DIAGNOSIS_NODE_POOL_SUBTYPE_MARKERS):
+        return DIAGNOSIS_INSIGHT_CATEGORY_NODE_POOL
+    if any(marker in subtype for marker in DIAGNOSIS_DEPRECATED_API_SUBTYPE_MARKERS):
+        return DIAGNOSIS_INSIGHT_CATEGORY_DEPRECATED_API
+    return None
+
+
+def _diagnosis_insight_clusters(insight: dict) -> set[tuple[str, str]]:
+    """Every `(location, cluster_name)` pair named in an insight's targets or content."""
+    pairs: set[tuple[str, str]] = set()
+    target_resources = insight.get("targetResources")
+    if isinstance(target_resources, list):
+        for resource in target_resources:
+            if isinstance(resource, str):
+                match = DIAGNOSIS_CLUSTER_URI_RE.search(resource)
+                if match:
+                    pairs.add((match.group(1), match.group(2)))
+    content = insight.get("content") if isinstance(insight.get("content"), dict) else {}
+    target_clusters = content.get("targetClusters")
+    if isinstance(target_clusters, list):
+        for target in target_clusters:
+            if not isinstance(target, dict):
+                continue
+            uri = target.get("clusterUri")
+            if isinstance(uri, str):
+                match = DIAGNOSIS_CLUSTER_URI_RE.search(uri)
+                if match:
+                    pairs.add((match.group(1), match.group(2)))
+            loc = str(target.get("location") or "")
+            cname = str(target.get("clusterName") or "")
+            if cname:
+                pairs.add((loc, cname))
+    cluster_uri = content.get("clusterUri")
+    if isinstance(cluster_uri, str):
+        match = DIAGNOSIS_CLUSTER_URI_RE.search(cluster_uri)
+        if match:
+            pairs.add((match.group(1), match.group(2)))
+    return pairs
+
+
+def _diagnosis_insight_node_pools(insight: dict, location: str, cluster_name: str) -> list[str]:
+    """Every node-pool name explicitly targeted on `(location, cluster_name)`, or `[]`."""
+    pools: set[str] = set()
+    target_resources = insight.get("targetResources")
+    if isinstance(target_resources, list):
+        for resource in target_resources:
+            if not isinstance(resource, str):
+                continue
+            match = DIAGNOSIS_NODE_POOL_URI_RE.search(resource)
+            if match and match.group(2) == cluster_name and (not location or match.group(1) == location):
+                pools.add(match.group(3))
+    content = insight.get("content") if isinstance(insight.get("content"), dict) else {}
+    cluster_uri = content.get("clusterUri")
+    if isinstance(cluster_uri, str):
+        match = DIAGNOSIS_NODE_POOL_URI_RE.search(cluster_uri)
+        if match and match.group(2) == cluster_name and (not location or match.group(1) == location):
+            pools.add(match.group(3))
+    single_pool = str(content.get("nodePool") or content.get("nodePoolName") or "").strip()
+    if single_pool:
+        pools.add(single_pool)
+    target_pools = content.get("targetNodePools")
+    if isinstance(target_pools, list):
+        for item in target_pools:
+            if isinstance(item, dict):
+                name = str(item.get("nodePoolName") or item.get("name") or "").strip()
+                if name:
+                    pools.add(name)
+            elif isinstance(item, str) and item.strip():
+                pools.add(item.strip())
+    return sorted(pools)
+
+
+def diagnosis_insight_matches_cluster(insight: dict, location: str, cluster_name: str) -> bool:
+    """Whether `insight` targets `(location, cluster_name)`."""
+    if not cluster_name:
+        return False
+    pairs = _diagnosis_insight_clusters(insight)
+    return (location, cluster_name) in pairs or ("", cluster_name) in pairs
+
+
+def extract_cluster_diagnosis_insights(insights: list | None, location: str, cluster_name: str) -> list[dict]:
+    """Active webhook, deprecated-API, and node-pool DiagnosisInsights for one cluster.
+
+    Returns a deterministic list sorted by `(category, subtype, insight)` and
+    deduplicated by insight resource name.
+    """
+    if not isinstance(insights, list) or not cluster_name:
+        return []
+    seen: set[str] = set()
+    matched: list[dict] = []
+    for raw in insights:
+        category = classify_diagnosis_insight_category(raw)
+        if category is None or not diagnosis_insight_matches_cluster(raw, location, cluster_name):
+            continue
+        name = str(raw.get("name") or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        subtype = str(raw.get("insightSubtype") or "").strip()
+        severity = str(raw.get("severity") or "").strip()
+        description = readiness_rules.one_line(str(raw.get("description") or ""), DIAGNOSIS_INSIGHT_SUMMARY_MAX_CHARS)
+        raw_assoc = raw.get("associatedRecommendations")
+        associated = [
+            str(entry["recommendation"]).strip()
+            for entry in (raw_assoc if isinstance(raw_assoc, list) else [])
+            if isinstance(entry, dict) and str(entry.get("recommendation") or "").strip()
+        ]
+        item: dict[str, object] = {
+            "insight": name,
+            "subtype": subtype,
+            "category": category,
+        }
+        if severity:
+            item["severity"] = severity
+        if description:
+            item["description"] = description
+        if associated:
+            item["associated_recommendations"] = associated
+        node_pools = _diagnosis_insight_node_pools(raw, location, cluster_name)
+        if node_pools:
+            item["node_pools"] = node_pools
+        matched.append(item)
+    matched.sort(key=lambda item: (str(item.get("category") or ""), str(item.get("subtype") or ""), str(item.get("insight") or "")))
+    return matched
+
+
+def format_diagnosis_insight_note(insights: list[dict]) -> str | None:
+    """One-line summary of corroborating DiagnosisInsights for `readiness.note`."""
+    if not insights:
+        return None
+    parts = [
+        DIAGNOSIS_INSIGHT_NOTE_ITEM_FORMAT.format(
+            subtype=item.get("subtype") or item.get("category") or "",
+            category=item.get("category") or "",
+            name=item.get("insight") or "",
+        )
+        for item in insights
+    ]
+    return DIAGNOSIS_INSIGHT_NOTE_PREFIX + DIAGNOSIS_INSIGHT_NOTE_SEPARATOR.join(parts)
