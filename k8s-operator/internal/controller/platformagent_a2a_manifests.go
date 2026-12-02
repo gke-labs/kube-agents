@@ -7426,8 +7426,9 @@ func buildA2AGatewayNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkin
 // primitive spec-chatops-gateway.md, "The mapping table", keeps the table out
 // of a ConfigMap to avoid. The Secret is referenced, never rendered: it is the
 // install admin's to write, through the install path, and no product
-// ServiceAccount holds a verb on it. No DefaultMode: the pod runs as uid 1000
-// with no fsGroup, and a 0400 Secret file would be root's and unreadable.
+// ServiceAccount holds a verb on it. No DefaultMode: the pod runs as uid 1000,
+// and a 0400 file of this Secret is readable only through the pod's fsGroup,
+// which the session-signing seed's mount sets (sessionsigningkey.go).
 //
 // A gateway that also carries Chat reads the same Secret: the Chat backend
 // reads no principal map.
