@@ -286,7 +286,7 @@ minted it under, and because a mixed-version install has to relax both halves to
 or the gateway mints nothing while the executor insists on a capability. A profile pod
 also needs `A2A_POD_NAME` from the downward API and `A2A_PROFILE_EXECUTOR=true`, which
 tells the adapter it is a profile pod rather than a session pod that lost its session
-name. A session pod also gets `CREDENTIAL_PROXY_TASK_TOKEN_FILE`, naming a file on a
+name. A session pod with the cluster view also gets `CREDENTIAL_PROXY_TASK_TOKEN_FILE`, naming a file on a
 memory-backed emptyDir the spawner mounts at `/var/run/kube-agents/task-token`, where the worker
 writes a turn's own credential for that turn only (#5624; `spec-a2a-payloads.md`, "Session turn
 credential"). Everything else -

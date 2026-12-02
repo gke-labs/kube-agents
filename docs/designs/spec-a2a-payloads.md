@@ -956,8 +956,8 @@ unchanged, and a worker that predates the part ignores it.
 turn alone, on the submission rather than the pod, because one session pod can serve several people
 in a thread. Nothing mints it yet; a later change has the gateway mint a claims-only credential
 (`requester` and `interactive`, no target) per turn. The session worker writes the token to the
-file `CREDENTIAL_PROXY_TASK_TOKEN_FILE` names, a tmpfs emptyDir the gateway mounts on every session
-pod, mode 0400, and names that variable to the turn's harness, so the broker client sends it. Every
+file `CREDENTIAL_PROXY_TASK_TOKEN_FILE` names, on a tmpfs emptyDir the gateway mounts on every
+session pod with the cluster view (a pod without it has no broker, and gets neither), mode 0400, and names that variable to the turn's harness, so the broker client sends it. Every
 turn removes any file already there before it starts, and the worker removes the turn's file when
 the turn ends, however it ends; a warm or restarted worker removes a file left there before it
 waits. A turn without the part runs with no file, and its harness isn't told the variable, so it

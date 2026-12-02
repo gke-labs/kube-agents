@@ -28,13 +28,6 @@
           }
         },
         {
-          "name": "task-token",
-          "emptyDir": {
-            "medium": "Memory",
-            "sizeLimit": "1Mi"
-          }
-        },
-        {
           "name": "rehydration-primer",
           "downwardAPI": {
             "items": [
@@ -113,10 +106,6 @@
               "value": "true"
             },
             {
-              "name": "CREDENTIAL_PROXY_TASK_TOKEN_FILE",
-              "value": "/var/run/kube-agents/task-token/token"
-            },
-            {
               "name": "A2A_HARNESS_UNISOLATED"
             }
           ],
@@ -146,10 +135,6 @@
               "name": "rehydration-primer",
               "readOnly": true,
               "mountPath": "/etc/a2a-primer"
-            },
-            {
-              "name": "task-token",
-              "mountPath": "/var/run/kube-agents/task-token"
             }
           ],
           "securityContext": {
@@ -213,13 +198,6 @@
           "name": "scratch",
           "emptyDir": {
             "sizeLimit": "1Gi"
-          }
-        },
-        {
-          "name": "task-token",
-          "emptyDir": {
-            "medium": "Memory",
-            "sizeLimit": "1Mi"
           }
         },
         {
@@ -314,10 +292,6 @@
               "value": "true"
             },
             {
-              "name": "CREDENTIAL_PROXY_TASK_TOKEN_FILE",
-              "value": "/var/run/kube-agents/task-token/token"
-            },
-            {
               "name": "NATS_CA_FILE",
               "value": "/etc/a2a/nats-ca/ca.crt"
             },
@@ -351,10 +325,6 @@
               "name": "rehydration-primer",
               "readOnly": true,
               "mountPath": "/etc/a2a-primer"
-            },
-            {
-              "name": "task-token",
-              "mountPath": "/var/run/kube-agents/task-token"
             },
             {
               "name": "nats-ca",
@@ -424,13 +394,6 @@
           "name": "scratch",
           "emptyDir": {
             "sizeLimit": "1Gi"
-          }
-        },
-        {
-          "name": "task-token",
-          "emptyDir": {
-            "medium": "Memory",
-            "sizeLimit": "1Mi"
           }
         },
         {
@@ -512,10 +475,6 @@
               "value": "true"
             },
             {
-              "name": "CREDENTIAL_PROXY_TASK_TOKEN_FILE",
-              "value": "/var/run/kube-agents/task-token/token"
-            },
-            {
               "name": "A2A_SESSION_REUSE",
               "value": "true"
             },
@@ -549,10 +508,6 @@
               "name": "rehydration-primer",
               "readOnly": true,
               "mountPath": "/etc/a2a-primer"
-            },
-            {
-              "name": "task-token",
-              "mountPath": "/var/run/kube-agents/task-token"
             }
           ],
           "securityContext": {
@@ -619,13 +574,6 @@
           }
         },
         {
-          "name": "task-token",
-          "emptyDir": {
-            "medium": "Memory",
-            "sizeLimit": "1Mi"
-          }
-        },
-        {
           "name": "rehydration-primer",
           "downwardAPI": {
             "items": [
@@ -650,6 +598,13 @@
                 }
               }
             ]
+          }
+        },
+        {
+          "name": "task-token",
+          "emptyDir": {
+            "medium": "Memory",
+            "sizeLimit": "1Mi"
           }
         },
         {
@@ -731,10 +686,6 @@
               "value": "true"
             },
             {
-              "name": "CREDENTIAL_PROXY_TASK_TOKEN_FILE",
-              "value": "/var/run/kube-agents/task-token/token"
-            },
-            {
               "name": "A2A_HARNESS_UNISOLATED"
             },
             {
@@ -752,6 +703,10 @@
             {
               "name": "A2A_CLUSTER_VIEW",
               "value": "true"
+            },
+            {
+              "name": "CREDENTIAL_PROXY_TASK_TOKEN_FILE",
+              "value": "/var/run/kube-agents/task-token/token"
             },
             {
               "name": "KUBE_PROXY_URL",
@@ -798,13 +753,13 @@
               "mountPath": "/etc/a2a-primer"
             },
             {
-              "name": "task-token",
-              "mountPath": "/var/run/kube-agents/task-token"
-            },
-            {
               "name": "credential-proxy-token",
               "readOnly": true,
               "mountPath": "/var/run/secrets/kubeagents/credential-proxy"
+            },
+            {
+              "name": "task-token",
+              "mountPath": "/var/run/kube-agents/task-token"
             },
             {
               "name": "kube-proxy-ca",
@@ -873,13 +828,6 @@
           "name": "scratch",
           "emptyDir": {
             "sizeLimit": "1Gi"
-          }
-        },
-        {
-          "name": "task-token",
-          "emptyDir": {
-            "medium": "Memory",
-            "sizeLimit": "1Mi"
           }
         },
         {
@@ -961,10 +909,6 @@
               "value": "true"
             },
             {
-              "name": "CREDENTIAL_PROXY_TASK_TOKEN_FILE",
-              "value": "/var/run/kube-agents/task-token/token"
-            },
-            {
               "name": "A2A_HARNESS",
               "value": "claude-code"
             },
@@ -998,10 +942,6 @@
               "name": "rehydration-primer",
               "readOnly": true,
               "mountPath": "/etc/a2a-primer"
-            },
-            {
-              "name": "task-token",
-              "mountPath": "/var/run/kube-agents/task-token"
             }
           ],
           "securityContext": {
@@ -1065,13 +1005,6 @@
           "name": "scratch",
           "emptyDir": {
             "sizeLimit": "1Gi"
-          }
-        },
-        {
-          "name": "task-token",
-          "emptyDir": {
-            "medium": "Memory",
-            "sizeLimit": "1Mi"
           }
         },
         {
@@ -1153,10 +1086,6 @@
               "value": "true"
             },
             {
-              "name": "CREDENTIAL_PROXY_TASK_TOKEN_FILE",
-              "value": "/var/run/kube-agents/task-token/token"
-            },
-            {
               "name": "A2A_HARNESS_UNISOLATED"
             }
           ],
@@ -1186,10 +1115,6 @@
               "name": "rehydration-primer",
               "readOnly": true,
               "mountPath": "/etc/a2a-primer"
-            },
-            {
-              "name": "task-token",
-              "mountPath": "/var/run/kube-agents/task-token"
             }
           ],
           "securityContext": {
@@ -1243,7 +1168,7 @@
         "a2a.kubeagents.dev/bus-transport": "01ba4719c80b6fe9",
         "a2a.kubeagents.dev/session-reuse": "true",
         "a2a.kubeagents.dev/warm": "true",
-        "a2a.kubeagents.dev/warm-shape": "1cd07c7bf92b54e9"
+        "a2a.kubeagents.dev/warm-shape": "19068ae9ba6578c5"
       }
     },
     "spec": {
@@ -1252,13 +1177,6 @@
           "name": "scratch",
           "emptyDir": {
             "sizeLimit": "1Gi"
-          }
-        },
-        {
-          "name": "task-token",
-          "emptyDir": {
-            "medium": "Memory",
-            "sizeLimit": "1Mi"
           }
         },
         {
@@ -1333,10 +1251,6 @@
               "value": "true"
             },
             {
-              "name": "CREDENTIAL_PROXY_TASK_TOKEN_FILE",
-              "value": "/var/run/kube-agents/task-token/token"
-            },
-            {
               "name": "A2A_SESSION_REUSE",
               "value": "true"
             },
@@ -1378,10 +1292,6 @@
               "name": "rehydration-primer",
               "readOnly": true,
               "mountPath": "/etc/a2a-primer"
-            },
-            {
-              "name": "task-token",
-              "mountPath": "/var/run/kube-agents/task-token"
             }
           ],
           "readinessProbe": {

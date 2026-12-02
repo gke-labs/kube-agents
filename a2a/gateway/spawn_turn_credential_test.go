@@ -12,18 +12,18 @@ import (
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 )
 
-// Every session pod, spawned for a turn or warm, mounts a memory-backed
-// emptyDir for the per-turn credential and names the file in
+// A session pod with the cluster view, spawned for a turn or warm, mounts a
+// memory-backed emptyDir for the per-turn credential and names the file in
 // CREDENTIAL_PROXY_TASK_TOKEN_FILE, where the worker writes a turn's
 // sessionTurnCredential token (#5624). The mount is writable (the worker
 // writes it) and the volume tmpfs, so the token never reaches the node's
-// disk.
+// disk. A pod without the view has no broker, and gets neither.
 func TestSessionPodsMountATmpfsForTheTurnCredential(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		warm bool
 		view bool
-	}{{"plain", false, false}, {"cluster view", false, true}, {"warm", true, false}} {
+	}{{"no view", false, false}, {"cluster view", false, true}, {"warm with the view", true, true}, {"warm without the view", true, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			cs := k8sfake.NewSimpleClientset()
 			cfg := &Config{Namespace: "test-ns", WorkerImage: "img", SessionServiceAccount: "agent-a2a-session",
@@ -54,6 +54,17 @@ func TestSessionPodsMountATmpfsForTheTurnCredential(t *testing.T) {
 						t.Errorf("the variable reads from %+v, want a literal path", e.ValueFrom)
 					}
 				}
+			}
+			if !tc.view {
+				for _, v := range pod.Spec.Volumes {
+					if v.Name == turnCredentialVolume {
+						t.Errorf("the turn credential volume is rendered with the view off: %+v", v)
+					}
+				}
+				if len(env) != 0 {
+					t.Errorf("CREDENTIAL_PROXY_TASK_TOKEN_FILE = %q with the view off, want none", env)
+				}
+				return
 			}
 			const want = "/var/run/kube-agents/task-token/token"
 			if len(env) != 1 || env[0] != want {
