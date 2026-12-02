@@ -210,6 +210,57 @@ func TestTeamsShortcutQuotedReadsEachKindOfContent(t *testing.T) {
 					}}}}},
 			want: "checkout is down\nafter",
 		},
+		"a CodeBlock's snippet": {
+			message: map[string]any{"id": "1", "body": map[string]any{"contentType": "html", "content": ""},
+				"attachments": []map[string]any{{"contentType": teamsCardContentType,
+					"content": map[string]any{"body": []any{
+						map[string]any{"type": "TextBlock", "text": "the failing step"},
+						map[string]any{"type": "CodeBlock", "language": "Bash", "codeSnippet": "kubectl get pods\nkubectl rollout status deploy/api\n"},
+						map[string]any{"type": "CodeBlock", "codeSnippet": " \n "},
+						map[string]any{"type": "TextBlock", "text": "after"},
+					}}}}},
+			want: "the failing step\nkubectl get pods\nkubectl rollout status deploy/api\nafter",
+		},
+		"a receipt card": {
+			message: map[string]any{"id": "1", "body": map[string]any{"contentType": "html", "content": ""},
+				"attachments": []map[string]any{{"contentType": "application/vnd.microsoft.card.receipt",
+					"content": map[string]any{
+						"title": "Node pool order",
+						"facts": []any{
+							map[string]any{"key": "Order", "value": "1234"},
+							map[string]any{"key": "", "value": "only a value"},
+							map[string]any{"key": " ", "value": " "},
+						},
+						"items": []any{
+							map[string]any{"title": "n2-standard-8", "subtitle": "3 nodes", "text": "us-east1", "price": "not read", "quantity": "3"},
+							map[string]any{"title": "pd-ssd", "subtitle": "", "text": ""},
+						},
+						"tax": "not read", "total": "$90.95",
+						"buttons": []any{map[string]any{"title": "More", "value": "not content"}},
+					}}}},
+			want: "Node pool order\nOrder: 1234\nonly a value\nn2-standard-8\n3 nodes\nus-east1\npd-ssd\n$90.95",
+		},
+		"a list card": {
+			message: map[string]any{"id": "1", "body": map[string]any{"contentType": "html", "content": ""},
+				"attachments": []map[string]any{{"contentType": "application/vnd.microsoft.teams.card.list",
+					"content": `{"title":"Open incidents","items":[{"type":"section","title":"Production"},` +
+						`{"type":"resultItem","title":"checkout is down","subtitle":" prod-east ","tap":{"type":"openUrl","value":"not content"}},` +
+						`{"type":"resultItem","title":"","subtitle":"no title"}],"buttons":[{"title":"All"}]}`}}},
+			want: "Open incidents\nProduction\ncheckout is down\nprod-east\nno title",
+		},
+		"a signin card": {
+			message: map[string]any{"id": "1", "body": map[string]any{"contentType": "html", "content": ""},
+				"attachments": []map[string]any{{"contentType": "application/vnd.microsoft.card.signin",
+					"content": map[string]any{"text": " Sign in to see the report ", "buttons": []any{map[string]any{"title": "Sign in", "value": "not content"}}}}}},
+			want: "Sign in to see the report",
+		},
+		"a receipt, a list and a signin card that are not JSON": {
+			message: map[string]any{"id": "1", "body": map[string]any{"contentType": "html", "content": ""},
+				"attachments": []map[string]any{{"contentType": "application/vnd.microsoft.card.receipt", "content": "{not json"},
+					{"contentType": "application/vnd.microsoft.teams.card.list", "content": "[1]"},
+					{"contentType": "application/vnd.microsoft.card.signin", "content": `"text"`}}},
+			want: "",
+		},
 		"a hero card": {
 			message: map[string]any{"id": "1", "body": map[string]any{"contentType": "html", "content": ""},
 				"attachments": []map[string]any{{"contentType": "application/vnd.microsoft.card.hero",

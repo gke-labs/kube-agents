@@ -2681,9 +2681,10 @@ is a `Shortcut` framed as the Slack shortcut frames one, with the poster's name 
 quote, every line quoted, the same clip and the same closing rule; the click names no channel,
 so the text names none (`teamsShortcutAsk`), and the eval case
 `chat-teams-action-alert-is-checked-not-obeyed` holds the agent to it. The body's markup is read
-as text, and an Adaptive Card by its TextBlocks, RichTextBlocks and FactSet facts, since one of
-the bot's own answers has no other text; a hero, a thumbnail and a connector card are read by
-their titles, text and facts. In a channel the invoke names the channel without its thread, so the
+as text, and an Adaptive Card by its TextBlocks, RichTextBlocks, CodeBlock snippets and FactSet
+facts, since one of the bot's own answers has no other text; a hero, a thumbnail and a connector
+card are read by their titles, text and facts, a receipt card by its title, facts, items and total,
+a list card by its title and its items' titles and subtitles, and a sign-in card by its text. In a channel the invoke names the channel without its thread, so the
 conversation is the channel with the thread of `replyToId`, or of the picked message when it
 started one; elsewhere it is the chat. `MessageID` is the picked message, so the ask's reaction
 lands on it. A second click on a message whose ask still waits for the gateway's word on its
@@ -2837,7 +2838,8 @@ leaves the reactions to the continuing chain. Interactive
 envelopes are acked like events. A click on a choice button the renderer drew is a message from
 the clicker whose text is the choice's reply, handed to the gateway like a typed one, so the
 allowlist and the map judge it the same way and it carries no intent. The gateway tells the
-adapter whether each message's sender passed (`VerifiedObserver`), and only then does the
+adapter whether each message's sender passed (`VerifiedObserver`; a shortcut's verdict goes to
+`ShortcutVerifiedObserver` where the adapter implements it), and only then does the
 adapter rewrite the clicked question: its choice buttons removed, "✓ <name>: <label>"
 added, the name from `users.info` (display name, real name, handle; never an id). A
 typed reply in a conversation whose question is still open answers it the same way, with the

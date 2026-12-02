@@ -35,10 +35,10 @@ func (a activity) fetchesTask() bool {
 
 // relayBound is how long the activity's hand-off to the broker may take: a
 // message action's click is answered within Teams's shorter wait
-// (fetchTaskRelayTimeout), every other activity within relayTimeout.
+// (fetchTaskRelayBound), every other activity within relayTimeout.
 func (a activity) relayBound() time.Duration {
 	if a.fetchesTask() {
-		return fetchTaskRelayTimeout
+		return fetchTaskRelayBound
 	}
 	return relayTimeout
 }

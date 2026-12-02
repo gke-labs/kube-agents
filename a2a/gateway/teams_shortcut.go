@@ -45,21 +45,34 @@ const (
 	// teamsContentHTML is a message body's content type when it is markup.
 	teamsContentHTML = "html"
 	// The keys of an Adaptive Card the quote reads: a TextBlock's text, a
-	// RichTextBlock's inlines, and a FactSet's facts, each a title and a
-	// value.
-	teamsCardTypeKey      = "type"
-	teamsCardTextKey      = "text"
-	teamsCardFactsKey     = "facts"
-	teamsCardTitleKey     = "title"
-	teamsCardValueKey     = "value"
-	teamsCardRichTextType = "RichTextBlock"
-	teamsCardInlinesKey   = "inlines"
+	// RichTextBlock's inlines, a CodeBlock's snippet, and a FactSet's
+	// facts, each a title and a value.
+	teamsCardTypeKey        = "type"
+	teamsCardTextKey        = "text"
+	teamsCardFactsKey       = "facts"
+	teamsCardTitleKey       = "title"
+	teamsCardValueKey       = "value"
+	teamsCardRichTextType   = "RichTextBlock"
+	teamsCardInlinesKey     = "inlines"
+	teamsCardCodeBlockType  = "CodeBlock"
+	teamsCardCodeSnippetKey = "codeSnippet"
 	// The other cards a message can carry, by content type: a hero card and
-	// a thumbnail card, which hold the same words, and a connector card,
-	// the kind an incoming webhook posts.
+	// a thumbnail card, which hold the same words, a connector card, the
+	// kind an incoming webhook posts, and a receipt, a list and a sign-in
+	// card.
 	teamsHeroCardContentType      = "application/vnd.microsoft.card.hero"
 	teamsThumbnailCardContentType = "application/vnd.microsoft.card.thumbnail"
 	teamsConnectorCardContentType = "application/vnd.microsoft.teams.card.o365connector"
+	teamsReceiptCardContentType   = "application/vnd.microsoft.card.receipt"
+	teamsListCardContentType      = "application/vnd.microsoft.teams.card.list"
+	teamsSigninCardContentType    = "application/vnd.microsoft.card.signin"
+	// The keys of a receipt and a list card the quote reads beside those
+	// above: their items, an item's subtitle, a receipt fact's key, and a
+	// receipt's total.
+	teamsCardItemsKey    = "items"
+	teamsCardSubtitleKey = "subtitle"
+	teamsReceiptKeyKey   = "key"
+	teamsReceiptTotalKey = "total"
 	// The keys of a connector card the quote reads beside its title and
 	// text: its summary, its sections, and a fact's name.
 	teamsConnectorSummaryKey  = "summary"
@@ -89,6 +102,9 @@ var teamsCardContainerKeys = []string{"body", "items", "columns", "rows", "cells
 var (
 	teamsHeroCardKeys         = []string{teamsCardTitleKey, "subtitle", teamsCardTextKey}
 	teamsConnectorSectionKeys = []string{teamsCardTitleKey, "activityTitle", "activitySubtitle", "activityText", teamsCardTextKey}
+	// teamsListItemKeys are the keys a list card's item keeps its words
+	// under. A receipt's item keeps its own under teamsHeroCardKeys.
+	teamsListItemKeys = []string{teamsCardTitleKey, teamsCardSubtitleKey}
 )
 
 // teamsShortcutValue is the part of the invoke's value the adapter reads.
@@ -283,8 +299,8 @@ func teamsShortcutPoster(m teamsShortcutMessage) string {
 
 // teamsShortcutQuoted is the picked message's content as text: its body
 // with the markup read away, the words of each card it carries (an
-// Adaptive Card, a hero or thumbnail card, a connector card), and the
-// names of its files, clipped to shortcutAskQuoteMax code points.
+// Adaptive Card, a hero or thumbnail card, a connector card, a receipt, a
+// list or a sign-in card), and the names of its files, clipped to shortcutAskQuoteMax code points.
 func teamsShortcutQuoted(m teamsShortcutMessage) string {
 	var parts []string
 	add := func(s string) {
@@ -307,6 +323,15 @@ func teamsShortcutQuoted(m teamsShortcutMessage) string {
 			continue
 		case teamsConnectorCardContentType:
 			add(strings.Join(teamsConnectorCardWords(at.Content), "\n"))
+			continue
+		case teamsReceiptCardContentType:
+			add(strings.Join(teamsReceiptCardWords(at.Content), "\n"))
+			continue
+		case teamsListCardContentType:
+			add(strings.Join(teamsListCardWords(at.Content), "\n"))
+			continue
+		case teamsSigninCardContentType:
+			add(strings.Join(teamsSigninCardWords(at.Content), "\n"))
 			continue
 		}
 		if name := strings.TrimSpace(at.Name); name != "" {
@@ -400,9 +425,50 @@ func teamsConnectorCardWords(raw json.RawMessage) []string {
 	return words
 }
 
+// teamsReceiptCardWords is a receipt card's words in reading order: its
+// title, its facts, each item's title, subtitle and text, and its total.
+func teamsReceiptCardWords(raw json.RawMessage) []string {
+	card, _ := teamsCardJSON(raw).(map[string]any)
+	words := teamsCardStrings(card, []string{teamsCardTitleKey})
+	facts, _ := card[teamsCardFactsKey].([]any)
+	for _, f := range facts {
+		fact, _ := f.(map[string]any)
+		key, _ := fact[teamsReceiptKeyKey].(string)
+		value, _ := fact[teamsCardValueKey].(string)
+		if line := teamsCardPair(key, value); line != "" {
+			words = append(words, line)
+		}
+	}
+	items, _ := card[teamsCardItemsKey].([]any)
+	for _, i := range items {
+		item, _ := i.(map[string]any)
+		words = append(words, teamsCardStrings(item, teamsHeroCardKeys)...)
+	}
+	return append(words, teamsCardStrings(card, []string{teamsReceiptTotalKey})...)
+}
+
+// teamsListCardWords is a list card's words in reading order: its title,
+// then each item's title and subtitle.
+func teamsListCardWords(raw json.RawMessage) []string {
+	card, _ := teamsCardJSON(raw).(map[string]any)
+	words := teamsCardStrings(card, []string{teamsCardTitleKey})
+	items, _ := card[teamsCardItemsKey].([]any)
+	for _, i := range items {
+		item, _ := i.(map[string]any)
+		words = append(words, teamsCardStrings(item, teamsListItemKeys)...)
+	}
+	return words
+}
+
+// teamsSigninCardWords is a sign-in card's words: its text.
+func teamsSigninCardWords(raw json.RawMessage) []string {
+	card, _ := teamsCardJSON(raw).(map[string]any)
+	return teamsCardStrings(card, []string{teamsCardTextKey})
+}
+
 // teamsCardWords is an Adaptive Card's words in reading order: each
-// TextBlock's text, each RichTextBlock's runs joined into its one line, and
-// each FactSet's facts. raw is the card as teamsCardJSON reads it.
+// TextBlock's text, each RichTextBlock's runs joined into its one line,
+// each CodeBlock's snippet, and each FactSet's facts. raw is the card as teamsCardJSON reads it.
 func teamsCardWords(raw json.RawMessage) []string {
 	card := teamsCardJSON(raw)
 	if card == nil {
@@ -443,6 +509,12 @@ func teamsCardWords(raw json.RawMessage) []string {
 				}
 				if text := strings.TrimSpace(line.String()); text != "" {
 					words = append(words, text)
+				}
+				return
+			}
+			if n[teamsCardTypeKey] == teamsCardCodeBlockType {
+				if code, ok := n[teamsCardCodeSnippetKey].(string); ok && strings.TrimSpace(code) != "" {
+					words = append(words, strings.TrimSpace(code))
 				}
 				return
 			}

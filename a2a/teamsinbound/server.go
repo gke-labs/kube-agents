@@ -96,6 +96,10 @@ const (
 	reasonOversize = "oversize"
 )
 
+// fetchTaskRelayBound is the bound a message action's click is handed over
+// within: fetchTaskRelayTimeout, a variable so a test can shorten it.
+var fetchTaskRelayBound = fetchTaskRelayTimeout
+
 // msteamsChannel is the one channel this receiver serves; an activity from
 // another Bot Framework channel is refused.
 const msteamsChannel = "msteams"

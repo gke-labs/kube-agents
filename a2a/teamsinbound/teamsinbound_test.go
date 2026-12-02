@@ -656,3 +656,43 @@ func TestAMessageActionsClickIsHandedOverWithinAShorterBound(t *testing.T) {
 		}
 	}
 }
+
+// The receiver stops waiting for the broker at a click's bound and refuses
+// the click, where another activity handed to the same slow broker is still
+// taken. The bound is shortened so the suite stays fast.
+func TestAMessageActionsClickASlowBrokerHoldsIsRefusedAtItsBound(t *testing.T) {
+	const (
+		clickBound  = 100 * time.Millisecond
+		brokerDelay = 4 * clickBound
+	)
+	t.Cleanup(func() { fetchTaskRelayBound = fetchTaskRelayTimeout })
+	fetchTaskRelayBound = clickBound
+
+	r := newRig(t)
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		select {
+		case <-time.After(brokerDelay):
+		case <-req.Context().Done():
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"status":"accepted"}`))
+	}))
+	t.Cleanup(slow.Close)
+	r.srv.cfg.RelayURL = slow.URL
+	tok := r.ms.mint(t, testKid, signingAlgorithm, claimsAt(r.now))
+
+	start := time.Now()
+	rec := r.post(t, tok, activityJSON(map[string]any{"type": "invoke", "name": "composeExtension/fetchTask"}))
+	took := time.Since(start)
+	if rec.Code != http.StatusBadGateway || strings.Contains(rec.Body.String(), `"task"`) {
+		t.Fatalf("a click the broker held past its bound: %d %s after %v, want 502 and no dialog", rec.Code, rec.Body.String(), took)
+	}
+	if took < clickBound || took >= relayTimeout/2 {
+		t.Fatalf("the click was refused after %v, want about %v and well under the other activities' %v", took, clickBound, relayTimeout)
+	}
+	// Any other activity waits out the same broker.
+	if rec := r.post(t, tok, activityJSON(nil)); rec.Code != http.StatusAccepted {
+		t.Fatalf("a message the broker held for %v: %d %s, want 202", brokerDelay, rec.Code, rec.Body.String())
+	}
+}
