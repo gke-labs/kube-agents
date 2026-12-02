@@ -585,16 +585,22 @@ const pendingFor = 5 * time.Second
 
 // kill stops every renewal and every task, as a dead pod.
 func (w *fakeWorker) kill() {
-	w.killed.Store(true)
 	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.killed.Store(true)
 	for _, c := range w.cancels {
 		c()
 	}
+	w.mu.Unlock()
+	_ = w.nc.Flush()
 }
 
 func (w *fakeWorker) publish(subject string, v any) {
 	data, _ := json.Marshal(v)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.killed.Load() {
+		return
+	}
 	_ = w.nc.Publish(subject, data)
 }
 

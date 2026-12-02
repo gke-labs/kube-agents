@@ -346,20 +346,35 @@ func TestAStoppedTaskEndingOnItsOwnLeavesTheBreakerAsItWas(t *testing.T) {
 			}
 			ti.pool.Set("tse", "read", "tse-1")
 			b.submit("tse", "read", lib.SubmitKindTop, "task-probe")
-			waitFor(t, 15*time.Second, "the probe running", func() bool { return probe.startedTask("task-probe") })
-			epoch := d.breakers.epoch("tse", "read")
+			var h *holding
+			var epoch int
+			waitFor(t, 15*time.Second, "the probe running", func() bool {
+				if !probe.startedTask("task-probe") {
+					return false
+				}
+				epoch = d.breakers.epoch("tse", "read")
+				d.mu.Lock()
+				defer d.mu.Unlock()
+				h = d.active[holdKey{"tse", "read", lib.SubmitKindTop, "task-probe"}]
+				return h != nil && epoch > 0 && h.probe == epoch && h.stopc != nil
+			})
 			b.stop("tse", "task-probe")
+			_ = d.bus.Conn().Flush()
 			waitFor(t, 5*time.Second, "the stop heard", func() bool {
 				d.mu.Lock()
 				defer d.mu.Unlock()
-				for _, h := range d.active {
-					if h.taskID == "task-probe" {
-						return h.stopRequested
-					}
-				}
-				return false
+				return h.stopRequested && len(h.stopc) == 0 && len(h.renewals) == 0
 			})
 			end(probe)
+			if probe.killed.Load() {
+				_ = d.bus.Conn().Flush()
+				for len(h.renewals) > 0 {
+					select {
+					case <-h.renewals:
+					default:
+					}
+				}
+			}
 			waitFor(t, 20*time.Second, "task-probe settled", func() bool {
 				_, ok := b.tombstones()[lib.ProfileLeaseKey("tse", "read", "tse-1", "task-probe")]
 				return ok
