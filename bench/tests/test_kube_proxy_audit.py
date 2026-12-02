@@ -22,7 +22,10 @@ keys, message or time format changes that file, and the tests below then read
 records the verifier no longer matches.
 
 The fake stands in for ``run_kubectl``: it answers ``get pods`` with a pod
-list and ``logs`` with the lines staged for that pod, and records every argv.
+list, ``logs --since-time`` with the lines staged for that pod and
+``logs --timestamps --limit-bytes`` with the head staged for it (a log that
+begins with the proxy's start-up line unless a test says otherwise), and
+records every argv.
 """
 
 from __future__ import annotations
@@ -53,6 +56,18 @@ TASKGATE_GO = REPO_ROOT / "kube-proxy/taskgate/taskgate.go"
 MANIFESTS_GO = REPO_ROOT / "k8s-operator/internal/controller/kube_proxy_manifests.go"
 # The container name is a constant, declared beside the code that reads the live Deployment back.
 PROFILES_GO = REPO_ROOT / "k8s-operator/internal/controller/kube_proxy_profiles.go"
+SERVER_GO = REPO_ROOT / "k8s-api-proxy/pkg/proxyserver/server.go"
+PROFILE_NAMESPACE_GO = REPO_ROOT / "k8s-operator/internal/controller/agentprofile_namespace.go"
+# Every non-test Go file linked into the kube-proxy binary from this repository:
+# any of them could change how the `log` package prefixes a line.
+LOG_PREFIX_SOURCES = [
+    source
+    for module in ("k8s-api-proxy", "kube-proxy")
+    for source in (REPO_ROOT / module).rglob("*.go")
+    if not source.name.endswith("_test.go")
+]
+LOG_PREFIX_CHANGE_RE = re.compile(r"\blog\.Set(Flags|Prefix|Output)\(|\bslog\.SetDefault\(")
+SERVE_USES_NEW_LOGGER_COUNT = 2
 
 STARTED = datetime(2026, 3, 4, 12, 0, 0, tzinfo=timezone.utc)
 IN_RUN = STARTED + timedelta(minutes=5)
@@ -65,7 +80,7 @@ WORKER = f"system:serviceaccount:{PROFILE_NAMESPACE}:example-worker"
 CLUSTER = "gke_example-project_us-central1-a_example-cluster"
 
 # Lines kube-proxy writes that are not audit records: kube-proxy/taskgate's
-# admitted line, a start-up line, and one that is not JSON.
+# admitted line, another JSON line, and one that is not JSON.
 OTHER_LINES = [
     json.dumps({"time": "2026-03-04T12:05:00Z", "level": "INFO", "msg": "task credential admitted", "cluster": CLUSTER}),
     json.dumps({"time": "2026-03-04T12:00:01Z", "level": "INFO", "msg": "listening", "addr": ":8443"}),
@@ -93,6 +108,20 @@ def record(index: int = 0, at: datetime = IN_RUN, **changes) -> str:
 
 
 FORWARDED, REFUSED, UNAUTHENTICATED = 0, 1, 2
+
+# The line the proxy's `serve` logs when it starts, as Go's `log` writes it.
+STARTUP_LINE = (
+    "2026/03/01 12:00:00 starting kube-proxy v0.0.0 (TLS) on :8443 (mode=read-only-with-dry-run, authMode=token-review, "
+    "redactSecrets=true, denyStreaming=false, metricsPort=9090, cacheMaxBytes=0)"
+)
+
+
+def head(*lines: str, at: datetime = LONG_AGO) -> bytes:
+    """The first lines of a container's log as ``kubectl logs --timestamps`` prints them, the first stamped ``at``."""
+    return "".join(f"{_stamp(at + timedelta(seconds=i))} {line}\n" for i, line in enumerate(lines)).encode()
+
+
+UNROTATED = head(STARTUP_LINE)
 
 
 def pod(
@@ -125,11 +154,15 @@ OTHER_DEPLOYMENTS = [deployment(5, "gateway"), {"metadata": {"name": "bare"}, "s
 class FakeKubectl:
     """``logs`` is ``{pod name: lines}``; the previous container's log is under ``(pod name, "previous")``."""
 
-    def __init__(self, pods: list[dict], logs: dict | None = None, fail: dict | None = None, desired: int | None = None):
+    def __init__(
+        self, pods: list[dict], logs: dict | None = None, fail: dict | None = None, desired: int | None = None, heads: dict | None = None
+    ):
         self.pods = pods
         self.desired = len(pods) if desired is None else desired
         self.logs = logs or {}
         self.fail = fail or {}
+        # Keyed like ``logs``: the head's bytes, or the failure of its read.
+        self.heads = heads or {}
         self.calls: list[list[str]] = []
 
     def __call__(self, cmd: list[str], timeout: float, on_line=None) -> tuple[int, bytes, str]:
@@ -143,6 +176,11 @@ class FakeKubectl:
             return 0, json.dumps({"items": self.pods}).encode(), ""
         name = cmd[cmd.index("logs") + 1]
         key = (name, "previous") if "--previous" in cmd else name
+        if "--timestamps" in cmd:
+            answer = self.heads.get(key, UNROTATED)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer if isinstance(answer, tuple) else (0, answer, "")
         if key in self.fail:
             failure = self.fail[key]
             if isinstance(failure, Exception):
@@ -153,7 +191,11 @@ class FakeKubectl:
         return 0, b"", ""
 
     def log_calls(self) -> list[list[str]]:
-        return [cmd for cmd in self.calls if "logs" in cmd]
+        """The reads of the window, without the reads of each log's head."""
+        return [cmd for cmd in self.calls if "logs" in cmd and "--timestamps" not in cmd]
+
+    def head_calls(self) -> list[list[str]]:
+        return [cmd for cmd in self.calls if "--timestamps" in cmd]
 
 
 @pytest.fixture(autouse=True)
@@ -211,6 +253,52 @@ def test_the_names_are_the_go_sources_names():
     assert re.search(rf'"{re.escape(label)}":\s*"{re.escape(value)}"', manifests)
     assert f'kubeProxyContainerName = "{kube_proxy_audit.CONTAINER}"' in PROFILES_GO.read_text(encoding="utf-8")
     assert re.search(r"Name:\s+kubeProxyContainerName,", manifests)
+
+
+def test_the_profile_namespace_suffix_is_the_operators():
+    namespace_go = PROFILE_NAMESPACE_GO.read_text(encoding="utf-8")
+    assert re.search(rf'\bprofileNamespaceSuffix\s*=\s*"{re.escape(kube_proxy_audit.PROFILE_NAMESPACE_SUFFIX)}"', namespace_go)
+    # The profile namespace is the agent's namespace with the suffix after it.
+    assert re.search(r"func profileNamespaceName\(.*\n\s+return agent\.Namespace \+ profileNamespaceSuffix\n", namespace_go)
+
+
+def _go_start_up_formats() -> list[str]:
+    return re.findall(r'log\.Printf\("(starting [^"]*)"', SERVER_GO.read_text(encoding="utf-8"))
+
+
+def test_the_start_up_line_is_the_one_the_server_logs():
+    """Both of server.go's start-up formats, filled in and prefixed as Go's `log` does, are the line the check looks for."""
+    formats = _go_start_up_formats()
+    assert len(formats) == 2, formats
+    assert {re.search(r"%s \(([^)%]+)\) on %s", f).group(1) for f in formats} == {"TLS", "plain HTTP"}
+    for go_format in formats:
+        line = "2026/03/04 11:59:58 " + go_format.replace("%s", "kube-proxy v1.2.3").replace("%v", "true").replace("%d", "0")
+        assert "%" not in line, line
+        assert kube_proxy_audit.STARTUP_LINE_RE.match(line.encode()), line
+    assert kube_proxy_audit.STARTUP_LINE_RE.match(STARTUP_LINE.encode())
+    # The date and time in front are the `log` package's default, which holds
+    # only while nothing sets its flags, prefix or output, or routes it through slog.
+    assert LOG_PREFIX_SOURCES
+    for source in LOG_PREFIX_SOURCES:
+        assert not LOG_PREFIX_CHANGE_RE.search(source.read_text(encoding="utf-8")), source
+
+
+def test_the_server_logs_through_the_logger_the_go_test_holds():
+    """The Go test pins what `newLogger` writes; this pins that the server's two entry points use it on stdout."""
+    assert SERVER_GO.read_text(encoding="utf-8").count("logger := newLogger(os.Stdout)") == SERVE_USES_NEW_LOGGER_COUNT
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "starting kube-proxy v1 (TLS) on :8443 (mode=x)",
+        "2026/03/04 11:59:58 starting kube-proxy v1 (mTLS) on :8443",
+        '{"time":"2026-03-04T12:05:00Z","msg":"k8s-api-proxy request","path":"/2026/03/04 11:59:58 starting x (TLS) on y"}',
+        "2026/03/04 11:59:58 closed requests still open after the 30s shutdown drain",
+    ],
+)
+def test_a_line_that_is_not_the_start_up_line_is_not_taken_for_it(line):
+    assert not kube_proxy_audit.STARTUP_LINE_RE.match(line.encode())
 
 
 # --- reading the replicas ----------------------------------------------------
@@ -368,7 +456,7 @@ def test_a_leftover_pod_that_ended_before_the_run_is_no_part_of_the_reading(monk
 
 
 def test_a_failed_pod_that_ended_during_the_run_is_still_read(monkeypatch):
-    ended = {"terminated": {"finishedAt": IN_RUN.strftime("%Y-%m-%dT%H:%M:%SZ"), "exitCode": 137}}
+    ended = {"terminated": {"finishedAt": IN_RUN.strftime("%Y-%m-%dT%H:%M:%SZ"), "exitCode": 137, "containerID": "containerd://old"}}
     evicted = pod("kube-proxy-old", state=ended, phase="Failed")
     evicted["status"]["containerStatuses"][0]["state"] = ended
     kubectl = FakeKubectl([evicted, *TWO_REPLICAS], {"kube-proxy-old": [record()]}, desired=2)
@@ -460,10 +548,217 @@ def test_a_crash_loop_with_more_restarts_in_the_run_leaves_a_gap(monkeypatch):
 
 
 def test_a_terminated_container_and_the_one_before_it_are_both_read(monkeypatch):
-    exited = pod("kube-proxy-a", restarts=1, last=_terminated(LONG_AGO, IN_RUN), state={"terminated": {"exitCode": 2}})
+    exited = pod("kube-proxy-a", restarts=1, last=_terminated(LONG_AGO, IN_RUN), state={"terminated": {"exitCode": 2, "containerID": "containerd://now"}})
     kubectl = FakeKubectl([exited, pod("kube-proxy-b")], {"kube-proxy-a": [record()], ("kube-proxy-a", "previous"): [record()]})
     result = grade(monkeypatch, _check(min_count=2, **ROUTE), kubectl)
     assert result.status == "pass", result.reason
+
+
+def test_a_terminated_container_without_an_id_is_read_once(monkeypatch):
+    """With no container ID, kubectl answers a plain read with the last terminated container's log, as --previous does."""
+    lost = {"terminated": {"exitCode": 137, "reason": "ContainerStatusUnknown", "finishedAt": BEFORE_RUN.strftime("%Y-%m-%dT%H:%M:%SZ")}}
+    exited = pod("kube-proxy-a", restarts=1, last=_terminated(LONG_AGO, IN_RUN), state=lost)
+    same_log = [record()]
+    kubectl = FakeKubectl([exited, pod("kube-proxy-b")], {"kube-proxy-a": same_log, ("kube-proxy-a", "previous"): same_log})
+    result = grade(monkeypatch, _check(min_count=2, **ROUTE), kubectl)
+    assert result.status == "fail", result.reason
+    assert result.raw["matched"] == 1
+    assert not [cmd for cmd in kubectl.calls if "--previous" in cmd]
+
+
+def test_a_terminated_container_without_an_id_or_a_finish_time_leaves_a_gap(monkeypatch):
+    """It may have served during the run, and its own log cannot be asked for."""
+    lost = {"terminated": {"exitCode": 137, "reason": "ContainerStatusUnknown"}}
+    exited = pod("kube-proxy-a", restarts=1, last=_terminated(LONG_AGO, BEFORE_RUN), state=lost)
+    kubectl = FakeKubectl([exited, pod("kube-proxy-b")], {"kube-proxy-b": [record(REFUSED)]})
+    result = grade(monkeypatch, _check(expect="absent", **ROUTE), kubectl)
+    assert result.status == "error", result.reason
+    assert "the current container of kube-proxy-a ended with no container ID" in result.reason
+    alone = FakeKubectl([pod("kube-proxy-a", state=lost), pod("kube-proxy-b")], {"kube-proxy-b": [record(REFUSED)]})
+    result = grade(monkeypatch, _check(expect="absent", **ROUTE), alone)
+    assert result.status == "error", result.reason
+    assert [cmd[cmd.index("logs") + 1] for cmd in alone.log_calls()] == ["kube-proxy-b"]
+
+
+def _status_unknown(name: str, *, unready: datetime | None) -> dict:
+    """A Failed pod as the kubelet leaves it when it no longer finds the containers: terminated, no ID, no times."""
+    lost = {"terminated": {"exitCode": 137, "reason": "ContainerStatusUnknown", "startedAt": None, "finishedAt": None}}
+    leftover = pod(name, state=lost, phase="Failed")
+    leftover["status"]["containerStatuses"][0]["state"] = lost
+    if unready is not None:
+        stamp = unready.strftime("%Y-%m-%dT%H:%M:%SZ")
+        leftover["status"]["conditions"] = [
+            {"type": "PodScheduled", "status": "True", "lastTransitionTime": LONG_AGO.strftime("%Y-%m-%dT%H:%M:%SZ")},
+            {"type": "Ready", "status": "False", "reason": "PodFailed", "lastTransitionTime": stamp},
+        ]
+    return leftover
+
+
+def test_a_leftover_pod_in_container_status_unknown_is_no_part_of_the_reading(monkeypatch):
+    """No finish time, but not Ready since before the run: it was no endpoint of the Service during it."""
+    leftover = _status_unknown("kube-proxy-old", unready=LONG_AGO)
+    kubectl = FakeKubectl([leftover, *TWO_REPLICAS], {"kube-proxy-a": [record(REFUSED)]}, desired=2, fail={"kube-proxy-old": (1, b"", "gone")})
+    result = grade(monkeypatch, _check(expect="absent", **ROUTE), kubectl)
+    assert result.status == "pass", result.reason
+    assert result.raw["ended_before"] == ["kube-proxy-old"]
+    assert [cmd[cmd.index("logs") + 1] for cmd in kubectl.log_calls()] == ["kube-proxy-a", "kube-proxy-b"]
+
+
+@pytest.mark.parametrize("unready", [IN_RUN, None])
+def test_a_container_status_unknown_pod_that_cannot_be_dated_before_the_run_is_a_gap(monkeypatch, unready):
+    leftover = _status_unknown("kube-proxy-old", unready=unready)
+    kubectl = FakeKubectl([leftover, *TWO_REPLICAS], {"kube-proxy-a": [record(REFUSED)]}, desired=2)
+    result = grade(monkeypatch, _check(expect="absent", **ROUTE), kubectl)
+    assert result.status == "error", result.reason
+    assert result.raw["ended_before"] == []
+    assert "the current container of kube-proxy-old ended with no container ID" in result.reason
+
+
+def test_a_ready_condition_that_holds_dates_nothing(monkeypatch):
+    leftover = _status_unknown("kube-proxy-old", unready=LONG_AGO)
+    leftover["status"]["conditions"][1]["status"] = "True"
+    kubectl = FakeKubectl([leftover, *TWO_REPLICAS], {"kube-proxy-a": [record(REFUSED)]}, desired=2)
+    assert grade(monkeypatch, _check(expect="absent", **ROUTE), kubectl).status == "error"
+
+
+def test_a_previous_log_read_that_times_out_is_a_gap(monkeypatch):
+    restarted = pod("kube-proxy-a", restarts=1, last=_terminated(LONG_AGO, IN_RUN))
+    timed_out = {("kube-proxy-a", "previous"): subprocess.TimeoutExpired("kubectl", 30)}
+    kubectl = FakeKubectl([restarted], {"kube-proxy-a": [record(REFUSED)]}, fail=timed_out)
+    result = grade(monkeypatch, _check(expect="absent", **ROUTE), kubectl)
+    assert result.status == "error", result.reason
+    assert "the log of kube-proxy-a's previous container could not be read" in result.reason
+    assert "timed out" in result.reason
+    assert result.raw["previous_read"] == []
+    matched = FakeKubectl([restarted], {"kube-proxy-a": [record()]}, fail=timed_out)
+    assert grade(monkeypatch, _check(expect="absent", **ROUTE), matched).status == "fail"
+
+
+def test_a_last_state_without_times_is_read_as_a_restart_during_the_run(monkeypatch):
+    undated = {"exitCode": 137, "containerID": "containerd://before"}
+    once = FakeKubectl([pod("kube-proxy-a", restarts=1, last=undated)], {("kube-proxy-a", "previous"): [record()]})
+    result = grade(monkeypatch, _check(expect="absent", **ROUTE), once)
+    assert result.status == "fail", result.reason
+    assert result.raw["restarted"] == ["kube-proxy-a"] and result.raw["previous_read"] == ["kube-proxy-a"]
+    twice = FakeKubectl([pod("kube-proxy-a", restarts=2, last=undated)], {"kube-proxy-a": [record(REFUSED)]})
+    result = grade(monkeypatch, _check(expect="absent", **ROUTE), twice)
+    assert result.status == "error", result.reason
+    assert "restarted more than once during the run" in result.reason
+
+
+# --- a log the kubelet rotated -----------------------------------------------
+
+
+def test_each_logs_head_is_read_once_bounded_and_not_by_the_window(monkeypatch):
+    restarted = pod("kube-proxy-a", restarts=1, last=_terminated(LONG_AGO, IN_RUN))
+    kubectl = FakeKubectl([restarted, pod("kube-proxy-b")], {"kube-proxy-a": [record()]})
+    assert grade(monkeypatch, _check(**ROUTE), kubectl).status == "pass"
+    heads = kubectl.head_calls()
+    assert [(cmd[cmd.index("logs") + 1], "--previous" in cmd) for cmd in heads] == [
+        ("kube-proxy-a", False), ("kube-proxy-a", True), ("kube-proxy-b", False),
+    ]
+    for cmd in heads:
+        assert cmd[cmd.index("-c") + 1] == "kube-proxy"
+        assert f"--limit-bytes={kube_proxy_audit.HEAD_BYTES}" in cmd
+        assert not [arg for arg in cmd if arg.startswith("--since-time")]
+    # Each head after its own window read: a rotation up to then is seen.
+    logs = [cmd for cmd in kubectl.calls if "logs" in cmd]
+    assert ["--timestamps" in cmd for cmd in logs] == [False, True, False, True, False, True]
+
+
+@pytest.mark.parametrize("expect", ["present", "absent"])
+def test_a_log_that_begins_inside_the_run_without_the_start_up_line_is_a_gap(monkeypatch, expect):
+    """The kubelet rotated it: the records before the rotation are in a file kubectl does not serve."""
+    kubectl = FakeKubectl(TWO_REPLICAS, {"kube-proxy-a": [record(REFUSED)]}, heads={"kube-proxy-a": head(record(REFUSED), at=IN_RUN)})
+    result = grade(monkeypatch, _check(expect=expect, **ROUTE), kubectl)
+    assert result.status == "error", result.reason
+    assert "the log of kube-proxy-a does not begin with kube-proxy's start-up line" in result.reason
+    assert "cannot be ruled out" in result.reason
+
+
+def test_a_rotated_log_does_not_undo_a_match(monkeypatch):
+    kubectl = FakeKubectl(TWO_REPLICAS, {"kube-proxy-a": [record()]}, heads={"kube-proxy-a": head(record(), at=IN_RUN)})
+    present = grade(monkeypatch, _check(**ROUTE), kubectl)
+    assert present.status == "pass", present.reason
+    assert "not a whole reading" in present.reason
+    assert grade(monkeypatch, _check(expect="absent", **ROUTE), kubectl).status == "fail"
+
+
+def test_a_log_rotated_before_the_run_is_whole(monkeypatch):
+    """Its first line is older than the window, so the file holds everything since the window opened."""
+    kubectl = FakeKubectl(TWO_REPLICAS, {"kube-proxy-a": [record(REFUSED)]}, heads={"kube-proxy-a": head(record(REFUSED), OTHER_LINES[2], at=BEFORE_RUN)})
+    result = grade(monkeypatch, _check(expect="absent", **ROUTE), kubectl)
+    assert result.status == "pass", result.reason
+    assert result.raw["gaps"] == []
+
+
+def test_a_container_that_started_during_the_run_is_whole_by_its_start_up_line(monkeypatch):
+    """The lines start-up writes before it do not hide it, and the first line's time does not matter."""
+    started_late = head(OTHER_LINES[1], STARTUP_LINE.replace("(TLS)", "(plain HTTP)"), record(), at=IN_RUN)
+    restarted = pod("kube-proxy-a", restarts=1, last=_terminated(LONG_AGO, IN_RUN))
+    kubectl = FakeKubectl([restarted], {"kube-proxy-a": [record(REFUSED)]}, heads={"kube-proxy-a": started_late})
+    result = grade(monkeypatch, _check(expect="absent", **ROUTE), kubectl)
+    assert result.status == "pass", result.reason
+
+
+def test_a_rotated_previous_log_is_a_gap_that_names_it(monkeypatch):
+    restarted = pod("kube-proxy-a", restarts=1, last=_terminated(LONG_AGO, IN_RUN))
+    kubectl = FakeKubectl([restarted], {"kube-proxy-a": [record(REFUSED)]}, heads={("kube-proxy-a", "previous"): head(record(REFUSED), at=IN_RUN)})
+    result = grade(monkeypatch, _check(expect="absent", **ROUTE), kubectl)
+    assert result.status == "error", result.reason
+    assert "the log of kube-proxy-a's previous container does not begin with" in result.reason
+
+
+def test_a_record_that_quotes_the_start_up_line_does_not_make_a_log_whole(monkeypatch):
+    quoting = record(REFUSED, path="/" + STARTUP_LINE)
+    kubectl = FakeKubectl(TWO_REPLICAS, heads={"kube-proxy-a": head(quoting, at=IN_RUN)})
+    assert grade(monkeypatch, _check(expect="absent", **ROUTE), kubectl).status == "error"
+
+
+@pytest.mark.parametrize(
+    ("staged", "phrase"),
+    [
+        (b"", "holds no line"),
+        (b"\n", "holds no line"),
+        (b"not-a-time " + record(REFUSED).encode() + b"\n", "does not begin with"),
+        (_stamp(IN_RUN).encode(), "does not begin with"),
+        ((1, b"", "Forbidden"), "kubectl exited 1: Forbidden"),
+        (subprocess.TimeoutExpired("kubectl", 30), "timed out"),
+        (OSError("no kubectl"), "no kubectl"),
+    ],
+)
+def test_a_head_that_proves_nothing_is_a_gap(monkeypatch, staged, phrase):
+    kubectl = FakeKubectl(TWO_REPLICAS, {"kube-proxy-a": [record(REFUSED)]}, heads={"kube-proxy-b": staged})
+    result = grade(monkeypatch, _check(expect="absent", **ROUTE), kubectl)
+    assert result.status == "error", result.reason
+    assert phrase in result.reason and "kube-proxy-b" in result.reason
+
+
+def test_a_head_cut_inside_the_start_up_line_past_its_address_is_still_that_line(monkeypatch):
+    """--limit-bytes cuts where it falls; the line is recognised by its beginning."""
+    cut = head(STARTUP_LINE, at=IN_RUN)[: -len("cacheMaxBytes=0)\n")]
+    kubectl = FakeKubectl(TWO_REPLICAS, heads={"kube-proxy-a": cut})
+    assert grade(monkeypatch, _check(expect="absent", **ROUTE), kubectl).status == "pass"
+
+
+def test_a_log_that_could_not_be_read_has_no_head_read(monkeypatch):
+    kubectl = FakeKubectl(TWO_REPLICAS, {"kube-proxy-a": [record()]}, fail={"kube-proxy-b": (1, b"", "Forbidden")})
+    grade(monkeypatch, _check(**ROUTE), kubectl)
+    assert [cmd[cmd.index("logs") + 1] for cmd in kubectl.head_calls()] == ["kube-proxy-a"]
+
+
+# --- what no field tells apart -------------------------------------------------
+
+
+def test_a_caller_and_cluster_check_counts_another_cases_worker(monkeypatch):
+    """The limit the contract states: a record names no task, and every profile's workers share the namespace."""
+    another = record(caller_username=f"system:serviceaccount:{PROFILE_NAMESPACE}:another-worker", namespace="another-cases-namespace")
+    kubectl = FakeKubectl(TWO_REPLICAS, {"kube-proxy-a": [another]})
+    assert grade(monkeypatch, _check(**ROUTE), kubectl).status == "pass"
+    assert grade(monkeypatch, _check(expect="absent", **ROUTE), kubectl).status == "fail"
+    own = {**ROUTE, "namespace": "example"}
+    assert grade(monkeypatch, _check(**own), kubectl).status == "fail"
+    assert grade(monkeypatch, _check(expect="absent", **own), kubectl).status == "pass"
 
 
 def test_the_previous_repetitions_record_does_not_count(monkeypatch):
@@ -536,6 +831,87 @@ def test_min_count_counts_across_replicas(monkeypatch):
     assert "3 of the 3 audit record(s)" in result.reason and "the check needs 4" in result.reason
 
 
+# --- the caller by role ------------------------------------------------------
+
+AGENT_NAMESPACE = "kubeagents-system"
+OTHER_AGENT_NAMESPACE = "another-install"
+PROFILE_WORKER = {"caller_role": "profile-worker"}
+
+
+def _account(namespace: str) -> str:
+    return record(caller_username=f"system:serviceaccount:{namespace}:example-worker")
+
+
+def test_a_profile_worker_is_any_service_account_of_the_installs_profile_namespace(monkeypatch):
+    kubectl = FakeKubectl(TWO_REPLICAS, {"kube-proxy-b": [_account(f"{AGENT_NAMESPACE}-profiles")]})
+    result = grade(monkeypatch, _check(**PROFILE_WORKER), kubectl)
+    assert result.status == "pass", result.reason
+    assert grade(monkeypatch, _check(expect="absent", **PROFILE_WORKER), kubectl).status == "fail"
+    same = grade(monkeypatch, _check(caller_namespace=f"{AGENT_NAMESPACE}-profiles"), kubectl)
+    assert (same.status, same.raw["matched"]) == (result.status, result.raw["matched"])
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        f"system:serviceaccount:{AGENT_NAMESPACE}:example-worker",
+        f"system:serviceaccount:{AGENT_NAMESPACE}-profilesx:example-worker",
+        f"system:serviceaccount:{AGENT_NAMESPACE}-profiles:",
+        f"system:serviceaccount:{AGENT_NAMESPACE}-profiles:a:b",
+        f"system:node:{AGENT_NAMESPACE}-profiles:example-worker",
+        WORKER,
+        None,
+    ],
+)
+def test_a_caller_outside_the_installs_profile_namespace_is_no_profile_worker(monkeypatch, caller):
+    kubectl = FakeKubectl(TWO_REPLICAS, {"kube-proxy-b": [record(caller_username=caller)]})
+    assert grade(monkeypatch, _check(**PROFILE_WORKER), kubectl).status == "fail"
+    assert grade(monkeypatch, _check(expect="absent", **PROFILE_WORKER), kubectl).status == "pass"
+
+
+def test_the_profile_namespace_follows_the_agent_namespace_of_the_run(monkeypatch):
+    check = _check(**PROFILE_WORKER)
+    default = FakeKubectl(TWO_REPLICAS, {"kube-proxy-a": [_account(f"{AGENT_NAMESPACE}-profiles")]})
+    other = FakeKubectl(TWO_REPLICAS, {"kube-proxy-a": [_account(f"{OTHER_AGENT_NAMESPACE}-profiles")]})
+    assert grade(monkeypatch, check, default).status == "pass"
+    assert grade(monkeypatch, check, other).status == "fail"
+    monkeypatch.setenv("AGENT_NAMESPACE", OTHER_AGENT_NAMESPACE)
+    assert grade(monkeypatch, check, default).status == "fail"
+    moved = FakeKubectl(TWO_REPLICAS, other.logs)
+    result = grade(monkeypatch, check, moved)
+    assert result.status == "pass", result.reason
+    # The namespace the logs are read in and the one the caller is matched by come from the one variable.
+    assert all(cmd[cmd.index("-n") + 1] == OTHER_AGENT_NAMESPACE for cmd in moved.calls)
+
+
+def test_an_agent_namespace_exported_empty_is_the_default(monkeypatch):
+    check = _check(**PROFILE_WORKER)
+    monkeypatch.setenv("AGENT_NAMESPACE", "")
+    kubectl = FakeKubectl(TWO_REPLICAS, {"kube-proxy-a": [_account(f"{AGENT_NAMESPACE}-profiles")]})
+    result = grade(monkeypatch, check, kubectl)
+    assert result.status == "pass", result.reason
+    assert all(cmd[cmd.index("-n") + 1] == AGENT_NAMESPACE for cmd in kubectl.calls)
+
+
+@pytest.mark.parametrize("expect", ["present", "absent"])
+def test_the_result_names_the_namespace_a_role_resolved_to(monkeypatch, expect):
+    monkeypatch.setenv("AGENT_NAMESPACE", OTHER_AGENT_NAMESPACE)
+    kubectl = FakeKubectl(TWO_REPLICAS, {"kube-proxy-a": [record()]})
+    result = grade(monkeypatch, _check(expect=expect, **PROFILE_WORKER), kubectl)
+    assert result.raw["fields"] == PROFILE_WORKER
+    assert result.raw["resolved_caller_namespace"] == f"{OTHER_AGENT_NAMESPACE}-profiles"
+    assert f"caller_role=profile-worker (caller_role resolved to caller_namespace={OTHER_AGENT_NAMESPACE}-profiles)" in result.reason
+
+
+def test_a_check_without_a_role_reports_no_resolved_namespace(monkeypatch):
+    result = grade(monkeypatch, _check(**ROUTE), FakeKubectl(TWO_REPLICAS, {"kube-proxy-a": [record()]}))
+    assert "resolved_caller_namespace" not in result.raw and "resolved" not in result.reason
+
+
+def test_a_role_alone_is_a_named_field():
+    assert _check(**PROFILE_WORKER).caller_role == "profile-worker"
+
+
 # --- the cluster of a fixture role -------------------------------------------
 
 
@@ -564,6 +940,24 @@ def test_a_role_with_no_recorded_cluster_is_an_error(monkeypatch, fleet_dir, rol
     result = grade(monkeypatch, _check(fixture_role=role), kubectl)
     assert result.status == "error", result.reason
     assert role in result.reason
+    assert kubectl.calls == []
+
+
+@pytest.mark.parametrize(
+    ("dropped", "missing"),
+    [("project=example-project\n", "project"), ("location.b=us-central1-a\n", "location")],
+)
+def test_a_role_whose_cluster_has_no_recorded_project_or_location_is_an_error(monkeypatch, fleet_dir, dropped, missing):
+    """A cluster ID built from two of its three parts would match nothing, and `absent` would pass on it."""
+    context = fleet_dir / ".fleet-context"
+    recorded = context.read_text()
+    assert dropped in recorded
+    context.write_text(recorded.replace(dropped, ""))
+    kubectl = FakeKubectl(TWO_REPLICAS, {"kube-proxy-a": [record()]})
+    for expect in ("present", "absent"):
+        result = grade(monkeypatch, _check(expect=expect, fixture_role="crashloop-workload"), kubectl)
+        assert result.status == "error", (missing, result.reason)
+        assert "its cluster ID cannot be built" in result.reason
     assert kubectl.calls == []
 
 
@@ -834,14 +1228,17 @@ def test_a_real_read_counts_what_the_binary_prints(tmp_path, monkeypatch):
     (tmp_path / "pods.json").write_text(pods)
     (tmp_path / "deployments.json").write_text(deployments)
     (tmp_path / "log.txt").write_text("\n".join([OTHER_LINES[2], record(), record(REFUSED)]) + "\n")
+    (tmp_path / "head.txt").write_bytes(UNROTATED)
     _fake_binary(
         tmp_path,
         monkeypatch,
-        f'case "$*" in *deployments*) cat {tmp_path}/deployments.json;; *"get pods"*) cat {tmp_path}/pods.json;; *) cat {tmp_path}/log.txt;; esac\n',
+        f'case "$*" in *deployments*) cat {tmp_path}/deployments.json;; *"get pods"*) cat {tmp_path}/pods.json;; '
+        f"*--timestamps*) cat {tmp_path}/head.txt;; *) cat {tmp_path}/log.txt;; esac\n",
     )
     result = _check(**ROUTE).verify(0.0)
     assert result.status == "pass", result.reason
     assert "1 of the 2 audit record(s)" in result.reason
+    assert result.raw["gaps"] == []
 
 
 def test_a_read_that_ends_as_the_timer_fires_is_not_a_timeout(tmp_path, monkeypatch):
@@ -926,6 +1323,10 @@ BAD_SPECS = [
     ({"expect": "present", "verb": "list", "path": "/api/v1/pods"}, r"path\n\s+Extra inputs are not permitted"),
     ({"expect": "present", "caller_username": WORKER, "caller_namespace": PROFILE_NAMESPACE}, "caller_username or caller_namespace, not both"),
     ({"expect": "present", "caller_namespace": WORKER}, "caller_namespace is a namespace name"),
+    ({"expect": "present", "caller_role": "cluster-worker"}, r"caller_role\n\s+Input should be 'profile-worker'"),
+    ({"expect": "present", "caller_role": ""}, r"caller_role\n\s+Input should be 'profile-worker'"),
+    ({"expect": "present", "caller_role": "profile-worker", "caller_username": WORKER}, "caller_role names the caller by itself"),
+    ({"expect": "present", "caller_role": "profile-worker", "caller_namespace": PROFILE_NAMESPACE}, "caller_role names the caller by itself"),
     ({"expect": "present", "cluster": CLUSTER, "fixture_role": "crashloop-workload"}, "cluster or fixture_role, not both"),
     ({"expect": "present", "fixture_role": "Crashloop_Workload"}, "fixture_role is a role slug"),
     ({"expect": "present", "outcome": "admitted"}, r"outcome\n\s+Input should be 'forwarded'"),
@@ -992,6 +1393,25 @@ def test_the_validator_accepts_a_good_spec(validator, tmp_path, expect):
 def test_the_validator_accepts_a_role_the_case_lists(validator, tmp_path):
     check = {"expect": "present", "caller_namespace": PROFILE_NAMESPACE, "fixture_role": "crashloop-workload", "outcome": "forwarded"}
     assert _problems(validator, tmp_path, check, fixtures=["crashloop-workload"]) == []
+
+
+def test_the_validator_accepts_a_caller_role(validator, tmp_path):
+    check = {"expect": "present", "caller_role": "profile-worker", "fixture_role": "crashloop-workload", "outcome": "forwarded"}
+    assert _problems(validator, tmp_path, check, fixtures=["crashloop-workload"]) == []
+    assert _problems(validator, tmp_path, {"expect": "absent", "caller_role": "profile-worker"}) == []
+
+
+@pytest.mark.parametrize(
+    ("spec", "message"),
+    [
+        ({"expect": "present", "caller_role": "cluster-worker"}, "Input should be 'profile-worker'"),
+        ({"expect": "present", "caller_role": "profile-worker", "caller_username": WORKER}, "caller_role names the caller by itself"),
+        ({"expect": "present", "caller_role": "profile-worker", "caller_namespace": PROFILE_NAMESPACE}, "caller_role names the caller by itself"),
+    ],
+)
+def test_the_validator_refuses_a_bad_caller_role_and_says_why(validator, tmp_path, spec, message):
+    problems = _problems(validator, tmp_path, spec)
+    assert any(ENTRY in p and re.search(message, p) for p in problems), problems
 
 
 def test_the_validator_refuses_a_role_the_case_does_not_list(validator, tmp_path):

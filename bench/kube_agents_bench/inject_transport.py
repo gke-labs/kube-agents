@@ -73,6 +73,7 @@ __all__ = [
     "EVENT_ENTRY_POST",
     "EVENT_ENTRY_STATUS",
     "EVENT_ENTRY_TASK",
+    "ROUTE_ENTRY",
     "GRACE_MARGIN_SECONDS",
     "INFRASTRUCTURE_REASONS",
     "INTENTS",
@@ -194,6 +195,16 @@ ENTRY_POST = "post"
 ENTRY_EDIT = "edit"
 ENTRY_TASK = "task"
 ENTRY_TERMINAL = "terminal"
+# The chat message a post was laid out with (kube-agents.chat/v1), recorded by
+# the door just ahead of the text posts it falls back to, with that text whole
+# (``gateway/inject.go``, InjectEntryChat). Not a message: kept apart
+# (`Fold.chats`) and never read into the deliverable.
+ENTRY_CHAT = "chat"
+ENTRY_CHAT_FIELD = "chat"
+# On a chat entry that lays out a chain's final answer: the chain root's task
+# id, the task the caller submitted (InjectEntry.AnswerTo). A question, a
+# notice or an earlier turn's answer carries none.
+ENTRY_ANSWER_TO_FIELD = "answerTo"
 # A post or edit the door marks `report`: a relayed report (a kanban card's,
 # delivered over the inject notify route), not the turn's reply. It is kept
 # apart (`Fold.reports`) and never read into the deliverable, so a card report
@@ -292,6 +303,13 @@ PROBE_CHILD_ADDRESSEES_KEY = "childAddressees"
 PROBE_ROUTE_KEY = "route"
 PROBE_SESSION_POD_KEY = "sessionPod"
 ROUTE_PLATFORM = "platform"
+ROUTE_SESSION = "session"
+#: The trajectory entry the harness writes for a turn whose door reported its
+#: front door: ``args.route`` is what the door said. devops-bench keeps no
+#: metadata block, so this is how the scorer learns the route a record ran on,
+#: for a case that declares ``requires_route`` (``cases.REQUIRES_ROUTE_KEY``,
+#: #7741). A door that reports no route writes none.
+ROUTE_ENTRY = "harness_door_route"
 # How many child tasks the chain minted, every delegation counted, so two to
 # platform read 2 where ``childAddressees`` names platform once. Sent on every
 # read like the addressees: ``0`` when nothing was delegated, ``null`` for a
@@ -907,6 +925,10 @@ class Fold:
     posts: list[dict[str, Any]] = field(default_factory=list)
     # Relayed reports (ENTRY_REPORT_FIELD), in arrival order: never the reply.
     reports: list[dict[str, Any]] = field(default_factory=list)
+    # Chat entries (ENTRY_CHAT), in arrival order: each the chat message a
+    # post was laid out with, its text fallback, and whether it fell in this
+    # task's window. Never the reply; ``answer_chat`` picks the answer's.
+    chats: list[dict[str, Any]] = field(default_factory=list)
     edited: set[str] = field(default_factory=set)
     # The lifecycle and conversation entries, in the order they were folded.
     # :attr:`trajectory` is these plus the activity block.
@@ -1178,6 +1200,36 @@ class Fold:
         return "".join(post["text"] for post in self.window_posts if post["messageId"] not in self.edited)
 
     @property
+    def answer_chat(self) -> dict[str, Any] | None:
+        """The chat message the answer was laid out with: ``{}`` for none,
+        ``None`` when the transcript cannot say.
+
+        The door records a chat entry just ahead of the text posts it falls
+        back to (ENTRY_CHAT), and tags the one that lays out a chain's final
+        answer with the chain root's task id, the task this fold reads
+        (ENTRY_ANSWER_TO_FIELD). The answer's chat message is the last entry
+        tagged with this task. A question, a notice or an earlier turn's
+        answer carries no tag, so an answer posted as text alone reads as
+        ``{}`` even when the window holds other laid-out messages.
+
+        ``{}`` too when the relay delivered nothing and the stream's result
+        was adopted, since no layout was drawn; ``None`` when the answer's
+        posts were rebuilt by the door after a restart (``recovered``), which
+        keeps no chat entry, so the check says it cannot tell rather than
+        fail. A door older than the tag records none, and reads as an answer
+        laid out with none.
+        """
+        if self.stream_result:
+            return {}
+        posts = [p for p in self.window_posts if p["messageId"] not in self.edited]
+        if any(p.get("recovered") for p in posts):
+            return None
+        for chat in reversed(self.chats):
+            if chat["answerTo"] and chat["answerTo"] == self.task_id:
+                return dict(chat["chat"])
+        return {}
+
+    @property
     def window_posts(self) -> list[dict[str, Any]]:
         """The messages this task posted: its window when its marker appeared,
         every post otherwise. A post a later edit rewrote (the status
@@ -1305,9 +1357,17 @@ class Fold:
             })
             self._record(EVENT_ENTRY_POST if kind == ENTRY_POST else EVENT_ENTRY_EDIT,
                          {"messageId": entry_message_id, ENTRY_REPORT_FIELD: True}, text)
+        elif kind == ENTRY_CHAT:
+            chat = entry.get(ENTRY_CHAT_FIELD)
+            if not isinstance(chat, dict):
+                self.malformed += 1
+                return
+            self.chats.append({"text": text, "chat": chat, "inWindow": self.in_window, "seq": entry["seq"],
+                               "answerTo": str(entry.get(ENTRY_ANSWER_TO_FIELD) or "")})
         elif kind == ENTRY_POST:
             self.posts.append(
-                {"messageId": entry_message_id, "text": text, "inWindow": self.in_window}
+                {"messageId": entry_message_id, "text": text, "inWindow": self.in_window,
+                 "seq": entry["seq"], "recovered": entry.get("recovered") is True}
             )
             self._record(EVENT_ENTRY_POST, {"messageId": entry_message_id}, text)
         elif kind == ENTRY_EDIT:

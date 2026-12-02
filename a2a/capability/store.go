@@ -119,16 +119,28 @@ func (m *Minter) Write(ctx context.Context, key string, e Entry) (Ref, error) {
 // the principal's name in the same breath, which is what makes the delegate
 // predictable before the credential exists.
 //
-// The entry is NOT derived from the requester. An earlier version of this
-// comment said it was ("from the requester's own authority"), and that sentence
-// described a product this one is not: mintCapability (a2a/gateway/authority.go)
-// fills Tier and Scope from g.cfg, which is install-wide configuration, and
-// varies only Delegate — by route, not by who asked. The requester appears in
-// the envelope's `authority` block, which is attribution and is advisory; it
-// reaches no check. Nothing in this tree intersects a capability with a
-// per-requester ceiling, because no per-requester ceiling exists to intersect
-// with, and a reader who takes this comment at its word will believe the
-// opposite. The bound an executor is held to is its install's shared one.
+// A plain root's bounds are NOT derived from the requester. An earlier version
+// of this comment said they were ("from the requester's own authority"), and
+// that described a product this one is not: mintCapability
+// (a2a/gateway/authority.go) fills Tier and Scope from g.cfg, which is
+// install-wide configuration, and varies only Delegate, by route, not by who
+// asked. A profile task's root (mintTaskCapability, a2a/gateway/profiles.go)
+// takes its route's tier, profile and scope. For a person's turn, or a
+// session's delegation, the tier is the one the turn's authors share
+// (tierFor, a2a/gateway/tier_membership.go), refused among other cases if
+// they differ or if it doesn't fit under the install's AuthorityTier. A
+// profile task's child takes its parent's (read under an unattended parent).
+// The scope is the install namespace, or the task's target cluster when the
+// task names one. A schedule's task is minted by mintTriggerGrant
+// (a2a/gateway/trigger_ingress.go) at the unattended tier, on the same
+// route scope, and names no run claims.
+// With the gateway's default-off A2A_MINT_RUN_CLAIMS set, a person's profile
+// root may also name its requester and, on the turn's own root, the
+// interactive mark (Requester and Interactive, from runClaimsFor). On
+// profile.run the verifier requires the submission's run claims to equal the
+// grant's, or to be absent altogether against a grant binding no scheduled
+// run, in which case the task runs without them (PermitsProfile's
+// downgrade). That is an identity check, not a bound.
 func (m *Minter) Mint(ctx context.Context, requestID string, e Entry) (Ref, error) {
 	key, err := RootKey(requestID)
 	if err != nil {

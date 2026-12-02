@@ -180,3 +180,105 @@ func TestMintRefusesBadRunClaims(t *testing.T) {
 		}
 	}
 }
+
+// claimsOnlyClaims is a claims-only credential (#5624, ClaimsOnly): no
+// target, a requester, interactive, and nothing else.
+func claimsOnlyClaims(now time.Time) Claims {
+	c := proxyClaims(now)
+	c.Target, c.Requester, c.Interactive = nil, &testRequester, true
+	return c
+}
+
+// handMintClaims signs c's nats block by hand, bypassing Mint's checks, so
+// Verify's own refusal of a shape Mint will not make is tested too.
+func handMintClaims(t *testing.T, kp nkeys.KeyPair, now time.Time, c Claims) string {
+	t.Helper()
+	return handMint(t, kp, now, func(gc *jwt.GenericClaims) {
+		gc.Audience = string(c.Audience)
+		gc.Data["tier"] = c.Tier
+		if c.Target != nil {
+			gc.Data["target"] = *c.Target
+		}
+		if len(c.Permits) > 0 {
+			gc.Data["permits"] = c.Permits
+		}
+		if c.Trigger != nil {
+			gc.Data["trigger"] = *c.Trigger
+		}
+		if c.Requester != nil {
+			gc.Data["requester"] = *c.Requester
+		}
+		if c.Interactive {
+			gc.Data["interactive"] = true
+		}
+		if c.ScheduledRun != nil {
+			gc.Data["scheduled_run"] = *c.ScheduledRun
+		}
+	})
+}
+
+// A claims-only credential (#5624): a person's own turn's run claims on a
+// proxy credential that names no target. Mint and Verify both take it, at
+// any tier but ReportTier, and it is never a report credential. Every
+// other targetless shape that carries run claims is refused at both.
+func TestAClaimsOnlyCredential(t *testing.T) {
+	kp, pub := signingKey(t)
+	now := time.Now()
+	for _, tier := range []string{"read", "nightly"} {
+		c := claimsOnlyClaims(now)
+		c.Tier = tier
+		got, err := Verify(mint(t, kp, c), []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew)
+		if err != nil {
+			t.Fatalf("tier %s: a claims-only credential was refused: %v", tier, err)
+		}
+		if got.Target != nil || got.Requester == nil || *got.Requester != testRequester || !got.Interactive {
+			t.Errorf("tier %s: claims %+v", tier, got)
+		}
+		if !got.ClaimsOnly() || got.ReportOnly() {
+			t.Errorf("tier %s: ClaimsOnly %v, ReportOnly %v; want true, false", tier, got.ClaimsOnly(), got.ReportOnly())
+		}
+		if _, err := Verify(handMintClaims(t, kp, now, c), []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew); err != nil {
+			t.Errorf("tier %s: Verify refused a hand-signed claims-only credential: %v", tier, err)
+		}
+	}
+	// A credential with a target is never claims-only, run claims or not.
+	withTarget := proxyClaims(now)
+	withTarget.Requester, withTarget.Interactive = &testRequester, true
+	if withTarget.ClaimsOnly() || withTarget.ReportOnly() {
+		t.Error("a credential with a target reads as claims-only or report-only")
+	}
+
+	builtin := Trigger{Name: "schedule/compliance-audit", Origin: "builtin", Stream: "compliance-audit"}
+	for name, edit := range map[string]func(*Claims){
+		"a requester and no interactive":  func(c *Claims) { c.Interactive = false },
+		"interactive and no requester":    func(c *Claims) { c.Requester = nil },
+		"a permit":                        func(c *Claims) { c.Permits = []Permit{PermitVCSProposalCreate} },
+		"a trigger":                       func(c *Claims) { c.Trigger = &builtin },
+		"a scheduled run":                 func(c *Claims) { c.ScheduledRun = &testScheduledRun },
+		"the report tier":                 func(c *Claims) { c.Tier = ReportTier },
+		"the report tier and a trigger":   func(c *Claims) { c.Tier, c.Trigger = ReportTier, &builtin },
+		"a scheduled run and a requester": func(c *Claims) { c.Interactive, c.ScheduledRun = false, &testScheduledRun },
+	} {
+		c := claimsOnlyClaims(now)
+		edit(&c)
+		if c.ClaimsOnly() {
+			t.Errorf("%s: reads as claims-only", name)
+		}
+		if _, err := Mint(kp, c); err == nil {
+			t.Errorf("%s: Mint made it", name)
+		}
+		if _, err := Verify(handMintClaims(t, kp, now, c), []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew); err == nil {
+			t.Errorf("%s: Verify accepted it", name)
+		}
+	}
+	// On the nats audience there is no claims-only shape: run claims are
+	// the proxy's alone.
+	c := claimsOnlyClaims(now)
+	c.Audience = AudienceNATS
+	if c.ClaimsOnly() {
+		t.Error("a nats credential reads as claims-only")
+	}
+	if _, err := Mint(kp, c); err == nil {
+		t.Error("Mint made a nats credential carrying run claims")
+	}
+}

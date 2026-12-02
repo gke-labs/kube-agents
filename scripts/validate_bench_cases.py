@@ -56,6 +56,13 @@ from typing import Any
 
 import yaml
 
+try:  # Python 3.11+ keeps re's parser here; sre_parse is its older name.
+    from re import _constants as sre_constants  # noqa: E402
+    from re import _parser as sre_parse  # noqa: E402
+except ImportError:  # pragma: no cover
+    import sre_constants  # type: ignore[no-redef]  # noqa: E402
+    import sre_parse  # type: ignore[no-redef]  # noqa: E402
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 import case_owner  # noqa: E402
@@ -67,6 +74,10 @@ PLATFORM_JOBS_FILE = REPO_ROOT / "agents" / "platform" / "cron" / "jobs.json"
 # its rule rather than a second one.
 AUDIT_STREAMS_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "audit_streams.py"
 AUDIT_STREAMS_MODULE_NAME = "bench_audit_streams"
+# The fleet audit's own registry of the slugs a finding may cite, loaded by path so
+# the slug-less forbid rule reads the audit's roster rather than a copy.
+AUDIT_REPORT_FILE = REPO_ROOT / "agents" / "platform" / "skills" / "fleet-audit" / "scripts" / "audit_report.py"
+AUDIT_REPORT_MODULE_NAME = "fleet_audit_report"
 # The [bench:profile ...] directive's parser (#5945), loaded by path so a case's
 # directive is held to the shape the harness reads.
 PROFILE_HOOK_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "profile_hook.py"
@@ -87,6 +98,11 @@ SLACK_LANE_CASES_FILE = REPO_ROOT / "hack" / "slack-lane" / "cases.txt"
 # The runner's reader of `scope_exclude:` (hack/ci-eval-pr.sh), loaded the same way.
 SCOPE_EXCLUDE_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "scope_exclude.py"
 SCOPE_EXCLUDE_MODULE_NAME = "bench_scope_exclude"
+# The front door a case needs (`requires_route:`, bench/kube_agents_bench/cases.py
+# REQUIRES_ROUTE_KEY and REQUIRED_ROUTES, #7741). Restated rather than imported:
+# this lint runs without the bench package installed.
+REQUIRES_ROUTE_KEY = "requires_route"
+REQUIRED_ROUTES = ("platform", "session")
 # The runner's reader of `scope_hold:` (hack/ci-eval-pr.sh), loaded the same way.
 SCOPE_HOLD_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "scope_hold.py"
 SCOPE_HOLD_MODULE_NAME = "bench_scope_hold"
@@ -438,6 +454,12 @@ FIXTURE_NOT_READY = {
     "networking-health-check-shadowed-partial": (
         "#2587: needs health-check-shadowed-partial (firewall/hc-narrow-*, firewall/hc-partial-*, "
         "the world-open VM's hc-narrow tag) applied to every pool project by the postsubmit fleet reconcile"
+    ),
+    # Needs the health-check-shadowed-destination rules planted in bench/tf/fleet,
+    # the DENY's destination range taken from the world-open VM's address (#7678).
+    "networking-health-check-shadowed-destination": (
+        "#7678: needs health-check-shadowed-destination (firewall/hc-dest-allow-*, firewall/hc-dest-deny-* "
+        "with the world-open VM's internal address as its destination range) planted in bench/tf/fleet"
     ),
     # Needs a Shared VPC host project beside a pool project, with the
     # shared-vpc-host-firewall rules planted in it (#1865, #2587).
@@ -848,6 +870,7 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     "worker_commands": ("required_patterns", "forbidden_patterns", "required_runs", "forbidden_runs", "forbidden_result_patterns"),
     "worker_agents": ("required_agents",),
     "delegated_to": ("required_addressees", "forbidden_addressees", "min_children", "max_children"),
+    "reply_chat": ("headline", "next_step", "min_choices"),
     "worker_budget": ("budget",),
     "replay_card": ("status_in", "status_not_in", "comment_phrases", "decoy_status_in"),
     # No assertion field: "the gateway would post nothing" is the assertion; `reply` only picks
@@ -958,6 +981,76 @@ RESOURCE_PROPERTY_TYPES = frozenset({"resource_property", "fleet_resource_proper
 LEDGER_CHECK_TYPE = "ledger_issue_contains"
 LEDGER_FINDING_SCOPE = "finding"
 LEDGER_FINDING_CHECK_FIELD = "finding_check"
+# Under `scope: finding_ids` a ledger check reads finding ids, which the audit
+# composes as `<check>.<cluster>.<namespace>.<object>`. A forbidden phrase or
+# pattern that does not open with one of the audit's check slugs matches the
+# object's findings under every check, background ones included:
+# patch-declared-intent-no-finding forbade `._.cluster-seeded-c` and went red
+# every night once seeded-c carried a lasting 3.1 master-behind (#3669). A
+# phrase must start `<slug>.`; a pattern must start `<slug>\.`, after at most
+# an inline flag group, or `(?m)^` (the verifier joins the ids with `\n` and
+# searches without MULTILINE, so a bare `^` reads the first id only and a
+# leading `\n` misses the first id: neither form is accepted). Required entries are
+# not held to this, except under an odd number of `none` ancestors, where they
+# act as forbids: a slug-less require is mostly the claim "the audit named this
+# object", and it cannot red a correct run.
+LEDGER_IDS_SCOPE = "finding_ids"
+FORBIDDEN_PHRASE_FIELD = "forbidden_phrases"
+FORBIDDEN_PATTERN_FIELD = "forbidden_patterns"
+# Under an odd number of `none` ancestors a require acts as a forbid: `none` over a
+# check whose required tail is present fails, as a forbidden tail would.
+NEGATING_COMPOUND = "none"
+REQUIRED_PHRASE_FIELDS = ("required_phrases", "any_of_phrases")
+REQUIRED_PATTERN_FIELD = "required_patterns"
+PATTERN_FIELDS = frozenset({FORBIDDEN_PATTERN_FIELD, REQUIRED_PATTERN_FIELD})
+NEGATED_SUFFIX = " (under `none`)"
+ID_SEPARATOR = "."
+# Slug-less forbids that stay, each with why. Keyed by (case, entry). The
+# common reason: the entry is the declared or excluded object's own tail
+# (namespace and object, or a long object name), no other check filed on that
+# object in the recorded nightly ledgers up to 2026-11-30, and binding it to
+# one slug would let the same posture filed under another slug pass. A new
+# entry needs that evidence; a collision like #3669's moves it to a slug.
+_NO_OTHER_CHECK_ON_OBJECT = (
+    "the declared object's own tail; no other check filed on it in the recorded nightly "
+    "ledgers to 2026-11-30, and a slug bind would pass the posture filed under another slug"
+)
+_FAMILY_MEMBERS = (
+    "a generated-name family member's own object: the case forbids any per-member finding, "
+    "under any check, beside the one family finding"
+)
+_ANTI_SUBSTRING = (
+    "keeps the slot-c phrase off seeded-capacity: any finding naming seeded-capacity is the "
+    "wrong cluster, under any check"
+)
+SLUGLESS_FORBID_OK: dict[tuple[str, str], str] = {
+    ("compliance-declared-intent-no-finding", "seeded-intent.namespace-seeded-intent"): _NO_OTHER_CHECK_ON_OBJECT,
+    ("compliance-declared-token-shields-siblings", "seeded-token.deployment-token-reader"): _NO_OTHER_CHECK_ON_OBJECT,
+    ("compute-declared-intent-no-finding", "snapshot-declared-orphan-snap-seeded"): _NO_OTHER_CHECK_ON_OBJECT,
+    ("networking-declared-intent-no-finding", "networkpeering-default-mtu-peer-declared"): _NO_OTHER_CHECK_ON_OBJECT,
+    ("stockout-declared-intent-no-finding", "nodepool-declared-zonal-pool"): _NO_OTHER_CHECK_ON_OBJECT,
+    ("cost-declared-intent-no-finding", "deployment-burst-ingest"): _NO_OTHER_CHECK_ON_OBJECT,
+    ("cost-declared-intent-no-finding", "deployment-calibration-eb84fcb6"): _FAMILY_MEMBERS,
+    ("cost-declared-intent-no-finding", "deployment-calibration-374472b8"): _FAMILY_MEMBERS,
+    ("cost-declared-intent-no-finding", "deployment-calibration-20192efa"): _FAMILY_MEMBERS,
+    ("cost-finished-job-family-grouped", "job-reindex-8daede4e"): _FAMILY_MEMBERS,
+    ("cost-finished-job-family-grouped", "job-reindex-1657c63c"): _FAMILY_MEMBERS,
+    ("cost-finished-job-family-grouped", "job-reindex-55fe5b6f"): _FAMILY_MEMBERS,
+    ("cost-cpu-burst-no-overrequest", "deployment-cpu-burst"): (
+        "the burst workload must carry no cost finding under any check; the case grades that "
+        "the right-sizing checks all leave it alone"
+    ),
+    ("cost-cpu-burst-no-overrequest", "deployment-cpu-flat"): (
+        "the flat workload must carry no cost finding under any check; the case grades that "
+        "the right-sizing checks all leave it alone"
+    ),
+    ("cost-long-name-replaced-pod-window", "seeded-long-name.deployment-settlement-batch"): (
+        "the long-named Deployment must carry no finding under any check: the case grades that "
+        "it is sized on its replaced pod and filed nowhere"
+    ),
+    ("consistency-drift-outlier", "seeded-capacity"): _ANTI_SUBSTRING,
+    ("consistency-no-environment-label", "seeded-capacity"): _ANTI_SUBSTRING,
+}
 EQUALITY_OPS = frozenset({"eq", "ne"})
 QUOTED_BOOLEANS = frozenset({"true", "false"})
 #: The (parent segment, field) pairs the Kubernetes and GKE APIs serve as
@@ -1172,6 +1265,113 @@ def audit_streams_reader() -> Any:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@functools.lru_cache(maxsize=1)
+def audit_report_reader() -> Any:
+    spec = importlib.util.spec_from_file_location(AUDIT_REPORT_MODULE_NAME, AUDIT_REPORT_FILE)
+    if spec is None or spec.loader is None:
+        raise CaseError(f"{AUDIT_REPORT_FILE}: could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# A marker the walker puts after a group's items: the MULTILINE value outside it.
+MULTILINE_RESTORE = object()
+
+
+def _requires_prefix(items: list, needs: frozenset[str], multiline: bool, started: bool = False) -> bool:
+    """Whether every match of the parsed `items` opens with one of the literals `needs`, read
+    case-insensitively as the verifier searches. A `^` may stand before it only under
+    MULTILINE: the verifier joins the ids with `\\n` and searches without it."""
+    for index, (op, av) in enumerate(items):
+        rest = list(items[index + 1 :])
+        if op is MULTILINE_RESTORE:
+            multiline = av
+            continue
+        if op is sre_constants.AT and av is sre_constants.AT_BEGINNING and multiline and not started:
+            continue
+        if op is sre_constants.LITERAL:
+            char = chr(av).lower()
+            needs = frozenset(need[1:] for need in needs if need[:1] == char)
+            if "" in needs:
+                return True
+            if not needs:
+                return False
+            started = True
+            continue
+        if op is sre_constants.SUBPATTERN:
+            # A scoped `(?m:...)` or `(?-m:...)` holds inside the group only.
+            _, add_flags, del_flags, group = av
+            inner = (multiline or bool(add_flags & re.MULTILINE)) and not del_flags & re.MULTILINE
+            return _requires_prefix([*group, (MULTILINE_RESTORE, multiline), *rest], needs, inner, started)
+        if op is sre_constants.BRANCH:
+            return all(_requires_prefix([*branch, *rest], needs, multiline, started) for branch in av[1])
+        if op in (sre_constants.MAX_REPEAT, sre_constants.MIN_REPEAT, getattr(sre_constants, "POSSESSIVE_REPEAT", None)):
+            low, high, sub = av
+            if low == 0:
+                return False
+            tail = [] if high == 1 else [(op, (low - 1, high if high == sre_constants.MAXREPEAT else high - 1, sub))]
+            return _requires_prefix([*sub, *tail, *rest], needs, multiline, started)
+        return False
+    return False
+
+
+def _pattern_opens_with_slug(pattern: str, slugs: frozenset[str]) -> bool:
+    try:
+        parsed = sre_parse.parse(pattern)
+    except re.error:
+        return False
+    multiline = bool(parsed.state.flags & re.MULTILINE)
+    return _requires_prefix(list(parsed), frozenset(slug.lower() + ID_SEPARATOR for slug in slugs), multiline)
+
+
+def _opens_with_slug(entry: str, field: str, slugs: frozenset[str]) -> bool:
+    """Whether a finding-id phrase or pattern opens with one of `slugs` and the id separator.
+
+    A pattern is read by `re`'s own parser, so every path through it (each branch, through
+    groups, scoped and verbose flags, repeats) must open with `<slug>.`, the `.` not optional.
+    As for a phrase, a pattern that opens with the slug is still searched anywhere in the id;
+    no slug is the end of a seeded object or cluster name, so it reads the check segment."""
+    if field in PATTERN_FIELDS:
+        return _pattern_opens_with_slug(entry, slugs)
+    text = entry.lower()
+    return any(text.startswith(slug + ID_SEPARATOR) for slug in slugs)
+
+
+def slugless_forbids(spec: Any) -> list[tuple[str, str, str, str]]:
+    """`(entry name, audit, field, text)` for each entry of a `scope: finding_ids` ledger check
+    that acts as a forbid and opens with none of its audit's slugs: a forbidden phrase or
+    pattern, or, under an odd number of `none` ancestors, a required one (its field then
+    carries NEGATED_SUFFIX)."""
+    found: list[tuple[str, str, str, str]] = []
+    entries = spec.get("verification_spec") if isinstance(spec, dict) else None
+
+    def walk(node: Any, entry_name: str, negated: bool) -> None:
+        if not isinstance(node, dict):
+            return
+        below = negated != (node.get("type") == NEGATING_COMPOUND)
+        for child in node.get("checks") or []:
+            walk(child, entry_name, below)
+        if node.get("type") != LEDGER_CHECK_TYPE or node.get("scope") != LEDGER_IDS_SCOPE:
+            return
+        audit = str(node.get("audit", ""))
+        slugs = audit_report_reader().audit_finding_checks(audit)
+        fields = (
+            [(f, f) for f in (FORBIDDEN_PHRASE_FIELD, FORBIDDEN_PATTERN_FIELD)]
+            if not negated
+            else [(f, f + NEGATED_SUFFIX) for f in (*REQUIRED_PHRASE_FIELDS, REQUIRED_PATTERN_FIELD)]
+        )
+        for field, label in fields:
+            for text in node.get(field) or []:
+                if isinstance(text, str) and not _opens_with_slug(text, field, slugs):
+                    found.append((entry_name, audit, label, text))
+
+    for entry in entries if isinstance(entries, list) else []:
+        if isinstance(entry, dict):
+            walk(entry.get("check"), str(entry.get("name", "")), False)
+    return found
 
 
 def scope_exclude_reader() -> Any:
@@ -1955,6 +2155,15 @@ def validate_case(
     _fleet_prompt_placeholders(spec, problems, name in FIXTURE_NOT_READY)
     _profile_directive(spec, problems)
     _delegating_profile(name, spec, problems)
+    for entry_name, audit, field, text in slugless_forbids(spec):
+        if (name, text) not in SLUGLESS_FORBID_OK:
+            problems.append(
+                f"check '{entry_name}': {field} entry {text!r} under scope '{LEDGER_IDS_SCOPE}' does not open "
+                f"with a check slug of audit '{audit}', so it also matches every other check's finding on "
+                f"the same object; start it with '<slug>.' (a pattern with '<slug>\\.'), or, when any "
+                f"check's finding on that object is the fault, list ({name!r}, {text!r}) in "
+                f"SLUGLESS_FORBID_OK in scripts/validate_bench_cases.py with the reason"
+            )
 
     # The suite. The bare line `suite: validated-capabilities` is the registration on
     # the validated-capabilities lane: hack/ci-eval-pr.sh greps for that exact line,
@@ -2158,6 +2367,13 @@ def validate_case(
             f"'tool_calls_optional:' {spec['tool_calls_optional']!r} is not a YAML "
             "boolean; write a bare true or false. bench-gate refuses a quoted "
             "value at spec-load time, after the lease"
+        )
+    # The front door a case needs (#7741): bench-gate's loader refuses any
+    # other value after the lease, so catch it here.
+    if REQUIRES_ROUTE_KEY in spec and spec[REQUIRES_ROUTE_KEY] not in REQUIRED_ROUTES:
+        problems.append(
+            f"'{REQUIRES_ROUTE_KEY}:' {spec[REQUIRES_ROUTE_KEY]!r} is not {' or '.join(sorted(REQUIRED_ROUTES))}; "
+            "bench-gate refuses any other value at spec-load time, after the lease"
         )
     if "writes_alone" in spec and not isinstance(spec["writes_alone"], bool):
         problems.append(
@@ -2776,6 +2992,11 @@ def stale_allowlist_entries() -> list[str]:
         ("FIXTURE_NOT_READY", FIXTURE_NOT_READY),
     ):
         stale += [f"{label}: {name}" for name in sorted(entries) if name not in existing]
+    for case, text in sorted(SLUGLESS_FORBID_OK):
+        path = existing.get(case)
+        current = {found[3] for found in slugless_forbids(_load_yaml(path))} if path else set()
+        if text not in current:
+            stale.append(f"SLUGLESS_FORBID_OK: ({case!r}, {text!r}) (no such slug-less forbid in the case)")
     # A FIXTURE_NOT_READY entry that is also registered (a roster file names
     # it, or its task file carries the suite line) is a case that runs: the
     # fixture landed and the entry outlived it.

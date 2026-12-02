@@ -15718,6 +15718,37 @@ class TestProposalOrigin(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertEqual(self.client.post("/v1/post-merge/records", json={**good, **change}).status_code, 400)
 
+    def test_post_merge_record_accepts_track_risk_and_ignores_opener_self_report(self):
+        import sqlite3
+
+        url = "https://github.com/example/fleet/pull/777"
+        body = {
+            "url": url,
+            "track_risk": True,
+            "kind": "risk:SPOOFED",
+            "cluster": "spoofed-cluster",
+            "namespace": "spoofed-ns",
+            "object": "Deployment/spoofed",
+            "environment": "dev",
+            "risk_level": "low",
+            "reason_codes": '["SPOOFED"]',
+            "origin": "chat",
+        }
+        res = self.client.post("/v1/post-merge/records", json=body)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json(), {"recorded": True})
+        with sqlite3.connect(temp_db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            row = dict(conn.execute("SELECT * FROM post_merge_records WHERE url = ?", (url,)).fetchone())
+        self.assertEqual(row["kind"], session_kv_server.POST_MERGE_RISK_PENDING_KIND)
+        self.assertEqual(row["finding_id"], "")
+        self.assertEqual(row["cluster"], "")
+        self.assertEqual(row["namespace"], "")
+        self.assertEqual(row["object"], "")
+        self.assertIsNone(row["environment"])
+        self.assertIsNone(row["risk_level"])
+        self.assertIsNone(row["reason_codes"])
+
     def test_proposals_opened_counts_zero_fill_every_origin(self):
         for n, (origin, platform) in enumerate((("chat", "slack"), ("chat", "slack"), ("chat", "googlechat"), ("drift", ""))):
             body = {"url": f"https://github.com/example/fleet/pull/{n}", "origin": origin, "platform": platform}

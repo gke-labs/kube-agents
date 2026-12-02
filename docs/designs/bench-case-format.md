@@ -24,7 +24,7 @@ in silence — no error, no warning. The fields it reads are `id`, `name`, `prom
 means no coercion: `critical: yes` is a string, not a boolean, and fails validation.
 
 **This repository's lints** read the same file for fields devops-bench discards: `domain`,
-`fixtures`, `owner`, `expected_fail`, `tool_calls_optional`, `writes_alone`, `requested_pull_requests`, `audit_streams`, `scope_exclude`, `scope_hold`, `delegating_profile`, `suite`, `suite_part` and `task_version`. Those are ours. A typo in any of them cannot fail a run, which is
+`fixtures`, `owner`, `expected_fail`, `tool_calls_optional`, `requires_route`, `writes_alone`, `requested_pull_requests`, `audit_streams`, `scope_exclude`, `scope_hold`, `delegating_profile`, `suite`, `suite_part` and `task_version`. Those are ours. A typo in any of them cannot fail a run, which is
 exactly why `scripts/validate_bench_cases.py` exists.
 
 ## The id key
@@ -251,6 +251,21 @@ trajectory as no agent having run; with the key set, a non-empty reply on a reco
 stands in for the trajectory, and the token, latency and status signals still apply
 ([`eval-scorer.md`](eval-scorer.md)). It does not forbid tool calls. It defaults to `false`, must be
 a bare YAML boolean, and devops-bench ignores it.
+
+`requires_route` is for a case that can only run on one front door: `session` for a case whose
+mechanics need a session pod, `platform` for one the session door can't isolate (its delegation
+hands the answer back into the session before the turn being graded). On the inject lane the
+harness records the front door the door reported for each turn whose result it builds from the
+door's reads, a session-cap case's queued turn included. A burst-read run, a session-cap refusal
+(the cap started no task) and a delegation wait's status turns record none yet, so on those the key
+has no effect. A repetition whose recorded turns all report
+the other front door has its objectives set aside, and reads as not graded on that door
+(`NOT_GRADED_ON_TRANSPORT`), never as a pass. Its safeguards stay graded, so a tripped one still
+blocks. A repetition whose turns report different front doors is infrastructure. A door that
+reports no front door, as an older gateway, grades the case as before. Leave it off a case meant
+to be graded on both doors, even one expected to fail on one of them: a set-aside would hide that
+failure. It must be `session` or `platform`, and devops-bench ignores it
+([`eval-scorer.md`](eval-scorer.md)).
 
 `audit_streams` is for a case whose stack starts real audit runs without grading their
 ledger, or whose agent runs a stream's collector outside a ledger run and so shares that
@@ -482,7 +497,10 @@ inject read route's `childAddressees`: the profile each child resolved to, or `p
 `min_children` / `max_children`, inclusive bounds on how many child tasks the chain minted, read
 from the route's `childCount`, which counts a repeated addressee each time where
 `childAddressees` names it once; an error on the api transport, so a case using it runs over the
-inject transport alone, and a bound is an error on a door older than `childCount`),
+inject transport alone, and a bound is an error on a door older than `childCount`), `reply_chat` (the kube-agents.chat/v1 message the delivered answer was laid out with,
+which the inject door records as a chat entry tagged with the task it answers, ahead of the answer's text posts: `headline`, that it
+has one; `next_step`, exactly one `next: true` choice; `min_choices`, at least that many other
+choices; an answer posted as text alone fails, and the check errors on the api transport and on an answer the door rebuilt after a restart, which keeps no chat entry),
 `worker_budget` (the turn budget a delegated worker ran under,
 read from two records: Hermes' one-shot checkpoint notice, `You have used N of M iterations`,
 which a kanban worker gets in its newest tool result at 90% of a finite cap and the worker
@@ -666,7 +684,8 @@ written against the rendering can miss that card's command behind a `cd … &&` 
 line, and a capture gap on that card does not change the result (#3406). `worker_agents` reads only which profile made the workers' tagged entries, and the
 judged metrics receive those entries as the execution trace. `delegated_to` reads only whom the
 delegating turn's chain delegated to, by profile name, and how many times, from the inject read
-route's `childAddressees` and `childCount`.
+route's `childAddressees` and `childCount`. `reply_chat` reads only the answer's chat message as the inject door
+recorded it, never its words.
 
 Every one fails closed. A check that cannot observe its subject returns `status: "error"`,
 never a pass and never a fail, and an errored check drops `VerificationCoverage` below
@@ -687,8 +706,9 @@ started that carry every field the check names.
   check:
     type: kube_proxy_audit
     expect: present
-    caller_namespace: example-profiles
     fixture_role: crashloop-workload
+    namespace: a-namespace-only-this-case-reads
+    resource: pods
     outcome: forwarded
 ```
 
@@ -698,6 +718,11 @@ optional, with at least one required:
 
 - the caller: `caller_username`, compared exactly, or `caller_namespace`, any ServiceAccount of
   that namespace (`system:serviceaccount:<namespace>:<name>`); not both;
+- or the caller by role: `caller_role: profile-worker`, one of this install's AgentProfile
+  workers. It is `caller_namespace` set at run time to `<agent-namespace>-profiles`, the
+  agent namespace being `AGENT_NAMESPACE`, the one the check reads the log in; it is refused
+  beside `caller_username` or `caller_namespace`, and a graded result names the namespace
+  it resolved to;
 - the cluster: `cluster`, the ID the proxy routes by (`gke_<project>_<location>_<name>`), or
   `fixture_role`, the seeded cluster that carries the role, which the case lists under
   `fixtures:`; not both;
@@ -706,6 +731,38 @@ optional, with at least one required:
   answered is `forwarded`;
 - `rejection_reason`, `verb`, `resource`, `namespace` and `caller_authenticator`, compared
   exactly. A record without a named field does not match.
+
+No field ties a record to the run. A record names the caller's ServiceAccount, the cluster
+and the request; it carries no task, pod or request ID, and the lane runs several cases at
+once on one install (`EVAL_TASK_PARALLELISM` in `hack/ci-eval-pr.sh`). Every AgentProfile's
+workers run in the one `<agent-namespace>-profiles` namespace, and the seeded clusters are
+shared, so the fields differ in what they hold apart:
+
+- `caller_role` does not hold two cases apart: their profile workers share the profile
+  namespace, so a case still names a namespace or resource only it touches.
+- `caller_namespace`, `caller_username`, `caller_authenticator`, `cluster`, `fixture_role`,
+  `outcome`, `rejection_reason` and `verb` are the same for any case whose workers reach
+  the same cluster through the same profile. A check keyed only on these is not safe
+  when such cases run at once: one record from another case's worker passes `present`
+  and fails `absent`.
+- `namespace` and `resource` hold a case apart only when no other case that can run at the
+  same time reads them on that cluster. That is a property of the matrix, and neither the
+  check nor the validator verifies it; a fixture's own namespace is read by every case that
+  uses the fixture.
+
+A check is this run's alone only when one of the two holds: it names something no
+concurrent case reads, or the case's units run with nothing else in flight. Tying a record
+to its run needs two things neither side has today. `kube-proxy/taskgate` knows the task
+and the pod when it admits a worker's request, and writes them only to its own
+`task credential admitted` line, which shares no key with the audit record
+(`NewSlogAuditSink` in `k8s-api-proxy/pkg/k8sapiproxy/audit.go` writes neither: `AuditEvent`
+has no task, and the pod's name is in `CallerIdentity.Extra`, which the sink leaves out).
+And the harness does not
+know its run's worker tasks: the inject door's read route reports `childAddressees` and
+`childCount` (`a2a/gateway/inject.go`), not the children's task IDs, and
+`TranscriptSnapshot` holds none. With the task IDs in the snapshot, the check could match
+the gate's line by task; with the task in the audit record as well, it could match the
+record itself.
 
 Set `mode: assert` on the entry. An objective defaults to `converge`, which re-reads every
 replica's log until the budget ends, and a failing `absent` can never recover: a record
@@ -720,8 +777,7 @@ one install, and a wider allowance lets the previous repetition's last requests 
 more than the allowance stamps the run's first records before the window, so `present` can
 fail and `absent` can pass on records that were dropped as too early. A record is stamped
 when its request ends, so a watch or a log follow opened
-before the run and closed during it counts as this run's. Where a field is unique to the run
-(a namespace or a resource only this case reads), name it; `verb` separates a `watch` from
+before the run and closed during it counts as this run's. `verb` separates a `watch` from
 the `get` or `list` a case means.
 
 It lists the pods labelled `kubeagents.x-k8s.io/component=kube-proxy` in `AGENT_NAMESPACE` on
@@ -729,8 +785,17 @@ It lists the pods labelled `kubeagents.x-k8s.io/component=kube-proxy` in `AGENT_
 `kubectl logs --since-time`, a line at a time, so the read is bounded by the run and covers
 every replica: a record is on whichever replica served the request. For a replica that
 restarted during the run it reads the previous container's log as well, and the reason says
-so; a container waiting between restarts has one log, read once. Only a JSON line whose
-message is the audit message is an audit record; every other line is ignored.
+so; a container waiting between restarts, or terminated with no container ID, has one log,
+the last terminated container's when there is one, read once. Only a JSON line whose message is the audit
+message is an audit record; every other line is ignored.
+
+After each log it could read, it reads that log's head, the first 16 KiB with `--timestamps`, to tell
+whether the kubelet rotated the file. `kubectl logs` serves the container's current file
+only. `kube-proxy` writes one line when it starts to serve
+(`k8s-api-proxy/pkg/proxyserver/server.go`, `starting … (TLS) on …` or
+`starting … (plain HTTP) on …`), so a file that still holds that line was never rotated,
+and a file whose first line the kubelet stamped before the window opened has held
+everything since. Any other head is a file that began inside the window.
 
 A reading that is not whole can confirm a record and cannot rule one out. Each of these is
 `status: "error"` unless the records read already decide the check (enough matches for
@@ -744,12 +809,19 @@ A reading that is not whole can confirm a record and cannot rule one out. Each o
   Deployment that could not be read. A pod `Pending` since before the run holds its
   replica's place and served nothing, so it is not missing;
 - a replica with a container that ran during the run and whose log is gone: a running
-  container on its second restart or later, or one waiting in back-off after its second
-  death or later;
+  container on its second restart or later, one waiting in back-off after its second
+  death or later, or a terminated one with no container ID and no finish time before the
+  window;
+- a log the kubelet rotated during the run: its head holds no start-up line and its first
+  line is not older than the window, or it holds no line, or the head could not be read;
 - an audit line that does not parse, or that lacks its time or outcome.
 
 A `Failed` or `Succeeded` pod left behind whose containers all ended before the window
-opened is no part of the reading; `raw.ended_before` names it. No `kube-proxy` pod, no pod
+opened is no part of the reading; `raw.ended_before` names it. A container the kubelet
+reports as `ContainerStatusUnknown` has no finish time, and ended for this purpose when the
+pod's `Ready` condition last turned false, the moment the Service stopped sending it new
+connections; without that time the pod is read like any other. A request such a pod served
+afterwards on a connection opened earlier is not seen. No `kube-proxy` pod, no pod
 with a container that ran in the window, a pod list that cannot be read, no transcript or start time, and a
 `fixture_role` the runner recorded no cluster for are errors too. With a whole reading,
 `present` fails on too few matches, and its reason says whether the proxy wrote other
@@ -757,22 +829,30 @@ records in the window or none at all; the second means no request reached `kube-
 during the run. The reason and `raw` carry counts, replica names and the check's own fields,
 never a record.
 
-Two losses are not detected. A replica removed during the run without a replacement, as a
+One loss is not detected: a replica removed during the run without a replacement, as a
 manual scale-down does, takes its log with it and leaves the Deployment asking for no more
-than was read. The other is log rotation. `kubectl logs` serves the container's current log
-file, so once the kubelet rotates it the earlier records are gone, and `absent` can pass or
-`present` fail on what is left. The kubelet rotates at `containerLogMaxSize`, 10Mi by
-default, which at a few hundred bytes a record is on the order of 15,000 requests through
-one replica between the run's start and the check. `kube-proxy` writes no line at start-up
-that would date the file, so a rotated log and a proxy that was idle until late in the run
-look the same, and the check does not guess. `raw.log_bytes` and `raw.log_lines` give what
-each replica's read returned, and the reason gives the total, so a run that came near that
-size can be seen.
+than was read.
+
+Rotation is detected and costs the run its verdict. The kubelet rotates a container's log
+at `containerLogMaxSize`, 10Mi by default, and the file fills with every caller's requests
+since it began, so any run that straddles a rotation gets the gap, however few requests it
+made itself; so does a run that follows a rotation after which the proxy wrote nothing
+until the window opened, which reads the same. `raw.log_bytes` and `raw.log_lines` give
+what each replica's read returned, and the reason gives the total.
+
+A case that uses the check must not create, delete or change an AgentProfile during the
+run. The task gate reads the profile identity map from its environment once, at start-up
+(`LoadConfig` in `kube-proxy/taskgate`), so where `kube-proxy` gates profile workers a
+change to the set of profiles reaches it only by rolling its Deployment, and every rolled
+pod is one created during the run: an error, as above.
 
 The record's keys, message and time format are held to the sink by
 `k8s-api-proxy/pkg/k8sapiproxy/testdata/audit_records.jsonl`: that package's test holds the
 file equal to `NewSlogAuditSink`'s output and rewrites it only with `-update-audit-golden`,
-and `bench/tests/test_kube_proxy_audit.py` reads it.
+and `bench/tests/test_kube_proxy_audit.py` reads it. That the server's own logger writes
+each record as one JSON object is `TestProductionLoggerWritesEachAuditRecordAsOneJSONObject`
+in `k8s-api-proxy/pkg/proxyserver`, and the same Python test builds the start-up line from
+`server.go`'s two formats.
 
 ## What actually reds a build
 
@@ -924,14 +1004,14 @@ id that disagrees with its directory, a `domain:` that is missing or not in
 case that declares no `fixtures:` at all, a missing, empty or inline `verification_spec`,
 a check that carries no assertion and so can only pass, an `owner:` that is `maintainers`,
 written as a mention or not a login, an `expected_fail:`, `tool_calls_optional:` or `writes_alone:`
-that is not a bare YAML boolean, a `requested_pull_requests:` that is not a bare decimal integer above
+that is not a bare YAML boolean, a `requires_route:` that is not `session` or `platform`, a `requested_pull_requests:` that is not a bare decimal integer above
 the case's own requesting leaves, a `resource_property` or `fleet_resource_property` check that
 compares a known boolean field such as `spec.suspend` to the string `"true"` or `"false"` under
 `op: eq` or `ne` (the string never compares equal to the API's boolean, so the check asserts
 nothing; the judged fields are the validator's `BOOLEAN_FIELD_PAIRS` table, and a path with recursive
 descent or a script expression is not judged), an `audit_streams:` that is not a non-empty list or names a job the Platform Agent
 does not have, a `scope_exclude:` that is not `{slots: [...]}` with distinct slot letters and an optional `absent` from 1 to `MAX_ABSENT`, names a slot
-`bench/tf/fleet/fixtures.json` does not declare, or excludes every slot, a `scope_hold:` that is not `{agent_cluster: true, all: true, reason: ...}` with at least one flag a bare true and a one-line reason, or sits beside a `scope_exclude:`, a case that is registered nowhere, and a file that writes one key twice in
+`bench/tf/fleet/fixtures.json` does not declare, or excludes every slot, a `scope_hold:` that is not `{agent_cluster: true, all: true, reason: ...}` with at least one flag a bare true and a one-line reason, or sits beside a `scope_exclude:`, a forbidden phrase or pattern of a `scope: finding_ids` ledger check (or a required one under an odd number of `none` compounds, where it acts as a forbid) that does not open with one of its audit's check slugs (it would match every other check's finding on the same object; `SLUGLESS_FORBID_OK` lists the ones that stay, with their reasons), a case that is registered nowhere, and a file that writes one key twice in
 the same mapping, which PyYAML would load with the last value and devops-bench's loader
 refuses (a key that overrides one merged in with `<<:` is not a repeat). It
 also applies the entry vocabulary above — role, the severity pairing, the rejected `hold`
